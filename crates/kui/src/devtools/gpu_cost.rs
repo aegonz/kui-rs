@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use kui_frame::GpuTerm;
+
 /// Where the window task takes the late latch's GPU stage cost g from.
 ///
 /// Read once per window from [`Self::ENV`] in devtools builds. The owner's
@@ -51,13 +53,13 @@ impl GpuCostSource {
         })
     }
 
-    /// The late latch's GPU stage cost under this source: `measured`, the
-    /// render thread's sample as the window task maps it, or the GPU
-    /// `budget` for the A/B arm.
-    pub(crate) const fn stage_cost(self, measured: Duration, budget: Duration) -> Duration {
+    /// Where the late latch takes a frame's GPU term under this source:
+    /// `measured`, the render thread's sample as the window task maps it,
+    /// or the GPU `budget` for the A/B arm.
+    pub(crate) const fn term(self, measured: GpuTerm, budget: Duration) -> GpuTerm {
         match self {
             Self::Measured => measured,
-            Self::Budget => budget,
+            Self::Budget => GpuTerm::Fixed(budget),
         }
     }
 }
@@ -97,19 +99,16 @@ mod tests {
     fn the_budget_arm_takes_the_budget_whatever_was_measured() {
         let budget = Duration::from_micros(2_500);
         for measured in [
-            Duration::from_micros(500),
-            Duration::from_micros(640),
-            Duration::from_millis(8),
+            GpuTerm::Measured,
+            GpuTerm::Fixed(Duration::from_micros(500)),
+            GpuTerm::Fixed(Duration::from_millis(8)),
         ] {
             assert_eq!(
-                GpuCostSource::Budget.stage_cost(measured, budget),
-                budget,
+                GpuCostSource::Budget.term(measured, budget),
+                GpuTerm::Fixed(budget),
                 "the A/B arm pins g to the budget"
             );
-            assert_eq!(
-                GpuCostSource::Measured.stage_cost(measured, budget),
-                measured
-            );
+            assert_eq!(GpuCostSource::Measured.term(measured, budget), measured);
         }
     }
 }

@@ -67,6 +67,11 @@ pub fn stamp_ns(at: Instant) -> u64 {
     u64::try_from(nanos).unwrap_or(u64::MAX).max(1)
 }
 
+/// `duration` in whole ns, saturating.
+fn duration_ns(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
 /// Inverse of [`stamp_ns`]: `None` for the "not reached" sentinel 0.
 pub fn instant_from_stamp_ns(stamp: u64) -> Option<Instant> {
     (stamp != 0).then(|| timing_epoch() + Duration::from_nanos(stamp))
@@ -414,8 +419,28 @@ pub struct FrameTimings {
     /// [`Self::render_cost_ns`] ends when the present call returns: the two
     /// overlap by the present call, the `Submitted` stamp to the
     /// `PresentCalled` stamp, so u + r + g counts that span twice. The
-    /// late latch takes g the same way.
+    /// late latch sums [`Self::latch_gpu_ns`] instead.
     pub gpu_cost_ns: Option<u64>,
+    /// The late latch's GPU term for this frame, in ns, exactly as its
+    /// estimator summed it: the GPU's end after the present call's return
+    /// ([`Self::gpu_cost_ns`] less the present call, at most one native
+    /// period), or the fixed cost it took when nothing was measured or the
+    /// GPU was behind. `Some` only for a frame whose three costs the latch
+    /// joined (L4), whose sample is then [`Self::latch_ui_ns`] +
+    /// [`Self::render_cost_ns`] + this. The loop joins a frame one to four
+    /// frames after its present, and its next published frame carries the
+    /// term to this record.
+    pub latch_gpu_ns: Option<u64>,
+    /// L(k) of the frame's slot, as a stamp: its V(k+1) less
+    /// [`Self::latch_estimate_ns`] and [`Self::latch_reserve_ns`], never
+    /// before V(k). A frame that input, a tick or a window's first frame
+    /// started can start before it. `None` for a record no step wrote.
+    pub latch_point_ns: Option<u64>,
+    /// The estimator's p95 of u + r + g, in ns, when the frame was
+    /// produced: what its slot's L(k) was computed from.
+    pub latch_estimate_ns: Option<u64>,
+    /// The reserve L(k) left after the estimate, m + h + a, in ns.
+    pub latch_reserve_ns: Option<u64>,
     /// The frame's UI cost u, in ns, exactly as the late latch's estimator
     /// takes it: the loop's clock sample that started the step to its first
     /// reading after the publish call returned. It is written by the path
@@ -464,6 +489,24 @@ impl FrameTimings {
     /// Nanoseconds from `from` to `to`, if both were reached.
     pub fn span_ns(&self, from: FrameStage, to: FrameStage) -> Option<u64> {
         Some(self.stamp(to)?.saturating_sub(self.stamp(from)?))
+    }
+
+    /// Record the latch point of the frame's slot and what it was computed
+    /// from.
+    pub fn set_latch(&mut self, latch: crate::LatchPoint) {
+        self.latch_point_ns = Some(stamp_ns(latch.at));
+        self.latch_estimate_ns = Some(duration_ns(latch.estimate));
+        self.latch_reserve_ns = Some(duration_ns(latch.reserve));
+    }
+
+    /// The sample the late latch's estimator recorded for this frame, in
+    /// ns: u + r + g as it joined them. `None` until the frame was joined.
+    pub fn latch_sample_ns(&self) -> Option<u64> {
+        Some(
+            self.latch_ui_ns?
+                .saturating_add(self.render_cost_ns?)
+                .saturating_add(self.latch_gpu_ns?),
+        )
     }
 
     /// UI produce cost: `ProduceStart` → `Published`. The `Published`
@@ -561,6 +604,52 @@ impl FrameTimings {
             newest_ns: end_ns.saturating_sub(self.input_newest_ns),
             oldest_ns: end_ns.saturating_sub(self.input_oldest_ns),
         })
+    }
+}
+
+/// The late latch's figures for earlier frames that a published frame
+/// carries to its commit, where the drawing thread holds the record lock
+/// already: the previous frame's u, measured once its publish returned
+/// ([`FrameTimings::latch_ui_ns`]), and the GPU term of each frame the
+/// latch joined since the last publish ([`FrameTimings::latch_gpu_ns`]).
+///
+/// It holds [`JOIN_PENDING`](crate::JOIN_PENDING) GPU terms, which is
+/// never too few: the join holds at most that many frames, a frame enters it
+/// only when it is published, and every publish takes the carry, so no
+/// more frames can complete between two publishes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LatchCarry {
+    ui: Option<(u64, u64)>,
+    gpu: [(u64, u64); crate::JOIN_PENDING],
+    gpu_len: usize,
+}
+
+impl LatchCarry {
+    /// Carry frame `frame_id`'s latch u, in ns.
+    pub const fn set_ui(&mut self, frame_id: u64, ui_ns: u64) {
+        self.ui = Some((frame_id, ui_ns));
+    }
+
+    /// Carry frame `frame_id`'s latch GPU term, in ns.
+    pub fn push_gpu(&mut self, frame_id: u64, gpu_ns: u64) {
+        debug_assert!(
+            self.gpu_len < self.gpu.len(),
+            "more frames joined than the join holds"
+        );
+        if let Some(slot) = self.gpu.get_mut(self.gpu_len) {
+            *slot = (frame_id, gpu_ns);
+            self.gpu_len += 1;
+        }
+    }
+
+    /// The carried `(frame id, latch u in ns)`.
+    pub const fn ui(&self) -> Option<(u64, u64)> {
+        self.ui
+    }
+
+    /// The carried `(frame id, latch GPU term in ns)`, in join order.
+    pub fn gpu(&self) -> &[(u64, u64)] {
+        &self.gpu[..self.gpu_len]
     }
 }
 
@@ -776,6 +865,62 @@ mod tests {
             "V1-D12: the render thread acquires before it takes the newest publication"
         );
         assert_eq!(FRAME_STAGE_COUNT, 13);
+    }
+
+    /// L4: the record names its slot's latch, and the sample the estimator
+    /// took for it is the sum of its three joined terms, only once all
+    /// three are in.
+    #[test]
+    fn a_record_keeps_its_latch_and_the_sample_the_estimator_took() {
+        let mut record = FrameTimings::default();
+        assert_eq!(record.latch_sample_ns(), None);
+        let latch_at = at(Duration::from_millis(40));
+        record.set_latch(crate::LatchPoint {
+            at: latch_at,
+            estimate: Duration::from_micros(4_700),
+            reserve: Duration::from_micros(1_800),
+        });
+        assert_eq!(
+            (
+                record.latch_point_ns,
+                record.latch_estimate_ns,
+                record.latch_reserve_ns
+            ),
+            (Some(stamp_ns(latch_at)), Some(4_700_000), Some(1_800_000))
+        );
+        record.latch_ui_ns = Some(300_000);
+        record.render_cost_ns = Some(1_200_000);
+        assert_eq!(record.latch_sample_ns(), None, "the GPU term is not in yet");
+        record.gpu_cost_ns = Some(1_000_000);
+        assert_eq!(
+            record.latch_sample_ns(),
+            None,
+            "the recorded GPU cost overlaps r: it is not the latch's term"
+        );
+        record.latch_gpu_ns = Some(600_000);
+        assert_eq!(record.latch_sample_ns(), Some(2_100_000));
+    }
+
+    /// The carry holds one u and up to [`crate::JOIN_PENDING`] GPU terms, in
+    /// join order.
+    #[test]
+    fn a_latch_carry_holds_a_u_and_the_joined_gpu_terms() {
+        let mut carry = LatchCarry::default();
+        assert_eq!((carry.ui(), carry.gpu()), (None, &[][..]));
+        carry.set_ui(9, 400_000);
+        for frame_id in 1..=crate::JOIN_PENDING as u64 {
+            carry.push_gpu(frame_id, frame_id * 1_000);
+        }
+        assert_eq!(carry.ui(), Some((9, 400_000)));
+        assert_eq!(carry.gpu().len(), crate::JOIN_PENDING);
+        assert_eq!(carry.gpu()[0], (1, 1_000));
+        let taken = std::mem::take(&mut carry);
+        assert_eq!(taken.gpu().len(), crate::JOIN_PENDING);
+        assert_eq!(
+            carry,
+            LatchCarry::default(),
+            "a publish takes the carry whole"
+        );
     }
 
     #[test]

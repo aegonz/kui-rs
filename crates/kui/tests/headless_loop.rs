@@ -20,6 +20,8 @@
 //!   reclaim pass per 256 captures, with no frame; a wake bit no iteration
 //!   takes is a spin.
 //! - A loop whose clock starts before the FrameTimings epoch is refused.
+//! - The late latch's join (L4): a frame waiting for its GPU time leaves
+//!   the estimate where the last complete frames put it.
 //! - Parity: one script through `LoopHarness` (the real window task) and
 //!   through `HeadlessLoop` produces the same steps. Only the instant of a
 //!   step placed at the latch may differ: the counting presenter reports a
@@ -39,6 +41,7 @@ use kui::app::wake::{WakeReason, WakeSlot};
 use kui::component::{AnyView, EventTimestamp, InputEvent, RectView};
 use kui::damage::FullDamageReason;
 use kui::event::WindowEvent;
+use kui::graphics::GpuCostSample;
 use kui::interaction::ElementId;
 use kui::layout::Size;
 use kui::scheduler::{FrameRegistration, SchedulerBinding};
@@ -491,6 +494,73 @@ fn a_cancellation_backlog_drains_at_one_instant_without_a_frame() {
 /// A wake bit no iteration takes keeps the loop due at one instant, and
 /// the loop calls it a spin. `EVENT` is one: only the window task's
 /// channel take clears it, and a headless loop has no channel.
+/// L4: the late latch's estimator takes a frame's sample only once its
+/// three costs are in. A headless frame joins at its publish while no GPU
+/// time is measured (its term is the 0.5 ms constant). Once the wake
+/// slot's sample is fresh, each frame waits for its own frame-tagged GPU
+/// time, and while it waits the estimate stays where the last complete
+/// frames left it. The newest frame's time then completes that frame and
+/// drops the older ones still waiting, whose times will never come.
+#[test]
+fn an_incomplete_record_uses_the_last_complete_one() {
+    let mut h = Headless::start(filled_rect(), clock_origin());
+    h.settle_start();
+    let _registration =
+        h.frame_loop
+            .binding()
+            .on_frame(Lane::Paint, Activity::Essential, None, |_| {
+                ControlFlow::Continue
+            });
+    h.pump_n(8);
+    let render = h.frame_loop.scheduler().budgets().render;
+    let unmeasured = Duration::from_micros(500);
+    // The loop's clock stands still inside a step, so u is 0.
+    let warm = render + unmeasured;
+    assert_eq!(h.frame_loop.scheduler().serial_estimate(), warm);
+    let complete = h.frame_loop.last_joined().expect("warm frames joined");
+    assert_eq!(complete.gpu, unmeasured);
+
+    h.frame_loop
+        .wake()
+        .note_gpu_cost(GpuCostSample::Fresh(Duration::from_millis(3)));
+    h.pump_n(3);
+    let waiting = h.frame_loop.frame().expect("a frame").frame_id;
+    assert_eq!(waiting, complete.frame_id + 3);
+    assert_eq!(h.frame_loop.cost_join().pending(), 3);
+    assert_eq!(
+        h.frame_loop.last_joined(),
+        Some(complete),
+        "no frame waiting for its GPU time feeds the estimator"
+    );
+    assert_eq!(
+        h.frame_loop.scheduler().serial_estimate(),
+        warm,
+        "the estimate keeps the last complete frames' samples"
+    );
+
+    // The newest waiting frame's GPU time, a stall: its term is capped at
+    // the period.
+    h.frame_loop
+        .wake()
+        .note_gpu_frame_cost(waiting, Duration::from_millis(30));
+    h.pump();
+    let joined = h.frame_loop.last_joined().expect("the frame completed");
+    assert_eq!(
+        (joined.frame_id, joined.ui, joined.render, joined.gpu),
+        (waiting, Duration::ZERO, render, PERIOD)
+    );
+    assert_eq!(
+        h.frame_loop.cost_join().abandoned(),
+        2,
+        "the two older frames' GPU times will never come"
+    );
+    assert_eq!(
+        h.frame_loop.scheduler().serial_estimate(),
+        render + PERIOD,
+        "the p95 of a dozen samples is their largest"
+    );
+}
+
 #[test]
 #[should_panic(expected = "a wake bit is set on every iteration")]
 fn a_wake_bit_no_iteration_takes_is_a_spin() {

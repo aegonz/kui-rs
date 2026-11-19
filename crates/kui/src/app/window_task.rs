@@ -51,8 +51,9 @@ use std::time::{Duration, Instant};
 
 use kui_frame::link_thread::{LinkControl, LinkThread};
 use kui_frame::{
-    ActivityState, Clock, ControlFlow, Decision, FrameDemand, FrameScheduler, LATCH_RESERVE, Lane,
-    LinkSink, Produce, SchedulerConfig, SchedulerEvent, TickArrival, VsyncSource,
+    ActivityState, Clock, ControlFlow, Decision, FrameDemand, FrameScheduler, GpuTerm, JoinedCosts,
+    LATCH_RESERVE, Lane, LinkSink, Produce, SchedulerConfig, SchedulerEvent, StageCostJoin,
+    TickArrival, VsyncSource,
 };
 
 use crate::component::{EventTimestamp, InputEvent};
@@ -224,6 +225,9 @@ pub struct WindowTask {
     presented: bool,
     /// When to produce: one frame per slot, the input rule, idle stop.
     scheduler: FrameScheduler,
+    /// The late latch's per-frame join (L4): each published frame's u, r
+    /// and g, fed to the scheduler's estimator once all three are in.
+    cost_join: StageCostJoin,
     /// The loop's clock; `run` samples it once per iteration.
     clock: Arc<dyn Clock>,
     /// Key window, occlusion, Low Power and Reduce Motion.
@@ -538,6 +542,7 @@ impl WindowTask {
             retry: RetryBackoff::default(),
             presented: false,
             scheduler,
+            cost_join: StageCostJoin::new(),
             clock: parts.clock,
             activity,
             os_activity: parts.os_activity,
@@ -960,9 +965,10 @@ impl WindowTask {
     }
 
     /// Feed the render thread's newest presented feedback, if any, to the
-    /// scheduler.
+    /// scheduler, and its frame's render cost and the newest frame-tagged
+    /// GPU time to the late latch's join (L4).
     ///
-    /// The render thread stores it without a wake ([`WakeSlot::presented`]),
+    /// The render thread stores them without a wake ([`WakeSlot::presented`]),
     /// so this runs on every iteration, whatever woke it, before the
     /// scheduler decides: the scheduler sees the feedback at the same
     /// decision it would have seen it at had the store woken the loop.
@@ -976,8 +982,39 @@ impl WindowTask {
             // owed is moot and the failure run is over (H-3).
             self.retry.reset();
             self.presented = true;
+            // The render thread stored this present's GPU sample before
+            // the feedback, so the sample read here is this present's or a
+            // later one's.
+            let term = self.latch_gpu_term();
+            let joined =
+                self.cost_join
+                    .note_render(presented.frame_id, presented.render_cost, term);
             self.scheduler.observe(SchedulerEvent::Presented(presented));
+            self.feed_joined(joined);
         }
+        if let Some((frame_id, from_submit)) = self.wake.take_gpu_frame_cost() {
+            let cap = self.scheduler.config().period;
+            let joined = self.cost_join.note_gpu(frame_id, from_submit, cap);
+            self.feed_joined(joined);
+        }
+        #[cfg(feature = "metrics")]
+        self.step
+            .note_latch_join_losses(self.cost_join.lapped(), self.cost_join.abandoned());
+    }
+
+    /// Feed a frame the join completed to the late latch's estimator (L4),
+    /// and with `metrics` carry its GPU term to its record.
+    fn feed_joined(&mut self, joined: Option<JoinedCosts>) {
+        let Some(joined) = joined else {
+            return;
+        };
+        self.scheduler.observe(SchedulerEvent::StageCosts {
+            u: joined.ui,
+            r: joined.render,
+            g: joined.gpu,
+        });
+        #[cfg(feature = "metrics")]
+        self.step.note_latch_joined(joined);
     }
 
     /// Drain wake bits into scheduler events. RECLAIM carries no demand;
@@ -1192,31 +1229,27 @@ impl WindowTask {
         // A clean step reports no `Completed`: kui-frame counts it as
         // published, so it keeps its slot and cannot spin (decision 6).
         if let StepOutcome::Published { frame_id, ui } = outcome {
-            // Decision 1: r is the render thread's check plus its time from
-            // the end of the selection to the present call's return, noted
-            // once a frame was submitted; g is the render thread's GPU cost
-            // sample (G-time, `gpu_stage_cost`); h and a are in kui-frame's
-            // latch reserve (latch_reserve, rule R1).
-            let budgets = self.scheduler.budgets();
-            self.scheduler.observe(SchedulerEvent::StageCosts {
-                u: ui,
-                r: self.wake.render_cost().unwrap_or(budgets.render),
-                g: self.latch_gpu_cost(budgets.gpu),
-            });
+            // Decision 1 and L4: u waits in the join for the same frame's r
+            // (the render thread's check plus its time from the end of the
+            // selection to the present call's return) and g (its GPU time
+            // after that return, G-time); h and a are in kui-frame's latch
+            // reserve (latch_reserve, rule R1).
+            self.cost_join.note_ui(frame_id, ui);
             self.scheduler.observe(SchedulerEvent::Completed {
                 published: Some(frame_id),
             });
         }
     }
 
-    /// The late latch's GPU stage cost for this frame (G-time): the
-    /// render thread's sample through [`gpu_stage_cost`], or the budget
-    /// when `KUI_GPU_COST=budget` (devtools) asks for the A/B arm.
-    fn latch_gpu_cost(&self, budget: Duration) -> Duration {
-        let cost = gpu_stage_cost(self.wake.gpu_cost(), budget, self.scheduler.config().period);
+    /// Where the late latch takes the GPU term of the frame just presented
+    /// (G-time): the render thread's sample through [`gpu_term`], or the
+    /// budget when `KUI_GPU_COST=budget` (devtools) asks for the A/B arm.
+    fn latch_gpu_term(&self) -> GpuTerm {
+        let budget = self.scheduler.budgets().gpu;
+        let term = gpu_term(self.wake.gpu_cost(), budget);
         #[cfg(feature = "devtools")]
-        let cost = self.gpu_cost_source.stage_cost(cost, budget);
-        cost
+        let term = self.gpu_cost_source.term(term, budget);
+        term
     }
 
     /// Arm the scheduler's deadline on the link thread. Re-arming replaces
@@ -1561,23 +1594,22 @@ fn waited_inside_slot(info: &kui_frame::FrameInfo, waited_until: Option<Instant>
 /// budget from 60 to 240 Hz (decision 12).
 const UNMEASURED_GPU_COST: Duration = Duration::from_micros(500);
 
-/// The GPU stage cost g the late latch adds for a frame (G-time).
-/// - A fresh measured cost, at most one `period` (the scheduler's): a
-///   stall longer than a period cannot be hidden by latching earlier, so
-///   the cap keeps one stall from holding the latch a period early for the
-///   estimator's whole window.
+/// Where the late latch takes a presented frame's GPU term g from
+/// (G-time, L4), by the render thread's sample at its present.
+/// - A fresh ring: the frame's own measured GPU time, which arrives one to
+///   four frames later; the join takes it from the present call's return
+///   and caps it at one period (the scheduler's): a stall longer than a
+///   period cannot be hidden by latching earlier, so the cap keeps one
+///   stall from holding the latch a period early for the estimator's whole
+///   window.
 /// - A stale ring (four polls without a sample while a sentinel waits):
 ///   the GPU budget, since the GPU is behind.
 /// - Nothing measured: [`UNMEASURED_GPU_COST`], never above the budget.
-pub(super) fn gpu_stage_cost(
-    sample: GpuCostSample,
-    budget: Duration,
-    period: Duration,
-) -> Duration {
+pub(super) fn gpu_term(sample: GpuCostSample, budget: Duration) -> GpuTerm {
     match sample {
-        GpuCostSample::Fresh(cost) => cost.min(period),
-        GpuCostSample::Stale => budget,
-        GpuCostSample::Unmeasured => UNMEASURED_GPU_COST.min(budget),
+        GpuCostSample::Fresh(_) => GpuTerm::Measured,
+        GpuCostSample::Stale => GpuTerm::Fixed(budget),
+        GpuCostSample::Unmeasured => GpuTerm::Fixed(UNMEASURED_GPU_COST.min(budget)),
     }
 }
 
@@ -1750,37 +1782,28 @@ mod tests {
         assert_eq!(pending.damage_reason, FullDamageReason::Resize);
     }
 
-    /// G-time (decision 12): a fresh cost as measured, at most one native
-    /// period; a stale ring takes the GPU budget; nothing measured takes a
-    /// constant well under the budget, never above it.
+    /// G-time (decision 12) and L4: a fresh ring waits for the frame's own
+    /// measured GPU time (the join caps it at a period); a stale ring takes
+    /// the GPU budget; nothing measured takes a constant well under the
+    /// budget, never above it.
     #[test]
-    fn the_gpu_stage_cost_follows_the_sample_and_its_cause() {
+    fn the_gpu_term_follows_the_sample_and_its_cause() {
         // The GPU budget at 120 Hz (2.5 ms) and at 400 Hz (269,232 ns),
         // both computed with m = 1.5 ms.
         let budget = Duration::from_micros(2_500);
-        let period = Duration::from_nanos(8_333_333);
-        let measured = Duration::from_micros(640);
         assert_eq!(
-            gpu_stage_cost(GpuCostSample::Fresh(measured), budget, period),
-            measured
+            gpu_term(GpuCostSample::Fresh(Duration::from_micros(640)), budget),
+            GpuTerm::Measured,
+            "the frame's own GPU time, not the newest one's"
         );
         assert_eq!(
-            gpu_stage_cost(
-                GpuCostSample::Fresh(Duration::from_millis(40)),
-                budget,
-                period
-            ),
-            period,
-            "a stall cannot move the latch more than a period"
-        );
-        assert_eq!(
-            gpu_stage_cost(GpuCostSample::Stale, budget, period),
-            budget,
+            gpu_term(GpuCostSample::Stale, budget),
+            GpuTerm::Fixed(budget),
             "a GPU four frames behind keeps the budget"
         );
         assert_eq!(
-            gpu_stage_cost(GpuCostSample::Unmeasured, budget, period),
-            UNMEASURED_GPU_COST,
+            gpu_term(GpuCostSample::Unmeasured, budget),
+            GpuTerm::Fixed(UNMEASURED_GPU_COST),
             "nothing measured: a constant well under the budget"
         );
         assert!(
@@ -1789,12 +1812,8 @@ mod tests {
         );
         let budget_400 = Duration::from_nanos(269_232);
         assert_eq!(
-            gpu_stage_cost(
-                GpuCostSample::Unmeasured,
-                budget_400,
-                Duration::from_micros(2_500)
-            ),
-            budget_400,
+            gpu_term(GpuCostSample::Unmeasured, budget_400),
+            GpuTerm::Fixed(budget_400),
             "never above the budget"
         );
     }
@@ -2082,6 +2101,7 @@ mod tests {
                 frame_id: 1,
                 at: now,
                 exact: false,
+                render_cost: None,
             });
             wake.signal(WakeReason::RETRY);
         });

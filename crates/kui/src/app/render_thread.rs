@@ -460,10 +460,12 @@ impl PresentFrame for Compositor {
 /// This is only a scheduling boundary; WGPU exposes no portable compositor or
 /// display-completion callback, so KUI does not claim input-to-photon latency.
 ///
-/// In every build, each returned present submission records its render cost
-/// on `wake` ([`WakeSlot::note_render_cost`]): the stage cost `r` of the
-/// window's late latch, the check plus the time from the end of the
-/// selection to the present call's return. Three things are never in it.
+/// In every build, each returned present submission carries its render cost
+/// in its presented feedback on `wake` ([`WakeSlot::presented`],
+/// [`kui_frame::RenderCost`]): the stage cost `r` of the window's late
+/// latch, the check plus the time from the end of the selection to the
+/// present call's return, with that present call's own length beside it
+/// (L4). Three things are never in it.
 /// The rider configure and the acquire wait fall outside the timed check
 /// and before the end of the selection. The renderer's finalisation and
 /// the damage lifecycle follow the present call, so `r` ends at the
@@ -475,8 +477,8 @@ impl PresentFrame for Compositor {
 /// on `wake` ([`WakeSlot::note_gpu_cost`]). A returned present also
 /// stores `kui_frame::Presented` on `wake` (V1-D12): "presented" means the
 /// present call returned, a lower bound on when the frame is shown. No
-/// store wakes the window task, which reads the costs when it next
-/// publishes and the feedback at the top of its next iteration.
+/// store wakes the window task, which reads the feedback and the costs at
+/// the top of its next iteration.
 ///
 /// A returned present also takes the render work its renderer deferred
 /// ([`PresentFrame::take_render_deferrals`]). Work that can never
@@ -637,24 +639,35 @@ fn render_loop_with_clock(
                 // and swapchain backpressure are not render work, so this
                 // frame's time is not a render cost (PF-3). A frame with no
                 // render stage cannot submit: its present skips it.
-                if !rider_left && let Some(render_started_at) = render_started_at {
-                    // `r` ends when the present call returned, the instant
-                    // the outcome already carries: `present_frame` returns
-                    // later, after the renderer's finalisation and the
-                    // damage lifecycle, which are not on the frame's path
-                    // to the screen. Only a scripted presenter gives no
-                    // instant.
-                    let rendered_at = present_returned_at.unwrap_or_else(|| clock.now());
-                    let render_cost =
-                        check_cost + rendered_at.saturating_duration_since(render_started_at);
-                    wake.note_render_cost(render_cost);
-                    // The frame's record keeps the same r the latch takes.
-                    #[cfg(feature = "metrics")]
-                    {
-                        snapshot.timings.render_cost_ns =
-                            Some(u64::try_from(render_cost.as_nanos()).unwrap_or(u64::MAX));
-                    }
-                }
+                let render_cost =
+                    (!rider_left)
+                        .then_some(render_started_at)
+                        .flatten()
+                        .map(|render_started_at| {
+                            // `r` ends when the present call returned, the
+                            // instant the outcome already carries:
+                            // `present_frame` returns later, after the
+                            // renderer's finalisation and the damage lifecycle,
+                            // which are not on the frame's path to the screen.
+                            // Only a scripted presenter gives no instant.
+                            let rendered_at = present_returned_at.unwrap_or_else(|| clock.now());
+                            let render = check_cost
+                                + rendered_at.saturating_duration_since(render_started_at);
+                            // The frame's record keeps the same r the latch
+                            // takes.
+                            #[cfg(feature = "metrics")]
+                            {
+                                snapshot.timings.render_cost_ns =
+                                    Some(u64::try_from(render.as_nanos()).unwrap_or(u64::MAX));
+                            }
+                            // The present call, inside r, is also inside the
+                            // GPU cost measured from the submit's return: the
+                            // window task subtracts it from that cost (L4).
+                            kui_frame::RenderCost {
+                                render,
+                                present_call: outcome.present_call(),
+                            }
+                        });
                 // G-time: what this present's sentinel ring knew of the
                 // GPU's time. A rider configure does not touch the GPU's
                 // time, so it is noted on every submitted frame.
@@ -678,6 +691,7 @@ fn render_loop_with_clock(
                         frame_id: snapshot.frame_id,
                         at,
                         exact: false,
+                        render_cost,
                     });
                 }
                 // ADR-047 rule 2: work that fits a later frame re-arms one.
@@ -748,7 +762,7 @@ fn render_loop_with_clock(
             timings,
             snapshot.frame_id,
             &mut snapshot.timings,
-            snapshot.prev_latch_ui,
+            &snapshot.latch_carry,
             outcome,
         );
         readings.note(timings, wake, &snapshot, outcome, presenter.present_mode());
@@ -981,6 +995,7 @@ impl PresentedTimes {
                     frame_id: pending.frame_id,
                     at,
                     exact: true,
+                    render_cost: None,
                 });
             }
             if pending.frame_id > *reset_at_frame
@@ -1037,7 +1052,7 @@ fn commit_render_timings(
     timings: &RenderTimings,
     frame_id: u64,
     record: &mut kui_frame::timings::FrameTimings,
-    prev_latch_ui: Option<(u64, u64)>,
+    latch: &kui_frame::timings::LatchCarry,
     outcome: SurfaceFrameOutcome,
 ) {
     use kui_frame::SlotOutcome;
@@ -1076,7 +1091,7 @@ fn commit_render_timings(
     });
     let completed = outcome.gpu_completions();
     let (gpu_costs, len) = gpu_cost_pairs(completed);
-    let missed = sink.commit_frame_amending(*record, &gpu_costs[..len], prev_latch_ui);
+    let missed = sink.commit_frame_amending(*record, &gpu_costs[..len], latch);
     sink.note_gpu_costs_lost(u64::from(completed.lost()), u64::from(missed));
 }
 
@@ -1105,10 +1120,10 @@ fn retire_displaced(timings: &RenderTimings, mut displaced: FrameSnapshot) -> Fr
         let mut record = displaced.timings;
         record.frame_id = displaced.frame_id;
         record.outcome = kui_frame::timings::FrameOutcome::Overwritten;
-        let _ = sink.commit_frame_amending(record, &[], displaced.prev_latch_ui);
+        let _ = sink.commit_frame_amending(record, &[], &displaced.latch_carry);
     }
     displaced.timings = kui_frame::timings::FrameTimings::default();
-    displaced.prev_latch_ui = None;
+    displaced.latch_carry = kui_frame::timings::LatchCarry::default();
     displaced
 }
 
@@ -2527,23 +2542,38 @@ mod tests {
         assert_eq!(held, expected, "(frame, u, r, g) per record");
     }
 
+    /// L4: the frame's render cost rides on its presented feedback, with
+    /// the present call the window task subtracts from its GPU time.
     #[test]
-    fn a_submitted_frame_records_its_render_cost() {
+    fn a_submitted_frame_reports_its_render_cost_with_its_feedback() {
         use super::super::wake::WakeSlot;
+
+        struct PresentCallPresenter;
+
+        impl PresentFrame for PresentCallPresenter {
+            fn present_frame(&mut self, _snapshot: &mut FrameSnapshot) -> SurfaceFrameOutcome {
+                SurfaceFrameOutcome::submitted_at(Instant::now())
+                    .with_present_call(Duration::from_micros(250))
+            }
+        }
 
         let mailbox = FrameMailbox::new();
         publish(&mailbox, snapshot(1));
         mailbox.shutdown();
         let wake = WakeSlot::new();
         render_loop(
-            FixedPresenter(SurfaceFrameStatus::Submitted),
+            PresentCallPresenter,
             &mailbox,
             &wake,
             &RenderTimings::default(),
         );
-        assert!(
-            wake.render_cost().is_some(),
-            "take→present return is measured in every build"
+        let presented = wake.take_presented().expect("the frame's feedback");
+        let cost = presented
+            .render_cost
+            .expect("take→present return is measured in every build");
+        assert_eq!(
+            (presented.frame_id, cost.present_call),
+            (1, Duration::from_micros(250))
         );
     }
 
@@ -4208,11 +4238,18 @@ mod tests {
 
     /// Run `frame` through the render loop on a stepped clock, with each
     /// presenter call taking its [`CallTimes`], and return the render cost
-    /// the loop noted.
+    /// its presented feedback carried.
     fn render_cost_of(frame: FrameSnapshot, times: CallTimes) -> Option<Duration> {
         let run = run_timed(frame, times, Vec::new(), Vec::new(), Vec::new(), 1);
         assert_eq!(run.presented.len(), 1, "the frame is presented once");
-        run.wake.render_cost()
+        reported_render_cost(&run.wake)
+    }
+
+    /// The render cost on the newest presented feedback.
+    fn reported_render_cost(wake: &super::super::wake::WakeSlot) -> Option<Duration> {
+        wake.take_presented()
+            .and_then(|presented| presented.render_cost)
+            .map(|cost| cost.render)
     }
 
     #[test]
@@ -4352,7 +4389,7 @@ mod tests {
             "frame 2's stage starts where its own check began"
         );
         assert_eq!(
-            run.wake.render_cost(),
+            reported_render_cost(&run.wake),
             Some(check + RENDER),
             "r holds frame 2's check alone"
         );
@@ -4438,10 +4475,12 @@ mod tests {
             "the second frame reached present_frame with its rider still on it"
         );
         assert_eq!(
-            run.wake.render_cost(),
-            Some(RENDER),
-            "the rider frame's configure and re-acquire never enter r: the last noted cost is \
-             frame 1's"
+            run.wake
+                .take_presented()
+                .map(|presented| (presented.frame_id, presented.render_cost)),
+            Some((newest, None)),
+            "the rider frame's configure and re-acquire never enter r: its feedback carries no \
+             render cost, so the late latch never joins it"
         );
         assert_eq!(
             run.wake.gpu_cost(),
@@ -4494,14 +4533,14 @@ mod tests {
             }],
             "the frame's stage holds the configure in its check, and not the acquire wait"
         );
+        let presented = run.wake.take_presented().expect("the frame's feedback");
         assert_eq!(
-            run.wake.render_cost(),
-            None,
+            presented.render_cost, None,
             "a frame whose check configured notes no r"
         );
         assert_eq!(
-            run.wake.take_presented().map(|presented| presented.at),
-            Some(check_began + configure + check + acquire + render_after_rider),
+            presented.at,
+            check_began + configure + check + acquire + render_after_rider,
             "the configure preceded the acquire, so the present acquired nothing more"
         );
     }
@@ -4613,18 +4652,20 @@ mod tests {
             "an empty-damage frame presents nothing and reports nothing"
         );
         let presented_at = Instant::now();
+        let (reason, presented) =
+            presented_feedback_for(5, SurfaceFrameOutcome::submitted_at(presented_at));
         assert_eq!(
-            presented_feedback_for(5, SurfaceFrameOutcome::submitted_at(presented_at)),
             (
-                WakeReason::NONE,
-                Some(kui_frame::Presented {
-                    frame_id: 5,
-                    at: presented_at,
-                    exact: false,
-                })
+                reason,
+                presented.map(|presented| (presented.frame_id, presented.at, presented.exact))
             ),
+            (WakeReason::NONE, Some((5, presented_at, false))),
             "a returned present stores its present-call lower bound and signals nothing: the \
              feedback costs the window task no wake (PF-14)"
+        );
+        assert!(
+            presented.is_some_and(|presented| presented.render_cost.is_some()),
+            "and carries the frame's render cost (L4)"
         );
     }
 
@@ -5123,6 +5164,7 @@ mod tests {
                 frame_id: 1,
                 at: target + Duration::from_micros(1_500),
                 exact: true,
+                render_cost: None,
             }),
             "the drawable's own time, flagged exact"
         );
