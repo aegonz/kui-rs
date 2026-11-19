@@ -1,4 +1,4 @@
-//! The renderer's acceptance run: each quad scene's phases, paced at
+//! The renderer's acceptance run: each grid scene's phases, paced at
 //! 120 Hz, back to back or fenced, with the numbers its plan asks for, one
 //! line each.
 //!
@@ -14,7 +14,9 @@ use kui_render::regions::AllocRegion;
 use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, WindowConfig, WindowRenderer};
 
 use crate::alloc::AllocSnapshot;
-use crate::scenes::quads::{self, GridSize, Phase, QuadGrid};
+use crate::scenes::lines::LineGrid;
+use crate::scenes::quads::{self, GridSize, Phase, QuadGrid, QuadStyle};
+use crate::scenes::{MakeGrid, SceneGrid};
 
 /// The frame period at 120 Hz.
 pub const PERIOD: Duration = Duration::from_nanos(8_333_333);
@@ -85,8 +87,10 @@ impl std::fmt::Display for Spread {
 /// One phase's numbers, over its measured frames.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PhaseReport {
-    /// The scene.
-    pub scene: GridSize,
+    /// The scene's family: `quads`, `rrect` or `lines`.
+    pub family: &'static str,
+    /// The scene's size.
+    pub scene: &'static str,
     /// The phase.
     pub phase: Phase,
     /// The spacing.
@@ -167,13 +171,14 @@ impl PhaseReport {
         let [structure, draw_list] = [self.structure_us, self.draw_list_us]
             .map(|spread| spread.map_or_else(|| "off".to_owned(), |spread| spread.to_string()));
         format!(
-            "quads scene={} phase={} pacing={} route={} frames={} draws={} instances={} \
+            "{} scene={} phase={} pacing={} route={} frames={} draws={} instances={} \
              written_bytes={} uploaded_bytes={} own_allocs={} wgpu_allocs_per_frame={:.2} \
              apply_us={} frame_cpu_us={} poll_us={} poll_allocs={} frames_staged={} \
              late_frames={} upload_waits={} upload_wait_us={} gpu_ms={gpu} gpu_invalid={} \
              load={load} moves={} structure_us_per_change={structure} draw_list_us={draw_list} \
              live_bytes={} high_water_bytes={} peak_held_bytes={}",
-            self.scene.name(),
+            self.family,
+            self.scene,
             self.phase.name(),
             self.pacing.name(),
             self.route,
@@ -201,14 +206,15 @@ impl PhaseReport {
     }
 }
 
-/// One window drawing one quad grid.
+/// One window drawing one grid scene.
 pub struct SceneRun {
     window: WindowRenderer,
     target: RetainedTarget,
-    grid: QuadGrid,
+    grid: Box<dyn SceneGrid>,
     delta: FrameDelta,
     /// The FULL frame's bytes: what its delta and the renderer's derived
-    /// streams (resolved rows, globals) carried, and what was uploaded. The
+    /// streams (resolved rows, globals, the dash table) carried, and what
+    /// was uploaded. The
     /// record and palette bytes come from the delta; the rows and globals
     /// from the renderer's own reports, so only the first two are checked
     /// independently.
@@ -216,14 +222,20 @@ pub struct SceneRun {
 }
 
 impl SceneRun {
-    /// A window on `shared` drawing the grid of `size`, after its FULL
-    /// frame has completed. `gpu_timing_frames` 0 records no timestamps.
+    /// A window on `shared` drawing R1a's flat quad grid of `size`, after
+    /// its FULL frame has completed. `gpu_timing_frames` 0 records no
+    /// timestamps.
     pub fn new(shared: &Arc<DeviceShared>, size: GridSize, gpu_timing_frames: u32) -> Self {
-        Self::with_grid(shared, QuadGrid::new(size), gpu_timing_frames)
+        Self::with_grid(shared, Box::new(QuadGrid::new(size)), gpu_timing_frames)
     }
 
-    /// As [`Self::new`], drawing `grid` (a mixed grid, for instance).
-    pub fn with_grid(shared: &Arc<DeviceShared>, grid: QuadGrid, gpu_timing_frames: u32) -> Self {
+    /// As [`Self::new`], drawing `grid` (a mixed quad grid or the line
+    /// grid, for instance).
+    pub fn with_grid(
+        shared: &Arc<DeviceShared>,
+        grid: Box<dyn SceneGrid>,
+        gpu_timing_frames: u32,
+    ) -> Self {
         let config = WindowConfig {
             gpu_timing_frames,
             ..grid.config()
@@ -238,7 +250,8 @@ impl SceneRun {
             .sum();
         let applied = window.apply(&full);
         let frame = window.render_full(&target);
-        let written = quads::run_bytes(&full) + palette + applied.row_bytes + frame.globals_bytes;
+        let derived = applied.row_bytes + frame.globals_bytes + frame.dash_bytes;
+        let written = quads::run_bytes(&full) + palette + derived;
         let mut run = Self {
             window,
             target,
@@ -310,7 +323,8 @@ impl SceneRun {
             list.reserve(frames as usize);
         }
         let mut report = PhaseReport {
-            scene: self.grid.size(),
+            family: self.grid.family(),
+            scene: self.grid.size_name(),
             phase,
             pacing,
             route: self.window.route().name(),
@@ -496,14 +510,21 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
         RetainedTarget::FORMAT,
         cfg!(feature = "metrics")
     );
-    for size in [GridSize::K1, GridSize::K145] {
-        let mut run = SceneRun::new(&shared, size, GPU_TIMING_FRAMES);
+    let grids: [MakeGrid; 4] = [
+        || Box::new(QuadGrid::new(GridSize::K1)),
+        || Box::new(QuadGrid::new(GridSize::K145)),
+        || Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded)),
+        || Box::new(LineGrid::new()),
+    ];
+    for grid in grids {
+        let mut run = SceneRun::with_grid(&shared, grid(), GPU_TIMING_FRAMES);
         let (written, uploaded) = run.setup_bytes;
         println!(
-            "quads scene={} phase=full written_bytes={written} uploaded_bytes={uploaded}",
-            size.name()
+            "{} scene={} phase=full written_bytes={written} uploaded_bytes={uploaded}",
+            run.grid.family(),
+            run.grid.size_name()
         );
-        for phase in [Phase::Static, Phase::Tick, Phase::Churn] {
+        for &phase in run.grid.phases() {
             for pacing in [Pacing::Paced, Pacing::PacedSpin, Pacing::BackToBack] {
                 println!("{}", run.phase(phase, pacing, frames).line());
             }
@@ -573,7 +594,7 @@ pub fn churn_main(args: impl Iterator<Item = String>) -> i32 {
     } else {
         QuadGrid::new(size)
     };
-    let mut run = SceneRun::with_grid(&shared, grid, 0);
+    let mut run = SceneRun::with_grid(&shared, Box::new(grid), 0);
     let frames = u32::try_from(every * 120).unwrap_or(u32::MAX);
     let (mut rss, mut structure, mut draw_list, mut peak, mut last) =
         (Vec::new(), Vec::new(), Vec::new(), 0, None);

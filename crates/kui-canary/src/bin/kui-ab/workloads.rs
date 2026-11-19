@@ -8,6 +8,11 @@
 //! reads the counters around its measured frames. The canary scenes keep
 //! their own T1 script (60 Hz frames, two 120 Hz slots each) and report one
 //! workload per frame class.
+//!
+//! The `render/` workloads are the new renderer's instead (kui-render, not
+//! the frozen core): a grid scene of `kui-render-bench` drawn into
+//! kui-render's retained target on the GPU, headless, with no window and no
+//! frame loop.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -24,6 +29,11 @@ use kui::{Reactive, ReactiveContext};
 use kui_canary::scene::{CanaryScene, SceneConfig, SceneId};
 use kui_canary::scenes::{build_scene, rs07_table_100k};
 use kui_canary::weights::ReplicaWeights;
+use kui_render::{DeviceOptions, DeviceShared};
+use kui_render_bench::acceptance::SceneRun as RenderRun;
+use kui_render_bench::scenes::MakeGrid;
+use kui_render_bench::scenes::lines::LineGrid;
+use kui_render_bench::scenes::quads::{GridSize, Phase, QuadGrid, QuadStyle};
 use kui_test::Harness;
 
 use crate::compare::WorkloadRun;
@@ -145,6 +155,15 @@ fn is_advisory(name: &str) -> bool {
     ADVISORY.iter().any(|(advisory, _)| *advisory == name)
 }
 
+/// The renderer's workloads, each a grid scene ticking: 100 single-record
+/// rewrites a frame.
+const RENDER_RUNS: [(&str, MakeGrid); 2] = [
+    ("render/rrect_tick", || {
+        Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded))
+    }),
+    ("render/lines_tick", || Box::new(LineGrid::new())),
+];
+
 /// Every workload name, in report order.
 pub fn names() -> Vec<String> {
     let mut names: Vec<String> = ["grid/steady", "grid/leaf", "grid/pointer"]
@@ -154,6 +173,7 @@ pub fn names() -> Vec<String> {
     for run in SCENE_RUNS {
         names.extend(run.names(run.scene().as_ref()));
     }
+    names.extend(RENDER_RUNS.iter().map(|(name, _)| (*name).to_owned()));
     names
 }
 
@@ -178,6 +198,11 @@ pub fn run(selectors: &[String]) -> Vec<WorkloadRun> {
                     .into_iter()
                     .filter(|measured| selects(selectors, &measured.workload)),
             );
+        }
+    }
+    for (name, grid) in RENDER_RUNS {
+        if selects(selectors, name) {
+            runs.push(run_render(name, grid));
         }
     }
     runs
@@ -403,6 +428,42 @@ fn run_scene(run: SceneRun, scene: &Arc<dyn CanaryScene>) -> Vec<WorkloadRun> {
     runs.into_iter().map(|(_, run)| run).collect()
 }
 
+/// Run one renderer workload: a window of kui-render on its own device
+/// drawing `grid`'s FULL frame, then [`GRID_WARMUP`] and [`GRID_FRAMES`]
+/// ticking frames into its retained target.
+///
+/// A frame is the scene recording its delta, then the renderer's
+/// completion check, apply, encode and submit, all on this thread. Each
+/// frame starts once the last has completed, and that wait (a spin on the
+/// completion check, whose length depends on the GPU) is outside the
+/// measured interval: every write is in place and the counts repeat.
+/// Metal's own threads (command-buffer completion) run beside it, so the
+/// off-thread count is the driver's as well as the renderer's.
+///
+/// # Panics
+///
+/// Without a GPU adapter: the workload cannot run.
+fn run_render(name: &str, grid: MakeGrid) -> WorkloadRun {
+    let shared = DeviceShared::new(&DeviceOptions::from_env())
+        .unwrap_or_else(|error| panic!("{error}: {name} needs a GPU adapter"));
+    let mut run = RenderRun::with_grid(&shared, grid(), 0);
+    for _ in 0..GRID_WARMUP {
+        run.wait();
+        run.frame(Phase::Tick);
+    }
+    let mut totals = Totals::default();
+    for _ in 0..GRID_FRAMES {
+        run.wait();
+        let before = Mark::start();
+        run.frame(Phase::Tick);
+        let after = Mark::end();
+        // Every frame is submitted: it publishes one frame.
+        totals.add(before, after, 1, 1);
+    }
+    run.wait();
+    totals.into_run(name.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,6 +510,18 @@ mod tests {
             };
             assert_eq!(run.frames, expected, "{}", run.workload);
             assert!(run.published > 0 && run.thread_instructions > 0, "{run:?}");
+        }
+    }
+
+    #[test]
+    fn a_render_run_reports_what_the_names_list() {
+        let selectors = ["render/".to_owned()];
+        let runs = run(&selectors);
+        let measured: Vec<&str> = runs.iter().map(|run| run.workload.as_str()).collect();
+        assert_eq!(measured, ["render/rrect_tick", "render/lines_tick"]);
+        for run in &runs {
+            assert_eq!((run.frames, run.published), (GRID_FRAMES, GRID_FRAMES));
+            assert!(run.thread_instructions > 0 && run.allocs > 0, "{run:?}");
         }
     }
 

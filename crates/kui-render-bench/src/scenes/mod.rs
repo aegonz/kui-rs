@@ -5,11 +5,38 @@
 //! them, so a new scene (R2a's lines, the mixed scene) adds its module and
 //! one line here; the harness does not change.
 
+use kui_records::FrameDelta;
+use kui_render::WindowConfig;
+
 use crate::harness::SceneEntry;
 
+pub mod lines;
 pub mod quads;
 pub mod quads_timed;
 pub mod synthetic;
+
+/// Makes a grid scene, so a list of scenes builds each only when it runs.
+pub type MakeGrid = fn() -> Box<dyn SceneGrid>;
+
+/// The app side of a grid scene, one record per segment: its records as
+/// they stand, the window it needs and each frame's delta.
+pub trait SceneGrid {
+    /// The scene's family in reports and bench IDs: `quads`, `rrect` or
+    /// `lines`.
+    fn family(&self) -> &'static str;
+    /// Its size in reports: `1k`, `145k` or `50k`.
+    fn size_name(&self) -> &'static str;
+    /// Records (one per segment).
+    fn records(&self) -> usize;
+    /// A window's capacities for the scene.
+    fn config(&self) -> WindowConfig;
+    /// Everything, as a FULL delta.
+    fn full(&self) -> FrameDelta;
+    /// Reset `delta` and record the next frame of `phase` into it.
+    fn next(&mut self, phase: quads::Phase, delta: &mut FrameDelta);
+    /// The phases the acceptance run measures on the scene.
+    fn phases(&self) -> &'static [quads::Phase];
+}
 
 /// Every registered scene.
 pub fn all() -> impl Iterator<Item = &'static SceneEntry> {

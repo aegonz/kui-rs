@@ -157,6 +157,15 @@ macro_rules! palette_entry_wgsl {
     };
 }
 
+macro_rules! dash_entry_wgsl {
+    () => {
+        "struct DashEntry {
+    intervals: vec4<f32>,
+}
+"
+    };
+}
+
 macro_rules! frame_globals_wgsl {
     () => {
         "struct FrameGlobals {
@@ -192,6 +201,7 @@ const BINDING_FIRST_TEXTURE: u32 = 17u;
 @group(KUI_GROUP) @binding(BINDING_PALETTE) var<storage, read> kui_palette: array<PaletteEntry>;
 @group(KUI_GROUP) @binding(BINDING_QUADS) var<storage, read> kui_quads: array<QuadRec>;
 @group(KUI_GROUP) @binding(BINDING_LINES) var<storage, read> kui_lines: array<LineRec>;
+@group(KUI_GROUP) @binding(BINDING_DASHES) var<storage, read> kui_dashes: array<DashEntry>;
 @group(KUI_GROUP) @binding(BINDING_GLYPHS) var<storage, read> kui_glyphs: array<GlyphRec>;
 @group(KUI_GROUP) @binding(BINDING_SPRITES) var<storage, read> kui_sprites: array<SpriteRec>;
 @group(KUI_GROUP) @binding(BINDING_SERIES_DRAWS) var<storage, read> kui_series_draws: array<SeriesDrawRec>;
@@ -221,6 +231,8 @@ pub const SERIES_DRAW_REC_WGSL: &str = series_draw_wgsl!();
 pub const ROW_RESOLVED_WGSL: &str = row_resolved_wgsl!();
 /// `struct PaletteEntry`.
 pub const PALETTE_ENTRY_WGSL: &str = palette_entry_wgsl!();
+/// `struct DashEntry`.
+pub const DASH_ENTRY_WGSL: &str = dash_entry_wgsl!();
 /// `struct FrameGlobals`.
 pub const FRAME_GLOBALS_WGSL: &str = frame_globals_wgsl!();
 
@@ -228,9 +240,9 @@ pub const FRAME_GLOBALS_WGSL: &str = frame_globals_wgsl!();
 ///
 /// The frame globals are declared as a `var<uniform>`, and a
 /// `var<storage, read>` for every binding whose element type exists: rows,
-/// palette, quads, lines, glyphs, sprites, series draws, the order ring and
-/// images. The dash table, slot table, series data, effect parameters and
-/// clip table are declared by the PRs that define their element types.
+/// palette, quads, lines, the dash table, glyphs, sprites, series draws, the
+/// order ring and images. The slot table, series data, effect parameters
+/// and clip table are declared by the PRs that define their element types.
 /// Needs [`RECORDS_WGSL`] before it.
 pub const BINDINGS_WGSL: &str = bindings_wgsl!();
 
@@ -246,6 +258,7 @@ pub const RECORDS_WGSL: &str = concat!(
     series_draw_wgsl!(),
     row_resolved_wgsl!(),
     palette_entry_wgsl!(),
+    dash_entry_wgsl!(),
     frame_globals_wgsl!(),
 );
 
@@ -262,6 +275,7 @@ pub const PRELUDE_WGSL: &str = concat!(
     series_draw_wgsl!(),
     row_resolved_wgsl!(),
     palette_entry_wgsl!(),
+    dash_entry_wgsl!(),
     frame_globals_wgsl!(),
     bindings_wgsl!(),
 );

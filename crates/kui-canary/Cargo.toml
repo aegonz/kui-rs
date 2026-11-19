@@ -25,6 +25,10 @@ kui = { workspace = true, features = ["metrics", "testing"] }
 kui-frame.workspace = true
 kui-perf-harness = { path = "../kui-perf-harness" }
 kui-perf-schema.workspace = true
+# kui-ab's `render/` workloads: the new renderer drawing the bench's grid
+# scenes, headless.
+kui-render.workspace = true
+kui-render-bench = { path = "../kui-render-bench" }
 # `test-introspection`: RS-07's inline-upsert form drains the source's
 # worker on the frame thread (`drain_worker_inline`).
 kui-table = { path = "../kui-table", features = ["test-introspection"] }

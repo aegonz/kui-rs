@@ -1,5 +1,6 @@
-//! Flat quads against tiny-skia, and the routes that must land the same
-//! bytes. Needs the Metal adapter; never skipped.
+//! Snapped quads without radii (drawn with hard edges) against tiny-skia,
+//! and the routes that must land the same bytes. Needs the Metal adapter;
+//! never skipped.
 
 mod common;
 
@@ -22,7 +23,7 @@ const PALETTE: [Color; 4] = [
 ];
 
 /// Overlapping snapped quads with fractional edges, palette and literal
-/// fills, partly off the target; and a shadow quad, which draws nothing.
+/// fills, partly off the target.
 fn scene(scale: f32) -> (Mirror, Vec<([f32; 4], Color)>) {
     let quads = [
         (
@@ -47,20 +48,10 @@ fn scene(scale: f32) -> (Mirror, Vec<([f32; 4], Color)>) {
             QuadRec::new(rect, fill, RowIndex::ZERO).with_common_flags(flags::SNAP)
         })
         .collect();
-    let shadow = QuadRec::shadow(
-        [0.0, 0.0, 48.0, 36.0],
-        Paint::slot(1),
-        2.0,
-        0.0,
-        RowIndex::ZERO,
-    );
     let mirror = Mirror {
         // Two segments, keyed in reverse of their index: key order is
         // painter's order.
-        segments: vec![
-            records[3..].to_vec(),
-            [&records[..3], &[shadow][..]].concat(),
-        ],
+        segments: vec![records[3..].to_vec(), records[..3].to_vec()],
         keys: vec![20, 10],
         palette: PALETTE.map(PaletteEntry::from_color).to_vec(),
         root: root_row(scale, DX, DY),

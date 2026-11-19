@@ -1,0 +1,256 @@
+//! Lines against tiny-skia through `kui-oracle`: widths, caps, snapping,
+//! pixel-fixed widths and dashes. Every scene runs at 1x and 2x (and the
+//! pixel-fixed one at 0.37x and 3.1x too). Needs the Metal adapter; never
+//! skipped.
+
+mod common;
+
+use common::{OracleScene, root_row};
+use kui_oracle::{Item, OracleReport, OracleTolerance};
+use kui_records::{LineCap, LineRec, Paint, PaletteEntry, RowIndex, flags};
+use kui_types::Color;
+
+const SCALES: [f32; 2] = [1.0, 2.0];
+
+fn palette() -> Vec<PaletteEntry> {
+    [
+        Color::rgb(0, 0, 0),
+        Color::rgb(30, 90, 200),
+        Color::rgb(250, 200, 10),
+        Color::rgba(200, 40, 160, 160),
+    ]
+    .map(PaletteEntry::from_color)
+    .to_vec()
+}
+
+fn scene(width: u32, height: u32, scale: f32) -> OracleScene {
+    OracleScene::new(
+        (width as f32 * scale).ceil() as u32,
+        (height as f32 * scale).ceil() as u32,
+        root_row(scale, 0.0, 0.0),
+        palette(),
+    )
+}
+
+fn line(a: [f32; 2], b: [f32; 2], width: f32, cap: LineCap) -> LineRec {
+    LineRec::new(a, b, width, Paint::slot(1), RowIndex::ZERO).with_cap(cap)
+}
+
+fn check(
+    name: &str,
+    tolerance: OracleTolerance,
+    scales: &[f32],
+    scenes: impl Fn(f32) -> OracleScene,
+) {
+    let mut all = OracleReport {
+        passed: true,
+        ..OracleReport::default()
+    };
+    for &scale in scales {
+        let report = scenes(scale).compare(&format!("{name} at {scale}x"), tolerance);
+        all.merge(&report);
+    }
+    println!("{name}, every scale: {all}");
+    assert!(all.passed, "{name}: {all}");
+}
+
+#[test]
+fn line_f45_two_point_horizontal() {
+    for scale in SCALES {
+        let mut scene = scene(130, 40, scale);
+        scene.push([Item::Line(line(
+            [10.0, 20.0],
+            [110.0, 20.0],
+            10.0,
+            LineCap::Butt,
+        ))]);
+        let frame = scene.render();
+        let solid = [30, 90, 200, 255];
+        let full = frame.pixels().filter(|p| p.0 == solid).count();
+        let drawn = frame.pixels().filter(|p| p.0[3] > 0).count();
+        let side = scale as usize;
+        assert_eq!(
+            (full, drawn),
+            (100 * 10 * side * side, 100 * 10 * side * side),
+            "at {scale}x the line covers exactly its 100 x 10 pixels"
+        );
+        let report = scene.oracle().compare(&frame, OracleTolerance::EXACT);
+        assert!(report.passed, "at {scale}x: {report}");
+    }
+}
+
+#[test]
+fn line_axis_and_pixel_ends() {
+    check(
+        "line_axis_and_pixel_ends",
+        OracleTolerance::LINE_EDGES,
+        &SCALES,
+        |scale| {
+            let mut scene = scene(160, 120, scale);
+            let mut items = Vec::new();
+            for (index, width) in [1.0, 2.0, 3.0, 1.5, 2.5, 6.0, 0.6].into_iter().enumerate() {
+                let y = 8.0 + index as f32 * 9.0 + 0.3;
+                items.push(line([10.0, y], [70.0, y], width, LineCap::Butt));
+                let x = 90.0 + index as f32 * 9.0 + 0.7;
+                items.push(line([x, 5.0], [x, 60.0], width, LineCap::Butt));
+            }
+            // Square caps whose ends still land on pixel edges.
+            items.push(line([11.0, 80.0], [69.0, 80.0], 2.0, LineCap::Square));
+            items.push(line([150.0, 71.0], [150.0, 115.0], 4.0, LineCap::Square));
+            // Snapped: whole-pixel widths, centred on pixel centres or edges.
+            for (index, width) in [1.0, 2.0, 3.0, 1.4].into_iter().enumerate() {
+                let y = 90.0 + index as f32 * 7.0 + 0.4;
+                items.push(
+                    line([10.2, y], [80.7, y], width, LineCap::Butt).with_common_flags(flags::SNAP),
+                );
+                let x = 100.0 + index as f32 * 9.0 + 0.6;
+                items.push(
+                    line([x, 70.3], [x, 118.6], width, LineCap::Butt)
+                        .with_common_flags(flags::SNAP),
+                );
+            }
+            scene.push(items.into_iter().map(Item::Line));
+            scene
+        },
+    );
+}
+
+/// Segments fanning out at angles that are not multiples of 45 degrees, from
+/// off-grid starts, with widths from a hairline to 6.
+fn diagonals(scale: f32, cap: LineCap) -> OracleScene {
+    let mut scene = scene(200, 150, scale);
+    let mut items = Vec::new();
+    let widths = [0.7, 1.0, 1.6, 2.3, 3.0, 4.5, 6.0];
+    for (index, degrees) in [3.0f32, 17.0, 30.0, 45.0, 52.5, 71.0, 88.0, 112.0, 151.0]
+        .into_iter()
+        .enumerate()
+    {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let start = [
+            12.37 + index as f32 * 19.1,
+            20.61 + (index % 3) as f32 * 2.3,
+        ];
+        let length = 60.0 + index as f32 * 3.7;
+        let end = [start[0] + cos * length * 0.4, start[1] + sin * length];
+        let width = widths[index % widths.len()];
+        items.push(Item::Line(line(start, end, width, cap)));
+    }
+    scene.push(items);
+    scene
+}
+
+#[test]
+fn line_diagonal_and_off_grid_ends() {
+    for cap in [LineCap::Butt, LineCap::Square] {
+        check(
+            &format!("line_diagonal_and_off_grid_ends ({cap:?})"),
+            OracleTolerance::LINE_ENDS,
+            &SCALES,
+            |scale| diagonals(scale, cap),
+        );
+    }
+}
+
+#[test]
+fn line_pixel_fixed_under_scale() {
+    // The same pixel-fixed 3 px line under each row scale: its device width
+    // stays 3, so the summed coverage down one column is 3.
+    for scale in [0.37, 1.0, 2.0, 3.1] {
+        // The target is 100 x 60 device pixels whatever the scale.
+        let mut scene = OracleScene::new(100, 60, root_row(scale, 0.0, 0.0), palette());
+        let local = |v: f32| v / scale;
+        scene.push([Item::Line(
+            line(
+                [local(10.0), local(20.3)],
+                [local(90.0), local(20.3)],
+                3.0,
+                LineCap::Butt,
+            )
+            .with_common_flags(flags::PIXEL_FIXED),
+        )]);
+        let frame = scene.render();
+        let column: f32 = (0..frame.height())
+            .map(|y| f32::from(frame.get_pixel(50, y).0[3]) / 255.0)
+            .sum();
+        assert!(
+            (column - 3.0).abs() < 0.02,
+            "at {scale}x the device width is {column}, not 3"
+        );
+        let report = scene.oracle().compare(&frame, OracleTolerance::LINE_EDGES);
+        println!("line_pixel_fixed_under_scale at {scale}x: {report}");
+        assert!(report.passed, "at {scale}x: {report}");
+    }
+}
+
+#[test]
+fn line_caps_and_dashes() {
+    // Axis-aligned dashes whose ends land on pixel edges (butt and square
+    // caps, widths of whole pixels, dash lengths whole too): LINE_EDGES.
+    check(
+        "line_caps_and_dashes (on pixel edges)",
+        OracleTolerance::LINE_EDGES,
+        &SCALES,
+        |scale| {
+            let mut scene = scene(180, 100, scale);
+            let mut items = Vec::new();
+            for (row, cap) in [LineCap::Butt, LineCap::Square].into_iter().enumerate() {
+                for dash in 0..4u8 {
+                    let y = 10.0 + (row * 4 + usize::from(dash)) as f32 * 10.0;
+                    items.push(Item::Line(
+                        line([10.0, y], [170.0, y], 2.0, cap).with_dash(dash),
+                    ));
+                }
+            }
+            scene.push(items);
+            scene
+        },
+    );
+    // Round caps, and dashes at an angle: LINE_ENDS.
+    check(
+        "line_caps_and_dashes (round and angled)",
+        OracleTolerance::LINE_ENDS,
+        &SCALES,
+        |scale| {
+            let mut scene = scene(180, 140, scale);
+            let mut items = Vec::new();
+            for dash in 0..4u8 {
+                let y = 10.3 + f32::from(dash) * 11.0;
+                items.push(Item::Line(
+                    line([10.4, y], [170.2, y], 3.0, LineCap::Round).with_dash(dash),
+                ));
+            }
+            for (index, cap) in [LineCap::Butt, LineCap::Square, LineCap::Round]
+                .into_iter()
+                .enumerate()
+            {
+                for dash in 1..4u8 {
+                    let x = 10.0 + (index * 3 + usize::from(dash) - 1) as f32 * 18.3;
+                    items.push(Item::Line(
+                        line([x, 60.2], [x + 14.0, 132.7], 2.5, cap).with_dash(dash),
+                    ));
+                }
+            }
+            // A line whose ends meet draws its cap: nothing, a square, a disc.
+            items.push(Item::Line(line(
+                [20.0, 50.0],
+                [20.0, 50.0],
+                6.0,
+                LineCap::Butt,
+            )));
+            items.push(Item::Line(line(
+                [40.5, 50.5],
+                [40.5, 50.5],
+                6.0,
+                LineCap::Square,
+            )));
+            items.push(Item::Line(line(
+                [60.3, 50.2],
+                [60.3, 50.2],
+                6.0,
+                LineCap::Round,
+            )));
+            scene.push(items);
+            scene
+        },
+    );
+}

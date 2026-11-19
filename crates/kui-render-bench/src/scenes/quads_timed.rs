@@ -1,8 +1,12 @@
-//! R1a's quad scenes in the `--scene` registry, drawn by the renderer and
-//! timed by the harness: `quads/{1k,145k}/{static,tick}`.
+//! The renderer's grid scenes in the `--scene` registry, drawn by the
+//! renderer and timed by the harness.
+//!
+//! R1a's `quads/{1k,145k}/{static,tick}`, and R2a's
+//! `rrect/145k/{static,tick}` (today's renderer's recorded scene, which
+//! R2a's 1.10x GPU bar compares against) and `lines/50k/{static,tick}`.
 //!
 //! Each scene is one [`WindowRenderer`] on its own [`DeviceShared`],
-//! drawing [`QuadGrid`] into kui-render's retained target (3024 × 1964,
+//! drawing a [`SceneGrid`] into kui-render's retained target (3024 × 1964,
 //! `Bgra8UnormSrgb`, a drawable's byte order; there is no drawable pass
 //! yet). The FULL frame is
 //! drawn and completed when the scene opens; each measured frame then
@@ -29,7 +33,9 @@ use std::sync::Arc;
 use kui_records::FrameDelta;
 use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, WindowConfig, WindowRenderer};
 
-use super::quads::{self, GridSize, Phase, QuadGrid};
+use super::SceneGrid;
+use super::lines::LineGrid;
+use super::quads::{self, GridSize, Phase, QuadGrid, QuadStyle};
 use crate::counters::Region;
 use crate::gpu::OpenError;
 use crate::harness::{FrameCx, OpenCx, Scene, SceneEntry};
@@ -55,29 +61,60 @@ pub static SCENES: &[SceneEntry] = &[
         about: "R1a's 145,000 flat quads, 100 single-quad rewrites a frame",
         open: |cx| open(cx, GridSize::K145, Phase::Tick),
     },
+    SceneEntry {
+        name: "rrect/145k/static",
+        about: "145,000 rounded quads (1 pt corners), today's renderer's recorded scene, an empty delta each frame",
+        open: |cx| open_grid(cx, rounded(), Phase::Static),
+    },
+    SceneEntry {
+        name: "rrect/145k/tick",
+        about: "145,000 rounded quads (1 pt corners), 100 single-quad rewrites a frame",
+        open: |cx| open_grid(cx, rounded(), Phase::Tick),
+    },
+    SceneEntry {
+        name: "lines/50k/static",
+        about: "50,000 pixel-fixed, snapped chart-grid lines 2-6 px wide, an empty delta each frame",
+        open: |cx| open_grid(cx, Box::new(LineGrid::new()), Phase::Static),
+    },
+    SceneEntry {
+        name: "lines/50k/tick",
+        about: "50,000 chart-grid lines, 100 single-line rewrites a frame",
+        open: |cx| open_grid(cx, Box::new(LineGrid::new()), Phase::Tick),
+    },
 ];
 
-struct QuadScene {
+fn rounded() -> Box<dyn SceneGrid> {
+    Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded))
+}
+
+struct GridScene {
     shared: Arc<DeviceShared>,
     window: WindowRenderer,
     target: RetainedTarget,
-    grid: QuadGrid,
+    grid: Box<dyn SceneGrid>,
     delta: FrameDelta,
     phase: Phase,
 }
 
 fn open(cx: &OpenCx, size: GridSize, phase: Phase) -> Result<Box<dyn Scene>, OpenError> {
+    open_grid(cx, Box::new(QuadGrid::new(size)), phase)
+}
+
+fn open_grid(
+    cx: &OpenCx,
+    grid: Box<dyn SceneGrid>,
+    phase: Phase,
+) -> Result<Box<dyn Scene>, OpenError> {
     let retained = cx.retained;
     if (retained.width, retained.height) != quads::TARGET || !retained.format.is_srgb() {
         return Err(OpenError::Other(format!(
-            "the quad scenes draw only into kui-render's sRGB retained target at {} x {}",
+            "the grid scenes draw only into kui-render's sRGB retained target at {} x {}",
             quads::TARGET.0,
             quads::TARGET.1
         )));
     }
     let shared = DeviceShared::new(&DeviceOptions::from_env())
         .map_err(|error| OpenError::NoAdapter(error.to_string()))?;
-    let grid = QuadGrid::new(size);
     let config = WindowConfig {
         gpu_timing_frames: 0,
         ..grid.config()
@@ -89,7 +126,7 @@ fn open(cx: &OpenCx, size: GridSize, phase: Phase) -> Result<Box<dyn Scene>, Ope
     while !window.poll_completion() {
         std::thread::yield_now();
     }
-    Ok(Box::new(QuadScene {
+    Ok(Box::new(GridScene {
         shared,
         window,
         target,
@@ -99,7 +136,7 @@ fn open(cx: &OpenCx, size: GridSize, phase: Phase) -> Result<Box<dyn Scene>, Ope
     }))
 }
 
-impl Scene for QuadScene {
+impl Scene for GridScene {
     fn passes(&self) -> &'static [&'static str] {
         &["full redraw"]
     }

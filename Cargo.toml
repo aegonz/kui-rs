@@ -23,6 +23,7 @@ kui-dashboard = { path = "crates/kui-dashboard" }
 kui-frame = { path = "crates/kui-frame" }
 kui-host = { path = "crates/kui-host" }
 kui-macros = { path = "crates/kui-macros" }
+kui-oracle = { path = "crates/kui-oracle" }
 kui-records = { path = "crates/kui-records" }
 kui-render = { path = "crates/kui-render" }
 kui-test = { path = "crates/kui-test" }

@@ -1,0 +1,442 @@
+//! A quad record as tiny-skia covers it: the rounded rect, its inset
+//! border ring, or its blurred shadow, in device pixels under its row.
+//!
+//! The device-space shape is derived as the renderer's vertex shader
+//! derives it (`kui-render/src/shaders/quad.wgsl`): the row's affine moves
+//! the rect's centre, its columns give the quad's axes and their lengths
+//! the scale; radii and borders scale by the smaller of the two, unless the
+//! record is pixel-fixed; a snapped record's edges go to the nearest pixel
+//! edge (halves up), and its border to whole pixels (halves up, at least
+//! one). Rows that shear are not covered: the frame's axes are taken as
+//! perpendicular, as paint makes them.
+
+use kui_records::{QuadRec, QuadVariant, RowResolved, f16, flags};
+use resvg::tiny_skia::{FillRule, Mask, Path, PathBuilder, Transform};
+
+use crate::canvas::{Coverage, PixelRect};
+
+/// The control-point distance of a cubic that draws a quarter circle, per
+/// unit of radius.
+const KAPPA: f32 = 0.552_284_8;
+
+/// How a quad's edge is drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Edge {
+    /// Anti-aliased.
+    Soft,
+    /// On the pixel grid, no anti-aliasing: a snapped quad without radii.
+    Hard,
+    /// Blurred by a Gaussian of this sigma, in device pixels.
+    Shadow(f32),
+}
+
+/// A quad in device pixels: its frame and what is drawn in it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct QuadShape {
+    /// The centre.
+    pub(crate) centre: [f32; 2],
+    /// The quad's unit x and y axes.
+    pub(crate) axes: [[f32; 2]; 2],
+    /// Half the width and height along those axes.
+    pub(crate) half: [f32; 2],
+    /// Corner radii: top left, top right, bottom right, bottom left.
+    pub(crate) radii: [f32; 4],
+    /// The border's width; 0 is none.
+    pub(crate) border: f32,
+    pub(crate) edge: Edge,
+}
+
+fn snap(v: f32) -> f32 {
+    (v + 0.5).floor()
+}
+
+/// The shape `quad` draws under `row`, or `None` for one that draws
+/// nothing (a reserved variant, no area, or a row that collapses it).
+pub(crate) fn shape(quad: &QuadRec, row: &RowResolved) -> Option<QuadShape> {
+    let variant = quad.variant()?;
+    let [ex, ey, t] = row.affine;
+    let scale = [ex[0].hypot(ex[1]), ey[0].hypot(ey[1])];
+    if !(scale[0] > 0.0 && scale[1] > 0.0) {
+        return None;
+    }
+    let axes = [
+        [ex[0] / scale[0], ex[1] / scale[0]],
+        [ey[0] / scale[1], ey[1] / scale[1]],
+    ];
+    let s = scale[0].min(scale[1]);
+    let fixed = quad.flags() & flags::PIXEL_FIXED != 0;
+    let local = |v: f32| if fixed { v } else { v * s };
+    let [x0, y0, x1, y1] = quad.rect;
+    let (lo, hi) = ([x0.min(x1), y0.min(y1)], [x0.max(x1), y0.max(y1)]);
+    let mid = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5];
+    let mut centre = [
+        ex[0] * mid[0] + ey[0] * mid[1] + t[0],
+        ex[1] * mid[0] + ey[1] * mid[1] + t[1],
+    ];
+    let mut half = [
+        (hi[0] - lo[0]) * 0.5 * scale[0],
+        (hi[1] - lo[1]) * 0.5 * scale[1],
+    ];
+    let mut radii = quad.radii_f32().map(|r| r.max(0.0) * s);
+    let mut border = local(quad.border_w.max(0.0));
+    let mut edge = Edge::Soft;
+    if variant == QuadVariant::Shadow {
+        let (sigma, spread) = f16::unpack2(quad.aux);
+        let spread = local(spread);
+        half = half.map(|h| (h + spread).max(0.0));
+        radii = radii.map(|r| if r > 0.0 { (r + spread).max(0.0) } else { 0.0 });
+        border = 0.0;
+        edge = Edge::Shadow(local(sigma.abs()));
+    } else if quad.flags() & flags::SNAP != 0 {
+        // The device box's half extents (a quarter turn swaps the frame's
+        // axes), snapped, and turned back into the frame's.
+        let [ux, uy] = axes;
+        let ext = [
+            half[0] * ux[0].abs() + half[1] * uy[0].abs(),
+            half[0] * ux[1].abs() + half[1] * uy[1].abs(),
+        ];
+        let a = [snap(centre[0] - ext[0]), snap(centre[1] - ext[1])];
+        let b = [snap(centre[0] + ext[0]), snap(centre[1] + ext[1])];
+        centre = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+        let snapped = [(b[0] - a[0]) * 0.5, (b[1] - a[1]) * 0.5];
+        half = [
+            snapped[0] * ux[0].abs() + snapped[1] * ux[1].abs(),
+            snapped[0] * uy[0].abs() + snapped[1] * uy[1].abs(),
+        ];
+        if border > 0.0 {
+            border = snap(border).max(1.0);
+        }
+        if radii == [0.0; 4] {
+            edge = Edge::Hard;
+        }
+    }
+    if !(half[0] > 0.0 && half[1] > 0.0) {
+        return None;
+    }
+    Some(QuadShape {
+        centre,
+        axes,
+        half,
+        radii,
+        border,
+        edge,
+    })
+}
+
+impl QuadShape {
+    /// The map from the quad's frame (centred, along its axes) to device
+    /// pixels.
+    fn transform(&self) -> Transform {
+        let [ux, uy] = self.axes;
+        Transform::from_row(ux[0], ux[1], uy[0], uy[1], self.centre[0], self.centre[1])
+    }
+
+    /// The device box the quad's frame `[-reach - half, reach + half]`
+    /// covers.
+    fn bounds(&self, reach: f32) -> [f32; 4] {
+        let [ux, uy] = self.axes;
+        let ext = [
+            (self.half[0] + reach) * ux[0].abs() + (self.half[1] + reach) * uy[0].abs(),
+            (self.half[0] + reach) * ux[1].abs() + (self.half[1] + reach) * uy[1].abs(),
+        ];
+        [
+            self.centre[0] - ext[0],
+            self.centre[1] - ext[1],
+            self.centre[0] + ext[0],
+            self.centre[1] + ext[1],
+        ]
+    }
+
+    /// Whether the border leaves an inside to fill.
+    fn has_inside(&self) -> bool {
+        self.half[0] > self.border && self.half[1] > self.border
+    }
+
+    /// The outline's coverage, and the inside's (the outline less the
+    /// border ring), within `frame`.
+    pub(crate) fn coverages(&self, frame: PixelRect) -> (Coverage, Coverage) {
+        let area = PixelRect::touched_by(self.bounds(1.0)).outset(1);
+        // A hard edge is sampled at pixel centres, as the shader tests it.
+        let smooth = self.edge != Edge::Hard;
+        let cover = |path: &Path| fill(path, self.transform(), area, frame, smooth);
+        let outer = rounded_rect(self.half, self.radii).map_or_else(Coverage::empty, |p| cover(&p));
+        if self.border <= 0.0 {
+            return (outer.clone(), outer);
+        }
+        let inner = if self.has_inside() {
+            let half = self.half.map(|h| h - self.border);
+            let radii = self.radii.map(|r| (r - self.border).max(0.0));
+            rounded_rect(half, radii).map_or_else(Coverage::empty, |p| cover(&p))
+        } else {
+            Coverage::empty()
+        };
+        (outer, inner)
+    }
+
+    /// The shadow's coverage: the shape's, blurred by `sigma`.
+    pub(crate) fn shadow(&self, sigma: f32, frame: PixelRect) -> Coverage {
+        let reach = (4.0 * sigma).ceil().max(1.0);
+        let area = PixelRect::touched_by(self.bounds(reach)).outset(2);
+        let sharp = rounded_rect(self.half, self.radii).map_or_else(Coverage::empty, |p| {
+            fill(&p, self.transform(), area, area, true)
+        });
+        blur(&sharp, sigma, area).clipped(frame)
+    }
+}
+
+impl Coverage {
+    fn clipped(&self, frame: PixelRect) -> Self {
+        let area = self.area().intersect(frame);
+        let mut out = Self::zeroed(area);
+        for y in area.top..area.bottom {
+            for x in area.left..area.right {
+                out.set(x, y, self.at(x, y));
+            }
+        }
+        out
+    }
+}
+
+/// tiny-skia's coverage of `path` under `transform`, over `area` cut to
+/// `frame`: anti-aliased when `smooth`, else 0 or 1 by pixel centre.
+fn fill(
+    path: &Path,
+    transform: Transform,
+    area: PixelRect,
+    frame: PixelRect,
+    smooth: bool,
+) -> Coverage {
+    let area = area.intersect(frame);
+    if area.is_empty() {
+        return Coverage::empty();
+    }
+    let Some(mut mask) = Mask::new(area.width() as u32, area.height() as u32) else {
+        return Coverage::empty();
+    };
+    let shifted = transform.post_translate(-area.left as f32, -area.top as f32);
+    mask.fill_path(path, FillRule::Winding, smooth, shifted);
+    let mut coverage = Coverage::zeroed(area);
+    for (index, value) in mask.data().iter().enumerate() {
+        let x = area.left + index as i32 % area.width();
+        let y = area.top + index as i32 / area.width();
+        coverage.set(x, y, f32::from(*value) / 255.0);
+    }
+    coverage
+}
+
+/// A separable Gaussian of `sigma` over `source`, its weights sampled at
+/// whole pixels to four sigma and normalised.
+fn blur(source: &Coverage, sigma: f32, area: PixelRect) -> Coverage {
+    if sigma < 0.25 {
+        return source.clone();
+    }
+    let reach = (4.0 * sigma).ceil() as i32;
+    let raw: Vec<f32> = (-reach..=reach)
+        .map(|k| (-(k * k) as f32 / (2.0 * sigma * sigma)).exp())
+        .collect();
+    let sum: f32 = raw.iter().sum();
+    let weights: Vec<f32> = raw.iter().map(|w| w / sum).collect();
+    let pass = |from: &Coverage, step: [i32; 2]| {
+        let mut out = Coverage::zeroed(area);
+        for y in area.top..area.bottom {
+            for x in area.left..area.right {
+                let value: f32 = (-reach..=reach)
+                    .zip(&weights)
+                    .map(|(k, w)| from.at(x + k * step[0], y + k * step[1]) * w)
+                    .sum();
+                out.set(x, y, value);
+            }
+        }
+        out
+    };
+    pass(&pass(source, [1, 0]), [0, 1])
+}
+
+/// A rounded rect centred on the origin, `half` its half size; each radius
+/// clamped to half the shorter side, as the renderer clamps it.
+pub(crate) fn rounded_rect(half: [f32; 2], radii: [f32; 4]) -> Option<Path> {
+    let limit = half[0].min(half[1]).max(0.0);
+    let [tl, tr, br, bl] = radii.map(|r| r.clamp(0.0, limit));
+    let (left, top, right, bottom) = (-half[0], -half[1], half[0], half[1]);
+    let short = |radius: f32| radius * (1.0 - KAPPA);
+    let mut builder = PathBuilder::new();
+    builder.move_to(left + tl, top);
+    builder.line_to(right - tr, top);
+    if tr > 0.0 {
+        builder.cubic_to(
+            right - short(tr),
+            top,
+            right,
+            top + short(tr),
+            right,
+            top + tr,
+        );
+    }
+    builder.line_to(right, bottom - br);
+    if br > 0.0 {
+        builder.cubic_to(
+            right,
+            bottom - short(br),
+            right - short(br),
+            bottom,
+            right - br,
+            bottom,
+        );
+    }
+    builder.line_to(left + bl, bottom);
+    if bl > 0.0 {
+        builder.cubic_to(
+            left + short(bl),
+            bottom,
+            left,
+            bottom - short(bl),
+            left,
+            bottom - bl,
+        );
+    }
+    builder.line_to(left, top + tl);
+    if tl > 0.0 {
+        builder.cubic_to(left, top + short(tl), left + short(tl), top, left + tl, top);
+    }
+    builder.close();
+    builder.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use kui_records::{Paint, RowIndex, RowLocal};
+
+    use super::*;
+
+    fn row(scale: f32, dx: f32, dy: f32) -> RowResolved {
+        RowResolved::new(
+            [[scale, 0.0], [0.0, scale], [dx, dy]],
+            1.0,
+            RowLocal::NO_CLIP,
+            RowResolved::UNCLIPPED_BOX,
+        )
+    }
+
+    #[test]
+    fn a_snapped_quad_without_radii_is_hard_and_rounds_halves_up() {
+        let quad = QuadRec::new([0.5, 1.25, 4.5, 3.0], Paint::slot(1), RowIndex::ZERO)
+            .with_border(Paint::slot(2), 0.4)
+            .with_common_flags(flags::SNAP);
+        let snapped = shape(&quad, &row(1.0, 0.0, 0.0)).expect("drawn");
+        assert_eq!(snapped.edge, Edge::Hard);
+        // Edges 0.5 -> 1, 1.25 -> 1, 4.5 -> 5, 3 -> 3.
+        assert_eq!((snapped.centre, snapped.half), ([3.0, 2.0], [2.0, 1.0]));
+        assert_eq!(snapped.border, 1.0, "a thin snapped border is one pixel");
+        let rounded = shape_of(quad.with_radii([1.0; 4]));
+        assert_eq!(rounded.edge, Edge::Soft);
+        let wide = quad.with_border(Paint::slot(2), 2.5);
+        assert_eq!(
+            shape(&wide, &row(1.0, 0.0, 0.0)).expect("drawn").border,
+            3.0
+        );
+        // A quarter turn: the frame's x axis is the device's y. The device
+        // box x 7..8.75, y 0.5..4.5 snaps to 7..9, 1..5.
+        let turned = RowResolved::new(
+            [[0.0, 1.0], [-1.0, 0.0], [10.0, 0.0]],
+            1.0,
+            RowLocal::NO_CLIP,
+            RowResolved::UNCLIPPED_BOX,
+        );
+        let turned = shape(&quad, &turned).expect("drawn");
+        assert_eq!((turned.centre, turned.half), ([8.0, 3.0], [2.0, 1.0]));
+        let empty = QuadRec::new([1.0, 1.0, 1.0, 4.0], Paint::slot(1), RowIndex::ZERO);
+        assert!(shape(&empty, &row(1.0, 0.0, 0.0)).is_none(), "no area");
+    }
+
+    fn shape_of(quad: QuadRec) -> QuadShape {
+        shape(&quad, &row(2.0, 1.0, 0.0)).expect("drawn")
+    }
+
+    #[test]
+    fn scale_moves_the_centre_and_grows_everything_but_fixed_widths() {
+        let quad = QuadRec::new([0.0, 0.0, 10.0, 4.0], Paint::slot(1), RowIndex::ZERO)
+            .with_radii([1.0, 2.0, 3.0, 4.0])
+            .with_border(Paint::slot(2), 1.5);
+        let shape = shape_of(quad);
+        assert_eq!((shape.centre, shape.half), ([11.0, 4.0], [10.0, 4.0]));
+        assert_eq!(shape.radii, [2.0, 4.0, 6.0, 8.0]);
+        assert_eq!(shape.border, 3.0);
+        assert_eq!(
+            shape_of(quad.with_common_flags(flags::PIXEL_FIXED)).border,
+            1.5
+        );
+        let shadow = QuadRec::shadow(
+            [0.0, 0.0, 10.0, 4.0],
+            Paint::slot(1),
+            2.0,
+            1.0,
+            RowIndex::ZERO,
+        );
+        let shadow = shape_of(shadow.with_radii([1.0, 0.0, 0.0, 0.0]));
+        assert_eq!(shadow.edge, Edge::Shadow(4.0));
+        assert_eq!(
+            (shadow.half, shadow.radii),
+            ([12.0, 6.0], [4.0, 0.0, 0.0, 0.0])
+        );
+    }
+
+    #[test]
+    fn a_ring_and_its_inside_split_the_outline() {
+        let quad = QuadRec::new([0.0, 0.0, 10.0, 10.0], Paint::slot(1), RowIndex::ZERO)
+            .with_border(Paint::slot(2), 2.0);
+        let frame = PixelRect::frame(12, 12);
+        let (outer, inner) = shape(&quad, &row(1.0, 0.0, 0.0))
+            .expect("drawn")
+            .coverages(frame);
+        assert_eq!((outer.at(1, 5), inner.at(1, 5)), (1.0, 0.0));
+        assert_eq!((outer.at(5, 5), inner.at(5, 5)), (1.0, 1.0));
+        assert_eq!(outer.at(10, 5), 0.0);
+    }
+
+    #[test]
+    fn a_shadow_spreads_past_its_rect_and_halves_at_its_edge() {
+        let quad = QuadRec::shadow(
+            [10.0, 10.0, 30.0, 30.0],
+            Paint::slot(1),
+            3.0,
+            0.0,
+            RowIndex::ZERO,
+        );
+        let shape = shape(&quad, &row(1.0, 0.0, 0.0)).expect("drawn");
+        let coverage = shape.shadow(3.0, PixelRect::frame(40, 40));
+        assert!(
+            (coverage.at(20, 20) - 1.0).abs() < 0.01,
+            "{}",
+            coverage.at(20, 20)
+        );
+        // The pixel straddling the edge at x = 10 sits at about half.
+        let edge = (coverage.at(9, 20) + coverage.at(10, 20)) * 0.5;
+        assert!((edge - 0.5).abs() < 0.02, "{edge}");
+        assert!(coverage.at(2, 20) > 0.0 && coverage.at(2, 20) < 0.05);
+    }
+
+    #[test]
+    fn each_radius_rounds_its_own_corner() {
+        let corners = [(0, 0), (9, 0), (9, 9), (0, 9)];
+        for (rounded, corner) in corners.iter().enumerate() {
+            let mut radii = [0.0; 4];
+            radii[rounded] = 4.0;
+            let path = rounded_rect([5.0, 5.0], radii).expect("a path");
+            let coverage = fill(
+                &path,
+                Transform::from_translate(5.0, 5.0),
+                PixelRect::frame(10, 10),
+                PixelRect::frame(10, 10),
+                true,
+            );
+            for pixel in &corners {
+                let expected = if pixel == corner { 0.0 } else { 1.0 };
+                assert_eq!(
+                    coverage.at(pixel.0, pixel.1),
+                    expected,
+                    "{radii:?} {pixel:?}"
+                );
+            }
+        }
+    }
+}
