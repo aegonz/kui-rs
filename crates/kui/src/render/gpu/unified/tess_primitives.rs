@@ -377,9 +377,9 @@ impl UnifiedRenderer {
         let (base_x, base_y) = Self::compute_glyph_run_origin(text, &shaped_text, scale_factor);
         let color = color_to_linear(text.style.color);
 
-        for run in &shaped_text.glyph_runs {
-            for glyph in &run.glyphs {
-                let physical = crate::text::physical(glyph, (base_x, base_y + run.line_y));
+        for run in shaped_text.glyph_runs() {
+            for glyph in run.glyphs() {
+                let physical = crate::text::physical(glyph, (base_x, base_y + run.line_y()));
                 let Some(sprite) = self.resolve_glyph_sprite(&physical) else {
                     continue;
                 };
@@ -435,11 +435,11 @@ impl UnifiedRenderer {
         let effective_scale = text.transform.scale_factor() * scale_factor;
         let local_text_size = if effective_scale > 0.0 {
             Size::new(
-                shaped_text.size.width / effective_scale,
-                shaped_text.size.height / effective_scale,
+                shaped_text.size().width / effective_scale,
+                shaped_text.size().height / effective_scale,
             )
         } else {
-            shaped_text.size
+            shaped_text.size()
         };
         let local_bounds = text.layout_bounds_for_size(local_text_size);
         let world_bounds = if text.transform.is_identity() {
@@ -500,7 +500,7 @@ impl UnifiedRenderer {
     ) -> (f32, f32) {
         use crate::layout::Align;
 
-        let text_size = shaped.size;
+        let text_size = shaped.size();
 
         let x = match align.horizontal() {
             Align::Min => bounds.left(),

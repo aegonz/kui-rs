@@ -59,9 +59,9 @@ pub fn placed_text_glyphs(
     let mut system = crate::text::lock_text_system(text_system);
     let rasters = GlyphRasterCache::new();
     let mut glyphs = Vec::new();
-    for run in &shaped.glyph_runs {
-        for glyph in &run.glyphs {
-            let physical = crate::text::physical(glyph, (base_x, base_y + run.line_y));
+    for run in shaped.glyph_runs() {
+        for glyph in run.glyphs() {
+            let physical = crate::text::physical(glyph, (base_x, base_y + run.line_y()));
             let Some(raster) =
                 rasters.get_or_rasterize(system.cosmic_font_system_mut(), physical.cache_key)
             else {

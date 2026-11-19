@@ -573,30 +573,52 @@ fn measure_buffer(buffer: &Buffer, max_lines: u32, letter_spacing: f32) -> Size 
 }
 
 fn caret_offsets_from_layout(text: &str, buffer: &Buffer) -> Vec<f32> {
-    use crate::separators::guarded_byte_index;
-
     let grapheme_count = UnicodeSegmentation::graphemes(text, true).count();
     let mut offsets = Vec::with_capacity(grapheme_count + 1);
+    push_caret_stops(text, &mut offsets, |byte_index| {
+        caret_x_for_byte_index(buffer, byte_index)
+    });
+    offsets
+}
+
+/// Push one caret stop per grapheme boundary of `text`, start and end
+/// included, reading each through `caret_x` at its byte index in the
+/// guarded text.
+pub(crate) fn push_caret_stops(
+    text: &str,
+    out: &mut Vec<f32>,
+    mut caret_x: impl FnMut(usize) -> f32,
+) {
+    use crate::separators::guarded_byte_index;
+
     // GPU-17: the buffer holds the guarded text, where each separator is
     // one byte, so each stop is read at its guarded byte index. The guard
     // maps char by char, so that index grows by each grapheme's guarded
     // length: one walk over the text for all stops.
     let mut byte_index = 0;
     for grapheme in UnicodeSegmentation::graphemes(text, true) {
-        offsets.push(caret_x_for_byte_index(buffer, byte_index));
+        out.push(caret_x(byte_index));
         byte_index += guarded_byte_index(grapheme, grapheme.len());
     }
-    offsets.push(caret_x_for_byte_index(buffer, byte_index));
-
-    offsets
+    out.push(caret_x(byte_index));
 }
 
 fn caret_x_for_byte_index(buffer: &Buffer, byte_index: usize) -> f32 {
     let Some(run) = buffer.layout_runs().next() else {
         return 0.0;
     };
+    caret_x_in_line(run.glyphs.iter(), run.text, byte_index)
+}
 
-    for glyph in run.glyphs {
+/// The caret x at `byte_index` of `line_text` (the guarded text of the
+/// line `glyphs` lay out). A stop inside a cluster, such as a ligature,
+/// splits the cluster's advance by characters.
+pub(crate) fn caret_x_in_line<'a>(
+    glyphs: impl Iterator<Item = &'a cosmic_text::LayoutGlyph> + Clone,
+    line_text: &str,
+    byte_index: usize,
+) -> f32 {
+    for glyph in glyphs.clone() {
         if byte_index == glyph.start {
             return if glyph.level.is_rtl() {
                 glyph.x + glyph.w
@@ -606,7 +628,7 @@ fn caret_x_for_byte_index(buffer: &Buffer, byte_index: usize) -> f32 {
         }
 
         if byte_index > glyph.start && byte_index < glyph.end {
-            let cluster = &run.text[glyph.start..glyph.end];
+            let cluster = &line_text[glyph.start..glyph.end];
             let relative_index = byte_index - glyph.start;
             let before = cluster[..relative_index].chars().count();
             let total = cluster.chars().count().max(1);
@@ -628,7 +650,7 @@ fn caret_x_for_byte_index(buffer: &Buffer, byte_index: usize) -> f32 {
         }
     }
 
-    run.glyphs.last().map_or(0.0, |glyph| {
+    glyphs.last().map_or(0.0, |glyph| {
         if glyph.level.is_rtl() {
             glyph.x
         } else {
