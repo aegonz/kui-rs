@@ -22,8 +22,9 @@ use kui_canary::t1_cold::{BUILT_TRANSITIONS, run_cold_child, run_cold_tier, samp
 use kui_canary::t3::display::{DisplayChoice, describe};
 use kui_canary::t3::frames::write_frame_log;
 use kui_canary::t3::plant::Plant;
-use kui_canary::t3::{T3Config, run_t3};
+use kui_canary::t3::{T3Config, active_displays, run_t3};
 use kui_canary::weights::ReplicaWeights;
+use kui_perf_schema::Metric;
 use tracing_subscriber::EnvFilter;
 
 /// Counting allocator: T1 reports exact per-frame allocations.
@@ -114,7 +115,8 @@ enum Command {
         /// Open the window on this display: its system id
         /// (`CGDirectDisplayID`) or its UUID, as `kui-canary list` prints
         /// them. The window is centred on the display's visible frame (two
-        /// windows side by side, or offset); no system setting changes. By
+        /// windows side by side, or offset), its content shrunk to fit the
+        /// whole window inside that frame; no system setting changes. By
         /// default the system places the window. Either way the report
         /// says which display the window read back.
         #[arg(long)]
@@ -271,7 +273,7 @@ fn list() {
         println!("  {}{marker}", transition.name());
     }
     println!("displays (`t3 --display <id|uuid>`):");
-    let displays = kui::window::active_displays();
+    let displays = active_displays();
     if displays.is_empty() {
         println!("  none listed");
     }
@@ -442,6 +444,11 @@ fn t3(args: &T3Args<'_>) -> Result<()> {
     ));
     write_canary_report(&path, &report)?;
     eprintln!("kui-canary: T3 {} -> {}", script.label(), path.display());
+    if let Metric::Measured(extras) = &report.windowed
+        && let Some(note) = extras.off_grid.note()
+    {
+        eprintln!("kui-canary: T3 {}: {note}", script.label());
+    }
     if let (Some(frames_out), Some(frames)) = (frames_out, &run.frames) {
         write_frame_log(frames_out, frames)?;
         eprintln!(

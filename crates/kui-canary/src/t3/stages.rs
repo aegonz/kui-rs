@@ -806,6 +806,12 @@ impl InputStageSection {
         let group = |group: FrameGroup| {
             let members: Vec<&StageSplit> =
                 splits.iter().filter(|split| split.group == group).collect();
+            // A group no frame fell into is empty, not unstamped.
+            let reason = if members.is_empty() && section.input_frames > 0 {
+                NotCapturedReason::NoFramesRecorded
+            } else {
+                reason
+            };
             let (stages_ns, total_ns) = distributions(&members, injected_only, reason);
             GroupStages {
                 complete_frames: members.len() as u64,
@@ -1365,7 +1371,8 @@ mod tests {
         );
         full.class = FrameClass::PAINT.with(FrameClass::FULL_DAMAGE);
         let paint = input_frame(3, TYPICAL);
-        let section = InputStageSection::from_records(&[reconciled, full, paint]);
+        let records = [reconciled, full, paint];
+        let section = InputStageSection::from_records(&records);
         let groups = &section.by_group;
         assert_eq!(
             (
@@ -1390,9 +1397,24 @@ mod tests {
             .expect("one paint-only frame");
         assert_eq!(paint_drawing.p50, 1_000_000);
         section.validate("test").expect("consistent");
+        // Each group stays consistent on its own, but one frame is in none.
         let mut lost = section.clone();
-        lost.by_group.reconciled.complete_frames = 0;
-        assert!(lost.validate("test").is_err(), "a group lost a frame");
+        let injected = matches!(section.total, InputTotal::InjectionToGlass(_));
+        let (stages_ns, total_ns) =
+            distributions(&[], injected, NotCapturedReason::NoFramesRecorded);
+        lost.by_group.reconciled = GroupStages {
+            complete_frames: 0,
+            stages_ns,
+            total_ns,
+        };
+        let error = lost.validate("test").unwrap_err();
+        assert!(error.to_string().contains("holds 2 of 3"), "{error:#}");
+        // A group no frame fell into says so.
+        let paint = InputStageSection::from_records(&records[2..]);
+        assert_eq!(
+            paint.by_group.full_damage.total_ns,
+            Metric::NotCaptured(NotCapturedReason::NoFramesRecorded)
+        );
     }
 
     /// The oldest input's total runs from its own event time.
