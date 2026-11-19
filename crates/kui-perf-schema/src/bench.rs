@@ -178,6 +178,10 @@ pub struct CompareOptions<'a> {
     pub wall_allowed: bool,
     /// Baseline IDs this run retires (`--retire`).
     pub retiring: &'a BTreeSet<String>,
+    /// IDs whose byte counters are advisory (F-78). On them only the counts
+    /// (`allocs`, `deallocs`) gate; a rise in `alloc_bytes` or
+    /// `dealloc_bytes` with no count rising is drift.
+    pub bytes_advisory: fn(&str) -> bool,
 }
 
 /// The outcome of one ID.
@@ -187,9 +191,10 @@ pub enum BenchVerdict {
     Same,
     /// No counter increased and at least one decreased.
     Improved,
-    /// A counter increased on an advisory entry.
+    /// A counter increased on an advisory entry, or only advisory bytes
+    /// rose (`CompareOptions::bytes_advisory`).
     Drift,
-    /// A counter increased on an exact entry.
+    /// A gating counter increased on an exact entry.
     Regressed,
     /// No baseline entry, or allocations newly tracked.
     New,
@@ -433,7 +438,9 @@ fn compare_one(
     } else {
         None
     };
-    let (verdict, detail, counters) = compare_alloc(record, &observation, identity, current);
+    let bytes_advisory = (options.bytes_advisory)(id);
+    let (verdict, detail, counters) =
+        compare_alloc(record, &observation, identity, current, bytes_advisory);
     BenchRow {
         id: id.to_owned(),
         verdict,
@@ -448,6 +455,7 @@ fn compare_alloc(
     observation: &BenchObservation,
     identity: &CaptureIdentity,
     current: &CaptureIdentity,
+    bytes_advisory: bool,
 ) -> (BenchVerdict, String, Vec<CounterDelta>) {
     let (base, current_totals) = match (&record.alloc, observation.alloc) {
         (Metric::Measured(_), None) => {
@@ -488,19 +496,31 @@ fn compare_alloc(
             ordering: current_totals.compare_rate(&base, *counter),
         })
         .collect();
-    let increased = counters
-        .iter()
-        .any(|delta| delta.ordering == Ordering::Greater);
+    // A counter that rose gates unless it counts bytes on a row whose bytes
+    // are advisory.
+    let rose = |gates: bool| {
+        counters.iter().any(|delta| {
+            delta.ordering == Ordering::Greater
+                && (bytes_advisory && delta.counter.is_bytes()) != gates
+        })
+    };
+    let (gating_rise, advisory_rise) = (rose(true), rose(false));
     let decreased = counters
         .iter()
         .any(|delta| delta.ordering == Ordering::Less);
-    let verdict = match (increased, record.alloc_gate) {
+    let verdict = match (gating_rise, record.alloc_gate) {
         (true, AllocGate::Exact) => BenchVerdict::Regressed,
         (true, AllocGate::Advisory) => BenchVerdict::Drift,
+        (false, _) if advisory_rise => BenchVerdict::Drift,
         (false, _) if decreased => BenchVerdict::Improved,
         (false, _) => BenchVerdict::Same,
     };
-    (verdict, String::new(), counters)
+    let detail = if advisory_rise && !gating_rise {
+        "bytes rose with no count rising; this row's bytes are advisory (F-78)".to_owned()
+    } else {
+        String::new()
+    };
+    (verdict, detail, counters)
 }
 
 /// How to apply an update.
@@ -669,6 +689,7 @@ mod tests {
             &CompareOptions {
                 wall_allowed: true,
                 retiring: &retiring,
+                bytes_advisory: |_| false,
             },
         )
     }
@@ -830,6 +851,7 @@ mod tests {
             &CompareOptions {
                 wall_allowed: true,
                 retiring: &retiring,
+                bytes_advisory: |_| false,
             },
         );
         assert_eq!(row(&retired, "gone").verdict, BenchVerdict::Retiring);
@@ -923,6 +945,7 @@ mod tests {
             &CompareOptions {
                 wall_allowed: false,
                 retiring: &retiring,
+                bytes_advisory: |_| false,
             },
         );
         assert_eq!(row(&comparison, "a").wall, None);
@@ -1067,6 +1090,63 @@ mod tests {
             );
             assert_eq!(row(&comparison, "a").verdict, verdict, "{gate:?}");
         }
+    }
+
+    /// F-78: on a row whose bytes are advisory only the counts gate.
+    #[test]
+    fn advisory_bytes_drift_and_counts_still_gate() {
+        let with = |allocs: u64, alloc_bytes: u64, dealloc_bytes: u64| BenchObservation {
+            alloc: Some(AllocTotals {
+                allocs,
+                deallocs: allocs,
+                alloc_bytes,
+                dealloc_bytes,
+                ..totals(8)
+            }),
+            ..observed(100, Some(8))
+        };
+        let baseline = baseline(
+            &[
+                ("r/wgpu", record(Some(8), AllocGate::Exact)),
+                ("r/own", record(Some(8), AllocGate::Exact)),
+            ],
+            &[],
+        );
+        let run = |observation: BenchObservation| {
+            let retiring = BTreeSet::new();
+            compare_benches(
+                Some(&baseline),
+                &observations(&[("r/wgpu", observation), ("r/own", observation)]),
+                &selection(&["r/wgpu", "r/own"]),
+                &test_identity(),
+                &CompareOptions {
+                    wall_allowed: true,
+                    retiring: &retiring,
+                    bytes_advisory: |id| id.ends_with("/wgpu"),
+                },
+            )
+        };
+        // 48 more bytes allocated and freed, counts unchanged (R2a's case).
+        let bytes = run(with(8, 128 + 48, 128 + 48));
+        let wgpu = row(&bytes, "r/wgpu");
+        assert_eq!(wgpu.verdict, BenchVerdict::Drift);
+        assert!(wgpu.detail.contains("F-78"), "{}", wgpu.detail);
+        assert_eq!(row(&bytes, "r/own").verdict, BenchVerdict::Regressed);
+        // Only freed bytes rose.
+        let freed = run(with(8, 128, 129));
+        assert_eq!(row(&freed, "r/wgpu").verdict, BenchVerdict::Drift);
+        // One more allocation gates even with fewer bytes.
+        let count = run(with(9, 100, 100));
+        let wgpu = row(&count, "r/wgpu");
+        assert_eq!(wgpu.verdict, BenchVerdict::Regressed);
+        assert!(wgpu.detail.is_empty(), "{}", wgpu.detail);
+        // Fewer bytes and equal counts still improve.
+        let fewer = run(with(8, 100, 100));
+        assert_eq!(row(&fewer, "r/wgpu").verdict, BenchVerdict::Improved);
+        assert_eq!(
+            row(&run(with(8, 128, 128)), "r/wgpu").verdict,
+            BenchVerdict::Same
+        );
     }
 
     #[test]
