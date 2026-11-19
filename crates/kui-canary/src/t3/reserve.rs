@@ -22,6 +22,7 @@ pub struct ReserveKeyReading {
     pub frames_at_ceiling: u64,
     pub oscillations: u64,
     pub stretch_frames: u64,
+    pub compositor_misses: u64,
 }
 
 /// The learned reserve when the interval ended: the floor and every key,
@@ -56,6 +57,7 @@ impl ReserveSection {
                 frames_at_ceiling: counts.frames_at_ceiling,
                 oscillations: counts.oscillations,
                 stretch_frames: counts.stretch_frames,
+                compositor_misses: counts.compositor_misses,
             }
         });
         Self {

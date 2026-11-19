@@ -1321,7 +1321,11 @@ impl PresentedTimes {
         let estimate = self.depth.estimate();
         self.depth_estimate = estimate;
         wake.note_display_depth(estimate);
-        if let Some(m) = self.reserve.reserve().filter(|_| self.reserve_armed)
+        // The key's ceiling until its phase is learned, its m after.
+        if let Some(m) = self
+            .reserve
+            .reserve_to_schedule()
+            .filter(|_| self.reserve_armed)
             && self.published_reserve != Some(m)
         {
             self.published_reserve = Some(m);
@@ -5348,8 +5352,10 @@ mod tests {
         gpu_sentinels: bool,
         /// Sentinels not yet yielded.
         gpu_pending: Vec<crate::graphics::FrameGpuCost>,
-        /// How long before its target a frame's present call returns.
+        /// How long before its target a frame's present call returns, and
+        /// from which frame on another lead does.
         lead: Duration,
+        lead_from: Option<(u64, Duration)>,
     }
 
     impl ReadingPresenter {
@@ -5378,6 +5384,7 @@ mod tests {
                 gpu_sentinels: false,
                 gpu_pending: Vec::new(),
                 lead: Duration::from_millis(2),
+                lead_from: None,
             }
         }
 
@@ -5437,7 +5444,11 @@ mod tests {
             if let Some(tx) = &self.consumed_tx {
                 tx.send(frame_id).expect("test receiver alive");
             }
-            let outcome = SurfaceFrameOutcome::submitted_at(target - self.lead)
+            let lead = match self.lead_from {
+                Some((from, lead)) if frame_id >= from => lead,
+                _ => self.lead,
+            };
+            let outcome = SurfaceFrameOutcome::submitted_at(target - lead)
                 .with_drawable(Some(100 + frame_id));
             if !self.gpu_sentinels {
                 return outcome;
@@ -6364,7 +6375,7 @@ mod tests {
     }
 
     /// Frames 1 to `last` with deadline V(k+1) − 4 ms, frame `costly`'s
-    /// V(k+1) − 6 ms. Their present calls come back 5 ms before V(k+1).
+    /// V(k+1) − 6 ms.
     fn reserve_frames(last: u64, costly: u64) -> impl Iterator<Item = FrameSnapshot> {
         (1..=last).map(move |frame_id| {
             let mut frame = aimed(frame_id);
@@ -6374,17 +6385,31 @@ mod tests {
         })
     }
 
+    /// Present calls back 5 ms before V(k+1), and 4.5 ms from [`MISSED`]
+    /// on: a late frame from it on came back later than every clean one,
+    /// so the lead filter leaves it a reserve miss.
+    fn reserve_presenter(arrival: fn(u64) -> Arrival) -> ReadingPresenter {
+        let mut presenter = ReadingPresenter::bare(arrival);
+        presenter.lead = Duration::from_millis(5);
+        presenter.lead_from = Some((MISSED, Duration::from_micros(4_500)));
+        presenter
+    }
+
+    /// Frames for a new key to learn its depth and phase in after a change
+    /// at `MISSED + 2`; until then it schedules with its ceiling.
+    const RELEARNED: u64 = 2 * MISSED + 6;
+
     /// The learned reserve in the render loop, in every build. The first
     /// exact reading starts the window's m at 4 ms (120 Hz). Frame
-    /// `MISSED` lands late with its present call back 1 ms before its
+    /// `MISSED` lands late with its present call back 0.5 ms before its
     /// deadline: a reserve miss, so m steps up at once to the 4.75 ms cap
     /// (1.25 m would be 5 ms). Frame `MISSED + 1`, in flight with the old
     /// m, misses too and moves nothing; frame `MISSED + 2`, back after its
     /// own deadline, is a cost miss and moves nothing.
     #[test]
+    #[cfg_attr(not(feature = "metrics"), allow(unused_mut))]
     fn a_reserve_miss_on_the_glass_raises_the_windows_reserve() {
-        let mut presenter = ReadingPresenter::bare(late_from_missed);
-        presenter.lead = Duration::from_millis(5);
+        let mut presenter = reserve_presenter(late_from_missed);
         #[cfg(feature = "metrics")]
         let timings = observed_timings();
         #[cfg(feature = "metrics")]
@@ -6400,29 +6425,69 @@ mod tests {
             let entry = report.entries[0].expect("the window's key");
             let counts = entry.counts();
             assert_eq!(
-                (counts.steps_up, counts.reserve_misses, counts.cost_misses),
-                (1, 2, 1),
+                (
+                    counts.steps_up,
+                    counts.reserve_misses,
+                    counts.cost_misses,
+                    counts.compositor_misses
+                ),
+                (1, 2, 1, 0),
                 "{report:?}"
             );
             assert_eq!(report.current, Some(entry.key()));
         }
     }
 
-    /// A display change restarts the depth and gives the new display its
-    /// own reserve, which starts at 4 ms; the old one keeps its 4.75 ms.
+    /// Until the window's phase is learned the wake slot carries the
+    /// 4.75 ms ceiling, then m, 4 ms. Every present call comes back 4.5 ms
+    /// before its target, so the frames late from `MISSED` on came back
+    /// as early as the clean ones: compositor misses, which leave m.
     #[test]
-    fn a_new_display_takes_its_own_reserve() {
-        let mut presenter = ReadingPresenter::bare(|frame_id| {
-            late_from_missed(if frame_id == MISSED { MISSED } else { 0 })
-        });
-        presenter.lead = Duration::from_millis(5);
+    fn a_late_frame_back_as_early_as_the_clean_ones_leaves_the_reserve() {
+        let mut presenter = ReadingPresenter::bare(late_from_missed);
+        presenter.lead = Duration::from_micros(4_500);
         #[cfg(feature = "metrics")]
         let timings = observed_timings();
         #[cfg(feature = "metrics")]
         {
             presenter.timings = Some(Arc::clone(&timings));
         }
-        let frames = reserve_frames(MISSED + 3, 0);
+        let warming = std::cell::Cell::new(None);
+        let frames = reserve_frames(MISSED + 1, 0);
+        let wake = present_snapshots(presenter, frames, |frame_id, wake| {
+            if frame_id == 10 {
+                warming.set(wake.latch_reserve());
+            }
+        });
+        assert_eq!(warming.get(), Some(kui_frame::RESERVE_CEILING_CAP));
+        assert_eq!(wake.latch_reserve(), Some(Duration::from_millis(4)));
+        #[cfg(feature = "metrics")]
+        {
+            let report = timings.latch_reserve();
+            let counts = report.entries[0].expect("the window's key").counts();
+            assert_eq!(
+                (counts.reserve_misses, counts.compositor_misses),
+                (0, 2),
+                "{report:?}"
+            );
+        }
+    }
+
+    /// A display change restarts the depth and gives the new display its
+    /// own reserve, which starts at 4 ms; the old one keeps its 4.75 ms.
+    #[test]
+    #[cfg_attr(not(feature = "metrics"), allow(unused_mut))]
+    fn a_new_display_takes_its_own_reserve() {
+        let mut presenter = reserve_presenter(|frame_id| {
+            late_from_missed(if frame_id == MISSED { MISSED } else { 0 })
+        });
+        #[cfg(feature = "metrics")]
+        let timings = observed_timings();
+        #[cfg(feature = "metrics")]
+        {
+            presenter.timings = Some(Arc::clone(&timings));
+        }
+        let frames = reserve_frames(RELEARNED, 0);
         let wake = present_snapshots(presenter, frames, |frame_id, wake| {
             if frame_id == MISSED + 2 {
                 wake.note_display_changed(2);
@@ -6453,10 +6518,9 @@ mod tests {
     /// which starts at 4 ms; the old latency keeps its 4.75 ms.
     #[test]
     fn a_new_frame_latency_takes_its_own_reserve() {
-        let mut presenter = ReadingPresenter::bare(|frame_id| {
+        let mut presenter = reserve_presenter(|frame_id| {
             late_from_missed(if frame_id == MISSED { MISSED } else { 0 })
         });
-        presenter.lead = Duration::from_millis(5);
         presenter.latency_2_from = Some(MISSED + 2);
         #[cfg(feature = "metrics")]
         let timings = observed_timings();
@@ -6464,7 +6528,7 @@ mod tests {
         {
             presenter.timings = Some(Arc::clone(&timings));
         }
-        let wake = present_snapshots(presenter, reserve_frames(MISSED + 3, 0), |_, _| {});
+        let wake = present_snapshots(presenter, reserve_frames(RELEARNED, 0), |_, _| {});
         assert_eq!(wake.latch_reserve(), Some(Duration::from_millis(4)));
         #[cfg(feature = "metrics")]
         {
@@ -6496,7 +6560,8 @@ mod tests {
         let mut presenter = ReadingPresenter::new(|_| late_from_missed(0), &timings);
         presenter.lead = Duration::from_millis(5);
         let floor = Duration::from_micros(4_500);
-        let wake = present_snapshots(presenter, reserve_frames(MISSED, 0), |frame_id, wake| {
+        let frames = reserve_frames(MISSED + 2, 0);
+        let wake = present_snapshots(presenter, frames, |frame_id, wake| {
             if frame_id == MISSED - 1 {
                 wake.note_reserve_floor(floor);
             }

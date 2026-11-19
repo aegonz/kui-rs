@@ -27,32 +27,49 @@
 //! frames miss): a second within eight refreshes moves the phase to it. A
 //! pause of more than half a second between frames forgets the phase.
 //!
-//! - A late frame two or more refreshes late, or the third late frame in
-//!   a row (cost misses aside), is the system compositor's own buffer
-//!   chain running deeper (a depth stretch): m, its clean count
-//!   and the miss memory stay as they are until a frame lands on time
-//!   again. Such frames are counted. The first late frame of a run has
-//!   stepped m already, as a reserve miss; in a real shortfall the next
-//!   two are the frames in flight with the old m.
+//! Until a key's phase is first learned (its first frames after
+//! [`ReserveController::follow`], while d is unknown), the scheduler gets
+//! the ceiling, not m ([`ReserveController::reserve_to_schedule`]), so the
+//! frames the phase is learned from land if the display can take them at
+//! all. Scheduled with a start value below the display's need, every frame
+//! would land a refresh late, d would read one too deep, and nothing in
+//! the presented times would show it.
+//!
 //! - Lateness 0 or less is a clean frame. After
 //!   [`CLEAN_FRAMES_PER_STEP_DOWN`] of them in a row, m steps down by
 //!   [`RESERVE_STEP_DOWN`]; until the key's first reserve miss, after
 //!   [`FAST_CLEAN_FRAMES_PER_STEP_DOWN`] (a fast descent from the start
 //!   value: about 35 s from 4 ms to the panel's 2.25 ms at 120 Hz).
-//! - A miss whose present call returned at or before V(k+1) − m is a
-//!   reserve miss: the frame was done with m to spare and the display still
-//!   did not take it. m steps up at once to max(m + 0.25 ms, 1.25 m), and
-//!   the key remembers the reserve that missed: m never steps down to it
+//! - A late frame whose present call returned after V(k+1) − m is a cost
+//!   miss: the cost estimate was short, not m.
+//! - A frame two or more refreshes late is the system compositor's own
+//!   buffer chain running deeper (a depth stretch).
+//! - A frame one refresh late whose present call was back as early as a
+//!   recent clean frame's, or the ceiling before V(k+1), is a compositor
+//!   miss: the display took frames done no earlier, so more reserve would
+//!   not have helped. The lead compared is V(k+1) less the present call's
+//!   return, against the smallest lead of the clean frames among the key's
+//!   last [`LEAD_WINDOW_FRAMES`] frames; with none there, only the ceiling
+//!   counts. The window counts every frame, so a run of late frames ages a
+//!   lead out and a need that rose past it is still learned.
+//! - Any other frame one refresh late is a reserve miss: the frame was done
+//!   with m to spare, earlier than frames the display took, and the display
+//!   still did not take it. m steps up at once to max(m + 0.25 ms, 1.25 m),
+//!   and the key remembers the reserve that missed: m never steps down to it
 //!   again until [`MISS_MEMORY`] has passed on the presented-time clock, so
-//!   m settles one step above it instead of probing below it again. A
-//!   frame scheduled with a smaller m than the one now in force (it was in
-//!   flight when m stepped up) is counted and moves nothing: its miss was
-//!   answered already. The present call returns before the GPU is done, so
-//!   a frame whose GPU work ran past its estimate after an on-time present
-//!   call reads as a reserve miss too: m also covers the GPU's tail.
-//! - A miss whose present call returned after V(k+1) − m is a cost miss:
-//!   the cost estimate was short, not m. m does not move, the clean count
-//!   goes on, and the late run neither grows nor ends.
+//!   m settles one step above it instead of probing below it again. A frame
+//!   scheduled with a smaller m than the one now in force (it was in flight
+//!   when m stepped up) is counted and moves nothing: its miss was answered
+//!   already. The present call returns before the GPU is done, so a frame
+//!   whose GPU work ran past its estimate after an on-time present call
+//!   reads as a reserve miss too: m also covers the GPU's tail.
+//!
+//! Cost misses, depth stretches and compositor misses are counted and move
+//! nothing: not m, not the miss memory, not the fast descent, and the clean
+//! count goes on through them. A frame one refresh late, its present call
+//! back by its deadline, that was scheduled with the ceiling forgets the
+//! phase, so the judge learns it again: either the phase is wrong or the
+//! display needs more than the ceiling.
 //!
 //! m stays within [floor, ceiling]. The floor is the 99th percentile of
 //! frame-start lateness plus [`RESERVE_FLOOR_GUARD`] ([`reserve_floor`]),
@@ -65,12 +82,13 @@
 //! One reserve per [`ReserveKey`] (display, frame latency), in a fixed
 //! array of [`RESERVE_KEYS`]. A key a window comes back to keeps the m it
 //! learned there; [`ReserveController::follow`] restarts that key's
-//! learning (its clean count, its recent steps up, its phase and its late
-//! run).
+//! learning (its clean count, its recent steps up, its phase and its
+//! recent leads).
 //!
 //! The controller reads no clock, allocates nothing and takes no lock. An
 //! outcome costs a handful of compares, two integer divisions (three for
-//! a late frame) and one entry write; a step costs a few more.
+//! a late frame), a block-minimum update and one entry write; a step costs
+//! a few more.
 
 use std::time::Duration;
 
@@ -111,8 +129,14 @@ pub const RESERVE_FLOOR_GUARD: Duration = Duration::from_micros(250);
 /// 4.25 ms.
 pub const RESERVE_CEILING_CAP: Duration = Duration::from_micros(4_750);
 
-/// Late frames in a row that make a depth stretch.
-pub const STRETCH_RUN: u32 = 3;
+/// Frames a key reads over which it keeps the smallest present-call lead
+/// of its clean frames, the compositor-miss test's reference.
+pub const LEAD_WINDOW_FRAMES: u32 = 600;
+
+/// The lead window as blocks of frames: the minimum covers the current
+/// block and the four before it.
+const LEAD_BLOCKS: usize = 5;
+const LEAD_BLOCK_FRAMES: u32 = LEAD_WINDOW_FRAMES / LEAD_BLOCKS as u32;
 
 /// A frame landing at least this share of T (in thousandths) after the
 /// on-time phase is late; the display's swaps wander up to about 0.85 T.
@@ -200,13 +224,16 @@ pub enum Landing {
     Off,
     /// It landed on the refresh it aimed at, or earlier.
     Clean,
-    /// It missed with its present call back by V(k+1) − m.
+    /// It missed by one refresh with its present call back by V(k+1) − m
+    /// and earlier than the recent clean frames' and the ceiling: m steps.
     ReserveMiss,
     /// It missed with its present call back after V(k+1) − m.
     CostMiss,
-    /// It missed inside a depth stretch (two or more refreshes late, or
-    /// the third late frame in a row on): m and the miss memory stay.
+    /// It missed by two or more refreshes (a depth stretch).
     Stretch,
+    /// It missed by one refresh with its present call back no later than a
+    /// recent clean frame's, or the ceiling before V(k+1).
+    CompositorMiss,
 }
 
 /// What one key's reserve did since the controller first took the key.
@@ -225,8 +252,10 @@ pub struct ReserveCounts {
     /// Steps up that came within a minute of [`OSCILLATION_STEPS_UP`]
     /// earlier ones (the stop rule's count).
     pub oscillations: u64,
-    /// Late frames read inside a depth stretch, which moved nothing.
+    /// Frames two or more refreshes late (depth stretches).
     pub stretch_frames: u64,
+    /// Frames a refresh late that the display, not m, missed.
+    pub compositor_misses: u64,
 }
 
 /// One key's reserve.
@@ -255,10 +284,13 @@ pub struct ReserveEntry {
     /// landed a refresh or more before the phase; 0 for none.
     last_presented_ns: u64,
     early_ns: u64,
-    /// Late frames in a row (cost misses aside), and whether they are a
-    /// depth stretch.
-    late_run: u32,
-    stretch: bool,
+    /// Whether the phase was learned since the key was followed.
+    learned: bool,
+    /// The smallest present-call lead of the clean frames in each block of
+    /// frames read, the current block first (`u64::MAX` for none), and the
+    /// frames the current block holds.
+    leads: [u64; LEAD_BLOCKS],
+    lead_frames: u32,
     counts: ReserveCounts,
 }
 
@@ -287,8 +319,9 @@ impl ReserveEntry {
             moved_run: 0,
             last_presented_ns: 0,
             early_ns: 0,
-            late_run: 0,
-            stretch: false,
+            learned: false,
+            leads: [u64::MAX; LEAD_BLOCKS],
+            lead_frames: 0,
             counts: ReserveCounts::default(),
         }
     }
@@ -324,8 +357,6 @@ impl ReserveEntry {
             && outcome.presented_ns.saturating_sub(self.last_presented_ns) > PHASE_GAP_NS
         {
             self.forget_phase();
-            self.late_run = 0;
-            self.stretch = false;
         }
         self.last_presented_ns = outcome.presented_ns;
         let phase = signed(outcome.presented_ns).saturating_sub(signed(outcome.target_ns));
@@ -438,15 +469,62 @@ impl ReserveEntry {
         self.recent_steps_up[0] = presented_ns;
     }
 
+    /// One late frame read with `lateness` refreshes (1 or more).
+    fn late(&mut self, outcome: &PresentedOutcome, lateness: i64, lead: u64) -> Landing {
+        if outcome.present_returned_ns > outcome.deadline_ns {
+            self.counts.cost_misses += 1;
+            return Landing::CostMiss;
+        }
+        if lateness >= 2 {
+            self.counts.stretch_frames += 1;
+            return Landing::Stretch;
+        }
+        let frame_reserve_ns = outcome.target_ns.saturating_sub(outcome.deadline_ns);
+        if frame_reserve_ns.saturating_add(SAME_RESERVE_NS) >= self.ceiling_ns {
+            self.forget_phase();
+        }
+        if lead >= self.recent_clean_lead().min(self.ceiling_ns) {
+            self.counts.compositor_misses += 1;
+            return Landing::CompositorMiss;
+        }
+        self.reserve_miss(frame_reserve_ns, outcome.presented_ns);
+        Landing::ReserveMiss
+    }
+
+    /// One frame read: a clean one's present-call lead joins the current
+    /// block; a full block starts the next and drops the oldest.
+    fn note_lead(&mut self, clean_lead: Option<u64>) {
+        if let Some(lead) = clean_lead {
+            self.leads[0] = self.leads[0].min(lead);
+        }
+        self.lead_frames += 1;
+        if self.lead_frames >= LEAD_BLOCK_FRAMES {
+            self.leads.rotate_right(1);
+            self.leads[0] = u64::MAX;
+            self.lead_frames = 0;
+        }
+    }
+
+    /// The smallest present-call lead of the clean frames among the last
+    /// [`LEAD_WINDOW_FRAMES`] frames read, `u64::MAX` for none.
+    fn recent_clean_lead(&self) -> u64 {
+        let mut least = u64::MAX;
+        for lead in self.leads {
+            least = least.min(lead);
+        }
+        least
+    }
+
     /// A display or present-mode change: the clean count, the recent steps
-    /// up, the phase and the late run start over; m and the remembered
+    /// up, the phase and the recent leads start over; m and the remembered
     /// miss, which belong to the display, stay.
     const fn restart_learning(&mut self) {
         self.clean_run = 0;
         self.recent_steps_up = [0; OSCILLATION_STEPS_UP];
         self.forget_phase();
-        self.late_run = 0;
-        self.stretch = false;
+        self.learned = false;
+        self.leads = [u64::MAX; LEAD_BLOCKS];
+        self.lead_frames = 0;
     }
 
     /// The key.
@@ -627,27 +705,30 @@ impl ReserveController {
             entry.counts.frames_at_ceiling += 1;
         }
         let lateness = entry.lateness(outcome, refreshes.saturating_sub(depth));
+        entry.learned |= entry.phase_ns.is_some();
+        let lead = outcome
+            .target_ns
+            .saturating_sub(outcome.present_returned_ns);
         if lateness <= 0 {
-            entry.late_run = 0;
-            entry.stretch = false;
             entry.clean(floor_ns, outcome.presented_ns);
+            entry.note_lead(Some(lead));
             return Landing::Clean;
         }
-        if outcome.present_returned_ns > outcome.deadline_ns {
-            entry.counts.cost_misses += 1;
-            return Landing::CostMiss;
-        }
-        entry.late_run = entry.late_run.saturating_add(1);
-        if lateness >= 2 || entry.late_run >= STRETCH_RUN {
-            entry.stretch = true;
-        }
-        if entry.stretch {
-            entry.counts.stretch_frames += 1;
-            return Landing::Stretch;
-        }
-        let frame_reserve_ns = outcome.target_ns.saturating_sub(outcome.deadline_ns);
-        entry.reserve_miss(frame_reserve_ns, outcome.presented_ns);
-        Landing::ReserveMiss
+        let landing = entry.late(outcome, lateness, lead);
+        entry.note_lead(None);
+        landing
+    }
+
+    /// The m the scheduler is to use on the current key: its m once the
+    /// key's phase is learned, its ceiling before (see the module docs);
+    /// `None` before the first [`Self::follow`].
+    pub fn reserve_to_schedule(&self) -> Option<Duration> {
+        let entry = self.entries[self.current?]?;
+        Some(if entry.learned {
+            entry.reserve()
+        } else {
+            entry.ceiling()
+        })
     }
 
     /// Every key's entry, the current key and the floor.
@@ -845,17 +926,16 @@ mod tests {
             Landing::Clean
         );
         assert_eq!(
-            deep.observe(&frame(T120, 1, 2 * MS, 3 * MS, 3), Some(2)),
+            deep.observe(&frame(T120, 1, 2 * MS, 2_100 * US, 3), Some(2)),
             Landing::ReserveMiss
         );
         assert_eq!(deep.reserve(), Some(us(2_500)));
     }
 
     /// A frame that was in flight when m stepped up was scheduled with the
-    /// old m: its miss is counted, and m does not step again for it. With
-    /// two in flight the second is the third late frame in a row, which
-    /// reads as a depth stretch and moves nothing either; the first frame
-    /// with the new m that lands ends it.
+    /// old m: its miss is counted, and m does not step again for it, nor
+    /// for the second frame in flight. A frame scheduled with the new m
+    /// that misses steps again.
     #[test]
     fn a_miss_scheduled_before_a_step_up_does_not_step_again() {
         let mut controller = panel_from(2 * MS);
@@ -869,14 +949,11 @@ mod tests {
         );
         assert_eq!(
             controller.observe(&miss(2, 2 * MS), Some(0)),
-            Landing::Stretch
+            Landing::ReserveMiss
         );
         assert_eq!(controller.reserve(), Some(us(2_500)), "answered already");
         let after = counts(&controller);
-        assert_eq!(
-            (after.reserve_misses, after.stretch_frames, after.steps_up),
-            (2, 1, 1)
-        );
+        assert_eq!((after.reserve_misses, after.steps_up), (3, 1));
         // Frame 3, with the new m, lands; frame 4, with it too, misses and
         // steps again.
         let landed = frame(T120, 3, 2_500 * US, 3 * MS, 0);
@@ -1050,7 +1127,12 @@ mod tests {
         );
         let at_ceiling = counts(&controller);
         assert_eq!(at_ceiling.steps_up, 1, "no step past the ceiling");
-        assert_eq!(at_ceiling.reserve_misses, 3);
+        // At the ceiling a miss back by its deadline is back the ceiling
+        // before V(k+1): the compositor's.
+        assert_eq!(
+            (at_ceiling.reserve_misses, at_ceiling.compositor_misses),
+            (1, 2)
+        );
         assert_eq!(
             at_ceiling.frames_at_ceiling, 4,
             "every frame after the step"
@@ -1128,7 +1210,7 @@ mod tests {
         assert_eq!(controller.reserve(), Some(us(3_950)));
         assert_eq!(controller.follow(latency_2, t, None), ms(4));
         assert_eq!(controller.follow(other_display, t, None), ms(4));
-        controller.observe(&frame(T120, 0, 4 * MS, 5 * MS, 1), Some(0));
+        controller.observe(&frame(T120, 0, 4 * MS, 4_100 * US, 1), Some(0));
         let stepped = RESERVE_CEILING_CAP;
         assert_eq!(controller.reserve(), Some(stepped));
         assert_eq!(controller.follow(PANEL, t, None), us(3_950), "kept");
@@ -1192,11 +1274,12 @@ mod tests {
     /// presented-time clock) is an oscillation. The controller still steps.
     #[test]
     fn three_steps_up_within_a_minute_count_as_an_oscillation() {
-        /// A landed frame, then a miss, about `seconds` in.
+        /// A landed frame, back 3 ms before V(k+1), then a miss, about
+        /// `seconds` in.
         fn miss_at(controller: &mut ReserveController, seconds: u64) {
             let m = m_ns(controller);
             let k = seconds * 120;
-            controller.observe(&frame(T120, k, m, m + MS, 0), Some(0));
+            controller.observe(&frame(T120, k, m, 3 * MS, 0), Some(0));
             let landing = controller.observe(&frame(T120, k + 1, m, m + 100 * US, 1), Some(0));
             assert_eq!(landing, Landing::ReserveMiss);
         }
@@ -1245,18 +1328,18 @@ mod tests {
     }
 
     /// Run `frames` frames on `display`. Each frame is scheduled with the m
-    /// in force two frames earlier (two frames in flight), and its present
-    /// call comes back a slack before its deadline V(k+1) − m (the cost
-    /// estimate is a p95: most frames finish early, some right at it). The
-    /// depth is read as the render thread reads it: the most common
-    /// lateness of the frames before, none until 30 of them.
-    fn converge(display: Compositor, frames: u64) -> Settled {
-        const SLACKS_US: [u64; 8] = [0, 40, 120, 300, 0, 700, 60, 1_500];
+    /// the controller gave two frames earlier (two frames in flight), and
+    /// its present call comes back a slack before its deadline V(k+1) − m,
+    /// the slacks taken in turn from `slacks_us`. The depth is read as the
+    /// render thread reads it: the most common lateness of the frames
+    /// before, none until 30 of them.
+    fn converge(display: Compositor, frames: u64, slacks_us: &[u64]) -> Settled {
         let mut controller = ReserveController::new();
         controller.set_floor(us(400));
         controller.follow(PANEL, Duration::from_nanos(display.period), None);
         let start = m_ns(&controller);
-        let mut in_flight = [start; 2];
+        let scheduled = |c: &ReserveController| nanos(c.reserve_to_schedule().expect("a key"));
+        let mut in_flight = [scheduled(&controller); 2];
         let mut depth = DisplayDepth::new();
         let mut first_step_up = None;
         let mut start_misses = 0;
@@ -1265,7 +1348,7 @@ mod tests {
             let before = m_ns(&controller);
             let m = in_flight[k as usize % 2];
             let target = BASE + k * display.period;
-            let lead = m + SLACKS_US[k as usize % SLACKS_US.len()] * US;
+            let lead = m + slacks_us[k as usize % slacks_us.len()] * US;
             let late = i64::from(lead < display.need);
             let refreshes = (display.depth + late) as u64;
             let outcome = PresentedOutcome {
@@ -1284,7 +1367,7 @@ mod tests {
                     landing,
                     Landing::Off | Landing::Clean | Landing::ReserveMiss
                 ),
-                "no present call is late, no frame is two late: {landing:?}"
+                "no present call is late, no frame is two late, every miss is m's: {landing:?}"
             );
             if landing == Landing::ReserveMiss && m == start && counts(&controller).steps_down == 0
             {
@@ -1294,7 +1377,7 @@ mod tests {
             if now > before && first_step_up.is_none() {
                 first_step_up = Some(k);
             }
-            in_flight[k as usize % 2] = now;
+            in_flight[k as usize % 2] = scheduled(&controller);
             if first_step_up.is_some() {
                 lowest = lowest.min(now);
                 highest = highest.max(now);
@@ -1315,21 +1398,22 @@ mod tests {
         }
     }
 
-    /// Convergence at both ends of the three measured displays' needs (the
-    /// panel 2.0 to 2.25 ms at 120 Hz, the DELL 3.25 to 4.25 ms at 165 Hz,
-    /// the LG 2.25 to 2.5 ms at 75 Hz), from the start value 4 ms, over
-    /// twenty minutes of frames. Below the start value the fast descent
-    /// reaches the need within 120 frames a step; above it (the DELL's
-    /// 4.25 ms) most first frames miss, the depth reads one too deep, the
-    /// frames that land put the phase right and m steps up. The miss
+    /// Twenty minutes of frames at both ends of the three measured
+    /// displays' needs (the panel 2.0 to 2.25 ms at 120 Hz, the DELL 3.25
+    /// to 4.25 ms at 165 Hz, the LG 2.25 to 2.5 ms at 75 Hz), from the
+    /// start value 4 ms, with present calls back `slacks_us` before their
+    /// deadlines in turn. Below the start value the fast descent reaches
+    /// the need within 120 frames a step. Above it (the DELL's 4.25 ms) the
+    /// first frames, scheduled with the ceiling, land and teach the phase;
+    /// the first ones with the start value miss and m steps up. The miss
     /// memory then holds m one step above the miss. From the first step up
     /// on, m never goes more than one step below the need nor above the
     /// first step's peak, and its mean is within 0.10 ms above the need; at
     /// most two probes below the need in the run (the memory expires once)
-    /// besides the start value's own, no oscillation, no cost miss. Printed
-    /// with `--nocapture`.
-    #[test]
-    fn the_reserve_converges_on_each_displays_fixture() {
+    /// besides the start value's own, each missing with its own frame and
+    /// at most the one in flight with the same m; no oscillation, no cost,
+    /// stretch or compositor miss. Printed with `--nocapture`.
+    fn check_convergence(slacks_us: &[u64]) {
         let fixtures = [
             ("panel low", T120, 2 * MS),
             ("panel high", T120, 2_250 * US),
@@ -1347,7 +1431,7 @@ mod tests {
                 depth: 1,
             };
             let frames = 20 * MINUTE_NS / period;
-            let settled = converge(display, frames);
+            let settled = converge(display, frames, slacks_us);
             println!("{name}: {settled:?}");
             if need > start {
                 assert!(settled.first_step_up < FAST, "{name}: at once: {settled:?}");
@@ -1368,18 +1452,92 @@ mod tests {
             assert!(settled.highest <= peak, "{name}: {settled:?}");
             assert!(settled.mean + step >= need, "{name}: {settled:?}");
             assert!(settled.mean <= need + 100 * US, "{name}: {settled:?}");
-            // A probe below the need is a step up: at most two in the run
-            // besides the start value's, each missing with its own frame
-            // and at most the one in flight with the same m.
             let probes = settled.counts.steps_up - u64::from(need > start);
             let misses = settled.counts.reserve_misses - settled.start_misses;
             assert!(probes <= 2, "{name}: {settled:?}");
             assert!(misses <= 2 * probes, "{name}: {settled:?}");
             assert!(settled.steps_up_per_minute <= 2.0, "{name}: {settled:?}");
-            assert_eq!(settled.counts.oscillations, 0, "{name}");
-            assert_eq!(settled.counts.cost_misses, 0, "{name}");
-            assert_eq!(settled.counts.stretch_frames, 0, "{name}");
+            let counts = settled.counts;
+            assert_eq!(counts.oscillations, 0, "{name}");
+            assert_eq!(counts.cost_misses, 0, "{name}");
+            assert_eq!(counts.stretch_frames, 0, "{name}");
+            assert_eq!(counts.compositor_misses, 0, "{name}");
         }
+    }
+
+    /// Most frames finish early, some right at the cost estimate (a p95).
+    #[test]
+    fn the_reserve_converges_on_each_displays_fixture() {
+        check_convergence(&[0, 40, 120, 300, 0, 700, 60, 1_500]);
+    }
+
+    /// Every frame finishes equally early, right at its deadline: once m
+    /// is below the need every frame misses, so the controller must step
+    /// again with each frame scheduled with the m in force.
+    #[test]
+    fn the_reserve_converges_with_no_slack() {
+        check_convergence(&[0]);
+    }
+
+    /// The exact frames of two saved sitting-3 runs on the panel (period
+    /// 8,333,291 ns, m 1.5 ms when recorded), the two whose frames stepped
+    /// m most often before the lead filter. Per frame: the targets since
+    /// the one before (u8), then presented − V(k+1) and the present call's
+    /// lead in µs (i16 LE each).
+    const SAVED_PANEL_RUNS: [&[u8]; 2] = [
+        include_bytes!("../tests/fixtures/reserve-panel-crosshair_120-r3.bin"),
+        include_bytes!("../tests/fixtures/reserve-panel-replay_1x-r3.bin"),
+    ];
+
+    /// The saved runs fed as the render thread feeds them, open loop: each
+    /// frame lands as recorded, its present call back the recorded lead
+    /// plus the m it was scheduled with less 1.5 ms, two frames in flight,
+    /// the depth read one frame late. Each run ends at most one step up
+    /// above the panel's measured need (2.0 to 2.25 ms), and the two end at
+    /// 2.5 ms or below on average. The second ends at 2.56 ms: 4.8 s before
+    /// its end, after 1,686 frames late in a row (stretches and cost
+    /// misses), a frame back 2.38 ms before its refresh misses at m =
+    /// 2.05 ms with no clean frame in the lead window, and m steps to 1.25 ×
+    /// 2.05 ms.
+    #[test]
+    fn saved_panel_runs_end_near_the_panels_need() {
+        let period = 8_333_291;
+        let recorded = nanos(LATCH_RESERVE);
+        let mut sum = 0;
+        for (run, frames) in SAVED_PANEL_RUNS.iter().enumerate() {
+            let mut controller = ReserveController::new();
+            controller.follow(PANEL, Duration::from_nanos(period), None);
+            let mut depth = DisplayDepth::new();
+            let mut in_flight = [recorded; 2];
+            let mut target = BASE;
+            for (k, frame) in frames.chunks_exact(5).enumerate() {
+                let us_at =
+                    |i: usize| i64::from(i16::from_le_bytes([frame[i], frame[i + 1]])) * 1_000;
+                target += u64::from(frame[0]) * period;
+                let m = in_flight[k % 2];
+                let lead = us_at(3) + signed(m) - signed(recorded);
+                let presented_ns = target.saturating_add_signed(us_at(1));
+                let estimate = depth.estimate();
+                if let Some(refreshes) = refreshes_after_target(presented_ns, target, period) {
+                    depth.sample(refreshes);
+                }
+                let outcome = PresentedOutcome {
+                    presented_ns,
+                    exact: true,
+                    target_ns: target,
+                    deadline_ns: target - m,
+                    present_returned_ns: target.saturating_add_signed(-lead),
+                    period_ns: period,
+                };
+                controller.observe(&outcome, estimate);
+                in_flight[k % 2] = nanos(controller.reserve_to_schedule().expect("a key"));
+            }
+            let (m, counts) = (m_ns(&controller), counts(&controller));
+            println!("saved run {run}: m {} µs, {counts:?}", m / US);
+            assert!(m <= 2_250 * US * 5 / 4, "run {run}: {counts:?}");
+            sum += m;
+        }
+        assert!(sum / 2 <= 2_500 * US, "the mean: {} µs", sum / 2 / US);
     }
 
     /// presented − V(k+1) in µs and the present call's lead in µs of
@@ -1439,7 +1597,8 @@ mod tests {
     /// depth stretch, and m, its miss memory and its steps stay as they
     /// were. Each of those frames would have been a reserve miss under the
     /// grid alone. Positive control: one frame a refresh late after it,
-    /// alone, is a reserve miss and steps m up.
+    /// alone, its present call later than any recent clean frame's, is a
+    /// reserve miss and steps m up.
     #[test]
     fn a_depth_stretch_does_not_move_the_reserve() {
         let mut controller = ReserveController::new();
@@ -1501,10 +1660,11 @@ mod tests {
             Some(2)
         );
 
-        // Positive control: one frame a refresh late, alone.
+        // Positive control: one frame a refresh late, alone, its present
+        // call later than any recent clean frame's.
         let m = m_ns(&controller);
         assert_eq!(
-            controller.observe(&canary_frame(k, m, 8_197, 3_700), Some(0)),
+            controller.observe(&canary_frame(k, m, 8_197, m / US + 100), Some(0)),
             Landing::ReserveMiss
         );
         assert!(m_ns(&controller) > m);
@@ -1517,7 +1677,8 @@ mod tests {
     /// half a period, where the grid alone counts them a refresh late; the
     /// swap sequence counts no miss, and m descends to the floor. Positive
     /// control: a frame a refresh late in the twentieth minute, when the
-    /// grid has the phase wrong, is still one reserve miss.
+    /// grid has the phase wrong, its present call later than the clean
+    /// frames', is still one reserve miss.
     #[test]
     fn phase_wander_is_not_a_miss() {
         const DRIFT_NS: i64 = 46;
@@ -1535,7 +1696,8 @@ mod tests {
             };
             let miss = k == frames - 600;
             let offset = drift_us + extra + if miss { 8_333 } else { 0 };
-            let outcome = canary_frame(k, m, offset, m / US + 1_500);
+            let lead_us = m / US + if miss { 100 } else { 1_500 };
+            let outcome = canary_frame(k, m, offset, lead_us);
             if refreshes_after_target(outcome.presented_ns, outcome.target_ns, outcome.period_ns)
                 > Some(0)
             {
@@ -1611,7 +1773,8 @@ mod tests {
             Landing::Clean,
             "the second within eight"
         );
-        assert_eq!(feed(15, 1, m + 100 * US), Landing::ReserveMiss);
+        // Back later than every frame read clean: a reserve miss.
+        assert_eq!(feed(15, 1, m + 50 * US), Landing::ReserveMiss);
         assert_eq!(controller.reserve(), Some(us(2_500)));
     }
 
@@ -1644,8 +1807,8 @@ mod tests {
 
     /// A new period on a live key is a new grid and a new ceiling: m at
     /// the 120 Hz cap falls to 3/4 T at 165 Hz, and the phase is learned
-    /// again, so a frame 5.6 ms after the new phase is late, though it is
-    /// close to the old one.
+    /// again, so a frame 5.6 ms after the new phase is late (at the
+    /// ceiling, the compositor's), though it is close to the old one.
     #[test]
     fn a_period_change_moves_a_live_keys_ceiling_and_phase() {
         let mut controller = panel();
@@ -1685,7 +1848,7 @@ mod tests {
         let m = m_ns(&controller);
         assert_eq!(
             controller.observe(&landing(base, T165, 1, m, 4_600_000, m + 100 * US), Some(0)),
-            Landing::ReserveMiss
+            Landing::CompositorMiss
         );
     }
 
@@ -1731,6 +1894,140 @@ mod tests {
         controller.observe(&frame(T120, 1, 2 * MS, 2 * MS + 100 * US, 1), Some(0));
         assert!(!controller.report().reads_the_same(&clean), "a step up");
         assert!(!ReserveReport::EMPTY.reads_the_same(&clean), "a new key");
+    }
+
+    /// A frame a refresh late whose present call was back as early as a
+    /// recent clean frame's is the compositor's miss: it moves nothing, not
+    /// m, not the miss memory, not the fast descent, and the clean count
+    /// goes on through it. Later than every recent clean frame's, it is a
+    /// reserve miss. With no clean frame to compare, only a lead of the
+    /// ceiling or more is the compositor's.
+    #[test]
+    fn a_late_frame_back_as_early_as_a_clean_one_is_the_compositors() {
+        let mut controller = panel_from(2 * MS);
+        let m = 2 * MS;
+        for k in 0..FAST - 1 {
+            controller.observe(&frame(T120, k, m, 3 * MS, 0), Some(0));
+        }
+        let late = frame(T120, FAST - 1, m, 3 * MS, 1);
+        assert_eq!(controller.observe(&late, Some(0)), Landing::CompositorMiss);
+        let after = counts(&controller);
+        assert_eq!(
+            (
+                after.compositor_misses,
+                after.reserve_misses,
+                after.steps_up
+            ),
+            (1, 0, 0)
+        );
+        let entry = controller.report().entries[0].expect("the panel's entry");
+        assert_eq!(entry.miss_level(), None);
+        clean_frames_from(&mut controller, FAST, 3 * MS);
+        assert_eq!(controller.reserve(), Some(us(1_950)), "a fast step");
+        let m = m_ns(&controller);
+        let later = frame(T120, FAST + 1, m, 2_900 * US, 1);
+        assert_eq!(controller.observe(&later, Some(0)), Landing::ReserveMiss);
+
+        let mut fresh = panel_from(2 * MS);
+        let cap = nanos(RESERVE_CEILING_CAP);
+        let at_cap = frame(T120, 0, 2 * MS, cap, 1);
+        assert_eq!(fresh.observe(&at_cap, Some(0)), Landing::CompositorMiss);
+        let below = frame(T120, 1, 2 * MS, cap - US, 1);
+        assert_eq!(fresh.observe(&below, Some(0)), Landing::ReserveMiss);
+    }
+
+    /// One clean frame `k` with m in force, back `lead` before V(k+1).
+    fn clean_frames_from(controller: &mut ReserveController, k: u64, lead: u64) {
+        let m = m_ns(controller);
+        let landed = controller.observe(&frame(T120, k, m, lead, 0), Some(0));
+        assert_eq!(landed, Landing::Clean);
+    }
+
+    /// The compositor test compares with the clean frames among the key's
+    /// last 600 frames: an early clean frame stops counting once 600 more
+    /// have been read.
+    #[test]
+    fn a_clean_frames_lead_counts_for_600_frames() {
+        let run = |after: u64| {
+            let mut controller = panel_from(2 * MS);
+            let m = 2 * MS;
+            controller.observe(&frame(T120, 0, m, 2_200 * US, 0), Some(0));
+            for k in 1..=after {
+                controller.observe(&frame(T120, k, m, 3 * MS, 0), Some(0));
+            }
+            controller.observe(&frame(T120, after + 1, m, 2_500 * US, 1), Some(0))
+        };
+        assert_eq!(run(400), Landing::CompositorMiss, "2.2 ms still counts");
+        assert_eq!(run(600), Landing::ReserveMiss, "only 3 ms counts");
+    }
+
+    /// A display that needs 4.25 ms on a key whose m is 3.3 ms, every
+    /// frame done right at its deadline, two in flight: each frame
+    /// scheduled with the m in force misses and steps m again, up to the
+    /// ceiling, where frames land.
+    #[test]
+    fn a_shortfall_bigger_than_a_step_climbs_at_once() {
+        let mut controller = ReserveController::new();
+        controller.follow(PANEL, Duration::from_nanos(T165), Some(us(3_300)));
+        let need = 4_250 * US;
+        let mut in_flight = [3_300 * US; 2];
+        let landings: Vec<_> = (0..12)
+            .map(|k| {
+                let m = in_flight[k as usize % 2];
+                let refreshes = 1 + u64::from(m < need);
+                let landed = controller.observe(&frame(T165, k, m, m, refreshes), Some(1));
+                in_flight[k as usize % 2] = m_ns(&controller);
+                landed
+            })
+            .collect();
+        assert_eq!(landings[..4], [Landing::ReserveMiss; 4]);
+        assert_eq!(landings[4..], [Landing::Clean; 8]);
+        assert_eq!(
+            controller.reserve(),
+            Some(Duration::from_nanos(T165 * 3 / 4))
+        );
+        assert_eq!(counts(&controller).steps_up, 2);
+    }
+
+    /// A frame a refresh late that was scheduled with the ceiling forgets
+    /// the phase, and the next frame learns it again from the grid and d:
+    /// here the window's frames land a refresh later than the phase from
+    /// then on, and d reads it. One step below the ceiling, the phase stays
+    /// and the frames keep missing.
+    #[test]
+    fn a_late_frame_scheduled_with_the_ceiling_forgets_the_phase() {
+        let run = |m: u64| {
+            let mut controller = panel_from(m);
+            for k in 0..4 {
+                controller.observe(&frame(T120, k, m, m + 100 * US, 0), Some(0));
+            }
+            let mut late = |k| controller.observe(&frame(T120, k, m, m + 50 * US, 1), Some(1));
+            (late(4), late(5))
+        };
+        let cap = nanos(RESERVE_CEILING_CAP);
+        assert_eq!(run(cap), (Landing::CompositorMiss, Landing::Clean));
+        assert_eq!(run(4 * MS), (Landing::ReserveMiss, Landing::ReserveMiss));
+    }
+
+    /// Until a key's phase is learned the scheduler gets the ceiling, and
+    /// the key's m once it is. A pause, which forgets the phase, does not
+    /// bring the ceiling back; a follow, which restarts the learning, does.
+    #[test]
+    fn the_scheduler_gets_the_ceiling_until_the_phase_is_learned() {
+        let mut controller = ReserveController::new();
+        assert_eq!(controller.reserve_to_schedule(), None);
+        controller.follow(PANEL, Duration::from_nanos(T120), None);
+        let cap = Some(RESERVE_CEILING_CAP);
+        assert_eq!(controller.reserve_to_schedule(), cap);
+        let landed = frame(T120, 0, 4 * MS, 5 * MS, 0);
+        assert_eq!(controller.observe(&landed, None), Landing::Off);
+        assert_eq!(controller.reserve_to_schedule(), cap, "no depth yet");
+        controller.observe(&frame(T120, 1, 4 * MS, 5 * MS, 0), Some(0));
+        assert_eq!(controller.reserve_to_schedule(), Some(ms(4)));
+        controller.observe(&frame(T120, 200, 4 * MS, 5 * MS, 1), Some(0));
+        assert_eq!(controller.reserve_to_schedule(), controller.reserve());
+        controller.follow(PANEL, Duration::from_nanos(T120), None);
+        assert_eq!(controller.reserve_to_schedule(), cap, "learning restarted");
     }
 
     /// The floor reads the latch-started p99 plus 0.25 ms once 100 frame
