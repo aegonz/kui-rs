@@ -3106,9 +3106,12 @@ fn the_newest_frame_published_while_waiting_is_the_one_presented() {
     run.harness.shutdown();
 }
 
-/// Run an endless animation for `ms` and return the frames the presenter
-/// received once the render thread has caught up.
-fn animate(run: &mut Manual, ms: u32) -> Vec<PresentedFrame> {
+/// Run an endless animation until the presenter has received `frames`
+/// more frames, one slot at a time: each slot's frame is presented before
+/// the next tick, so none is displaced however slow the render thread
+/// runs. Returns every frame the presenter received once the render thread
+/// has caught up.
+fn animate(run: &mut Manual, frames: usize) -> Vec<PresentedFrame> {
     let parks = run.harness.probe().parks;
     let animation =
         run.harness
@@ -3117,7 +3120,14 @@ fn animate(run: &mut Manual, ms: u32) -> Vec<PresentedFrame> {
                 ControlFlow::Continue
             });
     run.parked_after(parks);
-    run.steps(ms);
+    // Slots 1 and 2: the animation holds each slot at its tick before the
+    // count starts.
+    run.steps(16);
+    let base = run.presented_count();
+    for n in 1..=frames {
+        run.steps(8); // the slot's tick produces its frame
+        run.wait_presented(base + n);
+    }
     animation.pause();
     run.steps(32);
     run.harness.presented_through_published(SETTLE)
@@ -3129,9 +3139,10 @@ fn animate(run: &mut Manual, ms: u32) -> Vec<PresentedFrame> {
 /// drawable in both.
 #[test]
 fn the_first_present_hold_is_consulted_once_per_window_at_most() {
+    const FRAMES: usize = 20;
     let mut shown = Manual::start(Box::new(empty));
-    let presented = animate(&mut shown, 160);
-    assert!(presented.len() > 15, "{}", presented.len());
+    let presented = animate(&mut shown, FRAMES);
+    assert!(presented.len() >= FRAMES, "{}", presented.len());
     assert_eq!(
         shown.harness.first_present_waits(),
         0,
@@ -3155,8 +3166,8 @@ fn the_first_present_hold_is_consulted_once_per_window_at_most() {
         std::thread::sleep(Duration::from_millis(1));
     }
     new.send(WindowEvent::Occluded { occluded: false });
-    let presented = animate(&mut new, 160);
-    assert!(presented.len() > 15, "{}", presented.len());
+    let presented = animate(&mut new, FRAMES);
+    assert!(presented.len() >= FRAMES, "{}", presented.len());
     assert_eq!(
         new.harness.first_present_waits(),
         u32::from(cfg!(target_os = "macos")),
