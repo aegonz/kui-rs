@@ -32,7 +32,7 @@ pub struct WorkloadRun {
     #[serde(default)]
     pub published: u64,
     /// Reported and never gating: the workload's counts are not repeatable
-    /// (`workloads::ADVISORY` says why).
+    /// (the tool's advisory list says why: `list` prints it).
     #[serde(default)]
     pub advisory: bool,
     pub process_instructions: u64,

@@ -18,6 +18,8 @@ workspace = true
 metrics = ["kui-render/metrics"]
 
 [dependencies]
+# The paired timing check's driver (`ab`).
+anyhow.workspace = true
 clap.workspace = true
 # The allocation and CPU counters (renderer ruling 15).
 kui-counters.workspace = true

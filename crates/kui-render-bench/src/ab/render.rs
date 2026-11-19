@@ -1,0 +1,107 @@
+//! The renderer's workloads (`kui-render-bench ab`).
+//!
+//! Each is a grid scene of this crate drawn into kui-render's retained
+//! target on the GPU, headless, with no window and no frame loop, ticking:
+//! 100 single-record rewrites a frame.
+//!
+//! They moved here from kui-ab (renderer ruling 15) with their names,
+//! frame counts and readings, so they outlive the old core.
+
+use kui_render::{DeviceOptions, DeviceShared};
+
+use super::Tool;
+use super::compare::WorkloadRun;
+use super::measure::{Mark, Tally};
+use crate::acceptance::SceneRun;
+use crate::scenes::MakeGrid;
+use crate::scenes::lines::LineGrid;
+use crate::scenes::quads::{GridSize, Phase, QuadGrid, QuadStyle};
+
+/// Unmeasured frames before the measured ones.
+const WARMUP: u64 = 60;
+/// Measured frames.
+const FRAMES: u64 = 240;
+
+/// The workloads, each a grid scene ticking.
+const RUNS: [(&str, MakeGrid); 2] = [
+    ("render/rrect_tick", || {
+        Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded))
+    }),
+    ("render/lines_tick", || Box::new(LineGrid::new())),
+];
+
+/// `kui-render-bench ab`.
+pub const TOOL: Tool = Tool {
+    name: "kui-render-bench ab",
+    run_args: &["ab", "run"],
+    names,
+    advisory: &[],
+    run,
+};
+
+fn names() -> Vec<String> {
+    RUNS.iter().map(|(name, _)| (*name).to_owned()).collect()
+}
+
+/// Whether a workload `name` is wanted by `selectors` (name prefixes; all
+/// when empty).
+fn selects(selectors: &[String], name: &str) -> bool {
+    selectors.is_empty() || selectors.iter().any(|s| name.starts_with(s.as_str()))
+}
+
+fn run(selectors: &[String]) -> Vec<WorkloadRun> {
+    RUNS.into_iter()
+        .filter(|(name, _)| selects(selectors, name))
+        .map(|(name, grid)| run_one(name, grid))
+        .collect()
+}
+
+/// Run one workload: a window of kui-render on its own device drawing
+/// `grid`'s FULL frame, then [`WARMUP`] and [`FRAMES`] ticking frames into
+/// its retained target.
+///
+/// A frame is the scene recording its delta, then the renderer's
+/// completion check, apply, encode and submit, all on this thread. Each
+/// frame starts once the last has completed, and that wait (a spin on the
+/// completion check, whose length depends on the GPU) is outside the
+/// measured interval: every write is in place and the counts repeat.
+/// Metal's own threads (command-buffer completion) run beside it, so the
+/// off-thread count is the driver's as well as the renderer's.
+///
+/// # Panics
+///
+/// Without a GPU adapter: the workload cannot run.
+fn run_one(name: &str, grid: MakeGrid) -> WorkloadRun {
+    let shared = DeviceShared::new(&DeviceOptions::from_env())
+        .unwrap_or_else(|error| panic!("{error}: {name} needs a GPU adapter"));
+    let mut run = SceneRun::with_grid(&shared, grid(), 0);
+    for _ in 0..WARMUP {
+        run.wait();
+        run.frame(Phase::Tick);
+    }
+    let mut tally = Tally::default();
+    for _ in 0..FRAMES {
+        run.wait();
+        let before = Mark::start();
+        run.frame(Phase::Tick);
+        let after = Mark::end();
+        // Every frame is submitted: it publishes one frame.
+        tally.add(before, after, 1, 1);
+    }
+    run.wait();
+    tally.into_run(name.to_owned(), TOOL.is_advisory(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selectors_are_name_prefixes() {
+        assert!(selects(&[], "render/rrect_tick"));
+        let lines = ["render/lines".to_owned()];
+        assert!(selects(&lines, "render/lines_tick") && !selects(&lines, "render/rrect_tick"));
+        assert_eq!(names(), ["render/rrect_tick", "render/lines_tick"]);
+        assert!(TOOL.advisory.is_empty());
+    }
+}

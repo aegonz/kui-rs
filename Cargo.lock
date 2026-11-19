@@ -1990,6 +1990,7 @@ dependencies = [
 name = "kui-render-bench"
 version = "0.32.1"
 dependencies = [
+ "anyhow",
  "clap",
  "criterion",
  "kui-counters",

@@ -7,10 +7,13 @@
 //!   (`kui-counters`' counting allocator).
 //! - [`scenes`]: the fixed scenes and the deltas that drive them.
 //! - [`acceptance`]: the renderer's acceptance run over the quad scenes.
+//! - [`ab`]: the paired timing check's driver and the renderer's workloads
+//!   it compares (`kui-render-bench ab`; kui-ab shares the driver).
 //! - [`harness`], [`measure`], [`report`], [`cli`]: the timing harness, its
 //!   pacing, GPU timing and clock labels, its reports and its command line.
 #![deny(unsafe_code)]
 
+pub mod ab;
 pub mod acceptance;
 pub mod cli;
 pub mod counters;
