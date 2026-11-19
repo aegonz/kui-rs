@@ -1,5 +1,5 @@
-//! The primary window's first frame (F-59, L1b): when the host asked the
-//! window to show, when the system reported it visible, and when its first
+//! The primary window's first frame: when the host asked the window to
+//! show, when the system reported it visible, and when its first
 //! frame was presented.
 //!
 //! The show and visible stamps are the window's own
@@ -18,6 +18,12 @@ use serde::{Deserialize, Serialize};
 pub struct FirstFrame {
     /// Its frame id.
     pub frame_id: u64,
+    /// App thread: the producing iteration's loop-top clock read.
+    pub produce_start_ns: Option<u64>,
+    /// App thread: handed to the drawing thread's mailbox.
+    pub published_ns: Option<u64>,
+    /// Drawing thread: the drawable was acquired.
+    pub acquired_ns: Option<u64>,
     /// `Queue::present` returned.
     pub present_called_ns: u64,
     /// The drawable's presented time, when it reported one.
@@ -33,6 +39,9 @@ impl FirstFrame {
             .min_by_key(|record| record.frame_id)?;
         Some(Self {
             frame_id: first.frame_id,
+            produce_start_ns: first.stamp(FrameStage::ProduceStart),
+            published_ns: first.stamp(FrameStage::Published),
+            acquired_ns: first.stamp(FrameStage::Acquired),
             present_called_ns: first.stamp(FrameStage::PresentCalled)?,
             presented_ns: (first.presented_source == PresentedSource::DrawablePresentedTime
                 && first.presented_ns != 0)
@@ -131,6 +140,8 @@ mod tests {
         let base = Instant::now();
         let ms = Duration::from_millis;
         let mut first = presented(2, base + ms(30));
+        first.set_stamp(FrameStage::ProduceStart, base + ms(2));
+        first.set_stamp(FrameStage::Acquired, base + ms(26));
         first.apply_drawable_reading(DrawableReading::Presented(stamp_ns(base + ms(38))));
         let mut held = FrameTimings::new(1);
         held.outcome = FrameOutcome::Overwritten;
@@ -145,6 +156,18 @@ mod tests {
         section.validate("test").expect("valid");
         let frame = section.first_frame.expect("read");
         assert_eq!(frame.frame_id, 2);
+        assert_eq!(
+            (
+                frame.produce_start_ns,
+                frame.published_ns,
+                frame.acquired_ns
+            ),
+            (
+                Some(stamp_ns(base + ms(2))),
+                None,
+                Some(stamp_ns(base + ms(26)))
+            )
+        );
         assert_eq!(frame.presented_ns, Some(stamp_ns(base + ms(38))));
         assert_eq!(section.shown_to_visible_ns, Some(20_000_000));
         assert_eq!(section.visible_to_first_present_call_ns, Some(10_000_000));
