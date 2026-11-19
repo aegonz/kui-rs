@@ -1140,6 +1140,11 @@ mod tests {
     }
 
     #[test]
+    fn the_latch_and_the_first_frame_are_report_version_10() {
+        const { assert!(CANARY_REPORT_VERSION >= 10) };
+    }
+
+    #[test]
     fn nine_stages_and_the_read_back_display_are_report_version_8() {
         const { assert!(CANARY_REPORT_VERSION >= 8) };
     }

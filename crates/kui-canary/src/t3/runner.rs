@@ -816,9 +816,7 @@ fn measure(
                 active.poll();
             }
             log.poll(&primary_timings);
-            if joins_at_steady.is_none() && started.elapsed() >= LATCH_STEADY_AFTER {
-                joins_at_steady = Some(join_totals(&primary_timings));
-            }
+            note_steady(&mut joins_at_steady, started.elapsed(), &primary_timings);
             sampler.poll()?;
             Ok(log.occluded_for(OCCLUSION_LIMIT)
                 || primary_timings.occluded_for(Instant::now(), OCCLUSION_LIMIT))
@@ -916,6 +914,23 @@ impl CountsAtStart {
             latch_joins: LatchJoins::between(self.joins, steady, join_totals(timings)),
         }
     }
+}
+
+/// Read the join totals once, at the first poll [`LATCH_STEADY_AFTER`] or
+/// more into the interval.
+fn note_steady(steady: &mut Option<JoinTotals>, elapsed: Duration, timings: &WindowTimings) {
+    if steady.is_none() && elapsed >= LATCH_STEADY_AFTER {
+        *steady = Some(join_totals(timings));
+    }
+}
+
+/// The steady state's start on the records' clock, when the interval
+/// reached it.
+fn steady_from_ns(interval_ns: &RangeInclusive<u64>, joins: LatchJoins) -> Option<u64> {
+    let after = u64::try_from(LATCH_STEADY_AFTER.as_nanos()).unwrap_or(u64::MAX);
+    joins
+        .abandoned_at_steady
+        .map(|_| interval_ns.start().saturating_add(after))
 }
 
 /// The late latch's join totals as the window last published them.
@@ -1710,7 +1725,11 @@ fn build_report(
         plant: config.plant,
         presented_coverage: PresentedCoverage::from_records(&outcome.records),
         off_grid: OffGrid::from_records(&outcome.records),
-        latch: LatchSection::from_records(&outcome.records, outcome.latch_joins),
+        latch: LatchSection::from_records(
+            &outcome.records,
+            outcome.latch_joins,
+            steady_from_ns(&outcome.interval_ns, outcome.latch_joins),
+        ),
         startup: outcome.startup,
     };
     let mut readings = ReplicaReadings::not_captured(NotCapturedReason::DriverLacksMeasurement);
@@ -2807,10 +2826,21 @@ mod tests {
         let config = config(T3Script::LiveTicks);
         let windows = windows_for(&config).expect("windows");
         let mut run = outcome(0..=u64::MAX);
+        let at_start = CountsAtStart::read(&hub);
+        let mut steady = None;
+        hub.set_latch_join_losses(1, 8);
+        note_steady(&mut steady, Duration::from_millis(999), &hub);
+        assert_eq!(steady, None, "before the steady state");
         hub.set_latch_join_losses(1, 9);
-        let steady = join_totals(&hub);
+        note_steady(&mut steady, LATCH_STEADY_AFTER, &hub);
         hub.set_latch_join_losses(1, 10);
-        run.latch_joins = LatchJoins::between(start, Some(steady), join_totals(&hub));
+        note_steady(&mut steady, Duration::from_secs(2), &hub);
+        assert_eq!(steady.map(|totals| totals.abandoned), Some(9), "read once");
+        run.latch_joins = at_start.over_interval(&hub, steady).latch_joins;
+        assert_eq!(
+            steady_from_ns(&(5..=10), run.latch_joins),
+            Some(5 + 1_000_000_000)
+        );
         run.startup = startup;
         let mut joined = FrameTimings::new(9);
         joined.render_cost_ns = Some(1_000_000);
@@ -2830,6 +2860,11 @@ mod tests {
         );
         assert!(extras.latch.terms.render_cost_ns.is_measured());
         assert_eq!(extras.startup, startup);
+        let json = serde_json::to_string(&report).expect("serialize");
+        assert_eq!(
+            crate::report::parse_canary_report(&json).expect("parses back"),
+            report
+        );
     }
 
     #[test]

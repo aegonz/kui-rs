@@ -152,7 +152,7 @@ pub struct AnsweredInput {
     pub folded_frames: u32,
 }
 
-/// What the late latch took and computed for one frame (L4).
+/// What the late latch took and computed for one frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LatchRecord {

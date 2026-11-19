@@ -1,5 +1,5 @@
-//! What a windowed run's late latch did (L4), from the primary window's
-//! records and its join counters.
+//! What a windowed run's late latch did, from the primary window's records
+//! and its join counters.
 //!
 //! - [`LatchTerms`]: each frame's three costs as the latch's estimator took
 //!   them, the sample they sum to, and what each slot's latch point was
@@ -7,16 +7,21 @@
 //! - [`GpuTermCheck`]: per frame, the measured GPU cost less the latch's GPU
 //!   term against the submit-to-present-call span on the frame's own stamps.
 //!   The latch takes off the present call it measured on the GPU clock, so
-//!   the difference is the two clocks' reads apart: near zero, except where
-//!   the term was capped at one period or fixed while the GPU was behind.
+//!   the difference is the two clocks' reads apart: near zero. A term capped
+//!   at one period or fixed at the GPU budget is outside that identity, so
+//!   those frames are counted and left out. A term fixed at kui's unmeasured
+//!   constant cannot be told apart here; such a frame normally has no
+//!   measured cost, so it has no check.
 //! - [`LatchJoins`]: frames the join lost over the interval, the abandoned
 //!   ones also counted from [`LATCH_STEADY_AFTER`] on, outside the
-//!   interval's first frames.
+//!   interval's first frames; [`UnjoinedPresented`] counts the presented
+//!   frames among them from the records.
 
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
-use kui_frame::timings::{FrameStage, FrameTimings};
+use kui_frame::timings::{FrameOutcome, FrameStage, FrameTimings};
+use kui_frame::{HANDOFF_AND_ACQUIRE, JOIN_PENDING, StageBudgets};
 use kui_perf_schema::{Distribution, Metric, NotCapturedReason, SignedDistribution};
 use serde::{Deserialize, Serialize};
 
@@ -40,6 +45,21 @@ pub fn gpu_term_check_ns(record: &FrameTimings) -> Option<i64> {
 /// not hold for it by design.
 fn capped(record: &FrameTimings) -> bool {
     record.native_period_ns != 0 && record.latch_gpu_ns == Some(record.native_period_ns)
+}
+
+/// The latch's GPU term was fixed at the GPU budget while the GPU was
+/// behind: the budget the scheduler derives from the period and the
+/// reserve's m (the record's reserve is m + h + a).
+fn fixed_at_budget(record: &FrameTimings) -> bool {
+    let (Some(term), Some(reserve)) = (record.latch_gpu_ns, record.latch_reserve_ns) else {
+        return false;
+    };
+    if record.native_period_ns == 0 {
+        return false;
+    }
+    let m = Duration::from_nanos(reserve).saturating_sub(HANDOFF_AND_ACQUIRE);
+    let budget = StageBudgets::for_period(Duration::from_nanos(record.native_period_ns), m).gpu;
+    u128::from(term) == budget.as_nanos()
 }
 
 /// The latch's per-frame terms over the interval's records, in ns. Each
@@ -112,21 +132,24 @@ impl LatchTerms {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GpuTermCheck {
-    /// Frames with a GPU cost, a GPU term and both stamps, the capped ones
-    /// left out: the population of `difference_ns`.
+    /// Frames with a GPU cost, a GPU term and both stamps, the capped and
+    /// fixed ones left out: the population of `difference_ns`.
     pub frames: u64,
     /// Frames whose GPU term was capped at one native period, left out.
     pub capped_frames: u64,
+    /// Frames whose GPU term was fixed at the GPU budget while the GPU was
+    /// behind, left out.
+    pub fixed_frames: u64,
     /// The difference, in ns: the latch's present call is read on the GPU
     /// clock and the stamps on the frame clock, so it is the reads apart,
-    /// near zero. A GPU term fixed while the GPU was behind shows here as
-    /// an outlier.
+    /// near zero.
     pub difference_ns: Metric<SignedDistribution>,
 }
 
 impl GpuTermCheck {
     fn from_records(records: &[FrameTimings]) -> Self {
         let mut capped_frames = 0;
+        let mut fixed_frames = 0;
         let mut differences = Vec::new();
         for record in records {
             let Some(difference) = gpu_term_check_ns(record) else {
@@ -134,6 +157,8 @@ impl GpuTermCheck {
             };
             if capped(record) {
                 capped_frames += 1;
+            } else if fixed_at_budget(record) {
+                fixed_frames += 1;
             } else {
                 differences.push(difference);
             }
@@ -141,6 +166,7 @@ impl GpuTermCheck {
         Self {
             frames: differences.len() as u64,
             capped_frames,
+            fixed_frames,
             difference_ns: Metric::from_option(
                 SignedDistribution::from_samples(&differences),
                 NotCapturedReason::NoFramesRecorded,
@@ -190,6 +216,52 @@ impl LatchJoins {
     }
 }
 
+/// Presented frames the latch never joined, from the records.
+///
+/// Such a frame has a render cost and no GPU term. The last
+/// [`JOIN_PENDING`] frames of the interval are left out, since their join
+/// may complete after it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnjoinedPresented {
+    /// Over the interval.
+    pub frames: u64,
+    /// Those whose step started at or after [`LATCH_STEADY_AFTER`]; `None`
+    /// for an interval that ended first.
+    pub at_steady: Option<u64>,
+}
+
+impl UnjoinedPresented {
+    fn from_records(records: &[FrameTimings], steady_from_ns: Option<u64>) -> Self {
+        let last = records.iter().map(|record| record.frame_id).max();
+        let settled = |record: &&FrameTimings| {
+            last.is_some_and(|last| record.frame_id + JOIN_PENDING as u64 <= last)
+        };
+        let unjoined: Vec<&FrameTimings> = records
+            .iter()
+            .filter(settled)
+            .filter(|record| {
+                record.outcome == FrameOutcome::Submitted
+                    && record.render_cost_ns.is_some()
+                    && record.latch_gpu_ns.is_none()
+            })
+            .collect();
+        Self {
+            frames: unjoined.len() as u64,
+            at_steady: steady_from_ns.map(|from| {
+                unjoined
+                    .iter()
+                    .filter(|record| {
+                        record
+                            .stamp(FrameStage::ProduceStart)
+                            .is_some_and(|start| start >= from)
+                    })
+                    .count() as u64
+            }),
+        }
+    }
+}
+
 /// What the primary window's late latch did over the interval.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -200,35 +272,55 @@ pub struct LatchSection {
     pub gpu_check: GpuTermCheck,
     /// The join's losses.
     pub joins: LatchJoins,
+    /// The presented frames among them.
+    pub presented_unjoined: UnjoinedPresented,
 }
 
 impl LatchSection {
-    /// The section of the interval's `records` and the join's `joins`.
-    pub fn from_records(records: &[FrameTimings], joins: LatchJoins) -> Self {
+    /// The section of the interval's `records` and the join's `joins`;
+    /// `steady_from_ns` is the steady state's start on the records' clock,
+    /// `None` for an interval that ended first.
+    pub fn from_records(
+        records: &[FrameTimings],
+        joins: LatchJoins,
+        steady_from_ns: Option<u64>,
+    ) -> Self {
         Self {
             terms: LatchTerms::from_records(records),
             gpu_check: GpuTermCheck::from_records(records),
             joins,
+            presented_unjoined: UnjoinedPresented::from_records(records, steady_from_ns),
         }
     }
 
     /// The one line a run prints: the join's losses and the GPU check.
     pub fn summary(&self) -> String {
-        let steady = self
-            .joins
-            .abandoned_at_steady
-            .map_or_else(|| "not reached".to_owned(), |count| count.to_string());
+        let count = |count: Option<u64>| {
+            count.map_or_else(|| "not reached".to_owned(), |count| count.to_string())
+        };
         let check = match &self.gpu_check.difference_ns {
             Metric::Measured(d) => format!(
-                "gpu_cost - latch_gpu - present call over {} frames ({} capped): min {} p50 {} \
-                 p99 {} max {} ns",
-                d.samples, self.gpu_check.capped_frames, d.min, d.p50, d.p99, d.max
+                "gpu_cost - latch_gpu - present call over {} frames ({} capped, {} fixed): min \
+                 {} p50 {} p99 {} max {} ns",
+                d.samples,
+                self.gpu_check.capped_frames,
+                self.gpu_check.fixed_frames,
+                d.min,
+                d.p50,
+                d.p99,
+                d.max
             ),
             Metric::NotCaptured(_) => "no frame to check gpu_cost - latch_gpu against".to_owned(),
         };
         format!(
-            "latch joins lapped {}, abandoned {} ({steady} after {} ms); {check}",
-            self.joins.lapped, self.joins.abandoned, self.joins.steady_after_ms
+            "latch joins lapped {}, abandoned {} ({} after {} ms), presented unjoined {} ({} \
+             after); {check}",
+            self.joins.lapped,
+            self.joins.abandoned,
+            count(self.joins.abandoned_at_steady),
+            self.joins.steady_after_ms,
+            self.presented_unjoined.frames,
+            count(self.presented_unjoined.at_steady)
         )
     }
 
@@ -260,6 +352,14 @@ impl LatchSection {
             "{document}: latch.joins counts more abandoned joins at steady state than in the \
              interval: {:?}",
             self.joins
+        );
+        let unjoined = self.presented_unjoined;
+        ensure!(
+            unjoined
+                .at_steady
+                .is_none_or(|steady| steady <= unjoined.frames)
+                && unjoined.at_steady.is_some() == self.joins.abandoned_at_steady.is_some(),
+            "{document}: latch.presented_unjoined does not add up: {unjoined:?}"
         );
         Ok(())
     }
@@ -322,6 +422,7 @@ mod tests {
         let section = LatchSection::from_records(
             &records,
             LatchJoins::between(JoinTotals::default(), None, JoinTotals::default()),
+            None,
         );
         section.validate("test").expect("valid");
         assert_eq!(
@@ -354,10 +455,67 @@ mod tests {
     }
 
     #[test]
+    fn a_term_fixed_at_the_gpu_budget_is_counted_and_left_out_of_the_check() {
+        // `joined`'s reserve is 1 ms, so m is 0.7 ms: at 120 Hz the GPU
+        // budget is about 2.5 ms.
+        let budget =
+            StageBudgets::for_period(Duration::from_nanos(PERIOD), Duration::from_micros(700)).gpu;
+        let budget = u64::try_from(budget.as_nanos()).expect("fits");
+        assert_eq!(budget / 100_000, 24, "{budget}");
+        let mut fixed = joined(2);
+        fixed.latch_gpu_ns = Some(budget);
+        let mut near = joined(3);
+        near.latch_gpu_ns = Some(budget + 1);
+        let check = GpuTermCheck::from_records(&[joined(1), fixed, near]);
+        assert_eq!(
+            (check.frames, check.fixed_frames, check.capped_frames),
+            (2, 1, 0)
+        );
+    }
+
+    #[test]
+    fn presented_frames_the_latch_never_joined_are_counted_whole_and_at_steady() {
+        let base = Instant::now();
+        let unjoined = |frame_id: u64, started_ms: u64| {
+            let mut record = joined(frame_id);
+            record.latch_gpu_ns = None;
+            record.set_stamp(
+                FrameStage::ProduceStart,
+                base + Duration::from_millis(started_ms),
+            );
+            record
+        };
+        let mut skipped = unjoined(3, 1_500);
+        skipped.outcome = FrameOutcome::SkippedEmptyDamage;
+        let mut records = vec![unjoined(1, 100), unjoined(2, 1_200), skipped, joined(4)];
+        // The interval's last frames, whose join may complete after it.
+        records.extend((20..20 + JOIN_PENDING as u64).map(|frame_id| unjoined(frame_id, 2_000)));
+        let steady_from = kui_frame::timings::stamp_ns(base + Duration::from_secs(1));
+        let counts = UnjoinedPresented::from_records(&records, Some(steady_from));
+        assert_eq!((counts.frames, counts.at_steady), (2, Some(1)));
+        assert_eq!(
+            UnjoinedPresented::from_records(&records, None).at_steady,
+            None
+        );
+        let mut section = LatchSection::from_records(
+            &records,
+            LatchJoins::between(JoinTotals::default(), None, JoinTotals::default()),
+            None,
+        );
+        section.validate("test").expect("valid");
+        section.presented_unjoined.at_steady = Some(1);
+        assert!(
+            section.validate("test").is_err(),
+            "steady without the joins' steady"
+        );
+    }
+
+    #[test]
     fn a_run_with_no_latch_records_captures_nothing() {
         let section = LatchSection::from_records(
             &[FrameTimings::new(1)],
             LatchJoins::between(JoinTotals::default(), None, JoinTotals::default()),
+            None,
         );
         section.validate("test").expect("valid");
         assert_eq!(section.gpu_check.frames, 0);
@@ -389,7 +547,7 @@ mod tests {
             LatchJoins::between(start, None, end).abandoned_at_steady,
             None
         );
-        let mut section = LatchSection::from_records(&[], joins);
+        let mut section = LatchSection::from_records(&[], joins, Some(0));
         section.validate("test").expect("valid");
         section.joins.abandoned_at_steady = Some(6);
         assert!(section.validate("test").is_err());
@@ -405,11 +563,12 @@ mod tests {
                 abandoned: 2,
             },
         );
-        let line = LatchSection::from_records(&[joined(1)], joins).summary();
+        let line = LatchSection::from_records(&[joined(1)], joins, Some(0)).summary();
         assert_eq!(
             line,
-            "latch joins lapped 0, abandoned 2 (2 after 1000 ms); gpu_cost - latch_gpu - present \
-             call over 1 frames (0 capped): min 1000 p50 1000 p99 1000 max 1000 ns"
+            "latch joins lapped 0, abandoned 2 (2 after 1000 ms), presented unjoined 0 (0 \
+             after); gpu_cost - latch_gpu - present call over 1 frames (0 capped, 0 fixed): min \
+             1000 p50 1000 p99 1000 max 1000 ns"
         );
     }
 
@@ -418,6 +577,7 @@ mod tests {
         let mut section = LatchSection::from_records(
             &[joined(1)],
             LatchJoins::between(JoinTotals::default(), None, JoinTotals::default()),
+            None,
         );
         section.validate("test").expect("valid");
         section.gpu_check.frames = 2;
