@@ -397,7 +397,7 @@ pub(crate) trait PresentFrame {
     }
 
     /// The surface's frame latency, which the learned reserve is kept for
-    /// with the display (L5). Test presenters have 0 unless scripted to.
+    /// with the display. Test presenters have 0 unless scripted to.
     fn frame_latency(&self) -> u32 {
         0
     }
@@ -1001,7 +1001,7 @@ fn render_loop_with_clock(
 /// `DrawableMissing`); until then a reader sees the lower bound.
 ///
 /// The joined exact readings also drive the window's learned latch reserve
-/// m (L5, [`kui_frame::ReserveController`]), kept per (display, frame
+/// m ([`kui_frame::ReserveController`]), kept per (display, frame
 /// latency). The controller takes a key at its first exact reading, so a
 /// window with none (no Metal layer) keeps the scheduler's m; from then on
 /// each such reading is one outcome, read against the depth of the last
@@ -1018,8 +1018,10 @@ fn render_loop_with_clock(
 /// allocation, and no clock read but the resample. An idle window takes at
 /// most one timed wake per burst. `metrics` adds the record amend under the
 /// frame-record mutex, the input-to-glass histograms under their mutex, the
-/// counters, a load of the reserve's floor and, when the reserve's report
-/// changed, a copy of it under the hub's mutex.
+/// counters, a load of the reserve's floor, a compare of the reserve's
+/// report and, when what a reader sees changed (m, the floor, a key or a
+/// count, which is every frame at the ceiling or in a depth stretch), a
+/// copy of it under the hub's mutex.
 struct PresentedTimes {
     join: kui_frame::PresentedJoin,
     depth: kui_frame::DisplayDepth,
@@ -1332,7 +1334,7 @@ impl PresentedTimes {
             }
             sink.note_display_depth(estimate);
             let report = self.reserve.report();
-            if report != self.reported {
+            if !report.reads_the_same(&self.reported) {
                 self.reported = report;
                 sink.note_latch_reserve(&report);
             }
@@ -5326,6 +5328,8 @@ mod tests {
         dropped: u64,
         /// From this frame on, the surface runs Immediate.
         immediate_from: Option<u64>,
+        /// From this frame on, the surface's frame latency is 2.
+        latency_2_from: Option<u64>,
         last_frame: u64,
         #[cfg(feature = "metrics")]
         timings: Option<Arc<crate::metrics::WindowTimings>>,
@@ -5360,6 +5364,7 @@ mod tests {
                 skip_from: None,
                 dropped: 0,
                 immediate_from: None,
+                latency_2_from: None,
                 last_frame: 0,
                 #[cfg(feature = "metrics")]
                 timings: None,
@@ -5526,6 +5531,13 @@ mod tests {
                 Some(from) if self.last_frame >= from => PresentMode::Immediate,
                 _ => PresentMode::Fifo,
             })
+        }
+
+        fn frame_latency(&self) -> u32 {
+            match self.latency_2_from {
+                Some(from) if self.last_frame >= from => 2,
+                _ => 0,
+            }
         }
 
         #[cfg(feature = "metrics")]
@@ -6362,13 +6374,13 @@ mod tests {
         })
     }
 
-    /// L5 in the render loop, in every build. The first exact reading
-    /// starts the window's m at 4 ms (120 Hz). Frame `MISSED` lands late
-    /// with its present call back 1 ms before its deadline: a reserve
-    /// miss, so m steps up at once to the 4.75 ms cap (1.25 m would be
-    /// 5 ms). Frame `MISSED + 1`, in flight
-    /// with the old m, misses too and moves nothing; frame `MISSED + 2`,
-    /// back after its own deadline, is a cost miss and moves nothing.
+    /// The learned reserve in the render loop, in every build. The first
+    /// exact reading starts the window's m at 4 ms (120 Hz). Frame
+    /// `MISSED` lands late with its present call back 1 ms before its
+    /// deadline: a reserve miss, so m steps up at once to the 4.75 ms cap
+    /// (1.25 m would be 5 ms). Frame `MISSED + 1`, in flight with the old
+    /// m, misses too and moves nothing; frame `MISSED + 2`, back after its
+    /// own deadline, is a cost miss and moves nothing.
     #[test]
     fn a_reserve_miss_on_the_glass_raises_the_windows_reserve() {
         let mut presenter = ReadingPresenter::bare(late_from_missed);
@@ -6435,6 +6447,62 @@ mod tests {
                 "{report:?}"
             );
         }
+    }
+
+    /// A frame-latency change gives the new latency its own reserve too,
+    /// which starts at 4 ms; the old latency keeps its 4.75 ms.
+    #[test]
+    fn a_new_frame_latency_takes_its_own_reserve() {
+        let mut presenter = ReadingPresenter::bare(|frame_id| {
+            late_from_missed(if frame_id == MISSED { MISSED } else { 0 })
+        });
+        presenter.lead = Duration::from_millis(5);
+        presenter.latency_2_from = Some(MISSED + 2);
+        #[cfg(feature = "metrics")]
+        let timings = observed_timings();
+        #[cfg(feature = "metrics")]
+        {
+            presenter.timings = Some(Arc::clone(&timings));
+        }
+        let wake = present_snapshots(presenter, reserve_frames(MISSED + 3, 0), |_, _| {});
+        assert_eq!(wake.latch_reserve(), Some(Duration::from_millis(4)));
+        #[cfg(feature = "metrics")]
+        {
+            let report = timings.latch_reserve();
+            let reserves: Vec<_> = report
+                .entries
+                .iter()
+                .flatten()
+                .map(|entry| (entry.key().frame_latency, entry.reserve()))
+                .collect();
+            assert_eq!(
+                reserves,
+                [
+                    (0, kui_frame::RESERVE_CEILING_CAP),
+                    (2, Duration::from_millis(4))
+                ],
+                "{report:?}"
+            );
+        }
+    }
+
+    /// The floor the window task stores on the wake slot reaches the
+    /// reserve at the render thread's next drain: a 4.5 ms floor raises m
+    /// from its 4 ms start.
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn the_wake_slots_floor_raises_the_windows_reserve() {
+        let timings = observed_timings();
+        let mut presenter = ReadingPresenter::new(|_| late_from_missed(0), &timings);
+        presenter.lead = Duration::from_millis(5);
+        let floor = Duration::from_micros(4_500);
+        let wake = present_snapshots(presenter, reserve_frames(MISSED, 0), |frame_id, wake| {
+            if frame_id == MISSED - 1 {
+                wake.note_reserve_floor(floor);
+            }
+        });
+        assert_eq!(wake.latch_reserve(), Some(floor));
+        assert_eq!(timings.latch_reserve().floor, floor);
     }
 
     /// A geometry report the held frame was built at changes nothing; a

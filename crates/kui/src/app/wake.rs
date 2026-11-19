@@ -420,7 +420,7 @@ pub struct WakeSlot {
     /// The window's display: its system id in the high half, and in the
     /// low half a count bumped each time the window moves to another one.
     display_generation: AtomicU64,
-    /// The learned latch reserve m in ns (L5), 0 before the render thread
+    /// The learned latch reserve m in ns, 0 before the render thread
     /// learns one.
     latch_reserve_ns: AtomicU64,
     /// The learned reserve's floor in ns (`metrics`: frame-start lateness

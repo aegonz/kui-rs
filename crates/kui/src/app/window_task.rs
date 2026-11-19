@@ -1054,7 +1054,7 @@ impl WindowTask {
             let joined = self.cost_join.note_gpu(frame_id, from_submit, cap);
             self.feed_joined(joined);
         }
-        // L5: the render thread's learned m, once it learned one. An
+        // The render thread's learned m, once it learned one. An
         // unchanged m costs the scheduler one compare.
         if let Some(reserve) = self.wake.latch_reserve() {
             self.scheduler
@@ -1432,7 +1432,7 @@ impl WindowTask {
     /// this wake was that instant's (the armed L(k) or backup deadline, or
     /// the tick a backup stood in for). Retry deadlines, registration
     /// waits and frames an event started are not filed. A filed start
-    /// refreshes the learned reserve's floor on the wake slot (L5): two
+    /// refreshes the learned reserve's floor on the wake slot: two
     /// percentiles of 32 buckets and one store.
     #[cfg(feature = "metrics")]
     fn note_frame_start(&mut self, now: Instant, produce: &Produce) {

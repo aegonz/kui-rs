@@ -2660,7 +2660,7 @@ fn a_published_frame_carries_the_render_budget_of_its_refresh_period() {
     run.harness.shutdown();
 }
 
-/// L5: a learned m the render thread stores on the wake slot reaches the
+/// A learned m the render thread stores on the wake slot reaches the
 /// scheduler at the loop's next iteration, and the next frame's stages
 /// reserve it.
 #[test]

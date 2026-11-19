@@ -112,7 +112,7 @@ pub struct FrameSnapshot {
     /// on a snapshot no frame step produced. Frame content, set at publish.
     pub target: Option<Instant>,
     /// The frame's deadline V(k+1) − m (`FrameInfo::deadline`), with the
-    /// latch reserve m it was scheduled with: the learned reserve (L5)
+    /// latch reserve m it was scheduled with: the learned reserve
     /// reads a miss against it. Frame content, set at publish.
     pub deadline: Option<Instant>,
     /// The display's native period T (`FrameInfo::native_period`), which
