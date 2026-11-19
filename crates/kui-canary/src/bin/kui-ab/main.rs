@@ -6,7 +6,7 @@
 //! `kui-render-bench ab`; the counters are `kui-counters`.
 //! `scripts/v2-ab-check.sh` builds both tools at base and head and runs
 //! each one's `compare`; docs/perf/v2-ab-check.md says what the numbers
-//! mean. This binary goes with the old core at the cut-over (HC-2).
+//! mean. This binary is deleted with the old core.
 
 mod workloads;
 

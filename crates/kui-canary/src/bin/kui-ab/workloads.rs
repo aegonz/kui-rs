@@ -9,8 +9,8 @@
 //! their own T1 script (60 Hz frames, two 120 Hz slots each) and report one
 //! workload per frame class.
 //!
-//! The renderer's workloads (`render/`) are `kui-render-bench ab`'s
-//! (renderer ruling 15).
+//! The renderer's workloads (`render/`) are `kui-render-bench ab`'s: they
+//! outlive the old core.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

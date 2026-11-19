@@ -21,8 +21,8 @@ fn check(runs: &[WorkloadRun], names: &[&str]) {
     for run in runs {
         assert_eq!((run.frames, run.published), (240, 240), "{run:?}");
         assert!(!run.advisory, "{run:?}");
-        // wgpu allocates on every frame (38 at R2a): a count of zero would
-        // mean the process counter is not counting.
+        // wgpu allocates on every frame (38 times today): a count of zero
+        // would mean the process counter is not counting.
         assert!(run.thread_instructions > 0 && run.allocs > 0, "{run:?}");
     }
 }

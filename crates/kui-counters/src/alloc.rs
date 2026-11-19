@@ -134,7 +134,12 @@ pub fn count_process() -> bool {
     PROCESS_ON.store(true, Ordering::Relaxed);
     let before = PROCESS_ALLOCS.load(Ordering::Relaxed);
     drop(std::hint::black_box(Box::new(0_u64)));
-    PROCESS_ALLOCS.load(Ordering::Relaxed) > before
+    let counting = PROCESS_ALLOCS.load(Ordering::Relaxed) > before;
+    if !counting {
+        // `process` stays `None`: nothing reads zeros as a measurement.
+        PROCESS_ON.store(false, Ordering::Relaxed);
+    }
+    counting
 }
 
 /// The whole process's counts since [`count_process`], or `None` before

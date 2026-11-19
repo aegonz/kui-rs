@@ -18,8 +18,8 @@
 //! no KUI crate but `kui-records` and `kui-types`, and no GPU or window
 //! crate: it shares nothing with what it judges.
 //! `kui-counters`, the counters the timing check and the allocation rows
-//! read, has no normal dependency at all (renderer ruling 15: it outlives
-//! the old core, and whatever measures may depend on it).
+//! read, has no normal dependency at all: it outlives the old core, and
+//! whatever measures may depend on it.
 //! Dev- and build-dependencies are not followed: they never reach a
 //! consumer's binary.
 

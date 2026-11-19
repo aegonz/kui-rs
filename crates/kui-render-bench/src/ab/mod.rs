@@ -13,7 +13,7 @@
 //!
 //! Two tools use this driver: `kui-render-bench ab`, whose workloads are the
 //! renderer's ([`render`]), and kui-ab (kui-canary), whose are the old
-//! core's and go with it at the cut-over. Both read `kui-counters`
+//! core's and are deleted with it. Both read `kui-counters`
 //! ([`measure`]); the limits are fixed here, and the gate script builds
 //! base's copy of this module on both sides, so a PR cannot set the limits
 //! it is judged by.
@@ -647,5 +647,7 @@ mod tests {
         assert_eq!(main(&tool, ["run"]), Status::Error.code());
         let error = measure_workloads(&tool, &[]).unwrap_err().to_string();
         assert!(error.contains("global allocator"), "{error}");
+        // The refusal leaves process counting off: it never reads zeros.
+        assert!(kui_counters::alloc::process().is_none());
     }
 }
