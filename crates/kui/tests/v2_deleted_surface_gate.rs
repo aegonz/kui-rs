@@ -527,6 +527,37 @@ const DELETED: &[(&str, &str)] = &[
         "frames_in_flight",
         "one-refresh target: the scheduler no longer counts unpresented frames",
     ),
+    // F-65: the low-latency profile presents with Immediate on every display
+    // (ADR-046 decision 30, amended 2026-11-18), so the variable-rate check
+    // and the event that carried it are gone.
+    (
+        "DisplayCapsChanged",
+        "F-65: the present mode no longer depends on the display",
+    ),
+    (
+        "presents_at_variable_rate",
+        "F-65: the present mode no longer depends on the display",
+    ),
+    ("PresentCaps", "F-65: no variable-rate check to track"),
+    ("next_present_caps", "F-65: no variable-rate check to track"),
+    ("sync_present_caps", "F-65: no variable-rate check to track"),
+    (
+        "reread_display_caps",
+        "F-65: no variable-rate check to track",
+    ),
+    (
+        "poll_full_screen_exit",
+        "F-65: the host no longer re-reads full screen at about_to_wait",
+    ),
+    (
+        "full_screen_exits",
+        "F-65: the host no longer re-reads full screen at about_to_wait",
+    ),
+    ("safe_for_immediate", "F-65: Immediate on every display"),
+    (
+        "pending_present_mode",
+        "F-65: the UI thread stages no present mode",
+    ),
 ];
 
 /// Directories scanned, relative to the workspace root.

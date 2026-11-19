@@ -474,7 +474,7 @@ impl SurfaceFrameStatus {
 /// # Returns
 ///
 /// The selected `PresentMode`.
-pub(crate) fn select_present_mode(available: &[PresentMode], low_latency: bool) -> PresentMode {
+fn select_present_mode(available: &[PresentMode], low_latency: bool) -> PresentMode {
     if low_latency {
         // Mailbox: tear-free triple buffer, no vsync. Vulkan/DX12/GL.
         if available.contains(&PresentMode::Mailbox) {
@@ -674,8 +674,7 @@ pub struct WindowSurface {
     supports_immediate: bool,
 
     /// Present modes advertised by this surface. Captured at construction
-    /// and exposed via `available_present_modes()` so `WindowTask` can call
-    /// `select_present_mode` without duplicating policy.
+    /// and exposed via `available_present_modes()` for diagnostics.
     available_present_modes: Vec<PresentMode>,
 
     /// Turns a requested present mode into the configured mode and frame
@@ -1211,9 +1210,7 @@ impl WindowSurface {
 
     /// The list of present modes available at surface-creation time.
     ///
-    /// Used by `WindowTask`'s `DisplayCapsChanged` arm to call
-    /// `select_present_mode` with the live caps — keeping policy logic in
-    /// one place.
+    /// For diagnostics.
     ///
     /// The returned slice reflects caps at construction; the set does not
     /// change across the lifetime of a surface on the same adapter.
@@ -2101,6 +2098,26 @@ mod tests {
         let default = linear_clear_color(CLEAR_STYLE_COLOR);
         assert!((default.r - 0.012_983_031).abs() < 1e-5, "{default:?}");
         assert!((default.b - 0.027_320_892).abs() < 1e-5, "{default:?}");
+    }
+
+    /// ADR-046 decision 30, amended 2026-11-18: the low-latency profile
+    /// takes Immediate wherever the surface offers it (no display input);
+    /// Balanced stays on vsync. Rows: the advertised modes, then the mode
+    /// for `LowLatency` and for `Balanced`.
+    #[test]
+    fn select_present_mode_table_by_profile() {
+        use PresentMode::{AutoVsync, Fifo, Immediate, Mailbox};
+        let table: [(&[PresentMode], PresentMode, PresentMode); 4] = [
+            // Metal advertises exactly these two.
+            (&[Fifo, Immediate], Immediate, Fifo),
+            (&[Fifo, Mailbox, Immediate], Mailbox, Fifo),
+            (&[AutoVsync, Fifo], AutoVsync, AutoVsync),
+            (&[Fifo], Fifo, Fifo),
+        ];
+        for (modes, low_latency, balanced) in table {
+            assert_eq!(select_present_mode(modes, true), low_latency, "{modes:?}");
+            assert_eq!(select_present_mode(modes, false), balanced, "{modes:?}");
+        }
     }
 
     #[test]

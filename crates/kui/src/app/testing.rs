@@ -389,7 +389,6 @@ impl LoopHarness {
             session_id,
             host_calls: Arc::clone(&host_calls),
             render_thread,
-            available_present_modes: vec![wgpu::PresentMode::Fifo],
             container,
             event_rx,
             wake: Arc::clone(&config.wake),

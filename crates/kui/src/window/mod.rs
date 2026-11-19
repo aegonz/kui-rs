@@ -38,9 +38,7 @@ mod session;
 pub(crate) mod injector;
 
 pub use display_info::DisplayInfo;
-pub(crate) use display_info::{
-    PresentCaps, cache_display_info, next_present_caps, poll_full_screen_exit, reread_display_caps,
-};
+pub(crate) use display_info::cache_display_info;
 pub(crate) use id::WindowId;
 #[cfg(any(test, feature = "testing"))]
 pub use injector::{InjectError, NativeResize, WindowInjector, window_injector};

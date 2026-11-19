@@ -17,9 +17,6 @@ enum CoalesceKey {
     /// transitions. Only the newest value matters; intermediate ones
     /// are stale by the time the task processes them.
     FrameInterval,
-    /// Display capability snapshot — only the newest matters; rapid drags
-    /// across multiple monitors collapse to the final state.
-    DisplayCaps,
 }
 
 #[derive(Debug, Clone)]
@@ -107,7 +104,6 @@ fn coalesce_key(event: &WindowEvent) -> Option<CoalesceKey> {
         WindowEvent::RedrawRequested => Some(CoalesceKey::Redraw),
         WindowEvent::Input(InputEvent::MouseMoved { .. }) => Some(CoalesceKey::PointerMove),
         WindowEvent::FrameIntervalChanged { .. } => Some(CoalesceKey::FrameInterval),
-        WindowEvent::DisplayCapsChanged { .. } => Some(CoalesceKey::DisplayCaps),
         WindowEvent::Input(_)
         | WindowEvent::PointerSignal(_)
         | WindowEvent::PointerGesture(_)
@@ -345,27 +341,6 @@ mod tests {
             &events[0],
             WindowEvent::FrameIntervalChanged { interval }
                 if *interval == std::time::Duration::from_micros(8_333)
-        ));
-    }
-
-    #[test]
-    fn coalesces_display_caps_change_bursts_to_latest_value() {
-        let mut drain = CoalescedWindowEventDrain::default();
-        drain.push(WindowEvent::DisplayCapsChanged {
-            safe_for_immediate: false,
-        });
-        drain.push(WindowEvent::DisplayCapsChanged {
-            safe_for_immediate: true,
-        });
-
-        let (events, stats) = drain.finish();
-        assert_eq!(events.len(), 1);
-        assert_eq!(stats.coalesced_events, 1);
-        assert!(matches!(
-            &events[0],
-            WindowEvent::DisplayCapsChanged {
-                safe_for_immediate: true
-            }
         ));
     }
 
