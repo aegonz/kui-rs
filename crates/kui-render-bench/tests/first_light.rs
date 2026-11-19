@@ -286,9 +286,10 @@ fn summary_counts_shares_and_missed_refreshes() {
     assert_eq!(summary.input_to_glass_ms.n, 8);
     assert!((summary.presented_per_s - 0.3).abs() < 1e-9);
     assert_eq!((summary.stretches, summary.stretch_frames), (0, 0));
-    // The drawable wait, and presented times on the link's grid.
+    // The drawable wait past the opening three frames, and presented times
+    // on the link's grid.
     let wait = summary.render_to_acquired_ms;
-    assert_eq!((wait.n, wait.p50), (9, Some(0.5)));
+    assert_eq!((wait.n, wait.p50), (6, Some(0.5)));
     assert_eq!(summary.presented_phase_ms, Some(0.0));
     assert_eq!(summary.glass_stretches, 0);
 }
@@ -358,13 +359,20 @@ fn a_glass_stretch_is_found_where_lateness_misses_it() {
         (summary.glass_stretches, summary.glass_stretch_frames),
         (1, 120)
     );
+    // The normal is the run's p10 call-to-glass: the fast frames' 3.3 ms.
+    assert!((summary.glass_normal_ms.unwrap() - 3.3).abs() < 1e-3);
     let (mask, _) = glass_stretch_mask(&presented(&frames));
     assert!(!mask[19] && mask[20] && mask[139] && !mask[140]);
-    // 99 slow frames are no stretch; 15 ms is not slow enough.
+    // 99 slow frames are no stretch; 15 ms is under the 15.8 ms line and
+    // 16 ms over it.
     assert_eq!(glass_stretch_mask(&presented(&off_grid_run(99, 19.5))).1, 0);
     assert_eq!(
         glass_stretch_mask(&presented(&off_grid_run(150, 15.0))).1,
         0
+    );
+    assert_eq!(
+        glass_stretch_mask(&presented(&off_grid_run(120, 16.0))).1,
+        1
     );
 }
 
