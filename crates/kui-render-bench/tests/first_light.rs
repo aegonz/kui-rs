@@ -1,0 +1,745 @@
+//! First light's headless checks: the record and summary math (ruling 10's
+//! target, lateness, the stretch rule, coverage, the startup split), the
+//! flags, the bar schedule, and the scene drawn through the renderer
+//! offscreen. The scene tests need the Metal adapter; never skipped.
+
+use std::sync::{Arc, OnceLock};
+
+use kui_render::regions::AllocRegion;
+use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, WindowRenderer};
+use kui_render_bench::alloc::{AllocSnapshot, CountingAlloc};
+use kui_render_bench::first_light::args::{Args, FirstFrame, PresentArg};
+use kui_render_bench::first_light::record::{
+    AnsweredInput, Coverage, FrameRecord, Glass, Outcome, STRETCH_MIN_FRAMES, Startup, Summary,
+    first_reachable_refresh, percentile, refreshes_after_target, stretch_mask,
+};
+use kui_render_bench::first_light::scene::{BACKGROUND, BarSchedule, CROSSHAIR, DemoScene};
+use kui_render_bench::first_light::windowserver_cpu;
+
+#[global_allocator]
+static ALLOC: CountingAlloc = CountingAlloc;
+
+/// A 120 Hz period, ns.
+const P: u64 = 8_333_333;
+/// A grid anchor, ns.
+const A: u64 = 1_000_000_000;
+const MS: u64 = 1_000_000;
+
+// ---- ruling 10's target ----------------------------------------------
+
+#[test]
+fn target_is_the_first_refresh_at_or_after_the_start() {
+    // A call well before the next refresh: that refresh.
+    let start = A + P / 4;
+    let call = Some(A + P / 2);
+    assert_eq!(first_reachable_refresh(start, call, 0, A, P), Some(A + P));
+    // A start on a refresh aims at it (at or after).
+    assert_eq!(
+        first_reachable_refresh(A + 3 * P, None, 0, A, P),
+        Some(A + 3 * P)
+    );
+    // No present call: the start alone.
+    assert_eq!(first_reachable_refresh(A + 1, None, 0, A, P), Some(A + P));
+    // Several periods after the anchor.
+    assert_eq!(
+        first_reachable_refresh(A + 7 * P + 5, Some(A + 7 * P + 10), 0, A, P),
+        Some(A + 8 * P)
+    );
+    // The grid runs both ways from its anchor.
+    assert_eq!(
+        first_reachable_refresh(A - P - P / 2, None, 0, A, P),
+        Some(A - P)
+    );
+    assert_eq!(first_reachable_refresh(A, Some(A), 0, A, 0), None);
+}
+
+#[test]
+fn target_moves_to_the_refresh_the_present_call_can_reach() {
+    let start = A + P / 4;
+    // The call lands after the next refresh: the one after it.
+    assert_eq!(
+        first_reachable_refresh(start, Some(A + P + 1), 0, A, P),
+        Some(A + 2 * P)
+    );
+    // A call 1 ms before the refresh reaches it with no reserve ...
+    let call = Some(A + P - MS);
+    assert_eq!(first_reachable_refresh(start, call, 0, A, P), Some(A + P));
+    // ... and with a reserve up to 1 ms (exactly R before still reaches) ...
+    assert_eq!(first_reachable_refresh(start, call, MS, A, P), Some(A + P));
+    // ... but not with a 2 ms reserve (sitting 3's R = 2.0 ms).
+    assert_eq!(
+        first_reachable_refresh(start, call, 2 * MS, A, P),
+        Some(A + 2 * P)
+    );
+    // Never before the first refresh at or after the start, however early
+    // the call (it cannot precede the start, but the rule holds anyway).
+    assert_eq!(
+        first_reachable_refresh(A + 2 * P + 1, Some(A), 0, A, P),
+        Some(A + 3 * P)
+    );
+}
+
+// ---- lateness --------------------------------------------------------
+
+#[test]
+fn lateness_rounds_half_away_from_zero() {
+    let target = A + P;
+    assert_eq!(refreshes_after_target(target, target, P), Some(0));
+    assert_eq!(
+        refreshes_after_target(target + P / 2 - 1, target, P),
+        Some(0)
+    );
+    assert_eq!(
+        refreshes_after_target(target + P - P / 2 + 1, target, P),
+        Some(1)
+    );
+    assert_eq!(
+        refreshes_after_target(target + 2 * P + 10, target, P),
+        Some(2)
+    );
+    assert_eq!(
+        refreshes_after_target(target - P / 2 - 2, target, P),
+        Some(-1)
+    );
+    assert_eq!(
+        refreshes_after_target(target - P / 2 + 2, target, P),
+        Some(0)
+    );
+    assert_eq!(refreshes_after_target(0, target, P), None);
+    assert_eq!(refreshes_after_target(target, target, 0), None);
+}
+
+/// The bench's copy of the lateness rule is the frame crate's.
+#[cfg(all(feature = "first-light", target_os = "macos"))]
+#[test]
+fn lateness_matches_kui_frame() {
+    let target = A + 5 * P;
+    let mut checked = 0;
+    for step in -40_i64..=40 {
+        for period in [P, 6_060_606, 13_333_333] {
+            let presented = (i128::from(target) + i128::from(step) * i128::from(period) / 8) as u64;
+            assert_eq!(
+                refreshes_after_target(presented, target, period),
+                kui_frame::refreshes_after_target(presented, target, period),
+                "presented {presented}, period {period}"
+            );
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 81 * 3);
+}
+
+// ---- frames for the summary ------------------------------------------
+
+/// A presented frame `index` aimed at refresh `slot`, landing `late`
+/// refreshes after it (`None`: no presented time arrived), answering a
+/// move made `input_ms` before its start.
+fn frame(index: u64, slot: u64, late: Option<i64>, input_ms: Option<u64>) -> FrameRecord {
+    let target = A + slot * P;
+    let start = target - P / 2;
+    let mut record = FrameRecord::started(index + 1, start - 10_000, start);
+    record.input = input_ms.map(|ms| AnsweredInput {
+        count: 1,
+        event_ns: start - ms * MS,
+        received_ns: start - ms * MS + 200_000,
+        os_time: true,
+        oldest_event_ns: start - ms * MS,
+    });
+    record.present_called_ns = Some(start + 2 * MS);
+    record.target_ns = Some(target);
+    record.refresh_period_ns = Some(P);
+    record.land(late.map(|late| (i128::from(target) + i128::from(late) * i128::from(P)) as u64));
+    record
+}
+
+fn presented(frames: &[FrameRecord]) -> Vec<&FrameRecord> {
+    frames.iter().filter(|f| f.presented()).collect()
+}
+
+#[test]
+fn land_sets_glass_and_lateness() {
+    let mut record = frame(0, 3, Some(2), None);
+    assert_eq!(record.glass, Glass::Exact);
+    assert_eq!(record.refreshes_after_target, Some(2));
+    assert_eq!(record.presented_ns, Some(A + 5 * P));
+    record.land(None);
+    assert_eq!(
+        (record.glass, record.refreshes_after_target),
+        (Glass::Missing, None)
+    );
+}
+
+// ---- the stretch rule ------------------------------------------------
+
+/// `run` frames at +`late` between on-time frames.
+fn with_run(run: usize, late: i64) -> Vec<FrameRecord> {
+    let mut frames = Vec::new();
+    let mut slot = 0;
+    let mut push = |late: i64| {
+        frames.push(frame(slot, slot, Some(late), None));
+        slot += 1;
+    };
+    for _ in 0..10 {
+        push(0);
+    }
+    for _ in 0..run {
+        push(late);
+    }
+    for _ in 0..10 {
+        push(0);
+    }
+    frames
+}
+
+#[test]
+fn a_stretch_is_at_least_100_frames_at_plus_two() {
+    assert_eq!(STRETCH_MIN_FRAMES, 100);
+    let count = |frames: &[FrameRecord]| {
+        let (mask, stretches) = stretch_mask(&presented(frames));
+        (stretches, mask.iter().filter(|inside| **inside).count())
+    };
+    assert_eq!(
+        count(&with_run(99, 2)),
+        (0, 0),
+        "99 frames are not a stretch"
+    );
+    assert_eq!(count(&with_run(100, 2)), (1, 100), "100 frames are one");
+    assert_eq!(count(&with_run(250, 3)), (1, 250));
+    assert_eq!(count(&with_run(300, 1)), (0, 0), "+1 is not late enough");
+    // The mask marks exactly the run.
+    let frames = with_run(120, 2);
+    let (mask, _) = stretch_mask(&presented(&frames));
+    assert!(!mask[9] && mask[10] && mask[129] && !mask[130]);
+}
+
+#[test]
+fn a_frame_below_plus_two_or_with_no_time_breaks_a_stretch() {
+    for breaker in [Some(1), None] {
+        let mut frames = with_run(150, 2);
+        frames[10 + 75] = frame(85, 85, breaker, None);
+        let (mask, stretches) = stretch_mask(&presented(&frames));
+        assert_eq!(stretches, 0, "{breaker:?} splits 150 into 75 and 74");
+        assert!(mask.iter().all(|inside| !inside));
+    }
+    // Two runs of 100 apart are two stretches.
+    let mut frames = with_run(201, 2);
+    frames[10 + 100] = frame(110, 110, Some(0), None);
+    assert_eq!(stretch_mask(&presented(&frames)).1, 2);
+}
+
+// ---- the summary ------------------------------------------------------
+
+#[test]
+fn summary_counts_shares_and_missed_refreshes() {
+    // 4 on time, 2 at +1, 1 at +3, 1 early (-1), 1 with no presented time,
+    // 1 never presented.
+    let lates = [
+        Some(0),
+        Some(0),
+        Some(1),
+        Some(0),
+        Some(3),
+        Some(-1),
+        Some(1),
+        Some(0),
+        None,
+    ];
+    let mut frames: Vec<FrameRecord> = lates
+        .iter()
+        .enumerate()
+        .map(|(i, late)| frame(i as u64, i as u64, *late, Some(4)))
+        .collect();
+    let mut skipped = FrameRecord::started(10, A, A);
+    skipped.outcome = Outcome::SkippedTimeout;
+    skipped.glass = Glass::NotPresented;
+    frames.push(skipped);
+    let summary = Summary::of(&frames, 30_000_000_000);
+    assert_eq!(
+        (summary.frames, summary.presented, summary.not_presented),
+        (10, 9, 1)
+    );
+    assert_eq!(
+        (summary.exact, summary.missing, summary.not_arrived),
+        (8, 1, 0)
+    );
+    assert!((summary.exact_pct.unwrap() - 800.0 / 9.0).abs() < 1e-9);
+    // Missed = 1 + 3 + 1: early frames count nothing.
+    assert_eq!(summary.missed_refreshes, 5);
+    assert!((summary.missed_refreshes_per_min - 10.0).abs() < 1e-9);
+    assert_eq!(summary.landing.get(&-1), Some(&1));
+    assert_eq!(summary.landing.get(&0), Some(&4));
+    assert_eq!(summary.landing.get(&1), Some(&2));
+    assert_eq!(summary.landing.get(&3), Some(&1));
+    assert_eq!((summary.input_frames, summary.input_os_time_frames), (9, 9));
+    // Input to present call: 4 ms before the start, call 2 ms after it.
+    let call = summary.input_to_present_call_ms;
+    assert_eq!((call.n, call.p50), (9, Some(6.0)));
+    // Input to glass: exact frames only.
+    assert_eq!(summary.input_to_glass_ms.n, 8);
+    assert!((summary.presented_per_s - 0.3).abs() < 1e-9);
+    assert_eq!((summary.stretches, summary.stretch_frames), (0, 0));
+}
+
+#[test]
+fn stretch_free_glass_leaves_the_stretch_out() {
+    let mut frames = with_run(100, 2);
+    for f in &mut frames {
+        f.input = Some(AnsweredInput {
+            count: 1,
+            event_ns: f.produce_start_ns - 4 * MS,
+            received_ns: f.produce_start_ns - 4 * MS,
+            os_time: false,
+            oldest_event_ns: f.produce_start_ns - 4 * MS,
+        });
+    }
+    let summary = Summary::of(&frames, 1_000_000_000);
+    assert_eq!((summary.stretches, summary.stretch_frames), (1, 100));
+    assert!((summary.stretch_pct.unwrap() - 100.0 * 100.0 / 120.0).abs() < 1e-9);
+    assert_eq!(summary.input_to_glass_ms.n, 120);
+    assert_eq!(summary.input_to_glass_stretch_free_ms.n, 20);
+    // On-time frames land P/2 after their start; stretch frames 2P later.
+    let on_time = (4 * MS + P / 2) as f64 / 1e6;
+    assert_eq!(summary.input_to_glass_stretch_free_ms.p99, Some(on_time));
+    assert!(summary.input_to_glass_ms.p99.unwrap() > on_time + 16.0);
+    assert_eq!(summary.input_os_time_frames, 0);
+}
+
+#[test]
+fn coverage_splits_opening_streaks_and_isolated_frames() {
+    // Opening: slots 0..3; a streak at 10..14; isolated at 40 (exact) and
+    // 80 (missing); two frames 4 refreshes apart are still a streak.
+    let mut frames: Vec<FrameRecord> = (0..3).map(|s| frame(s, s, Some(0), None)).collect();
+    frames.extend((10..14).map(|s| frame(s, s, Some(0), None)));
+    frames.push(frame(40, 40, Some(0), None));
+    frames.push(frame(80, 80, None, None));
+    frames.push(frame(120, 120, Some(1), None));
+    frames.push(frame(124, 124, Some(1), None));
+    let coverage = Coverage::of(&presented(&frames));
+    assert_eq!(
+        coverage,
+        Coverage {
+            opening: 3,
+            opening_exact: 3,
+            streak: 6,
+            streak_exact: 6,
+            isolated: 2,
+            isolated_exact: 1,
+        }
+    );
+    // Five refreshes apart: isolated.
+    let mut frames: Vec<FrameRecord> = (0..3).map(|s| frame(s, s, Some(0), None)).collect();
+    frames.push(frame(20, 20, Some(0), None));
+    frames.push(frame(25, 25, Some(0), None));
+    assert_eq!(Coverage::of(&presented(&frames)).isolated, 2);
+}
+
+#[test]
+fn percentiles_are_nearest_rank() {
+    let mut values: Vec<f64> = (1..=10).rev().map(f64::from).collect();
+    assert_eq!(percentile(&mut values, 0.50), Some(6.0));
+    assert_eq!(percentile(&mut values, 0.95), Some(10.0));
+    assert_eq!(percentile(&mut values, 0.0), Some(1.0));
+    let mut values: Vec<f64> = (1..=200).map(f64::from).collect();
+    assert_eq!(percentile(&mut values, 0.99), Some(198.0));
+    assert_eq!(percentile(&mut [], 0.5), None);
+}
+
+#[test]
+fn startup_splits_creation_to_first_present() {
+    let startup = Startup {
+        process_start_ns: 10 * MS,
+        device_ready_ns: 60 * MS,
+        window_created_ns: 100 * MS,
+        surface_ready_ns: 104 * MS,
+        shown_ns: 110 * MS,
+        visible_ns: 130 * MS,
+        first_draw_start_ns: 131 * MS,
+        first_drawn_ns: 133 * MS,
+        first_start_ns: 131 * MS,
+        first_acquired_ns: 134 * MS,
+        first_present_called_ns: 135 * MS,
+        first_presented_ns: 150 * MS,
+        first_glass: Some(Glass::Exact),
+        first_occluded_polls: 0,
+    };
+    let spans = startup.spans();
+    assert_eq!(spans.process_to_window_created, Some(90.0));
+    assert_eq!(spans.created_to_shown, Some(10.0));
+    assert_eq!(spans.shown_to_visible, Some(20.0));
+    assert_eq!(spans.shown_to_first_start, Some(21.0));
+    assert_eq!(spans.visible_to_first_start, Some(1.0));
+    assert_eq!(spans.first_draw, Some(2.0));
+    assert_eq!(spans.first_start_to_acquired, Some(3.0));
+    assert_eq!(spans.first_start_to_present_call, Some(4.0));
+    assert_eq!(spans.first_present_call_to_presented, Some(15.0));
+    assert_eq!(spans.created_to_first_present_call, Some(35.0));
+    assert_eq!(spans.created_to_first_presented, Some(50.0));
+    // A stamp never reached gives no span.
+    let missing = Startup {
+        visible_ns: 0,
+        first_presented_ns: 0,
+        ..startup
+    };
+    let spans = missing.spans();
+    assert_eq!(
+        (spans.shown_to_visible, spans.created_to_first_presented),
+        (None, None)
+    );
+    assert_eq!(spans.created_to_first_present_call, Some(35.0));
+}
+
+#[test]
+fn records_serialize_with_the_canary_field_names() {
+    let record = frame(0, 2, Some(1), Some(3));
+    let json = serde_json::to_value(record).unwrap();
+    for field in [
+        "frame_id",
+        "outcome",
+        "input",
+        "dequeued_ns",
+        "produce_start_ns",
+        "present_called_ns",
+        "presented_ns",
+        "glass",
+        "target_ns",
+        "refresh_period_ns",
+        "refreshes_after_target",
+    ] {
+        assert!(json.get(field).is_some(), "no `{field}` in {json}");
+    }
+    assert_eq!(json["outcome"], "presented");
+    assert_eq!(json["glass"], "exact");
+    assert_eq!(json["input"]["count"], 1);
+    assert!(json["input"]["event_ns"].is_u64());
+}
+
+// ---- flags ------------------------------------------------------------
+
+fn parse(flags: &[&str]) -> Result<Args, String> {
+    Args::parse_from_checked(std::iter::once("kui-first-light").chain(flags.iter().copied()))
+}
+
+#[test]
+fn flags_default_to_one_immediate_run() {
+    let args = parse(&[]).unwrap();
+    assert_eq!(args.frame_latency, 1);
+    assert_eq!(args.present, PresentArg::Immediate);
+    assert_eq!(args.present.mode(), wgpu::PresentMode::Immediate);
+    assert_eq!((args.display, args.frames_out.as_deref()), (None, None));
+    assert_eq!(args.duration(), std::time::Duration::from_secs(10));
+    assert_eq!(args.name, "first-light");
+    assert_eq!(
+        (args.bars_ms, args.idle_burst_ms, args.burst_frames),
+        (50, None, 1)
+    );
+    assert_eq!(args.first_frame, FirstFrame::AsNow);
+    assert_eq!((args.lead_ns(), args.reach_ns()), (None, 0));
+    assert_eq!((args.size.width, args.size.height), (1512.0, 917.0));
+    assert!(!args.allow_locked);
+}
+
+#[test]
+fn every_flag_parses() {
+    let args = parse(&[
+        "--frame-latency",
+        "2",
+        "--present",
+        "fifo",
+        "--display",
+        "3",
+        "--seconds",
+        "60",
+        "--frames-out",
+        "out/dir",
+        "--name",
+        "lat2-r4",
+        "--bars-ms",
+        "0",
+        "--idle-burst-ms",
+        "10000",
+        "--burst-frames",
+        "3",
+        "--first-frame",
+        "present-on-show",
+        "--lead-ms",
+        "4.5",
+        "--reach-ms",
+        "2.25",
+        "--size",
+        "800x600",
+        "--allow-locked",
+    ])
+    .unwrap();
+    assert_eq!(args.frame_latency, 2);
+    assert_eq!(args.present.mode(), wgpu::PresentMode::Fifo);
+    assert_eq!(args.display, Some(3));
+    assert_eq!(args.duration(), std::time::Duration::from_mins(1));
+    assert_eq!(
+        args.frames_out.as_deref(),
+        Some(std::path::Path::new("out/dir"))
+    );
+    assert_eq!(args.name, "lat2-r4");
+    assert_eq!(
+        (args.bars_ms, args.idle_burst_ms, args.burst_frames),
+        (0, Some(10_000), 3)
+    );
+    assert_eq!(args.first_frame, FirstFrame::PresentOnShow);
+    assert_eq!(
+        (args.lead_ns(), args.reach_ns()),
+        (Some(4_500_000), 2_250_000)
+    );
+    assert_eq!((args.size.width, args.size.height), (800.0, 600.0));
+    assert!(args.allow_locked);
+    assert_eq!(
+        parse(&["--first-frame", "animation-off"])
+            .unwrap()
+            .first_frame,
+        FirstFrame::AnimationOff
+    );
+}
+
+#[test]
+fn bad_flags_are_refused() {
+    for bad in [
+        &["--frame-latency", "3"][..],
+        &["--frame-latency", "0"],
+        &["--present", "mailbox"],
+        &["--first-frame", "later"],
+        &["--size", "800"],
+        &["--size", "32x600"],
+        &["--size", "800x0"],
+        &["--seconds", "0"],
+        &["--seconds", "4000"],
+        &["--seconds", "nan"],
+        &["--lead-ms", "0"],
+        &["--lead-ms", "60"],
+        &["--reach-ms", "-1"],
+        &["--reach-ms", "50"],
+        &["--idle-burst-ms", "0"],
+        &["--burst-frames", "0"],
+        &["--name", "a/b"],
+        &["--name", ""],
+        &["--display", "main"],
+        &["--fullscreen"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?} parsed");
+    }
+}
+
+#[test]
+fn windowserver_cpu_reads_ps() {
+    let ps = "  0.0 launchd\n 12.5 WindowServer\n  3.1 WindowServerHelper\n";
+    assert_eq!(windowserver_cpu(ps), Some(12.5));
+    assert_eq!(windowserver_cpu("  1.0 Finder\n"), None);
+}
+
+// ---- the bar schedule -------------------------------------------------
+
+#[test]
+fn bars_change_every_period_and_skip_missed_ones() {
+    let mut bars = BarSchedule::new(50, None, 1);
+    assert!(!bars.due(u64::MAX), "not before it starts");
+    bars.start(1_000 * MS);
+    assert_eq!(bars.next_due_ns(), Some(1_050 * MS));
+    assert!(!bars.due(1_049 * MS));
+    assert!(bars.due(1_050 * MS));
+    // A late frame takes them; the next is the period after it, not a
+    // catch-up of the missed ones.
+    bars.took(1_120 * MS);
+    assert_eq!(bars.next_due_ns(), Some(1_150 * MS));
+    assert!(!bars.due(1_149 * MS));
+    // Never, with 0.
+    let mut never = BarSchedule::new(0, None, 1);
+    never.start(0);
+    assert_eq!(never.next_due_ns(), None);
+    assert!(!never.due(u64::MAX));
+}
+
+#[test]
+fn idle_bursts_run_their_frames_then_idle() {
+    let mut bars = BarSchedule::new(50, Some(10_000), 3);
+    bars.start(0);
+    assert_eq!(bars.next_due_ns(), Some(10_000 * MS));
+    assert!(!bars.due(9_999 * MS));
+    assert!(bars.due(10_000 * MS));
+    bars.took(10_001 * MS);
+    // Inside the burst the ticks drive it: due at once, no timer.
+    assert_eq!(bars.next_due_ns(), None);
+    assert!(bars.due(10_002 * MS));
+    bars.took(10_009 * MS);
+    assert!(bars.due(10_010 * MS));
+    bars.took(10_017 * MS);
+    // Three frames, then the idle from the last.
+    assert!(!bars.due(10_018 * MS));
+    assert_eq!(bars.next_due_ns(), Some(20_017 * MS));
+    // One-frame bursts (F-84's isolated frames).
+    let mut single = BarSchedule::new(50, Some(1_000), 1);
+    single.start(0);
+    single.took(1_000 * MS);
+    assert!(!single.due(1_001 * MS));
+    assert_eq!(single.next_due_ns(), Some(2_000 * MS));
+}
+
+// ---- the scene through the renderer -----------------------------------
+
+fn shared() -> Arc<DeviceShared> {
+    static SHARED: OnceLock<Arc<DeviceShared>> = OnceLock::new();
+    Arc::clone(SHARED.get_or_init(|| {
+        DeviceShared::new(&DeviceOptions::default())
+            .unwrap_or_else(|error| panic!("{error}: the GPU tests need a Metal adapter"))
+    }))
+}
+
+/// The scene's window, offscreen.
+struct Offscreen {
+    shared: Arc<DeviceShared>,
+    scene: DemoScene,
+    window: WindowRenderer,
+    target: RetainedTarget,
+    delta: kui_records::FrameDelta,
+    width: u32,
+}
+
+impl Offscreen {
+    /// A 512 × 320 point scene at scale 2, its first (FULL) frame drawn
+    /// with the crosshair at `pointer`.
+    fn new(pointer: (f32, f32)) -> Self {
+        let shared = shared();
+        let scene = DemoScene::new(512.0, 320.0, 2.0);
+        let (width, height) = scene.target_size();
+        assert_eq!((width, height), (1024, 640));
+        let mut this = Self {
+            window: WindowRenderer::new(&shared, DemoScene::config()),
+            target: RetainedTarget::new(&shared, width, height),
+            delta: DemoScene::delta(),
+            shared,
+            scene,
+            width,
+        };
+        this.scene.full(pointer, &mut this.delta);
+        this.draw();
+        this
+    }
+
+    fn draw(&mut self) {
+        self.window.apply(&self.delta);
+        self.window.render_full(&self.target);
+        self.delta.reset();
+    }
+
+    fn pixels(&self) -> Vec<u8> {
+        self.target.read_pixels(&self.shared)
+    }
+
+    /// The pixel at device (x, y) as sRGB r, g, b.
+    fn at(&self, pixels: &[u8], x: u32, y: u32) -> [u8; 3] {
+        let i = ((y * self.width + x) * 4) as usize;
+        [pixels[i + 2], pixels[i + 1], pixels[i]]
+    }
+}
+
+fn near(pixel: [u8; 3], colour: [u8; 3]) -> bool {
+    pixel.iter().zip(colour).all(|(a, b)| a.abs_diff(b) <= 2)
+}
+
+const CROSS: [u8; 3] = [CROSSHAIR.r, CROSSHAIR.g, CROSSHAIR.b];
+const BACK: [u8; 3] = [BACKGROUND.r, BACKGROUND.g, BACKGROUND.b];
+
+/// Whether the vertical line covers column `x` (device px) at row 10, in
+/// the top margin, and the horizontal one row `y` at column 10.
+fn crosshair_at(view: &Offscreen, pixels: &[u8], x: u32, y: u32) -> (bool, bool) {
+    let column = (x - 2..=x + 2).any(|x| near(view.at(pixels, x, 10), CROSS));
+    let row = (y - 2..=y + 2).any(|y| near(view.at(pixels, 10, y), CROSS));
+    (column, row)
+}
+
+#[test]
+fn the_scene_draws_bars_and_a_crosshair() {
+    let view = Offscreen::new((100.0, 80.0));
+    let pixels = view.pixels();
+    assert!(
+        near(view.at(&pixels, 3, 600), BACK),
+        "{:?}",
+        view.at(&pixels, 3, 600)
+    );
+    // The crosshair, at the pointer times the scale.
+    assert_eq!(crosshair_at(&view, &pixels, 200, 160), (true, true));
+    // Two device pixels wide: nothing of it 3 px out.
+    assert!(near(view.at(&pixels, 196, 10), BACK));
+    assert!(near(view.at(&pixels, 204, 10), BACK));
+    // A bar: R 40 and B 200 at its centre.
+    let [left, top, right, bottom] = view.scene.bar_rect(40);
+    let (cx, cy) = ((left + right) as u32, (top + bottom) as u32);
+    let bar = view.at(&pixels, cx, cy);
+    assert!(
+        bar[0].abs_diff(40) <= 2 && bar[2].abs_diff(200) <= 2,
+        "bar 40 at {cx},{cy}: {bar:?}"
+    );
+}
+
+#[test]
+fn a_pointer_move_is_two_row_writes_that_move_the_crosshair() {
+    let mut view = Offscreen::new((100.0, 80.0));
+    let before = view.pixels();
+    // Positive control: the crosshair is where the pointer was.
+    assert_eq!(crosshair_at(&view, &before, 200, 160), (true, true));
+    assert_eq!(crosshair_at(&view, &before, 600, 400), (false, false));
+    view.scene.move_pointer((300.0, 200.0), &mut view.delta);
+    assert!(view.delta.segments().is_empty(), "no record writes");
+    assert_eq!(view.delta.rows().len(), 2);
+    let report = view.window.apply(&view.delta);
+    assert_eq!(report.record_bytes, 0, "{report:?}");
+    view.window.render_full(&view.target);
+    view.delta.reset();
+    let after = view.pixels();
+    assert_eq!(crosshair_at(&view, &after, 600, 400), (true, true));
+    assert_eq!(crosshair_at(&view, &after, 200, 160), (false, false));
+}
+
+#[test]
+fn a_bar_tick_changes_the_bars() {
+    let mut view = Offscreen::new((100.0, 80.0));
+    let eleven = view.scene.bar_rect(11);
+    view.scene.tick_bars(&mut view.delta);
+    // Bar 10 now has bar 11's old height; every bar's segment is written.
+    assert_eq!(view.scene.bar_rect(10)[1], eleven[1]);
+    assert_eq!(
+        view.delta.segments().len(),
+        kui_render_bench::first_light::scene::BARS
+    );
+    view.draw();
+}
+
+#[test]
+fn steady_frames_allocate_nothing_on_the_app_side_or_in_the_renderer() {
+    let mut view = Offscreen::new((100.0, 80.0));
+    // Warm up: the first frames of each kind may size things.
+    for step in 0..8 {
+        view.scene
+            .move_pointer((100.0 + step as f32, 80.0), &mut view.delta);
+        view.scene.tick_bars(&mut view.delta);
+        view.draw();
+    }
+    let mut app = AllocSnapshot::default();
+    let mut renderer = AllocSnapshot::default();
+    for step in 0..120 {
+        let before = AllocSnapshot::now();
+        view.scene
+            .move_pointer((120.0 + step as f32, 90.0), &mut view.delta);
+        if step % 6 == 0 {
+            view.scene.tick_bars(&mut view.delta);
+        }
+        let built = AllocSnapshot::now();
+        app.add(built.since(before));
+        view.window.apply(&view.delta);
+        view.window.render_full(&view.target);
+        view.delta.reset();
+        renderer.add(AllocSnapshot::now().since(built));
+    }
+    assert_eq!(app.allocs(), 0, "building the deltas allocated: {app:?}");
+    assert_eq!(
+        renderer.region(AllocRegion::Own).allocs,
+        0,
+        "the renderer's own work allocated: {renderer:?}"
+    );
+}

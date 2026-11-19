@@ -14,6 +14,11 @@
 //! The renderer is held apart from the framework: `kui-render` may reach
 //! no KUI crate but `kui-records` and `kui-types` (so neither `kui` nor
 //! `kui-text`), and `kui-render-bench` neither `kui` nor `kui-text`.
+//! One exemption: `kui-render-bench`'s `first-light` feature (the temporary
+//! first-light demo window) enables exactly the optional dependencies in
+//! [`FIRST_LIGHT_ONLY`], and the gate does not follow those edges. Every
+//! other path from `kui-render-bench` is still checked, and a new
+//! dependency in that feature fails the gate until it is listed here.
 //! `kui-oracle`, the pixel oracle the renderer is judged against, may reach
 //! no KUI crate but `kui-records` and `kui-types`, and no GPU or window
 //! crate: it shares nothing with what it judges.
@@ -99,14 +104,31 @@ const RENDERERS: &[(&str, &[&str])] = &[
     ),
 ];
 
+/// The packages only `kui-render-bench`'s `first-light` feature brings in
+/// (the demo window's frame, host and window crates); the renderer gate
+/// does not follow the bench's direct edges to them.
+const FIRST_LIGHT_ONLY: &[&str] = &[
+    "kui-frame",
+    "kui-host",
+    "objc2-app-kit",
+    "objc2-quartz-core",
+    "winit",
+];
+
 #[test]
 fn renderer_crates_reach_no_framework_or_text_crate() {
     let metadata = cargo_metadata();
     let names = package_names(&metadata);
     let graph = normal_edges(&metadata);
+    let first_light = first_light_only(&metadata);
     let mut offenders = Vec::new();
     for (renderer, allowed) in RENDERERS {
-        let closure = closure(&graph, package_id(&names, renderer));
+        let root = package_id(&names, renderer);
+        let start = graph[root].iter().filter(|dependency| {
+            *renderer != "kui-render-bench"
+                || !first_light.contains(names[dependency.as_str()].as_str())
+        });
+        let closure = closure_from(&graph, start);
         assert!(
             closure.iter().any(|id| names[*id] == "wgpu"),
             "`{renderer}` does not reach wgpu in the resolved graph; the gate would \
@@ -265,11 +287,80 @@ fn normal_edges(metadata: &Value) -> HashMap<String, Vec<String>> {
         .collect()
 }
 
+/// The packages `kui-render-bench`'s `first-light` feature enables, checked
+/// to be exactly [`FIRST_LIGHT_ONLY`], each an optional dependency no other
+/// feature of the bench enables.
+fn first_light_only(metadata: &Value) -> BTreeSet<&str> {
+    let bench = metadata["packages"]
+        .as_array()
+        .expect("metadata has packages")
+        .iter()
+        .find(|package| package["name"] == "kui-render-bench")
+        .expect("cargo metadata lists kui-render-bench");
+    let features = bench["features"].as_object().expect("bench features");
+    let keys: BTreeSet<&str> = features["first-light"]
+        .as_array()
+        .expect("kui-render-bench has a `first-light` feature")
+        .iter()
+        .map(|entry| {
+            let entry = entry.as_str().expect("feature entry");
+            entry.strip_prefix("dep:").unwrap_or_else(|| {
+                panic!("`first-light` enables `{entry}`, not only optional dependencies")
+            })
+        })
+        .collect();
+    for (feature, entries) in features {
+        if feature == "first-light" {
+            continue;
+        }
+        for entry in entries.as_array().expect("feature entries") {
+            let entry = entry.as_str().expect("feature entry");
+            let key = entry.strip_prefix("dep:").unwrap_or(entry);
+            assert!(
+                !keys.contains(key.split('/').next().unwrap_or(key)),
+                "kui-render-bench's `{feature}` feature also enables `{entry}`"
+            );
+        }
+    }
+    let mut packages = BTreeSet::new();
+    for dependency in bench["dependencies"]
+        .as_array()
+        .expect("bench dependencies")
+    {
+        let key = dependency["rename"]
+            .as_str()
+            .or_else(|| dependency["name"].as_str())
+            .expect("dependency name");
+        if keys.contains(key) {
+            assert_eq!(
+                dependency["optional"], true,
+                "`{key}` must be optional to be first-light only"
+            );
+            packages.insert(dependency["name"].as_str().expect("dependency name"));
+        }
+    }
+    let expected: BTreeSet<&str> = FIRST_LIGHT_ONLY.iter().copied().collect();
+    assert_eq!(
+        packages, expected,
+        "kui-render-bench's `first-light` dependencies changed; a new one needs a review \
+         of the renderer gate first"
+    );
+    packages
+}
+
 /// Every package `root` reaches through normal dependencies, `root`
 /// itself excluded.
 fn closure<'a>(graph: &'a HashMap<String, Vec<String>>, root: &str) -> BTreeSet<&'a String> {
+    closure_from(graph, graph[root].iter())
+}
+
+/// Every package reached through normal dependencies from `start`.
+fn closure_from<'a>(
+    graph: &'a HashMap<String, Vec<String>>,
+    start: impl Iterator<Item = &'a String>,
+) -> BTreeSet<&'a String> {
     let mut seen = BTreeSet::new();
-    let mut stack: Vec<&String> = graph[root].iter().collect();
+    let mut stack: Vec<&String> = start.collect();
     while let Some(id) = stack.pop() {
         if seen.insert(id) {
             stack.extend(graph[id].iter());

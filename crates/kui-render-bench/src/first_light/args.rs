@@ -1,0 +1,177 @@
+//! `kui-first-light`'s flags: one arm of the sitting per run.
+
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::time::Duration;
+
+use clap::{Parser, ValueEnum};
+
+/// The present mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum PresentArg {
+    /// `displaySyncEnabled = false` (the product's mode).
+    Immediate,
+    /// `displaySyncEnabled = true`.
+    Fifo,
+}
+
+impl PresentArg {
+    /// wgpu's present mode.
+    pub const fn mode(self) -> wgpu::PresentMode {
+        match self {
+            Self::Immediate => wgpu::PresentMode::Immediate,
+            Self::Fifo => wgpu::PresentMode::Fifo,
+        }
+    }
+}
+
+/// How the first frame reaches the screen (F-85's arms).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum FirstFrame {
+    /// As the old core: the window animates open; the first frame is built
+    /// and presented after the first not-occluded report.
+    AsNow,
+    /// As `as-now`, with the window's open animation off
+    /// (`NSWindowAnimationBehaviorNone`).
+    AnimationOff,
+    /// The first frame is drawn before the window is shown and presented
+    /// right after `set_visible`, without waiting for the report. wgpu
+    /// acquires no drawable while the window server calls the window
+    /// occluded, so the present polls for the window to be visible.
+    PresentOnShow,
+}
+
+/// A window's content size in logical points, `WxH`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Size {
+    pub width: f64,
+    pub height: f64,
+}
+
+impl FromStr for Size {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let (width, height) = text
+            .split_once('x')
+            .ok_or_else(|| format!("size `{text}` is not WxH"))?;
+        let parse = |v: &str| {
+            v.parse::<f64>()
+                .ok()
+                .filter(|v| (64.0..=16384.0).contains(v))
+                .ok_or_else(|| format!("size `{text}`: each side is 64 to 16384 points"))
+        };
+        Ok(Self {
+            width: parse(width)?,
+            height: parse(height)?,
+        })
+    }
+}
+
+/// One run.
+#[derive(Clone, Debug, PartialEq, Parser)]
+#[command(
+    name = "kui-first-light",
+    about = "First light: live bars and a pointer crosshair drawn through kui-render in a raw \
+             winit window, with each frame's presented time. Moves nothing itself: the pointer \
+             is driven from outside or by hand."
+)]
+pub struct Args {
+    /// wgpu's frame latency: the layer holds latency + 1 drawables.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=2))]
+    pub frame_latency: u32,
+    /// The present mode.
+    #[arg(long, value_enum, default_value_t = PresentArg::Immediate)]
+    pub present: PresentArg,
+    /// The display to open on, by its system id (`CGDirectDisplayID`);
+    /// the main display without it.
+    #[arg(long)]
+    pub display: Option<u32>,
+    /// How long the run lasts after its first frame.
+    #[arg(long, default_value_t = 10.0)]
+    pub seconds: f64,
+    /// Where the frame file and the summary go
+    /// (`<dir>/<name>-frames.json`, `<dir>/<name>-summary.json`).
+    #[arg(long)]
+    pub frames_out: Option<PathBuf>,
+    /// The run's name in its file names (`<cell>-r<N>` for repeats).
+    #[arg(long, default_value = "first-light")]
+    pub name: String,
+    /// The bars change every this many ms; 0 never; 1 on every tick (a
+    /// frame each refresh, so the link never idles).
+    #[arg(long, default_value_t = 50)]
+    pub bars_ms: u64,
+    /// F-84: the bars change only in bursts, this many ms of idle apart.
+    #[arg(long)]
+    pub idle_burst_ms: Option<u64>,
+    /// Frames in each burst.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=1000))]
+    pub burst_frames: u32,
+    /// F-85: how the first frame reaches the screen.
+    #[arg(long, value_enum, default_value_t = FirstFrame::AsNow)]
+    pub first_frame: FirstFrame,
+    /// Start each frame this many ms before the refresh after its tick,
+    /// instead of on the tick.
+    #[arg(long)]
+    pub lead_ms: Option<f64>,
+    /// Ruling 10's reach: a frame aims at the first refresh at or after
+    /// its start plus this many ms.
+    #[arg(long, default_value_t = 0.0)]
+    pub reach_ms: f64,
+    /// The window's content size in points.
+    #[arg(long, default_value = "1512x917")]
+    pub size: Size,
+    /// Run with the screen locked (the preflight refuses it otherwise).
+    #[arg(long)]
+    pub allow_locked: bool,
+}
+
+impl Args {
+    /// Parse `argv` (its first item is the program) and check the values
+    /// clap cannot.
+    pub fn parse_from_checked<I, T>(argv: I) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        let parsed = Self::try_parse_from(argv).map_err(|error| error.to_string())?;
+        parsed.check()?;
+        Ok(parsed)
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if !(self.seconds > 0.0 && self.seconds <= 3600.0) {
+            return Err(format!("--seconds {} is not in (0, 3600]", self.seconds));
+        }
+        if let Some(lead) = self.lead_ms
+            && !(lead > 0.0 && lead < 50.0)
+        {
+            return Err(format!("--lead-ms {lead} is not in (0, 50)"));
+        }
+        if !(0.0..50.0).contains(&self.reach_ms) {
+            return Err(format!("--reach-ms {} is not in [0, 50)", self.reach_ms));
+        }
+        if self.idle_burst_ms == Some(0) {
+            return Err("--idle-burst-ms must be above 0".to_owned());
+        }
+        if self.name.is_empty() || self.name.contains(['/', '\\']) {
+            return Err(format!("--name `{}` must be a plain file stem", self.name));
+        }
+        Ok(())
+    }
+
+    /// The run's length.
+    pub fn duration(&self) -> Duration {
+        Duration::from_secs_f64(self.seconds)
+    }
+
+    /// The reach, in ns.
+    pub fn reach_ns(&self) -> u64 {
+        (self.reach_ms * 1e6).round() as u64
+    }
+
+    /// The lead, in ns.
+    pub fn lead_ns(&self) -> Option<u64> {
+        self.lead_ms.map(|lead| (lead * 1e6).round() as u64)
+    }
+}
