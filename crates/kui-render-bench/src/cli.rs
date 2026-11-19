@@ -6,7 +6,8 @@
 //! no GPU adapter (0 with `KUI_RENDER_NO_GPU_OK=1`); 3 a device without
 //! `TIMESTAMP_QUERY` (CPU rows only); 4 the preflight refused a locked
 //! screen or a busy idle GPU. `acceptance` keeps R1a's codes: 0 done, 2
-//! no adapter.
+//! no adapter. `ab` has the timing check's: 0 pass, 1 a regression, 2 the
+//! measurement failed, 3 a person decides.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -54,6 +55,15 @@ enum Command {
     /// segments of 1 to 130 quads on the 1k grid).
     Churn {
         /// Passed to the churn run.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// The timing check's renderer workloads: `ab list`, `ab run` and
+    /// `ab compare --base <exe> --head <exe>` (the gate script's call;
+    /// docs/perf/v2-ab-check.md). Exit codes are the check's: 0 pass, 1 a
+    /// regression, 2 the measurement failed, 3 a person decides.
+    Ab {
+        /// Passed to the timing check.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -216,6 +226,7 @@ pub fn main() -> ExitCode {
             let code = crate::acceptance::churn_main(args.into_iter());
             ExitCode::from(u8::try_from(code).unwrap_or(1))
         }
+        Command::Ab { args } => ExitCode::from(crate::ab::main(&crate::ab::render::TOOL, args)),
     }
 }
 

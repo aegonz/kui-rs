@@ -9,16 +9,12 @@
 //! their own T1 script (60 Hz frames, two 120 Hz slots each) and report one
 //! workload per frame class.
 //!
-//! The `render/` workloads are the new renderer's instead (kui-render, not
-//! the frozen core): a grid scene of `kui-render-bench` drawn into
-//! kui-render's retained target on the GPU, headless, with no window and no
-//! frame loop.
+//! The renderer's workloads (`render/`) are `kui-render-bench ab`'s
+//! (renderer ruling 15).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Instant;
 
-use kui::alloc_counter::AllocSnapshot;
 use kui::component::AnyView;
 use kui::component::layout::{HStack, VStack};
 use kui::component::primitives::TextView;
@@ -29,16 +25,10 @@ use kui::{Reactive, ReactiveContext};
 use kui_canary::scene::{CanaryScene, SceneConfig, SceneId};
 use kui_canary::scenes::{build_scene, rs07_table_100k};
 use kui_canary::weights::ReplicaWeights;
-use kui_render::{DeviceOptions, DeviceShared};
-use kui_render_bench::acceptance::SceneRun as RenderRun;
-use kui_render_bench::scenes::MakeGrid;
-use kui_render_bench::scenes::lines::LineGrid;
-use kui_render_bench::scenes::quads::{GridSize, Phase, QuadGrid, QuadStyle};
+use kui_render_bench::ab::Tool;
+use kui_render_bench::ab::compare::WorkloadRun;
+use kui_render_bench::ab::measure::{Mark, Tally};
 use kui_test::Harness;
-
-use kui_counters::cpu::CpuReading;
-
-use crate::compare::WorkloadRun;
 
 /// The grid workloads' tree: `ROWS` rows of `COLS` text buttons.
 const ROWS: usize = 24;
@@ -136,8 +126,17 @@ fn selects(selectors: &[String], name: &str) -> bool {
     selectors.is_empty() || selectors.iter().any(|s| name.starts_with(s.as_str()))
 }
 
+/// `kui-ab`.
+pub const TOOL: Tool = Tool {
+    name: "kui-ab",
+    run_args: &["run"],
+    names,
+    advisory: &ADVISORY,
+    run,
+};
+
 /// Workloads that are reported and never gate, with the reason.
-pub const ADVISORY: [(&str, &str); 2] = [
+const ADVISORY: [(&str, &str); 2] = [
     (
         "b1/first_frame",
         "one frame: a single preemption or page fault taken on it moves the \
@@ -153,20 +152,11 @@ pub const ADVISORY: [(&str, &str); 2] = [
 ];
 
 fn is_advisory(name: &str) -> bool {
-    ADVISORY.iter().any(|(advisory, _)| *advisory == name)
+    TOOL.is_advisory(name)
 }
 
-/// The renderer's workloads, each a grid scene ticking: 100 single-record
-/// rewrites a frame.
-const RENDER_RUNS: [(&str, MakeGrid); 2] = [
-    ("render/rrect_tick", || {
-        Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded))
-    }),
-    ("render/lines_tick", || Box::new(LineGrid::new())),
-];
-
 /// Every workload name, in report order.
-pub fn names() -> Vec<String> {
+fn names() -> Vec<String> {
     let mut names: Vec<String> = ["grid/steady", "grid/leaf", "grid/pointer"]
         .into_iter()
         .map(str::to_owned)
@@ -174,13 +164,12 @@ pub fn names() -> Vec<String> {
     for run in SCENE_RUNS {
         names.extend(run.names(run.scene().as_ref()));
     }
-    names.extend(RENDER_RUNS.iter().map(|(name, _)| (*name).to_owned()));
     names
 }
 
 /// Run every workload whose name starts with one of `selectors` (all when
 /// empty), in report order.
-pub fn run(selectors: &[String]) -> Vec<WorkloadRun> {
+fn run(selectors: &[String]) -> Vec<WorkloadRun> {
     let mut runs = Vec::new();
     for kind in [GridKind::Steady, GridKind::Leaf, GridKind::Pointer] {
         if selects(selectors, kind.name()) {
@@ -201,78 +190,7 @@ pub fn run(selectors: &[String]) -> Vec<WorkloadRun> {
             );
         }
     }
-    for (name, grid) in RENDER_RUNS {
-        if selects(selectors, name) {
-            runs.push(run_render(name, grid));
-        }
-    }
     runs
-}
-
-/// Counters at one instant.
-#[derive(Clone, Copy)]
-struct Mark {
-    cpu: CpuReading,
-    alloc: AllocSnapshot,
-    at: Instant,
-}
-
-impl Mark {
-    /// Open an interval: wall time, allocations, then the counters, the
-    /// frame thread's last, so the marks' own work stays outside it.
-    fn start() -> Self {
-        let at = Instant::now();
-        let alloc = AllocSnapshot::current();
-        let cpu = CpuReading::start();
-        Self { cpu, alloc, at }
-    }
-
-    /// Close an interval in the reverse order.
-    fn end() -> Self {
-        let cpu = CpuReading::end();
-        let alloc = AllocSnapshot::current();
-        let at = Instant::now();
-        Self { cpu, alloc, at }
-    }
-}
-
-/// Totals over measured intervals.
-#[derive(Default)]
-struct Totals {
-    frames: u64,
-    published: u64,
-    cpu: CpuReading,
-    allocs: u64,
-    alloc_bytes: u64,
-    wall_ns: u64,
-}
-
-impl Totals {
-    fn add(&mut self, before: Mark, after: Mark, frames: u64, published: u64) {
-        self.frames += frames;
-        self.published += published;
-        self.cpu.add(after.cpu.since(before.cpu));
-        let alloc = after.alloc.delta_since(before.alloc);
-        self.allocs += alloc.allocs as u64;
-        self.alloc_bytes += alloc.alloc_bytes as u64;
-        self.wall_ns += after.at.duration_since(before.at).as_nanos() as u64;
-    }
-
-    fn into_run(self, workload: String) -> WorkloadRun {
-        WorkloadRun {
-            advisory: is_advisory(&workload),
-            workload,
-            frames: self.frames,
-            published: self.published,
-            process_instructions: self.cpu.process_instructions,
-            thread_instructions: self.cpu.thread_instructions,
-            process_cycles: self.cpu.process_cycles,
-            thread_cycles: self.cpu.thread_cycles,
-            allocs: self.allocs,
-            alloc_bytes: self.alloc_bytes,
-            wall_ns: self.wall_ns,
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -367,7 +285,7 @@ fn run_grid(kind: GridKind) -> WorkloadRun {
     for frame in 0..GRID_WARMUP {
         step(&mut harness, frame);
     }
-    let mut totals = Totals::default();
+    let mut totals = Tally::default();
     let published_before = harness.frames_rendered();
     let before = Mark::start();
     for frame in GRID_WARMUP..GRID_WARMUP + kind.frames() {
@@ -380,7 +298,7 @@ fn run_grid(kind: GridKind) -> WorkloadRun {
         kind.frames(),
         harness.frames_rendered() - published_before,
     );
-    totals.into_run(kind.name().to_owned())
+    totals.into_run(kind.name().to_owned(), is_advisory(kind.name()))
 }
 
 /// Run `id`'s T1 script on the frame loop and report each frame class.
@@ -404,7 +322,7 @@ fn run_scene(run: SceneRun, scene: &Arc<dyn CanaryScene>) -> Vec<WorkloadRun> {
     harness.pump_until_idle();
     scene.after_warmup(&mut harness);
     harness.pump_until_idle();
-    let mut classes: BTreeMap<&'static str, (usize, Totals)> = BTreeMap::new();
+    let mut classes: BTreeMap<&'static str, (usize, Tally)> = BTreeMap::new();
     for frame in run.first_frame..scene.frames() {
         let class = scene.frame_class(frame).name();
         let order = classes.len();
@@ -417,52 +335,20 @@ fn run_scene(run: SceneRun, scene: &Arc<dyn CanaryScene>) -> Vec<WorkloadRun> {
         let after = Mark::end();
         classes
             .entry(class)
-            .or_insert_with(|| (order, Totals::default()))
+            .or_insert_with(|| (order, Tally::default()))
             .1
             .add(before, after, 1, harness.frames_rendered() - published);
     }
     let mut runs: Vec<(usize, WorkloadRun)> = classes
         .into_iter()
-        .map(|(class, (order, totals))| (order, totals.into_run(run.workload(class))))
+        .map(|(class, (order, totals))| {
+            let name = run.workload(class);
+            let advisory = is_advisory(&name);
+            (order, totals.into_run(name, advisory))
+        })
         .collect();
     runs.sort_by_key(|(order, _)| *order);
     runs.into_iter().map(|(_, run)| run).collect()
-}
-
-/// Run one renderer workload: a window of kui-render on its own device
-/// drawing `grid`'s FULL frame, then [`GRID_WARMUP`] and [`GRID_FRAMES`]
-/// ticking frames into its retained target.
-///
-/// A frame is the scene recording its delta, then the renderer's
-/// completion check, apply, encode and submit, all on this thread. Each
-/// frame starts once the last has completed, and that wait (a spin on the
-/// completion check, whose length depends on the GPU) is outside the
-/// measured interval: every write is in place and the counts repeat.
-/// Metal's own threads (command-buffer completion) run beside it, so the
-/// off-thread count is the driver's as well as the renderer's.
-///
-/// # Panics
-///
-/// Without a GPU adapter: the workload cannot run.
-fn run_render(name: &str, grid: MakeGrid) -> WorkloadRun {
-    let shared = DeviceShared::new(&DeviceOptions::from_env())
-        .unwrap_or_else(|error| panic!("{error}: {name} needs a GPU adapter"));
-    let mut run = RenderRun::with_grid(&shared, grid(), 0);
-    for _ in 0..GRID_WARMUP {
-        run.wait();
-        run.frame(Phase::Tick);
-    }
-    let mut totals = Totals::default();
-    for _ in 0..GRID_FRAMES {
-        run.wait();
-        let before = Mark::start();
-        run.frame(Phase::Tick);
-        let after = Mark::end();
-        // Every frame is submitted: it publishes one frame.
-        totals.add(before, after, 1, 1);
-    }
-    run.wait();
-    totals.into_run(name.to_owned())
 }
 
 #[cfg(test)]
@@ -491,12 +377,14 @@ mod tests {
         }
         assert!(names.iter().any(|name| name == "rs07/upsert_inline"));
         assert!(!is_advisory("rs07/upsert_inline"), "the inline form gates");
+        // The renderer's workloads are kui-render-bench's now.
+        assert!(!names.iter().any(|name| name.starts_with("render/")));
     }
 
     #[test]
     fn a_grid_run_reports_what_the_names_list() {
         let selectors = ["grid/".to_owned()];
-        let runs = run(&selectors);
+        let runs = kui_render_bench::ab::measure_workloads(&TOOL, &selectors).unwrap();
         let measured: Vec<&str> = runs.iter().map(|run| run.workload.as_str()).collect();
         let listed: Vec<String> = names()
             .into_iter()
@@ -511,18 +399,6 @@ mod tests {
             };
             assert_eq!(run.frames, expected, "{}", run.workload);
             assert!(run.published > 0 && run.thread_instructions > 0, "{run:?}");
-        }
-    }
-
-    #[test]
-    fn a_render_run_reports_what_the_names_list() {
-        let selectors = ["render/".to_owned()];
-        let runs = run(&selectors);
-        let measured: Vec<&str> = runs.iter().map(|run| run.workload.as_str()).collect();
-        assert_eq!(measured, ["render/rrect_tick", "render/lines_tick"]);
-        for run in &runs {
-            assert_eq!((run.frames, run.published), (GRID_FRAMES, GRID_FRAMES));
-            assert!(run.thread_instructions > 0 && run.allocs > 0, "{run:?}");
         }
     }
 
