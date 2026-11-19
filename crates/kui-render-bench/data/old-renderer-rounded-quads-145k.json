@@ -1,0 +1,917 @@
+{
+  "commit": "7b4056875843ef02543f0200ed839df743336f18",
+  "environment": {
+    "adapter": "Apple M4 Pro",
+    "backend": "Metal",
+    "cpu": "Apple M4 Pro",
+    "driver": "",
+    "mappable_primary_buffers": true,
+    "os": "27.2",
+    "timestamp_period_ns": 1.0
+  },
+  "label": "today's renderer (the old core's UnifiedRenderer), recorded once while the old core exists; R2a's 1.10x bar reads this row",
+  "method": {
+    "build": "cargo build --release --locked --offline in a standalone package with KUI's release profile (lto, 1 codegen unit, opt-level 3, panic abort) and KUI's Cargo.lock",
+    "cb_frame_ms": "R8's whole-submit bracket: post sentinel start minus pre sentinel end (includes wgpu's queued buffer writes)",
+    "clock": "R8's clock::label and session_reference against the same round's back-to-back run",
+    "empty": "the same loop with no rects: the method's own floor (clear pass, end pass, bracket)",
+    "frame": "one command buffer: a clear pass on the 3024x1964 target (writes the begin timestamp), render(), an empty pass that loads and stores the same target (writes the end timestamp; on another texture Metal overlaps it with the renderer's passes); one submit, bracketed by the two empty Metal command buffers; each frame waited for (wait mode)",
+    "gpu_frame_ms": "end timestamp minus begin timestamp, read by R8's PassTimer after the frame completed (resolve after completion)",
+    "measurement_core": "crates/kui-render-bench/src/measure/ at the commit above, included by path",
+    "pacing": "R8's Pacer: absolute deadlines at 120 Hz with real idle, or back to back; 30 warm-up frames; clock probe after the warm-up and after the run; INVALID below 0.98 x 120 Hz",
+    "renderer": "kui::render::UnifiedRenderer::with_pipelines(PipelineSet, queue, Bgra8UnormSrgb, TextSystem::new(), GpuErrorCount::default()); render(encoder, view, target, prims, viewport 3024x1964 px, scale 2, damage None, boundary slices none) every frame, as kui-test's PixelRenderer drives it"
+  },
+  "old_core_dirty": false,
+  "old_core_tree": "e455da61847abd929f9e01b4a5f9267e56367817",
+  "recorded_unix_s": 1795060746,
+  "recorder_sha256": [
+    "8f6d2c3ce7bd951b6c57206b9dcf6f44549e6367cc64fe097d03c3b18b06fc23  src/main.rs",
+    "5d58e92d83b01d837d605dfb8e29cb4dd4c50ccad2108672c90cba34a9b466e1  Cargo.toml"
+  ],
+  "row": "old-renderer/rounded-quads-145k",
+  "runs": [
+    {
+      "cb_frame_ms": {
+        "max": 79.750333330594,
+        "mean": 5.279895764348718,
+        "min": 1.2884166790172458,
+        "n": 600,
+        "p50": 4.866875009611249,
+        "p95": 13.295624987222254,
+        "p99": 26.28133341204375
+      },
+      "clock": {
+        "label": "inconclusive",
+        "probe_ref_us": 23.791
+      },
+      "cpu_frame_us": {
+        "max": 155345.125,
+        "mean": 22613.682898333325,
+        "min": 9641.791000000001,
+        "n": 600,
+        "p50": 17080.125,
+        "p95": 46323.0,
+        "p99": 85194.125
+      },
+      "effective_hz": 32.15009848616153,
+      "frames": 600,
+      "frames_untimed": 0,
+      "gpu_frame_ms": {
+        "max": 79.494375,
+        "mean": 3.8218500750000013,
+        "min": 1.059167,
+        "n": 600,
+        "p50": 4.078541,
+        "p95": 5.373291,
+        "p99": 8.966459
+      },
+      "gpu_util_after_pct": 47,
+      "gpu_util_before_pct": 0,
+      "load_after": 25.87255859375,
+      "load_before": 20.0244140625,
+      "loaded": true,
+      "locks": [
+        {
+          "path": "/tmp/kui-scratch",
+          "state": "absent"
+        },
+        {
+          "path": "/tmp/kui-perf-quiet.lock",
+          "state": "absent"
+        }
+      ],
+      "missed_slots": 1637,
+      "mode": "wait",
+      "pace": "paced",
+      "probe_after_us": 24.416,
+      "probe_before_us": 24.666,
+      "round": 1,
+      "scene": "rounded-quads-145k",
+      "screen_locked": false,
+      "start_late_us": {
+        "max": 168248.31100000002,
+        "mean": 26858.394199999995,
+        "min": 3333.25,
+        "n": 600,
+        "p50": 22077.469999999998,
+        "p95": 58165.123999999996,
+        "p99": 110971.339
+      },
+      "target_hz": 120.0000048000002,
+      "ts_degenerate": 0,
+      "ts_stale": 0,
+      "valid": false,
+      "warmup": 30
+    },
+    {
+      "cb_frame_ms": {
+        "max": 34.97975005302578,
+        "mean": 5.56848152676442,
+        "min": 1.9249583128839731,
+        "n": 600,
+        "p50": 5.303416633978486,
+        "p95": 9.632875095121562,
+        "p99": 18.903083400800824
+      },
+      "clock": {
+        "label": "inconclusive",
+        "probe_ref_us": 23.791
+      },
+      "cpu_frame_us": {
+        "max": 114546.25,
+        "mean": 23665.31043833332,
+        "min": 9875.375,
+        "n": 600,
+        "p50": 19591.916,
+        "p95": 50175.042,
+        "p99": 71168.875
+      },
+      "effective_hz": 30.77452472256223,
+      "frames": 600,
+      "frames_untimed": 0,
+      "gpu_frame_ms": {
+        "max": 14.664125,
+        "mean": 4.349643636666669,
+        "min": 1.537458,
+        "n": 600,
+        "p50": 4.754833,
+        "p95": 5.371708,
+        "p99": 5.41575
+      },
+      "gpu_util_after_pct": 21,
+      "gpu_util_before_pct": 0,
+      "load_after": 26.33837890625,
+      "load_before": 25.87255859375,
+      "loaded": true,
+      "locks": [
+        {
+          "path": "/tmp/kui-scratch",
+          "state": "absent"
+        },
+        {
+          "path": "/tmp/kui-perf-quiet.lock",
+          "state": "absent"
+        }
+      ],
+      "missed_slots": 0,
+      "mode": "wait",
+      "pace": "back-to-back",
+      "probe_after_us": 24.209,
+      "probe_before_us": 24.375,
+      "round": 1,
+      "scene": "rounded-quads-145k",
+      "screen_locked": false,
+      "start_late_us": {
+        "max": 0.0,
+        "mean": 0.0,
+        "min": 0.0,
+        "n": 600,
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0
+      },
+      "target_hz": null,
+      "ts_degenerate": 0,
+      "ts_stale": 0,
+      "valid": true,
+      "warmup": 30
+    },
+    {
+      "cb_frame_ms": {
+        "max": 2.5470000691711903,
+        "mean": 0.6714709019676471,
+        "min": 0.1968333963304758,
+        "n": 600,
+        "p50": 0.6917082937434316,
+        "p95": 0.7589166052639484,
+        "p99": 0.8787084370851517
+      },
+      "clock": {
+        "label": "inconclusive",
+        "probe_ref_us": 23.791
+      },
+      "cpu_frame_us": {
+        "max": 3102.0829999999996,
+        "mean": 214.91847333333334,
+        "min": 67.708,
+        "n": 600,
+        "p50": 203.708,
+        "p95": 268.5,
+        "p99": 431.666
+      },
+      "effective_hz": 120.08134959341403,
+      "frames": 600,
+      "frames_untimed": 0,
+      "gpu_frame_ms": {
+        "max": 1.062291,
+        "mean": 0.07350667833333344,
+        "min": 0.063292,
+        "n": 600,
+        "p50": 0.063958,
+        "p95": 0.078667,
+        "p99": 0.253209
+      },
+      "gpu_util_after_pct": 0,
+      "gpu_util_before_pct": 0,
+      "load_after": 26.31103515625,
+      "load_before": 26.33837890625,
+      "loaded": true,
+      "locks": [
+        {
+          "path": "/tmp/kui-scratch",
+          "state": "absent"
+        },
+        {
+          "path": "/tmp/kui-perf-quiet.lock",
+          "state": "absent"
+        }
+      ],
+      "missed_slots": 0,
+      "mode": "wait",
+      "pace": "paced",
+      "probe_after_us": 24.208,
+      "probe_before_us": 24.0,
+      "round": 1,
+      "scene": "empty",
+      "screen_locked": false,
+      "start_late_us": {
+        "max": 8094.086,
+        "mean": 1798.743078333333,
+        "min": 21.084,
+        "n": 600,
+        "p50": 1859.921,
+        "p95": 3460.697,
+        "p99": 3837.0510000000004
+      },
+      "target_hz": 120.0000048000002,
+      "ts_degenerate": 0,
+      "ts_stale": 0,
+      "valid": true,
+      "warmup": 30
+    },
+    {
+      "cb_frame_ms": {
+        "max": 0.8376250043511391,
+        "mean": 0.18301784642972052,
+        "min": 0.15062501188367605,
+        "n": 600,
+        "p50": 0.15829165931791067,
+        "p95": 0.26287499349564314,
+        "p99": 0.3495833370834589
+      },
+      "clock": {
+        "label": "inconclusive",
+        "probe_ref_us": 23.791
+      },
+      "cpu_frame_us": {
+        "max": 263.292,
+        "mean": 30.299553333333332,
+        "min": 17.042,
+        "n": 600,
+        "p50": 22.916,
+        "p95": 79.0,
+        "p99": 121.791
+      },
+      "effective_hz": 2755.9352401043475,
+      "frames": 600,
+      "frames_untimed": 0,
+      "gpu_frame_ms": {
+        "max": 0.695375,
+        "mean": 0.07987730166666675,
+        "min": 0.061875,
+        "n": 600,
+        "p50": 0.073792,
+        "p95": 0.077417,
+        "p99": 0.196709
+      },
+      "gpu_util_after_pct": 0,
+      "gpu_util_before_pct": 0,
+      "load_after": 26.31103515625,
+      "load_before": 26.31103515625,
+      "loaded": true,
+      "locks": [
+        {
+          "path": "/tmp/kui-scratch",
+          "state": "absent"
+        },
+        {
+          "path": "/tmp/kui-perf-quiet.lock",
+          "state": "absent"
+        }
+      ],
+      "missed_slots": 0,
+      "mode": "wait",
+      "pace": "back-to-back",
+      "probe_after_us": 24.334,
+      "probe_before_us": 24.25,
+      "round": 1,
+      "scene": "empty",
+      "screen_locked": false,
+      "start_late_us": {
+        "max": 0.0,
+        "mean": 0.0,
+        "min": 0.0,
+        "n": 600,
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0
+      },
+      "target_hz": null,
+      "ts_degenerate": 0,
+      "ts_stale": 0,
+      "valid": true,
+      "warmup": 30
+    },
+    {
+      "cb_frame_ms": {
+        "max": 28.004916734062135,
+        "mean": 5.695898611641799,
+        "min": 1.9954582676291466,
+        "n": 600,
+        "p50": 5.301750032231212,
+        "p95": 11.94212504196912,
+        "p99": 17.172499909065664
+      },
+      "clock": {
+        "label": "inconclusive",
+        "probe_ref_us": 23.791
+      },
+      "cpu_frame_us": {
+        "max": 131632.625,
+        "mean": 22602.65931666667,
+        "min": 9889.667,
+        "n": 600,
+        "p50": 17920.125,
+        "p95": 49325.333,
+        "p99": 84732.334
+      },
+      "effective_hz": 31.721124885661492,
+      "frames": 600,
+      "frames_untimed": 0,
+      "gpu_frame_ms": {
+        "max": 17.983291,
+        "mean": 4.419499101666666,
+        "min": 1.5355,
+        "n": 600,
+        "p50": 4.754208,
+        "p95": 5.37675,
+        "p99": 8.839042
+      },
+      "gpu_util_after_pct": 24,
+      "gpu_util_before_pct": 0,
+      "load_after": 30.09814453125,
+      "load_before": 26.31103515625,
+      "loaded": true,
+      "locks": [
+        {
+          "path": "/tmp/kui-scratch",
+          "state": "absent"
+        },
+        {
+          "path": "/tmp/kui-perf-quiet.lock",
+          "state": "absent"
+        }
+      ],
+      "missed_slots": 1667,
+      "mode": "wait",
+      "pace": "paced",
+      "probe_after_us": 24.083,
+      "probe_before_us": 23.916,
+      "round": 2,
+      "scene": "rounded-quads-145k",
+      "screen_locked": false,
+      "start_late_us": {
+        "max": 178491.612,
+        "mean": 27336.868828333343,
+        "min": 4065.875,
+        "n": 600,
+        "p50": 21497.774,
+        "p95": 63243.992,
+        "p99": 102926.222
+      },
+      "target_hz": 120.0000048000002,
+      "ts_degenerate": 0,
+      "ts_stale": 0,
+      "valid": false,
+      "warmup": 30
+    },
+    {
+      "cb_frame_ms": {
+        "max": 40.05325003527105,
+        "mean": 4.905580276584563,
+        "min": 1.872041611932218,
+        "n": 600,
+        "p50": 5.055875051766634,
+        "p95": 5.945999990217388,
+        "p99": 10.51587495021522
+      },
+      "clock": {
+        "label": "inconclusive",
+        "probe_ref_us": 23.791
+      },
+      "cpu_frame_us": {
+        "max": 64030.167,
+        "mean": 14001.337404999991,
+        "min": 8585.375,
+        "n": 600,
+        "p50": 10521.791000000001,
+        "p95": 27574.083,
+        "p99": 52693.0
+      },
+      "effective_hz": 45.6283249847931,
+      "frames": 600,
+      "frames_untimed": 0,
+      "gpu_frame_ms": {
+        "max": 16.745459,
+        "mean": 4.229721458333334,
+        "min": 1.536583,
+        "n": 600,
+        "p50": 4.6085,
+        "p95": 5.370417,
+        "p99": 5.592834
+      },
+      "gpu_util_after_pct": 31,
+      "gpu_util_before_pct": 0,
+      "load_after": 27.806640625,
+      "load_before": 30.09814453125,
+      "loaded": true,
+      "locks": [
+        {
+          "path": "/tmp/kui-scratch",
+          "state": "absent"
+        },
+        {
+          "path": "/tmp/kui-perf-quiet.lock",
+          "state": "absent"
+        }
+      ],
+      "missed_slots": 0,
+      "mode": "wait",
+      "pace": "back-to-back",
+      "probe_after_us": 24.333,
+      "probe_before_us": 24.583,
+      "round": 2,
+      "scene": "rounded-quads-145k",
+      "screen_locked": false,
+      "start_late_us": {
+        "max": 0.0,
+        "mean": 0.0,
+        "min": 0.0,
+        "n": 600,
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0
+      },
+      "target_hz": null,
+      "ts_degenerate": 0,
+      "ts_stale": 0,
+      "valid": true,
+      "warmup": 30
+    },
+    {
+      "cb_frame_ms": {
+        "max": 6.051500095054507,
+        "mean": 4.3591924326028675,
+        "min": 1.884291647002101,
+        "n": 600,
+        "p50": 4.513749969191849,
+        "p95": 5.423833383247256,
+        "p99": 5.925458390265703
+      },
+      "clock": {
+        "label": "inconclusive",
+        "probe_ref_us": 23.791
+      },
+      "cpu_frame_us": {
+        "max": 12839.833,
+        "mean": 9148.947340000002,
+        "min": 8570.708999999999,
+        "n": 600,
+        "p50": 9123.125,
+        "p95": 9536.792000000001,
+        "p99": 9776.375
+      },
+      "effective_hz": 72.90573114804278,
+      "frames": 600,
+      "frames_untimed": 0,
+      "gpu_frame_ms": {
+        "max": 5.416458,
+        "mean": 3.8766362133333283,
+        "min": 1.537542,
+        "n": 600,
+        "p50": 4.05925,
+        "p95": 4.923167,
+        "p99": 5.3715
+      },
+      "gpu_util_after_pct": 35,
+      "gpu_util_before_pct": 0,
+      "load_after": 24.15234375,
+      "load_before": 27.806640625,
+      "loaded": true,
+      "locks": [
+        {
+          "path": "/tmp/kui-scratch",
+          "state": "absent"
+        },
+        {
+          "path": "/tmp/kui-perf-quiet.lock",
+          "state": "absent"
+        }
+      ],
+      "missed_slots": 386,
+      "mode": "wait",
+      "pace": "paced",
+      "probe_after_us": 23.791,
+      "probe_before_us": 24.041,
+      "round": 3,
+      "scene": "rounded-quads-145k",
+      "screen_locked": false,
+      "start_late_us": {
+        "max": 15557.341,
+        "mean": 9504.565956666662,
+        "min": 237.126,
+        "n": 600,
+        "p50": 9570.143,
+        "p95": 13609.767,
+        "p99": 14310.039
+      },
+      "target_hz": 120.0000048000002,
+      "ts_degenerate": 0,
+      "ts_stale": 0,
+      "valid": false,
+      "warmup": 30
+    },
+    {
+      "cb_frame_ms": {
+        "max": 6.098125013522804,
+        "mean": 4.680095276562497,
+        "min": 1.996541628614068,
+        "n": 600,
+        "p50": 4.9077082658186555,
+        "p95": 5.663375020958483,
+        "p99": 5.945624900050461
+      },
+      "clock": {
+        "label": "inconclusive",
+        "probe_ref_us": 23.791
+      },
+      "cpu_frame_us": {
+        "max": 24421.333,
+        "mean": 10898.368600000005,
+        "min": 8950.207999999999,
+        "n": 600,
+        "p50": 10102.75,
+        "p95": 15715.417,
+        "p99": 19994.416
+      },
+      "effective_hz": 62.4042088817262,
+      "frames": 600,
+      "frames_untimed": 0,
+      "gpu_frame_ms": {
+        "max": 5.414084,
+        "mean": 4.16811008333334,
+        "min": 1.5365,
+        "n": 600,
+        "p50": 4.413792,
+        "p95": 5.253959,
+        "p99": 5.376709
+      },
+      "gpu_util_after_pct": 33,
+      "gpu_util_before_pct": 0,
+      "load_after": 21.84814453125,
+      "load_before": 24.15234375,
+      "loaded": true,
+      "locks": [
+        {
+          "path": "/tmp/kui-scratch",
+          "state": "absent"
+        },
+        {
+          "path": "/tmp/kui-perf-quiet.lock",
+          "state": "absent"
+        }
+      ],
+      "missed_slots": 0,
+      "mode": "wait",
+      "pace": "back-to-back",
+      "probe_after_us": 24.416,
+      "probe_before_us": 24.25,
+      "round": 3,
+      "scene": "rounded-quads-145k",
+      "screen_locked": false,
+      "start_late_us": {
+        "max": 0.0,
+        "mean": 0.0,
+        "min": 0.0,
+        "n": 600,
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0
+      },
+      "target_hz": null,
+      "ts_degenerate": 0,
+      "ts_stale": 0,
+      "valid": true,
+      "warmup": 30
+    }
+  ],
+  "scene": {
+    "cell_pt": [
+      3.0239999294281006,
+      3.386206865310669
+    ],
+    "clear": "transparent",
+    "corner_radius_pt": 1.0,
+    "fill": "opaque; even index: colour(slot * 7919) with slot = index % 8 (R1a's palette); odd index: colour(index); colour(seed) = R1a's quads.rs generator",
+    "format": "Bgra8UnormSrgb",
+    "grid": [
+      500,
+      290
+    ],
+    "inset_pt": 0.5,
+    "name": "rounded-quads-145k",
+    "scale": 2.0,
+    "stroke": "none",
+    "target_px": [
+      3024,
+      1964
+    ]
+  },
+  "summary": {
+    "empty back-to-back": {
+      "all": {
+        "cb_frame_ms_p50": {
+          "max": 0.15829165931791067,
+          "median": 0.15829165931791067,
+          "min": 0.15829165931791067,
+          "runs": 1
+        },
+        "clock_labels": [
+          "inconclusive"
+        ],
+        "cpu_frame_us_p50": {
+          "max": 22.916,
+          "median": 22.916,
+          "min": 22.916,
+          "runs": 1
+        },
+        "effective_hz": {
+          "max": 2755.9352401043475,
+          "median": 2755.9352401043475,
+          "min": 2755.9352401043475,
+          "runs": 1
+        },
+        "gpu_frame_ms_p50": {
+          "max": 0.073792,
+          "median": 0.073792,
+          "min": 0.073792,
+          "runs": 1
+        },
+        "gpu_frame_ms_p99": {
+          "max": 0.196709,
+          "median": 0.196709,
+          "min": 0.196709,
+          "runs": 1
+        }
+      },
+      "runs": 1,
+      "valid": {
+        "cb_frame_ms_p50": {
+          "max": 0.15829165931791067,
+          "median": 0.15829165931791067,
+          "min": 0.15829165931791067,
+          "runs": 1
+        },
+        "clock_labels": [
+          "inconclusive"
+        ],
+        "cpu_frame_us_p50": {
+          "max": 22.916,
+          "median": 22.916,
+          "min": 22.916,
+          "runs": 1
+        },
+        "effective_hz": {
+          "max": 2755.9352401043475,
+          "median": 2755.9352401043475,
+          "min": 2755.9352401043475,
+          "runs": 1
+        },
+        "gpu_frame_ms_p50": {
+          "max": 0.073792,
+          "median": 0.073792,
+          "min": 0.073792,
+          "runs": 1
+        },
+        "gpu_frame_ms_p99": {
+          "max": 0.196709,
+          "median": 0.196709,
+          "min": 0.196709,
+          "runs": 1
+        }
+      },
+      "valid_runs": 1
+    },
+    "empty paced": {
+      "all": {
+        "cb_frame_ms_p50": {
+          "max": 0.6917082937434316,
+          "median": 0.6917082937434316,
+          "min": 0.6917082937434316,
+          "runs": 1
+        },
+        "clock_labels": [
+          "inconclusive"
+        ],
+        "cpu_frame_us_p50": {
+          "max": 203.708,
+          "median": 203.708,
+          "min": 203.708,
+          "runs": 1
+        },
+        "effective_hz": {
+          "max": 120.08134959341403,
+          "median": 120.08134959341403,
+          "min": 120.08134959341403,
+          "runs": 1
+        },
+        "gpu_frame_ms_p50": {
+          "max": 0.063958,
+          "median": 0.063958,
+          "min": 0.063958,
+          "runs": 1
+        },
+        "gpu_frame_ms_p99": {
+          "max": 0.253209,
+          "median": 0.253209,
+          "min": 0.253209,
+          "runs": 1
+        }
+      },
+      "runs": 1,
+      "valid": {
+        "cb_frame_ms_p50": {
+          "max": 0.6917082937434316,
+          "median": 0.6917082937434316,
+          "min": 0.6917082937434316,
+          "runs": 1
+        },
+        "clock_labels": [
+          "inconclusive"
+        ],
+        "cpu_frame_us_p50": {
+          "max": 203.708,
+          "median": 203.708,
+          "min": 203.708,
+          "runs": 1
+        },
+        "effective_hz": {
+          "max": 120.08134959341403,
+          "median": 120.08134959341403,
+          "min": 120.08134959341403,
+          "runs": 1
+        },
+        "gpu_frame_ms_p50": {
+          "max": 0.063958,
+          "median": 0.063958,
+          "min": 0.063958,
+          "runs": 1
+        },
+        "gpu_frame_ms_p99": {
+          "max": 0.253209,
+          "median": 0.253209,
+          "min": 0.253209,
+          "runs": 1
+        }
+      },
+      "valid_runs": 1
+    },
+    "rounded-quads-145k back-to-back": {
+      "all": {
+        "cb_frame_ms_p50": {
+          "max": 5.303416633978486,
+          "median": 5.055875051766634,
+          "min": 4.9077082658186555,
+          "runs": 3
+        },
+        "clock_labels": [
+          "inconclusive",
+          "inconclusive",
+          "inconclusive"
+        ],
+        "cpu_frame_us_p50": {
+          "max": 19591.916,
+          "median": 10521.791000000001,
+          "min": 10102.75,
+          "runs": 3
+        },
+        "effective_hz": {
+          "max": 62.4042088817262,
+          "median": 45.6283249847931,
+          "min": 30.77452472256223,
+          "runs": 3
+        },
+        "gpu_frame_ms_p50": {
+          "max": 4.754833,
+          "median": 4.6085,
+          "min": 4.413792,
+          "runs": 3
+        },
+        "gpu_frame_ms_p99": {
+          "max": 5.592834,
+          "median": 5.41575,
+          "min": 5.376709,
+          "runs": 3
+        }
+      },
+      "runs": 3,
+      "valid": {
+        "cb_frame_ms_p50": {
+          "max": 5.303416633978486,
+          "median": 5.055875051766634,
+          "min": 4.9077082658186555,
+          "runs": 3
+        },
+        "clock_labels": [
+          "inconclusive",
+          "inconclusive",
+          "inconclusive"
+        ],
+        "cpu_frame_us_p50": {
+          "max": 19591.916,
+          "median": 10521.791000000001,
+          "min": 10102.75,
+          "runs": 3
+        },
+        "effective_hz": {
+          "max": 62.4042088817262,
+          "median": 45.6283249847931,
+          "min": 30.77452472256223,
+          "runs": 3
+        },
+        "gpu_frame_ms_p50": {
+          "max": 4.754833,
+          "median": 4.6085,
+          "min": 4.413792,
+          "runs": 3
+        },
+        "gpu_frame_ms_p99": {
+          "max": 5.592834,
+          "median": 5.41575,
+          "min": 5.376709,
+          "runs": 3
+        }
+      },
+      "valid_runs": 3
+    },
+    "rounded-quads-145k paced": {
+      "all": {
+        "cb_frame_ms_p50": {
+          "max": 5.301750032231212,
+          "median": 4.866875009611249,
+          "min": 4.513749969191849,
+          "runs": 3
+        },
+        "clock_labels": [
+          "inconclusive",
+          "inconclusive",
+          "inconclusive"
+        ],
+        "cpu_frame_us_p50": {
+          "max": 17920.125,
+          "median": 17080.125,
+          "min": 9123.125,
+          "runs": 3
+        },
+        "effective_hz": {
+          "max": 72.90573114804278,
+          "median": 32.15009848616153,
+          "min": 31.721124885661492,
+          "runs": 3
+        },
+        "gpu_frame_ms_p50": {
+          "max": 4.754208,
+          "median": 4.078541,
+          "min": 4.05925,
+          "runs": 3
+        },
+        "gpu_frame_ms_p99": {
+          "max": 8.966459,
+          "median": 8.839042,
+          "min": 5.3715,
+          "runs": 3
+        }
+      },
+      "runs": 3,
+      "valid": {
+        "cb_frame_ms_p50": null,
+        "clock_labels": [],
+        "cpu_frame_us_p50": null,
+        "effective_hz": null,
+        "gpu_frame_ms_p50": null,
+        "gpu_frame_ms_p99": null
+      },
+      "valid_runs": 0
+    }
+  }
+}

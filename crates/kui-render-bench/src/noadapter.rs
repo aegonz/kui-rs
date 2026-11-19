@@ -17,6 +17,9 @@ pub const FORCE_NO_TIMESTAMPS: &str = "KUI_RENDER_FORCE_NO_TIMESTAMPS";
 
 pub const EXIT_NO_ADAPTER: u8 = 2;
 pub const EXIT_NO_TIMESTAMPS: u8 = 3;
+/// The preflight found a locked screen or a busy idle GPU
+/// ([`crate::preflight`]).
+pub const EXIT_PREFLIGHT_REFUSED: u8 = 4;
 
 /// Whether `name` is set to `1`.
 pub fn env_flag(name: &str) -> bool {

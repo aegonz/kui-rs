@@ -13,6 +13,7 @@
 pub mod acceptance;
 pub mod alloc;
 pub mod cli;
+pub mod counters;
 pub mod gpu;
 // `getloadavg` and the user-interactive QoS call, each with its safety
 // argument.
@@ -24,6 +25,8 @@ pub mod json;
 #[allow(unsafe_code)]
 pub mod measure;
 pub mod noadapter;
+pub mod preflight;
+pub mod recorded;
 pub mod region;
 // The counting allocator.
 #[allow(unsafe_code)]

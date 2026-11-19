@@ -2,9 +2,10 @@
 //! window (first light adds one later, behind its own flag), and `--window`
 //! is refused.
 //!
-//! Exit codes: 0 done; 1 bad arguments or a failed scene; 2 no GPU adapter
-//! (0 with `KUI_RENDER_NO_GPU_OK=1`); 3 a device without `TIMESTAMP_QUERY`
-//! (CPU rows only).
+//! Exit codes: 0 done; 1 bad arguments, a failed scene or a pending row; 2
+//! no GPU adapter (0 with `KUI_RENDER_NO_GPU_OK=1`); 3 a device without
+//! `TIMESTAMP_QUERY` (CPU rows only); 4 the preflight refused a locked
+//! screen or a busy idle GPU.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -18,6 +19,7 @@ use crate::measure::clock::Probe;
 use crate::measure::pace::Pace;
 use crate::measure::timing::Placement;
 use crate::noadapter;
+use crate::preflight::{self, Preflight};
 use crate::report::{self, RunReport, Targets};
 use crate::scenes;
 
@@ -63,6 +65,16 @@ enum FormatArg {
     Srgb,
     /// `Bgra8Unorm`: the prototype's format, for comparison.
     Unorm,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum PreflightArg {
+    /// Refuse a locked screen or an idle GPU above 3 % (exit 4).
+    Check,
+    /// Record what the preflight sees, never refuse.
+    Record,
+    /// Skip it (tests that time nothing).
+    Off,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -117,6 +129,9 @@ struct RunArgs {
     /// Skip the clock probe (then every clock label is inconclusive).
     #[arg(long)]
     no_probe: bool,
+    /// Before the runs: the screen lock and the idle GPU's utilisation.
+    #[arg(long, value_enum, default_value = "check")]
+    preflight: PreflightArg,
     /// Where the JSON report goes.
     #[arg(long)]
     json_out: Option<PathBuf>,
@@ -155,6 +170,9 @@ pub fn main() -> ExitCode {
         Command::List => {
             for entry in scenes::all() {
                 println!("{:<22} {}", entry.name, entry.about);
+            }
+            for row in scenes::PENDING {
+                println!("{:<22} pending ({}): {}", row.name, row.owner, row.about);
             }
             ExitCode::SUCCESS
         }
@@ -231,6 +249,7 @@ fn run_specs(args: &RunArgs) -> Vec<RunSpec> {
 fn write_report(
     args: &RunArgs,
     banner: Option<String>,
+    preflight: Option<Preflight>,
     environment: Option<Environment>,
     runs: &[RunReport],
 ) -> u8 {
@@ -241,6 +260,7 @@ fn write_report(
         tool: "kui-render-bench",
         command: std::env::args().collect(),
         banner,
+        preflight,
         environment,
         runs,
     };
@@ -265,11 +285,43 @@ fn run(args: &RunArgs) -> u8 {
     let mut entries = Vec::new();
     for name in &args.scene {
         let Some(entry) = scenes::find(name) else {
-            eprintln!("error: unknown scene {name:?}; `kui-render-bench list` names them");
+            match scenes::pending(name) {
+                Some(row) => eprintln!(
+                    "error: {name} is a pending row: {} builds its scene",
+                    row.owner
+                ),
+                None => {
+                    eprintln!("error: unknown scene {name:?}; `kui-render-bench list` names them");
+                }
+            }
             return 1;
         };
         entries.push(entry);
     }
+    let preflight = match args.preflight {
+        PreflightArg::Off => None,
+        mode => {
+            let seen = preflight::check(if mode == PreflightArg::Check {
+                "check"
+            } else {
+                "record"
+            });
+            eprintln!(
+                "preflight: screen locked {:?}, idle GPU {:?} %",
+                seen.screen_locked, seen.idle_gpu_util_pct
+            );
+            if let Some(why) = &seen.objection {
+                if mode == PreflightArg::Check {
+                    let banner = format!("PREFLIGHT REFUSED: {why}");
+                    eprintln!("{banner}");
+                    let _ = write_report(args, Some(banner), Some(seen), None, &[]);
+                    return noadapter::EXIT_PREFLIGHT_REFUSED;
+                }
+                eprintln!("PREFLIGHT (recorded, not refused): {why}");
+            }
+            Some(seen)
+        }
+    };
     let (cx, targets) = targets(args);
     let specs = run_specs(args);
     let mut reports: Vec<RunReport> = Vec::new();
@@ -281,7 +333,7 @@ fn run(args: &RunArgs) -> u8 {
             Err(OpenError::NoAdapter(reason)) => {
                 let banner = noadapter::banner(&reason);
                 eprintln!("{banner}");
-                let _ = write_report(args, Some(banner), None, &[]);
+                let _ = write_report(args, Some(banner), preflight, None, &[]);
                 return noadapter::no_adapter_exit_code();
             }
             Err(OpenError::Other(err)) => {
@@ -313,7 +365,7 @@ fn run(args: &RunArgs) -> u8 {
     if status == noadapter::EXIT_NO_TIMESTAMPS {
         eprintln!("{}", noadapter::NO_TIMESTAMPS_LABEL);
     }
-    match write_report(args, None, environment, &reports) {
+    match write_report(args, None, preflight, environment, &reports) {
         0 => status,
         failed => failed,
     }

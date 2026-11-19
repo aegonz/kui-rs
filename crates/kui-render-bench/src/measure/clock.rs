@@ -17,7 +17,9 @@
 //! when both ratios agree and `mixed` when they disagree or its probes before
 //! and after differ by more than [`LOW_RATIO`] (the state changed during the
 //! run). When the back-to-back run itself was slow, the run ratio cannot tell,
-//! and the probe decides.
+//! and the probe decides. A session whose probes never differ by more than
+//! [`LOW_RATIO`] saw only one clock state, and cannot say which: all its
+//! runs are `inconclusive` ([`session_reference`]).
 
 use super::stats::median;
 use super::timing::{PassTimer, Placement, TimerError};
@@ -81,6 +83,21 @@ pub struct ClockInputs {
     pub probe_after_us: Option<f64>,
     /// The fastest probe reading of the session.
     pub probe_ref_us: Option<f64>,
+}
+
+/// The session's probe reference and whether the session has contrast.
+///
+/// The reference is the fastest positive reading. Contrast means some
+/// reading is more than [`LOW_RATIO`] slower than it; without contrast every
+/// run of the session is `inconclusive`.
+pub fn session_reference(probes: impl IntoIterator<Item = f64>) -> (Option<f64>, bool) {
+    let (mut fast, mut slow) = (None::<f64>, None::<f64>);
+    for p in probes.into_iter().filter(|p| *p > 0.0) {
+        fast = Some(fast.map_or(p, |f| f.min(p)));
+        slow = Some(slow.map_or(p, |s| s.max(p)));
+    }
+    let contrast = fast.zip(slow).is_some_and(|(f, s)| s / f > LOW_RATIO);
+    (fast, contrast)
 }
 
 /// Label a run (see the module docs).
@@ -250,6 +267,15 @@ impl Probe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_needs_contrast_to_label() {
+        // Slow readings only: no fast state seen.
+        assert_eq!(session_reference([24.0, 24.2, 23.9]), (Some(23.9), false));
+        assert_eq!(session_reference([8.1, 24.0, 0.0]), (Some(8.1), true));
+        assert_eq!(session_reference([]), (None, false));
+        assert_eq!(session_reference([0.0, -1.0]), (None, false));
+    }
 
     #[test]
     fn labels_follow_the_probe_and_the_run_ratio() {

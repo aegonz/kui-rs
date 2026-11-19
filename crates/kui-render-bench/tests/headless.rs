@@ -7,12 +7,19 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
+/// Run the binary. A `run` skips the preflight unless the test names it:
+/// these tests time nothing a busy GPU could spoil, and a locked screen
+/// must not fail them.
 fn bench(args: &[&str], env: &[(&str, &str)]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_kui-render-bench"));
     command.args(args);
+    if args.first() == Some(&"run") && !args.contains(&"--preflight") {
+        command.args(["--preflight", "off"]);
+    }
     command.env_remove("KUI_RENDER_NO_GPU_OK");
     command.env_remove("KUI_RENDER_FORCE_NO_ADAPTER");
     command.env_remove("KUI_RENDER_FORCE_NO_TIMESTAMPS");
+    command.env_remove("KUI_RENDER_FORCE_PREFLIGHT");
     for (key, value) in env {
         command.env(key, value);
     }
@@ -103,6 +110,32 @@ fn no_timestamps_exit_code() {
             assert_eq!(run["rendered"].as_u64(), Some(20), "{mode}");
         }
     }
+    // Without timestamps the free mode still bounds the frames in flight: a
+    // scene whose GPU time is far above its CPU time waits for its slots.
+    let json = scratch("no-timestamps-bound.json");
+    let args = [
+        "run",
+        "--scene",
+        "synthetic/fill",
+        "--pace",
+        "back-to-back",
+        "--frames",
+        "60",
+        "--warmup",
+        "4",
+        "--mode",
+        "free",
+        "--no-probe",
+        "--json-out",
+        json.to_str().expect("utf-8 path"),
+    ];
+    let out = bench(&args, &[("KUI_RENDER_FORCE_NO_TIMESTAMPS", "1")]);
+    assert_eq!(out.status.code(), Some(3));
+    let report: Value =
+        serde_json::from_str(&std::fs::read_to_string(&json).expect("report")).expect("JSON");
+    let waits = report["runs"][0]["slot_waits"].as_u64();
+    eprintln!("free mode without timestamps: slot_waits {waits:?} of 64 frames");
+    assert!(waits.is_some_and(|w| w > 0), "{report}");
 }
 
 #[test]
@@ -125,6 +158,91 @@ fn refuses_a_window_and_bad_arguments_without_exit_code_two() {
     for name in ["synthetic/clear", "synthetic/fill", "synthetic/overrun"] {
         assert!(names.contains(name), "{names}");
     }
+    // The chart rows are named now and refused until R6a builds them.
+    for name in [
+        "chart/zoom",
+        "chart/pan_autoscale",
+        "chart/pan_ring_60px",
+        "chart/pan_positive",
+    ] {
+        assert!(
+            names
+                .lines()
+                .any(|l| l.starts_with(name) && l.contains("pending (R6a)")),
+            "{names}"
+        );
+        let out = bench(&["run", "--scene", name], &[]);
+        assert_eq!(out.status.code(), Some(1), "{name}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("pending row"));
+    }
+}
+
+#[test]
+fn preflight_refuses_a_locked_screen_or_a_busy_gpu() {
+    for (fake, why) in [("locked", "locked"), ("busy", "busy")] {
+        let json = scratch(&format!("preflight-{fake}.json"));
+        let args = [
+            "run",
+            "--scene",
+            "synthetic/clear",
+            "--frames",
+            "20",
+            "--preflight",
+            "check",
+            "--json-out",
+            json.to_str().expect("utf-8 path"),
+        ];
+        let out = bench(&args, &[("KUI_RENDER_FORCE_PREFLIGHT", fake)]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(4), "{fake}: {stderr}");
+        assert!(
+            stderr.contains("PREFLIGHT REFUSED") && stderr.contains(why),
+            "{stderr}"
+        );
+        let report: Value =
+            serde_json::from_str(&std::fs::read_to_string(&json).expect("report")).expect("JSON");
+        assert!(
+            report["banner"]
+                .as_str()
+                .is_some_and(|b| b.starts_with("PREFLIGHT REFUSED"))
+        );
+        assert!(report["preflight"]["objection"].is_string());
+        assert_eq!(report["runs"].as_array().map(Vec::len), Some(0));
+    }
+    // Recorded, not refused: the runs go ahead and carry the GPU's
+    // utilisation per run.
+    let json = scratch("preflight-record.json");
+    let args = [
+        "run",
+        "--scene",
+        "synthetic/clear",
+        "--pace",
+        "back-to-back",
+        "--frames",
+        "20",
+        "--warmup",
+        "2",
+        "--no-probe",
+        "--preflight",
+        "record",
+        "--json-out",
+        json.to_str().expect("utf-8 path"),
+    ];
+    let out = bench(&args, &[("KUI_RENDER_FORCE_PREFLIGHT", "busy")]);
+    if String::from_utf8_lossy(&out.stderr).contains("NO GPU ADAPTER") {
+        eprintln!("skipped: no adapter");
+        return;
+    }
+    assert_eq!(out.status.code(), Some(0));
+    let report: Value =
+        serde_json::from_str(&std::fs::read_to_string(&json).expect("report")).expect("JSON");
+    assert_eq!(report["preflight"]["mode"], "record");
+    assert!(report["preflight"]["objection"].is_string());
+    let run = &report["runs"][0];
+    if cfg!(target_os = "macos") {
+        assert!(run["gpu_util_before_pct"].is_u64(), "{run}");
+        assert!(run["gpu_util_after_pct"].is_u64(), "{run}");
+    }
 }
 
 #[test]
@@ -141,15 +259,25 @@ fn compare_reports_the_gpu_p50_change() {
         })
     };
     let (base, head) = (scratch("base.json"), scratch("head.json"));
+    let mut loaded = run("x/loaded", 1.5, true, "low");
+    loaded["loaded"] = true.into();
+    let mut slower = run("x/rate", 1.5, true, "low");
+    slower["target_hz"] = 75.0.into();
     let base_runs = serde_json::json!({ "runs": [
         run("synthetic/fill", 2.0, true, "low"),
         run("synthetic/clear", 1.0, true, "low"),
         run("synthetic/overrun", 1.0, true, "low"),
+        run("x/loaded", 1.0, true, "low"),
+        run("x/rate", 1.0, true, "low"),
+        run("x/label", 1.0, true, "low"),
     ]});
     let head_runs = serde_json::json!({ "runs": [
         run("synthetic/fill", 2.2, true, "low"),
         run("synthetic/clear", 1.5, false, "low"),
         run("synthetic/overrun", 1.5, true, "high"),
+        loaded,
+        slower,
+        run("x/label", 1.5, true, "inconclusive"),
     ]});
     std::fs::write(&base, base_runs.to_string()).expect("base");
     std::fs::write(&head, head_runs.to_string()).expect("head");
@@ -181,6 +309,16 @@ fn compare_reports_the_gpu_p50_change() {
     );
     assert!(
         line("synthetic/overrun").contains("not comparable (clock low vs high)"),
+        "{text}"
+    );
+    assert!(
+        line("x/loaded").contains("not comparable (LOADED)"),
+        "{text}"
+    );
+    // A 75 Hz run does not match a 120 Hz one.
+    assert!(line("x/rate").contains("(no base run)"), "{text}");
+    assert!(
+        line("x/label").contains("not comparable (clock low vs inconclusive)"),
         "{text}"
     );
 }

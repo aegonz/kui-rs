@@ -19,3 +19,43 @@ pub fn all() -> impl Iterator<Item = &'static SceneEntry> {
 pub fn find(name: &str) -> Option<&'static SceneEntry> {
     all().find(|entry| entry.name == name)
 }
+
+/// A row named now and built by a later PR: `list` shows it as pending and
+/// `run` refuses it by name, so its name and its owner are fixed before its
+/// scene exists.
+pub struct PendingRow {
+    pub name: &'static str,
+    /// The PR that builds it.
+    pub owner: &'static str,
+    pub about: &'static str,
+}
+
+/// The chart rows of the S2-6 audit (decision 19). Chart scenes need the
+/// chart widget, so R6a fills them; R8 builds no chart scene.
+pub const PENDING: &[PendingRow] = &[
+    PendingRow {
+        name: "chart/zoom",
+        owner: "R6a",
+        about: "zoom: every step a full-class frame (window 1.86 / 2.78 ms), reported, outside S2-6's pass",
+    },
+    PendingRow {
+        name: "chart/pan_autoscale",
+        owner: "R6a",
+        about: "a pan whose y range moves in quantized, announced steps; reports full redraws per second",
+    },
+    PendingRow {
+        name: "chart/pan_ring_60px",
+        owner: "R6a",
+        about: "a ring pan of 60 px a frame, crossing re-anchors",
+    },
+    PendingRow {
+        name: "chart/pan_positive",
+        owner: "R6a",
+        about: "a ring pan towards newer bars (every S2-6 run panned towards older bars only)",
+    },
+];
+
+/// The pending row called `name`.
+pub fn pending(name: &str) -> Option<&'static PendingRow> {
+    PENDING.iter().find(|row| row.name == name)
+}

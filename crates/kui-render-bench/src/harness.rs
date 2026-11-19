@@ -13,13 +13,12 @@
 
 use std::time::{Duration, Instant};
 
+use crate::counters::{Region, Snapshot, Totals};
 use crate::gpu::OpenError;
 use crate::measure::bracket::{Bracket, CbTimes};
 use crate::measure::clock::Probe;
 use crate::measure::pace::{Effective, Pace, Pacer, Start};
 use crate::measure::timing::{FrameGpu, PassTimer, Placement, ReadRoute};
-use crate::region::Region;
-use crate::regions_alloc::{Snapshot, Totals};
 
 /// CPU phases a frame may mark.
 pub const MAX_PHASES: usize = 8;
@@ -135,12 +134,15 @@ impl<'a> FrameCx<'a> {
         I: IntoIterator<Item = wgpu::CommandBuffer>,
     {
         self.before_submit();
-        let resolve = {
-            let _measure = Region::Measure.enter();
-            let start = Instant::now();
-            let resolve = self.timer.and_then(|t| t.same_submit_resolve(self.device));
-            self.measure += start.elapsed();
-            resolve
+        let resolve = match self.timer {
+            Some(t) if t.placement() == Placement::SameSubmit => {
+                let _measure = Region::Measure.enter();
+                let start = Instant::now();
+                let resolve = t.same_submit_resolve(self.device);
+                self.measure += start.elapsed();
+                resolve
+            }
+            _ => None,
         };
         let start = Instant::now();
         let index = {
@@ -153,7 +155,11 @@ impl<'a> FrameCx<'a> {
     }
 
     /// For a renderer that submits itself: call right before its submit.
+    /// Without timestamps there are no GPU rows, so nothing is bracketed.
     pub fn before_submit(&mut self) {
+        if self.timer.is_none() {
+            return;
+        }
         let _measure = Region::Measure.enter();
         let start = Instant::now();
         self.bracket.before_submit(self.slot);
@@ -162,10 +168,12 @@ impl<'a> FrameCx<'a> {
 
     /// For a renderer that submits itself: call right after, with its index.
     pub fn after_submit(&mut self, index: wgpu::SubmissionIndex) {
-        let _measure = Region::Measure.enter();
-        let start = Instant::now();
-        self.bracket.after_submit(self.slot);
-        self.measure += start.elapsed();
+        if self.timer.is_some() {
+            let _measure = Region::Measure.enter();
+            let start = Instant::now();
+            self.bracket.after_submit(self.slot);
+            self.measure += start.elapsed();
+        }
         self.index = Some(index);
     }
 }
@@ -230,6 +238,10 @@ pub struct RunResult {
     pub probe_after_us: Option<f64>,
     pub load_before: f64,
     pub load_after: f64,
+    /// The GPU's device utilisation before the warm-up and after the last
+    /// frame, in percent ([`crate::preflight::gpu_util`]).
+    pub gpu_util_before: Option<u32>,
+    pub gpu_util_after: Option<u32>,
     pub locks: Vec<LockState>,
 }
 
@@ -247,8 +259,8 @@ struct Loop {
     slots: usize,
     timer: Option<PassTimer>,
     bracket: Bracket,
-    /// Free mode without timestamps: each slot's frame in flight.
-    inflight: [Option<(usize, wgpu::SubmissionIndex)>; FREE_SLOTS],
+    /// Free mode without timestamps: each slot's submission in flight.
+    inflight: [Option<wgpu::SubmissionIndex>; FREE_SLOTS],
     recs: Vec<FrameRec>,
     phases: Vec<&'static str>,
     slot_waits: u64,
@@ -292,15 +304,14 @@ impl Loop {
                 );
                 let _ = t.begin(f as u64);
             }
-        } else if let Some((frame, index)) = inflight[slot].take() {
-            // No timestamps: the slot's last frame bounds the frames in
-            // flight, and its bracket is read before this frame reuses it.
+        } else if let Some(index) = inflight[slot].take() {
+            // No timestamps: the slot's last frame still bounds the frames
+            // in flight.
             let _measure = Region::Measure.enter();
             if !done(device, &index) {
                 *slot_waits += 1;
                 wait_for(device, index);
             }
-            recs[frame].cb = bracket.take(slot, BRACKET_WAIT);
         }
     }
 
@@ -357,9 +368,8 @@ impl Loop {
                     let waited = Instant::now();
                     wait_for(device, index);
                     recs[f].wait_us = us(waited.elapsed());
-                    recs[f].cb = bracket.take(f % slots, BRACKET_WAIT);
                 } else {
-                    inflight[f % slots] = Some((f, index));
+                    inflight[f % slots] = Some(index);
                 }
             }
             (None, Some(t)) => t.abandon(),
@@ -386,15 +396,13 @@ impl Loop {
             });
         }
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        for (slot, held) in inflight.iter_mut().enumerate() {
-            if let Some((frame, _)) = held.take() {
-                recs[frame].cb = bracket.take(slot, BRACKET_WAIT);
-            }
-        }
+        *inflight = [const { None }; FREE_SLOTS];
     }
 }
 
 /// Run `spec` on `scene`, with the clock probe before and after when given.
+///
+/// The calling thread is raised to user-interactive QoS and stays there.
 pub fn run(scene: &mut dyn Scene, spec: &RunSpec, mut probe: Option<&mut Probe>) -> RunResult {
     user_interactive();
     let (device, queue) = (scene.device().clone(), scene.queue().clone());
@@ -408,6 +416,7 @@ pub fn run(scene: &mut dyn Scene, spec: &RunSpec, mut probe: Option<&mut Probe>)
         PassTimer::new(&device, &queue, passes.len() as u32, slots, spec.placement).ok()
     };
     let load_before = load_average();
+    let gpu_util_before = crate::preflight::gpu_util();
     let locks = lock_states();
     let mut probe_before_us = None;
     let total = spec.warmup + spec.frames;
@@ -480,6 +489,7 @@ pub fn run(scene: &mut dyn Scene, spec: &RunSpec, mut probe: Option<&mut Probe>)
     let effective = pacer.effective();
     state.drain();
     let probe_after_us = probe.and_then(|p| p.measure(&state.device, &state.queue));
+    let gpu_util_after = crate::preflight::gpu_util();
     let mut recs = state.recs;
     recs.drain(..spec.warmup.min(recs.len()));
     RunResult {
@@ -496,6 +506,8 @@ pub fn run(scene: &mut dyn Scene, spec: &RunSpec, mut probe: Option<&mut Probe>)
         probe_after_us,
         load_before,
         load_after: load_average(),
+        gpu_util_before,
+        gpu_util_after,
         locks,
     }
 }

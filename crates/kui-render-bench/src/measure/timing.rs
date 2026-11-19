@@ -466,7 +466,9 @@ impl PassTimer {
                 ..FrameGpu::default()
             };
         } else if let Some(end) = used_pairs().map(|(_, end)| end).max() {
-            self.last_end[slot] = end;
+            // Raised, never lowered: a degenerate frame's old end must not
+            // let an older sample read as fresh later.
+            self.last_end[slot] = self.last_end[slot].max(end);
         }
         times
     }
