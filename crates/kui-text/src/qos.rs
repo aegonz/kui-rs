@@ -1,6 +1,6 @@
-//! The thread class of the `kui-fonts` thread (counsel 4: work a frame
-//! waits on runs at user-initiated QoS; the first frame waits on
-//! [`PendingLibrary::wait`](crate::PendingLibrary::wait)).
+//! The thread class of the `kui-fonts` thread: a window's first frame
+//! waits on it ([`PendingLibrary::wait`](crate::PendingLibrary::wait)), and
+//! work a frame waits on runs at user-initiated QoS.
 //!
 //! The workspace's QoS calls live in `kui_frame::qos`, but kui-text is a
 //! leaf crate and may not depend on kui-frame (`leaf_crate_dependencies`),

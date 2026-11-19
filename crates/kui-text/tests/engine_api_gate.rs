@@ -110,6 +110,88 @@ fn the_engine_holds_no_lock_atomic_or_clock() {
     );
 }
 
+/// The engine's start-up files, each with the words of
+/// [`ENGINE_FORBIDDEN`] it may use outside its tests: they read the clock
+/// to time start-up, and the library build hands its result over through a
+/// once-cell. Neither takes a lock or touches an atomic.
+const START_UP_FILES: &[(&str, &[&str])] = &[
+    ("prewarm.rs", &["Instant"]),
+    ("builder.rs", &["Instant", "OnceLock"]),
+];
+
+/// The files that may hold `impl TextEngine`: the engine's own, held to
+/// [`ENGINE_FORBIDDEN`] whole, and prewarm, held to its own words. A
+/// method anywhere else would escape the per-file scan.
+const ENGINE_IMPL_FILES: &[&str] = &["engine.rs", "prewarm.rs"];
+
+#[test]
+fn start_up_code_reads_the_clock_and_takes_no_lock() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut hits = Vec::new();
+    for (name, allowed) in START_UP_FILES {
+        let body =
+            fs::read_to_string(src.join(name)).unwrap_or_else(|error| panic!("{name}: {error}"));
+        hits.extend(
+            forbidden_lines_except(&body, allowed)
+                .into_iter()
+                .map(|line| format!("{name}: {line}")),
+        );
+    }
+    assert!(
+        hits.is_empty(),
+        "start-up code takes no lock and touches no atomic:\n{}",
+        hits.join("\n")
+    );
+}
+
+#[test]
+fn only_the_engine_and_prewarm_implement_the_engine() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rust_files(&src, &mut files);
+    let mut found = Vec::new();
+    for file in &files {
+        let name = file
+            .strip_prefix(&src)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let body = fs::read_to_string(file).unwrap_or_else(|error| panic!("{name}: {error}"));
+        if implements_the_engine(&body) {
+            found.push(name);
+        }
+    }
+    found.sort();
+    let mut expected: Vec<_> = ENGINE_IMPL_FILES.iter().map(ToString::to_string).collect();
+    expected.sort();
+    assert_eq!(found, expected, "files holding `impl TextEngine`");
+}
+
+#[test]
+fn start_up_words_and_engine_impls_are_found() {
+    let source = "\
+static BUILT: OnceLock<u8> = OnceLock::new();
+fn lap() -> Instant { Instant::now() }
+static HITS: AtomicU64 = AtomicU64::new(0);
+let guard = shared.lock();
+impl TextEngine {
+impl<'a> std::fmt::Debug for TextEngine {
+#[cfg(test)]
+mod tests {
+    impl TextEngine {}
+}
+";
+    assert_eq!(
+        forbidden_lines_except(source, &["Instant", "OnceLock"]).len(),
+        2
+    );
+    assert_eq!(forbidden_lines_except(source, &[]).len(), 4);
+    assert!(implements_the_engine(source));
+    assert!(!implements_the_engine(
+        "fn engine(engine: &TextEngine) {}\n"
+    ));
+}
+
 #[test]
 fn engine_code_that_locks_is_found() {
     let source = "\
@@ -359,11 +441,33 @@ fn public_code(source: &str) -> String {
 /// The lines of `source`, outside comments and `#[cfg(test)]` modules, that
 /// name a lock, an atomic or a clock.
 fn forbidden_lines(source: &str) -> Vec<String> {
+    forbidden_lines_except(source, &[])
+}
+
+/// [`forbidden_lines`], less the words in `allowed`.
+fn forbidden_lines_except(source: &str, allowed: &[&str]) -> Vec<String> {
     public_code(source)
         .lines()
-        .filter(|line| ENGINE_FORBIDDEN.iter().any(|word| line.contains(word)))
+        .filter(|line| {
+            ENGINE_FORBIDDEN
+                .iter()
+                .filter(|word| !allowed.contains(word))
+                .any(|word| line.contains(word))
+        })
         .map(|line| line.trim().to_owned())
         .collect()
+}
+
+/// Whether `source`, outside comments and `#[cfg(test)]` modules, holds an
+/// `impl` of `TextEngine`, inherent or of a trait.
+fn implements_the_engine(source: &str) -> bool {
+    public_code(source).lines().any(|line| {
+        let line = line.trim_start();
+        starts_with_word(line, "impl")
+            && line
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .any(|word| word == "TextEngine")
+    })
 }
 
 /// The signature starting at `code`, and how many bytes it spans: an item

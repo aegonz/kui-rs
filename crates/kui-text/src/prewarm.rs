@@ -12,8 +12,11 @@
 //!   window's engine pays its own scan per declared style.
 //! - The match cache clears all of itself at 256 entries.
 //! - The shape-plan cache is a 6-entry FIFO
-//!   ([`SHAPE_PLAN_CACHE_LIMIT`]): past 6 (face, shaping) pairs, the
-//!   earliest pairs' plans are rebuilt on their next miss.
+//!   ([`SHAPE_PLAN_CACHE_LIMIT`]) keyed by face, script and features, not
+//!   weight. Each face and shaping a declaration uses takes two plans, one
+//!   for words of letters and one for words of only figures and
+//!   punctuation; past 6 plans, the earliest are rebuilt on their next
+//!   miss ([`PrewarmReport::shape_plans`]).
 //! - Undeclared styles and fallback scripts still pay on their first frame;
 //!   the engine counts the scans of undeclared styles and warns once.
 //!
@@ -31,9 +34,14 @@ use crate::style::{FontStyle, FontWeight, TextShaping, TextStyle};
 /// keeps, first in, first out (`cosmic-text-0.19.0/src/shape.rs:84`).
 pub const SHAPE_PLAN_CACHE_LIMIT: usize = 6;
 
-/// The text prewarm shapes per declared style to build its shape plan:
-/// Latin, with figures and the price punctuation.
+/// The text prewarm shapes per declared style to build its shape plans:
+/// a Latin word, and a word of figures and the price punctuation.
 pub(crate) const PREWARM_SAMPLE: &str = "Ag 0123456789.,%";
+
+/// The shape plans [`PREWARM_SAMPLE`] builds per face and shaping: one for
+/// the Latin word, one for the word with no script of its own (harfrust
+/// keys it `UNKNOWN`, `harfrust-0.5.2/src/hb/buffer.rs`).
+const PLANS_PER_FACE: usize = 2;
 
 /// A font style an app declares at start-up: the fields that pick a face
 /// and a shape plan.
@@ -153,24 +161,35 @@ impl PrewarmReport {
         self.styles.iter().map(|style| style.plan).sum()
     }
 
-    /// The distinct (face, shaping) pairs that need a shape plan (basic
-    /// shaping uses none). Past [`SHAPE_PLAN_CACHE_LIMIT`], the earliest
-    /// pairs' plans are gone again before the first frame.
+    /// The shape plans these styles keep in cosmic-text's plan cache: two
+    /// per distinct face and shaping, among the styles shaped with plans
+    /// (basic shaping uses none). cosmic-text shapes word by word and keys
+    /// a plan by face, script and features, not weight
+    /// (`cosmic-text-0.19.0/src/shape.rs`). A word of letters is Latin; a
+    /// word of only figures and punctuation (`187.42`, `+1.3%`) has no
+    /// script and takes a second plan. Weights of one face share its plans
+    /// unless the face's feature variations change with weight, so for a
+    /// variable face this is a floor. Past [`SHAPE_PLAN_CACHE_LIMIT`], the
+    /// earliest plans are gone again before the first frame.
+    ///
+    /// The cache is private to cosmic-text, so no test sees a plan being
+    /// built: that a declared style builds none inside a frame rests on
+    /// reading cosmic-text's source, not on a test.
     #[must_use]
-    pub fn plan_pairs(&self) -> usize {
-        let mut pairs: Vec<(FaceKey, bool)> = self
+    pub fn shape_plans(&self) -> usize {
+        let mut faces: Vec<(fontdb::ID, bool)> = self
             .styles
             .iter()
             .filter(|style| style.spec.shaping != TextShaping::Basic)
             .filter_map(|style| {
                 style
                     .face
-                    .map(|face| (face, style.spec.shaping == TextShaping::Numeric))
+                    .map(|face| (face.id, style.spec.shaping == TextShaping::Numeric))
             })
             .collect();
-        pairs.sort_unstable();
-        pairs.dedup();
-        pairs.len()
+        faces.sort_unstable();
+        faces.dedup();
+        faces.len() * PLANS_PER_FACE
     }
 }
 
@@ -180,7 +199,9 @@ impl TextEngine {
     /// one clock read. A declared style's first shape in a frame then pays
     /// none of them. Prewarming a style again costs only its sample shape.
     /// Warns once when `specs` need more shape plans than cosmic-text keeps
-    /// ([`SHAPE_PLAN_CACHE_LIMIT`]).
+    /// ([`PrewarmReport::shape_plans`]). The declaration is the caller's:
+    /// an empty `specs` warms nothing, so the host passes
+    /// [`FontSpec::DEFAULT_DECLARATION`] when the app declares nothing.
     ///
     /// The contract the host's start-up follows: each window's UI thread
     /// calls this before its first frame and **before it marks itself as
@@ -188,7 +209,11 @@ impl TextEngine {
     /// scans paid here are then counted as worker scans
     /// ([`FontMatchScans`](crate::FontMatchScans)), so the UI-thread count
     /// (ADR-047 rule 5) holds only scans made inside frames: those of styles
-    /// no declaration named ([`Self::undeclared_scans`]).
+    /// no declaration named ([`Self::undeclared_scans`]). A prewarm on a
+    /// thread already marked, such as an engine rebuilt after
+    /// [`FontLibrary::load_font`](crate::FontLibrary::load_font) or a
+    /// window whose thread was marked first, counts its scans as UI-thread
+    /// scans.
     pub fn prewarm(&mut self, specs: &[FontSpec]) -> PrewarmReport {
         let mut report = PrewarmReport {
             styles: Vec::with_capacity(specs.len()),
@@ -221,10 +246,10 @@ impl TextEngine {
             });
         }
         self.mark_prewarmed();
-        let pairs = report.plan_pairs();
-        if pairs > SHAPE_PLAN_CACHE_LIMIT {
+        let plans = report.shape_plans();
+        if plans > SHAPE_PLAN_CACHE_LIMIT {
             tracing::warn!(
-                pairs,
+                plans,
                 limit = SHAPE_PLAN_CACHE_LIMIT,
                 "declared styles need more shape plans than cosmic-text keeps; the earliest \
                  are rebuilt on their first frame"
@@ -363,7 +388,12 @@ mod tests {
         let name = &library.db.face(tuffy.id).expect("a face").post_script_name;
         assert!(name.contains("Tuffy"), "the default family: {name}");
         assert_eq!(report.styles[1].face.map(|face| face.weight.0), Some(700));
-        assert_eq!(report.plan_pairs(), 3, "basic shaping needs no plan");
+        assert_eq!(
+            report.shape_plans(),
+            4,
+            "Tuffy's two weights share two plans, Plex italic takes two, basic \
+             shaping none"
+        );
         // Again: every cold part is paid.
         let again = engine.prewarm(&declared());
         for style in &again.styles {
@@ -383,8 +413,63 @@ mod tests {
         );
     }
 
+    /// The host's case: the default declaration against the curated host
+    /// fonts, where the default family may be missing and resolve through
+    /// the fallback list (to a variable `.SF NS` on the owner's Mac).
+    /// Labels at other sizes and scales then scan nothing and resolve no
+    /// new face.
+    #[cfg(target_os = "macos")]
     #[test]
-    fn plan_pairs_count_past_the_plan_cache() {
+    fn the_default_declaration_covers_labels_in_host_fonts() {
+        let library = FontLibrary::builder().build();
+        assert_eq!(
+            library.build_info().system_fonts,
+            crate::SystemFonts::Curated
+        );
+        let mut engine = TextEngine::new(&library);
+        let report = engine.prewarm(&FontSpec::DEFAULT_DECLARATION);
+        assert!(
+            report
+                .styles
+                .iter()
+                .all(|style| style.scanned && style.face.is_some()),
+            "{report:?}"
+        );
+        let faces = engine.raster_fonts();
+        let _ui = FramePath::Ui.enter();
+        let before = FontMatchScans::this_thread();
+        let shapes = engine.counters().shape_invocations;
+        for style in [TextStyle::default(), TextStyle::default().bold()] {
+            for size in [11.0, 13.0, 17.0, 24.0] {
+                for (scale, width) in [(1.0, None), (2.0, Some(90.0))] {
+                    let _ = engine.shape_style(
+                        "AAPL 187.42 +1.3%",
+                        &style.font_size(size),
+                        width,
+                        scale,
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            engine.counters().shape_invocations - shapes,
+            16,
+            "every label shaped"
+        );
+        assert_eq!(
+            FontMatchScans::this_thread().since(before),
+            FontMatchScans::ZERO,
+            "no scan inside the frame"
+        );
+        assert!(
+            engine.raster_fonts().same_snapshot(&faces),
+            "no face resolved inside the frame"
+        );
+        assert_eq!(engine.undeclared_scans(), 0);
+    }
+
+    #[test]
+    fn shape_plans_count_faces_not_weights() {
         let library = library();
         let mut engine = TextEngine::new(&library);
         let weights = [
@@ -401,21 +486,42 @@ mod tests {
             .map(|weight| FontSpec::new(None, *weight))
             .collect();
         let report = engine.prewarm(&specs);
-        assert_eq!(report.plan_pairs(), SHAPE_PLAN_CACHE_LIMIT + 1);
-        let numeric: Vec<_> = specs
-            .iter()
-            .map(|spec| FontSpec {
-                shaping: TextShaping::Numeric,
-                ..*spec
-            })
-            .chain(specs.iter().copied())
-            .collect();
-        assert_eq!(
-            engine.prewarm(&numeric).plan_pairs(),
-            14,
-            "each variant is a plan"
+        assert!(
+            report
+                .styles
+                .iter()
+                .all(|style| style.face.map(|face| face.id)
+                    == report.styles[0].face.map(|face| face.id)),
+            "one Tuffy face at seven weights"
         );
+        assert_eq!(report.shape_plans(), 2, "letters and figures, every weight");
+
+        // Three faces, each with advanced and numeric shaping: 12 plans,
+        // past what cosmic-text keeps.
+        let plex = Some(FontFamily::intern("IBM Plex Sans"));
+        let three: Vec<_> = [
+            FontSpec::new(None, FontWeight::Normal),
+            FontSpec::new(plex, FontWeight::Normal),
+            FontSpec {
+                style: FontStyle::Italic,
+                ..FontSpec::new(plex, FontWeight::Normal)
+            },
+        ]
+        .into_iter()
+        .flat_map(|spec| {
+            [
+                spec,
+                FontSpec {
+                    shaping: TextShaping::Numeric,
+                    ..spec
+                },
+            ]
+        })
+        .collect();
+        let report = engine.prewarm(&three);
+        assert_eq!(report.shape_plans(), 12);
+        assert!(report.shape_plans() > SHAPE_PLAN_CACHE_LIMIT);
         let shapes = engine.counters().shape_invocations;
-        assert_eq!(shapes, 21, "one sample shape per declared style");
+        assert_eq!(shapes, 13, "one sample shape per declared style");
     }
 }

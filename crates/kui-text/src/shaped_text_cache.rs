@@ -119,10 +119,11 @@ impl WidthKey {
 /// passes the word through as the hash.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextKey {
-    /// The content's hash, then every field below but `width`, hashed when
-    /// the key was made. It stands in for the content's hash in equality:
-    /// with the other fields equal, it is a one-to-one function of that
-    /// hash on a 64-bit target (each FxHasher step adds a word and
+    /// The content's hash, then every field below but `width` packed into
+    /// four words, hashed when the key was made. It stands in for the
+    /// content's hash in equality: with the other fields equal, it is a
+    /// one-to-one function of that hash on a 64-bit target (the content's
+    /// hash is the first word, each FxHasher step adds a word and
     /// multiplies by an odd constant, and its finish rotates), so two keys
     /// are equal exactly when their content hashes and fields are.
     base_hash: u64,
@@ -192,6 +193,21 @@ struct ShapeAttrsKey {
     overflow: u8,
 }
 
+impl ShapeAttrsKey {
+    /// The fields packed into three words, no two fields sharing a bit:
+    /// three hasher steps where one per field took eight.
+    fn words(self) -> [u64; 3] {
+        [
+            u64::from(self.family) | (u64::from(self.letter_spacing_bits) << 32),
+            u64::from(self.line_height_bits) | (u64::from(self.max_lines) << 32),
+            u64::from(self.weight)
+                | (u64::from(self.italic) << 16)
+                | (u64::from(self.shaping) << 24)
+                | (u64::from(self.overflow) << 32),
+        ]
+    }
+}
+
 impl TextKey {
     /// The key for `content` in `style` at `max_width`, in logical pixels.
     #[must_use]
@@ -242,7 +258,11 @@ impl TextKey {
             overflow: overflow as u8,
         };
         let mut base_hasher = FxHasher::default();
-        (content_hash, content_len, font_size_bits, shape).hash(&mut base_hasher);
+        base_hasher.write_u64(content_hash);
+        base_hasher.write_u64(u64::from(content_len) | (u64::from(font_size_bits) << 32));
+        for word in shape.words() {
+            base_hasher.write_u64(word);
+        }
         Self {
             base_hash: base_hasher.finish(),
             content_len,

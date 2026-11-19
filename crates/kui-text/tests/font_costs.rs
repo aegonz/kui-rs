@@ -1,4 +1,4 @@
-//! The cold font costs TL3 moves out of frames, timed: the library build
+//! The cold font costs that start-up pays so frames do not, timed: the library build
 //! with every host face and with the curated set, and per window the engine
 //! build, the prewarm of the default declaration by part (scan, face
 //! build, plan), and the first in-frame shape of a declared and of an
@@ -12,7 +12,8 @@
 //! It loads the host's fonts, so it reads this machine's library. The
 //! builds alternate between the two kinds, so neither is the only one to
 //! find the font files outside the page cache; the windows use each kind's
-//! last build.
+//! last build. Even the first build of a run may find the files in the page
+//! cache, so a build after boot is not measured here.
 
 use std::time::{Duration, Instant};
 
@@ -27,7 +28,7 @@ const WINDOWS: usize = 7;
 const BUILDS: usize = 5;
 
 /// One refresh at 120 Hz: the budget a window's prewarm of the default
-/// declaration is read against (TL3's stop rule).
+/// declaration is read against: over it, the library's default is wrong.
 const REFRESH: Duration = Duration::from_micros(8_333);
 
 fn ms(duration: Duration) -> f64 {
@@ -140,7 +141,7 @@ fn library_build_and_prewarm_by_part() {
             ms(median(undeclared)),
         );
     }
-    // The comparison the owner's choice (open point 4) rests on, against
+    // The comparison the default `SystemFonts::Curated` rests on, against
     // one 120 Hz refresh per window.
     for (system, build, prewarm, first, undeclared) in summaries {
         println!(
