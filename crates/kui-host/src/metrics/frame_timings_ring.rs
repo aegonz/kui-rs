@@ -19,6 +19,7 @@
 //! [`read_since`](FrameTimingsRing::read_since) batch by `frame_id`, or
 //! filters it by outcome.
 
+use kui_frame::JOIN_PENDING;
 use kui_frame::timings::{DrawableReading, FrameTimings, GpuFrameTiming, LatchCarry};
 use parking_lot::Mutex;
 
@@ -41,16 +42,61 @@ pub struct RingRead {
     pub dropped: u64,
 }
 
+/// Latch u values whose frame's record was not committed yet, held for
+/// that commit.
+///
+/// A frame's u travels with the next published frame. When that frame is
+/// displaced while the frame before it is still presenting, its record is
+/// committed first, on the UI thread, and the u it carries finds no record.
+/// The frame still presenting is then the only one the drawing thread has
+/// in flight, so a few entries are enough; the oldest is overwritten when
+/// all are taken.
+#[derive(Clone, Copy, Debug, Default)]
+struct PendingUi {
+    entries: [Option<(u64, u64)>; JOIN_PENDING],
+    next: usize,
+    held: usize,
+}
+
+impl PendingUi {
+    /// Hold `(frame id, u in ns)` for that frame's commit.
+    fn hold(&mut self, entry: (u64, u64)) {
+        let slot = &mut self.entries[self.next];
+        if slot.is_none() {
+            self.held += 1;
+        }
+        *slot = Some(entry);
+        self.next = (self.next + 1) % JOIN_PENDING;
+    }
+
+    /// The held u of `frame_id`, removed.
+    fn take(&mut self, frame_id: u64) -> Option<u64> {
+        if self.held == 0 {
+            return None;
+        }
+        let slot = self
+            .entries
+            .iter_mut()
+            .find(|slot| slot.is_some_and(|(id, _)| id == frame_id))?;
+        self.held -= 1;
+        slot.take().map(|(_, ui_ns)| ui_ns)
+    }
+}
+
 struct RingState {
     records: Box<[FrameTimings]>,
     committed: u64,
+    pending_ui: PendingUi,
 }
 
 impl RingState {
-    /// Append `record`.
+    /// Append `record`, with the latch u held for it, if any.
     fn append(&mut self, capacity: u64, record: &FrameTimings) {
         let index = (self.committed % capacity) as usize;
         self.records[index] = *record;
+        if let Some(ui_ns) = self.pending_ui.take(record.frame_id) {
+            self.records[index].latch_ui_ns = Some(ui_ns);
+        }
         self.committed += 1;
     }
 
@@ -107,6 +153,7 @@ impl FrameTimingsRing {
             state: Mutex::new(RingState {
                 records: vec![FrameTimings::default(); capacity].into_boxed_slice(),
                 committed: 0,
+                pending_ui: PendingUi::default(),
             }),
             #[cfg(any(test, feature = "testing"))]
             locks: std::sync::atomic::AtomicU64::new(0),
@@ -167,6 +214,10 @@ impl FrameTimingsRing {
     /// `latch_ui_ns`, and each joined frame's GPU term as its
     /// `latch_gpu_ns`. Returns how many GPU costs found no record.
     ///
+    /// A u whose record is not committed yet is held, in a fixed set of
+    /// [`JOIN_PENDING`] entries, and set when that record is: the record of
+    /// a frame still presenting when the next frame was displaced.
+    ///
     /// The window task measures a frame's latch u once its publish has
     /// returned, and joins a frame's costs one to four frames after its
     /// present, so a later frame carries them here, where the drawing
@@ -181,10 +232,11 @@ impl FrameTimingsRing {
         let capacity = self.capacity as u64;
         let mut state = self.lock();
         state.append(capacity, &record);
-        if let Some((frame_id, ui_ns)) = latch.ui()
-            && let Some(earlier) = state.newest_with(capacity, frame_id)
-        {
-            earlier.latch_ui_ns = Some(ui_ns);
+        if let Some((frame_id, ui_ns)) = latch.ui() {
+            match state.newest_with(capacity, frame_id) {
+                Some(earlier) => earlier.latch_ui_ns = Some(ui_ns),
+                None => state.pending_ui.hold((frame_id, ui_ns)),
+            }
         }
         for &(frame_id, gpu_ns) in latch.gpu() {
             if let Some(earlier) = state.newest_with(capacity, frame_id) {
@@ -669,6 +721,50 @@ mod tests {
             .map(|record| (record.frame_id, record.latch_ui_ns))
             .collect();
         assert_eq!(costs, [(1, Some(700_000)), (2, None), (3, None)]);
+    }
+
+    /// F-76: a u whose frame's record comes later is set when it does, and
+    /// only on that frame's record.
+    #[test]
+    fn a_latch_u_ahead_of_its_record_is_set_when_the_record_is_committed() {
+        let ring = FrameTimingsRing::new(64);
+        // Frame 2 is displaced while frame 1 presents: its record carries
+        // frame 1's u before frame 1's record exists.
+        ring.commit_amending(record(2), &[], &carry(Some((1, 700_000)), &[]));
+        ring.commit(record(1));
+        ring.commit_amending(record(3), &[], &carry(Some((2, 800_000)), &[]));
+        ring.commit(record(4));
+        let mut records = Vec::new();
+        ring.latest(4, &mut records);
+        let costs: Vec<(u64, Option<u64>)> = records
+            .iter()
+            .map(|record| (record.frame_id, record.latch_ui_ns))
+            .collect();
+        assert_eq!(
+            costs,
+            [(2, Some(800_000)), (1, Some(700_000)), (3, None), (4, None)]
+        );
+    }
+
+    /// The held u values are a fixed set: when all are taken the oldest is
+    /// given up, and the rest still reach their records.
+    #[test]
+    fn held_latch_u_values_keep_the_newest_when_all_are_taken() {
+        let ring = FrameTimingsRing::new(64);
+        let first = 100;
+        let held = JOIN_PENDING as u64 + 1;
+        for frame_id in first..first + held {
+            ring.commit_amending(record(999), &[], &carry(Some((frame_id, frame_id)), &[]));
+        }
+        for frame_id in first..first + held {
+            ring.commit(record(frame_id));
+        }
+        let mut records = Vec::new();
+        ring.latest(held as usize, &mut records);
+        let costs: Vec<Option<u64>> = records.iter().map(|record| record.latch_ui_ns).collect();
+        let mut expected = vec![None];
+        expected.extend((first + 1..first + held).map(Some));
+        assert_eq!(costs, expected);
     }
 
     /// A published frame carries the latch's GPU term of every frame
