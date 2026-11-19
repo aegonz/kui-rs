@@ -585,10 +585,11 @@ fn idle(window: &mut WindowRenderer) {
 }
 
 /// A staged frame that outgrows its staging: a 257th texture copy sends
-/// the full copy list on its own, and a second apply whose writes do not
-/// fit what a large texture left of the region sends the region's copies
-/// and takes the next one. Neither waits for the running frame, which
-/// still draws what it had; nothing is refused.
+/// the full copy list on its own, and a second apply whose stale rewrite
+/// opens a staged batch that does not fit what a large texture left of
+/// the region sends the region's copies and takes the next one. Neither
+/// waits for the running frame, which still draws what it had; nothing is
+/// refused.
 #[test]
 fn a_staged_frame_flushes_rather_than_waits() {
     let shared = common::shared();
@@ -654,16 +655,27 @@ fn a_staged_frame_flushes_rather_than_waits() {
         size,
         data: &large_data,
     }));
+    // Segments 1 and 2 take fresh blocks; segment 0's rewrite keeps its
+    // block, so it is staged and takes the room.
+    scene.segments[0] = vec![whole(Color::rgb(3, 2, 250))];
     scene.segments[1] = random_quads(&mut rng, 2_600);
     scene.segments[2] = vec![quad([10.0, 10.0, 60.0, 60.0], Color::rgb(0, 255, 0))];
     delta.reset();
-    scene.write_segment(&mut delta, 1);
-    scene.write_segment(&mut delta, 2);
+    for index in 0..3 {
+        scene.write_segment(&mut delta, index);
+    }
+    let copies = window.counters().upload.staged_copies;
     assert!(!window.apply(&delta).in_place, "still staged: no wait");
+    let flushed = window.counters().upload.staged_copies;
     window.render_full(&target);
 
     let upload = window.counters().upload;
-    assert_eq!(upload.upload_waits, before.upload_waits, "{upload:?}");
+    assert!(flushed > copies, "the apply sent the region's copies");
+    assert_eq!(
+        (upload.ring_waits, upload.upload_waits),
+        (before.ring_waits, before.upload_waits),
+        "{upload:?}"
+    );
     assert_eq!(upload.writes_refused, before.writes_refused, "{upload:?}");
     assert_eq!(
         differing(&frame_n.read(&shared), &picture),
@@ -682,11 +694,57 @@ fn a_staged_frame_flushes_rather_than_waits() {
     assert_eq!(read_texture(&shared, &large), large_data);
 }
 
-/// Ruling 9 restated (F-97): a staged frame whose writes all land in fresh
-/// blocks takes no staging-ring region, so it never waits, even with the
-/// GPU three frames behind. A stale rewrite in the same state still waits
-/// for its region: back-pressure, counted as a ring wait, apart from the
-/// upload waits.
+/// A staged write that outgrows every region of the ring waits for the GPU
+/// once, counted as an upload wait (not a ring wait), and goes in place
+/// after it: the running frame keeps its picture, nothing is refused, and
+/// the next picture is right.
+#[test]
+fn a_staged_write_larger_than_a_region_waits_for_the_gpu() {
+    let shared = common::shared();
+    let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
+    let (mut window, target) = common::window(&shared, SIZE, SIZE);
+    let mut rng = Rng(11);
+    // 6,000 quads, 288 KB: more than a 256 KB region.
+    let mut scene = mirror(vec![random_quads(&mut rng, 6_000)]);
+    window.apply(&scene.full());
+    window.render_full(&target);
+    let picture = target.read_pixels(&shared);
+    idle(&mut window);
+    let frame_n = busy_frame(&mut window, &target, &busy, &shared);
+    let before = window.counters().upload;
+    // The same count, new quads: a stale rewrite of the whole block.
+    scene.segments[0] = random_quads(&mut rng, 6_000);
+    let mut delta = FrameDelta::new();
+    scene.write_segment(&mut delta, 0);
+    assert!(!window.apply(&delta).in_place, "frame n is running");
+    window.render_full(&target);
+    let upload = window.counters().upload;
+    assert_eq!(
+        (upload.ring_waits, upload.upload_waits),
+        (before.ring_waits, before.upload_waits + 1),
+        "{upload:?}"
+    );
+    assert_eq!(upload.writes_refused, before.writes_refused, "{upload:?}");
+    assert_eq!(upload.bytes_staged, before.bytes_staged, "{upload:?}");
+    assert_eq!(
+        differing(&frame_n.read(&shared), &picture),
+        0,
+        "frame n saw a later write"
+    );
+    let config = common::small_config();
+    assert_eq!(
+        differing(
+            &target.read_pixels(&shared),
+            &fresh_picture(&shared, &scene, config)
+        ),
+        0
+    );
+}
+
+/// A staged frame whose writes all land in fresh blocks takes no
+/// staging-ring region, so it never waits, even with the GPU three frames
+/// behind. A stale rewrite in the same state still waits for its region:
+/// back-pressure, counted as a ring wait, apart from the upload waits.
 #[test]
 fn a_fresh_only_frame_never_waits() {
     let shared = common::shared();
