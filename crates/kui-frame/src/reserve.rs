@@ -131,8 +131,10 @@ pub const RESERVE_FLOOR_GUARD: Duration = Duration::from_micros(250);
 /// 4.25 ms.
 pub const RESERVE_CEILING_CAP: Duration = Duration::from_micros(4_750);
 
-/// Frames a key reads (frames two or more late aside) over which it keeps
-/// the smallest present-call lead of its clean frames, the compositor-miss
+/// The lead window's length, in frames read.
+///
+/// Over these frames (frames two or more late aside) a key keeps the
+/// smallest present-call lead of its clean frames, the compositor-miss
 /// test's reference: a lead counts for the next 480 to 599 such frames.
 pub const LEAD_WINDOW_FRAMES: u32 = 600;
 
