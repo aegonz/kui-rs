@@ -22,19 +22,25 @@
 //   across the GPU's 2x2 quads.
 // - Hard: a snapped quad without radii. Its edges are whole pixels and
 //   the rasterizer's pixel-centre rule is its coverage; a border's inner
-//   edge is tested the same way.
-// - Shadow: Evan Wallace's rounded-box shadow, an erf across and four
+//   edge is tested the same way. A quad snaps only under a row of whole
+//   quarter turns; under any other it is soft.
+// - Shadow: Evan Wallace's rounded-box shadow, an erf across and six
 //   bands down: each band's exact Gaussian mass (erf at its edges) times
 //   the box's mass across at the band's middle row, with the radii of
 //   that row's half (top or bottom) and each side's own corner. A box
 //   without radii is exact, whatever its size against sigma; four point
 //   samples of the Gaussian were not, by about 1 % at the middle of a box
-//   under six sigma tall. Sigma under a quarter pixel draws the soft shape
-//   instead.
+//   under six sigma tall. Six bands, not four, hold a corner whose radius
+//   is many sigmas, where the reach across changes fastest within a band. The pixel's box filter joins the blur as a
+//   Gaussian of the same variance, which matters under a pixel of sigma.
+//   Sigma under a quarter pixel draws the soft shape instead, which is
+//   that box filter alone.
 
 const QUAD_SOFT: u32 = 0u;
 const QUAD_HARD: u32 = 1u;
 const QUAD_SHADOW: u32 = 2u;
+// How far off a device axis a frame's unit axis may be and still snap.
+const QUAD_AXIS_EPSILON: f32 = 1.0e-4;
 
 struct QuadOut {
     @builtin(position) position: vec4<f32>,
@@ -58,6 +64,14 @@ fn quad_nothing() -> QuadOut {
     var out: QuadOut;
     out.position = vec4(2.0, 2.0, 0.0, 1.0);
     return out;
+}
+
+// Whether a frame's x axis lies on a device axis: the row is a whole
+// number of quarter turns, the only rows a quad snaps under. Under any
+// other turn the device box is larger than the quad, and snapping it
+// would grow the quad.
+fn quad_on_axes(ux: vec2<f32>) -> bool {
+    return min(abs(ux.x), abs(ux.y)) <= QUAD_AXIS_EPSILON;
 }
 
 @vertex
@@ -97,7 +111,7 @@ fn vs_direct(
         width = abs(aux.x) * unit;
         mode = QUAD_SHADOW;
         reach = 3.0 * width + 1.0;
-    } else if (quad.flags & FLAG_SNAP) != 0u {
+    } else if (quad.flags & FLAG_SNAP) != 0u && quad_on_axes(ux) {
         // The device box's half extents (a quarter turn swaps the frame's
         // axes), snapped, and turned back into the frame's.
         let ext = vec2(
@@ -180,6 +194,15 @@ fn quad_erf(x: vec2<f32>) -> vec2<f32> {
     return s - s / (y * y);
 }
 
+// As `quad_erf`, four at once.
+fn quad_erf4(x: vec4<f32>) -> vec4<f32> {
+    let s = sign(x);
+    let a = abs(x);
+    var y = 1.0 + (0.278393 + (0.230389 + 0.078108 * (a * a)) * a) * a;
+    y = y * y;
+    return s - s / (y * y);
+}
+
 // How far the box reaches along x at the row `y` from the centre, on a
 // side whose corner has radius `corner`.
 fn quad_shadow_reach(y: f32, corner: f32, half: vec2<f32>) -> f32 {
@@ -196,23 +219,26 @@ fn quad_shadow_x(x: f32, y: f32, sigma: f32, left: f32, right: f32, half: vec2<f
     return integral.y - integral.x;
 }
 
-// The shadow's coverage at `q`: the box blurred by a Gaussian of `sigma`,
-// integrated down over four bands within three sigma of `q`. `radii` are
-// tl, tr, br, bl.
-fn quad_shadow(q: vec2<f32>, half: vec2<f32>, sigma: f32, radii: vec4<f32>) -> f32 {
+// The shadow's coverage at `q`: the box blurred by a Gaussian of `blur`
+// and by the pixel's own box filter, taken as a Gaussian of the box's
+// variance (1/12) so the two add; integrated down over six bands within
+// three sigma of `q`. `radii` are tl, tr, br, bl.
+fn quad_shadow(q: vec2<f32>, half: vec2<f32>, blur: f32, radii: vec4<f32>) -> f32 {
+    let sigma = sqrt(blur * blur + 1.0 / 12.0);
     let start = clamp(-3.0 * sigma, q.y - half.y, q.y + half.y);
     let end = clamp(3.0 * sigma, q.y - half.y, q.y + half.y);
-    let step = (end - start) * 0.25;
-    // The Gaussian's cumulative mass at the five band edges.
+    let step = (end - start) / 6.0;
+    // The Gaussian's cumulative mass at the seven band edges, and each
+    // band's share.
     let scale = sqrt(0.5) / sigma;
-    let first = quad_erf(vec2(start, start + step) * scale);
-    let second = quad_erf(vec2(start + 2.0 * step, start + 3.0 * step) * scale);
-    let last = quad_erf(vec2(end) * scale).x;
-    let edges = vec4(first, second);
-    let mass = 0.5 * (vec4(edges.yzw, last) - edges);
+    let lower = quad_erf4((vec4(start) + step * vec4(0.0, 1.0, 2.0, 3.0)) * scale);
+    let upper = quad_erf4(vec4(start + step * vec3(3.0, 4.0, 5.0), end) * scale);
+    let low = 0.5 * (lower.yzw - lower.xyz);
+    let high = 0.5 * (upper.yzw - upper.xyz);
+    let mass = array<f32, 6>(low.x, low.y, low.z, high.x, high.y, high.z);
     let most = vec2(min(half.x, half.y));
     var value = 0.0;
-    for (var i = 0; i < 4; i++) {
+    for (var i = 0; i < 6; i++) {
         // The band's middle row, and its half's left and right corners.
         let row = q.y - (start + step * (f32(i) + 0.5));
         let corners = clamp(select(radii.wz, radii.xy, row < 0.0), vec2(0.0), most);

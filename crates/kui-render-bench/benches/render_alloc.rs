@@ -136,13 +136,13 @@ fn render_alloc(c: &mut Criterion) {
             }
         }
     }
-    let r2a: [(&str, MakeGrid); 2] = [
+    let ticking: [(&str, MakeGrid); 2] = [
         ("rrect_dense", || {
             Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded))
         }),
         ("lines_grid", || Box::new(LineGrid::new())),
     ];
-    for (family, grid) in r2a {
+    for (family, grid) in ticking {
         for (region, name) in REGIONS {
             let id = format!("{family}/{BACKEND}/{name}");
             row(&mut group, &id, grid, Phase::Tick, region);

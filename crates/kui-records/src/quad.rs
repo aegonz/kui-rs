@@ -36,7 +36,8 @@ use crate::{f16, flags};
 /// - `SNAP` moves the rect's device edges to whole pixels (halves up) and
 ///   rounds the border width the same way, to at least 1 px; a snapped rect
 ///   without radii is drawn without anti-aliasing. A snapped rect narrower
-///   than half a pixel can draw nothing.
+///   than half a pixel can draw nothing. `SNAP` applies only under a row of
+///   whole quarter turns; under any other turn the rect draws unsnapped.
 /// - A shadow's spread grows the rect and its non-zero radii; its sigma and
 ///   spread scale as the border does.
 #[repr(C, align(16))]
