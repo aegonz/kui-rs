@@ -1,0 +1,109 @@
+//! The thin facade every wgpu call on the frame path goes through.
+//!
+//! Each function enters [`AllocRegion::Wgpu`] for exactly the length of its
+//! wgpu call, so wgpu's allocations are counted apart from the renderer's
+//! own by construction (`regions`), not by guessing which side made them.
+
+use std::ops::Range;
+use std::time::Duration;
+
+use crate::device::DeviceShared;
+use crate::regions::AllocRegion;
+
+/// `device.poll`, under the device's maintain lock.
+pub(crate) fn poll(
+    shared: &DeviceShared,
+    poll: wgpu::PollType,
+) -> Result<wgpu::PollStatus, wgpu::PollError> {
+    let _wgpu = AllocRegion::Wgpu.enter();
+    shared.poll(poll)
+}
+
+/// Block until `index` is done, at most `bound` (see [`DeviceShared::wait`]).
+pub(crate) fn wait(
+    shared: &DeviceShared,
+    index: &wgpu::SubmissionIndex,
+    bound: Duration,
+) -> Result<(), wgpu::PollError> {
+    let _wgpu = AllocRegion::Wgpu.enter();
+    shared.wait(index, bound)
+}
+
+/// A new command encoder.
+pub(crate) fn encoder(device: &wgpu::Device) -> wgpu::CommandEncoder {
+    let _wgpu = AllocRegion::Wgpu.enter();
+    device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("kui frame"),
+    })
+}
+
+/// One buffer-to-buffer copy.
+pub(crate) fn copy_buffer(
+    encoder: &mut wgpu::CommandEncoder,
+    source: &wgpu::Buffer,
+    source_offset: u64,
+    destination: &wgpu::Buffer,
+    destination_offset: u64,
+    size: u64,
+) {
+    let _wgpu = AllocRegion::Wgpu.enter();
+    encoder.copy_buffer_to_buffer(source, source_offset, destination, destination_offset, size);
+}
+
+/// `queue.write_buffer`: the degraded route's write.
+pub(crate) fn write_buffer(queue: &wgpu::Queue, buffer: &wgpu::Buffer, offset: u64, data: &[u8]) {
+    let _wgpu = AllocRegion::Wgpu.enter();
+    queue.write_buffer(buffer, offset, data);
+}
+
+/// Finish `encoder` and submit it, under the device's maintain lock.
+pub(crate) fn submit(
+    shared: &DeviceShared,
+    encoder: wgpu::CommandEncoder,
+) -> wgpu::SubmissionIndex {
+    let _wgpu = AllocRegion::Wgpu.enter();
+    shared.submit(encoder.finish())
+}
+
+/// A render pass whose every call, its end included, is counted as wgpu's.
+pub(crate) struct Pass<'e> {
+    pass: Option<wgpu::RenderPass<'e>>,
+}
+
+impl<'e> Pass<'e> {
+    /// Begin a pass on `encoder`.
+    pub(crate) fn begin(
+        encoder: &'e mut wgpu::CommandEncoder,
+        descriptor: &wgpu::RenderPassDescriptor<'_>,
+    ) -> Self {
+        let _wgpu = AllocRegion::Wgpu.enter();
+        Self {
+            pass: Some(encoder.begin_render_pass(descriptor)),
+        }
+    }
+
+    fn pass(&mut self) -> &mut wgpu::RenderPass<'e> {
+        self.pass.as_mut().expect("a pass is live until dropped")
+    }
+
+    /// Bind `pipeline` and the window's one bind group.
+    pub(crate) fn bind(&mut self, pipeline: &wgpu::RenderPipeline, group: &wgpu::BindGroup) {
+        let _wgpu = AllocRegion::Wgpu.enter();
+        let pass = self.pass();
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(kui_records::bindings::GROUP, group, &[]);
+    }
+
+    /// Draw `instances` of a 4-vertex strip.
+    pub(crate) fn draw_strips(&mut self, instances: Range<u32>) {
+        let _wgpu = AllocRegion::Wgpu.enter();
+        self.pass().draw(0..4, instances);
+    }
+}
+
+impl Drop for Pass<'_> {
+    fn drop(&mut self) {
+        let _wgpu = AllocRegion::Wgpu.enter();
+        drop(self.pass.take());
+    }
+}

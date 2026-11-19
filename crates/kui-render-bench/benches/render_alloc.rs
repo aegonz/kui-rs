@@ -1,0 +1,123 @@
+//! The renderer's allocation rows for `cargo perfcheck`:
+//! `render/quads_{static,tick}/{1k,145k}/<backend>/{own,wgpu}`.
+//!
+//! Each row draws fenced frames (each after the last has completed, so
+//! every write is in place and the counts repeat exactly), prints one
+//! `[alloc-totals]` record for its region over a fixed sample, then lets
+//! Criterion time the frame's CPU work: the completion check, apply, encode
+//! and submit, with the fence wait untimed. Wall time is advisory
+//! (ADR-001); GPU time is the acceptance run's.
+//!
+//! The backend is in the name so rows never compare across backends. A run
+//! on another route (`KUI_RENDER_UPLOAD=queue`) or without an adapter
+//! panics rather than write rows under the wrong name.
+
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use criterion::{Criterion, criterion_group, criterion_main};
+use kui_perf_schema::AllocTotals;
+use kui_render::regions::AllocRegion;
+use kui_render::{DeviceOptions, DeviceShared, UploadRoute};
+use kui_render_bench::acceptance::SceneRun;
+use kui_render_bench::alloc::{AllocSnapshot, CountingAlloc};
+use kui_render_bench::scenes::quads::{GridSize, Phase};
+
+#[global_allocator]
+static ALLOC: CountingAlloc = CountingAlloc;
+
+/// The backend the rows are named for.
+const BACKEND: &str = if cfg!(target_os = "macos") {
+    "metal"
+} else {
+    "primary"
+};
+/// Fenced frames before the sample.
+const WARMUP_FRAMES: u32 = 8;
+/// Fenced frames in the allocation sample.
+const SAMPLE_FRAMES: u64 = 64;
+
+fn shared() -> &'static Arc<DeviceShared> {
+    static SHARED: OnceLock<Arc<DeviceShared>> = OnceLock::new();
+    SHARED.get_or_init(|| {
+        let shared = DeviceShared::new(&DeviceOptions::from_env()).unwrap_or_else(|error| {
+            panic!("{error}: render_alloc writes no rows without an adapter")
+        });
+        let backend = format!("{:?}", shared.adapter_info().backend).to_lowercase();
+        assert!(
+            backend == BACKEND && shared.route() == UploadRoute::Mapped,
+            "render_alloc rows are named for {BACKEND} on the mapped route; this device is \
+             {backend} on {}",
+            shared.route().name()
+        );
+        shared
+    })
+}
+
+/// The region's counts over [`SAMPLE_FRAMES`] fenced frames of `phase`.
+fn sample(run: &mut SceneRun, phase: Phase, region: AllocRegion) -> AllocTotals {
+    for _ in 0..WARMUP_FRAMES {
+        run.wait();
+        run.frame(phase);
+    }
+    let mut total = AllocSnapshot::default();
+    for _ in 0..SAMPLE_FRAMES {
+        run.wait();
+        total.add(run.frame(phase).allocs);
+    }
+    let counts = total.region(region);
+    AllocTotals {
+        iters: SAMPLE_FRAMES,
+        allocs: counts.allocs,
+        deallocs: counts.deallocs,
+        alloc_bytes: counts.alloc_bytes,
+        dealloc_bytes: counts.dealloc_bytes,
+    }
+}
+
+fn render_alloc(c: &mut Criterion) {
+    let mut group = c.benchmark_group("render");
+    for size in [GridSize::K1, GridSize::K145] {
+        for phase in [Phase::Static, Phase::Tick] {
+            for (region, name) in [(AllocRegion::Own, "own"), (AllocRegion::Wgpu, "wgpu")] {
+                let id = format!("quads_{}/{}/{BACKEND}/{name}", phase.name(), size.name());
+                let full_id = format!("render/{id}");
+                // Made on the first call: listing the rows builds nothing.
+                let mut run: Option<SceneRun> = None;
+                group.bench_function(&id, move |b| {
+                    let run = match &mut run {
+                        Some(run) => run,
+                        empty => {
+                            let mut run = SceneRun::new(shared(), size, 0);
+                            let totals = sample(&mut run, phase, region);
+                            eprintln!(
+                                "{}",
+                                kui_perf_schema::format_alloc_totals_line(&full_id, &totals)
+                            );
+                            empty.insert(run)
+                        }
+                    };
+                    b.iter_custom(|iters| {
+                        let mut elapsed = Duration::ZERO;
+                        for _ in 0..iters {
+                            run.wait();
+                            elapsed += run.frame(phase).cpu;
+                        }
+                        elapsed
+                    });
+                });
+            }
+        }
+    }
+    group.finish();
+}
+
+criterion_group!(
+    name = benches;
+    config = Criterion::default()
+        .warm_up_time(Duration::from_secs(1))
+        .measurement_time(Duration::from_secs(3))
+        .sample_size(20);
+    targets = render_alloc
+);
+criterion_main!(benches);

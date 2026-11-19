@@ -1,0 +1,77 @@
+//! Record kinds: the window's one bind group layout and each kind's
+//! pipeline. Every kind reads its records by vertex pulling from its
+//! storage slab: no vertex buffers, no per-draw uniforms, no dynamic
+//! offsets.
+
+pub(crate) mod quad_flat;
+
+use std::num::NonZeroU64;
+
+use kui_records::{FrameGlobals, PaletteEntry, QuadRec, RowResolved, bindings, wgsl};
+
+/// The format of the retained target: sRGB storage, linear blending.
+pub(crate) const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+/// The shared shader source.
+const COMMON_WGSL: &str = include_str!("../shaders/common.wgsl");
+
+/// A kind's shader: the records' prelude, the shared functions, the kind.
+pub(crate) fn shader_source(kind: &str) -> String {
+    let mut source =
+        String::with_capacity(wgsl::PRELUDE_WGSL.len() + COMMON_WGSL.len() + kind.len());
+    source.push_str(wgsl::PRELUDE_WGSL);
+    source.push_str(COMMON_WGSL);
+    source.push_str(kind);
+    source
+}
+
+fn sized(size: usize) -> Option<NonZeroU64> {
+    NonZeroU64::new(size as u64)
+}
+
+fn entry(binding: u32, ty: wgpu::BufferBindingType, min: usize) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+        ty: wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset: false,
+            // Sized bindings spare wgpu-core its per-draw late-size check.
+            min_binding_size: sized(min),
+        },
+        count: None,
+    }
+}
+
+/// The window's bind group layout: globals, rows, palette, quads. Later
+/// kinds add their bindings at the numbers `kui_records::bindings` fixes.
+pub(crate) fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    let storage = wgpu::BufferBindingType::Storage { read_only: true };
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("kui window"),
+        entries: &[
+            entry(
+                bindings::GLOBALS,
+                wgpu::BufferBindingType::Uniform,
+                size_of::<FrameGlobals>(),
+            ),
+            entry(bindings::ROWS, storage, size_of::<RowResolved>()),
+            entry(bindings::PALETTE, storage, size_of::<PaletteEntry>()),
+            entry(bindings::QUADS, storage, size_of::<QuadRec>()),
+        ],
+    })
+}
+
+/// The pipelines every window draws with, built once per device.
+pub(crate) struct Kinds {
+    pub(crate) layout: wgpu::BindGroupLayout,
+    pub(crate) quad_flat: wgpu::RenderPipeline,
+}
+
+impl Kinds {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
+        let layout = layout(device);
+        let quad_flat = quad_flat::pipeline(device, &layout);
+        Self { layout, quad_flat }
+    }
+}

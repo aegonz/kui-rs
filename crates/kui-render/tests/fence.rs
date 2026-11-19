@@ -1,0 +1,160 @@
+//! The completion check: a write never lands in a frame the GPU is still
+//! running, polling never loses the device, and a lost device stops writes.
+//! Needs the Metal adapter; never skipped.
+
+mod common;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use common::{Mirror, busy_pass, root_row};
+use kui_records::{FrameDelta, Paint, QuadRec, RowIndex};
+use kui_render::DeviceOptions;
+use kui_types::Color;
+
+const SIZE: u32 = 1024;
+/// Enough spinning that frame n is still running when frame n+1 starts.
+const BUSY_ITERATIONS: u32 = 20_000;
+
+/// One segment holding one quad over the whole target.
+fn one_quad(color: Color) -> Mirror {
+    Mirror {
+        segments: vec![vec![QuadRec::new(
+            [0.0, 0.0, SIZE as f32, SIZE as f32],
+            Paint::Literal(color),
+            RowIndex::ZERO,
+        )]],
+        keys: vec![0],
+        palette: Vec::new(),
+        root: root_row(1.0, 0.0, 0.0),
+    }
+}
+
+fn all_pixels(pixels: &[u8], color: Color) -> bool {
+    pixels
+        .chunks(4)
+        .all(|p| p == [color.r, color.g, color.b, color.a])
+}
+
+#[test]
+fn fence_blocks_in_place_write_when_gpu_busy() {
+    let shared = common::shared();
+    let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
+    let (mut window, target) = common::window(&shared, SIZE, SIZE);
+    let old = Color::rgb(220, 20, 60);
+    let new = Color::rgb(10, 200, 120);
+    window.apply(&one_quad(old).full());
+    window.render_full(&target);
+    assert!(
+        all_pixels(&target.read_pixels(&shared), old),
+        "the first frame draws"
+    );
+
+    // Frame n: the busy pass, then the quad, in one command buffer; a copy
+    // of what frame n drew is queued right behind it.
+    assert!(
+        window.begin_frame(),
+        "the GPU is idle: frame n writes in place"
+    );
+    window.render_full_after(&target, |encoder| busy_pass(encoder, &busy, &target));
+    let frame_n = target.copy_out(&shared);
+
+    // Frame n+1 rewrites the quad while frame n is still on the GPU.
+    let mut delta = FrameDelta::new();
+    one_quad(new).write_segment(&mut delta, 0);
+    let report = window.apply(&delta);
+    window.render_full(&target);
+
+    assert!(
+        all_pixels(&frame_n.read(&shared), old),
+        "frame n drew the new bytes: a write landed in a running frame"
+    );
+    assert!(
+        !report.in_place,
+        "frame n was still running, so the rewrite was staged"
+    );
+    assert_eq!(window.counters().upload.frames_staged, 1);
+    assert!(
+        all_pixels(&target.read_pixels(&shared), new),
+        "the staged copy landed"
+    );
+
+    // Once the GPU is idle the next rewrite is in place again.
+    let mut delta = FrameDelta::new();
+    one_quad(old).write_segment(&mut delta, 0);
+    assert!(window.apply(&delta).in_place);
+    window.render_full(&target);
+    assert!(all_pixels(&target.read_pixels(&shared), old));
+    assert_eq!(window.counters().upload.frames_staged, 1);
+}
+
+#[test]
+fn poll_zero_never_loses_device() {
+    let shared = common::shared();
+    let (mut window, target) = common::window(&shared, 64, 64);
+    window.apply(&one_quad(Color::rgb(1, 2, 3)).full());
+    let stop = Arc::new(AtomicBool::new(false));
+    // A second window on its own thread, submitting back to back and
+    // waiting for its own frame now and then, so the queue drains often.
+    let second = {
+        let shared = Arc::clone(&shared);
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let (mut window, target) = common::window(&shared, 64, 64);
+            window.apply(&one_quad(Color::rgb(4, 5, 6)).full());
+            let mut frames = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                window.render_full(&target);
+                frames += 1;
+                if frames.is_multiple_of(4) {
+                    drop(target.read_pixels(&shared));
+                }
+            }
+            (frames, window.counters().upload.poll_errors)
+        })
+    };
+    let mut done = 0u64;
+    for poll in 0..100_000u32 {
+        if poll.is_multiple_of(100) {
+            window.render_full(&target);
+        }
+        done += u64::from(window.poll_completion());
+    }
+    stop.store(true, Ordering::Relaxed);
+    let (frames, second_errors) = second.join().expect("the second window runs");
+    assert!(!shared.is_lost(), "a zero-timeout poll lost the device");
+    assert_eq!(
+        (window.counters().upload.poll_errors, second_errors),
+        (0, 0)
+    );
+    assert!(
+        frames > 100,
+        "the second window submitted ({frames} frames)"
+    );
+    assert!(done > 0, "some polls saw the window's frame complete");
+}
+
+#[test]
+fn device_lost_stops_writes() {
+    // Its own device: destroying the shared one would end the other tests.
+    let shared = common::device(&DeviceOptions::default());
+    let (mut window, target) = common::window(&shared, 64, 64);
+    let mirror = one_quad(Color::rgb(9, 9, 9));
+    window.apply(&mirror.full());
+    window.render_full(&target);
+    let refused = window.counters().upload.writes_refused;
+    // The loss lands, and the lost callback runs, once the queue drains:
+    // the same flag a driver-side loss sets.
+    shared.device().destroy();
+    let _ = shared.poll(wgpu::PollType::wait_indefinitely());
+    assert!(shared.is_lost(), "destroying the device reports its loss");
+    let mut delta = FrameDelta::new();
+    mirror.write_segment(&mut delta, 0);
+    window.apply(&delta);
+    let report = window.render_full(&target);
+    assert!(report.device_lost, "nothing is submitted on a lost device");
+    assert!(
+        window.counters().upload.writes_refused > refused,
+        "the rewrite was refused, not written through a dead pointer"
+    );
+}
