@@ -15,16 +15,18 @@
 //   axis-aligned rect of any size, a sub-pixel one included. Past a
 //   corner's arc centre it is the half-plane share at the rounded rect's
 //   analytic distance, over the kernel of the distance's gradient (whose
-//   L1 norm, n.x + n.y on the device's axes, is today's AA width). It
-//   depends on the position alone, so a quad moved by whole pixels draws
-//   the same pixels moved; fwidth would not, since it differs across the
-//   GPU's 2x2 quads.
+//   L1 norm, n.x + n.y on the device's axes, is the AA width), capped by
+//   the box's share: a shape under a pixel covers less than the half
+//   plane. It depends on the position alone, so a quad moved by whole
+//   pixels draws the same pixels moved; fwidth would not, since it differs
+//   across the GPU's 2x2 quads.
 // - Hard: a snapped quad without radii. Its edges are whole pixels and
 //   the rasterizer's pixel-centre rule is its coverage; a border's inner
 //   edge is tested the same way.
 // - Shadow: Evan Wallace's rounded-box shadow, an erf across and four
-//   samples of the Gaussian down. Sigma under a quarter pixel draws the
-//   soft shape instead.
+//   samples of the Gaussian down, each sample row with the radii of its
+//   own half (top or bottom) and each side with its own corner. Sigma
+//   under a quarter pixel draws the soft shape instead.
 
 const QUAD_SOFT: u32 = 0u;
 const QUAD_HARD: u32 = 1u;
@@ -151,15 +153,18 @@ fn quad_cover(
     }
     let r = clamp(radius, 0.0, min(half.x, half.y));
     let d = abs(q) - (half - vec2(r));
+    let boxed =
+        kui_box_span(q.x, -half.x, half.x, abs(ux)) * kui_box_span(q.y, -half.y, half.y, abs(uy));
     if r > 0.0 && d.x > 0.0 && d.y > 0.0 {
         // Past the arc's centre: the share inside the arc's tangent half
-        // plane. The gradient points away from the centre, in q's quadrant
-        // (select, not sign, which is 0 on an axis).
+        // plane, at most the box's. The gradient points away from the
+        // centre, in q's quadrant (select, not sign, which is 0 on an
+        // axis).
         let len = length(d);
         let n = d / len * select(vec2(-1.0), vec2(1.0), q >= vec2(0.0));
-        return kui_box_cdf(r - len, abs(n.x * ux + n.y * uy));
+        return min(kui_box_cdf(r - len, abs(n.x * ux + n.y * uy)), boxed);
     }
-    return kui_box_span(q.x, -half.x, half.x, abs(ux)) * kui_box_span(q.y, -half.y, half.y, abs(uy));
+    return boxed;
 }
 
 // The error function, to about 5e-4 (Abramowitz and Stegun 7.1.27).
@@ -171,17 +176,26 @@ fn quad_erf(x: vec2<f32>) -> vec2<f32> {
     return s - s / (y * y);
 }
 
-// The blurred box's mass across at `x`, for the row `y` from the centre.
-fn quad_shadow_x(x: f32, y: f32, sigma: f32, corner: f32, half: vec2<f32>) -> f32 {
+// How far the box reaches along x at the row `y` from the centre, on a
+// side whose corner has radius `corner`.
+fn quad_shadow_reach(y: f32, corner: f32, half: vec2<f32>) -> f32 {
     let delta = min(half.y - corner - abs(y), 0.0);
-    let curved = half.x - corner + sqrt(max(0.0, corner * corner - delta * delta));
-    let integral = 0.5 + 0.5 * quad_erf((x + vec2(-curved, curved)) * (sqrt(0.5) / sigma));
+    return half.x - corner + sqrt(max(0.0, corner * corner - delta * delta));
+}
+
+// The blurred box's mass across at `x`, for the row `y` from the centre,
+// whose left and right corners have radii `left` and `right`.
+fn quad_shadow_x(x: f32, y: f32, sigma: f32, left: f32, right: f32, half: vec2<f32>) -> f32 {
+    let lo = quad_shadow_reach(y, left, half);
+    let hi = quad_shadow_reach(y, right, half);
+    let integral = 0.5 + 0.5 * quad_erf((x + vec2(-hi, lo)) * (sqrt(0.5) / sigma));
     return integral.y - integral.x;
 }
 
 // The shadow's coverage at `q`: the box blurred by a Gaussian of `sigma`,
-// integrated down by four midpoint samples within three sigma.
-fn quad_shadow(q: vec2<f32>, half: vec2<f32>, sigma: f32, corner: f32) -> f32 {
+// integrated down by four midpoint samples within three sigma. `radii`
+// are tl, tr, br, bl.
+fn quad_shadow(q: vec2<f32>, half: vec2<f32>, sigma: f32, radii: vec4<f32>) -> f32 {
     let low = q.y - half.y;
     let high = q.y + half.y;
     let start = clamp(-3.0 * sigma, low, high);
@@ -190,9 +204,13 @@ fn quad_shadow(q: vec2<f32>, half: vec2<f32>, sigma: f32, corner: f32) -> f32 {
     var y = start + step * 0.5;
     var value = 0.0;
     let norm = 1.0 / (sqrt(2.0 * 3.14159265) * sigma);
+    let most = vec2(min(half.x, half.y));
     for (var i = 0; i < 4; i++) {
         let gauss = exp(-(y * y) / (2.0 * sigma * sigma)) * norm;
-        value += quad_shadow_x(q.x, q.y - y, sigma, corner, half) * gauss * step;
+        // The sample row's half: its left and right corners.
+        let row = q.y - y;
+        let corners = clamp(select(radii.wz, radii.xy, row < 0.0), vec2(0.0), most);
+        value += quad_shadow_x(q.x, row, sigma, corners.x, corners.y, half) * gauss * step;
         y += step;
     }
     return value;
@@ -207,11 +225,10 @@ fn fs_quad(in: QuadOut) -> @location(0) vec4<f32> {
     let p = in.position.xy - centre;
     let q = vec2(dot(p, ux), dot(p, uy));
     if in.mode == QUAD_SHADOW {
-        let corner = quad_radius(q, half, in.radii);
         if in.width < 0.25 {
-            return in.fill * quad_cover(q, half, corner, ux, uy);
+            return in.fill * quad_cover(q, half, quad_radius(q, half, in.radii), ux, uy);
         }
-        return in.fill * quad_shadow(q, half, in.width, corner);
+        return in.fill * quad_shadow(q, half, in.width, in.radii);
     }
     var outer = 1.0;
     var inner = 1.0;

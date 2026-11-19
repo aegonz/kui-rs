@@ -19,8 +19,10 @@
 // across: the pixel square's projections come from each covector's two
 // components. A butt or square end multiplies the across share by the
 // along share; a round cap uses the distance to the dash's segment, with
-// the kernel of its gradient's direction. Dashes near the pixel are
-// summed, each clipped to the line and capped.
+// the kernel of its gradient's direction, at most the share of its
+// square-capped box (a dash under a pixel covers less than its half
+// planes). Dashes near the pixel are summed, each clipped to the line and
+// capped.
 
 const LINE_BUTT: u32 = 0u;
 const LINE_SQUARE: u32 = 1u;
@@ -30,7 +32,7 @@ const LINE_ROUND: u32 = 2u;
 // whether a snapped line is horizontal or vertical.
 const LINE_AXIS_EPSILON: f32 = 1.0e-3;
 
-// The most dash periods a pixel sums.
+// The most dash periods a pixel sums, centred on the pixel's own.
 const LINE_MAX_PERIODS: i32 = 16;
 
 struct LineOut {
@@ -177,16 +179,17 @@ fn line_dash(
     u_cov: vec2<f32>,
     v_cov: vec2<f32>,
 ) -> f32 {
+    let ext = select(half, 0.0, cap == LINE_BUTT);
+    let along = kui_box_span(uv.x, s0 - ext, s1 + ext, abs(u_cov));
+    let boxed = along * kui_box_span(uv.y, -half, half, abs(v_cov));
     if cap == LINE_ROUND {
         let g = vec2(uv.x - clamp(uv.x, s0, s1), uv.y);
         let dist = length(g);
         let dir = select(vec2(0.0, 1.0), g / dist, dist > 0.0);
         let k = abs(dir.x * u_cov + dir.y * v_cov);
-        return kui_box_cdf(half - dist, k) - kui_box_cdf(-half - dist, k);
+        return min(kui_box_cdf(half - dist, k) - kui_box_cdf(-half - dist, k), boxed);
     }
-    let ext = select(half, 0.0, cap == LINE_BUTT);
-    let along = kui_box_span(uv.x, s0 - ext, s1 + ext, abs(u_cov));
-    return along * kui_box_span(uv.y, -half, half, abs(v_cov));
+    return boxed;
 }
 
 @fragment
@@ -204,7 +207,8 @@ fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
     }
     // The periods whose dashes, capped, can reach the pixel.
     let reach = half + length(u_cov) + length(v_cov);
-    let first = max(i32(floor((uv.x - reach) / period)), 0);
+    let own = i32(floor(uv.x / period));
+    let first = max(max(i32(floor((uv.x - reach) / period)), 0), own - LINE_MAX_PERIODS / 2);
     let last = min(i32(floor((uv.x + reach) / period)), first + LINE_MAX_PERIODS - 1);
     var cover = 0.0;
     for (var k = first; k <= last; k++) {
