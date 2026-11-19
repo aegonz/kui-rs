@@ -40,7 +40,7 @@
 //! - the first frame alone polls the acquire every 0.5 ms while the window
 //!   is occluded.
 //!
-//! **Placement** (F-92): the window is moved onto `--display`'s visible
+//! **Placement**: the window is moved onto `--display`'s visible
 //! frame before it shows, and the run is refused (exit 1, `refused` in both
 //! files) unless, at the run's end, the window server has the window inside
 //! that display and the display link the window's view runs on ticks within
@@ -69,7 +69,7 @@ use kui_host::graphics::metal_layer::{
 use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, WindowRenderer};
 use serde_json::json;
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
+use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::monitor::MonitorHandle;
@@ -80,7 +80,9 @@ use winit::window::{Window, WindowId};
 use objc2_app_kit_03::{NSScreen, NSWindow};
 
 use super::args::{Args, FirstFrame};
-use super::placement::{self, DisplayCheck, Placement, RATE_TOLERANCE, RateCheck, Rect};
+use super::placement::{
+    self, DisplayCheck, Placement, RATE_TOLERANCE, RateCheck, Rect, WindowRead,
+};
 use super::record::{
     FrameRecord, Glass, Outcome, Startup, Summary, first_reachable_refresh, join_presented,
 };
@@ -114,7 +116,8 @@ const BOUNDS_SOURCE: &str = "the window server: kCGWindowBounds from CGWindowLis
     for the window's number, against CGDisplayBounds, both in the window server's global \
     coordinates. Trusted because it is the window server's own record of where it composites the \
     window (not where AppKit or winit asked for it, nor the screen winit calls current, which is \
-    only the screen holding most of the window); the same read caught A4's misplaced runs.";
+    only the screen holding most of the window); the same read found the 2026-11-19 sitting's \
+    runs whose window had opened on the built-in panel.";
 
 /// The newest pointer moves since the render thread last took them.
 #[derive(Clone, Copy, Debug, Default)]
@@ -240,8 +243,8 @@ fn windowserver_cpu_now() -> Option<f64> {
     super::windowserver_cpu(&String::from_utf8_lossy(&output.stdout))
 }
 
-/// The process entry: exit 0 done, 1 bad flags or a failed run, 2 no GPU,
-/// 4 a locked screen.
+/// The process entry: exit 0 done, 1 bad flags, a failed run or a refused
+/// one (its window not on `--display`), 2 no GPU, 4 a locked screen.
 pub fn main() -> ExitCode {
     let process_start = Instant::now();
     timing_epoch();
@@ -377,7 +380,8 @@ impl App {
 
     /// Make the hidden window and move it onto `--display` (for the refusal
     /// proof, `--place-on`) before anything reads its scale or size:
-    /// winit's creation position alone left it on the main display (A4).
+    /// winit's creation position alone left it on the main display, its
+    /// title bar above the named display's top.
     /// Returns the window, the display the run is checked against, and the
     /// placement.
     fn create_window(
@@ -389,7 +393,6 @@ impl App {
             Some(id) => Self::monitor(event_loop, Some(id))?,
             None => monitor.clone(),
         };
-        let origin = monitor.position().to_logical::<f64>(monitor.scale_factor());
         let attributes = Window::default_attributes()
             .with_title("kui first light")
             .with_visible(false)
@@ -397,19 +400,24 @@ impl App {
             .with_inner_size(LogicalSize::new(
                 self.args.size.width,
                 self.args.size.height,
-            ))
-            .with_position(LogicalPosition::new(origin.x, origin.y));
+            ));
         let window = Arc::new(
             event_loop
                 .create_window(attributes)
                 .map_err(|error| format!("no window: {error}"))?,
         );
         self.startup.window_created_ns = stamp_ns(Instant::now());
-        let placed = place_on(
-            &window,
-            &place,
-            (self.args.size.width, self.args.size.height),
-        )?;
+        let asked = (self.args.size.width, self.args.size.height);
+        let placed = place_on(&window, &place, asked)?;
+        if placed.content != asked {
+            eprintln!(
+                "kui-first-light: warning: the content is cut to {}x{} pt to fit display {}: \
+                 not comparable with an uncut run",
+                placed.content.0,
+                placed.content.1,
+                place.native_id()
+            );
+        }
         Ok((window, monitor, placed))
     }
 
@@ -744,6 +752,7 @@ mod window_server {
         fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CfRef;
         fn CGRectMakeWithDictionaryRepresentation(dict: CfRef, rect: *mut CgRect) -> bool;
         static kCGWindowBounds: CfRef;
+        static kCGWindowIsOnscreen: CfRef;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -752,6 +761,7 @@ mod window_server {
         fn CFArrayGetValueAtIndex(array: CfRef, index: isize) -> CfRef;
         fn CFDictionaryGetValue(dict: CfRef, key: CfRef) -> CfRef;
         fn CFRelease(object: CfRef);
+        static kCFBooleanTrue: CfRef;
     }
 
     /// The display's bounds; `None` for an unknown display (the call gives
@@ -761,31 +771,34 @@ mod window_server {
         unsafe { CGDisplayBounds(display) }.rect()
     }
 
-    /// The window's on-screen bounds; `None` if the window server has no
-    /// record of it.
-    pub(super) fn window_bounds(window_number: u32) -> Option<Rect> {
+    /// The window's bounds (`None` if the window server has no record of
+    /// it) and whether it is on screen (`kCGWindowIsOnscreen`, absent when
+    /// it is not).
+    pub(super) fn window_bounds(window_number: u32) -> (Option<Rect>, bool) {
         // SAFETY: the call returns a new (+1) array of window-info
         // dictionaries, or null; any thread.
         let list = unsafe { CGWindowListCopyWindowInfo(INCLUDING_WINDOW, window_number) };
         if list.is_null() {
-            return None;
+            return (None, false);
         }
         let mut rect = CgRect::default();
         // SAFETY: `list` is a live CFArray of CFDictionary until the
-        // release below; the dictionary and its bounds value are borrowed
-        // from it (the get rule) and read before the release;
-        // `kCGWindowBounds` is a constant CFString; `rect` is a valid
-        // out-pointer.
-        let found = unsafe {
-            let found = CFArrayGetCount(list) > 0 && {
+        // release below; the dictionary and its values are borrowed from it
+        // (the get rule) and read before the release; the keys and
+        // `kCFBooleanTrue` are constants; `rect` is a valid out-pointer.
+        let (found, onscreen) = unsafe {
+            let read = (CFArrayGetCount(list) > 0).then(|| {
                 let info = CFArrayGetValueAtIndex(list, 0);
                 let bounds = CFDictionaryGetValue(info, kCGWindowBounds);
-                !bounds.is_null() && CGRectMakeWithDictionaryRepresentation(bounds, &raw mut rect)
-            };
+                let found = !bounds.is_null()
+                    && CGRectMakeWithDictionaryRepresentation(bounds, &raw mut rect);
+                let onscreen = CFDictionaryGetValue(info, kCGWindowIsOnscreen) == kCFBooleanTrue;
+                (found, onscreen)
+            });
             CFRelease(list);
-            found
+            read.unwrap_or((false, false))
         };
-        found.then(|| rect.rect()).flatten()
+        (found.then(|| rect.rect()).flatten(), onscreen)
     }
 }
 
@@ -1241,21 +1254,28 @@ impl Run {
         backing
     }
 
-    /// The run's display check (F-92): the window server's bounds for the
+    /// The run's display check: the window server's bounds for the
     /// window now, and the rate its view's display link ran at.
     fn display_check(&self, presents_per_s: f64) -> DisplayCheck {
         let (bridge, meta) = (&self.setup.bridge, &self.setup.meta);
         let number = bridge.window_number.load(Ordering::Acquire);
         let display_bounds = window_server::display_bounds(meta.display_id);
-        let window_bounds = (number > 0)
-            .then(|| window_server::window_bounds(number))
-            .flatten();
-        let (link_hz, ticks) =
+        let (bounds, onscreen) = if number > 0 {
+            window_server::window_bounds(number)
+        } else {
+            (None, false)
+        };
+        let window = WindowRead {
+            visible: number > 0,
+            bounds,
+            onscreen,
+        };
+        let (link_hz, periods) =
             placement::link_rate_hz(self.frames.iter().filter_map(|f| f.refresh_period_ns));
         let rate = RateCheck {
             expected_hz: placement::display_rate_hz(meta.display_refresh_millihertz),
             link_hz,
-            ticks,
+            periods,
             tolerance: RATE_TOLERANCE,
             presents_per_s,
             glass_rate_hz: placement::median_interval_hz(
@@ -1265,12 +1285,12 @@ impl Run {
                     .filter_map(|f| f.presented_ns),
             ),
         };
-        let refused = placement::verdict(meta.display_id, display_bounds, window_bounds, &rate);
+        let refused = placement::verdict(meta.display_id, display_bounds, window, &rate);
         DisplayCheck {
             display_id: meta.display_id,
             bounds_source: BOUNDS_SOURCE,
             display_bounds,
-            window_bounds,
+            window,
             rate,
             refused,
         }
