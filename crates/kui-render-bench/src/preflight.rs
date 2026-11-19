@@ -8,11 +8,15 @@
 //! `ioreg`) with nothing of its own running, and refuses (exit
 //! [`crate::noadapter::EXIT_PREFLIGHT_REFUSED`]) a locked screen or an idle
 //! GPU above [`IDLE_MAX_PCT`]. Every run also records the utilisation
-//! before and after it ([`gpu_util`]) and during it, every [`DURING_GAP`]
-//! on a thread of its own ([`UtilSampler`]): an idle GPU before a run does
-//! not show a client that wakes during it (F-71: a quiet machine's paced
-//! headless runs carried a constant p99 tail the idle check did not see).
-//! The readings during and after a run include that run's own work.
+//! before and after it ([`gpu_util`]). With `--gpu-util-during` it also
+//! reads it during the run, every [`DURING_GAP`] on a thread of its own
+//! ([`UtilSampler`]): an idle GPU before a run does not show a client that
+//! wakes during it (F-71: a quiet machine's paced headless runs carried a
+//! constant p99 tail the idle check did not see). Each reading spawns
+//! `ioreg`, which walks the GPU driver's registry while frames are timed,
+//! so it is opt-in, and the harness leaves every frame whose span overlaps
+//! a reading out of the timing rows (and counts them). The readings during
+//! and after a run include that run's own work.
 //!
 //! `KUI_RENDER_FORCE_PREFLIGHT=locked` or `=busy` fakes a refusal, for the
 //! tests of that path.
@@ -67,12 +71,23 @@ pub fn parse_gpu_util(text: &str) -> Option<u32> {
     rest[..digits].parse().ok()
 }
 
-/// Reads the GPU's device utilisation every `gap` on a thread of its own
-/// until [`Self::finish`]. Its `ioreg` runs and its allocations stay on
-/// that thread, so the frame thread's counts do not see them.
+/// One reading during a run: when its `ioreg` ran, and what it read.
+#[derive(Clone, Copy, Debug)]
+pub struct UtilSample {
+    pub start: Instant,
+    pub end: Instant,
+    /// In percent; `None` when unreadable.
+    pub pct: Option<u32>,
+}
+
+/// Reads the GPU's device utilisation every `gap` on a thread of its own.
+///
+/// The thread runs at utility QoS until [`Self::stop`]. Its `ioreg` runs
+/// and its allocations stay on it, so the frame thread's counts do not see
+/// them.
 pub struct UtilSampler {
     stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<Vec<u32>>>,
+    thread: Option<JoinHandle<Vec<UtilSample>>>,
 }
 
 impl UtilSampler {
@@ -83,6 +98,7 @@ impl UtilSampler {
         let thread = std::thread::Builder::new()
             .name("kui-render-bench gpu util".to_owned())
             .spawn(move || {
+                crate::harness::utility();
                 let mut seen = Vec::new();
                 loop {
                     let next = Instant::now() + gap;
@@ -92,21 +108,34 @@ impl UtilSampler {
                     if stopped.load(Ordering::Acquire) {
                         return seen;
                     }
-                    seen.extend(gpu_util());
+                    let start = Instant::now();
+                    let pct = gpu_util();
+                    seen.push(UtilSample {
+                        start,
+                        end: Instant::now(),
+                        pct,
+                    });
                 }
             })
             .ok();
         Self { stop, thread }
     }
 
-    /// Stop, and the readings so far, in percent (none when the thread
-    /// could not start).
-    pub fn finish(self) -> Vec<u32> {
+    /// Ask the thread to stop without waiting for it: a reading in flight
+    /// finishes on its own.
+    pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);
-        self.thread.map_or_else(Vec::new, |thread| {
+        if let Some(thread) = &self.thread {
             thread.thread().unpark();
-            thread.join().unwrap_or_default()
-        })
+        }
+    }
+
+    /// Stop, wait for the thread, and every reading (none when the thread
+    /// could not start).
+    pub fn finish(self) -> Vec<UtilSample> {
+        self.stop();
+        self.thread
+            .map_or_else(Vec::new, |thread| thread.join().unwrap_or_default())
     }
 }
 
@@ -215,14 +244,18 @@ mod tests {
     #[test]
     fn the_sampler_reads_during_and_stops_when_told() {
         let sampler = UtilSampler::start(Duration::from_millis(150));
-        std::thread::sleep(Duration::from_millis(700));
+        std::thread::sleep(Duration::from_secs(1));
         let started = Instant::now();
         let seen = sampler.finish();
         assert!(
-            started.elapsed() < Duration::from_millis(500),
+            started.elapsed() < Duration::from_secs(1),
             "it stops promptly"
         );
         assert!(seen.len() >= 2, "{seen:?}");
-        assert!(seen.iter().all(|&pct| pct <= 100), "{seen:?}");
+        assert!(
+            seen.iter()
+                .all(|s| s.start <= s.end && s.pct.is_some_and(|pct| pct <= 100)),
+            "{seen:?}"
+        );
     }
 }

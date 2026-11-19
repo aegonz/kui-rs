@@ -8,8 +8,20 @@
 //! records its delta (the app's side, counted in no region), runs the
 //! completion check, applies the delta, and encodes and submits through
 //! [`WindowRenderer::render_full_timed`], whose pass writes the harness's
-//! timestamps and whose submission index the harness waits on. The
+//! timestamps, which starts the harness's whole-submit bracket right before
+//! its submit, and whose submission index the harness waits on. The
 //! renderer's own timer is off.
+//!
+//! - The `cpu frame` row includes the `delta` phase (the app's side), which
+//!   R1a's acceptance run leaves out; the phase rows split it.
+//! - The device comes from [`DeviceOptions::from_env`], so
+//!   `KUI_RENDER_FORCE_NO_TIMESTAMPS` does not reach these scenes.
+//! - The harness polls and submits on the raw device, outside
+//!   [`DeviceShared`]'s maintain lock. That is safe only because the
+//!   renderer and the harness share one thread: a second window thread on
+//!   the same device would bring back the race the lock exists for.
+//! - The renderer submits itself, so a same-submit resolve has nowhere to
+//!   go, and `--resolve same-submit` is refused for these scenes.
 
 use std::sync::Arc;
 
@@ -103,6 +115,10 @@ impl Scene for QuadScene {
         Some(RetainedTarget::FORMAT)
     }
 
+    fn submits_itself(&self) -> bool {
+        true
+    }
+
     fn frame(&mut self, cx: &mut FrameCx<'_>) {
         {
             // The app's side: what the scene asks of the renderer.
@@ -114,10 +130,10 @@ impl Scene for QuadScene {
         cx.mark("poll");
         self.window.apply(&self.delta);
         cx.mark("apply");
-        cx.before_submit();
+        let timestamps = cx.timestamps(0);
         let (_, index) = self
             .window
-            .render_full_timed(&self.target, cx.timestamps(0));
+            .render_full_timed(&self.target, timestamps, || cx.before_submit());
         cx.mark("encode+submit");
         if let Some(index) = index {
             cx.after_submit(index);

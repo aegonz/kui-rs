@@ -27,10 +27,14 @@ const SIZE: (u32, u32) = (3024, 1964);
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
 
 fn open(name: &str) -> Option<Box<dyn Scene>> {
+    open_in(name, FORMAT)
+}
+
+fn open_in(name: &str, format: wgpu::TextureFormat) -> Option<Box<dyn Scene>> {
     let spec = TargetSpec {
         width: SIZE.0,
         height: SIZE.1,
-        format: FORMAT,
+        format,
     };
     let entry = scenes::find(name).expect("a registered scene");
     match (entry.open)(&OpenCx {
@@ -54,6 +58,7 @@ const fn spec(pace: Pace, mode: Mode, frames: usize, placement: Placement) -> Ru
         warmup: 12,
         placement,
         thread: ThreadClass::UserInteractive,
+        gpu_util_during: false,
     }
 }
 
@@ -384,6 +389,37 @@ fn harness_adds_nothing_to_the_own_region() {
         assert!(
             measure > 0 && wgpu > 0,
             "{mode:?}: measure {measure}, wgpu {wgpu}"
+        );
+    }
+}
+
+/// A phase that holds the bench's own work (the pre sentinel inside the
+/// quad scene's "encode+submit") is reported without it, so the phases add
+/// up to no more than the frame, which leaves that work out too.
+#[test]
+fn phase_marks_leave_the_bench_work_out() {
+    let _gpu = GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(mut scene) = open_in("quads/1k/tick", wgpu::TextureFormat::Rgba8UnormSrgb) else {
+        return;
+    };
+    let run = harness::run(
+        scene.as_mut(),
+        &spec(Pace::BackToBack, Mode::Wait, 60, Placement::AfterCompletion),
+        None,
+    );
+    assert!(
+        run.recs.iter().all(|r| r.rendered && r.measure_us > 0.0),
+        "every frame is rendered and bracketed"
+    );
+    for (f, rec) in run.recs.iter().enumerate() {
+        let phases: f32 = rec.cpu_us.iter().flatten().sum();
+        assert!(
+            phases <= rec.frame_us + 1.0,
+            "frame {f}: phases {phases} us > frame {} us (bench work {} us)",
+            rec.frame_us,
+            rec.measure_us
         );
     }
 }
