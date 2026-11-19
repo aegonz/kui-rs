@@ -12,6 +12,10 @@
 //! (ellipsis search, separator guard, letter spacing) and the same
 //! `ShapedText`, and the cache shares a shape across widths by the same
 //! rules as `ShapedTextCache`.
+//!
+//! Before its first frame, an engine prewarms the styles the app declares
+//! ([`TextEngine::prewarm`]): their scans, faces and shape plans are paid
+//! then, so their first shape in a frame pays none.
 
 use std::cell::Cell;
 use std::marker::PhantomData;
@@ -19,16 +23,18 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use cosmic_text::FontSystem as CosmicFontSystem;
+use cosmic_text::fallback::FontFallbackIter;
 use lru::LruCache;
 
 use crate::family::FontFamily;
 use crate::library::{FamilyStatus, FontLibrary, family_status};
 use crate::match_ledger::FontMatchLedger;
+use crate::prewarm::{FontSpec, PREWARM_SAMPLE};
 use crate::raster::{FaceKey, RasterFont, RasterFonts};
 use crate::separators::guard_paragraph_separators;
 use crate::shaped_text_cache::WidthKey;
 use crate::style::TextStyle;
-use crate::system::{caret_x_in_line, push_caret_stops};
+use crate::system::{caret_x_in_line, push_caret_stops, text_style_to_attrs};
 use crate::{PositionedGlyph, ShapedText, TextBuffer, TextCounters, TextKey};
 
 /// Entries a shape cache holds, until the cache is bounded by bytes.
@@ -200,6 +206,10 @@ pub struct TextEngine {
     published: RasterFonts,
     faces_changed: bool,
     library_generation: u64,
+    /// Whether [`Self::prewarm`] has run: from then on, a scan inside a
+    /// shape is an undeclared style's.
+    prewarmed: bool,
+    undeclared_scans: u32,
     owner: DebugOwner,
     /// Not `Sync`: shared references would let two threads in.
     not_sync: PhantomData<Cell<()>>,
@@ -223,6 +233,8 @@ impl TextEngine {
             published: RasterFonts::default(),
             faces_changed: false,
             library_generation: library.generation(),
+            prewarmed: false,
+            undeclared_scans: 0,
             owner: DebugOwner::default(),
             not_sync: PhantomData,
         }
@@ -319,7 +331,17 @@ impl TextEngine {
         scaled.font_size *= scale;
         scaled.shape.letter_spacing *= scale;
         let max_width = max_width.map(|width| width * scale);
-        self.ledger.observe_buffer(&scaled);
+        if self.ledger.observe(&scaled) && self.prewarmed {
+            self.undeclared_scans += 1;
+            if self.undeclared_scans == 1 {
+                tracing::warn!(
+                    family = scaled.shape.family.map_or("(default)", FontFamily::name),
+                    weight = scaled.shape.weight.to_numeric(),
+                    "a style no prewarm declared scanned the font database inside a shape; \
+                     declare it (FontSpec) so its first frame does not pay the scan"
+                );
+            }
+        }
         let buffer = TextBuffer::new(&mut self.fonts, text, &scaled, max_width);
         self.counters.shape_invocations += 1;
         let shaped = Arc::new(ShapedText::from_buffer(&buffer));
@@ -328,6 +350,60 @@ impl TextEngine {
             self.note_family(family, &shaped);
         }
         self.cache.insert(key, text, &scaled, shaped)
+    }
+
+    /// Prewarm one declared style ([`Self::prewarm`], in `prewarm.rs`,
+    /// which reads the clock: this file reads none). `lap` is called before
+    /// the scan and after each part (scan, face, plan). Returns the face,
+    /// whether the engine scanned, and whether the face was new to it.
+    pub(crate) fn prewarm_style(
+        &mut self,
+        spec: &FontSpec,
+        mut lap: impl FnMut(),
+    ) -> (Option<FaceKey>, bool, bool) {
+        self.owner.check();
+        let style = spec.text_style();
+        let attrs = text_style_to_attrs(&style);
+        lap();
+        let scanned = self.ledger.observe(&style);
+        let matches = self.fonts.get_font_matches(&attrs);
+        lap();
+        // The face a shape's first word takes, found as cosmic finds it:
+        // the family's face, else its fallback lists. Latin text has no
+        // script fallback.
+        let face = FontFallbackIter::new(
+            &mut self.fonts,
+            &matches,
+            &[&attrs.family],
+            &[],
+            PREWARM_SAMPLE,
+            attrs.weight,
+        )
+        .next()
+        .map(|font| FaceKey {
+            id: font.id(),
+            weight: attrs.weight,
+        });
+        lap();
+        let buffer = TextBuffer::new(&mut self.fonts, PREWARM_SAMPLE, &style, None);
+        lap();
+        self.counters.shape_invocations += 1;
+        let face_new = face.is_some_and(|face| {
+            self.faces
+                .binary_search_by_key(&face, |(key, _)| *key)
+                .is_err()
+        });
+        let shaped = ShapedText::from_buffer(&buffer);
+        self.note_faces(&shaped);
+        if let Some(family) = spec.family {
+            self.note_family(family, &shaped);
+        }
+        (face, scanned, face_new)
+    }
+
+    /// From now on, a scan inside a shape is an undeclared style's.
+    pub(crate) fn mark_prewarmed(&mut self) {
+        self.prewarmed = true;
     }
 
     /// Caret x offsets of `text` at each grapheme boundary, start and end
@@ -386,6 +462,14 @@ impl TextEngine {
     #[must_use]
     pub const fn counters(&self) -> TextCounters {
         self.counters
+    }
+
+    /// Font-match scans shapes made after [`Self::prewarm`]: styles no
+    /// declaration named, each of which paid a scan inside a shape. The
+    /// first is warned about.
+    #[must_use]
+    pub const fn undeclared_scans(&self) -> u32 {
+        self.undeclared_scans
     }
 
     /// The library generation this engine was built at
@@ -835,6 +919,79 @@ mod tests {
                 .for_glyph(&glyph.cache_key)
                 .expect("a handed-over face");
             assert!(font.as_swash().charmap().map('M') != 0);
+        }
+    }
+
+    /// F5 (TL2's review): a hit here looks the key up twice (a `peek` to
+    /// find the slot, a `get` to mark it used) where the old cache looks it
+    /// up once, under its lock. This times both hit paths, per width lane,
+    /// on one thread. Timed, so ignored by default; run it on a quiet
+    /// machine with the bench profile:
+    /// `cargo test --profile bench -p kui-text --lib -- --ignored --nocapture the_hit_path`.
+    #[test]
+    #[ignore = "timed: run on a quiet machine with the bench profile"]
+    fn the_hit_path_against_the_old_cache() {
+        use crate::shaped_text_cache::shape_cached;
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ROUNDS: usize = 400;
+        const REPEATS: usize = 7;
+        let library = tuffy();
+        let mut engine = TextEngine::new(&library);
+        let system = std::sync::Mutex::new(crate::TextSystem::with_bundled_fonts([TUFFY], "Tuffy"));
+        let old = crate::ShapedTextCache::new();
+        let style = TextStyle::default();
+        let texts: Vec<String> = (0..256)
+            .map(|index| format!("PX {:.2}", 100.0 + index as f64 * 0.37))
+            .collect();
+        // Unbounded; a width the text fits (shares the unbounded entry); a
+        // width it wraps at (its own entry, after a miss on the unbounded).
+        for (lane, width) in [
+            ("unbounded", None),
+            ("fits", Some(1_000.0)),
+            ("wraps", Some(30.0)),
+        ] {
+            for text in &texts {
+                let _ = engine.shape_style(text, &style, width, 1.0);
+                let _ = shape_cached(&system, &old, text, &style, width, 1.0);
+            }
+            let shapes = (
+                engine.counters().shape_invocations,
+                TextCounters::this_thread(),
+            );
+            let ns = |hit: &mut dyn FnMut(&str) -> f32| {
+                let mut best = f64::MAX;
+                for _ in 0..REPEATS {
+                    let started = Instant::now();
+                    for _ in 0..ROUNDS {
+                        for text in &texts {
+                            black_box(hit(black_box(text)));
+                        }
+                    }
+                    let per_hit =
+                        started.elapsed().as_nanos() as f64 / (ROUNDS * texts.len()) as f64;
+                    best = best.min(per_hit);
+                }
+                best
+            };
+            let new = ns(&mut |text| engine.shape_style(text, &style, width, 1.0).width());
+            let legacy =
+                ns(&mut |text| shape_cached(&system, &old, text, &style, width, 1.0).width());
+            assert_eq!(
+                engine.counters().shape_invocations,
+                shapes.0,
+                "{lane}: all hits"
+            );
+            assert_eq!(
+                TextCounters::this_thread()
+                    .since(shapes.1)
+                    .shape_invocations,
+                0
+            );
+            println!(
+                "F5 hit {lane:>9}: engine {new:6.1} ns, old cache {legacy:6.1} ns, engine/old {:.2}",
+                new / legacy
+            );
         }
     }
 }

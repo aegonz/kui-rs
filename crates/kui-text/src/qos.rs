@@ -1,0 +1,51 @@
+//! The thread class of the `kui-fonts` thread (counsel 4: work a frame
+//! waits on runs at user-initiated QoS; the first frame waits on
+//! [`PendingLibrary::wait`](crate::PendingLibrary::wait)).
+//!
+//! The workspace's QoS calls live in `kui_frame::qos`, but kui-text is a
+//! leaf crate and may not depend on kui-frame (`leaf_crate_dependencies`),
+//! so the one class this crate's thread needs is set here with the same
+//! platform call, `pthread_set_qos_class_self_np`. macOS applies it to the
+//! calling thread only. Elsewhere both calls do nothing.
+
+/// Run the calling thread at user-initiated QoS. Returns whether it was
+/// set.
+#[cfg(target_os = "macos")]
+pub(crate) fn set_current_thread_user_initiated() -> bool {
+    // SAFETY: `pthread_set_qos_class_self_np` changes only the calling
+    // thread's scheduling class. It receives a valid class and the
+    // documented default relative priority (0) and reads no memory.
+    let status = unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0)
+    };
+    status == 0
+}
+
+/// Run the calling thread at user-initiated QoS (no QoS classes here).
+#[cfg(not(target_os = "macos"))]
+pub(crate) const fn set_current_thread_user_initiated() -> bool {
+    false
+}
+
+/// Whether the calling thread runs at user-initiated QoS.
+#[cfg(target_os = "macos")]
+pub(crate) fn current_thread_is_user_initiated() -> bool {
+    let mut class = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
+    let mut relative_priority: libc::c_int = 0;
+    // SAFETY: both out-pointers point at live locals of the declared types,
+    // and `pthread_self()` names the calling thread, which is alive.
+    let status = unsafe {
+        libc::pthread_get_qos_class_np(
+            libc::pthread_self(),
+            &raw mut class,
+            &raw mut relative_priority,
+        )
+    };
+    status == 0 && matches!(class, libc::qos_class_t::QOS_CLASS_USER_INITIATED)
+}
+
+/// Whether the calling thread runs at user-initiated QoS (never, here).
+#[cfg(not(target_os = "macos"))]
+pub(crate) const fn current_thread_is_user_initiated() -> bool {
+    false
+}

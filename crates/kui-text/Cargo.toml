@@ -37,3 +37,14 @@ parking_lot.workspace = true
 rustc-hash.workspace = true
 tracing.workspace = true
 unicode-segmentation.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# pthread QoS for the `kui-fonts` thread (user-initiated: a window's first
+# frame waits on it). The version kui-frame already uses.
+libc = "0.2.186"
+
+[dev-dependencies]
+# The scripts cosmic-text's fallback lists are keyed by, for the test that
+# holds `CURATED_FALLBACK_FAMILIES` to cosmic's own list. The version
+# cosmic-text already pulls in.
+unicode-script = "0.5.8"
