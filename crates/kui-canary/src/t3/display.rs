@@ -2,9 +2,8 @@
 //!
 //! A display is named by its system id (`CGDirectDisplayID`) or its UUID,
 //! as `kui-canary list` prints them; never by its name, which two displays
-//! can share. The run reads the active displays
-//! (`kui::window::active_displays`, read-only queries that need no window),
-//! refuses a display that is not active, and places the windows on its
+//! can share. The runner hands this module the active displays as plain
+//! data (read-only queries that need no window); it refuses a display that is not active, and places the windows on its
 //! visible frame (no menu bar, no Dock): one centred, two side by side when
 //! both fit, otherwise the second offset from the first. A window too large
 //! for that frame, title bar included, is shrunk so the whole window fits
@@ -151,8 +150,9 @@ impl DisplayPlacement {
 /// whole window, title bar included, stays inside it: on that display,
 /// below the menu bar and clear of the Dock; [`DisplayPlacement::frames`]
 /// says by how much. (The system's own constraint is not the same: it
-/// shortens a window taller than the screen and leaves its width.) Two windows that do not fit side by side are offset, the
-/// second clamped so both stay inside the visible frame. Fails when the
+/// shortens a window taller than the screen and leaves its width.) Two
+/// windows that do not fit side by side are offset, the second shrunk so
+/// both stay inside the visible frame. Fails when the
 /// display is not active or has no visible frame listed.
 pub fn place_on_display(
     displays: &[ActiveDisplay],

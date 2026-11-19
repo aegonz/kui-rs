@@ -71,7 +71,7 @@ impl PresentedCoverage {
             presented: presented.len() as u64,
             ..Self::default()
         };
-        let next_slot = |a: &FrameTimings, b: &FrameTimings| {
+        let near = |a: &FrameTimings, b: &FrameTimings| {
             b.slot_index.saturating_sub(a.slot_index) <= STREAK_MAX_SLOT_GAP
         };
         for (index, record) in presented.iter().enumerate() {
@@ -83,10 +83,10 @@ impl PresentedCoverage {
             }
             let after_previous = index
                 .checked_sub(1)
-                .is_some_and(|previous| next_slot(presented[previous], record));
+                .is_some_and(|previous| near(presented[previous], record));
             let before_next = presented
                 .get(index + 1)
-                .is_some_and(|next| next_slot(record, next));
+                .is_some_and(|next| near(record, next));
             if after_previous || before_next {
                 coverage.streak += 1;
                 coverage.streak_exact += exact;
@@ -294,6 +294,16 @@ mod tests {
         let coverage = PresentedCoverage::from_records(&half_rate);
         assert_eq!(coverage.streak, 47);
         assert!(coverage.validate("t").is_err(), "half rate is no escape");
+        // Four slots apart is a streak; five is not.
+        let streak_of = |gap: u64| {
+            let frames: Vec<FrameTimings> = (1..=10).map(|n| presented(n * gap, true)).collect();
+            PresentedCoverage::from_records(&frames).streak
+        };
+        assert_eq!(
+            (streak_of(4), streak_of(5)),
+            (7, 0),
+            "33 ms at 120 Hz, not 42"
+        );
         let broken: Vec<FrameTimings> = (1..=50).map(|slot| presented(slot, false)).collect();
         assert!(
             PresentedCoverage::from_records(&broken)
