@@ -333,7 +333,9 @@ impl TextEngine {
     /// Caret x offsets of `text` at each grapheme boundary, start and end
     /// included, read from `shaped` (`text`'s shape): no shaping. They
     /// follow the painted glyphs of the first line, letter spacing
-    /// included. Allocates only for text holding a paragraph separator.
+    /// included. For a shape cut short with an ellipsis, the stops past the
+    /// cut are the ellipsis's. Allocates only for text holding a paragraph
+    /// separator.
     pub fn caret_stops(&self, shaped: &ShapedText, text: &str, out: &mut Vec<f32>) {
         out.clear();
         let guarded = guard_paragraph_separators(text, true);
@@ -752,6 +754,7 @@ mod tests {
         for (text, style) in [
             ("e\u{301}b caret", TextStyle::default()),
             ("ab\u{2029}cd", TextStyle::default().max_lines(1)),
+            ("ab\u{2029}cd", TextStyle::default()),
             ("", TextStyle::default()),
         ] {
             let shaped = Arc::clone(engine.shape_style(text, &style, None, 1.0));
@@ -765,6 +768,34 @@ mod tests {
             let legacy = TextBuffer::new(&mut fonts, text, &style, None).caret_offsets(text);
             assert_eq!(stops, legacy, "{text:?}: the old core's stops");
         }
+        // Tracked text: a stop sits at the end of the glyph before it, so
+        // stop `i` moves by the `i - 1` gaps before that glyph.
+        let text = "caret 12";
+        let plain = Arc::clone(engine.shape_style(text, &TextStyle::default(), None, 1.0));
+        let mut untracked = Vec::new();
+        engine.caret_stops(&plain, text, &mut untracked);
+        let tracked = TextStyle::default().letter_spacing(0.75);
+        let tracked = Arc::clone(engine.shape_style(text, &tracked, None, 1.0));
+        engine.caret_stops(&tracked, text, &mut stops);
+        assert_eq!((stops.len(), untracked.len()), (9, 9));
+        for (index, (ours, plain)) in stops.iter().zip(&untracked).enumerate() {
+            let expected = plain + 0.75 * index.saturating_sub(1) as f32;
+            assert!(
+                (ours - expected).abs() < 1e-3,
+                "stop {index}: {ours} against {expected}"
+            );
+        }
+        // The measured width is the end stop rounded up to a whole pixel.
+        assert_eq!(tracked.width(), stops[8].ceil());
+        assert!(
+            stops[8] > untracked[8] + 5.0,
+            "anchor: tracking moved the end"
+        );
+        // A shape of other text: its first cluster (`é`, two bytes) ends
+        // inside the caller's `é`, so the stop takes the cluster's edge.
+        let other = Arc::clone(engine.shape_style("\u{e9}a", &TextStyle::default(), None, 1.0));
+        engine.caret_stops(&other, "a\u{e9}b", &mut stops);
+        assert_eq!(stops.len(), 4);
         // Control: the old core's measurer shapes on every caret query.
         let measurer =
             TextMeasurer::from_system(crate::TextSystem::with_bundled_fonts([TUFFY], "Tuffy"));

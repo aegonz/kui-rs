@@ -1,11 +1,15 @@
-//! kui-text's public API names no lock, apart from the old core's.
+//! kui-text's public API names no lock, apart from the old core's, and
+//! the owned engine's code holds none.
 //!
 //! The owned engine is lock-free by construction: no `Mutex`, `RwLock` or
 //! `Arc<Mutex<..>>` crosses its API. This gate reads every `.rs` file under
-//! `src/` and fails when a public item (a `pub` item, field, method or
-//! re-export, or an `impl` header) mentions one, outside `pub mod internal`
-//! and `#[cfg(test)]` modules. Comments are dropped first. It reads `pub`
-//! items in private modules too, so it may over-report, never miss.
+//! `src/`, drops comments, `pub mod internal` and `#[cfg(test)]` modules,
+//! and fails when one of these names a lock: a `pub` item, field, method or
+//! re-export (its signature, not its body); an `impl` header; the items of
+//! a `pub trait`, a `pub enum` or a trait `impl` (their bodies dropped);
+//! a type alias of any visibility; a `use` that renames a lock. It reads
+//! `pub` items of private modules too. The scan is textual: it catches the
+//! spellings its own test lists, and a new spelling belongs there.
 //!
 //! The old core's shared-lock items are allowlisted by name. HC-2 deletes
 //! the old core, and with it this allowlist; an entry that no longer
@@ -64,6 +68,56 @@ fn the_engine_api_names_no_lock() {
     );
 }
 
+/// The owned engine's own files: none may hold a lock, an atomic or a
+/// clock read anywhere outside its tests.
+const ENGINE_FILES: &[&str] = &["engine.rs", "library.rs", "raster.rs"];
+
+const ENGINE_FORBIDDEN: &[&str] = &[
+    "Mutex",
+    "RwLock",
+    "Condvar",
+    "Atomic",
+    "Instant::now",
+    "SystemTime",
+];
+
+#[test]
+fn the_engine_holds_no_lock_atomic_or_clock() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut hits = Vec::new();
+    for name in ENGINE_FILES {
+        let body =
+            fs::read_to_string(src.join(name)).unwrap_or_else(|error| panic!("{name}: {error}"));
+        hits.extend(
+            forbidden_lines(&body)
+                .into_iter()
+                .map(|line| format!("{name}: {line}")),
+        );
+    }
+    assert!(
+        hits.is_empty(),
+        "the owned engine takes no lock, touches no atomic and reads no clock:\n{}",
+        hits.join("\n")
+    );
+}
+
+#[test]
+fn engine_code_that_locks_is_found() {
+    let source = "\
+struct ShapeCache {
+    map: parking_lot::Mutex<u8>,
+}
+fn tick() { let now = std::time::Instant::now(); }
+static HITS: std::sync::atomic::AtomicU64 = AtomicU64::new(0);
+// a Mutex in a comment
+#[cfg(test)]
+mod tests {
+    fn helper(system: &Mutex<u8>) {}
+}
+";
+    assert_eq!(forbidden_lines(source).len(), 3);
+}
+
 #[test]
 fn a_lock_is_found_in_every_public_spelling() {
     let source = "\
@@ -81,6 +135,12 @@ impl Shared {
     ) -> u8 {
         0
     }
+    pub fn key(&self, seed: [u8; 16]) -> Arc<Mutex<u8>> {
+        todo!()
+    }
+    pub fn generic<const N: usize>(x: Foo<{ N }>) -> Mutex<u8> {
+        todo!()
+    }
     pub(crate) fn hidden(&self) -> Mutex<u8> {
         todo!()
     }
@@ -90,6 +150,10 @@ impl Shared {
 }
 pub type Alias = Arc<Mutex<u8>>;
 pub use std::sync::RwLock;
+pub use parking_lot::{
+    Mutex,
+    Once,
+};
 impl From<Mutex<u8>> for Shared {}
 // pub fn commented(&self) -> Mutex<u8>
 /// pub fn documented(&self) -> Mutex<u8>
@@ -99,10 +163,35 @@ pub enum Message {
     Plain(u8),
     Locked(Arc<Mutex<u8>>),
 }
+pub trait Locking {
+    fn lock(&self) -> &Mutex<u8>;
+}
+pub trait Counting {
+    fn count(&self) -> u8 { let lock = Mutex::new(0); 0 }
+}
+impl Deref for Engine {
+    type Target = Mutex<u8>;
+    fn deref(&self) -> &Mutex<u8> {
+        todo!()
+    }
+}
+impl Default for Engine {
+    fn default() -> Self { let lock = Mutex::new(0); todo!() }
+}
+type SharedFonts = Arc<Mutex<u8>>;
+pub(crate) type CrateFonts = RwLock<u8>;
+use std::sync::Mutex as Lock;
+use std::sync::{Arc, Mutex};
+use parking_lot::{Once, RwLock as Shared};
+pub struct Tuple(pub Arc<Mutex<u8>>);
+pub mod internals {
+    pub fn seam(system: &Mutex<u8>) {}
+}
 pub mod internal {
     pub fn seam(system: &Mutex<u8>) {}
 }
 #[cfg(test)]
+#[allow(dead_code)]
 mod tests {
     pub fn helper(system: &Mutex<u8>) {}
 }
@@ -117,48 +206,95 @@ mod tests {
             "inner",
             "handle",
             "guard",
+            "key",
+            "generic",
             "Alias",
             "use std::sync::RwLock",
+            "use parking_lot::{ Mutex, Once, }",
             "impl From<Mutex<u8>> for Shared",
             "Message",
+            "Locking",
+            "impl Deref for Engine",
+            "SharedFonts",
+            "CrateFonts",
+            "use std::sync::Mutex as Lock",
+            "use parking_lot::{Once, RwLock as Shared}",
+            "Tuple",
+            "seam",
         ]
     );
 }
 
-/// `(item, signature)` for each public item in `source` whose signature
-/// names a lock, in source order.
+/// What a scanned item begins with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Start {
+    /// `pub ` and the item, field or re-export after it.
+    Pub,
+    /// An `impl` header at the start of a line.
+    Impl,
+    /// A `type` or `use` at the start of a line, of any visibility.
+    Alias,
+}
+
+/// Words that open an item rather than name a field.
+const ITEM_KEYWORDS: &[&str] = &[
+    "fn", "struct", "enum", "type", "trait", "static", "const", "unsafe", "async", "extern", "use",
+    "mod", "impl",
+];
+
+/// Words skipped when reading an item's name.
+const NAME_SKIP: &[&str] = &[
+    "pub", "crate", "super", "self", "in", "fn", "struct", "enum", "type", "trait", "static",
+    "const", "unsafe", "async", "extern", "mut",
+];
+
+/// `(item, signature)` for each scanned item in `source` that names a lock,
+/// in source order.
 fn items_naming_a_lock(source: &str) -> Vec<(String, String)> {
     let code = public_code(source);
     let bytes = code.as_bytes();
-    let mut starts: Vec<(usize, bool)> = code
+    let mut starts: Vec<(usize, Start)> = code
         .match_indices("pub ")
         .filter(|(at, _)| *at == 0 || !is_ident(bytes[at - 1]))
-        .map(|(at, _)| (at, false))
+        .map(|(at, _)| (at, Start::Pub))
         .collect();
     // An `impl` header starts its line: one inside a signature
     // (`-> impl Iterator`) belongs to that signature.
     let mut line_start = 0;
     for line in code.split_inclusive('\n') {
-        let indent = line.len() - line.trim_start().len();
-        let rest = &line[indent..];
-        if rest.starts_with("impl")
-            && !rest[4..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
-        {
-            starts.push((line_start + indent, true));
+        let rest = line.trim_start();
+        let at = line_start + line.len() - rest.len();
+        let unrestricted = without_restricted_visibility(rest);
+        if starts_with_word(rest, "impl") {
+            starts.push((at, Start::Impl));
+        } else if starts_with_word(unrestricted, "type") || starts_with_word(unrestricted, "use") {
+            starts.push((at, Start::Alias));
         }
         line_start += line.len();
     }
-    starts.sort_unstable();
-    starts
-        .into_iter()
-        .filter_map(|(at, is_impl)| {
-            let signature = signature_at(&code[at..], is_impl);
-            LOCKS
-                .iter()
-                .any(|lock| signature.contains(lock))
-                .then(|| (item_name(&signature, is_impl), signature))
-        })
-        .collect()
+    starts.sort_unstable_by_key(|(at, _)| *at);
+    let mut covered = 0;
+    let mut hits = Vec::new();
+    for (at, start) in starts {
+        // A `pub` inside a scanned signature (a tuple struct's field) or a
+        // line inside a kept body is part of that item.
+        if at < covered {
+            continue;
+        }
+        let (signature, length) = signature_at(&code[at..], start);
+        covered = at + length;
+        let is_use =
+            start == Start::Alias && without_restricted_visibility(&signature).starts_with("use");
+        let hit = if is_use {
+            renames_a_lock(&signature)
+        } else {
+            LOCKS.iter().any(|lock| signature.contains(lock))
+        };
+        if hit {
+            hits.push((item_name(&signature, start), signature));
+        }
+    }
+    hits
 }
 
 /// `source` without comments, `pub mod internal` and `#[cfg(test)]`
@@ -178,9 +314,12 @@ fn public_code(source: &str) -> String {
             cfg_test = true;
             continue;
         }
+        if cfg_test && line.trim_start().starts_with("#[") {
+            continue;
+        }
         let module =
             line.starts_with("mod ") || (line.starts_with("pub") && line.contains(" mod "));
-        if module && line.ends_with('{') && (cfg_test || line.starts_with("pub mod internal")) {
+        if module && line.ends_with('{') && (cfg_test || line == "pub mod internal {") {
             skipping = true;
             cfg_test = false;
             continue;
@@ -192,56 +331,144 @@ fn public_code(source: &str) -> String {
     code
 }
 
-/// The signature starting at `code`: up to its body or `;`, or for a field
-/// up to the `,` or `}` that ends it. A `pub enum` keeps its body: its
-/// variants are public.
-fn signature_at(code: &str, is_impl: bool) -> String {
-    let code = code.replace("->", "  ").replace("=>", "  ");
-    let is_enum = code.starts_with("pub enum ");
-    let mut depth = 0i32;
-    let mut braces = 0i32;
-    let mut end = code.len();
-    for (index, byte) in code.bytes().enumerate() {
+/// The lines of `source`, outside comments and `#[cfg(test)]` modules, that
+/// name a lock, an atomic or a clock.
+fn forbidden_lines(source: &str) -> Vec<String> {
+    public_code(source)
+        .lines()
+        .filter(|line| ENGINE_FORBIDDEN.iter().any(|word| line.contains(word)))
+        .map(|line| line.trim().to_owned())
+        .collect()
+}
+
+/// The signature starting at `code`, and how many bytes it spans: an item
+/// up to its body or `;`, a field up to the `,` or `}` that ends it, at
+/// bracket depth 0 (a `use` up to its `;`). A `pub enum`, a `pub trait` or a trait `impl` keeps its
+/// body, with the bodies of the functions in it dropped.
+fn signature_at(code: &str, start: Start) -> (String, usize) {
+    let bytes = code.as_bytes();
+    let head: Vec<&str> = code.split_whitespace().take(3).collect();
+    let first = head.iter().find(|word| **word != "pub").map_or("", |word| {
+        word.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or("")
+    });
+    let is_field = start == Start::Pub && !ITEM_KEYWORDS.contains(&first);
+    let keeps_body = start == Start::Pub && (head.contains(&"enum") || head.contains(&"trait"));
+    // A `use` list's braces are brackets: `pub use a::{b, c};` ends at `;`.
+    let is_use = head.contains(&"use");
+    let mut signature = String::new();
+    let mut segment = 0;
+    let mut depth = 0usize;
+    let mut in_body = false;
+    let mut index = 0;
+    let end = loop {
+        let Some(&byte) = bytes.get(index) else {
+            break code.len();
+        };
+        // `->` and `=>` hold no bracket.
+        if matches!(byte, b'-' | b'=') && bytes.get(index + 1) == Some(&b'>') {
+            index += 2;
+            continue;
+        }
         match byte {
-            b'(' | b'[' | b'<' => depth += 1,
-            b')' | b']' | b'>' => depth -= 1,
-            b'{' if is_enum => braces += 1,
-            b'}' if is_enum => {
+            b'(' | b'[' => depth += 1,
+            b'{' if is_use => depth += 1,
+            b'}' if is_use => depth = depth.saturating_sub(1),
+            // A generic list follows a name or `::`; `a < b` is no bracket.
+            b'<' if index > 0 && (is_ident(bytes[index - 1]) || bytes[index - 1] == b':') => {
+                depth += 1;
+            }
+            b')' | b']' | b'>' => depth = depth.saturating_sub(1),
+            b'{' if depth == 0 && in_body => {
+                // A function body inside a kept body: code, not API.
+                signature.push_str(&code[segment..index]);
+                signature.push_str("{..}");
+                index = after_block(bytes, index);
+                segment = index;
+                continue;
+            }
+            b'{' if depth == 0 => {
+                let trait_impl = start == Start::Impl
+                    && code[..index].split_whitespace().any(|word| word == "for");
+                if !(keeps_body || trait_impl) {
+                    break index;
+                }
+                in_body = true;
+            }
+            b'}' if depth == 0 && in_body => break index + 1,
+            b';' if depth == 0 && !in_body => break index,
+            b',' | b'}' if depth == 0 && is_field => break index,
+            _ => {}
+        }
+        index += 1;
+    };
+    signature.push_str(&code[segment..end]);
+    (
+        signature.split_whitespace().collect::<Vec<_>>().join(" "),
+        end,
+    )
+}
+
+/// The index just past the `}` that closes the `{` at `open`.
+fn after_block(bytes: &[u8], open: usize) -> usize {
+    let mut braces = 0usize;
+    for (index, byte) in bytes.iter().enumerate().skip(open) {
+        match byte {
+            b'{' => braces += 1,
+            b'}' => {
                 braces -= 1;
                 if braces == 0 {
-                    end = index;
-                    break;
+                    return index + 1;
                 }
-            }
-            b'{' | b';' if !is_enum => {
-                end = index;
-                break;
-            }
-            b',' | b'}' if depth <= 0 && !is_impl && !is_enum => {
-                end = index;
-                break;
             }
             _ => {}
         }
     }
-    code[..end].split_whitespace().collect::<Vec<_>>().join(" ")
+    bytes.len()
+}
+
+/// Whether a `use` renames a lock (`Mutex as Lock`), which hides its name
+/// from every later signature.
+fn renames_a_lock(signature: &str) -> bool {
+    LOCKS.iter().any(|lock| {
+        signature.match_indices(lock).any(|(at, _)| {
+            signature[at..]
+                .trim_start_matches(|c: char| c.is_alphanumeric() || c == '_')
+                .starts_with(" as ")
+        })
+    })
 }
 
 /// The item's name: the identifier after its keywords, a field's name, or
-/// the whole of a `use` or `impl`.
-fn item_name(signature: &str, is_impl: bool) -> String {
-    if is_impl || signature.starts_with("pub use ") {
-        return signature.trim_start_matches("pub ").to_owned();
+/// the whole header of a `use` or `impl`.
+fn item_name(signature: &str, start: Start) -> String {
+    let header = signature.split(" {").next().unwrap_or(signature).trim();
+    let unrestricted = without_restricted_visibility(header.trim_start_matches("pub "));
+    if start == Start::Impl || unrestricted.starts_with("use ") {
+        return unrestricted.to_owned();
     }
-    let keywords = [
-        "pub", "fn", "struct", "enum", "type", "trait", "static", "const", "unsafe", "async",
-        "extern", "mut",
-    ];
-    signature
+    header
         .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .find(|word| !word.is_empty() && !keywords.contains(word))
+        .find(|word| !word.is_empty() && !NAME_SKIP.contains(word))
         .unwrap_or_default()
         .to_owned()
+}
+
+/// `line` without a leading `pub(..)`.
+fn without_restricted_visibility(line: &str) -> &str {
+    if line.starts_with("pub(")
+        && let Some(close) = line.find(')')
+    {
+        return line[close + 1..].trim_start();
+    }
+    line
+}
+
+/// Whether `text` starts with `word` as a whole word.
+fn starts_with_word(text: &str, word: &str) -> bool {
+    text.strip_prefix(word)
+        .is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
 }
 
 const fn is_ident(byte: u8) -> bool {
