@@ -24,7 +24,6 @@ use kui_frame::vsync::rate::NATIVE_PERIOD_PRECISION_DIVISOR;
 use kui_frame::{
     ActivityState, Clock, FrameDemand, FrameKind, LATCH_RESERVE, Lane, Produce, StageBudgets,
 };
-use wgpu::PresentMode;
 use winit::window::CursorGrabMode;
 
 use crate::damage::FullDamageReason;
@@ -242,9 +241,6 @@ pub struct FrameStep {
     /// the stale back buffer must be fully repainted). A resize already
     /// forces full damage, so this stays `None` for resizes.
     pub(super) pending_full_damage: Option<FullDamageReason>,
-    /// A present-mode change (`DisplayCapsChanged`) for the next snapshot; the
-    /// render thread reconfigures the surface before compositing.
-    pub(super) pending_present_mode: Option<PresentMode>,
     /// Lanes requested since the last produced frame (`RedrawSignal`, winit
     /// `RedrawRequested`, theme, accessibility, devtools). They force the next
     /// step to render even when no registration fires.
@@ -335,7 +331,6 @@ impl FrameStep {
                 FullDamageReason::InitialFrame,
             )),
             pending_full_damage: None,
-            pending_present_mode: None,
             requested: FrameDemand::EMPTY,
             input_consumed: false,
             retry_pending: false,
@@ -461,7 +456,6 @@ impl FrameStep {
         // Render-thread surface and damage mutations ride the frame they
         // apply to, ordered against it with no separate channel.
         snapshot.pending_geometry = pending_geometry;
-        snapshot.present_mode = self.pending_present_mode.take();
         snapshot.force_full_damage =
             full_damage_to_ride(pending_geometry.is_some(), self.pending_full_damage.take());
         // What the frame was for and what its step did, from bits the step
@@ -578,7 +572,6 @@ impl FrameStep {
             && !self.has_pending_marks()
             && self.pending_geometry.is_none()
             && self.pending_full_damage.is_none()
-            && self.pending_present_mode.is_none()
     }
 
     /// Marks already pending in the window's dirty registry (demand-api's

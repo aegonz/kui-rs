@@ -77,8 +77,7 @@ use crate::window::{
     WindowError, WindowHandle, WindowId, WindowInstancePolicy, WindowManager,
     WindowMonitorIdentity, WindowOpenRequest, WindowPhysicalPosition, WindowPhysicalSize,
     WindowPosition, WindowPresentation, WindowSceneDefinition, WindowSessionChangeHandler,
-    WindowSessionId, WindowSessionState, cache_display_info, next_present_caps,
-    poll_full_screen_exit, reread_display_caps,
+    WindowSessionId, WindowSessionState, cache_display_info,
 };
 
 /// The user event that wakes the winit host (H01).
@@ -198,12 +197,6 @@ pub struct AppHandler {
     /// handler shares that proxy's `Arc` and never clones the proxy. A
     /// window's death notice wakes the host through it.
     proxy: Arc<EventLoopProxy<HostWake>>,
-
-    /// Windows whose full-screen exit may complete with no window event:
-    /// at most the windows in full screen on an Adaptive-Sync external.
-    /// Empty otherwise. It allocates when a window first enters that state,
-    /// and keeps its capacity.
-    full_screen_exits: Vec<winit::window::WindowId>,
 }
 
 struct PendingWindowOpen {
@@ -350,7 +343,6 @@ impl AppHandler {
             session_observer,
             os_activity,
             proxy,
-            full_screen_exits: Vec::new(),
         }
     }
 
@@ -436,8 +428,8 @@ impl AppHandler {
             Arc::clone(&host_calls),
             accessibility_adapter,
         );
-        // S-05, S-06: the display's caps go to the task, and its native
-        // period seeds the window's period below.
+        // S-06: the display's native period seeds the window's period
+        // below.
         self.read_display(id);
 
         let (period, vsync) = window_vsync(&mut self.windows, id, &window, &wake);
@@ -1031,9 +1023,8 @@ fn window_vsync(
 
 /// Re-read the window's display into `last`, and log a `kui::display` line
 /// when a field changed. `Moved` fires for every step of a drag, so an
-/// unchanged display logs nothing. The present-mode predicate is derived
-/// from the cache by [`sync_present_caps`] (S-05), and the period seed
-/// reads it too (S-06). Returns whether the display changed.
+/// unchanged display logs nothing. The period seed reads the cache
+/// (S-06). Returns whether the display changed.
 fn log_display_change_if_new(window: &Window, last: &RefCell<Option<DisplayInfo>>) -> bool {
     if let Some(info) = DisplayInfo::for_window(window)
         && cache_display_info(last, info)
@@ -1050,44 +1041,6 @@ fn log_display_change_if_new(window: &Window, last: &RefCell<Option<DisplayInfo>
 fn note_display_changed(entry: &WindowEntry) {
     if let Some(wake) = &entry.wake {
         wake.note_display_changed();
-    }
-}
-
-/// Send `DisplayCapsChanged` when the window's variable-rate predicate
-/// changed, from the cached `DisplayInfo` and a fresh
-/// `fullscreen()` read. Returns whether the window has just started to
-/// wait on a full-screen exit, for the caller to pass to
-/// [`watch_full_screen_exit`].
-fn sync_present_caps(entry: &WindowEntry) -> bool {
-    let (send, started) = next_present_caps(
-        &entry.last_display_info,
-        &entry.present_caps,
-        entry.window.fullscreen().is_some(),
-    );
-    send_display_caps(entry, send);
-    started
-}
-
-/// Send a changed present-mode predicate to the window task.
-fn send_display_caps(entry: &WindowEntry, send: Option<bool>) {
-    if let Some(safe_for_immediate) = send {
-        let _ = entry
-            .event_tx
-            .send(WindowEvent::DisplayCapsChanged { safe_for_immediate });
-    }
-}
-
-/// Add `winit_id` to the windows whose full-screen exit `about_to_wait`
-/// re-reads, once. `watches_exit` can go true → false → true while the
-/// window is still listed (a resize reads windowed, then the window
-/// re-enters full screen before `about_to_wait` runs), so the push is
-/// guarded.
-fn watch_full_screen_exit(
-    full_screen_exits: &mut Vec<winit::window::WindowId>,
-    winit_id: winit::window::WindowId,
-) {
-    if !full_screen_exits.contains(&winit_id) {
-        full_screen_exits.push(winit_id);
     }
 }
 
@@ -1246,25 +1199,6 @@ impl ApplicationHandler<HostWake> for AppHandler {
     ///
     /// Handles app-level commands from the async runtime.
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        // winit clears full screen in windowDidExitFullScreen: with no
-        // window event, after the exit's last Resized. Re-read it here
-        // until it reads windowed, then re-send the predicate.
-        if !self.full_screen_exits.is_empty() {
-            let windows = &self.windows;
-            self.full_screen_exits.retain(|&winit_id| {
-                // A closed window leaves the list.
-                let Some(entry) = windows.get_entry_by_winit_id(winit_id) else {
-                    return false;
-                };
-                let (send, listed) = poll_full_screen_exit(
-                    &entry.last_display_info,
-                    &entry.present_caps,
-                    entry.window.fullscreen().is_some(),
-                );
-                send_display_caps(entry, send);
-                listed
-            });
-        }
         // Drain without re-arming; a pending wake then finds an empty queue.
         self.drain_commands(event_loop);
         // Close the windows whose UI thread has ended since (D4); an ending
@@ -1316,26 +1250,20 @@ impl AppHandler {
         make_host_calls(entry.host_calls.take(), entry.window.as_ref(), id);
     }
 
-    /// Read a new window's display into its entry and send the present-mode
-    /// predicate it implies (S-05). It runs after the window's surface is
-    /// created and before its vsync source is built, which seeds the period
-    /// from the cached display (S-06). The event is buffered on the
-    /// window's channel and drained by the task on startup.
+    /// Read a new window's display into its entry. It runs after the
+    /// window's surface is created and before its vsync source is built,
+    /// which seeds the period from the cached display (S-06).
     ///
     /// A window that is on no screen yet reads nothing: the cache stays
-    /// empty and nothing is sent, so the surface keeps its creation-time
-    /// mode and the period falls back to winit's rate or the default, until
+    /// empty and the period falls back to winit's rate or the default, until
     /// a move, a scale change or a later native-period change reads the
     /// display.
-    fn read_display(&mut self, id: WindowId) {
+    fn read_display(&self, id: WindowId) {
         let Some(entry) = self.windows.get(id) else {
             return;
         };
         // The window task, and its timings, do not exist yet.
         let _ = log_display_change_if_new(entry.window.as_ref(), &entry.last_display_info);
-        if sync_present_caps(entry) {
-            watch_full_screen_exit(&mut self.full_screen_exits, entry.window.id());
-        }
     }
 
     fn handle_command(&mut self, event_loop: &ActiveEventLoop, command: AppCommand) {
@@ -1418,15 +1346,9 @@ impl AppHandler {
                         ?native_period,
                         "the link's native period changed: re-reading the display"
                     );
-                    let (send, started) = reread_display_caps(
-                        DisplayInfo::for_window(entry.window.as_ref()),
-                        entry.window.fullscreen().is_some(),
-                        &entry.last_display_info,
-                        &entry.present_caps,
-                    );
-                    send_display_caps(entry, send);
-                    if started {
-                        watch_full_screen_exit(&mut self.full_screen_exits, entry.window.id());
+                    // A window on no screen keeps its cached display.
+                    if let Some(info) = DisplayInfo::for_window(entry.window.as_ref()) {
+                        cache_display_info(&entry.last_display_info, info);
                     }
                 }
             }
@@ -1517,11 +1439,6 @@ impl AppHandler {
         }
         self.notify_session_observer();
         let _ = entry.event_tx.send(WindowEvent::Resized { geometry });
-        // Full-screen enter and exit resize the window, and full screen
-        // decides the predicate on an Adaptive-Sync external (S-05).
-        if sync_present_caps(entry) {
-            watch_full_screen_exit(&mut self.full_screen_exits, entry.window.id());
-        }
     }
 
     fn handle_scale_factor_changed(
@@ -1576,15 +1493,11 @@ impl AppHandler {
             .send(WindowEvent::ScaleFactorChanged { geometry });
         // A scale-factor change almost always implies the window crossed
         // onto another monitor: refresh the display first, since the frame
-        // interval reads its native period (S-06), then re-send the
-        // present-mode predicate if it changed (S-05).
+        // interval reads its native period (S-06).
         if log_display_change_if_new(entry.window.as_ref(), &entry.last_display_info) {
             note_display_changed(entry);
         }
         send_frame_interval_if_changed(entry);
-        if sync_present_caps(entry) {
-            watch_full_screen_exit(&mut self.full_screen_exits, entry.window.id());
-        }
     }
 
     fn handle_redraw_requested(&self, id: WindowId) {
@@ -1645,18 +1558,14 @@ impl AppHandler {
         }
         self.notify_session_observer();
         // If the move took the window onto another monitor, the window
-        // task's frame interval and present mode are now stale: refresh the
-        // display first, since the frame interval reads its native period
-        // (S-06), then re-send the present-mode predicate if it changed
-        // (S-05). `Moved` fires for every step of a drag; only a changed
-        // interval or predicate is forwarded.
+        // task's frame interval is now stale: refresh the display first,
+        // since the frame interval reads its native period (S-06). `Moved`
+        // fires for every step of a drag; only a changed interval is
+        // forwarded.
         if log_display_change_if_new(entry.window.as_ref(), &entry.last_display_info) {
             note_display_changed(entry);
         }
         send_frame_interval_if_changed(entry);
-        if sync_present_caps(entry) {
-            watch_full_screen_exit(&mut self.full_screen_exits, entry.window.id());
-        }
     }
 
     fn handle_cursor_moved(&mut self, id: WindowId, position: PhysicalPosition<f64>) {

@@ -15,7 +15,7 @@ use super::WindowId;
 use crate::accessibility::AccessKitWinitAdapter;
 use crate::app::host_calls::HostCallCell;
 use crate::event::WindowEventTx;
-use crate::window::{DisplayInfo, PresentCaps};
+use crate::window::DisplayInfo;
 
 /// An entry in the window manager containing a window and its event channel.
 ///
@@ -68,10 +68,6 @@ pub(crate) struct WindowEntry {
     /// its scheduler was created with, then each `FrameIntervalChanged`
     /// that was delivered. An unchanged interval is not sent again.
     pub last_frame_interval: Cell<Option<Duration>>,
-
-    /// The variable-rate predicate last sent, and the full-screen exit
-    /// watch.
-    pub present_caps: Cell<PresentCaps>,
 
     /// Keeps a CV-driven window's shared CVDisplayLink registration on the
     /// display the window is on; `None` for the NSView link and the grid.
@@ -149,7 +145,6 @@ impl WindowManager {
                 accessibility_adapter,
                 last_display_info: RefCell::new(None),
                 last_frame_interval: Cell::new(None),
-                present_caps: Cell::new(PresentCaps::default()),
                 vsync_follower: None,
                 wake: None,
             },

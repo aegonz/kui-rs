@@ -309,8 +309,8 @@ pub(crate) use gpu_completion::FrameGpuCost;
 pub use gpu_completion::GpuCostSample;
 #[cfg(feature = "metrics")]
 pub(crate) use gpu_completion::{GpuCompletions, IN_FLIGHT as GPU_IN_FLIGHT};
+pub(crate) use surface::CLEAR_STYLE_COLOR;
 pub(crate) use surface::DrawablePresented;
-pub(crate) use surface::{CLEAR_STYLE_COLOR, select_present_mode};
 pub use surface::{
     RenderStageStamps, RetainedRenderScratch, SurfaceFrameOutcome, SurfaceFrameStatus,
     WindowSurface,

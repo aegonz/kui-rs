@@ -3,11 +3,10 @@
 //! On macOS the framework reads `NSScreen.maximumFramesPerSecond`
 //! (Monterey 12+) and `NSScreen.localizedName` directly via objc2-app-kit.
 //! On macOS it also reads `NSScreen.minimumRefreshInterval` and
-//! `maximumRefreshInterval` (macOS 12+) and `CGDisplayIsBuiltin`, which
-//! decide whether the window presents at a variable rate. On other
-//! platforms it reports whatever winit knows.
+//! `maximumRefreshInterval` (macOS 12+) and `CGDisplayIsBuiltin`. On
+//! other platforms it reports whatever winit knows.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::fmt;
 use std::time::Duration;
 
@@ -48,8 +47,7 @@ impl DisplayInfo {
     /// `true` when the panel advertises a maximum refresh rate above 60 Hz.
     ///
     /// A logging aid only (the `kui::display` line): it calls a fixed
-    /// 144 Hz external "high refresh", so the present mode reads
-    /// [`Self::presents_at_variable_rate`] instead (ADR-046 decision 30).
+    /// 144 Hz external "high refresh". The present mode does not read it.
     #[must_use]
     pub fn is_high_refresh_capable(&self) -> bool {
         matches!(self.max_refresh_millihertz, Some(mhz) if mhz > 60_000)
@@ -69,18 +67,6 @@ impl DisplayInfo {
     #[must_use]
     pub fn is_variable_refresh(&self) -> bool {
         self.screen_rates().is_variable_refresh()
-    }
-
-    /// Whether a window presents at a variable rate here: a
-    /// variable-refresh built-in panel, or full screen on any
-    /// variable-refresh display. Since 2026-11-18 (sitting 2) it no
-    /// longer chooses the present mode: the low-latency profile takes
-    /// Immediate on every display. Adaptive-Sync scheduling applies only to
-    /// full-screen apps, so a windowed window on an Adaptive-Sync external
-    /// is composited at the mode's fixed rate.
-    #[must_use]
-    pub fn presents_at_variable_rate(&self, full_screen: bool) -> bool {
-        self.is_variable_refresh() && (self.built_in || full_screen)
     }
 
     /// What NSScreen reported, in the units of `kui_frame`'s rate helpers.
@@ -239,44 +225,6 @@ impl DisplayInfo {
     }
 }
 
-/// The present-mode predicate a window last sent, and whether it waits on
-/// a full-screen exit (ADR-046 decision 30).
-///
-/// winit 0.30.13 sets `fullscreen()` at `windowWillEnterFullScreen:`, before
-/// the enter's resizes, but clears it only at `windowDidExitFullScreen:`,
-/// after the exit's resizes, and sends no window event then. So the exit's
-/// last `Resized` still reads full screen. While full screen decides the
-/// predicate (a variable-refresh display that is not built in), the host
-/// re-reads it at every `about_to_wait` until it reads windowed.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct PresentCaps {
-    /// The `safe_for_immediate` last sent in `DisplayCapsChanged`.
-    sent: Option<bool>,
-    /// Whether the window reads full screen on a display where that decides
-    /// the predicate.
-    watch_exit: bool,
-}
-
-impl PresentCaps {
-    /// Record the window's display and full-screen state. Returns the
-    /// `safe_for_immediate` to send when it differs from the last one sent.
-    pub(crate) fn observe(&mut self, info: &DisplayInfo, full_screen: bool) -> Option<bool> {
-        self.watch_exit = full_screen && info.is_variable_refresh() && !info.built_in;
-        let safe = info.presents_at_variable_rate(full_screen);
-        if self.sent == Some(safe) {
-            return None;
-        }
-        self.sent = Some(safe);
-        Some(safe)
-    }
-
-    /// Whether the host must re-read full screen at `about_to_wait`: the
-    /// exit may complete with no window event.
-    pub(crate) const fn watches_exit(&self) -> bool {
-        self.watch_exit
-    }
-}
-
 /// Store `info` as a window's cached display when a field changed. Returns
 /// whether it did.
 pub(crate) fn cache_display_info(cached: &RefCell<Option<DisplayInfo>>, info: DisplayInfo) -> bool {
@@ -285,58 +233,6 @@ pub(crate) fn cache_display_info(cached: &RefCell<Option<DisplayInfo>>, info: Di
     }
     *cached.borrow_mut() = Some(info);
     true
-}
-
-/// Re-derive a window's present-mode predicate from its cached display and
-/// `full_screen` (ADR-046 decision 30). Returns the `safe_for_immediate` to
-/// send when it changed, and whether the window has just started to wait on
-/// a full-screen exit. Nothing before the display is known.
-pub(crate) fn next_present_caps(
-    cached: &RefCell<Option<DisplayInfo>>,
-    caps: &Cell<PresentCaps>,
-    full_screen: bool,
-) -> (Option<bool>, bool) {
-    let info = cached.borrow();
-    let Some(info) = info.as_ref() else {
-        return (None, false);
-    };
-    let mut state = caps.get();
-    let watched = state.watches_exit();
-    let send = state.observe(info, full_screen);
-    caps.set(state);
-    (send, state.watches_exit() && !watched)
-}
-
-/// The host's answer to `AppCommand::NativePeriodChanged` (S-05), without
-/// the window: cache the display it re-read (`fresh`; `None` when the
-/// window is on no screen, which keeps the cached one), then re-derive
-/// the predicate. Returns what [`next_present_caps`] returns.
-pub(crate) fn reread_display_caps(
-    fresh: Option<DisplayInfo>,
-    full_screen: bool,
-    cached: &RefCell<Option<DisplayInfo>>,
-    caps: &Cell<PresentCaps>,
-) -> (Option<bool>, bool) {
-    if let Some(info) = fresh {
-        cache_display_info(cached, info);
-    }
-    next_present_caps(cached, caps, full_screen)
-}
-
-/// One `about_to_wait` re-read of a window that waits on a full-screen
-/// exit, which reads `full_screen` now. While it still reads full screen it
-/// stays listed and nothing is sent; once it reads windowed, the predicate
-/// is re-derived and it leaves the list. Returns the `safe_for_immediate`
-/// to send, and whether the window stays listed.
-pub(crate) fn poll_full_screen_exit(
-    cached: &RefCell<Option<DisplayInfo>>,
-    caps: &Cell<PresentCaps>,
-    full_screen: bool,
-) -> (Option<bool>, bool) {
-    if full_screen {
-        return (None, true);
-    }
-    (next_present_caps(cached, caps, false).0, false)
 }
 
 #[cfg(test)]
@@ -374,37 +270,23 @@ mod tests {
         assert!(display(120, 10, true).is_high_refresh_capable());
         assert!(!display(60, 60, false).is_high_refresh_capable());
         assert!(!rate_only(None).is_high_refresh_capable());
-        // Why it does not pick the present mode: a fixed 144 Hz external
-        // is "high refresh" but presents at a fixed rate.
+        // A fixed 144 Hz external is "high refresh" without being
+        // variable-refresh.
         assert!(display(144, 144, false).is_high_refresh_capable());
-        assert!(!display(144, 144, false).presents_at_variable_rate(true));
+        assert!(!display(144, 144, false).is_variable_refresh());
     }
 
     #[test]
-    fn only_a_built_in_panel_or_full_screen_presents_at_a_variable_rate() {
-        // ProMotion (10 to 120 Hz, built in): windowed and in full screen.
-        let promotion = display(120, 10, true);
-        assert!(promotion.is_variable_refresh());
-        assert!(promotion.presents_at_variable_rate(false));
-        assert!(promotion.presents_at_variable_rate(true));
-        // An Adaptive-Sync external (48 to 144 Hz): only in full screen,
-        // because Adaptive-Sync scheduling applies only to full-screen apps.
-        let external = display(144, 48, false);
-        assert!(external.is_variable_refresh());
-        assert!(!external.presents_at_variable_rate(false));
-        assert!(external.presents_at_variable_rate(true));
-        // Fixed 60, 144 and 240 Hz displays never do, built in or not.
+    fn only_a_refresh_range_is_variable_refresh() {
+        // ProMotion (10 to 120 Hz) and an Adaptive-Sync external (48 to
+        // 144 Hz) are; fixed 60, 144 and 240 Hz displays are not.
+        assert!(display(120, 10, true).is_variable_refresh());
+        assert!(display(144, 48, false).is_variable_refresh());
         for hz in [60, 144, 240] {
-            for built_in in [false, true] {
-                let fixed = display(hz, hz, built_in);
-                assert!(!fixed.is_variable_refresh(), "{hz} Hz");
-                for full_screen in [false, true] {
-                    assert!(!fixed.presents_at_variable_rate(full_screen), "{hz} Hz");
-                }
-            }
+            assert!(!display(hz, hz, false).is_variable_refresh(), "{hz} Hz");
         }
         // Nothing known: fixed.
-        assert!(!rate_only(Some(120_000)).presents_at_variable_rate(true));
+        assert!(!rate_only(Some(120_000)).is_variable_refresh());
     }
 
     #[test]
@@ -436,131 +318,13 @@ mod tests {
     }
 
     #[test]
-    fn a_full_screen_exit_that_completes_after_the_last_resize_restores_fifo() {
-        // winit sets full screen before the enter's resizes but clears it
-        // after the exit's, with no event; the host re-reads it at
-        // about_to_wait while `watches_exit` holds.
-        let external = display(144, 48, false);
-        let mut caps = PresentCaps::default();
-        // Windowed on an Adaptive-Sync external: Fifo.
-        assert_eq!(caps.observe(&external, false), Some(false));
-        assert!(!caps.watches_exit());
-        // windowWillEnterFullScreen:, then the enter's resizes.
-        assert_eq!(caps.observe(&external, true), Some(true));
-        assert_eq!(caps.observe(&external, true), None);
-        assert!(caps.watches_exit());
-        // windowWillExitFullScreen:, then the exit's last resize while
-        // fullscreen() still reads Some: nothing changes yet.
-        assert_eq!(caps.observe(&external, true), None);
-        assert!(caps.watches_exit(), "about_to_wait keeps re-reading");
-        // windowDidExitFullScreen: clears it with no event; the next
-        // about_to_wait reads windowed and restores Fifo.
-        assert_eq!(caps.observe(&external, false), Some(false));
-        assert!(!caps.watches_exit());
-        assert_eq!(caps.observe(&external, false), None, "sent once");
-    }
-
-    #[test]
-    fn full_screen_is_watched_only_where_it_decides_the_predicate() {
-        // The ProMotion panel presents at a variable rate either way.
-        let mut caps = PresentCaps::default();
-        assert_eq!(caps.observe(&display(120, 10, true), true), Some(true));
-        assert!(!caps.watches_exit());
-        // A fixed 144 Hz display never does.
-        let mut caps = PresentCaps::default();
-        assert_eq!(caps.observe(&display(144, 144, false), true), Some(false));
-        assert!(!caps.watches_exit());
-    }
-
-    #[test]
-    fn a_native_period_change_rereads_the_display_and_flips_the_predicate() {
-        // S-05: the ProMotion panel set to a fixed 60 Hz in System
-        // Settings. winit sends no event; the link's native period moves
-        // from 8.33 to 16.67 ms, and the window task sends
-        // NativePeriodChanged once.
+    fn the_display_cache_stores_only_a_changed_display() {
         let cached = RefCell::new(None);
-        let caps = Cell::new(PresentCaps::default());
-        // create_window: the panel at 10 to 120 Hz, windowed: variable rate.
-        assert!(cache_display_info(&cached, display(120, 10, true)));
-        assert_eq!(
-            next_present_caps(&cached, &caps, false),
-            (Some(true), false)
-        );
-        // NativePeriodChanged: the host re-reads a fixed 60 Hz panel.
+        let panel = display(120, 10, true);
+        assert!(cache_display_info(&cached, panel.clone()));
+        assert!(!cache_display_info(&cached, panel), "unchanged: not stored");
         let fixed = display(60, 60, true);
-        assert_eq!(
-            reread_display_caps(Some(fixed.clone()), false, &cached, &caps),
-            (Some(false), false)
-        );
+        assert!(cache_display_info(&cached, fixed.clone()));
         assert_eq!(cached.borrow().as_ref(), Some(&fixed));
-        // The same mode read again, or no screen, sends nothing.
-        assert_eq!(
-            reread_display_caps(Some(fixed), false, &cached, &caps),
-            (None, false)
-        );
-        assert_eq!(
-            reread_display_caps(None, false, &cached, &caps),
-            (None, false)
-        );
-        // Back to ProMotion: Immediate again.
-        assert_eq!(
-            reread_display_caps(Some(display(120, 10, true)), false, &cached, &caps),
-            (Some(true), false)
-        );
-    }
-
-    #[test]
-    fn the_cache_and_the_exit_watch_report_only_what_changed() {
-        let cached = RefCell::new(None);
-        let caps = Cell::new(PresentCaps::default());
-        let external = display(144, 48, false);
-        // The same display read again is not a change.
-        assert!(cache_display_info(&cached, external.clone()));
-        assert!(!cache_display_info(&cached, external.clone()));
-        // A window on no screen keeps the display it was last read on.
-        assert_eq!(
-            reread_display_caps(None, false, &cached, &caps),
-            (Some(false), false)
-        );
-        assert_eq!(cached.borrow().as_ref(), Some(&external));
-        // Full screen on an Adaptive-Sync external starts the exit watch
-        // once; further reads in full screen do not start it again.
-        assert_eq!(next_present_caps(&cached, &caps, true), (Some(true), true));
-        assert_eq!(next_present_caps(&cached, &caps, true), (None, false));
-        assert!(caps.get().watches_exit());
-        // The exit ends the watch, and the next full-screen enter starts
-        // it again.
-        assert_eq!(
-            next_present_caps(&cached, &caps, false),
-            (Some(false), false)
-        );
-        assert_eq!(next_present_caps(&cached, &caps, true), (Some(true), true));
-    }
-
-    #[test]
-    fn the_exit_watch_polls_until_the_window_reads_windowed() {
-        let cached = RefCell::new(None);
-        let caps = Cell::new(PresentCaps::default());
-        assert!(cache_display_info(&cached, display(144, 48, false)));
-        assert_eq!(next_present_caps(&cached, &caps, true), (Some(true), true));
-        // The exit's last resize has come and gone, and the window still
-        // reads full screen: it stays listed, and nothing is sent.
-        assert_eq!(poll_full_screen_exit(&cached, &caps, true), (None, true));
-        // It reads windowed: Fifo goes back, and it leaves the list.
-        assert_eq!(
-            poll_full_screen_exit(&cached, &caps, false),
-            (Some(false), false)
-        );
-        assert!(!caps.get().watches_exit());
-        // Listed again once windowed, it leaves the list and sends nothing.
-        assert_eq!(poll_full_screen_exit(&cached, &caps, false), (None, false));
-    }
-
-    #[test]
-    fn nothing_is_sent_before_the_display_is_known() {
-        let cached = RefCell::new(None);
-        let caps = Cell::new(PresentCaps::default());
-        assert_eq!(next_present_caps(&cached, &caps, true), (None, false));
-        assert_eq!(caps.get(), PresentCaps::default());
     }
 }

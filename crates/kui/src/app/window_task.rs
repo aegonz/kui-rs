@@ -55,14 +55,12 @@ use kui_frame::{
     LinkSink, Produce, SchedulerConfig, SchedulerEvent, TickArrival, VsyncSource,
 };
 
-use wgpu::PresentMode;
-
 use crate::component::{EventTimestamp, InputEvent};
 use crate::damage::FullDamageReason;
 use crate::event::{
     AppCommandTx, CoalescedWindowEventDrain, TryRecvError, WindowEvent, WindowEventRx,
 };
-use crate::graphics::{Compositor, GpuCostSample, WindowSurface, select_present_mode};
+use crate::graphics::{Compositor, GpuCostSample, WindowSurface};
 use crate::layout::Size;
 use crate::metrics::metrics;
 use crate::platform::{OsActivity, OsActivityCell};
@@ -152,7 +150,6 @@ pub(crate) struct WindowTaskParts {
     pub session_id: WindowSessionId,
     pub host_calls: Arc<HostCallCell>,
     pub render_thread: RenderThread,
-    pub available_present_modes: Vec<PresentMode>,
     pub container: ViewContainer,
     pub event_rx: WindowEventRx,
     pub wake: Arc<WakeSlot>,
@@ -204,12 +201,6 @@ pub struct WindowTask {
     /// One production step: container, render thread and staged frame state.
     step: FrameStep,
 
-    /// Present modes the surface advertised at creation (captured before the
-    /// compositor moved to the render thread). The UI thread reads these to
-    /// re-derive the present mode on `DisplayCapsChanged`, which rides the
-    /// next snapshot to the render thread.
-    available_present_modes: Vec<PresentMode>,
-
     /// Receiver for events from the main thread.
     event_rx: WindowEventRx,
 
@@ -254,15 +245,6 @@ pub struct WindowTask {
 
     /// Latency/event-drain policy for this window.
     latency_profile: LatencyProfile,
-
-    /// Whether this window requested low-latency present mode.
-    ///
-    /// Mirrors `latency_profile.low_latency_present_mode()` at construction
-    /// and is used by `DisplayCapsChanged` handling to pick the present mode
-    /// whenever the host sends a changed present-mode predicate: after a
-    /// change of the window's display, of its full-screen state, or of the
-    /// display's mode.
-    low_latency: bool,
 
     /// Keeps this window's FrameTimings discoverable through
     /// `kui::metrics::window_timings` for the window's lifetime. Dropping it
@@ -464,10 +446,6 @@ impl WindowTask {
             default_font_family,
         );
         let compositor = Compositor::new(surface, size, text_measurer);
-        // Capture the surface's advertised present modes before the
-        // compositor moves to the render thread — the UI thread can no
-        // longer query the surface once it has crossed the boundary.
-        let available_present_modes = compositor.available_present_modes().to_vec();
         #[cfg(feature = "metrics")]
         let timings = Arc::new(crate::metrics::WindowTimings::new(
             session_id,
@@ -490,7 +468,6 @@ impl WindowTask {
             session_id,
             host_calls,
             render_thread,
-            available_present_modes,
             container,
             event_rx,
             wake,
@@ -517,7 +494,6 @@ impl WindowTask {
     /// first frame; a window that waits for its visibility report produces it
     /// when the report arrives.
     pub(crate) fn from_parts(parts: WindowTaskParts) -> Self {
-        let low_latency = parts.latency_profile.low_latency_present_mode();
         let tick_arrival = parts.link.tick_arrival();
         let mut scheduler = window_scheduler(parts.period, tick_arrival);
         // wgpu refuses a drawable until the system reports the window
@@ -566,9 +542,7 @@ impl WindowTask {
             activity,
             os_activity: parts.os_activity,
             os_seen: OsActivity::default(),
-            available_present_modes: parts.available_present_modes,
             latency_profile: parts.latency_profile,
-            low_latency,
             #[cfg(feature = "metrics")]
             _timings_registration: crate::metrics::register_window_timings(&parts.timings),
             #[cfg(feature = "metrics")]
@@ -1505,16 +1479,6 @@ impl WindowTask {
                 self.scheduler.observe(SchedulerEvent::Period(interval));
                 self.link.set_period(interval);
             }
-            WindowEvent::DisplayCapsChanged { .. } => {
-                // No demand (audit J11c): the staged mode rides the next frame
-                // produced for any other reason. The predicate no longer
-                // decides the mode: the low-latency profile takes Immediate
-                // on every display (ADR-046 decision 30, amended 2026-11-18).
-                self.step.pending_present_mode = Some(select_present_mode(
-                    &self.available_present_modes,
-                    self.low_latency,
-                ));
-            }
             WindowEvent::Input(ref input) => {
                 match input {
                     InputEvent::WindowFocusGained { .. } => self.set_key(true),
@@ -1728,7 +1692,6 @@ mod tests {
     use super::*;
     use crate::event::WindowGeometry;
     use crate::render::PendingWindowGeometry;
-    use wgpu::PresentMode;
 
     #[cfg(feature = "devtools")]
     #[test]
@@ -1749,26 +1712,6 @@ mod tests {
             Some(DevtoolsCursorAction::Move(_)),
         ));
         assert!(devtools_cursor_action(&DevtoolsCommand::WindowFocus { focused: false }).is_none());
-    }
-
-    // -----------------------------------------------------------------------
-    // select_present_mode (wiring — verifies DisplayCapsChanged calls through)
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn select_present_mode_picks_vsync_when_balanced() {
-        let modes = [PresentMode::AutoVsync, PresentMode::Immediate];
-        // low_latency = false → always vsync.
-        let mode = select_present_mode(&modes, false);
-        assert_ne!(mode, PresentMode::Immediate);
-    }
-
-    #[test]
-    fn select_present_mode_falls_back_when_immediate_unavailable() {
-        // Immediate not in the list → must fall through to vsync.
-        let modes = [PresentMode::AutoVsync, PresentMode::Fifo];
-        let mode = select_present_mode(&modes, true);
-        assert_ne!(mode, PresentMode::Immediate);
     }
 
     #[test]
@@ -1955,43 +1898,6 @@ mod tests {
         assert_eq!(backoff.fail_first_frame(now, period), now + period);
     }
 
-    /// ADR-046 decision 30, amended 2026-11-18: the low-latency profile presents with
-    /// Immediate on every display whose surface offers it, whether the
-    /// window presents at a variable or a fixed rate; Balanced stays on
-    /// vsync. Rows: the advertised modes, then the mode staged for
-    /// `LowLatency` and for `Balanced`.
-    #[test]
-    fn display_caps_stage_immediate_for_low_latency_on_every_display() {
-        use PresentMode::{AutoVsync, Fifo, Immediate, Mailbox};
-        let table: [(&[PresentMode], PresentMode, PresentMode); 4] = [
-            // Metal advertises exactly these two.
-            (&[Fifo, Immediate], Immediate, Fifo),
-            (&[Fifo, Mailbox, Immediate], Mailbox, Fifo),
-            (&[AutoVsync, Fifo], AutoVsync, AutoVsync),
-            (&[Fifo], Fifo, Fifo),
-        ];
-        for (modes, low_latency, balanced) in table {
-            for (profile, expected) in [
-                (LatencyProfile::LowLatency, low_latency),
-                (LatencyProfile::Balanced, balanced),
-            ] {
-                for safe_for_immediate in [false, true] {
-                    let mut rig = Rig::with_profile(profile);
-                    rig.task.available_present_modes = modes.to_vec();
-                    rig.task.process_event(
-                        WindowEvent::DisplayCapsChanged { safe_for_immediate },
-                        Instant::now(),
-                    );
-                    assert_eq!(
-                        rig.task.step.pending_present_mode,
-                        Some(expected),
-                        "{profile:?} {modes:?} variable rate: {safe_for_immediate}"
-                    );
-                }
-            }
-        }
-    }
-
     const PERIOD: Duration = Duration::from_millis(8);
 
     /// A window task with no window, no GPU and no link, which never runs
@@ -2048,7 +1954,6 @@ mod tests {
                 session_id,
                 host_calls: HostCallCell::counting(id).0,
                 render_thread,
-                available_present_modes: vec![PresentMode::Fifo],
                 container,
                 event_rx,
                 wake: Arc::clone(&wake),

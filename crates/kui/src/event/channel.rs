@@ -176,9 +176,6 @@ enum QueueCoalesceKey {
     /// current monitor refresh rate. Coalesces because only the most
     /// recent monitor wins; intermediate values are stale.
     FrameInterval,
-    /// Display capability snapshot — only the newest matters; rapid drags
-    /// across multiple monitors collapse to the final state.
-    DisplayCaps,
 }
 
 /// Wakes a receiver that polls with `try_recv` instead of awaiting: the
@@ -761,18 +758,6 @@ pub enum WindowEvent {
         /// for 60 Hz, `Duration::from_micros(8_333)` for 120 Hz).
         interval: std::time::Duration,
     },
-
-    /// Whether the window presents at a variable rate changed (a move to
-    /// another display, a full-screen change, a mode change).
-    ///
-    /// Since ADR-046 decision 30 was amended on 2026-11-18 the predicate no
-    /// longer chooses the present mode: the window task re-derives the same
-    /// mode from the surface's modes and the latency profile.
-    DisplayCapsChanged {
-        /// `DisplayInfo::presents_at_variable_rate` for the window's
-        /// display and full-screen state.
-        safe_for_immediate: bool,
-    },
 }
 
 /// Sender half of a per-window event channel.
@@ -804,7 +789,6 @@ fn window_event_coalesce_key(event: &WindowEvent) -> Option<QueueCoalesceKey> {
         WindowEvent::RedrawRequested => Some(QueueCoalesceKey::Redraw),
         WindowEvent::Input(InputEvent::MouseMoved { .. }) => Some(QueueCoalesceKey::PointerMove),
         WindowEvent::FrameIntervalChanged { .. } => Some(QueueCoalesceKey::FrameInterval),
-        WindowEvent::DisplayCapsChanged { .. } => Some(QueueCoalesceKey::DisplayCaps),
         WindowEvent::Input(_)
         | WindowEvent::PointerSignal(_)
         | WindowEvent::PointerGesture(_)
