@@ -16,6 +16,7 @@ use kui_records::{DeltaFlags, FrameDelta, KindId, Run, SegmentWrite};
 
 pub(crate) use rows::Rows;
 use slab::Blocks;
+pub(crate) use slab::MAX_RECORDS;
 
 use crate::upload::Sink;
 
@@ -24,6 +25,8 @@ const QUAD_SIZE: u64 = KindId::Quad.record_size() as u64;
 /// One range of the quad slab to draw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DrawRange {
+    /// The first record, which is the draw's first instance: below
+    /// [`MAX_RECORDS`], so its bit 31 stays free for a wrap row.
     pub(crate) first: u32,
     pub(crate) count: u32,
 }
