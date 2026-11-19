@@ -1,10 +1,10 @@
 //! Quads against tiny-skia through `kui-oracle`: radii, borders, snapping,
-//! shadows, and painter's order with lines. Every scene runs at 1x and 2x.
-//! Needs the Metal adapter; never skipped.
+//! shadows, turned and stretched rows, and painter's order with lines.
+//! Every scene runs at 1x and 2x. Needs the Metal adapter; never skipped.
 
 mod common;
 
-use common::{OracleScene, root_row};
+use common::{OracleScene, quarter_turn_row, root_row, turned_row};
 use kui_oracle::{Item, OracleReport, OracleTolerance};
 use kui_records::{LineCap, LineRec, Paint, PaletteEntry, QuadRec, RowIndex, flags};
 use kui_types::Color;
@@ -34,6 +34,10 @@ fn scene(width: u32, height: u32, scale: f32, dx: f32, dy: f32) -> OracleScene {
 
 fn quad(rect: [f32; 4], fill: Paint) -> QuadRec {
     QuadRec::new(rect, fill, RowIndex::ZERO)
+}
+
+fn row(index: u32) -> RowIndex {
+    RowIndex::new(index).expect("a small index")
 }
 
 /// Every scale's report folded into one, failing on the first that fails.
@@ -73,9 +77,23 @@ fn quad_fill_and_radii() {
                     .with_radii([1.0, 30.0, 5.0, 15.0]),
                 // The 145k scene's cell: 2 x 2.4 pt, radius 1 pt.
                 quad([100.25, 40.5, 102.27, 42.89], Paint::slot(1)).with_radii([1.0; 4]),
+                // Thin pills: their ends are arcs under a pixel across.
+                quad([60.0, 114.3, 80.0, 115.1], Paint::slot(4)).with_radii([0.4; 4]),
+                quad([85.17, 116.6, 110.3, 117.2], Paint::slot(1)).with_radii([0.3; 4]),
             ]
             .map(Item::Quad),
         );
+        // Dots and sub-pixel rounded rects at eight fractional offsets: a
+        // shape under a pixel covers less than its arcs' half planes.
+        scene.push((0..8).flat_map(|i| {
+            let f = i as f32 * 0.125 + 0.06;
+            let x = 4.0 + i as f32 * 5.0 + f;
+            [
+                quad([x, 113.0 + f, x + 0.6, 113.6 + f], Paint::slot(4)).with_radii([0.3; 4]),
+                quad([x, 116.3 - f, x + 0.9, 117.0 - f], Paint::slot(1)).with_radii([0.3; 4]),
+            ]
+            .map(Item::Quad)
+        }));
         scene
     });
 }
@@ -155,7 +173,7 @@ fn quad_snap_exact() {
 #[test]
 fn quad_shadow() {
     check("quad_shadow", OracleTolerance::SHADOW, |scale| {
-        let mut scene = scene(200, 140, scale, 0.0, 0.0);
+        let mut scene = scene(220, 240, scale, 0.0, 0.0);
         let shadow = |rect, sigma, spread| {
             QuadRec::shadow(rect, Paint::slot(1), sigma, spread, RowIndex::ZERO)
         };
@@ -168,9 +186,75 @@ fn quad_shadow() {
                 shadow([100.0, 85.0, 180.0, 125.0], 4.0, 1.0)
                     .with_radii([6.0; 4])
                     .with_common_flags(flags::PIXEL_FIXED),
+                // Rounded on top only, by half the height, under a blur of
+                // a third of it: each half of the box keeps its own radii.
+                shadow([30.0, 165.0, 90.0, 195.0], 10.0, 0.0).with_radii([15.0, 15.0, 0.0, 0.0]),
+                // Rounded on one side only.
+                shadow([120.0, 160.0, 190.0, 205.0], 8.0, 0.0).with_radii([0.0, 22.0, 22.0, 0.0]),
             ]
             .map(Item::Quad),
         );
+        scene
+    });
+}
+
+#[test]
+fn quad_turned_and_stretched() {
+    // Rows that turn and stretch: the frame's axes, the arc kernel off the
+    // device's axes, and radii and borders scaled by the smaller axis scale.
+    check("quad_turned_and_stretched", OracleTolerance::SDF_EDGES, |scale| {
+        let mut scene = scene(300, 210, scale, 0.0, 0.0);
+        scene.rows.extend([
+            turned_row(scale, scale, 30.0, 60.0 * scale, 8.0 * scale),
+            turned_row(1.5 * scale, scale, 0.0, 150.0 * scale, 8.0 * scale),
+            turned_row(1.25 * scale, 0.8 * scale, -20.0, 160.0 * scale, 140.0 * scale),
+        ]);
+        let mut items = Vec::new();
+        for index in 1..=3 {
+            let under = |rect, fill| QuadRec::new(rect, fill, row(index));
+            items.extend([
+                under([0.0, 0.0, 50.0, 30.0], Paint::slot(1)).with_radii([10.0, 2.0, 6.0, 0.0]),
+                under([5.3, 40.6, 60.1, 70.2], Paint::slot(4))
+                    .with_radii([8.0; 4])
+                    .with_border(Paint::slot(3), 3.0),
+                under([66.0, 4.0, 90.5, 64.0], Paint::slot(2))
+                    .with_radii([4.0, 12.0, 0.0, 12.0])
+                    .with_border(Paint::slot(1), 2.0)
+                    .with_common_flags(flags::PIXEL_FIXED),
+                under([20.2, 75.4, 21.1, 76.2], Paint::slot(2)).with_radii([0.3; 4]),
+            ]);
+        }
+        scene.push(items.into_iter().map(Item::Quad));
+        scene
+    });
+}
+
+#[test]
+fn quad_snap_quarter_turns() {
+    // Snapped quads under a quarter, a half and a three-quarter turn: the
+    // device box's extents swap with the frame's axes, and the result is
+    // exact. Dyadic values keep both sides' arithmetic exact.
+    check("quad_snap_quarter_turns", OracleTolerance::EXACT, |scale| {
+        let mut scene = scene(200, 140, scale, 0.0, 0.0);
+        scene.rows.extend([
+            quarter_turn_row(1, scale, 60.5 * scale, 4.25 * scale),
+            quarter_turn_row(2, scale, 130.25 * scale, 64.5 * scale),
+            quarter_turn_row(3, scale, 140.5 * scale, 70.75 * scale),
+        ]);
+        let mut items = Vec::new();
+        for index in 1..=3 {
+            let under = |rect, fill| QuadRec::new(rect, fill, row(index));
+            items.extend(
+                [
+                    under([0.0, 0.0, 50.0, 30.0], Paint::slot(1)),
+                    under([5.25, 4.75, 17.5, 12.0], Paint::slot(3)),
+                    under([20.5, 8.25, 44.0, 26.75], Paint::slot(4))
+                        .with_border(Paint::slot(2), 2.5),
+                ]
+                .map(|q| Item::Quad(q.with_common_flags(flags::SNAP))),
+            );
+        }
+        scene.push(items);
         scene
     });
 }

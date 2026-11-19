@@ -1,12 +1,14 @@
 //! Ten thousand frames of random edits drawn incrementally equal a fresh
-//! window fed the same scene whole. Needs the Metal adapter; never skipped.
+//! window fed the same scene whole: segments of quads, of lines and of
+//! both interleaved, whose mix, counts, keys and rows change. Needs the
+//! Metal adapter; never skipped.
 
 mod common;
 
 use common::{Rng, busy_pass, differing};
 use kui_records::{
-    DeltaFlags, FrameDelta, Layer, Paint, PaletteEntry, PropId, QuadRec, RowIndex, RowKind,
-    RowLocal, SegmentHeader, SegmentId, flags,
+    DeltaFlags, FrameDelta, Layer, LineCap, LineRec, Paint, PaletteEntry, PropId, QuadRec,
+    RowIndex, RowKind, RowLocal, SegmentHeader, SegmentId, flags,
 };
 use kui_render::WindowConfig;
 use kui_types::Color;
@@ -19,9 +21,35 @@ const PALETTE: usize = 8;
 const FRAMES: u32 = 10_000;
 const CHECK_EVERY: u32 = 100;
 
+/// A stretch of one segment's records of one kind.
+#[derive(Clone)]
+enum Records {
+    Quads(Vec<QuadRec>),
+    Lines(Vec<LineRec>),
+}
+
+impl Records {
+    /// `count` new records of a random kind.
+    fn new(rng: &mut Rng, count: usize) -> Self {
+        if rng.below(3) == 0 {
+            Self::Lines((0..count).map(|_| line(rng)).collect())
+        } else {
+            Self::Quads((0..count).map(|_| quad(rng)).collect())
+        }
+    }
+
+    /// New records of the same kind and count.
+    fn repainted(&self, rng: &mut Rng) -> Self {
+        match self {
+            Self::Quads(quads) => Self::Quads(quads.iter().map(|_| quad(rng)).collect()),
+            Self::Lines(lines) => Self::Lines(lines.iter().map(|_| line(rng)).collect()),
+        }
+    }
+}
+
 /// The app's side: every segment, row and palette entry as it stands.
 struct Scene {
-    quads: Vec<Vec<QuadRec>>,
+    records: Vec<Vec<Records>>,
     keys: Vec<u64>,
     generations: Vec<u32>,
     live: Vec<bool>,
@@ -32,7 +60,7 @@ struct Scene {
 impl Scene {
     fn new(rng: &mut Rng) -> Self {
         let mut scene = Self {
-            quads: vec![Vec::new(); SEGMENTS],
+            records: vec![Vec::new(); SEGMENTS],
             keys: vec![0; SEGMENTS],
             generations: vec![0; SEGMENTS],
             live: vec![false; SEGMENTS],
@@ -71,19 +99,33 @@ impl Scene {
         }
     }
 
-    /// New quads and key for segment `index`, which becomes live.
+    /// New records and key for segment `index`, which becomes live.
     fn refill(&mut self, rng: &mut Rng, index: usize) {
-        let count = 1 + rng.below(6) as usize;
-        self.quads[index] = (0..count).map(|_| quad(rng)).collect();
+        self.reshape(rng, index);
         self.keys[index] = rng.below(1000);
         self.live[index] = true;
     }
 
-    /// New quads for live segment `index`, as many as before, same key: a
-    /// steady rewrite that changes no structure.
+    /// New records for segment `index`, same key: one to three stretches
+    /// of a random kind each, so the mix of kinds, their order and their
+    /// counts change, and a kind's block shrinks, grows or goes.
+    fn reshape(&mut self, rng: &mut Rng, index: usize) {
+        let stretches = 1 + rng.below(3) as usize;
+        self.records[index] = (0..stretches)
+            .map(|_| {
+                let count = 1 + rng.below(4) as usize;
+                Records::new(rng, count)
+            })
+            .collect();
+    }
+
+    /// New records for live segment `index`, of the same kinds and counts,
+    /// same key: a steady rewrite that changes no structure.
     fn repaint(&mut self, rng: &mut Rng, index: usize) {
-        let count = self.quads[index].len();
-        self.quads[index] = (0..count).map(|_| quad(rng)).collect();
+        self.records[index] = self.records[index]
+            .iter()
+            .map(|records| records.repainted(rng))
+            .collect();
     }
 
     fn move_row(&mut self, rng: &mut Rng, index: usize) {
@@ -103,7 +145,12 @@ impl Scene {
 
     fn write(&self, delta: &mut FrameDelta, index: usize) {
         let mut segment = delta.begin_segment(self.header(index));
-        segment.push(&self.quads[index]);
+        for records in &self.records[index] {
+            match records {
+                Records::Quads(quads) => segment.push(quads),
+                Records::Lines(lines) => segment.push(lines),
+            }
+        }
         segment.finish();
     }
 
@@ -132,10 +179,11 @@ impl Scene {
     fn edit(&mut self, rng: &mut Rng, delta: &mut FrameDelta) {
         for _ in 0..=rng.below(3) {
             let index = rng.below(SEGMENTS as u64) as usize;
-            if self.live[index] && rng.below(8) != 0 {
-                self.repaint(rng, index);
-            } else {
-                self.refill(rng, index);
+            match rng.below(8) {
+                0 => self.refill(rng, index),
+                1 | 2 if self.live[index] => self.reshape(rng, index),
+                _ if self.live[index] => self.repaint(rng, index),
+                _ => self.refill(rng, index),
             }
             self.write(delta, index);
         }
@@ -194,6 +242,35 @@ fn quad(rng: &mut Rng) -> QuadRec {
     } else {
         record
     }
+}
+
+fn line(rng: &mut Rng) -> LineRec {
+    let point = |rng: &mut Rng| {
+        [
+            rng.unit() * (WIDTH as f32 + 16.0) - 8.0,
+            rng.unit() * (HEIGHT as f32 + 16.0) - 8.0,
+        ]
+    };
+    let a = point(rng);
+    // A third horizontal or vertical, which snapping draws on pixels.
+    let b = match rng.below(3) {
+        0 => [point(rng)[0], a[1]],
+        1 => [a[0], point(rng)[1]],
+        _ => point(rng),
+    };
+    let width = 0.5 + rng.unit() * 6.0;
+    let color = if rng.below(2) == 0 {
+        Paint::Literal(color(rng))
+    } else {
+        Paint::slot(rng.below(PALETTE as u64) as u16)
+    };
+    let row = RowIndex::new(rng.below(ROWS as u64) as u32).expect("small");
+    let cap = [LineCap::Butt, LineCap::Square, LineCap::Round][rng.below(3) as usize];
+    let common = [0, flags::SNAP, flags::PIXEL_FIXED][rng.below(3) as usize];
+    LineRec::new(a, b, width, color, row)
+        .with_cap(cap)
+        .with_dash(rng.below(4) as u8)
+        .with_common_flags(common)
 }
 
 fn config() -> WindowConfig {
@@ -293,4 +370,55 @@ fn incremental_equals_fresh() {
         "incremental: {FRAMES} frames, {staged_frames} staged, {} waits, {} moves, {} rebuilds",
         upload.upload_waits, counters.store.moves, counters.store.rebuilds
     );
+}
+
+/// A segment of 2 quads and 6 lines on a window that retains 4 lines:
+/// with room in the transient region the lines draw from there, counted;
+/// with none they are not drawn, counted, and the quads still draw as a
+/// segment of the quads alone does.
+#[test]
+fn a_kind_that_does_not_fit_leaves_the_others_drawn() {
+    let shared = common::shared();
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    let quads: Vec<QuadRec> = (0..2).map(|_| quad(&mut rng)).collect();
+    let lines: Vec<LineRec> = (0..6)
+        .map(|i| {
+            let y = 10.0 + i as f32 * 12.0;
+            LineRec::new([4.0, y], [120.0, y], 4.0, Paint::slot(1), RowIndex::ZERO)
+        })
+        .collect();
+    let frame = |max_lines, transient_records, with_lines: bool| {
+        let mut scene = Scene::new(&mut Rng(1));
+        scene.live.fill(false);
+        scene.records[0] = vec![Records::Quads(quads.clone())];
+        if with_lines {
+            scene.records[0].push(Records::Lines(lines.clone()));
+        }
+        scene.live[0] = true;
+        let config = WindowConfig {
+            max_lines,
+            transient_records,
+            ..config()
+        };
+        let mut window = kui_render::WindowRenderer::new(&shared, config);
+        let target = kui_render::RetainedTarget::new(&shared, WIDTH, HEIGHT);
+        window.apply(&scene.full());
+        window.render_full(&target);
+        (target.read_pixels(&shared), window.counters().store)
+    };
+    let (dropped, dropped_store) = frame(4, 4, true);
+    let (transient, transient_store) = frame(4, 64, true);
+    let (alone, _) = frame(4, 4, false);
+    let (fits, fits_store) = frame(64, 64, true);
+    assert_eq!(dropped_store.not_drawn, 1, "the lines fit nowhere");
+    assert_eq!(dropped_store.over_budget, 0);
+    assert_eq!(transient_store.over_budget, 1, "the lines took the region");
+    assert_eq!(transient_store.not_drawn, 0);
+    assert_eq!((fits_store.over_budget, fits_store.not_drawn), (0, 0));
+    assert_eq!(differing(&dropped, &alone), 0, "the quads draw as they do alone");
+    assert!(dropped.chunks(4).any(|p| p != [0; 4]), "the quads draw");
+    // The positive control: with room for the lines, they draw, retained or
+    // transient alike.
+    assert!(differing(&fits, &alone) > 0, "the lines draw when they fit");
+    assert_eq!(differing(&transient, &fits), 0, "transient lines draw the same");
 }

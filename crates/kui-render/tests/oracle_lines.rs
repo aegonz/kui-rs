@@ -1,11 +1,11 @@
 //! Lines against tiny-skia through `kui-oracle`: widths, caps, snapping,
-//! pixel-fixed widths and dashes. Every scene runs at 1x and 2x (and the
-//! pixel-fixed one at 0.37x and 3.1x too). Needs the Metal adapter; never
-//! skipped.
+//! pixel-fixed widths, dashes, and turned and stretched rows. Every scene
+//! runs at 1x and 2x (and the pixel-fixed one at 0.37x and 3.1x too). Needs
+//! the Metal adapter; never skipped.
 
 mod common;
 
-use common::{OracleScene, root_row};
+use common::{OracleScene, root_row, turned_row};
 use kui_oracle::{Item, OracleReport, OracleTolerance};
 use kui_records::{LineCap, LineRec, Paint, PaletteEntry, RowIndex, flags};
 use kui_types::Color;
@@ -211,8 +211,23 @@ fn line_caps_and_dashes() {
         OracleTolerance::LINE_ENDS,
         &SCALES,
         |scale| {
-            let mut scene = scene(180, 140, scale);
+            let mut scene = scene(180, 152, scale);
             let mut items = Vec::new();
+            // Round dots and round-capped lines under a pixel wide, at
+            // eight fractional offsets: each covers less than its half
+            // planes.
+            for i in 0..8 {
+                let f = i as f32 * 0.125 + 0.06;
+                let x = 10.0 + i as f32 * 8.0 + f;
+                let (y, dot) = (141.0 + f, 0.6);
+                items.push(Item::Line(line([x, y], [x, y], dot, LineCap::Round)));
+                items.push(Item::Line(line(
+                    [x + 70.0, 144.0 - f],
+                    [x + 73.5, 145.2 - f],
+                    0.7,
+                    LineCap::Round,
+                )));
+            }
             for dash in 0..4u8 {
                 let y = 10.3 + f32::from(dash) * 11.0;
                 items.push(Item::Line(
@@ -253,4 +268,74 @@ fn line_caps_and_dashes() {
             scene
         },
     );
+}
+
+#[test]
+fn line_turned_and_stretched() {
+    // Lines without PIXEL_FIXED under a stretched row and a turned one: the
+    // stroke is the local stroke mapped by the row (the covectors through
+    // the inverse affine). Under the stretch, the snapped horizontal and
+    // vertical lines take the width the row gives them across, rounded.
+    check(
+        "line_turned_and_stretched",
+        OracleTolerance::LINE_ENDS,
+        &SCALES,
+        |scale| {
+            let mut scene = scene(260, 110, scale);
+            scene.rows.extend([
+                turned_row(2.0 * scale, 1.25 * scale, 0.0, 10.0 * scale, 10.0 * scale),
+                turned_row(1.5 * scale, scale, 30.0, 170.0 * scale, 10.0 * scale),
+            ]);
+            let mut items = Vec::new();
+            for index in 1..=2 {
+                let row = RowIndex::new(index).expect("a small index");
+                let under = |a, b, width, cap| {
+                    Item::Line(LineRec::new(a, b, width, Paint::slot(1), row).with_cap(cap))
+                };
+                items.extend([
+                    under([2.3, 3.1], [55.7, 20.4], 2.0, LineCap::Butt),
+                    under([4.0, 25.2], [40.3, 37.9], 1.5, LineCap::Square),
+                    under([45.1, 5.3], [58.2, 34.6], 3.0, LineCap::Round),
+                ]);
+                let dashed = LineRec::new([3.3, 14.0], [57.0, 14.0], 1.5, Paint::slot(3), row);
+                items.push(Item::Line(dashed.with_dash(1)));
+                for (a, b, width) in [
+                    ([6.0, 30.0], [30.0, 30.0], 1.5),
+                    ([50.0, 22.0], [50.0, 39.0], 2.0),
+                ] {
+                    let snapped = LineRec::new(a, b, width, Paint::slot(2), row)
+                        .with_common_flags(flags::SNAP);
+                    items.push(Item::Line(snapped));
+                }
+            }
+            scene.push(items);
+            scene
+        },
+    );
+}
+
+/// A loss of the slabs' contents takes the dash table with them: the FULL
+/// delta that rebuilds the window writes it again, so dashed lines draw as
+/// they did before the loss.
+#[test]
+fn a_content_loss_rewrites_the_dash_table() {
+    let mut scene = scene(180, 60, 1.0);
+    scene.push((0..4u8).map(|dash| {
+        let y = 10.0 + f32::from(dash) * 12.0;
+        Item::Line(line([10.0, y], [170.0, y], 3.0, LineCap::Butt).with_dash(dash))
+    }));
+    let shared = common::shared();
+    let (mut window, target, _) = scene.drawn();
+    let picture = target.read_pixels(&shared);
+    window.simulate_content_loss();
+    window.apply(&scene.full());
+    let frame = window.render_full(&target);
+    assert_eq!(frame.dash_bytes, 4096, "the table is written again");
+    assert_eq!(
+        common::differing(&target.read_pixels(&shared), &picture),
+        0,
+        "the dashes draw as before the loss"
+    );
+    let next = window.render_full(&target);
+    assert_eq!(next.dash_bytes, 0, "and only once");
 }

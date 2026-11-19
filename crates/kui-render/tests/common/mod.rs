@@ -32,6 +32,7 @@ pub fn device(options: &DeviceOptions) -> Arc<DeviceShared> {
 pub fn small_config() -> WindowConfig {
     WindowConfig {
         max_quads: 8192,
+        max_lines: 8192,
         max_rows: 16,
         max_segments: 1024,
         staging_region_bytes: 256 << 10,
@@ -98,6 +99,32 @@ pub fn root_prop() -> PropId {
 /// A root row scaled by `scale` and translated by `dx, dy` device pixels.
 pub fn root_row(scale: f32, dx: f32, dy: f32) -> RowLocal {
     RowLocal::new(None, RowKind::Affine).with_affine([[scale, 0.0], [0.0, scale], [dx, dy]])
+}
+
+/// A root row that scales the local axes by `sx` and `sy`, then turns them
+/// by `degrees` (clockwise on the device, whose y points down), then
+/// translates by `dx, dy` device pixels. Its columns stay perpendicular, as
+/// paint's rows do.
+pub fn turned_row(sx: f32, sy: f32, degrees: f32, dx: f32, dy: f32) -> RowLocal {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    RowLocal::new(None, RowKind::Affine).with_affine([
+        [cos * sx, sin * sx],
+        [-sin * sy, cos * sy],
+        [dx, dy],
+    ])
+}
+
+/// A root row turned by a whole number of quarter turns (clockwise on the
+/// device), scaled by `scale`, then translated: exact, with no rounding in
+/// the turn.
+pub fn quarter_turn_row(turns: u32, scale: f32, dx: f32, dy: f32) -> RowLocal {
+    let (ex, ey) = match turns % 4 {
+        0 => ([scale, 0.0], [0.0, scale]),
+        1 => ([0.0, scale], [-scale, 0.0]),
+        2 => ([-scale, 0.0], [0.0, -scale]),
+        _ => ([0.0, -scale], [scale, 0.0]),
+    };
+    RowLocal::new(None, RowKind::Affine).with_affine([ex, ey, [dx, dy]])
 }
 
 /// A full-screen pass whose fragments spin `iterations` times, to keep the

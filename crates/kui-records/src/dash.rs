@@ -56,11 +56,18 @@ impl DashEntry {
         }
     }
 
-    /// The pattern's length in line widths; 0 for a solid entry.
+    /// Longest pattern drawn dashed, in line widths: one at least this
+    /// long draws solid, as the line shader does.
+    pub const MAX_PERIOD: f32 = 1.0e30;
+
+    /// The pattern's length in line widths; 0 for a solid entry, which an
+    /// entry with a negative or non-finite length, or a period of at least
+    /// [`Self::MAX_PERIOD`], is too.
     pub fn period(&self) -> f32 {
         let valid = self.intervals.iter().all(|v| v.is_finite() && *v >= 0.0);
-        if valid {
-            self.intervals.iter().sum()
+        let period: f32 = self.intervals.iter().sum();
+        if valid && period < Self::MAX_PERIOD {
+            period
         } else {
             0.0
         }
@@ -109,6 +116,10 @@ mod tests {
         };
         assert!(broken.is_solid(), "a negative length draws solid");
         assert!(DashEntry::pair(f32::NAN, 1.0).is_solid());
+        // As the shader: a finite pattern of 1e30 or more draws solid.
+        assert!(DashEntry::pair(1.0e30, 1.0).is_solid());
+        assert!(DashEntry::pair(f32::MAX, f32::MAX).is_solid(), "the sum overflows");
+        assert!(!DashEntry::pair(1.0e29, 1.0).is_solid());
         assert_eq!(DashEntry::SOLID.lengths(), &[] as &[f32]);
     }
 }

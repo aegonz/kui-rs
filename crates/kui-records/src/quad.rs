@@ -26,6 +26,19 @@ use crate::{f16, flags};
 /// The colour words and the flags are private: they change only through
 /// the constructors and setters, which keep each `LITn` flag in step with
 /// its word and never set a reserved bit.
+///
+/// How the renderer reads it:
+/// - The row's columns are taken as perpendicular (paint never makes a row
+///   that shears). Radii scale by the row's smaller axis scale, and so does
+///   the border unless the record is `PIXEL_FIXED`.
+/// - Each radius clamps to half the rect's shorter side; the border is an
+///   inset ring whose inner radii are the outer ones less its width.
+/// - `SNAP` moves the rect's device edges to whole pixels (halves up) and
+///   rounds the border width the same way, to at least 1 px; a snapped rect
+///   without radii is drawn without anti-aliasing. A snapped rect narrower
+///   than half a pixel can draw nothing.
+/// - A shadow's spread grows the rect and its non-zero radii; its sigma and
+///   spread scale as the border does.
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable)]
 pub struct QuadRec {

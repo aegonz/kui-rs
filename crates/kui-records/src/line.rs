@@ -23,6 +23,19 @@ use crate::handles::RowIndex;
 ///
 /// The colour word and the flags are private: they change only through
 /// the constructor and setters, which keep `LIT0` in step with the word.
+///
+/// How the renderer reads it:
+/// - Without `PIXEL_FIXED` the stroke is the local stroke mapped by the
+///   row: its width, caps and dashes scale with the row. With it the line
+///   is stroked on the device between its transformed ends, `width` device
+///   pixels wide.
+/// - `SNAP` on a line horizontal or vertical on the device rounds its width
+///   to whole pixels (halves up, at least 1), puts its centre on a pixel
+///   centre (odd widths) or edge (even), and its ends on pixel edges.
+/// - A line with `a == b` draws its cap's shape: nothing for a butt cap, a
+///   square or a disc otherwise.
+/// - Dash lengths are in line widths; the pattern starts at `a`, and a dash
+///   that starts before `b` stops there.
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable)]
 pub struct LineRec {
