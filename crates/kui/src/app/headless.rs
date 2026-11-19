@@ -8,16 +8,25 @@
 //! `WindowTask::run` feeds it, in the same order: link ticks, wake bits
 //! (lane requests, state marks), the registrations' next wake, then
 //! `FrameScheduler::step`. A `Produce` runs [`FrameStep::run`] and reports
-//! the stage costs and the completion the window task reports. Input,
-//! geometry and activity (occlusion included) take the window task's event
-//! paths.
+//! the completion the window task reports. Input, geometry and activity
+//! (occlusion included) take the window task's event paths.
+//!
+//! The late latch's stage costs go through the window task's per-frame join
+//! ([`StageCostJoin`], L4): a published frame enters it with its u, and the
+//! estimator takes its u + r + g only once the frame's r and g are in. A
+//! headless window has no render thread to report r, so the loop stands in
+//! for it at the publish: r is the render budget, the scheduler's rule for a
+//! stage that cannot be measured, and the GPU term is the one the wake
+//! slot's GPU sample names (`gpu_term`; unmeasured unless a test notes one).
+//! A frame whose GPU term waits for a measured time waits for the
+//! frame-tagged time a test notes on the wake slot, taken each iteration as
+//! the window task takes it.
 //!
 //! Not mirrored: the event channel (the caller hands each event over),
-//! devtools, a render thread (no presented feedback, and no render or GPU
-//! cost unless a test notes one on the wake slot), present retries,
-//! link-slot accounting and the occlusion record on the window's timings
-//! (`metrics`), and deadlines armed on a link thread (the loop wakes itself
-//! at a `WaitUntil` instant).
+//! devtools, a render thread (no presented feedback, and no render cost),
+//! present retries, link-slot accounting and the occlusion record on the
+//! window's timings (`metrics`), and deadlines armed on a link thread (the
+//! loop wakes itself at a `WaitUntil` instant).
 //!
 //! `the_headless_loop_produces_the_window_tasks_frames`
 //! (`crates/kui/tests/headless_loop.rs`) runs one script through this loop
@@ -29,9 +38,9 @@ use std::time::{Duration, Instant};
 
 use kui_frame::vsync::sanitize_period;
 use kui_frame::{
-    ActivityState, Clock, ControlFlow, Decision, FrameDemand, FrameScheduler, Lane, LinkScript,
-    LinkSink, LinkTick, ManualClock, Produce, SchedulerEvent, ScriptedLink, TickArrival,
-    VsyncSource,
+    ActivityState, Clock, ControlFlow, Decision, FrameDemand, FrameScheduler, JoinedCosts, Lane,
+    LinkScript, LinkSink, LinkTick, ManualClock, Produce, RenderCost, SchedulerEvent, ScriptedLink,
+    StageCostJoin, TickArrival, VsyncSource,
 };
 
 use crate::component::{
@@ -51,8 +60,7 @@ use super::frame_step::{CaptureSink, FrameStep, StepOutcome};
 use super::testing::ProducedFrame;
 use super::wake::{WakeReason, WakeSlot};
 use super::window_task::{
-    RegistryShutdownGuard, gpu_stage_cost, install_window_environment, needs_frame,
-    window_scheduler,
+    RegistryShutdownGuard, gpu_term, install_window_environment, needs_frame, window_scheduler,
 };
 
 /// How many iterations may run at one instant before the loop calls it a
@@ -263,6 +271,10 @@ pub struct HeadlessLoop {
     /// drains the registry, as in the window task.
     step: FrameStep,
     scheduler: FrameScheduler,
+    /// The late latch's per-frame join, as the window task keeps it (L4).
+    cost_join: StageCostJoin,
+    /// The last frame the join completed and fed to the estimator.
+    last_joined: Option<JoinedCosts>,
     clock: Arc<ManualClock>,
     wake: Arc<WakeSlot>,
     link: Link,
@@ -342,6 +354,8 @@ impl HeadlessLoop {
         Self {
             step,
             scheduler: window_scheduler(period, TickArrival::Punctual),
+            cost_join: StageCostJoin::new(),
+            last_joined: None,
             clock,
             wake,
             link,
@@ -637,6 +651,20 @@ impl HeadlessLoop {
         &self.step
     }
 
+    /// The window's late-latch join (L4).
+    #[must_use]
+    pub const fn cost_join(&self) -> &StageCostJoin {
+        &self.cost_join
+    }
+
+    /// The last frame whose costs the join completed and fed to the late
+    /// latch's estimator: its u, r and GPU term, as the estimator summed
+    /// them.
+    #[must_use]
+    pub const fn last_joined(&self) -> Option<JoinedCosts> {
+        self.last_joined
+    }
+
     /// The first vsync of the link's grid after the clock's reading: where
     /// [`Self::pump`] stops.
     #[must_use]
@@ -714,6 +742,7 @@ impl HeadlessLoop {
             {
                 self.step.note_timed_wake(at, now);
             }
+            self.observe_gpu_costs();
             self.observe_wake(now, parked);
             parked = false;
             self.observe_registrations();
@@ -767,6 +796,35 @@ impl HeadlessLoop {
         }
     }
 
+    /// The GPU half of `WindowTask::observe_presented`: the newest
+    /// frame-tagged GPU time on the wake slot, to the join. A headless
+    /// window has no render thread, so only a test stores one.
+    fn observe_gpu_costs(&mut self) {
+        if let Some((frame_id, from_submit)) = self.wake.take_gpu_frame_cost() {
+            let cap = self.scheduler.config().period;
+            let joined = self.cost_join.note_gpu(frame_id, from_submit, cap);
+            self.feed_joined(joined);
+        }
+        #[cfg(feature = "metrics")]
+        self.step
+            .note_latch_join_losses(self.cost_join.lapped(), self.cost_join.abandoned());
+    }
+
+    /// `WindowTask::feed_joined`.
+    fn feed_joined(&mut self, joined: Option<JoinedCosts>) {
+        let Some(joined) = joined else {
+            return;
+        };
+        self.scheduler.observe(SchedulerEvent::StageCosts {
+            u: joined.ui,
+            r: joined.render,
+            g: joined.gpu,
+        });
+        self.last_joined = Some(joined);
+        #[cfg(feature = "metrics")]
+        self.step.note_latch_joined(joined);
+    }
+
     /// `WindowTask::observe_registrations`.
     fn observe_registrations(&mut self) {
         let binding = &self.registry.0;
@@ -782,8 +840,8 @@ impl HeadlessLoop {
         self.scheduler.observe(SchedulerEvent::Registrations(flow));
     }
 
-    /// `WindowTask::produce`, with the costs a window with no render-thread
-    /// sample reports.
+    /// `WindowTask::produce`, and the render cost a window with no render
+    /// thread reports for its frame (see the module docs).
     fn produce(&mut self, produce: &Produce, now: Instant) {
         if self.activity.occluded {
             return;
@@ -803,16 +861,20 @@ impl HeadlessLoop {
             stalled_deferrals: self.step.stalled_deferrals(),
         });
         if let StepOutcome::Published { frame_id, ui } = outcome {
+            self.cost_join.note_ui(frame_id, ui);
+            // The render thread's stand-in: r is the render budget, and no
+            // present call overlaps a GPU time measured from the submit.
             let budgets = self.scheduler.budgets();
-            self.scheduler.observe(SchedulerEvent::StageCosts {
-                u: ui,
-                r: self.wake.render_cost().unwrap_or(budgets.render),
-                g: gpu_stage_cost(
-                    self.wake.gpu_cost(),
-                    budgets.gpu,
-                    self.scheduler.config().period,
-                ),
-            });
+            let render = RenderCost {
+                render: budgets.render,
+                present_call: Duration::ZERO,
+            };
+            let term = gpu_term(self.wake.gpu_cost(), budgets.gpu);
+            let joined = self.cost_join.note_render(frame_id, Some(render), term);
+            self.feed_joined(joined);
+            #[cfg(feature = "metrics")]
+            self.step
+                .note_latch_join_losses(self.cost_join.lapped(), self.cost_join.abandoned());
             self.scheduler.observe(SchedulerEvent::Completed {
                 published: Some(frame_id),
             });

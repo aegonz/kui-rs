@@ -448,6 +448,7 @@ impl Host {
                 frame_id,
                 at,
                 exact: false,
+                render_cost: None,
             }));
         }
         self.update_estimate(changed);

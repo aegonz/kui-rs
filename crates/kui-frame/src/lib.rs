@@ -51,6 +51,7 @@
 mod activity;
 mod budget;
 mod clock;
+mod cost_join;
 mod demand;
 mod handoff;
 mod info;
@@ -72,6 +73,7 @@ pub use budget::WorkBudget;
 #[cfg(feature = "testing")]
 pub use clock::ManualClock;
 pub use clock::{Clock, SystemClock};
+pub use cost_join::{GpuTerm, JOIN_PENDING, JoinedCosts, RenderCost, StageCostJoin};
 pub use demand::{Activity, ControlFlow, FrameDemand, Lane};
 pub use handoff::{SeqWords, WakeBits};
 pub use info::{FrameInfo, FrameKind, SlotIndex};
@@ -91,8 +93,8 @@ pub use presented_join::{
     PendingPresent, PresentedJoin, refreshes_after_target,
 };
 pub use scheduler::{
-    Decision, FrameScheduler, InputRule, Presented, Produce, SchedulerConfig, SchedulerEvent,
-    WaitCause,
+    Decision, FrameScheduler, InputRule, LatchPoint, Presented, Produce, SchedulerConfig,
+    SchedulerEvent, WaitCause,
 };
 pub use vsync::{DeadlineGrid, LinkSink, LinkTick, TickArrival, VsyncKind, VsyncSource};
 #[cfg(feature = "testing")]

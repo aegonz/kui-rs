@@ -41,12 +41,11 @@
 //! (`crates/kui-frame/tests/loom_handoffs.rs`).
 //!
 //! The slot also carries values the render thread stores without a wake,
-//! because no decision waits on them: its last render cost
-//! ([`WakeSlot::note_render_cost`]), its measured GPU cost
-//! ([`WakeSlot::note_gpu_cost`]) and its newest presented feedback
-//! ([`WakeSlot::presented`]). The window task reads them on an iteration
-//! something else woke: the feedback at the top of every iteration, and the
-//! costs when a frame publishes. A presented frame therefore costs the
+//! because no decision waits on them: its newest presented feedback
+//! ([`WakeSlot::presented`]), which carries the frame's render cost, and
+//! its measured GPU cost ([`WakeSlot::note_gpu_cost`],
+//! [`WakeSlot::note_gpu_frame_cost`]). The window task reads them at the
+//! top of every iteration, whatever woke it. A presented frame therefore costs the
 //! window task no wake, and an idle window takes none after its last frame
 //! (present-path decision 11). They are atomics, not locks: the render
 //! thread never waits for the window task to store them, and the window
@@ -61,7 +60,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use kui_frame::{FrameDemand, Lane, LinkSink, LinkTick, Presented, SeqWords, WakeBits};
+use kui_frame::{FrameDemand, Lane, LinkSink, LinkTick, Presented, RenderCost, SeqWords, WakeBits};
 
 use crate::graphics::GpuCostSample;
 
@@ -203,6 +202,11 @@ struct PresentedCell {
     /// [`Presented::at`] in nanoseconds from `origin`.
     at_ns: AtomicI64,
     exact: AtomicBool,
+    /// [`RenderCost::render`] of [`Presented::render_cost`] in ns, or
+    /// [`NO_RENDER_COST`] when the feedback carries none.
+    render_ns: AtomicU64,
+    /// [`RenderCost::present_call`] in ns.
+    present_call_ns: AtomicU64,
     /// `seq` of the store the reader took last. Only the reader touches it.
     taken: AtomicU64,
 }
@@ -215,6 +219,8 @@ impl PresentedCell {
             frame_id: AtomicU64::new(0),
             at_ns: AtomicI64::new(0),
             exact: AtomicBool::new(false),
+            render_ns: AtomicU64::new(NO_RENDER_COST),
+            present_call_ns: AtomicU64::new(0),
             taken: AtomicU64::new(0),
         }
     }
@@ -230,6 +236,13 @@ impl PresentedCell {
     #[inline]
     fn store_with(&self, presented: Presented, mid_store: impl FnOnce()) {
         let at_ns = offset_ns(self.origin, presented.at);
+        let (render_ns, present_call_ns) =
+            presented.render_cost.map_or((NO_RENDER_COST, 0), |cost| {
+                (
+                    duration_ns(cost.render).min(NO_RENDER_COST - 1),
+                    duration_ns(cost.present_call),
+                )
+            });
         // One writer: `seq` cannot move between this load and the stores.
         let seq = self.seq.load(Ordering::Relaxed);
         self.seq.store(seq.wrapping_add(1), Ordering::Relaxed);
@@ -237,6 +250,9 @@ impl PresentedCell {
         mid_store();
         self.at_ns.store(at_ns, Ordering::Release);
         self.exact.store(presented.exact, Ordering::Release);
+        self.render_ns.store(render_ns, Ordering::Release);
+        self.present_call_ns
+            .store(present_call_ns, Ordering::Release);
         self.seq.store(seq.wrapping_add(2), Ordering::Release);
     }
 
@@ -260,6 +276,8 @@ impl PresentedCell {
         mid_take();
         let at_ns = self.at_ns.load(Ordering::Acquire);
         let exact = self.exact.load(Ordering::Acquire);
+        let render_ns = self.render_ns.load(Ordering::Acquire);
+        let present_call_ns = self.present_call_ns.load(Ordering::Acquire);
         if self.seq.load(Ordering::Relaxed) != seq {
             // A store began since the first read: the fields read may
             // belong to two presents.
@@ -270,8 +288,20 @@ impl PresentedCell {
             frame_id,
             at: instant_at(self.origin, at_ns),
             exact,
+            render_cost: (render_ns != NO_RENDER_COST).then(|| RenderCost {
+                render: Duration::from_nanos(render_ns),
+                present_call: Duration::from_nanos(present_call_ns),
+            }),
         })
     }
+}
+
+/// [`PresentedCell::render_ns`]'s "no render cost".
+const NO_RENDER_COST: u64 = u64::MAX;
+
+/// `duration` in whole nanoseconds, saturating.
+fn duration_ns(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// `at` in nanoseconds from `origin`, negative when it precedes it.
@@ -384,7 +414,6 @@ pub struct WakeSlot {
     display_depth: AtomicI64,
     /// Bumped each time the window moves to another display.
     display_generation: AtomicU64,
-    render_cost_ns: AtomicU64,
     /// The render thread's last [`GpuCostSample`], encoded: 0 is
     /// `Unmeasured`, `u64::MAX` is `Stale`, anything else a fresh cost in
     /// ns.
@@ -423,7 +452,6 @@ impl WakeSlot {
             presented_exact: PresentedCell::new(),
             display_depth: AtomicI64::new(NO_DEPTH),
             display_generation: AtomicU64::new(0),
-            render_cost_ns: AtomicU64::new(0),
             gpu_cost_ns: AtomicU64::new(GPU_COST_UNMEASURED),
             gpu_frame_cost: SeqWords::new(),
             deferrals_suppressed: AtomicU64::new(0),
@@ -588,6 +616,9 @@ impl WakeSlot {
     /// returned for frame `presented.frame_id` at `presented.at`. With
     /// `exact: false` that instant is the present call's return, a lower
     /// bound on when the frame reaches the screen, not a display time.
+    /// `presented.render_cost` is that frame's render cost, the late
+    /// latch's stage cost `r`, when it has one (L4): the window task joins
+    /// it with the same frame's app-thread and GPU costs.
     ///
     /// It does not wake the window. The scheduler reads the feedback only
     /// when it next decides, and it decides on an iteration that a tick, a
@@ -667,24 +698,6 @@ impl WakeSlot {
     #[cfg(test)]
     pub(crate) fn retry_signals(&self) -> usize {
         self.retry_signals.load(Ordering::Relaxed)
-    }
-
-    /// The render thread's render cost for its last submitted frame: the
-    /// stage cost `r` of the window's late latch, the check's own time plus
-    /// the time from the end of the selection to the present call's
-    /// return. The rider configure and the acquire wait, which both fall
-    /// outside the timed check and before the end of the selection, are not
-    /// in it, nor is the work after the present call returns. It does not
-    /// wake the window.
-    pub fn note_render_cost(&self, cost: Duration) {
-        let nanos = u64::try_from(cost.as_nanos()).unwrap_or(u64::MAX).max(1);
-        self.render_cost_ns.store(nanos, Ordering::Relaxed);
-    }
-
-    /// The last [`Self::note_render_cost`], if any.
-    pub fn render_cost(&self) -> Option<Duration> {
-        let nanos = self.render_cost_ns.load(Ordering::Relaxed);
-        (nanos != 0).then(|| Duration::from_nanos(nanos))
     }
 
     /// What the render thread's sentinel ring knew of the GPU's time at
@@ -887,6 +900,7 @@ mod tests {
             frame_id: 7,
             at: Instant::now(),
             exact: false,
+            render_cost: None,
         };
         wake.presented(presented);
         assert_eq!(
@@ -909,11 +923,16 @@ mod tests {
             frame_id: 4,
             at,
             exact: false,
+            render_cost: Some(RenderCost {
+                render: Duration::from_micros(900),
+                present_call: Duration::from_micros(300),
+            }),
         };
         let exact = Presented {
             frame_id: 4,
             at: at + Duration::from_millis(9),
             exact: true,
+            render_cost: None,
         };
         wake.presented(commit);
         wake.presented_exact(exact);
@@ -945,6 +964,7 @@ mod tests {
                 frame_id,
                 at,
                 exact: false,
+                render_cost: None,
             });
         }
         assert_eq!(
@@ -968,11 +988,17 @@ mod tests {
         done_rx.recv_timeout(BLOCKED).ok()
     }
 
+    /// Frame `frame_id`'s feedback, presented at `at`, with a render cost
+    /// of its own: a take that mixed two stores mixes their costs too.
     fn presented_frame(frame_id: u64, at: Instant) -> Presented {
         Presented {
             frame_id,
             at,
             exact: false,
+            render_cost: Some(RenderCost {
+                render: Duration::from_nanos(3 * frame_id),
+                present_call: Duration::from_nanos(frame_id),
+            }),
         }
     }
 
@@ -1076,22 +1102,30 @@ mod tests {
     /// The slot keeps the instant as an offset from its own origin. The
     /// offset is signed and in nanoseconds, so an instant from before the
     /// slot existed (a scripted presenter's) comes back unchanged, and so
-    /// does `exact`.
+    /// do `exact` and the render cost, a zero one included (L4).
     #[test]
     fn presented_feedback_comes_back_unchanged() {
         let before = Instant::now();
         let earlier = before.checked_sub(Duration::from_secs(3)).unwrap_or(before);
         let wake = WakeSlot::new();
         let after = Instant::now() + Duration::from_nanos(8_333_333);
-        for (frame_id, at, exact) in [
-            (1, before, false),
-            (u64::MAX, earlier, true),
-            (0, after, false),
+        let cost = |render_us, present_call_us| {
+            Some(RenderCost {
+                render: Duration::from_micros(render_us),
+                present_call: Duration::from_micros(present_call_us),
+            })
+        };
+        for (frame_id, at, exact, render_cost) in [
+            (1, before, false, cost(1_200, 400)),
+            (u64::MAX, earlier, true, None),
+            (0, after, false, cost(0, 0)),
+            (2, after, false, None),
         ] {
             let presented = Presented {
                 frame_id,
                 at,
                 exact,
+                render_cost,
             };
             wake.presented(presented);
             assert_eq!(wake.take_presented(), Some(presented));
@@ -1129,6 +1163,12 @@ mod tests {
                 "frame {} came with another frame's instant",
                 presented.frame_id
             );
+            assert_eq!(
+                presented.render_cost,
+                presented_frame(presented.frame_id, origin).render_cost,
+                "frame {} came with another frame's render cost",
+                presented.frame_id
+            );
             newest = presented.frame_id;
         };
         while !writer.is_finished() {
@@ -1158,20 +1198,6 @@ mod tests {
             "the deadline that came due last"
         );
         assert_eq!(wake.take_deadline(), None, "take_deadline drains");
-    }
-
-    #[test]
-    fn render_cost_round_trips() {
-        let wake = WakeSlot::new();
-        assert_eq!(wake.render_cost(), None);
-        wake.note_render_cost(Duration::from_micros(630));
-        assert_eq!(wake.render_cost(), Some(Duration::from_micros(630)));
-        wake.note_render_cost(Duration::ZERO);
-        assert_eq!(
-            wake.render_cost(),
-            Some(Duration::from_nanos(1)),
-            "a zero cost still reads as noted"
-        );
     }
 
     #[test]

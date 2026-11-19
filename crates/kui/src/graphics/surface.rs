@@ -4,7 +4,7 @@
 //! and swap chain for rendering to a specific window.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use kui_frame::SlotOutcome;
 use tracing::{error, warn};
@@ -184,6 +184,10 @@ pub struct SurfaceFrameOutcome {
     /// The id of the drawable this frame was presented in, when the window's
     /// layer reports presented times (macOS).
     drawable_id: Option<u64>,
+    /// The present call: the submit's return to `Queue::present`'s return,
+    /// on the host clock the sentinel ring measures the GPU on. Zero for a
+    /// skip, off macOS and for a scripted outcome.
+    present_call: Duration,
 }
 
 /// A drawable's presented reading, as the render thread drains it: the
@@ -221,6 +225,7 @@ impl SurfaceFrameOutcome {
             gpu_newest: None,
             #[cfg(feature = "metrics")]
             gpu_completions: GpuCompletions::EMPTY,
+            present_call: Duration::ZERO,
             drawable_id: None,
         }
     }
@@ -242,6 +247,7 @@ impl SurfaceFrameOutcome {
             gpu_newest: None,
             #[cfg(feature = "metrics")]
             gpu_completions: GpuCompletions::EMPTY,
+            present_call: Duration::ZERO,
             drawable_id: None,
         }
     }
@@ -329,6 +335,22 @@ impl SurfaceFrameOutcome {
         self.gpu_completions.as_slice().last().copied()
     }
 
+    /// This outcome with its present call's length.
+    #[inline]
+    pub(crate) const fn with_present_call(mut self, present_call: Duration) -> Self {
+        self.present_call = present_call;
+        self
+    }
+
+    /// The present call: the submit's return to `Queue::present`'s return,
+    /// on the clock the GPU cost is measured on. The GPU cost starts at the
+    /// submit's return, so it overlaps the render cost by this span, which
+    /// the late latch subtracts (L4). Zero for a skip and off macOS.
+    #[inline]
+    pub const fn present_call(self) -> Duration {
+        self.present_call
+    }
+
     /// This outcome with the drawable its frame was presented in.
     #[inline]
     pub(crate) const fn with_drawable(mut self, drawable_id: Option<u64>) -> Self {
@@ -365,6 +387,7 @@ impl SurfaceFrameOutcome {
             gpu_newest: None,
             #[cfg(feature = "metrics")]
             gpu_completions: GpuCompletions::EMPTY,
+            present_call: Duration::ZERO,
             drawable_id: None,
         }
     }
@@ -388,6 +411,7 @@ impl SurfaceFrameOutcome {
             gpu_newest: None,
             #[cfg(feature = "metrics")]
             gpu_completions: GpuCompletions::EMPTY,
+            present_call: Duration::ZERO,
             drawable_id: None,
         }
     }
@@ -413,6 +437,7 @@ impl SurfaceFrameOutcome {
             gpu_newest: None,
             #[cfg(feature = "metrics")]
             gpu_completions: GpuCompletions::EMPTY,
+            present_call: Duration::ZERO,
             drawable_id: None,
         }
     }
@@ -1667,6 +1692,8 @@ impl WindowSurface {
     /// before the present and the sentinel is committed after it, so the
     /// present call waits for neither, and the outcome's present-return
     /// instant is still read immediately after `Queue::present` returns.
+    /// The host clock is read once more right after that instant, so the
+    /// present call is measured on the clock the GPU cost is (L4).
     fn submit_present(
         &mut self,
         frame: wgpu::SurfaceTexture,
@@ -1679,6 +1706,9 @@ impl WindowSurface {
         let submitted_ns = GpuCompletion::submit_returned();
         self.queue.present(frame);
         let outcome = SurfaceFrameOutcome::submitted(stamps);
+        let present_call =
+            Duration::from_nanos(GpuCompletion::submit_returned().saturating_sub(submitted_ns));
+        let outcome = outcome.with_present_call(present_call);
         let gpu_cost = self.gpu_completion.after_present(frame_id, submitted_ns);
         self.renderer.finalize_frame();
         let outcome = outcome.with_drawable(self.presented_drawable());
@@ -2545,10 +2575,11 @@ mod tests {
                     GpuCostSample,
                     Option<FrameGpuCost>,
                     Option<u64>,
+                    Duration,
                 )>(),
             "without metrics an outcome carries only its status, the present-return instant, \
-             the GPU cost sample, the newest frame-tagged GPU cost and the drawable it was \
-             presented in"
+             the GPU cost sample, the newest frame-tagged GPU cost, the drawable it was \
+             presented in and its present call"
         );
     }
 

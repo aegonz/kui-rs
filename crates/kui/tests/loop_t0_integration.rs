@@ -94,7 +94,8 @@ use kui::{DynView, Reactive, ReactiveContext};
 use kui_frame::link_thread::{LinkControl, LinkThread};
 use kui_frame::{
     Activity, Clock, ControlFlow, DeadlineGrid, FrameKind, LATCH_RESERVE, Lane, LinkSink, LinkTick,
-    MIN_STAGE_COST_SAMPLES, ManualClock, StageBudgets, SystemClock, TickArrival, latch_reserve,
+    MIN_STAGE_COST_SAMPLES, ManualClock, Presented, RenderCost, StageBudgets, SystemClock,
+    TickArrival, latch_reserve,
 };
 use tokio::sync::mpsc::error::TrySendError;
 
@@ -485,9 +486,21 @@ impl Manual {
     /// starting at slot 2 after mount work. The seed at PERIOD puts the
     /// latch at the tick; warm, it is 3.8 to 5.7 ms after it, since the
     /// counting presenter measures no GPU cost and g is the 0.5 ms
-    /// unmeasured constant (G-time, decision 12).
+    /// unmeasured constant (G-time, decision 12). Each frame's sample waits
+    /// for its presented feedback, which carries its render cost (L4), so
+    /// each resize waits for that feedback to be stored; the loop joins it
+    /// on its next iteration, before it decides.
     /// Call immediately after `Manual::start`; returns at slot 9's tick.
     fn warm_stage_costs(&mut self) {
+        self.warm_stage_costs_with(|run, _| {
+            run.presented_count();
+        });
+    }
+
+    /// [`Self::warm_stage_costs`], running `after` with each warm frame's
+    /// id once the loop has published it, in place of the wait for its
+    /// presented feedback.
+    fn warm_stage_costs_with(&mut self, mut after: impl FnMut(&mut Self, u64)) {
         self.steps(16);
         let before = published(&self.harness.probe()).len();
         let mut width = 400_u32;
@@ -505,6 +518,12 @@ impl Manual {
                 (self.now(), FrameKind::Resize, true),
                 "a resize in a free slot renders at once"
             );
+            let frame_id = self
+                .harness
+                .probe()
+                .published_through
+                .expect("the resize published");
+            after(self, frame_id);
         }
         let state = self.harness.probe();
         assert_eq!(
@@ -1164,8 +1183,15 @@ fn a_pointer_at_the_refresh_rate_rides_the_animation_frame() {
 
     // An idle pointer: the animation takes each slot at its tick, from
     // slot 1 on. Nine slots publish enough frames to warm the estimator:
-    // L(k) is 3.8 to 5.7 ms after the tick.
-    run.steps(8 * 9); // slot 9's tick
+    // L(k) is 3.8 to 5.7 ms after the tick. A frame's sample waits for its
+    // presented feedback (L4), so each slot waits for that feedback to be
+    // stored, and the loop joins it at the next tick whatever the render
+    // thread's pace.
+    for _ in 0..9 {
+        run.steps(8);
+        run.presented_count();
+    }
+    // Slot 9's tick.
     let tick = run.now();
     let state = run.harness.probe();
     assert!(
@@ -1691,24 +1717,44 @@ fn a_button_moved_under_a_still_pointer_renders_one_frame() {
     run.harness.shutdown();
 }
 
-/// G-time (decision 12): each published frame gives the late latch the GPU
-/// cost the render thread last reported on the wake slot, not the GPU
-/// budget. The presents are held while the estimator warms, so the render
-/// thread stores nothing over the test's render and GPU costs, and every
-/// warm sample is u + r + g = 0 + 1 + 4 ms (the loop's clock stands still
-/// inside a step). That is above the startup frame's sample, so the p95 is
-/// 5 ms. With g at its budget (2.38 ms at `PERIOD`) the warm latch would
-/// lie 1.9 to 2.8 ms after the tick instead of 1.2 ms.
+/// G-time (decision 12) and L4: the late latch takes each published
+/// frame's own render cost and GPU time, the GPU time from the present
+/// call's return, not the GPU budget. The presents are held while the
+/// estimator warms, so the render thread stores nothing over the test's
+/// feedback: for each warm frame the test stores what the render thread
+/// would, in its order (the GPU sample, the frame-tagged GPU time, then
+/// the presented feedback with r = 1 ms and a 0.3 ms present call inside
+/// it), and the GPU time is 4 ms from the submit's return. Every warm
+/// sample is u + r + (g - present call) = 0 + 1 + 3.7 ms (the loop's clock
+/// stands still inside a step). That is above the startup frame's sample,
+/// so the p95 is 4.7 ms and L(k) lies 1.5 ms after the tick. Counting the
+/// present call twice (5 ms) would put it at 1.2 ms, and g at its budget
+/// (2.38 ms at `PERIOD`) at 2.8 ms.
 #[test]
 fn the_late_latch_reserves_the_gpu_cost_the_render_thread_reported() {
     let mut run = Manual::start(Box::new(empty));
-    // The startup frame's costs are stored, and nothing else is on its way.
+    // The startup frame's feedback is stored, and nothing else is on its
+    // way.
     run.presented_count();
     let _hold = run.harness.hold_presents();
-    let (render, gpu) = (Duration::from_millis(1), Duration::from_millis(4));
-    run.wake.note_render_cost(render);
-    run.wake.note_gpu_cost(GpuCostSample::Fresh(gpu));
-    run.warm_stage_costs();
+    let (render, present_call, gpu) = (
+        Duration::from_millis(1),
+        Duration::from_micros(300),
+        Duration::from_millis(4),
+    );
+    run.warm_stage_costs_with(|run, frame_id| {
+        run.wake.note_gpu_cost(GpuCostSample::Fresh(gpu));
+        run.wake.note_gpu_frame_cost(frame_id, gpu);
+        run.wake.presented(Presented {
+            frame_id,
+            at: run.now(),
+            exact: false,
+            render_cost: Some(RenderCost {
+                render,
+                present_call,
+            }),
+        });
+    });
     run.steps(8); // slot 10's tick
     let tick = run.now();
     assert_eq!(run.link.lock().armed, None, "no demand before the request");
@@ -1722,8 +1768,90 @@ fn the_late_latch_reserves_the_gpu_cost_the_render_thread_reported() {
         .expect("the loop armed L(k) on its link");
     assert_eq!(
         armed.saturating_duration_since(tick),
-        PERIOD - (render + gpu + latch_reserve(LATCH_RESERVE)),
-        "L(k) = V(k+1) - (p95(u + r + g) + m + h + a), with the reported g"
+        PERIOD - (render + (gpu - present_call) + latch_reserve(LATCH_RESERVE)),
+        "L(k) = V(k+1) - (p95(u + r + g) + m + h + a), g from the present call's return"
+    );
+    run.harness.shutdown();
+}
+
+/// L4 (counsel item 8): the frame records carry every term the late latch
+/// summed, and the latch they produced, so a sitting can attribute a gap.
+/// Each joined frame's record holds its u, r and GPU term (the counting
+/// presenter measures no GPU time, so g is the 0.5 ms unmeasured
+/// constant), and the next frame's record holds the estimate its slot's
+/// L(k) came from: the p95 of those samples (with nine, the largest), the
+/// reserve after it, and L(k) itself, the deadline the loop armed.
+#[cfg(feature = "metrics")]
+#[test]
+fn every_term_the_late_latch_sums_reaches_the_frame_records() {
+    use kui_frame::timings::stamp_ns;
+
+    let mut run = Manual::start(Box::new(empty));
+    run.warm_stage_costs();
+    run.steps(8); // slot 10's tick
+    let tick = run.now();
+    let before = run.harness.probe();
+    run.harness.scheduler().request_frame(Lane::Paint);
+    run.parked_after(before.parks);
+    let latch = run.fire_armed();
+    let frame_id = run
+        .harness
+        .probe()
+        .published_through
+        .expect("the paint frame published");
+    let hub = hub(&run);
+    let mut records = Vec::with_capacity(hub.ring().capacity());
+    let end = Instant::now() + SETTLE;
+    let paint = loop {
+        records.clear();
+        hub.ring().latest(hub.ring().capacity(), &mut records);
+        if let Some(record) = records.iter().find(|record| record.frame_id == frame_id) {
+            break *record;
+        }
+        assert!(
+            Instant::now() < end,
+            "the paint frame's record is committed"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    // The paint frame's commit carried the last warm frame's terms.
+    let samples: Vec<(u64, u64)> = records
+        .iter()
+        .filter(|record| record.frame_id < frame_id && record.latch_gpu_ns.is_some())
+        .map(|record| {
+            assert_eq!(
+                record.latch_gpu_ns,
+                Some(500_000),
+                "frame {}: the unmeasured constant",
+                record.frame_id
+            );
+            let sample = record
+                .latch_sample_ns()
+                .expect("u, r and g are all on the record");
+            (record.frame_id, sample)
+        })
+        .collect();
+    assert_eq!(
+        samples.len(),
+        1 + MIN_STAGE_COST_SAMPLES,
+        "the startup frame and the warm frames were joined: {samples:?}"
+    );
+    let largest = samples.iter().map(|&(_, sample)| sample).max();
+    assert_eq!(
+        paint.latch_estimate_ns, largest,
+        "the estimate is the p95 of the exported samples"
+    );
+    let reserve = latch_reserve(LATCH_RESERVE);
+    assert_eq!(
+        paint.latch_reserve_ns,
+        Some(u64::try_from(reserve.as_nanos()).expect("ns"))
+    );
+    assert_eq!(paint.latch_point_ns, Some(stamp_ns(latch)), "L(k) as armed");
+    let estimate = Duration::from_nanos(paint.latch_estimate_ns.expect("an estimate"));
+    assert_eq!(
+        latch,
+        tick + PERIOD - (estimate + reserve),
+        "L(k) = V(k+1) - (estimate + reserve), both read from the record"
     );
     run.harness.shutdown();
 }
@@ -4231,12 +4359,17 @@ fn k3_rebuild_churn_counts(churn: bool, stale_reclaim: bool) -> (u64, u64, usize
     *binding.lock().unwrap_or_else(PoisonError::into_inner) =
         Arc::downgrade(run.harness.scheduler());
     run.steps(40);
+    // Each frame's feedback is stored before the loop's next iteration, so
+    // both runs feed the late latch's estimator at the same iterations
+    // (L4) and arm the same deadlines.
+    run.presented_count();
     let before = run.harness.probe();
     for frame in 1..=FRAMES {
         let parks = run.harness.probe().parks;
         value.set(frame);
         run.parked_after(parks);
         run.steps(16);
+        run.presented_count();
         if churn {
             assert_eq!(dropped.load(Ordering::SeqCst), frame);
         }

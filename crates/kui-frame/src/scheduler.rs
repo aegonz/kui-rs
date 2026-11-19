@@ -51,6 +51,7 @@
 use std::time::{Duration, Instant};
 
 use crate::activity::ActivityState;
+use crate::cost_join::RenderCost;
 use crate::demand::{ControlFlow, FrameDemand, Lane};
 use crate::info::{FrameInfo, FrameKind, SlotIndex};
 use crate::latch::{LATCH_RESERVE, StageBudgets, StageCostEstimator, latch_point, latch_reserve};
@@ -184,6 +185,11 @@ pub struct Presented {
     pub at: Instant,
     /// Whether `at` is the drawable's `presentedTime` (owner decision 7).
     pub exact: bool,
+    /// The frame's render cost, on the present call's feedback (`exact`
+    /// false): what the host's [`crate::StageCostJoin`] sums as r. `None`
+    /// on an exact reading, and for a frame whose render cost was not
+    /// measured. The scheduler does not read it.
+    pub render_cost: Option<RenderCost>,
 }
 
 /// Everything the scheduler observes.
@@ -225,11 +231,13 @@ pub enum SchedulerEvent {
     /// link) then moves the slot phase only, until the link ticks again
     /// while it runs.
     Period(Duration),
-    /// Stage costs of the last published frame. Pass a stage's budget for
-    /// a stage you cannot measure (for example g without `gpu-timing`).
-    /// Handoff (h) and drawable acquire (a) are not reported: L(k)
-    /// reserves their budgets ([`latch_reserve`]), so a measured value
-    /// here would count them twice.
+    /// Stage costs of one published frame, all three of the same frame (a
+    /// host joins them by frame id: [`crate::StageCostJoin`]). The
+    /// estimator records u + r + g, so g must not overlap r: it starts at
+    /// the present call's return, where r ends. Pass a stage's budget for a
+    /// stage you cannot measure. Handoff (h) and drawable acquire (a) are
+    /// not reported: L(k) reserves their budgets ([`latch_reserve`]), so a
+    /// measured value here would count them twice.
     StageCosts {
         /// UI produce.
         u: Duration,
@@ -257,6 +265,22 @@ pub struct Produce {
     pub info: FrameInfo,
     /// The UI produce budget u for this period (steady p99).
     pub budget: Duration,
+    /// The latch point of the frame's slot, and what it was computed from
+    /// when the frame was produced. A frame can start before it (input, a
+    /// tick, the initial frame); a host records it with the frame.
+    pub latch: LatchPoint,
+}
+
+/// L(k) = V(k+1) − (estimate + reserve), never before V(k), and its two
+/// inputs, for one slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LatchPoint {
+    /// L(k).
+    pub at: Instant,
+    /// The estimator's p95(u + r + g) in force.
+    pub estimate: Duration,
+    /// The reserve after the estimate: m + h + a ([`latch_reserve`]).
+    pub reserve: Duration,
 }
 
 /// What a [`Decision::WaitUntil`] waits for ([`FrameScheduler::wait_cause`]).
@@ -770,14 +794,19 @@ impl FrameScheduler {
         } else {
             slot.begin + self.entry_delay(slot.period)
         };
-        let latch = latch_point(
-            slot.begin,
-            slot.target(),
-            self.costs.p95(),
-            latch_reserve(self.config.latch_reserve),
-        )
-        .max(start);
-        (start, latch)
+        (start, self.latch_of(slot).at.max(start))
+    }
+
+    /// `slot`'s latch point L(k) and its two inputs: the estimate and the
+    /// reserve after it. Every latch the scheduler computes comes from here.
+    fn latch_of(&self, slot: Slot) -> LatchPoint {
+        let estimate = self.costs.p95();
+        let reserve = latch_reserve(self.config.latch_reserve);
+        LatchPoint {
+            at: latch_point(slot.begin, slot.target(), estimate, reserve),
+            estimate,
+            reserve,
+        }
     }
 
     fn due_in(&self, slot: Slot, current: bool) -> Option<Instant> {
@@ -866,6 +895,7 @@ impl FrameScheduler {
                 kind,
             },
             budget: self.budgets.ui,
+            latch: self.latch_of(slot),
         }
     }
 
@@ -1119,6 +1149,35 @@ mod tests {
         s.observe(SchedulerEvent::Completed { published: Some(1) });
         assert_eq!(s.step(t0 + Duration::from_millis(1)), Decision::Idle);
         assert!(!s.has_pending());
+    }
+
+    /// L4: a produced frame carries its slot's L(k) and both its inputs, the
+    /// estimate and the reserve after it, as the latch the scheduler waits
+    /// for computes them; a frame that started before L(k) still names it.
+    #[test]
+    fn a_produced_frame_names_its_slots_latch_and_its_inputs() {
+        let mut s = scheduler();
+        for _ in 0..crate::latch::MIN_STAGE_COST_SAMPLES {
+            s.observe(SchedulerEvent::StageCosts {
+                u: Duration::from_micros(1_000),
+                r: Duration::from_micros(2_000),
+                g: Duration::from_micros(700),
+            });
+        }
+        let v = Instant::now();
+        s.observe(tick(v));
+        let first = produce(s.step(v));
+        let reserve = crate::latch::latch_reserve(crate::latch::LATCH_RESERVE);
+        assert_eq!(
+            first.latch,
+            super::LatchPoint {
+                at: v + T - (Duration::from_micros(3_700) + reserve),
+                estimate: Duration::from_micros(3_700),
+                reserve,
+            },
+            "the initial frame starts at once, before its slot's L(k)"
+        );
+        assert!(first.info.now < first.latch.at);
     }
 
     /// `FrameInfo::now` is the step's sample, never before `begin`: a frame

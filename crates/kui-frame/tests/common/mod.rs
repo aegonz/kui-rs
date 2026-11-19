@@ -282,6 +282,7 @@ impl Sim {
                 frame_id,
                 at,
                 exact: false,
+                render_cost: None,
             }));
         }
     }

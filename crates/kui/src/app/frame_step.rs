@@ -156,10 +156,10 @@ impl CaptureSink {
             record.frame_id = snapshot.frame_id;
             record.outcome = kui_frame::timings::FrameOutcome::Submitted;
             timings.note_slot_outcome(kui_frame::SlotOutcome::Produced);
-            let _ = timings.commit_frame_amending(record, &[], snapshot.prev_latch_ui);
+            let _ = timings.commit_frame_amending(record, &[], &snapshot.latch_carry);
         }
         snapshot.timings = kui_frame::timings::FrameTimings::default();
-        snapshot.prev_latch_ui = None;
+        snapshot.latch_carry = kui_frame::timings::LatchCarry::default();
     }
 
     /// Clean a spent frame as the render loop cleans a consumed shell, and
@@ -285,10 +285,15 @@ pub struct FrameStep {
     /// `timings` after each sample.
     #[cfg(feature = "metrics")]
     link_lateness: kui_frame::LinkLatenessTracker,
-    /// The last published frame's `(frame id, latch u in ns)`, which the
-    /// next frame carries to its commit (`FrameSnapshot::prev_latch_ui`).
+    /// The late latch's figures the next published frame carries to its
+    /// commit (`FrameSnapshot::latch_carry`): the last published frame's u
+    /// and the GPU term of each frame joined since (L4).
     #[cfg(feature = "metrics")]
-    prev_latch_ui: Option<(u64, u64)>,
+    latch_carry: kui_frame::timings::LatchCarry,
+    /// The late latch's join totals (lapped, abandoned) last copied to
+    /// `timings`.
+    #[cfg(feature = "metrics")]
+    latch_join_losses: (u64, u64),
     /// Redraw-requesting input consumed since the last produced frame.
     #[cfg(feature = "metrics")]
     pub(super) pending_input: crate::metrics::InputSpan,
@@ -350,7 +355,9 @@ impl FrameStep {
             #[cfg(feature = "metrics")]
             link_lateness: kui_frame::LinkLatenessTracker::default(),
             #[cfg(feature = "metrics")]
-            prev_latch_ui: None,
+            latch_carry: kui_frame::timings::LatchCarry::default(),
+            #[cfg(feature = "metrics")]
+            latch_join_losses: (0, 0),
             #[cfg(feature = "metrics")]
             pending_input: crate::metrics::InputSpan::default(),
             #[cfg(feature = "devtools")]
@@ -510,7 +517,8 @@ impl FrameStep {
                 snapshot.force_full_damage.is_some(),
             );
             snapshot.timings.kind = Some(info.kind);
-            snapshot.prev_latch_ui = self.prev_latch_ui.take();
+            snapshot.timings.set_latch(produce.latch);
+            snapshot.latch_carry = std::mem::take(&mut self.latch_carry);
         }
 
         {
@@ -548,12 +556,10 @@ impl FrameStep {
         // The record keeps the u the estimator takes from this outcome:
         // the next frame carries it to the commit, which holds the lock.
         #[cfg(feature = "metrics")]
-        {
-            self.prev_latch_ui = Some((
-                self.frame_id,
-                u64::try_from(ui.as_nanos()).unwrap_or(u64::MAX),
-            ));
-        }
+        self.latch_carry.set_ui(
+            self.frame_id,
+            u64::try_from(ui.as_nanos()).unwrap_or(u64::MAX),
+        );
         StepOutcome::Published {
             frame_id: self.frame_id,
             ui,
@@ -917,6 +923,27 @@ impl FrameStep {
     pub(crate) fn set_link_tick_arrival(&mut self, arrival: kui_frame::TickArrival) {
         self.link_lateness.set_tick_arrival(arrival);
         self.timings.note_link_tick_arrival(arrival);
+    }
+
+    /// The late latch joined a frame's costs (L4): the next published frame
+    /// carries its GPU term to its record, beside the u carried already.
+    #[cfg(feature = "metrics")]
+    pub(crate) fn note_latch_joined(&mut self, joined: kui_frame::JoinedCosts) {
+        self.latch_carry.push_gpu(
+            joined.frame_id,
+            u64::try_from(joined.gpu.as_nanos()).unwrap_or(u64::MAX),
+        );
+    }
+
+    /// The late latch's join totals (L4), copied to the window's timings
+    /// only when one changed: at a steady frame rate they never do, so the
+    /// frame path stores nothing.
+    #[cfg(feature = "metrics")]
+    pub(crate) fn note_latch_join_losses(&mut self, lapped: u64, abandoned: u64) {
+        if (lapped, abandoned) != self.latch_join_losses {
+            self.latch_join_losses = (lapped, abandoned);
+            self.timings.set_latch_join_losses(lapped, abandoned);
+        }
     }
 
     /// This window's FrameTimings hub.
@@ -2361,6 +2388,11 @@ mod tests {
                 kind,
             },
             budget,
+            latch: kui_frame::LatchPoint {
+                at: begin,
+                estimate: Duration::ZERO,
+                reserve: Duration::ZERO,
+            },
         }
     }
 

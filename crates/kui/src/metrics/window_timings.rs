@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use kui_frame::timings::{
-    FrameOutcome, FrameStage, FrameTimings, instant_from_stamp_ns, timing_epoch,
+    FrameOutcome, FrameStage, FrameTimings, LatchCarry, instant_from_stamp_ns, timing_epoch,
 };
 use kui_frame::{
     LATENESS_BUCKETS, LATENESS_SUMMARIES, LatenessChange, LatenessHistogram, LinkLateness,
@@ -69,6 +69,12 @@ pub struct WindowTimings {
     gpu_costs_unmeasured: AtomicU64,
     /// Frames whose GPU cost was measured after their record was gone.
     gpu_costs_unplaced: AtomicU64,
+    /// Frames the late latch's join dropped when a later frame took their
+    /// entry (L4).
+    latch_joins_lapped: AtomicU64,
+    /// Frames the late latch's join dropped because a cost it waited for
+    /// will never come (L4).
+    latch_joins_abandoned: AtomicU64,
     /// The window task's link lateness ([`LinkLateness`]): its histograms
     /// in `LatenessSummary::ALL`'s order, then its counts.
     link_lateness: [LatenessCells; LATENESS_SUMMARIES],
@@ -159,6 +165,8 @@ impl WindowTimings {
             presented_timed_wakes: AtomicU64::new(0),
             gpu_costs_unmeasured: AtomicU64::new(0),
             gpu_costs_unplaced: AtomicU64::new(0),
+            latch_joins_lapped: AtomicU64::new(0),
+            latch_joins_abandoned: AtomicU64::new(0),
             link_lateness: std::array::from_fn(|_| LatenessCells::new()),
             link_coalesced: AtomicU64::new(0),
             link_undelivered: AtomicU64::new(0),
@@ -431,6 +439,33 @@ impl WindowTimings {
         self.gpu_costs_unplaced.load(Ordering::Relaxed)
     }
 
+    /// Published frames whose costs the late latch's estimator never took
+    /// because a later frame took their entry in the join
+    /// (`kui_frame::StageCostJoin::lapped`): more than
+    /// [`kui_frame::JOIN_PENDING`] frames were waiting for their costs.
+    /// Zero at a steady frame rate (L4).
+    pub fn latch_joins_lapped(&self) -> u64 {
+        self.latch_joins_lapped.load(Ordering::Relaxed)
+    }
+
+    /// Published frames whose costs the late latch's estimator never took
+    /// because one will never come (`kui_frame::StageCostJoin::abandoned`):
+    /// a frame with no render cost (a skip, a rider configure, a newer
+    /// frame's feedback first), or whose GPU time the sentinel ring never
+    /// measured (L4).
+    pub fn latch_joins_abandoned(&self) -> u64 {
+        self.latch_joins_abandoned.load(Ordering::Relaxed)
+    }
+
+    /// Recorder: the late latch's join totals, as its window task last read
+    /// them (window task, only when one changed).
+    #[doc(hidden)]
+    pub fn set_latch_join_losses(&self, lapped: u64, abandoned: u64) {
+        self.latch_joins_lapped.store(lapped, Ordering::Relaxed);
+        self.latch_joins_abandoned
+            .store(abandoned, Ordering::Relaxed);
+    }
+
     /// Recorder: more frames whose GPU cost never reached their record,
     /// `unmeasured` never measured and `unplaced` measured with no record
     /// left to take it (render thread).
@@ -517,21 +552,22 @@ impl WindowTimings {
     /// (V1-D14).
     #[doc(hidden)]
     pub fn commit_frame(&self, record: FrameTimings) {
-        self.commit_frame_amending(record, &[], None);
+        self.commit_frame_amending(record, &[], &LatchCarry::default());
     }
 
     /// Recorder: [`Self::commit_frame`], and under the ring's same lock
     /// set what the frame carries for earlier frames on their own records
     /// ([`FrameTimingsRing::commit_amending`]): each `(frame id, GPU cost
-    /// in ns)` its present's poll read, and the previous frame's `(frame
-    /// id, latch u in ns)`. One lock per present. Returns how many GPU
-    /// costs found no record.
+    /// in ns)` its present's poll read, and the late latch's figures the
+    /// frame carries (the previous frame's u, the joined frames' GPU
+    /// terms). One lock per present. Returns how many GPU costs found no
+    /// record.
     #[doc(hidden)]
     pub fn commit_frame_amending(
         &self,
         record: FrameTimings,
         gpu_costs: &[(u64, u64)],
-        latch_ui: Option<(u64, u64)>,
+        latch: &LatchCarry,
     ) -> u32 {
         if record.outcome == FrameOutcome::Submitted {
             if let Some(at) = record
@@ -548,7 +584,7 @@ impl WindowTimings {
         {
             self.slots.lock().note_unchanged(record.slot_index, at);
         }
-        self.ring.commit_amending(record, gpu_costs, latch_ui)
+        self.ring.commit_amending(record, gpu_costs, latch)
     }
 
     /// Recorder: publish the render thread's GPU-timing status.

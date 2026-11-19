@@ -19,7 +19,7 @@
 //! [`read_since`](FrameTimingsRing::read_since) batch by `frame_id`, or
 //! filters it by outcome.
 
-use kui_frame::timings::{DrawableReading, FrameTimings, GpuFrameTiming};
+use kui_frame::timings::{DrawableReading, FrameTimings, GpuFrameTiming, LatchCarry};
 use parking_lot::Mutex;
 
 /// Default ring capacity: about 8.5 s at 120 Hz.
@@ -161,27 +161,34 @@ impl FrameTimingsRing {
 
     /// Append `record`, and under the same lock set what it carries for
     /// earlier frames on their own records: each `(frame id, GPU cost in
-    /// ns)` of `gpu_costs`, as [`Self::amend_gpu_costs`] does, and the
-    /// previous frame's `(frame id, latch u in ns)` as its
-    /// `latch_ui_ns`. Returns how many GPU costs found no record.
+    /// ns)` of `gpu_costs`, as [`Self::amend_gpu_costs`] does, and the late
+    /// latch's figures in `latch`: the previous frame's u as its
+    /// `latch_ui_ns`, and each joined frame's GPU term as its
+    /// `latch_gpu_ns`. Returns how many GPU costs found no record.
     ///
     /// The window task measures a frame's latch u once its publish has
-    /// returned, so the next frame carries it here, where the drawing
-    /// thread's commit holds the lock already; a burst's last frame gets
-    /// its u with the next burst's first.
+    /// returned, and joins a frame's costs one to four frames after its
+    /// present, so a later frame carries them here, where the drawing
+    /// thread's commit holds the lock already; a burst's last frames get
+    /// theirs with the next burst's first.
     pub fn commit_amending(
         &self,
         record: FrameTimings,
         gpu_costs: &[(u64, u64)],
-        latch_ui: Option<(u64, u64)>,
+        latch: &LatchCarry,
     ) -> u32 {
         let capacity = self.capacity as u64;
         let mut state = self.lock();
         state.append(capacity, &record);
-        if let Some((frame_id, ui_ns)) = latch_ui
+        if let Some((frame_id, ui_ns)) = latch.ui()
             && let Some(earlier) = state.newest_with(capacity, frame_id)
         {
             earlier.latch_ui_ns = Some(ui_ns);
+        }
+        for &(frame_id, gpu_ns) in latch.gpu() {
+            if let Some(earlier) = state.newest_with(capacity, frame_id) {
+                earlier.latch_gpu_ns = Some(gpu_ns);
+            }
         }
         amend_gpu_costs(&mut state, capacity, gpu_costs)
     }
@@ -607,7 +614,11 @@ mod tests {
             ring.commit(record(frame_id));
         }
         assert_eq!(
-            ring.commit_amending(record(39), &[(37, 900_000), (3, 900_000)], None),
+            ring.commit_amending(
+                record(39),
+                &[(37, 900_000), (3, 900_000)],
+                &LatchCarry::default()
+            ),
             1,
             "frame 3 is older than the scan"
         );
@@ -630,13 +641,26 @@ mod tests {
         );
     }
 
+    /// The carry of frame `frame_id`'s latch u, and of each joined frame's
+    /// GPU term.
+    fn carry(ui: Option<(u64, u64)>, gpu: &[(u64, u64)]) -> LatchCarry {
+        let mut carry = LatchCarry::default();
+        if let Some((frame_id, ui_ns)) = ui {
+            carry.set_ui(frame_id, ui_ns);
+        }
+        for &(frame_id, gpu_ns) in gpu {
+            carry.push_gpu(frame_id, gpu_ns);
+        }
+        carry
+    }
+
     #[test]
     fn a_commit_sets_the_previous_frames_latch_ui_cost_on_its_record() {
         let ring = FrameTimingsRing::new(64);
         ring.commit(record(1));
-        ring.commit_amending(record(2), &[], Some((1, 700_000)));
+        ring.commit_amending(record(2), &[], &carry(Some((1, 700_000)), &[]));
         // A frame whose record is gone takes nothing.
-        ring.commit_amending(record(3), &[], Some((77, 800_000)));
+        ring.commit_amending(record(3), &[], &carry(Some((77, 800_000)), &[]));
         let mut records = Vec::new();
         ring.latest(3, &mut records);
         let costs: Vec<(u64, Option<u64>)> = records
@@ -644,6 +668,44 @@ mod tests {
             .map(|record| (record.frame_id, record.latch_ui_ns))
             .collect();
         assert_eq!(costs, [(1, Some(700_000)), (2, None), (3, None)]);
+    }
+
+    /// L4: a published frame carries the latch's GPU term of every frame
+    /// the latch joined since the last publish, each to its own record.
+    #[test]
+    fn a_commit_sets_each_joined_frames_latch_gpu_term_on_its_record() {
+        let ring = FrameTimingsRing::new(64);
+        for frame_id in 1..=3 {
+            ring.commit(record(frame_id));
+        }
+        ring.commit_amending(
+            record(4),
+            &[(1, 1_400_000)],
+            &carry(Some((3, 500_000)), &[(1, 1_000_000), (2, 900_000), (77, 1)]),
+        );
+        let mut records = Vec::new();
+        ring.latest(4, &mut records);
+        let terms: Vec<(u64, Option<u64>, Option<u64>, Option<u64>)> = records
+            .iter()
+            .map(|record| {
+                (
+                    record.frame_id,
+                    record.gpu_cost_ns,
+                    record.latch_gpu_ns,
+                    record.latch_ui_ns,
+                )
+            })
+            .collect();
+        assert_eq!(
+            terms,
+            [
+                (1, Some(1_400_000), Some(1_000_000), None),
+                (2, None, Some(900_000), None),
+                (3, None, None, Some(500_000)),
+                (4, None, None, None),
+            ],
+            "each term lands on its own frame's record; frame 77's has none"
+        );
     }
 
     #[test]
@@ -655,9 +717,17 @@ mod tests {
         }
         let _ = ring.amend_gpu(9_999, GpuFrameTiming::default());
         let _ = ring.amend_presented(9_998, kui_frame::timings::DrawableReading::Missing);
-        let _ = ring.commit_amending(record(10_000), &[(9_997, 1_200_000)], None);
+        let _ = ring.commit_amending(
+            record(10_000),
+            &[(9_997, 1_200_000)],
+            &LatchCarry::default(),
+        );
         let _ = ring.amend_gpu_costs(&[(9_996, 1_100_000)]);
-        let _ = ring.commit_amending(record(10_001), &[], Some((10_000, 600_000)));
+        let _ = ring.commit_amending(
+            record(10_001),
+            &[],
+            &carry(Some((10_000, 600_000)), &[(9_999, 700_000)]),
+        );
         let delta = crate::alloc_counter::thread_snapshot().delta_since(before);
         assert!(
             delta.is_zero(),
