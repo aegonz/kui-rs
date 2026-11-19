@@ -24,9 +24,13 @@
 //   the rasterizer's pixel-centre rule is its coverage; a border's inner
 //   edge is tested the same way.
 // - Shadow: Evan Wallace's rounded-box shadow, an erf across and four
-//   samples of the Gaussian down, each sample row with the radii of its
-//   own half (top or bottom) and each side with its own corner. Sigma
-//   under a quarter pixel draws the soft shape instead.
+//   bands down: each band's exact Gaussian mass (erf at its edges) times
+//   the box's mass across at the band's middle row, with the radii of
+//   that row's half (top or bottom) and each side's own corner. A box
+//   without radii is exact, whatever its size against sigma; four point
+//   samples of the Gaussian were not, by about 1 % at the middle of a box
+//   under six sigma tall. Sigma under a quarter pixel draws the soft shape
+//   instead.
 
 const QUAD_SOFT: u32 = 0u;
 const QUAD_HARD: u32 = 1u;
@@ -193,25 +197,26 @@ fn quad_shadow_x(x: f32, y: f32, sigma: f32, left: f32, right: f32, half: vec2<f
 }
 
 // The shadow's coverage at `q`: the box blurred by a Gaussian of `sigma`,
-// integrated down by four midpoint samples within three sigma. `radii`
-// are tl, tr, br, bl.
+// integrated down over four bands within three sigma of `q`. `radii` are
+// tl, tr, br, bl.
 fn quad_shadow(q: vec2<f32>, half: vec2<f32>, sigma: f32, radii: vec4<f32>) -> f32 {
-    let low = q.y - half.y;
-    let high = q.y + half.y;
-    let start = clamp(-3.0 * sigma, low, high);
-    let end = clamp(3.0 * sigma, low, high);
+    let start = clamp(-3.0 * sigma, q.y - half.y, q.y + half.y);
+    let end = clamp(3.0 * sigma, q.y - half.y, q.y + half.y);
     let step = (end - start) * 0.25;
-    var y = start + step * 0.5;
-    var value = 0.0;
-    let norm = 1.0 / (sqrt(2.0 * 3.14159265) * sigma);
+    // The Gaussian's cumulative mass at the five band edges.
+    let scale = sqrt(0.5) / sigma;
+    let first = quad_erf(vec2(start, start + step) * scale);
+    let second = quad_erf(vec2(start + 2.0 * step, start + 3.0 * step) * scale);
+    let last = quad_erf(vec2(end) * scale).x;
+    let edges = vec4(first, second);
+    let mass = 0.5 * (vec4(edges.yzw, last) - edges);
     let most = vec2(min(half.x, half.y));
+    var value = 0.0;
     for (var i = 0; i < 4; i++) {
-        let gauss = exp(-(y * y) / (2.0 * sigma * sigma)) * norm;
-        // The sample row's half: its left and right corners.
-        let row = q.y - y;
+        // The band's middle row, and its half's left and right corners.
+        let row = q.y - (start + step * (f32(i) + 0.5));
         let corners = clamp(select(radii.wz, radii.xy, row < 0.0), vec2(0.0), most);
-        value += quad_shadow_x(q.x, row, sigma, corners.x, corners.y, half) * gauss * step;
-        y += step;
+        value += quad_shadow_x(q.x, row, sigma, corners.x, corners.y, half) * mass[i];
     }
     return value;
 }

@@ -1,6 +1,6 @@
 //! The renderer's allocation rows for `cargo perfcheck`:
-//! `render/quads_{static,tick}/{1k,145k}/<backend>/{own,wgpu}` (R1a's flat
-//! quads), and R2a's `render/rrect_dense/<backend>/{own,wgpu}` (145,000
+//! `render/quads_{static,tick}/{1k,145k}/<backend>/{own,wgpu}` (snapped
+//! flat quads), `render/rrect_dense/<backend>/{own,wgpu}` (145,000
 //! rounded quads) and `render/lines_grid/<backend>/{own,wgpu}` (50,000
 //! chart-grid lines), both ticking: 100 single-record rewrites a frame.
 //!

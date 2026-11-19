@@ -1,9 +1,9 @@
 //! The renderer's grid scenes in the `--scene` registry, drawn by the
 //! renderer and timed by the harness.
 //!
-//! R1a's `quads/{1k,145k}/{static,tick}`, and R2a's
-//! `rrect/145k/{static,tick}` (today's renderer's recorded scene, which
-//! R2a's 1.10x GPU bar compares against) and `lines/50k/{static,tick}`.
+//! `quads/{1k,145k}/{static,tick}` (snapped flat quads),
+//! `rrect/145k/{static,tick}` (the old renderer's recorded scene, which the
+//! 1.10x GPU bar compares against) and `lines/50k/{static,tick}`.
 //!
 //! Each scene is one [`WindowRenderer`] on its own [`DeviceShared`],
 //! drawing a [`SceneGrid`] into kui-render's retained target (3024 × 1964,
@@ -63,7 +63,7 @@ pub static SCENES: &[SceneEntry] = &[
     },
     SceneEntry {
         name: "rrect/145k/static",
-        about: "145,000 rounded quads (1 pt corners), today's renderer's recorded scene, an empty delta each frame",
+        about: "145,000 rounded quads (1 pt corners), the old renderer's recorded scene, an empty delta each frame",
         open: |cx| open_grid(cx, rounded(), Phase::Static),
     },
     SceneEntry {

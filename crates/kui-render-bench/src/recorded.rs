@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::report::RunReport;
 
-/// The scene R2a's bars read: the recorded row's scene, drawn by the new
+/// The scene the bars read: the recorded row's scene, drawn by the new
 /// renderer.
 pub const BAR_SCENE: &str = "rrect/145k/static";
 /// The GPU bar: back-to-back GPU p50 within this many times the row's.
@@ -37,7 +37,7 @@ pub fn old_renderer_gpu_p50_ms(pace: &str) -> Option<f64> {
         .as_f64()
 }
 
-/// R2a's two bars over a session's runs of [`BAR_SCENE`], one line, or
+/// The two bars over a session's runs of [`BAR_SCENE`], one line, or
 /// `None` when the session ran no such run. Advisory: printed, never gated.
 ///
 /// The row is the median over its three rounds, so the bar takes the median

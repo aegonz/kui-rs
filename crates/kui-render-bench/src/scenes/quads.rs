@@ -1,8 +1,8 @@
 //! Quad scenes: a grid of one-quad segments over the retained target,
 //! drawn at scale 2, and the deltas that drive it.
 //!
-//! R1a's flat quads are snapped with square corners; the rounded grid is
-//! the scene today's renderer was recorded on (`recorded.rs`): the same
+//! The flat grid's quads are snapped with square corners; the rounded grid
+//! is the scene the old renderer was recorded on (`recorded.rs`): the same
 //! rects, corner radius 1 pt, not snapped.
 //!
 //! - **static**: an empty delta every frame.
@@ -66,9 +66,9 @@ impl GridSize {
 /// How a grid's quads are drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuadStyle {
-    /// R1a's: snapped, square corners.
+    /// Snapped, square corners.
     Flat,
-    /// Today's renderer's recorded scene: corner radius 1 pt, not snapped.
+    /// The old renderer's recorded scene: corner radius 1 pt, not snapped.
     Rounded,
 }
 
@@ -124,7 +124,7 @@ pub struct QuadGrid {
 }
 
 impl QuadGrid {
-    /// R1a's flat grid of `size`.
+    /// The flat grid of `size`.
     pub fn new(size: GridSize) -> Self {
         Self::with_style(size, QuadStyle::Flat)
     }
