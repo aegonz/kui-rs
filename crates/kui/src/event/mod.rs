@@ -183,8 +183,8 @@ pub(crate) enum AppCommand {
 
     /// The window's link ticks at a native period other than the one its
     /// display was last read at: the display changed mode, which winit
-    /// reports with no event (S-05). The host re-reads the display and
-    /// re-derives the present-mode predicate.
+    /// reports with no event (S-05). The host re-reads the display into
+    /// the window's cache.
     NativePeriodChanged {
         /// The window whose display changed mode.
         session_id: WindowSessionId,

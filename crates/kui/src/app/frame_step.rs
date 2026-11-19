@@ -1,7 +1,7 @@
 //! One production step of a window's frame loop (KUI v2 V1, Q06 cut 1).
 //!
 //! `FrameStep` owns everything a produced frame touches: the view container,
-//! the render-thread handle, staged geometry, damage and present-mode riders,
+//! the render-thread handle, staged geometry and damage riders,
 //! and the per-frame instrumentation. The window task's loop decides WHEN a
 //! frame runs (a `kui_frame::FrameScheduler` `Produce`); [`FrameStep::run`]
 //! does the WHAT, in order: fire lanes → clean check → apply geometry →
@@ -2219,7 +2219,7 @@ mod tests {
     /// The host's command queue can be full when a mode change reaches the
     /// link. The report must not be recorded then: later ticks carry the
     /// same period, so a recorded one would never be sent, and the host
-    /// would keep the present mode of the old reading.
+    /// would keep the display of the old reading.
     #[test]
     fn a_refused_native_period_report_is_sent_again_on_the_next_tick() {
         let t120 = Duration::from_nanos(8_333_333);
