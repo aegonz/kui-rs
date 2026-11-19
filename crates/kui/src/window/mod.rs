@@ -38,12 +38,16 @@ mod session;
 #[cfg(any(test, feature = "testing"))]
 pub(crate) mod injector;
 
-pub use active_displays::{ActiveDisplay, DisplayBounds, active_displays};
-pub use display_info::DisplayInfo;
+pub use active_displays::{
+    ActiveDisplay, DisplayBounds, active_displays, titled_window_frame_size,
+};
+pub use display_info::{DisplayInfo, WindowDisplay};
 pub(crate) use display_info::cache_display_info;
 pub(crate) use id::WindowId;
 #[cfg(any(test, feature = "testing"))]
-pub use injector::{InjectError, NativeResize, WindowInjector, window_injector};
+pub use injector::{
+    InjectError, NativeResize, WindowInjector, plant_drawing_work, window_injector,
+};
 pub(crate) use manager::{WindowEntry, WindowManager};
 pub use placement::{
     WindowLogicalSize, WindowMonitorIdentity, WindowPhysicalPosition, WindowPhysicalSize,
@@ -55,6 +59,7 @@ pub use session::{
     WindowSessionListSnapshot, WindowSessionSnapshot,
 };
 pub(crate) use session::{
-    OpenWindowResponse, SharedWindowSessionStore, WindowCommandResponse, WindowSceneDefinition,
-    WindowSessionChangeHandler, WindowSessionState, shared_window_session_store,
+    OpenWindowResponse, SharedWindowSessionStore, WindowCommandResponse, WindowDisplayResponse,
+    WindowSceneDefinition, WindowSessionChangeHandler, WindowSessionState,
+    shared_window_session_store,
 };

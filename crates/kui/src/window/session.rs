@@ -717,6 +717,23 @@ impl WindowController {
             .map_err(|_| WindowError::ResponseDropped)?
     }
 
+    /// Read the display a window session is on, on the main thread, now:
+    /// `None` while the window is on no screen (between screens, during a
+    /// drag) or off macOS.
+    pub async fn display(
+        &self,
+        session_id: WindowSessionId,
+    ) -> Result<Option<crate::window::WindowDisplay>, WindowError> {
+        let (response_tx, response_rx) = oneshot::channel();
+        self.send_command(AppCommand::ReadDisplay {
+            session_id,
+            response: response_tx,
+        })?;
+        response_rx
+            .await
+            .map_err(|_| WindowError::ResponseDropped)?
+    }
+
     /// Request redraw for a window session.
     pub fn request_redraw(&self, session_id: WindowSessionId) -> Result<(), WindowError> {
         let record = { self.sessions.read().record(session_id) };
@@ -1035,6 +1052,8 @@ impl WindowSessionStore {
 
 pub(crate) type OpenWindowResponse = oneshot::Sender<Result<WindowHandle, WindowError>>;
 pub(crate) type WindowCommandResponse = oneshot::Sender<Result<(), WindowError>>;
+pub(crate) type WindowDisplayResponse =
+    oneshot::Sender<Result<Option<crate::window::WindowDisplay>, WindowError>>;
 
 #[cfg(test)]
 mod tests {

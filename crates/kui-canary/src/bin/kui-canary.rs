@@ -19,7 +19,9 @@ use kui_canary::scene::{ColdTransition, SceneConfig, SceneId, T3Script};
 use kui_canary::scenes::{OFFSCREEN_SCENES, build_scene};
 use kui_canary::t1::run_t1;
 use kui_canary::t1_cold::{BUILT_TRANSITIONS, run_cold_child, run_cold_tier, sample_line};
+use kui_canary::t3::display::{DisplayChoice, describe};
 use kui_canary::t3::frames::write_frame_log;
+use kui_canary::t3::plant::Plant;
 use kui_canary::t3::{T3Config, run_t3};
 use kui_canary::weights::ReplicaWeights;
 use tracing_subscriber::EnvFilter;
@@ -45,7 +47,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// List scenes, T3 scripts and cold transitions.
+    /// List scenes, T3 scripts, cold transitions and the active displays.
     List,
     /// T1: offscreen through kui-perf-harness.
     T1 {
@@ -110,11 +112,18 @@ enum Command {
         #[arg(long)]
         loaded_host: bool,
         /// Open the window on this display: its system id
-        /// (`CGDirectDisplayID`), as `proto-series displays` prints it. The
-        /// window is centred on it; no system setting changes. By default
-        /// the window opens on the main display.
+        /// (`CGDirectDisplayID`) or its UUID, as `kui-canary list` prints
+        /// them. The window is centred on the display's visible frame (two
+        /// windows side by side, or offset); no system setting changes. By
+        /// default the system places the window. Either way the report
+        /// says which display the window read back.
         #[arg(long)]
-        display: Option<u32>,
+        display: Option<DisplayChoice>,
+        /// Plant a known delay in one stage, `<stage>=<microseconds>`
+        /// (`app_work`, `receipt_to_dequeue` or `drawing_work`; crosshair
+        /// scripts only), to check the stage breakdown puts it there.
+        #[arg(long)]
+        plant: Option<Plant>,
         /// Write one record per frame of the measured interval to this file
         /// (JSON), after the run ends.
         #[arg(long)]
@@ -173,6 +182,7 @@ fn main() -> Result<()> {
             seconds,
             loaded_host,
             display,
+            plant,
             frames_out,
             out_dir,
         } => t3(&T3Args {
@@ -183,6 +193,7 @@ fn main() -> Result<()> {
             seconds,
             loaded_host,
             display,
+            plant,
             frames_out: frames_out.as_deref(),
             out_dir: &out_dir,
         }),
@@ -257,6 +268,14 @@ fn list() {
             format!(" ({NOT_BUILT})")
         };
         println!("  {}{marker}", transition.name());
+    }
+    println!("displays (`t3 --display <id|uuid>`):");
+    let displays = kui::window::active_displays();
+    if displays.is_empty() {
+        println!("  none listed");
+    }
+    for display in &displays {
+        println!("  {}", describe(display));
     }
 }
 
@@ -362,7 +381,8 @@ struct T3Args<'a> {
     expect_move_to: Option<u32>,
     seconds: Option<u64>,
     loaded_host: bool,
-    display: Option<u32>,
+    display: Option<DisplayChoice>,
+    plant: Option<Plant>,
     frames_out: Option<&'a Path>,
     out_dir: &'a Path,
 }
@@ -375,7 +395,8 @@ fn t3(args: &T3Args<'_>) -> Result<()> {
         expect_move_to,
         seconds,
         loaded_host,
-        display,
+        ref display,
+        plant,
         frames_out,
         out_dir,
     } = args;
@@ -401,16 +422,20 @@ fn t3(args: &T3Args<'_>) -> Result<()> {
         duration: seconds.map_or_else(|| script.default_duration(), Duration::from_secs),
         loaded_host,
         weights: ReplicaWeights::calibrated(),
-        display,
+        display: display.clone(),
         keep_frames: frames_out.is_some(),
+        plant,
     };
     std::fs::create_dir_all(out_dir)?;
     let run = run_t3(&config)?;
     let report = run.report;
     let loaded = if loaded_host { "-loaded" } else { "" };
+    let planted = plant.map_or_else(String::new, |plant| {
+        format!("-plant-{}-{}us", plant.stage.stage().name(), plant.delay_us)
+    });
     let measured_hz = expect_move_to.unwrap_or(refresh_hz);
     let path = out_dir.join(format!(
-        "t3-{}-{}-{measured_hz}hz{loaded}.json",
+        "t3-{}-{}-{measured_hz}hz{loaded}{planted}.json",
         script.label(),
         profile.name()
     ));

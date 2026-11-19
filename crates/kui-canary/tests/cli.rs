@@ -427,6 +427,47 @@ fn t3_takes_a_display_and_a_frame_log_and_writes_nothing_when_stopped() {
     );
 }
 
+/// `--display` takes a UUID and `--plant` a stage and a delay; a name or a
+/// stage that takes no plant is refused before the run starts.
+#[test]
+fn t3_takes_a_display_uuid_and_a_plant_and_refuses_bad_ones() {
+    let dir = scratch("cli-t3-plant");
+    let run = |args: &[&str]| {
+        canary()
+            .args(["t3", "--script", "crosshair_120", "--seconds", "1"])
+            .args(args)
+            .arg("--out-dir")
+            .arg(&dir)
+            .env(NO_WINDOWS_ENV, "1")
+            .output()
+            .expect("run t3")
+    };
+    let parsed = run(&[
+        "--display",
+        "37D8832A-2D66-02CA-B9F7-8F30A301B230",
+        "--plant",
+        "drawing_work=2000",
+    ]);
+    assert!(
+        stderr_of(&parsed).contains(NO_WINDOWS_ENV),
+        "the options parsed and the guard refused:\n{}",
+        stderr_of(&parsed)
+    );
+    let named = run(&["--display", "DELL"]);
+    assert!(
+        stderr_of(&named).contains("neither a display id nor a display UUID"),
+        "{}",
+        stderr_of(&named)
+    );
+    let handoff = run(&["--plant", "handoff=2000"]);
+    assert!(
+        stderr_of(&handoff).contains("takes no plant"),
+        "{}",
+        stderr_of(&handoff)
+    );
+    assert!(is_empty(&dir), "a refused run wrote a report");
+}
+
 #[test]
 fn check_accepts_a_cold_tier_report() {
     let dir = scratch("cli-cold-check");

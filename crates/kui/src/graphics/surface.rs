@@ -1632,6 +1632,9 @@ impl WindowSurface {
         let acquired = self.acquire_next_frame();
         if acquired.is_ok() {
             stamps.mark_acquired();
+            // A rig's planted drawing work, after the acquire stamp.
+            #[cfg(feature = "testing")]
+            crate::window::injector::spin_planted_drawing_work();
         }
         self.acquired = Some(acquired);
     }

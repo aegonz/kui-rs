@@ -225,6 +225,46 @@ impl DisplayInfo {
     }
 }
 
+/// The display a window is on, read on the main thread
+/// ([`crate::WindowController::display`]): its system id and UUID beside
+/// its [`DisplayInfo`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowDisplay {
+    /// The system id (`CGDirectDisplayID`, winit's `native_id`), as
+    /// [`super::active_displays`] lists it.
+    pub id: u32,
+    /// The display's UUID (`CGDisplayCreateUUIDFromDisplayID`), which
+    /// survives a re-plug where the id may not. `None` when the system
+    /// gives none.
+    pub uuid: Option<String>,
+    /// Its name, refresh rates and whether it is built in.
+    pub info: DisplayInfo,
+}
+
+impl WindowDisplay {
+    /// Read the display `window` is on, on the main thread. `None` off the
+    /// main thread, while the window is on no screen, or off macOS.
+    pub fn for_window(window: &winit::window::Window) -> Option<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::macos::MonitorHandleExtMacOS;
+
+            let info = DisplayInfo::for_window(window)?;
+            let id = window.current_monitor()?.native_id();
+            Some(Self {
+                id,
+                uuid: super::active_displays::display_uuid(id),
+                info,
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = window;
+            None
+        }
+    }
+}
+
 /// Store `info` as a window's cached display when a field changed. Returns
 /// whether it did.
 pub(crate) fn cache_display_info(cached: &RefCell<Option<DisplayInfo>>, info: DisplayInfo) -> bool {

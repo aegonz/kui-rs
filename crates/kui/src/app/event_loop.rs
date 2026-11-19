@@ -75,8 +75,8 @@ use crate::platform::OsActivityCell;
 use crate::style::Color;
 use crate::view_host::ViewContainer;
 use crate::window::{
-    DisplayInfo, OpenWindowResponse, SharedWindowSessionStore, WindowController, WindowEntry,
-    WindowError, WindowHandle, WindowId, WindowInstancePolicy, WindowManager,
+    DisplayInfo, OpenWindowResponse, SharedWindowSessionStore, WindowController, WindowDisplay,
+    WindowEntry, WindowError, WindowHandle, WindowId, WindowInstancePolicy, WindowManager,
     WindowMonitorIdentity, WindowOpenRequest, WindowPhysicalPosition, WindowPhysicalSize,
     WindowPosition, WindowPresentation, WindowSceneDefinition, WindowSessionChangeHandler,
     WindowSessionId, WindowSessionState, cache_display_info,
@@ -1387,6 +1387,18 @@ impl AppHandler {
                 response,
             } => {
                 let result = self.focus_session(session_id);
+                let _ = response.send(result);
+            }
+
+            AppCommand::ReadDisplay {
+                session_id,
+                response,
+            } => {
+                let result = self.session_window_id(session_id).map(|id| {
+                    self.windows
+                        .get(id)
+                        .and_then(|entry| WindowDisplay::for_window(entry.window.as_ref()))
+                });
                 let _ = response.send(result);
             }
 
