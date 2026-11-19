@@ -16,9 +16,9 @@
 pub(crate) mod capture;
 mod command;
 mod executor;
-mod gpu_cost;
+use kui_host::devtools::gpu_cost;
 pub(crate) mod overlay;
-mod present_override;
+use kui_host::devtools::present_override;
 mod query;
 mod server;
 

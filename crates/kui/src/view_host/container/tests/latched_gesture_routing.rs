@@ -116,7 +116,9 @@ impl crate::component::EventHandler for ChannelRecorderElement {
     }
 
     fn on_pointer_signal(&mut self, event: &PointerSignalEvent, _bounds: Rect) -> EventOutcome {
-        let PointerSignalEvent::Scroll { .. } = event;
+        let PointerSignalEvent::Scroll { .. } = event else {
+            return EventOutcome::ignored();
+        };
         self.log.lock().expect("log lock").push((self.id, "signal"));
         EventOutcome::handled()
     }

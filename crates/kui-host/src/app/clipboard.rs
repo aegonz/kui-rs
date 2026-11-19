@@ -10,7 +10,7 @@
 //!   no feature flag). Apps install it explicitly via `App::with_clipboard`;
 //!   the container default is intentionally left as `MemoryClipboardService`.
 //!
-//! The trait is exposed through [`crate::component::ComponentServices`] so
+//! The trait is exposed through kui's `ComponentServices` so
 //! components reach the clipboard via `cx.services().clipboard()` instead of
 //! threading a parameter through every layer.
 //!

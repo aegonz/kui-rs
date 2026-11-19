@@ -30,14 +30,6 @@
 //! `events.rs`, `focusable.rs`, `layout_guide.rs`, `lifecycle.rs`,
 //! and `overlay_provider.rs`.
 
-// Module-scope re-imports kept reachable to sibling modules via `super::*`
-// (most notably `events.rs`, which historically read these out of the
-// pre-split hub) and to the `tests` submodule via its `use super::*;`
-// glob. Keeping them here means the trait moves require no edits to
-// existing siblings or test code.
-use std::sync::atomic::{AtomicU64, Ordering};
-
-use crate::input::{KeyboardEvent, MouseButton, ScrollDelta};
 use crate::interaction::ElementId;
 
 #[cfg(test)]
@@ -62,15 +54,17 @@ pub use any_view::{AnyView, RebuildOutcome};
 pub use command_provider::CommandProvider;
 pub use element::Element;
 pub use event_handler::{EventHandler, ScrollReveal};
-#[cfg(feature = "metrics")]
-pub(crate) use events::OsStamp;
 pub(crate) use events::TranslatedSubtree;
 pub use events::{
     CommandContext, EventCapture, EventContext, EventDisposition, EventFocus, EventInvalidation,
-    EventOutcome, EventPhase, EventTimestamp, FocusReason, InputEvent, PointerGestureEvent,
-    PointerGesturePhase, PointerSignalEvent,
+    EventOutcome, EventPhase,
 };
 pub use focusable::Focusable;
+// The input vocabulary lives in `kui-host`; kui names it here.
+pub use kui_host::input::{
+    EventTimestamp, FocusReason, InputEvent, PointerGestureEvent, PointerGesturePhase,
+    PointerSignalEvent,
+};
 pub use layout_guide::LayoutGuide;
 pub use lifecycle::Lifecycle;
 pub use overlay_provider::{OverlayProvider, OverlayProviderRegistry};

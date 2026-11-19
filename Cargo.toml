@@ -17,6 +17,7 @@ kui-calendar = { path = "crates/kui-calendar" }
 kui-coordination = { path = "crates/kui-coordination" }
 kui-dashboard = { path = "crates/kui-dashboard" }
 kui-frame = { path = "crates/kui-frame" }
+kui-host = { path = "crates/kui-host" }
 kui-macros = { path = "crates/kui-macros" }
 kui-records = { path = "crates/kui-records" }
 kui-render = { path = "crates/kui-render" }

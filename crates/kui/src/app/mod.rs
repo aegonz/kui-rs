@@ -62,8 +62,7 @@
 //! }
 //! ```
 
-mod clipboard;
-mod event_clock;
+use kui_host::app::{clipboard, event_clock};
 mod event_loop;
 pub(crate) mod frame_mailbox;
 mod frame_step;
@@ -75,9 +74,9 @@ mod runtime;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub(crate) mod ui_thread;
-pub(crate) mod vsync_select;
+pub(crate) use kui_host::app::vsync_select;
 pub mod wake;
-mod window_activity;
+use kui_host::app::window_activity;
 mod window_task;
 
 pub use clipboard::{

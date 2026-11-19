@@ -12,9 +12,14 @@
 //! [`crate::component::ComponentServices`] so component code reaches it via
 //! `cx.services().command_registry()`.
 
+mod binding;
 mod registry;
 mod resolver;
 
+pub use binding::{
+    Command, CommandBinding, CommandDescriptor, CommandDiagnostic, CommandModalPolicy,
+    CommandScope, CommandSnapshot, CommandState, Shortcut, ShortcutKey,
+};
 #[allow(unused_imports)]
 pub use registry::{CommandRegistry, RegisteredCommand};
 pub(crate) use resolver::*;

@@ -789,3 +789,20 @@ fn record_render_bindings_accumulates_until_reset() {
     assert_eq!(metrics.render_uniform_writes, 0);
     assert_eq!(metrics.render_bind_groups_created, 0);
 }
+
+/// `App::new` stamps the process start on the host's global startup
+/// timeline.
+#[test]
+fn the_app_stamps_process_start_on_the_global_timeline() {
+    use crate::metrics::startup::{StartupStage, StartupTimeline};
+    let _app = crate::App::new();
+    assert!(
+        StartupTimeline::global()
+            .elapsed(StartupStage::ProcessStart)
+            .is_some()
+    );
+    assert!(std::ptr::eq(
+        StartupTimeline::global(),
+        StartupTimeline::global()
+    ));
+}

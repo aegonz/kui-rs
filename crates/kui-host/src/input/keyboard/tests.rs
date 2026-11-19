@@ -439,138 +439,6 @@ fn keyboard_event_modifiers_changed() {
     }
 }
 
-#[test]
-fn shortcut_matches_logical_pressed_event_and_ignores_repeat_by_default() {
-    let shortcut = Shortcut::logical(Key::Character('s'), Modifiers::empty());
-    let event = KeyboardEvent::Pressed {
-        key: Key::Character('s'),
-        physical_key: PhysicalKey::Code(PhysicalKeyCode::KeyS),
-        modifiers: Modifiers::empty(),
-        repeat: false,
-        text: None,
-    };
-    let repeat_event = KeyboardEvent::Pressed {
-        key: Key::Character('s'),
-        physical_key: PhysicalKey::Code(PhysicalKeyCode::KeyS),
-        modifiers: Modifiers::empty(),
-        repeat: true,
-        text: None,
-    };
-
-    assert!(shortcut.matches_event(&event));
-    assert!(!shortcut.matches_event(&repeat_event));
-    assert!(shortcut.repeat(true).matches_event(&repeat_event));
-}
-
-#[test]
-fn shortcut_matches_physical_key_across_logical_layouts() {
-    let shortcut = Shortcut::physical(PhysicalKey::Code(PhysicalKeyCode::KeyQ), Modifiers::empty());
-    let event = KeyboardEvent::Pressed {
-        key: Key::Character('a'),
-        physical_key: PhysicalKey::Code(PhysicalKeyCode::KeyQ),
-        modifiers: Modifiers::empty(),
-        repeat: false,
-        text: Some("a".to_string()),
-    };
-
-    assert!(shortcut.matches_event(&event));
-}
-
-#[test]
-fn shortcut_ignores_non_pressed_events() {
-    let shortcut = Shortcut::logical(Key::Character('s'), Modifiers::empty());
-    let event = KeyboardEvent::Released {
-        key: Key::Character('s'),
-        physical_key: PhysicalKey::Code(PhysicalKeyCode::KeyS),
-        modifiers: Modifiers::empty(),
-    };
-
-    assert!(!shortcut.matches_event(&event));
-}
-
-#[test]
-fn command_binding_keeps_command_and_shortcut_together() {
-    let command = Command::new("orders.cancel_all");
-    let shortcut = Shortcut::logical(Key::Named(NamedKey::Escape), Modifiers::empty());
-    let binding = CommandBinding::new(command, shortcut);
-
-    assert_eq!(binding.command.id(), "orders.cancel_all");
-    assert_eq!(
-        binding.shortcut.key,
-        ShortcutKey::Logical(Key::Named(NamedKey::Escape))
-    );
-}
-
-#[test]
-fn command_binding_builder_sets_scope_enabled_and_modal_policy() {
-    let command = Command::from(String::from("app.save"));
-    let shortcut = Shortcut::logical(Key::Character('s'), Modifiers::primary_shortcut());
-    let event = KeyboardEvent::Pressed {
-        key: Key::Character('s'),
-        physical_key: PhysicalKey::Code(PhysicalKeyCode::KeyS),
-        modifiers: Modifiers::primary_shortcut(),
-        repeat: false,
-        text: None,
-    };
-
-    let binding = CommandBinding::new(command, shortcut)
-        .scene()
-        .modal_policy(CommandModalPolicy::AvailableInModal);
-
-    assert_eq!(binding.command.id(), "app.save");
-    assert_eq!(binding.scope, CommandScope::Scene);
-    assert!(binding.state.enabled);
-    assert_eq!(binding.modal_policy, CommandModalPolicy::AvailableInModal);
-    assert!(binding.modal_policy.allows_when_modal());
-    assert!(binding.matches_event(&event));
-
-    let disabled = binding.clone().disabled();
-    assert!(!disabled.state.enabled);
-    assert!(!disabled.matches_event(&event));
-
-    assert_eq!(
-        disabled.enabled(true).focused().scope,
-        CommandScope::Focused
-    );
-    assert_eq!(binding.clone().window().scope, CommandScope::Window);
-    assert_eq!(
-        binding.clone().application().scope,
-        CommandScope::Application
-    );
-    assert!(!CommandModalPolicy::BlockedByModal.allows_when_modal());
-}
-
-#[test]
-fn command_descriptor_expands_to_bindings_with_metadata() {
-    let shortcut = Shortcut::logical(Key::Character('p'), Modifiers::primary_shortcut());
-    let descriptor = CommandDescriptor::new("app.palette", "Command Palette")
-        .shortcut(shortcut.clone())
-        .application()
-        .disabled()
-        .available_in_modal();
-
-    let bindings = descriptor.bindings();
-
-    assert_eq!(bindings.len(), 1);
-    assert_eq!(bindings[0].command.id(), "app.palette");
-    assert_eq!(bindings[0].title, "Command Palette");
-    assert_eq!(bindings[0].shortcut, shortcut);
-    assert_eq!(bindings[0].scope, CommandScope::Application);
-    assert!(!bindings[0].state.can_run());
-    assert_eq!(
-        bindings[0].modal_policy,
-        CommandModalPolicy::AvailableInModal
-    );
-}
-
-#[test]
-fn primary_shortcut_uses_platform_command_modifier() {
-    let modifiers = Modifiers::primary_shortcut();
-
-    assert!(modifiers.command_or_control());
-    assert!(!modifiers.is_empty());
-}
-
 // Test Key equality and hashing
 #[test]
 fn key_equality() {
@@ -682,11 +550,9 @@ fn keyboard_event_clone() {
 }
 
 #[test]
-fn text_edit_command_ids_are_stable() {
-    assert_eq!(Command::text_copy().id(), "kui.text.copy");
-    assert_eq!(Command::text_cut().id(), "kui.text.cut");
-    assert_eq!(Command::text_paste().id(), "kui.text.paste");
-    assert_eq!(Command::TEXT_COPY_ID, "kui.text.copy");
-    assert_eq!(Command::TEXT_CUT_ID, "kui.text.cut");
-    assert_eq!(Command::TEXT_PASTE_ID, "kui.text.paste");
+fn primary_shortcut_uses_platform_command_modifier() {
+    let modifiers = Modifiers::primary_shortcut();
+
+    assert!(modifiers.command_or_control());
+    assert!(!modifiers.is_empty());
 }

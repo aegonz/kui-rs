@@ -65,17 +65,15 @@
 //! }
 //! ```
 
-mod cursor;
-mod keyboard;
-mod mouse;
 mod scroll_input;
 
-pub use cursor::CursorStyle;
-pub use keyboard::{
+pub use crate::command::{
     Command, CommandBinding, CommandDescriptor, CommandDiagnostic, CommandModalPolicy,
-    CommandScope, CommandSnapshot, CommandState, Key, KeyboardEvent, Modifiers, NamedKey,
-    PhysicalKey, PhysicalKeyCode, Shortcut, ShortcutKey,
+    CommandScope, CommandSnapshot, CommandState, Shortcut, ShortcutKey,
 };
-pub use mouse::{MouseButton, ScrollDelta, TouchPhase};
+pub use kui_host::input::{
+    CursorStyle, Key, KeyboardEvent, Modifiers, MouseButton, NamedKey, PhysicalKey,
+    PhysicalKeyCode, ScrollDelta, TouchPhase,
+};
 pub(crate) use scroll_input::{PreciseDeltaBank, can_consume_offset_delta};
 pub use scroll_input::{ScrollInput, ScrollSource};

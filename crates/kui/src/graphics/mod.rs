@@ -294,9 +294,9 @@
 
 mod compositor;
 mod context;
-mod gpu_completion;
+use kui_host::graphics::gpu_completion;
 #[cfg(target_os = "macos")]
-mod metal_layer;
+use kui_host::graphics::metal_layer;
 mod surface;
 
 pub use compositor::{CompositeCheck, Compositor};

@@ -6,7 +6,7 @@
 //!
 //! 1. `WindowTask::run` samples its clock exactly once per iteration and
 //!    never calls `Instant::now()` itself.
-//! 2. No deleted pacer symbol survives in `crates/kui/src`.
+//! 2. No deleted pacer symbol survives in `crates/kui/src` or `crates/kui-host/src`.
 //! 3. The scheduler binding sends no re-arm: no channel, and one wake site.
 //! 4. Nothing on the frame path waits on a tokio timer (whole-ms rounding).
 //! 5. The frame step never writes the refresh period (the Phase 1 30 FPS
@@ -88,7 +88,9 @@ fn the_frame_reclaim_guard_borrows_the_existing_shutdown_owner() {
 #[test]
 fn no_deleted_pacer_symbol_survives() {
     let mut offenders = Vec::new();
-    for path in rust_files(&src_root()) {
+    // The window host's files live in `kui-host` beside this crate.
+    let host = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../kui-host/src");
+    for path in rust_files(&src_root()).into_iter().chain(rust_files(&host)) {
         let src = production(&path);
         for (line_no, line) in src.lines().enumerate() {
             for symbol in DELETED_PACER_SYMBOLS {

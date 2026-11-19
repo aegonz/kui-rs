@@ -147,7 +147,7 @@ static TEST_ALLOCATOR: alloc_counter::SystemCountingAllocator =
 
 // Module declarations
 pub mod accessibility;
-pub mod alloc_counter;
+pub use kui_host::alloc_counter;
 pub mod animation;
 pub mod app;
 mod command;
@@ -173,13 +173,13 @@ pub mod layout;
 pub mod lifecycle;
 pub mod metrics;
 pub mod overlay;
-mod platform;
+use kui_host::platform;
 pub mod profile;
 pub mod reactive;
 pub mod reconciler;
 pub mod render;
 pub mod responsive;
-pub mod scene;
+pub use kui_host::window::scene;
 pub mod scheduler;
 pub mod spatial;
 pub mod state;

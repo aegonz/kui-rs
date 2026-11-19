@@ -1050,8 +1050,10 @@ mod tests {
         let later = collector.collect_present_submission_metrics();
         let earlier = kui::metrics::PresentSubmissionMetrics::default();
         assert!(earlier.checked_delta_since(&later).is_none());
-        let mut saturated = kui::metrics::PresentSubmissionMetrics::default();
-        saturated.saturated = true;
+        let saturated = kui::metrics::PresentSubmissionMetrics {
+            saturated: true,
+            ..Default::default()
+        };
         assert!(saturated.checked_delta_since(&earlier).is_none());
     }
 

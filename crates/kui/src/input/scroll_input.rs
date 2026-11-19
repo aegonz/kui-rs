@@ -51,7 +51,17 @@ pub struct ScrollInput {
 impl ScrollInput {
     /// Decode a wheel/pointer-signal scroll event.
     pub fn from_signal(event: &PointerSignalEvent) -> Self {
-        let PointerSignalEvent::Scroll { delta, .. } = event;
+        // The vocabulary grows by addition: a signal this decoder does not
+        // know moves nothing.
+        let PointerSignalEvent::Scroll { delta, .. } = event else {
+            return Self {
+                dx: 0.0,
+                dy: 0.0,
+                phase: TouchPhase::Moved,
+                source: ScrollSource::Wheel,
+                scale: 0.0,
+            };
+        };
         let (dx, dy) = delta.content_delta_pixels();
         let source = match delta {
             ScrollDelta::Lines { .. } => ScrollSource::Wheel,
@@ -101,6 +111,14 @@ impl ScrollInput {
                 dx: 0.0,
                 dy: 0.0,
                 phase: TouchPhase::Cancelled,
+                source: ScrollSource::Trackpad,
+                scale: 0.0,
+            },
+            // A gesture this decoder does not know moves nothing.
+            _ => Self {
+                dx: 0.0,
+                dy: 0.0,
+                phase: TouchPhase::Moved,
                 source: ScrollSource::Trackpad,
                 scale: 0.0,
             },
@@ -182,7 +200,7 @@ mod tests {
         let si = ScrollInput::from_signal(&ev);
         assert_eq!(si.source, ScrollSource::Wheel);
         // `Lines` deltas scale by LINE_SCROLL_PIXELS (= 20.0, see
-        // `crates/kui/src/input/mouse.rs`).
+        // `crates/kui-host/src/input/mouse.rs`).
         assert_eq!(si.dy, -3.0 * 20.0);
         assert_eq!(si.scale, 0.0);
     }

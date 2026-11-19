@@ -30,7 +30,6 @@
 
 mod active_displays;
 mod display_info;
-mod id;
 mod manager;
 mod placement;
 mod session;
@@ -43,12 +42,12 @@ pub use active_displays::{
 };
 pub(crate) use display_info::cache_display_info;
 pub use display_info::{DisplayInfo, WindowDisplay};
-pub(crate) use id::WindowId;
 #[cfg(any(test, feature = "testing"))]
 pub use injector::{
     InjectError, NativeResize, WindowInjector, plant_drawable_wait, plant_drawing_work,
     window_injector,
 };
+pub(crate) use kui_host::window::WindowId;
 pub(crate) use manager::{WindowEntry, WindowManager};
 pub use placement::{
     WindowLogicalSize, WindowMonitorIdentity, WindowPhysicalPosition, WindowPhysicalSize,

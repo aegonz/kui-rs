@@ -21,7 +21,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::component::EventTimestamp;
+use crate::input::EventTimestamp;
 
 /// The oldest an OS event time may be, relative to its receipt, before the
 /// clock uses the receipt instead (estimate: far above AppKit's dispatch
@@ -48,7 +48,7 @@ const SMART_MAGNIFY: u64 = 32;
 /// The winit callback being stamped, which decides the `NSEvent` types that
 /// may back it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum OsInputKind {
+pub enum OsInputKind {
     /// `CursorMoved`: winit's `mouse_motion` runs inside the move, drag,
     /// button, wheel, magnify, smart-magnify and rotate handlers.
     Pointer,
@@ -71,7 +71,7 @@ pub(crate) enum OsInputKind {
 
 impl OsInputKind {
     /// Whether an `NSEvent` of this raw type can back this callback.
-    pub(crate) const fn accepts(self, ns_event_type: u64) -> bool {
+    pub const fn accepts(self, ns_event_type: u64) -> bool {
         match self {
             Self::Pointer => matches!(
                 ns_event_type,
@@ -107,7 +107,7 @@ pub(crate) struct OsEvent {
 
 /// Stamps input with the OS event time. One per host, on the main thread.
 #[derive(Debug, Default)]
-pub(crate) struct EventClock {
+pub struct EventClock {
     /// The newest stamp given, so stamps never go backwards.
     last: Option<Instant>,
     /// The host-time pair, resampled once it is stale.
@@ -117,12 +117,12 @@ pub(crate) struct EventClock {
 
 impl EventClock {
     /// A clock with no stamp yet.
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 
     /// Stamp the input winit is delivering now.
-    pub(crate) fn stamp(&mut self, kind: OsInputKind) -> EventTimestamp {
+    pub fn stamp(&mut self, kind: OsInputKind) -> EventTimestamp {
         let received = Instant::now();
         #[cfg(target_os = "macos")]
         {
@@ -193,11 +193,11 @@ fn os_stamp(
     mapped: Option<Instant>,
     trusted: bool,
     received: Instant,
-) -> crate::component::OsStamp {
+) -> crate::input::event::OsStamp {
     use kui_frame::timings::{MAX_OS_FUTURE_SKEW, OsEventTime};
 
     let Some(at) = mapped else {
-        return crate::component::OsStamp {
+        return crate::input::event::OsStamp {
             cause: OsEventTime::Unmatched,
             unused: None,
         };
@@ -213,7 +213,7 @@ fn os_stamp(
     } else {
         OsEventTime::Stale
     };
-    crate::component::OsStamp {
+    crate::input::event::OsStamp {
         cause,
         unused: (!trusted).then_some(at),
     }
@@ -237,7 +237,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{EventClock, MAX_OS_EVENT_AGE, OsEvent, OsInputKind};
-    use crate::component::EventTimestamp;
+    use crate::input::EventTimestamp;
 
     const MOUSE_MOVED: u64 = 5;
     const KEY_DOWN: u64 = 10;

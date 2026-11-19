@@ -107,18 +107,18 @@ mod collector;
 pub mod counters;
 mod frame_metrics;
 #[cfg(feature = "metrics")]
-mod frame_timings_ring;
+use kui_host::metrics::frame_timings_ring;
 #[cfg(feature = "metrics")]
-mod gpu_timing;
+use kui_host::metrics::gpu_timing;
 #[cfg(feature = "metrics")]
-mod input_latency;
+use kui_host::metrics::input_latency;
 #[cfg(feature = "metrics")]
-mod input_stamps;
-mod latency_histogram;
+use kui_host::metrics::input_stamps;
+use kui_host::metrics::latency_histogram;
 #[cfg(feature = "metrics")]
-mod link_slots;
+use kui_host::metrics::link_slots;
 mod reasons;
-pub mod startup;
+pub use kui_host::metrics::startup;
 #[cfg(feature = "metrics")]
 mod window_timings;
 
@@ -140,14 +140,8 @@ pub use gpu_timing::{
 #[cfg(feature = "metrics")]
 pub use input_latency::{InputLatencyHistograms, InputSpan};
 #[cfg(feature = "metrics")]
-pub(crate) use input_stamps::note_input_stamp;
-#[cfg(feature = "metrics")]
 pub use input_stamps::{InputStampCounts, input_stamp_counts};
 
-/// Count one input stamp (no-op without `metrics`).
-#[cfg(not(feature = "metrics"))]
-#[inline]
-pub(crate) const fn note_input_stamp(_os: bool) {}
 pub use latency_histogram::{
     FRAME_LATENCY_HISTOGRAM_BUCKETS, FrameLatencyHistogram, PresentSubmissionInterval,
     PresentSubmissionMetrics,

@@ -1,0 +1,47 @@
+[package]
+name = "kui-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "KUI's window host: input vocabulary, OS services, Metal layer, GPU completion and frame-timing records"
+license.workspace = true
+repository.workspace = true
+keywords = ["window", "input", "kui"]
+categories = ["gui"]
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Frame-timing records, input-latency histograms and input-stamp counts.
+metrics = []
+# The host's live devtools switches: the present-mode override, the GPU-cost
+# source and the vsync-source override.
+devtools = []
+# Test hooks for other crates' tests: the frame-timings ring's lock count.
+testing = ["kui-frame/testing"]
+
+[dependencies]
+arboard.workspace = true
+kui-frame.workspace = true
+kui-types.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2-06.workspace = true
+objc2-06.workspace = true
+objc2-app-kit-03.workspace = true
+objc2-core-graphics-03.workspace = true
+objc2-foundation-03.workspace = true
+objc2-metal-03.workspace = true
+objc2-quartz-core-03.workspace = true
+
+[dev-dependencies]
+pollster.workspace = true
+serde_json.workspace = true
