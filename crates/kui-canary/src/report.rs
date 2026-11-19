@@ -361,19 +361,6 @@ pub struct DisplayReading {
     pub built_in: bool,
 }
 
-impl From<&kui::window::WindowDisplay> for DisplayReading {
-    fn from(display: &kui::window::WindowDisplay) -> Self {
-        Self {
-            id: display.id,
-            uuid: display.uuid.clone(),
-            name: display.info.monitor_name.clone(),
-            refresh_millihertz: display.info.current_refresh_millihertz,
-            max_refresh_millihertz: display.info.max_refresh_millihertz,
-            built_in: display.info.built_in,
-        }
-    }
-}
-
 /// The display a windowed run measured on.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -389,11 +376,17 @@ pub struct DisplaySection {
     /// Each window's frame top-left as the run placed it, in global logical
     /// points; empty when the system placed them.
     pub window_positions: Vec<[i32; 2]>,
-    /// Each window's content size in logical points, primary first, as its
-    /// session recorded it when the interval started: the real size, smaller
-    /// than the scene's when `--display` clamped the window to the visible
-    /// frame. Empty where not read.
-    pub window_sizes: Vec<[u32; 2]>,
+    /// Each scene's content size in logical points, primary first.
+    pub asked_sizes: Vec<[u32; 2]>,
+    /// The content size each window was opened at: smaller than asked where
+    /// `--display` shrank it to fit the display's visible frame.
+    pub opened_sizes: Vec<[u32; 2]>,
+    /// Each window's content size as its session recorded it when the
+    /// interval started (`None`: no such session). The record follows the
+    /// window's resize events, so it is the size the system gave the window
+    /// once one came; that it matches the glass is not yet checked in a
+    /// window.
+    pub window_sizes: Vec<Option<[u32; 2]>>,
     /// The window link's last tick period when the interval ended: the rate
     /// the window actually ran at.
     pub link_period_ns: Metric<u64>,
@@ -402,11 +395,24 @@ pub struct DisplaySection {
 }
 
 impl DisplaySection {
-    /// The section with each window's real content size, primary first.
+    /// The section with each window's content size as the scene asked, as
+    /// opened and as read back, primary first.
     #[must_use]
-    pub fn with_window_sizes(mut self, window_sizes: Vec<[u32; 2]>) -> Self {
-        self.window_sizes = window_sizes;
+    pub fn with_window_sizes(
+        mut self,
+        asked: Vec<[u32; 2]>,
+        opened: Vec<[u32; 2]>,
+        read_back: Vec<Option<[u32; 2]>>,
+    ) -> Self {
+        self.asked_sizes = asked;
+        self.opened_sizes = opened;
+        self.window_sizes = read_back;
         self
+    }
+
+    /// Whether a window opened smaller than its scene asked.
+    pub fn clamped(&self) -> bool {
+        self.asked_sizes != self.opened_sizes
     }
 
     /// The section for a run that asked for `requested`, placed its windows
@@ -425,6 +431,8 @@ impl DisplaySection {
             at_start: Metric::from_option(at_start, absent),
             at_end: Metric::from_option(at_end, absent),
             window_positions,
+            asked_sizes: Vec::new(),
+            opened_sizes: Vec::new(),
             window_sizes: Vec::new(),
             link_period_ns: Metric::from_option(
                 link_period.map(|period| u64::try_from(period.as_nanos()).unwrap_or(u64::MAX)),

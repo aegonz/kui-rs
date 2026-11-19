@@ -26,14 +26,23 @@ pub const MAX_MISSING_STREAK_PERCENT: u64 = 1;
 /// Streak frames that may always lack an exact time, however short the run.
 pub const MIN_MISSING_STREAK_ALLOWANCE: u64 = 3;
 
+/// Two presented frames at most this many link slots apart are one
+/// streak: 33 ms at 120 Hz, so a window presenting at 60 or 30 a second is
+/// still in a streak, and an idle window's occasional frame is not.
+pub const STREAK_MAX_SLOT_GAP: u64 = 4;
+
 /// A presented time more than this from the refresh grid is off it.
 pub const OFF_GRID_NS: u64 = 500_000;
+
+/// Above this share of off-grid frames, per thousand, a run says its
+/// presented-time medians are not glass times.
+pub const OFF_GRID_NOTE_PERMILLE: u64 = 100;
 
 /// Presented frames by whether they came in a streak, and how many of each
 /// carry their drawable's exact presented time.
 ///
 /// A frame is in a streak when the presented frame before it or after it
-/// took the neighbouring link slot.
+/// is at most [`STREAK_MAX_SLOT_GAP`] link slots away.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PresentedCoverage {
@@ -62,7 +71,9 @@ impl PresentedCoverage {
             presented: presented.len() as u64,
             ..Self::default()
         };
-        let next_slot = |a: &FrameTimings, b: &FrameTimings| b.slot_index == a.slot_index + 1;
+        let next_slot = |a: &FrameTimings, b: &FrameTimings| {
+            b.slot_index.saturating_sub(a.slot_index) <= STREAK_MAX_SLOT_GAP
+        };
         for (index, record) in presented.iter().enumerate() {
             let exact =
                 u64::from(record.presented_source == PresentedSource::DrawablePresentedTime);
@@ -150,6 +161,21 @@ impl OffGrid {
         grid
     }
 
+    /// The warning a run prints when more than [`OFF_GRID_NOTE_PERMILLE`]
+    /// of its exact presented times are off the refresh grid.
+    pub fn note(&self) -> Option<String> {
+        (self.permille > OFF_GRID_NOTE_PERMILLE).then(|| {
+            format!(
+                "{} of {} presented times ({} per thousand) are more than {} µs off the \
+                 refresh grid: their medians are not glass times",
+                self.off_grid_frames,
+                self.exact_frames,
+                self.permille,
+                OFF_GRID_NS / 1_000
+            )
+        })
+    }
+
     /// The counts and the share agree.
     pub fn validate(&self, document: &str) -> Result<()> {
         ensure!(
@@ -212,14 +238,14 @@ mod tests {
 
     #[test]
     fn isolated_frames_and_the_opening_frames_are_held_to_no_rule() {
-        // Three opening frames without times, then frames 10, 20, 30 alone.
+        // Three opening frames without times, then frames 100 slots apart.
         let records = [
             presented(1, false),
             presented(2, false),
             presented(3, false),
-            presented(10, false),
-            presented(20, false),
-            presented(30, true),
+            presented(100, false),
+            presented(200, false),
+            presented(300, true),
         ];
         let coverage = PresentedCoverage::from_records(&records);
         assert_eq!(
@@ -239,8 +265,7 @@ mod tests {
     #[test]
     fn a_streak_needs_its_exact_times() {
         let mut records: Vec<FrameTimings> = (1..=403).map(|slot| presented(slot, true)).collect();
-        // A refresh skipped at slot 200 leaves 199 and 201 in the streak by
-        // their other neighbours.
+        // A refresh skipped at slot 200 is no break in the streak.
         records.retain(|record| record.slot_index != 200);
         for record in records.iter_mut().skip(10).take(4) {
             record.presented_source = PresentedSource::DrawableMissing;
@@ -264,6 +289,11 @@ mod tests {
         coverage
             .validate("t")
             .expect("three of a short streak may miss");
+        // A window presenting every other refresh is still in a streak.
+        let half_rate: Vec<FrameTimings> = (1..=50).map(|n| presented(n * 2, false)).collect();
+        let coverage = PresentedCoverage::from_records(&half_rate);
+        assert_eq!(coverage.streak, 47);
+        assert!(coverage.validate("t").is_err(), "half rate is no escape");
         let broken: Vec<FrameTimings> = (1..=50).map(|slot| presented(slot, false)).collect();
         assert!(
             PresentedCoverage::from_records(&broken)
@@ -315,6 +345,13 @@ mod tests {
             (6, 2, 333)
         );
         grid.validate("t").expect("consistent");
+        let note = grid.note().expect("a third off the grid is flagged");
+        assert!(
+            note.contains("2 of 6") && note.contains("not glass times"),
+            "{note}"
+        );
+        let on = OffGrid::from_records(&records[..1]);
+        assert_eq!(on.note(), None, "on the grid says nothing");
         let empty = OffGrid::from_records(&[]);
         assert_eq!(empty.permille, 0);
         empty.validate("t").expect("nothing measured");

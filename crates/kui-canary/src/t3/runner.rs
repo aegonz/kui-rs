@@ -27,7 +27,7 @@ use kui_perf_harness::{FrameSample, ReportContext, aggregate_with_present_submis
 use kui_perf_schema::{DriverMode, FrameTimingsSection, Metric, NotCapturedReason};
 use kui_test::Harness;
 
-use super::display::{DisplayChoice, place_on_display};
+use super::display::{ActiveDisplay, DisplayBounds, DisplayChoice, place_on_display};
 use super::frames::FrameLog;
 use super::gaps::{PresentLog, count_parks};
 use super::glass::{OffGrid, PresentedCoverage};
@@ -225,7 +225,7 @@ struct DriverOutcome {
     displays: [Option<WindowDisplay>; 2],
     /// Each window's content size as its session recorded it when the
     /// interval started, primary first.
-    window_sizes: Vec<[u32; 2]>,
+    window_sizes: Vec<Option<[u32; 2]>>,
     /// The record buffers' room at the interval's start and end.
     record_capacity: RecordCapacity,
 }
@@ -244,7 +244,7 @@ pub fn run_t3(config: &T3Config) -> Result<T3Run> {
     let placement = config
         .display
         .as_ref()
-        .map(|choice| place_on_display(&kui::window::active_displays(), choice, &asked))
+        .map(|choice| place_on_display(&active_displays(), choice, &asked))
         .transpose()?;
     let at = |index: usize| {
         placement.as_ref().map(|placement| WindowPlace {
@@ -253,13 +253,31 @@ pub fn run_t3(config: &T3Config) -> Result<T3Run> {
             shrink: shrink(asked[index], placement.frames[index]),
         })
     };
-    let positions: Vec<[i32; 2]> = placement.as_ref().map_or_else(Vec::new, |placement| {
-        placement
-            .positions
-            .iter()
-            .map(|&position| <[i32; 2]>::from(position))
-            .collect()
-    });
+    let scenes = std::iter::once(windows.primary.as_ref()).chain(windows.secondary.as_deref());
+    let placed = PlacedWindows {
+        positions: placement.as_ref().map_or_else(Vec::new, |placement| {
+            placement
+                .positions
+                .iter()
+                .map(|&position| <[i32; 2]>::from(position))
+                .collect()
+        }),
+        asked_sizes: scenes
+            .clone()
+            .map(|scene| <[u32; 2]>::from(window_size(scene)))
+            .collect(),
+        opened_sizes: scenes
+            .enumerate()
+            .map(|(index, scene)| opened_size(scene, at(index)))
+            .collect(),
+    };
+    if placed.asked_sizes != placed.opened_sizes {
+        eprintln!(
+            "kui-canary: the window(s) do not fit the display's visible frame: \
+             opening at {:?} pt of content, not {:?}",
+            placed.opened_sizes, placed.asked_sizes
+        );
+    }
     let _plant = super::plant::arm(config.plant);
     windows.primary.setup();
     if let Some(secondary) = &windows.secondary {
@@ -320,7 +338,7 @@ pub fn run_t3(config: &T3Config) -> Result<T3Run> {
     let outcome = driver
         .join()
         .map_err(|_| anyhow!("the T3 driver thread panicked"))??;
-    build_report(config, &windows, outcome, &present_final, positions)
+    build_report(config, &windows, outcome, &present_final, placed)
 }
 
 /// Refuse a plant on a script it cannot reach: only the crosshair sweep
@@ -462,19 +480,38 @@ fn shrink(asked: (f64, f64), placed: (f64, f64)) -> (u32, u32) {
     (lost(asked.0, placed.0), lost(asked.1, placed.1))
 }
 
+/// The content size a window opens at: the scene's, less what its frame
+/// lost to fit the display.
+fn opened_size(scene: &dyn CanaryScene, placement: Option<WindowPlace>) -> [u32; 2] {
+    let (width, height) = window_size(scene);
+    let (lost_width, lost_height) = placement.map_or((0, 0), |place| place.shrink);
+    [
+        width.saturating_sub(lost_width).max(1),
+        height.saturating_sub(lost_height).max(1),
+    ]
+}
+
+/// Where and at what size the run opened its windows, primary first.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct PlacedWindows {
+    /// Each window's frame top-left as `--display` placed it; empty when the
+    /// system placed them.
+    positions: Vec<[i32; 2]>,
+    /// Each scene's content size.
+    asked_sizes: Vec<[u32; 2]>,
+    /// The content size each window was opened at.
+    opened_sizes: Vec<[u32; 2]>,
+}
+
 fn window_options(
     scene: &dyn CanaryScene,
     profile: LatencyProfile,
     title: &str,
     placement: Option<WindowPlace>,
 ) -> WindowOptions {
-    let (width, height) = window_size(scene);
-    let (lost_width, lost_height) = placement.map_or((0, 0), |place| place.shrink);
+    let [width, height] = opened_size(scene, placement);
     let options = WindowOptions::new(title)
-        .size(
-            width.saturating_sub(lost_width).max(1),
-            height.saturating_sub(lost_height).max(1),
-        )
+        .size(width, height)
         .latency_profile(profile)
         .focus_on_open(true);
     match placement {
@@ -527,6 +564,41 @@ fn after_close<T>(result: Result<T>, closed: Result<()>) -> Result<T> {
     }
 }
 
+/// Every active display the framework lists, as the placement's plain data.
+pub fn active_displays() -> Vec<ActiveDisplay> {
+    let area = |bounds: kui::window::DisplayBounds| DisplayBounds {
+        x: bounds.x,
+        y: bounds.y,
+        width: bounds.width,
+        height: bounds.height,
+    };
+    kui::window::active_displays()
+        .into_iter()
+        .map(|display| ActiveDisplay {
+            id: display.id,
+            uuid: display.uuid,
+            name: display.name,
+            built_in: display.built_in,
+            main: display.main,
+            bounds: area(display.bounds),
+            visible: display.visible.map(area),
+            refresh_millihertz: display.refresh_millihertz,
+        })
+        .collect()
+}
+
+/// The report's reading of the display a window read back.
+fn display_reading(display: &WindowDisplay) -> DisplayReading {
+    DisplayReading {
+        id: display.id,
+        uuid: display.uuid.clone(),
+        name: display.info.monitor_name.clone(),
+        refresh_millihertz: display.info.current_refresh_millihertz,
+        max_refresh_millihertz: display.info.max_refresh_millihertz,
+        built_in: display.info.built_in,
+    }
+}
+
 /// The display `session`'s window is on, read on the main thread.
 fn read_display(
     controller: &WindowController,
@@ -536,19 +608,23 @@ fn read_display(
         .map_err(|error| anyhow!("reading the window's display: {error}"))
 }
 
-/// Each open window's content size as its session records it, primary
-/// first: the size the system gave it, which a clamp makes smaller than the
-/// scene's.
+/// Each window's content size as its session records it, primary first;
+/// `None` for a session not found. The record follows the window's resize
+/// events, so it is the size the system gave the window once one came.
 fn window_sizes(
     controller: &WindowController,
     primary: WindowSessionId,
     secondary: Option<WindowSessionId>,
-) -> Vec<[u32; 2]> {
+) -> Vec<Option<[u32; 2]>> {
     let sessions = controller.sessions().sessions;
     std::iter::once(primary)
         .chain(secondary)
-        .filter_map(|id| sessions.iter().find(|session| session.id == id))
-        .map(|session| [session.width, session.height])
+        .map(|id| {
+            sessions
+                .iter()
+                .find(|session| session.id == id)
+                .map(|session| [session.width, session.height])
+        })
         .collect()
 }
 
@@ -1482,7 +1558,7 @@ fn build_report(
     windows: &Windows,
     outcome: DriverOutcome,
     present_final: &PresentSubmissionMetrics,
-    window_positions: Vec<[i32; 2]>,
+    placed: PlacedWindows,
 ) -> Result<T3Run> {
     check_interval(outcome.end, config.duration)?;
     // The stimuli start publishing just before the interval and stop just
@@ -1549,12 +1625,16 @@ fn build_report(
             outcome
                 .displays
                 .each_ref()
-                .map(|display| display.as_ref().map(DisplayReading::from)),
-            window_positions,
+                .map(|display| display.as_ref().map(display_reading)),
+            placed.positions,
             outcome.present_mode.map(PresentModeName::from),
             outcome.link_period,
         )
-        .with_window_sizes(outcome.window_sizes),
+        .with_window_sizes(
+            placed.asked_sizes,
+            placed.opened_sizes,
+            outcome.window_sizes,
+        ),
         input_stages: InputStageSection::from_records(&outcome.records),
         record_capacity: outcome.record_capacity,
         plant: config.plant,
@@ -1826,7 +1906,7 @@ mod tests {
         assert!(error.to_string().contains("closed before"), "{error}");
     }
 
-    /// S2-5.2: a window `--display` clamps opens with its content smaller by
+    /// A window `--display` shrinks to fit opens with its content smaller by
     /// what its frame lost, on that display, at the placed position.
     #[test]
     fn a_clamped_window_opens_smaller_by_what_its_frame_lost() {
@@ -2487,7 +2567,14 @@ mod tests {
         outcome: DriverOutcome,
         present_final: &PresentSubmissionMetrics,
     ) -> Result<CanaryRunReport> {
-        build_report(config, windows, outcome, present_final, Vec::new()).map(|run| run.report)
+        build_report(
+            config,
+            windows,
+            outcome,
+            present_final,
+            PlacedWindows::default(),
+        )
+        .map(|run| run.report)
     }
 
     fn outcome(interval_ns: RangeInclusive<u64>) -> DriverOutcome {
@@ -2511,7 +2598,7 @@ mod tests {
             present_mode: None,
             link_period: None,
             displays: [None, None],
-            window_sizes: vec![[1200, 800]],
+            window_sizes: vec![Some([1200, 800])],
             record_capacity: RecordCapacity {
                 reserved_for_hz: 120,
                 primary: [1_024, 1_024],
@@ -2561,7 +2648,7 @@ mod tests {
         assert_eq!(extras.presented_per_s_milli, 1_000);
     }
 
-    /// S2-5.1: static_idle and scrub_seek present nothing in a window; the
+    /// static_idle and scrub_seek present nothing in a window; the
     /// run still writes its report, with no frame held to the exact-time
     /// rule. A streak whose layer reported no times still fails.
     #[test]
@@ -2723,7 +2810,7 @@ mod tests {
             &windows,
             run,
             &PresentSubmissionMetrics::default(),
-            Vec::new(),
+            PlacedWindows::default(),
         )
         .expect("a valid report")
         .report;
@@ -2923,7 +3010,11 @@ mod tests {
             &windows,
             run,
             &PresentSubmissionMetrics::default(),
-            vec![[1592, 6]],
+            PlacedWindows {
+                positions: vec![[1592, 6]],
+                asked_sizes: vec![[1512, 982]],
+                opened_sizes: vec![[1200, 800]],
+            },
         )
         .expect("a valid report");
         assert!(run.frames.is_none(), "no per-frame log unless asked for");
@@ -2938,7 +3029,16 @@ mod tests {
             Some(2)
         );
         assert_eq!(extras.display.window_positions, [[1592, 6]]);
-        assert_eq!(extras.display.window_sizes, [[1200, 800]], "the real size");
+        assert_eq!(
+            extras.display.window_sizes,
+            [Some([1200, 800])],
+            "read back"
+        );
+        assert_eq!(extras.display.opened_sizes, [[1200, 800]]);
+        assert!(
+            extras.display.clamped(),
+            "opened smaller than the scene asked"
+        );
         assert_eq!(
             extras.display.present_mode,
             Metric::Measured(PresentModeName::Immediate)
@@ -2997,7 +3097,7 @@ mod tests {
             &windows,
             run,
             &PresentSubmissionMetrics::default(),
-            Vec::new(),
+            PlacedWindows::default(),
         )
         .expect("a valid report");
         let log = run.frames.expect("kept");

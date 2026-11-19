@@ -4,10 +4,11 @@
 //! as `kui-canary list` prints them; never by its name, which two displays
 //! can share. The run reads the active displays
 //! (`kui::window::active_displays`, read-only queries that need no window),
-//! refuses a display that is not active or one whose visible frame (no menu
-//! bar, no Dock) the scene's windows do not fit, title bars included, and
-//! places the windows on it: one centred, two side by side when both fit,
-//! otherwise the second offset from the first. Nothing here changes a
+//! refuses a display that is not active, and places the windows on its
+//! visible frame (no menu bar, no Dock): one centred, two side by side when
+//! both fit, otherwise the second offset from the first. A window too large
+//! for that frame, title bar included, is shrunk so the whole window fits
+//! inside it. Nothing here changes a
 //! system setting: the main display stays the main display, and only the
 //! new windows' positions are chosen.
 
@@ -15,8 +16,44 @@ use std::fmt;
 use std::str::FromStr;
 
 use anyhow::{Result, bail};
-use kui::window::{ActiveDisplay, DisplayBounds};
 use serde::{Deserialize, Serialize};
+
+/// A rectangle in global logical points: the main display's top-left is
+/// the origin, y grows down.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DisplayBounds {
+    /// Left edge.
+    pub x: f64,
+    /// Top edge.
+    pub y: f64,
+    /// Width.
+    pub width: f64,
+    /// Height.
+    pub height: f64,
+}
+
+/// One active display, as plain data: what placing a window needs. The
+/// runner fills it from the framework's display list, so this module
+/// depends on no framework type.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActiveDisplay {
+    /// The system id (`CGDirectDisplayID`).
+    pub id: u32,
+    /// The display's UUID; `None` when the system gives none.
+    pub uuid: Option<String>,
+    /// Its localized name, where read.
+    pub name: Option<String>,
+    /// Whether it is the built-in panel.
+    pub built_in: bool,
+    /// Whether it is the main display.
+    pub main: bool,
+    /// Its whole frame.
+    pub bounds: DisplayBounds,
+    /// Its visible frame, without the menu bar and the Dock, where read.
+    pub visible: Option<DisplayBounds>,
+    /// The current mode's refresh rate, in mHz.
+    pub refresh_millihertz: Option<u32>,
+}
 
 /// How far the second window sits from the first, right and down, when the
 /// two do not fit side by side, in logical points.
@@ -92,9 +129,8 @@ pub struct DisplayPlacement {
     /// display's top-left is the origin, y grows down), in the order the
     /// frames were given.
     pub positions: Vec<(i32, i32)>,
-    /// Each window's outer frame as placed: the frame given, clamped to the
-    /// display's visible frame as the system clamps a window too large for
-    /// it.
+    /// Each window's outer frame as placed: the frame given, shrunk where
+    /// it does not fit inside the display's visible frame.
     pub frames: Vec<(f64, f64)>,
 }
 
@@ -111,10 +147,11 @@ impl DisplayPlacement {
 /// Place windows whose outer frames (title bars included) are `frames`
 /// logical points on the display `choice` names.
 ///
-/// A window too large for the display's visible frame is clamped to it, as
-/// the system clamps it: it stays on that display, below the menu bar and
-/// clear of the Dock, smaller than asked; [`DisplayPlacement::frames`] says
-/// by how much. Two windows that do not fit side by side are offset, the
+/// A window too large for the display's visible frame is shrunk so the
+/// whole window, title bar included, stays inside it: on that display,
+/// below the menu bar and clear of the Dock; [`DisplayPlacement::frames`]
+/// says by how much. (The system's own constraint is not the same: it
+/// shortens a window taller than the screen and leaves its width.) Two windows that do not fit side by side are offset, the
 /// second clamped so both stay inside the visible frame. Fails when the
 /// display is not active or has no visible frame listed.
 pub fn place_on_display(
@@ -286,8 +323,8 @@ mod tests {
     }
 
     /// The title bar counts: a window whose content fits the visible frame
-    /// but whose frame does not is clamped to it, as the system clamps it,
-    /// and placed at the visible frame's top-left.
+    /// but whose frame does not is shrunk to fit it and placed at the
+    /// visible frame's top-left.
     #[test]
     fn a_window_taller_than_the_visible_frame_is_clamped() {
         let panel = DisplayChoice::Id(1);
