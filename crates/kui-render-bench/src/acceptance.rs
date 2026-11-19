@@ -26,11 +26,13 @@ const GPU_TIMING_FRAMES: u32 = 2048;
 /// How frames are spaced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pacing {
-    /// One frame each [`PERIOD`], sleeping between frames.
+    /// One frame per [`PERIOD`] slot, sleeping until the slot. A frame
+    /// that ends past the next slot skips it, as a display-paced app does,
+    /// so frames never bunch up after a late one (counted `late_frames`).
     Paced,
-    /// One frame each [`PERIOD`], spinning between frames: the same
-    /// spacing with the thread kept running, which separates the cost of
-    /// waking a sleeping thread from the frame's own work.
+    /// As [`Self::Paced`], spinning until the slot: the same spacing with
+    /// the thread kept running, which separates the cost of waking a
+    /// sleeping thread from the frame's own work.
     PacedSpin,
     /// Each frame as soon as the last is submitted.
     BackToBack,
@@ -115,6 +117,9 @@ pub struct PhaseReport {
     pub poll_allocs: u64,
     /// Frames that staged a write.
     pub frames_staged: u64,
+    /// Paced frames that ended past the next slot, so the next frame took
+    /// the slot after it.
+    pub late_frames: u64,
     /// Waits for the GPU on the upload path, and their total µs.
     pub upload_waits: u64,
     /// The waits' total, µs.
@@ -143,7 +148,7 @@ impl PhaseReport {
             "quads scene={} phase={} pacing={} route={} frames={} draws={} instances={} \
              written_bytes={} uploaded_bytes={} own_allocs={} wgpu_allocs_per_frame={:.2} \
              apply_us={} frame_cpu_us={} poll_us={} poll_allocs={} frames_staged={} \
-             upload_waits={} upload_wait_us={} gpu_ms={gpu} load={load}",
+             late_frames={} upload_waits={} upload_wait_us={} gpu_ms={gpu} load={load}",
             self.scene.name(),
             self.phase.name(),
             self.pacing.name(),
@@ -160,6 +165,7 @@ impl PhaseReport {
             self.poll_us,
             self.poll_allocs,
             self.frames_staged,
+            self.late_frames,
             self.upload_waits,
             self.upload_wait_us,
         )
@@ -173,7 +179,10 @@ pub struct SceneRun {
     grid: QuadGrid,
     delta: FrameDelta,
     /// The FULL frame's bytes: what its delta and the renderer's derived
-    /// streams (resolved rows, globals) carried, and what was uploaded.
+    /// streams (resolved rows, globals) carried, and what was uploaded. The
+    /// record and palette bytes come from the delta; the rows and globals
+    /// from the renderer's own reports, so only the first two are checked
+    /// independently.
     pub setup_bytes: (u64, u64),
 }
 
@@ -279,6 +288,7 @@ impl SceneRun {
             poll_us: Spread::default(),
             poll_allocs: 0,
             frames_staged: 0,
+            late_frames: 0,
             upload_waits: 0,
             upload_wait_us: 0,
             gpu_ms: None,
@@ -286,7 +296,7 @@ impl SceneRun {
         };
         let mut before = self.window.counters();
         let mut uploaded = 0;
-        let start = Instant::now();
+        let mut slot = Instant::now();
         for i in 0..WARMUP + frames {
             if i == WARMUP {
                 before = self.window.counters();
@@ -294,15 +304,13 @@ impl SceneRun {
             }
             match pacing {
                 Pacing::Paced => {
-                    let due = start + PERIOD * i;
                     let now = Instant::now();
-                    if due > now {
-                        std::thread::sleep(due - now);
+                    if slot > now {
+                        std::thread::sleep(slot - now);
                     }
                 }
                 Pacing::PacedSpin => {
-                    let due = start + PERIOD * i;
-                    while Instant::now() < due {
+                    while Instant::now() < slot {
                         std::hint::spin_loop();
                     }
                 }
@@ -310,6 +318,17 @@ impl SceneRun {
                 Pacing::BackToBack => {}
             }
             let frame = self.frame(phase);
+            if matches!(pacing, Pacing::Paced | Pacing::PacedSpin) {
+                slot += PERIOD;
+                let now = Instant::now();
+                if now > slot {
+                    // Missed the next slot: take the first one still ahead.
+                    report.late_frames += u64::from(i >= WARMUP);
+                    while slot <= now {
+                        slot += PERIOD;
+                    }
+                }
+            }
             if i < WARMUP {
                 continue;
             }

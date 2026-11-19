@@ -86,6 +86,11 @@ enum Mode {
     Staged,
 }
 
+/// The smallest write the window makes: every record kind, resolved row,
+/// palette entry and the frame globals are whole multiples of 16 bytes. It
+/// bounds a region's staged copies at `region_bytes / 16`.
+const MIN_STAGED_WRITE: u64 = 16;
+
 /// One copy from the staging ring into a slab.
 #[derive(Debug, Clone, Copy)]
 struct StagedCopy {
@@ -110,6 +115,12 @@ pub struct UploadStats {
     pub upload_waits: u64,
     /// Microseconds spent in those waits.
     pub upload_wait_us: u64,
+    /// Waits that hit their bound and went on anyway; each requests a
+    /// resync, since a slab may hold stale bytes until it is rewritten.
+    pub upload_wait_timeouts: u64,
+    /// Completion polls made (a check that already knows the answer makes
+    /// none).
+    pub polls: u64,
     /// Writes dropped: out of a slab's bounds, or the device is lost.
     pub writes_refused: u64,
     /// Completion polls that failed other than by timing out.
@@ -156,9 +167,18 @@ struct Staging<'a, 'w> {
 impl Sink for Staging<'_, '_> {
     fn write(&mut self, offset: u64, bytes: &[u8]) {
         let len = bytes.len() as u64;
+        debug_assert!(
+            len >= MIN_STAGED_WRITE && len.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
+            "a {len}-byte write"
+        );
+        // A copy must be 4-byte aligned, or wgpu fails it (a panic); a full
+        // copy list cannot grow on the frame path. Both are bug guards.
         if offset
             .checked_add(len)
             .is_none_or(|end| end > self.slab_len)
+            || !len.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+            || !offset.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+            || self.copies.len() == self.copies.capacity()
         {
             self.tally.refused += 1;
             return;
@@ -226,6 +246,8 @@ pub(crate) struct Uploader {
     seq: u64,
     staged_this_frame: bool,
     lost: bool,
+    /// A wait timed out since the last [`Self::take_resync`].
+    resync: bool,
     stats: UploadStats,
 }
 
@@ -237,7 +259,6 @@ impl Uploader {
         route: UploadRoute,
         specs: [SlabSpec; SLABS],
         staging_region_bytes: u64,
-        max_copies: usize,
     ) -> Self {
         let mapped = (route == UploadRoute::Mapped)
             .then(|| {
@@ -275,10 +296,12 @@ impl Uploader {
             staging,
             completion: Completion::default(),
             mode: Mode::Undecided,
-            copies: Vec::with_capacity(max_copies),
+            // One frame stages into one region, so this never grows.
+            copies: Vec::with_capacity((staging_region_bytes / MIN_STAGED_WRITE) as usize),
             seq: 0,
             staged_this_frame: false,
             lost: false,
+            resync: false,
             stats: UploadStats::default(),
         }
     }
@@ -293,12 +316,26 @@ impl Uploader {
         self.slabs[slab as usize].buffer()
     }
 
-    /// The counters, the completion check's errors included.
+    /// The counters, the completion check's included.
     pub(crate) fn stats(&self) -> UploadStats {
         UploadStats {
             poll_errors: self.completion.poll_errors,
+            polls: self.completion.polls,
             ..self.stats
         }
+    }
+
+    /// Whether a wait timed out since the last call: the window then asks
+    /// for a resync.
+    pub(crate) const fn take_resync(&mut self) -> bool {
+        let resync = self.resync;
+        self.resync = false;
+        resync
+    }
+
+    fn timed_out(&mut self) {
+        self.stats.upload_wait_timeouts += 1;
+        self.resync = true;
     }
 
     /// From now on every write is refused: the device is lost.
@@ -335,6 +372,10 @@ impl Uploader {
                 self.stats.upload_waits += 1;
                 self.stats.upload_wait_us += acquired.wait_us;
             }
+            if acquired.timed_out {
+                self.stats.upload_wait_timeouts += 1;
+                self.resync = true;
+            }
         }
         if ring.room() < bound {
             self.flush_and_wait(shared);
@@ -351,9 +392,12 @@ impl Uploader {
             let index = gpu::submit(shared, encoder);
             self.submitted(index);
         }
-        self.completion.check(shared, WAIT_BOUND);
+        let done = self.completion.check(shared, WAIT_BOUND);
         self.stats.upload_waits += 1;
         self.stats.upload_wait_us += start.elapsed().as_micros() as u64;
+        if !done {
+            self.timed_out();
+        }
         self.mode = Mode::InPlace;
     }
 

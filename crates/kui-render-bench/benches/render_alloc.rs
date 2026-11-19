@@ -2,10 +2,11 @@
 //! `render/quads_{static,tick}/{1k,145k}/<backend>/{own,wgpu}`.
 //!
 //! Each row draws fenced frames (each after the last has completed, so
-//! every write is in place and the counts repeat exactly), prints one
-//! `[alloc-totals]` record for its region over a fixed sample, then lets
-//! Criterion time the frame's CPU work: the completion check, apply, encode
-//! and submit, with the fence wait untimed. Wall time is advisory
+//! every write is in place and the counts repeat exactly) and prints one
+//! `[alloc-totals]` record for its region over a fixed sample of them, each
+//! frame with the wait before it, whose first poll retires the previous
+//! frame inside wgpu. Criterion then times the frame's CPU work: the
+//! completion check, apply, encode and submit, with the wait untimed. Wall time is advisory
 //! (ADR-001); GPU time is the acceptance run's.
 //!
 //! The backend is in the name so rows never compare across backends. A run
@@ -60,11 +61,15 @@ fn sample(run: &mut SceneRun, phase: Phase, region: AllocRegion) -> AllocTotals 
         run.wait();
         run.frame(phase);
     }
-    let mut total = AllocSnapshot::default();
+    // The sample covers the wait too: its first poll after the frame
+    // completes retires that frame inside wgpu, which the product's own
+    // completion check pays.
+    let start = AllocSnapshot::now();
     for _ in 0..SAMPLE_FRAMES {
         run.wait();
-        total.add(run.frame(phase).allocs);
+        run.frame(phase);
     }
+    let total = AllocSnapshot::now().since(start);
     let counts = total.region(region);
     AllocTotals {
         iters: SAMPLE_FRAMES,

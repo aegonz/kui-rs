@@ -101,6 +101,11 @@ const WAIT_STEP: Duration = Duration::from_micros(50);
 /// poll; wgpu's `command_indices` lock already made a poll wait out another
 /// window's submit. The lock is never held while blocked: [`Self::wait`]
 /// polls with a zero timeout and sleeps between polls without it.
+///
+/// Callbacks handed to wgpu (`map_async`, the device-lost callback) run
+/// inside a poll or a submit, so under this lock: they must not submit or
+/// poll, since the lock is not re-entrant. A source gate keeps every
+/// `submit` and `poll` call in this file.
 pub struct DeviceShared {
     device: wgpu::Device,
     queue: wgpu::Queue,

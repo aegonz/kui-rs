@@ -22,6 +22,8 @@ pub(crate) struct Completion {
     done_through: u64,
     /// Polls that returned an error other than a timeout.
     pub(crate) poll_errors: u64,
+    /// Polls made.
+    pub(crate) polls: u64,
 }
 
 impl Completion {
@@ -44,6 +46,7 @@ impl Completion {
         if self.done_through >= *frame {
             return true;
         }
+        self.polls += 1;
         match poll(shared, index, timeout) {
             Ok(()) => {
                 self.done_through = *frame;
@@ -69,6 +72,7 @@ impl Completion {
         if self.is_done(frame) {
             return true;
         }
+        self.polls += 1;
         match poll(shared, index, timeout) {
             Ok(()) => {
                 self.done_through = self.done_through.max(frame);
