@@ -26,7 +26,6 @@ first-light = [
     "dep:kui-host",
     "dep:winit",
     "dep:objc2-app-kit-03",
-    "dep:objc2-quartz-core-03",
 ]
 
 [dependencies]
@@ -57,10 +56,9 @@ winit = { workspace = true, optional = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-06.workspace = true
 objc2-metal-03.workspace = true
-# First light only: the window's animation behaviour and the read-back of
-# the layer's drawable count and display sync.
+# First light only: the window's open animation. (The layer read-back
+# uses wgpu-hal's own objc2-quartz-core.)
 objc2-app-kit-03 = { workspace = true, optional = true }
-objc2-quartz-core-03 = { workspace = true, optional = true }
 
 [dev-dependencies]
 criterion.workspace = true

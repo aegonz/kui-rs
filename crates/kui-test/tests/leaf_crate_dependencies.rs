@@ -106,14 +106,9 @@ const RENDERERS: &[(&str, &[&str])] = &[
 
 /// The packages only `kui-render-bench`'s `first-light` feature brings in
 /// (the demo window's frame, host and window crates); the renderer gate
-/// does not follow the bench's direct edges to them.
-const FIRST_LIGHT_ONLY: &[&str] = &[
-    "kui-frame",
-    "kui-host",
-    "objc2-app-kit",
-    "objc2-quartz-core",
-    "winit",
-];
+/// does not follow the bench's direct edges to them, but even through them
+/// the bench may reach neither `kui` nor `kui-text`.
+const FIRST_LIGHT_ONLY: &[&str] = &["kui-frame", "kui-host", "objc2-app-kit", "winit"];
 
 #[test]
 fn renderer_crates_reach_no_framework_or_text_crate() {
@@ -122,6 +117,14 @@ fn renderer_crates_reach_no_framework_or_text_crate() {
     let graph = normal_edges(&metadata);
     let first_light = first_light_only(&metadata);
     let mut offenders = Vec::new();
+    // Through the exempted edges too: never the framework or the text crate.
+    let bench = closure(&graph, package_id(&names, "kui-render-bench"));
+    for dependency in bench {
+        let name = names[dependency].as_str();
+        if matches!(name, "kui" | "kui-text") {
+            offenders.push(format!("kui-render-bench (first-light) -> {name}"));
+        }
+    }
     for (renderer, allowed) in RENDERERS {
         let root = package_id(&names, renderer);
         let start = graph[root].iter().filter(|dependency| {
@@ -345,6 +348,19 @@ fn first_light_only(metadata: &Value) -> BTreeSet<&str> {
         "kui-render-bench's `first-light` dependencies changed; a new one needs a review \
          of the renderer gate first"
     );
+    // The exemption is by package, so every normal dependency of the bench
+    // on one of these packages must be one of the feature's own.
+    for dependency in bench["dependencies"]
+        .as_array()
+        .expect("bench dependencies")
+    {
+        let package = dependency["name"].as_str().expect("dependency name");
+        let key = dependency["rename"].as_str().unwrap_or(package);
+        assert!(
+            !dependency["kind"].is_null() || !packages.contains(package) || keys.contains(key),
+            "kui-render-bench depends on `{package}` outside the `first-light` feature"
+        );
+    }
     packages
 }
 

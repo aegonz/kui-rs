@@ -19,9 +19,6 @@ pub mod ab;
 pub mod acceptance;
 pub mod cli;
 pub mod counters;
-// The demo window's NSView and hal-layer reads, each with its safety
-// argument (only with the `first-light` feature).
-#[allow(unsafe_code)]
 pub mod first_light;
 pub mod gpu;
 // `getloadavg` and the user-interactive QoS call, each with its safety

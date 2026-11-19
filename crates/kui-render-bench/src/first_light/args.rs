@@ -1,4 +1,4 @@
-//! `kui-first-light`'s flags: one arm of the sitting per run.
+//! `kui-first-light`'s flags: one measured arm per run.
 
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -25,7 +25,7 @@ impl PresentArg {
     }
 }
 
-/// How the first frame reaches the screen (F-85's arms).
+/// How the first frame reaches the screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum FirstFrame {
     /// As the old core: the window animates open; the first frame is built
@@ -101,21 +101,23 @@ pub struct Args {
     /// frame each refresh, so the link never idles).
     #[arg(long, default_value_t = 50)]
     pub bars_ms: u64,
-    /// F-84: the bars change only in bursts, this many ms of idle apart.
+    /// The bars change only in bursts, this many ms of idle apart (frames
+    /// after idle).
     #[arg(long)]
     pub idle_burst_ms: Option<u64>,
     /// Frames in each burst.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=1000))]
     pub burst_frames: u32,
-    /// F-85: how the first frame reaches the screen.
+    /// How the first frame reaches the screen.
     #[arg(long, value_enum, default_value_t = FirstFrame::AsNow)]
     pub first_frame: FirstFrame,
     /// Start each frame this many ms before the refresh after its tick,
     /// instead of on the tick.
     #[arg(long)]
     pub lead_ms: Option<f64>,
-    /// Ruling 10's reach: a frame aims at the first refresh at or after
-    /// its start plus this many ms.
+    /// The compositor's reserve: a frame reaches a refresh when its present
+    /// call is at least this many ms before it (its target is the first
+    /// refresh at or after both its start and its present call plus this).
     #[arg(long, default_value_t = 0.0)]
     pub reach_ms: f64,
     /// The window's content size in points.

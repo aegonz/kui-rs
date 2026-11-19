@@ -14,18 +14,33 @@
 //!   drawable id. Four ticks with nothing to show stop the link; the next
 //!   input or bar tick starts it.
 //!
-//! **What the loop adds per frame** (it is a measuring tool, so none of
-//! this is hidden): a second submit (the copy onto the drawable, apart
-//! from the scene's draw, because `WindowRenderer` submits its own command
-//! buffer) and the full-drawable copy on the GPU; two uncontended mutex
-//! locks (tick and pointer mailboxes; the main thread takes one per move,
-//! the link thread one per tick, each with an `unpark`); about eight clock
-//! reads; the counting allocator's thread-local count on every allocation
-//! and two reads of it; one push into a pre-reserved record vector; with
-//! `--lead-ms`, a sleep and a spin of up to 1 ms before the start. The
-//! whole scene is redrawn every frame: the renderer has no partial path
-//! yet. The first frame alone polls the acquire every 0.5 ms while the
-//! window is occluded.
+//! **What the loop costs** (it is a measuring tool, so none of this is
+//! hidden), repeated as `loop_costs` in the summary file:
+//! - per frame, on the render thread: a second submit (the copy onto the
+//!   drawable, apart from the scene's draw, because `WindowRenderer`
+//!   submits its own command buffer) and the full-drawable copy on the
+//!   GPU; the device's maintain lock in each of the two submits; the tick
+//!   mailbox's lock, and the pointer mailbox's when a move is waiting (an
+//!   atomic flag says so; no lock to look); about nine clock reads; the
+//!   counting allocator's thread-local count on every allocation and two
+//!   reads of it; one push into a pre-reserved record vector; with
+//!   `--lead-ms`, a sleep and a spin of up to 1 ms before the start. The
+//!   whole scene is redrawn every frame: the renderer has no partial path
+//!   yet.
+//! - per wake: one drain of the presented ring, which samples the host
+//!   clock again once a second.
+//! - per link start or stop (the idle rule; at 50 ms bars, one of each per
+//!   frame): a job posted to the link's run loop, which allocates, locks
+//!   and wakes it, outside the frame's allocation count; the summary counts
+//!   the starts.
+//! - per pointer move, on the main thread: kui-host's event-clock stamp (a
+//!   clock read and the current event's type and time), the mailbox's lock
+//!   and one `unpark`. Per tick, on the link thread: the tick mailbox's
+//!   lock and one `unpark`.
+//! - the first frame alone polls the acquire every 0.5 ms while the window
+//!   is occluded.
+// The NSView cast that turns the open animation off and the hal-layer
+// read-back, each with its safety argument.
 #![allow(unsafe_code)]
 
 use std::path::Path;
@@ -49,12 +64,15 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::monitor::MonitorHandle;
 use winit::platform::macos::MonitorHandleExtMacOS;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowId};
 
 use super::args::{Args, FirstFrame};
-use super::record::{FrameRecord, Glass, Outcome, Startup, Summary, first_reachable_refresh};
+use super::record::{
+    FrameRecord, Glass, Outcome, Startup, Summary, first_reachable_refresh, join_presented,
+};
 use super::scene::{BACKGROUND, BarSchedule, DemoScene};
 use crate::counters::{Region, Snapshot};
 use crate::noadapter::{EXIT_NO_ADAPTER, EXIT_PREFLIGHT_REFUSED};
@@ -68,6 +86,17 @@ const GO_BOUND: Duration = Duration::from_secs(2);
 const SETTLE: Duration = Duration::from_millis(300);
 /// The first frame's poll for a visible window.
 const OCCLUDED_POLL: Duration = Duration::from_micros(500);
+/// The module doc's cost list, for the summary file.
+const LOOP_COSTS: &str = "per frame (render thread): two submits (the scene's draw, then the \
+    copy onto the drawable), each taking the device's maintain lock; one full-drawable texture \
+    copy; the tick mailbox's lock, and the pointer mailbox's when a move waits; about nine clock \
+    reads; the counting allocator's per-thread count; one push into a pre-reserved vector; with \
+    --lead-ms a sleep and up to 1 ms of spin; the whole scene redrawn. Per wake: one drain of the \
+    presented ring (the host clock sampled again once a second). Per link start or stop: a job \
+    posted to the link's run loop (an allocation, a lock, a wake), outside the frame's allocation \
+    count; see link_starts. Per pointer move (main thread): the event-clock stamp, one lock, one \
+    unpark. Per tick (link thread): one lock, one unpark. The first frame alone polls the acquire \
+    every 0.5 ms while the window is occluded.";
 
 /// The newest pointer moves since the render thread last took them.
 #[derive(Clone, Copy, Debug, Default)]
@@ -94,8 +123,13 @@ struct TickMail {
 #[derive(Default)]
 struct Bridge {
     pointer: Mutex<PointerMail>,
+    /// The pointer mailbox holds a move; written under its lock, read
+    /// without it.
+    pointer_pending: AtomicBool,
     tick: Mutex<TickMail>,
     resized: Mutex<Option<(PhysicalSize<u32>, f64)>>,
+    /// The resize mailbox holds a size; written under its lock.
+    resize_pending: AtomicBool,
     render: OnceLock<Thread>,
     stop: AtomicBool,
     shown_ns: AtomicU64,
@@ -139,20 +173,34 @@ struct Meta {
     display_name: Option<String>,
     display_refresh_millihertz: Option<u32>,
     scale: f64,
-    /// The window's content size as winit reports it, device pixels (the
-    /// surface is configured from it: ruling 6).
+    /// The window's content size as winit reports it, device pixels; the
+    /// surface is configured from it.
     window_inner_px: (u32, u32),
     surface_px: (u32, u32),
     surface_format: String,
     present_mode: String,
     frame_latency: u32,
-    /// Read back from the layer.
-    layer_maximum_drawable_count: Option<u64>,
-    layer_display_sync: Option<bool>,
+    /// Read back from the layer after the configure.
+    layer: LayerReadback,
+    /// The surface is the window server's backing size: the layer's bounds
+    /// times its scale, and its drawable size. A run whose surface differs
+    /// fails.
+    surface_matches_backing: Option<bool>,
     screen_locked: Option<bool>,
     gpu_util_before_pct: Option<u32>,
-    /// Ruling 11's quiet gate reads this (under 10 % before a timed run).
+    /// A quiet machine has WindowServer under 10 % before a timed run.
     windowserver_cpu_before_pct: Option<f64>,
+}
+
+/// The layer's own view of the surface.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+struct LayerReadback {
+    maximum_drawable_count: Option<u64>,
+    display_sync: Option<bool>,
+    /// `drawableSize`, device pixels.
+    drawable_px: Option<(u32, u32)>,
+    /// `bounds.size` times `contentsScale`, device pixels.
+    backing_px: Option<(u32, u32)>,
 }
 
 /// WindowServer's CPU share now, from `ps`.
@@ -243,9 +291,18 @@ pub fn main() -> ExitCode {
     app.exit
 }
 
-/// The render thread finished (its files are written).
+/// The render thread finished (its files are written), or panicked.
 #[derive(Debug)]
 struct Done;
+
+/// Sends [`Done`] when dropped.
+struct DoneOnDrop(EventLoopProxy<Done>);
+
+impl Drop for DoneOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send_event(Done);
+    }
+}
 
 struct App {
     proxy: EventLoopProxy<Done>,
@@ -270,21 +327,28 @@ impl App {
         event_loop.exit();
     }
 
+    /// The display `--display` names, or the main one.
+    fn monitor(&self, event_loop: &ActiveEventLoop) -> Result<MonitorHandle, String> {
+        let Some(id) = self.args.display else {
+            return event_loop
+                .primary_monitor()
+                .ok_or_else(|| "no primary display".to_owned());
+        };
+        event_loop
+            .available_monitors()
+            .find(|monitor| monitor.native_id() == id)
+            .ok_or_else(|| {
+                let ids: Vec<u32> = event_loop
+                    .available_monitors()
+                    .map(|m| m.native_id())
+                    .collect();
+                format!("no display {id}; active displays: {ids:?}")
+            })
+    }
+
     /// Make the window, its surface and link, and start the render thread.
     fn open(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
-        let monitor = match self.args.display {
-            Some(id) => event_loop
-                .available_monitors()
-                .find(|monitor| monitor.native_id() == id)
-                .ok_or_else(|| {
-                    let ids: Vec<u32> = event_loop
-                        .available_monitors()
-                        .map(|m| m.native_id())
-                        .collect();
-                    format!("no display {id}; active displays: {ids:?}")
-                })?,
-            None => event_loop.primary_monitor().ok_or("no primary display")?,
-        };
+        let monitor = self.monitor(event_loop)?;
         let origin = monitor.position().to_logical::<f64>(monitor.scale_factor());
         let attributes = Window::default_attributes()
             .with_title("kui first light")
@@ -332,18 +396,21 @@ impl App {
             desired_maximum_frame_latency: self.args.frame_latency,
         };
         surface.configure(self.shared.device(), &config);
-        (
-            self.meta.layer_maximum_drawable_count,
-            self.meta.layer_display_sync,
-        ) = layer_readback(&surface);
+        let layer = layer_readback(&surface);
+        let surface_px = (config.width, config.height);
         self.startup.surface_ready_ns = stamp_ns(Instant::now());
         let meta = Meta {
+            layer,
+            surface_matches_backing: layer
+                .backing_px
+                .zip(layer.drawable_px)
+                .map(|(backing, drawable)| backing == surface_px && drawable == surface_px),
             display_id: monitor.native_id(),
             display_name: monitor.name(),
             display_refresh_millihertz: monitor.refresh_rate_millihertz(),
             scale: self.scale,
             window_inner_px: (inner.width, inner.height),
-            surface_px: (config.width, config.height),
+            surface_px,
             surface_format: format!("{format:?}"),
             present_mode: format!("{:?}", config.present_mode),
             frame_latency: config.desired_maximum_frame_latency,
@@ -369,15 +436,16 @@ impl App {
             },
             Box::new(link),
         );
-        let proxy = self.proxy.clone();
+        let done = DoneOnDrop(self.proxy.clone());
         let present_on_show = self.args.first_frame == FirstFrame::PresentOnShow;
         self.render = Some(
             thread::Builder::new()
                 .name("kui-first-light-render".to_owned())
                 .spawn(move || {
-                    let result = run.run(present_on_show.then_some(drawn_tx));
-                    let _ = proxy.send_event(Done);
-                    result
+                    // Dropped on return or while a panic unwinds, so the
+                    // main thread always joins this thread and exits.
+                    let _done = done;
+                    run.run(present_on_show.then_some(drawn_tx))
                 })
                 .map_err(|error| format!("no render thread: {error}"))?,
         );
@@ -423,6 +491,7 @@ impl ApplicationHandler<Done> for App {
                     mail.event_ns = event_ns;
                     mail.received_ns = received_ns;
                     mail.os_time = stamp.instant < stamp.received;
+                    self.bridge.pointer_pending.store(true, Ordering::Release);
                 }
                 self.bridge.wake();
             }
@@ -437,7 +506,10 @@ impl ApplicationHandler<Done> for App {
                 self.bridge.wake();
             }
             WindowEvent::Resized(size) => {
-                *locked(&self.bridge.resized) = Some((size, self.scale));
+                let mut resized = locked(&self.bridge.resized);
+                *resized = Some((size, self.scale));
+                self.bridge.resize_pending.store(true, Ordering::Release);
+                drop(resized);
                 self.bridge.wake();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => self.scale = scale_factor,
@@ -464,7 +536,8 @@ impl ApplicationHandler<Done> for App {
     }
 }
 
-/// Turn the window's open animation off (F-85's second arm).
+/// Turn the window's open animation off (the `animation-off` first-frame
+/// arm).
 fn animation_off(window: &Window) -> Result<(), String> {
     use objc2_app_kit_03::{NSView, NSWindowAnimationBehavior};
     let handle = window
@@ -481,18 +554,28 @@ fn animation_off(window: &Window) -> Result<(), String> {
     Ok(())
 }
 
-/// The layer's drawable count and display sync, as wgpu-hal set them.
-fn layer_readback(surface: &wgpu::Surface<'_>) -> (Option<u64>, Option<bool>) {
-    // SAFETY: the hal surface is used only to lock its layer and read two
-    // properties, which wgpu-hal itself writes under the same lock.
+/// The layer's drawable count, display sync and sizes, as wgpu-hal and the
+/// window server set them.
+fn layer_readback(surface: &wgpu::Surface<'_>) -> LayerReadback {
+    // SAFETY: `as_hal` requires that the hal surface is not used to break
+    // wgpu's own state: the guard lives only for this call, on the thread
+    // that owns the surface, which is neither configured nor dropped
+    // meanwhile, and the layer is only read, under the lock wgpu-hal itself
+    // writes it under.
     let Some(hal) = (unsafe { surface.as_hal::<wgpu::hal::api::Metal>() }) else {
-        return (None, None);
+        return LayerReadback::default();
     };
     let layer = hal.render_layer().lock();
-    (
-        Some(layer.maximumDrawableCount() as u64),
-        Some(layer.displaySyncEnabled()),
-    )
+    let px = |width: f64, height: f64| (width.round() as u32, height.round() as u32);
+    let drawable = layer.drawableSize();
+    let bounds = layer.bounds();
+    let scale = layer.contentsScale();
+    LayerReadback {
+        maximum_drawable_count: Some(layer.maximumDrawableCount() as u64),
+        display_sync: Some(layer.displaySyncEnabled()),
+        drawable_px: Some(px(drawable.width, drawable.height)),
+        backing_px: Some(px(bounds.size.width * scale, bounds.size.height * scale)),
+    }
 }
 
 /// What the render thread is handed.
@@ -530,6 +613,10 @@ struct Run {
     predrawn: Option<(u64, u64)>,
     /// Acquires the first frame retried while the window was occluded.
     first_occluded_polls: u32,
+    /// Presented readings no frame took.
+    unjoined: u64,
+    /// Times the link was started.
+    link_starts: u64,
 }
 
 impl Run {
@@ -560,6 +647,8 @@ impl Run {
             full: true,
             predrawn: None,
             first_occluded_polls: 0,
+            unjoined: 0,
+            link_starts: 0,
             setup,
         }
     }
@@ -591,10 +680,9 @@ impl Run {
         self.bars.start(stamp_ns(first));
         self.frame(first, None, present_on_show);
         let end = first + self.setup.args.duration();
-        self.link.start();
+        self.start_link();
         let mut idle_ticks = 0;
         loop {
-            self.drain();
             let now = Instant::now();
             if now >= end || bridge.stop.load(Ordering::Acquire) {
                 break;
@@ -612,7 +700,8 @@ impl Run {
             self.drain();
             self.take_resize();
             let tick = *locked(&bridge.tick);
-            let wanted = self.bars.due(stamp_ns(woke)) || locked(&bridge.pointer).count > 0;
+            let wanted =
+                self.bars.due(stamp_ns(woke)) || bridge.pointer_pending.load(Ordering::Acquire);
             if tick.seq != self.tick.seq {
                 self.tick = tick;
                 if wanted {
@@ -626,7 +715,7 @@ impl Run {
                 }
             } else if wanted && !self.link.is_running() {
                 idle_ticks = 0;
-                self.link.start();
+                self.start_link();
             }
         }
         self.link.stop();
@@ -643,6 +732,11 @@ impl Run {
             self.drain();
         }
         self.finish(stamp_ns(first), stamp_ns(end.min(Instant::now())))
+    }
+
+    fn start_link(&mut self) {
+        self.link.start();
+        self.link_starts += 1;
     }
 
     /// Apply the pending delta (everything, when due) and draw it into the
@@ -668,7 +762,14 @@ impl Run {
         let mut record =
             FrameRecord::started(self.frames.len() as u64 + 1, stamp_ns(dequeued), start_ns);
         if !predrawn {
-            let mail = std::mem::take(&mut *locked(&self.setup.bridge.pointer));
+            let bridge = &self.setup.bridge;
+            let mail = if bridge.pointer_pending.load(Ordering::Acquire) {
+                let mut mail = locked(&bridge.pointer);
+                bridge.pointer_pending.store(false, Ordering::Release);
+                std::mem::take(&mut *mail)
+            } else {
+                PointerMail::default()
+            };
             if mail.count > 0 {
                 self.pointer = mail.at;
                 self.scene.move_pointer(mail.at, &mut self.delta);
@@ -721,8 +822,8 @@ impl Run {
                 }
             }
         };
-        record.acquired_ns = Some(stamp_ns(Instant::now()));
         if let Some(frame) = frame {
+            record.acquired_ns = Some(stamp_ns(Instant::now()));
             let id = self.setup.tap.last_acquired();
             self.book.acquired(id);
             record.drawable_id = id;
@@ -774,6 +875,7 @@ impl Run {
             reader,
             frames,
             clock,
+            unjoined,
             ..
         } = self;
         setup.tap.ring().drain(reader, |entry| {
@@ -787,10 +889,8 @@ impl Run {
                 }
                 stamp_ns(clock.to_instant(host_ns))
             });
-            if let Some(frame) = frames.iter_mut().rev().take(64).find(|frame| {
-                frame.drawable_id == Some(entry.drawable_id) && frame.glass == Glass::NotArrived
-            }) {
-                frame.land(presented);
+            if !join_presented(frames, entry.drawable_id, presented) {
+                *unjoined += 1;
             }
         });
     }
@@ -798,7 +898,16 @@ impl Run {
     /// A resize: configure the surface and a target of the new size, and
     /// draw everything on the next frame.
     fn take_resize(&mut self) {
-        let Some((size, scale)) = locked(&self.setup.bridge.resized).take() else {
+        let bridge = &self.setup.bridge;
+        if !bridge.resize_pending.load(Ordering::Acquire) {
+            return;
+        }
+        let taken = {
+            let mut resized = locked(&bridge.resized);
+            bridge.resize_pending.store(false, Ordering::Release);
+            resized.take()
+        };
+        let Some((size, scale)) = taken else {
             return;
         };
         let (width, height) = (size.width.max(1), size.height.max(1));
@@ -844,19 +953,17 @@ impl Run {
             "startup (ms): {}",
             serde_json::to_string(&spans).unwrap_or_default()
         );
+        let backing = match self.setup.meta.surface_matches_backing {
+            Some(false) => Err(format!(
+                "the surface {:?} is not the window server's backing size (layer {:?})",
+                self.setup.meta.surface_px, self.setup.meta.layer
+            )),
+            _ => Ok(()),
+        };
         let Some(dir) = &self.setup.args.frames_out else {
-            return Ok(());
+            return backing;
         };
         let name = &self.setup.args.name;
-        let costs = json!({
-            "per_frame": "two submits (the scene's draw, then the copy onto the drawable); one \
-                full-drawable texture copy; two uncontended mutex locks (tick, pointer) on the \
-                render thread; about eight clock reads; the counting allocator's per-thread \
-                count; one push into a pre-reserved vector; with --lead-ms a sleep and up to \
-                1 ms of spin; the whole scene redrawn",
-            "per_pointer_move": "one mutex lock and one unpark on the main thread",
-            "per_tick": "one mutex lock and one unpark on the link thread",
-        });
         write_json(
             &dir.join(format!("{name}-frames.json")),
             &json!({
@@ -866,6 +973,8 @@ impl Run {
                     times by kui-host's event clock, presented times by kui-frame's host clock",
                 "interval_ns": [start_ns, end_ns],
                 "records_dropped": self.reader.dropped(),
+                "unjoined_readings": self.unjoined,
+                "link_starts": self.link_starts,
                 "meta": self.setup.meta,
                 "startup": startup,
                 "frames": self.frames,
@@ -881,11 +990,14 @@ impl Run {
                 "startup_ms": spans,
                 "summary": summary,
                 "records_dropped": self.reader.dropped(),
+                "unjoined_readings": self.unjoined,
+                "link_starts": self.link_starts,
                 "gpu_util_after_pct": preflight::gpu_util(),
                 "windowserver_cpu_after_pct": windowserver_cpu_now(),
-                "loop_costs": costs,
+                "loop_costs": LOOP_COSTS,
             }),
-        )
+        )?;
+        backing
     }
 }
 
