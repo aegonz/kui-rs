@@ -49,12 +49,14 @@
 //!   miss: the display took frames done no earlier, so more reserve would
 //!   not have helped. The lead compared is V(k+1) less the present call's
 //!   return, against the smallest lead of the clean frames among the key's
-//!   last [`LEAD_WINDOW_FRAMES`] frames; with none there, only the ceiling
-//!   counts. The window counts every frame, so a run of late frames ages a
-//!   lead out and a need that rose past it is still learned.
+//!   last 480 to [`LEAD_WINDOW_FRAMES`] frames read; with none there, only
+//!   the ceiling counts. Clean frames and frames one refresh late count
+//!   toward that window, so a run of late frames ages a lead out and a need
+//!   that rose past it is still learned; frames two or more late, which
+//!   freeze the rest, do not.
 //! - Any other frame one refresh late is a reserve miss: the frame was done
-//!   with m to spare, earlier than frames the display took, and the display
-//!   still did not take it. m steps up at once to max(m + 0.25 ms, 1.25 m),
+//!   by its deadline, later than the frames the display took, and the
+//!   display did not take it. m steps up at once to max(m + 0.25 ms, 1.25 m),
 //!   and the key remembers the reserve that missed: m never steps down to it
 //!   again until [`MISS_MEMORY`] has passed on the presented-time clock, so
 //!   m settles one step above it instead of probing below it again. A frame
@@ -129,8 +131,9 @@ pub const RESERVE_FLOOR_GUARD: Duration = Duration::from_micros(250);
 /// 4.25 ms.
 pub const RESERVE_CEILING_CAP: Duration = Duration::from_micros(4_750);
 
-/// Frames a key reads over which it keeps the smallest present-call lead
-/// of its clean frames, the compositor-miss test's reference.
+/// Frames a key reads (frames two or more late aside) over which it keeps
+/// the smallest present-call lead of its clean frames, the compositor-miss
+/// test's reference: a lead counts for the next 480 to 599 such frames.
 pub const LEAD_WINDOW_FRAMES: u32 = 600;
 
 /// The lead window as blocks of frames: the minimum covers the current
@@ -224,8 +227,9 @@ pub enum Landing {
     Off,
     /// It landed on the refresh it aimed at, or earlier.
     Clean,
-    /// It missed by one refresh with its present call back by V(k+1) − m
-    /// and earlier than the recent clean frames' and the ceiling: m steps.
+    /// It missed by one refresh with its present call back by V(k+1) − m,
+    /// later than every recent clean frame's and less than the ceiling
+    /// before V(k+1): m steps.
     ReserveMiss,
     /// It missed with its present call back after V(k+1) − m.
     CostMiss,
@@ -327,13 +331,15 @@ impl ReserveEntry {
     }
 
     /// The ceiling follows the period; m stays within the bounds. A new
-    /// period is a new grid: the phase is learned again.
+    /// period is a new grid: the phase is learned again, with the ceiling
+    /// scheduled meanwhile.
     fn set_period(&mut self, period_ns: u64, floor_ns: u64) {
         if period_ns != self.period_ns {
             self.period_ns = period_ns;
             self.ceiling_ns = ceiling_ns(period_ns, self.fixture_ns);
             self.reserve_ns = bounded(self.reserve_ns, floor_ns, self.ceiling_ns);
             self.forget_phase();
+            self.learned = false;
         }
     }
 
@@ -378,11 +384,13 @@ impl ReserveEntry {
         }
         if offset <= -late {
             // No frame lands a refresh before its on-time one: the phase
-            // was learned on late frames.
+            // was learned on late frames, whose leads were read clean.
             let window = self.period_ns.saturating_mul(u64::from(PHASE_MOVE_FRAMES));
             if self.early_ns != 0 && outcome.presented_ns.saturating_sub(self.early_ns) <= window {
                 self.phase_ns = Some(phase);
                 self.early_ns = 0;
+                self.leads = [u64::MAX; LEAD_BLOCKS];
+                self.lead_frames = 0;
             } else {
                 self.early_ns = outcome.presented_ns;
             }
@@ -505,8 +513,8 @@ impl ReserveEntry {
         }
     }
 
-    /// The smallest present-call lead of the clean frames among the last
-    /// [`LEAD_WINDOW_FRAMES`] frames read, `u64::MAX` for none.
+    /// The smallest present-call lead of the clean frames in the window
+    /// ([`LEAD_WINDOW_FRAMES`]), `u64::MAX` for none.
     fn recent_clean_lead(&self) -> u64 {
         let mut least = u64::MAX;
         for lead in self.leads {
@@ -715,7 +723,9 @@ impl ReserveController {
             return Landing::Clean;
         }
         let landing = entry.late(outcome, lateness, lead);
-        entry.note_lead(None);
+        if lateness < 2 {
+            entry.note_lead(None);
+        }
         landing
     }
 
@@ -1479,7 +1489,7 @@ mod tests {
         check_convergence(&[0]);
     }
 
-    /// The exact frames of two saved sitting-3 runs on the panel (period
+    /// The exact frames of two saved canary runs on the panel (period
     /// 8,333,291 ns, m 1.5 ms when recorded), the two whose frames stepped
     /// m most often before the lead filter. Per frame: the targets since
     /// the one before (u8), then presented − V(k+1) and the present call's
@@ -1495,10 +1505,10 @@ mod tests {
     /// the depth read one frame late. Each run ends at most one step up
     /// above the panel's measured need (2.0 to 2.25 ms), and the two end at
     /// 2.5 ms or below on average. The second ends at 2.56 ms: 4.8 s before
-    /// its end, after 1,686 frames late in a row (stretches and cost
-    /// misses), a frame back 2.38 ms before its refresh misses at m =
-    /// 2.05 ms with no clean frame in the lead window, and m steps to 1.25 ×
-    /// 2.05 ms.
+    /// its end a frame recorded 1.83 ms before its refresh, under the
+    /// panel's need, missed; replayed at m = 2.05 ms it is back 2.38 ms
+    /// before, later than the clean frames, and m steps to 1.25 × 2.05 ms.
+    /// An open-loop replay cannot land it at the larger m.
     #[test]
     fn saved_panel_runs_end_near_the_panels_need() {
         let period = 8_333_291;
@@ -1596,7 +1606,9 @@ mod tests {
     /// frames two refreshes late with their present calls early are a
     /// depth stretch, and m, its miss memory and its steps stay as they
     /// were. Each of those frames would have been a reserve miss under the
-    /// grid alone. Positive control: one frame a refresh late after it,
+    /// grid alone. A frame a refresh late after them, back as early as the
+    /// clean frames before them, is the compositor's: the stretch did not
+    /// age their leads out. Positive control: one frame a refresh late,
     /// alone, its present call later than any recent clean frame's, is a
     /// reserve miss and steps m up.
     #[test]
@@ -1631,6 +1643,8 @@ mod tests {
         for _ in 0..frames {
             assert_eq!(feed(&mut controller, offset, lead), Landing::Stretch);
         }
+        let way_out = feed(&mut controller, 8_197, 3_700);
+        assert_eq!(way_out, Landing::CompositorMiss, "the clean leads count");
         let exit: Vec<_> = STRETCH_EXIT
             .iter()
             .map(|&(offset, lead)| feed(&mut controller, offset, lead))
@@ -1773,8 +1787,7 @@ mod tests {
             Landing::Clean,
             "the second within eight"
         );
-        // Back later than every frame read clean: a reserve miss.
-        assert_eq!(feed(15, 1, m + 50 * US), Landing::ReserveMiss);
+        assert_eq!(feed(15, 1, m + 100 * US), Landing::ReserveMiss);
         assert_eq!(controller.reserve(), Some(us(2_500)));
     }
 
@@ -2011,7 +2024,8 @@ mod tests {
 
     /// Until a key's phase is learned the scheduler gets the ceiling, and
     /// the key's m once it is. A pause, which forgets the phase, does not
-    /// bring the ceiling back; a follow, which restarts the learning, does.
+    /// bring the ceiling back; a new period and a follow, which restart the
+    /// learning, do.
     #[test]
     fn the_scheduler_gets_the_ceiling_until_the_phase_is_learned() {
         let mut controller = ReserveController::new();
@@ -2026,6 +2040,9 @@ mod tests {
         assert_eq!(controller.reserve_to_schedule(), Some(ms(4)));
         controller.observe(&frame(T120, 200, 4 * MS, 5 * MS, 1), Some(0));
         assert_eq!(controller.reserve_to_schedule(), controller.reserve());
+        controller.observe(&frame(T165, 400, 4 * MS, 5 * MS, 1), Some(0));
+        let ceiling_165 = Some(Duration::from_nanos(T165 * 3 / 4));
+        assert_eq!(controller.reserve_to_schedule(), ceiling_165, "new T");
         controller.follow(PANEL, Duration::from_nanos(T120), None);
         assert_eq!(controller.reserve_to_schedule(), cap, "learning restarted");
     }
