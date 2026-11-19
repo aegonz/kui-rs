@@ -13,5 +13,5 @@ publish.workspace = true
 [lints]
 workspace = true
 
-# No dependencies (renderer ruling 15): the counters outlive the old core,
-# and anything that measures can depend on them.
+# No dependencies: the counters outlive the old core, and anything that
+# measures can depend on them.

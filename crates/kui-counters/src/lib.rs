@@ -1,5 +1,5 @@
-//! The counters KUI's measurements read, in a crate that depends on nothing
-//! (renderer ruling 15).
+//! The counters KUI's measurements read, in a crate that depends on nothing,
+//! so it outlives the old core and anything that measures can use it.
 //!
 //! - [`cpu`]: instructions retired and cycles, of the process and of the
 //!   calling thread, read without root (macOS). The timing check

@@ -4,8 +4,8 @@
 //! target on the GPU, headless, with no window and no frame loop, ticking:
 //! 100 single-record rewrites a frame.
 //!
-//! They moved here from kui-ab (renderer ruling 15) with their names,
-//! frame counts and readings, so they outlive the old core.
+//! They moved here from kui-ab with their names, frame counts and
+//! readings, so they outlive the old core.
 
 use kui_render::{DeviceOptions, DeviceShared};
 

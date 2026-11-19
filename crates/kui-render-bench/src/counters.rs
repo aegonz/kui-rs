@@ -1,9 +1,9 @@
 //! The per-frame counters the bench reads, named in one place.
 //!
-//! The counters are `kui-counters`' (renderer ruling 15): its counting
-//! allocator, filing each allocation under the renderer's region tag
-//! ([`kui_render::regions`], which its wgpu facade sets around every wgpu
-//! call), and its per-thread snapshots, read here by [`Region`]. The
+//! The counters are `kui-counters`': its counting allocator, filing each
+//! allocation under the renderer's region tag ([`kui_render::regions`],
+//! which its wgpu facade sets around every wgpu call), and its per-thread
+//! snapshots, read here by [`Region`]. The
 //! harness, the report, the scenes, the benches and the tests name the
 //! counters only through this module.
 

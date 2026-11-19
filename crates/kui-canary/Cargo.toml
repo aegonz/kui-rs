@@ -21,16 +21,16 @@ gpu-timing = ["kui/gpu-timing"]
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
-# kui-ab's counters (renderer ruling 15).
+# kui-ab's counters, shared with the renderer's timing-check workloads.
 kui-counters.workspace = true
 kui = { workspace = true, features = ["metrics", "testing"] }
 kui-frame.workspace = true
 kui-perf-harness = { path = "../kui-perf-harness" }
 kui-perf-schema.workspace = true
-# The timing check's base copy of kui-ab drew the renderer's grid scenes
-# itself until they moved to `kui-render-bench ab` (renderer ruling 15);
-# the move's own gate builds that copy here, so kui-render stays a
-# dependency until the old core goes (HC-2).
+# kui-ab drew the renderer's grid scenes itself until they moved to
+# `kui-render-bench ab`. The timing check builds base's kui-ab here, and a
+# base from before the move needs kui-render, so it stays a dependency
+# until kui-ab is deleted with the old core.
 kui-render.workspace = true
 # kui-ab's driver, comparison and limits (`kui_render_bench::ab`).
 kui-render-bench = { path = "../kui-render-bench" }

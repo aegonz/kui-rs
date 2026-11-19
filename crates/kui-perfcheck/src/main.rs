@@ -13,7 +13,7 @@
 //!   between the two seed passes) report drift. On the renderer's
 //!   `wgpu`-region rows (`render/*/wgpu`) only the counts gate: their bytes
 //!   follow the device's buffer count, so a bytes-only rise is drift, and
-//!   the seed's determinism pass compares their counts only (F-78).
+//!   the seed's determinism pass compares their counts only.
 //! - A selected benchmark without a record, a baseline entry whose benchmark
 //!   is gone, output for an unlisted ID, and a retired ID that reappears all
 //!   fail. Retire a vanished ID explicitly with `--update-baseline --retire`;
@@ -903,8 +903,8 @@ fn update_baseline_file(args: &Args, run: &GateRun<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Whether an ID's byte counters are advisory, so only its counts gate
-/// (F-78): the renderer's `wgpu`-region rows, `render/<scene>/<backend>/wgpu`.
+/// Whether an ID's byte counters are advisory, so only its counts gate: the
+/// renderer's `wgpu`-region rows, `render/<scene>/<backend>/wgpu`.
 ///
 /// wgpu sizes the trackers it allocates for each command encoder by the
 /// number of buffers on the device, so these rows' bytes move with every
@@ -1561,7 +1561,7 @@ mod tests {
         );
     }
 
-    /// F-78 applies to the renderer's six `wgpu` rows and nothing else.
+    /// Bytes are advisory on the renderer's six `wgpu` rows and nowhere else.
     #[test]
     fn bytes_are_advisory_on_the_renderer_wgpu_rows_only() {
         let scenes = [
