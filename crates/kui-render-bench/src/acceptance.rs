@@ -222,7 +222,7 @@ pub struct SceneRun {
 }
 
 impl SceneRun {
-    /// A window on `shared` drawing R1a's flat quad grid of `size`, after
+    /// A window on `shared` drawing the flat quad grid of `size`, after
     /// its FULL frame has completed. `gpu_timing_frames` 0 records no
     /// timestamps.
     pub fn new(shared: &Arc<DeviceShared>, size: GridSize, gpu_timing_frames: u32) -> Self {

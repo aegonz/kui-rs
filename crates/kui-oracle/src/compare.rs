@@ -42,8 +42,10 @@ impl OracleTolerance {
     /// coverage against tiny-skia's, which samples four rows a pixel, so
     /// an edge through a pixel can differ by an eighth of its coverage.
     ///
-    /// Carried over from today's oracle (`LINE_EDGES`, calibrated on
-    /// `raster_promotion` at 1x and 2x on 2026-10-17: worst edge 39).
+    /// The bound is the old core's oracle's (`LINE_EDGES`, calibrated on
+    /// `raster_promotion` at 1x and 2x on 2026-10-17: worst edge 39). Here
+    /// (2026-11-19, 1x and 2x, the pixel-fixed scene at four scales): worst
+    /// edge 26 of 36,101 edge pixels.
     pub const LINE_EDGES: Self = Self {
         interior: 0,
         edge: 40,
@@ -52,20 +54,23 @@ impl OracleTolerance {
     /// Lines at any angle with ends anywhere: the box filter taken apart
     /// along and across the line, against tiny-skia's sampled area.
     ///
-    /// Calibrated in R2a on `line_diagonal_and_off_grid_ends` and
-    /// `line_caps_and_dashes` at 1x and 2x (2026-11-19: worst edge 53, on
-    /// a round cap at 2x, of 50,566 edge pixels); the plan bounds it at 64
-    /// levels with no outlier.
+    /// Calibrated on `line_diagonal_and_off_grid_ends`,
+    /// `line_caps_and_dashes` and `line_turned_and_stretched` at 1x and 2x
+    /// (2026-11-19: worst edge 53, on a round cap, of 54,409 edge pixels);
+    /// the plan bounds it at 64 levels with no outlier.
     pub const LINE_ENDS: Self = Self {
         interior: 0,
         edge: 64,
         edge_outliers: 0,
     };
-    /// Rounded rects: the renderer's distance ramp against tiny-skia's box
-    /// coverage.
+    /// Rounded rects: the renderer's box filter at the analytic distance
+    /// against tiny-skia's sampled coverage.
     ///
-    /// Carried over from today's oracle (`SDF_EDGES`, calibrated on
-    /// `rounded_rect` at 1x and 2x on 2026-10-24: worst edge 62).
+    /// The bound is the old core's oracle's (`SDF_EDGES`, calibrated on
+    /// `rounded_rect` at 1x and 2x on 2026-10-24: worst edge 62). Here
+    /// (2026-11-19, `quad_fill_and_radii`, `quad_border_ring` and
+    /// `quad_turned_and_stretched` at 1x and 2x): worst edge 60, on a
+    /// turned row, of 50,804 edge pixels.
     pub const SDF_EDGES: Self = Self {
         interior: 0,
         edge: 63,
@@ -77,11 +82,12 @@ impl OracleTolerance {
         edge: 0,
         edge_outliers: 0,
     };
-    /// Shadows: the renderer's analytic blur (an erf across, four samples
-    /// down) against the oracle's sampled Gaussian of tiny-skia's coverage.
+    /// Shadows: the renderer's analytic blur (an erf across, four bands of
+    /// exact Gaussian mass down) against the oracle's sampled Gaussian of
+    /// tiny-skia's coverage.
     ///
-    /// Calibrated in R2a on `quad_shadow` at 1x and 2x (2026-11-19: worst
-    /// edge 9 of 81,116 edge pixels, interior exact).
+    /// Calibrated on `quad_shadow` at 1x and 2x (2026-11-19: worst edge 8
+    /// of 174,717 edge pixels, interior exact).
     pub const SHADOW: Self = Self {
         interior: 0,
         edge: 10,
