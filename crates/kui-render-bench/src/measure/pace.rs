@@ -45,8 +45,9 @@ impl Pace {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Start {
     pub at: Instant,
-    /// How long after its deadline the frame started (zero back to back):
-    /// whether the sleep woke on time.
+    /// How long after its own deadline the frame started, whole missed
+    /// periods included (zero back to back): whether the sleep woke on time,
+    /// and how far an overrun pushed the frame.
     pub late: Duration,
 }
 
@@ -98,6 +99,9 @@ impl Pacer {
     pub fn wait_next(&mut self) -> Start {
         let mut deadline = None;
         if let Pace::Paced { period } = self.pace {
+            // Lateness is read from the frame's own deadline, before any
+            // missed slots move it.
+            deadline = Some(self.next);
             let now = Instant::now();
             if now < self.next {
                 std::thread::sleep(self.next - now);
@@ -107,7 +111,6 @@ impl Pacer {
                 self.missed += u64::from(skipped);
                 self.next += period * skipped;
             }
-            deadline = Some(self.next);
             self.next += period;
         }
         let at = Instant::now();
@@ -129,17 +132,27 @@ impl Pacer {
     }
 
     /// Restart after [`Self::pause`]: the next frame starts one period from
-    /// now, and the paused time is left out of the effective rate.
+    /// now, and the delay the pause added is left out of the effective rate.
+    ///
+    /// Paced, that delay is how far the next start moved: from the deadline
+    /// it had (or from the pause, when the frame before it overran, so the
+    /// overrun still counts) to one period after the resume. Back to back
+    /// it is the pause itself.
     pub fn resume(&mut self) {
         let Some(paused) = self.paused.take() else {
             return;
         };
         let now = Instant::now();
+        let added = match self.pace {
+            Pace::Paced { period } => {
+                let natural = self.next.max(paused);
+                self.next = now + period;
+                self.next.saturating_duration_since(natural)
+            }
+            Pace::BackToBack => now - paused,
+        };
         if self.measuring {
-            self.pending += now - paused;
-        }
-        if let Pace::Paced { period } = self.pace {
-            self.next = now + period;
+            self.pending += added;
         }
     }
 
@@ -223,8 +236,9 @@ mod tests {
 
     #[test]
     fn paced_frames_keep_their_rate_and_overruns_are_invalid() {
-        // Real sleeps at 200 Hz, with a pause: the machine is shared, so one
-        // clean run of three is the bar.
+        // Real sleeps at 200 Hz, with a pause after 4 ms of a frame's work:
+        // the interval across it must still read one period. The machine is
+        // shared, so one clean run of three is the bar.
         let runs: Vec<Effective> = (0..3)
             .map(|_| {
                 let mut pacer = Pacer::new(Pace::hz(200.0));
@@ -232,6 +246,7 @@ mod tests {
                 pacer.start_measuring();
                 for i in 0..40 {
                     if i == 20 {
+                        std::thread::sleep(Duration::from_millis(4));
                         pacer.pause();
                         std::thread::sleep(Duration::from_millis(20));
                         pacer.resume();
@@ -249,11 +264,15 @@ mod tests {
 
         let mut slow = Pacer::new(Pace::hz(200.0));
         slow.start_measuring();
+        let mut latest = Duration::ZERO;
         for _ in 0..10 {
-            slow.wait_next();
+            latest = latest.max(slow.wait_next().late);
             std::thread::sleep(Duration::from_millis(12));
         }
         let bad = slow.effective();
         assert!(!bad.valid && bad.missed > 0, "{bad:?}");
+        // A 12 ms frame at a 5 ms period starts the next one more than a
+        // whole period after its own deadline.
+        assert!(latest >= Duration::from_millis(5), "{latest:?}");
     }
 }

@@ -8,6 +8,7 @@ use std::path::Path;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::preflight::Preflight;
 use crate::report::RunReport;
 
 /// The device a report was taken on.
@@ -54,8 +55,10 @@ fn sysctl(name: &str) -> String {
 pub struct Report<'a> {
     pub tool: &'static str,
     pub command: Vec<String>,
-    /// The `NO GPU ADAPTER` banner when no adapter was found (then no runs).
+    /// The `NO GPU ADAPTER` or `PREFLIGHT REFUSED` banner (then no runs).
     pub banner: Option<String>,
+    /// What the preflight saw (`None` with `--preflight off`).
+    pub preflight: Option<Preflight>,
     pub environment: Option<Environment>,
     pub runs: &'a [RunReport],
 }
@@ -93,7 +96,7 @@ fn key(run: &Value) -> String {
 }
 
 /// Why two runs' numbers must not be compared: either run INVALID or
-/// LOADED, or their clocks in different states.
+/// LOADED, or their clock labels differ.
 fn not_comparable(base: &Value, head: &Value) -> Vec<String> {
     let mut why = Vec::new();
     if [base, head].iter().any(|r| r["valid"] == false) {
@@ -109,17 +112,18 @@ fn not_comparable(base: &Value, head: &Value) -> Vec<String> {
             .to_owned()
     };
     let (a, b) = (label(base), label(head));
-    let conclusive = |l: &str| l == "high" || l == "low";
-    if a != b && conclusive(&a) && conclusive(&b) {
+    if a != b {
         why.push(format!("clock {a} vs {b}"));
     }
     why
 }
 
-/// The head report's runs against the base's, run by run (a run matches
-/// by scene, target rate, loop mode, format, target sizes and placement):
-/// GPU p50 from timestamps and from the bracket, and CPU frame p50, with
-/// each side's validity, clock label, load and degenerate count.
+/// The head report's runs against the base's, run by run.
+///
+/// A run matches by scene, target rate, loop mode, format, target sizes and
+/// placement. Each line gives the GPU p50 from timestamps and from the
+/// bracket and the CPU frame p50, with each side's validity, clock label,
+/// load and timestamp faults (degenerate, stale, failed polls).
 pub fn compare(base: &Path, head: &Path) -> Result<String, String> {
     let (base, head) = (read(base)?, read(head)?);
     let empty = Vec::new();
@@ -136,7 +140,7 @@ pub fn compare(base: &Path, head: &Path) -> Result<String, String> {
         };
         let labels = |r: &Value| {
             format!(
-                "{} clock={} load={:.1} degenerate={}",
+                "{} clock={} load={:.1} degenerate={} stale={} poll_errors={}",
                 if r["valid"] == false {
                     "INVALID"
                 } else {
@@ -145,6 +149,8 @@ pub fn compare(base: &Path, head: &Path) -> Result<String, String> {
                 r["clock"]["label"].as_str().unwrap_or("?"),
                 r["load_after"].as_f64().unwrap_or(f64::NAN),
                 r["gpu"]["ts_degenerate"].as_u64().unwrap_or(0),
+                r["gpu"]["ts_stale"].as_u64().unwrap_or(0),
+                r["gpu"]["poll_errors"].as_u64().unwrap_or(0),
             )
         };
         let why = not_comparable(old, run);

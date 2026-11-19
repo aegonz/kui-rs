@@ -14,11 +14,11 @@ use std::fmt::Write as _;
 
 use serde::Serialize;
 
+use crate::counters::Totals;
 use crate::harness::{FrameRec, RunResult};
 use crate::measure::clock::{self, ClockInputs, ClockLabel};
 use crate::measure::stats::Summary;
 use crate::measure::timing::ReadRoute;
-use crate::regions_alloc::Totals;
 
 /// A run whose load average exceeds this is LOADED.
 pub const LOADED_ABOVE: f64 = 4.0;
@@ -137,6 +137,10 @@ pub struct RunReport {
     pub load_before: f64,
     pub load_after: f64,
     pub loaded: bool,
+    /// The GPU's device utilisation before and after the run, in percent
+    /// (the reading after includes the run's own work).
+    pub gpu_util_before_pct: Option<u32>,
+    pub gpu_util_after_pct: Option<u32>,
     pub locks: Vec<(String, &'static str)>,
 }
 
@@ -242,6 +246,8 @@ pub fn summarize(scene: &str, run: &RunResult, targets: Targets) -> RunReport {
         load_before: run.load_before,
         load_after: run.load_after,
         loaded: run.load_before > LOADED_ABOVE || run.load_after > LOADED_ABOVE,
+        gpu_util_before_pct: run.gpu_util_before,
+        gpu_util_after_pct: run.gpu_util_after,
         locks: run
             .locks
             .iter()
@@ -253,20 +259,14 @@ pub fn summarize(scene: &str, run: &RunResult, targets: Targets) -> RunReport {
 /// Label every run's clock state.
 ///
 /// Each run is read against the same scene's back-to-back run (same mode
-/// and format) and the session's fastest probe. A session whose probes never
-/// differ by more than [`clock::LOW_RATIO`] has no fast reading to compare
-/// against, so its runs are `inconclusive`.
+/// and format) and the session's fastest probe; a session without contrast
+/// labels every run `inconclusive` ([`clock::session_reference`]).
 pub fn label_clocks(runs: &mut [RunReport]) {
-    let probes = || {
+    let (probe_ref, contrast) = clock::session_reference(
         runs.iter()
             .flat_map(|r| [r.clock.probe_before_us, r.clock.probe_after_us])
-            .flatten()
-            .filter(|p| *p > 0.0)
-    };
-    let probe_ref = probes().min_by(f64::total_cmp);
-    let contrast = probe_ref
-        .zip(probes().max_by(f64::total_cmp))
-        .is_some_and(|(fast, slow)| slow / fast > clock::LOW_RATIO);
+            .flatten(),
+    );
     let p50 = |r: &RunReport| r.gpu.as_ref().and_then(|g| g.frame_ms).map(|s| s.p50);
     let same = |a: &RunReport, b: &RunReport| {
         a.scene == b.scene && a.mode == b.mode && a.format == b.format
@@ -352,13 +352,17 @@ pub fn line(r: &RunReport) -> String {
     };
     let _ = write!(
         out,
-        "| cpu frame p50/p99 {} us | allocs/frame own {:.1} wgpu {:.1} measure {:.1} | clock={} | load {:.2} | locks {}",
+        "| cpu frame p50/p99 {} us | allocs/frame own {:.1} wgpu {:.1} measure {:.1} | clock={} | load {:.2} | gpu util {}/{} % | locks {}",
         cpu("frame"),
         r.own.allocs_per_frame_mean,
         r.wgpu.allocs_per_frame_mean,
         r.measure.allocs_per_frame_mean,
         r.clock.label,
         r.load_after,
+        r.gpu_util_before_pct
+            .map_or_else(|| "-".to_owned(), |v| v.to_string()),
+        r.gpu_util_after_pct
+            .map_or_else(|| "-".to_owned(), |v| v.to_string()),
         r.locks
             .iter()
             .map(|(_, s)| *s)

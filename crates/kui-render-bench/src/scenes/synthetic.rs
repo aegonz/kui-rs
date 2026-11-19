@@ -10,9 +10,9 @@
 
 use std::time::Duration;
 
+use crate::counters::Region;
 use crate::gpu::{self, BenchGpu, OpenError};
 use crate::harness::{FrameCx, OpenCx, Scene, SceneEntry};
-use crate::region::Region;
 
 pub const SCENES: &[SceneEntry] = &[
     SceneEntry {
