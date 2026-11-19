@@ -583,6 +583,12 @@ const EXCLUDED: &[&str] = &[
     "docs/v2/",
 ];
 
+/// Names a new crate reuses on purpose, each allowed only under one path
+/// prefix. The ban above targets the old core's type of that name.
+/// `kui-text`'s owned engine (TL2) names its own shape cache `ShapeCache`, as
+/// the text-lane plan specifies. This gate is deleted with the old core at HC-2.
+const ALLOWED: &[(&str, &str)] = &[("ShapeCache", "crates/kui-text/")];
+
 /// File extensions scanned.
 const EXTENSIONS: &[&str] = &["rs", "toml", "md"];
 
@@ -605,7 +611,10 @@ fn deleted_surfaces_do_not_reappear() {
             .unwrap_or_else(|error| panic!("could not read {relative}: {error}"));
         for (index, line) in body.lines().enumerate() {
             for (needle, reason) in DELETED {
-                if matches_needle(line, needle) {
+                let allowed = ALLOWED
+                    .iter()
+                    .any(|(name, prefix)| name == needle && relative.starts_with(prefix));
+                if !allowed && matches_needle(line, needle) {
                     hits.push(format!(
                         "{relative}:{}: `{needle}` ({reason})\n    {}",
                         index + 1,
