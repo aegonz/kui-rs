@@ -1,0 +1,24 @@
+[package]
+name = "kui-render-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Fixed scenes, timing and allocation counts for KUI's renderer, headless"
+license.workspace = true
+repository.workspace = true
+keywords = ["gpu", "benchmark", "renderer", "kui"]
+categories = ["development-tools::profiling", "rendering"]
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+kui-perf-schema.workspace = true
+kui-records.workspace = true
+kui-render.workspace = true
+pollster.workspace = true
+wgpu.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
