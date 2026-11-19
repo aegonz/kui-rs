@@ -144,7 +144,7 @@ pub struct FrameSnapshot {
     pub timings: FrameTimings,
     /// The late latch's figures for earlier frames: the previous
     /// published frame's u, measured once its publish returned, and the GPU
-    /// term of each frame the latch joined since then (L4). This frame's
+    /// term of each frame the latch joined since then. This frame's
     /// terminal commit sets them on those frames' records under the lock it
     /// holds already.
     #[cfg(feature = "metrics")]

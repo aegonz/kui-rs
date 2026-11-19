@@ -20,7 +20,7 @@
 //!   reclaim pass per 256 captures, with no frame; a wake bit no iteration
 //!   takes is a spin.
 //! - A loop whose clock starts before the FrameTimings epoch is refused.
-//! - The late latch's join (L4): a frame waiting for its GPU time leaves
+//! - The late latch's join: a frame waiting for its GPU time leaves
 //!   the estimate where the last complete frames put it.
 //! - Parity: one script through `LoopHarness` (the real window task) and
 //!   through `HeadlessLoop` produces the same steps. Only the instant of a
@@ -491,10 +491,7 @@ fn a_cancellation_backlog_drains_at_one_instant_without_a_frame() {
     );
 }
 
-/// A wake bit no iteration takes keeps the loop due at one instant, and
-/// the loop calls it a spin. `EVENT` is one: only the window task's
-/// channel take clears it, and a headless loop has no channel.
-/// L4: the late latch's estimator takes a frame's sample only once its
+/// The late latch's estimator takes a frame's sample only once its
 /// three costs are in. A headless frame joins at its publish while no GPU
 /// time is measured (its term is the 0.5 ms constant). Once the wake
 /// slot's sample is fresh, each frame waits for its own frame-tagged GPU
@@ -561,6 +558,9 @@ fn an_incomplete_record_uses_the_last_complete_one() {
     );
 }
 
+/// A wake bit no iteration takes keeps the loop due at one instant, and
+/// the loop calls it a spin. `EVENT` is one: only the window task's
+/// channel take clears it, and a headless loop has no channel.
 #[test]
 #[should_panic(expected = "a wake bit is set on every iteration")]
 fn a_wake_bit_no_iteration_takes_is_a_spin() {

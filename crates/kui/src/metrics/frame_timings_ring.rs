@@ -670,7 +670,7 @@ mod tests {
         assert_eq!(costs, [(1, Some(700_000)), (2, None), (3, None)]);
     }
 
-    /// L4: a published frame carries the latch's GPU term of every frame
+    /// A published frame carries the latch's GPU term of every frame
     /// the latch joined since the last publish, each to its own record.
     #[test]
     fn a_commit_sets_each_joined_frames_latch_gpu_term_on_its_record() {
@@ -685,7 +685,7 @@ mod tests {
         );
         let mut records = Vec::new();
         ring.latest(4, &mut records);
-        let terms: Vec<(u64, Option<u64>, Option<u64>, Option<u64>)> = records
+        let terms: Vec<_> = records
             .iter()
             .map(|record| {
                 (

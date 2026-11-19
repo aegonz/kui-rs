@@ -617,7 +617,7 @@ impl WakeSlot {
     /// `exact: false` that instant is the present call's return, a lower
     /// bound on when the frame reaches the screen, not a display time.
     /// `presented.render_cost` is that frame's render cost, the late
-    /// latch's stage cost `r`, when it has one (L4): the window task joins
+    /// latch's stage cost `r`, when it has one: the window task joins
     /// it with the same frame's app-thread and GPU costs.
     ///
     /// It does not wake the window. The scheduler reads the feedback only
@@ -1102,7 +1102,7 @@ mod tests {
     /// The slot keeps the instant as an offset from its own origin. The
     /// offset is signed and in nanoseconds, so an instant from before the
     /// slot existed (a scripted presenter's) comes back unchanged, and so
-    /// do `exact` and the render cost, a zero one included (L4).
+    /// do `exact` and the render cost, a zero one included.
     #[test]
     fn presented_feedback_comes_back_unchanged() {
         let before = Instant::now();

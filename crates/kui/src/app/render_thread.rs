@@ -464,8 +464,8 @@ impl PresentFrame for Compositor {
 /// in its presented feedback on `wake` ([`WakeSlot::presented`],
 /// [`kui_frame::RenderCost`]): the stage cost `r` of the window's late
 /// latch, the check plus the time from the end of the selection to the
-/// present call's return, with that present call's own length beside it
-/// (L4). Three things are never in it.
+/// present call's return, with that present call's own length beside it.
+/// Three things are never in it.
 /// The rider configure and the acquire wait fall outside the timed check
 /// and before the end of the selection. The renderer's finalisation and
 /// the damage lifecycle follow the present call, so `r` ends at the
@@ -538,6 +538,31 @@ fn render_loop(
         crate::metrics::metrics(),
         timings,
     );
+}
+
+/// A submitted frame's render cost `r` and the present call inside it, or
+/// `None` without a `render_started_at` (no render stage, or a time that
+/// is not a render cost).
+///
+/// `r` ends when the present call returned, the instant the outcome already
+/// carries: `present_frame` returns later, after the renderer's finalisation
+/// and the damage lifecycle, which are not on the frame's path to the
+/// screen. Only a scripted presenter gives no instant, and only then is the
+/// clock read. The present call, inside `r`, is also inside the GPU cost
+/// measured from the submit's return: the window task subtracts it from
+/// that cost.
+fn submitted_render_cost(
+    render_started_at: Option<Instant>,
+    check_cost: Duration,
+    outcome: &SurfaceFrameOutcome,
+    clock: &impl FrameClock,
+) -> Option<kui_frame::RenderCost> {
+    let render_started_at = render_started_at?;
+    let rendered_at = outcome.present_returned_at().unwrap_or_else(|| clock.now());
+    Some(kui_frame::RenderCost {
+        render: check_cost + rendered_at.saturating_duration_since(render_started_at),
+        present_call: outcome.present_call(),
+    })
 }
 
 fn render_loop_with_clock(
@@ -639,35 +664,18 @@ fn render_loop_with_clock(
                 // and swapchain backpressure are not render work, so this
                 // frame's time is not a render cost (PF-3). A frame with no
                 // render stage cannot submit: its present skips it.
-                let render_cost =
-                    (!rider_left)
-                        .then_some(render_started_at)
-                        .flatten()
-                        .map(|render_started_at| {
-                            // `r` ends when the present call returned, the
-                            // instant the outcome already carries:
-                            // `present_frame` returns later, after the
-                            // renderer's finalisation and the damage lifecycle,
-                            // which are not on the frame's path to the screen.
-                            // Only a scripted presenter gives no instant.
-                            let rendered_at = present_returned_at.unwrap_or_else(|| clock.now());
-                            let render = check_cost
-                                + rendered_at.saturating_duration_since(render_started_at);
-                            // The frame's record keeps the same r the latch
-                            // takes.
-                            #[cfg(feature = "metrics")]
-                            {
-                                snapshot.timings.render_cost_ns =
-                                    Some(u64::try_from(render.as_nanos()).unwrap_or(u64::MAX));
-                            }
-                            // The present call, inside r, is also inside the
-                            // GPU cost measured from the submit's return: the
-                            // window task subtracts it from that cost (L4).
-                            kui_frame::RenderCost {
-                                render,
-                                present_call: outcome.present_call(),
-                            }
-                        });
+                let render_cost = submitted_render_cost(
+                    render_started_at.filter(|_| !rider_left),
+                    check_cost,
+                    &outcome,
+                    clock,
+                );
+                // The frame's record keeps the same r the latch takes.
+                #[cfg(feature = "metrics")]
+                if let Some(cost) = render_cost {
+                    snapshot.timings.render_cost_ns =
+                        Some(u64::try_from(cost.render.as_nanos()).unwrap_or(u64::MAX));
+                }
                 // G-time: what this present's sentinel ring knew of the
                 // GPU's time. A rider configure does not touch the GPU's
                 // time, so it is noted on every submitted frame.
@@ -2542,7 +2550,7 @@ mod tests {
         assert_eq!(held, expected, "(frame, u, r, g) per record");
     }
 
-    /// L4: the frame's render cost rides on its presented feedback, with
+    /// The frame's render cost rides on its presented feedback, with
     /// the present call the window task subtracts from its GPU time.
     #[test]
     fn a_submitted_frame_reports_its_render_cost_with_its_feedback() {
@@ -4665,7 +4673,7 @@ mod tests {
         );
         assert!(
             presented.is_some_and(|presented| presented.render_cost.is_some()),
-            "and carries the frame's render cost (L4)"
+            "and carries the frame's render cost"
         );
     }
 

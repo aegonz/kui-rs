@@ -345,7 +345,7 @@ impl SurfaceFrameOutcome {
     /// The present call: the submit's return to `Queue::present`'s return,
     /// on the clock the GPU cost is measured on. The GPU cost starts at the
     /// submit's return, so it overlaps the render cost by this span, which
-    /// the late latch subtracts (L4). Zero for a skip and off macOS.
+    /// the late latch subtracts. Zero for a skip and off macOS.
     #[inline]
     pub const fn present_call(self) -> Duration {
         self.present_call
@@ -1693,7 +1693,7 @@ impl WindowSurface {
     /// present call waits for neither, and the outcome's present-return
     /// instant is still read immediately after `Queue::present` returns.
     /// The host clock is read once more right after that instant, so the
-    /// present call is measured on the clock the GPU cost is (L4).
+    /// present call is measured on the clock the GPU cost is.
     fn submit_present(
         &mut self,
         frame: wgpu::SurfaceTexture,
@@ -2659,8 +2659,11 @@ mod tests {
     /// Both frame paths end in `submit_present`, the one frame submit, and
     /// its outcome carries the sentinel ring's sample. The submit-return
     /// instant is read before the present, the outcome's present-return
-    /// instant right after it, and the sentinel work after that. A
-    /// `WindowSurface` needs a window, so this reads the production source.
+    /// instant right after it, then the host clock again: the present
+    /// call's length, which the late latch subtracts from the GPU cost, so
+    /// a frame without it would count the present call twice. The sentinel
+    /// work comes after that. A `WindowSurface` needs a window, so this
+    /// reads the production source.
     #[test]
     fn both_frame_paths_present_through_submit_present_with_the_gpu_cost() {
         let source = include_str!("surface.rs");
@@ -2692,8 +2695,15 @@ mod tests {
             "GpuCompletion::submit_returned()",
             "self.queue.present(frame);",
             "SurfaceFrameOutcome::submitted(stamps)",
+            "GpuCompletion::submit_returned().saturating_sub(submitted_ns)",
+            "outcome.with_present_call(present_call);",
             ".after_present(frame_id, submitted_ns)",
         ];
+        assert_eq!(
+            body.matches("GpuCompletion::submit_returned()").count(),
+            2,
+            "the host clock is read at the submit's return and once after the present"
+        );
         let at: Vec<usize> = steps
             .iter()
             .map(|step| {
