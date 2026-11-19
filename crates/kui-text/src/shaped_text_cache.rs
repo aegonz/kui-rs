@@ -178,10 +178,10 @@ impl Hasher for KeyHasher {
 /// Builds [`KeyHasher`]s.
 pub(crate) type KeyHashBuilder = std::hash::BuildHasherDefault<KeyHasher>;
 
-/// [`ShapeAttrs`] as hashable key fields, letter spacing at the shaping
-/// scale. The family is its id, 0 for none, so hashing it is one `u32`
-/// write rather than an `Option` discriminant and the id.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// [`ShapeAttrs`] as key fields, letter spacing at the shaping scale. The
+/// family is its id, 0 for none, so it packs into 32 bits of a hashed word
+/// ([`Self::words`]) rather than an `Option` discriminant and the id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ShapeAttrsKey {
     family: u32,
     letter_spacing_bits: u32,
@@ -195,15 +195,26 @@ struct ShapeAttrsKey {
 
 impl ShapeAttrsKey {
     /// The fields packed into three words, no two fields sharing a bit:
-    /// three hasher steps where one per field took eight.
+    /// three hasher steps where one per field took eight. Destructured
+    /// without `..`, so a field added and not packed does not compile.
     fn words(self) -> [u64; 3] {
+        let Self {
+            family,
+            letter_spacing_bits,
+            line_height_bits,
+            max_lines,
+            weight,
+            italic,
+            shaping,
+            overflow,
+        } = self;
         [
-            u64::from(self.family) | (u64::from(self.letter_spacing_bits) << 32),
-            u64::from(self.line_height_bits) | (u64::from(self.max_lines) << 32),
-            u64::from(self.weight)
-                | (u64::from(self.italic) << 16)
-                | (u64::from(self.shaping) << 24)
-                | (u64::from(self.overflow) << 32),
+            u64::from(family) | (u64::from(letter_spacing_bits) << 32),
+            u64::from(line_height_bits) | (u64::from(max_lines) << 32),
+            u64::from(weight)
+                | (u64::from(italic) << 16)
+                | (u64::from(shaping) << 24)
+                | (u64::from(overflow) << 32),
         ]
     }
 }
@@ -740,6 +751,11 @@ mod tests {
         ];
         for variant in &variants {
             assert_ne!(key(variant), key(&base), "{variant:?}");
+            assert_ne!(
+                word(key(variant)),
+                word(key(&base)),
+                "every shaping input reaches the hashed word: {variant:?}"
+            );
         }
         assert_ne!(
             TextKey::new("hellp", &base, None),
@@ -764,33 +780,6 @@ mod tests {
             None,
         );
         assert_eq!(first, again, "one name is one family across interns");
-    }
-
-    #[test]
-    fn the_family_hashes_as_one_word() {
-        #[derive(Default)]
-        struct Writes(Vec<usize>);
-        impl Hasher for Writes {
-            fn finish(&self) -> u64 {
-                0
-            }
-            fn write(&mut self, bytes: &[u8]) {
-                self.0.push(bytes.len());
-            }
-        }
-        let writes = |style: &TextStyle| {
-            let mut hasher = Writes::default();
-            TextKey::new("x", style, None).shape.hash(&mut hasher);
-            hasher.0
-        };
-        let none = writes(&TextStyle::default());
-        let some = writes(&TextStyle::default().font_family("Inter"));
-        assert_eq!(none, some, "a family adds no hasher write");
-        assert_eq!(some[0], 4, "the family is one u32");
-        assert_ne!(
-            TextKey::new("x", &TextStyle::default(), None),
-            TextKey::new("x", &TextStyle::default().font_family("Inter"), None)
-        );
     }
 
     #[test]

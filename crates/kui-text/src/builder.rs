@@ -106,12 +106,12 @@ pub const CURATED_SYMBOL_FAMILIES: &[&str] = &[];
 /// once inside a frame for each style no declaration named. The library
 /// build itself costs the same either way: curation scans every host face,
 /// then drops the ones it does not keep. Smoke figures from the owner's
-/// Mac, taken on a loaded machine (load average 4-13), per window:
+/// Mac, taken on a loaded machine (load average 4-28), per window:
 ///
 /// | | faces | prewarm of the default declaration | first shape of an undeclared style |
 /// |---|---|---|---|
-/// | `Curated` | 110 | 1.5-1.8 ms | 0.65 ms |
-/// | `All` | 889 | 12-15 ms (over one 120 Hz refresh) | 5.1-5.6 ms |
+/// | `Curated` | 107 | 1.4-1.9 ms | 0.50-0.67 ms |
+/// | `All` | 889 | 12-18 ms (over one 120 Hz refresh) | 4.6-5.9 ms |
 ///
 /// `Curated` is the default. Its cost: text needing a glyph that neither
 /// the app's faces, a family on the macOS fallback list nor Apple Symbols
@@ -587,7 +587,10 @@ mod tests {
     }
 
     /// Symbols the curated set drew as missing glyphs before it kept
-    /// Apple Symbols: cosmic-text's fallback list has no face for them.
+    /// Apple Symbols: cosmic-text's fallback list has no face for them. If
+    /// a macOS update gives a fallback-list font these glyphs, the control
+    /// in the test below fails: the symbol families are then no longer
+    /// needed for them.
     #[cfg(target_os = "macos")]
     const LOST_SYMBOLS: &str = "\u{27F3}\u{27F6}";
 
