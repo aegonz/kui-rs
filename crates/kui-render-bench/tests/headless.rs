@@ -12,6 +12,7 @@ fn bench(args: &[&str], env: &[(&str, &str)]) -> Output {
     command.args(args);
     command.env_remove("KUI_RENDER_NO_GPU_OK");
     command.env_remove("KUI_RENDER_FORCE_NO_ADAPTER");
+    command.env_remove("KUI_RENDER_FORCE_NO_TIMESTAMPS");
     for (key, value) in env {
         command.env(key, value);
     }
@@ -67,6 +68,44 @@ fn no_adapter_exit_code() {
 }
 
 #[test]
+fn no_timestamps_exit_code() {
+    for mode in ["wait", "free"] {
+        let json = scratch(&format!("no-timestamps-{mode}.json"));
+        let json_arg = json.to_str().expect("utf-8 path");
+        let args = [
+            "run",
+            "--scene",
+            "synthetic/clear",
+            "--frames",
+            "20",
+            "--warmup",
+            "4",
+            "--mode",
+            mode,
+            "--no-probe",
+            "--json-out",
+            json_arg,
+        ];
+        let out = bench(&args, &[("KUI_RENDER_FORCE_NO_TIMESTAMPS", "1")]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.contains("NO GPU ADAPTER") {
+            eprintln!("skipped: no adapter");
+            return;
+        }
+        assert_eq!(out.status.code(), Some(3), "{mode}: {stderr}");
+        assert!(stderr.contains("NO TIMESTAMP_QUERY"), "{stderr}");
+        let report: Value =
+            serde_json::from_str(&std::fs::read_to_string(&json).expect("report")).expect("JSON");
+        for run in report["runs"].as_array().expect("runs") {
+            assert!(run["gpu"].is_null(), "{mode}: no GPU rows");
+            assert!(run["gpu_unmeasured"].is_string(), "{mode}");
+            assert!(run["cpu_us"]["frame"]["n"].as_u64().is_some_and(|n| n > 0));
+            assert_eq!(run["rendered"].as_u64(), Some(20), "{mode}");
+        }
+    }
+}
+
+#[test]
 fn refuses_a_window_and_bad_arguments_without_exit_code_two() {
     let out = bench(&["run", "--scene", "synthetic/clear", "--window"], &[]);
     assert_eq!(out.status.code(), Some(1));
@@ -90,19 +129,34 @@ fn refuses_a_window_and_bad_arguments_without_exit_code_two() {
 
 #[test]
 fn compare_reports_the_gpu_p50_change() {
-    let run = |p50: f64| {
-        serde_json::json!({ "runs": [{
-            "scene": "synthetic/fill", "pace": "paced", "mode": "wait", "format": "Bgra8UnormSrgb",
-            "gpu": { "frame_ms": { "p50": p50 }, "cb_frame_ms": { "p50": p50 } },
+    let run = |scene: &str, p50: f64, valid: bool, clock: &str| {
+        serde_json::json!({
+            "scene": scene, "pace": "paced", "target_hz": 120.0, "mode": "wait",
+            "format": "Bgra8UnormSrgb", "retained": [3024, 1964], "drawable": [3024, 1964],
+            "placement": "after-completion", "valid": valid, "loaded": false,
+            "clock": { "label": clock }, "load_after": 1.0,
+            "gpu": { "frame_ms": { "p50": p50 }, "cb_frame_ms": { "p50": p50 },
+                     "ts_degenerate": 0 },
             "cpu_us": { "frame": { "p50": 50.0 } }
-        }]})
+        })
     };
     let (base, head) = (scratch("base.json"), scratch("head.json"));
-    std::fs::write(&base, run(2.0).to_string()).expect("base");
-    std::fs::write(&head, run(2.2).to_string()).expect("head");
+    let base_runs = serde_json::json!({ "runs": [
+        run("synthetic/fill", 2.0, true, "low"),
+        run("synthetic/clear", 1.0, true, "low"),
+        run("synthetic/overrun", 1.0, true, "low"),
+    ]});
+    let head_runs = serde_json::json!({ "runs": [
+        run("synthetic/fill", 2.2, true, "low"),
+        run("synthetic/clear", 1.5, false, "low"),
+        run("synthetic/overrun", 1.5, true, "high"),
+    ]});
+    std::fs::write(&base, base_runs.to_string()).expect("base");
+    std::fs::write(&head, head_runs.to_string()).expect("head");
     let out = bench(
         &[
-            "compare",
+            "gpu",
+            "--compare",
             base.to_str().expect("utf-8"),
             head.to_str().expect("utf-8"),
         ],
@@ -110,8 +164,23 @@ fn compare_reports_the_gpu_p50_change() {
     );
     let text = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(0));
+    let line = |scene: &str| {
+        text.lines()
+            .find(|l| l.starts_with(scene))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    assert!(text.contains("advisory"), "{text}");
     assert!(
-        text.contains("advisory") && text.contains("2.000 -> 2.200 (+10.0%)"),
+        line("synthetic/fill ").contains("2.000 -> 2.200 (+10.0%)"),
+        "{text}"
+    );
+    assert!(
+        line("synthetic/clear").contains("not comparable (INVALID)"),
+        "{text}"
+    );
+    assert!(
+        line("synthetic/overrun").contains("not comparable (clock low vs high)"),
         "{text}"
     );
 }
@@ -175,13 +244,15 @@ fn the_bench_reaches_no_window_crate() {
         .iter()
         .find_map(|(id, name)| (*name == "kui-render-bench").then_some(*id))
         .expect("kui-render-bench in the graph");
-    let mut seen = BTreeSet::new();
+    // Walk by package id: two versions of one crate are two packages.
+    let mut visited = BTreeSet::new();
     let mut stack = edges[root].clone();
     while let Some(id) = stack.pop() {
-        if seen.insert(names[id]) {
+        if visited.insert(id) {
             stack.extend(edges[id].iter().copied());
         }
     }
+    let seen: BTreeSet<&str> = visited.iter().map(|id| names[id]).collect();
     assert!(seen.contains("wgpu"), "the walk reached nothing: {seen:?}");
     let windowing: Vec<&&str> = seen
         .iter()

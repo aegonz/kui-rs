@@ -2,9 +2,10 @@
 //!
 //! macOS offers no public control of GPU clocks *(inferred: none exists in
 //! Metal's or IOKit's public headers that wgpu uses)*, and the same frame
-//! costs 2-4 times more paced than back to back (PR0:110,115; P1:41). So
-//! every scene runs paced and back to back, and a fixed probe (P1's 256 x 256
-//! copy, drawn as one timed pass) is timed before and after each run.
+//! has measured 2.3 to 3.6 times slower paced than back to back on this
+//! hardware. So every scene runs paced and back to back, and a fixed probe
+//! (a 256 x 256 copy, drawn as one timed pass) is timed after each run's
+//! warm-up and after its last frame.
 //!
 //! - **The probe ratio:** the probe right after a run against the session's
 //!   fastest probe. Above [`LOW_RATIO`], the run left the GPU slow.
@@ -12,7 +13,7 @@
 //!   back-to-back p50. Above [`LOW_RATIO`], the paced run was slow.
 //!
 //! A back-to-back run is labelled by its probe alone (a light scene back to
-//! back may not clock the GPU up, PR0:115). A paced run is `low` or `high`
+//! back may not clock the GPU up). A paced run is `low` or `high`
 //! when both ratios agree and `mixed` when they disagree or its probes before
 //! and after differ by more than [`LOW_RATIO`] (the state changed during the
 //! run). When the back-to-back run itself was slow, the run ratio cannot tell,
@@ -25,8 +26,8 @@ use super::timing::{PassTimer, Placement, TimerError};
 pub const PROBE_SIZE: u32 = 256;
 /// Probe passes per reading, each waited for; the reading is their median.
 pub const PROBE_ITERATIONS: usize = 16;
-/// A ratio above this reads as the slow clock *(estimate: measured ratios
-/// are 3.6 in PR0:110,115 and 2.3 in P1:41)*.
+/// A ratio above this reads as the slow clock *(estimate: the paced to
+/// back-to-back ratios measured on this hardware were 2.3 and 3.6)*.
 pub const LOW_RATIO: f64 = 1.5;
 
 const PROBE_WGSL: &str = "

@@ -5,9 +5,9 @@
 //! measured failures:
 //! - **The resolve runs after the frame completed**, in a small submission
 //!   of its own. A resolve encoded with the frame read a stale end value on
-//!   Metal: 0 valid frames of 40 (`V2/crates/kui/src/render/gpu/
-//!   gpu_pass_timer.rs:13-22`; the prototype did the same,
-//!   `PROTO/render.rs:12-14`). [`Placement::SameSubmit`] keeps that failure
+//!   Metal: 0 valid frames of 40 (`crates/kui/src/render/gpu/
+//!   gpu_pass_timer.rs`; the core-v2 prototype resolved after completion for
+//!   the same reason). [`Placement::SameSubmit`] keeps that failure
 //!   reproducible as a negative control.
 //! - **Completion is a zero-timeout poll on the frame's submission index**,
 //!   the renderer's own completion check, not `on_submitted_work_done`,
@@ -67,6 +67,9 @@ pub struct FrameGpu {
     pub passes: [Option<f64>; MAX_PASSES as usize],
     /// Passes whose end was not after their begin.
     pub degenerate: u32,
+    /// The slot still held an earlier frame's samples (its first begin was
+    /// not after the end read last time): no times are reported.
+    pub stale: bool,
 }
 
 /// Turn one slot's raw samples into a frame's times. `used` has bit `p` set
@@ -131,6 +134,11 @@ pub struct PassTimer {
     placement: Placement,
     used: Cell<u32>,
     recording: Option<usize>,
+    /// Each slot's last end sample read, to catch a stale read.
+    last_end: Vec<u64>,
+    /// Completion polls that failed other than by timing out (a lost
+    /// device); their frames read as stale or degenerate.
+    poll_errors: u64,
 }
 
 impl PassTimer {
@@ -153,6 +161,30 @@ impl PassTimer {
             count: passes * 2 * slots as u32,
         });
         Self::adopt(device, queue, query, passes, slots, placement)
+    }
+
+    /// As [`Self::adopt`], reading through `route` ([`ReadRoute::Mapped`]
+    /// still falls back to [`ReadRoute::MapAsync`] where it is unavailable).
+    pub fn adopt_routed(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        query: wgpu::QuerySet,
+        passes: u32,
+        slots: usize,
+        placement: Placement,
+        route: ReadRoute,
+    ) -> Result<Self, TimerError> {
+        let mut timer = Self::adopt(device, queue, query, passes, slots, placement)?;
+        if route == ReadRoute::MapAsync && timer.read_route() == ReadRoute::Mapped {
+            timer.read = Read::MapAsync(readbacks(device, timer.stride, timer.slots.len()));
+            timer.resolve = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("kui-render-bench timestamp resolve"),
+                size: timer.stride * timer.slots.len() as u64,
+                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+        }
+        Ok(timer)
     }
 
     /// A timer that resolves `query`, a query set the caller's own passes
@@ -189,20 +221,8 @@ impl PassTimer {
             usage,
             mapped_at_creation: false,
         });
-        let read = mapped(device, &resolve, mappable).unwrap_or_else(|| {
-            Read::MapAsync(
-                (0..slots)
-                    .map(|_| {
-                        device.create_buffer(&wgpu::BufferDescriptor {
-                            label: Some("kui-render-bench timestamp readback"),
-                            size: stride,
-                            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                            mapped_at_creation: false,
-                        })
-                    })
-                    .collect(),
-            )
-        });
+        let read = mapped(device, &resolve, mappable)
+            .unwrap_or_else(|| Read::MapAsync(readbacks(device, stride, slots)));
         Ok(Self {
             query,
             passes,
@@ -214,6 +234,8 @@ impl PassTimer {
             placement,
             used: Cell::new(0),
             recording: None,
+            last_end: vec![0; slots],
+            poll_errors: 0,
         })
     }
 
@@ -233,6 +255,11 @@ impl PassTimer {
 
     pub const fn placement(&self) -> Placement {
         self.placement
+    }
+
+    /// Completion polls that failed other than by timing out.
+    pub const fn poll_errors(&self) -> u64 {
+        self.poll_errors
     }
 
     /// Start recording `frame` in slot `frame % slots`. `false` when that
@@ -354,7 +381,7 @@ impl PassTimer {
     ) {
         match &self.slots[slot] {
             Slot::Submitted { frame, used, index } => {
-                if !completed(device, index, timeout) {
+                if !completed(device, index, timeout, &mut self.poll_errors) {
                     return;
                 }
                 let (frame, used) = (*frame, *used);
@@ -363,7 +390,7 @@ impl PassTimer {
                 self.slots[slot] = Slot::Resolving { frame, used, index };
             }
             Slot::Resolving { frame, used, index } => {
-                if !completed(device, index, timeout) {
+                if !completed(device, index, timeout, &mut self.poll_errors) {
                     return;
                 }
                 let (frame, used) = (*frame, *used);
@@ -393,7 +420,7 @@ impl PassTimer {
         encoder.finish()
     }
 
-    fn read_slot(&self, device: &wgpu::Device, slot: usize, used: u32) -> FrameGpu {
+    fn read_slot(&mut self, device: &wgpu::Device, slot: usize, used: u32) -> FrameGpu {
         let mut raw = [0_u64; 2 * MAX_PASSES as usize];
         let n = (self.passes * 2) as usize;
         match &self.read {
@@ -424,25 +451,62 @@ impl PassTimer {
                 buffer.unmap();
             }
         }
-        frame_times(&raw[..n], used, self.period_ns)
+        let mut times = frame_times(&raw[..n], used, self.period_ns);
+        // Timestamps only grow: a slot whose first begin is not after the end
+        // read from it last time still holds that earlier frame.
+        let used_pairs = || {
+            (0..self.passes as usize)
+                .filter(move |p| used & (1 << p) != 0)
+                .map(|p| (raw[2 * p], raw[2 * p + 1]))
+        };
+        let first = used_pairs().map(|(begin, _)| begin).min();
+        if first.is_some_and(|begin| begin <= self.last_end[slot]) {
+            times = FrameGpu {
+                stale: true,
+                ..FrameGpu::default()
+            };
+        } else if let Some(end) = used_pairs().map(|(_, end)| end).max() {
+            self.last_end[slot] = end;
+        }
+        times
     }
 }
 
+/// One `map_async` readback buffer per slot.
+fn readbacks(device: &wgpu::Device, stride: u64, slots: usize) -> Vec<wgpu::Buffer> {
+    (0..slots)
+        .map(|_| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("kui-render-bench timestamp readback"),
+                size: stride,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        })
+        .collect()
+}
+
 /// Whether `index` completed, waiting at most `timeout` (`None`: as long as
-/// it takes). A lost device or a wrong index reads as completed, so nothing
-/// waits on it forever; its times then read as degenerate or stale.
+/// it takes). A failed poll (a lost device) reads as completed, so nothing
+/// waits on it forever, and is counted in `errors`; its times then read as
+/// stale or degenerate.
 fn completed(
     device: &wgpu::Device,
     index: &wgpu::SubmissionIndex,
     timeout: Option<Duration>,
+    errors: &mut u64,
 ) -> bool {
-    !matches!(
-        device.poll(wgpu::PollType::Wait {
-            submission_index: Some(index.clone()),
-            timeout,
-        }),
-        Err(wgpu::PollError::Timeout)
-    )
+    match device.poll(wgpu::PollType::Wait {
+        submission_index: Some(index.clone()),
+        timeout,
+    }) {
+        Ok(_) => true,
+        Err(wgpu::PollError::Timeout) => false,
+        Err(_) => {
+            *errors += 1;
+            true
+        }
+    }
 }
 
 /// The resolve buffer's persistent mapping through wgpu-hal on Metal.

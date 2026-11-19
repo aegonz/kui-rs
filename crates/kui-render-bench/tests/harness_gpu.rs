@@ -10,7 +10,7 @@ use kui_render_bench::gpu::OpenError;
 use kui_render_bench::harness::{self, Mode, OpenCx, RunResult, RunSpec, Scene, TargetSpec};
 use kui_render_bench::measure::clock::{ClockLabel, Probe};
 use kui_render_bench::measure::pace::Pace;
-use kui_render_bench::measure::timing::Placement;
+use kui_render_bench::measure::timing::{FrameGpu, PassTimer, Placement, ReadRoute};
 use kui_render_bench::noadapter::{NO_GPU_OK, env_flag};
 use kui_render_bench::region::Region;
 use kui_render_bench::regions_alloc::{Counting, Snapshot};
@@ -161,6 +161,13 @@ fn clock_label_flips_with_load_mode() {
         reports.push(report::summarize("synthetic/fill", &run, targets));
     }
     report::label_clocks(&mut reports);
+    // The probe measured every time: a dead probe would leave both labels
+    // inconclusive and pass the asserts below.
+    for r in &reports {
+        for probe in [r.clock.probe_before_us, r.clock.probe_after_us] {
+            assert!(probe.is_some_and(|p| p > 0.0), "{:?}", r.clock);
+        }
+    }
     let (paced, b2b) = (reports[0].clock.label, reports[1].clock.label);
     eprintln!(
         "clock labels on this machine: paced {paced}, back to back {b2b} ({:?}, {:?})",
@@ -178,6 +185,141 @@ fn clock_label_flips_with_load_mode() {
         ClockLabel::Low.as_str(),
         "the back-to-back phase read low"
     );
+}
+
+#[test]
+fn timestamps_follow_the_work() {
+    let _gpu = GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (Some(mut fill), Some(mut clear)) = (open("synthetic/fill"), open("synthetic/clear"))
+    else {
+        return;
+    };
+    let run = |scene: &mut dyn Scene| {
+        harness::run(
+            scene,
+            &spec(
+                Pace::BackToBack,
+                Mode::Wait,
+                200,
+                Placement::AfterCompletion,
+            ),
+            None,
+        )
+    };
+    let p50 = |run: &RunResult| {
+        let mut v: Vec<f64> = run
+            .recs
+            .iter()
+            .filter_map(|r| r.gpu.and_then(|g| g.frame_ns))
+            .collect();
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    let (heavy, light) = (run(fill.as_mut()), run(clear.as_mut()));
+    assert!(
+        p50(&heavy) > 2.0 * p50(&light),
+        "eight full-target blends read {} ns against one clear's {} ns",
+        p50(&heavy),
+        p50(&light)
+    );
+    // The passes lie inside the whole-submit bracket.
+    let pairs: Vec<(f64, f64)> = heavy
+        .recs
+        .iter()
+        .filter_map(|r| Some((r.cb?.frame_ms, r.gpu?.frame_ns? / 1e6)))
+        .collect();
+    let inside = pairs.iter().filter(|(cb, ts)| *cb >= 0.98 * ts).count();
+    assert!(
+        pairs.len() >= 190 && inside * 100 >= pairs.len() * 95,
+        "{inside} of {} frames have the bracket around the passes",
+        pairs.len()
+    );
+}
+
+#[test]
+fn mapped_and_map_async_reads_agree() {
+    let _gpu = GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(scene) = open("synthetic/clear") else {
+        return;
+    };
+    let (device, queue) = (scene.device(), scene.queue());
+    let query = device.create_query_set(&wgpu::QuerySetDescriptor {
+        label: Some("shared"),
+        ty: wgpu::QueryType::Timestamp,
+        count: 2,
+    });
+    let mut mapped = PassTimer::adopt_routed(
+        device,
+        queue,
+        query.clone(),
+        1,
+        1,
+        Placement::AfterCompletion,
+        ReadRoute::Mapped,
+    )
+    .expect("TIMESTAMP_QUERY");
+    let mut copied = PassTimer::adopt_routed(
+        device,
+        queue,
+        query,
+        1,
+        1,
+        Placement::AfterCompletion,
+        ReadRoute::MapAsync,
+    )
+    .expect("TIMESTAMP_QUERY");
+    assert_eq!(mapped.read_route(), ReadRoute::Mapped);
+    assert_eq!(copied.read_route(), ReadRoute::MapAsync);
+    let target = device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 256,
+                height: 256,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+        .create_view(&wgpu::TextureViewDescriptor::default());
+    for frame in 0..20 {
+        assert!(mapped.begin(frame) && copied.begin(frame));
+        copied.set_used(1);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: mapped.writes(0),
+            occlusion_query_set: None,
+            multiview_mask: None,
+        }));
+        let index = queue.submit([encoder.finish()]);
+        mapped.submitted(index.clone());
+        copied.submitted(index);
+        let (mut a, mut b) = (None::<FrameGpu>, None::<FrameGpu>);
+        mapped.finish(device, queue, Some(frame), &mut |_, g| a = Some(g));
+        copied.finish(device, queue, Some(frame), &mut |_, g| b = Some(g));
+        let (a, b) = (a.expect("mapped read"), b.expect("copied read"));
+        assert!(a.frame_ns.is_some() && !a.stale, "frame {frame}: {a:?}");
+        assert_eq!(a, b, "frame {frame}");
+    }
 }
 
 #[test]

@@ -1,5 +1,6 @@
-//! The JSON report, and `compare`: the per-PR GPU rows of two reports side
-//! by side. Advisory only (renderer-spine ruling 11): nothing here gates.
+//! The JSON report, and `gpu --compare`: the per-PR GPU rows of two reports
+//! side by side. Advisory only (renderer-spine ruling 11): nothing here
+//! gates.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -74,18 +75,51 @@ fn read(path: &Path) -> Result<Value, String> {
     serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// What makes two runs the same run: scene, rate, mode, format, target
+/// size and resolve placement.
 fn key(run: &Value) -> String {
     format!(
-        "{} {} {} {}",
+        "{} {} {} {} {} {} {}",
         run["scene"].as_str().unwrap_or("?"),
-        run["pace"].as_str().unwrap_or("?"),
+        run["target_hz"]
+            .as_f64()
+            .map_or_else(|| "back-to-back".to_owned(), |hz| format!("paced@{hz:.0}")),
         run["mode"].as_str().unwrap_or("?"),
         run["format"].as_str().unwrap_or("?"),
+        run["retained"],
+        run["drawable"],
+        run["placement"].as_str().unwrap_or("?"),
     )
 }
 
-/// The head report's runs against the base's, by scene, pace, mode and
-/// format: GPU p50 from timestamps and from the bracket, and CPU frame p50.
+/// Why two runs' numbers must not be compared: either run INVALID or
+/// LOADED, or their clocks in different states.
+fn not_comparable(base: &Value, head: &Value) -> Vec<String> {
+    let mut why = Vec::new();
+    if [base, head].iter().any(|r| r["valid"] == false) {
+        why.push("INVALID".to_owned());
+    }
+    if [base, head].iter().any(|r| r["loaded"] == true) {
+        why.push("LOADED".to_owned());
+    }
+    let label = |r: &Value| {
+        r["clock"]["label"]
+            .as_str()
+            .unwrap_or("inconclusive")
+            .to_owned()
+    };
+    let (a, b) = (label(base), label(head));
+    let conclusive = |l: &str| l == "high" || l == "low";
+    if a != b && conclusive(&a) && conclusive(&b) {
+        why.push(format!("clock {a} vs {b}"));
+    }
+    why
+}
+
+/// The head report's runs against the base's, run by run (a run matches
+/// by scene, target rate, loop mode, format, target sizes and placement):
+/// GPU p50 from timestamps and from the bracket, and CPU frame p50, with
+/// each side's validity, clock label, load and degenerate count.
 pub fn compare(base: &Path, head: &Path) -> Result<String, String> {
     let (base, head) = (read(base)?, read(head)?);
     let empty = Vec::new();
@@ -100,6 +134,30 @@ pub fn compare(base: &Path, head: &Path) -> Result<String, String> {
             let _ = writeln!(out, "{k:<52} (no base run)");
             continue;
         };
+        let labels = |r: &Value| {
+            format!(
+                "{} clock={} load={:.1} degenerate={}",
+                if r["valid"] == false {
+                    "INVALID"
+                } else {
+                    "valid"
+                },
+                r["clock"]["label"].as_str().unwrap_or("?"),
+                r["load_after"].as_f64().unwrap_or(f64::NAN),
+                r["gpu"]["ts_degenerate"].as_u64().unwrap_or(0),
+            )
+        };
+        let why = not_comparable(old, run);
+        if !why.is_empty() {
+            let _ = writeln!(
+                out,
+                "{k:<52} not comparable ({}) | base {} | head {}",
+                why.join(", "),
+                labels(old),
+                labels(run)
+            );
+            continue;
+        }
         let cell = |v: &Value, path: &[&str]| path.iter().fold(v, |v, p| &v[*p]).as_f64();
         let col = |path: &[&str]| match (cell(old, path), cell(run, path)) {
             (Some(a), Some(b)) if a > 0.0 => {
@@ -109,10 +167,12 @@ pub fn compare(base: &Path, head: &Path) -> Result<String, String> {
         };
         let _ = writeln!(
             out,
-            "{k:<52} {:<25} {:<25} {}",
+            "{k:<52} {:<25} {:<25} {} | base {} | head {}",
             col(&["gpu", "frame_ms", "p50"]),
             col(&["gpu", "cb_frame_ms", "p50"]),
             col(&["cpu_us", "frame", "p50"]),
+            labels(old),
+            labels(run),
         );
     }
     Ok(out)

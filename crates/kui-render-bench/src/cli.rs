@@ -37,8 +37,8 @@ enum Command {
     List,
     /// Run scenes offscreen, paced and back to back.
     Run(RunArgs),
-    /// Compare two reports' GPU rows (advisory; nothing is gated).
-    Compare { base: PathBuf, head: PathBuf },
+    /// GPU rows of reports.
+    Gpu(GpuArgs),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -72,6 +72,14 @@ enum ResolveArg {
     /// In the frame's own submission: the measured stale-end failure,
     /// kept as a negative control.
     SameSubmit,
+}
+
+#[derive(clap::Args, Debug)]
+struct GpuArgs {
+    /// Compare two reports' GPU rows, run by run (advisory; nothing is
+    /// gated).
+    #[arg(long, num_args = 2, value_names = ["BASE", "HEAD"], required = true)]
+    compare: Vec<PathBuf>,
 }
 
 #[derive(clap::Args, Debug)]
@@ -150,7 +158,7 @@ pub fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Command::Compare { base, head } => match json::compare(&base, &head) {
+        Command::Gpu(GpuArgs { compare }) => match json::compare(&compare[0], &compare[1]) {
             Ok(text) => {
                 print!("{text}");
                 ExitCode::SUCCESS
