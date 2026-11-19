@@ -1,11 +1,12 @@
-//! E7: one busy thread beside the paced frame thread, at a chosen class.
+//! One busy thread beside the paced frame thread, at a chosen class.
 //!
 //! It spins on integer work from before the warm-up to the run's last
 //! frame and reads the core it runs on when it starts and after about every
 //! 20 µs of that work, so the report can say which cores each thread used
-//! (none, if the scheduler never ran it). F-56 found that work on
-//! any thread kept the clock up, so the busy thread may make the frame
-//! thread faster, not slower: the arm reports either.
+//! (one reading at least, since `finish` joins it). Work on any thread
+//! has been measured keeping the clock up, so the busy thread may make
+//! the frame thread faster, not slower: the arm reports either. Dropped
+//! without `finish` (a panic in the run), it is told to stop.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,10 +28,10 @@ pub struct SideReport {
     pub cores: Vec<u64>,
 }
 
-/// The busy thread, running until [`Self::finish`].
+/// The busy thread, running until [`Self::finish`] or a drop.
 pub struct SideWork {
     stop: Arc<AtomicBool>,
-    thread: JoinHandle<SideReport>,
+    thread: Option<JoinHandle<SideReport>>,
 }
 
 impl SideWork {
@@ -66,13 +67,25 @@ impl SideWork {
                 }
             })
             .map_err(|e| format!("spawn the side-work thread: {e}"))?;
-        Ok(Self { stop, thread })
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
     }
 
     /// Stop the thread and take what it saw.
-    pub fn finish(self) -> SideReport {
+    pub fn finish(mut self) -> SideReport {
         self.stop.store(true, Ordering::Relaxed);
-        self.thread.join().unwrap_or_default()
+        self.thread
+            .take()
+            .and_then(|t| t.join().ok())
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for SideWork {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
     }
 }
 

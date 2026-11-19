@@ -16,15 +16,18 @@
 //! both read, on the same side of [`LOW_RATIO`] against the session's
 //! fastest probe, and within [`LOW_RATIO`] of each other. Otherwise the
 //! state changed during the run, or one reading is unusual, and the run is
-//! `unknown`; every bar check refuses an `unknown` run (F-73: one odd probe
-//! reading used to be enough to label a run). With agreeing probes, a
-//! back-to-back run is labelled by its probe (a light scene back to back
-//! may not clock the GPU up), and a paced run is `low` or `high` when both
-//! ratios agree and `mixed` when they disagree. When the back-to-back run
-//! itself was slow, the run ratio cannot tell, and the probe decides. A
-//! session whose probes never differ by more than [`LOW_RATIO`] saw only
-//! one clock state, and cannot say which: all its runs with agreeing probes
-//! are `inconclusive` ([`session_reference`]).
+//! `unknown`; every bar check refuses an `unknown` run, since one odd probe
+//! reading must not be enough to label a run. Nor may it label the others:
+//! the session's fastest probe and its contrast are read from runs whose
+//! own probes agree ([`probes_agree`]) only, and a paced run is read
+//! against its back-to-back run only when that run is valid with agreeing
+//! probes. With agreeing probes, a back-to-back run is labelled by its probe
+//! (a light scene back to back may not clock the GPU up), and a paced run is
+//! `low` or `high` when both ratios agree and `mixed` when they disagree.
+//! When the back-to-back run itself was slow, the run ratio cannot tell,
+//! and the probe decides. A session whose probes never differ by more than
+//! [`LOW_RATIO`] saw only one clock state, and cannot say which: all its
+//! runs with agreeing probes are `inconclusive` ([`session_reference`]).
 
 use super::stats::median;
 use super::timing::{PassTimer, Placement, TimerError};
@@ -109,6 +112,18 @@ pub fn session_reference(probes: impl IntoIterator<Item = f64>) -> (Option<f64>,
     (fast, contrast)
 }
 
+/// Whether a run's probes before and after are both read and within
+/// [`LOW_RATIO`] of each other.
+///
+/// It is the first half of the rule a label needs, and what a run needs
+/// for its readings to set the session's reference.
+pub fn probes_agree(before: Option<f64>, after: Option<f64>) -> bool {
+    match (before.filter(|v| *v > 0.0), after.filter(|v| *v > 0.0)) {
+        (Some(before), Some(after)) => before.max(after) / before.min(after) <= LOW_RATIO,
+        _ => false,
+    }
+}
+
 /// Label a run (see the module docs).
 pub fn label(i: ClockInputs) -> ClockLabel {
     let positive = |v: Option<f64>| v.filter(|v| *v > 0.0);
@@ -116,11 +131,14 @@ pub fn label(i: ClockInputs) -> ClockLabel {
     else {
         return ClockLabel::Unknown;
     };
+    if !probes_agree(Some(before), Some(after)) {
+        return ClockLabel::Unknown;
+    }
     let Some(reference) = positive(i.probe_ref_us) else {
         return ClockLabel::Inconclusive;
     };
     let slow = |probe: f64| probe / reference > LOW_RATIO;
-    if slow(before) != slow(after) || before.max(after) / before.min(after) > LOW_RATIO {
+    if slow(before) != slow(after) {
         return ClockLabel::Unknown;
     }
     let probe_label = if slow(after) {
@@ -357,7 +375,7 @@ mod tests {
         );
     }
 
-    /// F-73: one planted reading that disagrees with the other probe of its
+    /// One planted reading that disagrees with the other probe of its
     /// run makes the run `unknown`, back to back and paced, slow or fast;
     /// so does a missing one. Without the rule the back-to-back run read
     /// its one probe after and was labelled by it.
