@@ -6,7 +6,7 @@ mod common;
 
 use common::{OracleScene, quarter_turn_row, root_row, turned_row};
 use kui_oracle::{Item, OracleReport, OracleTolerance};
-use kui_records::{LineCap, LineRec, Paint, PaletteEntry, QuadRec, RowIndex, flags};
+use kui_records::{Footprint, LineCap, LineRec, Paint, PaletteEntry, QuadRec, RowIndex, flags};
 use kui_types::Color;
 
 const SCALES: [f32; 2] = [1.0, 2.0];
@@ -168,6 +168,56 @@ fn quad_snap_exact() {
         );
         scene
     });
+}
+
+/// The hairline rule: a snapped quad under a pixel across still draws,
+/// exactly one device pixel on that axis, at 1x and at 2x.
+#[test]
+fn quad_snap_keeps_a_hairline() {
+    // Device rects 0.3 px across, each of which snaps to nothing, and the
+    // pixels each must keep: a vertical divider, one across a pixel edge, a
+    // horizontal divider and a dot.
+    const HAIRLINES: [([f32; 4], [u32; 4]); 4] = [
+        ([10.1, 4.0, 10.4, 20.0], [10, 4, 11, 20]),
+        ([29.9, 4.0, 30.2, 20.0], [30, 4, 31, 20]),
+        ([4.0, 24.6, 20.0, 24.9], [4, 24, 20, 25]),
+        ([34.6, 26.1, 34.9, 26.4], [34, 26, 35, 27]),
+    ];
+    let build = |scale: f32| {
+        let mut scene = scene(40, 30, scale, 0.0, 0.0);
+        scene.push(HAIRLINES.map(|(device, _)| {
+            let local = device.map(|v| v / scale);
+            Item::Quad(quad(local, Paint::slot(1)).with_common_flags(flags::SNAP))
+        }));
+        scene
+    };
+    let kept = |x: u32, y: u32| {
+        HAIRLINES
+            .iter()
+            .any(|&(_, [x0, y0, x1, y1])| (x0..x1).contains(&x) && (y0..y1).contains(&y))
+    };
+    for scale in SCALES {
+        for (x, y, pixel) in build(scale).render().enumerate_pixels() {
+            let expected = if kept(x, y) { 255 } else { 0 };
+            assert_eq!(pixel.0[3], expected, "{scale}x: the alpha at ({x}, {y})");
+        }
+    }
+    // Each kept pixel lies inside the record's footprint, which damage
+    // regions are built from.
+    for (device, kept) in HAIRLINES {
+        let pad = quad(device, Paint::slot(1))
+            .with_common_flags(flags::SNAP)
+            .device_pad();
+        let [x0, y0, x1, y1] = kept.map(|v| v as f32);
+        assert!(
+            device[0] - pad <= x0
+                && device[1] - pad <= y0
+                && x1 <= device[2] + pad
+                && y1 <= device[3] + pad,
+            "{device:?}: the kept pixel lies inside the footprint"
+        );
+    }
+    check("quad_snap_keeps_a_hairline", OracleTolerance::EXACT, build);
 }
 
 #[test]

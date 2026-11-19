@@ -23,7 +23,8 @@
 // - Hard: a snapped quad without radii. Its edges are whole pixels and
 //   the rasterizer's pixel-centre rule is its coverage; a border's inner
 //   edge is tested the same way. A quad snaps only under a row of whole
-//   quarter turns; under any other it is soft.
+//   quarter turns; under any other it is soft. A snapped quad keeps at
+//   least one pixel on each axis it spans, so a hairline divider draws.
 // - Shadow: Evan Wallace's rounded-box shadow, an erf across and six
 //   bands down: each band's exact Gaussian mass (erf at its edges) times
 //   the box's mass across at the band's middle row, with the radii of
@@ -31,8 +32,9 @@
 //   without radii is exact, whatever its size against sigma; four point
 //   samples of the Gaussian were not, by about 1 % at the middle of a box
 //   under six sigma tall. Six bands, not four, hold a corner whose radius
-//   is many sigmas, where the reach across changes fastest within a band. The pixel's box filter joins the blur as a
-//   Gaussian of the same variance, which matters under a pixel of sigma.
+//   is many sigmas, where the reach across changes fastest within a band.
+//   The pixel's box filter joins the blur as a Gaussian of the same
+//   variance, which matters under a pixel of sigma.
 //   Sigma under a quarter pixel draws the soft shape instead, which is
 //   that box filter alone.
 
@@ -118,8 +120,13 @@ fn vs_direct(
             dot(half, abs(vec2(ux.x, uy.x))),
             dot(half, abs(vec2(ux.y, uy.y))),
         );
-        let a = kui_snap(centre - ext);
-        let b = kui_snap(centre + ext);
+        var a = kui_snap(centre - ext);
+        var b = kui_snap(centre + ext);
+        // A hairline keeps one pixel: an axis the quad spans at all, however
+        // thinly, snaps to at least the pixel its centre lies in.
+        let thin = ext > vec2(0.0) & b <= a;
+        a = select(a, floor(centre), thin);
+        b = select(b, floor(centre) + vec2(1.0), thin);
         centre = (a + b) * 0.5;
         let snapped = (b - a) * 0.5;
         half = vec2(dot(snapped, abs(ux)), dot(snapped, abs(uy)));
