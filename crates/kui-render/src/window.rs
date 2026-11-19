@@ -54,8 +54,11 @@ pub struct WindowConfig {
     /// compaction); more grow it on a structural frame.
     pub max_runs: u32,
     /// Freed blocks each kind can hold while a staged frame waits for its
-    /// submission (16 bytes each); a delta that could free more first waits
-    /// for the GPU, counted in `free_queue_waits`.
+    /// submission (16 bytes each). A staged frame whose removals and
+    /// segment writes outnumber the room left (frees of the last staged
+    /// frames still hold theirs) first waits for the GPU, counted in
+    /// `free_queue_waits`. Its own number: raising `max_segments` does not
+    /// raise it.
     pub max_pending_frees: u32,
     /// Bytes in each of the staging ring's three regions. It also sizes
     /// the staged-copy list once, at one 32-byte entry per 16 bytes of a
@@ -73,9 +76,8 @@ impl Default for WindowConfig {
     /// transient ones, 4,096 rows, the 1 MB palette and three 2 MB staging
     /// regions; the retained blocks' budget is 48 MB, the whole retained
     /// space, inside the 64 MB per-window store budget. The free queue
-    /// holds one free per segment index reserved (4 MB of CPU memory), so a
-    /// delta has to touch more than that many segments while the GPU runs
-    /// before it waits.
+    /// holds 2^18 frees per kind (4 MB of CPU memory), as many as the
+    /// segment indices reserved.
     fn default() -> Self {
         Self {
             max_quads: 1 << 20,

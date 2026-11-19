@@ -853,3 +853,57 @@ fn dedicated_blocks_past_half_the_slab() {
         );
     }
 }
+
+/// A texture write made while the window awaits its FULL delta goes out
+/// with the next frame, which draws nothing, rather than waiting for the
+/// recovery; one made after it arrives with the recovery, which still
+/// reproduces the picture.
+#[test]
+fn a_frame_that_draws_nothing_sends_its_texture_copies() {
+    let shared = common::shared();
+    let (mut window, target) = common::window(&shared, SIZE, SIZE);
+    let mut rng = Rng(3);
+    let scene = mirror(vec![
+        vec![whole(Color::rgb(220, 20, 60))],
+        random_quads(&mut rng, 8),
+    ]);
+    window.apply(&scene.full());
+    window.render_full(&target);
+    window.simulate_content_loss();
+    let small = texture(&shared);
+    let texel = wgpu::Extent3d {
+        width: 1,
+        height: 1,
+        depth_or_array_layers: 1,
+    };
+    let mut write = |window: &mut WindowRenderer, x| {
+        let data = texels(&mut rng, 1, 1);
+        let origin = wgpu::Origin3d { x, y: 0, z: 0 };
+        assert!(window.write_texture(&TextureWrite {
+            texture: &small,
+            mip_level: 0,
+            origin,
+            size: texel,
+            data: &data,
+        }));
+        data
+    };
+    let first = write(&mut window, 0);
+    let copies = window.counters().upload.staged_copies;
+    assert!(window.render_full(&target).awaiting_resync);
+    assert_eq!(window.counters().upload.staged_copies, copies + 1);
+    assert_eq!(&read_texture(&shared, &small)[..4], &first[..]);
+
+    let second = write(&mut window, 1);
+    window.apply(&scene.full());
+    assert!(!window.render_full(&target).awaiting_resync);
+    assert_eq!(
+        differing(
+            &target.read_pixels(&shared),
+            &fresh_picture(&shared, &scene, common::small_config())
+        ),
+        0
+    );
+    assert_eq!(&read_texture(&shared, &small)[4..8], &second[..]);
+    assert_eq!(window.counters().upload.writes_refused, 0);
+}

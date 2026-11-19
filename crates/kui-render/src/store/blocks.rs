@@ -272,7 +272,8 @@ impl BuddySpace {
     }
 
     /// Give back `len` records from `first`, which were taken by
-    /// [`Self::alloc`] (possibly as part of a larger block) and not given
+    /// [`Self::alloc`] or [`Self::alloc_run`] (possibly as part of a larger
+    /// block) and not given
     /// back since: they are freed as aligned blocks, each merged with its
     /// buddy while that is free.
     pub(crate) fn free_range(&mut self, first: u32, len: u32) {
@@ -446,6 +447,122 @@ mod tests {
             space.free_range(first, len);
         }
         assert_eq!(space.alloc(10), Some(0), "everything merged");
+    }
+
+    /// The space against a plain bitmap of free records.
+    fn check(space: &BuddySpace, free: &[bool], what: &str) {
+        let count = free.iter().filter(|&&is_free| is_free).count() as u32;
+        assert_eq!(space.free_records, count, "{what}: free records");
+        let mut covered = vec![false; free.len()];
+        for order in 0..=space.max_order {
+            let tree = &space.free[order as usize];
+            for index in (0..tree.len).filter(|&index| tree.contains(index)) {
+                let first = index << order;
+                assert!(first + (1 << order) <= free.len(), "{what}: past the end");
+                for record in first..first + (1 << order) {
+                    assert!(free[record], "{what}: free block over held {record}");
+                    assert!(!covered[record], "{what}: overlap at {record}");
+                    covered[record] = true;
+                }
+                if order < space.max_order {
+                    assert!(!tree.contains(index ^ 1), "{what}: buddies unmerged");
+                }
+            }
+        }
+        assert_eq!(
+            covered, free,
+            "{what}: the free blocks cover the free records"
+        );
+    }
+
+    /// Random allocations (some giving a tail back, as dedicated blocks
+    /// do), runs and frees (some in two parts) on slabs of many sizes,
+    /// powers of two or not: after each, the free blocks are exactly the
+    /// free records, merged, and `alloc_run` finds a run exactly when one
+    /// exists.
+    #[test]
+    fn runs_match_a_bitmap_on_any_slab() {
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = move |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % n
+        };
+        let (mut taken, mut refused, mut at_zero, mut at_end) = (0, 0, 0, 0);
+        for capacity in [1u32, 2, 3, 6, 7, 64, 100, 777, 1024, 1025, 1536, 5000] {
+            for _ in 0..8 {
+                let mut space = BuddySpace::new(capacity);
+                let mut free = vec![true; capacity as usize];
+                let mut held: Vec<(u32, u32)> = Vec::new();
+                for step in 0..300 {
+                    let what = format!("{capacity} records, step {step}");
+                    let got = match below(10) {
+                        0..=2 => {
+                            let order = below(u64::from(space.max_order) + 2) as u32;
+                            space.alloc(order).map(|first| {
+                                let size = 1 << order;
+                                let keep = if below(2) == 0 {
+                                    size
+                                } else {
+                                    1 + below(u64::from(size)) as u32
+                                };
+                                if keep < size {
+                                    space.free_range(first + keep, size - keep);
+                                }
+                                (first, keep)
+                            })
+                        }
+                        3..=5 => {
+                            let len = 1 + below(u64::from(capacity) + 2) as u32;
+                            let fits = free
+                                .split(|&is_free| !is_free)
+                                .any(|run| run.len() >= len as usize);
+                            let got = space.alloc_run(len);
+                            assert_eq!(got.is_some(), fits, "{what}: a run of {len}");
+                            match got {
+                                Some(first) => {
+                                    taken += 1;
+                                    at_zero += u32::from(first == 0);
+                                    at_end += u32::from(first + len == capacity);
+                                }
+                                None => refused += 1,
+                            }
+                            got.map(|first| (first, len))
+                        }
+                        _ => {
+                            if !held.is_empty() {
+                                let at = below(held.len() as u64) as usize;
+                                let (first, len) = held.swap_remove(at);
+                                if len > 1 && below(3) == 0 {
+                                    let cut = 1 + below(u64::from(len) - 1) as u32;
+                                    space.free_range(first + cut, len - cut);
+                                    space.free_range(first, cut);
+                                } else {
+                                    space.free_range(first, len);
+                                }
+                                free[first as usize..(first + len) as usize].fill(true);
+                            }
+                            None
+                        }
+                    };
+                    if let Some((first, len)) = got {
+                        let span = &mut free[first as usize..(first + len) as usize];
+                        assert!(
+                            span.iter().all(|&is_free| is_free),
+                            "{what}: handed out held"
+                        );
+                        span.fill(false);
+                        held.push((first, len));
+                    }
+                    check(&space, &free, &what);
+                }
+            }
+        }
+        assert!(
+            taken > 500 && refused > 500 && at_zero > 10 && at_end > 10,
+            "{taken} taken, {refused} refused, {at_zero} at 0, {at_end} at the end"
+        );
     }
 
     #[test]
