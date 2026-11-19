@@ -3124,6 +3124,100 @@ mod tests {
         );
     }
 
+    /// Presenter whose first present publishes `racers` in turn, as UI
+    /// publishes that land while the render thread presents a frame it
+    /// already took, so the first racer is displaced before its own take.
+    #[cfg(feature = "metrics")]
+    struct PresentRacingPresenter {
+        mailbox: Arc<FrameMailbox>,
+        metrics: Arc<crate::metrics::MetricsCollector>,
+        timings: RenderTimings,
+        racers: Vec<FrameSnapshot>,
+        presented_tx: std_mpsc::Sender<u64>,
+    }
+
+    #[cfg(feature = "metrics")]
+    impl PresentFrame for PresentRacingPresenter {
+        fn present_frame(&mut self, snapshot: &mut FrameSnapshot) -> SurfaceFrameOutcome {
+            for racer in std::mem::take(&mut self.racers) {
+                publish_as_ui_thread(&self.mailbox, &self.metrics, &self.timings, racer);
+            }
+            self.presented_tx
+                .send(snapshot.frame_id)
+                .expect("test receiver alive");
+            SurfaceFrameOutcome::submitted_at(Instant::now())
+        }
+    }
+
+    /// F-76: frame 2 carries frame 1's latch u, and frame 3 displaces it
+    /// while frame 1 is still presenting, so frame 1's record is not in the
+    /// ring when frame 2's displaced record is committed. Frame 1's u must
+    /// still reach frame 1's record.
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn a_presented_frame_keeps_its_latch_u_when_the_next_frame_is_displaced() {
+        use kui_frame::timings::FrameOutcome;
+
+        let mailbox = Arc::new(FrameMailbox::new());
+        let collector = Arc::new(crate::metrics::MetricsCollector::new());
+        let timings = observed_timings();
+        let render_timings = RenderTimings::observing(Arc::clone(&timings));
+        let carrying = |frame_id: u64, ui_ns: u64| {
+            let mut frame = snapshot(frame_id);
+            frame.latch_carry.set_ui(frame_id - 1, ui_ns);
+            frame
+        };
+        mailbox
+            .publish(snapshot(1), &collector)
+            .expect("mailbox is live");
+        let (presented_tx, presented_rx) = std_mpsc::channel();
+        let presenter = PresentRacingPresenter {
+            mailbox: Arc::clone(&mailbox),
+            metrics: Arc::clone(&collector),
+            timings: render_timings.clone(),
+            racers: vec![carrying(2, 1_100_000), carrying(3, 2_200_000)],
+            presented_tx,
+        };
+        let loop_mailbox = Arc::clone(&mailbox);
+        let loop_collector = Arc::clone(&collector);
+        let handle = std::thread::spawn(move || {
+            render_loop_with_clock(
+                presenter,
+                &loop_mailbox,
+                &WakeSlot::new(),
+                &SystemFrameClock,
+                &loop_collector,
+                &render_timings,
+            );
+        });
+        for expected in [1, 3] {
+            assert_eq!(
+                presented_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("a frame is presented"),
+                expected
+            );
+        }
+        mailbox.shutdown();
+        handle.join().expect("render loop exits");
+
+        let mut records = Vec::new();
+        timings.ring().read_since(0, 0, &mut records);
+        let mut terms: Vec<_> = records
+            .iter()
+            .map(|record| (record.frame_id, record.outcome, record.latch_ui_ns))
+            .collect();
+        terms.sort_by_key(|term| term.0);
+        assert_eq!(
+            terms,
+            [
+                (1, FrameOutcome::Submitted, Some(1_100_000)),
+                (2, FrameOutcome::Overwritten, Some(2_200_000)),
+                (3, FrameOutcome::Submitted, None),
+            ]
+        );
+    }
+
     #[test]
     #[cfg(feature = "metrics")]
     fn every_publication_gets_exactly_one_terminal_outcome() {
