@@ -14,7 +14,7 @@ use crate::encode::{self, GpuTimer};
 use crate::gpu;
 use crate::kinds::TARGET_FORMAT;
 use crate::regions::AllocRegion;
-use crate::store::{Rows, Store, StoreStats};
+use crate::store::{MAX_RECORDS, Rows, Store, StoreStats};
 use crate::upload::{SlabId, SlabSpec, UploadRoute, UploadStats, Uploader};
 
 /// The longest a measurement readback waits for the GPU.
@@ -26,7 +26,7 @@ const PALETTE_SLOTS: u64 = 1 << 16;
 /// A window's capacities, reserved when it is created.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WindowConfig {
-    /// Quad records the quad slab holds (48 bytes each).
+    /// Quad records the quad slab holds (48 bytes each), at most 2^24.
     pub max_quads: u32,
     /// Resolved rows (64 bytes each).
     pub max_rows: u32,
@@ -276,7 +276,8 @@ impl WindowRenderer {
             },
             SlabSpec {
                 label: "kui quads",
-                size: u64::from(config.max_quads.max(1)) * size_of::<QuadRec>() as u64,
+                size: u64::from(config.max_quads.clamp(1, MAX_RECORDS))
+                    * size_of::<QuadRec>() as u64,
                 usage: storage,
             },
         ];

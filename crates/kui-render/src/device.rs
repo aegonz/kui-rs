@@ -80,15 +80,27 @@ const WAIT_STEP: Duration = Duration::from_micros(50);
 /// every window.
 ///
 /// Every submit and poll on the device goes through [`Self::submit`],
-/// [`Self::poll`] or [`Self::wait`], which hold one lock across the wgpu
-/// call. wgpu-core 30's `Device::maintain` (run by every poll and every
-/// submit) reads the fence before it takes the queue's lock; when another
-/// thread's maintain triages in between, a zero-timeout wait finds the
-/// queue empty with a stale fence and fails a defensive `assert!`
-/// (`device/resource.rs:948`), a panic. Without the lock, windows on two
-/// threads reached it in 7 of 10 runs of `poll_zero_never_loses_device`.
-/// The lock is never held while blocked: [`Self::wait`] polls with a zero
-/// timeout.
+/// [`Self::poll`] or [`Self::wait`], which hold one device-wide lock (the
+/// maintain lock) across the wgpu call.
+///
+/// Why: in wgpu-core 30.0.2, `Device::maintain` (run by every poll and
+/// every submit) reads the fence value before it takes the queue's
+/// life-tracker lock. When another thread's maintain reads a newer fence
+/// and triages in between, a zero-timeout wait on an index that thread just
+/// retired finds the queue empty while its own fence value is older than
+/// the index, and fails a defensive `assert!` (`device/resource.rs:948`):
+/// a panic, not an error. Without the lock, two windows on two threads
+/// panicked in 7 of 10 runs of `poll_zero_never_loses_device`; with it, 20
+/// of 20 passed. This amends the renderer plan's ruling 5, which called the
+/// zero-timeout poll free of races and of any lock of ours.
+///
+/// Cost: with one window the lock is never contended, so a submit or poll
+/// pays one uncontended lock and unlock. With several windows on their own
+/// threads, a window's poll or submit can wait out another window's submit
+/// (the whole `queue.submit`, wgpu's own maintain included) or zero-timeout
+/// poll; wgpu's `command_indices` lock already made a poll wait out another
+/// window's submit. The lock is never held while blocked: [`Self::wait`]
+/// polls with a zero timeout and sleeps between polls without it.
 pub struct DeviceShared {
     device: wgpu::Device,
     queue: wgpu::Queue,

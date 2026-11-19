@@ -4,6 +4,9 @@
 
 // The one indirection between a draw's instance and its record. Each run is
 // drawn directly for now; the order ring will make it read `kui_order`.
+// Record indices stay below 2^24 (store/slab.rs MAX_RECORDS): bit 31 of the
+// instance is kept free for the wrap row of ring-retained scroll containers,
+// and this function will mask it off when that lands.
 fn fetch_index(instance: u32) -> u32 {
     return instance;
 }
