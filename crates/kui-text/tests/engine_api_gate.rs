@@ -9,7 +9,8 @@
 //! a `pub trait`, a `pub enum` or a trait `impl` (their bodies dropped);
 //! a type alias of any visibility; a `use` that renames a lock. It reads
 //! `pub` items of private modules too. The scan is textual: it catches the
-//! spellings its own test lists, and a new spelling belongs there.
+//! spellings its own test lists, and a new spelling belongs there. A `//`
+//! or an unbalanced brace inside a string or char literal confuses it.
 //!
 //! The old core's shared-lock items are allowlisted by name. HC-2 deletes
 //! the old core, and with it this allowlist; an entry that no longer
@@ -69,15 +70,23 @@ fn the_engine_api_names_no_lock() {
 }
 
 /// The owned engine's own files: none may hold a lock, an atomic or a
-/// clock read anywhere outside its tests.
+/// clock read anywhere outside its tests. The scan is per file: a lock
+/// reached through a call into another module is not seen.
 const ENGINE_FILES: &[&str] = &["engine.rs", "library.rs", "raster.rs"];
 
+/// Lock, atomic and clock spellings, the old core's lock among them.
 const ENGINE_FORBIDDEN: &[&str] = &[
     "Mutex",
     "RwLock",
     "Condvar",
+    "OnceLock",
+    "LazyLock",
+    "lock_text_system",
+    "SharedTextSystem",
+    ".lock()",
     "Atomic",
-    "Instant::now",
+    "atomic::",
+    "Instant",
     "SystemTime",
 ];
 
@@ -109,13 +118,20 @@ struct ShapeCache {
 }
 fn tick() { let now = std::time::Instant::now(); }
 static HITS: std::sync::atomic::AtomicU64 = AtomicU64::new(0);
+let system = lock_text_system(&shared);
+let guard = shared.lock();
+fn measure(system: &SharedTextSystem) {}
+static ONCE: OnceLock<u8> = OnceLock::new();
+static LAZY: LazyLock<u8> = LazyLock::new(|| 0);
+use std::time::Instant as Clock;
+use std::sync::atomic::*;
 // a Mutex in a comment
 #[cfg(test)]
 mod tests {
     fn helper(system: &Mutex<u8>) {}
 }
 ";
-    assert_eq!(forbidden_lines(source).len(), 3);
+    assert_eq!(forbidden_lines(source).len(), 10);
 }
 
 #[test]
@@ -163,6 +179,12 @@ pub enum Message {
     Plain(u8),
     Locked(Arc<Mutex<u8>>),
 }
+pub enum Event {
+    Plain(u8),
+    Locked {
+        inner: Arc<Mutex<u8>>,
+    },
+}
 pub trait Locking {
     fn lock(&self) -> &Mutex<u8>;
 }
@@ -178,6 +200,7 @@ impl Deref for Engine {
 impl Default for Engine {
     fn default() -> Self { let lock = Mutex::new(0); todo!() }
 }
+unsafe impl<T> Sync for Holder<Mutex<T>> {}
 type SharedFonts = Arc<Mutex<u8>>;
 pub(crate) type CrateFonts = RwLock<u8>;
 use std::sync::Mutex as Lock;
@@ -213,8 +236,10 @@ mod tests {
             "use parking_lot::{ Mutex, Once, }",
             "impl From<Mutex<u8>> for Shared",
             "Message",
+            "Event",
             "Locking",
             "impl Deref for Engine",
+            "unsafe impl<T> Sync for Holder<Mutex<T>>",
             "SharedFonts",
             "CrateFonts",
             "use std::sync::Mutex as Lock",
@@ -265,7 +290,7 @@ fn items_naming_a_lock(source: &str) -> Vec<(String, String)> {
         let rest = line.trim_start();
         let at = line_start + line.len() - rest.len();
         let unrestricted = without_restricted_visibility(rest);
-        if starts_with_word(rest, "impl") {
+        if starts_with_word(rest.strip_prefix("unsafe ").unwrap_or(rest), "impl") {
             starts.push((at, Start::Impl));
         } else if starts_with_word(unrestricted, "type") || starts_with_word(unrestricted, "use") {
             starts.push((at, Start::Alias));
@@ -343,8 +368,9 @@ fn forbidden_lines(source: &str) -> Vec<String> {
 
 /// The signature starting at `code`, and how many bytes it spans: an item
 /// up to its body or `;`, a field up to the `,` or `}` that ends it, at
-/// bracket depth 0 (a `use` up to its `;`). A `pub enum`, a `pub trait` or a trait `impl` keeps its
-/// body, with the bodies of the functions in it dropped.
+/// bracket depth 0 (a `use` up to its `;`). A `pub enum` keeps its body
+/// whole; a `pub trait` or a trait `impl` keeps its body with the bodies
+/// of the functions in it dropped.
 fn signature_at(code: &str, start: Start) -> (String, usize) {
     let bytes = code.as_bytes();
     let head: Vec<&str> = code.split_whitespace().take(3).collect();
@@ -354,7 +380,8 @@ fn signature_at(code: &str, start: Start) -> (String, usize) {
             .unwrap_or("")
     });
     let is_field = start == Start::Pub && !ITEM_KEYWORDS.contains(&first);
-    let keeps_body = start == Start::Pub && (head.contains(&"enum") || head.contains(&"trait"));
+    let is_enum = start == Start::Pub && head.contains(&"enum");
+    let keeps_body = is_enum || (start == Start::Pub && head.contains(&"trait"));
     // A `use` list's braces are brackets: `pub use a::{b, c};` ends at `;`.
     let is_use = head.contains(&"use");
     let mut signature = String::new();
@@ -380,6 +407,9 @@ fn signature_at(code: &str, start: Start) -> (String, usize) {
                 depth += 1;
             }
             b')' | b']' | b'>' => depth = depth.saturating_sub(1),
+            // A struct-like variant's fields are the enum's API.
+            b'{' if in_body && is_enum => depth += 1,
+            b'}' if in_body && is_enum && depth > 0 => depth -= 1,
             b'{' if depth == 0 && in_body => {
                 // A function body inside a kept body: code, not API.
                 signature.push_str(&code[segment..index]);
