@@ -3173,6 +3173,15 @@ fn the_first_present_hold_is_consulted_once_per_window_at_most() {
     shown.harness.shutdown();
 
     let mut new = Manual::start_before_visible(Box::new(empty));
+    // The report comes once the render thread waits for it; sent earlier,
+    // it finds the window shown and the hold is never consulted.
+    let started = Instant::now();
+    while cfg!(target_os = "macos")
+        && new.harness.first_present_waits() == 0
+        && started.elapsed() < Duration::from_secs(2)
+    {
+        std::thread::sleep(Duration::from_millis(1));
+    }
     new.send(WindowEvent::Occluded { occluded: false });
     let presented = animate(&mut new, 160);
     assert!(presented.len() > 15, "{}", presented.len());
