@@ -126,11 +126,7 @@ impl BuddySpace {
     /// The whole of `capacity` records free (at most 2^24).
     pub(crate) fn new(capacity: u32) -> Self {
         let capacity = capacity.min(1 << MAX_ORDER);
-        let max_order = if capacity == 0 {
-            0
-        } else {
-            capacity.ilog2()
-        };
+        let max_order = if capacity == 0 { 0 } else { capacity.ilog2() };
         let free = (0..=max_order)
             .map(|order| BitTree::new((capacity as usize).div_ceil(1 << order)))
             .collect();
@@ -190,6 +186,89 @@ impl BuddySpace {
             return Some((index << order) as u32);
         }
         None
+    }
+
+    /// The first record of `len` adjacent free records, now taken, for a
+    /// dedicated block when no single block of its order is free: first fit
+    /// over the runs of free blocks, larger blocks first. `None` when no run
+    /// is long enough.
+    ///
+    /// A run of `len` free records holds an aligned free block of at least
+    /// order `ilog2(len) - 1` (free buddies always merge), so only the runs
+    /// around blocks of that order or above are measured: at most about
+    /// `2 * capacity >> that order` membership checks.
+    pub(crate) fn alloc_run(&mut self, len: u32) -> Option<u32> {
+        if len == 0 || len > self.free_records {
+            return None;
+        }
+        let least = len.ilog2().saturating_sub(1).min(self.max_order);
+        for order in (least..=self.max_order).rev() {
+            for index in 0..self.free[order as usize].len {
+                if !self.free[order as usize].contains(index) {
+                    continue;
+                }
+                let block = (index as u32) << order;
+                let start = self.run_start(block);
+                if self.run_end(block) - start >= len {
+                    self.take(start, len);
+                    return Some(start);
+                }
+            }
+        }
+        None
+    }
+
+    /// The order of the free block that starts at `at`, if one does.
+    fn free_at(&self, at: u32) -> Option<u32> {
+        let align = if at == 0 {
+            self.max_order
+        } else {
+            at.trailing_zeros().min(self.max_order)
+        };
+        (0..=align).find(|&order| self.free[order as usize].contains((at >> order) as usize))
+    }
+
+    /// The order of the free block that ends at `at`, if one does.
+    fn free_before(&self, at: u32) -> Option<u32> {
+        (0..=at.trailing_zeros().min(self.max_order))
+            .find(|&order| self.free[order as usize].contains((at >> order) as usize - 1))
+    }
+
+    /// The first record of the run of free blocks that `at` (a free block's
+    /// first record) belongs to.
+    fn run_start(&self, mut at: u32) -> u32 {
+        while at > 0
+            && let Some(order) = self.free_before(at)
+        {
+            at -= 1 << order;
+        }
+        at
+    }
+
+    /// The end of the run of free blocks that the free block at `at` starts.
+    fn run_end(&self, mut at: u32) -> u32 {
+        while at < self.capacity
+            && let Some(order) = self.free_at(at)
+        {
+            at += 1 << order;
+        }
+        at
+    }
+
+    /// Take `len` records from `first`, the start of a run of free blocks at
+    /// least that long; the last block's records past them go back.
+    fn take(&mut self, first: u32, len: u32) {
+        let end = first + len;
+        let mut at = first;
+        while at < end {
+            let order = self.free_at(at).expect("a run of free blocks");
+            self.free[order as usize].remove((at >> order) as usize);
+            self.free_records -= 1 << order;
+            at += 1 << order;
+        }
+        if at > end {
+            self.free_range(end, at - end);
+        }
     }
 
     /// Give back `len` records from `first`, which were taken by
@@ -347,6 +426,26 @@ mod tests {
         space.free_range(128, 128);
         space.free_range(0, 100);
         assert_eq!(space.alloc(8), Some(0));
+    }
+
+    #[test]
+    fn a_run_of_adjacent_free_blocks_is_taken_first_fit() {
+        let mut space = BuddySpace::new(1 << 10);
+        assert_eq!(space.alloc(10), Some(0));
+        // Records 0 and 600 held: runs [1, 600) and [601, 1024).
+        space.free_range(1, 599);
+        space.free_range(601, 423);
+        assert_eq!(space.alloc(9), None, "no aligned 512 is free");
+        assert_eq!(space.alloc_run(600), None, "neither run holds 600");
+        assert_eq!(space.alloc_run(500), Some(1));
+        assert_eq!(space.free_records(), 522);
+        assert_eq!(space.alloc_run(423), Some(601), "the other run, whole");
+        assert_eq!(space.alloc_run(100), None, "99 records are left");
+        assert_eq!(space.free_records(), 99);
+        for (first, len) in [(0, 1), (1, 500), (600, 1), (601, 423)] {
+            space.free_range(first, len);
+        }
+        assert_eq!(space.alloc(10), Some(0), "everything merged");
     }
 
     #[test]

@@ -54,7 +54,8 @@ pub struct WindowConfig {
     /// compaction); more grow it on a structural frame.
     pub max_runs: u32,
     /// Freed blocks each kind can hold while a staged frame waits for its
-    /// submission; a delta that could free more first waits for the GPU.
+    /// submission (16 bytes each); a delta that could free more first waits
+    /// for the GPU, counted in `free_queue_waits`.
     pub max_pending_frees: u32,
     /// Bytes in each of the staging ring's three regions. It also sizes
     /// the staged-copy list once, at one 32-byte entry per 16 bytes of a
@@ -71,7 +72,10 @@ impl Default for WindowConfig {
     /// About 58 MB of slabs: 1 Mi retained quads (48 MB) and 4,096
     /// transient ones, 4,096 rows, the 1 MB palette and three 2 MB staging
     /// regions; the retained blocks' budget is 48 MB, the whole retained
-    /// space, inside the 64 MB per-window store budget.
+    /// space, inside the 64 MB per-window store budget. The free queue
+    /// holds one free per segment index reserved (4 MB of CPU memory), so a
+    /// delta has to touch more than that many segments while the GPU runs
+    /// before it waits.
     fn default() -> Self {
         Self {
             max_quads: 1 << 20,
@@ -80,7 +84,7 @@ impl Default for WindowConfig {
             max_rows: 4096,
             max_segments: 1 << 18,
             max_runs: 1 << 18,
-            max_pending_frees: 1 << 14,
+            max_pending_frees: 1 << 18,
             staging_region_bytes: 2 << 20,
             clear: wgpu::Color::TRANSPARENT,
             gpu_timing_frames: 0,
@@ -231,8 +235,9 @@ pub struct ApplyReport {
     /// it was applied).
     pub resync_requested: bool,
     /// Nanoseconds in the store's structural passes (removals, placement
-    /// and order edits; the record copies are left out). Only with the
-    /// `metrics` feature; 0 without.
+    /// and order edits; the record copies are left out, and the draw list
+    /// is timed in [`FrameReport::draw_list_ns`]). Only with the `metrics`
+    /// feature; 0 without.
     pub structure_ns: u64,
 }
 
@@ -252,6 +257,10 @@ pub struct FrameReport {
     /// Nothing was submitted: the slabs' contents were lost and no FULL
     /// delta has rebuilt them, so the target keeps its last picture.
     pub awaiting_resync: bool,
+    /// Nanoseconds building the draw list (a re-sort and a walk of every
+    /// live segment's runs after a structural change; nothing otherwise).
+    /// Only with the `metrics` feature; 0 without.
+    pub draw_list_ns: u64,
 }
 
 /// Every counter of a window, cumulative.
@@ -367,7 +376,7 @@ impl WindowRenderer {
             config,
             uploader,
             store: Store::new(StoreConfig {
-                records: config.max_quads.max(1),
+                records: [config.max_quads.max(1)],
                 transient,
                 segments: config.max_segments,
                 runs: config.max_runs,
@@ -449,7 +458,10 @@ impl WindowRenderer {
             ..
         } = self;
         let queue = shared.queue();
-        store.retire(uploader.fence());
+        if full && store.resync.is_lost() {
+            // The loss took every row: this FULL delta rewrites the table.
+            rows.lose();
+        }
         let palette: u64 = delta
             .palette_writes()
             .iter()
@@ -460,11 +472,14 @@ impl WindowRenderer {
             + palette
             + store.transient_bound();
         uploader.reserve(shared, bound);
+        // After the reservation, which may have waited for the GPU.
+        store.retire(uploader.fence());
         if !uploader.in_place()
             && store.free_room() < delta.removed().len() + delta.segments().len()
         {
             // Room for the frees: once the GPU is idle they need none.
             uploader.wait_idle(shared);
+            store.count_free_queue_wait();
             store.retire(uploader.fence());
         }
         report.in_place = uploader.begin_frame(shared);
@@ -476,9 +491,9 @@ impl WindowRenderer {
         let start = std::time::Instant::now();
         if full {
             if store.resync.full(u64::from(delta.arena().len())) {
-                // Rebuild what the loss took: the globals and every row.
+                // Rebuild the globals the loss took (the rows are rewritten
+                // whole already).
                 *globals = None;
-                rows.lose();
             }
             store.reset(frame);
             rows.reset();
@@ -637,12 +652,11 @@ impl WindowRenderer {
             frame,
             ..FrameReport::default()
         };
-        if self.lost {
-            report.device_lost = true;
-            return (report, None);
-        }
-        if self.store.resync.is_lost() {
-            report.awaiting_resync = true;
+        if self.lost || self.store.resync.is_lost() {
+            // Staged copies (texture writes) go out now rather than wait.
+            self.uploader.flush_pending(&self.shared);
+            report.device_lost = self.lost;
+            report.awaiting_resync = !self.lost;
             return (report, None);
         }
         let Self {
@@ -677,7 +691,13 @@ impl WindowRenderer {
             *globals = Some(wanted);
             report.globals_bytes = size_of::<FrameGlobals>() as u64;
         }
+        #[cfg(feature = "metrics")]
+        let start = std::time::Instant::now();
         let draws = store.draws();
+        #[cfg(feature = "metrics")]
+        {
+            report.draw_list_ns = start.elapsed().as_nanos() as u64;
+        }
         let mut encoder = gpu::encoder(shared.device());
         uploader.encode_copies(&mut encoder);
         {
