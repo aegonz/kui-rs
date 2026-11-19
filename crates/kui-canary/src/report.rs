@@ -30,7 +30,8 @@ use crate::workload::WorkloadReadings;
 ///    the window at the interval's start and end, the present mode, the presented-time reader's
 ///    timed wakes, the display depth's changes, the record buffers' capacity, the planted
 ///    delay, if any, the presented frames' exact-time coverage by streak, the share of presented
-///    times off the refresh grid, and each window's real size; the stages split by frame group.
+///    times off the refresh grid, and each window's size as asked, opened and read back; the stages split
+///    by frame group.
 pub const CANARY_REPORT_VERSION: u32 = 8;
 /// Document kind used in errors.
 pub const CANARY_REPORT_DOCUMENT: &str = "canary report";

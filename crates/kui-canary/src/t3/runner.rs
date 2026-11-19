@@ -1,4 +1,5 @@
-//! T3: real kui-canary windows. Every entry point opens windows (owner-run).
+//! T3: real kui-canary windows. Every entry point but `active_displays` opens
+//! windows (owner-run).
 //!
 //! The canary builds RS-01 to RS-03, RS-07 and B1 to B4. A script on
 //! another scene (RS-04 tabs, RS-06 resize, RS-08 two windows) fails in
@@ -2648,7 +2649,7 @@ mod tests {
         assert_eq!(extras.presented_per_s_milli, 1_000);
     }
 
-    /// static_idle and scrub_seek present nothing in a window; the
+    /// static_idle presents nothing in a window; the
     /// run still writes its report, with no frame held to the exact-time
     /// rule. A streak whose layer reported no times still fails.
     #[test]
