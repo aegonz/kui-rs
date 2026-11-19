@@ -74,6 +74,12 @@ impl PositionedGlyph {
         Self { glyph }
     }
 
+    /// The glyph as cosmic-text laid it out, letter spacing applied.
+    #[inline]
+    pub(crate) const fn layout(&self) -> &LayoutGlyph {
+        &self.glyph
+    }
+
     /// Convert this shaped glyph into a physical glyph for a final run origin.
     #[inline]
     pub(crate) fn physical(&self, offset: (f32, f32)) -> PhysicalPositionedGlyph {
@@ -101,9 +107,23 @@ pub struct PhysicalPositionedGlyph {
 #[derive(Debug, Clone)]
 pub struct GlyphRun {
     /// Positioned glyphs in this run.
-    pub glyphs: Vec<PositionedGlyph>,
+    pub(crate) glyphs: Vec<PositionedGlyph>,
     /// Line Y position (baseline offset from top).
-    pub line_y: f32,
+    pub(crate) line_y: f32,
+}
+
+impl GlyphRun {
+    /// The run's glyphs, in emission order.
+    #[must_use]
+    pub fn glyphs(&self) -> &[PositionedGlyph] {
+        &self.glyphs
+    }
+
+    /// The line's baseline, from the top of the text.
+    #[must_use]
+    pub const fn line_y(&self) -> f32 {
+        self.line_y
+    }
 }
 
 /// Shaped text ready for rendering.
@@ -113,13 +133,13 @@ pub struct GlyphRun {
 #[derive(Debug, Clone)]
 pub struct ShapedText {
     /// Glyph runs (one per line segment).
-    pub glyph_runs: Vec<GlyphRun>,
+    pub(crate) glyph_runs: Vec<GlyphRun>,
     /// Total size of the shaped text.
-    pub size: Size,
+    pub(crate) size: Size,
     /// Y offset of the first baseline from the top; `None` for no line.
-    pub first_baseline: Option<f32>,
+    pub(crate) first_baseline: Option<f32>,
     /// Y offset of the last displayed baseline (capped at `max_lines`).
-    pub last_baseline: Option<f32>,
+    pub(crate) last_baseline: Option<f32>,
     /// What the shaped-text cache needs to share this shape across widths.
     pub(crate) fit: FitInfo,
 }
@@ -292,6 +312,30 @@ impl ShapedText {
             return crate::shaped_text_cache::ellipsis_truncates(style).then_some(laid_out);
         }
         (!self.fit.rtl && self.fit.untracked_width <= laid_out).then_some(laid_out)
+    }
+
+    /// The glyph runs, one per laid-out line.
+    #[must_use]
+    pub fn glyph_runs(&self) -> &[GlyphRun] {
+        &self.glyph_runs
+    }
+
+    /// The laid-out size, letter spacing included.
+    #[must_use]
+    pub const fn size(&self) -> Size {
+        self.size
+    }
+
+    /// The first baseline from the top; `None` for no line.
+    #[must_use]
+    pub const fn first_baseline(&self) -> Option<f32> {
+        self.first_baseline
+    }
+
+    /// The last displayed baseline from the top (capped at `max_lines`).
+    #[must_use]
+    pub const fn last_baseline(&self) -> Option<f32> {
+        self.last_baseline
     }
 
     /// Get the width of the shaped text.

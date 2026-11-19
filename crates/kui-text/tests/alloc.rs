@@ -1,4 +1,5 @@
-//! Copying a text style allocates nothing.
+//! Copying a text style allocates nothing, and neither does a hit in an
+//! owned engine's shape cache.
 //!
 //! This binary installs its own counting allocator: `kui-text` cannot reach
 //! `kui`'s `alloc_counter`, and a test binary may have one global
@@ -9,7 +10,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;
 
-use kui_text::TextStyle;
+use kui_text::{FontLibrary, TextEngine, TextStyle};
 
 struct Counting;
 
@@ -72,5 +73,57 @@ fn a_style_clone_allocates_nothing() {
         allocations() - before,
         0,
         "allocations in 1,000 style clones"
+    );
+}
+
+/// The deterministic face kui-test bundles.
+const TUFFY: &[u8] = include_bytes!("../../kui-test/fonts/Tuffy.ttf");
+
+#[test]
+fn an_engine_hit_allocates_nothing() {
+    let library = FontLibrary::builder()
+        .font_data(TUFFY)
+        .default_family("Tuffy")
+        .build();
+    let mut engine = TextEngine::new(&library);
+    let plain = TextStyle::default();
+    let label = engine.style(&TextStyle::default().single_line());
+    let texts = [
+        "AAPL 187.42",
+        "MSFT 411.20",
+        "a label that wraps at sixty pixels",
+    ];
+    let frame = |engine: &mut TextEngine| {
+        for text in texts {
+            black_box(engine.shape_style(text, &plain, None, 1.0));
+            // A width it fits: served from the unbounded entry.
+            black_box(engine.shape_style(text, &plain, Some(400.0), 1.0));
+            // Wrapped, then at its laid-out width (the alias).
+            let wrapped = engine.shape_style(text, &plain, Some(60.0), 2.0).width() / 2.0;
+            black_box(engine.shape_style(text, &plain, Some(wrapped), 2.0));
+            // Truncated by the ellipsis search.
+            black_box(engine.shape(text, label, Some(40.0), 1.0));
+        }
+    };
+    // Control: the misses allocate, so the counter sees this thread's work.
+    let before = allocations();
+    frame(&mut engine);
+    let misses = engine.counters().shape_invocations;
+    assert!(misses >= 9, "anchor: the first frame shapes ({misses})");
+    assert!(allocations() - before > 0, "a miss allocates");
+
+    let before = allocations();
+    for _ in 0..1_000 {
+        frame(&mut engine);
+    }
+    assert_eq!(
+        engine.counters().shape_invocations,
+        misses,
+        "every later lookup hits"
+    );
+    assert_eq!(
+        allocations() - before,
+        0,
+        "allocations in 1,000 frames of cache hits"
     );
 }

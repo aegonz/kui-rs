@@ -5,9 +5,17 @@
 //! renderer look text up in, text measurement, the CPU glyph raster cache,
 //! and the text style those take.
 //!
-//! The live path is `TextSystem`, `ShapedTextCache` (shaped text that
-//! layout, damage and render look up by `TextKey`), and `GlyphRasterCache`
-//! (per-glyph bitmap cache, queried before swash rasterization).
+//! The old core's path is `TextSystem`, `ShapedTextCache` (shaped text
+//! that layout, damage and render look up by `TextKey`), and
+//! `GlyphRasterCache` (per-glyph bitmap cache, queried before swash
+//! rasterization), shared behind a lock.
+//!
+//! The new core's path is an owned [`TextEngine`] per thread, built from
+//! one [`FontLibrary`], with no lock in its API: it shapes and caches with
+//! the same keys and rules. A raster thread rasterizes from the faces an
+//! engine hands over ([`RasterFonts`]) with a [`GlyphRasterizer`] of its
+//! own. The `engine_api_gate` test fails when a public item outside
+//! `internal` names a lock, apart from the old core's allowlisted ones.
 //!
 //! It must never depend on `kui`, the view tree, the renderer, wgpu, winit
 //! or a window. The GPU glyph atlas, glyph uploads, text vertices and the
@@ -19,12 +27,15 @@
 
 mod buffer_cache;
 mod counters;
+mod engine;
 mod family;
 mod font_match_scans;
+mod library;
 mod match_ledger;
 mod measurer;
 #[cfg(feature = "incremental-oracle")]
 mod oracle;
+mod raster;
 mod raster_cache;
 mod separators;
 mod shaped_text_cache;
@@ -34,9 +45,12 @@ mod system;
 pub use buffer_cache::{GlyphRun, PositionedGlyph, ShapedText};
 pub use counters::TextCounters;
 pub(crate) use counters::note_shape;
+pub use engine::{StyleId, TextEngine};
 pub use family::FontFamily;
 pub use font_match_scans::FontMatchScans;
+pub use library::{FamilyStatus, FontLibrary, FontLibraryBuilder};
 pub use measurer::{TextMeasurer, TextMetrics};
+pub use raster::{FaceKey, GlyphRasterizer, RasterFont, RasterFonts, RasterImage};
 pub use raster_cache::{GlyphRasterCache, RasterCacheStats, RasterizedGlyph};
 pub(crate) use shaped_text_cache::shape_cached;
 pub use shaped_text_cache::{ShapedTextCache, TextKey, WidthKey};

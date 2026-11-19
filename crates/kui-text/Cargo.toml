@@ -27,6 +27,11 @@ incremental-oracle = []
 [dependencies]
 kui-types.workspace = true
 cosmic-text.workspace = true
+# The owned engine's font library (`fontdb::Database`) and its glyph
+# rasterizer (`swash::scale`). Both are the versions cosmic-text already
+# pulls in, with the features it already turns on.
+fontdb = "0.23"
+swash = "0.2.10"
 lru.workspace = true
 parking_lot.workspace = true
 rustc-hash.workspace = true

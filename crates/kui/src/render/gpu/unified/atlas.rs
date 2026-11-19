@@ -207,11 +207,11 @@ impl UnifiedRenderer {
 
         let logical_text_size = if scale_factor > 0.0 {
             Size::new(
-                shaped_text.size.width / scale_factor,
-                shaped_text.size.height / scale_factor,
+                shaped_text.size().width / scale_factor,
+                shaped_text.size().height / scale_factor,
             )
         } else {
-            shaped_text.size
+            shaped_text.size()
         };
         let bounds = text.layout_bounds_for_size(logical_text_size);
         let scaled_bounds = Rect::from_xywh(
@@ -226,9 +226,9 @@ impl UnifiedRenderer {
             TextRasterizationPolicy::for_scale_factor(scale_factor).place_origin(origin);
 
         let mut text_system = crate::text::lock_text_system(&self.text_system);
-        for run in &shaped_text.glyph_runs {
-            for glyph in &run.glyphs {
-                let physical = crate::text::physical(glyph, (base_x, base_y + run.line_y));
+        for run in shaped_text.glyph_runs() {
+            for glyph in run.glyphs() {
+                let physical = crate::text::physical(glyph, (base_x, base_y + run.line_y()));
                 if !seen.insert(physical.cache_key) {
                     continue;
                 }

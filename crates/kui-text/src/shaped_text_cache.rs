@@ -83,7 +83,7 @@ pub enum WidthKey {
 
 impl WidthKey {
     /// The lane of a request at `max_width` (already at the shaping scale).
-    fn for_request(style: &TextStyle, max_width: Option<f32>) -> Self {
+    pub(crate) fn for_request(style: &TextStyle, max_width: Option<f32>) -> Self {
         match max_width {
             Some(width) if width.is_finite() => {
                 if ellipsis_truncates(style) {

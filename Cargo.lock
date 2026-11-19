@@ -2028,10 +2028,12 @@ name = "kui-text"
 version = "0.32.1"
 dependencies = [
  "cosmic-text",
+ "fontdb",
  "kui-types",
  "lru",
  "parking_lot",
  "rustc-hash 2.1.2",
+ "swash",
  "tracing",
  "unicode-segmentation",
 ]
