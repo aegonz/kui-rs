@@ -8,7 +8,9 @@ use std::sync::Mutex;
 
 use kui_render_bench::counters::{Counting, Region, Snapshot};
 use kui_render_bench::gpu::OpenError;
-use kui_render_bench::harness::{self, Mode, OpenCx, RunResult, RunSpec, Scene, TargetSpec};
+use kui_render_bench::harness::{
+    self, Mode, OpenCx, RunResult, RunSpec, Scene, TargetSpec, ThreadClass,
+};
 use kui_render_bench::measure::clock::{ClockLabel, Probe};
 use kui_render_bench::measure::pace::Pace;
 use kui_render_bench::measure::timing::{FrameGpu, PassTimer, Placement, ReadRoute};
@@ -51,6 +53,7 @@ const fn spec(pace: Pace, mode: Mode, frames: usize, placement: Placement) -> Ru
         frames,
         warmup: 12,
         placement,
+        thread: ThreadClass::UserInteractive,
     }
 }
 
@@ -333,11 +336,12 @@ fn mapped_and_map_async_reads_agree() {
 
 #[test]
 fn region_split_counts_wgpu_apart() {
-    // The counters are process-wide: no other test may run meanwhile.
+    // The counters are per thread, so other tests running meanwhile add
+    // nothing; the lock only keeps the GPU tests apart.
     let _gpu = GPU
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let before = Snapshot::take();
+    let before = Snapshot::now();
     {
         let _own = Region::Own.enter();
         black_box(vec![1_u8; 24]);
@@ -348,7 +352,7 @@ fn region_split_counts_wgpu_apart() {
         black_box(vec![3_u8; 8]);
     }
     black_box(vec![4_u8; 8]);
-    let delta = Snapshot::take().since(&before);
+    let delta = Snapshot::now().since(before);
     let own = delta.region(Region::Own);
     let wgpu = delta.region(Region::Wgpu);
     assert_eq!((own.allocs, own.alloc_bytes), (2, 32));

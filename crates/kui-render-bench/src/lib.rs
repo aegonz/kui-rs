@@ -27,9 +27,5 @@ pub mod measure;
 pub mod noadapter;
 pub mod preflight;
 pub mod recorded;
-pub mod region;
-// The counting allocator.
-#[allow(unsafe_code)]
-pub mod regions_alloc;
 pub mod report;
 pub mod scenes;

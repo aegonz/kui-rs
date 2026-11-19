@@ -8,14 +8,20 @@
 //! `ioreg`) with nothing of its own running, and refuses (exit
 //! [`crate::noadapter::EXIT_PREFLIGHT_REFUSED`]) a locked screen or an idle
 //! GPU above [`IDLE_MAX_PCT`]. Every run also records the utilisation
-//! before and after it ([`gpu_util`]); the reading after a run includes
-//! that run's own work.
+//! before and after it ([`gpu_util`]) and during it, every [`DURING_GAP`]
+//! on a thread of its own ([`UtilSampler`]): an idle GPU before a run does
+//! not show a client that wakes during it (F-71: a quiet machine's paced
+//! headless runs carried a constant p99 tail the idle check did not see).
+//! The readings during and after a run include that run's own work.
 //!
 //! `KUI_RENDER_FORCE_PREFLIGHT=locked` or `=busy` fakes a refusal, for the
 //! tests of that path.
 
 use std::process::Command;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -26,6 +32,8 @@ pub const IDLE_SAMPLES: usize = 5;
 pub const SAMPLE_GAP: Duration = Duration::from_secs(1);
 /// Fakes a refusal: `locked` or `busy`.
 pub const FORCE_PREFLIGHT: &str = "KUI_RENDER_FORCE_PREFLIGHT";
+/// The gap between readings during a run.
+pub const DURING_GAP: Duration = Duration::from_secs(1);
 
 /// What the preflight saw.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -57,6 +65,49 @@ pub fn parse_gpu_util(text: &str) -> Option<u32> {
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(rest.len());
     rest[..digits].parse().ok()
+}
+
+/// Reads the GPU's device utilisation every `gap` on a thread of its own
+/// until [`Self::finish`]. Its `ioreg` runs and its allocations stay on
+/// that thread, so the frame thread's counts do not see them.
+pub struct UtilSampler {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<Vec<u32>>>,
+}
+
+impl UtilSampler {
+    /// Start sampling; the first reading is one `gap` from now.
+    pub fn start(gap: Duration) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("kui-render-bench gpu util".to_owned())
+            .spawn(move || {
+                let mut seen = Vec::new();
+                loop {
+                    let next = Instant::now() + gap;
+                    while !stopped.load(Ordering::Acquire) && Instant::now() < next {
+                        std::thread::park_timeout(next.saturating_duration_since(Instant::now()));
+                    }
+                    if stopped.load(Ordering::Acquire) {
+                        return seen;
+                    }
+                    seen.extend(gpu_util());
+                }
+            })
+            .ok();
+        Self { stop, thread }
+    }
+
+    /// Stop, and the readings so far, in percent (none when the thread
+    /// could not start).
+    pub fn finish(self) -> Vec<u32> {
+        self.stop.store(true, Ordering::Release);
+        self.thread.map_or_else(Vec::new, |thread| {
+            thread.thread().unpark();
+            thread.join().unwrap_or_default()
+        })
+    }
 }
 
 /// Whether the login session's screen is locked; `None` when unreadable.
@@ -158,5 +209,20 @@ mod tests {
     fn this_mac_reports_its_gpu_and_its_screen() {
         assert!(gpu_util().is_some_and(|pct| pct <= 100));
         assert!(screen_locked().is_some());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_sampler_reads_during_and_stops_when_told() {
+        let sampler = UtilSampler::start(Duration::from_millis(150));
+        std::thread::sleep(Duration::from_millis(700));
+        let started = Instant::now();
+        let seen = sampler.finish();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "it stops promptly"
+        );
+        assert!(seen.len() >= 2, "{seen:?}");
+        assert!(seen.iter().all(|&pct| pct <= 100), "{seen:?}");
     }
 }

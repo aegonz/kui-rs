@@ -5,7 +5,8 @@
 //! Exit codes: 0 done; 1 bad arguments, a failed scene or a pending row; 2
 //! no GPU adapter (0 with `KUI_RENDER_NO_GPU_OK=1`); 3 a device without
 //! `TIMESTAMP_QUERY` (CPU rows only); 4 the preflight refused a locked
-//! screen or a busy idle GPU.
+//! screen or a busy idle GPU. `acceptance` keeps R1a's codes: 0 done, 2
+//! no adapter.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -13,7 +14,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::gpu::OpenError;
-use crate::harness::{self, Mode, OpenCx, RunSpec, TargetSpec};
+use crate::harness::{self, Mode, OpenCx, RunSpec, TargetSpec, ThreadClass};
 use crate::json::{self, Environment, Report};
 use crate::measure::clock::Probe;
 use crate::measure::pace::Pace;
@@ -41,6 +42,13 @@ enum Command {
     Run(RunArgs),
     /// GPU rows of reports.
     Gpu(GpuArgs),
+    /// The renderer's acceptance run over R1a's quad scenes, one line per
+    /// scene, phase and pacing (its own pacing and timing; `--frames=N`).
+    Acceptance {
+        /// Passed to the acceptance run.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -187,6 +195,10 @@ pub fn main() -> ExitCode {
             }
         },
         Command::Run(args) => ExitCode::from(run(&args)),
+        Command::Acceptance { args } => {
+            let code = crate::acceptance::main(args.into_iter());
+            ExitCode::from(u8::try_from(code).unwrap_or(1))
+        }
     }
 }
 
@@ -242,6 +254,7 @@ fn run_specs(args: &RunArgs) -> Vec<RunSpec> {
                 ResolveArg::AfterCompletion => Placement::AfterCompletion,
                 ResolveArg::SameSubmit => Placement::SameSubmit,
             },
+            thread: ThreadClass::UserInteractive,
         })
         .collect()
 }
@@ -340,6 +353,10 @@ fn run(args: &RunArgs) -> u8 {
                 eprintln!("error: {}: {err}", entry.name);
                 return 1;
             }
+        };
+        let targets = Targets {
+            format: scene.drawn_format().unwrap_or(targets.format),
+            ..targets
         };
         let (device, queue) = (scene.device().clone(), scene.queue().clone());
         if environment.is_none() {

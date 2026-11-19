@@ -196,6 +196,7 @@ fn noop_backend_reports_degraded_route() {
 #[test]
 fn no_adapter_fails_loudly() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_kui-render-bench"))
+        .arg("acceptance")
         .env("KUI_RENDER_FORCE_NO_ADAPTER", "1")
         .output()
         .expect("run the bench binary");

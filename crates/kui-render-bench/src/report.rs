@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 
 use serde::Serialize;
 
-use crate::counters::Totals;
+use crate::counters::{self, Totals};
 use crate::harness::{FrameRec, RunResult};
 use crate::measure::clock::{self, ClockInputs, ClockLabel};
 use crate::measure::stats::Summary;
@@ -80,7 +80,7 @@ pub struct RegionRows {
 
 impl RegionRows {
     fn of(recs: &[FrameRec], get: fn(&FrameRec) -> Totals) -> Self {
-        let total = recs.iter().map(get).fold(Totals::default(), Totals::add);
+        let total = recs.iter().map(get).fold(Totals::default(), counters::sum);
         Self {
             allocs_per_frame_mean: if recs.is_empty() {
                 0.0
@@ -141,6 +141,10 @@ pub struct RunReport {
     /// (the reading after includes the run's own work).
     pub gpu_util_before_pct: Option<u32>,
     pub gpu_util_after_pct: Option<u32>,
+    /// Its readings during the frames (see [`crate::preflight`]).
+    pub gpu_util_during_pct: Vec<u32>,
+    /// The run thread's scheduling class.
+    pub thread_class: &'static str,
     pub locks: Vec<(String, &'static str)>,
 }
 
@@ -192,9 +196,11 @@ pub fn summarize(scene: &str, run: &RunResult, targets: Targets) -> RunReport {
             cpu_us.insert((*name).to_owned(), s);
         }
     }
+    if let Some(s) = Stat::of(rendered.iter().filter_map(|r| r.submit_us).map(f64::from)) {
+        cpu_us.insert("submit".to_owned(), s);
+    }
     for (name, get) in [
         ("frame", (|r: &FrameRec| r.frame_us) as fn(&FrameRec) -> f32),
-        ("submit", |r| r.submit_us),
         ("wait", |r| r.wait_us),
         ("measure", |r| r.measure_us),
         ("start_late", |r| r.late_us),
@@ -248,6 +254,8 @@ pub fn summarize(scene: &str, run: &RunResult, targets: Targets) -> RunReport {
         loaded: run.load_before > LOADED_ABOVE || run.load_after > LOADED_ABOVE,
         gpu_util_before_pct: run.gpu_util_before,
         gpu_util_after_pct: run.gpu_util_after,
+        gpu_util_during_pct: run.gpu_util_during.clone(),
+        thread_class: run.spec.thread.as_str(),
         locks: run
             .locks
             .iter()
@@ -352,7 +360,7 @@ pub fn line(r: &RunReport) -> String {
     };
     let _ = write!(
         out,
-        "| cpu frame p50/p99 {} us | allocs/frame own {:.1} wgpu {:.1} measure {:.1} | clock={} | load {:.2} | gpu util {}/{} % | locks {}",
+        "| cpu frame p50/p99 {} us | allocs/frame own {:.1} wgpu {:.1} measure {:.1} | clock={} | load {:.2} | gpu util before {} during {} after {} % | locks {}",
         cpu("frame"),
         r.own.allocs_per_frame_mean,
         r.wgpu.allocs_per_frame_mean,
@@ -361,6 +369,10 @@ pub fn line(r: &RunReport) -> String {
         r.load_after,
         r.gpu_util_before_pct
             .map_or_else(|| "-".to_owned(), |v| v.to_string()),
+        r.gpu_util_during_pct
+            .iter()
+            .max()
+            .map_or_else(|| "-".to_owned(), |v| format!("max {v}")),
         r.gpu_util_after_pct
             .map_or_else(|| "-".to_owned(), |v| v.to_string()),
         r.locks
