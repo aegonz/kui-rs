@@ -20,7 +20,7 @@
 //! filters it by outcome.
 
 use kui_frame::JOIN_PENDING;
-use kui_frame::timings::{DrawableReading, FrameTimings, GpuFrameTiming, LatchCarry};
+use kui_frame::timings::{DrawableReading, FrameOutcome, FrameTimings, GpuFrameTiming, LatchCarry};
 use parking_lot::Mutex;
 
 /// Default ring capacity: about 8.5 s at 120 Hz.
@@ -42,15 +42,17 @@ pub struct RingRead {
     pub dropped: u64,
 }
 
-/// Latch u values whose frame's record was not committed yet, held for
-/// that commit.
+/// Latch u values that found no record when they were carried, held for
+/// their frame's commit.
 ///
 /// A frame's u travels with the next published frame. When that frame is
 /// displaced while the frame before it is still presenting, its record is
-/// committed first, on the UI thread, and the u it carries finds no record.
-/// The frame still presenting is then the only one the drawing thread has
-/// in flight, so a few entries are enough; the oldest is overwritten when
-/// all are taken.
+/// committed first, on the UI thread, and the u it carries finds no record
+/// yet. A u also finds none when its record is past the amendment search
+/// or never comes. The drawing thread commits in frame order, so a record
+/// it commits (anything but `Overwritten`) drops every u held for an older
+/// frame: no record is left to take it. Entries are reused round-robin,
+/// so when all are taken a new hold overwrites the one in the next slot.
 #[derive(Clone, Copy, Debug, Default)]
 struct PendingUi {
     entries: [Option<(u64, u64)>; JOIN_PENDING],
@@ -69,17 +71,24 @@ impl PendingUi {
         self.next = (self.next + 1) % JOIN_PENDING;
     }
 
-    /// The held u of `frame_id`, removed.
-    fn take(&mut self, frame_id: u64) -> Option<u64> {
+    /// The held u of `frame_id`, removed. A record the drawing thread
+    /// committed (`in_order`) also drops the u held for older frames.
+    fn take(&mut self, frame_id: u64, in_order: bool) -> Option<u64> {
         if self.held == 0 {
             return None;
         }
-        let slot = self
-            .entries
-            .iter_mut()
-            .find(|slot| slot.is_some_and(|(id, _)| id == frame_id))?;
-        self.held -= 1;
-        slot.take().map(|(_, ui_ns)| ui_ns)
+        let mut taken = None;
+        for slot in &mut self.entries {
+            let Some((id, ui_ns)) = *slot else { continue };
+            if id == frame_id {
+                taken = Some(ui_ns);
+            } else if !(in_order && id < frame_id) {
+                continue;
+            }
+            *slot = None;
+            self.held -= 1;
+        }
+        taken
     }
 }
 
@@ -94,7 +103,8 @@ impl RingState {
     fn append(&mut self, capacity: u64, record: &FrameTimings) {
         let index = (self.committed % capacity) as usize;
         self.records[index] = *record;
-        if let Some(ui_ns) = self.pending_ui.take(record.frame_id) {
+        let in_order = record.outcome != FrameOutcome::Overwritten;
+        if let Some(ui_ns) = self.pending_ui.take(record.frame_id, in_order) {
             self.records[index].latch_ui_ns = Some(ui_ns);
         }
         self.committed += 1;
@@ -214,9 +224,10 @@ impl FrameTimingsRing {
     /// `latch_ui_ns`, and each joined frame's GPU term as its
     /// `latch_gpu_ns`. Returns how many GPU costs found no record.
     ///
-    /// A u whose record is not committed yet is held, in a fixed set of
-    /// [`JOIN_PENDING`] entries, and set when that record is: the record of
-    /// a frame still presenting when the next frame was displaced.
+    /// A u that finds no record is held, in a fixed set of
+    /// [`JOIN_PENDING`] entries, and set when its record is committed: the
+    /// record of a frame still presenting when the next frame was
+    /// displaced. While one is held, every commit scans the set.
     ///
     /// The window task measures a frame's latch u once its publish has
     /// returned, and joins a frame's costs one to four frames after its
@@ -341,6 +352,13 @@ mod tests {
 
     fn record(frame_id: u64) -> FrameTimings {
         FrameTimings::new(frame_id)
+    }
+
+    /// The record of a frame a newer publication displaced.
+    fn displaced(frame_id: u64) -> FrameTimings {
+        let mut record = FrameTimings::new(frame_id);
+        record.outcome = FrameOutcome::Overwritten;
+        record
     }
 
     fn ids(records: &[FrameTimings]) -> Vec<u64> {
@@ -730,12 +748,17 @@ mod tests {
         let ring = FrameTimingsRing::new(64);
         // Frame 2 is displaced while frame 1 presents: its record carries
         // frame 1's u before frame 1's record exists.
-        ring.commit_amending(record(2), &[], &carry(Some((1, 700_000)), &[]));
+        ring.commit_amending(displaced(2), &[], &carry(Some((1, 700_000)), &[]));
+        // Frame 1's present is long: later displaced frames commit first.
+        for frame_id in 10..30 {
+            ring.commit(displaced(frame_id));
+        }
         ring.commit(record(1));
         ring.commit_amending(record(3), &[], &carry(Some((2, 800_000)), &[]));
         ring.commit(record(4));
         let mut records = Vec::new();
-        ring.latest(4, &mut records);
+        ring.read_since(0, 0, &mut records);
+        records.retain(|record| record.frame_id < 10);
         let costs: Vec<(u64, Option<u64>)> = records
             .iter()
             .map(|record| (record.frame_id, record.latch_ui_ns))
@@ -746,15 +769,35 @@ mod tests {
         );
     }
 
-    /// The held u values are a fixed set: when all are taken the oldest is
-    /// given up, and the rest still reach their records.
+    /// A record the drawing thread commits drops the u held for older
+    /// frames, whose records will not come, and keeps the newer ones.
+    #[test]
+    fn a_drawing_thread_commit_drops_the_u_held_for_older_frames() {
+        let ring = FrameTimingsRing::new(64);
+        // Frame 5's record is past the search; frame 9 is in the drawing
+        // thread's hand.
+        ring.commit_amending(displaced(20), &[], &carry(Some((5, 1)), &[]));
+        ring.commit_amending(displaced(21), &[], &carry(Some((9, 2)), &[]));
+        assert_eq!(ring.lock().pending_ui.held, 2);
+        // A displaced record keeps both.
+        ring.commit(displaced(22));
+        assert_eq!(ring.lock().pending_ui.held, 2);
+        ring.commit(record(9));
+        assert_eq!(ring.lock().pending_ui.held, 0, "frame 5's u is dropped");
+        let mut records = Vec::new();
+        ring.latest(1, &mut records);
+        assert_eq!(records[0].latch_ui_ns, Some(2));
+    }
+
+    /// The held u values are a fixed set: when all are taken a new hold
+    /// overwrites the oldest, and the rest still reach their records.
     #[test]
     fn held_latch_u_values_keep_the_newest_when_all_are_taken() {
         let ring = FrameTimingsRing::new(64);
         let first = 100;
         let held = JOIN_PENDING as u64 + 1;
         for frame_id in first..first + held {
-            ring.commit_amending(record(999), &[], &carry(Some((frame_id, frame_id)), &[]));
+            ring.commit_amending(displaced(999), &[], &carry(Some((frame_id, frame_id)), &[]));
         }
         for frame_id in first..first + held {
             ring.commit(record(frame_id));
@@ -825,6 +868,9 @@ mod tests {
             &[],
             &carry(Some((10_000, 600_000)), &[(9_999, 700_000)]),
         );
+        // A u ahead of its record is held and later set.
+        let _ = ring.commit_amending(displaced(10_003), &[], &carry(Some((10_002, 1)), &[]));
+        ring.commit(record(10_002));
         let delta = crate::alloc_counter::thread_snapshot().delta_since(before);
         assert!(
             delta.is_zero(),
