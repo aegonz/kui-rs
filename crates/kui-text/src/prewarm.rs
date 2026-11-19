@@ -191,6 +191,12 @@ impl PrewarmReport {
         faces.dedup();
         faces.len() * PLANS_PER_FACE
     }
+
+    /// Whether these styles need more shape plans than cosmic-text keeps:
+    /// the case [`TextEngine::prewarm`] warns about.
+    pub(crate) fn past_plan_cache(&self) -> bool {
+        self.shape_plans() > SHAPE_PLAN_CACHE_LIMIT
+    }
 }
 
 impl TextEngine {
@@ -246,10 +252,9 @@ impl TextEngine {
             });
         }
         self.mark_prewarmed();
-        let plans = report.shape_plans();
-        if plans > SHAPE_PLAN_CACHE_LIMIT {
+        if report.past_plan_cache() {
             tracing::warn!(
-                plans,
+                plans = report.shape_plans(),
                 limit = SHAPE_PLAN_CACHE_LIMIT,
                 "declared styles need more shape plans than cosmic-text keeps; the earliest \
                  are rebuilt on their first frame"
@@ -495,6 +500,7 @@ mod tests {
             "one Tuffy face at seven weights"
         );
         assert_eq!(report.shape_plans(), 2, "letters and figures, every weight");
+        assert!(!report.past_plan_cache());
 
         // Three faces, each with advanced and numeric shaping: 12 plans,
         // past what cosmic-text keeps.
@@ -518,10 +524,21 @@ mod tests {
             ]
         })
         .collect();
+        // Advanced shaping alone: 6 plans, exactly what cosmic-text keeps.
+        let advanced: Vec<_> = three
+            .iter()
+            .filter(|spec| spec.shaping == TextShaping::Advanced)
+            .copied()
+            .collect();
+        let report = engine.prewarm(&advanced);
+        assert_eq!(report.shape_plans(), SHAPE_PLAN_CACHE_LIMIT);
+        assert!(!report.past_plan_cache());
         let report = engine.prewarm(&three);
         assert_eq!(report.shape_plans(), 12);
-        assert!(report.shape_plans() > SHAPE_PLAN_CACHE_LIMIT);
+        // The decision `prewarm` warns on; the warning itself is not
+        // observed (no test subscriber).
+        assert!(report.past_plan_cache());
         let shapes = engine.counters().shape_invocations;
-        assert_eq!(shapes, 13, "one sample shape per declared style");
+        assert_eq!(shapes, 16, "one sample shape per declared style");
     }
 }

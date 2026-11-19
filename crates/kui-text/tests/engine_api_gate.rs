@@ -10,17 +10,19 @@
 //! a type alias of any visibility; a `use` that renames a lock. It reads
 //! `pub` items of private modules too. The scan is textual: it catches the
 //! spellings its own test lists, and a new spelling belongs there. A `//`
-//! or an unbalanced brace inside a string or char literal confuses it.
+//! or an unbalanced brace inside a string or char literal confuses it, and
+//! so does `TextEngine` under another name (`use .. as`) or an `impl`
+//! header wrapped before `TextEngine`.
 //!
-//! The old core's shared-lock items are allowlisted by name. HC-2 deletes
-//! the old core, and with it this allowlist; an entry that no longer
-//! matches fails the gate, so the list only shrinks.
+//! The old core's shared-lock items are allowlisted by name. Deleting the
+//! old core deletes this allowlist; an entry that no longer matches fails
+//! the gate, so the list only shrinks.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The old core's public items that name its lock, as `file: item`. HC-2
-/// deletes them and this list.
+/// The old core's public items that name its lock, as `file: item`.
+/// Deleting the old core deletes them and this list.
 const LEGACY_ALLOWLIST: &[&str] = &[
     "counters.rs: lock_text_system",
     "measurer.rs: from_shared",
@@ -113,7 +115,9 @@ fn the_engine_holds_no_lock_atomic_or_clock() {
 /// The engine's start-up files, each with the words of
 /// [`ENGINE_FORBIDDEN`] it may use outside its tests: they read the clock
 /// to time start-up, and the library build hands its result over through a
-/// once-cell. Neither takes a lock or touches an atomic.
+/// once-cell. Neither takes a lock or touches an atomic. `prewarm.rs`
+/// may read the clock anywhere in the file, so it holds start-up methods
+/// only: a frame-path method belongs in `engine.rs`.
 const START_UP_FILES: &[(&str, &[&str])] = &[
     ("prewarm.rs", &["Instant"]),
     ("builder.rs", &["Instant", "OnceLock"]),
@@ -189,6 +193,12 @@ mod tests {
     assert!(implements_the_engine(source));
     assert!(!implements_the_engine(
         "fn engine(engine: &TextEngine) {}\n"
+    ));
+    assert!(!implements_the_engine(
+        "#[cfg(test)]\nmod tests {\n    impl TextEngine {}\n}\n"
+    ));
+    assert!(implements_the_engine(
+        "unsafe impl Send for TextEngine {}\n"
     ));
 }
 
@@ -463,6 +473,7 @@ fn forbidden_lines_except(source: &str, allowed: &[&str]) -> Vec<String> {
 fn implements_the_engine(source: &str) -> bool {
     public_code(source).lines().any(|line| {
         let line = line.trim_start();
+        let line = line.strip_prefix("unsafe ").unwrap_or(line);
         starts_with_word(line, "impl")
             && line
                 .split(|c: char| !(c.is_alphanumeric() || c == '_'))
