@@ -198,6 +198,48 @@ fn quad_shadow() {
     });
 }
 
+fn shadow(rect: [f32; 4], sigma: f32) -> QuadRec {
+    QuadRec::shadow(rect, Paint::slot(1), sigma, 0.0, RowIndex::ZERO)
+}
+
+#[test]
+fn quad_shadow_wide_radii() {
+    // Radii of 12 and 24 sigma, where a corner's arc changes the box's
+    // reach fastest within a band of the vertical integral.
+    check("quad_shadow_wide_radii", OracleTolerance::SHADOW, |scale| {
+        let mut scene = scene(250, 80, scale, 0.0, 0.0);
+        scene.push(
+            [
+                shadow([10.0, 10.0, 110.0, 70.0], 2.0).with_radii([24.0; 4]),
+                shadow([130.0, 10.0, 230.0, 70.0], 1.0).with_radii([24.0; 4]),
+            ]
+            .map(Item::Quad),
+        );
+        scene
+    });
+}
+
+#[test]
+fn quad_shadow_small_sigma() {
+    // Blurs under a pixel at fractional offsets, where the pixel's own
+    // filter is a large share of the blur.
+    check(
+        "quad_shadow_small_sigma",
+        OracleTolerance::SHADOW,
+        |scale| {
+            let mut scene = scene(250, 60, scale, 0.0, 0.0);
+            let mut items = Vec::new();
+            for (i, sigma) in [0.3, 0.5, 0.8].into_iter().enumerate() {
+                let x = 10.3 + i as f32 * 80.0;
+                items.push(shadow([x, 10.6, x + 30.5, 40.2], sigma));
+                items.push(shadow([x + 38.4, 15.1, x + 70.7, 55.8], sigma).with_radii([6.0; 4]));
+            }
+            scene.push(items.into_iter().map(Item::Quad));
+            scene
+        },
+    );
+}
+
 #[test]
 fn quad_turned_and_stretched() {
     // Rows that turn and stretch: the frame's axes, the arc kernel off the
@@ -231,11 +273,52 @@ fn quad_turned_and_stretched() {
                         .with_border(Paint::slot(1), 2.0)
                         .with_common_flags(flags::PIXEL_FIXED),
                     under([20.2, 75.4, 21.1, 76.2], Paint::slot(2)).with_radii([0.3; 4]),
+                    // Snapped: hard under the unturned row, soft under the
+                    // turned ones.
+                    under([30.3, 78.6, 80.8, 96.2], Paint::slot(3))
+                        .with_border(Paint::slot(1), 1.6)
+                        .with_common_flags(flags::SNAP),
                 ]);
             }
             scene.push(items.into_iter().map(Item::Quad));
             scene
         },
+    );
+}
+
+/// A snapped quad under a row turned by other than whole quarter turns
+/// draws as the same quad unsnapped: its device box is larger than the
+/// quad, and snapping that box would grow it. Renderer against renderer,
+/// so the oracle's own shape rules play no part.
+#[test]
+fn quad_snap_off_axes_draws_unsnapped() {
+    let draw = |row_local, snap: bool| {
+        let mut scene = scene(160, 130, 1.0, 0.0, 0.0);
+        scene.rows.push(row_local);
+        let quad = QuadRec::new([0.0, 0.0, 50.0, 30.0], Paint::slot(1), row(1))
+            .with_border(Paint::slot(2), 2.0);
+        let quad = if snap {
+            quad.with_common_flags(flags::SNAP)
+        } else {
+            quad
+        };
+        scene.push([Item::Quad(quad)]);
+        scene.render()
+    };
+    for degrees in [1.0, 30.0, 45.0] {
+        let turned = turned_row(1.0, 1.0, degrees, 70.3, 20.6);
+        let snapped = draw(turned, true);
+        assert!(snapped.pixels().any(|p| p.0[3] > 0), "{degrees}: draws");
+        assert!(
+            snapped == draw(turned, false),
+            "{degrees} degrees: the snapped quad differs from the unsnapped one"
+        );
+    }
+    // The positive control: under a quarter turn the same offsets snap.
+    let quarter = quarter_turn_row(1, 1.0, 70.3, 20.6);
+    assert!(
+        draw(quarter, true) != draw(quarter, false),
+        "a quarter turn snaps"
     );
 }
 

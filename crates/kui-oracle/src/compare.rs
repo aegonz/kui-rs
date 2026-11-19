@@ -70,7 +70,7 @@ impl OracleTolerance {
     /// `rounded_rect` at 1x and 2x on 2026-10-24: worst edge 62). Here
     /// (2026-11-19, `quad_fill_and_radii`, `quad_border_ring` and
     /// `quad_turned_and_stretched` at 1x and 2x): worst edge 60, on a
-    /// turned row, of 50,804 edge pixels.
+    /// turned row, of 57,967 edge pixels.
     pub const SDF_EDGES: Self = Self {
         interior: 0,
         edge: 63,
@@ -82,12 +82,15 @@ impl OracleTolerance {
         edge: 0,
         edge_outliers: 0,
     };
-    /// Shadows: the renderer's analytic blur (an erf across, four bands of
-    /// exact Gaussian mass down) against the oracle's sampled Gaussian of
-    /// tiny-skia's coverage.
+    /// Shadows: the renderer's analytic blur (an erf across, six bands of
+    /// exact Gaussian mass down, the pixel's filter as a Gaussian of its
+    /// variance) against the oracle's sampled Gaussian of tiny-skia's
+    /// coverage, averaged over each pixel.
     ///
-    /// Calibrated on `quad_shadow` at 1x and 2x (2026-11-19: worst edge 8
-    /// of 174,717 edge pixels, interior exact).
+    /// Calibrated on `quad_shadow`, `quad_shadow_wide_radii` (radii of 12
+    /// and 24 sigma) and `quad_shadow_small_sigma` (0.3 to 0.8 px) at 1x
+    /// and 2x (2026-11-19: worst edge 9, at a radius of 24 sigma, of
+    /// 224,130 edge pixels; interior exact).
     pub const SHADOW: Self = Self {
         interior: 0,
         edge: 10,

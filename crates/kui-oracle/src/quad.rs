@@ -87,7 +87,7 @@ pub(crate) fn shape(quad: &QuadRec, row: &RowResolved) -> Option<QuadShape> {
         radii = radii.map(|r| if r > 0.0 { (r + spread).max(0.0) } else { 0.0 });
         border = 0.0;
         edge = Edge::Shadow(local(sigma.abs()));
-    } else if quad.flags() & flags::SNAP != 0 {
+    } else if quad.flags() & flags::SNAP != 0 && on_axes(axes[0]) {
         // The device box's half extents (a quarter turn swaps the frame's
         // axes), snapped, and turned back into the frame's.
         let [ux, uy] = axes;
@@ -173,14 +173,44 @@ impl QuadShape {
         (outer, inner)
     }
 
-    /// The shadow's coverage: the shape's, blurred by `sigma`.
+    /// The shadow's coverage: the shape blurred by `sigma`, averaged over
+    /// each pixel, as a display pixel shows it.
+    ///
+    /// At 2 px of sigma or more one sample a pixel does that: tiny-skia's
+    /// coverage is the shape's pixel average, and its blur is the blur's.
+    /// Under 2 px, whole-pixel weights cannot sample the Gaussian, so the
+    /// shape is drawn and blurred at `n` samples a pixel across, sigma
+    /// spanning at least two, and each pixel takes the mean of its n × n.
     pub(crate) fn shadow(&self, sigma: f32, frame: PixelRect) -> Coverage {
         let reach = (4.0 * sigma).ceil().max(1.0);
         let area = PixelRect::touched_by(self.bounds(reach)).outset(2);
-        let sharp = rounded_rect(self.half, self.radii).map_or_else(Coverage::empty, |p| {
-            fill(&p, self.transform(), area, area, true)
-        });
-        blur(&sharp, sigma, area).clipped(frame)
+        let n = if (0.25..2.0).contains(&sigma) {
+            (2.0 / sigma).ceil() as i32
+        } else {
+            1
+        };
+        let fine = PixelRect::new(area.left * n, area.top * n, area.right * n, area.bottom * n);
+        let transform = self.transform().post_scale(n as f32, n as f32);
+        let sharp = rounded_rect(self.half, self.radii)
+            .map_or_else(Coverage::empty, |p| fill(&p, transform, fine, fine, true));
+        let blurred = blur(&sharp, sigma * n as f32, fine);
+        if n == 1 {
+            return blurred.clipped(frame);
+        }
+        let mut out = Coverage::zeroed(area.intersect(frame));
+        let samples = (n * n) as f32;
+        for y in out.area().top..out.area().bottom {
+            for x in out.area().left..out.area().right {
+                let mut sum = 0.0;
+                for j in 0..n {
+                    for i in 0..n {
+                        sum += blurred.at(x * n + i, y * n + j);
+                    }
+                }
+                out.set(x, y, sum / samples);
+            }
+        }
+        out
     }
 }
 
@@ -195,6 +225,13 @@ impl Coverage {
         }
         out
     }
+}
+
+/// Whether a frame's x axis lies on a device axis: the row is a whole
+/// number of quarter turns, the only rows a quad snaps under (the
+/// renderer's rule, with its bound).
+fn on_axes(ux: [f32; 2]) -> bool {
+    ux[0].abs().min(ux[1].abs()) <= 1.0e-4
 }
 
 /// tiny-skia's coverage of `path` under `transform`, over `area` cut to

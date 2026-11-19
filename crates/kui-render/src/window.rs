@@ -539,8 +539,8 @@ impl WindowRenderer {
             report.structure_ns = start.elapsed().as_nanos() as u64;
         }
         for (slot, &slab) in KIND_SLABS.iter().enumerate() {
-            // A kind the delta holds no records of takes no batch: a
-            // quad-only frame pays nothing for lines.
+            // A kind with no retained records in the delta takes no write
+            // batch: a quad-only frame pays nothing for lines.
             if placed[slot] > 0 {
                 let mut write = |filter, fresh_route: bool| {
                     let pass = |sink: &mut dyn crate::upload::Sink| {
