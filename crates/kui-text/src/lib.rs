@@ -50,8 +50,8 @@ mod system;
 
 pub use buffer_cache::{GlyphRun, PositionedGlyph, ShapedText};
 pub use builder::{
-    CURATED_FALLBACK_FAMILIES, FONTS_THREAD, FontLibraryBuilder, LibraryBuild, PendingLibrary,
-    SystemFonts,
+    CURATED_FALLBACK_FAMILIES, CURATED_SYMBOL_FAMILIES, FONTS_THREAD, FontLibraryBuilder,
+    LibraryBuild, PendingLibrary, SystemFonts,
 };
 pub use counters::TextCounters;
 pub(crate) use counters::note_shape;

@@ -83,6 +83,21 @@ pub const CURATED_FALLBACK_FAMILIES: &[&str] = &[
 #[cfg(not(target_os = "macos"))]
 pub const CURATED_FALLBACK_FAMILIES: &[&str] = &[];
 
+/// The symbol families [`SystemFonts::Curated`] keeps besides the fallback
+/// list. Apple Symbols is one face.
+///
+/// cosmic-text's list has no symbol face, and every installed face is its
+/// last fallback, so without these a curated library draws arrows and
+/// technical symbols such as `⟳` and `⟶` as missing glyphs where
+/// [`SystemFonts::All`] finds them.
+#[cfg(target_os = "macos")]
+pub const CURATED_SYMBOL_FAMILIES: &[&str] = &["Apple Symbols"];
+
+/// The symbol families [`SystemFonts::Curated`] keeps: none off macOS,
+/// where `Curated` keeps every face.
+#[cfg(not(target_os = "macos"))]
+pub const CURATED_SYMBOL_FAMILIES: &[&str] = &[];
+
 /// Which of the host's installed fonts a [`FontLibrary`] loads.
 ///
 /// The choice is a trade between each window's start-up and in-frame
@@ -99,16 +114,17 @@ pub const CURATED_FALLBACK_FAMILIES: &[&str] = &[];
 /// | `All` | 889 | 12-15 ms (over one 120 Hz refresh) | 5.1-5.6 ms |
 ///
 /// `Curated` is the default. Its cost: text needing a glyph that neither
-/// the app's faces nor a family on the macOS fallback list has draws as a
-/// missing glyph, where `All` would find it in another installed family.
+/// the app's faces, a family on the macOS fallback list nor Apple Symbols
+/// has draws as a missing glyph, where `All` would find it in another
+/// installed family.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SystemFonts {
     /// The faces of the families the app names
     /// ([`FontLibraryBuilder::app_family`],
     /// [`FontLibraryBuilder::default_family`]), of the sans-serif and
-    /// monospace generic families, and of the families on cosmic-text's
-    /// macOS fallback list ([`CURATED_FALLBACK_FAMILIES`]): faster window
-    /// start-up (each
+    /// monospace generic families, of the families on cosmic-text's macOS
+    /// fallback list ([`CURATED_FALLBACK_FAMILIES`]) and of Apple Symbols
+    /// ([`CURATED_SYMBOL_FAMILIES`]): faster window start-up (each
     /// window's prewarm) and a smaller in-frame stall for undeclared
     /// styles, and no glyphs from any other installed family. Off macOS,
     /// where no fallback list is known, it keeps every face. The default.
@@ -345,7 +361,8 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> Box<str> {
 }
 
 /// Drop every host face whose families are not kept: the fallback list,
-/// the app's families, the default family, and the families the
+/// the symbol families, the app's families, the default family, and the
+/// families the
 /// sans-serif and monospace generics name. Those two are the only generics
 /// a shape asks for: KUI's styles name a family or sans-serif, and
 /// cosmic-text's basic-shaping fallback asks for sans-serif or monospace
@@ -354,12 +371,29 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> Box<str> {
 /// every other face's id. Off macOS, with no fallback list, nothing is
 /// dropped.
 fn curate(db: &mut fontdb::Database, app_families: &[String], default_family: Option<&str>) {
+    curate_keeping(
+        db,
+        &[CURATED_FALLBACK_FAMILIES, CURATED_SYMBOL_FAMILIES],
+        app_families,
+        default_family,
+    );
+}
+
+/// [`curate`], keeping the families of `lists` in place of the fallback
+/// list and the symbol families.
+fn curate_keeping(
+    db: &mut fontdb::Database,
+    lists: &[&[&str]],
+    app_families: &[String],
+    default_family: Option<&str>,
+) {
     if !cfg!(target_os = "macos") {
         return;
     }
     let generic = [fontdb::Family::SansSerif, fontdb::Family::Monospace];
-    let mut kept: Vec<String> = CURATED_FALLBACK_FAMILIES
+    let mut kept: Vec<String> = lists
         .iter()
+        .flat_map(|list| list.iter())
         .map(|family| (*family).to_owned())
         .chain(app_families.iter().cloned())
         .chain(default_family.map(str::to_owned))
@@ -550,6 +584,57 @@ mod tests {
             .build();
         assert!(installed(&named, &other), "{other}");
         assert!(named.face_count() > curated.face_count());
+    }
+
+    /// Symbols the curated set drew as missing glyphs before it kept
+    /// Apple Symbols: cosmic-text's fallback list has no face for them.
+    #[cfg(target_os = "macos")]
+    const LOST_SYMBOLS: &str = "\u{27F3}\u{27F6}";
+
+    /// The family of the face each glyph of `text` shaped to in `library`'s
+    /// default style, or `None` for a missing glyph.
+    #[cfg(target_os = "macos")]
+    fn symbol_faces(library: &FontLibrary, text: &str) -> Vec<Option<String>> {
+        let mut engine = crate::TextEngine::new(library);
+        let shaped = Arc::clone(engine.shape_style(text, &crate::TextStyle::default(), None, 1.0));
+        shaped
+            .glyph_runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter())
+            .map(|glyph| {
+                let key = glyph.physical((0.0, 0.0)).cache_key;
+                (key.glyph_id != 0).then(|| {
+                    library
+                        .db
+                        .face(key.font_id)
+                        .and_then(|face| face.families.first())
+                        .map(|(name, _)| name.clone())
+                        .unwrap_or_default()
+                })
+            })
+            .collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn curated_library_draws_the_symbols_the_fallback_list_lacks() {
+        let curated = FontLibrary::builder().build();
+        let symbols = symbol_faces(&curated, LOST_SYMBOLS);
+        assert_eq!(
+            symbols,
+            vec![Some("Apple Symbols".to_owned()); 2],
+            "each symbol draws from Apple Symbols"
+        );
+        // Control: curated to the fallback list alone, both are missing.
+        let all = FontLibrary::builder()
+            .system_fonts(SystemFonts::All)
+            .build();
+        let mut db = all.db.clone();
+        curate_keeping(&mut db, &[CURATED_FALLBACK_FAMILIES], &[], None);
+        let fallback_only =
+            FontLibrary::from_parts(db, "en-US".to_owned(), all.build_info().clone());
+        assert!(fallback_only.face_count() < curated.face_count());
+        assert_eq!(symbol_faces(&fallback_only, LOST_SYMBOLS), vec![None, None]);
     }
 
     /// `CURATED_FALLBACK_FAMILIES` is cosmic-text's macOS fallback list:
