@@ -39,7 +39,12 @@ fn steady_frames_allocate_nothing() {
         assert_eq!(report.route, "mapped");
         if phase == Phase::Static {
             // Nothing to write: no region of the staging ring, no wait.
-            assert_eq!(report.upload_waits, 0, "{}", report.line());
+            assert_eq!(
+                (report.ring_waits, report.upload_waits),
+                (0, 0),
+                "{}",
+                report.line()
+            );
         }
         assert_eq!(report.moves > 0, phase == Phase::Churn, "{}", report.line());
     }
@@ -87,7 +92,7 @@ fn note_cover(delta: &FrameDelta, covered: &mut [f64], records: &mut [usize]) {
 /// a full redraw draws covers the target about once, at the FULL frame and
 /// after every churn frame, while each segment keeps its 1 to 130 records
 /// (the store's work). Drawn whole, the copies covered it about 62 times,
-/// more than the GPU fills in a 120 Hz slot (F-97).
+/// more than the GPU fills in a 120 Hz slot.
 #[test]
 fn mixed_scene_covers_the_target_about_once() {
     let mut grid = QuadGrid::mixed(GridSize::K1);
@@ -112,6 +117,34 @@ fn mixed_scene_covers_the_target_about_once() {
             "frame {frame}: {total} records; the store's work changed"
         );
     }
+}
+
+/// The mixed grid draws the flat grid's picture: every copy sits inside
+/// its snapped, opaque quad. The comparison sees a change: the flat grid
+/// after one tick of recoloured quads differs.
+#[test]
+fn mixed_grid_draws_the_flat_picture() {
+    let shared = shared();
+    let picture = |grid: &QuadGrid| {
+        let mut window = WindowRenderer::new(&shared, grid.config());
+        let target = RetainedTarget::new(&shared, TARGET.0, TARGET.1);
+        window.apply(&grid.full());
+        window.render_full(&target);
+        target.read_pixels(&shared)
+    };
+    let differing = |a: &[u8], b: &[u8]| {
+        assert_eq!(a.len(), b.len());
+        a.chunks(4).zip(b.chunks(4)).filter(|(p, q)| p != q).count()
+    };
+    let flat = QuadGrid::new(GridSize::K1);
+    let base = picture(&flat);
+    assert_eq!(
+        differing(&base, &picture(&QuadGrid::mixed(GridSize::K1))),
+        0
+    );
+    let mut ticked = flat.clone();
+    ticked.next(Phase::Tick, &mut FrameDelta::new());
+    assert!(differing(&base, &picture(&ticked)) > 0, "a tick recolours");
 }
 
 #[test]

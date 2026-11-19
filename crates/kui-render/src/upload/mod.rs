@@ -247,7 +247,8 @@ impl Sink for Staging<'_, '_> {
             return;
         }
         let Some(source) = StagingRing::push(self.window, self.cursor, self.end, bytes) else {
-            // `reserve` sized the region for the frame; this is a bug guard.
+            // The room `reserve` noted was taken before the batch; this is
+            // a bug guard.
             self.tally.refused += 1;
             return;
         };
@@ -670,7 +671,7 @@ impl Uploader {
     /// Stage a texture write: its rows go into the staging ring, whatever
     /// the frame's mode, and one `copy_buffer_to_texture` is encoded ahead
     /// of the frame's draws (a full copy list or region is submitted first,
-    /// on its own, which waits as [`Self::reserve`]'s flush does). On the
+    /// on its own, which waits as [`Self::take_reserved`]'s flush does). On the
     /// degraded route it is a `queue.write_texture`.
     /// Whether it was taken: a write refused (too large for a region, a
     /// lost device, a malformed write) is counted in `writes_refused`.
