@@ -207,7 +207,13 @@ fn quad_scenes_are_timed_by_the_harness() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("sRGB retained target"));
     // Nor can the harness add a resolve to the renderer's own submit.
     let out = bench(
-        &["run", "--scene", "quads/1k/static", "--resolve", "same-submit"],
+        &[
+            "run",
+            "--scene",
+            "quads/1k/static",
+            "--resolve",
+            "same-submit",
+        ],
         &[],
     );
     assert_eq!(out.status.code(), Some(1));
