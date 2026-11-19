@@ -97,11 +97,11 @@ pub use presented_join::{
     PendingPresent, PresentedJoin, refreshes_after_target,
 };
 pub use reserve::{
-    CLEAN_FRAMES_PER_STEP_DOWN, FAST_CLEAN_FRAMES_PER_STEP_DOWN, Landing, MIN_FLOOR_SAMPLES,
-    MISS_MEMORY, OSCILLATION_STEPS_UP, PresentedOutcome, RESERVE_CEILING_CAP, RESERVE_FLOOR_GUARD,
-    RESERVE_KEYS, RESERVE_START, RESERVE_STEP_DOWN, RESERVE_STEP_UP, ReserveController,
-    ReserveCounts, ReserveEntry, ReserveKey, ReserveReport, STRETCH_RUN, UNMEASURED_RESERVE_FLOOR,
-    reserve_floor,
+    CLEAN_FRAMES_PER_STEP_DOWN, FAST_CLEAN_FRAMES_PER_STEP_DOWN, LEAD_WINDOW_FRAMES, Landing,
+    MIN_FLOOR_SAMPLES, MISS_MEMORY, OSCILLATION_STEPS_UP, PresentedOutcome, RESERVE_CEILING_CAP,
+    RESERVE_FLOOR_GUARD, RESERVE_KEYS, RESERVE_START, RESERVE_STEP_DOWN, RESERVE_STEP_UP,
+    ReserveController, ReserveCounts, ReserveEntry, ReserveKey, ReserveReport,
+    UNMEASURED_RESERVE_FLOOR, reserve_floor,
 };
 pub use scheduler::{
     Decision, FrameScheduler, InputRule, LatchPoint, Presented, Produce, SchedulerConfig,
