@@ -36,8 +36,9 @@ use kui_render_bench::scenes::lines::LineGrid;
 use kui_render_bench::scenes::quads::{GridSize, Phase, QuadGrid, QuadStyle};
 use kui_test::Harness;
 
+use kui_counters::cpu::CpuReading;
+
 use crate::compare::WorkloadRun;
-use crate::counters::CpuReading;
 
 /// The grid workloads' tree: `ROWS` rows of `COLS` text buttons.
 const ROWS: usize = 24;

@@ -13,7 +13,7 @@ use kui_records::FrameDelta;
 use kui_render::regions::AllocRegion;
 use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, WindowConfig, WindowRenderer};
 
-use crate::alloc::AllocSnapshot;
+use crate::counters::Snapshot as AllocSnapshot;
 use crate::scenes::lines::LineGrid;
 use crate::scenes::quads::{self, GridSize, Phase, QuadGrid, QuadStyle};
 use crate::scenes::{MakeGrid, SceneGrid};

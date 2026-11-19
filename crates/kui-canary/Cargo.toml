@@ -21,6 +21,8 @@ gpu-timing = ["kui/gpu-timing"]
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+# kui-ab's counters (renderer ruling 15).
+kui-counters.workspace = true
 kui = { workspace = true, features = ["metrics", "testing"] }
 kui-frame.workspace = true
 kui-perf-harness = { path = "../kui-perf-harness" }

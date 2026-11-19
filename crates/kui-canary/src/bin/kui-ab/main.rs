@@ -20,7 +20,6 @@
 //! counts, the workload set), so a person decides.
 
 mod compare;
-mod counters;
 mod workloads;
 
 use std::fmt::Write as _;

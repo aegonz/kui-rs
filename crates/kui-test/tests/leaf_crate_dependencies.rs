@@ -17,6 +17,9 @@
 //! `kui-oracle`, the pixel oracle the renderer is judged against, may reach
 //! no KUI crate but `kui-records` and `kui-types`, and no GPU or window
 //! crate: it shares nothing with what it judges.
+//! `kui-counters`, the counters the timing check and the allocation rows
+//! read, has no normal dependency at all (renderer ruling 15: it outlives
+//! the old core, and whatever measures may depend on it).
 //! Dev- and build-dependencies are not followed: they never reach a
 //! consumer's binary.
 
@@ -86,7 +89,13 @@ const RENDERERS: &[(&str, &[&str])] = &[
     ("kui-render", &["kui-records", "kui-types"]),
     (
         "kui-render-bench",
-        &["kui-perf-schema", "kui-records", "kui-render", "kui-types"],
+        &[
+            "kui-counters",
+            "kui-perf-schema",
+            "kui-records",
+            "kui-render",
+            "kui-types",
+        ],
     ),
 ];
 
@@ -150,6 +159,25 @@ fn kui_oracle_reaches_only_records_types_and_no_gpu() {
         "kui-oracle reaches crates it must never depend on (normal dependencies, \
          transitively): {offenders:?}"
     );
+}
+
+#[test]
+fn kui_counters_has_no_dependencies() {
+    let metadata = cargo_metadata();
+    let names = package_names(&metadata);
+    let graph = normal_edges(&metadata);
+    let direct: Vec<&str> = graph[package_id(&names, "kui-counters")]
+        .iter()
+        .map(|dependency| names[dependency].as_str())
+        .collect();
+    assert!(
+        direct.is_empty(),
+        "kui-counters gained normal dependencies {direct:?}; it must reach nothing, so \
+         the counters outlive whatever they measure"
+    );
+    // The renderer bench reaches it, so the graph above is the real one.
+    let bench = closure(&graph, package_id(&names, "kui-render-bench"));
+    assert!(bench.iter().any(|id| names[*id] == "kui-counters"));
 }
 
 /// The id of the package named `name`.
