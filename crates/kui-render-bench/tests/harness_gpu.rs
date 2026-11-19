@@ -17,6 +17,7 @@ use kui_render_bench::measure::timing::{FrameGpu, PassTimer, Placement, ReadRout
 use kui_render_bench::noadapter::{NO_GPU_OK, env_flag};
 use kui_render_bench::report::{self, Targets};
 use kui_render_bench::scenes;
+use kui_render_bench::wake::WakeSpec;
 
 #[global_allocator]
 static ALLOCATOR: Counting = counters::counting();
@@ -50,7 +51,7 @@ fn open_in(name: &str, format: wgpu::TextureFormat) -> Option<Box<dyn Scene>> {
     }
 }
 
-const fn spec(pace: Pace, mode: Mode, frames: usize, placement: Placement) -> RunSpec {
+fn spec(pace: Pace, mode: Mode, frames: usize, placement: Placement) -> RunSpec {
     RunSpec {
         pace,
         mode,
@@ -59,6 +60,7 @@ const fn spec(pace: Pace, mode: Mode, frames: usize, placement: Placement) -> Ru
         placement,
         thread: ThreadClass::UserInteractive,
         gpu_util_during: false,
+        wake: WakeSpec::default(),
     }
 }
 

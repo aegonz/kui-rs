@@ -13,6 +13,7 @@
 //! - [`first_light`]: the demo window's flags, scene and frame records.
 //! - [`harness`], [`measure`], [`report`], [`cli`]: the timing harness, its
 //!   pacing, GPU timing and clock labels, its reports and its command line.
+//! - [`wake`]: the wake-cost study's arms on the harness's paced run.
 #![deny(unsafe_code)]
 
 pub mod ab;
@@ -35,3 +36,6 @@ pub mod preflight;
 pub mod recorded;
 pub mod report;
 pub mod scenes;
+// Its submodules relax `unsafe_code` one by one, each block with its
+// safety argument.
+pub mod wake;

@@ -34,6 +34,8 @@ pub const SCALE: f32 = 2.0;
 pub const TICK_REWRITES: usize = 100;
 /// The most copies of its quad a segment of a mixed grid draws.
 pub const MIXED_MAX: usize = 130;
+/// The rounded style's corner radius, in points (the recorded row's).
+pub const ROUNDED_RADIUS_PT: f32 = 1.0;
 const PALETTE: usize = 8;
 
 /// How many quads a scene draws.
@@ -149,7 +151,7 @@ impl QuadGrid {
                 let quad = QuadRec::new(rect, fill, RowIndex::ZERO);
                 match style {
                     QuadStyle::Flat => quad.with_common_flags(flags::SNAP),
-                    QuadStyle::Rounded => quad.with_radii([1.0; 4]),
+                    QuadStyle::Rounded => quad.with_radii([ROUNDED_RADIUS_PT; 4]),
                 }
             })
             .collect();

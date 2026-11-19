@@ -12,14 +12,19 @@
 //! - **The run ratio:** a paced run's p50 against the same scene's
 //!   back-to-back p50. Above [`LOW_RATIO`], the paced run was slow.
 //!
-//! A back-to-back run is labelled by its probe alone (a light scene back to
-//! back may not clock the GPU up). A paced run is `low` or `high`
-//! when both ratios agree and `mixed` when they disagree or its probes before
-//! and after differ by more than [`LOW_RATIO`] (the state changed during the
-//! run). When the back-to-back run itself was slow, the run ratio cannot tell,
-//! and the probe decides. A session whose probes never differ by more than
-//! [`LOW_RATIO`] saw only one clock state, and cannot say which: all its
-//! runs are `inconclusive` ([`session_reference`]).
+//! A label holds only if the run's probe before and its probe after agree:
+//! both read, on the same side of [`LOW_RATIO`] against the session's
+//! fastest probe, and within [`LOW_RATIO`] of each other. Otherwise the
+//! state changed during the run, or one reading is unusual, and the run is
+//! `unknown`; every bar check refuses an `unknown` run (F-73: one odd probe
+//! reading used to be enough to label a run). With agreeing probes, a
+//! back-to-back run is labelled by its probe (a light scene back to back
+//! may not clock the GPU up), and a paced run is `low` or `high` when both
+//! ratios agree and `mixed` when they disagree. When the back-to-back run
+//! itself was slow, the run ratio cannot tell, and the probe decides. A
+//! session whose probes never differ by more than [`LOW_RATIO`] saw only
+//! one clock state, and cannot say which: all its runs with agreeing probes
+//! are `inconclusive` ([`session_reference`]).
 
 use super::stats::median;
 use super::timing::{PassTimer, Placement, TimerError};
@@ -50,11 +55,14 @@ pub enum ClockLabel {
     High,
     /// The slow clock.
     Low,
-    /// The readings disagree, or the state changed during the run.
+    /// The probe and the run ratio disagree.
     Mixed,
-    /// A reading is missing (no probe, or no back-to-back run for a paced
-    /// one).
+    /// No back-to-back run for a paced one, or a session that saw one
+    /// clock state.
     Inconclusive,
+    /// The probes before and after the run disagree, or one is missing:
+    /// the label cannot hold, and the bar checks refuse the run.
+    Unknown,
 }
 
 impl ClockLabel {
@@ -64,6 +72,7 @@ impl ClockLabel {
             Self::Low => "low",
             Self::Mixed => "mixed",
             Self::Inconclusive => "inconclusive",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -103,11 +112,17 @@ pub fn session_reference(probes: impl IntoIterator<Item = f64>) -> (Option<f64>,
 /// Label a run (see the module docs).
 pub fn label(i: ClockInputs) -> ClockLabel {
     let positive = |v: Option<f64>| v.filter(|v| *v > 0.0);
-    let (Some(after), Some(reference)) = (positive(i.probe_after_us), positive(i.probe_ref_us))
+    let (Some(before), Some(after)) = (positive(i.probe_before_us), positive(i.probe_after_us))
     else {
+        return ClockLabel::Unknown;
+    };
+    let Some(reference) = positive(i.probe_ref_us) else {
         return ClockLabel::Inconclusive;
     };
     let slow = |probe: f64| probe / reference > LOW_RATIO;
+    if slow(before) != slow(after) || before.max(after) / before.min(after) > LOW_RATIO {
+        return ClockLabel::Unknown;
+    }
     let probe_label = if slow(after) {
         ClockLabel::Low
     } else {
@@ -115,11 +130,6 @@ pub fn label(i: ClockInputs) -> ClockLabel {
     };
     if i.back_to_back {
         return probe_label;
-    }
-    if let Some(before) = positive(i.probe_before_us)
-        && before.max(after) / before.min(after) > LOW_RATIO
-    {
-        return ClockLabel::Mixed;
     }
     if positive(i.back_to_back_probe_us).is_some_and(slow) {
         return probe_label;
@@ -305,13 +315,13 @@ mod tests {
             }),
             ClockLabel::Mixed
         );
-        // The state changed during the run.
+        // The state changed during the run: the probes disagree.
         assert_eq!(
             label(ClockInputs {
                 probe_before_us: Some(8.0),
                 ..paced
             }),
-            ClockLabel::Mixed
+            ClockLabel::Unknown
         );
         // A slow back-to-back run cannot calibrate: the probe decides.
         assert_eq!(
@@ -322,10 +332,10 @@ mod tests {
             }),
             ClockLabel::Low
         );
-        // Back to back: the probe alone.
+        // Back to back: the probe, once before and after agree.
         let b2b = ClockInputs {
             back_to_back: true,
-            probe_before_us: Some(30.0),
+            probe_before_us: Some(8.4),
             probe_after_us: Some(8.2),
             ..paced
         };
@@ -345,5 +355,49 @@ mod tests {
             }),
             ClockLabel::Inconclusive
         );
+    }
+
+    /// F-73: one planted reading that disagrees with the other probe of its
+    /// run makes the run `unknown`, back to back and paced, slow or fast;
+    /// so does a missing one. Without the rule the back-to-back run read
+    /// its one probe after and was labelled by it.
+    #[test]
+    fn a_disagreeing_or_missing_probe_makes_the_run_unknown() {
+        let b2b = ClockInputs {
+            back_to_back: true,
+            p50: Some(0.45),
+            back_to_back_p50: Some(0.45),
+            back_to_back_probe_us: Some(8.1),
+            probe_before_us: Some(8.0),
+            probe_after_us: Some(8.1),
+            probe_ref_us: Some(8.0),
+        };
+        assert_eq!(label(b2b), ClockLabel::High);
+        for (before, after) in [(30.0, 8.1), (8.0, 30.0), (8.0, 12.5), (13.0, 30.0)] {
+            for back_to_back in [true, false] {
+                let planted = ClockInputs {
+                    back_to_back,
+                    probe_before_us: Some(before),
+                    probe_after_us: Some(after),
+                    ..b2b
+                };
+                assert_eq!(label(planted), ClockLabel::Unknown, "{planted:?}");
+            }
+        }
+        for (before, after) in [(None, Some(8.1)), (Some(8.0), None), (Some(0.0), Some(8.1))] {
+            let missing = ClockInputs {
+                probe_before_us: before,
+                probe_after_us: after,
+                ..b2b
+            };
+            assert_eq!(label(missing), ClockLabel::Unknown, "{missing:?}");
+        }
+        // Agreeing slow probes hold: `low`.
+        let slow = ClockInputs {
+            probe_before_us: Some(24.0),
+            probe_after_us: Some(25.0),
+            ..b2b
+        };
+        assert_eq!(label(slow), ClockLabel::Low);
     }
 }

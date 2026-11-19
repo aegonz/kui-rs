@@ -20,6 +20,8 @@ use crate::measure::clock::Probe;
 use crate::measure::pace::{Effective, Pace, Pacer, Start};
 use crate::measure::timing::{FrameGpu, PassTimer, Placement, ReadRoute};
 use crate::preflight::{UtilSample, UtilSampler};
+use crate::wake::cpu::{self, CoreLayout, ThreadCounts};
+use crate::wake::{Arm, WakeResult, WakeSpec};
 
 /// CPU phases a frame may mark.
 pub const MAX_PHASES: usize = 8;
@@ -194,22 +196,23 @@ impl<'a> FrameCx<'a> {
     }
 }
 
-/// The scheduling class the run thread asks for before its frames.
-///
-/// The wake-cost study's thread-class arms (R1w) add their classes here.
-/// Its per-frame readings (the core a frame starts on) belong at the
-/// frame's start in [`run`], beside [`FrameRec::late_us`].
+/// The scheduling class the run thread asks for before its frames (the
+/// wake-cost study's E1 compares the two; [`crate::wake`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThreadClass {
     /// `QOS_CLASS_USER_INTERACTIVE`, as the product's frame-path threads
     /// and the prototype's headless run ask.
     UserInteractive,
+    /// No call: the class the process gave the thread, as the acceptance
+    /// run has.
+    Inherit,
 }
 
 impl ThreadClass {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::UserInteractive => "user-interactive",
+            Self::Inherit => "inherit",
         }
     }
 }
@@ -227,6 +230,8 @@ pub struct RunSpec {
     /// ([`crate::preflight::UtilSampler`]); frames that overlap a reading
     /// are flagged ([`FrameRec::util_overlap`]).
     pub gpu_util_during: bool,
+    /// The wake-cost study's arms (none by default).
+    pub wake: WakeSpec,
 }
 
 /// One measured frame.
@@ -255,6 +260,14 @@ pub struct FrameRec {
     /// its slot) overlapped a utilisation reading; the report leaves it out
     /// of the timing rows.
     pub util_overlap: bool,
+    /// With [`WakeSpec::counters`]: the core the frame started on, and the
+    /// thread's instructions and cycles over the frame call (the bench's
+    /// own work inside it included).
+    pub core: Option<u32>,
+    pub counts: Option<ThreadCounts>,
+    /// From the frame's start to the end of its settle: with
+    /// [`Self::late_us`], whether it ended past the next slot.
+    pub busy_us: f32,
 }
 
 /// A quiet-time lock's state when a run started.
@@ -293,6 +306,15 @@ pub struct RunResult {
     /// included (unreadable ones left out).
     pub gpu_util_during: Option<Vec<u32>>,
     pub locks: Vec<LockState>,
+    /// The kernel's class for the run thread after [`RunSpec::thread`]'s
+    /// call, before any arm.
+    pub class_seen: &'static str,
+    /// What the arms set, saw and put back.
+    pub wake: WakeResult,
+    /// The core layout, read when frames recorded their cores.
+    pub layout: Option<CoreLayout>,
+    /// Paced waits that ended by spinning ([`WakeSpec::spin_before`]).
+    pub spun: u64,
 }
 
 impl RunResult {
@@ -427,6 +449,73 @@ impl Loop {
         }
     }
 
+    /// Frame `f` at scene time `time`, started at `next`, then its record.
+    /// The arm's frame starts as the wait returns (E6's interval opens at
+    /// the slot) and ends after the scene's frame call. Returns when the
+    /// call started.
+    fn frame(
+        &mut self,
+        scene: &mut dyn Scene,
+        f: usize,
+        time: f64,
+        next: Start,
+        arm: &mut Arm,
+        counters: bool,
+    ) -> Instant {
+        let Start { at, late } = next;
+        let core = if counters { cpu::core() } else { None };
+        arm.frame_start();
+        let before = Snapshot::now();
+        self.claim_slot(f);
+        let counts_before = if counters { ThreadCounts::now() } else { None };
+        let start = Instant::now();
+        let mut cx = FrameCx {
+            frame: f as u64,
+            time,
+            device: &self.device,
+            queue: &self.queue,
+            timer: self.timer.as_ref(),
+            bracket: &mut self.bracket,
+            slot: f % self.slots,
+            phases: [("", 0.0); MAX_PHASES],
+            n_phases: 0,
+            last: start,
+            submit_us: None,
+            measure: Duration::ZERO,
+            measure_at_mark: Duration::ZERO,
+            index: None,
+        };
+        {
+            let _own = Region::Own.enter();
+            scene.frame(&mut cx);
+        }
+        let elapsed = start.elapsed();
+        let counts = counts_before
+            .zip(if counters { ThreadCounts::now() } else { None })
+            .map(|(a, b)| b.since(a));
+        arm.frame_end();
+        let (marks, n_marks, submit_us, measure, index) =
+            (cx.phases, cx.n_phases, cx.submit_us, cx.measure, cx.index);
+        let rec = &mut self.recs[f];
+        rec.rendered = index.is_some();
+        rec.frame_us = us(elapsed.saturating_sub(measure));
+        rec.measure_us = us(measure);
+        rec.late_us = us(late);
+        rec.submit_us = submit_us;
+        rec.core = core;
+        rec.counts = counts;
+        self.record_marks(f, &marks[..n_marks]);
+        self.settle(f, index);
+        let busy = at.elapsed();
+        let delta = Snapshot::now().since(before);
+        let rec = &mut self.recs[f];
+        rec.busy_us = us(busy);
+        rec.own = delta.region(Region::Own);
+        rec.wgpu = delta.region(Region::Wgpu);
+        rec.measure = delta.region(Region::Measure);
+        start
+    }
+
     /// Read every frame still in flight.
     fn drain(&mut self) {
         let Self {
@@ -452,11 +541,13 @@ impl Loop {
 
 /// Run `spec` on `scene`, with the clock probe before and after when given.
 ///
-/// The calling thread asks for `spec.thread`'s class and stays in it.
+/// The calling thread asks for `spec.thread`'s class (none for
+/// [`ThreadClass::Inherit`]) and stays in it. The wake arms
+/// ([`RunSpec::wake`]) are set up before the warm-up and taken down after
+/// the last frame, on this thread.
 pub fn run(scene: &mut dyn Scene, spec: &RunSpec, mut probe: Option<&mut Probe>) -> RunResult {
-    match spec.thread {
-        ThreadClass::UserInteractive => user_interactive(),
-    }
+    let (class_seen, layout) = set_up_thread(spec);
+    let counters = spec.wake.counters;
     let (device, queue) = (scene.device().clone(), scene.queue().clone());
     let passes = scene.passes();
     let slots = match spec.mode {
@@ -484,12 +575,14 @@ pub fn run(scene: &mut dyn Scene, spec: &RunSpec, mut probe: Option<&mut Probe>)
         phases: Vec::with_capacity(MAX_PHASES),
         slot_waits: 0,
     };
-    let mut pacer = Pacer::new(spec.pace);
+    let mut pacer = Pacer::new(spec.pace).spin_before(spec.wake.spin_before);
     let nominal_hz = spec.pace.target_hz().unwrap_or(NOMINAL_HZ);
     let sampler = spec
         .gpu_util_during
         .then(|| UtilSampler::start(crate::preflight::DURING_GAP));
     let mut starts = Vec::with_capacity(total);
+    let cores = layout.as_ref().map_or(64, |l| l.cores() as usize);
+    let mut arm = Arm::start(&spec.wake, spec.pace.period(), cores);
 
     for f in 0..total {
         if f == spec.warmup {
@@ -502,49 +595,12 @@ pub fn run(scene: &mut dyn Scene, spec: &RunSpec, mut probe: Option<&mut Probe>)
             pacer.resume();
             pacer.start_measuring();
         }
-        let Start { late, .. } = pacer.wait_next();
-        let before = Snapshot::now();
-        state.claim_slot(f);
-        let start = Instant::now();
-        starts.push(start);
-        let mut cx = FrameCx {
-            frame: f as u64,
-            time: (f + 1) as f64 / nominal_hz,
-            device: &state.device,
-            queue: &state.queue,
-            timer: state.timer.as_ref(),
-            bracket: &mut state.bracket,
-            slot: f % slots,
-            phases: [("", 0.0); MAX_PHASES],
-            n_phases: 0,
-            last: start,
-            submit_us: None,
-            measure: Duration::ZERO,
-            measure_at_mark: Duration::ZERO,
-            index: None,
-        };
-        {
-            let _own = Region::Own.enter();
-            scene.frame(&mut cx);
-        }
-        let elapsed = start.elapsed();
-        let (marks, n_marks, submit_us, measure, index) =
-            (cx.phases, cx.n_phases, cx.submit_us, cx.measure, cx.index);
-        let rec = &mut state.recs[f];
-        rec.rendered = index.is_some();
-        rec.frame_us = us(elapsed.saturating_sub(measure));
-        rec.measure_us = us(measure);
-        rec.late_us = us(late);
-        rec.submit_us = submit_us;
-        state.record_marks(f, &marks[..n_marks]);
-        state.settle(f, index);
-        let delta = Snapshot::now().since(before);
-        let rec = &mut state.recs[f];
-        rec.own = delta.region(Region::Own);
-        rec.wgpu = delta.region(Region::Wgpu);
-        rec.measure = delta.region(Region::Measure);
+        let next = pacer.wait_next();
+        let time = (f + 1) as f64 / nominal_hz;
+        starts.push(state.frame(scene, f, time, next, &mut arm, counters));
     }
     let effective = pacer.effective();
+    let wake = arm.finish();
     // Stopped now, joined after the probe: a reading in flight must not
     // delay the probe of the clock state the frames ended in.
     if let Some(sampler) = &sampler {
@@ -576,6 +632,10 @@ pub fn run(scene: &mut dyn Scene, spec: &RunSpec, mut probe: Option<&mut Probe>)
         gpu_util_after,
         gpu_util_during,
         locks,
+        class_seen,
+        wake,
+        layout,
+        spun: pacer.spun(),
     }
 }
 
@@ -616,6 +676,19 @@ fn wait_for(device: &wgpu::Device, index: wgpu::SubmissionIndex) {
         submission_index: Some(index),
         timeout: Some(Duration::from_secs(10)),
     });
+}
+
+/// Ask for `spec.thread`'s class on the calling thread; the class the
+/// kernel gave it, and the core layout when an arm reports cores.
+fn set_up_thread(spec: &RunSpec) -> (&'static str, Option<CoreLayout>) {
+    match spec.thread {
+        ThreadClass::UserInteractive => user_interactive(),
+        ThreadClass::Inherit => {}
+    }
+    let layout = (spec.wake.counters || spec.wake.side_work.is_some())
+        .then(CoreLayout::read)
+        .flatten();
+    (cpu::kernel_qos_name(), layout)
 }
 
 /// Run the calling thread at user-interactive QoS ([`ThreadClass`]), as the

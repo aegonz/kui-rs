@@ -2,12 +2,18 @@
 //! window (first light adds one later, behind its own flag), and `--window`
 //! is refused.
 //!
-//! Exit codes: 0 done; 1 bad arguments, a failed scene or a pending row; 2
-//! no GPU adapter (0 with `KUI_RENDER_NO_GPU_OK=1`); 3 a device without
-//! `TIMESTAMP_QUERY` (CPU rows only); 4 the preflight refused a locked
-//! screen or a busy idle GPU. `acceptance` keeps R1a's codes: 0 done, 2
-//! no adapter. `ab` has the timing check's: 0 pass, 1 a regression, 2 the
-//! measurement failed, 3 a person decides.
+//! Exit codes: 0 done; 1 bad arguments, a failed scene, a pending row or a
+//! wake arm that could not be set up or put back; 2 no GPU adapter (0 with
+//! `KUI_RENDER_NO_GPU_OK=1`); 3 a device without `TIMESTAMP_QUERY` (CPU
+//! rows only); 4 the preflight refused a locked screen or a busy idle GPU;
+//! 5 the bar check refused the session (an INVALID run, an `unknown` clock
+//! label or a scene label that differs from the recorded row's; the reason
+//! is printed). `acceptance` keeps R1a's codes: 0 done, 2 no adapter. `ab`
+//! has the timing check's: 0 pass, 1 a regression, 2 the measurement
+//! failed, 3 a person decides.
+//!
+//! The wake-cost study's arms ([`crate::wake`]) are flags of `run`, and
+//! every run prints its `wake` row beside its line.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -24,6 +30,8 @@ use crate::noadapter;
 use crate::preflight::{self, Preflight};
 use crate::report::{self, RunReport, Targets};
 use crate::scenes;
+use crate::wake::WakeSpec;
+use crate::wake::cpu::Qos;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -112,6 +120,22 @@ enum ResolveArg {
     SameSubmit,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ThreadClassArg {
+    /// The product's frame threads' class (the default; E1).
+    UserInteractive,
+    /// No call: the process's own class, as the acceptance run has.
+    Inherit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum SideClassArg {
+    UserInitiated,
+    Default,
+    Utility,
+    Background,
+}
+
 #[derive(clap::Args, Debug)]
 struct GpuArgs {
     /// Compare two reports' GPU rows, run by run (advisory; nothing is
@@ -166,6 +190,30 @@ struct RunArgs {
     /// Where the JSON report goes.
     #[arg(long)]
     json_out: Option<PathBuf>,
+    /// The run thread's scheduling class (E1 compares the two).
+    #[arg(long, value_enum, default_value = "user-interactive")]
+    thread_class: ThreadClassArg,
+    /// E2: each frame's thread instructions and cycles, the core it starts
+    /// on, and the cluster shares.
+    #[arg(long)]
+    counters: bool,
+    /// E3: the time-constraint policy on the run thread (the paced period,
+    /// 1 ms computation, 2 ms constraint), timeshare again after each run.
+    /// The thread's class does not come back (the kernel's rule), so later
+    /// runs in the same process start without one.
+    #[arg(long)]
+    time_constraint: bool,
+    /// E4: spin this many µs before each paced slot instead of sleeping
+    /// through it. Ramp time only: NOT FOR PRODUCT USE.
+    #[arg(long, value_name = "US")]
+    spin_before_us: Option<u64>,
+    /// E6: an audio work interval per frame (AudioWorkIntervalCreate),
+    /// under E3's policy. Bench use only.
+    #[arg(long)]
+    work_interval: bool,
+    /// E7: one busy thread beside the run thread, at this class.
+    #[arg(long, value_enum, value_name = "CLASS")]
+    side_work: Option<SideClassArg>,
     /// Refused: this binary is headless only.
     #[arg(long, hide = true)]
     window: bool,
@@ -282,10 +330,29 @@ fn run_specs(args: &RunArgs) -> Vec<RunSpec> {
                 ResolveArg::AfterCompletion => Placement::AfterCompletion,
                 ResolveArg::SameSubmit => Placement::SameSubmit,
             },
-            thread: ThreadClass::UserInteractive,
+            thread: match args.thread_class {
+                ThreadClassArg::UserInteractive => ThreadClass::UserInteractive,
+                ThreadClassArg::Inherit => ThreadClass::Inherit,
+            },
             gpu_util_during: args.gpu_util_during,
+            wake: wake_spec(args),
         })
         .collect()
+}
+
+fn wake_spec(args: &RunArgs) -> WakeSpec {
+    WakeSpec {
+        counters: args.counters,
+        time_constraint: args.time_constraint,
+        spin_before: std::time::Duration::from_micros(args.spin_before_us.unwrap_or(0)),
+        work_interval: args.work_interval,
+        side_work: args.side_work.map(|class| match class {
+            SideClassArg::UserInitiated => Qos::UserInitiated,
+            SideClassArg::Default => Qos::Default,
+            SideClassArg::Utility => Qos::Utility,
+            SideClassArg::Background => Qos::Background,
+        }),
+    }
 }
 
 fn write_report(
@@ -323,6 +390,15 @@ fn run(args: &RunArgs) -> u8 {
     if args.frames == 0 || !(1.0..=1_000.0).contains(&args.hz) {
         eprintln!("error: --frames must be positive and --hz within 1..=1000");
         return 1;
+    }
+    if let Some(spin) = args.spin_before_us {
+        let period_us = args.period_us.unwrap_or((1e6 / args.hz) as u64);
+        if spin == 0 || spin >= period_us || args.pace != PaceArg::Paced {
+            eprintln!(
+                "error: --spin-before-us needs --pace paced and 1..{period_us} us (the period)"
+            );
+            return 1;
+        }
     }
     let mut entries = Vec::new();
     for name in &args.scene {
@@ -412,17 +488,40 @@ fn run(args: &RunArgs) -> u8 {
         }
     }
     report::label_clocks(&mut reports);
-    for r in &reports {
+    print_runs(args, preflight, environment, &reports, status)
+}
+
+/// Print each run's lines and the bar check, write the JSON, and give the
+/// exit code: `status` (no timestamps) first, then an arm failure (1), then
+/// a refused bar (5).
+fn print_runs(
+    args: &RunArgs,
+    preflight: Option<Preflight>,
+    environment: Option<Environment>,
+    reports: &[RunReport],
+    mut status: u8,
+) -> u8 {
+    for r in reports {
         println!("{}", report::line(r));
+        println!("{}", report::wake_line(r));
+        for error in &r.wake.arms.errors {
+            eprintln!("error: {} {}: {error}", r.scene, r.wake.arm);
+            status = status.max(1);
+        }
     }
-    if let Some(bar) = crate::recorded::bar_line(&reports) {
-        println!("{bar}");
+    let bar = crate::recorded::bar_check(reports);
+    if let Some(bar) = &bar {
+        println!("{}", bar.line);
+        if let Some(why) = &bar.refused {
+            eprintln!("BAR REFUSED: {why}");
+        }
     }
     if status == noadapter::EXIT_NO_TIMESTAMPS {
         eprintln!("{}", noadapter::NO_TIMESTAMPS_LABEL);
     }
-    match write_report(args, None, preflight, environment, &reports) {
-        0 => status,
+    match write_report(args, None, preflight, environment, reports) {
+        0 if status != 0 => status,
+        0 => bar.map_or(0, |bar| bar.exit_code()),
         failed => failed,
     }
 }

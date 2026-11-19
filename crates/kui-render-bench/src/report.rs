@@ -19,6 +19,8 @@ use crate::harness::{FrameRec, RunResult};
 use crate::measure::clock::{self, ClockInputs, ClockLabel};
 use crate::measure::stats::Summary;
 use crate::measure::timing::ReadRoute;
+use crate::wake::WakeResult;
+use crate::wake::cpu::CoreLayout;
 
 /// A run whose load average exceeds this is LOADED.
 pub const LOADED_ABOVE: f64 = 4.0;
@@ -150,6 +152,124 @@ pub struct RunReport {
     /// The run thread's scheduling class.
     pub thread_class: &'static str,
     pub locks: Vec<(String, &'static str)>,
+    /// The wake-cost study's row ([`crate::wake`]).
+    pub wake: WakeRows,
+}
+
+/// Frames or readings on one cluster.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct ClusterShare {
+    /// [`CoreLayout::cluster`]'s name, or `core<N>` outside the layout.
+    pub cluster: String,
+    pub count: u64,
+    pub share: f64,
+}
+
+/// One run's row of the wake-cost table: every arm, the same columns.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct WakeRows {
+    /// The arm ([`crate::wake::WakeSpec::label`]).
+    pub arm: String,
+    /// E4: a ramp-time arm; its frames are not the product's.
+    pub not_for_product: bool,
+    /// The kernel's class for the run thread after its class call.
+    pub class_seen: &'static str,
+    /// The renderer's part of the frame: the frame call less the app's
+    /// `delta` phase, as R1a's acceptance run times it.
+    pub frame_cpu_us: Option<Stat>,
+    pub poll_us: Option<Stat>,
+    /// The `apply` phase: the upload, on a tick scene.
+    pub upload_us: Option<Stat>,
+    /// E5: how late each frame started after its slot.
+    pub start_late_us: Option<Stat>,
+    /// Paced frames that ended past the next slot.
+    pub late_frames: u64,
+    /// E2, over the frame call: instructions, cycles, and cycles per µs of
+    /// the call's wall time (MHz).
+    pub instructions: Option<Stat>,
+    pub cycles: Option<Stat>,
+    pub mhz: Option<Stat>,
+    /// E2: frames by the core and the cluster they started on.
+    pub frame_cores: Vec<u64>,
+    pub clusters: Vec<ClusterShare>,
+    /// E7: the busy thread's readings by cluster.
+    pub side_clusters: Vec<ClusterShare>,
+    /// E4: waits that ended by spinning.
+    pub spun: u64,
+    pub layout: Option<CoreLayout>,
+    #[serde(flatten)]
+    pub arms: WakeResult,
+}
+
+/// Counts per core number, grouped by `layout`'s clusters in core order.
+pub fn cluster_shares(layout: Option<&CoreLayout>, cores: &[u64]) -> Vec<ClusterShare> {
+    let total: u64 = cores.iter().sum();
+    let mut out: Vec<ClusterShare> = Vec::new();
+    for (core, &count) in cores.iter().enumerate().filter(|(_, n)| **n > 0) {
+        let name = layout
+            .and_then(|l| l.cluster(core as u32))
+            .unwrap_or_else(|| format!("core{core}"));
+        match out.iter_mut().find(|s| s.cluster == name) {
+            Some(share) => share.count += count,
+            None => out.push(ClusterShare {
+                cluster: name,
+                count,
+                share: 0.0,
+            }),
+        }
+    }
+    for share in &mut out {
+        share.share = share.count as f64 / total.max(1) as f64;
+    }
+    out
+}
+
+fn wake_rows(run: &RunResult, kept: &[&FrameRec], cpu_us: &BTreeMap<String, Stat>) -> WakeRows {
+    let delta = run.phases.iter().position(|p| *p == "delta");
+    let renderer =
+        |r: &FrameRec| f64::from(r.frame_us - delta.and_then(|i| r.cpu_us[i]).unwrap_or(0.0));
+    let counted = || kept.iter().filter_map(|r| r.counts.map(|c| (r, c)));
+    let period_us = run.spec.pace.target_hz().map(|hz| 1e6 / hz);
+    let mut frame_cores = Vec::new();
+    for core in kept.iter().filter_map(|r| r.core) {
+        let at = core as usize;
+        if frame_cores.len() <= at {
+            frame_cores.resize(at + 1, 0);
+        }
+        frame_cores[at] += 1;
+    }
+    let side = run
+        .wake
+        .side
+        .as_ref()
+        .map_or(&[][..], |s| s.cores.as_slice());
+    WakeRows {
+        arm: run.spec.wake.label(run.spec.thread.as_str()),
+        not_for_product: run.spec.wake.not_for_product(),
+        class_seen: run.class_seen,
+        frame_cpu_us: Stat::of(kept.iter().map(|r| renderer(r))),
+        poll_us: cpu_us.get("poll").copied(),
+        upload_us: cpu_us.get("apply").copied(),
+        start_late_us: cpu_us.get("start_late").copied(),
+        late_frames: period_us.map_or(0, |period| {
+            run.recs
+                .iter()
+                .filter(|r| r.rendered && f64::from(r.late_us + r.busy_us) > period)
+                .count() as u64
+        }),
+        instructions: Stat::of(counted().map(|(_, c)| c.instructions as f64)),
+        cycles: Stat::of(counted().map(|(_, c)| c.cycles as f64)),
+        mhz: Stat::of(
+            counted()
+                .map(|(r, c)| c.cycles as f64 / f64::from((r.frame_us + r.measure_us).max(0.001))),
+        ),
+        clusters: cluster_shares(run.layout.as_ref(), &frame_cores),
+        frame_cores,
+        side_clusters: cluster_shares(run.layout.as_ref(), side),
+        spun: run.spun,
+        layout: run.layout.clone(),
+        arms: run.wake.clone(),
+    }
 }
 
 /// The target settings a run was opened with, for its report.
@@ -224,6 +344,7 @@ pub fn summarize(scene: &str, run: &RunResult, targets: Targets) -> RunReport {
         }
     }
     let target_hz = run.spec.pace.target_hz();
+    let wake = wake_rows(run, &kept, &cpu_us);
     RunReport {
         scene: scene.to_owned(),
         pace: if target_hz.is_some() {
@@ -276,6 +397,7 @@ pub fn summarize(scene: &str, run: &RunResult, targets: Targets) -> RunReport {
             .iter()
             .map(|l| (l.path.clone(), l.state))
             .collect(),
+        wake,
     }
 }
 
@@ -283,7 +405,8 @@ pub fn summarize(scene: &str, run: &RunResult, targets: Targets) -> RunReport {
 ///
 /// Each run is read against the same scene's back-to-back run (same mode
 /// and format) and the session's fastest probe; a session without contrast
-/// labels every run `inconclusive` ([`clock::session_reference`]).
+/// labels every run `inconclusive` ([`clock::session_reference`]), except a
+/// run whose own probes disagree or are missing, which stays `unknown`.
 pub fn label_clocks(runs: &mut [RunReport]) {
     let (probe_ref, contrast) = clock::session_reference(
         runs.iter()
@@ -316,7 +439,7 @@ pub fn label_clocks(runs: &mut [RunReport]) {
             probe_after_us: run.clock.probe_after_us,
             probe_ref_us: probe_ref,
         });
-        run.clock.label = if contrast {
+        run.clock.label = if contrast || label == ClockLabel::Unknown {
             label
         } else {
             ClockLabel::Inconclusive
@@ -336,6 +459,60 @@ fn ms(s: Option<&Stat>, loaded: bool) -> String {
                 s.p99,
                 if loaded { " LOADED" } else { "" }
             )
+        },
+    )
+}
+
+/// The wake-cost table's row for a run: `wake` then `key=value` columns,
+/// the same in every arm, so the rows of several quiet commands line up.
+pub fn wake_line(r: &RunReport) -> String {
+    let w = &r.wake;
+    let pair = |s: Option<Stat>, digits: usize| {
+        s.map_or_else(
+            || "-".to_owned(),
+            |s| format!("{:.digits$}/{:.digits$}", s.p50, s.p99),
+        )
+    };
+    let p50 = |s: Option<Stat>| s.map_or_else(|| "-".to_owned(), |s| format!("{:.0}", s.p50));
+    let shares = |shares: &[ClusterShare]| {
+        if shares.is_empty() {
+            return "-".to_owned();
+        }
+        shares
+            .iter()
+            .map(|s| format!("{}={:.1}%", s.cluster, s.share * 100.0))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!(
+        "wake arm={} scene={} pace={} frames={} valid={} frame_cpu_us={} poll_us={} \
+         upload_us_p50={} late_frames={} start_late_us={} instructions_p50={} cycles_p50={} \
+         mhz_p50={} clusters={} side={} class={}/{}/{} errors={}{}",
+        w.arm,
+        r.scene,
+        r.target_hz
+            .map_or_else(|| "back-to-back".to_owned(), |hz| format!("paced@{hz:.0}")),
+        r.frames,
+        r.valid,
+        pair(w.frame_cpu_us, 2),
+        pair(w.poll_us, 2),
+        w.upload_us
+            .map_or_else(|| "-".to_owned(), |s| format!("{:.2}", s.p50)),
+        w.late_frames,
+        pair(w.start_late_us, 1),
+        p50(w.instructions),
+        p50(w.cycles),
+        p50(w.mhz),
+        shares(&w.clusters),
+        shares(&w.side_clusters),
+        w.class_seen,
+        w.arms.class_during,
+        w.arms.class_after,
+        w.arms.errors.len(),
+        if w.not_for_product {
+            " NOT-FOR-PRODUCT (ramp time only)"
+        } else {
+            ""
         },
     )
 }
@@ -404,4 +581,132 @@ pub fn line(r: &RunReport) -> String {
             .join(","),
     );
     out
+}
+
+/// Planted reports for the tests of the label and bar rules.
+#[cfg(test)]
+pub(crate) mod planted {
+    use super::*;
+
+    fn stat(v: f64) -> Stat {
+        Stat {
+            n: 1,
+            p50: v,
+            p95: v,
+            p99: v,
+            min: v,
+            max: v,
+            mean: v,
+        }
+    }
+
+    /// A valid run of `scene` in the product's target, with GPU p50
+    /// `gpu_ms`, an `encode+submit` p50 of 100 µs, and probes of `probes`
+    /// µs before and after.
+    pub fn run(scene: &str, pace: &'static str, gpu_ms: f64, probes: (f64, f64)) -> RunReport {
+        RunReport {
+            scene: scene.to_owned(),
+            pace,
+            target_hz: (pace == "paced").then_some(120.0),
+            period_us: (pace == "paced").then_some(8_333.3),
+            mode: "wait",
+            placement: "after-completion",
+            format: "Bgra8UnormSrgb".to_owned(),
+            retained: [3024, 1964],
+            drawable: [3024, 1964],
+            frames: 600,
+            warmup: 30,
+            rendered: 600,
+            effective_hz: 120.0,
+            valid: true,
+            missed_slots: 0,
+            slot_waits: 0,
+            gpu: Some(GpuRows {
+                frame_ms: Some(stat(gpu_ms)),
+                passes_ms: BTreeMap::new(),
+                cb_frame_ms: Some(stat(gpu_ms)),
+                cb_frame_end_ms: None,
+                ts_degenerate: 0,
+                ts_stale: 0,
+                poll_errors: 0,
+                frames_timed: 600,
+                read_route: "mapped",
+            }),
+            gpu_unmeasured: None,
+            cpu_us: BTreeMap::from([("encode+submit".to_owned(), stat(100.0))]),
+            own: RegionRows::default(),
+            wgpu: RegionRows::default(),
+            measure: RegionRows::default(),
+            clock: ClockRows {
+                label: ClockLabel::Inconclusive.as_str(),
+                probe_before_us: Some(probes.0),
+                probe_after_us: Some(probes.1),
+                probe_ref_us: None,
+                ratio_to_back_to_back: None,
+            },
+            load_before: 1.0,
+            load_after: 1.0,
+            loaded: false,
+            gpu_util_before_pct: None,
+            gpu_util_after_pct: None,
+            gpu_util_during_pct: None,
+            frames_util_overlap: 0,
+            thread_class: "user-interactive",
+            locks: Vec::new(),
+            wake: WakeRows::default(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// F-73 through the session: a planted probe before one back-to-back
+    /// run disagrees with its probe after, and that run alone reads
+    /// `unknown`; the session's other runs keep their labels.
+    #[test]
+    fn a_planted_disagreeing_probe_labels_its_run_unknown() {
+        let fast = (8.0, 8.2);
+        let mut runs = vec![
+            planted::run("a", "paced", 1.0, (24.0, 25.0)),
+            planted::run("a", "back-to-back", 0.5, fast),
+            planted::run("b", "back-to-back", 0.5, (30.0, 8.1)),
+        ];
+        label_clocks(&mut runs);
+        let labels: Vec<&str> = runs.iter().map(|r| r.clock.label).collect();
+        assert_eq!(labels, ["low", "high", "unknown"]);
+        // A session that saw one clock state: `inconclusive`, except the
+        // run whose probe is missing.
+        let mut runs = vec![
+            planted::run("a", "back-to-back", 0.5, fast),
+            planted::run("a", "paced", 0.6, fast),
+        ];
+        runs[1].clock.probe_before_us = None;
+        label_clocks(&mut runs);
+        assert_eq!(runs[0].clock.label, "inconclusive");
+        assert_eq!(runs[1].clock.label, "unknown");
+    }
+
+    #[test]
+    fn cluster_shares_follow_the_layout() {
+        let layout = CoreLayout::from_levels(&[("Performance", 8, 4), ("Efficiency", 4, 4)]);
+        let mut cores = vec![0; 12];
+        (cores[1], cores[5], cores[6], cores[9]) = (1, 2, 1, 4);
+        let shares = cluster_shares(Some(&layout), &cores);
+        let named: Vec<(&str, u64)> = shares
+            .iter()
+            .map(|s| (s.cluster.as_str(), s.count))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("Efficiency0:0-3", 1),
+                ("Performance0:4-7", 3),
+                ("Performance1:8-11", 4)
+            ]
+        );
+        assert!((shares[2].share - 0.5).abs() < 1e-9);
+        assert_eq!(cluster_shares(None, &[0, 3])[0].cluster, "core1");
+    }
 }
