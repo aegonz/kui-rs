@@ -8,6 +8,7 @@ pub mod latch;
 pub mod load;
 pub mod plant;
 pub mod pointer;
+pub mod reserve;
 pub mod resize;
 mod runner;
 pub mod stages;

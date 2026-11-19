@@ -587,6 +587,13 @@ impl LoopHarness {
         });
     }
 
+    /// Store a learned latch reserve m on the window's wake slot with no
+    /// wake, as its render thread does (L5): the loop applies it at its
+    /// next iteration.
+    pub fn store_latch_reserve(&self, reserve: Duration) {
+        self.wake.note_latch_reserve(reserve);
+    }
+
     /// The window's scheduler binding, for frame requests from outside the
     /// loop.
     pub fn scheduler(&self) -> &Arc<SchedulerBinding> {

@@ -157,8 +157,9 @@ pub struct SchedulerConfig {
     pub period: Duration,
     /// Idle slots after which `wants_link` turns false (ADR-047: 2).
     pub idle_slots_before_stop: u32,
-    /// The WindowServer latch reserve m. [`FrameScheduler::new`] raises a
-    /// smaller value to [`LATCH_RESERVE`] (ADR-047: m ≥ 1.5 ms).
+    /// The WindowServer latch reserve m, as the scheduler starts; the
+    /// window's learned reserve moves it ([`SchedulerEvent::LatchReserve`],
+    /// ADR-047 amendment, L5 (2026-11-19)), within its floor and ceiling.
     /// L(k) adds h + a to it ([`latch_reserve`], rule R1).
     /// The stage budgets reserve it too ([`StageBudgets::for_period`]): a
     /// larger m shrinks the stages.
@@ -256,6 +257,10 @@ pub enum SchedulerEvent {
     /// The combined `ControlFlow` of every active registration (after a
     /// frame fired them, or when one is added, paused or resumed).
     Registrations(ControlFlow),
+    /// The latch reserve m the window's learned reserve
+    /// ([`crate::ReserveController`]) holds now. It moves L(k), the stage
+    /// budgets and the cost estimator's seed; the estimator's samples stay.
+    LatchReserve(Duration),
 }
 
 /// Produce a frame now.
@@ -459,12 +464,12 @@ pub struct FrameScheduler {
 
 impl FrameScheduler {
     /// A scheduler with the initial frame pending and the link wanted. The
-    /// period is sanitized and the latch reserve is at least
-    /// [`LATCH_RESERVE`].
+    /// period is sanitized; the latch reserve is taken as configured (the
+    /// window's learned reserve moves it, ADR-047 amendment, L5
+    /// (2026-11-19)).
     pub fn new(config: SchedulerConfig) -> Self {
         let config = SchedulerConfig {
             period: sanitize_period(config.period),
-            latch_reserve: config.latch_reserve.max(LATCH_RESERVE),
             ..config
         };
         let budgets = StageBudgets::for_period(config.period, config.latch_reserve);
@@ -529,7 +534,20 @@ impl FrameScheduler {
                     self.activate_link();
                 }
             }
+            SchedulerEvent::LatchReserve(m) => self.set_latch_reserve(m),
         }
+    }
+
+    /// A learned m: the stage budgets follow it, and the cost window keeps
+    /// its samples (they are measured costs, which m does not change); only
+    /// the seed it reports before it has enough moves.
+    fn set_latch_reserve(&mut self, m: Duration) {
+        if m == self.config.latch_reserve {
+            return;
+        }
+        self.config.latch_reserve = m;
+        self.budgets = StageBudgets::for_period(self.config.period, m);
+        self.costs.set_seed(self.budgets.serial());
     }
 
     /// Decide what to do at `now`, the host's one clock sample for this
@@ -1244,23 +1262,45 @@ mod tests {
         assert_eq!(s.config().period, crate::vsync::DEFAULT_PERIOD);
     }
 
+    /// The learned reserve (L5) may go below 1.5 ms: a configured or
+    /// learned m reaches the latch point and the stage budgets as it is.
+    /// A learned m keeps the cost window's samples; only its seed moves.
     #[test]
-    fn the_latch_reserve_never_drops_below_1_5_ms() {
-        let small = SchedulerConfig {
-            latch_reserve: Duration::ZERO,
+    fn a_reserve_below_1_5_ms_reaches_the_latch_and_the_budgets() {
+        let small = Duration::from_micros(800);
+        let s = FrameScheduler::new(SchedulerConfig {
+            latch_reserve: small,
             ..SchedulerConfig::for_period(T)
-        };
+        });
+        assert_eq!(s.config().latch_reserve, small);
         assert_eq!(
-            FrameScheduler::new(small).config().latch_reserve,
-            crate::latch::LATCH_RESERVE
+            s.budgets(),
+            StageBudgets::for_period(T, small),
+            "the stages reserve the configured m"
         );
-        let large = SchedulerConfig {
-            latch_reserve: Duration::from_millis(2),
-            ..SchedulerConfig::for_period(T)
-        };
+        let v = Instant::now();
+        let mut s = scheduler();
+        s.observe(tick(v));
+        s.observe(SchedulerEvent::LatchReserve(small));
+        assert_eq!(s.config().latch_reserve, small);
+        assert_eq!(s.budgets(), StageBudgets::for_period(T, small));
+        assert_eq!(s.serial_estimate(), s.budgets().serial(), "the new seed");
+        let first = produce(s.step(v));
+        assert_eq!(first.info.deadline, v + T - small);
+        assert_eq!(first.latch.reserve, crate::latch::latch_reserve(small));
+        // Warm samples stay through a change of m.
+        for _ in 0..crate::latch::MIN_STAGE_COST_SAMPLES {
+            s.observe(SchedulerEvent::StageCosts {
+                u: Duration::from_micros(900),
+                r: Duration::ZERO,
+                g: Duration::ZERO,
+            });
+        }
+        s.observe(SchedulerEvent::LatchReserve(Duration::from_millis(3)));
+        assert_eq!(s.serial_estimate(), Duration::from_micros(900));
         assert_eq!(
-            FrameScheduler::new(large).config().latch_reserve,
-            Duration::from_millis(2)
+            s.budgets(),
+            StageBudgets::for_period(T, Duration::from_millis(3))
         );
     }
 

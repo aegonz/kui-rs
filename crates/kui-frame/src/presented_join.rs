@@ -28,6 +28,12 @@ pub struct PendingPresent {
     /// The display's native refresh period T, in ns (0 = none): the depth
     /// counts the display's refreshes, not the link's slots.
     pub period_ns: u64,
+    /// The frame's deadline V(k+1) − m, with the m it was scheduled with,
+    /// as a stamp (0 = none): the learned reserve compares the present
+    /// call's return with it ([`crate::ReserveController`]).
+    pub deadline_ns: u64,
+    /// When the frame's present call returned, as a stamp (0 = none).
+    pub present_returned_ns: u64,
 }
 
 /// Presented frames by drawable, in the order they were presented.
@@ -193,6 +199,8 @@ mod tests {
             drawable_id: frame_id + 100,
             target_ns: 1_000_000_000 + frame_id * T,
             period_ns: T,
+            deadline_ns: 1_000_000_000 + frame_id * T - 1_500_000,
+            present_returned_ns: 1_000_000_000 + frame_id * T - 3_000_000,
         }
     }
 

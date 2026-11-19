@@ -166,6 +166,11 @@ impl WakeReason {
 /// [`WakeSlot::display_depth`]'s "no depth".
 const NO_DEPTH: i64 = i64::MIN;
 
+/// The display's system id in a [`WakeSlot::display_generation`] word.
+pub(crate) fn display_of(generation: u64) -> u32 {
+    u32::try_from(generation >> 32).unwrap_or(0)
+}
+
 /// The bits [`WakeSlot::take`] leaves for [`WakeSlot::take_channels`].
 const CHANNEL_BITS: u32 = WakeReason::EVENT.0 | WakeReason::DEVTOOLS.0 | WakeReason::SHUTDOWN.0;
 
@@ -412,8 +417,16 @@ pub struct WakeSlot {
     presented_exact: PresentedCell,
     /// The window's display depth in refreshes ([`NO_DEPTH`]: none yet).
     display_depth: AtomicI64,
-    /// Bumped each time the window moves to another display.
+    /// The window's display: its system id in the high half, and in the
+    /// low half a count bumped each time the window moves to another one.
     display_generation: AtomicU64,
+    /// The learned latch reserve m in ns (L5), 0 before the render thread
+    /// learns one.
+    latch_reserve_ns: AtomicU64,
+    /// The learned reserve's floor in ns (`metrics`: frame-start lateness
+    /// is measured only there), 0 before the window task measures one.
+    #[cfg(feature = "metrics")]
+    reserve_floor_ns: AtomicU64,
     /// The render thread's last [`GpuCostSample`], encoded: 0 is
     /// `Unmeasured`, `u64::MAX` is `Stale`, anything else a fresh cost in
     /// ns.
@@ -452,6 +465,9 @@ impl WakeSlot {
             presented_exact: PresentedCell::new(),
             display_depth: AtomicI64::new(NO_DEPTH),
             display_generation: AtomicU64::new(0),
+            latch_reserve_ns: AtomicU64::new(0),
+            #[cfg(feature = "metrics")]
+            reserve_floor_ns: AtomicU64::new(0),
             gpu_cost_ns: AtomicU64::new(GPU_COST_UNMEASURED),
             gpu_frame_cost: SeqWords::new(),
             deferrals_suppressed: AtomicU64::new(0),
@@ -675,15 +691,51 @@ impl WakeSlot {
         (depth != NO_DEPTH).then_some(depth)
     }
 
-    /// The window moved to another display: the display depth the render
-    /// thread reads belongs to one display. Main thread.
-    pub(crate) fn note_display_changed(&self) {
-        self.display_generation.fetch_add(1, Ordering::Relaxed);
+    /// The window is on display `display` (its system id, 0 when unknown),
+    /// after a move or when it opens: the display depth and the learned
+    /// reserve the render thread reads belong to one display. Main thread,
+    /// the one writer.
+    pub(crate) fn note_display_changed(&self, display: u32) {
+        let count = self
+            .display_generation
+            .load(Ordering::Relaxed)
+            .wrapping_add(1);
+        let word = (u64::from(display) << 32) | (count & u64::from(u32::MAX));
+        self.display_generation.store(word, Ordering::Relaxed);
     }
 
-    /// How many times the window moved to another display.
+    /// The window's display and how many times it moved: the display's id
+    /// in the high half ([`display_of`]), the count in the low half.
     pub(crate) fn display_generation(&self) -> u64 {
         self.display_generation.load(Ordering::Relaxed)
+    }
+
+    /// Store the learned latch reserve m (render thread, on a change).
+    pub(crate) fn note_latch_reserve(&self, reserve: Duration) {
+        let ns = u64::try_from(reserve.as_nanos()).unwrap_or(u64::MAX);
+        self.latch_reserve_ns.store(ns.max(1), Ordering::Relaxed);
+    }
+
+    /// The learned latch reserve m, `None` before the render thread learns
+    /// one. The window task reads it every iteration.
+    pub fn latch_reserve(&self) -> Option<Duration> {
+        let ns = self.latch_reserve_ns.load(Ordering::Relaxed);
+        (ns != 0).then(|| Duration::from_nanos(ns))
+    }
+
+    /// Store the learned reserve's floor (window task, `metrics`).
+    #[cfg(feature = "metrics")]
+    pub(crate) fn note_reserve_floor(&self, floor: Duration) {
+        let ns = u64::try_from(floor.as_nanos()).unwrap_or(u64::MAX);
+        self.reserve_floor_ns.store(ns.max(1), Ordering::Relaxed);
+    }
+
+    /// The learned reserve's floor, `None` before the window task stores
+    /// one (`metrics`).
+    #[cfg(feature = "metrics")]
+    pub(crate) fn reserve_floor(&self) -> Option<Duration> {
+        let ns = self.reserve_floor_ns.load(Ordering::Relaxed);
+        (ns != 0).then(|| Duration::from_nanos(ns))
     }
 
     /// How many times the render thread has stored presented feedback. A
@@ -951,8 +1003,20 @@ mod tests {
         wake.note_display_depth(None);
         assert_eq!(wake.display_depth(), None);
         assert_eq!(wake.display_generation(), 0);
-        wake.note_display_changed();
-        assert_eq!(wake.display_generation(), 1);
+        wake.note_display_changed(7);
+        assert_eq!(wake.display_generation(), (7 << 32) | 1);
+        assert_eq!(super::display_of(wake.display_generation()), 7);
+        // Back to the same display: a new generation all the same.
+        wake.note_display_changed(7);
+        assert_eq!(wake.display_generation(), (7 << 32) | 2);
+    }
+
+    #[test]
+    fn the_learned_reserve_starts_unknown() {
+        let wake = WakeSlot::new();
+        assert_eq!(wake.latch_reserve(), None);
+        wake.note_latch_reserve(Duration::from_micros(2_250));
+        assert_eq!(wake.latch_reserve(), Some(Duration::from_micros(2_250)));
     }
 
     #[test]

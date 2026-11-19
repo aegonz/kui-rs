@@ -104,12 +104,18 @@ fn view_link(window: &Window, sink: &Arc<dyn LinkSink>) -> Result<Box<dyn VsyncS
 }
 
 /// The window's display (a `CGDirectDisplayID`), or `None` when winit knows
-/// no monitor for it (`Window::current_monitor`).
+/// no monitor for it (`Window::current_monitor`) or off macOS. Main thread.
 #[cfg(target_os = "macos")]
-fn current_display(window: &Window) -> Option<u32> {
+pub fn current_display(window: &Window) -> Option<u32> {
     use winit::platform::macos::MonitorHandleExtMacOS;
 
     window.current_monitor().map(|monitor| monitor.native_id())
+}
+
+/// Off macOS no display has an id here.
+#[cfg(not(target_os = "macos"))]
+pub const fn current_display(_window: &Window) -> Option<u32> {
+    None
 }
 
 #[cfg(target_os = "macos")]

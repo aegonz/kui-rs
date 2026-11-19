@@ -1087,6 +1087,7 @@ fn window_vsync(
         entry.vsync_follower = follower;
         entry.last_frame_interval.set(Some(period));
         entry.wake = Some(Arc::clone(wake));
+        note_display_changed(entry);
     }
     (period, vsync)
 }
@@ -1106,11 +1107,13 @@ fn log_display_change_if_new(window: &Window, last: &RefCell<Option<DisplayInfo>
     false
 }
 
-/// Tell the window's render thread that its display changed: the display
-/// depth it reads belongs to one display.
+/// Tell the window's render thread that its display changed, and to which:
+/// the display depth and the learned reserve (L5) it reads belong to one
+/// display.
 fn note_display_changed(entry: &WindowEntry) {
     if let Some(wake) = &entry.wake {
-        wake.note_display_changed();
+        let display = super::vsync_select::current_display(&entry.window);
+        wake.note_display_changed(display.unwrap_or(0));
     }
 }
 

@@ -320,6 +320,11 @@ impl Compositor {
         self.surface.present_mode()
     }
 
+    /// The surface's configured frame latency.
+    pub(crate) const fn frame_latency(&self) -> u32 {
+        self.surface.frame_latency()
+    }
+
     /// Move finished main-pass GPU timings into `out` (`gpu-timing`).
     #[cfg(feature = "gpu-timing")]
     pub(crate) fn drain_gpu_frame_timings(

@@ -881,7 +881,7 @@ impl WindowTask {
                                 .note_slot_outcome(kui_frame::SlotOutcome::WaitedForLatch);
                         }
                         if parked {
-                            self.note_frame_start(now);
+                            self.note_frame_start(now, &produce);
                         }
                         self.planned = None;
                     }
@@ -1053,6 +1053,12 @@ impl WindowTask {
             let cap = self.scheduler.config().period;
             let joined = self.cost_join.note_gpu(frame_id, from_submit, cap);
             self.feed_joined(joined);
+        }
+        // L5: the render thread's learned m, once it learned one. An
+        // unchanged m costs the scheduler one compare.
+        if let Some(reserve) = self.wake.latch_reserve() {
+            self.scheduler
+                .observe(SchedulerEvent::LatchReserve(reserve));
         }
         #[cfg(feature = "metrics")]
         self.step
@@ -1425,9 +1431,11 @@ impl WindowTask {
     /// started it, when the scheduler had planned it for an instant and
     /// this wake was that instant's (the armed L(k) or backup deadline, or
     /// the tick a backup stood in for). Retry deadlines, registration
-    /// waits and frames an event started are not filed.
+    /// waits and frames an event started are not filed. A filed start
+    /// refreshes the learned reserve's floor on the wake slot (L5): two
+    /// percentiles of 32 buckets and one store.
     #[cfg(feature = "metrics")]
-    fn note_frame_start(&mut self, now: Instant) {
+    fn note_frame_start(&mut self, now: Instant, produce: &Produce) {
         use kui_frame::{FrameStart, WaitCause};
         let took = self.took;
         let Some((at, cause)) = self.planned else {
@@ -1443,6 +1451,13 @@ impl WindowTask {
             _ => return,
         };
         self.step.note_frame_start(start.0, start.1, now);
+        // The chain overflows its slot when L(k) is clamped to V(k).
+        let lateness = self.step.link_lateness();
+        self.wake.note_reserve_floor(kui_frame::reserve_floor(
+            lateness.frame_start(FrameStart::Latch),
+            lateness.frame_start(FrameStart::Tick),
+            produce.latch.at <= produce.info.begin,
+        ));
     }
 
     /// Link-slot wake note (`metrics`).

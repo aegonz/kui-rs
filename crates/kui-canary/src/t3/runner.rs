@@ -36,6 +36,7 @@ use super::latch::{JoinTotals, LATCH_STEADY_AFTER, LatchJoins, LatchSection};
 use super::load::{LoadedHost, default_threads};
 use super::plant::{Plant, PlantedStage};
 use super::pointer::{GridSweep, PointerSweep, pace_until};
+use super::reserve::ReserveSection;
 use super::resize::{RESIZE_INTERVAL, resize_size_at};
 use super::stages::InputStageSection;
 use super::startup::StartupSection;
@@ -235,6 +236,8 @@ struct DriverOutcome {
     latch_joins: LatchJoins,
     /// The primary window's show, visible report and first frame.
     startup: StartupSection,
+    /// The primary window's learned latch reserve when the interval ended.
+    latch_reserve: ReserveSection,
 }
 
 /// Open the script's window(s), measure, close them and report.
@@ -839,6 +842,7 @@ fn measure(
     };
     let secondary = secondary.map(|(section, _)| section);
     let display_depth = primary_timings.display_depth();
+    let latch_reserve = ReserveSection::new(&primary_timings.latch_reserve());
     let over = at_start.over_interval(&primary_timings, joins_at_steady);
     let present_mode = primary_timings.present_mode();
     let link_period = primary_timings.link_period();
@@ -868,6 +872,7 @@ fn measure(
         record_capacity,
         latch_joins: over.latch_joins,
         startup,
+        latch_reserve,
     })
 }
 
@@ -1731,6 +1736,7 @@ fn build_report(
             steady_from_ns(&outcome.interval_ns, outcome.latch_joins),
         ),
         startup: outcome.startup,
+        latch_reserve: outcome.latch_reserve,
     };
     let mut readings = ReplicaReadings::not_captured(NotCapturedReason::DriverLacksMeasurement);
     let scene_readings = windows.primary.readings();
@@ -2698,6 +2704,7 @@ mod tests {
             },
             latch_joins: LatchJoins::between(JoinTotals::default(), None, JoinTotals::default()),
             startup: StartupSection::new(None, None, &[], false),
+            latch_reserve: ReserveSection::default(),
         }
     }
 
