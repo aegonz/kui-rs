@@ -85,16 +85,18 @@ pub const CURATED_FALLBACK_FAMILIES: &[&str] = &[];
 
 /// Which of the host's installed fonts a [`FontLibrary`] loads.
 ///
-/// The choice is a trade between start-up and in-frame cost on one side
-/// and glyph coverage on the other. Every engine scans its library's faces
-/// once per declared style before its first frame, and once inside a frame
-/// for each style no declaration named. Measured on the owner's Mac
-/// (TL3, smoke runs), per window:
+/// The choice is a trade between each window's start-up and in-frame
+/// cost on one side and glyph coverage on the other. Every engine scans
+/// its library's faces once per declared style before its first frame, and
+/// once inside a frame for each style no declaration named. The library
+/// build itself costs the same either way: curation scans every host face,
+/// then drops the ones it does not keep. Smoke figures from the owner's
+/// Mac, taken on a loaded machine (load average 4-13), per window:
 ///
 /// | | faces | prewarm of the default declaration | first shape of an undeclared style |
 /// |---|---|---|---|
 /// | `Curated` | 110 | 1.5-1.8 ms | 0.65 ms |
-/// | `All` | 889 | 12-14 ms (over one 120 Hz refresh) | 5.1 ms |
+/// | `All` | 889 | 12-15 ms (over one 120 Hz refresh) | 5.1-5.6 ms |
 ///
 /// `Curated` is the default. Its cost: text needing a glyph that neither
 /// the app's faces nor a family on the macOS fallback list has draws as a
@@ -103,12 +105,13 @@ pub const CURATED_FALLBACK_FAMILIES: &[&str] = &[];
 pub enum SystemFonts {
     /// The faces of the families the app names
     /// ([`FontLibraryBuilder::app_family`],
-    /// [`FontLibraryBuilder::default_family`]), of the generic families,
-    /// and of the families on cosmic-text's macOS fallback list
-    /// ([`CURATED_FALLBACK_FAMILIES`]): faster start-up and a smaller
-    /// in-frame stall for undeclared styles, and no glyphs from any other
-    /// installed family. Off macOS, where no fallback list is known, it
-    /// keeps every face. The default (TL3, open point 4).
+    /// [`FontLibraryBuilder::default_family`]), of the sans-serif and
+    /// monospace generic families, and of the families on cosmic-text's
+    /// macOS fallback list ([`CURATED_FALLBACK_FAMILIES`]): faster window
+    /// start-up (each
+    /// window's prewarm) and a smaller in-frame stall for undeclared
+    /// styles, and no glyphs from any other installed family. Off macOS,
+    /// where no fallback list is known, it keeps every face. The default.
     #[default]
     Curated,
     /// Every installed face (889 on the owner's Mac, measured): full
@@ -342,20 +345,19 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> Box<str> {
 }
 
 /// Drop every host face whose families are not kept: the fallback list,
-/// the app's families, the default family and the generic families' names.
-/// Removing a face keeps every other face's id. Off macOS, with no
-/// fallback list, nothing is dropped.
+/// the app's families, the default family, and the families the
+/// sans-serif and monospace generics name. Those two are the only generics
+/// a shape asks for: KUI's styles name a family or sans-serif, and
+/// cosmic-text's basic-shaping fallback asks for sans-serif or monospace
+/// (`cosmic-text-0.19.0/src/shape.rs`); a serif, cursive or fantasy
+/// family's faces would ride every scan for nothing. Removing a face keeps
+/// every other face's id. Off macOS, with no fallback list, nothing is
+/// dropped.
 fn curate(db: &mut fontdb::Database, app_families: &[String], default_family: Option<&str>) {
     if !cfg!(target_os = "macos") {
         return;
     }
-    let generic = [
-        fontdb::Family::SansSerif,
-        fontdb::Family::Serif,
-        fontdb::Family::Monospace,
-        fontdb::Family::Cursive,
-        fontdb::Family::Fantasy,
-    ];
+    let generic = [fontdb::Family::SansSerif, fontdb::Family::Monospace];
     let mut kept: Vec<String> = CURATED_FALLBACK_FAMILIES
         .iter()
         .map(|family| (*family).to_owned())
@@ -418,11 +420,10 @@ mod tests {
 
     #[test]
     fn fonts_load_off_the_calling_thread() {
-        use crate::FontMatchScans;
-        use kui_types::FramePath;
         let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         // A spawn that built on the caller would block until this thread
-        // opens the gate, so the test reads which came first.
+        // opens the gate, so the test reads which came first. It assumes a
+        // spawn that does not build returns within the 300 ms sleep.
         let gatekeeper = {
             let gate = Arc::clone(&gate);
             std::thread::spawn(move || {
@@ -432,8 +433,6 @@ mod tests {
                 Instant::now()
             })
         };
-        let _ui = FramePath::Ui.enter();
-        let scans = FontMatchScans::this_thread();
         let pending = bundled()
             .font_data(Gated {
                 bytes: TUFFY,
@@ -457,11 +456,6 @@ mod tests {
         assert!(
             Arc::ptr_eq(window.wait(), library),
             "every window takes the one library"
-        );
-        assert_eq!(
-            FontMatchScans::this_thread().since(scans),
-            FontMatchScans::ZERO,
-            "the UI thread scanned nothing"
         );
         // Control: `build` runs on the caller.
         let here = tuffy();

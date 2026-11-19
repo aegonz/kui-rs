@@ -469,7 +469,10 @@ impl TextEngine {
 
     /// Font-match scans shapes made after [`Self::prewarm`]: styles no
     /// declaration named, each of which paid a scan inside a shape. The
-    /// first is warned about.
+    /// first is warned about. cosmic-text's match cache clears itself at
+    /// 256 keys, and the next miss of a declared style then scans again:
+    /// it is counted here and warned as undeclared too, so the count is of
+    /// in-frame scans, not strictly of undeclared styles.
     #[must_use]
     pub const fn undeclared_scans(&self) -> u32 {
         self.undeclared_scans
@@ -925,12 +928,14 @@ mod tests {
         }
     }
 
-    /// F5 (TL2's review): a hit here looks the key up twice (a `peek` to
+    /// The cache hit path: a hit here looks the key up twice (a `peek` to
     /// find the slot, a `get` to mark it used) where the old cache looks it
     /// up once, under its lock. This times both hit paths, per width lane,
     /// on one thread. Timed, so ignored by default; run it on a quiet
     /// machine with the bench profile:
     /// `cargo test --profile bench -p kui-text --lib -- --ignored --nocapture the_hit_path`.
+    /// With `KUI_TEXT_HIT_RATIO_MAX` set (say `1.0`), it fails when a
+    /// lane's engine/old ratio is over that bound; unset, it only prints.
     #[test]
     #[ignore = "timed: run on a quiet machine with the bench profile"]
     fn the_hit_path_against_the_old_cache() {
@@ -944,6 +949,9 @@ mod tests {
         let system = std::sync::Mutex::new(crate::TextSystem::with_bundled_fonts([TUFFY], "Tuffy"));
         let old = crate::ShapedTextCache::new();
         let style = TextStyle::default();
+        let bound: Option<f64> = std::env::var("KUI_TEXT_HIT_RATIO_MAX")
+            .ok()
+            .map(|max| max.parse().expect("KUI_TEXT_HIT_RATIO_MAX is a number"));
         let texts: Vec<String> = (0..256)
             .map(|index| format!("PX {:.2}", 100.0 + index as f64 * 0.37))
             .collect();
@@ -991,10 +999,13 @@ mod tests {
                     .shape_invocations,
                 0
             );
+            let ratio = new / legacy;
             println!(
-                "F5 hit {lane:>9}: engine {new:6.1} ns, old cache {legacy:6.1} ns, engine/old {:.2}",
-                new / legacy
+                "hit {lane:>9}: engine {new:6.1} ns, old cache {legacy:6.1} ns, engine/old {ratio:.2}"
             );
+            if let Some(max) = bound {
+                assert!(ratio <= max, "{lane}: engine/old {ratio:.2} is over {max}");
+            }
         }
     }
 }
