@@ -8,11 +8,12 @@
 use crate::harness::SceneEntry;
 
 pub mod quads;
+pub mod quads_timed;
 pub mod synthetic;
 
 /// Every registered scene.
 pub fn all() -> impl Iterator<Item = &'static SceneEntry> {
-    synthetic::SCENES.iter()
+    synthetic::SCENES.iter().chain(quads_timed::SCENES)
 }
 
 /// The scene called `name`.

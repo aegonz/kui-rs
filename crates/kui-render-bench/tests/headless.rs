@@ -138,6 +138,75 @@ fn no_timestamps_exit_code() {
     assert!(waits.is_some_and(|w| w > 0), "{report}");
 }
 
+/// R1a's quad scenes run through the harness: every frame timed by the
+/// harness's timestamps on the renderer's own pass, nothing allocated in the
+/// renderer's own region, wgpu's allocations counted apart. Needs the Metal
+/// adapter; never skipped.
+#[test]
+fn quad_scenes_are_timed_by_the_harness() {
+    for (scene, mode) in [("quads/1k/tick", "wait"), ("quads/145k/tick", "free")] {
+        let json = scratch(&format!("{}-{mode}.json", scene.replace('/', "-")));
+        let args = [
+            "run",
+            "--scene",
+            scene,
+            "--pace",
+            "back-to-back",
+            "--frames",
+            "60",
+            "--warmup",
+            "10",
+            "--mode",
+            mode,
+            "--no-probe",
+            "--json-out",
+            json.to_str().expect("utf-8 path"),
+        ];
+        let out = bench(&args, &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{scene} {mode}: {stderr}");
+        let report: Value =
+            serde_json::from_str(&std::fs::read_to_string(&json).expect("report")).expect("JSON");
+        let run = &report["runs"][0];
+        let gpu = &run["gpu"];
+        assert_eq!(run["format"], "Rgba8UnormSrgb", "{run}");
+        assert_eq!(run["rendered"].as_u64(), Some(60), "{run}");
+        assert_eq!(gpu["frames_timed"].as_u64(), Some(60), "{run}");
+        for fault in ["ts_degenerate", "ts_stale", "poll_errors"] {
+            assert_eq!(gpu[fault].as_u64(), Some(0), "{fault}: {run}");
+        }
+        assert!(gpu["frame_ms"]["p50"].as_f64().is_some_and(|ms| ms > 0.0));
+        assert_eq!(
+            run["own"]["allocs_per_frame_max"].as_u64(),
+            Some(0),
+            "{run}"
+        );
+        assert!(
+            run["wgpu"]["allocs_per_frame_mean"]
+                .as_f64()
+                .is_some_and(|n| n > 0.0),
+            "the renderer's wgpu facade reaches the bench's allocator: {run}"
+        );
+        assert!(
+            run["cpu_us"]["submit"].is_null(),
+            "the renderer submits itself: {run}"
+        );
+        for phase in ["delta", "poll", "apply", "encode+submit"] {
+            assert!(
+                run["cpu_us"][phase]["n"].as_u64() == Some(60),
+                "{phase}: {run}"
+            );
+        }
+    }
+    // kui-render draws only into its own sRGB target.
+    let out = bench(
+        &["run", "--scene", "quads/1k/static", "--format", "unorm"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("sRGB retained target"));
+}
+
 #[test]
 fn refuses_a_window_and_bad_arguments_without_exit_code_two() {
     let out = bench(&["run", "--scene", "synthetic/clear", "--window"], &[]);
@@ -155,7 +224,15 @@ fn refuses_a_window_and_bad_arguments_without_exit_code_two() {
     let list = bench(&["list"], &[]);
     assert_eq!(list.status.code(), Some(0));
     let names = String::from_utf8_lossy(&list.stdout);
-    for name in ["synthetic/clear", "synthetic/fill", "synthetic/overrun"] {
+    for name in [
+        "synthetic/clear",
+        "synthetic/fill",
+        "synthetic/overrun",
+        "quads/1k/static",
+        "quads/1k/tick",
+        "quads/145k/static",
+        "quads/145k/tick",
+    ] {
         assert!(names.contains(name), "{names}");
     }
     // The chart rows are named now and refused until R6a builds them.
@@ -242,6 +319,8 @@ fn preflight_refuses_a_locked_screen_or_a_busy_gpu() {
     if cfg!(target_os = "macos") {
         assert!(run["gpu_util_before_pct"].is_u64(), "{run}");
         assert!(run["gpu_util_after_pct"].is_u64(), "{run}");
+        assert!(run["gpu_util_during_pct"].is_array(), "{run}");
+        assert_eq!(run["thread_class"], "user-interactive", "{run}");
     }
 }
 

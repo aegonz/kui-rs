@@ -404,7 +404,8 @@ fn load_average() -> Option<f64> {
     text.split_whitespace().find_map(|word| word.parse().ok())
 }
 
-/// The bench binary; returns its exit code, 2 without an adapter.
+/// The binary's `acceptance` subcommand; returns its exit code, 2 without
+/// an adapter.
 ///
 /// It runs every scene and phase paced (sleeping, then spinning) and back
 /// to back, one line each on stdout. `--frames=N` sets the measured frames

@@ -233,6 +233,14 @@ pub struct Counters {
     pub invalid_gpu_times: u64,
 }
 
+/// Whose timestamps a frame's pass writes.
+enum PassTiming<'a> {
+    /// The window's own timer's, when it has one.
+    Own,
+    /// The caller's, or none.
+    External(Option<wgpu::RenderPassTimestampWrites<'a>>),
+}
+
 /// One window's renderer.
 pub struct WindowRenderer {
     shared: Arc<DeviceShared>,
@@ -434,6 +442,29 @@ impl WindowRenderer {
         target: &RetainedTarget,
         before: impl FnOnce(&mut wgpu::CommandEncoder),
     ) -> FrameReport {
+        self.draw(target, before, PassTiming::Own).0
+    }
+
+    /// As [`Self::render_full`], timed by the caller: the frame's pass
+    /// writes `timestamps` (the caller's query set) instead of this
+    /// window's own timer, which records nothing for the frame, and the
+    /// frame's submission index comes back with its report (`None` when
+    /// nothing was submitted). For an external timer: the bench's harness,
+    /// which resolves the timestamps once that submission is complete.
+    pub fn render_full_timed(
+        &mut self,
+        target: &RetainedTarget,
+        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) -> (FrameReport, Option<wgpu::SubmissionIndex>) {
+        self.draw(target, |_| {}, PassTiming::External(timestamps))
+    }
+
+    fn draw(
+        &mut self,
+        target: &RetainedTarget,
+        before: impl FnOnce(&mut wgpu::CommandEncoder),
+        timing: PassTiming<'_>,
+    ) -> (FrameReport, Option<wgpu::SubmissionIndex>) {
         let _own = AllocRegion::Own.enter();
         self.begin();
         let frame = self.frame;
@@ -443,7 +474,7 @@ impl WindowRenderer {
         };
         if self.lost {
             report.device_lost = true;
-            return report;
+            return (report, None);
         }
         let Self {
             shared,
@@ -491,14 +522,17 @@ impl WindowRenderer {
             &shared.kinds.quad_flat,
             bind_group,
             draws,
-            timer.as_ref().map(|timer| timer.writes(frame)),
+            match timing {
+                PassTiming::Own => timer.as_ref().map(|timer| timer.writes(frame)),
+                PassTiming::External(writes) => writes,
+            },
         );
         report.draws = draws.len() as u32;
         let index = gpu::submit(shared, encoder);
-        uploader.end_frame(index);
+        uploader.end_frame(index.clone());
         self.frame += 1;
         self.frame_begun = false;
-        report
+        (report, Some(index))
     }
 
     /// Every counter so far.

@@ -57,6 +57,11 @@ pub trait Scene {
     /// Produce one frame. A frame that submits nothing counts as not
     /// rendered (idle renders nothing).
     fn frame(&mut self, cx: &mut FrameCx<'_>);
+    /// The format the scene draws into when its renderer fixes it rather
+    /// than the [`OpenCx`] (the report names this one).
+    fn drawn_format(&self) -> Option<wgpu::TextureFormat> {
+        None
+    }
 }
 
 /// One `--scene` entry. Scene modules list theirs; `scenes::all` joins them.
@@ -94,10 +99,12 @@ pub struct FrameCx<'a> {
     phases: [(&'static str, f32); MAX_PHASES],
     n_phases: usize,
     last: Instant,
-    submit_us: f32,
+    submit_us: Option<f32>,
     /// Time spent in the bench's own work inside the frame call (the
     /// bracket's sentinels, a same-submit resolve).
     measure: Duration,
+    /// `measure` at the last mark.
+    measure_at_mark: Duration,
     index: Option<wgpu::SubmissionIndex>,
 }
 
@@ -118,14 +125,16 @@ impl<'a> FrameCx<'a> {
     }
 
     /// End the CPU phase `phase`, which ran since the frame started or since
-    /// the previous mark.
+    /// the previous mark, less the bench's own work inside it.
     pub fn mark(&mut self, phase: &'static str) {
         let now = Instant::now();
         if self.n_phases < MAX_PHASES {
-            self.phases[self.n_phases] = (phase, us(now - self.last));
+            let bench = self.measure.saturating_sub(self.measure_at_mark);
+            self.phases[self.n_phases] = (phase, us((now - self.last).saturating_sub(bench)));
             self.n_phases += 1;
         }
         self.last = now;
+        self.measure_at_mark = self.measure;
     }
 
     /// Submit the frame, bracketed.
@@ -149,7 +158,7 @@ impl<'a> FrameCx<'a> {
             let _wgpu = Region::Wgpu.enter();
             self.queue.submit(commands.into_iter().chain(resolve))
         };
-        self.submit_us = us(start.elapsed());
+        self.submit_us = Some(us(start.elapsed()));
         self.after_submit(index.clone());
         index
     }
@@ -178,6 +187,26 @@ impl<'a> FrameCx<'a> {
     }
 }
 
+/// The scheduling class the run thread asks for before its frames.
+///
+/// The wake-cost study's thread-class arms (R1w) add their classes here.
+/// Its per-frame readings (the core a frame starts on) belong at the
+/// frame's start in [`run`], beside [`FrameRec::late_us`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadClass {
+    /// `QOS_CLASS_USER_INTERACTIVE`, as the product's frame-path threads
+    /// and the prototype's headless run ask.
+    UserInteractive,
+}
+
+impl ThreadClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UserInteractive => "user-interactive",
+        }
+    }
+}
+
 /// One run's settings.
 #[derive(Clone, Copy, Debug)]
 pub struct RunSpec {
@@ -186,6 +215,7 @@ pub struct RunSpec {
     pub frames: usize,
     pub warmup: usize,
     pub placement: Placement,
+    pub thread: ThreadClass,
 }
 
 /// One measured frame.
@@ -196,7 +226,8 @@ pub struct FrameRec {
     pub cpu_us: [Option<f32>; MAX_PHASES],
     /// The scene's whole frame call, less [`Self::measure_us`].
     pub frame_us: f32,
-    pub submit_us: f32,
+    /// `None` for a renderer that submits itself.
+    pub submit_us: Option<f32>,
     /// The bench's own work inside the frame call (sentinels, a same-submit
     /// resolve), left out of `frame_us`.
     pub measure_us: f32,
@@ -242,6 +273,9 @@ pub struct RunResult {
     /// frame, in percent ([`crate::preflight::gpu_util`]).
     pub gpu_util_before: Option<u32>,
     pub gpu_util_after: Option<u32>,
+    /// Its readings during the frames, one per
+    /// [`crate::preflight::DURING_GAP`], the run's own work included.
+    pub gpu_util_during: Vec<u32>,
     pub locks: Vec<LockState>,
 }
 
@@ -402,9 +436,11 @@ impl Loop {
 
 /// Run `spec` on `scene`, with the clock probe before and after when given.
 ///
-/// The calling thread is raised to user-interactive QoS and stays there.
+/// The calling thread asks for `spec.thread`'s class and stays in it.
 pub fn run(scene: &mut dyn Scene, spec: &RunSpec, mut probe: Option<&mut Probe>) -> RunResult {
-    user_interactive();
+    match spec.thread {
+        ThreadClass::UserInteractive => user_interactive(),
+    }
     let (device, queue) = (scene.device().clone(), scene.queue().clone());
     let passes = scene.passes();
     let slots = match spec.mode {
@@ -434,6 +470,7 @@ pub fn run(scene: &mut dyn Scene, spec: &RunSpec, mut probe: Option<&mut Probe>)
     };
     let mut pacer = Pacer::new(spec.pace);
     let nominal_hz = spec.pace.target_hz().unwrap_or(NOMINAL_HZ);
+    let sampler = crate::preflight::UtilSampler::start(crate::preflight::DURING_GAP);
 
     for f in 0..total {
         if f == spec.warmup {
@@ -447,7 +484,7 @@ pub fn run(scene: &mut dyn Scene, spec: &RunSpec, mut probe: Option<&mut Probe>)
             pacer.start_measuring();
         }
         let Start { late, .. } = pacer.wait_next();
-        let before = Snapshot::take();
+        let before = Snapshot::now();
         state.claim_slot(f);
         let start = Instant::now();
         let mut cx = FrameCx {
@@ -461,8 +498,9 @@ pub fn run(scene: &mut dyn Scene, spec: &RunSpec, mut probe: Option<&mut Probe>)
             phases: [("", 0.0); MAX_PHASES],
             n_phases: 0,
             last: start,
-            submit_us: 0.0,
+            submit_us: None,
             measure: Duration::ZERO,
+            measure_at_mark: Duration::ZERO,
             index: None,
         };
         {
@@ -480,13 +518,14 @@ pub fn run(scene: &mut dyn Scene, spec: &RunSpec, mut probe: Option<&mut Probe>)
         rec.submit_us = submit_us;
         state.record_marks(f, &marks[..n_marks]);
         state.settle(f, index);
-        let delta = Snapshot::take().since(&before);
+        let delta = Snapshot::now().since(before);
         let rec = &mut state.recs[f];
         rec.own = delta.region(Region::Own);
         rec.wgpu = delta.region(Region::Wgpu);
         rec.measure = delta.region(Region::Measure);
     }
     let effective = pacer.effective();
+    let gpu_util_during = sampler.finish();
     state.drain();
     let probe_after_us = probe.and_then(|p| p.measure(&state.device, &state.queue));
     let gpu_util_after = crate::preflight::gpu_util();
@@ -508,6 +547,7 @@ pub fn run(scene: &mut dyn Scene, spec: &RunSpec, mut probe: Option<&mut Probe>)
         load_after: load_average(),
         gpu_util_before,
         gpu_util_after,
+        gpu_util_during,
         locks,
     }
 }
@@ -534,10 +574,10 @@ fn wait_for(device: &wgpu::Device, index: wgpu::SubmissionIndex) {
     });
 }
 
-/// Run the calling thread at user-interactive QoS, as the product's drawing
-/// thread and the prototype's headless run do, so a loaded machine delays
-/// its wake-ups no more than it delays theirs. Once per run, off the frame
-/// path; a failure leaves the thread as it was.
+/// Run the calling thread at user-interactive QoS ([`ThreadClass`]), as the
+/// product's drawing thread and the prototype's headless run do, so a
+/// loaded machine delays its wake-ups no more than it delays theirs. Once
+/// per run, off the frame path; a failure leaves the thread as it was.
 fn user_interactive() {
     #[cfg(target_os = "macos")]
     // SAFETY: changes only the calling thread's QoS class; no pointers.
