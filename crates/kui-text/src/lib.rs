@@ -16,6 +16,9 @@
 //! engine hands over ([`RasterFonts`]) with a [`GlyphRasterizer`] of its
 //! own. The `engine_api_gate` test fails when a public item outside
 //! `internal` names a lock, apart from the old core's allowlisted ones.
+//! The library is built on its own thread ([`FontLibraryBuilder::spawn`]),
+//! and each engine prewarms the styles the app declares
+//! ([`TextEngine::prewarm`]) before its first frame.
 //!
 //! It must never depend on `kui`, the view tree, the renderer, wgpu, winit
 //! or a window. The GPU glyph atlas, glyph uploads, text vertices and the
@@ -26,6 +29,7 @@
 //! dependency rule.
 
 mod buffer_cache;
+mod builder;
 mod counters;
 mod engine;
 mod family;
@@ -35,6 +39,8 @@ mod match_ledger;
 mod measurer;
 #[cfg(feature = "incremental-oracle")]
 mod oracle;
+mod prewarm;
+mod qos;
 mod raster;
 mod raster_cache;
 mod separators;
@@ -43,13 +49,18 @@ mod style;
 mod system;
 
 pub use buffer_cache::{GlyphRun, PositionedGlyph, ShapedText};
+pub use builder::{
+    CURATED_FALLBACK_FAMILIES, FONTS_THREAD, FontLibraryBuilder, LibraryBuild, PendingLibrary,
+    SystemFonts,
+};
 pub use counters::TextCounters;
 pub(crate) use counters::note_shape;
 pub use engine::{StyleId, TextEngine};
 pub use family::FontFamily;
 pub use font_match_scans::FontMatchScans;
-pub use library::{FamilyStatus, FontLibrary, FontLibraryBuilder};
+pub use library::{FamilyStatus, FontLibrary};
 pub use measurer::{TextMeasurer, TextMetrics};
+pub use prewarm::{FontSpec, PrewarmReport, SHAPE_PLAN_CACHE_LIMIT, StylePrewarm};
 pub use raster::{FaceKey, GlyphRasterizer, RasterFont, RasterFonts, RasterImage};
 pub use raster_cache::{GlyphRasterCache, RasterCacheStats, RasterizedGlyph};
 pub(crate) use shaped_text_cache::shape_cached;

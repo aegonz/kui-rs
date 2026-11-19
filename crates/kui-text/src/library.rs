@@ -12,12 +12,16 @@
 //! Loading into one engine would make its ids diverge from the others', so
 //! an engine has no font load of its own.
 //!
+//! The library is built by a [`FontLibraryBuilder`], on a thread of its own
+//! when the host starts ([`FontLibraryBuilder::spawn`]).
+//!
 //! [`TextEngine`]: crate::TextEngine
 
 use std::sync::Arc;
 
 use cosmic_text::FontSystem as CosmicFontSystem;
 
+use crate::builder::{FontLibraryBuilder, LibraryBuild};
 use crate::family::FontFamily;
 
 /// Whether a family names a face in a font library.
@@ -36,9 +40,24 @@ pub struct FontLibrary {
     pub(crate) db: fontdb::Database,
     locale: String,
     generation: u64,
+    build: LibraryBuild,
 }
 
 impl FontLibrary {
+    /// A built library: `db` and `locale` as built, at generation 0.
+    pub(crate) const fn from_parts(
+        db: fontdb::Database,
+        locale: String,
+        build: LibraryBuild,
+    ) -> Self {
+        Self {
+            db,
+            locale,
+            generation: 0,
+            build,
+        }
+    }
+
     /// A builder with no fonts.
     #[must_use]
     pub fn builder() -> FontLibraryBuilder {
@@ -79,6 +98,13 @@ impl FontLibrary {
         self.db.len()
     }
 
+    /// How the library was built: which host fonts, how long, on which
+    /// thread. A later [`Self::load_font`] does not change it.
+    #[must_use]
+    pub const fn build_info(&self) -> &LibraryBuild {
+        &self.build
+    }
+
     /// A cosmic-text font system over a clone of this library's database:
     /// the face ids are this library's.
     pub(crate) fn font_system(&self) -> CosmicFontSystem {
@@ -96,88 +122,6 @@ pub(crate) fn family_status(db: &fontdb::Database, family: FontFamily) -> Family
         FamilyStatus::Installed
     } else {
         FamilyStatus::Missing
-    }
-}
-
-/// Builds a [`FontLibrary`]: the host's fonts, bundled font data, or both.
-#[derive(Default)]
-pub struct FontLibraryBuilder {
-    system_fonts: bool,
-    fonts: Vec<fontdb::Source>,
-    default_family: Option<String>,
-    locale: Option<String>,
-}
-
-impl FontLibraryBuilder {
-    /// Load the host's installed fonts, with cosmic-text's default generic
-    /// families and the host's locale: the font setup of `TextSystem::new`.
-    #[must_use]
-    pub fn system_fonts(mut self) -> Self {
-        self.system_fonts = true;
-        self
-    }
-
-    /// Load the faces in `data` (a `&'static [u8]` from `include_bytes!` is
-    /// not copied). Data that holds no face is skipped.
-    #[must_use]
-    pub fn font_data(mut self, data: impl AsRef<[u8]> + Send + Sync + 'static) -> Self {
-        self.fonts.push(fontdb::Source::Binary(Arc::new(data)));
-        self
-    }
-
-    /// Point every generic family (sans-serif, serif, monospace, cursive,
-    /// fantasy) at `family`, so text with no family and any family no face
-    /// names resolve to it: with no system fonts, the only fallback.
-    #[must_use]
-    pub fn default_family(mut self, family: &str) -> Self {
-        self.default_family = Some(family.to_owned());
-        self
-    }
-
-    /// The locale fallback ordering follows. Default: the host's with system
-    /// fonts, else `en-US`, so a bundled-font library shapes alike on every
-    /// machine.
-    #[must_use]
-    pub fn locale(mut self, locale: &str) -> Self {
-        self.locale = Some(locale.to_owned());
-        self
-    }
-
-    /// The library. In debug builds, asserts it holds a face: cosmic-text
-    /// panics at the first shape against an empty database.
-    #[must_use]
-    pub fn build(self) -> FontLibrary {
-        let (host_locale, mut db) = if self.system_fonts {
-            // `FontSystem::new` scans the host's fonts, sets cosmic's generic
-            // families and reads the host's locale; nothing else of it is kept.
-            let (locale, db) = CosmicFontSystem::new().into_locale_and_db();
-            (Some(locale), db)
-        } else {
-            (None, fontdb::Database::new())
-        };
-        for source in self.fonts {
-            db.load_font_source(source);
-        }
-        if let Some(family) = &self.default_family {
-            db.set_sans_serif_family(family);
-            db.set_serif_family(family);
-            db.set_monospace_family(family);
-            db.set_cursive_family(family);
-            db.set_fantasy_family(family);
-        }
-        debug_assert!(
-            !db.is_empty(),
-            "FontLibrary: no face loaded; cosmic-text would panic at the first shape"
-        );
-        let locale = self
-            .locale
-            .or(host_locale)
-            .unwrap_or_else(|| "en-US".to_owned());
-        FontLibrary {
-            db,
-            locale,
-            generation: 0,
-        }
     }
 }
 

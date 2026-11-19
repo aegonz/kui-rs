@@ -679,7 +679,7 @@ pub(crate) fn caret_x_in_line<'a>(
 /// than an `Advanced` one. An ellipsized single-line miss shapes one buffer
 /// per width probe (the full text, the ellipsis, then a binary search over
 /// the graphemes, about log2 of their count), and pays that per probe.
-fn text_style_to_attrs(style: &TextStyle) -> Attrs<'static> {
+pub(crate) fn text_style_to_attrs(style: &TextStyle) -> Attrs<'static> {
     let family = match style.shape.family {
         Some(family) => Family::Name(family.name()),
         None => Family::SansSerif,

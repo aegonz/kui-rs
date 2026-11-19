@@ -1,0 +1,574 @@
+//! Building a [`FontLibrary`], off the frame threads.
+//!
+//! [`FontLibraryBuilder::spawn`] builds the library on a `kui-fonts` thread
+//! at user-initiated QoS (a window's first frame waits on it) while the
+//! host makes its GPU device, and each window's UI thread takes it with
+//! [`PendingLibrary::wait`] before its first frame. The build is measured
+//! once ([`FontLibrary::build_info`]). This is start-up code: it reads the
+//! clock and waits on a once-cell, which the engine's own files may not
+//! (`engine_api_gate`).
+
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use cosmic_text::FontSystem as CosmicFontSystem;
+
+use crate::library::FontLibrary;
+use crate::qos;
+
+/// The name of the thread [`FontLibraryBuilder::spawn`] builds on.
+pub const FONTS_THREAD: &str = "kui-fonts";
+
+/// The families on cosmic-text 0.19.0's macOS fallback list, whose faces
+/// [`SystemFonts::Curated`] keeps.
+///
+/// The list is `cosmic-text-0.19.0/src/font/fallback/macos.rs`'s: the
+/// common list, then every script's, for every locale; `.LastResort` is
+/// forbidden there and left out. A test checks it against cosmic's own, so
+/// an upgrade that changes it fails.
+#[cfg(target_os = "macos")]
+pub const CURATED_FALLBACK_FAMILIES: &[&str] = &[
+    ".SF NS",
+    "Menlo",
+    "Apple Color Emoji",
+    "Geneva",
+    "Arial Unicode MS",
+    "Hiragino Sans",
+    "Apple SD Gothic Neo",
+    "PingFang HK",
+    "PingFang TC",
+    "PingFang SC",
+    "Noto Sans Adlam",
+    "Geeza Pro",
+    "Noto Sans Armenian",
+    "Bangla Sangam MN",
+    "Noto Sans Buhid",
+    "Euphemia UCAS",
+    "Noto Sans Chakma",
+    "Devanagari Sangam MN",
+    "Kefa",
+    "Noto Sans Gothic",
+    "Grantha Sangam MN",
+    "Gujarati Sangam MN",
+    "Gurmukhi Sangam MN",
+    "Noto Sans Hanunoo",
+    "Arial",
+    "Noto Sans Javanese",
+    "Noto Sans Kannada",
+    "Khmer Sangam MN",
+    "Lao Sangam MN",
+    "Malayalam Sangam MN",
+    "Noto Sans Mongolian",
+    "Noto Sans Myanmar",
+    "Noto Sans Oriya",
+    "Sinhala Sangam MN",
+    "Noto Sans Syriac",
+    "Noto Sans Tagalog",
+    "Noto Sans Tagbanwa",
+    "Noto Sans Tai Le",
+    "Noto Sans Tai Tham",
+    "Noto Sans Tai Viet",
+    "InaiMathi",
+    "Telugu Sangam MN",
+    "Noto Sans Thaana",
+    "Ayuthaya",
+    "Kailasa",
+    "Noto Sans Tifinagh",
+    "Noto Sans Vai",
+    "Noto Sans Yi",
+];
+
+/// The families [`SystemFonts::Curated`] keeps for fallback: none off
+/// macOS, where it keeps only the app's families and the generic ones.
+#[cfg(not(target_os = "macos"))]
+pub const CURATED_FALLBACK_FAMILIES: &[&str] = &[];
+
+/// Which of the host's installed fonts a [`FontLibrary`] loads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SystemFonts {
+    /// Every installed face (889 on the owner's Mac, measured): full
+    /// fallback coverage, and a font-match scan per style that walks them
+    /// all. The default until the owner chooses (open point 4).
+    #[default]
+    All,
+    /// The faces of the families the app names
+    /// ([`FontLibraryBuilder::app_family`],
+    /// [`FontLibraryBuilder::default_family`]), of the generic families,
+    /// and of the families on cosmic-text's fallback list
+    /// ([`CURATED_FALLBACK_FAMILIES`]): a shorter scan, and no fallback to
+    /// any other installed family.
+    Curated,
+    /// No host font: only the font data the app bundles.
+    None,
+}
+
+/// How a [`FontLibrary`] was built, measured once by the thread that built
+/// it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LibraryBuild {
+    /// Which host fonts it loaded.
+    pub system_fonts: SystemFonts,
+    /// The whole build.
+    pub elapsed: Duration,
+    /// Of which, the host font scan: directory walk and face parse.
+    pub system_scan: Duration,
+    /// Of which, dropping the faces [`SystemFonts::Curated`] does not keep.
+    pub curate: Duration,
+    /// Host faces the scan found.
+    pub system_faces: usize,
+    /// Faces the library holds: the host faces kept and the bundled ones.
+    pub faces: usize,
+    /// The building thread's name: [`FONTS_THREAD`] for
+    /// [`FontLibraryBuilder::spawn`].
+    pub thread_name: Option<Box<str>>,
+    /// Whether that thread ran at user-initiated QoS (macOS only).
+    pub user_initiated: bool,
+}
+
+/// Builds a [`FontLibrary`]: the host's fonts, bundled font data, or both.
+pub struct FontLibraryBuilder {
+    system: SystemFonts,
+    fonts: Vec<fontdb::Source>,
+    app_families: Vec<String>,
+    default_family: Option<String>,
+    locale: Option<String>,
+}
+
+/// No host font: a library of bundled data is the same on every machine.
+/// An app's library names its choice ([`SystemFonts::default`] is `All`).
+impl Default for FontLibraryBuilder {
+    fn default() -> Self {
+        Self {
+            system: SystemFonts::None,
+            fonts: Vec::new(),
+            app_families: Vec::new(),
+            default_family: None,
+            locale: None,
+        }
+    }
+}
+
+impl FontLibraryBuilder {
+    /// Load the host's installed fonts, all of them or the curated set,
+    /// with cosmic-text's default generic families and the host's locale:
+    /// the font setup of `TextSystem::new`.
+    #[must_use]
+    pub fn system_fonts(mut self, fonts: SystemFonts) -> Self {
+        self.system = fonts;
+        self
+    }
+
+    /// An installed family the app names: [`SystemFonts::Curated`] keeps
+    /// its faces.
+    #[must_use]
+    pub fn app_family(mut self, family: &str) -> Self {
+        self.app_families.push(family.to_owned());
+        self
+    }
+
+    /// Load the faces in `data` (a `&'static [u8]` from `include_bytes!` is
+    /// not copied). Data that holds no face is skipped.
+    #[must_use]
+    pub fn font_data(mut self, data: impl AsRef<[u8]> + Send + Sync + 'static) -> Self {
+        self.fonts.push(fontdb::Source::Binary(Arc::new(data)));
+        self
+    }
+
+    /// Point every generic family (sans-serif, serif, monospace, cursive,
+    /// fantasy) at `family`, so text with no family and any family no face
+    /// names resolve to it: with no system fonts, the only fallback.
+    /// [`SystemFonts::Curated`] keeps its faces.
+    #[must_use]
+    pub fn default_family(mut self, family: &str) -> Self {
+        self.default_family = Some(family.to_owned());
+        self
+    }
+
+    /// The locale fallback ordering follows. Default: the host's with system
+    /// fonts, else `en-US`, so a bundled-font library shapes alike on every
+    /// machine.
+    #[must_use]
+    pub fn locale(mut self, locale: &str) -> Self {
+        self.locale = Some(locale.to_owned());
+        self
+    }
+
+    /// The library, built on the calling thread. In debug builds, asserts
+    /// it holds a face: cosmic-text panics at the first shape against an
+    /// empty database.
+    #[must_use]
+    pub fn build(self) -> FontLibrary {
+        let started = Instant::now();
+        let (host_locale, mut db) = if self.system == SystemFonts::None {
+            (None, fontdb::Database::new())
+        } else {
+            // `FontSystem::new` scans the host's fonts, sets cosmic's generic
+            // families and reads the host's locale; nothing else of it is kept.
+            let (locale, db) = CosmicFontSystem::new().into_locale_and_db();
+            (Some(locale), db)
+        };
+        let system_scan = started.elapsed();
+        let system_faces = db.len();
+        let curate = if self.system == SystemFonts::Curated {
+            let curating = Instant::now();
+            curate(&mut db, &self.app_families, self.default_family.as_deref());
+            curating.elapsed()
+        } else {
+            Duration::ZERO
+        };
+        for source in self.fonts {
+            db.load_font_source(source);
+        }
+        if let Some(family) = &self.default_family {
+            db.set_sans_serif_family(family);
+            db.set_serif_family(family);
+            db.set_monospace_family(family);
+            db.set_cursive_family(family);
+            db.set_fantasy_family(family);
+        }
+        debug_assert!(
+            !db.is_empty(),
+            "FontLibrary: no face loaded; cosmic-text would panic at the first shape"
+        );
+        let locale = self
+            .locale
+            .or(host_locale)
+            .unwrap_or_else(|| "en-US".to_owned());
+        let build = LibraryBuild {
+            system_fonts: self.system,
+            elapsed: started.elapsed(),
+            system_scan,
+            curate,
+            system_faces,
+            faces: db.len(),
+            thread_name: std::thread::current().name().map(Box::from),
+            user_initiated: qos::current_thread_is_user_initiated(),
+        };
+        FontLibrary::from_parts(db, locale, build)
+    }
+
+    /// Build the library on a new [`FONTS_THREAD`] thread at user-initiated
+    /// QoS and return at once: the one call a host makes at start-up, before
+    /// it creates its GPU device. Each window's UI thread then takes the
+    /// library with [`PendingLibrary::wait`] before its first frame.
+    ///
+    /// # Panics
+    ///
+    /// When the thread cannot be spawned, as `std::thread::spawn` does.
+    #[must_use]
+    pub fn spawn(self) -> PendingLibrary {
+        let slot: Arc<OnceLock<BuildResult>> = Arc::default();
+        let filled = Arc::clone(&slot);
+        std::thread::Builder::new()
+            .name(FONTS_THREAD.to_owned())
+            .spawn(move || {
+                if !qos::set_current_thread_user_initiated() {
+                    tracing::debug!("the kui-fonts thread keeps its default QoS class");
+                }
+                let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.build()))
+                    .map(Arc::new)
+                    .map_err(|payload| panic_message(payload.as_ref()));
+                let _ = filled.set(built);
+            })
+            .expect("spawn the kui-fonts thread");
+        PendingLibrary { slot }
+    }
+}
+
+/// A finished build: the library, or the message of the panic that ended it.
+type BuildResult = Result<Arc<FontLibrary>, Box<str>>;
+
+/// A [`FontLibrary`] being built on the [`FONTS_THREAD`] thread
+/// ([`FontLibraryBuilder::spawn`]). Cheap to clone: each window holds one.
+#[derive(Clone)]
+pub struct PendingLibrary {
+    slot: Arc<OnceLock<BuildResult>>,
+}
+
+impl PendingLibrary {
+    /// The library, once built: blocks until the build ends. A window's
+    /// UI thread calls it before its first frame.
+    ///
+    /// # Panics
+    ///
+    /// When the build panicked, with that panic's message.
+    pub fn wait(&self) -> &Arc<FontLibrary> {
+        match self.slot.wait() {
+            Ok(library) => library,
+            Err(message) => panic!("the font library build panicked: {message}"),
+        }
+    }
+
+    /// The library if it is built, without blocking. `None` while it is
+    /// being built, and for good when the build panicked
+    /// ([`Self::wait`] says why).
+    #[must_use]
+    pub fn try_get(&self) -> Option<&Arc<FontLibrary>> {
+        self.slot.get().and_then(|built| built.as_ref().ok())
+    }
+}
+
+impl std::fmt::Debug for PendingLibrary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingLibrary")
+            .field("built", &self.slot.get().is_some())
+            .finish()
+    }
+}
+
+/// A panic payload's message.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> Box<str> {
+    payload
+        .downcast_ref::<&str>()
+        .map(|message| Box::from(*message))
+        .or_else(|| {
+            payload
+                .downcast_ref::<String>()
+                .map(|message| Box::from(message.as_str()))
+        })
+        .unwrap_or_else(|| Box::from("a panic with no message"))
+}
+
+/// Drop every host face whose families are not kept: the fallback list,
+/// the app's families, the default family and the generic families' names.
+/// Removing a face keeps every other face's id.
+fn curate(db: &mut fontdb::Database, app_families: &[String], default_family: Option<&str>) {
+    let generic = [
+        fontdb::Family::SansSerif,
+        fontdb::Family::Serif,
+        fontdb::Family::Monospace,
+        fontdb::Family::Cursive,
+        fontdb::Family::Fantasy,
+    ];
+    let mut kept: Vec<String> = CURATED_FALLBACK_FAMILIES
+        .iter()
+        .map(|family| (*family).to_owned())
+        .chain(app_families.iter().cloned())
+        .chain(default_family.map(str::to_owned))
+        .chain(
+            generic
+                .iter()
+                .map(|family| db.family_name(family).to_owned()),
+        )
+        .collect();
+    kept.sort_unstable();
+    kept.dedup();
+    let dropped: Vec<fontdb::ID> = db
+        .faces()
+        .filter(|face| {
+            !face
+                .families
+                .iter()
+                .any(|(name, _)| kept.iter().any(|family| family.eq_ignore_ascii_case(name)))
+        })
+        .map(|face| face.id)
+        .collect();
+    for id in dropped {
+        db.remove_face(id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::tests::{TUFFY, tuffy};
+
+    /// Font data whose bytes are held back until a gate opens: the build
+    /// that reads it blocks there.
+    struct Gated {
+        bytes: &'static [u8],
+        gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl AsRef<[u8]> for Gated {
+        fn as_ref(&self) -> &[u8] {
+            let (open, opened) = &*self.gate;
+            let mut open = open.lock().expect("gate");
+            while !*open {
+                open = opened.wait(open).expect("gate");
+            }
+            self.bytes
+        }
+    }
+
+    /// Font data that panics when read.
+    struct Exploding;
+
+    impl AsRef<[u8]> for Exploding {
+        fn as_ref(&self) -> &[u8] {
+            panic!("no font here")
+        }
+    }
+
+    #[test]
+    fn fonts_load_off_the_calling_thread() {
+        use crate::FontMatchScans;
+        use kui_types::FramePath;
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        // A spawn that built on the caller would block until this thread
+        // opens the gate, so the test reads which came first.
+        let gatekeeper = {
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                *gate.0.lock().expect("gate") = true;
+                gate.1.notify_all();
+                Instant::now()
+            })
+        };
+        let _ui = FramePath::Ui.enter();
+        let scans = FontMatchScans::this_thread();
+        let pending = FontLibrary::builder()
+            .font_data(Gated {
+                bytes: TUFFY,
+                gate: Arc::clone(&gate),
+            })
+            .default_family("Tuffy")
+            .spawn();
+        let returned = Instant::now();
+        assert!(pending.try_get().is_none(), "the build waits on the gate");
+        let opened = gatekeeper.join().expect("gatekeeper");
+        assert!(
+            returned < opened,
+            "spawn returned before the build could end"
+        );
+        let library = pending.wait();
+        let build = library.build_info();
+        assert_eq!(build.thread_name.as_deref(), Some(FONTS_THREAD));
+        assert_eq!((build.system_fonts, build.faces), (SystemFonts::None, 1));
+        assert!(build.elapsed > Duration::ZERO);
+        let window = pending.clone();
+        assert!(
+            Arc::ptr_eq(window.wait(), library),
+            "every window takes the one library"
+        );
+        assert_eq!(
+            FontMatchScans::this_thread().since(scans),
+            FontMatchScans::ZERO,
+            "the UI thread scanned nothing"
+        );
+        // Control: `build` runs on the caller.
+        let here = tuffy();
+        assert_eq!(
+            here.build_info().thread_name.as_deref(),
+            std::thread::current().name()
+        );
+    }
+
+    #[test]
+    fn the_fonts_thread_runs_at_user_initiated_qos() {
+        let library = FontLibrary::builder()
+            .font_data(TUFFY)
+            .default_family("Tuffy")
+            .spawn()
+            .wait()
+            .clone();
+        assert_eq!(
+            library.build_info().user_initiated,
+            cfg!(target_os = "macos"),
+            "the first frame waits on this thread"
+        );
+        // Control: a thread that sets no class does not read as one.
+        let plain = std::thread::spawn(tuffy).join().expect("plain build");
+        assert!(!plain.build_info().user_initiated);
+    }
+
+    #[test]
+    fn a_panicked_build_reaches_every_waiter() {
+        let pending = FontLibrary::builder().font_data(Exploding).spawn();
+        let window = pending.clone();
+        let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = pending.wait();
+        }));
+        let payload = waited.expect_err("the waiter panics");
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .unwrap_or_default();
+        assert!(
+            message.contains("font library build panicked: no font here"),
+            "{message}"
+        );
+        assert!(window.try_get().is_none(), "no library, for good");
+    }
+
+    /// Whether a face in `library` carries `family`, as cosmic's
+    /// fallback finds it: by exact name.
+    #[cfg(target_os = "macos")]
+    fn installed(library: &FontLibrary, family: &str) -> bool {
+        library
+            .db
+            .faces()
+            .any(|face| face.families.iter().any(|(name, _)| name == family))
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn curated_library_keeps_the_fallback_list() {
+        let all = FontLibrary::builder()
+            .system_fonts(SystemFonts::All)
+            .build();
+        let curated = FontLibrary::builder()
+            .system_fonts(SystemFonts::Curated)
+            .build();
+        let installed_fallbacks: Vec<_> = CURATED_FALLBACK_FAMILIES
+            .iter()
+            .filter(|family| installed(&all, family))
+            .collect();
+        assert!(
+            installed_fallbacks.len() > 20,
+            "the host has most of the list: {installed_fallbacks:?}"
+        );
+        for family in &installed_fallbacks {
+            assert!(installed(&curated, family), "{family} was dropped");
+        }
+        let build = curated.build_info();
+        assert_eq!(build.system_faces, all.face_count());
+        assert_eq!(build.faces, curated.face_count());
+        assert!(curated.face_count() < all.face_count() / 2, "{build:?}");
+        // Control: an installed family on no list is dropped, unless the
+        // app names it.
+        let other = all
+            .db
+            .faces()
+            .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
+            .find(|name| !installed(&curated, name))
+            .expect("a family curation drops");
+        let named = FontLibrary::builder()
+            .system_fonts(SystemFonts::Curated)
+            .app_family(&other)
+            .build();
+        assert!(installed(&named, &other), "{other}");
+        assert!(named.face_count() > curated.face_count());
+    }
+
+    /// `CURATED_FALLBACK_FAMILIES` is cosmic-text's macOS fallback list:
+    /// the common list and every script's list for every locale it
+    /// distinguishes, less the forbidden families.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_curated_list_is_cosmics_fallback_list() {
+        use cosmic_text::{Fallback, PlatformFallback};
+        use unicode_script::UnicodeScript;
+        let scripts: std::collections::HashSet<_> = (0..=u32::from(char::MAX))
+            .filter_map(char::from_u32)
+            .map(|character| character.script())
+            .collect();
+        assert!(scripts.len() > 150, "every script has a character");
+        let fallback = PlatformFallback;
+        let mut cosmic: Vec<&str> = fallback.common_fallback().to_vec();
+        for locale in ["en-US", "ja", "ko", "zh-HK", "zh-TW"] {
+            for script in &scripts {
+                cosmic.extend(fallback.script_fallback(*script, locale));
+            }
+        }
+        cosmic.retain(|family| !fallback.forbidden_fallback().contains(family));
+        cosmic.sort_unstable();
+        cosmic.dedup();
+        let mut ours = CURATED_FALLBACK_FAMILIES.to_vec();
+        ours.sort_unstable();
+        ours.dedup();
+        assert_eq!(ours.len(), CURATED_FALLBACK_FAMILIES.len(), "no repeats");
+        assert_eq!(ours, cosmic);
+    }
+}
