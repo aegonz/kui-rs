@@ -465,7 +465,8 @@ fn compare_reports_the_gpu_p50_change() {
     );
 }
 
-/// The bench never links a window system: no `winit`, and not the framework.
+/// The bench never links a window system: no `winit`, and not the framework,
+/// except through its `first-light` feature (the demo window's binary).
 #[test]
 fn the_bench_reaches_no_window_crate() {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
@@ -524,9 +525,42 @@ fn the_bench_reaches_no_window_crate() {
         .iter()
         .find_map(|(id, name)| (*name == "kui-render-bench").then_some(*id))
         .expect("kui-render-bench in the graph");
+    // The one exemption: the direct edges only the `first-light` feature
+    // (the demo window) enables are not followed. kui-test's renderer gate
+    // pins that set.
+    let bench = metadata["packages"]
+        .as_array()
+        .expect("packages")
+        .iter()
+        .find(|p| p["name"] == "kui-render-bench")
+        .expect("the bench package");
+    let keys: Vec<&str> = bench["features"]["first-light"]
+        .as_array()
+        .expect("a `first-light` feature")
+        .iter()
+        .filter_map(|entry| entry.as_str()?.strip_prefix("dep:"))
+        .collect();
+    let first_light: BTreeSet<&str> = bench["dependencies"]
+        .as_array()
+        .expect("dependencies")
+        .iter()
+        .filter(|d| {
+            let key = d["rename"].as_str().or_else(|| d["name"].as_str());
+            key.is_some_and(|key| keys.contains(&key))
+        })
+        .filter_map(|d| d["name"].as_str())
+        .collect();
+    assert!(
+        first_light.contains("winit") && first_light.contains("objc2-app-kit"),
+        "{first_light:?}"
+    );
     // Walk by package id: two versions of one crate are two packages.
     let mut visited = BTreeSet::new();
-    let mut stack = edges[root].clone();
+    let mut stack: Vec<&str> = edges[root]
+        .iter()
+        .copied()
+        .filter(|id| !first_light.contains(names[id]))
+        .collect();
     while let Some(id) = stack.pop() {
         if visited.insert(id) {
             stack.extend(edges[id].iter().copied());

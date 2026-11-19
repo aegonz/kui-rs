@@ -1,0 +1,921 @@
+//! The temporary raw winit host (macOS): one window, one render thread.
+//!
+//! - **Main thread** (winit): makes the window on `--display`, its surface
+//!   on kui-host's Metal layer (which taps each drawable's presented time
+//!   into a ring) and kui-frame's view display link; stamps each pointer
+//!   move with kui-host's event clock (OS time and receipt) into a mailbox;
+//!   stamps the window's show and its first not-occluded report.
+//! - **Render thread** (user-interactive QoS): on each link tick with
+//!   something to show (a pointer move, a bar tick) it takes the mailbox,
+//!   builds the delta, draws through `WindowRenderer` into the retained
+//!   target, acquires a drawable, copies the target onto it (as the old
+//!   core presents its retained frame), submits and presents. It drains the
+//!   presented ring at every wake and joins each reading to its frame by
+//!   drawable id. Four ticks with nothing to show stop the link; the next
+//!   input or bar tick starts it.
+//!
+//! **What the loop adds per frame** (it is a measuring tool, so none of
+//! this is hidden): a second submit (the copy onto the drawable, apart
+//! from the scene's draw, because `WindowRenderer` submits its own command
+//! buffer) and the full-drawable copy on the GPU; two uncontended mutex
+//! locks (tick and pointer mailboxes; the main thread takes one per move,
+//! the link thread one per tick, each with an `unpark`); about eight clock
+//! reads; the counting allocator's thread-local count on every allocation
+//! and two reads of it; one push into a pre-reserved record vector; with
+//! `--lead-ms`, a sleep and a spin of up to 1 ms before the start. The
+//! whole scene is redrawn every frame: the renderer has no partial path
+//! yet. The first frame alone polls the acquire every 0.5 ms while the
+//! window is occluded.
+#![allow(unsafe_code)]
+
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
+use std::thread::{self, JoinHandle, Thread};
+use std::time::{Duration, Instant};
+
+use kui_frame::timings::{stamp_ns, timing_epoch};
+use kui_frame::vsync::macos::ViewDisplayLink;
+use kui_frame::vsync::macos::host_time::{HostClock, secs_to_host_ns};
+use kui_frame::{LinkSink, LinkTick, PresentedReader, VsyncSource};
+use kui_host::app::event_clock::{EventClock, OsInputKind};
+use kui_host::graphics::metal_layer::{
+    DrawableBook, DrawableTap, configure_layer, create_window_surface,
+};
+use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, WindowRenderer};
+use serde_json::json;
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::platform::macos::MonitorHandleExtMacOS;
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use winit::window::{Window, WindowId};
+
+use super::args::{Args, FirstFrame};
+use super::record::{FrameRecord, Glass, Outcome, Startup, Summary, first_reachable_refresh};
+use super::scene::{BACKGROUND, BarSchedule, DemoScene};
+use crate::counters::{Region, Snapshot};
+use crate::noadapter::{EXIT_NO_ADAPTER, EXIT_PREFLIGHT_REFUSED};
+use crate::preflight;
+
+/// Ticks with nothing to show before the link stops.
+const IDLE_STOP_TICKS: u32 = 4;
+/// The longest the first frame waits for its go signal.
+const GO_BOUND: Duration = Duration::from_secs(2);
+/// How long the run's end waits for its last presented readings.
+const SETTLE: Duration = Duration::from_millis(300);
+/// The first frame's poll for a visible window.
+const OCCLUDED_POLL: Duration = Duration::from_micros(500);
+
+/// The newest pointer moves since the render thread last took them.
+#[derive(Clone, Copy, Debug, Default)]
+struct PointerMail {
+    /// The newest position, in points.
+    at: (f32, f32),
+    count: u32,
+    event_ns: u64,
+    received_ns: u64,
+    os_time: bool,
+    oldest_event_ns: u64,
+}
+
+/// The newest display-link tick, ns on the run's clock.
+#[derive(Clone, Copy, Debug, Default)]
+struct TickMail {
+    seq: u64,
+    vsync_ns: u64,
+    next_ns: u64,
+    period_ns: u64,
+}
+
+/// What the main, link and render threads share.
+#[derive(Default)]
+struct Bridge {
+    pointer: Mutex<PointerMail>,
+    tick: Mutex<TickMail>,
+    resized: Mutex<Option<(PhysicalSize<u32>, f64)>>,
+    render: OnceLock<Thread>,
+    stop: AtomicBool,
+    shown_ns: AtomicU64,
+    visible_ns: AtomicU64,
+}
+
+impl Bridge {
+    fn wake(&self) {
+        if let Some(thread) = self.render.get() {
+            thread.unpark();
+        }
+    }
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The link's sink: records the tick and wakes the render thread.
+struct LinkWake(Arc<Bridge>);
+
+impl LinkSink for LinkWake {
+    fn tick(&self, tick: LinkTick) {
+        {
+            let mut mail = locked(&self.0.tick);
+            mail.seq += 1;
+            mail.vsync_ns = stamp_ns(tick.timestamp);
+            mail.next_ns = stamp_ns(tick.target);
+            mail.period_ns = u64::try_from(tick.native_period.as_nanos()).unwrap_or(0);
+        }
+        self.0.wake();
+    }
+}
+
+/// The run's fixed facts, written into both files.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+struct Meta {
+    argv: Vec<String>,
+    adapter: String,
+    display_id: u32,
+    display_name: Option<String>,
+    display_refresh_millihertz: Option<u32>,
+    scale: f64,
+    /// The window's content size as winit reports it, device pixels (the
+    /// surface is configured from it: ruling 6).
+    window_inner_px: (u32, u32),
+    surface_px: (u32, u32),
+    surface_format: String,
+    present_mode: String,
+    frame_latency: u32,
+    /// Read back from the layer.
+    layer_maximum_drawable_count: Option<u64>,
+    layer_display_sync: Option<bool>,
+    screen_locked: Option<bool>,
+    gpu_util_before_pct: Option<u32>,
+    /// Ruling 11's quiet gate reads this (under 10 % before a timed run).
+    windowserver_cpu_before_pct: Option<f64>,
+}
+
+/// WindowServer's CPU share now, from `ps`.
+fn windowserver_cpu_now() -> Option<f64> {
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-A", "-c", "-o", "%cpu=,comm="])
+        .output()
+        .ok()?;
+    super::windowserver_cpu(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// The process entry: exit 0 done, 1 bad flags or a failed run, 2 no GPU,
+/// 4 a locked screen.
+pub fn main() -> ExitCode {
+    let process_start = Instant::now();
+    timing_epoch();
+    let args = match Args::parse_from_checked(std::env::args_os()) {
+        Ok(args) => args,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut meta = Meta {
+        argv: std::env::args().collect(),
+        screen_locked: preflight::screen_locked(),
+        gpu_util_before_pct: preflight::gpu_util(),
+        windowserver_cpu_before_pct: windowserver_cpu_now(),
+        ..Meta::default()
+    };
+    if meta.screen_locked == Some(true) && !args.allow_locked {
+        eprintln!("kui-first-light: the screen is locked (pass --allow-locked to run anyway)");
+        return ExitCode::from(EXIT_PREFLIGHT_REFUSED);
+    }
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::METAL,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    let adapter = match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    })) {
+        Ok(adapter) => adapter,
+        Err(error) => {
+            eprintln!("NO GPU ADAPTER: {error}");
+            return ExitCode::from(EXIT_NO_ADAPTER);
+        }
+    };
+    let shared = match DeviceShared::from_adapter(&adapter, &DeviceOptions::default()) {
+        Ok(shared) => shared,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::from(EXIT_NO_ADAPTER);
+        }
+    };
+    meta.adapter = shared.adapter_info().name.clone();
+    let startup = Startup {
+        process_start_ns: stamp_ns(process_start),
+        device_ready_ns: stamp_ns(Instant::now()),
+        ..Startup::default()
+    };
+    let event_loop = match EventLoop::<Done>::with_user_event().build() {
+        Ok(event_loop) => event_loop,
+        Err(error) => {
+            eprintln!("kui-first-light: no event loop: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut app = App {
+        proxy: event_loop.create_proxy(),
+        args,
+        meta,
+        startup,
+        instance,
+        adapter,
+        shared,
+        bridge: Arc::new(Bridge::default()),
+        clock: EventClock::new(),
+        window: None,
+        scale: 1.0,
+        render: None,
+        exit: ExitCode::SUCCESS,
+    };
+    if let Err(error) = event_loop.run_app(&mut app) {
+        eprintln!("kui-first-light: the event loop failed: {error}");
+        return ExitCode::from(1);
+    }
+    app.exit
+}
+
+/// The render thread finished (its files are written).
+#[derive(Debug)]
+struct Done;
+
+struct App {
+    proxy: EventLoopProxy<Done>,
+    args: Args,
+    meta: Meta,
+    startup: Startup,
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    shared: Arc<DeviceShared>,
+    bridge: Arc<Bridge>,
+    clock: EventClock,
+    window: Option<Arc<Window>>,
+    scale: f64,
+    render: Option<JoinHandle<Result<(), String>>>,
+    exit: ExitCode,
+}
+
+impl App {
+    fn fail(&mut self, event_loop: &ActiveEventLoop, error: String) {
+        eprintln!("kui-first-light: {error}");
+        self.exit = ExitCode::from(1);
+        event_loop.exit();
+    }
+
+    /// Make the window, its surface and link, and start the render thread.
+    fn open(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        let monitor = match self.args.display {
+            Some(id) => event_loop
+                .available_monitors()
+                .find(|monitor| monitor.native_id() == id)
+                .ok_or_else(|| {
+                    let ids: Vec<u32> = event_loop
+                        .available_monitors()
+                        .map(|m| m.native_id())
+                        .collect();
+                    format!("no display {id}; active displays: {ids:?}")
+                })?,
+            None => event_loop.primary_monitor().ok_or("no primary display")?,
+        };
+        let origin = monitor.position().to_logical::<f64>(monitor.scale_factor());
+        let attributes = Window::default_attributes()
+            .with_title("kui first light")
+            .with_visible(false)
+            .with_resizable(false)
+            .with_inner_size(LogicalSize::new(
+                self.args.size.width,
+                self.args.size.height,
+            ))
+            .with_position(LogicalPosition::new(origin.x, origin.y));
+        let window = Arc::new(
+            event_loop
+                .create_window(attributes)
+                .map_err(|error| format!("no window: {error}"))?,
+        );
+        self.startup.window_created_ns = stamp_ns(Instant::now());
+        self.scale = window.scale_factor();
+        if self.args.first_frame == FirstFrame::AnimationOff {
+            animation_off(&window)?;
+        }
+        let tap = DrawableTap::new();
+        let surface = create_window_surface(&self.instance, &window, Some(Arc::clone(&tap)))
+            .ok_or("the window is not an AppKit window")?;
+        configure_layer(&surface, BACKGROUND);
+        let inner = window.inner_size();
+        let caps = surface.get_capabilities(&self.adapter);
+        if !caps.usages.contains(wgpu::TextureUsages::COPY_DST) {
+            return Err("the surface cannot be copied into (no COPY_DST)".to_owned());
+        }
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|format| *format == RetainedTarget::FORMAT)
+            .ok_or("the surface does not offer the retained target's format")?;
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+            format,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width: inner.width.max(1),
+            height: inner.height.max(1),
+            present_mode: self.args.present.mode(),
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+            desired_maximum_frame_latency: self.args.frame_latency,
+        };
+        surface.configure(self.shared.device(), &config);
+        (
+            self.meta.layer_maximum_drawable_count,
+            self.meta.layer_display_sync,
+        ) = layer_readback(&surface);
+        self.startup.surface_ready_ns = stamp_ns(Instant::now());
+        let meta = Meta {
+            display_id: monitor.native_id(),
+            display_name: monitor.name(),
+            display_refresh_millihertz: monitor.refresh_rate_millihertz(),
+            scale: self.scale,
+            window_inner_px: (inner.width, inner.height),
+            surface_px: (config.width, config.height),
+            surface_format: format!("{format:?}"),
+            present_mode: format!("{:?}", config.present_mode),
+            frame_latency: config.desired_maximum_frame_latency,
+            ..self.meta.clone()
+        };
+        let handle = window
+            .window_handle()
+            .map_err(|error| format!("no window handle: {error}"))?;
+        let link = ViewDisplayLink::new(handle, Arc::new(LinkWake(Arc::clone(&self.bridge))))
+            .map_err(|error| format!("no display link: {error}"))?;
+        let (drawn_tx, drawn_rx) = mpsc::sync_channel(1);
+        let run = Run::new(
+            RunSetup {
+                args: self.args.clone(),
+                meta,
+                startup: self.startup,
+                shared: Arc::clone(&self.shared),
+                surface,
+                config,
+                tap,
+                bridge: Arc::clone(&self.bridge),
+                scale: self.scale as f32,
+            },
+            Box::new(link),
+        );
+        let proxy = self.proxy.clone();
+        let present_on_show = self.args.first_frame == FirstFrame::PresentOnShow;
+        self.render = Some(
+            thread::Builder::new()
+                .name("kui-first-light-render".to_owned())
+                .spawn(move || {
+                    let result = run.run(present_on_show.then_some(drawn_tx));
+                    let _ = proxy.send_event(Done);
+                    result
+                })
+                .map_err(|error| format!("no render thread: {error}"))?,
+        );
+        if present_on_show {
+            // The first frame is drawn before the window shows.
+            let _ = drawn_rx.recv_timeout(GO_BOUND);
+        }
+        window.set_visible(true);
+        self.bridge
+            .shown_ns
+            .store(stamp_ns(Instant::now()), Ordering::Release);
+        self.bridge.wake();
+        window.focus_window();
+        self.window = Some(window);
+        Ok(())
+    }
+}
+
+impl ApplicationHandler<Done> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_none()
+            && let Err(error) = self.open(event_loop)
+        {
+            self.fail(event_loop, error);
+        }
+    }
+
+    fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                let stamp = self.clock.stamp(OsInputKind::Pointer);
+                let (event_ns, received_ns) = (stamp_ns(stamp.instant), stamp_ns(stamp.received));
+                {
+                    let mut mail = locked(&self.bridge.pointer);
+                    if mail.count == 0 {
+                        mail.oldest_event_ns = event_ns;
+                    }
+                    mail.count += 1;
+                    mail.at = (
+                        (position.x / self.scale) as f32,
+                        (position.y / self.scale) as f32,
+                    );
+                    mail.event_ns = event_ns;
+                    mail.received_ns = received_ns;
+                    mail.os_time = stamp.instant < stamp.received;
+                }
+                self.bridge.wake();
+            }
+            WindowEvent::Occluded(false) => {
+                let now = stamp_ns(Instant::now());
+                let _ = self.bridge.visible_ns.compare_exchange(
+                    0,
+                    now,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                self.bridge.wake();
+            }
+            WindowEvent::Resized(size) => {
+                *locked(&self.bridge.resized) = Some((size, self.scale));
+                self.bridge.wake();
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => self.scale = scale_factor,
+            WindowEvent::CloseRequested => {
+                self.bridge.stop.store(true, Ordering::Release);
+                self.bridge.wake();
+            }
+            _ => {}
+        }
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, _: Done) {
+        if let Some(render) = self.render.take() {
+            match render.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    eprintln!("kui-first-light: {error}");
+                    self.exit = ExitCode::from(1);
+                }
+                Err(_) => self.exit = ExitCode::from(1),
+            }
+        }
+        event_loop.exit();
+    }
+}
+
+/// Turn the window's open animation off (F-85's second arm).
+fn animation_off(window: &Window) -> Result<(), String> {
+    use objc2_app_kit_03::{NSView, NSWindowAnimationBehavior};
+    let handle = window
+        .window_handle()
+        .map_err(|error| format!("no window handle: {error}"))?;
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return Err("not an AppKit window".to_owned());
+    };
+    // SAFETY: the borrowed handle keeps `ns_view` a live NSView for this
+    // call, and we are on the main thread (winit's `resumed`).
+    let view: &NSView = unsafe { appkit.ns_view.cast::<NSView>().as_ref() };
+    let ns_window = view.window().ok_or("the view has no window")?;
+    ns_window.setAnimationBehavior(NSWindowAnimationBehavior::None);
+    Ok(())
+}
+
+/// The layer's drawable count and display sync, as wgpu-hal set them.
+fn layer_readback(surface: &wgpu::Surface<'_>) -> (Option<u64>, Option<bool>) {
+    // SAFETY: the hal surface is used only to lock its layer and read two
+    // properties, which wgpu-hal itself writes under the same lock.
+    let Some(hal) = (unsafe { surface.as_hal::<wgpu::hal::api::Metal>() }) else {
+        return (None, None);
+    };
+    let layer = hal.render_layer().lock();
+    (
+        Some(layer.maximumDrawableCount() as u64),
+        Some(layer.displaySyncEnabled()),
+    )
+}
+
+/// What the render thread is handed.
+struct RunSetup {
+    args: Args,
+    meta: Meta,
+    startup: Startup,
+    shared: Arc<DeviceShared>,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    tap: Arc<DrawableTap>,
+    bridge: Arc<Bridge>,
+    scale: f32,
+}
+
+/// The render thread's state.
+struct Run {
+    setup: RunSetup,
+    link: Box<dyn VsyncSource>,
+    window: WindowRenderer,
+    scene: DemoScene,
+    target: RetainedTarget,
+    delta: kui_records::FrameDelta,
+    frames: Vec<FrameRecord>,
+    book: DrawableBook,
+    reader: PresentedReader,
+    clock: HostClock,
+    pointer: (f32, f32),
+    tick: TickMail,
+    bars: BarSchedule,
+    /// The next frame applies everything (a FULL delta): the first, and
+    /// any after a resize.
+    full: bool,
+    /// The `present-on-show` arm's draw before the show: began, ended.
+    predrawn: Option<(u64, u64)>,
+    /// Acquires the first frame retried while the window was occluded.
+    first_occluded_polls: u32,
+}
+
+impl Run {
+    fn new(setup: RunSetup, link: Box<dyn VsyncSource>) -> Self {
+        let (width, height) = (setup.config.width, setup.config.height);
+        let scale = setup.scale;
+        let scene = DemoScene::new(width as f32 / scale, height as f32 / scale, scale);
+        let target = RetainedTarget::new(&setup.shared, width, height);
+        let window = WindowRenderer::new(&setup.shared, DemoScene::config());
+        // Room for every frame at 240 Hz and some: no reallocation while
+        // the run is measured.
+        let frames = Vec::with_capacity((setup.args.seconds * 240.0) as usize + 4096);
+        let args = &setup.args;
+        let bars = BarSchedule::new(args.bars_ms, args.idle_burst_ms, args.burst_frames);
+        Self {
+            link,
+            window,
+            pointer: (scene.width() / 2.0, scene.height() / 2.0),
+            scene,
+            target,
+            delta: DemoScene::delta(),
+            frames,
+            book: DrawableBook::new(),
+            reader: PresentedReader::new(),
+            clock: HostClock::sample(),
+            tick: TickMail::default(),
+            bars,
+            full: true,
+            predrawn: None,
+            first_occluded_polls: 0,
+            setup,
+        }
+    }
+
+    fn run(mut self, drawn: Option<mpsc::SyncSender<()>>) -> Result<(), String> {
+        let bridge = Arc::clone(&self.setup.bridge);
+        let _ = bridge.render.set(thread::current());
+        let _ = kui_frame::qos::set_current_thread_user_interactive();
+        let present_on_show = drawn.is_some();
+        if let Some(drawn) = drawn {
+            let draw_start = stamp_ns(Instant::now());
+            self.draw();
+            self.predrawn = Some((draw_start, stamp_ns(Instant::now())));
+            let _ = drawn.send(());
+        }
+        let go = if present_on_show {
+            &bridge.shown_ns
+        } else {
+            &bridge.visible_ns
+        };
+        let go_wait = Instant::now();
+        while go.load(Ordering::Acquire) == 0
+            && !bridge.stop.load(Ordering::Acquire)
+            && go_wait.elapsed() < GO_BOUND
+        {
+            thread::park_timeout(Duration::from_millis(5));
+        }
+        let first = Instant::now();
+        self.bars.start(stamp_ns(first));
+        self.frame(first, None, present_on_show);
+        let end = first + self.setup.args.duration();
+        self.link.start();
+        let mut idle_ticks = 0;
+        loop {
+            self.drain();
+            let now = Instant::now();
+            if now >= end || bridge.stop.load(Ordering::Acquire) {
+                break;
+            }
+            // Bars already due wait for a tick (the loop body starts a
+            // stopped link), never for a timer in the past.
+            let wake_at = self
+                .bars
+                .next_due_ns()
+                .map(instant_of)
+                .filter(|due| *due > now)
+                .map_or(end, |due| due.min(end));
+            thread::park_timeout(wake_at.saturating_duration_since(now));
+            let woke = Instant::now();
+            self.drain();
+            self.take_resize();
+            let tick = *locked(&bridge.tick);
+            let wanted = self.bars.due(stamp_ns(woke)) || locked(&bridge.pointer).count > 0;
+            if tick.seq != self.tick.seq {
+                self.tick = tick;
+                if wanted {
+                    idle_ticks = 0;
+                    self.frame(woke, Some(tick), false);
+                } else {
+                    idle_ticks += 1;
+                    if idle_ticks >= IDLE_STOP_TICKS {
+                        self.link.stop();
+                    }
+                }
+            } else if wanted && !self.link.is_running() {
+                idle_ticks = 0;
+                self.link.start();
+            }
+        }
+        self.link.stop();
+        let settle = Instant::now();
+        while settle.elapsed() < SETTLE
+            && self
+                .frames
+                .iter()
+                .rev()
+                .take(8)
+                .any(|f| f.presented() && f.glass == Glass::NotArrived)
+        {
+            thread::sleep(Duration::from_millis(5));
+            self.drain();
+        }
+        self.finish(stamp_ns(first), stamp_ns(end.min(Instant::now())))
+    }
+
+    /// Apply the pending delta (everything, when due) and draw it into the
+    /// retained target.
+    fn draw(&mut self) {
+        if self.full {
+            self.scene.full(self.pointer, &mut self.delta);
+            self.full = false;
+        }
+        self.window.apply(&self.delta);
+        self.window.render_full(&self.target);
+        self.delta.reset();
+    }
+
+    /// One frame: take the input, draw, acquire, copy, present.
+    fn frame(&mut self, dequeued: Instant, tick: Option<TickMail>, predrawn: bool) {
+        if let (Some(lead), Some(tick)) = (self.setup.args.lead_ns(), tick) {
+            pace_until(instant_of(tick.next_ns.saturating_sub(lead)));
+        }
+        let allocs = Snapshot::now();
+        let start = Instant::now();
+        let start_ns = stamp_ns(start);
+        let mut record =
+            FrameRecord::started(self.frames.len() as u64 + 1, stamp_ns(dequeued), start_ns);
+        if !predrawn {
+            let mail = std::mem::take(&mut *locked(&self.setup.bridge.pointer));
+            if mail.count > 0 {
+                self.pointer = mail.at;
+                self.scene.move_pointer(mail.at, &mut self.delta);
+                record.input = Some(super::record::AnsweredInput {
+                    count: mail.count,
+                    event_ns: mail.event_ns,
+                    received_ns: mail.received_ns,
+                    os_time: mail.os_time,
+                    oldest_event_ns: mail.oldest_event_ns,
+                });
+            }
+            if self.bars.due(start_ns) {
+                self.scene.tick_bars(&mut self.delta);
+                self.bars.took(start_ns);
+                record.bars = true;
+            }
+            self.draw();
+        }
+        record.rendered_ns = Some(match (predrawn, self.predrawn) {
+            (true, Some((_, drawn))) => drawn,
+            _ => stamp_ns(Instant::now()),
+        });
+        let first = self.frames.is_empty();
+        let frame = loop {
+            match self.setup.surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(frame)
+                | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => break Some(frame),
+                wgpu::CurrentSurfaceTexture::Timeout => {
+                    record.outcome = Outcome::SkippedTimeout;
+                    break None;
+                }
+                // wgpu-hal acquires nothing until the window server calls
+                // the window visible (it reads `occlusionState` first), so
+                // the first frame polls for that instead of waiting for
+                // the next tick: in `present-on-show` it is drawn already.
+                wgpu::CurrentSurfaceTexture::Occluded if first && start.elapsed() < GO_BOUND => {
+                    self.first_occluded_polls += 1;
+                    thread::sleep(OCCLUDED_POLL);
+                }
+                wgpu::CurrentSurfaceTexture::Occluded => {
+                    record.outcome = Outcome::SkippedOccluded;
+                    break None;
+                }
+                _ => {
+                    record.outcome = Outcome::SkippedOutdated;
+                    self.setup
+                        .surface
+                        .configure(self.setup.shared.device(), &self.setup.config);
+                    break None;
+                }
+            }
+        };
+        record.acquired_ns = Some(stamp_ns(Instant::now()));
+        if let Some(frame) = frame {
+            let id = self.setup.tap.last_acquired();
+            self.book.acquired(id);
+            record.drawable_id = id;
+            let (width, height) = self.target.size();
+            let mut encoder = self
+                .setup
+                .shared
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            encoder.copy_texture_to_texture(
+                self.target.texture().as_image_copy(),
+                frame.texture.as_image_copy(),
+                wgpu::Extent3d {
+                    width: width.min(self.setup.config.width),
+                    height: height.min(self.setup.config.height),
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.setup.shared.submit(encoder.finish());
+            record.submitted_ns = Some(stamp_ns(Instant::now()));
+            self.setup.shared.queue().present(frame);
+            record.present_called_ns = Some(stamp_ns(Instant::now()));
+            let _ = self.book.presented();
+        } else {
+            record.glass = Glass::NotPresented;
+        }
+        if let Some(tick) = tick.filter(|tick| tick.period_ns > 0) {
+            record.tick_ns = Some(tick.vsync_ns);
+            record.refresh_period_ns = Some(tick.period_ns);
+            record.target_ns = first_reachable_refresh(
+                start_ns,
+                record.present_called_ns,
+                self.setup.args.reach_ns(),
+                tick.vsync_ns,
+                tick.period_ns,
+            );
+        }
+        let allocs = Snapshot::now().since(allocs);
+        record.allocs = allocs.allocs();
+        record.own_allocs = allocs.region(Region::Own).allocs;
+        self.frames.push(record);
+    }
+
+    /// Join every presented reading that has arrived to its frame.
+    fn drain(&mut self) {
+        let Self {
+            setup,
+            book,
+            reader,
+            frames,
+            clock,
+            ..
+        } = self;
+        setup.tap.ring().drain(reader, |entry| {
+            if book.take_discarded(entry.drawable_id) {
+                return;
+            }
+            let presented = entry.reading_host_s().map(|seconds| {
+                let host_ns = secs_to_host_ns(seconds);
+                if clock.is_stale_at_host_ns(host_ns) {
+                    *clock = HostClock::sample();
+                }
+                stamp_ns(clock.to_instant(host_ns))
+            });
+            if let Some(frame) = frames.iter_mut().rev().take(64).find(|frame| {
+                frame.drawable_id == Some(entry.drawable_id) && frame.glass == Glass::NotArrived
+            }) {
+                frame.land(presented);
+            }
+        });
+    }
+
+    /// A resize: configure the surface and a target of the new size, and
+    /// draw everything on the next frame.
+    fn take_resize(&mut self) {
+        let Some((size, scale)) = locked(&self.setup.bridge.resized).take() else {
+            return;
+        };
+        let (width, height) = (size.width.max(1), size.height.max(1));
+        if (width, height) == (self.setup.config.width, self.setup.config.height) {
+            return;
+        }
+        self.setup.config.width = width;
+        self.setup.config.height = height;
+        self.setup
+            .surface
+            .configure(self.setup.shared.device(), &self.setup.config);
+        self.target = RetainedTarget::new(&self.setup.shared, width, height);
+        let scale = scale as f32;
+        self.scene = DemoScene::new(width as f32 / scale, height as f32 / scale, scale);
+        self.full = true;
+    }
+
+    /// Write the files and print the summary.
+    fn finish(self, start_ns: u64, end_ns: u64) -> Result<(), String> {
+        let bridge = &self.setup.bridge;
+        let mut startup = self.setup.startup;
+        startup.shown_ns = bridge.shown_ns.load(Ordering::Acquire);
+        startup.visible_ns = bridge.visible_ns.load(Ordering::Acquire);
+        if let Some(first) = self.frames.first() {
+            (startup.first_draw_start_ns, startup.first_drawn_ns) = self
+                .predrawn
+                .unwrap_or((first.produce_start_ns, first.rendered_ns.unwrap_or(0)));
+            startup.first_start_ns = first.produce_start_ns;
+            startup.first_occluded_polls = self.first_occluded_polls;
+            startup.first_acquired_ns = first.acquired_ns.unwrap_or(0);
+            startup.first_present_called_ns = first.present_called_ns.unwrap_or(0);
+            startup.first_presented_ns = first.presented_ns.unwrap_or(0);
+            startup.first_glass = Some(first.glass);
+        }
+        let summary = Summary::of(&self.frames, end_ns.saturating_sub(start_ns));
+        let spans = startup.spans();
+        println!(
+            "kui-first-light {}: {}",
+            self.setup.args.name,
+            summary.line()
+        );
+        println!(
+            "startup (ms): {}",
+            serde_json::to_string(&spans).unwrap_or_default()
+        );
+        let Some(dir) = &self.setup.args.frames_out else {
+            return Ok(());
+        };
+        let name = &self.setup.args.name;
+        let costs = json!({
+            "per_frame": "two submits (the scene's draw, then the copy onto the drawable); one \
+                full-drawable texture copy; two uncontended mutex locks (tick, pointer) on the \
+                render thread; about eight clock reads; the counting allocator's per-thread \
+                count; one push into a pre-reserved vector; with --lead-ms a sleep and up to \
+                1 ms of spin; the whole scene redrawn",
+            "per_pointer_move": "one mutex lock and one unpark on the main thread",
+            "per_tick": "one mutex lock and one unpark on the link thread",
+        });
+        write_json(
+            &dir.join(format!("{name}-frames.json")),
+            &json!({
+                "version": 1,
+                "tool": "kui-first-light",
+                "clock": "ns since the process timing epoch (std::time::Instant); OS event \
+                    times by kui-host's event clock, presented times by kui-frame's host clock",
+                "interval_ns": [start_ns, end_ns],
+                "records_dropped": self.reader.dropped(),
+                "meta": self.setup.meta,
+                "startup": startup,
+                "frames": self.frames,
+            }),
+        )?;
+        write_json(
+            &dir.join(format!("{name}-summary.json")),
+            &json!({
+                "version": 1,
+                "tool": "kui-first-light",
+                "meta": self.setup.meta,
+                "startup": startup,
+                "startup_ms": spans,
+                "summary": summary,
+                "records_dropped": self.reader.dropped(),
+                "gpu_util_after_pct": preflight::gpu_util(),
+                "windowserver_cpu_after_pct": windowserver_cpu_now(),
+                "loop_costs": costs,
+            }),
+        )
+    }
+}
+
+/// The instant of a stamp on the run's clock.
+fn instant_of(stamp: u64) -> Instant {
+    kui_frame::timings::instant_from_stamp_ns(stamp).unwrap_or_else(Instant::now)
+}
+
+/// Sleep, then spin, until `deadline`.
+fn pace_until(deadline: Instant) {
+    let now = Instant::now();
+    if deadline <= now {
+        return;
+    }
+    let remaining = deadline - now;
+    if remaining > Duration::from_micros(1_500) {
+        thread::sleep(remaining - Duration::from_millis(1));
+    }
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+}
+
+fn write_json(path: &Path, value: &serde_json::Value) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("creating {}: {error}", parent.display()))?;
+    }
+    let file =
+        std::fs::File::create(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    serde_json::to_writer(std::io::BufWriter::new(file), value)
+        .map_err(|error| format!("{}: {error}", path.display()))
+}

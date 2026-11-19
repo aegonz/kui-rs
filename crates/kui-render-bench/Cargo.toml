@@ -16,6 +16,18 @@ workspace = true
 [features]
 # The store's per-change structure times in the acceptance and churn rows.
 metrics = ["kui-render/metrics"]
+# The first-light demo (`kui-first-light`, macOS): a temporary raw winit
+# window drawn through kui-render, with kui-host's Metal layer tap and
+# event clock and kui-frame's display link. The only feature that reaches
+# the window and frame crates (kui-test's leaf-dependency gate exempts it
+# by name).
+first-light = [
+    "dep:kui-frame",
+    "dep:kui-host",
+    "dep:winit",
+    "dep:objc2-app-kit-03",
+    "dep:objc2-quartz-core-03",
+]
 
 [dependencies]
 # The paired timing check's driver (`ab`).
@@ -35,12 +47,20 @@ pollster.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 wgpu.workspace = true
+# First light only.
+kui-frame = { workspace = true, optional = true }
+kui-host = { workspace = true, optional = true }
+winit = { workspace = true, optional = true }
 
 # The whole-submit bracket: empty sentinel command buffers on wgpu's Metal
 # queue (both packages are already in Cargo.lock through kui and wgpu-hal).
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-06.workspace = true
 objc2-metal-03.workspace = true
+# First light only: the window's animation behaviour and the read-back of
+# the layer's drawable count and display sync.
+objc2-app-kit-03 = { workspace = true, optional = true }
+objc2-quartz-core-03 = { workspace = true, optional = true }
 
 [dev-dependencies]
 criterion.workspace = true
@@ -49,3 +69,8 @@ wgpu = { workspace = true, features = ["noop"] }
 [[bench]]
 name = "render_alloc"
 harness = false
+
+[[bin]]
+name = "kui-first-light"
+path = "src/bin/kui-first-light.rs"
+required-features = ["first-light"]
