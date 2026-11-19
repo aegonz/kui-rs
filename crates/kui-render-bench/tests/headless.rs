@@ -583,10 +583,15 @@ fn the_wake_arms_run_and_report_their_rows() {
         if arm.contains(&"--work-interval") {
             assert_eq!(wake["interval_errors"], 0, "{wake}");
             assert!(row.contains("work-interval-2000us"), "{row}");
-            // The spin done is reported for every frame; whether a wait
-            // spun depends on how late its sleep woke.
+            // The spin done is reported for every frame, never more than
+            // asked; whether a wait spun depends on how late its sleep woke.
             assert_eq!(wake["spin_us"]["n"], 60, "{wake}");
-            assert!(wake["spun"].as_u64().is_some_and(|n| n <= 60), "{wake}");
+            assert!(
+                wake["spin_us"]["max"]
+                    .as_f64()
+                    .is_some_and(|us| us <= 200.5),
+                "{wake}"
+            );
             assert!(row.contains("NOT-FOR-PRODUCT"), "{row}");
         }
         if arm.contains(&"default") {
@@ -610,6 +615,7 @@ fn the_wake_arms_run_and_report_their_rows() {
         &["--spin-before-us", "9000"][..],
         &["--spin-before-us", "50", "--pace", "both"],
         &["--work-interval", "--work-interval-deadline-us", "0"],
+        &["--work-interval", "--work-interval-deadline-us", "9000"],
     ] {
         let mut args = vec!["run", "--scene", "quads/1k/tick"];
         args.extend_from_slice(bad);

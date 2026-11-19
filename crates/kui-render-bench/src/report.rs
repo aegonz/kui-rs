@@ -418,18 +418,31 @@ pub fn summarize(scene: &str, run: &RunResult, targets: Targets) -> RunReport {
 /// Label every run's clock state.
 ///
 /// Each run is read against the same scene's back-to-back run (same mode
-/// and format; only a valid one with agreeing probes) and the session's
-/// fastest probe, both from runs whose own probes agree; a session without
-/// contrast labels every run `inconclusive` ([`clock::session_reference`]),
-/// except a run whose own probes disagree or are missing, which stays
+/// and format; only a valid one with settled probes) and the session's
+/// fastest probe. The fastest probe is read from runs whose own probes
+/// agree, and the contrast from runs whose probes also sit on one side of
+/// it ([`clock::probes_settled`]; the fastest run always does, so the
+/// reference does not move). A session without contrast labels every run
+/// `inconclusive` ([`clock::session_reference`]), except a run whose own
+/// probes disagree, straddle the reference or are missing, which stays
 /// `unknown`.
 pub fn label_clocks(runs: &mut [RunReport]) {
+    let readings = |r: &RunReport| [r.clock.probe_before_us, r.clock.probe_after_us];
     let agree =
         |r: &RunReport| clock::probes_agree(r.clock.probe_before_us, r.clock.probe_after_us);
-    let (probe_ref, contrast) = clock::session_reference(
+    let (probe_ref, _) = clock::session_reference(
         runs.iter()
             .filter(|r| agree(r))
-            .flat_map(|r| [r.clock.probe_before_us, r.clock.probe_after_us])
+            .flat_map(readings)
+            .flatten(),
+    );
+    let settled = |r: &RunReport| {
+        clock::probes_settled(r.clock.probe_before_us, r.clock.probe_after_us, probe_ref)
+    };
+    let (_, contrast) = clock::session_reference(
+        runs.iter()
+            .filter(|r| settled(r))
+            .flat_map(readings)
             .flatten(),
     );
     let p50 = |r: &RunReport| r.gpu.as_ref().and_then(|g| g.frame_ms).map(|s| s.p50);
@@ -439,7 +452,7 @@ pub fn label_clocks(runs: &mut [RunReport]) {
     let b2b: Vec<(usize, Option<f64>, Option<f64>)> = runs
         .iter()
         .enumerate()
-        .filter(|(_, r)| r.pace == "back-to-back" && r.valid && agree(r))
+        .filter(|(_, r)| r.pace == "back-to-back" && r.valid && settled(r))
         .map(|(i, r)| (i, p50(r), r.clock.probe_after_us))
         .collect();
     for i in 0..runs.len() {
@@ -743,6 +756,25 @@ mod tests {
         // no run ratio: inconclusive, not low.
         let mut runs = vec![
             planted::run("a", "back-to-back", 0.5, (8.0, 30.0)),
+            planted::run("a", "paced", 1.0, (24.0, 25.0)),
+            planted::run("b", "back-to-back", 0.5, (8.0, 8.1)),
+        ];
+        assert_eq!(labels(&mut runs), ["unknown", "inconclusive", "high"]);
+        assert_eq!(runs[1].clock.ratio_to_back_to_back, None);
+        // Two readings that agree but straddle the reference: unknown, and
+        // no contrast for a flat session either.
+        let mut runs = vec![
+            planted::run("a", "back-to-back", 0.5, (8.0, 8.1)),
+            planted::run("a", "paced", 0.6, (8.1, 8.0)),
+            planted::run("b", "back-to-back", 0.5, (11.0, 13.0)),
+        ];
+        assert_eq!(
+            labels(&mut runs),
+            ["inconclusive", "inconclusive", "unknown"]
+        );
+        // Nor does a straddling back-to-back run calibrate its paced run.
+        let mut runs = vec![
+            planted::run("a", "back-to-back", 0.5, (11.0, 13.0)),
             planted::run("a", "paced", 1.0, (24.0, 25.0)),
             planted::run("b", "back-to-back", 0.5, (8.0, 8.1)),
         ];

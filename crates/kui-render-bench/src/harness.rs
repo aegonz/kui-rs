@@ -706,9 +706,15 @@ fn set_up_thread(spec: &RunSpec) -> (&'static str, Option<String>, Option<CoreLa
     let status = asked.map(Qos::set_self);
     let seen = cpu::kernel_qos_name();
     let policy_arm = spec.wake.time_constraint || spec.wake.work_interval.is_some();
+    let call = match status {
+        Some(Err(code)) => format!("the call returned {code}"),
+        _ => "the call returned 0".to_owned(),
+    };
+    // Off macOS there is no class to read: the call is made and not checked.
     let error = asked
-        .filter(|q| seen != q.as_str() && !(policy_arm && seen == "unspecified"))
-        .map(|q| format!("asked for {} ({status:?}), runs at {seen}", q.as_str()));
+        .filter(|q| cfg!(target_os = "macos") && seen != q.as_str())
+        .filter(|_| !(policy_arm && seen == "unspecified"))
+        .map(|q| format!("asked for {} ({call}), runs at {seen}", q.as_str()));
     let layout = (spec.wake.counters || spec.wake.side_work.is_some())
         .then(CoreLayout::read)
         .flatten();
