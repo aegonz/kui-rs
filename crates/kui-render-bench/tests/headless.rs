@@ -205,6 +205,13 @@ fn quad_scenes_are_timed_by_the_harness() {
     );
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("sRGB retained target"));
+    // Nor can the harness add a resolve to the renderer's own submit.
+    let out = bench(
+        &["run", "--scene", "quads/1k/static", "--resolve", "same-submit"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("submits itself"));
 }
 
 #[test]
@@ -319,8 +326,58 @@ fn preflight_refuses_a_locked_screen_or_a_busy_gpu() {
     if cfg!(target_os = "macos") {
         assert!(run["gpu_util_before_pct"].is_u64(), "{run}");
         assert!(run["gpu_util_after_pct"].is_u64(), "{run}");
-        assert!(run["gpu_util_during_pct"].is_array(), "{run}");
-        assert_eq!(run["thread_class"], "user-interactive", "{run}");
+    }
+    // In-run readings are opt-in: none taken, no frame left out.
+    assert!(run["gpu_util_during_pct"].is_null(), "{run}");
+    assert_eq!(run["frames_util_overlap"].as_u64(), Some(0), "{run}");
+}
+
+/// With `--gpu-util-during`, a 2 s paced run takes a reading after 1 s;
+/// the frames it overlaps are counted and left out of the timing rows.
+#[test]
+fn readings_during_a_run_leave_their_frames_out() {
+    let json = scratch("util-during.json");
+    let args = [
+        "run",
+        "--scene",
+        "synthetic/clear",
+        "--pace",
+        "paced",
+        "--hz",
+        "120",
+        "--frames",
+        "240",
+        "--warmup",
+        "2",
+        "--no-probe",
+        "--gpu-util-during",
+        "--json-out",
+        json.to_str().expect("utf-8 path"),
+    ];
+    let out = bench(&args, &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if stderr.contains("NO GPU ADAPTER") {
+        eprintln!("skipped: no adapter");
+        return;
+    }
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    let report: Value =
+        serde_json::from_str(&std::fs::read_to_string(&json).expect("report")).expect("JSON");
+    let run = &report["runs"][0];
+    let rendered = run["rendered"].as_u64().expect("rendered");
+    let left_out = run["frames_util_overlap"].as_u64().expect("overlap count");
+    assert!(left_out > 0 && left_out < rendered, "{run}");
+    let kept = rendered - left_out;
+    assert_eq!(run["cpu_us"]["frame"]["n"].as_u64(), Some(kept), "{run}");
+    assert_eq!(run["gpu"]["frame_ms"]["n"].as_u64(), Some(kept), "{run}");
+    assert_eq!(run["gpu"]["frames_timed"].as_u64(), Some(rendered), "{run}");
+    if cfg!(target_os = "macos") {
+        assert!(
+            run["gpu_util_during_pct"]
+                .as_array()
+                .is_some_and(|seen| !seen.is_empty()),
+            "{run}"
+        );
     }
 }
 

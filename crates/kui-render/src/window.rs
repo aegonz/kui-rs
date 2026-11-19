@@ -442,21 +442,37 @@ impl WindowRenderer {
         target: &RetainedTarget,
         before: impl FnOnce(&mut wgpu::CommandEncoder),
     ) -> FrameReport {
-        self.draw(target, before, PassTiming::Own).0
+        self.draw(target, before, PassTiming::Own, || {}).0
     }
 
     /// As [`Self::render_full`], timed by the caller: the frame's pass
-    /// writes `timestamps` (the caller's query set) instead of this
-    /// window's own timer, which records nothing for the frame, and the
-    /// frame's submission index comes back with its report (`None` when
-    /// nothing was submitted). For an external timer: the bench's harness,
-    /// which resolves the timestamps once that submission is complete.
+    /// writes `timestamps` (the caller's query set), `before_submit` runs
+    /// right before the frame's command buffer is finished and submitted
+    /// (where the caller's whole-submit bracket starts), and the frame's
+    /// submission index comes back with its report (`None` when nothing
+    /// was submitted). For an external timer: the bench's harness, which
+    /// resolves the timestamps once that submission is complete.
+    ///
+    /// Use it on a window made with `gpu_timing_frames: 0`. The window's
+    /// own timer writes nothing for such a frame, so its
+    /// [`Self::read_gpu_times`] would return a stale value for it (a debug
+    /// build asserts).
     pub fn render_full_timed(
         &mut self,
         target: &RetainedTarget,
         timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+        before_submit: impl FnOnce(),
     ) -> (FrameReport, Option<wgpu::SubmissionIndex>) {
-        self.draw(target, |_| {}, PassTiming::External(timestamps))
+        debug_assert!(
+            self.timer.is_none(),
+            "render_full_timed on a window with its own timer"
+        );
+        self.draw(
+            target,
+            |_| {},
+            PassTiming::External(timestamps),
+            before_submit,
+        )
     }
 
     fn draw(
@@ -464,6 +480,7 @@ impl WindowRenderer {
         target: &RetainedTarget,
         before: impl FnOnce(&mut wgpu::CommandEncoder),
         timing: PassTiming<'_>,
+        before_submit: impl FnOnce(),
     ) -> (FrameReport, Option<wgpu::SubmissionIndex>) {
         let _own = AllocRegion::Own.enter();
         self.begin();
@@ -528,6 +545,7 @@ impl WindowRenderer {
             },
         );
         report.draws = draws.len() as u32;
+        before_submit();
         let index = gpu::submit(shared, encoder);
         uploader.end_frame(index.clone());
         self.frame += 1;

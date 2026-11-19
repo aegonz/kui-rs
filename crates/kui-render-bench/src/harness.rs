@@ -19,6 +19,7 @@ use crate::measure::bracket::{Bracket, CbTimes};
 use crate::measure::clock::Probe;
 use crate::measure::pace::{Effective, Pace, Pacer, Start};
 use crate::measure::timing::{FrameGpu, PassTimer, Placement, ReadRoute};
+use crate::preflight::{UtilSample, UtilSampler};
 
 /// CPU phases a frame may mark.
 pub const MAX_PHASES: usize = 8;
@@ -61,6 +62,12 @@ pub trait Scene {
     /// than the [`OpenCx`] (the report names this one).
     fn drawn_format(&self) -> Option<wgpu::TextureFormat> {
         None
+    }
+    /// Whether its renderer submits through [`FrameCx::before_submit`] and
+    /// [`FrameCx::after_submit`] rather than [`FrameCx::submit`]: then a
+    /// same-submit resolve cannot ride along, and the run is refused.
+    fn submits_itself(&self) -> bool {
+        false
     }
 }
 
@@ -216,6 +223,10 @@ pub struct RunSpec {
     pub warmup: usize,
     pub placement: Placement,
     pub thread: ThreadClass,
+    /// Read the GPU's utilisation during the frames too
+    /// ([`crate::preflight::UtilSampler`]); frames that overlap a reading
+    /// are flagged ([`FrameRec::util_overlap`]).
+    pub gpu_util_during: bool,
 }
 
 /// One measured frame.
@@ -240,6 +251,10 @@ pub struct FrameRec {
     pub own: Totals,
     pub wgpu: Totals,
     pub measure: Totals,
+    /// The frame's span (its start to the start of the frame that reuses
+    /// its slot) overlapped a utilisation reading; the report leaves it out
+    /// of the timing rows.
+    pub util_overlap: bool,
 }
 
 /// A quiet-time lock's state when a run started.
@@ -273,9 +288,10 @@ pub struct RunResult {
     /// frame, in percent ([`crate::preflight::gpu_util`]).
     pub gpu_util_before: Option<u32>,
     pub gpu_util_after: Option<u32>,
-    /// Its readings during the frames, one per
-    /// [`crate::preflight::DURING_GAP`], the run's own work included.
-    pub gpu_util_during: Vec<u32>,
+    /// With [`RunSpec::gpu_util_during`]: its readings during the frames,
+    /// one per [`crate::preflight::DURING_GAP`], the run's own work
+    /// included (unreadable ones left out).
+    pub gpu_util_during: Option<Vec<u32>>,
     pub locks: Vec<LockState>,
 }
 
@@ -470,7 +486,10 @@ pub fn run(scene: &mut dyn Scene, spec: &RunSpec, mut probe: Option<&mut Probe>)
     };
     let mut pacer = Pacer::new(spec.pace);
     let nominal_hz = spec.pace.target_hz().unwrap_or(NOMINAL_HZ);
-    let sampler = crate::preflight::UtilSampler::start(crate::preflight::DURING_GAP);
+    let sampler = spec
+        .gpu_util_during
+        .then(|| UtilSampler::start(crate::preflight::DURING_GAP));
+    let mut starts = Vec::with_capacity(total);
 
     for f in 0..total {
         if f == spec.warmup {
@@ -487,6 +506,7 @@ pub fn run(scene: &mut dyn Scene, spec: &RunSpec, mut probe: Option<&mut Probe>)
         let before = Snapshot::now();
         state.claim_slot(f);
         let start = Instant::now();
+        starts.push(start);
         let mut cx = FrameCx {
             frame: f as u64,
             time: (f + 1) as f64 / nominal_hz,
@@ -525,9 +545,16 @@ pub fn run(scene: &mut dyn Scene, spec: &RunSpec, mut probe: Option<&mut Probe>)
         rec.measure = delta.region(Region::Measure);
     }
     let effective = pacer.effective();
-    let gpu_util_during = sampler.finish();
+    // Stopped now, joined after the probe: a reading in flight must not
+    // delay the probe of the clock state the frames ended in.
+    if let Some(sampler) = &sampler {
+        sampler.stop();
+    }
     state.drain();
+    let drained = Instant::now();
     let probe_after_us = probe.and_then(|p| p.measure(&state.device, &state.queue));
+    let gpu_util_during =
+        sampler.map(|s| flag_overlaps(&mut state.recs, &starts, slots, drained, &s.finish()));
     let gpu_util_after = crate::preflight::gpu_util();
     let mut recs = state.recs;
     recs.drain(..spec.warmup.min(recs.len()));
@@ -550,6 +577,23 @@ pub fn run(scene: &mut dyn Scene, spec: &RunSpec, mut probe: Option<&mut Probe>)
         gpu_util_during,
         locks,
     }
+}
+
+/// Flag each frame whose span, from its start to the start of the frame
+/// that reuses its slot (or the end of the drain), overlaps a reading; the
+/// readings' percentages.
+fn flag_overlaps(
+    recs: &mut [FrameRec],
+    starts: &[Instant],
+    slots: usize,
+    end: Instant,
+    samples: &[UtilSample],
+) -> Vec<u32> {
+    for (f, (rec, &from)) in recs.iter_mut().zip(starts).enumerate() {
+        let to = starts.get(f + slots).copied().unwrap_or(end);
+        rec.util_overlap = samples.iter().any(|s| s.start < to && s.end > from);
+    }
+    samples.iter().filter_map(|s| s.pct).collect()
 }
 
 fn us(d: Duration) -> f32 {
@@ -584,6 +628,16 @@ fn user_interactive() {
     unsafe {
         let _ =
             libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+}
+
+/// Run the calling thread at utility QoS: the utilisation sampler's thread,
+/// so its readings yield to the run thread. A failure leaves it as it was.
+pub(crate) fn utility() {
+    #[cfg(target_os = "macos")]
+    // SAFETY: changes only the calling thread's QoS class; no pointers.
+    unsafe {
+        let _ = libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
     }
 }
 

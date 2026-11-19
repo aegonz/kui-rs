@@ -140,6 +140,11 @@ struct RunArgs {
     /// Before the runs: the screen lock and the idle GPU's utilisation.
     #[arg(long, value_enum, default_value = "check")]
     preflight: PreflightArg,
+    /// Also read the GPU's utilisation once a second during each run. Each
+    /// reading spawns `ioreg`; frames that overlap one are left out of the
+    /// timing rows and counted.
+    #[arg(long)]
+    gpu_util_during: bool,
     /// Where the JSON report goes.
     #[arg(long)]
     json_out: Option<PathBuf>,
@@ -255,6 +260,7 @@ fn run_specs(args: &RunArgs) -> Vec<RunSpec> {
                 ResolveArg::SameSubmit => Placement::SameSubmit,
             },
             thread: ThreadClass::UserInteractive,
+            gpu_util_during: args.gpu_util_during,
         })
         .collect()
 }
@@ -354,6 +360,13 @@ fn run(args: &RunArgs) -> u8 {
                 return 1;
             }
         };
+        if args.resolve == ResolveArg::SameSubmit && scene.submits_itself() {
+            eprintln!(
+                "error: {}: its renderer submits itself, so a same-submit resolve has nowhere to go",
+                entry.name
+            );
+            return 1;
+        }
         let targets = Targets {
             format: scene.drawn_format().unwrap_or(targets.format),
             ..targets

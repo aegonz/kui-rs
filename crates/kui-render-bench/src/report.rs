@@ -141,8 +141,12 @@ pub struct RunReport {
     /// (the reading after includes the run's own work).
     pub gpu_util_before_pct: Option<u32>,
     pub gpu_util_after_pct: Option<u32>,
-    /// Its readings during the frames (see [`crate::preflight`]).
-    pub gpu_util_during_pct: Vec<u32>,
+    /// Its readings during the frames, with `--gpu-util-during` (see
+    /// [`crate::preflight`]).
+    pub gpu_util_during_pct: Option<Vec<u32>>,
+    /// Rendered frames that overlapped such a reading, left out of the
+    /// timing rows.
+    pub frames_util_overlap: usize,
     /// The run thread's scheduling class.
     pub thread_class: &'static str,
     pub locks: Vec<(String, &'static str)>,
@@ -157,18 +161,28 @@ pub struct Targets {
 }
 
 /// Summarise a run. The clock label is filled by [`label_clocks`].
+///
+/// The timing rows (GPU and CPU) leave out frames that overlapped a
+/// utilisation reading ([`FrameRec::util_overlap`]); the fault counts and
+/// `frames_timed` cover every rendered frame.
 pub fn summarize(scene: &str, run: &RunResult, targets: Targets) -> RunReport {
     let recs = &run.recs;
     let rendered: Vec<&FrameRec> = recs.iter().filter(|r| r.rendered).collect();
+    let kept: Vec<&FrameRec> = rendered
+        .iter()
+        .copied()
+        .filter(|r| !r.util_overlap)
+        .collect();
     let gpu = run.read_route.map(|route| {
         let timed = || rendered.iter().filter_map(|r| r.gpu);
+        let kept_timed = || kept.iter().filter_map(|r| r.gpu);
         let passes_ms = run
             .passes
             .iter()
             .enumerate()
             .filter_map(|(i, name)| {
                 Stat::of(
-                    timed()
+                    kept_timed()
                         .filter_map(|g| g.passes.get(i).copied().flatten())
                         .map(|ns| ns / 1e6),
                 )
@@ -176,10 +190,10 @@ pub fn summarize(scene: &str, run: &RunResult, targets: Targets) -> RunReport {
             })
             .collect();
         GpuRows {
-            frame_ms: Stat::of(timed().filter_map(|g| g.frame_ns).map(|ns| ns / 1e6)),
+            frame_ms: Stat::of(kept_timed().filter_map(|g| g.frame_ns).map(|ns| ns / 1e6)),
             passes_ms,
-            cb_frame_ms: Stat::of(rendered.iter().filter_map(|r| r.cb).map(|c| c.frame_ms)),
-            cb_frame_end_ms: Stat::of(rendered.iter().filter_map(|r| r.cb).map(|c| c.frame_end_ms)),
+            cb_frame_ms: Stat::of(kept.iter().filter_map(|r| r.cb).map(|c| c.frame_ms)),
+            cb_frame_end_ms: Stat::of(kept.iter().filter_map(|r| r.cb).map(|c| c.frame_end_ms)),
             ts_degenerate: timed().map(|g| u64::from(g.degenerate)).sum(),
             ts_stale: timed().filter(|g| g.stale).count() as u64,
             poll_errors: run.poll_errors,
@@ -192,11 +206,11 @@ pub fn summarize(scene: &str, run: &RunResult, targets: Targets) -> RunReport {
     });
     let mut cpu_us = BTreeMap::new();
     for (i, name) in run.phases.iter().enumerate() {
-        if let Some(s) = Stat::of(rendered.iter().filter_map(|r| r.cpu_us[i]).map(f64::from)) {
+        if let Some(s) = Stat::of(kept.iter().filter_map(|r| r.cpu_us[i]).map(f64::from)) {
             cpu_us.insert((*name).to_owned(), s);
         }
     }
-    if let Some(s) = Stat::of(rendered.iter().filter_map(|r| r.submit_us).map(f64::from)) {
+    if let Some(s) = Stat::of(kept.iter().filter_map(|r| r.submit_us).map(f64::from)) {
         cpu_us.insert("submit".to_owned(), s);
     }
     for (name, get) in [
@@ -205,7 +219,7 @@ pub fn summarize(scene: &str, run: &RunResult, targets: Targets) -> RunReport {
         ("measure", |r| r.measure_us),
         ("start_late", |r| r.late_us),
     ] {
-        if let Some(s) = Stat::of(rendered.iter().map(|r| f64::from(get(r)))) {
+        if let Some(s) = Stat::of(kept.iter().map(|r| f64::from(get(r)))) {
             cpu_us.insert(name.to_owned(), s);
         }
     }
@@ -255,6 +269,7 @@ pub fn summarize(scene: &str, run: &RunResult, targets: Targets) -> RunReport {
         gpu_util_before_pct: run.gpu_util_before,
         gpu_util_after_pct: run.gpu_util_after,
         gpu_util_during_pct: run.gpu_util_during.clone(),
+        frames_util_overlap: rendered.len() - kept.len(),
         thread_class: run.spec.thread.as_str(),
         locks: run
             .locks
@@ -358,6 +373,16 @@ pub fn line(r: &RunReport) -> String {
             .get(k)
             .map_or_else(|| "-".to_owned(), |s| format!("{:.1}/{:.1}", s.p50, s.p99))
     };
+    let during = match r.gpu_util_during_pct.as_deref() {
+        None => "-".to_owned(),
+        Some(seen) => format!(
+            "max {} ({} frames left out)",
+            seen.iter()
+                .max()
+                .map_or_else(|| "-".to_owned(), u32::to_string),
+            r.frames_util_overlap
+        ),
+    };
     let _ = write!(
         out,
         "| cpu frame p50/p99 {} us | allocs/frame own {:.1} wgpu {:.1} measure {:.1} | clock={} | load {:.2} | gpu util before {} during {} after {} % | locks {}",
@@ -369,10 +394,7 @@ pub fn line(r: &RunReport) -> String {
         r.load_after,
         r.gpu_util_before_pct
             .map_or_else(|| "-".to_owned(), |v| v.to_string()),
-        r.gpu_util_during_pct
-            .iter()
-            .max()
-            .map_or_else(|| "-".to_owned(), |v| format!("max {v}")),
+        during,
         r.gpu_util_after_pct
             .map_or_else(|| "-".to_owned(), |v| v.to_string()),
         r.locks
