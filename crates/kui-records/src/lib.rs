@@ -47,7 +47,7 @@ pub use delta::{
     PaletteRangeError, PaletteWrite, PresentModeRequest, PresentTime, RangeWrite, Riders, RowWrite,
     Run, SegmentHeader, SegmentRecorder, SegmentWrite, SurfaceGeometry,
 };
-pub use fold::FoldReport;
+pub use fold::{FoldBudget, FoldReport};
 pub use footprint::{AA_PAD_PX, Footprint, GivenBounds, SNAP_PAD_PX};
 pub use globals::FrameGlobals;
 pub use handles::{IndexTooLarge, PropId, RangeId, RowIndex, SegmentId, SlotRef};

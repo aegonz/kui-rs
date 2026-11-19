@@ -7,9 +7,9 @@
 use std::collections::BTreeMap;
 
 use kui_records::{
-    DeltaCapacity, DeltaFlags, FrameDelta, KindId, Layer, LineRec, Paint, PaletteEntry,
-    PresentModeRequest, PropId, QuadRec, Riders, RowIndex, RowKind, RowLocal, SegmentHeader,
-    SegmentId, SurfaceGeometry,
+    ARENA_BUDGET_BYTES, DeltaCapacity, DeltaFlags, FoldBudget, FrameDelta, KindId, Layer, LineRec,
+    Paint, PaletteEntry, PresentModeRequest, PropId, QuadRec, Riders, RowIndex, RowKind, RowLocal,
+    SegmentHeader, SegmentId, SurfaceGeometry,
 };
 
 /// Room for every delta these tests build: a fold that would pass a
@@ -749,4 +749,67 @@ fn both_full_paths_replace_the_palette() {
         &ordinary,
         "full into an ordinary delta",
     );
+}
+
+/// `quads` one-quad segments from index `first`, into `delta`.
+fn quads_into(delta: &mut FrameDelta, first: u32, quads: u32) {
+    for index in first..first + quads {
+        let mut segment = delta.begin_segment(SegmentHeader {
+            id: SegmentId::new(index, 0).expect("id"),
+            layer: Layer::Base,
+            root_row: RowIndex::ZERO,
+            order_key: u64::from(index),
+            clip_group: 0,
+        });
+        segment.push(&[QuadRec::new(
+            [0.0, 0.0, 1.0, 1.0],
+            Paint::slot(1),
+            RowIndex::ZERO,
+        )]);
+        segment.finish();
+    }
+}
+
+/// A window whose FULL delta is past the default budget folds ordinary
+/// frames up to that size once its budget has seen that FULL; with the
+/// default budget the same fold overflows. The FULL itself is never refused.
+#[test]
+fn the_fold_budget_follows_the_largest_full_delta() {
+    let big = (ARENA_BUDGET_BYTES / 48 + 20_000) as u32;
+    let full_delta = || {
+        let mut full = FrameDelta::new();
+        full.flags.insert(DeltaFlags::FULL);
+        quads_into(&mut full, 0, big);
+        full
+    };
+    let full = full_delta();
+    let mut budget = FoldBudget::new();
+    assert!(!budget.observe(&build(DeltaFlags::EMPTY, &[Op::Write(1, 0, 1, 3)])));
+    assert!(budget.observe(&full), "a FULL past the budget raises it");
+    assert_eq!((budget.bytes(), budget.grows), (big as usize * 48, 1));
+    assert!(!budget.observe(&full), "the same size again: no growth");
+
+    // The shell that carried the FULL keeps its capacity; it now holds 3 MB
+    // of one frame, and the next 1.5 MB frame folds into it.
+    let fold = |budget_bytes| {
+        let mut accumulated = full_delta();
+        accumulated.reset();
+        quads_into(&mut accumulated, 0, (3 << 20) / 48);
+        let mut newer = FrameDelta::new();
+        quads_into(&mut newer, 70_000, (3 << 19) / 48);
+        accumulated
+            .absorb_newer_within(&newer, budget_bytes)
+            .overflowed
+    };
+    assert!(fold(ARENA_BUDGET_BYTES), "4.5 MB passes the default budget");
+    assert!(!fold(budget.bytes()), "within the window's budget");
+
+    // A FULL folds whatever its size, under either budget.
+    let mut accumulated = build(DeltaFlags::EMPTY, &[Op::Write(2, 0, 1, 3)]);
+    assert!(
+        !accumulated
+            .absorb_newer_within(&full, ARENA_BUDGET_BYTES)
+            .overflowed
+    );
+    assert_eq!(accumulated.arena().len(), full.arena().len());
 }
