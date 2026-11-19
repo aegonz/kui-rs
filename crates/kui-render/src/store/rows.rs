@@ -27,6 +27,9 @@ pub(crate) struct Rows {
     /// zeroed, which is not the identity).
     whole: bool,
     pending: bool,
+    /// The rows the last [`Self::resolve`] changed, for [`Self::write`];
+    /// reserved at the table's size, so it never grows.
+    changed: Vec<u32>,
     pub(crate) out_of_range: u64,
     pub(crate) depth_exceeded: u64,
 }
@@ -40,6 +43,7 @@ impl Rows {
             high: 0,
             whole: true,
             pending: true,
+            changed: Vec::with_capacity(rows),
             out_of_range: 0,
             depth_exceeded: 0,
         }
@@ -107,25 +111,37 @@ impl Rows {
         self.pending
     }
 
-    /// Resolve the table and write every row whose bytes changed; returns
-    /// the bytes written.
-    pub(crate) fn resolve(&mut self, sink: &mut dyn Sink) -> u64 {
+    /// Resolve the table, noting every row whose bytes changed; returns the
+    /// bytes [`Self::write`] then writes. Resolving first lets a frame with
+    /// nothing to write open no batch (a staged one would take a region).
+    pub(crate) fn resolve(&mut self) -> u64 {
         self.pending = false;
+        self.changed.clear();
         let end = if self.whole {
             self.local.len()
         } else {
             self.high as usize
         };
-        let mut bytes = 0;
         for index in 0..end {
             let row = self.resolve_one(index);
             if self.whole || row != self.resolved[index] {
                 self.resolved[index] = row;
-                sink.write(index as u64 * ROW_SIZE, bytemuck::bytes_of(&row));
-                bytes += ROW_SIZE;
+                // At most one per row: within the reservation.
+                self.changed.push(index as u32);
             }
         }
         self.whole = false;
+        self.changed.len() as u64 * ROW_SIZE
+    }
+
+    /// Write the rows the last [`Self::resolve`] changed; returns the bytes.
+    pub(crate) fn write(&mut self, sink: &mut dyn Sink) -> u64 {
+        for &index in &self.changed {
+            let row = &self.resolved[index as usize];
+            sink.write(u64::from(index) * ROW_SIZE, bytemuck::bytes_of(row));
+        }
+        let bytes = self.changed.len() as u64 * ROW_SIZE;
+        self.changed.clear();
         bytes
     }
 

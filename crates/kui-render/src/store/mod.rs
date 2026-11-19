@@ -176,6 +176,18 @@ pub(crate) enum Filter {
     Stale,
 }
 
+/// The records a delta's segment writes placed in retained blocks, by kind
+/// slot: a kind with none has nothing for [`Store::write_records`] to
+/// write.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Placed {
+    /// Every retained record.
+    pub(crate) records: [u32; DRAWN.len()],
+    /// Of those, the ones in blocks that are not fresh: on a staged frame
+    /// only these are staged, so a kind with none opens no staged batch.
+    pub(crate) stale: [u32; DRAWN.len()],
+}
+
 /// The kind slot and drawability of a run, without counting.
 fn drawn_slot(run: &Run, max_rows: u32) -> Option<usize> {
     let slot = slot(run.kind)?;
@@ -365,10 +377,9 @@ impl Store {
     /// Place a delta's segment writes: their runs, and a block (or a
     /// transient span) per kind. Transient records are copied here; retained
     /// ones by [`Self::write_records`]. Returns the records the writes
-    /// placed in retained blocks, by slot: a kind with none has nothing for
-    /// [`Self::write_records`] to write.
-    pub(crate) fn place(&mut self, delta: &FrameDelta, frame: Frame) -> [u32; DRAWN.len()] {
-        let mut placed = [0u32; DRAWN.len()];
+    /// placed in retained blocks.
+    pub(crate) fn place(&mut self, delta: &FrameDelta, frame: Frame) -> Placed {
+        let mut placed = Placed::default();
         for write in delta.segments() {
             let runs = delta.runs_of(write);
             let mut totals = [0u32; DRAWN.len()];
@@ -399,8 +410,12 @@ impl Store {
             self.place_runs(index, runs, drawn);
             for (slot, &need) in totals.iter().enumerate() {
                 self.place_part(index, slot, need, frame);
-                if let Place::Retained(_) = self.table.rows()[index].parts[slot].place {
-                    placed[slot] += need;
+                let part = self.table.rows()[index].parts[slot];
+                if let Place::Retained(_) = part.place {
+                    placed.records[slot] += need;
+                    if part.fresh_for != frame.fence.open() {
+                        placed.stale[slot] += need;
+                    }
                 }
             }
             for (slot, &need) in totals.iter().enumerate() {

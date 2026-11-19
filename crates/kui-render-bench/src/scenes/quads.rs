@@ -15,7 +15,10 @@
 //! - **churn_mixed**, on a grid made by [`QuadGrid::mixed`]: every segment
 //!   draws its quad 1 to [`MIXED_MAX`] times, and 1 % of them (at least
 //!   one) take a new count each frame, all drawn from a fixed seed, so
-//!   blocks of many size classes are freed and taken side by side.
+//!   blocks of many size classes are freed and taken side by side. The
+//!   copies past the first are one device pixel at the quad's corner, so
+//!   the scene covers the target about once: drawn whole, they blended
+//!   about 62 targets a frame and made the GPU, not the store, the limit.
 
 use kui_records::{
     DeltaFlags, Footprint, FrameDelta, Layer, Paint, PaletteEntry, PropId, QuadRec, RowIndex,
@@ -224,8 +227,16 @@ impl QuadGrid {
         if count == 1 {
             segment.push(&self.quads[index..=index]);
         } else {
-            // The same quad over itself: the picture does not change.
-            let copies = [self.quads[index]; MIXED_MAX];
+            // The same quad over itself: the picture does not change. On a
+            // mixed grid the copies past the first are one device pixel at
+            // its corner, inside it: the same records, a pixel of fill each.
+            let mut copies = [self.quads[index]; MIXED_MAX];
+            if self.mixed {
+                for copy in &mut copies[1..] {
+                    let [x, y, _, _] = copy.rect;
+                    copy.rect = [x, y, x + 1.0 / SCALE, y + 1.0 / SCALE];
+                }
+            }
             segment.push(&copies[..count]);
         }
         segment.finish();

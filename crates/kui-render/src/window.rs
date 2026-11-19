@@ -489,7 +489,6 @@ impl WindowRenderer {
             dashes_written,
             ..
         } = self;
-        let queue = shared.queue();
         if full && store.resync.is_lost() {
             // The loss took every row: this FULL delta rewrites the table.
             rows.lose();
@@ -503,8 +502,8 @@ impl WindowRenderer {
             + rows.write_bound(delta, full)
             + palette
             + store.transient_bound();
-        uploader.reserve(shared, bound);
-        // After the reservation, which may have waited for the GPU.
+        // Noted only: the first staged batch takes it.
+        uploader.reserve(bound);
         store.retire(uploader.fence());
         if !uploader.in_place()
             && store.free_room() < delta.removed().len() + delta.segments().len()
@@ -541,38 +540,43 @@ impl WindowRenderer {
         for (slot, &slab) in KIND_SLABS.iter().enumerate() {
             // A kind with no retained records in the delta takes no write
             // batch: a quad-only frame pays nothing for lines.
-            if placed[slot] > 0 {
+            if placed.records[slot] > 0 {
                 let mut write = |filter, fresh_route: bool| {
                     let pass = |sink: &mut dyn crate::upload::Sink| {
                         store.write_records(delta, slot, filter, frame, sink)
                     };
                     if fresh_route {
-                        uploader.batch_fresh(queue, slab, pass)
+                        uploader.batch_fresh(shared, slab, pass)
                     } else {
-                        uploader.batch(queue, slab, pass)
+                        uploader.batch(shared, slab, pass)
                     }
                 };
                 report.record_bytes += if frame.in_place {
                     write(Filter::All, false)
                 } else {
                     // Two batches: one slab's in-place and staged writes
-                    // never hold two mapped pointers at once.
-                    write(Filter::Fresh, true) + write(Filter::Stale, false)
+                    // never hold two mapped pointers at once. Only a stale
+                    // write opens the staged one: it takes a ring region.
+                    let mut bytes = write(Filter::Fresh, true);
+                    if placed.stale[slot] > 0 {
+                        bytes += write(Filter::Stale, false);
+                    }
+                    bytes
                 };
             }
         }
         for (slot, &slab) in KIND_SLABS.iter().enumerate() {
             if let Some((offset, bytes)) = store.take_transient(slot) {
                 report.transient_bytes += bytes.len() as u64;
-                uploader.batch(queue, slab, |sink| sink.write(offset, bytes));
+                uploader.batch(shared, slab, |sink| sink.write(offset, bytes));
             }
         }
         rows.apply(delta);
-        if rows.is_pending() {
-            report.row_bytes = uploader.batch(queue, SlabId::Rows, |sink| rows.resolve(sink));
+        if rows.is_pending() && rows.resolve() > 0 {
+            report.row_bytes = uploader.batch(shared, SlabId::Rows, |sink| rows.write(sink));
         }
-        if !delta.palette_writes().is_empty() {
-            report.palette_bytes = uploader.batch(queue, SlabId::Palette, |sink| {
+        if palette > 0 {
+            report.palette_bytes = uploader.batch(shared, SlabId::Palette, |sink| {
                 let mut bytes = 0;
                 for write in delta.palette_writes() {
                     let entries: &[u8] = bytemuck::cast_slice(delta.palette_entries(write));
@@ -617,7 +621,7 @@ impl WindowRenderer {
             SlabId::Dashes,
         ] {
             let len = self.uploader.buffer(slab).size();
-            self.uploader.batch(self.shared.queue(), slab, |sink| {
+            self.uploader.batch(&self.shared, slab, |sink| {
                 let mut at = 0;
                 while at < len {
                     let chunk = (len - at).min(garbage.len() as u64);
@@ -708,31 +712,29 @@ impl WindowRenderer {
             dashes_written,
             ..
         } = self;
-        let queue = shared.queue();
         let (width, height) = target.size();
         let wanted = FrameGlobals::for_target(width, height);
         let rows_first = rows.is_pending();
         if *globals != Some(wanted) || rows_first || !*dashes_written {
             uploader.reserve(
-                shared,
                 size_of::<FrameGlobals>() as u64 + rows.pending_bound() + DASH_TABLE_BYTES,
             );
         }
         if !*dashes_written {
             // The built-in patterns: the delta carries no dash writes yet.
             let table = DashEntry::default_table();
-            uploader.batch(queue, SlabId::Dashes, |sink| {
+            uploader.batch(shared, SlabId::Dashes, |sink| {
                 sink.write(0, bytemuck::cast_slice(&table));
             });
             *dashes_written = true;
             report.dash_bytes = DASH_TABLE_BYTES;
         }
-        if rows_first {
+        if rows_first && rows.resolve() > 0 {
             // A window drawn before any apply still needs its identity rows.
-            uploader.batch(queue, SlabId::Rows, |sink| rows.resolve(sink));
+            uploader.batch(shared, SlabId::Rows, |sink| rows.write(sink));
         }
         if *globals != Some(wanted) {
-            uploader.batch(queue, SlabId::Globals, |sink| {
+            uploader.batch(shared, SlabId::Globals, |sink| {
                 sink.write(0, bytemuck::bytes_of(&wanted))
             });
             *globals = Some(wanted);

@@ -682,6 +682,86 @@ fn a_staged_frame_flushes_rather_than_waits() {
     assert_eq!(read_texture(&shared, &large), large_data);
 }
 
+/// Ruling 9 restated (F-97): a staged frame whose writes all land in fresh
+/// blocks takes no staging-ring region, so it never waits, even with the
+/// GPU three frames behind. A stale rewrite in the same state still waits
+/// for its region: back-pressure, counted as a ring wait, apart from the
+/// upload waits.
+#[test]
+fn a_fresh_only_frame_never_waits() {
+    let shared = common::shared();
+    // Each busy frame outlasts the CPU's next few frames.
+    let busy = common::busy_pipeline(&shared, 4 * BUSY_ITERATIONS);
+    let (mut window, target) = common::window(&shared, SIZE, SIZE);
+    let corner = |x: f32| quad([x, 8.0, x + 32.0, 40.0], Color::rgb(0, 128, 255));
+    let mut scene = mirror(vec![
+        vec![whole(Color::rgb(220, 20, 60))],
+        vec![corner(8.0)],
+    ]);
+    window.apply(&scene.full());
+    window.render_full(&target);
+    idle(&mut window);
+    let start = window.counters().upload;
+    // Frame A runs in place; B, C and D each stage a same-class rewrite of
+    // segment 0 while the frame before runs, so each takes one of the
+    // three ring regions. All four keep the GPU busy.
+    assert!(window.begin_frame(), "the GPU is idle");
+    busy_frame(&mut window, &target, &busy, &shared);
+    let mut delta = FrameDelta::new();
+    for blue in [250, 251, 252] {
+        scene.segments[0] = vec![whole(Color::rgb(1, 2, blue))];
+        delta.reset();
+        scene.write_segment(&mut delta, 0);
+        assert!(!window.apply(&delta).in_place, "the frame before runs");
+        busy_frame(&mut window, &target, &busy, &shared);
+    }
+    let before = window.counters().upload;
+    assert_eq!(before.frames_staged - start.frames_staged, 3, "{before:?}");
+    assert_eq!(
+        before.ring_waits, start.ring_waits,
+        "no region was busy yet"
+    );
+
+    // Frame E: segment 1 grows from one quad to two, so it moves to a fresh
+    // block; the root row is written again unchanged, which resolves to no
+    // row write. That is all it writes.
+    scene.segments[1].push(corner(48.0));
+    delta.reset();
+    scene.write_segment(&mut delta, 1);
+    delta.write_row(common::root_prop(), scene.root);
+    let report = window.apply(&delta);
+    window.render_full(&target);
+    let after = window.counters().upload;
+    assert!(!report.in_place, "frame D runs: E is staged");
+    assert_eq!(report.row_bytes, 0, "the row resolves as it was");
+    assert!(after.bytes_fresh > before.bytes_fresh, "{after:?}");
+    assert_eq!(after.bytes_staged, before.bytes_staged, "nothing staged");
+    assert_eq!(
+        (after.ring_waits, after.upload_waits),
+        (before.ring_waits, before.upload_waits),
+        "a fresh-only frame waited for the GPU: {after:?}"
+    );
+
+    // Frame F stages a stale rewrite in the same state: its region's last
+    // frame (C) still runs, so it waits, counted as a ring wait.
+    scene.segments[0] = vec![whole(Color::rgb(1, 2, 253))];
+    delta.reset();
+    scene.write_segment(&mut delta, 0);
+    assert!(!window.apply(&delta).in_place, "frame E runs behind D");
+    window.render_full(&target);
+    let control = window.counters().upload;
+    assert_eq!(control.ring_waits, before.ring_waits + 1, "{control:?}");
+    assert_eq!(control.upload_waits, before.upload_waits, "{control:?}");
+    let config = common::small_config();
+    assert_eq!(
+        differing(
+            &target.read_pixels(&shared),
+            &fresh_picture(&shared, &scene, config)
+        ),
+        0
+    );
+}
+
 /// Two applies on one staged frame: a staged rewrite of a segment, then
 /// its removal and a new segment. The running frame keeps its picture and
 /// the next one shows only the new segment.
