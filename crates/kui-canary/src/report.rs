@@ -39,7 +39,8 @@ use crate::workload::WorkloadReadings;
 /// 10: `WindowedExtras` carries the late latch's per-frame terms, its GPU term checked against
 ///    the present call, its join losses, and the primary window's show, visible report and
 ///    first frame.
-pub const CANARY_REPORT_VERSION: u32 = 10;
+/// 11: the latch's terms count the presented records with no latch u beside `latch_sample_ns`.
+pub const CANARY_REPORT_VERSION: u32 = 11;
 /// Document kind used in errors.
 pub const CANARY_REPORT_DOCUMENT: &str = "canary report";
 /// Document kind used in cold-tier errors.
@@ -1137,6 +1138,11 @@ mod tests {
     #[test]
     fn the_frame_group_split_and_the_glass_checks_are_report_version_9() {
         const { assert!(CANARY_REPORT_VERSION >= 9) };
+    }
+
+    #[test]
+    fn presented_frames_without_a_latch_u_are_report_version_11() {
+        const { assert!(CANARY_REPORT_VERSION >= 11) };
     }
 
     #[test]

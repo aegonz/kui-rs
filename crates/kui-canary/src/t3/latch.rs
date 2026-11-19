@@ -78,6 +78,10 @@ pub struct LatchTerms {
     pub latch_gpu_ns: Metric<Distribution>,
     /// u + r + g, for the frames the latch joined.
     pub latch_sample_ns: Metric<Distribution>,
+    /// Presented records with no `latch_ui_ns`, the run's last presented
+    /// frame left out (its u travels with a frame the run never
+    /// publishes): frames `latch_sample_ns` cannot hold.
+    pub presented_without_latch_ui: u64,
     /// The estimator's p95 of u + r + g a slot's latch point was computed
     /// from.
     pub latch_estimate_ns: Metric<Distribution>,
@@ -87,6 +91,20 @@ pub struct LatchTerms {
     /// sat (the estimate plus the reserve, unless clamped to the slot's
     /// start).
     pub latch_lead_ns: Metric<Distribution>,
+}
+
+/// Presented records with no `latch_ui_ns`, the highest-numbered presented
+/// record left out.
+fn presented_without_latch_ui(records: &[FrameTimings]) -> u64 {
+    let presented = || {
+        records
+            .iter()
+            .filter(|record| record.outcome == FrameOutcome::Submitted)
+    };
+    let last = presented().map(|record| record.frame_id).max();
+    presented()
+        .filter(|record| record.latch_ui_ns.is_none() && Some(record.frame_id) != last)
+        .count() as u64
 }
 
 impl LatchTerms {
@@ -104,6 +122,7 @@ impl LatchTerms {
             gpu_cost_ns: of(|record| record.gpu_cost_ns),
             latch_gpu_ns: of(|record| record.latch_gpu_ns),
             latch_sample_ns: of(FrameTimings::latch_sample_ns),
+            presented_without_latch_ui: presented_without_latch_ui(records),
             latch_estimate_ns: of(|record| record.latch_estimate_ns),
             latch_reserve_ns: of(|record| record.latch_reserve_ns),
             latch_lead_ns: of(|record| {
@@ -314,13 +333,14 @@ impl LatchSection {
         };
         format!(
             "latch joins lapped {}, abandoned {} ({} after {} ms), presented unjoined {} ({} \
-             after); {check}",
+             after), presented without u {}; {check}",
             self.joins.lapped,
             self.joins.abandoned,
             count(self.joins.abandoned_at_steady),
             self.joins.steady_after_ms,
             self.presented_unjoined.frames,
-            count(self.presented_unjoined.at_steady)
+            count(self.presented_unjoined.at_steady),
+            self.terms.presented_without_latch_ui
         )
     }
 
@@ -567,9 +587,32 @@ mod tests {
         assert_eq!(
             line,
             "latch joins lapped 0, abandoned 2 (2 after 1000 ms), presented unjoined 0 (0 \
-             after); gpu_cost - latch_gpu - present call over 1 frames (0 capped, 0 fixed): min \
+             after), presented without u 0; gpu_cost - latch_gpu - present call over 1 frames (0 capped, 0 fixed): min \
              1000 p50 1000 p99 1000 max 1000 ns"
         );
+    }
+
+    /// F-76: presented records that lost their u are counted, the run's
+    /// last presented frame and unpresented records left out.
+    #[test]
+    fn presented_records_without_a_latch_u_are_counted_but_the_last() {
+        let mut lost = joined(2);
+        lost.latch_ui_ns = None;
+        let mut displaced = FrameTimings::new(3);
+        displaced.outcome = FrameOutcome::Overwritten;
+        let mut last = joined(4);
+        last.latch_ui_ns = None;
+        let section = LatchSection::from_records(
+            &[joined(1), lost, displaced, last],
+            LatchJoins::between(JoinTotals::default(), None, JoinTotals::default()),
+            None,
+        );
+        assert_eq!(section.terms.presented_without_latch_ui, 1);
+        let Metric::Measured(sample) = section.terms.latch_sample_ns else {
+            panic!("measured");
+        };
+        assert_eq!(sample.samples, 1);
+        assert!(section.summary().contains("presented without u 1;"));
     }
 
     #[test]
