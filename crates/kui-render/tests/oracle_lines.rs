@@ -330,12 +330,12 @@ fn a_content_loss_rewrites_the_dash_table() {
     window.simulate_content_loss();
     window.apply(&scene.full());
     let frame = window.render_full(&target);
-    assert_eq!(frame.dash_bytes, 4096, "the table is written again");
     assert_eq!(
         common::differing(&target.read_pixels(&shared), &picture),
         0,
         "the dashes draw as before the loss"
     );
+    assert_eq!(frame.dash_bytes, 4096, "the table is written again");
     let next = window.render_full(&target);
     assert_eq!(next.dash_bytes, 0, "and only once");
 }

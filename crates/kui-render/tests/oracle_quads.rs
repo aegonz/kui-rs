@@ -202,31 +202,41 @@ fn quad_shadow() {
 fn quad_turned_and_stretched() {
     // Rows that turn and stretch: the frame's axes, the arc kernel off the
     // device's axes, and radii and borders scaled by the smaller axis scale.
-    check("quad_turned_and_stretched", OracleTolerance::SDF_EDGES, |scale| {
-        let mut scene = scene(300, 210, scale, 0.0, 0.0);
-        scene.rows.extend([
-            turned_row(scale, scale, 30.0, 60.0 * scale, 8.0 * scale),
-            turned_row(1.5 * scale, scale, 0.0, 150.0 * scale, 8.0 * scale),
-            turned_row(1.25 * scale, 0.8 * scale, -20.0, 160.0 * scale, 140.0 * scale),
-        ]);
-        let mut items = Vec::new();
-        for index in 1..=3 {
-            let under = |rect, fill| QuadRec::new(rect, fill, row(index));
-            items.extend([
-                under([0.0, 0.0, 50.0, 30.0], Paint::slot(1)).with_radii([10.0, 2.0, 6.0, 0.0]),
-                under([5.3, 40.6, 60.1, 70.2], Paint::slot(4))
-                    .with_radii([8.0; 4])
-                    .with_border(Paint::slot(3), 3.0),
-                under([66.0, 4.0, 90.5, 64.0], Paint::slot(2))
-                    .with_radii([4.0, 12.0, 0.0, 12.0])
-                    .with_border(Paint::slot(1), 2.0)
-                    .with_common_flags(flags::PIXEL_FIXED),
-                under([20.2, 75.4, 21.1, 76.2], Paint::slot(2)).with_radii([0.3; 4]),
+    check(
+        "quad_turned_and_stretched",
+        OracleTolerance::SDF_EDGES,
+        |scale| {
+            let mut scene = scene(300, 210, scale, 0.0, 0.0);
+            scene.rows.extend([
+                turned_row(scale, scale, 30.0, 60.0 * scale, 8.0 * scale),
+                turned_row(1.5 * scale, scale, 0.0, 150.0 * scale, 8.0 * scale),
+                turned_row(
+                    1.25 * scale,
+                    0.8 * scale,
+                    -20.0,
+                    160.0 * scale,
+                    140.0 * scale,
+                ),
             ]);
-        }
-        scene.push(items.into_iter().map(Item::Quad));
-        scene
-    });
+            let mut items = Vec::new();
+            for index in 1..=3 {
+                let under = |rect, fill| QuadRec::new(rect, fill, row(index));
+                items.extend([
+                    under([0.0, 0.0, 50.0, 30.0], Paint::slot(1)).with_radii([10.0, 2.0, 6.0, 0.0]),
+                    under([5.3, 40.6, 60.1, 70.2], Paint::slot(4))
+                        .with_radii([8.0; 4])
+                        .with_border(Paint::slot(3), 3.0),
+                    under([66.0, 4.0, 90.5, 64.0], Paint::slot(2))
+                        .with_radii([4.0, 12.0, 0.0, 12.0])
+                        .with_border(Paint::slot(1), 2.0)
+                        .with_common_flags(flags::PIXEL_FIXED),
+                    under([20.2, 75.4, 21.1, 76.2], Paint::slot(2)).with_radii([0.3; 4]),
+                ]);
+            }
+            scene.push(items.into_iter().map(Item::Quad));
+            scene
+        },
+    );
 }
 
 #[test]

@@ -118,7 +118,10 @@ mod tests {
         assert!(DashEntry::pair(f32::NAN, 1.0).is_solid());
         // As the shader: a finite pattern of 1e30 or more draws solid.
         assert!(DashEntry::pair(1.0e30, 1.0).is_solid());
-        assert!(DashEntry::pair(f32::MAX, f32::MAX).is_solid(), "the sum overflows");
+        assert!(
+            DashEntry::pair(f32::MAX, f32::MAX).is_solid(),
+            "the sum overflows"
+        );
         assert!(!DashEntry::pair(1.0e29, 1.0).is_solid());
         assert_eq!(DashEntry::SOLID.lengths(), &[] as &[f32]);
     }
