@@ -371,7 +371,8 @@ impl Uploader {
             staging,
             completion: Completion::default(),
             mode: Mode::Undecided,
-            // One frame stages into one region, so this never grows.
+            // Every flush drains it and one region holds at most this many
+            // writes, so it never grows.
             copies: Vec::with_capacity((staging_region_bytes / MIN_STAGED_WRITE) as usize),
             textures: Vec::with_capacity(TEXTURE_COPIES),
             seq: 0,
@@ -452,9 +453,13 @@ impl Uploader {
     }
 
     /// Before staged writes of at most `bound` bytes: make a region of the
-    /// ring active with that much room, or, when none can hold it, submit
-    /// the frame's staged copies, wait for the GPU (bounded, counted) and
-    /// write the rest of the frame in place.
+    /// ring active with that much room. When the active region is too full
+    /// but a region holds the bound, its copies are submitted on their own
+    /// and the next region taken: free for a frame's first flush, while a
+    /// second comes back to the running frame's region and waits for it
+    /// when that frame staged (bounded, counted). When no region holds the
+    /// bound, the frame's staged copies are submitted, the GPU waited for
+    /// (bounded, counted) and the rest of the frame written in place.
     pub(crate) fn reserve(&mut self, shared: &DeviceShared, bound: u64) {
         // A frame with nothing to write takes no region, so never waits.
         if bound == 0 || self.mode != Mode::Staged || self.lost {
@@ -469,7 +474,7 @@ impl Uploader {
             .is_some_and(|ring| ring.is_active() && bound <= ring.region_bytes())
         {
             // The active region is too full: send its copies now and take
-            // the next region, which needs no wait for the running frame.
+            // the next region.
             self.flush_copies(shared);
             if self.activate(shared, bound) {
                 return;
@@ -629,7 +634,8 @@ impl Uploader {
     /// Stage a texture write: its rows go into the staging ring, whatever
     /// the frame's mode, and one `copy_buffer_to_texture` is encoded ahead
     /// of the frame's draws (a full copy list or region is submitted first,
-    /// on its own). On the degraded route it is a `queue.write_texture`.
+    /// on its own, which waits as [`Self::reserve`]'s flush does). On the
+    /// degraded route it is a `queue.write_texture`.
     /// Whether it was taken: a write refused (too large for a region, a
     /// lost device, a malformed write) is counted in `writes_refused`.
     pub(crate) fn stage_texture(
