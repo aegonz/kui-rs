@@ -1,0 +1,204 @@
+//! Flat-quad scenes: a grid of one-quad segments over the retained target,
+//! drawn at scale 2, and the deltas that drive it.
+//!
+//! - **static**: an empty delta every frame.
+//! - **tick**: 100 single-quad rewrites a frame (4,800 bytes of records),
+//!   chosen by a fixed generator, each a new literal colour in the same
+//!   rect, so no frame changes the structure.
+
+use kui_records::{
+    DeltaFlags, FrameDelta, Layer, Paint, PaletteEntry, PropId, QuadRec, RowIndex, RowKind,
+    RowLocal, SegmentHeader, SegmentId, flags,
+};
+use kui_render::WindowConfig;
+use kui_types::Color;
+
+/// The retained target, in device pixels: a 1512 × 982 point window at 2x.
+pub const TARGET: (u32, u32) = (3024, 1964);
+/// The root row's scale.
+pub const SCALE: f32 = 2.0;
+/// Quads rewritten by one tick.
+pub const TICK_REWRITES: usize = 100;
+const PALETTE: usize = 8;
+
+/// How many quads a scene draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GridSize {
+    /// 40 × 25 quads.
+    K1,
+    /// 500 × 290 quads.
+    K145,
+}
+
+impl GridSize {
+    /// The name in reports and bench IDs.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::K1 => "1k",
+            Self::K145 => "145k",
+        }
+    }
+
+    /// Columns and rows.
+    pub const fn dims(self) -> (u32, u32) {
+        match self {
+            Self::K1 => (40, 25),
+            Self::K145 => (500, 290),
+        }
+    }
+}
+
+/// What each frame's delta carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// Nothing.
+    Static,
+    /// [`TICK_REWRITES`] single-quad rewrites.
+    Tick,
+}
+
+impl Phase {
+    /// The name in reports and bench IDs.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Static => "static",
+            Self::Tick => "tick",
+        }
+    }
+}
+
+/// The app side of a quad grid: every quad as it stands.
+#[derive(Debug, Clone)]
+pub struct QuadGrid {
+    size: GridSize,
+    quads: Vec<QuadRec>,
+    palette: Vec<PaletteEntry>,
+    rng: u64,
+}
+
+impl QuadGrid {
+    /// The grid of `size`, half its quads filled from the palette and half
+    /// with literal colours.
+    pub fn new(size: GridSize) -> Self {
+        let (cols, rows) = size.dims();
+        let (width, height) = (TARGET.0 as f32 / SCALE, TARGET.1 as f32 / SCALE);
+        let (cell_w, cell_h) = (width / cols as f32, height / rows as f32);
+        let quads = (0..rows)
+            .flat_map(|row| (0..cols).map(move |col| (col, row)))
+            .enumerate()
+            .map(|(index, (col, row))| {
+                let (x, y) = (col as f32 * cell_w, row as f32 * cell_h);
+                let rect = [x + 0.5, y + 0.5, x + cell_w - 0.5, y + cell_h - 0.5];
+                let fill = if index.is_multiple_of(2) {
+                    Paint::slot((index % PALETTE) as u16)
+                } else {
+                    Paint::Literal(color(index as u64))
+                };
+                QuadRec::new(rect, fill, RowIndex::ZERO).with_common_flags(flags::SNAP)
+            })
+            .collect();
+        let palette = (0..PALETTE as u64)
+            .map(|i| PaletteEntry::from_color(color(i * 7919)))
+            .collect();
+        Self {
+            size,
+            quads,
+            palette,
+            rng: 0x2545_f491_4f6c_dd1d,
+        }
+    }
+
+    /// The scene's size.
+    pub const fn size(&self) -> GridSize {
+        self.size
+    }
+
+    /// Quads (one per segment).
+    pub fn len(&self) -> usize {
+        self.quads.len()
+    }
+
+    /// Whether the grid has no quads.
+    pub fn is_empty(&self) -> bool {
+        self.quads.is_empty()
+    }
+
+    /// A window's capacities for this grid.
+    pub fn config(&self) -> WindowConfig {
+        let quads = (self.len() as u32).next_power_of_two().max(4096);
+        WindowConfig {
+            max_quads: quads,
+            max_rows: 16,
+            max_segments: quads,
+            ..WindowConfig::default()
+        }
+    }
+
+    fn write(&self, delta: &mut FrameDelta, index: usize) {
+        let header = SegmentHeader {
+            id: SegmentId::new(index as u32, 0).expect("a grid index fits"),
+            layer: Layer::Base,
+            root_row: RowIndex::ZERO,
+            order_key: index as u64 * 16,
+            clip_group: 0,
+        };
+        let mut segment = delta.begin_segment(header);
+        segment.push(&self.quads[index..=index]);
+        segment.finish();
+    }
+
+    /// Everything, as a FULL delta: every segment, the root row at
+    /// [`SCALE`] and the whole palette.
+    pub fn full(&self) -> FrameDelta {
+        let mut delta = FrameDelta::new();
+        delta.flags.insert(DeltaFlags::FULL);
+        for index in 0..self.len() {
+            self.write(&mut delta, index);
+        }
+        let root = RowLocal::new(None, RowKind::Affine).with_affine([
+            [SCALE, 0.0],
+            [0.0, SCALE],
+            [0.0, 0.0],
+        ]);
+        delta.write_row(PropId::new(0, 0).expect("row 0"), root);
+        delta
+            .write_palette(0, &self.palette)
+            .expect("the palette fits");
+        delta
+    }
+
+    /// Reset `delta` and record the next frame of `phase` into it.
+    pub fn next(&mut self, phase: Phase, delta: &mut FrameDelta) {
+        delta.reset();
+        if phase == Phase::Tick {
+            for _ in 0..TICK_REWRITES {
+                let index = (self.step() % self.len() as u64) as usize;
+                let fill = Paint::Literal(color(self.step()));
+                self.quads[index] = self.quads[index].with_fill(fill);
+                self.write(delta, index);
+            }
+        }
+    }
+
+    fn step(&mut self) -> u64 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        self.rng
+    }
+}
+
+/// The record bytes `delta`'s segment writes carry (a superseded write's
+/// runs stay in the arena, unlisted).
+pub fn run_bytes(delta: &FrameDelta) -> u64 {
+    let runs = delta
+        .segments()
+        .iter()
+        .flat_map(|write| delta.runs_of(write));
+    runs.map(|run| run.byte_len() as u64).sum()
+}
+
+fn color(seed: u64) -> Color {
+    let mixed = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40;
+    Color::rgb(mixed as u8, (mixed >> 8) as u8, (mixed >> 16) as u8)
+}

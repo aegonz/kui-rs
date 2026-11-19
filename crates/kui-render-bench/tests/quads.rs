@@ -1,0 +1,210 @@
+//! The quad scenes' acceptance checks: allocations by region, upload bytes,
+//! the degraded route and the no-adapter exit. Needs the Metal adapter;
+//! never skipped.
+
+use std::sync::{Arc, OnceLock};
+
+use kui_records::{
+    DeltaFlags, FrameDelta, Layer, Paint, PropId, QuadRec, RowIndex, RowKind, RowLocal,
+    SegmentHeader, SegmentId,
+};
+use kui_render::{
+    DeviceOptions, DeviceShared, RetainedTarget, UploadRoute, WindowConfig, WindowRenderer,
+};
+use kui_render_bench::acceptance::{Pacing, SceneRun};
+use kui_render_bench::alloc::CountingAlloc;
+use kui_render_bench::scenes::quads::{GridSize, Phase};
+use kui_types::Color;
+
+#[global_allocator]
+static ALLOC: CountingAlloc = CountingAlloc;
+
+fn shared() -> Arc<DeviceShared> {
+    static SHARED: OnceLock<Arc<DeviceShared>> = OnceLock::new();
+    Arc::clone(SHARED.get_or_init(|| {
+        DeviceShared::new(&DeviceOptions::default())
+            .unwrap_or_else(|error| panic!("{error}: the GPU tests need a Metal adapter"))
+    }))
+}
+
+#[test]
+fn steady_frames_allocate_nothing() {
+    let mut run = SceneRun::new(&shared(), GridSize::K1, 0);
+    for phase in [Phase::Static, Phase::Tick] {
+        // Back to back: the staged route and its waits run too.
+        let report = run.phase(phase, Pacing::BackToBack, 5_000);
+        eprintln!("{}", report.line());
+        assert_eq!(report.own_allocs, 0, "{}", report.line());
+        assert_eq!(report.route, "mapped");
+        if phase == Phase::Static {
+            // Nothing to write: no region of the staging ring, no wait.
+            assert_eq!(report.upload_waits, 0, "{}", report.line());
+        }
+    }
+}
+
+#[test]
+fn wgpu_allocs_independent_of_scene_size() {
+    // A device of its own: wgpu sizes its pooled usage trackers to the
+    // device's resource count, so another test creating resources on a
+    // shared device can add a reallocation to a measured frame.
+    let shared = DeviceShared::new(&DeviceOptions::default())
+        .unwrap_or_else(|error| panic!("{error}: the GPU tests need a Metal adapter"));
+    let reports = |size| {
+        let mut run = SceneRun::new(&shared, size, 0);
+        [Phase::Static, Phase::Tick].map(|phase| run.phase(phase, Pacing::Fenced, 200))
+    };
+    let (small, large) = (reports(GridSize::K1), reports(GridSize::K145));
+    for (small, large) in small.iter().zip(&large) {
+        eprintln!("{}\n{}", small.line(), large.line());
+        assert_eq!((small.draws, large.draws), (1, 1), "each scene is one draw");
+        assert_eq!((small.instances, large.instances), (1000, 145_000));
+        assert_eq!(
+            small.wgpu_allocs,
+            large.wgpu_allocs,
+            "wgpu allocations per frame depend on the scene size:\n{}\n{}",
+            small.line(),
+            large.line()
+        );
+        assert!(
+            small.wgpu_allocs > 0,
+            "the region guard counts wgpu's allocations"
+        );
+    }
+}
+
+#[test]
+fn upload_bytes_equal_written_bytes() {
+    let mut run = SceneRun::new(&shared(), GridSize::K1, 0);
+    let (written, uploaded) = run.setup_bytes;
+    assert_eq!(uploaded, written, "the FULL frame");
+    for phase in [Phase::Static, Phase::Tick] {
+        for pacing in [Pacing::Fenced, Pacing::BackToBack] {
+            let report = run.phase(phase, pacing, 300);
+            assert_eq!(
+                report.uploaded_bytes,
+                report.written_bytes,
+                "{}",
+                report.line()
+            );
+            assert_eq!(
+                report.written_bytes == 0,
+                phase == Phase::Static,
+                "{}",
+                report.line()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_run_shorter_than_its_block_uploads_only_the_run() {
+    let shared = shared();
+    let mut window = WindowRenderer::new(
+        &shared,
+        WindowConfig {
+            max_quads: 64,
+            max_segments: 16,
+            ..WindowConfig::default()
+        },
+    );
+    let target = RetainedTarget::new(&shared, 32, 32);
+    let quad = |x: f32| {
+        QuadRec::new(
+            [x, 0.0, x + 4.0, 4.0],
+            Paint::Literal(Color::rgb(1, 2, 3)),
+            RowIndex::ZERO,
+        )
+    };
+    let header = SegmentHeader {
+        id: SegmentId::new(0, 0).expect("index 0"),
+        layer: Layer::Base,
+        root_row: RowIndex::ZERO,
+        order_key: 0,
+        clip_group: 0,
+    };
+    let mut delta = FrameDelta::new();
+    delta.flags.insert(DeltaFlags::FULL);
+    let mut segment = delta.begin_segment(header);
+    segment.push(&[quad(0.0), quad(8.0), quad(16.0)]);
+    segment.finish();
+    delta.write_row(
+        PropId::new(0, 0).expect("row 0"),
+        RowLocal::new(None, RowKind::Affine),
+    );
+    window.apply(&delta);
+    window.render_full(&target);
+    while !window.poll_completion() {
+        std::thread::yield_now();
+    }
+    let before = window.counters().upload;
+    let mut delta = FrameDelta::new();
+    let mut segment = delta.begin_segment(header);
+    segment.push(&[quad(24.0)]);
+    segment.finish();
+    let report = window.apply(&delta);
+    let after = window.counters().upload;
+    assert!(report.in_place);
+    assert_eq!(
+        report.record_bytes, 48,
+        "one record of the three-record block"
+    );
+    assert_eq!(
+        after.bytes_in_place - before.bytes_in_place,
+        48,
+        "only the run is uploaded"
+    );
+}
+
+#[test]
+fn noop_backend_reports_degraded_route() {
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = wgpu::Backends::NOOP;
+    descriptor.backend_options.noop = wgpu::NoopBackendOptions {
+        enable: true,
+        ..wgpu::NoopBackendOptions::default()
+    };
+    let instance = wgpu::Instance::new(descriptor);
+    let adapter =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .expect("the noop adapter");
+    let shared =
+        DeviceShared::from_adapter(&adapter, &DeviceOptions::default()).expect("a noop device");
+    assert_eq!(
+        shared.route(),
+        UploadRoute::QueueWrite,
+        "no Metal, no mapped route"
+    );
+    let mut run = SceneRun::new(&shared, GridSize::K1, 0);
+    for phase in [Phase::Static, Phase::Tick] {
+        let report = run.phase(phase, Pacing::Fenced, 100);
+        assert!(
+            report.line().contains(" route=queue_write "),
+            "{}",
+            report.line()
+        );
+        assert_eq!(report.own_allocs, 0, "{}", report.line());
+        assert_eq!(
+            report.uploaded_bytes,
+            report.written_bytes,
+            "{}",
+            report.line()
+        );
+    }
+}
+
+#[test]
+fn no_adapter_fails_loudly() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_kui-render-bench"))
+        .env("KUI_RENDER_FORCE_NO_ADAPTER", "1")
+        .output()
+        .expect("run the bench binary");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("NO GPU ADAPTER"), "{stderr}");
+    assert!(
+        output.stdout.is_empty(),
+        "no rows: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}

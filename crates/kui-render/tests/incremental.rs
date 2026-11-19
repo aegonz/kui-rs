@@ -1,0 +1,289 @@
+//! Ten thousand frames of random edits drawn incrementally equal a fresh
+//! window fed the same scene whole. Needs the Metal adapter; never skipped.
+
+mod common;
+
+use common::{Rng, busy_pass, differing};
+use kui_records::{
+    DeltaFlags, FrameDelta, Layer, Paint, PaletteEntry, PropId, QuadRec, RowIndex, RowKind,
+    RowLocal, SegmentHeader, SegmentId, flags,
+};
+use kui_render::WindowConfig;
+use kui_types::Color;
+
+const WIDTH: u32 = 128;
+const HEIGHT: u32 = 96;
+const SEGMENTS: usize = 48;
+const ROWS: usize = 4;
+const PALETTE: usize = 8;
+const FRAMES: u32 = 10_000;
+const CHECK_EVERY: u32 = 100;
+
+/// The app's side: every segment, row and palette entry as it stands.
+struct Scene {
+    quads: Vec<Vec<QuadRec>>,
+    keys: Vec<u64>,
+    generations: Vec<u32>,
+    live: Vec<bool>,
+    rows: Vec<RowLocal>,
+    palette: Vec<PaletteEntry>,
+}
+
+impl Scene {
+    fn new(rng: &mut Rng) -> Self {
+        let mut scene = Self {
+            quads: vec![Vec::new(); SEGMENTS],
+            keys: vec![0; SEGMENTS],
+            generations: vec![0; SEGMENTS],
+            live: vec![false; SEGMENTS],
+            // Row 0 a root, 1 under 0, 2 under 1, 3 a second root.
+            rows: (0..ROWS)
+                .map(|i| {
+                    let parent =
+                        (i == 1 || i == 2).then(|| RowIndex::new(i as u32 - 1).expect("small"));
+                    RowLocal::new(parent, RowKind::Affine)
+                })
+                .collect(),
+            palette: (0..PALETTE)
+                .map(|_| PaletteEntry::from_color(color(rng)))
+                .collect(),
+        };
+        for index in 0..SEGMENTS {
+            scene.refill(rng, index);
+        }
+        for index in 0..ROWS {
+            scene.move_row(rng, index);
+        }
+        scene
+    }
+
+    fn id(&self, index: usize) -> SegmentId {
+        SegmentId::new(index as u32, self.generations[index]).expect("small index")
+    }
+
+    fn header(&self, index: usize) -> SegmentHeader {
+        SegmentHeader {
+            id: self.id(index),
+            layer: Layer::Base,
+            root_row: RowIndex::ZERO,
+            order_key: self.keys[index],
+            clip_group: 0,
+        }
+    }
+
+    /// New quads and key for segment `index`, which becomes live.
+    fn refill(&mut self, rng: &mut Rng, index: usize) {
+        let count = 1 + rng.below(6) as usize;
+        self.quads[index] = (0..count).map(|_| quad(rng)).collect();
+        self.keys[index] = rng.below(1000);
+        self.live[index] = true;
+    }
+
+    /// New quads for live segment `index`, as many as before, same key: a
+    /// steady rewrite that changes no structure.
+    fn repaint(&mut self, rng: &mut Rng, index: usize) {
+        let count = self.quads[index].len();
+        self.quads[index] = (0..count).map(|_| quad(rng)).collect();
+    }
+
+    fn move_row(&mut self, rng: &mut Rng, index: usize) {
+        let row = &mut self.rows[index];
+        let scale = if index == 0 {
+            1.0 + rng.below(2) as f32
+        } else {
+            1.0
+        };
+        row.affine = [
+            [scale, 0.0],
+            [0.0, scale],
+            [rng.unit() * 16.0 - 8.0, rng.unit() * 16.0 - 8.0],
+        ];
+        row.opacity = [1.0, 0.75, 0.5][rng.below(3) as usize];
+    }
+
+    fn write(&self, delta: &mut FrameDelta, index: usize) {
+        let mut segment = delta.begin_segment(self.header(index));
+        segment.push(&self.quads[index]);
+        segment.finish();
+    }
+
+    fn write_row(&self, delta: &mut FrameDelta, index: usize) {
+        delta.write_row(
+            PropId::new(index as u32, 0).expect("small"),
+            self.rows[index],
+        );
+    }
+
+    /// Everything, as a FULL delta.
+    fn full(&self) -> FrameDelta {
+        let mut delta = FrameDelta::new();
+        delta.flags.insert(DeltaFlags::FULL);
+        for index in (0..SEGMENTS).filter(|&i| self.live[i]) {
+            self.write(&mut delta, index);
+        }
+        for index in 0..ROWS {
+            self.write_row(&mut delta, index);
+        }
+        delta.write_palette(0, &self.palette).expect("palette fits");
+        delta
+    }
+
+    /// One frame of random edits, applied here and recorded in `delta`.
+    fn edit(&mut self, rng: &mut Rng, delta: &mut FrameDelta) {
+        for _ in 0..=rng.below(3) {
+            let index = rng.below(SEGMENTS as u64) as usize;
+            if self.live[index] && rng.below(8) != 0 {
+                self.repaint(rng, index);
+            } else {
+                self.refill(rng, index);
+            }
+            self.write(delta, index);
+        }
+        let index = rng.below(SEGMENTS as u64) as usize;
+        match rng.below(20) {
+            0 | 1 if self.live[index] => {
+                delta.remove_segment(self.id(index));
+                self.live[index] = false;
+                self.generations[index] += 1;
+            }
+            2 | 3 if self.live[index] => {
+                self.keys[index] = rng.below(1000);
+                delta.set_order_key(self.id(index), self.keys[index]);
+            }
+            4 | 5 => {
+                let row = rng.below(ROWS as u64) as usize;
+                self.move_row(rng, row);
+                self.write_row(delta, row);
+            }
+            6 => {
+                let slot = rng.below(PALETTE as u64) as usize;
+                self.palette[slot] = PaletteEntry::from_color(color(rng));
+                delta
+                    .write_palette(slot as u16, &self.palette[slot..=slot])
+                    .expect("fits");
+            }
+            _ => {}
+        }
+    }
+}
+
+fn color(rng: &mut Rng) -> Color {
+    let channel = |rng: &mut Rng| rng.below(256) as u8;
+    let alpha = [255, 255, 160][rng.below(3) as usize];
+    Color::rgba(channel(rng), channel(rng), channel(rng), alpha)
+}
+
+fn quad(rng: &mut Rng) -> QuadRec {
+    let x = rng.unit() * WIDTH as f32 - 16.0;
+    let y = rng.unit() * HEIGHT as f32 - 16.0;
+    let rect = [
+        x,
+        y,
+        x + 4.0 + rng.unit() * 40.0,
+        y + 4.0 + rng.unit() * 30.0,
+    ];
+    let fill = if rng.below(2) == 0 {
+        Paint::Literal(color(rng))
+    } else {
+        Paint::slot(rng.below(PALETTE as u64) as u16)
+    };
+    let row = RowIndex::new(rng.below(ROWS as u64) as u32).expect("small");
+    let record = QuadRec::new(rect, fill, row);
+    if rng.below(2) == 0 {
+        record.with_common_flags(flags::SNAP)
+    } else {
+        record
+    }
+}
+
+fn config() -> WindowConfig {
+    WindowConfig {
+        max_rows: ROWS as u32,
+        ..common::small_config()
+    }
+}
+
+#[test]
+fn incremental_equals_fresh() {
+    let shared = common::shared();
+    let busy = common::busy_pipeline(&shared, 200);
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let mut scene = Scene::new(&mut rng);
+    let mut window = kui_render::WindowRenderer::new(&shared, config());
+    let target = kui_render::RetainedTarget::new(&shared, WIDTH, HEIGHT);
+    window.apply(&scene.full());
+    window.render_full(&target);
+    let mut delta = FrameDelta::new();
+    let (mut staged_frames, mut checks) = (0u32, 0u32);
+    for frame in 1..=FRAMES {
+        delta.reset();
+        if frame == FRAMES / 2 {
+            // A FULL delta mid-run: the store starts over in place.
+            delta = scene.full();
+        } else {
+            scene.edit(&mut rng, &mut delta);
+        }
+        if frame.is_multiple_of(10) {
+            // Paced now and then: the GPU catches up and the frame writes in
+            // place.
+            while !window.poll_completion() {
+                std::thread::yield_now();
+            }
+        }
+        staged_frames += u32::from(!window.apply(&delta).in_place);
+        // Back to back, with the GPU kept busy now and then, so that some
+        // frames find the last one still running and stage their writes.
+        if frame.is_multiple_of(3) {
+            window.render_full_after(&target, |encoder| busy_pass(encoder, &busy, &target));
+        } else {
+            window.render_full(&target);
+        }
+        if frame.is_multiple_of(CHECK_EVERY) {
+            let mut fresh = kui_render::WindowRenderer::new(&shared, config());
+            let fresh_target = kui_render::RetainedTarget::new(&shared, WIDTH, HEIGHT);
+            fresh.apply(&scene.full());
+            fresh.render_full(&fresh_target);
+            let expected = fresh_target.read_pixels(&shared);
+            let pixels = target.read_pixels(&shared);
+            assert_eq!(
+                differing(&pixels, &expected),
+                0,
+                "frame {frame}: incremental and fresh differ"
+            );
+            assert!(pixels.chunks(4).any(|p| p != [0; 4]), "frame {frame} draws");
+            checks += 1;
+        }
+    }
+    let counters = window.counters();
+    assert_eq!(checks, FRAMES / CHECK_EVERY);
+    assert_eq!(counters.store.over_budget, 0, "the scene fits its slab");
+    assert_eq!(counters.row_errors, 0);
+    assert!(
+        counters.store.blocks_abandoned > 0,
+        "some rewrites outgrew their block"
+    );
+    assert!(
+        counters.store.rebuilds < u64::from(FRAMES) * 7 / 10,
+        "many frames are steady"
+    );
+    // A frame that fails its check stages whatever it writes; a removal can
+    // drop its only write.
+    let upload = counters.upload;
+    assert!(
+        upload.frames_staged > 1000,
+        "the staged route ran: {upload:?}"
+    );
+    assert!(
+        upload.frames_staged <= u64::from(staged_frames),
+        "{upload:?}"
+    );
+    assert!(
+        staged_frames <= FRAMES - FRAMES / 10 + 1,
+        "the in-place route ran ({staged_frames} staged)"
+    );
+    assert!(upload.bytes_in_place > 0 && upload.bytes_staged > 0);
+    eprintln!(
+        "incremental: {FRAMES} frames, {staged_frames} staged, {} waits, {} blocks abandoned, {} rebuilds",
+        upload.upload_waits, counters.store.blocks_abandoned, counters.store.rebuilds
+    );
+}

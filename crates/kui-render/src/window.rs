@@ -1,0 +1,514 @@
+//! One window's renderer: its slabs, store and bind group, fed one
+//! [`FrameDelta`] at a time and drawn into a retained target.
+//!
+//! A frame is `begin_frame` (optional: the completion check, once), any
+//! number of `apply`, then `render_full`. Every entry point runs in
+//! [`AllocRegion::Own`]; a steady frame allocates nothing there.
+
+use std::sync::Arc;
+
+use kui_records::{DeltaFlags, FrameDelta, FrameGlobals, PaletteEntry, QuadRec, RowResolved};
+
+use crate::device::DeviceShared;
+use crate::encode::{self, GpuTimer};
+use crate::gpu;
+use crate::kinds::TARGET_FORMAT;
+use crate::regions::AllocRegion;
+use crate::store::{Rows, Store, StoreStats};
+use crate::upload::{SlabId, SlabSpec, UploadRoute, UploadStats, Uploader};
+
+/// The longest a measurement readback waits for the GPU.
+const READBACK_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Palette slots (the colour word's 16 slot bits).
+const PALETTE_SLOTS: u64 = 1 << 16;
+
+/// A window's capacities, reserved when it is created.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowConfig {
+    /// Quad records the quad slab holds (48 bytes each).
+    pub max_quads: u32,
+    /// Resolved rows (64 bytes each).
+    pub max_rows: u32,
+    /// Segment indices the store reserves for; larger indices grow it on
+    /// a structural frame.
+    pub max_segments: u32,
+    /// Bytes in each of the staging ring's three regions.
+    pub staging_region_bytes: u64,
+    /// The colour a full redraw clears to (linear, premultiplied).
+    pub clear: wgpu::Color,
+    /// Frames of pass timestamps kept for [`WindowRenderer::read_gpu_times`];
+    /// 0 turns them off.
+    pub gpu_timing_frames: u32,
+}
+
+impl Default for WindowConfig {
+    /// About 58 MB of slabs: 1 Mi quads (48 MB), 4,096 rows, the 1 MB
+    /// palette and three 2 MB staging regions, inside the 64 MB per-window
+    /// store budget.
+    fn default() -> Self {
+        Self {
+            max_quads: 1 << 20,
+            max_rows: 4096,
+            max_segments: 1 << 18,
+            staging_region_bytes: 2 << 20,
+            clear: wgpu::Color::TRANSPARENT,
+            gpu_timing_frames: 0,
+        }
+    }
+}
+
+/// The retained target a window draws into: sRGB storage, linear blending.
+#[derive(Debug)]
+pub struct RetainedTarget {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+impl RetainedTarget {
+    /// The target's format.
+    pub const FORMAT: wgpu::TextureFormat = TARGET_FORMAT;
+
+    /// A `width` × `height` target that can be copied out.
+    pub fn new(shared: &DeviceShared, width: u32, height: u32) -> Self {
+        let texture = shared.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("kui retained target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: TARGET_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Self { texture, view }
+    }
+
+    /// The texture.
+    pub fn texture(&self) -> &wgpu::Texture {
+        &self.texture
+    }
+
+    /// Width and height in device pixels.
+    pub fn size(&self) -> (u32, u32) {
+        (self.texture.width(), self.texture.height())
+    }
+
+    /// Submit a copy of the target as it will be once every submission so
+    /// far has run. Measurement only.
+    pub fn copy_out(&self, shared: &DeviceShared) -> Readback {
+        let _measure = AllocRegion::Measure.enter();
+        let (width, height) = self.size();
+        let row_bytes = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = shared.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kui target readback"),
+            size: u64::from(row_bytes) * u64::from(height),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = shared
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.copy_texture_to_buffer(
+            self.texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row_bytes),
+                    rows_per_image: Some(height),
+                },
+            },
+            self.texture.size(),
+        );
+        let index = shared.submit(encoder.finish());
+        Readback {
+            buffer,
+            index,
+            width,
+            height,
+            row_bytes,
+        }
+    }
+
+    /// The target's pixels (RGBA8, sRGB-encoded, rows packed), after every
+    /// submission so far. Measurement only: it allocates and blocks.
+    pub fn read_pixels(&self, shared: &DeviceShared) -> Vec<u8> {
+        self.copy_out(shared).read(shared)
+    }
+}
+
+/// A copy of a target on its way to the CPU.
+#[derive(Debug)]
+pub struct Readback {
+    buffer: wgpu::Buffer,
+    index: wgpu::SubmissionIndex,
+    width: u32,
+    height: u32,
+    row_bytes: u32,
+}
+
+impl Readback {
+    /// Wait for the copy and return its pixels, rows packed.
+    pub fn read(self, shared: &DeviceShared) -> Vec<u8> {
+        let _measure = AllocRegion::Measure.enter();
+        let slice = self.buffer.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        shared
+            .wait(&self.index, READBACK_BOUND)
+            .expect("the readback copy completes");
+        let data = slice.get_mapped_range().expect("a mapped readback");
+        let mut pixels = Vec::with_capacity((self.width * self.height * 4) as usize);
+        for row in data
+            .chunks(self.row_bytes as usize)
+            .take(self.height as usize)
+        {
+            pixels.extend_from_slice(&row[..(self.width * 4) as usize]);
+        }
+        pixels
+    }
+}
+
+/// What one [`WindowRenderer::apply`] did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ApplyReport {
+    /// The frame writes in place (its completion check passed, or the
+    /// route has none); otherwise its writes are staged.
+    pub in_place: bool,
+    /// Record bytes written: the sum of the drawn runs' bytes.
+    pub record_bytes: u64,
+    /// Resolved-row bytes written.
+    pub row_bytes: u64,
+    /// Palette bytes written.
+    pub palette_bytes: u64,
+    /// The delta overflowed: nothing of it was drawn, and the app thread
+    /// must publish a FULL delta.
+    pub resync_requested: bool,
+}
+
+/// What one [`WindowRenderer::render_full`] did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FrameReport {
+    /// The frame's number; the first is 1.
+    pub frame: u64,
+    /// Draw calls.
+    pub draws: u32,
+    /// Instances drawn.
+    pub instances: u32,
+    /// Frame-globals bytes written (when the target size changed).
+    pub globals_bytes: u64,
+    /// Nothing was submitted: the device is lost.
+    pub device_lost: bool,
+}
+
+/// Every counter of a window, cumulative.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Counters {
+    /// The route its slabs are on.
+    pub route: Option<UploadRoute>,
+    /// Frames submitted.
+    pub frames: u64,
+    /// Uploads.
+    pub upload: UploadStats,
+    /// The store.
+    pub store: StoreStats,
+    /// Overflowed deltas, each a resync request.
+    pub resync_requests: u64,
+    /// Local rows past the row table, and parent chains cut at the depth
+    /// limit.
+    pub row_errors: u64,
+}
+
+/// One window's renderer.
+pub struct WindowRenderer {
+    shared: Arc<DeviceShared>,
+    config: WindowConfig,
+    uploader: Uploader,
+    store: Store,
+    rows: Rows,
+    bind_group: wgpu::BindGroup,
+    globals: Option<FrameGlobals>,
+    timer: Option<GpuTimer>,
+    /// The next frame's number.
+    frame: u64,
+    frame_begun: bool,
+    lost: bool,
+    resync_requests: u64,
+}
+
+impl std::fmt::Debug for WindowRenderer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WindowRenderer")
+            .field("route", &self.uploader.route())
+            .field("frame", &self.frame)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WindowRenderer {
+    /// A window on `shared` with the capacities of `config`.
+    pub fn new(shared: &Arc<DeviceShared>, config: WindowConfig) -> Self {
+        let _own = AllocRegion::Own.enter();
+        let device = shared.device();
+        let storage = wgpu::BufferUsages::STORAGE;
+        let specs = [
+            SlabSpec {
+                label: "kui globals",
+                size: size_of::<FrameGlobals>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM,
+            },
+            SlabSpec {
+                label: "kui rows",
+                size: u64::from(config.max_rows.max(1)) * size_of::<RowResolved>() as u64,
+                usage: storage,
+            },
+            SlabSpec {
+                label: "kui palette",
+                size: PALETTE_SLOTS * size_of::<PaletteEntry>() as u64,
+                usage: storage,
+            },
+            SlabSpec {
+                label: "kui quads",
+                size: u64::from(config.max_quads.max(1)) * size_of::<QuadRec>() as u64,
+                usage: storage,
+            },
+        ];
+        let uploader = Uploader::new(
+            device,
+            shared.route(),
+            specs,
+            config.staging_region_bytes,
+            config.max_segments as usize,
+        );
+        let entry = |binding, slab| wgpu::BindGroupEntry {
+            binding,
+            resource: uploader.buffer(slab).as_entire_binding(),
+        };
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kui window"),
+            layout: &shared.kinds.layout,
+            entries: &[
+                entry(kui_records::bindings::GLOBALS, SlabId::Globals),
+                entry(kui_records::bindings::ROWS, SlabId::Rows),
+                entry(kui_records::bindings::PALETTE, SlabId::Palette),
+                entry(kui_records::bindings::QUADS, SlabId::Quads),
+            ],
+        });
+        let timer = (config.gpu_timing_frames > 0)
+            .then_some(shared.timestamp_period())
+            .flatten()
+            .map(|period| GpuTimer::new(device, config.gpu_timing_frames, period));
+        Self {
+            shared: Arc::clone(shared),
+            config,
+            uploader,
+            store: Store::new(config.max_quads, config.max_segments, config.max_rows),
+            rows: Rows::new(config.max_rows.max(1)),
+            bind_group,
+            globals: None,
+            timer,
+            frame: 1,
+            frame_begun: false,
+            lost: false,
+            resync_requests: 0,
+        }
+    }
+
+    /// The route this window's slabs are on.
+    pub fn route(&self) -> UploadRoute {
+        self.uploader.route()
+    }
+
+    /// Whether pass timestamps are recorded.
+    pub fn has_gpu_timing(&self) -> bool {
+        self.timer.is_some()
+    }
+
+    /// Start the frame: run the completion check once (later calls in the
+    /// same frame return its result). Whether the frame writes in place.
+    pub fn begin_frame(&mut self) -> bool {
+        let _own = AllocRegion::Own.enter();
+        self.begin()
+    }
+
+    fn begin(&mut self) -> bool {
+        if !self.frame_begun {
+            self.frame_begun = true;
+            let in_place = self.uploader.begin_frame(&self.shared);
+            // Read after the poll: a destroyed device reports its loss there.
+            if !self.lost && self.shared.is_lost() {
+                self.lost = true;
+                self.uploader.set_lost();
+            }
+            return in_place;
+        }
+        self.uploader.begin_frame(&self.shared)
+    }
+
+    /// One zero-timeout completion check on the window's last submission,
+    /// outside the frame flow: whether every submission so far is done.
+    pub fn poll_completion(&mut self) -> bool {
+        let _own = AllocRegion::Own.enter();
+        self.uploader.poll_completion(&self.shared)
+    }
+
+    /// Apply `delta`: removals, segment writes, order edits, local rows,
+    /// palette writes, in that order. A FULL delta first drops everything;
+    /// an overflowed one only requests a resync.
+    pub fn apply(&mut self, delta: &FrameDelta) -> ApplyReport {
+        let _own = AllocRegion::Own.enter();
+        let in_place = self.begin();
+        let mut report = ApplyReport {
+            in_place,
+            ..ApplyReport::default()
+        };
+        if delta.flags.contains(DeltaFlags::OVERFLOWED) {
+            self.resync_requests += 1;
+            report.resync_requested = true;
+            return report;
+        }
+        let Self {
+            shared,
+            uploader,
+            store,
+            rows,
+            ..
+        } = self;
+        let queue = shared.queue();
+        let full = Store::is_full(delta);
+        let bound = u64::from(delta.arena().len()) + rows.write_bound(delta, full);
+        uploader.reserve(shared, bound);
+        report.in_place = uploader.begin_frame(shared);
+        if full {
+            store.reset();
+            rows.reset();
+        }
+        store.apply_removals(delta);
+        if !delta.segments().is_empty() {
+            report.record_bytes =
+                uploader.batch(queue, SlabId::Quads, |sink| store.apply_writes(delta, sink));
+        }
+        store.apply_order(delta);
+        rows.apply(delta);
+        if rows.is_pending() {
+            report.row_bytes = uploader.batch(queue, SlabId::Rows, |sink| rows.resolve(sink));
+        }
+        if !delta.palette_writes().is_empty() {
+            report.palette_bytes = uploader.batch(queue, SlabId::Palette, |sink| {
+                let mut bytes = 0;
+                for write in delta.palette_writes() {
+                    let entries: &[u8] = bytemuck::cast_slice(delta.palette_entries(write));
+                    sink.write(u64::from(write.first) * 16, entries);
+                    bytes += entries.len() as u64;
+                }
+                bytes
+            });
+        }
+        report
+    }
+
+    /// Redraw everything into `target` and submit.
+    pub fn render_full(&mut self, target: &RetainedTarget) -> FrameReport {
+        self.render_full_after(target, |_| {})
+    }
+
+    /// As [`Self::render_full`], with `before` encoded ahead of the frame's
+    /// draws in the same command buffer (after its staged copies). For
+    /// measurement and tests, such as a pass that keeps the GPU busy.
+    pub fn render_full_after(
+        &mut self,
+        target: &RetainedTarget,
+        before: impl FnOnce(&mut wgpu::CommandEncoder),
+    ) -> FrameReport {
+        let _own = AllocRegion::Own.enter();
+        self.begin();
+        let frame = self.frame;
+        let mut report = FrameReport {
+            frame,
+            ..FrameReport::default()
+        };
+        if self.lost {
+            report.device_lost = true;
+            return report;
+        }
+        let Self {
+            shared,
+            config,
+            uploader,
+            store,
+            rows,
+            bind_group,
+            globals,
+            timer,
+            ..
+        } = self;
+        let queue = shared.queue();
+        let (width, height) = target.size();
+        let wanted = FrameGlobals::for_target(width, height);
+        let rows_first = rows.is_pending();
+        if *globals != Some(wanted) || rows_first {
+            uploader.reserve(shared, 16 + rows.pending_bound());
+        }
+        if rows_first {
+            // A window drawn before any apply still needs its identity rows.
+            uploader.batch(queue, SlabId::Rows, |sink| rows.resolve(sink));
+        }
+        if *globals != Some(wanted) {
+            uploader.batch(queue, SlabId::Globals, |sink| {
+                sink.write(0, bytemuck::bytes_of(&wanted))
+            });
+            *globals = Some(wanted);
+            report.globals_bytes = size_of::<FrameGlobals>() as u64;
+        }
+        let draws = store.draws();
+        let mut encoder = gpu::encoder(shared.device());
+        uploader.encode_copies(&mut encoder);
+        {
+            let _measure = AllocRegion::Measure.enter();
+            before(&mut encoder);
+        }
+        report.instances = encode::full_redraw(
+            &mut encoder,
+            &target.view,
+            config.clear,
+            &shared.kinds.quad_flat,
+            bind_group,
+            draws,
+            timer.as_ref().map(|timer| timer.writes(frame)),
+        );
+        report.draws = draws.len() as u32;
+        let index = gpu::submit(shared, encoder);
+        uploader.end_frame(index);
+        self.frame += 1;
+        self.frame_begun = false;
+        report
+    }
+
+    /// Every counter so far.
+    pub fn counters(&self) -> Counters {
+        Counters {
+            route: Some(self.uploader.route()),
+            frames: self.frame - 1,
+            upload: self.uploader.stats(),
+            store: self.store.stats,
+            resync_requests: self.resync_requests,
+            row_errors: self.rows.out_of_range + self.rows.depth_exceeded,
+        }
+    }
+
+    /// Append the pass time of each frame since the last call (at most the
+    /// configured number) in milliseconds; nothing without timestamps.
+    /// Waits for the GPU and allocates: measurement only.
+    pub fn read_gpu_times(&mut self, out: &mut Vec<f64>) {
+        if let Some(timer) = self.timer.as_mut() {
+            timer.read(&self.shared, self.frame, out);
+        }
+    }
+}

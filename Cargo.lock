@@ -1941,6 +1941,7 @@ dependencies = [
  "kui-records",
  "kui-types",
  "pollster",
+ "resvg",
  "wgpu",
 ]
 
@@ -1952,6 +1953,7 @@ dependencies = [
  "kui-perf-schema",
  "kui-records",
  "kui-render",
+ "kui-types",
  "pollster",
  "wgpu",
 ]

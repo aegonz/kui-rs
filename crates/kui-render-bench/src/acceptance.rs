@@ -1,0 +1,421 @@
+//! The renderer's acceptance run: each quad scene's phases, paced at
+//! 120 Hz, back to back or fenced, with the numbers its plan asks for, one
+//! line each.
+//!
+//! The run is headless: it draws into a retained texture and opens no
+//! window. Without an adapter it prints the `NO GPU ADAPTER` banner, writes
+//! no rows and exits 2.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use kui_records::FrameDelta;
+use kui_render::regions::AllocRegion;
+use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, WindowConfig, WindowRenderer};
+
+use crate::alloc::AllocSnapshot;
+use crate::scenes::quads::{self, GridSize, Phase, QuadGrid};
+
+/// The frame period at 120 Hz.
+pub const PERIOD: Duration = Duration::from_nanos(8_333_333);
+/// Frames run before a phase's sample.
+pub const WARMUP: u32 = 60;
+/// Pass timestamps kept: more than a phase's frames.
+const GPU_TIMING_FRAMES: u32 = 2048;
+
+/// How frames are spaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pacing {
+    /// One frame each [`PERIOD`], sleeping between frames.
+    Paced,
+    /// One frame each [`PERIOD`], spinning between frames: the same
+    /// spacing with the thread kept running, which separates the cost of
+    /// waking a sleeping thread from the frame's own work.
+    PacedSpin,
+    /// Each frame as soon as the last is submitted.
+    BackToBack,
+    /// Each frame once the last has completed: every frame writes in place,
+    /// so allocation counts repeat exactly.
+    Fenced,
+}
+
+impl Pacing {
+    /// The name in reports.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Paced => "paced",
+            Self::PacedSpin => "paced_spin",
+            Self::BackToBack => "back_to_back",
+            Self::Fenced => "fenced",
+        }
+    }
+}
+
+/// The 50th and 99th percentiles of a sample.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Spread {
+    /// The median.
+    pub p50: f64,
+    /// The 99th percentile.
+    pub p99: f64,
+}
+
+impl Spread {
+    fn of(values: &mut [f64]) -> Option<Self> {
+        if values.is_empty() {
+            return None;
+        }
+        values.sort_by(f64::total_cmp);
+        let at = |q: usize| values[(values.len() * q / 100).min(values.len() - 1)];
+        Some(Self {
+            p50: at(50),
+            p99: at(99),
+        })
+    }
+}
+
+impl std::fmt::Display for Spread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:.2}/{:.2}", self.p50, self.p99)
+    }
+}
+
+/// One phase's numbers, over its measured frames.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PhaseReport {
+    /// The scene.
+    pub scene: GridSize,
+    /// The phase.
+    pub phase: Phase,
+    /// The spacing.
+    pub pacing: Pacing,
+    /// The window's upload route.
+    pub route: &'static str,
+    /// Frames measured.
+    pub frames: u32,
+    /// Draw calls in the last frame.
+    pub draws: u32,
+    /// Instances drawn in the last frame.
+    pub instances: u32,
+    /// Record bytes the deltas carried.
+    pub written_bytes: u64,
+    /// Bytes the renderer uploaded: in place, staged or queue-written.
+    pub uploaded_bytes: u64,
+    /// Allocations in the renderer's own region.
+    pub own_allocs: u64,
+    /// Allocations inside wgpu calls.
+    pub wgpu_allocs: u64,
+    /// `apply` (the upload step), µs.
+    pub apply_us: Spread,
+    /// The completion check, apply, encode and submit, µs.
+    pub frame_cpu_us: Spread,
+    /// The completion check (`begin_frame`), µs.
+    pub poll_us: Spread,
+    /// Allocations in any region during the completion checks.
+    pub poll_allocs: u64,
+    /// Frames that staged a write.
+    pub frames_staged: u64,
+    /// Waits for the GPU on the upload path, and their total µs.
+    pub upload_waits: u64,
+    /// The waits' total, µs.
+    pub upload_wait_us: u64,
+    /// GPU time of the frame's pass, ms, when timestamps are offered.
+    pub gpu_ms: Option<Spread>,
+    /// The one-minute load average after the phase.
+    pub load: Option<f64>,
+}
+
+impl PhaseReport {
+    /// `Wgpu` allocations per measured frame.
+    pub fn wgpu_allocs_per_frame(&self) -> f64 {
+        self.wgpu_allocs as f64 / f64::from(self.frames.max(1))
+    }
+
+    /// The report line.
+    pub fn line(&self) -> String {
+        let gpu = self
+            .gpu_ms
+            .map_or_else(|| "none".to_owned(), |gpu| gpu.to_string());
+        let load = self
+            .load
+            .map_or_else(|| "unknown".to_owned(), |load| format!("{load:.2}"));
+        format!(
+            "quads scene={} phase={} pacing={} route={} frames={} draws={} instances={} \
+             written_bytes={} uploaded_bytes={} own_allocs={} wgpu_allocs_per_frame={:.2} \
+             apply_us={} frame_cpu_us={} poll_us={} poll_allocs={} frames_staged={} \
+             upload_waits={} upload_wait_us={} gpu_ms={gpu} load={load}",
+            self.scene.name(),
+            self.phase.name(),
+            self.pacing.name(),
+            self.route,
+            self.frames,
+            self.draws,
+            self.instances,
+            self.written_bytes,
+            self.uploaded_bytes,
+            self.own_allocs,
+            self.wgpu_allocs_per_frame(),
+            self.apply_us,
+            self.frame_cpu_us,
+            self.poll_us,
+            self.poll_allocs,
+            self.frames_staged,
+            self.upload_waits,
+            self.upload_wait_us,
+        )
+    }
+}
+
+/// One window drawing one quad grid.
+pub struct SceneRun {
+    window: WindowRenderer,
+    target: RetainedTarget,
+    grid: QuadGrid,
+    delta: FrameDelta,
+    /// The FULL frame's bytes: what its delta and the renderer's derived
+    /// streams (resolved rows, globals) carried, and what was uploaded.
+    pub setup_bytes: (u64, u64),
+}
+
+impl SceneRun {
+    /// A window on `shared` drawing the grid of `size`, after its FULL
+    /// frame has completed. `gpu_timing_frames` 0 records no timestamps.
+    pub fn new(shared: &Arc<DeviceShared>, size: GridSize, gpu_timing_frames: u32) -> Self {
+        let grid = QuadGrid::new(size);
+        let config = WindowConfig {
+            gpu_timing_frames,
+            ..grid.config()
+        };
+        let mut window = WindowRenderer::new(shared, config);
+        let target = RetainedTarget::new(shared, quads::TARGET.0, quads::TARGET.1);
+        let full = grid.full();
+        let palette: u64 = full
+            .palette_writes()
+            .iter()
+            .map(|w| u64::from(w.count) * 16)
+            .sum();
+        let applied = window.apply(&full);
+        let frame = window.render_full(&target);
+        let written = quads::run_bytes(&full) + palette + applied.row_bytes + frame.globals_bytes;
+        let mut run = Self {
+            window,
+            target,
+            grid,
+            delta: FrameDelta::new(),
+            setup_bytes: (written, 0),
+        };
+        run.setup_bytes.1 = run.uploaded();
+        run.wait();
+        run
+    }
+
+    /// The window.
+    pub const fn window(&self) -> &WindowRenderer {
+        &self.window
+    }
+
+    fn uploaded(&self) -> u64 {
+        let upload = self.window.counters().upload;
+        upload.bytes_in_place + upload.bytes_staged + upload.bytes_queue_written
+    }
+
+    /// Spin on zero-timeout checks until the window's last frame is done.
+    pub fn wait(&mut self) {
+        while !self.window.poll_completion() {
+            std::thread::yield_now();
+        }
+    }
+
+    /// One frame of `phase`, timed: the completion check, then apply, then
+    /// encode and submit. Returns the frame's region counts, its draws and
+    /// instances, and the three times.
+    pub fn frame(&mut self, phase: Phase) -> Frame {
+        self.grid.next(phase, &mut self.delta);
+        let a0 = AllocSnapshot::now();
+        let t0 = Instant::now();
+        self.window.begin_frame();
+        let t1 = Instant::now();
+        let a1 = AllocSnapshot::now();
+        self.window.apply(&self.delta);
+        let t2 = Instant::now();
+        let report = self.window.render_full(&self.target);
+        let t3 = Instant::now();
+        let a2 = AllocSnapshot::now();
+        Frame {
+            allocs: a2.since(a0),
+            poll_allocs: a1.since(a0).allocs(),
+            draws: report.draws,
+            instances: report.instances,
+            written: quads::run_bytes(&self.delta),
+            poll: t1 - t0,
+            apply: t2 - t1,
+            cpu: t3 - t0,
+        }
+    }
+
+    /// Run [`WARMUP`] and then `frames` frames of `phase` with `pacing`.
+    pub fn phase(&mut self, phase: Phase, pacing: Pacing, frames: u32) -> PhaseReport {
+        let mut gpu = Vec::new();
+        self.window.read_gpu_times(&mut gpu);
+        gpu.clear();
+        let mut times = [Vec::new(), Vec::new(), Vec::new()];
+        for list in &mut times {
+            list.reserve(frames as usize);
+        }
+        let mut report = PhaseReport {
+            scene: self.grid.size(),
+            phase,
+            pacing,
+            route: self.window.route().name(),
+            frames,
+            draws: 0,
+            instances: 0,
+            written_bytes: 0,
+            uploaded_bytes: 0,
+            own_allocs: 0,
+            wgpu_allocs: 0,
+            apply_us: Spread::default(),
+            frame_cpu_us: Spread::default(),
+            poll_us: Spread::default(),
+            poll_allocs: 0,
+            frames_staged: 0,
+            upload_waits: 0,
+            upload_wait_us: 0,
+            gpu_ms: None,
+            load: None,
+        };
+        let mut before = self.window.counters();
+        let mut uploaded = 0;
+        let start = Instant::now();
+        for i in 0..WARMUP + frames {
+            if i == WARMUP {
+                before = self.window.counters();
+                uploaded = self.uploaded();
+            }
+            match pacing {
+                Pacing::Paced => {
+                    let due = start + PERIOD * i;
+                    let now = Instant::now();
+                    if due > now {
+                        std::thread::sleep(due - now);
+                    }
+                }
+                Pacing::PacedSpin => {
+                    let due = start + PERIOD * i;
+                    while Instant::now() < due {
+                        std::hint::spin_loop();
+                    }
+                }
+                Pacing::Fenced => self.wait(),
+                Pacing::BackToBack => {}
+            }
+            let frame = self.frame(phase);
+            if i < WARMUP {
+                continue;
+            }
+            report.own_allocs += frame.allocs.region(AllocRegion::Own).allocs;
+            report.wgpu_allocs += frame.allocs.region(AllocRegion::Wgpu).allocs;
+            report.poll_allocs += frame.poll_allocs;
+            report.written_bytes += frame.written;
+            report.draws = frame.draws;
+            report.instances = frame.instances;
+            times[0].push(micros(frame.apply));
+            times[1].push(micros(frame.cpu));
+            times[2].push(micros(frame.poll));
+        }
+        let after = self.window.counters();
+        report.uploaded_bytes = self.uploaded() - uploaded;
+        report.frames_staged = after.upload.frames_staged - before.upload.frames_staged;
+        report.upload_waits = after.upload.upload_waits - before.upload.upload_waits;
+        report.upload_wait_us = after.upload.upload_wait_us - before.upload.upload_wait_us;
+        let [apply, cpu, poll] = &mut times;
+        report.apply_us = Spread::of(apply).unwrap_or_default();
+        report.frame_cpu_us = Spread::of(cpu).unwrap_or_default();
+        report.poll_us = Spread::of(poll).unwrap_or_default();
+        self.window.read_gpu_times(&mut gpu);
+        let measured = gpu.len().saturating_sub(frames as usize);
+        report.gpu_ms = Spread::of(&mut gpu[measured..]);
+        report.load = load_average();
+        self.wait();
+        report
+    }
+}
+
+/// One timed frame.
+#[derive(Debug, Clone, Copy)]
+pub struct Frame {
+    /// Allocations by region, the completion check included.
+    pub allocs: AllocSnapshot,
+    /// Allocations in any region during the completion check.
+    pub poll_allocs: u64,
+    /// Draw calls.
+    pub draws: u32,
+    /// Instances drawn.
+    pub instances: u32,
+    /// Record bytes the frame's delta carried.
+    pub written: u64,
+    /// The completion check.
+    pub poll: Duration,
+    /// `apply`.
+    pub apply: Duration,
+    /// The check, apply, encode and submit.
+    pub cpu: Duration,
+}
+
+fn micros(duration: Duration) -> f64 {
+    duration.as_secs_f64() * 1e6
+}
+
+/// The one-minute load average, from `sysctl` on macOS.
+fn load_average() -> Option<f64> {
+    let output = std::process::Command::new("sysctl")
+        .args(["-n", "vm.loadavg"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8(output.stdout).ok()?;
+    text.split_whitespace().find_map(|word| word.parse().ok())
+}
+
+/// The bench binary; returns its exit code, 2 without an adapter.
+///
+/// It runs every scene and phase paced (sleeping, then spinning) and back
+/// to back, one line each on stdout. `--frames=N` sets the measured frames
+/// per phase (default 480).
+pub fn main(args: impl Iterator<Item = String>) -> i32 {
+    let mut frames = 480;
+    for arg in args {
+        if let Some(value) = arg.strip_prefix("--frames=") {
+            frames = value.parse().unwrap_or(frames);
+        }
+    }
+    let shared = match DeviceShared::new(&DeviceOptions::from_env()) {
+        Ok(shared) => shared,
+        Err(error) => {
+            eprintln!("==== {error} ====");
+            eprintln!("kui-render-bench wrote no rows");
+            return 2;
+        }
+    };
+    let info = shared.adapter_info();
+    println!(
+        "# kui-render-bench quads: adapter={:?} backend={:?} route={} timestamps={}",
+        info.name,
+        info.backend,
+        shared.route().name(),
+        shared.timestamp_period().is_some()
+    );
+    for size in [GridSize::K1, GridSize::K145] {
+        let mut run = SceneRun::new(&shared, size, GPU_TIMING_FRAMES);
+        let (written, uploaded) = run.setup_bytes;
+        println!(
+            "quads scene={} phase=full written_bytes={written} uploaded_bytes={uploaded}",
+            size.name()
+        );
+        for phase in [Phase::Static, Phase::Tick] {
+            for pacing in [Pacing::Paced, Pacing::PacedSpin, Pacing::BackToBack] {
+                println!("{}", run.phase(phase, pacing, frames).line());
+            }
+        }
+    }
+    0
+}

@@ -11,6 +11,9 @@
 //! not on `naga`, which its layout test uses as a dev-dependency only.
 //! `kui-records` is also held to an allowlist: its direct normal
 //! dependencies are exactly `bytemuck` and `kui-types`.
+//! The renderer is held apart from the framework: `kui-render` may reach
+//! no KUI crate but `kui-records` and `kui-types` (so neither `kui` nor
+//! `kui-text`), and `kui-render-bench` neither `kui` nor `kui-text`.
 //! Dev- and build-dependencies are not followed: they never reach a
 //! consumer's binary.
 
@@ -71,6 +74,47 @@ fn kui_records_depends_on_exactly_its_allowlist() {
         direct, allowed,
         "kui-records' normal dependencies changed; a new one needs a review of the \
          leaf-crate rule first"
+    );
+}
+
+/// Each renderer crate and the KUI crates its normal-dependency closure
+/// may reach.
+const RENDERERS: &[(&str, &[&str])] = &[
+    ("kui-render", &["kui-records", "kui-types"]),
+    (
+        "kui-render-bench",
+        &["kui-perf-schema", "kui-records", "kui-render", "kui-types"],
+    ),
+];
+
+#[test]
+fn renderer_crates_reach_no_framework_or_text_crate() {
+    let metadata = cargo_metadata();
+    let names = package_names(&metadata);
+    let graph = normal_edges(&metadata);
+    let mut offenders = Vec::new();
+    for (renderer, allowed) in RENDERERS {
+        let closure = closure(&graph, package_id(&names, renderer));
+        assert!(
+            closure.iter().any(|id| names[*id] == "wgpu"),
+            "`{renderer}` does not reach wgpu in the resolved graph; the gate would \
+             check nothing"
+        );
+        for dependency in closure {
+            let name = names[dependency].as_str();
+            let framework = matches!(name, "kui" | "kui-text" | "kui-frame" | "winit");
+            if framework || (name.starts_with("kui") && !allowed.contains(&name)) {
+                offenders.push(format!("{renderer} -> {name}"));
+            }
+        }
+    }
+    offenders.sort();
+    offenders.dedup();
+    assert!(
+        offenders.is_empty(),
+        "renderer crates reach crates they must never depend on (normal dependencies, \
+         transitively):\n{}",
+        offenders.join("\n")
     );
 }
 
