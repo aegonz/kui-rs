@@ -41,8 +41,8 @@ pub(crate) mod injector;
 pub use active_displays::{
     ActiveDisplay, DisplayBounds, active_displays, titled_window_frame_size,
 };
-pub use display_info::{DisplayInfo, WindowDisplay};
 pub(crate) use display_info::cache_display_info;
+pub use display_info::{DisplayInfo, WindowDisplay};
 pub(crate) use id::WindowId;
 #[cfg(any(test, feature = "testing"))]
 pub use injector::{
