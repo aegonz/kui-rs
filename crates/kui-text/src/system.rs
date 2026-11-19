@@ -628,11 +628,17 @@ pub(crate) fn caret_x_in_line<'a>(
         }
 
         if byte_index > glyph.start && byte_index < glyph.end {
-            let cluster = &line_text[glyph.start..glyph.end];
-            let relative_index = byte_index - glyph.start;
-            let before = cluster[..relative_index].chars().count();
-            let total = cluster.chars().count().max(1);
-            let offset = glyph.w * (before as f32) / (total as f32);
+            // The engine's line text is the caller's: a shape of other text
+            // (an ellipsis cut) can name a range it does not hold, which
+            // falls back to the cluster's leading edge.
+            let offset = line_text
+                .get(glyph.start..glyph.end)
+                .and_then(|cluster| {
+                    let before = cluster.get(..byte_index - glyph.start)?.chars().count();
+                    let total = cluster.chars().count().max(1);
+                    Some(glyph.w * (before as f32) / (total as f32))
+                })
+                .unwrap_or(0.0);
 
             return if glyph.level.is_rtl() {
                 glyph.x + glyph.w - offset
