@@ -87,6 +87,10 @@ pub struct Args {
     /// the main display without it.
     #[arg(long)]
     pub display: Option<u32>,
+    /// The refusal proof: put the window on this display while the run is
+    /// checked against `--display` (such a run must be refused).
+    #[arg(long, hide = true)]
+    pub place_on: Option<u32>,
     /// How long the run lasts after its first frame.
     #[arg(long, default_value_t = 10.0)]
     pub seconds: f64,

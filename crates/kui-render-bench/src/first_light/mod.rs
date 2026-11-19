@@ -6,12 +6,15 @@
 //! - [`record`]: the per-frame records and the summary math (target,
 //!   lateness, stretches, coverage), headless.
 //! - [`scene`]: the bars and the crosshair, and when the bars change.
+//! - [`placement`]: where the window goes, and whether a run stayed on the
+//!   display it named (a run that did not is refused).
 //! - `window` (feature `first-light`, macOS): the temporary raw winit host
 //!   that runs one arm and writes its files. It is not the host split: it
 //!   uses kui-host only for its clean pieces (the Metal layer's tap, the
 //!   event clock) and changes none of them.
 
 pub mod args;
+pub mod placement;
 pub mod record;
 pub mod scene;
 #[cfg(all(feature = "first-light", target_os = "macos"))]
