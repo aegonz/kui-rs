@@ -108,8 +108,12 @@ pub struct StoreStats {
     pub compactions: u64,
     /// Transient-region packs.
     pub packs: u64,
-    /// Segment or run table grows past their reservation.
+    /// Segment table, run table or draw list grows past their reservation.
     pub table_grows: u64,
+    /// Staged frames that waited for the GPU because their delta could
+    /// free more blocks than the free queue had room for (also counted in
+    /// the uploads' `upload_waits`).
+    pub free_queue_waits: u64,
     /// Gauge: live segments.
     pub live_segments: u32,
     /// Gauge: rows in the segment table (one past the largest index).
@@ -132,8 +136,8 @@ pub struct StoreStats {
 /// A store's capacities.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct StoreConfig {
-    /// Records each kind's retained space holds.
-    pub(crate) records: u32,
+    /// Records each drawn kind's retained space holds, by slot.
+    pub(crate) records: [u32; DRAWN.len()],
     /// Records each kind's transient region holds, above the retained ones.
     pub(crate) transient: u32,
     pub(crate) segments: u32,
@@ -215,12 +219,16 @@ impl Store {
     pub(crate) fn new(config: StoreConfig) -> Self {
         let segments = config.segments as usize;
         let transient = config.transient;
-        let records = config.records.min(MAX_RECORDS - transient);
+        let records = config
+            .records
+            .map(|records| records.min(MAX_RECORDS - transient));
         let largest = SIZES.iter().max().copied().unwrap_or(0);
         Self {
             table: SegmentTable::new(segments, config.runs as usize),
-            allocs: std::array::from_fn(|_| KindAlloc::new(records, config.pending)),
-            transient: std::array::from_fn(|slot| Transient::new(records, transient, SIZES[slot])),
+            allocs: std::array::from_fn(|slot| KindAlloc::new(records[slot], config.pending)),
+            transient: std::array::from_fn(|slot| {
+                Transient::new(records[slot], transient, SIZES[slot])
+            }),
             scratch: Vec::with_capacity(transient as usize * largest),
             budget: Budget::new(config.budget_bytes),
             order: Vec::with_capacity(segments),
@@ -243,7 +251,7 @@ impl Store {
             recoveries: self.resync.recoveries,
             largest_full_bytes: self.resync.largest_full,
             compactions: self.table.compactions,
-            table_grows: self.table.grows,
+            table_grows: self.table.grows + self.stats.table_grows,
             live_segments: self.table.live(),
             table_len: self.table.len() as u32,
             runs_held: self.table.runs_held() as u32,
@@ -269,6 +277,11 @@ impl Store {
             .zip(SIZES)
             .map(|(alloc, size)| (alloc.live_records() + alloc.retiring_records()) * size as u64)
             .sum()
+    }
+
+    /// The window waited for the GPU to make room in the free queue.
+    pub(crate) const fn count_free_queue_wait(&mut self) {
+        self.stats.free_queue_waits += 1;
     }
 
     /// Hand back every freed block whose submission is done.
@@ -649,11 +662,17 @@ impl Store {
                     {
                         last.count += run.count;
                     }
-                    _ => self.draws.push(DrawRange {
-                        slot: slot as u8,
-                        first,
-                        count: run.count,
-                    }),
+                    _ => {
+                        // Reserved at one draw per segment; kinds that
+                        // alternate within a segment can need more.
+                        let grows = self.draws.len() == self.draws.capacity();
+                        self.stats.table_grows += u64::from(grows);
+                        self.draws.push(DrawRange {
+                            slot: slot as u8,
+                            first,
+                            count: run.count,
+                        });
+                    }
                 }
             }
         }

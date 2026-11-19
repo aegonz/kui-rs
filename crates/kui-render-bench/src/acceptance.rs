@@ -138,6 +138,10 @@ pub struct PhaseReport {
     /// The store's structural passes per changed segment, in µs; only with
     /// the `metrics` feature.
     pub structure_us: Option<Spread>,
+    /// Building the draw list per frame (the re-sort and the walk of every
+    /// live segment after a structural change), in µs; only with the
+    /// `metrics` feature.
+    pub draw_list_us: Option<Spread>,
     /// The store's live and high-water bytes after the phase.
     pub live_bytes: u64,
     pub high_water_bytes: u64,
@@ -157,16 +161,15 @@ impl PhaseReport {
         let load = self
             .load
             .map_or_else(|| "unknown".to_owned(), |load| format!("{load:.2}"));
-        let structure = self
-            .structure_us
-            .map_or_else(|| "off".to_owned(), |spread| spread.to_string());
+        let [structure, draw_list] = [self.structure_us, self.draw_list_us]
+            .map(|spread| spread.map_or_else(|| "off".to_owned(), |spread| spread.to_string()));
         format!(
             "quads scene={} phase={} pacing={} route={} frames={} draws={} instances={} \
              written_bytes={} uploaded_bytes={} own_allocs={} wgpu_allocs_per_frame={:.2} \
              apply_us={} frame_cpu_us={} poll_us={} poll_allocs={} frames_staged={} \
              late_frames={} upload_waits={} upload_wait_us={} gpu_ms={gpu} gpu_invalid={} \
-             load={load} moves={} structure_us_per_change={structure} live_bytes={} \
-             high_water_bytes={}",
+             load={load} moves={} structure_us_per_change={structure} draw_list_us={draw_list} \
+             live_bytes={} high_water_bytes={}",
             self.scene.name(),
             self.phase.name(),
             self.pacing.name(),
@@ -271,6 +274,7 @@ impl SceneRun {
         let t2 = Instant::now();
         let report = self.window.render_full(&self.target);
         let t3 = Instant::now();
+        let draw_list_us = report.draw_list_ns as f64 / 1e3;
         let a2 = AllocSnapshot::now();
         Frame {
             allocs: a2.since(a0),
@@ -284,6 +288,7 @@ impl SceneRun {
             structure_us: applied.structure_ns as f64
                 / 1e3
                 / f64::from(applied.changed_segments.max(1)),
+            draw_list_us,
         }
     }
 
@@ -292,7 +297,7 @@ impl SceneRun {
         let mut gpu = Vec::new();
         self.window.read_gpu_times(&mut gpu);
         gpu.clear();
-        let mut times = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let mut times: [Vec<f64>; 5] = Default::default();
         for list in &mut times {
             list.reserve(frames as usize);
         }
@@ -321,6 +326,7 @@ impl SceneRun {
             load: None,
             moves: 0,
             structure_us: None,
+            draw_list_us: None,
             live_bytes: 0,
             high_water_bytes: 0,
         };
@@ -371,8 +377,11 @@ impl SceneRun {
             times[0].push(micros(frame.apply));
             times[1].push(micros(frame.cpu));
             times[2].push(micros(frame.poll));
-            if cfg!(feature = "metrics") && phase != Phase::Static {
-                times[3].push(frame.structure_us);
+            if cfg!(feature = "metrics") {
+                if phase != Phase::Static {
+                    times[3].push(frame.structure_us);
+                }
+                times[4].push(frame.draw_list_us);
             }
         }
         let after = self.window.counters();
@@ -383,8 +392,9 @@ impl SceneRun {
         report.moves = after.store.moves - before.store.moves;
         report.live_bytes = after.store.live_bytes;
         report.high_water_bytes = after.store.high_water_bytes;
-        let [apply, cpu, poll, structure] = &mut times;
+        let [apply, cpu, poll, structure, draw_list] = &mut times;
         report.structure_us = Spread::of(structure);
+        report.draw_list_us = Spread::of(draw_list);
         report.apply_us = Spread::of(apply).unwrap_or_default();
         report.frame_cpu_us = Spread::of(cpu).unwrap_or_default();
         report.poll_us = Spread::of(poll).unwrap_or_default();
@@ -420,6 +430,8 @@ pub struct Frame {
     /// The store's structural passes per changed segment, in µs (0 without
     /// the `metrics` feature or a change).
     pub structure_us: f64,
+    /// Building the draw list, in µs (0 without the `metrics` feature).
+    pub draw_list_us: f64,
 }
 
 fn micros(duration: Duration) -> f64 {
@@ -523,12 +535,14 @@ pub fn churn_main(args: impl Iterator<Item = String>) -> i32 {
     );
     let mut run = SceneRun::new(&shared, size, 0);
     let frames = u32::try_from(every * 120).unwrap_or(u32::MAX);
-    let (mut rss, mut structure, mut last) = (Vec::new(), Vec::new(), None);
+    let (mut rss, mut structure, mut draw_list, mut last) =
+        (Vec::new(), Vec::new(), Vec::new(), None);
     for sample in 0..seconds.div_ceil(every) {
         let report = run.phase(Phase::Churn, Pacing::PacedSpin, frames);
         let kb = resident_kb();
         rss.extend(kb);
         structure.extend(report.structure_us.map(|spread| spread.p50));
+        draw_list.extend(report.draw_list_us.map(|spread| spread.p50));
         println!("churn sample={sample} rss_kb={kb:?} {}", report.line());
         last = Some(report);
     }
@@ -542,9 +556,12 @@ pub fn churn_main(args: impl Iterator<Item = String>) -> i32 {
     let ratio = last.high_water_bytes as f64 / last.live_bytes.max(1) as f64;
     println!(
         "churn summary scene={} rss_spread_pct={spread:.2} rss_kb={low}..{high} \
-         high_water_over_live={ratio:.2} structure_us_per_change_p50={:?}",
+         high_water_over_live={ratio:.2} structure_us_per_change_p50={:?} \
+         draw_list_us_p50={:?} draws={}",
         size.name(),
-        Spread::of(&mut structure).map(|spread| spread.p50)
+        Spread::of(&mut structure).map(|spread| spread.p50),
+        Spread::of(&mut draw_list).map(|spread| spread.p50),
+        last.draws
     );
     0
 }

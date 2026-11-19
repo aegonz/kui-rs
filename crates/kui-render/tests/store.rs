@@ -568,3 +568,288 @@ fn texture_descriptor() -> wgpu::TextureDescriptor<'static> {
         view_formats: &[],
     }
 }
+
+/// What a fresh window with `config` draws for `scene` fed whole.
+fn fresh_picture(shared: &Arc<DeviceShared>, scene: &Mirror, config: WindowConfig) -> Vec<u8> {
+    let mut fresh = WindowRenderer::new(shared, config);
+    let target = RetainedTarget::new(shared, SIZE, SIZE);
+    fresh.apply(&scene.full());
+    fresh.render_full(&target);
+    target.read_pixels(shared)
+}
+
+fn idle(window: &mut WindowRenderer) {
+    while !window.poll_completion() {
+        std::thread::yield_now();
+    }
+}
+
+/// A staged frame that outgrows its staging: a 257th texture copy sends
+/// the full copy list on its own, and a second apply whose writes do not
+/// fit what a large texture left of the region sends the region's copies
+/// and takes the next one. Neither waits for the running frame, which
+/// still draws what it had; nothing is refused.
+#[test]
+fn a_staged_frame_flushes_rather_than_waits() {
+    let shared = common::shared();
+    let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
+    let (mut window, target) = common::window(&shared, SIZE, SIZE);
+    let mut rng = Rng(5);
+    let mut scene = mirror(vec![
+        vec![whole(Color::rgb(220, 20, 60))],
+        random_quads(&mut rng, 8),
+        Vec::new(),
+    ]);
+    window.apply(&scene.full());
+    window.render_full(&target);
+    let picture = target.read_pixels(&shared);
+    idle(&mut window);
+    let frame_n = busy_frame(&mut window, &target, &busy, &shared);
+    let before = window.counters().upload;
+
+    scene.segments[0] = vec![whole(Color::rgb(1, 2, 250))];
+    let mut delta = FrameDelta::new();
+    scene.write_segment(&mut delta, 0);
+    assert!(!window.apply(&delta).in_place, "frame n is running");
+    let small = texture(&shared);
+    let mut expected = vec![0; 61 * 37 * 4];
+    let texel = wgpu::Extent3d {
+        width: 1,
+        height: 1,
+        depth_or_array_layers: 1,
+    };
+    for at in 0..257u32 {
+        let data = texels(&mut rng, 1, 1);
+        let origin = wgpu::Origin3d {
+            x: at % 61,
+            y: at / 61,
+            z: 0,
+        };
+        let write = TextureWrite {
+            texture: &small,
+            mip_level: 0,
+            origin,
+            size: texel,
+            data: &data,
+        };
+        assert!(window.write_texture(&write), "write {at}");
+        expected[at as usize * 4..at as usize * 4 + 4].copy_from_slice(&data);
+    }
+    // 200 rows at a 1 KB pitch: what is left of the region is too little
+    // for the second apply's 125 KB.
+    let size = wgpu::Extent3d {
+        width: 200,
+        height: 200,
+        depth_or_array_layers: 1,
+    };
+    let large = shared.device().create_texture(&wgpu::TextureDescriptor {
+        size,
+        ..texture_descriptor()
+    });
+    let large_data = texels(&mut rng, 200, 200);
+    assert!(window.write_texture(&TextureWrite {
+        texture: &large,
+        mip_level: 0,
+        origin: wgpu::Origin3d::ZERO,
+        size,
+        data: &large_data,
+    }));
+    scene.segments[1] = random_quads(&mut rng, 2_600);
+    scene.segments[2] = vec![quad([10.0, 10.0, 60.0, 60.0], Color::rgb(0, 255, 0))];
+    delta.reset();
+    scene.write_segment(&mut delta, 1);
+    scene.write_segment(&mut delta, 2);
+    assert!(!window.apply(&delta).in_place, "still staged: no wait");
+    window.render_full(&target);
+
+    let upload = window.counters().upload;
+    assert_eq!(upload.upload_waits, before.upload_waits, "{upload:?}");
+    assert_eq!(upload.writes_refused, before.writes_refused, "{upload:?}");
+    assert_eq!(
+        differing(&frame_n.read(&shared), &picture),
+        0,
+        "frame n saw a later write"
+    );
+    let config = common::small_config();
+    assert_eq!(
+        differing(
+            &target.read_pixels(&shared),
+            &fresh_picture(&shared, &scene, config)
+        ),
+        0
+    );
+    assert_eq!(read_texture(&shared, &small), expected);
+    assert_eq!(read_texture(&shared, &large), large_data);
+}
+
+/// Two applies on one staged frame: a staged rewrite of a segment, then
+/// its removal and a new segment. The running frame keeps its picture and
+/// the next one shows only the new segment.
+#[test]
+fn two_applies_on_one_staged_frame() {
+    let shared = common::shared();
+    let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
+    let (old, new) = (Color::rgb(220, 20, 60), Color::rgb(0, 255, 0));
+    for round in 0..20 {
+        let (mut window, target) = common::window(&shared, SIZE, SIZE);
+        let mut scene = mirror(vec![vec![whole(old)], Vec::new()]);
+        window.apply(&scene.full());
+        window.render_full(&target);
+        idle(&mut window);
+        let frame_n = busy_frame(&mut window, &target, &busy, &shared);
+        scene.segments[0] = vec![whole(Color::rgb(1, 2, 250))];
+        let mut delta = FrameDelta::new();
+        scene.write_segment(&mut delta, 0);
+        assert!(!window.apply(&delta).in_place, "round {round}");
+        delta.reset();
+        delta.remove_segment(SegmentId::new(0, 0).expect("id"));
+        scene.segments[1] = vec![whole(new)];
+        scene.write_segment(&mut delta, 1);
+        window.apply(&delta);
+        window.render_full(&target);
+        assert!(all_pixels(&frame_n.read(&shared), old), "round {round}");
+        assert!(
+            all_pixels(&target.read_pixels(&shared), new),
+            "round {round}"
+        );
+    }
+}
+
+/// A staged frame whose delta could free more blocks than the free queue
+/// holds waits for the GPU first, counted on its own, and draws right.
+#[test]
+fn a_full_free_queue_waits_and_is_counted() {
+    let shared = common::shared();
+    let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
+    let mut rng = Rng(9);
+    for (pending, waits) in [(2, 1), (64, 0)] {
+        let config = WindowConfig {
+            max_pending_frees: pending,
+            ..common::small_config()
+        };
+        let mut window = WindowRenderer::new(&shared, config);
+        let target = RetainedTarget::new(&shared, SIZE, SIZE);
+        let mut scene = mirror((0..8).map(|_| random_quads(&mut rng, 1)).collect());
+        window.apply(&scene.full());
+        window.render_full(&target);
+        idle(&mut window);
+        busy_frame(&mut window, &target, &busy, &shared);
+        assert!(!window.begin_frame(), "frame n is running");
+        // Six segments grow from one record to two: six frees.
+        let mut delta = FrameDelta::new();
+        for index in 0..6 {
+            scene.segments[index] = random_quads(&mut rng, 2);
+            scene.write_segment(&mut delta, index);
+        }
+        window.apply(&delta);
+        window.render_full(&target);
+        let store = window.counters().store;
+        assert_eq!(store.free_queue_waits, waits, "a queue of {pending}");
+        assert_eq!(
+            differing(
+                &target.read_pixels(&shared),
+                &fresh_picture(&shared, &scene, config)
+            ),
+            0,
+            "a queue of {pending}"
+        );
+    }
+}
+
+/// Past a tiny budget, segments draw from a 24-record transient region
+/// (room for every segment, not for every rewrite appended) that packs as
+/// they are rewritten, some frames staged; the picture always equals a
+/// fresh window's with no budget.
+#[test]
+fn transient_regions_pack_on_the_gpu() {
+    let shared = common::shared();
+    let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
+    let config = WindowConfig {
+        budget_bytes: 4 * 48,
+        transient_records: 24,
+        ..common::small_config()
+    };
+    let unlimited = WindowConfig {
+        budget_bytes: u64::MAX,
+        ..config
+    };
+    let mut window = WindowRenderer::new(&shared, config);
+    let target = RetainedTarget::new(&shared, SIZE, SIZE);
+    let mut rng = Rng(21);
+    let mut scene = mirror((0..10).map(|_| random_quads(&mut rng, 1)).collect());
+    window.apply(&scene.full());
+    window.render_full(&target);
+    let mut delta = FrameDelta::new();
+    for frame in 0..400u32 {
+        delta.reset();
+        for _ in 0..=rng.below(3) {
+            let index = rng.below(10) as usize;
+            let count = 1 + rng.below(2) as usize;
+            scene.segments[index] = random_quads(&mut rng, count);
+            scene.write_segment(&mut delta, index);
+        }
+        window.apply(&delta);
+        if frame.is_multiple_of(3) {
+            busy_frame(&mut window, &target, &busy, &shared);
+        } else {
+            window.render_full(&target);
+        }
+        if frame % 20 == 19 {
+            assert_eq!(
+                differing(
+                    &target.read_pixels(&shared),
+                    &fresh_picture(&shared, &scene, unlimited)
+                ),
+                0,
+                "frame {frame}: {:?}",
+                window.counters().store
+            );
+        }
+    }
+    let counters = window.counters();
+    assert!(counters.store.packs > 0, "{:?}", counters.store);
+    assert_eq!(counters.store.not_drawn, 0, "{:?}", counters.store);
+    assert!(counters.upload.frames_staged > 0, "{:?}", counters.upload);
+    assert_eq!(counters.upload.writes_refused, 0);
+}
+
+/// Dedicated blocks past the largest class: written, rewritten in their
+/// size, shrunk and grown, up to more than half the slab while a small
+/// block sits in its lower half (no aligned block of that size is free,
+/// so the block is a run of adjacent free blocks).
+#[test]
+fn dedicated_blocks_past_half_the_slab() {
+    let shared = common::shared();
+    let config = WindowConfig {
+        max_quads: 1 << 18,
+        max_runs: 1024,
+        ..common::small_config()
+    };
+    let mut window = WindowRenderer::new(&shared, config);
+    let target = RetainedTarget::new(&shared, SIZE, SIZE);
+    let mut rng = Rng(77);
+    let mut scene = mirror(vec![
+        random_quads(&mut rng, 70_000),
+        random_quads(&mut rng, 5),
+    ]);
+    window.apply(&scene.full());
+    window.render_full(&target);
+    for count in [70_500, 100, 100_000, 66_000, 120_000, 140_000, 1] {
+        scene.segments[0] = random_quads(&mut rng, count);
+        let mut delta = FrameDelta::new();
+        scene.write_segment(&mut delta, 0);
+        window.apply(&delta);
+        let frame = window.render_full(&target);
+        let store = window.counters().store;
+        assert_eq!(frame.instances as usize, count + 5, "{count}: {store:?}");
+        assert_eq!(store.not_drawn, 0, "{count}");
+        assert_eq!(
+            differing(
+                &target.read_pixels(&shared),
+                &fresh_picture(&shared, &scene, config)
+            ),
+            0,
+            "{count}"
+        );
+    }
+}

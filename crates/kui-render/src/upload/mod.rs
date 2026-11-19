@@ -460,9 +460,22 @@ impl Uploader {
         if bound == 0 || self.mode != Mode::Staged || self.lost {
             return;
         }
-        if !self.activate(shared, bound) {
-            self.wait_idle(shared);
+        if self.activate(shared, bound) {
+            return;
         }
+        if self
+            .staging
+            .as_ref()
+            .is_some_and(|ring| ring.is_active() && bound <= ring.region_bytes())
+        {
+            // The active region is too full: send its copies now and take
+            // the next region, which needs no wait for the running frame.
+            self.flush_copies(shared);
+            if self.activate(shared, bound) {
+                return;
+            }
+        }
+        self.wait_idle(shared);
     }
 
     /// Make a region active with `bound` bytes of room if one can hold
@@ -615,10 +628,10 @@ impl Uploader {
 
     /// Stage a texture write: its rows go into the staging ring, whatever
     /// the frame's mode, and one `copy_buffer_to_texture` is encoded ahead
-    /// of the frame's draws. On the degraded route it is a
-    /// `queue.write_texture`. Whether it was taken: a write refused (too
-    /// large for a region, a full copy list, a lost device, a malformed
-    /// write) is counted in `writes_refused`.
+    /// of the frame's draws (a full copy list or region is submitted first,
+    /// on its own). On the degraded route it is a `queue.write_texture`.
+    /// Whether it was taken: a write refused (too large for a region, a
+    /// lost device, a malformed write) is counted in `writes_refused`.
     pub(crate) fn stage_texture(
         &mut self,
         shared: &DeviceShared,
@@ -669,7 +682,8 @@ impl Uploader {
         // Room for the rows and the alignment of their start.
         let bound = pitch * rows + u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         if self.textures.len() == self.textures.capacity() {
-            return false;
+            // The list is full: send what it holds now.
+            self.flush_copies(shared);
         }
         if !self.activate(shared, bound) {
             // The active region is too full: send its copies now, so the
@@ -707,6 +721,17 @@ impl Uploader {
             size: write.size,
         });
         true
+    }
+
+    /// For a frame that draws nothing: submit the copies staged so far,
+    /// if any, or drop them on a lost device.
+    pub(crate) fn flush_pending(&mut self, shared: &DeviceShared) {
+        if self.lost {
+            self.copies.clear();
+            self.textures.clear();
+        } else if !self.copies.is_empty() || !self.textures.is_empty() {
+            self.flush_copies(shared);
+        }
     }
 
     /// Submit the copies staged so far on their own, closing the active

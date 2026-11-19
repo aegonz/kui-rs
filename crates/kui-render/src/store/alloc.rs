@@ -7,7 +7,8 @@
 //!   block's class is written in place.
 //! - **Dedicated blocks.** Past the largest class a block is the count
 //!   rounded up to [`DEDICATED_GRANULE`] records, carved from a buddy block
-//!   whose unused tail goes straight back.
+//!   whose unused tail goes straight back, or, when no block of that order
+//!   is free, from a run of adjacent free blocks that holds it.
 //! - **Fence-retired frees.** A freed block may still be read by a
 //!   submission on the GPU, so it waits in a queue tagged with the last
 //!   submission that may read it, and returns to the space only once the
@@ -144,15 +145,23 @@ impl KindAlloc {
     pub(crate) fn alloc(&mut self, records: u32, done: u64) -> Option<(Block, bool)> {
         let capacity = capacity_for(records.max(1));
         let order = order_for(capacity);
-        let Some(first) = self.space.alloc(order) else {
+        let first = if let Some(first) = self.space.alloc(order) {
+            let taken = 1u32 << order;
+            if capacity < taken {
+                // A dedicated block: the tail past it goes straight back.
+                self.space.free_range(first + capacity, taken - capacity);
+            }
+            first
+        } else if let Some(first) = (capacity > LARGEST_CLASS)
+            .then(|| self.space.alloc_run(capacity))
+            .flatten()
+        {
+            // No aligned block of its order is free, but adjacent ones hold it.
+            first
+        } else {
             self.stats.failures += 1;
             return None;
         };
-        let taken = 1u32 << order;
-        if capacity < taken {
-            // A dedicated block: the tail past it goes straight back.
-            self.space.free_range(first + capacity, taken - capacity);
-        }
         self.stats.allocs += 1;
         self.live += u64::from(capacity);
         self.high_water = self.high_water.max(first + capacity);
@@ -302,6 +311,33 @@ mod tests {
         assert_eq!(small.first, 100_352);
         alloc.free(big, 0);
         alloc.free(small, 0);
+        assert_eq!(
+            alloc.alloc(1 << 18, 0).map(|(b, _)| b.first),
+            Some(0),
+            "all merged"
+        );
+    }
+
+    #[test]
+    fn a_dedicated_block_takes_a_run_when_no_aligned_block_is_free() {
+        // One small block in the low half: no aligned 2^18 block is free,
+        // but 2^18 - 8 adjacent records are.
+        let mut alloc = KindAlloc::new(1 << 18, 4);
+        let (small, _) = alloc.alloc(8, 0).expect("room");
+        let (big, _) = alloc.alloc(140_000, 0).expect("a run holds it");
+        assert_eq!(
+            big,
+            Block {
+                first: 8,
+                capacity: 140_288
+            }
+        );
+        let (top, _) = alloc.alloc(LARGEST_CLASS, 0).expect("the rest is free");
+        assert_eq!(top.first, 3 << 16);
+        assert_eq!(alloc.stats.failures, 0);
+        for block in [small, big, top] {
+            alloc.free(block, 0);
+        }
         assert_eq!(
             alloc.alloc(1 << 18, 0).map(|(b, _)| b.first),
             Some(0),

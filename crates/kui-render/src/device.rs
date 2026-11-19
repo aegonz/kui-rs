@@ -35,7 +35,8 @@ const _: fn() = || {
 /// another window's submit or poll.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct LockWaits {
-    /// Submits and polls made under the lock.
+    /// Times the lock was taken: once per submit and per poll (a bounded
+    /// wait polls, and so takes it, once per step).
     pub taken: u64,
     /// Of those, the ones that found it held and waited.
     pub waited: u64,
@@ -66,7 +67,8 @@ impl LockWaits {
         self.buckets[bucket] += 1;
     }
 
-    /// The counts since `earlier`, a reading of the same window.
+    /// The counts since `earlier`, a reading of the same window. `max_ns`
+    /// stays the longest wait of the window's whole life.
     #[must_use]
     pub fn since(&self, earlier: &Self) -> Self {
         let mut buckets = [0; Self::BUCKETS];
@@ -85,8 +87,8 @@ impl LockWaits {
         }
     }
 
-    /// An upper bound on the 99th percentile wait over every submit and
-    /// poll, those that did not wait counting as 0, in microseconds: the
+    /// An upper bound on the 99th percentile wait over every take of the
+    /// lock, those that did not wait counting as 0, in microseconds: the
     /// top of the bucket it falls in (`u64::MAX` for the last bucket).
     pub fn p99_upper_us(&self) -> u64 {
         let target = self.taken.saturating_mul(99).div_ceil(100);
