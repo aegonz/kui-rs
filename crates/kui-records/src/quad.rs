@@ -35,8 +35,9 @@ use crate::{f16, flags};
 ///   inset ring whose inner radii are the outer ones less its width.
 /// - `SNAP` moves the rect's device edges to whole pixels (halves up) and
 ///   rounds the border width the same way, to at least 1 px; a snapped rect
-///   without radii is drawn without anti-aliasing. A snapped rect narrower
-///   than half a pixel can draw nothing. `SNAP` applies only under a row of
+///   without radii is drawn without anti-aliasing. A snapped rect keeps at
+///   least 1 px on each axis it spans: a hairline under a pixel draws the
+///   pixel its centre lies in. `SNAP` applies only under a row of
 ///   whole quarter turns; under any other turn the rect draws unsnapped.
 /// - A shadow's spread grows the rect and its non-zero radii; its sigma and
 ///   spread scale as the border does.

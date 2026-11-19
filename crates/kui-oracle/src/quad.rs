@@ -6,7 +6,8 @@
 //! the rect's centre, its columns give the quad's axes and their lengths
 //! the scale; radii and borders scale by the smaller of the two, unless the
 //! record is pixel-fixed; a snapped record's edges go to the nearest pixel
-//! edge (halves up), and its border to whole pixels (halves up, at least
+//! edge (halves up), keeping at least the pixel its centre lies in on each
+//! axis it spans, and its border to whole pixels (halves up, at least
 //! one). Rows that shear are not covered: the frame's axes are taken as
 //! perpendicular, as paint makes them.
 
@@ -95,8 +96,16 @@ pub(crate) fn shape(quad: &QuadRec, row: &RowResolved) -> Option<QuadShape> {
             half[0] * ux[0].abs() + half[1] * uy[0].abs(),
             half[0] * ux[1].abs() + half[1] * uy[1].abs(),
         ];
-        let a = [snap(centre[0] - ext[0]), snap(centre[1] - ext[1])];
-        let b = [snap(centre[0] + ext[0]), snap(centre[1] + ext[1])];
+        let mut a = [snap(centre[0] - ext[0]), snap(centre[1] - ext[1])];
+        let mut b = [snap(centre[0] + ext[0]), snap(centre[1] + ext[1])];
+        // A hairline keeps one pixel: an axis the quad spans at all, however
+        // thinly, snaps to at least the pixel its centre lies in.
+        for axis in 0..2 {
+            if ext[axis] > 0.0 && b[axis] <= a[axis] {
+                a[axis] = centre[axis].floor();
+                b[axis] = a[axis] + 1.0;
+            }
+        }
         centre = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
         let snapped = [(b[0] - a[0]) * 0.5, (b[1] - a[1]) * 0.5];
         half = [
@@ -383,6 +392,26 @@ mod tests {
         assert_eq!((turned.centre, turned.half), ([8.0, 3.0], [2.0, 1.0]));
         let empty = QuadRec::new([1.0, 1.0, 1.0, 4.0], Paint::slot(1), RowIndex::ZERO);
         assert!(shape(&empty, &row(1.0, 0.0, 0.0)).is_none(), "no area");
+        let empty = empty.with_common_flags(flags::SNAP);
+        assert!(
+            shape(&empty, &row(1.0, 0.0, 0.0)).is_none(),
+            "snapped, no area"
+        );
+    }
+
+    #[test]
+    fn a_snapped_hairline_keeps_the_pixel_its_centre_lies_in() {
+        // x 2.6..2.9 and y 1.9..2.2 both snap to nothing; each keeps the
+        // pixel of its centre, 2.75 and 2.05.
+        let hairline = QuadRec::new([2.6, 1.9, 2.9, 2.2], Paint::slot(1), RowIndex::ZERO)
+            .with_common_flags(flags::SNAP);
+        let snapped = shape(&hairline, &row(1.0, 0.0, 0.0)).expect("drawn");
+        assert_eq!((snapped.centre, snapped.half), ([2.5, 2.5], [0.5, 0.5]));
+        // A span already a pixel or more keeps its snapped edges.
+        let wide = QuadRec::new([2.6, 1.9, 4.0, 2.2], Paint::slot(1), RowIndex::ZERO)
+            .with_common_flags(flags::SNAP);
+        let snapped = shape(&wide, &row(1.0, 0.0, 0.0)).expect("drawn");
+        assert_eq!((snapped.centre, snapped.half), ([3.5, 2.5], [0.5, 0.5]));
     }
 
     fn shape_of(quad: QuadRec) -> QuadShape {

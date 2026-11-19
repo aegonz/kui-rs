@@ -74,7 +74,9 @@ fn pixel_fixed(flags_word: u32) -> bool {
 }
 
 /// The pad every record has: the anti-aliasing fringe, plus the half pixel
-/// a snapped edge can move.
+/// a snapped edge can move. A snapped quad under a pixel across keeps the
+/// pixel its centre lies in, which reaches under 1 px past its rect; that
+/// pixel's edges are whole, so no fringe lies past them, and 1.5 px holds it.
 fn base_pad(flags_word: u32) -> f32 {
     if flags_word & flags::SNAP != 0 {
         AA_PAD_PX + SNAP_PAD_PX
