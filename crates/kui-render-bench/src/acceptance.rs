@@ -145,6 +145,9 @@ pub struct PhaseReport {
     /// The store's live and high-water bytes after the phase.
     pub live_bytes: u64,
     pub high_water_bytes: u64,
+    /// The most bytes the store held in live and retiring blocks after any
+    /// measured frame; read only in the churn phases (0 otherwise).
+    pub peak_held_bytes: u64,
 }
 
 impl PhaseReport {
@@ -169,7 +172,7 @@ impl PhaseReport {
              apply_us={} frame_cpu_us={} poll_us={} poll_allocs={} frames_staged={} \
              late_frames={} upload_waits={} upload_wait_us={} gpu_ms={gpu} gpu_invalid={} \
              load={load} moves={} structure_us_per_change={structure} draw_list_us={draw_list} \
-             live_bytes={} high_water_bytes={}",
+             live_bytes={} high_water_bytes={} peak_held_bytes={}",
             self.scene.name(),
             self.phase.name(),
             self.pacing.name(),
@@ -193,6 +196,7 @@ impl PhaseReport {
             self.moves,
             self.live_bytes,
             self.high_water_bytes,
+            self.peak_held_bytes,
         )
     }
 }
@@ -215,7 +219,11 @@ impl SceneRun {
     /// A window on `shared` drawing the grid of `size`, after its FULL
     /// frame has completed. `gpu_timing_frames` 0 records no timestamps.
     pub fn new(shared: &Arc<DeviceShared>, size: GridSize, gpu_timing_frames: u32) -> Self {
-        let grid = QuadGrid::new(size);
+        Self::with_grid(shared, QuadGrid::new(size), gpu_timing_frames)
+    }
+
+    /// As [`Self::new`], drawing `grid` (a mixed grid, for instance).
+    pub fn with_grid(shared: &Arc<DeviceShared>, grid: QuadGrid, gpu_timing_frames: u32) -> Self {
         let config = WindowConfig {
             gpu_timing_frames,
             ..grid.config()
@@ -329,6 +337,7 @@ impl SceneRun {
             draw_list_us: None,
             live_bytes: 0,
             high_water_bytes: 0,
+            peak_held_bytes: 0,
         };
         let mut before = self.window.counters();
         let mut uploaded = 0;
@@ -367,6 +376,13 @@ impl SceneRun {
             }
             if i < WARMUP {
                 continue;
+            }
+            if matches!(phase, Phase::Churn | Phase::ChurnMixed) {
+                // Outside the frame's timing and allocation counts.
+                let store = self.window.counters().store;
+                report.peak_held_bytes = report
+                    .peak_held_bytes
+                    .max(store.live_bytes + store.retiring_bytes);
             }
             report.own_allocs += frame.allocs.region(AllocRegion::Own).allocs;
             report.wgpu_allocs += frame.allocs.region(AllocRegion::Wgpu).allocs;
@@ -497,28 +513,46 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
 }
 
 /// The binary's `churn` subcommand; returns its exit code, 2 without an
-/// adapter.
+/// adapter or for a grid it cannot run.
 ///
-/// It runs one grid's churn phase (`--size=1k` or `--size=145k`, default
-/// 145k) paced and spinning for `--seconds=N` (default 300), one sample
-/// line every `--every=N` seconds (default 10), then a summary line. Build
-/// with `--features metrics` for the per-change structure times.
+/// It runs one grid's churn phase paced and spinning for `--seconds=N`
+/// (default 300), one sample line every `--every=N` seconds (default 10),
+/// then a summary line. `--size=1k` or `--size=145k` (the default) picks
+/// the grid for the churn phase, where picked segments toggle between one
+/// quad and two. `--sizes=mixed` runs the churn_mixed phase instead, on
+/// the 1k grid only: segments of 1 to 130 quads, picked ones taking a new
+/// count; its rows and summary are labelled `churn_mixed`. Build with
+/// `--features metrics` for the per-change structure times.
 ///
 /// Its rows are the store's quiet-machine checks: the structural CPU per
 /// changed segment (p50 at most 0.5 µs), resident memory flat within ±5 %
-/// after the first sample, and the slabs' high-water mark against the live
-/// bytes (more than 2x means compaction off the frame path).
+/// after the first sample, and the slabs' high-water mark against the
+/// most bytes held in live and retiring blocks (more than 2x on the mixed
+/// sizes means compaction off the frame path).
 pub fn churn_main(args: impl Iterator<Item = String>) -> i32 {
-    let (mut size, mut seconds, mut every) = (GridSize::K145, 300u64, 10u64);
+    let (mut size, mut mixed, mut seconds, mut every) = (None, false, 300u64, 10u64);
     for arg in args {
         if let Some(value) = arg.strip_prefix("--seconds=") {
             seconds = value.parse().unwrap_or(seconds);
         } else if let Some(value) = arg.strip_prefix("--every=") {
             every = value.parse().unwrap_or(every).max(1);
         } else if arg == "--size=1k" {
-            size = GridSize::K1;
+            size = Some(GridSize::K1);
+        } else if arg == "--size=145k" {
+            size = Some(GridSize::K145);
+        } else if arg == "--sizes=mixed" {
+            mixed = true;
         }
     }
+    let (phase, size) = if mixed {
+        if size == Some(GridSize::K145) {
+            eprintln!("==== mixed sizes run on the 1k grid only ====");
+            return 2;
+        }
+        (Phase::ChurnMixed, GridSize::K1)
+    } else {
+        (Phase::Churn, size.unwrap_or(GridSize::K145))
+    };
     let shared = match DeviceShared::new(&DeviceOptions::from_env()) {
         Ok(shared) => shared,
         Err(error) => {
@@ -526,24 +560,31 @@ pub fn churn_main(args: impl Iterator<Item = String>) -> i32 {
             return 2;
         }
     };
+    let label = phase.name();
     println!(
-        "# kui-render-bench churn: scene={} seconds={seconds} format={:?} metrics={} load={:?}",
+        "# kui-render-bench {label}: scene={} seconds={seconds} format={:?} metrics={} load={:?}",
         size.name(),
         RetainedTarget::FORMAT,
         cfg!(feature = "metrics"),
         load_average()
     );
-    let mut run = SceneRun::new(&shared, size, 0);
+    let grid = if mixed {
+        QuadGrid::mixed(size)
+    } else {
+        QuadGrid::new(size)
+    };
+    let mut run = SceneRun::with_grid(&shared, grid, 0);
     let frames = u32::try_from(every * 120).unwrap_or(u32::MAX);
-    let (mut rss, mut structure, mut draw_list, mut last) =
-        (Vec::new(), Vec::new(), Vec::new(), None);
+    let (mut rss, mut structure, mut draw_list, mut peak, mut last) =
+        (Vec::new(), Vec::new(), Vec::new(), 0, None);
     for sample in 0..seconds.div_ceil(every) {
-        let report = run.phase(Phase::Churn, Pacing::PacedSpin, frames);
+        let report = run.phase(phase, Pacing::PacedSpin, frames);
         let kb = resident_kb();
         rss.extend(kb);
         structure.extend(report.structure_us.map(|spread| spread.p50));
         draw_list.extend(report.draw_list_us.map(|spread| spread.p50));
-        println!("churn sample={sample} rss_kb={kb:?} {}", report.line());
+        peak = peak.max(report.peak_held_bytes);
+        println!("{label} sample={sample} rss_kb={kb:?} {}", report.line());
         last = Some(report);
     }
     let Some(last) = last else { return 0 };
@@ -554,11 +595,17 @@ pub fn churn_main(args: impl Iterator<Item = String>) -> i32 {
     });
     let spread = high.saturating_sub(low) as f64 / low.max(1) as f64 * 100.0;
     let ratio = last.high_water_bytes as f64 / last.live_bytes.max(1) as f64;
+    let over_peak = last.high_water_bytes as f64 / peak.max(1) as f64;
+    let store = run.window().counters().store;
     println!(
-        "churn summary scene={} rss_spread_pct={spread:.2} rss_kb={low}..{high} \
-         high_water_over_live={ratio:.2} structure_us_per_change_p50={:?} \
-         draw_list_us_p50={:?} draws={}",
+        "{label} summary scene={} rss_spread_pct={spread:.2} rss_kb={low}..{high} \
+         high_water_over_live={ratio:.2} high_water_over_peak_held={over_peak:.2} \
+         high_water_bytes={} peak_held_bytes={peak} over_budget={} not_drawn={} \
+         structure_us_per_change_p50={:?} draw_list_us_p50={:?} draws={}",
         size.name(),
+        last.high_water_bytes,
+        store.over_budget,
+        store.not_drawn,
         Spread::of(&mut structure).map(|spread| spread.p50),
         Spread::of(&mut draw_list).map(|spread| spread.p50),
         last.draws

@@ -8,6 +8,10 @@
 //! - **churn**: 1 % of the segments (at least one) change size class each
 //!   frame: each picked segment goes from its one quad to that quad drawn
 //!   twice, or back, so its block moves and the picture stays the same.
+//! - **churn_mixed**, on a grid made by [`QuadGrid::mixed`]: every segment
+//!   draws its quad 1 to [`MIXED_MAX`] times, and 1 % of them (at least
+//!   one) take a new count each frame, all drawn from a fixed seed, so
+//!   blocks of many size classes are freed and taken side by side.
 
 use kui_records::{
     DeltaFlags, FrameDelta, Layer, Paint, PaletteEntry, PropId, QuadRec, RowIndex, RowKind,
@@ -22,6 +26,8 @@ pub const TARGET: (u32, u32) = (3024, 1964);
 pub const SCALE: f32 = 2.0;
 /// Quads rewritten by one tick.
 pub const TICK_REWRITES: usize = 100;
+/// The most copies of its quad a segment of a mixed grid draws.
+pub const MIXED_MAX: usize = 130;
 const PALETTE: usize = 8;
 
 /// How many quads a scene draws.
@@ -60,6 +66,9 @@ pub enum Phase {
     Tick,
     /// 1 % of the segments change size class.
     Churn,
+    /// 1 % of the segments of a mixed grid take a new count of 1 to
+    /// [`MIXED_MAX`] quads.
+    ChurnMixed,
 }
 
 impl Phase {
@@ -69,6 +78,7 @@ impl Phase {
             Self::Static => "static",
             Self::Tick => "tick",
             Self::Churn => "churn",
+            Self::ChurnMixed => "churn_mixed",
         }
     }
 }
@@ -78,8 +88,11 @@ impl Phase {
 pub struct QuadGrid {
     size: GridSize,
     quads: Vec<QuadRec>,
-    /// Which segments draw their quad twice (the churn phase).
-    doubled: Vec<bool>,
+    /// How many times each segment draws its quad: 1, 2 in the churn
+    /// phase, up to [`MIXED_MAX`] on a mixed grid.
+    counts: Vec<u8>,
+    /// Made by [`Self::mixed`].
+    mixed: bool,
     palette: Vec<PaletteEntry>,
     rng: u64,
 }
@@ -110,11 +123,26 @@ impl QuadGrid {
             .collect();
         Self {
             size,
-            doubled: vec![false; quads.len()],
+            counts: vec![1; quads.len()],
+            mixed: false,
             quads,
             palette,
             rng: 0x2545_f491_4f6c_dd1d,
         }
+    }
+
+    /// The grid of `size` with each segment drawing its quad 1 to
+    /// [`MIXED_MAX`] times, counts from a fixed seed: for the churn_mixed
+    /// phase. On the 1k grid (about 65k quads); the 145k grid's segments
+    /// would need about 9.5 M quads, past what a window's slab addresses
+    /// with class rounding.
+    pub fn mixed(size: GridSize) -> Self {
+        let mut grid = Self::new(size);
+        grid.mixed = true;
+        for index in 0..grid.len() {
+            grid.counts[index] = grid.mixed_count();
+        }
+        grid
     }
 
     /// The scene's size.
@@ -133,11 +161,14 @@ impl QuadGrid {
     }
 
     /// A window's capacities for this grid: room for every segment to
-    /// hold two quads (the churn phase).
+    /// hold two quads (the churn phase), or on a mixed grid four times the
+    /// most its segments can hold, so the slab's end never caps the
+    /// fragmentation churn_mixed measures.
     pub fn config(&self) -> WindowConfig {
         let segments = (self.len() as u32).next_power_of_two().max(4096);
+        let most = if self.mixed { 4 * MIXED_MAX } else { 2 };
         WindowConfig {
-            max_quads: (2 * self.len() as u32).next_power_of_two().max(4096),
+            max_quads: ((most * self.len()) as u32).next_power_of_two().max(4096),
             max_rows: 16,
             max_segments: segments,
             ..WindowConfig::default()
@@ -153,9 +184,13 @@ impl QuadGrid {
             clip_group: 0,
         };
         let mut segment = delta.begin_segment(header);
-        segment.push(&self.quads[index..=index]);
-        if self.doubled[index] {
+        let count = usize::from(self.counts[index]);
+        if count == 1 {
             segment.push(&self.quads[index..=index]);
+        } else {
+            // The same quad over itself: the picture does not change.
+            let copies = [self.quads[index]; MIXED_MAX];
+            segment.push(&copies[..count]);
         }
         segment.finish();
     }
@@ -196,14 +231,25 @@ impl QuadGrid {
             Phase::Churn => {
                 for _ in 0..self.churn_rewrites() {
                     let index = (self.step() % self.len() as u64) as usize;
-                    self.doubled[index] = !self.doubled[index];
+                    self.counts[index] = if self.counts[index] == 1 { 2 } else { 1 };
+                    self.write(delta, index);
+                }
+            }
+            Phase::ChurnMixed => {
+                for _ in 0..self.churn_rewrites() {
+                    let index = (self.step() % self.len() as u64) as usize;
+                    self.counts[index] = self.mixed_count();
                     self.write(delta, index);
                 }
             }
         }
     }
 
-    /// Segments the churn phase moves a frame: 1 %, at least one.
+    fn mixed_count(&mut self) -> u8 {
+        1 + (self.step() % MIXED_MAX as u64) as u8
+    }
+
+    /// Segments the churn phases rewrite a frame: 1 %, at least one.
     pub fn churn_rewrites(&self) -> usize {
         (self.len() / 100).max(1)
     }

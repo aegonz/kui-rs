@@ -13,7 +13,7 @@ use kui_render::{
 };
 use kui_render_bench::acceptance::{Pacing, SceneRun};
 use kui_render_bench::alloc::CountingAlloc;
-use kui_render_bench::scenes::quads::{GridSize, Phase};
+use kui_render_bench::scenes::quads::{GridSize, Phase, QuadGrid};
 use kui_types::Color;
 
 #[global_allocator]
@@ -43,6 +43,25 @@ fn steady_frames_allocate_nothing() {
         }
         assert_eq!(report.moves > 0, phase == Phase::Churn, "{}", report.line());
     }
+}
+
+/// Segments of 1 to 130 quads taking new counts move blocks across many
+/// size classes, and allocate nothing either; the peak of the bytes held
+/// is read, and it bounds the live bytes.
+#[test]
+fn mixed_churn_allocates_nothing() {
+    let mut run = SceneRun::with_grid(&shared(), QuadGrid::mixed(GridSize::K1), 0);
+    let report = run.phase(Phase::ChurnMixed, Pacing::BackToBack, 2_000);
+    eprintln!("{}", report.line());
+    assert_eq!(report.own_allocs, 0, "{}", report.line());
+    assert!(report.moves > 1_000, "{}", report.line());
+    assert!(
+        report.peak_held_bytes >= report.live_bytes && report.live_bytes > 48 * 1000,
+        "{}",
+        report.line()
+    );
+    let store = run.window().counters().store;
+    assert_eq!((store.over_budget, store.not_drawn), (0, 0), "{store:?}");
 }
 
 #[test]
