@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use kui_records::FrameDelta;
 use kui_render::regions::AllocRegion;
-use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, WindowConfig, WindowRenderer};
+use kui_render::{
+    Counters, DeviceOptions, DeviceShared, RetainedTarget, WindowConfig, WindowRenderer,
+};
 
 use crate::counters::Snapshot as AllocSnapshot;
 use crate::scenes::lines::LineGrid;
@@ -128,6 +130,11 @@ pub struct PhaseReport {
     pub upload_waits: u64,
     /// The waits' total, µs.
     pub upload_wait_us: u64,
+    /// Waits for a staging-ring region, the GPU three submissions behind
+    /// (back-pressure, apart from the upload waits), and their total µs.
+    pub ring_waits: u64,
+    /// The ring waits' total, µs.
+    pub ring_wait_us: u64,
     /// GPU time of the frame's pass, ms, when timestamps are offered: the
     /// last `frames` readings, so each invalid pair below moves the sample
     /// one frame into the warmup.
@@ -160,6 +167,20 @@ impl PhaseReport {
         self.wgpu_allocs as f64 / f64::from(self.frames.max(1))
     }
 
+    /// The window's counters over the phase, from `before` to `after`, and
+    /// the store's gauges at its end.
+    fn take_counters(&mut self, before: &Counters, after: &Counters) {
+        let (was, now) = (&before.upload, &after.upload);
+        self.frames_staged = now.frames_staged - was.frames_staged;
+        self.upload_waits = now.upload_waits - was.upload_waits;
+        self.upload_wait_us = now.upload_wait_us - was.upload_wait_us;
+        self.ring_waits = now.ring_waits - was.ring_waits;
+        self.ring_wait_us = now.ring_wait_us - was.ring_wait_us;
+        self.moves = after.store.moves - before.store.moves;
+        self.live_bytes = after.store.live_bytes;
+        self.high_water_bytes = after.store.high_water_bytes;
+    }
+
     /// The report line.
     pub fn line(&self) -> String {
         let gpu = self
@@ -174,7 +195,8 @@ impl PhaseReport {
             "{} scene={} phase={} pacing={} route={} frames={} draws={} instances={} \
              written_bytes={} uploaded_bytes={} own_allocs={} wgpu_allocs_per_frame={:.2} \
              apply_us={} frame_cpu_us={} poll_us={} poll_allocs={} frames_staged={} \
-             late_frames={} upload_waits={} upload_wait_us={} gpu_ms={gpu} gpu_invalid={} \
+             late_frames={} upload_waits={} upload_wait_us={} ring_waits={} ring_wait_us={} \
+             gpu_ms={gpu} gpu_invalid={} \
              load={load} moves={} structure_us_per_change={structure} draw_list_us={draw_list} \
              live_bytes={} high_water_bytes={} peak_held_bytes={}",
             self.family,
@@ -197,6 +219,8 @@ impl PhaseReport {
             self.late_frames,
             self.upload_waits,
             self.upload_wait_us,
+            self.ring_waits,
+            self.ring_wait_us,
             self.gpu_invalid,
             self.moves,
             self.live_bytes,
@@ -343,6 +367,8 @@ impl SceneRun {
             late_frames: 0,
             upload_waits: 0,
             upload_wait_us: 0,
+            ring_waits: 0,
+            ring_wait_us: 0,
             gpu_ms: None,
             gpu_invalid: 0,
             load: None,
@@ -416,12 +442,7 @@ impl SceneRun {
         }
         let after = self.window.counters();
         report.uploaded_bytes = self.uploaded() - uploaded;
-        report.frames_staged = after.upload.frames_staged - before.upload.frames_staged;
-        report.upload_waits = after.upload.upload_waits - before.upload.upload_waits;
-        report.upload_wait_us = after.upload.upload_wait_us - before.upload.upload_wait_us;
-        report.moves = after.store.moves - before.store.moves;
-        report.live_bytes = after.store.live_bytes;
-        report.high_water_bytes = after.store.high_water_bytes;
+        report.take_counters(&before, &after);
         let [apply, cpu, poll, structure, draw_list] = &mut times;
         report.structure_us = Spread::of(structure);
         report.draw_list_us = Spread::of(draw_list);

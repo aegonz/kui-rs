@@ -8,7 +8,11 @@
 //!   staging ring, and one copy per merged range is encoded ahead of the
 //!   frame's draws, counted. Writes into fresh blocks (ones the store
 //!   handed out from space no unfinished submission reads,
-//!   [`Uploader::batch_fresh`]) still go in place.
+//!   [`Uploader::batch_fresh`]) still go in place. A frame takes a ring
+//!   region only at its first staged write, so one whose writes are all
+//!   fresh never waits. No frame-path write waits for the GPU while it is
+//!   fewer than three submissions behind; past that the ring's wait is
+//!   back-pressure, counted as `ring_waits`.
 //! - **Textures** always take the staging ring ([`Uploader::stage_texture`]),
 //!   whatever the frame's mode: one `copy_buffer_to_texture` per write.
 //! - **QueueWrite** (degraded, reported): no mappable buffers, a device
@@ -161,10 +165,19 @@ pub struct UploadStats {
     pub texture_writes: u64,
     /// Bytes of those writes.
     pub texture_bytes: u64,
-    /// Times the upload path waited for the GPU.
+    /// Times the upload path waited for the GPU other than for a ring
+    /// region: a frame's writes too large for any region, a full free
+    /// queue.
     pub upload_waits: u64,
     /// Microseconds spent in those waits.
     pub upload_wait_us: u64,
+    /// Times a staged write waited for its ring region, whose last
+    /// submission was still running: the GPU three submissions behind.
+    /// Back-pressure on a frame loop that outruns the GPU, not a write
+    /// fence.
+    pub ring_waits: u64,
+    /// Microseconds spent in those waits.
+    pub ring_wait_us: u64,
     /// Waits that hit their bound and went on anyway; each requests a
     /// resync, since a slab may hold stale bytes until it is rewritten.
     pub upload_wait_timeouts: u64,
@@ -318,6 +331,8 @@ pub(crate) struct Uploader {
     mode: Mode,
     copies: Vec<StagedCopy>,
     textures: Vec<TextureCopy>,
+    /// Bytes [`Self::reserve`] noted for staged writes, not yet taken.
+    reserved: u64,
     /// Submissions so far; the last one's number is `seq`.
     seq: u64,
     staged_this_frame: bool,
@@ -377,6 +392,7 @@ impl Uploader {
             // writes, so it never grows.
             copies: Vec::with_capacity((staging_region_bytes / MIN_STAGED_WRITE) as usize),
             textures: Vec::with_capacity(TEXTURE_COPIES),
+            reserved: 0,
             seq: 0,
             staged_this_frame: false,
             lost: false,
@@ -454,16 +470,26 @@ impl Uploader {
         self.mode == Mode::InPlace
     }
 
-    /// Before staged writes of at most `bound` bytes: make a region of the
-    /// ring active with that much room. When the active region is too full
-    /// but a region holds the bound, its copies are submitted on their own
-    /// and the next region taken: free for a frame's first flush, while a
-    /// second comes back to the running frame's region and waits for it
-    /// when that frame staged (bounded, counted). When no region holds the
-    /// bound, the frame's staged copies are submitted, the GPU waited for
+    /// Before writes of at most `bound` bytes, any of which may be staged:
+    /// note the room, which covers the batches that follow until the next
+    /// call or the frame's submit. Nothing is taken here. The first batch
+    /// that stages ([`Self::batch`] on a staged frame) takes it
+    /// ([`Self::take_reserved`]), so a frame whose writes are all fresh, or
+    /// in place, never takes a ring region and never waits for one.
+    pub(crate) const fn reserve(&mut self, bound: u64) {
+        self.reserved = bound;
+    }
+
+    /// Make a region of the ring active with the room [`Self::reserve`]
+    /// noted. When the active region is too full but a region holds the
+    /// bound, its copies are submitted on their own and the next region
+    /// taken: free for a frame's first flush, while a second comes back to
+    /// the running frame's region and waits for it when that frame staged
+    /// (bounded, counted as a ring wait). When no region holds the bound,
+    /// the frame's staged copies are submitted, the GPU waited for
     /// (bounded, counted) and the rest of the frame written in place.
-    pub(crate) fn reserve(&mut self, shared: &DeviceShared, bound: u64) {
-        // A frame with nothing to write takes no region, so never waits.
+    fn take_reserved(&mut self, shared: &DeviceShared) {
+        let bound = std::mem::take(&mut self.reserved);
         if bound == 0 || self.mode != Mode::Staged || self.lost {
             return;
         }
@@ -494,8 +520,9 @@ impl Uploader {
         if !ring.is_active() && bound <= ring.region_bytes() {
             let acquired = ring.acquire(self.seq + 1, &mut self.completion, shared, &mut self.lock);
             if acquired.waited {
-                self.stats.upload_waits += 1;
-                self.stats.upload_wait_us += acquired.wait_us;
+                // Back-pressure: the GPU is three submissions behind.
+                self.stats.ring_waits += 1;
+                self.stats.ring_wait_us += acquired.wait_us;
             }
             if acquired.timed_out {
                 self.stats.upload_wait_timeouts += 1;
@@ -529,36 +556,43 @@ impl Uploader {
 
     /// Run `write` against `slab` on the frame's route. The completion
     /// check must have run ([`Self::begin_frame`]), and a staged frame must
-    /// have reserved room ([`Self::reserve`]).
+    /// have noted its room ([`Self::reserve`]); a staged batch takes it
+    /// first, so the caller opens one only when it writes something.
     pub(crate) fn batch<R>(
         &mut self,
-        queue: &wgpu::Queue,
+        shared: &DeviceShared,
         slab: SlabId,
         write: impl FnOnce(&mut dyn Sink) -> R,
     ) -> R {
-        self.batch_on(queue, slab, Route::Frame, write)
+        self.batch_on(shared, slab, Route::Frame, write)
     }
 
     /// Run `write` against `slab` in place, whatever the frame's mode: for
     /// fresh blocks, which no submission made so far reads. Their writes
-    /// cannot race the GPU, so they need no staging.
+    /// cannot race the GPU, so they need no staging and take no region.
     pub(crate) fn batch_fresh<R>(
         &mut self,
-        queue: &wgpu::Queue,
+        shared: &DeviceShared,
         slab: SlabId,
         write: impl FnOnce(&mut dyn Sink) -> R,
     ) -> R {
-        self.batch_on(queue, slab, Route::Fresh, write)
+        self.batch_on(shared, slab, Route::Fresh, write)
     }
 
     fn batch_on<R>(
         &mut self,
-        queue: &wgpu::Queue,
+        shared: &DeviceShared,
         slab: SlabId,
         route: Route,
         write: impl FnOnce(&mut dyn Sink) -> R,
     ) -> R {
         debug_assert!(self.mode != Mode::Undecided, "begin_frame runs first");
+        if route == Route::Frame && matches!(self.slabs[slab as usize], Slab::Mapped(_)) {
+            // The frame's first staged write: take its region now (or, when
+            // none holds the bound, wait for the GPU and go in place).
+            self.take_reserved(shared);
+        }
+        let queue = shared.queue();
         let mut write = Some(write);
         let mut run = |sink: &mut dyn Sink| (write.take().expect("runs once"))(sink);
         let mut tally = Tally::default();
@@ -812,6 +846,7 @@ impl Uploader {
         self.submitted(index.clone());
         self.mode = Mode::Undecided;
         self.staged_this_frame = false;
+        self.reserved = 0;
         index
     }
 

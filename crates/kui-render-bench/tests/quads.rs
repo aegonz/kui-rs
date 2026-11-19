@@ -13,7 +13,7 @@ use kui_render::{
 };
 use kui_render_bench::acceptance::{Pacing, SceneRun};
 use kui_render_bench::counters::{self, Counting};
-use kui_render_bench::scenes::quads::{GridSize, Phase, QuadGrid};
+use kui_render_bench::scenes::quads::{GridSize, Phase, QuadGrid, SCALE, TARGET};
 use kui_types::Color;
 
 #[global_allocator]
@@ -62,6 +62,56 @@ fn mixed_churn_allocates_nothing() {
     );
     let store = run.window().counters().store;
     assert_eq!((store.over_budget, store.not_drawn), (0, 0), "{store:?}");
+}
+
+/// Note each segment `delta` writes: the device pixels its quads cover and
+/// its record count, by segment index.
+fn note_cover(delta: &FrameDelta, covered: &mut [f64], records: &mut [usize]) {
+    for write in delta.segments() {
+        let index = write.id.index() as usize;
+        let (mut area, mut count) = (0.0, 0);
+        for run in delta.runs_of(write) {
+            let quads = delta.run_records::<QuadRec>(run).expect("quad runs");
+            for quad in quads {
+                let [x0, y0, x1, y1] = quad.rect;
+                area += f64::from((x1 - x0) * (y1 - y0) * SCALE * SCALE);
+            }
+            count += quads.len();
+        }
+        covered[index] = area;
+        records[index] = count;
+    }
+}
+
+/// The mixed churn scene measures the store, not the GPU's fill rate: what
+/// a full redraw draws covers the target about once, at the FULL frame and
+/// after every churn frame, while each segment keeps its 1 to 130 records
+/// (the store's work). Drawn whole, the copies covered it about 62 times,
+/// more than the GPU fills in a 120 Hz slot (F-97).
+#[test]
+fn mixed_scene_covers_the_target_about_once() {
+    let mut grid = QuadGrid::mixed(GridSize::K1);
+    let target = f64::from(TARGET.0) * f64::from(TARGET.1);
+    let (mut covered, mut records) = (vec![0.0; grid.len()], vec![0; grid.len()]);
+    note_cover(&grid.full(), &mut covered, &mut records);
+    let mut delta = FrameDelta::new();
+    for frame in 0..=1200 {
+        if frame > 0 {
+            grid.next(Phase::ChurnMixed, &mut delta);
+            note_cover(&delta, &mut covered, &mut records);
+        }
+        let area: f64 = covered.iter().sum();
+        assert!(
+            area <= 1.05 * target,
+            "frame {frame}: the scene covers {:.1} targets",
+            area / target
+        );
+        let total: usize = records.iter().sum();
+        assert!(
+            total > 60_000 && records.iter().all(|&count| (1..=130).contains(&count)),
+            "frame {frame}: {total} records; the store's work changed"
+        );
+    }
 }
 
 #[test]
