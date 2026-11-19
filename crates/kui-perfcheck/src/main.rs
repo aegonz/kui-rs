@@ -10,7 +10,10 @@
 //! - Allocation totals are the hard gate. For `exact` entries any increase
 //!   in any counter's rate fails (exit 1), compared exactly by integer
 //!   cross-multiplication. `advisory` entries (wall-only, or nondeterministic
-//!   between the two seed passes) report drift.
+//!   between the two seed passes) report drift. On the renderer's
+//!   `wgpu`-region rows (`render/*/wgpu`) only the counts gate: their bytes
+//!   follow the device's buffer count, so a bytes-only rise is drift, and
+//!   the seed's determinism pass compares their counts only (F-78).
 //! - A selected benchmark without a record, a baseline entry whose benchmark
 //!   is gone, output for an unlisted ID, and a retired ID that reappears all
 //!   fail. Retire a vanished ID explicitly with `--update-baseline --retire`;
@@ -824,6 +827,7 @@ fn run_criterion_gate(args: &Args) -> Result<()> {
         &CompareOptions {
             wall_allowed: !args.host_override,
             retiring: &retiring,
+            bytes_advisory,
         },
     );
     render_comparison(&comparison, !args.host_override);
@@ -899,8 +903,19 @@ fn update_baseline_file(args: &Args, run: &GateRun<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Whether an ID's byte counters are advisory, so only its counts gate
+/// (F-78): the renderer's `wgpu`-region rows, `render/<scene>/<backend>/wgpu`.
+///
+/// wgpu sizes the trackers it allocates for each command encoder by the
+/// number of buffers on the device, so these rows' bytes move with every
+/// buffer a PR adds and with the order the rows run in; their counts do
+/// not. A row renamed out of this pattern gates on bytes again.
+fn bytes_advisory(id: &str) -> bool {
+    id.starts_with("render/") && id.ends_with("/wgpu")
+}
+
 /// IDs whose first-pass allocation totals are missing from, or differ from,
-/// the `--test` second pass.
+/// the `--test` second pass, in a counter that gates ([`bytes_advisory`]).
 fn nondeterministic_ids(
     first: &BTreeMap<String, BenchObservation>,
     second: &BTreeMap<String, BenchObservation>,
@@ -909,12 +924,14 @@ fn nondeterministic_ids(
         .iter()
         .filter_map(|(id, observation)| {
             let totals = observation.alloc?;
+            let gates = |counter: &&AllocCounter| !(bytes_advisory(id) && counter.is_bytes());
             let repeated = second
                 .get(id)
                 .and_then(|again| again.alloc)
                 .is_some_and(|again| {
                     AllocCounter::ALL
                         .iter()
+                        .filter(gates)
                         .all(|counter| again.compare_rate(&totals, *counter) == Ordering::Equal)
                 });
             (!repeated).then(|| id.clone())
@@ -1544,6 +1561,74 @@ mod tests {
         );
     }
 
+    /// F-78 applies to the renderer's six `wgpu` rows and nothing else.
+    #[test]
+    fn bytes_are_advisory_on_the_renderer_wgpu_rows_only() {
+        let scenes = [
+            "quads_static/1k",
+            "quads_static/145k",
+            "quads_tick/1k",
+            "quads_tick/145k",
+            "rrect_dense",
+            "lines_grid",
+        ];
+        for scene in scenes {
+            assert!(bytes_advisory(&format!("render/{scene}/metal/wgpu")));
+            assert!(!bytes_advisory(&format!("render/{scene}/metal/own")));
+        }
+        for id in [
+            "frame_steady_state/table/vertical_scroll",
+            "render/quads_static/1k/metal/wgpu_extra",
+            "wgpu/render/quads",
+            "text/render/x/wgpu",
+        ] {
+            assert!(!bytes_advisory(id), "{id}");
+        }
+    }
+
+    /// The seed's determinism pass ignores a `wgpu` row's bytes, so a byte
+    /// difference between the passes leaves its counts an exact gate.
+    #[test]
+    fn nondeterministic_ids_compare_only_counts_on_wgpu_rows() {
+        let observed = |allocs, bytes| BenchObservation {
+            wall_ns_median: Some(1),
+            wall_records: 1,
+            alloc: Some(AllocTotals {
+                iters: 64,
+                allocs,
+                deallocs: allocs,
+                alloc_bytes: bytes,
+                dealloc_bytes: bytes,
+            }),
+            alloc_records: 1,
+        };
+        let map = |entries: &[(&str, BenchObservation)]| -> BTreeMap<String, BenchObservation> {
+            entries
+                .iter()
+                .map(|(id, observation)| ((*id).to_owned(), *observation))
+                .collect()
+        };
+        let wgpu = "render/quads_static/1k/metal/wgpu";
+        let wgpu_count = "render/lines_grid/metal/wgpu";
+        let own = "render/quads_static/1k/metal/own";
+        let first = map(&[
+            (wgpu, observed(2432, 506_880)),
+            (wgpu_count, observed(2432, 506_880)),
+            (own, observed(0, 0)),
+        ]);
+        let second = map(&[
+            (wgpu, observed(2432, 502_272)),
+            (wgpu_count, observed(2433, 506_880)),
+            (own, observed(0, 16)),
+        ]);
+        assert_eq!(
+            nondeterministic_ids(&first, &second)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [wgpu_count, own]
+        );
+    }
+
     const LEGACY_BASELINE: &str =
         include_str!("../../kui-perf-schema/tests/fixtures/bench_baseline_legacy_v0.json");
 
@@ -1859,6 +1944,7 @@ mod tests {
             &CompareOptions {
                 wall_allowed: true,
                 retiring: &retiring,
+                bytes_advisory,
             },
         );
         let failing: Vec<(&str, BenchVerdict)> = comparison

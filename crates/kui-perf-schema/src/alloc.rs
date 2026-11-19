@@ -67,6 +67,12 @@ impl AllocCounter {
         }
     }
 
+    /// Whether the counter counts bytes (`alloc_bytes`, `dealloc_bytes`)
+    /// rather than calls.
+    pub const fn is_bytes(self) -> bool {
+        matches!(self, Self::AllocBytes | Self::DeallocBytes)
+    }
+
     /// This counter's total in `totals`.
     pub const fn total(self, totals: &AllocTotals) -> u64 {
         match self {
