@@ -468,7 +468,7 @@ impl FrameStep {
         // optional render-thread work (boundary population, V1-D18). A link
         // the OS runs below the display's rate keeps the native budget, so
         // an underclocked link does not loosen population (S-12). The
-        // stages reserve the m the frame was scheduled with (L5).
+        // stages reserve the m the frame was scheduled with.
         let reserve = info.target.saturating_duration_since(info.deadline);
         snapshot.render_budget =
             kui_frame::StageBudgets::for_period(info.native_period, reserve).render;
@@ -1169,7 +1169,7 @@ fn ime_area_to_send(sent: &mut Option<ImeArea>, caret: Option<Rect>) -> Option<I
 ///
 /// u_tr uses the default m, [`LATCH_RESERVE`]: every kui host starts its
 /// scheduler with it (the window task and HA1's `window_scheduler`), and a
-/// window's first frame comes before its learned reserve (L5) moves it, so
+/// window's first frame comes before its learned reserve moves it, so
 /// R1 and R2 see the same m. A host that starts at another m passes it
 /// here through `FrameStepParts`.
 fn step_budget(produce: &Produce) -> Duration {

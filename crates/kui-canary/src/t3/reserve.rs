@@ -1,4 +1,4 @@
-//! The primary window's learned latch reserve (L5) in a windowed report.
+//! The primary window's learned latch reserve in a windowed report.
 
 use serde::{Deserialize, Serialize};
 

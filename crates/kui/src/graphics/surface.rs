@@ -1222,7 +1222,7 @@ impl WindowSurface {
     }
 
     /// Current configured `desired_maximum_frame_latency`: with the
-    /// display, what the learned latch reserve (L5) is kept for.
+    /// display, what the learned latch reserve is kept for.
     #[inline]
     #[must_use]
     pub const fn frame_latency(&self) -> u32 {

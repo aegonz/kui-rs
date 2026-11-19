@@ -25,7 +25,7 @@
 //! - [`PresentedRing`]: the lock-free ring Metal's presented handlers push
 //!   each drawable's `presentedTime` into for the render thread, on the same
 //!   shim and checked by the same models.
-//! - [`ReserveController`]: the learned latch reserve m (L5), a pure
+//! - [`ReserveController`]: the learned latch reserve m, a pure
 //!   controller the render thread feeds one joined presented outcome per
 //!   frame; it reads no clock and allocates nothing.
 //!

@@ -1262,7 +1262,7 @@ mod tests {
         assert_eq!(s.config().period, crate::vsync::DEFAULT_PERIOD);
     }
 
-    /// The learned reserve (L5) may go below 1.5 ms: a configured or
+    /// The learned reserve may go below 1.5 ms: a configured or
     /// learned m reaches the latch point and the stage budgets as it is.
     /// A learned m keeps the cost window's samples; only its seed moves.
     #[test]

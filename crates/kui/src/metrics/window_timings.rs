@@ -88,7 +88,7 @@ pub struct WindowTimings {
     link_landed_while_busy: AtomicU64,
     /// [`TickArrival`]: 0 `Punctual`, 1 `Late`.
     link_tick_arrival: AtomicU8,
-    /// The learned latch reserve's report (L5), copied on a change.
+    /// The learned latch reserve's report, copied on a change.
     latch_reserve: Mutex<ReserveReport>,
     /// When the host first asked the window to show.
     shown_at: OnceLock<Instant>,
@@ -616,7 +616,7 @@ impl WindowTimings {
             .store(lateness.landed_while_busy(), Ordering::Relaxed);
     }
 
-    /// The window's learned latch reserve (L5): m per (display, frame
+    /// The window's learned latch reserve: m per (display, frame
     /// latency) with its steps up and down, reserve misses, cost misses,
     /// frames at the ceiling, oscillations and depth-stretch frames, the
     /// current key and the floor. Empty until the window's first exact

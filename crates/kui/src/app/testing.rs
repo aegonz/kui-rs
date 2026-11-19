@@ -588,7 +588,7 @@ impl LoopHarness {
     }
 
     /// Store a learned latch reserve m on the window's wake slot with no
-    /// wake, as its render thread does (L5): the loop applies it at its
+    /// wake, as its render thread does: the loop applies it at its
     /// next iteration.
     pub fn store_latch_reserve(&self, reserve: Duration) {
         self.wake.note_latch_reserve(reserve);

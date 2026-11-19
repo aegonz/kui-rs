@@ -211,7 +211,7 @@ pub struct WindowedExtras {
     pub latch: LatchSection,
     /// The primary window's show, visible report and first frame.
     pub startup: StartupSection,
-    /// The primary window's learned latch reserve (L5) when the interval
+    /// The primary window's learned latch reserve when the interval
     /// ended.
     pub latch_reserve: ReserveSection,
 }
@@ -1148,6 +1148,11 @@ mod tests {
     #[test]
     fn presented_frames_without_a_latch_u_are_report_version_11() {
         const { assert!(CANARY_REPORT_VERSION >= 11) };
+    }
+
+    #[test]
+    fn the_learned_latch_reserve_is_report_version_12() {
+        const { assert!(CANARY_REPORT_VERSION >= 12) };
     }
 
     #[test]

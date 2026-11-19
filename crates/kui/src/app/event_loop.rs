@@ -1108,7 +1108,7 @@ fn log_display_change_if_new(window: &Window, last: &RefCell<Option<DisplayInfo>
 }
 
 /// Tell the window's render thread that its display changed, and to which:
-/// the display depth and the learned reserve (L5) it reads belong to one
+/// the display depth and the learned reserve it reads belong to one
 /// display.
 fn note_display_changed(entry: &WindowEntry) {
     if let Some(wake) = &entry.wake {
