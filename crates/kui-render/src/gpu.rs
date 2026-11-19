@@ -3,6 +3,9 @@
 //! Each function enters [`AllocRegion::Wgpu`] for exactly the length of its
 //! wgpu call, so wgpu's allocations are counted apart from the renderer's
 //! own by construction (`regions`), not by guessing which side made them.
+//! One exception: the mapped route's `Buffer::as_hal` guard
+//! (`upload/mapped.rs`) is taken outside it; it takes a lock and looks up
+//! the buffer, and allocates nothing.
 
 use std::ops::Range;
 use std::time::Duration;

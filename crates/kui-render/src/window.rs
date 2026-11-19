@@ -33,7 +33,9 @@ pub struct WindowConfig {
     /// Segment indices the store reserves for; larger indices grow it on
     /// a structural frame.
     pub max_segments: u32,
-    /// Bytes in each of the staging ring's three regions.
+    /// Bytes in each of the staging ring's three regions. It also sizes
+    /// the staged-copy list once, at one 32-byte entry per 16 bytes of a
+    /// region (4 MB of CPU memory for the default 2 MB region).
     pub staging_region_bytes: u64,
     /// The colour a full redraw clears to (linear, premultiplied).
     pub clear: wgpu::Color,
@@ -188,8 +190,9 @@ pub struct ApplyReport {
     pub row_bytes: u64,
     /// Palette bytes written.
     pub palette_bytes: u64,
-    /// The delta overflowed: nothing of it was drawn, and the app thread
-    /// must publish a FULL delta.
+    /// The app thread must publish a FULL delta: the delta overflowed
+    /// (nothing of it was drawn), or an upload wait hit its bound since the
+    /// last apply (a slab may hold stale bytes until it is rewritten).
     pub resync_requested: bool,
 }
 
@@ -219,7 +222,8 @@ pub struct Counters {
     pub upload: UploadStats,
     /// The store.
     pub store: StoreStats,
-    /// Overflowed deltas, each a resync request.
+    /// Resync requests: overflowed deltas and upload waits past their
+    /// bound.
     pub resync_requests: u64,
     /// Local rows past the row table, and parent chains cut at the depth
     /// limit.
@@ -281,13 +285,7 @@ impl WindowRenderer {
                 usage: storage,
             },
         ];
-        let uploader = Uploader::new(
-            device,
-            shared.route(),
-            specs,
-            config.staging_region_bytes,
-            config.max_segments as usize,
-        );
+        let uploader = Uploader::new(device, shared.route(), specs, config.staging_region_bytes);
         let entry = |binding, slab| wgpu::BindGroupEntry {
             binding,
             resource: uploader.buffer(slab).as_entire_binding(),
@@ -380,6 +378,7 @@ impl WindowRenderer {
             uploader,
             store,
             rows,
+            resync_requests,
             ..
         } = self;
         let queue = shared.queue();
@@ -411,6 +410,10 @@ impl WindowRenderer {
                 }
                 bytes
             });
+        }
+        if uploader.take_resync() {
+            *resync_requests += 1;
+            report.resync_requested = true;
         }
         report
     }
@@ -455,7 +458,10 @@ impl WindowRenderer {
         let wanted = FrameGlobals::for_target(width, height);
         let rows_first = rows.is_pending();
         if *globals != Some(wanted) || rows_first {
-            uploader.reserve(shared, 16 + rows.pending_bound());
+            uploader.reserve(
+                shared,
+                size_of::<FrameGlobals>() as u64 + rows.pending_bound(),
+            );
         }
         if rows_first {
             // A window drawn before any apply still needs its identity rows.

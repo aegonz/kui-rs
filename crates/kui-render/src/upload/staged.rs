@@ -37,6 +37,9 @@ pub(crate) struct Acquired {
     pub(crate) waited: bool,
     /// How long, in microseconds.
     pub(crate) wait_us: u64,
+    /// The wait hit its bound: the region is reused while it may still be
+    /// read.
+    pub(crate) timed_out: bool,
 }
 
 impl StagingRing {
@@ -94,12 +97,13 @@ impl StagingRing {
             && !completion.check_earlier(shared, *used_by, index, Duration::ZERO)
         {
             let start = Instant::now();
-            // Bounded: past it the region is reused anyway and the frame may
-            // draw torn data; the wait is counted either way.
-            completion.check_earlier(shared, *used_by, index, WAIT_BOUND);
+            // Bounded: past it the region is reused anyway, so the caller
+            // counts the timeout and asks for a resync.
+            let done = completion.check_earlier(shared, *used_by, index, WAIT_BOUND);
             acquired = Acquired {
                 waited: true,
                 wait_us: start.elapsed().as_micros() as u64,
+                timed_out: !done,
             };
         }
         self.tags[region] = None;

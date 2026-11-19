@@ -18,7 +18,8 @@ kui-perf-schema.workspace = true
 kui-records.workspace = true
 kui-render.workspace = true
 kui-types.workspace = true
-# Kept from the skeleton commit for the bench harness built beside this crate.
+# Used by the noop-device test today, and by the bench harness that is
+# built next to the acceptance run and drives wgpu directly.
 pollster.workspace = true
 wgpu.workspace = true
 

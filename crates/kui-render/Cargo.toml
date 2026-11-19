@@ -16,11 +16,11 @@ workspace = true
 [dependencies]
 bytemuck.workspace = true
 kui-records.workspace = true
-kui-types.workspace = true
 pollster.workspace = true
 wgpu.workspace = true
 
 [dev-dependencies]
+kui-types.workspace = true
 # tiny-skia, the pixel oracle.
 resvg.workspace = true
 # The noop backend runs the degraded-route test with no GPU.

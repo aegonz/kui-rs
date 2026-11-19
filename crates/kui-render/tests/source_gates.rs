@@ -1,11 +1,14 @@
 //! Source gates: `unsafe` lives only in the mapped-upload module, each use
-//! with its safety argument, and no shader names a binding number by hand
-//! (they come from `kui-records`' typed declarations).
+//! with its safety argument; no shader names a binding number by hand (they
+//! come from `kui-records`' typed declarations); and every queue submit and
+//! device poll goes through `DeviceShared`, under its maintain lock.
 
 use std::path::{Path, PathBuf};
 
 /// The one module allowed `unsafe`.
 const MAPPED: &str = "src/upload/mapped.rs";
+/// The one module that submits to the queue and polls the device itself.
+const DEVICE: &str = "src/device.rs";
 
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).expect("read the source tree") {
@@ -87,7 +90,9 @@ fn unsafe_stays_in_mapped() {
         let lines: Vec<&str> = text.lines().collect();
         for (index, line) in lines.iter().enumerate() {
             let place = format!("{path}:{}", index + 1);
-            if code(line).contains("allow(unsafe_code)") && path != MAPPED {
+            let opts_in = code(line).contains("allow(unsafe_code)")
+                || code(line).contains("expect(unsafe_code)");
+            if opts_in && path != MAPPED {
                 offenders.push(format!("{place}: allows unsafe code outside {MAPPED}"));
             }
             if !uses_unsafe(code(line)) {
@@ -153,5 +158,48 @@ fn shaders_name_no_binding_numbers() {
         offenders.is_empty(),
         "bindings are declared once, in kui-records' BINDINGS_WGSL; a shader names none:\n{}",
         offenders.join("\n")
+    );
+}
+
+/// The calls on a raw queue or device in `code`: `.submit(` or `.poll(`
+/// right after `queue`, `queue()`, `device` or `device()`.
+fn raw_calls(code: &str) -> usize {
+    [".submit(", ".poll("]
+        .iter()
+        .flat_map(|call| code.match_indices(call))
+        .filter(|&(at, _)| {
+            let before = &code[..at];
+            ["queue", "queue()", "device", "device()"]
+                .iter()
+                .any(|receiver| before.ends_with(receiver))
+        })
+        .count()
+}
+
+#[test]
+fn submits_and_polls_go_through_device_shared() {
+    let mut offenders = Vec::new();
+    let mut in_device = 0;
+    for (path, text) in files().iter().filter(|(path, _)| has_extension(path, "rs")) {
+        for (index, line) in text.lines().enumerate() {
+            let calls = raw_calls(code(line));
+            if calls == 0 {
+                continue;
+            }
+            if path == DEVICE {
+                in_device += calls;
+            } else {
+                offenders.push(format!("{path}:{}: {}", index + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "submit and poll through DeviceShared (its maintain lock):\n{}",
+        offenders.join("\n")
+    );
+    assert!(
+        in_device >= 2,
+        "the gate saw {DEVICE}'s own submit and poll ({in_device})"
     );
 }

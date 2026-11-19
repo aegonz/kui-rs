@@ -5,7 +5,8 @@
 mod common;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use common::{Mirror, busy_pass, root_row};
 use kui_records::{FrameDelta, Paint, QuadRec, RowIndex};
@@ -94,11 +95,13 @@ fn poll_zero_never_loses_device() {
     let (mut window, target) = common::window(&shared, 64, 64);
     window.apply(&one_quad(Color::rgb(1, 2, 3)).full());
     let stop = Arc::new(AtomicBool::new(false));
+    let submitted = Arc::new(AtomicU64::new(0));
     // A second window on its own thread, submitting back to back and
     // waiting for its own frame now and then, so the queue drains often.
     let second = {
         let shared = Arc::clone(&shared);
         let stop = Arc::clone(&stop);
+        let submitted = Arc::clone(&submitted);
         std::thread::spawn(move || {
             let (mut window, target) = common::window(&shared, 64, 64);
             window.apply(&one_quad(Color::rgb(4, 5, 6)).full());
@@ -106,6 +109,7 @@ fn poll_zero_never_loses_device() {
             while !stop.load(Ordering::Relaxed) {
                 window.render_full(&target);
                 frames += 1;
+                submitted.store(frames, Ordering::Relaxed);
                 if frames.is_multiple_of(4) {
                     drop(target.read_pixels(&shared));
                 }
@@ -113,12 +117,22 @@ fn poll_zero_never_loses_device() {
             (frames, window.counters().upload.poll_errors)
         })
     };
+    // 10^5 real zero-timeout polls, while the second window submits at
+    // least 10^3 frames: a check that already knows its frame is done makes
+    // no poll, so a new frame goes out as soon as one completes.
+    const POLLS: u64 = 100_000;
+    const SECOND_FRAMES: u64 = 1_000;
+    let deadline = Instant::now() + Duration::from_mins(2);
     let mut done = 0u64;
-    for poll in 0..100_000u32 {
-        if poll.is_multiple_of(100) {
+    while (window.counters().upload.polls < POLLS
+        || submitted.load(Ordering::Relaxed) < SECOND_FRAMES)
+        && !second.is_finished()
+        && Instant::now() < deadline
+    {
+        if window.poll_completion() {
+            done += 1;
             window.render_full(&target);
         }
-        done += u64::from(window.poll_completion());
     }
     stop.store(true, Ordering::Relaxed);
     let (frames, second_errors) = second.join().expect("the second window runs");
@@ -128,9 +142,11 @@ fn poll_zero_never_loses_device() {
         (0, 0)
     );
     assert!(
-        frames > 100,
-        "the second window submitted ({frames} frames)"
+        frames >= SECOND_FRAMES,
+        "the second window submitted {frames} frames"
     );
+    let polls = window.counters().upload.polls;
+    assert!(polls >= POLLS, "{polls} real polls in the time allowed");
     assert!(done > 0, "some polls saw the window's frame complete");
 }
 

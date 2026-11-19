@@ -228,7 +228,7 @@ fn pass_timestamps_read_back_per_frame() {
         assert!(
             times
                 .iter()
-                .all(|ms| ms.is_finite() && (0.0..1000.0).contains(ms)),
+                .all(|&ms| ms.is_finite() && ms > 0.0 && ms < 1000.0),
             "{times:?}"
         );
     }
