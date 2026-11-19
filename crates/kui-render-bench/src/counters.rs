@@ -1,24 +1,57 @@
 //! The per-frame counters the bench reads, named in one place.
 //!
-//! Today these are allocation counts by region: the renderer's region tag
+//! The counters are `kui-counters`' (renderer ruling 15): its counting
+//! allocator, filing each allocation under the renderer's region tag
 //! ([`kui_render::regions`], which its wgpu facade sets around every wgpu
-//! call), the counting allocator the binary installs ([`crate::alloc`]) and
-//! its per-thread snapshots. Renderer ruling 15 moves the counters into
-//! their own crate; that change replaces these re-exports, and the harness,
-//! the report, the scenes and the tests, which name the counters only
-//! through this module, stay as they are.
+//! call), and its per-thread snapshots, read here by [`Region`]. The
+//! harness, the report, the scenes, the benches and the tests name the
+//! counters only through this module.
 
-pub use crate::alloc::{
-    AllocSnapshot as Snapshot, CountingAlloc as Counting, RegionCounts as Totals,
-};
+pub use kui_counters::alloc::{Counting, Counts as Totals};
 pub use kui_render::regions::AllocRegion as Region;
+
+// Every region the renderer tags has a slot in a snapshot.
+const _: () = assert!(Region::COUNT <= kui_counters::alloc::REGIONS);
+
+/// The counting allocator, filing by the renderer's region tag. Install it
+/// with `#[global_allocator] static A: Counting = counters::counting();`.
+pub const fn counting() -> Counting {
+    Counting::tagged(kui_render::regions::current_index)
+}
+
+/// The current thread's counts by region.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Snapshot(kui_counters::alloc::Snapshot);
+
+impl Snapshot {
+    /// The current thread's counts so far.
+    pub fn now() -> Self {
+        Self(kui_counters::alloc::Snapshot::now())
+    }
+
+    /// The counts made between `before` and `self`.
+    #[must_use]
+    pub fn since(self, before: Self) -> Self {
+        Self(self.0.since(before.0))
+    }
+
+    /// Add `other`'s counts to these.
+    pub fn add(&mut self, other: Self) {
+        self.0.add(other.0);
+    }
+
+    /// One region's counts.
+    pub const fn region(&self, region: Region) -> Totals {
+        self.0.region(region as usize)
+    }
+
+    /// Allocations in every region together.
+    pub fn allocs(&self) -> u64 {
+        self.0.allocs()
+    }
+}
 
 /// `a` and `b` together.
 pub const fn sum(a: Totals, b: Totals) -> Totals {
-    Totals {
-        allocs: a.allocs + b.allocs,
-        deallocs: a.deallocs + b.deallocs,
-        alloc_bytes: a.alloc_bytes + b.alloc_bytes,
-        dealloc_bytes: a.dealloc_bytes + b.dealloc_bytes,
-    }
+    a.plus(b)
 }

@@ -6,7 +6,7 @@
 use std::hint::black_box;
 use std::sync::Mutex;
 
-use kui_render_bench::counters::{Counting, Region, Snapshot};
+use kui_render_bench::counters::{self, Counting, Region, Snapshot};
 use kui_render_bench::gpu::OpenError;
 use kui_render_bench::harness::{
     self, Mode, OpenCx, RunResult, RunSpec, Scene, TargetSpec, ThreadClass,
@@ -19,7 +19,7 @@ use kui_render_bench::report::{self, Targets};
 use kui_render_bench::scenes;
 
 #[global_allocator]
-static ALLOCATOR: Counting = Counting;
+static ALLOCATOR: Counting = counters::counting();
 
 static GPU: Mutex<()> = Mutex::new(());
 

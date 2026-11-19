@@ -1,0 +1,17 @@
+[package]
+name = "kui-counters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The counters KUI's timing check and allocation rows read: instructions retired, and allocations by thread, region and process"
+license.workspace = true
+repository.workspace = true
+keywords = ["benchmark", "perf", "counters", "allocator", "kui"]
+categories = ["development-tools::profiling"]
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# No dependencies (renderer ruling 15): the counters outlive the old core,
+# and anything that measures can depend on them.

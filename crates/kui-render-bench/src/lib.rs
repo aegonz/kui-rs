@@ -3,7 +3,8 @@
 //! Everything runs headless, into a retained texture: no surface and no
 //! window.
 //!
-//! - [`alloc`]: the counting allocator, split by the renderer's regions.
+//! - [`counters`]: the allocation counts by the renderer's regions
+//!   (`kui-counters`' counting allocator).
 //! - [`scenes`]: the fixed scenes and the deltas that drive them.
 //! - [`acceptance`]: the renderer's acceptance run over the quad scenes.
 //! - [`harness`], [`measure`], [`report`], [`cli`]: the timing harness, its
@@ -11,7 +12,6 @@
 #![deny(unsafe_code)]
 
 pub mod acceptance;
-pub mod alloc;
 pub mod cli;
 pub mod counters;
 pub mod gpu;

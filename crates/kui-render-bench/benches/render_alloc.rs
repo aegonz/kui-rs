@@ -24,13 +24,13 @@ use kui_perf_schema::AllocTotals;
 use kui_render::regions::AllocRegion;
 use kui_render::{DeviceOptions, DeviceShared, UploadRoute};
 use kui_render_bench::acceptance::SceneRun;
-use kui_render_bench::alloc::{AllocSnapshot, CountingAlloc};
+use kui_render_bench::counters::{self, Counting, Snapshot as AllocSnapshot};
 use kui_render_bench::scenes::MakeGrid;
 use kui_render_bench::scenes::lines::LineGrid;
 use kui_render_bench::scenes::quads::{GridSize, Phase, QuadGrid, QuadStyle};
 
 #[global_allocator]
-static ALLOC: CountingAlloc = CountingAlloc;
+static ALLOC: Counting = counters::counting();
 
 /// The backend the rows are named for.
 const BACKEND: &str = if cfg!(target_os = "macos") {

@@ -12,12 +12,12 @@ use kui_render::{
     DeviceOptions, DeviceShared, RetainedTarget, UploadRoute, WindowConfig, WindowRenderer,
 };
 use kui_render_bench::acceptance::{Pacing, SceneRun};
-use kui_render_bench::alloc::CountingAlloc;
+use kui_render_bench::counters::{self, Counting};
 use kui_render_bench::scenes::quads::{GridSize, Phase, QuadGrid};
 use kui_types::Color;
 
 #[global_allocator]
-static ALLOC: CountingAlloc = CountingAlloc;
+static ALLOC: Counting = counters::counting();
 
 fn shared() -> Arc<DeviceShared> {
     static SHARED: OnceLock<Arc<DeviceShared>> = OnceLock::new();

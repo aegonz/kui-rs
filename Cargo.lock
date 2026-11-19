@@ -1814,6 +1814,7 @@ dependencies = [
  "anyhow",
  "clap",
  "kui",
+ "kui-counters",
  "kui-frame",
  "kui-perf-harness",
  "kui-perf-schema",
@@ -1842,6 +1843,10 @@ dependencies = [
  "smallvec",
  "tracing",
 ]
+
+[[package]]
+name = "kui-counters"
+version = "0.32.1"
 
 [[package]]
 name = "kui-dashboard"
@@ -1987,6 +1992,7 @@ version = "0.32.1"
 dependencies = [
  "clap",
  "criterion",
+ "kui-counters",
  "kui-perf-schema",
  "kui-records",
  "kui-render",

@@ -19,6 +19,8 @@ metrics = ["kui-render/metrics"]
 
 [dependencies]
 clap.workspace = true
+# The allocation and CPU counters (renderer ruling 15).
+kui-counters.workspace = true
 kui-perf-schema.workspace = true
 kui-records.workspace = true
 kui-render.workspace = true
