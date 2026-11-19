@@ -1,0 +1,322 @@
+//! The GPU clock state, reported, not controlled.
+//!
+//! macOS offers no public control of GPU clocks *(inferred: none exists in
+//! Metal's or IOKit's public headers that wgpu uses)*, and the same frame
+//! costs 2-4 times more paced than back to back (PR0:110,115; P1:41). So
+//! every scene runs paced and back to back, and a fixed probe (P1's 256 x 256
+//! copy, drawn as one timed pass) is timed before and after each run.
+//!
+//! - **The probe ratio:** the probe right after a run against the session's
+//!   fastest probe. Above [`LOW_RATIO`], the run left the GPU slow.
+//! - **The run ratio:** a paced run's p50 against the same scene's
+//!   back-to-back p50. Above [`LOW_RATIO`], the paced run was slow.
+//!
+//! A back-to-back run is labelled by its probe alone (a light scene back to
+//! back may not clock the GPU up, PR0:115). A paced run is `low` or `high`
+//! when both ratios agree and `mixed` when they disagree or its probes before
+//! and after differ by more than [`LOW_RATIO`] (the state changed during the
+//! run). When the back-to-back run itself was slow, the run ratio cannot tell,
+//! and the probe decides.
+
+use super::stats::median;
+use super::timing::{PassTimer, Placement, TimerError};
+
+/// The probe's square size in pixels.
+pub const PROBE_SIZE: u32 = 256;
+/// Probe passes per reading, each waited for; the reading is their median.
+pub const PROBE_ITERATIONS: usize = 16;
+/// A ratio above this reads as the slow clock *(estimate: measured ratios
+/// are 3.6 in PR0:110,115 and 2.3 in P1:41)*.
+pub const LOW_RATIO: f64 = 1.5;
+
+const PROBE_WGSL: &str = "
+@group(0) @binding(0) var src: texture_2d<f32>;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+}
+@fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return textureLoad(src, vec2<i32>(pos.xy), 0);
+}
+";
+
+/// A run's clock state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockLabel {
+    /// The fast clock.
+    High,
+    /// The slow clock.
+    Low,
+    /// The readings disagree, or the state changed during the run.
+    Mixed,
+    /// A reading is missing (no probe, or no back-to-back run for a paced
+    /// one).
+    Inconclusive,
+}
+
+impl ClockLabel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Low => "low",
+            Self::Mixed => "mixed",
+            Self::Inconclusive => "inconclusive",
+        }
+    }
+}
+
+/// What a run's label is read from.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ClockInputs {
+    /// Whether this is the back-to-back run.
+    pub back_to_back: bool,
+    /// The run's GPU frame p50.
+    pub p50: Option<f64>,
+    /// The same scene's back-to-back GPU frame p50.
+    pub back_to_back_p50: Option<f64>,
+    /// The probe after the same scene's back-to-back run.
+    pub back_to_back_probe_us: Option<f64>,
+    pub probe_before_us: Option<f64>,
+    pub probe_after_us: Option<f64>,
+    /// The fastest probe reading of the session.
+    pub probe_ref_us: Option<f64>,
+}
+
+/// Label a run (see the module docs).
+pub fn label(i: ClockInputs) -> ClockLabel {
+    let positive = |v: Option<f64>| v.filter(|v| *v > 0.0);
+    let (Some(after), Some(reference)) = (positive(i.probe_after_us), positive(i.probe_ref_us))
+    else {
+        return ClockLabel::Inconclusive;
+    };
+    let slow = |probe: f64| probe / reference > LOW_RATIO;
+    let probe_label = if slow(after) {
+        ClockLabel::Low
+    } else {
+        ClockLabel::High
+    };
+    if i.back_to_back {
+        return probe_label;
+    }
+    if let Some(before) = positive(i.probe_before_us)
+        && before.max(after) / before.min(after) > LOW_RATIO
+    {
+        return ClockLabel::Mixed;
+    }
+    if positive(i.back_to_back_probe_us).is_some_and(slow) {
+        return probe_label;
+    }
+    let (Some(p50), Some(b2b)) = (positive(i.p50), positive(i.back_to_back_p50)) else {
+        return ClockLabel::Inconclusive;
+    };
+    let run_label = if p50 / b2b > LOW_RATIO {
+        ClockLabel::Low
+    } else {
+        ClockLabel::High
+    };
+    if run_label == probe_label {
+        run_label
+    } else {
+        ClockLabel::Mixed
+    }
+}
+
+/// The fixed probe: one timed pass copying a 256 x 256 texture by a draw.
+pub struct Probe {
+    pipeline: wgpu::RenderPipeline,
+    bind: wgpu::BindGroup,
+    target: wgpu::TextureView,
+    timer: PassTimer,
+}
+
+impl Probe {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Self, TimerError> {
+        let timer = PassTimer::new(device, queue, 1, 1, Placement::AfterCompletion)?;
+        let texture = |label: &'static str, usage: wgpu::TextureUsages| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: PROBE_SIZE,
+                    height: PROBE_SIZE,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let source = texture(
+            "kui-render-bench probe source",
+            wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let target = texture(
+            "kui-render-bench probe target",
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+        );
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("kui-render-bench probe"),
+            source: wgpu::ShaderSource::Wgsl(PROBE_WGSL.into()),
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("kui-render-bench probe"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kui-render-bench probe"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(
+                    &source.create_view(&wgpu::TextureViewDescriptor::default()),
+                ),
+            }],
+        });
+        Ok(Self {
+            pipeline,
+            bind,
+            target: target.create_view(&wgpu::TextureViewDescriptor::default()),
+            timer,
+        })
+    }
+
+    /// The median GPU time in microseconds of [`PROBE_ITERATIONS`] probe
+    /// passes, each waited for; `None` if none read.
+    pub fn measure(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<f64> {
+        let mut readings = [0.0_f64; PROBE_ITERATIONS];
+        let mut n = 0;
+        for frame in 0..PROBE_ITERATIONS as u64 {
+            if !self.timer.begin(frame) {
+                self.timer.finish(device, queue, None, &mut |_, _| {});
+                let _ = self.timer.begin(frame);
+            }
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kui-render-bench probe"),
+            });
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("kui-render-bench probe"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.target,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: self.timer.writes(0),
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &self.bind, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            let index = queue.submit(std::iter::once(encoder.finish()));
+            self.timer.submitted(index);
+            self.timer.finish(device, queue, None, &mut |_, times| {
+                if let Some(ns) = times.frame_ns {
+                    readings[n] = ns / 1e3;
+                    n += 1;
+                }
+            });
+        }
+        median(&mut readings[..n])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels_follow_the_probe_and_the_run_ratio() {
+        let paced = ClockInputs {
+            back_to_back: false,
+            p50: Some(1.6),
+            back_to_back_p50: Some(0.45),
+            back_to_back_probe_us: Some(8.0),
+            probe_before_us: Some(30.0),
+            probe_after_us: Some(32.0),
+            probe_ref_us: Some(8.0),
+        };
+        assert_eq!(label(paced), ClockLabel::Low);
+        // Fast probe and a paced p50 near back to back: high.
+        let fast = ClockInputs {
+            p50: Some(0.46),
+            probe_before_us: Some(8.5),
+            probe_after_us: Some(9.0),
+            ..paced
+        };
+        assert_eq!(label(fast), ClockLabel::High);
+        // The ratios disagree.
+        assert_eq!(
+            label(ClockInputs {
+                p50: Some(0.46),
+                ..paced
+            }),
+            ClockLabel::Mixed
+        );
+        // The state changed during the run.
+        assert_eq!(
+            label(ClockInputs {
+                probe_before_us: Some(8.0),
+                ..paced
+            }),
+            ClockLabel::Mixed
+        );
+        // A slow back-to-back run cannot calibrate: the probe decides.
+        assert_eq!(
+            label(ClockInputs {
+                p50: Some(0.46),
+                back_to_back_probe_us: Some(30.0),
+                ..paced
+            }),
+            ClockLabel::Low
+        );
+        // Back to back: the probe alone.
+        let b2b = ClockInputs {
+            back_to_back: true,
+            probe_before_us: Some(30.0),
+            probe_after_us: Some(8.2),
+            ..paced
+        };
+        assert_eq!(label(b2b), ClockLabel::High);
+        assert_eq!(
+            label(ClockInputs {
+                back_to_back_p50: None,
+                back_to_back_probe_us: None,
+                ..paced
+            }),
+            ClockLabel::Inconclusive
+        );
+        assert_eq!(
+            label(ClockInputs {
+                probe_ref_us: None,
+                ..b2b
+            }),
+            ClockLabel::Inconclusive
+        );
+    }
+}

@@ -14,14 +14,25 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+clap.workspace = true
 kui-perf-schema.workspace = true
 kui-records.workspace = true
 kui-render.workspace = true
 kui-types.workspace = true
+# getloadavg, recorded per run.
+libc = "0.2.186"
 # Used by the noop-device test today, and by the bench harness that is
 # built next to the acceptance run and drives wgpu directly.
 pollster.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 wgpu.workspace = true
+
+# The whole-submit bracket: empty sentinel command buffers on wgpu's Metal
+# queue (both packages are already in Cargo.lock through kui and wgpu-hal).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-06.workspace = true
+objc2-metal-03.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
