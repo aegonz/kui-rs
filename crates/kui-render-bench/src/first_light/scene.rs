@@ -221,7 +221,7 @@ impl DemoScene {
 }
 
 /// When the bars change: every `bars_ms`, or in bursts of `frames`
-/// consecutive frames `idle_ms` apart (F-84's isolated frames after idle).
+/// consecutive frames `idle_ms` apart (isolated frames after idle).
 /// Times are ns on any one clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BarSchedule {

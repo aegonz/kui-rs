@@ -1,7 +1,8 @@
-//! First light's headless checks: the record and summary math (ruling 10's
-//! target, lateness, the stretch rule, coverage, the startup split), the
-//! flags, the bar schedule, and the scene drawn through the renderer
-//! offscreen. The scene tests need the Metal adapter; never skipped.
+//! First light's headless checks: the record and summary math (the first
+//! reachable refresh, lateness, both stretch rules, the presented phase,
+//! coverage, the presented-time join, the startup split), the flags, the
+//! bar schedule, and the scene drawn through the renderer offscreen. The
+//! scene tests need the Metal adapter; never skipped.
 
 use std::sync::{Arc, OnceLock};
 
@@ -10,8 +11,9 @@ use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, WindowRenderer};
 use kui_render_bench::alloc::{AllocSnapshot, CountingAlloc};
 use kui_render_bench::first_light::args::{Args, FirstFrame, PresentArg};
 use kui_render_bench::first_light::record::{
-    AnsweredInput, Coverage, FrameRecord, Glass, Outcome, STRETCH_MIN_FRAMES, Startup, Summary,
-    first_reachable_refresh, percentile, refreshes_after_target, stretch_mask,
+    AnsweredInput, Coverage, FrameRecord, Glass, JOIN_WINDOW, Outcome, STRETCH_MIN_FRAMES, Startup,
+    Summary, first_reachable_refresh, glass_stretch_mask, join_presented, percentile,
+    presented_phase, refreshes_after_target, stretch_mask,
 };
 use kui_render_bench::first_light::scene::{BACKGROUND, BarSchedule, CROSSHAIR, DemoScene};
 use kui_render_bench::first_light::windowserver_cpu;
@@ -25,7 +27,7 @@ const P: u64 = 8_333_333;
 const A: u64 = 1_000_000_000;
 const MS: u64 = 1_000_000;
 
-// ---- ruling 10's target ----------------------------------------------
+// ---- the first reachable refresh ---------------------------------------
 
 #[test]
 fn target_is_the_first_refresh_at_or_after_the_start() {
@@ -66,7 +68,7 @@ fn target_moves_to_the_refresh_the_present_call_can_reach() {
     assert_eq!(first_reachable_refresh(start, call, 0, A, P), Some(A + P));
     // ... and with a reserve up to 1 ms (exactly R before still reaches) ...
     assert_eq!(first_reachable_refresh(start, call, MS, A, P), Some(A + P));
-    // ... but not with a 2 ms reserve (sitting 3's R = 2.0 ms).
+    // ... but not with a 2 ms reserve.
     assert_eq!(
         first_reachable_refresh(start, call, 2 * MS, A, P),
         Some(A + 2 * P)
@@ -131,13 +133,19 @@ fn lateness_matches_kui_frame() {
 
 // ---- frames for the summary ------------------------------------------
 
-/// A presented frame `index` aimed at refresh `slot`, landing `late`
-/// refreshes after it (`None`: no presented time arrived), answering a
-/// move made `input_ms` before its start.
+/// A presented frame `index` (drawable `index`) aimed at refresh `slot`,
+/// landing `late` refreshes after it (`None`: no presented time arrived),
+/// answering a move made `input_ms` before its start. It starts half a
+/// period before its target, draws for 1 ms, waits 0.5 ms for its drawable
+/// and calls present 2 ms after its start.
 fn frame(index: u64, slot: u64, late: Option<i64>, input_ms: Option<u64>) -> FrameRecord {
     let target = A + slot * P;
     let start = target - P / 2;
     let mut record = FrameRecord::started(index + 1, start - 10_000, start);
+    record.tick_ns = Some(target - P);
+    record.drawable_id = Some(index);
+    record.rendered_ns = Some(start + MS);
+    record.acquired_ns = Some(start + MS + MS / 2);
     record.input = input_ms.map(|ms| AnsweredInput {
         count: 1,
         event_ns: start - ms * MS,
@@ -278,6 +286,11 @@ fn summary_counts_shares_and_missed_refreshes() {
     assert_eq!(summary.input_to_glass_ms.n, 8);
     assert!((summary.presented_per_s - 0.3).abs() < 1e-9);
     assert_eq!((summary.stretches, summary.stretch_frames), (0, 0));
+    // The drawable wait, and presented times on the link's grid.
+    let wait = summary.render_to_acquired_ms;
+    assert_eq!((wait.n, wait.p50), (9, Some(0.5)));
+    assert_eq!(summary.presented_phase_ms, Some(0.0));
+    assert_eq!(summary.glass_stretches, 0);
 }
 
 #[test]
@@ -302,6 +315,99 @@ fn stretch_free_glass_leaves_the_stretch_out() {
     assert_eq!(summary.input_to_glass_stretch_free_ms.p99, Some(on_time));
     assert!(summary.input_to_glass_ms.p99.unwrap() > on_time + 16.0);
     assert_eq!(summary.input_os_time_frames, 0);
+}
+
+/// A frame `k` started on the link's tick `k`, calling present 0.2 ms
+/// later and landing `glass_ms` after the call: off the link's grid when
+/// `glass_ms` is not near a whole number of periods.
+fn off_grid(k: u64, glass_ms: f64) -> FrameRecord {
+    let tick = A + k * P;
+    let start = tick + 30_000;
+    let call = start + 200_000;
+    let mut record = FrameRecord::started(k + 1, start, start);
+    record.tick_ns = Some(tick);
+    record.refresh_period_ns = Some(P);
+    record.present_called_ns = Some(call);
+    record.target_ns = first_reachable_refresh(start, Some(call), 0, tick, P);
+    record.land(Some(call + (glass_ms * 1e6) as u64));
+    record
+}
+
+/// 20 frames at 3.3 ms call-to-glass, `slow` at `slow_ms`, 20 at 3.3 ms.
+fn off_grid_run(slow: usize, slow_ms: f64) -> Vec<FrameRecord> {
+    let speeds = std::iter::repeat_n(3.3, 20)
+        .chain(std::iter::repeat_n(slow_ms, slow))
+        .chain(std::iter::repeat_n(3.3, 20));
+    speeds
+        .enumerate()
+        .map(|(k, ms)| off_grid(k as u64, ms))
+        .collect()
+}
+
+#[test]
+fn a_glass_stretch_is_found_where_lateness_misses_it() {
+    // Off the grid, 19.5 ms of call-to-glass reads as +1 against the
+    // link's refreshes: no stretch by lateness, one by call-to-glass
+    // (normal 3.3 ms, slow from 3.3 + 1.5 periods = 15.8 ms).
+    let frames = off_grid_run(120, 19.5);
+    assert_eq!(frames[30].refreshes_after_target, Some(1));
+    assert_eq!(frames[5].refreshes_after_target, Some(-1));
+    let summary = Summary::of(&frames, 2_000_000_000);
+    assert_eq!((summary.stretches, summary.stretch_frames), (0, 0));
+    assert_eq!(
+        (summary.glass_stretches, summary.glass_stretch_frames),
+        (1, 120)
+    );
+    let (mask, _) = glass_stretch_mask(&presented(&frames));
+    assert!(!mask[19] && mask[20] && mask[139] && !mask[140]);
+    // 99 slow frames are no stretch; 15 ms is not slow enough.
+    assert_eq!(glass_stretch_mask(&presented(&off_grid_run(99, 19.5))).1, 0);
+    assert_eq!(
+        glass_stretch_mask(&presented(&off_grid_run(150, 15.0))).1,
+        0
+    );
+}
+
+#[test]
+fn the_presented_phase_is_the_offset_from_the_link_grid() {
+    // 0.03 ms to the start, 0.2 ms to the call, 3.3 ms to the glass.
+    let frames = off_grid_run(0, 3.3);
+    let phase = presented_phase(&presented(&frames)).unwrap();
+    assert!((phase - 3.53).abs() < 1e-6, "{phase}");
+    // A whole number of periods after the tick is phase 0.
+    let on_grid: Vec<FrameRecord> = (0..5).map(|s| frame(s, s, Some(1), None)).collect();
+    assert_eq!(presented_phase(&presented(&on_grid)), Some(0.0));
+    assert_eq!(presented_phase(&[]), None);
+}
+
+#[test]
+fn a_presented_reading_joins_its_frame_once() {
+    let mut frames: Vec<FrameRecord> = (0..100)
+        .map(|i| {
+            let mut record = FrameRecord::started(i + 1, A, A);
+            record.drawable_id = Some(i);
+            record
+        })
+        .collect();
+    assert!(join_presented(&mut frames, 99, Some(A + 5)));
+    assert_eq!(
+        (frames[99].glass, frames[99].presented_ns),
+        (Glass::Exact, Some(A + 5))
+    );
+    // Landed once: a second reading for the same drawable joins nothing.
+    assert!(!join_presented(&mut frames, 99, Some(A + 6)));
+    assert_eq!(frames[99].presented_ns, Some(A + 5));
+    // A reading with no time lands as missing.
+    assert!(join_presented(&mut frames, 98, None));
+    assert_eq!(frames[98].glass, Glass::Missing);
+    // An unknown drawable, and one older than the window, join nothing.
+    assert!(!join_presented(&mut frames, 1_000, Some(A)));
+    let oldest = (100 - JOIN_WINDOW) as u64;
+    assert!(!join_presented(&mut frames, oldest - 1, Some(A)));
+    assert!(join_presented(&mut frames, oldest, Some(A)));
+    // A frame that was never presented has no drawable to join.
+    frames[97].drawable_id = None;
+    assert!(!join_presented(&mut frames, 97, Some(A)));
 }
 
 #[test]
@@ -365,6 +471,8 @@ fn startup_splits_creation_to_first_present() {
     let spans = startup.spans();
     assert_eq!(spans.process_to_window_created, Some(90.0));
     assert_eq!(spans.created_to_shown, Some(10.0));
+    assert_eq!(spans.created_to_surface_ready, Some(4.0));
+    assert_eq!(spans.surface_ready_to_shown, Some(6.0));
     assert_eq!(spans.shown_to_visible, Some(20.0));
     assert_eq!(spans.shown_to_first_start, Some(21.0));
     assert_eq!(spans.visible_to_first_start, Some(1.0));
@@ -572,7 +680,7 @@ fn idle_bursts_run_their_frames_then_idle() {
     // Three frames, then the idle from the last.
     assert!(!bars.due(10_018 * MS));
     assert_eq!(bars.next_due_ns(), Some(20_017 * MS));
-    // One-frame bursts (F-84's isolated frames).
+    // One-frame bursts: isolated frames after idle.
     let mut single = BarSchedule::new(50, Some(1_000), 1);
     single.start(0);
     single.took(1_000 * MS);

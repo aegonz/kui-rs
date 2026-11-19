@@ -1,8 +1,8 @@
 //! First light's per-frame records and the summary computed from them.
 //!
 //! The records use the canary's frame-file fields where they mean the
-//! same (`kui-canary t3 --frames-out`, frame log 4), so the sitting's
-//! tools (`stretch.py`, `reach.py`) read these files unchanged.
+//! same (`kui-canary t3 --frames-out`), so the tools that read the
+//! canary's files (`stretch.py`, `reach.py`) read these unchanged.
 //!
 //! Every time is nanoseconds since the process's timing epoch
 //! (`kui_frame::timings::timing_epoch`), as in the canary's files: input
@@ -10,11 +10,10 @@
 //! times by kui-frame's host clock.
 //!
 //! The rules, each with its source:
-//! - **Target** (sitting-3 ruling 10, as sitting 3 applied it in
-//!   `reach.py`): the first refresh a frame can reach from its start: the
+//! - **Target**: the first refresh a frame can reach from its start: the
 //!   first point of the display link's grid at or after both its start and
 //!   its present call plus `reach`, the compositor's reserve
-//!   ([`first_reachable_refresh`]).
+//!   ([`first_reachable_refresh`]; `reach.py` applies the same rule).
 //! - **Lateness**: refreshes between the target and the presented time,
 //!   rounded half away from zero, as `kui_frame::refreshes_after_target`.
 //! - **Missed refreshes**: the refreshes each presented frame landed after
@@ -23,6 +22,12 @@
 //!   consecutive presented frames each two or more refreshes late
 //!   (`stretch.py`); frames inside one are left out of the stretch-free
 //!   figures.
+//! - **Glass stretch**: the same run length, judged by call-to-glass alone:
+//!   each frame at least [`GLASS_STRETCH_PERIODS`] periods above the run's
+//!   normal (its 10th percentile). It needs no grid, so it holds where the
+//!   panel's refreshes do not follow the display link's (a variable-rate
+//!   panel under Immediate presents mid-period); [`presented_phase`] shows
+//!   how far off the link's grid the presented times sit.
 //! - **Coverage**: the first [`OPENING_FRAMES`] presented frames are the
 //!   opening; a later one is in a streak when the presented frame before
 //!   or after it aimed at most [`STREAK_MAX_GAP`] refreshes away, else
@@ -42,6 +47,10 @@ pub const OPENING_FRAMES: usize = 3;
 /// Two presented frames whose targets are at most this many refreshes
 /// apart are one streak.
 pub const STREAK_MAX_GAP: u64 = 4;
+/// Periods above normal call-to-glass that make a glass-stretch frame.
+pub const GLASS_STRETCH_PERIODS: f64 = 1.5;
+/// How many of the newest frames a presented reading may join.
+pub const JOIN_WINDOW: usize = 64;
 
 /// A frame's terminal outcome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -81,7 +90,8 @@ pub struct AnsweredInput {
     pub event_ns: u64,
     /// When the main thread received the newest move.
     pub received_ns: u64,
-    /// `event_ns` is the OS event time (it precedes the receipt).
+    /// `event_ns` precedes the receipt: the OS event time, or the previous
+    /// stamp the event clock clamped it to (it never runs backwards).
     pub os_time: bool,
     /// The oldest move's event time.
     pub oldest_event_ns: u64,
@@ -104,7 +114,7 @@ pub struct FrameRecord {
     /// The scene's draw was submitted (`WindowRenderer::render_full`
     /// returned).
     pub rendered_ns: Option<u64>,
-    /// The drawable was acquired.
+    /// The drawable was acquired (`None` when no drawable was).
     pub acquired_ns: Option<u64>,
     /// The copy onto the drawable was submitted.
     pub submitted_ns: Option<u64>,
@@ -114,7 +124,7 @@ pub struct FrameRecord {
     pub presented_ns: Option<u64>,
     /// Where the presented time stands.
     pub glass: Glass,
-    /// The refresh the frame aimed at (ruling 10).
+    /// The first refresh the frame could reach ([`first_reachable_refresh`]).
     pub target_ns: Option<u64>,
     /// The display's refresh period.
     pub refresh_period_ns: Option<u64>,
@@ -183,7 +193,8 @@ impl FrameRecord {
     }
 }
 
-/// Ruling 10's target on the grid through `anchor` with period `period`.
+/// The first refresh a frame can reach, on the grid through `anchor` with
+/// period `period`.
 ///
 /// All times are ns. The target is the first refresh at or after both
 /// `start` and `present_called + reach` (a frame reaches a refresh when its
@@ -232,26 +243,94 @@ pub fn percentile(values: &mut [f64], p: f64) -> Option<f64> {
 /// For each presented frame (in order), whether it sits inside a stretch;
 /// and how many stretches there are.
 pub fn stretch_mask(presented: &[&FrameRecord]) -> (Vec<bool>, u64) {
-    let mut mask = vec![false; presented.len()];
-    let late = |frame: &FrameRecord| {
+    run_mask(presented, |frame| {
         frame
             .refreshes_after_target
             .is_some_and(|late| late >= STRETCH_MIN_LATE)
+    })
+}
+
+/// As [`stretch_mask`], judged by call-to-glass.
+///
+/// A frame is slow when its call-to-glass is at least
+/// [`GLASS_STRETCH_PERIODS`] of its refresh periods above the run's normal,
+/// the 10th percentile of every presented frame's call-to-glass.
+pub fn glass_stretch_mask(presented: &[&FrameRecord]) -> (Vec<bool>, u64) {
+    let mut spans: Vec<f64> = presented
+        .iter()
+        .filter_map(|f| call_to_glass_ns(f))
+        .map(|ns| ns as f64)
+        .collect();
+    let Some(normal) = percentile(&mut spans, 0.10) else {
+        return (vec![false; presented.len()], 0);
     };
-    let (mut stretches, mut start) = (0, 0);
+    run_mask(presented, |frame| {
+        match (call_to_glass_ns(frame), frame.refresh_period_ns) {
+            (Some(span), Some(period)) => {
+                span as f64 >= normal + GLASS_STRETCH_PERIODS * period as f64
+            }
+            _ => false,
+        }
+    })
+}
+
+/// The median phase of the presented times on the display link's grid.
+///
+/// In ms: `(presented - tick) mod period` over the frames with an exact
+/// time and a tick. Near 0 (or near a period) the panel refreshes on the
+/// link's grid; elsewhere lateness against that grid is not a count of
+/// refreshes.
+pub fn presented_phase(presented: &[&FrameRecord]) -> Option<f64> {
+    let mut phases: Vec<f64> = presented
+        .iter()
+        .filter_map(|f| {
+            let (at, tick, period) = (f.presented_ns?, f.tick_ns?, f.refresh_period_ns?);
+            let offset = (i128::from(at) - i128::from(tick)).checked_rem_euclid(i128::from(period));
+            offset.map(|ns| ns as f64 / 1e6)
+        })
+        .collect();
+    percentile(&mut phases, 0.5)
+}
+
+/// Land a presented reading on its frame: the newest of the last
+/// [`JOIN_WINDOW`] frames that presented drawable `drawable_id` and still
+/// waits for a reading. Whether one took it.
+pub fn join_presented(
+    frames: &mut [FrameRecord],
+    drawable_id: u64,
+    presented_ns: Option<u64>,
+) -> bool {
+    let window = frames.len().saturating_sub(JOIN_WINDOW);
+    let waiting = frames[window..]
+        .iter_mut()
+        .rev()
+        .find(|f| f.drawable_id == Some(drawable_id) && f.glass == Glass::NotArrived);
+    waiting.map(|frame| frame.land(presented_ns)).is_some()
+}
+
+fn call_to_glass_ns(frame: &FrameRecord) -> Option<i128> {
+    Some(i128::from(frame.presented_ns?) - i128::from(frame.present_called_ns?))
+}
+
+/// For each presented frame, whether it sits inside a maximal run of at
+/// least [`STRETCH_MIN_FRAMES`] consecutive frames that are `slow`; and
+/// how many such runs there are.
+fn run_mask(presented: &[&FrameRecord], slow: impl Fn(&FrameRecord) -> bool) -> (Vec<bool>, u64) {
+    let mut mask = vec![false; presented.len()];
+    let (mut runs, mut start) = (0, 0);
     while start < presented.len() {
-        if !late(presented[start]) {
+        if !slow(presented[start]) {
             start += 1;
             continue;
         }
-        let end = start + presented[start..].iter().take_while(|f| late(f)).count();
+        let end = start + presented[start..].iter().take_while(|f| slow(f)).count();
         if end - start >= STRETCH_MIN_FRAMES {
-            stretches += 1;
+            runs += 1;
             mask[start..end].fill(true);
         }
         start = end;
     }
-    (mask, stretches)
+    (mask, runs)
 }
 
 /// p50, p95 and p99 of a set of spans, in ms.
@@ -283,7 +362,7 @@ pub struct Coverage {
     pub opening_exact: u64,
     pub streak: u64,
     pub streak_exact: u64,
-    /// Frames presented alone: after idle (F-84).
+    /// Frames presented alone: after idle.
     pub isolated: u64,
     pub isolated_exact: u64,
 }
@@ -321,7 +400,7 @@ impl Coverage {
     }
 }
 
-/// A run's summary: the figures the sitting compares between arms.
+/// A run's summary: the figures compared between runs.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Summary {
     pub frames: u64,
@@ -345,6 +424,11 @@ pub struct Summary {
     pub input_to_glass_stretch_free_ms: Dist,
     pub present_call_to_glass_ms: Dist,
     pub start_to_present_call_ms: Dist,
+    /// The scene drawn to the drawable acquired: the wait for a free
+    /// drawable, which the target (taken from the present call) forgives.
+    pub render_to_acquired_ms: Dist,
+    /// [`presented_phase`].
+    pub presented_phase_ms: Option<f64>,
     /// Presented frames by refreshes after target.
     pub landing: BTreeMap<i64, u64>,
     pub missed_refreshes: u64,
@@ -352,6 +436,10 @@ pub struct Summary {
     pub stretches: u64,
     pub stretch_frames: u64,
     pub stretch_pct: Option<f64>,
+    /// [`glass_stretch_mask`]'s runs, frames and share.
+    pub glass_stretches: u64,
+    pub glass_stretch_frames: u64,
+    pub glass_stretch_pct: Option<f64>,
     pub coverage: Coverage,
     /// Render-thread allocations per presented frame after the opening,
     /// and the renderer's own among them.
@@ -366,6 +454,8 @@ impl Summary {
     pub fn of(frames: &[FrameRecord], interval_ns: u64) -> Self {
         let presented: Vec<&FrameRecord> = frames.iter().filter(|f| f.presented()).collect();
         let (mask, stretches) = stretch_mask(&presented);
+        let (glass_mask, glass_stretches) = glass_stretch_mask(&presented);
+        let glass_stretch_frames = glass_mask.iter().filter(|inside| **inside).count() as u64;
         let count = |glass| presented.iter().filter(|f| f.glass == glass).count() as u64;
         let inputs = || {
             presented
@@ -426,6 +516,12 @@ impl Summary {
             start_to_present_call_ms: Dist::of(presented.iter().filter_map(|f| {
                 Some(i128::from(f.present_called_ns?) - i128::from(f.produce_start_ns))
             })),
+            render_to_acquired_ms: Dist::of(
+                presented
+                    .iter()
+                    .filter_map(|f| Some(i128::from(f.acquired_ns?) - i128::from(f.rendered_ns?))),
+            ),
+            presented_phase_ms: presented_phase(&presented),
             landing,
             missed_refreshes: missed,
             missed_refreshes_per_min: if seconds > 0.0 {
@@ -436,6 +532,9 @@ impl Summary {
             stretches,
             stretch_frames,
             stretch_pct: share(stretch_frames),
+            glass_stretches,
+            glass_stretch_frames,
+            glass_stretch_pct: share(glass_stretch_frames),
             coverage: Coverage::of(&presented),
             steady_allocs_total: steady.clone().sum(),
             steady_allocs_max: steady.max().unwrap_or(0),
@@ -453,7 +552,8 @@ impl Summary {
         let d = |d: &Dist| format!("{}/{}/{}", ms(d.p50), ms(d.p95), ms(d.p99));
         format!(
             "presented {} ({:.1}/s), exact {} %, call p50/p95/p99 {}, glass {}, glass stretch-free {}, \
-             missed {} ({:.1}/min), stretches {} ({} % of frames), isolated {} (exact {}), \
+             missed {} ({:.1}/min), stretches {} ({} % of frames), glass stretches {} ({} %), \
+             phase {} ms, isolated {} (exact {}), \
              steady own allocs {}",
             self.presented,
             self.presented_per_s,
@@ -465,6 +565,9 @@ impl Summary {
             self.missed_refreshes_per_min,
             self.stretches,
             ms(self.stretch_pct),
+            self.glass_stretches,
+            ms(self.glass_stretch_pct),
+            ms(self.presented_phase_ms),
             self.coverage.isolated,
             self.coverage.isolated_exact,
             self.steady_own_allocs_total,
@@ -472,7 +575,7 @@ impl Summary {
     }
 }
 
-/// The first frame's stamps (F-85), ns on the run's clock; 0 = not reached.
+/// The first frame's stamps, ns on the run's clock; 0 = not reached.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Startup {
     /// `main` began.
@@ -508,6 +611,12 @@ pub struct Startup {
 pub struct StartupSpans {
     pub process_to_window_created: Option<f64>,
     pub created_to_shown: Option<f64>,
+    /// The surface on the layer and configured.
+    pub created_to_surface_ready: Option<f64>,
+    /// The renderer, the target and the link made, the render thread
+    /// started (and in `present-on-show` the first draw done), the window
+    /// shown.
+    pub surface_ready_to_shown: Option<f64>,
     pub shown_to_visible: Option<f64>,
     pub shown_to_first_start: Option<f64>,
     pub visible_to_first_start: Option<f64>,
@@ -516,7 +625,8 @@ pub struct StartupSpans {
     pub first_start_to_acquired: Option<f64>,
     pub first_start_to_present_call: Option<f64>,
     pub first_present_call_to_presented: Option<f64>,
-    /// Creation to first present: the F-85 target's span (≤ 50 ms p50).
+    /// Creation to first present: the span the first-frame target bounds
+    /// (50 ms at the median).
     pub created_to_first_present_call: Option<f64>,
     pub created_to_first_presented: Option<f64>,
 }
@@ -530,6 +640,8 @@ impl Startup {
         StartupSpans {
             process_to_window_created: span(self.process_start_ns, self.window_created_ns),
             created_to_shown: span(self.window_created_ns, self.shown_ns),
+            created_to_surface_ready: span(self.window_created_ns, self.surface_ready_ns),
+            surface_ready_to_shown: span(self.surface_ready_ns, self.shown_ns),
             shown_to_visible: span(self.shown_ns, self.visible_ns),
             shown_to_first_start: span(self.shown_ns, self.first_start_ns),
             visible_to_first_start: span(self.visible_ns, self.first_start_ns),
