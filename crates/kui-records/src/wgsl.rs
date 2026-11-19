@@ -8,7 +8,8 @@
 //! `bindings_match_rust` checks every binding's group, number and element
 //! type.
 //!
-//! The local property row has no declaration: no shader reads it.
+//! The local property row has no declaration: no shader reads it. The
+//! frame globals are a uniform, declared at binding 0 with their struct.
 //!
 //! Glyph and series-draw records have no `vec4` first member, so their
 //! first member carries `@align(16)` to give the struct the alignment 16
@@ -156,6 +157,15 @@ macro_rules! palette_entry_wgsl {
     };
 }
 
+macro_rules! frame_globals_wgsl {
+    () => {
+        "struct FrameGlobals {
+    viewport: vec4<f32>,
+}
+"
+    };
+}
+
 macro_rules! bindings_wgsl {
     () => {
         "const KUI_GROUP: u32 = 0u;
@@ -177,6 +187,7 @@ const BINDING_CLIPS: u32 = 14u;
 const BINDING_ORDER: u32 = 15u;
 const BINDING_IMAGES: u32 = 16u;
 const BINDING_FIRST_TEXTURE: u32 = 17u;
+@group(KUI_GROUP) @binding(BINDING_GLOBALS) var<uniform> kui_globals: FrameGlobals;
 @group(KUI_GROUP) @binding(BINDING_ROWS) var<storage, read> kui_rows: array<RowResolved>;
 @group(KUI_GROUP) @binding(BINDING_PALETTE) var<storage, read> kui_palette: array<PaletteEntry>;
 @group(KUI_GROUP) @binding(BINDING_QUADS) var<storage, read> kui_quads: array<QuadRec>;
@@ -210,14 +221,16 @@ pub const SERIES_DRAW_REC_WGSL: &str = series_draw_wgsl!();
 pub const ROW_RESOLVED_WGSL: &str = row_resolved_wgsl!();
 /// `struct PaletteEntry`.
 pub const PALETTE_ENTRY_WGSL: &str = palette_entry_wgsl!();
+/// `struct FrameGlobals`.
+pub const FRAME_GLOBALS_WGSL: &str = frame_globals_wgsl!();
 
-/// The binding numbers as WGSL constants, and the typed storage bindings.
+/// The binding numbers as WGSL constants, and the typed bindings.
 ///
-/// A `var<storage, read>` is declared for every binding whose element type
-/// exists: rows, palette, quads, lines, glyphs, sprites, series draws, the
-/// order ring and images. The
-/// frame globals, dash table, slot table, series data, effect parameters
-/// and clip table are declared by the PRs that define their element types.
+/// The frame globals are declared as a `var<uniform>`, and a
+/// `var<storage, read>` for every binding whose element type exists: rows,
+/// palette, quads, lines, glyphs, sprites, series draws, the order ring and
+/// images. The dash table, slot table, series data, effect parameters and
+/// clip table are declared by the PRs that define their element types.
 /// Needs [`RECORDS_WGSL`] before it.
 pub const BINDINGS_WGSL: &str = bindings_wgsl!();
 
@@ -233,6 +246,7 @@ pub const RECORDS_WGSL: &str = concat!(
     series_draw_wgsl!(),
     row_resolved_wgsl!(),
     palette_entry_wgsl!(),
+    frame_globals_wgsl!(),
 );
 
 /// [`RECORDS_WGSL`] then [`BINDINGS_WGSL`]: what every kind's shader
@@ -248,5 +262,6 @@ pub const PRELUDE_WGSL: &str = concat!(
     series_draw_wgsl!(),
     row_resolved_wgsl!(),
     palette_entry_wgsl!(),
+    frame_globals_wgsl!(),
     bindings_wgsl!(),
 );
