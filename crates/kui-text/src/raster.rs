@@ -156,8 +156,8 @@ mod tests {
     use cosmic_text::{FontSystem, SwashCache};
 
     use super::*;
-    use crate::library::tests::{PLEX, PLEX_ITALIC, TUFFY};
-    use crate::{FontLibrary, TextEngine, TextStyle};
+    use crate::library::tests::{PLEX, PLEX_ITALIC, TUFFY, bundled};
+    use crate::{TextEngine, TextStyle};
 
     #[test]
     fn handles_are_send_and_sync() {
@@ -206,7 +206,7 @@ mod tests {
 
     #[test]
     fn the_rasterizer_matches_cosmic() {
-        let library = FontLibrary::builder()
+        let library = bundled()
             .font_data(TUFFY)
             .font_data(PLEX)
             .font_data(PLEX_ITALIC)

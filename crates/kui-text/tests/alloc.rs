@@ -10,7 +10,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;
 
-use kui_text::{FontLibrary, TextEngine, TextStyle};
+use kui_text::{FontLibrary, SystemFonts, TextEngine, TextStyle};
 
 struct Counting;
 
@@ -82,6 +82,7 @@ const TUFFY: &[u8] = include_bytes!("../../kui-test/fonts/Tuffy.ttf");
 #[test]
 fn an_engine_hit_allocates_nothing() {
     let library = FontLibrary::builder()
+        .system_fonts(SystemFonts::None)
         .font_data(TUFFY)
         .default_family("Tuffy")
         .build();

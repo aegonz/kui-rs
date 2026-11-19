@@ -26,8 +26,8 @@ const WINDOWS: usize = 7;
 /// Builds of each kind of library.
 const BUILDS: usize = 5;
 
-/// One refresh at 120 Hz: TL3's stop rule for the default declaration's
-/// prewarm per window with every host face.
+/// One refresh at 120 Hz: the budget a window's prewarm of the default
+/// declaration is read against (TL3's stop rule).
 const REFRESH: Duration = Duration::from_micros(8_333);
 
 fn ms(duration: Duration) -> f64 {
@@ -76,6 +76,7 @@ fn library_build_and_prewarm_by_part() {
             libraries.push(library);
         }
     }
+    let mut summaries = Vec::new();
     for (kind, system) in kinds.into_iter().enumerate() {
         let library = &libraries[kind];
         println!(
@@ -121,6 +122,13 @@ fn library_build_and_prewarm_by_part() {
         }
         let first = prewarms[0];
         let prewarm = median(prewarms);
+        summaries.push((
+            system,
+            median(builds[kind].clone()),
+            prewarm,
+            first,
+            median(undeclared.clone()),
+        ));
         println!(
             "{system:?}: per window (median of {WINDOWS}): engine build {:.3} ms, prewarm of the \
              default declaration {:.3} ms (first window {:.3} ms), first declared shape {:.3} ms, \
@@ -131,19 +139,24 @@ fn library_build_and_prewarm_by_part() {
             ms(median(declared)),
             ms(median(undeclared)),
         );
-        if system == SystemFonts::All {
-            println!(
-                "STOP RULE: All, default declaration prewarm per window {:.3} ms median, {:.3} ms \
-                 first window, limit {:.3} ms: {}",
-                ms(prewarm),
-                ms(first),
-                ms(REFRESH),
-                if prewarm.max(first) > REFRESH {
-                    "OVER"
-                } else {
-                    "under"
-                },
-            );
-        }
+    }
+    // The comparison the owner's choice (open point 4) rests on, against
+    // one 120 Hz refresh per window.
+    for (system, build, prewarm, first, undeclared) in summaries {
+        println!(
+            "COMPARE {system:?}: library build {:.2} ms; prewarm of the default declaration per \
+             window {:.3} ms median, {:.3} ms first window ({} one refresh, {:.3} ms); first \
+             undeclared shape {:.3} ms",
+            ms(build),
+            ms(prewarm),
+            ms(first),
+            if prewarm.max(first) > REFRESH {
+                "over"
+            } else {
+                "under"
+            },
+            ms(REFRESH),
+            ms(undeclared),
+        );
     }
 }

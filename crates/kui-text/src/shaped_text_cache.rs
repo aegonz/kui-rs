@@ -111,14 +111,71 @@ impl WidthKey {
 
 /// The one cache key for shaped text. Colour, decoration and alignment are
 /// not in it: they do not change a shape.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+///
+/// The key is hashed once, when it is made: the content's hash and every
+/// field but the width go into `base_hash`, and hashing the key writes one
+/// word, that hash mixed with the width lane. So a lookup, and a second
+/// lookup in another lane, hash no field again; the owned engine's cache
+/// passes the word through as the hash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextKey {
-    content_hash: u64,
+    /// The content's hash, then every field below but `width`, hashed when
+    /// the key was made. It stands in for the content's hash in equality:
+    /// with the other fields equal, it is a one-to-one function of that
+    /// hash on a 64-bit target (each FxHasher step adds a word and
+    /// multiplies by an odd constant, and its finish rotates), so two keys
+    /// are equal exactly when their content hashes and fields are.
+    base_hash: u64,
     content_len: u32,
     font_size_bits: u32,
     shape: ShapeAttrsKey,
     width: WidthKey,
 }
+
+impl Hash for TextKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.lane_hash());
+    }
+}
+
+/// murmur3's 64-bit finalizer: every input bit reaches every output bit,
+/// so a pass-through hasher's table sees well-spread hashes.
+#[inline]
+const fn mix64(mut hash: u64) -> u64 {
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    hash ^ (hash >> 33)
+}
+
+/// The hasher of the owned engine's shape cache: a [`TextKey`] writes its
+/// one finished word, which this returns as the hash. Other writes, which
+/// no key makes, are folded in so the hasher stays a hasher.
+#[derive(Default)]
+pub(crate) struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    #[inline]
+    fn write_u64(&mut self, word: u64) {
+        self.0 = word;
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 = mix64(self.0 ^ u64::from(*byte));
+        }
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Builds [`KeyHasher`]s.
+pub(crate) type KeyHashBuilder = std::hash::BuildHasherDefault<KeyHasher>;
 
 /// [`ShapeAttrs`] as hashable key fields, letter spacing at the shaping
 /// scale. The family is its id, 0 for none, so hashing it is one `u32`
@@ -171,22 +228,40 @@ impl TextKey {
         } = shape;
         let mut content_hasher = FxHasher::default();
         content.hash(&mut content_hasher);
+        let content_hash = content_hasher.finish();
+        let content_len = u32::try_from(content.len()).unwrap_or(u32::MAX);
+        let font_size_bits = (font_size * scale).to_bits();
+        let shape = ShapeAttrsKey {
+            family: family.map_or(0, FontFamily::id),
+            letter_spacing_bits: (letter_spacing * scale).to_bits(),
+            line_height_bits: line_height.to_bits(),
+            max_lines,
+            weight: weight.to_numeric(),
+            italic: font_style == FontStyle::Italic,
+            shaping: shaping as u8,
+            overflow: overflow as u8,
+        };
+        let mut base_hasher = FxHasher::default();
+        (content_hash, content_len, font_size_bits, shape).hash(&mut base_hasher);
         Self {
-            content_hash: content_hasher.finish(),
-            content_len: u32::try_from(content.len()).unwrap_or(u32::MAX),
-            font_size_bits: (font_size * scale).to_bits(),
-            shape: ShapeAttrsKey {
-                family: family.map_or(0, FontFamily::id),
-                letter_spacing_bits: (letter_spacing * scale).to_bits(),
-                line_height_bits: line_height.to_bits(),
-                max_lines,
-                weight: weight.to_numeric(),
-                italic: font_style == FontStyle::Italic,
-                shaping: shaping as u8,
-                overflow: overflow as u8,
-            },
+            base_hash: base_hasher.finish(),
+            content_len,
+            font_size_bits,
+            shape,
             width: WidthKey::for_request(style, max_width.map(|width| width * scale)),
         }
+    }
+
+    /// The word this key hashes as: the fields' hash, made once, mixed
+    /// with the width lane.
+    #[inline]
+    const fn lane_hash(&self) -> u64 {
+        let lane = match self.width {
+            WidthKey::Unbounded => 0,
+            WidthKey::Bin(px) => (1 << 32) | px as u32 as u64,
+            WidthKey::Exact(bits) => (2 << 32) | bits as u64,
+        };
+        mix64(self.base_hash ^ mix64(lane))
     }
 
     /// This key's width lane.
@@ -538,6 +613,76 @@ mod tests {
     }
 
     // ---- keys ----
+
+    /// A hasher that records what it is fed.
+    #[derive(Default)]
+    struct Recording {
+        words: Vec<u64>,
+        other_bytes: usize,
+    }
+
+    impl Hasher for Recording {
+        fn write(&mut self, bytes: &[u8]) {
+            self.other_bytes += bytes.len();
+        }
+
+        fn write_u64(&mut self, word: u64) {
+            self.words.push(word);
+        }
+
+        fn finish(&self) -> u64 {
+            0
+        }
+    }
+
+    fn word(key: TextKey) -> u64 {
+        let mut recording = Recording::default();
+        key.hash(&mut recording);
+        assert_eq!(
+            (recording.words.len(), recording.other_bytes),
+            (1, 0),
+            "a key hashes as one word, its fields hashed when it was made"
+        );
+        recording.words[0]
+    }
+
+    #[test]
+    fn a_key_hashes_as_one_word_made_once() {
+        let style = TextStyle::default();
+        let bounded = TextKey::new("AAPL 187.42", &style, Some(120.0));
+        assert_eq!(bounded.width(), WidthKey::Bin(120));
+        assert_eq!(
+            word(bounded),
+            word(TextKey::new("AAPL 187.42", &style, Some(120.0)))
+        );
+        // Another lane is another word, and the same word as a key made in
+        // that lane: equal keys hash alike.
+        let unbounded = bounded.with_width(WidthKey::Unbounded);
+        assert_eq!(unbounded, TextKey::new("AAPL 187.42", &style, None));
+        assert_eq!(
+            word(unbounded),
+            word(TextKey::new("AAPL 187.42", &style, None))
+        );
+        assert_ne!(word(unbounded), word(bounded));
+        assert_ne!(
+            word(TextKey::new("AAPL 187.42", &style.bold(), None)),
+            word(unbounded)
+        );
+        // Spread well enough for a table that takes the word as the hash:
+        // no two of 20,000 prices share a word, and hashbrown's 7-bit tag
+        // (the top bits) takes every value.
+        let words: Vec<u64> = (0..20_000)
+            .map(|index| word(TextKey::new(&format!("{index}.25"), &style, None)))
+            .collect();
+        let mut distinct = words.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), words.len());
+        let mut tags: Vec<u64> = words.iter().map(|word| word >> 57).collect();
+        tags.sort_unstable();
+        tags.dedup();
+        assert_eq!(tags.len(), 128);
+    }
 
     #[test]
     fn scale_one_keys_equal_logical_keys() {
