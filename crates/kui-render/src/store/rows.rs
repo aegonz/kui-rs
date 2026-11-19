@@ -53,6 +53,12 @@ impl Rows {
         self.pending = true;
     }
 
+    /// The GPU's table was lost: the next resolve writes every row.
+    pub(crate) const fn lose(&mut self) {
+        self.whole = true;
+        self.pending = true;
+    }
+
     /// Take a delta's local rows.
     pub(crate) fn apply(&mut self, delta: &FrameDelta) {
         for write in delta.rows() {

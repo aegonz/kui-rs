@@ -3,7 +3,8 @@
 //!
 //! Each scene is one [`WindowRenderer`] on its own [`DeviceShared`],
 //! drawing [`QuadGrid`] into kui-render's retained target (3024 × 1964,
-//! `Rgba8UnormSrgb`; there is no drawable pass yet). The FULL frame is
+//! `Bgra8UnormSrgb`, a drawable's byte order; there is no drawable pass
+//! yet). The FULL frame is
 //! drawn and completed when the scene opens; each measured frame then
 //! records its delta (the app's side, counted in no region), runs the
 //! completion check, applies the delta, and encodes and submits through

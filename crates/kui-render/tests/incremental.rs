@@ -257,17 +257,20 @@ fn incremental_equals_fresh() {
     let counters = window.counters();
     assert_eq!(checks, FRAMES / CHECK_EVERY);
     assert_eq!(counters.store.over_budget, 0, "the scene fits its slab");
+    assert_eq!(counters.store.not_drawn, 0);
     assert_eq!(counters.row_errors, 0);
     assert!(
-        counters.store.blocks_abandoned > 0,
-        "some rewrites outgrew their block"
+        counters.store.moves > 0 && counters.store.rewrites_in_place > 0,
+        "rewrites both changed size class and kept their block: {:?}",
+        counters.store
     );
     assert!(
         counters.store.rebuilds < u64::from(FRAMES) * 7 / 10,
         "many frames are steady"
     );
-    // A frame that fails its check stages whatever it writes; a removal can
-    // drop its only write.
+    // A frame that fails its check stages what it writes into blocks a
+    // running frame may read, and writes fresh blocks in place; a removal
+    // can drop its only write.
     let upload = counters.upload;
     assert!(
         upload.frames_staged > 1000,
@@ -282,8 +285,12 @@ fn incremental_equals_fresh() {
         "the in-place route ran ({staged_frames} staged)"
     );
     assert!(upload.bytes_in_place > 0 && upload.bytes_staged > 0);
+    assert!(
+        upload.bytes_fresh > 0,
+        "fresh blocks went in place: {upload:?}"
+    );
     eprintln!(
-        "incremental: {FRAMES} frames, {staged_frames} staged, {} waits, {} blocks abandoned, {} rebuilds",
-        upload.upload_waits, counters.store.blocks_abandoned, counters.store.rebuilds
+        "incremental: {FRAMES} frames, {staged_frames} staged, {} waits, {} moves, {} rebuilds",
+        upload.upload_waits, counters.store.moves, counters.store.rebuilds
     );
 }

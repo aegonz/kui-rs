@@ -49,6 +49,13 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// The store's churn run: one grid's churn phase for minutes, sampled
+    /// (`--size=1k|145k`, `--seconds=N`, `--every=N`).
+    Churn {
+        /// Passed to the churn run.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -202,6 +209,10 @@ pub fn main() -> ExitCode {
         Command::Run(args) => ExitCode::from(run(&args)),
         Command::Acceptance { args } => {
             let code = crate::acceptance::main(args.into_iter());
+            ExitCode::from(u8::try_from(code).unwrap_or(1))
+        }
+        Command::Churn { args } => {
+            let code = crate::acceptance::churn_main(args.into_iter());
             ExitCode::from(u8::try_from(code).unwrap_or(1))
         }
     }

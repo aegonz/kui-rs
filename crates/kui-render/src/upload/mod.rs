@@ -1,14 +1,20 @@
-//! How a window's bytes reach its GPU slabs.
+//! How a window's bytes reach its GPU slabs and textures.
 //!
 //! - **Mapped** (the product route): slabs are persistently mapped shared
 //!   buffers. At the start of each frame one zero-timeout completion check
 //!   asks whether the window's last submission is done. If it is, the
 //!   frame's writes are copied in place. If not, the frame is **staged**:
-//!   every write of the frame goes into the staging ring and one buffer
-//!   copy per merged range is encoded ahead of the frame's draws, counted.
+//!   its writes into ranges an unfinished submission may read go into the
+//!   staging ring, and one copy per merged range is encoded ahead of the
+//!   frame's draws, counted. Writes into fresh blocks (ones the store
+//!   handed out from space no unfinished submission reads,
+//!   [`Uploader::batch_fresh`]) still go in place.
+//! - **Textures** always take the staging ring ([`Uploader::stage_texture`]),
+//!   whatever the frame's mode: one `copy_buffer_to_texture` per write.
 //! - **QueueWrite** (degraded, reported): no mappable buffers, a device
 //!   that is not Metal (the noop backend in tests), or forced. One
-//!   `queue.write_buffer` per write; each allocates inside wgpu.
+//!   `queue.write_buffer` or `queue.write_texture` per write; each
+//!   allocates inside wgpu.
 
 pub(crate) mod completion;
 pub(crate) mod mapped;
@@ -20,7 +26,7 @@ use completion::Completion;
 use mapped::{MappedSlab, MappedWindow};
 use staged::{StagingRing, WAIT_BOUND};
 
-use crate::device::DeviceShared;
+use crate::device::{DeviceShared, LockWaits};
 use crate::gpu;
 
 /// How a window's writes reach the GPU.
@@ -82,7 +88,7 @@ enum Mode {
     Undecided,
     /// Writes go straight into the slabs.
     InPlace,
-    /// Writes go into the staging ring.
+    /// Writes into ranges that may still be read go into the staging ring.
     Staged,
 }
 
@@ -90,6 +96,9 @@ enum Mode {
 /// palette entry and the frame globals are whole multiples of 16 bytes. It
 /// bounds a region's staged copies at `region_bytes / 16`.
 const MIN_STAGED_WRITE: u64 = 16;
+
+/// Texture copies one frame can stage.
+const TEXTURE_COPIES: usize = 256;
 
 /// One copy from the staging ring into a slab.
 #[derive(Debug, Clone, Copy)]
@@ -100,17 +109,56 @@ struct StagedCopy {
     len: u64,
 }
 
+/// One copy of staged rows into a texture.
+#[derive(Debug, Clone)]
+struct TextureCopy {
+    source: u64,
+    pitch: u32,
+    rows: u32,
+    texture: wgpu::Texture,
+    mip_level: u32,
+    origin: wgpu::Origin3d,
+    size: wgpu::Extent3d,
+}
+
+/// A texture write: where in which texture, and the bytes, packed rows of
+/// `size.width` texels.
+#[derive(Debug, Clone, Copy)]
+pub struct TextureWrite<'a> {
+    /// The texture; it needs `COPY_DST` usage.
+    pub texture: &'a wgpu::Texture,
+    /// Its mip level.
+    pub mip_level: u32,
+    /// The texel the write starts at (depth 0 for a 2D texture).
+    pub origin: wgpu::Origin3d,
+    /// Texels written (depth 1 for a 2D texture).
+    pub size: wgpu::Extent3d,
+    /// `size.height` rows of `size.width` texels, packed, in the texture's
+    /// format (an uncompressed, single-aspect colour format).
+    pub data: &'a [u8],
+}
+
 /// Cumulative upload counters.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct UploadStats {
-    /// Frames whose writes were staged.
+    /// Frames that staged a write.
     pub frames_staged: u64,
     /// Bytes copied straight into mapped slabs.
     pub bytes_in_place: u64,
-    /// Bytes written into the staging ring.
+    /// Of those, bytes written into fresh blocks of a staged frame.
+    pub bytes_fresh: u64,
+    /// Bytes written into the staging ring for slabs.
     pub bytes_staged: u64,
-    /// Bytes handed to `queue.write_buffer`.
+    /// Bytes handed to `queue.write_buffer` or `queue.write_texture`.
     pub bytes_queue_written: u64,
+    /// Copies encoded from the staging ring: buffer and texture copies.
+    /// Each costs about one wgpu allocation (advisory; never gated).
+    pub staged_copies: u64,
+    /// Texture writes made, and their bytes (rows as given, without the
+    /// ring's row padding).
+    pub texture_writes: u64,
+    /// Bytes of those writes.
+    pub texture_bytes: u64,
     /// Times the upload path waited for the GPU.
     pub upload_waits: u64,
     /// Microseconds spent in those waits.
@@ -234,6 +282,31 @@ impl Sink for Refused {
     }
 }
 
+/// Which submissions are done, for the store's retirement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Fence {
+    /// Every submission up to this one is complete.
+    pub(crate) done: u64,
+    /// The last submission made; the frame being built goes out as the next.
+    pub(crate) last: u64,
+}
+
+impl Fence {
+    /// The submission the frame being built will go out as.
+    pub(crate) const fn open(self) -> u64 {
+        self.last + 1
+    }
+}
+
+/// How a batch routes its writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    /// By the frame's mode.
+    Frame,
+    /// In place whatever the mode: the ranges are fresh.
+    Fresh,
+}
+
 /// The window's slabs, its completion check and its staging ring.
 pub(crate) struct Uploader {
     route: UploadRoute,
@@ -242,12 +315,14 @@ pub(crate) struct Uploader {
     completion: Completion,
     mode: Mode,
     copies: Vec<StagedCopy>,
+    textures: Vec<TextureCopy>,
     /// Submissions so far; the last one's number is `seq`.
     seq: u64,
     staged_this_frame: bool,
     lost: bool,
     /// A wait timed out since the last [`Self::take_resync`].
     resync: bool,
+    lock: LockWaits,
     stats: UploadStats,
 }
 
@@ -298,10 +373,12 @@ impl Uploader {
             mode: Mode::Undecided,
             // One frame stages into one region, so this never grows.
             copies: Vec::with_capacity((staging_region_bytes / MIN_STAGED_WRITE) as usize),
+            textures: Vec::with_capacity(TEXTURE_COPIES),
             seq: 0,
             staged_this_frame: false,
             lost: false,
             resync: false,
+            lock: LockWaits::default(),
             stats: UploadStats::default(),
         }
     }
@@ -323,6 +400,24 @@ impl Uploader {
             polls: self.completion.polls,
             ..self.stats
         }
+    }
+
+    /// The window's waits for the device's maintain lock.
+    pub(crate) const fn lock_waits(&self) -> LockWaits {
+        self.lock
+    }
+
+    /// Which submissions are done.
+    pub(crate) const fn fence(&self) -> Fence {
+        Fence {
+            done: self.completion.done_through(),
+            last: self.seq,
+        }
+    }
+
+    /// Whether the frame writes everything in place.
+    pub(crate) fn in_place(&self) -> bool {
+        self.mode != Mode::Staged
     }
 
     /// Whether a wait timed out since the last call: the window then asks
@@ -348,13 +443,15 @@ impl Uploader {
     pub(crate) fn begin_frame(&mut self, shared: &DeviceShared) -> bool {
         if self.mode == Mode::Undecided {
             let done = self.route == UploadRoute::QueueWrite
-                || self.completion.check(shared, Duration::ZERO);
+                || self
+                    .completion
+                    .check(shared, Duration::ZERO, &mut self.lock);
             self.mode = if done { Mode::InPlace } else { Mode::Staged };
         }
         self.mode == Mode::InPlace
     }
 
-    /// Before a staged write of at most `bound` bytes: make a region of the
+    /// Before staged writes of at most `bound` bytes: make a region of the
     /// ring active with that much room, or, when none can hold it, submit
     /// the frame's staged copies, wait for the GPU (bounded, counted) and
     /// write the rest of the frame in place.
@@ -363,11 +460,19 @@ impl Uploader {
         if bound == 0 || self.mode != Mode::Staged || self.lost {
             return;
         }
+        if !self.activate(shared, bound) {
+            self.wait_idle(shared);
+        }
+    }
+
+    /// Make a region active with `bound` bytes of room if one can hold
+    /// them: whether one does.
+    fn activate(&mut self, shared: &DeviceShared, bound: u64) -> bool {
         let Some(ring) = self.staging.as_mut() else {
-            return;
+            return false;
         };
         if !ring.is_active() && bound <= ring.region_bytes() {
-            let acquired = ring.acquire(self.seq + 1, &mut self.completion, shared);
+            let acquired = ring.acquire(self.seq + 1, &mut self.completion, shared, &mut self.lock);
             if acquired.waited {
                 self.stats.upload_waits += 1;
                 self.stats.upload_wait_us += acquired.wait_us;
@@ -377,28 +482,29 @@ impl Uploader {
                 self.resync = true;
             }
         }
-        if ring.room() < bound {
-            self.flush_and_wait(shared);
-        }
+        ring.room() >= bound
     }
 
     /// Submit the staged copies so far on their own and wait for the
-    /// window's last submission; the rest of the frame writes in place.
-    fn flush_and_wait(&mut self, shared: &DeviceShared) {
+    /// window's last submission (bounded, counted); the rest of the frame
+    /// writes in place, and every freed block can be retired.
+    pub(crate) fn wait_idle(&mut self, shared: &DeviceShared) {
         let start = Instant::now();
-        if !self.copies.is_empty() {
+        if !self.copies.is_empty() || !self.textures.is_empty() {
             let mut encoder = gpu::encoder(shared.device());
             self.encode_copies(&mut encoder);
-            let index = gpu::submit(shared, encoder);
+            let index = gpu::submit(shared, encoder, &mut self.lock);
             self.submitted(index);
         }
-        let done = self.completion.check(shared, WAIT_BOUND);
+        let done = self.completion.check(shared, WAIT_BOUND, &mut self.lock);
         self.stats.upload_waits += 1;
         self.stats.upload_wait_us += start.elapsed().as_micros() as u64;
         if !done {
             self.timed_out();
         }
-        self.mode = Mode::InPlace;
+        if self.mode != Mode::Undecided {
+            self.mode = Mode::InPlace;
+        }
     }
 
     /// Run `write` against `slab` on the frame's route. The completion
@@ -410,16 +516,39 @@ impl Uploader {
         slab: SlabId,
         write: impl FnOnce(&mut dyn Sink) -> R,
     ) -> R {
+        self.batch_on(queue, slab, Route::Frame, write)
+    }
+
+    /// Run `write` against `slab` in place, whatever the frame's mode: for
+    /// fresh blocks, which no submission made so far reads. Their writes
+    /// cannot race the GPU, so they need no staging.
+    pub(crate) fn batch_fresh<R>(
+        &mut self,
+        queue: &wgpu::Queue,
+        slab: SlabId,
+        write: impl FnOnce(&mut dyn Sink) -> R,
+    ) -> R {
+        self.batch_on(queue, slab, Route::Fresh, write)
+    }
+
+    fn batch_on<R>(
+        &mut self,
+        queue: &wgpu::Queue,
+        slab: SlabId,
+        route: Route,
+        write: impl FnOnce(&mut dyn Sink) -> R,
+    ) -> R {
         debug_assert!(self.mode != Mode::Undecided, "begin_frame runs first");
         let mut write = Some(write);
         let mut run = |sink: &mut dyn Sink| (write.take().expect("runs once"))(sink);
         let mut tally = Tally::default();
         let mut staged = false;
+        let in_place = self.mode == Mode::InPlace || route == Route::Fresh;
         let result = if self.lost {
             None
         } else {
-            match (&mut self.slabs[slab as usize], self.mode) {
-                (Slab::Plain(buffer), _) => {
+            match &mut self.slabs[slab as usize] {
+                Slab::Plain(buffer) => {
                     let mut sink = Queued {
                         queue,
                         buffer,
@@ -430,7 +559,7 @@ impl Uploader {
                     tally = sink.tally;
                     Some(result)
                 }
-                (Slab::Mapped(mapped), Mode::InPlace) => mapped.open(|window| {
+                Slab::Mapped(mapped) if in_place => mapped.open(|window| {
                     let mut sink = InPlace {
                         window,
                         tally: Tally::default(),
@@ -439,7 +568,7 @@ impl Uploader {
                     tally = sink.tally;
                     result
                 }),
-                (Slab::Mapped(mapped), _) => {
+                Slab::Mapped(mapped) => {
                     let slab_len = mapped.buffer().size();
                     let copies = &mut self.copies;
                     self.staging.as_mut().and_then(|ring| {
@@ -476,12 +605,121 @@ impl Uploader {
             }
         } else if self.route == UploadRoute::Mapped {
             self.stats.bytes_in_place += tally.written;
+            if self.mode == Mode::Staged {
+                self.stats.bytes_fresh += tally.written;
+            }
         }
         self.stats.writes_refused += tally.refused;
         result
     }
 
-    /// Encode the frame's staged copies, in write order.
+    /// Stage a texture write: its rows go into the staging ring, whatever
+    /// the frame's mode, and one `copy_buffer_to_texture` is encoded ahead
+    /// of the frame's draws. On the degraded route it is a
+    /// `queue.write_texture`. Whether it was taken: a write refused (too
+    /// large for a region, a full copy list, a lost device, a malformed
+    /// write) is counted in `writes_refused`.
+    pub(crate) fn stage_texture(
+        &mut self,
+        shared: &DeviceShared,
+        write: &TextureWrite<'_>,
+    ) -> bool {
+        debug_assert!(self.mode != Mode::Undecided, "begin_frame runs first");
+        let taken = self.stage_texture_inner(shared, write);
+        if taken {
+            self.stats.texture_writes += 1;
+            self.stats.texture_bytes += write.data.len() as u64;
+        } else {
+            self.stats.writes_refused += 1;
+        }
+        taken
+    }
+
+    fn stage_texture_inner(&mut self, shared: &DeviceShared, write: &TextureWrite<'_>) -> bool {
+        let texel = write.texture.format().block_copy_size(None);
+        let (Some(texel), false) = (texel, self.lost) else {
+            return false;
+        };
+        let rows = u64::from(write.size.height) * u64::from(write.size.depth_or_array_layers);
+        let row_bytes = u64::from(write.size.width) * u64::from(texel);
+        if row_bytes == 0 || rows == 0 || write.data.len() as u64 != row_bytes * rows {
+            return false;
+        }
+        if self.route == UploadRoute::QueueWrite {
+            gpu::write_texture(
+                shared.queue(),
+                wgpu::TexelCopyTextureInfo {
+                    texture: write.texture,
+                    mip_level: write.mip_level,
+                    origin: write.origin,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                write.data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row_bytes as u32),
+                    rows_per_image: Some(write.size.height),
+                },
+                write.size,
+            );
+            self.stats.bytes_queue_written += write.data.len() as u64;
+            return true;
+        }
+        let pitch = row_bytes.next_multiple_of(u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT));
+        // Room for the rows and the alignment of their start.
+        let bound = pitch * rows + u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        if self.textures.len() == self.textures.capacity() {
+            return false;
+        }
+        if !self.activate(shared, bound) {
+            // The active region is too full: send its copies now, so the
+            // write takes the next region.
+            if self
+                .staging
+                .as_ref()
+                .is_none_or(|ring| bound > ring.region_bytes())
+            {
+                return false;
+            }
+            self.flush_copies(shared);
+            if !self.activate(shared, bound) {
+                return false;
+            }
+        }
+        let Some(ring) = self.staging.as_mut() else {
+            return false;
+        };
+        let source = ring
+            .open(|window, cursor, end| {
+                StagingRing::push_rows(window, cursor, end, write.data, row_bytes, pitch, rows)
+            })
+            .flatten();
+        let Some(source) = source else {
+            return false;
+        };
+        self.textures.push(TextureCopy {
+            source,
+            pitch: pitch as u32,
+            rows: write.size.height,
+            texture: write.texture.clone(),
+            mip_level: write.mip_level,
+            origin: write.origin,
+            size: write.size,
+        });
+        true
+    }
+
+    /// Submit the copies staged so far on their own, closing the active
+    /// region.
+    fn flush_copies(&mut self, shared: &DeviceShared) {
+        let mut encoder = gpu::encoder(shared.device());
+        self.encode_copies(&mut encoder);
+        let index = gpu::submit(shared, encoder, &mut self.lock);
+        self.submitted(index);
+    }
+
+    /// Encode the frame's staged copies, in write order: the buffer copies,
+    /// then the texture copies.
     pub(crate) fn encode_copies(&mut self, encoder: &mut wgpu::CommandEncoder) {
         let Some(ring) = self.staging.as_ref() else {
             return;
@@ -495,6 +733,28 @@ impl Uploader {
                 copy.destination,
                 copy.len,
             );
+            self.stats.staged_copies += 1;
+        }
+        for copy in self.textures.drain(..) {
+            gpu::copy_to_texture(
+                encoder,
+                wgpu::TexelCopyBufferInfo {
+                    buffer: ring.buffer(),
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: copy.source,
+                        bytes_per_row: Some(copy.pitch),
+                        rows_per_image: Some(copy.rows),
+                    },
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &copy.texture,
+                    mip_level: copy.mip_level,
+                    origin: copy.origin,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                copy.size,
+            );
+            self.stats.staged_copies += 1;
         }
     }
 
@@ -508,24 +768,33 @@ impl Uploader {
         self.completion.submitted(self.seq, index);
     }
 
-    /// The frame was submitted as `index`: the next frame runs its own
-    /// completion check.
-    pub(crate) fn end_frame(&mut self, index: wgpu::SubmissionIndex) {
-        self.submitted(index);
+    /// Submit the frame's `encoder` (its copies already encoded): the next
+    /// frame runs its own completion check.
+    pub(crate) fn submit_frame(
+        &mut self,
+        shared: &DeviceShared,
+        encoder: wgpu::CommandEncoder,
+    ) -> wgpu::SubmissionIndex {
+        let index = gpu::submit(shared, encoder, &mut self.lock);
+        self.submitted(index.clone());
         self.mode = Mode::Undecided;
         self.staged_this_frame = false;
+        index
     }
 
     /// Wait (bounded) until every submission so far is complete, outside
     /// the frame flow and uncounted: for measurement reads. Whether it is.
-    /// It waits on either route: [`Self::end_frame`] notes every frame.
+    /// It waits on either route: [`Self::submitted`] notes every submission.
     pub(crate) fn settle(&mut self, shared: &DeviceShared) -> bool {
-        self.completion.check(shared, WAIT_BOUND)
+        self.completion.check(shared, WAIT_BOUND, &mut self.lock)
     }
 
     /// One zero-timeout completion check outside the frame flow: whether
     /// every submission so far is complete. Measured by the bench.
     pub(crate) fn poll_completion(&mut self, shared: &DeviceShared) -> bool {
-        self.route == UploadRoute::QueueWrite || self.completion.check(shared, Duration::ZERO)
+        self.route == UploadRoute::QueueWrite
+            || self
+                .completion
+                .check(shared, Duration::ZERO, &mut self.lock)
     }
 }

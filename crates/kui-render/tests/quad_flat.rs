@@ -114,7 +114,8 @@ fn render(options: Option<&DeviceOptions>, scale: f32) -> (Vec<u8>, UploadRoute)
     let (mirror, _) = scene(scale);
     window.apply(&mirror.full());
     window.render_full(&target);
-    (target.read_pixels(&shared), window.route())
+    // The target's bytes are B, G, R, A; tiny-skia's are R, G, B, A.
+    (common::to_rgba(target.read_pixels(&shared)), window.route())
 }
 
 #[test]

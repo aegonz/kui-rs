@@ -1,12 +1,112 @@
 //! The device every window of a process draws with: its features and
 //! limits, the pipelines, and the upload route.
+//!
+//! **The split.** [`DeviceShared`] holds what every window shares and only
+//! reads once it is made: the device and its queue, the adapter's
+//! description, the upload route, the bind group layout and the pipelines,
+//! the device-lost flag, and the maintain lock. It is `Send + Sync`, shared
+//! by `Arc`. Each [`crate::WindowRenderer`] owns everything it writes: its
+//! slabs and their mapped pointers, its store, rows, staging ring,
+//! completion check and bind group, and its counters, the lock waits it
+//! met included. A window is `Send`, so it can live on its own render
+//! thread; it is not `Sync` and is never shared.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use crate::kinds::Kinds;
 use crate::upload::{UploadRoute, mapped};
+
+const _: fn() = || {
+    fn shared<T: Send + Sync>() {}
+    fn owned<T: Send>() {}
+    shared::<DeviceShared>();
+    owned::<crate::WindowRenderer>();
+};
+
+/// How long one window waited for the device's maintain lock.
+///
+/// A submit or poll takes the lock with `try_lock`: when it is free that
+/// is the lock's own one atomic operation and nothing is timed. Only a
+/// call that finds the lock held reads the clock, twice, around its wait.
+/// So with one window the accounting costs nothing, and the numbers are
+/// what the renderer plan calls `poll_blocked_us`: each window's waits for
+/// another window's submit or poll.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LockWaits {
+    /// Submits and polls made under the lock.
+    pub taken: u64,
+    /// Of those, the ones that found it held and waited.
+    pub waited: u64,
+    /// Nanoseconds waited, in all.
+    pub wait_ns: u64,
+    /// The longest wait, in nanoseconds.
+    pub max_ns: u64,
+    /// The waits by length: bucket 0 holds those under 1 µs, bucket `b`
+    /// those from 2^(b-1) to 2^b µs, and the last one everything longer.
+    pub buckets: [u64; LockWaits::BUCKETS],
+}
+
+impl LockWaits {
+    /// How many length buckets there are.
+    pub const BUCKETS: usize = 16;
+
+    fn record(&mut self, wait: Duration) {
+        let ns = u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX);
+        self.waited += 1;
+        self.wait_ns = self.wait_ns.saturating_add(ns);
+        self.max_ns = self.max_ns.max(ns);
+        let us = ns / 1000;
+        let bucket = if us == 0 {
+            0
+        } else {
+            (64 - us.leading_zeros() as usize).min(Self::BUCKETS - 1)
+        };
+        self.buckets[bucket] += 1;
+    }
+
+    /// The counts since `earlier`, a reading of the same window.
+    #[must_use]
+    pub fn since(&self, earlier: &Self) -> Self {
+        let mut buckets = [0; Self::BUCKETS];
+        for (out, (now, then)) in buckets
+            .iter_mut()
+            .zip(self.buckets.iter().zip(&earlier.buckets))
+        {
+            *out = now - then;
+        }
+        Self {
+            taken: self.taken - earlier.taken,
+            waited: self.waited - earlier.waited,
+            wait_ns: self.wait_ns - earlier.wait_ns,
+            max_ns: self.max_ns,
+            buckets,
+        }
+    }
+
+    /// An upper bound on the 99th percentile wait over every submit and
+    /// poll, those that did not wait counting as 0, in microseconds: the
+    /// top of the bucket it falls in (`u64::MAX` for the last bucket).
+    pub fn p99_upper_us(&self) -> u64 {
+        let target = self.taken.saturating_mul(99).div_ceil(100);
+        let mut seen = self.taken - self.waited;
+        if target <= seen {
+            return 0;
+        }
+        for (bucket, count) in self.buckets.iter().enumerate() {
+            seen += count;
+            if seen >= target {
+                return if bucket == Self::BUCKETS - 1 {
+                    u64::MAX
+                } else {
+                    1 << bucket
+                };
+            }
+        }
+        u64::MAX
+    }
+}
 
 /// How to pick the device.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,12 +195,13 @@ const WAIT_STEP: Duration = Duration::from_micros(50);
 /// zero-timeout poll free of races and of any lock of ours.
 ///
 /// Cost: with one window the lock is never contended, so a submit or poll
-/// pays one uncontended lock and unlock. With several windows on their own
+/// pays one uncontended `try_lock` and unlock. With several windows on their own
 /// threads, a window's poll or submit can wait out another window's submit
 /// (the whole `queue.submit`, wgpu's own maintain included) or zero-timeout
 /// poll; wgpu's `command_indices` lock already made a poll wait out another
-/// window's submit. The lock is never held while blocked: [`Self::wait`]
-/// polls with a zero timeout and sleeps between polls without it.
+/// window's submit. Each window counts its own waits ([`LockWaits`]). The
+/// lock is never held while blocked: [`Self::wait`] polls with a zero
+/// timeout and sleeps between polls without it.
 ///
 /// Callbacks handed to wgpu (`map_async`, the device-lost callback) run
 /// inside a poll or a submit, so under this lock: they must not submit or
@@ -198,17 +299,36 @@ impl DeviceShared {
             kinds,
         };
         // Any lazy set-up of the lock happens here, not on a frame.
-        drop(shared.maintain());
+        drop(shared.maintain(&mut LockWaits::default()));
         Ok(Arc::new(shared))
     }
 
-    fn maintain(&self) -> MutexGuard<'_, ()> {
-        self.maintain.lock().unwrap_or_else(PoisonError::into_inner)
+    fn maintain(&self, waits: &mut LockWaits) -> MutexGuard<'_, ()> {
+        waits.taken += 1;
+        match self.maintain.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                let start = Instant::now();
+                let guard = self.maintain.lock().unwrap_or_else(PoisonError::into_inner);
+                waits.record(start.elapsed());
+                guard
+            }
+        }
     }
 
     /// Submit `commands` to the queue, under the device's maintain lock.
     pub fn submit(&self, commands: wgpu::CommandBuffer) -> wgpu::SubmissionIndex {
-        let _maintain = self.maintain();
+        self.submit_counted(commands, &mut LockWaits::default())
+    }
+
+    /// As [`Self::submit`], counting a wait for the lock in `waits`.
+    pub fn submit_counted(
+        &self,
+        commands: wgpu::CommandBuffer,
+        waits: &mut LockWaits,
+    ) -> wgpu::SubmissionIndex {
+        let _maintain = self.maintain(waits);
         self.queue.submit(std::iter::once(commands))
     }
 
@@ -216,7 +336,16 @@ impl DeviceShared {
     /// zero: the lock is held for the poll's whole length. Block with
     /// [`Self::wait`].
     pub fn poll(&self, poll: wgpu::PollType) -> Result<wgpu::PollStatus, wgpu::PollError> {
-        let _maintain = self.maintain();
+        self.poll_counted(poll, &mut LockWaits::default())
+    }
+
+    /// As [`Self::poll`], counting a wait for the lock in `waits`.
+    pub fn poll_counted(
+        &self,
+        poll: wgpu::PollType,
+        waits: &mut LockWaits,
+    ) -> Result<wgpu::PollStatus, wgpu::PollError> {
+        let _maintain = self.maintain(waits);
         self.device.poll(poll)
     }
 
@@ -228,13 +357,23 @@ impl DeviceShared {
         index: &wgpu::SubmissionIndex,
         bound: Duration,
     ) -> Result<(), wgpu::PollError> {
+        self.wait_counted(index, bound, &mut LockWaits::default())
+    }
+
+    /// As [`Self::wait`], counting waits for the lock in `waits`.
+    pub fn wait_counted(
+        &self,
+        index: &wgpu::SubmissionIndex,
+        bound: Duration,
+        waits: &mut LockWaits,
+    ) -> Result<(), wgpu::PollError> {
         let start = Instant::now();
         loop {
             let poll = wgpu::PollType::Wait {
                 submission_index: Some(index.clone()),
                 timeout: Some(Duration::ZERO),
             };
-            match self.poll(poll) {
+            match self.poll_counted(poll, waits) {
                 Ok(_) => return Ok(()),
                 Err(wgpu::PollError::Timeout) if start.elapsed() < bound => {
                     std::thread::sleep(WAIT_STEP)

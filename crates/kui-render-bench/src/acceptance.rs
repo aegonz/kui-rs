@@ -133,6 +133,14 @@ pub struct PhaseReport {
     pub gpu_invalid: u64,
     /// The one-minute load average after the phase.
     pub load: Option<f64>,
+    /// Blocks moved to a new size class.
+    pub moves: u64,
+    /// The store's structural passes per changed segment, in µs; only with
+    /// the `metrics` feature.
+    pub structure_us: Option<Spread>,
+    /// The store's live and high-water bytes after the phase.
+    pub live_bytes: u64,
+    pub high_water_bytes: u64,
 }
 
 impl PhaseReport {
@@ -149,12 +157,16 @@ impl PhaseReport {
         let load = self
             .load
             .map_or_else(|| "unknown".to_owned(), |load| format!("{load:.2}"));
+        let structure = self
+            .structure_us
+            .map_or_else(|| "off".to_owned(), |spread| spread.to_string());
         format!(
             "quads scene={} phase={} pacing={} route={} frames={} draws={} instances={} \
              written_bytes={} uploaded_bytes={} own_allocs={} wgpu_allocs_per_frame={:.2} \
              apply_us={} frame_cpu_us={} poll_us={} poll_allocs={} frames_staged={} \
              late_frames={} upload_waits={} upload_wait_us={} gpu_ms={gpu} gpu_invalid={} \
-             load={load}",
+             load={load} moves={} structure_us_per_change={structure} live_bytes={} \
+             high_water_bytes={}",
             self.scene.name(),
             self.phase.name(),
             self.pacing.name(),
@@ -175,6 +187,9 @@ impl PhaseReport {
             self.upload_waits,
             self.upload_wait_us,
             self.gpu_invalid,
+            self.moves,
+            self.live_bytes,
+            self.high_water_bytes,
         )
     }
 }
@@ -252,7 +267,7 @@ impl SceneRun {
         self.window.begin_frame();
         let t1 = Instant::now();
         let a1 = AllocSnapshot::now();
-        self.window.apply(&self.delta);
+        let applied = self.window.apply(&self.delta);
         let t2 = Instant::now();
         let report = self.window.render_full(&self.target);
         let t3 = Instant::now();
@@ -266,6 +281,9 @@ impl SceneRun {
             poll: t1 - t0,
             apply: t2 - t1,
             cpu: t3 - t0,
+            structure_us: applied.structure_ns as f64
+                / 1e3
+                / f64::from(applied.changed_segments.max(1)),
         }
     }
 
@@ -274,7 +292,7 @@ impl SceneRun {
         let mut gpu = Vec::new();
         self.window.read_gpu_times(&mut gpu);
         gpu.clear();
-        let mut times = [Vec::new(), Vec::new(), Vec::new()];
+        let mut times = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
         for list in &mut times {
             list.reserve(frames as usize);
         }
@@ -301,6 +319,10 @@ impl SceneRun {
             gpu_ms: None,
             gpu_invalid: 0,
             load: None,
+            moves: 0,
+            structure_us: None,
+            live_bytes: 0,
+            high_water_bytes: 0,
         };
         let mut before = self.window.counters();
         let mut uploaded = 0;
@@ -349,13 +371,20 @@ impl SceneRun {
             times[0].push(micros(frame.apply));
             times[1].push(micros(frame.cpu));
             times[2].push(micros(frame.poll));
+            if cfg!(feature = "metrics") && phase != Phase::Static {
+                times[3].push(frame.structure_us);
+            }
         }
         let after = self.window.counters();
         report.uploaded_bytes = self.uploaded() - uploaded;
         report.frames_staged = after.upload.frames_staged - before.upload.frames_staged;
         report.upload_waits = after.upload.upload_waits - before.upload.upload_waits;
         report.upload_wait_us = after.upload.upload_wait_us - before.upload.upload_wait_us;
-        let [apply, cpu, poll] = &mut times;
+        report.moves = after.store.moves - before.store.moves;
+        report.live_bytes = after.store.live_bytes;
+        report.high_water_bytes = after.store.high_water_bytes;
+        let [apply, cpu, poll, structure] = &mut times;
+        report.structure_us = Spread::of(structure);
         report.apply_us = Spread::of(apply).unwrap_or_default();
         report.frame_cpu_us = Spread::of(cpu).unwrap_or_default();
         report.poll_us = Spread::of(poll).unwrap_or_default();
@@ -388,6 +417,9 @@ pub struct Frame {
     pub apply: Duration,
     /// The check, apply, encode and submit.
     pub cpu: Duration,
+    /// The store's structural passes per changed segment, in µs (0 without
+    /// the `metrics` feature or a change).
+    pub structure_us: f64,
 }
 
 fn micros(duration: Duration) -> f64 {
@@ -427,11 +459,14 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
     };
     let info = shared.adapter_info();
     println!(
-        "# kui-render-bench quads: adapter={:?} backend={:?} route={} timestamps={}",
+        "# kui-render-bench quads: adapter={:?} backend={:?} route={} timestamps={} \
+         format={:?} metrics={}",
         info.name,
         info.backend,
         shared.route().name(),
-        shared.timestamp_period().is_some()
+        shared.timestamp_period().is_some(),
+        RetainedTarget::FORMAT,
+        cfg!(feature = "metrics")
     );
     for size in [GridSize::K1, GridSize::K145] {
         let mut run = SceneRun::new(&shared, size, GPU_TIMING_FRAMES);
@@ -440,11 +475,85 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
             "quads scene={} phase=full written_bytes={written} uploaded_bytes={uploaded}",
             size.name()
         );
-        for phase in [Phase::Static, Phase::Tick] {
+        for phase in [Phase::Static, Phase::Tick, Phase::Churn] {
             for pacing in [Pacing::Paced, Pacing::PacedSpin, Pacing::BackToBack] {
                 println!("{}", run.phase(phase, pacing, frames).line());
             }
         }
     }
     0
+}
+
+/// The binary's `churn` subcommand; returns its exit code, 2 without an
+/// adapter.
+///
+/// It runs one grid's churn phase (`--size=1k` or `--size=145k`, default
+/// 145k) paced and spinning for `--seconds=N` (default 300), one sample
+/// line every `--every=N` seconds (default 10), then a summary line. Build
+/// with `--features metrics` for the per-change structure times.
+///
+/// Its rows are the store's quiet-machine checks: the structural CPU per
+/// changed segment (p50 at most 0.5 µs), resident memory flat within ±5 %
+/// after the first sample, and the slabs' high-water mark against the live
+/// bytes (more than 2x means compaction off the frame path).
+pub fn churn_main(args: impl Iterator<Item = String>) -> i32 {
+    let (mut size, mut seconds, mut every) = (GridSize::K145, 300u64, 10u64);
+    for arg in args {
+        if let Some(value) = arg.strip_prefix("--seconds=") {
+            seconds = value.parse().unwrap_or(seconds);
+        } else if let Some(value) = arg.strip_prefix("--every=") {
+            every = value.parse().unwrap_or(every).max(1);
+        } else if arg == "--size=1k" {
+            size = GridSize::K1;
+        }
+    }
+    let shared = match DeviceShared::new(&DeviceOptions::from_env()) {
+        Ok(shared) => shared,
+        Err(error) => {
+            eprintln!("==== {error} ====");
+            return 2;
+        }
+    };
+    println!(
+        "# kui-render-bench churn: scene={} seconds={seconds} format={:?} metrics={} load={:?}",
+        size.name(),
+        RetainedTarget::FORMAT,
+        cfg!(feature = "metrics"),
+        load_average()
+    );
+    let mut run = SceneRun::new(&shared, size, 0);
+    let frames = u32::try_from(every * 120).unwrap_or(u32::MAX);
+    let (mut rss, mut structure, mut last) = (Vec::new(), Vec::new(), None);
+    for sample in 0..seconds.div_ceil(every) {
+        let report = run.phase(Phase::Churn, Pacing::PacedSpin, frames);
+        let kb = resident_kb();
+        rss.extend(kb);
+        structure.extend(report.structure_us.map(|spread| spread.p50));
+        println!("churn sample={sample} rss_kb={kb:?} {}", report.line());
+        last = Some(report);
+    }
+    let Some(last) = last else { return 0 };
+    // Flat after the first sample, which still holds the window's set-up.
+    let settled = rss.get(1..).unwrap_or_default();
+    let (low, high) = settled.iter().fold((u64::MAX, 0), |(low, high), &kb| {
+        (low.min(kb), high.max(kb))
+    });
+    let spread = high.saturating_sub(low) as f64 / low.max(1) as f64 * 100.0;
+    let ratio = last.high_water_bytes as f64 / last.live_bytes.max(1) as f64;
+    println!(
+        "churn summary scene={} rss_spread_pct={spread:.2} rss_kb={low}..{high} \
+         high_water_over_live={ratio:.2} structure_us_per_change_p50={:?}",
+        size.name(),
+        Spread::of(&mut structure).map(|spread| spread.p50)
+    );
+    0
+}
+
+/// This process's resident set in KB, read with `ps` between samples.
+fn resident_kb() -> Option<u64> {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .ok()?;
+    String::from_utf8(output.stdout).ok()?.trim().parse().ok()
 }

@@ -176,7 +176,15 @@ pub fn busy_pass(
     pass.draw(0..3, 0..1);
 }
 
-/// Pixels that differ between two RGBA8 images.
+/// A target's pixels (B, G, R, A) reordered to R, G, B, A.
+pub fn to_rgba(mut pixels: Vec<u8>) -> Vec<u8> {
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    pixels
+}
+
+/// Pixels that differ between two images of 4-byte pixels.
 pub fn differing(a: &[u8], b: &[u8]) -> usize {
     assert_eq!(a.len(), b.len(), "images of different sizes");
     a.chunks(4).zip(b.chunks(4)).filter(|(x, y)| x != y).count()

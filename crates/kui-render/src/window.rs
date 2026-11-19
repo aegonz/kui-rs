@@ -2,20 +2,29 @@
 //! [`FrameDelta`] at a time and drawn into a retained target.
 //!
 //! A frame is `begin_frame` (optional: the completion check, once), any
-//! number of `apply`, then `render_full`. Every entry point runs in
-//! [`AllocRegion::Own`]; a steady frame allocates nothing there.
+//! number of `apply` and `write_texture`, then `render_full`. Every entry
+//! point runs in [`AllocRegion::Own`]; a steady frame allocates nothing
+//! there.
+//!
+//! The split: the window owns everything that is one window's (slabs,
+//! store, rows, staging ring, completion record, bind group, counters) and
+//! is `Send`, never shared; the [`DeviceShared`] it was made on is shared
+//! by every window of the device.
 
 use std::sync::Arc;
 
 use kui_records::{DeltaFlags, FrameDelta, FrameGlobals, PaletteEntry, QuadRec, RowResolved};
 
-use crate::device::DeviceShared;
+use crate::device::{DeviceShared, LockWaits};
 use crate::encode::{self, GpuTimer};
 use crate::gpu;
-use crate::kinds::TARGET_FORMAT;
+use crate::kinds::{DRAWN, TARGET_FORMAT};
 use crate::regions::AllocRegion;
-use crate::store::{MAX_RECORDS, Rows, Store, StoreStats};
-use crate::upload::{SlabId, SlabSpec, UploadRoute, UploadStats, Uploader};
+use crate::store::{Filter, Frame, MAX_RECORDS, Rows, Store, StoreConfig, StoreStats};
+use crate::upload::{SlabId, SlabSpec, TextureWrite, UploadRoute, UploadStats, Uploader};
+
+/// Each drawn kind's slab.
+const KIND_SLABS: [SlabId; DRAWN.len()] = [SlabId::Quads];
 
 /// The longest a measurement readback waits for the GPU.
 const READBACK_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
@@ -26,13 +35,27 @@ const PALETTE_SLOTS: u64 = 1 << 16;
 /// A window's capacities, reserved when it is created.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WindowConfig {
-    /// Quad records the quad slab holds (48 bytes each), at most 2^24.
+    /// Quad records the quad slab retains (48 bytes each); with
+    /// `transient_records` at most 2^24.
     pub max_quads: u32,
+    /// Records of each kind that its transient region holds, above the
+    /// retained ones: segments past the budget draw from there.
+    pub transient_records: u32,
+    /// Bytes of retained blocks the window may hold across kinds (class
+    /// rounding and blocks waiting to retire included). Past it, segments
+    /// take the transient region, counted.
+    pub budget_bytes: u64,
     /// Resolved rows (64 bytes each).
     pub max_rows: u32,
     /// Segment indices the store reserves for; larger indices grow it on
     /// a structural frame.
     pub max_segments: u32,
+    /// Runs the store reserves for, twice over (a spare table for
+    /// compaction); more grow it on a structural frame.
+    pub max_runs: u32,
+    /// Freed blocks each kind can hold while a staged frame waits for its
+    /// submission; a delta that could free more first waits for the GPU.
+    pub max_pending_frees: u32,
     /// Bytes in each of the staging ring's three regions. It also sizes
     /// the staged-copy list once, at one 32-byte entry per 16 bytes of a
     /// region (4 MB of CPU memory for the default 2 MB region).
@@ -45,14 +68,19 @@ pub struct WindowConfig {
 }
 
 impl Default for WindowConfig {
-    /// About 58 MB of slabs: 1 Mi quads (48 MB), 4,096 rows, the 1 MB
-    /// palette and three 2 MB staging regions, inside the 64 MB per-window
-    /// store budget.
+    /// About 58 MB of slabs: 1 Mi retained quads (48 MB) and 4,096
+    /// transient ones, 4,096 rows, the 1 MB palette and three 2 MB staging
+    /// regions; the retained blocks' budget is 48 MB, the whole retained
+    /// space, inside the 64 MB per-window store budget.
     fn default() -> Self {
         Self {
             max_quads: 1 << 20,
+            transient_records: 4096,
+            budget_bytes: 48 << 20,
             max_rows: 4096,
             max_segments: 1 << 18,
+            max_runs: 1 << 18,
+            max_pending_frees: 1 << 14,
             staging_region_bytes: 2 << 20,
             clear: wgpu::Color::TRANSPARENT,
             gpu_timing_frames: 0,
@@ -140,8 +168,9 @@ impl RetainedTarget {
         }
     }
 
-    /// The target's pixels (RGBA8, sRGB-encoded, rows packed), after every
-    /// submission so far. Measurement only: it allocates and blocks.
+    /// The target's pixels in its byte order (B, G, R, A: sRGB-encoded,
+    /// rows packed), after every submission so far. Measurement only: it
+    /// allocates and blocks.
     pub fn read_pixels(&self, shared: &DeviceShared) -> Vec<u8> {
         self.copy_out(shared).read(shared)
     }
@@ -158,7 +187,8 @@ pub struct Readback {
 }
 
 impl Readback {
-    /// Wait for the copy and return its pixels, rows packed.
+    /// Wait for the copy and return its pixels, rows packed, in the
+    /// target's byte order.
     pub fn read(self, shared: &DeviceShared) -> Vec<u8> {
         let _measure = AllocRegion::Measure.enter();
         let slice = self.buffer.slice(..);
@@ -190,10 +220,20 @@ pub struct ApplyReport {
     pub row_bytes: u64,
     /// Palette bytes written.
     pub palette_bytes: u64,
+    /// Transient-region bytes written (the over-budget path).
+    pub transient_bytes: u64,
+    /// Segment writes and removals in the delta.
+    pub changed_segments: u32,
     /// The app thread must publish a FULL delta: the delta overflowed
-    /// (nothing of it was drawn), or an upload wait hit its bound since the
-    /// last apply (a slab may hold stale bytes until it is rewritten).
+    /// (nothing of it was drawn), an upload wait hit its bound since the
+    /// last apply (a slab may hold stale bytes until it is rewritten), or
+    /// the slabs' contents were lost and this delta is not FULL (nothing of
+    /// it was applied).
     pub resync_requested: bool,
+    /// Nanoseconds in the store's structural passes (removals, placement
+    /// and order edits; the record copies are left out). Only with the
+    /// `metrics` feature; 0 without.
+    pub structure_ns: u64,
 }
 
 /// What one [`WindowRenderer::render_full`] did.
@@ -209,6 +249,9 @@ pub struct FrameReport {
     pub globals_bytes: u64,
     /// Nothing was submitted: the device is lost.
     pub device_lost: bool,
+    /// Nothing was submitted: the slabs' contents were lost and no FULL
+    /// delta has rebuilt them, so the target keeps its last picture.
+    pub awaiting_resync: bool,
 }
 
 /// Every counter of a window, cumulative.
@@ -222,8 +265,9 @@ pub struct Counters {
     pub upload: UploadStats,
     /// The store.
     pub store: StoreStats,
-    /// Resync requests: overflowed deltas and upload waits past their
-    /// bound.
+    /// Resync requests: overflowed deltas, upload waits past their bound,
+    /// a loss of the slabs' contents, and each apply while that loss waits
+    /// for its FULL delta.
     pub resync_requests: u64,
     /// Local rows past the row table, and parent chains cut at the depth
     /// limit.
@@ -231,6 +275,9 @@ pub struct Counters {
     /// Frames [`WindowRenderer::read_gpu_times`] read that gave no
     /// reading: a timestamp of 0, or an end not after its begin.
     pub invalid_gpu_times: u64,
+    /// The window's waits for the device's maintain lock (its submits and
+    /// polls); other windows count their own.
+    pub lock: LockWaits,
 }
 
 /// Whose timestamps a frame's pass writes.
@@ -255,7 +302,6 @@ pub struct WindowRenderer {
     frame: u64,
     frame_begun: bool,
     lost: bool,
-    resync_requests: u64,
 }
 
 impl std::fmt::Debug for WindowRenderer {
@@ -273,6 +319,7 @@ impl WindowRenderer {
         let _own = AllocRegion::Own.enter();
         let device = shared.device();
         let storage = wgpu::BufferUsages::STORAGE;
+        let transient = config.transient_records.min(MAX_RECORDS / 2);
         let specs = [
             SlabSpec {
                 label: "kui globals",
@@ -291,7 +338,7 @@ impl WindowRenderer {
             },
             SlabSpec {
                 label: "kui quads",
-                size: u64::from(config.max_quads.clamp(1, MAX_RECORDS))
+                size: u64::from((config.max_quads.max(1) + transient).min(MAX_RECORDS))
                     * size_of::<QuadRec>() as u64,
                 usage: storage,
             },
@@ -319,7 +366,15 @@ impl WindowRenderer {
             shared: Arc::clone(shared),
             config,
             uploader,
-            store: Store::new(config.max_quads, config.max_segments, config.max_rows),
+            store: Store::new(StoreConfig {
+                records: config.max_quads.max(1),
+                transient,
+                segments: config.max_segments,
+                runs: config.max_runs,
+                max_rows: config.max_rows,
+                budget_bytes: config.budget_bytes,
+                pending: config.max_pending_frees.max(1) as usize,
+            }),
             rows: Rows::new(config.max_rows.max(1)),
             bind_group,
             globals: None,
@@ -327,7 +382,6 @@ impl WindowRenderer {
             frame: 1,
             frame_begun: false,
             lost: false,
-            resync_requests: 0,
         }
     }
 
@@ -371,17 +425,19 @@ impl WindowRenderer {
 
     /// Apply `delta`: removals, segment writes, order edits, local rows,
     /// palette writes, in that order. A FULL delta first drops everything;
-    /// an overflowed one only requests a resync.
+    /// an overflowed one only requests a resync, and so does any other
+    /// while the slabs' contents are lost.
     pub fn apply(&mut self, delta: &FrameDelta) -> ApplyReport {
         let _own = AllocRegion::Own.enter();
         let in_place = self.begin();
         let mut report = ApplyReport {
             in_place,
+            changed_segments: (delta.segments().len() + delta.removed().len()) as u32,
             ..ApplyReport::default()
         };
-        if delta.flags.contains(DeltaFlags::OVERFLOWED) {
-            self.resync_requests += 1;
-            report.resync_requested = true;
+        let full = delta.flags.contains(DeltaFlags::FULL);
+        if delta.flags.contains(DeltaFlags::OVERFLOWED) || (self.store.resync.is_lost() && !full) {
+            report.resync_requested = self.store.resync.request();
             return report;
         }
         let Self {
@@ -389,24 +445,78 @@ impl WindowRenderer {
             uploader,
             store,
             rows,
-            resync_requests,
+            globals,
             ..
         } = self;
         let queue = shared.queue();
-        let full = Store::is_full(delta);
-        let bound = u64::from(delta.arena().len()) + rows.write_bound(delta, full);
+        store.retire(uploader.fence());
+        let palette: u64 = delta
+            .palette_writes()
+            .iter()
+            .map(|write| size_of_val(delta.palette_entries(write)) as u64)
+            .sum();
+        let bound = u64::from(delta.arena().len())
+            + rows.write_bound(delta, full)
+            + palette
+            + store.transient_bound();
         uploader.reserve(shared, bound);
+        if !uploader.in_place()
+            && store.free_room() < delta.removed().len() + delta.segments().len()
+        {
+            // Room for the frees: once the GPU is idle they need none.
+            uploader.wait_idle(shared);
+            store.retire(uploader.fence());
+        }
         report.in_place = uploader.begin_frame(shared);
+        let frame = Frame {
+            fence: uploader.fence(),
+            in_place: report.in_place,
+        };
+        #[cfg(feature = "metrics")]
+        let start = std::time::Instant::now();
         if full {
-            store.reset();
+            if store.resync.full(u64::from(delta.arena().len())) {
+                // Rebuild what the loss took: the globals and every row.
+                *globals = None;
+                rows.lose();
+            }
+            store.reset(frame);
             rows.reset();
         }
-        store.apply_removals(delta);
-        if !delta.segments().is_empty() {
-            report.record_bytes =
-                uploader.batch(queue, SlabId::Quads, |sink| store.apply_writes(delta, sink));
-        }
+        store.apply_removals(delta, frame);
+        store.place(delta, frame);
         store.apply_order(delta);
+        #[cfg(feature = "metrics")]
+        {
+            report.structure_ns = start.elapsed().as_nanos() as u64;
+        }
+        if !delta.segments().is_empty() {
+            for (slot, &slab) in KIND_SLABS.iter().enumerate() {
+                let mut write = |filter, fresh_route: bool| {
+                    let pass = |sink: &mut dyn crate::upload::Sink| {
+                        store.write_records(delta, slot, filter, frame, sink)
+                    };
+                    if fresh_route {
+                        uploader.batch_fresh(queue, slab, pass)
+                    } else {
+                        uploader.batch(queue, slab, pass)
+                    }
+                };
+                report.record_bytes += if frame.in_place {
+                    write(Filter::All, false)
+                } else {
+                    // Two batches: one slab's in-place and staged writes
+                    // never hold two mapped pointers at once.
+                    write(Filter::Fresh, true) + write(Filter::Stale, false)
+                };
+            }
+        }
+        for (slot, &slab) in KIND_SLABS.iter().enumerate() {
+            if let Some((offset, bytes)) = store.take_transient(slot) {
+                report.transient_bytes += bytes.len() as u64;
+                uploader.batch(queue, slab, |sink| sink.write(offset, bytes));
+            }
+        }
         rows.apply(delta);
         if rows.is_pending() {
             report.row_bytes = uploader.batch(queue, SlabId::Rows, |sink| rows.resolve(sink));
@@ -423,10 +533,48 @@ impl WindowRenderer {
             });
         }
         if uploader.take_resync() {
-            *resync_requests += 1;
-            report.resync_requested = true;
+            report.resync_requested = store.resync.request();
         }
         report
+    }
+
+    /// Stage a texture write: its rows take the staging ring whatever the
+    /// frame's mode, and one copy into the texture is encoded ahead of the
+    /// frame's draws (a `queue.write_texture` on the degraded route).
+    /// Whether it was taken; a refused one (larger than a staging region,
+    /// malformed, or on a lost device) is counted in `writes_refused`.
+    pub fn write_texture(&mut self, write: &TextureWrite<'_>) -> bool {
+        let _own = AllocRegion::Own.enter();
+        self.begin();
+        self.uploader.stage_texture(&self.shared, write)
+    }
+
+    /// Overwrite every slab with garbage and forget it was ever written, as
+    /// a loss of the slabs' contents would: the window requests a resync
+    /// and draws nothing until a FULL delta rebuilds it. Waits for the GPU.
+    #[cfg(feature = "testing")]
+    pub fn simulate_content_loss(&mut self) {
+        let _own = AllocRegion::Own.enter();
+        self.begin();
+        self.uploader.wait_idle(&self.shared);
+        let garbage = [0xA5u8; 4096];
+        for slab in [
+            SlabId::Globals,
+            SlabId::Rows,
+            SlabId::Palette,
+            SlabId::Quads,
+        ] {
+            let len = self.uploader.buffer(slab).size();
+            self.uploader.batch(self.shared.queue(), slab, |sink| {
+                let mut at = 0;
+                while at < len {
+                    let chunk = (len - at).min(garbage.len() as u64);
+                    sink.write(at, &garbage[..chunk as usize]);
+                    at += chunk;
+                }
+            });
+        }
+        self.store.resync.lose();
     }
 
     /// Redraw everything into `target` and submit.
@@ -493,6 +641,10 @@ impl WindowRenderer {
             report.device_lost = true;
             return (report, None);
         }
+        if self.store.resync.is_lost() {
+            report.awaiting_resync = true;
+            return (report, None);
+        }
         let Self {
             shared,
             config,
@@ -536,7 +688,7 @@ impl WindowRenderer {
             &mut encoder,
             &target.view,
             config.clear,
-            &shared.kinds.quad_flat,
+            &shared.kinds,
             bind_group,
             draws,
             match timing {
@@ -546,8 +698,7 @@ impl WindowRenderer {
         );
         report.draws = draws.len() as u32;
         before_submit();
-        let index = gpu::submit(shared, encoder);
-        uploader.end_frame(index.clone());
+        let index = uploader.submit_frame(shared, encoder);
         self.frame += 1;
         self.frame_begun = false;
         (report, Some(index))
@@ -559,10 +710,11 @@ impl WindowRenderer {
             route: Some(self.uploader.route()),
             frames: self.frame - 1,
             upload: self.uploader.stats(),
-            store: self.store.stats,
-            resync_requests: self.resync_requests,
+            store: self.store.stats(),
+            resync_requests: self.store.resync.requests,
             row_errors: self.rows.out_of_range + self.rows.depth_exceeded,
             invalid_gpu_times: self.timer.as_ref().map_or(0, GpuTimer::invalid),
+            lock: self.uploader.lock_waits(),
         }
     }
 
