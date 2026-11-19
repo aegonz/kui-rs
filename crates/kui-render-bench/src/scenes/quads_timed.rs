@@ -83,8 +83,12 @@ pub static SCENES: &[SceneEntry] = &[
     },
 ];
 
+/// The rounded-quad scene's grid; the bar check states it as the scene's
+/// label ([`crate::recorded::run_scene`]).
+pub const ROUNDED_GRID: GridSize = GridSize::K145;
+
 fn rounded() -> Box<dyn SceneGrid> {
-    Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded))
+    Box::new(QuadGrid::with_style(ROUNDED_GRID, QuadStyle::Rounded))
 }
 
 struct GridScene {

@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::measure::clock::ClockLabel;
 use crate::report::RunReport;
-use crate::scenes::quads::{self, GridSize};
+use crate::scenes::{quads, quads_timed};
 
 /// The scene the bars read: the recorded row's scene, drawn by the new
 /// renderer.
@@ -106,10 +106,10 @@ pub fn row_scene(row: &Value) -> Option<SceneLabel> {
     })
 }
 
-/// A [`BAR_SCENE`] run's scene label: the scene's grid, corner and scale,
-/// and the target the run drew into.
+/// A [`BAR_SCENE`] run's scene label: the grid, corner and scale the scene
+/// is built from (the same constants), and the target the run drew into.
 pub fn run_scene(run: &RunReport) -> SceneLabel {
-    let (w, h) = GridSize::K145.dims();
+    let (w, h) = quads_timed::ROUNDED_GRID.dims();
     SceneLabel {
         grid: [w.into(), h.into()],
         corner_radius_pt: f64::from(quads::ROUNDED_RADIUS_PT),
@@ -371,7 +371,7 @@ mod tests {
         );
     }
 
-    /// F-73: a planted probe that disagrees with its run's other probe
+    /// A planted probe that disagrees with its run's other probe
     /// makes that run `unknown`, and the bar refuses the session.
     #[test]
     fn the_bar_refuses_a_run_whose_probes_disagree() {

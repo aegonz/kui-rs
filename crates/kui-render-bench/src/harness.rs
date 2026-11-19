@@ -20,7 +20,7 @@ use crate::measure::clock::Probe;
 use crate::measure::pace::{Effective, Pace, Pacer, Start};
 use crate::measure::timing::{FrameGpu, PassTimer, Placement, ReadRoute};
 use crate::preflight::{UtilSample, UtilSampler};
-use crate::wake::cpu::{self, CoreLayout, ThreadCounts};
+use crate::wake::cpu::{self, CoreLayout, Qos, ThreadCounts};
 use crate::wake::{Arm, WakeResult, WakeSpec};
 
 /// CPU phases a frame may mark.
@@ -197,14 +197,18 @@ impl<'a> FrameCx<'a> {
 }
 
 /// The scheduling class the run thread asks for before its frames (the
-/// wake-cost study's E1 compares the two; [`crate::wake`]).
+/// wake study compares them; [`crate::wake`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThreadClass {
     /// `QOS_CLASS_USER_INTERACTIVE`, as the product's frame-path threads
     /// and the prototype's headless run ask.
     UserInteractive,
+    /// `QOS_CLASS_DEFAULT`, what a thread the process spawns starts at.
+    Default,
+    /// `QOS_CLASS_UTILITY`.
+    Utility,
     /// No call: the class the process gave the thread, as the acceptance
-    /// run has.
+    /// run has (a command-line process's main thread is user-interactive).
     Inherit,
 }
 
@@ -212,7 +216,19 @@ impl ThreadClass {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::UserInteractive => "user-interactive",
+            Self::Default => "default",
+            Self::Utility => "utility",
             Self::Inherit => "inherit",
+        }
+    }
+
+    /// The class asked for; `None` for [`Self::Inherit`].
+    pub const fn qos(self) -> Option<Qos> {
+        match self {
+            Self::UserInteractive => Some(Qos::UserInteractive),
+            Self::Default => Some(Qos::Default),
+            Self::Utility => Some(Qos::Utility),
+            Self::Inherit => None,
         }
     }
 }
@@ -268,6 +284,8 @@ pub struct FrameRec {
     /// From the frame's start to the end of its settle: with
     /// [`Self::late_us`], whether it ended past the next slot.
     pub busy_us: f32,
+    /// How long the wait spun before the slot ([`WakeSpec::spin_before`]).
+    pub spin_us: f32,
 }
 
 /// A quiet-time lock's state when a run started.
@@ -313,8 +331,6 @@ pub struct RunResult {
     pub wake: WakeResult,
     /// The core layout, read when frames recorded their cores.
     pub layout: Option<CoreLayout>,
-    /// Paced waits that ended by spinning ([`WakeSpec::spin_before`]).
-    pub spun: u64,
 }
 
 impl RunResult {
@@ -450,9 +466,9 @@ impl Loop {
     }
 
     /// Frame `f` at scene time `time`, started at `next`, then its record.
-    /// The arm's frame starts as the wait returns (E6's interval opens at
-    /// the slot) and ends after the scene's frame call. Returns when the
-    /// call started.
+    /// The arm's frame starts as the wait returns (a work interval opens,
+    /// starting at the slot) and ends after the scene's frame call. Returns
+    /// when the call started.
     fn frame(
         &mut self,
         scene: &mut dyn Scene,
@@ -462,9 +478,9 @@ impl Loop {
         arm: &mut Arm,
         counters: bool,
     ) -> Instant {
-        let Start { at, late } = next;
+        let Start { at, late, spun } = next;
         let core = if counters { cpu::core() } else { None };
-        arm.frame_start();
+        arm.frame_start(late);
         let before = Snapshot::now();
         self.claim_slot(f);
         let counts_before = if counters { ThreadCounts::now() } else { None };
@@ -501,6 +517,7 @@ impl Loop {
         rec.frame_us = us(elapsed.saturating_sub(measure));
         rec.measure_us = us(measure);
         rec.late_us = us(late);
+        rec.spin_us = us(spun);
         rec.submit_us = submit_us;
         rec.core = core;
         rec.counts = counts;
@@ -546,7 +563,7 @@ impl Loop {
 /// ([`RunSpec::wake`]) are set up before the warm-up and taken down after
 /// the last frame, on this thread.
 pub fn run(scene: &mut dyn Scene, spec: &RunSpec, mut probe: Option<&mut Probe>) -> RunResult {
-    let (class_seen, layout) = set_up_thread(spec);
+    let (class_seen, class_error, layout) = set_up_thread(spec);
     let counters = spec.wake.counters;
     let (device, queue) = (scene.device().clone(), scene.queue().clone());
     let passes = scene.passes();
@@ -600,7 +617,8 @@ pub fn run(scene: &mut dyn Scene, spec: &RunSpec, mut probe: Option<&mut Probe>)
         starts.push(state.frame(scene, f, time, next, &mut arm, counters));
     }
     let effective = pacer.effective();
-    let wake = arm.finish();
+    let mut wake = arm.finish();
+    wake.errors.extend(class_error);
     // Stopped now, joined after the probe: a reading in flight must not
     // delay the probe of the clock state the frames ended in.
     if let Some(sampler) = &sampler {
@@ -635,7 +653,6 @@ pub fn run(scene: &mut dyn Scene, spec: &RunSpec, mut probe: Option<&mut Probe>)
         class_seen,
         wake,
         layout,
-        spun: pacer.spun(),
     }
 }
 
@@ -678,30 +695,24 @@ fn wait_for(device: &wgpu::Device, index: wgpu::SubmissionIndex) {
     });
 }
 
-/// Ask for `spec.thread`'s class on the calling thread; the class the
-/// kernel gave it, and the core layout when an arm reports cores.
-fn set_up_thread(spec: &RunSpec) -> (&'static str, Option<CoreLayout>) {
-    match spec.thread {
-        ThreadClass::UserInteractive => user_interactive(),
-        ThreadClass::Inherit => {}
-    }
+/// Ask for `spec.thread`'s class on the calling thread: the class the
+/// kernel gave it, an error when that is not the class asked for, and the
+/// core layout when an arm reports cores. A thread an earlier run's
+/// time-constraint policy left without a class cannot take one again (the
+/// kernel's rule, [`crate::wake::time_constraint`]); under a policy arm
+/// that is no error, since the policy replaces the class for the frames.
+fn set_up_thread(spec: &RunSpec) -> (&'static str, Option<String>, Option<CoreLayout>) {
+    let asked = spec.thread.qos();
+    let status = asked.map(Qos::set_self);
+    let seen = cpu::kernel_qos_name();
+    let policy_arm = spec.wake.time_constraint || spec.wake.work_interval.is_some();
+    let error = asked
+        .filter(|q| seen != q.as_str() && !(policy_arm && seen == "unspecified"))
+        .map(|q| format!("asked for {} ({status:?}), runs at {seen}", q.as_str()));
     let layout = (spec.wake.counters || spec.wake.side_work.is_some())
         .then(CoreLayout::read)
         .flatten();
-    (cpu::kernel_qos_name(), layout)
-}
-
-/// Run the calling thread at user-interactive QoS ([`ThreadClass`]), as the
-/// product's drawing thread and the prototype's headless run do, so a
-/// loaded machine delays its wake-ups no more than it delays theirs. Once
-/// per run, off the frame path; a failure leaves the thread as it was.
-fn user_interactive() {
-    #[cfg(target_os = "macos")]
-    // SAFETY: changes only the calling thread's QoS class; no pointers.
-    unsafe {
-        let _ =
-            libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
-    }
+    (seen, error, layout)
 }
 
 /// Run the calling thread at utility QoS: the utilisation sampler's thread,
@@ -745,4 +756,55 @@ pub fn lock_states() -> Vec<LockState> {
             }
         })
         .collect()
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    fn spec(thread: ThreadClass, wake: WakeSpec) -> RunSpec {
+        RunSpec {
+            pace: Pace::hz(120.0),
+            mode: Mode::Wait,
+            frames: 1,
+            warmup: 0,
+            placement: Placement::AfterCompletion,
+            thread,
+            gpu_util_during: false,
+            wake,
+        }
+    }
+
+    /// The class asked for is the class the kernel gives, or an arm error;
+    /// a thread an earlier time-constraint run left without a class is no
+    /// error under a policy arm only.
+    #[test]
+    fn a_class_the_kernel_does_not_give_is_an_arm_error() {
+        std::thread::spawn(|| {
+            let none = WakeSpec::default();
+            let error = |thread| set_up_thread(&spec(thread, none)).1;
+            assert_eq!(error(ThreadClass::Default), None);
+            assert_eq!(cpu::kernel_qos_name(), "default");
+            assert_eq!(error(ThreadClass::UserInteractive), None);
+            let mut policy =
+                crate::wake::time_constraint::apply(Duration::from_millis(8)).expect("policy");
+            assert!(policy.restore().expect("restore").policy);
+            let refused = error(ThreadClass::UserInteractive).expect("an arm error");
+            assert!(
+                refused.contains("asked for user-interactive") && refused.contains("unspecified"),
+                "{refused}"
+            );
+            assert_eq!(error(ThreadClass::Inherit), None);
+            let policy_arm = WakeSpec {
+                time_constraint: true,
+                ..WakeSpec::default()
+            };
+            assert_eq!(
+                set_up_thread(&spec(ThreadClass::UserInteractive, policy_arm)).1,
+                None
+            );
+        })
+        .join()
+        .expect("class thread");
+    }
 }

@@ -170,32 +170,40 @@ pub struct ClusterShare {
 pub struct WakeRows {
     /// The arm ([`crate::wake::WakeSpec::label`]).
     pub arm: String,
-    /// E4: a ramp-time arm; its frames are not the product's.
+    /// A ramp-time arm (a spin before the slot); its frames are not the
+    /// product's.
     pub not_for_product: bool,
     /// The kernel's class for the run thread after its class call.
     pub class_seen: &'static str,
     /// The renderer's part of the frame: the frame call less the app's
-    /// `delta` phase, as R1a's acceptance run times it.
+    /// `delta` phase, as the acceptance run times it.
     pub frame_cpu_us: Option<Stat>,
     pub poll_us: Option<Stat>,
     /// The `apply` phase: the upload, on a tick scene.
     pub upload_us: Option<Stat>,
-    /// E5: how late each frame started after its slot.
+    /// How late each frame started after its slot.
     pub start_late_us: Option<Stat>,
-    /// Paced frames that ended past the next slot.
+    /// Paced frames whose lateness plus busy time (to the end of the
+    /// settle) passed the period. In `--mode wait` the busy time includes
+    /// the wait for the GPU, so the count is comparable with the
+    /// acceptance run's CPU-only count in `--mode free` only.
     pub late_frames: u64,
-    /// E2, over the frame call: instructions, cycles, and cycles per µs of
-    /// the call's wall time (MHz).
+    /// With counters, over the frame call: instructions, cycles, and
+    /// cycles per µs of the call's wall time (MHz). The MHz is a lower
+    /// bound: time the call spent blocked or preempted counts, cycles do
+    /// not.
     pub instructions: Option<Stat>,
     pub cycles: Option<Stat>,
     pub mhz: Option<Stat>,
-    /// E2: frames by the core and the cluster they started on.
+    /// With counters: frames by the core and the cluster they started on.
     pub frame_cores: Vec<u64>,
     pub clusters: Vec<ClusterShare>,
-    /// E7: the busy thread's readings by cluster.
+    /// With side work: the busy thread's readings by cluster.
     pub side_clusters: Vec<ClusterShare>,
-    /// E4: waits that ended by spinning.
+    /// With a spin before the slot: measured waits that spun (a sleep that
+    /// woke after the slot spins nothing), and the spin each wait did.
     pub spun: u64,
+    pub spin_us: Option<Stat>,
     pub layout: Option<CoreLayout>,
     #[serde(flatten)]
     pub arms: WakeResult,
@@ -266,7 +274,13 @@ fn wake_rows(run: &RunResult, kept: &[&FrameRec], cpu_us: &BTreeMap<String, Stat
         clusters: cluster_shares(run.layout.as_ref(), &frame_cores),
         frame_cores,
         side_clusters: cluster_shares(run.layout.as_ref(), side),
-        spun: run.spun,
+        spun: kept.iter().filter(|r| r.spin_us > 0.0).count() as u64,
+        spin_us: run
+            .spec
+            .wake
+            .not_for_product()
+            .then(|| Stat::of(kept.iter().map(|r| f64::from(r.spin_us))))
+            .flatten(),
         layout: run.layout.clone(),
         arms: run.wake.clone(),
     }
@@ -404,12 +418,17 @@ pub fn summarize(scene: &str, run: &RunResult, targets: Targets) -> RunReport {
 /// Label every run's clock state.
 ///
 /// Each run is read against the same scene's back-to-back run (same mode
-/// and format) and the session's fastest probe; a session without contrast
-/// labels every run `inconclusive` ([`clock::session_reference`]), except a
-/// run whose own probes disagree or are missing, which stays `unknown`.
+/// and format; only a valid one with agreeing probes) and the session's
+/// fastest probe, both from runs whose own probes agree; a session without
+/// contrast labels every run `inconclusive` ([`clock::session_reference`]),
+/// except a run whose own probes disagree or are missing, which stays
+/// `unknown`.
 pub fn label_clocks(runs: &mut [RunReport]) {
+    let agree =
+        |r: &RunReport| clock::probes_agree(r.clock.probe_before_us, r.clock.probe_after_us);
     let (probe_ref, contrast) = clock::session_reference(
         runs.iter()
+            .filter(|r| agree(r))
             .flat_map(|r| [r.clock.probe_before_us, r.clock.probe_after_us])
             .flatten(),
     );
@@ -420,7 +439,7 @@ pub fn label_clocks(runs: &mut [RunReport]) {
     let b2b: Vec<(usize, Option<f64>, Option<f64>)> = runs
         .iter()
         .enumerate()
-        .filter(|(_, r)| r.pace == "back-to-back")
+        .filter(|(_, r)| r.pace == "back-to-back" && r.valid && agree(r))
         .map(|(i, r)| (i, p50(r), r.clock.probe_after_us))
         .collect();
     for i in 0..runs.len() {
@@ -486,8 +505,8 @@ pub fn wake_line(r: &RunReport) -> String {
     };
     format!(
         "wake arm={} scene={} pace={} frames={} valid={} frame_cpu_us={} poll_us={} \
-         upload_us_p50={} late_frames={} start_late_us={} instructions_p50={} cycles_p50={} \
-         mhz_p50={} clusters={} side={} class={}/{}/{} errors={}{}",
+         upload_us_p50={} late_frames={} start_late_us={} spin_us={} spun={} instructions_p50={} \
+         cycles_p50={} mhz_p50={} clusters={} side={} class={}/{}/{} errors={}{}",
         w.arm,
         r.scene,
         r.target_hz
@@ -500,6 +519,8 @@ pub fn wake_line(r: &RunReport) -> String {
             .map_or_else(|| "-".to_owned(), |s| format!("{:.2}", s.p50)),
         w.late_frames,
         pair(w.start_late_us, 1),
+        pair(w.spin_us, 1),
+        w.spun,
         p50(w.instructions),
         p50(w.cycles),
         p50(w.mhz),
@@ -662,7 +683,7 @@ pub(crate) mod planted {
 mod tests {
     use super::*;
 
-    /// F-73 through the session: a planted probe before one back-to-back
+    /// Through the session: a planted probe before one back-to-back
     /// run disagrees with its probe after, and that run alone reads
     /// `unknown`; the session's other runs keep their labels.
     #[test]
@@ -686,6 +707,47 @@ mod tests {
         label_clocks(&mut runs);
         assert_eq!(runs[0].clock.label, "inconclusive");
         assert_eq!(runs[1].clock.label, "unknown");
+    }
+
+    /// The disagreeing run's readings set neither the reference nor the
+    /// contrast, and a paced run is not read against an unknown
+    /// back-to-back run.
+    #[test]
+    fn a_planted_odd_probe_relabels_no_other_run() {
+        let labels = |runs: &mut Vec<RunReport>| {
+            label_clocks(runs);
+            runs.iter().map(|r| r.clock.label).collect::<Vec<_>>()
+        };
+        // A fast odd reading would be the reference, and the others low.
+        let mut runs = vec![
+            planted::run("a", "back-to-back", 0.5, (8.0, 8.1)),
+            planted::run("a", "paced", 0.6, (8.1, 8.0)),
+            planted::run("b", "back-to-back", 0.5, (4.0, 8.0)),
+        ];
+        assert_eq!(
+            labels(&mut runs),
+            ["inconclusive", "inconclusive", "unknown"]
+        );
+        assert_eq!(runs[0].clock.probe_ref_us, Some(8.0));
+        // A slow odd reading would give a flat session contrast.
+        let mut runs = vec![
+            planted::run("a", "back-to-back", 0.5, (8.0, 8.1)),
+            planted::run("a", "paced", 0.6, (8.1, 8.0)),
+            planted::run("b", "back-to-back", 0.5, (8.0, 20.0)),
+        ];
+        assert_eq!(
+            labels(&mut runs),
+            ["inconclusive", "inconclusive", "unknown"]
+        );
+        // With contrast, a paced run whose back-to-back run is unknown has
+        // no run ratio: inconclusive, not low.
+        let mut runs = vec![
+            planted::run("a", "back-to-back", 0.5, (8.0, 30.0)),
+            planted::run("a", "paced", 1.0, (24.0, 25.0)),
+            planted::run("b", "back-to-back", 0.5, (8.0, 8.1)),
+        ];
+        assert_eq!(labels(&mut runs), ["unknown", "inconclusive", "high"]);
+        assert_eq!(runs[1].clock.ratio_to_back_to_back, None);
     }
 
     #[test]

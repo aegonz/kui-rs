@@ -510,11 +510,13 @@ fn the_bar_check_refuses_with_exit_code_five() {
 }
 
 /// Each wake arm runs on a light paced scene, prints its row and puts the
-/// thread back: no arm errors, counters read, the spin counted.
+/// thread back: no arm errors, the class asked for, counters read, the spin
+/// reported.
 #[test]
 fn the_wake_arms_run_and_report_their_rows() {
-    let arms: [&[&str]; 5] = [
+    let arms: [&[&str]; 6] = [
         &["--thread-class", "inherit"],
+        &["--thread-class", "default", "--counters"],
         &["--counters"],
         &["--time-constraint", "--counters"],
         &["--spin-before-us", "200", "--work-interval"],
@@ -580,8 +582,16 @@ fn the_wake_arms_run_and_report_their_rows() {
         }
         if arm.contains(&"--work-interval") {
             assert_eq!(wake["interval_errors"], 0, "{wake}");
-            assert!(wake["spun"].as_u64().is_some_and(|n| n >= 60), "{wake}");
+            assert!(row.contains("work-interval-2000us"), "{row}");
+            // The spin done is reported for every frame; whether a wait
+            // spun depends on how late its sleep woke.
+            assert_eq!(wake["spin_us"]["n"], 60, "{wake}");
+            assert!(wake["spun"].as_u64().is_some_and(|n| n <= 60), "{wake}");
             assert!(row.contains("NOT-FOR-PRODUCT"), "{row}");
+        }
+        if arm.contains(&"default") {
+            assert_eq!(wake["class_seen"], "default", "{wake}");
+            assert!(row.contains("class=default/default/default"), "{row}");
         }
         if arm.contains(&"--side-work") {
             assert_eq!(wake["side"]["class_seen"], "background", "{wake}");
@@ -594,10 +604,12 @@ fn the_wake_arms_run_and_report_their_rows() {
             assert_eq!(wake["arm"], "inherit", "{wake}");
         }
     }
-    // E4 is a paced arm and fits inside the period.
+    // A spin before the slot is a paced arm's and fits inside the period.
+    // So does a work interval's deadline.
     for bad in [
         &["--spin-before-us", "9000"][..],
         &["--spin-before-us", "50", "--pace", "both"],
+        &["--work-interval", "--work-interval-deadline-us", "0"],
     ] {
         let mut args = vec!["run", "--scene", "quads/1k/tick"];
         args.extend_from_slice(bad);

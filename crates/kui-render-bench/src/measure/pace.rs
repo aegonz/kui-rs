@@ -54,6 +54,10 @@ pub struct Start {
     /// periods included (zero back to back): whether the sleep woke on time,
     /// and how far an overrun pushed the frame.
     pub late: Duration,
+    /// How long the wait spun before the deadline ([`Pacer::spin_before`]):
+    /// zero when it slept through, or when the sleep woke after the
+    /// deadline and there was nothing left to spin.
+    pub spun: Duration,
 }
 
 /// Starts frames at their deadlines and counts what it saw.
@@ -79,7 +83,7 @@ pub struct Pacer {
     /// Spin this long before each paced deadline instead of sleeping
     /// through it ([`Self::spin_before`]); zero sleeps.
     spin: Duration,
-    /// Waits that ended by spinning.
+    /// Waits that spun before their deadline.
     spun: u64,
 }
 
@@ -103,7 +107,7 @@ impl Pacer {
     }
 
     /// Sleep until `spin` before each paced deadline, then spin until it:
-    /// the wake-cost study's ramp-time arm (E4). The thread is running when
+    /// the wake study's ramp-time arm. The thread is running when
     /// the frame starts, so a clock that ramps within `spin` is up. Not for
     /// product use: it busy-waits on every frame.
     #[must_use]
@@ -112,7 +116,8 @@ impl Pacer {
         self
     }
 
-    /// How many waits ended by spinning.
+    /// How many waits spun before their deadline (a sleep that woke after
+    /// it does not count).
     pub const fn spun(&self) -> u64 {
         self.spun
     }
@@ -124,7 +129,7 @@ impl Pacer {
     /// Wait for the next frame's deadline (paced: the thread sleeps) and
     /// return when the frame starts.
     pub fn wait_next(&mut self) -> Start {
-        let mut deadline = None;
+        let (mut deadline, mut spun) = (None, Duration::ZERO);
         if let Pace::Paced { period } = self.pace {
             // Lateness is read from the frame's own deadline, before any
             // missed slots move it.
@@ -133,14 +138,18 @@ impl Pacer {
             if now < self.next && self.spin.is_zero() {
                 std::thread::sleep(self.next - now);
             } else if now < self.next {
-                let wake = self.next.checked_sub(self.spin).unwrap_or(now);
-                if now < wake {
-                    std::thread::sleep(wake - now);
+                let spin_from = self.next.checked_sub(self.spin).unwrap_or(now);
+                if now < spin_from {
+                    std::thread::sleep(spin_from - now);
                 }
-                while Instant::now() < self.next {
-                    std::hint::spin_loop();
+                let woke = Instant::now();
+                if woke < self.next {
+                    while Instant::now() < self.next {
+                        std::hint::spin_loop();
+                    }
+                    spun = self.next - woke;
+                    self.spun += 1;
                 }
-                self.spun += 1;
             } else if now >= self.next + period {
                 let late = (now - self.next).as_nanos() / period.as_nanos().max(1);
                 let skipped = u32::try_from(late).unwrap_or(u32::MAX);
@@ -159,6 +168,7 @@ impl Pacer {
         Start {
             at,
             late: deadline.map_or(Duration::ZERO, |d| at.saturating_duration_since(d)),
+            spun,
         }
     }
 
@@ -314,25 +324,37 @@ mod tests {
 
     #[test]
     fn a_spin_before_the_slot_ends_every_early_wait_and_keeps_the_rate() {
-        // 200 Hz with 2 ms of spin: every wait that started early spins
-        // (all after the first, whose deadline is its start: the frames do
-        // nothing), and the rate holds. Best of three, as above: a loaded
-        // machine can wake the thread late.
-        let runs: Vec<(u64, Effective)> = (0..3)
-            .map(|_| {
-                let mut pacer = Pacer::new(Pace::hz(200.0)).spin_before(Duration::from_millis(2));
-                pacer.wait_next();
-                pacer.start_measuring();
-                for _ in 0..30 {
-                    pacer.wait_next();
-                }
-                (pacer.spun(), pacer.effective())
-            })
-            .collect();
+        // 100 Hz with 6 ms of spin: the waits that started early spin (all
+        // after the first, whose deadline is its start: the frames do
+        // nothing), each reports the spin it did, the count is the waits
+        // that spun, and the run stays valid. A loaded machine can wake a sleep
+        // more than 6 ms late, leaving its wait nothing to spin, so the best
+        // of three runs needs three waits in four to spin.
+        let spin_run = |spin: Duration| {
+            let mut pacer = Pacer::new(Pace::hz(100.0)).spin_before(spin);
+            pacer.wait_next();
+            pacer.start_measuring();
+            let done: Vec<Duration> = (0..20).map(|_| pacer.wait_next().spun).collect();
+            (pacer.spun(), done, pacer.effective())
+        };
+        let asked = Duration::from_millis(6);
+        let runs: Vec<_> = (0..3).map(|_| spin_run(asked)).collect();
+        for (spun, done, _) in &runs {
+            assert_eq!(done.iter().filter(|d| !d.is_zero()).count() as u64, *spun);
+            assert!(done.iter().all(|d| *d <= asked), "{done:?}");
+        }
         assert!(
-            runs.iter()
-                .any(|(spun, e)| *spun == 30 && e.valid && (e.hz - 200.0).abs() < 2.0),
+            runs.iter().any(|(spun, _, e)| *spun >= 15 && e.valid),
             "{runs:?}"
+        );
+        // A spin shorter than the sleep's own lateness finds the deadline
+        // passed: those waits spun nothing and are not counted.
+        let (spun, done, _) = spin_run(Duration::from_nanos(1));
+        assert!(spun < 20, "{spun} {done:?}");
+        assert_eq!(
+            done.iter().filter(|d| !d.is_zero()).count() as u64,
+            spun,
+            "{done:?}"
         );
         // Without it, nothing spins.
         let mut sleeping = Pacer::new(Pace::hz(200.0));

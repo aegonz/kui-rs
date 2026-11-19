@@ -1,6 +1,6 @@
-//! E3: the time-constraint (real-time) scheduling policy on the run
-//! thread, set for one run and put back after it. Bench use only: whether
-//! the product ships it is decided after the quiet run (HS-1).
+//! The time-constraint (real-time) scheduling policy on the run thread,
+//! set for one run and put back after it. Bench use only: whether the
+//! product ships it is decided after the quiet run.
 //!
 //! `thread_policy_set(THREAD_TIME_CONSTRAINT_POLICY)` with the paced
 //! period, [`COMPUTATION`] and [`CONSTRAINT`], in Mach absolute time units.
@@ -16,8 +16,10 @@
 //! process that takes the policy on its main thread runs its later work
 //! without a class.
 //!
-//! A thread that overruns its computation is demoted to timeshare by the
-//! kernel; [`Applied::held`] reads whether the policy still holds.
+//! [`Applied::reads_back`] reads whether the policy still reads back. It
+//! does not detect an overrun: a thread with this policy that spun for
+//! 2.5 s without yielding still read it back, so whether the kernel
+//! demoted the thread for a while is not visible here.
 
 use std::marker::PhantomData;
 use std::time::Duration;
@@ -218,9 +220,9 @@ pub fn apply(period: Duration) -> Result<Applied, String> {
 }
 
 impl Applied {
-    /// Whether the thread still runs under the policy set (an overrun
-    /// demotes it to timeshare).
-    pub fn held(&self) -> bool {
+    /// Whether the thread's policy still reads back as the one set (not
+    /// whether an overrun demoted it; see the module doc).
+    pub fn reads_back(&self) -> bool {
         current().is_ok_and(|p| p == Some(self.policy))
     }
 
@@ -283,7 +285,7 @@ mod tests {
                 assert_eq!(now, applied.policy);
                 assert_eq!(u64::from(now.period), ticks(period));
                 assert!(now.computation < now.constraint && now.constraint < now.period);
-                assert!(applied.held());
+                assert!(applied.reads_back());
                 assert_eq!(
                     cpu::kernel_qos_name(),
                     "unspecified",
@@ -304,7 +306,7 @@ mod tests {
                     "a second call reads the first"
                 );
                 assert_eq!(current(), Ok(None), "timeshare again");
-                assert!(!applied.held());
+                assert!(!applied.reads_back());
                 assert_eq!(cpu::kernel_qos_name(), "unspecified");
                 assert_eq!(Qos::UserInteractive.set_self(), Err(libc::EPERM));
             })

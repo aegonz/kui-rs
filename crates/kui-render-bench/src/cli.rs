@@ -8,8 +8,8 @@
 //! rows only); 4 the preflight refused a locked screen or a busy idle GPU;
 //! 5 the bar check refused the session (an INVALID run, an `unknown` clock
 //! label or a scene label that differs from the recorded row's; the reason
-//! is printed). `acceptance` keeps R1a's codes: 0 done, 2 no adapter. `ab`
-//! has the timing check's: 0 pass, 1 a regression, 2 the measurement
+//! is printed). `acceptance` keeps its own codes: 0 done, 2 no adapter.
+//! `ab` has the timing check's: 0 pass, 1 a regression, 2 the measurement
 //! failed, 3 a person decides.
 //!
 //! The wake-cost study's arms ([`crate::wake`]) are flags of `run`, and
@@ -122,9 +122,13 @@ enum ResolveArg {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum ThreadClassArg {
-    /// The product's frame threads' class (the default; E1).
+    /// The product's frame threads' class (the default).
     UserInteractive,
-    /// No call: the process's own class, as the acceptance run has.
+    /// The class a thread the process spawns starts at.
+    Default,
+    Utility,
+    /// No call: the process's own class, as the acceptance run has (a
+    /// command-line process's main thread is user-interactive).
     Inherit,
 }
 
@@ -190,28 +194,39 @@ struct RunArgs {
     /// Where the JSON report goes.
     #[arg(long)]
     json_out: Option<PathBuf>,
-    /// The run thread's scheduling class (E1 compares the two).
+    /// The run thread's scheduling class. A class the kernel does not give
+    /// the thread is an arm error.
     #[arg(long, value_enum, default_value = "user-interactive")]
     thread_class: ThreadClassArg,
-    /// E2: each frame's thread instructions and cycles, the core it starts
-    /// on, and the cluster shares.
+    /// Each frame's thread instructions and cycles, the core it starts on,
+    /// and the cluster shares. The two counter reads sit between the wake
+    /// and the frame's start, so compare arms with this flag on all of them.
     #[arg(long)]
     counters: bool,
-    /// E3: the time-constraint policy on the run thread (the paced period,
+    /// The time-constraint policy on the run thread (the paced period,
     /// 1 ms computation, 2 ms constraint), timeshare again after each run.
     /// The thread's class does not come back (the kernel's rule), so later
     /// runs in the same process start without one.
     #[arg(long)]
     time_constraint: bool,
-    /// E4: spin this many µs before each paced slot instead of sleeping
-    /// through it. Ramp time only: NOT FOR PRODUCT USE.
+    /// Spin this many µs before each paced slot instead of sleeping
+    /// through it (a sleep that wakes after the slot spins nothing; the
+    /// row reports the spin done). Ramp time only: NOT FOR PRODUCT USE.
     #[arg(long, value_name = "US")]
     spin_before_us: Option<u64>,
-    /// E6: an audio work interval per frame (AudioWorkIntervalCreate),
-    /// under E3's policy. Bench use only.
+    /// An audio work interval per frame (AudioWorkIntervalCreate), under
+    /// the time-constraint policy. Bench use only.
     #[arg(long)]
     work_interval: bool,
-    /// E7: one busy thread beside the run thread, at this class.
+    /// The work interval's deadline after the frame's slot, in µs.
+    #[arg(
+        long,
+        value_name = "US",
+        default_value_t = 2_000,
+        requires = "work_interval"
+    )]
+    work_interval_deadline_us: u64,
+    /// One busy thread beside the run thread, at this class.
     #[arg(long, value_enum, value_name = "CLASS")]
     side_work: Option<SideClassArg>,
     /// Refused: this binary is headless only.
@@ -332,6 +347,8 @@ fn run_specs(args: &RunArgs) -> Vec<RunSpec> {
             },
             thread: match args.thread_class {
                 ThreadClassArg::UserInteractive => ThreadClass::UserInteractive,
+                ThreadClassArg::Default => ThreadClass::Default,
+                ThreadClassArg::Utility => ThreadClass::Utility,
                 ThreadClassArg::Inherit => ThreadClass::Inherit,
             },
             gpu_util_during: args.gpu_util_during,
@@ -345,7 +362,9 @@ fn wake_spec(args: &RunArgs) -> WakeSpec {
         counters: args.counters,
         time_constraint: args.time_constraint,
         spin_before: std::time::Duration::from_micros(args.spin_before_us.unwrap_or(0)),
-        work_interval: args.work_interval,
+        work_interval: args
+            .work_interval
+            .then(|| std::time::Duration::from_micros(args.work_interval_deadline_us)),
         side_work: args.side_work.map(|class| match class {
             SideClassArg::UserInitiated => Qos::UserInitiated,
             SideClassArg::Default => Qos::Default,
@@ -382,23 +401,32 @@ fn write_report(
     }
 }
 
-fn run(args: &RunArgs) -> u8 {
+/// The run arguments' own checks, before anything is opened.
+fn check_args(args: &RunArgs) -> Result<(), String> {
     if args.window {
-        eprintln!("error: {WINDOW_REFUSED}");
-        return 1;
+        return Err(WINDOW_REFUSED.to_owned());
     }
     if args.frames == 0 || !(1.0..=1_000.0).contains(&args.hz) {
-        eprintln!("error: --frames must be positive and --hz within 1..=1000");
-        return 1;
+        return Err("--frames must be positive and --hz within 1..=1000".to_owned());
     }
-    if let Some(spin) = args.spin_before_us {
-        let period_us = args.period_us.unwrap_or((1e6 / args.hz) as u64);
-        if spin == 0 || spin >= period_us || args.pace != PaceArg::Paced {
-            eprintln!(
-                "error: --spin-before-us needs --pace paced and 1..{period_us} us (the period)"
-            );
-            return 1;
-        }
+    let period_us = args.period_us.unwrap_or((1e6 / args.hz) as u64);
+    if let Some(spin) = args.spin_before_us
+        && (spin == 0 || spin >= period_us || args.pace != PaceArg::Paced)
+    {
+        return Err(format!(
+            "--spin-before-us needs --pace paced and 1..{period_us} us (the period)"
+        ));
+    }
+    if args.work_interval && args.work_interval_deadline_us == 0 {
+        return Err("--work-interval-deadline-us must be positive".to_owned());
+    }
+    Ok(())
+}
+
+fn run(args: &RunArgs) -> u8 {
+    if let Err(why) = check_args(args) {
+        eprintln!("error: {why}");
+        return 1;
     }
     let mut entries = Vec::new();
     for name in &args.scene {
