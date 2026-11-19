@@ -1,10 +1,9 @@
 //! The renderer bench driver. Headless; exits 2 without a GPU adapter.
 
-use kui_render_bench::alloc::CountingAlloc;
-
 #[global_allocator]
-static ALLOC: CountingAlloc = CountingAlloc;
+static ALLOCATOR: kui_render_bench::regions_alloc::Counting =
+    kui_render_bench::regions_alloc::Counting;
 
-fn main() {
-    std::process::exit(kui_render_bench::acceptance::main(std::env::args().skip(1)));
+fn main() -> std::process::ExitCode {
+    kui_render_bench::cli::main()
 }
