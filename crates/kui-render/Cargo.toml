@@ -1,0 +1,25 @@
+[package]
+name = "kui-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "KUI's renderer: records drawn by vertex pulling from persistently mapped GPU slabs into a retained target"
+license.workspace = true
+repository.workspace = true
+keywords = ["gpu", "renderer", "wgpu", "kui"]
+categories = ["gui", "rendering"]
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+kui-records.workspace = true
+kui-types.workspace = true
+wgpu.workspace = true
+
+[dev-dependencies]
+pollster.workspace = true
+# The noop backend runs the degraded-route test with no GPU.
+wgpu = { workspace = true, features = ["noop"] }

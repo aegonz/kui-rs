@@ -1934,6 +1934,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "kui-render"
+version = "0.32.1"
+dependencies = [
+ "bytemuck",
+ "kui-records",
+ "kui-types",
+ "pollster",
+ "wgpu",
+]
+
+[[package]]
+name = "kui-render-bench"
+version = "0.32.1"
+dependencies = [
+ "criterion",
+ "kui-perf-schema",
+ "kui-records",
+ "kui-render",
+ "pollster",
+ "wgpu",
+]
+
+[[package]]
 name = "kui-table"
 version = "0.32.1"
 dependencies = [
