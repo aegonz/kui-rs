@@ -1,5 +1,9 @@
 [workspace]
 members = ["crates/*", "examples/widget-clock"]
+# vendor/ holds third-party packages patched in below; they are not KUI code.
+# Excluded, they never become members (a path dependency on one would
+# otherwise make it one), so workspace fmt, clippy and lints never reach them.
+exclude = ["vendor"]
 resolver = "3"
 
 [workspace.package]
@@ -173,6 +177,12 @@ block2-06 = { package = "block2", version = "0.6.2" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 criterion = "0.8"
+
+# wgpu-core 30.0.2 with upstream's Device::maintain poll-race fix (gfx-rs/wgpu
+# PR 9958), which no 30.0.x release carries. vendor/wgpu-core/KUI-PATCH.md
+# says what changed and when to delete this entry and the copy.
+[patch.crates-io]
+wgpu-core = { path = "vendor/wgpu-core" }
 
 [workspace.lints.rust]
 warnings = "deny"
