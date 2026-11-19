@@ -127,7 +127,8 @@ pub struct Args {
     /// The window's content size in points.
     #[arg(long, default_value = "1512x917")]
     pub size: Size,
-    /// Run with the screen locked (the preflight refuses it otherwise).
+    /// Run with the screen locked (the preflight refuses it otherwise). The
+    /// window never shows then, so the run is refused at its end.
     #[arg(long)]
     pub allow_locked: bool,
 }

@@ -1,5 +1,5 @@
 //! Where the window goes, and whether a run stayed on the display it named
-//! (F-92; first-light ruling 4): pure decisions, headless.
+//! (a run that did not is refused): pure decisions, headless.
 //!
 //! - [`place`]: the window's frame inside the display's visible frame
 //!   (AppKit's coordinates: origin at the main display's bottom left, y up).
@@ -96,7 +96,7 @@ pub fn inside(window: Rect, display: Rect) -> bool {
         && window.max_y() <= display.max_y()
 }
 
-/// The rate of the display the window is on, in Hz, and the ticks read.
+/// The rate of the display the window is on, in Hz, and the periods read.
 ///
 /// One second over the median native period of the run's display-link
 /// ticks (the view's link follows the screen the view is on); `None` with
@@ -157,7 +157,8 @@ pub struct RateCheck {
     pub expected_hz: Option<f64>,
     /// The display the window is on ([`link_rate_hz`]): it decides.
     pub link_hz: Option<f64>,
-    pub ticks: usize,
+    /// The frames that carried a tick's native period.
+    pub periods: usize,
     pub tolerance: f64,
     /// For the record only: presents over the run's length, and one second
     /// over the median interval between consecutive exact presented times.
@@ -173,48 +174,66 @@ pub struct DisplayCheck {
     /// Where both bounds were read; see `window::BOUNDS_SOURCE`.
     pub bounds_source: &'static str,
     pub display_bounds: Option<Rect>,
-    /// The window's on-screen bounds at the run's end (it is visible from
-    /// its first not-occluded report on).
-    pub window_bounds: Option<Rect>,
+    /// The window at the run's end. Only the end is read: a read at the
+    /// first not-occluded report, during the open animation, gave a rect
+    /// of nearly the window's size shifted 2166 pt sideways, across two
+    /// displays, on a run whose window was where it was put.
+    pub window: WindowRead,
     pub rate: RateCheck,
     /// The one-line reason the run is refused; `None` keeps it.
     pub refused: Option<String>,
 }
 
-/// The run's verdict from the bounds and the rate: `Some(reason)` refuses
-/// it.
+/// What the window server says of the window at the run's end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct WindowRead {
+    /// The window reported visible (and so has a window number).
+    pub visible: bool,
+    /// Its bounds; `None` if the window server has no record of it.
+    pub bounds: Option<Rect>,
+    /// `kCGWindowIsOnscreen`: not on another Space, not minimized.
+    pub onscreen: bool,
+}
+
+/// The run's verdict from the bounds and the rate: `Some(reason)`, every
+/// failed rule in one line, refuses it.
 pub fn verdict(
     display_id: u32,
     display: Option<Rect>,
-    window: Option<Rect>,
+    window: WindowRead,
     rate: &RateCheck,
 ) -> Option<String> {
-    let Some(display) = display else {
-        return Some(format!("display {display_id}'s bounds could not be read"));
-    };
-    let Some(window) = window else {
-        return Some("the window server had no bounds for the window".to_owned());
-    };
-    if !inside(window, display) {
-        return Some(format!(
-            "the window ({window}) is not inside display {display_id} ({display})"
-        ));
+    let mut failed = Vec::new();
+    match (display, window.bounds) {
+        (None, _) => failed.push(format!("display {display_id}'s bounds could not be read")),
+        _ if !window.visible => failed.push("the window never reported visible".to_owned()),
+        (_, None) => failed.push("the window server had no bounds for the window".to_owned()),
+        (Some(display), Some(bounds)) => {
+            if !window.onscreen {
+                failed.push("the window is not on screen".to_owned());
+            }
+            if !inside(bounds, display) {
+                failed.push(format!(
+                    "the window ({bounds}) is not inside display {display_id} ({display})"
+                ));
+            }
+        }
     }
-    let Some(expected) = rate.expected_hz else {
-        return Some(format!(
+    match (rate.expected_hz, rate.link_hz) {
+        (None, _) => failed.push(format!(
             "display {display_id} has no refresh rate to check against"
-        ));
-    };
-    let Some(link) = rate.link_hz else {
-        return Some("no display-link tick to read the window's display rate from".to_owned());
-    };
-    (!rate_within(link, expected)).then(|| {
-        format!(
+        )),
+        (_, None) => {
+            failed.push("no display-link tick to read the window's display rate from".to_owned());
+        }
+        (Some(expected), Some(link)) if !rate_within(link, expected) => failed.push(format!(
             "the window's display refreshes at {link:.1} Hz, more than {:.0} % from display \
              {display_id}'s {expected:.1} Hz",
             RATE_TOLERANCE * 100.0
-        )
-    })
+        )),
+        _ => {}
+    }
+    (!failed.is_empty()).then(|| failed.join("; "))
 }
 
 #[cfg(test)]
@@ -225,15 +244,24 @@ mod tests {
     /// right, sharing the seam at x = 1512.
     const PANEL: Rect = Rect::new(0.0, 0.0, 1512.0, 982.0);
     const RIGHT: Rect = Rect::new(1512.0, 0.0, 2560.0, 1440.0);
-    const ON_RIGHT: Option<Rect> = Some(Rect::new(1512.0, 25.0, 1512.0, 949.0));
-    /// A4's misplaced run: the window on the panel under its menu bar.
-    const MISPLACED: Option<Rect> = Some(Rect::new(0.0, 33.0, 1512.0, 949.0));
+    const ON_RIGHT: WindowRead = seen(Rect::new(1512.0, 25.0, 1512.0, 949.0));
+    /// A misplaced run of the 2026-11-19 sitting: the window on the panel
+    /// under its menu bar.
+    const MISPLACED: WindowRead = seen(Rect::new(0.0, 33.0, 1512.0, 949.0));
+
+    const fn seen(bounds: Rect) -> WindowRead {
+        WindowRead {
+            visible: true,
+            bounds: Some(bounds),
+            onscreen: true,
+        }
+    }
 
     fn rate(expected: Option<f64>, link: Option<f64>) -> RateCheck {
         RateCheck {
             expected_hz: expected,
             link_hz: link,
-            ticks: 600,
+            periods: 600,
             tolerance: RATE_TOLERANCE,
             ..RateCheck::default()
         }
@@ -262,12 +290,15 @@ mod tests {
 
     #[test]
     fn bounds_inside_and_outside() {
-        assert!(inside(MISPLACED.unwrap(), PANEL));
-        assert!(!inside(MISPLACED.unwrap(), RIGHT));
-        assert!(inside(ON_RIGHT.unwrap(), RIGHT));
-        // Off the bottom, and empty.
+        assert!(inside(MISPLACED.bounds.unwrap(), PANEL));
+        assert!(!inside(MISPLACED.bounds.unwrap(), RIGHT));
+        assert!(inside(ON_RIGHT.bounds.unwrap(), RIGHT));
+        // Off the bottom, over the top (a title bar above the display, as
+        // winit's creation position left it), and empty either way.
         assert!(!inside(Rect::new(0.0, 100.0, 1512.0, 949.0), PANEL));
+        assert!(!inside(Rect::new(1512.0, -32.0, 1512.0, 949.0), RIGHT));
         assert!(!inside(Rect::new(10.0, 10.0, 0.0, 10.0), PANEL));
+        assert!(!inside(Rect::new(10.0, 10.0, 10.0, 0.0), PANEL));
     }
 
     #[test]
@@ -293,8 +324,8 @@ mod tests {
         assert!(rate_within(126.0, 120.0));
         assert!(!rate_within(113.9, 120.0));
         assert!(!rate_within(126.1, 120.0));
-        // A4: the panel's link rate on runs named for the 165 Hz and the
-        // 75 Hz display.
+        // The panel's link rate on runs named for the 165 Hz and the 75 Hz
+        // display.
         assert!(!rate_within(120.0, 165.0));
         assert!(!rate_within(120.0, 75.0));
         assert!(!rate_within(120.0, 0.0));
@@ -302,7 +333,7 @@ mod tests {
 
     #[test]
     fn the_link_rate_is_the_median_native_period() {
-        // The DELL's link: 6.057667 ms.
+        // A 165 Hz display's link: 6.057667 ms.
         let (hz, ticks) = link_rate_hz([6_057_667; 50]);
         assert_eq!(ticks, 50);
         assert!((hz.unwrap() - 165.08).abs() < 0.01, "{hz:?}");
@@ -316,8 +347,9 @@ mod tests {
 
     #[test]
     fn a_variable_rate_panel_is_judged_at_its_usual_period() {
-        // ProMotion: the link's period drops to 60 Hz now and then; the
-        // median is still the panel's 120 Hz, and passes.
+        // A link whose period reads 60 Hz now and then (kui-frame holds
+        // the native period at the display's maximum today, so this tests
+        // the median's guard): the median is still 120 Hz, and passes.
         let periods = (0..100).map(|i| if i % 4 == 0 { 16_666_667 } else { 8_333_333 });
         let (hz, _) = link_rate_hz(periods);
         assert!(rate_within(hz.unwrap(), 120.0));
@@ -355,16 +387,37 @@ mod tests {
             verdict(2, display, window, check).unwrap_or_default()
         };
         assert!(refused(None, ON_RIGHT, &good).contains("bounds could not be read"));
-        assert!(refused(Some(RIGHT), None, &good).contains("no bounds"));
+        let never = WindowRead::default();
+        assert!(refused(Some(RIGHT), never, &good).contains("never reported visible"));
+        let unknown = WindowRead {
+            bounds: None,
+            ..ON_RIGHT
+        };
+        assert!(refused(Some(RIGHT), unknown, &good).contains("no bounds"));
+        let hidden = WindowRead {
+            onscreen: false,
+            ..ON_RIGHT
+        };
+        assert!(refused(Some(RIGHT), hidden, &good).contains("not on screen"));
         let off = refused(Some(RIGHT), MISPLACED, &good);
         assert!(off.contains("is not inside display 2"), "{off}");
         // On the right display by its bounds, but the link runs at the
         // panel's rate.
         let panel = refused(Some(RIGHT), ON_RIGHT, &rate(Some(165.0), Some(120.0)));
         assert!(panel.contains("120.0 Hz"), "{panel}");
-        let unknown = refused(Some(RIGHT), ON_RIGHT, &rate(None, Some(165.0)));
-        assert!(unknown.contains("no refresh rate"), "{unknown}");
+        let no_rate = refused(Some(RIGHT), ON_RIGHT, &rate(None, Some(165.0)));
+        assert!(no_rate.contains("no refresh rate"), "{no_rate}");
         let no_ticks = refused(Some(RIGHT), ON_RIGHT, &rate(Some(165.0), None));
         assert!(no_ticks.contains("no display-link tick"), "{no_ticks}");
+    }
+
+    #[test]
+    fn verdict_names_every_failed_rule_in_one_line() {
+        // A misplaced run: outside the named display, and its link at the
+        // panel's rate.
+        let both = verdict(2, Some(RIGHT), MISPLACED, &rate(Some(165.0), Some(120.0))).unwrap();
+        assert!(both.contains("is not inside display 2"), "{both}");
+        assert!(both.contains("refreshes at 120.0 Hz"), "{both}");
+        assert!(!both.contains('\n'), "{both}");
     }
 }
