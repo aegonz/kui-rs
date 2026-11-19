@@ -56,9 +56,11 @@ pub(crate) enum SlabId {
     Rows = 1,
     Palette = 2,
     Quads = 3,
+    Lines = 4,
+    Dashes = 5,
 }
 
-const SLABS: usize = 4;
+const SLABS: usize = 6;
 
 /// A slab: mapped on the product route, plain on the degraded one.
 enum Slab {

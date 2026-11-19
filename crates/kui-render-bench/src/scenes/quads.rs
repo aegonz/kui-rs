@@ -1,5 +1,9 @@
-//! Flat-quad scenes: a grid of one-quad segments over the retained target,
+//! Quad scenes: a grid of one-quad segments over the retained target,
 //! drawn at scale 2, and the deltas that drive it.
+//!
+//! R1a's flat quads are snapped with square corners; the rounded grid is
+//! the scene today's renderer was recorded on (`recorded.rs`): the same
+//! rects, corner radius 1 pt, not snapped.
 //!
 //! - **static**: an empty delta every frame.
 //! - **tick**: 100 single-quad rewrites a frame (4,800 bytes of records),
@@ -14,11 +18,13 @@
 //!   blocks of many size classes are freed and taken side by side.
 
 use kui_records::{
-    DeltaFlags, FrameDelta, Layer, Paint, PaletteEntry, PropId, QuadRec, RowIndex, RowKind,
-    RowLocal, SegmentHeader, SegmentId, flags,
+    DeltaFlags, Footprint, FrameDelta, Layer, Paint, PaletteEntry, PropId, QuadRec, RowIndex,
+    RowKind, RowLocal, SegmentHeader, SegmentId, flags,
 };
 use kui_render::WindowConfig;
 use kui_types::Color;
+
+use super::SceneGrid;
 
 /// The retained target, in device pixels: a 1512 × 982 point window at 2x.
 pub const TARGET: (u32, u32) = (3024, 1964);
@@ -57,6 +63,25 @@ impl GridSize {
     }
 }
 
+/// How a grid's quads are drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuadStyle {
+    /// R1a's: snapped, square corners.
+    Flat,
+    /// Today's renderer's recorded scene: corner radius 1 pt, not snapped.
+    Rounded,
+}
+
+impl QuadStyle {
+    /// The scene family's name in reports and bench IDs.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Flat => "quads",
+            Self::Rounded => "rrect",
+        }
+    }
+}
+
 /// What each frame's delta carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -87,6 +112,7 @@ impl Phase {
 #[derive(Debug, Clone)]
 pub struct QuadGrid {
     size: GridSize,
+    style: QuadStyle,
     quads: Vec<QuadRec>,
     /// How many times each segment draws its quad: 1, 2 in the churn
     /// phase, up to [`MIXED_MAX`] on a mixed grid.
@@ -98,9 +124,14 @@ pub struct QuadGrid {
 }
 
 impl QuadGrid {
-    /// The grid of `size`, half its quads filled from the palette and half
-    /// with literal colours.
+    /// R1a's flat grid of `size`.
     pub fn new(size: GridSize) -> Self {
+        Self::with_style(size, QuadStyle::Flat)
+    }
+
+    /// The grid of `size` drawn in `style`, half its quads filled from the
+    /// palette and half with literal colours.
+    pub fn with_style(size: GridSize, style: QuadStyle) -> Self {
         let (cols, rows) = size.dims();
         let (width, height) = (TARGET.0 as f32 / SCALE, TARGET.1 as f32 / SCALE);
         let (cell_w, cell_h) = (width / cols as f32, height / rows as f32);
@@ -115,7 +146,11 @@ impl QuadGrid {
                 } else {
                     Paint::Literal(color(index as u64))
                 };
-                QuadRec::new(rect, fill, RowIndex::ZERO).with_common_flags(flags::SNAP)
+                let quad = QuadRec::new(rect, fill, RowIndex::ZERO);
+                match style {
+                    QuadStyle::Flat => quad.with_common_flags(flags::SNAP),
+                    QuadStyle::Rounded => quad.with_radii([1.0; 4]),
+                }
             })
             .collect();
         let palette = (0..PALETTE as u64)
@@ -123,6 +158,7 @@ impl QuadGrid {
             .collect();
         Self {
             size,
+            style,
             counts: vec![1; quads.len()],
             mixed: false,
             quads,
@@ -148,6 +184,11 @@ impl QuadGrid {
     /// The scene's size.
     pub const fn size(&self) -> GridSize {
         self.size
+    }
+
+    /// The scene's style.
+    pub const fn style(&self) -> QuadStyle {
+        self.style
     }
 
     /// Quads (one per segment).
@@ -176,14 +217,7 @@ impl QuadGrid {
     }
 
     fn write(&self, delta: &mut FrameDelta, index: usize) {
-        let header = SegmentHeader {
-            id: SegmentId::new(index as u32, 0).expect("a grid index fits"),
-            layer: Layer::Base,
-            root_row: RowIndex::ZERO,
-            order_key: index as u64 * 16,
-            clip_group: 0,
-        };
-        let mut segment = delta.begin_segment(header);
+        let mut segment = delta.begin_segment(header(index));
         let count = usize::from(self.counts[index]);
         if count == 1 {
             segment.push(&self.quads[index..=index]);
@@ -203,15 +237,7 @@ impl QuadGrid {
         for index in 0..self.len() {
             self.write(&mut delta, index);
         }
-        let root = RowLocal::new(None, RowKind::Affine).with_affine([
-            [SCALE, 0.0],
-            [0.0, SCALE],
-            [0.0, 0.0],
-        ]);
-        delta.write_row(PropId::new(0, 0).expect("row 0"), root);
-        delta
-            .write_palette(0, &self.palette)
-            .expect("the palette fits");
+        write_root_and_palette(&mut delta, &self.palette);
         delta
     }
 
@@ -255,11 +281,89 @@ impl QuadGrid {
     }
 
     fn step(&mut self) -> u64 {
-        self.rng ^= self.rng << 13;
-        self.rng ^= self.rng >> 7;
-        self.rng ^= self.rng << 17;
-        self.rng
+        step(&mut self.rng)
     }
+}
+
+impl SceneGrid for QuadGrid {
+    fn family(&self) -> &'static str {
+        self.style.name()
+    }
+
+    fn size_name(&self) -> &'static str {
+        self.size.name()
+    }
+
+    fn records(&self) -> usize {
+        self.len()
+    }
+
+    fn config(&self) -> WindowConfig {
+        Self::config(self)
+    }
+
+    fn full(&self) -> FrameDelta {
+        Self::full(self)
+    }
+
+    fn next(&mut self, phase: Phase, delta: &mut FrameDelta) {
+        Self::next(self, phase, delta);
+    }
+
+    /// Churn on the flat grids only: it draws a segment's quad over itself,
+    /// which leaves a flat quad's picture as it was but not a soft edge's.
+    fn phases(&self) -> &'static [Phase] {
+        match self.style {
+            QuadStyle::Flat => &[Phase::Static, Phase::Tick, Phase::Churn],
+            QuadStyle::Rounded => &[Phase::Static, Phase::Tick],
+        }
+    }
+}
+
+/// The header of grid segment `index`, keyed in index order.
+fn header(index: usize) -> SegmentHeader {
+    SegmentHeader {
+        id: SegmentId::new(index as u32, 0).expect("a grid index fits"),
+        layer: Layer::Base,
+        root_row: RowIndex::ZERO,
+        order_key: index as u64 * 16,
+        clip_group: 0,
+    }
+}
+
+/// The root row at [`SCALE`] and `palette`, into a FULL delta.
+fn write_root_and_palette(delta: &mut FrameDelta, palette: &[PaletteEntry]) {
+    let root =
+        RowLocal::new(None, RowKind::Affine).with_affine([[SCALE, 0.0], [0.0, SCALE], [0.0, 0.0]]);
+    delta.write_row(PropId::new(0, 0).expect("row 0"), root);
+    delta.write_palette(0, palette).expect("the palette fits");
+}
+
+/// Write record `index` of `records` as its own segment.
+pub(crate) fn write_one<R: Footprint>(delta: &mut FrameDelta, records: &[R], index: usize) {
+    let mut segment = delta.begin_segment(header(index));
+    segment.push(&records[index..=index]);
+    segment.finish();
+}
+
+/// A FULL delta of `records`, one per segment, the root row at [`SCALE`]
+/// and `palette`.
+pub(crate) fn full_delta<R: Footprint>(records: &[R], palette: &[PaletteEntry]) -> FrameDelta {
+    let mut delta = FrameDelta::new();
+    delta.flags.insert(DeltaFlags::FULL);
+    for index in 0..records.len() {
+        write_one(&mut delta, records, index);
+    }
+    write_root_and_palette(&mut delta, palette);
+    delta
+}
+
+/// The scenes' fixed generator: one xorshift step.
+pub(crate) fn step(rng: &mut u64) -> u64 {
+    *rng ^= *rng << 13;
+    *rng ^= *rng >> 7;
+    *rng ^= *rng << 17;
+    *rng
 }
 
 /// The record bytes `delta`'s segment writes carry (a superseded write's
@@ -272,7 +376,7 @@ pub fn run_bytes(delta: &FrameDelta) -> u64 {
     runs.map(|run| run.byte_len() as u64).sum()
 }
 
-fn color(seed: u64) -> Color {
+pub(crate) fn color(seed: u64) -> Color {
     let mixed = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40;
     Color::rgb(mixed as u8, (mixed >> 8) as u8, (mixed >> 16) as u8)
 }

@@ -21,7 +21,7 @@ impl Sink for Recorder {
 
 fn config(records: u32, budget_bytes: u64) -> StoreConfig {
     StoreConfig {
-        records: [records],
+        records: [records; DRAWN.len()],
         transient: 64,
         segments: 64,
         runs: 64,

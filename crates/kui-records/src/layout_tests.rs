@@ -13,8 +13,8 @@ use crate::bindings;
 use crate::flags::*;
 use crate::wgsl::{PRELUDE_WGSL, RECORDS_WGSL};
 use crate::{
-    EffectRec, FrameGlobals, GlyphRec, ImageRec, LineRec, Paint32, PaletteEntry, QuadRec,
-    RowResolved, SeriesDrawRec, SlotRef, SpriteRec,
+    DashEntry, EffectRec, FrameGlobals, GlyphRec, ImageRec, LineRec, Paint32, PaletteEntry,
+    QuadRec, RowResolved, SeriesDrawRec, SlotRef, SpriteRec,
 };
 
 /// The scalar kind of a member, as WGSL declares it.
@@ -159,6 +159,7 @@ fn rust_layouts() -> Vec<RustLayout> {
             reserved
         }),
         rust_layout!(PaletteEntry { rgba }),
+        rust_layout!(DashEntry { intervals }),
         rust_layout!(FrameGlobals { viewport }),
     ]
 }
@@ -429,6 +430,7 @@ fn bindings_match_rust() {
         ("kui_palette", bindings::PALETTE, "PaletteEntry"),
         ("kui_quads", bindings::QUADS, "QuadRec"),
         ("kui_lines", bindings::LINES, "LineRec"),
+        ("kui_dashes", bindings::DASHES, "DashEntry"),
         ("kui_glyphs", bindings::GLYPHS, "GlyphRec"),
         ("kui_sprites", bindings::SPRITES, "SpriteRec"),
         ("kui_series_draws", bindings::SERIES_DRAWS, "SeriesDrawRec"),

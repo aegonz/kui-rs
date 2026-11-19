@@ -50,7 +50,7 @@ fn steady_frames_allocate_nothing() {
 /// is read, and it bounds the live bytes.
 #[test]
 fn mixed_churn_allocates_nothing() {
-    let mut run = SceneRun::with_grid(&shared(), QuadGrid::mixed(GridSize::K1), 0);
+    let mut run = SceneRun::with_grid(&shared(), Box::new(QuadGrid::mixed(GridSize::K1)), 0);
     let report = run.phase(Phase::ChurnMixed, Pacing::BackToBack, 2_000);
     eprintln!("{}", report.line());
     assert_eq!(report.own_allocs, 0, "{}", report.line());

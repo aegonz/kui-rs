@@ -27,10 +27,13 @@ pollster.workspace = true
 wgpu.workspace = true
 
 [dev-dependencies]
+image.workspace = true
 # The integration tests use the test-only entry points.
 kui-render = { path = ".", features = ["testing"] }
+# The pixel oracle the kinds are judged against.
+kui-oracle.workspace = true
 kui-types.workspace = true
-# tiny-skia, the pixel oracle.
+# tiny-skia, the flat-quad test's own oracle.
 resvg.workspace = true
 # The noop backend runs the degraded-route test with no GPU.
 wgpu = { workspace = true, features = ["noop"] }

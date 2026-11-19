@@ -19,7 +19,7 @@ pub const PALETTE: u32 = 2;
 pub const QUADS: u32 = 3;
 /// The line slab ([`crate::LineRec`]).
 pub const LINES: u32 = 4;
-/// The dash table.
+/// The dash table ([`crate::DashEntry`], one per dash id).
 pub const DASHES: u32 = 5;
 /// The glyph slab ([`crate::GlyphRec`]).
 pub const GLYPHS: u32 = 6;

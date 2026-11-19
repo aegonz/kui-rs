@@ -14,6 +14,9 @@
 //! The renderer is held apart from the framework: `kui-render` may reach
 //! no KUI crate but `kui-records` and `kui-types` (so neither `kui` nor
 //! `kui-text`), and `kui-render-bench` neither `kui` nor `kui-text`.
+//! `kui-oracle`, the pixel oracle the renderer is judged against, may reach
+//! no KUI crate but `kui-records` and `kui-types`, and no GPU or window
+//! crate: it shares nothing with what it judges.
 //! Dev- and build-dependencies are not followed: they never reach a
 //! consumer's binary.
 
@@ -115,6 +118,37 @@ fn renderer_crates_reach_no_framework_or_text_crate() {
         "renderer crates reach crates they must never depend on (normal dependencies, \
          transitively):\n{}",
         offenders.join("\n")
+    );
+}
+
+#[test]
+fn kui_oracle_reaches_only_records_types_and_no_gpu() {
+    let metadata = cargo_metadata();
+    let names = package_names(&metadata);
+    let graph = normal_edges(&metadata);
+    let closure = closure(&graph, package_id(&names, "kui-oracle"));
+    assert!(
+        closure.iter().any(|id| names[*id] == "tiny-skia"),
+        "`kui-oracle` does not reach tiny-skia in the resolved graph; the gate would \
+         check nothing"
+    );
+    let mut offenders: Vec<&str> = closure
+        .into_iter()
+        .map(|id| names[id].as_str())
+        .filter(|name| {
+            let kui = name.starts_with("kui") && !matches!(*name, "kui-records" | "kui-types");
+            let gpu = matches!(*name, "wgpu" | "winit" | "naga")
+                || name.starts_with("wgpu-")
+                || name.starts_with("objc2");
+            kui || gpu
+        })
+        .collect();
+    offenders.sort_unstable();
+    offenders.dedup();
+    assert!(
+        offenders.is_empty(),
+        "kui-oracle reaches crates it must never depend on (normal dependencies, \
+         transitively): {offenders:?}"
     );
 }
 

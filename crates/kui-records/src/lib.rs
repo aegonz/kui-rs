@@ -24,6 +24,7 @@
 mod arena;
 pub mod bindings;
 mod color;
+mod dash;
 mod delta;
 pub mod f16;
 pub mod flags;
@@ -42,6 +43,7 @@ pub mod wgsl;
 
 pub use arena::AlignedArena;
 pub use color::{Paint, Paint32, PaletteEntry};
+pub use dash::DashEntry;
 pub use delta::{
     ARENA_BUDGET_BYTES, DeltaCapacity, DeltaFlags, FrameDelta, Layer, MixedRows, OrderEdit,
     PaletteRangeError, PaletteWrite, PresentModeRequest, PresentTime, RangeWrite, Riders, RowWrite,

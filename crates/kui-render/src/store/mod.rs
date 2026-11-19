@@ -364,8 +364,10 @@ impl Store {
 
     /// Place a delta's segment writes: their runs, and a block (or a
     /// transient span) per kind. Transient records are copied here; retained
-    /// ones by [`Self::write_records`].
-    pub(crate) fn place(&mut self, delta: &FrameDelta, frame: Frame) {
+    /// ones by [`Self::write_records`]. Returns the drawn records the writes
+    /// hold, by slot: a kind with none has nothing to write.
+    pub(crate) fn place(&mut self, delta: &FrameDelta, frame: Frame) -> [u32; DRAWN.len()] {
+        let mut placed = [0u32; DRAWN.len()];
         for write in delta.segments() {
             let runs = delta.runs_of(write);
             let mut totals = [0u32; DRAWN.len()];
@@ -396,6 +398,7 @@ impl Store {
             self.place_runs(index, runs, drawn);
             for (slot, &need) in totals.iter().enumerate() {
                 self.place_part(index, slot, need, frame);
+                placed[slot] += need;
             }
             for (slot, &need) in totals.iter().enumerate() {
                 if let Place::Transient { first } = self.table.rows()[index].parts[slot].place {
@@ -403,6 +406,7 @@ impl Store {
                 }
             }
         }
+        placed
     }
 
     /// Store a write's drawable runs, noting whether the draw list's ranges

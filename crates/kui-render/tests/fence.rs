@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{Mirror, busy_pass, root_row};
-use kui_records::{FrameDelta, Paint, QuadRec, RowIndex};
+use kui_records::{FrameDelta, Paint, QuadRec, RowIndex, flags};
 use kui_render::DeviceOptions;
 use kui_types::Color;
 
@@ -17,14 +17,18 @@ const SIZE: u32 = 1024;
 /// Enough spinning that frame n is still running when frame n+1 starts.
 const BUSY_ITERATIONS: u32 = 20_000;
 
-/// One segment holding one quad over the whole target.
+/// One segment holding one quad over the whole target, snapped so that its
+/// edges are hard and every pixel is its colour.
 fn one_quad(color: Color) -> Mirror {
     Mirror {
-        segments: vec![vec![QuadRec::new(
-            [0.0, 0.0, SIZE as f32, SIZE as f32],
-            Paint::Literal(color),
-            RowIndex::ZERO,
-        )]],
+        segments: vec![vec![
+            QuadRec::new(
+                [0.0, 0.0, SIZE as f32, SIZE as f32],
+                Paint::Literal(color),
+                RowIndex::ZERO,
+            )
+            .with_common_flags(flags::SNAP),
+        ]],
         keys: vec![0],
         palette: Vec::new(),
         root: root_row(1.0, 0.0, 0.0),

@@ -42,7 +42,7 @@ enum Command {
     Run(RunArgs),
     /// GPU rows of reports.
     Gpu(GpuArgs),
-    /// The renderer's acceptance run over R1a's quad scenes, one line per
+    /// The renderer's acceptance run over the grid scenes, one line per
     /// scene, phase and pacing (its own pacing and timing; `--frames=N`).
     Acceptance {
         /// Passed to the acceptance run.
@@ -403,6 +403,9 @@ fn run(args: &RunArgs) -> u8 {
     report::label_clocks(&mut reports);
     for r in &reports {
         println!("{}", report::line(r));
+    }
+    if let Some(bar) = crate::recorded::bar_line(&reports) {
+        println!("{bar}");
     }
     if status == noadapter::EXIT_NO_TIMESTAMPS {
         eprintln!("{}", noadapter::NO_TIMESTAMPS_LABEL);

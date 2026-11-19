@@ -1,5 +1,8 @@
 //! The renderer's allocation rows for `cargo perfcheck`:
-//! `render/quads_{static,tick}/{1k,145k}/<backend>/{own,wgpu}`.
+//! `render/quads_{static,tick}/{1k,145k}/<backend>/{own,wgpu}` (R1a's flat
+//! quads), and R2a's `render/rrect_dense/<backend>/{own,wgpu}` (145,000
+//! rounded quads) and `render/lines_grid/<backend>/{own,wgpu}` (50,000
+//! chart-grid lines), both ticking: 100 single-record rewrites a frame.
 //!
 //! Each row draws fenced frames (each after the last has completed, so
 //! every write is in place and the counts repeat exactly) and prints one
@@ -22,7 +25,9 @@ use kui_render::regions::AllocRegion;
 use kui_render::{DeviceOptions, DeviceShared, UploadRoute};
 use kui_render_bench::acceptance::SceneRun;
 use kui_render_bench::alloc::{AllocSnapshot, CountingAlloc};
-use kui_render_bench::scenes::quads::{GridSize, Phase};
+use kui_render_bench::scenes::MakeGrid;
+use kui_render_bench::scenes::lines::LineGrid;
+use kui_render_bench::scenes::quads::{GridSize, Phase, QuadGrid, QuadStyle};
 
 #[global_allocator]
 static ALLOC: CountingAlloc = CountingAlloc;
@@ -80,38 +85,67 @@ fn sample(run: &mut SceneRun, phase: Phase, region: AllocRegion) -> AllocTotals 
     }
 }
 
+/// One row: `id` (under `render/`) over `grid`'s `phase` in `region`.
+fn row(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    id: &str,
+    grid: MakeGrid,
+    phase: Phase,
+    region: AllocRegion,
+) {
+    let full_id = format!("render/{id}");
+    // Made on the first call: listing the rows builds nothing.
+    let mut run: Option<SceneRun> = None;
+    group.bench_function(id, move |b| {
+        let run = match &mut run {
+            Some(run) => run,
+            empty => {
+                let mut run = SceneRun::with_grid(shared(), grid(), 0);
+                let totals = sample(&mut run, phase, region);
+                eprintln!(
+                    "{}",
+                    kui_perf_schema::format_alloc_totals_line(&full_id, &totals)
+                );
+                empty.insert(run)
+            }
+        };
+        b.iter_custom(|iters| {
+            let mut elapsed = Duration::ZERO;
+            for _ in 0..iters {
+                run.wait();
+                elapsed += run.frame(phase).cpu;
+            }
+            elapsed
+        });
+    });
+}
+
+const REGIONS: [(AllocRegion, &str); 2] = [(AllocRegion::Own, "own"), (AllocRegion::Wgpu, "wgpu")];
+
 fn render_alloc(c: &mut Criterion) {
     let mut group = c.benchmark_group("render");
-    for size in [GridSize::K1, GridSize::K145] {
+    let sizes: [(GridSize, MakeGrid); 2] = [
+        (GridSize::K1, || Box::new(QuadGrid::new(GridSize::K1))),
+        (GridSize::K145, || Box::new(QuadGrid::new(GridSize::K145))),
+    ];
+    for (size, grid) in sizes {
         for phase in [Phase::Static, Phase::Tick] {
-            for (region, name) in [(AllocRegion::Own, "own"), (AllocRegion::Wgpu, "wgpu")] {
+            for (region, name) in REGIONS {
                 let id = format!("quads_{}/{}/{BACKEND}/{name}", phase.name(), size.name());
-                let full_id = format!("render/{id}");
-                // Made on the first call: listing the rows builds nothing.
-                let mut run: Option<SceneRun> = None;
-                group.bench_function(&id, move |b| {
-                    let run = match &mut run {
-                        Some(run) => run,
-                        empty => {
-                            let mut run = SceneRun::new(shared(), size, 0);
-                            let totals = sample(&mut run, phase, region);
-                            eprintln!(
-                                "{}",
-                                kui_perf_schema::format_alloc_totals_line(&full_id, &totals)
-                            );
-                            empty.insert(run)
-                        }
-                    };
-                    b.iter_custom(|iters| {
-                        let mut elapsed = Duration::ZERO;
-                        for _ in 0..iters {
-                            run.wait();
-                            elapsed += run.frame(phase).cpu;
-                        }
-                        elapsed
-                    });
-                });
+                row(&mut group, &id, grid, phase, region);
             }
+        }
+    }
+    let r2a: [(&str, MakeGrid); 2] = [
+        ("rrect_dense", || {
+            Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded))
+        }),
+        ("lines_grid", || Box::new(LineGrid::new())),
+    ];
+    for (family, grid) in r2a {
+        for (region, name) in REGIONS {
+            let id = format!("{family}/{BACKEND}/{name}");
+            row(&mut group, &id, grid, Phase::Tick, region);
         }
     }
     group.finish();

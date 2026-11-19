@@ -13,7 +13,9 @@
 
 use std::sync::Arc;
 
-use kui_records::{DeltaFlags, FrameDelta, FrameGlobals, PaletteEntry, QuadRec, RowResolved};
+use kui_records::{
+    DashEntry, DeltaFlags, FrameDelta, FrameGlobals, LineRec, PaletteEntry, QuadRec, RowResolved,
+};
 
 use crate::device::{DeviceShared, LockWaits};
 use crate::encode::{self, GpuTimer};
@@ -24,7 +26,7 @@ use crate::store::{Filter, Frame, MAX_RECORDS, Rows, Store, StoreConfig, StoreSt
 use crate::upload::{SlabId, SlabSpec, TextureWrite, UploadRoute, UploadStats, Uploader};
 
 /// Each drawn kind's slab.
-const KIND_SLABS: [SlabId; DRAWN.len()] = [SlabId::Quads];
+const KIND_SLABS: [SlabId; DRAWN.len()] = [SlabId::Quads, SlabId::Lines];
 
 /// The longest a measurement readback waits for the GPU.
 const READBACK_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
@@ -32,12 +34,18 @@ const READBACK_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
 /// Palette slots (the colour word's 16 slot bits).
 const PALETTE_SLOTS: u64 = 1 << 16;
 
+/// The dash table's bytes.
+const DASH_TABLE_BYTES: u64 = size_of::<[DashEntry; DashEntry::TABLE_LEN]>() as u64;
+
 /// A window's capacities, reserved when it is created.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WindowConfig {
     /// Quad records the quad slab retains (48 bytes each); with
     /// `transient_records` at most 2^24.
     pub max_quads: u32,
+    /// Line records the line slab retains (32 bytes each); with
+    /// `transient_records` at most 2^24.
+    pub max_lines: u32,
     /// Records of each kind that its transient region holds, above the
     /// retained ones: segments past the budget draw from there.
     pub transient_records: u32,
@@ -72,17 +80,19 @@ pub struct WindowConfig {
 }
 
 impl Default for WindowConfig {
-    /// About 58 MB of slabs: 1 Mi retained quads (48 MB) and 4,096
-    /// transient ones, 4,096 rows, the 1 MB palette and three 2 MB staging
-    /// regions; the retained blocks' budget is 48 MB, the whole retained
-    /// space, inside the 64 MB per-window store budget. The free queue
-    /// holds 2^18 frees per kind (4 MB of CPU memory), as many as the
-    /// segment indices reserved.
+    /// About 62 MB of slabs: 1 Mi retained quads (48 MB), 128 Ki retained
+    /// lines (4 MB) and 4,096 transient records of each, 4,096 rows, the
+    /// 1 MB palette, the 4 KB dash table and three 2 MB staging regions;
+    /// the retained blocks' budget is 52 MB, the whole retained space,
+    /// inside the 64 MB per-window store budget. The free queue holds 2^18
+    /// frees per kind (4 MB of CPU memory each), as many as the segment
+    /// indices reserved.
     fn default() -> Self {
         Self {
             max_quads: 1 << 20,
+            max_lines: 1 << 17,
             transient_records: 4096,
-            budget_bytes: 48 << 20,
+            budget_bytes: 52 << 20,
             max_rows: 4096,
             max_segments: 1 << 18,
             max_runs: 1 << 18,
@@ -254,6 +264,9 @@ pub struct FrameReport {
     pub instances: u32,
     /// Frame-globals bytes written (when the target size changed).
     pub globals_bytes: u64,
+    /// Dash-table bytes written: the window's first frame, and the first
+    /// after a FULL delta rebuilt lost slab contents.
+    pub dash_bytes: u64,
     /// Nothing was submitted: the device is lost.
     pub device_lost: bool,
     /// Nothing was submitted: the slabs' contents were lost and no FULL
@@ -313,6 +326,8 @@ pub struct WindowRenderer {
     frame: u64,
     frame_begun: bool,
     lost: bool,
+    /// The dash table is in its slab.
+    dashes_written: bool,
 }
 
 impl std::fmt::Debug for WindowRenderer {
@@ -353,6 +368,17 @@ impl WindowRenderer {
                     * size_of::<QuadRec>() as u64,
                 usage: storage,
             },
+            SlabSpec {
+                label: "kui lines",
+                size: u64::from((config.max_lines.max(1) + transient).min(MAX_RECORDS))
+                    * size_of::<LineRec>() as u64,
+                usage: storage,
+            },
+            SlabSpec {
+                label: "kui dashes",
+                size: DASH_TABLE_BYTES,
+                usage: storage,
+            },
         ];
         let uploader = Uploader::new(device, shared.route(), specs, config.staging_region_bytes);
         let entry = |binding, slab| wgpu::BindGroupEntry {
@@ -367,6 +393,8 @@ impl WindowRenderer {
                 entry(kui_records::bindings::ROWS, SlabId::Rows),
                 entry(kui_records::bindings::PALETTE, SlabId::Palette),
                 entry(kui_records::bindings::QUADS, SlabId::Quads),
+                entry(kui_records::bindings::LINES, SlabId::Lines),
+                entry(kui_records::bindings::DASHES, SlabId::Dashes),
             ],
         });
         let timer = (config.gpu_timing_frames > 0)
@@ -378,7 +406,7 @@ impl WindowRenderer {
             config,
             uploader,
             store: Store::new(StoreConfig {
-                records: [config.max_quads.max(1)],
+                records: [config.max_quads.max(1), config.max_lines.max(1)],
                 transient,
                 segments: config.max_segments,
                 runs: config.max_runs,
@@ -393,6 +421,7 @@ impl WindowRenderer {
             frame: 1,
             frame_begun: false,
             lost: false,
+            dashes_written: false,
         }
     }
 
@@ -457,6 +486,7 @@ impl WindowRenderer {
             store,
             rows,
             globals,
+            dashes_written,
             ..
         } = self;
         let queue = shared.queue();
@@ -493,22 +523,25 @@ impl WindowRenderer {
         let start = std::time::Instant::now();
         if full {
             if store.resync.full(u64::from(delta.arena().len())) {
-                // Rebuild the globals the loss took (the rows are rewritten
-                // whole already).
+                // Rebuild the globals and the dash table the loss took (the
+                // rows are rewritten whole already).
                 *globals = None;
+                *dashes_written = false;
             }
             store.reset(frame);
             rows.reset();
         }
         store.apply_removals(delta, frame);
-        store.place(delta, frame);
+        let placed = store.place(delta, frame);
         store.apply_order(delta);
         #[cfg(feature = "metrics")]
         {
             report.structure_ns = start.elapsed().as_nanos() as u64;
         }
-        if !delta.segments().is_empty() {
-            for (slot, &slab) in KIND_SLABS.iter().enumerate() {
+        for (slot, &slab) in KIND_SLABS.iter().enumerate() {
+            // A kind the delta holds no records of takes no batch: a
+            // quad-only frame pays nothing for lines.
+            if placed[slot] > 0 {
                 let mut write = |filter, fresh_route: bool| {
                     let pass = |sink: &mut dyn crate::upload::Sink| {
                         store.write_records(delta, slot, filter, frame, sink)
@@ -580,6 +613,8 @@ impl WindowRenderer {
             SlabId::Rows,
             SlabId::Palette,
             SlabId::Quads,
+            SlabId::Lines,
+            SlabId::Dashes,
         ] {
             let len = self.uploader.buffer(slab).size();
             self.uploader.batch(self.shared.queue(), slab, |sink| {
@@ -670,17 +705,27 @@ impl WindowRenderer {
             bind_group,
             globals,
             timer,
+            dashes_written,
             ..
         } = self;
         let queue = shared.queue();
         let (width, height) = target.size();
         let wanted = FrameGlobals::for_target(width, height);
         let rows_first = rows.is_pending();
-        if *globals != Some(wanted) || rows_first {
+        if *globals != Some(wanted) || rows_first || !*dashes_written {
             uploader.reserve(
                 shared,
-                size_of::<FrameGlobals>() as u64 + rows.pending_bound(),
+                size_of::<FrameGlobals>() as u64 + rows.pending_bound() + DASH_TABLE_BYTES,
             );
+        }
+        if !*dashes_written {
+            // The built-in patterns: the delta carries no dash writes yet.
+            let table = DashEntry::default_table();
+            uploader.batch(queue, SlabId::Dashes, |sink| {
+                sink.write(0, bytemuck::cast_slice(&table));
+            });
+            *dashes_written = true;
+            report.dash_bytes = DASH_TABLE_BYTES;
         }
         if rows_first {
             // A window drawn before any apply still needs its identity rows.

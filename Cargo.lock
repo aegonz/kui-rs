@@ -1817,6 +1817,8 @@ dependencies = [
  "kui-frame",
  "kui-perf-harness",
  "kui-perf-schema",
+ "kui-render",
+ "kui-render-bench",
  "kui-table",
  "kui-test",
  "parking_lot",
@@ -1908,6 +1910,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kui-oracle"
+version = "0.32.1"
+dependencies = [
+ "image",
+ "kui-records",
+ "kui-types",
+ "resvg",
+]
+
+[[package]]
 name = "kui-perf-harness"
 version = "0.32.1"
 dependencies = [
@@ -1959,6 +1971,8 @@ name = "kui-render"
 version = "0.32.1"
 dependencies = [
  "bytemuck",
+ "image",
+ "kui-oracle",
  "kui-records",
  "kui-render",
  "kui-types",

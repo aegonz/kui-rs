@@ -1,0 +1,305 @@
+//! A line record as tiny-skia strokes it: the segment cut into its dashes,
+//! each dash capped, in the frame the renderer strokes it in.
+//!
+//! The frame is chosen as the renderer's vertex shader chooses it
+//! (`kui-render/src/shaders/line.wgsl`):
+//!
+//! - A line without `PIXEL_FIXED` is stroked in its row's local units and
+//!   the stroke then mapped to the device by the row: the transformed local
+//!   stroke, which is what its footprint covers. Width, caps and dash
+//!   lengths all scale with the row.
+//! - A pixel-fixed line is stroked on the device between its transformed
+//!   ends, `width` device pixels wide.
+//! - A snapped line that is horizontal or vertical on the device is
+//!   stroked on the device too: its width (the local width as the row
+//!   stretches it across the line, unless pixel-fixed) rounds to whole
+//!   pixels, halves up and at least one; its centre goes to a pixel centre
+//!   (odd widths) or edge (even widths), and its ends to pixel edges.
+//!
+//! Dash lengths are in widths of the stroked line, in its frame's units.
+
+use kui_records::{DashEntry, LineCap, LineRec, RowResolved, flags};
+use resvg::tiny_skia::{self, FillRule, Mask, PathBuilder, Stroke, StrokeDash, Transform};
+
+use crate::canvas::{Coverage, PixelRect};
+
+/// Two device coordinates closer than this are the same, for deciding
+/// whether a snapped line is horizontal or vertical.
+const AXIS_EPSILON: f32 = 1.0e-3;
+
+/// A line in the frame it is stroked in.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LineShape {
+    /// The ends, in the frame's units.
+    pub(crate) a: [f32; 2],
+    pub(crate) b: [f32; 2],
+    /// The width, in the frame's units.
+    pub(crate) width: f32,
+    pub(crate) cap: LineCap,
+    /// On and off lengths in the frame's units; empty for a solid line.
+    pub(crate) dashes: Vec<f32>,
+    /// The frame to the device: the row's affine, or the identity.
+    pub(crate) to_device: Transform,
+}
+
+fn snap(v: f32) -> f32 {
+    (v + 0.5).floor()
+}
+
+/// The centre of a snapped line of whole-pixel `width` across the axis at
+/// `v`: a pixel centre for an odd width, a pixel edge for an even one.
+fn snap_centre(v: f32, width: f32) -> f32 {
+    if width as u32 % 2 == 1 {
+        v.floor() + 0.5
+    } else {
+        snap(v)
+    }
+}
+
+/// The shape `line` draws under `row` with the dash `table`, or `None` for
+/// one that draws nothing (no width, a reserved cap, a collapsing row).
+pub(crate) fn shape(line: &LineRec, row: &RowResolved, table: &[DashEntry]) -> Option<LineShape> {
+    let cap = line.cap()?;
+    if !(line.width > 0.0 && line.width.is_finite()) {
+        return None;
+    }
+    let [ex, ey, t] = row.affine;
+    let device = |p: [f32; 2]| {
+        [
+            ex[0] * p[0] + ey[0] * p[1] + t[0],
+            ex[1] * p[0] + ey[1] * p[1] + t[1],
+        ]
+    };
+    let [ax, ay, bx, by] = line.ab;
+    let (mut a, mut b) = (device([ax, ay]), device([bx, by]));
+    let fixed = line.flags() & flags::PIXEL_FIXED != 0;
+    let horizontal = (a[1] - b[1]).abs() <= AXIS_EPSILON;
+    let vertical = (a[0] - b[0]).abs() <= AXIS_EPSILON;
+    let snapped = line.flags() & flags::SNAP != 0 && horizontal != vertical;
+    let (a, b, width, to_device) = if snapped {
+        let width = if fixed {
+            line.width
+        } else {
+            // The local width as the row stretches it across the line.
+            let det = (ex[0] * ey[1] - ex[1] * ey[0]).abs();
+            let along = [bx - ax, by - ay];
+            let length = along[0].hypot(along[1]);
+            let unit = [along[0] / length, along[1] / length];
+            let stretched = [
+                ex[0] * unit[0] + ey[0] * unit[1],
+                ex[1] * unit[0] + ey[1] * unit[1],
+            ];
+            line.width * det / stretched[0].hypot(stretched[1])
+        };
+        let width = snap(width).max(1.0);
+        let (across, along) = if horizontal { (1, 0) } else { (0, 1) };
+        let centre = snap_centre((a[across] + b[across]) * 0.5, width);
+        a[across] = centre;
+        b[across] = centre;
+        a[along] = snap(a[along]);
+        b[along] = snap(b[along]);
+        (a, b, width, Transform::identity())
+    } else if fixed {
+        (a, b, line.width, Transform::identity())
+    } else {
+        let det = ex[0] * ey[1] - ex[1] * ey[0];
+        if det == 0.0 || !det.is_finite() {
+            return None;
+        }
+        let to_device = Transform::from_row(ex[0], ex[1], ey[0], ey[1], t[0], t[1]);
+        ([ax, ay], [bx, by], line.width, to_device)
+    };
+    let entry = table
+        .get(usize::from(line.dash()))
+        .copied()
+        .unwrap_or_default();
+    let dashes = entry.lengths().iter().map(|l| l * width).collect();
+    Some(LineShape {
+        a,
+        b,
+        width,
+        cap,
+        dashes,
+        to_device,
+    })
+}
+
+impl LineShape {
+    /// tiny-skia's anti-aliased coverage of the stroked line within
+    /// `frame`.
+    pub(crate) fn coverage(&self, frame: PixelRect) -> Coverage {
+        let Some(path) = self.outline().and_then(|p| p.transform(self.to_device)) else {
+            return Coverage::empty();
+        };
+        let bounds = path.bounds();
+        let edges = [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()];
+        let area = PixelRect::touched_by(edges).outset(1).intersect(frame);
+        if area.is_empty() {
+            return Coverage::empty();
+        }
+        let Some(mut mask) = Mask::new(area.width() as u32, area.height() as u32) else {
+            return Coverage::empty();
+        };
+        let shift = Transform::from_translate(-area.left as f32, -area.top as f32);
+        mask.fill_path(&path, FillRule::Winding, true, shift);
+        let mut coverage = Coverage::zeroed(area);
+        for (index, value) in mask.data().iter().enumerate() {
+            let x = area.left + index as i32 % area.width();
+            let y = area.top + index as i32 / area.width();
+            coverage.set(x, y, f32::from(*value) / 255.0);
+        }
+        coverage
+    }
+
+    /// The filled outline in the frame: the dashes stroked with the cap,
+    /// or the cap's shape alone (on the frame's axes) for a line whose
+    /// ends meet.
+    fn outline(&self) -> Option<tiny_skia::Path> {
+        let half = self.width * 0.5;
+        if self.a == self.b {
+            let [x, y] = self.a;
+            return match self.cap {
+                LineCap::Butt => None,
+                LineCap::Square => {
+                    let rect = tiny_skia::Rect::from_ltrb(x - half, y - half, x + half, y + half)?;
+                    Some(PathBuilder::from_rect(rect))
+                }
+                LineCap::Round => PathBuilder::from_circle(x, y, half),
+            };
+        }
+        let mut builder = PathBuilder::new();
+        builder.move_to(self.a[0], self.a[1]);
+        builder.line_to(self.b[0], self.b[1]);
+        let mut path = builder.finish()?;
+        if !self.dashes.is_empty() {
+            path = path.dash(&StrokeDash::new(self.dashes.clone(), 0.0)?, 1.0)?;
+        }
+        let stroke = Stroke {
+            width: self.width,
+            line_cap: match self.cap {
+                LineCap::Butt => tiny_skia::LineCap::Butt,
+                LineCap::Square => tiny_skia::LineCap::Square,
+                LineCap::Round => tiny_skia::LineCap::Round,
+            },
+            ..Stroke::default()
+        };
+        // The stroke's curves are flattened for the device's scale.
+        let scale = self.to_device.get_scale();
+        path.stroke(&stroke, scale.0.max(scale.1).max(1.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kui_records::{Paint, RowIndex, RowLocal};
+
+    use super::*;
+
+    fn row(affine: [[f32; 2]; 3]) -> RowResolved {
+        RowResolved::new(affine, 1.0, RowLocal::NO_CLIP, RowResolved::UNCLIPPED_BOX)
+    }
+
+    const TABLE: [DashEntry; 4] = DashEntry::BUILT_IN;
+
+    fn line(a: [f32; 2], b: [f32; 2], width: f32) -> LineRec {
+        LineRec::new(a, b, width, Paint::slot(1), RowIndex::ZERO)
+    }
+
+    #[test]
+    fn a_line_is_the_local_stroke_mapped_by_its_row_unless_pixel_fixed() {
+        let stretch = row([[3.0, 0.0], [0.0, 2.0], [0.0, 0.0]]);
+        let frame = PixelRect::frame(40, 40);
+        let flat = shape(&line([0.0, 5.0], [10.0, 5.0], 1.5), &stretch, &TABLE).expect("drawn");
+        let flat = flat.coverage(frame);
+        // Rows 8.5..11.5 across, columns 0..30 along.
+        assert_eq!(
+            (flat.at(15, 9), flat.at(15, 10), flat.at(29, 10)),
+            (1.0, 1.0, 1.0)
+        );
+        assert_eq!(
+            (flat.at(15, 7), flat.at(15, 12), flat.at(30, 10)),
+            (0.0, 0.0, 0.0)
+        );
+        let square = line([0.0, 5.0], [10.0, 5.0], 1.5).with_cap(LineCap::Square);
+        let square = shape(&square, &stretch, &TABLE)
+            .expect("drawn")
+            .coverage(frame);
+        // The cap is half the local width, stretched along: 2.25 px.
+        assert_eq!((square.at(31, 10), square.at(33, 10)), (1.0, 0.0));
+        let fixed = line([0.0, 5.0], [10.0, 5.0], 1.5).with_common_flags(flags::PIXEL_FIXED);
+        let fixed = shape(&fixed, &stretch, &TABLE).expect("drawn");
+        assert_eq!(
+            (fixed.a, fixed.b, fixed.width),
+            ([0.0, 10.0], [30.0, 10.0], 1.5)
+        );
+        assert!(shape(&line([0.0, 0.0], [1.0, 0.0], 0.0), &stretch, &TABLE).is_none());
+        let collapsed = row([[1.0, 0.0], [0.0, 0.0], [0.0, 0.0]]);
+        assert!(shape(&line([0.0, 0.0], [1.0, 0.0], 1.0), &collapsed, &TABLE).is_none());
+    }
+
+    #[test]
+    fn a_snapped_axis_line_gets_whole_pixels_and_a_diagonal_keeps_its_place() {
+        let identity = RowResolved::IDENTITY;
+        let odd = line([0.4, 3.2], [9.6, 3.2], 1.2).with_common_flags(flags::SNAP);
+        let odd = shape(&odd, &identity, &TABLE).expect("drawn");
+        assert_eq!((odd.a, odd.b, odd.width), ([0.0, 3.5], [10.0, 3.5], 1.0));
+        let even = line([2.6, 0.0], [2.6, 5.0], 2.4).with_common_flags(flags::SNAP);
+        let even = shape(&even, &identity, &TABLE).expect("drawn");
+        assert_eq!((even.a, even.b, even.width), ([3.0, 0.0], [3.0, 5.0], 2.0));
+        let up = line([2.6, 0.0], [2.6, 5.0], 2.5).with_common_flags(flags::SNAP);
+        let up = shape(&up, &identity, &TABLE).expect("drawn");
+        assert_eq!((up.a, up.width), ([2.5, 0.0], 3.0), "halves round up");
+        let scaled = line([0.0, 1.0], [4.0, 1.0], 1.0).with_common_flags(flags::SNAP);
+        let scaled = shape(&scaled, &row([[2.0, 0.0], [0.0, 2.0], [0.0, 0.0]]), &TABLE);
+        assert_eq!(scaled.expect("drawn").width, 2.0, "the stretch across");
+        let diagonal = line([0.3, 0.3], [5.3, 4.3], 1.2).with_common_flags(flags::SNAP);
+        let diagonal = shape(&diagonal, &identity, &TABLE).expect("drawn");
+        assert_eq!((diagonal.a, diagonal.width), ([0.3, 0.3], 1.2));
+    }
+
+    #[test]
+    fn dashes_are_in_widths_and_each_dash_is_capped() {
+        let identity = RowResolved::IDENTITY;
+        let dashed = line([0.0, 5.0], [24.0, 5.0], 2.0).with_dash(1);
+        let dashed = shape(&dashed, &identity, &TABLE).expect("drawn");
+        assert_eq!(dashed.dashes, vec![8.0, 4.0]);
+        let coverage = dashed.coverage(PixelRect::frame(30, 10));
+        // On 0-8, off 8-12, on 12-20, off 20-24.
+        assert_eq!(coverage.at(4, 4), 1.0);
+        assert_eq!(coverage.at(9, 4), 0.0);
+        assert_eq!(coverage.at(13, 4), 1.0);
+        assert_eq!(coverage.at(22, 4), 0.0);
+        let mut squared = dashed.clone();
+        squared.cap = LineCap::Square;
+        // A square cap grows each dash by half the width, one pixel.
+        assert_eq!(squared.coverage(PixelRect::frame(30, 10)).at(8, 4), 1.0);
+    }
+
+    #[test]
+    fn a_line_whose_ends_meet_draws_its_cap_alone() {
+        let mut dot = LineShape {
+            a: [5.0, 5.0],
+            b: [5.0, 5.0],
+            width: 4.0,
+            cap: LineCap::Butt,
+            dashes: Vec::new(),
+            to_device: Transform::identity(),
+        };
+        let frame = PixelRect::frame(10, 10);
+        assert_eq!(
+            dot.coverage(frame).at(5, 5),
+            0.0,
+            "a butt dot draws nothing"
+        );
+        dot.cap = LineCap::Square;
+        let square = dot.coverage(frame);
+        assert_eq!(
+            (square.at(3, 3), square.at(6, 6), square.at(7, 7)),
+            (1.0, 1.0, 0.0)
+        );
+        dot.cap = LineCap::Round;
+        let disc = dot.coverage(frame);
+        assert_eq!(disc.at(4, 4), 1.0);
+        assert!(disc.at(3, 3) < 0.5, "the disc's corner pixel is mostly out");
+    }
+}
