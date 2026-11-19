@@ -13,18 +13,22 @@
   `wgpu-hal`, `wgpu-types` and `naga` by crates.io version: only `wgpu-core`
   is built from this tree, and there is still one copy of each of the others.
 - The root `Cargo.toml` wires it in with
-  `[patch.crates-io] wgpu-core = { path = "vendor/wgpu-core" }` and keeps
-  `vendor` out of the workspace (`exclude = ["vendor"]`), so fmt, clippy and
-  the workspace lints never treat it as KUI code. The floor's fmt step skips
-  `vendor/` too (`scripts/v2-floor-check.sh`).
+  `[patch.crates-io] wgpu-core = { path = "vendor/wgpu-core" }`. A `[patch]`
+  path is not a workspace member, so workspace clippy and lints never reach
+  it; `exclude = ["vendor"]` keeps it out of the workspace even if a path
+  dependency ever names it. The floor's fmt step skips `vendor/` too
+  (`scripts/v2-floor-check.sh`).
+- Cargo reads `[patch]` only from the manifest at the root of a build. A
+  build rooted in another workspace that depends on KUI's crates gets the
+  unfixed registry wgpu-core unless it repeats the entry.
 
 ## The change
 
 One file differs from the published package: `src/device/resource.rs`, in
 `Device::maintain`. It carries the `wgpu-core/src/device/resource.rs` part of
-upstream's fix, **gfx-rs/wgpu PR 9958** ("Fix a spurious assertion failure in
-`Device::maintain` when multiple threads race polling the same device"),
-merged on **2026-08-07**, applied unchanged. Its four hunks apply to 30.0.2 at
+upstream's fix, **gfx-rs/wgpu PR 9958** (a spurious assertion failure in
+`Device::maintain` when threads race to poll one device), merged on
+**2026-08-07**, applied unchanged. Its four hunks apply to 30.0.2 at
 an offset of 130 lines with no fuzz. The PR's CHANGELOG hunk is not applied.
 
 Without it, two threads that submit to and poll one device with
@@ -34,7 +38,8 @@ a wait that timed out could still see the queue empty after another thread
 retired the work. `crates/kui-render/tests/wgpu_poll_race.rs` reproduces it.
 kui-render's device-wide maintain lock (`DeviceShared`), the workaround KUI
 used before this patch, is still in place; removing it is a later, measured
-change.
+change, and it is safe only for builds that get this copy (or a wgpu release
+with the fix): see the note on `[patch]` above.
 
 The plain copy and the fix are separate commits, so `git show` of the second
 one is exactly upstream's change. To check the tree against the registry:
