@@ -12,7 +12,7 @@
 //! (occlusion included) take the window task's event paths.
 //!
 //! The late latch's stage costs go through the window task's per-frame join
-//! ([`StageCostJoin`], L4): a published frame enters it with its u, and the
+//! ([`StageCostJoin`]): a published frame enters it with its u, and the
 //! estimator takes its u + r + g only once the frame's r and g are in. A
 //! headless window has no render thread to report r, so the loop stands in
 //! for it at the publish: r is the render budget, the scheduler's rule for a
@@ -271,7 +271,7 @@ pub struct HeadlessLoop {
     /// drains the registry, as in the window task.
     step: FrameStep,
     scheduler: FrameScheduler,
-    /// The late latch's per-frame join, as the window task keeps it (L4).
+    /// The late latch's per-frame join, as the window task keeps it.
     cost_join: StageCostJoin,
     /// The last frame the join completed and fed to the estimator.
     last_joined: Option<JoinedCosts>,
@@ -651,7 +651,7 @@ impl HeadlessLoop {
         &self.step
     }
 
-    /// The window's late-latch join (L4).
+    /// The window's late-latch join.
     #[must_use]
     pub const fn cost_join(&self) -> &StageCostJoin {
         &self.cost_join

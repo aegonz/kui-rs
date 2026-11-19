@@ -487,7 +487,7 @@ impl Manual {
     /// latch at the tick; warm, it is 3.8 to 5.7 ms after it, since the
     /// counting presenter measures no GPU cost and g is the 0.5 ms
     /// unmeasured constant (G-time, decision 12). Each frame's sample waits
-    /// for its presented feedback, which carries its render cost (L4), so
+    /// for its presented feedback, which carries its render cost, so
     /// each resize waits for that feedback to be stored; the loop joins it
     /// on its next iteration, before it decides.
     /// Call immediately after `Manual::start`; returns at slot 9's tick.
@@ -862,8 +862,26 @@ fn a_wake_with_a_free_slot_renders_within_1ms() {
 /// slot after its start, and the frame starts exactly there.
 fn assert_content_waits_for_the_armed_latch(run: &mut Manual, raise: impl FnOnce()) {
     // Warm the estimator, then slot 10's tick: the link runs, the slot is
-    // free, the pointer is quiet, and the view's mount work is done.
-    run.warm_stage_costs();
+    // free, the pointer is quiet, and the view's mount work is done. The
+    // presents are held and the test stores each warm frame's feedback
+    // with r = 1 ms, so a real present the machine's load slowed cannot
+    // push the estimate past the slot: the warm samples are 1.5 ms
+    // (g is the 0.5 ms unmeasured constant), and only the startup frame's
+    // real sample stays among them. L(k) lies after the raise while the
+    // largest sample is under 6.2 ms (PERIOD less the reserve).
+    run.presented_count();
+    let _hold = run.harness.hold_presents();
+    run.warm_stage_costs_with(|run, frame_id| {
+        run.wake.presented(Presented {
+            frame_id,
+            at: run.now(),
+            exact: false,
+            render_cost: Some(RenderCost {
+                render: Duration::from_millis(1),
+                present_call: Duration::ZERO,
+            }),
+        });
+    });
     run.steps(8);
     assert!(run.link.lock().running);
     assert_eq!(run.link.lock().armed, None, "no demand before the raise");
@@ -878,7 +896,9 @@ fn assert_content_waits_for_the_armed_latch(run: &mut Manual, raise: impl FnOnce
     assert_eq!(
         state.frames.len(),
         before.frames.len(),
-        "content demand waits for L(k), not the slot start (V1-D09)"
+        "content demand waits for L(k), not the slot start (V1-D09); a frame at \
+         the raise means L(k) was at or before it, so the startup frame's real \
+         sample was over 6.2 ms: {state:?}"
     );
     let armed = run
         .link
@@ -1184,7 +1204,7 @@ fn a_pointer_at_the_refresh_rate_rides_the_animation_frame() {
     // An idle pointer: the animation takes each slot at its tick, from
     // slot 1 on. Nine slots publish enough frames to warm the estimator:
     // L(k) is 3.8 to 5.7 ms after the tick. A frame's sample waits for its
-    // presented feedback (L4), so each slot waits for that feedback to be
+    // presented feedback, so each slot waits for that feedback to be
     // stored, and the loop joins it at the next tick whatever the render
     // thread's pace.
     for _ in 0..9 {
@@ -1717,7 +1737,7 @@ fn a_button_moved_under_a_still_pointer_renders_one_frame() {
     run.harness.shutdown();
 }
 
-/// G-time (decision 12) and L4: the late latch takes each published
+/// G-time (decision 12) and the join: the late latch takes each published
 /// frame's own render cost and GPU time, the GPU time from the present
 /// call's return, not the GPU budget. The presents are held while the
 /// estimator warms, so the render thread stores nothing over the test's
@@ -1774,7 +1794,7 @@ fn the_late_latch_reserves_the_gpu_cost_the_render_thread_reported() {
     run.harness.shutdown();
 }
 
-/// L4 (counsel item 8): the frame records carry every term the late latch
+/// The frame records carry every term the late latch
 /// summed, and the latch they produced, so a sitting can attribute a gap.
 /// Each joined frame's record holds its u, r and GPU term (the counting
 /// presenter measures no GPU time, so g is the 0.5 ms unmeasured
@@ -1852,6 +1872,48 @@ fn every_term_the_late_latch_sums_reaches_the_frame_records() {
         latch,
         tick + PERIOD - (estimate + reserve),
         "L(k) = V(k+1) - (estimate + reserve), both read from the record"
+    );
+    run.harness.shutdown();
+}
+
+/// The window's timings count the frames the join drops, apart. The
+/// presents are held and the test stores each frame's feedback. The first
+/// frame's carries no render cost (as a rider configure's does), so it is
+/// abandoned. The next seven are presented while the GPU sample is fresh,
+/// so each waits for its own GPU time, which never comes; eight frames
+/// later the next frames take their entries, and each counts as lapped.
+#[cfg(feature = "metrics")]
+#[test]
+fn the_window_timings_count_the_frames_the_join_drops() {
+    let mut run = Manual::start(Box::new(empty));
+    run.presented_count();
+    let _hold = run.harness.hold_presents();
+    let mut frames = Vec::with_capacity(2 * MIN_STAGE_COST_SAMPLES);
+    for _ in 0..2 {
+        run.warm_stage_costs_with(|run, frame_id| {
+            run.wake
+                .note_gpu_cost(GpuCostSample::Fresh(Duration::from_millis(1)));
+            run.wake.presented(Presented {
+                frame_id,
+                at: run.now(),
+                exact: false,
+                render_cost: (!frames.is_empty()).then_some(RenderCost {
+                    render: Duration::from_millis(1),
+                    present_call: Duration::ZERO,
+                }),
+            });
+            frames.push(frame_id);
+        });
+    }
+    run.steps(8);
+    assert!(
+        frames.windows(2).all(|pair| pair[1] == pair[0] + 1),
+        "consecutive ids, so the second round maps onto the first: {frames:?}"
+    );
+    let hub = hub(&run);
+    assert_eq!(
+        (hub.latch_joins_abandoned(), hub.latch_joins_lapped()),
+        (1, MIN_STAGE_COST_SAMPLES as u64 - 1)
     );
     run.harness.shutdown();
 }
@@ -4361,7 +4423,7 @@ fn k3_rebuild_churn_counts(churn: bool, stale_reclaim: bool) -> (u64, u64, usize
     run.steps(40);
     // Each frame's feedback is stored before the loop's next iteration, so
     // both runs feed the late latch's estimator at the same iterations
-    // (L4) and arm the same deadlines.
+    // and arm the same deadlines.
     run.presented_count();
     let before = run.harness.probe();
     for frame in 1..=FRAMES {

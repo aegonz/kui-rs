@@ -225,7 +225,7 @@ pub struct WindowTask {
     presented: bool,
     /// When to produce: one frame per slot, the input rule, idle stop.
     scheduler: FrameScheduler,
-    /// The late latch's per-frame join (L4): each published frame's u, r
+    /// The late latch's per-frame join: each published frame's u, r
     /// and g, fed to the scheduler's estimator once all three are in.
     cost_join: StageCostJoin,
     /// The loop's clock; `run` samples it once per iteration.
@@ -966,7 +966,7 @@ impl WindowTask {
 
     /// Feed the render thread's newest presented feedback, if any, to the
     /// scheduler, and its frame's render cost and the newest frame-tagged
-    /// GPU time to the late latch's join (L4).
+    /// GPU time to the late latch's join.
     ///
     /// The render thread stores them without a wake ([`WakeSlot::presented`]),
     /// so this runs on every iteration, whatever woke it, before the
@@ -1002,7 +1002,7 @@ impl WindowTask {
             .note_latch_join_losses(self.cost_join.lapped(), self.cost_join.abandoned());
     }
 
-    /// Feed a frame the join completed to the late latch's estimator (L4),
+    /// Feed a frame the join completed to the late latch's estimator,
     /// and with `metrics` carry its GPU term to its record.
     fn feed_joined(&mut self, joined: Option<JoinedCosts>) {
         let Some(joined) = joined else {
@@ -1229,7 +1229,7 @@ impl WindowTask {
         // A clean step reports no `Completed`: kui-frame counts it as
         // published, so it keeps its slot and cannot spin (decision 6).
         if let StepOutcome::Published { frame_id, ui } = outcome {
-            // Decision 1 and L4: u waits in the join for the same frame's r
+            // Decision 1 and the join: u waits in the join for the same frame's r
             // (the render thread's check plus its time from the end of the
             // selection to the present call's return) and g (its GPU time
             // after that return, G-time); h and a are in kui-frame's latch
@@ -1595,7 +1595,7 @@ fn waited_inside_slot(info: &kui_frame::FrameInfo, waited_until: Option<Instant>
 const UNMEASURED_GPU_COST: Duration = Duration::from_micros(500);
 
 /// Where the late latch takes a presented frame's GPU term g from
-/// (G-time, L4), by the render thread's sample at its present.
+/// (G-time), by the render thread's sample at its present.
 /// - A fresh ring: the frame's own measured GPU time, which arrives one to
 ///   four frames later; the join takes it from the present call's return
 ///   and caps it at one period (the scheduler's): a stall longer than a
@@ -1782,7 +1782,7 @@ mod tests {
         assert_eq!(pending.damage_reason, FullDamageReason::Resize);
     }
 
-    /// G-time (decision 12) and L4: a fresh ring waits for the frame's own
+    /// G-time (decision 12) and the join: a fresh ring waits for the frame's own
     /// measured GPU time (the join caps it at a period); a stale ring takes
     /// the GPU budget; nothing measured takes a constant well under the
     /// budget, never above it.

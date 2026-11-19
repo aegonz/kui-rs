@@ -1,4 +1,4 @@
-//! The late latch's per-frame join (L4, A30's join): a frame's UI, render
+//! The late latch's per-frame join: a frame's UI, render
 //! and GPU costs, matched by frame id, so the estimator never sums one
 //! frame's u with another frame's r or g.
 //!
@@ -23,14 +23,18 @@
 //! Feedback arrives in frame order and the wake slot keeps only the newest of
 //! each, so a frame older than one whose feedback has arrived, and still
 //! waiting for that kind of feedback, will never get it. It is dropped and
-//! counted ([`StageCostJoin::abandoned`]). A frame whose entry a newer frame
-//! takes before it completes is counted apart ([`StageCostJoin::lapped`]):
-//! the array was too small for how far the GPU lags. No method allocates,
-//! locks or reads a clock.
+//! counted ([`StageCostJoin::abandoned`]). So is a frame the render thread
+//! never presented (it skipped an identical composite or an occluded
+//! window, or a newer frame displaced it) when a newer frame takes its
+//! entry. A presented frame whose entry a newer frame takes while it waits
+//! for its GPU time is counted apart ([`StageCostJoin::lapped`]): the array
+//! was too small for how far the GPU lags, so that count stays 0 at a steady
+//! frame rate. No method allocates, locks or reads a clock.
 
 use std::time::Duration;
 
 /// Frames the join holds while they wait for their render and GPU costs.
+///
 /// GPU times lag one to four frames (the sentinel ring holds four), so eight
 /// leave room for a frame whose render feedback is late as well.
 pub const JOIN_PENDING: usize = 8;
@@ -155,11 +159,17 @@ impl StageCostJoin {
     }
 
     /// Frame `frame_id` was published and its step cost `ui`. It takes its
-    /// entry; a frame still waiting there is dropped and counted as lapped.
+    /// entry. A frame still waiting there is dropped: counted as lapped if
+    /// it was presented and waits for its GPU time, as abandoned otherwise
+    /// (it was never presented, so no feedback will come).
     pub fn note_ui(&mut self, frame_id: u64, ui: Duration) {
         let entry = &mut self.pending[Self::index(frame_id)];
-        if entry.is_some_and(|waiting| waiting.frame_id != frame_id) {
-            self.lapped += 1;
+        match *entry {
+            Some(waiting) if waiting.frame_id != frame_id && waiting.waits_for_gpu() => {
+                self.lapped += 1;
+            }
+            Some(waiting) if waiting.frame_id != frame_id => self.abandoned += 1,
+            _ => {}
         }
         *entry = Some(Pending::new(frame_id, ui));
     }
@@ -218,14 +228,17 @@ impl StageCostJoin {
         self.settle(index, entry)
     }
 
-    /// Frames dropped because a newer frame took their entry before they
-    /// completed.
+    /// Presented frames dropped because a newer frame took their entry while
+    /// they waited for their GPU time: the array was too small for how far
+    /// the GPU lags. 0 at a steady frame rate.
     pub const fn lapped(&self) -> u64 {
         self.lapped
     }
 
     /// Frames dropped because their render cost or GPU time will never
-    /// arrive.
+    /// arrive. That includes every published frame the render thread did
+    /// not present (a skip or a displaced frame), so it is read beside the
+    /// skipped presents, not expected to be 0.
     pub const fn abandoned(&self) -> u64 {
         self.abandoned
     }
@@ -269,11 +282,11 @@ mod tests {
         Duration::from_micros(micros)
     }
 
-    const fn render(render: u64, present_call: u64) -> Option<RenderCost> {
-        Some(RenderCost {
+    const fn cost(render: u64, present_call: u64) -> RenderCost {
+        RenderCost {
             render: us(render),
             present_call: us(present_call),
-        })
+        }
     }
 
     /// The overlap is counted once: r ends at the present call's return,
@@ -286,7 +299,7 @@ mod tests {
         let mut join = StageCostJoin::new();
         join.note_ui(1, us(300));
         assert_eq!(
-            join.note_render(1, render(1_200, 400), GpuTerm::Measured),
+            join.note_render(1, Some(cost(1_200, 400)), GpuTerm::Measured),
             None
         );
         let joined = join.note_gpu(1, us(1_000), PERIOD).expect("complete");
@@ -295,14 +308,17 @@ mod tests {
         assert_eq!(join.pending(), 0);
     }
 
-    /// A30's join: g for frame 5 arrives before r for frame 6, as it does
+    /// Frame 5's g arrives before frame 6's r, as it does
     /// when the GPU lags a frame. Frame 5's sample is its own three costs;
     /// taking the newest of each would sum u6, r6 and g5.
     #[test]
     fn stage_costs_never_mix_frames() {
         let mut join = StageCostJoin::new();
         join.note_ui(5, us(100));
-        assert_eq!(join.note_render(5, render(500, 0), GpuTerm::Measured), None);
+        assert_eq!(
+            join.note_render(5, Some(cost(500, 0)), GpuTerm::Measured),
+            None
+        );
         join.note_ui(6, us(900));
         assert_eq!(
             join.note_gpu(5, us(2_000), PERIOD),
@@ -314,7 +330,7 @@ mod tests {
             })
         );
         assert_eq!(
-            join.note_render(6, render(3_000, 0), GpuTerm::Measured),
+            join.note_render(6, Some(cost(3_000, 0)), GpuTerm::Measured),
             None,
             "frame 6 waits for its own GPU time"
         );
@@ -330,7 +346,7 @@ mod tests {
         join.note_ui(3, us(200));
         assert_eq!(join.note_gpu(3, us(1_500), PERIOD), None);
         let joined = join
-            .note_render(3, render(800, 300), GpuTerm::Measured)
+            .note_render(3, Some(cost(800, 300)), GpuTerm::Measured)
             .expect("complete");
         assert_eq!(joined.gpu, us(1_200), "the overlap is the render cost's");
     }
@@ -340,7 +356,7 @@ mod tests {
         let mut join = StageCostJoin::new();
         join.note_ui(1, us(100));
         let joined = join
-            .note_render(1, render(400, 50), GpuTerm::Fixed(us(500)))
+            .note_render(1, Some(cost(400, 50)), GpuTerm::Fixed(us(500)))
             .expect("complete");
         assert_eq!(joined.serial(), us(1_000), "a fixed term is not reduced");
         assert_eq!(
@@ -355,33 +371,49 @@ mod tests {
     fn the_gpu_term_is_at_most_the_cap() {
         let mut join = StageCostJoin::new();
         join.note_ui(1, Duration::ZERO);
-        join.note_render(1, render(100, 100), GpuTerm::Measured);
+        join.note_render(1, Some(cost(100, 100)), GpuTerm::Measured);
         let joined = join.note_gpu(1, us(30_000), PERIOD).expect("complete");
         assert_eq!(joined.gpu, PERIOD);
     }
 
     /// Frame 1 maps to frame 9's entry: a GPU that lags eight frames laps
-    /// the array. The lapped frame is counted and its late costs find
-    /// nothing.
+    /// the array. The lapped frame was presented and waits for its GPU
+    /// time; it is counted and its late GPU time finds nothing.
     #[test]
     fn a_lapped_pending_entry_is_counted_and_dropped() {
         let mut join = StageCostJoin::new();
-        for frame in 1..=JOIN_PENDING as u64 {
+        join.note_ui(1, us(100));
+        assert_eq!(
+            join.note_render(1, Some(cost(100, 0)), GpuTerm::Measured),
+            None
+        );
+        for frame in 2..=JOIN_PENDING as u64 {
             join.note_ui(frame, us(100));
         }
         assert_eq!(join.lapped(), 0);
         join.note_ui(9, us(100));
         assert_eq!(join.lapped(), 1, "frame 9 took frame 1's entry");
         assert_eq!(join.pending(), JOIN_PENDING);
-        assert_eq!(
-            join.note_render(1, render(100, 0), GpuTerm::Fixed(us(1))),
-            None
-        );
+        assert_eq!(join.note_gpu(1, us(300), PERIOD), None);
         assert_eq!(join.abandoned(), 0, "a lapped frame is counted once");
         let nine = join
-            .note_render(9, render(100, 0), GpuTerm::Fixed(us(1)))
+            .note_render(9, Some(cost(100, 0)), GpuTerm::Fixed(us(1)))
             .expect("frame 9 keeps the entry");
         assert_eq!(nine.frame_id, 9);
+    }
+
+    /// The render thread presents nothing for a frame it skips (an
+    /// identical composite, an occluded window), so a run of skips leaves
+    /// entries no feedback will reach. A newer frame taking one counts it
+    /// as abandoned, not lapped: the array was not too small.
+    #[test]
+    fn a_frame_never_presented_is_not_lapped() {
+        let mut join = StageCostJoin::new();
+        for frame in 1..=JOIN_PENDING as u64 + 1 {
+            join.note_ui(frame, us(100));
+        }
+        assert_eq!((join.lapped(), join.abandoned()), (0, 1));
+        assert_eq!(join.pending(), JOIN_PENDING);
     }
 
     /// Feedback comes in frame order, newest only: once frame 6's render
@@ -393,9 +425,15 @@ mod tests {
         for frame in 5..=7 {
             join.note_ui(frame, us(100));
         }
-        assert_eq!(join.note_render(6, render(200, 0), GpuTerm::Measured), None);
+        assert_eq!(
+            join.note_render(6, Some(cost(200, 0)), GpuTerm::Measured),
+            None
+        );
         assert_eq!(join.abandoned(), 1, "frame 5 was never presented");
-        assert_eq!(join.note_render(7, render(200, 0), GpuTerm::Measured), None);
+        assert_eq!(
+            join.note_render(7, Some(cost(200, 0)), GpuTerm::Measured),
+            None
+        );
         assert!(join.note_gpu(7, us(300), PERIOD).is_some());
         assert_eq!(join.abandoned(), 2, "frame 6's GPU time was overwritten");
         assert_eq!(join.pending(), 0);
@@ -409,10 +447,13 @@ mod tests {
         join.note_ui(4, us(100));
         join.note_ui(5, us(100));
         assert_eq!(join.note_gpu(5, us(300), PERIOD), None);
-        assert_eq!(join.note_render(4, render(200, 0), GpuTerm::Measured), None);
+        assert_eq!(
+            join.note_render(4, Some(cost(200, 0)), GpuTerm::Measured),
+            None
+        );
         assert_eq!((join.abandoned(), join.pending()), (1, 1));
         assert!(
-            join.note_render(5, render(200, 0), GpuTerm::Measured)
+            join.note_render(5, Some(cost(200, 0)), GpuTerm::Measured)
                 .is_some()
         );
     }
@@ -429,7 +470,7 @@ mod tests {
     fn costs_of_an_unpublished_frame_are_ignored() {
         let mut join = StageCostJoin::new();
         assert_eq!(
-            join.note_render(3, render(1, 0), GpuTerm::Fixed(us(1))),
+            join.note_render(3, Some(cost(1, 0)), GpuTerm::Fixed(us(1))),
             None
         );
         assert_eq!(join.note_gpu(3, us(1), PERIOD), None);

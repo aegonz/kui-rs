@@ -1151,7 +1151,7 @@ mod tests {
         assert!(!s.has_pending());
     }
 
-    /// L4: a produced frame carries its slot's L(k) and both its inputs, the
+    /// A produced frame carries its slot's L(k) and both its inputs, the
     /// estimate and the reserve after it, as the latch the scheduler waits
     /// for computes them; a frame that started before L(k) still names it.
     #[test]
@@ -1159,8 +1159,8 @@ mod tests {
         let mut s = scheduler();
         for _ in 0..crate::latch::MIN_STAGE_COST_SAMPLES {
             s.observe(SchedulerEvent::StageCosts {
-                u: Duration::from_micros(1_000),
-                r: Duration::from_micros(2_000),
+                u: Duration::from_millis(1),
+                r: Duration::from_millis(2),
                 g: Duration::from_micros(700),
             });
         }

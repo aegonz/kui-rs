@@ -426,7 +426,7 @@ pub struct FrameTimings {
     /// ([`Self::gpu_cost_ns`] less the present call, at most one native
     /// period), or the fixed cost it took when nothing was measured or the
     /// GPU was behind. `Some` only for a frame whose three costs the latch
-    /// joined (L4), whose sample is then [`Self::latch_ui_ns`] +
+    /// joined, whose sample is then [`Self::latch_ui_ns`] +
     /// [`Self::render_cost_ns`] + this. The loop joins a frame one to four
     /// frames after its present, and its next published frame carries the
     /// term to this record.
@@ -607,9 +607,11 @@ impl FrameTimings {
     }
 }
 
-/// The late latch's figures for earlier frames that a published frame
-/// carries to its commit, where the drawing thread holds the record lock
-/// already: the previous frame's u, measured once its publish returned
+/// The late latch's figures for earlier frames, which a published frame
+/// carries to its commit.
+///
+/// The drawing thread holds the record lock there already. The carry holds
+/// the previous frame's u, measured once its publish returned
 /// ([`FrameTimings::latch_ui_ns`]), and the GPU term of each frame the
 /// latch joined since the last publish ([`FrameTimings::latch_gpu_ns`]).
 ///
@@ -867,7 +869,7 @@ mod tests {
         assert_eq!(FRAME_STAGE_COUNT, 13);
     }
 
-    /// L4: the record names its slot's latch, and the sample the estimator
+    /// The record names its slot's latch, and the sample the estimator
     /// took for it is the sum of its three joined terms, only once all
     /// three are in.
     #[test]

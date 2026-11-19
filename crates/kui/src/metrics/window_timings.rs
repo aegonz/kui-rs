@@ -69,11 +69,11 @@ pub struct WindowTimings {
     gpu_costs_unmeasured: AtomicU64,
     /// Frames whose GPU cost was measured after their record was gone.
     gpu_costs_unplaced: AtomicU64,
-    /// Frames the late latch's join dropped when a later frame took their
-    /// entry (L4).
+    /// Presented frames the late latch's join dropped when a later frame
+    /// took their entry while they waited for their GPU time.
     latch_joins_lapped: AtomicU64,
     /// Frames the late latch's join dropped because a cost it waited for
-    /// will never come (L4).
+    /// will never come.
     latch_joins_abandoned: AtomicU64,
     /// The window task's link lateness ([`LinkLateness`]): its histograms
     /// in `LatenessSummary::ALL`'s order, then its counts.
@@ -439,20 +439,22 @@ impl WindowTimings {
         self.gpu_costs_unplaced.load(Ordering::Relaxed)
     }
 
-    /// Published frames whose costs the late latch's estimator never took
-    /// because a later frame took their entry in the join
-    /// (`kui_frame::StageCostJoin::lapped`): more than
-    /// [`kui_frame::JOIN_PENDING`] frames were waiting for their costs.
-    /// Zero at a steady frame rate (L4).
+    /// Presented frames whose costs the late latch's estimator never took
+    /// because a later frame took their entry in the join while they waited
+    /// for their GPU time (`kui_frame::StageCostJoin::lapped`): the GPU
+    /// lagged more than [`kui_frame::JOIN_PENDING`] frames. Zero at a steady
+    /// frame rate; any other value means the array is too small.
     pub fn latch_joins_lapped(&self) -> u64 {
         self.latch_joins_lapped.load(Ordering::Relaxed)
     }
 
     /// Published frames whose costs the late latch's estimator never took
     /// because one will never come (`kui_frame::StageCostJoin::abandoned`):
-    /// a frame with no render cost (a skip, a rider configure, a newer
-    /// frame's feedback first), or whose GPU time the sentinel ring never
-    /// measured (L4).
+    /// a frame with no render cost (a skipped present, a displaced frame, a
+    /// rider configure, a newer frame's feedback first), or whose GPU time
+    /// the sentinel ring never measured. Every skipped present counts here,
+    /// so read it beside the skipped slot outcomes; it is not expected to
+    /// be zero.
     pub fn latch_joins_abandoned(&self) -> u64 {
         self.latch_joins_abandoned.load(Ordering::Relaxed)
     }

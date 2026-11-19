@@ -287,7 +287,7 @@ pub struct FrameStep {
     link_lateness: kui_frame::LinkLatenessTracker,
     /// The late latch's figures the next published frame carries to its
     /// commit (`FrameSnapshot::latch_carry`): the last published frame's u
-    /// and the GPU term of each frame joined since (L4).
+    /// and the GPU term of each frame joined since.
     #[cfg(feature = "metrics")]
     latch_carry: kui_frame::timings::LatchCarry,
     /// The late latch's join totals (lapped, abandoned) last copied to
@@ -925,7 +925,7 @@ impl FrameStep {
         self.timings.note_link_tick_arrival(arrival);
     }
 
-    /// The late latch joined a frame's costs (L4): the next published frame
+    /// The late latch joined a frame's costs: the next published frame
     /// carries its GPU term to its record, beside the u carried already.
     #[cfg(feature = "metrics")]
     pub(crate) fn note_latch_joined(&mut self, joined: kui_frame::JoinedCosts) {
@@ -935,7 +935,7 @@ impl FrameStep {
         );
     }
 
-    /// The late latch's join totals (L4), copied to the window's timings
+    /// The late latch's join totals, copied to the window's timings
     /// only when one changed: at a steady frame rate they never do, so the
     /// frame path stores nothing.
     #[cfg(feature = "metrics")]
