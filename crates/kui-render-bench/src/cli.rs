@@ -417,8 +417,10 @@ fn check_args(args: &RunArgs) -> Result<(), String> {
             "--spin-before-us needs --pace paced and 1..{period_us} us (the period)"
         ));
     }
-    if args.work_interval && args.work_interval_deadline_us == 0 {
-        return Err("--work-interval-deadline-us must be positive".to_owned());
+    if args.work_interval && !(1..=period_us).contains(&args.work_interval_deadline_us) {
+        return Err(format!(
+            "--work-interval-deadline-us must be 1..={period_us} us (the period)"
+        ));
     }
     Ok(())
 }

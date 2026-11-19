@@ -119,7 +119,12 @@ impl WorkInterval {
         // slot (not after now) and the deadline after it; no interval data
         // (null).
         let status = unsafe {
-            os_workgroup_interval_start(self.wg, start, start + self.deadline, std::ptr::null_mut())
+            os_workgroup_interval_start(
+                self.wg,
+                start,
+                start.saturating_add(self.deadline),
+                std::ptr::null_mut(),
+            )
         };
         self.open = status == 0;
         self.errors += u64::from(status != 0);

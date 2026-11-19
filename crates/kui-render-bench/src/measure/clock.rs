@@ -124,6 +124,19 @@ pub fn probes_agree(before: Option<f64>, after: Option<f64>) -> bool {
     }
 }
 
+/// Whether a run's probes agree and sit on the same side of
+/// [`LOW_RATIO`] against the session's `reference`.
+///
+/// It is the whole rule a label needs, and what a run needs to give the
+/// session contrast or to calibrate a paced run.
+pub fn probes_settled(before: Option<f64>, after: Option<f64>, reference: Option<f64>) -> bool {
+    let Some(reference) = reference.filter(|v| *v > 0.0) else {
+        return probes_agree(before, after);
+    };
+    let slow = |probe: Option<f64>| probe.is_some_and(|p| p / reference > LOW_RATIO);
+    probes_agree(before, after) && slow(before) == slow(after)
+}
+
 /// Label a run (see the module docs).
 pub fn label(i: ClockInputs) -> ClockLabel {
     let positive = |v: Option<f64>| v.filter(|v| *v > 0.0);
