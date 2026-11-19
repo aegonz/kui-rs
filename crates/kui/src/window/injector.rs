@@ -193,6 +193,10 @@ impl WindowInjector {
 /// nanoseconds (0: none).
 static PLANTED_DRAWING_WORK_NS: AtomicU64 = AtomicU64::new(0);
 
+/// The spin the drawing thread plants before each drawable acquire, in
+/// nanoseconds (0: none).
+static PLANTED_DRAWABLE_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+
 /// Plant `delay` of busy work on every window's drawing thread, right after
 /// each drawable acquire (`Duration::ZERO` removes it).
 ///
@@ -200,15 +204,38 @@ static PLANTED_DRAWING_WORK_NS: AtomicU64 = AtomicU64::new(0);
 /// there and reads it back. The spin keeps the thread on its core, as real
 /// encode work would; it compiles only with `testing`.
 pub fn plant_drawing_work(delay: Duration) {
-    let nanos = u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX);
-    PLANTED_DRAWING_WORK_NS.store(nanos, Ordering::Relaxed);
+    PLANTED_DRAWING_WORK_NS.store(nanos(delay), Ordering::Relaxed);
+}
+
+/// Plant `delay` of busy work on every window's drawing thread, right
+/// before each drawable acquire (`Duration::ZERO` removes it).
+///
+/// The spin runs after the frame's take and check, inside what a report
+/// calls the drawable wait. It compiles only with `testing`.
+pub fn plant_drawable_wait(delay: Duration) {
+    PLANTED_DRAWABLE_WAIT_NS.store(nanos(delay), Ordering::Relaxed);
+}
+
+fn nanos(delay: Duration) -> u64 {
+    u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// Spin for the planted drawing work, if any; the surface calls it after
 /// each acquire.
 #[inline]
 pub(crate) fn spin_planted_drawing_work() {
-    let nanos = PLANTED_DRAWING_WORK_NS.load(Ordering::Relaxed);
+    spin(&PLANTED_DRAWING_WORK_NS);
+}
+
+/// Spin for the planted drawable wait, if any; the surface calls it before
+/// each acquire.
+#[inline]
+pub(crate) fn spin_planted_drawable_wait() {
+    spin(&PLANTED_DRAWABLE_WAIT_NS);
+}
+
+fn spin(planted: &AtomicU64) {
+    let nanos = planted.load(Ordering::Relaxed);
     if nanos == 0 {
         return;
     }
@@ -249,6 +276,22 @@ mod tests {
         plant_drawing_work(Duration::ZERO);
         let started = Instant::now();
         spin_planted_drawing_work();
+        let removed = started.elapsed();
+        assert!(planted >= Duration::from_millis(2), "{planted:?}");
+        assert!(removed < Duration::from_millis(1), "{removed:?}");
+    }
+
+    /// The planted drawable wait spins for its delay, and for nothing once
+    /// removed. No other test plants it.
+    #[test]
+    fn a_planted_drawable_wait_spins_for_its_delay() {
+        plant_drawable_wait(Duration::from_millis(2));
+        let started = Instant::now();
+        spin_planted_drawable_wait();
+        let planted = started.elapsed();
+        plant_drawable_wait(Duration::ZERO);
+        let started = Instant::now();
+        spin_planted_drawable_wait();
         let removed = started.elapsed();
         assert!(planted >= Duration::from_millis(2), "{planted:?}");
         assert!(removed < Duration::from_millis(1), "{removed:?}");

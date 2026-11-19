@@ -46,7 +46,8 @@ pub(crate) use display_info::cache_display_info;
 pub(crate) use id::WindowId;
 #[cfg(any(test, feature = "testing"))]
 pub use injector::{
-    InjectError, NativeResize, WindowInjector, plant_drawing_work, window_injector,
+    InjectError, NativeResize, WindowInjector, plant_drawable_wait, plant_drawing_work,
+    window_injector,
 };
 pub(crate) use manager::{WindowEntry, WindowManager};
 pub use placement::{

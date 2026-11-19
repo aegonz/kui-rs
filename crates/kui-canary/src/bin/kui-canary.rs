@@ -120,8 +120,9 @@ enum Command {
         #[arg(long)]
         display: Option<DisplayChoice>,
         /// Plant a known delay in one stage, `<stage>=<microseconds>`
-        /// (`app_work`, `receipt_to_dequeue` or `drawing_work`; crosshair
-        /// scripts only), to check the stage breakdown puts it there.
+        /// (`app_work`, `receipt_to_dequeue`, `drawable_wait` or
+        /// `drawing_work`; crosshair scripts only), to check the stage
+        /// breakdown puts it there.
         #[arg(long)]
         plant: Option<Plant>,
         /// Write one record per frame of the measured interval to this file

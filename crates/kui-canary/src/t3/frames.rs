@@ -19,14 +19,14 @@ use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use kui_frame::timings::{FrameOutcome, FrameStage, FrameTimings, PresentedSource};
+use kui_frame::timings::{FrameGroup, FrameOutcome, FrameStage, FrameTimings, PresentedSource};
 use serde::{Deserialize, Serialize};
 
 use crate::scene::T3Script;
 use crate::t3::stages::OsTimeCause;
 
 /// Version of [`FrameLog`].
-pub const FRAME_LOG_VERSION: u32 = 2;
+pub const FRAME_LOG_VERSION: u32 = 3;
 
 /// The clock every time in a [`FrameLog`] is on.
 pub const FRAME_LOG_CLOCK: &str = "ns since the process timing epoch (std::time::Instant, \
@@ -35,20 +35,12 @@ pub const FRAME_LOG_CLOCK: &str = "ns since the process timing epoch (std::time:
 
 /// What a frame record cannot say yet, and where the framework would have to
 /// take it.
-pub const NOT_RECORDED: [NotRecorded; 2] = [
-    NotRecorded {
-        field: "frame_class",
-        place: "the record carries no class: the frame's lanes and FrameInfo::kind are \
-                known in kui's ui_frame_timings (crates/kui/src/app/frame_step.rs), which would \
-                have to copy them onto the record",
-    },
-    NotRecorded {
-        field: "slot_missed",
-        place: "a missed slot is a slot with demand and no present, counted when the slot \
+pub const NOT_RECORDED: [NotRecorded; 1] = [NotRecorded {
+    field: "slot_missed",
+    place: "a missed slot is a slot with demand and no present, counted when the slot \
                 closes (kui::metrics::LinkSlotAccountant), not a property of one frame; per \
                 frame, slot_gap and refreshes_after_target are what the record shows",
-    },
-];
+}];
 
 /// A field a [`FrameRecord`] lacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -87,6 +79,28 @@ impl From<FrameOutcome> for RecordOutcome {
             FrameOutcome::SkippedEmptyDamage => Self::SkippedEmptyDamage,
             FrameOutcome::Overwritten => Self::Replaced,
             FrameOutcome::Pending => Self::Pending,
+        }
+    }
+}
+
+/// The group of a record's class (`kui_frame::timings::FrameClass::group`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordGroup {
+    /// It repainted its damage only.
+    PaintOnly,
+    /// It reconciled, changed the tree or an overlay, or laid out.
+    Reconciled,
+    /// It did neither but redrew the whole frame.
+    FullDamage,
+}
+
+impl From<FrameGroup> for RecordGroup {
+    fn from(group: FrameGroup) -> Self {
+        match group {
+            FrameGroup::PaintOnly => Self::PaintOnly,
+            FrameGroup::Reconciled => Self::Reconciled,
+            FrameGroup::FullDamage => Self::FullDamage,
         }
     }
 }
@@ -148,6 +162,11 @@ pub struct FrameRecord {
     pub slot_gap: Option<u64>,
     /// The frame's outcome.
     pub outcome: RecordOutcome,
+    /// The frame's class as its step recorded it
+    /// (`kui_frame::timings::FrameClass`), as its bits.
+    pub frame_class: u16,
+    /// The group of that class.
+    pub frame_group: RecordGroup,
     /// Taken in place of the frame the drawing thread woke for: its
     /// `dequeued_ns` precedes its own `published_ns`.
     pub swapped_after_acquire: bool,
@@ -233,6 +252,8 @@ impl FrameRecord {
                 .then(|| previous_presented_slot.map(|slot| record.slot_index.saturating_sub(slot)))
                 .flatten(),
             outcome: record.outcome.into(),
+            frame_class: record.class.bits(),
+            frame_group: record.class.group().into(),
             swapped_after_acquire: record.swapped_after_acquire,
             input,
             produce_start_ns: stamp(FrameStage::ProduceStart),
@@ -278,7 +299,7 @@ pub struct FrameLog {
     /// [`FRAME_LOG_CLOCK`].
     pub clock: &'static str,
     /// [`NOT_RECORDED`].
-    pub not_recorded: [NotRecorded; 2],
+    pub not_recorded: [NotRecorded; 1],
     /// The interval's start and end, on the same clock.
     pub interval_ns: [u64; 2],
     /// Records the ring overwrote before the driver read them: frames
@@ -375,6 +396,9 @@ mod tests {
         record.input_oldest_ns = at_us(19_000);
         record.input_newest_received_ns = at_us(20_400);
         record.input_newest_dequeued_ns = at_us(20_450);
+        record.class = kui_frame::timings::FrameClass::PAINT
+            .with(kui_frame::timings::FrameClass::INPUT)
+            .with(kui_frame::timings::FrameClass::LAID_OUT);
         record.input_oldest_received_ns = at_us(19_300);
         record.input_newest_os = kui_frame::timings::OsEventTime::Stale;
         record.input_newest_os_ns = at_us(1_000);
@@ -391,6 +415,8 @@ mod tests {
         record.apply_drawable_reading(DrawableReading::Presented(at_us(3 * 8_333 + 3 * 8_333)));
         let frame = FrameRecord::from_timings(&record, Some(2));
         assert_eq!(frame.outcome, RecordOutcome::Presented);
+        assert_eq!(frame.frame_class, record.class.bits());
+        assert_eq!(frame.frame_group, RecordGroup::Reconciled);
         assert_eq!(frame.slot_gap, Some(1));
         assert_eq!(
             frame.input,
@@ -471,7 +497,8 @@ mod tests {
         assert_eq!(gaps, [None, None, Some(1), Some(3)]);
         let json = serde_json::to_value(&log).expect("serialize");
         assert_eq!(json["version"], FRAME_LOG_VERSION);
-        assert_eq!(json["not_recorded"][0]["field"], "frame_class");
+        assert_eq!(json["not_recorded"][0]["field"], "slot_missed");
+        assert_eq!(json["frames"][0]["frame_group"], "paint_only");
         assert!(
             json["clock"]
                 .as_str()

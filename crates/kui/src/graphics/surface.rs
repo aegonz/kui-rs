@@ -1629,6 +1629,9 @@ impl WindowSurface {
         if self.acquired.is_some() {
             return;
         }
+        // A rig's planted drawable wait, after the take and the check.
+        #[cfg(feature = "testing")]
+        crate::window::injector::spin_planted_drawable_wait();
         let acquired = self.acquire_next_frame();
         if acquired.is_ok() {
             stamps.mark_acquired();

@@ -30,6 +30,7 @@ use kui_test::Harness;
 use super::display::{DisplayChoice, place_on_display};
 use super::frames::FrameLog;
 use super::gaps::{PresentLog, count_parks};
+use super::glass::{OffGrid, PresentedCoverage};
 use super::load::{LoadedHost, default_threads};
 use super::plant::{Plant, PlantedStage};
 use super::pointer::{GridSweep, PointerSweep, pace_until};
@@ -222,6 +223,9 @@ struct DriverOutcome {
     /// The primary window's display, read back at the interval's start and
     /// end.
     displays: [Option<WindowDisplay>; 2],
+    /// Each window's content size as its session recorded it when the
+    /// interval started, primary first.
+    window_sizes: Vec<[u32; 2]>,
     /// The record buffers' room at the interval's start and end.
     record_capacity: RecordCapacity,
 }
@@ -235,19 +239,19 @@ pub fn run_t3(config: &T3Config) -> Result<T3Run> {
     ensure_plant_script(config)?;
     let windows = windows_for(config)?;
     let regions = ensure_script_regions(config.script, probe_regions(config)?)?;
+    let mut asked = vec![window_frame(windows.primary.as_ref())];
+    asked.extend(windows.secondary.as_deref().map(window_frame));
     let placement = config
         .display
         .as_ref()
-        .map(|choice| {
-            let mut frames = vec![window_frame(windows.primary.as_ref())];
-            frames.extend(windows.secondary.as_deref().map(window_frame));
-            place_on_display(&kui::window::active_displays(), choice, &frames)
-        })
+        .map(|choice| place_on_display(&kui::window::active_displays(), choice, &asked))
         .transpose()?;
     let at = |index: usize| {
-        placement
-            .as_ref()
-            .map(|placement| (placement.display.id, placement.positions[index]))
+        placement.as_ref().map(|placement| WindowPlace {
+            display: placement.display.id,
+            position: placement.positions[index],
+            shrink: shrink(asked[index], placement.frames[index]),
+        })
     };
     let positions: Vec<[i32; 2]> = placement.as_ref().map_or_else(Vec::new, |placement| {
         placement
@@ -442,19 +446,41 @@ fn window_frame(scene: &dyn CanaryScene) -> (f64, f64) {
     kui::window::titled_window_frame_size(content).unwrap_or(content)
 }
 
+/// Where `--display` put one window: its display, its frame's top-left, and
+/// how many points its content gives up to fit the visible frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WindowPlace {
+    display: u32,
+    position: (i32, i32),
+    shrink: (u32, u32),
+}
+
+/// How much a window clamped from frame `asked` to `placed` loses, in whole
+/// points: what its content gives up, the title bar keeping its height.
+fn shrink(asked: (f64, f64), placed: (f64, f64)) -> (u32, u32) {
+    let lost = |asked: f64, placed: f64| (asked - placed).max(0.0).ceil() as u32;
+    (lost(asked.0, placed.0), lost(asked.1, placed.1))
+}
+
 fn window_options(
     scene: &dyn CanaryScene,
     profile: LatencyProfile,
     title: &str,
-    placement: Option<(u32, (i32, i32))>,
+    placement: Option<WindowPlace>,
 ) -> WindowOptions {
     let (width, height) = window_size(scene);
+    let (lost_width, lost_height) = placement.map_or((0, 0), |place| place.shrink);
     let options = WindowOptions::new(title)
-        .size(width, height)
+        .size(
+            width.saturating_sub(lost_width).max(1),
+            height.saturating_sub(lost_height).max(1),
+        )
         .latency_profile(profile)
         .focus_on_open(true);
     match placement {
-        Some((display, (x, y))) => options.display(display).position(x, y),
+        Some(place) => options
+            .display(place.display)
+            .position(place.position.0, place.position.1),
         None => options,
     }
 }
@@ -508,6 +534,22 @@ fn read_display(
 ) -> Result<Option<WindowDisplay>> {
     pollster::block_on(controller.display(session))
         .map_err(|error| anyhow!("reading the window's display: {error}"))
+}
+
+/// Each open window's content size as its session records it, primary
+/// first: the size the system gave it, which a clamp makes smaller than the
+/// scene's.
+fn window_sizes(
+    controller: &WindowController,
+    primary: WindowSessionId,
+    secondary: Option<WindowSessionId>,
+) -> Vec<[u32; 2]> {
+    let sessions = controller.sessions().sessions;
+    std::iter::once(primary)
+        .chain(secondary)
+        .filter_map(|id| sessions.iter().find(|session| session.id == id))
+        .map(|session| [session.width, session.height])
+        .collect()
 }
 
 /// The refresh rate the record buffers reserve for: the display's highest,
@@ -654,6 +696,7 @@ fn measure(
             return Err(error);
         }
     };
+    let window_sizes = window_sizes(controller, primary_id, secondary_id);
     let reserved_for_hz = reserve_hz(display_at_start.as_ref(), inputs.config.refresh_hz);
     let (present_baseline, baseline_metrics) = aligned_baseline();
     let mut sampler = MetricsSampler::starting_at(baseline_metrics);
@@ -746,6 +789,7 @@ fn measure(
         present_mode,
         link_period,
         displays: [display_at_start, display_at_end?],
+        window_sizes,
         record_capacity,
     })
 }
@@ -1414,6 +1458,25 @@ fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// The script's class section over the primary window's presented frames;
+/// none when it presented nothing.
+fn class_sections(config: &T3Config, primary: &FrameTimingsSection) -> Vec<ClassSection> {
+    let submitted = primary.outcomes.submitted;
+    if submitted == 0 {
+        return Vec::new();
+    }
+    vec![ClassSection {
+        class: config.script.class(),
+        frames: submitted,
+        ui_ns: primary.spans.ui_ns.clone(),
+        render_cpu_ns: primary.spans.render_cpu_ns.clone(),
+        gpu_busy_ns: primary.gpu.busy_ns.clone(),
+        primitives: Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement),
+        allocs: Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement),
+        alloc_bytes: Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement),
+    }]
+}
+
 fn build_report(
     config: &T3Config,
     windows: &Windows,
@@ -1457,21 +1520,7 @@ fn build_report(
     };
     let records_dropped = outcome.primary.records_dropped;
     let slots = outcome.primary.link_slots;
-    let submitted = outcome.primary.outcomes.submitted;
-    let classes = if submitted == 0 {
-        Vec::new()
-    } else {
-        vec![ClassSection {
-            class: config.script.class(),
-            frames: submitted,
-            ui_ns: outcome.primary.spans.ui_ns.clone(),
-            render_cpu_ns: outcome.primary.spans.render_cpu_ns.clone(),
-            gpu_busy_ns: outcome.primary.gpu.busy_ns.clone(),
-            primitives: Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement),
-            allocs: Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement),
-            alloc_bytes: Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement),
-        }]
-    };
+    let classes = class_sections(config, &outcome.primary);
     let exact_frames = outcome
         .primary
         .input
@@ -1504,10 +1553,13 @@ fn build_report(
             window_positions,
             outcome.present_mode.map(PresentModeName::from),
             outcome.link_period,
-        ),
+        )
+        .with_window_sizes(outcome.window_sizes),
         input_stages: InputStageSection::from_records(&outcome.records),
         record_capacity: outcome.record_capacity,
         plant: config.plant,
+        presented_coverage: PresentedCoverage::from_records(&outcome.records),
+        off_grid: OffGrid::from_records(&outcome.records),
     };
     let mut readings = ReplicaReadings::not_captured(NotCapturedReason::DriverLacksMeasurement);
     let scene_readings = windows.primary.readings();
@@ -1772,6 +1824,38 @@ mod tests {
         let hub = linked_hub(Duration::from_nanos(16_666_667));
         let error = wait_stepped(&hub, Duration::from_secs(10), || false).expect_err("closed");
         assert!(error.to_string().contains("closed before"), "{error}");
+    }
+
+    /// S2-5.2: a window `--display` clamps opens with its content smaller by
+    /// what its frame lost, on that display, at the placed position.
+    #[test]
+    fn a_clamped_window_opens_smaller_by_what_its_frame_lost() {
+        let windows = windows_for(&config(T3Script::LiveTicks)).expect("windows");
+        let (width, height) = window_size(windows.primary.as_ref());
+        let asked = (f64::from(width), f64::from(height) + 28.0);
+        let placed = (asked.0, asked.1 - 40.5);
+        assert_eq!(shrink(asked, placed), (0, 41), "whole points, rounded up");
+        assert_eq!(shrink(asked, asked), (0, 0));
+        let place = WindowPlace {
+            display: 1,
+            position: (156, 33),
+            shrink: shrink(asked, placed),
+        };
+        let options = window_options(
+            windows.primary.as_ref(),
+            LatencyProfile::default(),
+            "clamped",
+            Some(place),
+        );
+        assert_eq!((options.width, options.height), (width, height - 41));
+        assert_eq!(options.display, Some(1));
+        let unplaced = window_options(
+            windows.primary.as_ref(),
+            LatencyProfile::default(),
+            "free",
+            None,
+        );
+        assert_eq!((unplaced.width, unplaced.height), (width, height));
     }
 
     #[test]
@@ -2427,6 +2511,7 @@ mod tests {
             present_mode: None,
             link_period: None,
             displays: [None, None],
+            window_sizes: vec![[1200, 800]],
             record_capacity: RecordCapacity {
                 reserved_for_hz: 120,
                 primary: [1_024, 1_024],
@@ -2474,6 +2559,57 @@ mod tests {
         assert_eq!(extras.feed_publishes, 5);
         // The section's one presented frame, over one second.
         assert_eq!(extras.presented_per_s_milli, 1_000);
+    }
+
+    /// S2-5.1: static_idle and scrub_seek present nothing in a window; the
+    /// run still writes its report, with no frame held to the exact-time
+    /// rule. A streak whose layer reported no times still fails.
+    #[test]
+    fn a_run_that_presented_nothing_still_writes_a_report() {
+        use kui_frame::timings::{FrameOutcome, FrameTimings, PresentedSource};
+
+        let config = config(T3Script::LiveTicks);
+        let windows = windows_for(&config).expect("windows");
+        let hub = Arc::new(WindowTimings::new(
+            WindowSessionId::next(),
+            Duration::from_millis(1),
+            8,
+        ));
+        let now = Instant::now();
+        let silent = WindowTimingsReader::start(Arc::clone(&hub), now).finish(now);
+        assert_eq!(silent.outcomes.submitted, 0);
+        let mut idle = outcome(0..=1);
+        idle.primary = silent;
+        let report = report_of(
+            &config,
+            &windows,
+            idle,
+            &PresentSubmissionMetrics::default(),
+        )
+        .expect("a run that presented nothing is still a run");
+        let Metric::Measured(extras) = &report.windowed else {
+            panic!("a T3 report carries its windowed extras");
+        };
+        assert_eq!(extras.presented_coverage.presented, 0);
+        assert_eq!(extras.off_grid.exact_frames, 0);
+        let mut broken = outcome(0..=1);
+        broken.records = (1..=20)
+            .map(|slot| {
+                let mut record = FrameTimings::new(slot);
+                record.slot_index = slot;
+                record.outcome = FrameOutcome::Submitted;
+                record.presented_source = PresentedSource::PresentCallLowerBound;
+                record
+            })
+            .collect();
+        let error = report_of(
+            &config,
+            &windows,
+            broken,
+            &PresentSubmissionMetrics::default(),
+        )
+        .expect_err("a streak with no exact times");
+        assert!(error.to_string().contains("in a streak"), "{error:#}");
     }
 
     #[test]
@@ -2802,6 +2938,7 @@ mod tests {
             Some(2)
         );
         assert_eq!(extras.display.window_positions, [[1592, 6]]);
+        assert_eq!(extras.display.window_sizes, [[1200, 800]], "the real size");
         assert_eq!(
             extras.display.present_mode,
             Metric::Measured(PresentModeName::Immediate)
