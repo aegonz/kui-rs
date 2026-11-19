@@ -796,6 +796,8 @@ mod tests {
         let other = Arc::clone(engine.shape_style("\u{e9}a", &TextStyle::default(), None, 1.0));
         engine.caret_stops(&other, "a\u{e9}b", &mut stops);
         assert_eq!(stops.len(), 4);
+        assert_eq!(stops[1], stops[0], "byte 1 takes the first cluster's edge");
+        assert!(stops[2] > stops[1]);
         // Control: the old core's measurer shapes on every caret query.
         let measurer =
             TextMeasurer::from_system(crate::TextSystem::with_bundled_fonts([TUFFY], "Tuffy"));
