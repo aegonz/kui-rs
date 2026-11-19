@@ -13,8 +13,8 @@ use crate::bindings;
 use crate::flags::*;
 use crate::wgsl::{PRELUDE_WGSL, RECORDS_WGSL};
 use crate::{
-    EffectRec, GlyphRec, ImageRec, LineRec, Paint32, PaletteEntry, QuadRec, RowResolved,
-    SeriesDrawRec, SlotRef, SpriteRec,
+    EffectRec, FrameGlobals, GlyphRec, ImageRec, LineRec, Paint32, PaletteEntry, QuadRec,
+    RowResolved, SeriesDrawRec, SlotRef, SpriteRec,
 };
 
 /// The scalar kind of a member, as WGSL declares it.
@@ -159,6 +159,7 @@ fn rust_layouts() -> Vec<RustLayout> {
             reserved
         }),
         rust_layout!(PaletteEntry { rgba }),
+        rust_layout!(FrameGlobals { viewport }),
     ]
 }
 
@@ -434,11 +435,26 @@ fn bindings_match_rust() {
         ("kui_order", bindings::ORDER, "u32"),
         ("kui_images", bindings::IMAGES, "ImageRec"),
     ];
+    let uniforms = 1;
     let module = parse(PRELUDE_WGSL);
     let mut seen = 0;
     for (_, global) in module.global_variables.iter() {
         let name = global.name.as_deref().unwrap_or("<unnamed>");
         let binding = global.binding.as_ref().expect("every global is bound");
+        if name == "kui_globals" {
+            // The one uniform: the frame globals, whole, at binding 0.
+            assert_eq!(global.space, naga::AddressSpace::Uniform);
+            assert_eq!(
+                (binding.group, binding.binding),
+                (bindings::GROUP, bindings::GLOBALS)
+            );
+            assert_eq!(
+                module.types[global.ty].name.as_deref(),
+                Some("FrameGlobals")
+            );
+            seen += 1;
+            continue;
+        }
         assert_eq!(
             global.space,
             naga::AddressSpace::Storage {
@@ -466,7 +482,11 @@ fn bindings_match_rust() {
         );
         seen += 1;
     }
-    assert_eq!(seen, expected.len(), "every declared binding is checked");
+    assert_eq!(
+        seen,
+        expected.len() + uniforms,
+        "every declared binding is checked"
+    );
     // No two bindings share a number, the reserved ones included.
     let mut numbers = [
         bindings::GLOBALS,

@@ -29,6 +29,7 @@ pub mod f16;
 pub mod flags;
 mod fold;
 mod footprint;
+mod globals;
 mod handles;
 #[cfg(test)]
 mod layout_tests;
@@ -48,6 +49,7 @@ pub use delta::{
 };
 pub use fold::FoldReport;
 pub use footprint::{AA_PAD_PX, Footprint, GivenBounds, SNAP_PAD_PX};
+pub use globals::FrameGlobals;
 pub use handles::{IndexTooLarge, PropId, RangeId, RowIndex, SegmentId, SlotRef};
 pub use line::{LineCap, LineRec};
 pub use quad::{QuadRec, QuadVariant};
