@@ -516,6 +516,13 @@ impl Uploader {
         self.staged_this_frame = false;
     }
 
+    /// Wait (bounded) until every submission so far is complete, outside
+    /// the frame flow and uncounted: for measurement reads. Whether it is.
+    /// It waits on either route: [`Self::end_frame`] notes every frame.
+    pub(crate) fn settle(&mut self, shared: &DeviceShared) -> bool {
+        self.completion.check(shared, WAIT_BOUND)
+    }
+
     /// One zero-timeout completion check outside the frame flow: whether
     /// every submission so far is complete. Measured by the bench.
     pub(crate) fn poll_completion(&mut self, shared: &DeviceShared) -> bool {

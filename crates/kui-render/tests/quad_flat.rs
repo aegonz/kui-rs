@@ -217,14 +217,25 @@ fn pass_timestamps_read_back_per_frame() {
     let (mirror, _) = scene(1.0);
     window.apply(&mirror.full());
     let mut times = Vec::new();
-    for frames in [3, 6] {
+    for frames in [3_u64, 6] {
         for _ in 0..frames {
             window.render_full(&target);
         }
         times.clear();
+        let invalid_before = window.counters().invalid_gpu_times;
         window.read_gpu_times(&mut times);
-        // At most the last four frames are kept.
-        assert_eq!(times.len(), frames.min(4), "{times:?}");
+        let invalid = window.counters().invalid_gpu_times - invalid_before;
+        // At most the last four frames are kept. A pair with a zero tick or
+        // an end not after its begin is counted, not read.
+        assert_eq!(
+            times.len() as u64 + invalid,
+            frames.min(4),
+            "{times:?}, {invalid} invalid"
+        );
+        // The read waits for the last frame, so none is invalid: a resolve
+        // right behind it read an unwritten end (a reversed pair) under
+        // GPU load.
+        assert_eq!(invalid, 0, "{times:?}");
         assert!(
             times
                 .iter()
