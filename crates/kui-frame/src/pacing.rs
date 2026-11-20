@@ -1,4 +1,4 @@
-//! The vsync'd pacer (PACE-1).
+//! The vsync'd pacer.
 //!
 //! The owner ruled on 2026-11-19 that KUI never tears: every present is
 //! synchronised to the display's refresh, on every display. Latency is
@@ -7,24 +7,27 @@
 //! refresh it targets, and when to make the present call. It is pure: the
 //! host gives it the time (stamps on the [`crate::timings::stamp_ns`]
 //! clock) and the presented readings, and it reads no clock, takes no lock
-//! and allocates nothing. It productises the session-7 probe's V3' pacer
-//! (`leo/v2-f101-probe`, 35bc990d), without the probe's timer.
+//! and allocates nothing. It productises the V3' pacer that session 7
+//! measured (`leo/v2-f101-probe`, 35bc990d), without that probe's timer.
 //!
 //! # The rules
 //! 1. **One pending.** Frame k+1 starts once frame k's present call is made
 //!    and frame k's call instant has passed; it aims at `target_k + T` or
-//!    later, so no refresh is planned twice. Nothing waits on a reading.
+//!    later, so no refresh is planned twice. Nothing waits on a reading. A
+//!    wake later than half the frame's work, or [`PACE_MAX_SPIN`] if that is
+//!    more, plans the frame once more for the next refresh it can make; a
+//!    frame planned again starts when woken, however late.
 //! 2. **The presented grid** ([`PresentedGrid`]). T and the refreshes are
 //!    learned from presented times, never from link timestamps (the 165 Hz
 //!    DELL's are not a refresh grid). A display move or a rate change
 //!    ([`Pacer::follow`]) resets all of it.
 //! 3. **Every unread frame** is tracked in a ring of [`UNREAD_SLOTS`]: each
-//!    reading, the older ones too, reaches the grid, the floor, the skip
-//!    judge and the reserve.
+//!    reading, the older ones too, reaches the grid, the floor and the skip
+//!    judge, and the reserve unless it was queued behind a late frame.
 //! 4. **The floor and the skip.** The floor is the lowest glass − target,
 //!    in whole refreshes, over the last [`FLOOR_SPAN`] of readings. A reading
 //!    at floor + n skips n targets, and nothing is judged again until a
-//!    frame planned after that skip reports (F-82's drain rule): the frames
+//!    frame planned after that skip reports (the drain rule): the frames
 //!    planned before it are queued behind the late one. The floor-rise
 //!    rule: [`FLOOR_RISE_READINGS`] judged readings in a row at the same
 //!    higher level, each the display's (not a reserve or cost miss), make
@@ -33,30 +36,36 @@
 //!    session 7's `V3P3L2-dell-r1`, frame 1529 still landed two late after
 //!    a skip, and the second skip drained it), so one failed drain does not
 //!    raise the floor: raised there, the queued frame would have stayed,
-//!    one refresh late, with nothing left to drain it. A path that really
-//!    went a refresh deeper costs two skips, not a skip on every judged
-//!    reading for a second.
+//!    one refresh late, until a probe drained it. A path that really went
+//!    a refresh deeper costs two skips, not a skip on every judged reading
+//!    for a second. With no skip while the floor rises, no hold's queue
+//!    would ever drain: at one frame a refresh, a queue only drains by a
+//!    skip.
 //!
 //!    The probe. Presented times cannot tell a deeper path from a queue: a
 //!    frame queued behind a late one lands as late as a deeper path would
-//!    put it, and at one frame a refresh the queue never drains. So the
-//!    first judged reading on a new grid skips one target (a startup queue
-//!    drains: session 7's `V3P3L4.5-dell-r2` landed its first 20 frames two
-//!    refreshes late and every later one one late, once a skip drained
-//!    it), and while the floor stands above the lowest one the grid has
-//!    read since, a judged reading at the floor skips one target
-//!    [`PROBE_FIRST_GAP`] after the floor got there, then at gaps that
-//!    double up to [`PROBE_MAX_GAP`]. A path that came back shows at once
-//!    (the floor is the lowest reading), so a floor raised for a while
-//!    (`V3P3L5-dell-r1`, `V3P3L5.5-dell-r1`) comes down again; a path still
-//!    deep costs a repeat a probe.
-//! 5. **The lead is L5's reserve m** ([`ReserveController`], keyed by
-//!    display and drawables, learned per display from its misses). The
+//!    put it. So the first judged reading on a new grid skips one target,
+//!    and so does the first after each such probe that lowered the reading
+//!    (a startup queue drains a target at a time: session 7's
+//!    `V3P3L4.5-dell-r2` landed its first 20 frames two refreshes late and
+//!    every later one one late, once a skip drained it). While the floor
+//!    then stands above the lowest one the grid has read, a judged reading
+//!    at the floor skips one target [`PROBE_FIRST_GAP`] after the floor got
+//!    there, then at gaps that double up to [`PROBE_MAX_GAP`]. A path that
+//!    came back shows at once (the floor is the lowest reading); a path
+//!    still deep costs a repeat a probe.
+//! 5. **The lead is the learned reserve m** ([`ReserveController`], keyed
+//!    by display and drawables, learned per display from its misses). The
 //!    call goes at target − m; m is signed, but starts at
 //!    [`crate::PACED_RESERVE_START`] (1.5 ms) on every display and is
 //!    learned down to [`crate::PACED_RESERVE_MIN`] (0.5 ms) at the least,
 //!    from session 8's lead sweep (the evidence is on those constants).
-//!    The reserve judges each frame against the floor.
+//!    The reserve judges each frame against the floor. Until the first
+//!    judged reading teaches the reserve its on-time phase, frames are
+//!    called at the reserve's ceiling (3/4 T), so the first floor is read
+//!    with the most lead the pacer gives: read with a lead below the
+//!    display's need, the first floor would be a refresh too deep, and
+//!    nothing would show it.
 //! 6. **Drawables** ([`PaceDisplay::drawables`]): three on a fixed-rate
 //!    display of 150 Hz or more, two elsewhere. The host applies it.
 //!
@@ -66,17 +75,17 @@
 //! than [`PACE_MAX_SPIN`]: the link thread's deadlines
 //! ([`crate::link_thread::LinkControl::arm_deadline`]: a stretch-aware park,
 //! then a [`crate::link_thread::SPIN_TAIL`] spin), or a thread under the
-//! time-constraint policy (R1w's work interval) sleeping in
-//! `mach_wait_until`. The probe's wait (halving naps, then up to 1.4 ms of
-//! spin) burned about 40 % of a core and must not ship. A call that wakes
-//! more than [`crate::PACED_CALL_SLACK`] late is a cost miss, not m's.
+//! time-constraint policy (a work interval) sleeping in `mach_wait_until`.
+//! The V3' probe's wait (halving naps, then up to 1.4 ms of spin) burned
+//! about 40 % of a core and must not ship. A call that wakes more than
+//! [`crate::PACED_CALL_SLACK`] late is a cost miss, not m's.
 //!
-//! # Acceptance (PACE-2's window proof)
+//! # Acceptance (the window proof of the host's wiring)
 //! - Display sync is on, and no on-screen gap is under 0.9 T.
 //! - At least 99 % of 1/T presents per second on every display.
 //! - The DELL repeats no more refreshes a minute than V3' at 4.5 ms did in
-//!   session 7 (64 a minute, the median of two runs); tightened after the
-//!   repeat attribution (session-7 counsel item 7).
+//!   session 7 (64 a minute, the median of two runs); to be tightened once
+//!   the repeats are attributed by cause.
 //! - Call-to-glass is reported in refreshes, with no bar.
 
 use std::time::Duration;
@@ -111,9 +120,12 @@ pub const FLOOR_RISE_READINGS: u32 = 3;
 /// [`FLOOR_SPAN`].
 pub const PROBE_FIRST_GAP: Duration = Duration::from_millis(250);
 
-/// The longest wait between probes: each probe that finds the path still
-/// as deep doubles the wait up to this, a repeat every 8 s at most.
-pub const PROBE_MAX_GAP: Duration = Duration::from_secs(8);
+/// The longest wait between probes.
+///
+/// Each probe that finds the path still as deep doubles the wait up to
+/// this, so a floor that stays above the grid's lowest costs about one
+/// repeat a minute (eight in the first).
+pub const PROBE_MAX_GAP: Duration = Duration::from_secs(64);
 
 /// Presented gaps the grid learns its period from (the newest ones).
 pub const GRID_SAMPLES: usize = 64;
@@ -127,6 +139,7 @@ pub const PACE_MAX_SPIN: Duration = Duration::from_micros(250);
 const FLOOR_SPAN_NS: u64 = FLOOR_SPAN.as_nanos() as u64;
 const PROBE_FIRST_GAP_NS: u64 = PROBE_FIRST_GAP.as_nanos() as u64;
 const PROBE_MAX_GAP_NS: u64 = PROBE_MAX_GAP.as_nanos() as u64;
+const PACE_MAX_SPIN_NS: u64 = PACE_MAX_SPIN.as_nanos() as u64;
 
 /// How a display refreshes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,7 +173,7 @@ impl PaceDisplay {
     ///
     /// Session 7: with two, the one-pending gate could not hold 165/s on the
     /// DELL; with three it held 99.3 % of 1/T. The LG and the panel held
-    /// 99.5 % or more with two, and a third is one more queued refresh.
+    /// 99.3 % or more with two, and a third is one more queued refresh.
     pub const fn drawables(&self) -> u32 {
         if self.fast_fixed() { 3 } else { 2 }
     }
@@ -200,7 +213,9 @@ pub struct PaceReading {
     pub late: i64,
     /// The floor after it.
     pub floor: i64,
-    /// How the reserve read it.
+    /// How the reserve read it: [`Landing::Off`] for a frame queued behind
+    /// a late one (planned before the skip that drains it), which the
+    /// reserve does not read.
     pub landing: Landing,
 }
 
@@ -342,6 +357,8 @@ struct Plan {
     call_ns: u64,
     reserve_ns: i64,
     on_grid: bool,
+    /// Planned again after a late wake: it starts when woken, however late.
+    replanned: bool,
 }
 
 /// Recent readings' lateness, for the floor: a fixed ring.
@@ -418,11 +435,14 @@ pub struct Pacer {
     /// and how many.
     rise: Option<(i64, u32)>,
     rise_readings: u32,
-    /// The lowest floor read since the grid's startup probe; `None` until
-    /// a frame planned after that probe reports.
+    /// The lowest floor read since the grid's startup probes; `None` until
+    /// they end.
     base: Option<i64>,
-    /// The presented time from which a probe is due; `Some(0)` on a new
-    /// grid (the startup probe).
+    /// The level the latest startup probe was taken at; `None` on a new
+    /// grid.
+    startup: Option<i64>,
+    /// The presented time from which a probe of a floor above `base` is
+    /// due.
     probe_at: Option<u64>,
     probe_gap_ns: u64,
     reserve: ReserveController,
@@ -452,7 +472,8 @@ impl Pacer {
             rise: None,
             rise_readings: FLOOR_RISE_READINGS,
             base: None,
-            probe_at: Some(0),
+            startup: None,
+            probe_at: None,
             probe_gap_ns: PROBE_FIRST_GAP_NS,
             reserve: ReserveController::new(),
             counts: PaceCounts::default(),
@@ -477,7 +498,8 @@ impl Pacer {
             self.window.clear();
             self.rise = None;
             self.base = None;
-            self.probe_at = Some(0);
+            self.startup = None;
+            self.probe_at = None;
             self.probe_gap_ns = PROBE_FIRST_GAP_NS;
             let key = ReserveKey {
                 display: display.id,
@@ -522,12 +544,16 @@ impl Pacer {
         {
             return PaceDecision::WaitUntil(pending.call_ns);
         }
-        if now_ns > plan.start_ns + work_ns / 2 {
+        // A wake inside the wait's own spin, or half the work, is on time.
+        let tolerance = (work_ns / 2).max(PACE_MAX_SPIN_NS);
+        if !plan.replanned && now_ns > plan.start_ns.saturating_add(tolerance) {
             // The gate opened (or the host woke) too late for this refresh:
             // aim at the next one the frame can make. That plan starts now
-            // or later.
+            // or later, and starts when woken, so a host that always wakes
+            // late still makes every frame.
             self.counts.replans += 1;
             plan = self.plan_at(now_ns, work_ns);
+            plan.replanned = true;
             self.plan = Some(plan);
             if now_ns < plan.start_ns {
                 return PaceDecision::WaitUntil(plan.start_ns);
@@ -569,6 +595,7 @@ impl Pacer {
             call_ns,
             reserve_ns: m,
             on_grid,
+            replanned: false,
         }
     }
 
@@ -619,17 +646,26 @@ impl Pacer {
         let before = self.window.floor();
         self.window.push(presented, late);
         let floor = self.window.floor().unwrap_or(late);
-        let landing = self.reserve.observe(
-            &PresentedOutcome {
-                presented_ns: presented,
-                exact: true,
-                target_ns: frame.target_ns,
-                deadline_ns: add_signed(frame.target_ns, -frame.reserve_ns),
-                present_returned_ns: frame.returned_ns,
-                period_ns: display.period_ns,
-            },
-            Some(floor),
-        );
+        // A frame planned before a skip that is still draining was queued
+        // behind a late one: late for a reason m cannot fix, so the
+        // reserve does not read it.
+        let queued =
+            self.skip_due > 0 || self.judge_from.is_some_and(|from| frame.target_ns < from);
+        let landing = if queued {
+            Landing::Off
+        } else {
+            self.reserve.observe(
+                &PresentedOutcome {
+                    presented_ns: presented,
+                    exact: true,
+                    target_ns: frame.target_ns,
+                    deadline_ns: add_signed(frame.target_ns, -frame.reserve_ns),
+                    present_returned_ns: frame.returned_ns,
+                    period_ns: display.period_ns,
+                },
+                Some(floor),
+            )
+        };
         if late > floor {
             self.counts.late_readings += 1;
         }
@@ -686,12 +722,21 @@ impl Pacer {
     /// The probe rule (rule 4) for a judged reading at the floor, at `at`
     /// on the presented clock.
     fn at_floor(&mut self, floor: i64, at: u64) {
-        let base = match self.base {
-            Some(base) => base.min(floor),
-            // A new grid: its first judged reading probes.
-            None if self.probe_at.is_some() => return self.probe(),
-            // The first frame planned after the startup probe.
-            None => floor,
+        let base = match (self.base, self.startup) {
+            (Some(base), _) => base.min(floor),
+            // A new grid's first judged reading probes, and so does the
+            // first after a startup probe that lowered the reading: a
+            // startup queue deeper than one drains a target at a time.
+            (None, None) => {
+                self.startup = Some(floor);
+                return self.probe();
+            }
+            (None, Some(level)) if floor < level => {
+                self.startup = Some(floor);
+                return self.probe();
+            }
+            // A startup probe that changed nothing: the queue is gone.
+            (None, Some(_)) => floor,
         };
         self.base = Some(base);
         if floor <= base {
@@ -802,6 +847,12 @@ mod tests {
         readings: Vec<PaceReading>,
         unjudged: u64,
         most_unread: usize,
+        /// Each reading's glass, beside `readings`.
+        glasses: Vec<u64>,
+        /// The glass of each reading that decided a probe.
+        probed_at: Vec<u64>,
+        /// How late each present call is made after its instant.
+        call_late: u64,
     }
 
     impl Sim {
@@ -826,6 +877,9 @@ mod tests {
                 readings: Vec::new(),
                 unjudged: 0,
                 most_unread: 0,
+                glasses: Vec::new(),
+                probed_at: Vec::new(),
+                call_late: 0,
             }
         }
 
@@ -840,8 +894,15 @@ mod tests {
             {
                 self.queue.pop_front();
                 self.now = self.now.max(due);
+                let probes = self.pacer.counts().probes;
                 match self.pacer.on_reading(id, glass) {
-                    Some(reading) => self.readings.push(reading),
+                    Some(reading) => {
+                        self.readings.push(reading);
+                        self.glasses.extend(glass);
+                        if self.pacer.counts().probes > probes {
+                            self.probed_at.extend(glass);
+                        }
+                    }
                     None => self.unjudged += 1,
                 }
             }
@@ -880,7 +941,7 @@ mod tests {
                         self.starts.push(start);
                         // The frame's work, then its present call, held
                         // to its instant.
-                        let call = start.call_ns.max(self.now + WORK);
+                        let call = start.call_ns.max(self.now + WORK) + self.call_late;
                         self.deliver(call);
                         let returned = call + 20 * US;
                         self.pacer.on_present_called(id, returned);
@@ -1066,6 +1127,14 @@ mod tests {
             let gaps = sim.target_gaps(100);
             let other: Vec<_> = gaps.iter().filter(|&&gap| gap != 1).collect();
             assert_eq!(other, [&(1 + held)], "held {held}");
+            // Only the held frame reaches the reserve; the frames queued
+            // behind it do not.
+            let read: Vec<_> = sim
+                .readings
+                .iter()
+                .filter(|reading| reading.late > 1 && reading.landing != Landing::Off)
+                .collect();
+            assert_eq!(read.len(), 1, "held {held}: {read:?}");
         }
     }
 
@@ -1106,6 +1175,20 @@ mod tests {
         assert_eq!(counts.floor_changes, 1);
         assert_eq!(sim.pacer.floor(), Some(2));
         assert!(sim.last_late(300).iter().all(|&late| late == 2));
+        // The reserve forgot its phase when the floor moved: frames at the
+        // new floor are clean to it, not a refresh late (the frames queued
+        // behind a probe's skip it does not read).
+        let from = sim.readings.len() - 300;
+        let landings = &sim.readings[from..];
+        assert!(
+            landings
+                .iter()
+                .all(|reading| matches!(reading.landing, Landing::Clean | Landing::Off))
+        );
+        let clean = landings
+            .iter()
+            .filter(|reading| reading.landing == Landing::Clean);
+        assert!(clean.count() >= 290);
         let storm = deeper(u32::MAX);
         let counts = storm.pacer.counts();
         assert!(counts.skips >= 30, "{counts:?}");
@@ -1240,6 +1323,138 @@ mod tests {
         assert_eq!(counts.floor_rises, 0);
     }
 
+    /// A wake up to half the work, or the wait's 0.25 ms spin if that is
+    /// more, keeps the frame's refresh; a later one plans the frame once
+    /// more, and a frame planned again starts when woken: a host that always
+    /// wakes late still makes every frame.
+    #[test]
+    fn a_late_wake_re_plans_once_and_never_stalls() {
+        let t = DELL.period_ns;
+        for (work, late) in [(0, 1), (0, 240 * US), (200 * US, 240 * US), (MS, 400 * US)] {
+            let mut pacer = Pacer::new();
+            pacer.follow(DELL);
+            let PaceDecision::Start(first) = pacer.decide(BASE, work) else {
+                panic!("the first frame starts")
+            };
+            pacer.on_present_called(1, first.call_ns);
+            let PaceDecision::WaitUntil(at) = pacer.decide(first.call_ns, work) else {
+                panic!("the second frame is planned")
+            };
+            let PaceDecision::Start(second) = pacer.decide(at + late, work) else {
+                panic!("work {work}, {late} late: it starts")
+            };
+            assert_eq!(second.target_ns, first.target_ns + t);
+            assert_eq!(pacer.counts().replans, 0);
+        }
+        // A host always 300 µs late, with no work estimate: every wake is
+        // past the tolerance, and every frame still starts.
+        let mut pacer = Pacer::new();
+        pacer.follow(DELL);
+        let mut now = BASE;
+        let mut started = 0;
+        for _ in 0..1_000 {
+            match pacer.decide(now, 0) {
+                PaceDecision::Start(start) => {
+                    started += 1;
+                    now = now.max(start.call_ns) + 300 * US;
+                    pacer.on_present_called(started, now);
+                }
+                PaceDecision::WaitUntil(at) => now = at + 300 * US,
+                other => panic!("{other:?}"),
+            }
+        }
+        let replans = pacer.counts().replans;
+        assert!(started >= 300, "{started} frames");
+        assert!(replans <= started, "each frame re-planned once at most");
+    }
+
+    /// A startup queue of any depth drains: each startup probe that
+    /// lowers the reading is followed by another, and the one that changes
+    /// nothing ends them. A queue d deep costs d + 1 probes.
+    #[test]
+    fn a_startup_queue_drains_however_deep() {
+        for deep in 0..=3 {
+            let mut sim = dell(600 * US);
+            sim.holds.push_back((0, deep));
+            sim.run(600);
+            let counts = sim.pacer.counts();
+            assert_eq!(sim.pacer.floor(), Some(1), "{deep} deep: {counts:?}");
+            assert!(sim.last_late(300).iter().all(|&late| late == 1));
+            assert_eq!(counts.probes, deep + 1, "{deep} deep");
+            assert_eq!((counts.skips, counts.floor_rises), (0, 0));
+        }
+    }
+
+    /// The floor is the lowest reading over [`FLOOR_SPAN`], not over the
+    /// ring: on the LG (the ring holds 3.4 s there) with no floor-rise rule,
+    /// a path a refresh deeper becomes the floor when the last reading at
+    /// the old floor is a second old.
+    #[test]
+    fn the_floor_is_the_lowest_reading_over_one_second() {
+        let mut sim = Sim::new(LG, 1, 250 * US as i64, MS);
+        sim.pacer.rise_readings = u32::MAX;
+        sim.run(300);
+        sim.deadline += LG.period_ns;
+        sim.run(200);
+        let last_low = sim.readings.iter().rposition(|reading| reading.late == 1);
+        let raised = sim.readings.iter().position(|reading| reading.floor == 2);
+        let (Some(last_low), Some(raised)) = (last_low, raised) else {
+            panic!("the path went deeper and the floor followed")
+        };
+        let after = sim.glasses[raised] - sim.glasses[last_low];
+        let span = FLOOR_SPAN.as_nanos() as u64;
+        assert!(
+            (span..=span + 2 * LG.period_ns).contains(&after),
+            "{after} ns"
+        );
+    }
+
+    /// Calls made late (the host's cost, not m's) land late and drain, but
+    /// never count toward a floor rise, however many in a row.
+    #[test]
+    fn cost_misses_drain_but_never_raise_the_floor() {
+        let mut sim = dell(600 * US);
+        sim.run(300);
+        sim.call_late = 2 * MS;
+        sim.run(40);
+        sim.call_late = 0;
+        sim.run(300);
+        let counts = sim.pacer.counts();
+        assert!(counts.skips >= 3, "{counts:?}");
+        assert_eq!(counts.floor_rises, 0, "{counts:?}");
+        assert_eq!(sim.pacer.floor(), Some(1));
+        assert!(sim.last_late(200).iter().all(|&late| late == 1));
+        let entry = sim.pacer.reserve().report().entries[0].expect("the DELL's entry");
+        assert!(entry.counts().cost_misses >= 3, "{:?}", entry.counts());
+    }
+
+    /// A floor above the grid's lowest is probed 0.25 s after it rose,
+    /// then at gaps that double up to [`PROBE_MAX_GAP`], and on at that
+    /// gap while the path stays deep.
+    #[test]
+    fn a_raised_floor_is_probed_at_doubling_gaps_up_to_a_minute() {
+        let mut sim = dell(600 * US);
+        sim.run(200);
+        sim.deadline += DELL.period_ns;
+        let startup = sim.probed_at.len();
+        // About 200 s of frames: past two probes at the longest gap.
+        sim.run(33_000);
+        assert_eq!(sim.pacer.floor(), Some(2));
+        let probes = &sim.probed_at[startup..];
+        let gaps: Vec<u64> = probes.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        let mut expected = PROBE_FIRST_GAP.as_nanos() as u64 * 2;
+        assert!(gaps.len() >= 9, "{gaps:?}");
+        for gap in gaps {
+            // A gap starts at the first judged reading after the probe
+            // before it, a few frames on.
+            assert!(
+                (expected..expected + 50 * MS).contains(&gap),
+                "{gap} ns, expected {expected}"
+            );
+            expected = (expected * 2).min(PROBE_MAX_GAP.as_nanos() as u64);
+        }
+    }
+
     /// T is learned from presented times, not taken from the display: the
     /// DELL reports a 165 Hz period (6 060 606 ns), and its presented times
     /// run 6 057 708 ns apart (session 7). Every target after the first
@@ -1355,23 +1570,26 @@ mod tests {
         assert_eq!(crate::PACED_CALL_SLACK, PACE_MAX_SPIN);
     }
 
-    /// Session 7's V3' runs on the DELL and the LG (`runs.md`), one line a
-    /// run: its name, T, the lead, the reading lag p50 (µs), its floor and
-    /// V3''s own floor at its end (`runs.md`'s `floor T` and `pacer floor
-    /// (end)`), then each frame's level in refreshes, in frame order, as
-    /// `level*count` (`-`: no reading). A level is glass − target, except
-    /// that a frame that reached the glass one refresh after the frame
-    /// before it may have ridden V3''s queue, which the replay's Fifo
-    /// rebuilds for the pacer's own frames: it is replayed at the lowest
-    /// level that a frame landing after an empty refresh (nothing queued
-    /// ahead of it) showed within 1 s after it, never above its own.
+    /// Session 7's V3' runs on the DELL, the LG and the panel (`runs.md`),
+    /// one line a run: its name, T, the lead, the reading lag p50 (µs), its
+    /// floor and V3''s own floor at its end (`runs.md`'s `floor T` and
+    /// `pacer floor (end)`), the targets V3' skipped, then each frame's level
+    /// in refreshes, in frame order, as `level*count` (`-`: no reading). A
+    /// level is glass − target, except that a frame that reached the glass
+    /// one refresh after the frame before it may have ridden V3''s queue,
+    /// which the replay's Fifo rebuilds for the pacer's own frames: it is
+    /// replayed at the lowest of its own level, the levels that frames
+    /// landing after an empty refresh showed within 1 s after it, and the
+    /// level of V3''s next skip frame.
     const SESSION_7: &str = include_str!("../tests/fixtures/pace-session7-v3p.txt");
 
     /// Each run replayed through the pacer: frame i lands its level after
     /// the pacer's own target, in order (Fifo), its reading the run's lag
     /// later. The floor (the median of the floor after each reading, as
-    /// `runs.md` takes it) and the floor at the end are the run's.
-    /// Printed with `--nocapture`.
+    /// `runs.md` takes it) and the floor at the end are the run's: 1 on the
+    /// DELL and the LG, 2 on the panel. The refreshes the pacer chose to
+    /// repeat (skipped targets and probes) are no more than V3''s skipped
+    /// targets and five. Printed with `--nocapture`.
     #[test]
     fn session_7_replays_give_each_runs_floor() {
         let mut runs = 0;
@@ -1385,6 +1603,7 @@ mod tests {
             let lag_us: u64 = next().parse().expect("the lag");
             let floor: i64 = next().parse().expect("the floor");
             let end_floor: i64 = next().parse().expect("the floor at the end");
+            let v3_skipped: u64 = next().parse().expect("V3''s skipped targets");
             let mut script = Vec::new();
             for run in fields {
                 let (level, count) = run.split_once('*').expect("level*count");
@@ -1392,7 +1611,11 @@ mod tests {
                 let count: usize = count.parse().expect("a count");
                 script.extend(std::iter::repeat_n(level, count));
             }
-            let display = if name.contains("dell") { DELL } else { LG };
+            let display = [("dell", DELL), ("lg", LG), ("panel", PANEL)]
+                .into_iter()
+                .find(|(display, _)| name.contains(display))
+                .expect("a known display")
+                .1;
             let mut sim = Sim::new(
                 PaceDisplay {
                     period_ns,
@@ -1409,16 +1632,17 @@ mod tests {
             floors.sort_unstable();
             let median = floors[floors.len() / 2];
             let counts = sim.pacer.counts();
+            let chosen = counts.skipped_targets + counts.probes;
             println!(
-                "{name}: {frames} frames, floor p50 {median} end {:?}, {counts:?}",
+                "{name}: {frames} frames, floor p50 {median} end {:?}, repeats chosen {chosen} (V3' {v3_skipped}), {counts:?}",
                 sim.pacer.floor()
             );
-            if (median, sim.pacer.floor()) != (floor, Some(end_floor)) {
+            if (median, sim.pacer.floor()) != (floor, Some(end_floor)) || chosen > v3_skipped + 5 {
                 wrong.push(name);
             }
             runs += 1;
         }
         assert!(wrong.is_empty(), "{wrong:?}");
-        assert_eq!(runs, 13, "seven DELL runs and six LG runs");
+        assert_eq!(runs, 20, "seven DELL, seven LG and six panel runs");
     }
 }

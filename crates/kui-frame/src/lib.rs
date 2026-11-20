@@ -28,12 +28,12 @@
 //! - [`ReserveController`]: the learned latch reserve m, a pure
 //!   controller the render thread feeds one joined presented outcome per
 //!   frame; it reads no clock and allocates nothing.
-//! - [`Pacer`]: the vsync'd pacer (PACE-1; KUI never tears). Per frame it
-//!   answers when to start, which refresh to target and when to make the
-//!   present call, from the presented readings it is fed and the time the
-//!   host gives it, with its own [`ReserveController`] for the lead m. Its
-//!   module docs hold the wait the host must use and PACE-2's acceptance
-//!   line.
+//! - [`Pacer`]: the vsync'd pacer (KUI never tears). Per frame it answers
+//!   when to start, which refresh to target and when to make the present
+//!   call, from the presented readings it is fed and the time the host
+//!   gives it, with its own [`ReserveController`] for the lead m. Its
+//!   module docs hold the wait the host must use and the acceptance line
+//!   of the host's window proof.
 //!
 //! The crate depends only on `serde` (the timing records derive
 //! `Serialize`) and, on macOS only, `libc` (thread QoS, [`qos`]), the objc2

@@ -92,7 +92,7 @@
 //! a late frame), a block-minimum update and one entry write; a step costs
 //! a few more.
 //!
-//! # The paced keys (PACE-1, 2026-11-19)
+//! # The paced keys (2026-11-19)
 //!
 //! The owner ruled that KUI never tears: every present is vsync'd, and
 //! the vsync'd pacer ([`crate::Pacer`]) makes the present call at its
@@ -126,7 +126,7 @@
 //! The latch path's start ([`RESERVE_START`]), ceiling
 //! ([`RESERVE_CEILING_CAP`]) and fixtures were learned under Immediate,
 //! which the owner's decision voids. They stay only for the old core's
-//! render thread (`crates/kui`), which HC-2 deletes.
+//! render thread (`crates/kui`), until that core is removed.
 
 use std::time::Duration;
 
@@ -237,7 +237,7 @@ pub const PACED_RESERVE_MIN: Duration = Duration::from_micros(500);
 /// instant target − m and still be m's.
 ///
 /// It is the wait contract's longest spin ([`crate::PACE_MAX_SPIN`]).
-/// Later, it is a cost miss. Session 7's calls returned at most 0.1 ms
+/// Later, it is a cost miss. Session 7's calls returned at most 0.105 ms
 /// late at the p99.
 pub const PACED_CALL_SLACK: Duration = Duration::from_micros(250);
 
@@ -266,8 +266,12 @@ fn signed(ns: u64) -> i64 {
 }
 
 /// A signed count as a duration, a negative one as zero.
-fn duration_of(ns: i64) -> Duration {
-    Duration::from_nanos(u64::try_from(ns).unwrap_or(0))
+const fn duration_of(ns: i64) -> Duration {
+    if ns <= 0 {
+        Duration::ZERO
+    } else {
+        Duration::from_nanos(ns.unsigned_abs())
+    }
 }
 
 /// What a reserve is kept for: the display a window is on and its
@@ -667,7 +671,7 @@ impl ReserveEntry {
     }
 
     /// m; a paced key's negative m reads as zero ([`Self::reserve_ns`]).
-    pub fn reserve(&self) -> Duration {
+    pub const fn reserve(&self) -> Duration {
         duration_of(self.reserve_ns)
     }
 
@@ -677,15 +681,18 @@ impl ReserveEntry {
     }
 
     /// The ceiling for the latest period.
-    pub fn ceiling(&self) -> Duration {
+    pub const fn ceiling(&self) -> Duration {
         duration_of(self.ceiling_ns)
     }
 
     /// The remembered reserve miss's reserve, which m does not step down
     /// to; `None` before the first, or once [`MISS_MEMORY`] passed. A
     /// negative one reads as zero.
-    pub fn miss_level(&self) -> Option<Duration> {
-        self.miss_ns.map(duration_of)
+    pub const fn miss_level(&self) -> Option<Duration> {
+        match self.miss_ns {
+            Some(ns) => Some(duration_of(ns)),
+            None => None,
+        }
     }
 
     /// The counts.
