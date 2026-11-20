@@ -1,0 +1,316 @@
+//! `Shared<T>`: a rare, large value (a publication, settings) written off
+//! the UI thread and read in place, with no copy and, in steady state, no
+//! allocation (design.md §4; ADR-048 §2-§3).
+//!
+//! The value lives in one of [`SLOTS`] slots the cell owns. The writer
+//! ([`SharedTx`]) fills a free slot, then publishes it by swapping its index
+//! into `state`; the slot it retires keeps its value, which the next store
+//! that recycles that slot hands back ([`SharedTx::store_with`]), so a
+//! `Vec`-backed publication reuses its buffer. This is `ArcSwap` with `Arc`
+//! recycling, written for one writer, with the slots as the pool.
+//!
+//! **Claims.** A reader claims the current slot with one `fetch_add` on
+//! `state`, whose high bits count the claims taken on the current slot. The
+//! claim and the index it names are read in one atomic step, so no reader
+//! can name a slot the writer has already retired without the writer seeing
+//! its claim. When the writer swaps a slot out, it moves that count into
+//! the slot's own counter, which each release decrements (it may go below
+//! zero, wrapping, before the move). The writer recycles only a slot that is
+//! not current and whose counter reads zero (`Acquire`, so every released
+//! read happened before the write). Readers claim only the current slot, so
+//! a retired slot's counter can only fall.
+//!
+//! **Slots.** Each reader thread holds at most one frame pin per cell (and
+//! its own short [`SharedRef`]s), so with four slots a store finds a free
+//! one at once while two older publications are still pinned. Otherwise it
+//! yields until a reader's frame ends. A store allocates nothing.
+//!
+//! Each counter is a `u64`: a slot read 2^56 times without a store would
+//! wrap its claim count, 2 million years at 1,000 reads a second.
+
+use std::ops::Deref;
+
+use super::changed::{CellId, Changes, Mark};
+use super::sync::{Arc, AtomicU64, ConstPtr, Ordering, UnsafeCell, yield_now};
+
+/// How many values a cell holds: the current one, a free one to write, and
+/// two that readers may still have pinned.
+pub const SLOTS: usize = 4;
+/// `state`'s low bits: the current slot.
+const SLOT_BITS: u32 = 8;
+const SLOT_MASK: u64 = (1 << SLOT_BITS) - 1;
+/// One claim in `state`'s high bits.
+const CLAIM: u64 = 1 << SLOT_BITS;
+
+pub(crate) struct Inner<T> {
+    /// The current slot, and the claims taken on it since it was published.
+    state: AtomicU64,
+    slots: [Slot<T>; SLOTS],
+    mark: Mark,
+}
+
+struct Slot<T> {
+    /// Claims not yet released, once the slot is retired (wrapping).
+    claims: AtomicU64,
+    /// `None` until the slot is first written.
+    value: UnsafeCell<Option<T>>,
+}
+
+// SAFETY: readers on any thread share `&T` (T: Sync) through claims, and a
+// value may be dropped by whichever side drops the cell last (T: Send). A
+// slot is written only by the one writer, only while it is neither current
+// nor claimed (see the module's "Claims").
+unsafe impl<T: Send + Sync> Sync for Inner<T> {}
+
+impl<T> Inner<T> {
+    /// Claim the current slot; the claim must be [`Self::release`]d.
+    pub(crate) fn claim(&self) -> usize {
+        (self.state.fetch_add(CLAIM, Ordering::Acquire) & SLOT_MASK) as usize
+    }
+
+    pub(crate) fn release(&self, slot: usize) {
+        self.slots[slot].claims.fetch_sub(1, Ordering::Release);
+    }
+
+    /// A read of a claimed slot's value.
+    fn read(&self, slot: usize) -> ConstPtr<Option<T>> {
+        self.slots[slot].value.get()
+    }
+
+    /// A claimed slot's value, borrowed for as long as `self` is.
+    ///
+    /// # Safety
+    ///
+    /// The slot stays claimed while the reference lives: the writer then
+    /// leaves it alone.
+    #[cfg(not(all(test, loom)))]
+    pub(crate) unsafe fn pinned(&self, slot: usize) -> &T {
+        // SAFETY: the caller's claim. Without loom the read is a plain
+        // pointer, so the reference may outlive it.
+        unsafe { self.read(slot).into_ref() }
+            .as_ref()
+            .expect("a published slot holds a value")
+    }
+}
+
+/// The read side of a shared value cell. Clones read the same cell.
+pub struct Shared<T> {
+    pub(crate) inner: Arc<Inner<T>>,
+}
+
+/// The one writer of a [`Shared`].
+pub struct SharedTx<T> {
+    inner: Arc<Inner<T>>,
+    current: usize,
+}
+
+/// A claimed read of a [`Shared`]: the publication current when it was
+/// taken, unchanged by later stores until it is dropped.
+pub struct SharedRef<'a, T> {
+    inner: &'a Inner<T>,
+    slot: usize,
+    /// `Some` until drop, which ends the read before releasing the claim.
+    read: Option<ConstPtr<Option<T>>>,
+}
+
+impl<T: Send + Sync> Shared<T> {
+    /// A cell holding `value`, its bit in `changes`, and its writer.
+    pub fn new(changes: &Changes, value: T) -> (Self, SharedTx<T>) {
+        let mut first = Some(value);
+        let inner = Arc::new(Inner {
+            state: AtomicU64::new(0),
+            slots: std::array::from_fn(|_| Slot {
+                claims: AtomicU64::new(0),
+                value: UnsafeCell::new(first.take()),
+            }),
+            mark: changes.register(),
+        });
+        let tx = SharedTx {
+            inner: Arc::clone(&inner),
+            current: 0,
+        };
+        (Self { inner }, tx)
+    }
+
+    /// Claim the current publication. The UI thread's tracked reads pin a
+    /// cell for the frame instead ([`super::Pins::shared`]).
+    pub fn get(&self) -> SharedRef<'_, T> {
+        let slot = self.inner.claim();
+        SharedRef {
+            inner: &self.inner,
+            slot,
+            read: Some(self.inner.read(slot)),
+        }
+    }
+
+    /// The cell's bit in its window's [`Changes`].
+    pub fn id(&self) -> CellId {
+        self.inner.mark.id()
+    }
+}
+
+impl<T> Clone for Shared<T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<T> Deref for SharedRef<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        let read = self.read.as_ref().expect("live until drop");
+        // SAFETY: this guard holds the slot's claim until it drops.
+        unsafe { read.deref() }
+            .as_ref()
+            .expect("a published slot holds a value")
+    }
+}
+
+impl<T> Drop for SharedRef<'_, T> {
+    fn drop(&mut self) {
+        // End the read before releasing the claim.
+        self.read = None;
+        self.inner.release(self.slot);
+    }
+}
+
+impl<T: Send + Sync> SharedTx<T> {
+    /// Publish `value`. The value the recycled slot held before, if any,
+    /// is dropped here, on the writer's thread.
+    pub fn store(&mut self, value: T) {
+        self.store_with(|_| value);
+    }
+
+    /// Publish `make(old)`, where `old` is the value the recycled slot held
+    /// (a publication no reader holds any more), or `None` for a slot not
+    /// yet written. Reusing its buffers makes a store allocate nothing.
+    pub fn store_with(&mut self, make: impl FnOnce(Option<T>) -> T) {
+        let slot = self.free_slot();
+        {
+            // The write ends with this block, before the slot is published.
+            let write = self.inner.slots[slot].value.get_mut();
+            // SAFETY: `slot` is not current and no claim on it is
+            // outstanding, and readers claim only the current slot, so
+            // nothing reads it until the swap below publishes it.
+            let value = unsafe { write.deref() };
+            *value = Some(make(value.take()));
+        }
+        let retired = self.inner.state.swap(slot as u64, Ordering::Release);
+        let retired_slot = (retired & SLOT_MASK) as usize;
+        self.inner.slots[retired_slot]
+            .claims
+            .fetch_add(retired >> SLOT_BITS, Ordering::Relaxed);
+        self.current = slot;
+        self.inner.mark.set();
+    }
+
+    /// A slot that is not current and has no claim outstanding.
+    fn free_slot(&self) -> usize {
+        loop {
+            let free = (0..SLOTS).find(|&slot| {
+                slot != self.current && self.inner.slots[slot].claims.load(Ordering::Acquire) == 0
+            });
+            if let Some(slot) = free {
+                return slot;
+            }
+            yield_now();
+        }
+    }
+}
+
+impl<T> std::fmt::Debug for Shared<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shared")
+            .field("id", &self.inner.mark.id())
+            .finish()
+    }
+}
+
+impl<T> std::fmt::Debug for SharedTx<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedTx")
+            .field("id", &self.inner.mark.id())
+            .field("current", &self.current)
+            .finish()
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+
+    fn cell(value: Vec<u32>) -> (Changes, Shared<Vec<u32>>, SharedTx<Vec<u32>>) {
+        let changes = Changes::new(8, || {});
+        let (shared, tx) = Shared::new(&changes, value);
+        (changes, shared, tx)
+    }
+
+    #[test]
+    fn a_read_keeps_its_publication_through_later_stores() {
+        let (changes, shared, mut tx) = cell(vec![1]);
+        let held = shared.get();
+        for k in 2..10 {
+            tx.store(vec![k]);
+        }
+        assert_eq!(*held, [1], "the held publication is untouched");
+        assert_eq!(*shared.get(), [9]);
+        drop(held);
+        assert!(changes.take(|id| assert_eq!(id, shared.id())));
+    }
+
+    #[test]
+    fn a_store_recycles_a_retired_value_no_reader_holds() {
+        let (_changes, shared, mut tx) = cell(vec![0]);
+        let held = shared.get();
+        let held_buffer = held.as_ptr();
+        let mut fresh = 0;
+        for k in 1..=20 {
+            tx.store_with(|old| {
+                let mut v = match old {
+                    Some(v) => {
+                        assert_ne!(v.as_ptr(), held_buffer, "a held value is never handed back");
+                        v
+                    }
+                    None => {
+                        fresh += 1;
+                        Vec::with_capacity(4)
+                    }
+                };
+                v.clear();
+                v.push(k);
+                v
+            });
+        }
+        // Two slots besides the held one were enough: every later store
+        // recycled a retired value.
+        assert_eq!(fresh, 2);
+        assert_eq!(*held, [0]);
+        assert_eq!(*shared.get(), [20]);
+    }
+
+    #[test]
+    fn reads_racing_stores_see_whole_publications() {
+        let (_changes, shared, mut tx) = cell(vec![0; 64]);
+        let writer = std::thread::spawn(move || {
+            for k in 1..=20_000 {
+                tx.store_with(|old| {
+                    let mut v = old.unwrap_or_default();
+                    v.clear();
+                    v.resize(64, k);
+                    v
+                });
+            }
+        });
+        let mut last = 0;
+        while last < 20_000 {
+            let read = shared.get();
+            assert!(read.iter().all(|w| *w == read[0]), "torn publication");
+            assert!(read[0] >= last);
+            last = read[0];
+        }
+        writer.join().unwrap();
+    }
+}

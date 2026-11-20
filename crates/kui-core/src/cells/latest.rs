@@ -1,0 +1,326 @@
+//! `Latest<T: Copy>`: a value written off the UI thread, read as a copy
+//! through a sequence lock (design.md §4, Am-5).
+//!
+//! One writer ([`LatestTx`]) stores whole values; any number of readers
+//! copy the newest whole one and never see half of two. Neither side
+//! blocks the other: a read that overlaps a store retries.
+//!
+//! The value travels as up to four atomic words ([`Words`]), so a read that
+//! overlaps a store is a race on atomics, not on plain memory. A store makes
+//! `seq` odd, stores each word `Release`, then makes `seq` even again,
+//! `Release`. A read loads `seq` (`Acquire`), the words (`Acquire`), then
+//! `seq` again: a word from a store in progress makes that store's odd
+//! `seq` visible to the second load, so the read sees `seq` move and
+//! retries. kui-frame's `SeqWords` is the same lock for many writers.
+
+use std::marker::PhantomData;
+
+use super::changed::{CellId, Changes, Mark};
+use super::sync::{Arc, AtomicU64, Ordering, spin_loop};
+
+/// A `Copy` value that fits one 64-bit word.
+pub trait Word: Copy + Send + 'static {
+    /// The value as a word.
+    fn to_word(self) -> u64;
+    /// The value [`Self::to_word`] made `word` from.
+    fn from_word(word: u64) -> Self;
+}
+
+macro_rules! integer_words {
+    ($($t:ty),*) => {$(
+        impl Word for $t {
+            fn to_word(self) -> u64 {
+                self as u64
+            }
+            fn from_word(word: u64) -> Self {
+                word as Self
+            }
+        }
+    )*};
+}
+
+integer_words!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);
+
+impl Word for f32 {
+    fn to_word(self) -> u64 {
+        u64::from(self.to_bits())
+    }
+    fn from_word(word: u64) -> Self {
+        Self::from_bits(word as u32)
+    }
+}
+
+impl Word for f64 {
+    fn to_word(self) -> u64 {
+        self.to_bits()
+    }
+    fn from_word(word: u64) -> Self {
+        Self::from_bits(word)
+    }
+}
+
+impl Word for bool {
+    fn to_word(self) -> u64 {
+        u64::from(self)
+    }
+    fn from_word(word: u64) -> Self {
+        word != 0
+    }
+}
+
+/// A `Copy` value a [`Latest`] carries: up to four words. Implemented for
+/// every [`Word`], for tuples of two to four of them and for arrays of one
+/// to four; implement it for a small struct by hand.
+pub trait Words: Copy + Send + 'static {
+    /// How many words the value uses, 1 to 4. Only these are stored and
+    /// read.
+    const WORDS: usize;
+    /// The value as words; those past [`Self::WORDS`] are ignored.
+    fn to_words(self) -> [u64; 4];
+    /// The value [`Self::to_words`] made `words` from.
+    fn from_words(words: [u64; 4]) -> Self;
+}
+
+impl<T: Word> Words for T {
+    const WORDS: usize = 1;
+    fn to_words(self) -> [u64; 4] {
+        [self.to_word(), 0, 0, 0]
+    }
+    fn from_words(words: [u64; 4]) -> Self {
+        T::from_word(words[0])
+    }
+}
+
+impl<A: Word, B: Word> Words for (A, B) {
+    const WORDS: usize = 2;
+    fn to_words(self) -> [u64; 4] {
+        [self.0.to_word(), self.1.to_word(), 0, 0]
+    }
+    fn from_words(w: [u64; 4]) -> Self {
+        (A::from_word(w[0]), B::from_word(w[1]))
+    }
+}
+
+impl<A: Word, B: Word, C: Word> Words for (A, B, C) {
+    const WORDS: usize = 3;
+    fn to_words(self) -> [u64; 4] {
+        [self.0.to_word(), self.1.to_word(), self.2.to_word(), 0]
+    }
+    fn from_words(w: [u64; 4]) -> Self {
+        (A::from_word(w[0]), B::from_word(w[1]), C::from_word(w[2]))
+    }
+}
+
+impl<A: Word, B: Word, C: Word, D: Word> Words for (A, B, C, D) {
+    const WORDS: usize = 4;
+    fn to_words(self) -> [u64; 4] {
+        [
+            self.0.to_word(),
+            self.1.to_word(),
+            self.2.to_word(),
+            self.3.to_word(),
+        ]
+    }
+    fn from_words(w: [u64; 4]) -> Self {
+        (
+            A::from_word(w[0]),
+            B::from_word(w[1]),
+            C::from_word(w[2]),
+            D::from_word(w[3]),
+        )
+    }
+}
+
+impl<T: Word, const N: usize> Words for [T; N] {
+    const WORDS: usize = {
+        assert!(N >= 1 && N <= 4, "a Latest carries one to four words");
+        N
+    };
+    fn to_words(self) -> [u64; 4] {
+        let mut words = [0; 4];
+        for (word, value) in words.iter_mut().zip(self) {
+            *word = value.to_word();
+        }
+        words
+    }
+    fn from_words(words: [u64; 4]) -> Self {
+        std::array::from_fn(|i| T::from_word(words[i]))
+    }
+}
+
+pub(crate) struct Inner {
+    /// Even when no store is in progress; each store adds 2.
+    seq: AtomicU64,
+    words: [AtomicU64; 4],
+    mark: Mark,
+}
+
+impl Inner {
+    /// The newest whole store's first `n` words. Spins while a store is in
+    /// progress.
+    pub(crate) fn read(&self, n: usize) -> [u64; 4] {
+        loop {
+            let seq = self.seq.load(Ordering::Acquire);
+            if seq & 1 == 0 {
+                let mut words = [0; 4];
+                for (word, cell) in words[..n].iter_mut().zip(&self.words) {
+                    *word = cell.load(Ordering::Acquire);
+                }
+                if self.seq.load(Ordering::Relaxed) == seq {
+                    return words;
+                }
+            }
+            spin_loop();
+        }
+    }
+
+    /// Store the first `n` words; `seq` is the last store's (the writer
+    /// keeps it).
+    fn write(&self, seq: u64, words: [u64; 4], n: usize) {
+        self.seq.store(seq.wrapping_add(1), Ordering::Relaxed);
+        for (cell, word) in self.words[..n].iter().zip(words) {
+            cell.store(word, Ordering::Release);
+        }
+        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+}
+
+/// The read side of a seqlock cell: [`Self::get`] copies the newest whole
+/// value. Clones read the same cell.
+pub struct Latest<T: Words> {
+    pub(crate) inner: Arc<Inner>,
+    value: PhantomData<fn() -> T>,
+}
+
+/// The one writer of a [`Latest`].
+pub struct LatestTx<T: Words> {
+    inner: Arc<Inner>,
+    seq: u64,
+    last: [u64; 4],
+    value: PhantomData<fn(T)>,
+}
+
+impl<T: Words> Latest<T> {
+    /// A cell holding `value`, its bit in `changes`, and its writer.
+    pub fn new(changes: &Changes, value: T) -> (Self, LatestTx<T>) {
+        let words = value.to_words();
+        let inner = Arc::new(Inner {
+            seq: AtomicU64::new(0),
+            words: words.map(AtomicU64::new),
+            mark: changes.register(),
+        });
+        let tx = LatestTx {
+            inner: Arc::clone(&inner),
+            seq: 0,
+            last: words,
+            value: PhantomData,
+        };
+        (
+            Self {
+                inner,
+                value: PhantomData,
+            },
+            tx,
+        )
+    }
+
+    /// The newest stored value.
+    pub fn get(&self) -> T {
+        T::from_words(self.inner.read(T::WORDS))
+    }
+
+    /// The cell's bit in its window's [`Changes`].
+    pub fn id(&self) -> CellId {
+        self.inner.mark.id()
+    }
+}
+
+impl<T: Words> Clone for Latest<T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            value: PhantomData,
+        }
+    }
+}
+
+impl<T: Words> LatestTx<T> {
+    /// Store `value` and mark the cell changed. A value whose words equal
+    /// the last store's is skipped (returns false): it neither stores nor
+    /// wakes.
+    pub fn store(&mut self, value: T) -> bool {
+        let words = value.to_words();
+        if words[..T::WORDS] == self.last[..T::WORDS] {
+            return false;
+        }
+        self.last = words;
+        self.inner.write(self.seq, words, T::WORDS);
+        self.seq = self.seq.wrapping_add(2);
+        self.inner.mark.set();
+        true
+    }
+}
+
+impl<T: Words> std::fmt::Debug for Latest<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Latest").field("id", &self.id()).finish()
+    }
+}
+
+impl<T: Words> std::fmt::Debug for LatestTx<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LatestTx")
+            .field("id", &self.inner.mark.id())
+            .finish()
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_round_trip() {
+        assert_eq!(i32::from_words((-7_i32).to_words()), -7);
+        assert_eq!(f32::from_words(1.5_f32.to_words()), 1.5);
+        assert!(bool::from_words(true.to_words()));
+        let tuple = (1_u8, -2_i64, 0.25_f64, false);
+        assert_eq!(<(u8, i64, f64, bool)>::from_words(tuple.to_words()), tuple);
+        assert_eq!(<[u16; 3]>::from_words([9_u16, 8, 7].to_words()), [9, 8, 7]);
+        assert_eq!(<(u32, u32)>::WORDS, 2);
+    }
+
+    #[test]
+    fn a_store_is_read_and_marks_and_an_equal_store_is_skipped() {
+        let changes = Changes::new(8, || {});
+        let (cell, mut tx) = Latest::new(&changes, (1.0_f64, 2.0_f64));
+        assert_eq!(cell.get(), (1.0, 2.0));
+        assert!(!tx.store((1.0, 2.0)), "equal to the initial value");
+        assert!(!changes.is_changed());
+        assert!(tx.store((3.0, 4.0)));
+        assert_eq!(cell.clone().get(), (3.0, 4.0));
+        let mut ids = Vec::new();
+        changes.take(|id| ids.push(id));
+        assert_eq!(ids, [cell.id()]);
+    }
+
+    /// A reader on another thread never sees half of two stores.
+    #[test]
+    fn reads_racing_stores_are_whole() {
+        let changes = Changes::new(8, || {});
+        let (cell, mut tx) = Latest::new(&changes, [0_u64; 4]);
+        let writer = std::thread::spawn(move || {
+            for k in 1..=200_000_u64 {
+                tx.store([k; 4]);
+            }
+        });
+        let mut last = 0;
+        while last < 200_000 {
+            let words = cell.get();
+            assert!(words.iter().all(|w| *w == words[0]), "torn: {words:?}");
+            assert!(words[0] >= last, "went back from {last} to {}", words[0]);
+            last = words[0];
+        }
+        writer.join().unwrap();
+    }
+}
