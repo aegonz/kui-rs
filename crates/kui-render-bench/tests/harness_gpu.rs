@@ -112,6 +112,13 @@ fn resolve_after_completion_is_valid() {
     );
 }
 
+/// The 1-minute load above which `pacing_detects_overrun` skips its light
+/// control: this machine's performance cores (an M4 Pro, 8 of 12). At loads
+/// of 17 to 30 the light scene's wakes missed 120 Hz slots, failing one run
+/// in six at 17-22 and every run at 26-30 (F-104). An unreadable load runs
+/// the control.
+const CONTROL_MAX_LOAD: f64 = 8.0;
+
 #[test]
 fn pacing_detects_overrun() {
     let _gpu = GPU
@@ -132,6 +139,16 @@ fn pacing_detects_overrun() {
     );
     // Positive control: a light scene holds 120 Hz. The machine is shared,
     // so a loaded moment may cost a slot: one valid run of three is the bar.
+    // Above CONTROL_MAX_LOAD it is skipped (F-104): the pacer's own rule is
+    // held on a fake clock by `measure::pace`'s tests.
+    let load = harness::load_average();
+    if load > CONTROL_MAX_LOAD {
+        eprintln!(
+            "pacing_detects_overrun: the light control is skipped: 1-minute load {load:.1} \
+             is above {CONTROL_MAX_LOAD}"
+        );
+        return;
+    }
     let mut light = open("synthetic/clear").expect("opened above");
     let runs: Vec<_> = (0..3)
         .map(|_| {
