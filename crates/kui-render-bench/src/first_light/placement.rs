@@ -105,8 +105,9 @@ pub fn inside(window: Rect, display: Rect) -> bool {
 /// Not presents per second: those are not the refresh. The built-in
 /// panel's valid runs at `--bars-ms 1` presented 110.5 to 118.1 per second
 /// at 120 Hz (frames the loop does not produce leave gaps), and with
-/// display sync off an external's presents are not tied to its refresh (a
-/// 165 Hz run presented 177 per second). Both are recorded beside it.
+/// display sync off, which the demo no longer offers, an external's
+/// presents were not tied to its refresh (a 165 Hz run presented 177 per
+/// second). Both are recorded beside it.
 pub fn link_rate_hz(periods_ns: impl IntoIterator<Item = u64>) -> (Option<f64>, usize) {
     let mut periods: Vec<u64> = periods_ns.into_iter().filter(|p| *p > 0).collect();
     let count = periods.len();

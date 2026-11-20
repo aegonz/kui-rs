@@ -536,11 +536,11 @@ fn parse(flags: &[&str]) -> Result<Args, String> {
 }
 
 #[test]
-fn flags_default_to_one_immediate_run() {
+fn flags_default_to_one_vsynced_run() {
     let args = parse(&[]).unwrap();
-    assert_eq!(args.frame_latency, 1);
-    assert_eq!(args.present, PresentArg::Immediate);
-    assert_eq!(args.present.mode(), wgpu::PresentMode::Immediate);
+    assert_eq!(args.frame_latency, 1, "two drawables on every display");
+    assert_eq!(args.present, PresentArg::Fifo);
+    assert_eq!(args.present.mode(), wgpu::PresentMode::Fifo);
     assert_eq!((args.display, args.frames_out.as_deref()), (None, None));
     assert_eq!(args.duration(), std::time::Duration::from_secs(10));
     assert_eq!(args.name, "first-light");
@@ -552,6 +552,16 @@ fn flags_default_to_one_immediate_run() {
     assert_eq!((args.lead_ns(), args.reach_ns()), (None, 0));
     assert_eq!((args.size.width, args.size.height), (1512.0, 917.0));
     assert!(!args.allow_locked);
+}
+
+/// KUI never tears (owner decision 2026-11-19): every present mode the
+/// demo can be asked for is vsync'd.
+#[test]
+fn every_present_value_is_vsynced() {
+    use clap::ValueEnum;
+    for value in PresentArg::value_variants() {
+        assert_eq!(value.mode(), wgpu::PresentMode::Fifo, "{value:?}");
+    }
 }
 
 #[test]
@@ -620,6 +630,7 @@ fn bad_flags_are_refused() {
         &["--frame-latency", "3"][..],
         &["--frame-latency", "0"],
         &["--present", "mailbox"],
+        &["--present", "immediate"],
         &["--first-frame", "later"],
         &["--size", "800"],
         &["--size", "32x600"],
