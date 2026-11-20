@@ -167,8 +167,9 @@ pub struct PhaseReport {
     pub lists_built: u64,
     /// Bytes written to the order ring.
     pub order_bytes: u64,
-    /// Frames whose order-ring bytes were not 4 per ordered instance (at
-    /// least 16) when they built their lists, or not 0 when they did not.
+    /// Frames whose order-ring bytes, as the uploader counted them, were
+    /// not 4 per ordered instance (at least 16) when they built their
+    /// lists, or not 0 when they did not.
     pub order_mismatches: u64,
     /// Footprints and layer offsets computed.
     pub footprint_writes: u64,
@@ -367,6 +368,7 @@ impl SceneRun {
     /// instances, and the three times.
     pub fn frame(&mut self, phase: Phase) -> Frame {
         self.grid.next(phase, &mut self.delta);
+        let uploaded = self.uploaded();
         let a0 = AllocSnapshot::now();
         let t0 = Instant::now();
         self.window.begin_frame();
@@ -378,6 +380,15 @@ impl SceneRun {
         let t3 = Instant::now();
         let draw_list_us = report.draw_list_ns as f64 / 1e3;
         let a2 = AllocSnapshot::now();
+        // What the uploader took past the delta's writes and the frame's
+        // own globals and dash table: the order ring's bytes.
+        let others = applied.record_bytes
+            + applied.transient_bytes
+            + applied.row_bytes
+            + applied.palette_bytes
+            + report.globals_bytes
+            + report.dash_bytes;
+        let ring_bytes = (self.uploaded() - uploaded).saturating_sub(others);
         Frame {
             allocs: a2.since(a0),
             poll_allocs: a1.since(a0).allocs(),
@@ -385,6 +396,7 @@ impl SceneRun {
             instances: report.instances,
             report,
             written: quads::run_bytes(&self.delta),
+            ring_bytes,
             poll: t1 - t0,
             apply: t2 - t1,
             cpu: t3 - t0,
@@ -506,7 +518,7 @@ impl SceneRun {
             report.ordered_instances = drawn.ordered_instances;
             report.lists_built += u64::from(drawn.lists_built);
             report.order_bytes += drawn.order_bytes;
-            report.order_mismatches += u64::from(drawn.order_bytes != order_bytes(&drawn));
+            report.order_mismatches += u64::from(frame.ring_bytes != order_bytes(&drawn));
             report.footprint_writes += u64::from(drawn.footprint_writes);
             report.layer_writes += u64::from(drawn.layer_writes);
             times[0].push(micros(frame.apply));
@@ -555,6 +567,9 @@ pub struct Frame {
     pub report: FrameReport,
     /// Record bytes the frame's delta carried.
     pub written: u64,
+    /// Order-ring bytes the uploader took: its whole tally for the frame
+    /// less the apply's writes and the frame's globals and dash table.
+    pub ring_bytes: u64,
     /// The completion check.
     pub poll: Duration,
     /// `apply`.
@@ -690,7 +705,11 @@ const LIST: &str = "ui/list";
 /// and the wgpu allocations per frame at both sizes; then the cost of one
 /// draw, from the theme phase's layered and per-run frames (neither builds
 /// lists there, so the difference is the draws: their recording, their
-/// submit and their GPU time).
+/// submit and their GPU time). It is the cost of a draw as the per-run
+/// reference makes them, not of one plain draw: about two in three switch
+/// pipeline (each row's runs alternate quads and lines), and they read
+/// their records with `vs_direct` where the layered draws use
+/// `vs_ordered`.
 ///
 /// The bars are judged on the awake run (`paced_spin`), as the renderer's
 /// paced bars are until the frame thread's user-interactive arm reports;

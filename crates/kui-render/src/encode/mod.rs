@@ -19,7 +19,8 @@
 //!
 //! Lists that pass a ring region grow the ring (a transition frame,
 //! counted `ring_grows`: the GPU is waited for and the slab replaced) to
-//! the next power of two that holds them. Past the most the device binds,
+//! the next power of two that holds them, or to the most the device binds
+//! when that is less. Past the most the device binds,
 //! they fall back to direct draws run by run (counted `order_overflows`).
 
 mod layers;
@@ -179,6 +180,15 @@ impl Encoder {
         self.stale = true;
     }
 
+    /// The most instances a ring region may grow to (at least its size
+    /// now), in place of the device's binding limit; the next frame builds
+    /// its lists again.
+    #[cfg(feature = "testing")]
+    pub(crate) fn set_ring_most(&mut self, most: u32) {
+        self.ring.most = most.max(self.ring.region_instances);
+        self.stale = true;
+    }
+
     /// The region size the last build asked the ring to grow to.
     pub(crate) fn take_ring_growth(&mut self) -> Option<u32> {
         self.ring.wanted.take()
@@ -207,9 +217,12 @@ impl Encoder {
             self.ring.region_instances,
         );
         if let Err(needed) = built {
-            let region = u32::try_from(needed.next_power_of_two()).unwrap_or(u32::MAX);
-            if may_grow && region <= self.ring.most {
-                self.ring.wanted = Some(region);
+            let most = u64::from(self.ring.most);
+            if may_grow && needed <= most {
+                // The next power of two, or the most a region may hold
+                // when that is less and still holds the lists.
+                let region = needed.next_power_of_two().min(most);
+                self.ring.wanted = Some(u32::try_from(region).unwrap_or(self.ring.most));
             } else {
                 self.stats.order_overflows += 1;
             }
@@ -218,15 +231,18 @@ impl Encoder {
     }
 
     /// Switch how the window encodes; the next frame builds its lists
-    /// again.
+    /// again. Whether the mode changed: the layering then starts over, and
+    /// the caller marks the store's runs stale (their cached footprints
+    /// missed the frames drawn in the other mode).
     #[cfg(any(feature = "testing", feature = "metrics"))]
-    pub(crate) fn set_mode(&mut self, mode: EncodeMode) {
-        if mode != self.mode {
-            self.mode = mode;
-            self.stale = true;
-            // The layering skipped the reference's frames: it starts over.
-            self.layering = Layering::default();
+    pub(crate) fn set_mode(&mut self, mode: EncodeMode) -> bool {
+        if mode == self.mode {
+            return false;
         }
+        self.mode = mode;
+        self.stale = true;
+        self.layering = Layering::default();
+        true
     }
 
     /// The store's lists and layers brought up to date.

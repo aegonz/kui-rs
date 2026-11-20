@@ -751,7 +751,9 @@ impl WindowRenderer {
     #[cfg(any(feature = "testing", feature = "metrics"))]
     pub fn set_encode_mode(&mut self, mode: crate::encode::EncodeMode) {
         let _own = AllocRegion::Own.enter();
-        self.encoder.set_mode(mode);
+        if self.encoder.set_mode(mode) {
+            self.store.restale();
+        }
     }
 
     /// The fewest records a direct unit holds ([`crate::DIRECT_MIN`] by
@@ -761,6 +763,15 @@ impl WindowRenderer {
     #[cfg(feature = "testing")]
     pub fn set_direct_min(&mut self, direct_min: u32) {
         self.encoder.set_direct_min(direct_min);
+    }
+
+    /// The most instances a region of the order ring may grow to, in place
+    /// of the device's binding limit (never below the region's size now):
+    /// lists past it draw run by run. The next frame builds its lists
+    /// again. For tests.
+    #[cfg(feature = "testing")]
+    pub fn set_order_ring_most(&mut self, most: u32) {
+        self.encoder.set_ring_most(most);
     }
 
     /// Redraw everything into `target` and submit.

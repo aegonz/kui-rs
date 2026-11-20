@@ -617,9 +617,12 @@ impl Store {
                 slot.count = run.count;
             } else {
                 if same_len && !moved {
-                    // A kept slot: what it overlapped is checked, and a new
-                    // row may put it in another container's group.
-                    regroup |= slot.row != new.row;
+                    // A kept slot: what it overlapped is checked. A new row
+                    // may put it in another container's group, and a run
+                    // that becomes an effect barrier, or stops being one,
+                    // leaves its group or joins one.
+                    regroup |= slot.row != new.row
+                        || (slot.kind == KindId::Effect) != (new.kind == KindId::Effect);
                     if slot.container != NO_CONTAINER {
                         if self.vacated.len() < self.vacated.capacity() {
                             self.vacated.push((slot.container, slot.foot));
@@ -919,6 +922,16 @@ impl Store {
             vacated,
             self.geometry_dirty,
         )
+    }
+
+    /// Every run's cached footprint and layer is stale: the layering starts
+    /// over (an encode-mode switch, after frames it did not see).
+    #[cfg(any(feature = "testing", feature = "metrics"))]
+    pub(crate) fn restale(&mut self) {
+        for run in self.table.runs_mut() {
+            run.stale = true;
+        }
+        self.geometry_dirty = true;
     }
 
     /// The layering has read [`Self::layering_input`]: the vacated list

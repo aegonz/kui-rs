@@ -163,6 +163,26 @@ impl Stretch {
             Self::Effect(effect) => Self::Effect(*effect),
         }
     }
+
+    /// A one-record stretch as an effect on its row, or an effect as one
+    /// quad on its row; `None` for a longer stretch.
+    fn toggled(&self, rng: &mut Rng, rows: u32) -> Option<Self> {
+        let row = match self {
+            Self::Quads(quads) if quads.len() == 1 => quads[0].row(),
+            Self::Lines(lines) if lines.len() == 1 => lines[0].row(),
+            Self::Effect(effect) => {
+                return Some(Self::Quads(vec![quad(rng, rows, Some(effect.row()))]));
+            }
+            _ => return None,
+        };
+        let row = RowIndex::new(row).expect("small");
+        Some(Self::Effect(EffectRec::new(
+            [0.0, 0.0, 8.0, 8.0],
+            0,
+            0,
+            row,
+        )))
+    }
 }
 
 impl Scene {
@@ -224,6 +244,21 @@ impl Scene {
             .collect();
     }
 
+    /// Turn segment `index`'s first one-record stretch into an effect on
+    /// the same row, or its first effect into a quad: often the same runs
+    /// on the same rows, one of them now a barrier or no longer one. A
+    /// repaint when it has neither.
+    fn toggle_effect(&mut self, rng: &mut Rng, index: usize) {
+        let rows = self.row_count();
+        for at in 0..self.segments[index].len() {
+            if let Some(toggled) = self.segments[index][at].toggled(rng, rows) {
+                self.segments[index][at] = toggled;
+                return;
+            }
+        }
+        self.repaint(rng, index);
+    }
+
     fn write(&self, delta: &mut FrameDelta, index: usize) {
         let mut segment = delta.begin_segment(self.header(index));
         for stretch in &self.segments[index] {
@@ -258,7 +293,7 @@ impl Scene {
     }
 
     /// Move row `index`: a scroll's offset, a container's pan or scale, a
-    /// viewport, an opacity.
+    /// viewport, a plain row's opacity and offset.
     fn move_row(&mut self, rng: &mut Rng, index: usize) {
         let row = &mut self.rows[index];
         match row.row_kind() {
@@ -286,7 +321,10 @@ impl Scene {
                     [rng.unit() * 60.0 - 10.0, rng.unit() * 40.0 - 10.0],
                 ];
             }
-            _ => row.opacity = [1.0, 0.75, 0.5][rng.below(3) as usize],
+            _ => {
+                row.opacity = [1.0, 0.75, 0.5][rng.below(3) as usize];
+                row.affine[2] = [rng.unit() * 40.0 - 20.0, rng.unit() * 30.0 - 15.0];
+            }
         }
     }
 
@@ -298,6 +336,7 @@ impl Scene {
             match rng.below(8) {
                 0 => self.refill(rng, index),
                 1 | 2 if self.live[index] => self.reshape(rng, index),
+                3 if self.live[index] => self.toggle_effect(rng, index),
                 _ if self.live[index] => self.repaint(rng, index),
                 _ => self.refill(rng, index),
             }
@@ -476,19 +515,20 @@ fn ordered_equals_direct() {
     assert_eq!(direct_report.order_bytes, 0);
 }
 
-/// Lists past the order ring's first region (64 Ki instances) grow the ring
-/// on that frame, a transition frame, rather than drawing run by run: the
-/// frame draws through the order list, with 4 bytes an ordered instance,
-/// what the per-run reference draws. The next frame (a theme) keeps it.
-#[test]
-fn lists_past_the_ring_grow_it() {
+/// The instances of [`past_the_ring`]'s scene.
+const PAST_THE_RING: u32 = 70_000;
+
+/// 70 segments of 1,000 quads on the root row, all ordered (each run is
+/// shorter than `DIRECT_MIN`): 70,000 instances, past the order ring's
+/// first region (64 Ki), and the window's capacities for them.
+fn past_the_ring() -> (Scene, WindowConfig) {
     const SEGMENTS: usize = 70;
-    const QUADS: usize = 1000;
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let mut scene = Scene::new(vec![common::root_row(1.0, 0.0, 0.0)], SEGMENTS, &mut rng);
     for index in 0..SEGMENTS {
-        // Runs shorter than DIRECT_MIN: every instance is ordered.
-        let quads = (0..QUADS).map(|_| quad(&mut rng, 1, Some(0))).collect();
+        let quads = (0..PAST_THE_RING as usize / SEGMENTS)
+            .map(|_| quad(&mut rng, 1, Some(0)))
+            .collect();
         scene.segments[index] = vec![Stretch::Quads(quads)];
         scene.live[index] = true;
     }
@@ -497,11 +537,64 @@ fn lists_past_the_ring_grow_it() {
         max_segments: 128,
         ..config()
     };
+    (scene, config)
+}
+
+/// Lists past the most a ring region may hold draw run by run, merging
+/// runs whose records follow each other, and draw what the per-run
+/// reference draws (counted `order_overflows`). Lists between the last
+/// power of two under that most and the most itself grow the ring to the
+/// most rather than overflow.
+#[test]
+fn lists_past_the_most_the_ring_holds_draw_run_by_run() {
+    let (scene, config) = past_the_ring();
+    let (expected, _) = drawn(&scene.full(), config, EncodeMode::PerRun);
+    let shared = common::shared();
+    // A region may hold no more than its first 64 Ki.
+    let (mut window, target) = new_window(config, EncodeMode::Layered);
+    window.set_order_ring_most(0);
+    window.apply(&scene.full());
+    let report = window.render_full(&target);
+    let encode = window.counters().encode;
+    assert_eq!(
+        (encode.ring_grows, encode.order_overflows),
+        (0, 1),
+        "{encode:?}"
+    );
+    assert_eq!((report.ordered_instances, report.order_bytes), (0, 0));
+    assert_eq!(report.instances, PAST_THE_RING);
+    assert!(report.draws <= 70, "{report:?}");
+    let pixels = target.read_pixels(&shared);
+    assert!(pixels.chunks(4).any(|p| p != [0; 4]), "the scene draws");
+    assert_eq!(differing(&pixels, &expected), 0);
+    // A region may hold 100,000: the lists' 70,000 fit, though the next
+    // power of two (131,072) does not.
+    let (mut window, target) = new_window(config, EncodeMode::Layered);
+    window.set_order_ring_most(100_000);
+    window.apply(&scene.full());
+    let report = window.render_full(&target);
+    let encode = window.counters().encode;
+    assert_eq!(
+        (encode.ring_grows, encode.order_overflows),
+        (1, 0),
+        "{encode:?}"
+    );
+    assert_eq!(report.ordered_instances, PAST_THE_RING);
+    assert_eq!(differing(&target.read_pixels(&shared), &expected), 0);
+}
+
+/// Lists past the order ring's first region (64 Ki instances) grow the ring
+/// on that frame, a transition frame, rather than drawing run by run: the
+/// frame draws through the order list, with 4 bytes an ordered instance,
+/// what the per-run reference draws. The next frame (a theme) keeps it.
+#[test]
+fn lists_past_the_ring_grow_it() {
+    let (scene, config) = past_the_ring();
     let (mut window, target) = new_window(config, EncodeMode::Layered);
     window.apply(&scene.full());
     let report = window.render_full(&target);
     let encode = window.counters().encode;
-    let instances = (SEGMENTS * QUADS) as u32;
+    let instances = PAST_THE_RING;
     assert_eq!(
         (encode.ring_grows, encode.order_overflows),
         (1, 0),
@@ -591,14 +684,14 @@ fn scroll_keeps_layers_and_footprints() {
 }
 
 /// Quads in three scrolled viewports and outside them draw in one draw:
-/// clips are per instance. Each viewport keeps its content inside it (a
-/// pixel of anti-aliasing at most past it), and inside, the content draws
-/// as it does with no viewport.
+/// clips are per instance. The viewports' edges lie on pixel edges: every
+/// pixel outside a viewport draws nothing of its content, and every pixel
+/// inside draws as it does with no viewport.
 #[test]
 fn a_clip_never_splits_a_draw() {
     let views = [
         [8.0, 8.0, 56.0, 50.0],
-        [64.0, 8.0, 150.0, 40.0],
+        [66.0, 8.0, 150.0, 40.0],
         [20.0, 64.0, 120.0, 110.0],
     ];
     let mut rows = vec![common::root_row(1.0, 0.0, 0.0)];
@@ -637,15 +730,13 @@ fn a_clip_never_splits_a_draw() {
         for x in 0..WIDTH {
             let at = ((y * WIDTH + x) * 4) as usize;
             let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-            let within = |grow: f32| {
-                views.iter().any(|[x0, y0, x1, y1]| {
-                    px > x0 - grow && px < x1 + grow && py > y0 - grow && py < y1 + grow
-                })
-            };
-            if within(-1.0) {
+            let within = views
+                .iter()
+                .any(|&[x0, y0, x1, y1]| px > x0 && px < x1 && py > y0 && py < y1);
+            if within {
                 assert_eq!(clipped[at..at + 4], open[at..at + 4], "inside at {x}, {y}");
                 inside += 1;
-            } else if !within(1.0) {
+            } else {
                 assert_eq!(clipped[at..at + 4], [0; 4], "outside at {x}, {y}");
                 outside += 1;
             }
@@ -842,4 +933,226 @@ fn a_run_that_changes_container_is_layered_again() {
         &delta,
         "the line moved container",
     );
+}
+
+/// A quad rewritten as an effect barrier on the same row, its segment's
+/// run count kept, leaves its group: the frame draws what the per-run
+/// reference draws, with the barrier between the quads around it.
+#[test]
+fn a_run_that_becomes_an_effect_leaves_its_group() {
+    kind_switch(false);
+}
+
+/// An effect barrier rewritten as a quad on the same row, its segment's
+/// run count kept, joins a group.
+#[test]
+fn an_effect_that_becomes_a_quad_joins_a_group() {
+    kind_switch(true);
+}
+
+/// Segments 0 and 2 overlapping translucent quads on the root row, and
+/// between them segment 1 one quad (or, `effect_first`, an effect), then
+/// rewritten as the other on the same row.
+fn kind_switch(effect_first: bool) {
+    let mut rng = Rng(5);
+    let mut scene = Scene::new(vec![common::root_row(1.0, 0.0, 0.0)], 3, &mut rng);
+    let quad = |rect, color| {
+        Stretch::Quads(vec![QuadRec::new(
+            rect,
+            Paint::Literal(color),
+            RowIndex::ZERO,
+        )])
+    };
+    let effect = Stretch::Effect(EffectRec::new([0.0, 0.0, 8.0, 8.0], 0, 0, RowIndex::ZERO));
+    let middle = quad([20.0, 20.0, 100.0, 90.0], Color::rgba(40, 200, 40, 160));
+    scene.segments[0] = vec![quad(
+        [10.0, 10.0, 90.0, 80.0],
+        Color::rgba(200, 30, 30, 160),
+    )];
+    scene.segments[2] = vec![quad(
+        [50.0, 40.0, 140.0, 110.0],
+        Color::rgba(30, 30, 200, 160),
+    )];
+    let (first, then) = if effect_first {
+        (effect, middle)
+    } else {
+        (middle, effect)
+    };
+    scene.segments[1] = vec![first];
+    scene.live.fill(true);
+    let (mut window, target) = new_window(config(), EncodeMode::Layered);
+    let before = redraw(
+        &mut window,
+        &target,
+        &scene,
+        &scene.full(),
+        "the first frame",
+    );
+    let barriers = window.counters().encode.effect_barriers;
+    scene.segments[1] = vec![then];
+    let mut delta = FrameDelta::new();
+    scene.write(&mut delta, 1);
+    let after = redraw(&mut window, &target, &scene, &delta, "rewritten");
+    let barrier = window.counters().encode.effect_barriers - barriers;
+    assert_eq!(
+        barrier,
+        u64::from(!effect_first),
+        "the rewritten frame's barriers"
+    );
+    // The positive control: the middle quad shows.
+    assert!(differing(&before, &after) > 0);
+}
+
+/// A row moved with no run rewritten layers its runs again in their new
+/// place: a line on row 1, earlier in painter's order, moves under a quad
+/// on row 0. Row 1 is a plain row (an opacity, in row 0's container),
+/// then a transform container of its own with no viewport.
+#[test]
+fn a_moved_row_layers_its_runs_again() {
+    let red = Paint::Literal(Color::rgba(220, 40, 40, 255));
+    let blue = Paint::Literal(Color::rgba(40, 40, 220, 255));
+    for kind in [RowKind::Opacity, RowKind::Affine] {
+        let moved = |dx: f32| {
+            let parent = (kind == RowKind::Opacity).then_some(RowIndex::ZERO);
+            RowLocal::new(parent, kind).with_translation(dx, 0.0)
+        };
+        let mut rng = Rng(13);
+        let rows = vec![common::root_row(1.0, 0.0, 0.0), moved(0.0)];
+        let mut scene = Scene::new(rows, 2, &mut rng);
+        scene.segments[0] = vec![Stretch::Lines(vec![LineRec::new(
+            [10.0, 50.0],
+            [50.0, 50.0],
+            12.0,
+            red,
+            RowIndex::new(1).expect("small"),
+        )])];
+        scene.segments[1] = vec![Stretch::Quads(vec![QuadRec::new(
+            [90.0, 30.0, 140.0, 70.0],
+            blue,
+            RowIndex::ZERO,
+        )])];
+        scene.live.fill(true);
+        let (mut window, target) = new_window(config(), EncodeMode::Layered);
+        let before = redraw(&mut window, &target, &scene, &scene.full(), "apart");
+        scene.rows[1] = moved(70.0);
+        let mut delta = FrameDelta::new();
+        scene.write_row(&mut delta, 1);
+        let after = redraw(&mut window, &target, &scene, &delta, "moved under");
+        // The positive controls: the move shows, and so does the order
+        // where the line and the quad meet.
+        assert!(differing(&before, &after) > 0, "{kind:?}");
+        scene.keys.swap(0, 1);
+        let (swapped, _) = drawn(&scene.full(), config(), EncodeMode::PerRun);
+        assert!(differing(&after, &swapped) > 0, "{kind:?}");
+    }
+}
+
+/// Frames drawn by the per-run reference leave the layering's caches
+/// behind: back on the layered lists, a row moved meanwhile has its runs
+/// layered in their new place. The row is a plain root row (in no
+/// container) moved to the identity, under a later quad: as a new
+/// layering first sees it, it never moved.
+#[test]
+fn layered_lists_after_reference_frames_layer_moved_rows() {
+    let red = Paint::Literal(Color::rgba(220, 40, 40, 255));
+    let blue = Paint::Literal(Color::rgba(40, 40, 220, 255));
+    let moved = |dx: f32| RowLocal::new(None, RowKind::Opacity).with_translation(dx, 0.0);
+    let mut rng = Rng(19);
+    let rows = vec![common::root_row(1.0, 0.0, 0.0), moved(-70.0)];
+    let mut scene = Scene::new(rows, 2, &mut rng);
+    scene.segments[0] = vec![Stretch::Lines(vec![LineRec::new(
+        [80.0, 50.0],
+        [120.0, 50.0],
+        12.0,
+        red,
+        RowIndex::new(1).expect("small"),
+    )])];
+    scene.segments[1] = vec![Stretch::Quads(vec![QuadRec::new(
+        [90.0, 30.0, 140.0, 70.0],
+        blue,
+        RowIndex::ZERO,
+    )])];
+    scene.live.fill(true);
+    let (mut window, target) = new_window(config(), EncodeMode::Layered);
+    redraw(&mut window, &target, &scene, &scene.full(), "apart");
+    window.set_encode_mode(EncodeMode::PerRun);
+    scene.rows[1] = moved(0.0);
+    let mut delta = FrameDelta::new();
+    scene.write_row(&mut delta, 1);
+    redraw(&mut window, &target, &scene, &delta, "the reference");
+    window.set_encode_mode(EncodeMode::Layered);
+    redraw(
+        &mut window,
+        &target,
+        &scene,
+        &FrameDelta::new(),
+        "layered again",
+    );
+}
+
+/// A child group whose runs stack higher on a frame that changes no
+/// structure lifts what lies over it in its parent: a scroll's quad, line
+/// and quad, apart, then stacked, under a later line on the root row
+/// that crosses the second quad.
+#[test]
+fn a_child_group_that_stacks_higher_lifts_its_parent() {
+    let red = Paint::Literal(Color::rgba(220, 40, 40, 255));
+    let blue = Paint::Literal(Color::rgba(40, 40, 220, 255));
+    let green = Paint::Literal(Color::rgba(40, 200, 40, 255));
+    let on = |index: u32| RowIndex::new(index).expect("small");
+    let mut scroll = RowLocal::new(row(0), RowKind::Scroll);
+    scroll.params = [0.0, 0.0, 150.0, 110.0];
+    let mut rng = Rng(17);
+    let mut scene = Scene::new(vec![common::root_row(1.0, 0.0, 0.0), scroll], 16, &mut rng);
+    let child = |stacked: bool| {
+        let (first, line, second) = if stacked {
+            (
+                [10.0, 10.0, 90.0, 90.0],
+                ([20.0, 50.0], [80.0, 50.0]),
+                [40.0, 30.0, 120.0, 70.0],
+            )
+        } else {
+            (
+                [10.0, 10.0, 40.0, 40.0],
+                ([60.0, 20.0], [100.0, 20.0]),
+                [110.0, 80.0, 140.0, 100.0],
+            )
+        };
+        vec![
+            Stretch::Quads(vec![QuadRec::new(first, blue, on(1))]),
+            Stretch::Lines(vec![LineRec::new(line.0, line.1, 6.0, green, on(1))]),
+            Stretch::Quads(vec![QuadRec::new(second, blue, on(1))]),
+        ]
+    };
+    scene.segments[0] = child(false);
+    scene.segments[1] = vec![Stretch::Lines(vec![LineRec::new(
+        [100.0, 50.0],
+        [150.0, 50.0],
+        10.0,
+        red,
+        on(0),
+    )])];
+    // Fourteen small quads on the root row, apart from the rest, so that
+    // one seed in the root's group is few enough to be layered alone.
+    for index in 2..16 {
+        let x = 2.0 + (index - 2) as f32 * 10.0;
+        scene.segments[index] = vec![Stretch::Quads(vec![QuadRec::new(
+            [x, 112.0, x + 4.0, 116.0],
+            green,
+            on(0),
+        )])];
+    }
+    scene.keys = vec![1, 2];
+    scene.keys.resize(16, 0);
+    scene.live.fill(true);
+    let (mut window, target) = new_window(config(), EncodeMode::Layered);
+    redraw(&mut window, &target, &scene, &scene.full(), "apart");
+    scene.segments[0] = child(true);
+    let mut delta = FrameDelta::new();
+    scene.write(&mut delta, 0);
+    let stacked = redraw(&mut window, &target, &scene, &delta, "stacked");
+    // The positive control: the red line under the scroll differs.
+    scene.keys[1] = 0;
+    let (under, _) = drawn(&scene.full(), config(), EncodeMode::PerRun);
+    assert!(differing(&stacked, &under) > 0);
 }

@@ -58,8 +58,8 @@ struct QuadOut {
     // The border width (or the shadow's sigma), and the mode.
     @location(5) @interpolate(flat) width: f32,
     @location(6) @interpolate(flat) mode: u32,
-    // The row's device clip box.
-    @location(7) @interpolate(flat) clip: vec4<f32>,
+    // The row whose clip box the strip crosses, or KUI_NO_CLIP.
+    @location(7) @interpolate(flat) clip_row: u32,
 }
 
 // The quad's pixels when it draws nothing: every corner on one point
@@ -157,7 +157,8 @@ fn quad_vertex(vertex: u32, record: u32) -> QuadOut {
         return quad_nothing();
     }
     let strip = half + vec2(reach);
-    if kui_clip_misses(centre, abs(ux) * strip.x + abs(uy) * strip.y, row.clip_box) {
+    let ext = abs(ux) * strip.x + abs(uy) * strip.y;
+    if kui_clip_misses(centre, ext, row.clip_box) {
         return quad_nothing();
     }
     let corner = vec2(f32(vertex & 1u), f32(vertex >> 1u)) * 2.0 - 1.0;
@@ -168,7 +169,7 @@ fn quad_vertex(vertex: u32, record: u32) -> QuadOut {
     }
     var out: QuadOut;
     out.position = kui_to_clip(p);
-    out.clip = row.clip_box;
+    out.clip_row = kui_clip_row(centre, ext, row.clip_box, quad.row);
     out.fill = kui_paint(quad.fill, (quad.flags & FLAG_LIT0) != 0u) * row.opacity;
     out.border = kui_paint(quad.border, (quad.flags & FLAG_LIT1) != 0u) * row.opacity;
     out.frame = vec4(centre, ux);
@@ -280,7 +281,7 @@ fn quad_shadow(q: vec2<f32>, half: vec2<f32>, blur: f32, radii: vec4<f32>) -> f3
 
 @fragment
 fn fs_quad(in: QuadOut) -> @location(0) vec4<f32> {
-    return quad_shade(in) * kui_clip_cover(in.position.xy, in.clip);
+    return quad_shade(in) * kui_clip_share(in.position.xy, in.clip_row);
 }
 
 // The quad's premultiplied colour at the pixel, unclipped.
