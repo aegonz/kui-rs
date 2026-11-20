@@ -84,7 +84,7 @@ use serde_json::Value;
 struct Args {
     /// Path to the committed Criterion baseline. A baseline belongs to the
     /// target it was captured for; see the note below.
-    #[arg(long, default_value = "crates/kui/benches/baseline.json")]
+    #[arg(long, default_value = "crates/kui-perfcheck/baseline.json")]
     baseline: PathBuf,
 
     /// Run only benchmarks whose ID matches this Criterion regular expression.
@@ -184,7 +184,7 @@ enum PerfSubcommand {
     /// --require-timing-identity makes that a failure.
     VerifyBaseline {
         /// Path to the baseline.
-        #[arg(long, default_value = "crates/kui/benches/baseline.json")]
+        #[arg(long, default_value = "crates/kui-perfcheck/baseline.json")]
         baseline: PathBuf,
 
         /// Validate only benchmarks whose ID matches this Criterion regular
