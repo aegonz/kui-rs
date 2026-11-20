@@ -626,8 +626,10 @@ fn the_wake_arms_run_and_report_their_rows() {
     }
 }
 
-/// The bench never links a window system: no `winit`, and not the framework,
-/// except through its `first-light` feature (the demo window's binary).
+/// The bench links no window system of its own: no `winit`, no AppKit and
+/// not the framework, except through its `first-light` feature (the demo
+/// window's binary) and through kui-host, the window host, whose loop the
+/// timing check's `host/` workloads step with no window.
 #[test]
 fn the_bench_reaches_no_window_crate() {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
@@ -686,9 +688,8 @@ fn the_bench_reaches_no_window_crate() {
         .iter()
         .find_map(|(id, name)| (*name == "kui-render-bench").then_some(*id))
         .expect("kui-render-bench in the graph");
-    // The one exemption: the direct edges only the `first-light` feature
-    // (the demo window) enables are not followed. kui-test's renderer gate
-    // pins that set.
+    // The direct edges only the `first-light` feature (the demo window)
+    // enables are not followed.
     let bench = metadata["packages"]
         .as_array()
         .expect("packages")
@@ -715,26 +716,65 @@ fn the_bench_reaches_no_window_crate() {
         first_light.contains("winit") && first_light.contains("objc2-app-kit"),
         "{first_light:?}"
     );
-    // Walk by package id: two versions of one crate are two packages.
-    let mut visited = BTreeSet::new();
-    let mut stack: Vec<&str> = edges[root]
-        .iter()
-        .copied()
-        .filter(|id| !first_light.contains(names[id]))
-        .collect();
-    while let Some(id) = stack.pop() {
-        if visited.insert(id) {
-            stack.extend(edges[id].iter().copied());
+    // The packages reached from the bench's other direct edges, less
+    // `skip`. Walk by package id: two versions of one crate are two
+    // packages.
+    let reach = |skip: &str| -> BTreeSet<&str> {
+        let mut visited = BTreeSet::new();
+        let mut stack: Vec<&str> = edges[root]
+            .iter()
+            .copied()
+            .filter(|id| !first_light.contains(names[id]) && names[id] != skip)
+            .collect();
+        while let Some(id) = stack.pop() {
+            if visited.insert(id) {
+                stack.extend(edges[id].iter().copied());
+            }
         }
-    }
-    let seen: BTreeSet<&str> = visited.iter().map(|id| names[id]).collect();
-    assert!(seen.contains("wgpu"), "the walk reached nothing: {seen:?}");
-    let windowing: Vec<&&str> = seen
-        .iter()
-        .filter(|n| matches!(**n, "winit" | "kui" | "objc2-app-kit"))
+        visited.iter().map(|id| names[id]).collect()
+    };
+    let seen = reach("");
+    assert!(
+        seen.contains("wgpu") && seen.contains("kui-host"),
+        "the walk reached nothing: {seen:?}"
+    );
+    assert!(!seen.contains("kui"), "kui-render-bench reaches kui");
+    // kui-host links winit and AppKit for the window it hosts; the bench
+    // opens none (`only_the_host_workloads_name_the_window_host`).
+    let windowing: Vec<&str> = reach("kui-host")
+        .into_iter()
+        .filter(|n| matches!(*n, "winit" | "kui" | "objc2-app-kit"))
         .collect();
     assert!(
         windowing.is_empty(),
-        "kui-render-bench reaches {windowing:?}"
+        "kui-render-bench reaches {windowing:?} other than through kui-host"
     );
+}
+
+/// Outside first light (`src/first_light/` and its binary), only the timing
+/// check's `host/` workloads name kui-host: the bench links the window host
+/// to step its loop headless, and opens no window through it.
+#[test]
+fn only_the_host_workloads_name_the_window_host() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut naming = Vec::new();
+    let mut dirs = vec![src.clone()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read the sources") {
+            let path = entry.expect("a source entry").path();
+            let rel = path.strip_prefix(&src).expect("under src").to_owned();
+            if rel == Path::new("first_light") || rel == Path::new("bin/kui-first-light.rs") {
+                continue;
+            }
+            if path.is_dir() {
+                dirs.push(path);
+            } else if std::fs::read_to_string(&path)
+                .expect("read a source")
+                .contains("kui_host")
+            {
+                naming.push(rel);
+            }
+        }
+    }
+    assert_eq!(naming, [PathBuf::from("ab/host.rs")]);
 }
