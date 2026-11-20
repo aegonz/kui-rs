@@ -6,15 +6,15 @@
 //! 100 single-record rewrites a frame.
 //!
 //! They moved here from kui-ab with their names, frame counts and
-//! readings, so they outlive the old core. The host's workloads run first,
-//! in a process that has not opened the GPU yet, so no Metal thread runs
-//! beside them.
+//! readings, so they outlive the old core. The host's and the state
+//! model's workloads ([`cells`]) run first, in a process that has not
+//! opened the GPU yet, so no Metal thread runs beside them.
 
 use kui_render::{DeviceOptions, DeviceShared};
 
 use super::compare::WorkloadRun;
 use super::measure::{Mark, Tally};
-use super::{Tool, host};
+use super::{Tool, cells, host};
 use crate::acceptance::SceneRun;
 use crate::scenes::MakeGrid;
 use crate::scenes::lines::LineGrid;
@@ -45,6 +45,7 @@ pub const TOOL: Tool = Tool {
 fn names() -> Vec<String> {
     host::NAMES
         .into_iter()
+        .chain(cells::NAMES)
         .chain(RUNS.iter().map(|(name, _)| *name))
         .map(str::to_owned)
         .collect()
@@ -61,11 +62,15 @@ fn run(selectors: &[String]) -> Vec<WorkloadRun> {
         .into_iter()
         .filter(|name| selects(selectors, name))
         .map(|name| host::run_one(name, TOOL.is_advisory(name)));
+    let cells = cells::NAMES
+        .into_iter()
+        .filter(|name| selects(selectors, name))
+        .map(|name| cells::run_one(name, TOOL.is_advisory(name)));
     let render = RUNS
         .into_iter()
         .filter(|(name, _)| selects(selectors, name))
         .map(|(name, grid)| run_one(name, grid));
-    host.chain(render).collect()
+    host.chain(cells).chain(render).collect()
 }
 
 /// Run one workload: a window of kui-render on its own device drawing
@@ -119,6 +124,7 @@ mod tests {
             [
                 "host/idle_tick",
                 "host/pointer_frame",
+                "core/cell_store",
                 "render/rrect_tick",
                 "render/lines_tick"
             ]
