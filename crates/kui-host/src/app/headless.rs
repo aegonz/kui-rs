@@ -27,6 +27,16 @@
 //! Nothing parks. The driver calls [`WindowLoop::iterate`] where the frame
 //! thread would wait, so the wake slot's unpark and the thread switch are
 //! not part of what it runs. Once warm, a refresh allocates nothing.
+//!
+//! The clock starts at a whole second of the process clock, and the wake
+//! slot counts its offsets from there. On macOS (and other Unix) an
+//! `Instant` is seconds and nanoseconds: adding a duration to it, or taking
+//! one instant from another, runs a carry or borrow branch only when the
+//! nanoseconds cross a second. From an origin at an arbitrary point of its
+//! second, how often that happens followed the point: the idle tick read
+//! 1,102 to 1,129 instructions a refresh, a sawtooth with a period of one
+//! second of wall time, wherever the run started. From a whole second
+//! every run reads the same.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -73,10 +83,10 @@ impl HeadlessLoop {
     /// frame of its own. The clock stands at its first vsync; the loop has
     /// not run.
     pub fn new(period: Duration) -> Self {
-        let origin = Instant::now();
+        let origin = whole_second_after(Instant::now());
         let clock = Arc::new(ManualClock::new(origin));
         let link = Arc::new(Mutex::new(LinkLog::default()));
-        let wake = WakeSlot::new();
+        let wake = WakeSlot::with_origin(origin);
         let (events, events_rx) = create_window_channel(Arc::clone(&wake) as Arc<dyn QueueWaker>);
         let window_loop = WindowLoop::with_clock(
             WindowLoopParts {
@@ -214,6 +224,24 @@ impl HeadlessLoop {
     }
 }
 
+/// The first whole second of the process clock at or after `now`, read
+/// from std's `Debug` of an `Instant` (`Instant { tv_sec: .., tv_nsec: ..
+/// }` on Unix), the only place std shows an instant's nanoseconds; `now`
+/// itself where that text does not name them (another platform, or a std
+/// that prints it otherwise). It allocates the text once.
+fn whole_second_after(now: Instant) -> Instant {
+    const NANOS_PER_SEC: u64 = 1_000_000_000;
+    let text = format!("{now:?}");
+    let nanos = text
+        .split("tv_nsec: ")
+        .nth(1)
+        .and_then(|rest| rest.trim_end_matches(" }").parse::<u64>().ok())
+        .filter(|nanos| *nanos < NANOS_PER_SEC);
+    nanos.map_or(now, |nanos| {
+        now + Duration::from_nanos((NANOS_PER_SEC - nanos) % NANOS_PER_SEC)
+    })
+}
+
 /// What the loop asked of its link.
 #[derive(Debug, Default)]
 struct LinkLog {
@@ -339,6 +367,18 @@ mod tests {
     use super::*;
 
     const PERIOD: Duration = Duration::from_micros(8_333);
+
+    /// The clock starts at a whole second, which std's text of it shows
+    /// (where it does not, the instruction counts follow the start's place
+    /// in its second again: this fails first).
+    #[test]
+    fn the_clock_starts_at_a_whole_second() {
+        let headless = HeadlessLoop::new(PERIOD);
+        let text = format!("{:?}", headless.now());
+        assert!(text.ends_with("tv_nsec: 0 }"), "{text}");
+        let later = whole_second_after(headless.now() + Duration::from_nanos(1));
+        assert_eq!(later - headless.now(), Duration::from_secs(1));
+    }
 
     /// A loop whose first frame is presented and whose link has stopped.
     fn idle_loop() -> HeadlessLoop {

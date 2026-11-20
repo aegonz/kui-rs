@@ -455,9 +455,21 @@ pub struct WakeSlot {
 impl WakeSlot {
     /// An empty slot.
     pub fn new() -> Arc<Self> {
+        Self::make(Instant::now())
+    }
+
+    /// An empty slot whose tick and deadline offsets count from `origin`
+    /// (`testing`): the headless driver passes its clock's origin, so the
+    /// slot's time arithmetic does not depend on when the run started.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_origin(origin: Instant) -> Arc<Self> {
+        Self::make(origin)
+    }
+
+    fn make(origin: Instant) -> Arc<Self> {
         Arc::new(Self {
             reasons: WakeBits::new(),
-            origin: Instant::now(),
+            origin,
             link: SeqWords::new(),
             ticks_delivered: AtomicU64::new(0),
             deadline: SeqWords::new(),
