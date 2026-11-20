@@ -4,7 +4,7 @@
 
 use image::RgbaImage;
 use kui_app::testing::{Env, Harness};
-use kui_app::{Build, Content};
+use kui_app::{Build, Content, RESYNC_ASKS};
 use kui_counters::alloc::Counting;
 use kui_oracle::{Item, OracleTolerance, Scene};
 use kui_records::{
@@ -25,9 +25,9 @@ const TILES: usize = 4;
 struct Tiles {
     colors: [Color; TILES],
     drawn: [Option<Color>; TILES],
-    /// The next frame's delta is marked overflowed, as a fold past its
-    /// budget marks it.
-    overflow: bool,
+    /// Frames whose delta is marked overflowed, as a fold past its budget
+    /// marks it, from the next one on.
+    overflows: u32,
     /// FULL frames written.
     fulls: u32,
 }
@@ -42,7 +42,7 @@ impl Tiles {
                 Color::rgb(240, 200, 20),
             ],
             drawn: [None; TILES],
-            overflow: false,
+            overflows: 0,
             fulls: 0,
         }
     }
@@ -88,7 +88,8 @@ impl Content for Tiles {
             delta.flags.insert(DeltaFlags::FULL);
             delta.write_row(PropId::new(0, 0).expect("row 0"), root_row(scale));
         }
-        if std::mem::take(&mut self.overflow) {
+        if self.overflows > 0 {
+            self.overflows -= 1;
             delta.flags.insert(DeltaFlags::OVERFLOWED);
         }
         let mut wrote = false;
@@ -161,13 +162,28 @@ fn an_overflowed_delta_is_answered_by_a_full_frame() {
     harness.edit(|core| {
         let tiles = core.content_mut();
         tiles.colors[0] = Color::rgb(250, 250, 250);
-        tiles.overflow = true;
+        tiles.overflows = 1;
     });
     assert_eq!(harness.step().builds, 1);
     let step = harness.step();
     assert_eq!((step.builds, step.frames), (1, 1), "{step:?}");
     assert_eq!(harness.core().content().fulls, 2, "the answer is FULL");
     assert_matches_the_oracle(&harness);
+    assert_eq!(harness.steps(30).builds, 0, "then nothing");
+}
+
+/// A renderer that asks for a FULL delta after every frame gets
+/// [`RESYNC_ASKS`] frames in a row, then none until the window changes.
+#[test]
+fn a_resync_that_never_settles_stops_asking() {
+    let mut harness = Harness::new(Env::PANEL.with_pixels(), Tiles::new());
+    harness.edit(|core| {
+        let tiles = core.content_mut();
+        tiles.colors[3] = Color::rgb(250, 250, 250);
+        tiles.overflows = u32::MAX;
+    });
+    let step = harness.steps(30);
+    assert_eq!(step.builds, 1 + u64::from(RESYNC_ASKS), "{step:?}");
     assert_eq!(harness.steps(30).builds, 0, "then nothing");
 }
 

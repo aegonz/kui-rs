@@ -129,10 +129,11 @@ fn a_frame_the_loop_asks_for_presents_the_picture() {
 }
 
 /// A frame drawn but never presented (its acquire failed) is presented by
-/// the loop's retry, though the retry shows nothing new.
+/// the loop's retry, though the retry shows nothing new; a shown frame
+/// pays the repaint too.
 #[test]
 fn a_skipped_frame_is_presented_by_the_next() {
-    let mut harness = Harness::new(Env::PANEL, content(|frame| frame.full()));
+    let mut harness = Harness::new(Env::PANEL, content(|frame| frame.edited() || frame.full()));
     UiCore::<()>::skipped(harness.core_mut(), 1, SlotOutcome::SurfaceLost);
     // The fake surface never fails an acquire: a pointer move stands in
     // for the retry.
@@ -145,6 +146,12 @@ fn a_skipped_frame_is_presented_by_the_next() {
     );
     harness.pointer_move(2.0, 1.0);
     assert_eq!(harness.step().frames, 0, "one repaint owed, one paid");
+    UiCore::<()>::skipped(harness.core_mut(), 2, SlotOutcome::SurfaceLost);
+    harness.edit(|_| ());
+    let step = harness.step();
+    assert_eq!((step.clean, step.frames), (0, 1), "{step:?}");
+    harness.pointer_move(3.0, 1.0);
+    assert_eq!(harness.step().frames, 0, "the shown frame paid it");
 }
 
 /// A content that shows a frame only when edited, and notes whether each
