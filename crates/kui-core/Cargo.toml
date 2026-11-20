@@ -13,6 +13,13 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Planted bugs the incremental oracle's own tests plant on one node table
+# (`NodeTable::plant`), to show that its checks catch them. Off, the hooks
+# compile to nothing. Only kui-app's dev-dependency turns it on;
+# `tests/dependency_gate.rs` fails when a normal edge or a feature does.
+mutants = []
+
 [dependencies]
 # Node-scoped rows are `PropId`s, and record reserves are sized by kind.
 kui-records.workspace = true
