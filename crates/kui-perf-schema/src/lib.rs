@@ -3,8 +3,10 @@
 //! This crate owns every performance document that crosses a process
 //! boundary:
 //!
-//! - `AppReport`: one whole-frame run of `kui-perf-harness` or
-//!   `kui-canary`, gated by `cargo perfcheck app`.
+//! - `AppReport`: one whole-frame run. `kui-perf-harness` and `kui-canary`
+//!   wrote it and `cargo perfcheck app` gated it; HC-2 deleted both
+//!   writers and F-106 removed the gate, so only this crate's own tests
+//!   use it now.
 //! - `BenchBaseline`: the committed baseline of the Criterion gate, plus
 //!   the exact `[alloc-totals]` record that the benches print.
 //!
@@ -31,9 +33,9 @@
 //!   `write_json_atomic` replaces files in one rename.
 //!
 //! The crate depends on serde only, never on `kui` or wgpu, so
-//! `kui-perfcheck` stays a light binary. `kui-perf-harness` pins the
-//! FrameTimings mirror types against `kui_frame::timings` and `kui::metrics`
-//! with parity tests.
+//! `kui-perfcheck` stays a light binary. The FrameTimings mirror types are
+//! no longer pinned against `kui_frame::timings`: the parity tests lived in
+//! `kui-perf-harness`, which HC-2 deleted.
 
 mod alloc;
 mod app;

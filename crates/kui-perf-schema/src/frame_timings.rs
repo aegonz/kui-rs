@@ -4,7 +4,8 @@
 //! `kui_frame::timings` and `kui::metrics` by name: `FrameStage` through
 //! `FRAME_STAGE_NAMES`, and `FrameOutcome`, `PresentedSource`,
 //! `LinkSlotCounters` and `GpuTimingStatus` field by field. `kui-perf-harness`
-//! pins the mirror with parity tests and exhaustive conversions.
+//! pinned the mirror with parity tests and exhaustive conversions until HC-2
+//! deleted it; nothing pins it now.
 
 use serde::{Deserialize, Serialize};
 

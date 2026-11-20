@@ -1,4 +1,6 @@
-//! `AppReport`: one whole-frame run of kui-perf-harness or kui-canary.
+//! `AppReport`: one whole-frame run. Its writers (kui-perf-harness,
+//! kui-canary) went with the old core at HC-2 and its gate, `cargo perfcheck
+//! app`, with F-106: only this crate's own tests use it now.
 
 use serde::{Deserialize, Serialize};
 
