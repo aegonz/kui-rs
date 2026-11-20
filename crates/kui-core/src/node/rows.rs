@@ -165,7 +165,9 @@ impl RowAlloc {
         self.retired
     }
 
-    #[cfg(test)]
+    /// Set the block at `base`'s generation, so a test reaches the
+    /// retirement path (and a planted mutant keeps one).
+    #[cfg(any(test, feature = "mutants"))]
     pub(crate) fn set_generation_for_test(&mut self, base: u32, generation: u32) {
         self.blocks[base as usize].generation = generation;
     }

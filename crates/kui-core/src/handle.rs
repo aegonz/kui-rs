@@ -274,8 +274,8 @@ impl<T> Ids<T> {
     }
 
     /// Set slot `index`'s generation, so a test reaches the retirement
-    /// path without four billion leases.
-    #[cfg(test)]
+    /// path without four billion leases (and a planted mutant keeps one).
+    #[cfg(any(test, feature = "mutants"))]
     pub(crate) fn set_generation_for_test(&mut self, index: u32, generation: u32) {
         self.entries[index as usize].generation = generation;
     }

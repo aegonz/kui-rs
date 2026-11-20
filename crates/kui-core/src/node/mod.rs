@@ -286,6 +286,22 @@ impl fmt::Display for NodeError {
 
 impl std::error::Error for NodeError {}
 
+/// A bug planted on one table (`mutants`), so the incremental oracle's
+/// tests can show that their checks catch it. Never planted outside them.
+#[cfg(feature = "mutants")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Mutant {
+    /// An unmount below its root leaves the first leaf it reaches mounted,
+    /// unreported and unreachable.
+    UnmountLeavesChild,
+    /// A reused node slot keeps its last occupant's generation, so the
+    /// last occupant's id names the new node.
+    GenerationStays,
+    /// A reused row block keeps its last occupant's generation, so the
+    /// freed rows' ids name the new node's rows.
+    RowGenerationStays,
+}
+
 /// The node table: dense header columns by node index.
 pub struct NodeTable {
     ids: Ids<Node>,
@@ -300,6 +316,8 @@ pub struct NodeTable {
     row_alloc: RowAlloc,
     totals: ReserveTotals,
     largest: RecordReserve,
+    #[cfg(feature = "mutants")]
+    mutant: Option<Mutant>,
 }
 
 impl Default for NodeTable {
@@ -339,6 +357,8 @@ impl NodeTable {
                 glyphs: 0,
             },
             largest: RecordReserve::NONE,
+            #[cfg(feature = "mutants")]
+            mutant: None,
         }
     }
 
@@ -383,9 +403,13 @@ impl NodeTable {
             return Err(NodeError::Full);
         }
         let rows = self.row_alloc.alloc(spec.rows)?;
+        #[cfg(feature = "mutants")]
+        self.planted_rows(rows);
         let Some(id) = self.ids.lease() else {
             unreachable!("a lease the id space has room for");
         };
+        #[cfg(feature = "mutants")]
+        let id = self.planted_lease(id);
         let index = id.index();
         let i = index as usize;
         if i == self.kind.len() {
@@ -433,6 +457,10 @@ impl NodeTable {
             root,
             next,
         };
+        #[cfg(feature = "mutants")]
+        if walk.table.mutant == Some(Mutant::UnmountLeavesChild) && next != root {
+            walk.leave_one();
+        }
         let mut removed = 0;
         while let Some(gone) = walk.step() {
             on_unmount(gone);
@@ -585,6 +613,8 @@ impl NodeTable {
     pub fn set_rows(&mut self, id: NodeId, count: u8) -> Result<NodeRows, NodeError> {
         let index = self.index_of(id).ok_or(NodeError::Stale)? as usize;
         let span = self.row_alloc.alloc(count)?;
+        #[cfg(feature = "mutants")]
+        self.planted_rows(span);
         let old = std::mem::replace(&mut self.rows[index], span);
         let freed = self.row_alloc.rows(old);
         self.row_alloc.free(old);
@@ -688,6 +718,44 @@ impl NodeTable {
         gone
     }
 
+    /// Plant `mutant` on this table (`mutants`): the incremental oracle's
+    /// tests plant one on the table they check, and none on the fresh one
+    /// they compare it with.
+    #[cfg(feature = "mutants")]
+    pub const fn plant(&mut self, mutant: Mutant) {
+        self.mutant = Some(mutant);
+    }
+
+    /// [`Mutant::GenerationStays`]: a reused slot takes back its last
+    /// occupant's generation.
+    #[cfg(feature = "mutants")]
+    fn planted_lease(&mut self, id: NodeId) -> NodeId {
+        if self.mutant != Some(Mutant::GenerationStays) || id.generation() == 1 {
+            return id;
+        }
+        self.ids
+            .set_generation_for_test(id.index(), id.generation() - 1);
+        self.ids
+            .live_at(id.index())
+            .expect("the slot was just leased")
+    }
+
+    /// [`Mutant::RowGenerationStays`]: a reused block takes back its last
+    /// occupant's generation.
+    #[cfg(feature = "mutants")]
+    fn planted_rows(&mut self, span: RowSpan) {
+        if self.mutant != Some(Mutant::RowGenerationStays) {
+            return;
+        }
+        let Some(first) = self.row_alloc.rows(span).get(0) else {
+            return;
+        };
+        if first.generation() > 1 {
+            self.row_alloc
+                .set_generation_for_test(span.base, first.generation() - 1);
+        }
+    }
+
     /// The table's id space, for tests that reach the retirement path.
     #[cfg(test)]
     pub(crate) const fn ids_mut_for_test(&mut self) -> &mut Ids<Node> {
@@ -733,6 +801,17 @@ impl Unmounting<'_> {
 }
 
 impl Unmounting<'_> {
+    /// [`Mutant::UnmountLeavesChild`]: step past the next node, which is
+    /// not the root, without freeing it.
+    #[cfg(feature = "mutants")]
+    fn leave_one(&mut self) {
+        let links = &self.table.links;
+        self.next = match links.next(self.next) {
+            NIL => self.table.parent[self.next as usize],
+            sibling => links.first_leaf(sibling),
+        };
+    }
+
     /// The rest of the walk, unreported: only a panicking callback leaves
     /// any. Kept out of line so the walk's loop inlines `step`.
     #[cold]
