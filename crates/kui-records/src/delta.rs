@@ -802,8 +802,8 @@ impl SegmentRecorder<'_> {
     /// run's bounds and pad are the union of its records' footprints.
     ///
     /// One record goes to [`SegmentRecorder::push_one`] and more to an
-    /// out-of-line body, so a push of one record costs the same whatever
-    /// lengths the program's other pushes have.
+    /// out-of-line body, so a push of one record never runs the loop over
+    /// records, whatever lengths the program's other pushes have.
     #[inline]
     pub fn push<R: Footprint>(&mut self, records: &[R]) {
         match records {
