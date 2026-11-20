@@ -8,7 +8,7 @@
 use std::time::Instant;
 
 use kui_frame::timings::FrameTimings;
-use kui_frame::{ControlFlow, PaceStart, SlotOutcome};
+use kui_frame::{ControlFlow, PaceReading, PaceStart, Pacer, SlotOutcome};
 
 use super::window_loop::{FrameContext, PaceNote, UiCore};
 use crate::event::WindowEvent;
@@ -25,6 +25,7 @@ pub struct StubCore {
     last_pace: Option<PaceStart>,
     last_note: Option<(Option<u64>, PaceNote)>,
     next_wake: ControlFlow,
+    clean: bool,
     finished: bool,
 }
 
@@ -47,8 +48,15 @@ impl StubCore {
             last_pace: None,
             last_note: None,
             next_wake: ControlFlow::Break,
+            clean: false,
             finished: false,
         }
+    }
+
+    /// Build every frame clean (`true`): it shows nothing new, so the loop
+    /// presents nothing.
+    pub const fn set_clean(&mut self, clean: bool) {
+        self.clean = clean;
     }
 
     /// Ask for frames of the core's own accord: `Continue` for one every
@@ -117,7 +125,7 @@ impl<T> UiCore<T> for StubCore {
     fn build(&mut self, frame: &FrameContext) -> bool {
         self.built += 1;
         self.last_pace = frame.pace;
-        true
+        !self.clean
     }
 
     fn encode(&mut self, _target: &mut T) {
@@ -136,8 +144,8 @@ impl<T> UiCore<T> for StubCore {
         self.skipped += 1;
     }
 
-    fn paced(&mut self, frame_id: Option<u64>, note: &PaceNote) {
-        self.last_note = Some((frame_id, *note));
+    fn paced(&mut self, frame_id: Option<u64>, pacer: &Pacer, reading: Option<PaceReading>) {
+        self.last_note = Some((frame_id, PaceNote::of(pacer, reading)));
     }
 
     fn finish(&mut self) {

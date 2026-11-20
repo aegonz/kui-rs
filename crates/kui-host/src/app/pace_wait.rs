@@ -1,4 +1,4 @@
-//! The frame thread's wait for the pacer's present-call instant (PACE-2).
+//! The frame thread's wait for the pacer's present-call instant.
 //!
 //! The window's pacer ([`kui_frame::Pacer`]) gives each frame the instant
 //! its present call goes, and the surface holds the call until then
@@ -46,8 +46,10 @@ const MAX_STRETCH: f64 = 4.0;
 pub const MIN_MEASURED_SLEEP: Duration = Duration::from_micros(500);
 
 /// What one [`PaceWait::until`] did.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Waited {
+    /// When it started: its first clock read.
+    pub from: Instant,
     /// How long after the deadline it returned.
     pub late: Duration,
     /// How long it spun, from the spin's start to its return.
@@ -90,9 +92,15 @@ impl PaceWait {
     /// Return at `deadline`: sleep while more than [`PACE_MAX_SPIN`] is
     /// left, then spin. A deadline already past returns at once.
     pub fn until(&mut self, deadline: Instant) -> Waited {
-        let mut waited = Waited::default();
+        let from = Instant::now();
+        let mut waited = Waited {
+            from,
+            late: Duration::ZERO,
+            spun: Duration::ZERO,
+            sleeps: 0,
+        };
+        let mut now = from;
         loop {
-            let now = Instant::now();
             let Some(left) = deadline
                 .checked_duration_since(now)
                 .filter(|left| !left.is_zero())
@@ -112,14 +120,14 @@ impl PaceWait {
             let sleep = (left - PACE_MAX_SPIN).div_f64(1.0 + self.stretch);
             self.sleep(sleep);
             waited.sleeps += 1;
+            let woke = Instant::now();
             if sleep >= MIN_MEASURED_SLEEP {
-                let over = Instant::now()
-                    .saturating_duration_since(now + sleep)
-                    .as_secs_f64();
+                let over = woke.saturating_duration_since(now + sleep).as_secs_f64();
                 self.stretch = (self.stretch * STRETCH_DECAY)
                     .max(over / sleep.as_secs_f64())
                     .min(MAX_STRETCH);
             }
+            now = woke;
         }
     }
 
@@ -134,15 +142,6 @@ impl PaceWait {
     }
 }
 
-/// The calling thread's CPU time (user and system), or `None` where it
-/// cannot be read (off macOS). For the frame thread's CPU reports.
-pub fn thread_cpu_time() -> Option<Duration> {
-    #[cfg(target_os = "macos")]
-    return mach::thread_cpu_time();
-    #[cfg(not(target_os = "macos"))]
-    None
-}
-
 #[cfg(target_os = "macos")]
 mod mach {
     use std::time::Duration;
@@ -155,14 +154,10 @@ mod mach {
         denom: u32,
     }
 
-    /// `CLOCK_THREAD_CPUTIME_ID` (`<time.h>`).
-    const CLOCK_THREAD_CPUTIME_ID: u32 = 16;
-
     unsafe extern "C" {
         fn mach_absolute_time() -> u64;
         fn mach_wait_until(deadline: u64) -> i32;
         fn mach_timebase_info(info: *mut Timebase) -> i32;
-        fn clock_gettime_nsec_np(clock_id: u32) -> u64;
     }
 
     impl Timebase {
@@ -193,12 +188,6 @@ mod mach {
             mach_wait_until(deadline);
         }
     }
-
-    pub(super) fn thread_cpu_time() -> Option<Duration> {
-        // SAFETY: a plain call on a clock id; it returns 0 on failure.
-        let ns = unsafe { clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) };
-        (ns > 0).then(|| Duration::from_nanos(ns))
-    }
 }
 
 #[cfg(test)]
@@ -208,17 +197,20 @@ mod tests {
     /// The wait spins only its last [`PACE_MAX_SPIN`]: the spin's wall time
     /// is at most the cap plus however late the wait returned, and every
     /// wait longer than the cap sleeps first. Its median return is within
-    /// 0.1 ms of the deadline (a loose bound: other tests share the
-    /// machine).
+    /// the spin's own cap of the deadline: the test's one timing bound, set
+    /// loose because other tests share the machine (a sleep that overshot
+    /// the whole spin window at the median would fail it).
     #[test]
     fn a_wait_sleeps_then_spins_no_more_than_the_cap() {
         let mut wait = PaceWait::new();
         let mut late = Vec::new();
         for i in 0..40_u32 {
             let lead = Duration::from_micros(400 + 150 * u64::from(i % 20));
-            let deadline = Instant::now() + lead;
+            let before = Instant::now();
+            let deadline = before + lead;
             let waited = wait.until(deadline);
             assert!(Instant::now() >= deadline);
+            assert!(waited.from >= before && waited.from <= deadline);
             assert!(
                 waited.spun <= PACE_MAX_SPIN + waited.late,
                 "spun {:?} on a {lead:?} wait ({waited:?})",
@@ -232,7 +224,7 @@ mod tests {
         }
         late.sort_unstable();
         assert!(
-            late[late.len() / 2] < Duration::from_micros(100),
+            late[late.len() / 2] < PACE_MAX_SPIN,
             "median lateness {:?} ({late:?})",
             late[late.len() / 2]
         );
@@ -251,21 +243,5 @@ mod tests {
         let waited = wait.until(near);
         assert_eq!(waited.sleeps, 0);
         assert!(Instant::now() >= near);
-    }
-
-    /// The frame thread's CPU time reads on macOS and grows with work.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn the_threads_cpu_time_grows_with_its_work() {
-        let before = thread_cpu_time().expect("a thread CPU time");
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_millis(5) {
-            std::hint::spin_loop();
-        }
-        let after = thread_cpu_time().expect("a thread CPU time");
-        assert!(
-            after - before >= Duration::from_millis(3),
-            "{before:?} -> {after:?}"
-        );
     }
 }

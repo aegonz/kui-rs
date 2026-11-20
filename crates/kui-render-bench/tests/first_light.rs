@@ -294,6 +294,22 @@ fn summary_counts_shares_and_missed_refreshes() {
 }
 
 #[test]
+fn a_paced_runs_missed_refreshes_are_counted_beyond_the_pacers_floor() {
+    // The pacer reads each frame one refresh after its target with a floor
+    // of one (three drawables): on time. One lands two refreshes past the
+    // floor, one is not judged (no reading).
+    let mut frames: Vec<FrameRecord> = (0..4_u64).map(|i| frame(i, i, Some(1), Some(4))).collect();
+    for (f, late) in frames.iter_mut().zip([Some(1), Some(3), Some(1), None]) {
+        f.pace_late = late;
+        f.pace_floor = late.map(|_| 1);
+    }
+    let summary = Summary::of(&frames, 60_000_000_000);
+    assert!(summary.missed_beyond_floor);
+    assert_eq!(summary.missed_refreshes, 2);
+    assert!(summary.line().contains("missed beyond the pacer's floor 2"));
+}
+
+#[test]
 fn stretch_free_glass_leaves_the_stretch_out() {
     let mut frames = with_run(100, 2);
     for f in &mut frames {

@@ -917,7 +917,9 @@ impl FrameScheduler {
     /// the slot containing `now`. Its target and deadline are the pacer's
     /// target refresh and present call, its period the pacer's, and its
     /// latch point the start the pacer planned (the call less the work
-    /// estimate). Report `Completed` after it as after any `Produce`.
+    /// estimate); its `begin` is the target less the pacer's period, so
+    /// `now` can lie before it ([`crate::FrameInfo`]'s docs). Report
+    /// `Completed` after it as after any `Produce`.
     pub fn produce_paced(&mut self, now: Instant, frame: PacedFrame) -> Produce {
         self.outstanding = None;
         let mut slot = self.slot_at(now);

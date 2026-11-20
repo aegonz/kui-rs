@@ -495,10 +495,15 @@ fn srgb_unit(color: Color) -> [f64; 4] {
 
 /// The layer's `displaySyncEnabled`, which wgpu-hal sets from the present
 /// mode when it configures; `None` when the surface is not Metal.
+///
+/// A read, under wgpu-hal's lock and with no transaction: every configure
+/// calls it, on the frame thread.
 pub(crate) fn display_sync(surface: &wgpu::Surface<'_>) -> Option<bool> {
-    let mut sync = None;
-    with_layer(surface, |layer| sync = Some(layer.displaySyncEnabled()));
-    sync
+    // SAFETY: the hal surface is used only to lock its layer and read one
+    // property, which wgpu-hal itself writes under the same lock.
+    let hal = unsafe { surface.as_hal::<wgpu::hal::api::Metal>() }?;
+    let layer = hal.render_layer().lock();
+    Some(layer.displaySyncEnabled())
 }
 
 fn with_layer(surface: &wgpu::Surface<'_>, apply: impl FnOnce(&CAMetalLayer)) -> bool {

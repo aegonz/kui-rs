@@ -155,6 +155,12 @@ impl LinkSlotAccountant {
         }
     }
 
+    /// Whether a scheduler slot anchored the grid (tests).
+    #[cfg(test)]
+    pub(crate) const fn linked(&self) -> bool {
+        self.linked
+    }
+
     /// A frame started production at `at`. Returns its produce slot.
     pub fn note_produced(&mut self, at: Instant) -> u64 {
         let index = self.advance_at(at);

@@ -304,6 +304,45 @@ impl UiThreads {
     }
 }
 
+/// The calling thread's CPU time (user and system), or `None` where it
+/// cannot be read (off macOS): for a frame thread's CPU reports. One
+/// system call; no lock, no allocation.
+pub fn thread_cpu_time() -> Option<Duration> {
+    cpu_clock::read(cpu_clock::THREAD)
+}
+
+/// The process's CPU time (user and system, every thread), or `None` where
+/// it cannot be read (off macOS); as [`thread_cpu_time`].
+pub fn process_cpu_time() -> Option<Duration> {
+    cpu_clock::read(cpu_clock::PROCESS)
+}
+
+mod cpu_clock {
+    use std::time::Duration;
+
+    /// `CLOCK_THREAD_CPUTIME_ID` (`<time.h>`).
+    pub(super) const THREAD: u32 = 16;
+    /// `CLOCK_PROCESS_CPUTIME_ID` (`<time.h>`).
+    pub(super) const PROCESS: u32 = 12;
+
+    #[cfg(target_os = "macos")]
+    unsafe extern "C" {
+        fn clock_gettime_nsec_np(clock_id: u32) -> u64;
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn read(clock: u32) -> Option<Duration> {
+        // SAFETY: a plain call on a clock id; it returns 0 on failure.
+        let ns = unsafe { clock_gettime_nsec_np(clock) };
+        (ns > 0).then(|| Duration::from_nanos(ns))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(super) const fn read(_clock: u32) -> Option<Duration> {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -790,5 +829,33 @@ mod tests {
         let (thread, at) = dropped.try_recv().expect("shutdown_all dropped the keep");
         assert_eq!(thread, std::thread::current().id(), "on the host's thread");
         assert!(at >= ended, "after the thread ended");
+    }
+
+    /// The thread's and the process's CPU time read on macOS: the thread's
+    /// grows with its own work, the process's with another thread's too.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_cpu_times_grow_with_the_threads_work() {
+        fn spin(span: Duration) {
+            let start = Instant::now();
+            while start.elapsed() < span {
+                std::hint::spin_loop();
+            }
+        }
+        let (thread, process) = (thread_cpu_time(), process_cpu_time());
+        spin(Duration::from_millis(5));
+        std::thread::spawn(|| spin(Duration::from_millis(5)))
+            .join()
+            .expect("the spinner");
+        let spent = |before: Option<Duration>, after: Option<Duration>| {
+            after.expect("a CPU time") - before.expect("a CPU time")
+        };
+        let thread = spent(thread, thread_cpu_time());
+        let process = spent(process, process_cpu_time());
+        assert!(thread >= Duration::from_millis(3), "{thread:?}");
+        assert!(
+            process >= thread + Duration::from_millis(3),
+            "the other thread's work counts: {process:?} against {thread:?}"
+        );
     }
 }

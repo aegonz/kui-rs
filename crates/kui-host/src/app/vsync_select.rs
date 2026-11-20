@@ -13,7 +13,7 @@
 //! its first frame (as a host shows a window once its surface and frame
 //! thread exist) is judged by the show its caller promises (`will_show`):
 //! judged by `is_visible` alone it got the grid, and first light's frames
-//! were timed by the grid, not the display (F-114). A view's display link
+//! were timed by the grid, not the display. A view's display link
 //! made on the hidden window ticks once it shows.
 
 #[cfg(target_os = "macos")]
@@ -46,7 +46,7 @@ impl WindowVsync {
 /// Build the vsync source for a freshly created window (main thread only).
 ///
 /// `will_show`: the caller shows the window before its first frame, so it
-/// is judged visible even while hidden now (module docs, F-114).
+/// is judged visible even while hidden now (module docs).
 pub fn window_vsync_source(
     window: &Window,
     period: Duration,
@@ -296,7 +296,7 @@ mod tests {
         assert_eq!(parse_forced(None), None);
     }
 
-    /// F-114: a window made hidden and shown before its first frame gets
+    /// A window made hidden and shown before its first frame gets
     /// the platform's display link, as a visible one does; only a window
     /// that stays hidden gets the grid. The override still wins.
     #[test]

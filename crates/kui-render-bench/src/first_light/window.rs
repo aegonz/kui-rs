@@ -13,7 +13,7 @@
 //! - **Frame thread** (kui-host's [`WindowLoop`], user-interactive QoS):
 //!   the frame scheduler decides whether a frame is wanted (a pointer move,
 //!   a bar tick, a visibility or size change) and when the link runs, and
-//!   the loop's pacer (PACE-2), following the window's display, decides
+//!   the loop's pacer, following the window's display, decides
 //!   when each frame starts, which refresh it targets and when its present
 //!   call goes. For each frame the demo's core ([`FirstLight`]) takes the
 //!   newest pointer position and the bars, draws through `WindowRenderer`
@@ -67,10 +67,14 @@ use std::time::{Duration, Instant};
 
 use kui_frame::link_thread::{LinkControl, LinkHandle, LinkThread};
 use kui_frame::timings::{FrameStage, FrameTimings, stamp_ns, timing_epoch};
-use kui_frame::{ControlFlow, LinkSink, PaceDisplay, SlotOutcome, TickArrival};
+use kui_frame::{
+    ControlFlow, LinkSink, LinkTick, PaceDisplay, PaceReading, Pacer, SlotOutcome, TickArrival,
+};
 use kui_host::app::event_clock::{EventClock, OsInputKind};
-use kui_host::app::pace_wait::thread_cpu_time;
-use kui_host::app::ui_thread::{UI_THREAD_EXIT_TIMEOUT, UiThread, UiThreadExit, UiThreadHandle};
+use kui_host::app::ui_thread::{
+    UI_THREAD_EXIT_TIMEOUT, UiThread, UiThreadExit, UiThreadHandle, process_cpu_time,
+    thread_cpu_time,
+};
 use kui_host::app::vsync_select::{DisplayFollower, WindowVsync, window_vsync_source};
 use kui_host::app::wake::WakeSlot;
 use kui_host::app::window_loop::{FrameContext, PaceNote, UiCore, WindowLoop, WindowLoopParts};
@@ -114,15 +118,17 @@ const SETTLE: Duration = Duration::from_millis(300);
 const LOOP_COSTS: &str = "per frame (frame thread, kui-host's paced window loop): the pacer's \
     decide and its reading; the start's wait (a link-thread deadline: a stretch-aware park, then \
     up to 0.2 ms of spin there) and the present call's hold (mach_wait_until, then up to 0.25 ms \
-    of spin); one read of the thread's CPU time; the scheduler's demand check; two submits (the scene's draw, then the copy onto the drawable), each taking the \
+    of spin); one read each of the thread's and the process's CPU time; one load each of the \
+    newest link tick's two words; the scheduler's demand check; two submits (the scene's draw, then the copy onto the drawable), each taking the \
     device's maintain lock; one full-drawable texture copy; kui-host's GPU-time sentinel after \
-    each present; the loop's clock reads and cost join; the counting allocator's per-thread \
+    each submit, before the present call's hold; the loop's clock reads and cost join; the counting allocator's per-thread \
     count; one push into a pre-reserved vector; the whole scene redrawn. Per wake: one take of \
     the wake slot; one drain of the presented ring (the host clock sampled again once a second) \
     and a join of each reading to its frame. Per link start or stop: a command to the link \
     thread, which wakes it; see link_starts. Per pointer move (main thread): the event-clock \
     stamp, one channel send (a lock), one wake of the frame thread. Per tick (the link's run \
-    loop): the wake slot's store and one wake.";
+    loop): the run's tick count and the tick's two words (three relaxed atomics), the wake \
+    slot's store and one wake.";
 /// Where the display check reads its bounds, for the run's files.
 const BOUNDS_SOURCE: &str = "the window server: kCGWindowBounds from CGWindowListCopyWindowInfo \
     for the window's number, against CGDisplayBounds, both in the window server's global \
@@ -143,6 +149,13 @@ struct Bridge {
     end_ns: AtomicU64,
     /// Times the window loop started the link.
     link_starts: AtomicU64,
+    /// Ticks the link delivered, and the newest one's time (a stamp) and
+    /// native period (ns; 0 before the first tick). The two words are
+    /// stored apart: a frame can pair a tick with the previous one's
+    /// period, which differ by the link's jitter only.
+    link_ticks: AtomicU64,
+    tick_ns: AtomicU64,
+    tick_native_ns: AtomicU64,
     /// What the core's last act left: its files written, or why the run
     /// failed or was refused. `None` when the frame thread never got there.
     outcome: Mutex<Option<Result<(), String>>>,
@@ -178,6 +191,31 @@ impl LinkControl for CountedLink {
 
     fn tick_arrival(&self) -> TickArrival {
         self.link.tick_arrival()
+    }
+}
+
+/// The window's link sink, the wake slot, counting the ticks it delivers
+/// for the run's files: the display check reads the link's own ticks, not
+/// the scheduler's held period.
+struct CountedSink {
+    wake: Arc<WakeSlot>,
+    bridge: Arc<Bridge>,
+}
+
+impl LinkSink for CountedSink {
+    fn tick(&self, tick: LinkTick) {
+        let bridge = &self.bridge;
+        bridge.link_ticks.fetch_add(1, Ordering::Relaxed);
+        bridge
+            .tick_ns
+            .store(stamp_ns(tick.timestamp), Ordering::Relaxed);
+        let native = u64::try_from(tick.native_period.as_nanos()).unwrap_or(0);
+        bridge.tick_native_ns.store(native, Ordering::Relaxed);
+        self.wake.tick(tick);
+    }
+
+    fn deadline(&self, at: Instant) {
+        self.wake.deadline(at);
     }
 }
 
@@ -423,6 +461,30 @@ impl App {
         Ok((window, monitor, placed))
     }
 
+    /// The window's link on the process's link thread, counting its starts
+    /// and its ticks, the source's kind, and the window's display follower.
+    fn link(
+        &self,
+        window: &Window,
+        period: Duration,
+        wake: &Arc<WakeSlot>,
+    ) -> (CountedLink, String, Option<DisplayFollower>) {
+        let sink = Arc::new(CountedSink {
+            wake: Arc::clone(wake),
+            bridge: Arc::clone(&self.bridge),
+        }) as Arc<dyn LinkSink>;
+        // The window shows after the loop starts, before its first frame:
+        // it gets the view's display link, not the grid of a hidden window.
+        let WindowVsync { source, follower } =
+            window_vsync_source(window, period, Arc::clone(&sink), true);
+        let kind = format!("{:?}", source.kind());
+        let link = CountedLink {
+            link: LinkThread::global().register(source, sink),
+            bridge: Arc::clone(&self.bridge),
+        };
+        (link, kind, follower)
+    }
+
     /// The display the window's pacer follows: `monitor`, which the
     /// window was placed on, as kui-host reads it.
     fn pace_display(window: &Window, monitor: &MonitorHandle) -> Result<PaceDisplay, String> {
@@ -491,16 +553,7 @@ impl App {
             .map_or(kui_frame::vsync::DEFAULT_PERIOD, |millihertz| {
                 Duration::from_secs_f64(1_000.0 / f64::from(millihertz))
             });
-        let sink = Arc::clone(&wake) as Arc<dyn LinkSink>;
-        // The window shows below, before its first frame: it gets the
-        // view's display link, not the grid of a hidden window (F-114).
-        let WindowVsync { source, follower } =
-            window_vsync_source(&window, period, Arc::clone(&sink), true);
-        let link_kind = format!("{:?}", source.kind());
-        let link = CountedLink {
-            link: LinkThread::global().register(source, sink),
-            bridge: Arc::clone(&self.bridge),
-        };
+        let (link, link_kind, follower) = self.link(&window, period, &wake);
         let meta = Meta {
             layer,
             surface_matches_backing: layer
@@ -758,6 +811,9 @@ struct FirstLight {
     /// newest present call with its instant (ns).
     cpu_first: Option<Duration>,
     cpu_last: Option<(Duration, u64)>,
+    /// The process's CPU time (every thread) at the same two points.
+    process_first: Option<Duration>,
+    process_last: Option<Duration>,
 }
 
 impl FirstLight {
@@ -791,6 +847,8 @@ impl FirstLight {
             pace: None,
             cpu_first: None,
             cpu_last: None,
+            process_first: None,
+            process_last: None,
             shared: Arc::clone(shared),
             args,
             meta,
@@ -862,10 +920,15 @@ impl FirstLight {
         let summary = Summary::of(&self.frames, end_ns.saturating_sub(start_ns));
         let spans = startup.spans();
         let link_starts = bridge.link_starts.load(Ordering::Relaxed);
+        let link_ticks = bridge.link_ticks.load(Ordering::Relaxed);
         let pacer = self.pacer_json();
-        let cpu = self.frame_thread_cpu();
+        let cpu = self.cpu_json(self.cpu_first, self.cpu_last.map(|(cpu, _)| cpu));
+        let process_cpu = self.cpu_json(self.process_first, self.process_last);
         println!("kui-first-light {}: {}", self.args.name, summary.line());
-        println!("pacer: {pacer}; frame thread CPU: {cpu}");
+        println!(
+            "pacer: {pacer}; link ticks {link_ticks}; frame thread CPU: {cpu}; process CPU: \
+             {process_cpu}"
+        );
         println!(
             "startup (ms): {}",
             serde_json::to_string(&spans).unwrap_or_default()
@@ -893,8 +956,10 @@ impl FirstLight {
                 "interval_ns": [start_ns, end_ns],
                 "unjoined_readings": self.unjoined,
                 "link_starts": link_starts,
+                "link_ticks": link_ticks,
                 "pacer": pacer,
                 "frame_thread_cpu": cpu,
+                "process_cpu": process_cpu,
                 "refused": check.refused,
                 "display_check": check,
                 "meta": self.meta,
@@ -915,8 +980,10 @@ impl FirstLight {
                 "summary": summary,
                 "unjoined_readings": self.unjoined,
                 "link_starts": link_starts,
+                "link_ticks": link_ticks,
                 "pacer": pacer,
                 "frame_thread_cpu": cpu,
+                "process_cpu": process_cpu,
                 "gpu_util_after_pct": preflight::gpu_util(),
                 "windowserver_cpu_after_pct": windowserver_cpu_now(),
                 "loop_costs": LOOP_COSTS,
@@ -949,10 +1016,10 @@ impl FirstLight {
         })
     }
 
-    /// The frame thread's CPU from the first frame's start to the newest
-    /// present call: its CPU time over that wall time.
-    fn frame_thread_cpu(&self) -> serde_json::Value {
-        let (Some(first), Some((last, last_ns))) = (self.cpu_first, self.cpu_last) else {
+    /// A CPU time (the frame thread's or the process's) from the first
+    /// frame's start to the newest present call, over that wall time.
+    fn cpu_json(&self, first: Option<Duration>, last: Option<Duration>) -> serde_json::Value {
+        let (Some(first), Some(last), Some((_, last_ns))) = (first, last, self.cpu_last) else {
             return serde_json::Value::Null;
         };
         let wall_ns = last_ns.saturating_sub(self.first_ns);
@@ -1056,6 +1123,7 @@ impl UiCore<SurfaceFrame> for FirstLight {
         if self.first_ns == 0 {
             self.first_ns = start_ns;
             self.cpu_first = thread_cpu_time();
+            self.process_first = process_cpu_time();
             self.bars.start(start_ns);
         }
         if let Some(pace) = frame.pace {
@@ -1080,8 +1148,16 @@ impl UiCore<SurfaceFrame> for FirstLight {
         self.window.render_full(&self.target);
         self.delta.reset();
         record.rendered_ns = Some(stamp_ns(Instant::now()));
-        record.tick_ns = Some(stamp_ns(info.begin));
-        record.refresh_period_ns = u64::try_from(info.native_period.as_nanos()).ok();
+        if frame.pace.is_some() {
+            // A paced frame's `begin` is the pacer's, and its period the
+            // scheduler's held one: the link's own newest tick instead.
+            let tick = |word: &AtomicU64| Some(word.load(Ordering::Relaxed)).filter(|ns| *ns > 0);
+            record.tick_ns = tick(&self.bridge.tick_ns);
+            record.refresh_period_ns = tick(&self.bridge.tick_native_ns);
+        } else {
+            record.tick_ns = Some(stamp_ns(info.begin));
+            record.refresh_period_ns = u64::try_from(info.native_period.as_nanos()).ok();
+        }
         self.frames.push(record);
         true
     }
@@ -1115,6 +1191,7 @@ impl UiCore<SurfaceFrame> for FirstLight {
                         first_reachable_refresh(start, called, reach, tick, period)
                     });
             self.cpu_last = thread_cpu_time().map(|cpu| (cpu, called_ns));
+            self.process_last = process_cpu_time();
         }
         self.count_allocs(timings.frame_id);
     }
@@ -1125,8 +1202,9 @@ impl UiCore<SurfaceFrame> for FirstLight {
         }
     }
 
-    fn paced(&mut self, frame_id: Option<u64>, note: &PaceNote) {
-        self.pace = Some(*note);
+    fn paced(&mut self, frame_id: Option<u64>, pacer: &Pacer, reading: Option<PaceReading>) {
+        let note = PaceNote::of(pacer, reading);
+        self.pace = Some(note);
         let window = self.frames.len().saturating_sub(super::record::JOIN_WINDOW);
         if let Some(record) = frame_id.and_then(|id| {
             self.frames[window..]
@@ -1146,6 +1224,7 @@ impl UiCore<SurfaceFrame> for FirstLight {
             record.outcome = match outcome {
                 SlotOutcome::Occluded => Outcome::SkippedOccluded,
                 SlotOutcome::AcquireTimeout => Outcome::SkippedTimeout,
+                SlotOutcome::NotVsynced => Outcome::SkippedNotVsynced,
                 _ => Outcome::SkippedOutdated,
             };
             record.glass = Glass::NotPresented;
