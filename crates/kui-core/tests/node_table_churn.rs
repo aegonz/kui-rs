@@ -321,8 +321,9 @@ fn mount_one(t: &mut NodeTable, tree: &mut Tree, bounds: &mut Bounds, rng: &mut 
         bounds.last_at.resize(index + 1, None);
     }
     if let Some(old) = bounds.last_at[index] {
-        assert!(id.generation() > old.generation(), "{old:?} then {id:?}");
+        // The old id must read nothing, before anything else is asked.
         stale_everywhere(t, old);
+        assert!(id.generation() > old.generation(), "{old:?} then {id:?}");
         bounds.reuses += 1;
     }
     bounds.last_at[index] = Some(id);
