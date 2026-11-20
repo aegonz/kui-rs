@@ -24,19 +24,30 @@ use crate::visits::Visits;
 #[derive(Debug, Default)]
 pub struct Marks {
     srcs: Vec<u32>,
+    /// Where the current run began: a repeat is dropped only within it.
+    run: usize,
 }
 
 impl Marks {
     pub(crate) const fn new() -> Self {
-        Self { srcs: Vec::new() }
+        Self {
+            srcs: Vec::new(),
+            run: 0,
+        }
     }
 
-    /// Note `src` written; a repeat of the last one is dropped (a burst
-    /// of edits to one local stays one entry).
+    /// Note `src` written; a repeat of the last one in this run is dropped
+    /// (a burst of edits to one local stays one entry).
     pub(crate) fn push(&mut self, src: u32) {
-        if self.srcs.last() != Some(&src) {
+        if self.srcs.len() == self.run || self.srcs.last() != Some(&src) {
             self.srcs.push(src);
         }
+    }
+
+    /// Start a run, whose marks are `srcs()[returned..]` whole.
+    pub(crate) fn begin(&mut self) -> usize {
+        self.run = self.srcs.len();
+        self.run
     }
 
     pub(crate) fn srcs(&self) -> &[u32] {
@@ -45,6 +56,7 @@ impl Marks {
 
     pub(crate) fn clear(&mut self) {
         self.srcs.clear();
+        self.run = 0;
     }
 }
 

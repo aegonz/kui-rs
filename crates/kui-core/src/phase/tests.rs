@@ -445,6 +445,50 @@ fn a_cell_count_off_the_word_size_keeps_cells_and_locals_apart() {
     phases.lease().own_inbox(inbox, st, |_, _, _| {});
 }
 
+/// An inbox's class gathers every ingest's lanes, and counts a first mark
+/// that repeats the previous inbox's last one.
+#[test]
+fn an_inbox_class_gathers_its_ingests_and_a_repeated_mark() {
+    let mut w = Window::new(config(), 2, 0);
+    let st = w.st;
+    let (a, a_tx) = Inbox::new(w.phases.changes(), 8, Overflow::Block);
+    let (b, b_tx) = Inbox::new(w.phases.changes(), 8, Overflow::Block);
+    let mut lease = w.phases.lease();
+    lease.own_inbox(
+        a,
+        st,
+        |cells: &mut Cells, marks: &mut Marks, event: &mut u64| {
+            cells.locals[0].set(marks, *event);
+        },
+    );
+    // Even events set the Props reader's local, odd ones the Paint
+    // reader's.
+    lease.own_inbox(
+        b,
+        st,
+        |cells: &mut Cells, marks: &mut Marks, event: &mut u64| {
+            cells.locals[usize::from(event.is_multiple_of(2))].set(marks, *event);
+        },
+    );
+    w.probe(Probe::reading(st, PAINT, &[Src::L(0)]));
+    w.probe(Probe::reading(st, PROPS, &[Src::L(1)]));
+    b_tx.push(2).unwrap();
+    w.frame();
+    b_tx.push(4).unwrap();
+    assert_eq!(w.phases.pending_class(), DemandClass::Props);
+    w.frame();
+    // A then B mark local 0 in one ingest: B's mark is the repeat.
+    a_tx.push(7).unwrap();
+    b_tx.push(9).unwrap();
+    w.frame();
+    b_tx.push(6).unwrap();
+    assert_eq!(w.phases.pending_class(), DemandClass::Paint, "the repeat");
+    // B's last ingest marked only the Props local; Paint stays.
+    w.frame();
+    b_tx.push(8).unwrap();
+    assert_eq!(w.phases.pending_class(), DemandClass::Paint, "gathered");
+}
+
 /// A burst of events on one local walks its readers once per frame.
 #[test]
 fn a_burst_on_one_local_walks_its_readers_once() {
