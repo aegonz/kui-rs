@@ -10,6 +10,14 @@
 //!   thread's instructions and cycles). It sees only the thread that runs
 //!   the frame loop.
 //!
+//! The process scope adds another thread's counts at that thread's context
+//! switch, not as it runs. A thread that blocks often (a driver's
+//! completion thread) shows within a fraction of a millisecond. A thread
+//! that spins without blocking shows in steps, at each preemption (about
+//! every 5 ms, measured 2026-11-19 on macOS 27.2). So a short interval
+//! counts the other threads that switched inside it, not the work they did
+//! inside it. The calling thread's own counts are always current.
+//!
 //! Both read the same per-thread hardware counters the kernel keeps, so they
 //! do not depend on how busy the machine is, except through kernel-mode
 //! instructions, which they include: a page fault, a system call, an
@@ -228,6 +236,11 @@ mod tests {
     /// seven readings matches its lowest count alone, and the process scope
     /// does count the other thread's work. Noise only adds, so the lowest of
     /// several readings is compared, never a single reading.
+    ///
+    /// The worker sleeps briefly between short spins. The process scope adds
+    /// its counts at each switch (module docs), so a worker that never
+    /// blocked could miss all seven intervals of about a millisecond each
+    /// (seen once in the gate train, 2026-11-19).
     #[test]
     fn the_thread_scope_leaves_out_another_threads_work() {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -235,7 +248,8 @@ mod tests {
             let stop = std::sync::Arc::clone(&stop);
             std::thread::spawn(move || {
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    black_box(spin(100_000));
+                    black_box(spin(200_000));
+                    std::thread::sleep(std::time::Duration::from_micros(20));
                 }
             })
         };
