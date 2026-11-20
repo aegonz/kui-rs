@@ -309,8 +309,9 @@ pub(crate) struct Store {
     /// Every entry's address must be read again (a pack or a growth moved
     /// transient spans).
     addresses_all: bool,
-    /// Segments written since the encode last read the list, whose entries'
-    /// addresses may have changed; reserved, and past it `addresses_all`.
+    /// Segments written since the encode last read the list whose runs'
+    /// kinds or counts, or whose blocks or spans, changed: their entries'
+    /// addresses may have. Reserved, and past it `addresses_all`.
     touched: Vec<u32>,
     /// Footprints that runs no longer have, as (container, footprint) from
     /// their caches: removed, replaced or moved in order. Reserved; past
@@ -553,20 +554,24 @@ impl Store {
             segment.root_row = write.root_row.get();
             segment.clip_group = write.clip_group;
             self.table.set_live(index, true);
-            self.place_runs(index, runs, kept_runs, moved && was_live);
-            if self.touched.len() < self.touched.capacity() {
-                self.touched.push(index as u32);
-            } else {
-                self.addresses_all = true;
-            }
+            // A rewrite in place with the same kinds and counts keeps its
+            // entries' addresses: the encode reads nothing again for it.
+            let mut readdress = self.place_runs(index, runs, kept_runs, moved && was_live);
             for (slot, &need) in totals.iter().enumerate() {
-                self.place_part(index, slot, need, frame);
+                readdress |= self.place_part(index, slot, need, frame);
                 let part = self.table.rows()[index].parts[slot];
                 if let Place::Retained(_) = part.place {
                     placed.records[slot] += need;
                     if part.fresh_for != frame.fence.open() {
                         placed.stale[slot] += need;
                     }
+                }
+            }
+            if readdress {
+                if self.touched.len() < self.touched.capacity() {
+                    self.touched.push(index as u32);
+                } else {
+                    self.addresses_all = true;
                 }
             }
             for (slot, &need) in totals.iter().enumerate() {
@@ -582,8 +587,9 @@ impl Store {
     /// (bounds, row, pad and kind) keeps its cached footprint and layer;
     /// any other is stale, and the footprints it had are vacated. `moved`:
     /// the live segment changed its place in painter's order, so all its
-    /// runs are.
-    fn place_runs(&mut self, index: usize, runs: &[Run], kept_runs: usize, moved: bool) {
+    /// runs are. Whether the runs' kinds or counts changed, which moves the
+    /// painter entries' addresses.
+    fn place_runs(&mut self, index: usize, runs: &[Run], kept_runs: usize, moved: bool) -> bool {
         let max_rows = self.max_rows;
         let same_len = self.table.runs_of(index).len() == kept_runs;
         if !same_len || moved {
@@ -598,6 +604,7 @@ impl Store {
             self.painter_dirty = true;
         }
         let (mut stale, mut regroup) = (false, false);
+        let mut readdress = !same_len || moved;
         let slots = self.table.runs_of_mut(index);
         let mut at = 0;
         for run in runs {
@@ -613,6 +620,7 @@ impl Store {
                 ..RunInfo::default()
             };
             let slot = &mut slots[at];
+            readdress |= slot.kind != new.kind || slot.count != new.count;
             if same_len && !moved && slot.same_shape(&new) {
                 slot.count = run.count;
             } else {
@@ -638,21 +646,37 @@ impl Store {
         }
         self.geometry_dirty |= stale;
         self.regroup_since |= regroup;
+        readdress
     }
 
     /// Give the segment at `index` room for `need` records of the kind in
     /// `slot`: its block when the class is unchanged, else a new block, or a
-    /// transient span past the budget.
-    fn place_part(&mut self, index: usize, slot: usize, need: u32, frame: Frame) {
+    /// transient span past the budget. Whether the part's place changed.
+    fn place_part(&mut self, index: usize, slot: usize, need: u32, frame: Frame) -> bool {
         let part = self.table.rows()[index].parts[slot];
-        if let Place::Retained(block) = part.place
-            && need > 0
-            && capacity_for(need) == block.capacity
-        {
-            self.table.rows_mut()[index].parts[slot].used = need;
-            self.stats.rewrites_in_place += 1;
-            return;
+        match part.place {
+            Place::Retained(block) if need > 0 && capacity_for(need) == block.capacity => {
+                self.table.rows_mut()[index].parts[slot].used = need;
+                self.stats.rewrites_in_place += 1;
+                false
+            }
+            // No records of the kind, before or now.
+            Place::None if need == 0 => false,
+            _ => self.move_part(index, slot, part, need, frame),
         }
+    }
+
+    /// [`Self::place_part`] past its two quick cases: free the part's place
+    /// and take a new one. Out of line, so a rewrite in place stays short.
+    #[inline(never)]
+    fn move_part(
+        &mut self,
+        index: usize,
+        slot: usize,
+        part: Part,
+        need: u32,
+        frame: Frame,
+    ) -> bool {
         if part.place != Place::None {
             if need > 0 {
                 self.stats.moves += 1;
@@ -679,6 +703,7 @@ impl Store {
             };
         }
         self.table.rows_mut()[index].parts[slot] = placed;
+        placed.place != part.place
     }
 
     /// A block of the kind's retained space, the space grown first when no

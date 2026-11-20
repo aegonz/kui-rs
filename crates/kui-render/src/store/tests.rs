@@ -177,10 +177,20 @@ fn past_the_budget_segments_take_the_transient_region() {
     // transient segment moves back.
     delta.reset();
     delta.remove_segment(SegmentId::new(0, 0).expect("id"));
-    write(&mut delta, 4, 0, 1);
     apply(&mut store, &delta, idle(1));
-    assert!(block_of(&store, 4).is_some());
+    store.refresh();
+    delta.reset();
+    write(&mut delta, 4, 0, 1);
+    apply(&mut store, &delta, idle(2));
+    let block = block_of(&store, 4).expect("moved back to a block");
     assert_eq!(store.stats().transient_bytes, 0);
+    // Its count is unchanged: the move alone sends its entry to the block.
+    let changes = store.refresh();
+    assert!(changes.addresses && !changes.structure, "{changes:?}");
+    assert_eq!(
+        store.painter().last().map(|entry| entry.first),
+        Some(block.first)
+    );
 }
 
 #[test]
@@ -206,6 +216,10 @@ fn the_painter_list_follows_keys_then_runs() {
     delta.reset();
     write(&mut delta, 1, 0, 1);
     apply(&mut store, &delta, idle(2));
+    assert!(
+        store.touched.is_empty(),
+        "a rewrite in place reads no address"
+    );
     assert_eq!(store.refresh(), PainterChanges::default());
     delta.reset();
     write(&mut delta, 1, 0, 3);
@@ -213,6 +227,16 @@ fn the_painter_list_follows_keys_then_runs() {
     let changes = store.refresh();
     assert!(changes.addresses && !changes.structure, "{changes:?}");
     assert_eq!(store.painter()[0].count, 3);
+    // A count that changes inside its block's class keeps the block, and
+    // the entry still takes the new count.
+    let block = block_of(&store, 1);
+    delta.reset();
+    write(&mut delta, 1, 0, 4);
+    apply(&mut store, &delta, idle(4));
+    assert_eq!(block_of(&store, 1), block, "class 4 again: in place");
+    let changes = store.refresh();
+    assert!(changes.addresses && !changes.structure, "{changes:?}");
+    assert_eq!(store.painter()[0].count, 4);
     assert_eq!(
         store.stats().rebuilds,
         2,
