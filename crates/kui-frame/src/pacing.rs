@@ -1,0 +1,1402 @@
+//! The vsync'd pacer (PACE-1).
+//!
+//! The owner ruled on 2026-11-19 that KUI never tears: every present is
+//! synchronised to the display's refresh, on every display. Latency is
+//! cut inside that by placing each present call late in its refresh. A
+//! [`Pacer`] answers, for each frame of a window, when to start it, which
+//! refresh it targets, and when to make the present call. It is pure: the
+//! host gives it the time (stamps on the [`crate::timings::stamp_ns`]
+//! clock) and the presented readings, and it reads no clock, takes no lock
+//! and allocates nothing. It productises the session-7 probe's V3' pacer
+//! (`leo/v2-f101-probe`, 35bc990d), without the probe's timer.
+//!
+//! # The rules
+//! 1. **One pending.** Frame k+1 starts once frame k's present call is made
+//!    and frame k's call instant has passed; it aims at `target_k + T` or
+//!    later, so no refresh is planned twice. Nothing waits on a reading.
+//! 2. **The presented grid** ([`PresentedGrid`]). T and the refreshes are
+//!    learned from presented times, never from link timestamps (the 165 Hz
+//!    DELL's are not a refresh grid). A display move or a rate change
+//!    ([`Pacer::follow`]) resets all of it.
+//! 3. **Every unread frame** is tracked in a ring of [`UNREAD_SLOTS`]: each
+//!    reading, the older ones too, reaches the grid, the floor, the skip
+//!    judge and the reserve.
+//! 4. **The floor and the skip.** The floor is the lowest glass − target,
+//!    in whole refreshes, over the last [`FLOOR_SPAN`] of readings. A reading
+//!    at floor + n skips n targets, and nothing is judged again until a
+//!    frame planned after that skip reports (F-82's drain rule): the frames
+//!    planned before it are queued behind the late one. The floor-rise
+//!    rule: [`FLOOR_RISE_READINGS`] judged readings in a row at the same
+//!    higher level, each the display's (not a reserve or cost miss), make
+//!    that level the floor; the first two each skip, as the drain rule
+//!    says, and the third skips nothing. A drain can fail once (in
+//!    session 7's `V3P3L2-dell-r1`, frame 1529 still landed two late after
+//!    a skip, and the second skip drained it), so one failed drain does not
+//!    raise the floor: raised there, the queued frame would have stayed,
+//!    one refresh late, with nothing left to drain it. A path that really
+//!    went a refresh deeper costs two skips, not a skip on every judged
+//!    reading for a second.
+//!
+//!    The probe. Presented times cannot tell a deeper path from a queue: a
+//!    frame queued behind a late one lands as late as a deeper path would
+//!    put it, and at one frame a refresh the queue never drains. So the
+//!    first judged reading on a new grid skips one target (a startup queue
+//!    drains: session 7's `V3P3L4.5-dell-r2` landed its first 20 frames two
+//!    refreshes late and every later one one late, once a skip drained
+//!    it), and while the floor stands above the lowest one the grid has
+//!    read since, a judged reading at the floor skips one target
+//!    [`PROBE_FIRST_GAP`] after the floor got there, then at gaps that
+//!    double up to [`PROBE_MAX_GAP`]. A path that came back shows at once
+//!    (the floor is the lowest reading), so a floor raised for a while
+//!    (`V3P3L5-dell-r1`, `V3P3L5.5-dell-r1`) comes down again; a path still
+//!    deep costs a repeat a probe.
+//! 5. **The lead is L5's reserve m** ([`ReserveController`], keyed by
+//!    display and drawables, learned per display from its misses). The
+//!    call goes at target − m; m is signed, but starts at
+//!    [`crate::PACED_RESERVE_START`] (1.5 ms) on every display and is
+//!    learned down to [`crate::PACED_RESERVE_MIN`] (0.5 ms) at the least,
+//!    from session 8's lead sweep (the evidence is on those constants).
+//!    The reserve judges each frame against the floor.
+//! 6. **Drawables** ([`PaceDisplay::drawables`]): three on a fixed-rate
+//!    display of 150 Hz or more, two elsewhere. The host applies it.
+//!
+//! # The wait the host must use
+//! Waiting is the host's. It waits for the instants the pacer gives
+//! ([`PaceDecision::WaitUntil`], [`PaceStart::call_ns`]) with no spin longer
+//! than [`PACE_MAX_SPIN`]: the link thread's deadlines
+//! ([`crate::link_thread::LinkControl::arm_deadline`]: a stretch-aware park,
+//! then a [`crate::link_thread::SPIN_TAIL`] spin), or a thread under the
+//! time-constraint policy (R1w's work interval) sleeping in
+//! `mach_wait_until`. The probe's wait (halving naps, then up to 1.4 ms of
+//! spin) burned about 40 % of a core and must not ship. A call that wakes
+//! more than [`crate::PACED_CALL_SLACK`] late is a cost miss, not m's.
+//!
+//! # Acceptance (PACE-2's window proof)
+//! - Display sync is on, and no on-screen gap is under 0.9 T.
+//! - At least 99 % of 1/T presents per second on every display.
+//! - The DELL repeats no more refreshes a minute than V3' at 4.5 ms did in
+//!   session 7 (64 a minute, the median of two runs); tightened after the
+//!   repeat attribution (session-7 counsel item 7).
+//! - Call-to-glass is reported in refreshes, with no bar.
+
+use std::time::Duration;
+
+use crate::presented_join::refreshes_after_target;
+use crate::reserve::{Landing, PresentedOutcome, ReserveController, ReserveKey};
+
+/// The lowest rate, in Hz, at which a fixed-rate display takes three
+/// drawables.
+pub const FAST_FIXED_HZ: u64 = 150;
+
+/// The period of [`FAST_FIXED_HZ`], rounded up: a period at or under it is
+/// that fast.
+const FAST_FIXED_PERIOD_NS: u64 = 1_000_000_000_u64.div_ceil(FAST_FIXED_HZ);
+
+/// Presented frames tracked at once; a newer one gives up the oldest
+/// (counted in [`PaceCounts::given_up`]).
+pub const UNREAD_SLOTS: usize = 8;
+
+/// The span of readings the floor is taken over.
+pub const FLOOR_SPAN: Duration = Duration::from_secs(1);
+
+/// Readings the floor can look back over (1 s at up to 256 Hz).
+pub const FLOOR_SLOTS: usize = 256;
+
+/// Judged readings in a row at the same level above the floor that make
+/// it the floor (rule 4 in the module docs).
+pub const FLOOR_RISE_READINGS: u32 = 3;
+
+/// The wait, on the presented clock, before the first probe of a floor
+/// above the grid's lowest (rule 4 in the module docs): a quarter of
+/// [`FLOOR_SPAN`].
+pub const PROBE_FIRST_GAP: Duration = Duration::from_millis(250);
+
+/// The longest wait between probes: each probe that finds the path still
+/// as deep doubles the wait up to this, a repeat every 8 s at most.
+pub const PROBE_MAX_GAP: Duration = Duration::from_secs(8);
+
+/// Presented gaps the grid learns its period from (the newest ones).
+pub const GRID_SAMPLES: usize = 64;
+
+/// The longest presented gap, in periods, the grid learns from.
+pub const GRID_MAX_GAP_PERIODS: u64 = 8;
+
+/// The longest spin the host's wait may use (see the module docs).
+pub const PACE_MAX_SPIN: Duration = Duration::from_micros(250);
+
+const FLOOR_SPAN_NS: u64 = FLOOR_SPAN.as_nanos() as u64;
+const PROBE_FIRST_GAP_NS: u64 = PROBE_FIRST_GAP.as_nanos() as u64;
+const PROBE_MAX_GAP_NS: u64 = PROBE_MAX_GAP.as_nanos() as u64;
+
+/// How a display refreshes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefreshKind {
+    /// At one rate (the 165 Hz DELL, the 75 Hz LG).
+    Fixed,
+    /// At a rate the system may lower (ProMotion: the built-in panel).
+    Adaptive,
+}
+
+/// The display a window is on, as the host reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaceDisplay {
+    /// The display's system id (`CGDirectDisplayID`).
+    pub id: u32,
+    /// Its native period T in ns (`minimumRefreshInterval`).
+    pub period_ns: u64,
+    pub kind: RefreshKind,
+}
+
+impl PaceDisplay {
+    /// Whether it refreshes at one rate of [`FAST_FIXED_HZ`] or more.
+    pub const fn fast_fixed(&self) -> bool {
+        matches!(self.kind, RefreshKind::Fixed)
+            && self.period_ns > 0
+            && self.period_ns <= FAST_FIXED_PERIOD_NS
+    }
+
+    /// The drawables the host gives the window's layer: three on a fast
+    /// fixed-rate display, two elsewhere.
+    ///
+    /// Session 7: with two, the one-pending gate could not hold 165/s on the
+    /// DELL; with three it held 99.3 % of 1/T. The LG and the panel held
+    /// 99.5 % or more with two, and a third is one more queued refresh.
+    pub const fn drawables(&self) -> u32 {
+        if self.fast_fixed() { 3 } else { 2 }
+    }
+}
+
+/// A frame to start now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaceStart {
+    /// The refresh it aims at.
+    pub target_ns: u64,
+    /// When its present call goes: target − m. Hold the call until then.
+    pub call_ns: u64,
+    /// The m it is scheduled with, signed.
+    pub reserve_ns: i64,
+    /// The grid's period.
+    pub period_ns: u64,
+}
+
+/// What the host does next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaceDecision {
+    /// Start a frame now.
+    Start(PaceStart),
+    /// Nothing starts before this instant; decide again then.
+    WaitUntil(u64),
+    /// The started frame's present call is not made yet
+    /// ([`Pacer::on_present_called`], or [`Pacer::abandon`]).
+    WaitForPresent,
+    /// No display yet ([`Pacer::follow`]).
+    NoDisplay,
+}
+
+/// One reading of a tracked frame, as the pacer read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaceReading {
+    /// Refreshes after its target the frame reached the glass.
+    pub late: i64,
+    /// The floor after it.
+    pub floor: i64,
+    /// How the reserve read it.
+    pub landing: Landing,
+}
+
+/// The pacer's counts since it was made.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PaceCounts {
+    /// Skips decided, each after a judged reading above the floor.
+    pub skips: u64,
+    /// Targets those skips step over.
+    pub skipped_targets: u64,
+    /// Probes decided: one-target skips that test whether the floor is a
+    /// queue (rule 4). Repeats the pacer chose are `skipped_targets +
+    /// probes`.
+    pub probes: u64,
+    /// Changes of the floor (drops, rises and expiries).
+    pub floor_changes: u64,
+    /// Of those, rises by the floor-rise rule.
+    pub floor_rises: u64,
+    /// Readings above the floor.
+    pub late_readings: u64,
+    /// Plans given up because the gate or the wake came too late for them.
+    pub replans: u64,
+    /// Unread frames pushed out of the ring.
+    pub given_up: u64,
+}
+
+/// The refresh grid learned from presented times: a fixed-rate display's
+/// presented times sit on `anchor + k·T`.
+///
+/// Each presented time `p` after the newest one `q` is `k = round((p − q) /
+/// T)` periods on; when `k` is 1 to [`GRID_MAX_GAP_PERIODS`] and `p − q` is
+/// within T/5 of `k·T`, `(p − q) / k` is a sample. T is the median of the
+/// newest [`GRID_SAMPLES`] samples, or the nominal period before the
+/// first. The anchor is the newest presented time; before the first, the
+/// first planned target holds it.
+#[derive(Clone, Debug)]
+pub struct PresentedGrid {
+    presented_ns: Option<u64>,
+    provisional_ns: Option<u64>,
+    samples: [u64; GRID_SAMPLES],
+    len: usize,
+    next: usize,
+    period_ns: u64,
+}
+
+impl PresentedGrid {
+    /// A grid with no presented time yet, at `nominal_ns`.
+    pub const fn new(nominal_ns: u64) -> Self {
+        Self {
+            presented_ns: None,
+            provisional_ns: None,
+            samples: [0; GRID_SAMPLES],
+            len: 0,
+            next: 0,
+            period_ns: nominal_ns,
+        }
+    }
+
+    /// A presented time, in presentation order; an older one is ignored.
+    pub fn observe(&mut self, presented_ns: u64) {
+        if let Some(last) = self.presented_ns {
+            if presented_ns <= last {
+                return;
+            }
+            let period = self.period_ns;
+            let gap = presented_ns - last;
+            if let Some(k) = (gap + period / 2).checked_div(period)
+                && (1..=GRID_MAX_GAP_PERIODS).contains(&k)
+                && gap.abs_diff(k * period) <= period / 5
+            {
+                self.samples[self.next] = (gap + k / 2) / k;
+                self.next = (self.next + 1) % GRID_SAMPLES;
+                self.len = (self.len + 1).min(GRID_SAMPLES);
+                let mut sorted = self.samples;
+                let taken = &mut sorted[..self.len];
+                taken.sort_unstable();
+                self.period_ns = taken[self.len / 2];
+            }
+        }
+        self.presented_ns = Some(presented_ns);
+    }
+
+    /// The learned period (the nominal one before the first sample).
+    pub const fn period_ns(&self) -> u64 {
+        self.period_ns
+    }
+
+    /// The newest presented time.
+    pub const fn anchor_ns(&self) -> Option<u64> {
+        self.presented_ns
+    }
+
+    /// Samples the period stands on.
+    pub const fn samples(&self) -> usize {
+        self.len
+    }
+
+    /// The first refresh at or after `need`; before the first presented
+    /// time the first `need` asked anchors the grid.
+    fn at_or_after(&mut self, need: u64) -> u64 {
+        let anchor = match self.presented_ns.or(self.provisional_ns) {
+            Some(anchor) => anchor,
+            None => *self.provisional_ns.insert(need),
+        };
+        let period = i128::from(self.period_ns.max(1));
+        let ahead = i128::from(need) - i128::from(anchor);
+        let periods = ahead.div_euclid(period) + i128::from(ahead.rem_euclid(period) != 0);
+        u64::try_from(i128::from(anchor) + periods * period).unwrap_or(need)
+    }
+}
+
+/// A presented frame with no reading yet.
+#[derive(Clone, Copy, Debug)]
+struct Unread {
+    id: u64,
+    target_ns: u64,
+    reserve_ns: i64,
+    returned_ns: u64,
+    /// Planned on a grid anchored at a presented time: its lateness means
+    /// something.
+    on_grid: bool,
+}
+
+/// The newest started frame.
+#[derive(Clone, Copy, Debug)]
+struct Pending {
+    target_ns: u64,
+    call_ns: u64,
+    reserve_ns: i64,
+    on_grid: bool,
+    called: bool,
+}
+
+/// The next frame's plan.
+#[derive(Clone, Copy, Debug)]
+struct Plan {
+    target_ns: u64,
+    start_ns: u64,
+    call_ns: u64,
+    reserve_ns: i64,
+    on_grid: bool,
+}
+
+/// Recent readings' lateness, for the floor: a fixed ring.
+#[derive(Clone, Debug)]
+struct FloorWindow {
+    at: [u64; FLOOR_SLOTS],
+    late: [i8; FLOOR_SLOTS],
+    len: usize,
+    next: usize,
+}
+
+impl FloorWindow {
+    const fn new() -> Self {
+        Self {
+            at: [0; FLOOR_SLOTS],
+            late: [0; FLOOR_SLOTS],
+            len: 0,
+            next: 0,
+        }
+    }
+
+    const fn clear(&mut self) {
+        self.len = 0;
+        self.next = 0;
+    }
+
+    fn push(&mut self, at: u64, late: i64) {
+        self.at[self.next] = at;
+        self.late[self.next] = late.clamp(i64::from(i8::MIN), i64::from(i8::MAX)) as i8;
+        self.next = (self.next + 1) % FLOOR_SLOTS;
+        self.len = (self.len + 1).min(FLOOR_SLOTS);
+    }
+
+    /// The lowest lateness within [`FLOOR_SPAN`] of the newest reading.
+    fn floor(&self) -> Option<i64> {
+        if self.len == 0 {
+            return None;
+        }
+        let newest = self.at[(self.next + FLOOR_SLOTS - 1) % FLOOR_SLOTS];
+        let mut lowest = i8::MAX;
+        // The filled slots are 0..len, wrapped or not.
+        for slot in 0..self.len {
+            if self.at[slot].saturating_add(FLOOR_SPAN_NS) >= newest {
+                lowest = lowest.min(self.late[slot]);
+            }
+        }
+        Some(i64::from(lowest))
+    }
+}
+
+/// `at` moved by a signed `by`, saturating.
+fn add_signed(at: u64, by: i64) -> u64 {
+    at.saturating_add_signed(by)
+}
+
+/// One window's pacer. See the module docs.
+#[derive(Clone, Debug)]
+pub struct Pacer {
+    display: Option<PaceDisplay>,
+    grid: PresentedGrid,
+    unread: [Option<Unread>; UNREAD_SLOTS],
+    /// The oldest slot: the next frame goes there.
+    unread_next: usize,
+    pending: Option<Pending>,
+    plan: Option<Plan>,
+    last_target_ns: Option<u64>,
+    /// Targets to skip, not yet applied to a plan.
+    skip_due: u64,
+    /// After a skip, readings are judged again from the frame with this
+    /// target (the first planned after it) on.
+    judge_from: Option<u64>,
+    window: FloorWindow,
+    /// Judged readings in a row at one level above the floor: the level
+    /// and how many.
+    rise: Option<(i64, u32)>,
+    rise_readings: u32,
+    /// The lowest floor read since the grid's startup probe; `None` until
+    /// a frame planned after that probe reports.
+    base: Option<i64>,
+    /// The presented time from which a probe is due; `Some(0)` on a new
+    /// grid (the startup probe).
+    probe_at: Option<u64>,
+    probe_gap_ns: u64,
+    reserve: ReserveController,
+    counts: PaceCounts,
+}
+
+impl Default for Pacer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Pacer {
+    /// No display yet.
+    pub fn new() -> Self {
+        Self {
+            display: None,
+            grid: PresentedGrid::new(0),
+            unread: [None; UNREAD_SLOTS],
+            unread_next: 0,
+            pending: None,
+            plan: None,
+            last_target_ns: None,
+            skip_due: 0,
+            judge_from: None,
+            window: FloorWindow::new(),
+            rise: None,
+            rise_readings: FLOOR_RISE_READINGS,
+            base: None,
+            probe_at: Some(0),
+            probe_gap_ns: PROBE_FIRST_GAP_NS,
+            reserve: ReserveController::new(),
+            counts: PaceCounts::default(),
+        }
+    }
+
+    /// The window is on `display`. A new display, or a new rate or kind on
+    /// the same one, resets the grid, the floor, the skip state and the
+    /// unread frames, and follows the display's reserve key (its m is kept
+    /// per display). Returns the drawables the host gives the layer.
+    pub fn follow(&mut self, display: PaceDisplay) -> u32 {
+        if self.display != Some(display) {
+            self.display = Some(display);
+            self.grid = PresentedGrid::new(display.period_ns);
+            self.unread = [None; UNREAD_SLOTS];
+            self.unread_next = 0;
+            self.pending = None;
+            self.plan = None;
+            self.last_target_ns = None;
+            self.skip_due = 0;
+            self.judge_from = None;
+            self.window.clear();
+            self.rise = None;
+            self.base = None;
+            self.probe_at = Some(0);
+            self.probe_gap_ns = PROBE_FIRST_GAP_NS;
+            let key = ReserveKey {
+                display: display.id,
+                frame_latency: display.drawables() - 1,
+            };
+            self.reserve
+                .follow_paced(key, Duration::from_nanos(display.period_ns));
+        }
+        display.drawables()
+    }
+
+    /// What to do at `now_ns`, for a frame whose work from its start to
+    /// its present call takes `work_ns` (the host's estimate).
+    pub fn decide(&mut self, now_ns: u64, work_ns: u64) -> PaceDecision {
+        if self.display.is_none_or(|display| display.period_ns == 0) {
+            return PaceDecision::NoDisplay;
+        }
+        if self.pending.is_some_and(|pending| !pending.called) {
+            return PaceDecision::WaitForPresent;
+        }
+        let mut plan = match self.plan {
+            Some(plan) => plan,
+            None => self.plan_at(now_ns, work_ns),
+        };
+        if self.skip_due > 0 {
+            // A reading above the floor, or a probe: this frame aims that
+            // many refreshes later, so the queue drains; readings are
+            // judged again from this frame on.
+            let shift = self.skip_due * self.grid.period_ns();
+            plan.target_ns += shift;
+            plan.start_ns += shift;
+            plan.call_ns += shift;
+            self.skip_due = 0;
+            self.judge_from = Some(plan.target_ns);
+        }
+        self.plan = Some(plan);
+        if now_ns < plan.start_ns {
+            return PaceDecision::WaitUntil(plan.start_ns);
+        }
+        if let Some(pending) = self.pending
+            && now_ns < pending.call_ns
+        {
+            return PaceDecision::WaitUntil(pending.call_ns);
+        }
+        if now_ns > plan.start_ns + work_ns / 2 {
+            // The gate opened (or the host woke) too late for this refresh:
+            // aim at the next one the frame can make. That plan starts now
+            // or later.
+            self.counts.replans += 1;
+            plan = self.plan_at(now_ns, work_ns);
+            self.plan = Some(plan);
+            if now_ns < plan.start_ns {
+                return PaceDecision::WaitUntil(plan.start_ns);
+            }
+        }
+        self.plan = None;
+        self.last_target_ns = Some(plan.target_ns);
+        self.pending = Some(Pending {
+            target_ns: plan.target_ns,
+            call_ns: plan.call_ns,
+            reserve_ns: plan.reserve_ns,
+            on_grid: plan.on_grid,
+            called: false,
+        });
+        PaceDecision::Start(PaceStart {
+            target_ns: plan.target_ns,
+            call_ns: plan.call_ns,
+            reserve_ns: plan.reserve_ns,
+            period_ns: self.grid.period_ns(),
+        })
+    }
+
+    /// The plan of a frame deciding at `now_ns`: the first refresh of the
+    /// grid at or after `now + work + m`, and more than half a period after
+    /// the previous target (`target_k + T` on the grid as it stands).
+    fn plan_at(&mut self, now_ns: u64, work_ns: u64) -> Plan {
+        let period = self.grid.period_ns();
+        let m = self.reserve.reserve_to_schedule_ns().unwrap_or(0);
+        let mut need = add_signed(now_ns.saturating_add(work_ns), m);
+        if let Some(last) = self.last_target_ns {
+            need = need.max(last + period / 2 + 1);
+        }
+        let on_grid = self.grid.anchor_ns().is_some();
+        let target_ns = self.grid.at_or_after(need);
+        let call_ns = add_signed(target_ns, -m);
+        Plan {
+            target_ns,
+            start_ns: call_ns.saturating_sub(work_ns),
+            call_ns,
+            reserve_ns: m,
+            on_grid,
+        }
+    }
+
+    /// The started frame's present call returned at `returned_ns`; it is
+    /// the host's frame `frame_id`, and waits for its reading.
+    pub fn on_present_called(&mut self, frame_id: u64, returned_ns: u64) {
+        let Some(pending) = self.pending.as_mut().filter(|pending| !pending.called) else {
+            return;
+        };
+        pending.called = true;
+        let unread = Unread {
+            id: frame_id,
+            target_ns: pending.target_ns,
+            reserve_ns: pending.reserve_ns,
+            returned_ns,
+            on_grid: pending.on_grid,
+        };
+        if self.unread[self.unread_next].replace(unread).is_some() {
+            self.counts.given_up += 1;
+        }
+        self.unread_next = (self.unread_next + 1) % UNREAD_SLOTS;
+    }
+
+    /// The started frame made no present call (no drawable, an occluded
+    /// window): the gate opens. Its target is not planned again.
+    pub fn abandon(&mut self) {
+        if self.pending.is_some_and(|pending| !pending.called) {
+            self.pending = None;
+        }
+    }
+
+    /// Frame `frame_id`'s reading, in presentation order: its exact
+    /// presented time, or `None` when it has none. Returns how a tracked
+    /// frame on the presented grid was read.
+    pub fn on_reading(&mut self, frame_id: u64, presented_ns: Option<u64>) -> Option<PaceReading> {
+        let slot = self
+            .unread
+            .iter()
+            .position(|slot| slot.is_some_and(|unread| unread.id == frame_id))?;
+        let frame = self.unread[slot].take()?;
+        let presented = presented_ns?;
+        self.grid.observe(presented);
+        let display = self.display?;
+        if !frame.on_grid {
+            return None;
+        }
+        let late = refreshes_after_target(presented, frame.target_ns, self.grid.period_ns())?;
+        let before = self.window.floor();
+        self.window.push(presented, late);
+        let floor = self.window.floor().unwrap_or(late);
+        let landing = self.reserve.observe(
+            &PresentedOutcome {
+                presented_ns: presented,
+                exact: true,
+                target_ns: frame.target_ns,
+                deadline_ns: add_signed(frame.target_ns, -frame.reserve_ns),
+                present_returned_ns: frame.returned_ns,
+                period_ns: display.period_ns,
+            },
+            Some(floor),
+        );
+        if late > floor {
+            self.counts.late_readings += 1;
+        }
+        self.judge(frame.target_ns, late, floor, landing, presented);
+        let after = self.window.floor();
+        if before.is_some() && after != before {
+            self.counts.floor_changes += 1;
+            self.reserve.forget_phase();
+        }
+        Some(PaceReading {
+            late,
+            floor: after.unwrap_or(floor),
+            landing,
+        })
+    }
+
+    /// The drain rule and the floor-rise rule for one reading (rule 4).
+    fn judge(&mut self, target_ns: u64, late: i64, floor: i64, landing: Landing, at: u64) {
+        if self.skip_due > 0 {
+            return;
+        }
+        if let Some(from) = self.judge_from {
+            if target_ns < from {
+                return;
+            }
+            self.judge_from = None;
+        }
+        let excess = late - floor;
+        if excess <= 0 {
+            self.rise = None;
+            self.at_floor(floor, at);
+            return;
+        }
+        // A reserve or cost miss is ours: it drains, and says nothing
+        // about the display's path.
+        let by_display = !matches!(landing, Landing::ReserveMiss | Landing::CostMiss);
+        let run = match self.rise {
+            Some((level, run)) if level == late && by_display => run + 1,
+            _ => 1,
+        };
+        if by_display && run >= self.rise_readings {
+            self.window.clear();
+            self.window.push(at, late);
+            self.rise = None;
+            self.counts.floor_rises += 1;
+            return;
+        }
+        self.rise = by_display.then_some((late, run));
+        self.skip_due = excess as u64;
+        self.counts.skips += 1;
+        self.counts.skipped_targets += self.skip_due;
+    }
+
+    /// The probe rule (rule 4) for a judged reading at the floor, at `at`
+    /// on the presented clock.
+    fn at_floor(&mut self, floor: i64, at: u64) {
+        let base = match self.base {
+            Some(base) => base.min(floor),
+            // A new grid: its first judged reading probes.
+            None if self.probe_at.is_some() => return self.probe(),
+            // The first frame planned after the startup probe.
+            None => floor,
+        };
+        self.base = Some(base);
+        if floor <= base {
+            self.probe_at = None;
+            self.probe_gap_ns = PROBE_FIRST_GAP_NS;
+            return;
+        }
+        match self.probe_at {
+            None => self.probe_at = Some(at.saturating_add(self.probe_gap_ns)),
+            Some(due) if at >= due => {
+                self.probe();
+                self.probe_gap_ns = (self.probe_gap_ns * 2).min(PROBE_MAX_GAP_NS);
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// Skip one target to see whether the floor is a queue.
+    const fn probe(&mut self) {
+        self.probe_at = None;
+        self.skip_due = 1;
+        self.counts.probes += 1;
+    }
+
+    /// The floor, `None` before the first reading on the presented grid.
+    pub fn floor(&self) -> Option<i64> {
+        self.window.floor()
+    }
+
+    /// The counts so far.
+    pub const fn counts(&self) -> PaceCounts {
+        self.counts
+    }
+
+    /// The presented grid.
+    pub const fn grid(&self) -> &PresentedGrid {
+        &self.grid
+    }
+
+    /// The reserve m is learned in.
+    pub const fn reserve(&self) -> &ReserveController {
+        &self.reserve
+    }
+
+    /// The display it follows.
+    pub const fn display(&self) -> Option<PaceDisplay> {
+        self.display
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use super::*;
+    use crate::reserve::{PACED_RESERVE_MIN, PACED_RESERVE_START};
+
+    const US: u64 = 1_000;
+    const MS: u64 = 1_000_000;
+    /// The first refresh of a test display.
+    const BASE: u64 = 1_000 * MS;
+    /// A frame's work from its start to its present call.
+    const WORK: u64 = MS;
+
+    /// Session 7's displays, at the periods their presented times showed.
+    const DELL: PaceDisplay = PaceDisplay {
+        id: 2,
+        period_ns: 6_057_708,
+        kind: RefreshKind::Fixed,
+    };
+    const LG: PaceDisplay = PaceDisplay {
+        id: 3,
+        period_ns: 13_338_291,
+        kind: RefreshKind::Fixed,
+    };
+    const PANEL: PaceDisplay = PaceDisplay {
+        id: 1,
+        period_ns: 8_333_333,
+        kind: RefreshKind::Adaptive,
+    };
+
+    const fn signed_ms(ms: i64) -> i64 {
+        ms * MS as i64
+    }
+
+    /// A window on a vsync'd display, on a fake clock. Refresh n is at
+    /// `BASE + n·T`. A present call made at c is shown on the first
+    /// refresh at least `deadline` after c, at most one new frame a
+    /// refresh, in order (Fifo). A held frame waits more refreshes, and
+    /// the frames queued behind it with it. Each reading arrives `lag`
+    /// after the glass. With a `script`, frame i lands `script[i]`
+    /// refreshes after its target instead (`None`: no reading), still in
+    /// order: a recorded run replayed.
+    struct Sim {
+        pacer: Pacer,
+        period: u64,
+        deadline: u64,
+        lag: u64,
+        now: u64,
+        frames: u64,
+        last_glass: Option<u64>,
+        /// Hold the first frame started once the pacer has taken `.0`
+        /// skips, for `.1` refreshes; in turn.
+        holds: VecDeque<(u64, u64)>,
+        script: Option<Vec<Option<i64>>>,
+        queue: VecDeque<(u64, u64, Option<u64>)>,
+        starts: Vec<PaceStart>,
+        readings: Vec<PaceReading>,
+        unjudged: u64,
+        most_unread: usize,
+    }
+
+    impl Sim {
+        /// A window on `display` whose path shows a frame `depth`
+        /// refreshes after its target when its call is made `need` (signed)
+        /// before the target.
+        fn new(display: PaceDisplay, depth: u64, need: i64, lag: u64) -> Self {
+            let mut pacer = Pacer::new();
+            pacer.follow(display);
+            Self {
+                pacer,
+                period: display.period_ns,
+                deadline: add_signed(depth * display.period_ns, need),
+                lag,
+                now: BASE,
+                frames: 0,
+                last_glass: None,
+                holds: VecDeque::new(),
+                script: None,
+                queue: VecDeque::new(),
+                starts: Vec::new(),
+                readings: Vec::new(),
+                unjudged: 0,
+                most_unread: 0,
+            }
+        }
+
+        fn unread(&self) -> usize {
+            self.pacer.unread.iter().flatten().count()
+        }
+
+        /// Deliver the readings due by `until`, then move the clock there.
+        fn deliver(&mut self, until: u64) {
+            while let Some(&(due, id, glass)) = self.queue.front()
+                && due <= until
+            {
+                self.queue.pop_front();
+                self.now = self.now.max(due);
+                match self.pacer.on_reading(id, glass) {
+                    Some(reading) => self.readings.push(reading),
+                    None => self.unjudged += 1,
+                }
+            }
+            self.now = self.now.max(until);
+        }
+
+        /// Where frame `id`, started as `start` and called at `call`,
+        /// reaches the glass.
+        fn glass(&mut self, id: u64, start: &PaceStart, call: u64) -> Option<u64> {
+            let t = self.period;
+            let mut at = match &self.script {
+                Some(script) => add_signed(start.target_ns, script[id as usize]? * t as i64),
+                None => BASE + (call + self.deadline - BASE).div_ceil(t) * t,
+            };
+            if let Some(last) = self.last_glass {
+                at = at.max(last + t);
+            }
+            if let Some(&(skips, refreshes)) = self.holds.front()
+                && self.pacer.counts().skips == skips
+            {
+                self.holds.pop_front();
+                at += refreshes * t;
+            }
+            self.last_glass = Some(at);
+            Some(at)
+        }
+
+        /// Run `count` more frames.
+        fn run(&mut self, count: u64) {
+            let end = self.frames + count;
+            while self.frames < end {
+                match self.pacer.decide(self.now, WORK) {
+                    PaceDecision::Start(start) => {
+                        let id = self.frames;
+                        self.frames += 1;
+                        self.starts.push(start);
+                        // The frame's work, then its present call, held
+                        // to its instant.
+                        let call = start.call_ns.max(self.now + WORK);
+                        self.deliver(call);
+                        let returned = call + 20 * US;
+                        self.pacer.on_present_called(id, returned);
+                        self.most_unread = self.most_unread.max(self.unread());
+                        let glass = self.glass(id, &start, call);
+                        let due = glass.map_or(call + 3 * self.period, |at| at + self.lag);
+                        let at = self.queue.partition_point(|&(other, ..)| other <= due);
+                        self.queue.insert(at, (due, id, glass));
+                        self.deliver(returned);
+                    }
+                    PaceDecision::WaitUntil(at) => {
+                        assert!(at > self.now, "a wait into the past");
+                        self.deliver(at);
+                    }
+                    other => panic!("{other:?} at {}", self.now),
+                }
+            }
+        }
+
+        /// The gaps between consecutive targets, in refreshes, from frame
+        /// `from` on.
+        fn target_gaps(&self, from: usize) -> Vec<u64> {
+            self.starts[from..]
+                .windows(2)
+                .map(|pair| (pair[1].target_ns - pair[0].target_ns + self.period / 2) / self.period)
+                .collect()
+        }
+
+        /// The last `n` readings' lateness.
+        fn last_late(&self, n: usize) -> Vec<i64> {
+            let from = self.readings.len().saturating_sub(n);
+            self.readings[from..]
+                .iter()
+                .map(|reading| reading.late)
+                .collect()
+        }
+    }
+
+    /// The DELL's path as session 8 read it: a frame lands a refresh after
+    /// its target when its call is made 0.25 ms before the target or
+    /// earlier.
+    fn dell(lag: u64) -> Sim {
+        Sim::new(DELL, 1, 250 * US as i64, lag)
+    }
+
+    /// Frame k+1 starts once frame k's present call is made and its
+    /// instant has passed, with frame k's reading still out, and aims at
+    /// target_k + T: no refresh is planned twice. A wake too late for the
+    /// planned start re-plans for the next refresh.
+    #[test]
+    fn one_pending_starts_after_the_call_and_its_instant_and_never_plans_a_refresh_twice() {
+        let mut pacer = Pacer::new();
+        assert_eq!(pacer.decide(BASE, WORK), PaceDecision::NoDisplay);
+        assert_eq!(pacer.follow(DELL), 3);
+        let t = DELL.period_ns;
+        // A heavy frame, longer than T: frame 2's start falls before frame
+        // 1's call instant, so the gate binds.
+        let work = t + MS;
+        let PaceDecision::Start(first) = pacer.decide(BASE, work) else {
+            panic!("the first frame starts at once")
+        };
+        let m = first.reserve_ns;
+        assert_eq!(
+            m,
+            (t * 3 / 4) as i64,
+            "the ceiling until the phase is learned"
+        );
+        assert_eq!(first.call_ns, BASE + work);
+        // Asked again before its present call: nothing plans that refresh.
+        assert_eq!(pacer.decide(BASE + 10, work), PaceDecision::WaitForPresent);
+        // A call made 2 ms early: frame 2's start (1 ms before frame 1's
+        // instant) comes, and the gate holds it to the instant.
+        let early = first.call_ns - 2 * MS;
+        pacer.on_present_called(1, early);
+        let planned = first.call_ns - MS;
+        assert_eq!(pacer.decide(early, work), PaceDecision::WaitUntil(planned));
+        assert_eq!(
+            pacer.decide(planned, work),
+            PaceDecision::WaitUntil(first.call_ns)
+        );
+        // At the instant frame 2 starts, aiming at the next refresh, with
+        // frame 1 unread: one pending, not one in flight.
+        let PaceDecision::Start(second) = pacer.decide(first.call_ns, work) else {
+            panic!("the gate opens at frame 1's call instant")
+        };
+        assert_eq!(second.target_ns, first.target_ns + t);
+        assert_eq!(pacer.unread.iter().flatten().count(), 1);
+        // Frame 3 (light) wakes 1 ms late, more than half its work behind
+        // its start: it aims a refresh later.
+        pacer.on_present_called(2, second.call_ns);
+        let start = second.target_ns + t - m as u64 - WORK;
+        assert_eq!(
+            pacer.decide(second.call_ns, WORK),
+            PaceDecision::WaitUntil(start)
+        );
+        assert_eq!(
+            pacer.decide(start + MS, WORK),
+            PaceDecision::WaitUntil(start + t)
+        );
+        let PaceDecision::Start(third) = pacer.decide(start + t, WORK) else {
+            panic!("frame 3 starts at its new plan")
+        };
+        assert_eq!(third.target_ns, first.target_ns + 3 * t);
+        let counts = pacer.counts();
+        assert_eq!((counts.replans, counts.skips, counts.given_up), (1, 0, 0));
+    }
+
+    /// A started frame that makes no present call opens the gate when the
+    /// host gives it up; its refresh is not planned again.
+    #[test]
+    fn an_abandoned_frame_opens_the_gate() {
+        let mut pacer = Pacer::new();
+        pacer.follow(LG);
+        let PaceDecision::Start(first) = pacer.decide(BASE, WORK) else {
+            panic!("the first frame starts")
+        };
+        assert_eq!(pacer.decide(BASE, WORK), PaceDecision::WaitForPresent);
+        pacer.abandon();
+        let PaceDecision::WaitUntil(at) = pacer.decide(BASE, WORK) else {
+            panic!("the next frame is planned")
+        };
+        let PaceDecision::Start(next) = pacer.decide(at, WORK) else {
+            panic!("and starts")
+        };
+        assert_eq!(next.target_ns, first.target_ns + LG.period_ns);
+    }
+
+    /// A lead that clears the DELL's deadline: every frame lands one
+    /// refresh after its target. That is the floor, not a backlog: nothing
+    /// is skipped past the startup probe's one target, and a frame a
+    /// refresh.
+    #[test]
+    fn a_steady_floor_of_one_refresh_skips_nothing() {
+        let mut sim = dell(600 * US);
+        sim.run(400);
+        let counts = sim.pacer.counts();
+        assert_eq!(
+            (
+                counts.skips,
+                counts.probes,
+                counts.late_readings,
+                counts.replans
+            ),
+            (0, 1, 0, 0)
+        );
+        assert_eq!((counts.given_up, counts.floor_changes), (0, 0));
+        assert_eq!(sim.pacer.floor(), Some(1));
+        assert!(sim.readings.iter().all(|reading| reading.late == 1));
+        let gaps = sim.target_gaps(0);
+        let other: Vec<_> = gaps
+            .iter()
+            .enumerate()
+            .filter(|(_, gap)| **gap != 1)
+            .collect();
+        assert_eq!(other.len(), 1, "the startup probe: {other:?}");
+        assert_eq!(*other[0].1, 2, "{other:?}");
+        assert_eq!(sim.pacer.grid().period_ns(), DELL.period_ns);
+    }
+
+    /// The compositor holds one frame a refresh, and the frames queued
+    /// behind it land a refresh late with it. The first judged reading
+    /// skips one target and the queue drains; the queued frames' readings,
+    /// planned before the skip, are not judged again. Held two refreshes,
+    /// one skip steps over two targets.
+    #[test]
+    fn a_reading_at_the_floor_plus_n_skips_n_targets_once() {
+        for held in [1, 2] {
+            let mut sim = dell(600 * US);
+            sim.run(200);
+            sim.holds.push_back((0, held));
+            sim.run(200);
+            let counts = sim.pacer.counts();
+            assert_eq!(
+                (counts.skips, counts.skipped_targets, counts.floor_rises),
+                (1, held, 0),
+                "held {held}"
+            );
+            let late = sim.readings.iter().filter(|r| r.late == 1 + held as i64);
+            assert!(late.count() >= 2, "held {held}: the queue was late too");
+            assert_eq!(sim.pacer.floor(), Some(1));
+            assert!(sim.last_late(150).iter().all(|&late| late == 1));
+            // Past the startup probe, one gap is not a refresh: the skip.
+            let gaps = sim.target_gaps(100);
+            let other: Vec<_> = gaps.iter().filter(|&&gap| gap != 1).collect();
+            assert_eq!(other, [&(1 + held)], "held {held}");
+        }
+    }
+
+    /// The path goes a refresh deeper at frame 200 on the DELL (from a
+    /// floor of 1 T to 2 T), driven with the floor-rise readings `k`.
+    fn deeper(k: u32) -> Sim {
+        let mut sim = dell(600 * US);
+        sim.pacer.rise_readings = k;
+        sim.run(200);
+        sim.deadline += DELL.period_ns;
+        sim.run(400);
+        sim
+    }
+
+    /// The compositor holds a frame, and then the first frame planned
+    /// after its skip too: a drain that fails once. Driven with `k`.
+    fn drained_twice(k: u32) -> Sim {
+        let mut sim = dell(600 * US);
+        sim.pacer.rise_readings = k;
+        sim.run(200);
+        sim.holds.extend([(0, 1), (1, 1)]);
+        sim.run(400);
+        sim
+    }
+
+    /// The floor-rise rule at k = 3: a path a refresh deeper costs two
+    /// skips, then 2 T is the floor and nothing more skips. Without the
+    /// rule, every judged reading skips until the floor's second of 1 T
+    /// readings ages out: a skip storm.
+    #[test]
+    fn a_floor_rise_takes_two_skips_not_a_storm() {
+        let sim = deeper(FLOOR_RISE_READINGS);
+        let counts = sim.pacer.counts();
+        assert_eq!(
+            (counts.skips, counts.skipped_targets, counts.floor_rises),
+            (2, 2, 1)
+        );
+        assert_eq!(counts.floor_changes, 1);
+        assert_eq!(sim.pacer.floor(), Some(2));
+        assert!(sim.last_late(300).iter().all(|&late| late == 2));
+        let storm = deeper(u32::MAX);
+        let counts = storm.pacer.counts();
+        assert!(counts.skips >= 30, "{counts:?}");
+        assert_eq!(storm.pacer.floor(), Some(2), "by expiry, a second on");
+    }
+
+    /// Why k is 3. Each k costs k − 1 skips when the path really goes a
+    /// refresh deeper, so k is as small as it can be while a drain that
+    /// fails once (a hold during the drain, as in session 7's
+    /// `V3P3L2-dell-r1` at frame 1529) raises nothing. At k = 2 the second
+    /// reading raises the floor instead, and the frame still queued stays,
+    /// every frame a refresh later than the path needs, until a probe
+    /// drains it; at k = 1 every hold does that.
+    #[test]
+    fn k_is_the_smallest_that_raises_nothing_on_a_drain_that_failed_once() {
+        for k in 1..=4 {
+            let rise = deeper(k).pacer.counts();
+            assert_eq!(
+                (rise.skips, rise.floor_rises),
+                (u64::from(k) - 1, 1),
+                "k {k}"
+            );
+            let sim = drained_twice(k);
+            let counts = sim.pacer.counts();
+            let raised = u64::from(k < 3);
+            assert_eq!(counts.floor_rises, raised, "k {k}: {counts:?}");
+            // The startup probe, and one more to bring a raised floor down.
+            assert_eq!(counts.probes, 1 + raised, "k {k}: {counts:?}");
+            assert_eq!(sim.pacer.floor(), Some(1), "k {k}");
+            assert!(sim.last_late(150).iter().all(|&late| late == 1), "k {k}");
+        }
+        assert_eq!(FLOOR_RISE_READINGS, 3);
+    }
+
+    /// Readings 7 ms after the glass on the DELL: two and three frames are
+    /// unread at once. Every one reaches the grid and the judge.
+    #[test]
+    fn every_unread_frame_reaches_the_grid_and_the_judge() {
+        let mut sim = dell(7 * MS);
+        sim.run(300);
+        assert!(sim.most_unread >= 2, "{}", sim.most_unread);
+        // Every frame whose reading is still out is tracked.
+        assert_eq!(sim.unread(), sim.queue.len());
+        let outstanding = sim.queue.len() as u64;
+        // Only the frames planned before the first presented time go
+        // unjudged: frame 0 reaches the glass two refreshes in and its
+        // reading 7 ms later, by when four frames are planned.
+        assert_eq!(sim.unjudged, 4);
+        assert_eq!(
+            sim.readings.len() as u64 + sim.unjudged,
+            sim.frames - outstanding
+        );
+        assert_eq!(sim.pacer.grid().samples(), GRID_SAMPLES);
+        assert_eq!(sim.pacer.counts().given_up, 0);
+
+        // Two frames unread: the older reading reaches the grid and the
+        // floor against its own target, and so does the newer one.
+        let mut sim = dell(600 * US);
+        sim.run(50);
+        let samples = sim.pacer.grid().samples();
+        let mut pacer = sim.pacer.clone();
+        let t = DELL.period_ns;
+        let mut now = sim.now;
+        let mut called = Vec::new();
+        for id in [100, 101] {
+            loop {
+                match pacer.decide(now, WORK) {
+                    PaceDecision::Start(start) => {
+                        pacer.on_present_called(id, start.call_ns + 20 * US);
+                        now = start.call_ns + 20 * US;
+                        called.push(start);
+                        break;
+                    }
+                    PaceDecision::WaitUntil(at) => now = at,
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        assert_eq!(pacer.unread.iter().flatten().count(), 2 + sim.unread());
+        let first = pacer.on_reading(100, Some(called[0].target_ns + 2 * t));
+        assert_eq!(first.map(|reading| reading.late), Some(2));
+        let second = pacer.on_reading(101, Some(called[1].target_ns + 2 * t));
+        assert_eq!(second.map(|reading| reading.late), Some(2));
+        assert!(pacer.grid().samples() >= samples.min(GRID_SAMPLES - 1));
+        assert_eq!(pacer.grid().anchor_ns(), Some(called[1].target_ns + 2 * t));
+        assert_eq!(pacer.counts().late_readings, 2);
+    }
+
+    /// The LG's path as session 8 read it takes a call up to 0.5 ms after
+    /// the target (its floor stepped up between leads 0 and −1 ms); here,
+    /// up to 3 ms after it. From its 1.5 ms start m is learned down to its
+    /// 0.5 ms minimum and stops there, with no miss. With the minimum moved
+    /// below zero (the signed path, for when the evidence moves it), m
+    /// descends through zero, misses once below the need, steps back up by
+    /// 0.25 ms (a quarter of a negative m is no step) and stays above the
+    /// remembered miss, and each call goes after its target. The floor holds
+    /// at 1 T in both.
+    #[test]
+    fn m_stops_at_its_minimum_and_a_negative_m_calls_after_the_target() {
+        let need = -signed_ms(3);
+        let mut sim = Sim::new(LG, 1, need, MS);
+        sim.run(4_000);
+        let reserve = sim.pacer.reserve();
+        assert_eq!(
+            reserve.reserve_ns(),
+            Some(PACED_RESERVE_MIN.as_nanos() as i64)
+        );
+        let entry = reserve.report().entries[0].expect("the LG's entry");
+        assert_eq!(
+            (entry.counts().steps_up, entry.counts().reserve_misses),
+            (0, 0)
+        );
+        assert_eq!(sim.pacer.floor(), Some(1));
+
+        let mut sim = Sim::new(LG, 1, need, MS);
+        sim.pacer
+            .reserve
+            .set_paced_minimum(-((LG.period_ns / 2) as i64));
+        sim.run(16_000);
+        let reserve = sim.pacer.reserve();
+        let m = reserve.reserve_ns().expect("the LG's key");
+        assert!((need..=need + 250 * US as i64).contains(&m), "m {m}");
+        let entry = reserve.report().entries[0].expect("the LG's entry");
+        assert_eq!(entry.counts().steps_up, 1, "{:?}", entry.counts());
+        assert_eq!(entry.counts().cost_misses, 0);
+        let last = sim.starts.last().expect("frames");
+        assert_eq!(last.reserve_ns, m);
+        assert!(last.call_ns > last.target_ns, "the call after its target");
+        assert_eq!(sim.pacer.floor(), Some(1));
+        let counts = sim.pacer.counts();
+        assert!(counts.skips <= 2, "{counts:?}");
+        assert_eq!(counts.floor_rises, 0);
+    }
+
+    /// A display move resets the grid, the floor and the unread frames,
+    /// and follows the new display's key; the old display's key keeps its
+    /// m. A rate change on the same display is a reset too; following the
+    /// same display again is not.
+    #[test]
+    fn a_display_move_or_a_rate_change_resets_the_grid_and_the_floor() {
+        let mut sim = dell(7 * MS);
+        sim.run(300);
+        let dell_m = sim.pacer.reserve().reserve_ns();
+        assert!(
+            dell_m < Some(PACED_RESERVE_START.as_nanos() as i64),
+            "it descended"
+        );
+        assert_eq!(sim.pacer.floor(), Some(1));
+        let in_flight = sim.queue.front().copied().expect("a frame unread");
+        assert_eq!(sim.pacer.follow(LG), 2);
+        let grid = sim.pacer.grid();
+        assert_eq!(
+            (grid.period_ns(), grid.anchor_ns(), grid.samples()),
+            (LG.period_ns, None, 0)
+        );
+        assert_eq!(sim.pacer.floor(), None);
+        assert_eq!(sim.unread(), 0);
+        assert_eq!(sim.pacer.on_reading(in_flight.1, in_flight.2), None);
+        assert_eq!(sim.pacer.grid().anchor_ns(), None, "it taught nothing");
+        assert_eq!(
+            sim.pacer.reserve().reserve_ns(),
+            Some(PACED_RESERVE_START.as_nanos() as i64)
+        );
+        assert_eq!(sim.pacer.follow(DELL), 3);
+        assert_eq!(sim.pacer.reserve().reserve_ns(), dell_m, "kept");
+
+        // The same display at 144 Hz: a new rate, a reset, two drawables.
+        let mut sim = dell(600 * US);
+        sim.run(100);
+        let dell_144 = PaceDisplay {
+            period_ns: 6_944_444,
+            ..DELL
+        };
+        assert_eq!(sim.pacer.follow(dell_144), 2);
+        assert_eq!(sim.pacer.grid().samples(), 0);
+        assert_eq!(sim.pacer.floor(), None);
+        sim.period = dell_144.period_ns;
+        sim.deadline = dell_144.period_ns + MS;
+        sim.last_glass = None;
+        sim.queue.clear();
+        sim.run(100);
+        let samples = sim.pacer.grid().samples();
+        assert_eq!(sim.pacer.grid().period_ns(), dell_144.period_ns);
+        assert_eq!(sim.pacer.follow(dell_144), 2);
+        assert_eq!(sim.pacer.grid().samples(), samples, "no change, no reset");
+        assert_eq!(sim.pacer.floor(), Some(1));
+    }
+
+    /// Three drawables on a fixed-rate display of 150 Hz or more, two on
+    /// every other; m starts at 1.5 ms on each.
+    #[test]
+    fn three_drawables_only_on_fast_fixed_displays() {
+        use RefreshKind::{Adaptive, Fixed};
+        let (fast, other) = (3, 2);
+        for (period_ns, kind, expected) in [
+            (DELL.period_ns, Fixed, fast),
+            (6_666_667, Fixed, fast),
+            (6_666_668, Fixed, other),
+            (6_944_444, Fixed, other),
+            (LG.period_ns, Fixed, other),
+            (PANEL.period_ns, Adaptive, other),
+            (4_166_667, Fixed, fast),
+            (4_166_667, Adaptive, other),
+            (0, Fixed, other),
+        ] {
+            let display = PaceDisplay {
+                id: 9,
+                period_ns,
+                kind,
+            };
+            assert_eq!(display.drawables(), expected, "{display:?}");
+            let mut pacer = Pacer::new();
+            assert_eq!(pacer.follow(display), expected);
+            let start = PACED_RESERVE_START.as_nanos() as i64;
+            let ceiling = (period_ns * 3 / 4) as i64;
+            assert_eq!(pacer.reserve().reserve_ns(), Some(start.min(ceiling)));
+        }
+    }
+
+    /// The host's wait spins at most a quarter of a millisecond: the link
+    /// thread's spin tail does, and a call later than that is a cost miss.
+    #[test]
+    fn the_wait_contract_spins_at_most_a_quarter_millisecond() {
+        assert!(crate::link_thread::SPIN_TAIL <= PACE_MAX_SPIN);
+        assert_eq!(crate::PACED_CALL_SLACK, PACE_MAX_SPIN);
+    }
+
+    /// Session 7's V3' runs on the DELL and the LG (`runs.md`), one line a
+    /// run: its name, T, the lead, the reading lag p50 (µs), its floor and
+    /// V3''s own floor at its end (`runs.md`'s `floor T` and `pacer floor
+    /// (end)`), then each frame's level in refreshes, in frame order, as
+    /// `level*count` (`-`: no reading). A level is glass − target, except
+    /// that a frame that reached the glass one refresh after the frame
+    /// before it may have ridden V3''s queue, which the replay's Fifo
+    /// rebuilds for the pacer's own frames: it is replayed at the lowest
+    /// level that a frame landing after an empty refresh (nothing queued
+    /// ahead of it) showed within 1 s after it, never above its own.
+    const SESSION_7: &str = include_str!("../tests/fixtures/pace-session7-v3p.txt");
+
+    /// Each run replayed through the pacer: frame i lands its level after
+    /// the pacer's own target, in order (Fifo), its reading the run's lag
+    /// later. The floor (the median of the floor after each reading, as
+    /// `runs.md` takes it) and the floor at the end are the run's.
+    /// Printed with `--nocapture`.
+    #[test]
+    fn session_7_replays_give_each_runs_floor() {
+        let mut runs = 0;
+        let mut wrong = Vec::new();
+        for line in SESSION_7.lines().filter(|line| !line.starts_with('#')) {
+            let mut fields = line.split_whitespace();
+            let mut next = || fields.next().expect("a field");
+            let name = next().to_owned();
+            let period_ns: u64 = next().parse().expect("T");
+            let _lead_us: u64 = next().parse().expect("the lead");
+            let lag_us: u64 = next().parse().expect("the lag");
+            let floor: i64 = next().parse().expect("the floor");
+            let end_floor: i64 = next().parse().expect("the floor at the end");
+            let mut script = Vec::new();
+            for run in fields {
+                let (level, count) = run.split_once('*').expect("level*count");
+                let level = (level != "-").then(|| level.parse::<i64>().expect("a level"));
+                let count: usize = count.parse().expect("a count");
+                script.extend(std::iter::repeat_n(level, count));
+            }
+            let display = if name.contains("dell") { DELL } else { LG };
+            let mut sim = Sim::new(
+                PaceDisplay {
+                    period_ns,
+                    ..display
+                },
+                1,
+                0,
+                lag_us * US,
+            );
+            let frames = script.len() as u64;
+            sim.script = Some(script);
+            sim.run(frames);
+            let mut floors: Vec<i64> = sim.readings.iter().map(|reading| reading.floor).collect();
+            floors.sort_unstable();
+            let median = floors[floors.len() / 2];
+            let counts = sim.pacer.counts();
+            println!(
+                "{name}: {frames} frames, floor p50 {median} end {:?}, {counts:?}",
+                sim.pacer.floor()
+            );
+            if (median, sim.pacer.floor()) != (floor, Some(end_floor)) {
+                wrong.push(name);
+            }
+            runs += 1;
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+        assert_eq!(runs, 13, "seven DELL runs and six LG runs");
+    }
+}
