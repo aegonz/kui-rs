@@ -190,7 +190,7 @@ impl Window {
     }
 
     /// The drain: take the bits, then capture each reported cell, the
-    /// `Shared` by claiming the new publication before releasing the old.
+    /// `Shared` by releasing the old publication and then claiming the new.
     fn drain(&mut self) {
         let (mut price_bit, mut replay_bit) = (false, false);
         let (price, replay) = (self.price.id(), self.replay.id());
@@ -225,10 +225,16 @@ impl Window {
 /// three slots), three times each, so it can retire and then rewrite any
 /// slot, while the UI thread runs two frames of [`Window`]: it keeps
 /// reading the publication its row holds, and its drains capture each
-/// reported cell. loom fails the model if the writer
-/// writes the slot the row holds while it is read. A capture never goes
-/// back, and once the writer is done, one more drain leaves the rows on
-/// the last stores: a bit the UI took always brought its store with it.
+/// reported cell. Release-old-then-claim-new never lets a writer recycle a
+/// slot a reader holds: loom fails the model if the writer writes the slot
+/// the row holds while it is read. A capture never goes back, and once the
+/// writer is done, one more drain leaves the rows on the last stores: a bit
+/// the UI took always brought its store with it.
+///
+/// The model does not assert that the writer never waited: loom lets the
+/// writer's scan read a slot's claim count from before a release that has
+/// already happened, so it can wait in a model with either order. The
+/// stress test in `tests/writer_waits.rs` checks that on hardware.
 fn capture_model(writer_first: bool) {
     loom::model(move || {
         let (changes, _) = counted_changes();

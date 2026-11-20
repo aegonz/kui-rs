@@ -22,13 +22,12 @@
 //!
 //! **Slots.** Each window's [`super::Rows`] holds one claim per cell, on
 //! the publication its last drain captured, and moves it at the next
-//! drain: it claims the new slot, then releases the old. So a cell read by
-//! `windows` windows needs `windows + 2` slots (the current one, one free
-//! to write, one held per window), and with that many a store finds a free
-//! slot at once, with two exceptions. During a drain's capture, between
-//! its claim and its release, the window holds two slots, so a second store
-//! landing in that instant yields until the release. A short [`SharedRef`]
-//! beyond those can make a store yield until it is dropped.
+//! drain: it releases the old slot, then claims the new one. The table
+//! moves it under `&mut`, so nothing reads the old slot meanwhile, and the
+//! window never holds two. So a cell read by `windows` windows needs
+//! `windows + 2` slots (the current one, one free to write, one held per
+//! window), and with that many a store never waits for a reader. A short
+//! [`SharedRef`] beyond those can make a store yield until it is dropped;
 //! [`writer_waits`] counts such stores. A store allocates nothing.
 //!
 //! Each counter is a `u64`: a slot read 2^56 times without a store would
@@ -52,8 +51,8 @@ static WRITER_WAITS: StdAtomicU64 = StdAtomicU64::new(0);
 /// How many [`SharedTx`] stores in this process waited for a free slot.
 ///
 /// With each cell's slots sized for the windows that read it, only a store
-/// that lands twice within one drain's capture, or beside a [`SharedRef`],
-/// waits for a reader to release one (see the module's "Slots").
+/// beside a [`SharedRef`] waits for a reader to release one (see the
+/// module's "Slots").
 pub fn writer_waits() -> u64 {
     WRITER_WAITS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -88,8 +87,10 @@ impl<T> Inner<T> {
         self.slots[slot].claims.fetch_sub(1, Ordering::Release);
     }
 
-    /// Move the claim `held` to the current slot: claim it first, then
-    /// release the old one, so the reader always holds a publication.
+    /// Move the claim `held` to the current slot: release the old one, then
+    /// claim the new. The caller reads neither slot in between (a row table
+    /// moves its claim under `&mut self`), so it never holds two, which
+    /// keeps `windows + 2` slots enough.
     #[cfg_attr(
         all(test, loom),
         allow(
@@ -98,8 +99,8 @@ impl<T> Inner<T> {
         )
     )]
     pub(crate) fn capture(&self, held: &mut usize) {
-        let current = self.claim();
-        self.release(std::mem::replace(held, current));
+        self.release(*held);
+        *held = self.claim();
     }
 
     /// A read of a claimed slot's value.
