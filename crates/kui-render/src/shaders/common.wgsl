@@ -45,7 +45,10 @@ fn kui_clip_cover(p: vec2<f32>, clip: vec4<f32>) -> f32 {
 
 // The row the fragment stage clips a strip to: `row`, or KUI_NO_CLIP when
 // the strip's device box (`centre` ± `ext`) lies half a pixel or more
-// inside `clip`, where every pixel it draws is wholly inside the box.
+// inside `clip`, where every pixel it draws is wholly inside the box. No
+// picture shows the half pixel today: each kind's strip reaches a device
+// pixel past any pixel it shades, or (a snapped hard quad) ends on pixel
+// edges. It keeps the rule exact for a strip that reaches less.
 fn kui_clip_row(centre: vec2<f32>, ext: vec2<f32>, clip: vec4<f32>, row: u32) -> u32 {
     let inside = all(centre - ext >= clip.xy + vec2(0.5)) && all(centre + ext <= clip.zw - vec2(0.5));
     return select(row, KUI_NO_CLIP, inside);
