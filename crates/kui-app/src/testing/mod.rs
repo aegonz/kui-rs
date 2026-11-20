@@ -8,10 +8,11 @@
 //! 120 Hz, the owner's panel; with [`Env::with_pixels`] it also draws with
 //! kui-render into a retained target the test reads back.
 //!
-//! - Cells are made through the harness ([`Harness::latest`],
-//!   [`Harness::shared`]); a write wakes the window as it would off the UI
-//!   thread. [`Harness::edit`] changes the window outside a frame and asks
-//!   for one, as ingest does.
+//! - The window's root body is the harness's argument; cells are made
+//!   through the harness ([`Harness::latest`], [`Harness::shared`]), and a
+//!   write wakes the window as it would off the UI thread.
+//!   [`Harness::edit`] changes the window through a lease outside a frame
+//!   and asks for one.
 //! - [`Harness::step`] runs one refresh and returns its [`Step`]: frames
 //!   presented, builds, clean builds, visits and allocations.
 //! - The floors are one line each: [`Harness::assert_idle`],

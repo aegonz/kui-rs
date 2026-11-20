@@ -10,7 +10,9 @@
 //! - [`node`], [`handle`] and [`slots`]: the node table, handles and child
 //!   slots (S3);
 //! - [`visits`]: the visit counts the headless harness holds a frame's
-//!   work to.
+//!   work to;
+//! - [`phase`]: the lanes, read edges and phase contexts, and the phase
+//!   runner a window's frame is (S4).
 
 // The frames of the timing check's `core/` workloads, which base's copy of
 // the tool calls on head's crate (not API).
@@ -21,5 +23,7 @@ pub mod cells;
 pub mod handle;
 pub mod inbox;
 pub mod node;
+#[cfg(not(all(test, loom)))]
+pub mod phase;
 pub mod slots;
 pub mod visits;

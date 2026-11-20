@@ -1,0 +1,541 @@
+//! The phase contexts: a reader's [`Rd`] and each lane's writer.
+
+use std::any::{Any, TypeId};
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::marker::PhantomData;
+
+use kui_records::FrameDelta;
+
+use super::edges::Fwd;
+use super::lane::Lane;
+use super::state::States;
+use super::{Body, StateId, Tree};
+use crate::cells::{Latest, Local, Rows, Shared, Words};
+use crate::node::{
+    LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeRows, NodeTable, RecordReserve,
+    Unmounted,
+};
+use crate::slots::At;
+use crate::visits::Visits;
+
+/// The sources written since the last propagation, on the UI thread: a
+/// local's edit pushes its id here ([`Local::edit`]).
+#[derive(Debug, Default)]
+pub struct Marks {
+    srcs: Vec<u32>,
+}
+
+impl Marks {
+    pub(crate) const fn new() -> Self {
+        Self { srcs: Vec::new() }
+    }
+
+    pub(crate) fn push(&mut self, src: u32) {
+        self.srcs.push(src);
+    }
+
+    pub(crate) fn srcs(&self) -> &[u32] {
+        &self.srcs
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.srcs.clear();
+    }
+}
+
+/// One reader call's record: the cursor into its previous reads, and the
+/// reads past the first that differed.
+#[derive(Debug)]
+pub(crate) struct Log {
+    pub(crate) cursor: Cell<u32>,
+    last: Cell<u32>,
+    pub(crate) diverged: Cell<bool>,
+    pub(crate) tail: RefCell<Vec<u32>>,
+}
+
+impl Log {
+    pub(crate) const fn new() -> Self {
+        Self {
+            cursor: Cell::new(0),
+            last: Cell::new(u32::MAX),
+            diverged: Cell::new(false),
+            tail: RefCell::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn reset(&self) {
+        self.cursor.set(0);
+        self.last.set(u32::MAX);
+        self.diverged.set(false);
+        self.tail.borrow_mut().clear();
+    }
+}
+
+/// A reader's view of the window in lane `L`, for one call.
+///
+/// Its tracked reads record an edge to the reader in `L` (the lane comes
+/// from the `Rd`, never the caller). Only the phase runner makes one, so a
+/// tracked read outside a phase does not compile:
+///
+/// ```compile_fail,E0624
+/// # use kui_core::phase::{Rd, lane::Paint};
+/// let make = Rd::<Paint>::new; // the phase runner's alone
+/// ```
+///
+/// The twin that compiles, inside a body's phase method:
+///
+/// ```
+/// # use kui_core::cells::Latest;
+/// # use kui_core::phase::{Body, PaintCx, Rd, lane::Paint};
+/// struct Tag { price: Latest<f64>, shown: f64 }
+/// impl Body for Tag {
+///     fn paint(&mut self, rd: &Rd<'_, Paint>, _cx: &mut PaintCx<'_>) {
+///         self.shown = rd.latest(&self.price);
+///     }
+/// }
+/// ```
+///
+/// A `Shared` read lends its publication in place; it cannot be moved out
+/// by value:
+///
+/// ```compile_fail,E0507
+/// # use kui_core::cells::Shared;
+/// # use kui_core::phase::{Body, PaintCx, Rd, lane::Paint};
+/// struct Book { rows: Shared<Vec<u32>>, kept: Vec<u32> }
+/// impl Body for Book {
+///     fn paint(&mut self, rd: &Rd<'_, Paint>, _cx: &mut PaintCx<'_>) {
+///         self.kept = *rd.shared(&self.rows);
+///     }
+/// }
+/// ```
+///
+/// The twin reads it in place:
+///
+/// ```
+/// # use kui_core::cells::Shared;
+/// # use kui_core::phase::{Body, PaintCx, Rd, lane::Paint};
+/// struct Book { rows: Shared<Vec<u32>>, len: usize }
+/// impl Body for Book {
+///     fn paint(&mut self, rd: &Rd<'_, Paint>, _cx: &mut PaintCx<'_>) {
+///         self.len = rd.shared(&self.rows).len();
+///     }
+/// }
+/// ```
+///
+/// And phase code holds no [`super::Lease`], so it cannot read a cell
+/// untracked:
+///
+/// ```compile_fail,E0308
+/// # use kui_core::cells::Latest;
+/// # use kui_core::phase::{Body, PaintCx, Rd, lane::Paint};
+/// struct Tag { price: Latest<f64>, shown: f64 }
+/// impl Body for Tag {
+///     fn paint(&mut self, _rd: &Rd<'_, Paint>, cx: &mut PaintCx<'_>) {
+///         self.shown = self.price.get(cx);
+///     }
+/// }
+/// ```
+///
+/// The twin reads it untracked outside the phases, with a lease:
+///
+/// ```
+/// # use kui_core::cells::Latest;
+/// # use kui_core::phase::{Config, Phases};
+/// let mut phases = Phases::new(Config::default(), || {}, ());
+/// let (price, _tx) = Latest::new(phases.changes(), 1.5_f64);
+/// assert_eq!(price.get(&phases.lease()), 1.5);
+/// ```
+pub struct Rd<'f, L: Lane> {
+    rows: &'f Rows,
+    states: &'f States,
+    prev: &'f [Fwd],
+    log: &'f Log,
+    node: NodeId,
+    lane: PhantomData<fn() -> L>,
+}
+
+impl<'f, L: Lane> Rd<'f, L> {
+    pub(crate) fn new(
+        rows: &'f Rows,
+        states: &'f States,
+        prev: &'f [Fwd],
+        log: &'f Log,
+        node: NodeId,
+    ) -> Self {
+        Self {
+            rows,
+            states,
+            prev,
+            log,
+            node,
+            lane: PhantomData,
+        }
+    }
+
+    /// Record a read of `src`: an immediate repeat is dropped, a read equal
+    /// to the previous call's at the cursor moves it on, and anything else
+    /// joins the tail (R6).
+    #[inline]
+    fn record(&self, src: u32) {
+        let log = self.log;
+        if log.last.replace(src) == src {
+            return;
+        }
+        if !log.diverged.get() {
+            let at = log.cursor.get();
+            if self.prev.get(at as usize).is_some_and(|fwd| fwd.src == src) {
+                log.cursor.set(at + 1);
+                return;
+            }
+            log.diverged.set(true);
+        }
+        log.tail.borrow_mut().push(src);
+    }
+
+    /// `cell`'s value; its edits re-run this reader in `L`.
+    pub fn local<'c, T>(&self, cell: &'c Local<T>) -> &'c T {
+        self.record(cell.src());
+        cell.value()
+    }
+
+    /// `cell`'s value as of this frame's drain (R1); its stores re-run this
+    /// reader in `L`.
+    ///
+    /// # Panics
+    ///
+    /// If `cell` is another window's handle.
+    pub fn latest<T: Words>(&self, cell: &Latest<T>) -> T {
+        self.record(cell.id().index() as u32);
+        self.rows.latest(cell)
+    }
+
+    /// `cell`'s publication as of this frame's drain, in place (R1); its
+    /// stores re-run this reader in `L`.
+    ///
+    /// # Panics
+    ///
+    /// If `cell` is another window's handle.
+    pub fn shared<'c, T: Send + Sync + 'static>(&'c self, cell: &'c Shared<T>) -> &'c T {
+        self.record(cell.id().index() as u32);
+        self.rows.shared(cell)
+    }
+
+    /// The state `id`, to read its cells through: no edge of its own.
+    ///
+    /// # Panics
+    ///
+    /// When the state was removed.
+    pub fn state<S: Send + 'static>(&self, id: StateId<S>) -> &'f S {
+        self.states
+            .get(id)
+            .unwrap_or_else(|| panic!("{} read state {id:?}, which was removed", L::NAME))
+    }
+
+    /// The reader.
+    pub const fn node(&self) -> NodeId {
+        self.node
+    }
+}
+
+/// The phase writes waiting for a boundary: each call site's own typed
+/// queue, and the order of every push across them.
+#[derive(Default)]
+pub(crate) struct Queue {
+    kinds: Vec<(TypeId, Box<dyn Pending>)>,
+    order: Vec<u16>,
+}
+
+trait Pending: Any + Send {
+    fn apply_next(&mut self, states: &mut States, marks: &mut Marks);
+}
+
+/// One call site's writes: its state type and its closure type.
+struct Typed<S, F> {
+    items: VecDeque<(StateId<S>, F)>,
+}
+
+impl<S, F> Pending for Typed<S, F>
+where
+    S: Send + 'static,
+    F: FnOnce(&mut S, &mut Marks) + Send + 'static,
+{
+    fn apply_next(&mut self, states: &mut States, marks: &mut Marks) {
+        if let Some((id, write)) = self.items.pop_front()
+            && let Some(state) = states.get_mut(id)
+        {
+            write(state, marks);
+        }
+    }
+}
+
+impl Queue {
+    pub(crate) fn push<S, F>(&mut self, id: StateId<S>, write: F)
+    where
+        S: Send + 'static,
+        F: FnOnce(&mut S, &mut Marks) + Send + 'static,
+    {
+        let key = TypeId::of::<Typed<S, F>>();
+        let kind = match self.kinds.iter().position(|(kind, _)| *kind == key) {
+            Some(kind) => kind,
+            None => {
+                self.kinds.push((
+                    key,
+                    Box::new(Typed::<S, F> {
+                        items: VecDeque::new(),
+                    }),
+                ));
+                self.kinds.len() - 1
+            }
+        };
+        let pending: &mut dyn Any = &mut *self.kinds[kind].1;
+        let typed = pending
+            .downcast_mut::<Typed<S, F>>()
+            .expect("a queue's type is its key");
+        typed.items.push_back((id, write));
+        self.order
+            .push(u16::try_from(kind).expect("fewer than 65,536 write sites"));
+    }
+
+    /// Apply every queued write, in push order.
+    pub(crate) fn apply(&mut self, states: &mut States, marks: &mut Marks) {
+        for kind in self.order.drain(..) {
+            self.kinds[kind as usize].1.apply_next(states, marks);
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+}
+
+/// The phase-write half shared by Build, Measure, Place and Paint.
+macro_rules! update {
+    () => {
+        /// Queue a write of state `id`, applied at this phase's boundary
+        /// in push order. Its edits must mark only later phases' readers:
+        /// a mark of a lane already run is deferred to the next frame (and
+        /// stops a debug build unless `Config::strict_phase_writes` is
+        /// off).
+        pub fn update<S, F>(&mut self, id: StateId<S>, write: F)
+        where
+            S: Send + 'static,
+            F: FnOnce(&mut S, &mut Marks) + Send + 'static,
+        {
+            self.queue.push(id, write);
+        }
+
+        /// The node this call runs for.
+        pub const fn node(&self) -> NodeId {
+            self.node
+        }
+    };
+}
+
+/// Build's writer: the node table's structure verbs, applied at once,
+/// and queued writes.
+pub struct BuildCx<'a> {
+    pub(crate) node: NodeId,
+    pub(crate) tree: &'a mut Tree,
+    pub(crate) edges: &'a mut super::edges::Edges,
+    pub(crate) queue: &'a mut Queue,
+    pub(crate) visits: &'a mut Visits,
+    pub(crate) gone: &'a mut Vec<NodeId>,
+}
+
+impl BuildCx<'_> {
+    update!();
+
+    /// The node table.
+    pub const fn nodes(&self) -> &NodeTable {
+        &self.tree.table
+    }
+
+    /// Mount a node with `body` under `parent` (a root when `None`) at
+    /// `at`. It runs Build to Props this frame, after this call.
+    ///
+    /// # Errors
+    ///
+    /// As [`NodeTable::mount`].
+    pub fn mount(
+        &mut self,
+        parent: Option<NodeId>,
+        at: At,
+        spec: MountSpec,
+        body: impl Body,
+    ) -> Result<NodeId, NodeError> {
+        self.tree.mount(parent, at, spec, Box::new(body))
+    }
+
+    /// Unmount `node` and its subtree, reporting each removed node to
+    /// `removed`, children first; their bodies and edges go with them.
+    ///
+    /// # Errors
+    ///
+    /// As [`NodeTable::unmount`].
+    pub fn unmount(
+        &mut self,
+        node: NodeId,
+        removed: impl FnMut(Unmounted),
+    ) -> Result<u32, NodeError> {
+        self.tree
+            .unmount(self.edges, self.visits, self.gone, node, removed)
+    }
+
+    /// Move `node` among its siblings.
+    ///
+    /// # Errors
+    ///
+    /// As [`NodeTable::move_to`].
+    pub fn move_to(&mut self, node: NodeId, at: At) -> Result<(), NodeError> {
+        self.tree.table.move_to(node, at)
+    }
+
+    /// Replace `node`'s flags.
+    ///
+    /// # Errors
+    ///
+    /// As [`NodeTable::set_flags`].
+    pub fn set_flags(&mut self, node: NodeId, flags: NodeFlags) -> Result<NodeFlags, NodeError> {
+        self.tree.table.set_flags(node, flags)
+    }
+
+    /// Replace `node`'s record reserve.
+    ///
+    /// # Errors
+    ///
+    /// As [`NodeTable::set_reserve`].
+    pub fn set_reserve(
+        &mut self,
+        node: NodeId,
+        reserve: RecordReserve,
+    ) -> Result<RecordReserve, NodeError> {
+        self.tree.table.set_reserve(node, reserve)
+    }
+
+    /// Give `node` a new block of `rows` rows; returns the old block.
+    ///
+    /// # Errors
+    ///
+    /// As [`NodeTable::set_rows`].
+    pub fn set_rows(&mut self, node: NodeId, rows: u8) -> Result<NodeRows, NodeError> {
+        self.tree.table.set_rows(node, rows)
+    }
+
+    /// Another node's body, if `node` is mounted with a `B`.
+    pub fn body_mut<B: Body>(&mut self, node: NodeId) -> Option<&mut B> {
+        self.tree.body_mut(node)
+    }
+
+    /// Mark `lanes` of `node` to run (this frame for a lane not yet run;
+    /// Build runs again for a node no deeper than this one).
+    pub fn dirty(&mut self, node: NodeId, lanes: LaneBits) {
+        self.tree.dirty_all(node, lanes);
+    }
+}
+
+/// Measure's writer: the node's size, and queued writes.
+pub struct MeasureCx<'a> {
+    pub(crate) node: NodeId,
+    pub(crate) queue: &'a mut Queue,
+    pub(crate) rect: &'a mut [f32; 4],
+}
+
+impl MeasureCx<'_> {
+    update!();
+
+    /// Set the node's size.
+    pub const fn set_size(&mut self, width: f32, height: f32) {
+        self.rect[2] = width;
+        self.rect[3] = height;
+    }
+}
+
+/// Place's writer: the node's rect, and queued writes.
+pub struct PlaceCx<'a> {
+    pub(crate) node: NodeId,
+    pub(crate) queue: &'a mut Queue,
+    pub(crate) rect: &'a mut [f32; 4],
+}
+
+impl PlaceCx<'_> {
+    update!();
+
+    /// The node's rect: origin, then the size Measure set.
+    pub const fn rect(&self) -> [f32; 4] {
+        *self.rect
+    }
+
+    /// Set the node's origin.
+    pub const fn set_origin(&mut self, x: f32, y: f32) {
+        self.rect[0] = x;
+        self.rect[1] = y;
+    }
+}
+
+/// Paint's writer: the frame's records, and queued writes (cells only
+/// Props reads).
+pub struct PaintCx<'a> {
+    pub(crate) node: NodeId,
+    pub(crate) queue: &'a mut Queue,
+    pub(crate) delta: &'a mut FrameDelta,
+    pub(crate) full: bool,
+    pub(crate) rect: [f32; 4],
+}
+
+impl PaintCx<'_> {
+    update!();
+
+    /// The frame's records.
+    pub const fn delta(&mut self) -> &mut FrameDelta {
+        self.delta
+    }
+
+    /// Whether this frame writes everything, as a FULL delta: every node
+    /// paints and writes its props.
+    pub const fn full(&self) -> bool {
+        self.full
+    }
+
+    /// The node's rect.
+    pub const fn rect(&self) -> [f32; 4] {
+        self.rect
+    }
+}
+
+/// Props' writer: the frame's records. No queued writes: nothing runs
+/// after Props that could read them.
+pub struct PropsCx<'a> {
+    pub(crate) node: NodeId,
+    pub(crate) delta: &'a mut FrameDelta,
+    pub(crate) full: bool,
+}
+
+impl PropsCx<'_> {
+    /// The frame's records.
+    pub const fn delta(&mut self) -> &mut FrameDelta {
+        self.delta
+    }
+
+    /// Whether this frame writes everything.
+    pub const fn full(&self) -> bool {
+        self.full
+    }
+
+    /// The node this call runs for.
+    pub const fn node(&self) -> NodeId {
+        self.node
+    }
+}
+
+/// Semantics' writer (A25 fills it in).
+pub struct SemanticsCx {
+    pub(crate) node: NodeId,
+}
+
+impl SemanticsCx {
+    /// The node this call runs for.
+    pub const fn node(&self) -> NodeId {
+        self.node
+    }
+}

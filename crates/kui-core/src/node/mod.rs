@@ -61,8 +61,9 @@ pub enum Node {}
 
 /// A mounted node: a lease on one slot of the node table.
 ///
-/// It names its slot, not its table: another table with a live node at the
-/// same index and generation answers it too.
+/// In a release build it names its slot, not its table: another table with
+/// a live node at the same index and generation answers it too. A debug
+/// build tags each table's ids (F-130), so another table answers nothing.
 pub type NodeId = Handle<Node>;
 
 /// What sort of node it is, as the code that mounts nodes numbers its
@@ -150,6 +151,9 @@ impl NodeFlags {
     /// The node handles key events that bubble through it from the
     /// focused node.
     pub const KEYS: Self = Self(1 << 1);
+    /// The node is in the overlay band: its Paint and Props demand is the
+    /// overlay class (L4; S7 sets it).
+    pub const OVERLAY: Self = Self(1 << 2);
 
     /// The bits `bits`.
     pub const fn from_bits(bits: u32) -> Self {

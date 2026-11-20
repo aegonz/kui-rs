@@ -16,7 +16,8 @@
 //! drain that reads a cell's bit sees everything the writer stored before
 //! setting it.
 
-use super::sync::{Arc, AtomicBool, AtomicU64, Mutex, Ordering};
+use super::marks::Slots;
+use super::sync::{Arc, AtomicBool, AtomicU64, Mutex, MutexGuard, Ordering};
 
 /// One off-thread cell's place in its window's [`Changes`].
 ///
@@ -44,16 +45,30 @@ struct Inner {
     summary: AtomicBool,
     words: Box<[AtomicU64]>,
     ids: Mutex<Ids>,
+    /// Subscriptions have ended since the drain last looked
+    /// ([`Changes::retire`]).
+    retiring: AtomicBool,
     wake: Box<dyn Fn() + Send + Sync>,
-    /// Whether a row table reads this set: one may, since its drain takes
-    /// the bits every other table would need.
-    #[cfg(not(all(test, loom)))]
-    has_rows: AtomicBool,
+    /// The setting that sizes the set, which a full set's panic names.
+    setting: &'static str,
 }
 
 struct Ids {
     next: u32,
     free: Vec<u32>,
+    /// Whether a row table reads this set: one may, since its drain takes
+    /// the bits every other table would need.
+    has_rows: bool,
+    /// Ended subscriptions of several-window cells, for the drain.
+    retired: Vec<Retired>,
+}
+
+/// A several-window cell's subscription that ended in this window: its id
+/// here, and the cell's slot to release (see `marks`).
+pub(crate) struct Retired {
+    pub(crate) id: CellId,
+    pub(crate) slots: Arc<Slots>,
+    pub(crate) slot: usize,
 }
 
 impl Changes {
@@ -65,6 +80,20 @@ impl Changes {
     ///
     /// If `capacity` is 0 or does not fit a `u32`.
     pub fn new(capacity: usize, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        Self::sized_by(capacity, "the change set's capacity", wake)
+    }
+
+    /// [`Self::new`], with `capacity` read from the setting `setting`, which
+    /// a full set's panic names (a window's `Config::cells`).
+    ///
+    /// # Panics
+    ///
+    /// If `capacity` is 0 or does not fit a `u32`.
+    pub fn sized_by(
+        capacity: usize,
+        setting: &'static str,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
         assert!(
             capacity > 0 && u32::try_from(capacity).is_ok(),
             "a change set holds 1 to u32::MAX cells"
@@ -77,24 +106,107 @@ impl Changes {
                 ids: Mutex::new(Ids {
                     next: 0,
                     free: Vec::with_capacity(words * 64),
+                    has_rows: false,
+                    retired: Vec::new(),
                 }),
+                retiring: AtomicBool::new(false),
                 wake: Box::new(wake),
-                #[cfg(not(all(test, loom)))]
-                has_rows: AtomicBool::new(false),
+                setting,
             }),
         }
     }
 
-    /// Record that a row table reads this set; false if one already does.
-    #[cfg(not(all(test, loom)))]
-    pub(crate) fn attach_rows(&self) -> bool {
-        !self.inner.has_rows.swap(true, Ordering::AcqRel)
+    fn ids(&self) -> MutexGuard<'_, Ids> {
+        self.inner
+            .ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The set's row table is gone.
-    #[cfg(not(all(test, loom)))]
+    /// Record that a row table reads this set; false if one already does.
+    pub(crate) fn attach_rows(&self) -> bool {
+        !std::mem::replace(&mut self.ids().has_rows, true)
+    }
+
+    /// The set's row table is gone: release every subscription that ended
+    /// waiting for its drain, and from now on release them at once.
     pub(crate) fn detach_rows(&self) {
-        self.inner.has_rows.store(false, Ordering::Release);
+        let mut ids = self.ids();
+        ids.has_rows = false;
+        let retired = std::mem::take(&mut ids.retired);
+        for retired in retired {
+            if retired.slots.release(retired.slot) {
+                self.free_locked(&mut ids, retired.id);
+            }
+        }
+    }
+
+    /// Whether `self` and `other` are one set.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Mark `id` changed; the first mark after a take wakes the window.
+    pub(crate) fn mark(&self, id: CellId) {
+        let inner = &*self.inner;
+        let bit = 1 << (id.0 % 64);
+        let previous = inner.words[id.index() / 64].fetch_or(bit, Ordering::AcqRel);
+        if previous & bit == 0 && !inner.summary.swap(true, Ordering::AcqRel) {
+            (inner.wake)();
+        }
+    }
+
+    /// Hand an ended subscription's id to the drain, which releases its
+    /// row and slot and frees the id. With no row table there is no drain:
+    /// the slot is released and the id freed here.
+    pub(crate) fn retire(&self, retired: Retired) {
+        let mut ids = self.ids();
+        if ids.has_rows {
+            ids.retired.push(retired);
+            // An RMW, like the drain's swap. A plain store is as sound in
+            // the memory model, but loom 0.7 let the swap read past it and
+            // lose the flag (the reclaim model); two RMWs it orders exactly.
+            self.inner.retiring.fetch_or(true, Ordering::Release);
+        } else if retired.slots.release(retired.slot) {
+            self.free_locked(&mut ids, retired.id);
+        }
+    }
+
+    /// The drain's retire pass: for each ended subscription, `release_row`
+    /// (its row's claim), then its slot's release, and its id freed if the
+    /// slot was not revived meanwhile. `scratch` is reused. With nothing
+    /// retired it reads one flag.
+    pub(crate) fn drain_retired(
+        &self,
+        scratch: &mut Vec<Retired>,
+        mut release_row: impl FnMut(&Retired),
+    ) {
+        if !self.inner.retiring.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        std::mem::swap(&mut self.ids().retired, scratch);
+        for retired in scratch.iter() {
+            release_row(retired);
+        }
+        let mut ids = self.ids();
+        for retired in scratch.drain(..) {
+            if retired.slots.release(retired.slot) {
+                self.free_locked(&mut ids, retired.id);
+            }
+        }
+    }
+
+    /// Free `id`: its bit cleared, its number back on the free list.
+    fn free_locked(&self, ids: &mut Ids, id: CellId) {
+        let bit = 1_u64 << (id.0 % 64);
+        self.inner.words[id.index() / 64].fetch_and(!bit, Ordering::AcqRel);
+        ids.free.push(id.0);
+    }
+
+    /// The ids on the free list, for the loom models' double-free check.
+    #[cfg(all(test, loom))]
+    pub(crate) fn free_ids(&self) -> Vec<u32> {
+        self.ids().free.clone()
     }
 
     /// How many cells the set can hold at once.
@@ -130,34 +242,63 @@ impl Changes {
         true
     }
 
-    /// A new cell's bit.
-    ///
-    /// # Panics
-    ///
-    /// When every id is in use.
-    pub(crate) fn register(&self) -> Mark {
-        let mut ids = self
-            .inner
-            .ids
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    /// Report each cell changed since the last [`Self::take`], in id
+    /// order, without clearing anything: the demand a frame would see.
+    pub fn peek(&self, mut changed: impl FnMut(CellId)) -> bool {
+        let inner = &*self.inner;
+        if !inner.summary.load(Ordering::Acquire) {
+            return false;
+        }
+        for (index, word) in inner.words.iter().enumerate() {
+            let mut bits = word.load(Ordering::Acquire);
+            while bits != 0 {
+                let bit = bits.trailing_zeros();
+                bits &= bits - 1;
+                changed(CellId(index as u32 * 64 + bit));
+            }
+        }
+        true
+    }
+
+    /// A new cell's id, or `None` when every id is in use.
+    pub(crate) fn try_register(&self) -> Option<CellId> {
+        let mut ids = self.ids();
         let id = match ids.free.pop() {
             Some(id) => id,
             None => {
-                assert!(
-                    (ids.next as usize) < self.capacity(),
-                    "the change set holds {} cells, all in use",
-                    self.capacity()
-                );
+                if ids.next as usize >= self.capacity() {
+                    return None;
+                }
                 ids.next += 1;
                 ids.next - 1
             }
         };
-        drop(ids);
+        Some(CellId(id))
+    }
+
+    /// A new cell's bit.
+    ///
+    /// # Panics
+    ///
+    /// When every id is in use; the message names the setting that sizes
+    /// the set.
+    pub(crate) fn register(&self) -> Mark {
+        let Some(id) = self.try_register() else {
+            self.full()
+        };
         Mark {
             changes: self.clone(),
-            id: CellId(id),
+            id,
         }
+    }
+
+    /// The panic of a full set, naming the setting that sizes it.
+    pub(crate) fn full(&self) -> ! {
+        panic!(
+            "the change set holds {} cells, all in use: raise {}",
+            self.capacity(),
+            self.inner.setting
+        )
     }
 }
 
@@ -187,28 +328,22 @@ impl Mark {
         Arc::ptr_eq(&self.changes.inner, &changes.inner)
     }
 
+    /// The window's change set.
+    pub(crate) const fn changes(&self) -> &Changes {
+        &self.changes
+    }
+
     /// Mark the cell changed; the first mark after a take wakes the window.
+    #[inline]
     pub(crate) fn set(&self) {
-        let inner = &*self.changes.inner;
-        let bit = 1 << (self.id.0 % 64);
-        let previous = inner.words[self.id.index() / 64].fetch_or(bit, Ordering::AcqRel);
-        if previous & bit == 0 && !inner.summary.swap(true, Ordering::AcqRel) {
-            (inner.wake)();
-        }
+        self.changes.mark(self.id);
     }
 }
 
 impl Drop for Mark {
     fn drop(&mut self) {
-        let inner = &*self.changes.inner;
-        let bit = 1_u64 << (self.id.0 % 64);
-        inner.words[self.id.index() / 64].fetch_and(!bit, Ordering::AcqRel);
-        inner
-            .ids
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .free
-            .push(self.id.0);
+        let mut ids = self.changes.ids();
+        self.changes.free_locked(&mut ids, self.id);
     }
 }
 
@@ -271,9 +406,21 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "all in use")]
-    fn a_full_set_refuses_another_cell() {
-        let changes = Changes::new(64, || {});
+    #[should_panic(expected = "all in use: raise Config::cells")]
+    fn a_full_set_refuses_another_cell_and_names_its_setting() {
+        let changes = Changes::sized_by(64, "Config::cells", || {});
         let _marks: Vec<Mark> = (0..65).map(|_| changes.register()).collect();
+    }
+
+    #[test]
+    fn a_peek_reports_without_clearing() {
+        let (changes, _) = counted();
+        let marks: Vec<Mark> = (0..3).map(|_| changes.register()).collect();
+        assert!(!changes.peek(|_| panic!("nothing changed")));
+        marks[2].set();
+        let mut seen = Vec::new();
+        assert!(changes.peek(|id| seen.push(id.index())));
+        assert_eq!(seen, [2]);
+        assert_eq!(taken(&changes), [2], "the peek took nothing");
     }
 }

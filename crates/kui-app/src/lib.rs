@@ -1,14 +1,13 @@
 //! KUI's new core in a window (ADR-048, ADR-049).
 //!
 //! [`CoreWindow`] is the UI core a kui-host window loop drives for a
-//! kui-core window: it owns the window's node table, its change set and
-//! cell reads, its visit counts and the frame's records, and, when it
-//! draws, a kui-render window and its retained target. A frame drains the
-//! window's changed cells into its cell rows, runs the window's
-//! [`Content`] (the stand-in for the state model's phase runner), and
-//! applies and renders the records it wrote, all on the window's one UI
-//! thread; the encode copies the retained target onto the drawable. It
-//! reads no clock.
+//! kui-core window: it owns the window's phases (`kui_core::phase`: its
+//! node table and bodies, change set and cell rows, read edges, states and
+//! visit counts), the frame's records, and, when it draws, a kui-render
+//! window and its retained target. A frame runs the phases (the drain,
+//! ingest, then Build to Props), and applies and renders the records Paint
+//! and Props wrote, all on the window's one UI thread; the encode copies
+//! the retained target onto the drawable. It reads no clock.
 //!
 //! With `testing`, [`testing`] steps a `CoreWindow` headless through
 //! kui-host's real window loop on a scripted clock, at production scale,
@@ -20,9 +19,7 @@
 
 mod window;
 
-pub use window::{
-    Blit, Build, CELLS, Content, CoreWindow, Drawing, RESYNC_ASKS, Viewport, content,
-};
+pub use window::{Blit, CoreWindow, Drawing, RESYNC_ASKS, Viewport};
 
 #[cfg(feature = "testing")]
 pub mod testing;

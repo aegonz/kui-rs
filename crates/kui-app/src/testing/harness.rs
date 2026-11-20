@@ -3,13 +3,15 @@
 use std::time::{Duration, Instant};
 
 use kui_core::cells::{Latest, LatestTx, Shared, SharedTx, Words};
+use kui_core::node::{LaneBits, NodeId};
+use kui_core::phase::{Body, Config, Lease};
 use kui_core::visits::Visits;
 use kui_counters::alloc::Snapshot;
 use kui_host::app::headless::HeadlessLoop;
 use kui_host::app::wake::WakeReason;
 use kui_host::event::WindowEvent;
 
-use crate::{Content, CoreWindow, Drawing, Viewport};
+use crate::{CoreWindow, Drawing, Viewport};
 
 /// Refreshes a new or busy harness may take to settle: its frame, two
 /// idle slots to stop the link, and the reading's arrival.
@@ -90,28 +92,37 @@ impl Step {
 }
 
 /// A kui-core window stepped one refresh at a time. See the module doc.
-pub struct Harness<C: Content> {
-    driver: HeadlessLoop<CoreWindow<C>>,
+pub struct Harness {
+    driver: HeadlessLoop<CoreWindow>,
     env: Env,
     #[cfg(feature = "metrics")]
     timings: std::sync::Arc<kui_host::metrics::window_timings::WindowTimings>,
 }
 
-impl<C: Content> Harness<C> {
-    /// A window of `env` showing `content`, settled: its first frame built
-    /// (and presented, when the content showed something), its link
-    /// stopped and nothing armed.
+impl Harness {
+    /// A window of `env` with the default [`Config`] whose root node shows
+    /// `root`, settled: its first frame built and presented (it is FULL),
+    /// its link stopped and nothing armed.
     ///
     /// # Panics
     ///
     /// When the window does not settle within 16 refreshes, or `env`
     /// draws and the machine has no adapter.
-    pub fn new(env: Env, content: C) -> Self {
+    pub fn new(env: Env, root: impl Body) -> Self {
+        Self::with_config(env, Config::default(), root)
+    }
+
+    /// [`Self::new`] with `config`.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::new`].
+    pub fn with_config(env: Env, config: Config, root: impl Body) -> Self {
         let drawing = env
             .pixels
             .then(|| Drawing::new(&super::device(), super::window_config(), env.viewport));
         let driver = HeadlessLoop::with_core(env.period, |wake| {
-            CoreWindow::new(env.viewport, wake, content, drawing)
+            CoreWindow::new(env.viewport, wake, config, root, drawing)
         });
         // The harness's own hub, never registered: no report reads it.
         #[cfg(feature = "metrics")]
@@ -138,14 +149,24 @@ impl<C: Content> Harness<C> {
     }
 
     /// The window's core.
-    pub const fn core(&self) -> &CoreWindow<C> {
+    pub const fn core(&self) -> &CoreWindow {
         self.driver.core()
     }
 
     /// The window's core, to change without asking for a frame (a test's
     /// setup); [`Self::edit`] asks for one.
-    pub const fn core_mut(&mut self) -> &mut CoreWindow<C> {
+    pub const fn core_mut(&mut self) -> &mut CoreWindow {
         self.driver.core_mut()
+    }
+
+    /// The root node.
+    pub fn root(&self) -> NodeId {
+        self.core().root()
+    }
+
+    /// `node`'s body, if it is a `B`.
+    pub fn body<B: Body>(&self, node: NodeId) -> Option<&B> {
+        self.core().body(node)
     }
 
     /// The clock's reading: the last refresh's vsync, or a deadline inside
@@ -183,14 +204,35 @@ impl<C: Content> Harness<C> {
         Shared::new(self.core().changes(), value)
     }
 
-    /// Change the window outside a frame through `edit`, then ask for a
-    /// frame, as ingest does: the next build sees [`crate::Build::edited`].
-    pub fn edit<R>(&mut self, edit: impl FnOnce(&mut CoreWindow<C>) -> R) -> R {
-        let core = self.driver.core_mut();
-        let result = edit(core);
-        core.edit();
+    /// Change the window outside a frame through a lease, then ask for a
+    /// frame.
+    pub fn edit<R>(&mut self, edit: impl FnOnce(&mut Lease<'_>) -> R) -> R {
+        let result = edit(&mut self.driver.core_mut().lease());
         self.driver.wake().signal(WakeReason::REBUILD);
         result
+    }
+
+    /// Change `node`'s body outside a frame, mark `lanes` of it to run,
+    /// and ask for a frame.
+    ///
+    /// # Panics
+    ///
+    /// When `node` is not mounted with a `B`.
+    pub fn edit_body<B: Body, R>(
+        &mut self,
+        node: NodeId,
+        lanes: LaneBits,
+        edit: impl FnOnce(&mut B) -> R,
+    ) -> R {
+        self.edit(|lease| {
+            let result = edit(
+                lease
+                    .body_mut::<B>(node)
+                    .expect("a mounted body of that type"),
+            );
+            lease.dirty(node, lanes);
+            result
+        })
     }
 
     /// Send the window a pointer move to (`x`, `y`) points, stamped with
@@ -283,7 +325,7 @@ impl<C: Content> Harness<C> {
     }
 }
 
-impl<C: Content> std::fmt::Debug for Harness<C> {
+impl std::fmt::Debug for Harness {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Harness")
             .field("env", &self.env)

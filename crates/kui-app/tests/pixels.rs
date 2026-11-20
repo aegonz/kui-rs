@@ -3,8 +3,10 @@
 //! a failure.
 
 use image::RgbaImage;
+use kui_app::RESYNC_ASKS;
 use kui_app::testing::{Env, Harness};
-use kui_app::{Build, Content, RESYNC_ASKS};
+use kui_core::node::LaneBits;
+use kui_core::phase::{self, Body, PaintCx, Rd, lane};
 use kui_counters::alloc::Counting;
 use kui_oracle::{Item, OracleTolerance, Scene};
 use kui_records::{
@@ -30,6 +32,8 @@ struct Tiles {
     overflows: u32,
     /// FULL frames written.
     fulls: u32,
+    /// The window's scale.
+    scale: f32,
 }
 
 impl Tiles {
@@ -44,6 +48,7 @@ impl Tiles {
             drawn: [None; TILES],
             overflows: 0,
             fulls: 0,
+            scale: Env::PANEL.viewport.scale,
         }
     }
 
@@ -78,34 +83,40 @@ fn root_row(scale: f32) -> RowLocal {
     RowLocal::new(None, RowKind::Affine).with_affine([[scale, 0.0], [0.0, scale], [0.0, 0.0]])
 }
 
-impl Content for Tiles {
-    fn build(&mut self, frame: &mut Build<'_>) -> bool {
-        let full = frame.full();
-        let scale = frame.viewport().scale;
-        let delta = frame.delta();
+impl Body for Tiles {
+    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let full = cx.full();
+        let delta = cx.delta();
         if full {
             self.fulls += 1;
             delta.flags.insert(DeltaFlags::FULL);
-            delta.write_row(PropId::new(0, 0).expect("row 0"), root_row(scale));
+            delta.write_row(PropId::new(0, 0).expect("row 0"), root_row(self.scale));
         }
         if self.overflows > 0 {
             self.overflows -= 1;
             delta.flags.insert(DeltaFlags::OVERFLOWED);
         }
-        let mut wrote = false;
         for index in 0..TILES {
             if full || self.drawn[index] != Some(self.colors[index]) {
                 self.write(index, delta);
                 self.drawn[index] = Some(self.colors[index]);
-                wrote = true;
             }
         }
-        wrote
     }
 }
 
+/// Change the tiles, and paint them next frame.
+fn edit(harness: &mut Harness, edit: impl FnOnce(&mut Tiles)) {
+    let root = harness.root();
+    harness.edit_body(root, LaneBits::from_bits(1 << phase::PAINT), edit);
+}
+
+fn tiles(harness: &Harness) -> &Tiles {
+    harness.body::<Tiles>(harness.root()).expect("the tiles")
+}
+
 /// The oracle's frame of `tiles` against the harness's pixels.
-fn assert_matches_the_oracle(harness: &Harness<Tiles>) {
+fn assert_matches_the_oracle(harness: &Harness) {
     let viewport = harness.env().viewport;
     let root = root_row(viewport.scale);
     let rows = [RowResolved::new(
@@ -114,7 +125,7 @@ fn assert_matches_the_oracle(harness: &Harness<Tiles>) {
         RowLocal::NO_CLIP,
         RowResolved::UNCLIPPED_BOX,
     )];
-    let tiles = harness.core().content();
+    let tiles = tiles(harness);
     let items: Vec<Item> = (0..TILES).map(|index| tiles.quad(index).into()).collect();
     let oracle = kui_oracle::render(
         &Scene {
@@ -146,7 +157,9 @@ fn the_harness_draws_what_the_oracle_draws() {
     let mut harness = Harness::new(Env::PANEL.with_pixels(), Tiles::new());
     assert_matches_the_oracle(&harness);
     // An incremental frame: one tile's segment rewritten.
-    harness.edit(|core| core.content_mut().colors[2] = Color::rgb(250, 250, 250));
+    edit(&mut harness, |tiles| {
+        tiles.colors[2] = Color::rgb(250, 250, 250)
+    });
     let step = harness.step();
     assert_eq!((step.builds, step.frames), (1, 1), "{step:?}");
     assert_matches_the_oracle(&harness);
@@ -158,16 +171,15 @@ fn the_harness_draws_what_the_oracle_draws() {
 #[test]
 fn an_overflowed_delta_is_answered_by_a_full_frame() {
     let mut harness = Harness::new(Env::PANEL.with_pixels(), Tiles::new());
-    assert_eq!(harness.core().content().fulls, 1);
-    harness.edit(|core| {
-        let tiles = core.content_mut();
+    assert_eq!(tiles(&harness).fulls, 1);
+    edit(&mut harness, |tiles| {
         tiles.colors[0] = Color::rgb(250, 250, 250);
         tiles.overflows = 1;
     });
     assert_eq!(harness.step().builds, 1);
     let step = harness.step();
     assert_eq!((step.builds, step.frames), (1, 1), "{step:?}");
-    assert_eq!(harness.core().content().fulls, 2, "the answer is FULL");
+    assert_eq!(tiles(&harness).fulls, 2, "the answer is FULL");
     assert_matches_the_oracle(&harness);
     assert_eq!(harness.steps(30).builds, 0, "then nothing");
 }
@@ -177,8 +189,7 @@ fn an_overflowed_delta_is_answered_by_a_full_frame() {
 #[test]
 fn a_resync_that_never_settles_stops_asking() {
     let mut harness = Harness::new(Env::PANEL.with_pixels(), Tiles::new());
-    harness.edit(|core| {
-        let tiles = core.content_mut();
+    edit(&mut harness, |tiles| {
         tiles.colors[3] = Color::rgb(250, 250, 250);
         tiles.overflows = u32::MAX;
     });
@@ -198,7 +209,7 @@ fn a_drawing_window_allocates_nothing_of_its_own_per_frame() {
         } else {
             Color::rgb(200, 200, 200)
         };
-        harness.edit(|core| core.content_mut().colors[1] = color);
+        edit(harness, |tiles| tiles.colors[1] = color);
     });
     println!(
         "120 drawn frames: {} allocations inside wgpu (not held)",

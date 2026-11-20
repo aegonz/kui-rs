@@ -1,7 +1,9 @@
 //! loom models of the hand-offs between a writer thread and the UI thread:
 //! the sequence lock of [`Latest`], the claims and recycled slots of
 //! [`Shared`], the drain's capture into a window's cell rows, the window's
-//! changed bits ([`Changes`]) and the inbox. loom
+//! changed bits ([`Changes`]), the inbox, and a later window's subscription
+//! to a cell made for several (R7: the pairing per cell shape, and the
+//! slots' reuse across a writer, a last drop and a drain). loom
 //! runs each model under every interleaving up to the preemption bound,
 //! including the older stores a load may read, and reports a write to a
 //! `loom::cell::UnsafeCell` that overlaps a live read with no
@@ -31,6 +33,7 @@
 mod cells {
     pub(crate) mod changed;
     pub(crate) mod latest;
+    pub(crate) mod marks;
     pub(crate) mod shared;
     pub(crate) mod sync;
 
@@ -78,7 +81,7 @@ fn latest_reads_are_whole_and_the_bit_brings_the_value() {
                 let mut last = 0;
                 for _ in 0..2 {
                     let marked = changes.take(|_| {});
-                    let words = cell.get();
+                    let words = cell.read_now();
                     assert!(words.iter().all(|w| *w == words[0]), "torn: {words:?}");
                     assert!(words[0] >= last, "read {} after {last}", words[0]);
                     assert!(!marked || words[0] >= 1, "the bit came without its store");
@@ -93,7 +96,7 @@ fn latest_reads_are_whole_and_the_bit_brings_the_value() {
         }
         ui.join().expect("ui thread");
         assert_eq!(
-            cell.get(),
+            cell.read_now(),
             [2; 3],
             "the last store, once the writer is quiet"
         );
@@ -119,7 +122,7 @@ fn shared_model(writer_first: bool) {
             move || {
                 let mut last = 0;
                 for _ in 0..2 {
-                    let read = shared.get();
+                    let read = shared.claim_now();
                     assert_eq!(read[0], read[1], "torn publication");
                     assert!(read[0] >= last, "read {} after {last}", read[0]);
                     last = read[0];
@@ -140,7 +143,7 @@ fn shared_model(writer_first: bool) {
             read();
             writer.join().expect("writer");
         }
-        assert_eq!(*shared.get(), [3; 2]);
+        assert_eq!(*shared.claim_now(), [3; 2]);
     });
 }
 
@@ -422,4 +425,126 @@ fn an_inbox_is_marked_until_its_events_are_drained_one_producer() {
 #[test]
 fn an_inbox_is_marked_until_its_events_are_drained_two_producers() {
     inbox_mark_model(2);
+}
+
+/// R7's pairing for one cell shape: a cell made for windows A and B, read
+/// in B through a subscription made while a writer stores. Either B's read
+/// sees the store, or the store marked B after B's take: a window that
+/// subscribes never misses a store for good. Run from both ends.
+fn subscribe_model<C, W>(
+    writer_first: bool,
+    make: fn(&Changes) -> (C, W),
+    subscribe: fn(&C, &Changes) -> C,
+    store: fn(&mut W),
+    read: fn(&C) -> u64,
+) where
+    C: Send + 'static,
+    W: Send + 'static,
+{
+    loom::model(move || {
+        let (a, _) = counted_changes();
+        let (b, _) = counted_changes();
+        let (cell, mut tx) = make(&a);
+        let late = move || {
+            let in_b = subscribe(&cell, &b);
+            b.take(|_| {});
+            let seen = read(&in_b);
+            (seen, in_b, b)
+        };
+        let (seen, in_b, b) = if writer_first {
+            let window = thread::spawn(late);
+            store(&mut tx);
+            window.join().expect("window b")
+        } else {
+            let writer = thread::spawn(move || store(&mut tx));
+            let late = late();
+            writer.join().expect("writer");
+            late
+        };
+        let marked = b.take(|_| {});
+        assert!(
+            seen == 1 || marked,
+            "B subscribed, read {seen}, and the store never marked it"
+        );
+        drop(in_b);
+    });
+}
+
+#[test]
+fn a_late_subscription_sees_the_store_or_its_mark_latest_one_word() {
+    for writer_first in [true, false] {
+        subscribe_model(
+            writer_first,
+            |a| Latest::with_windows(a, 2, 0_u64),
+            |cell, b| cell.subscribe(b).expect("a free slot"),
+            |tx| assert!(tx.store(1)),
+            Latest::read_now,
+        );
+    }
+}
+
+#[test]
+fn a_late_subscription_sees_the_store_or_its_mark_latest_three_words() {
+    for writer_first in [true, false] {
+        subscribe_model(
+            writer_first,
+            |a| Latest::with_windows(a, 2, [0_u64; 3]),
+            |cell, b| cell.subscribe(b).expect("a free slot"),
+            |tx| assert!(tx.store([1; 3])),
+            |cell| {
+                let words = cell.read_now();
+                assert!(words.iter().all(|w| *w == words[0]), "torn: {words:?}");
+                words[0]
+            },
+        );
+    }
+}
+
+#[test]
+fn a_late_subscription_sees_the_store_or_its_mark_shared() {
+    for writer_first in [true, false] {
+        subscribe_model(
+            writer_first,
+            |a| Shared::with_windows(a, 2, 0_u64),
+            |cell, b| cell.subscribe(b).expect("a free slot"),
+            |tx| tx.store(1),
+            |cell| *cell.claim_now(),
+        );
+    }
+}
+
+/// R7's slot reuse across three threads: a writer stores while window B's
+/// last handle drops on another thread and the UI thread runs B's drain,
+/// then subscribes window C (which reclaims B's slot once it is released).
+/// loom fails the model if a slot's mark is rewritten while the writer
+/// reads it; once all are done, B's ids hold no duplicate (no id freed
+/// twice), the drain has released the slot, and C can subscribe.
+#[test]
+fn a_reclaimed_slot_is_never_rewritten_under_the_writer() {
+    loom::model(|| {
+        let (a, _) = counted_changes();
+        let (b, _) = counted_changes();
+        let (c, _) = counted_changes();
+        assert!(b.attach_rows(), "B has a drain");
+        let (cell, mut tx) = Latest::with_windows(&a, 2, 0_u64);
+        let in_b = cell.subscribe(&b).expect("a free slot");
+        let writer = thread::spawn(move || {
+            tx.store(1);
+        });
+        let dropper = thread::spawn(move || drop(in_b));
+        b.drain_retired(&mut Vec::new(), |_| {});
+        let in_c = cell.subscribe(&c);
+        writer.join().expect("writer");
+        dropper.join().expect("dropper");
+        b.drain_retired(&mut Vec::new(), |_| {});
+        let mut free = b.free_ids();
+        let ids = free.len();
+        free.sort_unstable();
+        free.dedup();
+        assert_eq!(free.len(), ids, "an id was freed twice");
+        assert_eq!(ids, 1, "B's one id is free");
+        if in_c.is_err() {
+            assert!(cell.subscribe(&c).is_ok(), "the released slot is reclaimed");
+        }
+    });
 }

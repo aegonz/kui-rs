@@ -1,47 +1,69 @@
-//! `Local<T>`: state the UI thread owns and mutates in place during ingest.
+//! `Local<T>`: state the UI thread owns and mutates in place.
 
-/// A value the UI thread owns, mutated in place.
+use crate::phase::{Lease, Marks};
+
+/// A value the UI thread owns, mutated in place: no lock, no atomic, no
+/// copy.
 ///
-/// No lock, no atomic, no copy. Its revision counts the edits, so a reader
-/// can tell whether it changed since it last looked; the frame's read
-/// edges and marks (S4) build on it.
-#[derive(Debug, Default)]
+/// A local lives in a state and is made with it (`StateCx::local`), which
+/// gives it its source id in the window. A phase reads it through its
+/// `Rd`, which records the reader; an edit pushes the id onto the window's
+/// [`Marks`], and the next propagation marks the readers. Outside the
+/// phases, [`Self::get`] reads it untracked with the window's [`Lease`].
+#[derive(Debug)]
 pub struct Local<T> {
     value: T,
+    src: u32,
     revision: u32,
 }
 
 impl<T> Local<T> {
-    /// A cell holding `value`, at revision 0.
-    pub const fn new(value: T) -> Self {
-        Self { value, revision: 0 }
+    /// A local with source id `src`, at revision 0.
+    pub(crate) const fn tracked(value: T, src: u32) -> Self {
+        Self {
+            value,
+            src,
+            revision: 0,
+        }
     }
 
-    /// The value.
-    pub const fn get(&self) -> &T {
+    /// Its source id in the window, as `Phases::reads` lists it.
+    pub const fn src(&self) -> u32 {
+        self.src
+    }
+
+    /// The value, for a tracked read that recorded its edge.
+    pub(crate) const fn value(&self) -> &T {
         &self.value
     }
 
-    /// Edits so far, wrapping.
-    pub const fn revision(&self) -> u32 {
+    /// The value, read untracked outside the phases.
+    pub const fn get(&self, _lease: &Lease<'_>) -> &T {
+        &self.value
+    }
+
+    /// Edits so far, wrapping, read untracked outside the phases.
+    pub const fn revision(&self, _lease: &Lease<'_>) -> u32 {
         self.revision
     }
 
-    /// Mutate the value in place; the revision moves on.
-    pub fn edit<R>(&mut self, edit: impl FnOnce(&mut T) -> R) -> R {
+    /// Mutate the value in place and mark its readers.
+    pub fn edit<R>(&mut self, marks: &mut Marks, edit: impl FnOnce(&mut T) -> R) -> R {
         self.revision = self.revision.wrapping_add(1);
+        marks.push(self.src);
         edit(&mut self.value)
     }
 
-    /// Replace the value unless it is equal; returns whether it changed.
-    pub fn set(&mut self, value: T) -> bool
+    /// Replace the value and mark its readers, unless it is equal; returns
+    /// whether it changed.
+    pub fn set(&mut self, marks: &mut Marks, value: T) -> bool
     where
         T: PartialEq,
     {
         if self.value == value {
             return false;
         }
-        self.edit(|old| *old = value);
+        self.edit(marks, |old| *old = value);
         true
     }
 }
@@ -51,16 +73,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn edits_move_the_revision_and_equal_sets_do_not() {
-        let mut rows = Local::new(vec![1, 2]);
-        rows.edit(|rows| rows.push(3));
+    fn edits_mark_and_equal_sets_do_not() {
+        let mut marks = Marks::new();
+        let mut rows = Local::tracked(vec![1, 2], 7);
+        rows.edit(&mut marks, |rows| rows.push(3));
         assert_eq!(
-            (rows.get().as_slice(), rows.revision()),
+            (rows.value().as_slice(), rows.revision),
             (&[1, 2, 3][..], 1)
         );
-        assert!(!rows.set(vec![1, 2, 3]));
-        assert_eq!(rows.revision(), 1);
-        assert!(rows.set(vec![4]));
-        assert_eq!((rows.get().as_slice(), rows.revision()), (&[4][..], 2));
+        assert!(!rows.set(&mut marks, vec![1, 2, 3]));
+        assert!(rows.set(&mut marks, vec![4]));
+        assert_eq!((rows.value().as_slice(), rows.revision), (&[4][..], 2));
+        assert_eq!(marks.srcs(), [7, 7]);
     }
 }

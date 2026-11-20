@@ -7,7 +7,8 @@
 //! The positive control plants one allocation in a measured region and
 //! sees it counted, so a zero is a reading, not a counter that never moves.
 
-use kui_core::cells::{Changes, Latest, Local, Rows, Shared, writer_waits};
+use kui_core::ab::CellStore;
+use kui_core::cells::{Changes, Latest, Rows, Shared, writer_waits};
 use kui_core::inbox::{Budget, Inbox, Overflow};
 use kui_counters::alloc::{Counting, Snapshot};
 
@@ -30,7 +31,6 @@ fn the_counter_counts_a_planted_allocation() {
 #[test]
 fn cell_stores_drains_and_reads_allocate_nothing() {
     let changes = Changes::new(64, || {});
-    let mut local = Local::new(vec![0_u32; 16]);
     let (latest, mut latest_tx) = Latest::new(&changes, (0.0_f64, 0_u64));
     let (shared, mut shared_tx) = Shared::new(&changes, vec![0_u32; 256]);
     let refill = |k: u32| {
@@ -43,12 +43,8 @@ fn cell_stores_drains_and_reads_allocate_nothing() {
     };
     let mut rows = Rows::new(&changes);
     let mut frame = |k: u32| {
-        local.edit(|values| values[0] = k);
-        assert_eq!(local.get()[0], k);
         latest_tx.store((f64::from(k), u64::from(k)));
-        assert_eq!(latest.get().1, u64::from(k));
         shared_tx.store_with(refill(k));
-        assert_eq!(shared.get()[255], k);
         rows.take(|_| {});
         assert_eq!(rows.shared(&shared)[0], k);
         assert_eq!(rows.latest(&latest).1, u64::from(k));
@@ -106,6 +102,23 @@ fn a_drain_of_4096_changed_cells_allocates_nothing_and_no_writer_waits() {
         }
     });
     assert_eq!((measured, writer_waits() - waits), (0, 0));
+}
+
+/// The timing check's `core/cell_store` frame: a local's edit and its
+/// mark, a store of each off-thread cell, an inbox burst, the drain and a
+/// read of each.
+#[test]
+fn the_cell_store_frame_allocates_nothing() {
+    let mut store = CellStore::new();
+    for k in 0..8 {
+        store.frame(k);
+    }
+    let measured = allocations(|| {
+        for k in 8..1_000 {
+            store.frame(k);
+        }
+    });
+    assert_eq!(measured, 0);
 }
 
 #[test]

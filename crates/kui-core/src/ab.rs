@@ -8,17 +8,21 @@
 
 use crate::cells::{Changes, Latest, LatestTx, Local, Rows, Shared, SharedTx};
 use crate::inbox::{Budget, Inbox, InboxTx, Overflow};
+use crate::phase::Marks;
 
 /// Ticks pushed and drained per [`CellStore`] frame.
 const BURST: u64 = 64;
 
 /// `core/cell_store`'s cells and frame.
 ///
-/// Per frame: a store and a read of each cell kind, one inbox burst of
-/// 64 ticks pushed and drained whole, and the changed bits taken.
-/// Writer and reader run on the calling thread, and the wake does nothing.
+/// Per frame: a store of each cell kind, one inbox burst of 64 ticks
+/// pushed, the window's drain (the changed bits taken and the rows
+/// captured), a read of each cell (the local's edit marked, the others
+/// from their rows), and the burst drained whole. Writer and reader run on
+/// the calling thread, and the wake does nothing.
 pub struct CellStore {
-    changes: Changes,
+    rows: Rows,
+    marks: Marks,
     local: Local<[u64; 4]>,
     latest: Latest<(f64, u64)>,
     latest_tx: LatestTx<(f64, u64)>,
@@ -34,12 +38,15 @@ impl CellStore {
     #[must_use]
     pub fn new() -> Self {
         let changes = Changes::new(64, || {});
-        let local = Local::new([0_u64; 4]);
+        // A local's source id starts past the cells' (a window's
+        // `Config::cells`).
+        let local = Local::tracked([0_u64; 4], 64);
         let (latest, latest_tx) = Latest::new(&changes, (0.0_f64, 0_u64));
         let (shared, shared_tx) = Shared::new(&changes, vec![0_u64; 64]);
         let (inbox, inbox_tx) = Inbox::new(&changes, 256, Overflow::Block);
         Self {
-            changes,
+            rows: Rows::new(&changes),
+            marks: Marks::new(),
             local,
             latest,
             latest_tx,
@@ -59,7 +66,8 @@ impl CellStore {
     #[inline]
     pub fn frame(&mut self, k: u64) -> u64 {
         let Self {
-            changes,
+            rows,
+            marks,
             local,
             latest,
             latest_tx,
@@ -69,24 +77,25 @@ impl CellStore {
             inbox_tx,
             sum,
         } = self;
-        local.edit(|value| value[0] = k);
-        *sum = sum.wrapping_add(local.get()[0]);
+        local.edit(marks, |value| value[0] = k);
         latest_tx.store((k as f64, k));
-        *sum = sum.wrapping_add(latest.get().1);
         shared_tx.store_with(|old| {
             let mut rows = old.unwrap_or_default();
             rows.clear();
             rows.resize(64, k);
             rows
         });
-        *sum = sum.wrapping_add(shared.get()[63]);
         for tick in 0..BURST {
             inbox_tx.push((k, tick)).expect("the inbox is open");
         }
-        changes.take(|id| *sum = sum.wrapping_add(id.index() as u64));
+        rows.take(|id| *sum = sum.wrapping_add(id.index() as u64));
+        *sum = sum.wrapping_add(local.value()[0]);
+        *sum = sum.wrapping_add(rows.latest(latest).1);
+        *sum = sum.wrapping_add(rows.shared(shared)[63]);
         inbox.drain(Budget::UNLIMITED, |(_, tick)| {
             *sum = sum.wrapping_add(*tick)
         });
+        marks.clear();
         *sum
     }
 }
