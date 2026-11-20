@@ -35,8 +35,11 @@
 //! nanoseconds cross a second. From an origin at an arbitrary point of its
 //! second, how often that happens followed the point: the idle tick read
 //! 1,102 to 1,129 instructions a refresh, a sawtooth with a period of one
-//! second of wall time, wherever the run started. From a whole second
-//! every run reads the same.
+//! second of wall time, wherever the run started. From a whole second the
+//! idle tick reads one count in nearly every run, and the pointer frame
+//! stays within about 0.02 % in nearly every run (kui-frame's own timing
+//! epoch is not aligned). A run that takes kernel work, under load, reads
+//! higher, with its cycle count.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -296,12 +299,13 @@ struct HeadlessSurface {
 }
 
 impl HeadlessSurface {
-    /// The first vsync after `at`.
+    /// The first vsync after `at`. In `u64` nanoseconds (584 years): a
+    /// 128-bit division would be a library call in every measured frame.
     fn vsync_after(&self, at: Instant) -> Instant {
-        let period = self.period.as_nanos().max(1);
-        let refreshes = at.saturating_duration_since(self.origin).as_nanos() / period + 1;
-        let since = u64::try_from(refreshes * period).unwrap_or(u64::MAX);
-        self.origin + Duration::from_nanos(since)
+        let nanos = |span: Duration| u64::try_from(span.as_nanos()).unwrap_or(u64::MAX);
+        let period = nanos(self.period).max(1);
+        let refreshes = nanos(at.saturating_duration_since(self.origin)) / period + 1;
+        self.origin + Duration::from_nanos(refreshes.saturating_mul(period))
     }
 }
 
