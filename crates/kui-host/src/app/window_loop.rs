@@ -59,9 +59,11 @@
 //! frame's start to its readiness for the present call (after the submit
 //! and the GPU sentinel, [`Presentation::ready`]); it includes the acquire's
 //! wait for a drawable, which starting earlier cannot shorten when a
-//! refresh frees the drawable. Cost per frame over the slot path: one
-//! decide, one reading (a scan of eight slots), one p95 update of a
-//! 64-sample window; no lock, no allocation.
+//! refresh frees the drawable. A sample above 4 times the window's median
+//! that arrives alone is left out ([`WorkEstimate`]). Cost per frame over
+//! the slot path: one decide, one reading (a scan of eight slots), one p95
+//! update of a 64-sample window (two sorts of at most 64 integers on the
+//! stack); no lock, no allocation.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -70,9 +72,9 @@ use kui_frame::link_thread::LinkControl;
 use kui_frame::timings::{FrameOutcome, FrameStage, FrameTimings, instant_from_stamp_ns, stamp_ns};
 use kui_frame::{
     ActivityState, Clock, ControlFlow, Decision, FrameDemand, FrameScheduler, GpuTerm, JoinedCosts,
-    LATCH_RESERVE, Lane, PaceCounts, PaceDecision, PaceDisplay, PaceReading, PaceStart, PacedFrame,
-    Pacer, Presented, Produce, RenderCost, SchedulerConfig, SchedulerEvent, SlotOutcome,
-    StageCostEstimator, StageCostJoin, SystemClock,
+    LATCH_RESERVE, Lane, MIN_STAGE_COST_SAMPLES, PaceCounts, PaceDecision, PaceDisplay,
+    PaceReading, PaceStart, PacedFrame, Pacer, Presented, Produce, RenderCost, STAGE_COST_WINDOW,
+    SchedulerConfig, SchedulerEvent, SlotOutcome, StageCostJoin, SystemClock,
 };
 
 use super::wake::{WakeReason, WakeSlot};
@@ -334,8 +336,9 @@ where
     presented: PresentedTimes,
     /// Times every frame while it has a display (module doc).
     pacer: Pacer,
-    /// The pacer's work estimate: each paced frame's start to its submit.
-    work: StageCostEstimator,
+    /// The pacer's work estimate: each paced frame's start to its
+    /// readiness for the present call.
+    work: WorkEstimate,
     #[cfg(feature = "metrics")]
     timings: Option<Arc<crate::metrics::window_timings::WindowTimings>>,
     /// The core asked for every slot at this iteration's registration read:
@@ -389,7 +392,7 @@ where
             cost_join: StageCostJoin::new(),
             presented: PresentedTimes::new(),
             pacer: Pacer::new(),
-            work: StageCostEstimator::new(PACED_WORK_SEED),
+            work: WorkEstimate::new(PACED_WORK_SEED),
             #[cfg(feature = "metrics")]
             timings: None,
             #[cfg(feature = "metrics")]
@@ -1078,6 +1081,89 @@ fn gpu_term(sample: GpuCostSample, budget: Duration) -> GpuTerm {
     }
 }
 
+/// A work sample above this many times the window's median is a spike.
+const WORK_SPIKE_RATIO: u64 = 4;
+
+/// The pacer's work estimate: the nearest-rank p95 of the last
+/// [`STAGE_COST_WINDOW`] paced frames' start to readiness for the present
+/// call, the seed until [`MIN_STAGE_COST_SAMPLES`] exist.
+///
+/// The pacer starts a frame this long before its call, and the frame holds
+/// its call for whatever it did not use: each ms over is a ms of input
+/// latency on every frame. So a sample above [`WORK_SPIKE_RATIO`] times the
+/// window's median that arrives alone (a stall, the window's first build)
+/// is left out of the p95, and one slow frame moves no later frame. Two in
+/// a row are a real cost step (a heavier scene): both count, so the
+/// estimate takes the step at the second. Cost per sample: a copy and two
+/// sorts of at most 64 integers on the stack; no allocation.
+#[derive(Clone, Debug)]
+struct WorkEstimate {
+    /// A ring: the oldest sample sits at `next` once the window is full.
+    samples_ns: [u64; STAGE_COST_WINDOW],
+    len: usize,
+    next: usize,
+    seed: Duration,
+    p95: Duration,
+}
+
+impl WorkEstimate {
+    const fn new(seed: Duration) -> Self {
+        Self {
+            samples_ns: [0; STAGE_COST_WINDOW],
+            len: 0,
+            next: 0,
+            seed,
+            p95: seed,
+        }
+    }
+
+    const fn p95(&self) -> Duration {
+        self.p95
+    }
+
+    fn record(&mut self, work: Duration) {
+        self.samples_ns[self.next] = u64::try_from(work.as_nanos()).unwrap_or(u64::MAX);
+        self.next = (self.next + 1) % STAGE_COST_WINDOW;
+        self.len = (self.len + 1).min(STAGE_COST_WINDOW);
+        self.p95 = self.estimate().unwrap_or(self.seed);
+    }
+
+    /// The p95 of the window without its lone spikes; `None` while seeded.
+    fn estimate(&self) -> Option<Duration> {
+        let len = self.len;
+        if len < MIN_STAGE_COST_SAMPLES {
+            return None;
+        }
+        let first = if len == STAGE_COST_WINDOW {
+            self.next
+        } else {
+            0
+        };
+        let mut ordered = [0_u64; STAGE_COST_WINDOW];
+        for (i, sample) in ordered[..len].iter_mut().enumerate() {
+            *sample = self.samples_ns[(first + i) % STAGE_COST_WINDOW];
+        }
+        let mut kept = ordered;
+        kept[..len].sort_unstable();
+        let limit = kept[len / 2].saturating_mul(WORK_SPIKE_RATIO);
+        let spike = |i: usize| ordered[i] > limit;
+        let mut n = 0;
+        for (i, sample) in ordered[..len].iter().enumerate() {
+            let alone = spike(i) && !(i > 0 && spike(i - 1)) && !(i + 1 < len && spike(i + 1));
+            if !alone {
+                kept[n] = *sample;
+                n += 1;
+            }
+        }
+        let kept = &mut kept[..n];
+        kept.sort_unstable();
+        // Nearest rank: the ceil(0.95 n)-th smallest; half the window at
+        // least is at or under its median, so `n` is never 0.
+        let rank = (95 * n).div_ceil(100).max(1);
+        kept.get(rank - 1).map(|ns| Duration::from_nanos(*ns))
+    }
+}
+
 /// Refreshes the loop waits, with frames still waiting for their presented
 /// readings, before it reads them with no frame: a reading comes one to
 /// three refreshes after its present.
@@ -1429,13 +1515,15 @@ mod tests {
     /// A paced frame's present call is held to its instant: the clock moves
     /// there, after `sentinel` (the GPU sentinel's commit, before the hold).
     /// `calls` holds each present's instant, `drawables` each count the
-    /// loop configured.
+    /// loop configured, `leads` each paced frame's start to its call and its
+    /// own work (start to ready; the steps before the submit take no time).
     struct FakePresenter {
         clock: Arc<ManualClock>,
         next_drawable: u64,
         fail: Vec<SlotOutcome>,
         slow_acquires: u32,
         sentinel: Duration,
+        leads: Vec<(Duration, Duration)>,
         presented: Vec<u64>,
         readings: Vec<DrawablePresented>,
         calls: Vec<Option<Instant>>,
@@ -1468,6 +1556,8 @@ mod tests {
             if let Some(call) = call_at {
                 self.clock.advance(self.sentinel);
                 ready = self.clock.now();
+                self.leads
+                    .push((call.saturating_duration_since(submitted), ready - submitted));
                 self.clock.set(call.max(ready));
             }
             self.calls.push(call_at);
@@ -1548,6 +1638,7 @@ mod tests {
                         fail: Vec::new(),
                         slow_acquires: 0,
                         sentinel: Duration::ZERO,
+                        leads: Vec::new(),
                         presented: Vec::new(),
                         readings: Vec::new(),
                         calls: Vec::new(),
@@ -1856,6 +1947,68 @@ mod tests {
             rig.paced_frame(x as f32);
         }
         assert_eq!(rig.window_loop.work.p95(), Duration::from_micros(300));
+    }
+
+    /// One slow frame moves no later frame: its sample, above 4 times the
+    /// window's median and alone, is left out of the work estimate, so from
+    /// the very next frame (K = 1: the estimate never takes the spike) each
+    /// frame's start-to-call lead is back within twice its own work. Two
+    /// slow frames in a row are a real cost step: the estimate takes it at
+    /// the second.
+    #[test]
+    fn one_slow_frame_is_left_out_of_the_work_estimate_and_two_in_a_row_are_a_step() {
+        const WORK: Duration = Duration::from_micros(300);
+        const SLOW: Duration = Duration::from_millis(4);
+        let mut rig = Rig::paced(DELL);
+        rig.window_loop.presenter.sentinel = WORK;
+        rig.settle();
+        for x in 0..10_u8 {
+            rig.paced_frame(f32::from(x));
+        }
+        assert_eq!(rig.window_loop.work.p95(), WORK);
+        rig.window_loop.presenter.sentinel = SLOW;
+        rig.paced_frame(10.0);
+        rig.window_loop.presenter.sentinel = WORK;
+        let after = rig.window_loop.presenter.leads.len();
+        for x in 11..16_u8 {
+            rig.paced_frame(f32::from(x));
+        }
+        let leads = &rig.window_loop.presenter.leads[after..];
+        assert_eq!(leads.len(), 5);
+        for &(lead, own) in leads {
+            assert!(lead <= own * 2, "lead {lead:?} for {own:?} of work");
+        }
+        rig.window_loop.presenter.sentinel = SLOW;
+        rig.paced_frame(16.0);
+        rig.paced_frame(17.0);
+        assert_eq!(rig.window_loop.work.p95(), SLOW, "a step is taken");
+        let (lead, _) = *rig.window_loop.presenter.leads.last().expect("a lead");
+        assert!(
+            lead < SLOW,
+            "the first slow frame of a step planned on the old estimate"
+        );
+        rig.window_loop.presenter.sentinel = WORK;
+        let (lead, own) = {
+            rig.paced_frame(18.0);
+            *rig.window_loop.presenter.leads.last().expect("a lead")
+        };
+        assert_eq!(
+            (lead, own),
+            (SLOW, WORK),
+            "the frame after a step plans on it"
+        );
+    }
+
+    /// The window's first build, however slow, is a lone spike: once the
+    /// estimate leaves its seed it leaves that sample out.
+    #[test]
+    fn a_slow_first_build_is_left_out_once_the_estimate_is_measured() {
+        let mut work = WorkEstimate::new(PACED_WORK_SEED);
+        work.record(Duration::from_millis(30));
+        for _ in 1..MIN_STAGE_COST_SAMPLES {
+            work.record(Duration::from_micros(200));
+        }
+        assert_eq!(work.p95(), Duration::from_micros(200));
     }
 
     /// A loop made with no display keeps the scheduler's slots until a
