@@ -3,7 +3,8 @@
 //! There is no present-mode or frame-latency flag: kui-host's window
 //! surface presents vsync'd (Fifo) on every display, with the drawables
 //! its pacer wants there (three on a fixed-rate display of 150 Hz or more,
-//! two elsewhere), and refuses a layer that does not read display sync on.
+//! two elsewhere; the `--drawables` window arm sets another count), and
+//! refuses a layer that does not read display sync on.
 //! KUI never tears (owner decision 2026-11-19).
 
 use std::path::PathBuf;
@@ -88,6 +89,29 @@ pub struct Args {
     /// Frames in each burst.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=1000))]
     pub burst_frames: u32,
+    /// Each burst changes the bars on every frame for this many ms instead
+    /// of `--burst-frames` frames (the rest-then-move scene: with
+    /// `--idle-burst-ms 2000 --burst-ms 2000`, 2 s still, then 2 s of a
+    /// change every refresh, repeated).
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=60_000))]
+    pub burst_ms: Option<u64>,
+    /// Each idle between bursts gets a jitter of 0 to one refresh period of
+    /// the window's display, drawn from a generator with this seed, so the
+    /// change falls at every phase of the refresh grid (without it each
+    /// idle counts from the last burst's start, which the pacer put on the
+    /// grid: the same phase every time).
+    #[arg(long)]
+    pub jitter_seed: Option<u64>,
+    /// A window arm, not the product: the layer gets this many drawables
+    /// whatever the pacer asks for (the pacer still plans for its own
+    /// count).
+    #[arg(long, value_parser = clap::value_parser!(u32).range(2..=3))]
+    pub drawables: Option<u32>,
+    /// A window arm, not the product: the link is never stopped once it
+    /// started, so the display link's preferred frame-rate range stays in
+    /// force through idle.
+    #[arg(long)]
+    pub keep_link: bool,
     /// How the first frame reaches the screen.
     #[arg(long, value_enum, default_value_t = FirstFrame::AsNow)]
     pub first_frame: FirstFrame,
@@ -127,6 +151,16 @@ impl Args {
         }
         if self.idle_burst_ms == Some(0) {
             return Err("--idle-burst-ms must be above 0".to_owned());
+        }
+        if self.idle_burst_ms.is_none() {
+            for (given, flag) in [
+                (self.burst_ms.is_some(), "--burst-ms"),
+                (self.jitter_seed.is_some(), "--jitter-seed"),
+            ] {
+                if given {
+                    return Err(format!("{flag} needs --idle-burst-ms"));
+                }
+            }
         }
         if self.name.is_empty() || self.name.contains(['/', '\\']) {
             return Err(format!("--name `{}` must be a plain file stem", self.name));

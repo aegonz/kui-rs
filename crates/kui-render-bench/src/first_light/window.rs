@@ -77,11 +77,15 @@ use kui_host::app::ui_thread::{
 };
 use kui_host::app::vsync_select::{DisplayFollower, WindowVsync, window_vsync_source};
 use kui_host::app::wake::WakeSlot;
-use kui_host::app::window_loop::{FrameContext, PaceNote, UiCore, WindowLoop, WindowLoopParts};
+use kui_host::app::window_loop::{
+    FrameContext, PaceNote, Present, UiCore, WindowLoop, WindowLoopParts,
+};
 use kui_host::event::{
     QueueWaker, WindowEvent as HostEvent, WindowEventTx, WindowGeometry, create_window_channel,
 };
-use kui_host::graphics::{SurfaceFrame, SurfaceOptions, WindowSurface};
+use kui_host::graphics::{
+    DrawablePresented, Presentation, SurfaceFrame, SurfaceOptions, WindowSurface,
+};
 use kui_host::input::InputEvent;
 use kui_host::window::display_info::WindowDisplay;
 use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, WindowRenderer};
@@ -166,6 +170,8 @@ struct Bridge {
 struct CountedLink {
     link: LinkHandle,
     bridge: Arc<Bridge>,
+    /// The `--keep-link` arm: a stop is ignored.
+    keep: bool,
 }
 
 impl LinkControl for CountedLink {
@@ -175,7 +181,9 @@ impl LinkControl for CountedLink {
     }
 
     fn stop(&self) {
-        self.link.stop();
+        if !self.keep {
+            self.link.stop();
+        }
     }
 
     fn arm_deadline(&self, at: Instant) {
@@ -192,6 +200,50 @@ impl LinkControl for CountedLink {
 
     fn tick_arrival(&self) -> TickArrival {
         self.link.tick_arrival()
+    }
+}
+
+/// The window's surface, with the `--drawables` arm: the layer keeps the
+/// arm's drawable count whatever the pacer asks for.
+struct ArmSurface {
+    surface: WindowSurface,
+    drawables: Option<u32>,
+}
+
+impl Present for ArmSurface {
+    type Target = SurfaceFrame;
+
+    fn acquire(&mut self) -> Result<(), SlotOutcome> {
+        Present::acquire(&mut self.surface)
+    }
+
+    fn present(
+        &mut self,
+        frame_id: Option<u64>,
+        call_at: Option<Instant>,
+        encode: impl FnOnce(&mut SurfaceFrame),
+    ) -> Result<Presentation, SlotOutcome> {
+        Present::present(&mut self.surface, frame_id, call_at, encode)
+    }
+
+    fn drop_acquired(&mut self) {
+        Present::drop_acquired(&mut self.surface);
+    }
+
+    fn resize(&mut self, width: u32, height: u32) {
+        Present::resize(&mut self.surface, width, height);
+    }
+
+    fn set_drawables(&mut self, drawables: u32) {
+        Present::set_drawables(&mut self.surface, self.drawables.unwrap_or(drawables));
+    }
+
+    fn frame_latency(&self) -> u32 {
+        Present::frame_latency(&self.surface)
+    }
+
+    fn drain_presented(&mut self, each: impl FnMut(DrawablePresented)) -> u64 {
+        Present::drain_presented(&mut self.surface, each)
     }
 }
 
@@ -482,6 +534,7 @@ impl App {
         let link = CountedLink {
             link: LinkThread::global().register(source, sink),
             bridge: Arc::clone(&self.bridge),
+            keep: self.args.keep_link,
         };
         (link, kind, follower)
     }
@@ -532,9 +585,9 @@ impl App {
         }));
         let display = Self::pace_display(&window, &monitor)?;
         // The pacer's drawables before the read-back (the loop configures
-        // them again when it follows the display).
+        // them again when it follows the display), or the arm's.
         surface
-            .set_drawables(display.drawables())
+            .set_drawables(self.args.drawables.unwrap_or(display.drawables()))
             .map_err(|error| error.to_string())?;
         let inner = window.inner_size();
         let layer = layer_readback(surface.surface());
@@ -589,7 +642,10 @@ impl App {
         let proxy = self.proxy.clone();
         let thread = WindowLoop::new(WindowLoopParts {
             core,
-            presenter: surface,
+            presenter: ArmSurface {
+                surface,
+                drawables: self.args.drawables,
+            },
             wake,
             events: events_rx,
             link: Box::new(link),
@@ -797,6 +853,9 @@ struct FirstLight {
     /// The pointer moves no frame has answered yet.
     input: Option<AnsweredInput>,
     bars: BarSchedule,
+    /// When the frame thread first saw the bars' next change due (the
+    /// host's wake for it), until the frame that takes it.
+    wake_ns: Option<u64>,
     /// The next frame applies everything (a FULL delta): the first, and
     /// any after a resize.
     full: bool,
@@ -831,7 +890,9 @@ impl FirstLight {
         // Room for every frame at 240 Hz and some: no reallocation while
         // the run is measured.
         let frames = Vec::with_capacity((args.seconds * 240.0) as usize + 4096);
-        let bars = BarSchedule::new(args.bars_ms, args.idle_burst_ms, args.burst_frames);
+        let bars = BarSchedule::new(args.bars_ms, args.idle_burst_ms, args.burst_frames)
+            .with_burst_span(args.burst_ms)
+            .with_jitter(args.jitter_seed, meta.pace_period_ns);
         Self {
             target: RetainedTarget::new(shared, width, height),
             window: WindowRenderer::new(shared, DemoScene::config()),
@@ -841,6 +902,7 @@ impl FirstLight {
             frames,
             input: None,
             bars,
+            wake_ns: None,
             full: true,
             allocs: Snapshot::default(),
             first_ns: 0,
@@ -958,6 +1020,7 @@ impl FirstLight {
                 "unjoined_readings": self.unjoined,
                 "link_starts": link_starts,
                 "link_ticks": link_ticks,
+                "scene": self.scene_json(),
                 "pacer": pacer,
                 "frame_thread_cpu": cpu,
                 "process_cpu": process_cpu,
@@ -991,6 +1054,21 @@ impl FirstLight {
             }),
         )?;
         backing
+    }
+
+    /// When the bars change, and the window arms in force.
+    fn scene_json(&self) -> serde_json::Value {
+        let args = &self.args;
+        json!({
+            "bars_ms": args.bars_ms,
+            "idle_burst_ms": args.idle_burst_ms,
+            "burst_frames": args.burst_frames,
+            "burst_ms": args.burst_ms,
+            "jitter_seed": args.jitter_seed,
+            "jitter_span_ns": args.jitter_seed.map(|_| self.meta.pace_period_ns),
+            "drawables_arm": args.drawables,
+            "keep_link_arm": args.keep_link,
+        })
     }
 
     /// The pacer's counts and state at the loop's end.
@@ -1105,7 +1183,11 @@ impl UiCore<SurfaceFrame> for FirstLight {
         if self.first_ns == 0 || self.ended() {
             return ControlFlow::Break;
         }
-        if self.bars.due(stamp_ns(now)) {
+        let now_ns = stamp_ns(now);
+        if self.bars.due(now_ns) {
+            if self.wake_ns.is_none() && self.bars.next_due_ns().is_some() {
+                self.wake_ns = Some(now_ns);
+            }
             return ControlFlow::Continue;
         }
         self.bars.next_due_ns().map_or(ControlFlow::Break, |due| {
@@ -1138,8 +1220,11 @@ impl UiCore<SurfaceFrame> for FirstLight {
         }
         if self.bars.due(start_ns) {
             self.scene.tick_bars(&mut self.delta);
-            self.bars.took(start_ns);
+            let took = self.bars.took(start_ns);
             record.bars = true;
+            record.demand_ns = took.demand_ns;
+            record.wake_ns = took.demand_ns.and(self.wake_ns.take());
+            record.burst_frame = took.burst_frame;
         }
         if self.full {
             self.scene.full(self.pointer, &mut self.delta);

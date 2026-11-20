@@ -561,6 +561,8 @@ fn flags_default_to_one_run_on_the_main_display() {
     assert_eq!(args.reach_ns(), 0);
     assert_eq!((args.size.width, args.size.height), (1512.0, 917.0));
     assert!(!args.allow_locked);
+    assert_eq!((args.burst_ms, args.jitter_seed), (None, None));
+    assert_eq!((args.drawables, args.keep_link), (None, false));
 }
 
 #[test]
@@ -587,8 +589,17 @@ fn every_flag_parses() {
         "--size",
         "800x600",
         "--allow-locked",
+        "--burst-ms",
+        "2000",
+        "--jitter-seed",
+        "7",
+        "--drawables",
+        "2",
+        "--keep-link",
     ])
     .unwrap();
+    assert_eq!((args.burst_ms, args.jitter_seed), (Some(2_000), Some(7)));
+    assert_eq!((args.drawables, args.keep_link), (Some(2), true));
     assert_eq!(args.display, Some(3));
     assert_eq!(args.duration(), std::time::Duration::from_mins(1));
     assert_eq!(
@@ -633,6 +644,12 @@ fn bad_flags_are_refused() {
         &["--name", ""],
         &["--display", "main"],
         &["--fullscreen"],
+        // The burst's span and the idle's jitter shape idle bursts only.
+        &["--burst-ms", "2000"],
+        &["--jitter-seed", "1"],
+        &["--idle-burst-ms", "2000", "--burst-ms", "0"],
+        &["--drawables", "1"],
+        &["--drawables", "4"],
     ] {
         assert!(parse(bad).is_err(), "{bad:?} parsed");
     }
@@ -690,6 +707,85 @@ fn idle_bursts_run_their_frames_then_idle() {
     single.took(1_000 * MS);
     assert!(!single.due(1_001 * MS));
     assert_eq!(single.next_due_ns(), Some(2_000 * MS));
+}
+
+#[test]
+fn each_change_reports_its_demand_and_its_place_in_the_burst() {
+    let mut bars = BarSchedule::new(50, Some(1_000), 2);
+    bars.start(0);
+    // The frame after idle answers the idle's end; the next one in the
+    // burst follows it, with no demand of its own.
+    let first = bars.took(1_003 * MS);
+    assert_eq!(
+        (first.demand_ns, first.burst_frame),
+        (Some(1_000 * MS), Some(0))
+    );
+    let second = bars.took(1_011 * MS);
+    assert_eq!((second.demand_ns, second.burst_frame), (None, Some(1)));
+    assert_eq!(bars.took(2_015 * MS).burst_frame, Some(0));
+    // A periodic change answers its period, and has no burst.
+    let mut periodic = BarSchedule::new(50, None, 1);
+    periodic.start(0);
+    let took = periodic.took(52 * MS);
+    assert_eq!((took.demand_ns, took.burst_frame), (Some(50 * MS), None));
+}
+
+#[test]
+fn a_burst_of_a_span_takes_every_frame_until_the_span_ends() {
+    let mut bars = BarSchedule::new(50, Some(2_000), 1).with_burst_span(Some(2_000));
+    bars.start(0);
+    assert_eq!(bars.next_due_ns(), Some(2_000 * MS));
+    let mut at = 2_000 * MS;
+    let mut frames = 0;
+    while bars.due(at) {
+        assert_eq!(bars.took(at).burst_frame, Some(frames));
+        frames += 1;
+        at += 8 * MS;
+    }
+    // 2 s of 8 ms frames: the frames started before the span's end, and
+    // the first at or after it.
+    assert_eq!(frames, 251);
+    assert_eq!(
+        bars.next_due_ns(),
+        Some(2_000 * MS + 250 * 8 * MS + 2_000 * MS)
+    );
+    // Without the span the count holds.
+    let mut counted = BarSchedule::new(50, Some(2_000), 3).with_burst_span(None);
+    counted.start(0);
+    for _ in 0..3 {
+        counted.took(2_000 * MS);
+    }
+    assert!(!counted.due(2_001 * MS));
+}
+
+#[test]
+fn a_jittered_idle_falls_at_every_phase_of_the_period() {
+    const T: u64 = 6_057_708;
+    let gaps = |seed| {
+        let mut bars = BarSchedule::new(50, Some(250), 1).with_jitter(seed, T);
+        bars.start(0);
+        let mut start = 0;
+        let mut phases = Vec::new();
+        for _ in 0..400 {
+            let due = bars.next_due_ns().unwrap();
+            phases.push((due - start - 250 * MS) * 8 / T);
+            // The pacer starts each frame on the grid: whole periods.
+            start = due.div_ceil(T) * T;
+            bars.took(start);
+        }
+        phases
+    };
+    // Every eighth of the period is drawn, each about as often.
+    let phases = gaps(Some(42));
+    for eighth in 0..8 {
+        let n = phases.iter().filter(|p| **p == eighth).count();
+        assert!((30..=70).contains(&n), "eighth {eighth}: {n} of 400");
+    }
+    // The seed fixes the draw; another seed draws another.
+    assert_eq!(gaps(Some(42)), phases);
+    assert_ne!(gaps(Some(43)), phases);
+    // Without a seed the idle is exact: the old, phase-locked scene.
+    assert!(gaps(None).iter().all(|p| *p == 0));
 }
 
 // ---- the scene through the renderer -----------------------------------

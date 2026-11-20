@@ -147,6 +147,18 @@ pub struct FrameRecord {
     pub own_allocs: u64,
     /// The frame changed the bars.
     pub bars: bool,
+    /// When the bar change it answers fell due (the scene's demand): the
+    /// idle's end for a burst's first frame, the period's for a periodic
+    /// change; `None` inside a burst and for a frame that changed no bars.
+    pub demand_ns: Option<u64>,
+    /// When the frame thread first saw that demand due: the clock sample
+    /// of the window loop's first iteration at or after it (the host's
+    /// wake). With `demand_ns` only.
+    pub wake_ns: Option<u64>,
+    /// The frame's place in its burst of bar changes (0: the frame after
+    /// idle); `None` on a periodic schedule and for a frame that changed
+    /// no bars.
+    pub burst_frame: Option<u32>,
     /// The pacer's plan (kui-host's paced window loop): the refresh it
     /// targets, its present call and the reserve m it was called with.
     pub pace_target_ns: Option<u64>,
@@ -188,6 +200,9 @@ impl FrameRecord {
             allocs: 0,
             own_allocs: 0,
             bars: false,
+            demand_ns: None,
+            wake_ns: None,
+            burst_frame: None,
             pace_target_ns: None,
             pace_call_ns: None,
             pace_m_ns: None,
