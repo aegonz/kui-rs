@@ -20,8 +20,13 @@
 //! cell's address, which the weak hold keeps from being reused while the
 //! row names it.
 //!
-//! A table reads only its own window's cells; a cell read by several
-//! windows needs a bit in each (S4).
+//! A change set has one table, and a table reads only its own set's cells;
+//! a cell read by several windows needs a bit in each.
+//!
+//! The drain holds each changed cell for the instant of its capture. If the
+//! cell's last other handle is dropped in that instant, the cell is freed
+//! on the UI thread, inside the drain: its values are dropped and its id is
+//! returned under the change set's lock.
 
 use std::cell::Cell;
 use std::sync::{Arc, Weak};
@@ -76,7 +81,13 @@ impl<T: Send + Sync + 'static> Capture for shared::Inner<T> {
 
 impl Rows {
     /// A table for the cells of `changes`, the window's change set.
+    ///
+    /// # Panics
+    ///
+    /// If another table reads `changes`: its drain would take the bits
+    /// this one needs, and this one's claims would never move.
     pub fn new(changes: &Changes) -> Self {
+        assert!(changes.attach_rows(), "a change set has one row table");
         Self {
             changes: changes.clone(),
             rows: (0..changes.capacity()).map(|_| Row::default()).collect(),
@@ -169,6 +180,7 @@ impl Drop for Rows {
                 cell.release(row.words.get_mut());
             }
         }
+        self.changes.detach_rows();
     }
 }
 
@@ -291,6 +303,16 @@ mod tests {
             });
         }
         assert!(handed_back.contains(&0), "{handed_back:?}");
+    }
+
+    #[test]
+    #[should_panic(expected = "a change set has one row table")]
+    fn a_second_table_over_one_change_set_is_refused() {
+        let changes = Changes::new(8, || {});
+        // A table may replace one that is gone.
+        drop(Rows::new(&changes));
+        let _rows = Rows::new(&changes);
+        let _second = Rows::new(&changes);
     }
 
     #[test]

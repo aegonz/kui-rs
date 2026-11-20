@@ -7,7 +7,8 @@
 //! cargo test --locked --release -p kui-core --test push_cost -- --ignored --nocapture
 //! ```
 
-use std::hint::black_box;
+use std::hint::{black_box, spin_loop};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use kui_core::cells::{Changes, Latest, Rows, Shared};
@@ -147,4 +148,94 @@ fn drain_costs() {
         let read = start.elapsed().as_secs_f64() * 1e9 / (100 * cells) as f64;
         println!("cells {cells}: {read:.1} ns a read from its row");
     }
+}
+
+/// The drain's bar as the app meets it: all 4,096 cells stored by a feed
+/// thread, so each cell's line comes from another core. Two sets: half
+/// one-word `Latest` and half `Shared`; and four-word `Latest`s, which take
+/// the sequence lock. The median of 300 drains.
+#[test]
+#[ignore = "a timing reading; run with --ignored in release"]
+fn drain_costs_with_a_feed_thread() {
+    let changes = Changes::new(4_096, || {});
+    let (latest, mut latest_tx): (Vec<_>, Vec<_>) =
+        (0..2_048).map(|_| Latest::new(&changes, u64::MAX)).unzip();
+    let (shared, mut shared_tx): (Vec<_>, Vec<_>) = (0..2_048)
+        .map(|_| Shared::new(&changes, [u64::MAX; 8]))
+        .unzip();
+    let mixed = drain_with_a_feed(
+        &changes,
+        |rows| {
+            for (latest, shared) in latest.iter().zip(&shared) {
+                black_box(rows.latest(latest) ^ rows.shared(shared)[7]);
+            }
+        },
+        |k| {
+            for tx in &mut latest_tx {
+                tx.store(k);
+            }
+            for tx in &mut shared_tx {
+                tx.store([k; 8]);
+            }
+        },
+    );
+    let changes = Changes::new(4_096, || {});
+    let (wide, mut wide_tx): (Vec<_>, Vec<_>) = (0..4_096)
+        .map(|_| Latest::new(&changes, [u64::MAX; 4]))
+        .unzip();
+    let four_words = drain_with_a_feed(
+        &changes,
+        |rows| {
+            for cell in &wide {
+                black_box(rows.latest(cell));
+            }
+        },
+        |k| {
+            for tx in &mut wide_tx {
+                tx.store([k; 4]);
+            }
+        },
+    );
+    println!(
+        "4,096 cells all changed by a feed thread, us a drain (median of 300): \
+         one-word Latest + Shared {mixed:.2}, four-word Latest {four_words:.2}"
+    );
+}
+
+/// The median time of 300 drains of `changes`, each after `store_all`
+/// stored every cell on another thread.
+fn drain_with_a_feed(
+    changes: &Changes,
+    first_reads: impl Fn(&Rows),
+    mut store_all: impl FnMut(u64) + Send,
+) -> f64 {
+    const DRAINS: u64 = 300;
+    let mut rows = Rows::new(changes);
+    first_reads(&rows);
+    let (asked, stored) = (&AtomicU64::new(0), &AtomicU64::new(0));
+    let mut drains = Vec::with_capacity(DRAINS as usize);
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            for round in 1..=DRAINS {
+                while asked.load(Ordering::Acquire) != round {
+                    spin_loop();
+                }
+                store_all(round);
+                stored.store(round, Ordering::Release);
+            }
+        });
+        for round in 1..=DRAINS {
+            asked.store(round, Ordering::Release);
+            while stored.load(Ordering::Acquire) != round {
+                spin_loop();
+            }
+            let start = Instant::now();
+            let mut reported = 0;
+            rows.take(|_| reported += 1);
+            drains.push(start.elapsed().as_secs_f64() * 1e6);
+            assert_eq!(reported, changes.capacity());
+        }
+    });
+    drains.sort_by(f64::total_cmp);
+    drains[drains.len() / 2]
 }
