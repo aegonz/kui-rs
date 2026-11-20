@@ -220,19 +220,53 @@ impl DemoScene {
     }
 }
 
-/// When the bars change: every `bars_ms`, or in bursts of `frames`
-/// consecutive frames `idle_ms` apart (isolated frames after idle).
-/// Times are ns on any one clock.
+/// When the bars change: every `bars_ms`, or in bursts `idle_ms` apart of
+/// `frames` consecutive frames or of every frame for `span_ms` (frames
+/// after idle; rest then move). Times are ns on any one clock.
+///
+/// The idle before a burst counts from the previous burst's last start,
+/// so without jitter the change falls at the same phase of the display's
+/// refresh grid every time: a fixed demand-to-start by construction. A
+/// seeded jitter of 0 to `span` (one refresh period) added to each idle
+/// spreads that phase over the whole period.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BarSchedule {
     every_ns: u64,
     /// The idle between bursts and the frames in each.
-    burst: Option<(u64, u32)>,
+    burst: Option<Burst>,
     /// When the bars are next due; `None` before [`Self::start`] and when
     /// they never change.
     next_ns: Option<u64>,
     /// Frames left in the burst under way.
     left: u32,
+    /// The burst under way ends with the first frame at or after this
+    /// (a burst of `span_ns`).
+    until_ns: Option<u64>,
+    /// Frames the burst under way has taken.
+    taken: u32,
+    /// The idle's jitter: its span and the generator's state.
+    jitter: Option<(u64, u64)>,
+}
+
+/// A burst schedule's shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Burst {
+    idle_ns: u64,
+    frames: u32,
+    /// Every frame for this long instead of `frames` frames.
+    span_ns: Option<u64>,
+}
+
+/// What a frame that changed the bars answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Took {
+    /// When the change it answers fell due: the idle's end for a burst's
+    /// first frame, the period's for a periodic change; `None` inside a
+    /// burst, whose frames follow one another.
+    pub demand_ns: Option<u64>,
+    /// Its place in its burst (0: the frame after idle); `None` on a
+    /// periodic schedule.
+    pub burst_frame: Option<u32>,
 }
 
 impl BarSchedule {
@@ -241,19 +275,53 @@ impl BarSchedule {
         Self {
             every_ns: bars_ms * 1_000_000,
             burst: match idle_burst_ms {
-                Some(idle) => Some((idle * 1_000_000, burst_frames)),
+                Some(idle) => Some(Burst {
+                    idle_ns: idle * 1_000_000,
+                    frames: burst_frames,
+                    span_ns: None,
+                }),
                 None => None,
             },
             next_ns: None,
             left: 0,
+            until_ns: None,
+            taken: 0,
+            jitter: None,
         }
+    }
+
+    /// Each burst takes every frame for `span_ms` instead of a count of
+    /// frames (no change on a periodic schedule).
+    #[must_use]
+    pub const fn with_burst_span(mut self, span_ms: Option<u64>) -> Self {
+        if let (Some(burst), Some(span)) = (self.burst.as_mut(), span_ms) {
+            burst.span_ns = Some(span * 1_000_000);
+        }
+        self
+    }
+
+    /// Each idle gets a jitter of 0 to `span_ns` (exclusive) drawn from a
+    /// generator seeded with `seed` (no change on a periodic schedule, nor
+    /// with a zero span).
+    #[must_use]
+    pub const fn with_jitter(mut self, seed: Option<u64>, span_ns: u64) -> Self {
+        if let Some(seed) = seed
+            && span_ns > 0
+        {
+            // A xorshift state is never zero: each seed but one maps to a
+            // state of its own.
+            const MIX: u64 = 0x2545_f491_4f6c_dd1d;
+            let state = if seed == MIX { MIX } else { seed ^ MIX };
+            self.jitter = Some((span_ns, state));
+        }
+        self
     }
 
     /// Start at `now_ns`: the bars are first due one period (or one idle)
     /// later.
     pub fn start(&mut self, now_ns: u64) {
         self.next_ns = match self.burst {
-            Some((idle, _)) => Some(now_ns + idle),
+            Some(burst) => Some(now_ns + burst.idle_ns + self.jitter_ns()),
             None => (self.every_ns > 0).then_some(now_ns + self.every_ns),
         };
     }
@@ -263,22 +331,38 @@ impl BarSchedule {
         self.left > 0 || self.next_ns.is_some_and(|next| now_ns >= next)
     }
 
-    /// When the render thread must wake for the bars, if no tick wakes it
-    /// first; `None` inside a burst, which the link's ticks drive.
+    /// When the render thread must wake for the bars, if nothing wakes it
+    /// first; `None` inside a burst, whose frames follow one another.
     pub const fn next_due_ns(&self) -> Option<u64> {
         if self.left > 0 { None } else { self.next_ns }
     }
 
-    /// A frame at `now_ns` changed the bars.
-    pub fn took(&mut self, now_ns: u64) {
+    /// A frame at `now_ns` changed the bars: what it answered.
+    pub fn took(&mut self, now_ns: u64) -> Took {
+        let demand_ns = self.next_due_ns();
         match self.burst {
-            Some((idle, frames)) => {
+            Some(burst) => {
                 if self.left == 0 {
-                    self.left = frames;
+                    self.left = if burst.span_ns.is_some() {
+                        u32::MAX
+                    } else {
+                        burst.frames
+                    };
+                    self.until_ns = burst.span_ns.map(|span| now_ns + span);
+                    self.taken = 0;
                 }
+                let burst_frame = self.taken;
+                self.taken += 1;
                 self.left -= 1;
+                if self.until_ns.is_some_and(|until| now_ns >= until) {
+                    self.left = 0;
+                }
                 if self.left == 0 {
-                    self.next_ns = Some(now_ns + idle);
+                    self.next_ns = Some(now_ns + burst.idle_ns + self.jitter_ns());
+                }
+                Took {
+                    demand_ns,
+                    burst_frame: Some(burst_frame),
                 }
             }
             None => {
@@ -287,8 +371,24 @@ impl BarSchedule {
                         *next += self.every_ns;
                     }
                 }
+                Took {
+                    demand_ns,
+                    burst_frame: None,
+                }
             }
         }
+    }
+
+    /// The next idle's jitter (0 without one): xorshift64, then the
+    /// remainder by the span.
+    fn jitter_ns(&mut self) -> u64 {
+        let Some((span, state)) = self.jitter.as_mut() else {
+            return 0;
+        };
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state % *span
     }
 }
 
