@@ -40,12 +40,9 @@
 //!   per-target rule cannot read. A full `--update-baseline` replaces it
 //!   only on a host whose `uname -sm` equals that field.
 //!
-//! `cargo perfcheck app` gates one kui-perf-harness run (`app_gate`), and
 //! `cargo perfcheck verify-baseline` validates a committed baseline.
 //!
 //! Run from the workspace root via the alias `cargo perfcheck`.
-
-mod app_gate;
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -91,10 +88,6 @@ struct Args {
     #[arg(long)]
     filter: Option<String>,
 
-    /// Run a curated subset (about one minute) instead of the full suite.
-    #[arg(long)]
-    quick: bool,
-
     /// Replace the selected baseline entries with this run. Needs
     /// KUI_PERFCHECK_CALIBRATION_ID, and runs a second allocation pass to
     /// mark nondeterministic entries advisory. Refused on another target; a
@@ -133,48 +126,6 @@ struct Args {
 
 #[derive(Subcommand, Debug)]
 enum PerfSubcommand {
-    /// Run a perf harness and gate its `kui_perf_schema::AppReport` against
-    /// an app baseline.
-    App {
-        /// Scene to drive (passed to harness `--scene`).
-        #[arg(long, default_value = "chart_grid_stress")]
-        scene: String,
-
-        /// Driver mode (passed to harness `--mode`).
-        #[arg(long, default_value = "offscreen")]
-        mode: String,
-
-        /// Frame count to capture (passed to harness `--frames`).
-        #[arg(long, default_value = "600")]
-        frames: u64,
-
-        /// Path to the app baseline.
-        #[arg(long, default_value = "crates/kui/benches/app-baseline.json")]
-        app_baseline: PathBuf,
-
-        /// Replace the app baseline with this run. Needs
-        /// KUI_PERFCHECK_CALIBRATION_ID, and the harness report must record
-        /// the same calibration ID. A pre-schema baseline is replaced only
-        /// on the host (`uname -sm`) it records.
-        #[arg(long)]
-        update_baseline: bool,
-
-        /// Acknowledge a non-baseline host: hide timing rows.
-        #[arg(long)]
-        host_override: bool,
-
-        /// Cargo bin to invoke for the harness.
-        #[arg(long, default_value = "kui-perf-harness")]
-        harness_bin: String,
-
-        /// Cargo package containing the harness bin.
-        #[arg(long, default_value = "kui-perf-harness")]
-        harness_package: String,
-
-        /// Cargo features for the harness bin (comma-separated).
-        #[arg(long, default_value = "")]
-        harness_features: String,
-    },
     /// Validate a committed Criterion baseline against the listed benchmarks.
     ///
     /// A baseline is per target. On a host of another target (target
@@ -208,20 +159,6 @@ const C_YELLOW: &str = "\x1b[33m";
 const C_GREEN: &str = "\x1b[32m";
 const C_DIM: &str = "\x1b[2m";
 const C_RESET: &str = "\x1b[0m";
-
-/// Benchmark filters of `--quick`: one signal per subsystem in about one
-/// minute, joined into one Criterion regex.
-const QUICK_FILTERS: &[&str] = &[
-    "^frame_steady_state/virtual_grid/vertical_scroll$",
-    "^frame_steady_state/table/active_scrollbar_drag$",
-    "^frame_steady_state/table/tile_publication$",
-    "^frame_steady_state/overlay/visible_modal$",
-    "keyed_list_churn/window/50",
-    "layout_dirty_path",
-    "hit_test_deep_path",
-    "render_steady_state",
-    "arc_clone_churn",
-];
 
 // ---------------------------------------------------------------------------
 // Parsing
@@ -436,12 +373,6 @@ fn list_bench_ids(
         ids.insert(id);
     }
     Ok(ids)
-}
-
-fn effective_filter(filter: Option<&str>, quick: bool) -> Option<String> {
-    filter
-        .map(str::to_owned)
-        .or_else(|| quick.then(|| QUICK_FILTERS.join("|")))
 }
 
 // ---------------------------------------------------------------------------
@@ -694,7 +625,7 @@ struct GateRun<'a> {
 fn run_criterion_gate(args: &Args) -> Result<()> {
     let calibration_id = calibration_id_from_env();
     validate_run_policy(args, calibration_id.as_deref())?;
-    let filter = effective_filter(args.filter.as_deref(), args.quick);
+    let filter = args.filter.as_deref();
     let loaded = load_bench_baseline(&args.baseline, args.update_baseline && filter.is_none())?;
     let current = CaptureIdentity::detect(
         "bench",
@@ -724,7 +655,7 @@ fn run_criterion_gate(args: &Args) -> Result<()> {
     }
     eprintln!("{C_DIM}listing benchmarks...{C_RESET}");
     let universe = list_bench_ids(&targets, &args.features, None)?;
-    let selected = match filter.as_deref() {
+    let selected = match filter {
         Some(filter) => list_bench_ids(&targets, &args.features, Some(filter))?,
         None => universe.clone(),
     };
@@ -749,7 +680,7 @@ fn run_criterion_gate(args: &Args) -> Result<()> {
         &args.features,
         &args.cargo_args,
         invocation,
-        filter.as_deref(),
+        filter,
     )?;
     let observations = parse_observations(&stdout, &stderr)?;
     let selection = BenchSelection {
@@ -772,7 +703,7 @@ fn run_criterion_gate(args: &Args) -> Result<()> {
     if args.update_baseline {
         let run = GateRun {
             targets: &targets,
-            filter: filter.as_deref(),
+            filter,
             baseline: loaded.baseline.as_ref(),
             observations: &observations,
             selection: &selection,
@@ -1097,28 +1028,6 @@ fn verify_baseline(
 fn main() -> Result<()> {
     let args = Args::parse();
     match &args.command {
-        Some(PerfSubcommand::App {
-            scene,
-            mode,
-            frames,
-            app_baseline,
-            update_baseline,
-            host_override,
-            harness_bin,
-            harness_package,
-            harness_features,
-        }) => app_gate::run(&app_gate::AppGateArgs {
-            scene,
-            mode,
-            frames: *frames,
-            app_baseline,
-            update_baseline: *update_baseline,
-            host_override: *host_override,
-            harness_bin,
-            harness_package,
-            harness_features,
-            calibration_id: calibration_id_from_env(),
-        }),
         Some(PerfSubcommand::VerifyBaseline {
             baseline,
             filter,
@@ -1319,31 +1228,6 @@ mod tests {
             target_features(&["b".to_owned(), "a".to_owned()], " a, c ,"),
             ["a", "b", "c"]
         );
-    }
-
-    #[test]
-    fn quick_mode_selects_only_the_framework_representatives() {
-        let framework_filters: Vec<&str> = QUICK_FILTERS
-            .iter()
-            .copied()
-            .filter(|filter| filter.contains("frame_steady_state"))
-            .collect();
-        assert_eq!(
-            framework_filters,
-            [
-                "^frame_steady_state/virtual_grid/vertical_scroll$",
-                "^frame_steady_state/table/active_scrollbar_drag$",
-                "^frame_steady_state/table/tile_publication$",
-                "^frame_steady_state/overlay/visible_modal$",
-            ]
-        );
-    }
-
-    #[test]
-    fn an_explicit_filter_wins_over_quick() {
-        assert_eq!(effective_filter(Some("x"), true).as_deref(), Some("x"));
-        assert_eq!(effective_filter(None, true), Some(QUICK_FILTERS.join("|")));
-        assert_eq!(effective_filter(None, false), None);
     }
 
     #[test]
@@ -1680,7 +1564,12 @@ mod tests {
     fn a_baseline_for_another_target_is_not_comparable() {
         let baseline = fixture_baseline();
         let linux = linux_host(&baseline);
-        let checks: [&[&str]; 4] = [&[], &["--alloc-only"], &["--host-override"], &["--quick"]];
+        let checks: [&[&str]; 4] = [
+            &[],
+            &["--alloc-only"],
+            &["--host-override"],
+            &["--filter", "x"],
+        ];
         for flags in checks {
             let foreign = check_gate_target(&parse_args(flags), Some(&baseline), &linux)
                 .expect("a check run on another target is not refused")
