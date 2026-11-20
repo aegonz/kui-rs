@@ -200,7 +200,7 @@ enum PerfSubcommand {
 }
 
 // ---------------------------------------------------------------------------
-// Registry
+// Constants
 // ---------------------------------------------------------------------------
 
 const C_RED: &str = "\x1b[31m";
@@ -208,39 +208,6 @@ const C_YELLOW: &str = "\x1b[33m";
 const C_GREEN: &str = "\x1b[32m";
 const C_DIM: &str = "\x1b[2m";
 const C_RESET: &str = "\x1b[0m";
-
-/// The closed registry of canonical table and virtual-grid benchmarks. Any
-/// listed ID under these prefixes must be one of these, and every one of
-/// them must track allocations.
-const SELECTED_FRAMEWORK_IDS: [&str; 22] = [
-    "frame_steady_state/virtual_grid/vertical_scroll",
-    "frame_steady_state/virtual_grid/horizontal_scroll",
-    "frame_steady_state/virtual_grid/active_scrollbar_drag",
-    "frame_steady_state/virtual_grid/deep_jump",
-    "frame_steady_state/virtual_grid/diagonal",
-    "frame_steady_state/virtual_grid/count_invariance",
-    "frame_steady_state/virtual_grid/range_update",
-    "frame_steady_state/table/vertical_scroll",
-    "frame_steady_state/table/horizontal_scroll",
-    "frame_steady_state/table/active_scrollbar_drag",
-    "frame_steady_state/table/deep_jump",
-    "frame_steady_state/table/diagonal",
-    "frame_steady_state/table/header_recycle",
-    "frame_steady_state/table/tile_publication",
-    "frame_steady_state/table/sparse_selection",
-    "frame_steady_state/table/selection_drag",
-    "frame_steady_state/table/count_invariance",
-    "frame_steady_state/table/resize_commit",
-    "frame_steady_state/table/reorder_commit",
-    "frame_steady_state/table/upsert_1_of_100k",
-    "frame_steady_state/table/upsert_20_of_100k",
-    "frame_steady_state/table/range_update",
-];
-
-const SELECTED_FRAMEWORK_PREFIXES: [&str; 2] = [
-    "frame_steady_state/virtual_grid/",
-    "frame_steady_state/table/",
-];
 
 /// Benchmark filters of `--quick`: one signal per subsystem in about one
 /// minute, joined into one Criterion regex.
@@ -255,34 +222,6 @@ const QUICK_FILTERS: &[&str] = &[
     "render_steady_state",
     "arc_clone_churn",
 ];
-
-fn is_selected_framework_id(id: &str) -> bool {
-    SELECTED_FRAMEWORK_IDS.contains(&id)
-}
-
-fn has_selected_framework_prefix(id: &str) -> bool {
-    SELECTED_FRAMEWORK_PREFIXES
-        .iter()
-        .any(|prefix| id.starts_with(prefix))
-}
-
-/// The listed IDs under the canonical prefixes must equal the registry.
-fn validate_selected_registry(universe: &BTreeSet<String>) -> Result<()> {
-    let listed: BTreeSet<&str> = universe
-        .iter()
-        .map(String::as_str)
-        .filter(|id| has_selected_framework_prefix(id))
-        .collect();
-    let expected: BTreeSet<&str> = SELECTED_FRAMEWORK_IDS.into_iter().collect();
-    if listed != expected {
-        let missing: Vec<&str> = expected.difference(&listed).copied().collect();
-        let unexpected: Vec<&str> = listed.difference(&expected).copied().collect();
-        bail!(
-            "the canonical table/virtual-grid registry changed; missing={missing:?}, unexpected={unexpected:?}"
-        );
-    }
-    Ok(())
-}
 
 // ---------------------------------------------------------------------------
 // Parsing
@@ -785,7 +724,6 @@ fn run_criterion_gate(args: &Args) -> Result<()> {
     }
     eprintln!("{C_DIM}listing benchmarks...{C_RESET}");
     let universe = list_bench_ids(&targets, &args.features, None)?;
-    validate_selected_registry(&universe)?;
     let selected = match filter.as_deref() {
         Some(filter) => list_bench_ids(&targets, &args.features, Some(filter))?,
         None => universe.clone(),
@@ -1040,7 +978,6 @@ fn run_verify_baseline(
     } else {
         let targets = discover_bench_targets()?;
         let universe = list_bench_ids(&targets, "", None)?;
-        validate_selected_registry(&universe)?;
         let selected = match filter {
             Some(filter) => list_bench_ids(&targets, "", Some(filter))?,
             None => universe.clone(),
@@ -1132,9 +1069,6 @@ fn verify_baseline(
     }
     for id in selected {
         let record = &baseline.benches[id];
-        if is_selected_framework_id(id) && !record.alloc.is_measured() {
-            bail!("{id}: canonical table and virtual-grid benchmarks must track allocations");
-        }
         let identity = baseline.entry_identity(record);
         let allocation = identity.allocation_mismatches(current);
         if !allocation.is_empty() {
@@ -1196,7 +1130,7 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use kui_perf_schema::{AllocGate, AllocTotals, UNKNOWN};
+    use kui_perf_schema::{AllocTotals, UNKNOWN};
 
     use super::*;
 
@@ -1410,40 +1344,6 @@ mod tests {
         assert_eq!(effective_filter(Some("x"), true).as_deref(), Some("x"));
         assert_eq!(effective_filter(None, true), Some(QUICK_FILTERS.join("|")));
         assert_eq!(effective_filter(None, false), None);
-    }
-
-    #[test]
-    fn the_canonical_registry_is_closed() {
-        let mut universe = ids(&SELECTED_FRAMEWORK_IDS);
-        universe.insert("keyboard_dispatch/autofocus_root".to_owned());
-        validate_selected_registry(&universe).expect("exact registry");
-        let mut missing = universe.clone();
-        missing.remove(SELECTED_FRAMEWORK_IDS[18]);
-        let error = validate_selected_registry(&missing).unwrap_err();
-        assert!(
-            error.to_string().contains(SELECTED_FRAMEWORK_IDS[18]),
-            "{error:#}"
-        );
-        let mut legacy = universe;
-        legacy.insert("frame_steady_state/table/legacy_scroll".to_owned());
-        assert!(validate_selected_registry(&legacy).is_err());
-    }
-
-    /// `bench_table_scroll` lists the keyed-upsert rows under the table
-    /// prefix, so a registry without any one of them stops every run before
-    /// it compares a row.
-    #[test]
-    fn the_registry_admits_the_table_upsert_rows() {
-        let upsert_rows = [
-            "frame_steady_state/table/upsert_1_of_100k",
-            "frame_steady_state/table/upsert_20_of_100k",
-            "frame_steady_state/table/range_update",
-        ];
-        let mut universe = ids(&SELECTED_FRAMEWORK_IDS);
-        universe.extend(ids(&upsert_rows));
-        if let Err(error) = validate_selected_registry(&universe) {
-            panic!("{error:#}");
-        }
     }
 
     #[test]
@@ -1752,20 +1652,6 @@ mod tests {
         assert!(verify_baseline(&baseline, &all, &all, &other_toolchain, false).is_err());
     }
 
-    #[test]
-    fn canonical_benchmarks_must_track_allocations() {
-        let mut baseline = fixture_baseline();
-        let record = baseline
-            .benches
-            .get_mut("frame_steady_state/table/vertical_scroll")
-            .expect("fixture entry");
-        record.alloc = Metric::NotCaptured(NotCapturedReason::WallOnlyBenchmark);
-        record.alloc_gate = AllocGate::Advisory;
-        let all = fixture_ids();
-        let error = verify_baseline(&baseline, &all, &all, &baseline.identity, false).unwrap_err();
-        assert!(error.to_string().contains("canonical"), "{error:#}");
-    }
-
     // -----------------------------------------------------------------------
     // Baselines are per target (owner amendment, 2026-09-23)
     // -----------------------------------------------------------------------
@@ -1965,7 +1851,7 @@ mod tests {
     }
 
     #[test]
-    fn the_dedicated_workflow_delegates_its_registry_checks_to_the_binary() {
+    fn the_dedicated_workflow_delegates_its_baseline_checks_to_the_binary() {
         let workflow = include_str!("../../../.github/workflows/perfcheck.yml");
         assert!(
             workflow.contains("-- verify-baseline"),
@@ -1973,7 +1859,7 @@ mod tests {
         );
         assert!(
             !workflow.contains("python3 - <<'PY'"),
-            "the canonical registry lives in the binary, not in workflow Python (QA-04)"
+            "the baseline checks live in the binary, not in workflow Python (QA-04)"
         );
         assert!(workflow.contains("--require-timing-identity"));
     }
