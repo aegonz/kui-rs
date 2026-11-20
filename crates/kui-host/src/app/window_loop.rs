@@ -7,11 +7,11 @@
 //! frame when the scheduler says to produce one, and has it draw that frame
 //! onto the drawable it acquired.
 //!
-//! One iteration:
+//! One iteration, on one clock sample:
 //! 1. take the channel bits ([`WakeSlot::take_channels`]); `SHUTDOWN`, or a
 //!    channel whose senders all dropped, ends the loop;
-//! 2. drain a bounded batch of window events, coalesced, into the core and
-//!    the scheduler;
+//! 2. when the channel announced events, drain a bounded batch of them,
+//!    coalesced, into the core and the scheduler;
 //! 3. read the presented times that arrived and join each to its frame: the
 //!    exact presented time goes to the scheduler, the display depth and the
 //!    learned latch reserve (L5) follow from them;
@@ -20,7 +20,13 @@
 //! 6. read the core's own next wake ([`UiCore::next_wake`]);
 //! 7. step the scheduler: produce a frame now, or arm the deadline it waits
 //!    for, or go idle; start or stop the link as the scheduler wants;
-//! 8. park on the wake slot.
+//! 8. after a frame, iterate again at once ([`Iteration::Again`]); else
+//!    park on the wake slot.
+//!
+//! One frame per iteration: a frame that outlasts its slot (Fifo's acquire
+//! blocks) is followed by a full iteration, so the next frame carries the
+//! events that arrived meanwhile, and `SHUTDOWN` or a closed channel ends
+//! even a loop whose core asks for every slot.
 //!
 //! A frame: stamp `ProduceStart`; the core builds it; stamp `Published`;
 //! acquire the drawable (Fifo blocks here until the swapchain frees one)
@@ -30,8 +36,9 @@
 //! scheduler's late-latch estimator through [`StageCostJoin`].
 //!
 //! The produce and the present run on one thread: there is no mailbox
-//! between them, so the stamps a two-thread loop took at the hand-off
-//! (`Dequeued`, `TakeLatest`, `DamageDiffed`) are not taken.
+//! between them. `Dequeued` is the `Published` instant (no hand-off, so
+//! the acquire wait is `Dequeued` to `Acquired`), and the hand-off's other
+//! stamps (`TakeLatest`, `DamageDiffed`) are not taken.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -195,6 +202,17 @@ pub struct WindowLoopParts<U, P> {
 /// iteration, which a full batch wakes).
 pub const MAX_EVENTS_PER_FRAME: usize = 64;
 
+/// What [`WindowLoop::iterate`] asks of the loop next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Iteration {
+    /// Nothing is due: park on the wake slot.
+    Park,
+    /// A frame was produced: iterate again at once, without parking.
+    Again,
+    /// The window closed or the host shut the loop down.
+    End,
+}
+
 /// A window's frame loop. See the module doc.
 pub struct WindowLoop<U, P = WindowSurface>
 where
@@ -221,6 +239,10 @@ where
     presented: PresentedTimes,
     #[cfg(feature = "metrics")]
     timings: Option<Arc<crate::metrics::window_timings::WindowTimings>>,
+    /// The core asked for every slot at this iteration's registration read:
+    /// the hub keeps the slot's demand active from the frame's start.
+    #[cfg(feature = "metrics")]
+    continues: bool,
 }
 
 impl<U, P> WindowLoop<U, P>
@@ -269,6 +291,8 @@ where
             presented: PresentedTimes::new(),
             #[cfg(feature = "metrics")]
             timings: None,
+            #[cfg(feature = "metrics")]
+            continues: false,
         }
     }
 
@@ -288,6 +312,11 @@ where
         &self.core
     }
 
+    /// The UI core, to change between iterations (a loop driven by hand).
+    pub const fn core_mut(&mut self) -> &mut U {
+        &mut self.core
+    }
+
     /// The slot the loop parks on.
     pub const fn wake(&self) -> &Arc<WakeSlot> {
         &self.wake
@@ -299,10 +328,7 @@ where
     pub fn spawn(
         self,
         thread: super::ui_thread::UiThread,
-    ) -> std::io::Result<super::ui_thread::UiThreadHandle>
-    where
-        U: Send,
-    {
+    ) -> std::io::Result<super::ui_thread::UiThreadHandle> {
         let wake = Arc::clone(&self.wake);
         thread.spawn_with(wake, move |qos_ok| {
             #[cfg(feature = "metrics")]
@@ -317,67 +343,80 @@ where
 
     /// Run until the window closes or the host signals `SHUTDOWN`.
     pub fn run(mut self) {
-        while self.iterate() {
-            self.wake.wait();
+        loop {
+            match self.iterate() {
+                Iteration::Park => self.wake.wait(),
+                Iteration::Again => {}
+                Iteration::End => break,
+            }
         }
         self.finish();
     }
 
-    /// One iteration, up to the park. `false` when the loop must end.
-    pub fn iterate(&mut self) -> bool {
+    /// One iteration on one clock sample, up to the park or after one
+    /// frame (module doc).
+    pub fn iterate(&mut self) -> Iteration {
         let now = self.clock.now();
         // The channel bits first: a send after this take sets its bit
-        // again, so no park misses a queued event.
+        // again, so no park misses a queued event. Every admitted send,
+        // the last sender's drop and a batch that left events set `EVENT`,
+        // so without it there is nothing to drain (and no lock to take).
         let channels = self.wake.take_channels();
         if channels.contains(WakeReason::SHUTDOWN) {
-            return false;
+            return Iteration::End;
         }
-        if !self.drain_events(now) {
-            return false;
+        if channels.contains(WakeReason::EVENT) && !self.drain_events(now) {
+            return Iteration::End;
         }
-        self.settle_presented();
+        self.settle_presented(now);
         self.observe_wake(now);
         if self.retry.take_due(now) {
             self.demand(Lane::Paint);
         }
         let flow = self.core.next_wake(now);
         self.scheduler.observe(SchedulerEvent::Registrations(flow));
-        loop {
-            let now = self.clock.now();
-            match self.scheduler.step(now) {
-                Decision::Produce(produce) => self.produce(&produce, now),
-                Decision::WaitUntil(at) => {
-                    // A re-produce or a presented reading owed before `at`
-                    // wakes the loop too.
-                    let at = [self.retry.due(), self.presented.reading_due()]
-                        .into_iter()
-                        .flatten()
-                        .fold(at, Instant::min);
-                    self.arm(at);
-                    break;
-                }
-                Decision::Idle => {
-                    match [self.retry.due(), self.presented.reading_due()]
-                        .into_iter()
-                        .flatten()
-                        .min()
-                    {
-                        Some(due) => self.arm(due),
-                        None => self.disarm(),
-                    }
-                    break;
-                }
-            }
+        #[cfg(feature = "metrics")]
+        {
+            self.continues = matches!(flow, ControlFlow::Continue);
         }
+        let next = match self.scheduler.step(now) {
+            Decision::Produce(produce) => {
+                self.produce(&produce, now);
+                Iteration::Again
+            }
+            Decision::WaitUntil(at) => {
+                // A re-produce or a presented reading owed before `at` wakes
+                // the loop too.
+                let at = [self.retry.due(), self.presented.reading_due()]
+                    .into_iter()
+                    .flatten()
+                    .fold(at, Instant::min);
+                self.arm(at);
+                Iteration::Park
+            }
+            Decision::Idle => {
+                match [self.retry.due(), self.presented.reading_due()]
+                    .into_iter()
+                    .flatten()
+                    .min()
+                {
+                    Some(due) => self.arm(due),
+                    None => self.disarm(),
+                }
+                Iteration::Park
+            }
+        };
         self.sync_link();
-        true
+        next
     }
 
     /// End the loop: stop the link, drop a held drawable, tell the core.
-    pub fn finish(mut self) {
+    /// Returns the core.
+    pub fn finish(mut self) -> U {
         self.link.stop();
         self.presenter.drop_acquired();
         self.core.finish();
+        self.core
     }
 
     /// Drain a bounded, coalesced batch of window events. `false` when every
@@ -460,6 +499,10 @@ where
             WindowEvent::FrameIntervalChanged { interval } => {
                 self.scheduler.observe(SchedulerEvent::Period(*interval));
                 self.link.set_period(*interval);
+                // Another refresh rate is another display, or a mode change
+                // on this one: the depth and the reserve learned so far
+                // belong to the old one.
+                self.presented.restart();
             }
             WindowEvent::Input(input) => {
                 match input {
@@ -572,6 +615,7 @@ where
         let mut record = FrameTimings::new(frame_id);
         record.set_stamp(FrameStage::ProduceStart, now);
         record.set_link(info.begin, info.target, info.native_period);
+        record.slot_index = info.slot.0;
         record.set_latch(produce.latch);
         let context = FrameContext {
             frame_id,
@@ -586,8 +630,16 @@ where
             }
             return;
         }
+        // The hub's slot grid is anchored on the frame's slot, and the
+        // produce counted in it, from the frame's start.
+        #[cfg(feature = "metrics")]
+        if let Some(timings) = &self.timings {
+            timings.note_produced_in_slot(&info, now, self.continues);
+        }
         let published = self.clock.now();
         record.set_stamp(FrameStage::Published, published);
+        // One thread: the frame is "dequeued" where it is published.
+        record.set_stamp(FrameStage::Dequeued, published);
         let ui = published.saturating_duration_since(now);
         self.cost_join.note_ui(frame_id, ui);
         self.scheduler.observe(SchedulerEvent::Completed {
@@ -650,12 +702,12 @@ where
                 &info,
                 presentation.present_called,
                 self.presenter.frame_latency(),
+                self.wake.display_generation(),
             );
         }
         self.core.presented_call(&record);
         #[cfg(feature = "metrics")]
         if let Some(timings) = &self.timings {
-            timings.note_produced(now);
             timings.commit_frame(record);
         }
     }
@@ -668,8 +720,15 @@ where
             FrameOutcome::SkippedTransient
         };
         self.core.skipped(frame_id, outcome);
-        // An occluded window owes no re-produce: its un-occlusion repaints.
-        if outcome.is_transient() && !self.activity.occluded {
+        // Before the first present, wgpu refuses a drawable until the
+        // system reports the window visible; the loop produces the first
+        // frame only after the host relayed that report, but the acquire
+        // can still race it, and nothing else would re-produce the frame.
+        let retry =
+            outcome.is_transient() || (outcome == SlotOutcome::Occluded && !self.presented_any);
+        // A window known to be covered owes no re-produce: its un-occlusion
+        // repaints.
+        if retry && !self.activity.occluded {
             let now = self.clock.now();
             let period = self.scheduler.config().period;
             if self.presented_any {
@@ -697,8 +756,9 @@ where
     }
 
     /// Join every presented reading that arrived to its frame; feed the
-    /// newest exact one, and a new learned reserve, to the scheduler.
-    fn settle_presented(&mut self) {
+    /// newest exact one, and a new learned reserve, to the scheduler. The
+    /// burst's timed read, once due at `now`, is spent.
+    fn settle_presented(&mut self, now: Instant) {
         let Self {
             presenter,
             presented,
@@ -728,7 +788,7 @@ where
                 }
             }
         });
-        if let Some(reserve) = self.presented.settle() {
+        if let Some(reserve) = self.presented.settle(now) {
             self.scheduler
                 .observe(SchedulerEvent::LatchReserve(reserve));
         }
@@ -800,20 +860,31 @@ const READING_WAIT_REFRESHES: u32 = 4;
 /// The controller takes a key at its first exact reading, so a window with
 /// none (no Metal layer) keeps the scheduler's m.
 ///
-/// Cost per presented frame: one table write when it is noted; per
-/// reading, a scan of the 16-entry table, a depth sample and one reserve
-/// outcome. No lock, no allocation.
+/// Cost per presented frame: one table write and one atomic load (the
+/// window's display generation) when it is noted; per reading, a scan of
+/// the 16-entry table, a depth sample and one reserve outcome. No lock, no
+/// allocation.
 struct PresentedTimes {
     join: kui_frame::PresentedJoin,
     depth: kui_frame::DisplayDepth,
     reserve: kui_frame::ReserveController,
     key: kui_frame::ReserveKey,
+    /// The window's display generation ([`WakeSlot::display_generation`])
+    /// the depth and the key belong to.
+    display_generation: u64,
     reserve_armed: bool,
     depth_estimate: Option<i64>,
     published_reserve: Option<Duration>,
+    /// The newest frame noted, and the newest noted before the last
+    /// restart: its reading, and every older one, belongs to the previous
+    /// display, and joins its frame without feeding the depth or the
+    /// reserve.
+    newest_noted: u64,
+    reset_at_frame: u64,
     /// The newest frame whose exact presented time went to the scheduler.
     newest_exact: u64,
-    /// When the loop reads the readings with no frame, once per burst.
+    /// When the loop reads the readings with no frame: owed once per burst
+    /// (a frame noted since the last timed read).
     reading_due: Option<Instant>,
 }
 
@@ -827,9 +898,12 @@ impl PresentedTimes {
                 display: 0,
                 frame_latency: 0,
             },
+            display_generation: 0,
             reserve_armed: false,
             depth_estimate: None,
             published_reserve: None,
+            newest_noted: 0,
+            reset_at_frame: 0,
             newest_exact: 0,
             reading_due: None,
         }
@@ -841,9 +915,20 @@ impl PresentedTimes {
         self.reading_due.filter(|_| !self.join.is_empty())
     }
 
+    /// The display changed: restart the depth, and have the reserve follow
+    /// its key afresh at the next exact reading. Frames noted so far feed
+    /// neither.
+    fn restart(&mut self) {
+        self.depth.reset();
+        self.depth_estimate = None;
+        self.reserve_armed = false;
+        self.reset_at_frame = self.newest_noted;
+    }
+
     /// Remember a presented frame's drawable, with the refresh it aimed at
-    /// and its present call's return. A change of frame latency resets the
-    /// depth and the reserve's key.
+    /// and its present call's return. A change of frame latency or of
+    /// display generation restarts the depth and the reserve under the new
+    /// key.
     fn note(
         &mut self,
         frame_id: u64,
@@ -851,13 +936,18 @@ impl PresentedTimes {
         info: &kui_frame::FrameInfo,
         present_called: Instant,
         frame_latency: u32,
+        display_generation: u64,
     ) {
-        if frame_latency != self.key.frame_latency {
-            self.depth.reset();
-            self.depth_estimate = None;
-            self.key.frame_latency = frame_latency;
-            self.reserve_armed = false;
+        if frame_latency != self.key.frame_latency || display_generation != self.display_generation
+        {
+            self.display_generation = display_generation;
+            self.key = kui_frame::ReserveKey {
+                display: super::wake::display_of(display_generation),
+                frame_latency,
+            };
+            self.restart();
         }
+        self.newest_noted = frame_id;
         let period_ns = u64::try_from(info.native_period.as_nanos()).unwrap_or(u64::MAX);
         self.reading_due = Some(present_called + info.native_period * READING_WAIT_REFRESHES);
         let _given_up = self.join.note(kui_frame::PendingPresent {
@@ -887,6 +977,9 @@ impl PresentedTimes {
                 render_cost: None,
             }));
         }
+        if pending.frame_id <= self.reset_at_frame {
+            return Some(pending.frame_id);
+        }
         let presented_ns = stamp_ns(at);
         if let Some(refreshes) =
             kui_frame::refreshes_after_target(presented_ns, pending.target_ns, pending.period_ns)
@@ -914,11 +1007,13 @@ impl PresentedTimes {
         Some(pending.frame_id)
     }
 
-    /// After a drain: refresh the depth estimate, end the burst's timed
-    /// read once nothing waits, and return a new m to schedule with.
-    fn settle(&mut self) -> Option<Duration> {
+    /// After a drain at `now`: refresh the depth estimate, end the burst's
+    /// timed read once nothing waits or once it was taken (a reading that
+    /// never comes costs one timed wake, not one per iteration), and return
+    /// a new m to schedule with.
+    fn settle(&mut self, now: Instant) -> Option<Duration> {
         self.depth_estimate = self.depth.estimate();
-        if self.join.is_empty() {
+        if self.join.is_empty() || self.reading_due.is_some_and(|due| due <= now) {
             self.reading_due = None;
         }
         let m = self
@@ -1074,11 +1169,14 @@ mod tests {
     }
 
     /// A surface whose drawables are numbered from 1 and whose steps read
-    /// the test's clock. `fail` makes the next acquires fail.
+    /// the test's clock. `fail` makes the next acquires fail; each of the
+    /// next `slow_acquires` acquires blocks a period and a half, as Fifo's
+    /// does when both drawables are queued, so the frame outlasts its slot.
     struct FakePresenter {
         clock: Arc<ManualClock>,
         next_drawable: u64,
         fail: Vec<SlotOutcome>,
+        slow_acquires: u32,
         presented: Vec<u64>,
         readings: Vec<DrawablePresented>,
     }
@@ -1087,6 +1185,10 @@ mod tests {
         type Target = ();
 
         fn acquire(&mut self) -> Result<(), SlotOutcome> {
+            if self.slow_acquires > 0 {
+                self.slow_acquires -= 1;
+                self.clock.advance(PERIOD + PERIOD / 2);
+            }
             match self.fail.pop() {
                 Some(outcome) => Err(outcome),
                 None => Ok(()),
@@ -1139,6 +1241,16 @@ mod tests {
 
     impl Rig {
         fn new(occluded: bool) -> Self {
+            Self::with(occluded, |window_loop| window_loop)
+        }
+
+        /// A rig whose loop `wrap` finishes making (`with_timings`).
+        fn with(
+            occluded: bool,
+            wrap: impl FnOnce(
+                WindowLoop<StubCore, FakePresenter>,
+            ) -> WindowLoop<StubCore, FakePresenter>,
+        ) -> Self {
             let clock = Arc::new(ManualClock::new(Instant::now()));
             let link = Arc::new(Mutex::new(LinkLog::default()));
             let wake = WakeSlot::new();
@@ -1151,6 +1263,7 @@ mod tests {
                         clock: Arc::clone(&clock),
                         next_drawable: 1,
                         fail: Vec::new(),
+                        slow_acquires: 0,
                         presented: Vec::new(),
                         readings: Vec::new(),
                     },
@@ -1167,12 +1280,32 @@ mod tests {
                 link,
                 events,
                 wake,
-                window_loop,
+                window_loop: wrap(window_loop),
             }
+        }
+
+        /// Iterate until the loop parks, as `run` does between two waits.
+        fn settle(&mut self) {
+            for _ in 0..16 {
+                match self.window_loop.iterate() {
+                    Iteration::Park => return,
+                    Iteration::Again => {}
+                    Iteration::End => panic!("the loop ended"),
+                }
+            }
+            panic!("the loop never parked");
         }
 
         fn presented(&self) -> &[u64] {
             &self.window_loop.presenter.presented
+        }
+
+        fn reading(&mut self, drawable_id: u64, at: Instant) {
+            self.window_loop.presenter.readings.push(DrawablePresented {
+                drawable_id,
+                at: Some(at),
+                discarded: false,
+            });
         }
 
         fn tick(&mut self) {
@@ -1185,9 +1318,10 @@ mod tests {
             });
         }
 
-        /// Move the clock to the deadline the loop armed and deliver it.
+        /// Move the clock to the deadline the loop armed and deliver it; the
+        /// link thread drops a deadline it fires.
         fn fire_armed(&mut self) {
-            let at = self.link.lock().armed.expect("a deadline is armed");
+            let at = self.link.lock().armed.take().expect("a deadline is armed");
             self.clock.set(at.max(self.clock.now()));
             self.wake.deadline(at);
         }
@@ -1218,7 +1352,7 @@ mod tests {
     #[test]
     fn a_visible_window_presents_its_first_frame() {
         let mut rig = Rig::new(false);
-        assert!(rig.window_loop.iterate());
+        rig.settle();
         assert_eq!(rig.presented(), &[1]);
         let core = rig.window_loop.core();
         assert_eq!(
@@ -1232,12 +1366,12 @@ mod tests {
     #[test]
     fn a_covered_window_waits_for_its_visibility_report() {
         let mut rig = Rig::new(true);
-        assert!(rig.window_loop.iterate());
+        rig.settle();
         assert!(rig.presented().is_empty());
         rig.events
             .send(WindowEvent::Occluded { occluded: false })
             .expect("queued");
-        assert!(rig.window_loop.iterate());
+        rig.settle();
         assert_eq!(rig.presented(), &[1]);
     }
 
@@ -1246,17 +1380,43 @@ mod tests {
     #[test]
     fn a_pointer_move_presents_a_frame() {
         let mut rig = Rig::new(false);
-        assert!(rig.window_loop.iterate());
+        rig.settle();
         rig.clock.advance(PERIOD);
         rig.tick();
-        assert!(rig.window_loop.iterate());
+        rig.settle();
         let before = rig.presented().len();
         rig.clock.advance(PERIOD);
         rig.pointer(10.0);
         rig.tick();
-        assert!(rig.window_loop.iterate());
+        rig.settle();
         assert_eq!(rig.window_loop.core().events(), 1);
         assert_eq!(rig.presented().len(), before + 1, "the move was presented");
+    }
+
+    /// One frame per iteration: a frame that outlasts its slot (its acquire
+    /// blocked) is followed by a whole iteration, so the next frame carries
+    /// the events that arrived meanwhile, and `SHUTDOWN` ends a core that
+    /// asks for every slot.
+    #[test]
+    fn a_frame_that_outlasts_its_slot_is_followed_by_a_whole_iteration() {
+        let mut rig = Rig::new(false);
+        rig.window_loop
+            .core_mut()
+            .set_next_wake(ControlFlow::Continue);
+        rig.window_loop.presenter.slow_acquires = 4;
+        assert_eq!(rig.window_loop.iterate(), Iteration::Again);
+        assert_eq!(rig.presented(), &[1], "one frame, then back to the top");
+        rig.pointer(10.0);
+        assert_eq!(rig.window_loop.iterate(), Iteration::Again);
+        assert_eq!(rig.presented(), &[1, 2]);
+        assert_eq!(
+            rig.window_loop.core().events(),
+            1,
+            "the move reached the core before the second frame"
+        );
+        rig.wake.signal(WakeReason::SHUTDOWN);
+        assert_eq!(rig.window_loop.iterate(), Iteration::End);
+        assert_eq!(rig.presented(), &[1, 2], "no frame after the shutdown");
     }
 
     /// With nothing to show, the loop stops the link: an idle window takes
@@ -1264,11 +1424,11 @@ mod tests {
     #[test]
     fn an_idle_window_stops_its_link() {
         let mut rig = Rig::new(false);
-        assert!(rig.window_loop.iterate());
+        rig.settle();
         for _ in 0..6 {
             rig.clock.advance(PERIOD);
             rig.tick();
-            assert!(rig.window_loop.iterate());
+            rig.settle();
         }
         let log = rig.link.lock();
         assert!(!log.running, "the link is stopped: {log:?}");
@@ -1278,15 +1438,37 @@ mod tests {
     #[test]
     fn a_presented_reading_reaches_the_core_under_its_frame() {
         let mut rig = Rig::new(false);
-        assert!(rig.window_loop.iterate());
+        rig.settle();
         let at = rig.clock.now() + PERIOD;
-        rig.window_loop.presenter.readings.push(DrawablePresented {
-            drawable_id: 1,
-            at: Some(at),
-            discarded: false,
-        });
-        assert!(rig.window_loop.iterate());
+        rig.reading(1, at);
+        rig.settle();
         assert_eq!(rig.window_loop.core().last_presented(), Some((1, Some(at))));
+    }
+
+    /// A presented reading that never comes costs one timed wake, a few
+    /// refreshes after its present, not a wake per iteration: after it the
+    /// idle window arms nothing.
+    #[test]
+    fn a_reading_that_never_comes_costs_one_timed_wake() {
+        let mut rig = Rig::new(false);
+        let due = rig.clock.now() + PERIOD * READING_WAIT_REFRESHES;
+        rig.settle();
+        assert_eq!(rig.presented(), &[1]);
+        // Wake through the deadlines the scheduler arms before it.
+        for _ in 0..8 {
+            let armed = rig.link.lock().armed;
+            if armed.is_none_or(|at| at >= due) {
+                break;
+            }
+            rig.fire_armed();
+            rig.settle();
+        }
+        assert_eq!(rig.link.lock().armed, Some(due), "the timed read is armed");
+        rig.fire_armed();
+        rig.settle();
+        assert_eq!(rig.link.lock().armed, None, "no second timed wake");
+        rig.settle();
+        assert_eq!(rig.link.lock().armed, None, "nor on a later iteration");
     }
 
     /// A transient acquire failure is retried; the retry presents.
@@ -1297,17 +1479,97 @@ mod tests {
             .presenter
             .fail
             .push(SlotOutcome::SurfaceOutdated);
-        assert!(rig.window_loop.iterate());
+        rig.settle();
         assert!(rig.presented().is_empty());
         assert_eq!(rig.window_loop.core().skipped(), 1);
         rig.clock.advance(PERIOD);
         rig.tick();
-        assert!(rig.window_loop.iterate());
+        rig.settle();
         // The re-produce is content demand: it waits for the slot's latch
         // point, which the loop armed as its deadline.
         rig.fire_armed();
-        assert!(rig.window_loop.iterate());
+        rig.settle();
         assert_eq!(rig.presented().len(), 1, "the retry presented");
+    }
+
+    /// An acquire refused as occluded before the window's first present is
+    /// retried: the system's visibility report can race the first acquire,
+    /// and nothing else would re-produce the frame.
+    #[test]
+    fn an_occluded_skip_before_the_first_present_is_retried() {
+        let mut rig = Rig::new(false);
+        rig.window_loop.presenter.fail.push(SlotOutcome::Occluded);
+        rig.settle();
+        assert!(rig.presented().is_empty());
+        assert_eq!(rig.window_loop.core().skipped(), 1);
+        rig.clock.advance(PERIOD);
+        rig.tick();
+        rig.settle();
+        rig.fire_armed();
+        rig.settle();
+        assert_eq!(rig.presented().len(), 1, "the retry presented");
+    }
+
+    /// A display change restarts the display depth and the learned reserve:
+    /// a new refresh rate (`FrameIntervalChanged`), or a new display
+    /// generation (the window moved), whose display keys the reserve.
+    #[test]
+    fn a_display_change_restarts_the_depth_and_the_reserve() {
+        let mut rig = Rig::new(false);
+        rig.settle();
+        let at = rig.clock.now() + PERIOD;
+        rig.reading(1, at);
+        rig.settle();
+        assert!(
+            rig.window_loop.presented.reserve_armed,
+            "the first exact reading arms the reserve"
+        );
+        rig.events
+            .send(WindowEvent::FrameIntervalChanged {
+                interval: PERIOD * 2,
+            })
+            .expect("queued");
+        rig.settle();
+        let presented = &rig.window_loop.presented;
+        assert!(!presented.reserve_armed, "the reserve follows afresh");
+        assert_eq!(presented.depth_estimate, None);
+        assert_eq!(presented.reset_at_frame, 1, "frame 1 feeds neither");
+
+        rig.wake.note_display_changed(7);
+        rig.clock.advance(PERIOD);
+        rig.pointer(10.0);
+        rig.tick();
+        rig.settle();
+        assert_eq!(rig.presented().len(), 2);
+        assert_eq!(rig.window_loop.presented.key.display, 7);
+    }
+
+    /// With `metrics`, each frame's record carries its scheduler slot, on
+    /// the hub's slot grid.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn each_frame_record_carries_its_slot() {
+        use crate::metrics::window_timings::WindowTimings;
+        use crate::window::WindowId;
+
+        let timings = Arc::new(WindowTimings::new(WindowId::next(), PERIOD, 16));
+        let mut rig = Rig::with(false, |window_loop| {
+            window_loop.with_timings(Arc::clone(&timings))
+        });
+        rig.settle();
+        for x in [1.0, 2.0] {
+            rig.clock.advance(PERIOD);
+            rig.pointer(x);
+            rig.tick();
+            rig.settle();
+        }
+        assert_eq!(rig.presented(), &[1, 2, 3]);
+        let mut records = Vec::new();
+        timings.ring().latest(8, &mut records);
+        let mut slots: Vec<u64> = records.iter().map(|record| record.slot_index).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        assert_eq!(slots.len(), 3, "three frames, three slots: {records:?}");
     }
 
     /// The loop ends when the window's channel closes, or on `SHUTDOWN`,
@@ -1315,15 +1577,141 @@ mod tests {
     #[test]
     fn the_loop_ends_when_its_channel_closes_or_on_shutdown() {
         let mut rig = Rig::new(false);
-        assert!(rig.window_loop.iterate());
+        rig.settle();
         drop(rig.events);
-        assert!(!rig.window_loop.iterate());
-        rig.window_loop.finish();
+        assert_eq!(rig.window_loop.iterate(), Iteration::End);
+        let core = rig.window_loop.finish();
+        assert!(core.finished());
         assert!(rig.link.lock().stops >= 1);
 
         let rig = Rig::new(false);
         rig.wake.signal(WakeReason::SHUTDOWN);
         let mut window_loop = rig.window_loop;
-        assert!(!window_loop.iterate());
+        assert_eq!(window_loop.iterate(), Iteration::End);
+        assert!(window_loop.finish().finished());
+    }
+
+    /// G-time and the join: a fresh ring waits for the frame's own measured
+    /// GPU time (the join caps it at a period); a stale ring takes the GPU
+    /// budget; nothing measured takes a constant well under the budget,
+    /// never above it.
+    #[test]
+    fn the_gpu_term_follows_the_sample_and_its_cause() {
+        // The GPU budget at 120 Hz (2.5 ms) and at 400 Hz (269,232 ns),
+        // both computed with m = 1.5 ms.
+        let budget = Duration::from_micros(2_500);
+        assert_eq!(
+            gpu_term(GpuCostSample::Fresh(Duration::from_micros(640)), budget),
+            GpuTerm::Measured,
+            "the frame's own GPU time, not the newest one's"
+        );
+        assert_eq!(
+            gpu_term(GpuCostSample::Stale, budget),
+            GpuTerm::Fixed(budget),
+            "a GPU four frames behind keeps the budget"
+        );
+        assert_eq!(
+            gpu_term(GpuCostSample::Unmeasured, budget),
+            GpuTerm::Fixed(UNMEASURED_GPU_COST),
+            "nothing measured: a constant well under the budget"
+        );
+        assert!(
+            UNMEASURED_GPU_COST * 4 < budget,
+            "well under: a fifth at 120 Hz"
+        );
+        let budget_400 = Duration::from_nanos(269_232);
+        assert_eq!(
+            gpu_term(GpuCostSample::Unmeasured, budget_400),
+            GpuTerm::Fixed(budget_400),
+            "never above the budget"
+        );
+    }
+
+    /// H-3: the first failure of a run is retried at once, a repeat waits
+    /// 1, 2, 4, 8, 16, then 32 native periods; 64 quiet periods or a
+    /// present end the run.
+    #[test]
+    fn a_retry_backs_off_to_its_cap_and_a_quiet_run_or_a_present_ends_it() {
+        let period = Duration::from_millis(8);
+        let mut backoff = RetryBackoff::default();
+        let mut now = Instant::now();
+        let mut waits = Vec::new();
+        for _ in 0..8 {
+            let due = backoff.fail(now, period);
+            assert!(backoff.take_due(due), "owed until taken");
+            waits.push((due - now).as_nanos() / period.as_nanos());
+            now = due;
+        }
+        assert_eq!(waits, [0, 1, 2, 4, 8, 16, 32, 32]);
+        now += period * RETRY_FORGET_SLOTS;
+        assert_eq!(
+            backoff.fail(now, period),
+            now,
+            "64 quiet periods end the run"
+        );
+        assert!(backoff.take_due(now));
+        assert_eq!(backoff.fail(now, period), now + period, "the run goes on");
+        backoff.reset();
+        assert_eq!(backoff.due(), None, "a present owes nothing");
+        assert_eq!(backoff.fail(now, period), now, "and starts a new run");
+    }
+
+    /// H-3: a re-produce is owed once, from its due instant; a failure
+    /// while one is owed keeps the earlier one.
+    #[test]
+    fn a_retry_is_owed_once_from_its_due_instant() {
+        let period = Duration::from_millis(8);
+        let now = Instant::now();
+        let mut backoff = RetryBackoff::default();
+        assert_eq!(backoff.fail(now, period), now);
+        assert_eq!(backoff.fail(now, period), now, "the earlier one is kept");
+        assert!(backoff.take_due(now));
+        assert!(!backoff.take_due(now), "owed once");
+        let due = backoff.fail(now, period);
+        assert_eq!(due, now + period * 2);
+        assert!(!backoff.take_due(due - Duration::from_nanos(1)));
+        assert!(backoff.take_due(due));
+        assert_eq!(backoff.due(), None);
+    }
+
+    /// A window's first frame: a failure is retried at once, each repeat
+    /// one native period after it, until `FIRST_FRAME_FLAT_RETRY` after the
+    /// run's first failure; then the run backs off as any other.
+    #[test]
+    fn a_first_frame_failure_is_retried_every_period_until_its_flat_window_ends() {
+        let period = Duration::from_millis(8);
+        let mut backoff = RetryBackoff::default();
+        let start = Instant::now();
+        let mut now = start;
+        let mut flat = Vec::new();
+        while now < start + FIRST_FRAME_FLAT_RETRY {
+            let due = backoff.fail_first_frame(now, period);
+            assert!(backoff.take_due(due), "owed until taken");
+            flat.push((due - now).as_nanos() / period.as_nanos());
+            now = due;
+        }
+        assert_eq!(flat[0], 0, "the first failure is retried at once");
+        assert!(flat.len() > 30, "{flat:?}");
+        assert!(
+            flat[1..].iter().all(|&wait| wait == 1),
+            "every repeat waits one period: {flat:?}"
+        );
+        let mut waits = Vec::new();
+        for _ in 0..4 {
+            let due = backoff.fail_first_frame(now, period);
+            assert!(backoff.take_due(due));
+            waits.push((due - now).as_nanos() / period.as_nanos());
+            now = due;
+        }
+        assert_eq!(waits, [0, 1, 2, 4], "past the window, the run backs off");
+        backoff.reset();
+        assert_eq!(
+            backoff.fail_first_frame(now, period),
+            now,
+            "a reset opens a new window"
+        );
+        assert_eq!(backoff.fail_first_frame(now, period), now, "owed once");
+        assert!(backoff.take_due(now));
+        assert_eq!(backoff.fail_first_frame(now, period), now + period);
     }
 }
