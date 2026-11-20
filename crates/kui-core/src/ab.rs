@@ -1,0 +1,208 @@
+//! The frames of `kui-render-bench ab`'s `core/` workloads. Not API.
+//!
+//! The timing check builds base's copy of the tool's workloads against
+//! head's crates, so a workload that called the cells' constructors and
+//! reads itself would stop building when a PR changes them. The workloads
+//! call these two loads instead: a PR that changes the cells changes the
+//! bodies here, and the check measures it as a product change.
+
+use crate::cells::{Changes, Latest, LatestTx, Local, Rows, Shared, SharedTx};
+use crate::inbox::{Budget, Inbox, InboxTx, Overflow};
+
+/// Ticks pushed and drained per [`CellStore`] frame.
+const BURST: u64 = 64;
+
+/// `core/cell_store`'s cells and frame.
+///
+/// Per frame: a store and a read of each cell kind, one inbox burst of
+/// 64 ticks pushed and drained whole, and the changed bits taken.
+/// Writer and reader run on the calling thread, and the wake does nothing.
+pub struct CellStore {
+    changes: Changes,
+    local: Local<[u64; 4]>,
+    latest: Latest<(f64, u64)>,
+    latest_tx: LatestTx<(f64, u64)>,
+    shared: Shared<Vec<u64>>,
+    shared_tx: SharedTx<Vec<u64>>,
+    inbox: Inbox<(u64, u64)>,
+    inbox_tx: InboxTx<(u64, u64)>,
+    sum: u64,
+}
+
+impl CellStore {
+    /// The cells, each written once by its constructor.
+    #[must_use]
+    pub fn new() -> Self {
+        let changes = Changes::new(64, || {});
+        let local = Local::new([0_u64; 4]);
+        let (latest, latest_tx) = Latest::new(&changes, (0.0_f64, 0_u64));
+        let (shared, shared_tx) = Shared::new(&changes, vec![0_u64; 64]);
+        let (inbox, inbox_tx) = Inbox::new(&changes, 256, Overflow::Block);
+        Self {
+            changes,
+            local,
+            latest,
+            latest_tx,
+            shared,
+            shared_tx,
+            inbox,
+            inbox_tx,
+            sum: 0,
+        }
+    }
+
+    /// Frame `k`; returns the running sum of what it read.
+    ///
+    /// # Panics
+    ///
+    /// Never: the inbox stays open while `self` lives.
+    #[inline]
+    pub fn frame(&mut self, k: u64) -> u64 {
+        let Self {
+            changes,
+            local,
+            latest,
+            latest_tx,
+            shared,
+            shared_tx,
+            inbox,
+            inbox_tx,
+            sum,
+        } = self;
+        local.edit(|value| value[0] = k);
+        *sum = sum.wrapping_add(local.get()[0]);
+        latest_tx.store((k as f64, k));
+        *sum = sum.wrapping_add(latest.get().1);
+        shared_tx.store_with(|old| {
+            let mut rows = old.unwrap_or_default();
+            rows.clear();
+            rows.resize(64, k);
+            rows
+        });
+        *sum = sum.wrapping_add(shared.get()[63]);
+        for tick in 0..BURST {
+            inbox_tx.push((k, tick)).expect("the inbox is open");
+        }
+        changes.take(|id| *sum = sum.wrapping_add(id.index() as u64));
+        inbox.drain(Budget::UNLIMITED, |(_, tick)| {
+            *sum = sum.wrapping_add(*tick)
+        });
+        *sum
+    }
+}
+
+impl Default for CellStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// `core/rows_*`'s cells, rows and frame.
+///
+/// A window's cell rows over `cells` cells, half `Latest` (one word) and
+/// half `Shared`, each with its row from a first read. Per frame, `stored`
+/// cells of each kind are stored, the drain captures them, and each changed
+/// cell is read twice from its row.
+pub struct RowsLoad {
+    latest: Vec<Latest<u64>>,
+    latest_tx: Vec<LatestTx<u64>>,
+    shared: Vec<Shared<[u64; 8]>>,
+    shared_tx: Vec<SharedTx<[u64; 8]>>,
+    rows: Rows,
+    stored: usize,
+    sum: u64,
+}
+
+impl RowsLoad {
+    /// `cells` cells (an even number), `stored` of each kind stored a frame.
+    #[must_use]
+    pub fn new(cells: usize, stored: usize) -> Self {
+        let changes = Changes::new(cells, || {});
+        let half = cells / 2;
+        // No starting value equals a later store, which would skip it.
+        let (latest, latest_tx): (Vec<_>, Vec<_>) =
+            (0..half).map(|_| Latest::new(&changes, u64::MAX)).unzip();
+        let (shared, shared_tx): (Vec<_>, Vec<_>) = (0..half)
+            .map(|_| Shared::new(&changes, [u64::MAX; 8]))
+            .unzip();
+        let rows = Rows::new(&changes);
+        let mut sum = 0_u64;
+        for (latest, shared) in latest.iter().zip(&shared) {
+            sum = sum.wrapping_add(rows.latest(latest) ^ rows.shared(shared)[7]);
+        }
+        Self {
+            latest,
+            latest_tx,
+            shared,
+            shared_tx,
+            rows,
+            stored,
+            sum,
+        }
+    }
+
+    /// Frame `k`; returns the running sum of what it read.
+    #[inline]
+    pub fn frame(&mut self, k: u64) -> u64 {
+        let half = self.latest.len();
+        let first = k as usize * self.stored;
+        let mut sum = self.sum;
+        for n in 0..self.stored {
+            let cell = (first + n) % half;
+            self.latest_tx[cell].store(k);
+            self.shared_tx[cell].store([k; 8]);
+        }
+        self.rows
+            .take(|id| sum = sum.wrapping_add(id.index() as u64));
+        for _ in 0..2 {
+            for n in 0..self.stored {
+                let cell = (first + n) % half;
+                sum = sum
+                    .wrapping_add(self.rows.latest(&self.latest[cell]))
+                    .wrapping_add(self.rows.shared(&self.shared[cell])[7]);
+            }
+        }
+        self.sum = sum;
+        sum
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BURST, CellStore, RowsLoad};
+
+    /// Each frame reads `k` from each of the three value cells, takes the
+    /// three cells it wrote (ids 0, 1 and 2, made in that order) and drains
+    /// the burst's ticks.
+    #[test]
+    fn cell_store_reads_what_it_wrote() {
+        let mut load = CellStore::new();
+        let ticks: u64 = (0..BURST).sum();
+        let mut expected = 0_u64;
+        for k in 1..=10 {
+            // The ids 0, 1 and 2 sum to 3.
+            expected += 3 * k + 3 + ticks;
+            assert_eq!(load.frame(k), expected, "frame {k}");
+        }
+    }
+
+    /// Each frame takes the ids of the cells it stored (`Latest` ids
+    /// `0..half`, then `Shared` ids `half..cells`), and reads each of them
+    /// twice from its row, `k` each time. The constructor's first reads
+    /// cancel (`MAX ^ MAX`).
+    #[test]
+    fn rows_load_takes_and_reads_what_it_stored() {
+        let (cells, stored) = (16, 3);
+        let half = cells / 2;
+        let mut load = RowsLoad::new(cells, stored);
+        let mut expected = 0_u64;
+        for k in 1..=10_u64 {
+            let first = k as usize * stored;
+            for n in 0..stored {
+                let cell = ((first + n) % half) as u64;
+                expected += cell + (half as u64 + cell) + 4 * k;
+            }
+            assert_eq!(load.frame(k), expected, "frame {k}");
+        }
+    }
+}
