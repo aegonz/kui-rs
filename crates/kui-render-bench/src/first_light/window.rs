@@ -49,6 +49,10 @@
 //!   loop: the wake slot's store, and a wake only while the loop runs its
 //!   link for the scheduler's slots: the paced loop's ticks wake nothing
 //!   (F-117), and the summary counts the frame thread's wakes.
+//! - twice per run, on no frame's path: a census of the process's threads
+//!   and their CPU times ([`super::threads`]), on the frame thread right
+//!   after the first frame's present call and on the main thread at the
+//!   run's end; the summary's per-thread CPU table is their difference.
 //!
 //! **Placement**: the window is moved onto `--display`'s visible
 //! frame before it shows, and the run is refused (exit 1, `refused` in both
@@ -113,6 +117,7 @@ use super::record::{
     join_presented,
 };
 use super::scene::{BACKGROUND, BarSchedule, DemoScene};
+use super::threads::{self, Census, CpuTable};
 use crate::counters::{Region, Snapshot};
 use crate::noadapter::{EXIT_NO_ADAPTER, EXIT_PREFLIGHT_REFUSED};
 use crate::preflight;
@@ -136,7 +141,9 @@ const LOOP_COSTS: &str = "per frame (frame thread, kui-host's paced window loop)
     stamp, one channel send (a lock), one wake of the frame thread. Per tick (the link's run \
     loop): the run's tick count and the tick's two words (three relaxed atomics), the wake \
     slot's store and, only while the loop runs its link for the scheduler's slots, one wake \
-    (a paced loop's ticks wake nothing: F-117).";
+    (a paced loop's ticks wake nothing: F-117). Twice per run (no frame's path): a census of the \
+    process's threads, after the first frame's present call (frame thread) and at the run's end \
+    (main thread), for the per-thread CPU table.";
 /// Where the display check reads its bounds, for the run's files.
 const BOUNDS_SOURCE: &str = "the window server: kCGWindowBounds from CGWindowListCopyWindowInfo \
     for the window's number, against CGDisplayBounds, both in the window server's global \
@@ -167,6 +174,9 @@ struct Bridge {
     /// What the core's last act left: its files written, or why the run
     /// failed or was refused. `None` when the frame thread never got there.
     outcome: Mutex<Option<Result<(), String>>>,
+    /// The main thread's census of the process's threads at the run's end,
+    /// taken before it stamps `end_ns`.
+    threads_last: Mutex<Option<Census>>,
 }
 
 /// The window's link, counting its starts for the run's files.
@@ -699,6 +709,12 @@ impl App {
     /// is asked to stop once the last readings had time to arrive.
     fn end_run(&self, open: &mut Open, now: Instant) {
         if open.stop_at.is_none() {
+            *self
+                .bridge
+                .threads_last
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) =
+                threads::census(stamp_ns(Instant::now()));
             self.bridge.end_ns.store(stamp_ns(now), Ordering::Release);
             open.stop_at = Some(now + SETTLE);
         }
@@ -883,6 +899,9 @@ struct FirstLight {
     /// The process's CPU time (every thread) at the same two points.
     process_first: Option<Duration>,
     process_last: Option<Duration>,
+    /// The census of the process's threads right after the first present
+    /// call (the per-thread CPU table's start).
+    threads_first: Option<Census>,
 }
 
 impl FirstLight {
@@ -923,6 +942,7 @@ impl FirstLight {
             cpu_last: None,
             process_first: None,
             process_last: None,
+            threads_first: None,
             shared: Arc::clone(shared),
             args,
             meta,
@@ -996,20 +1016,27 @@ impl FirstLight {
         let link_starts = bridge.link_starts.load(Ordering::Relaxed);
         let link_ticks = bridge.link_ticks.load(Ordering::Relaxed);
         let pacer = self.pacer_json();
-        let span_s = end_ns.saturating_sub(start_ns) as f64 / 1e9;
+        let run_s = end_ns.saturating_sub(start_ns) as f64 / 1e9;
         let wakes = self.iterations.saturating_sub(self.built);
         let frame_thread_wakes = json!({
             "iterations": self.iterations,
             "frames": self.built,
             "wakes": wakes,
-            "per_s": if span_s > 0.0 { wakes as f64 / span_s } else { 0.0 },
+            "per_s": if run_s > 0.0 { wakes as f64 / run_s } else { 0.0 },
         });
         let cpu = self.cpu_json(self.cpu_first, self.cpu_last.map(|(cpu, _)| cpu));
         let process_cpu = self.cpu_json(self.process_first, self.process_last);
+        let thread_cpu = self.thread_cpu();
         println!("kui-first-light {}: {}", self.args.name, summary.line());
         println!(
             "pacer: {pacer}; link ticks {link_ticks}; frame thread wakes {frame_thread_wakes}; \
              frame thread CPU: {cpu}; process CPU: {process_cpu}"
+        );
+        println!(
+            "thread CPU (% of a core): {}",
+            thread_cpu
+                .as_ref()
+                .map_or_else(|| "none".to_owned(), CpuTable::line)
         );
         println!(
             "startup (ms): {}",
@@ -1044,6 +1071,7 @@ impl FirstLight {
                 "pacer": pacer,
                 "frame_thread_cpu": cpu,
                 "process_cpu": process_cpu,
+                "thread_cpu": thread_cpu,
                 "refused": check.refused,
                 "display_check": check,
                 "meta": self.meta,
@@ -1069,6 +1097,7 @@ impl FirstLight {
                 "pacer": pacer,
                 "frame_thread_cpu": cpu,
                 "process_cpu": process_cpu,
+                "thread_cpu": thread_cpu,
                 "gpu_util_after_pct": preflight::gpu_util(),
                 "windowserver_cpu_after_pct": windowserver_cpu_now(),
                 "loop_costs": LOOP_COSTS,
@@ -1116,6 +1145,18 @@ impl FirstLight {
             "grid_samples": note.grid_samples,
             "drawables": note.drawables,
         })
+    }
+
+    /// The per-thread CPU table, from the census after the first present
+    /// call to the main thread's at the run's end.
+    fn thread_cpu(&self) -> Option<CpuTable> {
+        let first = self.threads_first.as_ref()?;
+        let last = self
+            .bridge
+            .threads_last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        CpuTable::of(first, last.as_ref()?)
     }
 
     /// A CPU time (the frame thread's or the process's) from the first
@@ -1305,6 +1346,10 @@ impl UiCore<SurfaceFrame> for FirstLight {
             self.process_last = process_cpu_time();
         }
         self.count_allocs(timings.frame_id);
+        if self.threads_first.is_none() {
+            // After the first frame's count: the census allocates.
+            self.threads_first = threads::census(stamp_ns(Instant::now()));
+        }
     }
 
     fn presented(&mut self, frame_id: u64, at: Option<Instant>) {
