@@ -2,19 +2,20 @@
 //!
 //! - `core/cell_store`: per frame, a store and a read of each cell kind of
 //!   `kui-core` (a `Local` edit, a `Latest` store and read, a `Shared`
-//!   publication recycled in place and read), the frame's pins of both
-//!   off-thread cells, one inbox burst of 64 ticks pushed and drained
-//!   whole, and the changed bits taken. Writer and reader run on this
-//!   thread, so the counts are the cells' own work with no other thread's
-//!   timing in them; the wake is a counter.
+//!   publication recycled in place and read), one inbox burst of 64 ticks
+//!   pushed and drained whole, and the changed bits taken. Writer and
+//!   reader run on this thread, so the counts are the cells' own work with
+//!   no other thread's timing in them; the wake is a counter. It uses no
+//!   frame-read API (the pin table, then the cell rows replacing it), so
+//!   base's copy of it builds against head while that API changes.
 //!
 //! One measured interval covers every measured frame, as the host's
-//! workloads do: a frame is about 8,800 instructions, so the counters' own
-//! system calls would be a large share of a per-frame interval.
+//! workloads do: a frame is a few thousand instructions, so the counters'
+//! own system calls would be a large share of a per-frame interval.
 
 use std::hint::black_box;
 
-use kui_core::cells::{Changes, Latest, Local, Pins, Shared};
+use kui_core::cells::{Changes, Latest, Local, Shared};
 use kui_core::inbox::{Budget, Inbox, Overflow};
 
 use super::compare::WorkloadRun;
@@ -42,7 +43,6 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     let (latest, mut latest_tx) = Latest::new(&changes, (0.0_f64, 0_u64));
     let (shared, mut shared_tx) = Shared::new(&changes, vec![0_u64; 64]);
     let (mut inbox, inbox_tx) = Inbox::new(&changes, 256, Overflow::Block);
-    let mut pins = Pins::new(8);
     let mut sum = 0_u64;
     let mut frame = |k: u64| {
         local.edit(|value| value[0] = k);
@@ -56,13 +56,11 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
             rows
         });
         sum = sum.wrapping_add(shared.get()[63]);
-        sum = sum.wrapping_add(pins.shared(&shared)[0] + pins.latest(&latest).1);
         for tick in 0..BURST {
             inbox_tx.push((k, tick)).expect("the inbox is open");
         }
         changes.take(|id| sum = sum.wrapping_add(id.index() as u64));
         inbox.drain(Budget::UNLIMITED, |(_, tick)| sum = sum.wrapping_add(*tick));
-        pins.clear();
         black_box(sum);
     };
     for k in 0..WARMUP {
