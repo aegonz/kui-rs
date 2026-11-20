@@ -16,14 +16,24 @@
 //! - **The budget** (`budget`): retained blocks are capped in bytes per
 //!   window; past the cap a segment's records take its kind's transient
 //!   region, counted.
+//! - **Slab growth.** A kind whose retained space has no block for a
+//!   segment the budget admits, or whose transient region is too small,
+//!   grows: the store takes the larger space at once and tells the window
+//!   ([`Store::take_grows`]), which makes the larger slab, copies the old
+//!   one into it on the GPU and rebuilds the bind group before any record
+//!   is written (a transition frame, counted `slab_grows`). Only past a
+//!   slab's hard limit (2^24 records, or the device's binding size) is a
+//!   segment not drawn, counted `not_drawn`.
 //! - **RESYNC** (`resync`): a FULL delta drops every block and rebuilds.
 //!
 //! Painter's order is the segments' layer, then order key, then index, then
-//! run order inside a segment. The draw list merges runs that are adjacent
-//! both in painter's order and in their kind's slab. Its order is sorted
-//! again only when the live set, a key or a layer changes, and its ranges
-//! are walked again only when a block or a run's size changes, so a steady
-//! frame's encode walks the draws, not the segments.
+//! run order inside a segment. The painter list holds every kept run in
+//! that order with its first record and count, for the encode (layers and
+//! draw lists, `encode`). Effect runs are kept as barriers: they draw
+//! nothing yet, and split the encode into passes. The list's order is
+//! sorted again only when the live set, a key or a layer changes, and it
+//! is walked again only when that happens or runs move in the run table; a
+//! block that moves updates only its own segment's entries.
 
 mod alloc;
 mod blocks;
@@ -37,8 +47,9 @@ use kui_records::{FrameDelta, KindId, Layer, Run};
 use alloc::{KindAlloc, capacity_for};
 use budget::{Budget, Transient};
 pub(crate) use resync::Resync;
-pub(crate) use rows::Rows;
-use segments::{Part, Place, RunInfo, SegmentTable};
+pub(crate) use rows::{Rows, compose, map_box, viewport};
+pub(crate) use segments::{NO_CONTAINER, RunInfo};
+use segments::{Part, Place, SegmentTable};
 
 use crate::kinds::{DRAWN, slot};
 use crate::upload::{Fence, Sink};
@@ -61,15 +72,71 @@ const SIZES: [usize; DRAWN.len()] = {
     sizes
 };
 
-/// One range of a kind's slab to draw.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DrawRange {
-    /// The kind's slot in [`DRAWN`].
-    pub(crate) slot: u8,
-    /// The first record, which is the draw's first instance: below
-    /// [`MAX_RECORDS`], so its bit 31 stays free for a wrap row.
+/// A painter-list entry's slot when it is an effect barrier, not a draw.
+pub(crate) const BARRIER: u8 = u8::MAX;
+
+/// A footprint a run no longer has: its container and the box, in the
+/// container's units.
+pub(crate) type Vacated = (u32, [f32; 4]);
+
+/// One kept run in painter's order, as the encode reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct PRun {
+    /// The run's first record in its kind's slab, below [`MAX_RECORDS`] (0
+    /// for a barrier, or a run that fits nowhere).
     pub(crate) first: u32,
+    /// Its records (0 for a barrier, or a run that fits nowhere).
     pub(crate) count: u32,
+    /// Its index in the run table.
+    pub(crate) run: u32,
+    /// Its segment's index.
+    pub(crate) seg: u32,
+    /// Its kind's slot in [`DRAWN`], or [`BARRIER`].
+    pub(crate) slot: u8,
+}
+
+/// What changed in the painter list since the encode last read it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PainterChanges {
+    /// The list was walked again (entries added, removed or reordered, or
+    /// moved in the run table), or a kept run's row changed: the layering
+    /// cuts its groups again.
+    pub(crate) structure: bool,
+    /// An entry's first record or count changed.
+    pub(crate) addresses: bool,
+    /// A FULL delta dropped everything since.
+    pub(crate) reset: bool,
+}
+
+/// A slab the window must grow before writing records: its new size and
+/// the records of the old one to copy into it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Grow {
+    /// The slab's new size in records: retained and transient.
+    pub(crate) records: u32,
+    /// Records of the old slab to copy, from its start: its retained space
+    /// before the first growth of the frame (its transient region is
+    /// written again whole).
+    pub(crate) keep: u32,
+}
+
+/// What the store keeps of a run: a draw of a kind's slot, or a barrier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    Draw(usize),
+    Barrier,
+}
+
+/// Whether the store keeps `run`: drawn kinds and effect barriers with
+/// records and a row in the table.
+fn kept(run: &Run, max_rows: u32) -> Option<Kept> {
+    if run.count == 0 || run.row >= max_rows {
+        return None;
+    }
+    match slot(run.kind) {
+        Some(slot) => Some(Kept::Draw(slot)),
+        None => (run.kind == KindId::Effect).then_some(Kept::Barrier),
+    }
 }
 
 /// Cumulative store counters, and gauges of what it holds now.
@@ -80,8 +147,12 @@ pub struct StoreStats {
     /// Segment parts placed in a transient region: past the budget or with
     /// no block free (drawn, not retained).
     pub over_budget: u64,
-    /// Segment parts that fit nowhere (not drawn).
+    /// Segment parts that fit nowhere, past a slab's hard limit (not
+    /// drawn).
     pub not_drawn: u64,
+    /// Slab growths: a kind's retained space or transient region made
+    /// larger, each a transition frame.
+    pub slab_grows: u64,
     /// Rewrites that changed size class and so moved to a new block.
     pub moves: u64,
     /// Rewrites copied into the block they already had.
@@ -90,13 +161,14 @@ pub struct StoreStats {
     pub allocs: u64,
     /// Blocks freed.
     pub frees: u64,
-    /// Records of kinds this renderer does not draw yet (skipped).
+    /// Records of kinds this renderer does not draw yet (skipped; effect
+    /// runs are kept as barriers but draw nothing).
     pub unsupported_records: u64,
     /// Runs and row writes naming a row past the row table (skipped).
     pub row_out_of_range: u64,
-    /// Draw-list order sorts (the live set, a key or a layer changed).
+    /// Painter-order sorts (the live set, a key or a layer changed).
     pub sorts: u64,
-    /// Draw-list range walks (any structural change).
+    /// Painter-list walks (any structural change).
     pub rebuilds: u64,
     /// FULL deltas applied: transition frames.
     pub fulls: u64,
@@ -108,7 +180,8 @@ pub struct StoreStats {
     pub compactions: u64,
     /// Transient-region packs.
     pub packs: u64,
-    /// Segment table, run table or draw list grows past their reservation.
+    /// Segment table, run table or painter list grows past their
+    /// reservation.
     pub table_grows: u64,
     /// Staged frames that waited for the GPU because their delta could
     /// free more blocks than the free queue had room for (also counted in
@@ -146,6 +219,8 @@ pub(crate) struct StoreConfig {
     pub(crate) budget_bytes: u64,
     /// Freed blocks each kind can hold waiting for their submission.
     pub(crate) pending: usize,
+    /// The most records each kind's slab may grow to, by slot.
+    pub(crate) max_records: [u32; DRAWN.len()],
 }
 
 /// The frame a change is made in.
@@ -188,28 +263,36 @@ pub(crate) struct Placed {
     pub(crate) stale: [u32; DRAWN.len()],
 }
 
+/// A kept run's painter entry: its slot (or [`BARRIER`]), first record and
+/// count, from its segment's per-kind `bases`; `offsets` carries each
+/// kind's records so far in the segment.
+fn entry_of(
+    run: &RunInfo,
+    bases: &[Option<u32>; DRAWN.len()],
+    offsets: &mut [u32; DRAWN.len()],
+) -> (u8, u32, u32) {
+    match slot(run.kind) {
+        Some(slot) => {
+            let offset = offsets[slot];
+            offsets[slot] += run.count;
+            match bases[slot] {
+                Some(base) => (slot as u8, base + offset, run.count),
+                None => (slot as u8, 0, 0),
+            }
+        }
+        None => (BARRIER, 0, 0),
+    }
+}
+
 /// The kind slot and drawability of a run, without counting.
 fn drawn_slot(run: &Run, max_rows: u32) -> Option<usize> {
-    let slot = slot(run.kind)?;
-    (run.count > 0 && run.row < max_rows).then_some(slot)
+    match kept(run, max_rows)? {
+        Kept::Draw(slot) => Some(slot),
+        Kept::Barrier => None,
+    }
 }
 
-/// Runs of `(kind, count)` with neighbours of one kind merged.
-fn stretches(runs: impl Iterator<Item = (KindId, u32)>) -> impl Iterator<Item = (KindId, u32)> {
-    let mut runs = runs.peekable();
-    std::iter::from_fn(move || {
-        let (kind, mut count) = runs.next()?;
-        while let Some(&(next, more)) = runs.peek()
-            && next == kind
-        {
-            count += more;
-            runs.next();
-        }
-        Some((kind, count))
-    })
-}
-
-/// The segment table, each kind's blocks, and the draw list.
+/// The segment table, each kind's blocks, and the painter list.
 pub(crate) struct Store {
     table: SegmentTable,
     allocs: [KindAlloc; DRAWN.len()],
@@ -219,9 +302,31 @@ pub(crate) struct Store {
     budget: Budget,
     /// Live segments as (layer, key, index), sorted when `order_dirty`.
     order: Vec<(Layer, u64, u32)>,
-    draws: Vec<DrawRange>,
+    painter: Vec<PRun>,
     order_dirty: bool,
-    ranges_dirty: bool,
+    /// The painter list must be walked again.
+    painter_dirty: bool,
+    /// Every entry's address must be read again (a pack or a growth moved
+    /// transient spans).
+    addresses_all: bool,
+    /// Segments written since the encode last read the list, whose entries'
+    /// addresses may have changed; reserved, and past it `addresses_all`.
+    touched: Vec<u32>,
+    /// Footprints that runs no longer have, as (container, footprint) from
+    /// their caches: removed, replaced or moved in order. Reserved; past
+    /// it the layering starts over.
+    vacated: Vec<Vacated>,
+    vacated_overflow: bool,
+    /// A run's shape changed, or a footprint was vacated, since the
+    /// layering last ran.
+    geometry_dirty: bool,
+    /// A FULL delta dropped everything since the encode last read the list.
+    reset_since: bool,
+    /// A kept run's row changed since the encode last read the list: its
+    /// container may have, so the layering cuts its groups again.
+    regroup_since: bool,
+    grows: [Option<Grow>; DRAWN.len()],
+    max_records: [u32; DRAWN.len()],
     max_rows: u32,
     pub(crate) resync: Resync,
     stats: StoreStats,
@@ -231,12 +336,15 @@ impl Store {
     pub(crate) fn new(config: StoreConfig) -> Self {
         let segments = config.segments as usize;
         let transient = config.transient;
-        let records = config
-            .records
-            .map(|records| records.min(MAX_RECORDS - transient));
+        let max_records: [u32; DRAWN.len()] = std::array::from_fn(|slot| {
+            config.max_records[slot].clamp(2 * transient.max(1), MAX_RECORDS)
+        });
+        let records: [u32; DRAWN.len()] =
+            std::array::from_fn(|slot| config.records[slot].min(max_records[slot] - transient));
         let largest = SIZES.iter().max().copied().unwrap_or(0);
+        let runs = config.runs as usize;
         Self {
-            table: SegmentTable::new(segments, config.runs as usize),
+            table: SegmentTable::new(segments, runs),
             allocs: std::array::from_fn(|slot| KindAlloc::new(records[slot], config.pending)),
             transient: std::array::from_fn(|slot| {
                 Transient::new(records[slot], transient, SIZES[slot])
@@ -244,9 +352,18 @@ impl Store {
             scratch: Vec::with_capacity(transient as usize * largest),
             budget: Budget::new(config.budget_bytes),
             order: Vec::with_capacity(segments),
-            draws: Vec::with_capacity(segments),
+            painter: Vec::with_capacity(runs),
             order_dirty: false,
-            ranges_dirty: false,
+            painter_dirty: false,
+            addresses_all: false,
+            touched: Vec::with_capacity(segments),
+            vacated: Vec::with_capacity(runs),
+            vacated_overflow: false,
+            geometry_dirty: false,
+            reset_since: false,
+            regroup_since: false,
+            grows: [None; DRAWN.len()],
+            max_records,
             max_rows: config.max_rows,
             resync: Resync::default(),
             stats: StoreStats {
@@ -335,7 +452,27 @@ impl Store {
         }
         self.table.clear();
         self.order_dirty = true;
-        self.ranges_dirty = true;
+        self.painter_dirty = true;
+        self.reset_since = true;
+        self.geometry_dirty = true;
+        self.vacated.clear();
+        self.vacated_overflow = false;
+        self.touched.clear();
+    }
+
+    /// Note the cached footprints of `runs` as vacated: the layering checks
+    /// what they overlapped.
+    fn vacate(vacated: &mut Vec<Vacated>, overflow: &mut bool, runs: &[RunInfo]) {
+        for run in runs {
+            if run.container == NO_CONTAINER {
+                continue;
+            }
+            if vacated.len() == vacated.capacity() {
+                *overflow = true;
+                return;
+            }
+            vacated.push((run.container, run.foot));
+        }
     }
 
     /// Free a segment's part.
@@ -368,6 +505,12 @@ impl Store {
             for (slot, part) in parts.into_iter().enumerate() {
                 Self::release(&mut self.allocs, &mut self.transient, slot, part, frame);
             }
+            Self::vacate(
+                &mut self.vacated,
+                &mut self.vacated_overflow,
+                self.table.runs_of(index),
+            );
+            self.geometry_dirty = true;
             self.table.clear_runs(index);
             self.table.set_live(index, false);
             self.order_dirty = true;
@@ -383,22 +526,25 @@ impl Store {
         for write in delta.segments() {
             let runs = delta.runs_of(write);
             let mut totals = [0u32; DRAWN.len()];
-            let mut drawn = 0;
+            let mut kept_runs = 0;
             for run in runs {
                 if slot(run.kind).is_none() {
                     self.stats.unsupported_records += u64::from(run.count);
                 } else if run.row >= self.max_rows {
                     self.stats.row_out_of_range += 1;
                 }
-                if let Some(slot) = drawn_slot(run, self.max_rows) {
-                    totals[slot] += run.count;
-                    drawn += 1;
+                if let Some(kind) = kept(run, self.max_rows) {
+                    kept_runs += 1;
+                    if let Kept::Draw(slot) = kind {
+                        totals[slot] += run.count;
+                    }
                 }
             }
             let index = write.id.index() as usize;
             let segment = self.table.row(index);
             let was_live = segment.live;
-            if !was_live || segment.key != write.order_key || segment.layer != write.layer {
+            let moved = !was_live || segment.key != write.order_key || segment.layer != write.layer;
+            if moved {
                 self.order_dirty = true;
             }
             segment.generation = write.id.generation();
@@ -407,7 +553,12 @@ impl Store {
             segment.root_row = write.root_row.get();
             segment.clip_group = write.clip_group;
             self.table.set_live(index, true);
-            self.place_runs(index, runs, drawn);
+            self.place_runs(index, runs, kept_runs, moved && was_live);
+            if self.touched.len() < self.touched.capacity() {
+                self.touched.push(index as u32);
+            } else {
+                self.addresses_all = true;
+            }
             for (slot, &need) in totals.iter().enumerate() {
                 self.place_part(index, slot, need, frame);
                 let part = self.table.rows()[index].parts[slot];
@@ -427,38 +578,63 @@ impl Store {
         placed
     }
 
-    /// Store a write's drawable runs, noting whether the draw list's ranges
-    /// change: they do when the segment's sequence of kinds, with the
-    /// records of each stretch of one kind, changes (a split of one kind's
-    /// records into runs by row changes no draw).
-    fn place_runs(&mut self, index: usize, runs: &[Run], drawn: usize) {
+    /// Store a write's kept runs. A run that keeps its slot and its shape
+    /// (bounds, row, pad and kind) keeps its cached footprint and layer;
+    /// any other is stale, and the footprints it had are vacated. `moved`:
+    /// the live segment changed its place in painter's order, so all its
+    /// runs are.
+    fn place_runs(&mut self, index: usize, runs: &[Run], kept_runs: usize, moved: bool) {
         let max_rows = self.max_rows;
-        let new = runs
-            .iter()
-            .filter(|run| drawn_slot(run, max_rows).is_some())
-            .map(|run| (run.kind, run.count));
-        let old = self
-            .table
-            .runs_of(index)
-            .iter()
-            .map(|run| (run.kind, run.count));
-        if !stretches(old).eq(stretches(new)) {
-            self.ranges_dirty = true;
+        let same_len = self.table.runs_of(index).len() == kept_runs;
+        if !same_len || moved {
+            Self::vacate(
+                &mut self.vacated,
+                &mut self.vacated_overflow,
+                self.table.runs_of(index),
+            );
+            self.geometry_dirty = true;
         }
-        let slots = self.table.replace_runs(index, drawn);
+        if self.table.replace_runs(index, kept_runs) {
+            self.painter_dirty = true;
+        }
+        let (mut stale, mut regroup) = (false, false);
+        let slots = self.table.runs_of_mut(index);
         let mut at = 0;
         for run in runs {
-            if drawn_slot(run, max_rows).is_some() {
-                slots[at] = RunInfo {
-                    bounds: run.bounds,
-                    count: run.count,
-                    row: run.row,
-                    pad: run.pad,
-                    kind: run.kind,
-                };
-                at += 1;
+            if kept(run, max_rows).is_none() {
+                continue;
             }
+            let new = RunInfo {
+                bounds: run.bounds,
+                count: run.count,
+                row: run.row,
+                pad: run.pad,
+                kind: run.kind,
+                ..RunInfo::default()
+            };
+            let slot = &mut slots[at];
+            if same_len && !moved && slot.same_shape(&new) {
+                slot.count = run.count;
+            } else {
+                if same_len && !moved {
+                    // A kept slot: what it overlapped is checked, and a new
+                    // row may put it in another container's group.
+                    regroup |= slot.row != new.row;
+                    if slot.container != NO_CONTAINER {
+                        if self.vacated.len() < self.vacated.capacity() {
+                            self.vacated.push((slot.container, slot.foot));
+                        } else {
+                            self.vacated_overflow = true;
+                        }
+                    }
+                }
+                *slot = new;
+                stale = true;
+            }
+            at += 1;
         }
+        self.geometry_dirty |= stale;
+        self.regroup_since |= regroup;
     }
 
     /// Give the segment at `index` room for `need` records of the kind in
@@ -470,9 +646,6 @@ impl Store {
             && need > 0
             && capacity_for(need) == block.capacity
         {
-            if part.used != need {
-                self.ranges_dirty = true;
-            }
             self.table.rows_mut()[index].parts[slot].used = need;
             self.stats.rewrites_in_place += 1;
             return;
@@ -484,14 +657,12 @@ impl Store {
             Self::release(&mut self.allocs, &mut self.transient, slot, part, frame);
             // Off the table before a pack walks it.
             self.table.rows_mut()[index].parts[slot] = Part::default();
-            self.ranges_dirty = true;
         }
         let mut placed = Part::default();
         if need > 0 {
-            self.ranges_dirty = true;
             let bytes = u64::from(capacity_for(need)) * SIZES[slot] as u64;
             let retained = if self.budget.admits(self.held(), bytes) {
-                self.allocs[slot].alloc(need, frame.fence.done)
+                self.alloc_or_grow(slot, need, frame)
             } else {
                 None
             };
@@ -507,9 +678,60 @@ impl Store {
         self.table.rows_mut()[index].parts[slot] = placed;
     }
 
-    /// A span of the kind's transient region, packed first when needed, or
-    /// nothing (counted) when the region is full.
+    /// A block of the kind's retained space, the space grown first when no
+    /// block holds `need` records.
+    fn alloc_or_grow(
+        &mut self,
+        slot: usize,
+        need: u32,
+        frame: Frame,
+    ) -> Option<(alloc::Block, bool)> {
+        if let Some(found) = self.allocs[slot].alloc(need, frame.fence.done) {
+            return Some(found);
+        }
+        let retained = self.allocs[slot].capacity();
+        let region = self.transient[slot].capacity();
+        let room = self.max_records[slot].saturating_sub(region);
+        let wanted = (2 * retained).max(retained + capacity_for(need)).min(room);
+        if wanted <= retained {
+            return None;
+        }
+        self.note_grow(slot, wanted + region, retained);
+        self.allocs[slot].grow(wanted);
+        self.transient[slot].relocate(wanted, region);
+        self.addresses_all = true;
+        self.allocs[slot].alloc(need, frame.fence.done)
+    }
+
+    /// Note that the kind's slab grows to `records`, from a slab whose
+    /// retained space held `retained` records.
+    fn note_grow(&mut self, slot: usize, records: u32, retained: u32) {
+        self.stats.slab_grows += 1;
+        let keep = self.grows[slot].map_or(retained, |grow| grow.keep);
+        self.grows[slot] = Some(Grow { records, keep });
+    }
+
+    /// The slabs to grow before this apply writes any record; taken once.
+    pub(crate) fn take_grows(&mut self) -> [Option<Grow>; DRAWN.len()] {
+        std::mem::take(&mut self.grows)
+    }
+
+    /// A span of the kind's transient region, packed first when needed and
+    /// grown when too small, or nothing (counted) past the slab's limit.
     fn place_transient(&mut self, slot: usize, need: u32) -> Part {
+        if !self.transient[slot].fits(need) {
+            let retained = self.allocs[slot].capacity();
+            let region = self.transient[slot].capacity();
+            let room = self.max_records[slot].saturating_sub(retained);
+            let wanted = (2 * region)
+                .max(self.transient[slot].live() + need)
+                .min(room);
+            if wanted > region {
+                self.note_grow(slot, retained + wanted, retained);
+                self.transient[slot].relocate(retained, wanted);
+                self.addresses_all = true;
+            }
+        }
         let region = &self.transient[slot];
         if !region.fits(need) {
             self.stats.not_drawn += 1;
@@ -539,7 +761,7 @@ impl Store {
                 part.place = Place::Transient { first };
             }
         }
-        self.ranges_dirty = true;
+        self.addresses_all = true;
     }
 
     /// Copy a write's records of the kind in `slot` into its transient
@@ -629,25 +851,121 @@ impl Store {
             {
                 segment.key = edit.key;
                 self.order_dirty = true;
+                let index = edit.id.index() as usize;
+                // Its runs move in painter's order: their layers are
+                // computed again, and what they overlapped is checked.
+                Self::vacate(
+                    &mut self.vacated,
+                    &mut self.vacated_overflow,
+                    self.table.runs_of(index),
+                );
+                for run in self.table.runs_of_mut(index) {
+                    run.stale = true;
+                }
+                self.geometry_dirty = true;
             }
         }
     }
 
-    /// The draw list, sorted and walked again first if the structure
-    /// changed.
-    pub(crate) fn draws(&mut self) -> &[DrawRange] {
+    /// Bring the painter list up to date: sorted and walked again after a
+    /// structural change, or the entries of the segments written since
+    /// read again. What changed since the last call.
+    pub(crate) fn refresh(&mut self) -> PainterChanges {
+        let mut changes = PainterChanges {
+            reset: std::mem::take(&mut self.reset_since),
+            structure: std::mem::take(&mut self.regroup_since),
+            ..PainterChanges::default()
+        };
         if self.order_dirty {
             self.sort();
         }
-        if self.ranges_dirty {
+        if self.painter_dirty {
             self.rebuild();
+            changes.structure = true;
+            changes.addresses = true;
+        } else if self.addresses_all {
+            for at in 0..self.order.len() {
+                let index = self.order[at].2 as usize;
+                changes.addresses |= self.read_addresses(index);
+            }
+        } else {
+            for at in 0..self.touched.len() {
+                let index = self.touched[at] as usize;
+                if self.table.rows()[index].live {
+                    changes.addresses |= self.read_addresses(index);
+                }
+            }
         }
-        &self.draws
+        self.touched.clear();
+        self.addresses_all = false;
+        changes
+    }
+
+    /// The painter list as the last [`Self::refresh`] left it.
+    pub(crate) fn painter(&self) -> &[PRun] {
+        &self.painter
+    }
+
+    /// What the layering reads: the painter list, the run table (for the
+    /// layering's caches), the footprints vacated since [`Self::layered`]
+    /// (`None` when more were vacated than the list holds: the layering
+    /// starts over), and whether a run's shape changed or a footprint was
+    /// vacated since then.
+    pub(crate) fn layering_input(&mut self) -> (&[PRun], &mut [RunInfo], Option<&[Vacated]>, bool) {
+        let vacated = (!self.vacated_overflow).then_some(self.vacated.as_slice());
+        (
+            &self.painter,
+            self.table.runs_mut(),
+            vacated,
+            self.geometry_dirty,
+        )
+    }
+
+    /// The layering has read [`Self::layering_input`]: the vacated list
+    /// and the geometry flag start over.
+    pub(crate) fn layered(&mut self) {
+        self.vacated.clear();
+        self.vacated_overflow = false;
+        self.geometry_dirty = false;
+    }
+
+    /// Where the segment at `index`'s runs start in each kind's slab.
+    fn bases(&self, index: usize) -> [Option<u32>; DRAWN.len()] {
+        let parts = self.table.rows()[index].parts;
+        std::array::from_fn(|slot| match parts[slot].place {
+            Place::Retained(block) => Some(block.first),
+            Place::Transient { first } => Some(self.transient[slot].base + first),
+            Place::None => None,
+        })
+    }
+
+    /// Read the segment at `index`'s entries' kinds, first records and
+    /// counts again (a rewrite that keeps its run count may change a run's
+    /// kind); whether any changed.
+    fn read_addresses(&mut self, index: usize) -> bool {
+        let bases = self.bases(index);
+        let segment = &self.table.rows()[index];
+        let (start, len) = (segment.runs.start as usize, segment.runs.len as usize);
+        let at = segment.painter as usize;
+        let runs = &self.table.runs()[start..start + len];
+        let Some(entries) = self.painter.get_mut(at..at + len) else {
+            return false;
+        };
+        let mut offsets = [0u32; DRAWN.len()];
+        let mut changed = false;
+        for (entry, run) in entries.iter_mut().zip(runs) {
+            let read = entry_of(run, &bases, &mut offsets);
+            if (entry.slot, entry.first, entry.count) != read {
+                (entry.slot, entry.first, entry.count) = read;
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn sort(&mut self) {
         self.order_dirty = false;
-        self.ranges_dirty = true;
+        self.painter_dirty = true;
         self.stats.sorts += 1;
         self.order.clear();
         for (index, segment) in self.table.rows().iter().enumerate() {
@@ -660,42 +978,30 @@ impl Store {
             .sort_unstable_by_key(|&(layer, key, index)| (layer as u8, key, index));
     }
 
+    /// Walk every live segment's runs in painter's order into the list.
     fn rebuild(&mut self) {
-        self.ranges_dirty = false;
+        self.painter_dirty = false;
         self.stats.rebuilds += 1;
-        self.draws.clear();
-        for &(_, _, index) in &self.order {
-            let index = index as usize;
-            let parts = self.table.rows()[index].parts;
+        self.painter.clear();
+        for at in 0..self.order.len() {
+            let index = self.order[at].2 as usize;
+            let bases = self.bases(index);
+            let first_entry = self.painter.len() as u32;
+            let segment = &mut self.table.rows_mut()[index];
+            segment.painter = first_entry;
+            let start = segment.runs.start;
             let mut offsets = [0u32; DRAWN.len()];
-            for run in self.table.runs_of(index) {
-                let Some(slot) = slot(run.kind) else { continue };
-                let offset = offsets[slot];
-                offsets[slot] += run.count;
-                let base = match parts[slot].place {
-                    Place::Retained(block) => block.first,
-                    Place::Transient { first } => self.transient[slot].base + first,
-                    Place::None => continue,
-                };
-                let first = base + offset;
-                match self.draws.last_mut() {
-                    Some(last)
-                        if last.slot as usize == slot && last.first + last.count == first =>
-                    {
-                        last.count += run.count;
-                    }
-                    _ => {
-                        // Reserved at one draw per segment; kinds that
-                        // alternate within a segment can need more.
-                        let grows = self.draws.len() == self.draws.capacity();
-                        self.stats.table_grows += u64::from(grows);
-                        self.draws.push(DrawRange {
-                            slot: slot as u8,
-                            first,
-                            count: run.count,
-                        });
-                    }
-                }
+            for (i, run) in self.table.runs_of(index).iter().enumerate() {
+                let (slot, first, count) = entry_of(run, &bases, &mut offsets);
+                let grows = self.painter.len() == self.painter.capacity();
+                self.stats.table_grows += u64::from(grows);
+                self.painter.push(PRun {
+                    first,
+                    count,
+                    run: start + i as u32,
+                    seg: index as u32,
+                    slot,
+                });
             }
         }
     }

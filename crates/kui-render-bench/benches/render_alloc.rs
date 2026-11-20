@@ -2,7 +2,10 @@
 //! `render/quads_{static,tick}/{1k,145k}/<backend>/{own,wgpu}` (snapped
 //! flat quads), `render/rrect_dense/<backend>/{own,wgpu}` (145,000
 //! rounded quads) and `render/lines_grid/<backend>/{own,wgpu}` (50,000
-//! chart-grid lines), both ticking: 100 single-record rewrites a frame.
+//! chart-grid lines), both ticking: 100 single-record rewrites a frame;
+//! and `render/list_2k_<phase>/<backend>/{own,wgpu}`, the 2,000-row list
+//! scene's phases (`first`, `full_theme`, `full_scroll`, `resize`,
+//! `tick`).
 //!
 //! Each row draws fenced frames (each after the last has completed, so
 //! every write is in place and the counts repeat exactly) and prints one
@@ -25,9 +28,10 @@ use kui_render::regions::AllocRegion;
 use kui_render::{DeviceOptions, DeviceShared, UploadRoute};
 use kui_render_bench::acceptance::SceneRun;
 use kui_render_bench::counters::{self, Counting, Snapshot as AllocSnapshot};
-use kui_render_bench::scenes::MakeGrid;
 use kui_render_bench::scenes::lines::LineGrid;
+use kui_render_bench::scenes::list::{ListScene, ListSize};
 use kui_render_bench::scenes::quads::{GridSize, Phase, QuadGrid, QuadStyle};
+use kui_render_bench::scenes::{MakeGrid, SceneGrid};
 
 #[global_allocator]
 static ALLOC: Counting = counters::counting();
@@ -146,6 +150,13 @@ fn render_alloc(c: &mut Criterion) {
         for (region, name) in REGIONS {
             let id = format!("{family}/{BACKEND}/{name}");
             row(&mut group, &id, grid, Phase::Tick, region);
+        }
+    }
+    let list: MakeGrid = || Box::new(ListScene::new(ListSize::Rows2k));
+    for phase in ListScene::new(ListSize::Rows2k).phases() {
+        for (region, name) in REGIONS {
+            let id = format!("list_2k_{}/{BACKEND}/{name}", phase.name());
+            row(&mut group, &id, list, *phase, region);
         }
     }
     group.finish();

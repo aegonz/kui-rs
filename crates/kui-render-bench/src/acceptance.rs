@@ -12,11 +12,13 @@ use std::time::{Duration, Instant};
 use kui_records::FrameDelta;
 use kui_render::regions::AllocRegion;
 use kui_render::{
-    Counters, DeviceOptions, DeviceShared, RetainedTarget, WindowConfig, WindowRenderer,
+    Counters, DeviceOptions, DeviceShared, FrameReport, RetainedTarget, WindowConfig,
+    WindowRenderer,
 };
 
 use crate::counters::Snapshot as AllocSnapshot;
 use crate::scenes::lines::LineGrid;
+use crate::scenes::list::{ListScene, ListSize};
 use crate::scenes::quads::{self, GridSize, Phase, QuadGrid, QuadStyle};
 use crate::scenes::{MakeGrid, SceneGrid};
 
@@ -153,6 +155,24 @@ pub struct PhaseReport {
     /// live segment after a structural change), in µs; only with the
     /// `metrics` feature.
     pub draw_list_us: Option<Spread>,
+    /// The whole encode per frame (the draw lists and layers, the order
+    /// ring's write and the passes' recording; not the submit), in µs;
+    /// only with the `metrics` feature.
+    pub encode_us: Option<Spread>,
+    /// The frames were drawn by the per-run reference renderer.
+    pub reference: bool,
+    /// Instances drawn through the order ring in the last frame.
+    pub ordered_instances: u32,
+    /// Frames that built their draw lists again.
+    pub lists_built: u64,
+    /// Bytes written to the order ring.
+    pub order_bytes: u64,
+    /// Frames whose order-ring bytes were not 4 per ordered instance (at
+    /// least 16) when they built their lists, or not 0 when they did not.
+    pub order_mismatches: u64,
+    /// Footprints and layer offsets computed.
+    pub footprint_writes: u64,
+    pub layer_writes: u64,
     /// The store's live and high-water bytes after the phase.
     pub live_bytes: u64,
     pub high_water_bytes: u64,
@@ -189,20 +209,23 @@ impl PhaseReport {
         let load = self
             .load
             .map_or_else(|| "unknown".to_owned(), |load| format!("{load:.2}"));
-        let [structure, draw_list] = [self.structure_us, self.draw_list_us]
+        let [structure, draw_list, encode] = [self.structure_us, self.draw_list_us, self.encode_us]
             .map(|spread| spread.map_or_else(|| "off".to_owned(), |spread| spread.to_string()));
         format!(
-            "{} scene={} phase={} pacing={} route={} frames={} draws={} instances={} \
+            "{} scene={} phase={} pacing={} encode={} route={} frames={} draws={} instances={} \
              written_bytes={} uploaded_bytes={} own_allocs={} wgpu_allocs_per_frame={:.2} \
              apply_us={} frame_cpu_us={} poll_us={} poll_allocs={} frames_staged={} \
              late_frames={} upload_waits={} upload_wait_us={} ring_waits={} ring_wait_us={} \
              gpu_ms={gpu} gpu_invalid={} \
              load={load} moves={} structure_us_per_change={structure} draw_list_us={draw_list} \
+             encode_us={encode} ordered_instances={} lists_built={} order_bytes={} \
+             order_mismatches={} footprint_writes={} layer_writes={} \
              live_bytes={} high_water_bytes={} peak_held_bytes={}",
             self.family,
             self.scene,
             self.phase.name(),
             self.pacing.name(),
+            if self.reference { "per_run" } else { "layered" },
             self.route,
             self.frames,
             self.draws,
@@ -223,6 +246,12 @@ impl PhaseReport {
             self.ring_wait_us,
             self.gpu_invalid,
             self.moves,
+            self.ordered_instances,
+            self.lists_built,
+            self.order_bytes,
+            self.order_mismatches,
+            self.footprint_writes,
+            self.layer_writes,
             self.live_bytes,
             self.high_water_bytes,
             self.peak_held_bytes,
@@ -236,12 +265,13 @@ pub struct SceneRun {
     target: RetainedTarget,
     grid: Box<dyn SceneGrid>,
     delta: FrameDelta,
+    /// The window draws with the per-run reference renderer.
+    reference: bool,
     /// The FULL frame's bytes: what its delta and the renderer's derived
-    /// streams (resolved rows, globals, the dash table) carried, and what
-    /// was uploaded. The
-    /// record and palette bytes come from the delta; the rows and globals
-    /// from the renderer's own reports, so only the first two are checked
-    /// independently.
+    /// streams (resolved rows, globals, the dash table, the order ring)
+    /// carried, and what was uploaded. The record and palette bytes come
+    /// from the delta; the derived streams from the renderer's own reports,
+    /// so only the first two are checked independently.
     pub setup_bytes: (u64, u64),
 }
 
@@ -274,13 +304,15 @@ impl SceneRun {
             .sum();
         let applied = window.apply(&full);
         let frame = window.render_full(&target);
-        let derived = applied.row_bytes + frame.globals_bytes + frame.dash_bytes;
+        let derived =
+            applied.row_bytes + frame.globals_bytes + frame.dash_bytes + frame.order_bytes;
         let written = quads::run_bytes(&full) + palette + derived;
         let mut run = Self {
             window,
             target,
             grid,
             delta: FrameDelta::new(),
+            reference: false,
             setup_bytes: (written, 0),
         };
         run.setup_bytes.1 = run.uploaded();
@@ -291,6 +323,31 @@ impl SceneRun {
     /// The window.
     pub const fn window(&self) -> &WindowRenderer {
         &self.window
+    }
+
+    /// The scene.
+    pub fn grid(&self) -> &dyn SceneGrid {
+        self.grid.as_ref()
+    }
+
+    /// Draw the next frames with the per-run reference renderer (one draw
+    /// per run, in painter's order) or, with `false`, the layered order
+    /// lists. A measurement only, so only with the `metrics` feature.
+    #[cfg(feature = "metrics")]
+    pub fn set_reference(&mut self, reference: bool) {
+        self.reference = reference;
+        self.window.set_encode_mode(if reference {
+            kui_render::EncodeMode::PerRun
+        } else {
+            kui_render::EncodeMode::Layered
+        });
+    }
+
+    /// The retained target's pixels, once the last frame has completed;
+    /// `shared` is the window's device.
+    pub fn pixels(&mut self, shared: &DeviceShared) -> Vec<u8> {
+        self.wait();
+        self.target.read_pixels(shared)
     }
 
     fn uploaded(&self) -> u64 {
@@ -326,6 +383,7 @@ impl SceneRun {
             poll_allocs: a1.since(a0).allocs(),
             draws: report.draws,
             instances: report.instances,
+            report,
             written: quads::run_bytes(&self.delta),
             poll: t1 - t0,
             apply: t2 - t1,
@@ -337,16 +395,10 @@ impl SceneRun {
         }
     }
 
-    /// Run [`WARMUP`] and then `frames` frames of `phase` with `pacing`.
-    pub fn phase(&mut self, phase: Phase, pacing: Pacing, frames: u32) -> PhaseReport {
-        let mut gpu = Vec::new();
-        self.window.read_gpu_times(&mut gpu);
-        gpu.clear();
-        let mut times: [Vec<f64>; 5] = Default::default();
-        for list in &mut times {
-            list.reserve(frames as usize);
-        }
-        let mut report = PhaseReport {
+    /// A report for `frames` frames of `phase` with `pacing`, with nothing
+    /// counted yet.
+    fn empty_report(&self, phase: Phase, pacing: Pacing, frames: u32) -> PhaseReport {
+        PhaseReport {
             family: self.grid.family(),
             scene: self.grid.size_name(),
             phase,
@@ -375,10 +427,30 @@ impl SceneRun {
             moves: 0,
             structure_us: None,
             draw_list_us: None,
+            encode_us: None,
+            reference: self.reference,
+            ordered_instances: 0,
+            lists_built: 0,
+            order_bytes: 0,
+            order_mismatches: 0,
+            footprint_writes: 0,
+            layer_writes: 0,
             live_bytes: 0,
             high_water_bytes: 0,
             peak_held_bytes: 0,
-        };
+        }
+    }
+
+    /// Run [`WARMUP`] and then `frames` frames of `phase` with `pacing`.
+    pub fn phase(&mut self, phase: Phase, pacing: Pacing, frames: u32) -> PhaseReport {
+        let mut gpu = Vec::new();
+        self.window.read_gpu_times(&mut gpu);
+        gpu.clear();
+        let mut times: [Vec<f64>; 6] = Default::default();
+        for list in &mut times {
+            list.reserve(frames as usize);
+        }
+        let mut report = self.empty_report(phase, pacing, frames);
         let mut before = self.window.counters();
         let mut uploaded = 0;
         let mut slot = Instant::now();
@@ -430,6 +502,13 @@ impl SceneRun {
             report.written_bytes += frame.written;
             report.draws = frame.draws;
             report.instances = frame.instances;
+            let drawn = frame.report;
+            report.ordered_instances = drawn.ordered_instances;
+            report.lists_built += u64::from(drawn.lists_built);
+            report.order_bytes += drawn.order_bytes;
+            report.order_mismatches += u64::from(drawn.order_bytes != order_bytes(&drawn));
+            report.footprint_writes += u64::from(drawn.footprint_writes);
+            report.layer_writes += u64::from(drawn.layer_writes);
             times[0].push(micros(frame.apply));
             times[1].push(micros(frame.cpu));
             times[2].push(micros(frame.poll));
@@ -438,14 +517,16 @@ impl SceneRun {
                     times[3].push(frame.structure_us);
                 }
                 times[4].push(frame.draw_list_us);
+                times[5].push(drawn.encode_ns as f64 / 1e3);
             }
         }
         let after = self.window.counters();
         report.uploaded_bytes = self.uploaded() - uploaded;
         report.take_counters(&before, &after);
-        let [apply, cpu, poll, structure, draw_list] = &mut times;
+        let [apply, cpu, poll, structure, draw_list, encode] = &mut times;
         report.structure_us = Spread::of(structure);
         report.draw_list_us = Spread::of(draw_list);
+        report.encode_us = Spread::of(encode);
         report.apply_us = Spread::of(apply).unwrap_or_default();
         report.frame_cpu_us = Spread::of(cpu).unwrap_or_default();
         report.poll_us = Spread::of(poll).unwrap_or_default();
@@ -470,6 +551,8 @@ pub struct Frame {
     pub draws: u32,
     /// Instances drawn.
     pub instances: u32,
+    /// The renderer's report of the frame.
+    pub report: FrameReport,
     /// Record bytes the frame's delta carried.
     pub written: u64,
     /// The completion check.
@@ -489,6 +572,16 @@ fn micros(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1e6
 }
 
+/// The order-ring bytes a frame writes: 4 per ordered instance (at least
+/// 16) when it built its lists and draws through the ring, else none.
+pub fn order_bytes(report: &FrameReport) -> u64 {
+    if report.lists_built && report.ordered_instances > 0 {
+        4 * u64::from(report.ordered_instances.max(4))
+    } else {
+        0
+    }
+}
+
 /// The one-minute load average, from `sysctl` on macOS.
 fn load_average() -> Option<f64> {
     let output = std::process::Command::new("sysctl")
@@ -504,12 +597,17 @@ fn load_average() -> Option<f64> {
 ///
 /// It runs every scene and phase paced (sleeping, then spinning) and back
 /// to back, one line each on stdout. `--frames=N` sets the measured frames
-/// per phase (default 480).
+/// per phase (default 480); `--family=NAME` runs only that family's scenes
+/// (`quads`, `rrect`, `lines` or `ui/list`). With the `metrics` feature the
+/// list scenes also run each phase paced (sleeping, then spinning) with the
+/// per-run reference renderer, and a summary follows (`list_summary`).
 pub fn main(args: impl Iterator<Item = String>) -> i32 {
-    let mut frames = 480;
+    let (mut frames, mut family) = (480, None);
     for arg in args {
         if let Some(value) = arg.strip_prefix("--frames=") {
             frames = value.parse().unwrap_or(frames);
+        } else if let Some(value) = arg.strip_prefix("--family=") {
+            family = Some(value.to_owned());
         }
     }
     let shared = match DeviceShared::new(&DeviceOptions::from_env()) {
@@ -531,14 +629,25 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
         RetainedTarget::FORMAT,
         cfg!(feature = "metrics")
     );
-    let grids: [MakeGrid; 4] = [
+    let grids: [MakeGrid; 6] = [
         || Box::new(QuadGrid::new(GridSize::K1)),
         || Box::new(QuadGrid::new(GridSize::K145)),
         || Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded)),
         || Box::new(LineGrid::new()),
+        || Box::new(ListScene::new(ListSize::Rows2k)),
+        || Box::new(ListScene::new(ListSize::Rows200)),
     ];
+    let mut lists = Vec::new();
     for grid in grids {
-        let mut run = SceneRun::with_grid(&shared, grid(), GPU_TIMING_FRAMES);
+        let grid = grid();
+        if family
+            .as_deref()
+            .is_some_and(|family| family != grid.family())
+        {
+            continue;
+        }
+        let list = grid.family() == LIST;
+        let mut run = SceneRun::with_grid(&shared, grid, GPU_TIMING_FRAMES);
         let (written, uploaded) = run.setup_bytes;
         println!(
             "{} scene={} phase=full written_bytes={written} uploaded_bytes={uploaded}",
@@ -547,11 +656,127 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
         );
         for &phase in run.grid.phases() {
             for pacing in [Pacing::Paced, Pacing::PacedSpin, Pacing::BackToBack] {
-                println!("{}", run.phase(phase, pacing, frames).line());
+                let report = run.phase(phase, pacing, frames);
+                println!("{}", report.line());
+                if list && pacing != Pacing::BackToBack {
+                    lists.push(report);
+                }
             }
         }
+        #[cfg(feature = "metrics")]
+        if list {
+            run.set_reference(true);
+            for &phase in run.grid.phases() {
+                for pacing in [Pacing::Paced, Pacing::PacedSpin] {
+                    let report = run.phase(phase, pacing, frames);
+                    println!("{}", report.line());
+                    lists.push(report);
+                }
+            }
+            run.set_reference(false);
+        }
     }
+    list_summary(&lists);
     0
+}
+
+/// The list scene's family.
+const LIST: &str = "ui/list";
+
+/// The list scene's acceptance summary from its paced phases: per phase,
+/// the draws at 2,000 and 200 rows (at most 24, within 2 of each other),
+/// the encode p50 at both sizes (the larger against its bar) with the
+/// per-run reference's at 2,000 rows beside it, the order-ring mismatches
+/// and the wgpu allocations per frame at both sizes; then the cost of one
+/// draw, from the theme phase's layered and per-run frames (neither builds
+/// lists there, so the difference is the draws: their recording, their
+/// submit and their GPU time).
+///
+/// The bars are judged on the awake run (`paced_spin`), as the renderer's
+/// paced bars are until the frame thread's user-interactive arm reports;
+/// the sleeping run (`paced`) is printed beside it as a watch line.
+fn list_summary(reports: &[PhaseReport]) {
+    let find = |scene: &str, phase: Phase, pacing: Pacing, reference: bool| {
+        reports.iter().find(|report| {
+            report.scene == scene
+                && report.phase == phase
+                && report.pacing == pacing
+                && report.reference == reference
+        })
+    };
+    let p50 = |report: Option<&PhaseReport>| report.and_then(|r| r.encode_us).map(|s| s.p50);
+    let text = |value: Option<f64>| value.map_or_else(|| "off".to_owned(), |v| format!("{v:.2}"));
+    let (awake, asleep) = (Pacing::PacedSpin, Pacing::Paced);
+    for phase in ListScene::new(ListSize::Rows200).phases() {
+        let (Some(large), Some(small)) = (
+            find("2k", *phase, awake, false),
+            find("200", *phase, awake, false),
+        ) else {
+            continue;
+        };
+        let bar = match phase {
+            Phase::FullTheme | Phase::FullScroll => Some(60.0),
+            Phase::First | Phase::Resize => Some(250.0),
+            _ => None,
+        };
+        let encode = p50(Some(large))
+            .zip(p50(Some(small)))
+            .map(|(large, small)| large.max(small));
+        let meets = bar.zip(encode).map(|(bar, encode)| encode <= bar);
+        let (reference, reference_asleep) = (
+            find("2k", *phase, awake, true),
+            find("2k", *phase, asleep, true),
+        );
+        println!(
+            "{LIST} summary phase={} draws_2k={} draws_200={} draws_ok={} \
+             encode_us_p50_2k={} encode_us_p50_200={} bar_us={} meets_bar={meets:?} \
+             asleep_encode_us_p50_2k={} asleep_encode_us_p50_200={} \
+             per_run_draws_2k={} per_run_encode_us_p50_2k={} \
+             per_run_asleep_encode_us_p50_2k={} order_mismatches={} \
+             wgpu_allocs_per_frame_2k={:.2} wgpu_allocs_per_frame_200={:.2}",
+            phase.name(),
+            large.draws,
+            small.draws,
+            large.draws <= 24 && small.draws <= 24 && large.draws.abs_diff(small.draws) <= 2,
+            text(p50(Some(large))),
+            text(p50(Some(small))),
+            text(bar),
+            text(p50(find("2k", *phase, asleep, false))),
+            text(p50(find("200", *phase, asleep, false))),
+            reference.map_or(0, |r| r.draws),
+            text(p50(reference)),
+            text(p50(reference_asleep)),
+            large.order_mismatches + small.order_mismatches,
+            large.wgpu_allocs_per_frame(),
+            small.wgpu_allocs_per_frame(),
+        );
+    }
+    for pacing in [awake, asleep] {
+        let (Some(layered), Some(per_run)) = (
+            find("2k", Phase::FullTheme, pacing, false),
+            find("2k", Phase::FullTheme, pacing, true),
+        ) else {
+            continue;
+        };
+        let draws = f64::from(per_run.draws.saturating_sub(layered.draws).max(1));
+        let encode = p50(Some(per_run))
+            .zip(p50(Some(layered)))
+            .map(|(per_run, layered)| (per_run - layered) * 1e3 / draws);
+        let frame = (per_run.frame_cpu_us.p50 - layered.frame_cpu_us.p50) * 1e3 / draws;
+        let gpu = per_run
+            .gpu_ms
+            .zip(layered.gpu_ms)
+            .map(|(per_run, layered)| (per_run.p50 - layered.p50) * 1e6 / draws);
+        println!(
+            "{LIST} draw_cost phase=full_theme pacing={} draws={}..{} encode_ns_per_draw={} \
+             frame_cpu_ns_per_draw={frame:.2} gpu_ns_per_draw={}",
+            pacing.name(),
+            layered.draws,
+            per_run.draws,
+            text(encode),
+            text(gpu)
+        );
+    }
 }
 
 /// The binary's `churn` subcommand; returns its exit code, 2 without an
@@ -617,14 +842,17 @@ pub fn churn_main(args: impl Iterator<Item = String>) -> i32 {
     };
     let mut run = SceneRun::with_grid(&shared, Box::new(grid), 0);
     let frames = u32::try_from(every * 120).unwrap_or(u32::MAX);
-    let (mut rss, mut structure, mut draw_list, mut peak, mut last) =
-        (Vec::new(), Vec::new(), Vec::new(), 0, None);
+    let (mut rss, mut structure, mut draw_list, mut encode, mut peak, mut last) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0, None);
+    let (mut fewest, mut most) = (u32::MAX, 0);
     for sample in 0..seconds.div_ceil(every) {
         let report = run.phase(phase, Pacing::PacedSpin, frames);
         let kb = resident_kb();
         rss.extend(kb);
         structure.extend(report.structure_us.map(|spread| spread.p50));
         draw_list.extend(report.draw_list_us.map(|spread| spread.p50));
+        encode.extend(report.encode_us.map(|spread| spread.p50));
+        (fewest, most) = (fewest.min(report.draws), most.max(report.draws));
         peak = peak.max(report.peak_held_bytes);
         println!("{label} sample={sample} rss_kb={kb:?} {}", report.line());
         last = Some(report);
@@ -643,13 +871,16 @@ pub fn churn_main(args: impl Iterator<Item = String>) -> i32 {
         "{label} summary scene={} rss_spread_pct={spread:.2} rss_kb={low}..{high} \
          high_water_over_live={ratio:.2} high_water_over_peak_held={over_peak:.2} \
          high_water_bytes={} peak_held_bytes={peak} over_budget={} not_drawn={} \
-         structure_us_per_change_p50={:?} draw_list_us_p50={:?} draws={}",
+         slab_grows={} structure_us_per_change_p50={:?} draw_list_us_p50={:?} \
+         encode_us_p50={:?} draws={} draws_sampled={fewest}..{most}",
         size.name(),
         last.high_water_bytes,
         store.over_budget,
         store.not_drawn,
+        store.slab_grows,
         Spread::of(&mut structure).map(|spread| spread.p50),
         Spread::of(&mut draw_list).map(|spread| spread.p50),
+        Spread::of(&mut encode).map(|spread| spread.p50),
         last.draws
     );
     0

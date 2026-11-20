@@ -3,10 +3,10 @@
 
 const QUAD_WGSL: &str = include_str!("../shaders/quad.wgsl");
 
-/// The quad pipeline.
-pub(crate) fn pipeline(
+/// The quad pipelines.
+pub(crate) fn pipelines(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
-) -> wgpu::RenderPipeline {
-    super::pipeline(device, layout, "kui quad", QUAD_WGSL, "fs_quad")
+) -> super::KindPipelines {
+    super::pipelines(device, layout, "kui quad", QUAD_WGSL, "fs_quad")
 }

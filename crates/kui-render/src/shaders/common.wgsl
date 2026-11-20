@@ -2,13 +2,40 @@
 // which declares every struct, flag and binding: no shader here names a
 // binding number (the `shaders_name_no_binding_numbers` gate checks it).
 
-// The one indirection between a draw's instance and its record. Each run is
-// drawn directly for now; the order ring will make it read `kui_order`.
-// Record indices stay below 2^24 (store/slab.rs MAX_RECORDS): bit 31 of the
-// instance is kept free for the wrap row of ring-retained scroll containers,
-// and this function will mask it off when that lands.
+// The one indirection between an ordered draw's instance and its record:
+// the order ring's entry at the instance (`vs_ordered`). A direct draw's
+// instance is its record (`vs_direct`). Record indices stay below 2^24
+// (store/mod.rs MAX_RECORDS): bit 31 of an entry is kept free for the wrap
+// row of ring-retained scroll containers, and this function will mask it
+// off when that lands.
 fn fetch_index(instance: u32) -> u32 {
-    return instance;
+    return kui_order[instance];
+}
+
+// Clips: every instance is clipped to its row's device box (`clip_box`), so
+// a clip never splits a draw. The vertex stage drops a strip that lies more
+// than a pixel outside the box and clamps an axis-aligned one to the box
+// grown by a pixel; the fragment stage multiplies by the pixel's share
+// inside the box. Neither step changes a pixel that has any share inside
+// it, and a row with no clip has a box no pixel leaves.
+
+// Whether a strip whose device box is `centre` ± `ext` lies more than a
+// pixel outside `clip`: none of its pixels has a share inside it.
+fn kui_clip_misses(centre: vec2<f32>, ext: vec2<f32>, clip: vec4<f32>) -> bool {
+    return any(centre + ext < clip.xy - vec2(1.0)) || any(centre - ext > clip.zw + vec2(1.0));
+}
+
+// A vertex of an axis-aligned strip, clamped to `clip` grown by a pixel: the
+// pixels it drops have centres a pixel or more outside the box.
+fn kui_clip_clamp(p: vec2<f32>, clip: vec4<f32>) -> vec2<f32> {
+    return clamp(p, clip.xy - vec2(1.0), clip.zw + vec2(1.0));
+}
+
+// The share of the pixel centred at `p` inside `clip`: exactly 1 for a pixel
+// wholly inside it.
+fn kui_clip_cover(p: vec2<f32>, clip: vec4<f32>) -> f32 {
+    let k = vec2(1.0, 0.0);
+    return kui_box_span(p.x, clip.x, clip.z, k) * kui_box_span(p.y, clip.y, clip.w, k);
 }
 
 // sRGB-encoded to linear, the same curve as kui_types::srgb_to_linear.

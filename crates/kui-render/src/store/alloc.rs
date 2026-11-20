@@ -112,6 +112,16 @@ impl KindAlloc {
         }
     }
 
+    /// Records the space holds.
+    pub(crate) const fn capacity(&self) -> u32 {
+        self.space.capacity()
+    }
+
+    /// Grow the space to `capacity` records; every block keeps its place.
+    pub(crate) fn grow(&mut self, capacity: u32) {
+        self.space.grow(capacity);
+    }
+
     /// Records in live blocks.
     pub(crate) const fn live_records(&self) -> u64 {
         self.live

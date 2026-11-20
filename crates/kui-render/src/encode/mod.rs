@@ -1,197 +1,413 @@
-//! Encoding a full redraw, and the optional pass timestamps.
+//! The encode: draw-order layers, the order lists and the passes that
+//! draw them.
 //!
-//! A full redraw clears the retained target and draws each range of the
-//! draw list directly: one instanced 4-vertex strip per range, switching
-//! pipelines where the kind changes. With one kind and contiguous blocks
-//! that is one draw however many segments there are.
+//! A frame's encode is three steps.
+//! - **Prepare** ([`Encoder::prepare`]): the store's painter list is
+//!   brought up to date, the layers (`layers`) are updated for what changed,
+//!   and the draw lists (`lists`) are built again only when the painter
+//!   list's structure, a run's records or a layer changed. Theme, scroll
+//!   and tick frames build nothing.
+//! - **The order ring** ([`Encoder::ring_write`]): rebuilt lists go to one
+//!   of three regions of the ring slab, each tagged with the last
+//!   submission that reads it. The region is one no running submission
+//!   reads, written in place; when the GPU is behind on all of them, the
+//!   oldest, staged. Unchanged lists keep their region.
+//! - **Record** ([`Encoder::record`]): the first pass clears the retained
+//!   target; each effect barrier ends the pass and starts one that loads
+//!   it. Each draw is one instanced 4-vertex strip, `vs_ordered` over its
+//!   span of the ring or `vs_direct` over a direct unit's records.
+//!
+//! Lists that pass a ring region grow the ring (a transition frame,
+//! counted `ring_grows`: the GPU is waited for and the slab replaced) to
+//! the next power of two that holds them. Past the most the device binds,
+//! they fall back to direct draws run by run (counted `order_overflows`).
 
-use crate::device::DeviceShared;
+mod layers;
+mod lists;
+mod timer;
+
+pub(crate) use timer::GpuTimer;
+
+use layers::{LayerInput, LayerReport, Layering};
+use lists::{Item, Lists};
+
 use crate::gpu::Pass;
 use crate::kinds::Kinds;
-use crate::regions::AllocRegion;
-use crate::store::DrawRange;
+use crate::store::{BARRIER, PRun, Rows, Store};
+use crate::upload::Fence;
 
-/// Encode one full redraw of `draws` into `view`; returns the instances
-/// drawn.
-pub(crate) fn full_redraw(
-    encoder: &mut wgpu::CommandEncoder,
-    view: &wgpu::TextureView,
-    clear: wgpu::Color,
+/// The fewest records a direct unit holds by default: a segment's run of
+/// one kind and layer at least this long draws with `vs_direct` at its
+/// block instead of through the order list.
+pub const DIRECT_MIN: u32 = 4096;
+
+/// Regions of the order ring.
+pub(crate) const RING_REGIONS: usize = 3;
+
+/// Instances a ring region holds when the window is made (768 KB for the
+/// three); it grows when a frame's lists need more.
+pub(crate) const RING_START: u32 = 1 << 16;
+
+/// Cumulative encode counters.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct EncodeStats {
+    /// Draw-list builds: the painter list's structure, a run's records or a
+    /// layer changed.
+    pub list_builds: u64,
+    /// Footprints computed, of runs and of container groups.
+    pub footprint_writes: u64,
+    /// Layer offsets computed, of runs and of container groups.
+    pub layer_writes: u64,
+    /// Bytes written to the order ring.
+    pub order_bytes: u64,
+    /// Order-list writes staged because the GPU was still reading every
+    /// other ring region.
+    pub order_staged: u64,
+    /// Order-ring growths: a build's lists passed a ring region, so the
+    /// ring was replaced by a larger one (a transition frame).
+    pub ring_grows: u64,
+    /// List builds whose order lists passed the largest ring region the
+    /// device binds: those frames draw run by run, merging runs whose
+    /// records follow each other.
+    pub order_overflows: u64,
+    /// Effect barriers encoded: each ends a pass and loads the target in
+    /// the next.
+    pub effect_barriers: u64,
+}
+
+/// How a window encodes its draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EncodeMode {
+    /// Layered order lists: the product.
+    #[default]
+    Layered,
+    /// One `vs_direct` draw per run in painter's order: the reference
+    /// renderer, for tests and the bench only.
+    PerRun,
+}
+
+/// The ring's regions and which one the current lists are in.
+#[derive(Debug)]
+struct OrderRing {
+    region_instances: u32,
+    /// The most instances a region may grow to.
+    most: u32,
+    /// The region size a build asked for: the window grows the ring to it.
+    wanted: Option<u32>,
+    /// Per region: the last submission that reads it (0: none).
+    tags: [u64; RING_REGIONS],
+    current: usize,
+}
+
+/// Where the frame's order list goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RingWrite {
+    /// The byte offset in the ring slab.
+    pub(crate) offset: u64,
+    /// No running submission reads the region: write it in place.
+    pub(crate) fresh: bool,
+}
+
+/// What [`Encoder::prepare`] did this frame.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Prepared {
+    pub(crate) layers: LayerReport,
+    /// The lists were built again.
+    pub(crate) rebuilt: bool,
+}
+
+/// What [`Encoder::record`] encoded.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Recorded {
+    pub(crate) draws: u32,
+    pub(crate) instances: u32,
+    pub(crate) barriers: u32,
+}
+
+/// A window's encode state: its layers, lists and order ring.
+#[derive(Debug)]
+pub(crate) struct Encoder {
+    layering: Layering,
+    lists: Lists,
+    ring: OrderRing,
+    direct_min: u32,
+    max_rows: usize,
+    /// The lists must be built again: the first frame, or a mode switch.
+    stale: bool,
+    mode: EncodeMode,
+    /// The frame's order list, padded to 16 bytes when shorter.
+    pad: [u32; 4],
+    pub(crate) stats: EncodeStats,
+}
+
+impl Encoder {
+    /// An encoder for a ring of `region_instances` per region (it grows up
+    /// to `most`), direct units of at least [`DIRECT_MIN`] records and
+    /// `max_rows` rows.
+    pub(crate) fn new(region_instances: u32, most: u32, max_rows: u32) -> Self {
+        let mut lists = Lists::default();
+        lists.reserve(region_instances);
+        Self {
+            layering: Layering::default(),
+            lists,
+            ring: OrderRing {
+                region_instances,
+                most: most.max(region_instances),
+                wanted: None,
+                tags: [0; RING_REGIONS],
+                current: 0,
+            },
+            direct_min: DIRECT_MIN,
+            max_rows: max_rows as usize,
+            stale: true,
+            mode: EncodeMode::Layered,
+            pad: [0; 4],
+            stats: EncodeStats::default(),
+        }
+    }
+
+    /// The ring slab's size in bytes.
+    pub(crate) fn ring_bytes(region_instances: u32) -> u64 {
+        RING_REGIONS as u64 * u64::from(region_instances.max(4)) * 4
+    }
+
+    /// The fewest records a direct unit holds; the next frame builds its
+    /// lists again.
+    #[cfg(feature = "testing")]
+    pub(crate) fn set_direct_min(&mut self, direct_min: u32) {
+        self.direct_min = direct_min.max(1);
+        self.stale = true;
+    }
+
+    /// The region size the last build asked the ring to grow to.
+    pub(crate) fn take_ring_growth(&mut self) -> Option<u32> {
+        self.ring.wanted.take()
+    }
+
+    /// The ring slab now holds regions of `region_instances`, none read by
+    /// a running submission: build the lists again into it.
+    pub(crate) fn ring_grown(&mut self, region_instances: u32, painter: &[PRun]) {
+        self.ring.region_instances = region_instances;
+        self.ring.tags = [0; RING_REGIONS];
+        self.ring.current = 0;
+        self.lists.reserve(region_instances);
+        self.stats.ring_grows += 1;
+        self.build(painter, false);
+    }
+
+    /// Build the lists into the current ring regions. One that passes a
+    /// region asks the ring to grow (`may_grow`) when it can, and draws run
+    /// by run for now.
+    fn build(&mut self, painter: &[PRun], may_grow: bool) {
+        let built = self.lists.build(
+            painter,
+            &self.layering.layer,
+            &self.layering.max_layer,
+            self.direct_min,
+            self.ring.region_instances,
+        );
+        if let Err(needed) = built {
+            let region = u32::try_from(needed.next_power_of_two()).unwrap_or(u32::MAX);
+            if may_grow && region <= self.ring.most {
+                self.ring.wanted = Some(region);
+            } else {
+                self.stats.order_overflows += 1;
+            }
+            self.lists.per_run(painter, true);
+        }
+    }
+
+    /// Switch how the window encodes; the next frame builds its lists
+    /// again.
+    #[cfg(any(feature = "testing", feature = "metrics"))]
+    pub(crate) fn set_mode(&mut self, mode: EncodeMode) {
+        if mode != self.mode {
+            self.mode = mode;
+            self.stale = true;
+            // The layering skipped the reference's frames: it starts over.
+            self.layering = Layering::default();
+        }
+    }
+
+    /// The store's lists and layers brought up to date.
+    pub(crate) fn prepare(&mut self, store: &mut Store, rows: &Rows) -> Prepared {
+        let changes = store.refresh();
+        let mut prepared = Prepared::default();
+        if self.mode == EncodeMode::PerRun {
+            store.layered();
+            if changes.structure || changes.addresses || self.stale {
+                self.lists.per_run(store.painter(), false);
+                self.stale = false;
+                prepared.rebuilt = true;
+            }
+            return prepared;
+        }
+        let (painter, runs, vacated, geometry) = store.layering_input();
+        prepared.layers = self.layering.update(
+            LayerInput {
+                changes,
+                geometry,
+                painter,
+                runs,
+                vacated,
+            },
+            rows,
+            self.max_rows,
+        );
+        store.layered();
+        self.stats.footprint_writes += u64::from(prepared.layers.footprints);
+        self.stats.layer_writes += u64::from(prepared.layers.layers);
+        if !(changes.structure || changes.addresses || prepared.layers.changed || self.stale) {
+            return prepared;
+        }
+        self.stale = false;
+        prepared.rebuilt = true;
+        self.stats.list_builds += 1;
+        self.build(store.painter(), true);
+        prepared
+    }
+
+    /// Instances in the current order list.
+    pub(crate) fn ordered_instances(&self) -> u32 {
+        self.lists.ordered_instances()
+    }
+
+    /// Choose the region a rebuilt order list goes to, with `fence`: one no
+    /// running submission reads (other than the current one), else the
+    /// oldest. `None` when the list is empty.
+    pub(crate) fn ring_write(&mut self, fence: Fence) -> Option<RingWrite> {
+        if self.lists.order.is_empty() {
+            return None;
+        }
+        let others = (0..RING_REGIONS).filter(|&r| r != self.ring.current);
+        let region = others
+            .clone()
+            .find(|&r| self.ring.tags[r] <= fence.done)
+            .or_else(|| others.min_by_key(|&r| self.ring.tags[r]))
+            .expect("three regions");
+        let fresh = self.ring.tags[region] <= fence.done;
+        if !fresh {
+            self.stats.order_staged += 1;
+        }
+        self.ring.current = region;
+        Some(RingWrite {
+            offset: region as u64 * u64::from(self.ring.region_instances) * 4,
+            fresh,
+        })
+    }
+
+    /// The order list's bytes for [`Self::ring_write`]'s region: padded to
+    /// 16 bytes when shorter (every staged write is at least 16), so the
+    /// ring takes exactly 4 bytes per ordered instance from 4 instances up.
+    pub(crate) fn order_bytes(&mut self) -> &[u8] {
+        let order = &self.lists.order;
+        let bytes: &[u8] = if order.len() < self.pad.len() {
+            self.pad = [0; 4];
+            self.pad[..order.len()].copy_from_slice(order);
+            bytemuck::cast_slice(&self.pad)
+        } else {
+            bytemuck::cast_slice(order)
+        };
+        self.stats.order_bytes += bytes.len() as u64;
+        bytes
+    }
+
+    /// Encode the frame's passes into `view` for the submission `open`:
+    /// the current region is tagged with it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        clear: wgpu::Color,
+        kinds: &Kinds,
+        group: &wgpu::BindGroup,
+        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+        open: u64,
+    ) -> Recorded {
+        if !self.lists.order.is_empty() {
+            self.ring.tags[self.ring.current] = open;
+        }
+        let base = self.ring.current as u32 * self.ring.region_instances;
+        let items = &self.lists.items;
+        let passes = items.iter().filter(|item| item.slot == BARRIER).count() + 1;
+        let mut recorded = Recorded {
+            barriers: passes as u32 - 1,
+            ..Recorded::default()
+        };
+        for (index, chunk) in items.split(|item| item.slot == BARRIER).enumerate() {
+            let writes = timestamps
+                .as_ref()
+                .map(|writes| wgpu::RenderPassTimestampWrites {
+                    query_set: writes.query_set,
+                    beginning_of_pass_write_index: if index == 0 {
+                        writes.beginning_of_pass_write_index
+                    } else {
+                        None
+                    },
+                    end_of_pass_write_index: if index + 1 == passes {
+                        writes.end_of_pass_write_index
+                    } else {
+                        None
+                    },
+                });
+            let load = if index == 0 {
+                wgpu::LoadOp::Clear(clear)
+            } else {
+                wgpu::LoadOp::Load
+            };
+            let mut pass = Pass::begin(
+                encoder,
+                &wgpu::RenderPassDescriptor {
+                    label: Some("kui frame"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: writes,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                },
+            );
+            draw_chunk(&mut pass, chunk, kinds, group, base, &mut recorded);
+        }
+        self.stats.effect_barriers += u64::from(recorded.barriers);
+        recorded
+    }
+}
+
+/// Encode one pass's draws.
+fn draw_chunk(
+    pass: &mut Pass<'_>,
+    items: &[Item],
     kinds: &Kinds,
     group: &wgpu::BindGroup,
-    draws: &[DrawRange],
-    timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
-) -> u32 {
-    let mut pass = Pass::begin(
-        encoder,
-        &wgpu::RenderPassDescriptor {
-            label: Some("kui full redraw"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(clear),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: timestamps,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        },
-    );
-    let mut instances = 0;
+    base: u32,
+    recorded: &mut Recorded,
+) {
     let mut bound = None;
-    for draw in draws {
+    for item in items {
+        let key = (item.slot, item.ordered);
+        let pipeline = kinds.pipeline(item.slot as usize, item.ordered);
         match bound {
-            None => pass.bind(kinds.pipeline(draw.slot as usize), group),
-            Some(slot) if slot != draw.slot => pass.switch(kinds.pipeline(draw.slot as usize)),
+            None => pass.bind(pipeline, group),
+            Some(last) if last != key => pass.switch(pipeline),
             Some(_) => {}
         }
-        bound = Some(draw.slot);
-        pass.draw_strips(draw.first..draw.first + draw.count);
-        instances += draw.count;
-    }
-    instances
-}
-
-/// Pass timestamps for the last `capacity` frames, read on demand.
-///
-/// The frame only writes its two timestamps; nothing is resolved on the
-/// frame path. `read` resolves the whole set in its own submission once the
-/// frames are done.
-pub(crate) struct GpuTimer {
-    set: wgpu::QuerySet,
-    resolved: wgpu::Buffer,
-    readback: wgpu::Buffer,
-    capacity: u32,
-    period_ns: f32,
-    /// The first frame not yet read.
-    unread: u64,
-    /// Frames read whose pair gave no reading (see [`pass_ms`]).
-    invalid: u64,
-}
-
-impl GpuTimer {
-    /// A timer for frames numbered from 1.
-    pub(crate) fn new(device: &wgpu::Device, capacity: u32, period_ns: f32) -> Self {
-        let capacity = capacity.clamp(1, 2048);
-        let bytes = u64::from(capacity) * 2 * 8;
-        Self {
-            set: device.create_query_set(&wgpu::QuerySetDescriptor {
-                label: Some("kui pass timestamps"),
-                ty: wgpu::QueryType::Timestamp,
-                count: capacity * 2,
-            }),
-            resolved: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("kui pass timestamps resolved"),
-                size: bytes,
-                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            }),
-            readback: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("kui pass timestamps readback"),
-                size: bytes,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            capacity,
-            period_ns,
-            unread: 1,
-            invalid: 0,
-        }
-    }
-
-    /// Frames read so far whose timestamp pair gave no reading.
-    pub(crate) const fn invalid(&self) -> u64 {
-        self.invalid
-    }
-
-    /// `frame`'s first query: frames take turns through the set.
-    fn slot(&self, frame: u64) -> u32 {
-        (frame % u64::from(self.capacity)) as u32 * 2
-    }
-
-    /// The pass's timestamp writes for `frame`.
-    pub(crate) fn writes(&self, frame: u64) -> wgpu::RenderPassTimestampWrites<'_> {
-        let slot = self.slot(frame);
-        wgpu::RenderPassTimestampWrites {
-            query_set: &self.set,
-            beginning_of_pass_write_index: Some(slot),
-            end_of_pass_write_index: Some(slot + 1),
-        }
-    }
-
-    /// Wait for the GPU and append each unread frame's pass time in
-    /// milliseconds to `out`, oldest first: the frames before `next_frame`,
-    /// at most the last `capacity`. A frame whose pair gives no reading
-    /// ([`pass_ms`]) appends nothing and is counted in [`Self::invalid`].
-    /// Measurement only: it allocates and blocks.
-    pub(crate) fn read(&mut self, shared: &DeviceShared, next_frame: u64, out: &mut Vec<f64>) {
-        let _measure = AllocRegion::Measure.enter();
-        let first = self
-            .unread
-            .max(next_frame.saturating_sub(u64::from(self.capacity)));
-        self.unread = next_frame;
-        if first >= next_frame {
-            return;
-        }
-        let mut encoder = shared
-            .device()
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        encoder.resolve_query_set(&self.set, 0..self.capacity * 2, &self.resolved, 0);
-        encoder.copy_buffer_to_buffer(&self.resolved, 0, &self.readback, 0, self.resolved.size());
-        let index = shared.submit(encoder.finish());
-        let slice = self.readback.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        shared
-            .wait(&index, std::time::Duration::from_secs(10))
-            .expect("the timestamp copy completes");
-        {
-            let data = slice.get_mapped_range().expect("a mapped readback");
-            let ticks: &[u64] = bytemuck::cast_slice(&data);
-            for frame in first..next_frame {
-                let at = self.slot(frame) as usize;
-                match pass_ms(ticks[at], ticks[at + 1], self.period_ns) {
-                    Some(ms) => out.push(ms),
-                    None => self.invalid += 1,
-                }
-            }
-        }
-        self.readback.unmap();
-    }
-}
-
-/// A pass's time in milliseconds from its begin and end ticks.
-///
-/// `None` when either tick is 0 (never written) or the end is not after the
-/// begin (a reversed pair, seen under GPU load). Such a pair is no reading:
-/// never a guessed or clamped value.
-fn pass_ms(begin: u64, end: u64, period_ns: f32) -> Option<f64> {
-    if begin == 0 || end == 0 || end <= begin {
-        return None;
-    }
-    Some((end - begin) as f64 * f64::from(period_ns) / 1e6)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::pass_ms;
-
-    #[test]
-    fn a_pair_gives_its_time_or_no_reading() {
-        // 1.5 ms at a 1 ns period, and at a 41.67 ns period.
-        assert_eq!(pass_ms(1_000, 1_501_000, 1.0), Some(1.5));
-        let slow = pass_ms(10, 10 + 36_000, 41.666_668).expect("a reading");
-        assert!((slow - 1.5).abs() < 1e-6, "{slow}");
-        // Reversed: the end 0.33 ms before the begin, as the gate saw.
-        assert_eq!(pass_ms(5_000_000, 4_672_000, 1.0), None);
-        // Equal ticks: no time passed, so no reading either.
-        assert_eq!(pass_ms(7_000, 7_000, 1.0), None);
-        // A zero tick on either side, or both: never written.
-        assert_eq!(pass_ms(0, 1_000, 1.0), None);
-        assert_eq!(pass_ms(1_000, 0, 1.0), None);
-        assert_eq!(pass_ms(0, 0, 1.0), None);
+        bound = Some(key);
+        let first = if item.ordered {
+            base + item.first
+        } else {
+            item.first
+        };
+        pass.draw_strips(first..first + item.count);
+        recorded.draws += 1;
+        recorded.instances += item.count;
     }
 }

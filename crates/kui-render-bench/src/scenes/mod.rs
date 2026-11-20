@@ -11,6 +11,7 @@ use kui_render::WindowConfig;
 use crate::harness::SceneEntry;
 
 pub mod lines;
+pub mod list;
 pub mod quads;
 pub mod quads_timed;
 pub mod synthetic;
@@ -21,10 +22,10 @@ pub type MakeGrid = fn() -> Box<dyn SceneGrid>;
 /// The app side of a grid scene, one record per segment: its records as
 /// they stand, the window it needs and each frame's delta.
 pub trait SceneGrid {
-    /// The scene's family in reports and bench IDs: `quads`, `rrect` or
-    /// `lines`.
+    /// The scene's family in reports and bench IDs: `quads`, `rrect`,
+    /// `lines` or `ui/list`.
     fn family(&self) -> &'static str;
-    /// Its size in reports: `1k`, `145k` or `50k`.
+    /// Its size in reports: `1k`, `145k`, `50k`, `2k` or `200`.
     fn size_name(&self) -> &'static str;
     /// Records (one per segment).
     fn records(&self) -> usize;

@@ -46,6 +46,8 @@ struct LineOut {
     // On, off, on, off; all 0 for a solid line.
     @location(3) @interpolate(flat) dashes: vec4<f32>,
     @location(4) @interpolate(flat) cap: u32,
+    // The row's device clip box.
+    @location(5) @interpolate(flat) clip: vec4<f32>,
 }
 
 fn line_nothing() -> LineOut {
@@ -72,7 +74,21 @@ fn vs_direct(
     @builtin(vertex_index) vertex: u32,
     @builtin(instance_index) instance: u32,
 ) -> LineOut {
-    let line = kui_lines[fetch_index(instance)];
+    return line_vertex(vertex, instance);
+}
+
+@vertex
+fn vs_ordered(
+    @builtin(vertex_index) vertex: u32,
+    @builtin(instance_index) instance: u32,
+) -> LineOut {
+    return line_vertex(vertex, fetch_index(instance));
+}
+
+// Corner `vertex` of line `record`'s strip, dropped when it lies outside
+// its row's clip box.
+fn line_vertex(vertex: u32, record: u32) -> LineOut {
+    let line = kui_lines[record];
     let cap = (line.flags & LINE_CAP_MASK) >> LINE_CAP_SHIFT;
     if cap > LINE_ROUND || !(line.width > 0.0) {
         return line_nothing();
@@ -145,11 +161,19 @@ fn vs_direct(
     // One device pixel past the stroke, in the frame's units.
     let mu = length(u_cov);
     let mv = length(v_cov);
+    let u_span = vec2(-ext - mu, len + ext + mu);
+    let v_span = vec2(-half - mv, half + mv);
+    let middle = origin + u_axis * (u_span.x + u_span.y) * 0.5 + v_axis * (v_span.x + v_span.y) * 0.5;
+    let reach = abs(u_axis) * (u_span.y - u_span.x) * 0.5 + abs(v_axis) * (v_span.y - v_span.x) * 0.5;
+    if kui_clip_misses(middle, reach, row.clip_box) {
+        return line_nothing();
+    }
     let corner = vec2(f32(vertex & 1u), f32(vertex >> 1u));
-    let u = mix(-ext - mu, len + ext + mu, corner.x);
-    let v = mix(-half - mv, half + mv, corner.y);
+    let u = mix(u_span.x, u_span.y, corner.x);
+    let v = mix(v_span.x, v_span.y, corner.y);
     var out: LineOut;
     out.position = kui_to_clip(origin + u_axis * u + v_axis * v);
+    out.clip = row.clip_box;
     out.color = kui_paint(line.color, (line.flags & FLAG_LIT0) != 0u) * row.opacity;
     out.frame = vec4(origin, u_cov);
     out.shape = vec4(v_cov, len, half);
@@ -194,6 +218,11 @@ fn line_dash(
 
 @fragment
 fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
+    return line_shade(in) * kui_clip_cover(in.position.xy, in.clip);
+}
+
+// The line's premultiplied colour at the pixel, unclipped.
+fn line_shade(in: LineOut) -> vec4<f32> {
     let u_cov = in.frame.zw;
     let v_cov = in.shape.xy;
     let len = in.shape.z;

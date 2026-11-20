@@ -1,12 +1,14 @@
 //! The renderer's workloads (`kui-render-bench ab`), and the tool that
 //! lists them after the host's ([`super::host`]).
 //!
-//! Each is a grid scene of this crate drawn into kui-render's retained
-//! target on the GPU, headless, with no window and no frame loop, ticking:
-//! 100 single-record rewrites a frame.
+//! Each is a scene of this crate drawn into kui-render's retained target on
+//! the GPU, headless, with no window and no frame loop: the grids ticking
+//! (100 single-record rewrites a frame), and the 2,000-row list scrolling
+//! (its encode with cached layers) and resizing (every footprint and layer
+//! computed again).
 //!
-//! They moved here from kui-ab with their names, frame counts and
-//! readings, so they outlive the old core. The host's and the state
+//! The grid workloads moved here from kui-ab with their names, frame counts
+//! and readings, so they outlive the old core. The host's and the state
 //! model's workloads ([`cells`]) run first, in a process that has not
 //! opened the GPU yet, so no Metal thread runs beside them.
 
@@ -18,6 +20,7 @@ use super::{Tool, cells, host};
 use crate::acceptance::SceneRun;
 use crate::scenes::MakeGrid;
 use crate::scenes::lines::LineGrid;
+use crate::scenes::list::{ListScene, ListSize};
 use crate::scenes::quads::{GridSize, Phase, QuadGrid, QuadStyle};
 
 /// Unmeasured frames before the measured ones.
@@ -25,12 +28,28 @@ const WARMUP: u64 = 60;
 /// Measured frames.
 const FRAMES: u64 = 240;
 
-/// The workloads, each a grid scene ticking.
-const RUNS: [(&str, MakeGrid); 2] = [
-    ("render/rrect_tick", || {
-        Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded))
-    }),
-    ("render/lines_tick", || Box::new(LineGrid::new())),
+/// The workloads: a name, its scene and the phase each frame runs.
+const RUNS: [(&str, MakeGrid, Phase); 4] = [
+    (
+        "render/rrect_tick",
+        || Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded)),
+        Phase::Tick,
+    ),
+    (
+        "render/lines_tick",
+        || Box::new(LineGrid::new()),
+        Phase::Tick,
+    ),
+    (
+        "render/list_2k_scroll",
+        || Box::new(ListScene::new(ListSize::Rows2k)),
+        Phase::FullScroll,
+    ),
+    (
+        "render/list_2k_resize",
+        || Box::new(ListScene::new(ListSize::Rows2k)),
+        Phase::Resize,
+    ),
 ];
 
 /// `kui-render-bench ab`.
@@ -46,7 +65,7 @@ fn names() -> Vec<String> {
     host::NAMES
         .into_iter()
         .chain(cells::NAMES)
-        .chain(RUNS.iter().map(|(name, _)| *name))
+        .chain(RUNS.iter().map(|(name, _, _)| *name))
         .map(str::to_owned)
         .collect()
 }
@@ -68,14 +87,14 @@ fn run(selectors: &[String]) -> Vec<WorkloadRun> {
         .map(|name| cells::run_one(name, TOOL.is_advisory(name)));
     let render = RUNS
         .into_iter()
-        .filter(|(name, _)| selects(selectors, name))
-        .map(|(name, grid)| run_one(name, grid));
+        .filter(|(name, _, _)| selects(selectors, name))
+        .map(|(name, grid, phase)| run_one(name, grid, phase));
     host.chain(cells).chain(render).collect()
 }
 
 /// Run one workload: a window of kui-render on its own device drawing
-/// `grid`'s FULL frame, then [`WARMUP`] and [`FRAMES`] ticking frames into
-/// its retained target.
+/// `grid`'s FULL frame, then [`WARMUP`] and [`FRAMES`] frames of `phase`
+/// into its retained target.
 ///
 /// A frame is the scene recording its delta, then the renderer's
 /// completion check, apply, encode and submit, all on this thread. Each
@@ -88,19 +107,19 @@ fn run(selectors: &[String]) -> Vec<WorkloadRun> {
 /// # Panics
 ///
 /// Without a GPU adapter: the workload cannot run.
-fn run_one(name: &str, grid: MakeGrid) -> WorkloadRun {
+fn run_one(name: &str, grid: MakeGrid, phase: Phase) -> WorkloadRun {
     let shared = DeviceShared::new(&DeviceOptions::from_env())
         .unwrap_or_else(|error| panic!("{error}: {name} needs a GPU adapter"));
     let mut run = SceneRun::with_grid(&shared, grid(), 0);
     for _ in 0..WARMUP {
         run.wait();
-        run.frame(Phase::Tick);
+        run.frame(phase);
     }
     let mut tally = Tally::default();
     for _ in 0..FRAMES {
         run.wait();
         let before = Mark::start();
-        run.frame(Phase::Tick);
+        run.frame(phase);
         let after = Mark::end();
         // Every frame is submitted: it publishes one frame.
         tally.add(before, after, 1, 1);
@@ -132,7 +151,9 @@ mod tests {
                 "core/rows_4k_1pct",
                 "core/rows_4k_all",
                 "render/rrect_tick",
-                "render/lines_tick"
+                "render/lines_tick",
+                "render/list_2k_scroll",
+                "render/list_2k_resize"
             ]
         );
         assert!(TOOL.advisory.is_empty());

@@ -70,8 +70,8 @@ fn entry(binding: u32, ty: wgpu::BufferBindingType, min: usize) -> wgpu::BindGro
 }
 
 /// The window's bind group layout: globals, rows, palette, quads, lines,
-/// dashes. Later kinds add their bindings at the numbers
-/// `kui_records::bindings` fixes.
+/// dashes and the order ring. Later kinds add their bindings at the
+/// numbers `kui_records::bindings` fixes.
 pub(crate) fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     let storage = wgpu::BufferBindingType::Storage { read_only: true };
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -87,19 +87,29 @@ pub(crate) fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
             entry(bindings::QUADS, storage, size_of::<QuadRec>()),
             entry(bindings::LINES, storage, size_of::<LineRec>()),
             entry(bindings::DASHES, storage, size_of::<DashEntry>()),
+            entry(bindings::ORDER, storage, size_of::<u32>()),
         ],
     })
 }
 
-/// A kind's pipeline: its shader's `vs_direct` and `fragment`, a 4-vertex
-/// strip per record, premultiplied blending into the sRGB target.
-pub(crate) fn pipeline(
+/// A kind's two pipelines, direct and ordered.
+pub(crate) struct KindPipelines {
+    /// `vs_direct`: instance i draws record i.
+    pub(crate) direct: wgpu::RenderPipeline,
+    /// `vs_ordered`: instance i draws the record the order ring names at i.
+    pub(crate) ordered: wgpu::RenderPipeline,
+}
+
+/// A kind's pipelines: its shader's `vs_direct` or `vs_ordered` and
+/// `fragment`, a 4-vertex strip per record, premultiplied blending into
+/// the sRGB target.
+pub(crate) fn pipelines(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     label: &str,
     kind_source: &str,
     fragment: &str,
-) -> wgpu::RenderPipeline {
+) -> KindPipelines {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(shader_source(kind_source).into()),
@@ -109,17 +119,33 @@ pub(crate) fn pipeline(
         bind_group_layouts: &[Some(layout)],
         immediate_size: 0,
     });
+    let pipeline =
+        |entry: &str| pipeline(device, &module, &pipeline_layout, label, entry, fragment);
+    KindPipelines {
+        direct: pipeline(bindings::VS_DIRECT),
+        ordered: pipeline(bindings::VS_ORDERED),
+    }
+}
+
+fn pipeline(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    label: &str,
+    vertex: &str,
+    fragment: &str,
+) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
-        layout: Some(&pipeline_layout),
+        layout: Some(layout),
         vertex: wgpu::VertexState {
-            module: &module,
-            entry_point: Some(bindings::VS_DIRECT),
+            module,
+            entry_point: Some(vertex),
             buffers: &[],
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         },
         fragment: Some(wgpu::FragmentState {
-            module: &module,
+            module,
             entry_point: Some(fragment),
             targets: &[Some(wgpu::ColorTargetState {
                 format: TARGET_FORMAT,
@@ -142,24 +168,26 @@ pub(crate) fn pipeline(
 /// The pipelines every window draws with, built once per device.
 pub(crate) struct Kinds {
     pub(crate) layout: wgpu::BindGroupLayout,
-    pub(crate) quad: wgpu::RenderPipeline,
-    pub(crate) line: wgpu::RenderPipeline,
+    pub(crate) quad: KindPipelines,
+    pub(crate) line: KindPipelines,
 }
 
 impl Kinds {
     pub(crate) fn new(device: &wgpu::Device) -> Self {
         let layout = layout(device);
-        let quad = quad::pipeline(device, &layout);
-        let line = line::pipeline(device, &layout);
+        let quad = quad::pipelines(device, &layout);
+        let line = line::pipelines(device, &layout);
         Self { layout, quad, line }
     }
 
-    /// The pipeline that draws the kind in `slot` of [`DRAWN`].
-    pub(crate) fn pipeline(&self, slot: usize) -> &wgpu::RenderPipeline {
-        match DRAWN[slot] {
+    /// The pipeline that draws the kind in `slot` of [`DRAWN`], through the
+    /// order ring or directly.
+    pub(crate) fn pipeline(&self, slot: usize, ordered: bool) -> &wgpu::RenderPipeline {
+        let kind = match DRAWN[slot] {
             KindId::Quad => &self.quad,
             KindId::Line => &self.line,
             kind => unreachable!("{kind:?} is not drawn"),
-        }
+        };
+        if ordered { &kind.ordered } else { &kind.direct }
     }
 }

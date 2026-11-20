@@ -1,0 +1,1022 @@
+//! Draw-order layers, cached between frames.
+//!
+//! **Containers.** Every Affine or Scroll row is a container; a row's
+//! container is the nearest such row at or above it, or the root ([`ROOT`]:
+//! device pixels). A run's **footprint** is its bounds mapped into its
+//! container's units, grown by its device-pixel pad (in the container's
+//! units at its smallest scale). A scroll or a pan of a container changes
+//! its own local affine only, so no footprint inside it changes.
+//!
+//! **Groups.** The painter list is cut into groups: each maximal stretch of
+//! runs that share a container is a group, nested in the group of the
+//! container above it. A group's entries are its runs and its child groups,
+//! in painter's order; each group keeps their footprints in a
+//! [`BoundsTree`]. A child group's entry footprint is where its viewport
+//! lets content draw when it has one (the viewport's device clip box mapped
+//! back, so scrolling it moves nothing), else the union of its content
+//! mapped into the parent's units. An effect barrier closes
+//! every group and starts a new epoch: layering starts over after it.
+//!
+//! **Layers.** Within a group, an entry's layer offset is the most, over
+//! earlier entries whose footprints overlap its own, of what each demands,
+//! and at least 0. A run demands `layer(e) + [kind(e) != kind(r)]` of a
+//! later run: runs of one kind that overlap share a layer, because the
+//! order list keeps their order inside one draw. A child group is layered
+//! on its own and placed at the least base offset that keeps every pair of
+//! its runs and an earlier entry's runs in order, through per-kind profiles
+//! (the highest and lowest layer of each kind inside it). A run's absolute
+//! layer is its offset plus its groups' bases.
+//!
+//! **Caching.** A run's footprint and layer offset live in its `RunInfo`
+//! and are computed again only when the run is new, its shape (bounds,
+//! row, pad, kind) changed, it moved in painter's order, its row's
+//! container geometry changed, or its group is not the one its offset was
+//! computed in. Such runs are seeds: each is layered again, and so is every
+//! later entry overlapping its old or new footprint, and every entry
+//! overlapping a footprint that was vacated; an entry whose offset changes
+//! sends its later overlapping entries round again in turn. When a
+//! quarter of a group's entries are seeds the group is layered whole.
+//! Theme, scroll and tick frames compute nothing.
+
+use kui_records::{RowIndex, RowKind, RowLocal};
+
+use crate::bounds_tree::{self, Bounds, BoundsTree, EMPTY};
+use crate::kinds::DRAWN;
+use crate::store::{BARRIER, PRun, PainterChanges, Rows, RunInfo, compose, map_box, viewport};
+
+const S: usize = DRAWN.len();
+/// The container of rows under no Affine or Scroll row: device pixels.
+pub(crate) const ROOT: u32 = u32::MAX;
+/// No group: a root group's parent.
+const NO_GROUP: u32 = u32::MAX;
+/// Marks a group in an entry word.
+const GROUP: u32 = 1 << 31;
+/// A profile slot with no run of that kind.
+const NO_TOP: i32 = i32::MIN;
+const NO_BOT: i32 = i32::MAX;
+/// The longest container chain followed (as the row resolver's depth).
+const MAX_DEPTH: usize = 64;
+/// Entries of one segment layered together against one shared query.
+const STRETCH: usize = 16;
+/// A box for footprints that are not numbers: it overlaps everything.
+const EVERYWHERE: Bounds = [-1.0e30, -1.0e30, 1.0e30, 1.0e30];
+
+type Affine = [[f32; 2]; 3];
+const IDENTITY: Affine = [[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]];
+
+/// A row's place among the containers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RowGeom {
+    /// Its container row, or [`ROOT`].
+    container: u32,
+    /// Its local units into its container's.
+    to_container: Affine,
+    /// For a container row: the container above it, or [`ROOT`].
+    parent: u32,
+    /// For a container row: its units into the parent's.
+    to_parent: Affine,
+    /// For a container row with a viewport: where its content can draw, in
+    /// the parent's units ([`viewport_foot`]), its entry's footprint.
+    viewport: Option<Bounds>,
+    /// For a container row: one device pixel in its units (its smallest
+    /// scale's inverse).
+    px: f32,
+}
+
+impl RowGeom {
+    const NONE: Self = Self {
+        container: ROOT,
+        to_container: IDENTITY,
+        parent: ROOT,
+        to_parent: IDENTITY,
+        viewport: None,
+        px: 1.0,
+    };
+}
+
+fn is_container(row: &RowLocal) -> bool {
+    matches!(row.row_kind(), Some(RowKind::Affine | RowKind::Scroll))
+}
+
+/// The smallest scale of an affine's linear part: its smallest singular
+/// value.
+fn smallest_scale(affine: &Affine) -> f32 {
+    let [[a, b], [c, d]] = [affine[0], affine[1]];
+    let sum = a * a + b * b + c * c + d * d;
+    let det = a * d - b * c;
+    let root = (sum * sum - 4.0 * det * det).max(0.0).sqrt();
+    ((sum - root) * 0.5).max(0.0).sqrt()
+}
+
+/// From `start` upward: the nearest container row, and the map from
+/// `start`'s units into it.
+fn walk(rows: &Rows, start: Option<RowIndex>) -> (u32, Affine) {
+    let mut map = IDENTITY;
+    let mut at = start;
+    let mut depth = 0;
+    while let Some(row) = at {
+        depth += 1;
+        if depth > MAX_DEPTH {
+            break;
+        }
+        let Some(local) = rows.local(row.get()) else {
+            break;
+        };
+        if is_container(local) {
+            return (row.get(), map);
+        }
+        map = compose(local.affine, map);
+        at = local.parent();
+    }
+    (ROOT, map)
+}
+
+/// Where a viewport's content can draw, in the parent container's units:
+/// the shaders clip to the device box of the viewport (`view`, in the
+/// viewport row's parent's units, which `chain` maps into the container's),
+/// and let a pixel of anti-aliasing past it. That box grown by a device
+/// pixel and a 64th, mapped back through `world`, the parent container's
+/// world affine. Only its linear part counts, so a scroll or pan above
+/// moves nothing; with no turn it is the viewport's own box, grown.
+fn viewport_foot(world: &Affine, chain: &Affine, view: &Bounds) -> Bounds {
+    let [[a, b], [c, d], _] = *world;
+    let linear = [[a, b], [c, d], [0.0, 0.0]];
+    let det = a * d - b * c;
+    if !det.is_finite() || det.abs() < 1.0e-12 {
+        return EVERYWHERE;
+    }
+    let inverse = [[d / det, -b / det], [-c / det, a / det], [0.0, 0.0]];
+    let [x0, y0, x1, y1] = map_box(&compose(linear, *chain), view);
+    let grow = 1.0 + 1.0 / 64.0;
+    let foot = map_box(&inverse, &[x0 - grow, y0 - grow, x1 + grow, y1 + grow]);
+    if foot.iter().all(|v| v.is_finite()) {
+        foot
+    } else {
+        EVERYWHERE
+    }
+}
+
+fn geom(rows: &Rows, index: u32) -> RowGeom {
+    let Some(local) = rows.local(index) else {
+        return RowGeom::NONE;
+    };
+    let (above, chain) = walk(rows, local.parent());
+    if is_container(local) {
+        let resolved = rows.resolved(index).map_or(IDENTITY, |row| row.affine);
+        let world = if above == ROOT {
+            IDENTITY
+        } else {
+            rows.resolved(above).map_or(IDENTITY, |row| row.affine)
+        };
+        RowGeom {
+            container: index,
+            to_container: IDENTITY,
+            parent: above,
+            to_parent: compose(chain, local.affine),
+            viewport: viewport(local).map(|view| viewport_foot(&world, &chain, &view)),
+            px: 1.0 / smallest_scale(&resolved).max(1.0e-6),
+        }
+    } else {
+        RowGeom {
+            container: above,
+            to_container: compose(chain, local.affine),
+            ..RowGeom::NONE
+        }
+    }
+}
+
+/// Every row's container geometry, and what changed at the last update.
+#[derive(Debug, Default)]
+struct Containers {
+    rows: Vec<RowGeom>,
+    /// Rows whose runs' footprints must be computed again.
+    row_dirty: Vec<bool>,
+    /// Container rows whose entry (parent, map, viewport or pixel) changed.
+    entry_dirty: Vec<bool>,
+    /// Container rows whose pixel changed.
+    px_dirty: Vec<bool>,
+    any_dirty: bool,
+    /// A row's container, or a container's parent, changed: the groups
+    /// must be cut again.
+    regroup: bool,
+    version: Option<u64>,
+}
+
+impl Containers {
+    /// Read the rows again if they changed (every row below the highest
+    /// written, as the row resolver does); whether any geometry did.
+    fn update(&mut self, rows: &Rows, max_rows: usize) -> bool {
+        if self.rows.len() != max_rows {
+            // Once per window: the table is its row table's size.
+            self.rows = vec![RowGeom::NONE; max_rows];
+            self.row_dirty = vec![false; max_rows];
+            self.entry_dirty = vec![false; max_rows];
+            self.px_dirty = vec![false; max_rows];
+            self.version = None;
+        }
+        self.regroup = false;
+        if self.version == Some(rows.version) {
+            if std::mem::take(&mut self.any_dirty) {
+                self.row_dirty.fill(false);
+                self.entry_dirty.fill(false);
+            }
+            return false;
+        }
+        self.version = Some(rows.version);
+        // Rows at or past `high` were never written: the identity, as they
+        // were at the last update (`high` only grows).
+        let high = (rows.high() as usize).min(max_rows);
+        let (mut any, mut regroup, mut px_moved) = (false, false, false);
+        for index in 0..high {
+            let new = geom(rows, index as u32);
+            let old = std::mem::replace(&mut self.rows[index], new);
+            let row_dirty = old.container != new.container || old.to_container != new.to_container;
+            let px_dirty = old.px != new.px;
+            let entry_dirty = old.parent != new.parent
+                || old.viewport != new.viewport
+                || (new.viewport.is_none() && old.to_parent != new.to_parent)
+                || px_dirty;
+            regroup |= old.container != new.container
+                || (new.container == index as u32 && old.parent != new.parent);
+            self.row_dirty[index] = row_dirty;
+            self.entry_dirty[index] = entry_dirty;
+            self.px_dirty[index] = px_dirty;
+            px_moved |= px_dirty;
+            any |= row_dirty || entry_dirty;
+        }
+        if px_moved {
+            // A container's pixel sizes its runs' pads.
+            for index in 0..high {
+                let geom = self.rows[index];
+                if geom.container != ROOT && self.px_dirty[geom.container as usize] {
+                    self.row_dirty[index] = true;
+                }
+            }
+        }
+        self.regroup = regroup;
+        self.any_dirty = any;
+        any
+    }
+
+    fn get(&self, row: u32) -> RowGeom {
+        self.rows
+            .get(row as usize)
+            .copied()
+            .unwrap_or(RowGeom::NONE)
+    }
+
+    fn px(&self, container: u32) -> f32 {
+        if container == ROOT {
+            1.0
+        } else {
+            self.rows[container as usize].px
+        }
+    }
+
+    fn row_dirty(&self, row: u32) -> bool {
+        self.row_dirty.get(row as usize).copied().unwrap_or(false)
+    }
+
+    fn entry_dirty(&self, container: u32) -> bool {
+        container != ROOT && self.entry_dirty[container as usize]
+    }
+
+    fn parent_of(&self, container: u32) -> u32 {
+        if container == ROOT {
+            ROOT
+        } else {
+            self.rows[container as usize].parent
+        }
+    }
+}
+
+/// A run's footprint in its container's units: its bounds under `map`,
+/// grown by its pad at `px` units a device pixel and a 64th of a pixel.
+fn footprint(run: &RunInfo, map: &Affine, px: f32) -> Bounds {
+    if !run.bounds.iter().all(|v| v.is_finite()) {
+        return EVERYWHERE;
+    }
+    let [x0, y0, x1, y1] = run.bounds;
+    let rect = [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)];
+    let [[a, b], [c, d], [tx, ty]] = *map;
+    let [p0, q0, p1, q1] = if b == 0.0 && c == 0.0 {
+        // Scale and translation: two corners.
+        let (u0, u1) = (a * rect[0] + tx, a * rect[2] + tx);
+        let (v0, v1) = (d * rect[1] + ty, d * rect[3] + ty);
+        [u0.min(u1), v0.min(v1), u0.max(u1), v0.max(v1)]
+    } else {
+        map_box(map, &rect)
+    };
+    let grow = run.pad.max(0.0) * px + px / 64.0;
+    let foot = [p0 - grow, q0 - grow, p1 + grow, q1 + grow];
+    if foot.iter().all(|v| v.is_finite()) && foot[0] <= foot[2] && foot[1] <= foot[3] {
+        foot
+    } else {
+        EVERYWHERE
+    }
+}
+
+/// One container group.
+#[derive(Debug, Clone, Copy)]
+struct Group {
+    container: u32,
+    /// The group it is an entry of, or [`NO_GROUP`] for an epoch's root.
+    parent: u32,
+    /// Its identity across frames ([`group_key`]): a run's cached offset
+    /// holds only in the group it was computed in.
+    key: u64,
+    /// Its entries' positions.
+    first: u32,
+    end: u32,
+    /// Its entry's position in its parent's entries.
+    at: u32,
+    /// Per kind, the highest and lowest layer offset inside it.
+    top: [i32; S],
+    bot: [i32; S],
+    /// Its entry's footprint in the parent's units.
+    foot: Bounds,
+    /// Its absolute base layer.
+    base: i32,
+}
+
+/// A group's key: the segment its first run is in, that run's place among
+/// the segment's runs, and the group's depth in the container chain. One
+/// run opens at most one group a depth, so no two groups of a frame share
+/// a key. A group whose first run changes takes a new key, and its runs
+/// are layered again; a group that keeps it keeps their offsets, which
+/// stay valid while its entries before each run stay as they were (any
+/// change to them is a seed or a vacated footprint). A run whose container
+/// changed is a seed whatever the key.
+fn group_key(seg: u32, offset: usize, depth: usize) -> u64 {
+    (u64::from(seg) << 32) | ((offset as u64 & 0x1ff_ffff) << 7) | (depth as u64 & 0x7f)
+}
+
+/// What one layering update did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LayerReport {
+    /// An absolute layer changed, or the groups were cut again: the lists
+    /// are stale.
+    pub(crate) changed: bool,
+    /// Footprints computed (runs and group entries).
+    pub(crate) footprints: u32,
+    /// Layer offsets computed (runs and group entries).
+    pub(crate) layers: u32,
+}
+
+/// What the layering reads from the store.
+pub(crate) struct LayerInput<'a> {
+    pub(crate) changes: PainterChanges,
+    /// A run's shape changed or a footprint was vacated.
+    pub(crate) geometry: bool,
+    pub(crate) painter: &'a [PRun],
+    pub(crate) runs: &'a mut [RunInfo],
+    /// Footprints runs no longer have, as (container, footprint); `None`
+    /// when more were vacated than the store keeps.
+    pub(crate) vacated: Option<&'a [(u32, Bounds)]>,
+}
+
+/// The layering's state, kept between frames.
+#[derive(Debug, Default)]
+pub(crate) struct Layering {
+    containers: Containers,
+    groups: Vec<Group>,
+    trees: Vec<BoundsTree>,
+    /// Per entry position: a painter index, or [`GROUP`] | group.
+    entries: Vec<u32>,
+    /// Per entry: its layer offset in its group.
+    off: Vec<i32>,
+    /// Per entry: its footprint before this update (seeds only).
+    prev: Vec<Bounds>,
+    /// Per painter index: its group and entry position.
+    group_of: Vec<u32>,
+    pos_of: Vec<u32>,
+    marks: Vec<u64>,
+    seeds: Vec<u64>,
+    /// Scratch: (group, entry) pairs, footprints, candidates, a stack, a
+    /// chain, the vacated footprints by container.
+    pairs: Vec<(u32, u32)>,
+    boxes: Vec<Bounds>,
+    cands: Vec<u32>,
+    stack: Vec<u32>,
+    chain: Vec<u32>,
+    vacated: Vec<(u32, Bounds)>,
+    /// Per painter index: its absolute layer (barriers: 0).
+    pub(crate) layer: Vec<u32>,
+    /// Per epoch: its highest absolute layer.
+    pub(crate) max_layer: Vec<u32>,
+    built: bool,
+}
+
+fn bit(bits: &[u64], at: usize) -> bool {
+    bits[at / 64] & (1 << (at % 64)) != 0
+}
+
+fn set_bit(bits: &mut [u64], at: usize) {
+    bits[at / 64] |= 1 << (at % 64);
+}
+
+/// Clear the bits in `from..to`, a word at a time.
+fn clear_bits(bits: &mut [u64], from: usize, to: usize) {
+    let mut at = from;
+    while at < to {
+        let word = at / 64;
+        let low = at % 64;
+        let high = (to - word * 64).min(64);
+        let span = if high - low == 64 {
+            u64::MAX
+        } else {
+            ((1u64 << (high - low)) - 1) << low
+        };
+        bits[word] &= !span;
+        at = (word + 1) * 64;
+    }
+}
+
+/// The first set bit in `from..to`, cleared.
+fn take_next(bits: &mut [u64], from: usize, to: usize) -> Option<usize> {
+    let mut at = from;
+    while at < to {
+        let word = bits[at / 64] >> (at % 64);
+        if word == 0 {
+            at = (at / 64 + 1) * 64;
+            continue;
+        }
+        let found = at + word.trailing_zeros() as usize;
+        if found >= to {
+            return None;
+        }
+        bits[found / 64] &= !(1 << (found % 64));
+        return Some(found);
+    }
+    None
+}
+
+impl Layering {
+    /// Bring the layers up to date with the store's painter list and the
+    /// rows. `max_rows` sizes the container table.
+    pub(crate) fn update(
+        &mut self,
+        input: LayerInput<'_>,
+        rows: &Rows,
+        max_rows: usize,
+    ) -> LayerReport {
+        let LayerInput {
+            changes,
+            geometry,
+            painter,
+            runs,
+            vacated,
+        } = input;
+        let rows_moved = self.containers.update(rows, max_rows);
+        let mut report = LayerReport::default();
+        let structure =
+            changes.structure || changes.reset || !self.built || self.containers.regroup;
+        if !structure && !geometry && !rows_moved {
+            return report;
+        }
+        if structure {
+            self.build_groups(painter, runs);
+        }
+        // Layer every group whole after a reset, or when the vacated
+        // footprints are too many to check one by one.
+        let mut full = changes.reset || !self.built;
+        self.vacated.clear();
+        match vacated {
+            Some(list) if !full && list.len() * 4 <= self.entries.len() => {
+                self.vacated.extend_from_slice(list);
+                self.vacated
+                    .sort_unstable_by_key(|&(container, _)| container);
+            }
+            _ => full = true,
+        }
+        self.built = true;
+        let words = self.entries.len().div_ceil(64);
+        self.marks.clear();
+        self.marks.resize(words, 0);
+        self.seeds.clear();
+        self.seeds.resize(words, 0);
+        // Children before their parents: a child is cut after its parent.
+        for g in (0..self.groups.len()).rev() {
+            self.layer_group(g, painter, runs, full, structure, &mut report);
+        }
+        report.changed = self.absolute(painter) || structure;
+        report
+    }
+
+    /// Cut the painter list into groups.
+    fn build_groups(&mut self, painter: &[PRun], runs: &[RunInfo]) {
+        self.groups.clear();
+        self.pairs.clear();
+        self.stack.clear();
+        self.group_of.clear();
+        self.group_of.resize(painter.len(), NO_GROUP);
+        self.pos_of.clear();
+        self.pos_of.resize(painter.len(), 0);
+        // Where the current segment's entries start.
+        let mut seg_first = 0;
+        for (p, entry) in painter.iter().enumerate() {
+            if p == 0 || painter[p - 1].seg != entry.seg {
+                seg_first = p;
+            }
+            if entry.slot == BARRIER {
+                self.stack.clear();
+                continue;
+            }
+            let container = self.containers.get(runs[entry.run as usize].row).container;
+            let top = self
+                .stack
+                .last()
+                .map(|&g| self.groups[g as usize].container);
+            if top != Some(container) {
+                // The container's chain, the root first.
+                self.chain.clear();
+                let mut at = container;
+                while at != ROOT && self.chain.len() < MAX_DEPTH {
+                    self.chain.push(at);
+                    at = self.containers.parent_of(at);
+                }
+                self.chain.push(ROOT);
+                self.chain.reverse();
+                let mut common = 0;
+                while common < self.stack.len()
+                    && common < self.chain.len()
+                    && self.groups[self.stack[common] as usize].container == self.chain[common]
+                {
+                    common += 1;
+                }
+                self.stack.truncate(common);
+                for depth in common..self.chain.len() {
+                    let container = self.chain[depth];
+                    let g = self.groups.len() as u32;
+                    let parent = self.stack.last().copied().unwrap_or(NO_GROUP);
+                    self.groups.push(Group {
+                        container,
+                        parent,
+                        key: group_key(entry.seg, p - seg_first, depth),
+                        first: 0,
+                        end: 0,
+                        at: 0,
+                        top: [NO_TOP; S],
+                        bot: [NO_BOT; S],
+                        foot: EMPTY,
+                        base: 0,
+                    });
+                    if parent != NO_GROUP {
+                        self.pairs.push((parent, GROUP | g));
+                    }
+                    self.stack.push(g);
+                }
+            }
+            let g = *self.stack.last().expect("a group is open");
+            self.pairs.push((g, p as u32));
+            self.group_of[p] = g;
+        }
+        // Entries by group, in painter's order within each (a stable
+        // counting sort).
+        for &(g, _) in &self.pairs {
+            self.groups[g as usize].end += 1;
+        }
+        let mut at = 0;
+        for group in &mut self.groups {
+            let len = group.end;
+            group.first = at;
+            group.end = at;
+            at += len;
+        }
+        self.entries.clear();
+        self.entries.resize(at as usize, 0);
+        self.off.clear();
+        self.off.resize(at as usize, 0);
+        self.prev.clear();
+        self.prev.resize(at as usize, EMPTY);
+        for &(g, entry) in &self.pairs {
+            let group = &mut self.groups[g as usize];
+            let pos = group.end;
+            group.end += 1;
+            self.entries[pos as usize] = entry;
+            if entry & GROUP != 0 {
+                self.groups[(entry & !GROUP) as usize].at = pos;
+            } else {
+                self.pos_of[entry as usize] = pos;
+            }
+        }
+        if self.trees.len() < self.groups.len() {
+            self.trees
+                .resize_with(self.groups.len(), BoundsTree::default);
+        }
+    }
+
+    /// The slot of the run at entry `e`, or `None` for a group.
+    fn slot_of(&self, e: usize, painter: &[PRun]) -> Option<usize> {
+        let entry = self.entries[e];
+        (entry & GROUP == 0).then(|| painter[entry as usize].slot as usize)
+    }
+
+    /// The least offset entry `e` may take after entry `j`, which overlaps
+    /// it: every run in `e` at least its own kind's step above every run
+    /// in `j`.
+    fn contrib(&self, j: usize, e: usize, painter: &[PRun]) -> i32 {
+        let (a, b) = (self.slot_of(j, painter), self.slot_of(e, painter));
+        if let (Some(a), Some(b)) = (a, b) {
+            return self.off[j] + i32::from(a != b);
+        }
+        let profile = |at: usize, kind: Option<usize>| match kind {
+            Some(slot) => {
+                let mut top = [NO_TOP; S];
+                let mut bot = [NO_BOT; S];
+                top[slot] = 0;
+                bot[slot] = 0;
+                (top, bot)
+            }
+            None => {
+                let group = &self.groups[(self.entries[at] & !GROUP) as usize];
+                (group.top, group.bot)
+            }
+        };
+        let (top, _) = profile(j, a);
+        let (_, bot) = profile(e, b);
+        let mut best = 0;
+        for (m, &high) in top.iter().enumerate() {
+            if high == NO_TOP {
+                continue;
+            }
+            for (k, &low) in bot.iter().enumerate() {
+                if low != NO_BOT {
+                    best = best.max(self.off[j] + high + i32::from(m != k) - low);
+                }
+            }
+        }
+        best
+    }
+
+    /// Footprints, then layers, then the profile and entry footprint of
+    /// group `g`, whose children are done.
+    fn layer_group(
+        &mut self,
+        g: usize,
+        painter: &[PRun],
+        runs: &mut [RunInfo],
+        full: bool,
+        structure: bool,
+        report: &mut LayerReport,
+    ) {
+        let group = self.groups[g];
+        let (lo, hi) = (group.first as usize, group.end as usize);
+        let seeds = self.entry_footprints(g, painter, runs, structure, report);
+        if structure || seeds * 4 > hi - lo {
+            // Built whole in one pass: cheaper than setting a quarter of the
+            // leaves one by one, each with its path to the root.
+            self.trees[g].build(self.boxes.iter().copied());
+        }
+        if structure {
+            // Runs that keep their group keep their cached offset.
+            for e in lo..hi {
+                let entry = self.entries[e];
+                if entry & GROUP == 0 {
+                    self.off[e] = runs[painter[entry as usize].run as usize].layer;
+                }
+            }
+        } else if seeds * 4 <= hi - lo {
+            for e in lo..hi {
+                if bit(&self.seeds, e) {
+                    self.trees[g].set(e - lo, self.boxes[e - lo]);
+                }
+            }
+        }
+        // The footprints vacated in this group's container.
+        let from = self.vacated.partition_point(|&(c, _)| c < group.container);
+        let to = self.vacated.partition_point(|&(c, _)| c <= group.container);
+        let processed = if full || (seeds + to - from) * 4 > hi - lo {
+            self.full_pass(g, painter, report);
+            true
+        } else {
+            let tree = &self.trees[g];
+            for &(_, foot) in &self.vacated[from..to] {
+                tree.query(0, hi - lo, &foot, |at| set_bit(&mut self.marks, lo + at));
+            }
+            self.marked_pass(g, painter, report)
+        };
+        // This group's seed bits are spent.
+        clear_bits(&mut self.seeds, lo, hi);
+        if processed || structure || self.containers.entry_dirty(group.container) {
+            self.close_group(g, painter, runs, report);
+        }
+    }
+
+    /// The entry footprints of group `g` into `boxes` (computed again for
+    /// runs whose cache is stale or whose container geometry changed),
+    /// their old ones into `prev`, and the seeds marked; how many seeds.
+    fn entry_footprints(
+        &mut self,
+        g: usize,
+        painter: &[PRun],
+        runs: &mut [RunInfo],
+        structure: bool,
+        report: &mut LayerReport,
+    ) -> usize {
+        let group = self.groups[g];
+        let (lo, hi) = (group.first as usize, group.end as usize);
+        let px = self.containers.px(group.container);
+        let mut seeds = 0usize;
+        self.boxes.clear();
+        for e in lo..hi {
+            let entry = self.entries[e];
+            let (foot, seed) = if entry & GROUP == 0 {
+                let info = &mut runs[painter[entry as usize].run as usize];
+                let same = info.container == group.container;
+                let was = if same { info.foot } else { EMPTY };
+                self.prev[e] = was;
+                if info.stale || !same || self.containers.row_dirty(info.row) {
+                    let map = self.containers.get(info.row).to_container;
+                    let foot = footprint(info, &map, px);
+                    report.footprints += 1;
+                    let seed = info.stale || foot != was || info.group != group.key;
+                    info.foot = foot;
+                    info.container = group.container;
+                    info.stale = false;
+                    (foot, seed)
+                } else {
+                    (info.foot, info.group != group.key)
+                }
+            } else {
+                let child = &self.groups[(entry & !GROUP) as usize];
+                let old = if structure {
+                    EMPTY
+                } else {
+                    self.trees[g].get(e - lo)
+                };
+                self.prev[e] = old;
+                (
+                    child.foot,
+                    structure || child.foot != old || bit(&self.seeds, e),
+                )
+            };
+            if seed {
+                set_bit(&mut self.seeds, e);
+                set_bit(&mut self.marks, e);
+                seeds += 1;
+            }
+            self.boxes.push(foot);
+        }
+        seeds
+    }
+
+    /// Group `g`'s offsets back into its runs' caches, then its profile and
+    /// entry footprint; a change to either makes it a seed in its parent.
+    fn close_group(
+        &mut self,
+        g: usize,
+        painter: &[PRun],
+        runs: &mut [RunInfo],
+        report: &mut LayerReport,
+    ) {
+        let group = self.groups[g];
+        let (lo, hi) = (group.first as usize, group.end as usize);
+        let mut top = [NO_TOP; S];
+        let mut bot = [NO_BOT; S];
+        for e in lo..hi {
+            let entry = self.entries[e];
+            let off = self.off[e];
+            if entry & GROUP == 0 {
+                let p = &painter[entry as usize];
+                let info = &mut runs[p.run as usize];
+                info.layer = off;
+                info.group = group.key;
+                let slot = p.slot as usize;
+                top[slot] = top[slot].max(off);
+                bot[slot] = bot[slot].min(off);
+            } else {
+                let child = &self.groups[(entry & !GROUP) as usize];
+                for k in 0..S {
+                    if child.top[k] != NO_TOP {
+                        top[k] = top[k].max(off + child.top[k]);
+                        bot[k] = bot[k].min(off + child.bot[k]);
+                    }
+                }
+            }
+        }
+        let foot = if group.parent == NO_GROUP {
+            EMPTY
+        } else {
+            let geom = self.containers.get(group.container);
+            match geom.viewport {
+                Some(foot) => foot,
+                None => {
+                    let total = self.trees[g].total();
+                    if bounds_tree::is_empty(&total) {
+                        EMPTY
+                    } else {
+                        map_box(&geom.to_parent, &total)
+                    }
+                }
+            }
+        };
+        let group = &mut self.groups[g];
+        if group.foot != foot || group.top != top || group.bot != bot {
+            report.footprints += u32::from(group.foot != foot);
+            group.foot = foot;
+            group.top = top;
+            group.bot = bot;
+            if group.parent != NO_GROUP {
+                // A seed in its parent.
+                set_bit(&mut self.seeds, group.at as usize);
+            }
+        }
+    }
+
+    /// Layer the marked entries of group `g` in order; an entry whose
+    /// offset changes, or a seed, marks the later entries it overlaps (at
+    /// its old or new footprint). Whether any entry was marked.
+    fn marked_pass(&mut self, g: usize, painter: &[PRun], report: &mut LayerReport) -> bool {
+        let group = self.groups[g];
+        let (lo, hi) = (group.first as usize, group.end as usize);
+        let mut cursor = lo;
+        let mut any = false;
+        while let Some(e) = take_next(&mut self.marks, cursor, hi) {
+            cursor = e + 1;
+            any = true;
+            let foot = self.trees[g].get(e - lo);
+            self.cands.clear();
+            let cands = &mut self.cands;
+            self.trees[g].query(0, e - lo, &foot, |j| cands.push((lo + j) as u32));
+            let mut best = 0;
+            for at in 0..self.cands.len() {
+                best = best.max(self.contrib(self.cands[at] as usize, e, painter));
+            }
+            report.layers += 1;
+            let changed = best != self.off[e];
+            self.off[e] = best;
+            if changed || bit(&self.seeds, e) {
+                let reach = bounds_tree::union(&foot, &self.prev[e]);
+                let marks = &mut self.marks;
+                self.trees[g].query(e - lo + 1, hi - lo, &reach, |at| set_bit(marks, lo + at));
+            }
+        }
+        any
+    }
+
+    /// Layer every entry of group `g` in order: each stretch of one
+    /// segment's entries shares one query for the earlier entries, skipped
+    /// when the stretch misses the union of every earlier entry (a list's
+    /// rows, stacked in painter's order).
+    fn full_pass(&mut self, g: usize, painter: &[PRun], report: &mut LayerReport) {
+        let group = self.groups[g];
+        let (lo, hi) = (group.first as usize, group.end as usize);
+        let seg_of = |layering: &Self, e: usize| {
+            let entry = layering.entries[e];
+            (entry & GROUP == 0).then(|| painter[entry as usize].seg)
+        };
+        let mut e = lo;
+        let mut earlier = EMPTY;
+        while e < hi {
+            let mut end = e + 1;
+            if let Some(seg) = seg_of(self, e) {
+                while end < hi && end - e < STRETCH && seg_of(self, end) == Some(seg) {
+                    end += 1;
+                }
+            }
+            let tree = &self.trees[g];
+            let mut reach = EMPTY;
+            for at in e..end {
+                reach = bounds_tree::union(&reach, &tree.get(at - lo));
+            }
+            self.cands.clear();
+            if bounds_tree::overlaps(&earlier, &reach) {
+                let cands = &mut self.cands;
+                tree.query(0, e - lo, &reach, |j| cands.push((lo + j) as u32));
+            }
+            earlier = bounds_tree::union(&earlier, &reach);
+            for at in e..end {
+                let tree = &self.trees[g];
+                let foot = tree.get(at - lo);
+                let mut best = 0;
+                for c in 0..self.cands.len() {
+                    let j = self.cands[c] as usize;
+                    if bounds_tree::overlaps(&tree.get(j - lo), &foot) {
+                        best = best.max(self.contrib(j, at, painter));
+                    }
+                }
+                for j in e..at {
+                    if bounds_tree::overlaps(&tree.get(j - lo), &foot) {
+                        best = best.max(self.contrib(j, at, painter));
+                    }
+                }
+                self.off[at] = best;
+                report.layers += 1;
+            }
+            e = end;
+        }
+        // Every mark of this group is spent.
+        clear_bits(&mut self.marks, lo, hi);
+    }
+
+    /// Each group's base and each run's absolute layer; whether any run's
+    /// changed.
+    fn absolute(&mut self, painter: &[PRun]) -> bool {
+        for g in 0..self.groups.len() {
+            let group = self.groups[g];
+            self.groups[g].base = if group.parent == NO_GROUP {
+                0
+            } else {
+                self.groups[group.parent as usize].base + self.off[group.at as usize]
+            };
+        }
+        let mut changed = self.layer.len() != painter.len();
+        self.layer.resize(painter.len(), 0);
+        self.max_layer.clear();
+        self.max_layer.push(0);
+        for (p, entry) in painter.iter().enumerate() {
+            if entry.slot == BARRIER {
+                self.max_layer.push(0);
+                continue;
+            }
+            let g = self.group_of[p] as usize;
+            let layer = (self.groups[g].base + self.off[self.pos_of[p] as usize]).max(0) as u32;
+            changed |= self.layer[p] != layer;
+            self.layer[p] = layer;
+            let last = self.max_layer.last_mut().expect("an epoch");
+            *last = (*last).max(layer);
+        }
+        changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_smallest_scale_is_the_smaller_singular_value() {
+        let scale = [[2.0, 0.0], [0.0, 3.0], [5.0, 5.0]];
+        assert!((smallest_scale(&scale) - 2.0).abs() < 1e-5);
+        let turn = [[0.0, 4.0], [-4.0, 0.0], [0.0, 0.0]];
+        assert!((smallest_scale(&turn) - 4.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn marks_are_taken_in_order_once() {
+        let mut bits = vec![0u64; 3];
+        for at in [3, 64, 130, 131] {
+            set_bit(&mut bits, at);
+        }
+        assert_eq!(take_next(&mut bits, 0, 192), Some(3));
+        assert_eq!(take_next(&mut bits, 4, 131), Some(64));
+        assert_eq!(take_next(&mut bits, 65, 131), Some(130));
+        assert_eq!(
+            take_next(&mut bits, 131, 131),
+            None,
+            "131 is past the range"
+        );
+        assert_eq!(take_next(&mut bits, 0, 192), Some(131));
+        assert_eq!(take_next(&mut bits, 0, 192), None);
+    }
+
+    #[test]
+    fn a_range_of_bits_clears_and_nothing_else() {
+        for (from, to) in [
+            (0, 0),
+            (3, 4),
+            (5, 64),
+            (0, 64),
+            (60, 130),
+            (64, 192),
+            (1, 191),
+        ] {
+            let mut bits = vec![u64::MAX; 3];
+            clear_bits(&mut bits, from, to);
+            for at in 0..192 {
+                assert_eq!(
+                    bit(&bits, at),
+                    !(from..to).contains(&at),
+                    "{from}..{to} at {at}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_footprint_maps_its_bounds_and_grows_by_its_pad() {
+        let run = RunInfo {
+            bounds: [10.0, 4.0, 0.0, 0.0],
+            pad: 1.0,
+            ..RunInfo::default()
+        };
+        let scale = [[2.0, 0.0], [0.0, 2.0], [1.0, 0.0]];
+        let grow = 0.5 + 0.5 / 64.0;
+        assert_eq!(
+            footprint(&run, &scale, 0.5),
+            [1.0 - grow, -grow, 21.0 + grow, 8.0 + grow]
+        );
+        let turn = [[0.0, 1.0], [-1.0, 0.0], [0.0, 0.0]];
+        let grow = 1.0 / 64.0 + 1.0;
+        assert_eq!(
+            footprint(&run, &turn, 1.0),
+            [-4.0 - grow, -grow, grow, 10.0 + grow]
+        );
+        let nan = RunInfo {
+            bounds: [f32::NAN, 0.0, 1.0, 1.0],
+            ..RunInfo::default()
+        };
+        assert_eq!(footprint(&nan, &IDENTITY, 1.0), EVERYWHERE);
+    }
+}

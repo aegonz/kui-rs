@@ -13,8 +13,12 @@
 //!   is taken ([`UploadRoute`]).
 //! - **The store** keeps each segment's records in size-classed blocks of
 //!   its kind's slab, frees them once the GPU is done with them, caps them
-//!   with a byte budget (past it, a counted transient path) and rebuilds
-//!   from a FULL delta on RESYNC ([`StoreStats`]).
+//!   with a byte budget (past it, a counted transient path), grows a full
+//!   slab, and rebuilds from a FULL delta on RESYNC ([`StoreStats`]).
+//! - **The encode** layers the runs so that a layer rises only where a
+//!   different kind overlaps, and draws each (layer, kind) list through the
+//!   order ring with one `vs_ordered` draw: draws do not grow with segments
+//!   ([`EncodeStats`]).
 //! - **Allocations** are split by [`regions`]: the renderer's own per steady
 //!   frame are zero; wgpu's are counted apart.
 //! - **`unsafe`** is denied crate-wide; only the mapped-upload module
@@ -25,6 +29,7 @@
 
 #![deny(unsafe_code)]
 
+mod bounds_tree;
 mod device;
 mod encode;
 mod gpu;
@@ -35,6 +40,7 @@ mod upload;
 mod window;
 
 pub use device::{DeviceOptions, DeviceShared, LockWaits, NoAdapter, upload_from_env};
+pub use encode::{DIRECT_MIN, EncodeMode, EncodeStats};
 pub use store::StoreStats;
 pub use upload::{TextureWrite, UploadRoute, UploadStats};
 pub use window::{

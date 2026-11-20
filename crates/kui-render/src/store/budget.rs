@@ -7,8 +7,10 @@
 //! the kind's slab, and are counted (`over_budget`). The region's records
 //! are kept on the CPU and the region is rewritten whole on any frame that
 //! changes it, so it is a non-retained path: its cost grows with the
-//! over-budget records, never with the retained ones. A segment that does
-//! not fit there either is not drawn, counted (`not_drawn`).
+//! over-budget records, never with the retained ones. A region too small
+//! for a segment grows (with its slab: a transition frame, counted
+//! `slab_grows`); only past the slab's hard limit is a segment not drawn,
+//! counted (`not_drawn`).
 
 /// The retained byte budget. What it holds is read from the allocators
 /// (live plus retiring records), so it cannot drift from them.
@@ -69,6 +71,22 @@ impl Transient {
     /// Records owned by live segments.
     pub(crate) const fn live(&self) -> u32 {
         self.live
+    }
+
+    /// Its size in records.
+    pub(crate) const fn capacity(&self) -> u32 {
+        self.capacity
+    }
+
+    /// Move the region to start at record `base` with room for `capacity`
+    /// records: a slab growth. Its records keep their offsets in it, and
+    /// the GPU's copy is rewritten whole.
+    pub(crate) fn relocate(&mut self, base: u32, capacity: u32) {
+        self.base = base;
+        self.capacity = self.capacity.max(capacity);
+        self.bytes
+            .reserve(self.capacity as usize * self.record_size - self.bytes.len());
+        self.dirty = self.next > 0;
     }
 
     /// Whether `records` more fit after packing.

@@ -8,7 +8,8 @@
 //! of two) is a run of aligned blocks, freed piece by piece.
 //!
 //! Everything is sized when the space is made: allocating, freeing and
-//! merging never allocate.
+//! merging never allocate. Growing the space ([`BuddySpace::grow`], a
+//! slab growth: a transition frame) builds its trees again.
 
 /// The largest order: records 0 to 2^24 - 1, the slab's whole address.
 pub(crate) const MAX_ORDER: u32 = 24;
@@ -125,23 +126,12 @@ pub(crate) struct BuddySpace {
 impl BuddySpace {
     /// The whole of `capacity` records free (at most 2^24).
     pub(crate) fn new(capacity: u32) -> Self {
-        let capacity = capacity.min(1 << MAX_ORDER);
-        let max_order = if capacity == 0 { 0 } else { capacity.ilog2() };
-        let free = (0..=max_order)
-            .map(|order| BitTree::new((capacity as usize).div_ceil(1 << order)))
-            .collect();
-        let mut space = Self {
-            capacity,
-            max_order,
-            free,
-            free_records: 0,
-        };
+        let mut space = Self::taken(capacity.min(1 << MAX_ORDER));
         space.reset();
         space
     }
 
     /// Records the space holds.
-    #[cfg(test)]
     pub(crate) const fn capacity(&self) -> u32 {
         self.capacity
     }
@@ -156,6 +146,39 @@ impl BuddySpace {
     #[cfg(test)]
     pub(crate) const fn max_order(&self) -> u32 {
         self.max_order
+    }
+
+    /// Grow the space to `capacity` records (at most 2^24), keeping every
+    /// block taken where it is: the free blocks are freed again into the
+    /// larger trees, merging as they go, and so are the new records.
+    pub(crate) fn grow(&mut self, capacity: u32) {
+        let capacity = capacity.min(1 << MAX_ORDER);
+        if capacity <= self.capacity {
+            return;
+        }
+        let old = std::mem::replace(self, Self::taken(capacity));
+        for order in 0..=old.max_order {
+            let tree = &old.free[order as usize];
+            for index in 0..tree.len {
+                if tree.contains(index) {
+                    self.free_block(index as u32, order);
+                }
+            }
+        }
+        self.free_range(old.capacity, capacity - old.capacity);
+    }
+
+    /// A space of `capacity` records with none free.
+    fn taken(capacity: u32) -> Self {
+        let max_order = if capacity == 0 { 0 } else { capacity.ilog2() };
+        Self {
+            capacity,
+            max_order,
+            free: (0..=max_order)
+                .map(|order| BitTree::new((capacity as usize).div_ceil(1 << order)))
+                .collect(),
+            free_records: 0,
+        }
     }
 
     /// Make every record free again.
@@ -571,5 +594,34 @@ mod tests {
         assert_eq!(space.capacity(), 1 << 24);
         assert_eq!(space.alloc(MAX_ORDER), Some(0));
         assert_eq!(space.alloc(0), None);
+    }
+
+    #[test]
+    fn a_grown_space_keeps_its_blocks_and_merges_the_new_records() {
+        let mut space = BuddySpace::new(48);
+        let a = space.alloc(4).expect("16 records");
+        let b = space.alloc(3).expect("8 records");
+        let c = space.alloc(0).expect("1 record");
+        let free = space.free_records();
+        space.grow(256);
+        assert_eq!(space.capacity(), 256);
+        assert_eq!(space.free_records(), free + 208, "the new records are free");
+        // Nothing taken is handed out again, and the new space serves a
+        // block no order of the old one could.
+        let big = space.alloc(7).expect("128 records past the old end");
+        assert!(big >= 48, "{big}");
+        let mut taken = vec![(a, 16), (b, 8), (c, 1), (big, 128)];
+        while let Some(first) = space.alloc(0) {
+            taken.push((first, 1));
+        }
+        taken.sort_unstable();
+        for pair in taken.windows(2) {
+            assert!(pair[0].0 + pair[0].1 <= pair[1].0, "{pair:?} overlap");
+        }
+        assert_eq!(
+            taken.iter().map(|t| t.1).sum::<u32>(),
+            256,
+            "every record once"
+        );
     }
 }

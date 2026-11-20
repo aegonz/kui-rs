@@ -5,11 +5,19 @@
 //! row up to the highest index written is resolved again by walking its
 //! parents, and only rows whose resolved bytes changed are written. Rows
 //! are few next to records. Resolving only dirty rows and their
-//! descendants, clips and scroll composition come later. A row index
-//! names the `PropId` index of its local row; a row with no local row is
-//! the identity.
+//! descendants, and rounded clips, come later. A row index names the
+//! `PropId` index of its local row; a row with no local row is the
+//! identity.
+//!
+//! **Viewports (an interim rule until the row resolver defines them).** A
+//! [`RowKind::Scroll`] row whose `params` hold a box `x0, y0, x1, y1` with
+//! `x0 < x1` and `y0 < y1`, in its parent's units, clips itself and every
+//! row below it to that box: each resolved row's `clip_box` is the device
+//! box of every such viewport above it, intersected. A row under no
+//! viewport keeps [`RowResolved::UNCLIPPED_BOX`]. The shaders clip every
+//! instance to its row's box, so a clip never splits a draw.
 
-use kui_records::{FrameDelta, RowLocal, RowResolved};
+use kui_records::{FrameDelta, RowKind, RowLocal, RowResolved};
 
 use crate::upload::Sink;
 
@@ -32,6 +40,32 @@ pub(crate) struct Rows {
     changed: Vec<u32>,
     pub(crate) out_of_range: u64,
     pub(crate) depth_exceeded: u64,
+    /// Bumped whenever a local row is written or dropped: the layering's
+    /// containers are read again when it moves.
+    pub(crate) version: u64,
+}
+
+/// A Scroll row's viewport, in its parent's units, if it has one.
+pub(crate) fn viewport(row: &RowLocal) -> Option<[f32; 4]> {
+    let [x0, y0, x1, y1] = row.params;
+    (row.row_kind() == Some(RowKind::Scroll) && x0 < x1 && y0 < y1).then_some(row.params)
+}
+
+/// The device box of `rect` under `affine`.
+pub(crate) fn map_box(affine: &[[f32; 2]; 3], rect: &[f32; 4]) -> [f32; 4] {
+    let [x0, y0, x1, y1] = *rect;
+    let mut out = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+    for (x, y) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
+        let px = affine[0][0] * x + affine[1][0] * y + affine[2][0];
+        let py = affine[0][1] * x + affine[1][1] * y + affine[2][1];
+        out = [
+            out[0].min(px),
+            out[1].min(py),
+            out[2].max(px),
+            out[3].max(py),
+        ];
+    }
+    out
 }
 
 impl Rows {
@@ -46,7 +80,23 @@ impl Rows {
             changed: Vec::with_capacity(rows),
             out_of_range: 0,
             depth_exceeded: 0,
+            version: 0,
         }
+    }
+
+    /// Rows that may differ from the identity: those below this index.
+    pub(crate) const fn high(&self) -> u32 {
+        self.high
+    }
+
+    /// The local row at `index`, if one was written.
+    pub(crate) fn local(&self, index: u32) -> Option<&RowLocal> {
+        self.local.get(index as usize)?.as_ref()
+    }
+
+    /// The resolved row at `index` as the last resolve left it.
+    pub(crate) fn resolved(&self, index: u32) -> Option<&RowResolved> {
+        self.resolved.get(index as usize)
     }
 
     /// Forget every local row: a FULL delta.
@@ -55,6 +105,7 @@ impl Rows {
             *row = None;
         }
         self.pending = true;
+        self.version += 1;
     }
 
     /// The GPU's table was lost: the next resolve writes every row.
@@ -72,6 +123,7 @@ impl Rows {
                     *slot = Some(write.row);
                     self.high = self.high.max(index + 1);
                     self.pending = true;
+                    self.version += 1;
                 }
                 None => self.out_of_range += 1,
             }
@@ -90,17 +142,6 @@ impl Rows {
         let changes = self.pending || full || !delta.rows().is_empty();
         if changes {
             u64::from(high.min(self.local.len() as u32)) * ROW_SIZE
-        } else {
-            0
-        }
-    }
-
-    /// The most bytes [`Self::resolve`] writes now, with no new delta.
-    pub(crate) fn pending_bound(&self) -> u64 {
-        if self.whole {
-            self.local.len() as u64 * ROW_SIZE
-        } else if self.pending {
-            u64::from(self.high) * ROW_SIZE
         } else {
             0
         }
@@ -153,6 +194,11 @@ impl Rows {
         let mut opacity = row.opacity;
         let mut parent = row.parent();
         let mut depth = 0;
+        // The rows followed, the row first, and whether any has a viewport.
+        let mut chain = [0u32; MAX_DEPTH as usize + 1];
+        chain[0] = index as u32;
+        let mut len = 1;
+        let mut clipped = viewport(&row).is_some();
         while let Some(up) = parent {
             depth += 1;
             if depth > MAX_DEPTH {
@@ -165,18 +211,40 @@ impl Rows {
             affine = compose(up_row.affine, affine);
             opacity *= up_row.opacity;
             parent = up_row.parent();
+            chain[len] = up.get();
+            len += 1;
+            clipped |= viewport(&up_row).is_some();
         }
-        RowResolved::new(
-            affine,
-            opacity,
-            RowLocal::NO_CLIP,
-            RowResolved::UNCLIPPED_BOX,
-        )
+        let mut clip_box = RowResolved::UNCLIPPED_BOX;
+        if clipped {
+            // Top down: each viewport in its parent's world units.
+            let mut world = [[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]];
+            for &at in chain[..len].iter().rev() {
+                let Some(local) = self.local[at as usize] else {
+                    continue;
+                };
+                if let Some(view) = viewport(&local) {
+                    let [x0, y0, x1, y1] = map_box(&world, &view);
+                    clip_box = [
+                        clip_box[0].max(x0),
+                        clip_box[1].max(y0),
+                        clip_box[2].min(x1),
+                        clip_box[3].min(y1),
+                    ];
+                }
+                world = compose(world, local.affine);
+            }
+            if !(clip_box[0] <= clip_box[2] && clip_box[1] <= clip_box[3]) {
+                // Nothing shows: an empty box at the first corner.
+                clip_box = [clip_box[0], clip_box[1], clip_box[0], clip_box[1]];
+            }
+        }
+        RowResolved::new(affine, opacity, RowLocal::NO_CLIP, clip_box)
     }
 }
 
 /// `outer ∘ inner` for 2×3 affines stored as columns `[a, b], [c, d], [tx, ty]`.
-fn compose(outer: [[f32; 2]; 3], inner: [[f32; 2]; 3]) -> [[f32; 2]; 3] {
+pub(crate) fn compose(outer: [[f32; 2]; 3], inner: [[f32; 2]; 3]) -> [[f32; 2]; 3] {
     let apply = |v: [f32; 2]| {
         [
             outer[0][0] * v[0] + outer[1][0] * v[1],
@@ -201,5 +269,41 @@ mod tests {
         assert_eq!(compose(scale2, shift), [[2.0, 0.0], [0.0, 2.0], [6.0, 8.0]]);
         // Shift after scaling: 2x + 3.
         assert_eq!(compose(shift, scale2), [[2.0, 0.0], [0.0, 2.0], [3.0, 4.0]]);
+    }
+
+    #[test]
+    fn a_viewport_clips_its_row_and_every_row_below() {
+        let mut rows = Rows::new(4);
+        let mut delta = FrameDelta::new();
+        let id = |i| kui_records::PropId::new(i, 0).expect("small");
+        let root =
+            RowLocal::new(None, RowKind::Affine).with_affine([[2.0, 0.0], [0.0, 2.0], [10.0, 0.0]]);
+        let mut scroll = RowLocal::new(Some(kui_records::RowIndex::ZERO), RowKind::Scroll)
+            .with_translation(0.0, -50.0);
+        scroll.params = [5.0, 20.0, 105.0, 70.0];
+        let item = RowLocal::new(
+            Some(kui_records::RowIndex::new(1).expect("small")),
+            RowKind::Opacity,
+        );
+        delta.write_row(id(0), root);
+        delta.write_row(id(1), scroll);
+        delta.write_row(id(2), item);
+        let before = rows.version;
+        rows.apply(&delta);
+        assert!(rows.version > before);
+        rows.resolve();
+        // In the root's units, scaled by 2 and moved 10 px right.
+        let clip = [20.0, 40.0, 220.0, 140.0];
+        assert_eq!(rows.resolved[0].clip_box, RowResolved::UNCLIPPED_BOX);
+        assert_eq!(rows.resolved[1].clip_box, clip);
+        assert_eq!(rows.resolved[2].clip_box, clip, "inherited");
+        assert_eq!(rows.resolved[3], RowResolved::IDENTITY);
+        // Scrolling moves the content, never its viewport.
+        let mut delta = FrameDelta::new();
+        delta.write_row(id(1), scroll.with_translation(0.0, -80.0));
+        rows.apply(&delta);
+        rows.resolve();
+        assert_eq!(rows.resolved[2].clip_box, clip);
+        assert_eq!(rows.resolved[2].affine[2], [10.0, -160.0]);
     }
 }
