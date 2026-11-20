@@ -14,11 +14,14 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# Node-scoped rows are `PropId`s, and record reserves are sized by kind.
+kui-records.workspace = true
 
 [dev-dependencies]
 # The dependency gate reads `cargo metadata`.
 serde_json.workspace = true
-# The allocation tests (`tests/allocations.rs`) count with KUI's counting
+# The allocation tests (`tests/allocations.rs`, and the node table's
+# steady-size test `tests/node_table_alloc.rs`) count with KUI's counting
 # allocator.
 kui-counters.workspace = true
 

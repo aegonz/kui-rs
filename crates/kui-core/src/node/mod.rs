@@ -1,0 +1,780 @@
+//! The node table: every mounted node's header in dense columns, by slot.
+//!
+//! A node is a slot of the table's id space ([`crate::handle::Ids`]) and
+//! one entry in each column: its kind, parent, depth, lane bits, flags,
+//! record reserve and rows, and its links among its siblings
+//! ([`crate::slots`]). The phases read and write those columns by index,
+//! so work on a node touches a few cache lines and no map or lock. Bodies
+//! (what a node draws and how it lays out) are kept apart by the code
+//! that mounts nodes, in its own columns by the same index.
+//!
+//! **Ids.** A [`NodeId`] is a [`Handle`]: an index and a generation.
+//! Unmounting frees the index, and the next mount reuses it with the
+//! generation bumped, so the table never holds more slots than were ever
+//! mounted at once and a [`NodeId`] kept past its node's unmount reads
+//! nothing ([`NodeTable::node`] is `None`, every write is
+//! [`NodeError::Stale`]) instead of the node that took its slot.
+//!
+//! **Cost.** Mount, a child move and every read or write of one node's
+//! header are O(1). Unmount is O(the subtree it removes). None of them
+//! allocates once the table has held as many nodes as it holds now: a
+//! reused slot is written in place, and unmount walks the subtree through
+//! its links, with no stack.
+//!
+//! **Keys and focus.** A node that can take keyboard focus has
+//! [`NodeFlags::FOCUSABLE`]; one that handles key events has
+//! [`NodeFlags::KEYS`]. A key goes to the focused node, then bubbles along
+//! [`NodeTable::ancestors`] to each node with [`NodeFlags::KEYS`] until one
+//! handles it; focus traversal visits the focusable nodes in tree order
+//! ([`NodeTable::preorder`]). A focused node's id goes stale when it is
+//! unmounted, so whoever keeps the focus sees it.
+//!
+//! **Rows and records.** A node owns up to [`MAX_NODE_ROWS`] property rows
+//! (its transforms, scrolls, opacity and parameters), recycled with their
+//! own generations ([`NodeRows`]), and declares a [`RecordReserve`]: the
+//! most records it may draw in a frame, glyph runs drawn from pre-formatted
+//! bytes included, so paint can size its buffers before a growing cell
+//! needs them.
+
+#![forbid(unsafe_code)]
+
+mod reserve;
+mod rows;
+#[cfg(test)]
+mod tests;
+
+use std::fmt;
+use std::iter::FusedIterator;
+use std::ops::{BitOr, BitOrAssign};
+
+pub use reserve::{RecordReserve, ReserveTotals};
+pub use rows::{MAX_NODE_ROWS, NodeRows};
+
+use crate::handle::{Handle, Ids};
+use crate::slots::{At, ChildSlots, Links, NIL, Pos, Preorder};
+use rows::{RowAlloc, RowSpan};
+
+/// What a [`NodeId`] names. A node has no Rust value of its own: its data
+/// is the table's columns at its index.
+#[derive(Debug)]
+pub enum Node {}
+
+/// A mounted node: a lease on one slot of the node table.
+pub type NodeId = Handle<Node>;
+
+/// What sort of node it is, as the code that mounts nodes numbers its
+/// node types. The table stores it and never reads it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct NodeKind(u16);
+
+impl NodeKind {
+    /// Kind `id`.
+    pub const fn new(id: u16) -> Self {
+        Self(id)
+    }
+
+    /// The kind's number.
+    pub const fn get(self) -> u16 {
+        self.0
+    }
+}
+
+/// A node's invalidation lane bits: bit `k` set means lane `k` has work on
+/// this node. The phases name the lanes; the table only stores the bits,
+/// and a newly mounted node has none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct LaneBits(u8);
+
+impl LaneBits {
+    /// No lane.
+    pub const NONE: Self = Self(0);
+
+    /// The bits `bits`.
+    pub const fn from_bits(bits: u8) -> Self {
+        Self(bits)
+    }
+
+    /// The bits.
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Whether every bit of `other` is set.
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// Whether no bit is set.
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Set `other`'s bits.
+    pub const fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    /// Clear `other`'s bits.
+    pub const fn remove(&mut self, other: Self) {
+        self.0 &= !other.0;
+    }
+}
+
+impl BitOr for LaneBits {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+impl BitOrAssign for LaneBits {
+    fn bitor_assign(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+}
+
+/// A node's flags word: what it takes part in. Bits not named here are
+/// free for later flags.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct NodeFlags(u32);
+
+impl NodeFlags {
+    /// No flag.
+    pub const NONE: Self = Self(0);
+    /// The node can take keyboard focus; focus traversal stops on it.
+    pub const FOCUSABLE: Self = Self(1);
+    /// The node handles key events that bubble through it from the
+    /// focused node.
+    pub const KEYS: Self = Self(1 << 1);
+
+    /// The bits `bits`.
+    pub const fn from_bits(bits: u32) -> Self {
+        Self(bits)
+    }
+
+    /// The bits.
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Whether every bit of `other` is set.
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// Whether no bit is set.
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Set `other`'s bits.
+    pub const fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    /// Clear `other`'s bits.
+    pub const fn remove(&mut self, other: Self) {
+        self.0 &= !other.0;
+    }
+}
+
+impl BitOr for NodeFlags {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+impl BitOrAssign for NodeFlags {
+    fn bitor_assign(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+}
+
+/// What a node is mounted with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MountSpec {
+    /// Its kind.
+    pub kind: NodeKind,
+    /// Its flags.
+    pub flags: NodeFlags,
+    /// The most records it may draw in a frame.
+    pub reserve: RecordReserve,
+    /// How many property rows it owns (at most [`MAX_NODE_ROWS`]).
+    pub rows: u8,
+}
+
+impl MountSpec {
+    /// A node of kind `kind` with no flags, no reserve and no rows.
+    pub const fn new(kind: NodeKind) -> Self {
+        Self {
+            kind,
+            flags: NodeFlags::NONE,
+            reserve: RecordReserve::NONE,
+            rows: 0,
+        }
+    }
+}
+
+/// A node an unmount removed, as it was: what its owner needs to release
+/// with it (its body, its rows on the drawing side).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unmounted {
+    /// Its id, now stale.
+    pub id: NodeId,
+    /// Its kind.
+    pub kind: NodeKind,
+    /// Its flags.
+    pub flags: NodeFlags,
+    /// Its record reserve.
+    pub reserve: RecordReserve,
+    /// Its rows, now free: their generations are the ones it wrote with.
+    pub rows: NodeRows,
+}
+
+/// Why the table refused an operation. A refused operation changes
+/// nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NodeError {
+    /// The node is not mounted: its id is stale.
+    Stale,
+    /// The parent is not mounted.
+    StaleParent,
+    /// The sibling a position names is not mounted.
+    StaleAnchor,
+    /// The sibling a position names has another parent.
+    NotASibling,
+    /// The parent is at the deepest depth there is (`u16::MAX`).
+    DepthOverflow,
+    /// Every node index is in use.
+    Full,
+    /// More rows than [`MAX_NODE_ROWS`].
+    TooManyRows {
+        /// The rows asked for.
+        asked: u8,
+    },
+    /// Every row index a [`kui_records::PropId`] can name is in use.
+    RowsFull,
+}
+
+impl fmt::Display for NodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Stale => f.write_str("the node is not mounted"),
+            Self::StaleParent => f.write_str("the parent is not mounted"),
+            Self::StaleAnchor => f.write_str("the sibling named by the position is not mounted"),
+            Self::NotASibling => {
+                f.write_str("the sibling named by the position has another parent")
+            }
+            Self::DepthOverflow => f.write_str("the parent is at the deepest depth there is"),
+            Self::Full => f.write_str("every node index is in use"),
+            Self::TooManyRows { asked } => {
+                write!(
+                    f,
+                    "{asked} rows asked for; a node owns at most {MAX_NODE_ROWS}"
+                )
+            }
+            Self::RowsFull => f.write_str("every row index is in use"),
+        }
+    }
+}
+
+impl std::error::Error for NodeError {}
+
+/// The node table: dense header columns by node index.
+pub struct NodeTable {
+    ids: Ids,
+    kind: Vec<NodeKind>,
+    parent: Vec<u32>,
+    depth: Vec<u16>,
+    lanes: Vec<LaneBits>,
+    flags: Vec<NodeFlags>,
+    reserve: Vec<RecordReserve>,
+    rows: Vec<RowSpan>,
+    pub(crate) links: Links,
+    row_alloc: RowAlloc,
+    totals: ReserveTotals,
+    largest: RecordReserve,
+}
+
+impl Default for NodeTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for NodeTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NodeTable")
+            .field("live", &self.ids.live())
+            .field("slots", &self.ids.slots())
+            .field("live_rows", &self.row_alloc.live())
+            .field("row_slots", &self.row_alloc.slots())
+            .finish()
+    }
+}
+
+impl NodeTable {
+    /// An empty table.
+    pub const fn new() -> Self {
+        Self {
+            ids: Ids::new(),
+            kind: Vec::new(),
+            parent: Vec::new(),
+            depth: Vec::new(),
+            lanes: Vec::new(),
+            flags: Vec::new(),
+            reserve: Vec::new(),
+            rows: Vec::new(),
+            links: Links::new(),
+            row_alloc: RowAlloc::new(),
+            totals: ReserveTotals {
+                record_bytes: 0,
+                runs: 0,
+                glyphs: 0,
+            },
+            largest: RecordReserve::NONE,
+        }
+    }
+
+    /// An empty table with room for `nodes` nodes and `rows` rows before it
+    /// allocates.
+    pub fn with_capacity(nodes: usize, rows: usize) -> Self {
+        Self {
+            ids: Ids::with_capacity(nodes),
+            kind: Vec::with_capacity(nodes),
+            parent: Vec::with_capacity(nodes),
+            depth: Vec::with_capacity(nodes),
+            lanes: Vec::with_capacity(nodes),
+            flags: Vec::with_capacity(nodes),
+            reserve: Vec::with_capacity(nodes),
+            rows: Vec::with_capacity(nodes),
+            links: Links::with_capacity(nodes),
+            row_alloc: RowAlloc::with_capacity(rows),
+            ..Self::new()
+        }
+    }
+
+    /// Mount a node under `parent` (a root when `None`), at `at` among its
+    /// siblings. O(1).
+    pub fn mount(
+        &mut self,
+        parent: Option<NodeId>,
+        at: At,
+        spec: MountSpec,
+    ) -> Result<NodeId, NodeError> {
+        let (parent, depth) = match parent {
+            None => (NIL, 0),
+            Some(parent) => {
+                let parent = self.index_of(parent).ok_or(NodeError::StaleParent)?;
+                let depth = self.depth[parent as usize]
+                    .checked_add(1)
+                    .ok_or(NodeError::DepthOverflow)?;
+                (parent, depth)
+            }
+        };
+        let pos = self.resolve(parent, at)?;
+        let rows = self.row_alloc.alloc(spec.rows)?;
+        let Some(id) = self.ids.lease::<Node>() else {
+            self.row_alloc.free(rows);
+            return Err(NodeError::Full);
+        };
+        let index = id.index();
+        let i = index as usize;
+        if i == self.kind.len() {
+            self.kind.push(spec.kind);
+            self.parent.push(parent);
+            self.depth.push(depth);
+            self.lanes.push(LaneBits::NONE);
+            self.flags.push(spec.flags);
+            self.reserve.push(spec.reserve);
+            self.rows.push(rows);
+        } else {
+            self.kind[i] = spec.kind;
+            self.parent[i] = parent;
+            self.depth[i] = depth;
+            self.lanes[i] = LaneBits::NONE;
+            self.flags[i] = spec.flags;
+            self.reserve[i] = spec.reserve;
+            self.rows[i] = rows;
+        }
+        self.links.reset(index);
+        self.links.link(parent, index, pos);
+        self.totals.add(spec.reserve);
+        self.largest = self.largest.max(spec.reserve);
+        Ok(id)
+    }
+
+    /// Unmount `id` and its whole subtree, calling `on_unmount` once for
+    /// each removed node, children before their parent and `id` last.
+    /// Returns how many nodes it removed. O(the subtree).
+    ///
+    /// Every removed node's id is stale by the time `on_unmount` sees it,
+    /// and its rows are free. If `on_unmount` panics, the nodes not yet
+    /// reported stay leased but out of the tree.
+    pub fn unmount(
+        &mut self,
+        id: NodeId,
+        mut on_unmount: impl FnMut(Unmounted),
+    ) -> Result<u32, NodeError> {
+        let root = self.index_of(id).ok_or(NodeError::Stale)?;
+        self.links.unlink(self.parent[root as usize], root);
+        // Post-order through the links: each node is freed once its
+        // children are, and a freed node's links stay readable until a
+        // later mount reuses its slot.
+        let mut removed = 0;
+        let mut current = self.links.first_leaf(root);
+        loop {
+            let next = if current == root {
+                NIL
+            } else {
+                match self.links.next(current) {
+                    NIL => self.parent[current as usize],
+                    sibling => self.links.first_leaf(sibling),
+                }
+            };
+            on_unmount(self.free(current));
+            removed += 1;
+            if next == NIL {
+                return Ok(removed);
+            }
+            current = next;
+        }
+    }
+
+    /// Move `child` to `at` among its siblings. O(1).
+    ///
+    /// A node keeps its parent for life: to give it another, unmount it
+    /// and mount a new one there.
+    pub fn move_to(&mut self, child: NodeId, at: At) -> Result<(), NodeError> {
+        let index = self.index_of(child).ok_or(NodeError::Stale)?;
+        let parent = self.parent[index as usize];
+        let pos = self.resolve(parent, at)?;
+        if matches!(pos, Pos::Before(s) | Pos::After(s) if s == index) {
+            return Ok(());
+        }
+        self.links.unlink(parent, index);
+        self.links.link(parent, index, pos);
+        Ok(())
+    }
+
+    /// Whether `id` is mounted.
+    pub fn contains(&self, id: NodeId) -> bool {
+        self.ids.contains(id)
+    }
+
+    /// The node `id` names, or `None` when it is not mounted.
+    pub fn node(&self, id: NodeId) -> Option<NodeRef<'_>> {
+        let index = self.index_of(id)?;
+        Some(NodeRef {
+            table: self,
+            index,
+            id,
+        })
+    }
+
+    /// The node mounted at slot `index`, if any: for work lists kept by
+    /// index.
+    pub fn id_at(&self, index: u32) -> Option<NodeId> {
+        self.ids.live_at(index)
+    }
+
+    /// How many nodes are mounted.
+    pub const fn len(&self) -> usize {
+        self.ids.live() as usize
+    }
+
+    /// Whether no node is mounted.
+    pub const fn is_empty(&self) -> bool {
+        self.ids.live() == 0
+    }
+
+    /// How many slots the table holds: with none retired, the most nodes
+    /// that were ever mounted at once. Every node index is below it.
+    pub const fn slots(&self) -> u32 {
+        self.ids.slots()
+    }
+
+    /// Slots retired after their last generation (see [`crate::handle`]).
+    pub const fn retired(&self) -> u32 {
+        self.ids.retired()
+    }
+
+    /// The roots, in order.
+    pub const fn roots(&self) -> ChildSlots<'_> {
+        ChildSlots::new(self, NIL)
+    }
+
+    /// `id`'s children, in order, or `None` when it is not mounted.
+    pub fn children(&self, id: NodeId) -> Option<ChildSlots<'_>> {
+        Some(ChildSlots::new(self, self.index_of(id)?))
+    }
+
+    /// `root`'s subtree in tree order, `root` first, or `None` when it is
+    /// not mounted.
+    pub fn preorder(&self, root: NodeId) -> Option<Preorder<'_>> {
+        Some(Preorder::new(self, self.index_of(root)?))
+    }
+
+    /// `id`, its parent, and so on up to its root (nothing when `id` is not
+    /// mounted): the path a key bubbles along.
+    pub fn ancestors(&self, id: NodeId) -> Ancestors<'_> {
+        Ancestors {
+            table: self,
+            next: self.index_of(id).unwrap_or(NIL),
+        }
+    }
+
+    /// Replace `id`'s lane bits; returns the old ones.
+    pub fn set_lanes(&mut self, id: NodeId, lanes: LaneBits) -> Result<LaneBits, NodeError> {
+        let lane = self.lanes_mut(id).ok_or(NodeError::Stale)?;
+        Ok(std::mem::replace(lane, lanes))
+    }
+
+    /// `id`'s lane bits, to set or clear in place, or `None` when it is not
+    /// mounted.
+    pub fn lanes_mut(&mut self, id: NodeId) -> Option<&mut LaneBits> {
+        let index = self.index_of(id)?;
+        Some(&mut self.lanes[index as usize])
+    }
+
+    /// Replace `id`'s flags; returns the old ones.
+    pub fn set_flags(&mut self, id: NodeId, flags: NodeFlags) -> Result<NodeFlags, NodeError> {
+        let index = self.index_of(id).ok_or(NodeError::Stale)?;
+        Ok(std::mem::replace(&mut self.flags[index as usize], flags))
+    }
+
+    /// Replace `id`'s record reserve; returns the old one.
+    pub fn set_reserve(
+        &mut self,
+        id: NodeId,
+        reserve: RecordReserve,
+    ) -> Result<RecordReserve, NodeError> {
+        let index = self.index_of(id).ok_or(NodeError::Stale)?;
+        let old = std::mem::replace(&mut self.reserve[index as usize], reserve);
+        self.totals.sub(old);
+        self.totals.add(reserve);
+        self.largest = self.largest.max(reserve);
+        Ok(old)
+    }
+
+    /// Give `id` a new block of `count` rows (none for 0) in place of the
+    /// rows it owns; returns the old rows, now free. On an error the node
+    /// keeps its rows.
+    pub fn set_rows(&mut self, id: NodeId, count: u8) -> Result<NodeRows, NodeError> {
+        let index = self.index_of(id).ok_or(NodeError::Stale)? as usize;
+        let span = self.row_alloc.alloc(count)?;
+        let old = std::mem::replace(&mut self.rows[index], span);
+        let freed = self.row_alloc.rows(old);
+        self.row_alloc.free(old);
+        Ok(freed)
+    }
+
+    /// The live nodes' record reserves, summed.
+    pub const fn reserve_totals(&self) -> ReserveTotals {
+        self.totals
+    }
+
+    /// The largest reserve any node has declared since the table was made,
+    /// field by field. It never shrinks, so buffers sized from it never
+    /// shrink back under a node that comes and goes.
+    pub const fn largest_reserve(&self) -> RecordReserve {
+        self.largest
+    }
+
+    /// Rows owned by live nodes.
+    pub const fn live_rows(&self) -> u32 {
+        self.row_alloc.live()
+    }
+
+    /// The row space: every row index is below it.
+    pub const fn row_slots(&self) -> u32 {
+        self.row_alloc.slots()
+    }
+
+    /// Rows in blocks retired after their last generation.
+    pub const fn retired_rows(&self) -> u32 {
+        self.row_alloc.retired()
+    }
+
+    /// `id`'s index when it is mounted.
+    fn index_of(&self, id: NodeId) -> Option<u32> {
+        self.ids.contains(id).then_some(id.index())
+    }
+
+    /// The id of the node at `index`, which is linked into the tree (and so
+    /// mounted), or `None` for `NIL`.
+    pub(crate) fn id_of_linked(&self, index: u32) -> Option<NodeId> {
+        if index == NIL {
+            return None;
+        }
+        self.ids.live_at(index)
+    }
+
+    /// The parent index of the mounted node at `index` (`NIL` for a root).
+    pub(crate) fn parent_index(&self, index: u32) -> u32 {
+        self.parent[index as usize]
+    }
+
+    /// `at` resolved among `parent`'s children.
+    fn resolve(&self, parent: u32, at: At) -> Result<Pos, NodeError> {
+        let (sibling, before) = match at {
+            At::Start => return Ok(Pos::Start),
+            At::End => return Ok(Pos::End),
+            At::Before(sibling) => (sibling, true),
+            At::After(sibling) => (sibling, false),
+        };
+        let sibling = self.index_of(sibling).ok_or(NodeError::StaleAnchor)?;
+        if self.parent[sibling as usize] != parent {
+            return Err(NodeError::NotASibling);
+        }
+        Ok(if before {
+            Pos::Before(sibling)
+        } else {
+            Pos::After(sibling)
+        })
+    }
+
+    /// Free the mounted node at `index`: its id, its rows and its share of
+    /// the reserve totals. Its links are left for the unmount walk.
+    fn free(&mut self, index: u32) -> Unmounted {
+        let i = index as usize;
+        let id = self
+            .ids
+            .live_at::<Node>(index)
+            .expect("an unmount frees only mounted nodes");
+        let span = self.rows[i];
+        let gone = Unmounted {
+            id,
+            kind: self.kind[i],
+            flags: self.flags[i],
+            reserve: self.reserve[i],
+            rows: self.row_alloc.rows(span),
+        };
+        self.row_alloc.free(span);
+        self.rows[i] = RowSpan::default();
+        self.totals.sub(gone.reserve);
+        self.ids.release(id);
+        gone
+    }
+
+    /// The table's id space, for tests that reach the retirement path.
+    #[cfg(test)]
+    pub(crate) const fn ids_mut_for_test(&mut self) -> &mut Ids {
+        &mut self.ids
+    }
+
+    /// The table's row space, for tests that reach the retirement path.
+    #[cfg(test)]
+    pub(crate) const fn rows_mut_for_test(&mut self) -> &mut RowAlloc {
+        &mut self.row_alloc
+    }
+}
+
+/// One mounted node's header ([`NodeTable::node`]). Every read is O(1).
+#[derive(Clone, Copy)]
+pub struct NodeRef<'a> {
+    table: &'a NodeTable,
+    index: u32,
+    id: NodeId,
+}
+
+impl<'a> NodeRef<'a> {
+    /// Its id.
+    pub const fn id(self) -> NodeId {
+        self.id
+    }
+
+    /// Its kind.
+    pub fn kind(self) -> NodeKind {
+        self.table.kind[self.index as usize]
+    }
+
+    /// Its parent, or `None` for a root.
+    pub fn parent(self) -> Option<NodeId> {
+        self.table
+            .id_of_linked(self.table.parent[self.index as usize])
+    }
+
+    /// Its depth: 0 for a root.
+    pub fn depth(self) -> u16 {
+        self.table.depth[self.index as usize]
+    }
+
+    /// Its lane bits.
+    pub fn lanes(self) -> LaneBits {
+        self.table.lanes[self.index as usize]
+    }
+
+    /// Its flags.
+    pub fn flags(self) -> NodeFlags {
+        self.table.flags[self.index as usize]
+    }
+
+    /// Its record reserve.
+    pub fn reserve(self) -> RecordReserve {
+        self.table.reserve[self.index as usize]
+    }
+
+    /// Its rows.
+    pub fn rows(self) -> NodeRows {
+        self.table
+            .row_alloc
+            .rows(self.table.rows[self.index as usize])
+    }
+
+    /// Its children, in order.
+    pub const fn children(self) -> ChildSlots<'a> {
+        ChildSlots::new(self.table, self.index)
+    }
+
+    /// The sibling after it.
+    pub fn next_sibling(self) -> Option<NodeId> {
+        self.table.id_of_linked(self.table.links.next(self.index))
+    }
+
+    /// The sibling before it.
+    pub fn prev_sibling(self) -> Option<NodeId> {
+        self.table.id_of_linked(self.table.links.prev(self.index))
+    }
+}
+
+impl fmt::Debug for NodeRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NodeRef")
+            .field("id", &self.id)
+            .field("kind", &self.kind())
+            .field("parent", &self.parent())
+            .field("depth", &self.depth())
+            .field("flags", &self.flags())
+            .field("children", &self.children().len())
+            .finish()
+    }
+}
+
+/// A node and its ancestors, up to the root ([`NodeTable::ancestors`]).
+#[derive(Clone)]
+pub struct Ancestors<'a> {
+    table: &'a NodeTable,
+    next: u32,
+}
+
+impl Iterator for Ancestors<'_> {
+    type Item = NodeId;
+
+    fn next(&mut self) -> Option<NodeId> {
+        let current = self.table.id_of_linked(self.next)?;
+        self.next = self.table.parent[self.next as usize];
+        Some(current)
+    }
+}
+
+impl FusedIterator for Ancestors<'_> {}
+
+impl fmt::Debug for Ancestors<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
