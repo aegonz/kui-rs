@@ -406,43 +406,46 @@ mod tests {
 
     #[test]
     fn a_spin_before_the_slot_ends_every_early_wait_and_keeps_the_rate() {
-        // 100 Hz with 6 ms of spin: the waits that started early spin (all
-        // after the first, whose deadline is its start: the frames do
-        // nothing), each reports the spin it did, the count is the waits
-        // that spun, and the run stays valid. A loaded machine can wake a sleep
-        // more than 6 ms late, leaving its wait nothing to spin, so the best
-        // of three runs needs three waits in four to spin.
-        let spin_run = |spin: Duration| {
-            let mut pacer = Pacer::new(Pace::hz(100.0)).spin_before(spin);
+        // On a fake clock, 100 Hz with 6 ms of spin and frames that do
+        // nothing: every wait after the first (whose deadline is its start)
+        // sleeps until 6 ms before its deadline, wakes 1 ms late and spins
+        // the other 5 ms. The count is the waits that spun, and the rate
+        // holds.
+        let ms = Duration::from_millis;
+        let spin_run = |spin: Duration, oversleep: Duration| {
+            let clock = FakeClock::new(oversleep);
+            let mut pacer = Pacer::with_clock(Pace::hz(100.0), clock).spin_before(spin);
             pacer.wait_next();
             pacer.start_measuring();
             let done: Vec<Duration> = (0..20).map(|_| pacer.wait_next().spun).collect();
             (pacer.spun(), done, pacer.effective())
         };
-        let asked = Duration::from_millis(6);
-        let runs: Vec<_> = (0..3).map(|_| spin_run(asked)).collect();
-        for (spun, done, _) in &runs {
-            assert_eq!(done.iter().filter(|d| !d.is_zero()).count() as u64, *spun);
-            assert!(done.iter().all(|d| *d <= asked), "{done:?}");
-        }
+        let (spun, done, e) = spin_run(ms(6), ms(1));
         assert!(
-            runs.iter().any(|(spun, _, e)| *spun >= 15 && e.valid),
-            "{runs:?}"
+            spun == 20 && done.iter().all(|d| *d == ms(5)),
+            "{spun} {done:?}"
         );
-        // A spin shorter than the sleep's own lateness finds the deadline
-        // passed: those waits spun nothing and are not counted.
-        let (spun, done, _) = spin_run(Duration::from_nanos(1));
-        assert!(spun < 20, "{spun} {done:?}");
-        assert_eq!(
-            done.iter().filter(|d| !d.is_zero()).count() as u64,
-            spun,
-            "{done:?}"
+        assert!(
+            e.valid && e.missed == 0 && (e.hz - 100.0).abs() < 1e-6,
+            "{e:?}"
         );
+        // A sleep that wakes later than the spin finds the deadline passed:
+        // those waits spun nothing and are not counted.
+        let (spun, done, e) = spin_run(ms(6), ms(7));
+        assert!(
+            spun == 0 && done.iter().all(Duration::is_zero),
+            "{spun} {done:?}"
+        );
+        assert!(e.valid && e.missed == 0, "{e:?}");
         // Without it, nothing spins.
-        let mut sleeping = Pacer::new(Pace::hz(200.0));
+        let mut sleeping = Pacer::with_clock(Pace::hz(200.0), FakeClock::new(ms(1)));
         for _ in 0..5 {
             sleeping.wait_next();
         }
         assert_eq!(sleeping.spun(), 0);
+        // The real clock's spin returns at its deadline, never before.
+        let deadline = Instant::now() + ms(1);
+        SystemClock.spin_until(deadline);
+        assert!(Instant::now() >= deadline);
     }
 }

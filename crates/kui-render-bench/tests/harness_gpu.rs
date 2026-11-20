@@ -4,6 +4,7 @@
 //! they fail, unless `KUI_RENDER_NO_GPU_OK=1` says the machine has none.
 
 use std::hint::black_box;
+use std::io::Write;
 use std::sync::Mutex;
 
 use kui_render_bench::counters::{self, Counting, Region, Snapshot};
@@ -143,7 +144,10 @@ fn pacing_detects_overrun() {
     // held on a fake clock by `measure::pace`'s tests.
     let load = harness::load_average();
     if load > CONTROL_MAX_LOAD {
-        eprintln!(
+        // Straight to stderr: the test harness captures eprintln! from a
+        // passing test, and the gate's log should show the skip.
+        let _ = writeln!(
+            std::io::stderr(),
             "pacing_detects_overrun: the light control is skipped: 1-minute load {load:.1} \
              is above {CONTROL_MAX_LOAD}"
         );
