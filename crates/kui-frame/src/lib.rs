@@ -28,6 +28,12 @@
 //! - [`ReserveController`]: the learned latch reserve m, a pure
 //!   controller the render thread feeds one joined presented outcome per
 //!   frame; it reads no clock and allocates nothing.
+//! - [`Pacer`]: the vsync'd pacer (PACE-1; KUI never tears). Per frame it
+//!   answers when to start, which refresh to target and when to make the
+//!   present call, from the presented readings it is fed and the time the
+//!   host gives it, with its own [`ReserveController`] for the lead m. Its
+//!   module docs hold the wait the host must use and PACE-2's acceptance
+//!   line.
 //!
 //! The crate depends only on `serde` (the timing records derive
 //! `Serialize`) and, on macOS only, `libc` (thread QoS, [`qos`]), the objc2
@@ -62,6 +68,7 @@ mod latch;
 mod lateness;
 pub mod link_thread;
 mod outcome;
+mod pacing;
 mod presented;
 mod presented_join;
 pub mod qos;
@@ -91,6 +98,11 @@ pub use lateness::{
     lateness_bucket_edge,
 };
 pub use outcome::{SlotOutcome, SlotOutcomeCounts};
+pub use pacing::{
+    FAST_FIXED_HZ, FLOOR_RISE_READINGS, FLOOR_SLOTS, FLOOR_SPAN, GRID_MAX_GAP_PERIODS,
+    GRID_SAMPLES, PACE_MAX_SPIN, PROBE_FIRST_GAP, PROBE_MAX_GAP, PaceCounts, PaceDecision,
+    PaceDisplay, PaceReading, PaceStart, Pacer, PresentedGrid, RefreshKind, UNREAD_SLOTS,
+};
 pub use presented::{PRESENTED_RING_CAPACITY, PresentedEntry, PresentedReader, PresentedRing};
 pub use presented_join::{
     DEPTH_WINDOW, DisplayDepth, MAX_DEPTH, MIN_DEPTH, MIN_DEPTH_SAMPLES, PRESENTED_JOIN_CAPACITY,
@@ -98,10 +110,10 @@ pub use presented_join::{
 };
 pub use reserve::{
     CLEAN_FRAMES_PER_STEP_DOWN, FAST_CLEAN_FRAMES_PER_STEP_DOWN, LEAD_WINDOW_FRAMES, Landing,
-    MIN_FLOOR_SAMPLES, MISS_MEMORY, OSCILLATION_STEPS_UP, PresentedOutcome, RESERVE_CEILING_CAP,
-    RESERVE_FLOOR_GUARD, RESERVE_KEYS, RESERVE_START, RESERVE_STEP_DOWN, RESERVE_STEP_UP,
-    ReserveController, ReserveCounts, ReserveEntry, ReserveKey, ReserveReport,
-    UNMEASURED_RESERVE_FLOOR, reserve_floor,
+    MIN_FLOOR_SAMPLES, MISS_MEMORY, OSCILLATION_STEPS_UP, PACED_CALL_SLACK, PACED_RESERVE_MIN,
+    PACED_RESERVE_START, PresentedOutcome, RESERVE_CEILING_CAP, RESERVE_FLOOR_GUARD, RESERVE_KEYS,
+    RESERVE_START, RESERVE_STEP_DOWN, RESERVE_STEP_UP, ReserveController, ReserveCounts,
+    ReserveEntry, ReserveKey, ReserveReport, UNMEASURED_RESERVE_FLOOR, reserve_floor,
 };
 pub use scheduler::{
     Decision, FrameScheduler, InputRule, LatchPoint, Presented, Produce, SchedulerConfig,

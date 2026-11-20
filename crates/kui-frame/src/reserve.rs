@@ -91,6 +91,42 @@
 //! outcome costs a handful of compares, two integer divisions (three for
 //! a late frame), a block-minimum update and one entry write; a step costs
 //! a few more.
+//!
+//! # The paced keys (PACE-1, 2026-11-19)
+//!
+//! The owner ruled that KUI never tears: every present is vsync'd, and
+//! the vsync'd pacer ([`crate::Pacer`]) makes the present call at its
+//! target − m. Its keys come from [`ReserveController::follow_paced`] and
+//! differ from the latch path's ([`ReserveController::follow`]) in four
+//! things; everything else (the swap-sequence judge, the lead filter, the
+//! miss memory, the steps) is the same:
+//! - **m is signed** ([`ReserveController::reserve_ns`]; the [`Duration`]
+//!   accessors read a negative m as zero), because the display's deadline
+//!   can fall after the pacer's target, but it stays at or above
+//!   [`PACED_RESERVE_MIN`] for now.
+//! - **The start** is [`PACED_RESERVE_START`] on every display, and m is
+//!   learned down from it.
+//! - **The bounds** are [[`PACED_RESERVE_MIN`], 3/4 T], and the frame-start
+//!   floor ([`ReserveController::set_floor`]) does not apply: the pacer
+//!   holds the call to its instant, so a wake that comes late makes the
+//!   call late, a cost miss, instead of eating into m. Above 3/4 T the call
+//!   nears the previous refresh's latch: on the DELL session 7's leads past
+//!   it (5 and 5.5 ms) repeated 116 and 199 refreshes a minute against 64 at
+//!   4.5 ms, while the LG held its floor at 10 ms (its 3/4 T) and the panel
+//!   at 5.5 ms.
+//! - **The cost miss** is a call that returned more than
+//!   [`PACED_CALL_SLACK`] after its planned instant target − m (the frame was
+//!   not ready, or the wait woke late), not one after the deadline: the
+//!   pacer holds every call until then, so each returns a little after it.
+//!
+//! The pacer judges lateness against its floor: it passes the floor as the
+//! depth to [`ReserveController::observe`], and forgets the phase
+//! ([`ReserveController::forget_phase`]) when the floor moves.
+//!
+//! The latch path's start ([`RESERVE_START`]), ceiling
+//! ([`RESERVE_CEILING_CAP`]) and fixtures were learned under Immediate,
+//! which the owner's decision voids. They stay only for the old core's
+//! render thread (`crates/kui`), which HC-2 deletes.
 
 use std::time::Duration;
 
@@ -175,7 +211,32 @@ pub const OSCILLATION_STEPS_UP: usize = 2;
 const MINUTE_NS: u64 = 60_000_000_000;
 
 /// A frame's m and the one in force are the same within this.
-const SAME_RESERVE_NS: u64 = 1_000;
+const SAME_RESERVE_NS: i64 = 1_000;
+
+/// Where a paced key's m starts, on every display.
+///
+/// Session 8's lead sweep (2026-11-19, `first-light/session8/analysis/
+/// runs.md`) found where each display's floor steps up a refresh as the
+/// call moves later: on the 165 Hz DELL between leads 0.5 and 0 ms (an edge
+/// of about 0.25 ms; 1 T at 1.5 ms with 64 repeats a minute, 2 T at 0 ms
+/// with 229), on the 75 Hz LG between 0 and −1 ms (about −0.5 ms), and on
+/// the 120 Hz panel between 0 and −1 ms (2 T to 3 T; lead 0 already
+/// repeated 563 refreshes a minute, so about 0.5 ms). 1.5 ms sits on the
+/// low floor everywhere, with margin.
+pub const PACED_RESERVE_START: Duration = Duration::from_micros(1_500);
+
+/// The least m a paced key learns down to, a hard minimum: the DELL's best
+/// session-8 lead (6.5 ms call-to-glass p50, 75 repeats a minute). Below
+/// it the DELL's and the panel's floors step a refresh up (their edges, about
+/// 0.25 and 0.5 ms; see [`PACED_RESERVE_START`]), and every miss costs a
+/// whole refresh.
+pub const PACED_RESERVE_MIN: Duration = Duration::from_micros(500);
+
+/// How late a paced key's present call may return after its planned
+/// instant target − m and still be m's: the wait contract's longest spin
+/// ([`crate::PACE_MAX_SPIN`]). Later, it is a cost miss. Session 7's
+/// calls returned at most 0.1 ms late at the p99.
+pub const PACED_CALL_SLACK: Duration = Duration::from_micros(250);
 
 const fn nanos(duration: Duration) -> u64 {
     let ns = duration.as_nanos();
@@ -186,9 +247,24 @@ const fn nanos(duration: Duration) -> u64 {
     }
 }
 
+/// A duration as a signed count, saturating.
+const fn signed_nanos(duration: Duration) -> i64 {
+    let ns = duration.as_nanos();
+    if ns > i64::MAX as u128 {
+        i64::MAX
+    } else {
+        ns as i64
+    }
+}
+
 /// A stamp or a period as a signed count, saturating.
 fn signed(ns: u64) -> i64 {
     i64::try_from(ns).unwrap_or(i64::MAX)
+}
+
+/// A signed count as a duration, a negative one as zero.
+fn duration_of(ns: i64) -> Duration {
+    Duration::from_nanos(u64::try_from(ns).unwrap_or(0))
 }
 
 /// What a reserve is kept for: the display a window is on and its
@@ -268,14 +344,20 @@ pub struct ReserveCounts {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReserveEntry {
     key: ReserveKey,
-    reserve_ns: u64,
-    ceiling_ns: u64,
+    /// A paced key's (signed m, its own bounds and cost-miss test; see
+    /// the module docs), or the latch path's.
+    paced: bool,
+    /// A paced key's least m ([`PACED_RESERVE_MIN`]).
+    min_ns: i64,
+    reserve_ns: i64,
+    ceiling_ns: i64,
     fixture_ns: u64,
     period_ns: u64,
     clean_run: u32,
     /// The reserve of the last reserve miss that stepped m up, and that
-    /// frame's presented time; 0 for none, or once [`MISS_MEMORY`] passed.
-    miss_ns: u64,
+    /// frame's presented time; `None` for none, or once [`MISS_MEMORY`]
+    /// passed.
+    miss_ns: Option<i64>,
     miss_at_ns: u64,
     /// Presented times of the latest steps up, newest first; 0 for none.
     recent_steps_up: [u64; OSCILLATION_STEPS_UP],
@@ -293,31 +375,46 @@ pub struct ReserveEntry {
     /// Whether the phase was learned since the key was followed.
     learned: bool,
     /// The smallest present-call lead of the clean frames in each block of
-    /// frames read, the current block first (`u64::MAX` for none), and the
+    /// frames read, the current block first (`i64::MAX` for none), and the
     /// frames the current block holds.
-    leads: [u64; LEAD_BLOCKS],
+    leads: [i64; LEAD_BLOCKS],
     lead_frames: u32,
     counts: ReserveCounts,
 }
 
 impl ReserveEntry {
-    /// A new key's entry: m starts at the fixture, or at
+    /// A new latch key's entry: m starts at the fixture, or at
     /// min([`RESERVE_START`], ceiling), within the bounds.
     fn new(key: ReserveKey, period_ns: u64, fixture_ns: u64, floor_ns: u64) -> Self {
-        let ceiling_ns = ceiling_ns(period_ns, fixture_ns);
+        let mut entry = Self::blank(key, period_ns, fixture_ns, false);
         let start = if fixture_ns > 0 {
-            fixture_ns
+            signed(fixture_ns)
         } else {
-            nanos(RESERVE_START).min(ceiling_ns)
+            signed_nanos(RESERVE_START).min(entry.ceiling_ns)
         };
+        entry.reserve_ns = entry.bounded(start, floor_ns);
+        entry
+    }
+
+    /// A new paced key's entry: m starts at [`PACED_RESERVE_START`], within
+    /// its bounds.
+    fn paced(key: ReserveKey, period_ns: u64) -> Self {
+        let mut entry = Self::blank(key, period_ns, 0, true);
+        entry.reserve_ns = entry.bounded(signed_nanos(PACED_RESERVE_START), 0);
+        entry
+    }
+
+    fn blank(key: ReserveKey, period_ns: u64, fixture_ns: u64, paced: bool) -> Self {
         Self {
             key,
-            reserve_ns: bounded(start, floor_ns, ceiling_ns),
-            ceiling_ns,
+            paced,
+            min_ns: signed_nanos(PACED_RESERVE_MIN),
+            reserve_ns: 0,
+            ceiling_ns: ceiling_ns(period_ns, fixture_ns, paced),
             fixture_ns,
             period_ns,
             clean_run: 0,
-            miss_ns: 0,
+            miss_ns: None,
             miss_at_ns: 0,
             recent_steps_up: [0; OSCILLATION_STEPS_UP],
             phase_ns: None,
@@ -326,10 +423,27 @@ impl ReserveEntry {
             last_presented_ns: 0,
             early_ns: 0,
             learned: false,
-            leads: [u64::MAX; LEAD_BLOCKS],
+            leads: [i64::MAX; LEAD_BLOCKS],
             lead_frames: 0,
             counts: ReserveCounts::default(),
         }
+    }
+
+    /// The lowest m: the frame-start floor on the latch path, the key's
+    /// minimum on a paced key (see the module docs).
+    fn lower_bound(&self, floor_ns: u64) -> i64 {
+        if self.paced {
+            self.min_ns
+        } else {
+            signed(floor_ns)
+        }
+    }
+
+    /// `m` within [lower bound, ceiling]; the ceiling wins over a lower
+    /// bound above it.
+    fn bounded(&self, m: i64, floor_ns: u64) -> i64 {
+        m.max(self.lower_bound(floor_ns).min(self.ceiling_ns))
+            .min(self.ceiling_ns)
     }
 
     /// The ceiling follows the period; m stays within the bounds. A new
@@ -338,8 +452,8 @@ impl ReserveEntry {
     fn set_period(&mut self, period_ns: u64, floor_ns: u64) {
         if period_ns != self.period_ns {
             self.period_ns = period_ns;
-            self.ceiling_ns = ceiling_ns(period_ns, self.fixture_ns);
-            self.reserve_ns = bounded(self.reserve_ns, floor_ns, self.ceiling_ns);
+            self.ceiling_ns = ceiling_ns(period_ns, self.fixture_ns, self.paced);
+            self.reserve_ns = self.bounded(self.reserve_ns, floor_ns);
             self.forget_phase();
             self.learned = false;
         }
@@ -391,7 +505,7 @@ impl ReserveEntry {
             if self.early_ns != 0 && outcome.presented_ns.saturating_sub(self.early_ns) <= window {
                 self.phase_ns = Some(phase);
                 self.early_ns = 0;
-                self.leads = [u64::MAX; LEAD_BLOCKS];
+                self.leads = [i64::MAX; LEAD_BLOCKS];
                 self.lead_frames = 0;
             } else {
                 self.early_ns = outcome.presented_ns;
@@ -421,8 +535,10 @@ impl ReserveEntry {
     /// 120th before the key's first reserve miss) steps m down, never below
     /// the floor, and never to a remembered miss's reserve.
     fn clean(&mut self, floor_ns: u64, presented_ns: u64) {
-        if self.miss_ns != 0 && presented_ns.saturating_sub(self.miss_at_ns) >= nanos(MISS_MEMORY) {
-            self.miss_ns = 0;
+        if self.miss_ns.is_some()
+            && presented_ns.saturating_sub(self.miss_at_ns) >= nanos(MISS_MEMORY)
+        {
+            self.miss_ns = None;
         }
         self.clean_run += 1;
         let run = if self.counts.reserve_misses == 0 {
@@ -434,15 +550,15 @@ impl ReserveEntry {
             return;
         }
         self.clean_run = 0;
-        let above_miss = if self.miss_ns == 0 {
-            0
-        } else {
-            self.miss_ns.saturating_add(nanos(RESERVE_STEP_DOWN))
-        };
-        let down = self
-            .reserve_ns
-            .saturating_sub(nanos(RESERVE_STEP_DOWN))
-            .max(floor_ns.max(above_miss).min(self.ceiling_ns));
+        let step = signed_nanos(RESERVE_STEP_DOWN);
+        let above_miss = self
+            .miss_ns
+            .map_or(i64::MIN, |miss| miss.saturating_add(step));
+        let lowest = self
+            .lower_bound(floor_ns)
+            .max(above_miss)
+            .min(self.ceiling_ns);
+        let down = self.reserve_ns.saturating_sub(step).max(lowest);
         if down < self.reserve_ns {
             self.reserve_ns = down;
             self.counts.steps_down += 1;
@@ -453,18 +569,18 @@ impl ReserveEntry {
     /// at `presented_ns`: m steps up at once, unless the frame was
     /// scheduled before the m in force (its miss was answered already) or
     /// m is at the ceiling, and the reserve that missed is remembered.
-    fn reserve_miss(&mut self, frame_reserve_ns: u64, presented_ns: u64) {
+    fn reserve_miss(&mut self, frame_reserve_ns: i64, presented_ns: u64) {
         self.counts.reserve_misses += 1;
         self.clean_run = 0;
         if frame_reserve_ns.saturating_add(SAME_RESERVE_NS) < self.reserve_ns {
             return;
         }
         let m = self.reserve_ns;
-        self.miss_ns = frame_reserve_ns.max(m);
+        self.miss_ns = Some(frame_reserve_ns.max(m));
         self.miss_at_ns = presented_ns;
+        // At least 0.25 ms, and a quarter of a positive m.
         let up = m
-            .saturating_add(nanos(RESERVE_STEP_UP))
-            .max(m.saturating_add(m / 4))
+            .saturating_add(signed_nanos(RESERVE_STEP_UP).max(m / 4))
             .min(self.ceiling_ns);
         if up <= m {
             return;
@@ -480,8 +596,13 @@ impl ReserveEntry {
     }
 
     /// One late frame read with `lateness` refreshes (1 or more).
-    fn late(&mut self, outcome: &PresentedOutcome, lateness: i64, lead: u64) -> Landing {
-        if outcome.present_returned_ns > outcome.deadline_ns {
+    fn late(&mut self, outcome: &PresentedOutcome, lateness: i64, lead: i64) -> Landing {
+        let slack = if self.paced {
+            nanos(PACED_CALL_SLACK)
+        } else {
+            0
+        };
+        if outcome.present_returned_ns > outcome.deadline_ns.saturating_add(slack) {
             self.counts.cost_misses += 1;
             return Landing::CostMiss;
         }
@@ -489,7 +610,7 @@ impl ReserveEntry {
             self.counts.stretch_frames += 1;
             return Landing::Stretch;
         }
-        let frame_reserve_ns = outcome.target_ns.saturating_sub(outcome.deadline_ns);
+        let frame_reserve_ns = signed(outcome.target_ns) - signed(outcome.deadline_ns);
         if frame_reserve_ns.saturating_add(SAME_RESERVE_NS) >= self.ceiling_ns {
             self.forget_phase();
         }
@@ -503,22 +624,22 @@ impl ReserveEntry {
 
     /// One frame read: a clean one's present-call lead joins the current
     /// block; a full block starts the next and drops the oldest.
-    fn note_lead(&mut self, clean_lead: Option<u64>) {
+    fn note_lead(&mut self, clean_lead: Option<i64>) {
         if let Some(lead) = clean_lead {
             self.leads[0] = self.leads[0].min(lead);
         }
         self.lead_frames += 1;
         if self.lead_frames >= LEAD_BLOCK_FRAMES {
             self.leads.rotate_right(1);
-            self.leads[0] = u64::MAX;
+            self.leads[0] = i64::MAX;
             self.lead_frames = 0;
         }
     }
 
     /// The smallest present-call lead of the clean frames in the window
-    /// ([`LEAD_WINDOW_FRAMES`]), `u64::MAX` for none.
-    fn recent_clean_lead(&self) -> u64 {
-        let mut least = u64::MAX;
+    /// ([`LEAD_WINDOW_FRAMES`]), `i64::MAX` for none.
+    fn recent_clean_lead(&self) -> i64 {
+        let mut least = i64::MAX;
         for lead in self.leads {
             least = least.min(lead);
         }
@@ -533,7 +654,7 @@ impl ReserveEntry {
         self.recent_steps_up = [0; OSCILLATION_STEPS_UP];
         self.forget_phase();
         self.learned = false;
-        self.leads = [u64::MAX; LEAD_BLOCKS];
+        self.leads = [i64::MAX; LEAD_BLOCKS];
         self.lead_frames = 0;
     }
 
@@ -542,24 +663,26 @@ impl ReserveEntry {
         self.key
     }
 
-    /// m.
-    pub const fn reserve(&self) -> Duration {
-        Duration::from_nanos(self.reserve_ns)
+    /// m; a paced key's negative m reads as zero ([`Self::reserve_ns`]).
+    pub fn reserve(&self) -> Duration {
+        duration_of(self.reserve_ns)
+    }
+
+    /// m in ns, signed.
+    pub const fn reserve_ns(&self) -> i64 {
+        self.reserve_ns
     }
 
     /// The ceiling for the latest period.
-    pub const fn ceiling(&self) -> Duration {
-        Duration::from_nanos(self.ceiling_ns)
+    pub fn ceiling(&self) -> Duration {
+        duration_of(self.ceiling_ns)
     }
 
     /// The remembered reserve miss's reserve, which m does not step down
-    /// to; `None` before the first, or once [`MISS_MEMORY`] passed.
-    pub const fn miss_level(&self) -> Option<Duration> {
-        if self.miss_ns == 0 {
-            None
-        } else {
-            Some(Duration::from_nanos(self.miss_ns))
-        }
+    /// to; `None` before the first, or once [`MISS_MEMORY`] passed. A
+    /// negative one reads as zero.
+    pub fn miss_level(&self) -> Option<Duration> {
+        self.miss_ns.map(duration_of)
     }
 
     /// The counts.
@@ -655,28 +778,86 @@ impl ReserveController {
     ) -> Duration {
         let period_ns = nanos(period);
         let floor_ns = self.floor_ns;
-        for (index, slot) in self.entries.iter_mut().enumerate() {
-            if let Some(entry) = slot
-                && entry.key == key
-            {
-                self.current = Some(index);
-                entry.set_period(period_ns, floor_ns);
-                entry.restart_learning();
-                return entry.reserve();
-            }
-        }
-        let index = self.next;
-        self.next = (index + 1) % RESERVE_KEYS;
-        let entry = ReserveEntry::new(key, period_ns, fixture.map_or(0, nanos), floor_ns);
-        self.entries[index] = Some(entry);
-        self.current = Some(index);
-        entry.reserve()
+        let new = |key| ReserveEntry::new(key, period_ns, fixture.map_or(0, nanos), floor_ns);
+        self.take_key(key, false, period_ns, new).reserve()
     }
 
-    /// The current key's m, `None` before the first [`Self::follow`].
+    /// The window's pacer is on `key`, at native period `period`
+    /// ([`crate::Pacer`]): take its paced entry, or a new one starting at
+    /// [`PACED_RESERVE_START`]. Restarts the key's learning. Returns its m.
+    pub fn follow_paced(&mut self, key: ReserveKey, period: Duration) -> i64 {
+        let period_ns = nanos(period);
+        self.take_key(key, true, period_ns, |key| {
+            ReserveEntry::paced(key, period_ns)
+        })
+        .reserve_ns
+    }
+
+    /// Test only: set the current paced key's least m (signed), to drive
+    /// the signed path below [`PACED_RESERVE_MIN`].
+    #[cfg(test)]
+    pub(crate) fn set_paced_minimum(&mut self, min_ns: i64) {
+        if let Some(entry) = self.current.and_then(|index| self.entries[index].as_mut()) {
+            entry.min_ns = min_ns;
+        }
+    }
+
+    /// Make `key` current: its entry of the same kind with its learning
+    /// restarted, or `new(key)` in place of another kind's entry for it, or
+    /// else of the oldest.
+    fn take_key(
+        &mut self,
+        key: ReserveKey,
+        paced: bool,
+        period_ns: u64,
+        new: impl FnOnce(ReserveKey) -> ReserveEntry,
+    ) -> ReserveEntry {
+        let floor_ns = self.floor_ns;
+        let found = self
+            .entries
+            .iter()
+            .position(|slot| slot.is_some_and(|entry| entry.key == key));
+        if let Some(index) = found
+            && let Some(entry) = self.entries[index].as_mut()
+            && entry.paced == paced
+        {
+            self.current = Some(index);
+            entry.set_period(period_ns, floor_ns);
+            entry.restart_learning();
+            return *entry;
+        }
+        let index = found.unwrap_or_else(|| {
+            let index = self.next;
+            self.next = (index + 1) % RESERVE_KEYS;
+            index
+        });
+        let entry = new(key);
+        self.entries[index] = Some(entry);
+        self.current = Some(index);
+        entry
+    }
+
+    /// The current key's m, `None` before the first [`Self::follow`]; a
+    /// negative m reads as zero ([`Self::reserve_ns`]).
     pub fn reserve(&self) -> Option<Duration> {
         self.current
             .and_then(|index| self.entries[index].map(|entry| entry.reserve()))
+    }
+
+    /// The current key's m in ns, signed.
+    pub fn reserve_ns(&self) -> Option<i64> {
+        self.current
+            .and_then(|index| self.entries[index].map(|entry| entry.reserve_ns))
+    }
+
+    /// Forget the current key's on-time phase: the next frame learns it
+    /// again from the grid and the depth it is read with. The pacer calls
+    /// this when its floor moves, so lateness is judged against the new
+    /// floor at once.
+    pub fn forget_phase(&mut self) {
+        if let Some(entry) = self.current.and_then(|index| self.entries[index].as_mut()) {
+            entry.forget_phase();
+        }
     }
 
     /// The floor in force.
@@ -684,11 +865,12 @@ impl ReserveController {
         Duration::from_nanos(self.floor_ns)
     }
 
-    /// Set the floor ([`reserve_floor`]); every key's m is raised to it.
+    /// Set the floor ([`reserve_floor`]); every latch key's m is raised to
+    /// it. Paced keys keep their own bounds (see the module docs).
     pub fn set_floor(&mut self, floor: Duration) {
         self.floor_ns = nanos(floor);
         for entry in self.entries.iter_mut().flatten() {
-            entry.reserve_ns = bounded(entry.reserve_ns, self.floor_ns, entry.ceiling_ns);
+            entry.reserve_ns = entry.bounded(entry.reserve_ns, self.floor_ns);
         }
     }
 
@@ -716,9 +898,7 @@ impl ReserveController {
         }
         let lateness = entry.lateness(outcome, refreshes.saturating_sub(depth));
         entry.learned |= entry.phase_ns.is_some();
-        let lead = outcome
-            .target_ns
-            .saturating_sub(outcome.present_returned_ns);
+        let lead = signed(outcome.target_ns) - signed(outcome.present_returned_ns);
         if lateness <= 0 {
             entry.clean(floor_ns, outcome.presented_ns);
             entry.note_lead(Some(lead));
@@ -735,11 +915,16 @@ impl ReserveController {
     /// key's phase is learned, its ceiling before (see the module docs);
     /// `None` before the first [`Self::follow`].
     pub fn reserve_to_schedule(&self) -> Option<Duration> {
+        self.reserve_to_schedule_ns().map(duration_of)
+    }
+
+    /// [`Self::reserve_to_schedule`] in ns, signed.
+    pub fn reserve_to_schedule_ns(&self) -> Option<i64> {
         let entry = self.entries[self.current?]?;
         Some(if entry.learned {
-            entry.reserve()
+            entry.reserve_ns
         } else {
-            entry.ceiling()
+            entry.ceiling_ns
         })
     }
 
@@ -782,37 +967,17 @@ pub fn reserve_floor(
     late.map_or(UNMEASURED_RESERVE_FLOOR, |late| late + RESERVE_FLOOR_GUARD)
 }
 
-/// The ceiling: min(3/4 T, [`RESERVE_CEILING_CAP`]), never below a
-/// measured fixture.
-const fn ceiling_ns(period_ns: u64, fixture_ns: u64) -> u64 {
-    let three_quarters = period_ns.saturating_mul(3) / 4;
-    let cap = nanos(RESERVE_CEILING_CAP);
-    let ceiling = if three_quarters < cap {
-        three_quarters
-    } else {
-        cap
-    };
-    if fixture_ns > ceiling {
-        fixture_ns
-    } else {
-        ceiling
+/// The ceiling: on the latch path min(3/4 T, [`RESERVE_CEILING_CAP`]),
+/// never below a measured fixture; on a paced key 3/4 T (see the module
+/// docs).
+fn ceiling_ns(period_ns: u64, fixture_ns: u64, paced: bool) -> i64 {
+    let three_quarters = signed(period_ns.saturating_mul(3) / 4);
+    if paced {
+        return three_quarters;
     }
-}
-
-/// `m` within [floor, ceiling]; the ceiling wins over a floor above it.
-const fn bounded(m: u64, floor_ns: u64, ceiling_ns: u64) -> u64 {
-    let floor = if floor_ns < ceiling_ns {
-        floor_ns
-    } else {
-        ceiling_ns
-    };
-    if m > ceiling_ns {
-        ceiling_ns
-    } else if m < floor {
-        floor
-    } else {
-        m
-    }
+    three_quarters
+        .min(signed_nanos(RESERVE_CEILING_CAP))
+        .max(signed(fixture_ns))
 }
 
 #[cfg(test)]
@@ -1460,7 +1625,7 @@ mod tests {
             let from = need.max(start);
             let peak = (from + 250 * US)
                 .max(from * 5 / 4)
-                .min(ceiling_ns(period, 0));
+                .min(ceiling_ns(period, 0, false) as u64);
             assert!(settled.highest <= peak, "{name}: {settled:?}");
             assert!(settled.mean + step >= need, "{name}: {settled:?}");
             assert!(settled.mean <= need + 100 * US, "{name}: {settled:?}");
