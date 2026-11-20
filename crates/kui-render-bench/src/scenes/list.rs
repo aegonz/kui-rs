@@ -176,6 +176,9 @@ impl ListScene {
             .with_border(Paint::slot(5), 1.0);
         let mut segment = delta.begin_segment(header(index));
         segment.push(&[background]);
+        // Four lines at once, while the line grid's tick pushes one at a
+        // time: should the recorder's one-record path ever share code with
+        // longer pushes again, `render/lines_tick` gets about 3 % dearer.
         segment.push(&lines);
         segment.push(&[border]);
         segment.finish();
