@@ -21,7 +21,7 @@
 //! measured refresh: an idle tick costs about 1,100 instructions and a
 //! pointer frame about 6,070 (release, 2026-11-20), so the counters' own
 //! system calls would be a large share of a per-refresh interval. The
-//! driver's clock starts on a whole second, so the counts no longer follow
+//! driver's clock starts on a whole second, so the counts do not follow
 //! when in its second a run started.
 
 use std::time::Duration;

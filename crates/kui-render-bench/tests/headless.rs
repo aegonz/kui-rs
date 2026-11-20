@@ -768,13 +768,15 @@ fn only_the_host_workloads_name_the_window_host() {
             }
             if path.is_dir() {
                 dirs.push(path);
-            } else if std::fs::read_to_string(&path)
-                .expect("read a source")
-                .contains("kui_host")
+            } else if path.extension().is_some_and(|ext| ext == "rs")
+                && std::fs::read_to_string(&path)
+                    .expect("read a source")
+                    .contains("kui_host")
             {
                 naming.push(rel);
             }
         }
     }
+    naming.sort();
     assert_eq!(naming, [PathBuf::from("ab/host.rs")]);
 }
