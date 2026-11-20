@@ -6,8 +6,9 @@
 //! gets its row on its first read: a [`Latest`]'s words are copied, a
 //! [`Shared`]'s current publication is claimed. From then on the drain
 //! ([`Rows::take`]) refreshes the rows of the cells that changed, and only
-//! those: it copies the new words, or claims the new publication and then
-//! releases the old one. Between drains a read is a plain load from the
+//! those: it copies the new words, or releases the old publication and then
+//! claims the new one (no read is out during the drain, which takes
+//! `&mut self`). Between drains a read is a plain load from the
 //! row, with no atomic and no search, and every reader in the window sees
 //! the value the drain captured, whether it runs this frame or shows output
 //! it retained from an earlier one. A store after the drain waits for the
