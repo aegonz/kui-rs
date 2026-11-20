@@ -371,9 +371,10 @@ impl<E: Send + 'static, S: Send + 'static> Ingest for Owned<E, S> {
 #[derive(Default)]
 struct Inboxes {
     owned: Vec<Box<dyn Ingest>>,
-    /// Each inbox's demand: the summaries of the sources its last ingest
-    /// marked (Structural until its first).
-    class: Vec<u8>,
+    /// Each inbox's demand: the summaries of the sources its ingests have
+    /// marked, gathered (`None`, read as Structural, until one marks a
+    /// source someone reads).
+    class: Vec<Option<u8>>,
     /// A cell id's inbox, or `u32::MAX`.
     by_id: Vec<u32>,
     /// Inboxes with events this frame.
@@ -455,7 +456,7 @@ impl Phases {
             log: Log::new(),
             prev: Vec::new(),
             gone: Vec::new(),
-            changed: Vec::with_capacity(config.cells),
+            changed: Vec::with_capacity(capacity),
             deferred: Vec::new(),
             pass: 0,
             visits: Visits::ZERO,
@@ -563,7 +564,7 @@ impl Phases {
         }
         self.changes().peek(|id| {
             bits |= match self.inboxes.of(id) {
-                Some(inbox) => self.inboxes.class[inbox],
+                Some(inbox) => self.inboxes.class[inbox].unwrap_or(0b111),
                 None => self.edges.summary(id.index() as u32),
             };
         });
@@ -636,16 +637,18 @@ impl Phases {
         inboxes.due.sort_unstable();
         let mut budget = config.ingest;
         for &inbox in &inboxes.due {
-            let from = marks.srcs().len();
+            let from = marks.begin();
             let applied = inboxes.owned[inbox as usize].drain(budget, states, marks);
             budget = budget.after(applied);
-            // An ingest that marked nothing (no budget left, or equal
-            // values) keeps the class it had: its events still wait.
+            // The class predicts the next ingest's work, so it gathers
+            // every ingest's lanes; one that marked nothing (no budget
+            // left, or equal values) leaves it as it was.
             let bits = marks.srcs()[from..]
                 .iter()
                 .fold(0, |bits, &src| bits | edges.summary(src));
             if bits != 0 {
-                inboxes.class[inbox as usize] = bits;
+                let class = &mut inboxes.class[inbox as usize];
+                *class = Some(class.map_or(bits, |class| class | bits));
             }
         }
         inboxes.due.clear();
@@ -958,7 +961,7 @@ impl Lease<'_> {
             state,
             apply,
         }));
-        inboxes.class.push(0b111);
+        inboxes.class.push(None);
     }
 }
 
