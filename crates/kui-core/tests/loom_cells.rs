@@ -1,6 +1,7 @@
 //! loom models of the hand-offs between a writer thread and the UI thread:
 //! the sequence lock of [`Latest`], the claims and recycled slots of
-//! [`Shared`], the window's changed bits ([`Changes`]) and the inbox. loom
+//! [`Shared`], the drain's capture into a window's cell rows, the window's
+//! changed bits ([`Changes`]) and the inbox. loom
 //! runs each model under every interleaving up to the preemption bound,
 //! including the older stores a load may read, and reports a write to a
 //! `loom::cell::UnsafeCell` that overlaps a live read with no
@@ -111,7 +112,8 @@ fn latest_reads_are_whole_and_the_bit_brings_the_value() {
 fn shared_model(writer_first: bool) {
     loom::model(move || {
         let (changes, _) = counted_changes();
-        let (shared, mut tx) = Shared::new(&changes, [0_u64; 2]);
+        // Two windows' worth of slots: four.
+        let (shared, mut tx) = Shared::with_windows(&changes, 2, [0_u64; 2]);
         let read = {
             let shared = shared.clone();
             move || {
@@ -150,6 +152,126 @@ fn shared_claims_keep_their_slot_from_the_writer_writer_first() {
 #[test]
 fn shared_claims_keep_their_slot_from_the_writer_reader_first() {
     shared_model(false);
+}
+
+/// A window's rows for the capture model's two cells, kept as `Rows`
+/// keeps them: the `Latest`'s word, and a claim on the `Shared`'s slot.
+struct Window {
+    changes: Changes,
+    price: Latest<u64>,
+    replay: Shared<u64>,
+    row_price: u64,
+    held: usize,
+    row_replay: u64,
+}
+
+impl Window {
+    /// The first reads: each cell gets its row.
+    fn new(changes: Changes, price: Latest<u64>, replay: Shared<u64>) -> Self {
+        let row_price = price.inner.read()[0];
+        let held = replay.inner.claim();
+        let mut window = Self {
+            changes,
+            price,
+            replay,
+            row_price,
+            held,
+            row_replay: 0,
+        };
+        window.row_replay = window.look();
+        window
+    }
+
+    /// A phase's read of the held publication.
+    fn look(&self) -> u64 {
+        let view = self.replay.inner.read(self.held);
+        // SAFETY: the window holds a claim on `held`.
+        unsafe { view.deref() }.expect("published")
+    }
+
+    /// The drain: take the bits, then capture each reported cell, the
+    /// `Shared` by claiming the new publication before releasing the old.
+    fn drain(&mut self) {
+        let (mut price_bit, mut replay_bit) = (false, false);
+        let (price, replay) = (self.price.id(), self.replay.id());
+        self.changes.take(|id| {
+            price_bit |= id == price;
+            replay_bit |= id == replay;
+        });
+        if price_bit {
+            let word = self.price.inner.read()[0];
+            assert!(word >= self.row_price, "the price went back");
+            self.row_price = word;
+        }
+        if replay_bit {
+            self.replay.inner.capture(&mut self.held);
+            let value = self.look();
+            assert!(value >= self.row_replay, "the publication went back");
+            self.row_replay = value;
+        }
+    }
+
+    /// Two frames: a phase read, then the next drain, twice.
+    fn frames(&mut self) {
+        for _ in 0..2 {
+            assert_eq!(self.look(), self.row_replay);
+            self.drain();
+        }
+    }
+}
+
+/// The drain's capture into a window's cell rows, against a writer. The
+/// writer stores a one-word `Latest` and publishes a `Shared` (one window:
+/// three slots), three times each, so it can retire and then rewrite any
+/// slot, while the UI thread runs two frames of [`Window`]: it keeps
+/// reading the publication its row holds, and its drains capture each
+/// reported cell. loom fails the model if the writer
+/// writes the slot the row holds while it is read. A capture never goes
+/// back, and once the writer is done, one more drain leaves the rows on
+/// the last stores: a bit the UI took always brought its store with it.
+fn capture_model(writer_first: bool) {
+    loom::model(move || {
+        let (changes, _) = counted_changes();
+        let (price, mut tick) = Latest::new(&changes, 0_u64);
+        let (replay, mut publish) = Shared::new(&changes, 0_u64);
+        let mut write = move || {
+            for k in 1..=3 {
+                tick.store(k);
+                publish.store(k);
+            }
+        };
+        let mut window = if writer_first {
+            let ui = thread::spawn(move || {
+                let mut window = Window::new(changes, price, replay);
+                window.frames();
+                window
+            });
+            write();
+            ui.join().expect("ui thread")
+        } else {
+            let writer = thread::spawn(write);
+            let mut window = Window::new(changes, price, replay);
+            window.frames();
+            writer.join().expect("writer");
+            window
+        };
+        window.drain();
+        assert_eq!(
+            (window.row_price, window.row_replay),
+            (3, 3),
+            "a store was lost"
+        );
+    });
+}
+
+#[test]
+fn a_capture_brings_its_store_and_never_frees_a_held_slot_writer_first() {
+    capture_model(true);
+}
+
+#[test]
+fn a_capture_brings_its_store_and_never_frees_a_held_slot_ui_first() {
+    capture_model(false);
 }
 
 /// Two cells marked on a writer thread while the UI thread takes once:

@@ -2,7 +2,7 @@
 //! the UI thread and read in place, with no copy and, in steady state, no
 //! allocation (design.md §4; ADR-048 §2-§3).
 //!
-//! The value lives in one of [`SLOTS`] slots the cell owns. The writer
+//! The value lives in one of the slots the cell owns. The writer
 //! ([`SharedTx`]) fills a free slot, then publishes it by swapping its index
 //! into `state`; the slot it retires keeps its value, which the next store
 //! that recycles that slot hands back ([`SharedTx::store_with`]), so a
@@ -20,33 +20,45 @@
 //! read happened before the write). Readers claim only the current slot, so
 //! a retired slot's counter can only fall.
 //!
-//! **Slots.** Each reader thread holds at most one frame pin per cell (and
-//! its own short [`SharedRef`]s), so with four slots a store finds a free
-//! one at once while two older publications are still pinned. Otherwise it
-//! yields until a reader's frame ends. A store allocates nothing.
+//! **Slots.** Each window's [`super::Rows`] holds one claim per cell, on
+//! the publication its last drain captured, and moves it at the next
+//! drain: it claims the new slot, then releases the old. So a cell read by
+//! `windows` windows needs `windows + 2` slots (the current one, one free
+//! to write, one held per window), and with that many a store finds a free
+//! slot at once. A short [`SharedRef`] beyond those can make a store yield
+//! until it is dropped; [`writer_waits`] counts such stores, and in normal
+//! running it stays 0. A store allocates nothing.
 //!
 //! Each counter is a `u64`: a slot read 2^56 times without a store would
 //! wrap its claim count, 2 million years at 1,000 reads a second.
 
 use std::ops::Deref;
+use std::sync::atomic::AtomicU64 as StdAtomicU64;
 
 use super::changed::{CellId, Changes, Mark};
 use super::sync::{Arc, AtomicU64, ConstPtr, Ordering, UnsafeCell, yield_now};
 
-/// How many values a cell holds: the current one, a free one to write, and
-/// two that readers may still have pinned.
-pub const SLOTS: usize = 4;
 /// `state`'s low bits: the current slot.
 const SLOT_BITS: u32 = 8;
 const SLOT_MASK: u64 = (1 << SLOT_BITS) - 1;
 /// One claim in `state`'s high bits.
 const CLAIM: u64 = 1 << SLOT_BITS;
 
+/// Stores that found no free slot and waited, process-wide.
+static WRITER_WAITS: StdAtomicU64 = StdAtomicU64::new(0);
+
+/// How many [`SharedTx`] stores so far found no free slot and waited for a
+/// reader to release one, in this process. With each cell's slots sized
+/// for the windows that read it, this stays 0.
+pub fn writer_waits() -> u64 {
+    WRITER_WAITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) struct Inner<T> {
     /// The current slot, and the claims taken on it since it was published.
     state: AtomicU64,
-    slots: [Slot<T>; SLOTS],
-    mark: Mark,
+    slots: Box<[Slot<T>]>,
+    pub(crate) mark: Mark,
 }
 
 struct Slot<T> {
@@ -72,8 +84,16 @@ impl<T> Inner<T> {
         self.slots[slot].claims.fetch_sub(1, Ordering::Release);
     }
 
+    /// Move the claim `held` to the current slot: claim it first, then
+    /// release the old one, so the reader always holds a publication.
+    #[cfg_attr(all(test, loom), allow(dead_code, reason = "the loom models call it"))]
+    pub(crate) fn capture(&self, held: &mut usize) {
+        let current = self.claim();
+        self.release(std::mem::replace(held, current));
+    }
+
     /// A read of a claimed slot's value.
-    fn read(&self, slot: usize) -> ConstPtr<Option<T>> {
+    pub(crate) fn read(&self, slot: usize) -> ConstPtr<Option<T>> {
         self.slots[slot].value.get()
     }
 
@@ -114,15 +134,32 @@ pub struct SharedRef<'a, T> {
 }
 
 impl<T: Send + Sync> Shared<T> {
-    /// A cell holding `value`, its bit in `changes`, and its writer.
+    /// A cell holding `value`, read by one window, its bit in `changes`,
+    /// and its writer: [`Self::with_windows`] for one window, three slots.
     pub fn new(changes: &Changes, value: T) -> (Self, SharedTx<T>) {
+        Self::with_windows(changes, 1, value)
+    }
+
+    /// A cell holding `value`, read by up to `windows` windows, its bit in
+    /// `changes`, and its writer. It owns `windows + 2` slots.
+    ///
+    /// # Panics
+    ///
+    /// If `windows` is 0 or above 254.
+    pub fn with_windows(changes: &Changes, windows: usize, value: T) -> (Self, SharedTx<T>) {
+        assert!(
+            (1..=(1 << SLOT_BITS) - 2).contains(&windows),
+            "a Shared is read by 1 to 254 windows"
+        );
         let mut first = Some(value);
         let inner = Arc::new(Inner {
             state: AtomicU64::new(0),
-            slots: std::array::from_fn(|_| Slot {
-                claims: AtomicU64::new(0),
-                value: UnsafeCell::new(first.take()),
-            }),
+            slots: (0..windows + 2)
+                .map(|_| Slot {
+                    claims: AtomicU64::new(0),
+                    value: UnsafeCell::new(first.take()),
+                })
+                .collect(),
             mark: changes.register(),
         });
         let tx = SharedTx {
@@ -132,8 +169,8 @@ impl<T: Send + Sync> Shared<T> {
         (Self { inner }, tx)
     }
 
-    /// Claim the current publication. The UI thread's tracked reads pin a
-    /// cell for the frame instead ([`super::Pins::shared`]).
+    /// Claim the current publication. A window's tracked reads go through
+    /// its [`super::Rows`] instead.
     pub fn get(&self) -> SharedRef<'_, T> {
         let slot = self.inner.claim();
         SharedRef {
@@ -209,12 +246,16 @@ impl<T: Send + Sync> SharedTx<T> {
 
     /// A slot that is not current and has no claim outstanding.
     fn free_slot(&self) -> usize {
+        let mut waited = false;
         loop {
-            let free = (0..SLOTS).find(|&slot| {
+            let free = (0..self.inner.slots.len()).find(|&slot| {
                 slot != self.current && self.inner.slots[slot].claims.load(Ordering::Acquire) == 0
             });
             if let Some(slot) = free {
                 return slot;
+            }
+            if !std::mem::replace(&mut waited, true) {
+                WRITER_WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             yield_now();
         }
@@ -242,9 +283,10 @@ impl<T> std::fmt::Debug for SharedTx<T> {
 mod tests {
     use super::*;
 
+    /// A cell for two windows: four slots.
     fn cell(value: Vec<u32>) -> (Changes, Shared<Vec<u32>>, SharedTx<Vec<u32>>) {
         let changes = Changes::new(8, || {});
-        let (shared, tx) = Shared::new(&changes, value);
+        let (shared, tx) = Shared::with_windows(&changes, 2, value);
         (changes, shared, tx)
     }
 
@@ -296,8 +338,9 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let (_changes, shared, mut tx) = cell(vec![0]);
+        let waits = writer_waits();
         // Hold three publications; the fourth slot is current.
-        let mut held: Vec<_> = (1..SLOTS as u32)
+        let mut held: Vec<_> = (1..4)
             .map(|k| {
                 let read = shared.get();
                 tx.store(vec![k]);
@@ -320,6 +363,7 @@ mod tests {
             "the store resumes once a slot is released"
         );
         let _tx = writer.join().unwrap();
+        assert!(writer_waits() > waits, "the wait was counted");
         assert_eq!(*shared.get(), [99]);
         assert_eq!((&*held[0], &*held[1]), (&vec![0], &vec![2]));
     }

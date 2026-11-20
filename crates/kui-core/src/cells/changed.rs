@@ -163,6 +163,12 @@ impl Mark {
         self.id
     }
 
+    /// Whether the bit is in `changes`.
+    #[cfg(not(all(test, loom)))]
+    pub(crate) fn is_in(&self, changes: &Changes) -> bool {
+        Arc::ptr_eq(&self.changes.inner, &changes.inner)
+    }
+
     /// Mark the cell changed; the first mark after a take wakes the window.
     pub(crate) fn set(&self) {
         let inner = &*self.changes.inner;

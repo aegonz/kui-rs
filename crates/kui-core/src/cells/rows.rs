@@ -1,0 +1,303 @@
+//! A window's cell rows: each off-thread cell's value as of the window's
+//! last drain, read in place (ADR-048 §3: a frame reads one value per
+//! cell, so a replay group's charts sample one publication).
+//!
+//! The table has one row per [`CellId`] of the window's [`Changes`]. A cell
+//! gets its row on its first read: a [`Latest`]'s words are copied, a
+//! [`Shared`]'s current publication is claimed. From then on the drain
+//! ([`Rows::take`]) refreshes the rows of the cells that changed, and only
+//! those: it copies the new words, or claims the new publication and then
+//! releases the old one. Between drains a read is a plain load from the
+//! row, with no atomic and no search, and every reader in the window sees
+//! the value the drain captured, whether it runs this frame or shows output
+//! it retained from an earlier one. A store after the drain waits for the
+//! next one, which marks its readers.
+//!
+//! A row holds its cell weakly, so a dropped cell's value is freed at once
+//! and its id goes back to the `Changes`. A row whose cell is gone is
+//! cleared by the next drain that reports its id, or replaced by the first
+//! read of the cell that reuses the id. A read tells them apart by the
+//! cell's address, which the weak hold keeps from being reused while the
+//! row names it.
+//!
+//! A table reads only its own window's cells; a cell read by several
+//! windows needs a bit in each (S4).
+
+use std::cell::Cell;
+use std::sync::{Arc, Weak};
+
+use super::changed::{CellId, Changes, Mark};
+use super::latest::{self, Latest, Words};
+use super::shared::{self, Shared};
+
+/// One window's cell rows, owned by its UI thread.
+pub struct Rows {
+    changes: Changes,
+    rows: Box<[Row]>,
+}
+
+#[derive(Default)]
+struct Row {
+    /// The address of the cell's inner, or 0 for an empty row.
+    key: Cell<usize>,
+    /// A `Latest`'s words, or in `[0]` the slot a `Shared` row holds.
+    words: Cell<[u64; 4]>,
+    /// The cell, for the drain.
+    cell: Cell<Option<Weak<dyn Capture>>>,
+}
+
+/// A cell's inner, as the drain refreshes its row.
+trait Capture: Send + Sync {
+    /// Refresh the row's `words` to the newest value.
+    fn capture(&self, words: &mut [u64; 4]);
+    /// Give up what the row holds: a `Shared`'s claim.
+    fn release(&self, words: &[u64; 4]);
+}
+
+impl Capture for latest::Inner {
+    fn capture(&self, words: &mut [u64; 4]) {
+        *words = self.read();
+    }
+
+    fn release(&self, _: &[u64; 4]) {}
+}
+
+impl<T: Send + Sync + 'static> Capture for shared::Inner<T> {
+    fn capture(&self, words: &mut [u64; 4]) {
+        let mut held = words[0] as usize;
+        shared::Inner::capture(self, &mut held);
+        words[0] = held as u64;
+    }
+
+    fn release(&self, words: &[u64; 4]) {
+        shared::Inner::release(self, words[0] as usize);
+    }
+}
+
+impl Rows {
+    /// A table for the cells of `changes`, the window's change set.
+    pub fn new(changes: &Changes) -> Self {
+        Self {
+            changes: changes.clone(),
+            rows: (0..changes.capacity()).map(|_| Row::default()).collect(),
+        }
+    }
+
+    /// The window's drain: take its changed bits, refresh the row of each
+    /// changed cell that has one, and report each changed id to `changed`
+    /// (to mark its readers). Returns whether anything changed.
+    pub fn take(&mut self, mut changed: impl FnMut(CellId)) -> bool {
+        let rows = &mut self.rows;
+        self.changes.take(|id| {
+            let row = &mut rows[id.index()];
+            if let Some(weak) = row.cell.get_mut() {
+                match weak.upgrade() {
+                    Some(cell) => cell.capture(row.words.get_mut()),
+                    None => *row = Row::default(),
+                }
+            }
+            changed(id);
+        })
+    }
+
+    /// `cell`'s value as of the last drain; on its first read, its value
+    /// now.
+    ///
+    /// # Panics
+    ///
+    /// If `cell` belongs to another window's [`Changes`].
+    pub fn latest<T: Words>(&self, cell: &Latest<T>) -> T {
+        let key = Arc::as_ptr(&cell.inner).addr();
+        let row = self.row(&cell.inner.mark);
+        if row.key.get() != key {
+            row.fill(
+                key,
+                cell.inner.read(),
+                Arc::<latest::Inner>::downgrade(&cell.inner),
+            );
+        }
+        T::from_words(row.words.get())
+    }
+
+    /// `cell`'s publication as of the last drain; on its first read, the
+    /// current one.
+    ///
+    /// # Panics
+    ///
+    /// If `cell` belongs to another window's [`Changes`].
+    pub fn shared<'a, T: Send + Sync + 'static>(&'a self, cell: &'a Shared<T>) -> &'a T {
+        let key = Arc::as_ptr(&cell.inner).addr();
+        let row = self.row(&cell.inner.mark);
+        if row.key.get() != key {
+            let slot = cell.inner.claim() as u64;
+            row.fill(
+                key,
+                [slot, 0, 0, 0],
+                Arc::<shared::Inner<T>>::downgrade(&cell.inner),
+            );
+        }
+        // SAFETY: the row holds a claim on this slot of `cell` (its key is
+        // the cell's address, and the weak hold keeps the address from
+        // naming another cell). Only `take` and `drop` move the claim, both
+        // through `&mut self`, so it outlives every `&T` this `&self` lends.
+        unsafe { cell.inner.pinned(row.words.get()[0] as usize) }
+    }
+
+    fn row(&self, mark: &Mark) -> &Row {
+        assert!(
+            mark.is_in(&self.changes),
+            "a row table reads only its own window's cells"
+        );
+        &self.rows[mark.id().index()]
+    }
+}
+
+impl Row {
+    /// Make this the row of the cell at `key`. A cell the row named before
+    /// is gone (its id was free to reuse), so what it held is moot.
+    fn fill(&self, key: usize, words: [u64; 4], cell: Weak<dyn Capture>) {
+        self.key.set(key);
+        self.words.set(words);
+        self.cell.set(Some(cell));
+    }
+}
+
+impl Drop for Rows {
+    fn drop(&mut self) {
+        for row in &mut self.rows {
+            if let Some(cell) = row.cell.get_mut().as_ref().and_then(Weak::upgrade) {
+                cell.release(row.words.get_mut());
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for Rows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Rows")
+            .field("capacity", &self.rows.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_see_the_value_the_last_drain_captured() {
+        let changes = Changes::new(8, || {});
+        let (price, mut tick) = Latest::new(&changes, 10.0_f64);
+        let (replay, mut publish) = Shared::new(&changes, vec![1_u32]);
+        let mut rows = Rows::new(&changes);
+        assert_eq!(
+            (rows.latest(&price), rows.shared(&replay)),
+            (10.0, &vec![1])
+        );
+        tick.store(11.0);
+        publish.store(vec![2]);
+        assert_eq!(
+            (rows.latest(&price), rows.shared(&replay)),
+            (10.0, &vec![1]),
+            "a store waits for the drain"
+        );
+        let mut reported = Vec::new();
+        assert!(rows.take(|id| reported.push(id)));
+        assert_eq!(reported, [price.id(), replay.id()]);
+        assert_eq!(
+            (rows.latest(&price), rows.shared(&replay)),
+            (11.0, &vec![2])
+        );
+        assert!(!rows.take(|_| panic!("nothing changed")));
+    }
+
+    /// ADR-048 §3's case: chart A shows publication P1, retained from an
+    /// earlier frame; the feed stores P2 after this frame's drain; chart B
+    /// reads the cell this frame for another reason. B must show P1 too.
+    #[test]
+    fn a_frame_never_mixes_two_publications() {
+        let changes = Changes::new(8, || {});
+        let (replay, mut publish) = Shared::new(&changes, "P0");
+        let mut rows = Rows::new(&changes);
+        // Frame 1: P1 is stored and drained; chart A reads it and keeps
+        // its output.
+        publish.store("P1");
+        rows.take(|_| {});
+        let chart_a = *rows.shared(&replay);
+        // Frame 2: the drain finds nothing; P2 lands after it; chart B
+        // reads.
+        assert!(!rows.take(|_| {}));
+        publish.store("P2");
+        let chart_b = *rows.shared(&replay.clone());
+        assert_eq!((chart_a, chart_b), ("P1", "P1"), "one publication a frame");
+        // Frame 3: the drain brings P2 and reports the cell, so A and B are
+        // both marked and read P2.
+        let mut reported = Vec::new();
+        rows.take(|id| reported.push(id));
+        assert_eq!((reported, *rows.shared(&replay)), (vec![replay.id()], "P2"));
+    }
+
+    #[test]
+    fn a_row_keeps_its_publication_while_the_writer_stores() {
+        let changes = Changes::new(8, || {});
+        let (cell, mut tx) = Shared::new(&changes, 0_u64);
+        let mut rows = Rows::new(&changes);
+        assert_eq!(*rows.shared(&cell), 0);
+        // Three slots for one window: the row holds one, and the writer
+        // turns over the other two without waiting.
+        for k in 1..100 {
+            tx.store(k);
+        }
+        assert_eq!(*rows.shared(&cell), 0);
+        rows.take(|_| {});
+        assert_eq!(*rows.shared(&cell), 99);
+    }
+
+    #[test]
+    fn a_dropped_cells_row_is_cleared_or_replaced() {
+        let changes = Changes::new(8, || {});
+        let mut rows = Rows::new(&changes);
+        let (old, old_tx) = Latest::new(&changes, 1_u64);
+        let id = old.id();
+        assert_eq!(rows.latest(&old), 1);
+        drop((old, old_tx));
+        // The id is reused at once; the first read replaces the row.
+        let (new, new_tx) = Shared::new(&changes, 2_u64);
+        assert_eq!((new.id(), *rows.shared(&new)), (id, 2));
+        drop((new, new_tx));
+        // A cell that reuses the id and is not read here: its store's
+        // drain finds the row's cell gone and clears the row.
+        let (other, mut other_tx) = Latest::new(&changes, 3_u64);
+        assert_eq!(other.id(), id);
+        other_tx.store(5);
+        rows.take(|_| {});
+        assert_eq!(rows.rows[id.index()].key.get(), 0, "cleared");
+        assert_eq!(rows.latest(&other), 5);
+    }
+
+    #[test]
+    fn dropping_the_table_releases_its_claims() {
+        let changes = Changes::new(8, || {});
+        let (cell, mut tx) = Shared::new(&changes, 0_u64);
+        let rows = Rows::new(&changes);
+        assert_eq!(*rows.shared(&cell), 0);
+        drop(rows);
+        // With the claim released, slot 0 is recycled within a few stores.
+        let mut handed_back = Vec::new();
+        for k in 1..=4 {
+            tx.store_with(|old| {
+                handed_back.extend(old);
+                k
+            });
+        }
+        assert!(handed_back.contains(&0), "{handed_back:?}");
+    }
+
+    #[test]
+    #[should_panic(expected = "only its own window's cells")]
+    fn a_cell_of_another_window_is_refused() {
+        let (ours, theirs) = (Changes::new(8, || {}), Changes::new(8, || {}));
+        let (cell, _) = Latest::new(&theirs, 1_u8);
+        Rows::new(&ours).latest(&cell);
+    }
+}
