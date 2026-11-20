@@ -18,9 +18,11 @@
 //!
 //! A refresh runs on this thread from the send to the park: in a window
 //! the send is the main thread's. One measured interval covers every
-//! measured refresh. A refresh costs a few thousand instructions, and the
-//! counters' own system calls would be a large share of a per-refresh
-//! interval.
+//! measured refresh: an idle tick costs about 1,100 instructions and a
+//! pointer frame about 6,100 (release, 2026-11-20), so the counters' own
+//! system calls would be a large share of a per-refresh interval. The
+//! driver's clock starts on a whole second, so the counts do not depend on
+//! when in its second a run started.
 
 use std::time::Duration;
 
