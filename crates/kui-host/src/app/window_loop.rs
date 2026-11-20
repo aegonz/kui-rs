@@ -1093,9 +1093,12 @@ const WORK_SPIKE_RATIO: u64 = 4;
 /// latency on every frame. So a sample above [`WORK_SPIKE_RATIO`] times the
 /// window's median that arrives alone (a stall, the window's first build)
 /// is left out of the p95, and one slow frame moves no later frame. Two in
-/// a row are a real cost step (a heavier scene): both count, so the
-/// estimate takes the step at the second. Cost per sample: a copy and two
-/// sorts of at most 64 integers on the stack; no allocation.
+/// a row are a real cost step (a heavier scene): both count, and the p95
+/// takes the step once enough of them are in the window (at the second
+/// under 20 samples, at the fourth in a full window). A spike that repeats
+/// every few frames, never two in a row, is left out every time. Cost per
+/// sample: a copy and two sorts of at most 64 integers on the stack; no
+/// allocation.
 #[derive(Clone, Debug)]
 struct WorkEstimate {
     /// A ring: the oldest sample sits at `next` once the window is full.
@@ -1953,8 +1956,8 @@ mod tests {
     /// window's median and alone, is left out of the work estimate, so from
     /// the very next frame (K = 1: the estimate never takes the spike) each
     /// frame's start-to-call lead is back within twice its own work. Two
-    /// slow frames in a row are a real cost step: the estimate takes it at
-    /// the second.
+    /// slow frames in a row are a real cost step: with 18 samples in the
+    /// window the estimate takes it at the second.
     #[test]
     fn one_slow_frame_is_left_out_of_the_work_estimate_and_two_in_a_row_are_a_step() {
         const WORK: Duration = Duration::from_micros(300);
