@@ -125,6 +125,12 @@ mod tests {
                 "host/idle_tick",
                 "host/pointer_frame",
                 "core/cell_store",
+                "core/rows_1k_none",
+                "core/rows_1k_1pct",
+                "core/rows_1k_all",
+                "core/rows_4k_none",
+                "core/rows_4k_1pct",
+                "core/rows_4k_all",
                 "render/rrect_tick",
                 "render/lines_tick"
             ]
