@@ -10,12 +10,12 @@
 //!
 //! - `host/idle_tick`: a link tick reaches a loop with nothing to draw. The
 //!   loop stopped its link during the warm-up, so this is the stray tick a
-//!   stopping link may still send. Since PACE-3 (F-117) such a tick wakes
-//!   nothing: the wake slot stores and counts it, and a window's frame
-//!   thread sleeps through it. The driver still runs one iteration where
-//!   that thread would wait; it finds no wake, steps the scheduler,
-//!   produces nothing and parks. So the workload times the tick's store
-//!   and one empty iteration, not a wake.
+//!   stopping link may still send. Since F-117 such a tick wakes nothing:
+//!   the wake slot stores and counts it, and a window's frame thread
+//!   sleeps through it. The driver still runs one iteration where that
+//!   thread would wait; it finds no wake, steps the scheduler, produces
+//!   nothing and parks. So the workload times the tick's store, one empty
+//!   iteration and the driver's own stepping, not a wake.
 //! - `host/pointer_frame`: one pointer move a refresh, each one frame: the
 //!   move's send and the tick; the drain and its coalescing; the scheduler;
 //!   the stub core's build, the acquire, encode and present on the fake
@@ -26,7 +26,7 @@
 //! A refresh runs on this thread from the send to the park: in a window
 //! the send is the main thread's. One measured interval covers every
 //! measured refresh: an idle tick costs about 770 instructions and a
-//! pointer frame about 6,380 (release, 2026-11-20, after PACE-3; an idle
+//! pointer frame about 6,380 (release, 2026-11-20, after F-117; an idle
 //! tick read 1,199 while it still woke the loop), so the counters' own
 //! system calls would be a large share of a per-refresh interval. The
 //! driver's clock starts on a whole second, so the counts do not follow
