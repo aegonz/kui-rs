@@ -713,6 +713,7 @@ struct Unmounting<'t> {
 }
 
 impl Unmounting<'_> {
+    #[inline]
     fn step(&mut self) -> Option<Unmounted> {
         let current = self.next;
         if current == NIL {
@@ -731,9 +732,21 @@ impl Unmounting<'_> {
     }
 }
 
+impl Unmounting<'_> {
+    /// The rest of the walk, unreported: only a panicking callback leaves
+    /// any. Kept out of line so the walk's loop inlines `step`.
+    #[cold]
+    #[inline(never)]
+    fn finish(&mut self) {
+        while self.step().is_some() {}
+    }
+}
+
 impl Drop for Unmounting<'_> {
     fn drop(&mut self) {
-        while self.step().is_some() {}
+        if self.next != NIL {
+            self.finish();
+        }
     }
 }
 
