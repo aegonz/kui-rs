@@ -410,6 +410,10 @@ pub struct WakeSlot {
     /// Ticks delivered so far: a taker tells the ticks a newer one
     /// overwrote from refreshes the link never delivered.
     ticks_delivered: AtomicU64,
+    /// A tick is stored and counted but wakes nothing (F-117): the window
+    /// loop sets it while its pacer times the frames, and while its link
+    /// is stopped ([`Self::set_link_quiet`]).
+    link_quiet: AtomicBool,
     /// The last deadline to come due, as one offset from `origin`.
     deadline: SeqWords<1>,
     presented: PresentedCell,
@@ -472,6 +476,7 @@ impl WakeSlot {
             origin,
             link: SeqWords::new(),
             ticks_delivered: AtomicU64::new(0),
+            link_quiet: AtomicBool::new(false),
             deadline: SeqWords::new(),
             presented: PresentedCell::new(),
             presented_exact: PresentedCell::new(),
@@ -605,6 +610,17 @@ impl WakeSlot {
     #[cfg(test)]
     pub fn before_next_take(&self, hook: impl FnOnce(&Self) + Send + 'static) {
         *self.before_take.0.lock() = Some(Box::new(hook));
+    }
+
+    /// Whether a link tick wakes the window's UI thread (F-117). The window
+    /// loop turns the wake off while its pacer times the frames (the ticks
+    /// time nothing then) and while its link is stopped (a tick then is a
+    /// stray the stopping link sent), and on again before it starts the
+    /// link on its slots. A quiet tick is still stored and counted. Window
+    /// loop only; the link thread reads it once per tick (one relaxed load,
+    /// in place of a wake).
+    pub fn set_link_quiet(&self, quiet: bool) {
+        self.link_quiet.store(quiet, Ordering::Relaxed);
     }
 
     /// The newest link tick since the last call, if a whole one can be read
@@ -842,7 +858,9 @@ impl LinkSink for WakeSlot {
         let delivered = self.ticks_delivered.fetch_add(1, Ordering::Relaxed) + 1;
         let [t, target, period, native] = tick_words(self.origin, tick);
         self.link.store([t, target, period, native, delivered]);
-        self.signal(WakeReason::LINK);
+        if !self.link_quiet.load(Ordering::Relaxed) {
+            self.signal(WakeReason::LINK);
+        }
     }
 
     fn deadline(&self, at: Instant) {

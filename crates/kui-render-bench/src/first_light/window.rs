@@ -46,7 +46,9 @@
 //! - per pointer move, on the main thread: kui-host's event-clock stamp (a
 //!   clock read and the current event's type and time), one channel send
 //!   (a lock) and one wake of the frame thread. Per tick, on the link's run
-//!   loop: the wake slot's store and one wake.
+//!   loop: the wake slot's store, and a wake only while the loop runs its
+//!   link for the scheduler's slots: the paced loop's ticks wake nothing
+//!   (F-117), and the summary counts the frame thread's wakes.
 //!
 //! **Placement**: the window is moved onto `--display`'s visible
 //! frame before it shows, and the run is refused (exit 1, `refused` in both
@@ -129,11 +131,12 @@ const LOOP_COSTS: &str = "per frame (frame thread, kui-host's paced window loop)
     count; one push into a pre-reserved vector; the whole scene redrawn. Per wake: one take of \
     the wake slot; one drain of the presented ring (the host clock sampled again once a second) \
     and a join of each reading to its frame, and per reading the pacer's note (a scan of its \
-    floor's window). Per link start or stop: a command to the link \
+    floor's window); one count of the iteration. Per link start or stop: a command to the link \
     thread, which wakes it; see link_starts. Per pointer move (main thread): the event-clock \
     stamp, one channel send (a lock), one wake of the frame thread. Per tick (the link's run \
     loop): the run's tick count and the tick's two words (three relaxed atomics), the wake \
-    slot's store and one wake.";
+    slot's store and, only while the loop runs its link for the scheduler's slots, one wake \
+    (a paced loop's ticks wake nothing: F-117).";
 /// Where the display check reads its bounds, for the run's files.
 const BOUNDS_SOURCE: &str = "the window server: kCGWindowBounds from CGWindowListCopyWindowInfo \
     for the window's number, against CGDisplayBounds, both in the window server's global \
@@ -856,6 +859,12 @@ struct FirstLight {
     /// When the frame thread first saw the bars' next change due (the
     /// host's wake for it), until the frame that takes it.
     wake_ns: Option<u64>,
+    /// The window loop's iterations and the frames built, from the first
+    /// frame to the run's end: every iteration asks the core for its next
+    /// wake, and each built frame is followed by one iteration the loop
+    /// runs without parking, so the rest are wakes.
+    iterations: u64,
+    built: u64,
     /// The next frame applies everything (a FULL delta): the first, and
     /// any after a resize.
     full: bool,
@@ -903,6 +912,8 @@ impl FirstLight {
             input: None,
             bars,
             wake_ns: None,
+            iterations: 0,
+            built: 0,
             full: true,
             allocs: Snapshot::default(),
             first_ns: 0,
@@ -985,12 +996,20 @@ impl FirstLight {
         let link_starts = bridge.link_starts.load(Ordering::Relaxed);
         let link_ticks = bridge.link_ticks.load(Ordering::Relaxed);
         let pacer = self.pacer_json();
+        let span_s = end_ns.saturating_sub(start_ns) as f64 / 1e9;
+        let wakes = self.iterations.saturating_sub(self.built);
+        let frame_thread_wakes = json!({
+            "iterations": self.iterations,
+            "frames": self.built,
+            "wakes": wakes,
+            "per_s": if span_s > 0.0 { wakes as f64 / span_s } else { 0.0 },
+        });
         let cpu = self.cpu_json(self.cpu_first, self.cpu_last.map(|(cpu, _)| cpu));
         let process_cpu = self.cpu_json(self.process_first, self.process_last);
         println!("kui-first-light {}: {}", self.args.name, summary.line());
         println!(
-            "pacer: {pacer}; link ticks {link_ticks}; frame thread CPU: {cpu}; process CPU: \
-             {process_cpu}"
+            "pacer: {pacer}; link ticks {link_ticks}; frame thread wakes {frame_thread_wakes}; \
+             frame thread CPU: {cpu}; process CPU: {process_cpu}"
         );
         println!(
             "startup (ms): {}",
@@ -1020,6 +1039,7 @@ impl FirstLight {
                 "unjoined_readings": self.unjoined,
                 "link_starts": link_starts,
                 "link_ticks": link_ticks,
+                "frame_thread_wakes": frame_thread_wakes,
                 "scene": self.scene_json(),
                 "pacer": pacer,
                 "frame_thread_cpu": cpu,
@@ -1045,6 +1065,7 @@ impl FirstLight {
                 "unjoined_readings": self.unjoined,
                 "link_starts": link_starts,
                 "link_ticks": link_ticks,
+                "frame_thread_wakes": frame_thread_wakes,
                 "pacer": pacer,
                 "frame_thread_cpu": cpu,
                 "process_cpu": process_cpu,
@@ -1185,6 +1206,7 @@ impl UiCore<SurfaceFrame> for FirstLight {
         if self.first_ns == 0 || self.ended() {
             return ControlFlow::Break;
         }
+        self.iterations += 1;
         let now_ns = stamp_ns(now);
         if self.bars.due(now_ns) {
             if self.wake_ns.is_none() && self.bars.next_due_ns().is_some() {
@@ -1236,6 +1258,7 @@ impl UiCore<SurfaceFrame> for FirstLight {
         self.window.render_full(&self.target);
         self.delta.reset();
         record.rendered_ns = Some(stamp_ns(Instant::now()));
+        self.built += 1;
         if frame.pace.is_some() {
             // A paced frame's `begin` is the pacer's, and its period the
             // scheduler's held one: the link's own newest tick instead.

@@ -53,9 +53,12 @@
 //! reading of a frame feeds the pacer, which learns the refresh grid, the
 //! floor and its reserve m from them, and the core may read the pacer after
 //! each ([`UiCore::paced`]); the slot path's display depth and reserve are
-//! not fed. The layer holds the drawables the pacer wants on the display; a
-//! display move or a rate change (beyond the scheduler's T/1024 hold)
-//! resets the pacer's grid. The pacer's work estimate is the p95 of each
+//! not fed. The link runs while a frame is due or waits for its timed read
+//! (so the display link asks for its rate while frames flow) and its ticks
+//! wake nothing (F-117): the pacer times the frames. On the slots a tick
+//! wakes the loop only while its link runs. The layer holds the drawables
+//! the pacer wants on the display; a display move or a rate change (beyond
+//! the scheduler's T/1024 hold) resets the pacer's grid. The pacer's work estimate is the p95 of each
 //! frame's start to its readiness for the present call (after the submit
 //! and the GPU sentinel, [`Presentation::ready`]); it includes the acquire's
 //! wait for a drawable, which starting earlier cannot shorten when a
@@ -323,6 +326,8 @@ where
     event_batch: Vec<WindowEvent>,
     link: Box<dyn LinkControl>,
     link_running: bool,
+    /// The wake slot's quiet-link flag as the loop last set it (F-117).
+    link_quiet: bool,
     clock: Box<dyn Clock>,
     scheduler: FrameScheduler,
     activity: ActivityState,
@@ -382,6 +387,7 @@ where
             event_batch: Vec::with_capacity(MAX_EVENTS_PER_FRAME),
             link: parts.link,
             link_running: false,
+            link_quiet: false,
             clock,
             scheduler,
             activity,
@@ -492,7 +498,7 @@ where
         } else {
             self.slot_step(now)
         };
-        self.sync_link();
+        self.sync_link(now);
         next
     }
 
@@ -1049,16 +1055,41 @@ where
         }
     }
 
-    /// Start or stop the link as the scheduler wants it.
-    fn sync_link(&mut self) {
-        let want = self.scheduler.wants_link();
+    /// Start or stop the link: on the scheduler's slots as the scheduler
+    /// wants it; under the pacer while a frame is due or a presented frame
+    /// waits for its timed read, so the display link asks for its rate
+    /// while frames flow and stops after a burst's last reading. Its ticks
+    /// wake the loop only while it runs for the slots (F-117): the pacer
+    /// times its frames without them, and a stopped link's ticks are
+    /// strays. The wake is turned on before a start, so the first tick
+    /// wakes, and off after a stop.
+    fn sync_link(&mut self, now: Instant) {
+        let paced = self.paced();
+        let want = if paced {
+            !self.activity.occluded
+                && (self.scheduler.paced_due(now).is_some_and(|due| due <= now)
+                    || self.presented.reading_due().is_some())
+        } else {
+            self.scheduler.wants_link()
+        };
+        let quiet = paced || !want;
         if want != self.link_running {
             if want {
+                self.set_link_quiet(quiet);
                 self.link.start();
             } else {
                 self.link.stop();
             }
             self.link_running = want;
+        }
+        self.set_link_quiet(quiet);
+    }
+
+    /// Set the wake slot's quiet-link flag when it changes.
+    fn set_link_quiet(&mut self, quiet: bool) {
+        if quiet != self.link_quiet {
+            self.wake.set_link_quiet(quiet);
+            self.link_quiet = quiet;
         }
     }
 }
@@ -2134,6 +2165,69 @@ mod tests {
         }
         let log = rig.link.lock();
         assert!(!log.running, "the link is stopped: {log:?}");
+    }
+
+    /// F-117: a paced loop's link ticks wake nothing (the pacer times its
+    /// frames), an unpaced loop's still do while its link runs, and a
+    /// stopped link's stray tick wakes nothing either.
+    #[test]
+    fn a_paced_loop_gets_no_link_wakes_and_an_unpaced_one_still_does() {
+        let mut rig = Rig::paced(DELL);
+        rig.settle();
+        assert_eq!(rig.presented(), &[1]);
+        assert!(rig.link.lock().running, "the link runs for the frame");
+        for _ in 0..3 {
+            rig.clock.advance(PERIOD);
+            rig.tick();
+        }
+        assert!(!rig.wake.pending().contains(WakeReason::LINK));
+        let mut rig = Rig::new(false);
+        rig.settle();
+        assert!(rig.link.lock().running);
+        rig.clock.advance(PERIOD);
+        rig.tick();
+        assert!(rig.wake.pending().contains(WakeReason::LINK));
+        for _ in 0..6 {
+            rig.clock.advance(PERIOD);
+            rig.tick();
+            rig.settle();
+        }
+        assert!(!rig.link.lock().running, "stopped for idle");
+        rig.tick();
+        assert!(!rig.wake.pending().contains(WakeReason::LINK));
+        // Started again for a frame, its ticks wake the loop again.
+        rig.pointer(1.0);
+        rig.settle();
+        assert!(rig.link.lock().running);
+        rig.clock.advance(PERIOD);
+        rig.tick();
+        assert!(rig.wake.pending().contains(WakeReason::LINK));
+    }
+
+    /// Under the pacer the link runs while a frame is due or waits for its
+    /// timed read, and stops at that read: no tick keeps it, and it does
+    /// not run through idle.
+    #[test]
+    fn a_paced_link_runs_while_frames_flow_and_stops_after_the_last_read() {
+        let mut rig = Rig::paced(LG);
+        rig.settle();
+        assert!(rig.link.lock().running);
+        rig.fire_armed();
+        rig.settle();
+        {
+            let log = rig.link.lock();
+            assert!(!log.running, "stopped at the timed read: {log:?}");
+            assert_eq!((log.starts, log.stops, log.armed), (1, 1, None));
+        }
+        rig.paced_frame(5.0);
+        assert!(rig.link.lock().running, "started for the next frame");
+        assert_eq!(rig.link.lock().starts, 2);
+        // A covered window stops it at once.
+        rig.events
+            .send(WindowEvent::Occluded { occluded: true })
+            .expect("queued");
+        rig.settle();
+        assert!(!rig.link.lock().running);
     }
 
     /// A drawable's presented time reaches the core under its frame's id.
