@@ -57,6 +57,15 @@
 //!    there, then at gaps that double up to [`PROBE_MAX_GAP`]. A path that
 //!    came back shows at once (the floor is the lowest reading); a path
 //!    still deep costs a repeat a probe.
+//!
+//!    After idle. A frame planned more than (drawables + floor) refreshes
+//!    after the previous target has no queue in front of it: every frame
+//!    before it reached the glass long ago. A skip or probe still due then
+//!    is dropped, not applied to it (it would only show the frame a refresh
+//!    later; a probe dropped so tested nothing and does not double the gap
+//!    to the next), and its reading does not count toward the floor-rise
+//!    rule (a frame after idle can land deeper than a steady one for
+//!    reasons no queue explains).
 //! 5. **The lead is the learned reserve m** ([`ReserveController`], keyed
 //!    by display and drawables, learned per display from its misses). The
 //!    call goes at target − m; m is signed, but starts at
@@ -245,6 +254,10 @@ pub struct PaceCounts {
     pub replans: u64,
     /// Unread frames pushed out of the ring.
     pub given_up: u64,
+    /// Skips and probes dropped because the frame they were due on came
+    /// after idle (rule 4): the repeats the pacer chose are `skipped_targets
+    /// + probes` less these targets.
+    pub dropped_after_idle: u64,
 }
 
 /// The refresh grid learned from presented times: a fixed-rate display's
@@ -342,6 +355,8 @@ struct Unread {
     /// Planned on a grid anchored at a presented time: its lateness means
     /// something.
     on_grid: bool,
+    /// Planned after idle (rule 4).
+    after_idle: bool,
 }
 
 /// The newest started frame.
@@ -351,6 +366,7 @@ struct Pending {
     call_ns: u64,
     reserve_ns: i64,
     on_grid: bool,
+    after_idle: bool,
     called: bool,
 }
 
@@ -362,6 +378,9 @@ struct Plan {
     call_ns: u64,
     reserve_ns: i64,
     on_grid: bool,
+    /// More than (drawables + floor) refreshes after the previous target:
+    /// no queue is in front of it (rule 4).
+    after_idle: bool,
     /// Planned again after a late wake: woken late again, it is planned
     /// from the wake and starts at once.
     replanned: bool,
@@ -451,6 +470,9 @@ pub struct Pacer {
     /// due.
     probe_at: Option<u64>,
     probe_gap_ns: u64,
+    /// The skip due is a probe of a raised floor: applied, it doubles the
+    /// gap to the next; dropped after idle, it tested nothing.
+    probe_due: bool,
     reserve: ReserveController,
     counts: PaceCounts,
 }
@@ -481,6 +503,7 @@ impl Pacer {
             startup: None,
             probe_at: None,
             probe_gap_ns: PROBE_FIRST_GAP_NS,
+            probe_due: false,
             reserve: ReserveController::new(),
             counts: PaceCounts::default(),
         }
@@ -507,6 +530,7 @@ impl Pacer {
             self.startup = None;
             self.probe_at = None;
             self.probe_gap_ns = PROBE_FIRST_GAP_NS;
+            self.probe_due = false;
             let key = ReserveKey {
                 display: display.id,
                 frame_latency: display.drawables() - 1,
@@ -530,7 +554,17 @@ impl Pacer {
             Some(plan) => plan,
             None => self.plan_at(now_ns, work_ns),
         };
+        if self.skip_due > 0 && plan.after_idle {
+            // Every frame before this one reached the glass long ago: no
+            // queue is left for the skip or probe to drain.
+            self.counts.dropped_after_idle += self.skip_due;
+            self.skip_due = 0;
+            self.probe_due = false;
+        }
         if self.skip_due > 0 {
+            if std::mem::take(&mut self.probe_due) {
+                self.probe_gap_ns = (self.probe_gap_ns * 2).min(PROBE_MAX_GAP_NS);
+            }
             // A reading above the floor, or a probe: this frame aims that
             // many refreshes later, so the queue drains; readings are
             // judged again from this frame on.
@@ -574,6 +608,7 @@ impl Pacer {
             call_ns: plan.call_ns,
             reserve_ns: plan.reserve_ns,
             on_grid: plan.on_grid,
+            after_idle: plan.after_idle,
             called: false,
         });
         PaceDecision::Start(PaceStart {
@@ -603,8 +638,22 @@ impl Pacer {
             call_ns,
             reserve_ns: m,
             on_grid,
+            after_idle: self.after_idle(target_ns),
             replanned: false,
         }
+    }
+
+    /// Whether a frame aimed at `target_ns` comes after idle: more than
+    /// (drawables + floor) refreshes after the previous target, so every
+    /// frame before it has reached the glass (rule 4).
+    fn after_idle(&self, target_ns: u64) -> bool {
+        let Some(last) = self.last_target_ns else {
+            return false;
+        };
+        let drawables = self.display.map_or(1, |display| display.drawables());
+        let floor = self.window.floor().unwrap_or(0).max(0).unsigned_abs();
+        let queue = (u64::from(drawables) + floor).saturating_mul(self.grid.period_ns());
+        target_ns > last.saturating_add(queue)
     }
 
     /// The started frame's present call returned at `returned_ns`; it is
@@ -620,6 +669,7 @@ impl Pacer {
             reserve_ns: pending.reserve_ns,
             returned_ns,
             on_grid: pending.on_grid,
+            after_idle: pending.after_idle,
         };
         if self.unread[self.unread_next].replace(unread).is_some() {
             self.counts.given_up += 1;
@@ -677,7 +727,7 @@ impl Pacer {
         if late > floor {
             self.counts.late_readings += 1;
         }
-        self.judge(frame.target_ns, late, floor, landing, presented);
+        self.judge(&frame, late, floor, landing, presented);
         let after = self.window.floor();
         if before.is_some() && after != before {
             self.counts.floor_changes += 1;
@@ -690,13 +740,14 @@ impl Pacer {
         })
     }
 
-    /// The drain rule and the floor-rise rule for one reading (rule 4).
-    fn judge(&mut self, target_ns: u64, late: i64, floor: i64, landing: Landing, at: u64) {
+    /// The drain rule and the floor-rise rule for one reading of `frame`
+    /// (rule 4).
+    fn judge(&mut self, frame: &Unread, late: i64, floor: i64, landing: Landing, at: u64) {
         if self.skip_due > 0 {
             return;
         }
         if let Some(from) = self.judge_from {
-            if target_ns < from {
+            if frame.target_ns < from {
                 return;
             }
             self.judge_from = None;
@@ -708,8 +759,10 @@ impl Pacer {
             return;
         }
         // A reserve or cost miss is ours: it drains, and says nothing
-        // about the display's path.
-        let by_display = !matches!(landing, Landing::ReserveMiss | Landing::CostMiss);
+        // about the display's path; nor does a frame after idle say what
+        // the path is for a stream of frames.
+        let by_display =
+            !matches!(landing, Landing::ReserveMiss | Landing::CostMiss) && !frame.after_idle;
         let run = match self.rise {
             Some((level, run)) if level == late && by_display => run + 1,
             _ => 1,
@@ -767,7 +820,7 @@ impl Pacer {
             None => self.probe_at = Some(at.saturating_add(self.probe_gap_ns)),
             Some(due) if at >= due => {
                 self.probe();
-                self.probe_gap_ns = (self.probe_gap_ns * 2).min(PROBE_MAX_GAP_NS);
+                self.probe_due = true;
             }
             Some(_) => {}
         }
@@ -878,6 +931,10 @@ mod tests {
         probed_at: Vec<u64>,
         /// How late each present call is made after its instant.
         call_late: u64,
+        /// Refreshes a frame after idle (its glass more than 8 refreshes
+        /// after the previous one's) lands deeper, cycled frame by frame.
+        idle_extra: Vec<u64>,
+        idle_frames: usize,
     }
 
     impl Sim {
@@ -905,6 +962,8 @@ mod tests {
                 glasses: Vec::new(),
                 probed_at: Vec::new(),
                 call_late: 0,
+                idle_extra: Vec::new(),
+                idle_frames: 0,
             }
         }
 
@@ -943,6 +1002,10 @@ mod tests {
                 None => BASE + (call + self.deadline - BASE).div_ceil(t) * t,
             };
             if let Some(last) = self.last_glass {
+                if at > last + 8 * t && !self.idle_extra.is_empty() {
+                    at += self.idle_extra[self.idle_frames % self.idle_extra.len()] * t;
+                    self.idle_frames += 1;
+                }
                 at = at.max(last + t);
             }
             if let Some(&(skips, refreshes)) = self.holds.front()
@@ -984,6 +1047,16 @@ mod tests {
                     other => panic!("{other:?} at {}", self.now),
                 }
             }
+        }
+
+        /// One frame asked for `gap` after the clock: the readings due
+        /// meanwhile arrive first. Returns when it was asked for and how it
+        /// started.
+        fn after_idle(&mut self, gap: u64) -> (u64, PaceStart) {
+            let asked = self.now + gap;
+            self.deliver(asked);
+            self.run(1);
+            (asked, *self.starts.last().expect("a frame started"))
         }
 
         /// The gaps between consecutive targets, in refreshes, from frame
@@ -1452,6 +1525,62 @@ mod tests {
     /// A startup queue of any depth drains: each startup probe that
     /// lowers the reading is followed by another, and two in a row that
     /// change nothing end them. A queue d deep costs d + 2 probes.
+    /// Frames 250 ms apart on the DELL, each landing a refresh deeper
+    /// than a steady frame: each reading above the floor sets a skip, and
+    /// once the floor is the idle frames' own, probes come due. None is
+    /// applied: every frame aims at the first refresh it can make.
+    #[test]
+    fn a_skip_set_before_an_idle_gap_is_not_applied_after_it() {
+        let mut sim = dell(600 * US);
+        sim.run(200);
+        sim.idle_extra = vec![1];
+        let before = sim.pacer.counts();
+        for frame in 0..40 {
+            let (asked, start) = sim.after_idle(250 * MS);
+            let first = asked + WORK + start.reserve_ns.unsigned_abs() + DELL.period_ns;
+            assert!(
+                start.target_ns < first,
+                "idle frame {frame} aims {} T after the first refresh it could make",
+                (start.target_ns + DELL.period_ns - first) / DELL.period_ns
+            );
+        }
+        let counts = sim.pacer.counts();
+        assert!(counts.late_readings > before.late_readings);
+        assert!(counts.probes > before.probes, "the idle floor is probed");
+        let due = counts.skipped_targets - before.skipped_targets + counts.probes - before.probes;
+        assert_eq!(counts.dropped_after_idle, due, "every one dropped");
+        // A steady frame after the idle frames still drains a queue.
+        sim.idle_extra.clear();
+        sim.run(200);
+        sim.holds.push_back((sim.pacer.counts().skips, 1));
+        let skips = sim.pacer.counts().skips;
+        sim.run(100);
+        assert_eq!(sim.pacer.counts().skips, skips + 1);
+        assert_eq!(sim.last_late(50), vec![1; 50]);
+    }
+
+    /// Frames 75 ms apart on the DELL, each a refresh deeper than the
+    /// steady frames read within the last second: three judged readings in
+    /// a row at one level above the floor, which would raise it, but none
+    /// counts.
+    #[test]
+    fn the_floor_rise_rule_ignores_a_frame_after_idle() {
+        let mut sim = dell(600 * US);
+        sim.run(200);
+        sim.idle_extra = vec![1];
+        let rises = sim.pacer.counts().floor_rises;
+        for _ in 0..6 {
+            sim.after_idle(75 * MS);
+        }
+        sim.deliver(sim.now + 75 * MS);
+        assert_eq!(sim.last_late(6), vec![2; 6]);
+        assert_eq!(sim.pacer.counts().floor_rises, rises);
+        assert_eq!(sim.pacer.floor(), Some(1));
+        // A steady stream at that level still raises it.
+        let steady = deeper(FLOOR_RISE_READINGS);
+        assert_eq!(steady.pacer.counts().floor_rises, 1);
+    }
+
     #[test]
     fn a_startup_queue_drains_however_deep() {
         for deep in 0..=3 {
