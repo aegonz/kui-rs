@@ -8,6 +8,13 @@
 //! The choice is made once, when the window is created, and is logged then:
 //! at info level, which release builds compile out (kui enables tracing's
 //! `release_max_level_warn`), or as a warning when `KUI_FORCE_VSYNC` forced it.
+//!
+//! A hidden window gets the grid, but a window made hidden and shown before
+//! its first frame (as a host shows a window once its surface and frame
+//! thread exist) is judged by the show its caller promises (`will_show`):
+//! judged by `is_visible` alone it got the grid, and first light's frames
+//! were timed by the grid, not the display (F-114). A view's display link
+//! made on the hidden window ticks once it shows.
 
 #[cfg(target_os = "macos")]
 use std::cell::Cell;
@@ -37,16 +44,17 @@ impl WindowVsync {
 }
 
 /// Build the vsync source for a freshly created window (main thread only).
+///
+/// `will_show`: the caller shows the window before its first frame, so it
+/// is judged visible even while hidden now (module docs, F-114).
 pub fn window_vsync_source(
     window: &Window,
     period: Duration,
     sink: Arc<dyn LinkSink>,
+    will_show: bool,
 ) -> WindowVsync {
     let forced = forced_kind();
-    let caps = VsyncCaps {
-        forced,
-        ..VsyncCaps::detect(window.is_visible().unwrap_or(true))
-    };
+    let caps = window_caps(window.is_visible(), will_show, forced);
     let mut next = Some(select_source(caps));
     while let Some(kind) = next {
         match build(kind, window, period, &sink) {
@@ -62,6 +70,16 @@ pub fn window_vsync_source(
     }
     // Unreachable in practice: the chain ends at the grid, which cannot fail.
     WindowVsync::plain(Box::new(DeadlineGrid::new(period, sink)))
+}
+
+/// What a window's source is chosen by: it is visible when it is on
+/// screen, when winit cannot tell (`None`), or when its caller shows it
+/// before its first frame (`will_show`).
+fn window_caps(visible: Option<bool>, will_show: bool, forced: Option<VsyncKind>) -> VsyncCaps {
+    VsyncCaps {
+        forced,
+        ..VsyncCaps::detect(will_show || visible.unwrap_or(true))
+    }
 }
 
 /// Log the source a window got, once per window.
@@ -276,6 +294,38 @@ mod tests {
         assert_eq!(parse_forced(Some("fast")), None);
         assert_eq!(parse_forced(Some("CV")), None, "the names are exact");
         assert_eq!(parse_forced(None), None);
+    }
+
+    /// F-114: a window made hidden and shown before its first frame gets
+    /// the platform's display link, as a visible one does; only a window
+    /// that stays hidden gets the grid. The override still wins.
+    #[test]
+    fn a_window_shown_before_its_first_frame_gets_a_display_link() {
+        use kui_frame::vsync::{VsyncCaps, select_source};
+
+        use super::window_caps;
+
+        let linked = select_source(VsyncCaps::detect(true));
+        if cfg!(target_os = "macos") {
+            assert_ne!(linked, VsyncKind::DeadlineGrid, "macOS has a link");
+        }
+        let shown = window_caps(Some(false), true, None);
+        assert!(shown.visible);
+        assert_eq!(select_source(shown), linked);
+        assert_eq!(
+            select_source(window_caps(Some(false), false, None)),
+            VsyncKind::DeadlineGrid,
+            "a window that stays hidden"
+        );
+        assert_eq!(select_source(window_caps(None, false, None)), linked);
+        assert_eq!(
+            select_source(window_caps(
+                Some(false),
+                true,
+                Some(VsyncKind::DeadlineGrid)
+            )),
+            VsyncKind::DeadlineGrid
+        );
     }
 
     #[cfg(target_os = "macos")]

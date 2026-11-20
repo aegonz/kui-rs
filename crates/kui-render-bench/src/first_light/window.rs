@@ -454,8 +454,10 @@ impl App {
                 Duration::from_secs_f64(1_000.0 / f64::from(millihertz))
             });
         let sink = Arc::clone(&wake) as Arc<dyn LinkSink>;
+        // The window shows below, before its first frame: it gets the
+        // view's display link, not the grid of a hidden window (F-114).
         let WindowVsync { source, follower } =
-            window_vsync_source(&window, period, Arc::clone(&sink));
+            window_vsync_source(&window, period, Arc::clone(&sink), true);
         let link_kind = format!("{:?}", source.kind());
         let link = CountedLink {
             link: LinkThread::global().register(source, sink),
