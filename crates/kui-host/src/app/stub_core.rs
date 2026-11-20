@@ -8,9 +8,9 @@
 use std::time::Instant;
 
 use kui_frame::timings::FrameTimings;
-use kui_frame::{ControlFlow, SlotOutcome};
+use kui_frame::{ControlFlow, PaceStart, SlotOutcome};
 
-use super::window_loop::{FrameContext, UiCore};
+use super::window_loop::{FrameContext, PaceNote, UiCore};
 use crate::event::WindowEvent;
 
 /// A core that draws nothing and counts what the loop asked of it.
@@ -22,6 +22,8 @@ pub struct StubCore {
     presented_calls: u64,
     skipped: u64,
     last_presented: Option<(u64, Option<Instant>)>,
+    last_pace: Option<PaceStart>,
+    last_note: Option<(Option<u64>, PaceNote)>,
     next_wake: ControlFlow,
     finished: bool,
 }
@@ -42,6 +44,8 @@ impl StubCore {
             presented_calls: 0,
             skipped: 0,
             last_presented: None,
+            last_pace: None,
+            last_note: None,
             next_wake: ControlFlow::Break,
             finished: false,
         }
@@ -83,6 +87,17 @@ impl StubCore {
         self.last_presented
     }
 
+    /// The newest frame's pacer plan, `None` on the scheduler's slots.
+    pub const fn last_pace(&self) -> Option<PaceStart> {
+        self.last_pace
+    }
+
+    /// The newest pacer note and the frame it read (`None`: the loop's
+    /// end).
+    pub const fn last_note(&self) -> Option<(Option<u64>, PaceNote)> {
+        self.last_note
+    }
+
     /// Whether the loop ended.
     pub const fn finished(&self) -> bool {
         self.finished
@@ -99,8 +114,9 @@ impl<T> UiCore<T> for StubCore {
         self.next_wake
     }
 
-    fn build(&mut self, _frame: &FrameContext) -> bool {
+    fn build(&mut self, frame: &FrameContext) -> bool {
         self.built += 1;
+        self.last_pace = frame.pace;
         true
     }
 
@@ -118,6 +134,10 @@ impl<T> UiCore<T> for StubCore {
 
     fn skipped(&mut self, _frame_id: u64, _outcome: SlotOutcome) {
         self.skipped += 1;
+    }
+
+    fn paced(&mut self, frame_id: Option<u64>, note: &PaceNote) {
+        self.last_note = Some((frame_id, *note));
     }
 
     fn finish(&mut self) {

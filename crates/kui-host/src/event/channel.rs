@@ -591,6 +591,16 @@ pub enum WindowEvent {
         interval: std::time::Duration,
     },
 
+    /// The window is on another display, or its display changed rate or
+    /// kind. The window loop's pacer follows it (`kui_frame::Pacer::follow`):
+    /// its presented grid, floor and skip state reset, and the layer takes
+    /// the drawable count the display wants. Not coalesced: a move is rare,
+    /// and the newest one is applied last.
+    DisplayChanged {
+        /// The display, as the pacer reads it.
+        display: kui_frame::PaceDisplay,
+    },
+
     /// The window's background changed (`WindowHandle::set_background`).
     ///
     /// The main thread has already set the layer's colour; the window task
@@ -637,6 +647,7 @@ fn window_event_coalesce_key(event: &WindowEvent) -> Option<QueueCoalesceKey> {
         | WindowEvent::PointerGesture(_)
         | WindowEvent::WheelSequence(_)
         | WindowEvent::Occluded { .. }
+        | WindowEvent::DisplayChanged { .. }
         | WindowEvent::ThemeChanged { .. } => None,
     }
 }

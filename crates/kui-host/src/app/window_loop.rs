@@ -39,16 +39,36 @@
 //! between them. `Dequeued` is the `Published` instant (no hand-off, so
 //! the acquire wait is `Dequeued` to `Acquired`), and the hand-off's other
 //! stamps (`TakeLatest`, `DamageDiffed`) are not taken.
+//!
+//! **Paced** (PACE-2): a loop that knows its window's display
+//! ([`WindowLoopParts::display`], [`WindowEvent::DisplayChanged`]) times
+//! every frame by its [`Pacer`] (KUI never tears). Step 7 then asks the
+//! scheduler only whether a frame is wanted ([`FrameScheduler::paced_due`])
+//! and the pacer when it starts: at once, or at the instant the loop arms on
+//! the link thread (a stretch-aware park, then at most
+//! [`kui_frame::link_thread::SPIN_TAIL`] of spin). The frame aims at the
+//! pacer's target refresh, and the surface holds its present call to the
+//! pacer's instant ([`crate::app::pace_wait::PaceWait`]: `mach_wait_until`,
+//! then at most [`kui_frame::PACE_MAX_SPIN`] of spin). Each presented
+//! reading of a frame feeds the pacer, which learns the refresh grid, the
+//! floor and its reserve m from them, and the core sees what it read
+//! ([`UiCore::paced`]). The layer holds the drawables the pacer wants on the
+//! display; a display move or a rate change resets the pacer's grid. The
+//! pacer's work estimate is the p95 of each frame's start to its submit's
+//! return. Cost per frame over the slot path: one decide, one reading
+//! (a scan of eight slots and the floor's window), one p95 update of a
+//! 64-sample window; no lock, no allocation.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kui_frame::link_thread::LinkControl;
-use kui_frame::timings::{FrameOutcome, FrameStage, FrameTimings, stamp_ns};
+use kui_frame::timings::{FrameOutcome, FrameStage, FrameTimings, instant_from_stamp_ns, stamp_ns};
 use kui_frame::{
     ActivityState, Clock, ControlFlow, Decision, FrameDemand, FrameScheduler, GpuTerm, JoinedCosts,
-    LATCH_RESERVE, Lane, Presented, Produce, RenderCost, SchedulerConfig, SchedulerEvent,
-    SlotOutcome, StageCostJoin, SystemClock,
+    LATCH_RESERVE, Lane, PaceCounts, PaceDecision, PaceDisplay, PaceReading, PaceStart, PacedFrame,
+    Pacer, Presented, Produce, RenderCost, SchedulerConfig, SchedulerEvent, SlotOutcome,
+    StageCostEstimator, StageCostJoin, SystemClock,
 };
 
 use super::wake::{WakeReason, WakeSlot};
@@ -100,6 +120,13 @@ pub trait UiCore<T = SurfaceFrame>: Send + 'static {
         let _ = (frame_id, outcome);
     }
 
+    /// A paced loop's pacer read frame `frame_id`'s presented reading, or
+    /// (`None`) the loop is about to end. `note` is the pacer's state after
+    /// it.
+    fn paced(&mut self, frame_id: Option<u64>, note: &PaceNote) {
+        let _ = (frame_id, note);
+    }
+
     /// The loop ends: the window closed or the host shut it down.
     fn finish(&mut self) {}
 }
@@ -112,6 +139,43 @@ pub struct FrameContext {
     /// The scheduler's decision: the frame's slot, its target refresh, its
     /// budget and its latch point.
     pub produce: Produce,
+    /// A paced frame's plan: its target, present call and m on the
+    /// stamp clock. `None` on the scheduler's slots.
+    pub pace: Option<PaceStart>,
+}
+
+/// What a paced loop's pacer knows after a reading ([`UiCore::paced`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaceNote {
+    /// How it read the frame; `None` for a frame with no presented time or
+    /// planned before the presented grid had an anchor.
+    pub reading: Option<PaceReading>,
+    /// Its counts so far: skips, probes, floor changes, replans.
+    pub counts: PaceCounts,
+    /// The floor, in refreshes after target.
+    pub floor: Option<i64>,
+    /// The reserve m it schedules with, ns.
+    pub reserve_ns: Option<i64>,
+    /// The presented grid's period and the gaps it learned it from.
+    pub grid_period_ns: u64,
+    /// See `grid_period_ns`.
+    pub grid_samples: usize,
+    /// The drawables it wants on its display.
+    pub drawables: u32,
+}
+
+impl PaceNote {
+    fn of(pacer: &Pacer, reading: Option<PaceReading>) -> Self {
+        Self {
+            reading,
+            counts: pacer.counts(),
+            floor: pacer.floor(),
+            reserve_ns: pacer.reserve().reserve_to_schedule_ns(),
+            grid_period_ns: pacer.grid().period_ns(),
+            grid_samples: pacer.grid().samples(),
+            drawables: pacer.display().map_or(0, |display| display.drawables()),
+        }
+    }
 }
 
 /// A window's swapchain, as the loop drives it. [`WindowSurface`] is the
@@ -123,19 +187,28 @@ pub trait Present: Send + 'static {
     /// Acquire the next drawable and hold it.
     fn acquire(&mut self) -> Result<(), SlotOutcome>;
 
-    /// Draw the held drawable through `encode`, then finish, submit and
-    /// present it.
+    /// Draw the held drawable through `encode`, then finish and submit it,
+    /// hold the present call until `call_at` (a paced frame's), and present
+    /// it.
     fn present(
         &mut self,
         frame_id: Option<u64>,
+        call_at: Option<Instant>,
         encode: impl FnOnce(&mut Self::Target),
     ) -> Result<Presentation, SlotOutcome>;
 
     /// Drop a held drawable without presenting it.
     fn drop_acquired(&mut self);
 
-    /// Resize to `width` by `height` device pixels.
+    /// Resize to `width` by `height` device pixels. A configure that leaves
+    /// display sync off refuses later acquires ([`SlotOutcome::NotVsynced`]).
     fn resize(&mut self, width: u32, height: u32);
+
+    /// Configure again with the drawables the pacer wants on the window's
+    /// display, when it gets one or moves; refused as `resize` is.
+    fn set_drawables(&mut self, drawables: u32) {
+        let _ = drawables;
+    }
 
     /// The swapchain's frame latency.
     fn frame_latency(&self) -> u32;
@@ -155,9 +228,10 @@ impl Present for WindowSurface {
     fn present(
         &mut self,
         frame_id: Option<u64>,
+        call_at: Option<Instant>,
         encode: impl FnOnce(&mut SurfaceFrame),
     ) -> Result<Presentation, SlotOutcome> {
-        Self::present(self, frame_id, encode)
+        Self::present(self, frame_id, call_at, encode)
     }
 
     fn drop_acquired(&mut self) {
@@ -165,7 +239,12 @@ impl Present for WindowSurface {
     }
 
     fn resize(&mut self, width: u32, height: u32) {
-        Self::resize(self, width, height);
+        // A refusal is logged, and stands in the next acquire's outcome.
+        let _refused = Self::resize(self, width, height);
+    }
+
+    fn set_drawables(&mut self, drawables: u32) {
+        let _refused = Self::set_drawables(self, drawables);
     }
 
     fn frame_latency(&self) -> u32 {
@@ -196,7 +275,17 @@ pub struct WindowLoopParts<U, P> {
     /// until the system reports it visible (macOS refuses a drawable until
     /// then).
     pub occluded: bool,
+    /// The window's display: `Some` paces every frame (module doc), `None`
+    /// keeps the scheduler's slots until a [`WindowEvent::DisplayChanged`].
+    pub display: Option<PaceDisplay>,
 }
+
+/// The pacer's work estimate until frames are measured.
+///
+/// A frame's start to its submit's return, before
+/// [`kui_frame::MIN_STAGE_COST_SAMPLES`] frames give their p95: generous
+/// for a small scene (a frame planned with too little misses its target).
+pub const PACED_WORK_SEED: Duration = Duration::from_millis(2);
 
 /// Events drained per iteration before a frame (the rest wait for the next
 /// iteration, which a full batch wakes).
@@ -237,6 +326,10 @@ where
     next_frame_id: u64,
     cost_join: StageCostJoin,
     presented: PresentedTimes,
+    /// Times every frame while it has a display (module doc).
+    pacer: Pacer,
+    /// The pacer's work estimate: each paced frame's start to its submit.
+    work: StageCostEstimator,
     #[cfg(feature = "metrics")]
     timings: Option<Arc<crate::metrics::window_timings::WindowTimings>>,
     /// The core asked for every slot at this iteration's registration read:
@@ -272,7 +365,7 @@ where
         };
         scheduler.observe(SchedulerEvent::Activity(activity));
         scheduler.observe(SchedulerEvent::Geometry);
-        Self {
+        let mut this = Self {
             core: parts.core,
             presenter: parts.presenter,
             wake: parts.wake,
@@ -289,11 +382,17 @@ where
             next_frame_id: 1,
             cost_join: StageCostJoin::new(),
             presented: PresentedTimes::new(),
+            pacer: Pacer::new(),
+            work: StageCostEstimator::new(PACED_WORK_SEED),
             #[cfg(feature = "metrics")]
             timings: None,
             #[cfg(feature = "metrics")]
             continues: false,
+        };
+        if let Some(display) = parts.display {
+            this.follow(display);
         }
+        this
     }
 
     /// Record the loop's frames and wakes in `timings` (`metrics`).
@@ -379,44 +478,126 @@ where
         {
             self.continues = matches!(flow, ControlFlow::Continue);
         }
-        let next = match self.scheduler.step(now) {
-            Decision::Produce(produce) => {
-                self.produce(&produce, now);
-                Iteration::Again
-            }
-            Decision::WaitUntil(at) => {
-                // A re-produce or a presented reading owed before `at` wakes
-                // the loop too.
-                let at = [self.retry.due(), self.presented.reading_due()]
-                    .into_iter()
-                    .flatten()
-                    .fold(at, Instant::min);
-                self.arm(at);
-                Iteration::Park
-            }
-            Decision::Idle => {
-                match [self.retry.due(), self.presented.reading_due()]
-                    .into_iter()
-                    .flatten()
-                    .min()
-                {
-                    Some(due) => self.arm(due),
-                    None => self.disarm(),
-                }
-                Iteration::Park
-            }
+        let next = if self.paced() {
+            self.paced_step(now)
+        } else {
+            self.slot_step(now)
         };
         self.sync_link();
         next
     }
 
-    /// End the loop: stop the link, drop a held drawable, tell the core.
-    /// Returns the core.
+    /// Step 7 on the scheduler's slots.
+    fn slot_step(&mut self, now: Instant) -> Iteration {
+        match self.scheduler.step(now) {
+            Decision::Produce(produce) => {
+                self.produce(&produce, now, None);
+                Iteration::Again
+            }
+            Decision::WaitUntil(at) => {
+                self.wait(Some(at));
+                Iteration::Park
+            }
+            Decision::Idle => {
+                self.wait(None);
+                Iteration::Park
+            }
+        }
+    }
+
+    /// Step 7 under the pacer: the frame the pending demand wants starts
+    /// when the pacer says, aimed at its target refresh.
+    fn paced_step(&mut self, now: Instant) -> Iteration {
+        let Some(due) = self.scheduler.paced_due(now) else {
+            self.wait(None);
+            return Iteration::Park;
+        };
+        if due > now {
+            self.wait(Some(due));
+            return Iteration::Park;
+        }
+        let work = self.work.p95();
+        let work_ns = u64::try_from(work.as_nanos()).unwrap_or(u64::MAX);
+        match self.pacer.decide(stamp_ns(now), work_ns) {
+            PaceDecision::Start(start) => {
+                let at = |ns| instant_from_stamp_ns(ns).unwrap_or(now);
+                let produce = self.scheduler.produce_paced(
+                    now,
+                    PacedFrame {
+                        target: at(start.target_ns),
+                        call: at(start.call_ns),
+                        period: Duration::from_nanos(start.period_ns),
+                        work,
+                        reserve: Duration::from_nanos(start.reserve_ns.max(0).unsigned_abs()),
+                    },
+                );
+                self.produce(&produce, now, Some(start));
+                Iteration::Again
+            }
+            PaceDecision::WaitUntil(ns) => {
+                self.wait(Some(instant_from_stamp_ns(ns).unwrap_or(now)));
+                Iteration::Park
+            }
+            // Every frame the pacer starts is called or abandoned before
+            // `produce` returns, so this is not reached; were it, the gate
+            // opens and the next iteration decides again.
+            PaceDecision::WaitForPresent => {
+                self.pacer.abandon();
+                Iteration::Again
+            }
+            // `paced` saw a display with a period.
+            PaceDecision::NoDisplay => self.slot_step(now),
+        }
+    }
+
+    /// Park until `at`, or until a re-produce or a presented reading owed
+    /// before it is due; with neither, park until a wake.
+    fn wait(&mut self, at: Option<Instant>) {
+        let due = [at, self.retry.due(), self.presented.reading_due()]
+            .into_iter()
+            .flatten()
+            .min();
+        match due {
+            Some(due) => self.arm(due),
+            None => self.disarm(),
+        }
+    }
+
+    /// End the loop: stop the link, drop a held drawable, give a paced
+    /// core the pacer's last state, tell the core. Returns the core.
     pub fn finish(mut self) -> U {
         self.link.stop();
         self.presenter.drop_acquired();
+        if self.paced() {
+            self.core.paced(None, &PaceNote::of(&self.pacer, None));
+        }
         self.core.finish();
         self.core
+    }
+
+    /// The pacer times the frames: the window has a display with a period.
+    fn paced(&self) -> bool {
+        self.pacer
+            .display()
+            .is_some_and(|display| display.period_ns > 0)
+    }
+
+    /// The window is on `display`: the pacer follows it (a new display or
+    /// rate resets its grid), the layer is configured with its drawables,
+    /// and the scheduler's period, the link's, and the presented depth and
+    /// reserve follow it too.
+    fn follow(&mut self, display: PaceDisplay) {
+        if self.pacer.display() == Some(display) {
+            return;
+        }
+        let drawables = self.pacer.follow(display);
+        self.presenter.set_drawables(drawables);
+        if display.period_ns > 0 {
+            let period = Duration::from_nanos(display.period_ns);
+            self.scheduler.observe(SchedulerEvent::Period(period));
+            self.link.set_period(period);
+        }
+        self.presented.restart();
     }
 
     /// Drain a bounded, coalesced batch of window events. `false` when every
@@ -501,9 +682,16 @@ where
                 self.link.set_period(*interval);
                 // Another refresh rate is another display, or a mode change
                 // on this one: the depth and the reserve learned so far
-                // belong to the old one.
+                // belong to the old one, and so does the pacer's grid.
                 self.presented.restart();
+                if let Some(display) = self.pacer.display() {
+                    self.follow(PaceDisplay {
+                        period_ns: u64::try_from(interval.as_nanos()).unwrap_or(u64::MAX),
+                        ..display
+                    });
+                }
             }
+            WindowEvent::DisplayChanged { display } => self.follow(*display),
             WindowEvent::Input(input) => {
                 match input {
                     InputEvent::WindowFocusGained { .. } => self.set_key(true),
@@ -607,8 +795,10 @@ where
         }
     }
 
-    /// Build, acquire, encode and present one frame.
-    fn produce(&mut self, produce: &Produce, now: Instant) {
+    /// Build, acquire, encode and present one frame; a paced one (`pace`)
+    /// has its present call held to the pacer's instant, and its call or
+    /// its failure goes back to the pacer.
+    fn produce(&mut self, produce: &Produce, now: Instant, pace: Option<PaceStart>) {
         let frame_id = self.next_frame_id;
         self.next_frame_id += 1;
         let info = produce.info;
@@ -620,8 +810,11 @@ where
         let context = FrameContext {
             frame_id,
             produce: *produce,
+            pace,
         };
         if !self.core.build(&context) {
+            // The pacer's target goes unused, and is not planned again.
+            self.pacer.abandon();
             // A clean frame reports no `Completed`: the scheduler counts it
             // as published, so it keeps its slot and cannot spin.
             #[cfg(feature = "metrics")]
@@ -652,9 +845,10 @@ where
         let acquired = self.clock.now();
         record.set_stamp(FrameStage::Acquired, acquired);
         let core = &mut self.core;
+        let call_at = pace.and_then(|pace| instant_from_stamp_ns(pace.call_ns));
         let presentation = match self
             .presenter
-            .present(Some(frame_id), |target| core.encode(target))
+            .present(Some(frame_id), call_at, |target| core.encode(target))
         {
             Ok(presentation) => presentation,
             Err(outcome) => {
@@ -667,6 +861,12 @@ where
         record.set_stamp(FrameStage::PresentCalled, presentation.present_called);
         record.outcome = FrameOutcome::Submitted;
         record.set_presented_lower_bound();
+        if pace.is_some() {
+            self.pacer
+                .on_present_called(frame_id, stamp_ns(presentation.present_called));
+            self.work
+                .record(presentation.submitted.saturating_duration_since(now));
+        }
         // A present succeeded: the screen is current, so a retry still owed
         // is moot and the failure run is over (H-3).
         self.retry.reset();
@@ -712,8 +912,9 @@ where
         }
     }
 
-    /// A frame built but not presented.
+    /// A frame built but not presented. Its pacer target goes unused.
     fn skipped(&mut self, frame_id: u64, outcome: SlotOutcome, record: &mut FrameTimings) {
+        self.pacer.abandon();
         record.outcome = if outcome == SlotOutcome::Occluded {
             FrameOutcome::SkippedOccluded
         } else {
@@ -759,11 +960,13 @@ where
     /// newest exact one, and a new learned reserve, to the scheduler. The
     /// burst's timed read, once due at `now`, is spent.
     fn settle_presented(&mut self, now: Instant) {
+        let paced = self.paced();
         let Self {
             presenter,
             presented,
             core,
             scheduler,
+            pacer,
             ..
         } = self;
         #[cfg(feature = "metrics")]
@@ -776,6 +979,10 @@ where
                 return;
             };
             core.presented(frame_id, reading.at);
+            if paced {
+                let read = pacer.on_reading(frame_id, reading.at.map(stamp_ns));
+                core.paced(Some(frame_id), &PaceNote::of(pacer, read));
+            }
             #[cfg(feature = "metrics")]
             if let Some(timings) = timings {
                 use kui_frame::timings::DrawableReading;
@@ -1126,7 +1333,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use kui_frame::link_thread::LinkControl;
-    use kui_frame::{Clock, LinkSink, LinkTick, ManualClock, SlotOutcome};
+    use kui_frame::{Clock, LinkSink, LinkTick, ManualClock, RefreshKind, SlotOutcome};
     use parking_lot::Mutex;
 
     use super::*;
@@ -1136,6 +1343,25 @@ mod tests {
     use crate::input::EventTimestamp;
 
     const PERIOD: Duration = Duration::from_micros(8_333);
+
+    /// The 165 Hz DELL: fixed and fast, three drawables.
+    const DELL: PaceDisplay = PaceDisplay {
+        id: 2,
+        period_ns: 6_060_606,
+        kind: RefreshKind::Fixed,
+    };
+
+    /// The 75 Hz LG: fixed, two drawables.
+    const LG: PaceDisplay = PaceDisplay {
+        id: 3,
+        period_ns: 13_333_333,
+        kind: RefreshKind::Fixed,
+    };
+
+    /// A stamp as an instant.
+    fn at(ns: u64) -> Instant {
+        instant_from_stamp_ns(ns).expect("a stamp")
+    }
 
     /// What the loop asked of its link.
     #[derive(Debug, Default)]
@@ -1172,6 +1398,9 @@ mod tests {
     /// the test's clock. `fail` makes the next acquires fail; each of the
     /// next `slow_acquires` acquires blocks a period and a half, as Fifo's
     /// does when both drawables are queued, so the frame outlasts its slot.
+    /// A paced frame's present call is held to its instant: the clock moves
+    /// there. `calls` holds each present's instant, `drawables` each count
+    /// the loop configured.
     struct FakePresenter {
         clock: Arc<ManualClock>,
         next_drawable: u64,
@@ -1179,6 +1408,8 @@ mod tests {
         slow_acquires: u32,
         presented: Vec<u64>,
         readings: Vec<DrawablePresented>,
+        calls: Vec<Option<Instant>>,
+        drawables: Vec<u32>,
     }
 
     impl Present for FakePresenter {
@@ -1198,16 +1429,22 @@ mod tests {
         fn present(
             &mut self,
             frame_id: Option<u64>,
+            call_at: Option<Instant>,
             encode: impl FnOnce(&mut ()),
         ) -> Result<Presentation, SlotOutcome> {
             encode(&mut ());
+            let submitted = self.clock.now();
+            if let Some(call) = call_at {
+                self.clock.set(call.max(submitted));
+            }
+            self.calls.push(call_at);
             let at = self.clock.now();
             self.presented.push(frame_id.unwrap_or(0));
             let drawable_id = self.next_drawable;
             self.next_drawable += 1;
             Ok(Presentation {
-                encoded: at,
-                submitted: at,
+                encoded: submitted,
+                submitted,
                 present_called: at,
                 drawable_id: Some(drawable_id),
                 gpu_cost: GpuCostSample::Unmeasured,
@@ -1218,6 +1455,10 @@ mod tests {
         fn drop_acquired(&mut self) {}
 
         fn resize(&mut self, _width: u32, _height: u32) {}
+
+        fn set_drawables(&mut self, drawables: u32) {
+            self.drawables.push(drawables);
+        }
 
         fn frame_latency(&self) -> u32 {
             1
@@ -1241,16 +1482,24 @@ mod tests {
 
     impl Rig {
         fn new(occluded: bool) -> Self {
-            Self::with(occluded, |window_loop| window_loop)
+            Self::with(occluded, None, |window_loop| window_loop)
+        }
+
+        /// A visible window on `display`: its frames are paced.
+        fn paced(display: PaceDisplay) -> Self {
+            Self::with(false, Some(display), |window_loop| window_loop)
         }
 
         /// A rig whose loop `wrap` finishes making (`with_timings`).
         fn with(
             occluded: bool,
+            display: Option<PaceDisplay>,
             wrap: impl FnOnce(
                 WindowLoop<StubCore, FakePresenter>,
             ) -> WindowLoop<StubCore, FakePresenter>,
         ) -> Self {
+            // The pacer's stamps count from the epoch: take it first.
+            kui_frame::timings::timing_epoch();
             let clock = Arc::new(ManualClock::new(Instant::now()));
             let link = Arc::new(Mutex::new(LinkLog::default()));
             let wake = WakeSlot::new();
@@ -1266,12 +1515,15 @@ mod tests {
                         slow_acquires: 0,
                         presented: Vec::new(),
                         readings: Vec::new(),
+                        calls: Vec::new(),
+                        drawables: Vec::new(),
                     },
                     wake: Arc::clone(&wake),
                     events: events_rx,
                     link: Box::new(FakeLink(Arc::clone(&link))),
                     period: PERIOD,
                     occluded,
+                    display,
                 },
                 Box::new(SharedClock(Arc::clone(&clock))),
             );
@@ -1298,6 +1550,23 @@ mod tests {
 
         fn presented(&self) -> &[u64] {
             &self.window_loop.presenter.presented
+        }
+
+        /// Under the pacer: a pointer move, and the frame the loop makes for
+        /// it, firing the instants it arms. Returns the frame's plan.
+        fn paced_frame(&mut self, x: f32) -> PaceStart {
+            let before = self.presented().len();
+            self.pointer(x);
+            self.settle();
+            for _ in 0..4 {
+                if self.presented().len() > before {
+                    break;
+                }
+                self.fire_armed();
+                self.settle();
+            }
+            assert_eq!(self.presented().len(), before + 1, "one paced frame");
+            self.window_loop.core().last_pace().expect("a paced frame")
         }
 
         fn reading(&mut self, drawable_id: u64, at: Instant) {
@@ -1359,6 +1628,121 @@ mod tests {
             (core.built(), core.encoded(), core.presented_calls()),
             (1, 1, 1)
         );
+        assert_eq!(core.last_pace(), None, "no display: the scheduler's slots");
+        assert_eq!(rig.window_loop.presenter.calls, [None], "and no held call");
+    }
+
+    /// Under the pacer, a frame starts when the pacer says, aims at its
+    /// target refresh, and its present call is held to the pacer's
+    /// instant: the first frame at once, the next at the start the loop
+    /// armed on the link, its work estimate before its call, and more than
+    /// half a period after the previous target.
+    #[test]
+    fn a_paced_frame_starts_and_is_called_when_the_pacer_says() {
+        let mut rig = Rig::paced(DELL);
+        let opened = rig.clock.now();
+        rig.settle();
+        assert_eq!(rig.presented(), &[1]);
+        let first = rig.window_loop.core().last_pace().expect("a paced frame");
+        let call = at(first.call_ns);
+        assert_eq!(call, opened + PACED_WORK_SEED, "called its work after it");
+        assert_eq!(rig.window_loop.presenter.calls, [Some(call)]);
+        assert_eq!(rig.clock.now(), call, "the call was held to its instant");
+        let second_at = rig.clock.now();
+        rig.pointer(10.0);
+        rig.settle();
+        assert_eq!(rig.presented(), &[1], "the next frame waits for its start");
+        let start = rig.link.lock().armed.expect("its start is armed");
+        assert!(start > second_at);
+        rig.fire_armed();
+        rig.settle();
+        assert_eq!(rig.presented(), &[1, 2]);
+        let second = rig.window_loop.core().last_pace().expect("a paced frame");
+        assert_eq!(
+            stamp_ns(start),
+            second.call_ns - 2_000_000,
+            "start = call - work"
+        );
+        assert!(second.target_ns > first.target_ns + DELL.period_ns / 2);
+        assert_eq!(rig.window_loop.presenter.calls[1], Some(at(second.call_ns)));
+        assert_eq!(rig.window_loop.core().events(), 1, "the move was taken");
+    }
+
+    /// Each presented reading of a paced frame feeds its pacer: the grid
+    /// anchors and learns its period from the gaps, the frames planned on
+    /// it are judged (the floor, the startup probe), and the core sees each
+    /// note.
+    #[test]
+    fn presented_readings_feed_the_pacer() {
+        let mut rig = Rig::paced(DELL);
+        rig.settle();
+        let first = rig.window_loop.core().last_pace().expect("a paced frame");
+        rig.reading(1, at(first.target_ns));
+        for drawable in 2..=8_u64 {
+            let pace = rig.paced_frame(drawable as f32);
+            // Each lands on its target.
+            rig.reading(drawable, at(pace.target_ns));
+        }
+        rig.settle();
+        let (frame, note) = rig.window_loop.core().last_note().expect("a note");
+        assert_eq!(frame, Some(8));
+        assert_eq!(note.floor, Some(0), "{note:?}");
+        assert!(note.grid_samples > 0, "{note:?}");
+        assert_eq!(note.reading.map(|read| read.late), Some(0));
+        assert!(note.counts.startup_probes >= 1, "{note:?}");
+        assert_eq!(note.drawables, 3);
+        let core = rig.window_loop.finish();
+        assert_eq!(
+            core.last_note().map(|(frame, _)| frame),
+            Some(None),
+            "the end"
+        );
+    }
+
+    /// The layer takes the drawables the pacer wants on the window's
+    /// display (three on the 165 Hz DELL, two on the 75 Hz LG), configured
+    /// again on every move or rate change; a move or a rate change resets
+    /// the pacer's grid and gives the scheduler the new period.
+    #[test]
+    fn a_display_move_or_rate_change_resets_the_pacer_and_the_drawables() {
+        let mut rig = Rig::paced(DELL);
+        assert_eq!(rig.window_loop.presenter.drawables, [3]);
+        rig.settle();
+        let first = rig.window_loop.core().last_pace().expect("a paced frame");
+        rig.reading(1, at(first.target_ns));
+        rig.paced_frame(1.0);
+        assert!(rig.window_loop.pacer.grid().anchor_ns().is_some());
+        rig.events
+            .send(WindowEvent::DisplayChanged { display: LG })
+            .expect("queued");
+        rig.settle();
+        assert_eq!(rig.window_loop.presenter.drawables, [3, 2]);
+        assert_eq!(rig.window_loop.pacer.display(), Some(LG));
+        assert_eq!(rig.window_loop.pacer.grid().anchor_ns(), None, "a new grid");
+        assert_eq!(
+            rig.window_loop.scheduler.config().period,
+            Duration::from_nanos(LG.period_ns)
+        );
+        rig.events
+            .send(WindowEvent::DisplayChanged { display: LG })
+            .expect("queued");
+        rig.settle();
+        assert_eq!(rig.window_loop.presenter.drawables.len(), 2, "no change");
+        let sixty = Duration::from_nanos(16_666_667);
+        rig.events
+            .send(WindowEvent::FrameIntervalChanged { interval: sixty })
+            .expect("queued");
+        rig.settle();
+        assert_eq!(
+            rig.window_loop
+                .pacer
+                .display()
+                .map(|display| display.period_ns),
+            Some(16_666_667)
+        );
+        assert_eq!(rig.window_loop.presenter.drawables, [3, 2, 2]);
+        let pace = rig.paced_frame(2.0);
+        assert_eq!(pace.period_ns, 16_666_667, "planned on the new rate");
     }
 
     /// A covered window builds nothing until it is reported visible; the
@@ -1553,7 +1937,7 @@ mod tests {
         use crate::window::WindowId;
 
         let timings = Arc::new(WindowTimings::new(WindowId::next(), PERIOD, 16));
-        let mut rig = Rig::with(false, |window_loop| {
+        let mut rig = Rig::with(false, None, |window_loop| {
             window_loop.with_timings(Arc::clone(&timings))
         });
         rig.settle();

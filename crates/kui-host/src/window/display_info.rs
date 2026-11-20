@@ -262,6 +262,27 @@ impl WindowDisplay {
     }
 }
 
+impl WindowDisplay {
+    /// The display as the window loop's pacer reads it
+    /// ([`kui_frame::Pacer::follow`]): its id, native period, and whether
+    /// its rate varies (ProMotion, Adaptive-Sync) or is fixed. `None` when
+    /// the period is unknown.
+    #[must_use]
+    pub fn pace_display(&self) -> Option<kui_frame::PaceDisplay> {
+        let period_ns = u64::try_from(self.info.native_period()?.as_nanos()).ok()?;
+        let kind = if self.info.is_variable_refresh() {
+            kui_frame::RefreshKind::Adaptive
+        } else {
+            kui_frame::RefreshKind::Fixed
+        };
+        Some(kui_frame::PaceDisplay {
+            id: self.id,
+            period_ns,
+            kind,
+        })
+    }
+}
+
 /// Store `info` as a window's cached display when a field changed. Returns
 /// whether it did.
 pub fn cache_display_info(cached: &RefCell<Option<DisplayInfo>>, info: DisplayInfo) -> bool {
@@ -352,6 +373,41 @@ mod tests {
             Some(kui_frame::vsync::rate::period_of_hz(60))
         );
         assert_eq!(rate_only(None).native_period(), None);
+    }
+
+    /// The pacer's view of a display: the 165 Hz DELL is fixed and fast
+    /// (three drawables), the 75 Hz LG fixed (two), the ProMotion panel
+    /// adaptive (two); a display with no known rate has none.
+    #[test]
+    fn the_pacer_reads_a_displays_id_period_and_kind() {
+        use kui_frame::{PaceDisplay, RefreshKind};
+
+        let on = |id, info| WindowDisplay {
+            id,
+            uuid: None,
+            info,
+        };
+        let dell = on(2, display(165, 165, false)).pace_display();
+        assert_eq!(
+            dell,
+            Some(PaceDisplay {
+                id: 2,
+                period_ns: 6_060_606,
+                kind: RefreshKind::Fixed,
+            })
+        );
+        assert_eq!(dell.map(|d| d.drawables()), Some(3));
+        let lg = on(3, display(75, 75, false)).pace_display();
+        assert_eq!(
+            lg.map(|d| (d.kind, d.drawables())),
+            Some((RefreshKind::Fixed, 2))
+        );
+        let panel = on(1, display(120, 10, true)).pace_display();
+        assert_eq!(
+            panel.map(|d| (d.id, d.kind, d.drawables())),
+            Some((1, RefreshKind::Adaptive, 2))
+        );
+        assert_eq!(on(4, rate_only(None)).pace_display(), None);
     }
 
     #[test]
