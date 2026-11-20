@@ -19,11 +19,12 @@ metrics = ["kui-render/metrics"]
 # The first-light demo (`kui-first-light`, macOS): a winit window drawn
 # through kui-render, its frames run by kui-host's window loop
 # (`WindowLoop`) on kui-frame's link and scheduler. The only feature that
-# reaches the window and frame crates (the leaf-dependency gate that
+# reaches the frame crate and winit directly (the leaf-dependency gate that
 # exempted it by name was deleted with kui-test; none replaces it yet).
+# kui-host itself is a normal dependency: the timing check's `host/`
+# workloads step its window loop headless.
 first-light = [
     "dep:kui-frame",
-    "dep:kui-host",
     "dep:winit",
     "dep:objc2-app-kit-03",
 ]
@@ -34,6 +35,9 @@ anyhow.workspace = true
 clap.workspace = true
 # The allocation and CPU counters, shared with kui-ab.
 kui-counters.workspace = true
+# The timing check's `host/` workloads: the window loop on the stub core,
+# stepped by the headless driver (`testing`), with no window and no GPU.
+kui-host = { workspace = true, features = ["testing"] }
 kui-perf-schema.workspace = true
 kui-records.workspace = true
 kui-render.workspace = true
@@ -48,7 +52,6 @@ serde_json.workspace = true
 wgpu.workspace = true
 # First light only.
 kui-frame = { workspace = true, optional = true }
-kui-host = { workspace = true, optional = true }
 winit = { workspace = true, optional = true }
 
 # The whole-submit bracket: empty sentinel command buffers on wgpu's Metal
