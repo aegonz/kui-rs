@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{Mirror, busy_pass, root_row};
-use kui_records::{FrameDelta, Paint, QuadRec, RowIndex, flags};
-use kui_render::DeviceOptions;
+use kui_records::{FrameDelta, Paint, QuadRec, RowIndex, SegmentId, flags};
+use kui_render::{DeviceOptions, RetainedTarget};
 use kui_types::Color;
 
 const SIZE: u32 = 1024;
@@ -178,4 +178,76 @@ fn device_lost_stops_writes() {
         window.counters().upload.writes_refused > refused,
         "the rewrite was refused, not written through a dead pointer"
     );
+}
+
+/// Two overlapping translucent quads, segment 0 keyed `keys[0]` and
+/// segment 1 `keys[1]`: which draws over the other is the order list.
+fn two_quads(keys: [u64; 2]) -> Mirror {
+    let quad = |rect, color| {
+        vec![
+            QuadRec::new(rect, Paint::Literal(color), RowIndex::ZERO)
+                .with_common_flags(flags::SNAP),
+        ]
+    };
+    Mirror {
+        segments: vec![
+            quad([100.0, 100.0, 600.0, 600.0], Color::rgba(220, 20, 60, 160)),
+            quad([300.0, 300.0, 800.0, 800.0], Color::rgba(10, 200, 120, 160)),
+        ],
+        keys: keys.to_vec(),
+        palette: Vec::new(),
+        root: root_row(1.0, 0.0, 0.0),
+    }
+}
+
+/// An order list rebuilt while the GPU still runs a frame reading each of
+/// the other ring regions is staged into the oldest, never written in
+/// place under the frame that reads it: with a busy pass holding the
+/// first, four frames in a row swap the quads' order, each drawn into its
+/// own target, and each target holds its own frame's order.
+#[test]
+fn order_list_never_lands_in_a_running_frame() {
+    let shared = common::shared();
+    let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
+    let orders = [[1, 0], [0, 1]];
+    let expected: Vec<Vec<u8>> = orders
+        .iter()
+        .map(|&keys| {
+            let (mut window, target) = common::window(&shared, SIZE, SIZE);
+            window.apply(&two_quads(keys).full());
+            window.render_full(&target);
+            target.read_pixels(&shared)
+        })
+        .collect();
+    // The positive control: the two orders differ.
+    assert!(expected[0] != expected[1]);
+    let (mut window, first) = common::window(&shared, SIZE, SIZE);
+    window.apply(&two_quads(orders[0]).full());
+    window.render_full(&first);
+    assert_eq!(first.read_pixels(&shared), expected[0], "idle");
+    let targets: Vec<RetainedTarget> = (0..4)
+        .map(|_| RetainedTarget::new(&shared, SIZE, SIZE))
+        .collect();
+    for (frame, target) in targets.iter().enumerate() {
+        let keys = orders[(frame + 1) % 2];
+        let mut delta = FrameDelta::new();
+        for (index, key) in keys.into_iter().enumerate() {
+            delta.set_order_key(SegmentId::new(index as u32, 0).expect("small"), key);
+        }
+        window.apply(&delta);
+        let report = if frame == 0 {
+            window.render_full_after(target, |encoder| busy_pass(encoder, &busy, target))
+        } else {
+            window.render_full(target)
+        };
+        assert!(report.lists_built, "frame {frame}");
+    }
+    let staged = window.counters().encode.order_staged;
+    for (frame, target) in targets.iter().enumerate() {
+        assert!(
+            target.read_pixels(&shared) == expected[(frame + 1) % 2],
+            "frame {frame} drew another frame's order ({staged} staged)"
+        );
+    }
+    assert!(staged > 0, "the fourth frame's list was staged");
 }

@@ -1,10 +1,14 @@
 //! The list scene `ui/list`: a scrolling list under translucent panels.
 //!
-//! It draws over the retained target at scale 2; its 2,000-row size is the
-//! plan's `ui/list_2k`. Every row is a segment in the scroll row's content with three runs of
-//! interleaved kinds: its background quad, four lines (three icon strokes
-//! and an underline) and its border quad. Rows are [`PITCH`] points apart
-//! with a 2 pt gap, so no two overlap. Twenty translucent panels (a quad,
+//! It draws over the retained target at scale 2, at 2,000 rows (the size
+//! the encode bars are set for) or 200. Every row is a segment in the
+//! scroll row's content with three runs of interleaved kinds: its
+//! background quad, four lines (three icon strokes and an underline) and
+//! its border quad. Rows are [`PITCH`] points apart with a 2 pt gap, so no
+//! two overlap. The gap matters: footprints are padded and touching ones
+//! overlap, so rows 2 device pixels apart or less (flush rows, or this
+//! scene at scale 1) chain their layers, two a row, and the draws grow
+//! with the rows. Twenty translucent panels (a quad,
 //! four lines and a border quad each) lie on the rows in five bands of
 //! four, each about 36 rows tall; a panel overlaps the panels beside it, so
 //! each band's panels chain their layers, and no band touches another. At

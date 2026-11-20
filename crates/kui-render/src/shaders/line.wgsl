@@ -46,8 +46,8 @@ struct LineOut {
     // On, off, on, off; all 0 for a solid line.
     @location(3) @interpolate(flat) dashes: vec4<f32>,
     @location(4) @interpolate(flat) cap: u32,
-    // The row's device clip box.
-    @location(5) @interpolate(flat) clip: vec4<f32>,
+    // The row whose clip box the strip crosses, or KUI_NO_CLIP.
+    @location(5) @interpolate(flat) clip_row: u32,
 }
 
 fn line_nothing() -> LineOut {
@@ -173,7 +173,7 @@ fn line_vertex(vertex: u32, record: u32) -> LineOut {
     let v = mix(v_span.x, v_span.y, corner.y);
     var out: LineOut;
     out.position = kui_to_clip(origin + u_axis * u + v_axis * v);
-    out.clip = row.clip_box;
+    out.clip_row = kui_clip_row(middle, reach, row.clip_box, line.row);
     out.color = kui_paint(line.color, (line.flags & FLAG_LIT0) != 0u) * row.opacity;
     out.frame = vec4(origin, u_cov);
     out.shape = vec4(v_cov, len, half);
@@ -218,7 +218,7 @@ fn line_dash(
 
 @fragment
 fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
-    return line_shade(in) * kui_clip_cover(in.position.xy, in.clip);
+    return line_shade(in) * kui_clip_share(in.position.xy, in.clip_row);
 }
 
 // The line's premultiplied colour at the pixel, unclipped.
