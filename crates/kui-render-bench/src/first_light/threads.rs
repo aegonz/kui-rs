@@ -1,5 +1,5 @@
-//! First light's per-thread CPU table (counsel 2026-11-20 §4.3): the
-//! process's CPU in a run, split by thread, as a share of one core.
+//! First light's per-thread CPU table: the process's CPU in a run, split
+//! by thread, as a share of one core.
 //!
 //! Two censuses of the process's threads, each thread's user and system
 //! time with its name and its system-wide id: one on the frame thread right
@@ -10,7 +10,9 @@
 //! - `frame`: the thread that took the first census (kui-host's frame
 //!   thread, which builds, encodes and presents every frame and waits for
 //!   each start and present call);
-//! - `link`: the display link's thread ([`LINK_THREAD`]);
+//! - `link`: the display link's threads ([`is_link_thread`]: kui-frame's
+//!   link thread, the view link's run loop that delivers its ticks, and
+//!   the CoreVideo link's control thread);
 //! - `main`: the thread that took the last census (winit's main thread:
 //!   AppKit's events and the window's reads);
 //! - `metal`: threads whose name holds `metal` (any case);
@@ -29,8 +31,14 @@
 
 use serde::Serialize;
 
-/// The display link thread's name (kui-frame's global link thread).
-pub const LINK_THREAD: &str = "kui-link";
+/// Whether a thread is one of the display link's.
+///
+/// They are `kui-link` (kui-frame's link thread: starts, stops and
+/// deadlines), `kui-link-rl` (the run loop a view display link ticks on)
+/// and `kui-cv-ctl` (a CoreVideo link's control thread).
+pub fn is_link_thread(name: &str) -> bool {
+    name.starts_with("kui-link") || name == "kui-cv-ctl"
+}
 
 /// One thread's CPU time at a census.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,7 +129,7 @@ impl CpuTable {
                 Group::Frame
             } else if thread.id == last.taker {
                 Group::Main
-            } else if thread.name == LINK_THREAD {
+            } else if is_link_thread(&thread.name) {
                 Group::Link
             } else if thread.name.to_ascii_lowercase().contains("metal") {
                 Group::Metal
@@ -382,10 +390,12 @@ mod tests {
                 thread(8, "kui-link", 10_000_000),
                 thread(9, "", 5_000_000),
                 thread(10, "com.Metal.Thing", 0),
+                thread(13, "kui-link-rl", 1_000_000),
+                thread(12, "com.apple.NSEventThread", 0),
             ],
         };
-        // One second later: thread 9 ended and 11 is new; 30 ms ran on
-        // threads gone by the last census.
+        // One second later: thread 9 ended and 11 and 14 are new; 50 ms ran
+        // on threads gone by the last census.
         let last = Census {
             at_ns: 2_000_000_000,
             taker: 1,
@@ -396,7 +406,9 @@ mod tests {
                 thread(8, "kui-link", 20_000_000),
                 thread(10, "com.Metal.Thing", 40_000_000),
                 thread(11, "", 60_000_000),
-                thread(12, "com.apple.NSEventThread", 0),
+                thread(12, "com.apple.NSEventThread", 3_000_000),
+                thread(13, "kui-link-rl", 6_000_000),
+                thread(14, "kui-cv-ctl", 2_000_000),
             ],
         };
         let table = CpuTable::of(&first, &last).expect("a table");
@@ -405,12 +417,12 @@ mod tests {
         assert_eq!(table.wall_ns, 1_000_000_000);
         assert!(close(s.frame, 10.0), "{s:?}");
         assert!(close(s.main, 3.0), "{s:?}");
-        assert!(close(s.link, 1.0), "{s:?}");
+        assert!(close(s.link, 1.7), "{s:?}");
         assert!(close(s.metal, 4.0), "{s:?}");
         assert!(close(s.dispatch, 6.0), "{s:?}");
-        assert!(close(s.named, 0.0), "{s:?}");
+        assert!(close(s.named, 0.3), "{s:?}");
         assert!(close(s.process, 30.0), "{s:?}");
-        assert!(close(s.exited, 30.0 - 24.0), "{s:?}");
+        assert!(close(s.exited, 30.0 - 25.0), "{s:?}");
         let order: Vec<(u64, Group)> = table.threads.iter().map(|r| (r.id, r.group)).collect();
         assert_eq!(
             order,
@@ -420,6 +432,9 @@ mod tests {
                 (10, Group::Metal),
                 (1, Group::Main),
                 (8, Group::Link),
+                (13, Group::Link),
+                (12, Group::Named),
+                (14, Group::Link),
             ]
         );
         assert!(CpuTable::of(&last, &first).is_none());

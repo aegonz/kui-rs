@@ -81,8 +81,8 @@
 //!
 //!    A frame presented more than [`IDLE_GAP_PERIODS`] refreshes after the
 //!    one before it came after idle: where it lands is the display's idle
-//!    path, which no m fixes and no stream of frames shares (in the PACE-2
-//!    window, 10 s of frames 250 ms apart took the DELL's m from 1.5 to
+//!    path, which no m fixes and no stream of frames shares (on the DELL,
+//!    10 s of frames 250 ms apart read that way took m from 1.5 to
 //!    3.66 ms, a step up for 10 minutes each). Once the key's phase is
 //!    learned the reserve does not read it ([`Landing::Off`], as a queued
 //!    frame); before that it does, so a window whose frames all come after
@@ -1454,8 +1454,8 @@ mod tests {
     }
 
     /// Frames 250 ms apart on the DELL for 10 s, most landing a refresh
-    /// deeper than the first (session PACE-2's idle window): m stays where
-    /// the first judged frame taught the phase. Read by the reserve, each
+    /// deeper than the first (as the DELL's frames after idle did on
+    /// glass): m stays where the first judged frame taught the phase. Read by the reserve, each
     /// deeper frame after a cleaner one was a reserve miss, m 1.5 → 3.66 ms.
     #[test]
     fn m_does_not_rise_over_10_s_of_frames_250_ms_apart() {
@@ -1636,9 +1636,6 @@ mod tests {
         assert!(sim.last_late(150).iter().all(|&late| late == 1));
     }
 
-    /// A startup queue of any depth drains: each startup probe that
-    /// lowers the reading is followed by another, and two in a row that
-    /// change nothing end them. A queue d deep costs d + 2 probes.
     /// Frames 250 ms apart on the DELL, each landing a refresh deeper
     /// than a steady frame: each reading above the floor sets a skip, and
     /// once the floor is the idle frames' own, probes come due. None is
@@ -1695,6 +1692,9 @@ mod tests {
         assert_eq!(steady.pacer.counts().floor_rises, 1);
     }
 
+    /// A startup queue of any depth drains: each startup probe that
+    /// lowers the reading is followed by another, and two in a row that
+    /// change nothing end them. A queue d deep costs d + 2 probes.
     #[test]
     fn a_startup_queue_drains_however_deep() {
         for deep in 0..=3 {
