@@ -12,33 +12,30 @@ use std::time::Duration;
 use winit::window::Window;
 
 use super::WindowId;
-use crate::accessibility::AccessKitWinitAdapter;
 use crate::app::host_calls::HostCallCell;
 use crate::event::WindowEventTx;
-use crate::window::DisplayInfo;
+use crate::window::display_info::DisplayInfo;
 
 /// An entry in the window manager containing a window and its event channel.
 ///
 /// `WindowEntry` is minimal - it only holds what's needed for event routing
-/// on the main thread. No rendering resource lives there: the container is
-/// the window's `WindowTask`'s, on the window's UI thread, and the surface
-/// and renderer are its render thread's.
+/// on the main thread. No rendering resource lives there: the surface and
+/// the core are the window loop's, on the window's frame thread.
 ///
 /// # Architecture
 ///
 /// ```text
-/// Main Thread                         UI Thread (one per window)
+/// Main Thread                         Frame thread (one per window)
 /// ┌─────────────────────────┐        ┌─────────────────────────────────┐
-/// │ WindowEntry             │        │ WindowTask                      │
-/// │ ├── window: Arc<Window> │        │ ├── container: ViewContainer    │
+/// │ WindowEntry             │        │ WindowLoop                      │
+/// │ ├── window: Arc<Window> │        │ ├── core: UiCore                │
 /// │ ├── event_tx ───────────────────►│ ├── event_rx                    │
-/// │ │   (fire & forget)     │        │ ├── host_calls (writes)         │
-/// │ └── host_calls ◄─────────────────│ └── render thread handle        │
-/// │     (taken, then made)  │        │     (surface and renderer live  │
-/// └─────────────────────────┘        │      on the render thread)      │
-///                                    └─────────────────────────────────┘
+/// │ │   (fire & forget)     │        │ ├── host_calls (the core writes)│
+/// │ └── host_calls ◄─────────────────│ └── surface                     │
+/// │     (taken, then made)  │        │                                 │
+/// └─────────────────────────┘        └─────────────────────────────────┘
 /// ```
-pub(crate) struct WindowEntry {
+pub struct WindowEntry {
     /// The winit window handle wrapped in an `Arc` for shared ownership.
     pub window: Arc<Window>,
 
@@ -56,9 +53,6 @@ pub(crate) struct WindowEntry {
     /// `HostWake::HostCalls`; the host takes and makes them.
     pub host_calls: Arc<HostCallCell>,
 
-    /// AccessKit platform adapter for this window.
-    pub accessibility_adapter: AccessKitWinitAdapter,
-
     /// The display this window was last read on: it debounces the
     /// `kui::display` log line, and the period seed (S-06) reads it.
     pub last_display_info: RefCell<Option<DisplayInfo>>,
@@ -75,19 +69,14 @@ pub(crate) struct WindowEntry {
     pub vsync_follower: Option<crate::app::vsync_select::DisplayFollower>,
 
     /// The window's wake slot, told when the window changes display: the
-    /// render thread's display depth belongs to one display. `create_window`
-    /// sets it.
+    /// loop's display depth belongs to one display. `create_window` sets
+    /// it.
     pub wake: Option<Arc<crate::app::wake::WakeSlot>>,
-
-    /// Lets the window's render thread present once the system reports the
-    /// window visible (`handle_occluded`), or, after a size or scale change,
-    /// leaves that to the window task. `create_window` sets it.
-    pub first_present: crate::app::FirstPresentHold,
 
     /// The window's timings, for the show and visibility stamps
     /// (`metrics`). `create_window` sets it.
     #[cfg(feature = "metrics")]
-    pub timings: Option<Arc<crate::metrics::WindowTimings>>,
+    pub timings: Option<Arc<crate::metrics::window_timings::WindowTimings>>,
 }
 
 /// Manages all open windows and their event channels.
@@ -107,7 +96,7 @@ pub(crate) struct WindowEntry {
 ///
 /// `WindowManager` is not thread-safe and should only be accessed from
 /// the main thread where the winit event loop runs.
-pub(crate) struct WindowManager {
+pub struct WindowManager {
     /// Maps kui `WindowId` to window entries.
     windows: FxHashMap<WindowId, WindowEntry>,
 
@@ -142,7 +131,6 @@ impl WindowManager {
         window: Arc<Window>,
         event_tx: WindowEventTx,
         host_calls: Arc<HostCallCell>,
-        accessibility_adapter: AccessKitWinitAdapter,
     ) {
         let winit_id = window.id();
         self.windows.insert(
@@ -151,12 +139,10 @@ impl WindowManager {
                 window,
                 event_tx,
                 host_calls,
-                accessibility_adapter,
                 last_display_info: RefCell::new(None),
                 last_frame_interval: Cell::new(None),
                 vsync_follower: None,
                 wake: None,
-                first_present: crate::app::FirstPresentHold::default(),
                 #[cfg(feature = "metrics")]
                 timings: None,
             },

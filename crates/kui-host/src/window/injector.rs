@@ -18,13 +18,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::event::{TrySendError, WindowEvent, WindowEventTx};
+use crate::input::{
+    EventTimestamp, InputEvent, Modifiers, MouseButton, PointerSignalEvent, ScrollDelta,
+};
+use crate::window::WindowId;
 use parking_lot::Mutex;
-use tokio::sync::mpsc::error::TrySendError;
-
-use crate::component::{EventTimestamp, InputEvent, PointerSignalEvent};
-use crate::event::{WindowEvent, WindowEventTx};
-use crate::input::{Modifiers, MouseButton, ScrollDelta};
-use crate::window::WindowSessionId;
 
 /// Resizes a native window.
 pub trait NativeResize: Send + Sync {
@@ -66,7 +65,7 @@ struct Registered {
     native: Arc<dyn NativeResize>,
 }
 
-type Registry = Mutex<HashMap<WindowSessionId, Registered>>;
+type Registry = Mutex<HashMap<WindowId, Registered>>;
 
 fn registry() -> &'static Registry {
     static REGISTRY: OnceLock<Registry> = OnceLock::new();
@@ -74,24 +73,20 @@ fn registry() -> &'static Registry {
 }
 
 /// Register an opening window; the event loop calls this.
-pub(crate) fn register(
-    session_id: WindowSessionId,
-    events: WindowEventTx,
-    native: Arc<dyn NativeResize>,
-) {
+pub fn register(session_id: WindowId, events: WindowEventTx, native: Arc<dyn NativeResize>) {
     registry()
         .lock()
         .insert(session_id, Registered { events, native });
 }
 
 /// Drop a closing window's sender; the event loop calls this.
-pub(crate) fn unregister(session_id: WindowSessionId) {
+pub fn unregister(session_id: WindowId) {
     let removed = registry().lock().remove(&session_id);
     drop(removed);
 }
 
 /// The injector for an open session.
-pub fn window_injector(session_id: WindowSessionId) -> Option<WindowInjector> {
+pub fn window_injector(session_id: WindowId) -> Option<WindowInjector> {
     registry()
         .lock()
         .contains_key(&session_id)
@@ -101,12 +96,12 @@ pub fn window_injector(session_id: WindowSessionId) -> Option<WindowInjector> {
 /// Injects input into one open window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowInjector {
-    session_id: WindowSessionId,
+    session_id: WindowId,
 }
 
 impl WindowInjector {
     /// The target session.
-    pub const fn session_id(self) -> WindowSessionId {
+    pub const fn session_id(self) -> WindowId {
         self.session_id
     }
 
@@ -223,14 +218,14 @@ fn nanos(delay: Duration) -> u64 {
 /// Spin for the planted drawing work, if any; the surface calls it after
 /// each acquire.
 #[inline]
-pub(crate) fn spin_planted_drawing_work() {
+pub fn spin_planted_drawing_work() {
     spin(&PLANTED_DRAWING_WORK_NS);
 }
 
 /// Spin for the planted drawable wait, if any; the surface calls it before
 /// each acquire.
 #[inline]
-pub(crate) fn spin_planted_drawable_wait() {
+pub fn spin_planted_drawable_wait() {
     spin(&PLANTED_DRAWABLE_WAIT_NS);
 }
 
@@ -247,8 +242,8 @@ fn spin(planted: &AtomicU64) {
 
 #[cfg(test)]
 mod tests {
+    use crate::event::TryRecvError;
     use parking_lot::Mutex;
-    use tokio::sync::mpsc::error::TryRecvError;
 
     use super::*;
     use crate::app::wake::WakeSlot;
@@ -302,7 +297,7 @@ mod tests {
     #[test]
     fn a_stamped_move_keeps_the_callers_stamp() {
         let (events, mut receiver) = create_window_channel(WakeSlot::new());
-        let session = WindowSessionId::next();
+        let session = WindowId::next();
         register(session, events, Arc::new(RecordingResize::default()));
         let injector = window_injector(session).expect("registered");
         let stamped = EventTimestamp::now();
@@ -323,7 +318,7 @@ mod tests {
     #[test]
     fn injected_input_reaches_the_window_channel_in_order() {
         let (events, mut receiver) = create_window_channel(WakeSlot::new());
-        let session = WindowSessionId::next();
+        let session = WindowId::next();
         register(session, events, Arc::new(RecordingResize::default()));
         let injector = window_injector(session).expect("registered session");
         injector.mouse_moved(10.0, 20.0).expect("move sent");
@@ -351,7 +346,7 @@ mod tests {
     #[test]
     fn unregistering_drops_the_sender_so_the_window_task_can_exit() {
         let (events, mut receiver) = create_window_channel(WakeSlot::new());
-        let session = WindowSessionId::next();
+        let session = WindowId::next();
         register(session, events, Arc::new(RecordingResize::default()));
         unregister(session);
         assert!(matches!(
@@ -364,7 +359,7 @@ mod tests {
     #[test]
     fn a_handle_outliving_its_window_reports_closed() {
         let (events, _receiver) = create_window_channel(WakeSlot::new());
-        let session = WindowSessionId::next();
+        let session = WindowId::next();
         register(session, events, Arc::new(RecordingResize::default()));
         let injector = window_injector(session).expect("registered session");
         unregister(session);
@@ -378,7 +373,7 @@ mod tests {
     #[test]
     fn resize_requests_go_to_the_native_window() {
         let (events, _receiver) = create_window_channel(WakeSlot::new());
-        let session = WindowSessionId::next();
+        let session = WindowId::next();
         let native = Arc::new(RecordingResize::default());
         register(session, events, native.clone());
         let injector = window_injector(session).expect("registered session");

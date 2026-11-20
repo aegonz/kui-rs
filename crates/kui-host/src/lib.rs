@@ -24,6 +24,7 @@ pub mod alloc_counter;
 pub mod app;
 #[cfg(feature = "devtools")]
 pub mod devtools;
+pub mod event;
 pub mod graphics;
 pub mod input;
 pub mod metrics;

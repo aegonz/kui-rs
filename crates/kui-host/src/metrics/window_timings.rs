@@ -4,7 +4,7 @@
 //! A `WindowTask` builds one [`WindowTimings`] per window, registers it for
 //! the window's lifetime, and shares it with the window's render thread.
 //! Readers (kui-canary, devtools, the perf harness) look it up by
-//! [`WindowSessionId`] with [`window_timings`] and keep the `Arc`; the data
+//! [`WindowId`] with [`window_timings`] and keep the `Arc`; the data
 //! outlives the window. Recording never allocates after construction.
 
 use std::num::NonZeroU64;
@@ -25,14 +25,14 @@ use super::frame_timings_ring::FrameTimingsRing;
 use super::gpu_timing::GpuTimingStatus;
 use super::input_latency::InputLatencyHistograms;
 use super::link_slots::{LinkSlotAccountant, LinkSlotCounters};
-use crate::window::WindowSessionId;
+use crate::window::WindowId;
 
 static WINDOW_TIMINGS: Mutex<Vec<Arc<WindowTimings>>> = Mutex::new(Vec::new());
 
 /// One window's FrameTimings ring, link-slot accountant, input-latency
 /// histograms, GPU-timing status and slot-outcome counts.
 pub struct WindowTimings {
-    session_id: WindowSessionId,
+    session_id: WindowId,
     ring: FrameTimingsRing,
     slots: Mutex<LinkSlotAccountant>,
     input_latency: Mutex<Box<InputLatencyHistograms>>,
@@ -176,11 +176,7 @@ pub struct PresentedCounters {
 impl WindowTimings {
     /// A hub for `session_id` whose slot grid starts at `frame_interval`,
     /// with a ring of `ring_capacity` records.
-    pub fn new(
-        session_id: WindowSessionId,
-        frame_interval: Duration,
-        ring_capacity: usize,
-    ) -> Self {
+    pub fn new(session_id: WindowId, frame_interval: Duration, ring_capacity: usize) -> Self {
         // Pin the stamp epoch before this window's first stamp.
         timing_epoch();
         Self {
@@ -218,7 +214,7 @@ impl WindowTimings {
     }
 
     /// The window this hub belongs to.
-    pub const fn session_id(&self) -> WindowSessionId {
+    pub const fn session_id(&self) -> WindowId {
         self.session_id
     }
 
@@ -708,7 +704,7 @@ impl WindowTimings {
 ///
 /// The guard is keyed by hub identity, not by session id: dropping it
 /// removes only its own hub. A newer hub registered under the same
-/// [`WindowSessionId`] (for example by `App::restore_window_sessions`)
+/// [`WindowId`] (for example by `App::restore_window_sessions`)
 /// stays registered.
 #[must_use = "dropping the registration unregisters the window's timings"]
 pub struct WindowTimingsRegistration {
@@ -741,7 +737,7 @@ pub fn register_window_timings(timings: &Arc<WindowTimings>) -> WindowTimingsReg
 ///
 /// Returns `None` before the window task is constructed and after it exits.
 /// Keep the returned `Arc` to read after the window closes.
-pub fn window_timings(session_id: WindowSessionId) -> Option<Arc<WindowTimings>> {
+pub fn window_timings(session_id: WindowId) -> Option<Arc<WindowTimings>> {
     WINDOW_TIMINGS
         .lock()
         .iter()
@@ -750,7 +746,7 @@ pub fn window_timings(session_id: WindowSessionId) -> Option<Arc<WindowTimings>>
 }
 
 /// Session ids of every window whose timings are registered.
-pub fn window_timings_sessions() -> Vec<WindowSessionId> {
+pub fn window_timings_sessions() -> Vec<WindowId> {
     WINDOW_TIMINGS
         .lock()
         .iter()
@@ -765,7 +761,7 @@ mod tests {
     use kui_frame::timings::PresentedSource;
 
     fn window_timings_for_test() -> WindowTimings {
-        WindowTimings::new(WindowSessionId::next(), Duration::from_millis(10), 16)
+        WindowTimings::new(WindowId::next(), Duration::from_millis(10), 16)
     }
 
     fn submitted_record_with_input(base: Instant, slot_index: u64) -> FrameTimings {
@@ -1054,7 +1050,7 @@ mod tests {
 
     #[test]
     fn link_lateness_copies_each_change_and_reads_back_the_summary() {
-        let timings = WindowTimings::new(WindowSessionId::next(), Duration::from_micros(8_333), 16);
+        let timings = WindowTimings::new(WindowId::next(), Duration::from_micros(8_333), 16);
         assert_eq!(timings.link_lateness(), LinkLateness::default());
         let mut tracker = kui_frame::LinkLatenessTracker::default();
         tracker.set_tick_arrival(TickArrival::Late);

@@ -1,12 +1,10 @@
-//! The window's UI thread (KUI v2 V2, MOD-01).
+//! The window's frame thread (KUI v2 V2, MOD-01).
 //!
-//! Each window's frame loop runs on a `std::thread` of its own, named
-//! `kui-ui-<window id>`, at user-interactive QoS: the class of the main
-//! thread, the render threads and the link threads (ADR-047 rule 6). The
-//! thread enters the app's tokio runtime for its whole life, so code on it
-//! that spawns or reads the ambient runtime (`tokio::spawn`,
-//! `Handle::current`) finds it as it did on a worker. The loop itself never
-//! awaits (`render_cadence_gate`); it parks on its window's `WakeSlot`.
+//! Each window's frame loop ([`super::window_loop::WindowLoop`]) runs on a
+//! `std::thread` of its own, named `kui-ui-<window id>`, at
+//! user-interactive QoS: the class of the main thread and the link threads
+//! (ADR-047 rule 6). The loop never awaits; it parks on its window's
+//! `WakeSlot`.
 //!
 //! The host keeps one [`UiThreadHandle`] per window in [`UiThreads`].
 //! winit's macOS `Window` drop closes the `NSWindow` on the main thread and
@@ -35,13 +33,10 @@
 //! with `panic = "abort"`, as KUI's own release profile sets, aborts
 //! instead, so this holds in unwind builds only.
 //!
-//! KUI adds no profiler for the UI thread; three existing tools cover it.
-//! The thread's name, `kui-ui-<window id>`, lets Instruments and `sample`
-//! attribute its time to its window. Under `metrics`, a frame's
-//! `FrameTimings` stamps separate its UI stages from its render stages, and
-//! `gpu-timing` adds the GPU pass time. Under `profile-with-puffin`, scopes
-//! on the thread are recorded under its name, and the frame step's
-//! `profiling::finish_frame!` marks each frame it publishes.
+//! KUI adds no profiler for the frame thread. The thread's name,
+//! `kui-ui-<window id>`, lets Instruments and `sample` attribute its time
+//! to its window, and under `metrics` a frame's `FrameTimings` stamps
+//! separate its stages.
 
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
@@ -52,30 +47,25 @@ use rustc_hash::FxHashMap;
 use crate::window::WindowId;
 
 use super::wake::{WakeReason, WakeSlot};
-use super::window_task::WindowTask;
 
-/// How long app exit waits for every UI thread to end, in all (D4). A
-/// thread still running then is detached and the process exits around it.
-/// 250 ms is the runtime's own supervised-shutdown bound
-/// (`SUPERVISED_SHUTDOWN_TIMEOUT`); a loop ends within one iteration of
-/// `SHUTDOWN` (estimate: well under one frame).
-pub(crate) const UI_THREAD_EXIT_TIMEOUT: Duration = Duration::from_millis(250);
+/// How long app exit waits for every UI thread to end, in all (D4).
+///
+/// A thread still running then is detached and the process exits around
+/// it. A loop ends within one iteration of `SHUTDOWN` (estimate: well
+/// under one frame).
+pub const UI_THREAD_EXIT_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// A UI thread to spawn.
-pub(crate) struct UiThread {
+pub struct UiThread {
     /// The thread's name: `kui-ui-<window id>`.
-    pub(crate) name: String,
-    /// The app's runtime. The thread enters it for its whole life.
-    pub(crate) runtime: tokio::runtime::Handle,
+    pub name: String,
     /// Called once on the thread as its last act, when
     /// [`UiThreadHandle::has_finished`] already reads `true`: on return, and
     /// on unwind when [`Self::on_death`] is unset. It runs after the window
-    /// task and the runtime guard dropped, so it has no ambient tokio
-    /// runtime (`tokio::spawn` and `Handle::current` would panic) and cannot
-    /// reach the window task. The host's notice wakes its event loop, whose
+    /// loop dropped, so it cannot reach the loop. The host's notice wakes its event loop, whose
     /// turn then prunes the closed window ([`UiThreads::prune`]). It may run
     /// during an unwind, so it must not panic.
-    pub(crate) on_exit: Option<Box<dyn FnOnce() + Send>>,
+    pub on_exit: Option<Box<dyn FnOnce() + Send>>,
     /// Called in place of [`Self::on_exit`] when the thread unwinds, once,
     /// at the same point and under the same limits: the window task, with
     /// its event receiver and its render-thread join, has dropped, and the
@@ -84,7 +74,7 @@ pub(crate) struct UiThread {
     /// (H07 cut 1), and that turn also prunes it. A build with
     /// `panic = "abort"`, as KUI's own release profile sets, aborts instead,
     /// so it runs in unwind builds only.
-    pub(crate) on_death: Option<Box<dyn FnOnce() + Send>>,
+    pub on_death: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// Calls one of a UI thread's notices once, when it drops: the death notice
@@ -110,27 +100,9 @@ impl Drop for ExitGuard {
 }
 
 impl UiThread {
-    /// Spawn the thread and run `task`'s frame loop on it. With `metrics`,
-    /// the loop's first act records whether the thread got its QoS class
-    /// (DLH-j).
-    ///
-    /// # Errors
-    ///
-    /// The OS refused to create the thread.
-    pub(crate) fn spawn(self, task: WindowTask) -> std::io::Result<UiThreadHandle> {
-        let wake = Arc::clone(task.wake());
-        self.spawn_with(wake, move |qos_ok| {
-            #[cfg(feature = "metrics")]
-            task.note_ui_thread_qos(qos_ok);
-            #[cfg(not(feature = "metrics"))]
-            let _ = qos_ok;
-            task.run();
-        })
-    }
-
     /// Spawn the thread and run `body` on it, at user-interactive QoS,
-    /// marked as a [`FramePath::Ui`](crate::metrics::counters::FramePath)
-    /// thread and inside the runtime. `body` receives whether the QoS class
+    /// marked as a [`FramePath::Ui`](kui_types::FramePath) thread. `body`
+    /// receives whether the QoS class
     /// was set.
     /// `wake` is the slot `body`'s loop parks on: the handle signals
     /// `SHUTDOWN` there.
@@ -138,14 +110,13 @@ impl UiThread {
     /// # Errors
     ///
     /// The OS refused to create the thread.
-    pub(crate) fn spawn_with(
+    pub fn spawn_with(
         self,
         wake: Arc<WakeSlot>,
         body: impl FnOnce(bool) + Send + 'static,
     ) -> std::io::Result<UiThreadHandle> {
         let Self {
             name,
-            runtime,
             on_exit,
             on_death,
         } = self;
@@ -158,8 +129,7 @@ impl UiThread {
             // host turn it wakes prunes, and after an unwind also closes the
             // window.
             let _exit = ExitGuard { on_exit, on_death };
-            // Dropped after the body, the window task it consumed and the
-            // runtime guard.
+            // Dropped after the body and the window loop it consumed.
             let _done = done;
             // macOS applies the class to the calling thread only, so the
             // thread sets it before anything else runs.
@@ -171,8 +141,7 @@ impl UiThread {
             }
             // A compile or a font-match scan on this thread is a frame-path
             // one (ADR-047 rule 5).
-            crate::metrics::counters::FramePath::Ui.mark_current_thread();
-            let _runtime = runtime.enter();
+            kui_types::FramePath::Ui.mark_current_thread();
             body(qos.is_ok());
         })?;
         Ok(UiThreadHandle {
@@ -185,7 +154,7 @@ impl UiThread {
 
 /// How a UI thread ended, for [`UiThreadHandle::join_within`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum UiThreadExit {
+pub enum UiThreadExit {
     /// The loop returned.
     Returned,
     /// The loop panicked and the unwind reached the thread's top.
@@ -197,7 +166,7 @@ pub(crate) enum UiThreadExit {
 /// The host's handle on one window's UI thread. Dropping it signals
 /// `SHUTDOWN` and detaches the thread.
 #[derive(Debug)]
-pub(crate) struct UiThreadHandle {
+pub struct UiThreadHandle {
     wake: Arc<WakeSlot>,
     join: Option<JoinHandle<()>>,
     finished: mpsc::Receiver<()>,
@@ -206,20 +175,20 @@ pub(crate) struct UiThreadHandle {
 impl UiThreadHandle {
     /// Ask the loop to end at the top of its next iteration (`SHUTDOWN`,
     /// which stays set).
-    pub(crate) fn request_shutdown(&self) {
+    pub fn request_shutdown(&self) {
         self.wake.signal(WakeReason::SHUTDOWN);
     }
 
     /// Whether the thread has ended: its body returned or unwound, and the
     /// window task it owned has dropped. Never waits.
-    pub(crate) fn has_finished(&self) -> bool {
+    pub fn has_finished(&self) -> bool {
         // Nothing is ever sent, so only the dropped sender ends `Empty`.
         !matches!(self.finished.try_recv(), Err(mpsc::TryRecvError::Empty))
     }
 
     /// Wait up to `timeout` for the thread to end, then join it. A thread
     /// still running is detached. It does not signal `SHUTDOWN` first.
-    pub(crate) fn join_within(mut self, timeout: Duration) -> UiThreadExit {
+    pub fn join_within(mut self, timeout: Duration) -> UiThreadExit {
         match self.finished.recv_timeout(timeout) {
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 tracing::warn!(
@@ -265,14 +234,14 @@ impl std::fmt::Debug for Closing {
 /// Every window's UI thread, owned by the host: open windows by id, closed
 /// ones until their thread ended.
 #[derive(Debug, Default)]
-pub(crate) struct UiThreads {
+pub struct UiThreads {
     threads: FxHashMap<WindowId, UiThreadHandle>,
     closing: Vec<Closing>,
 }
 
 impl UiThreads {
     /// Keep `handle` for window `id` until it closes or the app exits.
-    pub(crate) fn insert(&mut self, id: WindowId, handle: UiThreadHandle) {
+    pub fn insert(&mut self, id: WindowId, handle: UiThreadHandle) {
         self.prune();
         let replaced = self.threads.insert(id, handle);
         debug_assert!(replaced.is_none(), "window ids are unique");
@@ -283,7 +252,7 @@ impl UiThreads {
     /// thread ended, so the window's last `Arc` drops on the caller's
     /// thread, the main thread, in [`Self::prune`] or [`Self::shutdown_all`],
     /// never on the UI thread (D4).
-    pub(crate) fn release(&mut self, id: WindowId, keep: impl Send + 'static) {
+    pub fn release(&mut self, id: WindowId, keep: impl Send + 'static) {
         self.prune();
         if let Some(handle) = self.threads.remove(&id) {
             handle.request_shutdown();
@@ -299,7 +268,7 @@ impl UiThreads {
     /// not signalled. The host signals `EVENT` after it publishes new OS
     /// activity flags, which every loop reads at the top of its next
     /// iteration (DLH-i).
-    pub(crate) fn signal_all(&self, reason: WakeReason) {
+    pub fn signal_all(&self, reason: WakeReason) {
         for handle in self.threads.values() {
             handle.wake.signal(reason);
         }
@@ -308,7 +277,7 @@ impl UiThreads {
     /// Drop every closed window whose thread has ended, with what the host
     /// kept for it, on the calling thread. Never waits; the host calls it
     /// on each turn of its event loop.
-    pub(crate) fn prune(&mut self) {
+    pub fn prune(&mut self) {
         self.closing
             .retain(|closing| !closing.handle.has_finished());
     }
@@ -317,7 +286,7 @@ impl UiThreads {
     /// windows' and closing ones', within one shared `timeout`, and drop
     /// what the host kept for a closing window after its join. Returns how
     /// many were detached.
-    pub(crate) fn shutdown_all(&mut self, timeout: Duration) -> usize {
+    pub fn shutdown_all(&mut self, timeout: Duration) -> usize {
         for handle in self.threads.values() {
             handle.request_shutdown();
         }
@@ -342,44 +311,29 @@ mod tests {
 
     use super::*;
 
-    fn runtime() -> tokio::runtime::Runtime {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .expect("runtime")
-    }
-
-    fn ui_thread(name: &str, runtime: &tokio::runtime::Runtime) -> UiThread {
+    fn ui_thread(name: &str) -> UiThread {
         UiThread {
             name: name.to_owned(),
-            runtime: runtime.handle().clone(),
             on_exit: None,
             on_death: None,
         }
     }
 
-    /// MOD-01: the loop runs on a thread named for its window, inside the
-    /// app's runtime.
+    /// MOD-01: the loop runs on a thread named for its window.
     #[test]
-    fn a_ui_thread_is_named_and_enters_the_runtime() {
-        let runtime = runtime();
+    fn a_ui_thread_is_named() {
         let (tx, rx) = std_mpsc::channel();
-        let handle = ui_thread("kui-ui-test", &runtime)
+        let handle = ui_thread("kui-ui-test")
             .spawn_with(WakeSlot::new(), move |_| {
                 let name = std::thread::current().name().map(str::to_owned);
-                let entered = tokio::runtime::Handle::try_current().is_ok();
-                tx.send((name, entered)).expect("receiver alive");
+                tx.send(name).expect("receiver alive");
             })
             .expect("spawn");
         assert_eq!(
             handle.join_within(Duration::from_secs(2)),
             UiThreadExit::Returned
         );
-        assert_eq!(
-            rx.recv().expect("reported"),
-            (Some("kui-ui-test".to_owned()), true)
-        );
+        assert_eq!(rx.recv().expect("reported"), Some("kui-ui-test".to_owned()));
     }
 
     /// ADR-047 rule 6: the UI thread sets user-interactive QoS itself,
@@ -387,9 +341,8 @@ mod tests {
     #[test]
     #[cfg(target_os = "macos")]
     fn a_ui_thread_runs_at_user_interactive_qos() {
-        let runtime = runtime();
         let (tx, rx) = std_mpsc::channel();
-        let handle = ui_thread("kui-ui-qos-test", &runtime)
+        let handle = ui_thread("kui-ui-qos-test")
             .spawn_with(WakeSlot::new(), move |qos_ok| {
                 tx.send((qos_ok, kui_frame::qos::current_thread_is_user_interactive()))
                     .expect("receiver alive");
@@ -406,11 +359,10 @@ mod tests {
     /// whole life.
     #[test]
     fn a_ui_thread_is_marked_as_the_ui_frame_path() {
-        let runtime = runtime();
         let (tx, rx) = std_mpsc::channel();
-        let handle = ui_thread("kui-ui-mark-test", &runtime)
+        let handle = ui_thread("kui-ui-mark-test")
             .spawn_with(WakeSlot::new(), move |_| {
-                tx.send(crate::metrics::counters::FramePath::current())
+                tx.send(kui_types::FramePath::current())
                     .expect("receiver alive");
             })
             .expect("spawn");
@@ -418,16 +370,12 @@ mod tests {
             handle.join_within(Duration::from_secs(2)),
             UiThreadExit::Returned
         );
-        assert_eq!(
-            rx.recv().expect("reported"),
-            Some(crate::metrics::counters::FramePath::Ui)
-        );
+        assert_eq!(rx.recv().expect("reported"), Some(kui_types::FramePath::Ui));
     }
 
     #[test]
     fn a_panicking_body_joins_as_panicked() {
-        let runtime = runtime();
-        let handle = ui_thread("kui-ui-panic-test", &runtime)
+        let handle = ui_thread("kui-ui-panic-test")
             .spawn_with(WakeSlot::new(), |_| {
                 panic!("intentional UI-thread panic for join coverage")
             })
@@ -441,9 +389,8 @@ mod tests {
     /// D4: app exit never waits on a UI thread past its bound.
     #[test]
     fn join_within_detaches_a_thread_that_does_not_stop() {
-        let runtime = runtime();
         let (release, released) = std_mpsc::channel::<()>();
-        let handle = ui_thread("kui-ui-stuck-test", &runtime)
+        let handle = ui_thread("kui-ui-stuck-test")
             .spawn_with(WakeSlot::new(), move |_| {
                 let _ = released.recv();
             })
@@ -469,12 +416,11 @@ mod tests {
             Duration::from_millis(250),
             "D4: app exit waits for the UI threads 250 ms in all"
         );
-        let runtime = runtime();
         let mut threads = UiThreads::default();
         for n in 0..3 {
             let wake = WakeSlot::new();
             let observed = Arc::clone(&wake);
-            let handle = ui_thread(&format!("kui-ui-exit-test-{n}"), &runtime)
+            let handle = ui_thread(&format!("kui-ui-exit-test-{n}"))
                 .spawn_with(wake, move |_| {
                     while !observed.take_channels().contains(WakeReason::SHUTDOWN) {
                         observed.wait();
@@ -496,14 +442,13 @@ mod tests {
     /// takes the bit before the check.
     #[test]
     fn signal_all_reaches_every_window() {
-        let runtime = runtime();
         let mut threads = UiThreads::default();
         let mut gates = Vec::new();
         let mut slots = Vec::new();
         for n in 0..3 {
             let wake = WakeSlot::new();
             let (release, released) = std_mpsc::channel::<()>();
-            let handle = ui_thread(&format!("kui-ui-signal-all-test-{n}"), &runtime)
+            let handle = ui_thread(&format!("kui-ui-signal-all-test-{n}"))
                 .spawn_with(Arc::clone(&wake), move |_| {
                     let _ = released.recv();
                 })
@@ -532,12 +477,11 @@ mod tests {
     /// end. The handle moves to the closing list.
     #[test]
     fn release_signals_shutdown_without_waiting() {
-        let runtime = runtime();
         let wake = WakeSlot::new();
         let (release, released) = std_mpsc::channel::<()>();
         let mut threads = UiThreads::default();
         let id = WindowId::next();
-        let handle = ui_thread("kui-ui-release-test", &runtime)
+        let handle = ui_thread("kui-ui-release-test")
             .spawn_with(Arc::clone(&wake), move |_| {
                 let _ = released.recv();
             })
@@ -576,11 +520,10 @@ mod tests {
     /// thread ended. The UI thread never drops the window's last `Arc`.
     #[test]
     fn prune_drops_a_closing_window_on_the_host_once_its_thread_ended() {
-        let runtime = runtime();
         let (release, released) = std_mpsc::channel::<()>();
         let mut threads = UiThreads::default();
         let id = WindowId::next();
-        let handle = ui_thread("kui-ui-prune-test", &runtime)
+        let handle = ui_thread("kui-ui-prune-test")
             .spawn_with(WakeSlot::new(), move |_| {
                 let _ = released.recv();
             })
@@ -612,25 +555,22 @@ mod tests {
     }
 
     /// Spawn a UI thread whose `notice` reads, as it fires, whether the
-    /// handle sees the thread as ended and whether the thread is outside
-    /// the runtime, and run `body` on it once the handle is stored. Returns
-    /// those readings and how the thread ended.
+    /// handle sees the thread as ended, and run `body` on it once the
+    /// handle is stored. Returns that reading and how the thread ended.
     fn finished_at_notice(
         name: &str,
         notice: Notice,
         body: impl FnOnce() + Send + 'static,
-    ) -> (bool, bool, UiThreadExit) {
-        let runtime = runtime();
+    ) -> (bool, UiThreadExit) {
         let stored: Arc<parking_lot::Mutex<Option<UiThreadHandle>>> = Arc::default();
         let (seen_tx, seen) = std_mpsc::channel();
         let (start, started) = std_mpsc::channel::<()>();
-        let mut thread = ui_thread(name, &runtime);
+        let mut thread = ui_thread(name);
         let reading: Box<dyn FnOnce() + Send> = Box::new({
             let stored = Arc::clone(&stored);
             move || {
                 let finished = stored.lock().as_ref().map(UiThreadHandle::has_finished);
-                let outside_runtime = tokio::runtime::Handle::try_current().is_err();
-                let _ = seen_tx.send(finished.map(|finished| (finished, outside_runtime)));
+                let _ = seen_tx.send(finished);
             }
         });
         match notice {
@@ -647,7 +587,7 @@ mod tests {
             .expect("spawn");
         *stored.lock() = Some(handle);
         drop(start);
-        let (finished, outside_runtime) = seen
+        let finished = seen
             .recv_timeout(Duration::from_secs(2))
             .expect("the notice fired")
             .expect("the notice read the stored handle");
@@ -658,22 +598,22 @@ mod tests {
             Err(std_mpsc::TryRecvError::Disconnected),
             "the notice fired once"
         );
-        (finished, outside_runtime, exit)
+        (finished, exit)
     }
 
     /// A returning thread's exit notice fires once, when the handle already
     /// reads the thread as ended, so the host turn it wakes prunes the
-    /// closed window. It runs outside the runtime the thread had entered.
+    /// closed window.
     #[test]
     fn the_exit_notice_fires_after_a_returning_thread_reads_as_ended() {
         assert_eq!(
             finished_at_notice("kui-ui-exit-notice-test", Notice::Exit, || {}),
-            (true, true, UiThreadExit::Returned)
+            (true, UiThreadExit::Returned)
         );
     }
 
     /// The same on an unwind: the notice fires during the unwind, after
-    /// the thread reads as ended and outside the runtime, and the join
+    /// the thread reads as ended, and the join
     /// still reports the panic.
     #[test]
     fn the_exit_notice_fires_after_a_panicking_thread_reads_as_ended() {
@@ -681,12 +621,12 @@ mod tests {
             finished_at_notice("kui-ui-exit-notice-panic-test", Notice::Exit, || {
                 panic!("intentional UI-thread panic for exit-notice coverage")
             }),
-            (true, true, UiThreadExit::Panicked)
+            (true, UiThreadExit::Panicked)
         );
     }
 
     /// The death notice fires from the exit notice's guard: once the
-    /// handle reads the thread as ended and outside the runtime, so the
+    /// handle reads the thread as ended, so the
     /// host turn it wakes both closes the window and prunes it.
     #[test]
     fn the_death_notice_fires_after_the_thread_reads_as_ended() {
@@ -694,7 +634,7 @@ mod tests {
             finished_at_notice("kui-ui-death-notice-ended-test", Notice::Death, || {
                 panic!("intentional UI-thread panic for death-notice coverage")
             }),
-            (true, true, UiThreadExit::Panicked)
+            (true, UiThreadExit::Panicked)
         );
     }
 
@@ -708,10 +648,9 @@ mod tests {
                 count.fetch_add(1, Ordering::SeqCst);
             })
         };
-        let runtime = runtime();
         let exits = Arc::new(AtomicU32::new(0));
         let deaths = Arc::new(AtomicU32::new(0));
-        let mut thread = ui_thread(name, &runtime);
+        let mut thread = ui_thread(name);
         thread.on_exit = Some(counting(&exits));
         thread.on_death = Some(counting(&deaths));
         let exit = thread
@@ -760,9 +699,8 @@ mod tests {
             }
         }
 
-        let runtime = runtime();
         let log: Arc<parking_lot::Mutex<Vec<&'static str>>> = Arc::default();
-        let mut thread = ui_thread("kui-ui-death-order-test", &runtime);
+        let mut thread = ui_thread("kui-ui-death-order-test");
         thread.on_death = Some(Box::new({
             let log = Arc::clone(&log);
             move || log.lock().push("notice")
@@ -786,11 +724,10 @@ mod tests {
     /// closed window, with no later turn needed.
     #[test]
     fn one_prune_on_the_exit_notice_drops_the_closing_window() {
-        let runtime = runtime();
         let (release, released) = std_mpsc::channel::<()>();
         let (notice_tx, notice) = std_mpsc::channel();
         let (resume, resumed) = std_mpsc::channel::<()>();
-        let mut thread = ui_thread("kui-ui-notice-prune-test", &runtime);
+        let mut thread = ui_thread("kui-ui-notice-prune-test");
         thread.on_exit = Some(Box::new(move || {
             let _ = notice_tx.send(());
             // Stays inside the notice until the host's prune ran.
@@ -828,11 +765,10 @@ mod tests {
     /// the host kept for it on the host's thread, after the thread ended.
     #[test]
     fn shutdown_all_joins_a_closing_thread_before_its_window_drops() {
-        let runtime = runtime();
         let (ended_tx, ended) = std_mpsc::channel();
         let mut threads = UiThreads::default();
         let id = WindowId::next();
-        let handle = ui_thread("kui-ui-closing-test", &runtime)
+        let handle = ui_thread("kui-ui-closing-test")
             .spawn_with(WakeSlot::new(), move |_| {
                 // Still tearing down when the app exits.
                 std::thread::sleep(Duration::from_millis(50));

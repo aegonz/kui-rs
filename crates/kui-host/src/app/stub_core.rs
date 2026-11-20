@@ -1,0 +1,126 @@
+//! A UI core that draws nothing: the window loop's stand-in for tests and
+//! for the host's own workloads (`testing`).
+//!
+//! It answers every event as a change and builds every frame it is asked
+//! for, so each produced frame is presented. It counts what the loop asked
+//! of it, and allocates nothing after it is made.
+
+use std::time::Instant;
+
+use kui_frame::timings::FrameTimings;
+use kui_frame::{ControlFlow, SlotOutcome};
+
+use super::window_loop::{FrameContext, UiCore};
+use crate::event::WindowEvent;
+
+/// A core that draws nothing and counts what the loop asked of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StubCore {
+    events: u64,
+    built: u64,
+    encoded: u64,
+    presented_calls: u64,
+    skipped: u64,
+    last_presented: Option<(u64, Option<Instant>)>,
+    next_wake: ControlFlow,
+    finished: bool,
+}
+
+impl Default for StubCore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StubCore {
+    /// A core with nothing counted, which asks for no frame of its own.
+    pub const fn new() -> Self {
+        Self {
+            events: 0,
+            built: 0,
+            encoded: 0,
+            presented_calls: 0,
+            skipped: 0,
+            last_presented: None,
+            next_wake: ControlFlow::Break,
+            finished: false,
+        }
+    }
+
+    /// Ask for frames of the core's own accord: `Continue` for one every
+    /// slot (an animation), `WaitUntil(t)` for one at `t`.
+    pub const fn set_next_wake(&mut self, flow: ControlFlow) {
+        self.next_wake = flow;
+    }
+
+    /// Window events delivered.
+    pub const fn events(&self) -> u64 {
+        self.events
+    }
+
+    /// Frames built.
+    pub const fn built(&self) -> u64 {
+        self.built
+    }
+
+    /// Frames encoded onto a drawable.
+    pub const fn encoded(&self) -> u64 {
+        self.encoded
+    }
+
+    /// Present calls that returned.
+    pub const fn presented_calls(&self) -> u64 {
+        self.presented_calls
+    }
+
+    /// Frames built but not presented.
+    pub const fn skipped(&self) -> u64 {
+        self.skipped
+    }
+
+    /// The newest presented reading: its frame and its time.
+    pub const fn last_presented(&self) -> Option<(u64, Option<Instant>)> {
+        self.last_presented
+    }
+
+    /// Whether the loop ended.
+    pub const fn finished(&self) -> bool {
+        self.finished
+    }
+}
+
+impl<T> UiCore<T> for StubCore {
+    fn event(&mut self, _event: &WindowEvent, _now: Instant) -> bool {
+        self.events += 1;
+        true
+    }
+
+    fn next_wake(&mut self, _now: Instant) -> ControlFlow {
+        self.next_wake
+    }
+
+    fn build(&mut self, _frame: &FrameContext) -> bool {
+        self.built += 1;
+        true
+    }
+
+    fn encode(&mut self, _target: &mut T) {
+        self.encoded += 1;
+    }
+
+    fn presented_call(&mut self, _record: &FrameTimings) {
+        self.presented_calls += 1;
+    }
+
+    fn presented(&mut self, frame_id: u64, at: Option<Instant>) {
+        self.last_presented = Some((frame_id, at));
+    }
+
+    fn skipped(&mut self, _frame_id: u64, _outcome: SlotOutcome) {
+        self.skipped += 1;
+    }
+
+    fn finish(&mut self) {
+        self.finished = true;
+    }
+}

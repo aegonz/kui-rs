@@ -6,6 +6,7 @@ pub mod cursor;
 pub mod event;
 pub mod keyboard;
 pub mod mouse;
+pub mod scroll_input;
 
 pub use cursor::CursorStyle;
 pub use event::{

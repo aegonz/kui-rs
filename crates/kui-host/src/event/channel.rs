@@ -1,86 +1,55 @@
-//! Channel infrastructure for thread communication.
+//! The per-window event channel: the main thread's sends to a window's
+//! frame thread.
 //!
-//! This module provides the channel types that enable bidirectional
-//! communication between the main winit thread and the async tokio runtime.
+//! # Why per-window channels?
 //!
-//! # Architecture: Control Plane + Data Plane
+//! - Each window's events are drained by its own frame thread, so a busy
+//!   window never holds up another's input.
+//! - Closing a window drops its channel's last sender, which ends its loop.
 //!
-//! We separate communication into two layers:
+//! # Why bounded?
 //!
-//! ```text
-//! ┌─────────────────────────────────────────────────────────────────────────┐
-//! │                            CONTROL PLANE                                │
-//! │         App-level lifecycle events (window created/closed, exit)        │
-//! │                                                                         │
-//! │   Main Thread ─── AppControlEvent ───► Async Runtime                    │
-//! │   Main Thread ◄─── AppCommand ─────── Async Runtime                     │
-//! └─────────────────────────────────────────────────────────────────────────┘
+//! The winit thread must never block, and an unbounded queue hides a
+//! runaway producer until memory runs out. The queue is small and bounded,
+//! and every send is immediate:
 //!
-//! ┌─────────────────────────────────────────────────────────────────────────┐
-//! │                             DATA PLANE                                  │
-//! │              Per-window input events (mouse, keyboard, resize)          │
-//! │                                                                         │
-//! │   ┌─────────┐      ┌─────────┐      ┌─────────┐                        │
-//! │   │Window 1 │      │Window 2 │      │Window 3 │                        │
-//! │   └────┬────┘      └────┬────┘      └────┬────┘                        │
-//! │        │                │                │                              │
-//! │        ▼                ▼                ▼                              │
-//! │   ┌─────────┐      ┌─────────┐      ┌─────────┐                        │
-//! │   │Channel 1│      │Channel 2│      │Channel 3│  (parallel processing) │
-//! │   └────┬────┘      └────┬────┘      └────┬────┘                        │
-//! │        │                │                │                              │
-//! │        ▼                ▼                ▼                              │
-//! │   ┌─────────┐      ┌─────────┐      ┌─────────┐                        │
-//! │   │ Task 1  │      │ Task 2  │      │ Task 3  │   Async Runtime        │
-//! │   └─────────┘      └─────────┘      └─────────┘                        │
-//! └─────────────────────────────────────────────────────────────────────────┘
-//! ```
+//! - **Never blocks**: a send that finds the queue full evicts an older
+//!   replaceable event (a pointer move, a resize, a redraw, a frame
+//!   interval, a background) when that keeps discrete input in order, and
+//!   is refused otherwise.
+//! - **Wakes once per admitted send**: the receiver polls with `try_recv`
+//!   on its own thread, woken through its [`QueueWaker`] (the window's
+//!   `WakeSlot`), also when the last sender drops.
 //!
-//! # Why Per-Window Channels?
-//!
-//! - **Parallel processing**: Each window's events processed independently
-//! - **No head-of-line blocking**: Busy window doesn't block others
-//! - **Natural isolation**: Window tasks can have independent state
-//! - **Clean shutdown**: Closing window channel terminates its task
-//!
-//! # Why Bounded Channels?
-//!
-//! The winit thread must never block, but unbounded channels can hide a
-//! runaway producer until memory pressure becomes the failure mode. KUI uses
-//! small bounded queues with non-blocking sends instead:
-//!
-//! - **Never blocks**: all sends are immediate `try_send`-style operations
-//! - **Bounded memory**: control, command, and per-window queues have caps
-//! - **Coalescing pressure valve**: replaceable window events can evict older
-//!   replaceable events so discrete input is preserved whenever possible
-//! - **Metrics**: dropped events and maximum queue depth are recorded
-//!
-//! Per-window tasks drain with a frame budget and coalesce replaceable bursts
-//! (pointer movement, resize, redraw) before presentation so transient input
-//! floods do not starve rendering.
+//! The frame loop drains with a per-frame budget and coalesces replaceable
+//! bursts before a frame (`CoalescedWindowEventDrain`).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError};
 
-use tokio::sync::Notify;
-use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
+use kui_types::{Color, Size};
 
-use accesskit::ActionRequest;
+use crate::input::{EventTimestamp, InputEvent, PointerGestureEvent, PointerSignalEvent};
+use crate::window::SystemColorScheme;
 
-use super::AppCommand;
-use super::wake_queue::{HostReceiver, HostSender, HostWaker, host_channel};
-use crate::component::{InputEvent, PointerGestureEvent, PointerSignalEvent};
-use crate::environment::SystemColorScheme;
-use crate::layout::Size;
-use crate::metrics::metrics;
-use crate::style::Color;
-use crate::window::WindowSessionId;
+/// Why a non-blocking receive returned no event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TryRecvError {
+    /// The queue is empty and a sender is still alive.
+    Empty,
+    /// The queue is empty and every sender dropped.
+    Disconnected,
+}
 
-/// Main-thread to runtime control queue capacity.
-pub const CONTROL_CHANNEL_CAPACITY: usize = 256;
-/// Runtime to main-thread command queue capacity.
-pub const COMMAND_CHANNEL_CAPACITY: usize = 256;
+/// Why a send was refused; the event comes back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrySendError<T> {
+    /// The queue is full and holds no replaceable event to evict.
+    Full(T),
+    /// The receiver dropped.
+    Closed(T),
+}
 /// Per-window event queue capacity.
 pub const WINDOW_EVENT_CHANNEL_CAPACITY: usize = 1024;
 
@@ -184,19 +153,19 @@ enum QueueCoalesceKey {
 /// Wakes a receiver that polls with `try_recv` instead of awaiting: the
 /// window channel's UI thread. Called after every admitted send and when
 /// the last sender drops.
-pub(crate) trait QueueWaker: Send + Sync + 'static {
+pub trait QueueWaker: Send + Sync + 'static {
     /// Wake the receiver.
     fn wake(&self);
 }
 
 struct BoundedQueueInner<T> {
     queue: std::sync::Mutex<VecDeque<T>>,
-    notify: Notify,
     sender_count: AtomicUsize,
     receiver_alive: AtomicBool,
     capacity: usize,
     coalesce_key: fn(&T) -> Option<QueueCoalesceKey>,
-    /// Woken with `notify` (the window channel's `WakeSlot`).
+    /// Woken on every admitted send and on the last sender's drop (the
+    /// window channel's `WakeSlot`).
     waker: Option<Arc<dyn QueueWaker>>,
 }
 
@@ -209,7 +178,6 @@ impl<T> BoundedQueueInner<T> {
         assert!(capacity > 0, "bounded queue capacity must be non-zero");
         Self {
             queue: std::sync::Mutex::new(VecDeque::with_capacity(capacity)),
-            notify: Notify::new(),
             sender_count: AtomicUsize::new(1),
             receiver_alive: AtomicBool::new(true),
             capacity,
@@ -244,17 +212,10 @@ impl<T> Clone for BoundedEventSender<T> {
 
 impl<T> Drop for BoundedEventSender<T> {
     fn drop(&mut self) {
-        if self.inner.sender_count.fetch_sub(1, Ordering::AcqRel) == 1 {
-            // `notify_one`, not `notify_waiters`: the latter only wakes
-            // already-registered waiters and stores nothing, so a receiver
-            // whose `Notified` future does not exist yet would sleep
-            // forever. `notify_one` stores a permit that the next waiter
-            // consumes — the disconnect wakeup can never be lost. Only one
-            // receiver exists per channel, so one permit suffices.
-            self.inner.notify.notify_one();
-            if let Some(waker) = &self.inner.waker {
-                waker.wake();
-            }
+        if self.inner.sender_count.fetch_sub(1, Ordering::AcqRel) == 1
+            && let Some(waker) = &self.inner.waker
+        {
+            waker.wake();
         }
     }
 }
@@ -290,7 +251,7 @@ impl<T> BoundedEventSender<T> {
 
             if queue.len() < self.inner.capacity {
                 queue.push_back(event.take().expect("event should still be available"));
-                Ok(queue.len())
+                Ok(())
             } else if let Some(eviction_index) = eviction_index(
                 &queue,
                 event.as_ref().expect("event should still be available"),
@@ -298,10 +259,8 @@ impl<T> BoundedEventSender<T> {
             ) {
                 queue.remove(eviction_index);
                 queue.push_back(event.take().expect("event should still be available"));
-                metrics().inc_event_dropped();
-                Ok(queue.len())
+                Ok(())
             } else {
-                metrics().inc_event_dropped();
                 Err(TrySendError::Full(
                     event.take().expect("event should still be available"),
                 ))
@@ -309,9 +268,7 @@ impl<T> BoundedEventSender<T> {
         };
 
         match result {
-            Ok(depth) => {
-                metrics().record_event_queue_depth(depth as u64);
-                self.inner.notify.notify_one();
+            Ok(()) => {
                 if let Some(waker) = &self.inner.waker {
                     waker.wake();
                 }
@@ -379,37 +336,11 @@ impl<T> Drop for BoundedEventReceiver<T> {
             self.inner.receiver_alive.store(false, Ordering::Release);
             std::mem::take(&mut *queue)
         };
-        self.inner.notify.notify_waiters();
         drop(queued);
     }
 }
 
 impl<T> BoundedEventReceiver<T> {
-    /// Receive the next queued event, waiting asynchronously if needed.
-    ///
-    /// Returns `None` after all senders have been dropped and queued events
-    /// have been drained.
-    pub async fn recv(&mut self) -> Option<T> {
-        // Local handle so the `Notified` future borrows the queue state
-        // rather than `self` (which `try_recv` needs mutably).
-        let inner = Arc::clone(&self.inner);
-        loop {
-            // Create the wakeup future BEFORE checking the queue. A `send`
-            // or last-sender drop landing between the check and the await
-            // is then guaranteed to wake this future (tokio delivers
-            // notifications to `Notified` futures from the moment they are
-            // created); creating it after the check would lose that wakeup
-            // and sleep forever on the window-close path.
-            let notified = inner.notify.notified();
-            tokio::pin!(notified);
-            match self.try_recv() {
-                Ok(event) => return Some(event),
-                Err(TryRecvError::Disconnected) => return None,
-                Err(TryRecvError::Empty) => notified.as_mut().await,
-            }
-        }
-    }
-
     /// Try to receive one event without waiting.
     pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
         let mut queue = self
@@ -418,7 +349,6 @@ impl<T> BoundedEventReceiver<T> {
             .lock()
             .expect("bounded event queue mutex poisoned");
         if let Some(event) = queue.pop_front() {
-            metrics().record_event_queue_depth(queue.len() as u64);
             return Ok(event);
         }
         if self.inner.sender_count.load(Ordering::Acquire) == 0 {
@@ -443,7 +373,7 @@ impl<T> BoundedEventReceiver<T> {
     }
 
     /// Whether every sender has dropped. Events may still be queued.
-    pub(crate) fn is_disconnected(&self) -> bool {
+    pub fn is_disconnected(&self) -> bool {
         self.inner.sender_count.load(Ordering::Acquire) == 0
     }
 }
@@ -476,9 +406,7 @@ fn no_coalescing<T>(_event: &T) -> Option<QueueCoalesceKey> {
 }
 
 /// A bounded queue with no coalescing (the host command queue).
-pub(crate) fn plain_channel<T>(
-    capacity: usize,
-) -> (BoundedEventSender<T>, BoundedEventReceiver<T>) {
+pub fn plain_channel<T>(capacity: usize) -> (BoundedEventSender<T>, BoundedEventReceiver<T>) {
     bounded_event_channel(capacity, no_coalescing)
 }
 
@@ -505,101 +433,6 @@ fn eviction_index<T>(
 
     None
 }
-
-// ============================================================================
-// Control Plane: App-level communication
-// ============================================================================
-
-/// Control events sent from main thread to async runtime.
-///
-/// These are app-level lifecycle events, not per-window input events.
-/// In the fire-and-forget architecture, the main thread starts each window's
-/// UI thread directly, so these events are primarily informational.
-#[derive(Debug)]
-pub(crate) enum AppControlEvent {
-    /// A new window was created.
-    ///
-    /// This is informational - the main thread starts the window's UI
-    /// thread directly. This event allows the control task to track window
-    /// lifecycle for logging and coordination.
-    WindowCreated {
-        /// The session's stable identifier. Carried for protocol
-        /// completeness; the control task no longer reads it since the
-        /// window-lifecycle log was removed.
-        #[allow(dead_code)]
-        session_id: WindowSessionId,
-    },
-
-    /// A window was closed.
-    ///
-    /// The window's event channel has been closed, so the window's loop
-    /// will naturally terminate. This event is informational.
-    WindowClosed {
-        /// The session that was closed. Carried for protocol completeness;
-        /// the control task no longer reads it since the window-lifecycle
-        /// log was removed.
-        #[allow(dead_code)]
-        session_id: WindowSessionId,
-    },
-
-    /// The application is exiting.
-    ///
-    /// All windows are closing. The async runtime should clean up
-    /// and terminate.
-    Exiting,
-}
-
-/// Creates the control plane channels; command sends wake the host through `waker`.
-///
-/// Returns the main thread and async runtime halves of the control channels.
-pub(crate) fn create_control_channels(
-    waker: Arc<dyn HostWaker>,
-) -> (ControlChannelsTx, ControlChannelsRx) {
-    let (control_tx, control_rx) = bounded_event_channel(CONTROL_CHANNEL_CAPACITY, no_coalescing);
-    let (command_tx, command_rx) = host_channel(COMMAND_CHANNEL_CAPACITY, waker);
-
-    let tx = ControlChannelsTx {
-        control_tx,
-        command_tx: command_tx.clone(),
-        command_rx,
-    };
-    let rx = ControlChannelsRx { control_rx };
-    (tx, rx)
-}
-
-/// Control plane channels for the main winit thread.
-///
-/// Used to send app-level events and receive commands.
-pub(crate) struct ControlChannelsTx {
-    /// Sender for control events (window created, closed, exiting).
-    pub control_tx: AppControlEventTx,
-
-    /// Sender for commands to the main thread.
-    ///
-    /// This is cloned into per-window tasks for main-thread work such as
-    /// applying accessibility tree updates.
-    pub command_tx: AppCommandTx,
-
-    /// Receiver for commands from async runtime.
-    pub command_rx: AppCommandRx,
-}
-
-/// Control plane channels for the async runtime.
-///
-/// Used to receive app-level events and send commands.
-pub(crate) struct ControlChannelsRx {
-    /// Receiver for control events.
-    pub control_rx: AppControlEventRx,
-}
-
-/// Sender half for app-level control events.
-pub(crate) type AppControlEventTx = BoundedEventSender<AppControlEvent>;
-/// Receiver half for app-level control events.
-pub(crate) type AppControlEventRx = BoundedEventReceiver<AppControlEvent>;
-/// Sender half for app commands; every send wakes the winit host (H01).
-pub(crate) type AppCommandTx = HostSender<AppCommand>;
-/// Receiver half for app commands (drained by the winit host).
-pub(crate) type AppCommandRx = HostReceiver<AppCommand>;
 
 // ============================================================================
 // Data Plane: Per-window communication
@@ -654,7 +487,7 @@ impl WheelSequenceEvent {
     /// the wheel event's OS time, or its receive time when the host had none
     /// it could trust.
     #[inline]
-    pub fn timestamp(&self) -> crate::component::EventTimestamp {
+    pub fn timestamp(&self) -> EventTimestamp {
         match &self.kind {
             WheelSequenceKind::Direct(gesture) => gesture.timestamp(),
             WheelSequenceKind::Momentum(momentum) => momentum.signal.timestamp(),
@@ -663,8 +496,7 @@ impl WheelSequenceEvent {
 }
 
 /// Maximum timestamp gap accepted by both producer and container handoff.
-pub(crate) const MOMENTUM_PHASE_HANDOFF_WINDOW: std::time::Duration =
-    std::time::Duration::from_millis(50);
+pub const MOMENTUM_PHASE_HANDOFF_WINDOW: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Events for a specific window.
 ///
@@ -746,9 +578,6 @@ pub enum WindowEvent {
     /// `ViewContainer::handle_wheel_sequence_input`.
     WheelSequence(WheelSequenceEvent),
 
-    /// AccessKit requested an action for an accessibility node in this window.
-    AccessibilityAction(ActionRequest),
-
     /// The refresh period derived from the window's monitor has changed.
     ///
     /// Sent when the window moves between monitors with different refresh
@@ -786,7 +615,7 @@ pub type WindowEventRx = BoundedEventReceiver<WindowEvent>;
 /// Creates a bounded per-window event channel whose admitted sends, and the
 /// drop of its last sender, wake `waker` (the window's `WakeSlot`, which
 /// signals `EVENT`).
-pub(crate) fn create_window_channel(waker: Arc<dyn QueueWaker>) -> (WindowEventTx, WindowEventRx) {
+pub fn create_window_channel(waker: Arc<dyn QueueWaker>) -> (WindowEventTx, WindowEventRx) {
     waking_channel(
         WINDOW_EVENT_CHANNEL_CAPACITY,
         window_event_coalesce_key,
@@ -808,15 +637,16 @@ fn window_event_coalesce_key(event: &WindowEvent) -> Option<QueueCoalesceKey> {
         | WindowEvent::PointerGesture(_)
         | WindowEvent::WheelSequence(_)
         | WindowEvent::Occluded { .. }
-        | WindowEvent::ThemeChanged { .. }
-        | WindowEvent::AccessibilityAction(_) => None,
+        | WindowEvent::ThemeChanged { .. } => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::component::{EventTimestamp, PointerGestureEvent, PointerSignalEvent};
-    use crate::input::{Key, KeyboardEvent, Modifiers, PhysicalKey, ScrollDelta};
+    use crate::input::{
+        EventTimestamp, Key, KeyboardEvent, Modifiers, PhysicalKey, PointerGestureEvent,
+        PointerSignalEvent, ScrollDelta,
+    };
 
     use super::*;
 
@@ -1024,61 +854,6 @@ mod tests {
             ));
         }
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
-    }
-
-    #[tokio::test]
-    async fn bounded_receiver_finishes_after_senders_drop() {
-        let (tx, mut rx) = bounded_event_channel(2, window_event_coalesce_key);
-
-        tx.send(WindowEvent::RedrawRequested)
-            .expect("redraw should queue");
-        drop(tx);
-
-        assert!(matches!(
-            rx.recv().await,
-            Some(WindowEvent::RedrawRequested)
-        ));
-        assert!(rx.recv().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn last_sender_drop_stores_a_wakeup_for_a_not_yet_registered_waiter() {
-        // White-box pin for the disconnect wakeup contract: the last-sender
-        // drop must leave a stored wakeup (permit) that a waiter registering
-        // only *later* still observes — even if a recv implementation
-        // registered its `Notified` future only after the empty check, as
-        // the pre-fix one did. `notify_waiters` stores nothing for future
-        // waiters, which was exactly the lost-wakeup hang on the
-        // window-close path.
-        let (tx, rx) = bounded_event_channel::<WindowEvent>(2, no_coalescing);
-        let inner = std::sync::Arc::clone(&rx.inner);
-
-        drop(tx); // last sender gone; nothing is waiting yet
-
-        tokio::time::timeout(std::time::Duration::from_secs(1), inner.notify.notified())
-            .await
-            .expect("a waiter registering after the last sender drop must still wake");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn recv_returns_none_when_last_sender_drops_mid_wait() {
-        // Race the last-sender drop against a receiver parking on an empty
-        // queue. The hang window is between `try_recv` observing Empty and
-        // the receiver registering with the `Notify`; if the drop lands in
-        // it, the old code slept forever (leaking the window task). Looped
-        // because the interleaving is scheduler-dependent.
-        for _ in 0..200 {
-            let (tx, mut rx) = bounded_event_channel::<WindowEvent>(2, no_coalescing);
-            let recv_task = tokio::spawn(async move { rx.recv().await });
-            tokio::task::yield_now().await; // let the receiver park on Empty
-            drop(tx); // last sender gone
-
-            let result = tokio::time::timeout(std::time::Duration::from_secs(1), recv_task)
-                .await
-                .expect("recv must observe the disconnect, not sleep forever")
-                .expect("receiver task must not panic");
-            assert!(result.is_none(), "drained channel must finish with None");
-        }
     }
 
     #[test]

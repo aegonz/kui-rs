@@ -124,9 +124,9 @@ impl DisplayInfo {
     /// check, so this needs macOS 12: before it, `maximumFramesPerSecond`
     /// raises an unrecognized-selector exception instead of returning 0.
     pub fn for_window(window: &winit::window::Window) -> Option<Self> {
-        use objc2::rc::Retained;
-        use objc2_app_kit::NSScreen;
-        use objc2_foundation::MainThreadMarker;
+        use objc2_06::MainThreadMarker;
+        use objc2_06::rc::Retained;
+        use objc2_app_kit_03::NSScreen;
         use winit::platform::macos::MonitorHandleExtMacOS;
 
         // NSScreen methods are MainThreadOnly. We must be on the main thread
@@ -151,10 +151,10 @@ impl DisplayInfo {
         // main thread, satisfying NSScreen's threading contract.
         let screen: Retained<NSScreen> = unsafe { Retained::retain(ns_screen_ptr)? };
 
-        // SAFETY: We are on the main thread (confirmed by _mtm above). The
-        // selector exists from macOS 12, which this function needs (see its
-        // doc). A reading of 0 maps to None.
-        let fps_raw: isize = unsafe { screen.maximumFramesPerSecond() };
+        // On the main thread (`_mtm` above). The selector exists from macOS
+        // 12, which this function needs (see its doc). A reading of 0 maps
+        // to None.
+        let fps_raw: isize = screen.maximumFramesPerSecond();
         // Convert Hz → milliHertz to match winit's native unit. checked_mul
         // guards against theoretical overflow (u32::MAX / 1000 ≈ 4.29 MHz,
         // far above any real refresh rate, but be explicit).
@@ -163,18 +163,15 @@ impl DisplayInfo {
             .filter(|&hz| hz > 0)
             .and_then(|hz| hz.checked_mul(1_000));
 
-        // SAFETY: We are on the main thread.
-        let monitor_name = Some(unsafe { screen.localizedName() }.to_string());
+        let monitor_name = Some(screen.localizedName().to_string());
 
-        // SAFETY: on the main thread (`_mtm` above). Both are macOS 12+
+        // On the main thread (`_mtm` above). Both are macOS 12+
         // (NSScreen.h:105-120), as `maximumFramesPerSecond` above is. A
         // zero, negative or non-finite reading maps to `None`.
-        let (shortest_s, longest_s) = unsafe {
-            (
-                screen.minimumRefreshInterval(),
-                screen.maximumRefreshInterval(),
-            )
-        };
+        let (shortest_s, longest_s) = (
+            screen.minimumRefreshInterval(),
+            screen.maximumRefreshInterval(),
+        );
         // The monitor's `native_id` is its `CGDirectDisplayID`; the binding
         // is safe and needs no thread.
         let built_in = objc2_core_graphics_03::CGDisplayIsBuiltin(monitor.native_id());
@@ -267,7 +264,7 @@ impl WindowDisplay {
 
 /// Store `info` as a window's cached display when a field changed. Returns
 /// whether it did.
-pub(crate) fn cache_display_info(cached: &RefCell<Option<DisplayInfo>>, info: DisplayInfo) -> bool {
+pub fn cache_display_info(cached: &RefCell<Option<DisplayInfo>>, info: DisplayInfo) -> bool {
     if cached.borrow().as_ref() == Some(&info) {
         return false;
     }

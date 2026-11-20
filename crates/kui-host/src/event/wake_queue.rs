@@ -28,9 +28,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tokio::sync::mpsc::error::TrySendError;
-
-use super::channel::{BoundedEventReceiver, BoundedEventSender, plain_channel};
+use super::channel::{BoundedEventReceiver, BoundedEventSender, TrySendError, plain_channel};
 
 /// The host's event loop has exited, so no wake can be delivered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

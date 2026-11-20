@@ -6,8 +6,7 @@
 //! the originating device. This is the seam that prevents a channel
 //! from being silently unsupported (the root cause of the trackpad bug).
 
-use crate::component::{PointerGestureEvent, PointerSignalEvent};
-use crate::input::{ScrollDelta, TouchPhase};
+use crate::input::{PointerGestureEvent, PointerSignalEvent, ScrollDelta, TouchPhase};
 
 /// Which physical device produced the scroll.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,17 +50,7 @@ pub struct ScrollInput {
 impl ScrollInput {
     /// Decode a wheel/pointer-signal scroll event.
     pub fn from_signal(event: &PointerSignalEvent) -> Self {
-        // The vocabulary grows by addition: a signal this decoder does not
-        // know moves nothing.
-        let PointerSignalEvent::Scroll { delta, .. } = event else {
-            return Self {
-                dx: 0.0,
-                dy: 0.0,
-                phase: TouchPhase::Moved,
-                source: ScrollSource::Wheel,
-                scale: 0.0,
-            };
-        };
+        let PointerSignalEvent::Scroll { delta, .. } = event;
         let (dx, dy) = delta.content_delta_pixels();
         let source = match delta {
             ScrollDelta::Lines { .. } => ScrollSource::Wheel,
@@ -114,14 +103,6 @@ impl ScrollInput {
                 source: ScrollSource::Trackpad,
                 scale: 0.0,
             },
-            // A gesture this decoder does not know moves nothing.
-            _ => Self {
-                dx: 0.0,
-                dy: 0.0,
-                phase: TouchPhase::Moved,
-                source: ScrollSource::Trackpad,
-                scale: 0.0,
-            },
         }
     }
 }
@@ -129,7 +110,7 @@ impl ScrollInput {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::component::EventTimestamp;
+    use crate::input::EventTimestamp;
 
     #[test]
     fn gesture_update_maps_pan_delta_to_dx_dy() {
@@ -218,19 +199,19 @@ mod tests {
 /// threshold, so no input is ever lost — while alternating jitter still
 /// cancels, because the residual is signed.
 #[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct PreciseDeltaBank {
+pub struct PreciseDeltaBank {
     x: f32,
     y: f32,
 }
 
 impl PreciseDeltaBank {
     /// Per-event noise threshold shared by ScrollView and VirtualGrid.
-    pub(crate) const THRESHOLD: f32 = 0.5;
+    pub const THRESHOLD: f32 = 0.5;
 
     /// Bank only axes this surface can currently move in the sample's
     /// direction. An accepted sub-threshold sample is owned by this surface
     /// even before it releases; ancestors must not bank the same pixels too.
-    pub(crate) fn apply_filtered(
+    pub fn apply_filtered(
         &mut self,
         dx: f32,
         dy: f32,
@@ -248,14 +229,14 @@ impl PreciseDeltaBank {
 
     /// A new/cancelled gesture must not inherit fractional input from the
     /// prior transaction.
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.x = 0.0;
         self.y = 0.0;
     }
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct BankedDelta {
+pub struct BankedDelta {
     pub dx: f32,
     pub dy: f32,
     /// At least one non-zero axis was accepted by this surface. This remains
@@ -286,7 +267,7 @@ fn bank_axis(residual: &mut f32, delta: f32, accept: bool) -> (f32, bool) {
 /// Whether an offset-coordinate delta can move an axis before clamping.
 /// `overscroll` is zero for hard-clamped devices and the configured stretch
 /// cap for a trackpad rubber-band gesture.
-pub(crate) fn can_consume_offset_delta(
+pub fn can_consume_offset_delta(
     current: f32,
     delta_offset: f32,
     max_scroll: f32,

@@ -16,6 +16,8 @@ pub mod latency_histogram;
 #[cfg(feature = "metrics")]
 pub mod link_slots;
 pub mod startup;
+#[cfg(feature = "metrics")]
+pub mod window_timings;
 
 #[cfg(feature = "metrics")]
 pub use frame_timings_ring::{

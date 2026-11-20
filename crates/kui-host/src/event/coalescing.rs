@@ -4,7 +4,7 @@
 //! such as pointer movement, resize, and redraw requests can be reduced to the
 //! newest event before a frame is presented. Discrete input is flushed in order.
 
-use crate::component::InputEvent;
+use crate::input::InputEvent;
 
 use super::WindowEvent;
 
@@ -29,7 +29,7 @@ struct PendingCoalescedEvent {
 
 /// Diagnostics for one event drain pass.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct EventDrainStats {
+pub struct EventDrainStats {
     /// Events accepted by the drain.
     pub input_events: usize,
     /// Events emitted after coalescing.
@@ -40,7 +40,7 @@ pub(crate) struct EventDrainStats {
 
 /// Coalesces replaceable event bursts while preserving discrete input order.
 #[derive(Debug, Default)]
-pub(crate) struct CoalescedWindowEventDrain {
+pub struct CoalescedWindowEventDrain {
     pending: Option<PendingCoalescedEvent>,
     output: Vec<WindowEvent>,
     stats: EventDrainStats,
@@ -50,7 +50,7 @@ impl CoalescedWindowEventDrain {
     /// An empty drain that pushes into `output`, cleared first, so a caller
     /// that hands back the last batch's storage allocates nothing (H-5). A
     /// drain with no storage of its own yet is `Self::default()`.
-    pub(crate) fn with_output(mut output: Vec<WindowEvent>) -> Self {
+    pub fn with_output(mut output: Vec<WindowEvent>) -> Self {
         output.clear();
         Self {
             pending: None,
@@ -60,7 +60,7 @@ impl CoalescedWindowEventDrain {
     }
 
     /// Push one event into the drain.
-    pub(crate) fn push(&mut self, event: WindowEvent) {
+    pub fn push(&mut self, event: WindowEvent) {
         self.stats.input_events += 1;
 
         let Some(key) = coalesce_key(&event) else {
@@ -85,7 +85,7 @@ impl CoalescedWindowEventDrain {
     }
 
     /// Finish the drain and return coalesced events plus stats.
-    pub(crate) fn finish(mut self) -> (Vec<WindowEvent>, EventDrainStats) {
+    pub fn finish(mut self) -> (Vec<WindowEvent>, EventDrainStats) {
         self.flush_pending();
         self.stats.output_events = self.output.len();
         (self.output, self.stats)
@@ -112,19 +112,20 @@ fn coalesce_key(event: &WindowEvent) -> Option<CoalesceKey> {
         | WindowEvent::PointerGesture(_)
         | WindowEvent::WheelSequence(_)
         | WindowEvent::Occluded { .. }
-        | WindowEvent::ThemeChanged { .. }
-        | WindowEvent::AccessibilityAction(_) => None,
+        | WindowEvent::ThemeChanged { .. } => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::component::{EventTimestamp, PointerGestureEvent, PointerSignalEvent};
     use crate::event::{
         PointerMomentumEvent, PointerMomentumPhase, WheelSequenceEvent, WheelSequenceId,
         WheelSequenceKind, WindowGeometry,
     };
-    use crate::input::{Key, KeyboardEvent, Modifiers, MouseButton, PhysicalKey, ScrollDelta};
+    use crate::input::{
+        EventTimestamp, Key, KeyboardEvent, Modifiers, MouseButton, PhysicalKey,
+        PointerGestureEvent, PointerSignalEvent, ScrollDelta,
+    };
 
     use super::*;
 
@@ -313,7 +314,7 @@ mod tests {
                     scale_factor: 2.0,
                 },
             }
-            if logical_size == crate::layout::Size::new(640.0, 480.0)
+            if logical_size == kui_types::Size::new(640.0, 480.0)
         ));
     }
 
@@ -349,7 +350,7 @@ mod tests {
 
     #[test]
     fn coalesces_background_changes_to_the_newest_colour() {
-        use crate::style::Color;
+        use kui_types::Color;
         let mut drain = CoalescedWindowEventDrain::default();
         drain.push(WindowEvent::Background {
             color: Color::rgb(1, 1, 1),

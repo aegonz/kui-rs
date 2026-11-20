@@ -2,7 +2,21 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::WindowPosition;
+/// A window's logical position on the desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowPosition {
+    /// X coordinate.
+    pub x: i32,
+    /// Y coordinate.
+    pub y: i32,
+}
+
+impl WindowPosition {
+    /// Create a new logical window position.
+    pub const fn new(x: i32, y: i32) -> Self {
+        Self { x, y }
+    }
+}
 
 /// Logical size for a desktop window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,7 +102,7 @@ impl WindowMonitorIdentity {
         }
     }
 
-    pub(crate) fn match_score(&self, saved: &Self) -> u8 {
+    pub fn match_score(&self, saved: &Self) -> u8 {
         let same_name = self.name.is_some() && self.name == saved.name;
         let same_position = self.physical_position == saved.physical_position;
         let same_size = self.physical_size == saved.physical_size;

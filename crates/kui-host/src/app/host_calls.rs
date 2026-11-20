@@ -29,8 +29,8 @@ use parking_lot::Mutex;
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::window::{CursorGrabMode, CursorIcon, Window};
 
-use crate::layout::Rect;
 use crate::window::WindowId;
+use kui_types::Rect;
 
 /// The host calls a window has written and the host has not taken yet.
 /// Each field is the newest value of one call, `None` when it has not
@@ -61,7 +61,7 @@ impl HostCalls {
     /// IME switch drops the area held before it, which belongs to the field
     /// that had focus then; only an area written with or after the switch
     /// is kept.
-    pub(crate) fn merge(&mut self, newer: Self) {
+    pub fn merge(&mut self, newer: Self) {
         self.cursor = newer.cursor.or(self.cursor);
         self.cursor_visible = newer.cursor_visible.or(self.cursor_visible);
         self.grab = newer.grab.or(self.grab);
@@ -78,7 +78,7 @@ impl HostCalls {
     /// area is set, so a field focused since the last take gets both, in
     /// that order. An area written before IME was switched off is not
     /// made: it belongs to a field that lost focus.
-    pub(crate) fn in_order(self) -> impl Iterator<Item = HostCall> {
+    pub fn in_order(self) -> impl Iterator<Item = HostCall> {
         let ime_area = self.ime_area.filter(|_| self.ime_allowed != Some(false));
         [
             self.cursor.map(HostCall::Cursor),
@@ -130,7 +130,7 @@ impl ImeArea {
 
 /// One call the host makes on a window ([`HostCalls::in_order`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HostCall {
+pub enum HostCall {
     /// `Window::set_cursor`.
     Cursor(CursorIcon),
     /// `Window::set_cursor_visible`.
@@ -146,7 +146,7 @@ pub(crate) enum HostCall {
 /// Where a [`HostCallCell`] sends its wake. Production's is the host's
 /// `EventLoopProxy<HostWake>`, which queues `HostWake::HostCalls` and wakes
 /// the run loop without waiting.
-pub(crate) trait HostCallSink: Send + Sync + 'static {
+pub trait HostCallSink: Send + Sync + 'static {
     /// Wake the host to take window `id`'s calls. Must not block; a host
     /// that has exited ignores it.
     fn queue(&self, id: WindowId);
@@ -154,7 +154,7 @@ pub(crate) trait HostCallSink: Send + Sync + 'static {
 
 /// A window's host calls, written by its UI thread and taken by the host.
 /// See the module docs.
-pub(crate) struct HostCallCell {
+pub struct HostCallCell {
     id: WindowId,
     /// The calls not taken yet. Locked only to merge a write or to take.
     calls: Mutex<HostCalls>,
@@ -166,7 +166,7 @@ pub(crate) struct HostCallCell {
 
 impl HostCallCell {
     /// A clean cell for window `id`, waking its host through `sink`.
-    pub(crate) fn new(id: WindowId, sink: Arc<dyn HostCallSink>) -> Self {
+    pub fn new(id: WindowId, sink: Arc<dyn HostCallSink>) -> Self {
         Self {
             id,
             calls: Mutex::new(HostCalls::default()),
@@ -179,7 +179,7 @@ impl HostCallCell {
     /// wake the host once. An empty `calls` owes no wake. Never waits for
     /// the host: the lock is held only for the merge, and the wake is sent
     /// after it is released.
-    pub(crate) fn write(&self, calls: HostCalls) {
+    pub fn write(&self, calls: HostCalls) {
         if calls.is_empty() {
             return;
         }
@@ -194,7 +194,7 @@ impl HostCallCell {
     }
 
     /// Host: re-arm, then take every call written so far.
-    pub(crate) fn take(&self) -> HostCalls {
+    pub fn take(&self) -> HostCalls {
         self.queued.store(false, Ordering::SeqCst);
         std::mem::take(&mut *self.calls.lock())
     }
@@ -204,7 +204,7 @@ impl HostCallCell {
     /// before each window event, so the calls are made before any event of
     /// a later turn than their write is handled, and their wake, when it
     /// comes, finds the cell empty.
-    pub(crate) fn take_if_queued(&self) -> Option<HostCalls> {
+    pub fn take_if_queued(&self) -> Option<HostCalls> {
         // SeqCst, as `write`'s swap: a write whose swap this load misses
         // has also sent its wake, which takes it.
         self.queued.load(Ordering::SeqCst).then(|| self.take())
@@ -213,7 +213,7 @@ impl HostCallCell {
     /// A cell whose wakes a [`CountingSink`] counts (`test`, `testing`):
     /// the loop harness and the headless step have no host.
     #[cfg(any(test, feature = "testing"))]
-    pub(crate) fn counting(id: WindowId) -> (Arc<Self>, Arc<CountingSink>) {
+    pub fn counting(id: WindowId) -> (Arc<Self>, Arc<CountingSink>) {
         let sink = Arc::new(CountingSink::default());
         let cell = Self::new(id, Arc::clone(&sink) as Arc<dyn HostCallSink>);
         (Arc::new(cell), sink)
@@ -223,14 +223,14 @@ impl HostCallCell {
 /// Counts the wakes it receives and wakes nothing (`test`, `testing`).
 #[cfg(any(test, feature = "testing"))]
 #[derive(Debug, Default)]
-pub(crate) struct CountingSink {
+pub struct CountingSink {
     wakes: AtomicU32,
 }
 
 #[cfg(any(test, feature = "testing"))]
 impl CountingSink {
     /// The wakes received so far.
-    pub(crate) fn wakes(&self) -> u32 {
+    pub fn wakes(&self) -> u32 {
         // Relaxed: a reader that must see a wake is ordered after the
         // writer by other means (a join, or the loop harness's probe lock).
         self.wakes.load(Ordering::Relaxed)
@@ -246,7 +246,7 @@ impl HostCallSink for CountingSink {
 
 /// The window a host makes its calls on: the winit window, or a test's
 /// recorder. Main thread only.
-pub(crate) trait HostCallTarget {
+pub trait HostCallTarget {
     /// `Window::set_cursor`.
     fn set_cursor(&self, icon: CursorIcon);
     /// `Window::set_cursor_visible`.
@@ -292,7 +292,7 @@ impl HostCallTarget for Window {
 /// Host: make window `id`'s taken `calls` on `target`, in
 /// [`HostCalls::in_order`]'s order. A grab that fails is logged; the drag
 /// then continues inside the window only.
-pub(crate) fn make_host_calls(calls: HostCalls, target: &impl HostCallTarget, id: WindowId) {
+pub fn make_host_calls(calls: HostCalls, target: &impl HostCallTarget, id: WindowId) {
     for call in calls.in_order() {
         match call {
             HostCall::Cursor(icon) => target.set_cursor(icon),
@@ -316,7 +316,7 @@ pub(crate) fn make_host_calls(calls: HostCalls, target: &impl HostCallTarget, id
 /// Host: make the calls each of `windows` owes, on its own target, before
 /// their wakes are delivered. A window that owes nothing costs one atomic
 /// load and gets no call.
-pub(crate) fn make_owed_host_calls<'a, T: HostCallTarget + 'a>(
+pub fn make_owed_host_calls<'a, T: HostCallTarget + 'a>(
     windows: impl IntoIterator<Item = (&'a HostCallCell, &'a T)>,
 ) {
     for (cell, target) in windows {
