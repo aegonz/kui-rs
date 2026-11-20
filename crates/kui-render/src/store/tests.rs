@@ -1,7 +1,7 @@
 //! The store without a GPU: placement, retirement and the table's bounds.
 
 use kui_records::{
-    DeltaFlags, FrameDelta, Layer, Paint, QuadRec, RowIndex, SegmentHeader, SegmentId,
+    DeltaFlags, FrameDelta, Layer, LineRec, Paint, QuadRec, RowIndex, SegmentHeader, SegmentId,
 };
 use kui_types::Color;
 
@@ -191,6 +191,74 @@ fn past_the_budget_segments_take_the_transient_region() {
         store.painter().last().map(|entry| entry.first),
         Some(block.first)
     );
+}
+
+/// A removal frees room that a rewrite in the same delta takes.
+#[test]
+fn a_removal_makes_room_for_a_rewrite_in_the_same_delta() {
+    let mut store = Store::new(config(1024, 4 * QUAD));
+    let mut delta = FrameDelta::new();
+    for index in 0..5 {
+        write(&mut delta, index, 0, 1);
+    }
+    apply(&mut store, &delta, idle(0));
+    store.refresh();
+    assert!(block_of(&store, 4).is_none(), "past the budget");
+    delta.reset();
+    delta.remove_segment(SegmentId::new(0, 0).expect("id"));
+    write(&mut delta, 4, 0, 1);
+    apply(&mut store, &delta, idle(1));
+    let block = block_of(&store, 4).expect("moved back to a block");
+    assert_eq!(store.stats().transient_bytes, 0);
+    store.refresh();
+    assert_eq!(
+        store.painter().last().map(|entry| entry.first),
+        Some(block.first)
+    );
+}
+
+/// A segment of two quads and two lines (lines first when `lines_first`).
+fn write_mixed(delta: &mut FrameDelta, index: u32, lines_first: bool) {
+    let paint = Paint::Literal(Color::rgb(1, 2, 3));
+    let quad = QuadRec::new([0.0, 0.0, 1.0, 1.0], paint, RowIndex::ZERO);
+    let line = LineRec::new([0.0, 0.0], [1.0, 1.0], 1.0, paint, RowIndex::ZERO);
+    let mut segment = delta.begin_segment(SegmentHeader {
+        id: SegmentId::new(index, 0).expect("small id"),
+        layer: Layer::Base,
+        root_row: RowIndex::ZERO,
+        order_key: u64::from(index),
+        clip_group: 0,
+    });
+    if lines_first {
+        segment.push(&[line; 2]);
+        segment.push(&[quad; 2]);
+    } else {
+        segment.push(&[quad; 2]);
+        segment.push(&[line; 2]);
+    }
+    segment.finish();
+}
+
+/// A rewrite that swaps its runs' kinds keeps every count and block, and
+/// still sends each entry to its new kind.
+#[test]
+fn a_kind_swap_with_equal_counts_reads_its_addresses_again() {
+    let mut store = Store::new(config(1024, u64::MAX));
+    let mut delta = FrameDelta::new();
+    write_mixed(&mut delta, 0, false);
+    apply(&mut store, &delta, idle(0));
+    store.refresh();
+    let slots = |store: &Store| -> Vec<u8> { store.painter().iter().map(|e| e.slot).collect() };
+    let before = slots(&store);
+    assert_eq!(before.len(), 2);
+    assert_ne!(before[0], before[1]);
+    delta.reset();
+    write_mixed(&mut delta, 0, true);
+    apply(&mut store, &delta, idle(1));
+    assert_eq!(store.touched, [0], "the kinds changed: read again");
+    let changes = store.refresh();
+    assert!(changes.addresses && !changes.structure, "{changes:?}");
+    assert_eq!(slots(&store), [before[1], before[0]]);
 }
 
 #[test]
