@@ -1,0 +1,557 @@
+use kui_records::DeltaCapacity;
+
+use super::lane::Lane;
+use super::*;
+use crate::cells::{Latest, LatestTx, Local};
+use crate::inbox::Overflow;
+
+/// The cells the probes read: locals, and one-window `Latest`s.
+struct Cells {
+    locals: Vec<Local<u64>>,
+    latest: Vec<Latest<u64>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Src {
+    L(usize),
+    C(usize),
+}
+
+/// A node that reads `reads[lane]` in each lane, counts its runs, keeps
+/// what it saw, and in lane `write.0` sets local `write.1` to one more than
+/// the sum it read.
+#[derive(Default)]
+struct Probe {
+    st: Option<StateId<Cells>>,
+    reads: [Vec<Src>; 6],
+    runs: [u32; 6],
+    seen: [Vec<u64>; 6],
+    write: Option<(u8, usize)>,
+}
+
+impl Probe {
+    fn reading(st: StateId<Cells>, lane: u8, reads: &[Src]) -> Self {
+        let mut probe = Self {
+            st: Some(st),
+            ..Self::default()
+        };
+        probe.reads[lane as usize] = reads.to_vec();
+        probe
+    }
+
+    fn writing(mut self, lane: u8, local: usize) -> Self {
+        self.write = Some((lane, local));
+        self
+    }
+
+    fn read<L: Lane>(&mut self, rd: &Rd<'_, L>) -> u64 {
+        let lane = L::BIT as usize;
+        self.runs[lane] += 1;
+        self.seen[lane].clear();
+        let Some(st) = self.st.filter(|_| !self.reads[lane].is_empty()) else {
+            return 1;
+        };
+        let cells = rd.state(st);
+        for &src in &self.reads[lane] {
+            let value = match src {
+                Src::L(k) => *rd.local(&cells.locals[k]),
+                Src::C(k) => rd.latest(&cells.latest[k]),
+            };
+            self.seen[lane].push(value);
+        }
+        self.seen[lane].iter().sum::<u64>() + 1
+    }
+
+    /// The write this lane makes, if any.
+    fn write(&self, lane: u8) -> Option<usize> {
+        self.write.filter(|w| w.0 == lane).map(|w| w.1)
+    }
+}
+
+fn set_local(k: usize, value: u64) -> impl FnOnce(&mut Cells, &mut Marks) + Send + 'static {
+    move |cells, marks| {
+        cells.locals[k].set(marks, value);
+    }
+}
+
+impl Body for Probe {
+    fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let value = self.read(rd);
+        if let (Some(k), Some(st)) = (self.write(BUILD), self.st) {
+            cx.update(st, set_local(k, value));
+        }
+    }
+    fn measure(&mut self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) {
+        let value = self.read(rd);
+        if let (Some(k), Some(st)) = (self.write(MEASURE), self.st) {
+            cx.update(st, set_local(k, value));
+        }
+    }
+    fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        let value = self.read(rd);
+        if let (Some(k), Some(st)) = (self.write(PLACE), self.st) {
+            cx.update(st, set_local(k, value));
+        }
+    }
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let value = self.read(rd);
+        if let (Some(k), Some(st)) = (self.write(PAINT), self.st) {
+            cx.update(st, set_local(k, value));
+        }
+    }
+    fn props(&mut self, rd: &Rd<'_, lane::Props>, _cx: &mut PropsCx<'_>) {
+        self.read(rd);
+    }
+    fn semantics(&mut self, rd: &Rd<'_, lane::Semantics>, _cx: &mut SemanticsCx) {
+        self.read(rd);
+    }
+}
+
+struct Window {
+    phases: Phases,
+    delta: FrameDelta,
+    st: StateId<Cells>,
+    tx: Vec<LatestTx<u64>>,
+}
+
+const DELTA: DeltaCapacity = DeltaCapacity {
+    arena_bytes: 4 << 10,
+    segments: 8,
+    runs: 8,
+    edits: 8,
+    ids: 8,
+};
+
+impl Window {
+    fn new(config: Config, locals: usize, cells: usize) -> Self {
+        let mut phases = Phases::new(config, || {}, ());
+        let changes = phases.changes().clone();
+        let (latest, tx): (Vec<_>, Vec<_>) =
+            (0..cells).map(|_| Latest::new(&changes, 0_u64)).unzip();
+        let st = phases.lease().insert_state(|cx| Cells {
+            locals: (0..locals).map(|_| cx.local(0)).collect(),
+            latest,
+        });
+        let mut window = Self {
+            phases,
+            delta: FrameDelta::with_capacity(DELTA),
+            st,
+            tx,
+        };
+        window.frame();
+        window
+    }
+
+    fn frame(&mut self) -> Frame {
+        let frame = self.phases.frame(false, &mut self.delta);
+        self.delta.reset();
+        frame
+    }
+
+    /// Mount `body` under the root with `spec` and run its first frame.
+    fn mount(&mut self, spec: MountSpec, body: impl Body) -> NodeId {
+        let root = self.phases.root();
+        let node = self
+            .phases
+            .lease()
+            .mount(Some(root), At::End, spec, body)
+            .expect("a mount");
+        self.frame();
+        node
+    }
+
+    fn probe(&mut self, probe: Probe) -> NodeId {
+        self.mount(MountSpec::new(NodeKind::new(1)), probe)
+    }
+
+    fn body(&mut self, node: NodeId) -> &Probe {
+        self.phases.tree.body(node).expect("a probe")
+    }
+
+    fn runs(&mut self, node: NodeId) -> [u32; 6] {
+        self.body(node).runs
+    }
+
+    fn set(&mut self, k: usize, value: u64) {
+        let st = self.st;
+        self.phases
+            .lease()
+            .update(st, |cells, marks| cells.locals[k].set(marks, value));
+    }
+
+    fn edge_writes(&self) -> u64 {
+        self.phases.visits().edge_writes()
+    }
+}
+
+fn config() -> Config {
+    Config {
+        cells: 64,
+        nodes: 64,
+        rows: 64,
+        ..Config::default()
+    }
+}
+
+#[test]
+fn a_change_reruns_its_readers_in_their_lanes_alone() {
+    let mut w = Window::new(config(), 2, 2);
+    let st = w.st;
+    let paint = w.probe(Probe::reading(st, PAINT, &[Src::C(0), Src::L(1)]));
+    let build = w.probe(Probe::reading(st, BUILD, &[Src::L(1)]));
+    let other = w.probe(Probe::reading(st, PROPS, &[Src::C(1)]));
+    let (p, b, o) = (w.runs(paint), w.runs(build), w.runs(other));
+    w.tx[0].store(7);
+    w.frame();
+    assert_eq!(w.runs(paint)[PAINT as usize], p[PAINT as usize] + 1);
+    assert_eq!(w.body(paint).seen[PAINT as usize], [7, 0]);
+    assert_eq!(
+        (w.runs(build), w.runs(other)),
+        (b, o),
+        "no other reader ran"
+    );
+    w.set(1, 3);
+    w.frame();
+    assert_eq!(w.runs(build)[BUILD as usize], b[BUILD as usize] + 1);
+    assert_eq!(w.runs(paint)[PAINT as usize], p[PAINT as usize] + 2);
+    assert_eq!(w.runs(other), o);
+    assert!(!w.phases.wants_frame());
+    w.phases.check_edges().unwrap();
+}
+
+/// A Place write of a local only Paint reads re-runs Paint in the same
+/// frame, which then shows the written value.
+#[test]
+fn a_place_write_reruns_paint_in_the_same_frame() {
+    let mut w = Window::new(config(), 1, 1);
+    let st = w.st;
+    let writer = w.probe(Probe::reading(st, PLACE, &[Src::C(0)]).writing(PLACE, 0));
+    let reader = w.probe(Probe::reading(st, PAINT, &[Src::L(0)]));
+    let before = w.runs(reader)[PAINT as usize];
+    w.tx[0].store(41);
+    let frame = w.frame();
+    assert_eq!(w.runs(writer)[PLACE as usize], 2);
+    assert_eq!(w.runs(reader)[PAINT as usize], before + 1, "same frame");
+    assert_eq!(w.body(reader).seen[PAINT as usize], [42]);
+    assert_eq!(
+        frame,
+        Frame {
+            shown: true,
+            deferred: 0
+        }
+    );
+}
+
+/// A Paint write of a local Measure reads: Measure already ran, so the
+/// mark waits for the next frame.
+fn deferred(strict: bool) {
+    let mut w = Window::new(
+        Config {
+            strict_phase_writes: strict,
+            ..config()
+        },
+        1,
+        1,
+    );
+    let st = w.st;
+    let writer = w.probe(Probe::reading(st, PAINT, &[Src::C(0)]).writing(PAINT, 0));
+    let reader = w.probe(Probe::reading(st, MEASURE, &[Src::L(0)]));
+    let before = w.runs(reader)[MEASURE as usize];
+    w.tx[0].store(9);
+    let frame = w.frame();
+    assert_eq!(w.runs(writer)[PAINT as usize], 2);
+    assert_eq!(frame.deferred, 1);
+    assert_eq!(w.runs(reader)[MEASURE as usize], before, "not this frame");
+    assert!(w.phases.wants_frame());
+    assert_eq!(w.phases.pending_class(), DemandClass::Structural);
+    assert_eq!(w.frame().deferred, 0);
+    assert_eq!(w.runs(reader)[MEASURE as usize], before + 1);
+    assert_eq!(w.body(reader).seen[MEASURE as usize], [10]);
+}
+
+#[test]
+fn a_write_into_a_lane_already_run_is_deferred_when_not_strict() {
+    deferred(false);
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "a Paint write marked Measure of")
+)]
+fn a_strict_window_stops_a_debug_build_at_a_deferred_write() {
+    deferred(true);
+}
+
+/// R6: re-running a reader whose reads are unchanged writes no edge; one
+/// whose read order alternates writes edges every run (the control).
+#[test]
+fn an_unchanged_read_set_writes_no_edge() {
+    let mut w = Window::new(config(), 2, 1);
+    let st = w.st;
+    let steady = w.probe(Probe::reading(
+        st,
+        PAINT,
+        &[Src::C(0), Src::L(0), Src::C(0)],
+    ));
+    let print = w.phases.edge_fingerprint();
+    let writes = w.edge_writes();
+    for k in 1..50 {
+        w.tx[0].store(k);
+        w.frame();
+    }
+    assert_eq!(w.runs(steady)[PAINT as usize], 50);
+    assert_eq!(w.edge_writes(), writes, "steady: no edge written");
+    assert_eq!(w.phases.edge_fingerprint(), print);
+    // The control: the same two reads in alternating order.
+    let alternating = w.probe(Probe::reading(st, PAINT, &[Src::C(0), Src::L(1)]));
+    let writes = w.edge_writes();
+    for k in 50..60 {
+        let mut lease = w.phases.lease();
+        lease.body_mut::<Probe>(alternating).unwrap().reads[PAINT as usize].reverse();
+        w.tx[0].store(k);
+        w.frame();
+    }
+    assert_eq!(
+        w.edge_writes() - writes,
+        10 * 4,
+        "two removed, two added a run"
+    );
+    w.phases.check_edges().unwrap();
+}
+
+/// A reader of 10,000 locals whose first read toggles between two: each
+/// run removes and re-adds its whole list once (linear), and an unchanged
+/// run writes nothing.
+#[test]
+fn a_toggling_first_read_commits_in_linear_time() {
+    const READS: usize = 10_000;
+    let mut w = Window::new(config(), READS + 2, 0);
+    let st = w.st;
+    let reads: Vec<Src> = std::iter::once(Src::L(0))
+        .chain((2..=READS).map(Src::L))
+        .collect();
+    let writes = w.edge_writes();
+    let reader = w.probe(Probe::reading(st, PAINT, &reads));
+    assert_eq!(w.edge_writes() - writes, READS as u64);
+    for toggle in 1..=4 {
+        let writes = w.edge_writes();
+        let mut lease = w.phases.lease();
+        lease.body_mut::<Probe>(reader).unwrap().reads[PAINT as usize][0] = Src::L(toggle % 2);
+        lease.dirty(reader, LaneBits::from_bits(1 << PAINT));
+        w.frame();
+        assert_eq!(
+            w.edge_writes() - writes,
+            2 * READS as u64,
+            "toggle {toggle}"
+        );
+    }
+    let writes = w.edge_writes();
+    w.phases
+        .lease()
+        .dirty(reader, LaneBits::from_bits(1 << PAINT));
+    w.frame();
+    assert_eq!(w.edge_writes(), writes);
+    w.phases.check_edges().unwrap();
+}
+
+#[test]
+fn each_demand_class_is_named_by_its_lowest_reader() {
+    let mut w = Window::new(config(), 1, 6);
+    let st = w.st;
+    let overlay = MountSpec {
+        flags: NodeFlags::OVERLAY,
+        ..MountSpec::new(NodeKind::new(2))
+    };
+    w.probe(Probe::reading(st, BUILD, &[Src::C(0)]));
+    w.probe(Probe::reading(st, PAINT, &[Src::C(1)]));
+    w.probe(Probe::reading(st, PROPS, &[Src::C(2), Src::L(0)]));
+    w.mount(overlay, Probe::reading(st, PAINT, &[Src::C(3)]));
+    w.probe(Probe::reading(st, SEMANTICS, &[Src::C(4)]));
+    w.mount(overlay, Probe::reading(st, PROPS, &[Src::C(5), Src::C(1)]));
+    assert_eq!(w.phases.pending_class(), DemandClass::None, "nothing waits");
+    for (cell, class) in [
+        (0, DemandClass::Structural),
+        (1, DemandClass::Paint),
+        (2, DemandClass::Props),
+        (3, DemandClass::Overlay),
+        (4, DemandClass::None),
+        (5, DemandClass::Overlay),
+    ] {
+        w.tx[cell].store(1);
+        assert_eq!(w.phases.pending_class(), class, "cell {cell}");
+        w.frame();
+        assert_eq!(w.phases.pending_class(), DemandClass::None);
+    }
+    w.tx[3].store(2);
+    w.tx[2].store(2);
+    assert_eq!(
+        w.phases.pending_class(),
+        DemandClass::Props,
+        "the higher class"
+    );
+    w.frame();
+    w.set(0, 5);
+    assert_eq!(
+        w.phases.pending_class(),
+        DemandClass::Props,
+        "a lease's mark"
+    );
+}
+
+#[test]
+#[should_panic(expected = "all in use: raise Config::cells")]
+fn a_full_change_set_names_its_setting() {
+    let phases = Phases::new(config(), || {}, ());
+    let _cells: Vec<_> = (0..65)
+        .map(|_| Latest::new(phases.changes(), 0_u8))
+        .collect();
+}
+
+/// A local's id is freed with its state; the next local to take it marks
+/// the old reader once (a spurious run), whose commit drops the stale edge.
+#[test]
+fn a_reused_source_id_reruns_its_old_reader_once() {
+    let mut w = Window::new(config(), 0, 0);
+    let old = w.phases.lease().insert_state(|cx| Cells {
+        locals: vec![cx.local(1)],
+        latest: Vec::new(),
+    });
+    let reader = w.probe(Probe::reading(old, PAINT, &[Src::L(0)]));
+    let runs = w.runs(reader)[PAINT as usize];
+    // The reader stops reading it without running, then the state goes.
+    let mut lease = w.phases.lease();
+    lease.body_mut::<Probe>(reader).unwrap().reads[PAINT as usize].clear();
+    assert!(lease.remove_state(old).is_some());
+    let new = lease.insert_state(|cx| Cells {
+        locals: vec![cx.local(2)],
+        latest: Vec::new(),
+    });
+    lease.update(new, |cells, marks| cells.locals[0].set(marks, 3));
+    w.frame();
+    assert_eq!(w.runs(reader)[PAINT as usize], runs + 1, "one spurious run");
+    w.phases
+        .lease()
+        .update(new, |cells, marks| cells.locals[0].set(marks, 4));
+    w.frame();
+    assert_eq!(w.runs(reader)[PAINT as usize], runs + 1, "and no more");
+    w.phases.check_edges().unwrap();
+}
+
+/// An inbox a state owns is drained by the frame's ingest into the state,
+/// within the window's budget; what is left waits for the next frame.
+#[test]
+fn an_owned_inbox_is_ingested_within_the_budget() {
+    let mut w = Window::new(
+        Config {
+            ingest: Budget::events(2),
+            ..config()
+        },
+        1,
+        0,
+    );
+    let st = w.st;
+    let (inbox, tx) = Inbox::new(w.phases.changes(), 8, Overflow::Block);
+    w.phases
+        .lease()
+        .own_inbox(inbox, st, |cells, marks, event: &mut u64| {
+            cells.locals[0].set(marks, *event);
+        });
+    assert_eq!(w.phases.pending_class(), DemandClass::None);
+    let reader = w.probe(Probe::reading(st, PAINT, &[Src::L(0)]));
+    for event in 1..=5 {
+        tx.push(event).unwrap();
+    }
+    assert_eq!(
+        w.phases.pending_class(),
+        DemandClass::Structural,
+        "an inbox's class is unknown before its first ingest"
+    );
+    w.frame();
+    assert_eq!(w.body(reader).seen[PAINT as usize], [2]);
+    assert_eq!(w.phases.pending_class(), DemandClass::Paint, "learned");
+    w.frame();
+    w.frame();
+    assert_eq!(w.body(reader).seen[PAINT as usize], [5]);
+    assert_eq!(w.phases.pending_class(), DemandClass::None);
+}
+
+/// R7 through two windows' phases: a cell made for two windows, read in
+/// each through its own handle; the second window's subscription ends
+/// with its state, its drain releases the slot, and it subscribes again.
+#[test]
+fn a_second_window_subscribes_reads_and_subscribes_again() {
+    struct Held {
+        price: Latest<u64>,
+    }
+    struct Reader {
+        st: StateId<Held>,
+        seen: u64,
+    }
+    impl Body for Reader {
+        fn paint(&mut self, rd: &Rd<'_, lane::Paint>, _cx: &mut PaintCx<'_>) {
+            self.seen = rd.latest(&rd.state(self.st).price);
+        }
+    }
+    let (mut a, mut b) = (Window::new(config(), 0, 0), Window::new(config(), 0, 0));
+    let (price, mut tx) = Latest::with_windows(a.phases.changes(), 2, 1_u64);
+    let in_b = price.subscribe(b.phases.changes()).unwrap();
+    let held_a = a.phases.lease().insert_state(|_| Held { price });
+    let held_b = b.phases.lease().insert_state(|_| Held { price: in_b });
+    let reader_a = a.mount(
+        MountSpec::new(NodeKind::new(1)),
+        Reader {
+            st: held_a,
+            seen: 0,
+        },
+    );
+    let reader_b = b.mount(
+        MountSpec::new(NodeKind::new(1)),
+        Reader {
+            st: held_b,
+            seen: 0,
+        },
+    );
+    tx.store(5);
+    a.frame();
+    b.frame();
+    let seen = |w: &mut Window, node| w.phases.tree.body::<Reader>(node).unwrap().seen;
+    assert_eq!((seen(&mut a, reader_a), seen(&mut b, reader_b)), (5, 5));
+    // B lets go: the reader goes first, then the state holding the handle.
+    b.phases.lease().unmount(reader_b).unwrap();
+    let Held { price: gone } = b.phases.lease().remove_state(held_b).unwrap();
+    drop(gone);
+    b.frame();
+    let held = a.phases.lease().state(held_a).unwrap().price.clone();
+    let again = held.subscribe(b.phases.changes()).unwrap();
+    let held_b = b.phases.lease().insert_state(|_| Held { price: again });
+    let reader_b = b.mount(
+        MountSpec::new(NodeKind::new(1)),
+        Reader {
+            st: held_b,
+            seen: 0,
+        },
+    );
+    tx.store(6);
+    b.frame();
+    assert_eq!(seen(&mut b, reader_b), 6);
+}
+
+/// The planted edge bugs break the edges' own check.
+#[cfg(feature = "mutants")]
+#[test]
+fn the_planted_edge_bugs_fail_the_edge_check() {
+    let mut w = Window::new(config(), 2, 0);
+    w.phases.plant_edges(EdgeMutant::DropEdge);
+    let st = w.st;
+    w.probe(Probe::reading(st, PAINT, &[Src::L(0), Src::L(1)]));
+    assert!(w.phases.check_edges().is_err(), "DropEdge");
+
+    let mut w = Window::new(config(), 1, 0);
+    w.phases.plant_edges(EdgeMutant::StaleBack);
+    let st = w.st;
+    let first = w.probe(Probe::reading(st, PAINT, &[Src::L(0)]));
+    w.probe(Probe::reading(st, PAINT, &[Src::L(0)]));
+    w.phases.lease().unmount(first).unwrap();
+    assert!(w.phases.check_edges().is_err(), "StaleBack");
+}

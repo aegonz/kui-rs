@@ -21,7 +21,13 @@
 //!   otherwise waits for the next drain. No event is ever dropped.
 //! - **Ingest budget.** [`Inbox::drain`] stops at its [`Budget`]; what is
 //!   left is applied first by the next drain, and the inbox marks itself
-//!   changed so that drain happens.
+//!   changed so that drain happens. A timed budget ([`Budget::until`])
+//!   reads the clock every [`Budget::CLOCK_EVERY`] (16) events, so it
+//!   overruns its deadline by up to 16 events: an inbox of snapshot pages,
+//!   where one event is a large apply, uses [`Budget::events`] (#5).
+//! - **Owned by a state.** A window's frame drains each inbox a state
+//!   owns (`phase::Lease::own_inbox`) in its ingest, in registration
+//!   order, within the window's `Config::ingest`.
 
 use std::time::Instant;
 
@@ -79,8 +85,17 @@ impl Budget {
         }
     }
 
-    /// How many events a timed drain applies between clock reads.
+    /// How many events a timed drain applies between clock reads, and so
+    /// the most it overruns its deadline by.
     pub const CLOCK_EVERY: usize = 16;
+
+    /// What is left of this budget after `applied` events.
+    pub(crate) const fn after(self, applied: usize) -> Self {
+        Self {
+            events: self.events.saturating_sub(applied),
+            until: self.until,
+        }
+    }
 
     fn spent(&self, applied: usize) -> bool {
         applied >= self.events
@@ -202,6 +217,12 @@ impl<T: Send> Inbox<T> {
     /// The inbox's bit in its window's [`Changes`].
     pub fn id(&self) -> CellId {
         self.shared.mark.id()
+    }
+
+    /// Whether its bit is in `changes`.
+    #[cfg(not(all(test, loom)))]
+    pub(crate) fn is_in(&self, changes: &Changes) -> bool {
+        self.shared.mark.is_in(changes)
     }
 
     /// Apply waiting events in order, within `budget`: first those an

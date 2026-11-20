@@ -16,8 +16,9 @@
 
 use std::sync::Arc;
 
-use kui_app::content;
 use kui_app::testing::{Env, Harness};
+use kui_core::node::LaneBits;
+use kui_core::phase::PAINT;
 use kui_frame::timings::{FrameOutcome, FrameStage, PresentedSource};
 use kui_host::metrics::window_timings::{
     WindowTimings, register_window_timings, window_timings_sessions,
@@ -34,11 +35,12 @@ fn a_captured_frame_is_presented_in_the_harness_hub_and_read_by_no_report() {
     let _registration = register_window_timings(&registered);
     let stamps = input_stamp_counts();
 
-    let mut harness = Harness::new(Env::PANEL, content(|frame| frame.edited() || frame.full()));
+    let mut harness = Harness::new(Env::PANEL, ());
+    let root = harness.root();
     let first = harness.timings().ring().total_committed();
     assert_eq!(first, 1, "the first frame");
     for _ in 0..FRAMES {
-        harness.edit(|_| ());
+        harness.edit_body::<(), _>(root, LaneBits::from_bits(1 << PAINT), |_| ());
         harness.pointer_move(3.0, 4.0);
         assert_eq!(harness.step().frames, 1);
     }

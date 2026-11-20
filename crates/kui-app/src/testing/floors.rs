@@ -5,14 +5,13 @@ use kui_counters::alloc::Snapshot;
 use kui_render::regions::AllocRegion;
 
 use super::Harness;
-use crate::Content;
 
 /// Ticks [`Harness::assert_no_allocs`] runs before it counts: a tick's
 /// first frames grow the frame's buffers (the drain list, the delta's,
 /// the renderer's slabs and staging).
 pub const ALLOC_WARM_UP: u32 = 16;
 
-impl<C: Content> Harness<C> {
+impl Harness {
     /// Nothing asked for, nothing done: `refreshes` refreshes build
     /// nothing and present nothing, the link stays stopped and nothing is
     /// armed.
@@ -121,6 +120,26 @@ impl<C: Content> Harness<C> {
              in the renderer's own work ({wgpu} inside wgpu, not held)"
         );
         counts
+    }
+
+    /// A steady read set writes no edge (R6): each of `frames` refreshes
+    /// runs `tick` first, builds, and writes no read edge.
+    ///
+    /// Warm-up: none. The readers' first runs are the caller's.
+    ///
+    /// # Panics
+    ///
+    /// On the first refresh that builds nothing or writes an edge.
+    pub fn assert_no_edge_writes(&mut self, frames: u32, mut tick: impl FnMut(&mut Self)) {
+        for frame in 0..frames {
+            tick(self);
+            let step = self.step();
+            assert!(
+                step.builds >= 1 && step.visits.edge_writes() == 0,
+                "edge floor: tick {frame} of {frames} wrote {} edges: {step:?}",
+                step.visits.edge_writes()
+            );
+        }
     }
 
     /// Work in proportion to change: each of `frames` refreshes runs

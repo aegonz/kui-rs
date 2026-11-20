@@ -22,7 +22,10 @@
 //! row names it.
 //!
 //! A change set has one table, and a table reads only its own set's cells;
-//! a cell read by several windows needs a bit in each.
+//! a cell read by several windows has a bit in each (its handle there,
+//! from `subscribe`). When a window's last handle on such a cell drops,
+//! the drain releases the row, then the cell's slot, and frees the id
+//! (see `marks`).
 //!
 //! The drain holds each changed cell for the instant of its capture. If the
 //! cell's last other handle is dropped in that instant, the cell is freed
@@ -32,7 +35,7 @@
 use std::cell::Cell;
 use std::sync::{Arc, Weak};
 
-use super::changed::{CellId, Changes, Mark};
+use super::changed::{CellId, Changes, Retired};
 use super::latest::{self, Latest, Words};
 use super::shared::{self, Shared};
 
@@ -40,6 +43,8 @@ use super::shared::{self, Shared};
 pub struct Rows {
     changes: Changes,
     rows: Box<[Row]>,
+    /// The drain's list of ended subscriptions, reused.
+    retired: Vec<Retired>,
 }
 
 #[derive(Default)]
@@ -92,15 +97,18 @@ impl Rows {
         Self {
             changes: changes.clone(),
             rows: (0..changes.capacity()).map(|_| Row::default()).collect(),
+            retired: Vec::new(),
         }
     }
 
     /// The window's drain: take its changed bits, refresh the row of each
     /// changed cell that has one, and report each changed id to `changed`
-    /// (to mark its readers). Returns whether anything changed.
+    /// (to mark its readers). Then release the rows and ids of the
+    /// several-window cells whose subscriptions here ended. Returns
+    /// whether anything changed.
     pub fn take(&mut self, mut changed: impl FnMut(CellId)) -> bool {
         let rows = &mut self.rows;
-        self.changes.take(|id| {
+        let any = self.changes.take(|id| {
             let row = &mut rows[id.index()];
             if let Some(weak) = row.cell.get_mut() {
                 match weak.upgrade() {
@@ -109,7 +117,11 @@ impl Rows {
                 }
             }
             changed(id);
-        })
+        });
+        self.changes.drain_retired(&mut self.retired, |retired| {
+            rows[retired.id.index()].clear();
+        });
+        any
     }
 
     /// `cell`'s value as of the last drain; on its first read, its value
@@ -120,7 +132,7 @@ impl Rows {
     /// If `cell` belongs to another window's [`Changes`].
     pub fn latest<T: Words>(&self, cell: &Latest<T>) -> T {
         let key = Arc::as_ptr(&cell.inner).addr();
-        let row = self.row(&cell.inner.mark);
+        let row = self.row(cell.window());
         if row.key.get() != key {
             row.fill(
                 key,
@@ -139,7 +151,7 @@ impl Rows {
     /// If `cell` belongs to another window's [`Changes`].
     pub fn shared<'a, T: Send + Sync + 'static>(&'a self, cell: &'a Shared<T>) -> &'a T {
         let key = Arc::as_ptr(&cell.inner).addr();
-        let row = self.row(&cell.inner.mark);
+        let row = self.row(cell.window());
         if row.key.get() != key {
             let slot = cell.inner.claim() as u64;
             row.fill(
@@ -155,12 +167,17 @@ impl Rows {
         unsafe { cell.inner.pinned(row.words.get()[0] as usize) }
     }
 
-    fn row(&self, mark: &Mark) -> &Row {
+    fn row(&self, (changes, id): (&Changes, CellId)) -> &Row {
         assert!(
-            mark.is_in(&self.changes),
+            changes.same(&self.changes),
             "a row table reads only its own window's cells"
         );
-        &self.rows[mark.id().index()]
+        &self.rows[id.index()]
+    }
+
+    /// The change set this table reads.
+    pub fn changes(&self) -> &Changes {
+        &self.changes
     }
 }
 
@@ -172,14 +189,20 @@ impl Row {
         self.words.set(words);
         self.cell.set(Some(cell));
     }
+
+    /// Give up what the row holds, if its cell lives, and empty it.
+    fn clear(&mut self) {
+        if let Some(cell) = self.cell.get_mut().take().as_ref().and_then(Weak::upgrade) {
+            cell.release(self.words.get_mut());
+        }
+        *self = Self::default();
+    }
 }
 
 impl Drop for Rows {
     fn drop(&mut self) {
         for row in &mut self.rows {
-            if let Some(cell) = row.cell.get_mut().as_ref().and_then(Weak::upgrade) {
-                cell.release(row.words.get_mut());
-            }
+            row.clear();
         }
         self.changes.detach_rows();
     }

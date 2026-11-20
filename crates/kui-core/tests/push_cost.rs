@@ -59,14 +59,16 @@ fn uncontended_write_costs() {
         changes.take(|_| {});
         spent
     });
+    let (shared, mut shared_tx) = Shared::new(&changes, [0_u64; 8]);
+    // A window's reads are its row table's (the off-thread read is gone).
+    let rows = Rows::new(&changes);
     let read = per_write(|_| {
         let start = Instant::now();
         for _ in 0..BATCH {
-            black_box(latest.get());
+            black_box(rows.latest(&latest));
         }
         start.elapsed()
     });
-    let (shared, mut shared_tx) = Shared::new(&changes, [0_u64; 8]);
     let publish = per_write(|round| {
         let start = Instant::now();
         for k in 0..BATCH {
@@ -79,13 +81,13 @@ fn uncontended_write_costs() {
     let claim = per_write(|_| {
         let start = Instant::now();
         for _ in 0..BATCH {
-            black_box(shared.get()[0]);
+            black_box(rows.shared(&shared)[0]);
         }
         start.elapsed()
     });
     println!(
         "uncontended ns per op (median of {RUNS}): inbox push {push:.1}, latest store {store:.1}, \
-         latest read {read:.1}, shared store {publish:.1}, shared read {claim:.1}"
+         latest row read {read:.1}, shared store {publish:.1}, shared row read {claim:.1}"
     );
 }
 

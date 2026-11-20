@@ -15,10 +15,16 @@
 //!
 //! A one-word value (a price) skips the lock: one `Release` store and one
 //! `Acquire` load, so its read never waits on a store in progress.
+//!
+//! A window reads the cell through its row table (`Rows`): the value its
+//! last drain captured. A cell made for several windows
+//! ([`Latest::with_windows`]) marks each window that subscribed to it
+//! ([`Latest::subscribe`], see `marks`).
 
 use std::marker::PhantomData;
 
-use super::changed::{CellId, Changes, Mark};
+use super::changed::{CellId, Changes};
+use super::marks::{CellMarks, Sub, SubscribeError, new_marks};
 use super::sync::{Arc, AtomicU64, Ordering, spin_loop};
 
 /// A `Copy` value that fits one 64-bit word.
@@ -158,7 +164,7 @@ pub(crate) struct Inner {
     words: [AtomicU64; 4],
     /// The words the value uses, 1 to 4.
     n: usize,
-    pub(crate) mark: Mark,
+    pub(crate) marks: CellMarks,
 }
 
 impl Inner {
@@ -200,10 +206,15 @@ impl Inner {
     }
 }
 
-/// The read side of a latest-value cell: [`Self::get`] copies the newest
-/// whole value. Clones read the same cell.
+/// The read side of a latest-value cell, in one window.
+///
+/// A window reads it in its phases (`Rd::latest`) or, outside them, with
+/// [`Self::get`]: the value its last drain captured. Clones read the same
+/// cell in the same window.
 pub struct Latest<T: Words> {
     pub(crate) inner: Arc<Inner>,
+    /// The window's subscription, for a cell made for several windows.
+    sub: Option<Sub>,
     value: PhantomData<fn() -> T>,
 }
 
@@ -216,8 +227,28 @@ pub struct LatestTx<T: Words> {
 }
 
 impl<T: Words> Latest<T> {
-    /// A cell holding `value`, its bit in `changes`, and its writer.
+    /// A cell holding `value` for one window, its bit in `changes`, and its
+    /// writer. A store sets that one bit; no other window can subscribe.
+    ///
+    /// # Panics
+    ///
+    /// If `changes` is full (the message names the setting that sizes it).
     pub fn new(changes: &Changes, value: T) -> (Self, LatestTx<T>) {
+        Self::with_windows(changes, 1, value)
+    }
+
+    /// A cell holding `value` that up to `windows` windows may read, read
+    /// here by `changes`' window, and its writer. Other windows subscribe
+    /// later ([`Self::subscribe`]). With two or more, a store also does
+    /// two uncontended read-modify-writes on the cell's slot word, on the
+    /// writer's thread.
+    ///
+    /// # Panics
+    ///
+    /// If `windows` is not 1 to [`super::MAX_WINDOWS`], or `changes` is
+    /// full (the message names the setting that sizes it).
+    pub fn with_windows(changes: &Changes, windows: usize, value: T) -> (Self, LatestTx<T>) {
+        let (marks, sub) = new_marks(changes, windows);
         // A hand-written `Words` past four words fails here, at build time.
         const {
             assert!(
@@ -230,7 +261,7 @@ impl<T: Words> Latest<T> {
             seq: AtomicU64::new(0),
             words: words.map(AtomicU64::new),
             n: T::WORDS,
-            mark: changes.register(),
+            marks,
         });
         let tx = LatestTx {
             inner: Arc::clone(&inner),
@@ -241,20 +272,57 @@ impl<T: Words> Latest<T> {
         (
             Self {
                 inner,
+                sub,
                 value: PhantomData,
             },
             tx,
         )
     }
 
-    /// The newest stored value.
-    pub fn get(&self) -> T {
+    /// This cell in `changes`' window: its own handle, with its own id
+    /// there. The window is marked, so its next drain captures the value.
+    /// A window that already subscribed gets another handle on the same
+    /// subscription.
+    ///
+    /// # Errors
+    ///
+    /// When the cell was made for one window, every slot is taken, or the
+    /// window's change set is full.
+    pub fn subscribe(&self, changes: &Changes) -> Result<Self, SubscribeError> {
+        Ok(Self {
+            inner: Arc::clone(&self.inner),
+            sub: Some(self.inner.marks.subscribe(changes)?),
+            value: PhantomData,
+        })
+    }
+
+    /// The newest stored value, read now: for the cells' own tests and
+    /// models. A window reads the value its drain captured.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn read_now(&self) -> T {
         T::from_words(self.inner.read())
     }
 
-    /// The cell's bit in its window's [`Changes`].
+    /// The cell's bit in this handle's window's [`Changes`].
     pub fn id(&self) -> CellId {
-        self.inner.mark.id()
+        self.window().1
+    }
+
+    /// This handle's window and the cell's id there.
+    pub(crate) fn window(&self) -> (&Changes, CellId) {
+        self.inner.marks.window(self.sub.as_ref())
+    }
+
+    /// The value this window's last drain captured (on the cell's first
+    /// read in the window, its value now): an untracked read, outside the
+    /// phases.
+    ///
+    /// # Panics
+    ///
+    /// If this handle is another window's.
+    #[cfg(not(all(test, loom)))]
+    pub fn get(&self, lease: &crate::phase::Lease<'_>) -> T {
+        lease.rows().latest(self)
     }
 }
 
@@ -262,6 +330,7 @@ impl<T: Words> Clone for Latest<T> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
+            sub: self.sub.clone(),
             value: PhantomData,
         }
     }
@@ -279,7 +348,7 @@ impl<T: Words> LatestTx<T> {
         self.last = words;
         self.inner.write(self.seq, words);
         self.seq = self.seq.wrapping_add(2);
-        self.inner.mark.set();
+        self.inner.marks.set();
         true
     }
 }
@@ -292,9 +361,7 @@ impl<T: Words> std::fmt::Debug for Latest<T> {
 
 impl<T: Words> std::fmt::Debug for LatestTx<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LatestTx")
-            .field("id", &self.inner.mark.id())
-            .finish()
+        f.debug_struct("LatestTx").finish_non_exhaustive()
     }
 }
 
@@ -317,11 +384,11 @@ mod tests {
     fn a_store_is_read_and_marks_and_an_equal_store_is_skipped() {
         let changes = Changes::new(8, || {});
         let (cell, mut tx) = Latest::new(&changes, (1.0_f64, 2.0_f64));
-        assert_eq!(cell.get(), (1.0, 2.0));
+        assert_eq!(cell.read_now(), (1.0, 2.0));
         assert!(!tx.store((1.0, 2.0)), "equal to the initial value");
         assert!(!changes.is_changed());
         assert!(tx.store((3.0, 4.0)));
-        assert_eq!(cell.clone().get(), (3.0, 4.0));
+        assert_eq!(cell.clone().read_now(), (3.0, 4.0));
         let mut ids = Vec::new();
         changes.take(|id| ids.push(id));
         assert_eq!(ids, [cell.id()]);
@@ -329,7 +396,7 @@ mod tests {
         let (price, mut tick) = Latest::new(&changes, 1.5_f64);
         assert!(tick.store(2.5));
         assert_eq!(
-            (price.get(), price.inner.seq.load(Ordering::Relaxed)),
+            (price.read_now(), price.inner.seq.load(Ordering::Relaxed)),
             (2.5, 0)
         );
     }
@@ -346,7 +413,7 @@ mod tests {
         });
         let mut last = 0;
         while last < 200_000 {
-            let words = cell.get();
+            let words = cell.read_now();
             assert!(words.iter().all(|w| *w == words[0]), "torn: {words:?}");
             assert!(words[0] >= last, "went back from {last} to {}", words[0]);
             last = words[0];

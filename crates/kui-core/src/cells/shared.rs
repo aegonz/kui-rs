@@ -20,7 +20,7 @@
 //! read happened before the write). Readers claim only the current slot, so
 //! a retired slot's counter can only fall.
 //!
-//! **Slots.** Each window's [`super::Rows`] holds one claim per cell, on
+//! **Slots.** Each window's `Rows` holds one claim per cell, on
 //! the publication its last drain captured, and moves it at the next
 //! drain: it releases the old slot, then claims the new one. The table
 //! moves it under `&mut`, so nothing reads the old slot meanwhile, and the
@@ -36,7 +36,8 @@
 use std::ops::Deref;
 use std::sync::atomic::AtomicU64 as StdAtomicU64;
 
-use super::changed::{CellId, Changes, Mark};
+use super::changed::{CellId, Changes};
+use super::marks::{CellMarks, Sub, SubscribeError, new_marks};
 use super::sync::{Arc, AtomicU64, ConstPtr, Ordering, UnsafeCell, yield_now};
 
 /// `state`'s low bits: the current slot.
@@ -51,8 +52,8 @@ static WRITER_WAITS: StdAtomicU64 = StdAtomicU64::new(0);
 /// How many [`SharedTx`] stores in this process waited for a free slot.
 ///
 /// With each cell's slots sized for the windows that read it, only a store
-/// beside a [`SharedRef`] waits for a reader to release one (see the
-/// module's "Slots").
+/// beside a held claim waits for a reader to release one (see the module's
+/// "Slots").
 pub fn writer_waits() -> u64 {
     WRITER_WAITS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -61,7 +62,7 @@ pub(crate) struct Inner<T> {
     /// The current slot, and the claims taken on it since it was published.
     state: AtomicU64,
     slots: Box<[Slot<T>]>,
-    pub(crate) mark: Mark,
+    pub(crate) marks: CellMarks,
 }
 
 struct Slot<T> {
@@ -124,9 +125,15 @@ impl<T> Inner<T> {
     }
 }
 
-/// The read side of a shared value cell. Clones read the same cell.
+/// The read side of a shared value cell, in one window.
+///
+/// A window reads it in its phases (`Rd::shared`) or, outside them, with
+/// [`Self::get`]: the publication its last drain captured, read in place.
+/// Clones read the same cell in the same window.
 pub struct Shared<T> {
     pub(crate) inner: Arc<Inner<T>>,
+    /// The window's subscription, for a cell made for several windows.
+    sub: Option<Sub>,
 }
 
 /// The one writer of a [`Shared`].
@@ -136,8 +143,9 @@ pub struct SharedTx<T> {
 }
 
 /// A claimed read of a [`Shared`]: the publication current when it was
-/// taken, unchanged by later stores until it is dropped.
-pub struct SharedRef<'a, T> {
+/// taken, unchanged by later stores until it is dropped. The cells' own
+/// tests and models take one; a window reads its row's claim.
+pub(crate) struct SharedRef<'a, T> {
     inner: &'a Inner<T>,
     slot: usize,
     /// `Some` until drop, which ends the read before releasing the claim.
@@ -147,21 +155,27 @@ pub struct SharedRef<'a, T> {
 impl<T: Send + Sync> Shared<T> {
     /// A cell holding `value`, read by one window, its bit in `changes`,
     /// and its writer: [`Self::with_windows`] for one window, three slots.
+    ///
+    /// # Panics
+    ///
+    /// If `changes` is full (the message names the setting that sizes it).
     pub fn new(changes: &Changes, value: T) -> (Self, SharedTx<T>) {
         Self::with_windows(changes, 1, value)
     }
 
-    /// A cell holding `value`, read by up to `windows` windows, its bit in
-    /// `changes`, and its writer. It owns `windows + 2` slots.
+    /// A cell holding `value`, read by up to `windows` windows, here by
+    /// `changes`' window, and its writer. It owns `windows + 2` slots.
+    /// Other windows subscribe later ([`Self::subscribe`]). With two or
+    /// more, a store also does two uncontended read-modify-writes on the
+    /// cell's slot word, on the writer's thread.
     ///
     /// # Panics
     ///
-    /// If `windows` is 0 or above 254.
+    /// If `windows` is not 1 to [`super::MAX_WINDOWS`], or `changes` is
+    /// full (the message names the setting that sizes it).
     pub fn with_windows(changes: &Changes, windows: usize, value: T) -> (Self, SharedTx<T>) {
-        assert!(
-            (1..=(1 << SLOT_BITS) - 2).contains(&windows),
-            "a Shared is read by 1 to 254 windows"
-        );
+        const { assert!(super::marks::MAX_WINDOWS + 2 <= 1 << SLOT_BITS) };
+        let (marks, sub) = new_marks(changes, windows);
         let mut first = Some(value);
         let inner = Arc::new(Inner {
             state: AtomicU64::new(0),
@@ -171,18 +185,35 @@ impl<T: Send + Sync> Shared<T> {
                     value: UnsafeCell::new(first.take()),
                 })
                 .collect(),
-            mark: changes.register(),
+            marks,
         });
         let tx = SharedTx {
             inner: Arc::clone(&inner),
             current: 0,
         };
-        (Self { inner }, tx)
+        (Self { inner, sub }, tx)
     }
 
-    /// Claim the current publication. A window's tracked reads go through
-    /// its [`super::Rows`] instead.
-    pub fn get(&self) -> SharedRef<'_, T> {
+    /// This cell in `changes`' window: its own handle, with its own id
+    /// there. The window is marked, so its next drain captures the
+    /// publication. A window that already subscribed gets another handle
+    /// on the same subscription.
+    ///
+    /// # Errors
+    ///
+    /// When the cell was made for one window, every slot is taken, or the
+    /// window's change set is full.
+    pub fn subscribe(&self, changes: &Changes) -> Result<Self, SubscribeError> {
+        Ok(Self {
+            inner: Arc::clone(&self.inner),
+            sub: Some(self.inner.marks.subscribe(changes)?),
+        })
+    }
+
+    /// Claim the current publication now: for the cells' own tests and
+    /// models. A window reads the publication its drain captured.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn claim_now(&self) -> SharedRef<'_, T> {
         let slot = self.inner.claim();
         SharedRef {
             inner: &self.inner,
@@ -191,9 +222,31 @@ impl<T: Send + Sync> Shared<T> {
         }
     }
 
-    /// The cell's bit in its window's [`Changes`].
+    /// The publication this window's last drain captured (on the cell's
+    /// first read in the window, the current one), read in place: an
+    /// untracked read, outside the phases.
+    ///
+    /// # Panics
+    ///
+    /// If this handle is another window's.
+    #[cfg(not(all(test, loom)))]
+    pub fn get<'a>(&'a self, lease: &'a crate::phase::Lease<'_>) -> &'a T
+    where
+        T: 'static,
+    {
+        lease.rows().shared(self)
+    }
+}
+
+impl<T> Shared<T> {
+    /// The cell's bit in this handle's window's [`Changes`].
     pub fn id(&self) -> CellId {
-        self.inner.mark.id()
+        self.window().1
+    }
+
+    /// This handle's window and the cell's id there.
+    pub(crate) fn window(&self) -> (&Changes, CellId) {
+        self.inner.marks.window(self.sub.as_ref())
     }
 }
 
@@ -201,6 +254,7 @@ impl<T> Clone for Shared<T> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
+            sub: self.sub.clone(),
         }
     }
 }
@@ -252,7 +306,7 @@ impl<T: Send + Sync> SharedTx<T> {
             .claims
             .fetch_add(retired >> SLOT_BITS, Ordering::Relaxed);
         self.current = slot;
-        self.inner.mark.set();
+        self.inner.marks.set();
     }
 
     /// A slot that is not current and has no claim outstanding.
@@ -275,16 +329,13 @@ impl<T: Send + Sync> SharedTx<T> {
 
 impl<T> std::fmt::Debug for Shared<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Shared")
-            .field("id", &self.inner.mark.id())
-            .finish()
+        f.debug_struct("Shared").field("id", &self.id()).finish()
     }
 }
 
 impl<T> std::fmt::Debug for SharedTx<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SharedTx")
-            .field("id", &self.inner.mark.id())
             .field("current", &self.current)
             .finish()
     }
@@ -302,33 +353,57 @@ mod tests {
     }
 
     #[test]
-    fn a_cell_for_254_windows_owns_256_slots() {
+    fn a_cell_for_31_windows_owns_33_slots() {
         let changes = Changes::new(8, || {});
-        let (shared, _tx) = Shared::with_windows(&changes, 254, 0_u8);
-        assert_eq!(shared.inner.slots.len(), 256);
+        let (shared, _tx) = Shared::with_windows(&changes, 31, 0_u8);
+        assert_eq!(shared.inner.slots.len(), 33);
     }
 
     #[test]
-    #[should_panic(expected = "1 to 254 windows")]
+    #[should_panic(expected = "1 to 31 windows")]
     fn a_cell_for_no_window_is_refused() {
         Shared::with_windows(&Changes::new(8, || {}), 0, 0_u8);
     }
 
     #[test]
-    #[should_panic(expected = "1 to 254 windows")]
-    fn a_cell_for_255_windows_is_refused() {
-        Shared::with_windows(&Changes::new(8, || {}), 255, 0_u8);
+    #[should_panic(expected = "1 to 31 windows")]
+    fn a_cell_for_32_windows_is_refused() {
+        Shared::with_windows(&Changes::new(8, || {}), 32, 0_u8);
+    }
+
+    /// A second window subscribes, past the cell's `windows` once every
+    /// slot is live, and is marked by the next store.
+    #[test]
+    fn a_subscription_past_the_cells_windows_is_refused() {
+        let (a, b, c) = (
+            Changes::new(8, || {}),
+            Changes::new(8, || {}),
+            Changes::new(8, || {}),
+        );
+        let (one, _) = Shared::new(&a, 0_u8);
+        assert_eq!(one.subscribe(&b).err(), Some(SubscribeError::OneWindow));
+        let (cell, mut tx) = Shared::with_windows(&a, 2, 0_u8);
+        let in_b = cell.subscribe(&b).unwrap();
+        assert_eq!(cell.subscribe(&c).err(), Some(SubscribeError::NoSlot));
+        assert!(
+            b.take(|id| assert_eq!(id, in_b.id())),
+            "subscribing marks b"
+        );
+        tx.store(1);
+        assert!(b.take(|id| assert_eq!(id, in_b.id())));
+        assert!(a.take(|id| assert_eq!(id, cell.id())));
+        assert_eq!(*in_b.claim_now(), 1);
     }
 
     #[test]
     fn a_read_keeps_its_publication_through_later_stores() {
         let (changes, shared, mut tx) = cell(vec![1]);
-        let held = shared.get();
+        let held = shared.claim_now();
         for k in 2..10 {
             tx.store(vec![k]);
         }
         assert_eq!(*held, [1], "the held publication is untouched");
-        assert_eq!(*shared.get(), [9]);
+        assert_eq!(*shared.claim_now(), [9]);
         drop(held);
         assert!(changes.take(|id| assert_eq!(id, shared.id())));
     }
@@ -336,7 +411,7 @@ mod tests {
     #[test]
     fn a_store_recycles_a_retired_value_no_reader_holds() {
         let (_changes, shared, mut tx) = cell(vec![0]);
-        let held = shared.get();
+        let held = shared.claim_now();
         let held_buffer = held.as_ptr();
         let mut fresh = 0;
         for k in 1..=20 {
@@ -360,7 +435,7 @@ mod tests {
         // recycled a retired value.
         assert_eq!(fresh, 2);
         assert_eq!(*held, [0]);
-        assert_eq!(*shared.get(), [20]);
+        assert_eq!(*shared.claim_now(), [20]);
     }
 
     #[test]
@@ -372,7 +447,7 @@ mod tests {
         // Hold three publications; the fourth slot is current.
         let mut held: Vec<_> = (1..4)
             .map(|k| {
-                let read = shared.get();
+                let read = shared.claim_now();
                 tx.store(vec![k]);
                 read
             })
@@ -394,7 +469,7 @@ mod tests {
         );
         let _tx = writer.join().unwrap();
         assert!(writer_waits() > waits, "the wait was counted");
-        assert_eq!(*shared.get(), [99]);
+        assert_eq!(*shared.claim_now(), [99]);
         assert_eq!((&*held[0], &*held[1]), (&vec![0], &vec![2]));
     }
 
@@ -413,7 +488,7 @@ mod tests {
         });
         let mut last = 0;
         while last < 20_000 {
-            let read = shared.get();
+            let read = shared.claim_now();
             assert!(read.iter().all(|w| *w == read[0]), "torn publication");
             assert!(read[0] >= last);
             last = read[0];

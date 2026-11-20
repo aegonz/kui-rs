@@ -20,9 +20,13 @@
 //! slot. Neither allocates once its slots exist: a lease that reuses an
 //! index writes in place.
 //!
-//! A handle carries no identity of the space it came from: another space
-//! of the same `T` with a live slot at the same index and generation
-//! answers it too. Keep each handle with the table that made it.
+//! In a release build a handle carries no identity of the space it came
+//! from: another space of the same `T` with a live slot at the same index
+//! and generation answers it too. Keep each handle with the table that made
+//! it. A debug build tags each space and its handles (F-130), so a handle
+//! from another space answers nothing there, as a stale one does; the tag
+//! takes no part in equality, hashing or order, and a release build has no
+//! tag at all.
 
 #![forbid(unsafe_code)]
 
@@ -37,19 +41,27 @@ use std::num::NonZeroU32;
 ///
 /// It is `Copy`, compares by (index, generation), and names a `T` only as
 /// a type: it holds no reference, so it is `Send` and `Sync` whatever `T`
-/// is. `Option<Handle<T>>` is as small as the handle (8 bytes), because a
-/// generation is never 0.
+/// is. In a release build `Option<Handle<T>>` is as small as the handle (8
+/// bytes), because a generation is never 0; a debug build adds the space's
+/// tag.
 pub struct Handle<T> {
     index: u32,
     generation: NonZeroU32,
+    /// The space that leased it (debug builds only; 0 for none).
+    #[cfg(debug_assertions)]
+    tag: u32,
     marker: PhantomData<fn() -> T>,
 }
 
 impl<T> Handle<T> {
-    const fn new(index: u32, generation: NonZeroU32) -> Self {
+    const fn new(index: u32, generation: NonZeroU32, tag: u32) -> Self {
+        #[cfg(not(debug_assertions))]
+        let _ = tag;
         Self {
             index,
             generation,
+            #[cfg(debug_assertions)]
+            tag,
             marker: PhantomData,
         }
     }
@@ -106,6 +118,15 @@ impl<T> fmt::Debug for Handle<T> {
     }
 }
 
+/// The next id space's tag (debug builds): every space gets its own on its
+/// first lease, so a handle names the space that leased it.
+#[cfg(debug_assertions)]
+fn next_tag() -> u32 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// The link of a slot that is leased.
 const OCCUPIED: u32 = u32::MAX;
 /// The end of the free list.
@@ -135,6 +156,10 @@ pub struct Ids<T> {
     free: u32,
     live: u32,
     retired: u32,
+    /// This space's tag, set on its first lease (debug builds; 0 before).
+    /// A clone keeps it: the clone's handles are the original's.
+    #[cfg(debug_assertions)]
+    tag: u32,
     marker: PhantomData<fn() -> T>,
 }
 
@@ -175,8 +200,36 @@ impl<T> Ids<T> {
             free: END,
             live: 0,
             retired: 0,
+            #[cfg(debug_assertions)]
+            tag: 0,
             marker: PhantomData,
         }
+    }
+
+    /// The tag this space's handles carry.
+    #[cfg(debug_assertions)]
+    const fn tag(&self) -> u32 {
+        self.tag
+    }
+
+    /// A release build tags nothing.
+    #[cfg(not(debug_assertions))]
+    #[allow(clippy::unused_self)]
+    const fn tag(&self) -> u32 {
+        0
+    }
+
+    /// Whether `handle` was leased by this space.
+    #[cfg(debug_assertions)]
+    const fn tagged(&self, handle: Handle<T>) -> bool {
+        handle.tag == self.tag
+    }
+
+    /// A release build cannot tell: every handle is taken as its own.
+    #[cfg(not(debug_assertions))]
+    #[allow(clippy::unused_self)]
+    const fn tagged(&self, _handle: Handle<T>) -> bool {
+        true
     }
 
     /// An empty id space with room for `slots` slots before it allocates.
@@ -197,6 +250,10 @@ impl<T> Ids<T> {
     /// bumped, or a new one when none is free. `None` when the space holds
     /// [`Ids::MAX_SLOTS`] slots and none is free.
     pub fn lease(&mut self) -> Option<Handle<T>> {
+        #[cfg(debug_assertions)]
+        if self.tag == 0 {
+            self.tag = next_tag();
+        }
         let index = if self.free == END {
             let index = u32::try_from(self.entries.len())
                 .ok()
@@ -218,7 +275,7 @@ impl<T> Ids<T> {
         };
         self.live += 1;
         let generation = self.entries[index as usize].generation;
-        Some(Handle::new(index, NonZeroU32::new(generation)?))
+        Some(Handle::new(index, NonZeroU32::new(generation)?, self.tag()))
     }
 
     /// End a lease. Returns `false`, and changes nothing, when `handle` is
@@ -240,11 +297,14 @@ impl<T> Ids<T> {
         true
     }
 
-    /// Whether `handle` names its slot's current occupant.
+    /// Whether `handle` names its slot's current occupant (and, in a debug
+    /// build, was leased by this space).
     pub fn contains(&self, handle: Handle<T>) -> bool {
-        self.entries
-            .get(handle.index as usize)
-            .is_some_and(|e| e.link == OCCUPIED && e.generation == handle.generation.get())
+        self.tagged(handle)
+            && self
+                .entries
+                .get(handle.index as usize)
+                .is_some_and(|e| e.link == OCCUPIED && e.generation == handle.generation.get())
     }
 
     /// The handle of slot `index`'s current occupant, if it has one.
@@ -253,7 +313,11 @@ impl<T> Ids<T> {
         if entry.link != OCCUPIED {
             return None;
         }
-        Some(Handle::new(index, NonZeroU32::new(entry.generation)?))
+        Some(Handle::new(
+            index,
+            NonZeroU32::new(entry.generation)?,
+            self.tag(),
+        ))
     }
 
     /// How many slots are leased.
@@ -408,10 +472,38 @@ impl<T> Slab<T> {
 mod tests {
     use super::*;
 
+    /// The debug tag (F-130) is not in a release build's handle.
     #[test]
+    #[cfg(not(debug_assertions))]
     fn a_handle_is_eight_bytes_with_or_without_option() {
         assert_eq!(size_of::<Handle<String>>(), 8);
         assert_eq!(size_of::<Option<Handle<String>>>(), 8);
+    }
+
+    /// F-130: a handle from another space answers nothing there, though
+    /// its index and generation name a live slot; a clone of a space
+    /// answers the original's handles. The tag takes no part in equality.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn a_handle_from_another_space_answers_nothing() {
+        let (mut ours, mut theirs) = (Ids::<()>::new(), Ids::<()>::new());
+        let mine = ours.lease().unwrap();
+        let other = theirs.lease().unwrap();
+        assert_eq!(
+            (mine.index(), mine.generation()),
+            (other.index(), other.generation())
+        );
+        assert_eq!(mine, other, "the tag is not compared");
+        assert!(ours.contains(mine) && !ours.contains(other));
+        assert!(!ours.release(other));
+        let copy = ours.clone();
+        assert!(copy.contains(mine), "a clone keeps the tag");
+        let mut slab = Slab::new();
+        let value = slab.insert(1);
+        assert_eq!(Slab::<i32>::new().get(value), None);
+        let mut second = Slab::new();
+        second.insert(2);
+        assert_eq!(second.get(value), None, "another slab's handle");
     }
 
     #[test]

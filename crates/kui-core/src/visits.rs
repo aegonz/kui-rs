@@ -6,6 +6,11 @@
 //! for, each memo they run and each ingest call they make; the headless
 //! harness reads the counts between frames and holds a bound per tick.
 //! A count is one integer add: no atomic, no allocation, always on.
+//!
+//! Beside them, outside [`Visits::total`]: the read edges written or
+//! removed (`edge_writes`, 0 on a frame whose readers read what they read
+//! before, R6) and the reverse entries walked by propagation
+//! (`edges_walked`).
 
 #![forbid(unsafe_code)]
 
@@ -20,6 +25,8 @@ pub struct Visits {
     lanes: [u64; LANES],
     memo_runs: u64,
     ingests: u64,
+    edge_writes: u64,
+    edges_walked: u64,
 }
 
 impl Visits {
@@ -28,6 +35,8 @@ impl Visits {
         lanes: [0; LANES],
         memo_runs: 0,
         ingests: 0,
+        edge_writes: 0,
+        edges_walked: 0,
     };
 
     /// One node visited for lane `lane`: bit `lane` of [`LaneBits`]. A
@@ -59,6 +68,28 @@ impl Visits {
     #[inline]
     pub const fn ingest(&mut self) {
         self.ingests += 1;
+    }
+
+    /// One read edge written or removed.
+    #[inline]
+    pub const fn edge_write(&mut self) {
+        self.edge_writes += 1;
+    }
+
+    /// One reverse entry walked by propagation.
+    #[inline]
+    pub const fn edge_walked(&mut self) {
+        self.edges_walked += 1;
+    }
+
+    /// Read edges written or removed (not in [`Self::total`]).
+    pub const fn edge_writes(&self) -> u64 {
+        self.edge_writes
+    }
+
+    /// Reverse entries walked (not in [`Self::total`]).
+    pub const fn edges_walked(&self) -> u64 {
+        self.edges_walked
     }
 
     /// Nodes visited for lane `lane` (modulo [`LANES`]).
@@ -93,6 +124,8 @@ impl Visits {
             lanes: std::array::from_fn(|k| self.lanes[k] - before.lanes[k]),
             memo_runs: self.memo_runs - before.memo_runs,
             ingests: self.ingests - before.ingests,
+            edge_writes: self.edge_writes - before.edge_writes,
+            edges_walked: self.edges_walked - before.edges_walked,
         }
     }
 
@@ -103,6 +136,8 @@ impl Visits {
             lanes: std::array::from_fn(|k| self.lanes[k] + other.lanes[k]),
             memo_runs: self.memo_runs + other.memo_runs,
             ingests: self.ingests + other.ingests,
+            edge_writes: self.edge_writes + other.edge_writes,
+            edges_walked: self.edges_walked + other.edges_walked,
         }
     }
 }
@@ -124,7 +159,10 @@ mod tests {
         assert_eq!((visits.lane(0), visits.lane(7), visits.lane(3)), (2, 3, 0));
         assert_eq!(visits.nodes_visited(), 5);
         assert_eq!((visits.memo_runs(), visits.ingests()), (1, 2));
-        assert_eq!(visits.total(), 8);
+        visits.edge_write();
+        visits.edge_walked();
+        assert_eq!((visits.edge_writes(), visits.edges_walked()), (1, 1));
+        assert_eq!(visits.total(), 8, "edges are counted apart");
         let before = visits;
         visits.node(3);
         let step = visits.since(before);
