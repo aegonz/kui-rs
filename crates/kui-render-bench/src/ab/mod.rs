@@ -12,8 +12,8 @@
 //! per tool; docs/perf/v2-ab-check.md says what the numbers mean.
 //!
 //! Two tools use this driver: `kui-render-bench ab`, whose workloads are the
-//! host's window loop on the stub core ([`host`]) and the renderer's
-//! ([`render`]), and kui-ab (kui-canary), whose are the old core's and are
+//! host's window loop on the stub core ([`host`]), the state model's cells
+//! and inbox ([`cells`]) and the renderer's ([`render`]), and kui-ab (kui-canary), whose are the old core's and are
 //! deleted with it. Both read `kui-counters`
 //! ([`measure`]); the limits are fixed here, and the gate script builds
 //! base's copy of this module on both sides, so a PR cannot set the limits
@@ -28,6 +28,7 @@
 //! zero), 3 the workloads differ between the sides (frame or published
 //! counts, the workload set), so a person decides.
 
+pub mod cells;
 pub mod compare;
 pub mod host;
 pub mod measure;

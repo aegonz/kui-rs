@@ -36,6 +36,8 @@ anyhow.workspace = true
 clap.workspace = true
 # The allocation and CPU counters, shared with kui-ab.
 kui-counters.workspace = true
+# The timing check's `core/` workload: the state cells and the inbox.
+kui-core.workspace = true
 # The timing check's `host/` workloads: the window loop on the stub core,
 # stepped by the headless driver (`testing`), with no window and no GPU.
 kui-host = { workspace = true, features = ["testing"] }
