@@ -225,17 +225,20 @@ const SAME_RESERVE_NS: i64 = 1_000;
 /// low floor everywhere, with margin.
 pub const PACED_RESERVE_START: Duration = Duration::from_micros(1_500);
 
-/// The least m a paced key learns down to, a hard minimum: the DELL's best
-/// session-8 lead (6.5 ms call-to-glass p50, 75 repeats a minute). Below
-/// it the DELL's and the panel's floors step a refresh up (their edges, about
-/// 0.25 and 0.5 ms; see [`PACED_RESERVE_START`]), and every miss costs a
-/// whole refresh.
+/// The least m a paced key learns down to, a hard minimum.
+///
+/// It is the DELL's best session-8 lead (6.5 ms call-to-glass p50, 75
+/// repeats a minute). Below it the DELL's and the panel's floors step a
+/// refresh up (their edges, about 0.25 and 0.5 ms; see
+/// [`PACED_RESERVE_START`]), and every miss costs a whole refresh.
 pub const PACED_RESERVE_MIN: Duration = Duration::from_micros(500);
 
 /// How late a paced key's present call may return after its planned
-/// instant target − m and still be m's: the wait contract's longest spin
-/// ([`crate::PACE_MAX_SPIN`]). Later, it is a cost miss. Session 7's
-/// calls returned at most 0.1 ms late at the p99.
+/// instant target − m and still be m's.
+///
+/// It is the wait contract's longest spin ([`crate::PACE_MAX_SPIN`]).
+/// Later, it is a cost miss. Session 7's calls returned at most 0.1 ms
+/// late at the p99.
 pub const PACED_CALL_SLACK: Duration = Duration::from_micros(250);
 
 const fn nanos(duration: Duration) -> u64 {
@@ -1067,6 +1070,101 @@ mod tests {
             assert_eq!(landing, Landing::Clean);
         }
         k + n
+    }
+
+    /// A paced frame `k` at 75 Hz scheduled with the signed `m`, its call
+    /// back `after` past its instant target − m, shown `refreshes` after
+    /// its target.
+    fn paced_frame(k: u64, m: i64, after: i64, refreshes: u64) -> PresentedOutcome {
+        let target = BASE + k * T75;
+        let deadline = target.saturating_add_signed(-m);
+        PresentedOutcome {
+            presented_ns: target + refreshes * T75 + 20 * US,
+            exact: true,
+            target_ns: target,
+            deadline_ns: deadline,
+            present_returned_ns: deadline.saturating_add_signed(after),
+            period_ns: T75,
+        }
+    }
+
+    /// A paced key (the pacer's): m starts at 1.5 ms on every display; the
+    /// ceiling is 3/4 T, past the latch path's cap, and scheduled until the
+    /// phase is learned; the frame-start floor does not bind it; m learns
+    /// down to its 0.5 ms minimum and stops there. A call back up to 0.25 ms
+    /// past its instant is m's (a reserve miss steps m up), later a cost
+    /// miss. m is signed: below a minimum moved under zero it reads as
+    /// zero through the `Duration` accessors. The latch path is untouched.
+    #[test]
+    fn a_paced_key_starts_at_1_5_ms_and_stops_at_its_minimum() {
+        const DELL: ReserveKey = ReserveKey {
+            display: 2,
+            frame_latency: 2,
+        };
+        const LG: ReserveKey = ReserveKey {
+            display: 3,
+            frame_latency: 1,
+        };
+        let start = signed_nanos(PACED_RESERVE_START);
+        let min = signed_nanos(PACED_RESERVE_MIN);
+        let mut controller = ReserveController::new();
+        controller.set_floor(ms(2));
+        let dell = controller.follow_paced(DELL, Duration::from_nanos(T165));
+        let lg = controller.follow_paced(LG, Duration::from_nanos(T75));
+        assert_eq!((dell, lg), (start, start));
+        let ceiling = signed(T75 * 3 / 4);
+        let entry = controller.report().entries[1].expect("the LG's entry");
+        assert_eq!(signed(nanos(entry.ceiling())), ceiling);
+        assert!(entry.ceiling() > RESERVE_CEILING_CAP);
+        assert_eq!(controller.reserve_to_schedule_ns(), Some(ceiling));
+
+        let mut k = 0;
+        while k < 30 * FAST {
+            let m = controller.reserve_ns().expect("a key");
+            let landing = controller.observe(&paced_frame(k, m, signed(20 * US), 0), Some(0));
+            assert_eq!(landing, Landing::Clean);
+            k += 1;
+        }
+        assert_eq!(controller.reserve_ns(), Some(min));
+        assert_eq!(controller.reserve_to_schedule_ns(), Some(min));
+        assert_eq!(counts(&controller).steps_down, 20, "1.5 to 0.5 ms");
+
+        let late_by = |after_us: i64| paced_frame(k, min, after_us * 1_000, 1);
+        assert_eq!(
+            controller.observe(&late_by(260), Some(0)),
+            Landing::CostMiss
+        );
+        assert_eq!(controller.reserve_ns(), Some(min));
+        assert_eq!(
+            controller.observe(&late_by(240), Some(0)),
+            Landing::ReserveMiss
+        );
+        assert_eq!(controller.reserve_ns(), Some(min + signed(250 * US)));
+
+        // The signed path, with the minimum moved below zero.
+        controller.set_paced_minimum(-2 * signed(MS));
+        let mut k = 100_000;
+        while controller.reserve_ns() > Some(-signed(MS)) {
+            let m = controller.reserve_ns().expect("a key");
+            controller.observe(&paced_frame(k, m, signed(20 * US), 0), Some(0));
+            k += 1;
+            assert!(k < 200_000, "m descends through zero");
+        }
+        assert_eq!(controller.reserve(), Some(Duration::ZERO));
+        assert_eq!(controller.reserve_to_schedule(), Some(Duration::ZERO));
+
+        // A latch key on the same display replaces the paced entry, at the
+        // latch path's start, floor and cap.
+        assert_eq!(
+            controller.follow(DELL, Duration::from_nanos(T165), None),
+            ms(4)
+        );
+        controller.set_floor(us(4_400));
+        assert_eq!(controller.reserve(), Some(us(4_400)));
+        assert_eq!(
+            controller.follow_paced(DELL, Duration::from_nanos(T165)),
+            start
+        );
     }
 
     /// A miss with the present call back 0.1 ms before V(k+1) − m: the
