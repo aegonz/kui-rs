@@ -203,6 +203,13 @@ pub struct LatestTx<T: Words> {
 impl<T: Words> Latest<T> {
     /// A cell holding `value`, its bit in `changes`, and its writer.
     pub fn new(changes: &Changes, value: T) -> (Self, LatestTx<T>) {
+        // A hand-written `Words` past four words fails here, at build time.
+        const {
+            assert!(
+                T::WORDS >= 1 && T::WORDS <= 4,
+                "a Latest carries one to four words"
+            )
+        };
         let words = value.to_words();
         let inner = Arc::new(Inner {
             seq: AtomicU64::new(0),

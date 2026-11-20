@@ -9,8 +9,8 @@
 //!   timing in them; the wake is a counter.
 //!
 //! One measured interval covers every measured frame, as the host's
-//! workloads do: a frame is a few hundred instructions, so the counters'
-//! own system calls would be a large share of a per-frame interval.
+//! workloads do: a frame is about 8,800 instructions, so the counters' own
+//! system calls would be a large share of a per-frame interval.
 
 use std::hint::black_box;
 

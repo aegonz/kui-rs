@@ -292,6 +292,39 @@ mod tests {
     }
 
     #[test]
+    fn a_store_waits_while_every_other_slot_is_held() {
+        use std::time::{Duration, Instant};
+
+        let (_changes, shared, mut tx) = cell(vec![0]);
+        // Hold three publications; the fourth slot is current.
+        let mut held: Vec<_> = (1..SLOTS as u32)
+            .map(|k| {
+                let read = shared.get();
+                tx.store(vec![k]);
+                read
+            })
+            .collect();
+        let writer = std::thread::spawn(move || {
+            tx.store(vec![99]);
+            tx
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!writer.is_finished(), "no slot is free");
+        drop(held.remove(1));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !writer.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            writer.is_finished(),
+            "the store resumes once a slot is released"
+        );
+        let _tx = writer.join().unwrap();
+        assert_eq!(*shared.get(), [99]);
+        assert_eq!((&*held[0], &*held[1]), (&vec![0], &vec![2]));
+    }
+
+    #[test]
     fn reads_racing_stores_see_whole_publications() {
         let (_changes, shared, mut tx) = cell(vec![0; 64]);
         let writer = std::thread::spawn(move || {

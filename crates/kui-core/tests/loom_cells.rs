@@ -235,3 +235,63 @@ fn a_full_inbox_waits_and_loses_nothing() {
         assert_eq!(seen, [1, 2, 3]);
     });
 }
+
+/// The inbox's bit across threads. Two events are pushed into an inbox of
+/// four (by one producer, or by two cloned producers, one each) while the
+/// UI thread takes the changed bits twice and drains one event each time
+/// the inbox is reported, so a leftover re-marks it. Once the producers
+/// are done, an event not yet applied has the inbox's bit and the summary
+/// set (the window was woken for it), and a last drain yields it.
+fn inbox_mark_model(producers: usize) {
+    loom::model(move || {
+        let (changes, wakes) = counted_changes();
+        let (mut inbox, tx) = Inbox::new(&changes, 4, Overflow::Block);
+        let id = inbox.id();
+        let handles = if producers == 1 {
+            vec![thread::spawn(move || {
+                tx.push(1).expect("open");
+                tx.push(2).expect("open");
+            })]
+        } else {
+            let second = tx.clone();
+            vec![
+                thread::spawn(move || tx.push(1).expect("open")),
+                thread::spawn(move || second.push(2).expect("open")),
+            ]
+        };
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let mut reported = false;
+            changes.take(|cell| reported |= cell == id);
+            if reported {
+                inbox.drain(Budget::events(1), |event| seen.push(*event));
+            }
+        }
+        for handle in handles {
+            handle.join().expect("producer");
+        }
+        if seen.len() < 2 {
+            assert!(changes.is_changed(), "an event waits with no wake");
+            let mut reported = false;
+            changes.take(|cell| reported |= cell == id);
+            assert!(reported, "an event waits with no bit");
+        }
+        inbox.drain(Budget::UNLIMITED, |event| seen.push(*event));
+        if producers > 1 {
+            // Two producers' events may interleave either way.
+            seen.sort_unstable();
+        }
+        assert_eq!(seen, [1, 2]);
+        assert!(wakes.load(Ordering::SeqCst) >= 1);
+    });
+}
+
+#[test]
+fn an_inbox_is_marked_until_its_events_are_drained_one_producer() {
+    inbox_mark_model(1);
+}
+
+#[test]
+fn an_inbox_is_marked_until_its_events_are_drained_two_producers() {
+    inbox_mark_model(2);
+}
