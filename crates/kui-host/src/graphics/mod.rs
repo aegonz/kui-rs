@@ -1,9 +1,15 @@
-//! The window's Metal layer and the per-frame GPU completion sentinels.
+//! The window's Metal layer, its swapchain surface and the per-frame GPU
+//! completion sentinels.
 
 #[doc(hidden)]
 pub mod gpu_completion;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub mod metal_layer;
+pub mod surface;
 
 pub use gpu_completion::GpuCostSample;
+pub use surface::{
+    DrawablePresented, Presentation, Submit, SurfaceError, SurfaceFrame, SurfaceOptions,
+    WindowSurface,
+};

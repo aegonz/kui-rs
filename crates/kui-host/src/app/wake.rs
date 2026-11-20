@@ -167,7 +167,7 @@ impl WakeReason {
 const NO_DEPTH: i64 = i64::MIN;
 
 /// The display's system id in a [`WakeSlot::display_generation`] word.
-pub(crate) fn display_of(generation: u64) -> u32 {
+pub fn display_of(generation: u64) -> u32 {
     u32::try_from(generation >> 32).unwrap_or(0)
 }
 
@@ -521,7 +521,7 @@ impl WakeSlot {
     /// [`Self::wait`], giving up after `timeout`. Whether a reason is
     /// pending (tests).
     #[cfg(test)]
-    pub(crate) fn wait_for(&self, timeout: Duration) -> bool {
+    pub fn wait_for(&self, timeout: Duration) -> bool {
         self.reasons.register_waiter();
         let end = Instant::now() + timeout;
         loop {
@@ -540,7 +540,7 @@ impl WakeSlot {
     /// waiter: a test's stand-in for a parked thread that handles the wake
     /// at once (tests).
     #[cfg(test)]
-    pub(crate) fn on_next_signal(&self, hook: impl FnOnce(&Self) + Send + 'static) {
+    pub fn on_next_signal(&self, hook: impl FnOnce(&Self) + Send + 'static) {
         *self.signal_hook.0.lock() = Some(Box::new(hook));
     }
 
@@ -575,7 +575,7 @@ impl WakeSlot {
     /// [`Self::take_channels`], and every reason pending at the take, the
     /// others left set: the loop takes it just after its clock sample, so a
     /// tick or deadline it does not name landed after that sample.
-    pub(crate) fn take_channels_seen(&self) -> (WakeReason, WakeReason) {
+    pub fn take_channels_seen(&self) -> (WakeReason, WakeReason) {
         const TAKEN: u32 = WakeReason::EVENT.0 | WakeReason::DEVTOOLS.0;
         let before = self.reasons.clear(TAKEN);
         (WakeReason(before & CHANNEL_BITS), WakeReason(before))
@@ -591,7 +591,7 @@ impl WakeSlot {
     /// Run `hook` once, inside the next [`Self::take`], just before it
     /// drains the bits.
     #[cfg(test)]
-    pub(crate) fn before_next_take(&self, hook: impl FnOnce(&Self) + Send + 'static) {
+    pub fn before_next_take(&self, hook: impl FnOnce(&Self) + Send + 'static) {
         *self.before_take.0.lock() = Some(Box::new(hook));
     }
 
@@ -606,7 +606,7 @@ impl WakeSlot {
     /// [`Self::take_link`], with the count of ticks the link had delivered
     /// when it stored this one: the ticks since the previous take, less
     /// one, are ones a newer tick overwrote before the loop took them.
-    pub(crate) fn take_link_counted(&self) -> Option<(LinkTick, u64)> {
+    pub fn take_link_counted(&self) -> Option<(LinkTick, u64)> {
         self.link
             .take()
             .map(|[t, target, period, native, delivered]| {
@@ -622,7 +622,7 @@ impl WakeSlot {
     /// matches it: an earlier deadline that came due before a re-arm
     /// replaced it leaves the new one armed. Only the window's UI thread
     /// reads it, and, like [`Self::take_link`], it never waits.
-    pub(crate) fn take_deadline(&self) -> Option<Instant> {
+    pub fn take_deadline(&self) -> Option<Instant> {
         self.deadline
             .take()
             .map(|[at]| instant_at(self.origin, at.cast_signed()))
@@ -680,7 +680,7 @@ impl WakeSlot {
     /// Store the window's display depth: the usual number of refreshes
     /// between the one a frame aims at and the one that shows it, or `None`
     /// before enough frames reported. Render thread only.
-    pub(crate) fn note_display_depth(&self, depth: Option<i64>) {
+    pub fn note_display_depth(&self, depth: Option<i64>) {
         self.display_depth
             .store(depth.unwrap_or(NO_DEPTH), Ordering::Relaxed);
     }
@@ -695,7 +695,7 @@ impl WakeSlot {
     /// after a move or when it opens: the display depth and the learned
     /// reserve the render thread reads belong to one display. Main thread,
     /// the one writer.
-    pub(crate) fn note_display_changed(&self, display: u32) {
+    pub fn note_display_changed(&self, display: u32) {
         let count = self
             .display_generation
             .load(Ordering::Relaxed)
@@ -706,12 +706,12 @@ impl WakeSlot {
 
     /// The window's display and how many times it moved: the display's id
     /// in the high half ([`display_of`]), the count in the low half.
-    pub(crate) fn display_generation(&self) -> u64 {
+    pub fn display_generation(&self) -> u64 {
         self.display_generation.load(Ordering::Relaxed)
     }
 
     /// Store the learned latch reserve m (render thread, on a change).
-    pub(crate) fn note_latch_reserve(&self, reserve: Duration) {
+    pub fn note_latch_reserve(&self, reserve: Duration) {
         let ns = u64::try_from(reserve.as_nanos()).unwrap_or(u64::MAX);
         self.latch_reserve_ns.store(ns.max(1), Ordering::Relaxed);
     }
@@ -725,7 +725,7 @@ impl WakeSlot {
 
     /// Store the learned reserve's floor (window task, `metrics`).
     #[cfg(feature = "metrics")]
-    pub(crate) fn note_reserve_floor(&self, floor: Duration) {
+    pub fn note_reserve_floor(&self, floor: Duration) {
         let ns = u64::try_from(floor.as_nanos()).unwrap_or(u64::MAX);
         self.reserve_floor_ns.store(ns.max(1), Ordering::Relaxed);
     }
@@ -733,7 +733,7 @@ impl WakeSlot {
     /// The learned reserve's floor, `None` before the window task stores
     /// one (`metrics`).
     #[cfg(feature = "metrics")]
-    pub(crate) fn reserve_floor(&self) -> Option<Duration> {
+    pub fn reserve_floor(&self) -> Option<Duration> {
         let ns = self.reserve_floor_ns.load(Ordering::Relaxed);
         (ns != 0).then(|| Duration::from_nanos(ns))
     }
@@ -742,13 +742,13 @@ impl WakeSlot {
     /// store raises no wake and nothing else reports one, so a test that
     /// must wait for a store polls this.
     #[cfg(any(test, feature = "testing"))]
-    pub(crate) fn presented_stores(&self) -> u64 {
+    pub fn presented_stores(&self) -> u64 {
         self.presented.seq.load(Ordering::Acquire) / 2
     }
 
     /// How many `signal` calls carried `WakeReason::RETRY`.
     #[cfg(test)]
-    pub(crate) fn retry_signals(&self) -> usize {
+    pub fn retry_signals(&self) -> usize {
         self.retry_signals.load(Ordering::Relaxed)
     }
 
@@ -787,7 +787,7 @@ impl WakeSlot {
     /// Count a submitted frame whose renderer deferred work that can never
     /// fit the render-stage budget r(T). Re-arming it would produce a
     /// frame per slot that defers it again, so it wakes nothing.
-    pub(crate) fn note_deferral_suppressed(&self) {
+    pub fn note_deferral_suppressed(&self) {
         self.deferrals_suppressed.fetch_add(1, Ordering::Relaxed);
     }
 

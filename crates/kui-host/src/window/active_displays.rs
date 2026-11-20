@@ -139,7 +139,7 @@ pub fn titled_window_frame_size(content: (f64, f64)) -> Option<(f64, f64)> {
 /// A display's UUID as `CFUUIDCreateString` formats it, upper-case hex in
 /// 8-4-4-4-12 groups; `None` for a display the system gives none.
 #[cfg(target_os = "macos")]
-pub(crate) fn display_uuid(id: u32) -> Option<String> {
+pub fn display_uuid(id: u32) -> Option<String> {
     use std::ffi::c_void;
 
     #[repr(C)]
@@ -173,7 +173,7 @@ pub(crate) fn display_uuid(id: u32) -> Option<String> {
 }
 
 /// A UUID's bytes in `CFUUIDCreateString`'s format.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_os = "macos", test))]
 fn format_uuid(bytes: [u8; 16]) -> String {
     let hex = |range: std::ops::Range<usize>| {
         bytes[range]
@@ -196,7 +196,7 @@ fn format_uuid(bytes: [u8; 16]) -> String {
 
 /// A mode's refresh rate in Hz as mHz, `None` for a mode that reports none
 /// (0, or not a finite positive rate).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_os = "macos", test))]
 fn refresh_millihertz(hz: f64) -> Option<u32> {
     (hz.is_finite() && hz > 0.0 && hz < f64::from(u32::MAX) / 1_000.0)
         .then(|| (hz * 1_000.0).round() as u32)
@@ -205,7 +205,7 @@ fn refresh_millihertz(hz: f64) -> Option<u32> {
 /// A rectangle in AppKit's screen coordinates (origin at the bottom-left
 /// of the menu-bar screen, y up) in global top-left coordinates, where
 /// `primary_height` is the menu-bar screen's height.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_os = "macos", test))]
 fn flipped(x: f64, y: f64, width: f64, height: f64, primary_height: f64) -> DisplayBounds {
     DisplayBounds {
         x,
@@ -220,14 +220,14 @@ fn flipped(x: f64, y: f64, width: f64, height: f64, primary_height: f64) -> Disp
 mod screens {
     use super::{DisplayBounds, flipped};
 
-    pub(super) struct Screen {
-        pub(super) id: u32,
-        pub(super) name: String,
-        pub(super) visible: DisplayBounds,
+    pub struct Screen {
+        pub id: u32,
+        pub name: String,
+        pub visible: DisplayBounds,
     }
 
     /// Every screen's id, name and visible frame; none off the main thread.
-    pub(super) fn read() -> Vec<Screen> {
+    pub fn read() -> Vec<Screen> {
         use objc2_app_kit_03::NSScreen;
         use objc2_foundation_03::{NSNumber, NSString};
 

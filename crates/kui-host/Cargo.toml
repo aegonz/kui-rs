@@ -27,6 +27,7 @@ arboard.workspace = true
 kui-frame.workspace = true
 kui-types.workspace = true
 parking_lot.workspace = true
+rustc-hash.workspace = true
 serde.workspace = true
 tracing.workspace = true
 uuid.workspace = true
@@ -43,5 +44,7 @@ objc2-metal-03.workspace = true
 objc2-quartz-core-03.workspace = true
 
 [dev-dependencies]
+# The window loop's tests run on kui-frame's manual clock.
+kui-frame = { workspace = true, features = ["testing"] }
 pollster.workspace = true
 serde_json.workspace = true
