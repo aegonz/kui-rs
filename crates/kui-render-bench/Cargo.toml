@@ -20,7 +20,7 @@ metrics = ["kui-render/metrics"]
 # through kui-render, its frames run by kui-host's window loop
 # (`WindowLoop`) on kui-frame's link and scheduler. The only feature that
 # reaches the window and frame crates (the leaf-dependency gate that
-# exempted it by name left with kui-test; HC-3 brings it back).
+# exempted it by name was deleted with kui-test; none replaces it yet).
 first-light = [
     "dep:kui-frame",
     "dep:kui-host",
