@@ -25,9 +25,11 @@
 //! drain: it claims the new slot, then releases the old. So a cell read by
 //! `windows` windows needs `windows + 2` slots (the current one, one free
 //! to write, one held per window), and with that many a store finds a free
-//! slot at once. A short [`SharedRef`] beyond those can make a store yield
-//! until it is dropped; [`writer_waits`] counts such stores, and in normal
-//! running it stays 0. A store allocates nothing.
+//! slot at once, with two exceptions. During a drain's capture, between
+//! its claim and its release, the window holds two slots, so a second store
+//! landing in that instant yields until the release. A short [`SharedRef`]
+//! beyond those can make a store yield until it is dropped.
+//! [`writer_waits`] counts such stores. A store allocates nothing.
 //!
 //! Each counter is a `u64`: a slot read 2^56 times without a store would
 //! wrap its claim count, 2 million years at 1,000 reads a second.
@@ -47,9 +49,11 @@ const CLAIM: u64 = 1 << SLOT_BITS;
 /// Stores that found no free slot and waited, process-wide.
 static WRITER_WAITS: StdAtomicU64 = StdAtomicU64::new(0);
 
-/// How many [`SharedTx`] stores so far found no free slot and waited for a
-/// reader to release one, in this process. With each cell's slots sized
-/// for the windows that read it, this stays 0.
+/// How many [`SharedTx`] stores in this process waited for a free slot.
+///
+/// With each cell's slots sized for the windows that read it, only a store
+/// that lands twice within one drain's capture, or beside a [`SharedRef`],
+/// waits for a reader to release one (see the module's "Slots").
 pub fn writer_waits() -> u64 {
     WRITER_WAITS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -86,7 +90,13 @@ impl<T> Inner<T> {
 
     /// Move the claim `held` to the current slot: claim it first, then
     /// release the old one, so the reader always holds a publication.
-    #[cfg_attr(all(test, loom), allow(dead_code, reason = "the loom models call it"))]
+    #[cfg_attr(
+        all(test, loom),
+        allow(
+            dead_code,
+            reason = "loom builds leave out its caller, `Rows`; the loom models call it"
+        )
+    )]
     pub(crate) fn capture(&self, held: &mut usize) {
         let current = self.claim();
         self.release(std::mem::replace(held, current));
@@ -288,6 +298,25 @@ mod tests {
         let changes = Changes::new(8, || {});
         let (shared, tx) = Shared::with_windows(&changes, 2, value);
         (changes, shared, tx)
+    }
+
+    #[test]
+    fn a_cell_for_254_windows_owns_256_slots() {
+        let changes = Changes::new(8, || {});
+        let (shared, _tx) = Shared::with_windows(&changes, 254, 0_u8);
+        assert_eq!(shared.inner.slots.len(), 256);
+    }
+
+    #[test]
+    #[should_panic(expected = "1 to 254 windows")]
+    fn a_cell_for_no_window_is_refused() {
+        Shared::with_windows(&Changes::new(8, || {}), 0, 0_u8);
+    }
+
+    #[test]
+    #[should_panic(expected = "1 to 254 windows")]
+    fn a_cell_for_255_windows_is_refused() {
+        Shared::with_windows(&Changes::new(8, || {}), 255, 0_u8);
     }
 
     #[test]

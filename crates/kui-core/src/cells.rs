@@ -1,4 +1,4 @@
-//! The state cells the app writes: `Local`, `Latest` and `Shared` (S1).
+//! The state cells the app writes: `Local`, `Latest` and `Shared`.
 //!
 //! Three of the four write primitives (ADR-048 §2; the fourth is the
 //! [`crate::inbox`]), chosen by the shape of the data:

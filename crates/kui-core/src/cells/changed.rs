@@ -45,6 +45,10 @@ struct Inner {
     words: Box<[AtomicU64]>,
     ids: Mutex<Ids>,
     wake: Box<dyn Fn() + Send + Sync>,
+    /// Whether a row table reads this set: one may, since its drain takes
+    /// the bits every other table would need.
+    #[cfg(not(all(test, loom)))]
+    has_rows: AtomicBool,
 }
 
 struct Ids {
@@ -75,8 +79,22 @@ impl Changes {
                     free: Vec::with_capacity(words * 64),
                 }),
                 wake: Box::new(wake),
+                #[cfg(not(all(test, loom)))]
+                has_rows: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// Record that a row table reads this set; false if one already does.
+    #[cfg(not(all(test, loom)))]
+    pub(crate) fn attach_rows(&self) -> bool {
+        !self.inner.has_rows.swap(true, Ordering::AcqRel)
+    }
+
+    /// The set's row table is gone.
+    #[cfg(not(all(test, loom)))]
+    pub(crate) fn detach_rows(&self) {
+        self.inner.has_rows.store(false, Ordering::Release);
     }
 
     /// How many cells the set can hold at once.

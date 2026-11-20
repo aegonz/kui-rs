@@ -200,8 +200,8 @@ impl Inner {
     }
 }
 
-/// The read side of a seqlock cell: [`Self::get`] copies the newest whole
-/// value. Clones read the same cell.
+/// The read side of a latest-value cell: [`Self::get`] copies the newest
+/// whole value. Clones read the same cell.
 pub struct Latest<T: Words> {
     pub(crate) inner: Arc<Inner>,
     value: PhantomData<fn() -> T>,

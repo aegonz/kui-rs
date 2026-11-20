@@ -66,8 +66,11 @@ fn cell_stores_drains_and_reads_allocate_nothing() {
 
 /// The drain's bar: 4,096 cells (half `Latest`, half `Shared`) all
 /// changed every frame, captured and read twice. Nothing allocates, and
-/// no store waits for a slot: one window holds one claim per cell, and
-/// each cell has a slot to spare.
+/// the window's claims never leave a store without a slot: one window
+/// holds one claim per cell between drains, and each cell has a slot to
+/// spare. Writer and drain share this thread, so a store that found no
+/// slot would yield for ever (the test would hang, not fail); the counter
+/// is asserted so a wait that did end would still show.
 #[test]
 fn a_drain_of_4096_changed_cells_allocates_nothing_and_no_writer_waits() {
     let changes = Changes::new(4_096, || {});
