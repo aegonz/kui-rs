@@ -5,14 +5,16 @@
 //! - [`Local<T>`]: owned by the UI thread and mutated in place during
 //!   ingest; no lock, no atomic, no copy.
 //! - [`Latest<T>`]: a small `Copy` value written off the UI thread through
-//!   a sequence lock; a read returns a copy.
+//!   a sequence lock (one word: a plain atomic); a read returns a copy.
 //! - [`Shared<T>`]: a rare, large value written off the UI thread and read
 //!   in place, published like `ArcSwap` with its old values recycled.
 //!
 //! Every off-thread write sets its cell's bit in the window's [`Changes`];
 //! the first one after a drain wakes the window once. The writer walks no
-//! routes and calls no app code. [`Pins`] pins a cell on its first read in
-//! a frame, so every read in that frame sees one value (ADR-048 §3).
+//! routes and calls no app code. The window reads cells through its
+//! [`Rows`]: the drain captures each changed cell's value into its row, so
+//! every read in a frame, and every output retained from an earlier one,
+//! shows one value per cell (ADR-048 §3).
 //! A store or read allocates nothing; `tests/allocations.rs` holds that,
 //! and `tests/loom_cells.rs` checks the cross-thread protocols.
 //!
@@ -23,7 +25,7 @@ mod changed;
 mod latest;
 mod local;
 #[cfg(not(all(test, loom)))]
-mod pins;
+mod rows;
 mod shared;
 pub(crate) mod sync;
 
@@ -32,5 +34,5 @@ pub use changed::{CellId, Changes};
 pub use latest::{Latest, LatestTx, Word, Words};
 pub use local::Local;
 #[cfg(not(all(test, loom)))]
-pub use pins::Pins;
-pub use shared::{SLOTS, Shared, SharedRef, SharedTx};
+pub use rows::Rows;
+pub use shared::{Shared, SharedRef, SharedTx, writer_waits};

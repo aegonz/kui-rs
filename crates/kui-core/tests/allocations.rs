@@ -1,12 +1,13 @@
-//! Stores, reads, pins and the inbox in steady state allocate nothing,
+//! Stores, drains, reads and the inbox in steady state allocate nothing,
 //! counted by `kui-counters`' allocator for the measuring thread (other
 //! tests running beside it do not reach its counts). Each test warms up
-//! first: a value's first buffers, the slots' first payloads.
+//! first: a value's first buffers, the slots' first payloads, the rows'
+//! first reads.
 //!
 //! The positive control plants one allocation in a measured region and
 //! sees it counted, so a zero is a reading, not a counter that never moves.
 
-use kui_core::cells::{Changes, Latest, Local, Pins, Shared};
+use kui_core::cells::{Changes, Latest, Local, Rows, Shared, writer_waits};
 use kui_core::inbox::{Budget, Inbox, Overflow};
 use kui_counters::alloc::{Counting, Snapshot};
 
@@ -27,7 +28,7 @@ fn the_counter_counts_a_planted_allocation() {
 }
 
 #[test]
-fn cell_stores_and_reads_allocate_nothing() {
+fn cell_stores_drains_and_reads_allocate_nothing() {
     let changes = Changes::new(64, || {});
     let mut local = Local::new(vec![0_u32; 16]);
     let (latest, mut latest_tx) = Latest::new(&changes, (0.0_f64, 0_u64));
@@ -40,18 +41,17 @@ fn cell_stores_and_reads_allocate_nothing() {
             v
         }
     };
-    let mut pins = Pins::new(8);
+    let mut rows = Rows::new(&changes);
     let mut frame = |k: u32| {
-        local.edit(|rows| rows[0] = k);
+        local.edit(|values| values[0] = k);
         assert_eq!(local.get()[0], k);
         latest_tx.store((f64::from(k), u64::from(k)));
         assert_eq!(latest.get().1, u64::from(k));
         shared_tx.store_with(refill(k));
         assert_eq!(shared.get()[255], k);
-        assert_eq!(pins.shared(&shared)[0], k);
-        assert_eq!(pins.latest(&latest).1, u64::from(k));
-        changes.take(|_| {});
-        pins.clear();
+        rows.take(|_| {});
+        assert_eq!(rows.shared(&shared)[0], k);
+        assert_eq!(rows.latest(&latest).1, u64::from(k));
     };
     for k in 0..8 {
         frame(k);
@@ -62,6 +62,47 @@ fn cell_stores_and_reads_allocate_nothing() {
         }
     });
     assert_eq!(measured, 0);
+}
+
+/// The drain's bar: 4,096 cells (half `Latest`, half `Shared`) all
+/// changed every frame, captured and read twice. Nothing allocates, and
+/// no store waits for a slot: one window holds one claim per cell, and
+/// each cell has a slot to spare.
+#[test]
+fn a_drain_of_4096_changed_cells_allocates_nothing_and_no_writer_waits() {
+    let changes = Changes::new(4_096, || {});
+    // No starting value equals a later store, which would skip it.
+    let (latest, mut latest_tx): (Vec<_>, Vec<_>) =
+        (0..2_048).map(|_| Latest::new(&changes, u64::MAX)).unzip();
+    let (shared, mut shared_tx): (Vec<_>, Vec<_>) = (0..2_048)
+        .map(|_| Shared::new(&changes, [u64::MAX; 8]))
+        .unzip();
+    let mut rows = Rows::new(&changes);
+    let mut frame = |k: u64| {
+        for tx in &mut latest_tx {
+            tx.store(k);
+        }
+        for tx in &mut shared_tx {
+            tx.store([k; 8]);
+        }
+        let mut reported = 0;
+        rows.take(|_| reported += 1);
+        assert_eq!(reported, 4_096);
+        for _ in 0..2 {
+            assert!(latest.iter().all(|cell| rows.latest(cell) == k));
+            assert!(shared.iter().all(|cell| rows.shared(cell)[7] == k));
+        }
+    };
+    for k in 1..8 {
+        frame(k);
+    }
+    let waits = writer_waits();
+    let measured = allocations(|| {
+        for k in 8..200 {
+            frame(k);
+        }
+    });
+    assert_eq!((measured, writer_waits() - waits), (0, 0));
 }
 
 #[test]

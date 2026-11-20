@@ -12,6 +12,9 @@
 //! `seq` again: a word from a store in progress makes that store's odd
 //! `seq` visible to the second load, so the read sees `seq` move and
 //! retries. kui-frame's `SeqWords` is the same lock for many writers.
+//!
+//! A one-word value (a price) skips the lock: one `Release` store and one
+//! `Acquire` load, so its read never waits on a store in progress.
 
 use std::marker::PhantomData;
 
@@ -149,16 +152,23 @@ impl<T: Word, const N: usize> Words for [T; N] {
 }
 
 pub(crate) struct Inner {
-    /// Even when no store is in progress; each store adds 2.
+    /// Even when no store is in progress; each store adds 2. Unused for
+    /// one word.
     seq: AtomicU64,
     words: [AtomicU64; 4],
-    mark: Mark,
+    /// The words the value uses, 1 to 4.
+    n: usize,
+    pub(crate) mark: Mark,
 }
 
 impl Inner {
-    /// The newest whole store's first `n` words. Spins while a store is in
-    /// progress.
-    pub(crate) fn read(&self, n: usize) -> [u64; 4] {
+    /// The newest whole store's words. Spins while a store of more than
+    /// one word is in progress.
+    pub(crate) fn read(&self) -> [u64; 4] {
+        let n = self.n;
+        if n == 1 {
+            return [self.words[0].load(Ordering::Acquire), 0, 0, 0];
+        }
         loop {
             let seq = self.seq.load(Ordering::Acquire);
             if seq & 1 == 0 {
@@ -174,9 +184,14 @@ impl Inner {
         }
     }
 
-    /// Store the first `n` words; `seq` is the last store's (the writer
-    /// keeps it).
-    fn write(&self, seq: u64, words: [u64; 4], n: usize) {
+    /// Store the value's words; `seq` is the last store's (the writer keeps
+    /// it).
+    fn write(&self, seq: u64, words: [u64; 4]) {
+        let n = self.n;
+        if n == 1 {
+            self.words[0].store(words[0], Ordering::Release);
+            return;
+        }
         self.seq.store(seq.wrapping_add(1), Ordering::Relaxed);
         for (cell, word) in self.words[..n].iter().zip(words) {
             cell.store(word, Ordering::Release);
@@ -214,6 +229,7 @@ impl<T: Words> Latest<T> {
         let inner = Arc::new(Inner {
             seq: AtomicU64::new(0),
             words: words.map(AtomicU64::new),
+            n: T::WORDS,
             mark: changes.register(),
         });
         let tx = LatestTx {
@@ -233,7 +249,7 @@ impl<T: Words> Latest<T> {
 
     /// The newest stored value.
     pub fn get(&self) -> T {
-        T::from_words(self.inner.read(T::WORDS))
+        T::from_words(self.inner.read())
     }
 
     /// The cell's bit in its window's [`Changes`].
@@ -261,7 +277,7 @@ impl<T: Words> LatestTx<T> {
             return false;
         }
         self.last = words;
-        self.inner.write(self.seq, words, T::WORDS);
+        self.inner.write(self.seq, words);
         self.seq = self.seq.wrapping_add(2);
         self.inner.mark.set();
         true
@@ -309,6 +325,13 @@ mod tests {
         let mut ids = Vec::new();
         changes.take(|id| ids.push(id));
         assert_eq!(ids, [cell.id()]);
+        // One word goes without the lock.
+        let (price, mut tick) = Latest::new(&changes, 1.5_f64);
+        assert!(tick.store(2.5));
+        assert_eq!(
+            (price.get(), price.inner.seq.load(Ordering::Relaxed)),
+            (2.5, 0)
+        );
     }
 
     /// A reader on another thread never sees half of two stores.
