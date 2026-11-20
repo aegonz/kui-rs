@@ -84,6 +84,11 @@ mod tests {
         assert!(!rows.set(&mut marks, vec![1, 2, 3]));
         assert!(rows.set(&mut marks, vec![4]));
         assert_eq!((rows.value().as_slice(), rows.revision), (&[4][..], 2));
-        assert_eq!(marks.srcs(), [7, 7]);
+        // Two edits in a row are one mark.
+        assert_eq!(marks.srcs(), [7]);
+        let mut other = Local::tracked(0, 8);
+        other.set(&mut marks, 1);
+        rows.set(&mut marks, vec![5]);
+        assert_eq!(marks.srcs(), [7, 8, 7]);
     }
 }

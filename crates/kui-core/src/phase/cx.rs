@@ -31,8 +31,12 @@ impl Marks {
         Self { srcs: Vec::new() }
     }
 
+    /// Note `src` written; a repeat of the last one is dropped (a burst
+    /// of edits to one local stays one entry).
     pub(crate) fn push(&mut self, src: u32) {
-        self.srcs.push(src);
+        if self.srcs.last() != Some(&src) {
+            self.srcs.push(src);
+        }
     }
 
     pub(crate) fn srcs(&self) -> &[u32] {
@@ -175,7 +179,7 @@ impl<'f, L: Lane> Rd<'f, L> {
 
     /// Record a read of `src`: an immediate repeat is dropped, a read equal
     /// to the previous call's at the cursor moves it on, and anything else
-    /// joins the tail (R6).
+    /// joins the tail.
     #[inline]
     fn record(&self, src: u32) {
         let log = self.log;
@@ -199,7 +203,7 @@ impl<'f, L: Lane> Rd<'f, L> {
         cell.value()
     }
 
-    /// `cell`'s value as of this frame's drain (R1); its stores re-run this
+    /// `cell`'s value as of this frame's drain; its stores re-run this
     /// reader in `L`.
     ///
     /// # Panics
@@ -210,7 +214,7 @@ impl<'f, L: Lane> Rd<'f, L> {
         self.rows.latest(cell)
     }
 
-    /// `cell`'s publication as of this frame's drain, in place (R1); its
+    /// `cell`'s publication as of this frame's drain, in place; its
     /// stores re-run this reader in `L`.
     ///
     /// # Panics
@@ -397,7 +401,11 @@ impl BuildCx<'_> {
     ///
     /// As [`NodeTable::set_flags`].
     pub fn set_flags(&mut self, node: NodeId, flags: NodeFlags) -> Result<NodeFlags, NodeError> {
-        self.tree.table.set_flags(node, flags)
+        let old = self.tree.table.set_flags(node, flags)?;
+        if old.contains(NodeFlags::OVERLAY) != flags.contains(NodeFlags::OVERLAY) {
+            self.edges.reflag(&self.tree.table, node);
+        }
+        Ok(old)
     }
 
     /// Replace `node`'s record reserve.
@@ -428,7 +436,9 @@ impl BuildCx<'_> {
     }
 
     /// Mark `lanes` of `node` to run (this frame for a lane not yet run;
-    /// Build runs again for a node no deeper than this one).
+    /// Build runs again for a node no deeper than this one). Nothing bounds
+    /// the re-runs: two nodes that dirty each other's Build every run never
+    /// end the frame.
     pub fn dirty(&mut self, node: NodeId, lanes: LaneBits) {
         self.tree.dirty_all(node, lanes);
     }
@@ -528,7 +538,7 @@ impl PropsCx<'_> {
     }
 }
 
-/// Semantics' writer (A25 fills it in).
+/// Semantics' writer (empty for now).
 pub struct SemanticsCx {
     pub(crate) node: NodeId,
 }

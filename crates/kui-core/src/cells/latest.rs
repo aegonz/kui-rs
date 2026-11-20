@@ -210,7 +210,9 @@ impl Inner {
 ///
 /// A window reads it in its phases (`Rd::latest`) or, outside them, with
 /// [`Self::get`]: the value its last drain captured. Clones read the same
-/// cell in the same window.
+/// cell in the same window. Cloning or dropping the handle of a cell made
+/// for several windows takes the cell's lock, briefly; a one-window
+/// handle's takes none.
 pub struct Latest<T: Words> {
     pub(crate) inner: Arc<Inner>,
     /// The window's subscription, for a cell made for several windows.

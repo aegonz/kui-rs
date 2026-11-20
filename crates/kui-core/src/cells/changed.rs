@@ -181,7 +181,12 @@ impl Changes {
         scratch: &mut Vec<Retired>,
         mut release_row: impl FnMut(&Retired),
     ) {
-        if !self.inner.retiring.swap(false, Ordering::AcqRel) {
+        // A load first: most frames retire nothing, and a load is cheaper
+        // than the swap. A retire's flag precedes its mark, so the frame
+        // that mark wakes sees it.
+        if !self.inner.retiring.load(Ordering::Acquire)
+            || !self.inner.retiring.swap(false, Ordering::AcqRel)
+        {
             return;
         }
         std::mem::swap(&mut self.ids().retired, scratch);

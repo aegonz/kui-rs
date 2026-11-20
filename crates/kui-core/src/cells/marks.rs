@@ -1,4 +1,4 @@
-//! A cell's marks in the windows that read it (R7): which windows' changed
+//! A cell's marks in the windows that read it: which windows' changed
 //! bits a store sets, and how a window subscribes to a cell that already
 //! exists.
 //!
@@ -367,13 +367,16 @@ impl Drop for Sub {
         self.slots
             .word
             .fetch_xor((LIVE ^ DROPPED) << (2 * self.slot), Ordering::AcqRel);
-        // Through our own copy: the slot's may be reclaimed once released.
-        self.changes.mark(self.id);
+        // Retire, then mark: the frame the mark wakes finds the entry. A
+        // drain that frees the id first leaves a spurious mark, which an id
+        // allows. Through our own copy: the slot's may be reclaimed once
+        // released.
         self.changes.retire(Retired {
             id: self.id,
             slots: Arc::clone(&self.slots),
             slot: self.slot,
         });
+        self.changes.mark(self.id);
         drop(handles);
     }
 }

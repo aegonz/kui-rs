@@ -283,7 +283,7 @@ fn a_strict_window_stops_a_debug_build_at_a_deferred_write() {
     deferred(true);
 }
 
-/// R6: re-running a reader whose reads are unchanged writes no edge; one
+/// Re-running a reader whose reads are unchanged writes no edge; one
 /// whose read order alternates writes edges every run (the control).
 #[test]
 fn an_unchanged_read_set_writes_no_edge() {
@@ -321,10 +321,11 @@ fn an_unchanged_read_set_writes_no_edge() {
 }
 
 /// A reader of 10,000 locals whose first read toggles between two: each
-/// run removes and re-adds its whole list once (linear), and an unchanged
-/// run writes nothing.
+/// run removes and re-adds its whole list once, and an unchanged run
+/// writes nothing. (The count does not time the removal; each one goes
+/// through its entry's back pointer.)
 #[test]
-fn a_toggling_first_read_commits_in_linear_time() {
+fn a_toggling_first_read_rewrites_its_list_once() {
     const READS: usize = 10_000;
     let mut w = Window::new(config(), READS + 2, 0);
     let st = w.st;
@@ -397,6 +398,158 @@ fn each_demand_class_is_named_by_its_lowest_reader() {
         DemandClass::Props,
         "a lease's mark"
     );
+}
+
+/// An overlay reader whose flag is cleared is a Paint reader from then on:
+/// its sources' summaries gain the Paint bit.
+#[test]
+fn a_cleared_overlay_flag_reclasses_its_reads() {
+    let mut w = Window::new(config(), 0, 1);
+    let st = w.st;
+    let overlay = MountSpec {
+        flags: NodeFlags::OVERLAY,
+        ..MountSpec::new(NodeKind::new(2))
+    };
+    let node = w.mount(overlay, Probe::reading(st, PAINT, &[Src::C(0)]));
+    w.tx[0].store(1);
+    assert_eq!(w.phases.pending_class(), DemandClass::Overlay);
+    w.frame();
+    w.phases.lease().set_flags(node, NodeFlags::NONE).unwrap();
+    w.tx[0].store(2);
+    assert_eq!(w.phases.pending_class(), DemandClass::Paint);
+}
+
+/// The source ids past a change set whose capacity rounds up: cell ids run
+/// to the capacity, locals start past it, and an inbox made last is owned.
+#[test]
+fn a_cell_count_off_the_word_size_keeps_cells_and_locals_apart() {
+    let mut phases = Phases::new(
+        Config {
+            cells: 100,
+            ..config()
+        },
+        || {},
+        (),
+    );
+    let changes = phases.changes().clone();
+    let cells: Vec<_> = (0..101).map(|_| Latest::new(&changes, 0_u64)).collect();
+    let st = phases.lease().insert_state(|cx| cx.local(0_u64));
+    let local = phases.lease().state(st).unwrap().src();
+    assert!(
+        cells
+            .iter()
+            .all(|(cell, _)| cell.id().index() != local as usize)
+    );
+    assert!(local as usize >= changes.capacity());
+    let (inbox, _tx) = Inbox::<u64>::new(&changes, 8, Overflow::Block);
+    phases.lease().own_inbox(inbox, st, |_, _, _| {});
+}
+
+/// A burst of events on one local walks its readers once per frame.
+#[test]
+fn a_burst_on_one_local_walks_its_readers_once() {
+    let mut w = Window::new(
+        Config {
+            ingest: Budget::events(256),
+            ..config()
+        },
+        2,
+        0,
+    );
+    let st = w.st;
+    let (inbox, tx) = Inbox::new(w.phases.changes(), 256, Overflow::Block);
+    w.phases
+        .lease()
+        .own_inbox(inbox, st, |cells, marks, event: &mut (usize, u64)| {
+            cells.locals[event.0].set(marks, event.1);
+        });
+    for _ in 0..31 {
+        w.probe(Probe::reading(st, PAINT, &[Src::L(0), Src::L(1)]));
+    }
+    let walked = |w: &Window| w.phases.visits().edges_walked();
+    let before = walked(&w);
+    for event in 1..=200 {
+        tx.push((0, event)).unwrap();
+    }
+    w.frame();
+    assert_eq!(walked(&w) - before, 31, "one walk of 31 readers");
+    // The control: two sources walk twice.
+    let before = walked(&w);
+    for event in 1..=200 {
+        tx.push((event as usize % 2, 1_000 + event)).unwrap();
+    }
+    w.frame();
+    assert_eq!(walked(&w) - before, 62, "two walks of 31 readers");
+}
+
+/// An inbox the budget did not reach keeps its class while its events
+/// wait.
+#[test]
+fn a_starved_inbox_keeps_its_class() {
+    let mut w = Window::new(
+        Config {
+            ingest: Budget::events(1),
+            ..config()
+        },
+        2,
+        0,
+    );
+    let st = w.st;
+    let mut txs = Vec::new();
+    for k in 0..2 {
+        let (inbox, tx) = Inbox::new(w.phases.changes(), 8, Overflow::Block);
+        let apply: fn(&mut Cells, &mut Marks, &mut u64) = if k == 0 {
+            |cells, marks, event| {
+                cells.locals[0].set(marks, *event);
+            }
+        } else {
+            |cells, marks, event| {
+                cells.locals[1].set(marks, *event);
+            }
+        };
+        w.phases.lease().own_inbox(inbox, st, apply);
+        txs.push(tx);
+    }
+    w.probe(Probe::reading(st, PAINT, &[Src::L(0), Src::L(1)]));
+    // Learn both classes.
+    for (k, tx) in txs.iter().enumerate() {
+        tx.push(k as u64 + 1).unwrap();
+        w.frame();
+    }
+    assert_eq!(w.phases.pending_class(), DemandClass::None);
+    txs[0].push(10).unwrap();
+    txs[1].push(20).unwrap();
+    assert_eq!(w.phases.pending_class(), DemandClass::Paint);
+    w.frame();
+    assert_eq!(
+        w.phases.pending_class(),
+        DemandClass::Paint,
+        "the second inbox's event still waits"
+    );
+}
+
+/// A node that unmounts itself in Build leaves no edge and no work.
+#[test]
+fn a_node_that_unmounts_itself_in_build_leaves_nothing() {
+    struct Leaver {
+        st: StateId<Cells>,
+    }
+    impl Body for Leaver {
+        fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+            rd.local(&rd.state(self.st).locals[0]);
+            let node = cx.node();
+            cx.unmount(node, |_| {}).unwrap();
+        }
+    }
+    let mut w = Window::new(config(), 1, 0);
+    let st = w.st;
+    let node = w.mount(MountSpec::new(NodeKind::new(1)), Leaver { st });
+    assert!(!w.phases.nodes().contains(node));
+    assert_eq!(w.phases.check_edges(), Ok(()));
+    assert!(!w.phases.wants_frame());
+    w.set(0, 1);
+    w.frame();
+    assert!(!w.phases.wants_frame());
 }
 
 #[test]
@@ -476,7 +629,7 @@ fn an_owned_inbox_is_ingested_within_the_budget() {
     assert_eq!(w.phases.pending_class(), DemandClass::None);
 }
 
-/// R7 through two windows' phases: a cell made for two windows, read in
+/// Slot reuse through two windows' phases: a cell made for two windows, read in
 /// each through its own handle; the second window's subscription ends
 /// with its state, its drain releases the slot, and it subscribes again.
 #[test]

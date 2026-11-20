@@ -2,7 +2,7 @@
 //! the sequence lock of [`Latest`], the claims and recycled slots of
 //! [`Shared`], the drain's capture into a window's cell rows, the window's
 //! changed bits ([`Changes`]), the inbox, and a later window's subscription
-//! to a cell made for several (R7: the pairing per cell shape, and the
+//! to a cell made for several (the pairing per cell shape, and the
 //! slots' reuse across a writer, a last drop and a drain). loom
 //! runs each model under every interleaving up to the preemption bound,
 //! including the older stores a load may read, and reports a write to a
@@ -427,7 +427,7 @@ fn an_inbox_is_marked_until_its_events_are_drained_two_producers() {
     inbox_mark_model(2);
 }
 
-/// R7's pairing for one cell shape: a cell made for windows A and B, read
+/// The pairing for one cell shape: a cell made for windows A and B, read
 /// in B through a subscription made while a writer stores. Either B's read
 /// sees the store, or the store marked B after B's take: a window that
 /// subscribes never misses a store for good. Run from both ends.
@@ -513,12 +513,14 @@ fn a_late_subscription_sees_the_store_or_its_mark_shared() {
     }
 }
 
-/// R7's slot reuse across three threads: a writer stores while window B's
-/// last handle drops on another thread and the UI thread runs B's drain,
-/// then subscribes window C (which reclaims B's slot once it is released).
-/// loom fails the model if a slot's mark is rewritten while the writer
-/// reads it; once all are done, B's ids hold no duplicate (no id freed
-/// twice), the drain has released the slot, and C can subscribe.
+/// Slot reuse across three threads: a writer stores while window B's
+/// last handle drops on another thread and the UI thread runs B's frame
+/// (its take, then its drain), then subscribes window C (which reclaims
+/// B's slot once it is released). Once all are done, B runs a second frame
+/// only if it was woken again. loom fails the model if a slot's mark is
+/// rewritten while the writer reads it; at the end B's ids hold no
+/// duplicate (no id freed twice), B's one id is free (a drop the first
+/// frame missed woke the second), and C can subscribe.
 #[test]
 fn a_reclaimed_slot_is_never_rewritten_under_the_writer() {
     loom::model(|| {
@@ -532,11 +534,17 @@ fn a_reclaimed_slot_is_never_rewritten_under_the_writer() {
             tx.store(1);
         });
         let dropper = thread::spawn(move || drop(in_b));
-        b.drain_retired(&mut Vec::new(), |_| {});
+        let frame = |b: &Changes| {
+            b.take(|_| {});
+            b.drain_retired(&mut Vec::new(), |_| {});
+        };
+        frame(&b);
         let in_c = cell.subscribe(&c);
         writer.join().expect("writer");
         dropper.join().expect("dropper");
-        b.drain_retired(&mut Vec::new(), |_| {});
+        if b.is_changed() {
+            frame(&b);
+        }
         let mut free = b.free_ids();
         let ids = free.len();
         free.sort_unstable();

@@ -20,11 +20,11 @@
 //! A tracked read happens only in a phase (`phase::Rd`), which records the
 //! reader's edge; an untracked read outside the phases takes the window's
 //! `phase::Lease` (`get`). No writer context holds a lease, so phase code
-//! cannot read a tracked cell untracked (Am-7).
+//! cannot read a tracked cell untracked.
 //!
 //! A cell made for several windows (`with_windows`) is read in each
 //! through that window's own handle, which `subscribe` makes later; see
-//! `marks` (R7).
+//! `marks`.
 //! A store or read allocates nothing; `tests/allocations.rs` holds that,
 //! and `tests/loom_cells.rs` checks the cross-thread protocols.
 //!

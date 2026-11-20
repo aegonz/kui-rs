@@ -129,7 +129,9 @@ impl<T> Inner<T> {
 ///
 /// A window reads it in its phases (`Rd::shared`) or, outside them, with
 /// [`Self::get`]: the publication its last drain captured, read in place.
-/// Clones read the same cell in the same window.
+/// Clones read the same cell in the same window. Cloning or dropping the
+/// handle of a cell made for several windows takes the cell's lock,
+/// briefly; a one-window handle's takes none.
 pub struct Shared<T> {
     pub(crate) inner: Arc<Inner<T>>,
     /// The window's subscription, for a cell made for several windows.

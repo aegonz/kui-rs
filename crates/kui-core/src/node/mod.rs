@@ -63,7 +63,7 @@ pub enum Node {}
 ///
 /// In a release build it names its slot, not its table: another table with
 /// a live node at the same index and generation answers it too. A debug
-/// build tags each table's ids (F-130), so another table answers nothing.
+/// build tags each table's ids, so another table answers nothing.
 pub type NodeId = Handle<Node>;
 
 /// What sort of node it is, as the code that mounts nodes numbers its
@@ -152,7 +152,7 @@ impl NodeFlags {
     /// focused node.
     pub const KEYS: Self = Self(1 << 1);
     /// The node is in the overlay band: its Paint and Props demand is the
-    /// overlay class (L4; S7 sets it).
+    /// overlay class.
     pub const OVERLAY: Self = Self(1 << 2);
 
     /// The bits `bits`.
