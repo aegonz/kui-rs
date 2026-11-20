@@ -10,6 +10,14 @@
 //! nodes of the same row counts never grows the row space: for each
 //! length, the space holds no more blocks than were ever live at once.
 //!
+//! The bound is per length, not on the rows live in total: freed blocks of
+//! one length are not split or merged for another, so a workload that
+//! moves from one row count to another grows the space by the new count's
+//! peak while the old count's blocks wait. With a steady mix of counts
+//! (each kind of node declares a fixed count) nothing is wasted and a
+//! block is one pop. The space stops at [`PropId`]'s index range, 2^24
+//! rows; an allocation past it fails with [`NodeError::RowsFull`].
+//!
 //! Generations never wrap, as [`PropId`] requires: a block whose
 //! generation has reached `u32::MAX` is retired when it is freed.
 
@@ -52,6 +60,8 @@ pub(crate) struct RowAlloc {
     free: [u32; MAX_NODE_ROWS as usize + 1],
     live: u32,
     retired: u32,
+    /// The largest row index the space may hand out.
+    limit: u32,
 }
 
 impl RowAlloc {
@@ -61,6 +71,7 @@ impl RowAlloc {
             free: [NIL; MAX_NODE_ROWS as usize + 1],
             live: 0,
             retired: 0,
+            limit: PropId::MAX_INDEX,
         }
     }
 
@@ -84,7 +95,7 @@ impl RowAlloc {
         let base = if self.free[class] == NIL {
             let base = self.blocks.len();
             let end = base + class;
-            if end - 1 > PropId::MAX_INDEX as usize {
+            if end - 1 > self.limit as usize {
                 return Err(NodeError::RowsFull);
             }
             self.blocks.resize(
@@ -157,6 +168,13 @@ impl RowAlloc {
     #[cfg(test)]
     pub(crate) fn set_generation_for_test(&mut self, base: u32, generation: u32) {
         self.blocks[base as usize].generation = generation;
+    }
+
+    /// Lower the largest row index, so a test reaches `RowsFull` without
+    /// 2^24 rows.
+    #[cfg(test)]
+    pub(crate) const fn set_limit_for_test(&mut self, limit: u32) {
+        self.limit = limit;
     }
 }
 

@@ -9,7 +9,8 @@
 //!   by how many nodes were ever mounted;
 //! - when a mount reuses a slot, the id of the slot's last occupant is
 //!   refused by every read and write, and its generation is below the new
-//!   one's: a stale id never reads the new node;
+//!   one's: a stale id never reads the new node. Likewise a reused row
+//!   index carries a higher generation than its last owner's;
 //! - an unmount reports exactly the model's subtree, children first, and
 //!   every id it reports is stale.
 //!
@@ -21,7 +22,8 @@
 use std::collections::{HashMap, HashSet};
 
 use kui_core::node::{
-    MountSpec, NodeError, NodeFlags, NodeId, NodeKind, NodeTable, RecordReserve, ReserveTotals,
+    MountSpec, NodeError, NodeFlags, NodeId, NodeKind, NodeRows, NodeTable, RecordReserve,
+    ReserveTotals,
 };
 use kui_core::slots::At;
 use kui_records::KindId;
@@ -142,6 +144,9 @@ struct Bounds {
     reuses: usize,
     highest_generation: u32,
     dead: Vec<NodeId>,
+    /// The last generation handed out for each row index (0: never).
+    last_row_generation: Vec<u32>,
+    row_reuses: usize,
 }
 
 impl Bounds {
@@ -154,6 +159,28 @@ impl Bounds {
             reuses: 0,
             highest_generation: 0,
             dead: Vec::new(),
+            last_row_generation: Vec::new(),
+            row_reuses: 0,
+        }
+    }
+
+    /// Rows just handed out: each reused index must carry a generation
+    /// above its last owner's.
+    fn rows_handed_out(&mut self, rows: NodeRows) {
+        for row in rows.iter() {
+            let index = row.index() as usize;
+            if index >= self.last_row_generation.len() {
+                self.last_row_generation.resize(index + 1, 0);
+            }
+            let last = self.last_row_generation[index];
+            if last != 0 {
+                assert!(
+                    row.generation() > last,
+                    "row {row:?} after generation {last}"
+                );
+                self.row_reuses += 1;
+            }
+            self.last_row_generation[index] = row.generation();
         }
     }
 
@@ -329,6 +356,7 @@ fn mount_one(t: &mut NodeTable, tree: &mut Tree, bounds: &mut Bounds, rng: &mut 
     bounds.last_at[index] = Some(id);
     bounds.highest_generation = bounds.highest_generation.max(id.generation());
     bounds.block_added(spec.rows);
+    bounds.rows_handed_out(t.node(id).unwrap().rows());
     tree.add(id, parent, model_at, spec);
 }
 
@@ -391,6 +419,7 @@ fn rewrite_one(t: &mut NodeTable, tree: &mut Tree, bounds: &mut Bounds, rng: &mu
             assert_eq!(old.len(), model.rows as usize);
             bounds.block_added(fresh.rows);
             bounds.block_freed(model.rows);
+            bounds.rows_handed_out(t.node(id).unwrap().rows());
             model.rows = fresh.rows;
         }
     }
@@ -458,7 +487,7 @@ fn random_churn_keeps_ids_bounded_and_never_aliases_a_stale_id() {
     println!(
         "{op} ops: {mounts} mounts, {unmounts} unmounts, {moves} moves; {} live at the end, \
          peak {} = slots {}; {ever_mounted} ids handed out, {} slot reuses, highest generation {}; \
-         rows: {} live, space {}",
+         rows: {} live, space {}, {} row reuses",
         t.len(),
         bounds.peak_live,
         t.slots(),
@@ -466,9 +495,15 @@ fn random_churn_keeps_ids_bounded_and_never_aliases_a_stale_id() {
         bounds.highest_generation,
         t.live_rows(),
         t.row_slots(),
+        bounds.row_reuses,
     );
     // The churn did reuse slots, many times over.
     assert!(bounds.reuses > ever_mounted / 2, "{} reuses", bounds.reuses);
     assert!(bounds.highest_generation > 10);
+    assert!(
+        bounds.row_reuses > 10_000,
+        "{} row reuses",
+        bounds.row_reuses
+    );
     assert!((t.slots() as usize) < ever_mounted / 10);
 }
