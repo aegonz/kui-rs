@@ -1087,6 +1087,8 @@ impl FirstLight {
             "late_readings": counts.late_readings,
             "replans": counts.replans,
             "given_up": counts.given_up,
+            "dropped_after_idle": counts.dropped_after_idle,
+            "off_after_idle": counts.off_after_idle,
             "floor": note.floor,
             "m_ns": note.reserve_ns,
             "grid_period_ns": note.grid_period_ns,

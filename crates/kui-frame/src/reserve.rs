@@ -854,6 +854,14 @@ impl ReserveController {
             .and_then(|index| self.entries[index].map(|entry| entry.reserve()))
     }
 
+    /// Whether the current key's phase was learned since it was followed:
+    /// the scheduler then gets m, not the ceiling.
+    pub fn learned(&self) -> bool {
+        self.current
+            .and_then(|index| self.entries[index])
+            .is_some_and(|entry| entry.learned)
+    }
+
     /// The current key's m in ns, signed.
     pub fn reserve_ns(&self) -> Option<i64> {
         self.current
