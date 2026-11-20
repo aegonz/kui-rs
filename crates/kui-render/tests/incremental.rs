@@ -7,7 +7,7 @@ mod common;
 
 use common::{Rng, busy_pass, differing};
 use kui_records::{
-    DeltaFlags, FrameDelta, Layer, LineCap, LineRec, Paint, PaletteEntry, PropId, QuadRec,
+    DeltaFlags, FrameDelta, Layer, LineCap, LineRec, Paint, PaletteEntry, PropId, QuadRec, Record,
     RowIndex, RowKind, RowLocal, SegmentHeader, SegmentId, flags,
 };
 use kui_render::WindowConfig;
@@ -38,11 +38,22 @@ impl Records {
         }
     }
 
-    /// New records of the same kind and count.
+    /// New records of the same kind, count and rows: the segment splits
+    /// into the same runs.
     fn repainted(&self, rng: &mut Rng) -> Self {
         match self {
-            Self::Quads(quads) => Self::Quads(quads.iter().map(|_| quad(rng)).collect()),
-            Self::Lines(lines) => Self::Lines(lines.iter().map(|_| line(rng)).collect()),
+            Self::Quads(quads) => Self::Quads(
+                quads
+                    .iter()
+                    .map(|old| quad_on(rng, Some(old.row())))
+                    .collect(),
+            ),
+            Self::Lines(lines) => Self::Lines(
+                lines
+                    .iter()
+                    .map(|old| line_on(rng, Some(old.row())))
+                    .collect(),
+            ),
         }
     }
 }
@@ -222,6 +233,11 @@ fn color(rng: &mut Rng) -> Color {
 }
 
 fn quad(rng: &mut Rng) -> QuadRec {
+    quad_on(rng, None)
+}
+
+/// A random quad, on `keep`'s row when given.
+fn quad_on(rng: &mut Rng, keep: Option<u32>) -> QuadRec {
     let x = rng.unit() * WIDTH as f32 - 16.0;
     let y = rng.unit() * HEIGHT as f32 - 16.0;
     let rect = [
@@ -235,7 +251,8 @@ fn quad(rng: &mut Rng) -> QuadRec {
     } else {
         Paint::slot(rng.below(PALETTE as u64) as u16)
     };
-    let row = RowIndex::new(rng.below(ROWS as u64) as u32).expect("small");
+    let row = rng.below(ROWS as u64) as u32;
+    let row = RowIndex::new(keep.unwrap_or(row)).expect("small");
     let record = QuadRec::new(rect, fill, row);
     if rng.below(2) == 0 {
         record.with_common_flags(flags::SNAP)
@@ -245,6 +262,11 @@ fn quad(rng: &mut Rng) -> QuadRec {
 }
 
 fn line(rng: &mut Rng) -> LineRec {
+    line_on(rng, None)
+}
+
+/// A random line, on `keep`'s row when given.
+fn line_on(rng: &mut Rng, keep: Option<u32>) -> LineRec {
     let point = |rng: &mut Rng| {
         [
             rng.unit() * (WIDTH as f32 + 16.0) - 8.0,
@@ -264,7 +286,8 @@ fn line(rng: &mut Rng) -> LineRec {
     } else {
         Paint::slot(rng.below(PALETTE as u64) as u16)
     };
-    let row = RowIndex::new(rng.below(ROWS as u64) as u32).expect("small");
+    let row = rng.below(ROWS as u64) as u32;
+    let row = RowIndex::new(keep.unwrap_or(row)).expect("small");
     let cap = [LineCap::Butt, LineCap::Square, LineCap::Round][rng.below(3) as usize];
     let common = [0, flags::SNAP, flags::PIXEL_FIXED][rng.below(3) as usize];
     LineRec::new(a, b, width, color, row)
@@ -372,12 +395,12 @@ fn incremental_equals_fresh() {
     );
 }
 
-/// A segment of 2 quads and 6 lines on a window that retains 4 lines:
-/// with room in the transient region the lines draw from there, counted;
-/// with none they are not drawn, counted, and the quads still draw as a
-/// segment of the quads alone does.
+/// A segment of 2 quads and 6 lines on a window whose line slab retains 4
+/// lines at first: the slab grows (counted) and every record draws, as on
+/// a window whose slab held them from the start; nothing goes undrawn,
+/// whether the transient region has room for the lines or not.
 #[test]
-fn a_kind_that_does_not_fit_leaves_the_others_drawn() {
+fn a_kind_that_outgrows_its_slab_grows_it() {
     let shared = common::shared();
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
     let quads: Vec<QuadRec> = (0..2).map(|_| quad(&mut rng)).collect();
@@ -406,27 +429,100 @@ fn a_kind_that_does_not_fit_leaves_the_others_drawn() {
         window.render_full(&target);
         (target.read_pixels(&shared), window.counters().store)
     };
-    let (dropped, dropped_store) = frame(4, 4, true);
-    let (transient, transient_store) = frame(4, 64, true);
+    let (grown, grown_store) = frame(4, 4, true);
+    let (roomy, roomy_store) = frame(4, 64, true);
     let (alone, _) = frame(4, 4, false);
     let (fits, fits_store) = frame(64, 64, true);
-    assert_eq!(dropped_store.not_drawn, 1, "the lines fit nowhere");
-    assert_eq!(dropped_store.over_budget, 0);
-    assert_eq!(transient_store.over_budget, 1, "the lines took the region");
-    assert_eq!(transient_store.not_drawn, 0);
-    assert_eq!((fits_store.over_budget, fits_store.not_drawn), (0, 0));
+    for (store, name) in [(grown_store, "grown"), (roomy_store, "roomy")] {
+        assert_eq!(store.slab_grows, 1, "{name}: the line slab grew once");
+        assert_eq!((store.not_drawn, store.over_budget), (0, 0), "{name}");
+    }
     assert_eq!(
-        differing(&dropped, &alone),
-        0,
-        "the quads draw as they do alone"
+        (fits_store.slab_grows, fits_store.not_drawn),
+        (0, 0),
+        "the slab held the lines from the start"
     );
-    assert!(dropped.chunks(4).any(|p| p != [0; 4]), "the quads draw");
-    // The positive control: with room for the lines, they draw, retained or
-    // transient alike.
-    assert!(differing(&fits, &alone) > 0, "the lines draw when they fit");
     assert_eq!(
-        differing(&transient, &fits),
+        differing(&grown, &fits),
         0,
-        "transient lines draw the same"
+        "the grown slab draws every line"
     );
+    assert_eq!(
+        differing(&roomy, &fits),
+        0,
+        "and so it does with a big region"
+    );
+    // The positive control: the lines draw.
+    assert!(differing(&fits, &alone) > 0, "the lines draw");
+    assert!(alone.chunks(4).any(|p| p != [0; 4]), "the quads draw");
+}
+
+/// Records written before a slab grows are kept by its copy: a segment of
+/// lines drawn on a slab that then grows for a second one draws as on a
+/// window that held both from the start.
+#[test]
+fn a_grown_slab_keeps_the_records_it_held() {
+    let shared = common::shared();
+    let lines = |y0: f32| -> Vec<LineRec> {
+        (0..6)
+            .map(|i| {
+                let y = y0 + i as f32 * 6.0;
+                LineRec::new([4.0, y], [120.0, y], 3.0, Paint::slot(1), RowIndex::ZERO)
+            })
+            .collect()
+    };
+    let mut scene = Scene::new(&mut Rng(1));
+    scene.live.fill(false);
+    // Row 0 untransformed and opaque: both segments are on screen.
+    scene.rows[0].affine = [[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]];
+    scene.rows[0].opacity = 1.0;
+    scene.records[0] = vec![Records::Lines(lines(6.0))];
+    scene.records[1] = vec![Records::Lines(lines(50.0))];
+    scene.live[0] = true;
+    let config = WindowConfig {
+        max_lines: 8,
+        transient_records: 4,
+        ..config()
+    };
+    let mut window = kui_render::WindowRenderer::new(&shared, config);
+    let target = kui_render::RetainedTarget::new(&shared, WIDTH, HEIGHT);
+    window.apply(&scene.full());
+    window.render_full(&target);
+    assert_eq!(
+        window.counters().store.slab_grows,
+        0,
+        "the first segment fits"
+    );
+    // The second segment finds no block: the slab grows on this frame.
+    scene.live[1] = true;
+    let mut delta = FrameDelta::new();
+    scene.write(&mut delta, 1);
+    window.apply(&delta);
+    window.render_full(&target);
+    let store = window.counters().store;
+    assert_eq!((store.slab_grows, store.not_drawn), (1, 0));
+    let mut fresh = kui_render::WindowRenderer::new(
+        &shared,
+        WindowConfig {
+            max_lines: 64,
+            ..config
+        },
+    );
+    let fresh_target = kui_render::RetainedTarget::new(&shared, WIDTH, HEIGHT);
+    fresh.apply(&scene.full());
+    fresh.render_full(&fresh_target);
+    assert_eq!(fresh.counters().store.slab_grows, 0);
+    let expected = fresh_target.read_pixels(&shared);
+    assert_eq!(
+        differing(&target.read_pixels(&shared), &expected),
+        0,
+        "the first segment's lines survive the growth"
+    );
+    // The positive control: the second segment changes the picture.
+    scene.live[1] = false;
+    let mut first_only = kui_render::WindowRenderer::new(&shared, config);
+    let first_target = kui_render::RetainedTarget::new(&shared, WIDTH, HEIGHT);
+    first_only.apply(&scene.full());
+    first_only.render_full(&first_target);
+    assert!(differing(&first_target.read_pixels(&shared), &expected) > 0);
 }

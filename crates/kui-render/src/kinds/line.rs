@@ -2,10 +2,10 @@
 
 const LINE_WGSL: &str = include_str!("../shaders/line.wgsl");
 
-/// The line pipeline.
-pub(crate) fn pipeline(
+/// The line pipelines.
+pub(crate) fn pipelines(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
-) -> wgpu::RenderPipeline {
-    super::pipeline(device, layout, "kui line", LINE_WGSL, "fs_line")
+) -> super::KindPipelines {
+    super::pipelines(device, layout, "kui line", LINE_WGSL, "fs_line")
 }

@@ -15,7 +15,11 @@ use kui_records::{KindId, Layer};
 use super::alloc::Block;
 use crate::kinds::DRAWN;
 
-/// One run of a segment, as the store keeps it.
+/// No container yet: a run whose footprint was never computed.
+pub(crate) const NO_CONTAINER: u32 = u32::MAX - 1;
+
+/// One run of a segment, as the store keeps it, with what the layering
+/// (`encode::layers`) last computed for it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct RunInfo {
     /// The records' local box in `row`'s units.
@@ -27,6 +31,17 @@ pub(crate) struct RunInfo {
     /// Device pixels drawn past the transformed bounds.
     pub(crate) pad: f32,
     pub(crate) kind: KindId,
+    /// The footprint the layering last computed, in its container's units.
+    pub(crate) foot: [f32; 4],
+    /// The container row `foot` is in, or [`NO_CONTAINER`].
+    pub(crate) container: u32,
+    /// The group the layer was computed in (see `encode::layers`).
+    pub(crate) group: u64,
+    /// The run's layer within that group.
+    pub(crate) layer: i32,
+    /// Bounds, row, pad or kind changed since the layering last saw the
+    /// run (or it is new): its footprint and layer are recomputed.
+    pub(crate) stale: bool,
 }
 
 impl Default for RunInfo {
@@ -37,7 +52,23 @@ impl Default for RunInfo {
             row: 0,
             pad: 0.0,
             kind: KindId::Quad,
+            foot: [0.0; 4],
+            container: NO_CONTAINER,
+            group: u64::MAX,
+            layer: 0,
+            stale: true,
         }
+    }
+}
+
+impl RunInfo {
+    /// Whether `other` draws over the same box, row and kind: its cached
+    /// footprint and layer still hold.
+    pub(crate) fn same_shape(&self, other: &Self) -> bool {
+        self.bounds == other.bounds
+            && self.row == other.row
+            && self.pad == other.pad
+            && self.kind == other.kind
     }
 }
 
@@ -85,6 +116,8 @@ pub(crate) struct Segment {
     pub(crate) clip_group: u32,
     pub(crate) runs: RunSpan,
     pub(crate) parts: [Part; DRAWN.len()],
+    /// The segment's first entry in the store's painter list.
+    pub(crate) painter: u32,
 }
 
 /// The table and its runs.
@@ -168,6 +201,16 @@ impl SegmentTable {
         &mut self.segments[index]
     }
 
+    /// The run table, every segment's runs and garbage.
+    pub(crate) fn runs(&self) -> &[RunInfo] {
+        &self.runs
+    }
+
+    /// The run table, mutably.
+    pub(crate) fn runs_mut(&mut self) -> &mut [RunInfo] {
+        &mut self.runs
+    }
+
     /// The runs of the segment at `index`.
     pub(crate) fn runs_of(&self, index: usize) -> &[RunInfo] {
         let Some(segment) = self.segments.get(index) else {
@@ -198,12 +241,13 @@ impl SegmentTable {
     }
 
     /// Room for `len` runs for the segment at `index`, its old runs
-    /// replaced: the same slots when it had `len` before, else fresh ones.
-    pub(crate) fn replace_runs(&mut self, index: usize, len: usize) -> &mut [RunInfo] {
+    /// replaced: the same slots when it had `len` before, else fresh ones
+    /// (the old ones are left as garbage, still readable until the next
+    /// compaction). Whether the runs moved.
+    pub(crate) fn replace_runs(&mut self, index: usize, len: usize) -> bool {
         let old = self.segments[index].runs;
         if old.len as usize == len {
-            let start = old.start as usize;
-            return &mut self.runs[start..start + len];
+            return false;
         }
         self.garbage += old.len as usize;
         self.segments[index].runs = RunSpan::default();
@@ -219,7 +263,13 @@ impl SegmentTable {
             start: start as u32,
             len: len as u32,
         };
-        &mut self.runs[start..start + len]
+        true
+    }
+
+    /// The runs of the segment at `index`, mutably.
+    pub(crate) fn runs_of_mut(&mut self, index: usize) -> &mut [RunInfo] {
+        let RunSpan { start, len } = self.segments[index].runs;
+        &mut self.runs[start as usize..(start + len) as usize]
     }
 
     /// Copy every live segment's runs into the spare table, in index order,
@@ -269,18 +319,22 @@ mod tests {
     #[test]
     fn same_length_rewrites_stay_in_place_and_others_compact() {
         let mut table = SegmentTable::new(4, 64);
+        let replace = |table: &mut SegmentTable, index: usize, len: usize, fill: u32| {
+            table.replace_runs(index, len);
+            table.runs_of_mut(index).fill(run(fill));
+        };
         for index in 0..4 {
             table.row(index);
-            table.replace_runs(index, 8).fill(run(index as u32));
+            replace(&mut table, index, 8, index as u32);
         }
         assert_eq!(table.runs_held(), 32);
-        table.replace_runs(1, 8).fill(run(10));
+        replace(&mut table, 1, 8, 10);
         assert_eq!(table.runs_held(), 32, "same length: in place");
         // Growing segment 2 to 16 runs fits (48 of 64); growing it again
         // needs the garbage back.
-        table.replace_runs(2, 16).fill(run(20));
+        replace(&mut table, 2, 16, 20);
         assert_eq!(table.runs_held(), 48);
-        table.replace_runs(2, 24).fill(run(30));
+        replace(&mut table, 2, 24, 30);
         assert_eq!(table.compactions, 1);
         assert_eq!(table.grows, 0);
         assert_eq!(table.runs_held(), 48, "24 live of the old 32, then 24 more");

@@ -18,15 +18,20 @@ use kui_records::{
 };
 
 use crate::device::{DeviceShared, LockWaits};
-use crate::encode::{self, GpuTimer};
+use crate::encode::{
+    EncodeStats, Encoder, GpuTimer, Prepared, RING_REGIONS, RING_START, RingWrite,
+};
 use crate::gpu;
-use crate::kinds::{DRAWN, TARGET_FORMAT};
+use crate::kinds::{DRAWN, Kinds, TARGET_FORMAT};
 use crate::regions::AllocRegion;
-use crate::store::{Filter, Frame, MAX_RECORDS, Rows, Store, StoreConfig, StoreStats};
+use crate::store::{Filter, Frame, Grow, MAX_RECORDS, Rows, Store, StoreConfig, StoreStats};
 use crate::upload::{SlabId, SlabSpec, TextureWrite, UploadRoute, UploadStats, Uploader};
 
 /// Each drawn kind's slab.
 const KIND_SLABS: [SlabId; DRAWN.len()] = [SlabId::Quads, SlabId::Lines];
+
+/// Each drawn kind's record size in bytes.
+const RECORD_SIZES: [u64; DRAWN.len()] = [size_of::<QuadRec>() as u64, size_of::<LineRec>() as u64];
 
 /// The longest a measurement readback waits for the GPU.
 const READBACK_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
@@ -40,11 +45,12 @@ const DASH_TABLE_BYTES: u64 = size_of::<[DashEntry; DashEntry::TABLE_LEN]>() as 
 /// A window's capacities, reserved when it is created.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WindowConfig {
-    /// Quad records the quad slab retains (48 bytes each); with
-    /// `transient_records` at most 2^24.
+    /// Quad records the quad slab retains at first (48 bytes each). A
+    /// full slab grows (a transition frame, counted `slab_grows`) up to
+    /// 2^24 records or the device's largest storage binding.
     pub max_quads: u32,
-    /// Line records the line slab retains (32 bytes each); with
-    /// `transient_records` at most 2^24.
+    /// Line records the line slab retains at first (32 bytes each); it
+    /// grows as the quad slab does.
     pub max_lines: u32,
     /// Records of each kind that its transient region holds, above the
     /// retained ones: segments past the budget draw from there.
@@ -80,13 +86,14 @@ pub struct WindowConfig {
 }
 
 impl Default for WindowConfig {
-    /// About 62 MB of slabs: 1 Mi retained quads (48 MB), 128 Ki retained
+    /// About 60 MB of slabs: 1 Mi retained quads (48 MB), 128 Ki retained
     /// lines (4 MB) and 4,096 transient records of each, 4,096 rows, the
-    /// 1 MB palette, the 4 KB dash table and three 2 MB staging regions;
-    /// the retained blocks' budget is 52 MB, the whole retained space,
-    /// inside the 64 MB per-window store budget. The free queue holds 2^18
-    /// frees per kind (4 MB of CPU memory each), as many as the segment
-    /// indices reserved.
+    /// 1 MB palette, the 4 KB dash table, the order ring (768 KB at first:
+    /// 64 Ki instances a region, grown when a frame needs more) and three
+    /// 2 MB staging regions; the retained
+    /// blocks' budget is 52 MB, the whole retained space, inside the 64 MB
+    /// per-window store budget. The free queue holds 2^18 frees per kind
+    /// (4 MB of CPU memory each), as many as the segment indices reserved.
     fn default() -> Self {
         Self {
             max_quads: 1 << 20,
@@ -272,10 +279,29 @@ pub struct FrameReport {
     /// Nothing was submitted: the slabs' contents were lost and no FULL
     /// delta has rebuilt them, so the target keeps its last picture.
     pub awaiting_resync: bool,
-    /// Nanoseconds building the draw list (a re-sort and a walk of every
-    /// live segment's runs after a structural change; nothing otherwise).
-    /// Only with the `metrics` feature; 0 without.
+    /// Effect barriers: each ended a pass and loaded the target in the
+    /// next.
+    pub effect_barriers: u32,
+    /// Instances drawn through the order ring.
+    pub ordered_instances: u32,
+    /// Bytes written to the order ring: 4 per ordered instance when the
+    /// lists were built again (at least 16), else 0.
+    pub order_bytes: u64,
+    /// The draw lists were built again: the painter list's structure, a
+    /// run's records or a layer changed.
+    pub lists_built: bool,
+    /// Footprints computed, of runs and container groups.
+    pub footprint_writes: u32,
+    /// Layer offsets computed, of runs and container groups.
+    pub layer_writes: u32,
+    /// Nanoseconds preparing the draws: the painter list brought up to
+    /// date (a re-sort and a walk after a structural change), the layers
+    /// and the draw lists. Only with the `metrics` feature; 0 without.
     pub draw_list_ns: u64,
+    /// Nanoseconds of the whole encode: [`Self::draw_list_ns`], the order
+    /// ring's write and the passes' recording (not the uploads, the staged
+    /// copies or the submit). Only with the `metrics` feature; 0 without.
+    pub encode_ns: u64,
 }
 
 /// Every counter of a window, cumulative.
@@ -289,6 +315,8 @@ pub struct Counters {
     pub upload: UploadStats,
     /// The store.
     pub store: StoreStats,
+    /// The encode: layers, lists, the order ring and barriers.
+    pub encode: EncodeStats,
     /// Resync requests: overflowed deltas, upload waits past their bound,
     /// a loss of the slabs' contents, and each apply while that loss waits
     /// for its FULL delta.
@@ -312,6 +340,85 @@ enum PassTiming<'a> {
     External(Option<wgpu::RenderPassTimestampWrites<'a>>),
 }
 
+/// The window's bind group over its slabs as they are now.
+fn bind_group_for(device: &wgpu::Device, kinds: &Kinds, uploader: &Uploader) -> wgpu::BindGroup {
+    let _wgpu = AllocRegion::Wgpu.enter();
+    let entry = |binding, slab| wgpu::BindGroupEntry {
+        binding,
+        resource: uploader.buffer(slab).as_entire_binding(),
+    };
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("kui window"),
+        layout: &kinds.layout,
+        entries: &[
+            entry(kui_records::bindings::GLOBALS, SlabId::Globals),
+            entry(kui_records::bindings::ROWS, SlabId::Rows),
+            entry(kui_records::bindings::PALETTE, SlabId::Palette),
+            entry(kui_records::bindings::QUADS, SlabId::Quads),
+            entry(kui_records::bindings::LINES, SlabId::Lines),
+            entry(kui_records::bindings::DASHES, SlabId::Dashes),
+            entry(kui_records::bindings::ORDER, SlabId::Order),
+        ],
+    })
+}
+
+/// Grow the kinds' slabs the frame's placement asked for, before any
+/// record is written: each larger slab takes the old one's retained
+/// records, and the bind group is made again to name them. Whether any
+/// grew.
+fn grow_kind_slabs(
+    shared: &DeviceShared,
+    uploader: &mut Uploader,
+    bind_group: &mut wgpu::BindGroup,
+    grows: &[Option<Grow>],
+) -> bool {
+    if grows.iter().all(Option::is_none) {
+        return false;
+    }
+    for (slot, grow) in grows.iter().enumerate() {
+        if let Some(grow) = grow {
+            uploader.grow(
+                shared,
+                KIND_SLABS[slot],
+                u64::from(grow.records) * RECORD_SIZES[slot],
+                u64::from(grow.keep) * RECORD_SIZES[slot],
+            );
+        }
+    }
+    *bind_group = bind_group_for(shared.device(), &shared.kinds, uploader);
+    true
+}
+
+/// The encode's layers and lists brought up to date, and the ring region a
+/// rebuilt list goes to. When the lists passed a ring region, the frame is
+/// a transition frame: the GPU is waited for, the ring replaced by a larger
+/// one (it keeps nothing: the lists are written whole), the bind group made
+/// again and the lists built into it.
+fn prepare_lists(
+    shared: &DeviceShared,
+    uploader: &mut Uploader,
+    bind_group: &mut wgpu::BindGroup,
+    lists: &mut Encoder,
+    store: &mut Store,
+    rows: &Rows,
+) -> (Prepared, Option<RingWrite>) {
+    let prepared = lists.prepare(store, rows);
+    if let Some(region) = lists.take_ring_growth() {
+        let bytes = Encoder::ring_bytes(region);
+        uploader.grow(shared, SlabId::Order, bytes, 0);
+        if uploader.buffer(SlabId::Order).size() >= bytes {
+            *bind_group = bind_group_for(shared.device(), &shared.kinds, uploader);
+            lists.ring_grown(region, store.painter());
+        }
+    }
+    let ring = if prepared.rebuilt {
+        lists.ring_write(uploader.fence())
+    } else {
+        None
+    };
+    (prepared, ring)
+}
+
 /// One window's renderer.
 pub struct WindowRenderer {
     shared: Arc<DeviceShared>,
@@ -319,6 +426,7 @@ pub struct WindowRenderer {
     uploader: Uploader,
     store: Store,
     rows: Rows,
+    encoder: Encoder,
     bind_group: wgpu::BindGroup,
     globals: Option<FrameGlobals>,
     timer: Option<GpuTimer>,
@@ -345,7 +453,22 @@ impl WindowRenderer {
         let _own = AllocRegion::Own.enter();
         let device = shared.device();
         let storage = wgpu::BufferUsages::STORAGE;
+        // A kind's slab is the source of its growth's copy.
+        let kind_storage = storage | wgpu::BufferUsages::COPY_SRC;
         let transient = config.transient_records.min(MAX_RECORDS / 2);
+        let limits = device.limits();
+        let binding = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        let max_records: [u32; DRAWN.len()] = std::array::from_fn(|slot| {
+            (binding / RECORD_SIZES[slot]).min(u64::from(MAX_RECORDS)) as u32
+        });
+        let initial =
+            |records: u32, slot: usize| (records.max(1) + transient).min(max_records[slot]);
+        // The order ring's three regions, each up to the binding's size.
+        let ring_most =
+            (binding / (RING_REGIONS as u64 * 4)).min(u64::from(MAX_RECORDS) * 2) as u32;
+        let ring_instances = RING_START.min(ring_most);
         let specs = [
             SlabSpec {
                 label: "kui globals",
@@ -364,39 +487,27 @@ impl WindowRenderer {
             },
             SlabSpec {
                 label: "kui quads",
-                size: u64::from((config.max_quads.max(1) + transient).min(MAX_RECORDS))
-                    * size_of::<QuadRec>() as u64,
-                usage: storage,
+                size: u64::from(initial(config.max_quads, 0)) * RECORD_SIZES[0],
+                usage: kind_storage,
             },
             SlabSpec {
                 label: "kui lines",
-                size: u64::from((config.max_lines.max(1) + transient).min(MAX_RECORDS))
-                    * size_of::<LineRec>() as u64,
-                usage: storage,
+                size: u64::from(initial(config.max_lines, 1)) * RECORD_SIZES[1],
+                usage: kind_storage,
             },
             SlabSpec {
                 label: "kui dashes",
                 size: DASH_TABLE_BYTES,
                 usage: storage,
             },
+            SlabSpec {
+                label: "kui order ring",
+                size: Encoder::ring_bytes(ring_instances),
+                usage: storage,
+            },
         ];
         let uploader = Uploader::new(device, shared.route(), specs, config.staging_region_bytes);
-        let entry = |binding, slab| wgpu::BindGroupEntry {
-            binding,
-            resource: uploader.buffer(slab).as_entire_binding(),
-        };
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("kui window"),
-            layout: &shared.kinds.layout,
-            entries: &[
-                entry(kui_records::bindings::GLOBALS, SlabId::Globals),
-                entry(kui_records::bindings::ROWS, SlabId::Rows),
-                entry(kui_records::bindings::PALETTE, SlabId::Palette),
-                entry(kui_records::bindings::QUADS, SlabId::Quads),
-                entry(kui_records::bindings::LINES, SlabId::Lines),
-                entry(kui_records::bindings::DASHES, SlabId::Dashes),
-            ],
-        });
+        let bind_group = bind_group_for(device, &shared.kinds, &uploader);
         let timer = (config.gpu_timing_frames > 0)
             .then_some(shared.timestamp_period())
             .flatten()
@@ -413,8 +524,10 @@ impl WindowRenderer {
                 max_rows: config.max_rows,
                 budget_bytes: config.budget_bytes,
                 pending: config.max_pending_frees.max(1) as usize,
+                max_records,
             }),
             rows: Rows::new(config.max_rows.max(1)),
+            encoder: Encoder::new(ring_instances, ring_most, config.max_rows.max(1)),
             bind_group,
             globals: None,
             timer,
@@ -485,6 +598,7 @@ impl WindowRenderer {
             uploader,
             store,
             rows,
+            bind_group,
             globals,
             dashes_written,
             ..
@@ -536,6 +650,9 @@ impl WindowRenderer {
         #[cfg(feature = "metrics")]
         {
             report.structure_ns = start.elapsed().as_nanos() as u64;
+        }
+        if grow_kind_slabs(shared, uploader, bind_group, &store.take_grows()) {
+            report.in_place = true;
         }
         for (slot, &slab) in KIND_SLABS.iter().enumerate() {
             // A kind with no retained records in the delta takes no write
@@ -612,14 +729,7 @@ impl WindowRenderer {
         self.begin();
         self.uploader.wait_idle(&self.shared);
         let garbage = [0xA5u8; 4096];
-        for slab in [
-            SlabId::Globals,
-            SlabId::Rows,
-            SlabId::Palette,
-            SlabId::Quads,
-            SlabId::Lines,
-            SlabId::Dashes,
-        ] {
+        for slab in SlabId::ALL {
             let len = self.uploader.buffer(slab).size();
             self.uploader.batch(&self.shared, slab, |sink| {
                 let mut at = 0;
@@ -631,6 +741,26 @@ impl WindowRenderer {
             });
         }
         self.store.resync.lose();
+    }
+
+    /// Encode with the layered order lists (the product) or one direct
+    /// draw per run in painter's order (the reference renderer). The next
+    /// frame builds its lists again; switching back to the layered lists
+    /// layers everything again. For tests (`testing`) and the bench's
+    /// measured reference (`metrics`); never a product path.
+    #[cfg(any(feature = "testing", feature = "metrics"))]
+    pub fn set_encode_mode(&mut self, mode: crate::encode::EncodeMode) {
+        let _own = AllocRegion::Own.enter();
+        self.encoder.set_mode(mode);
+    }
+
+    /// The fewest records a direct unit holds ([`crate::DIRECT_MIN`] by
+    /// default): a segment's run of one kind and layer at least this long
+    /// draws directly at its block, with no order entries. The next frame
+    /// builds its lists again. For tests.
+    #[cfg(feature = "testing")]
+    pub fn set_direct_min(&mut self, direct_min: u32) {
+        self.encoder.set_direct_min(direct_min);
     }
 
     /// Redraw everything into `target` and submit.
@@ -706,6 +836,7 @@ impl WindowRenderer {
             uploader,
             store,
             rows,
+            encoder: lists,
             bind_group,
             globals,
             timer,
@@ -714,11 +845,30 @@ impl WindowRenderer {
         } = self;
         let (width, height) = target.size();
         let wanted = FrameGlobals::for_target(width, height);
-        let rows_first = rows.is_pending();
-        if *globals != Some(wanted) || rows_first || !*dashes_written {
-            uploader.reserve(
-                size_of::<FrameGlobals>() as u64 + rows.pending_bound() + DASH_TABLE_BYTES,
-            );
+        // A window drawn before any apply still needs its identity rows;
+        // resolved first, as the layering reads them.
+        let row_bytes = if rows.is_pending() { rows.resolve() } else { 0 };
+        #[cfg(feature = "metrics")]
+        let start = std::time::Instant::now();
+        let (prepared, ring) = prepare_lists(shared, uploader, bind_group, lists, store, rows);
+        report.lists_built = prepared.rebuilt;
+        report.footprint_writes = prepared.layers.footprints;
+        report.layer_writes = prepared.layers.layers;
+        report.ordered_instances = lists.ordered_instances();
+        #[cfg(feature = "metrics")]
+        {
+            report.draw_list_ns = start.elapsed().as_nanos() as u64;
+        }
+        let order_bound = ring.map_or(0, |_| u64::from(lists.ordered_instances()).max(4) * 4);
+        let globals_bytes = if *globals == Some(wanted) {
+            0
+        } else {
+            size_of::<FrameGlobals>() as u64
+        };
+        let dash_bytes = if *dashes_written { 0 } else { DASH_TABLE_BYTES };
+        let bound = globals_bytes + row_bytes + dash_bytes + order_bound;
+        if bound > 0 {
+            uploader.reserve(bound);
         }
         if !*dashes_written {
             // The built-in patterns: the delta carries no dash writes yet.
@@ -729,8 +879,7 @@ impl WindowRenderer {
             *dashes_written = true;
             report.dash_bytes = DASH_TABLE_BYTES;
         }
-        if rows_first && rows.resolve() > 0 {
-            // A window drawn before any apply still needs its identity rows.
+        if row_bytes > 0 {
             uploader.batch(shared, SlabId::Rows, |sink| rows.write(sink));
         }
         if *globals != Some(wanted) {
@@ -742,30 +891,45 @@ impl WindowRenderer {
         }
         #[cfg(feature = "metrics")]
         let start = std::time::Instant::now();
-        let draws = store.draws();
-        #[cfg(feature = "metrics")]
-        {
-            report.draw_list_ns = start.elapsed().as_nanos() as u64;
+        if let Some(write) = ring {
+            let bytes = lists.order_bytes();
+            report.order_bytes = bytes.len() as u64;
+            let pass = |sink: &mut dyn crate::upload::Sink| sink.write(write.offset, bytes);
+            if write.fresh {
+                uploader.batch_fresh(shared, SlabId::Order, pass);
+            } else {
+                uploader.batch(shared, SlabId::Order, pass);
+            }
         }
+        #[cfg(feature = "metrics")]
+        let ring_ns = start.elapsed().as_nanos() as u64;
         let mut encoder = gpu::encoder(shared.device());
         uploader.encode_copies(&mut encoder);
         {
             let _measure = AllocRegion::Measure.enter();
             before(&mut encoder);
         }
-        report.instances = encode::full_redraw(
+        #[cfg(feature = "metrics")]
+        let start = std::time::Instant::now();
+        let recorded = lists.record(
             &mut encoder,
             &target.view,
             config.clear,
             &shared.kinds,
             bind_group,
-            draws,
             match timing {
                 PassTiming::Own => timer.as_ref().map(|timer| timer.writes(frame)),
                 PassTiming::External(writes) => writes,
             },
+            uploader.fence().open(),
         );
-        report.draws = draws.len() as u32;
+        #[cfg(feature = "metrics")]
+        {
+            report.encode_ns = report.draw_list_ns + ring_ns + start.elapsed().as_nanos() as u64;
+        }
+        report.draws = recorded.draws;
+        report.instances = recorded.instances;
+        report.effect_barriers = recorded.barriers;
         before_submit();
         let index = uploader.submit_frame(shared, encoder);
         self.frame += 1;
@@ -780,6 +944,7 @@ impl WindowRenderer {
             frames: self.frame - 1,
             upload: self.uploader.stats(),
             store: self.store.stats(),
+            encode: self.encoder.stats,
             resync_requests: self.store.resync.requests,
             row_errors: self.rows.out_of_range + self.rows.depth_exceeded,
             invalid_gpu_times: self.timer.as_ref().map_or(0, GpuTimer::invalid),

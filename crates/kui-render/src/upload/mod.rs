@@ -62,9 +62,25 @@ pub(crate) enum SlabId {
     Quads = 3,
     Lines = 4,
     Dashes = 5,
+    /// The order ring (`encode`).
+    Order = 6,
 }
 
-const SLABS: usize = 6;
+impl SlabId {
+    /// Every slab (a simulated content loss garbles them all).
+    #[cfg(feature = "testing")]
+    pub(crate) const ALL: [Self; SLABS] = [
+        Self::Globals,
+        Self::Rows,
+        Self::Palette,
+        Self::Quads,
+        Self::Lines,
+        Self::Dashes,
+        Self::Order,
+    ];
+}
+
+const SLABS: usize = 7;
 
 /// A slab: mapped on the product route, plain on the degraded one.
 enum Slab {
@@ -82,6 +98,7 @@ impl Slab {
 }
 
 /// One slab's size and usage.
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct SlabSpec {
     pub(crate) label: &'static str,
     pub(crate) size: u64,
@@ -327,6 +344,8 @@ enum Route {
 pub(crate) struct Uploader {
     route: UploadRoute,
     slabs: [Slab; SLABS],
+    /// Each slab's label and usage, for a growth.
+    specs: [SlabSpec; SLABS],
     staging: Option<StagingRing>,
     completion: Completion,
     mode: Mode,
@@ -386,6 +405,7 @@ impl Uploader {
         Self {
             route,
             slabs,
+            specs,
             staging,
             completion: Completion::default(),
             mode: Mode::Undecided,
@@ -553,6 +573,50 @@ impl Uploader {
         if self.mode != Mode::Undecided {
             self.mode = Mode::InPlace;
         }
+    }
+
+    /// Replace `slab` with one of `size` bytes holding the old one's first
+    /// `keep` bytes: a slab growth, a transition frame. The staged copies
+    /// so far land first and the GPU is waited for (bounded, counted as an
+    /// upload wait), the old bytes are copied on the GPU and waited for
+    /// again, and the rest of the frame writes in place. The window's bind
+    /// group names the old buffer until it is made again.
+    pub(crate) fn grow(&mut self, shared: &DeviceShared, slab: SlabId, size: u64, keep: u64) {
+        if self.lost {
+            return;
+        }
+        self.wait_idle(shared);
+        let SlabSpec { label, usage, .. } = self.specs[slab as usize];
+        let device = shared.device();
+        let old = &self.slabs[slab as usize];
+        let size = size.max(old.buffer().size());
+        let new = match old {
+            Slab::Mapped(_) => {
+                MappedSlab::new(device, label, size, usage | wgpu::BufferUsages::COPY_DST)
+                    .map(Slab::Mapped)
+            }
+            Slab::Plain(_) => None,
+        };
+        let new = new.unwrap_or_else(|| {
+            Slab::Plain(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: usage | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }))
+        });
+        let keep = keep.min(old.buffer().size()) & !(wgpu::COPY_BUFFER_ALIGNMENT - 1);
+        if keep > 0 {
+            let mut encoder = gpu::encoder(device);
+            gpu::copy_buffer(&mut encoder, old.buffer(), 0, new.buffer(), 0, keep);
+            let index = gpu::submit(shared, encoder, &mut self.lock);
+            self.submitted(index);
+            if !self.completion.check(shared, WAIT_BOUND, &mut self.lock) {
+                self.timed_out();
+            }
+        }
+        self.specs[slab as usize].size = size;
+        self.slabs[slab as usize] = new;
     }
 
     /// Run `write` against `slab` on the frame's route. The completion

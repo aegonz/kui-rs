@@ -28,6 +28,7 @@ fn config(records: u32, budget_bytes: u64) -> StoreConfig {
         max_rows: 16,
         budget_bytes,
         pending: 1 << 12,
+        max_records: [MAX_RECORDS; DRAWN.len()],
     }
 }
 
@@ -169,8 +170,9 @@ fn past_the_budget_segments_take_the_transient_region() {
     let (offset, bytes) = store.take_transient(0).expect("the region is behind");
     assert_eq!((offset, bytes.len() as u64), (1024 * QUAD, QUAD));
     assert!(store.take_transient(0).is_none(), "written once");
-    let draws: u32 = store.draws().iter().map(|draw| draw.count).sum();
-    assert_eq!(draws, 5, "every segment is drawn");
+    store.refresh();
+    let drawn: u32 = store.painter().iter().map(|entry| entry.count).sum();
+    assert_eq!(drawn, 5, "every segment is drawn");
     // Removing a retained one frees room: the next rewrite of the
     // transient segment moves back.
     delta.reset();
@@ -182,21 +184,108 @@ fn past_the_budget_segments_take_the_transient_region() {
 }
 
 #[test]
-fn the_draw_list_follows_keys_then_runs() {
+fn the_painter_list_follows_keys_then_runs() {
     let mut store = Store::new(config(1024, u64::MAX));
     let mut delta = FrameDelta::new();
     for index in 0..3 {
         write(&mut delta, index, 0, 1);
     }
     apply(&mut store, &delta, idle(0));
-    assert_eq!(store.draws().len(), 1, "three adjacent blocks: one draw");
+    let changes = store.refresh();
+    assert!(changes.structure && changes.addresses);
+    let firsts = |store: &Store| -> Vec<u32> { store.painter().iter().map(|e| e.first).collect() };
+    assert_eq!(firsts(&store), [0, 1, 2]);
     delta.reset();
     delta.set_order_key(SegmentId::new(0, 0).expect("id"), 10);
     apply(&mut store, &delta, idle(1));
-    let draws = store.draws().to_vec();
-    let firsts: Vec<u32> = draws.iter().map(|draw| draw.first).collect();
-    assert_eq!(firsts, [1, 0], "segment 0 now draws last");
+    assert!(store.refresh().structure);
+    assert_eq!(firsts(&store), [1, 2, 0], "segment 0 now draws last");
     assert_eq!(store.stats().sorts, 2);
+    // A rewrite in its block's class changes nothing of the list; one that
+    // moves to a new class updates its own entry and walks nothing.
+    delta.reset();
+    write(&mut delta, 1, 0, 1);
+    apply(&mut store, &delta, idle(2));
+    assert_eq!(store.refresh(), PainterChanges::default());
+    delta.reset();
+    write(&mut delta, 1, 0, 3);
+    apply(&mut store, &delta, idle(3));
+    let changes = store.refresh();
+    assert!(changes.addresses && !changes.structure, "{changes:?}");
+    assert_eq!(store.painter()[0].count, 3);
+    assert_eq!(
+        store.stats().rebuilds,
+        2,
+        "walked for the mount and the key edit only"
+    );
+}
+
+/// A kind whose retained space has no block for a segment the budget
+/// admits grows: the blocks it holds keep their places, the window is told
+/// what to copy, and nothing goes undrawn.
+#[test]
+fn a_full_kind_grows_and_keeps_its_blocks() {
+    let mut store = Store::new(config(4, u64::MAX));
+    let mut delta = FrameDelta::new();
+    write(&mut delta, 0, 0, 2);
+    write(&mut delta, 1, 0, 2);
+    apply(&mut store, &delta, idle(0));
+    let held = [block_of(&store, 0), block_of(&store, 1)];
+    assert_eq!(store.take_grows(), [None; DRAWN.len()]);
+    delta.reset();
+    write(&mut delta, 2, 0, 3);
+    apply(&mut store, &delta, idle(1));
+    assert_eq!(
+        store.take_grows()[0],
+        Some(Grow {
+            records: 8 + 64,
+            keep: 4
+        }),
+        "twice the space, the transient region above it"
+    );
+    assert_eq!(store.take_grows(), [None; DRAWN.len()], "taken once");
+    assert_eq!([block_of(&store, 0), block_of(&store, 1)], held);
+    assert_eq!(block_of(&store, 2).map(|block| block.first), Some(4));
+    let stats = store.stats();
+    assert_eq!(
+        (stats.slab_grows, stats.not_drawn, stats.over_budget),
+        (1, 0, 0)
+    );
+    // The transient region moved above the larger space.
+    assert_eq!(store.transient[0].base, 8);
+}
+
+/// Past the budget, a transient region too small for a segment grows with
+/// its slab; past the slab's hard limit the segment is not drawn, counted.
+#[test]
+fn a_full_transient_region_grows_up_to_the_limit() {
+    let mut store = Store::new(StoreConfig {
+        max_records: [200, 200],
+        ..config(64, 0)
+    });
+    let mut delta = FrameDelta::new();
+    write(&mut delta, 0, 0, 100);
+    apply(&mut store, &delta, idle(0));
+    assert_eq!(
+        store.take_grows()[0],
+        Some(Grow {
+            records: 64 + 128,
+            keep: 64
+        })
+    );
+    let stats = store.stats();
+    assert_eq!(
+        (stats.over_budget, stats.slab_grows, stats.not_drawn),
+        (1, 1, 0)
+    );
+    // The region grows to the limit, 136 records, and 100 more still do
+    // not fit beside the 100 it holds.
+    delta.reset();
+    write(&mut delta, 1, 0, 100);
+    apply(&mut store, &delta, idle(1));
+    let stats = store.stats();
+    assert_eq!((stats.slab_grows, stats.not_drawn), (2, 1), "{stats:?}");
+    assert_eq!(store.take_grows()[0].map(|grow| grow.records), Some(200));
 }
 
 /// 10^5 random mount and unmount ops, the app reusing freed indices with a
@@ -256,7 +345,7 @@ fn mount_unmount_ids_bounded() {
                 idle(last - 1)
             };
             apply(&mut store, &delta, frame);
-            store.draws();
+            store.refresh();
         }
     }
     let stats = store.stats();
@@ -285,7 +374,8 @@ fn mount_unmount_ids_bounded() {
             "{pair:?} overlap"
         );
     }
-    let drawn: u32 = store.draws().iter().map(|draw| draw.count).sum();
+    store.refresh();
+    let drawn: u32 = store.painter().iter().map(|entry| entry.count).sum();
     assert_eq!(drawn, live.iter().map(|&(_, quads)| quads).sum::<u32>());
     delta.reset();
     for &(index, _) in &live {

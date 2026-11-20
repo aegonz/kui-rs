@@ -99,6 +99,14 @@ pub enum Phase {
     /// 1 % of the segments of a mixed grid take a new count of 1 to
     /// [`MIXED_MAX`] quads.
     ChurnMixed,
+    /// The list scene's whole scene as a FULL delta (`super::list`).
+    First,
+    /// The list scene's whole palette rewritten.
+    FullTheme,
+    /// The list scene's scroll row moved.
+    FullScroll,
+    /// The list scene's segments re-recorded at a new width.
+    Resize,
 }
 
 impl Phase {
@@ -109,6 +117,10 @@ impl Phase {
             Self::Tick => "tick",
             Self::Churn => "churn",
             Self::ChurnMixed => "churn_mixed",
+            Self::First => "first",
+            Self::FullTheme => "full_theme",
+            Self::FullScroll => "full_scroll",
+            Self::Resize => "resize",
         }
     }
 }
@@ -258,7 +270,9 @@ impl QuadGrid {
     pub fn next(&mut self, phase: Phase, delta: &mut FrameDelta) {
         delta.reset();
         match phase {
-            Phase::Static => {}
+            // The list scene's phases leave a grid as it is.
+            Phase::Static | Phase::First | Phase::FullTheme | Phase::FullScroll | Phase::Resize => {
+            }
             Phase::Tick => {
                 for _ in 0..TICK_REWRITES {
                     let index = (self.step() % self.len() as u64) as usize;
