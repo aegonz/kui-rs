@@ -800,10 +800,57 @@ impl SegmentRecorder<'_> {
     /// offset. Records are split into runs where their row changes; a run
     /// that continues the previous one's kind and row extends it. Each
     /// run's bounds and pad are the union of its records' footprints.
+    ///
+    /// One record goes to [`SegmentRecorder::push_one`] and more to an
+    /// out-of-line body, so a push of one record costs the same whatever
+    /// lengths the program's other pushes have.
+    #[inline]
     pub fn push<R: Footprint>(&mut self, records: &[R]) {
-        if records.is_empty() {
-            return;
+        match records {
+            [] => {}
+            [record] => self.push_one(record),
+            _ => self.push_many(records),
         }
+    }
+
+    /// Append one record: the same as [`SegmentRecorder::push`] of a
+    /// one-record slice, with no loop over records.
+    ///
+    /// ```
+    /// # use kui_records::*;
+    /// let row = RowIndex::new(2).unwrap();
+    /// let mut delta = FrameDelta::new();
+    /// let mut segment = delta.begin_segment(SegmentHeader {
+    ///     id: SegmentId::new(0, 0).unwrap(),
+    ///     layer: Layer::Base,
+    ///     root_row: row,
+    ///     order_key: 0,
+    ///     clip_group: 0,
+    /// });
+    /// let quad = QuadRec::new([0.0, 0.0, 10.0, 10.0], Paint::slot(1), row);
+    /// segment.push_one(&quad);
+    /// segment.push_one(&quad);
+    /// segment.finish();
+    /// // Two records of one kind and row: one run.
+    /// assert_eq!(delta.runs().len(), 1);
+    /// assert_eq!(delta.runs()[0].count, 2);
+    /// ```
+    #[inline]
+    pub fn push_one<R: Footprint>(&mut self, record: &R) {
+        let offset = self.delta.bytes.push(std::slice::from_ref(record));
+        self.add_run(Run {
+            bounds: record.local_bounds(),
+            offset,
+            count: 1,
+            row: record.row(),
+            pad: record.device_pad(),
+            kind: R::KIND,
+        });
+    }
+
+    /// [`SegmentRecorder::push`] of two or more records.
+    #[inline(never)]
+    fn push_many<R: Footprint>(&mut self, records: &[R]) {
         let offset = self.delta.bytes.push(records);
         let mut start = 0;
         while start < records.len() {
@@ -904,6 +951,7 @@ impl SegmentRecorder<'_> {
         Ok(())
     }
 
+    #[inline]
     fn add_run(&mut self, run: Run) {
         let delta = &mut *self.delta;
         if delta.runs.len() as u32 > self.run_start
@@ -1054,6 +1102,57 @@ mod tests {
                 (8, [299.0, -1.0, 301.0, 601.0], 1.0),
             ]
         );
+    }
+
+    #[test]
+    fn one_record_pushes_build_what_one_long_push_builds() {
+        // Rows 4, 4, 5, 5, 4 with different boxes and pads: three runs.
+        let line = |x: f32, width: f32, row: u32| {
+            LineRec::new(
+                [x, 0.0],
+                [x + 10.0, 5.0],
+                width,
+                Paint::slot(2),
+                RowIndex::test(row),
+            )
+        };
+        let lines = [
+            line(0.0, 1.0, 4),
+            line(20.0, 3.0, 4).with_common_flags(flags::PIXEL_FIXED),
+            line(40.0, 1.0, 5),
+            line(-5.0, 2.0, 5).with_common_flags(flags::SNAP),
+            line(60.0, 1.0, 4),
+        ];
+        let record = |push: &dyn Fn(&mut SegmentRecorder<'_>)| {
+            let mut delta = FrameDelta::new();
+            let mut segment = delta.begin_segment(header(0, 0, 0));
+            push(&mut segment);
+            segment.finish();
+            (delta.runs().to_vec(), delta.bytes.as_bytes().to_vec())
+        };
+        let long = record(&|segment| segment.push(&lines));
+        let ones = record(&|segment| {
+            for line in &lines {
+                segment.push(std::slice::from_ref(line));
+            }
+        });
+        let push_one = record(&|segment| {
+            for line in &lines {
+                segment.push_one(line);
+            }
+        });
+        let shape: Vec<_> = long.0.iter().map(|r| (r.row, r.count, r.offset)).collect();
+        assert_eq!(shape, [(4, 2, 0), (5, 2, 64), (4, 1, 128)]);
+        assert_eq!(
+            long.0[0].bounds,
+            union(lines[0].local_bounds(), lines[1].local_bounds())
+        );
+        assert_eq!(
+            long.0[0].pad,
+            lines[0].device_pad().max(lines[1].device_pad())
+        );
+        assert_eq!(ones, long);
+        assert_eq!(push_one, long);
     }
 
     #[test]
