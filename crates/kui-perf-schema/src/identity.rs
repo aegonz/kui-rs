@@ -82,36 +82,6 @@ pub struct IdentityMismatch {
     pub current: String,
 }
 
-/// Which global allocator a run used.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AllocatorMode {
-    /// `kui::alloc_counter::SystemCountingAllocator`: counts are real.
-    Counting,
-    /// Any other allocator (for example dhat): the counters stay at zero.
-    NotCounting,
-}
-
-/// How per-frame values relate to frames.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FrameBoundary {
-    /// The driver owns each frame boundary (offscreen).
-    Exact,
-    /// Values are the latest store a sampler observed (windowed).
-    StoreLast,
-}
-
-/// Measurement capabilities of a run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Instrumentation {
-    /// The global allocator.
-    pub allocator: AllocatorMode,
-    /// The frame boundary of per-frame values.
-    pub frame_boundary: FrameBoundary,
-}
-
 /// The `rustc -vV` fields an identity records.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RustcVersion {
@@ -171,7 +141,7 @@ pub fn describe_mismatches(mismatches: &[IdentityMismatch]) -> String {
 }
 
 /// Run `program args` and return its stdout when it succeeds.
-pub(crate) fn command_stdout(program: &str, args: &[&str]) -> Option<String> {
+fn command_stdout(program: &str, args: &[&str]) -> Option<String> {
     let output = Command::new(program).args(args).output().ok()?;
     if !output.status.success() {
         return None;
@@ -189,9 +159,9 @@ impl CaptureIdentity {
     /// process working directory: git reads the repository that contains
     /// it, and rustup picks `rustc` from the nearest `rust-toolchain.toml`
     /// unless `RUSTUP_TOOLCHAIN` overrides it (`cargo run` sets it for the
-    /// child process). Start harness and canary runs from inside the
-    /// repository (normally its root); outside it they record `unknown` or
-    /// the wrong provenance. `git_sha` and `git_dirty` are provenance only
+    /// child process). Start a capture from inside the repository
+    /// (normally its root); outside it, it records `unknown` or the wrong
+    /// provenance. `git_sha` and `git_dirty` are provenance only
     /// and never matched. The rustc fields are matched, so a toolchain
     /// resolved from the wrong directory can refuse a valid comparison or
     /// allow a wrong one.
@@ -279,8 +249,7 @@ impl CaptureIdentity {
     /// positive evidence. An unknown value says nothing about the target,
     /// so a caller keeps such a capture in the comparison, where the
     /// fail-closed rules make it a re-seed. `kui-perfcheck` uses it to treat
-    /// a baseline as belonging to one target, and kui-canary applies the
-    /// same rule.
+    /// a baseline as belonging to one target.
     pub fn target_mismatches(&self, current: &Self) -> Vec<IdentityMismatch> {
         [
             ("target_triple", &self.target_triple, &current.target_triple),
