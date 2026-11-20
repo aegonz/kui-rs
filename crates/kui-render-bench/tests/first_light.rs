@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 use kui_render::regions::AllocRegion;
 use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, WindowRenderer};
-use kui_render_bench::alloc::{AllocSnapshot, CountingAlloc};
+use kui_render_bench::counters::{self, Counting, Snapshot as AllocSnapshot};
 use kui_render_bench::first_light::args::{Args, FirstFrame, PresentArg};
 use kui_render_bench::first_light::record::{
     AnsweredInput, Coverage, FrameRecord, Glass, JOIN_WINDOW, Outcome, STRETCH_MIN_FRAMES, Startup,
@@ -19,7 +19,7 @@ use kui_render_bench::first_light::scene::{BACKGROUND, BarSchedule, CROSSHAIR, D
 use kui_render_bench::first_light::windowserver_cpu;
 
 #[global_allocator]
-static ALLOC: CountingAlloc = CountingAlloc;
+static ALLOC: Counting = counters::counting();
 
 /// A 120 Hz period, ns.
 const P: u64 = 8_333_333;
