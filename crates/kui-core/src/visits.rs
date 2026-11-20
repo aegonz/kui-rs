@@ -1,5 +1,5 @@
-//! Visit counts: how much work a frame did, as plain integers (HA6's
-//! visit floor).
+//! Visit counts: how much work a frame did, as plain integers (the
+//! headless harness's visit floor).
 //!
 //! A window keeps one [`Visits`] beside its node table, on its UI thread.
 //! The phases count each node they visit under the lane they visit it
@@ -30,10 +30,12 @@ impl Visits {
         ingests: 0,
     };
 
-    /// One node visited for lane `lane`: bit `lane` of [`LaneBits`] (taken
-    /// modulo [`LANES`]).
+    /// One node visited for lane `lane`: bit `lane` of [`LaneBits`]. A
+    /// lane past [`LANES`] is a bug a debug build stops at; a release build
+    /// counts it modulo [`LANES`], with no branch.
     #[inline]
     pub const fn node(&mut self, lane: u8) {
+        debug_assert!((lane as usize) < LANES, "a lane past the lane bits");
         self.lanes[lane as usize % LANES] += 1;
     }
 
@@ -128,5 +130,13 @@ mod tests {
         let step = visits.since(before);
         assert_eq!((step.lane(3), step.total()), (1, 1));
         assert_eq!(before.plus(step), visits);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "a lane past the lane bits")]
+    fn a_lane_past_the_bits_stops_a_debug_build() {
+        let mut visits = Visits::ZERO;
+        visits.node(8);
     }
 }

@@ -1,4 +1,4 @@
-//! The floors (HA6), each with a planted-failure control.
+//! The floors, each with a planted-failure control.
 
 use kui_app::testing::{Env, Harness};
 use kui_app::{Build, Content};
@@ -117,7 +117,7 @@ fn allocation_floor_control() {
     });
 }
 
-/// Until S4's phases count, the content counts: 31 node visits and one
+/// Until the phase runner counts, the content counts: 31 node visits and one
 /// ingest call a tick, at the bound of 32.
 #[test]
 fn visit_floor() {

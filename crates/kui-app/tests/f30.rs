@@ -1,9 +1,14 @@
-//! F-30's ruling (`--features metrics`): a frame the harness captures is a
-//! full present in the loop and in the harness's own timings hub, with an
-//! exact presented time at the scripted vsync after its present call. No
-//! report reads it: the hub is never registered, and the harness writes
-//! neither process-wide sink (the registry of hubs, the input-stamp
-//! counts).
+//! A captured frame's metrics (`--features metrics`): a frame the harness
+//! captures is a full present in the loop and in the harness's own timings
+//! hub, with an exact presented time at the scripted vsync after its
+//! present call. No report reads it: the hub is never registered, and the
+//! harness writes neither process-wide sink (the registry of hubs, the
+//! input-stamp counts).
+//!
+//! The hub's to-glass histograms stay empty: the harness sends events
+//! straight into the window's channel, so the loop records no input stamp
+//! and has no input to join a presented time to. The day it does, this
+//! test fails and the ruling is read again.
 //!
 //! One test in its own binary: the registry and the stamp counts are
 //! process-wide.
@@ -55,6 +60,7 @@ fn a_captured_frame_is_presented_in_the_harness_hub_and_read_by_no_report() {
     // one refresh after the frame before.
     let timings = harness.timings();
     assert_eq!(timings.ring().total_committed(), first + FRAMES as u64);
+    assert_eq!(timings.input_latency(), InputLatencyHistograms::default());
     let mut records = Vec::new();
     timings.ring().latest(FRAMES, &mut records);
     assert_eq!(records.len(), FRAMES);

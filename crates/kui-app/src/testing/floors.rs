@@ -1,4 +1,4 @@
-//! The floors (HA6): one-line asserts on a [`Harness`], each with a stated
+//! The floors: one-line asserts on a [`Harness`], each with a stated
 //! warm-up. Each has a planted-failure control in `tests/floors.rs`.
 
 use kui_counters::alloc::Snapshot;
