@@ -14,7 +14,7 @@
 //! refuses the window ([`SurfaceError::NotVsynced`]), and after a later
 //! configure (a resize, a lost or outdated surface, a new drawable count)
 //! it refuses every present ([`SlotOutcome::NotVsynced`]) until a configure
-//! reads it on again (F-110).
+//! reads it on again.
 //!
 //! A paced frame's present call is held to the pacer's instant after its
 //! submit, by the frame thread's wait ([`PaceWait`]).
@@ -23,8 +23,9 @@
 //! ([`super::metal_layer`]), which reports each drawable's presented time
 //! into a ring: [`WindowSurface::drain_presented`] reads it. After each
 //! submit, an empty sentinel command buffer on the GPU's queue measures
-//! the GPU's time ([`GpuCompletion`]); it goes before the present call's
-//! hold, which would otherwise count as GPU time.
+//! the GPU's time ([`GpuCompletion`]). A paced frame commits it before the
+//! present call's hold, which would otherwise count as GPU time; any other
+//! frame after its present call, which the sentinel then does not delay.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -57,6 +58,10 @@ pub struct Presentation {
     pub encoded: Instant,
     /// The submit returned.
     pub submitted: Instant,
+    /// The frame was ready for its present call: a paced frame's hold
+    /// started here, after its submit and its GPU sentinel; any other
+    /// frame's is `submitted`.
+    pub ready: Instant,
     /// `Queue::present` returned.
     pub present_called: Instant,
     /// The drawable the frame was presented in, which its presented reading
@@ -173,7 +178,7 @@ pub struct WindowSurface {
     submit: Submit,
     gpu_completion: GpuCompletion,
     /// Why presents are refused: the layer did not read display sync on
-    /// after the last configure (F-110).
+    /// after the last configure.
     refused: Option<SurfaceError>,
     /// The frame thread's wait for a paced frame's present call.
     pace_wait: PaceWait,
@@ -318,7 +323,7 @@ impl WindowSurface {
     /// the layer's display sync back (macOS; wgpu-hal sets it from the
     /// present mode, and the read is the window server's own word that
     /// presents wait for the vsync). A layer that does not read it on
-    /// refuses every present until a configure that does (F-110). Every
+    /// refuses every present until a configure that does. Every
     /// configure goes through here: creation, a resize, a lost or outdated
     /// surface, a new drawable count.
     fn configure(&mut self) -> Result<(), SurfaceError> {
@@ -350,7 +355,7 @@ impl WindowSurface {
 
     /// Resize the swapchain to `width` by `height` device pixels. A zero
     /// size (a minimised window) is ignored. A held drawable is dropped.
-    /// Returns the refusal the configure left (F-110), or the one standing.
+    /// Returns the refusal the configure left, or the one standing.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), SurfaceError> {
         if width > 0 && height > 0 && (width, height) != self.size() {
             self.drop_acquired();
@@ -367,7 +372,7 @@ impl WindowSurface {
     /// loop calls it when the window gets a display and on every display
     /// move or rate change. Every call configures, even at the same count,
     /// so a display move reads display sync back too; a held drawable is
-    /// dropped. Returns the refusal the configure left (F-110).
+    /// dropped. Returns the refusal the configure left.
     pub fn set_drawables(&mut self, drawables: u32) -> Result<(), SurfaceError> {
         self.drop_acquired();
         self.config.desired_maximum_frame_latency = drawables.clamp(2, 3) - 1;
@@ -446,7 +451,7 @@ impl WindowSurface {
     }
 
     /// A lost or outdated surface: configure it again (which reads display
-    /// sync back, F-110) and return the failure's outcome; a retry finds
+    /// sync back) and return the failure's outcome; a retry finds
     /// the refusal, if the configure left one.
     fn reconfigure(&mut self, outcome: SlotOutcome) -> SlotOutcome {
         // A refusal stays on the surface: the next acquire returns it.
@@ -457,9 +462,11 @@ impl WindowSurface {
     /// Draw the held drawable through `encode`, then finish and submit it,
     /// hold the present call until `call_at` (a paced frame's instant, by
     /// the frame thread's wait), and present it. `frame_id` tags the
-    /// frame's GPU sentinel, which goes after the submit, before the hold.
-    /// Without a held drawable it acquires one first; a failed acquire
-    /// returns its outcome and draws nothing.
+    /// frame's GPU sentinel: a paced frame commits it after the submit,
+    /// before the hold, so the hold is not counted as GPU time; any other
+    /// frame after the present call, as before pacing. Without a held
+    /// drawable it acquires one first; a failed acquire returns its outcome
+    /// and draws nothing.
     pub fn present(
         &mut self,
         frame_id: Option<u64>,
@@ -483,12 +490,20 @@ impl WindowSurface {
         (self.submit)(commands);
         let submitted_at = Instant::now();
         let submitted_ns = GpuCompletion::submit_returned();
-        let gpu_cost = self.gpu_completion.after_present(frame_id, submitted_ns);
-        if let Some(at) = call_at {
-            self.pace_wait.until(at);
-        }
-        self.queue.present(frame);
-        let present_called_at = Instant::now();
+        let (ready, present_called_at, gpu_cost) = match call_at {
+            Some(at) => {
+                let gpu_cost = self.gpu_completion.after_present(frame_id, submitted_ns);
+                let ready = self.pace_wait.until(at).from;
+                self.queue.present(frame);
+                (ready, Instant::now(), gpu_cost)
+            }
+            None => {
+                self.queue.present(frame);
+                let called = Instant::now();
+                let gpu_cost = self.gpu_completion.after_present(frame_id, submitted_ns);
+                (submitted_at, called, gpu_cost)
+            }
+        };
         #[cfg(target_os = "macos")]
         let drawable_id = self.drawable_book.presented();
         #[cfg(not(target_os = "macos"))]
@@ -496,6 +511,7 @@ impl WindowSurface {
         Ok(Presentation {
             encoded: encoded_at,
             submitted: submitted_at,
+            ready,
             present_called: present_called_at,
             drawable_id,
             gpu_cost,
@@ -583,7 +599,7 @@ mod tests {
         assert_eq!(vsynced(None), Err(SurfaceError::NotVsynced(None)));
     }
 
-    /// F-110: every configure reads display sync back, not only the first.
+    /// Every configure reads display sync back, not only the first.
     /// A resize, a new drawable count and a lost or outdated surface's
     /// configure each refuse every present while the layer reads it off,
     /// and a configure that reads it on lifts the refusal. Only Immediate

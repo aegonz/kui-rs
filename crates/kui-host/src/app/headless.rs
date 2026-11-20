@@ -340,6 +340,7 @@ impl Present for HeadlessSurface {
         Ok(Presentation {
             encoded: at,
             submitted: at,
+            ready: at,
             present_called: at,
             drawable_id: Some(drawable_id),
             gpu_cost: GpuCostSample::Unmeasured,

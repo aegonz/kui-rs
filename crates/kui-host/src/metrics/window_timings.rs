@@ -232,6 +232,12 @@ impl WindowTimings {
         self.slots.lock().counters_at(now)
     }
 
+    /// Whether a scheduler slot anchored the hub's slot grid (tests).
+    #[cfg(test)]
+    pub(crate) fn slot_grid_linked(&self) -> bool {
+        self.slots.lock().linked()
+    }
+
     /// A copy of the cumulative input-latency histograms.
     pub fn input_latency(&self) -> InputLatencyHistograms {
         (**self.input_latency.lock()).clone()
@@ -281,6 +287,20 @@ impl WindowTimings {
     ) -> u64 {
         let mut slots = self.slots.lock();
         slots.anchor(info.slot, info.begin, info.period);
+        let slot = slots.note_produced(at);
+        if lane_continues {
+            slots.note_demand(at, true);
+        }
+        slot
+    }
+
+    /// Recorder: a paced frame started production at `at`: counted as
+    /// [`Self::note_produced_in_slot`] counts it, without anchoring the slot
+    /// grid, since the pacer's `begin` is on its own grid, not the
+    /// scheduler's slots.
+    #[doc(hidden)]
+    pub fn note_produced_paced(&self, at: Instant, lane_continues: bool) -> u64 {
+        let mut slots = self.slots.lock();
         let slot = slots.note_produced(at);
         if lane_continues {
             slots.note_demand(at, true);

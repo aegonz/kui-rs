@@ -65,6 +65,9 @@ pub enum Outcome {
     SkippedOccluded,
     /// The surface was outdated or lost; it was configured again.
     SkippedOutdated,
+    /// The layer read display sync off after a configure: the surface
+    /// refused the present (it never presents unsynced).
+    SkippedNotVsynced,
 }
 
 /// Where a frame's presented time stands.
@@ -127,12 +130,14 @@ pub struct FrameRecord {
     pub glass: Glass,
     /// The first refresh the frame could reach ([`first_reachable_refresh`]).
     pub target_ns: Option<u64>,
-    /// The display's refresh period.
+    /// The display's refresh period; for a paced frame, the native period
+    /// of the link's newest tick (`None` before its first).
     pub refresh_period_ns: Option<u64>,
     /// Refreshes between the target and the presented time, rounded.
     pub refreshes_after_target: Option<i64>,
     /// The refresh that starts the frame's slot, on the display link's
-    /// grid (the frame's `FrameInfo::begin`).
+    /// grid (the frame's `FrameInfo::begin`); for a paced frame, the
+    /// newest tick the link had delivered when the frame was built.
     pub tick_ns: Option<u64>,
     /// Allocations the frame thread made from the start to the present
     /// call (the counting allocator's per-thread count).
@@ -463,8 +468,12 @@ pub struct Summary {
     pub presented_phase_ms: Option<f64>,
     /// Presented frames by refreshes after target.
     pub landing: BTreeMap<i64, u64>,
+    /// Refreshes the presented frames landed after their targets, summed;
+    /// for a paced run (`missed_beyond_floor`), after the pacer's target
+    /// and its floor (the depth it plans for), from its own readings.
     pub missed_refreshes: u64,
     pub missed_refreshes_per_min: f64,
+    pub missed_beyond_floor: bool,
     pub stretches: u64,
     pub stretch_frames: u64,
     pub stretch_pct: Option<f64>,
@@ -508,10 +517,22 @@ impl Summary {
         for late in presented.iter().filter_map(|f| f.refreshes_after_target) {
             *landing.entry(late).or_insert(0) += 1;
         }
-        let missed: u64 = landing
+        let paced: Vec<(i64, i64)> = presented
             .iter()
-            .map(|(late, n)| u64::try_from(*late).unwrap_or(0) * n)
-            .sum();
+            .filter_map(|f| f.pace_late.zip(f.pace_floor))
+            .collect();
+        let missed_beyond_floor = !paced.is_empty();
+        let missed: u64 = if missed_beyond_floor {
+            paced
+                .iter()
+                .map(|(late, floor)| u64::try_from(late - floor).unwrap_or(0))
+                .sum()
+        } else {
+            landing
+                .iter()
+                .map(|(late, n)| u64::try_from(*late).unwrap_or(0) * n)
+                .sum()
+        };
         let stretch_frames = mask.iter().filter(|inside| **inside).count() as u64;
         let share = |part: u64| {
             (!presented.is_empty()).then(|| 100.0 * part as f64 / presented.len() as f64)
@@ -567,6 +588,7 @@ impl Summary {
             } else {
                 0.0
             },
+            missed_beyond_floor,
             stretches,
             stretch_frames,
             stretch_pct: share(stretch_frames),
@@ -591,7 +613,7 @@ impl Summary {
         let d = |d: &Dist| format!("{}/{}/{}", ms(d.p50), ms(d.p95), ms(d.p99));
         format!(
             "presented {} ({:.1}/s), exact {} %, call p50/p95/p99 {}, glass {}, glass stretch-free {}, \
-             missed {} ({:.1}/min), stretches {} ({} % of frames), glass normal {} ms, \
+             missed{} {} ({:.1}/min), stretches {} ({} % of frames), glass normal {} ms, \
              glass stretches {} ({} %), phase {} ms, isolated {} (exact {}), \
              steady own allocs {}",
             self.presented,
@@ -600,6 +622,11 @@ impl Summary {
             d(&self.input_to_present_call_ms),
             d(&self.input_to_glass_ms),
             d(&self.input_to_glass_stretch_free_ms),
+            if self.missed_beyond_floor {
+                " beyond the pacer's floor"
+            } else {
+                ""
+            },
             self.missed_refreshes,
             self.missed_refreshes_per_min,
             self.stretches,

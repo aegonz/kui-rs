@@ -27,14 +27,22 @@ pub enum FrameKind {
 
 /// The frame a `Produce` decision asks for. Free of KUI types, so it can
 /// cross into `on_frame` callbacks unchanged through V2 and V3.
+///
+/// A paced frame (`FrameScheduler::produce_paced`) is on the pacer's grid
+/// instead: `slot` is the scheduler's slot containing `now`, but `begin`
+/// is `target - period`, `target` the pacer's target refresh, `deadline`
+/// its present call and `period` its grid's. It starts as late as its
+/// target allows, so `now` lies before `begin` when its work and reserve
+/// together exceed a period; `begin` and `slot` are then not one slot's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameInfo {
     /// The slot the frame is produced in.
     pub slot: SlotIndex,
-    /// V(k): the start of the slot.
+    /// V(k): the start of the slot (a paced frame: see the type's docs).
     pub begin: Instant,
     /// The instant this frame's work started: the host's clock sample for
-    /// the step that produced it, never before `begin`. A frame can start
+    /// the step that produced it, never before `begin` (a paced frame's
+    /// can be: see the type's docs). A frame can start
     /// mid-slot (a pointer event, a registration deadline, L(k)), so `now`
     /// can lie up to a period after `begin`.
     ///

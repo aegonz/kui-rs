@@ -3,7 +3,7 @@
 //! One public enum names what a slot ended as, for the counters CA9'
 //! reports and for the render thread's recovery policy. The design's
 //! twelve outcomes plus `Occluded`, which V1 already reports, and
-//! `NotVsynced`, the never-tear refusal (F-110). The counts are
+//! `NotVsynced`, the never-tear refusal. The counts are
 //! not a partition of slots: `WaitedForLatch` is counted beside the
 //! frame's own outcome, and `SkippedMissed` is the link-slot accountant's.
 
