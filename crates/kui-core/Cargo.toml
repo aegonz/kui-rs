@@ -1,0 +1,20 @@
+[package]
+name = "kui-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "KUI's new UI core: state cells, the inbox, the node table and handles (work proportional to change, ADR-048)"
+license.workspace = true
+repository.workspace = true
+keywords = ["gui", "state", "reactive", "kui"]
+categories = ["gui"]
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+# The dependency gate reads `cargo metadata`.
+serde_json.workspace = true
