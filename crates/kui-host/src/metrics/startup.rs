@@ -2,12 +2,12 @@
 //!
 //! One timeline per process ([`StartupTimeline::global`]) holds the first
 //! occurrence of each [`StartupStage`] as the time since the first stamp
-//! taken, normally [`StartupStage::ProcessStart`] in `App::new`. A stamp
-//! after a stage's first costs one relaxed atomic load and no clock read.
-//! Windowed `AppReport`s carry the stamps (`kui_perf_schema::StartupTimeline`)
-//! as an ordered list, so a later stage needs no schema change. Per-window
-//! stamps (a window shown, or shown without a frame) belong on
-//! `WindowTimings`, not here.
+//! taken, normally [`StartupStage::ProcessStart`]. A stamp after a stage's
+//! first costs one relaxed atomic load and no clock read. Nothing in the
+//! tree stamps or reads this timeline now: the windowed app reports that
+//! carried it went with the old core (HC-2), and first light keeps its own
+//! startup record. Per-window stamps (a window shown, or shown without a
+//! frame) belong on `WindowTimings`, not here.
 //!
 //! The stamps are write-only: nothing reads them to gate, pace or schedule.
 
