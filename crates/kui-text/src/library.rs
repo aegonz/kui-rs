@@ -131,10 +131,9 @@ pub(crate) fn family_status(db: &fontdb::Database, family: FontFamily) -> Family
 pub(crate) mod tests {
     use super::*;
 
-    pub(crate) const TUFFY: &[u8] = include_bytes!("../../kui-test/fonts/Tuffy.ttf");
-    pub(crate) const PLEX: &[u8] = include_bytes!("../../kui-test/fonts/IBMPlexSans-Regular.ttf");
-    pub(crate) const PLEX_ITALIC: &[u8] =
-        include_bytes!("../../kui-test/fonts/IBMPlexSans-Italic.ttf");
+    pub(crate) const TUFFY: &[u8] = include_bytes!("../fonts/Tuffy.ttf");
+    pub(crate) const PLEX: &[u8] = include_bytes!("../fonts/IBMPlexSans-Regular.ttf");
+    pub(crate) const PLEX_ITALIC: &[u8] = include_bytes!("../fonts/IBMPlexSans-Italic.ttf");
 
     /// A builder with no host font: a test library is the same on every
     /// machine.
@@ -142,7 +141,7 @@ pub(crate) mod tests {
         FontLibrary::builder().system_fonts(crate::SystemFonts::None)
     }
 
-    /// Tuffy alone, the deterministic face kui-test bundles.
+    /// Tuffy alone, the deterministic face this crate's tests bundle (`fonts/`).
     pub(crate) fn tuffy() -> FontLibrary {
         bundled().font_data(TUFFY).default_family("Tuffy").build()
     }

@@ -1,3 +1,0 @@
-# docs/MIGRATION-v2.md grows by one section appended per PR; when two queued PRs both
-# append, keep both sections instead of stopping the merge train on a conflict.
-docs/MIGRATION-v2.md merge=union
