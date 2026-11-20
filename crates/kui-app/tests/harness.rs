@@ -6,6 +6,9 @@ use kui_app::{Build, Content, content};
 use kui_core::cells::{Latest, Shared};
 use kui_core::node::{MountSpec, NodeKind};
 use kui_core::slots::At;
+use kui_frame::SlotOutcome;
+use kui_host::app::window_loop::UiCore;
+use kui_host::event::WindowEvent;
 
 /// A content that reads a price and a book, and shows a frame when either
 /// changed. Its cells are made through the harness, after it.
@@ -103,6 +106,74 @@ fn a_pointer_move_is_a_clean_build() {
         (1, 1, 0),
         "{step:?}"
     );
+}
+
+/// A frame the loop asks for on its own (a redraw, an un-occlusion)
+/// presents the window's picture, though the content shows nothing new.
+#[test]
+fn a_frame_the_loop_asks_for_presents_the_picture() {
+    let mut harness = Harness::new(Env::PANEL, content(|frame| frame.full()));
+    harness.send(WindowEvent::RedrawRequested);
+    let step = harness.step();
+    assert_eq!(
+        (step.builds, step.clean, step.frames),
+        (1, 1, 1),
+        "{step:?}"
+    );
+    assert_eq!(harness.steps(30), Step::default(), "then nothing");
+    harness.send(WindowEvent::Occluded { occluded: true });
+    harness.steps(30);
+    harness.send(WindowEvent::Occluded { occluded: false });
+    let step = harness.steps(30);
+    assert_eq!((step.builds, step.frames), (1, 1), "{step:?}");
+}
+
+/// A frame drawn but never presented (its acquire failed) is presented by
+/// the loop's retry, though the retry shows nothing new.
+#[test]
+fn a_skipped_frame_is_presented_by_the_next() {
+    let mut harness = Harness::new(Env::PANEL, content(|frame| frame.full()));
+    UiCore::<()>::skipped(harness.core_mut(), 1, SlotOutcome::SurfaceLost);
+    // The fake surface never fails an acquire: a pointer move stands in
+    // for the retry.
+    harness.pointer_move(1.0, 1.0);
+    let step = harness.step();
+    assert_eq!(
+        (step.builds, step.clean, step.frames),
+        (1, 1, 1),
+        "{step:?}"
+    );
+    harness.pointer_move(2.0, 1.0);
+    assert_eq!(harness.step().frames, 0, "one repaint owed, one paid");
+}
+
+/// A content that shows a frame only when edited, and notes whether each
+/// shown frame was FULL.
+#[derive(Default)]
+struct OnEdit {
+    full_when_shown: Vec<bool>,
+}
+
+impl Content for OnEdit {
+    fn build(&mut self, frame: &mut Build<'_>) -> bool {
+        if frame.edited() {
+            self.full_when_shown.push(frame.full());
+        }
+        frame.edited()
+    }
+}
+
+/// The FULL duty waits for a shown frame: a first build that shows nothing
+/// leaves it to the next.
+#[test]
+fn the_first_shown_frame_is_full() {
+    let mut harness = Harness::new(Env::PANEL, OnEdit::default());
+    assert_eq!(harness.core().clean(), 1, "the first build shows nothing");
+    for _ in 0..2 {
+        harness.edit(|_| ());
+        assert_eq!(harness.step().frames, 1);
+    }
+    assert_eq!(harness.core().content().full_when_shown, [true, false]);
 }
 
 /// One script: edits, cell writes and pointer moves over 120 refreshes.

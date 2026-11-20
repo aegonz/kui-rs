@@ -3,9 +3,10 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use kui_core::cells::{CellId, Changes, Latest, Pins, Shared, Words};
+use kui_core::cells::{CellId, Changes, Latest, Rows, Shared, Words};
 use kui_core::node::NodeTable;
 use kui_core::visits::Visits;
+use kui_frame::{ControlFlow, SlotOutcome};
 use kui_host::app::wake::{WakeReason, WakeSlot};
 use kui_host::app::window_loop::{FrameContext, UiCore};
 use kui_host::event::WindowEvent;
@@ -15,9 +16,6 @@ use kui_render::{DeviceShared, RetainedTarget, WindowConfig, WindowRenderer};
 
 /// Off-thread cells a window's change set holds at once.
 pub const CELLS: usize = 1024;
-
-/// Distinct cells one frame may read.
-pub const PINS: usize = 256;
 
 /// The node table's room before it allocates.
 const NODES: usize = 4096;
@@ -45,8 +43,8 @@ pub struct Viewport {
     pub scale: f32,
 }
 
-/// What a window shows: the stand-in for the state model's phase runner
-/// (S4), which takes its place. A frame calls it once, on the window's UI
+/// What a window shows: the stand-in for the state model's phase runner,
+/// which takes its place. A frame calls it once, on the window's UI
 /// thread.
 pub trait Content: Send + 'static {
     /// Build one frame: read cells through `frame`, change the node table,
@@ -77,7 +75,7 @@ where
 /// One frame's view of its window ([`Content::build`]).
 pub struct Build<'a> {
     nodes: &'a mut NodeTable,
-    pins: &'a Pins,
+    rows: &'a Rows,
     changed: &'a [CellId],
     visits: &'a mut Visits,
     delta: &'a mut FrameDelta,
@@ -87,23 +85,26 @@ pub struct Build<'a> {
 }
 
 impl Build<'_> {
-    /// `cell`'s value for this frame: the same copy on every read in it.
+    /// `cell`'s value as of this frame's drain (on its first read, its
+    /// value now): the same on every read in the frame, and in later
+    /// frames until the cell is written.
     ///
     /// # Panics
     ///
-    /// Past [`PINS`] distinct cells in one frame.
+    /// If `cell` was made against another window's change set.
     pub fn latest<T: Words>(&self, cell: &Latest<T>) -> T {
-        self.pins.latest(cell)
+        self.rows.latest(cell)
     }
 
-    /// `cell`'s publication for this frame: the same one on every read in
-    /// it.
+    /// `cell`'s publication as of this frame's drain (on its first read,
+    /// the current one): the same on every read in the frame, and in later
+    /// frames until the cell is written.
     ///
     /// # Panics
     ///
-    /// Past [`PINS`] distinct cells in one frame.
-    pub fn shared<T: Send + Sync + 'static>(&self, cell: &Shared<T>) -> &T {
-        self.pins.shared(cell)
+    /// If `cell` was made against another window's change set.
+    pub fn shared<'s, T: Send + Sync + 'static>(&'s self, cell: &'s Shared<T>) -> &'s T {
+        self.rows.shared(cell)
     }
 
     /// The cells written since the last frame, in id order.
@@ -143,7 +144,8 @@ impl Build<'_> {
     }
 
     /// Whether this frame must write everything, as a FULL delta: the
-    /// window's first.
+    /// window's first shown frame, and the first after the renderer asked
+    /// for one (an overflowed delta, lost slab contents).
     pub const fn full(&self) -> bool {
         self.full
     }
@@ -218,7 +220,8 @@ impl std::fmt::Debug for Drawing {
 pub struct CoreWindow<C> {
     nodes: NodeTable,
     changes: Changes,
-    pins: Pins,
+    /// The window's one row table over `changes`.
+    rows: Rows,
     /// The cells a frame's drain reported, kept for the next frame.
     changed: Vec<CellId>,
     visits: Visits,
@@ -228,8 +231,19 @@ pub struct CoreWindow<C> {
     drawing: Option<Drawing>,
     /// Edited outside a frame since the last one.
     edited: bool,
-    /// The next frame writes everything.
+    /// The next frame writes everything: no shown frame yet, or the
+    /// renderer asked for a FULL delta and no shown frame has answered.
     full: bool,
+    /// The renderer asked for a FULL delta: the loop is asked for one
+    /// frame ([`UiCore::next_wake`]).
+    resync: bool,
+    /// The loop asked for a frame the content knows nothing of (a redraw,
+    /// a resize, an un-occlusion, a failed acquire's retry): the next
+    /// build presents the retained target even when the content shows
+    /// nothing new.
+    repaint_owed: bool,
+    /// The window is covered: only its un-occlusion owes a repaint.
+    occluded: bool,
     builds: u64,
     clean: u64,
 }
@@ -245,13 +259,14 @@ impl<C: Content> CoreWindow<C> {
         drawing: Option<Drawing>,
     ) -> Self {
         let wake = Arc::clone(wake);
-        // A cell write is new paint until S4 maps cells to lanes.
+        // A cell write is new paint until the phase runner maps cells to
+        // lanes.
         let changes = Changes::new(CELLS, move || wake.signal(WakeReason::PAINT));
         Self {
             nodes: NodeTable::with_capacity(NODES, ROWS),
             changed: Vec::with_capacity(changes.capacity()),
+            rows: Rows::new(&changes),
             changes,
-            pins: Pins::new(PINS),
             visits: Visits::ZERO,
             delta: FrameDelta::with_capacity(DELTA),
             viewport,
@@ -259,6 +274,9 @@ impl<C: Content> CoreWindow<C> {
             drawing,
             edited: false,
             full: true,
+            resync: false,
+            repaint_owed: false,
+            occluded: false,
             builds: 0,
             clean: 0,
         }
@@ -323,44 +341,52 @@ impl<C: Content> CoreWindow<C> {
     }
 
     /// One frame on the UI thread: drain, run the content, apply and
-    /// render. Returns whether it shows anything new.
+    /// render. Returns whether the loop presents it: the content showed
+    /// something new, or a repaint was owed.
     fn frame(&mut self) -> bool {
         let Self {
             nodes,
-            changes,
-            pins,
+            rows,
             changed,
             visits,
             delta,
             ..
         } = self;
-        changes.take(|id| {
+        rows.take(|id| {
             changed.push(id);
             visits.ingest();
         });
         let mut build = Build {
             nodes,
-            pins,
+            rows,
             changed,
             visits,
             delta,
             viewport: self.viewport,
             edited: std::mem::take(&mut self.edited),
-            full: std::mem::take(&mut self.full),
+            full: self.full,
         };
         let shown = self.content.build(&mut build);
+        let mut resync = false;
         if shown && let Some(drawing) = &mut self.drawing {
-            drawing.renderer.apply(&self.delta);
-            drawing.renderer.render_full(&drawing.target);
+            let applied = drawing.renderer.apply(&self.delta);
+            let drawn = drawing.renderer.render_full(&drawing.target);
+            resync = applied.resync_requested || drawn.awaiting_resync;
         }
+        // A shown frame answers the FULL duty, unless the renderer asked
+        // for another; a clean one leaves it owed.
+        if shown {
+            self.full = resync;
+        }
+        self.resync = resync;
         self.delta.reset();
-        self.pins.clear();
         self.changed.clear();
         self.builds += 1;
         if !shown {
             self.clean += 1;
         }
-        shown
+        // An owed repaint presents the target as it is: nothing to apply.
+        shown || std::mem::take(&mut self.repaint_owed)
     }
 }
 
@@ -369,14 +395,43 @@ where
     C: Content,
     T: Blit,
 {
-    /// Window events change nothing yet: the scheduler times input itself,
-    /// a resize is S6's and hit testing S9's.
-    fn event(&mut self, _event: &WindowEvent, _now: Instant) -> bool {
+    /// Window events change no content yet: the scheduler times input
+    /// itself, and the window keeps its size and hit-tests nothing. The
+    /// events the loop answers with a frame (a redraw, a resize, an
+    /// un-occlusion) owe a repaint of the retained target.
+    fn event(&mut self, event: &WindowEvent, _now: Instant) -> bool {
+        match *event {
+            WindowEvent::RedrawRequested
+            | WindowEvent::Resized { .. }
+            | WindowEvent::ScaleFactorChanged { .. } => self.repaint_owed = true,
+            WindowEvent::Occluded { occluded } => {
+                if self.occluded && !occluded {
+                    self.repaint_owed = true;
+                }
+                self.occluded = occluded;
+            }
+            _ => {}
+        }
         false
+    }
+
+    /// One frame while the renderer waits for a FULL delta.
+    fn next_wake(&mut self, _now: Instant) -> ControlFlow {
+        if self.resync {
+            ControlFlow::Continue
+        } else {
+            ControlFlow::Break
+        }
     }
 
     fn build(&mut self, _frame: &FrameContext) -> bool {
         self.frame()
+    }
+
+    /// The frame was drawn into the retained target but never reached the
+    /// glass: the loop's retry frame must present it.
+    fn skipped(&mut self, _frame_id: u64, _outcome: SlotOutcome) {
+        self.repaint_owed = true;
     }
 
     fn encode(&mut self, target: &mut T) {
