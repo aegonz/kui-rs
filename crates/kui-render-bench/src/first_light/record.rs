@@ -25,9 +25,10 @@
 //! - **Glass stretch**: the same run length, judged by call-to-glass alone:
 //!   each frame at least [`GLASS_STRETCH_PERIODS`] periods above the run's
 //!   normal (its 10th percentile). It needs no grid, so it holds where the
-//!   panel's refreshes do not follow the display link's (a variable-rate
-//!   panel under Immediate presents mid-period); [`presented_phase`] shows
-//!   how far off the link's grid the presented times sit.
+//!   panel's refreshes do not follow the display link's (the variable-rate
+//!   panel presented mid-period under Immediate, which the demo no longer
+//!   offers); [`presented_phase`] shows how far off the link's grid the
+//!   presented times sit.
 //! - **Coverage**: the first [`OPENING_FRAMES`] presented frames are the
 //!   opening; a later one is in a streak when the presented frame before
 //!   or after it aimed at most [`STREAK_MAX_GAP`] refreshes away, else
