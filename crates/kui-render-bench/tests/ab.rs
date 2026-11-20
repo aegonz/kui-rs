@@ -44,7 +44,7 @@ fn the_binary_lists_and_measures_the_render_workloads() {
     assert!(list.status.success(), "{list:?}");
     assert_eq!(
         String::from_utf8_lossy(&list.stdout),
-        "host/idle_tick\nhost/pointer_frame\nrender/rrect_tick\nrender/lines_tick\n"
+        "host/idle_tick\nhost/pointer_frame\ncore/cell_store\nrender/rrect_tick\nrender/lines_tick\n"
     );
     let _gpu = GPU
         .lock()
