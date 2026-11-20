@@ -2,7 +2,7 @@
 //! `kui_render_bench::first_light`.
 
 #[global_allocator]
-static ALLOCATOR: kui_render_bench::counters::Counting = kui_render_bench::counters::Counting;
+static ALLOCATOR: kui_render_bench::counters::Counting = kui_render_bench::counters::counting();
 
 #[cfg(target_os = "macos")]
 fn main() -> std::process::ExitCode {
