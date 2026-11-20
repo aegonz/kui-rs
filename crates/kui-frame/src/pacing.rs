@@ -15,8 +15,9 @@
 //!    and frame k's call instant has passed; it aims at `target_k + T` or
 //!    later, so no refresh is planned twice. Nothing waits on a reading. A
 //!    wake later than half the frame's work, or [`PACE_MAX_SPIN`] if that is
-//!    more, plans the frame once more for the next refresh it can make; a
-//!    frame planned again starts when woken, however late.
+//!    more, plans the frame again for the next refresh it can make; a frame
+//!    planned again and woken late again is planned from the wake and
+//!    starts at once, so a stalled host loses no frame and skips nothing.
 //! 2. **The presented grid** ([`PresentedGrid`]). T and the refreshes are
 //!    learned from presented times, never from link timestamps (the 165 Hz
 //!    DELL's are not a refresh grid). A display move or a rate change
@@ -26,9 +27,10 @@
 //!    judge, and the reserve unless it was queued behind a late frame.
 //! 4. **The floor and the skip.** The floor is the lowest glass − target,
 //!    in whole refreshes, over the last [`FLOOR_SPAN`] of readings. A reading
-//!    at floor + n skips n targets, and nothing is judged again until a
-//!    frame planned after that skip reports (the drain rule): the frames
-//!    planned before it are queued behind the late one. The floor-rise
+//!    at floor + n skips n targets (at most the drawables: a queue is no
+//!    deeper, and more lateness is a stall), and nothing is judged again
+//!    until a frame planned after that skip reports (the drain rule): the
+//!    frames planned before it are queued behind the late one. The floor-rise
 //!    rule: [`FLOOR_RISE_READINGS`] judged readings in a row at the same
 //!    higher level, each the display's (not a reserve or cost miss), make
 //!    that level the floor; the first two each skip, as the drain rule
@@ -45,8 +47,9 @@
 //!    The probe. Presented times cannot tell a deeper path from a queue: a
 //!    frame queued behind a late one lands as late as a deeper path would
 //!    put it. So the first judged reading on a new grid skips one target,
-//!    and so does the first after each such probe that lowered the reading
-//!    (a startup queue drains a target at a time: session 7's
+//!    and so does the first after each such probe, until two in a row
+//!    change nothing (a startup queue drains a target at a time, and a hold
+//!    landing on a probe hides its drain: session 7's
 //!    `V3P3L4.5-dell-r2` landed its first 20 frames two refreshes late and
 //!    every later one one late, once a skip drained it). While the floor
 //!    then stands above the lowest one the grid has read, a judged reading
@@ -230,6 +233,8 @@ pub struct PaceCounts {
     /// queue (rule 4). Repeats the pacer chose are `skipped_targets +
     /// probes`.
     pub probes: u64,
+    /// Of the probes, those of a new grid's startup queue (rule 4).
+    pub startup_probes: u64,
     /// Changes of the floor (drops, rises and expiries).
     pub floor_changes: u64,
     /// Of those, rises by the floor-rise rule.
@@ -357,7 +362,8 @@ struct Plan {
     call_ns: u64,
     reserve_ns: i64,
     on_grid: bool,
-    /// Planned again after a late wake: it starts when woken, however late.
+    /// Planned again after a late wake: woken late again, it is planned
+    /// from the wake and starts at once.
     replanned: bool,
 }
 
@@ -438,9 +444,9 @@ pub struct Pacer {
     /// The lowest floor read since the grid's startup probes; `None` until
     /// they end.
     base: Option<i64>,
-    /// The level the latest startup probe was taken at; `None` on a new
-    /// grid.
-    startup: Option<i64>,
+    /// The lowest level a startup probe was taken at, and whether the
+    /// latest changed nothing; `None` on a new grid.
+    startup: Option<(i64, bool)>,
     /// The presented time from which a probe of a floor above `base` is
     /// due.
     probe_at: Option<u64>,
@@ -546,16 +552,18 @@ impl Pacer {
         }
         // A wake inside the wait's own spin, or half the work, is on time.
         let tolerance = (work_ns / 2).max(PACE_MAX_SPIN_NS);
-        if !plan.replanned && now_ns > plan.start_ns.saturating_add(tolerance) {
+        if now_ns > plan.start_ns.saturating_add(tolerance) {
             // The gate opened (or the host woke) too late for this refresh:
-            // aim at the next one the frame can make. That plan starts now
-            // or later, and starts when woken, so a host that always wakes
-            // late still makes every frame.
+            // aim at the next one the frame can make, always ahead of now.
+            // A frame planned again already starts at once (its call is
+            // held to its instant), so a host that always wakes late, or
+            // stalls, still makes every frame, on a refresh still ahead.
             self.counts.replans += 1;
+            let again = plan.replanned;
             plan = self.plan_at(now_ns, work_ns);
             plan.replanned = true;
             self.plan = Some(plan);
-            if now_ns < plan.start_ns {
+            if !again && now_ns < plan.start_ns {
                 return PaceDecision::WaitUntil(plan.start_ns);
             }
         }
@@ -714,7 +722,12 @@ impl Pacer {
             return;
         }
         self.rise = by_display.then_some((late, run));
-        self.skip_due = excess as u64;
+        // A queue is no deeper than the drawables; more lateness is a
+        // stall (a late call, a held compositor), not frames queued.
+        let deepest = self
+            .display
+            .map_or(1, |display| u64::from(display.drawables()));
+        self.skip_due = excess.unsigned_abs().min(deepest);
         self.counts.skips += 1;
         self.counts.skipped_targets += self.skip_due;
     }
@@ -728,15 +741,21 @@ impl Pacer {
             // first after a startup probe that lowered the reading: a
             // startup queue deeper than one drains a target at a time.
             (None, None) => {
-                self.startup = Some(floor);
-                return self.probe();
+                self.startup = Some((floor, false));
+                return self.startup_probe();
             }
-            (None, Some(level)) if floor < level => {
-                self.startup = Some(floor);
-                return self.probe();
+            (None, Some((level, _))) if floor < level => {
+                self.startup = Some((floor, false));
+                return self.startup_probe();
             }
-            // A startup probe that changed nothing: the queue is gone.
-            (None, Some(_)) => floor,
+            // One startup probe changed nothing: one more, as a hold
+            // landing on a probe hides its drain.
+            (None, Some((level, false))) => {
+                self.startup = Some((level, true));
+                return self.startup_probe();
+            }
+            // Two in a row changed nothing: the queue is gone.
+            (None, Some((_, true))) => floor,
         };
         self.base = Some(base);
         if floor <= base {
@@ -752,6 +771,12 @@ impl Pacer {
             }
             Some(_) => {}
         }
+    }
+
+    /// A probe of the startup queue.
+    const fn startup_probe(&mut self) {
+        self.counts.startup_probes += 1;
+        self.probe();
     }
 
     /// Skip one target to see whether the floor is a queue.
@@ -1071,8 +1096,8 @@ mod tests {
 
     /// A lead that clears the DELL's deadline: every frame lands one
     /// refresh after its target. That is the floor, not a backlog: nothing
-    /// is skipped past the startup probe's one target, and a frame a
-    /// refresh.
+    /// is skipped past the two startup probes' one target each, and a
+    /// frame a refresh.
     #[test]
     fn a_steady_floor_of_one_refresh_skips_nothing() {
         let mut sim = dell(600 * US);
@@ -1085,8 +1110,9 @@ mod tests {
                 counts.late_readings,
                 counts.replans
             ),
-            (0, 1, 0, 0)
+            (0, 2, 0, 0)
         );
+        assert_eq!(counts.startup_probes, 2);
         assert_eq!((counts.given_up, counts.floor_changes), (0, 0));
         assert_eq!(sim.pacer.floor(), Some(1));
         assert!(sim.readings.iter().all(|reading| reading.late == 1));
@@ -1096,8 +1122,8 @@ mod tests {
             .enumerate()
             .filter(|(_, gap)| **gap != 1)
             .collect();
-        assert_eq!(other.len(), 1, "the startup probe: {other:?}");
-        assert_eq!(*other[0].1, 2, "{other:?}");
+        assert_eq!(other.len(), 2, "the startup probes: {other:?}");
+        assert!(other.iter().all(|(_, gap)| **gap == 2), "{other:?}");
         assert_eq!(sim.pacer.grid().period_ns(), DELL.period_ns);
     }
 
@@ -1123,7 +1149,7 @@ mod tests {
             assert!(late.count() >= 2, "held {held}: the queue was late too");
             assert_eq!(sim.pacer.floor(), Some(1));
             assert!(sim.last_late(150).iter().all(|&late| late == 1));
-            // Past the startup probe, one gap is not a refresh: the skip.
+            // Past the startup probes, one gap is not a refresh: the skip.
             let gaps = sim.target_gaps(100);
             let other: Vec<_> = gaps.iter().filter(|&&gap| gap != 1).collect();
             assert_eq!(other, [&(1 + held)], "held {held}");
@@ -1215,8 +1241,8 @@ mod tests {
             let counts = sim.pacer.counts();
             let raised = u64::from(k < 3);
             assert_eq!(counts.floor_rises, raised, "k {k}: {counts:?}");
-            // The startup probe, and one more to bring a raised floor down.
-            assert_eq!(counts.probes, 1 + raised, "k {k}: {counts:?}");
+            // The startup probes, and one more to bring a raised floor down.
+            assert_eq!(counts.probes, 2 + raised, "k {k}: {counts:?}");
             assert_eq!(sim.pacer.floor(), Some(1), "k {k}");
             assert!(sim.last_late(150).iter().all(|&late| late == 1), "k {k}");
         }
@@ -1324,11 +1350,11 @@ mod tests {
     }
 
     /// A wake up to half the work, or the wait's 0.25 ms spin if that is
-    /// more, keeps the frame's refresh; a later one plans the frame once
-    /// more, and a frame planned again starts when woken: a host that always
-    /// wakes late still makes every frame.
+    /// more, keeps the frame's refresh; a later one plans the frame again,
+    /// and a frame planned again and woken late again starts at once: a
+    /// host that always wakes late still makes every frame.
     #[test]
-    fn a_late_wake_re_plans_once_and_never_stalls() {
+    fn a_late_wake_re_plans_and_never_stalls() {
         let t = DELL.period_ns;
         for (work, late) in [(0, 1), (0, 240 * US), (200 * US, 240 * US), (MS, 400 * US)] {
             let mut pacer = Pacer::new();
@@ -1356,6 +1382,7 @@ mod tests {
             match pacer.decide(now, 0) {
                 PaceDecision::Start(start) => {
                     started += 1;
+                    assert!(start.target_ns > now, "a refresh still ahead");
                     now = now.max(start.call_ns) + 300 * US;
                     pacer.on_present_called(started, now);
                 }
@@ -1365,12 +1392,66 @@ mod tests {
         }
         let replans = pacer.counts().replans;
         assert!(started >= 300, "{started} frames");
-        assert!(replans <= started, "each frame re-planned once at most");
+        assert!(
+            replans <= 2 * started,
+            "each frame re-planned twice at most"
+        );
+    }
+
+    /// A host that stalls on a frame planned again (20 ms, 0.5 s, 5 s)
+    /// starts it at once on a refresh still ahead: it lands at the floor,
+    /// and nothing skips.
+    #[test]
+    fn a_stall_on_a_re_planned_frame_starts_ahead_and_skips_nothing() {
+        for stall in [0, 20 * MS, 500 * MS, 5_000 * MS] {
+            let mut sim = dell(600 * US);
+            sim.run(300);
+            let PaceDecision::WaitUntil(at) = sim.pacer.decide(sim.now, WORK) else {
+                panic!("the next frame is planned")
+            };
+            // Woken 0.8 ms late: planned again for the next refresh.
+            sim.deliver(at + 800 * US);
+            let PaceDecision::WaitUntil(again) = sim.pacer.decide(sim.now, WORK) else {
+                panic!("planned again")
+            };
+            // Then the host stalls before it wakes.
+            sim.deliver(again + stall);
+            let (now, before) = (sim.now, sim.pacer.counts());
+            sim.run(1);
+            let start = sim.starts.last().expect("it started");
+            assert!(start.target_ns > now + WORK, "stall {stall}: {start:?}");
+            sim.run(200);
+            let counts = sim.pacer.counts();
+            assert_eq!(counts.skips, before.skips, "stall {stall}: {counts:?}");
+            assert!(sim.readings.iter().all(|reading| reading.late == 1));
+        }
+    }
+
+    /// A call made 30 ms late lands five refreshes past the floor: a stall,
+    /// not a queue, which is never deeper than the drawables. It skips the
+    /// DELL's three targets, not five.
+    #[test]
+    fn a_skip_is_at_most_the_drawables() {
+        let mut sim = dell(600 * US);
+        sim.run(300);
+        let before = sim.pacer.counts();
+        sim.call_late = 30 * MS;
+        sim.run(1);
+        sim.call_late = 0;
+        sim.run(200);
+        let counts = sim.pacer.counts();
+        assert!(sim.readings.iter().any(|reading| reading.late >= 5));
+        assert_eq!(counts.skips - before.skips, 1, "{counts:?}");
+        assert_eq!(
+            counts.skipped_targets - before.skipped_targets,
+            u64::from(DELL.drawables())
+        );
+        assert!(sim.last_late(150).iter().all(|&late| late == 1));
     }
 
     /// A startup queue of any depth drains: each startup probe that
-    /// lowers the reading is followed by another, and the one that changes
-    /// nothing ends them. A queue d deep costs d + 1 probes.
+    /// lowers the reading is followed by another, and two in a row that
+    /// change nothing end them. A queue d deep costs d + 2 probes.
     #[test]
     fn a_startup_queue_drains_however_deep() {
         for deep in 0..=3 {
@@ -1380,8 +1461,29 @@ mod tests {
             let counts = sim.pacer.counts();
             assert_eq!(sim.pacer.floor(), Some(1), "{deep} deep: {counts:?}");
             assert!(sim.last_late(300).iter().all(|&late| late == 1));
-            assert_eq!(counts.probes, deep + 1, "{deep} deep");
+            assert_eq!(counts.probes, deep + 2, "{deep} deep");
+            assert_eq!(counts.startup_probes, counts.probes);
             assert_eq!((counts.skips, counts.floor_rises), (0, 0));
+        }
+    }
+
+    /// A hold that lands on a startup probe hides its drain: the probe
+    /// after it changes nothing. One more probe is taken, so the startup
+    /// queue still drains, wherever the hold lands.
+    #[test]
+    fn a_hold_during_the_startup_probes_still_drains_the_queue() {
+        for at in [3, 6, 9, 12, 16, 20, 30] {
+            for (deep, held) in [(1, 1), (2, 1), (2, 2), (0, 1)] {
+                let mut script = vec![Some(1 + deep)];
+                script.extend(std::iter::repeat_n(Some(1), 900));
+                script[at] = Some(1 + held);
+                let mut sim = Sim::new(DELL, 1, 0, 600 * US);
+                sim.script = Some(script);
+                sim.run(900);
+                let case = format!("{deep} deep, held {held} at frame {at}");
+                assert_eq!(sim.pacer.floor(), Some(1), "{case}");
+                assert!(sim.last_late(300).iter().all(|&late| late == 1), "{case}");
+            }
         }
     }
 
@@ -1592,7 +1694,9 @@ mod tests {
     /// `runs.md` takes it) and the floor at the end are the run's: 1 on the
     /// DELL and the LG, 2 on the panel. The refreshes the pacer chose to
     /// repeat (skipped targets and probes) are no more than V3''s skipped
-    /// targets and five. Printed with `--nocapture`.
+    /// targets and five, past the startup probes, counted apart (V3' took
+    /// none): those are at most the drawables and two, a startup queue as
+    /// deep as it can be. Printed with `--nocapture`.
     #[test]
     fn session_7_replays_give_each_runs_floor() {
         let mut runs = 0;
@@ -1619,15 +1723,11 @@ mod tests {
                 .find(|(display, _)| name.contains(display))
                 .expect("a known display")
                 .1;
-            let mut sim = Sim::new(
-                PaceDisplay {
-                    period_ns,
-                    ..display
-                },
-                1,
-                0,
-                lag_us * US,
-            );
+            let display = PaceDisplay {
+                period_ns,
+                ..display
+            };
+            let mut sim = Sim::new(display, 1, 0, lag_us * US);
             let frames = script.len() as u64;
             sim.script = Some(script);
             sim.run(frames);
@@ -1635,12 +1735,15 @@ mod tests {
             floors.sort_unstable();
             let median = floors[floors.len() / 2];
             let counts = sim.pacer.counts();
-            let chosen = counts.skipped_targets + counts.probes;
+            let chosen = counts.skipped_targets + counts.probes - counts.startup_probes;
             println!(
                 "{name}: {frames} frames, floor p50 {median} end {:?}, repeats chosen {chosen} (V3' {v3_skipped}), {counts:?}",
                 sim.pacer.floor()
             );
-            if (median, sim.pacer.floor()) != (floor, Some(end_floor)) || chosen > v3_skipped + 5 {
+            if (median, sim.pacer.floor()) != (floor, Some(end_floor))
+                || chosen > v3_skipped + 5
+                || counts.startup_probes > u64::from(display.drawables()) + 2
+            {
                 wrong.push(name);
             }
             runs += 1;
