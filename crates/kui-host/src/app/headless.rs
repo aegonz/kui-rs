@@ -26,7 +26,9 @@
 //!   [`HeadlessLoop::presents`] (its drawables so far) counts both.
 //! - The link records what the loop asked of it. A tick comes every refresh,
 //!   also after the loop stopped the link: [`LinkControl::stop`] allows a
-//!   stray tick, and an idle loop then still has a wake to answer.
+//!   stray tick. The wake slot stores and counts it but wakes no one
+//!   ([`WakeSlot::set_link_quiet`]): a window's idle loop sleeps through
+//!   it, and the driver's iteration after it produces nothing.
 //!
 //! Nothing parks. The driver calls [`WindowLoop::iterate`] where the frame
 //! thread would wait, so the wake slot's unpark and the thread switch are
@@ -99,9 +101,14 @@ impl HeadlessLoop<StubCore> {
     /// [`Self::refresh`], counting the frames the stub saw presented.
     /// Returns the frames presented.
     ///
+    /// Out of line, as [`Self::pointer_move`] is: the host's timing
+    /// workloads call both from one closure, and inlining them grows the
+    /// closure out of its caller, a call more per measured refresh.
+    ///
     /// # Panics
     ///
     /// When the loop ends, does not park, or arms deadlines without end.
+    #[inline(never)]
     pub fn run_refresh(&mut self) -> u64 {
         let before = self.core().presented_calls();
         self.refresh();
@@ -219,6 +226,7 @@ where
     /// # Panics
     ///
     /// When the window's channel refuses it: the loop ended.
+    #[inline(never)]
     pub fn pointer_move(&self, x: f32, y: f32) {
         let now = self.clock.now();
         let timestamp = EventTimestamp::new(now, now, 0);
