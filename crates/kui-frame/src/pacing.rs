@@ -1451,8 +1451,11 @@ mod tests {
                 (expected..expected + 50 * MS).contains(&gap),
                 "{gap} ns, expected {expected}"
             );
-            expected = (expected * 2).min(PROBE_MAX_GAP.as_nanos() as u64);
+            expected = (expected * 2).min(64_000 * MS);
         }
+        // Two probes a minute apart: the cap is a minute, not less.
+        let last = &probes[probes.len() - 3..];
+        assert!(last[2] - last[1] >= 64_000 * MS && last[1] - last[0] >= 64_000 * MS);
     }
 
     /// T is learned from presented times, not taken from the display: the
