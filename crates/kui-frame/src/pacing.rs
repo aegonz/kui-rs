@@ -65,7 +65,16 @@
 //!    later; a probe dropped so tested nothing and does not double the gap
 //!    to the next), and its reading does not count toward the floor-rise
 //!    rule (a frame after idle can land deeper than a steady one for
-//!    reasons no queue explains).
+//!    reasons no queue explains). A rest of more than [`FLOOR_SPAN`] keeps
+//!    the floor read before it, as if read with the first reading after
+//!    it: alone in the span, that reading would be the floor, and a burst
+//!    whose first frame landed a refresh deeper would run a refresh late
+//!    until the first probe, [`PROBE_FIRST_GAP`] later. Judged against the
+//!    kept floor, it skips, and the burst drains. The floor is kept across
+//!    every such rest, so while frames stay more than [`FLOOR_SPAN`] apart
+//!    it is the lowest reading since the last burst; a burst's own readings
+//!    replace it within [`FLOOR_SPAN`], and a path that went deeper becomes
+//!    the floor by the floor-rise rule (three skipped targets).
 //! 5. **The lead is the learned reserve m** ([`ReserveController`], keyed
 //!    by display and drawables, learned per display from its misses). The
 //!    call goes at target − m; m is signed, but starts at
@@ -126,10 +135,12 @@ const FAST_FIXED_PERIOD_NS: u64 = 1_000_000_000_u64.div_ceil(FAST_FIXED_HZ);
 /// (counted in [`PaceCounts::given_up`]).
 pub const UNREAD_SLOTS: usize = 8;
 
-/// The span of readings the floor is taken over.
+/// The span of readings the floor is taken over. A longer rest keeps the
+/// floor read before it (rule 4 in the module docs).
 pub const FLOOR_SPAN: Duration = Duration::from_secs(1);
 
-/// Readings the floor can look back over (1 s at up to 256 Hz).
+/// Readings the floor can look back over (1 s at up to 256 Hz; 255 Hz
+/// with a floor kept across a rest, rule 4).
 pub const FLOOR_SLOTS: usize = 256;
 
 /// Judged readings in a row at the same level above the floor that make
@@ -433,11 +444,32 @@ impl FloorWindow {
         self.next = 0;
     }
 
+    /// A reading `late` at `at`. A reading more than [`FLOOR_SPAN`] after
+    /// the newest ages out every one before it and would be the floor
+    /// alone; the floor they gave is kept, as read at `at`, so it outlives
+    /// the rest. A kept floor is kept again by the next such reading: while
+    /// readings stay that far apart, the floor is the lowest since the last
+    /// burst (rule 4).
     fn push(&mut self, at: u64, late: i64) {
+        if self.len > 0
+            && self.newest().saturating_add(FLOOR_SPAN_NS) < at
+            && let Some(floor) = self.floor()
+        {
+            self.put(at, floor);
+        }
+        self.put(at, late);
+    }
+
+    fn put(&mut self, at: u64, late: i64) {
         self.at[self.next] = at;
         self.late[self.next] = late.clamp(i64::from(i8::MIN), i64::from(i8::MAX)) as i8;
         self.next = (self.next + 1) % FLOOR_SLOTS;
         self.len = (self.len + 1).min(FLOOR_SLOTS);
+    }
+
+    /// The newest reading's time; meaningless while the window is empty.
+    const fn newest(&self) -> u64 {
+        self.at[(self.next + FLOOR_SLOTS - 1) % FLOOR_SLOTS]
     }
 
     /// The lowest lateness within [`FLOOR_SPAN`] of the newest reading.
@@ -445,7 +477,7 @@ impl FloorWindow {
         if self.len == 0 {
             return None;
         }
-        let newest = self.at[(self.next + FLOOR_SLOTS - 1) % FLOOR_SLOTS];
+        let newest = self.newest();
         let mut lowest = i8::MAX;
         // The filled slots are 0..len, wrapped or not.
         for slot in 0..self.len {
@@ -1690,6 +1722,130 @@ mod tests {
         // A steady stream at that level still raises it.
         let steady = deeper(FLOOR_RISE_READINGS);
         assert_eq!(steady.pacer.counts().floor_rises, 1);
+    }
+
+    /// A rest of 2 s keeps the floor: a burst whose first frame lands a
+    /// refresh deeper skips once and is at the floor within drawables + 2
+    /// frames, on every display, with no probe and no floor change. Before,
+    /// that first frame was the floor, and here 45 of the DELL's frames
+    /// landed a refresh late until a probe drained them. A path that really
+    /// went a refresh deeper over the rest still becomes the floor.
+    #[test]
+    fn a_rest_keeps_the_floor_and_a_burst_landing_deeper_drains() {
+        for display in [DELL, PANEL, LG] {
+            let mut sim = Sim::new(display, 1, 250 * US as i64, 600 * US);
+            sim.run(400);
+            let extras = [1, 0, 1];
+            sim.idle_extra = extras.to_vec();
+            let bound = display.drawables() as usize + 2;
+            for (rest, extra) in extras.into_iter().enumerate() {
+                // The readings still out arrive, then the rest ends.
+                sim.deliver(sim.now + 100 * MS);
+                let (from, before) = (sim.readings.len(), sim.pacer.counts());
+                sim.after_idle(1_900 * MS);
+                sim.run(150);
+                let late: Vec<i64> = sim.readings[from..].iter().map(|r| r.late).collect();
+                let case = format!("display {} rest {rest}: {late:?}", display.id);
+                assert_eq!(late[0], 1 + extra as i64, "{case}");
+                let first = late.iter().position(|&late| late == 1).expect(&case);
+                assert!(first <= bound, "{case}");
+                assert!(late[first..].iter().all(|&late| late == 1), "{case}");
+                let counts = sim.pacer.counts();
+                assert_eq!(counts.skips - before.skips, extra, "{case}");
+                assert_eq!(counts.probes, before.probes, "{case}");
+                assert_eq!(counts.floor_changes, before.floor_changes, "{case}");
+                assert_eq!(sim.pacer.floor(), Some(1), "{case}");
+            }
+            // A path that went a refresh deeper over the rest still
+            // becomes the floor, by the floor-rise rule.
+            sim.idle_extra.clear();
+            sim.deliver(sim.now + 100 * MS);
+            sim.deadline += display.period_ns;
+            let (from, before) = (sim.readings.len(), sim.pacer.counts());
+            sim.after_idle(1_900 * MS);
+            sim.run(150);
+            let readings = &sim.readings[from..];
+            let case = format!("display {} deeper: {readings:?}", display.id);
+            assert!(readings.iter().all(|reading| reading.late == 2), "{case}");
+            let raised = readings.iter().position(|reading| reading.floor == 2);
+            let raised = raised.expect(&case);
+            assert!(raised <= 16, "{case}");
+            assert!(readings[raised..].iter().all(|reading| reading.floor == 2));
+            // One skip for the frame after the rest, two by the floor-rise
+            // rule, and one for each miss the reserve reads as its own (it
+            // restarts the rule's run): never a skip on every reading.
+            let reserve_misses = readings
+                .iter()
+                .filter(|reading| reading.landing == Landing::ReserveMiss)
+                .count() as u64;
+            let counts = sim.pacer.counts();
+            let skipped = counts.skipped_targets - before.skipped_targets;
+            assert_eq!(skipped, 3 + reserve_misses, "{case}");
+            assert!(reserve_misses <= 2, "{case}");
+            assert_eq!(counts.floor_rises, before.floor_rises + 1);
+            assert_eq!(sim.pacer.floor(), Some(2));
+        }
+    }
+
+    /// A floor kept across rests is kept again by each frame while they
+    /// stay more than [`FLOOR_SPAN`] apart: lone frames on a path a refresh
+    /// deeper change neither the floor nor the reserve's phase, and every
+    /// skip they set is dropped. The next burst pays the floor-rise rule's
+    /// three skipped targets, then the floor is the path's.
+    #[test]
+    fn a_floor_kept_over_lone_frames_holds_until_a_burst() {
+        for display in [DELL, LG] {
+            let mut sim = Sim::new(display, 1, 250 * US as i64, 600 * US);
+            sim.run(400);
+            sim.deliver(sim.now + 100 * MS);
+            sim.deadline += display.period_ns;
+            let before = sim.pacer.counts();
+            for _ in 0..20 {
+                sim.after_idle(1_500 * MS);
+            }
+            sim.deliver(sim.now + 100 * MS);
+            let counts = sim.pacer.counts();
+            let case = format!("display {}: {counts:?}", display.id);
+            assert_eq!(sim.pacer.floor(), Some(1), "{case}");
+            assert_eq!(counts.floor_changes, before.floor_changes, "{case}");
+            assert_eq!(counts.floor_rises, before.floor_rises, "{case}");
+            assert_eq!(counts.skips - before.skips, 20, "{case}");
+            assert_eq!(
+                counts.dropped_after_idle - before.dropped_after_idle,
+                19,
+                "{case}"
+            );
+            sim.deliver(sim.now + 1_400 * MS);
+            sim.run(150);
+            let after = sim.pacer.counts();
+            let case = format!("display {}: {after:?}", display.id);
+            assert_eq!(after.skipped_targets - counts.skipped_targets, 3, "{case}");
+            assert_eq!(after.floor_rises, counts.floor_rises + 1, "{case}");
+            assert_eq!(sim.pacer.floor(), Some(2), "{case}");
+        }
+    }
+
+    /// A reading more than [`FLOOR_SPAN`] after the newest keeps the floor
+    /// before it, as read with it; one exactly [`FLOOR_SPAN`] after keeps
+    /// nothing (the newest is still in the span), nor does one after a
+    /// clear. The kept floor leaves the span as any reading does.
+    #[test]
+    fn a_reading_after_a_rest_keeps_the_floor_before_it() {
+        let span = FLOOR_SPAN_NS;
+        let mut window = FloorWindow::new();
+        window.push(BASE, 1);
+        window.push(BASE + span, 3);
+        assert_eq!((window.floor(), window.len), (Some(1), 2));
+        let rest = BASE + 2 * span + 1;
+        window.push(rest, 3);
+        assert_eq!((window.floor(), window.len), (Some(1), 4));
+        window.push(rest + span, 3);
+        assert_eq!(window.floor(), Some(1));
+        window.push(rest + span + 1, 3);
+        assert_eq!(window.floor(), Some(3));
+        window.clear();
+        window.push(rest + 5 * span, 2);
+        assert_eq!((window.floor(), window.len), (Some(2), 1));
     }
 
     /// A startup queue of any depth drains: each startup probe that
