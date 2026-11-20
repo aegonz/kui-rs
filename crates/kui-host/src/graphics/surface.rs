@@ -657,6 +657,12 @@ mod tests {
             Err(SurfaceError::NotVsynced(Some(false))),
             "the refusal stands"
         );
+        assert_eq!(
+            window.resize(80, 40),
+            Err(SurfaceError::NotVsynced(Some(false))),
+            "a configure that still reads it off keeps it"
+        );
+        assert_eq!(window.acquire(), Err(SlotOutcome::NotVsynced));
         // A configure that reads it on again lifts it.
         window.config.present_mode = PresentMode::Fifo;
         assert_eq!(window.resize(64, 64), Ok(()));
