@@ -1240,6 +1240,28 @@ mod tests {
         assert_eq!(counts.floor_rises, 0);
     }
 
+    /// T is learned from presented times, not taken from the display: the
+    /// DELL reports a 165 Hz period (6 060 606 ns), and its presented times
+    /// run 6 057 708 ns apart (session 7). Every target after the first
+    /// reading is one of its refreshes, and every frame lands one after.
+    #[test]
+    fn the_grid_learns_t_from_presented_times() {
+        let reported = PaceDisplay {
+            period_ns: 6_060_606,
+            ..DELL
+        };
+        let mut sim = Sim::new(reported, 1, 250 * US as i64, 600 * US);
+        sim.period = DELL.period_ns;
+        sim.run(1_000);
+        assert_eq!(sim.pacer.grid().period_ns(), DELL.period_ns);
+        for start in &sim.starts[10..] {
+            assert_eq!((start.target_ns - BASE) % DELL.period_ns, 0, "{start:?}");
+            assert_eq!(start.period_ns, DELL.period_ns);
+        }
+        assert!(sim.readings.iter().all(|reading| reading.late == 1));
+        assert_eq!(sim.pacer.counts().skips, 0);
+    }
+
     /// A display move resets the grid, the floor and the unread frames,
     /// and follows the new display's key; the old display's key keeps its
     /// m. A rate change on the same display is a reset too; following the
