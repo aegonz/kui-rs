@@ -12,6 +12,11 @@
 //! - [`visits`]: the visit counts the headless harness holds a frame's
 //!   work to.
 
+// The frames of the timing check's `core/` workloads, which base's copy of
+// the tool calls on head's crate (not API).
+#[doc(hidden)]
+#[cfg(not(all(test, loom)))]
+pub mod ab;
 pub mod cells;
 pub mod handle;
 pub mod inbox;
