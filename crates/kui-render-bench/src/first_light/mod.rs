@@ -8,6 +8,8 @@
 //! - [`scene`]: the bars and the crosshair, and when the bars change.
 //! - [`placement`]: where the window goes, and whether a run stayed on the
 //!   display it named (a run that did not is refused).
+//! - [`threads`]: the per-thread CPU table (the process's threads' CPU
+//!   between two censuses, by group, as a share of a core).
 //! - `window` (feature `first-light`, macOS): the demo window on kui-host.
 //!   winit's main thread feeds kui-host's event channel, and kui-host's
 //!   window loop (`WindowLoop`) drives the demo's UI core on the window's
@@ -18,6 +20,7 @@ pub mod args;
 pub mod placement;
 pub mod record;
 pub mod scene;
+pub mod threads;
 #[cfg(all(feature = "first-light", target_os = "macos"))]
 pub mod window;
 

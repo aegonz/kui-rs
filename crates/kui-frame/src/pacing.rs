@@ -1515,13 +1515,9 @@ mod tests {
         late.run(400);
         let mut lg = Sim::new(LG, 2, 0, MS);
         lg.run(400);
-        let sims = [
-            held,
-            late,
-            lg,
-            deeper(FLOOR_RISE_READINGS),
-            drained_twice(FLOOR_RISE_READINGS),
-        ];
+        let deeper = deeper(FLOOR_RISE_READINGS);
+        let drained = drained_twice(FLOOR_RISE_READINGS);
+        let sims = [&held, &late, &lg, &deeper, &drained];
         let widest = sims
             .iter()
             .flat_map(|sim| {
@@ -1533,7 +1529,7 @@ mod tests {
             .expect("readings");
         assert!(widest >= 3, "a held frame's gap: {widest}");
         assert!(widest < IDLE_GAP_PERIODS, "a steady gap of {widest}");
-        assert!(250 * MS / LG.period_ns > 2 * IDLE_GAP_PERIODS);
+        const { assert!(250 * MS / LG.period_ns > 2 * IDLE_GAP_PERIODS) };
         assert!(
             sims.iter()
                 .all(|sim| sim.pacer.counts().off_after_idle == 0)
