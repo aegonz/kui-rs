@@ -1084,19 +1084,25 @@ fn gpu_term(sample: GpuCostSample, budget: Duration) -> GpuTerm {
 /// A work sample above this many times the window's median is a spike.
 const WORK_SPIKE_RATIO: u64 = 4;
 
+/// Spikes in a row that make a real cost step; a shorter run is a stall.
+const WORK_STEP_RUN: usize = 4;
+
 /// The pacer's work estimate: the nearest-rank p95 of the last
 /// [`STAGE_COST_WINDOW`] paced frames' start to readiness for the present
 /// call, the seed until [`MIN_STAGE_COST_SAMPLES`] exist.
 ///
 /// The pacer starts a frame this long before its call, and the frame holds
 /// its call for whatever it did not use: each ms over is a ms of input
-/// latency on every frame. So a sample above [`WORK_SPIKE_RATIO`] times the
-/// window's median that arrives alone (a stall, the window's first build)
-/// is left out of the p95, and one slow frame moves no later frame. Two in
-/// a row are a real cost step (a heavier scene): both count, and the p95
-/// takes the step once enough of them are in the window (at the second
-/// under 20 samples, at the fourth in a full window). A spike that repeats
-/// every few frames, never two in a row, is left out every time. Cost per
+/// latency on every frame. So a run of fewer than [`WORK_STEP_RUN`] samples
+/// above [`WORK_SPIKE_RATIO`] times the window's median (a stall: the
+/// smoke runs' came as one to three slow frames; the window's first build)
+/// is left out of the p95, and a stall moves no later frame. A run of
+/// [`WORK_STEP_RUN`] or more is a real cost step (a heavier scene): all of
+/// it counts, so the estimate takes the step at its fourth slow frame,
+/// which in a full window is where the p95 of 64 would move anyway; in the
+/// first 20 to 40 frames that is two frames later than a plain p95. A
+/// spike that repeats every 3 to 16 frames, in runs under four, is left
+/// out every time, and those frames call late while it lasts. Cost per
 /// sample: a copy and two sorts of at most 64 integers on the stack; no
 /// allocation.
 #[derive(Clone, Debug)]
@@ -1131,7 +1137,7 @@ impl WorkEstimate {
         self.p95 = self.estimate().unwrap_or(self.seed);
     }
 
-    /// The p95 of the window without its lone spikes; `None` while seeded.
+    /// The p95 of the window without its stalls; `None` while seeded.
     fn estimate(&self) -> Option<Duration> {
         let len = self.len;
         if len < MIN_STAGE_COST_SAMPLES {
@@ -1149,14 +1155,18 @@ impl WorkEstimate {
         let mut kept = ordered;
         kept[..len].sort_unstable();
         let limit = kept[len / 2].saturating_mul(WORK_SPIKE_RATIO);
-        let spike = |i: usize| ordered[i] > limit;
-        let mut n = 0;
-        for (i, sample) in ordered[..len].iter().enumerate() {
-            let alone = spike(i) && !(i > 0 && spike(i - 1)) && !(i + 1 < len && spike(i + 1));
-            if !alone {
-                kept[n] = *sample;
-                n += 1;
+        let (mut n, mut i) = (0, 0);
+        while i < len {
+            let spike = ordered[i] > limit;
+            let run = ordered[i..len]
+                .iter()
+                .take_while(|sample| (**sample > limit) == spike)
+                .count();
+            if !spike || run >= WORK_STEP_RUN {
+                kept[n..n + run].copy_from_slice(&ordered[i..i + run]);
+                n += run;
             }
+            i += run;
         }
         let kept = &mut kept[..n];
         kept.sort_unstable();
@@ -1952,54 +1962,76 @@ mod tests {
         assert_eq!(rig.window_loop.work.p95(), Duration::from_micros(300));
     }
 
-    /// One slow frame moves no later frame: its sample, above 4 times the
-    /// window's median and alone, is left out of the work estimate, so from
-    /// the very next frame (K = 1: the estimate never takes the spike) each
-    /// frame's start-to-call lead is back within twice its own work. Two
-    /// slow frames in a row are a real cost step: with 18 samples in the
-    /// window the estimate takes it at the second.
-    #[test]
-    fn one_slow_frame_is_left_out_of_the_work_estimate_and_two_in_a_row_are_a_step() {
-        const WORK: Duration = Duration::from_micros(300);
-        const SLOW: Duration = Duration::from_millis(4);
+    /// The work estimate's test rig: a paced DELL loop with 11 frames of
+    /// 0.3 ms work (the first and 10 more), then `slow` frames of 4 ms in a
+    /// row, then `after` frames of 0.3 ms. Returns the after frames'
+    /// (start-to-call lead, own work) and the estimate after the slow ones.
+    fn after_slow_frames(slow: u8, after: u8) -> (Vec<(Duration, Duration)>, Duration) {
         let mut rig = Rig::paced(DELL);
-        rig.window_loop.presenter.sentinel = WORK;
+        rig.window_loop.presenter.sentinel = STALL_WORK;
         rig.settle();
         for x in 0..10_u8 {
             rig.paced_frame(f32::from(x));
         }
-        assert_eq!(rig.window_loop.work.p95(), WORK);
-        rig.window_loop.presenter.sentinel = SLOW;
-        rig.paced_frame(10.0);
-        rig.window_loop.presenter.sentinel = WORK;
-        let after = rig.window_loop.presenter.leads.len();
-        for x in 11..16_u8 {
+        assert_eq!(rig.window_loop.work.p95(), STALL_WORK);
+        rig.window_loop.presenter.sentinel = STALL_SLOW;
+        for x in 0..slow {
             rig.paced_frame(f32::from(x));
         }
-        let leads = &rig.window_loop.presenter.leads[after..];
-        assert_eq!(leads.len(), 5);
+        let estimate = rig.window_loop.work.p95();
+        rig.window_loop.presenter.sentinel = STALL_WORK;
+        let from = rig.window_loop.presenter.leads.len();
+        for x in 0..after {
+            rig.paced_frame(f32::from(x));
+        }
+        (rig.window_loop.presenter.leads[from..].to_vec(), estimate)
+    }
+
+    const STALL_WORK: Duration = Duration::from_micros(300);
+    const STALL_SLOW: Duration = Duration::from_millis(4);
+
+    /// After a stall, from the very next frame (K = 1: the estimate never
+    /// takes a stall), each frame's start-to-call lead is within twice its
+    /// own work.
+    fn assert_back_within_twice_the_work(leads: &[(Duration, Duration)]) {
+        assert!(!leads.is_empty());
         for &(lead, own) in leads {
             assert!(lead <= own * 2, "lead {lead:?} for {own:?} of work");
         }
-        rig.window_loop.presenter.sentinel = SLOW;
-        rig.paced_frame(16.0);
-        rig.paced_frame(17.0);
-        assert_eq!(rig.window_loop.work.p95(), SLOW, "a step is taken");
-        let (lead, _) = *rig.window_loop.presenter.leads.last().expect("a lead");
-        assert!(
-            lead < SLOW,
-            "the first slow frame of a step planned on the old estimate"
-        );
-        rig.window_loop.presenter.sentinel = WORK;
-        let (lead, own) = {
-            rig.paced_frame(18.0);
-            *rig.window_loop.presenter.leads.last().expect("a lead")
-        };
-        assert_eq!(
-            (lead, own),
-            (SLOW, WORK),
-            "the frame after a step plans on it"
-        );
+    }
+
+    /// One slow frame moves no later frame: its sample, above 4 times the
+    /// window's median, is left out of the work estimate.
+    #[test]
+    fn one_slow_frame_is_left_out_of_the_work_estimate() {
+        let (leads, estimate) = after_slow_frames(1, 5);
+        assert_eq!(estimate, STALL_WORK);
+        assert_back_within_twice_the_work(&leads);
+    }
+
+    /// A stall of two slow frames in a row is left out too.
+    #[test]
+    fn a_two_frame_stall_is_left_out_of_the_work_estimate() {
+        let (leads, estimate) = after_slow_frames(2, 5);
+        assert_eq!(estimate, STALL_WORK);
+        assert_back_within_twice_the_work(&leads);
+    }
+
+    /// And one of three.
+    #[test]
+    fn a_three_frame_stall_is_left_out_of_the_work_estimate() {
+        let (leads, estimate) = after_slow_frames(3, 5);
+        assert_eq!(estimate, STALL_WORK);
+        assert_back_within_twice_the_work(&leads);
+    }
+
+    /// Four slow frames in a row are a real cost step: the estimate takes
+    /// it at the fourth, and the frame after it plans on it.
+    #[test]
+    fn four_slow_frames_in_a_row_are_a_step_the_estimate_takes() {
+        let (leads, estimate) = after_slow_frames(4, 1);
+        assert_eq!(estimate, STALL_SLOW, "a step is taken");
+        assert_eq!(leads, [(STALL_SLOW, STALL_WORK)], "planned on the step");
     }
 
     /// The window's first build, however slow, is a lone spike: once the
