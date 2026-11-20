@@ -8,8 +8,41 @@
 //! "paced" baseline once ran at 16-21 Hz without anyone noticing, so every
 //! run reports its effective rate, and a paced run below [`VALID_FRACTION`]
 //! of its target is INVALID.
+//!
+//! The pacer reads the time and waits through a [`Clock`]: [`SystemClock`]
+//! in every run, and in the tests a clock that moves only when told to, so
+//! a loaded machine cannot fail them (F-87, F-104).
 
 use std::time::{Duration, Instant};
+
+/// Where a [`Pacer`] reads the time and waits.
+pub trait Clock {
+    fn now(&self) -> Instant;
+    /// Sleep for at least `duration`; a loaded machine wakes late.
+    fn sleep(&self, duration: Duration);
+    /// Busy-wait until `deadline`.
+    fn spin_until(&self, deadline: Instant);
+}
+
+/// The real clock: [`Instant::now`], [`std::thread::sleep`] and a spin loop.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn sleep(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+
+    fn spin_until(&self, deadline: Instant) {
+        while Instant::now() < deadline {
+            std::hint::spin_loop();
+        }
+    }
+}
 
 /// A paced run whose effective rate is below this fraction of its target is
 /// INVALID (renderer-spine 3.3).
@@ -62,7 +95,8 @@ pub struct Start {
 
 /// Starts frames at their deadlines and counts what it saw.
 #[derive(Debug)]
-pub struct Pacer {
+pub struct Pacer<C = SystemClock> {
+    clock: C,
     pace: Pace,
     next: Instant,
     /// Slots skipped because a frame started a whole period late.
@@ -89,9 +123,17 @@ pub struct Pacer {
 
 impl Pacer {
     pub fn new(pace: Pace) -> Self {
+        Self::with_clock(pace, SystemClock)
+    }
+}
+
+impl<C: Clock> Pacer<C> {
+    /// A pacer on `clock`; the first frame's deadline is the clock's now.
+    pub fn with_clock(pace: Pace, clock: C) -> Self {
         Self {
+            next: clock.now(),
+            clock,
             pace,
-            next: Instant::now(),
             missed: 0,
             missed_before: 0,
             measuring: false,
@@ -134,19 +176,17 @@ impl Pacer {
             // Lateness is read from the frame's own deadline, before any
             // missed slots move it.
             deadline = Some(self.next);
-            let now = Instant::now();
+            let now = self.clock.now();
             if now < self.next && self.spin.is_zero() {
-                std::thread::sleep(self.next - now);
+                self.clock.sleep(self.next - now);
             } else if now < self.next {
                 let spin_from = self.next.checked_sub(self.spin).unwrap_or(now);
                 if now < spin_from {
-                    std::thread::sleep(spin_from - now);
+                    self.clock.sleep(spin_from - now);
                 }
-                let woke = Instant::now();
+                let woke = self.clock.now();
                 if woke < self.next {
-                    while Instant::now() < self.next {
-                        std::hint::spin_loop();
-                    }
+                    self.clock.spin_until(self.next);
                     spun = self.next - woke;
                     self.spun += 1;
                 }
@@ -158,7 +198,7 @@ impl Pacer {
             }
             self.next += period;
         }
-        let at = Instant::now();
+        let at = self.clock.now();
         if self.measuring {
             self.frames += 1;
             self.first.get_or_insert(at);
@@ -174,7 +214,7 @@ impl Pacer {
 
     /// Stop the clock for an unmeasured interruption (a check, a probe).
     pub fn pause(&mut self) {
-        self.paused = Some(Instant::now());
+        self.paused = Some(self.clock.now());
     }
 
     /// Restart after [`Self::pause`]: the next frame starts one period from
@@ -188,7 +228,7 @@ impl Pacer {
         let Some(paused) = self.paused.take() else {
             return;
         };
-        let now = Instant::now();
+        let now = self.clock.now();
         let added = match self.pace {
             Pace::Paced { period } => {
                 let natural = self.next.max(paused);
@@ -253,6 +293,9 @@ pub struct Effective {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
     use super::*;
 
     #[test]
@@ -280,46 +323,85 @@ mod tests {
         assert!(pacer.effective().hz == 0.0 && !pacer.effective().valid);
     }
 
+    /// A clock that moves only when the test or a sleep moves it. Every
+    /// sleep wakes `oversleep` late, as on a loaded machine.
+    #[derive(Clone, Debug)]
+    struct FakeClock {
+        now: Rc<Cell<Instant>>,
+        oversleep: Duration,
+    }
+
+    impl FakeClock {
+        fn new(oversleep: Duration) -> Self {
+            Self {
+                now: Rc::new(Cell::new(Instant::now())),
+                oversleep,
+            }
+        }
+
+        /// A frame's work, or a pause.
+        fn advance(&self, by: Duration) {
+            self.now.set(self.now.get() + by);
+        }
+    }
+
+    impl Clock for FakeClock {
+        fn now(&self) -> Instant {
+            self.now.get()
+        }
+
+        fn sleep(&self, duration: Duration) {
+            self.advance(duration + self.oversleep);
+        }
+
+        fn spin_until(&self, deadline: Instant) {
+            self.now.set(self.now.get().max(deadline));
+        }
+    }
+
     #[test]
     fn paced_frames_keep_their_rate_and_overruns_are_invalid() {
-        // Real sleeps at 200 Hz, with a pause after 4 ms of a frame's work:
-        // the interval across it must still read one period. The machine is
-        // shared, so one clean run of three is the bar.
-        let runs: Vec<Effective> = (0..3)
-            .map(|_| {
-                let mut pacer = Pacer::new(Pace::hz(200.0));
-                pacer.wait_next();
-                pacer.start_measuring();
-                for i in 0..40 {
-                    if i == 20 {
-                        std::thread::sleep(Duration::from_millis(4));
-                        pacer.pause();
-                        std::thread::sleep(Duration::from_millis(20));
-                        pacer.resume();
-                    }
-                    pacer.wait_next();
-                }
-                pacer.effective()
-            })
-            .collect();
+        // On a fake clock, so the machine's load cannot fail it (F-87,
+        // F-104). 200 Hz, every sleep waking 1 ms late, and a pause after
+        // 4 ms of a frame's work: the interval across the pause still reads
+        // one period, and a wake under a period late misses no slot.
+        let ms = Duration::from_millis;
+        let clock = FakeClock::new(ms(1));
+        let mut pacer = Pacer::with_clock(Pace::hz(200.0), clock.clone());
+        pacer.wait_next();
+        pacer.start_measuring();
+        for i in 0..40 {
+            if i == 20 {
+                clock.advance(ms(4));
+                pacer.pause();
+                clock.advance(ms(20));
+                pacer.resume();
+            }
+            pacer.wait_next();
+        }
+        let e = pacer.effective();
         assert!(
-            runs.iter()
-                .any(|e| e.valid && (e.hz - 200.0).abs() < 2.0 && e.missed == 0),
-            "{runs:?}"
+            e.valid && e.frames == 40 && e.missed == 0 && (e.hz - 200.0).abs() < 1e-6,
+            "{e:?}"
         );
 
-        let mut slow = Pacer::new(Pace::hz(200.0));
+        // 12 ms frames at a 5 ms period: ten starts 12 ms apart span 108 ms
+        // and take 22 slots, 12 of them missed, at 1000 / 12 Hz. The latest
+        // start is 11 ms after its own deadline, more than a whole period.
+        let clock = FakeClock::new(Duration::ZERO);
+        let mut slow = Pacer::with_clock(Pace::hz(200.0), clock.clone());
         slow.start_measuring();
         let mut latest = Duration::ZERO;
         for _ in 0..10 {
             latest = latest.max(slow.wait_next().late);
-            std::thread::sleep(Duration::from_millis(12));
+            clock.advance(ms(12));
         }
         let bad = slow.effective();
-        assert!(!bad.valid && bad.missed > 0, "{bad:?}");
-        // A 12 ms frame at a 5 ms period starts the next one more than a
-        // whole period after its own deadline.
-        assert!(latest >= Duration::from_millis(5), "{latest:?}");
+        assert!(
+            !bad.valid && bad.missed == 12 && (bad.hz - 1000.0 / 12.0).abs() < 1e-6,
+            "{bad:?}"
+        );
+        assert_eq!(latest, ms(11));
     }
 
     #[test]
