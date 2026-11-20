@@ -189,9 +189,6 @@ pub struct WindowLoopParts<U, P> {
     /// until the system reports it visible (macOS refuses a drawable until
     /// then).
     pub occluded: bool,
-    /// The window's timings hub (`metrics`).
-    #[cfg(feature = "metrics")]
-    pub timings: Option<Arc<crate::metrics::window_timings::WindowTimings>>,
 }
 
 /// Events drained per iteration before a frame (the rest wait for the next
@@ -271,8 +268,19 @@ where
             cost_join: StageCostJoin::new(),
             presented: PresentedTimes::new(),
             #[cfg(feature = "metrics")]
-            timings: parts.timings,
+            timings: None,
         }
+    }
+
+    /// Record the loop's frames and wakes in `timings` (`metrics`).
+    #[cfg(feature = "metrics")]
+    #[must_use]
+    pub fn with_timings(
+        mut self,
+        timings: Arc<crate::metrics::window_timings::WindowTimings>,
+    ) -> Self {
+        self.timings = Some(timings);
+        self
     }
 
     /// The UI core.
@@ -1151,8 +1159,6 @@ mod tests {
                     link: Box::new(FakeLink(Arc::clone(&link))),
                     period: PERIOD,
                     occluded,
-                    #[cfg(feature = "metrics")]
-                    timings: None,
                 },
                 Box::new(SharedClock(Arc::clone(&clock))),
             );

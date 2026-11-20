@@ -16,9 +16,9 @@ workspace = true
 [features]
 # The store's per-change structure times in the acceptance and churn rows.
 metrics = ["kui-render/metrics"]
-# The first-light demo (`kui-first-light`, macOS): a temporary raw winit
-# window drawn through kui-render, with kui-host's Metal layer tap and
-# event clock and kui-frame's display link. The only feature that reaches
+# The first-light demo (`kui-first-light`, macOS): a winit window drawn
+# through kui-render, its frames run by kui-host's window loop
+# (`WindowLoop`) on kui-frame's link and scheduler. The only feature that reaches
 # the window and frame crates (kui-test's leaf-dependency gate exempts it
 # by name).
 first-light = [

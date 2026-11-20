@@ -133,7 +133,7 @@ fn lateness_matches_kui_frame() {
 
 // ---- frames for the summary ------------------------------------------
 
-/// A presented frame `index` (drawable `index`) aimed at refresh `slot`,
+/// A presented frame `index` aimed at refresh `slot`,
 /// landing `late` refreshes after it (`None`: no presented time arrived),
 /// answering a move made `input_ms` before its start. It starts half a
 /// period before its target, draws for 1 ms, waits 0.5 ms for its drawable
@@ -143,7 +143,6 @@ fn frame(index: u64, slot: u64, late: Option<i64>, input_ms: Option<u64>) -> Fra
     let start = target - P / 2;
     let mut record = FrameRecord::started(index + 1, start - 10_000, start);
     record.tick_ns = Some(target - P);
-    record.drawable_id = Some(index);
     record.rendered_ns = Some(start + MS);
     record.acquired_ns = Some(start + MS + MS / 2);
     record.input = input_ms.map(|ms| AnsweredInput {
@@ -390,31 +389,28 @@ fn the_presented_phase_is_the_offset_from_the_link_grid() {
 
 #[test]
 fn a_presented_reading_joins_its_frame_once() {
+    // Frames 1 to 100 (index i holds frame i + 1).
     let mut frames: Vec<FrameRecord> = (0..100)
-        .map(|i| {
-            let mut record = FrameRecord::started(i + 1, A, A);
-            record.drawable_id = Some(i);
-            record
-        })
+        .map(|i| FrameRecord::started(i + 1, A, A))
         .collect();
-    assert!(join_presented(&mut frames, 99, Some(A + 5)));
+    assert!(join_presented(&mut frames, 100, Some(A + 5)));
     assert_eq!(
         (frames[99].glass, frames[99].presented_ns),
         (Glass::Exact, Some(A + 5))
     );
-    // Landed once: a second reading for the same drawable joins nothing.
-    assert!(!join_presented(&mut frames, 99, Some(A + 6)));
+    // Landed once: a second reading for the same frame joins nothing.
+    assert!(!join_presented(&mut frames, 100, Some(A + 6)));
     assert_eq!(frames[99].presented_ns, Some(A + 5));
     // A reading with no time lands as missing.
-    assert!(join_presented(&mut frames, 98, None));
+    assert!(join_presented(&mut frames, 99, None));
     assert_eq!(frames[98].glass, Glass::Missing);
-    // An unknown drawable, and one older than the window, join nothing.
+    // An unknown frame, and one older than the window, join nothing.
     assert!(!join_presented(&mut frames, 1_000, Some(A)));
-    let oldest = (100 - JOIN_WINDOW) as u64;
+    let oldest = (100 - JOIN_WINDOW) as u64 + 1;
     assert!(!join_presented(&mut frames, oldest - 1, Some(A)));
     assert!(join_presented(&mut frames, oldest, Some(A)));
-    // A frame that was never presented has no drawable to join.
-    frames[97].drawable_id = None;
+    // A frame that was never presented takes no reading.
+    frames[96].outcome = Outcome::SkippedOccluded;
     assert!(!join_presented(&mut frames, 97, Some(A)));
 }
 
@@ -474,7 +470,7 @@ fn startup_splits_creation_to_first_present() {
         first_present_called_ns: 135 * MS,
         first_presented_ns: 150 * MS,
         first_glass: Some(Glass::Exact),
-        first_occluded_polls: 0,
+        first_skipped: 0,
     };
     let spans = startup.spans();
     assert_eq!(spans.process_to_window_created, Some(90.0));
@@ -549,7 +545,7 @@ fn flags_default_to_one_vsynced_run() {
         (50, None, 1)
     );
     assert_eq!(args.first_frame, FirstFrame::AsNow);
-    assert_eq!((args.lead_ns(), args.reach_ns()), (None, 0));
+    assert_eq!(args.reach_ns(), 0);
     assert_eq!((args.size.width, args.size.height), (1512.0, 917.0));
     assert!(!args.allow_locked);
 }
@@ -586,9 +582,7 @@ fn every_flag_parses() {
         "--burst-frames",
         "3",
         "--first-frame",
-        "present-on-show",
-        "--lead-ms",
-        "4.5",
+        "animation-off",
         "--reach-ms",
         "2.25",
         "--size",
@@ -609,19 +603,10 @@ fn every_flag_parses() {
         (args.bars_ms, args.idle_burst_ms, args.burst_frames),
         (0, Some(10_000), 3)
     );
-    assert_eq!(args.first_frame, FirstFrame::PresentOnShow);
-    assert_eq!(
-        (args.lead_ns(), args.reach_ns()),
-        (Some(4_500_000), 2_250_000)
-    );
+    assert_eq!(args.first_frame, FirstFrame::AnimationOff);
+    assert_eq!(args.reach_ns(), 2_250_000);
     assert_eq!((args.size.width, args.size.height), (800.0, 600.0));
     assert!(args.allow_locked);
-    assert_eq!(
-        parse(&["--first-frame", "animation-off"])
-            .unwrap()
-            .first_frame,
-        FirstFrame::AnimationOff
-    );
 }
 
 #[test]
@@ -632,14 +617,16 @@ fn bad_flags_are_refused() {
         &["--present", "mailbox"],
         &["--present", "immediate"],
         &["--first-frame", "later"],
+        // The window loop presents the first frame after the window shows.
+        &["--first-frame", "present-on-show"],
         &["--size", "800"],
         &["--size", "32x600"],
         &["--size", "800x0"],
         &["--seconds", "0"],
         &["--seconds", "4000"],
         &["--seconds", "nan"],
-        &["--lead-ms", "0"],
-        &["--lead-ms", "60"],
+        // The window loop's scheduler times each frame.
+        &["--lead-ms", "2"],
         &["--reach-ms", "-1"],
         &["--reach-ms", "50"],
         &["--idle-burst-ms", "0"],

@@ -334,9 +334,9 @@ impl WindowLayer {
 /// The surface does not keep the window alive: the caller keeps it at
 /// least as long as the surface, so the layer's view outlives its acquires.
 ///
-/// It must run on the main thread, which its signature does not enforce;
-/// HC-2 makes it crate-only or has it take objc2's `MainThreadMarker`.
-pub fn create_window_surface(
+/// Crate-only: [`super::WindowSurface::new`], which runs on the main
+/// thread, is its one caller.
+pub(crate) fn create_window_surface(
     instance: &wgpu::Instance,
     window: &winit::window::Window,
     tap: Option<Arc<DrawableTap>>,
@@ -385,9 +385,9 @@ unsafe fn surface_on_layer(
 ///
 /// `false` when the surface is not Metal.
 ///
-/// It must run on the main thread, which its signature does not enforce;
-/// HC-2 makes it crate-only or has it take objc2's `MainThreadMarker`.
-pub fn configure_layer(surface: &wgpu::Surface<'_>, background: Color) -> bool {
+/// Crate-only: [`super::WindowSurface::new`], which runs on the main
+/// thread, is its one caller.
+pub(crate) fn configure_layer(surface: &wgpu::Surface<'_>, background: Color) -> bool {
     with_layer(surface, |layer| {
         paint_background(layer, background);
         layer.setContentsGravity(top_left_gravity(layer.contentsAreFlipped()));
@@ -403,9 +403,12 @@ pub fn configure_layer(surface: &wgpu::Surface<'_>, background: Color) -> bool {
 /// view's layer instead of locking it through wgpu; the background is a
 /// layer property nothing in wgpu-hal writes.
 ///
-/// It must run on the main thread, which its signature does not enforce;
-/// HC-2 makes it crate-only or has it take objc2's `MainThreadMarker`.
-pub fn set_window_background(window: &winit::window::Window, background: Color) -> bool {
+/// `_main` proves the call is on the main thread.
+pub fn set_window_background(
+    _main: objc2_06::MainThreadMarker,
+    window: &winit::window::Window,
+    background: Color,
+) -> bool {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     let Ok(handle) = window.window_handle() else {
@@ -415,7 +418,7 @@ pub fn set_window_background(window: &winit::window::Window, background: Color) 
         return false;
     };
     // SAFETY: the borrowed handle keeps `ns_view` a live NSView for this
-    // call, and window handles are used on the main thread.
+    // call, on the main thread (`_main`).
     let view: &NSObject = unsafe { appkit.ns_view.cast().as_ref() };
     // SAFETY: `layer` takes no arguments and returns the view's layer, or
     // nil for a view that has none.
