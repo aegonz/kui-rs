@@ -27,7 +27,7 @@
 
 use kui_records::{
     DeltaFlags, FrameDelta, Layer, LineCap, LineRec, Paint, PaletteEntry, PropId, QuadRec,
-    RowIndex, RowKind, RowLocal, SegmentHeader, SegmentId, flags,
+    RowIndex, RowKind, RowLocal, SegmentHeader, SegmentId, SegmentRecorder, flags,
 };
 use kui_render::WindowConfig;
 use kui_types::Color;
@@ -176,7 +176,7 @@ impl ListScene {
             .with_border(Paint::slot(5), 1.0);
         let mut segment = delta.begin_segment(header(index));
         segment.push(&[background]);
-        segment.push(&lines);
+        push_lines(&mut segment, &lines);
         segment.push(&[border]);
         segment.finish();
     }
@@ -209,7 +209,7 @@ impl ListScene {
             .with_border(Paint::slot(5), 2.0);
         let mut segment = delta.begin_segment(header(self.size.rows() + index));
         segment.push(&[panel]);
-        segment.push(&lines);
+        push_lines(&mut segment, &lines);
         segment.push(&[border]);
         segment.finish();
     }
@@ -333,6 +333,17 @@ impl SceneGrid for ListScene {
             Phase::Resize,
             Phase::Tick,
         ]
+    }
+}
+
+/// Push `lines` one record at a time: the recorder merges them into one
+/// run, as a single push would. Every other line push in this crate is of
+/// one record, and the compiler builds the line recorder for that; one
+/// longer push here made the line grid's tick record (a measured workload)
+/// about 66 instructions a record slower (2026-11-20).
+fn push_lines(segment: &mut SegmentRecorder<'_>, lines: &[LineRec]) {
+    for line in lines {
+        segment.push(std::slice::from_ref(line));
     }
 }
 

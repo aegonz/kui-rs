@@ -368,7 +368,6 @@ impl SceneRun {
     /// instances, and the three times.
     pub fn frame(&mut self, phase: Phase) -> Frame {
         self.grid.next(phase, &mut self.delta);
-        let uploaded = self.uploaded();
         let a0 = AllocSnapshot::now();
         let t0 = Instant::now();
         self.window.begin_frame();
@@ -380,15 +379,6 @@ impl SceneRun {
         let t3 = Instant::now();
         let draw_list_us = report.draw_list_ns as f64 / 1e3;
         let a2 = AllocSnapshot::now();
-        // What the uploader took past the delta's writes and the frame's
-        // own globals and dash table: the order ring's bytes.
-        let others = applied.record_bytes
-            + applied.transient_bytes
-            + applied.row_bytes
-            + applied.palette_bytes
-            + report.globals_bytes
-            + report.dash_bytes;
-        let ring_bytes = (self.uploaded() - uploaded).saturating_sub(others);
         Frame {
             allocs: a2.since(a0),
             poll_allocs: a1.since(a0).allocs(),
@@ -396,7 +386,12 @@ impl SceneRun {
             instances: report.instances,
             report,
             written: quads::run_bytes(&self.delta),
-            ring_bytes,
+            others: applied.record_bytes
+                + applied.transient_bytes
+                + applied.row_bytes
+                + applied.palette_bytes
+                + report.globals_bytes
+                + report.dash_bytes,
             poll: t1 - t0,
             apply: t2 - t1,
             cpu: t3 - t0,
@@ -486,7 +481,11 @@ impl SceneRun {
                 Pacing::Fenced => self.wait(),
                 Pacing::BackToBack => {}
             }
+            let ahead = self.uploaded();
             let frame = self.frame(phase);
+            // What the uploader took past the delta's writes and the
+            // frame's own globals and dash table: the order ring's bytes.
+            let ring_bytes = (self.uploaded() - ahead).saturating_sub(frame.others);
             if matches!(pacing, Pacing::Paced | Pacing::PacedSpin) {
                 slot += PERIOD;
                 let now = Instant::now();
@@ -518,7 +517,7 @@ impl SceneRun {
             report.ordered_instances = drawn.ordered_instances;
             report.lists_built += u64::from(drawn.lists_built);
             report.order_bytes += drawn.order_bytes;
-            report.order_mismatches += u64::from(frame.ring_bytes != order_bytes(&drawn));
+            report.order_mismatches += u64::from(ring_bytes != order_bytes(&drawn));
             report.footprint_writes += u64::from(drawn.footprint_writes);
             report.layer_writes += u64::from(drawn.layer_writes);
             times[0].push(micros(frame.apply));
@@ -567,9 +566,11 @@ pub struct Frame {
     pub report: FrameReport,
     /// Record bytes the frame's delta carried.
     pub written: u64,
-    /// Order-ring bytes the uploader took: its whole tally for the frame
-    /// less the apply's writes and the frame's globals and dash table.
-    pub ring_bytes: u64,
+    /// Bytes the uploader took for the apply's writes and the frame's
+    /// globals and dash table: the rest of its tally for the frame is the
+    /// order ring's (read around the frame by [`SceneRun::phase`], so the
+    /// frame itself reads no counters).
+    pub others: u64,
     /// The completion check.
     pub poll: Duration,
     /// `apply`.
