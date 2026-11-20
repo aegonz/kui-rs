@@ -543,7 +543,7 @@ struct ForeignTarget {
 
 impl ForeignTarget {
     /// `Some` when a target field is known on both sides and differs
-    /// (`CaptureIdentity::target_mismatches`, the rule kui-canary shares).
+    /// (`CaptureIdentity::target_mismatches`).
     ///
     /// An unknown value is no evidence of another target, so such a run
     /// stays in the comparison, where `allocation_mismatches` fails closed

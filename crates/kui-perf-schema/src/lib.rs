@@ -16,8 +16,8 @@
 //! - Parsing validates a document before it can be compared, and
 //!   `write_json_atomic` replaces files in one rename.
 //!
-//! The crate depends on serde only, never on wgpu, so `kui-perfcheck`
-//! stays a light binary.
+//! The crate depends only on serde, serde_json and thiserror, never on
+//! wgpu, so `kui-perfcheck` stays a light binary.
 
 mod alloc;
 mod bench;
