@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 use kui_render::regions::AllocRegion;
 use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, WindowRenderer};
 use kui_render_bench::counters::{self, Counting, Snapshot as AllocSnapshot};
-use kui_render_bench::first_light::args::{Args, FirstFrame, PresentArg};
+use kui_render_bench::first_light::args::{Args, FirstFrame};
 use kui_render_bench::first_light::record::{
     AnsweredInput, Coverage, FrameRecord, Glass, JOIN_WINDOW, Outcome, STRETCH_MIN_FRAMES, Startup,
     Summary, first_reachable_refresh, glass_stretch_mask, join_presented, percentile,
@@ -532,11 +532,8 @@ fn parse(flags: &[&str]) -> Result<Args, String> {
 }
 
 #[test]
-fn flags_default_to_one_vsynced_run() {
+fn flags_default_to_one_run_on_the_main_display() {
     let args = parse(&[]).unwrap();
-    assert_eq!(args.frame_latency, 1, "two drawables on every display");
-    assert_eq!(args.present, PresentArg::Fifo);
-    assert_eq!(args.present.mode(), wgpu::PresentMode::Fifo);
     assert_eq!((args.display, args.frames_out.as_deref()), (None, None));
     assert_eq!(args.duration(), std::time::Duration::from_secs(10));
     assert_eq!(args.name, "first-light");
@@ -550,23 +547,9 @@ fn flags_default_to_one_vsynced_run() {
     assert!(!args.allow_locked);
 }
 
-/// KUI never tears (owner decision 2026-11-19): every present mode the
-/// demo can be asked for is vsync'd.
-#[test]
-fn every_present_value_is_vsynced() {
-    use clap::ValueEnum;
-    for value in PresentArg::value_variants() {
-        assert_eq!(value.mode(), wgpu::PresentMode::Fifo, "{value:?}");
-    }
-}
-
 #[test]
 fn every_flag_parses() {
     let args = parse(&[
-        "--frame-latency",
-        "2",
-        "--present",
-        "fifo",
         "--display",
         "3",
         "--seconds",
@@ -590,8 +573,6 @@ fn every_flag_parses() {
         "--allow-locked",
     ])
     .unwrap();
-    assert_eq!(args.frame_latency, 2);
-    assert_eq!(args.present.mode(), wgpu::PresentMode::Fifo);
     assert_eq!(args.display, Some(3));
     assert_eq!(args.duration(), std::time::Duration::from_mins(1));
     assert_eq!(
@@ -612,10 +593,11 @@ fn every_flag_parses() {
 #[test]
 fn bad_flags_are_refused() {
     for bad in [
-        &["--frame-latency", "3"][..],
-        &["--frame-latency", "0"],
-        &["--present", "mailbox"],
-        &["--present", "immediate"],
+        // KUI never tears: the host presents vsync'd with two drawables,
+        // and the demo has no flag to ask otherwise.
+        &["--present", "immediate"][..],
+        &["--present", "fifo"],
+        &["--frame-latency", "2"],
         &["--first-frame", "later"],
         // The window loop presents the first frame after the window shows.
         &["--first-frame", "present-on-show"],

@@ -1,30 +1,15 @@
 //! `kui-first-light`'s flags: one measured arm per run.
+//!
+//! There is no present-mode or frame-latency flag: kui-host's window
+//! surface presents vsync'd (Fifo) with two drawables on every display,
+//! and refuses a layer that does not read display sync on. KUI never
+//! tears (owner decision 2026-11-19).
 
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
-
-/// The present mode: Fifo only, the product's.
-///
-/// The product presents vsync'd (Fifo), two drawables; latency is cut by
-/// present timing (L5), never by Immediate (owner decision 2026-11-19).
-/// The demo has no Immediate value: KUI never tears, on any display.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub enum PresentArg {
-    /// `displaySyncEnabled = true` (the product's mode).
-    Fifo,
-}
-
-impl PresentArg {
-    /// wgpu's present mode.
-    pub const fn mode(self) -> wgpu::PresentMode {
-        match self {
-            Self::Fifo => wgpu::PresentMode::Fifo,
-        }
-    }
-}
 
 /// How the first frame reaches the screen. In both, kui-host's window loop
 /// builds and presents it after the first not-occluded report.
@@ -73,13 +58,6 @@ impl FromStr for Size {
              is driven from outside or by hand."
 )]
 pub struct Args {
-    /// wgpu's frame latency: the layer holds latency + 1 drawables. 1 (two
-    /// drawables) on every display, as the product; 2 only when asked for.
-    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=2))]
-    pub frame_latency: u32,
-    /// The present mode: vsync'd (Fifo) on every display, the only value.
-    #[arg(long, value_enum, default_value_t = PresentArg::Fifo)]
-    pub present: PresentArg,
     /// The display to open on, by its system id (`CGDirectDisplayID`);
     /// the main display without it.
     #[arg(long)]

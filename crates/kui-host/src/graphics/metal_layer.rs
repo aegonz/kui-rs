@@ -479,6 +479,14 @@ fn srgb_unit(color: Color) -> [f64; 4] {
     [color.r, color.g, color.b, color.a].map(|channel| f64::from(channel) / 255.0)
 }
 
+/// The layer's `displaySyncEnabled`, which wgpu-hal sets from the present
+/// mode when it configures; `None` when the surface is not Metal.
+pub(crate) fn display_sync(surface: &wgpu::Surface<'_>) -> Option<bool> {
+    let mut sync = None;
+    with_layer(surface, |layer| sync = Some(layer.displaySyncEnabled()));
+    sync
+}
+
 fn with_layer(surface: &wgpu::Surface<'_>, apply: impl FnOnce(&CAMetalLayer)) -> bool {
     // SAFETY: the hal surface is used only to lock its layer and set layer
     // properties, which wgpu-hal itself does under the same lock when it
@@ -893,6 +901,54 @@ mod tests {
             ids.windows(2).all(|pair| pair[0] < pair[1]),
             "a new drawable each time, past the pool and the resize: {ids:?}"
         );
+        drop(surface);
+    }
+
+    /// The display sync the window surface checks after its configure is
+    /// the layer's own: on with two drawables under Fifo at frame latency
+    /// 1, and off under Immediate, which only this test configures, as the
+    /// read's negative control. Needs a Metal device, not a window: without
+    /// one it fails, unless `KUI_SKIP_METAL_TESTS=1` asks it to skip.
+    #[test]
+    fn display_sync_reads_what_the_configure_set() {
+        let root = CALayer::new();
+        let layer = WindowLayer::new(&root, None);
+        let (instance, surface) = window_surface_on(&layer);
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                compatible_surface: Some(&surface),
+                ..Default::default()
+            }))
+        else {
+            assert!(
+                std::env::var_os("KUI_SKIP_METAL_TESTS").is_some_and(|skip| skip == "1"),
+                "no Metal adapter: set KUI_SKIP_METAL_TESTS=1 to skip this test"
+            );
+            println!("SKIPPED display_sync_reads_what_the_configure_set: no Metal adapter");
+            return;
+        };
+        let (device, _queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .expect("a device on the Metal adapter");
+        let caps = surface.get_capabilities(&adapter);
+        let mut config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: caps.formats[0],
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width: 64,
+            height: 64,
+            present_mode: wgpu::PresentMode::Fifo,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+            desired_maximum_frame_latency: super::super::surface::FRAME_LATENCY,
+        };
+        surface.configure(&device, &config);
+        assert_eq!(display_sync(&surface), Some(true));
+        assert_eq!(layer.maximumDrawableCount(), 2, "two drawables");
+        assert!(caps.present_modes.contains(&wgpu::PresentMode::Immediate));
+        config.present_mode = wgpu::PresentMode::Immediate;
+        surface.configure(&device, &config);
+        assert_eq!(display_sync(&surface), Some(false));
         drop(surface);
     }
 }
