@@ -1,6 +1,7 @@
-//! The renderer's timing-check workloads (`kui-render-bench ab`) on this
-//! machine's GPU: in process, and through the binary the gate script runs.
-//! Never skipped: the gate needs the adapter.
+//! The timing-check workloads (`kui-render-bench ab`): the renderer's on
+//! this machine's GPU, in process and through the binary the gate script
+//! runs (never skipped: the gate needs the adapter), and the host's window
+//! loop on the stub core, through the binary.
 
 use std::process::Command;
 use std::sync::Mutex;
@@ -43,7 +44,7 @@ fn the_binary_lists_and_measures_the_render_workloads() {
     assert!(list.status.success(), "{list:?}");
     assert_eq!(
         String::from_utf8_lossy(&list.stdout),
-        "render/rrect_tick\nrender/lines_tick\n"
+        "host/idle_tick\nhost/pointer_frame\nrender/rrect_tick\nrender/lines_tick\n"
     );
     let _gpu = GPU
         .lock()
@@ -65,4 +66,43 @@ fn the_binary_lists_and_measures_the_render_workloads() {
         .output()
         .unwrap();
     assert_eq!(none.status.code(), Some(2), "{none:?}");
+}
+
+/// The host's workloads, measured as the gate measures them (a child of the
+/// binary, its process-wide allocations counted by `kui-counters`):
+/// warm, an idle tick and a pointer frame allocate nothing; every pointer
+/// move is one frame and an idle tick is none.
+#[test]
+fn the_host_workloads_allocate_nothing_once_warm() {
+    let exe = env!("CARGO_BIN_EXE_kui-render-bench");
+    let output = Command::new(exe)
+        .args(["ab", "run", "--workload", "host/"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let runs: Vec<WorkloadRun> = serde_json::from_slice(&output.stdout).unwrap();
+    let measured: Vec<&str> = runs.iter().map(|run| run.workload.as_str()).collect();
+    assert_eq!(measured, ["host/idle_tick", "host/pointer_frame"]);
+    for run in &runs {
+        let frames = run.frames;
+        assert_eq!(frames, 2_400, "{run:?}");
+        let published = if run.workload == "host/idle_tick" {
+            0
+        } else {
+            frames
+        };
+        assert_eq!(run.published, published, "{run:?}");
+        assert!(!run.advisory && run.thread_instructions > 0, "{run:?}");
+        assert_eq!((run.allocs, run.alloc_bytes), (0, 0), "{run:?}");
+        // Instructions per frame, for the record (no bar yet).
+        eprintln!(
+            "{}: {} frame-thread instructions per frame",
+            run.workload,
+            run.thread_instructions / frames
+        );
+    }
 }

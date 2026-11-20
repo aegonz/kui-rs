@@ -1,17 +1,20 @@
-//! The renderer's workloads (`kui-render-bench ab`).
+//! The renderer's workloads (`kui-render-bench ab`), and the tool that
+//! lists them after the host's ([`super::host`]).
 //!
 //! Each is a grid scene of this crate drawn into kui-render's retained
 //! target on the GPU, headless, with no window and no frame loop, ticking:
 //! 100 single-record rewrites a frame.
 //!
 //! They moved here from kui-ab with their names, frame counts and
-//! readings, so they outlive the old core.
+//! readings, so they outlive the old core. The host's workloads run first,
+//! in a process that has not opened the GPU yet, so no Metal thread runs
+//! beside them.
 
 use kui_render::{DeviceOptions, DeviceShared};
 
-use super::Tool;
 use super::compare::WorkloadRun;
 use super::measure::{Mark, Tally};
+use super::{Tool, host};
 use crate::acceptance::SceneRun;
 use crate::scenes::MakeGrid;
 use crate::scenes::lines::LineGrid;
@@ -40,7 +43,11 @@ pub const TOOL: Tool = Tool {
 };
 
 fn names() -> Vec<String> {
-    RUNS.iter().map(|(name, _)| (*name).to_owned()).collect()
+    host::NAMES
+        .into_iter()
+        .chain(RUNS.iter().map(|(name, _)| *name))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Whether a workload `name` is wanted by `selectors` (name prefixes; all
@@ -50,10 +57,15 @@ fn selects(selectors: &[String], name: &str) -> bool {
 }
 
 fn run(selectors: &[String]) -> Vec<WorkloadRun> {
-    RUNS.into_iter()
+    let host = host::NAMES
+        .into_iter()
+        .filter(|name| selects(selectors, name))
+        .map(|name| host::run_one(name, TOOL.is_advisory(name)));
+    let render = RUNS
+        .into_iter()
         .filter(|(name, _)| selects(selectors, name))
-        .map(|(name, grid)| run_one(name, grid))
-        .collect()
+        .map(|(name, grid)| run_one(name, grid));
+    host.chain(render).collect()
 }
 
 /// Run one workload: a window of kui-render on its own device drawing
@@ -101,7 +113,16 @@ mod tests {
         assert!(selects(&[], "render/rrect_tick"));
         let lines = ["render/lines".to_owned()];
         assert!(selects(&lines, "render/lines_tick") && !selects(&lines, "render/rrect_tick"));
-        assert_eq!(names(), ["render/rrect_tick", "render/lines_tick"]);
+        assert!(selects(&["host/".to_owned()], "host/idle_tick"));
+        assert_eq!(
+            names(),
+            [
+                "host/idle_tick",
+                "host/pointer_frame",
+                "render/rrect_tick",
+                "render/lines_tick"
+            ]
+        );
         assert!(TOOL.advisory.is_empty());
     }
 }
