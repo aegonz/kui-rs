@@ -1166,6 +1166,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
+name = "kui-app"
+version = "0.32.1"
+dependencies = [
+ "image",
+ "kui-app",
+ "kui-core",
+ "kui-counters",
+ "kui-frame",
+ "kui-host",
+ "kui-oracle",
+ "kui-records",
+ "kui-render",
+ "kui-text",
+ "kui-types",
+ "wgpu",
+]
+
+[[package]]
 name = "kui-core"
 version = "0.32.1"
 dependencies = [

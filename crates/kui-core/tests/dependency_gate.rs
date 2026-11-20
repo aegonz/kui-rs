@@ -1,7 +1,11 @@
 //! The core's dependency lines (Fable counsel 2026-11-20, item 1; HC-3's gate
-//! half): `kui-core` reaches no window, GPU or AppKit crate, and `kui-host`
-//! reaches no core crate. Read from `cargo metadata` over normal (not dev or
-//! build) edges, by package id, so two versions of one crate are two nodes.
+//! half): `kui-core` reaches no window, GPU or AppKit crate, `kui-host`
+//! reaches no core crate, and neither reaches `kui-app`, the crate that
+//! joins them. Read from `cargo metadata` over normal (not dev or build)
+//! edges, by package id, so two versions of one crate are two nodes.
+//!
+//! Also: only a dev-dependency turns on `kui-core`'s `mutants` feature
+//! (S-H), so no build that ships can carry a planted bug.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -21,17 +25,19 @@ const CORE_FORBIDDEN: &[&str] = &[
     "objc2-app-kit",
     "objc2-quartz-core",
     "objc2-metal",
+    "kui-app",
 ];
 
 /// Crates the host must never reach: the core.
-const HOST_FORBIDDEN: &[&str] = &["kui-core"];
+const HOST_FORBIDDEN: &[&str] = &["kui-core", "kui-app"];
 
 struct Graph {
     names: HashMap<String, String>,
     edges: HashMap<String, Vec<String>>,
 }
 
-fn graph() -> Graph {
+/// The workspace's `cargo metadata`, every feature on.
+fn metadata() -> Value {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
     let output = Command::new(cargo)
@@ -51,7 +57,11 @@ fn graph() -> Graph {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let metadata: Value = serde_json::from_slice(&output.stdout).expect("metadata JSON");
+    serde_json::from_slice(&output.stdout).expect("metadata JSON")
+}
+
+fn graph() -> Graph {
+    let metadata = metadata();
     let names = metadata["packages"]
         .as_array()
         .expect("packages")
@@ -134,4 +144,60 @@ fn the_host_reaches_no_core_crate() {
 fn the_walk_finds_a_crate_that_is_there() {
     let names = reached(&graph(), "kui-host");
     assert!(names.contains("winit"), "{names:?}");
+}
+
+/// The gate's control for the new line: `kui-app` does reach both, so a
+/// walk that found nothing would fail here.
+#[test]
+fn the_app_reaches_the_core_and_the_host() {
+    let names = reached(&graph(), "kui-app");
+    assert!(
+        names.contains("kui-core") && names.contains("kui-host"),
+        "{names:?}"
+    );
+}
+
+/// Every manifest's ask for `kui-core`'s `mutants`: `(package, how)`, where
+/// `how` names the dependency kind (`normal`, `dev`, `build`) or the
+/// feature that forwards it.
+fn mutant_asks(metadata: &Value) -> Vec<(String, String)> {
+    let mut asks = Vec::new();
+    for package in metadata["packages"].as_array().expect("packages") {
+        let name = package["name"].as_str().expect("name");
+        for dep in package["dependencies"].as_array().expect("dependencies") {
+            let features = dep["features"].as_array().expect("dependency features");
+            let mutants = features.iter().any(|f| f.as_str() == Some("mutants"));
+            if dep["name"].as_str() == Some("kui-core") && mutants {
+                let kind = dep["kind"].as_str().unwrap_or("normal");
+                asks.push((name.to_owned(), kind.to_owned()));
+            }
+        }
+        for (feature, enables) in package["features"].as_object().expect("features") {
+            let forwards = enables.as_array().expect("feature list").iter().any(|f| {
+                f.as_str()
+                    .is_some_and(|f| f.ends_with("/mutants") && f.starts_with("kui-core"))
+            });
+            if forwards {
+                asks.push((name.to_owned(), format!("feature {feature}")));
+            }
+        }
+    }
+    asks
+}
+
+/// Only a dev-dependency asks for `mutants`: no normal or build edge and
+/// no feature of any package. The control: kui-app's dev-dependency does
+/// ask, so a reading that found no ask at all would fail here.
+#[test]
+fn only_a_dev_dependency_plants_mutants() {
+    let asks = mutant_asks(&metadata());
+    assert!(
+        asks.contains(&("kui-app".to_owned(), "dev".to_owned())),
+        "{asks:?}"
+    );
+    let shipped: Vec<_> = asks.iter().filter(|(_, how)| how != "dev").collect();
+    assert!(
+        shipped.is_empty(),
+        "mutants reach a shipped build: {shipped:?}"
+    );
 }
