@@ -51,7 +51,17 @@
 //!    change nothing (a startup queue drains a target at a time, and a hold
 //!    landing on a probe hides its drain: session 7's
 //!    `V3P3L4.5-dell-r2` landed its first 20 frames two refreshes late and
-//!    every later one one late, once a skip drained it). While the floor
+//!    every later one one late, once a skip drained it). A hold on each of
+//!    the two would hide a queue they leave behind, and nothing probes the
+//!    floor they leave again. In the 2026-11-20 window, `P3R-dell-r2`'s
+//!    startup probes, at the start of a burst after a rest, when the DELL
+//!    holds often, each read a repeat and no lower lateness, and the run
+//!    spent 10 s a refresh deeper than the DELL's steady path: a deeper
+//!    path or a hidden queue, which nothing tested again. So one more
+//!    probe confirms that floor, on the first steady reading at it once
+//!    frames have run [`PROBE_FIRST_GAP`] without a pause (from the
+//!    startup's end, or from the latest frame after idle): one repeat a
+//!    grid where the floor is the path. While the floor
 //!    then stands above the lowest one the grid has read, a judged reading
 //!    at the floor skips one target [`PROBE_FIRST_GAP`] after the floor got
 //!    there, then at gaps that double up to [`PROBE_MAX_GAP`]. A path that
@@ -270,8 +280,8 @@ pub struct PaceCounts {
     /// Targets those skips step over.
     pub skipped_targets: u64,
     /// Probes decided: one-target skips that test whether the floor is a
-    /// queue (rule 4). Repeats the pacer chose are `skipped_targets +
-    /// probes`.
+    /// queue (rule 4), the one that confirms the startup's floor included.
+    /// Repeats the pacer chose are `skipped_targets + probes`.
     pub probes: u64,
     /// Of the probes, those of a new grid's startup queue (rule 4).
     pub startup_probes: u64,
@@ -528,6 +538,13 @@ pub struct Pacer {
     /// The skip due is a probe of a raised floor: applied, it doubles the
     /// gap to the next; dropped after idle, it tested nothing.
     probe_due: bool,
+    /// The presented time from which one more probe confirms the floor the
+    /// startup probes left (rule 4); `None` before they end and once it is
+    /// applied.
+    confirm_at: Option<u64>,
+    /// The skip due is that probe: applied, it is done; dropped after idle,
+    /// it is due again.
+    confirm_due: bool,
     reserve: ReserveController,
     counts: PaceCounts,
 }
@@ -559,6 +576,8 @@ impl Pacer {
             probe_at: None,
             probe_gap_ns: PROBE_FIRST_GAP_NS,
             probe_due: false,
+            confirm_at: None,
+            confirm_due: false,
             reserve: ReserveController::new(),
             counts: PaceCounts::default(),
         }
@@ -586,6 +605,8 @@ impl Pacer {
             self.probe_at = None;
             self.probe_gap_ns = PROBE_FIRST_GAP_NS;
             self.probe_due = false;
+            self.confirm_at = None;
+            self.confirm_due = false;
             let key = ReserveKey {
                 display: display.id,
                 frame_latency: display.drawables() - 1,
@@ -615,10 +636,14 @@ impl Pacer {
             self.counts.dropped_after_idle += self.skip_due;
             self.skip_due = 0;
             self.probe_due = false;
+            self.confirm_due = false;
         }
         if self.skip_due > 0 {
             if std::mem::take(&mut self.probe_due) {
                 self.probe_gap_ns = (self.probe_gap_ns * 2).min(PROBE_MAX_GAP_NS);
+            }
+            if std::mem::take(&mut self.confirm_due) {
+                self.confirm_at = None;
             }
             // A reading above the floor, or a probe: this frame aims that
             // many refreshes later, so the queue drains; readings are
@@ -815,10 +840,17 @@ impl Pacer {
             }
             self.judge_from = None;
         }
+        // The confirming probe waits for frames that have run for
+        // PROBE_FIRST_GAP without a pause, past a burst's first holds.
+        if frame.after_idle
+            && let Some(due) = self.confirm_at.as_mut()
+        {
+            *due = (*due).max(at.saturating_add(PROBE_FIRST_GAP_NS));
+        }
         let excess = late - floor;
         if excess <= 0 {
             self.rise = None;
-            self.at_floor(floor, at);
+            self.at_floor(floor, at, !frame.after_idle);
             return;
         }
         // A reserve or cost miss is ours: it drains, and says nothing
@@ -849,8 +881,8 @@ impl Pacer {
     }
 
     /// The probe rule (rule 4) for a judged reading at the floor, at `at`
-    /// on the presented clock.
-    fn at_floor(&mut self, floor: i64, at: u64) {
+    /// on the presented clock, of a frame `steady` (not after idle).
+    fn at_floor(&mut self, floor: i64, at: u64, steady: bool) {
         let base = match (self.base, self.startup) {
             (Some(base), _) => base.min(floor),
             // A new grid's first judged reading probes, and so does the
@@ -870,13 +902,24 @@ impl Pacer {
                 self.startup = Some((level, true));
                 return self.startup_probe();
             }
-            // Two in a row changed nothing: the queue is gone.
-            (None, Some((_, true))) => floor,
+            // Two in a row changed nothing: the queue is gone, unless a
+            // hold landed on each. One more probe confirms it later.
+            (None, Some((_, true))) => {
+                self.confirm_at = Some(at.saturating_add(PROBE_FIRST_GAP_NS));
+                floor
+            }
         };
         self.base = Some(base);
         if floor <= base {
             self.probe_at = None;
             self.probe_gap_ns = PROBE_FIRST_GAP_NS;
+            // Taken on a steady frame's reading, so the frame it is due on
+            // is most likely steady too; dropped after idle, it is retried
+            // once frames have run PROBE_FIRST_GAP again.
+            if steady && self.confirm_at.is_some_and(|due| at >= due) {
+                self.confirm_due = true;
+                self.probe();
+            }
             return;
         }
         match self.probe_at {
@@ -982,6 +1025,10 @@ mod tests {
         /// Hold the first frame started once the pacer has taken `.0`
         /// skips, for `.1` refreshes; in turn.
         holds: VecDeque<(u64, u64)>,
+        /// Hold the first probe's frame (its target two or more refreshes
+        /// after the previous one's) started once the pacer has taken `.0`
+        /// probes, for `.1` refreshes; in turn.
+        probe_holds: VecDeque<(u64, u64)>,
         script: Option<Vec<Option<i64>>>,
         queue: VecDeque<(u64, u64, Option<u64>)>,
         starts: Vec<PaceStart>,
@@ -1016,6 +1063,7 @@ mod tests {
                 frames: 0,
                 last_glass: None,
                 holds: VecDeque::new(),
+                probe_holds: VecDeque::new(),
                 script: None,
                 queue: VecDeque::new(),
                 starts: Vec::new(),
@@ -1075,6 +1123,15 @@ mod tests {
                 && self.pacer.counts().skips == skips
             {
                 self.holds.pop_front();
+                at += refreshes * t;
+            }
+            let probed =
+                id > 0 && start.target_ns >= self.starts[id as usize - 1].target_ns + t + t / 2;
+            if let Some(&(probes, refreshes)) = self.probe_holds.front()
+                && probed
+                && self.pacer.counts().probes == probes
+            {
+                self.probe_holds.pop_front();
                 at += refreshes * t;
             }
             self.last_glass = Some(at);
@@ -1232,8 +1289,8 @@ mod tests {
 
     /// A lead that clears the DELL's deadline: every frame lands one
     /// refresh after its target. That is the floor, not a backlog: nothing
-    /// is skipped past the two startup probes' one target each, and a
-    /// frame a refresh.
+    /// is skipped past the two startup probes' and the confirming probe's
+    /// one target each, and a frame a refresh.
     #[test]
     fn a_steady_floor_of_one_refresh_skips_nothing() {
         let mut sim = dell(600 * US);
@@ -1246,7 +1303,7 @@ mod tests {
                 counts.late_readings,
                 counts.replans
             ),
-            (0, 2, 0, 0)
+            (0, 3, 0, 0)
         );
         assert_eq!(counts.startup_probes, 2);
         assert_eq!((counts.given_up, counts.floor_changes), (0, 0));
@@ -1258,7 +1315,10 @@ mod tests {
             .enumerate()
             .filter(|(_, gap)| **gap != 1)
             .collect();
-        assert_eq!(other.len(), 2, "the startup probes: {other:?}");
+        // The startup probes, then the confirming one 0.25 s (41 refreshes)
+        // after the reading that ended them, and the readings' lag.
+        assert_eq!(other.len(), 3, "the probes: {other:?}");
+        assert_eq!(other[2].0 - other[1].0, 44, "{other:?}");
         assert!(other.iter().all(|(_, gap)| **gap == 2), "{other:?}");
         assert_eq!(sim.pacer.grid().period_ns(), DELL.period_ns);
     }
@@ -1377,8 +1437,9 @@ mod tests {
             let counts = sim.pacer.counts();
             let raised = u64::from(k < 3);
             assert_eq!(counts.floor_rises, raised, "k {k}: {counts:?}");
-            // The startup probes, and one more to bring a raised floor down.
-            assert_eq!(counts.probes, 2 + raised, "k {k}: {counts:?}");
+            // The startup probes, the confirming one, and one more to bring
+            // a raised floor down.
+            assert_eq!(counts.probes, 3 + raised, "k {k}: {counts:?}");
             assert_eq!(sim.pacer.floor(), Some(1), "k {k}");
             assert!(sim.last_late(150).iter().all(|&late| late == 1), "k {k}");
         }
@@ -1825,6 +1886,149 @@ mod tests {
         }
     }
 
+    /// The rest-then-move scene on 3 drawables, as the 2026-11-20 window's
+    /// `P3R-dell-r2` read it: the first burst comes after a rest, starts a
+    /// refresh deep, and a hold lands on each startup probe, so they read
+    /// no drain and leave a floor a refresh above the steady path. The
+    /// confirming probe drains it [`PROBE_FIRST_GAP`] on, and each burst
+    /// after a later rest is at the steady depth within drawables + 2
+    /// frames, its first frame landing a refresh deeper. Without that
+    /// probe nothing probes the floor again, and every burst runs a refresh
+    /// deep.
+    #[test]
+    fn a_queue_the_startup_probes_missed_is_drained_once() {
+        let mut sim = dell(600 * US);
+        let bound = DELL.drawables() as usize + 2;
+        sim.run(1);
+        sim.deliver(sim.now + 2_000 * MS);
+        sim.holds.push_back((0, 1));
+        sim.probe_holds.extend([(1, 1), (2, 1)]);
+        sim.run(330);
+        let counts = sim.pacer.counts();
+        let late: Vec<i64> = sim.readings.iter().map(|reading| reading.late).collect();
+        let case = format!("first burst: {late:?} {counts:?}");
+        assert!(
+            late[late.len() - 200..].iter().all(|&late| late == 1),
+            "{case}"
+        );
+        assert_eq!(counts.startup_probes, 2, "{case}");
+        assert_eq!(counts.probes, 3, "{case}");
+        let confirmed = sim.probed_at[2];
+        let first = sim.glasses.iter().position(|&glass| glass > confirmed);
+        let drained = first.expect(&case) + bound;
+        assert!(late[..drained].contains(&2), "{case}");
+        assert!(late[drained..].iter().all(|&late| late == 1), "{case}");
+        sim.idle_extra = vec![1];
+        for rest in 0..3 {
+            sim.deliver(sim.now + 100 * MS);
+            let from = sim.readings.len();
+            sim.after_idle(1_900 * MS);
+            sim.run(330);
+            let late: Vec<i64> = sim.readings[from..]
+                .iter()
+                .map(|reading| reading.late)
+                .collect();
+            let case = format!("rest {rest}: {late:?}");
+            let first = late.iter().position(|&late| late == 1).expect(&case);
+            assert!(first <= bound, "{case}");
+            assert!(late[first..].iter().all(|&late| late == 1), "{case}");
+        }
+        assert_eq!(
+            sim.pacer.counts().probes,
+            3,
+            "one confirming probe, no more"
+        );
+    }
+
+    /// The confirming probe is taken on a steady frame's reading only: over
+    /// frames 250 ms apart, each after idle, it decides nothing (a probe
+    /// due on one is dropped), and the next burst takes it on a steady
+    /// reading at the floor.
+    #[test]
+    fn the_confirming_probe_waits_for_a_steady_frame() {
+        let mut sim = dell(600 * US);
+        sim.run(20);
+        let startup = sim.pacer.counts();
+        assert_eq!(
+            (startup.startup_probes, startup.probes),
+            (2, 2),
+            "{startup:?}"
+        );
+        for _ in 0..12 {
+            sim.after_idle(250 * MS);
+        }
+        let idle = sim.pacer.counts();
+        assert_eq!((idle.probes, idle.dropped_after_idle), (2, 0), "{idle:?}");
+        let from = sim.starts.len();
+        sim.run(80);
+        let burst = sim.pacer.counts();
+        assert_eq!(
+            (burst.probes, burst.dropped_after_idle),
+            (3, 0),
+            "{burst:?}"
+        );
+        assert!(sim.last_late(10).iter().all(|&late| late == 1));
+        // Taken a quarter second into the burst, past its first holds.
+        let gaps = sim.target_gaps(from);
+        let probe = gaps.iter().position(|&gap| gap == 2).expect("the confirm");
+        let into = sim.starts[from + probe + 1].target_ns - sim.starts[from].target_ns;
+        assert!(into >= PROBE_FIRST_GAP.as_nanos() as u64, "{into} ns");
+    }
+
+    /// Bursts shorter than [`PROBE_FIRST_GAP`] never take the confirming
+    /// probe: it decides nothing and drops nothing, burst after burst.
+    #[test]
+    fn short_bursts_never_take_the_confirming_probe() {
+        let mut sim = dell(600 * US);
+        sim.run(20);
+        let before = sim.pacer.counts();
+        for _ in 0..20 {
+            sim.after_idle(400 * MS);
+            sim.run(2);
+        }
+        let after = sim.pacer.counts();
+        assert_eq!(after.probes, before.probes, "{after:?}");
+        assert_eq!(
+            after.dropped_after_idle, before.dropped_after_idle,
+            "{after:?}"
+        );
+    }
+
+    /// A confirming probe taken on a burst's last reading is dropped by the
+    /// frame after the rest that follows, and taken again a quarter second
+    /// into the next burst.
+    #[test]
+    fn a_dropped_confirming_probe_is_taken_again() {
+        let mut sim = dell(600 * US);
+        // Frames up to the one whose reading comes after the due time.
+        let mut frames = 0;
+        while !sim.pacer.confirm_at.is_some_and(|due| {
+            sim.starts
+                .last()
+                .is_some_and(|start| start.target_ns >= due)
+        }) {
+            assert!(frames < 1_000, "no confirming probe came due");
+            frames += 1;
+            sim.run(1);
+        }
+        assert_eq!(sim.pacer.counts().probes, 2);
+        // Its reading takes the confirm; the frame after the rest drops it.
+        sim.deliver(sim.now + 50 * MS);
+        let decided = sim.pacer.counts();
+        assert_eq!(decided.probes, 3);
+        sim.after_idle(400 * MS);
+        let dropped = sim.pacer.counts();
+        assert_eq!(dropped.dropped_after_idle, decided.dropped_after_idle + 1);
+        let from = sim.starts.len();
+        sim.run(80);
+        let counts = sim.pacer.counts();
+        assert_eq!(counts.probes, 4, "{counts:?}");
+        let gaps = sim.target_gaps(from);
+        assert_eq!(gaps.iter().filter(|&&gap| gap == 2).count(), 1, "{gaps:?}");
+        sim.run(400);
+        assert_eq!(sim.pacer.counts().probes, 4, "once applied, it is done");
+    }
+
     /// A reading more than [`FLOOR_SPAN`] after the newest keeps the floor
     /// before it, as read with it; one exactly [`FLOOR_SPAN`] after keeps
     /// nothing (the newest is still in the span), nor does one after a
@@ -1850,7 +2054,8 @@ mod tests {
 
     /// A startup queue of any depth drains: each startup probe that
     /// lowers the reading is followed by another, and two in a row that
-    /// change nothing end them. A queue d deep costs d + 2 probes.
+    /// change nothing end them. A queue d deep costs d + 2 startup probes,
+    /// and one more confirms the floor they leave.
     #[test]
     fn a_startup_queue_drains_however_deep() {
         for deep in 0..=3 {
@@ -1860,8 +2065,8 @@ mod tests {
             let counts = sim.pacer.counts();
             assert_eq!(sim.pacer.floor(), Some(1), "{deep} deep: {counts:?}");
             assert!(sim.last_late(300).iter().all(|&late| late == 1));
-            assert_eq!(counts.probes, deep + 2, "{deep} deep");
-            assert_eq!(counts.startup_probes, counts.probes);
+            assert_eq!(counts.startup_probes, deep + 2, "{deep} deep");
+            assert_eq!(counts.probes, counts.startup_probes + 1);
             assert_eq!((counts.skips, counts.floor_rises), (0, 0));
         }
     }
