@@ -26,20 +26,15 @@ impl PresentArg {
     }
 }
 
-/// How the first frame reaches the screen.
+/// How the first frame reaches the screen. In both, kui-host's window loop
+/// builds and presents it after the first not-occluded report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum FirstFrame {
-    /// As the old core: the window animates open; the first frame is built
-    /// and presented after the first not-occluded report.
+    /// The window animates open.
     AsNow,
-    /// As `as-now`, with the window's open animation off
+    /// The window's open animation is off
     /// (`NSWindowAnimationBehaviorNone`).
     AnimationOff,
-    /// The first frame is drawn before the window is shown and presented
-    /// right after `set_visible`, without waiting for the report. wgpu
-    /// acquires no drawable while the window server calls the window
-    /// occluded, so the present polls for the window to be visible.
-    PresentOnShow,
 }
 
 /// A window's content size in logical points, `WxH`.
@@ -93,7 +88,7 @@ pub struct Args {
     /// checked against `--display` (such a run must be refused).
     #[arg(long, hide = true)]
     pub place_on: Option<u32>,
-    /// How long the run lasts after its first frame.
+    /// How long the run lasts after the window shows.
     #[arg(long, default_value_t = 10.0)]
     pub seconds: f64,
     /// Where the frame file and the summary go
@@ -117,10 +112,6 @@ pub struct Args {
     /// How the first frame reaches the screen.
     #[arg(long, value_enum, default_value_t = FirstFrame::AsNow)]
     pub first_frame: FirstFrame,
-    /// Start each frame this many ms before the refresh after its tick,
-    /// instead of on the tick.
-    #[arg(long)]
-    pub lead_ms: Option<f64>,
     /// The compositor's reserve: a frame reaches a refresh when its present
     /// call is at least this many ms before it (its target is the first
     /// refresh at or after both its start and its present call plus this).
@@ -152,11 +143,6 @@ impl Args {
         if !(self.seconds > 0.0 && self.seconds <= 3600.0) {
             return Err(format!("--seconds {} is not in (0, 3600]", self.seconds));
         }
-        if let Some(lead) = self.lead_ms
-            && !(lead > 0.0 && lead < 50.0)
-        {
-            return Err(format!("--lead-ms {lead} is not in (0, 50)"));
-        }
         if !(0.0..50.0).contains(&self.reach_ms) {
             return Err(format!("--reach-ms {} is not in [0, 50)", self.reach_ms));
         }
@@ -177,10 +163,5 @@ impl Args {
     /// The reach, in ns.
     pub fn reach_ns(&self) -> u64 {
         (self.reach_ms * 1e6).round() as u64
-    }
-
-    /// The lead, in ns.
-    pub fn lead_ns(&self) -> Option<u64> {
-        self.lead_ms.map(|lead| (lead * 1e6).round() as u64)
     }
 }

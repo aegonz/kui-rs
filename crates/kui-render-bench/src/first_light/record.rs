@@ -107,8 +107,8 @@ pub struct FrameRecord {
     pub outcome: Outcome,
     /// The newest input it answers.
     pub input: Option<AnsweredInput>,
-    /// The render thread woke for the frame (a tick, or the first frame's
-    /// go signal).
+    /// The frame scheduler's step that produced the frame (the frame's
+    /// `FrameInfo::now`).
     pub dequeued_ns: u64,
     /// The frame's start: its inputs are taken from here on.
     pub produce_start_ns: u64,
@@ -131,11 +131,10 @@ pub struct FrameRecord {
     pub refresh_period_ns: Option<u64>,
     /// Refreshes between the target and the presented time, rounded.
     pub refreshes_after_target: Option<i64>,
-    /// The newest display-link tick's refresh at the frame's start.
+    /// The refresh that starts the frame's slot, on the display link's
+    /// grid (the frame's `FrameInfo::begin`).
     pub tick_ns: Option<u64>,
-    /// The drawable's `drawableID`.
-    pub drawable_id: Option<u64>,
-    /// Allocations the render thread made from the start to the present
+    /// Allocations the frame thread made from the start to the present
     /// call (the counting allocator's per-thread count).
     pub allocs: u64,
     /// Of them, the renderer's own (its `Own` region: zero per steady
@@ -164,7 +163,6 @@ impl FrameRecord {
             refresh_period_ns: None,
             refreshes_after_target: None,
             tick_ns: None,
-            drawable_id: None,
             allocs: 0,
             own_allocs: 0,
             bars: false,
@@ -289,19 +287,21 @@ pub fn presented_phase(presented: &[&FrameRecord]) -> Option<f64> {
     percentile(&mut phases, 0.5)
 }
 
-/// Land a presented reading on its frame: the newest of the last
-/// [`JOIN_WINDOW`] frames that presented drawable `drawable_id` and still
-/// waits for a reading. Whether one took it.
+/// Land a presented reading on frame `frame_id`. Whether it took it.
+///
+/// The frame must be among the last [`JOIN_WINDOW`] frames, presented, and
+/// still waiting for a reading. kui-host's window loop joins each reading
+/// to its frame by drawable; the demo receives the frame's id.
 pub fn join_presented(
     frames: &mut [FrameRecord],
-    drawable_id: u64,
+    frame_id: u64,
     presented_ns: Option<u64>,
 ) -> bool {
     let window = frames.len().saturating_sub(JOIN_WINDOW);
     let waiting = frames[window..]
         .iter_mut()
         .rev()
-        .find(|f| f.drawable_id == Some(drawable_id) && f.glass == Glass::NotArrived);
+        .find(|f| f.frame_id == frame_id && f.presented() && f.glass == Glass::NotArrived);
     waiting.map(|frame| frame.land(presented_ns)).is_some()
 }
 
@@ -607,19 +607,21 @@ pub struct Startup {
     /// The first not-occluded report.
     pub visible_ns: u64,
     /// The first frame's build and draw into the retained target began and
-    /// ended (before the show in the `present-on-show` arm).
+    /// ended.
     pub first_draw_start_ns: u64,
     pub first_drawn_ns: u64,
-    /// The first frame's start, acquire, present call and presented time.
+    /// The first frame's start; the first presented frame's acquire,
+    /// present call and presented time (the same frame unless its acquire
+    /// failed).
     pub first_start_ns: u64,
     pub first_acquired_ns: u64,
     pub first_present_called_ns: u64,
     pub first_presented_ns: u64,
     pub first_glass: Option<Glass>,
-    /// Acquires the first frame retried, 0.5 ms apart, while the window
-    /// was still occluded (wgpu-hal acquires nothing before the window
-    /// server calls the window visible).
-    pub first_occluded_polls: u32,
+    /// Frames built before the first presented one whose drawable acquire
+    /// failed: wgpu-hal acquires nothing before the window server calls
+    /// the window visible, and the window loop retries each period.
+    pub first_skipped: u32,
 }
 
 /// [`Startup`]'s spans in ms, each `None` when a stamp is missing.
@@ -629,9 +631,8 @@ pub struct StartupSpans {
     pub created_to_shown: Option<f64>,
     /// The surface on the layer and configured.
     pub created_to_surface_ready: Option<f64>,
-    /// The renderer, the target and the link made, the render thread
-    /// started (and in `present-on-show` the first draw done), the window
-    /// shown.
+    /// The renderer, the target and the link made, the frame thread
+    /// started, the window shown.
     pub surface_ready_to_shown: Option<f64>,
     pub shown_to_visible: Option<f64>,
     pub shown_to_first_start: Option<f64>,

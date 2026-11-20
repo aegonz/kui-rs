@@ -8,10 +8,11 @@
 //! - [`scene`]: the bars and the crosshair, and when the bars change.
 //! - [`placement`]: where the window goes, and whether a run stayed on the
 //!   display it named (a run that did not is refused).
-//! - `window` (feature `first-light`, macOS): the temporary raw winit host
-//!   that runs one arm and writes its files. It is not the host split: it
-//!   uses kui-host only for its clean pieces (the Metal layer's tap, the
-//!   event clock) and changes none of them.
+//! - `window` (feature `first-light`, macOS): the demo window on kui-host.
+//!   winit's main thread feeds kui-host's event channel, and kui-host's
+//!   window loop (`WindowLoop`) drives the demo's UI core on the window's
+//!   frame thread; the core writes the run's files. Until the new core
+//!   exists, the demo stands in for it as the loop's user.
 
 pub mod args;
 pub mod placement;
