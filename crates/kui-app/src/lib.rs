@@ -20,7 +20,9 @@
 
 mod window;
 
-pub use window::{Blit, Build, CELLS, Content, CoreWindow, Drawing, Viewport, content};
+pub use window::{
+    Blit, Build, CELLS, Content, CoreWindow, Drawing, RESYNC_ASKS, Viewport, content,
+};
 
 #[cfg(feature = "testing")]
 pub mod testing;

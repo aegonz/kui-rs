@@ -17,6 +17,12 @@ use kui_render::{DeviceShared, RetainedTarget, WindowConfig, WindowRenderer};
 /// Off-thread cells a window's change set holds at once.
 pub const CELLS: usize = 1024;
 
+/// Frames in a row a window asks for while its renderer asks for FULL.
+///
+/// Past them it asks for none until a frame applies with no request, so a
+/// renderer that never settles costs no frame every refresh.
+pub const RESYNC_ASKS: u32 = 3;
+
 /// The node table's room before it allocates.
 const NODES: usize = 4096;
 const ROWS: usize = 4096;
@@ -48,9 +54,13 @@ pub struct Viewport {
 /// thread.
 pub trait Content: Send + 'static {
     /// Build one frame: read cells through `frame`, change the node table,
-    /// count the work, and write the frame's records into its delta (a
-    /// FULL delta when [`Build::full`]). Returns whether the frame shows
-    /// anything new; `false` presents nothing.
+    /// count the work, and write the frame's records into its delta.
+    /// Returns whether the frame shows anything new; `false` presents
+    /// nothing.
+    ///
+    /// When [`Build::full`] is true the content must write a FULL delta
+    /// (everything it shows) and return `true`: the renderer waits for it,
+    /// and until a shown frame answers, the glass keeps its last picture.
     fn build(&mut self, frame: &mut Build<'_>) -> bool;
 }
 
@@ -237,13 +247,13 @@ pub struct CoreWindow<C> {
     /// The renderer asked for a FULL delta: the loop is asked for one
     /// frame ([`UiCore::next_wake`]).
     resync: bool,
+    /// Frames in a row whose apply or render asked for a FULL delta.
+    resync_run: u32,
     /// The loop asked for a frame the content knows nothing of (a redraw,
     /// a resize, an un-occlusion, a failed acquire's retry): the next
     /// build presents the retained target even when the content shows
     /// nothing new.
     repaint_owed: bool,
-    /// The window is covered: only its un-occlusion owes a repaint.
-    occluded: bool,
     builds: u64,
     clean: u64,
 }
@@ -275,8 +285,8 @@ impl<C: Content> CoreWindow<C> {
             edited: false,
             full: true,
             resync: false,
+            resync_run: 0,
             repaint_owed: false,
-            occluded: false,
             builds: 0,
             clean: 0,
         }
@@ -378,7 +388,8 @@ impl<C: Content> CoreWindow<C> {
         if shown {
             self.full = resync;
         }
-        self.resync = resync;
+        self.resync_run = if resync { self.resync_run + 1 } else { 0 };
+        self.resync = resync && self.resync_run <= RESYNC_ASKS;
         self.delta.reset();
         self.changed.clear();
         self.builds += 1;
@@ -386,7 +397,9 @@ impl<C: Content> CoreWindow<C> {
             self.clean += 1;
         }
         // An owed repaint presents the target as it is: nothing to apply.
-        shown || std::mem::take(&mut self.repaint_owed)
+        // A shown frame pays it too.
+        let owed = std::mem::take(&mut self.repaint_owed);
+        shown || owed
     }
 }
 
@@ -398,24 +411,23 @@ where
     /// Window events change no content yet: the scheduler times input
     /// itself, and the window keeps its size and hit-tests nothing. The
     /// events the loop answers with a frame (a redraw, a resize, an
-    /// un-occlusion) owe a repaint of the retained target.
+    /// un-occlusion) owe a repaint of the retained target. Every
+    /// un-occlusion owes one, whatever the window knew of its cover: one
+    /// the loop already knew of asks for no frame, and the next frame
+    /// presents once more than it needed to.
     fn event(&mut self, event: &WindowEvent, _now: Instant) -> bool {
         match *event {
             WindowEvent::RedrawRequested
             | WindowEvent::Resized { .. }
-            | WindowEvent::ScaleFactorChanged { .. } => self.repaint_owed = true,
-            WindowEvent::Occluded { occluded } => {
-                if self.occluded && !occluded {
-                    self.repaint_owed = true;
-                }
-                self.occluded = occluded;
-            }
+            | WindowEvent::ScaleFactorChanged { .. }
+            | WindowEvent::Occluded { occluded: false } => self.repaint_owed = true,
             _ => {}
         }
         false
     }
 
-    /// One frame while the renderer waits for a FULL delta.
+    /// One frame while the renderer waits for a FULL delta, for at most
+    /// [`RESYNC_ASKS`] frames in a row.
     fn next_wake(&mut self, _now: Instant) -> ControlFlow {
         if self.resync {
             ControlFlow::Continue
