@@ -10,7 +10,7 @@
 //! - [`node`], [`handle`] and [`slots`]: the node table, handles and child
 //!   slots (S3);
 //! - [`visits`]: the visit counts the headless harness holds a frame's
-//!   work to (S-H).
+//!   work to.
 
 pub mod cells;
 pub mod handle;

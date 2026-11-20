@@ -1,5 +1,5 @@
-//! A5's oracle: incremental equals fresh, and three planted bugs are
-//! caught by the checks they break.
+//! The incremental oracle: incremental equals fresh, and three planted
+//! bugs are caught by the checks they break.
 
 use kui_app::testing::incremental::{self, Check, Failure, Run};
 use kui_core::node::Mutant;
@@ -38,8 +38,15 @@ fn hunt(mutant: Mutant) -> Failure {
 #[test]
 fn an_unmount_that_leaves_a_child_mounted_is_caught() {
     let failure = hunt(Mutant::UnmountLeavesChild);
-    assert!(failure.failed(Check::Reachable), "{failure}");
-    assert!(failure.failed(Check::UnmountReport), "{failure}");
+    for check in [
+        Check::Structure,
+        Check::UnmountReport,
+        Check::Reachable,
+        Check::Totals,
+        Check::Fresh,
+    ] {
+        assert!(failure.failed(check), "{check:?}: {failure}");
+    }
 }
 
 #[test]

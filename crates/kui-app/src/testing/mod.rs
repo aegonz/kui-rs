@@ -1,4 +1,4 @@
-//! The new core's headless harness (`testing`; S-H, HA1-HA6).
+//! The new core's headless harness (`testing`).
 //!
 //! A [`Harness`] steps a [`crate::CoreWindow`] through kui-host's real
 //! window loop ([`kui_host::app::headless::HeadlessLoop`]: the loop's own
@@ -14,16 +14,16 @@
 //!   for one, as ingest does.
 //! - [`Harness::step`] runs one refresh and returns its [`Step`]: frames
 //!   presented, builds, clean builds, visits and allocations.
-//! - The floors (HA6) are one line each: [`Harness::assert_idle`],
+//! - The floors are one line each: [`Harness::assert_idle`],
 //!   [`Harness::assert_clean`], [`Harness::assert_no_allocs`] and
 //!   [`Harness::assert_visits`].
-//! - [`incremental`] is A5's oracle: incremental equals fresh.
+//! - [`incremental`] is the oracle: incremental equals fresh.
 //!
 //! Text is deterministic: [`font_library`] is the bundled IBM Plex Sans
 //! alone, with no host font, one library per process.
 //!
-//! The loop runs on the scheduler's slots, unpaced; a paced harness
-//! follows PACE-4.
+//! The loop runs on the scheduler's slots, unpaced; the harness steps no
+//! paced loop yet.
 
 use std::sync::{Arc, OnceLock};
 

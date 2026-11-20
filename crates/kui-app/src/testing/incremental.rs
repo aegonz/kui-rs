@@ -1,4 +1,4 @@
-//! A5's oracle: incremental equals fresh.
+//! The incremental oracle: incremental equals fresh.
 //!
 //! A seeded run draws ops ([`Op`]) in batches of 1 to 8 and applies each
 //! to two sides: the [`Reference`], a spec model of plain vectors, and a
@@ -15,7 +15,14 @@
 //!   disjoint, and the reserve totals, live rows and node count match.
 //!
 //! Every `fresh_every` steps a fresh window is built from the model and
-//! its projection must equal the live one.
+//! its projection must equal the live one. Today that check adds no power
+//! of its own: both sides are already held to the model every step, and
+//! every projected field is one the model computes. It earns its place
+//! when the phases add derived state the model does not hold.
+//!
+//! Three checks have no planted bug that trips them yet: `RowsDisjoint`,
+//! `Refused` and `Frames`. The table's largest reserve, its retired ids
+//! and rows, and the nodes' lanes are not compared.
 //!
 //! **Growing it.** A new op kind is a variant of [`Op`], a draw function
 //! and a line in the draw table. A new kind of state is one verb in

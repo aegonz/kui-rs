@@ -4,8 +4,8 @@
 //! joins them. Read from `cargo metadata` over normal (not dev or build)
 //! edges, by package id, so two versions of one crate are two nodes.
 //!
-//! Also: only a dev-dependency turns on `kui-core`'s `mutants` feature
-//! (S-H), so no build that ships can carry a planted bug.
+//! Also: only a dev-dependency turns on `kui-core`'s `mutants` feature, so
+//! no build that ships can carry a planted bug.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
