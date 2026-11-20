@@ -288,6 +288,22 @@ pub struct LatchPoint {
     pub reserve: Duration,
 }
 
+/// A frame a pacer ([`crate::Pacer`]) started, for
+/// [`FrameScheduler::produce_paced`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PacedFrame {
+    /// The refresh it targets.
+    pub target: Instant,
+    /// When its present call goes: the target less the reserve m.
+    pub call: Instant,
+    /// The pacer's refresh period.
+    pub period: Duration,
+    /// The host's estimate of its work from its start to its present call.
+    pub work: Duration,
+    /// The reserve m it is called with (a negative m reads as zero).
+    pub reserve: Duration,
+}
+
 /// What a [`Decision::WaitUntil`] waits for ([`FrameScheduler::wait_cause`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaitCause {
@@ -874,13 +890,71 @@ impl FrameScheduler {
         }
     }
 
+    /// Under a pacer ([`crate::Pacer`]), which times every frame: when the
+    /// pending demand wants one. `None` when nothing is pending or the
+    /// window is occluded (the host idles); `now` for the initial frame, a
+    /// geometry change, input, content demand and a registration that
+    /// continues; a registration's own deadline when that is all that is
+    /// pending. The slot grid, L(k) and the input rule play no part: the
+    /// pacer starts a frame as late as its target refresh allows, so every
+    /// frame takes the newest input there is.
+    pub fn paced_due(&self, now: Instant) -> Option<Instant> {
+        if self.activity.occluded || !self.has_pending() {
+            return None;
+        }
+        if self.initial || self.geometry || self.input.is_some() || !self.content.is_empty() {
+            return Some(now);
+        }
+        match self.registrations {
+            ControlFlow::Continue => Some(now),
+            ControlFlow::WaitUntil(at) => Some(at),
+            ControlFlow::Break => None,
+        }
+    }
+
+    /// Produce the frame a pacer started at `now`: it takes every pending
+    /// demand, as a frame from [`Self::step`] does, and is labelled with
+    /// the slot containing `now`. Its target and deadline are the pacer's
+    /// target refresh and present call, its period the pacer's, and its
+    /// latch point the start the pacer planned (the call less the work
+    /// estimate). Report `Completed` after it as after any `Produce`.
+    pub fn produce_paced(&mut self, now: Instant, frame: PacedFrame) -> Produce {
+        self.outstanding = None;
+        let mut slot = self.slot_at(now);
+        slot.period = frame.period;
+        let latch = LatchPoint {
+            at: frame.call.checked_sub(frame.work).unwrap_or(now),
+            estimate: frame.work,
+            reserve: frame.reserve,
+        };
+        let begin = frame.target.checked_sub(frame.period).unwrap_or(now);
+        let mut produce = self.produce_into(slot, now, frame.target, frame.call, latch);
+        produce.info.begin = begin;
+        produce.info.now = now;
+        produce
+    }
+
     fn produce(&mut self, slot: Slot, now: Instant) -> Produce {
-        let kind = self.kind();
-        let period = slot.period;
         let target = slot.target();
         let deadline = target
             .checked_sub(self.config.latch_reserve)
             .map_or(slot.begin, |d| d.max(slot.begin));
+        let latch = self.latch_of(slot);
+        self.produce_into(slot, now, target, deadline, latch)
+    }
+
+    /// Take the pending demand into a frame of `slot`, aimed at `target`
+    /// with its present deadline `deadline`.
+    fn produce_into(
+        &mut self,
+        slot: Slot,
+        now: Instant,
+        target: Instant,
+        deadline: Instant,
+        latch: LatchPoint,
+    ) -> Produce {
+        let kind = self.kind();
+        let period = slot.period;
         self.outstanding = Some(Outstanding {
             previous: self.produced,
             previous_since_tick: self.produced_since_tick,
@@ -913,7 +987,7 @@ impl FrameScheduler {
                 kind,
             },
             budget: self.budgets.ui,
-            latch: self.latch_of(slot),
+            latch,
         }
     }
 
@@ -2198,5 +2272,97 @@ mod tests {
             pointer: false,
         });
         assert_eq!(s.step(taken), Decision::WaitUntil(v + T * 2));
+    }
+
+    /// Under a pacer: a frame is due at once for any demand but a waiting
+    /// registration, at that registration's deadline for it alone, and
+    /// never while nothing is pending or the window is occluded. The input
+    /// rule's wait for a pointer's successor plays no part.
+    #[test]
+    fn a_paced_frame_is_due_at_once_for_demand_and_at_a_registrations_deadline() {
+        let mut s = scheduler();
+        let t0 = Instant::now();
+        assert_eq!(s.paced_due(t0), Some(t0), "the initial frame");
+        let frame = s.produce_paced(t0, paced(t0));
+        s.observe(SchedulerEvent::Completed { published: Some(1) });
+        assert_eq!(frame.info.kind, FrameKind::Initial);
+        assert_eq!(s.paced_due(t0), None, "nothing pending");
+        let later = t0 + T * 4;
+        s.observe(SchedulerEvent::Registrations(ControlFlow::WaitUntil(later)));
+        assert_eq!(s.paced_due(t0), Some(later), "the registration's deadline");
+        // A fast pointer would late-latch at L(k) under `step`; paced, its
+        // frame is due at once.
+        for i in 1..=3 {
+            let at = t0 + T / 4 * i;
+            s.observe(SchedulerEvent::Input {
+                at,
+                received: at,
+                pointer: true,
+            });
+        }
+        let now = t0 + T;
+        assert_eq!(s.paced_due(now), Some(now));
+        s.observe(SchedulerEvent::Activity(ActivityState {
+            occluded: true,
+            ..ActivityState::ACTIVE
+        }));
+        assert_eq!(s.paced_due(now), None, "an occluded window idles");
+        s.observe(SchedulerEvent::Registrations(ControlFlow::Continue));
+        s.observe(SchedulerEvent::Activity(ActivityState::ACTIVE));
+        assert_eq!(s.paced_due(now), Some(now), "a registration that continues");
+    }
+
+    /// A paced frame takes every pending demand, carries the pacer's target,
+    /// call and period, and its latch point is the start the pacer planned.
+    #[test]
+    fn a_paced_frame_carries_the_pacers_plan_and_takes_the_demand() {
+        let mut s = scheduler();
+        let t0 = Instant::now();
+        s.produce_paced(t0, paced(t0));
+        s.observe(SchedulerEvent::Completed { published: Some(1) });
+        let at = t0 + T + T / 3;
+        s.observe(SchedulerEvent::Input {
+            at,
+            received: at,
+            pointer: true,
+        });
+        s.observe(SchedulerEvent::Demand(FrameDemand::from(Lane::Paint)));
+        let plan = paced(at);
+        let frame = s.produce_paced(at, plan);
+        assert_eq!(
+            (frame.info.target, frame.info.deadline, frame.info.period),
+            (plan.target, plan.call, plan.period)
+        );
+        assert_eq!(frame.info.begin, plan.target - plan.period);
+        assert_eq!(frame.info.now, at);
+        assert_eq!(frame.info.kind, FrameKind::Input);
+        assert_eq!(
+            frame.latch,
+            super::LatchPoint {
+                at: plan.call - plan.work,
+                estimate: plan.work,
+                reserve: plan.reserve,
+            }
+        );
+        s.observe(SchedulerEvent::Completed { published: Some(2) });
+        assert_eq!(
+            s.paced_due(at),
+            None,
+            "the frame took the input and the paint"
+        );
+        assert!(!s.has_pending());
+    }
+
+    /// A pacer's plan for a frame started at `now`: two refreshes on, called
+    /// 1.5 ms before, after 1 ms of work.
+    fn paced(now: Instant) -> super::PacedFrame {
+        let target = now + T * 2;
+        super::PacedFrame {
+            target,
+            call: target - Duration::from_micros(1_500),
+            period: Duration::from_nanos(6_060_606),
+            work: Duration::from_millis(1),
+            reserve: Duration::from_micros(1_500),
+        }
     }
 }

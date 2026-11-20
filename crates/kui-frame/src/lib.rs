@@ -116,8 +116,8 @@ pub use reserve::{
     ReserveEntry, ReserveKey, ReserveReport, UNMEASURED_RESERVE_FLOOR, reserve_floor,
 };
 pub use scheduler::{
-    Decision, FrameScheduler, InputRule, LatchPoint, Presented, Produce, SchedulerConfig,
-    SchedulerEvent, WaitCause,
+    Decision, FrameScheduler, InputRule, LatchPoint, PacedFrame, Presented, Produce,
+    SchedulerConfig, SchedulerEvent, WaitCause,
 };
 pub use vsync::{DeadlineGrid, LinkSink, LinkTick, TickArrival, VsyncKind, VsyncSource};
 #[cfg(feature = "testing")]

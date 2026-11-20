@@ -2,7 +2,8 @@
 //!
 //! One public enum names what a slot ended as, for the counters CA9'
 //! reports and for the render thread's recovery policy. The design's
-//! twelve outcomes plus `Occluded`, which V1 already reports. The counts are
+//! twelve outcomes plus `Occluded`, which V1 already reports, and
+//! `NotVsynced`, the never-tear refusal (F-110). The counts are
 //! not a partition of slots: `WaitedForLatch` is counted beside the
 //! frame's own outcome, and `SkippedMissed` is the link-slot accountant's.
 
@@ -48,11 +49,16 @@ pub enum SlotOutcome {
     /// The OS reports the window as not visible, so nothing was presented.
     /// Un-occlusion re-renders with full damage.
     Occluded,
+    /// The surface's layer did not read display sync on after its last
+    /// configure, so the frame was not presented: KUI never tears (owner
+    /// decision 2026-11-19). Not transient: only a configure that reads it
+    /// on again lifts the refusal.
+    NotVsynced,
 }
 
 impl SlotOutcome {
     /// Every outcome, in index order.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Produced,
         Self::Clean,
         Self::SkippedMissed,
@@ -66,6 +72,7 @@ impl SlotOutcome {
         Self::DeviceLost,
         Self::Resynced,
         Self::Occluded,
+        Self::NotVsynced,
     ];
 
     /// Whether a re-produce can succeed: the surface and acquire failures.
@@ -99,6 +106,7 @@ impl SlotOutcome {
             Self::DeviceLost => "DeviceLost",
             Self::Resynced => "Resynced",
             Self::Occluded => "Occluded",
+            Self::NotVsynced => "NotVsynced",
         }
     }
 }
@@ -106,7 +114,7 @@ impl SlotOutcome {
 /// A count per [`SlotOutcome`]. Serializes as a map from the variant's name
 /// to its count, every outcome present.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SlotOutcomeCounts([u64; 13]);
+pub struct SlotOutcomeCounts([u64; SlotOutcome::ALL.len()]);
 
 impl SlotOutcomeCounts {
     /// The count of `outcome`.
@@ -140,7 +148,7 @@ mod tests {
         for (index, outcome) in SlotOutcome::ALL.iter().enumerate() {
             assert_eq!(outcome.index(), index, "{outcome:?}");
         }
-        assert_eq!(SlotOutcome::ALL.len(), 13);
+        assert_eq!(SlotOutcome::ALL.len(), 14);
     }
 
     #[test]

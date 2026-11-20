@@ -997,7 +997,7 @@ mod tests {
         counts.add(SlotOutcome::Replaced, 3);
         let json = serde_json::to_value(counts).expect("counts serialize");
         let map = json.as_object().expect("a map");
-        assert_eq!(map.len(), 13);
+        assert_eq!(map.len(), SlotOutcome::ALL.len(), "one key a variant");
         assert_eq!(map["Replaced"], 3);
         assert_eq!(map["Produced"], 0);
     }
