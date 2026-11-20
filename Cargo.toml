@@ -3,23 +3,7 @@ members = ["crates/*"]
 # vendor/ holds third-party packages patched in below; they are not KUI code.
 # Excluded, they never become members (a path dependency on one would
 # otherwise make it one), so workspace fmt, clippy and lints never reach them.
-# The old core and the crates that need it leave the workspace at the
-# cut-over (HC-2) and are deleted a few commits later; until then they are
-# excluded here.
-exclude = [
-    "vendor",
-    "crates/kui",
-    "crates/kui-calendar",
-    "crates/kui-canary",
-    "crates/kui-coordination",
-    "crates/kui-dashboard",
-    "crates/kui-devtools",
-    "crates/kui-macros",
-    "crates/kui-perf-harness",
-    "crates/kui-table",
-    "crates/kui-test",
-    "examples/widget-clock",
-]
+exclude = ["vendor"]
 resolver = "3"
 
 [workspace.package]

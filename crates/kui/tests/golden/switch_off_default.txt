@@ -1,3 +1,0 @@
-rect [0.00,0.00 80.00x40.00] fill=#313244ff stroke=#6c7086ff@1.00 radii=20.00
-shadow [3.00,3.00 34.00x34.00] blur=0.00 color=#11111b4d
-rect [3.00,3.00 34.00x34.00] fill=#cdd6f4ff stroke=#11111b66@1.00 radii=17.00

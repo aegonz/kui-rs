@@ -1396,9 +1396,9 @@ mod tests {
         assert_eq!(first.is_some(), last.is_some());
     }
 
-    /// The deterministic face kui-test bundles, so this test scans one face
+    /// The deterministic face this crate's tests bundle (`fonts/`), so this test scans one face
     /// rather than the host's system fonts.
-    const TUFFY: &[u8] = include_bytes!("../../kui-test/fonts/Tuffy.ttf");
+    const TUFFY: &[u8] = include_bytes!("../fonts/Tuffy.ttf");
 
     /// Shaping in a style the text system has not matched counts one
     /// scan; a font load clears cosmic's match cache, so the next shape in

@@ -76,8 +76,8 @@ fn a_style_clone_allocates_nothing() {
     );
 }
 
-/// The deterministic face kui-test bundles.
-const TUFFY: &[u8] = include_bytes!("../../kui-test/fonts/Tuffy.ttf");
+/// The deterministic face this crate's tests bundle (`fonts/`).
+const TUFFY: &[u8] = include_bytes!("../fonts/Tuffy.ttf");
 
 #[test]
 fn an_engine_hit_allocates_nothing() {
