@@ -16,7 +16,8 @@ permissions:
 
 env:
   RUST_TOOLCHAIN: 1.96.0
-  KUI_SELECTED_FRAMEWORK_FILTER: ^frame_steady_state/(virtual_grid|table)/
+  # The committed baseline's rows: the renderer's (`render_alloc`).
+  KUI_SELECTED_FRAMEWORK_FILTER: ^render/
 
 concurrency:
   group: kui-dedicated-perfcheck
@@ -38,7 +39,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          transcript="$RUNNER_TEMP/kui-table-grid-perfcheck.txt"
+          transcript="$RUNNER_TEMP/kui-perfcheck.txt"
           : > "$transcript"
           for name in \
             KUI_EXPECTED_RUNNER_NAME \
@@ -95,7 +96,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          transcript="$RUNNER_TEMP/kui-table-grid-perfcheck.txt"
+          transcript="$RUNNER_TEMP/kui-perfcheck.txt"
           actual_rust=$(rustc --version | awk '{print $2}')
           if [ "$actual_rust" != "$RUST_TOOLCHAIN" ]; then
             printf 'Rust mismatch: actual=%s expected=%s\n' \
@@ -126,7 +127,7 @@ jobs:
           cargo run --locked -p kui-perfcheck --release -- \
             --filter "$KUI_SELECTED_FRAMEWORK_FILTER" \
             --update-baseline \
-            2>&1 | tee -a "$RUNNER_TEMP/kui-table-grid-perfcheck.txt"
+            2>&1 | tee -a "$RUNNER_TEMP/kui-perfcheck.txt"
 
       - name: Verify exact calibrated baseline registry
         shell: bash
@@ -135,7 +136,7 @@ jobs:
           cargo run --locked -p kui-perfcheck --release -- verify-baseline \
             --filter "$KUI_SELECTED_FRAMEWORK_FILTER" \
             --require-timing-identity \
-            2>&1 | tee -a "$RUNNER_TEMP/kui-table-grid-perfcheck.txt"
+            2>&1 | tee -a "$RUNNER_TEMP/kui-perfcheck.txt"
 
       - name: Run read-only stable performance validation
         shell: bash
@@ -143,14 +144,14 @@ jobs:
           set -o pipefail
           cargo run --locked -p kui-perfcheck --release -- \
             --filter "$KUI_SELECTED_FRAMEWORK_FILTER" \
-            2>&1 | tee -a "$RUNNER_TEMP/kui-table-grid-perfcheck.txt"
+            2>&1 | tee -a "$RUNNER_TEMP/kui-perfcheck.txt"
 
       - name: Verify repository inputs were not mutated
         if: ${{ always() && (github.event_name != 'workflow_dispatch' || !inputs.seed_baseline) }}
         shell: bash
         run: |
           set -euo pipefail
-          transcript="$RUNNER_TEMP/kui-table-grid-perfcheck.txt"
+          transcript="$RUNNER_TEMP/kui-perfcheck.txt"
           shasum -a 256 -c "$RUNNER_TEMP/Cargo.lock.before" | tee -a "$transcript"
           shasum -a 256 -c "$RUNNER_TEMP/baseline.json.before" | tee -a "$transcript"
           git diff --exit-code -- Cargo.lock crates/kui-perfcheck/baseline.json \
@@ -161,7 +162,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          transcript="$RUNNER_TEMP/kui-table-grid-perfcheck.txt"
+          transcript="$RUNNER_TEMP/kui-perfcheck.txt"
           shasum -a 256 -c "$RUNNER_TEMP/Cargo.lock.before" | tee -a "$transcript"
           git diff --exit-code -- . ':(exclude)crates/kui-perfcheck/baseline.json' \
             | tee -a "$transcript"
@@ -171,15 +172,15 @@ jobs:
           fi
           test -s crates/kui-perfcheck/baseline.json
           cp crates/kui-perfcheck/baseline.json \
-            "$RUNNER_TEMP/kui-table-grid-baseline.json"
+            "$RUNNER_TEMP/kui-baseline.json"
 
       - name: Upload complete perfcheck evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: kui-table-grid-perfcheck-${{ github.sha }}
+          name: kui-perfcheck-${{ github.sha }}
           path: |
-            ${{ runner.temp }}/kui-table-grid-perfcheck.txt
-            ${{ runner.temp }}/kui-table-grid-baseline.json
+            ${{ runner.temp }}/kui-perfcheck.txt
+            ${{ runner.temp }}/kui-baseline.json
           if-no-files-found: error
           retention-days: 30
