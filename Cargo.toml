@@ -15,6 +15,7 @@ repository = "https://github.com/aegonz/kui-rs"
 publish = false
 
 [workspace.dependencies]
+kui-app = { path = "crates/kui-app" }
 kui-counters = { path = "crates/kui-counters" }
 kui-core = { path = "crates/kui-core" }
 kui-frame = { path = "crates/kui-frame" }

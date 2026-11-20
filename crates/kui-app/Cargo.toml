@@ -1,0 +1,47 @@
+[package]
+name = "kui-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "KUI's new core in a window: the UI core a kui-core window runs, and its headless harness (`testing`)"
+license.workspace = true
+repository.workspace = true
+keywords = ["gui", "testing", "kui"]
+categories = ["gui"]
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# The headless harness (`kui_app::testing`): a window stepped one refresh at
+# a time through kui-host's window loop on a scripted clock, its floors, the
+# incremental oracle and the bundled font.
+testing = ["kui-host/testing", "dep:kui-counters", "dep:kui-text", "kui-text/testing"]
+# Frame-timing records in the harness's own timings hub (kui-host's
+# `metrics`).
+metrics = ["kui-host/metrics"]
+
+[dependencies]
+kui-core.workspace = true
+kui-host.workspace = true
+kui-records.workspace = true
+kui-render.workspace = true
+wgpu.workspace = true
+# The floors' allocation counts (`testing`).
+kui-counters = { workspace = true, optional = true }
+# The bundled face (`testing`).
+kui-text = { workspace = true, optional = true }
+
+[dev-dependencies]
+# The tests run the harness.
+kui-app = { path = ".", features = ["testing"] }
+# The oracle's own tests plant bugs on the table they check. Only this
+# dev-dependency may turn `mutants` on (kui-core's `tests/dependency_gate.rs`).
+kui-core = { workspace = true, features = ["mutants"] }
+# The F-30 test reads the harness hub's frame records.
+kui-frame.workspace = true
+# The pixel oracle the harness's frames are judged against.
+kui-oracle.workspace = true
+kui-types.workspace = true
+image.workspace = true
