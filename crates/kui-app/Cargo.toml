@@ -24,6 +24,8 @@ metrics = ["kui-host/metrics"]
 
 [dependencies]
 kui-core.workspace = true
+# The loop's control flow and slot outcomes, which the UI core answers.
+kui-frame.workspace = true
 kui-host.workspace = true
 kui-records.workspace = true
 kui-render.workspace = true
@@ -39,8 +41,6 @@ kui-app = { path = ".", features = ["testing"] }
 # The oracle's own tests plant bugs on the table they check. Only this
 # dev-dependency may turn `mutants` on (kui-core's `tests/dependency_gate.rs`).
 kui-core = { workspace = true, features = ["mutants"] }
-# The F-30 test reads the harness hub's frame records.
-kui-frame.workspace = true
 # The pixel oracle the harness's frames are judged against.
 kui-oracle.workspace = true
 kui-types.workspace = true

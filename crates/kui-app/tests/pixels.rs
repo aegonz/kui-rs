@@ -25,6 +25,11 @@ const TILES: usize = 4;
 struct Tiles {
     colors: [Color; TILES],
     drawn: [Option<Color>; TILES],
+    /// The next frame's delta is marked overflowed, as a fold past its
+    /// budget marks it.
+    overflow: bool,
+    /// FULL frames written.
+    fulls: u32,
 }
 
 impl Tiles {
@@ -37,6 +42,8 @@ impl Tiles {
                 Color::rgb(240, 200, 20),
             ],
             drawn: [None; TILES],
+            overflow: false,
+            fulls: 0,
         }
     }
 
@@ -77,8 +84,12 @@ impl Content for Tiles {
         let scale = frame.viewport().scale;
         let delta = frame.delta();
         if full {
+            self.fulls += 1;
             delta.flags.insert(DeltaFlags::FULL);
             delta.write_row(PropId::new(0, 0).expect("row 0"), root_row(scale));
+        }
+        if std::mem::take(&mut self.overflow) {
+            delta.flags.insert(DeltaFlags::OVERFLOWED);
         }
         let mut wrote = false;
         for index in 0..TILES {
@@ -138,6 +149,26 @@ fn the_harness_draws_what_the_oracle_draws() {
     let step = harness.step();
     assert_eq!((step.builds, step.frames), (1, 1), "{step:?}");
     assert_matches_the_oracle(&harness);
+}
+
+/// The renderer draws nothing of an overflowed delta and asks for a FULL
+/// one: the window builds it in the next refresh, unasked, and draws what
+/// the oracle draws.
+#[test]
+fn an_overflowed_delta_is_answered_by_a_full_frame() {
+    let mut harness = Harness::new(Env::PANEL.with_pixels(), Tiles::new());
+    assert_eq!(harness.core().content().fulls, 1);
+    harness.edit(|core| {
+        let tiles = core.content_mut();
+        tiles.colors[0] = Color::rgb(250, 250, 250);
+        tiles.overflow = true;
+    });
+    assert_eq!(harness.step().builds, 1);
+    let step = harness.step();
+    assert_eq!((step.builds, step.frames), (1, 1), "{step:?}");
+    assert_eq!(harness.core().content().fulls, 2, "the answer is FULL");
+    assert_matches_the_oracle(&harness);
+    assert_eq!(harness.steps(30).builds, 0, "then nothing");
 }
 
 #[test]
