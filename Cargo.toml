@@ -1,9 +1,25 @@
 [workspace]
-members = ["crates/*", "examples/widget-clock"]
+members = ["crates/*"]
 # vendor/ holds third-party packages patched in below; they are not KUI code.
 # Excluded, they never become members (a path dependency on one would
 # otherwise make it one), so workspace fmt, clippy and lints never reach them.
-exclude = ["vendor"]
+# The old core and the crates that need it leave the workspace at the
+# cut-over (HC-2) and are deleted a few commits later; until then they are
+# excluded here.
+exclude = [
+    "vendor",
+    "crates/kui",
+    "crates/kui-calendar",
+    "crates/kui-canary",
+    "crates/kui-coordination",
+    "crates/kui-dashboard",
+    "crates/kui-devtools",
+    "crates/kui-macros",
+    "crates/kui-perf-harness",
+    "crates/kui-table",
+    "crates/kui-test",
+    "examples/widget-clock",
+]
 resolver = "3"
 
 [workspace.package]
@@ -15,86 +31,40 @@ repository = "https://github.com/aegonz/kui-rs"
 publish = false
 
 [workspace.dependencies]
-arc-swap = "1"
-kui = { path = "crates/kui" }
-kui-calendar = { path = "crates/kui-calendar" }
-kui-coordination = { path = "crates/kui-coordination" }
 kui-counters = { path = "crates/kui-counters" }
-kui-dashboard = { path = "crates/kui-dashboard" }
 kui-frame = { path = "crates/kui-frame" }
 kui-host = { path = "crates/kui-host" }
-kui-macros = { path = "crates/kui-macros" }
 kui-oracle = { path = "crates/kui-oracle" }
 kui-records = { path = "crates/kui-records" }
 kui-render = { path = "crates/kui-render" }
-kui-test = { path = "crates/kui-test" }
 kui-text = { path = "crates/kui-text" }
 kui-types = { path = "crates/kui-types" }
 kui-perf-schema = { path = "crates/kui-perf-schema" }
 winit = "0.30"
-accesskit = "0.25"
-accesskit_winit = "0.34"
-accesskit_consumer = "0.39"
 image = { version = "0.25", default-features = false, features = ["png"] }
 arboard = { version = "3", features = ["image-data"] }
 wgpu = "30"
 # kui-records' layout test parses its WGSL with the naga that wgpu 30 uses.
 naga = "=30.0.2"
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time", "net", "io-util"] }
-tokio-util = "0.7"
 pollster = "0.4"
 # Keep framework and consumer warning callsites in ordinary release builds.
 # Debug/trace remain available when a profile enables debug assertions.
 tracing = { version = "0.1", features = ["release_max_level_warn"] }
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 bytemuck = { version = "1", features = ["derive"] }
 cosmic-text = "0.19"
 unicode-segmentation = "1"
-jiff = { version = "0.2", default-features = false, features = [
-    "std",
-    "tz-fat",
-    "tzdb-bundle-always",
-    "perf-inline",
-] }
 rustc-hash = "2"
-rpds = "1.2.1"
 smallvec = "1"
 uuid = { version = "1", features = ["v7"] }
-rstar = "0.12"
 parking_lot = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 lru = "0.18"
-lyon_tessellation = "1.0"
 resvg = { version = "0.47", default-features = false }
-usvg = { version = "0.47", default-features = false }
-profiling = { version = "1.0.18", default-features = false }
-puffin = "0.20"
-puffin_http = "0.17"
-# KUI v2 V0 GPU pass timing (crates/kui `gpu-timing`). 0.28 is the first
-# release on wgpu 30 (wgpu ^30.0.0, default-features = false).
-wgpu-profiler = { version = "0.28", default-features = false }
 thiserror = "2"
-futures-util = "0.3"
-regex-lite = "0.1"
-objc2 = "0.5"
-objc2-app-kit = { version = "0.2", default-features = false, features = [
-    "std",
-    "NSScreen",
-] }
-objc2-foundation = { version = "0.2", features = [
-    "NSBundle",
-    "NSString",
-    "NSError",
-    "NSDictionary",
-    "NSArray",
-    "NSSet",
-    "NSURL",
-    "NSData",
-] }
 # KUI v2 V1: display link (kui-frame) and OS activity reads (kui). This
-# objc2 0.6 / 0.3 line coexists with the 0.5 / 0.2 line winit and accesskit
-# use; only raw pointers cross between them. Every package here is already
+# objc2 0.6 / 0.3 line coexists with the 0.5 / 0.2 line winit uses;
+# only raw pointers cross between them. Every package here is already
 # in Cargo.lock (arboard, wgpu-hal), so resolution stays offline.
 objc2-06 = { package = "objc2", version = "0.6.4" }
 objc2-foundation-03 = { package = "objc2-foundation", version = "0.3.2", default-features = false, features = [

@@ -115,7 +115,7 @@ jobs:
             fi
           } >> "$transcript"
           shasum -a 256 Cargo.lock > "$RUNNER_TEMP/Cargo.lock.before"
-          shasum -a 256 crates/kui/benches/baseline.json \
+          shasum -a 256 crates/kui-perfcheck/baseline.json \
             > "$RUNNER_TEMP/baseline.json.before"
 
       - name: Seed calibrated baseline on explicit manual bootstrap
@@ -153,7 +153,7 @@ jobs:
           transcript="$RUNNER_TEMP/kui-table-grid-perfcheck.txt"
           shasum -a 256 -c "$RUNNER_TEMP/Cargo.lock.before" | tee -a "$transcript"
           shasum -a 256 -c "$RUNNER_TEMP/baseline.json.before" | tee -a "$transcript"
-          git diff --exit-code -- Cargo.lock crates/kui/benches/baseline.json \
+          git diff --exit-code -- Cargo.lock crates/kui-perfcheck/baseline.json \
             | tee -a "$transcript"
 
       - name: Verify bootstrap changed only the generated baseline
@@ -163,14 +163,14 @@ jobs:
           set -euo pipefail
           transcript="$RUNNER_TEMP/kui-table-grid-perfcheck.txt"
           shasum -a 256 -c "$RUNNER_TEMP/Cargo.lock.before" | tee -a "$transcript"
-          git diff --exit-code -- . ':(exclude)crates/kui/benches/baseline.json' \
+          git diff --exit-code -- . ':(exclude)crates/kui-perfcheck/baseline.json' \
             | tee -a "$transcript"
-          if git diff --quiet -- crates/kui/benches/baseline.json; then
+          if git diff --quiet -- crates/kui-perfcheck/baseline.json; then
             printf 'bootstrap did not generate a baseline diff\n' | tee -a "$transcript"
             exit 1
           fi
-          test -s crates/kui/benches/baseline.json
-          cp crates/kui/benches/baseline.json \
+          test -s crates/kui-perfcheck/baseline.json
+          cp crates/kui-perfcheck/baseline.json \
             "$RUNNER_TEMP/kui-table-grid-baseline.json"
 
       - name: Upload complete perfcheck evidence
