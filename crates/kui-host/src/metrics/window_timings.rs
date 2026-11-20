@@ -297,7 +297,9 @@ impl WindowTimings {
     /// Recorder: a paced frame started production at `at`: counted as
     /// [`Self::note_produced_in_slot`] counts it, without anchoring the slot
     /// grid, since the pacer's `begin` is on its own grid, not the
-    /// scheduler's slots.
+    /// scheduler's slots. A paced window's grid is therefore never linked
+    /// to the link's ticks: its produced and presented counts hold, its
+    /// per-slot missed and clean counts do not apply.
     #[doc(hidden)]
     pub fn note_produced_paced(&self, at: Instant, lane_continues: bool) -> u64 {
         let mut slots = self.slots.lock();

@@ -124,7 +124,8 @@ const LOOP_COSTS: &str = "per frame (frame thread, kui-host's paced window loop)
     each submit, before the present call's hold; the loop's clock reads and cost join; the counting allocator's per-thread \
     count; one push into a pre-reserved vector; the whole scene redrawn. Per wake: one take of \
     the wake slot; one drain of the presented ring (the host clock sampled again once a second) \
-    and a join of each reading to its frame. Per link start or stop: a command to the link \
+    and a join of each reading to its frame, and per reading the pacer's note (a scan of its \
+    floor's window). Per link start or stop: a command to the link \
     thread, which wakes it; see link_starts. Per pointer move (main thread): the event-clock \
     stamp, one channel send (a lock), one wake of the frame thread. Per tick (the link's run \
     loop): the run's tick count and the tick's two words (three relaxed atomics), the wake \

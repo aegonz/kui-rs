@@ -279,8 +279,9 @@ mod metal {
             host_now_ns()
         }
 
-        /// After frame `frame_id`'s present: read the sentinels that
-        /// completed, then commit this frame's. Returns what the ring knows
+        /// After frame `frame_id`'s submit (a paced frame's, before its
+        /// present call's hold) or its present call (any other frame's):
+        /// read the sentinels that completed, then commit this frame's. Returns what the ring knows
         /// of the GPU's time ([`GpuCostSample`]); [`Self::completed`] names
         /// the frames the read found. A present with no frame id still
         /// measures the GPU's time and names no frame.
