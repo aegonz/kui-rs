@@ -47,6 +47,8 @@ mod separators;
 mod shaped_text_cache;
 mod style;
 mod system;
+#[cfg(feature = "testing")]
+pub mod testing;
 
 pub use buffer_cache::{GlyphRun, PositionedGlyph, ShapedText};
 pub use builder::{

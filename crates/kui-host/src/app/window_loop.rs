@@ -437,6 +437,11 @@ where
         &self.wake
     }
 
+    /// The surface: a fake one's counts (a loop driven by hand).
+    pub const fn presenter(&self) -> &P {
+        &self.presenter
+    }
+
     /// Run the loop on `thread`, a frame thread of its own at
     /// user-interactive QoS. With `metrics`, the loop first records whether
     /// the thread got its QoS class.

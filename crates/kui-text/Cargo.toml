@@ -23,6 +23,10 @@ metrics = []
 # `incremental_oracle` module reads and writes them; `kui/incremental-oracle`
 # turns it on.
 incremental-oracle = []
+# The bundled IBM Plex Sans face and a library of it alone with no host
+# font (`kui_text::testing`), for other crates' deterministic text: the new
+# core's headless harness (kui-app's `testing`).
+testing = []
 
 [dependencies]
 kui-types.workspace = true

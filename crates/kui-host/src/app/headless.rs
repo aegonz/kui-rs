@@ -1,16 +1,19 @@
 //! A window loop stepped by hand, with no window and no GPU (`testing`).
 //!
-//! [`HeadlessLoop`] runs the window's [`WindowLoop`] over the [`StubCore`]
-//! on a manual clock that moves one display refresh at a time. The host's
-//! timing-check workloads (`kui-render-bench ab`'s `host/` workloads) and
-//! tests step it. One refresh:
+//! [`HeadlessLoop`] runs the window's [`WindowLoop`] over a UI core (the
+//! [`StubCore`] by default) on a manual clock that moves one display
+//! refresh at a time. The host's timing-check workloads
+//! (`kui-render-bench ab`'s `host/` workloads) and tests step it over the
+//! stub; the new core's headless harness (kui-app's `testing`) steps it
+//! over a kui-core window ([`HeadlessLoop::with_core`]). One refresh:
 //! 1. [`HeadlessLoop::next_refresh`] moves the clock to the next vsync;
 //! 2. the caller sends the window events it scripts
-//!    ([`HeadlessLoop::pointer_move`]);
-//! 3. [`HeadlessLoop::run_refresh`] delivers the link's tick for that vsync
-//!    and iterates the loop until it parks. Then it delivers each deadline
-//!    the loop armed before the next vsync, as the link thread would, and
-//!    iterates again after each one.
+//!    ([`HeadlessLoop::pointer_move`], [`HeadlessLoop::send`]);
+//! 3. [`HeadlessLoop::refresh`] ([`HeadlessLoop::run_refresh`] on the stub)
+//!    delivers the link's tick for that vsync and iterates the loop until
+//!    it parks. Then it delivers each deadline the loop armed before the
+//!    next vsync, as the link thread would, and iterates again after each
+//!    one.
 //!
 //! The wake slot, the event channel and its coalescing drain, the frame
 //! scheduler, the stage-cost join, the presented-time join, the display
@@ -19,7 +22,8 @@
 //! - The surface acquires at once and presents nothing. It numbers its
 //!   drawables, and each drawable's exact presented reading arrives at the
 //!   first vsync after its present call: a window that makes every
-//!   refresh. It reports no GPU time.
+//!   refresh. It reports no GPU time. It acquires only to present, so
+//!   [`HeadlessLoop::presents`] (its drawables so far) counts both.
 //! - The link records what the loop asked of it. A tick comes every refresh,
 //!   also after the loop stopped the link: [`LinkControl::stop`] allows a
 //!   stray tick, and an idle loop then still has a wake to answer.
@@ -50,7 +54,7 @@ use parking_lot::Mutex;
 
 use super::stub_core::StubCore;
 use super::wake::WakeSlot;
-use super::window_loop::{Iteration, Present, WindowLoop, WindowLoopParts};
+use super::window_loop::{Iteration, Present, UiCore, WindowLoop, WindowLoopParts};
 use crate::event::{QueueWaker, WindowEvent, WindowEventTx, create_window_channel};
 use crate::graphics::GpuCostSample;
 use crate::graphics::surface::{DrawablePresented, Presentation};
@@ -69,31 +73,60 @@ const MAX_DEADLINES: u32 = 8;
 /// waits at a time.
 const READINGS: usize = 4;
 
-/// A window loop on the stub core, a fake surface and a fake link, stepped
-/// one refresh at a time. See the module doc.
-pub struct HeadlessLoop {
+/// A window loop on a UI core (the stub by default), a fake surface and a
+/// fake link, stepped one refresh at a time. See the module doc.
+pub struct HeadlessLoop<U = StubCore>
+where
+    U: UiCore<()>,
+{
     clock: Arc<ManualClock>,
     link: Arc<Mutex<LinkLog>>,
     events: WindowEventTx,
-    window_loop: WindowLoop<StubCore, HeadlessSurface>,
+    window_loop: WindowLoop<U, HeadlessSurface>,
     period: Duration,
     /// The vsync the clock moved to last.
     vsync: Instant,
 }
 
-impl HeadlessLoop {
+impl HeadlessLoop<StubCore> {
     /// A visible window refreshing every `period`, whose core asks for no
     /// frame of its own. The clock stands at its first vsync; the loop has
     /// not run.
     pub fn new(period: Duration) -> Self {
+        Self::with_core(period, |_| StubCore::new())
+    }
+
+    /// [`Self::refresh`], counting the frames the stub saw presented.
+    /// Returns the frames presented.
+    ///
+    /// # Panics
+    ///
+    /// When the loop ends, does not park, or arms deadlines without end.
+    pub fn run_refresh(&mut self) -> u64 {
+        let before = self.core().presented_calls();
+        self.refresh();
+        self.core().presented_calls() - before
+    }
+}
+
+impl<U> HeadlessLoop<U>
+where
+    U: UiCore<()>,
+{
+    /// A visible window refreshing every `period`, on the core `make`
+    /// returns from the window's wake slot (a core whose cells wake the
+    /// window signals it). The clock stands at its first vsync; the loop
+    /// has not run.
+    pub fn with_core(period: Duration, make: impl FnOnce(&Arc<WakeSlot>) -> U) -> Self {
         let origin = whole_second_after(Instant::now());
         let clock = Arc::new(ManualClock::new(origin));
         let link = Arc::new(Mutex::new(LinkLog::default()));
         let wake = WakeSlot::with_origin(origin);
         let (events, events_rx) = create_window_channel(Arc::clone(&wake) as Arc<dyn QueueWaker>);
+        let core = make(&wake);
         let window_loop = WindowLoop::with_clock(
             WindowLoopParts {
-                core: StubCore::new(),
+                core,
                 presenter: HeadlessSurface {
                     clock: Arc::clone(&clock),
                     origin,
@@ -122,6 +155,16 @@ impl HeadlessLoop {
         }
     }
 
+    /// Record the loop's frames and wakes in `timings` (`metrics`).
+    #[cfg(feature = "metrics")]
+    #[must_use]
+    pub fn with_timings(self, timings: Arc<crate::metrics::window_timings::WindowTimings>) -> Self {
+        Self {
+            window_loop: self.window_loop.with_timings(timings),
+            ..self
+        }
+    }
+
     /// The display's refresh period.
     pub const fn period(&self) -> Duration {
         self.period
@@ -132,15 +175,26 @@ impl HeadlessLoop {
         self.clock.now()
     }
 
-    /// The stub core: what the loop asked of it so far.
-    pub const fn core(&self) -> &StubCore {
+    /// The core: on the stub, what the loop asked of it so far.
+    pub const fn core(&self) -> &U {
         self.window_loop.core()
     }
 
-    /// The stub core, to change what it asks for
-    /// ([`StubCore::set_next_wake`]).
-    pub const fn core_mut(&mut self) -> &mut StubCore {
+    /// The core, to change between refreshes (on the stub, what it asks
+    /// for: [`StubCore::set_next_wake`]).
+    pub const fn core_mut(&mut self) -> &mut U {
         self.window_loop.core_mut()
+    }
+
+    /// The window's wake slot, which a core's own wakes signal.
+    pub const fn wake(&self) -> &Arc<WakeSlot> {
+        self.window_loop.wake()
+    }
+
+    /// Frames the surface presented so far. It acquires a drawable only to
+    /// present it, so this is also its acquires.
+    pub const fn presents(&self) -> u64 {
+        self.window_loop.presenter().next_drawable - 1
     }
 
     /// Whether the loop keeps its link running.
@@ -176,15 +230,27 @@ impl HeadlessLoop {
         assert!(sent.is_ok(), "the window's channel refused a pointer move");
     }
 
+    /// Send the window `event`, as the main thread does.
+    ///
+    /// # Panics
+    ///
+    /// When the window's channel refuses it: the loop ended.
+    pub fn send(&self, event: WindowEvent) {
+        assert!(
+            self.events.send(event).is_ok(),
+            "the window's channel refused an event"
+        );
+    }
+
     /// Deliver the link's tick for the current vsync, iterate until the
     /// loop parks, then deliver each deadline it armed before the next
-    /// vsync, iterating after each. Returns the frames presented.
+    /// vsync, iterating after each.
     ///
     /// # Panics
     ///
     /// When the loop ends, does not park, or arms deadlines without end.
-    pub fn run_refresh(&mut self) -> u64 {
-        let before = self.core().presented_calls();
+    #[inline]
+    pub fn refresh(&mut self) {
         self.window_loop.wake().tick(LinkTick {
             timestamp: self.vsync,
             target: self.vsync + self.period,
@@ -204,7 +270,6 @@ impl HeadlessLoop {
             self.window_loop.wake().deadline(at);
             self.settle();
         }
-        self.core().presented_calls() - before
     }
 
     /// The armed deadline, when it comes due before `next`; the link
@@ -431,6 +496,7 @@ mod tests {
         assert_eq!(headless.core().events(), events + 16);
         let newest = frames + 16;
         assert_eq!(headless.core().presented_calls(), newest);
+        assert_eq!(headless.presents(), newest, "the surface's own count");
         // The newest frame's reading arrives at the next vsync.
         let vsync = headless.now() + PERIOD;
         headless.next_refresh();
