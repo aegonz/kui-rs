@@ -10,13 +10,14 @@
 //!   thread's instructions and cycles). It sees only the thread that runs
 //!   the frame loop.
 //!
-//! The process scope adds another thread's counts at that thread's context
-//! switch, not as it runs. A thread that blocks often (a driver's
-//! completion thread) shows within a fraction of a millisecond. A thread
-//! that spins without blocking shows in steps, at each preemption (about
-//! every 5 ms, measured 2026-11-19 on macOS 27.2). So a short interval
-//! counts the other threads that switched inside it, not the work they did
-//! inside it. The calling thread's own counts are always current.
+//! The process scope adds another thread's counts only when that thread is
+//! switched out, not as it runs. A thread that sleeps every 50 µs showed in
+//! every 0.5 ms read. A thread that spins without blocking showed in steps
+//! of about 216 M instructions (measured 2026-11-19 on macOS 27.2, at load
+//! 10-15; on an idle machine the steps may be further apart). So a short
+//! interval counts the other threads that were switched out inside it, not
+//! the work they did inside it. The calling thread's own counts are always
+//! current.
 //!
 //! Both read the same per-thread hardware counters the kernel keeps, so they
 //! do not depend on how busy the machine is, except through kernel-mode
@@ -238,7 +239,7 @@ mod tests {
     /// several readings is compared, never a single reading.
     ///
     /// The worker sleeps briefly between short spins. The process scope adds
-    /// its counts at each switch (module docs), so a worker that never
+    /// its counts only when it is switched out (module docs), so a worker that never
     /// blocked could miss all seven intervals of about a millisecond each
     /// (seen once in the gate train, 2026-11-19).
     #[test]
