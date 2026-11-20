@@ -1,9 +1,10 @@
 //! `kui-first-light`'s flags: one measured arm per run.
 //!
 //! There is no present-mode or frame-latency flag: kui-host's window
-//! surface presents vsync'd (Fifo) with two drawables on every display,
-//! and refuses a layer that does not read display sync on. KUI never
-//! tears (owner decision 2026-11-19).
+//! surface presents vsync'd (Fifo) on every display, with the drawables
+//! its pacer wants there (three on a fixed-rate display of 150 Hz or more,
+//! two elsewhere), and refuses a layer that does not read display sync on.
+//! KUI never tears (owner decision 2026-11-19).
 
 use std::path::PathBuf;
 use std::str::FromStr;

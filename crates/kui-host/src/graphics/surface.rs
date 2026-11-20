@@ -6,17 +6,25 @@
 //! window loop writes into the frame's record. It does not draw: what a
 //! frame shows is the core's.
 //!
-//! The surface presents vsync'd (Fifo) with two drawables
-//! ([`FRAME_LATENCY`]) on every display, and has no other mode: KUI never
-//! tears (owner decision 2026-11-19). On macOS it refuses a window whose
-//! layer does not read display sync on after the configure
-//! ([`SurfaceError::NotVsynced`]).
+//! The surface presents vsync'd (Fifo) on every display, and has no other
+//! mode: KUI never tears (owner decision 2026-11-19). It starts with two
+//! drawables ([`FRAME_LATENCY`]); the window's pacer may ask for three
+//! ([`WindowSurface::set_drawables`]). On macOS every configure reads the
+//! layer's display sync back: at creation a layer that does not read it on
+//! refuses the window ([`SurfaceError::NotVsynced`]), and after a later
+//! configure (a resize, a lost or outdated surface, a new drawable count)
+//! it refuses every present ([`SlotOutcome::NotVsynced`]) until a configure
+//! reads it on again (F-110).
+//!
+//! A paced frame's present call is held to the pacer's instant after its
+//! submit, by the frame thread's wait ([`PaceWait`]).
 //!
 //! On macOS the surface sits on the window's own Metal layer
 //! ([`super::metal_layer`]), which reports each drawable's presented time
 //! into a ring: [`WindowSurface::drain_presented`] reads it. After each
-//! present, an empty sentinel command buffer on the GPU's queue measures
-//! the GPU's time ([`GpuCompletion`]).
+//! submit, an empty sentinel command buffer on the GPU's queue measures
+//! the GPU's time ([`GpuCompletion`]); it goes before the present call's
+//! hold, which would otherwise count as GPU time.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -28,6 +36,7 @@ use wgpu::{PresentMode, Surface, SurfaceColorSpace, SurfaceConfiguration, Textur
 use winit::window::Window;
 
 use super::gpu_completion::{FrameGpuCost, GpuCompletion, GpuCostSample};
+use crate::app::pace_wait::PaceWait;
 
 /// What a frame draws onto: the acquired drawable's texture and the
 /// frame's command encoder. The surface finishes and submits the encoder
@@ -76,11 +85,13 @@ pub struct DrawablePresented {
 /// passes its own ([`WindowSurface::with_submit`]).
 pub type Submit = Box<dyn Fn(wgpu::CommandBuffer) + Send>;
 
-/// The swapchain's frame latency: the layer holds two drawables.
+/// The swapchain's frame latency when it is made: the layer holds two
+/// drawables. The window's pacer may ask for three
+/// ([`WindowSurface::set_drawables`]).
 pub const FRAME_LATENCY: u32 = 1;
 
 /// How the window's swapchain is set up. It always presents vsync'd
-/// (Fifo) at [`FRAME_LATENCY`].
+/// (Fifo), at [`FRAME_LATENCY`] when it is made.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SurfaceOptions {
     /// The drawable's format: `None` takes the first sRGB format the
@@ -104,9 +115,10 @@ pub enum SurfaceError {
     Format(TextureFormat),
     /// The surface does not offer the usages asked for.
     Usages(wgpu::TextureUsages),
-    /// The window's layer does not read display sync on after the
-    /// configure (`None`: it could not be read), so its presents could
-    /// tear. KUI presents vsync'd only, so the surface is refused.
+    /// The window's layer does not read display sync on after a configure
+    /// (`None`: it could not be read), so its presents could tear. KUI
+    /// presents vsync'd only: at creation the surface is refused, and after
+    /// a later configure every present is, until a configure reads it on.
     NotVsynced(Option<bool>),
 }
 
@@ -139,9 +151,10 @@ pub struct WindowSurface {
     /// presented or dropped.
     acquired: Option<wgpu::SurfaceTexture>,
     /// The layer's view must outlive the layer's acquires: the window is
-    /// kept until the surface drops (macOS).
+    /// kept until the surface drops (macOS; `None` for a test's bare
+    /// layer).
     #[cfg(target_os = "macos")]
-    _window: Arc<Window>,
+    _window: Option<Arc<Window>>,
     /// The window layer's presented-time tap (macOS).
     #[cfg(target_os = "macos")]
     drawable_tap: Arc<super::metal_layer::DrawableTap>,
@@ -159,6 +172,11 @@ pub struct WindowSurface {
     queue: wgpu::Queue,
     submit: Submit,
     gpu_completion: GpuCompletion,
+    /// Why presents are refused: the layer did not read display sync on
+    /// after the last configure (F-110).
+    refused: Option<SurfaceError>,
+    /// The frame thread's wait for a paced frame's present call.
+    pace_wait: PaceWait,
 }
 
 impl std::fmt::Debug for WindowSurface {
@@ -199,7 +217,33 @@ impl WindowSurface {
         let surface = instance
             .create_surface(Arc::clone(&window))
             .map_err(|error| SurfaceError::NoSurface(error.to_string()))?;
+        Self::on_surface(
+            surface,
+            adapter,
+            device,
+            queue,
+            options,
+            (size.width, size.height),
+            #[cfg(target_os = "macos")]
+            (drawable_tap, Some(window)),
+        )
+    }
 
+    /// Configure `surface` (a window's, or a test's bare layer's) and make
+    /// the window surface around it. On macOS it takes the layer's drawable
+    /// tap and the window it keeps alive (none for a bare layer).
+    fn on_surface(
+        surface: Surface<'static>,
+        adapter: &wgpu::Adapter,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        options: SurfaceOptions,
+        (width, height): (u32, u32),
+        #[cfg(target_os = "macos")] (drawable_tap, window): (
+            Arc<super::metal_layer::DrawableTap>,
+            Option<Arc<Window>>,
+        ),
+    ) -> Result<Self, SurfaceError> {
         let caps = surface.get_capabilities(adapter);
         let format = match options.format {
             Some(format) if caps.formats.contains(&format) => format,
@@ -223,34 +267,16 @@ impl WindowSurface {
             // `Srgb` sets the Metal layer's colour space to sRGB, so Core
             // Animation colour-matches the frames to the display.
             color_space: SurfaceColorSpace::Auto,
-            width: size.width.max(1),
-            height: size.height.max(1),
+            width: width.max(1),
+            height: height.max(1),
             // Every surface offers Fifo (wgpu's guarantee).
             present_mode: PresentMode::Fifo,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
             desired_maximum_frame_latency: FRAME_LATENCY,
         };
-        surface.configure(device, &config);
-        // The layer shows the background wherever no drawable covers it,
-        // and its top-left gravity crops or reveals the last frame during a
-        // live resize instead of stretching it.
-        #[cfg(target_os = "macos")]
-        if !super::metal_layer::configure_layer(&surface, options.background) {
-            tracing::debug!(
-                "the window surface is not Metal; its layer keeps the default background and gravity"
-            );
-        }
-        #[cfg(not(target_os = "macos"))]
-        let _ = options.background;
-        // wgpu-hal sets the layer's display sync from the present mode; the
-        // read is the window server's own word that presents wait for the
-        // vsync.
-        #[cfg(target_os = "macos")]
-        vsynced(super::metal_layer::display_sync(&surface))?;
-
         let submit_queue = queue.clone();
-        Ok(Self {
+        let mut this = Self {
             surface,
             acquired: None,
             #[cfg(target_os = "macos")]
@@ -270,7 +296,49 @@ impl WindowSurface {
                 submit_queue.submit(std::iter::once(commands));
             }),
             gpu_completion: GpuCompletion::new(queue),
-        })
+            refused: None,
+            pace_wait: PaceWait::new(),
+        };
+        this.configure()?;
+        // The layer shows the background wherever no drawable covers it,
+        // and its top-left gravity crops or reveals the last frame during a
+        // live resize instead of stretching it.
+        #[cfg(target_os = "macos")]
+        if !super::metal_layer::configure_layer(&this.surface, options.background) {
+            tracing::debug!(
+                "the window surface is not Metal; its layer keeps the default background and gravity"
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = options.background;
+        Ok(this)
+    }
+
+    /// Configure the swapchain with the surface's configuration, then read
+    /// the layer's display sync back (macOS; wgpu-hal sets it from the
+    /// present mode, and the read is the window server's own word that
+    /// presents wait for the vsync). A layer that does not read it on
+    /// refuses every present until a configure that does (F-110). Every
+    /// configure goes through here: creation, a resize, a lost or outdated
+    /// surface, a new drawable count.
+    fn configure(&mut self) -> Result<(), SurfaceError> {
+        self.surface.configure(&self.device, &self.config);
+        #[cfg(target_os = "macos")]
+        let checked = vsynced(super::metal_layer::display_sync(&self.surface));
+        #[cfg(not(target_os = "macos"))]
+        let checked = Ok(());
+        if let Err(refusal) = &checked
+            && self.refused.is_none()
+        {
+            error!("{refusal}");
+        }
+        self.refused = checked.as_ref().err().cloned();
+        checked
+    }
+
+    /// The refusal the last configure left, if any.
+    fn vsync_state(&self) -> Result<(), SurfaceError> {
+        self.refused.clone().map_or(Ok(()), Err)
     }
 
     /// Submit through `submit` instead of the queue directly.
@@ -282,13 +350,33 @@ impl WindowSurface {
 
     /// Resize the swapchain to `width` by `height` device pixels. A zero
     /// size (a minimised window) is ignored. A held drawable is dropped.
-    pub fn resize(&mut self, width: u32, height: u32) {
+    /// Returns the refusal the configure left (F-110), or the one standing.
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), SurfaceError> {
         if width > 0 && height > 0 && (width, height) != self.size() {
             self.drop_acquired();
             self.config.width = width;
             self.config.height = height;
-            self.surface.configure(&self.device, &self.config);
+            return self.configure();
         }
+        self.vsync_state()
+    }
+
+    /// Configure the swapchain again with `drawables` drawables, two or
+    /// three (other counts are clamped to them), as the window's pacer
+    /// decides on its display ([`kui_frame::PaceDisplay::drawables`]); the
+    /// loop calls it when the window gets a display and on every display
+    /// move or rate change. Every call configures, even at the same count,
+    /// so a display move reads display sync back too; a held drawable is
+    /// dropped. Returns the refusal the configure left (F-110).
+    pub fn set_drawables(&mut self, drawables: u32) -> Result<(), SurfaceError> {
+        self.drop_acquired();
+        self.config.desired_maximum_frame_latency = drawables.clamp(2, 3) - 1;
+        self.configure()
+    }
+
+    /// The drawables the layer holds: the frame latency plus one.
+    pub const fn drawables(&self) -> u32 {
+        self.config.desired_maximum_frame_latency + 1
     }
 
     /// The drawable's format.
@@ -320,22 +408,24 @@ impl WindowSurface {
     /// blocks until the swapchain frees one. Lost and Outdated reconfigure
     /// the surface; Timeout and Validation log; Occluded is silent. Each
     /// failure returns the slot's outcome, which says whether a retry can
-    /// succeed ([`SlotOutcome::is_transient`]). A held drawable makes this a
-    /// no-op.
+    /// succeed ([`SlotOutcome::is_transient`]). A surface whose last
+    /// configure did not read display sync on refuses
+    /// ([`SlotOutcome::NotVsynced`]). A held drawable makes this a no-op.
     pub fn acquire(&mut self) -> Result<(), SlotOutcome> {
         if self.acquired.is_some() {
             return Ok(());
+        }
+        if self.refused.is_some() {
+            return Err(SlotOutcome::NotVsynced);
         }
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.device, &self.config);
-                return Err(SlotOutcome::SurfaceLost);
+                return Err(self.reconfigure(SlotOutcome::SurfaceLost));
             }
             wgpu::CurrentSurfaceTexture::Outdated => {
-                self.surface.configure(&self.device, &self.config);
-                return Err(SlotOutcome::SurfaceOutdated);
+                return Err(self.reconfigure(SlotOutcome::SurfaceOutdated));
             }
             wgpu::CurrentSurfaceTexture::Timeout => {
                 error!("Surface timeout");
@@ -355,13 +445,25 @@ impl WindowSurface {
         Ok(())
     }
 
-    /// Draw the held drawable through `encode`, then finish, submit and
-    /// present it. `frame_id` tags the frame's GPU sentinel. Without a held
-    /// drawable it acquires one first; a failed acquire returns its outcome
-    /// and draws nothing.
+    /// A lost or outdated surface: configure it again (which reads display
+    /// sync back, F-110) and return the failure's outcome; a retry finds
+    /// the refusal, if the configure left one.
+    fn reconfigure(&mut self, outcome: SlotOutcome) -> SlotOutcome {
+        // A refusal stays on the surface: the next acquire returns it.
+        let _refused = self.configure();
+        outcome
+    }
+
+    /// Draw the held drawable through `encode`, then finish and submit it,
+    /// hold the present call until `call_at` (a paced frame's instant, by
+    /// the frame thread's wait), and present it. `frame_id` tags the
+    /// frame's GPU sentinel, which goes after the submit, before the hold.
+    /// Without a held drawable it acquires one first; a failed acquire
+    /// returns its outcome and draws nothing.
     pub fn present(
         &mut self,
         frame_id: Option<u64>,
+        call_at: Option<Instant>,
         encode: impl FnOnce(&mut SurfaceFrame),
     ) -> Result<Presentation, SlotOutcome> {
         self.acquire()?;
@@ -381,9 +483,12 @@ impl WindowSurface {
         (self.submit)(commands);
         let submitted_at = Instant::now();
         let submitted_ns = GpuCompletion::submit_returned();
+        let gpu_cost = self.gpu_completion.after_present(frame_id, submitted_ns);
+        if let Some(at) = call_at {
+            self.pace_wait.until(at);
+        }
         self.queue.present(frame);
         let present_called_at = Instant::now();
-        let gpu_cost = self.gpu_completion.after_present(frame_id, submitted_ns);
         #[cfg(target_os = "macos")]
         let drawable_id = self.drawable_book.presented();
         #[cfg(not(target_os = "macos"))]
@@ -476,5 +581,119 @@ mod tests {
             Err(SurfaceError::NotVsynced(Some(false)))
         );
         assert_eq!(vsynced(None), Err(SurfaceError::NotVsynced(None)));
+    }
+
+    /// F-110: every configure reads display sync back, not only the first.
+    /// A resize, a new drawable count and a lost or outdated surface's
+    /// configure each refuse every present while the layer reads it off,
+    /// and a configure that reads it on lifts the refusal. Only Immediate
+    /// configures display sync off, so the test sets it on the surface's
+    /// configuration as the stand-in for a configure that does not vsync
+    /// (the surface itself never configures it). Needs a Metal device, not
+    /// a window: without one it fails, unless `KUI_SKIP_METAL_TESTS=1`
+    /// asks it to skip, which it says.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn every_configure_reads_display_sync_back_and_a_refusal_stops_presents() {
+        use objc2_quartz_core_03::CALayer;
+
+        use super::super::metal_layer::{DrawableTap, WindowLayer, test_surface_on};
+
+        let root = CALayer::new();
+        let tap = DrawableTap::new();
+        let layer = WindowLayer::new(&root, Some(Arc::clone(&tap)));
+        let (instance, surface) = test_surface_on(&layer);
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                compatible_surface: Some(&surface),
+                ..Default::default()
+            }))
+        else {
+            assert!(
+                std::env::var_os("KUI_SKIP_METAL_TESTS").is_some_and(|skip| skip == "1"),
+                "no Metal adapter: set KUI_SKIP_METAL_TESTS=1 to skip this test"
+            );
+            println!("SKIPPED every_configure_reads_display_sync_back: no Metal adapter");
+            return;
+        };
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .expect("a device on the Metal adapter");
+        let options = SurfaceOptions {
+            format: None,
+            extra_usages: wgpu::TextureUsages::empty(),
+            background: Color::rgb(0, 0, 0),
+        };
+        let mut window = WindowSurface::on_surface(
+            surface,
+            &adapter,
+            &device,
+            &queue,
+            options,
+            (64, 64),
+            (tap, None),
+        )
+        .expect("a vsync'd surface");
+        assert_eq!(window.drawables(), 2);
+        assert_eq!(window.acquire(), Ok(()));
+        // The pacer's three drawables, on a configure that reads sync on.
+        assert_eq!(window.set_drawables(3), Ok(()));
+        assert_eq!((window.drawables(), layer.maximumDrawableCount()), (3, 3));
+        assert_eq!(window.acquire(), Ok(()));
+
+        // A resize whose configure leaves display sync off.
+        window.config.present_mode = PresentMode::Immediate;
+        assert_eq!(
+            window.resize(96, 48),
+            Err(SurfaceError::NotVsynced(Some(false)))
+        );
+        assert_eq!(window.acquire(), Err(SlotOutcome::NotVsynced));
+        assert!(matches!(
+            window.present(Some(1), None, |_| {}),
+            Err(SlotOutcome::NotVsynced)
+        ));
+        assert_eq!(
+            window.resize(96, 48),
+            Err(SurfaceError::NotVsynced(Some(false))),
+            "the refusal stands"
+        );
+        // A configure that reads it on again lifts it.
+        window.config.present_mode = PresentMode::Fifo;
+        assert_eq!(window.resize(64, 64), Ok(()));
+        assert_eq!(window.acquire(), Ok(()));
+
+        // A display move's configure is read back too, at a new drawable
+        // count or at the same one.
+        window.config.present_mode = PresentMode::Immediate;
+        assert_eq!(
+            window.set_drawables(2),
+            Err(SurfaceError::NotVsynced(Some(false)))
+        );
+        assert_eq!(window.acquire(), Err(SlotOutcome::NotVsynced));
+        window.config.present_mode = PresentMode::Fifo;
+        assert_eq!(window.set_drawables(2), Ok(()));
+        assert_eq!(window.acquire(), Ok(()));
+        window.config.present_mode = PresentMode::Immediate;
+        assert_eq!(
+            window.set_drawables(2),
+            Err(SurfaceError::NotVsynced(Some(false))),
+            "the same count, configured again"
+        );
+        assert_eq!(window.acquire(), Err(SlotOutcome::NotVsynced));
+        // And a lost or outdated surface's.
+        window.config.present_mode = PresentMode::Fifo;
+        assert_eq!(
+            window.reconfigure(SlotOutcome::SurfaceLost),
+            SlotOutcome::SurfaceLost
+        );
+        assert_eq!(window.acquire(), Ok(()));
+        window.drop_acquired();
+        window.config.present_mode = PresentMode::Immediate;
+        assert_eq!(
+            window.reconfigure(SlotOutcome::SurfaceOutdated),
+            SlotOutcome::SurfaceOutdated
+        );
+        assert_eq!(window.acquire(), Err(SlotOutcome::NotVsynced));
+        drop(window);
     }
 }

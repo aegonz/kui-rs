@@ -107,6 +107,8 @@ impl HeadlessLoop {
                 link: Box::new(HeadlessLink(Arc::clone(&link))),
                 period,
                 occluded: false,
+                // The headless workloads keep the scheduler's slots.
+                display: None,
             },
             Box::new(SharedClock(Arc::clone(&clock))),
         );
@@ -319,6 +321,7 @@ impl Present for HeadlessSurface {
     fn present(
         &mut self,
         _frame_id: Option<u64>,
+        _call_at: Option<Instant>,
         encode: impl FnOnce(&mut ()),
     ) -> Result<Presentation, SlotOutcome> {
         encode(&mut ());

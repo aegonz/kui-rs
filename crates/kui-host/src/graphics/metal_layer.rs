@@ -362,6 +362,20 @@ pub(crate) fn create_window_surface(
     unsafe { surface_on_layer(instance, &layer) }.ok()
 }
 
+/// A Metal-only instance and a surface on the window layer, by the path a
+/// window's surface takes (tests: a bare layer, no window).
+#[cfg(test)]
+pub(crate) fn test_surface_on(layer: &WindowLayer) -> (wgpu::Instance, wgpu::Surface<'static>) {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::METAL,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    // SAFETY: the layer is live; wgpu-hal retains it, and every test drops
+    // the surface before the layer.
+    let surface = unsafe { surface_on_layer(&instance, layer) }.expect("a Metal surface");
+    (instance, surface)
+}
+
 /// A wgpu surface on `layer`.
 ///
 /// # Safety
@@ -546,18 +560,7 @@ mod tests {
         }
     }
 
-    /// A Metal-only instance and a surface on the window layer, by the path
-    /// a window's surface takes.
-    fn window_surface_on(layer: &WindowLayer) -> (wgpu::Instance, wgpu::Surface<'static>) {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::METAL,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        // SAFETY: the layer is live; wgpu-hal retains it, and every test
-        // drops the surface before the layer.
-        let surface = unsafe { surface_on_layer(&instance, layer) }.expect("a Metal surface");
-        (instance, surface)
-    }
+    use super::test_surface_on as window_surface_on;
 
     /// A Metal-only instance and a surface on `layer`, with no window.
     fn surface_on(layer: &CAMetalLayer) -> (wgpu::Instance, wgpu::Surface<'static>) {
