@@ -591,9 +591,15 @@ where
     /// The window is on `display`: the pacer follows it (a new display or
     /// rate resets its grid), the layer is configured with its drawables,
     /// and the scheduler's period, the link's, and the presented depth and
-    /// reserve follow it too.
+    /// reserve follow it too. The same display at a period within the
+    /// scheduler's T/1024 hold (the link's interval against the screen's)
+    /// is the same rate: nothing changes.
     fn follow(&mut self, display: PaceDisplay) {
-        if self.pacer.display() == Some(display) {
+        if self.pacer.display().is_some_and(|now| {
+            now.id == display.id
+                && now.kind == display.kind
+                && now.period_ns.abs_diff(display.period_ns) <= now.period_ns / 1024
+        }) {
             return;
         }
         let drawables = self.pacer.follow(display);
@@ -688,17 +694,11 @@ where
                 match self.pacer.display() {
                     // Another refresh rate is another display, or a mode
                     // change on this one: the pacer's grid belongs to the
-                    // old one. A reading within the scheduler's T/1024 hold
-                    // (the link's interval against the screen's) is the
-                    // same rate.
-                    Some(display) => {
-                        if display.period_ns.abs_diff(period_ns) > display.period_ns / 1024 {
-                            self.follow(PaceDisplay {
-                                period_ns,
-                                ..display
-                            });
-                        }
-                    }
+                    // old one (`follow` holds a rate within T/1024).
+                    Some(display) => self.follow(PaceDisplay {
+                        period_ns,
+                        ..display
+                    }),
                     // So do the depth and the reserve learned so far.
                     None => {
                         self.scheduler.observe(SchedulerEvent::Period(*interval));
@@ -1427,13 +1427,15 @@ mod tests {
     /// next `slow_acquires` acquires blocks a period and a half, as Fifo's
     /// does when both drawables are queued, so the frame outlasts its slot.
     /// A paced frame's present call is held to its instant: the clock moves
-    /// there. `calls` holds each present's instant, `drawables` each count
-    /// the loop configured.
+    /// there, after `sentinel` (the GPU sentinel's commit, before the hold).
+    /// `calls` holds each present's instant, `drawables` each count the
+    /// loop configured.
     struct FakePresenter {
         clock: Arc<ManualClock>,
         next_drawable: u64,
         fail: Vec<SlotOutcome>,
         slow_acquires: u32,
+        sentinel: Duration,
         presented: Vec<u64>,
         readings: Vec<DrawablePresented>,
         calls: Vec<Option<Instant>>,
@@ -1462,8 +1464,11 @@ mod tests {
         ) -> Result<Presentation, SlotOutcome> {
             encode(&mut ());
             let submitted = self.clock.now();
+            let mut ready = submitted;
             if let Some(call) = call_at {
-                self.clock.set(call.max(submitted));
+                self.clock.advance(self.sentinel);
+                ready = self.clock.now();
+                self.clock.set(call.max(ready));
             }
             self.calls.push(call_at);
             let at = self.clock.now();
@@ -1473,7 +1478,7 @@ mod tests {
             Ok(Presentation {
                 encoded: submitted,
                 submitted,
-                ready: submitted,
+                ready,
                 present_called: at,
                 drawable_id: Some(drawable_id),
                 gpu_cost: GpuCostSample::Unmeasured,
@@ -1542,6 +1547,7 @@ mod tests {
                         next_drawable: 1,
                         fail: Vec::new(),
                         slow_acquires: 0,
+                        sentinel: Duration::ZERO,
                         presented: Vec::new(),
                         readings: Vec::new(),
                         calls: Vec::new(),
@@ -1766,8 +1772,15 @@ mod tests {
             rig.window_loop.scheduler.config().period,
             Duration::from_nanos(LG.period_ns)
         );
+        // The same display, its period 5 ns off (another reading of it):
+        // within the T/1024 hold, nothing changes.
         rig.events
-            .send(WindowEvent::DisplayChanged { display: LG })
+            .send(WindowEvent::DisplayChanged {
+                display: PaceDisplay {
+                    period_ns: LG.period_ns + 5,
+                    ..LG
+                },
+            })
             .expect("queued");
         rig.settle();
         assert_eq!(rig.window_loop.presenter.drawables.len(), 2, "no change");
@@ -1828,6 +1841,21 @@ mod tests {
         assert_eq!(rig.window_loop.core().built(), 1);
         assert!(rig.presented().is_empty());
         assert!(!rig.pacer_waits_for_a_present(), "clean build");
+    }
+
+    /// The pacer's work estimate is each frame's start to its readiness for
+    /// the present call: after the submit and the GPU sentinel, where the
+    /// hold starts. Here the frames take no time to the submit and the
+    /// sentinel 0.3 ms, so the estimate leaves its seed for 0.3 ms.
+    #[test]
+    fn the_work_estimate_ends_where_the_hold_starts() {
+        let mut rig = Rig::paced(DELL);
+        rig.window_loop.presenter.sentinel = Duration::from_micros(300);
+        rig.settle();
+        for x in 0..kui_frame::MIN_STAGE_COST_SAMPLES {
+            rig.paced_frame(x as f32);
+        }
+        assert_eq!(rig.window_loop.work.p95(), Duration::from_micros(300));
     }
 
     /// A loop made with no display keeps the scheduler's slots until a
