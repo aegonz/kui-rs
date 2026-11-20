@@ -1,9 +1,9 @@
-//! The inbox: ordered feed events, drained whole once a frame (S2;
-//! directive 3, P-S0 ruling 6).
+//! The inbox: ordered feed events, drained whole once a frame (S2).
 //!
-//! A simple blocking queue, not a lock-free one: P-S0 drained bursts of
+//! A simple blocking queue, not a lock-free one (ADR-049, "Other rulings
+//! adopted with the plan"): the state-model proof drained bursts of
 //! thousands of ticks through a mutex ring with nothing dropped and 1 visit
-//! per tick, and ruled that enough.
+//! per tick, and that was ruled enough.
 //!
 //! - **Ordered.** Events are applied in the order they were pushed (per
 //!   producer, with several).
@@ -32,6 +32,9 @@ use crate::cells::{CellId, Changes, Mark};
 pub enum Overflow<T> {
     /// It waits until the UI thread drains: a stated bound of `capacity`
     /// events waiting, plus those the UI thread has taken and not applied.
+    /// The UI thread itself must never push into a full inbox (for example
+    /// from the `apply` of a drain): it would wait for a drain only it can
+    /// run.
     Block,
     /// It offers the event to `merge(tail, new)` first, which may fold
     /// `new` into the newest waiting event and return true (a snapshot page
@@ -260,6 +263,9 @@ impl<T: Send> InboxTx<T> {
     /// Push `event`. The payload it displaces from its slot (an event the
     /// UI thread applied earlier) is dropped here, on this thread. Waits
     /// while the inbox is full, unless the overflow merge folds the event in.
+    ///
+    /// Push from producer threads only: a push from the UI thread into a
+    /// full inbox waits for a drain only that thread can run, for ever.
     pub fn push(&self, event: T) -> Result<(), Closed<T>> {
         self.send(event).map(drop)
     }
@@ -434,6 +440,13 @@ mod tests {
             (seen.len(), drained.left),
             (Budget::CLOCK_EVERY, 40 - Budget::CLOCK_EVERY)
         );
+        // A deadline still ahead applies everything.
+        let later = Instant::now() + Duration::from_secs(30);
+        let (seen, drained) = drain_all(&mut inbox, Budget::until(later));
+        assert_eq!(
+            (seen, drained.left),
+            ((Budget::CLOCK_EVERY as u32..40).collect(), 0)
+        );
     }
 
     #[test]
@@ -459,6 +472,18 @@ mod tests {
         tx.push(Feed::Page(3)).unwrap();
         let (seen, _) = drain_all(&mut inbox, Budget::UNLIMITED);
         assert_eq!(seen, [Feed::Tick(1), Feed::Page(3)]);
+        // When the merge declines, the push waits for a drain.
+        tx.push(Feed::Tick(4)).unwrap();
+        tx.push(Feed::Tick(5)).unwrap();
+        let producer = std::thread::spawn(move || tx.push(Feed::Page(6)));
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!producer.is_finished(), "a declined merge blocks");
+        let (seen, _) = drain_all(&mut inbox, Budget::UNLIMITED);
+        assert_eq!(seen, [Feed::Tick(4), Feed::Tick(5)]);
+        let seen = drain_until(&mut inbox, 1, || producer.is_finished());
+        drop(inbox);
+        assert_eq!(seen, [Feed::Page(6)]);
+        assert_eq!(producer.join().unwrap(), Ok(()));
     }
 
     /// The overflow rule's proof: a producer far faster than the drains
@@ -468,25 +493,67 @@ mod tests {
         const EVENTS: u32 = 3 * 16;
         let (changes, _) = counted();
         let (mut inbox, tx) = Inbox::new(&changes, 16, Overflow::Block);
-        let producer = std::thread::spawn(move || {
-            for k in 0..EVENTS {
-                tx.push(k).unwrap();
-            }
-        });
+        let producer =
+            std::thread::spawn(move || (0..EVENTS).take_while(|&k| tx.push(k).is_ok()).count());
         // The producer fills the inbox and waits long before the first drain.
         std::thread::sleep(Duration::from_millis(50));
+        let seen = drain_until(&mut inbox, EVENTS as usize, || producer.is_finished());
+        // Closing frees a producer still waiting, so a failure fails here
+        // instead of hanging on the join.
+        drop(inbox);
+        assert_eq!(seen, (0..EVENTS).collect::<Vec<_>>());
+        assert_eq!(
+            producer.join().unwrap(),
+            EVENTS as usize,
+            "every push landed"
+        );
+    }
+
+    /// Drain until `want` events are seen, or the producers are done and a
+    /// drain finds nothing, or 10 s pass.
+    fn drain_until<T: Send + Copy>(
+        inbox: &mut Inbox<T>,
+        want: usize,
+        done: impl Fn() -> bool,
+    ) -> Vec<T> {
         let mut seen = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
+            let finished = done();
             let drained = inbox.drain(Budget::UNLIMITED, |event| seen.push(*event));
-            let quiet = producer.is_finished() && drained.applied == 0;
-            if seen.len() == EVENTS as usize || quiet || Instant::now() > deadline {
-                break;
+            let quiet = finished && drained.applied == 0;
+            if seen.len() >= want || quiet || Instant::now() > deadline {
+                return seen;
             }
             std::thread::sleep(Duration::from_millis(1));
         }
-        producer.join().unwrap();
-        assert_eq!(seen, (0..EVENTS).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn two_producers_keep_their_own_order_and_lose_nothing() {
+        const EACH: u32 = 2_000;
+        let (changes, _) = counted();
+        let (mut inbox, tx) = Inbox::new(&changes, 8, Overflow::Block);
+        let producers: Vec<_> = (0..2_u32)
+            .map(|who| {
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    (0..EACH).take_while(|&k| tx.push((who, k)).is_ok()).count()
+                })
+            })
+            .collect();
+        drop(tx);
+        let seen = drain_until(&mut inbox, 2 * EACH as usize, || {
+            producers.iter().all(std::thread::JoinHandle::is_finished)
+        });
+        drop(inbox);
+        for who in 0..2 {
+            let mine: Vec<u32> = seen.iter().filter(|e| e.0 == who).map(|e| e.1).collect();
+            assert_eq!(mine, (0..EACH).collect::<Vec<_>>(), "producer {who}");
+        }
+        for producer in producers {
+            assert_eq!(producer.join().unwrap(), EACH as usize);
+        }
     }
 
     #[test]

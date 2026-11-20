@@ -16,7 +16,8 @@
 //! A store or read allocates nothing; `tests/allocations.rs` holds that,
 //! and `tests/loom_cells.rs` checks the cross-thread protocols.
 //!
-//! No cell carries a durability tier (directive 3, P-S0 ruling 4).
+//! No cell carries a durability tier (ADR-049, "Other rulings adopted with
+//! the plan").
 
 mod changed;
 mod latest;

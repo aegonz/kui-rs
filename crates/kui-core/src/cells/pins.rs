@@ -80,6 +80,9 @@ impl Pins {
     pub fn shared<T: Send + Sync + 'static>(&self, cell: &Shared<T>) -> &T {
         let key = Arc::as_ptr(&cell.inner).cast::<()>().addr();
         let pin = self.find(key).unwrap_or_else(|| {
+            // Before the claim: a claim taken and then dropped by the full
+            // table's panic would never be released.
+            self.assert_room();
             let slot = cell.inner.claim();
             self.push(Pin::Shared {
                 key,
@@ -139,13 +142,17 @@ impl Pins {
             })
     }
 
-    fn push(&self, pin: Pin) -> &Pin {
-        let used = self.used.get();
+    fn assert_room(&self) {
         assert!(
-            used < self.pins.len(),
+            self.used.get() < self.pins.len(),
             "the pin table holds {} cells a frame",
             self.pins.len()
         );
+    }
+
+    fn push(&self, pin: Pin) -> &Pin {
+        self.assert_room();
+        let used = self.used.get();
         self.used.set(used + 1);
         self.pins[used].get_or_init(|| pin)
     }
@@ -168,7 +175,7 @@ impl std::fmt::Debug for Pins {
 
 #[cfg(all(test, not(loom)))]
 mod tests {
-    use super::super::Changes;
+    use super::super::{Changes, SharedTx};
     use super::*;
 
     #[test]
@@ -206,6 +213,43 @@ mod tests {
         assert_eq!(*pins.shared(&cell), 0);
         pins.clear();
         assert_eq!(*pins.shared(&cell), 99);
+    }
+
+    /// Whether the cell's first value, in slot 0, is handed back within a
+    /// few stores: it is unless a claim on slot 0 is still counted.
+    fn first_slot_comes_back(tx: &mut SharedTx<u64>) -> bool {
+        let mut handed_back = Vec::new();
+        for k in 1..=8 {
+            tx.store_with(|old| {
+                handed_back.extend(old);
+                k
+            });
+        }
+        handed_back.contains(&0)
+    }
+
+    #[test]
+    fn dropping_the_table_releases_its_claims() {
+        let changes = Changes::new(8, || {});
+        let (cell, mut tx) = Shared::new(&changes, 0_u64);
+        let pins = Pins::new(1);
+        assert_eq!(*pins.shared(&cell), 0);
+        drop(pins);
+        assert!(first_slot_comes_back(&mut tx));
+    }
+
+    #[test]
+    fn a_full_table_takes_no_claim() {
+        let changes = Changes::new(8, || {});
+        let (price, _) = Latest::new(&changes, 1_u8);
+        let (cell, mut tx) = Shared::new(&changes, 0_u64);
+        let mut pins = Pins::new(1);
+        pins.latest(&price);
+        let refused =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| *pins.shared(&cell)));
+        assert!(refused.is_err(), "the table is full");
+        pins.clear();
+        assert!(first_slot_comes_back(&mut tx), "no claim was left behind");
     }
 
     #[test]

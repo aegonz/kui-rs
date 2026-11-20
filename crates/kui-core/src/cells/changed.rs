@@ -3,9 +3,11 @@
 //!
 //! [`Changes`] holds one summary bit, plus one bit per off-thread cell (its
 //! [`CellId`]), so the frame's drain finds the cells that changed in
-//! O(change) rather than O(cells). A write sets its cell's bit. The first
-//! write after a [`Changes::take`] also sets the summary and calls the
-//! window's waker, once: a burst of writes costs one wake.
+//! O(capacity / 64 + change): one load per 64 cells, then one step per
+//! changed cell, and nothing at all when the summary is clear. A write
+//! sets its cell's bit. The first write after a [`Changes::take`] also
+//! sets the summary and calls the window's waker, once: a burst of writes
+//! costs one wake.
 //!
 //! No wake is lost. A writer sets its cell's bit before the summary, and
 //! the drain clears the summary before it reads the cell bits, all with
