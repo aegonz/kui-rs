@@ -78,6 +78,15 @@
 //!    with the most lead the pacer gives: read with a lead below the
 //!    display's need, the first floor would be a refresh too deep, and
 //!    nothing would show it.
+//!
+//!    A frame presented more than [`IDLE_GAP_PERIODS`] refreshes after the
+//!    one before it came after idle: where it lands is the display's idle
+//!    path, which no m fixes and no stream of frames shares (in the PACE-2
+//!    window, 10 s of frames 250 ms apart took the DELL's m from 1.5 to
+//!    3.66 ms, a step up for 10 minutes each). Once the key's phase is
+//!    learned the reserve does not read it ([`Landing::Off`], as a queued
+//!    frame); before that it does, so a window whose frames all come after
+//!    idle still learns its phase and leaves the ceiling.
 //! 6. **Drawables** ([`PaceDisplay::drawables`]): three on a fixed-rate
 //!    display of 150 Hz or more, two elsewhere. The host applies it.
 //!
@@ -144,6 +153,17 @@ pub const GRID_SAMPLES: usize = 64;
 
 /// The longest presented gap, in periods, the grid learns from.
 pub const GRID_MAX_GAP_PERIODS: u64 = 8;
+
+/// The presented gap, in periods, above which a frame came after idle and
+/// the reserve does not read it (rule 5 in the module docs).
+///
+/// The grid's own limit on one stream of frames. A steady stream's largest
+/// presented gap is a held frame's or a skip's: under 8 in every steady
+/// case the tests drive, at most 3
+/// (`the_idle_gap_is_above_every_steady_gap`). A quarter second of idle is
+/// 18.7 periods on the slowest display (75 Hz), 30 on a 120 Hz panel and
+/// 41 at 165 Hz; a pause of 8 periods is 107, 67 and 48 ms there.
+pub const IDLE_GAP_PERIODS: u64 = GRID_MAX_GAP_PERIODS;
 
 /// The longest spin the host's wait may use (see the module docs).
 pub const PACE_MAX_SPIN: Duration = Duration::from_micros(250);
@@ -258,6 +278,9 @@ pub struct PaceCounts {
     /// after idle (rule 4): the repeats the pacer chose are `skipped_targets
     /// + probes` less these targets.
     pub dropped_after_idle: u64,
+    /// Readings of frames presented after idle that the reserve did not
+    /// read (rule 5).
+    pub off_after_idle: u64,
 }
 
 /// The refresh grid learned from presented times: a fixed-rate display's
@@ -695,6 +718,7 @@ impl Pacer {
             .position(|slot| slot.is_some_and(|unread| unread.id == frame_id))?;
         let frame = self.unread[slot].take()?;
         let presented = presented_ns?;
+        let previous = self.grid.anchor_ns();
         self.grid.observe(presented);
         let display = self.display?;
         if !frame.on_grid {
@@ -709,7 +733,14 @@ impl Pacer {
         // reserve does not read it.
         let queued =
             self.skip_due > 0 || self.judge_from.is_some_and(|from| frame.target_ns < from);
-        let landing = if queued {
+        // Nor does it read a frame after idle once it has a phase (rule 5).
+        let idle = self.reserve.learned()
+            && previous.is_some_and(|previous| {
+                presented.saturating_sub(previous)
+                    > IDLE_GAP_PERIODS.saturating_mul(self.grid.period_ns())
+            });
+        self.counts.off_after_idle += u64::from(idle && !queued);
+        let landing = if queued || idle {
             Landing::Off
         } else {
             self.reserve.observe(
@@ -1420,6 +1451,93 @@ mod tests {
         let counts = sim.pacer.counts();
         assert!(counts.skips <= 2, "{counts:?}");
         assert_eq!(counts.floor_rises, 0);
+    }
+
+    /// Frames 250 ms apart on the DELL for 10 s, most landing a refresh
+    /// deeper than the first (session PACE-2's idle window): m stays where
+    /// the first judged frame taught the phase. Read by the reserve, each
+    /// deeper frame after a cleaner one was a reserve miss, m 1.5 → 3.66 ms.
+    #[test]
+    fn m_does_not_rise_over_10_s_of_frames_250_ms_apart() {
+        let mut sim = dell(600 * US);
+        sim.idle_extra = vec![0, 1, 1, 1];
+        sim.run(1);
+        let m: Vec<i64> = (0..40)
+            .map(|_| sim.after_idle(250 * MS).1.reserve_ns)
+            .collect();
+        sim.deliver(sim.now + 250 * MS);
+        let ceiling = (DELL.period_ns * 3 / 4) as i64;
+        let start = PACED_RESERVE_START.as_nanos() as i64;
+        assert_eq!(m[0], ceiling, "the ceiling until the phase is learned");
+        assert!(m[1..].iter().all(|&m| m == start), "{m:?}");
+        assert_eq!(sim.pacer.reserve().reserve_ns(), Some(start));
+        let deeper = sim.readings.iter().filter(|r| r.late > r.floor).count();
+        assert!(deeper >= 20, "{deeper} readings above the floor");
+        assert_eq!(sim.pacer.counts().off_after_idle, 39);
+    }
+
+    /// m still learns from a steady stream, and from one with pauses under
+    /// [`IDLE_GAP_PERIODS`]; frames after a longer pause are not read.
+    #[test]
+    fn m_still_learns_from_steady_frames() {
+        let paused = |pause| {
+            let mut sim = dell(600 * US);
+            for _ in 0..30 {
+                sim.run(80);
+                sim.after_idle(pause);
+            }
+            sim.deliver(sim.now + pause);
+            sim
+        };
+        for (pause, off) in [(25 * MS, 0), (100 * MS, 30)] {
+            let sim = paused(pause);
+            let m = sim.pacer.reserve().reserve_ns().expect("the DELL's key");
+            assert!(
+                m <= PACED_RESERVE_START.as_nanos() as i64 - 500 * US as i64,
+                "pause {pause}: m {m}"
+            );
+            assert_eq!(sim.pacer.counts().off_after_idle, off, "pause {pause}");
+        }
+    }
+
+    /// Why the idle gap is 8 periods: every steady case the tests drive
+    /// (holds, failed drains, a deeper path, startup queues, late calls, on
+    /// each display) keeps its consecutive presented gaps under it, and a
+    /// quarter second of idle is far above it on the slowest display.
+    #[test]
+    fn the_idle_gap_is_above_every_steady_gap() {
+        let mut held = dell(600 * US);
+        held.run(200);
+        held.holds.extend([(0, 2), (1, 2), (2, 1)]);
+        held.run(400);
+        let mut late = Sim::new(PANEL, 1, 0, MS);
+        late.call_late = 3 * MS;
+        late.run(400);
+        let mut lg = Sim::new(LG, 2, 0, MS);
+        lg.run(400);
+        let sims = [
+            held,
+            late,
+            lg,
+            deeper(FLOOR_RISE_READINGS),
+            drained_twice(FLOOR_RISE_READINGS),
+        ];
+        let widest = sims
+            .iter()
+            .flat_map(|sim| {
+                sim.glasses
+                    .windows(2)
+                    .map(|pair| (pair[1] - pair[0]).div_ceil(sim.period))
+            })
+            .max()
+            .expect("readings");
+        assert!(widest >= 3, "a held frame's gap: {widest}");
+        assert!(widest < IDLE_GAP_PERIODS, "a steady gap of {widest}");
+        assert!(250 * MS / LG.period_ns > 2 * IDLE_GAP_PERIODS);
+        assert!(
+            sims.iter()
+                .all(|sim| sim.pacer.counts().off_after_idle == 0)
+        );
     }
 
     /// A wake up to half the work, or the wait's 0.25 ms spin if that is
