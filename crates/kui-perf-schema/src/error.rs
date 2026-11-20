@@ -7,9 +7,10 @@ use crate::SCHEMA_VERSION;
 
 /// Appended to the version error of a document without `schema_version`.
 ///
-/// The shared parse path does not know which baseline it reads, so the hint
-/// names the re-capture command of both kinds.
-const LEGACY_HINT: &str = " (a pre-schema document without schema_version; re-capture it with this build and KUI_PERFCHECK_CALIBRATION_ID set: a Criterion baseline with a full `cargo perfcheck --update-baseline`, an app baseline with `cargo perfcheck app --update-baseline --scene <scene> --mode <mode> --frames <frames> --app-baseline <path>`)";
+/// The shared parse path does not know which document it reads. Only the
+/// Criterion baseline still has a re-capture command: `cargo perfcheck app`
+/// and the harness that wrote app reports were removed (F-106, HC-2).
+const LEGACY_HINT: &str = " (a pre-schema document without schema_version; re-capture a Criterion baseline with this build and KUI_PERFCHECK_CALIBRATION_ID set, through a full `cargo perfcheck --update-baseline`)";
 
 /// Why a schema document was rejected or could not be written.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -179,7 +180,7 @@ mod tests {
     }
 
     #[test]
-    fn the_legacy_hint_names_the_command_for_each_baseline_kind() {
+    fn the_legacy_hint_names_only_the_criterion_recapture_command() {
         let message = check_schema_version(&json!({}), DOCUMENT)
             .unwrap_err()
             .to_string();
@@ -187,11 +188,10 @@ mod tests {
             message.contains("a full `cargo perfcheck --update-baseline`"),
             "Criterion baselines: {message}"
         );
-        assert!(
-            message.contains("`cargo perfcheck app --update-baseline"),
-            "app baselines: {message}"
-        );
         assert!(message.contains(crate::CALIBRATION_ID_ENV), "{message}");
+        // F-106 removed `cargo perfcheck app`: the hint must not send anyone
+        // to it.
+        assert!(!message.contains("perfcheck app"), "{message}");
     }
 
     #[test]
