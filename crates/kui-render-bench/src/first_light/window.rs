@@ -425,8 +425,6 @@ impl App {
             SurfaceOptions {
                 format: Some(RetainedTarget::FORMAT),
                 extra_usages: wgpu::TextureUsages::COPY_DST,
-                present_mode: self.args.present.mode(),
-                frame_latency: self.args.frame_latency,
                 background: BACKGROUND,
             },
         )

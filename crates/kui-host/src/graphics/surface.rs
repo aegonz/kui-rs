@@ -6,6 +6,12 @@
 //! window loop writes into the frame's record. It does not draw: what a
 //! frame shows is the core's.
 //!
+//! The surface presents vsync'd (Fifo) with two drawables
+//! ([`FRAME_LATENCY`]) on every display, and has no other mode: KUI never
+//! tears (owner decision 2026-11-19). On macOS it refuses a window whose
+//! layer does not read display sync on after the configure
+//! ([`SurfaceError::NotVsynced`]).
+//!
 //! On macOS the surface sits on the window's own Metal layer
 //! ([`super::metal_layer`]), which reports each drawable's presented time
 //! into a ring: [`WindowSurface::drain_presented`] reads it. After each
@@ -17,7 +23,7 @@ use std::time::Instant;
 
 use kui_frame::SlotOutcome;
 use kui_types::Color;
-use tracing::{error, warn};
+use tracing::error;
 use wgpu::{PresentMode, Surface, SurfaceColorSpace, SurfaceConfiguration, TextureFormat};
 use winit::window::Window;
 
@@ -70,7 +76,11 @@ pub struct DrawablePresented {
 /// passes its own ([`WindowSurface::with_submit`]).
 pub type Submit = Box<dyn Fn(wgpu::CommandBuffer) + Send>;
 
-/// How the window's swapchain is set up.
+/// The swapchain's frame latency: the layer holds two drawables.
+pub const FRAME_LATENCY: u32 = 1;
+
+/// How the window's swapchain is set up. It always presents vsync'd
+/// (Fifo) at [`FRAME_LATENCY`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SurfaceOptions {
     /// The drawable's format: `None` takes the first sRGB format the
@@ -80,10 +90,6 @@ pub struct SurfaceOptions {
     /// a retained target onto the drawable). One the surface does not
     /// offer is refused.
     pub extra_usages: wgpu::TextureUsages,
-    /// The present mode asked for.
-    pub present_mode: PresentMode,
-    /// The swapchain's frame latency (`desired_maximum_frame_latency`).
-    pub frame_latency: u32,
     /// The colour the layer shows where no drawable covers it: before the
     /// first frame, and beside the last frame during a live resize.
     pub background: Color,
@@ -98,6 +104,10 @@ pub enum SurfaceError {
     Format(TextureFormat),
     /// The surface does not offer the usages asked for.
     Usages(wgpu::TextureUsages),
+    /// The window's layer does not read display sync on after the
+    /// configure (`None`: it could not be read), so its presents could
+    /// tear. KUI presents vsync'd only, so the surface is refused.
+    NotVsynced(Option<bool>),
 }
 
 impl std::fmt::Display for SurfaceError {
@@ -106,6 +116,16 @@ impl std::fmt::Display for SurfaceError {
             Self::NoSurface(why) => write!(f, "the window has no surface: {why}"),
             Self::Format(format) => write!(f, "the surface does not offer {format:?}"),
             Self::Usages(usages) => write!(f, "the surface does not offer the usages {usages:?}"),
+            Self::NotVsynced(Some(_)) => write!(
+                f,
+                "the window's layer reads display sync off after the configure; KUI presents \
+                 vsync'd only"
+            ),
+            Self::NotVsynced(None) => write!(
+                f,
+                "the window's layer display sync could not be read after the configure; KUI \
+                 presents vsync'd only"
+            ),
         }
     }
 }
@@ -151,7 +171,9 @@ impl std::fmt::Debug for WindowSurface {
 
 impl WindowSurface {
     /// Make the window's surface, on its own Metal layer on macOS, and
-    /// configure it.
+    /// configure it: Fifo at [`FRAME_LATENCY`]. On macOS a layer that does
+    /// not read display sync on afterwards is refused
+    /// ([`SurfaceError::NotVsynced`]).
     ///
     /// Call it on the main thread, which owns the window's view; the
     /// surface can then move to the window's frame thread.
@@ -193,7 +215,6 @@ impl WindowSurface {
         if !caps.usages.contains(options.extra_usages) {
             return Err(SurfaceError::Usages(options.extra_usages));
         }
-        let present_mode = present_mode(options.present_mode, &caps.present_modes);
         let config = SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | options.extra_usages,
             format,
@@ -204,10 +225,11 @@ impl WindowSurface {
             color_space: SurfaceColorSpace::Auto,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode,
+            // Every surface offers Fifo (wgpu's guarantee).
+            present_mode: PresentMode::Fifo,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
-            desired_maximum_frame_latency: options.frame_latency,
+            desired_maximum_frame_latency: FRAME_LATENCY,
         };
         surface.configure(device, &config);
         // The layer shows the background wherever no drawable covers it,
@@ -221,6 +243,11 @@ impl WindowSurface {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = options.background;
+        // wgpu-hal sets the layer's display sync from the present mode; the
+        // read is the window server's own word that presents wait for the
+        // vsync.
+        #[cfg(target_os = "macos")]
+        vsynced(super::metal_layer::display_sync(&surface))?;
 
         let submit_queue = queue.clone();
         Ok(Self {
@@ -427,31 +454,13 @@ impl WindowSurface {
     }
 }
 
-/// The mode the surface is configured with: `requested` when the surface
-/// offers it, else Fifo, which every surface offers. A devtools override
-/// (`KUI_PRESENT_MODE_OVERRIDE`) wins over the request when the surface
-/// offers it.
-fn present_mode(requested: PresentMode, available: &[PresentMode]) -> PresentMode {
-    #[cfg(feature = "devtools")]
-    if let Some(forced) = crate::devtools::PresentModeOverride::from_env() {
-        let (mode, _) = forced.present_config();
-        if available.contains(&mode) {
-            warn!(?forced, "devtools present-mode override active");
-            return mode;
-        }
-        warn!(
-            ?forced,
-            "devtools present-mode override names a mode this surface does not advertise; ignoring it"
-        );
-    }
-    if available.contains(&requested) {
-        requested
-    } else {
-        warn!(
-            ?requested,
-            "the surface does not offer the present mode asked for; using Fifo"
-        );
-        PresentMode::Fifo
+/// Accept a layer whose display sync reads on after the configure; refuse
+/// one that reads off or could not be read.
+#[cfg(any(target_os = "macos", test))]
+const fn vsynced(display_sync: Option<bool>) -> Result<(), SurfaceError> {
+    match display_sync {
+        Some(true) => Ok(()),
+        other => Err(SurfaceError::NotVsynced(other)),
     }
 }
 
@@ -460,15 +469,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_mode_the_surface_offers_is_taken_and_one_it_does_not_falls_back_to_fifo() {
-        let offered = [PresentMode::Fifo, PresentMode::Immediate];
+    fn a_layer_that_does_not_read_display_sync_on_is_refused() {
+        assert_eq!(vsynced(Some(true)), Ok(()));
         assert_eq!(
-            present_mode(PresentMode::Immediate, &offered),
-            PresentMode::Immediate
+            vsynced(Some(false)),
+            Err(SurfaceError::NotVsynced(Some(false)))
         );
-        assert_eq!(
-            present_mode(PresentMode::Mailbox, &offered),
-            PresentMode::Fifo
-        );
+        assert_eq!(vsynced(None), Err(SurfaceError::NotVsynced(None)));
     }
 }
