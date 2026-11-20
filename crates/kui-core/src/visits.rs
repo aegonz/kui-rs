@@ -9,7 +9,7 @@
 //!
 //! Beside them, outside [`Visits::total`]: the read edges written or
 //! removed (`edge_writes`, 0 on a frame whose readers read what they read
-//! before, R6) and the reverse entries walked by propagation
+//! before) and the reverse entries walked by propagation
 //! (`edges_walked`).
 
 #![forbid(unsafe_code)]

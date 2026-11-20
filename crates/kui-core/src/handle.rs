@@ -23,7 +23,7 @@
 //! In a release build a handle carries no identity of the space it came
 //! from: another space of the same `T` with a live slot at the same index
 //! and generation answers it too. Keep each handle with the table that made
-//! it. A debug build tags each space and its handles (F-130), so a handle
+//! it. A debug build tags each space and its handles, so a handle
 //! from another space answers nothing there, as a stale one does; the tag
 //! takes no part in equality, hashing or order, and a release build has no
 //! tag at all.
@@ -468,19 +468,19 @@ impl<T> Slab<T> {
     }
 }
 
+// A release build's handle is eight bytes, with or without `Option`: the
+// debug tag is not in it. Checked by every release build.
+#[cfg(not(debug_assertions))]
+const _: () = {
+    assert!(size_of::<Handle<String>>() == 8);
+    assert!(size_of::<Option<Handle<String>>>() == 8);
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The debug tag (F-130) is not in a release build's handle.
-    #[test]
-    #[cfg(not(debug_assertions))]
-    fn a_handle_is_eight_bytes_with_or_without_option() {
-        assert_eq!(size_of::<Handle<String>>(), 8);
-        assert_eq!(size_of::<Option<Handle<String>>>(), 8);
-    }
-
-    /// F-130: a handle from another space answers nothing there, though
+    /// A handle from another space answers nothing there, though
     /// its index and generation name a live slot; a clone of a space
     /// answers the original's handles. The tag takes no part in equality.
     #[test]

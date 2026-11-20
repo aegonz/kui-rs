@@ -24,7 +24,7 @@
 //!   changed so that drain happens. A timed budget ([`Budget::until`])
 //!   reads the clock every [`Budget::CLOCK_EVERY`] (16) events, so it
 //!   overruns its deadline by up to 16 events: an inbox of snapshot pages,
-//!   where one event is a large apply, uses [`Budget::events`] (#5).
+//!   where one event is a large apply, uses [`Budget::events`].
 //! - **Owned by a state.** A window's frame drains each inbox a state
 //!   owns (`phase::Lease::own_inbox`) in its ingest, in registration
 //!   order, within the window's `Config::ingest`.

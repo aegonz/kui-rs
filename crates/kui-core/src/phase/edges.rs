@@ -1,4 +1,4 @@
-//! A window's read edges (R6): who read which source, in which lane.
+//! A window's read edges: who read which source, in which lane.
 //!
 //! A source is a cell's `CellId` index or a local's id (see
 //! [`super::StateCx::local`]). Each read is one forward entry
@@ -189,6 +189,9 @@ pub(crate) struct Edges {
     revs: Vec<Span>,
     /// Each source's lanes, as of its last walk or later.
     summary: Vec<u8>,
+    /// Each source's last walk, by propagation number: a source marked
+    /// many times in one propagation walks once.
+    walked: Vec<u32>,
     #[cfg(feature = "mutants")]
     mutant: Option<EdgeMutant>,
 }
@@ -206,6 +209,11 @@ fn summary_bit(table: &NodeTable, node: NodeId, lane: u8) -> u8 {
 }
 
 impl Edges {
+    /// Forget every source's last walk (the propagation number wrapped).
+    pub(crate) fn reset_walks(&mut self) {
+        self.walked.fill(0);
+    }
+
     pub(crate) fn new(nodes: usize, sources: usize) -> Self {
         Self {
             fwd: Arena::new(),
@@ -215,6 +223,7 @@ impl Edges {
             free_heads: Vec::new(),
             revs: vec![Span::EMPTY; sources],
             summary: vec![0; sources],
+            walked: vec![0; sources],
             #[cfg(feature = "mutants")]
             mutant: None,
         }
@@ -258,6 +267,23 @@ impl Edges {
     pub(crate) fn fwd(&self, node: NodeId, lane: u8) -> &[Fwd] {
         self.head(node)
             .map_or(&[], |head| self.fwd.slice(self.heads[head][lane as usize]))
+    }
+
+    /// `node`'s flags changed: add its summary bits, as the flags now give
+    /// them, to each source it reads (the old bits stay until a walk).
+    pub(crate) fn reflag(&mut self, table: &NodeTable, node: NodeId) {
+        let Some(&head) = self.head_of.get(node.index() as usize) else {
+            return;
+        };
+        if head == NONE {
+            return;
+        }
+        for lane in 0..LANES {
+            let bit = summary_bit(table, node, lane as u8);
+            for fwd in self.fwd.slice(self.heads[head as usize][lane]) {
+                self.summary[fwd.src as usize] |= bit;
+            }
+        }
     }
 
     /// The lanes reading `src`, as of its last walk or later.
@@ -316,6 +342,7 @@ impl Edges {
         if self.revs.len() < need {
             self.revs.resize(need, Span::EMPTY);
             self.summary.resize(need, 0);
+            self.walked.resize(need, 0);
         }
     }
 
@@ -398,15 +425,20 @@ impl Edges {
     }
 
     /// `src` changed: report each mounted reader's (node, lane) to `hit`,
-    /// prune the entries of unmounted ones, and rewrite the summary.
+    /// prune the entries of unmounted ones, and rewrite the summary. A
+    /// source already walked in propagation `pass` is not walked again.
     pub(crate) fn walk(
         &mut self,
         table: &mut NodeTable,
         src: u32,
+        pass: u32,
         visits: &mut Visits,
         mut hit: impl FnMut(&mut NodeTable, NodeId, u8),
     ) {
-        if src as usize >= self.revs.len() {
+        let Some(walked) = self.walked.get_mut(src as usize) else {
+            return;
+        };
+        if std::mem::replace(walked, pass) == pass {
             return;
         }
         let mut summary = 0;

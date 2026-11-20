@@ -1,15 +1,15 @@
 //! The phases of a window's frame: lanes, read edges and the phase runner
-//! (S4; ADR-048 §4-§6, design rules 1-9).
+//! (ADR-048 §4-§6, design rules 1-9).
 //!
 //! A node's [`Body`] runs in six lanes: Build, Measure, Place, Paint,
 //! Props and Semantics. Each call gets a reader, [`Rd`], whose tracked
 //! reads record an edge (source, node, lane) at the read site, and the
 //! lane's writer ([`BuildCx`] .. [`SemanticsCx`]). A source's change
 //! re-runs exactly the (node, lane) pairs that read it. An unchanged read
-//! set writes no edge (R6, see `edges`).
+//! set writes no edge (see `edges`).
 //!
 //! **The frame** ([`Phases::frame`]):
-//! 1. the one drain ([`Rows::take`]): cell rows captured (R1); an inbox's
+//! 1. the one drain ([`Rows::take`]): cell rows captured; an inbox's
 //!    id queues its owner's ingest, a value cell's id joins the marks;
 //! 2. ingest, in registration order, within [`Config::ingest`]; its local
 //!    edits join the marks;
@@ -19,21 +19,21 @@
 //!    Props, each followed by a boundary that applies the phase's queued
 //!    writes and propagates them. A write that marks a lane already run
 //!    is deferred to the next frame ([`Frame::deferred`]), and stops a
-//!    debug build unless [`Config::strict_phase_writes`] is off; S6's
-//!    F-132 replaces the deferral;
+//!    debug build unless [`Config::strict_phase_writes`] is off; a later
+//!    stage runs such a write in the same frame instead;
 //! 5. Semantics, while assistive technology is on
 //!    ([`Phases::set_semantics`]); otherwise its marks drop.
 //!
 //! **Outside the frame** a [`Lease`] edits the window: states, nodes,
 //! queued-ingest inboxes, and untracked reads (`get`). No writer context
-//! holds one, so phase code cannot read a cell untracked (Am-7).
+//! holds one, so phase code cannot read a cell untracked.
 //!
 //! **Demand** ([`Phases::pending_class`]): the class of the work waiting,
 //! from the pending sources' lane summaries, for the scheduler's latch
-//! (L4; S4b wires it).
+//! (not yet wired: every write wakes as Paint).
 //!
-//! Left to later stages: the equality skip, reconcile and memos (S5),
-//! measure and relayout boundaries (S6), records (S7), publish (S8).
+//! Left to later stages: the equality skip, reconcile and memos,
+//! measure and relayout boundaries, records, and publish.
 
 mod cx;
 mod edges;
@@ -101,7 +101,7 @@ pub mod lane {
         Props = 4;
         /// Its accessibility node.
         Semantics = 5;
-        /// A memo's inputs (S5's memo slots; no node runs it).
+        /// A memo's inputs (no node runs it; memos come later).
         Memo = 6;
     }
 
@@ -154,7 +154,7 @@ impl Default for Config {
     }
 }
 
-/// The class of the work a window has waiting (L4), lowest first.
+/// The class of the work a window has waiting, lowest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DemandClass {
     /// Nothing, or Semantics alone.
@@ -406,6 +406,9 @@ pub struct Phases {
     gone: Vec<NodeId>,
     changed: Vec<CellId>,
     deferred: Vec<(NodeId, u8)>,
+    /// The propagation's number, for the edges' walk-once stamps (0:
+    /// never walked).
+    pass: u32,
     visits: Visits,
     root: NodeId,
     semantics: bool,
@@ -420,7 +423,10 @@ impl Phases {
     /// If `config.cells` is 0 or past `u32::MAX`.
     pub fn new(config: Config, wake: impl Fn() + Send + Sync + 'static, root: impl Body) -> Self {
         let changes = Changes::sized_by(config.cells, "Config::cells", wake);
-        let cells = u32::try_from(config.cells).expect("Config::cells fits a u32");
+        // The set rounds its capacity up: cell ids run to it, and the
+        // locals' ids start past it.
+        let capacity = changes.capacity();
+        let cells = u32::try_from(capacity).expect("Config::cells fits a u32");
         let mut tree = Tree {
             table: NodeTable::with_capacity(config.nodes, config.rows),
             bodies: Vec::with_capacity(config.nodes),
@@ -438,10 +444,10 @@ impl Phases {
         Self {
             rows: Rows::new(&changes),
             tree,
-            edges: Edges::new(config.nodes, config.cells),
+            edges: Edges::new(config.nodes, capacity),
             states: States::new(cells),
             inboxes: Inboxes {
-                by_id: vec![u32::MAX; config.cells],
+                by_id: vec![u32::MAX; capacity],
                 ..Inboxes::default()
             },
             queue: Queue::default(),
@@ -451,6 +457,7 @@ impl Phases {
             gone: Vec::new(),
             changed: Vec::with_capacity(config.cells),
             deferred: Vec::new(),
+            pass: 0,
             visits: Visits::ZERO,
             root,
             semantics: false,
@@ -566,8 +573,9 @@ impl Phases {
     /// One frame. See the module doc. `full`: every node paints and
     /// writes its props (a FULL delta).
     pub fn frame(&mut self, full: bool, delta: &mut FrameDelta) -> Frame {
-        for (node, lane) in std::mem::take(&mut self.deferred) {
-            dirty(&mut self.tree.table, &mut self.tree.work, node, lane);
+        let Tree { table, work, .. } = &mut self.tree;
+        for (node, lane) in self.deferred.drain(..) {
+            dirty(table, work, node, lane);
         }
         self.take();
         self.propagate(None);
@@ -631,9 +639,14 @@ impl Phases {
             let from = marks.srcs().len();
             let applied = inboxes.owned[inbox as usize].drain(budget, states, marks);
             budget = budget.after(applied);
-            inboxes.class[inbox as usize] = marks.srcs()[from..]
+            // An ingest that marked nothing (no budget left, or equal
+            // values) keeps the class it had: its events still wait.
+            let bits = marks.srcs()[from..]
                 .iter()
                 .fold(0, |bits, &src| bits | edges.summary(src));
+            if bits != 0 {
+                inboxes.class[inbox as usize] = bits;
+            }
         }
         inboxes.due.clear();
     }
@@ -641,6 +654,14 @@ impl Phases {
     /// Mark the readers of every marked source. During lane `current`'s
     /// boundary, a reader in a lane already run is deferred.
     fn propagate(&mut self, current: Option<u8>) {
+        if self.marks.srcs().is_empty() {
+            return;
+        }
+        self.pass = self.pass.wrapping_add(1);
+        if self.pass == 0 {
+            self.edges.reset_walks();
+            self.pass = 1;
+        }
         let Self {
             marks,
             edges,
@@ -648,15 +669,16 @@ impl Phases {
             visits,
             deferred,
             config,
+            pass,
             ..
         } = self;
         let Tree { table, work, .. } = tree;
         for &src in marks.srcs() {
-            edges.walk(table, src, visits, |table, node, lane| match current {
+            edges.walk(table, src, *pass, visits, |table, node, lane| match current {
                 Some(current) if lane <= current => {
                     assert!(
                         !(cfg!(debug_assertions) && config.strict_phase_writes),
-                        "a {} write marked {} of {node:?}, which already ran this frame; it runs \
+                        "a {} write marked {} of {node:?}, whose pass is over this frame; it runs \
                          next frame (Config::strict_phase_writes)",
                         lane::NAMES[current as usize],
                         lane::NAMES[lane as usize],
@@ -888,7 +910,12 @@ impl Lease<'_> {
     ///
     /// As [`NodeTable::set_flags`].
     pub fn set_flags(&mut self, node: NodeId, flags: NodeFlags) -> Result<NodeFlags, NodeError> {
-        self.phases.tree.table.set_flags(node, flags)
+        let phases = &mut *self.phases;
+        let old = phases.tree.table.set_flags(node, flags)?;
+        if old.contains(NodeFlags::OVERLAY) != flags.contains(NodeFlags::OVERLAY) {
+            phases.edges.reflag(&phases.tree.table, node);
+        }
+        Ok(old)
     }
 
     /// Mark `lanes` of `node` to run next frame.

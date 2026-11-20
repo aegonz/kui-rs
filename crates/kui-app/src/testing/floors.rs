@@ -122,7 +122,7 @@ impl Harness {
         counts
     }
 
-    /// A steady read set writes no edge (R6): each of `frames` refreshes
+    /// A steady read set writes no edge: each of `frames` refreshes
     /// runs `tick` first, builds, and writes no read edge.
     ///
     /// Warm-up: none. The readers' first runs are the caller's.

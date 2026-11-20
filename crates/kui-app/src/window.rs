@@ -144,7 +144,7 @@ impl CoreWindow {
     ) -> Self {
         let wake = Arc::clone(wake);
         // A cell write is new paint until the scheduler reads the demand
-        // class (S4b).
+        // class (`Phases::pending_class`).
         let phases = Phases::new(config, move || wake.signal(WakeReason::PAINT), root);
         Self {
             phases,

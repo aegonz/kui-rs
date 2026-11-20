@@ -24,7 +24,7 @@
 //! - the read edges agree in both directions, and each node's forward
 //!   list is its read list with immediate repeats collapsed (`Edges`);
 //! - a batch with no read-list change and no unmount wrote no edge and
-//!   left the edges' fingerprint as it was (`EdgeWrites`, R6);
+//!   left the edges' fingerprint as it was (`EdgeWrites`);
 //! - every node's last reads saw the model's current values (`Outputs`).
 //!
 //! Every `fresh_every` steps a fresh window is built from the model, with
@@ -1362,7 +1362,7 @@ pub enum Check {
     /// its read list with immediate repeats collapsed.
     Edges,
     /// A batch that changed no read list and unmounted nothing wrote an
-    /// edge (R6).
+    /// edge.
     EdgeWrites,
     /// A node's last reads saw other values than the model's.
     Outputs,
