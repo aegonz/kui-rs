@@ -2,11 +2,14 @@
 //!
 //! The loop ([`window_loop::WindowLoop`]) and its UI-core seam, the frame
 //! thread, the wake slot, host calls, the clipboard, the event clock,
-//! vsync-source selection and window activity.
+//! vsync-source selection and window activity. With `testing`, the stub
+//! core and a driver that steps the loop with no window (`headless`).
 
 pub mod clipboard;
 #[doc(hidden)]
 pub mod event_clock;
+#[cfg(any(test, feature = "testing"))]
+pub mod headless;
 pub mod host_calls;
 #[cfg(any(test, feature = "testing"))]
 pub mod stub_core;

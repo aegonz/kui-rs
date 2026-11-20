@@ -19,7 +19,9 @@ metrics = []
 # The host's live devtools switches: the present-mode override, the GPU-cost
 # source and the vsync-source override.
 devtools = []
-# Test hooks for other crates' tests: the frame-timings ring's lock count.
+# Test hooks for other crates' tests: the frame-timings ring's lock count,
+# the stub core and the headless loop driver (`app::headless`), which
+# kui-render-bench's `host/` timing-check workloads step.
 testing = ["kui-frame/testing"]
 
 [dependencies]
