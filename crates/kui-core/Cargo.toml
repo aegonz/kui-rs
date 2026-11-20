@@ -18,3 +18,12 @@ workspace = true
 [dev-dependencies]
 # The dependency gate reads `cargo metadata`.
 serde_json.workspace = true
+# The allocation tests (`tests/allocations.rs`) count with KUI's counting
+# allocator.
+kui-counters.workspace = true
+
+# The loom models of the cells and the inbox (`tests/loom_cells.rs`), which
+# only a `RUSTFLAGS="--cfg loom"` build compiles. The version kui-frame's
+# models use, so the lock file gains no package.
+[target.'cfg(loom)'.dev-dependencies]
+loom = { version = "=0.7.2", features = ["checkpoint"] }
