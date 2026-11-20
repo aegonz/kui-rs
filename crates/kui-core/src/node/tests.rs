@@ -366,3 +366,137 @@ fn a_slot_and_a_row_block_at_their_last_generation_are_retired() {
     assert_eq!(t.node(next).unwrap().rows().get(0).unwrap().index(), 2);
     assert_eq!(t.id_at(0), None);
 }
+
+#[test]
+fn a_mount_anchored_outside_its_parent_is_refused() {
+    let mut t = NodeTable::new();
+    let root = t.mount(None, At::End, spec()).unwrap();
+    let other = t.mount(None, At::End, spec()).unwrap();
+    let child = t.mount(Some(root), At::End, spec()).unwrap();
+    let stranger = t.mount(Some(other), At::End, spec()).unwrap();
+    let with_rows = MountSpec { rows: 2, ..spec() };
+    assert_eq!(
+        t.mount(Some(root), At::Before(stranger), with_rows),
+        Err(NodeError::NotASibling)
+    );
+    assert_eq!(
+        t.mount(None, At::After(child), with_rows),
+        Err(NodeError::NotASibling),
+        "a root is placed among the roots only"
+    );
+    assert_eq!(
+        t.mount(Some(child), At::After(root), with_rows),
+        Err(NodeError::NotASibling)
+    );
+    assert_eq!((t.len(), t.slots(), t.row_slots()), (4, 4, 0));
+    assert_eq!(kids(&t, root), [child]);
+    let first = t.mount(None, At::Before(root), spec()).unwrap();
+    assert_eq!(t.roots().iter().collect::<Vec<_>>(), [first, root, other]);
+}
+
+#[test]
+fn siblings_iterate_from_both_ends_until_they_meet() {
+    let mut t = NodeTable::new();
+    let root = t.mount(None, At::End, spec()).unwrap();
+    let all: Vec<_> = (0..5)
+        .map(|_| t.mount(Some(root), At::End, spec()).unwrap())
+        .collect();
+    let mut it = t.children(root).unwrap().iter();
+    assert_eq!(it.len(), 5);
+    assert_eq!(it.next(), Some(all[0]));
+    assert_eq!(it.next_back(), Some(all[4]));
+    assert_eq!(it.next(), Some(all[1]));
+    assert_eq!(it.next_back(), Some(all[3]));
+    assert_eq!(it.len(), 1);
+    assert_eq!(it.next_back(), Some(all[2]));
+    assert_eq!((it.len(), it.next(), it.next_back()), (0, None, None));
+    assert_eq!(it.next(), None, "fused");
+}
+
+#[test]
+fn a_full_row_space_refuses_a_mount_and_a_new_row_count() {
+    let mut t = NodeTable::new();
+    t.rows_mut_for_test().set_limit_for_test(2);
+    let with = |rows| MountSpec { rows, ..spec() };
+    let root = t.mount(None, At::End, with(2)).unwrap();
+    assert_eq!(
+        t.mount(Some(root), At::End, with(2)),
+        Err(NodeError::RowsFull)
+    );
+    assert_eq!((t.len(), t.slots(), t.row_slots()), (1, 1, 2));
+    assert_eq!(t.set_rows(root, 3), Err(NodeError::RowsFull));
+    assert_eq!(t.node(root).unwrap().rows().len(), 2, "kept on an error");
+    let one = t.mount(Some(root), At::End, with(1)).unwrap();
+    assert_eq!(t.node(one).unwrap().rows().get(0).unwrap().index(), 2);
+    assert_eq!(
+        t.mount(Some(root), At::End, with(1)),
+        Err(NodeError::RowsFull)
+    );
+    t.unmount(one, |_| ()).unwrap();
+    let again = t.mount(Some(root), At::End, with(1)).unwrap();
+    assert_eq!(
+        t.node(again).unwrap().rows().get(0).unwrap().index(),
+        2,
+        "a freed block still serves at the limit"
+    );
+}
+
+#[test]
+fn a_panicking_unmount_callback_still_removes_the_whole_subtree() {
+    let mut t = NodeTable::new();
+    let root = t.mount(None, At::End, spec()).unwrap();
+    let a = t.mount(Some(root), At::End, spec()).unwrap();
+    let b = t
+        .mount(Some(root), At::End, MountSpec { rows: 3, ..spec() })
+        .unwrap();
+    let c = t.mount(Some(root), At::End, spec()).unwrap();
+    let b1 = t
+        .mount(Some(b), At::End, MountSpec { rows: 1, ..spec() })
+        .unwrap();
+    let b2 = t.mount(Some(b), At::End, spec()).unwrap();
+    let b11 = t.mount(Some(b1), At::End, spec()).unwrap();
+    let mut seen = Vec::new();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        t.unmount(b, |gone| {
+            seen.push(gone.id);
+            assert!(seen.len() < 2, "the callback fails part way");
+        })
+    }));
+    assert!(result.is_err());
+    assert_eq!(seen, [b11, b1], "reported up to the panic");
+    assert_eq!(kids(&t, root), [a, c]);
+    for id in [b, b1, b2, b11] {
+        assert!(!t.contains(id), "{id:?} is freed");
+    }
+    assert_eq!((t.len(), t.live_rows()), (3, 0));
+    assert_eq!(t.preorder(root).unwrap().collect::<Vec<_>>(), [root, a, c]);
+    // The freed slots are all reusable.
+    for _ in 0..4 {
+        t.mount(Some(a), At::End, spec()).unwrap();
+    }
+    assert_eq!((t.len(), t.slots()), (7, 7));
+}
+
+#[test]
+fn nodes_and_lane_bits_read_by_slot_index() {
+    let mut t = NodeTable::new();
+    let root = t.mount(None, At::End, spec()).unwrap();
+    let child = t.mount(Some(root), At::End, spec()).unwrap();
+    assert_eq!(t.node_at(child.index()).unwrap().id(), child);
+    assert_eq!(t.node_at(child.index()).unwrap().parent(), Some(root));
+    t.lanes_at_mut(child.index())
+        .unwrap()
+        .insert(LaneBits::from_bits(0b100));
+    assert_eq!(t.node(child).unwrap().lanes(), LaneBits::from_bits(0b100));
+    t.unmount(child, |_| ()).unwrap();
+    assert!(t.node_at(child.index()).is_none());
+    assert!(t.lanes_at_mut(child.index()).is_none());
+    assert!(t.node_at(99).is_none() && t.lanes_at_mut(99).is_none());
+}
+
+#[test]
+fn the_table_crosses_threads() {
+    const fn send_sync<T: Send + Sync>() {}
+    send_sync::<NodeTable>();
+    send_sync::<NodeId>();
+}

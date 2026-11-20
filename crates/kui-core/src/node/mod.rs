@@ -60,6 +60,9 @@ use rows::{RowAlloc, RowSpan};
 pub enum Node {}
 
 /// A mounted node: a lease on one slot of the node table.
+///
+/// It names its slot, not its table: another table with a live node at the
+/// same index and generation answers it too.
 pub type NodeId = Handle<Node>;
 
 /// What sort of node it is, as the code that mounts nodes numbers its
@@ -285,7 +288,7 @@ impl std::error::Error for NodeError {}
 
 /// The node table: dense header columns by node index.
 pub struct NodeTable {
-    ids: Ids,
+    ids: Ids<Node>,
     kind: Vec<NodeKind>,
     parent: Vec<u32>,
     depth: Vec<u16>,
@@ -376,10 +379,12 @@ impl NodeTable {
             }
         };
         let pos = self.resolve(parent, at)?;
-        let rows = self.row_alloc.alloc(spec.rows)?;
-        let Some(id) = self.ids.lease::<Node>() else {
-            self.row_alloc.free(rows);
+        if !self.ids.can_lease() {
             return Err(NodeError::Full);
+        }
+        let rows = self.row_alloc.alloc(spec.rows)?;
+        let Some(id) = self.ids.lease() else {
+            unreachable!("a lease the id space has room for");
         };
         let index = id.index();
         let i = index as usize;
@@ -412,8 +417,9 @@ impl NodeTable {
     /// Returns how many nodes it removed. O(the subtree).
     ///
     /// Every removed node's id is stale by the time `on_unmount` sees it,
-    /// and its rows are free. If `on_unmount` panics, the nodes not yet
-    /// reported stay leased but out of the tree.
+    /// and its rows are free. If `on_unmount` panics, the rest of the
+    /// subtree is still removed as the panic unwinds, without being
+    /// reported, so the table never names a freed node.
     pub fn unmount(
         &mut self,
         id: NodeId,
@@ -421,27 +427,18 @@ impl NodeTable {
     ) -> Result<u32, NodeError> {
         let root = self.index_of(id).ok_or(NodeError::Stale)?;
         self.links.unlink(self.parent[root as usize], root);
-        // Post-order through the links: each node is freed once its
-        // children are, and a freed node's links stay readable until a
-        // later mount reuses its slot.
+        let next = self.links.first_leaf(root);
+        let mut walk = Unmounting {
+            table: self,
+            root,
+            next,
+        };
         let mut removed = 0;
-        let mut current = self.links.first_leaf(root);
-        loop {
-            let next = if current == root {
-                NIL
-            } else {
-                match self.links.next(current) {
-                    NIL => self.parent[current as usize],
-                    sibling => self.links.first_leaf(sibling),
-                }
-            };
-            on_unmount(self.free(current));
+        while let Some(gone) = walk.step() {
+            on_unmount(gone);
             removed += 1;
-            if next == NIL {
-                return Ok(removed);
-            }
-            current = next;
         }
+        Ok(removed)
     }
 
     /// Move `child` to `at` among its siblings. O(1).
@@ -479,6 +476,16 @@ impl NodeTable {
     /// index.
     pub fn id_at(&self, index: u32) -> Option<NodeId> {
         self.ids.live_at(index)
+    }
+
+    /// The node mounted at slot `index`, or `None` when the slot is free.
+    pub fn node_at(&self, index: u32) -> Option<NodeRef<'_>> {
+        let id = self.ids.live_at(index)?;
+        Some(NodeRef {
+            table: self,
+            index,
+            id,
+        })
     }
 
     /// How many nodes are mounted.
@@ -540,6 +547,14 @@ impl NodeTable {
         Some(&mut self.lanes[index as usize])
     }
 
+    /// The lane bits of the node mounted at slot `index`, to set or clear
+    /// in place, or `None` when the slot is free: for work lists kept by
+    /// index.
+    pub fn lanes_at_mut(&mut self, index: u32) -> Option<&mut LaneBits> {
+        self.ids.live_at(index)?;
+        Some(&mut self.lanes[index as usize])
+    }
+
     /// Replace `id`'s flags; returns the old ones.
     pub fn set_flags(&mut self, id: NodeId, flags: NodeFlags) -> Result<NodeFlags, NodeError> {
         let index = self.index_of(id).ok_or(NodeError::Stale)?;
@@ -563,6 +578,10 @@ impl NodeTable {
     /// Give `id` a new block of `count` rows (none for 0) in place of the
     /// rows it owns; returns the old rows, now free. On an error the node
     /// keeps its rows.
+    ///
+    /// Rows are recycled by exact block length (see [`NodeTable::row_slots`]),
+    /// so the row space a mix of lengths needs is bounded per length, not
+    /// by the rows live in total.
     pub fn set_rows(&mut self, id: NodeId, count: u8) -> Result<NodeRows, NodeError> {
         let index = self.index_of(id).ok_or(NodeError::Stale)? as usize;
         let span = self.row_alloc.alloc(count)?;
@@ -590,6 +609,15 @@ impl NodeTable {
     }
 
     /// The row space: every row index is below it.
+    ///
+    /// A freed block is reused only by a block of the same length, so with
+    /// none retired the space is the sum, over each length, of the most
+    /// blocks of that length ever live at once, times the length. A steady
+    /// mix of lengths never grows it; a workload that shifts between
+    /// lengths grows it by the new lengths' peaks. It stops at
+    /// [`kui_records::PropId`]'s index range (2^24 rows), past which
+    /// mounts and [`NodeTable::set_rows`] that need a new block fail with
+    /// [`NodeError::RowsFull`].
     pub const fn row_slots(&self) -> u32 {
         self.row_alloc.slots()
     }
@@ -643,7 +671,7 @@ impl NodeTable {
         let i = index as usize;
         let id = self
             .ids
-            .live_at::<Node>(index)
+            .live_at(index)
             .expect("an unmount frees only mounted nodes");
         let span = self.rows[i];
         let gone = Unmounted {
@@ -662,7 +690,7 @@ impl NodeTable {
 
     /// The table's id space, for tests that reach the retirement path.
     #[cfg(test)]
-    pub(crate) const fn ids_mut_for_test(&mut self) -> &mut Ids {
+    pub(crate) const fn ids_mut_for_test(&mut self) -> &mut Ids<Node> {
         &mut self.ids
     }
 
@@ -670,6 +698,42 @@ impl NodeTable {
     #[cfg(test)]
     pub(crate) const fn rows_mut_for_test(&mut self) -> &mut RowAlloc {
         &mut self.row_alloc
+    }
+}
+
+/// An unmount's walk: post-order through the links, each node freed once
+/// its children are. A freed node's links stay readable until a later
+/// mount reuses its slot, which cannot happen while the walk holds the
+/// table. Dropping the walk finishes it, so a panicking callback cannot
+/// leave freed nodes in the tree.
+struct Unmounting<'t> {
+    table: &'t mut NodeTable,
+    root: u32,
+    next: u32,
+}
+
+impl Unmounting<'_> {
+    fn step(&mut self) -> Option<Unmounted> {
+        let current = self.next;
+        if current == NIL {
+            return None;
+        }
+        let links = &self.table.links;
+        self.next = if current == self.root {
+            NIL
+        } else {
+            match links.next(current) {
+                NIL => self.table.parent[current as usize],
+                sibling => links.first_leaf(sibling),
+            }
+        };
+        Some(self.table.free(current))
+    }
+}
+
+impl Drop for Unmounting<'_> {
+    fn drop(&mut self) {
+        while self.step().is_some() {}
     }
 }
 

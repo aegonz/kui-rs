@@ -4,9 +4,10 @@
 //! Each size runs batches of 1,000 operations at random siblings. So that
 //! every operation sees about the stated sibling count, the batch is spread
 //! over enough parents that no list grows by more than a tenth during it:
-//! 1,000 parents of 10 children, 10 of 1,000, one of 100,000. The reading
-//! is the fastest of 15 batches per operation, which drops time the thread
-//! spent preempted on a loaded machine.
+//! 1,000 parents of 10 children, 10 of 1,000, one of 100,000. The sizes
+//! take turns batch by batch, and the reading is the fastest of 15 batches
+//! per operation, which drops time the thread spent preempted on a loaded
+//! machine.
 //!
 //! The bar: an operation at 100,000 siblings costs at most `LIMIT` times
 //! what it costs at 10. A walk over the siblings would cost thousands of
@@ -43,40 +44,71 @@ struct Op {
     b: usize,
 }
 
-/// Nanoseconds per insert, move and remove with `siblings` siblings.
-fn measure(siblings: usize) -> [f64; 3] {
-    let parents = (10 * BATCH / siblings).max(1);
-    let spec = MountSpec::new(NodeKind::new(1));
-    let mut t = NodeTable::with_capacity(1 + parents * (siblings + BATCH), 0);
-    let root = t.mount(None, At::End, spec).unwrap();
-    let parent_ids: Vec<NodeId> = (0..parents)
-        .map(|_| t.mount(Some(root), At::End, spec).unwrap())
-        .collect();
-    let kids: Vec<Vec<NodeId>> = parent_ids
-        .iter()
-        .map(|&p| {
-            (0..siblings)
-                .map(|_| t.mount(Some(p), At::End, spec).unwrap())
-                .collect()
-        })
-        .collect();
-    let mut rng = Rng(0x51B1_1265 ^ siblings as u64);
-    let ops: Vec<Op> = (0..BATCH)
-        .map(|j| Op {
-            parent: j % parents,
-            a: rng.below(siblings),
-            b: rng.below(siblings),
-        })
-        .collect();
-    let mut removal: Vec<usize> = (0..BATCH).collect();
-    for k in (1..BATCH).rev() {
-        removal.swap(k, rng.below(k + 1));
+/// One sibling count's tree and its operations.
+struct Setup {
+    t: NodeTable,
+    parent_ids: Vec<NodeId>,
+    kids: Vec<Vec<NodeId>>,
+    ops: Vec<Op>,
+    removal: Vec<usize>,
+    inserted: Vec<NodeId>,
+    best: [Duration; 3],
+}
+
+impl Setup {
+    fn new(siblings: usize) -> Self {
+        let parents = (10 * BATCH / siblings).max(1);
+        let spec = MountSpec::new(NodeKind::new(1));
+        let mut t = NodeTable::with_capacity(1 + parents * (siblings + 1) + BATCH, 0);
+        let root = t.mount(None, At::End, spec).unwrap();
+        let parent_ids: Vec<NodeId> = (0..parents)
+            .map(|_| t.mount(Some(root), At::End, spec).unwrap())
+            .collect();
+        let kids: Vec<Vec<NodeId>> = parent_ids
+            .iter()
+            .map(|&p| {
+                (0..siblings)
+                    .map(|_| t.mount(Some(p), At::End, spec).unwrap())
+                    .collect()
+            })
+            .collect();
+        let mut rng = Rng(0x51B1_1265 ^ siblings as u64);
+        let ops: Vec<Op> = (0..BATCH)
+            .map(|j| Op {
+                parent: j % parents,
+                a: rng.below(siblings),
+                b: rng.below(siblings),
+            })
+            .collect();
+        let mut removal: Vec<usize> = (0..BATCH).collect();
+        for k in (1..BATCH).rev() {
+            removal.swap(k, rng.below(k + 1));
+        }
+        Self {
+            t,
+            parent_ids,
+            kids,
+            ops,
+            removal,
+            inserted: vec![root; BATCH],
+            best: [Duration::MAX; 3],
+        }
     }
-    let mut inserted = vec![root; BATCH];
-    let mut best = [Duration::MAX; 3];
-    for _ in 0..REPEATS {
+
+    /// One batch of each operation; keeps the fastest of each.
+    fn batch(&mut self) {
+        let spec = MountSpec::new(NodeKind::new(1));
+        let Self {
+            t,
+            parent_ids,
+            kids,
+            ops,
+            removal,
+            inserted,
+            best,
+        } = self;
         let start = Instant::now();
-        for (slot, op) in inserted.iter_mut().zip(&ops) {
+        for (slot, op) in inserted.iter_mut().zip(ops.iter()) {
             let anchor = kids[op.parent][op.a];
             *slot = t
                 .mount(Some(parent_ids[op.parent]), At::Before(anchor), spec)
@@ -85,27 +117,40 @@ fn measure(siblings: usize) -> [f64; 3] {
         best[0] = best[0].min(start.elapsed());
 
         let start = Instant::now();
-        for op in &ops {
+        for op in ops.iter() {
             let row = &kids[op.parent];
             t.move_to(row[op.a], At::After(row[op.b])).unwrap();
         }
         best[1] = best[1].min(start.elapsed());
 
         let start = Instant::now();
-        for &k in &removal {
+        for &k in removal.iter() {
             black_box(t.unmount(inserted[k], |_| ()).unwrap());
         }
         best[2] = best[2].min(start.elapsed());
     }
-    for (p, row) in parent_ids.iter().zip(&kids) {
-        assert_eq!(t.children(*p).unwrap().len(), row.len());
+
+    /// Nanoseconds per insert, move and remove, after checking the tree
+    /// is back to its starting shape.
+    fn readings(&self) -> [f64; 3] {
+        for (p, row) in self.parent_ids.iter().zip(&self.kids) {
+            assert_eq!(self.t.children(*p).unwrap().len(), row.len());
+        }
+        self.best.map(|d| d.as_nanos() as f64 / BATCH as f64)
     }
-    best.map(|d| d.as_nanos() as f64 / BATCH as f64)
 }
 
 #[test]
 fn child_operations_do_not_scale_with_the_sibling_count() {
-    let readings: Vec<[f64; 3]> = SIZES.iter().map(|&n| measure(n)).collect();
+    let mut setups: Vec<Setup> = SIZES.iter().map(|&n| Setup::new(n)).collect();
+    // The sizes take turns, so a stretch of machine load falls on all of
+    // them rather than on one.
+    for _ in 0..REPEATS {
+        for setup in &mut setups {
+            setup.batch();
+        }
+    }
+    let readings: Vec<[f64; 3]> = setups.iter().map(Setup::readings).collect();
     println!("ns per operation (fastest of {REPEATS} batches of {BATCH}):");
     println!(
         "{:>10} {:>9} {:>9} {:>9}",

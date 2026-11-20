@@ -15,10 +15,14 @@
 //! leased again, so no (index, generation) pair is ever handed out twice.
 //! A slot is retired only after about four billion leases.
 //!
-//! [`Ids`] is the id space alone, for tables that keep their values in
+//! [`Ids<T>`] is the id space alone, for tables that keep their values in
 //! columns of their own (the node table). [`Slab<T>`] adds one value per
 //! slot. Neither allocates once its slots exist: a lease that reuses an
 //! index writes in place.
+//!
+//! A handle carries no identity of the space it came from: another space
+//! of the same `T` with a live slot at the same index and generation
+//! answers it too. Keep each handle with the table that made it.
 
 #![forbid(unsafe_code)]
 
@@ -118,28 +122,48 @@ struct Entry {
     link: u32,
 }
 
-/// An id space: recycled indices with generations, and no values.
+/// An id space for handles to `T`: recycled indices with generations, and
+/// no values.
 ///
 /// Freed indices are reused last in, first out, through a free list
 /// threaded through the slots themselves, so freeing never allocates and
 /// the next lease reuses the slot whose data is most likely still in the
 /// cache. With nothing retired, the slot count is exactly the most slots
 /// ever live at once.
-#[derive(Debug, Clone)]
-pub struct Ids {
+pub struct Ids<T> {
     entries: Vec<Entry>,
     free: u32,
     live: u32,
     retired: u32,
+    marker: PhantomData<fn() -> T>,
 }
 
-impl Default for Ids {
+impl<T> Default for Ids<T> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Ids {
+impl<T> Clone for Ids<T> {
+    fn clone(&self) -> Self {
+        Self {
+            entries: self.entries.clone(),
+            ..*self
+        }
+    }
+}
+
+impl<T> fmt::Debug for Ids<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ids")
+            .field("live", &self.live)
+            .field("slots", &self.slots())
+            .field("retired", &self.retired)
+            .finish()
+    }
+}
+
+impl<T> Ids<T> {
     /// The most slots an id space holds. The indices above it mark the
     /// slots' states.
     pub const MAX_SLOTS: u32 = RETIRED;
@@ -151,6 +175,7 @@ impl Ids {
             free: END,
             live: 0,
             retired: 0,
+            marker: PhantomData,
         }
     }
 
@@ -162,10 +187,16 @@ impl Ids {
         }
     }
 
+    /// Whether a lease would succeed: a slot is free, or the space has
+    /// room for a new one.
+    pub fn can_lease(&self) -> bool {
+        self.free != END || self.entries.len() < Self::MAX_SLOTS as usize
+    }
+
     /// Lease a slot: the most recently freed one, with its generation
     /// bumped, or a new one when none is free. `None` when the space holds
     /// [`Ids::MAX_SLOTS`] slots and none is free.
-    pub fn lease<T>(&mut self) -> Option<Handle<T>> {
+    pub fn lease(&mut self) -> Option<Handle<T>> {
         let index = if self.free == END {
             let index = u32::try_from(self.entries.len())
                 .ok()
@@ -193,7 +224,7 @@ impl Ids {
     /// End a lease. Returns `false`, and changes nothing, when `handle` is
     /// stale. A slot whose generation is `u32::MAX` is retired instead of
     /// freed.
-    pub fn release<T>(&mut self, handle: Handle<T>) -> bool {
+    pub fn release(&mut self, handle: Handle<T>) -> bool {
         if !self.contains(handle) {
             return false;
         }
@@ -210,14 +241,14 @@ impl Ids {
     }
 
     /// Whether `handle` names its slot's current occupant.
-    pub fn contains<T>(&self, handle: Handle<T>) -> bool {
+    pub fn contains(&self, handle: Handle<T>) -> bool {
         self.entries
             .get(handle.index as usize)
             .is_some_and(|e| e.link == OCCUPIED && e.generation == handle.generation.get())
     }
 
     /// The handle of slot `index`'s current occupant, if it has one.
-    pub fn live_at<T>(&self, index: u32) -> Option<Handle<T>> {
+    pub fn live_at(&self, index: u32) -> Option<Handle<T>> {
         let entry = self.entries.get(index as usize)?;
         if entry.link != OCCUPIED {
             return None;
@@ -256,7 +287,7 @@ impl Ids {
 /// size allocates nothing of its own (a `T` may still allocate).
 #[derive(Clone)]
 pub struct Slab<T> {
-    ids: Ids,
+    ids: Ids<T>,
     values: Vec<Option<T>>,
 }
 
@@ -293,7 +324,7 @@ impl<T> Slab<T> {
     }
 
     /// Store `value` and return its handle, or give the value back when
-    /// the slab holds [`Ids::MAX_SLOTS`] values.
+    /// the slab holds [`Ids::MAX_SLOTS`] values and none is free.
     pub fn try_insert(&mut self, value: T) -> Result<Handle<T>, T> {
         let Some(handle) = self.ids.lease() else {
             return Err(value);
@@ -385,13 +416,13 @@ mod tests {
 
     #[test]
     fn a_freed_index_is_reused_with_the_next_generation() {
-        let mut ids = Ids::new();
-        let a: Handle<()> = ids.lease().unwrap();
-        let b: Handle<()> = ids.lease().unwrap();
+        let mut ids = Ids::<()>::new();
+        let a = ids.lease().unwrap();
+        let b = ids.lease().unwrap();
         assert_eq!((a.index(), a.generation()), (0, 1));
         assert_eq!((b.index(), b.generation()), (1, 1));
         assert!(ids.release(a));
-        let c: Handle<()> = ids.lease().unwrap();
+        let c = ids.lease().unwrap();
         assert_eq!((c.index(), c.generation()), (0, 2));
         assert_ne!(a, c);
         assert!(!ids.contains(a), "the old lease is stale");
@@ -401,11 +432,11 @@ mod tests {
 
     #[test]
     fn a_stale_release_changes_nothing() {
-        let mut ids = Ids::new();
-        let a: Handle<()> = ids.lease().unwrap();
+        let mut ids = Ids::<()>::new();
+        let a = ids.lease().unwrap();
         assert!(ids.release(a));
         assert!(!ids.release(a), "released twice");
-        let b: Handle<()> = ids.lease().unwrap();
+        let b = ids.lease().unwrap();
         assert!(!ids.release(a), "the old lease cannot end the new one");
         assert!(ids.contains(b));
         assert_eq!(ids.live(), 1);
@@ -413,28 +444,28 @@ mod tests {
 
     #[test]
     fn free_slots_are_reused_last_in_first_out() {
-        let mut ids = Ids::new();
-        let handles: Vec<Handle<()>> = (0..4).map(|_| ids.lease().unwrap()).collect();
+        let mut ids = Ids::<()>::new();
+        let handles: Vec<_> = (0..4).map(|_| ids.lease().unwrap()).collect();
         ids.release(handles[1]);
         ids.release(handles[3]);
-        assert_eq!(ids.lease::<()>().unwrap().index(), 3);
-        assert_eq!(ids.lease::<()>().unwrap().index(), 1);
-        assert_eq!(ids.lease::<()>().unwrap().index(), 4, "a new slot");
+        assert_eq!(ids.lease().unwrap().index(), 3);
+        assert_eq!(ids.lease().unwrap().index(), 1);
+        assert_eq!(ids.lease().unwrap().index(), 4, "a new slot");
     }
 
     #[test]
     fn a_slot_at_the_last_generation_is_retired() {
-        let mut ids = Ids::new();
-        let a: Handle<()> = ids.lease().unwrap();
+        let mut ids = Ids::<()>::new();
+        let a = ids.lease().unwrap();
         ids.set_generation_for_test(0, u32::MAX);
-        let last = ids.live_at::<()>(0).unwrap();
+        let last = ids.live_at(0).unwrap();
         assert!(!ids.contains(a));
         assert_eq!(last.generation(), u32::MAX);
         assert!(ids.release(last));
         assert_eq!(ids.retired(), 1);
-        let b: Handle<()> = ids.lease().unwrap();
+        let b = ids.lease().unwrap();
         assert_eq!(b.index(), 1, "the retired index is never leased again");
-        assert!(ids.live_at::<()>(0).is_none());
+        assert!(ids.live_at(0).is_none());
         assert!(!ids.release(last));
         assert_eq!((ids.live(), ids.slots()), (1, 2));
     }
@@ -453,5 +484,43 @@ mod tests {
         *slab.get_mut(b).unwrap() = "third";
         assert_eq!(slab.iter().collect::<Vec<_>>(), [(b, &"third")]);
         assert_eq!((slab.len(), slab.slots()), (1, 1));
+    }
+
+    #[test]
+    fn the_slab_refills_the_last_hole_first_and_iterates_past_holes() {
+        let mut slab = Slab::with_capacity(4);
+        let handles: Vec<_> = (0..4).map(|k| slab.try_insert(k).unwrap()).collect();
+        assert_eq!(slab.remove(handles[1]), Some(1));
+        assert_eq!(slab.remove(handles[2]), Some(2));
+        assert_eq!(slab.iter().map(|(_, &v)| v).collect::<Vec<_>>(), [0, 3]);
+        let again = slab.try_insert(20).unwrap();
+        assert_eq!(again.index(), 2, "the last hole first");
+        let seen: Vec<_> = slab.iter().map(|(h, &v)| (h.index(), v)).collect();
+        assert_eq!(seen, [(0, 0), (2, 20), (3, 3)]);
+        assert!(slab.contains(again) && !slab.contains(handles[1]));
+        assert_eq!((slab.len(), slab.slots()), (3, 4));
+    }
+
+    #[test]
+    fn a_slab_slot_at_the_last_generation_is_retired() {
+        let mut slab = Slab::new();
+        let a = slab.insert('a');
+        slab.ids.set_generation_for_test(0, u32::MAX);
+        let last = slab.ids.live_at(0).unwrap();
+        assert_eq!(slab.get(a), None);
+        assert_eq!(slab.remove(last), Some('a'));
+        let b = slab.insert('b');
+        assert_eq!(b.index(), 1, "the retired slot is never filled again");
+        assert_eq!(slab.ids.retired(), 1);
+        assert_eq!(slab.get(last), None);
+        assert_eq!(slab.iter().map(|(h, _)| h).collect::<Vec<_>>(), [b]);
+    }
+
+    #[test]
+    fn handles_and_slabs_cross_threads() {
+        const fn send_sync<T: Send + Sync>() {}
+        send_sync::<Handle<std::rc::Rc<()>>>();
+        send_sync::<Ids<std::rc::Rc<()>>>();
+        send_sync::<Slab<String>>();
     }
 }
