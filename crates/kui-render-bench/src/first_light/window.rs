@@ -47,8 +47,8 @@
 //!   clock read and the current event's type and time), one channel send
 //!   (a lock) and one wake of the frame thread. Per tick, on the link's run
 //!   loop: the wake slot's store, and a wake only while the loop runs its
-//!   link for the scheduler's slots: the paced loop's ticks wake nothing
-//!   (F-117), and the summary counts the frame thread's wakes.
+//!   link for the scheduler's slots: the paced loop's ticks wake nothing,
+//!   and the summary counts the frame thread's wakes.
 //! - twice per run, on no frame's path: a census of the process's threads
 //!   and their CPU times ([`super::threads`]), on the frame thread right
 //!   after the first frame's present call and on the main thread at the
@@ -141,7 +141,7 @@ const LOOP_COSTS: &str = "per frame (frame thread, kui-host's paced window loop)
     stamp, one channel send (a lock), one wake of the frame thread. Per tick (the link's run \
     loop): the run's tick count and the tick's two words (three relaxed atomics), the wake \
     slot's store and, only while the loop runs its link for the scheduler's slots, one wake \
-    (a paced loop's ticks wake nothing: F-117). Twice per run (no frame's path): a census of the \
+    (a paced loop's ticks wake nothing). Twice per run (no frame's path): a census of the \
     process's threads, after the first frame's present call (frame thread) and at the run's end \
     (main thread), for the per-thread CPU table.";
 /// Where the display check reads its bounds, for the run's files.
@@ -900,8 +900,9 @@ struct FirstLight {
     process_first: Option<Duration>,
     process_last: Option<Duration>,
     /// The census of the process's threads right after the first present
-    /// call (the per-thread CPU table's start).
+    /// call (the per-thread CPU table's start), taken or tried once.
     threads_first: Option<Census>,
+    threads_tried: bool,
 }
 
 impl FirstLight {
@@ -943,6 +944,7 @@ impl FirstLight {
             process_first: None,
             process_last: None,
             threads_first: None,
+            threads_tried: false,
             shared: Arc::clone(shared),
             args,
             meta,
@@ -1346,8 +1348,10 @@ impl UiCore<SurfaceFrame> for FirstLight {
             self.process_last = process_cpu_time();
         }
         self.count_allocs(timings.frame_id);
-        if self.threads_first.is_none() {
-            // After the first frame's count: the census allocates.
+        if !self.threads_tried {
+            // After the first frame's count: the census allocates. Tried
+            // once: a failed census leaves no table, not a census a frame.
+            self.threads_tried = true;
             self.threads_first = threads::census(stamp_ns(Instant::now()));
         }
     }
@@ -1639,7 +1643,12 @@ mod tests {
     const HEIGHT: u32 = 640;
 
     fn core(shared: &Arc<DeviceShared>, bridge: &Arc<Bridge>) -> FirstLight {
-        let args = Args::parse_from_checked(["kui-first-light"]).expect("the default flags");
+        core_with(shared, bridge, &[])
+    }
+
+    fn core_with(shared: &Arc<DeviceShared>, bridge: &Arc<Bridge>, flags: &[&str]) -> FirstLight {
+        let command = std::iter::once("kui-first-light").chain(flags.iter().copied());
+        let args = Args::parse_from_checked(command).expect("the flags");
         FirstLight::new(
             args,
             Meta::default(),
@@ -1836,5 +1845,35 @@ mod tests {
         assert_eq!(core.next_wake(t1), ControlFlow::Break);
         assert!(!core.build(&frame(3, t1)));
         assert_eq!(core.frames.len(), 2);
+    }
+
+    /// A change after idle records when it fell due and when the host woke
+    /// for it, and the run counts the loop's iterations and its frames
+    /// (the wakes that built nothing are the difference).
+    #[test]
+    fn a_change_after_idle_records_its_demand_and_the_wake_for_it() {
+        let shared = DeviceShared::new(&DeviceOptions::default())
+            .unwrap_or_else(|error| panic!("{error}: the GPU tests need a Metal adapter"));
+        let bridge = Arc::new(Bridge::default());
+        let mut core = core_with(&shared, &bridge, &["--idle-burst-ms", "1"]);
+        // The first frame starts the schedule: a change 1 ms after its start.
+        assert!(core.build(&frame(1, Instant::now())));
+        let first_start = core.frames[0].produce_start_ns;
+        assert!(!core.frames[0].bars);
+        std::thread::sleep(2 * MS);
+        let woke = Instant::now();
+        assert_eq!(core.next_wake(woke), ControlFlow::Continue);
+        assert!(core.build(&frame(2, woke)));
+        let record = core.frames[1];
+        assert!(record.bars);
+        assert_eq!(record.demand_ns, Some(first_start + 1_000_000));
+        assert_eq!(record.wake_ns, Some(stamp_ns(woke)));
+        assert!(record.produce_start_ns >= stamp_ns(woke));
+        assert_eq!(record.burst_frame, Some(0));
+        // The next change is 1 ms after this frame's start: a timed wake,
+        // with no stamp held for it yet.
+        assert!(matches!(core.next_wake(woke), ControlFlow::WaitUntil(_)));
+        assert_eq!(core.wake_ns, None);
+        assert_eq!((core.iterations, core.built), (2, 2));
     }
 }

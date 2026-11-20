@@ -410,8 +410,8 @@ pub struct WakeSlot {
     /// Ticks delivered so far: a taker tells the ticks a newer one
     /// overwrote from refreshes the link never delivered.
     ticks_delivered: AtomicU64,
-    /// A tick is stored and counted but wakes nothing (F-117): the window
-    /// loop sets it while its pacer times the frames, and while its link
+    /// A tick is stored and counted but wakes nothing: the window loop
+    /// sets it while its pacer times the frames, and while its link
     /// is stopped ([`Self::set_link_quiet`]).
     link_quiet: AtomicBool,
     /// The last deadline to come due, as one offset from `origin`.
@@ -612,8 +612,8 @@ impl WakeSlot {
         *self.before_take.0.lock() = Some(Box::new(hook));
     }
 
-    /// Whether a link tick wakes the window's UI thread (F-117). The window
-    /// loop turns the wake off while its pacer times the frames (the ticks
+    /// Whether a link tick wakes the window's UI thread. The window loop
+    /// turns the wake off while its pacer times the frames (the ticks
     /// time nothing then) and while its link is stopped (a tick then is a
     /// stray the stopping link sent), and on again before it starts the
     /// link on its slots. A quiet tick is still stored and counted. Window
