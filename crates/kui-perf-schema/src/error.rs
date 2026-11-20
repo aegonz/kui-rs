@@ -20,7 +20,7 @@ pub enum SchemaError {
     /// positive integer.
     #[error("malformed {document}: {message}")]
     Malformed {
-        /// Document kind, for example `app report`.
+        /// Document kind, for example `bench baseline`.
         document: &'static str,
         /// The parser's message.
         message: String,

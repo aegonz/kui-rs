@@ -1,8 +1,0 @@
-{
-  "scene": "chart_grid_stress",
-  "mode": "offscreen",
-  "frames": 600,
-  "host": "Darwin arm64",
-  "wall_ns": {"p50": 5043583, "p95": 5558208, "p99": 6486542, "max": 7963917, "mean": 4952930},
-  "allocs_per_frame": {"p50": 4470, "p95": 4470, "p99": 4470, "max": 4470, "mean": 4469}
-}

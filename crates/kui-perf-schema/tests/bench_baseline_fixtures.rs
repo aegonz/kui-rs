@@ -127,7 +127,7 @@ fn an_id_cannot_be_both_measured_and_retired() {
 fn only_wall_only_benchmarks_may_omit_allocations() {
     let mut broken = value();
     broken["benches"]["clean_tree_reconcile/100"]["alloc"] =
-        json!({"not_captured": "no_frames_recorded"});
+        json!({"not_captured": "driver_lacks_measurement"});
     assert!(matches!(parse(&broken), Err(SchemaError::Invalid { .. })));
     assert_eq!(
         parse_bench_baseline(VALID).expect("valid").benches["clean_tree_reconcile/100"].alloc,
