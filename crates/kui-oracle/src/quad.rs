@@ -5,9 +5,9 @@
 //! derives it (`kui-render/src/shaders/quad.wgsl`): the row's affine moves
 //! the rect's centre, its columns give the quad's axes and their lengths
 //! the scale; radii and borders scale by the smaller of the two, unless the
-//! record is pixel-fixed; a snapped record's edges go to the nearest pixel
-//! edge (halves up), keeping at least the pixel its centre lies in on each
-//! axis it spans, and its border to whole pixels (halves up, at least
+//! record is pixel-fixed; a snapped record's corners go each to the nearest
+//! pixel edge (halves up), keeping at least the pixel its centre lies in on
+//! each axis it spans, and its border to whole pixels (halves up, at least
 //! one). Rows that shear are not covered: the frame's axes are taken as
 //! perpendicular, as paint makes them.
 
@@ -89,15 +89,24 @@ pub(crate) fn shape(quad: &QuadRec, row: &RowResolved) -> Option<QuadShape> {
         border = 0.0;
         edge = Edge::Shadow(local(sigma.abs()));
     } else if quad.flags() & flags::SNAP != 0 && on_axes(axes[0]) {
-        // The device box's half extents (a quarter turn swaps the frame's
-        // axes), snapped, and turned back into the frame's.
+        // Each corner's own device position, snapped, so quads that share
+        // an edge share no pixel. The device box's half extents (a quarter
+        // turn swaps the frame's axes) tell a hairline, and the snapped box
+        // is turned back into the frame's.
         let [ux, uy] = axes;
         let ext = [
             half[0] * ux[0].abs() + half[1] * uy[0].abs(),
             half[0] * ux[1].abs() + half[1] * uy[1].abs(),
         ];
-        let mut a = [snap(centre[0] - ext[0]), snap(centre[1] - ext[1])];
-        let mut b = [snap(centre[0] + ext[0]), snap(centre[1] + ext[1])];
+        let device = |at: [f32; 2]| {
+            [
+                ex[0] * at[0] + ey[0] * at[1] + t[0],
+                ex[1] * at[0] + ey[1] * at[1] + t[1],
+            ]
+        };
+        let (low, high) = (device(lo), device(hi));
+        let mut a = [snap(low[0].min(high[0])), snap(low[1].min(high[1]))];
+        let mut b = [snap(low[0].max(high[0])), snap(low[1].max(high[1]))];
         // A hairline keeps one pixel: an axis the quad spans at all, however
         // thinly, snaps to at least the pixel its centre lies in.
         for axis in 0..2 {

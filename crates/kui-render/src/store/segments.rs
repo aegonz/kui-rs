@@ -31,16 +31,21 @@ pub(crate) struct RunInfo {
     /// Device pixels drawn past the transformed bounds.
     pub(crate) pad: f32,
     pub(crate) kind: KindId,
+    /// The recorder's run flags (`kui_records::Run::SNAPPED_PLAIN`, `WIDE`).
+    pub(crate) flags: u8,
     /// The footprint the layering last computed, in its container's units.
     pub(crate) foot: [f32; 4],
+    /// Whether the layering last found the run exact (`encode::layers`):
+    /// its pixels lie inside its bounds snapped to whole device pixels.
+    pub(crate) exact: bool,
     /// The container row `foot` is in, or [`NO_CONTAINER`].
     pub(crate) container: u32,
     /// The group the layer was computed in (see `encode::layers`).
     pub(crate) group: u64,
     /// The run's layer within that group.
     pub(crate) layer: i32,
-    /// Bounds, row, pad or kind changed since the layering last saw the
-    /// run (or it is new): its footprint and layer are recomputed.
+    /// Bounds, row, pad, kind or flags changed since the layering last saw
+    /// the run (or it is new): its footprint and layer are recomputed.
     pub(crate) stale: bool,
 }
 
@@ -52,7 +57,9 @@ impl Default for RunInfo {
             row: 0,
             pad: 0.0,
             kind: KindId::Quad,
+            flags: 0,
             foot: [0.0; 4],
+            exact: false,
             container: NO_CONTAINER,
             group: u64::MAX,
             layer: 0,
@@ -62,13 +69,16 @@ impl Default for RunInfo {
 }
 
 impl RunInfo {
-    /// Whether `other` draws over the same box, row and kind: its cached
-    /// footprint and layer still hold.
+    /// Whether `other` draws over the same box, row and kind, with the same
+    /// run flags: its cached footprint, exactness and layer still hold. (A
+    /// plain quad that becomes a shadow of no reach keeps its bounds and
+    /// pad, and loses the flags.)
     pub(crate) fn same_shape(&self, other: &Self) -> bool {
         self.bounds == other.bounds
             && self.row == other.row
             && self.pad == other.pad
             && self.kind == other.kind
+            && self.flags == other.flags
     }
 }
 
