@@ -13,9 +13,11 @@ use crate::phase::{Body, Config, MEASURE, MeasureCx, PLACE, Phases, Rd, StateId,
 use crate::slots::At;
 use crate::visits::Visits;
 
-/// What the leaves read: wanted sizes.
-struct Wants {
-    sizes: Vec<Local<(f32, f32)>>,
+crate::state! {
+    /// What the leaves read: wanted sizes.
+    struct Wants {
+        sizes: Box<[Local<(f32, f32)>]>,
+    }
 }
 
 /// A leaf of the wanted size its size local names, within its

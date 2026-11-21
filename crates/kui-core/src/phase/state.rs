@@ -214,7 +214,7 @@ macro_rules! state {
 /// # }
 /// ```
 ///
-/// ```compile_fail,E0507
+/// ```compile_fail,E0599
 /// # use kui_core::cells::Local;
 /// # use kui_core::phase::{Body, PaintCx, Rd, StateId, Untracked, lane::Paint};
 /// # kui_core::state! { struct Book { rows: Local<u32>, note: Untracked<String> } }
