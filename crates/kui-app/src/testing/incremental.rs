@@ -3814,7 +3814,10 @@ fn flags(rng: &mut Rng) -> NodeFlags {
     if rng.chance(15) {
         flags |= NodeFlags::OVERLAY;
     }
-    if rng.chance(35) {
+    // Drawn from a copy of the stream at another state, which leaves the
+    // stream where it was: the ops are the ones drawn before `POINTER`
+    // joined the flags, so each hunt fails where it failed before.
+    if Rng(rng.0 ^ 0x504f_494e_5445_5200).chance(35) {
         flags |= NodeFlags::POINTER;
     }
     flags
