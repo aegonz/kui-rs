@@ -2,15 +2,15 @@
 //! its rows, the order ring takes 4 bytes per ordered instance, wgpu
 //! allocates the same at 200 and 2,000 rows, a scroll or a theme computes
 //! no footprint, layer or list, a crosshair move or a row reshape walks
-//! as few layering entries at 20,000 rows as at 200, and the layered
-//! encode draws the per-run reference's picture. Needs the Metal adapter;
-//! never skipped.
+//! as few layering entries at 20,000 rows as at 200, flush rows draw as
+//! many draws as spaced ones (F-143), and the layered encode draws the
+//! per-run reference's picture. Needs the Metal adapter; never skipped.
 
 use kui_render::{DeviceOptions, DeviceShared};
 use kui_render_bench::acceptance::{CROSSHAIR, Pacing, PhaseReport, SceneRun};
 use kui_render_bench::counters::{self, Counting};
 use kui_render_bench::scenes::SceneGrid;
-use kui_render_bench::scenes::list::{ListScene, ListSize};
+use kui_render_bench::scenes::list::{ListRows, ListScale, ListScene, ListSize, ListStyle};
 use kui_render_bench::scenes::quads::Phase;
 
 #[global_allocator]
@@ -27,7 +27,15 @@ fn reports_of(
     size: ListSize,
     phases: &[Phase],
 ) -> Vec<PhaseReport> {
-    let scene = ListScene::new(size);
+    styled_reports(shared, ListScene::new(size), phases)
+}
+
+/// The fenced frames of `phases`, in order, on `scene`.
+fn styled_reports(
+    shared: &std::sync::Arc<DeviceShared>,
+    scene: ListScene,
+    phases: &[Phase],
+) -> Vec<PhaseReport> {
     let mut run = SceneRun::with_grid(shared, Box::new(scene), 0);
     phases
         .iter()
@@ -123,6 +131,54 @@ fn list_draws_and_allocations_do_not_grow_with_rows() {
     }
 }
 
+/// Flush rows (F-143): at scale 2 and at scale 1, every phase of the
+/// 2,000-row flush list draws at most 24 draws, within 2 of its reference
+/// (the same rows 2 pt apart, borders snapped), with the same instances.
+/// The positive control: `ui/list`'s spaced rows at scale 1, whose
+/// unsnapped borders keep the padded test, chain their layers, two a row.
+#[test]
+fn flush_rows_draw_as_many_as_spaced_ones() {
+    let shared = DeviceShared::new(&DeviceOptions::default())
+        .unwrap_or_else(|error| panic!("{error}: the GPU tests need a Metal adapter"));
+    let phases = ListScene::new(ListSize::Rows2k).phases();
+    for pair in ListStyle::FLUSH.chunks(2) {
+        let [flush, spaced] = [pair[0], pair[1]].map(|style| {
+            styled_reports(
+                &shared,
+                ListScene::with_style(ListSize::Rows2k, style),
+                phases,
+            )
+        });
+        for (flush, spaced) in flush.iter().zip(&spaced) {
+            let lines = format!("\n{}\n{}", flush.line(), spaced.line());
+            assert_eq!(flush.phase, spaced.phase);
+            assert!(
+                flush.draws <= 24 && spaced.draws <= 24 && flush.draws.abs_diff(spaced.draws) <= 2,
+                "flush rows draw more:{lines}"
+            );
+            assert_eq!(flush.instances, spaced.instances, "{lines}");
+            assert_eq!(
+                (flush.own_allocs, flush.order_mismatches),
+                (0, 0),
+                "{lines}"
+            );
+        }
+    }
+    let chained = ListScene::with_style(
+        ListSize::Rows200,
+        ListStyle {
+            rows: ListRows::Spaced,
+            scale: ListScale::X1,
+        },
+    );
+    let first = styled_reports(&shared, chained, &[Phase::First]);
+    assert!(
+        first[0].draws >= 2 * ListSize::Rows200.rows(),
+        "touching padded rows chain: {}",
+        first[0].line()
+    );
+}
+
 /// The layering work of a phase's frames: footprints, offsets and
 /// entries walked.
 fn work(report: &PhaseReport) -> [u64; 3] {
@@ -184,16 +240,21 @@ fn a_move_or_a_reshape_walks_no_more_of_a_longer_list() {
 
 /// The list drawn with layered order lists equals the per-run reference
 /// (one draw per run), pixel for pixel, after each phase, at 200 and 2,000
-/// rows, and after the crosshair phases at 20,000; the theme, the scroll,
-/// the resize, the moves and the reshape each change the picture (the
+/// rows, and after the crosshair phases at 20,000; so do the flush rows and
+/// their reference at both scales, at 200 rows; the theme, the scroll, the
+/// resize, the moves and the reshape each change the picture (the
 /// comparison sees a change).
 #[cfg(feature = "metrics")]
 #[test]
 fn list_layered_equals_per_run() {
     let shared = DeviceShared::new(&DeviceOptions::default())
         .unwrap_or_else(|error| panic!("{error}: the GPU tests need a Metal adapter"));
-    for size in [ListSize::Rows200, ListSize::Rows2k, ListSize::Rows20k] {
-        let scene = ListScene::new(size);
+    let scenes = [ListSize::Rows200, ListSize::Rows2k, ListSize::Rows20k]
+        .map(ListScene::new)
+        .into_iter()
+        .chain(ListStyle::FLUSH.map(|style| ListScene::with_style(ListSize::Rows200, style)));
+    for scene in scenes {
+        let size = scene.size();
         // 60,000 per-run draws a frame at 20,000 rows: only the phases
         // whose layering is new there.
         let phases: &[Phase] = if size == ListSize::Rows20k {
@@ -201,7 +262,7 @@ fn list_layered_equals_per_run() {
         } else {
             scene.phases()
         };
-        let runs = 3 * scene.segments();
+        let (runs, style) = (3 * scene.segments(), scene.style());
         // The crosshair's two hairs, each one run, once a move phase added
         // them.
         let mut hairs = 0;
@@ -228,15 +289,17 @@ fn list_layered_equals_per_run() {
             assert_eq!(
                 differing(&a, &b),
                 0,
-                "{} rows, phase {}",
+                "{} rows, {:?}, phase {}",
                 size.rows(),
+                style,
                 phase.name()
             );
             if !matches!(phase, Phase::First | Phase::Tick) {
                 assert!(
                     differing(&a, &last) > 0,
-                    "{} rows, phase {} changed nothing",
+                    "{} rows, {:?}, phase {} changed nothing",
                     size.rows(),
+                    style,
                     phase.name()
                 );
             }

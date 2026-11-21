@@ -7,7 +7,9 @@
 //! of its segments change size class a frame: its draw list patched in
 //! place), and the 2,000-row list scrolling (its encode with cached
 //! layers), resizing (every footprint and layer computed again), moving a
-//! crosshair and reshaping one row (layered from what changed).
+//! crosshair and reshaping one row (layered from what changed), and the
+//! same list with flush rows resizing (its exact runs layered apart,
+//! F-143).
 //!
 //! The grid workloads moved here from kui-ab with their names, frame counts
 //! and readings, so they outlive the old core. The host's and the state
@@ -22,7 +24,7 @@ use super::{Tool, cells, host};
 use crate::acceptance::SceneRun;
 use crate::scenes::MakeGrid;
 use crate::scenes::lines::LineGrid;
-use crate::scenes::list::{ListScene, ListSize};
+use crate::scenes::list::{ListScene, ListSize, ListStyle};
 use crate::scenes::quads::{GridSize, Phase, QuadGrid, QuadStyle};
 
 /// Unmeasured frames before the measured ones.
@@ -31,7 +33,7 @@ const WARMUP: u64 = 60;
 const FRAMES: u64 = 240;
 
 /// The workloads: a name, its scene and the phase each frame runs.
-const RUNS: [(&str, MakeGrid, Phase); 7] = [
+const RUNS: [(&str, MakeGrid, Phase); 8] = [
     (
         "render/rrect_tick",
         || Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded)),
@@ -66,6 +68,11 @@ const RUNS: [(&str, MakeGrid, Phase); 7] = [
         "render/list_2k_reshape",
         || Box::new(ListScene::new(ListSize::Rows2k)),
         Phase::Reshape,
+    ),
+    (
+        "render/list_flush_2k_resize",
+        || Box::new(ListScene::with_style(ListSize::Rows2k, ListStyle::FLUSH[0])),
+        Phase::Resize,
     ),
 ];
 
@@ -176,7 +183,8 @@ mod tests {
                 "render/list_2k_scroll",
                 "render/list_2k_resize",
                 "render/list_2k_move",
-                "render/list_2k_reshape"
+                "render/list_2k_reshape",
+                "render/list_flush_2k_resize"
             ]
         );
         assert!(TOOL.advisory.is_empty());

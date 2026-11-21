@@ -5,9 +5,12 @@
 //! `render/rrect_dense/<backend>/{own,wgpu}` (145,000 rounded quads) and
 //! `render/lines_grid/<backend>/{own,wgpu}` (50,000 chart-grid lines),
 //! both ticking: 100 single-record rewrites a frame;
-//! and `render/list_2k_<phase>/<backend>/{own,wgpu}`, the 2,000-row list
+//! `render/list_2k_<phase>/<backend>/{own,wgpu}`, the 2,000-row list
 //! scene's phases (`first`, `full_theme`, `full_scroll`, `resize`,
-//! `tick`, `move`, `move_flat`, `reshape`).
+//! `tick`, `move`, `move_flat`, `reshape`); and
+//! `render/list_flush_2k_<phase>/<backend>/{own,wgpu}`, the same list with
+//! flush rows at scale 2 (F-143), for the phases that compute footprints
+//! and layers (`first`, `resize`, `reshape`).
 //!
 //! Each row draws fenced frames (each after the last has completed, so
 //! every write is in place and the counts repeat exactly) and prints one
@@ -31,7 +34,7 @@ use kui_render::{DeviceOptions, DeviceShared, UploadRoute};
 use kui_render_bench::acceptance::SceneRun;
 use kui_render_bench::counters::{self, Counting, Snapshot as AllocSnapshot};
 use kui_render_bench::scenes::lines::LineGrid;
-use kui_render_bench::scenes::list::{ListScene, ListSize};
+use kui_render_bench::scenes::list::{ListScene, ListSize, ListStyle};
 use kui_render_bench::scenes::quads::{GridSize, Phase, QuadGrid, QuadStyle};
 use kui_render_bench::scenes::{MakeGrid, SceneGrid};
 
@@ -159,6 +162,13 @@ fn render_alloc(c: &mut Criterion) {
         for (region, name) in REGIONS {
             let id = format!("list_2k_{}/{BACKEND}/{name}", phase.name());
             row(&mut group, &id, list, *phase, region);
+        }
+    }
+    let flush: MakeGrid = || Box::new(ListScene::with_style(ListSize::Rows2k, ListStyle::FLUSH[0]));
+    for phase in [Phase::First, Phase::Resize, Phase::Reshape] {
+        for (region, name) in REGIONS {
+            let id = format!("list_flush_2k_{}/{BACKEND}/{name}", phase.name());
+            row(&mut group, &id, flush, phase, region);
         }
     }
     group.finish();

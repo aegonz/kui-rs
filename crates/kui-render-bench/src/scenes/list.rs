@@ -34,6 +34,12 @@
 //!
 //! At 20,000 rows (`ui/list_20k`) the move and reshape phases are compared
 //! with 2,000 rows: what they cost follows what changed, not the list.
+//!
+//! **Flush rows** (`ui/list_flush`, F-143): the same scene with rows that
+//! touch (no gap) and snapped borders, at scale 2 or 1, beside its
+//! reference, the same rows 2 pt apart with snapped borders. Each row's
+//! background and border are exact runs, so touching rows layer as rows
+//! with gaps do, and the flush list draws as many draws as its reference.
 
 use kui_records::{
     DeltaFlags, FrameDelta, Layer, LineCap, LineRec, Paint, PaletteEntry, PropId, QuadRec,
@@ -45,7 +51,7 @@ use kui_types::Color;
 use super::SceneGrid;
 use super::quads::{self, Phase, SCALE, TARGET};
 
-/// A row's height and gap, in points.
+/// A row's height with its gap, in points.
 pub const PITCH: f32 = 24.0;
 /// Panels across a band.
 pub const PANEL_COLUMNS: u32 = 4;
@@ -55,10 +61,11 @@ pub const PANEL_BANDS: u32 = 5;
 const PANEL_ROWS: f32 = 36.0;
 /// Lines per row and per panel.
 const LINES: usize = 4;
-/// A full_scroll frame's step: 37.5 device pixels, in points.
-pub const SCROLL_STEP: f32 = 37.5 / SCALE;
-/// The list widths resize alternates between, in points.
-const WIDTHS: [f32; 2] = [TARGET.0 as f32 / SCALE, TARGET.0 as f32 / SCALE - 128.0];
+/// A full_scroll frame's step, in device pixels.
+const SCROLL_PX: f32 = 37.5;
+/// How much narrower the second of the two list widths resize alternates
+/// between is, in points (the first is the target's width).
+const NARROWER: f32 = 128.0;
 /// Palette slots: rows' backgrounds 0-3, lines 4, borders 5, panels 6-7.
 const PALETTE: usize = 8;
 
@@ -66,8 +73,8 @@ const PALETTE: usize = 8;
 const SCROLL_ROW: u32 = 1;
 /// The hairs' rows: the horizontal hair's, then the vertical one's.
 const HAIR_ROWS: [u32; 2] = [2, 3];
-/// A move frame's step: 3 device pixels, in points.
-const HAIR_STEP: f32 = 3.0 / SCALE;
+/// A move frame's step, in device pixels.
+const HAIR_PX: f32 = 3.0;
 /// How much wider a reshaped row is, in points.
 const RESHAPE_WIDER: f32 = 20.0;
 
@@ -103,15 +110,84 @@ impl ListSize {
     }
 }
 
+/// How a list's rows meet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListRows {
+    /// `ui/list`'s: a 2 pt gap between rows, the borders unsnapped.
+    Spaced,
+    /// A 2 pt gap, the borders snapped: the flush rows' reference.
+    Snapped,
+    /// No gap, the borders snapped: each row's top edge is the bottom edge
+    /// of the row above (F-143).
+    Flush,
+}
+
+/// The device pixels a list's point covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListScale {
+    /// One device pixel a point.
+    X1,
+    /// [`SCALE`], `ui/list`'s.
+    X2,
+}
+
+impl ListScale {
+    /// Device pixels a point.
+    pub const fn factor(self) -> f32 {
+        match self {
+            Self::X1 => 1.0,
+            Self::X2 => SCALE,
+        }
+    }
+}
+
+/// A list scene's rows and scale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListStyle {
+    /// How its rows meet.
+    pub rows: ListRows,
+    /// Its scale.
+    pub scale: ListScale,
+}
+
+impl ListStyle {
+    /// `ui/list`: spaced rows at scale 2.
+    pub const LIST: Self = Self {
+        rows: ListRows::Spaced,
+        scale: ListScale::X2,
+    };
+    /// The flush rows and their spaced reference, at each scale: the
+    /// `ui/list_flush` family.
+    pub const FLUSH: [Self; 4] = [
+        Self {
+            rows: ListRows::Flush,
+            scale: ListScale::X2,
+        },
+        Self {
+            rows: ListRows::Snapped,
+            scale: ListScale::X2,
+        },
+        Self {
+            rows: ListRows::Flush,
+            scale: ListScale::X1,
+        },
+        Self {
+            rows: ListRows::Snapped,
+            scale: ListScale::X1,
+        },
+    ];
+}
+
 /// The app side of a list scene: every row's background, the list's width,
 /// its scroll offset and the palette as they stand.
 #[derive(Debug, Clone)]
 pub struct ListScene {
     size: ListSize,
+    style: ListStyle,
     /// Each row's background fill: a palette slot until a tick gives it a
     /// literal colour.
     backgrounds: Vec<Paint>,
-    /// Which of [`WIDTHS`] the list has.
+    /// Whether the list is the target's width, or [`NARROWER`] less.
     wide: bool,
     /// The scroll offset, in points, and whether it grows.
     offset: f32,
@@ -136,13 +212,20 @@ struct Hairs {
 }
 
 impl ListScene {
-    /// The list of `size` at its wider width, scrolled to the top.
+    /// `ui/list` of `size` at its wider width, scrolled to the top.
     pub fn new(size: ListSize) -> Self {
+        Self::with_style(size, ListStyle::LIST)
+    }
+
+    /// The list of `size` in `style`, at its wider width, scrolled to the
+    /// top.
+    pub fn with_style(size: ListSize, style: ListStyle) -> Self {
         let backgrounds = (0..size.rows())
             .map(|row| Paint::slot((row % 4) as u16))
             .collect();
         Self {
             size,
+            style,
             backgrounds,
             wide: true,
             offset: 0.0,
@@ -160,6 +243,21 @@ impl ListScene {
         self.size
     }
 
+    /// The scene's style.
+    pub const fn style(&self) -> ListStyle {
+        self.style
+    }
+
+    /// Device pixels a point.
+    const fn scale(&self) -> f32 {
+        self.style.scale.factor()
+    }
+
+    /// The window's height, in points.
+    fn height(&self) -> f32 {
+        TARGET.1 as f32 / self.scale()
+    }
+
     /// Segments: every row and every panel.
     pub const fn segments(&self) -> u32 {
         self.size.rows() + PANEL_COLUMNS * PANEL_BANDS
@@ -171,7 +269,8 @@ impl ListScene {
     }
 
     fn width(&self) -> f32 {
-        WIDTHS[usize::from(!self.wide)]
+        let widest = TARGET.0 as f32 / self.scale();
+        if self.wide { widest } else { widest - NARROWER }
     }
 
     /// The scroll row: the list's viewport (the window's height, the
@@ -179,7 +278,7 @@ impl ListScene {
     fn scroll_row(&self) -> RowLocal {
         let mut scroll = RowLocal::new(Some(RowIndex::ZERO), RowKind::Scroll)
             .with_translation(0.0, -self.offset);
-        scroll.params = [0.0, 0.0, self.width(), TARGET.1 as f32 / SCALE];
+        scroll.params = [0.0, 0.0, self.width(), self.height()];
         scroll
     }
 
@@ -217,7 +316,7 @@ impl ListScene {
     fn write_hairs(&self, delta: &mut FrameDelta) {
         let ends = [
             [[0.0, 0.0], [self.width(), 0.0]],
-            [[0.0, 0.0], [0.0, TARGET.1 as f32 / SCALE]],
+            [[0.0, 0.0], [0.0, self.height()]],
         ];
         for (at, ([a, b], row)) in ends.into_iter().zip(HAIR_ROWS).enumerate() {
             let row = RowIndex::new(row).expect("small");
@@ -239,15 +338,12 @@ impl ListScene {
     /// scroll's content) on the phase's first frame, else moved a step,
     /// turning at the window's edges.
     fn move_hairs(&mut self, flat: bool, delta: &mut FrameDelta) {
-        let (width, height) = (self.width(), TARGET.1 as f32 / SCALE);
+        let (width, height) = (self.width(), self.height());
+        let step = HAIR_PX / self.scale();
         match self.hairs {
             Some(hairs) if hairs.flat == flat => {
                 let wrap = |at: f32, most: f32| {
-                    if at + HAIR_STEP > most {
-                        40.0
-                    } else {
-                        at + HAIR_STEP
-                    }
+                    if at + step > most { 40.0 } else { at + step }
                 };
                 let moved = Hairs {
                     flat,
@@ -276,7 +372,8 @@ impl ListScene {
     }
 
     /// Row `index`'s segment: its background, its icon strokes and
-    /// underline, and its border.
+    /// underline, and its border. Flush rows span the whole pitch, so a
+    /// row's top is the same f32 value as the bottom of the row above.
     fn write_list_row(&self, delta: &mut FrameDelta, index: u32) {
         let wider = if self.wider[index as usize] {
             RESHAPE_WIDER
@@ -285,7 +382,12 @@ impl ListScene {
         };
         let width = self.width() + wider;
         let y = index as f32 * PITCH;
-        let rect = [8.0, y + 1.0, width - 8.0, y + PITCH - 1.0];
+        let gap = if self.style.rows == ListRows::Flush {
+            0.0
+        } else {
+            1.0
+        };
+        let rect = [8.0, y + gap, width - 8.0, y + PITCH - gap];
         let row = content_row();
         let line = |a: [f32; 2], b: [f32; 2]| {
             LineRec::new(a, b, 1.5, Paint::slot(4), row).with_cap(LineCap::Butt)
@@ -298,8 +400,11 @@ impl ListScene {
         ];
         let background = QuadRec::new(rect, self.backgrounds[index as usize], row)
             .with_common_flags(flags::SNAP);
-        let border = QuadRec::new(rect, Paint::Literal(Color::rgba(0, 0, 0, 0)), row)
+        let mut border = QuadRec::new(rect, Paint::Literal(Color::rgba(0, 0, 0, 0)), row)
             .with_border(Paint::slot(5), 1.0);
+        if self.style.rows != ListRows::Spaced {
+            border = border.with_common_flags(flags::SNAP);
+        }
         let mut segment = delta.begin_segment(header(index));
         segment.push(&[background]);
         // Four lines at once, while the line grid's tick pushes one at a
@@ -356,13 +461,14 @@ impl ListScene {
     }
 
     /// Everything, as a FULL delta into `delta`: every segment, the root
-    /// row at [`SCALE`], the scroll row and the whole palette.
+    /// row at the style's scale, the scroll row and the whole palette.
     fn write_full(&self, delta: &mut FrameDelta) {
         delta.flags.insert(DeltaFlags::FULL);
         self.write_segments(delta);
+        let scale = self.scale();
         let root = RowLocal::new(None, RowKind::Affine).with_affine([
-            [SCALE, 0.0],
-            [0.0, SCALE],
+            [scale, 0.0],
+            [0.0, scale],
             [0.0, 0.0],
         ]);
         delta.write_row(PropId::new(0, 0).expect("row 0"), root);
@@ -393,12 +499,13 @@ impl ListScene {
                     .expect("the palette fits");
             }
             Phase::FullScroll => {
-                let most = (self.size.rows() as f32 * PITCH - TARGET.1 as f32 / SCALE).max(0.0);
-                let next = self.offset + if self.down { SCROLL_STEP } else { -SCROLL_STEP };
+                let most = (self.size.rows() as f32 * PITCH - self.height()).max(0.0);
+                let step = SCROLL_PX / self.scale();
+                let next = self.offset + if self.down { step } else { -step };
                 if next < 0.0 || next > most {
                     self.down = !self.down;
                 }
-                self.offset += if self.down { SCROLL_STEP } else { -SCROLL_STEP };
+                self.offset += if self.down { step } else { -step };
                 self.write_rows(delta);
             }
             Phase::Resize => {
@@ -418,7 +525,7 @@ impl ListScene {
                 // A row on screen (its right border shows the change), so
                 // the work is the same at any list length.
                 let first = (self.offset / PITCH) as u32;
-                let visible = (TARGET.1 as f32 / SCALE / PITCH) as u64;
+                let visible = (self.height() / PITCH) as u64;
                 let index = (first + (quads::step(&mut self.rng) % visible) as u32)
                     .min(self.size.rows() - 1) as usize;
                 self.wider[index] = !self.wider[index];
@@ -446,11 +553,49 @@ impl ListScene {
 
 impl SceneGrid for ListScene {
     fn family(&self) -> &'static str {
-        "ui/list"
+        if self.style == ListStyle::LIST {
+            "ui/list"
+        } else {
+            FLUSH_FAMILY
+        }
     }
 
+    /// `2k` and the like for `ui/list`; `ui/list_flush`'s name its rows and
+    /// scale too, as `2k_flush_2x`.
     fn size_name(&self) -> &'static str {
-        self.size.name()
+        if self.style == ListStyle::LIST {
+            return self.size.name();
+        }
+        let style = ListStyle::FLUSH
+            .iter()
+            .position(|style| *style == self.style)
+            .unwrap_or(0);
+        let names: [[&str; 4]; 3] = [
+            [
+                "200_flush_2x",
+                "200_snapped_2x",
+                "200_flush_1x",
+                "200_snapped_1x",
+            ],
+            [
+                "2k_flush_2x",
+                "2k_snapped_2x",
+                "2k_flush_1x",
+                "2k_snapped_1x",
+            ],
+            [
+                "20k_flush_2x",
+                "20k_snapped_2x",
+                "20k_flush_1x",
+                "20k_snapped_1x",
+            ],
+        ];
+        let size = match self.size {
+            ListSize::Rows200 => 0,
+            ListSize::Rows2k => 1,
+            ListSize::Rows20k => 2,
+        };
+        names[size][style]
     }
 
     fn records(&self) -> usize {
@@ -482,6 +627,9 @@ impl SceneGrid for ListScene {
         ]
     }
 }
+
+/// The family of the flush rows and their reference ([`ListStyle::FLUSH`]).
+pub const FLUSH_FAMILY: &str = "ui/list_flush";
 
 /// The row every record of the list is drawn in: the scroll's content.
 fn content_row() -> RowIndex {
