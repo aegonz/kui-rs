@@ -1,7 +1,8 @@
 //! The hit index: the floors at 1k, 10k and 100k children in a column, a
 //! grid and a wrap (the control: the index off), the tail rule, the
-//! index's answers against the scan's, and the planted bugs it must not
-//! hide.
+//! index's answers against the scan's (over a wrap, over overlapping and
+//! nested indexed levels, and for a child far off its parent's origin),
+//! and the planted bugs it must not hide.
 
 use kui_records::DeltaCapacity;
 
@@ -392,6 +393,315 @@ fn the_index_answers_as_the_scan_does() {
     assert_eq!(indexed.phases.hit_indexes(), 1);
 }
 
+/// A hash of `seed` and `k` (SplitMix64's finaliser).
+fn mix(seed: u64, k: u64) -> u64 {
+    let mut z = seed.wrapping_add(k.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// A parent of a fixed size whose children overlap: child `k` at a hash
+/// of `seed` and `k`, on a quarter-point grid.
+struct Scatter {
+    size: Size,
+    seed: u64,
+}
+
+impl Body for Scatter {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let mut child = cx.first_child();
+        while let Some(at) = child {
+            cx.measure(
+                at,
+                Constraints::loose(Size::new(f32::INFINITY, f32::INFINITY)),
+            );
+            child = cx.next_sibling(at);
+        }
+        self.size
+    }
+
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        let span = |side: f32| (side * 4.0) as u64 - 40;
+        let (wide, high) = (span(self.size.width), span(self.size.height));
+        let mut child = cx.first_child();
+        let mut k = 0;
+        while let Some(at) = child {
+            let hash = mix(self.seed, k);
+            let x = (hash % wide) as f32 / 4.0;
+            let y = ((hash >> 32) % high) as f32 / 4.0;
+            cx.place(at, x, y);
+            k += 1;
+            child = cx.next_sibling(at);
+        }
+    }
+}
+
+/// A window of 40 overlapping cards, a third of them taking the pointer,
+/// each holding overlapping tiles, half of them taking it: 40 tiles a
+/// card, 20 in every fifth. At a scale of 1.5, so its points are off the
+/// binary grid. Its `tiles` are the cards, in mount order (not sibling
+/// order); the second value, each card's tiles.
+fn scattered(index: HitIndex) -> (Win, Vec<Vec<NodeId>>) {
+    let config = Config {
+        cells: 64,
+        nodes: 4_096,
+        rows: 64,
+        hit_index: index,
+        ..Config::default()
+    };
+    let root = Scatter {
+        size: Size::new(420.0, 420.0),
+        seed: 1,
+    };
+    let mut phases = Phases::new(config, || {}, root);
+    phases.set_viewport(630, 630, 1.5);
+    let mut win = Win {
+        phases,
+        delta: FrameDelta::with_capacity(DELTA),
+        tiles: Vec::new(),
+    };
+    let mut tiles = Vec::new();
+    for k in 0..40_u64 {
+        let root = win.phases.root();
+        let flags = if k % 3 == 0 {
+            NodeFlags::POINTER
+        } else {
+            NodeFlags::NONE
+        };
+        let spec = MountSpec {
+            flags,
+            ..MountSpec::new(NodeKind::new(2))
+        };
+        let card = Scatter {
+            size: Size::new(120.0, 120.0),
+            seed: 100 + k,
+        };
+        let card = win.phases.lease().mount(Some(root), At::End, spec, card);
+        win.tiles.push(card.unwrap());
+        let count = if k % 5 == 4 { 20 } else { 40 };
+        tiles.push(Vec::new());
+        for n in 0..count {
+            let tile = scatter_tile(&mut win, k as usize, At::End, n);
+            tiles[k as usize].push(tile);
+        }
+    }
+    win.frame();
+    (win, tiles)
+}
+
+/// Mount a tile of hashed size and flags into card `card` of a
+/// [`scattered`] window.
+fn scatter_tile(win: &mut Win, card: usize, at: At, n: u64) -> NodeId {
+    let hash = mix(0x7469_6c65 + card as u64, n);
+    let flags = if hash & 1 == 0 {
+        NodeFlags::POINTER
+    } else {
+        NodeFlags::NONE
+    };
+    let spec = MountSpec {
+        flags,
+        ..MountSpec::new(NodeKind::new(1))
+    };
+    let size = Size::new(
+        6.0 + (hash >> 8) as f32 % 30.0,
+        6.0 + (hash >> 16) as f32 % 30.0,
+    );
+    let card = win.tiles[card];
+    let lease = win
+        .phases
+        .lease()
+        .mount(Some(card), at, spec, Tile { size });
+    lease.unwrap()
+}
+
+/// Over overlapping cards of overlapping tiles, each indexed (the root
+/// too), every point answers as the scan does: a leaf that yields no
+/// target falls through to the one below it, and nested indexes share
+/// the query's stack. So it does after a resize (the unions climb), an
+/// append past the index's capacity (a new one), a move to the front, an
+/// unmount whose index another card then reuses, appends between frames
+/// (the tail rule, then the extension), a mount first and an unmount.
+#[test]
+fn overlapping_indexed_levels_answer_as_the_scan_does() {
+    let (mut indexed, mut cards) = scattered(HitIndex::DEFAULT);
+    let (mut scanned, mut also) = scattered(HitIndex::OFF);
+    assert_eq!(
+        indexed.phases.hit_indexes(),
+        1 + 32,
+        "the root and 32 cards"
+    );
+    type Edit = fn(&mut Win, &mut [Vec<NodeId>]);
+    let edits: [Edit; 7] = [
+        |win, cards| {
+            let tile = cards[0][7];
+            win.phases.lease().body_mut::<Tile>(tile).unwrap().size = Size::new(48.0, 9.0);
+            win.phases
+                .lease()
+                .dirty(tile, LaneBits::from_bits(1 << MEASURE));
+        },
+        |win, cards| {
+            for n in 40..70 {
+                let tile = scatter_tile(win, 1, At::End, n);
+                cards[1].push(tile);
+            }
+        },
+        |win, _| {
+            let card = win.tiles[2];
+            win.phases.lease().move_to(card, At::End).unwrap();
+        },
+        |win, cards| {
+            let card = win.tiles[3];
+            win.phases.lease().unmount(card).unwrap();
+            cards[3].clear();
+        },
+        |win, cards| {
+            for n in 20..40 {
+                let tile = scatter_tile(win, 4, At::End, n);
+                cards[4].push(tile);
+            }
+        },
+        |win, cards| {
+            let first = cards[5][0];
+            let tile = scatter_tile(win, 5, At::Before(first), 99);
+            cards[5].insert(0, tile);
+            let gone = cards[6].remove(11);
+            win.phases.lease().unmount(gone).unwrap();
+        },
+        |win, cards| {
+            for n in 40..43 {
+                let tile = scatter_tile(win, 7, At::End, n);
+                cards[7].push(tile);
+            }
+        },
+    ];
+    let mut seed = 11_u64;
+    for edit in edits {
+        edit(&mut indexed, &mut cards);
+        edit(&mut scanned, &mut also);
+        // Before the frame, the frame's upkeep after it, and once more.
+        for _ in 0..3 {
+            for probe in 0..3_000 {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let (x, y) = if probe % 3 == 0 {
+                    // A tile's own corner, or the exclusive one.
+                    let card = &cards[(seed >> 20) as usize % cards.len()];
+                    let Some(&tile) = card.get((seed >> 40) as usize % card.len().max(1)) else {
+                        continue;
+                    };
+                    let Some([x, y, width, height]) = indexed.phases.abs_rect(tile) else {
+                        continue;
+                    };
+                    if seed & 1 == 0 {
+                        (x, y)
+                    } else {
+                        (x + width, y + height)
+                    }
+                } else {
+                    let x = (seed >> 40) as f32 / (1 << 24) as f32 * 440.0;
+                    let y = (seed >> 16 & 0xff_ffff) as f32 / (1 << 24) as f32 * 440.0;
+                    (x, y)
+                };
+                let (a, b) = (indexed.probe(x, y).0, scanned.probe(x, y).0);
+                assert_eq!(a, b, "at {x} {y}");
+            }
+            indexed.frame();
+            scanned.frame();
+        }
+    }
+    assert_eq!(indexed.phases.hit_indexes(), 1 + 32, "card 4 took card 3's");
+}
+
+/// Where [`Lane`] puts its first child: far to the left, as a panned
+/// timeline's bar.
+const FAR: f32 = -16_777_216.0;
+/// The far child's width: it ends 100 points right of its parent's origin.
+const REACH: f32 = 16_777_316.0;
+
+/// A parent whose first child starts at [`FAR`]; the rest in a column.
+struct Lane;
+
+impl Body for Lane {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let mut child = cx.first_child();
+        while let Some(at) = child {
+            cx.measure(
+                at,
+                Constraints::loose(Size::new(f32::INFINITY, f32::INFINITY)),
+            );
+            child = cx.next_sibling(at);
+        }
+        Size::new(200.0, 1_000.0)
+    }
+
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        let mut child = cx.first_child();
+        let mut k = 0;
+        while let Some(at) = child {
+            if k == 0 {
+                cx.place(at, FAR, 0.0);
+            } else {
+                cx.place(at, 0.0, k as f32 * PITCH);
+            }
+            k += 1;
+            child = cx.next_sibling(at);
+        }
+    }
+}
+
+/// A child that starts far off its parent's left and ends past the
+/// pointer takes the hit through the index, as through the scan. At a
+/// scale of 1.5 its parent sits at 2/3 of a point, so the child's absolute
+/// left, 2/3 + FAR, rounds up by a third (to the integer below 2^24) and
+/// its right edge to 101, while its box in its parent's coordinates ends
+/// at 100: a point at 100.9 is 0.23 past the box, far more than a margin
+/// of the point's size.
+#[test]
+fn a_far_child_reaching_the_pointer_takes_the_hit() {
+    let answer = |index| {
+        let config = Config {
+            cells: 64,
+            nodes: 64,
+            rows: 64,
+            hit_index: index,
+            ..Config::default()
+        };
+        let board = Board {
+            shape: Shape::Column,
+            shift: 2.0 / 3.0,
+        };
+        let mut phases = Phases::new(config, || {}, board);
+        phases.set_viewport(600, 1_500, 1.5);
+        let root = phases.root();
+        let spec = MountSpec::new(NodeKind::new(2));
+        let lane = phases.lease().mount(Some(root), At::End, spec, Lane);
+        let lane = lane.unwrap();
+        let spec = MountSpec {
+            flags: NodeFlags::POINTER,
+            ..MountSpec::new(NodeKind::new(1))
+        };
+        let mut far = None;
+        for k in 0..40 {
+            let width = if k == 0 { REACH } else { 10.0 };
+            let size = Size::new(width, 10.0);
+            let tile = phases
+                .lease()
+                .mount(Some(lane), At::End, spec, Tile { size });
+            far = far.or(tile.ok());
+        }
+        let mut delta = FrameDelta::with_capacity(DELTA);
+        phases.frame(false, &mut delta);
+        phases.keep_hits();
+        let hit = phases.hit(Point::new(100.9, 5.0));
+        (hit, far, phases.hit_indexes())
+    };
+    let (scanned, far, _) = answer(HitIndex::OFF);
+    assert_eq!(scanned, far, "the scan takes the far child");
+    let (indexed, _, built) = answer(HitIndex::DEFAULT);
+    assert_eq!(built, 1, "the lane is indexed");
+    assert_eq!(indexed, scanned);
+}
+
 /// Over a stack the last child takes the hit, and a card brought to the
 /// front takes the next one, before its parent's rebuild and after it.
 #[test]
@@ -407,21 +717,26 @@ fn the_top_of_a_stack_takes_the_hit() {
     assert_eq!(win.phases.hit_indexes(), 1);
 }
 
-/// What `mutant` makes of a window's hit at the end of `run`, and what the
-/// window answers unplanted.
+/// What `mutant` makes of a window's hit at the point `run` gives, and
+/// what the window answers unplanted, which must be the node `run` names.
 #[cfg(feature = "mutants")]
 fn planted(
     mutant: HitMutant,
     shape: Shape,
-    run: impl Fn(&mut Win) -> (f32, f32),
+    run: impl Fn(&mut Win) -> (f32, f32, NodeId),
 ) -> (Option<NodeId>, Option<NodeId>) {
     let answer = |plant: bool| {
         let mut win = Win::new(shape, 40, HitIndex::DEFAULT);
         if plant {
             win.phases.plant_hits(mutant);
         }
-        let (x, y) = run(&mut win);
-        win.probe(x, y).0
+        let (x, y, want) = run(&mut win);
+        let found = win.probe(x, y).0;
+        assert!(
+            plant || found == Some(want),
+            "unplanted: {found:?}, not {want:?}"
+        );
+        found
     };
     (answer(true), answer(false))
 }
@@ -430,7 +745,9 @@ fn planted(
 #[test]
 #[cfg(feature = "mutants")]
 fn a_query_that_takes_the_earlier_half_first_is_caught() {
-    let (planted, right) = planted(HitMutant::Reversed, Shape::Stack, |_| (5.0, 5.0));
+    let (planted, right) = planted(HitMutant::Reversed, Shape::Stack, |win| {
+        (5.0, 5.0, *win.tiles.last().unwrap())
+    });
     assert_ne!(planted, right);
 }
 
@@ -442,7 +759,7 @@ fn an_answer_from_a_restructured_index_is_caught() {
     let (planted, right) = planted(HitMutant::RestructuredAnswers, Shape::Stack, |win| {
         let card = win.tiles[0];
         win.phases.lease().move_to(card, At::End).unwrap();
-        (5.0, 5.0)
+        (5.0, 5.0, card)
     });
     assert_ne!(planted, right);
 }
@@ -458,7 +775,8 @@ fn a_missing_refit_is_caught() {
             .lease()
             .dirty(root, LaneBits::from_bits(1 << PLACE));
         win.frame();
-        win.centre(0)
+        let (x, y) = win.centre(0);
+        (x, y, win.tiles[0])
     });
     assert_ne!(planted, right);
 }
@@ -472,7 +790,8 @@ fn a_missing_rebuild_is_caught() {
         let tile = win.mount(At::Start, 0);
         win.frame();
         win.tiles.insert(0, tile);
-        win.centre(0)
+        let (x, y) = win.centre(0);
+        (x, y, tile)
     });
     assert_ne!(planted, right);
 }
@@ -495,7 +814,8 @@ fn a_refit_of_a_stale_leaf_is_caught() {
         let reused = win.phases.lease().mount(Some(holder), At::End, spec, tile);
         assert_eq!(reused.unwrap().index(), gone.index(), "the slot is reused");
         win.frame();
-        win.centre(5)
+        let (x, y) = win.centre(5);
+        (x, y, win.tiles[5])
     });
     assert_ne!(planted, right);
 }
