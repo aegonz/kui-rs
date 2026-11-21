@@ -158,22 +158,29 @@ impl Changes {
     /// The set's row table is gone: release every subscription that ended
     /// waiting for its drain, and from now on release them at once.
     pub(crate) fn detach_rows(&self) {
-        let retired = {
+        let mut retired = {
             let mut ids = self.ids();
             ids.has_rows = false;
             std::mem::take(&mut ids.retired)
         };
-        for retired in retired {
-            self.release(&retired);
-        }
+        self.release_all(&mut retired);
     }
 
-    /// Release `retired`'s slot and free its id, if no revival came since
-    /// (the cell's lock, then the ids lock).
-    fn release(&self, retired: &Retired) {
-        retired.slots.release(retired.slot, retired.epoch, || {
-            self.free_locked(&mut self.ids(), retired.id);
-        });
+    /// Release each entry's slot, under its cell's lock, if the slot has
+    /// not moved to `LIVE` since the drop that retired it; then free the
+    /// released entries' ids under one ids lock. Empties `retired`.
+    ///
+    /// An id freed after its cell's lock is dropped is still read by no
+    /// one: the writer reads only live slots, and a window that reclaims a
+    /// released slot takes a new id.
+    fn release_all(&self, retired: &mut Vec<Retired>) {
+        retired.retain(|entry| entry.slots.release(entry.slot, entry.epoch));
+        if !retired.is_empty() {
+            let mut ids = self.ids();
+            for entry in retired.drain(..) {
+                self.free_locked(&mut ids, entry.id);
+            }
+        }
     }
 
     /// Whether `self` and `other` are one set.
@@ -244,9 +251,7 @@ impl Changes {
         for retired in scratch.iter() {
             release_row(retired);
         }
-        for retired in scratch.drain(..) {
-            self.release(&retired);
-        }
+        self.release_all(scratch);
     }
 
     /// Free `id`: its bit cleared, its number back on the free list.
