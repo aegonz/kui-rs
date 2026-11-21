@@ -3,7 +3,7 @@
 //! allocates the same at 200 and 2,000 rows, a scroll or a theme computes
 //! no footprint, layer or list, a crosshair move or a row reshape walks
 //! as few layering entries at 20,000 rows as at 200, flush rows draw as
-//! many draws as spaced ones (F-143), and the layered encode draws the
+//! many draws as spaced ones, and the layered encode draws the
 //! per-run reference's picture. Needs the Metal adapter; never skipped.
 
 use kui_render::{DeviceOptions, DeviceShared};
@@ -131,7 +131,7 @@ fn list_draws_and_allocations_do_not_grow_with_rows() {
     }
 }
 
-/// Flush rows (F-143): at scale 2 and at scale 1, every phase of the
+/// Flush rows: at scale 2 and at scale 1, every phase of the
 /// 2,000-row flush list draws at most 24 draws, within 2 of its reference
 /// (the same rows 2 pt apart, borders snapped), with the same instances.
 /// The positive control: `ui/list`'s spaced rows at scale 1, whose

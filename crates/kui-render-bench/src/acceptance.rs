@@ -752,7 +752,7 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
     0
 }
 
-/// The flush rows' summary (F-143): per phase and scale, the draws of the
+/// The flush rows' summary: per phase and scale, the draws of the
 /// flush list and of its spaced reference (each at most 24, within 2 of
 /// each other: `draws_ok`), and both encodes' p50, from the spinning run.
 fn flush_summary(reports: &[PhaseReport]) {

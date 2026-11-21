@@ -9,7 +9,7 @@
 //! scene's phases (`first`, `full_theme`, `full_scroll`, `resize`,
 //! `tick`, `move`, `move_flat`, `reshape`); and
 //! `render/list_flush_2k_<phase>/<backend>/{own,wgpu}`, the same list with
-//! flush rows at scale 2 (F-143), for the phases that compute footprints
+//! flush rows at scale 2, for the phases that compute footprints
 //! and layers (`first`, `resize`, `reshape`).
 //!
 //! Each row draws fenced frames (each after the last has completed, so

@@ -8,8 +8,8 @@
 //! place), and the 2,000-row list scrolling (its encode with cached
 //! layers), resizing (every footprint and layer computed again), moving a
 //! crosshair and reshaping one row (layered from what changed), and the
-//! same list with flush rows resizing (its exact runs layered apart,
-//! F-143).
+//! same list with flush rows resizing (its exact runs layered
+//! apart).
 //!
 //! The grid workloads moved here from kui-ab with their names, frame counts
 //! and readings, so they outlive the old core. The host's and the state

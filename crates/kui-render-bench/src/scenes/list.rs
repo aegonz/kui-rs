@@ -35,7 +35,7 @@
 //! At 20,000 rows (`ui/list_20k`) the move and reshape phases are compared
 //! with 2,000 rows: what they cost follows what changed, not the list.
 //!
-//! **Flush rows** (`ui/list_flush`, F-143): the same scene with rows that
+//! **Flush rows** (`ui/list_flush`): the same scene with rows that
 //! touch (no gap) and snapped borders, at scale 2 or 1, beside its
 //! reference, the same rows 2 pt apart with snapped borders. Each row's
 //! background and border are exact runs, so touching rows layer as rows
@@ -118,7 +118,7 @@ pub enum ListRows {
     /// A 2 pt gap, the borders snapped: the flush rows' reference.
     Snapped,
     /// No gap, the borders snapped: each row's top edge is the bottom edge
-    /// of the row above (F-143).
+    /// of the row above.
     Flush,
 }
 
@@ -184,6 +184,13 @@ impl ListStyle {
 pub struct ListScene {
     size: ListSize,
     style: ListStyle,
+    /// The style's two list widths, in points: the target's, then
+    /// [`NARROWER`] less.
+    widths: [f32; 2],
+    /// The style's gap above and below each row's rect, in points.
+    gap: f32,
+    /// The flags the style gives each row's border.
+    border_flags: u32,
     /// Each row's background fill: a palette slot until a tick gives it a
     /// literal colour.
     backgrounds: Vec<Paint>,
@@ -223,9 +230,21 @@ impl ListScene {
         let backgrounds = (0..size.rows())
             .map(|row| Paint::slot((row % 4) as u16))
             .collect();
+        let widest = TARGET.0 as f32 / style.scale.factor();
         Self {
             size,
             style,
+            widths: [widest, widest - NARROWER],
+            gap: if style.rows == ListRows::Flush {
+                0.0
+            } else {
+                1.0
+            },
+            border_flags: if style.rows == ListRows::Spaced {
+                0
+            } else {
+                flags::SNAP
+            },
             backgrounds,
             wide: true,
             offset: 0.0,
@@ -269,8 +288,7 @@ impl ListScene {
     }
 
     fn width(&self) -> f32 {
-        let widest = TARGET.0 as f32 / self.scale();
-        if self.wide { widest } else { widest - NARROWER }
+        self.widths[usize::from(!self.wide)]
     }
 
     /// The scroll row: the list's viewport (the window's height, the
@@ -382,12 +400,7 @@ impl ListScene {
         };
         let width = self.width() + wider;
         let y = index as f32 * PITCH;
-        let gap = if self.style.rows == ListRows::Flush {
-            0.0
-        } else {
-            1.0
-        };
-        let rect = [8.0, y + gap, width - 8.0, y + PITCH - gap];
+        let rect = [8.0, y + self.gap, width - 8.0, y + PITCH - self.gap];
         let row = content_row();
         let line = |a: [f32; 2], b: [f32; 2]| {
             LineRec::new(a, b, 1.5, Paint::slot(4), row).with_cap(LineCap::Butt)
@@ -400,11 +413,9 @@ impl ListScene {
         ];
         let background = QuadRec::new(rect, self.backgrounds[index as usize], row)
             .with_common_flags(flags::SNAP);
-        let mut border = QuadRec::new(rect, Paint::Literal(Color::rgba(0, 0, 0, 0)), row)
-            .with_border(Paint::slot(5), 1.0);
-        if self.style.rows != ListRows::Spaced {
-            border = border.with_common_flags(flags::SNAP);
-        }
+        let border = QuadRec::new(rect, Paint::Literal(Color::rgba(0, 0, 0, 0)), row)
+            .with_border(Paint::slot(5), 1.0)
+            .with_common_flags(self.border_flags);
         let mut segment = delta.begin_segment(header(index));
         segment.push(&[background]);
         // Four lines at once, while the line grid's tick pushes one at a
