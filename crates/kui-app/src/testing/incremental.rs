@@ -114,13 +114,19 @@
 //! max width than the commit before runs its Paint at an unchanged size
 //! (kui-core's repaint flag); a mount, an unmount, an order-changing
 //! move and new parent data run the parent's Measure and Place; a list's
-//! new or resized item runs the list's Place.
+//! new or resized item runs the list's Place. A node that moved and is no
+//! segment root re-paints itself and the painting nodes below it down to
+//! the first segment roots, whose origin rows carry the move; a row change
+//! re-runs the node's Paint and Props.
 //!
 //! Each batch is one step. After every step ([`Check`]):
 //! - the step built a frame exactly when the batch woke the window, or
 //!   deferred work or spilled events waited, and presented one exactly
-//!   when the model ran Paint or Props or the viewport resized the
-//!   window's root;
+//!   when the model's drawing side changed: a segment root's origin row
+//!   (its offset from the root above, in whole device pixels, or a table
+//!   root's scale) was written with a new value, a new root's first, or
+//!   the scale changed the window's own root's (the leaves record
+//!   nothing yet);
 //! - before it, the window's demand class was no lower than the class of
 //!   the work the model was asked for (`Demand`);
 //! - the live table's projection (each node's parent, child order, depth,
@@ -136,11 +142,12 @@
 //!   built every node has one (`Order`);
 //! - the (node, lane) pairs that ran are the model's: the readers of what
 //!   changed (of a memo, when its value changed), the lanes a read list or
-//!   phase write changed, a new node's
-//!   Build to Props, the lanes that read an unequal rebind's props, the
-//!   runs and Builds deferred from the last frame, and the readers, in
-//!   later lanes, of the phase locals those runs wrote; and the step's dry
-//!   runs, rounds and capped rounds are the runner model's (`Lanes`);
+//!   phase write changed, a new node's Build to Props, a row change's Paint
+//!   and Props, a move's re-paints, the lanes that read an unequal
+//!   rebind's props, the runs and Builds deferred from the last frame, and
+//!   the readers, in later lanes, of the phase locals those runs wrote; and
+//!   the step's dry runs, rounds and capped rounds are the runner model's
+//!   (`Lanes`);
 //! - every node's rect (its offset from its parent and its size) is the
 //!   model's, an unmeasured node's all 0, and the window's root is the
 //!   viewport's size; a frame's resized and moved nodes are the model's,
@@ -1737,8 +1744,11 @@ pub struct Reference {
     /// A viewport op changed the scale since the last frame: the next
     /// Measure pass commits every node again, and each counts as resized.
     rescale: bool,
-    /// The window's own root resized in the last frame: its Paint ran.
-    repainted: bool,
+    /// Each live segment root's origin row as last written: its
+    /// translation's bits, or the scale's twice for a table root.
+    origin_rows: BTreeMap<Key, [u32; 2]>,
+    /// The last frame wrote an origin row with a new value.
+    rows_written: bool,
     /// Every measured node's layout after the last frame, and before it.
     layout: BTreeMap<Key, Laid>,
     before: BTreeMap<Key, Laid>,
@@ -1762,7 +1772,6 @@ pub struct Reference {
     rounds: u64,
     capped: bool,
     bounded: bool,
-    items_shown: bool,
     charges_changed: bool,
     /// A Measure write this frame left Measure readers for the next.
     stale: bool,
@@ -2118,6 +2127,9 @@ impl Reference {
     fn frame(&mut self) -> BTreeSet<(Key, u8)> {
         self.ingest();
         self.last_memo_changes = 0;
+        // The window's own root, a table root, writes its origin row when
+        // the scale changed since the last frame.
+        let rescaled = self.screen.halves != self.framed.halves;
         let mut due = std::mem::take(&mut self.due);
         due.append(&mut self.deferred);
         due.extend(
@@ -2142,7 +2154,7 @@ impl Reference {
         runner.repaint.clear();
         (runner.dry_runs, runner.late) = (0, 0);
         (self.rounds, self.capped, self.bounded) = (0, false, false);
-        (self.items_shown, self.charges_changed, self.stale) = (false, false, false);
+        (self.charges_changed, self.stale) = (false, false);
         // Each node's last round and its Builds this frame.
         let mut built = BTreeMap::new();
         let mut builds = take_lane(&mut due, BUILD);
@@ -2174,10 +2186,76 @@ impl Reference {
             if lane == PLACE {
                 self.place();
             }
+            if lane == PAINT {
+                self.repaint_moves(&mut due);
+            }
             let runs = take_lane(&mut due, lane);
             self.runs(lane, &runs, &mut due, &mut ran);
         }
+        self.rows_written = self.write_origin_rows() || rescaled;
         ran
+    }
+
+    /// The Paint runs this frame's moves add, as the live window's: a
+    /// moved segment root writes its origin row only; any other moved
+    /// node re-paints itself and every painting node below it down to the
+    /// first segment roots, whose subtrees keep their records.
+    fn repaint_moves(&self, due: &mut BTreeSet<(Key, u8)>) {
+        for &moved in &self.moved {
+            if self.node(moved).spec.flags.contains(NodeFlags::ORIGIN) {
+                continue;
+            }
+            let mut stack = vec![moved];
+            while let Some(key) = stack.pop() {
+                let node = self.node(key);
+                if node.spec.flags.contains(NodeFlags::ORIGIN) {
+                    continue;
+                }
+                if node.spec.flags.contains(NodeFlags::PAINTS) {
+                    due.insert((key, PAINT));
+                }
+                stack.extend(&node.children);
+            }
+        }
+    }
+
+    /// Each live segment root's origin row from the layout after this
+    /// frame: a table root's is the scale; another's is its offset from
+    /// the segment root above, its own and those of the nodes between
+    /// summed in whole device pixels and divided by the scale. Returns
+    /// whether one differs from its last write (a new root's always
+    /// does).
+    fn write_origin_rows(&mut self) -> bool {
+        let scale = self.screen.scale();
+        let mut rows = BTreeMap::new();
+        let mut wrote = false;
+        for &key in &self.live {
+            let node = self.node(key);
+            if !node.spec.flags.contains(NodeFlags::ORIGIN) {
+                continue;
+            }
+            let value = if node.parent.is_none() {
+                [scale.to_bits(); 2]
+            } else {
+                let mut sum = [0.0f32; 2];
+                let mut at = Some(key);
+                while let Some(here) = at {
+                    let node = self.node(here);
+                    if here != key && node.spec.flags.contains(NodeFlags::ORIGIN) {
+                        break;
+                    }
+                    let rect = self.rect(here);
+                    sum[0] += (rect[0] * scale).round();
+                    sum[1] += (rect[1] * scale).round();
+                    at = node.parent;
+                }
+                [(sum[0] / scale).to_bits(), (sum[1] / scale).to_bits()]
+            };
+            wrote |= self.origin_rows.get(&key) != Some(&value);
+            rows.insert(key, value);
+        }
+        self.origin_rows = rows;
+        wrote
     }
 
     /// A Build pass over `keys`, in round `round`: a node builds once a
@@ -2217,7 +2295,6 @@ impl Reference {
                 runner.entries.remove(&Id::Item(key, at));
                 runner.touched.remove(&Id::Item(key, at));
             }
-            self.items_shown |= want > have;
             self.node_mut(key).items = want;
             due.insert((key, MEASURE));
             due.insert((key, PLACE));
@@ -2389,12 +2466,10 @@ impl Reference {
                     }
                 }
                 Id::Item(list, _) => {
-                    self.items_shown = true;
                     due.insert((list, PLACE));
                 }
             }
         }
-        self.repainted = self.rescale || self.screen.root() != self.framed.root();
         self.framed = self.screen;
         self.roots_marked = false;
         self.rescale = false;
@@ -3075,8 +3150,11 @@ impl Verbs for Reference {
         self.node_mut(key).spec.reserve = reserve;
     }
 
+    /// Paint and Props run again: records and rows name the old block.
     fn set_rows(&mut self, key: Key, rows: u8) {
         self.node_mut(key).spec.rows = rows;
+        self.due.insert((key, PAINT));
+        self.due.insert((key, PROPS));
     }
 
     fn store(&mut self, cell: u8, value: u64) {
@@ -4517,8 +4595,8 @@ pub enum Check {
     /// The live table refused an op the model took.
     Refused,
     /// A step built other than one frame when the batch woke the window
-    /// (none otherwise), or presented other than when the model ran Paint
-    /// or Props.
+    /// (none otherwise), or presented other than when the model's drawing
+    /// side changed.
     Frames,
     /// The live projection differs from the model's.
     Structure,
@@ -4868,10 +4946,7 @@ fn check_seen(
     woke: bool,
     failures: &mut Vec<(Check, String)>,
 ) {
-    // The window's own root paints when the viewport resizes it, and
-    // an item when it mounts or resizes.
-    let shown =
-        reference.repainted || reference.items_shown || ran.iter().any(|&(_, lane)| lane >= PAINT);
+    let shown = reference.rows_written;
     let want = (u64::from(woke), u64::from(woke && shown));
     if (seen.step.builds, seen.step.frames) != want {
         failures.push((

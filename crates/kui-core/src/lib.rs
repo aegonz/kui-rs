@@ -17,7 +17,8 @@
 //! - [`layout`]: layout's units, sizes and constraints on the device
 //!   grid, and its containers;
 //! - [`input`]: the input vocabulary and the queue that coalesces it
-//!   until the phases dispatch it (S9a).
+//!   until the phases dispatch it (S9a);
+//! - [`paint`]: paint to records: the store, the cutoff and publish (S7).
 
 // The frames of the timing check's `core/` workloads, which base's copy of
 // the tool calls on head's crate (not API).
@@ -31,6 +32,8 @@ pub mod input;
 pub mod latest_map;
 pub mod layout;
 pub mod node;
+#[cfg(not(all(test, loom)))]
+pub mod paint;
 #[cfg(not(all(test, loom)))]
 pub mod phase;
 pub mod slots;

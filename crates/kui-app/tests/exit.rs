@@ -38,7 +38,7 @@ fn drawn(harness: &Harness) -> Option<u32> {
 #[test]
 fn a_click_on_the_button_moves_every_bar_in_its_own_frame() {
     let env = Env::PANEL.with_pixels();
-    let mut harness = Harness::new(env, Exit::new(env.viewport.scale));
+    let mut harness = Harness::new(env, Exit::new());
     let root = harness.root();
     // The runner sets the scene up before its first frame, which paints
     // it; the harness has drawn one already, so the paint runs again.

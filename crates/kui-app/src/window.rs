@@ -98,6 +98,10 @@ pub struct CoreWindow {
     /// The counts other threads read (`metrics`).
     #[cfg(feature = "metrics")]
     counts: Arc<WindowCounts>,
+    /// Frames whose delta is marked overflowed after publish, as a fold
+    /// past its budget marks it (a test plants them).
+    #[cfg(feature = "testing")]
+    overflows: u32,
 }
 
 /// A window's counts, read from any thread while it runs (`metrics`).
@@ -467,6 +471,8 @@ impl CoreWindow {
                 frames: std::sync::atomic::AtomicU64::new(0),
                 ingests: std::sync::atomic::AtomicU64::new(0),
             }),
+            #[cfg(feature = "testing")]
+            overflows: 0,
         }
     }
 
@@ -518,6 +524,14 @@ impl CoreWindow {
     #[cfg(feature = "testing")]
     pub const fn pending_mut(&mut self) -> &mut Pending {
         &mut self.pending
+    }
+
+    /// Mark the next `frames` frames' deltas overflowed after publish, as
+    /// a fold past its budget marks them: the renderer draws nothing of
+    /// them and asks for a FULL delta.
+    #[cfg(feature = "testing")]
+    pub const fn plant_overflows(&mut self, frames: u32) {
+        self.overflows = frames;
     }
 
     /// The window's change set: its off-thread cells are made against it
@@ -661,6 +675,11 @@ impl CoreWindow {
     /// a repaint was owed, and the device is not lost.
     fn frame(&mut self) -> bool {
         let shown = self.phases.frame(self.full, &mut self.delta).shown;
+        #[cfg(feature = "testing")]
+        if shown && self.overflows > 0 {
+            self.overflows -= 1;
+            self.delta.flags.insert(kui_records::DeltaFlags::OVERFLOWED);
+        }
         let mut resync = false;
         let mut rendered = None;
         if shown && let Some(drawing) = &mut self.drawing {

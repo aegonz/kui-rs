@@ -21,7 +21,8 @@ workspace = true
 mutants = []
 
 [dependencies]
-# Node-scoped rows are `PropId`s, and record reserves are sized by kind.
+# Node-scoped rows are `PropId`s, record reserves are sized by kind, and
+# paint records into kui-records' record kinds.
 kui-records.workspace = true
 # Each window's text engine (`Config::text`), built and prewarmed with the
 # window.
@@ -30,6 +31,9 @@ kui-text.workspace = true
 # 12), the geometry the renderer and the host use too. kui-records
 # already reaches it, so the graph gains no package.
 kui-types.workspace = true
+# The paint store holds records as 16-byte blocks and casts them back to
+# their kinds on replay.
+bytemuck.workspace = true
 
 [dev-dependencies]
 # The dependency gate reads `cargo metadata`.

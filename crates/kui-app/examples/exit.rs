@@ -2,15 +2,11 @@
 //!
 //! `cargo run -p kui-app --release --example exit`
 //!
-//! One root body draws a button and twelve bars as quads on the point grid,
-//! under a root row that scales points to device pixels. A down on the
-//! button writes the chart's cell through `EventCx::update`, and the frame
-//! that dispatches the down paints the bars at their new heights.
-//!
-//! The scene writes its own records (`PaintCx::delta`) until bodies paint
-//! through the paint API. It takes its scale from the first viewport, so on
-//! a display of another scale it draws at the old one. Its window does not
-//! resize, because a window's retained target keeps its first size.
+//! One root body paints a button and twelve bars as quads on the point
+//! grid (`PaintCx::fill_rect`), in points: the window's root row scales
+//! them to device pixels. A down on the button writes the chart's cell
+//! through `EventCx::update`, and the frame that dispatches the down
+//! paints the bars at their new heights. The window opens at a fixed size.
 
 use std::process::ExitCode;
 
@@ -19,10 +15,7 @@ use kui_core::cells::Local;
 use kui_core::input::{Event, Handled};
 use kui_core::node::{NodeFlags, NodeId};
 use kui_core::phase::{Body, EventCx, Lease, PaintCx, Rd, StateId, lane};
-use kui_records::{
-    DeltaFlags, FrameDelta, Layer, Paint, PropId, QuadRec, RowIndex, RowKind, RowLocal,
-    SegmentHeader, SegmentId,
-};
+use kui_records::Paint;
 use kui_types::{Color, Size};
 
 /// The bars in the chart.
@@ -44,9 +37,8 @@ kui_core::state! {
 }
 
 /// The button and the chart.
+#[derive(Default)]
 pub struct Exit {
-    /// Device pixels per point, from the first viewport.
-    scale: f32,
     /// The chart's cell, set up before the first frame.
     chart: Option<StateId<Chart>>,
     /// The clicks the bars on glass show.
@@ -54,10 +46,9 @@ pub struct Exit {
 }
 
 impl Exit {
-    /// The scene at `scale` device pixels per point.
-    pub const fn new(scale: f32) -> Self {
+    /// The scene, before its cell is set up.
+    pub const fn new() -> Self {
         Self {
-            scale,
             chart: None,
             drawn: None,
         }
@@ -76,49 +67,18 @@ impl Exit {
         let left = 40.0 + 40.0 * index as f32;
         [left, BASE - height as f32, left + 32.0, BASE]
     }
-
-    fn segment(delta: &mut FrameDelta, index: u32, quads: &[QuadRec]) {
-        let mut segment = delta.begin_segment(SegmentHeader {
-            id: SegmentId::new(index, 0).expect("a small segment"),
-            layer: Layer::Base,
-            root_row: RowIndex::ZERO,
-            order_key: u64::from(index),
-            clip_group: 0,
-        });
-        segment.push(quads);
-        segment.finish();
-    }
 }
 
 impl Body for Exit {
-    /// A full frame writes the root row, the button and the bars; a later
-    /// one rewrites the bars when the clicks changed.
+    /// The button and the bars at the chart's clicks: a click re-records
+    /// the root's segment.
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
         let clicks = self.chart.map_or(0, |st| *rd.local(&rd.state(st).clicks));
-        let full = cx.full();
-        let delta = cx.delta();
-        if full {
-            delta.flags.insert(DeltaFlags::FULL);
-            let row = RowLocal::new(None, RowKind::Affine).with_affine([
-                [self.scale, 0.0],
-                [0.0, self.scale],
-                [0.0, 0.0],
-            ]);
-            delta.write_row(PropId::new(0, 0).expect("row 0"), row);
-            let button = QuadRec::new(BUTTON, Paint::Literal(BUTTON_COLOR), RowIndex::ZERO);
-            Self::segment(delta, 0, &[button]);
+        cx.fill_rect(BUTTON, Paint::Literal(BUTTON_COLOR));
+        for index in 0..BARS {
+            cx.fill_rect(Self::bar(index, clicks), Paint::Literal(BAR_COLOR));
         }
-        if full || self.drawn != Some(clicks) {
-            let bars: [QuadRec; BARS] = std::array::from_fn(|index| {
-                QuadRec::new(
-                    Self::bar(index, clicks),
-                    Paint::Literal(BAR_COLOR),
-                    RowIndex::ZERO,
-                )
-            });
-            Self::segment(delta, 1, &bars);
-            self.drawn = Some(clicks);
-        }
+        self.drawn = Some(clicks);
     }
 
     /// A down on the button counts a click.
@@ -157,7 +117,7 @@ fn main() -> ExitCode {
     };
     let opened = run(
         options,
-        |viewport| Exit::new(viewport.scale),
+        |_viewport| Exit::new(),
         |window| {
             let root = window.root();
             setup(&mut window.lease(), root);

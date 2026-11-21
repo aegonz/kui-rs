@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::marker::PhantomData;
 
-use kui_records::FrameDelta;
+use kui_records::{FrameDelta, LineRec, Paint, PropId, QuadRec, RowIndex, flags};
 use kui_text::StyleId;
 
 use super::edges::Fwd;
@@ -15,13 +15,14 @@ use super::measure::{self, Charge, Entry, Nest};
 use super::memo::{Env, Memo, Memos};
 use super::state::{State, States};
 use super::text::{self, TextSize};
-use super::{Body, MEASURE, StateId, Tree};
+use super::{Body, MEASURE, PAINT, PROPS, StateId, Tree};
 use crate::cells::{Latest, Local, Rows, Shared, Words};
 use crate::layout::{Constraints, ParentData, Size, snap, text_px};
 use crate::node::{
     LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeRef, NodeRows, NodeTable, RecordReserve,
     Unmounted,
 };
+use crate::paint::Scratch;
 use crate::slots::At;
 use crate::visits::Visits;
 
@@ -608,16 +609,24 @@ impl BuildCx<'_> {
         node: NodeId,
         reserve: RecordReserve,
     ) -> Result<RecordReserve, NodeError> {
-        self.tree.table.set_reserve(node, reserve)
+        let old = self.tree.table.set_reserve(node, reserve)?;
+        let Tree { table, paint, .. } = &mut *self.tree;
+        paint.set_reserve(node, reserve, table);
+        Ok(old)
     }
 
-    /// Give `node` a new block of `rows` rows; returns the old block.
+    /// Give `node` a new block of `rows` rows; returns the old block. Its
+    /// Paint and Props run again, since records and rows name the old
+    /// block.
     ///
     /// # Errors
     ///
     /// As [`NodeTable::set_rows`].
     pub fn set_rows(&mut self, node: NodeId, rows: u8) -> Result<NodeRows, NodeError> {
-        self.tree.table.set_rows(node, rows)
+        let old = self.tree.table.set_rows(node, rows)?;
+        self.tree
+            .dirty_all(node, LaneBits::from_bits(1 << PAINT | 1 << PROPS));
+        Ok(old)
     }
 
     /// Another node's body, if `node` is mounted with a `B`.
@@ -1109,9 +1118,18 @@ impl PlaceCx<'_> {
 pub struct PaintCx<'a> {
     pub(crate) node: NodeId,
     pub(crate) queue: &'a mut Queue,
-    pub(crate) delta: &'a mut FrameDelta,
-    pub(crate) full: bool,
-    pub(crate) rect: [f32; 4],
+    pub(crate) scratch: &'a mut Scratch,
+    pub(crate) size: Size,
+    /// The node's offset in its root's units: added to every record.
+    pub(crate) base: [f32; 2],
+    /// The row records are drawn with: the root's origin row, or a group's.
+    pub(crate) row: RowIndex,
+    /// The node is a segment root.
+    pub(crate) root: bool,
+    /// The node's own rows.
+    pub(crate) own: NodeRows,
+    /// The call re-checks the store (`Phases::recheck_paint`).
+    pub(crate) recheck: bool,
     /// The node's committed constraints (`None`: unmeasured), read only
     /// when its text asks.
     pub(crate) committed: &'a Option<Constraints>,
@@ -1121,20 +1139,84 @@ pub struct PaintCx<'a> {
 impl PaintCx<'_> {
     update!();
 
-    /// The frame's records.
-    pub const fn delta(&mut self) -> &mut FrameDelta {
-        self.delta
+    /// The node's committed size, in points: its local box is from the
+    /// origin to this size.
+    pub const fn size(&self) -> Size {
+        self.size
     }
 
-    /// Whether this frame writes everything, as a FULL delta: every node
-    /// paints and writes its props.
-    pub const fn full(&self) -> bool {
-        self.full
+    /// Whether this call only re-checks the node's stored records against
+    /// what it paints now (a test's `recheck_paint`): it must draw as it
+    /// would, and change nothing.
+    pub const fn is_recheck(&self) -> bool {
+        self.recheck
     }
 
-    /// The node's rect.
-    pub const fn rect(&self) -> [f32; 4] {
-        self.rect
+    /// The node's row `k`, when it has that many: a segment root draws a
+    /// group with it ([`Self::group`]).
+    pub fn row(&self, k: usize) -> Option<PropId> {
+        self.own.get(k)
+    }
+
+    fn at(&self, [x0, y0, x1, y1]: [f32; 4]) -> [f32; 4] {
+        let [x, y] = self.base;
+        [x0 + x, y0 + y, x1 + x, y1 + y]
+    }
+
+    /// Fill `rect` (x0, y0, x1, y1 in the node's local points) with
+    /// `paint`, its edges snapped to device pixels.
+    pub fn fill_rect(&mut self, rect: [f32; 4], paint: Paint) {
+        let quad = QuadRec::new(self.at(rect), paint, self.row).with_common_flags(flags::SNAP);
+        self.scratch.push(&quad);
+    }
+
+    /// Fill `rect` with `paint`, its corners rounded by `radii` (top left,
+    /// top right, bottom right, bottom left), in points.
+    pub fn fill_rrect(&mut self, rect: [f32; 4], radii: [f32; 4], paint: Paint) {
+        let quad = QuadRec::new(self.at(rect), paint, self.row).with_radii(radii);
+        self.scratch.push(&quad);
+    }
+
+    /// Draw a line from `a` to `b` (local points), `width` points wide.
+    pub fn draw_line(&mut self, a: [f32; 2], b: [f32; 2], width: f32, paint: Paint) {
+        let [x, y] = self.base;
+        let line = LineRec::new(
+            [a[0] + x, a[1] + y],
+            [b[0] + x, b[1] + y],
+            width,
+            paint,
+            self.row,
+        );
+        self.scratch.push(&line);
+    }
+
+    /// Draw `f`'s records with `row`, one of the node's own rows, in that
+    /// row's units: Props gives the row its transform, parented to the
+    /// node's origin row ([`PropsCx::origin_row`]). Only a segment root
+    /// has an origin row, so only a root draws groups.
+    ///
+    /// # Panics
+    ///
+    /// In a debug build, when the node is no segment root or `row` is not
+    /// one of its rows.
+    pub fn group(&mut self, row: PropId, f: impl FnOnce(&mut Self)) {
+        debug_assert!(
+            self.root,
+            "{:?} draws a group but is no segment root: mount it with \
+             `SegmentSpec {{ root: true, .. }}`",
+            self.node
+        );
+        debug_assert!(
+            self.own.iter().any(|own| own == row),
+            "{:?} draws a group with {row:?}, which is not one of its rows",
+            self.node
+        );
+        let (base, outer) = (self.base, self.row);
+        self.base = [0.0; 2];
+        self.row = RowIndex::new(row.index()).expect("row indices are below 2^24");
+        f(self);
+        self.base = base;
+        self.row = outer;
     }
 
     /// Whether the node is measured. An unmeasured node's size is 0, and
@@ -1164,9 +1246,22 @@ pub struct PropsCx<'a> {
     pub(crate) node: NodeId,
     pub(crate) delta: &'a mut FrameDelta,
     pub(crate) full: bool,
+    pub(crate) own: NodeRows,
+    pub(crate) origin: Option<PropId>,
 }
 
 impl PropsCx<'_> {
+    /// The node's row `k`, when it has that many.
+    pub fn row(&self, k: usize) -> Option<PropId> {
+        self.own.get(k)
+    }
+
+    /// The node's origin row, when it is a segment root: its group rows
+    /// are parented to it.
+    pub const fn origin_row(&self) -> Option<PropId> {
+        self.origin
+    }
+
     /// The frame's records.
     pub const fn delta(&mut self) -> &mut FrameDelta {
         self.delta
