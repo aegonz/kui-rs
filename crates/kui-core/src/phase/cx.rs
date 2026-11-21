@@ -13,7 +13,7 @@ use super::measure::{self, Entry, Nest};
 use super::state::States;
 use super::{Body, StateId, Tree};
 use crate::cells::{Latest, Local, Rows, Shared, Words};
-use crate::layout::{Constraints, Size, snap};
+use crate::layout::{Constraints, ParentData, Size, snap};
 use crate::node::{
     LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeRef, NodeRows, NodeTable, RecordReserve,
     Unmounted,
@@ -464,6 +464,21 @@ impl BuildCx<'_> {
     pub fn dirty(&mut self, node: NodeId, lanes: LaneBits) {
         self.tree.dirty_all(node, lanes);
     }
+
+    /// Give `node` `data` for its parent's layout (its flex factor); a
+    /// change runs the parent's Measure and Place this frame. Returns the
+    /// old data.
+    ///
+    /// # Errors
+    ///
+    /// [`NodeError::Stale`] when `node` is not mounted.
+    pub fn set_parent_data(
+        &mut self,
+        node: NodeId,
+        data: ParentData,
+    ) -> Result<ParentData, NodeError> {
+        self.tree.set_parent_data(node, data)
+    }
 }
 
 /// Measure's writer: the node's constraints, its children's commits, and
@@ -505,6 +520,16 @@ impl MeasureCx<'_> {
     /// The sibling after `child`.
     pub fn next_sibling(&self, child: NodeId) -> Option<NodeId> {
         self.nest.table.node(child)?.next_sibling()
+    }
+
+    /// What `child` tells the node's layout ([`BuildCx::set_parent_data`]).
+    pub fn parent_data(&self, child: NodeId) -> ParentData {
+        debug_assert!(
+            self.nest.table.node(child).and_then(NodeRef::parent) == Some(self.node),
+            "{:?} read the parent data of {child:?}, which is not its child",
+            self.node
+        );
+        self.nest.entries[child.index() as usize].data
     }
 
     /// Commit `child` under `c`, rounded to the device grid, and return
@@ -588,6 +613,16 @@ impl PlaceCx<'_> {
     /// Device pixels per logical unit.
     pub const fn scale(&self) -> f32 {
         self.scale
+    }
+
+    /// What `child` tells the node's layout ([`BuildCx::set_parent_data`]).
+    pub fn parent_data(&self, child: NodeId) -> ParentData {
+        debug_assert!(
+            self.table.node(child).and_then(NodeRef::parent) == Some(self.node),
+            "{:?} read the parent data of {child:?}, which is not its child",
+            self.node
+        );
+        self.entries[child.index() as usize].data
     }
 
     /// The node's first child.

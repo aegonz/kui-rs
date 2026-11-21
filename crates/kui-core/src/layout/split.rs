@@ -1,0 +1,187 @@
+//! Whole device pixels split among slots by weight, largest remainder
+//! first.
+
+/// `value`, a length on the device grid of `scale`, in whole device
+/// pixels: 0 for a negative or non-finite one.
+pub fn pixels(value: f32, scale: f32) -> u64 {
+    let pixels = (value * scale).round();
+    if pixels.is_finite() && pixels > 0.0 {
+        pixels as u64
+    } else {
+        0
+    }
+}
+
+/// Device pixels split among slots in proportion to their weights.
+///
+/// Each slot of weight `w` gets the floor of its exact share,
+/// `total · w / W` (`W` the weights' sum), and the pixels left over go one
+/// each to the slots with the largest remainders, ties to the earlier
+/// slot. A slot of weight 0 gets nothing. The shares sum to `total`
+/// exactly, and each is its exact share rounded down or up.
+///
+/// It is made from the weights in order ([`Self::new`]) and then asked
+/// each slot's share in the same order ([`Self::next`]). It allocates
+/// nothing: the smallest remainder that still rounds up is found by a
+/// binary search over the remainders, so [`Self::new`] walks the weights
+/// about `log2(W) + 2` times ([`Self::equal`] none). `total · w` must fit
+/// a `u64`, as it does for any window's pixels and `u16` weights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shares {
+    total: u64,
+    /// The weights' sum: 0 shares nothing.
+    sum: u64,
+    /// A remainder above this rounds up.
+    above: u64,
+    /// Slots with a remainder of exactly `above` still to round up.
+    ties: u64,
+}
+
+impl Shares {
+    /// Nothing to share.
+    pub const NONE: Self = Self {
+        total: 0,
+        sum: 0,
+        above: u64::MAX,
+        ties: 0,
+    };
+
+    /// `total` pixels among the slots `weights()` lists, in order.
+    pub fn new<I: Iterator<Item = u64>>(total: u64, weights: impl Fn() -> I) -> Self {
+        let sum: u64 = weights().sum();
+        if sum == 0 {
+            return Self::NONE;
+        }
+        let floors: u64 = weights().map(|weight| total * weight / sum).sum();
+        let extra = total - floors;
+        if extra == 0 {
+            return Self {
+                total,
+                sum,
+                above: u64::MAX,
+                ties: 0,
+            };
+        }
+        // The slots past remainder `at`. Nonincreasing in `at`, and 0 at
+        // `sum - 1`: the smallest `at` with no more than `extra` past it
+        // is the threshold.
+        let past = |at: u64| {
+            weights()
+                .filter(|&weight| weight > 0 && total * weight % sum > at)
+                .count() as u64
+        };
+        let (mut low, mut high) = (0, sum - 1);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if past(mid) <= extra {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        Self {
+            total,
+            sum,
+            above: low,
+            ties: extra - past(low),
+        }
+    }
+
+    /// `total` pixels among `slots` slots of equal weight: the first
+    /// `total % slots` get one more.
+    pub const fn equal(total: u64, slots: u64) -> Self {
+        if slots == 0 {
+            return Self::NONE;
+        }
+        let rest = total % slots;
+        Self {
+            total,
+            sum: slots,
+            above: rest,
+            ties: rest,
+        }
+    }
+
+    /// The next slot's share, given its weight (the one [`Self::new`]
+    /// listed for it; 1 for [`Self::equal`]).
+    pub const fn next(&mut self, weight: u64) -> u64 {
+        if self.sum == 0 || weight == 0 {
+            return 0;
+        }
+        let exact = self.total * weight;
+        let remainder = exact % self.sum;
+        let mut share = exact / self.sum;
+        if remainder > self.above {
+            share += 1;
+        } else if remainder == self.above && self.ties > 0 {
+            self.ties -= 1;
+            share += 1;
+        }
+        share
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn split(total: u64, weights: &[u64]) -> Vec<u64> {
+        let mut shares = Shares::new(total, || weights.iter().copied());
+        weights.iter().map(|&weight| shares.next(weight)).collect()
+    }
+
+    /// The shares sum to the total, each is its exact share rounded down
+    /// or up, and the extra pixels go to the largest remainders, ties to
+    /// the earlier slot. Checked against a sort over every small case.
+    #[test]
+    fn shares_go_to_the_largest_remainders_first() {
+        assert_eq!(split(10, &[1, 1, 1]), [4, 3, 3], "ties: the first");
+        assert_eq!(split(10, &[1, 2, 2]), [2, 4, 4], "4.0 is exact");
+        assert_eq!(split(11, &[1, 2, 2]), [2, 5, 4], "2.2, 4.4, 4.4");
+        assert_eq!(split(7, &[3, 0, 1]), [5, 0, 2], "5.25, 0, 1.75");
+        assert_eq!(split(0, &[1, 2]), [0, 0]);
+        assert_eq!(split(5, &[0, 0]), [0, 0], "no weight shares nothing");
+        for total in 0..40_u64 {
+            for a in 0..5_u64 {
+                for b in 0..5 {
+                    for c in 0..5 {
+                        let weights = [a, b, c, 1, 3];
+                        let sum: u64 = weights.iter().sum();
+                        let got = split(total, &weights);
+                        assert_eq!(got.iter().sum::<u64>(), total, "{weights:?}");
+                        // The reference: floors, then the extra pixels by
+                        // remainder (largest first, then by slot).
+                        let mut want: Vec<u64> = weights.iter().map(|w| total * w / sum).collect();
+                        let mut order: Vec<usize> = (0..weights.len()).collect();
+                        order.sort_by_key(|&i| (std::cmp::Reverse(total * weights[i] % sum), i));
+                        let extra = total - want.iter().sum::<u64>();
+                        for &i in &order[..extra as usize] {
+                            want[i] += 1;
+                        }
+                        assert_eq!(got, want, "{total} among {weights:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn equal_shares_give_the_first_slots_the_rest() {
+        let mut shares = Shares::equal(11, 4);
+        let got: Vec<u64> = (0..4).map(|_| shares.next(1)).collect();
+        assert_eq!(got, [3, 3, 3, 2]);
+        assert_eq!(
+            Shares::equal(11, 4),
+            Shares::new(11, || [1_u64; 4].into_iter())
+        );
+        assert_eq!(Shares::equal(5, 0).next(1), 0);
+    }
+
+    #[test]
+    fn lengths_count_whole_device_pixels() {
+        assert_eq!(pixels(10.5, 2.0), 21);
+        assert_eq!(pixels(4.0 / 3.0, 1.5), 2);
+        assert_eq!(pixels(-3.0, 1.0), 0);
+        assert_eq!(pixels(f32::INFINITY, 1.0), 0);
+    }
+}

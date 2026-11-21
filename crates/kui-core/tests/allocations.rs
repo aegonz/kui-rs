@@ -7,7 +7,7 @@
 //! The positive control plants one allocation in a measured region and
 //! sees it counted, so a zero is a reading, not a counter that never moves.
 
-use kui_core::ab::{CellStore, CellStoreEqual};
+use kui_core::ab::{CellStore, CellStoreEqual, LayoutLoad, LayoutStep};
 use kui_core::cells::{Changes, Latest, Rows, Shared, writer_waits};
 use kui_core::inbox::{Budget, Inbox, Overflow};
 use kui_counters::alloc::{Counting, Snapshot};
@@ -135,6 +135,24 @@ fn the_equal_cell_store_frame_allocates_nothing() {
         }
     });
     assert_eq!(measured, 0);
+}
+
+/// The timing check's `core/layout_*` frames: a bar's width change in a
+/// `Flex` row, and a resize that lays out every row, once warm.
+#[test]
+fn the_layout_frames_allocate_nothing() {
+    for step in [LayoutStep::Leaf, LayoutStep::Resize] {
+        let mut load = LayoutLoad::new(step);
+        for k in 1..8 {
+            load.frame(k);
+        }
+        let measured = allocations(|| {
+            for k in 8..1_000 {
+                load.frame(k);
+            }
+        });
+        assert_eq!(measured, 0, "{step:?}");
+    }
 }
 
 #[test]

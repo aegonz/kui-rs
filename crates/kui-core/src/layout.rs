@@ -11,8 +11,83 @@
 //! The rounding is monotone, keeps `min <= max` and infinity, and is
 //! idempotent in `f32`. At a fractional scale (1.5) a whole logical
 //! coordinate is not a whole device pixel: 1 rounds to 4/3.
+//!
+//! **The containers** are bodies written here, with no dependency:
+//! [`Flex`] (a row or a column, with flex factors, main and cross
+//! alignment and a gap), [`Stack`], [`Padding`], [`Sized`] and [`Align`].
+//! Each commits every child once a run, and places from its own size and
+//! its children's committed sizes, never from what its measure kept.
+//! Space they split (flex shares, the free space of an alignment) is split
+//! in whole device pixels, largest remainder first ([`Shares`]), so
+//! adjacent children share an edge exactly. A child tells its container
+//! its flex factor through its [`ParentData`]
+//! (`BuildCx::set_parent_data`).
 
 #![forbid(unsafe_code)]
+
+#[cfg(not(all(test, loom)))]
+mod boxes;
+#[cfg(all(test, not(loom)))]
+mod container_tests;
+#[cfg(not(all(test, loom)))]
+mod flex;
+mod split;
+
+#[cfg(not(all(test, loom)))]
+pub use boxes::{Align, Alignment, Anchor, Insets, Padding, Sized, Stack, StackFit};
+#[cfg(not(all(test, loom)))]
+pub use flex::{Axis, Cross, Flex, Main, MainSize};
+pub use split::{Shares, pixels};
+
+/// How a flex child takes its share of the free space.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Fit {
+    /// All of it: the child is committed under tight main constraints
+    /// (Flutter's `Expanded`).
+    #[default]
+    Tight,
+    /// Up to it: the child may be smaller (Flutter's `Flexible`).
+    Loose,
+}
+
+/// What a child tells the container it is placed in (Flutter's parent
+/// data): its flex factor and fit.
+///
+/// A container that does not flex reads none of it. Set by
+/// `BuildCx::set_parent_data` or `Lease::set_parent_data`; a change runs
+/// the parent's Measure and Place. A new node has [`ParentData::NONE`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ParentData {
+    /// The child's weight in its flex parent's free space; 0 for a child
+    /// sized by itself.
+    pub flex: u16,
+    /// How it takes its share.
+    pub fit: Fit,
+}
+
+impl ParentData {
+    /// No flex: the child is sized by itself.
+    pub const NONE: Self = Self {
+        flex: 0,
+        fit: Fit::Tight,
+    };
+
+    /// A share of `weight`, taken whole ([`Fit::Tight`]).
+    pub const fn flex(weight: u16) -> Self {
+        Self {
+            flex: weight,
+            fit: Fit::Tight,
+        }
+    }
+
+    /// A share of `weight`, taken up to ([`Fit::Loose`]).
+    pub const fn loose(weight: u16) -> Self {
+        Self {
+            flex: weight,
+            fit: Fit::Loose,
+        }
+    }
+}
 
 /// A width and a height, in logical units.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]

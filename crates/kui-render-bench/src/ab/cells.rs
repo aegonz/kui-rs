@@ -16,6 +16,11 @@
 //!   its row from a first read before the frames. Per frame, none, 1 % or
 //!   all of the cells are stored, the drain (`Rows::take`) captures them,
 //!   and each changed cell's readers read it twice from its row.
+//! - `core/layout_leaf_1k` and `core/layout_resize_1k`: a window of 1,026
+//!   nodes, a `Flex` column of 32 `Flex` rows of a flex leaf and 30 bars.
+//!   Per frame, one bar's width changes (the bar, its row and the row's
+//!   flex leaf run Measure), or the viewport widens by a device pixel
+//!   (every row and flex leaf run, W5's step); then Build to Props.
 //!
 //! The frames themselves are `kui_core::ab`'s: base's copy of this file is
 //! built against head's `kui-core`, so it names none of the cells' API, and
@@ -28,7 +33,7 @@
 
 use std::hint::black_box;
 
-use kui_core::ab::{CellStore, CellStoreEqual, RowsLoad};
+use kui_core::ab::{CellStore, CellStoreEqual, LayoutLoad, LayoutStep, RowsLoad};
 
 use super::compare::WorkloadRun;
 use super::measure::{Mark, Tally};
@@ -49,8 +54,14 @@ const ROWS: [(&str, usize, usize); 6] = [
     ("core/rows_4k_all", 4_096, 2_048),
 ];
 
+/// The layout workloads: name and step.
+const LAYOUT: [(&str, LayoutStep); 2] = [
+    ("core/layout_leaf_1k", LayoutStep::Leaf),
+    ("core/layout_resize_1k", LayoutStep::Resize),
+];
+
 /// The workloads, in report order.
-pub const NAMES: [&str; 8] = [
+pub const NAMES: [&str; 10] = [
     "core/cell_store",
     "core/cell_store_equal",
     ROWS[0].0,
@@ -59,6 +70,8 @@ pub const NAMES: [&str; 8] = [
     ROWS[3].0,
     ROWS[4].0,
     ROWS[5].0,
+    LAYOUT[0].0,
+    LAYOUT[1].0,
 ];
 
 /// Run the workload `name` (one of [`NAMES`]).
@@ -72,6 +85,9 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     }
     if name == NAMES[1] {
         return cell_store_equal(name, advisory);
+    }
+    if let Some(&(_, step)) = LAYOUT.iter().find(|workload| workload.0 == name) {
+        return layout(name, advisory, step);
     }
     let &(_, cells, stored) = ROWS
         .iter()
@@ -98,6 +114,14 @@ fn cell_store_equal(name: &str, advisory: bool) -> WorkloadRun {
 /// a frame.
 fn rows(name: &str, advisory: bool, cells: usize, stored: usize) -> WorkloadRun {
     let mut load = RowsLoad::new(cells, stored);
+    measure(name, advisory, |k| {
+        black_box(load.frame(k));
+    })
+}
+
+/// A `core/layout_*` workload: `step` each frame.
+fn layout(name: &str, advisory: bool, step: LayoutStep) -> WorkloadRun {
+    let mut load = LayoutLoad::new(step);
     measure(name, advisory, |k| {
         black_box(load.frame(k));
     })

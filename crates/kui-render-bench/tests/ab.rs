@@ -58,6 +58,7 @@ fn the_binary_lists_and_measures_the_render_workloads() {
         "host/idle_tick\nhost/pointer_frame\ncore/cell_store\ncore/cell_store_equal\n\
          core/rows_1k_none\ncore/rows_1k_1pct\ncore/rows_1k_all\ncore/rows_4k_none\n\
          core/rows_4k_1pct\ncore/rows_4k_all\n\
+         core/layout_leaf_1k\ncore/layout_resize_1k\n\
          render/rrect_tick\nrender/lines_tick\nrender/quads_145k_churn\nrender/list_2k_scroll\n\
          render/list_2k_resize\nrender/list_2k_move\nrender/list_2k_reshape\n"
     );

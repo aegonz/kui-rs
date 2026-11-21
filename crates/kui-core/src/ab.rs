@@ -3,12 +3,18 @@
 //! The timing check builds base's copy of the tool's workloads against
 //! head's crates, so a workload that called the cells' constructors and
 //! reads itself would stop building when a PR changes them. The workloads
-//! call these loads instead: a PR that changes the cells changes the
-//! bodies here, and the check measures it as a product change.
+//! call these loads instead: a PR that changes the cells, the phases or
+//! layout changes the bodies here, and the check measures it as a product
+//! change.
+
+use kui_records::{DeltaCapacity, FrameDelta};
 
 use crate::cells::{Changes, Latest, LatestTx, Local, Rows, Shared, SharedTx};
 use crate::inbox::{Budget, Inbox, InboxTx, Overflow};
-use crate::phase::Marks;
+use crate::layout::{Flex, ParentData, Size};
+use crate::node::{MountSpec, NodeId, NodeKind};
+use crate::phase::{Body, Config, Marks, MeasureCx, Phases, Rd, StateId, lane};
+use crate::slots::At;
 
 /// Ticks pushed and drained per [`CellStore`] frame.
 const BURST: u64 = 64;
@@ -260,9 +266,161 @@ impl RowsLoad {
     }
 }
 
+/// `core/layout_*`'s rows: a `Flex` column of this many rows.
+const ROWS: usize = 32;
+/// Each row's children: a flex leaf first, then fixed bars.
+const BARS: usize = 31;
+
+/// The toggled bar's width.
+struct Width {
+    width: Local<f32>,
+}
+
+/// A bar `width` wide (the toggled one: its state's width), 12 tall,
+/// within its constraints; the flex leaf takes its share.
+struct Bar {
+    width: f32,
+    toggled: Option<StateId<Width>>,
+}
+
+impl Body for Bar {
+    fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let width = self
+            .toggled
+            .map_or(self.width, |st| *rd.local(&rd.state(st).width));
+        cx.constraints().constrain(Size::new(width, 12.0))
+    }
+}
+
+/// Which `core/layout_*` workload a [`LayoutLoad`] runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutStep {
+    /// `core/layout_leaf_1k`: one bar 20 or 27 wide by turns.
+    Leaf,
+    /// `core/layout_resize_1k`: the viewport one device pixel wider each
+    /// frame, from 800 to 1823 and round again.
+    Resize,
+}
+
+/// `core/layout_*`'s window and frame.
+///
+/// A window of 1,026 nodes at scale 1: its root, a `Flex` column, and 32
+/// `Flex` rows under it, each of a flex leaf and 30 bars 20 wide; one
+/// bar, in the first row, reads its width from a state. Per frame,
+/// [`LayoutStep::Leaf`] sets that width to 20 or 27 by turns: the bar,
+/// its row (whose size is its max: the cutoff) and the row's flex leaf,
+/// whose share it changes, run Measure, and the row places its children.
+/// [`LayoutStep::Resize`] widens the viewport by a device pixel (W5's
+/// step): every row and its flex leaf run, nested in the column's run,
+/// and the bars' commits hit. Then the frame runs Build to Props.
+pub struct LayoutLoad {
+    phases: Phases,
+    delta: FrameDelta,
+    step: LayoutStep,
+    toggled: StateId<Width>,
+    flex: NodeId,
+}
+
+impl LayoutLoad {
+    /// The window, after its first frame.
+    ///
+    /// # Panics
+    ///
+    /// Never: the table holds its nodes.
+    #[must_use]
+    pub fn new(step: LayoutStep) -> Self {
+        let config = Config {
+            nodes: 1 + 1 + ROWS * (1 + BARS),
+            ..Config::default()
+        };
+        let mut phases = Phases::new(config, || {}, ());
+        phases.set_viewport(800, 600, 1.0);
+        let spec = MountSpec::new(NodeKind::new(1));
+        let (toggled, flex) = {
+            let mut lease = phases.lease();
+            let toggled = lease.insert_state(|cx| Width {
+                width: cx.local(20.0),
+            });
+            let root = lease.root();
+            let column = lease
+                .mount(Some(root), At::End, spec, Flex::column())
+                .expect("a mount");
+            let mut flex = None;
+            for row in 0..ROWS {
+                let row_id = lease
+                    .mount(Some(column), At::End, spec, Flex::row())
+                    .expect("a mount");
+                let leaf = Bar {
+                    width: 0.0,
+                    toggled: None,
+                };
+                let leaf = lease
+                    .mount(Some(row_id), At::End, spec, leaf)
+                    .expect("a mount");
+                lease
+                    .set_parent_data(leaf, ParentData::flex(1))
+                    .expect("mounted");
+                flex.get_or_insert(leaf);
+                for bar in 1..BARS {
+                    let bar = Bar {
+                        width: 20.0,
+                        toggled: (row == 0 && bar == 1).then_some(toggled),
+                    };
+                    lease
+                        .mount(Some(row_id), At::End, spec, bar)
+                        .expect("a mount");
+                }
+            }
+            (toggled, flex.expect("a row"))
+        };
+        let mut load = Self {
+            phases,
+            delta: FrameDelta::with_capacity(DeltaCapacity {
+                arena_bytes: 4 << 10,
+                segments: 8,
+                runs: 8,
+                edits: 8,
+                ids: 8,
+            }),
+            step,
+            toggled,
+            flex,
+        };
+        load.frame(0);
+        load
+    }
+
+    /// Frame `k`; returns the first row's flex leaf's width.
+    #[inline]
+    pub fn frame(&mut self, k: u64) -> u64 {
+        match self.step {
+            LayoutStep::Leaf => {
+                let width = if k.is_multiple_of(2) { 20.0 } else { 27.0 };
+                self.phases
+                    .lease()
+                    .update(self.toggled, |state, marks| state.width.set(marks, width));
+            }
+            LayoutStep::Resize => {
+                let width = 800 + (k % 1_024) as u32;
+                self.phases.set_viewport(width, 600, 1.0);
+            }
+        }
+        self.phases.frame(false, &mut self.delta);
+        self.delta.reset();
+        self.phases.rect(self.flex).map_or(0, |rect| rect[2] as u64)
+    }
+
+    /// The window (tests).
+    #[must_use]
+    pub const fn phases(&self) -> &Phases {
+        &self.phases
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{BURST, CellStore, CellStoreEqual, EQUAL, RowsLoad};
+    use super::{BURST, CellStore, CellStoreEqual, EQUAL, LayoutLoad, LayoutStep, RowsLoad};
+    use crate::phase::{MEASURE, PLACE};
 
     /// Each frame reads `k` from each of the three value cells, takes the
     /// three cells it wrote (ids 0, 1 and 2, made in that order) and drains
@@ -308,6 +466,48 @@ mod tests {
                 expected += cell + (half as u64 + cell) + 4 * k;
             }
             assert_eq!(load.frame(k), expected, "frame {k}");
+        }
+    }
+
+    /// A leaf frame runs the bar, its row and the row's flex leaf, which
+    /// takes what the bars leave (800 less 30 bars, one of them 20 or 27
+    /// wide by turns), and places the row's 31 children.
+    #[test]
+    fn a_layout_leaf_frame_runs_the_bar_its_row_and_the_flex_leaf() {
+        let mut load = LayoutLoad::new(LayoutStep::Leaf);
+        for k in 1..=6 {
+            let before = load.phases().visits();
+            let width = load.frame(k);
+            let visits = load.phases().visits().since(before);
+            assert_eq!(
+                width,
+                if k.is_multiple_of(2) { 200 } else { 193 },
+                "frame {k}"
+            );
+            assert_eq!(visits.lane(MEASURE), 3, "frame {k}: {visits:?}");
+            assert_eq!(
+                (
+                    visits.layout_hits(),
+                    visits.lane(PLACE),
+                    visits.placements()
+                ),
+                (30, 3, 31),
+                "frame {k}: {visits:?}"
+            );
+        }
+    }
+
+    /// A resize frame runs the window's root, the column, every row and
+    /// every flex leaf, one device pixel wider each frame.
+    #[test]
+    fn a_layout_resize_frame_runs_every_row_and_flex_leaf() {
+        let mut load = LayoutLoad::new(LayoutStep::Resize);
+        for k in 1..=6 {
+            let before = load.phases().visits();
+            let width = load.frame(k);
+            let visits = load.phases().visits().since(before);
+            assert_eq!(width, 200 + k, "frame {k}");
+            assert_eq!(visits.lane(MEASURE), 2 + 2 * 32, "frame {k}: {visits:?}");
         }
     }
 }
