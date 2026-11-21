@@ -55,7 +55,7 @@ use std::fmt;
 use std::iter::FusedIterator;
 use std::ops::{BitOr, BitOrAssign};
 
-pub use order::{END_STEP, OrderStats};
+pub use order::{END_STEP, LabelChange, OrderStats};
 pub use reserve::{RecordReserve, ReserveTotals};
 pub use rows::{MAX_NODE_ROWS, NodeRows};
 
@@ -335,7 +335,8 @@ pub struct NodeTable {
     /// [`NodeTable::label_pending`].
     pending: Vec<NodeId>,
     order: OrderStats,
-    /// The most slots the table leases.
+    /// The most slots the table leases: [`NodeTable::MAX_NODES`], lowered
+    /// only by a test.
     max_slots: u32,
     row_alloc: RowAlloc,
     totals: ReserveTotals,
@@ -522,7 +523,15 @@ impl NodeTable {
         let index = self.index_of(child).ok_or(NodeError::Stale)?;
         let parent = self.parent[index as usize];
         let pos = self.resolve(parent, at)?;
-        if matches!(pos, Pos::Before(s) | Pos::After(s) if s == index) {
+        // The neighbours `at` names; a move next to itself stays put, and
+        // keeps its labels.
+        let (prev, next) = match pos {
+            Pos::Start => (NIL, self.links.first(parent)),
+            Pos::End => (self.links.last(parent), NIL),
+            Pos::Before(sibling) => (self.links.prev(sibling), sibling),
+            Pos::After(sibling) => (sibling, self.links.next(sibling)),
+        };
+        if prev == index || next == index {
             return Ok(());
         }
         self.links.unlink(parent, index);

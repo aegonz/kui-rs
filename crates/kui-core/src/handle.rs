@@ -250,7 +250,7 @@ impl<T> Ids<T> {
     /// (at most [`Ids::MAX_SLOTS`]): a slot is free, or the space holds
     /// fewer. A space never leased past the cap has every free slot below
     /// it.
-    pub fn can_lease_below(&self, slots: u32) -> bool {
+    pub(crate) fn can_lease_below(&self, slots: u32) -> bool {
         self.free != END || self.entries.len() < slots.min(Self::MAX_SLOTS) as usize
     }
 

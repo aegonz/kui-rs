@@ -535,10 +535,14 @@ fn check_labels(t: &NodeTable) -> usize {
     unlabelled
 }
 
-/// Label the table; returns the nodes `label_pending` reported.
+/// Label the table; returns the nodes `label_pending` reported as placed
+/// (new or moved), and checks every other report is a kept place.
 fn label(t: &mut NodeTable) -> Vec<(NodeId, u64)> {
     let mut given = Vec::new();
-    t.label_pending(|id, label| given.push((id, label)));
+    t.label_pending(|id, label, change| match change {
+        LabelChange::Placed => given.push((id, label)),
+        LabelChange::Kept => {}
+    });
     assert!(!t.labels_pending());
     assert_eq!(check_labels(t), 0, "every node is labelled");
     given
@@ -652,10 +656,17 @@ fn a_moved_subtree_is_labelled_again_in_its_new_place() {
     reported.sort_by_key(|id| id.index());
     assert_eq!(reported, [a, a1, a11], "only the moved subtree");
     assert_eq!(tree_order(&t), [root, b, c, c1, a, a1, a11]);
-    // A move to where the node is keeps its labels.
+    // A move to where the node is, by any anchor, keeps its labels.
     let kept = t.node(a).unwrap().label();
+    let first = t.node(b).unwrap().label();
     t.move_to(a, At::After(a)).unwrap();
+    t.move_to(a, At::End).unwrap();
+    t.move_to(a, At::After(c)).unwrap();
+    t.move_to(b, At::Start).unwrap();
+    t.move_to(b, At::Before(c)).unwrap();
+    assert!(!t.labels_pending(), "no move changed a place");
     assert_eq!(t.node(a).unwrap().label(), kept);
+    assert_eq!(t.node(b).unwrap().label(), first);
     // A node moved twice before it is labelled is labelled once.
     t.move_to(b, At::End).unwrap();
     t.move_to(b, At::Start).unwrap();
@@ -689,7 +700,7 @@ fn insert_at_one_point(t: &mut NodeTable, anchor: NodeId, count: usize) -> (usiz
     for done in 0..count {
         t.mount(parent, At::After(anchor), spec()).unwrap();
         let mut given = 0;
-        t.label_pending(|_, _| given += 1);
+        t.label_pending(|_, _, _| given += 1);
         most = most.max(given);
         big += usize::from(given > 1_000);
         if done % 10_000 == 0 {
@@ -733,7 +744,7 @@ fn prepends_to_the_roots_respread_too() {
     label(&mut t);
     for _ in 0..INSERTS {
         first = t.mount(None, At::Before(first), spec()).unwrap();
-        t.label_pending(|_, _| ());
+        t.label_pending(|_, _, _| ());
     }
     assert_eq!(check_labels(&t), 0);
     assert!(t.order_stats().respreads > 0);
@@ -762,4 +773,93 @@ fn the_table_refuses_a_mount_past_its_cap() {
         "a freed slot below the cap is reused"
     );
     assert_eq!(t.mount(None, At::End, spec()), Err(NodeError::Full));
+}
+
+#[test]
+fn appends_at_the_top_of_the_label_space_respread_below_it() {
+    let mut t = NodeTable::new();
+    let root = t.mount(None, At::End, spec()).unwrap();
+    let last = t.mount(Some(root), At::End, spec()).unwrap();
+    label(&mut t);
+    // Planted: the last node of the order sits 3 below the top.
+    t.label[last.index() as usize] = u64::MAX - 3;
+    for _ in 0..10 {
+        t.mount(Some(root), At::End, spec()).unwrap();
+    }
+    assert_eq!(label(&mut t).len(), 10);
+    assert!(
+        t.order_stats().respreads > 0,
+        "3 labels cannot take 10 nodes"
+    );
+    assert_eq!(
+        t.node(last).unwrap().label().map(|l| l < u64::MAX - 3),
+        Some(true)
+    );
+    // One more past the top, alone.
+    let top = t.mount(None, At::End, spec()).unwrap();
+    label(&mut t);
+    assert!(t.node(top).unwrap().label().is_some());
+}
+
+/// A virtual list of `rows` rows of a row node and `kids` children,
+/// scrolled up one row a frame for `frames` frames: a row mounted at the
+/// start (row first, then its children, as Build does), the last row
+/// unmounted. Returns (frames whose labelling relabelled unmoved nodes,
+/// unmoved nodes relabelled, the most in one frame).
+fn scroll_up(rows: usize, kids: usize, frames: usize) -> (usize, u64, u64) {
+    let mut t = NodeTable::new();
+    let root = t.mount(None, At::End, spec()).unwrap();
+    let list = t.mount(Some(root), At::End, spec()).unwrap();
+    t.mount(Some(root), At::End, spec()).unwrap();
+    for _ in 0..rows {
+        let row = t.mount(Some(list), At::End, spec()).unwrap();
+        for _ in 0..kids {
+            t.mount(Some(row), At::End, spec()).unwrap();
+        }
+    }
+    label(&mut t);
+    let (mut busy, mut kept_total, mut most) = (0, 0, 0);
+    for frame in 0..frames {
+        let row = t.mount(Some(list), At::Start, spec()).unwrap();
+        for _ in 0..kids {
+            t.mount(Some(row), At::End, spec()).unwrap();
+        }
+        let bottom = t.children(list).unwrap().last().unwrap();
+        t.unmount(bottom, |_| ()).unwrap();
+        let (mut placed, mut kept) = (0, 0_u64);
+        t.label_pending(|_, _, change| match change {
+            LabelChange::Placed => placed += 1,
+            LabelChange::Kept => kept += 1,
+        });
+        assert_eq!(
+            placed,
+            kids + 1,
+            "frame {frame}: only the new row is placed"
+        );
+        busy += usize::from(kept > 0);
+        kept_total += kept;
+        most = most.max(kept);
+        if frame % 1_000 == 0 {
+            assert_eq!(check_labels(&t), 0);
+        }
+    }
+    assert_eq!(check_labels(&t), 0);
+    (busy, kept_total, most)
+}
+
+#[test]
+fn a_scrolled_list_respreads_routinely_and_reports_kept_places() {
+    const FRAMES: usize = 20_000;
+    let (busy, kept, most) = scroll_up(40, 5, FRAMES);
+    let per_frame = kept as f64 / FRAMES as f64;
+    println!(
+        "40 rows of 6 scrolled up {FRAMES} frames: {busy} frames relabel unmoved nodes, \
+         {per_frame:.1} a frame, at most {most}"
+    );
+    // The steady cost S7a pays in key rewrites (module doc): measured
+    // about one frame in 3.5, 21 a frame, up to the whole list.
+    assert!(busy > FRAMES / 10, "respreads are routine: {busy}");
+    assert!(busy < FRAMES / 2, "{busy} frames");
+    assert!(per_frame < 40.0, "{per_frame:.1} a frame");
+    assert!(most <= 242, "at most the live nodes: {most}");
 }

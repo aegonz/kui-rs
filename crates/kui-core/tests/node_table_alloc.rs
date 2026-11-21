@@ -124,7 +124,7 @@ impl Churn {
         self.t.set_rows(id, len).unwrap();
         let walked = self.t.ancestors(id).count() + self.t.preorder(id).unwrap().count();
         assert!(walked >= 2);
-        self.t.label_pending(|_, _| ());
+        self.t.label_pending(|_, _, _| ());
     }
 }
 
@@ -176,4 +176,25 @@ fn the_count_sees_a_mount_that_needs_a_new_slot() {
     t.mount(None, At::End, spec(2)).unwrap();
     let counted = Snapshot::now().since(before);
     assert!(counted.allocs() > 0, "{counted:?}");
+}
+
+#[test]
+fn mounts_and_unmounts_with_no_labelling_between_them_allocate_nothing() {
+    let mut t = NodeTable::with_capacity(64, 64);
+    let root = t.mount(None, At::End, spec(0)).unwrap();
+    t.label_pending(|_, _, _| ());
+    let churn = |t: &mut NodeTable, times: usize| {
+        for _ in 0..times {
+            let id = t.mount(Some(root), At::End, spec(1)).unwrap();
+            t.unmount(id, |_| ()).unwrap();
+        }
+    };
+    churn(&mut t, 1_000);
+    let before = Snapshot::now();
+    churn(&mut t, 100_000);
+    let counted = Snapshot::now().since(before);
+    assert_eq!(counted.allocs(), 0, "{counted:?}");
+    assert!(t.labels_pending(), "the churn listed nodes");
+    t.label_pending(|_, _, _| ());
+    assert_eq!(t.len(), 1);
 }

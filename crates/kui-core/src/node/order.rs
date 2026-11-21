@@ -22,11 +22,21 @@
 //!   nodes, the new ones included, number at most 2^i / 1.5^i;
 //! - spread them evenly over it.
 //!
-//! That is O(log n) relabels per labelled node, amortized. The whole label
-//! space (i = 64) holds 2^64 / 1.5^64, about 10^8 nodes, more than the
+//! That is O(log n) relabels per labelled node, amortized. A window of 2^63
+//! labels takes 2^63 / 1.5^63, about 6.7 * 10^7 nodes, more than the
 //! table's [`NodeTable::MAX_NODES`], so a respread always finds a window.
 //! [`OrderStats`] counts the labels given, the labelled nodes a respread
 //! moved, and the largest window.
+//!
+//! **Respreads are routine, not rare.** Rows put again and again next to
+//! one fixed neighbour (a virtual list scrolled up) divide that gap every
+//! frame, so a list of 40 rows of 6 nodes respreads about one frame in
+//! three, relabelling some 20 unmoved nodes a frame on average and up to
+//! the whole list (measured in the tests). A respread never changes the
+//! order of the nodes it relabels, among themselves or against any other
+//! labelled node, so the callback marks those labels [`LabelChange::Kept`]:
+//! a consumer can rewrite their keys without sorting again. Only
+//! [`LabelChange::Placed`] labels (new and moved nodes) take a new place.
 
 use super::{NodeId, NodeTable};
 use crate::slots::NIL;
@@ -35,8 +45,8 @@ use crate::slots::NIL;
 pub(super) const UNLABELLED: u64 = 0;
 
 /// The gap left after each node labelled past the last label: a gap that
-/// takes 2^32 single inserts before it is used up, and room for 2^32 such
-/// nodes in the label space.
+/// takes 32 single inserts at one point (each halves it), and room for
+/// 2^32 such nodes in the label space.
 pub const END_STEP: u64 = 1 << 32;
 
 /// A window of 2^i labels overflows past 2^i / `DENSITY_BASE`^i nodes. 1.5
@@ -45,6 +55,17 @@ pub const END_STEP: u64 = 1 << 32;
 /// inserts at one point it relabels 10.5 nodes per insert, against 25 at
 /// 1.2 and 76 at 1.1.
 const DENSITY_BASE: f64 = 1.5;
+
+/// How a node's label changed ([`NodeTable::label_pending`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LabelChange {
+    /// The node was mounted or moved: its place in draw order is new.
+    Placed,
+    /// A respread gave the node a new label, and it kept its place against
+    /// every other labelled node: applying all of one call's `Kept` labels
+    /// together leaves every order between existing labels as it was.
+    Kept,
+}
 
 /// What the table's labelling has done since it was made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -62,13 +83,14 @@ pub struct OrderStats {
 impl NodeTable {
     /// Label every node mounted or moved since the last call, calling
     /// `on_label` for each node whose label is new or changed: the new and
-    /// moved nodes, and the labelled nodes a respread moved. Afterwards
-    /// labels rise strictly along tree order, every root's subtree after
-    /// the root before it.
+    /// moved nodes ([`LabelChange::Placed`]), and the labelled nodes a
+    /// respread gave a new label ([`LabelChange::Kept`]). Afterwards labels
+    /// rise strictly along tree order, every root's subtree after the root
+    /// before it.
     ///
     /// O(the nodes labelled), plus a respread when a gap is too small
     /// (module doc). Allocates nothing.
-    pub fn label_pending(&mut self, mut on_label: impl FnMut(NodeId, u64)) {
+    pub fn label_pending(&mut self, mut on_label: impl FnMut(NodeId, u64, LabelChange)) {
         let mut next = 0;
         while let Some(&id) = self.pending.get(next) {
             next += 1;
@@ -94,10 +116,21 @@ impl NodeTable {
 
     /// `id` was mounted or moved under `parent` (`NIL` for a root): list
     /// it if the parent has a label (otherwise the parent's run labels it).
+    ///
+    /// An unmount leaves its id in the list, so mounts and unmounts with no
+    /// labelling between them would grow it without bound. A full list
+    /// first drops every entry that is dead or labelled: no node is listed
+    /// twice, so what is left is at most the live nodes.
     pub(super) fn wants_label(&mut self, id: NodeId, parent: u32) {
-        if parent == NIL || self.label[parent as usize] != UNLABELLED {
-            self.pending.push(id);
+        if parent != NIL && self.label[parent as usize] == UNLABELLED {
+            return;
         }
+        if self.pending.len() == self.pending.capacity() {
+            let (ids, label) = (&self.ids, &self.label);
+            self.pending
+                .retain(|&id| ids.contains(id) && label[id.index() as usize] == UNLABELLED);
+        }
+        self.pending.push(id);
     }
 
     /// Clear the labels of `root`'s subtree, which a move put elsewhere in
@@ -116,7 +149,7 @@ impl NodeTable {
     }
 
     /// Label the run of unlabelled nodes that holds `index`.
-    fn label_run(&mut self, index: u32, on_label: &mut impl FnMut(NodeId, u64)) {
+    fn label_run(&mut self, index: u32, on_label: &mut impl FnMut(NodeId, u64, LabelChange)) {
         let before = self.labelled_before(index);
         let first = if before == NIL {
             self.links.first(NIL)
@@ -147,7 +180,7 @@ impl NodeTable {
         let mut label = low;
         for _ in 0..count {
             label += step;
-            self.give(at, label, on_label);
+            self.give(at, label, LabelChange::Placed, on_label);
             at = self.next_in_order(at);
         }
     }
@@ -161,7 +194,7 @@ impl NodeTable {
         first: u32,
         count: u64,
         after: u32,
-        on_label: &mut impl FnMut(NodeId, u64),
+        on_label: &mut impl FnMut(NodeId, u64, LabelChange),
     ) {
         let low = if before == NIL {
             0
@@ -193,8 +226,8 @@ impl NodeTable {
                 nodes += 1;
                 end = self.next_in_order(end);
             }
-            // The whole space (64 bits) takes every node the table can
-            // mount, dense or not.
+            // Unreached while the table holds at most MAX_NODES (a 2^63
+            // window takes them all); the whole space takes any count.
             let fits = bits == 64 || (nodes as f64) * DENSITY_BASE.powi(bits as i32) <= size as f64;
             if fits {
                 self.spread(start, nodes, window_low, size, on_label);
@@ -211,7 +244,7 @@ impl NodeTable {
         nodes: u64,
         low: u128,
         size: u128,
-        on_label: &mut impl FnMut(NodeId, u64),
+        on_label: &mut impl FnMut(NodeId, u64, LabelChange),
     ) {
         let step = size / (u128::from(nodes) + 1);
         let mut at = start;
@@ -222,8 +255,13 @@ impl NodeTable {
             let old = self.label[at as usize];
             let new = u64::try_from(label).expect("a window ends at or below 2^64");
             if old != new {
-                moved += u64::from(old != UNLABELLED);
-                self.give(at, new, on_label);
+                let change = if old == UNLABELLED {
+                    LabelChange::Placed
+                } else {
+                    moved += 1;
+                    LabelChange::Kept
+                };
+                self.give(at, new, change, on_label);
             }
             at = self.next_in_order(at);
         }
@@ -235,14 +273,20 @@ impl NodeTable {
             .max(u32::try_from(nodes).unwrap_or(u32::MAX));
     }
 
-    fn give(&mut self, index: u32, label: u64, on_label: &mut impl FnMut(NodeId, u64)) {
+    fn give(
+        &mut self,
+        index: u32,
+        label: u64,
+        change: LabelChange,
+        on_label: &mut impl FnMut(NodeId, u64, LabelChange),
+    ) {
         self.label[index as usize] = label;
         self.order.labelled += 1;
         let id = self
             .ids
             .live_at(index)
             .expect("a node in tree order is mounted");
-        on_label(id, label);
+        on_label(id, label, change);
     }
 
     /// The nearest labelled node before `index` in tree order, or `NIL`.
