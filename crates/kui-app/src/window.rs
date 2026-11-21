@@ -317,7 +317,9 @@ impl CoreWindow {
     }
 
     /// This window, made while covered (`occluded`) or not: the loop's
-    /// starting occlusion, which no event reports.
+    /// starting occlusion, which no event reports. A runner passes its
+    /// loop's (`WindowLoopParts::occluded`); otherwise a window made
+    /// covered keeps its keys waiting until it is uncovered.
     #[must_use]
     pub const fn with_occluded(mut self, occluded: bool) -> Self {
         self.occluded = occluded;
@@ -326,6 +328,7 @@ impl CoreWindow {
 
     /// The input waiting for the next produce point (a test pushes input
     /// the host does not translate yet).
+    #[cfg(feature = "testing")]
     pub const fn pending_mut(&mut self) -> &mut Pending {
         &mut self.pending
     }

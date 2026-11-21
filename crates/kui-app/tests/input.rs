@@ -13,9 +13,12 @@ use kui_core::input::{Event, Handled, Input, PendingMutant, Point, Stamp, WheelP
 use kui_core::layout::Size;
 use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind};
 use kui_core::phase::lane::{self, Paint};
-use kui_core::phase::{Body, Config, EventCx, MeasureCx, PLACE, PaintCx, PlaceCx, Rd, StateId};
+use kui_core::phase::{
+    Body, Config, EventCx, MeasureCx, PAINT, PLACE, PaintCx, PlaceCx, Rd, StateId,
+};
 use kui_core::slots::At;
 use kui_counters::alloc::Counting;
+use kui_frame::timings::FrameTimings;
 use kui_frame::{ControlFlow, FrameInfo, FrameKind, LatchPoint, Produce, SlotIndex};
 use kui_host::app::wake::WakeSlot;
 use kui_host::app::window_loop::{FrameContext, UiCore};
@@ -428,10 +431,12 @@ fn the_host_events_reach_the_board() {
     );
 }
 
-/// After a frame that moved the node under the pointer, the hover is
-/// re-tested after its present: the chip hears Leave with no input.
+/// After a frame that only moved the node under the pointer (Place
+/// marks no Paint, so the frame is clean and has no present), the hover
+/// is re-tested at the loop's next `next_wake`: the chip hears Leave with
+/// no input.
 #[test]
-fn a_layout_move_re_tests_the_hover_after_the_present() {
+fn a_clean_layout_frame_re_tests_the_hover_at_next_wake() {
     let log = Log::default();
     let mut harness = Harness::new(Env::PANEL, Board::new());
     let chip = harness.edit(|lease| {
@@ -468,6 +473,51 @@ fn a_layout_move_re_tests_the_hover_after_the_present() {
     assert_eq!(step.visits.dispatches(), 0, "no input");
     assert_eq!(step.visits.hit_tests(), 1, "one re-test");
     assert_eq!(harness.core().phases().rect(chip).unwrap()[0], 200.0);
+}
+
+/// After a shown frame that moved the node under the pointer, the hover
+/// is re-tested in `presented_call`, before any `next_wake`: the build
+/// alone re-tests nothing.
+#[test]
+fn a_shown_layout_frame_re_tests_the_hover_after_its_present() {
+    let log = Log::default();
+    let mut core = Core::new(None);
+    let root = core.core.root();
+    let spec = MountSpec {
+        flags: NodeFlags::POINTER,
+        ..MountSpec::new(NodeKind::new(1))
+    };
+    core.core
+        .lease()
+        .mount(
+            Some(root),
+            At::End,
+            spec,
+            Chip {
+                log: Arc::clone(&log),
+            },
+        )
+        .unwrap();
+    core.build();
+    core.event(&moved(10.0, 10.0, core.now));
+    core.build();
+    assert_eq!(*log.lock().unwrap(), ["chip enter", "chip move 10 10"]);
+    {
+        let mut lease = core.core.lease();
+        lease.body_mut::<Board>(root).unwrap().kid = [200.0, 200.0];
+        lease.dirty(root, LaneBits::from_bits(1 << PLACE | 1 << PAINT));
+    }
+    assert!(core.build(), "the frame shows");
+    assert_eq!(log.lock().unwrap().len(), 2, "the build re-tests nothing");
+    let tests = core.core.visits().hit_tests();
+    UiCore::<()>::presented_call(&mut core.core, &FrameTimings::new(core.frames));
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["chip enter", "chip move 10 10", "chip leave"]
+    );
+    assert_eq!(core.core.visits().hit_tests(), tests + 1);
+    assert_eq!(core.next_wake(), ControlFlow::Break, "kept once");
+    assert_eq!(core.core.visits().hit_tests(), tests + 1);
 }
 
 /// A steady stream of moves, one a frame, allocates nothing: the queue,

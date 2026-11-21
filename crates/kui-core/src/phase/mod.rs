@@ -340,13 +340,20 @@ pub(crate) struct Tree {
     entries: Vec<Entry>,
     /// The deepest depth mounted so far: the log stack's size.
     deepest: u16,
-    /// Mounts, unmounts, order-changing moves and `POINTER` changes so
-    /// far: the hover chain is re-tested after a frame that changed it.
+    /// Mounts, unmounts, order-changing moves and `POINTER` or `OVERLAY`
+    /// changes so far: the hover chain is re-tested after a change.
     restructures: u64,
     work: Work,
     /// [`LayoutMutant::NoParentMark`] is planted.
     #[cfg(feature = "mutants")]
     no_parent_mark: bool,
+}
+
+/// Whether a flags change from `old` to `new` changes what a hit test
+/// finds: `POINTER` takes hits, and `OVERLAY` orders the roots.
+const fn hit_flags_changed(old: NodeFlags, new: NodeFlags) -> bool {
+    let hit = NodeFlags::POINTER.bits() | NodeFlags::OVERLAY.bits();
+    (old.bits() ^ new.bits()) & hit != 0
 }
 
 /// Set `lane`'s bit on `node` and list it, unless it is set.
@@ -1506,7 +1513,7 @@ impl Lease<'_> {
         if old.contains(NodeFlags::OVERLAY) != flags.contains(NodeFlags::OVERLAY) {
             phases.edges.reflag(&phases.tree.table, node);
         }
-        if old.contains(NodeFlags::POINTER) != flags.contains(NodeFlags::POINTER) {
+        if hit_flags_changed(old, flags) {
             phases.tree.restructures += 1;
         }
         Ok(old)

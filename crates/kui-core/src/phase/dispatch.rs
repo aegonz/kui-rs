@@ -267,14 +267,15 @@ impl Phases {
 
     /// Keep the hover chain against the last frame: once per frame, when
     /// it moved, resized or restructured anything (a mount, an unmount, an
-    /// order-changing move, a `POINTER` change) and the pointer is in the
-    /// window with no captor, re-test the chain at the pointer's last
-    /// position; `Leave` and `Enter` go out only if it changed. A press
+    /// order-changing move, a `POINTER` or `OVERLAY` change), and again
+    /// when a lease restructures between frames, re-test the chain at the
+    /// pointer's last position, while it is in the window and no captor
+    /// holds it; `Leave` and `Enter` go out only if it changed. A press
     /// whose target unmounted is cancelled here too. Call it after the
     /// frame's present, or before the next dispatch when it had none; a
-    /// second call for one frame does nothing.
+    /// second call with nothing new does nothing.
     pub fn rehover(&mut self, now: Instant) {
-        if self.input.kept == self.number {
+        if self.input.kept == self.number && self.tree.restructures == self.input.restructures {
             return;
         }
         self.input.kept = self.number;
@@ -364,6 +365,10 @@ impl Phases {
                     self.input.pressed_by = None;
                 }
                 if swallowed {
+                    // The chain follows the pointer, with no up.
+                    if self.input.captor.is_none() {
+                        self.hover(at, stamp, now);
+                    }
                     return;
                 }
                 let event = Event::Up {
@@ -475,7 +480,15 @@ impl Phases {
     /// captor, or else to the node that handled the press; the held
     /// buttons' ups are swallowed.
     fn cancel(&mut self, stamp: Stamp, now: Instant) {
-        if let Some(node) = self.input.captor.or(self.input.pressed_by) {
+        // A captor that unmounted hears nothing: the node that handled the
+        // press does.
+        let table = &self.tree.table;
+        let to = self
+            .input
+            .captor
+            .filter(|&node| table.contains(node))
+            .or(self.input.pressed_by);
+        if let Some(node) = to {
             let hop = Hop {
                 node,
                 origin: self.origin_of(node),

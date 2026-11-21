@@ -92,7 +92,8 @@ pub enum Button {
 }
 
 impl Button {
-    /// Its bit in a set of held buttons: every [`Button::Other`] shares one.
+    /// Its bit in a set of held buttons: the [`Button::Other`]s share the
+    /// last three, by their number modulo 3.
     pub(crate) const fn bit(self) -> u8 {
         match self {
             Self::Primary => 1,
@@ -100,7 +101,7 @@ impl Button {
             Self::Middle => 1 << 2,
             Self::Back => 1 << 3,
             Self::Forward => 1 << 4,
-            Self::Other(_) => 1 << 5,
+            Self::Other(id) => 1 << (5 + id % 3),
         }
     }
 }
@@ -372,9 +373,9 @@ pub enum Event<'a> {
     Enter,
     /// The pointer left the node, or the window.
     Leave,
-    /// The press or capture the node took part in is over without its
-    /// up: the OS took the pointer, the window lost key focus, or the
-    /// press's target unmounted. The up that follows is swallowed.
+    /// The capture this node holds, or else the press it handled, is over
+    /// without its up: the OS took the pointer, the window lost key focus,
+    /// or the press's target unmounted. The up that follows is swallowed.
     Cancel,
     /// A key went down or up.
     Key {
