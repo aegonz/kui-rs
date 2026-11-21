@@ -161,15 +161,27 @@ pub struct PhaseReport {
     pub encode_us: Option<Spread>,
     /// The frames were drawn by the per-run reference renderer.
     pub reference: bool,
-    /// Instances drawn through the order ring in the last frame.
+    /// Slots of the order ring drawn in the last frame: instances, spare
+    /// slots included.
     pub ordered_instances: u32,
     /// Frames that built their draw lists again.
     pub lists_built: u64,
+    /// Frames that patched their draw lists in place.
+    pub lists_patched: u64,
+    /// Of the frames that built their lists, those whose entries' addresses
+    /// alone changed (the lists had no room for them).
+    pub order_relayouts: u64,
+    /// Patched frames whose list went whole to a free region: the GPU read
+    /// its region, and the rewritten ranges were too many to stage.
+    pub order_patch_fallbacks: u64,
+    /// Order-ring growths (transition frames that wait for the GPU).
+    pub ring_grows: u64,
     /// Bytes written to the order ring.
     pub order_bytes: u64,
     /// Frames whose order-ring bytes, as the uploader counted them, were
-    /// not 4 per ordered instance (at least 16) when they built their
-    /// lists, or not 0 when they did not.
+    /// not 4 a slot (at least 16) when they built their lists, not the
+    /// rewritten slots' (or the whole list's) when they patched them, or
+    /// not 0 when they did neither.
     pub order_mismatches: u64,
     /// Footprints and layer offsets computed.
     pub footprint_writes: u64,
@@ -200,6 +212,10 @@ impl PhaseReport {
         self.ring_waits = now.ring_waits - was.ring_waits;
         self.ring_wait_us = now.ring_wait_us - was.ring_wait_us;
         self.moves = after.store.moves - before.store.moves;
+        let (was, now) = (&before.encode, &after.encode);
+        self.order_relayouts = now.order_relayouts - was.order_relayouts;
+        self.order_patch_fallbacks = now.order_patch_fallbacks - was.order_patch_fallbacks;
+        self.ring_grows = now.ring_grows - was.ring_grows;
         self.live_bytes = after.store.live_bytes;
         self.high_water_bytes = after.store.high_water_bytes;
     }
@@ -221,7 +237,8 @@ impl PhaseReport {
              late_frames={} upload_waits={} upload_wait_us={} ring_waits={} ring_wait_us={} \
              gpu_ms={gpu} gpu_invalid={} \
              load={load} moves={} structure_us_per_change={structure} draw_list_us={draw_list} \
-             encode_us={encode} ordered_instances={} lists_built={} order_bytes={} \
+             encode_us={encode} ordered_instances={} lists_built={} lists_patched={} \
+             order_relayouts={} order_patch_fallbacks={} ring_grows={} order_bytes={} \
              order_mismatches={} footprint_writes={} layer_writes={} entries_walked={} \
              live_bytes={} high_water_bytes={} peak_held_bytes={}",
             self.family,
@@ -251,6 +268,10 @@ impl PhaseReport {
             self.moves,
             self.ordered_instances,
             self.lists_built,
+            self.lists_patched,
+            self.order_relayouts,
+            self.order_patch_fallbacks,
+            self.ring_grows,
             self.order_bytes,
             self.order_mismatches,
             self.footprint_writes,
@@ -441,6 +462,10 @@ impl SceneRun {
             reference: self.reference,
             ordered_instances: 0,
             lists_built: 0,
+            lists_patched: 0,
+            order_relayouts: 0,
+            order_patch_fallbacks: 0,
+            ring_grows: 0,
             order_bytes: 0,
             order_mismatches: 0,
             footprint_writes: 0,
@@ -520,6 +545,7 @@ impl SceneRun {
             let drawn = frame.report;
             report.ordered_instances = drawn.ordered_instances;
             report.lists_built += u64::from(drawn.lists_built);
+            report.lists_patched += u64::from(drawn.lists_patched);
             report.order_bytes += drawn.order_bytes;
             report.order_mismatches += u64::from(ring_bytes != order_bytes(&drawn));
             report.footprint_writes += u64::from(drawn.footprint_writes);
@@ -593,10 +619,15 @@ fn micros(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1e6
 }
 
-/// The order-ring bytes a frame writes: 4 per ordered instance (at least
-/// 16) when it built its lists and draws through the ring, else none.
+/// The order-ring bytes a frame writes.
+///
+/// 4 a slot (at least 16) when it built its lists and draws through the
+/// ring; when it patched them, the bytes its report names (the rewritten
+/// slots, or the whole list when it went to a free region); else none.
 pub fn order_bytes(report: &FrameReport) -> u64 {
-    if report.lists_built && report.ordered_instances > 0 {
+    if report.lists_patched {
+        report.order_bytes
+    } else if report.lists_built && report.ordered_instances > 0 {
         4 * u64::from(report.ordered_instances.max(4))
     } else {
         0
