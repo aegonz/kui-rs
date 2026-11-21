@@ -84,11 +84,6 @@ impl PaceWait {
         }
     }
 
-    /// The overshoot fraction the sleeps allow for now.
-    pub const fn stretch(&self) -> f64 {
-        self.stretch
-    }
-
     /// Return at `deadline`: sleep while more than [`PACE_MAX_SPIN`] is
     /// left, then spin. A deadline already past returns at once.
     pub fn until(&mut self, deadline: Instant) -> Waited {
@@ -233,7 +228,7 @@ mod tests {
     fn a_wait_sleeps_then_spins_no_more_than_the_cap() {
         let mut wait = PaceWait::new();
         waits_hold_the_cap(&mut wait, 40);
-        assert!(wait.stretch() <= MAX_STRETCH);
+        assert!(wait.stretch <= MAX_STRETCH);
     }
 
     /// The median wait returns within the spin's own cap of its deadline (a

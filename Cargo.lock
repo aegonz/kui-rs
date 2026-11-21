@@ -1228,7 +1228,6 @@ dependencies = [
  "objc2-quartz-core 0.3.2",
  "parking_lot",
  "pollster",
- "rustc-hash 2.1.2",
  "serde",
  "serde_json",
  "tracing",

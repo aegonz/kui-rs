@@ -118,11 +118,6 @@ impl RestDrawables {
         (full_screen && self.layer != self.steady).then(|| self.configured(self.steady))
     }
 
-    /// The count the layer was last configured with.
-    pub const fn layer(&self) -> u32 {
-        self.layer
-    }
-
     /// The count after a rest: [`REST_DRAWABLES`] for a windowed window
     /// whose display wants more, the display's count otherwise.
     const fn rest(&self) -> u32 {
@@ -178,7 +173,7 @@ mod tests {
         assert_eq!(burst(&mut rest, &mut at, 20), [], "no rest before it");
         at += REST;
         assert_eq!(burst(&mut rest, &mut at, 20), [(0, 2, false), (7, 3, true)]);
-        assert_eq!(rest.layer(), 3);
+        assert_eq!(rest.layer, 3);
         at += REST;
         assert_eq!(burst(&mut rest, &mut at, 9), [(0, 2, false), (7, 3, true)]);
     }
@@ -255,11 +250,11 @@ mod tests {
         burst(&mut rest, &mut at, 3);
         at += REST;
         burst(&mut rest, &mut at, 4);
-        assert_eq!(rest.layer(), 2);
+        assert_eq!(rest.layer, 2);
         rest.follow(2, Duration::from_nanos(13_333_333));
-        assert_eq!(rest.layer(), 2);
+        assert_eq!(rest.layer, 2);
         rest.follow(3, DELL_PERIOD);
-        assert_eq!(rest.layer(), 3, "configured with the display's count");
+        assert_eq!(rest.layer, 3, "configured with the display's count");
         assert_eq!(burst(&mut rest, &mut at, 10), []);
 
         let mut none = RestDrawables::new();

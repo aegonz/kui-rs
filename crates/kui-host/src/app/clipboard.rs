@@ -4,15 +4,13 @@
 //! implementation. The framework ships two backends:
 //!
 //! - [`MemoryClipboardService`] — thread-safe, in-memory, no system
-//!   dependencies. This is the **deliberate container default** so tests and
-//!   headless renders stay isolated from the developer's real clipboard.
+//!   dependencies, so tests and headless renders stay isolated from the
+//!   developer's real clipboard.
 //! - [`SystemClipboardService`] — OS-backed via `arboard` (always compiled,
-//!   no feature flag). Apps install it explicitly via `App::with_clipboard`;
-//!   the container default is intentionally left as `MemoryClipboardService`.
+//!   no feature flag), which an app opens when it wants the real one.
 //!
-//! The trait is exposed through kui's `ComponentServices` so
-//! components reach the clipboard via `cx.services().clipboard()` instead of
-//! threading a parameter through every layer.
+//! Nothing calls them yet: the text-input suite (W3) will reach them
+//! through the host.
 //!
 //! # Why a trait, not a concrete `Arboard` wrapper
 //!
@@ -68,8 +66,8 @@ pub type ClipboardResult<T> = Result<T, ClipboardError>;
 
 /// Backend-agnostic clipboard interface.
 ///
-/// All methods take `&self` so a shared `Arc<dyn ClipboardService>` can flow
-/// through `ComponentServices` without locking discipline at the trait level.
+/// All methods take `&self` so a shared `Arc<dyn ClipboardService>` needs no
+/// locking discipline at the trait level.
 /// Implementations handle their own internal synchronisation.
 pub trait ClipboardService: Send + Sync {
     /// Read the current text payload, or [`ClipboardError::Empty`] if none.
@@ -139,8 +137,7 @@ enum MemoryEntry {
 
 /// Thread-safe in-memory clipboard. Useful for tests and headless harnesses.
 ///
-/// This is the deliberate container default for test isolation; apps that
-/// need the real OS clipboard install [`SystemClipboardService`] explicitly.
+/// Apps that need the real OS clipboard open [`SystemClipboardService`].
 #[derive(Default)]
 pub struct MemoryClipboardService {
     inner: Mutex<MemoryEntry>,
@@ -153,12 +150,6 @@ impl MemoryClipboardService {
         Self {
             inner: Mutex::new(MemoryEntry::Empty),
         }
-    }
-
-    /// Wrap in an `Arc` so it's ready to drop into `ComponentServices`.
-    #[must_use]
-    pub fn shared() -> Arc<dyn ClipboardService> {
-        Arc::new(Self::new())
     }
 }
 
@@ -269,11 +260,6 @@ impl SystemClipboardService {
         })
     }
 
-    /// Open the system clipboard and wrap it for `ComponentServices`.
-    pub fn shared() -> ClipboardResult<Arc<dyn ClipboardService>> {
-        Ok(Arc::new(Self::new()?))
-    }
-
     fn lock(&self) -> ClipboardResult<std::sync::MutexGuard<'_, arboard::Clipboard>> {
         self.inner
             .lock()
@@ -375,13 +361,6 @@ mod tests {
         cb.write_text("payload").unwrap();
         cb.clear().unwrap();
         assert!(matches!(cb.read_text(), Err(ClipboardError::Empty)));
-    }
-
-    #[test]
-    fn shared_returns_trait_object_pointing_at_a_memory_backend() {
-        let cb = MemoryClipboardService::shared();
-        cb.write_text("via Arc").unwrap();
-        assert_eq!(cb.read_text().unwrap(), "via Arc");
     }
 
     #[test]

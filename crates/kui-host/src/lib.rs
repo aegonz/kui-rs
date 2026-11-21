@@ -4,30 +4,27 @@
 //! - [`input`]: the input vocabulary a window delivers (keys, buttons,
 //!   scroll deltas, cursor styles and the input, pointer-signal and
 //!   pointer-gesture events with their timestamps).
-//! - [`window`]: window identity, the scene id and the OS color scheme.
-//! - [`app`]: OS services the app thread calls (clipboard, event clock,
-//!   vsync-source selection, window activity).
-//! - [`graphics`]: the Metal layer and the GPU completion sentinels.
-//! - [`metrics`]: frame-timing records, histograms and the startup
-//!   timeline.
-//! - [`alloc_counter`]: the counting allocator the allocation gates read.
+//! - [`window`]: window identity, its displays and the OS color scheme.
+//! - [`app`]: the window's frame loop and the OS services around it
+//!   (clipboard, host calls, event clock, vsync-source selection).
+//! - [`graphics`]: the window surface, the Metal layer and the GPU
+//!   completion sentinels.
+//! - [`metrics`]: frame-timing records and latency histograms.
 //!
-//! This crate never depends on `kui`: `kui` re-exports what it uses from
-//! here.
+//! This crate never depends on a UI core: the core's glue (kui-app) uses
+//! it.
 
 #[cfg(test)]
 #[global_allocator]
 static TEST_ALLOCATOR: alloc_counter::SystemCountingAllocator =
     alloc_counter::SystemCountingAllocator::system();
 
-pub mod alloc_counter;
+/// The counting allocator this crate's allocation tests read.
+#[cfg(test)]
+mod alloc_counter;
 pub mod app;
-#[cfg(feature = "devtools")]
-pub mod devtools;
 pub mod event;
 pub mod graphics;
 pub mod input;
 pub mod metrics;
-#[doc(hidden)]
-pub mod platform;
 pub mod window;

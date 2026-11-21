@@ -328,6 +328,28 @@ mod tests {
         };
         let delta = later.delta_since(earlier);
         assert_eq!(delta, AllocSnapshot::default());
+        assert!(delta.is_zero());
+    }
+
+    /// A snapshot is zero only with no allocation and no deallocation; its
+    /// byte counts alone do not make it nonzero.
+    #[test]
+    fn is_zero_reads_the_counts() {
+        let bytes_only = AllocSnapshot {
+            alloc_bytes: 64,
+            dealloc_bytes: 64,
+            ..AllocSnapshot::default()
+        };
+        assert!(bytes_only.is_zero());
+        let one_alloc = AllocSnapshot {
+            allocs: 1,
+            ..AllocSnapshot::default()
+        };
+        let one_free = AllocSnapshot {
+            deallocs: 1,
+            ..AllocSnapshot::default()
+        };
+        assert!(!one_alloc.is_zero() && !one_free.is_zero());
     }
 
     #[test]

@@ -26,14 +26,9 @@
 //! wakes the window's frame loop through its waker; a replaceable event
 //! (a pointer move, a resize) replaces the queued one instead of taking a
 //! second slot, and the loop's drain coalesces what is left before a frame.
-//!
-//! The host's own commands to the main thread go through the wake queue
-//! ([`wake_queue`]), which wakes the winit host through its event-loop
-//! proxy.
 
 pub mod channel;
 pub mod coalescing;
-pub mod wake_queue;
 
 pub use channel::MOMENTUM_PHASE_HANDOFF_WINDOW;
 pub use channel::{

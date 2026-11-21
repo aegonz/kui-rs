@@ -6,12 +6,8 @@ pub mod cursor;
 pub mod event;
 pub mod keyboard;
 pub mod mouse;
-pub mod scroll_input;
 
 pub use cursor::CursorStyle;
-pub use event::{
-    EventTimestamp, FocusReason, InputEvent, PointerGestureEvent, PointerGesturePhase,
-    PointerSignalEvent,
-};
+pub use event::{EventTimestamp, InputEvent, PointerGestureEvent, PointerSignalEvent};
 pub use keyboard::{Key, KeyboardEvent, Modifiers, NamedKey, PhysicalKey, PhysicalKeyCode};
 pub use mouse::{MouseButton, ScrollDelta, TouchPhase};

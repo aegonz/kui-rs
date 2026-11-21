@@ -18,14 +18,6 @@ use super::{KeyboardEvent, MouseButton, ScrollDelta};
 ///   frame scheduler schedules it (not serializable)
 /// - `tick`: Monotonic counter for replay, logging, and serialization
 ///
-/// # Usage
-///
-/// ```ignore
-/// let ts = EventTimestamp::now();
-/// let later = EventTimestamp::now();
-/// let elapsed = later.duration_since(ts);
-/// ```
-///
 /// Input from the OS uses [`Self::from_os`] with the OS event time and the
 /// receive time; `now` is the receive time for both. [`Self::new`] takes
 /// all three, for input made with chosen times.
@@ -169,16 +161,6 @@ impl EventTimestamp {
         self.os
     }
 
-    /// Duration since an earlier timestamp.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `earlier` is actually later than `self`.
-    #[inline]
-    pub fn duration_since(&self, earlier: Self) -> std::time::Duration {
-        self.instant.duration_since(earlier.instant)
-    }
-
     /// Elapsed time since this timestamp was created.
     #[inline]
     pub fn elapsed(&self) -> std::time::Duration {
@@ -201,26 +183,7 @@ impl PartialEq for EventTimestamp {
 
 impl Eq for EventTimestamp {}
 
-/// Reason for a framework element focus transition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FocusReason {
-    /// Focus changed because of pointer input.
-    Pointer,
-    /// Focus changed because of keyboard traversal.
-    Keyboard,
-    /// Focus changed because code requested it.
-    Programmatic,
-    /// Focus changed because an accessibility action requested it.
-    Accessibility,
-    /// Focus was cleared because the target disappeared or became unavailable.
-    Removed,
-    /// Focus was cleared because a press landed outside the focused
-    /// element's bounds and that element opted into
-    /// `blur_on_outside_press`.
-    OutsidePress,
-}
-
-/// Input events delivered to elements.
+/// The input the host delivers to a window.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum InputEvent {
@@ -235,25 +198,10 @@ pub enum InputEvent {
     MouseButton {
         button: MouseButton,
         pressed: bool,
-        /// Modifier state at the time of the click.
-        ///
-        /// Tracked by the event loop alongside `KeyboardEvent::Pressed`
-        /// modifiers so that Ctrl-click, Shift-click, and similar
-        /// chorded gestures can be recognized at the consumer level
-        /// without re-implementing modifier tracking per element.
+        /// Modifier state at the time of the click, the latest the host's
+        /// translator read, so a consumer tells a Ctrl-click or a
+        /// Shift-click without tracking the modifiers itself.
         modifiers: crate::input::Modifiers,
-        x: f32,
-        y: f32,
-        timestamp: EventTimestamp,
-    },
-
-    /// Pointer entered an element's bounds.
-    ///
-    /// This event is synthesized by KUI's hover router after a fresh pointer
-    /// position has been hit-tested. Platform/host window re-entry uses
-    /// [`InputEvent::WindowPointerEntered`] instead because native backends do
-    /// not consistently provide a trustworthy current coordinate there.
-    PointerEntered {
         x: f32,
         y: f32,
         timestamp: EventTimestamp,
@@ -261,16 +209,15 @@ pub enum InputEvent {
 
     /// Pointer re-entered the host window.
     ///
-    /// This event is a host/window lifecycle signal, not an element hover
-    /// signal. It intentionally carries no position; the container clears stale
-    /// pointer-derived state and waits for a fresh [`InputEvent::MouseMoved`]
-    /// before hit-testing.
+    /// It carries no position: native backends do not report a trustworthy
+    /// one on re-entry, so the core waits for a fresh
+    /// [`InputEvent::MouseMoved`] before it hit-tests.
     WindowPointerEntered { timestamp: EventTimestamp },
 
-    /// Mouse left the element's bounds.
+    /// The pointer left the window.
     MouseLeft { timestamp: EventTimestamp },
 
-    /// Element lost pointer capture without a normal button release.
+    /// The window lost the pointer capture without a button release.
     PointerCaptureLost { timestamp: EventTimestamp },
 
     /// Keyboard event.
@@ -314,28 +261,6 @@ pub enum InputEvent {
     /// would otherwise persist indefinitely.
     ImeDisabled { timestamp: EventTimestamp },
 
-    /// Element gained focus.
-    FocusGained {
-        reason: FocusReason,
-        /// Whether the element should show visible focus chrome.
-        visible: bool,
-        timestamp: EventTimestamp,
-    },
-
-    /// The focused element's visible focus chrome changed without changing
-    /// the semantic focus target.
-    FocusVisibilityChanged {
-        reason: FocusReason,
-        visible: bool,
-        timestamp: EventTimestamp,
-    },
-
-    /// Element lost focus.
-    FocusLost {
-        reason: FocusReason,
-        timestamp: EventTimestamp,
-    },
-
     /// OS window gained focus.
     WindowFocusGained { timestamp: EventTimestamp },
 
@@ -345,9 +270,8 @@ pub enum InputEvent {
     /// One or more files were dropped onto the window from outside the
     /// app (e.g. dragged from Finder / Explorer).
     ///
-    /// `position` is the window-local cursor position at the time of
-    /// the drop. Routed via the standard event walk so the deepest
-    /// `.on_drop` handler wins, just like a click.
+    /// `x` and `y` are the window-local cursor position at the time of
+    /// the drop.
     FileDropped {
         /// File path that was dropped.
         path: std::path::PathBuf,
@@ -370,7 +294,6 @@ impl InputEvent {
         match self {
             Self::MouseMoved { x, y, .. }
             | Self::MouseButton { x, y, .. }
-            | Self::PointerEntered { x, y, .. }
             | Self::FileDropped { x, y, .. } => Some((*x, *y)),
             _ => None,
         }
@@ -384,7 +307,6 @@ impl InputEvent {
         match self {
             Self::MouseMoved { timestamp, .. }
             | Self::MouseButton { timestamp, .. }
-            | Self::PointerEntered { timestamp, .. }
             | Self::WindowPointerEntered { timestamp }
             | Self::MouseLeft { timestamp }
             | Self::PointerCaptureLost { timestamp }
@@ -393,72 +315,10 @@ impl InputEvent {
             | Self::ImeCommit { timestamp, .. }
             | Self::ImeEnabled { timestamp }
             | Self::ImeDisabled { timestamp }
-            | Self::FocusGained { timestamp, .. }
-            | Self::FocusVisibilityChanged { timestamp, .. }
-            | Self::FocusLost { timestamp, .. }
             | Self::WindowFocusGained { timestamp }
             | Self::WindowFocusLost { timestamp }
             | Self::FileDropped { timestamp, .. } => *timestamp,
         }
-    }
-
-    /// Check if this is a pointer event (mouse-related).
-    ///
-    /// Pointer events include MouseMoved, MouseButton, PointerEntered,
-    /// WindowPointerEntered, and MouseLeft. Discrete wheel samples are
-    /// [`PointerSignalEvent`]s; stateful trackpad pan/pinch transactions are
-    /// [`PointerGestureEvent`]s.
-    #[inline]
-    pub fn is_pointer_event(&self) -> bool {
-        matches!(
-            self,
-            Self::MouseMoved { .. }
-                | Self::MouseButton { .. }
-                | Self::PointerEntered { .. }
-                | Self::WindowPointerEntered { .. }
-                | Self::MouseLeft { .. }
-                | Self::PointerCaptureLost { .. }
-        )
-    }
-
-    /// Check if this is a keyboard event.
-    #[inline]
-    pub fn is_keyboard_event(&self) -> bool {
-        matches!(
-            self,
-            Self::Keyboard { .. }
-                | Self::ImeComposition { .. }
-                | Self::ImeCommit { .. }
-                | Self::ImeEnabled { .. }
-                | Self::ImeDisabled { .. }
-        )
-    }
-
-    /// Get the keyboard event if this is a keyboard event.
-    #[inline]
-    pub fn keyboard_event(&self) -> Option<&KeyboardEvent> {
-        match self {
-            Self::Keyboard { event, .. } => Some(event),
-            _ => None,
-        }
-    }
-
-    /// Check if this is a focus event.
-    #[inline]
-    pub fn is_focus_event(&self) -> bool {
-        matches!(
-            self,
-            Self::FocusGained { .. } | Self::FocusVisibilityChanged { .. } | Self::FocusLost { .. }
-        )
-    }
-
-    /// Check if this is an OS window focus event.
-    #[inline]
-    pub fn is_window_focus_event(&self) -> bool {
-        matches!(
-            self,
-            Self::WindowFocusGained { .. } | Self::WindowFocusLost { .. }
-        )
     }
 }
 
@@ -496,14 +356,6 @@ pub enum PointerSignalEvent {
 }
 
 impl PointerSignalEvent {
-    /// Window-space cursor position at the time of this signal event.
-    #[inline]
-    pub fn position(&self) -> (f32, f32) {
-        match self {
-            Self::Scroll { x, y, .. } => (*x, *y),
-        }
-    }
-
     /// Timestamp this signal event was observed at the event loop.
     #[inline]
     pub fn timestamp(&self) -> EventTimestamp {
@@ -592,51 +444,7 @@ pub enum PointerGestureEvent {
     },
 }
 
-/// Lifecycle phase of a [`PointerGestureEvent`].
-///
-/// Each variant of [`PointerGestureEvent`] maps one-to-one onto a
-/// discriminant here so handlers and tests can match on the phase
-/// without re-destructuring the event payload.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PointerGesturePhase {
-    /// Gesture began — corresponds to [`PointerGestureEvent::PanZoomStart`].
-    Start,
-    /// Gesture is in progress — corresponds to
-    /// [`PointerGestureEvent::PanZoomUpdate`].
-    Update,
-    /// Gesture ended — corresponds to [`PointerGestureEvent::PanZoomEnd`].
-    End,
-    /// Gesture was aborted — corresponds to
-    /// [`PointerGestureEvent::PanZoomCancel`].
-    Cancel,
-}
-
 impl PointerGestureEvent {
-    /// Lifecycle phase discriminant for this gesture event.
-    #[inline]
-    pub fn phase(&self) -> PointerGesturePhase {
-        match self {
-            Self::PanZoomStart { .. } => PointerGesturePhase::Start,
-            Self::PanZoomUpdate { .. } => PointerGesturePhase::Update,
-            Self::PanZoomEnd { .. } => PointerGesturePhase::End,
-            Self::PanZoomCancel { .. } => PointerGesturePhase::Cancel,
-        }
-    }
-
-    /// Window-space cursor position carried by this event. For
-    /// `PanZoomUpdate` this is the OS-reported cursor position at the
-    /// time of the update; the dispatcher does NOT re-hit-test against
-    /// it.
-    #[inline]
-    pub fn position(&self) -> (f32, f32) {
-        match self {
-            Self::PanZoomStart { x, y, .. }
-            | Self::PanZoomUpdate { x, y, .. }
-            | Self::PanZoomEnd { x, y, .. }
-            | Self::PanZoomCancel { x, y, .. } => (*x, *y),
-        }
-    }
-
     /// Timestamp this gesture event was observed at the event loop.
     #[inline]
     pub fn timestamp(&self) -> EventTimestamp {
@@ -675,11 +483,6 @@ mod tests {
             y: 0.0,
             timestamp: EventTimestamp::now(),
         };
-        let _ = InputEvent::PointerEntered {
-            x: 0.0,
-            y: 0.0,
-            timestamp: EventTimestamp::now(),
-        };
         let _ = InputEvent::MouseLeft {
             timestamp: EventTimestamp::now(),
         };
@@ -690,20 +493,6 @@ mod tests {
         };
         let _ = InputEvent::ImeCommit {
             text: "a".to_string(),
-            timestamp: EventTimestamp::now(),
-        };
-        let _ = InputEvent::FocusGained {
-            reason: FocusReason::Programmatic,
-            visible: true,
-            timestamp: EventTimestamp::now(),
-        };
-        let _ = InputEvent::FocusVisibilityChanged {
-            reason: FocusReason::Pointer,
-            visible: false,
-            timestamp: EventTimestamp::now(),
-        };
-        let _ = InputEvent::FocusLost {
-            reason: FocusReason::Programmatic,
             timestamp: EventTimestamp::now(),
         };
         let _ = InputEvent::WindowFocusGained {
@@ -739,28 +528,6 @@ mod tests {
             Some((30.0, 40.0))
         );
         assert_eq!(
-            PointerSignalEvent::Scroll {
-                delta: ScrollDelta::Lines { x: 0.0, y: 1.0 },
-                x: 50.0,
-                y: 60.0,
-                timestamp: EventTimestamp::now(),
-            }
-            .position(),
-            (50.0, 60.0)
-        );
-
-        // PointerEntered is synthesized from a reliable hit-tested pointer
-        // position; host/window pointer entry is deliberately non-positional.
-        assert_eq!(
-            InputEvent::PointerEntered {
-                x: 70.0,
-                y: 80.0,
-                timestamp: EventTimestamp::now()
-            }
-            .position(),
-            Some((70.0, 80.0))
-        );
-        assert_eq!(
             InputEvent::WindowPointerEntered {
                 timestamp: EventTimestamp::now()
             }
@@ -773,143 +540,6 @@ mod tests {
             }
             .position(),
             None
-        );
-        assert_eq!(
-            InputEvent::FocusGained {
-                reason: FocusReason::Programmatic,
-                visible: true,
-                timestamp: EventTimestamp::now()
-            }
-            .position(),
-            None
-        );
-        assert_eq!(
-            InputEvent::FocusLost {
-                reason: FocusReason::Programmatic,
-                timestamp: EventTimestamp::now()
-            }
-            .position(),
-            None
-        );
-    }
-
-    #[test]
-    fn test_input_event_is_pointer_event() {
-        assert!(
-            InputEvent::MouseMoved {
-                x: 0.0,
-                y: 0.0,
-                timestamp: EventTimestamp::now()
-            }
-            .is_pointer_event()
-        );
-        assert!(
-            InputEvent::MouseButton {
-                button: MouseButton::Left,
-                pressed: true,
-                x: 0.0,
-                y: 0.0,
-                modifiers: crate::input::Modifiers::default(),
-                timestamp: EventTimestamp::now(),
-            }
-            .is_pointer_event()
-        );
-        assert!(
-            InputEvent::PointerEntered {
-                x: 0.0,
-                y: 0.0,
-                timestamp: EventTimestamp::now()
-            }
-            .is_pointer_event()
-        );
-        assert!(
-            InputEvent::MouseLeft {
-                timestamp: EventTimestamp::now()
-            }
-            .is_pointer_event()
-        );
-
-        // Non-pointer events
-        assert!(
-            !InputEvent::FocusGained {
-                reason: FocusReason::Programmatic,
-                visible: true,
-                timestamp: EventTimestamp::now()
-            }
-            .is_pointer_event()
-        );
-        assert!(
-            !InputEvent::FocusLost {
-                reason: FocusReason::Programmatic,
-                timestamp: EventTimestamp::now()
-            }
-            .is_pointer_event()
-        );
-    }
-
-    #[test]
-    fn test_ime_events_route_as_keyboard_events() {
-        assert!(
-            InputEvent::ImeComposition {
-                preedit: "あ".to_string(),
-                cursor: Some((3, 3)),
-                timestamp: EventTimestamp::now(),
-            }
-            .is_keyboard_event()
-        );
-        assert!(
-            InputEvent::ImeCommit {
-                text: "あ".to_string(),
-                timestamp: EventTimestamp::now(),
-            }
-            .is_keyboard_event()
-        );
-    }
-
-    #[test]
-    fn test_input_event_is_focus_event() {
-        assert!(
-            InputEvent::FocusGained {
-                reason: FocusReason::Programmatic,
-                visible: true,
-                timestamp: EventTimestamp::now()
-            }
-            .is_focus_event()
-        );
-        assert!(
-            InputEvent::FocusVisibilityChanged {
-                reason: FocusReason::Pointer,
-                visible: false,
-                timestamp: EventTimestamp::now()
-            }
-            .is_focus_event()
-        );
-        assert!(
-            InputEvent::FocusLost {
-                reason: FocusReason::Programmatic,
-                timestamp: EventTimestamp::now()
-            }
-            .is_focus_event()
-        );
-        assert!(
-            !InputEvent::WindowFocusGained {
-                timestamp: EventTimestamp::now()
-            }
-            .is_focus_event()
-        );
-        assert!(
-            InputEvent::WindowFocusLost {
-                timestamp: EventTimestamp::now()
-            }
-            .is_window_focus_event()
-        );
-        assert!(
-            !InputEvent::MouseMoved {
-                x: 0.0,
-                y: 0.0,
-                timestamp: EventTimestamp::now()
-            }
-            .is_focus_event()
         );
     }
 

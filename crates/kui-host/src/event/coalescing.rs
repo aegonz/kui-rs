@@ -17,8 +17,6 @@ enum CoalesceKey {
     /// transitions. Only the newest value matters; intermediate ones
     /// are stale by the time the task processes them.
     FrameInterval,
-    /// The window's background: only the newest colour matters.
-    Background,
 }
 
 #[derive(Debug, Clone)]
@@ -106,7 +104,6 @@ fn coalesce_key(event: &WindowEvent) -> Option<CoalesceKey> {
         WindowEvent::RedrawRequested => Some(CoalesceKey::Redraw),
         WindowEvent::Input(InputEvent::MouseMoved { .. }) => Some(CoalesceKey::PointerMove),
         WindowEvent::FrameIntervalChanged { .. } => Some(CoalesceKey::FrameInterval),
-        WindowEvent::Background { .. } => Some(CoalesceKey::Background),
         WindowEvent::Input(_)
         | WindowEvent::PointerSignal(_)
         | WindowEvent::PointerGesture(_)
@@ -347,25 +344,6 @@ mod tests {
             &events[0],
             WindowEvent::FrameIntervalChanged { interval }
                 if *interval == std::time::Duration::from_micros(8_333)
-        ));
-    }
-
-    #[test]
-    fn coalesces_background_changes_to_the_newest_colour() {
-        use kui_types::Color;
-        let mut drain = CoalescedWindowEventDrain::default();
-        drain.push(WindowEvent::Background {
-            color: Color::rgb(1, 1, 1),
-        });
-        drain.push(WindowEvent::Background {
-            color: Color::rgb(2, 2, 2),
-        });
-        let (events, stats) = drain.finish();
-        assert_eq!(events.len(), 1);
-        assert_eq!(stats.coalesced_events, 1);
-        assert!(matches!(
-            &events[0],
-            WindowEvent::Background { color } if *color == Color::rgb(2, 2, 2)
         ));
     }
 

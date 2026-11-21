@@ -7,17 +7,16 @@
 //! waits), so a UI thread that called them waited for a main thread that
 //! could be busy. A frame step instead writes the newest value of each
 //! call into its window's [`HostCallCell`]. On the cell's clean-to-dirty
-//! edge the write wakes the host once (`HostWake::HostCalls`, through the
-//! [`HostCallSink`]); the host takes the calls on its next turn and makes
-//! them on its own thread, in [`HostCalls::in_order`]'s order
-//! ([`make_host_calls`]). The calls are state: only the newest value of each
-//! matters, so the cell never fills, and a call written while the main
-//! thread is busy is made late, with the newest value.
+//! edge the write wakes the host once, through the [`HostCallSink`]; the
+//! host takes the calls on its next turn and makes them on its own thread,
+//! in [`HostCalls::in_order`]'s order ([`make_host_calls`]). The calls are
+//! state: only the newest value of each matters, so the cell never fills,
+//! and a call written while the main thread is busy is made late, with the
+//! newest value.
 //!
-//! The latch is the host command channel's (`event/wake_queue.rs`): the
-//! host re-arms first, then takes. A write that lands after the take finds
-//! the cell clean and wakes the host again; one that lands before it is in
-//! the take. The lock orders the calls themselves; the `queued` flag only
+//! The host re-arms the latch first, then takes. A write that lands after
+//! the take finds the cell clean and wakes the host again; one that lands
+//! before it is in the take. The lock orders the calls themselves; the `queued` flag only
 //! decides whether a wake is owed.
 
 use std::sync::Arc;
@@ -143,9 +142,8 @@ pub enum HostCall {
     ImeArea(ImeArea),
 }
 
-/// Where a [`HostCallCell`] sends its wake. Production's is the host's
-/// `EventLoopProxy<HostWake>`, which queues `HostWake::HostCalls` and wakes
-/// the run loop without waiting.
+/// Where a [`HostCallCell`] sends its wake: in production, the host's
+/// event-loop proxy, which wakes the run loop without waiting.
 pub trait HostCallSink: Send + Sync + 'static {
     /// Wake the host to take window `id`'s calls. Must not block; a host
     /// that has exited ignores it.
@@ -184,10 +182,9 @@ impl HostCallCell {
             return;
         }
         self.calls.lock().merge(calls);
-        // SeqCst, as the command latch's (`wake_queue.rs`). The host clears
-        // the flag before it locks, so a take that missed this merge is
-        // ordered before this swap by the lock, and the swap sees the flag
-        // cleared.
+        // SeqCst: the host clears the flag before it locks, so a take that
+        // missed this merge is ordered before this swap by the lock, and the
+        // swap sees the flag cleared.
         if !self.queued.swap(true, Ordering::SeqCst) {
             self.sink.queue(self.id);
         }
