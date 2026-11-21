@@ -1,7 +1,7 @@
 //! Gestures: a click and its count, the drag's slop, the long press (armed
 //! only under `GESTURES`, fired once at its deadline, in order among the
-//! input) and what disarms it, the cancel that reaches the drag's handler,
-//! and the wheel latch.
+//! input) and what disarms it, a long press's focus, the cancel that
+//! reaches the long press's and the drag's handlers, and the wheel latch.
 
 use std::time::{Duration, Instant};
 
@@ -132,10 +132,17 @@ fn a_click_within_500_ms_of_the_last_counts_on() {
     let far = clicks(&mut w, base, primary, 15.0, 10.0, 1600, 1650);
     let other = clicks(&mut w, base, Button::Secondary, 15.0, 10.0, 1700, 1750);
     let next = clicks(&mut w, base, Button::Secondary, 110.0, 10.0, 1800, 1850);
+    clicks(&mut w, base, Button::Secondary, 500.0, 10.0, 1900, 1950);
+    let after = clicks(&mut w, base, Button::Secondary, 110.0, 10.0, 2000, 2050);
     assert_eq!(
-        [far, other, next].concat(),
-        ["a click 15 10 x1", "a click 15 10 x1", "b click 10 10 x1"],
-        "5 points away, another button, another node"
+        [far, other, next, after].concat(),
+        [
+            "a click 15 10 x1",
+            "a click 15 10 x1",
+            "b click 10 10 x1",
+            "b click 10 10 x1"
+        ],
+        "5 points away, another button, another node, a press on nothing between"
     );
 }
 
@@ -323,6 +330,77 @@ fn a_cancel_reaches_the_drag_handler_too() {
     }
 }
 
+/// A long press's handler takes the focus for its node, whether the long
+/// press fires at its deadline with nothing waiting or before a later
+/// input.
+#[test]
+fn a_long_press_handler_can_take_the_focus() {
+    for later in [false, true] {
+        let mut w = Win::new();
+        let root = w.root();
+        let flags = NodeFlags::POINTER | NodeFlags::FOCUSABLE;
+        let list = As {
+            flags: flags | NodeFlags::GESTURES,
+            handles: true,
+            ..PLAIN
+        };
+        let list = w.add(root, "list", [0.0, 0.0, 500.0, 500.0], list);
+        let field = w.add(
+            list,
+            "field",
+            [0.0, 100.0, 500.0, 50.0],
+            As { flags, ..PLAIN },
+        );
+        w.phases.lease().body_mut::<Pad>(list).unwrap().focuses = true;
+        w.frame();
+        let base = Instant::now();
+        send_at(
+            &mut w,
+            base,
+            &[press(Button::Primary, true, 10.0, 110.0, base)],
+        );
+        assert_eq!(w.phases.focused(), Some(field), "the down's");
+        let late = [move_at(10.0, 110.0, ms(base, 600))];
+        send_at(&mut w, ms(base, 600), if later { &late } else { &[] });
+        assert_eq!(w.phases.focused(), Some(list), "later: {later}");
+    }
+}
+
+/// A cancel reaches the long press's handler and the drag's, each once,
+/// when they are different nodes.
+#[test]
+fn a_cancel_reaches_the_long_press_and_drag_handlers() {
+    let mut w = Win::new();
+    let root = w.root();
+    let flags = NodeFlags::POINTER | NodeFlags::GESTURES;
+    let list = w.add(
+        root,
+        "list",
+        [0.0, 0.0, 500.0, 500.0],
+        As { flags, ..PLAIN },
+    );
+    let row = w.add(list, "row", [0.0, 100.0, 500.0, 50.0], TAKES);
+    w.phases.lease().body_mut::<Pad>(list).unwrap().only = "long";
+    w.phases.lease().body_mut::<Pad>(row).unwrap().only = "drag";
+    w.frame();
+    let base = Instant::now();
+    send_at(
+        &mut w,
+        base,
+        &[press(Button::Primary, true, 10.0, 110.0, base)],
+    );
+    send_at(
+        &mut w,
+        ms(base, 600),
+        &[move_at(30.0, 110.0, ms(base, 600))],
+    );
+    let cancel = [Input::Cancel { stamp: stamp() }];
+    assert_eq!(
+        send_at(&mut w, ms(base, 700), &cancel),
+        ["list cancel", "row cancel"]
+    );
+}
+
 fn scroll(dy: f32, phase: WheelPhase) -> Input {
     Input::Wheel {
         delta: Point::new(0.0, dy),
@@ -418,5 +496,36 @@ fn a_cancel_or_an_unmount_ends_the_latch() {
     assert_eq!(
         w.send(&[scroll(0.0, WheelPhase::Began)]),
         ["outer wheel 0 at 150 150 Began"]
+    );
+}
+
+/// A latched sequence goes on to its node after the pointer leaves the
+/// window, at the pointer's last place; one begun over nothing takes no
+/// node that slides under the pointer, until it ends.
+#[test]
+fn a_latch_outlives_a_leave_and_a_scroll_begun_over_nothing_drops() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.add(root, "inner", [100.0, 100.0, 100.0, 100.0], HANDLES);
+    w.frame();
+    w.send(&[mv(150.0, 150.0), scroll(0.0, WheelPhase::Began)]);
+    w.send(&[Input::Leave { stamp: stamp() }]);
+    assert_eq!(
+        w.send(&[
+            scroll(1.0, WheelPhase::Momentum),
+            scroll(0.0, WheelPhase::MomentumEnded)
+        ]),
+        [
+            "inner wheel 1 at 50 50 Momentum",
+            "inner wheel 0 at 50 50 MomentumEnded"
+        ]
+    );
+    w.send(&[mv(700.0, 700.0), scroll(0.0, WheelPhase::Began)]);
+    w.send(&[mv(150.0, 150.0)]);
+    assert!(w.send(&[scroll(1.0, WheelPhase::Changed)]).is_empty());
+    assert!(w.send(&[scroll(0.0, WheelPhase::Ended)]).is_empty());
+    assert_eq!(
+        w.send(&[scroll(0.0, WheelPhase::Began)]),
+        ["inner wheel 0 at 50 50 Began"]
     );
 }

@@ -729,6 +729,43 @@ fn a_steady_move_frame_allocates_nothing() {
     );
 }
 
+/// Each frame's click, drag, key to the focused board and scroll allocate
+/// nothing either: the focus and gesture paths, the long press's arming
+/// and the wheel's hit test reuse what they hold.
+#[test]
+fn a_steady_gesture_and_key_frame_allocates_nothing() {
+    let mut harness = Harness::new(Env::PANEL, Board::new());
+    harness.edit(|lease| {
+        setup(lease, None);
+        let flags = NodeFlags::FOCUSABLE.bits() | NodeFlags::GESTURES.bits();
+        let flags = NodeFlags::from_bits(POINTER_KEYS.bits() | flags);
+        lease.set_flags(lease.root(), flags).unwrap();
+    });
+    harness.steps(4);
+    let mut x = 0.0;
+    harness.assert_no_allocs(64, |harness| {
+        x += 1.0;
+        let now = harness.now();
+        harness.pointer_move(x, 7.0);
+        for (pressed, to) in [(true, x), (false, x), (true, x), (false, x + 10.0)] {
+            harness.pointer_move(to, 7.0);
+            harness.pointer_button(pressed, to, 7.0);
+        }
+        harness.send(WindowEvent::Input(InputEvent::Keyboard {
+            event: KeyboardEvent::Pressed {
+                key: Key::Named(NamedKey::Enter),
+                physical_key: PhysicalKey::Unidentified,
+                modifiers: Modifiers::default(),
+                repeat: false,
+                text: None,
+            },
+            timestamp: timestamp(now),
+        }));
+        let delta = ScrollDelta::Pixels { x: 0.0, y: 1.0 };
+        harness.send(WindowEvent::PointerSignal(signal(delta, now)));
+    });
+}
+
 /// Control: a handler that allocates fails the floor.
 #[test]
 #[should_panic(expected = "times on the app side")]
