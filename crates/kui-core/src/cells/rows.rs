@@ -130,8 +130,9 @@ impl Rows {
             }
             changed(id);
         });
-        // A retire marks its id after it, so a drain that took no change
-        // has nothing retired to find.
+        // A retire marks its id after it, so every retired entry is
+        // followed by a take that takes a change; a take that took none
+        // leaves the entry for that one.
         if any {
             self.changes.drain_retired(&mut self.retired, |retired| {
                 rows[retired.id.index()].clear();
@@ -148,6 +149,7 @@ impl Rows {
     /// If `cell` belongs to another window's [`Changes`].
     pub fn latest<T: Words>(&self, cell: &Latest<T>) -> T {
         let at = cell.at();
+        debug_assert_eq!(at.cell, Arc::as_ptr(&cell.inner).addr());
         let row = self.row(at);
         if row.key.get() != at.cell {
             row.fill_latest(at.cell, &cell.inner);
@@ -163,14 +165,15 @@ impl Rows {
     /// If `cell` belongs to another window's [`Changes`].
     pub fn shared<'a, T: Send + Sync + 'static>(&'a self, cell: &'a Shared<T>) -> &'a T {
         let at = cell.at();
+        debug_assert_eq!(at.cell, Arc::as_ptr(&cell.inner).addr());
         let row = self.row(at);
         if row.key.get() != at.cell {
             row.fill_shared(at.cell, &cell.inner);
         }
         // SAFETY: the row holds a claim on this slot of `cell` (its key is
-        // the cell's address, which the handle took from its own `inner`
-        // when it was made, and the weak hold keeps the address from
-        // naming another cell). Only `take` and `drop` move the claim, both
+        // the cell's address, which every handle of the cell carries, taken
+        // from `inner` when the cell was made, and the weak hold keeps the
+        // address from naming another cell). Only `take` and `drop` move the claim, both
         // through `&mut self`, so it outlives every `&T` this `&self` lends.
         unsafe { cell.inner.pinned(row.words.get()[0] as usize) }
     }
@@ -357,6 +360,89 @@ mod tests {
             });
         }
         assert!(handed_back.contains(&0), "{handed_back:?}");
+    }
+
+    /// A table of handles indexes with a shift only while a handle is 64
+    /// bytes; the timing check's row workloads were measured with it.
+    #[test]
+    fn a_handle_is_64_bytes() {
+        use std::mem::size_of;
+        assert_eq!(
+            (size_of::<Latest<u64>>(), size_of::<Shared<u64>>()),
+            (64, 64)
+        );
+    }
+
+    /// A cell for windows A and B, read in B through `rows`, and a third
+    /// window C, which can subscribe only once B's slot is released.
+    fn three_windows() -> (
+        Latest<u64>,
+        latest::LatestTx<u64>,
+        Latest<u64>,
+        Rows,
+        Changes,
+    ) {
+        let (a, b, c) = (
+            Changes::new(8, || {}),
+            Changes::new(8, || {}),
+            Changes::new(8, || {}),
+        );
+        let (cell, tx) = Latest::with_windows(&a, 2, 0_u64);
+        let rows = Rows::new(&b);
+        let in_b = cell.subscribe(&b).expect("a free slot");
+        (cell, tx, in_b, rows, c)
+    }
+
+    #[test]
+    fn the_take_after_a_drop_releases_the_slot() {
+        let (cell, _tx, in_b, mut rows, c) = three_windows();
+        assert_eq!(rows.latest(&in_b), 0);
+        assert!(rows.take(|_| {}), "the subscription marks B");
+        assert!(cell.subscribe(&c).is_err(), "both slots are taken");
+        drop(in_b);
+        assert!(rows.take(|_| {}), "the drop marks B");
+        assert!(cell.subscribe(&c).is_ok(), "B's slot is released");
+    }
+
+    #[test]
+    fn a_drop_whose_mark_joins_a_stores_is_released() {
+        let (cell, mut tx, in_b, mut rows, c) = three_windows();
+        assert!(rows.take(|_| {}));
+        tx.store(1);
+        drop(in_b);
+        assert!(rows.take(|_| {}));
+        assert!(cell.subscribe(&c).is_ok());
+    }
+
+    #[test]
+    fn a_drop_before_any_take_is_released() {
+        let (cell, _tx, in_b, mut rows, c) = three_windows();
+        drop(in_b);
+        assert!(rows.take(|_| {}));
+        assert!(cell.subscribe(&c).is_ok());
+    }
+
+    /// A revival leaves its drop's entry stale, a clone keeps the
+    /// subscription, and only the last handle's drop releases.
+    #[test]
+    fn only_the_last_handles_drop_releases() {
+        let (cell, _tx, in_b, mut rows, c) = three_windows();
+        let b = rows.changes().clone();
+        assert!(rows.take(|_| {}));
+        drop(in_b);
+        let in_b = cell.subscribe(&b).expect("B revives its slot");
+        assert!(rows.take(|_| {}));
+        assert!(
+            cell.subscribe(&c).is_err(),
+            "the stale entry released nothing"
+        );
+        let again = in_b.clone();
+        drop(in_b);
+        assert!(!rows.take(|_| {}), "a clone holds the subscription");
+        assert_eq!(rows.latest(&again), 0);
+        drop(again);
+        assert!(rows.take(|_| {}));
+        assert!(cell.subscribe(&c).is_ok());
     }
 
     #[test]
