@@ -494,13 +494,17 @@ fn mount_unmount_ids_bounded() {
 
 /// Segment `index` (generation 0) at `key`, of `quads` equal quads.
 fn write_keyed(delta: &mut FrameDelta, index: u32, key: u64, quads: usize) {
+    write_keyed_as(delta, index, 0, key, quads);
+}
+
+fn write_keyed_as(delta: &mut FrameDelta, index: u32, generation: u32, key: u64, quads: usize) {
     let quad = QuadRec::new(
         [0.0, 0.0, 1.0, 1.0],
         Paint::Literal(Color::rgb(1, 2, 3)),
         RowIndex::ZERO,
     );
     let mut segment = delta.begin_segment(SegmentHeader {
-        id: SegmentId::new(index, 0).expect("small id"),
+        id: SegmentId::new(index, generation).expect("small id"),
         layer: Layer::Base,
         root_row: RowIndex::ZERO,
         order_key: key,
@@ -760,6 +764,23 @@ fn a_segment_moved_away_and_back_before_a_sort_stays_skipped() {
     assert!(stale(&store, 1), "segment 1 crossed segment 3");
     store.refresh();
     assert_eq!(drawn_order(&store), [0, 3, 1, 2, 4]);
+}
+
+/// A rekey of segment 2 past segment 3 (to 35), then a write of index 2
+/// as a newer generation with that key and no removal. The write places no
+/// move, so the check must find the rekey at its index though its
+/// generation is gone.
+#[test]
+fn a_rekey_then_a_newer_generation_with_its_key_is_checked() {
+    let mut store = five_laid_out();
+    let mut delta = FrameDelta::new();
+    delta.rekey_keeping_order(id(2), 35);
+    write_keyed_as(&mut delta, 2, 1, 35, 1);
+    apply(&mut store, &delta, idle(1));
+    assert_eq!(store.stats().rekey_fallbacks, 1);
+    assert!(stale(&store, 2), "segment 2 crossed segment 3");
+    store.refresh();
+    assert_eq!(drawn_order(&store), [0, 1, 3, 2, 4]);
 }
 
 /// A write folded with a later rekey of the same segment: the folded

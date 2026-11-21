@@ -3,13 +3,14 @@
 //! nothing and builds no list, and every frame draws what a new window
 //! fed the same scene draws, including when the rekeys break their
 //! promise (a fold after moves, a move back to a key a respread crossed,
-//! or a bad caller). Needs the Metal adapter; never skipped.
+//! a newer generation written with a rekey's key, or a bad caller). Needs
+//! the Metal adapter; never skipped.
 
 mod common;
 
 use common::{Rng, differing, root_prop, root_row};
 use kui_records::{
-    DeltaCapacity, DeltaFlags, FrameDelta, Layer, Paint, PaletteEntry, QuadRec, RowIndex,
+    DeltaCapacity, DeltaFlags, FrameDelta, Layer, LineRec, Paint, PaletteEntry, QuadRec, RowIndex,
     SegmentHeader, SegmentId,
 };
 use kui_render::{RetainedTarget, WindowConfig, WindowRenderer};
@@ -21,9 +22,11 @@ const PALETTE: usize = 4;
 /// The first keys' spacing: room for respreads and moves between them.
 const SPACING: u64 = 1 << 12;
 
-/// The app's side: each segment's quads, key, generation and liveness.
+/// The app's side: each segment's quads and lines, key, generation and
+/// liveness.
 struct Scene {
     quads: Vec<Vec<QuadRec>>,
+    lines: Vec<Vec<LineRec>>,
     keys: Vec<u64>,
     generations: Vec<u32>,
     live: Vec<bool>,
@@ -40,6 +43,7 @@ impl Scene {
     fn new(rng: &mut Rng, segments: usize) -> Self {
         let mut scene = Self {
             quads: vec![Vec::new(); segments],
+            lines: vec![Vec::new(); segments],
             keys: (0..segments as u64)
                 .map(|i| (i + 1) * SPACING + 1 + rng.below(SPACING / 2))
                 .collect(),
@@ -63,6 +67,13 @@ impl Scene {
     fn repaint(&mut self, rng: &mut Rng, index: usize) {
         let count = 1 + rng.below(3) as usize;
         self.quads[index] = (0..count).map(|_| quad(rng)).collect();
+        // A line over the quads in one segment in three: a second kind,
+        // whose layer a sort may keep apart from the quads'.
+        self.lines[index] = if rng.below(3) == 0 {
+            vec![line(rng)]
+        } else {
+            Vec::new()
+        };
     }
 
     fn write(&self, delta: &mut FrameDelta, index: usize) {
@@ -74,6 +85,7 @@ impl Scene {
             clip_group: 0,
         });
         segment.push(&self.quads[index]);
+        segment.push(&self.lines[index]);
         segment.finish();
     }
 
@@ -239,6 +251,18 @@ impl Scene {
     }
 }
 
+/// A random line across a good part of the target.
+fn line(rng: &mut Rng) -> LineRec {
+    let point = |rng: &mut Rng| [rng.unit() * WIDTH as f32, rng.unit() * HEIGHT as f32];
+    LineRec::new(
+        point(rng),
+        point(rng),
+        2.0 + rng.unit() * 6.0,
+        Paint::Literal(color(rng)),
+        RowIndex::ZERO,
+    )
+}
+
 fn color(rng: &mut Rng) -> Color {
     let channel = |rng: &mut Rng| rng.below(256) as u8;
     let alpha = [255, 160, 96][rng.below(3) as usize];
@@ -386,6 +410,7 @@ fn rekeys_that_break_the_order_draw_as_moves() {
             255 - 32 * index as u8,
             64 + 16 * index as u8,
         );
+        scene.lines[index].clear();
         scene.quads[index] = vec![QuadRec::new(
             [
                 4.0 + index as f32,
@@ -445,32 +470,42 @@ fn rekeys_that_break_the_order_draw_as_moves() {
 }
 
 /// Two applies with no render between them, so no sort. The first moves
-/// segment 1 away and respreads segment 2 across its old key, which keeps
-/// the order. The second moves segment 1 back to that key and rekeys
-/// segment 0 past segment 2. Segment 1's entry matches its key again, but
-/// segment 2 crossed it, so it stays skipped until a sort and the second
-/// rekey falls back. Segments 0 and 2 overlap and segment 1 overlaps
-/// neither. A frame that sorts lays every layering group out again, so
-/// today the pixels match even when the fallback is missed: the count
-/// shows the miss. What a miss leaves out is the stale runs and vacated
-/// footprints that damage reads.
+/// segment 1 away and respreads segment 2 (a line) across its old key,
+/// which keeps the order. The second moves segment 1 back to that key and
+/// rekeys segment 0 (a quad the line overlaps) past segment 2. Segment 1's
+/// entry matches its key again, but segment 2 crossed it, so it stays
+/// skipped until a sort and the second rekey falls back. A sort keeps a
+/// layering group's cached layers unless the group's first entry changes:
+/// here segment 3 opens the group and a quad and a line swap, so a missed
+/// fallback draws them in the old order.
 #[test]
 fn a_move_back_between_two_applies_is_checked_as_moved() {
     let shared = common::shared();
     let mut rng = Rng(0x1405_7b7e_f767_814f);
-    let mut scene = Scene::new(&mut rng, 3);
-    scene.keys = vec![SPACING, 2 * SPACING, 3 * SPACING];
-    let fill = |r, g, b| Paint::Literal(Color::rgba(r, g, b, 160));
-    let corner = [4.0, 4.0, WIDTH as f32 / 2.0, HEIGHT as f32 / 2.0];
-    let far = [
-        WIDTH as f32 / 2.0 + 8.0,
-        HEIGHT as f32 / 2.0 + 8.0,
-        WIDTH as f32 - 4.0,
-        HEIGHT as f32 - 4.0,
-    ];
-    scene.quads[0] = vec![QuadRec::new(corner, fill(220, 40, 40), RowIndex::ZERO)];
-    scene.quads[1] = vec![QuadRec::new(far, fill(40, 220, 40), RowIndex::ZERO)];
-    scene.quads[2] = vec![QuadRec::new(corner, fill(40, 40, 220), RowIndex::ZERO)];
+    let mut scene = Scene::new(&mut rng, 28);
+    scene.keys = (1..=28).map(|i| i * SPACING).collect();
+    scene.keys[3] = 1;
+    let fill = |r, g, b| Paint::Literal(Color::rgba(r, g, b, 200));
+    for index in 0..28 {
+        scene.lines[index].clear();
+        let x = 2.0 + 1.8 * index.saturating_sub(4) as f32;
+        let rect = match index {
+            0 => [4.0, 4.0, 48.0, 32.0],
+            1 => [56.0, 40.0, 92.0, 60.0],
+            3 => [60.0, 2.0, 62.0, 4.0],
+            _ => [x, 34.0, x + 1.0, 36.0],
+        };
+        scene.quads[index] = vec![QuadRec::new(rect, fill(200, 200, 0), RowIndex::ZERO)];
+    }
+    scene.quads[0][0] = scene.quads[0][0].with_fill(fill(220, 40, 40));
+    scene.quads[2].clear();
+    scene.lines[2] = vec![LineRec::new(
+        [6.0, 18.0],
+        [46.0, 18.0],
+        12.0,
+        fill(40, 40, 220),
+        RowIndex::ZERO,
+    )];
     let (mut window, target) = new_window();
     window.apply(&scene.full());
     window.render_full(&target);
@@ -497,6 +532,53 @@ fn a_move_back_between_two_applies_is_checked_as_moved() {
         differing(&target.read_pixels(&shared), &fresh(&scene)),
         0,
         "segment 0 draws over segment 2"
+    );
+    assert_eq!(window.counters().store.rekey_fallbacks, 1);
+}
+
+/// A rekey of segment 0 past two neighbours, then a write of index 0 as a
+/// newer generation with that key and no removal: the write places no
+/// move, and the check finds the rekey at its index though its generation
+/// is gone. The segments are large overlapping quads.
+#[test]
+fn a_rekey_then_a_newer_generation_with_its_key_draws_as_a_move() {
+    let shared = common::shared();
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let mut scene = Scene::new(&mut rng, 8);
+    scene.keys = (1..=8).map(|i| i * SPACING).collect();
+    for index in 0..8 {
+        scene.lines[index].clear();
+        scene.quads[index] = vec![QuadRec::new(
+            [
+                4.0 + index as f32,
+                2.0,
+                WIDTH as f32 - 4.0,
+                HEIGHT as f32 - 2.0,
+            ],
+            Paint::Literal(Color::rgba(
+                32 * index as u8,
+                255 - 32 * index as u8,
+                64,
+                128,
+            )),
+            RowIndex::ZERO,
+        )];
+    }
+    let (mut window, target) = new_window();
+    window.apply(&scene.full());
+    window.render_full(&target);
+    let mut delta = FrameDelta::new();
+    scene.keys[0] = 3 * SPACING + 1;
+    delta.rekey_keeping_order(scene.id(0), scene.keys[0]);
+    scene.generations[0] += 1;
+    scene.write(&mut delta, 0);
+    assert_eq!((delta.rekeys().len(), delta.segments().len()), (1, 1));
+    window.apply(&delta);
+    window.render_full(&target);
+    assert_eq!(
+        differing(&target.read_pixels(&shared), &fresh(&scene)),
+        0,
+        "segment 0 draws after segments 1 and 2"
     );
     assert_eq!(window.counters().store.rekey_fallbacks, 1);
 }
