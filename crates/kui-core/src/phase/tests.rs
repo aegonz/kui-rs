@@ -793,6 +793,52 @@ fn removing_a_state_closes_its_inboxes_and_frees_their_ids() {
     assert!(!w.phases.wants_frame());
 }
 
+/// What the feeder's last push got, once it dropped.
+type Pushed = std::sync::Arc<std::sync::Mutex<Option<Result<(), Closed<u64>>>>>;
+
+/// A state that feeds its own inbox: its drop pushes once more, as a feed
+/// thread it joined there would, and keeps what the push got.
+struct Feeder {
+    tx: InboxTx<u64>,
+    pushed: Pushed,
+}
+
+impl Drop for Feeder {
+    fn drop(&mut self) {
+        *self.pushed.lock().unwrap() = Some(self.tx.push(1));
+    }
+}
+
+/// Removing a state closes its inboxes before the state drops (F-151): a
+/// feed thread its drop joins gets its pushes back instead of waiting on
+/// a full inbox.
+#[test]
+fn a_removed_states_inboxes_close_before_it_drops() {
+    let mut w = Window::new(config(), 0, 0);
+    let (inbox, tx) = Inbox::new(w.phases.changes(), 8, Overflow::Block);
+    let pushed = std::sync::Arc::default();
+    let mut lease = w.phases.lease();
+    let feeder = lease.insert_state(|_| Feeder {
+        tx,
+        pushed: std::sync::Arc::clone(&pushed),
+    });
+    lease.own_inbox(inbox, feeder, |_: &mut Feeder, _, _: &mut u64| {});
+    assert!(lease.remove_state(feeder));
+    assert_eq!(*pushed.lock().unwrap(), Some(Err(Closed(1))));
+}
+
+/// An inbox given to a removed state would never close: refused.
+#[test]
+#[should_panic(expected = "which was removed")]
+fn an_inbox_for_a_removed_state_is_refused() {
+    let mut w = Window::new(config(), 0, 0);
+    let (inbox, _tx) = Inbox::<u64>::new(w.phases.changes(), 8, Overflow::Block);
+    let mut lease = w.phases.lease();
+    let gone = lease.insert_state(|_| ());
+    assert!(lease.remove_state(gone));
+    lease.own_inbox(inbox, gone, |(): &mut (), _, _| {});
+}
+
 /// Inboxes the budget cannot all serve take turns at going first (F-151).
 /// With a budget of one event a frame: two of three inboxes due (sparse)
 /// alternate; a frame with one due leaves the turn as it was; all three

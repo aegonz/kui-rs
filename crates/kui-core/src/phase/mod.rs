@@ -388,7 +388,8 @@ impl<E: Send + 'static, S: Send + 'static> Ingest for Owned<E, S> {
                     .drain(budget, |event| apply(state, marks, event))
                     .applied
             }
-            // Its state is gone: the events go with it.
+            // Not reached: removing a state drops its inboxes, and a
+            // removed state owns none (`Lease::own_inbox`).
             None => self.inbox.drain(budget, |_| {}).applied,
         }
     }
@@ -989,17 +990,20 @@ impl Lease<'_> {
         self.phases.states.insert(make)
     }
 
-    /// Remove a state and drop it, with the inboxes it owns (each closed,
-    /// its id freed); its locals' ids are free to reuse. Returns whether
-    /// it existed. The state is dropped, not handed back, so no local
+    /// Remove a state and drop it, with the inboxes it owns; its locals'
+    /// ids are free to reuse. Returns whether it existed. The inboxes go
+    /// first (each closed, its id freed), so a state whose drop joins its
+    /// feed thread finds that thread's pushes refused, not waiting on a
+    /// full inbox. The state is dropped, not handed back, so no local
     /// whose id was freed can move into another state.
+    #[must_use = "false: the state was removed already"]
     pub fn remove_state<S: Send + 'static>(&mut self, id: StateId<S>) -> bool {
         let phases = &mut *self.phases;
-        if !phases.states.remove(id) {
+        if phases.states.get(id).is_none() {
             return false;
         }
         phases.inboxes.remove(id.key());
-        true
+        phases.states.remove(id)
     }
 
     /// The state `id`.
@@ -1086,7 +1090,8 @@ impl Lease<'_> {
     ///
     /// # Panics
     ///
-    /// If `inbox` is another window's.
+    /// If `inbox` is another window's, or `state` was removed (no later
+    /// removal could close the inbox).
     pub fn own_inbox<E: Send + 'static, S: Send + 'static>(
         &mut self,
         inbox: Inbox<E>,
@@ -1096,6 +1101,10 @@ impl Lease<'_> {
         assert!(
             inbox.is_in(self.phases.changes()),
             "a window owns only its own inboxes"
+        );
+        assert!(
+            self.phases.states.get(state).is_some(),
+            "own_inbox for {state:?}, which was removed"
         );
         self.phases.inboxes.insert(Box::new(Owned {
             inbox,
