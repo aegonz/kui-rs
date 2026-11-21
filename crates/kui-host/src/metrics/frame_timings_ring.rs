@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 
 /// How many of the newest records [`FrameTimingsRing::amend_presented`]
 /// searches.
-pub const GPU_AMEND_SCAN: usize = 32;
+const AMEND_SCAN: usize = 32;
 
 struct RingState {
     records: Box<[FrameTimings]>,
@@ -57,7 +57,7 @@ impl FrameTimingsRing {
     }
 
     /// Apply a drawable's presented `reading` to the newest record with
-    /// `frame_id`, searching at most [`GPU_AMEND_SCAN`] records back.
+    /// `frame_id`, searching at most [`AMEND_SCAN`] records back.
     /// Returns a copy of the amended record, or `None` when no record
     /// matched.
     ///
@@ -67,7 +67,7 @@ impl FrameTimingsRing {
     pub fn amend_presented(&self, frame_id: u64, reading: DrawableReading) -> Option<FrameTimings> {
         let capacity = self.capacity as u64;
         let mut state = self.state.lock();
-        let scan = state.committed.min(capacity).min(GPU_AMEND_SCAN as u64);
+        let scan = state.committed.min(capacity).min(AMEND_SCAN as u64);
         for back in 1..=scan {
             let index = ((state.committed - back) % capacity) as usize;
             if state.records[index].frame_id == frame_id {

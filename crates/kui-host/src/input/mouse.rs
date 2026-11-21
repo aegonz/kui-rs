@@ -162,19 +162,3 @@ pub enum ScrollDelta {
         y: f64,
     },
 }
-
-impl ScrollDelta {
-    /// Convert this delta to logical pixels using KUI's default line height.
-    ///
-    /// The returned values preserve the same content-motion sign convention as
-    /// the source delta.
-    #[inline]
-    pub fn content_delta_pixels(&self) -> (f32, f32) {
-        const LINE_SCROLL_PIXELS: f32 = 20.0;
-
-        match self {
-            Self::Lines { x, y } => (*x * LINE_SCROLL_PIXELS, *y * LINE_SCROLL_PIXELS),
-            Self::Pixels { x, y } => (*x as f32, *y as f32),
-        }
-    }
-}

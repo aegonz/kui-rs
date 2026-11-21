@@ -175,7 +175,8 @@ pub enum CursorStyle {
 impl CursorStyle {
     /// Convert to winit's `CursorIcon`.
     ///
-    /// This is called by the window task to apply cursor changes to the OS window.
+    /// The host calls this on the main thread to apply a cursor change to
+    /// the OS window.
     #[inline]
     pub fn to_winit(self) -> CursorIcon {
         match self {

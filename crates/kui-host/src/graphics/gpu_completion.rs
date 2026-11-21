@@ -3,7 +3,7 @@
 //! The late latch subtracts a frame's expected stage costs from the next
 //! vsync, and its GPU cost g was the GPU budget (2.5 ms at 120 Hz), which
 //! samples the pointer earlier than the GPU needs. After each frame's
-//! present, the render thread commits an empty command buffer, a sentinel,
+//! present, the window loop commits an empty command buffer, a sentinel,
 //! on wgpu's own Metal queue. g is the sentinel's `GPUEndTime` minus the
 //! host time at which the frame's submit returned; both are host media time
 //! (measured on the G-time spike, `2bc9e333`).
@@ -32,7 +32,7 @@
 //! raw Metal queue once, when it is built, so a frame reaches the queue
 //! without wgpu-core's registry lock (`wgpu::Queue::as_hal`). A frame's cost
 //! is reported by a later frame's poll. What the ring knows is a
-//! [`GpuCostSample`]; the window task turns it into the late latch's g.
+//! [`GpuCostSample`]; the window loop turns it into the late latch's g.
 //!
 //! Each sentinel also carries the id of the frame it follows, so a poll
 //! names the newest frame whose sentinel it found completed
@@ -54,7 +54,7 @@ pub(crate) const STALE_AFTER_FRAMES: u32 = 4;
 /// What the sentinel ring knows about the GPU's time when a frame is
 /// presented (G-time).
 ///
-/// The window task maps it to the late latch's GPU stage cost: a fresh
+/// The window loop maps it to the late latch's GPU stage cost: a fresh
 /// cost as measured (at most a period), nothing measured to a constant
 /// well under the GPU budget, and a stale ring to the budget.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -1,12 +1,17 @@
 //! Per-window instrumentation hub and process registry (KUI v2 V0,
 //! `metrics`).
 //!
-//! The window's owner builds one [`WindowTimings`] per window, registers
-//! it for the window's lifetime, and hands it to the window's loop
-//! (`WindowLoop::with_timings`), which commits each frame's record and
-//! amends it with its drawable's reading. Readers find the registered
-//! windows with [`window_timings_sessions`] and keep the `Arc`; the data
-//! outlives the window. Recording never allocates after construction.
+//! The window's owner builds one [`WindowTimings`] per window, hands it to
+//! the window's loop (`WindowLoop::with_timings`), which commits each
+//! frame's record and amends it with its drawable's reading, and keeps the
+//! `Arc` to read it; the data outlives the window. Recording never
+//! allocates after construction.
+//!
+//! The owner may also register the hub for the window's lifetime. The
+//! registry only lists the registered windows' ids
+//! ([`window_timings_sessions`]): nothing reads a hub through it yet, and
+//! kui-app's f30 test uses it only to check that its harness registers
+//! nothing.
 
 use std::sync::Arc;
 use std::time::Duration;

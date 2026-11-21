@@ -17,9 +17,10 @@
 //! its `Arc<Window>` until the thread has ended. The thread's last act
 //! wakes the host ([`UiThread::on_exit`]) once the handle reads the thread
 //! as ended, so the join on that turn ([`UiThreadHandle::join_within`])
-//! waits only for the notice to return. App exit signals every loop
-//! `SHUTDOWN` and joins each UI thread within [`UI_THREAD_EXIT_TIMEOUT`];
-//! a thread still running then is detached.
+//! waits only for the notice to return. At app exit the runner that owns
+//! the windows signals every loop `SHUTDOWN` and joins each UI thread
+//! within [`UI_THREAD_EXIT_TIMEOUT`], detaching one still running then;
+//! this crate keeps no set of threads for it.
 //!
 //! # Failure and profiling
 //!
@@ -69,9 +70,9 @@ pub struct UiThread {
     /// It may run during an unwind, so it must not panic.
     pub on_exit: Option<Box<dyn FnOnce() + Send>>,
     /// Called in place of [`Self::on_exit`] when the thread unwinds, once,
-    /// at the same point and under the same limits: the window task, with
-    /// its event receiver and its render-thread join, has dropped, and the
-    /// handle reads the thread as ended. Never called when the body
+    /// at the same point and under the same limits: the window loop, with
+    /// its event receiver, has dropped, and the handle reads the thread as
+    /// ended. Never called when the body
     /// returns. The host's notice asks the event loop to close the window
     /// (H07 cut 1), and that turn also joins the thread. A build with
     /// `panic = "abort"`, as KUI's own release profile sets, aborts instead,
@@ -104,9 +105,9 @@ impl Drop for ExitGuard {
 impl UiThread {
     /// Spawn the thread, with a [`UI_THREAD_STACK`] stack, and run `body` on
     /// it, at user-interactive QoS, marked as a
-    /// [`FramePath::Ui`](kui_types::FramePath) thread. `body` receives
-    /// whether the QoS class was set. `wake` is the slot `body`'s loop parks
-    /// on: the handle signals `SHUTDOWN` there.
+    /// [`FramePath::Ui`](kui_types::FramePath) thread; a QoS class the OS
+    /// refuses is logged once and the body runs anyway. `wake` is the slot
+    /// `body`'s loop parks on: the handle signals `SHUTDOWN` there.
     ///
     /// # Errors
     ///
@@ -114,7 +115,7 @@ impl UiThread {
     pub fn spawn_with(
         self,
         wake: Arc<WakeSlot>,
-        body: impl FnOnce(bool) + Send + 'static,
+        body: impl FnOnce() + Send + 'static,
     ) -> std::io::Result<UiThreadHandle> {
         let Self {
             name,
@@ -137,8 +138,7 @@ impl UiThread {
             let _done = done;
             // macOS applies the class to the calling thread only, so the
             // thread sets it before anything else runs.
-            let qos = kui_frame::qos::set_current_thread_user_interactive();
-            if let Err(error) = qos
+            if let Err(error) = kui_frame::qos::set_current_thread_user_interactive()
                 && error != kui_frame::qos::QosError::Unsupported
             {
                 tracing::warn!(%error, "the window's UI thread keeps its default QoS class");
@@ -146,7 +146,7 @@ impl UiThread {
             // A compile or a font-match scan on this thread is a frame-path
             // one (ADR-047 rule 5).
             kui_types::FramePath::Ui.mark_current_thread();
-            body(qos.is_ok());
+            body();
         })?;
         Ok(UiThreadHandle {
             wake,
@@ -272,7 +272,7 @@ mod tests {
     fn a_ui_thread_is_named() {
         let (tx, rx) = std_mpsc::channel();
         let handle = ui_thread("kui-ui-test")
-            .spawn_with(WakeSlot::new(), move |_| {
+            .spawn_with(WakeSlot::new(), move || {
                 let name = std::thread::current().name().map(str::to_owned);
                 tx.send(name).expect("receiver alive");
             })
@@ -285,14 +285,14 @@ mod tests {
     }
 
     /// ADR-047 rule 6: the UI thread sets user-interactive QoS itself,
-    /// before its body runs, and tells the body it did.
+    /// before its body runs.
     #[test]
     #[cfg(target_os = "macos")]
     fn a_ui_thread_runs_at_user_interactive_qos() {
         let (tx, rx) = std_mpsc::channel();
         let handle = ui_thread("kui-ui-qos-test")
-            .spawn_with(WakeSlot::new(), move |qos_ok| {
-                tx.send((qos_ok, kui_frame::qos::current_thread_is_user_interactive()))
+            .spawn_with(WakeSlot::new(), move || {
+                tx.send(kui_frame::qos::current_thread_is_user_interactive())
                     .expect("receiver alive");
             })
             .expect("spawn");
@@ -300,7 +300,7 @@ mod tests {
             handle.join_within(Duration::from_secs(2)),
             UiThreadExit::Returned
         );
-        assert_eq!(rx.recv().expect("reported"), (true, true));
+        assert!(rx.recv().expect("reported"));
     }
 
     /// ADR-047 rule 5: the window's UI thread is a frame-path thread for its
@@ -309,7 +309,7 @@ mod tests {
     fn a_ui_thread_is_marked_as_the_ui_frame_path() {
         let (tx, rx) = std_mpsc::channel();
         let handle = ui_thread("kui-ui-mark-test")
-            .spawn_with(WakeSlot::new(), move |_| {
+            .spawn_with(WakeSlot::new(), move || {
                 tx.send(kui_types::FramePath::current())
                     .expect("receiver alive");
             })
@@ -324,7 +324,7 @@ mod tests {
     #[test]
     fn a_panicking_body_joins_as_panicked() {
         let handle = ui_thread("kui-ui-panic-test")
-            .spawn_with(WakeSlot::new(), |_| {
+            .spawn_with(WakeSlot::new(), || {
                 panic!("intentional UI-thread panic for join coverage")
             })
             .expect("spawn");
@@ -339,7 +339,7 @@ mod tests {
     fn join_within_detaches_a_thread_that_does_not_stop() {
         let (release, released) = std_mpsc::channel::<()>();
         let handle = ui_thread("kui-ui-stuck-test")
-            .spawn_with(WakeSlot::new(), move |_| {
+            .spawn_with(WakeSlot::new(), move || {
                 let _ = released.recv();
             })
             .expect("spawn");
@@ -368,7 +368,7 @@ mod tests {
         assert_eq!(UI_THREAD_STACK, 8 << 20);
         let (tx, rx) = std_mpsc::channel();
         let handle = ui_thread("kui-ui-stack-test")
-            .spawn_with(WakeSlot::new(), move |_| {
+            .spawn_with(WakeSlot::new(), move || {
                 // SAFETY: both calls read the calling thread's own
                 // attributes, and the thread is alive.
                 let size = unsafe { pthread_get_stacksize_np(pthread_self()) };
@@ -421,7 +421,7 @@ mod tests {
             Notice::Death => thread.on_death = Some(reading),
         }
         let handle = thread
-            .spawn_with(WakeSlot::new(), move |_| {
+            .spawn_with(WakeSlot::new(), move || {
                 // The notice reads the handle, so the body waits until it
                 // is stored.
                 let _ = started.recv();
@@ -497,7 +497,7 @@ mod tests {
         thread.on_exit = Some(counting(&exits));
         thread.on_death = Some(counting(&deaths));
         let exit = thread
-            .spawn_with(WakeSlot::new(), move |_| body())
+            .spawn_with(WakeSlot::new(), body)
             .expect("spawn")
             .join_within(Duration::from_secs(2));
         (
@@ -530,7 +530,7 @@ mod tests {
     }
 
     /// The death notice runs after what the body owned has dropped: the
-    /// host learns of the death only once the window task's state, its
+    /// host learns of the death only once the window loop's state, its
     /// event receiver among it, is gone.
     #[test]
     fn the_death_notice_runs_after_the_body_state_dropped() {
@@ -550,7 +550,7 @@ mod tests {
         }));
         let state = State(Arc::clone(&log));
         let handle = thread
-            .spawn_with(WakeSlot::new(), move |_| {
+            .spawn_with(WakeSlot::new(), move || {
                 let _state = state;
                 panic!("intentional UI-thread panic for death-order coverage")
             })

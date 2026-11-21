@@ -1,63 +1,19 @@
-//! Process-wide allocation counter for benchmarks and frame-budget tests.
+//! The counting allocator kui-host's lib tests install (`lib.rs`), so
+//! their allocation-free checks measure real counts.
 //!
-//! [`CountingAllocator`] is a [`GlobalAlloc`] wrapper that tallies allocation
-//! and deallocation calls plus byte volumes into process-global atomics. Code
-//! that wants per-frame allocation budgets takes a [`snapshot`] before the
-//! work, another after, and subtracts (`b - a`) to get the delta.
-//!
-//! Alongside the process atomics the wrapper maintains **thread-local**
-//! mirrors of the same four counters, read through [`thread_snapshot`].
-//! Process-wide deltas are polluted by whatever other threads allocate
-//! during the interval — under a parallel test runner that makes budget
-//! assertions flaky. Thread-local deltas are exact for the calling
-//! thread, so alloc-budget tests measure precisely the work between
-//! their two snapshots.
-//!
-//! The counters are passive: they only increment when the wrapper is actually
-//! installed as the global allocator. Library consumers that do not install
-//! it pay zero cost — there is no `lazy_static`, no per-call branch, just
-//! four `static AtomicUsize` symbols (plus four const-initialized
-//! thread-local cells) that nobody touches.
-//!
-//! # Installation
-//!
-//! Crates that want allocation counts (benchmarks, frame-budget tests, dev
-//! tools) install the wrapper around any backing allocator. Use
-//! [`SystemCountingAllocator`] to wrap the platform's `System` allocator:
-//!
-//! ```rust,ignore
-//! use kui::alloc_counter::SystemCountingAllocator;
-//! use std::alloc::System;
-//!
-//! #[global_allocator]
-//! static ALLOCATOR: SystemCountingAllocator = SystemCountingAllocator::new(System);
-//! ```
-//!
-//! Installing a `GlobalAlloc` is a process-wide commitment — only one crate
-//! in the binary may install one. The framework crate intentionally does
-//! **not** install the wrapper for library consumers; downstream binaries
-//! opt in. kui's own *lib-test* binary does install it (audit E7, see
-//! `lib.rs`) so the in-tree alloc-budget assertions measure real deltas
-//! instead of passing vacuously against never-incremented counters.
-//!
-//! # Cost when installed
-//!
-//! Each `alloc` / `dealloc` call performs two `fetch_add` operations with
-//! `Ordering::Relaxed` plus two non-atomic thread-local cell increments.
-//! Measured on Apple Silicon this adds roughly 5–10 ns per allocation in
-//! the steady state, which is acceptable for development builds and
-//! benchmarks but unsuitable for shipping releases.
+//! [`CountingAllocator`] forwards to `System` and counts each thread's
+//! allocations, deallocations and bytes in thread-local cells. A check
+//! takes a [`thread_snapshot`] before the work and one after, and asks
+//! whether [`AllocSnapshot::delta_since`] [`is_zero`](AllocSnapshot::is_zero).
+//! The counts are exact for the calling thread, whatever the parallel test
+//! runner's other threads allocate. Each call adds two non-atomic cell
+//! increments.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::Cell;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use std::alloc::System;
 
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
-static DEALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
-static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
-static DEALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
-
-/// Per-thread mirror of the four process counters.
+/// One thread's counts.
 ///
 /// `Cell<usize>` has no `Drop`, and the initializer is `const`, so the
 /// `thread_local!` lowers to a plain `#[thread_local]` static: access
@@ -82,7 +38,7 @@ thread_local! {
 }
 
 #[inline]
-fn record_thread_alloc(bytes: usize) {
+fn record_alloc(bytes: usize) {
     // `try_with` is belt-and-braces: a no-Drop const-init thread-local
     // cannot be in a destroyed state, but an allocator must never panic.
     let _ = THREAD_COUNTERS.try_with(|c| {
@@ -92,7 +48,7 @@ fn record_thread_alloc(bytes: usize) {
 }
 
 #[inline]
-fn record_thread_dealloc(bytes: usize) {
+fn record_dealloc(bytes: usize) {
     let _ = THREAD_COUNTERS.try_with(|c| {
         c.deallocs.set(c.deallocs.get().wrapping_add(1));
         c.dealloc_bytes
@@ -100,143 +56,70 @@ fn record_thread_dealloc(bytes: usize) {
     });
 }
 
-/// Allocation accounting wrapper around an inner [`GlobalAlloc`].
-///
-/// Increments the global counters in [`ALLOC_COUNT`], [`DEALLOC_COUNT`],
-/// [`ALLOC_BYTES`], [`DEALLOC_BYTES`] on every alloc/dealloc call.
-pub struct CountingAllocator<A> {
-    inner: A,
-}
+/// `System`, counting each call in the calling thread's cells.
+pub struct CountingAllocator;
 
-impl<A> CountingAllocator<A> {
-    /// Construct a new wrapper around `inner`.
-    #[must_use]
-    pub const fn new(inner: A) -> Self {
-        Self { inner }
-    }
-}
-
-// SAFETY: `CountingAllocator` forwards every call to `inner` unchanged. The
-// only added work is incrementing process-global atomics with `Relaxed`
-// ordering and non-allocating thread-local cells, which cannot create or
-// destroy memory. All invariants of `GlobalAlloc` (non-null on success,
-// matching `Layout` on dealloc, etc.) are upheld by the inner allocator.
-unsafe impl<A: GlobalAlloc> GlobalAlloc for CountingAllocator<A> {
+// SAFETY: `CountingAllocator` forwards every call to `System` unchanged.
+// The only added work is incrementing non-allocating thread-local cells,
+// which cannot create or destroy memory. All invariants of `GlobalAlloc`
+// (non-null on success, matching `Layout` on dealloc, etc.) are upheld by
+// `System`.
+unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: `layout` validity is guaranteed by the caller; we forward
-        // unchanged to the inner allocator.
-        let ptr = unsafe { self.inner.alloc(layout) };
+        // unchanged to `System`.
+        let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-            ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
-            record_thread_alloc(layout.size());
+            record_alloc(layout.size());
         }
         ptr
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         // SAFETY: `ptr` and `layout` validity are guaranteed by the caller;
-        // we forward unchanged to the inner allocator.
-        unsafe { self.inner.dealloc(ptr, layout) };
-        DEALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        DEALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
-        record_thread_dealloc(layout.size());
+        // we forward unchanged to `System`.
+        unsafe { System.dealloc(ptr, layout) };
+        record_dealloc(layout.size());
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: forwarded to inner; zeroing is the inner allocator's job.
-        let ptr = unsafe { self.inner.alloc_zeroed(layout) };
+        // SAFETY: forwarded to `System`, which does the zeroing.
+        let ptr = unsafe { System.alloc_zeroed(layout) };
         if !ptr.is_null() {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-            ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
-            record_thread_alloc(layout.size());
+            record_alloc(layout.size());
         }
         ptr
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        // SAFETY: forwarded to inner. A successful realloc counts as one
+        // SAFETY: forwarded to `System`. A successful realloc counts as one
         // alloc (of the new size) and one dealloc (of the old size); a
         // failed realloc leaves the original block intact and is not
         // counted at all.
-        let new_ptr = unsafe { self.inner.realloc(ptr, layout, new_size) };
+        let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
         if !new_ptr.is_null() {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-            ALLOC_BYTES.fetch_add(new_size, Ordering::Relaxed);
-            DEALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-            DEALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
-            record_thread_alloc(new_size);
-            record_thread_dealloc(layout.size());
+            record_alloc(new_size);
+            record_dealloc(layout.size());
         }
         new_ptr
     }
 }
 
-/// Convenience alias for the platform [`System`](std::alloc::System) allocator
-/// wrapped in counting.
-pub type SystemCountingAllocator = CountingAllocator<std::alloc::System>;
-
-impl SystemCountingAllocator {
-    /// Construct a [`SystemCountingAllocator`] wrapping the platform
-    /// `System` allocator. Provided so call sites can write
-    /// `SystemCountingAllocator::system()` without naming the inner type.
-    #[must_use]
-    pub const fn system() -> Self {
-        Self::new(std::alloc::System)
-    }
-}
-
-/// Snapshot of the global allocation counters at a single point in time.
-///
-/// Subtract two snapshots (`later - earlier`) to get the delta over an
-/// interval. The fields are saturating-subtractive on `Sub` so a counter
-/// that wraps around (extremely unlikely on 64-bit) returns 0 rather than
-/// panicking.
+/// The calling thread's counts at one instant.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AllocSnapshot {
-    /// Total successful allocations recorded.
+    /// Successful allocations.
     pub allocs: usize,
-    /// Total deallocations recorded.
+    /// Deallocations.
     pub deallocs: usize,
-    /// Sum of bytes requested across successful allocations.
+    /// Bytes requested by the successful allocations.
     pub alloc_bytes: usize,
-    /// Sum of bytes returned across deallocations.
+    /// Bytes returned by the deallocations.
     pub dealloc_bytes: usize,
 }
 
 impl AllocSnapshot {
-    /// Read the current process-wide counter values.
-    #[must_use]
-    pub fn current() -> Self {
-        Self {
-            allocs: ALLOC_COUNT.load(Ordering::Relaxed),
-            deallocs: DEALLOC_COUNT.load(Ordering::Relaxed),
-            alloc_bytes: ALLOC_BYTES.load(Ordering::Relaxed),
-            dealloc_bytes: DEALLOC_BYTES.load(Ordering::Relaxed),
-        }
-    }
-
-    /// Read the calling thread's counter values.
-    ///
-    /// Deltas between two same-thread snapshots count exactly the
-    /// allocations made by this thread — concurrent allocation on other
-    /// threads (e.g. the parallel test runner) never leaks in. This is
-    /// what alloc-budget assertions should use; [`Self::current`] is for
-    /// whole-process accounting (frame metrics, benchmarks pinned to one
-    /// thread).
-    #[must_use]
-    pub fn current_thread() -> Self {
-        THREAD_COUNTERS
-            .try_with(|c| Self {
-                allocs: c.allocs.get(),
-                deallocs: c.deallocs.get(),
-                alloc_bytes: c.alloc_bytes.get(),
-                dealloc_bytes: c.dealloc_bytes.get(),
-            })
-            .unwrap_or_default()
-    }
-
-    /// Compute `self - earlier`, saturating at 0 per field.
+    /// `self - earlier`, saturating at 0 per field.
     #[must_use]
     pub const fn delta_since(self, earlier: Self) -> Self {
         Self {
@@ -247,19 +130,6 @@ impl AllocSnapshot {
         }
     }
 
-    /// Net bytes retained over the interval (`alloc_bytes - dealloc_bytes`).
-    ///
-    /// Returns `None` when more bytes were freed than allocated, indicating
-    /// the snapshot interval reclaimed memory net-positive.
-    #[must_use]
-    pub const fn net_bytes(self) -> Option<usize> {
-        if self.alloc_bytes >= self.dealloc_bytes {
-            Some(self.alloc_bytes - self.dealloc_bytes)
-        } else {
-            None
-        }
-    }
-
     /// `true` when no allocations and no deallocations were recorded.
     #[must_use]
     pub const fn is_zero(self) -> bool {
@@ -267,24 +137,17 @@ impl AllocSnapshot {
     }
 }
 
-/// Read the current global allocation counters.
-///
-/// Equivalent to [`AllocSnapshot::current`] — provided as a free function for
-/// ergonomic call sites.
-#[must_use]
-pub fn snapshot() -> AllocSnapshot {
-    AllocSnapshot::current()
-}
-
-/// Read the calling thread's allocation counters.
-///
-/// Equivalent to [`AllocSnapshot::current_thread`] — provided as a free
-/// function for ergonomic call sites. Alloc-budget tests should prefer
-/// this over [`snapshot`]: the delta is exact for the calling thread
-/// even when other test threads allocate concurrently.
+/// Read the calling thread's counts.
 #[must_use]
 pub fn thread_snapshot() -> AllocSnapshot {
-    AllocSnapshot::current_thread()
+    THREAD_COUNTERS
+        .try_with(|c| AllocSnapshot {
+            allocs: c.allocs.get(),
+            deallocs: c.deallocs.get(),
+            alloc_bytes: c.alloc_bytes.get(),
+            dealloc_bytes: c.dealloc_bytes.get(),
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -314,12 +177,7 @@ mod tests {
 
     #[test]
     fn snapshot_delta_saturates_on_wraparound() {
-        let later = AllocSnapshot {
-            allocs: 0,
-            deallocs: 0,
-            alloc_bytes: 0,
-            dealloc_bytes: 0,
-        };
+        let later = AllocSnapshot::default();
         let earlier = AllocSnapshot {
             allocs: 5,
             deallocs: 3,
@@ -352,50 +210,9 @@ mod tests {
         assert!(!one_alloc.is_zero() && !one_free.is_zero());
     }
 
-    #[test]
-    fn net_bytes_is_none_when_more_freed_than_allocated() {
-        let s = AllocSnapshot {
-            allocs: 0,
-            deallocs: 0,
-            alloc_bytes: 100,
-            dealloc_bytes: 200,
-        };
-        assert_eq!(s.net_bytes(), None);
-    }
-
-    #[test]
-    fn net_bytes_returns_difference() {
-        let s = AllocSnapshot {
-            allocs: 0,
-            deallocs: 0,
-            alloc_bytes: 200,
-            dealloc_bytes: 80,
-        };
-        assert_eq!(s.net_bytes(), Some(120));
-    }
-
-    #[test]
-    fn current_snapshot_does_not_panic() {
-        // We can't make assertions about specific values because the test
-        // runner may or may not have installed the counting allocator. We
-        // can only verify that reading the counters is callable and yields
-        // a consistent snapshot (the four counters all come from the same
-        // module-static atomics).
-        let s = AllocSnapshot::current();
-        let s2 = snapshot();
-        // Counter values are monotonically non-decreasing.
-        assert!(s2.allocs >= s.allocs);
-        assert!(s2.deallocs >= s.deallocs);
-        assert!(s2.alloc_bytes >= s.alloc_bytes);
-        assert!(s2.dealloc_bytes >= s.dealloc_bytes);
-    }
-
-    /// Sentinel for the live alloc guard (audit E7): kui's lib-test
-    /// binary installs the counting allocator (`lib.rs`), so a real heap
-    /// allocation MUST move the thread-local counters. If this test
-    /// fails, every alloc-budget assertion in the lib suite has gone
-    /// vacuous again (deltas permanently zero) — that was the pre-E7
-    /// state this sentinel exists to prevent.
+    /// The lib-test binary installs the counting allocator (`lib.rs`), so a
+    /// real heap allocation must move the counts. If this fails, every
+    /// allocation-free check in the suite passes vacuously.
     #[test]
     fn counting_allocator_is_live_in_lib_tests() {
         let before = thread_snapshot();

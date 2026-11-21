@@ -13,7 +13,7 @@
 //! of the newest input's OS time (`FrameTimings::input_newest_os`): why the
 //! event time is not the OS time, and the OS time it did not use.
 //! Events coalesced away in the per-window queue
-//! (`QueueCoalesceKey::PointerMove`) never reach the window task, so the
+//! (`QueueCoalesceKey::PointerMove`) never reach the window loop, so the
 //! *oldest consumed* input is the oldest event the task processed.
 
 use std::time::Instant;
@@ -142,10 +142,8 @@ impl InputSpan {
 
 /// Cumulative per-window input-latency histograms (bucket upper bounds in ns).
 ///
-/// `WindowTimings::commit_frame` records only `Submitted` frames. A frame
-/// displaced in the mailbox is committed as `Overwritten` and never
-/// recorded; its input is measured on the frame that displaced it, which
-/// carries it (see [`FrameTimings::input_count`]).
+/// `WindowTimings::commit_frame` records only `Submitted` frames; a skipped
+/// frame adds nothing here.
 ///
 /// Frames are recorded when they are committed, before their drawable's
 /// presented time arrives, so the presented histograms hold the

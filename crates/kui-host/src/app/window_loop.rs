@@ -463,7 +463,7 @@ where
         thread: super::ui_thread::UiThread,
     ) -> std::io::Result<super::ui_thread::UiThreadHandle> {
         let wake = Arc::clone(&self.wake);
-        thread.spawn_with(wake, move |_qos_set| self.run())
+        thread.spawn_with(wake, move || self.run())
     }
 
     /// Run until the window closes or the host signals `SHUTDOWN`.
@@ -2525,7 +2525,7 @@ mod tests {
 
     /// A display change restarts the display depth and the learned reserve:
     /// a new refresh rate (`FrameIntervalChanged`), or a new display (the
-    /// window moved, `DisplayChanged`), whose id keys the reserve.
+    /// window moved, `DisplayChanged`), whose id then keys the reserve.
     #[test]
     fn a_display_change_restarts_the_depth_and_the_reserve() {
         let mut rig = Rig::new(false);
@@ -2548,15 +2548,39 @@ mod tests {
         assert_eq!(presented.depth_estimate, None);
         assert_eq!(presented.reset_at_frame, 1, "frame 1 feeds neither");
 
+        // Frame 2's exact reading arms the reserve again, on the slots.
+        rig.pointer(1.0);
+        rig.settle();
+        for _ in 0..4 {
+            if rig.presented().len() == 2 {
+                break;
+            }
+            if rig.link.lock().armed.is_some() {
+                rig.fire_armed();
+            } else {
+                rig.tick();
+            }
+            rig.settle();
+        }
+        assert_eq!(rig.presented(), &[1, 2]);
+        let at = rig.clock.now() + PERIOD * 2;
+        rig.reading(2, at);
+        rig.settle();
+        assert!(
+            rig.window_loop.presented.reserve_armed,
+            "an exact reading after the restart arms the reserve"
+        );
+
         rig.events
             .send(WindowEvent::DisplayChanged { display: DELL })
             .expect("queued");
         rig.settle();
-        rig.paced_frame(10.0);
-        assert_eq!(rig.presented().len(), 2);
         let presented = &rig.window_loop.presented;
-        assert_eq!(presented.key.display, DELL.id);
-        assert!(!presented.reserve_armed, "the reserve follows afresh");
+        assert!(!presented.reserve_armed, "the new display restarts it");
+        assert_eq!(presented.reset_at_frame, 2, "frame 2 feeds neither");
+        rig.paced_frame(10.0);
+        assert_eq!(rig.presented().len(), 3);
+        assert_eq!(rig.window_loop.presented.key.display, DELL.id);
     }
 
     /// With `metrics`, each frame's record carries its scheduler slot.

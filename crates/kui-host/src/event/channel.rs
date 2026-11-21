@@ -467,7 +467,7 @@ pub const MOMENTUM_PHASE_HANDOFF_WINDOW: std::time::Duration = std::time::Durati
 pub enum WindowEvent {
     /// The window was resized.
     ///
-    /// The window task should resize the surface and re-render.
+    /// The window loop should resize the surface and re-render.
     Resized {
         /// New logical window size plus the current display scale.
         geometry: WindowGeometry,
@@ -475,7 +475,7 @@ pub enum WindowEvent {
 
     /// The window's scale factor changed (HiDPI changes).
     ///
-    /// The window task should update scale-dependent rendering and resize
+    /// The window loop should update scale-dependent rendering and resize
     /// the surface to the new physical size.
     ScaleFactorChanged {
         /// Preserved logical window size plus the new display scale.
@@ -491,7 +491,7 @@ pub enum WindowEvent {
     ///
     /// `occluded == true` means the window is fully covered by other
     /// windows / off-screen / minimized — the OS will not present any
-    /// frames we submit. The window task suspends rendering while
+    /// frames we submit. The window loop suspends rendering while
     /// occluded so the loop doesn't spin on `surface.get_current_texture`
     /// returning `Outdated` / `Occluded` and self-re-requesting a
     /// redraw every iteration. `occluded == false` means visibility has
@@ -522,16 +522,15 @@ pub enum WindowEvent {
 
     /// Host-only direct-wheel/OS-momentum provenance envelope.
     ///
-    /// Component handlers still receive the existing gesture or signal
-    /// payload. Exhaustive host matches must dispatch this variant through
-    /// `ViewContainer::handle_wheel_sequence_input`.
+    /// It wraps the gesture or signal payload with its provenance; the core
+    /// that handles wheel input (S9c) reads both.
     WheelSequence(WheelSequenceEvent),
 
     /// The refresh period derived from the window's monitor has changed.
     ///
     /// Sent when the window moves between monitors with different refresh
     /// rates, or when the scale factor change implies a new
-    /// `current_monitor`. The window task hands the new period to its frame
+    /// `current_monitor`. The window loop hands the new period to its frame
     /// scheduler (`kui_frame::SchedulerEvent::Period`) and its link, so the
     /// slot grid follows the display (KUI v2 V1).
     FrameIntervalChanged {
