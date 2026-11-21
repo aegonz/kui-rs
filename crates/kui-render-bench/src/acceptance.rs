@@ -708,15 +708,19 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
 /// The list scene's family.
 const LIST: &str = "ui/list";
 
+/// The list phases whose cost must follow what changed, not the list.
+pub const CROSSHAIR: [Phase; 3] = [Phase::Move, Phase::MoveFlat, Phase::Reshape];
+
 /// The list scene's acceptance summary from its paced phases: per phase,
 /// the draws at 2,000 and 200 rows (at most 24, within 2 of each other),
 /// the encode p50 at both sizes (the larger against its bar) with the
 /// per-run reference's at 2,000 rows beside it, the order-ring mismatches
-/// and the wgpu allocations per frame at both sizes; then, for each phase
-/// the 20,000-row list runs (a move, a flat move and a reshape), its
-/// encode and frame CPU p50 and its layering work per frame at 2,000 and
-/// 20,000 rows, which should match (`follows_change`: at most twice the
-/// entries walked at ten times the rows); then the cost of one
+/// and the wgpu allocations per frame at both sizes; then, for a move, a
+/// flat move and a reshape, the encode and frame CPU p50 and the layering
+/// work per frame at 2,000 and 20,000 rows (both lists run the same phases
+/// before, so the same rows and panels are on screen), which should match
+/// (`follows_change`: at most twice the entries walked at ten times the
+/// rows); then the cost of one
 /// draw, from the theme phase's layered and per-run frames (neither builds
 /// lists there, so the difference is the draws: their recording, their
 /// submit and their GPU time). It is the cost of a draw as the per-run
@@ -784,7 +788,7 @@ fn list_summary(reports: &[PhaseReport]) {
             small.wgpu_allocs_per_frame(),
         );
     }
-    for phase in ListScene::new(ListSize::Rows20k).phases() {
+    for phase in &CROSSHAIR {
         let (Some(large), Some(small)) = (
             find("20k", *phase, awake, false),
             find("2k", *phase, awake, false),
