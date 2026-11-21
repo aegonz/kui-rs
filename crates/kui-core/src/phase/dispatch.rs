@@ -87,13 +87,15 @@
 //! deadline), or at the first dispatch whose `now` reaches it
 //! ([`Phases::next_deadline`] asks for that frame), once, and no click
 //! follows it. The up, a drag, a cancel or the target's unmount disarm it.
-//! A cancel also goes to the node that handled the drag's start or the
-//! long press, when that is not the node the cancel already reached.
+//! A cancel also goes to the nodes that handled the long press and the
+//! drag's start, each node once.
 //!
 //! **The wheel latch.** A phased scroll ([`crate::input::WheelPhase`])
 //! keeps to the hit target its first event found, from its `Began`
 //! through the momentum after its fingers lift, with no hit test, so an
-//! inner scroller that slides under the pointer does not take it. The OS
+//! inner scroller that slides under the pointer does not take it, and on
+//! after the pointer leaves the window, at its last place. A sequence
+//! begun over nothing goes nowhere. The OS
 //! taking the pointer ([`Input::Cancel`]) sends that target a `Cancelled`
 //! wheel and drops the rest of the sequence, and so does the target's
 //! unmount (with no event); the next sequence begins afresh. A wheel click
@@ -109,10 +111,10 @@
 //!
 //! **Cost.** A frame with no input and no deadline due dispatches nothing.
 //! The cursor costs a call per node asked, at most the chain's depth, per
-//! dispatch and per re-test. Nothing here allocates once the chain, the scan's path, the focus and
-//! gesture paths and the index's stack have held as many entries as they
-//! hold now; the chain and the paths hold 64 from the start, and the stack
-//! 256.
+//! dispatch and per re-test. Nothing here allocates once the chain, the
+//! scan's path, the focus and gesture paths and the index's stack have
+//! held as many entries as they hold now; the chain and the paths hold 64
+//! from the start, and the stack 256.
 
 use std::time::{Duration, Instant};
 
@@ -261,12 +263,15 @@ pub(super) struct InputState {
     /// The press in progress, for its gestures.
     gesture: Option<Gesture>,
     last_click: Option<LastClick>,
-    /// The node that handled the drag's start or the long press: a cancel
-    /// reaches it too.
-    gesture_by: Option<NodeId>,
+    /// The nodes that handled the long press and the drag's start: a
+    /// cancel reaches them too.
+    long_by: Option<NodeId>,
+    drag_by: Option<NodeId>,
     /// A gesture's target and its ancestors, each at its origin.
     path: Vec<Hop>,
     latch: Latch,
+    /// Where the last wheel went, in the window.
+    wheel_at: Point,
     /// The cursor last answered ([`Phases::take_cursor`]).
     cursor: CursorIcon,
     /// It changed since the last take.
@@ -293,9 +298,11 @@ impl InputState {
             asked: None,
             gesture: None,
             last_click: None,
-            gesture_by: None,
+            long_by: None,
+            drag_by: None,
             path: Vec::with_capacity(DEPTH),
             latch: Latch::Open,
+            wheel_at: Point::ZERO,
             cursor: CursorIcon::Default,
             cursor_owed: false,
         }
@@ -370,7 +377,9 @@ impl<'a> EventCx<'a> {
         }
     }
 
-    /// Give the pointer back, when this node holds it.
+    /// Give the pointer back, when this node holds it: in a handler for a
+    /// move, a button or a wheel the captor gets. A gesture's handler
+    /// (a drag's start, a long press, a click) cannot.
     pub const fn release(&mut self) {
         self.ask = Ask::Release;
     }
@@ -447,7 +456,9 @@ impl Phases {
             return;
         }
         pending.drain(|input, text| self.one(input, text, now));
+        self.input.asked = None;
         self.fire_due(now, now);
+        self.take_asked(Stamp::at(now), now);
         self.ask_cursor();
     }
 
@@ -556,7 +567,7 @@ impl Phases {
         gesture.longed = true;
         let (target, button, at) = (gesture.target, gesture.button, gesture.at);
         let out = self.bubble(target, &Event::LongPress { button, at }, stamp, now, true);
-        self.input.gesture_by = out.by.or(self.input.gesture_by);
+        self.input.long_by = out.by;
         self.settle(out, stamp, now);
     }
 
@@ -746,9 +757,9 @@ impl Phases {
     }
 
     /// The press in progress ends without its up: [`Event::Cancel`] to the
-    /// captor, or else to the node that handled the press, and to the node
-    /// that handled its drag's start or long press; its gestures end, and
-    /// the held buttons' ups are swallowed.
+    /// captor, or else to the node that handled the press, and to the nodes
+    /// that handled its long press and its drag's start; its gestures end,
+    /// and the held buttons' ups are swallowed.
     fn cancel(&mut self, stamp: Stamp, now: Instant) {
         // A captor that unmounted hears nothing: the node that handled the
         // press does.
@@ -758,12 +769,10 @@ impl Phases {
             .captor
             .filter(|&node| table.contains(node))
             .or(self.input.pressed_by);
-        let also = self
-            .input
-            .gesture_by
-            .take()
-            .filter(|&node| Some(node) != to);
-        for node in [to, also].into_iter().flatten() {
+        let long = self.input.long_by.take().filter(|&node| Some(node) != to);
+        let drag =
+            (self.input.drag_by.take()).filter(|&node| Some(node) != to && Some(node) != long);
+        for node in [to, long, drag].into_iter().flatten() {
             let hop = Hop {
                 node,
                 origin: self.origin_of(node),
@@ -828,12 +837,19 @@ impl Phases {
     /// A wheel: to the captor, or by a hit test when it has no phase or
     /// begins a sequence, or else to its sequence's latch.
     fn wheel(&mut self, delta: Point, phase: WheelPhase, stamp: Stamp, now: Instant) {
-        let Some(at) = self.input.pointer else {
+        // A latched sequence goes on after the pointer leaves, at the last
+        // place it had: the OS sends it to the window it began in.
+        let latched = matches!(self.input.latch, Latch::To(_))
+            && phase != WheelPhase::None
+            && phase != WheelPhase::Began
+            && self.input.captor.is_none();
+        let Some(at) = (self.input.pointer).or(latched.then_some(self.input.wheel_at)) else {
             if phase.ends() {
                 self.input.latch = Latch::Open;
             }
             return;
         };
+        self.input.wheel_at = at;
         let event = Event::Wheel { at, delta, phase };
         let latch = self.input.latch;
         if self.input.captor.is_some()
@@ -846,6 +862,9 @@ impl Phases {
             if phase != WheelPhase::None && self.input.captor.is_none() {
                 self.input.latch = match out.target {
                     Some(node) if !phase.ends() => Latch::To(node),
+                    // Begun over nothing: no node that slides under the
+                    // pointer takes the rest.
+                    None if phase == WheelPhase::Began => Latch::Dropped,
                     _ => Latch::Open,
                 };
             }
@@ -881,7 +900,11 @@ impl Phases {
     /// A press's first down on `target`: its click count, and its long
     /// press armed when a node on the hover chain has `GESTURES`.
     fn arm(&mut self, button: Button, at: Point, target: Option<NodeId>, stamp: Stamp) {
-        self.input.gesture_by = None;
+        (self.input.long_by, self.input.drag_by) = (None, None);
+        if target.is_none() {
+            // A press on nothing ends the click count.
+            self.input.last_click = None;
+        }
         self.input.gesture = target.map(|target| {
             let count = self
                 .input
@@ -927,7 +950,7 @@ impl Phases {
             now,
             true,
         );
-        self.input.gesture_by = out.by.or(self.input.gesture_by);
+        self.input.drag_by = out.by;
         self.settle(out, stamp, now);
     }
 
@@ -945,9 +968,11 @@ impl Phases {
             return;
         };
         self.input.gesture = None;
-        self.input.gesture_by = None;
+        (self.input.long_by, self.input.drag_by) = (None, None);
         self.input.last_click = None;
         let target = gesture.target;
+        // While a captor still holds the pointer (another button is down)
+        // the hover chain is the one frozen at the capture.
         if gesture.dragging
             || gesture.longed
             || self.input.hover.last().map(|hop| hop.node) != Some(target)

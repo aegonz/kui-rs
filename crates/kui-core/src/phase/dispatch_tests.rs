@@ -26,7 +26,8 @@ pub(super) struct Pad {
     captures: bool,
     /// It gives the pointer back on a move.
     releases: bool,
-    /// It takes the focus on a key and in a focus event's handler.
+    /// It takes the focus on a key, on a long press and in a focus event's
+    /// handler.
     pub(super) focuses: bool,
     /// It captures on a drag's start.
     pub(super) drags: bool,
@@ -113,7 +114,7 @@ impl Body for Pad {
         if self.focuses
             && matches!(
                 event,
-                Event::Key { .. } | Event::FocusGained | Event::FocusLost
+                Event::Key { .. } | Event::FocusGained | Event::FocusLost | Event::LongPress { .. }
             )
         {
             cx.focus();
