@@ -22,9 +22,13 @@ use kui_frame::timings::FrameTimings;
 use kui_frame::{ControlFlow, FrameInfo, FrameKind, LatchPoint, Produce, SlotIndex};
 use kui_host::app::wake::WakeSlot;
 use kui_host::app::window_loop::{FrameContext, UiCore};
-use kui_host::event::WindowEvent;
+use kui_host::event::{
+    PointerMomentumEvent, PointerMomentumPhase, WheelSequenceEvent, WheelSequenceId,
+    WheelSequenceKind, WindowEvent,
+};
 use kui_host::input::{
     EventTimestamp, InputEvent, Key, KeyboardEvent, Modifiers, MouseButton, NamedKey, PhysicalKey,
+    PointerGestureEvent, PointerSignalEvent, ScrollDelta,
 };
 
 #[global_allocator]
@@ -322,8 +326,7 @@ fn the_paced_park_keeps_input_for_the_produce_point() {
 }
 
 /// A wheel and moves interleaved in one span give one move and one wheel
-/// sum (pushed into the queue directly: the wheel's translation comes
-/// later).
+/// sum (pushed into the queue directly).
 #[test]
 fn an_interleaved_wheel_and_move_give_one_and_one() {
     let mut core = Core::new(None);
@@ -352,6 +355,81 @@ fn an_interleaved_wheel_and_move_give_one_and_one() {
     let lease = core.core.lease();
     assert_eq!(*lease.state(st).unwrap().wheel.get(&lease), 8.0);
     assert_eq!(core.painted(), (3.0, 1.0));
+}
+
+fn signal(delta: ScrollDelta, at: Instant) -> PointerSignalEvent {
+    PointerSignalEvent::Scroll {
+        delta,
+        x: 10.0,
+        y: 10.0,
+        timestamp: timestamp(at),
+    }
+}
+
+fn sequence(kind: WheelSequenceKind) -> WindowEvent {
+    WindowEvent::WheelSequence(WheelSequenceEvent {
+        id: WheelSequenceId(7),
+        kind,
+    })
+}
+
+/// The host's wheel events reach the board as points: a wheel's lines at
+/// 40 points each, its pixels as they are, a trackpad's direct pan and its
+/// momentum, each sequence on the node it began over.
+#[test]
+fn the_host_wheels_reach_the_board() {
+    let mut core = Core::new(None);
+    core.event(&moved(10.0, 10.0, core.now));
+    let at = core.now;
+    let direct = |gesture| sequence(WheelSequenceKind::Direct(gesture));
+    let momentum = |phase, y| {
+        sequence(WheelSequenceKind::Momentum(PointerMomentumEvent {
+            signal: signal(ScrollDelta::Pixels { x: 0.0, y }, at),
+            phase,
+        }))
+    };
+    let events = [
+        WindowEvent::PointerSignal(signal(ScrollDelta::Lines { x: 0.0, y: 1.0 }, at)),
+        WindowEvent::PointerSignal(signal(ScrollDelta::Pixels { x: 0.0, y: 2.5 }, at)),
+        direct(PointerGestureEvent::PanZoomStart {
+            x: 10.0,
+            y: 10.0,
+            timestamp: timestamp(at),
+        }),
+        direct(PointerGestureEvent::PanZoomUpdate {
+            pan_delta: (0.0, 3.0),
+            scale_delta: 0.5,
+            x: 10.0,
+            y: 10.0,
+            timestamp: timestamp(at),
+        }),
+        direct(PointerGestureEvent::PanZoomEnd {
+            x: 10.0,
+            y: 10.0,
+            timestamp: timestamp(at),
+        }),
+        momentum(PointerMomentumPhase::Start, 1.0),
+        momentum(PointerMomentumPhase::Update, 1.0),
+        momentum(PointerMomentumPhase::End, 0.0),
+    ];
+    for event in &events {
+        core.event(event);
+    }
+    let before = core.dispatches();
+    core.build();
+    assert_eq!(
+        core.dispatches() - before,
+        8,
+        "the move, then one wheel a phase"
+    );
+    let st = core
+        .core
+        .body::<Board>(core.core.root())
+        .unwrap()
+        .st
+        .unwrap();
+    let lease = core.core.lease();
+    assert_eq!(*lease.state(st).unwrap().wheel.get(&lease), 47.5);
 }
 
 /// While covered the loop builds no frame, so input is dispatched as it

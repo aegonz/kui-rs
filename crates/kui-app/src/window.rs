@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use kui_core::cells::Changes;
-use kui_core::input::{self, Input, Pending, Point, Stamp, Text};
+use kui_core::input::{self, Input, Pending, Point, Stamp, Text, WheelPhase};
 use kui_core::node::{NodeId, NodeTable};
 use kui_core::phase::{Body, Config, Lease, Phases};
 use kui_core::visits::Visits;
@@ -12,9 +12,12 @@ use kui_frame::timings::FrameTimings;
 use kui_frame::{ControlFlow, SlotOutcome};
 use kui_host::app::wake::{WakeReason, WakeSlot};
 use kui_host::app::window_loop::{FrameContext, UiCore};
-use kui_host::event::WindowEvent;
+use kui_host::event::{PointerMomentumPhase, WheelSequenceKind, WindowEvent};
 use kui_host::graphics::surface::SurfaceFrame;
-use kui_host::input::{EventTimestamp, InputEvent, KeyboardEvent, MouseButton, NamedKey};
+use kui_host::input::{
+    EventTimestamp, InputEvent, KeyboardEvent, MouseButton, NamedKey, PointerGestureEvent,
+    PointerSignalEvent, ScrollDelta,
+};
 use kui_records::{DeltaCapacity, FrameDelta};
 use kui_render::{DeviceShared, RetainedTarget, WindowConfig, WindowRenderer};
 
@@ -196,9 +199,81 @@ const fn stamp(timestamp: &EventTimestamp) -> Stamp {
     }
 }
 
+/// Points the content moves for one line of a wheel's scroll.
+const LINE: f32 = 40.0;
+
+/// A scroll's delta in points: lines by [`LINE`], pixels as they are
+/// (logical already).
+fn scrolled(delta: ScrollDelta) -> Point {
+    match delta {
+        ScrollDelta::Lines { x, y } => Point::new(x * LINE, y * LINE),
+        #[allow(clippy::cast_possible_truncation)]
+        ScrollDelta::Pixels { x, y } => Point::new(x as f32, y as f32),
+    }
+}
+
+/// A trackpad's direct scroll in kui-core's vocabulary: its pan, by its
+/// phase. Its zoom is not a scroll and is left out.
+fn panned(gesture: &PointerGestureEvent) -> Option<Input> {
+    let (delta, phase, timestamp) = match gesture {
+        PointerGestureEvent::PanZoomStart { timestamp, .. } => {
+            (Point::ZERO, WheelPhase::Began, timestamp)
+        }
+        PointerGestureEvent::PanZoomUpdate {
+            pan_delta: (x, y),
+            timestamp,
+            ..
+        } => (Point::new(*x, *y), WheelPhase::Changed, timestamp),
+        PointerGestureEvent::PanZoomEnd { timestamp, .. } => {
+            (Point::ZERO, WheelPhase::Ended, timestamp)
+        }
+        PointerGestureEvent::PanZoomCancel { timestamp, .. } => {
+            (Point::ZERO, WheelPhase::Cancelled, timestamp)
+        }
+        _ => return None,
+    };
+    Some(Input::Wheel {
+        delta,
+        phase,
+        stamp: stamp(timestamp),
+    })
+}
+
+/// A wheel click, a trackpad scroll or its momentum, in kui-core's
+/// vocabulary.
+fn wheel(event: &WindowEvent) -> Option<Input> {
+    let (signal, phase) = match event {
+        WindowEvent::PointerSignal(signal) => (signal, WheelPhase::None),
+        WindowEvent::PointerGesture(gesture) => return panned(gesture),
+        WindowEvent::WheelSequence(sequence) => match &sequence.kind {
+            WheelSequenceKind::Direct(gesture) => return panned(gesture),
+            WheelSequenceKind::Momentum(momentum) => {
+                let phase = match momentum.phase {
+                    PointerMomentumPhase::Start => WheelPhase::MomentumBegan,
+                    PointerMomentumPhase::Update => WheelPhase::Momentum,
+                    PointerMomentumPhase::End => WheelPhase::MomentumEnded,
+                    PointerMomentumPhase::Cancel => WheelPhase::Cancelled,
+                };
+                (&momentum.signal, phase)
+            }
+        },
+        _ => return None,
+    };
+    match signal {
+        PointerSignalEvent::Scroll {
+            delta, timestamp, ..
+        } => Some(Input::Wheel {
+            delta: scrolled(*delta),
+            phase,
+            stamp: stamp(timestamp),
+        }),
+        _ => None,
+    }
+}
+
 /// Push the pointer or key input `event` carries into `pending`, in
-/// kui-core's vocabulary; false for any other event (the wheel and
-/// trackpad gestures come later).
+/// kui-core's vocabulary; false for any other event (the wheel's are
+/// [`wheel`]'s).
 fn translate(event: &InputEvent, pending: &mut Pending) -> bool {
     let input = match event {
         InputEvent::MouseMoved { x, y, timestamp } => Input::Move {
@@ -459,6 +534,16 @@ impl<T: Blit> UiCore<T> for CoreWindow {
             WindowEvent::Input(input) => {
                 if translate(input, &mut self.pending) && self.occluded {
                     self.dispatch(now);
+                }
+            }
+            WindowEvent::PointerSignal(_)
+            | WindowEvent::PointerGesture(_)
+            | WindowEvent::WheelSequence(_) => {
+                if let Some(input) = wheel(event) {
+                    self.pending.push(input);
+                    if self.occluded {
+                        self.dispatch(now);
+                    }
                 }
             }
             WindowEvent::Resized { geometry } | WindowEvent::ScaleFactorChanged { geometry } => {

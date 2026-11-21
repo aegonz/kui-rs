@@ -41,7 +41,14 @@ fn short(event: &Event<'_>) -> String {
         Event::Move { at } => format!("move {} {}", at.x, at.y),
         Event::Down { at, .. } => format!("down {} {}", at.x, at.y),
         Event::Up { at, .. } => format!("up {} {}", at.x, at.y),
-        Event::Wheel { at, delta, .. } => format!("wheel {} at {} {}", delta.y, at.x, at.y),
+        Event::Wheel {
+            at,
+            delta,
+            phase: WheelPhase::None,
+        } => format!("wheel {} at {} {}", delta.y, at.x, at.y),
+        Event::Wheel { at, delta, phase } => {
+            format!("wheel {} at {} {} {phase:?}", delta.y, at.x, at.y)
+        }
         Event::Click { at, count, .. } => format!("click {} {} x{count}", at.x, at.y),
         Event::DragStart { from, at, .. } => {
             format!("drag {} {} to {} {}", from.x, from.y, at.x, at.y)
