@@ -1,9 +1,11 @@
 //! The floors, each with a planted-failure control.
 
 use kui_app::testing::{Env, Harness};
-use kui_core::cells::{Latest, LatestTx};
+use kui_core::cells::{Latest, LatestTx, Local};
+use kui_core::inbox::{Inbox, Overflow};
 use kui_core::node::{LaneBits, MountSpec, NodeKind};
-use kui_core::phase::{Body, Config, PAINT, PaintCx, Rd, lane::Paint};
+use kui_core::phase::lane::{self, Paint};
+use kui_core::phase::{Body, BuildCx, Config, Marks, MeasureCx, PAINT, PaintCx, Rd, StateId};
 use kui_core::slots::At;
 use kui_counters::alloc::Counting;
 
@@ -61,9 +63,18 @@ impl Body for Reader {
 /// `readers` of them `Reader`s of one counter, after their first frame;
 /// with the counter and its writer.
 fn ticker(readers: usize, nodes: usize) -> (Harness, Latest<u64>, LatestTx<u64>) {
+    ticker_with(readers, nodes, Config::default())
+}
+
+/// [`ticker`] on a window with `config`, sized for the nodes.
+fn ticker_with(
+    readers: usize,
+    nodes: usize,
+    config: Config,
+) -> (Harness, Latest<u64>, LatestTx<u64>) {
     let config = Config {
         nodes: nodes + 1,
-        ..Config::default()
+        ..config
     };
     let mut harness = Harness::with_config(Env::PANEL, config, ());
     let (count, tx) = harness.latest(0);
@@ -144,21 +155,129 @@ fn clean_floor_control() {
     });
 }
 
+/// The allocation floor's state: what Measure writes, what Paint writes
+/// back, and what the inbox feeds.
+struct Wide {
+    size: Local<u64>,
+    echo: Local<u64>,
+    fed: Local<u64>,
+}
+
+/// A node of the allocation floor's scene, by its part.
+#[derive(Clone, Copy)]
+enum Part {
+    /// Reads the counter in Build.
+    Build,
+    /// Reads the counter in Measure and writes `size` (a phase write).
+    Size,
+    /// Reads `size` and `fed` in Paint and writes `echo`, which Measure
+    /// reads: deferred to the next frame.
+    Paint,
+    /// Reads `echo` in Measure.
+    Echo,
+}
+
+struct Scene {
+    st: StateId<Wide>,
+    count: Latest<u64>,
+    part: Part,
+    seen: u64,
+}
+
+impl Body for Scene {
+    fn build(&mut self, rd: &Rd<'_, lane::Build>, _cx: &mut BuildCx<'_>) {
+        if matches!(self.part, Part::Build) {
+            self.seen = rd.latest(&self.count);
+        }
+    }
+
+    fn measure(&mut self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) {
+        match self.part {
+            Part::Size => {
+                let size = rd.latest(&self.count) + 1;
+                cx.update(self.st, move |wide: &mut Wide, marks: &mut Marks| {
+                    wide.size.set(marks, size);
+                });
+            }
+            Part::Echo => self.seen = *rd.local(&rd.state(self.st).echo),
+            Part::Build | Part::Paint => {}
+        }
+    }
+
+    fn paint(&mut self, rd: &Rd<'_, Paint>, cx: &mut PaintCx<'_>) {
+        if matches!(self.part, Part::Paint) {
+            let wide = rd.state(self.st);
+            let size = *rd.local(&wide.size);
+            self.seen = size + *rd.local(&wide.fed);
+            cx.update(self.st, move |wide: &mut Wide, marks: &mut Marks| {
+                wide.echo.set(marks, size);
+            });
+        }
+    }
+}
+
+/// The allocation floor's window: four Paint readers of the counter, and
+/// a scene that builds, writes in Measure and Paint, defers a mark to the
+/// next frame (the window is not strict) and ingests an event each tick.
+/// Returns the harness, the counter and the tick.
+fn wide() -> (Harness, Latest<u64>, impl FnMut(&mut Harness)) {
+    let config = Config {
+        strict_phase_writes: false,
+        ..Config::default()
+    };
+    let (mut harness, count, tx) = ticker_with(4, 4, config);
+    let (inbox, feed) = Inbox::new(harness.core().changes(), 8, Overflow::Block);
+    let root = harness.root();
+    harness.edit(|lease| {
+        let st = lease.insert_state(|cx| Wide {
+            size: cx.local(0),
+            echo: cx.local(0),
+            fed: cx.local(0),
+        });
+        lease.own_inbox(inbox, st, |wide: &mut Wide, marks, event: &mut u64| {
+            wide.fed.set(marks, *event);
+        });
+        for part in [Part::Build, Part::Size, Part::Paint, Part::Echo] {
+            let scene = Scene {
+                st,
+                count: count.clone(),
+                part,
+                seen: 0,
+            };
+            lease
+                .mount(Some(root), At::End, MountSpec::new(NodeKind::new(2)), scene)
+                .expect("a mount");
+        }
+    });
+    harness.step();
+    let mut tick = ticks(tx);
+    let mut event = 0;
+    let tick = move |harness: &mut Harness| {
+        tick(harness);
+        event += 1;
+        feed.push(event).expect("the window owns the inbox");
+    };
+    (harness, count, tick)
+}
+
 #[test]
 fn allocation_floor() {
-    let (mut harness, _count, tx) = ticker(4, 4);
-    harness.assert_no_allocs(120, ticks(tx));
+    let (mut harness, _count, tick) = wide();
+    harness.assert_no_allocs(120, tick);
+    // The scene did what it is there for: the last frame deferred Echo's
+    // Measure to the next.
+    assert!(harness.core().phases().wants_frame());
 }
 
 /// Planted: a Paint that allocates.
 #[test]
 #[should_panic(expected = "allocation floor")]
 fn allocation_floor_control() {
-    let (mut harness, count, tx) = ticker(4, 4);
+    let (mut harness, count, tick) = wide();
     let mut reader = Reader::new(count);
     reader.allocates = true;
     mount(&mut harness, reader);
-    harness.assert_no_allocs(120, ticks(tx));
+    harness.assert_no_allocs(120, tick);
 }
 
 /// A steady tick writes no edge: 31 readers re-run, their reads unchanged.

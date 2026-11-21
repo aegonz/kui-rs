@@ -49,7 +49,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use cells::Changes;
 use cells::latest::Latest;
 use cells::shared::Shared;
-use inbox::{Budget, Inbox, Overflow};
+use inbox::{Budget, Closed, Inbox, Overflow};
 use loom::sync::atomic::AtomicBool;
 use loom::thread;
 
@@ -425,6 +425,39 @@ fn an_inbox_is_marked_until_its_events_are_drained_one_producer() {
 #[test]
 fn an_inbox_is_marked_until_its_events_are_drained_two_producers() {
     inbox_mark_model(2);
+}
+
+/// A producer pushes while the UI thread drops the inbox's end (a removed
+/// state's inbox): the push lands before the close or gets its event
+/// back, the inbox stays closed, and its id is freed exactly once, while
+/// the producer still holds its end, and not again when it lets go. A
+/// push past the closed check may mark the freed id: the one spurious
+/// change an id allows.
+#[test]
+fn a_push_racing_the_inbox_drop_frees_the_id_once() {
+    loom::model(|| {
+        let (changes, _) = counted_changes();
+        let (inbox, tx) = Inbox::new(&changes, 4, Overflow::Block);
+        let id = inbox.id().index() as u32;
+        let producer = thread::spawn(move || {
+            let pushed = tx.push(1_u32);
+            (pushed, tx)
+        });
+        drop(inbox);
+        let (pushed, tx) = producer.join().expect("producer");
+        assert!(matches!(pushed, Ok(()) | Err(Closed(1))), "{pushed:?}");
+        assert_eq!(tx.push(2), Err(Closed(2)), "closed for good");
+        let freed = |changes: &Changes| {
+            changes
+                .free_ids()
+                .iter()
+                .filter(|&&free| free == id)
+                .count()
+        };
+        assert_eq!(freed(&changes), 1, "freed once, the producer holding on");
+        drop(tx);
+        assert_eq!(freed(&changes), 1, "and not again when it lets go");
+    });
 }
 
 /// The pairing for one cell shape: a cell made for windows A and B, read

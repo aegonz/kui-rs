@@ -11,8 +11,9 @@
 //! **The frame** ([`Phases::frame`]):
 //! 1. the one drain ([`Rows::take`]): cell rows captured; an inbox's
 //!    id queues its owner's ingest, a value cell's id joins the marks;
-//! 2. ingest, in registration order, within [`Config::ingest`]; its local
-//!    edits join the marks;
+//! 2. ingest, within [`Config::ingest`], each frame starting past the
+//!    inbox that went first in the last frame with two or more due (so
+//!    saturated inboxes take turns); its local edits join the marks;
 //! 3. propagation: each mark walks its readers and sets their lane bits
 //!    and work lists;
 //! 4. Build (shallowest first), Measure (deepest first), Place, Paint and
@@ -20,13 +21,17 @@
 //!    writes and propagates them. A write that marks a lane already run
 //!    is deferred to the next frame ([`Frame::deferred`]), and stops a
 //!    debug build unless [`Config::strict_phase_writes`] is off; a later
-//!    stage runs such a write in the same frame instead;
+//!    stage runs such a write in the same frame instead. A node builds
+//!    once a frame: a second Build mark (a `BuildCx::dirty` of a node
+//!    that built) is deferred the same way, so nodes that dirty each
+//!    other end the frame;
 //! 5. Semantics, while assistive technology is on
 //!    ([`Phases::set_semantics`]); otherwise its marks drop.
 //!
 //! **Outside the frame** a [`Lease`] edits the window: states, nodes,
 //! queued-ingest inboxes, and untracked reads (`get`). No writer context
-//! holds one, so phase code cannot read a cell untracked.
+//! holds one, so phase code cannot read a cell untracked. Removing a state
+//! drops the inboxes it owns: each is closed and its id freed.
 //!
 //! **Demand** ([`Phases::pending_class`]): the class of the work waiting,
 //! from the pending sources' lane summaries, for the scheduler's latch
@@ -59,7 +64,7 @@ use crate::slots::At;
 use crate::visits::Visits;
 use cx::{Log, Queue};
 use edges::{Edges, Fwd, LANES, OVERLAY_PAINT, OVERLAY_PROPS};
-use state::States;
+use state::{StateKey, States};
 
 /// The lanes, as types: a reader's lane is its [`Rd`]'s.
 pub mod lane {
@@ -138,7 +143,8 @@ pub struct Config {
     /// [`Budget::events`].
     pub ingest: Budget,
     /// Stop a debug build at a phase write that marks a lane already run
-    /// this frame (it is deferred to the next frame either way).
+    /// this frame, or at a second Build of a node in one frame. Either
+    /// way, the mark is deferred to the next frame.
     pub strict_phase_writes: bool,
 }
 
@@ -211,8 +217,8 @@ impl Body for () {}
 pub struct Frame {
     /// Paint or Props ran, or the frame was FULL: it shows something new.
     pub shown: bool,
-    /// Lane marks deferred to the next frame by writes into lanes already
-    /// run.
+    /// Lane marks deferred to the next frame: writes into lanes already
+    /// run, and second Builds of nodes that built this frame.
     pub deferred: usize,
 }
 
@@ -255,11 +261,25 @@ impl Work {
     }
 }
 
-/// The node table, each node's body and rect, and the work lists.
+/// The Builds a node may run in one frame (F-153). F-132's one bounded
+/// re-entry for layout-dependent builds would make it 2.
+const BUILDS_PER_FRAME: u8 = 1;
+
+/// When a node last built: the frame's number (0: never) and its entry in
+/// that frame, from 1.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Built {
+    frame: u32,
+    entry: u8,
+}
+
+/// The node table, each node's body, rect and Build stamp, and the work
+/// lists.
 pub(crate) struct Tree {
     table: NodeTable,
     bodies: Vec<Option<Box<dyn Body>>>,
     rects: Vec<[f32; 4]>,
+    built: Vec<Built>,
     work: Work,
 }
 
@@ -289,9 +309,12 @@ impl Tree {
         if self.bodies.len() <= index {
             self.bodies.resize_with(index + 1, || None);
             self.rects.resize(index + 1, [0.0; 4]);
+            self.built.resize(index + 1, Built::default());
         }
         self.bodies[index] = Some(body);
         self.rects[index] = [0.0; 4];
+        // A new node in a reused slot has not built.
+        self.built[index] = Built::default();
         self.dirty_all(node, LaneBits::from_bits(0b1_1111));
         Ok(node)
     }
@@ -344,6 +367,10 @@ impl Tree {
 /// An inbox a state owns: drained by the frame's ingest into the state.
 trait Ingest: Send {
     fn drain(&mut self, budget: Budget, states: &mut States, marks: &mut Marks) -> usize;
+    /// The state that owns it.
+    fn owner(&self) -> StateKey;
+    /// Its id in the window's change set.
+    fn id(&self) -> CellId;
 }
 
 struct Owned<E, S> {
@@ -365,12 +392,23 @@ impl<E: Send + 'static, S: Send + 'static> Ingest for Owned<E, S> {
             None => self.inbox.drain(budget, |_| {}).applied,
         }
     }
+
+    fn owner(&self) -> StateKey {
+        self.state.key()
+    }
+
+    fn id(&self) -> CellId {
+        self.inbox.id()
+    }
 }
 
-/// The inboxes states own, in registration order.
+/// The inboxes states own, by slot: a removed state's slots are empty
+/// until an inbox takes them again.
 #[derive(Default)]
 struct Inboxes {
-    owned: Vec<Box<dyn Ingest>>,
+    owned: Vec<Option<Box<dyn Ingest>>>,
+    /// The empty slots.
+    free: Vec<u32>,
     /// Each inbox's demand: the summaries of the sources its ingests have
     /// marked, gathered (`None`, read as Structural, until one marks a
     /// source someone reads).
@@ -379,12 +417,67 @@ struct Inboxes {
     by_id: Vec<u32>,
     /// Inboxes with events this frame.
     due: Vec<u32>,
+    /// The inbox that went first in the last frame with two or more due:
+    /// the next such frame starts past it.
+    first: Option<u32>,
 }
 
 impl Inboxes {
     fn of(&self, id: CellId) -> Option<usize> {
         let at = *self.by_id.get(id.index())?;
         (at != u32::MAX).then_some(at as usize)
+    }
+
+    /// Order `due` for this frame's ingest: sorted, then turned to start
+    /// past the inbox that went first in the last frame with two or more
+    /// due, so inboxes the budget cannot all serve take turns at going
+    /// first (F-151). A frame with one due leaves the turn as it was.
+    fn order_due(&mut self) {
+        self.due.sort_unstable();
+        if self.due.len() < 2 {
+            return;
+        }
+        let start = self.first.map_or(0, |first| {
+            let past = self.due.partition_point(|&inbox| inbox <= first);
+            if past == self.due.len() { 0 } else { past }
+        });
+        self.due.rotate_left(start);
+        self.first = Some(self.due[0]);
+    }
+
+    /// Give `inbox` a slot, an empty one first.
+    fn insert(&mut self, inbox: Box<dyn Ingest>) {
+        let id = inbox.id().index();
+        let slot = match self.free.pop() {
+            Some(slot) => {
+                self.owned[slot as usize] = Some(inbox);
+                self.class[slot as usize] = None;
+                slot
+            }
+            None => {
+                self.owned.push(Some(inbox));
+                self.class.push(None);
+                u32::try_from(self.owned.len() - 1).expect("fewer than 2^32 inboxes")
+            }
+        };
+        self.by_id[id] = slot;
+    }
+
+    /// Drop the inboxes `owner` owns: each is closed, so its producers get
+    /// their events back, and its id is freed. O(inboxes).
+    fn remove(&mut self, owner: StateKey) {
+        for (slot, entry) in self.owned.iter_mut().enumerate() {
+            if entry.as_ref().is_some_and(|inbox| inbox.owner() == owner)
+                && let Some(inbox) = entry.take()
+            {
+                // Unrouted before the id is freed: a cell may take the id
+                // as soon as it is.
+                self.by_id[inbox.id().index()] = u32::MAX;
+                self.class[slot] = None;
+                self.free.push(slot as u32);
+                drop(inbox);
+            }
+        }
     }
 }
 
@@ -410,6 +503,8 @@ pub struct Phases {
     /// The propagation's number, for the edges' walk-once stamps (0:
     /// never walked).
     pass: u32,
+    /// The frame's number, for the Build stamps (0: never built).
+    number: u32,
     visits: Visits,
     root: NodeId,
     semantics: bool,
@@ -432,6 +527,7 @@ impl Phases {
             table: NodeTable::with_capacity(config.nodes, config.rows),
             bodies: Vec::with_capacity(config.nodes),
             rects: Vec::with_capacity(config.nodes),
+            built: Vec::with_capacity(config.nodes),
             work: Work::default(),
         };
         let root = tree
@@ -459,6 +555,7 @@ impl Phases {
             changed: Vec::with_capacity(capacity),
             deferred: Vec::new(),
             pass: 0,
+            number: 0,
             visits: Visits::ZERO,
             root,
             semantics: false,
@@ -574,6 +671,12 @@ impl Phases {
     /// One frame. See the module doc. `full`: every node paints and
     /// writes its props (a FULL delta).
     pub fn frame(&mut self, full: bool, delta: &mut FrameDelta) -> Frame {
+        self.number = self.number.wrapping_add(1);
+        if self.number == 0 {
+            // Wrapped: no stamp may name a frame to come.
+            self.tree.built.fill(Built::default());
+            self.number = 1;
+        }
         let Tree { table, work, .. } = &mut self.tree;
         for (node, lane) in self.deferred.drain(..) {
             dirty(table, work, node, lane);
@@ -634,11 +737,14 @@ impl Phases {
                 None => marks.push(id.index() as u32),
             }
         }
-        inboxes.due.sort_unstable();
+        inboxes.order_due();
         let mut budget = config.ingest;
         for &inbox in &inboxes.due {
+            let Some(owned) = inboxes.owned[inbox as usize].as_mut() else {
+                continue;
+            };
             let from = marks.begin();
-            let applied = inboxes.owned[inbox as usize].drain(budget, states, marks);
+            let applied = owned.drain(budget, states, marks);
             budget = budget.after(applied);
             // The class predicts the next ingest's work, so it gathers
             // every ingest's lanes; one that marked nothing (no budget
@@ -712,6 +818,9 @@ impl Phases {
             };
             lanes.remove(bit);
             let index = node.index() as usize;
+            if lane == BUILD && !self.enter_build(node) {
+                continue;
+            }
             let Some(mut body) = self.tree.bodies[index].take() else {
                 continue;
             };
@@ -725,6 +834,32 @@ impl Phases {
             }
         }
         ran
+    }
+
+    /// Stamp `node`'s Build in this frame; false, and the mark deferred to
+    /// the next frame, when it has run its Builds this frame already
+    /// (F-153).
+    fn enter_build(&mut self, node: NodeId) -> bool {
+        let built = &mut self.tree.built[node.index() as usize];
+        let entry = if built.frame == self.number {
+            built.entry
+        } else {
+            0
+        };
+        if entry < BUILDS_PER_FRAME {
+            *built = Built {
+                frame: self.number,
+                entry: entry + 1,
+            };
+            return true;
+        }
+        assert!(
+            !(cfg!(debug_assertions) && self.config.strict_phase_writes),
+            "Build of {node:?} was marked again after it built this frame; it builds next frame \
+             (Config::strict_phase_writes)"
+        );
+        self.deferred.push((node, BUILD));
+        false
     }
 
     /// One reader call.
@@ -854,9 +989,17 @@ impl Lease<'_> {
         self.phases.states.insert(make)
     }
 
-    /// Remove a state; its locals' ids are free to reuse.
-    pub fn remove_state<S: Send + 'static>(&mut self, id: StateId<S>) -> Option<S> {
-        self.phases.states.remove(id)
+    /// Remove a state and drop it, with the inboxes it owns (each closed,
+    /// its id freed); its locals' ids are free to reuse. Returns whether
+    /// it existed. The state is dropped, not handed back, so no local
+    /// whose id was freed can move into another state.
+    pub fn remove_state<S: Send + 'static>(&mut self, id: StateId<S>) -> bool {
+        let phases = &mut *self.phases;
+        if !phases.states.remove(id) {
+            return false;
+        }
+        phases.inboxes.remove(id.key());
+        true
     }
 
     /// The state `id`.
@@ -939,7 +1082,7 @@ impl Lease<'_> {
 
     /// Give state `state` the inbox `inbox`: each frame's ingest drains it
     /// into the state through `apply`, whose local edits mark their
-    /// readers.
+    /// readers. Removing the state drops the inbox.
     ///
     /// # Panics
     ///
@@ -954,14 +1097,11 @@ impl Lease<'_> {
             inbox.is_in(self.phases.changes()),
             "a window owns only its own inboxes"
         );
-        let inboxes = &mut self.phases.inboxes;
-        inboxes.by_id[inbox.id().index()] = inboxes.owned.len() as u32;
-        inboxes.owned.push(Box::new(Owned {
+        self.phases.inboxes.insert(Box::new(Owned {
             inbox,
             state,
             apply,
         }));
-        inboxes.class.push(None);
     }
 }
 

@@ -31,11 +31,21 @@ impl<S> PartialEq for StateId<S> {
 
 impl<S> Eq for StateId<S> {}
 
+impl<S> StateId<S> {
+    /// The state's slot, whatever its type.
+    pub(crate) const fn key(self) -> StateKey {
+        self.handle
+    }
+}
+
 impl<S> fmt::Debug for StateId<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "StateId({:?})", self.handle)
     }
 }
+
+/// A state's slot, whatever its type ([`StateId::key`]).
+pub(crate) type StateKey = Handle<StateBox>;
 
 /// A state's value and the source ids of the locals made with it.
 pub(crate) struct StateBox {
@@ -112,12 +122,17 @@ impl States {
         }
     }
 
-    /// Remove a state; its locals' ids are free to reuse.
-    pub(crate) fn remove<S: Send + 'static>(&mut self, id: StateId<S>) -> Option<S> {
-        self.get(id)?;
-        let state = self.slab.remove(id.handle)?;
+    /// Remove a state and drop it; its locals' ids are free to reuse.
+    /// Returns whether it existed.
+    pub(crate) fn remove<S: Send + 'static>(&mut self, id: StateId<S>) -> bool {
+        if self.get(id).is_none() {
+            return false;
+        }
+        let Some(state) = self.slab.remove(id.handle) else {
+            return false;
+        };
         self.sources.free.extend(state.locals);
-        state.value.downcast().ok().map(|value| *value)
+        true
     }
 
     pub(crate) fn get<S: Send + 'static>(&self, id: StateId<S>) -> Option<&S> {
