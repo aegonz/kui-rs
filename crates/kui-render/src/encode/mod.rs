@@ -8,8 +8,8 @@
 //!   structure or a layer changed. When only entries' first records or
 //!   counts changed, the lists are patched in place where they have room
 //!   (counted `order_patches`); a frame they have no room for builds them
-//!   again with slack (counted `order_relayouts`). Theme, scroll and tick
-//!   frames build nothing.
+//!   again with slack, or exactly when slack would not help (counted
+//!   `order_relayouts`). Theme, scroll and tick frames build nothing.
 //! - **The order ring** ([`Encoder::ring_write`]): rebuilt lists go to one
 //!   of three regions of the ring slab, each tagged with the last
 //!   submission that reads it. The region is one no running submission
@@ -37,7 +37,7 @@ mod timer;
 pub(crate) use timer::GpuTimer;
 
 use layers::{LayerInput, LayerReport, Layering};
-use lists::{Item, Lists};
+use lists::{Item, Lists, Patch};
 
 use crate::gpu::Pass;
 use crate::kinds::Kinds;
@@ -74,11 +74,13 @@ pub struct EncodeStats {
     /// records or counts changed, and the lists had room for them.
     pub order_patches: u64,
     /// Frames whose entries' addresses alone changed, and the lists were
-    /// built again with slack: built without it (after a structural or
-    /// layer change), an entry with no span (it held no records, or was in
-    /// a direct unit), a segment's records of a kind reaching `DIRECT_MIN`,
-    /// a grow with no spare slot in reach, a list left more than half
-    /// spare, or more changed entries than a frame notes.
+    /// built again. With slack when they were built without it (after a
+    /// structural or layer change), an entry had no span (it held no
+    /// records, or was in a direct unit), a grow found no spare slot in
+    /// reach or a list was left more than half spare. Exactly when a
+    /// changed entry's segment held `DIRECT_MIN` records of its kind (no
+    /// slack lets such a frame patch), or more entries changed than a
+    /// frame notes.
     pub order_relayouts: u64,
     /// Patched frames whose list went whole to another region because the
     /// GPU read its own: the list was short and a region was free, or its
@@ -319,23 +321,26 @@ impl Encoder {
             return prepared;
         }
         // Only entries' first records or counts changed: patched in place
-        // where the lists have room, else built again with slack.
-        let addresses_only = !(changes.structure || prepared.layers.changed || self.stale);
-        if addresses_only {
-            if store
-                .readdressed()
-                .is_some_and(|changed| self.lists.patch(store.painter(), changed, self.direct_min))
-            {
+        // where the lists have room, else built again (with slack, unless
+        // no slack would let such a frame patch). Past the changes the
+        // store notes, built exactly.
+        let mut spans = false;
+        if !(changes.structure || prepared.layers.changed || self.stale) {
+            let patch = store.readdressed().map_or(Patch::Exact, |changed| {
+                self.lists.patch(store.painter(), changed, self.direct_min)
+            });
+            if patch == Patch::Done {
                 prepared.patched = true;
                 self.stats.order_patches += 1;
                 return prepared;
             }
             self.stats.order_relayouts += 1;
+            spans = patch == Patch::Spans;
         }
         self.stale = false;
         prepared.rebuilt = true;
         self.stats.list_builds += 1;
-        self.build(store.painter(), true, addresses_only);
+        self.build(store.painter(), true, spans);
         prepared
     }
 

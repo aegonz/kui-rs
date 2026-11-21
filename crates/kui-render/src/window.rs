@@ -267,7 +267,8 @@ pub struct FrameReport {
     pub frame: u64,
     /// Draw calls.
     pub draws: u32,
-    /// Instances drawn.
+    /// Instances drawn, the order lists' spare slots included
+    /// (`spare_slots`).
     pub instances: u32,
     /// Frame-globals bytes written (when the target size changed).
     pub globals_bytes: u64,
