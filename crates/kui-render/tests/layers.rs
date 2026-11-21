@@ -34,6 +34,9 @@ struct Scene {
     live: Vec<bool>,
     rows: Vec<RowLocal>,
     palette: Vec<PaletteEntry>,
+    /// The last segments, the list: [`Scene::relist`] lays them out as
+    /// flush rows.
+    list: usize,
 }
 
 /// Row `index` as a parent; the scenes' indices are all small.
@@ -196,6 +199,59 @@ impl Scene {
             palette: (0..PALETTE)
                 .map(|_| PaletteEntry::from_color(color(rng)))
                 .collect(),
+            list: 0,
+        }
+    }
+
+    /// The list's segments laid out again as flush rows on one random row,
+    /// each sharing its top edge's value with the row above: a snapped
+    /// background, a line and a snapped bordered quad over it (now and
+    /// then the background and the border as one run, or a rounded
+    /// border), with heights from under a pixel to many. The list's keys
+    /// follow one another from a random start. Every list segment is
+    /// written, and live.
+    fn relist(&mut self, rng: &mut Rng, delta: &mut FrameDelta) {
+        const HEIGHTS: [f32; 10] = [0.3, 0.6, 0.95, 1.0, 1.02, 1.5, 2.0, 3.7, 8.25, 12.0];
+        let rows = self.row_count();
+        let row = RowIndex::new(rng.below(u64::from(rows)) as u32).expect("small");
+        let x0 = rng.unit() * 40.0 - 10.0;
+        let x1 = x0 + 6.0 + rng.unit() * 120.0;
+        let mut y = rng.unit() * 60.0 - 10.0;
+        let base = rng.below(1000);
+        let first = self.segments.len() - self.list;
+        for (at, index) in (first..self.segments.len()).enumerate() {
+            let height = HEIGHTS[rng.below(HEIGHTS.len() as u64) as usize];
+            let next = y + height;
+            let rect = [x0, y, x1, next];
+            let background = QuadRec::new(rect, paint(rng), row).with_common_flags(flags::SNAP);
+            let mut border = QuadRec::new(rect, Paint::Literal(Color::rgba(0, 0, 0, 0)), row)
+                .with_border(
+                    Paint::Literal(color(rng)),
+                    [0.5, 1.0, 2.0][rng.below(3) as usize],
+                )
+                .with_common_flags(flags::SNAP);
+            if rng.below(8) == 0 {
+                border = border.with_radii([1.0; 4]);
+            }
+            let mid = (y + next) * 0.5;
+            let line = LineRec::new([x0 + 2.0, mid], [x1 - 2.0, mid], 0.75, paint(rng), row)
+                .with_cap(LineCap::Butt);
+            self.segments[index] = if rng.below(4) == 0 {
+                vec![
+                    Stretch::Quads(vec![background, border]),
+                    Stretch::Lines(vec![line]),
+                ]
+            } else {
+                vec![
+                    Stretch::Quads(vec![background]),
+                    Stretch::Lines(vec![line]),
+                    Stretch::Quads(vec![border]),
+                ]
+            };
+            self.live[index] = true;
+            self.keys[index] = base + at as u64;
+            self.write(delta, index);
+            y = next;
         }
     }
 
@@ -365,6 +421,7 @@ impl Scene {
                     .write_palette(slot as u16, &self.palette[slot..=slot])
                     .expect("fits");
             }
+            9 | 10 if self.list > 0 => self.relist(rng, delta),
             _ => {}
         }
     }
@@ -394,7 +451,9 @@ fn drawn(delta: &FrameDelta, config: WindowConfig, mode: EncodeMode) -> (Vec<u8>
 /// Frames of random edits drawn by the layered lists equal, pixel for
 /// pixel, the per-run reference fed the same deltas: overlapping
 /// translucent quads and lines of both kinds in nested containers, scrolls
-/// with viewports, a turned container, effects, key edits and removals.
+/// with viewports, a turned container, effects, key edits and removals,
+/// and a list of flush rows (laid out again now and then on another row,
+/// at fractional offsets and scales), whose exact runs layer apart.
 #[test]
 fn layered_equals_per_run() {
     for seed in [0x5851_f42d_4c95_7f2d, 1, 2] {
@@ -405,11 +464,14 @@ fn layered_equals_per_run() {
 fn layered_equals_per_run_from(seed: u64) {
     const FRAMES: u32 = 1000;
     let shared = common::shared();
+    const LIST: usize = 12;
     let mut rng = Rng(seed);
-    let mut scene = Scene::new(mixed_rows(), 40, &mut rng);
+    let mut scene = Scene::new(mixed_rows(), 40 + LIST, &mut rng);
+    scene.list = LIST;
     for index in 0..scene.segments.len() {
         scene.refill(&mut rng, index);
     }
+    scene.relist(&mut rng, &mut FrameDelta::new());
     let (mut layered, layered_target) = new_window(config(), EncodeMode::Layered);
     let (mut reference, reference_target) = new_window(config(), EncodeMode::PerRun);
     let mut delta = scene.full();
@@ -466,6 +528,299 @@ fn layered_equals_per_run_from(seed: u64) {
     );
     assert_eq!(counters.encode.order_overflows, 0);
     assert_eq!(counters.store.not_drawn, 0);
+}
+
+/// Shared edges that land on a half device pixel: (scale, top, edge,
+/// bottom) of two rows, in local units, at a translation that puts the
+/// edge within a few ulps of 100.5 device pixels. At each, centre plus or
+/// minus the half extent (the snap before F-143) rounds the edge to 101 for
+/// the upper row and to 100 for the lower one at one of the translations
+/// below, so both drew pixel row 100. The values are exact f32s from a
+/// search that emulates the shader's f32 steps: a neighbour a few ulps away
+/// can round both rows alike.
+const HALF_PIXEL_EDGES: [(f32, f32, f32, f32); 4] = [
+    (1.1, 30.55, 40.274_998, 49.324_997),
+    (1.1, 33.3, 43.149_998, 57.074_997),
+    (1.25, 24.8, 33.399_998, 62.324_997),
+    (2.0, 73.55, 80.15, 108.700_005),
+];
+
+/// The translations that put `edge` at `scale` within `ULPS` ulps of 100.5.
+fn half_pixel_shifts(scale: f32, edge: f32) -> impl Iterator<Item = f32> {
+    const ULPS: i32 = 4;
+    let centre = 100.5 - scale * edge;
+    (-ULPS..=ULPS).map(move |ulps| f32::from_bits((centre.to_bits() as i32 + ulps) as u32))
+}
+
+/// The snap before F-143 (`quad.wgsl`'s centre plus or minus the half
+/// extent, in its f32 steps) of `[y0, y1]` under `scale` and `dy`.
+fn old_snap(scale: f32, dy: f32, y0: f32, y1: f32) -> (f32, f32) {
+    let device = |y: f32| 0.0 * 0.0 + scale * y + dy;
+    let centre = device((y0 + y1) * 0.5);
+    let half = (y1 - y0) * 0.5 * scale;
+    ((centre - half + 0.5).floor(), (centre + half + 0.5).floor())
+}
+
+/// Two flush rows of the list's shape on row 0: each a snapped opaque
+/// background, a line and a snapped translucent border, the second's top
+/// the first's bottom.
+fn flush_segments([top, edge, bottom]: [f32; 3]) -> Vec<Vec<Stretch>> {
+    let fills = [Color::rgb(30, 90, 200), Color::rgb(250, 200, 10)];
+    let borders = [Color::rgba(200, 40, 40, 150), Color::rgba(40, 200, 90, 150)];
+    let row = RowIndex::ZERO;
+    [[top, edge], [edge, bottom]]
+        .into_iter()
+        .enumerate()
+        .map(|(index, [y0, y1])| {
+            let rect = [10.3, y0, 140.7, y1];
+            let background = QuadRec::new(rect, Paint::Literal(fills[index]), row)
+                .with_common_flags(flags::SNAP);
+            let mid = (y0 + y1) * 0.5;
+            let line = LineRec::new(
+                [16.0, mid],
+                [130.0, mid],
+                1.0,
+                Paint::Literal(Color::rgb(20, 20, 20)),
+                row,
+            )
+            .with_cap(LineCap::Butt);
+            let border = QuadRec::new(rect, Paint::Literal(Color::rgba(0, 0, 0, 0)), row)
+                .with_border(Paint::Literal(borders[index]), 2.0)
+                .with_common_flags(flags::SNAP);
+            vec![
+                Stretch::Quads(vec![background]),
+                Stretch::Lines(vec![line]),
+                Stretch::Quads(vec![border]),
+            ]
+        })
+        .collect()
+}
+
+/// [`flush_segments`] on `root`, live, in a scene of two segments.
+fn flush_scene(root: RowLocal, edges: [f32; 3]) -> Scene {
+    let mut scene = Scene::new(vec![root], 2, &mut Rng(17));
+    scene.segments = flush_segments(edges);
+    scene.live.fill(true);
+    scene
+}
+
+/// [`flush_segments`] on a root row at `scale`, shifted by `dy`, as a FULL
+/// delta.
+fn flush_pair(scale: f32, dy: f32, edges: [f32; 3]) -> FrameDelta {
+    flush_scene(common::root_row(scale, 0.37, dy), edges).full()
+}
+
+/// `delta` applied to `window` and drawn: its draws match a new window's
+/// for `scene` (the layering computed from nothing), and its pixels the
+/// per-run reference's. The frame's draws.
+fn checked(
+    window: &mut WindowRenderer,
+    target: &RetainedTarget,
+    scene: &Scene,
+    delta: &FrameDelta,
+    what: &str,
+) -> u32 {
+    window.apply(delta);
+    let draws = window.render_full(target).draws;
+    let (_, fresh) = drawn(&scene.full(), config(), EncodeMode::Layered);
+    assert_eq!(draws, fresh.draws, "{what}: a new window's draws");
+    let (expected, _) = drawn(&scene.full(), config(), EncodeMode::PerRun);
+    let pixels = target.read_pixels(&common::shared());
+    assert_eq!(differing(&pixels, &expected), 0, "{what}");
+    draws
+}
+
+/// Two flush rows on a root row that turns off the axes and back: their
+/// runs stop being exact and are layered again, then are exact again,
+/// though the row's turn moves no footprint in its own units (F-143).
+#[test]
+fn a_row_that_turns_off_the_axes_layers_its_runs_again() {
+    let turned = |degrees: f32| common::turned_row(1.0, 1.0, degrees, 20.0, 10.3);
+    let mut scene = flush_scene(turned(0.0), [30.0, 42.5, 55.0]);
+    let (mut window, target) = new_window(config(), EncodeMode::Layered);
+    let mut draws = vec![checked(
+        &mut window,
+        &target,
+        &scene,
+        &scene.full(),
+        "on the axes",
+    )];
+    for degrees in [12.0, 0.0] {
+        scene.rows[0] = turned(degrees);
+        let mut delta = FrameDelta::new();
+        scene.write_row(&mut delta, 0);
+        let what = format!("turned {degrees} degrees");
+        draws.push(checked(&mut window, &target, &scene, &delta, &what));
+    }
+    // The positive control: on the axes the rows share layers; turned,
+    // they chain.
+    assert_eq!(draws[0], 3);
+    assert!(draws[1] > draws[0], "{draws:?}");
+    assert_eq!(draws[2], draws[0], "{draws:?}");
+}
+
+/// A snapped background that gains rounded corners keeps its bounds, row,
+/// kind and pad, and loses only its run flags: it is exact no longer, and
+/// is layered again over the border of the row above (F-143).
+#[test]
+fn a_quad_that_gains_radii_is_layered_again() {
+    let mut scene = flush_scene(common::root_row(1.0, 0.0, 10.3), [30.0, 42.5, 55.0]);
+    let (mut window, target) = new_window(config(), EncodeMode::Layered);
+    let before = checked(&mut window, &target, &scene, &scene.full(), "plain");
+    let Stretch::Quads(background) = &mut scene.segments[1][0] else {
+        unreachable!("the background comes first");
+    };
+    background[0] = background[0].with_radii([3.0; 4]);
+    let mut delta = FrameDelta::new();
+    scene.write(&mut delta, 1);
+    let after = checked(&mut window, &target, &scene, &delta, "rounded");
+    // The positive control: the rounded background is layered over the
+    // border above it.
+    assert_eq!(before, 3);
+    assert!(after > before, "{before} {after}");
+}
+
+/// A run of quads one of which is a hairline is not exact: the hairline
+/// keeps the pixel its centre lies in, which lies past the run's bounds,
+/// in the next row's pixels (F-143). Here the first row's border run ends
+/// with a hairline along its bottom edge, at device y 40.2 to 40.3: it
+/// draws pixel row 40, which the second row's background, snapped from
+/// 40.3, draws too.
+#[test]
+fn a_run_with_a_hairline_is_not_exact() {
+    let mut scene = flush_scene(common::root_row(1.0, 0.0, 0.0), [30.0, 40.3, 55.0]);
+    let hair = QuadRec::new(
+        [10.3, 40.2, 140.7, 40.3],
+        Paint::Literal(Color::rgb(240, 240, 240)),
+        RowIndex::ZERO,
+    )
+    .with_common_flags(flags::SNAP);
+    let Stretch::Quads(border) = &mut scene.segments[0][2] else {
+        unreachable!("the border comes last");
+    };
+    border.push(hair);
+    let (mut window, target) = new_window(config(), EncodeMode::Layered);
+    let pixels = {
+        checked(&mut window, &target, &scene, &scene.full(), "a hairline");
+        target.read_pixels(&common::shared())
+    };
+    // The positive control: the order of the two rows shows.
+    scene.keys.swap(0, 1);
+    let (swapped, _) = drawn(&scene.full(), config(), EncodeMode::PerRun);
+    assert!(
+        differing(&pixels, &swapped) > 0,
+        "the hairline's pixel is shared"
+    );
+}
+
+/// Translucent snapped quads `rects` on a root row at `scale`, shifted by
+/// `dy`, as a FULL delta.
+fn snapped_quads(scale: f32, dy: f32, rects: &[[f32; 4]]) -> FrameDelta {
+    let mut delta = FrameDelta::new();
+    delta.flags.insert(DeltaFlags::FULL);
+    delta.write_row(
+        PropId::new(0, 0).expect("row 0"),
+        common::root_row(scale, 0.37, dy),
+    );
+    for (index, &rect) in rects.iter().enumerate() {
+        let header = SegmentHeader {
+            id: SegmentId::new(index as u32, 0).expect("small"),
+            layer: Layer::Base,
+            root_row: RowIndex::ZERO,
+            order_key: index as u64,
+            clip_group: 0,
+        };
+        let quad = QuadRec::new(
+            rect,
+            Paint::Literal(Color::rgba(40, 120, 220, 140)),
+            RowIndex::ZERO,
+        )
+        .with_common_flags(flags::SNAP);
+        let mut segment = delta.begin_segment(header);
+        segment.push(&[quad]);
+        segment.finish();
+    }
+    delta
+}
+
+/// Two snapped quads that share an edge share no pixel, wherever the edge
+/// lands: drawn alone, no pixel is touched by both, at every shift that
+/// puts the shared edge within a few ulps of a half device pixel (each
+/// corner snaps on its own, so both quads compute the edge alike). Drawn
+/// together, each pixel is one quad's alone.
+#[test]
+fn quads_that_share_an_edge_share_no_pixel() {
+    for (scale, top, edge, bottom) in HALF_PIXEL_EDGES {
+        for dy in half_pixel_shifts(scale, edge) {
+            let (upper, lower) = ([10.3, top, 140.7, edge], [10.3, edge, 140.7, bottom]);
+            let draw = |rects: &[[f32; 4]]| {
+                drawn(
+                    &snapped_quads(scale, dy, rects),
+                    config(),
+                    EncodeMode::Layered,
+                )
+                .0
+            };
+            let (a, b, both) = (draw(&[upper]), draw(&[lower]), draw(&[upper, lower]));
+            let shared = a
+                .chunks(4)
+                .zip(b.chunks(4))
+                .filter(|(a, b)| a[3] > 0 && b[3] > 0)
+                .count();
+            assert_eq!(shared, 0, "scale {scale} shift {dy}: rows drawn by both");
+            let one = a
+                .chunks(4)
+                .zip(b.chunks(4))
+                .zip(both.chunks(4))
+                .all(|((a, b), both)| both == if a[3] > 0 { a } else { b });
+            assert!(one, "scale {scale} shift {dy}: a pixel is not one quad's");
+            assert!(a.chunks(4).any(|p| p[3] > 0) && b.chunks(4).any(|p| p[3] > 0));
+        }
+    }
+}
+
+/// Two flush rows whose shared edge lies within a few ulps of a half
+/// device pixel: the layered lists put the second row's runs in the first
+/// row's layers (three draws, against five when touching rows chain), and
+/// still draw the per-run reference's picture, because each corner snaps
+/// on its own and both rows snap the edge alike (F-143). The positive
+/// control: the old snap split each of these edges at some translation.
+#[test]
+fn a_shared_edge_on_a_half_pixel_is_drawn_once() {
+    let shared = common::shared();
+    for (scale, top, edge, bottom) in HALF_PIXEL_EDGES {
+        let mut split = 0;
+        for dy in half_pixel_shifts(scale, edge) {
+            let (_, upper) = old_snap(scale, dy, top, edge);
+            let (lower, _) = old_snap(scale, dy, edge, bottom);
+            split += u32::from(upper > lower);
+            let delta = flush_pair(scale, dy, [top, edge, bottom]);
+            let (mut layered, layered_target) = new_window(config(), EncodeMode::Layered);
+            let (mut reference, reference_target) = new_window(config(), EncodeMode::PerRun);
+            layered.apply(&delta);
+            reference.apply(&delta);
+            let report = layered.render_full(&layered_target);
+            let reference_report = reference.render_full(&reference_target);
+            let (pixels, expected) = (
+                layered_target.read_pixels(&shared),
+                reference_target.read_pixels(&shared),
+            );
+            assert_eq!(
+                (report.draws, reference_report.draws),
+                (3, 6),
+                "scale {scale} shift {dy}: the second row shares the first's layers"
+            );
+            assert_eq!(
+                differing(&pixels, &expected),
+                0,
+                "scale {scale} shift {dy}: the edge at {edge} drew differently"
+            );
+        }
+        assert!(
+            split > 0,
+            "scale {scale}: the old snap split the edge at {edge} at no shift"
+        );
+    }
 }
 
 /// One scene drawn three ways: every run through the order list

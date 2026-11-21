@@ -27,11 +27,20 @@
 //! (the highest and lowest layer of each kind inside it). A run's absolute
 //! layer is its offset plus its groups' bases.
 //!
-//! **Caching.** A run's footprint and layer offset live in its `RunInfo`
-//! and are computed again only when the run is new, its shape (bounds,
-//! row, pad, kind) changed, it moved in painter's order, its row's
-//! container geometry changed, or its group is not the one its offset was
-//! computed in. Such runs are seeds: each is layered again, and so is every
+//! **Exact runs** (F-143). Footprints are padded and closed, so rows that
+//! touch overlap. A run of snapped plain quads on a row of whole quarter
+//! turns, each record at least a device pixel across ([`exact_run`]), draws
+//! only inside its bounds with each corner snapped to a whole pixel, and
+//! two such runs of one row that share an edge compute it with the same
+//! expression. So two exact runs of one row overlap for draw order only if
+//! their bounds' interiors do (an open test); every other pair keeps the
+//! padded test. A flush list then layers as one with gaps between its rows.
+//!
+//! **Caching.** A run's footprint, exactness and layer offset live in its
+//! `RunInfo` and are computed again only when the run is new, its shape
+//! (bounds, row, pad, kind, run flags) changed, it moved in painter's
+//! order, its row's container geometry changed (or its row turned on or
+//! off the axes), or its group is not the one its offset was computed in. Such runs are seeds: each is layered again, and so is every
 //! later entry overlapping its old or new footprint, and every entry
 //! overlapping a footprint that was vacated; an entry whose offset changes
 //! sends its later overlapping entries round again in turn. When a
@@ -55,7 +64,7 @@
 //! containers' geometry, read again for every row below the highest
 //! written, as the row resolver does.
 
-use kui_records::{RowIndex, RowKind, RowLocal};
+use kui_records::{RowIndex, RowKind, RowLocal, Run};
 
 use crate::bounds_tree::{self, Bounds, BoundsTree, EMPTY};
 use crate::kinds::DRAWN;
@@ -98,6 +107,10 @@ struct RowGeom {
     /// For a container row: one device pixel in its units (its smallest
     /// scale's inverse).
     px: f32,
+    /// The row's resolved map to device pixels, the one its records are
+    /// drawn with, is a whole number of quarter turns: exact zeros off its
+    /// diagonal, or on it ([`on_axes`]). Its runs can be exact.
+    aligned: bool,
 }
 
 impl RowGeom {
@@ -108,7 +121,67 @@ impl RowGeom {
         to_parent: IDENTITY,
         viewport: None,
         px: 1.0,
+        aligned: true,
     };
+}
+
+/// Whether an affine's linear part is a whole number of quarter turns with
+/// scales: exact zeros off its diagonal, or on it. Each output axis then
+/// follows one input axis alone, through the same f32 expression for every
+/// point, so its value is a monotone function of that input coordinate.
+fn on_axes(affine: &Affine) -> bool {
+    let [[a, b], [c, d], _] = *affine;
+    (b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0)
+}
+
+/// The device pixels each record of an exact run spans on each axis, at
+/// least: past one pixel with a 64th of margin, so the quad shader never
+/// takes its hairline branch (a quad that snaps to nothing keeps the pixel
+/// its centre lies in, which can lie outside its snapped box).
+const EXACT_SPAN: f32 = 1.0 + 1.0 / 64.0;
+
+/// Whether a run is exact: its records are snapped plain quads (the
+/// recorder's [`Run::SNAPPED_PLAIN`]), its row's resolved map is on the
+/// axes ([`RowGeom::aligned`]), and each record spans at least
+/// [`EXACT_SPAN`] device pixels on each axis. Such a run's pixels lie
+/// inside its bounds with each corner snapped to whole device pixels
+/// (`quad.wgsl`'s snap), so two exact runs of one row whose bounds share
+/// no interior point share no pixel: each edge they share is computed by
+/// the same expression of the same f32 value, and snaps to the same pixel
+/// edge.
+///
+/// The span is the record's, for a run of one record, or
+/// [`Run::WIDE_SPAN`] for a [`Run::WIDE`] run of more; in device pixels at
+/// the least scale the row can have, its map into the container (on the
+/// axes too, so its smallest scale is its smallest entry) times the
+/// container's smallest scale (`px`'s inverse). Neither depends on a
+/// translation, so a scroll keeps every run's exactness.
+///
+/// [`Run::SNAPPED_PLAIN`]: kui_records::Run::SNAPPED_PLAIN
+/// [`Run::WIDE`]: kui_records::Run::WIDE
+/// [`Run::WIDE_SPAN`]: kui_records::Run::WIDE_SPAN
+fn exact_run(run: &RunInfo, geom: &RowGeom, px: f32) -> bool {
+    if run.flags & Run::SNAPPED_PLAIN == 0 || !geom.aligned || !on_axes(&geom.to_container) {
+        return false;
+    }
+    let [x0, y0, x1, y1] = run.bounds;
+    if !(x0 <= x1 && y0 <= y1 && run.bounds.iter().all(|v| v.is_finite())) {
+        return false;
+    }
+    let span = match run.count {
+        1 => (x1 - x0).min(y1 - y0),
+        _ if run.flags & Run::WIDE != 0 => Run::WIDE_SPAN,
+        _ => return false,
+    };
+    let [[a, b], [c, d], _] = geom.to_container;
+    let scale = (a.abs() + b.abs()).min(c.abs() + d.abs());
+    span * scale >= EXACT_SPAN * px
+}
+
+/// Whether two boxes share an interior point: an open test, so boxes that
+/// only touch do not.
+fn interiors_meet(a: &Bounds, b: &Bounds) -> bool {
+    a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
 }
 
 fn is_container(row: &RowLocal) -> bool {
@@ -178,8 +251,9 @@ fn geom(rows: &Rows, index: u32) -> RowGeom {
         return RowGeom::NONE;
     };
     let (above, chain) = walk(rows, local.parent());
+    // The map the row's records are drawn with, as the resolver composed it.
+    let resolved = rows.resolved(index).map_or(IDENTITY, |row| row.affine);
     if is_container(local) {
-        let resolved = rows.resolved(index).map_or(IDENTITY, |row| row.affine);
         let world = if above == ROOT {
             IDENTITY
         } else {
@@ -192,11 +266,13 @@ fn geom(rows: &Rows, index: u32) -> RowGeom {
             to_parent: compose(chain, local.affine),
             viewport: viewport(local).map(|view| viewport_foot(&world, &chain, &view)),
             px: 1.0 / smallest_scale(&resolved).max(1.0e-6),
+            aligned: on_axes(&resolved),
         }
     } else {
         RowGeom {
             container: above,
             to_container: compose(chain, local.affine),
+            aligned: on_axes(&resolved),
             ..RowGeom::NONE
         }
     }
@@ -256,7 +332,12 @@ impl Containers {
         for index in 0..high {
             let new = geom(rows, index as u32);
             let old = std::mem::replace(&mut self.rows[index], new);
-            let row_dirty = old.container != new.container || old.to_container != new.to_container;
+            // A row that turns on or off the axes changes its runs'
+            // exactness, not their footprints: an ancestor's turn moves no
+            // footprint in its container's units.
+            let row_dirty = old.container != new.container
+                || old.to_container != new.to_container
+                || old.aligned != new.aligned;
             let px_dirty = old.px != new.px;
             let entry_dirty = old.parent != new.parent
                 || old.viewport != new.viewport
@@ -664,11 +745,15 @@ impl Layering {
         let info = &mut runs[entry.run as usize];
         let same = info.container == group.container;
         let was = if same { info.foot } else { EMPTY };
-        let map = self.containers.get(info.row).to_container;
-        let foot = footprint(info, &map, self.containers.px(group.container));
+        let geom = self.containers.get(info.row);
+        let px = self.containers.px(group.container);
+        let foot = footprint(info, &geom.to_container, px);
+        let exact = exact_run(info, &geom, px);
         report.footprints += 1;
-        let seed = info.stale || foot != was || info.group != group.key;
+        let seed =
+            info.stale || foot != was || exact != (same && info.exact) || info.group != group.key;
         info.foot = foot;
+        info.exact = exact;
         info.container = group.container;
         info.stale = false;
         if seed {
@@ -712,7 +797,7 @@ impl Layering {
                 self.boxes.push(foot);
             }
             self.trees[g].build(self.boxes.iter().copied());
-            self.full_pass(g, painter, report);
+            self.full_pass(g, painter, runs, report);
             clear_bits(&mut self.seeds, lo, hi);
             self.whole[g] = true;
             self.close_group(g, painter, runs, report);
@@ -723,7 +808,7 @@ impl Layering {
             tree.query(0, hi - lo, &foot, |at| set_bit(&mut self.marks, lo + at));
         }
         let start = self.touched.len() as u32;
-        let processed = self.marked_pass(g, painter, report);
+        let processed = self.marked_pass(g, painter, runs, report);
         let end = self.touched.len() as u32;
         self.touched_at[g] = (start, end);
         for at in start..end {
@@ -940,6 +1025,34 @@ impl Layering {
         }
     }
 
+    /// Entry `e`'s row and bounds when it is an exact run ([`exact_run`]).
+    fn tight(&self, e: usize, painter: &[PRun], runs: &[RunInfo]) -> Option<(u32, Bounds)> {
+        let entry = self.entries[e];
+        if entry & GROUP != 0 {
+            return None;
+        }
+        let info = &runs[painter[entry as usize].run as usize];
+        info.exact.then_some((info.row, info.bounds))
+    }
+
+    /// Whether entry `j` is an exact run of `tight`'s row (an exact run's,
+    /// from [`Self::tight`]) whose bounds share no interior point with
+    /// `tight`'s: their pixels never meet, so neither orders the other,
+    /// however their padded footprints touch (F-143).
+    fn apart(
+        &self,
+        j: usize,
+        tight: Option<(u32, Bounds)>,
+        painter: &[PRun],
+        runs: &[RunInfo],
+    ) -> bool {
+        let Some((row, bounds)) = tight else {
+            return false;
+        };
+        self.tight(j, painter, runs)
+            .is_some_and(|(other, box_)| other == row && !interiors_meet(&box_, &bounds))
+    }
+
     /// The slot of the run at entry `e`, or `None` for a group.
     fn slot_of(&self, e: usize, painter: &[PRun]) -> Option<usize> {
         let entry = self.entries[e];
@@ -1021,14 +1134,14 @@ impl Layering {
         let from = self.vacated.partition_point(|&(c, _)| c < group.container);
         let to = self.vacated.partition_point(|&(c, _)| c <= group.container);
         let processed = if full || (seeds + to - from) * 4 > hi - lo {
-            self.full_pass(g, painter, report);
+            self.full_pass(g, painter, runs, report);
             true
         } else {
             let tree = &self.trees[g];
             for &(_, foot) in &self.vacated[from..to] {
                 tree.query(0, hi - lo, &foot, |at| set_bit(&mut self.marks, lo + at));
             }
-            self.marked_pass(g, painter, report)
+            self.marked_pass(g, painter, runs, report)
         };
         // This group's seed bits are spent.
         clear_bits(&mut self.seeds, lo, hi);
@@ -1062,11 +1175,16 @@ impl Layering {
                 let was = if same { info.foot } else { EMPTY };
                 self.prev[e] = was;
                 if info.stale || !same || self.containers.row_dirty(info.row) {
-                    let map = self.containers.get(info.row).to_container;
-                    let foot = footprint(info, &map, px);
+                    let geom = self.containers.get(info.row);
+                    let foot = footprint(info, &geom.to_container, px);
+                    let exact = exact_run(info, &geom, px);
                     report.footprints += 1;
-                    let seed = info.stale || foot != was || info.group != group.key;
+                    let seed = info.stale
+                        || foot != was
+                        || exact != (same && info.exact)
+                        || info.group != group.key;
                     info.foot = foot;
+                    info.exact = exact;
                     info.container = group.container;
                     info.stale = false;
                     (foot, seed)
@@ -1199,7 +1317,13 @@ impl Layering {
     /// Layer the marked entries of group `g` in order; an entry whose
     /// offset changes, or a seed, marks the later entries it overlaps (at
     /// its old or new footprint). Whether any entry was marked.
-    fn marked_pass(&mut self, g: usize, painter: &[PRun], report: &mut LayerReport) -> bool {
+    fn marked_pass(
+        &mut self,
+        g: usize,
+        painter: &[PRun],
+        runs: &[RunInfo],
+        report: &mut LayerReport,
+    ) -> bool {
         let group = self.groups[g];
         let (lo, hi) = (group.first as usize, group.end as usize);
         let mut cursor = lo;
@@ -1211,9 +1335,13 @@ impl Layering {
             self.cands.clear();
             let cands = &mut self.cands;
             self.trees[g].query(0, e - lo, &foot, |j| cands.push((lo + j) as u32));
+            let tight = self.tight(e, painter, runs);
             let mut best = 0;
             for at in 0..self.cands.len() {
-                best = best.max(self.contrib(self.cands[at] as usize, e, painter));
+                let j = self.cands[at] as usize;
+                if !self.apart(j, tight, painter, runs) {
+                    best = best.max(self.contrib(j, e, painter));
+                }
             }
             report.layers += 1;
             let old = self.off[e];
@@ -1241,7 +1369,13 @@ impl Layering {
     /// segment's entries shares one query for the earlier entries, skipped
     /// when the stretch misses the union of every earlier entry (a list's
     /// rows, stacked in painter's order).
-    fn full_pass(&mut self, g: usize, painter: &[PRun], report: &mut LayerReport) {
+    fn full_pass(
+        &mut self,
+        g: usize,
+        painter: &[PRun],
+        runs: &[RunInfo],
+        report: &mut LayerReport,
+    ) {
         let group = self.groups[g];
         let (lo, hi) = (group.first as usize, group.end as usize);
         let seg_of = |layering: &Self, e: usize| {
@@ -1272,15 +1406,20 @@ impl Layering {
             for at in e..end {
                 let tree = &self.trees[g];
                 let foot = tree.get(at - lo);
+                let tight = self.tight(at, painter, runs);
                 let mut best = 0;
                 for c in 0..self.cands.len() {
                     let j = self.cands[c] as usize;
-                    if bounds_tree::overlaps(&tree.get(j - lo), &foot) {
+                    if bounds_tree::overlaps(&tree.get(j - lo), &foot)
+                        && !self.apart(j, tight, painter, runs)
+                    {
                         best = best.max(self.contrib(j, at, painter));
                     }
                 }
                 for j in e..at {
-                    if bounds_tree::overlaps(&tree.get(j - lo), &foot) {
+                    if bounds_tree::overlaps(&tree.get(j - lo), &foot)
+                        && !self.apart(j, tight, painter, runs)
+                    {
                         best = best.max(self.contrib(j, at, painter));
                     }
                 }
@@ -1420,6 +1559,70 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_run_is_exact_when_snapped_plain_on_the_axes_and_a_pixel_across() {
+        let geom = |to_container: Affine, aligned: bool| RowGeom {
+            to_container,
+            aligned,
+            ..RowGeom::NONE
+        };
+        let run = |bounds, count, flags| RunInfo {
+            bounds,
+            count,
+            flags,
+            ..RunInfo::default()
+        };
+        let plain = Run::SNAPPED_PLAIN;
+        let unit = geom(IDENTITY, true);
+        let twice = geom([[2.0, 0.0], [0.0, 2.0], [0.3, 0.7]], true);
+        let one = run([0.0, 0.0, 10.0, 2.0], 1, plain);
+        assert!(exact_run(&one, &unit, 1.0));
+        // A pixel and a 64th at the least, at the smallest scale the row
+        // can have: its map into the container times the container's.
+        assert!(!exact_run(&run([0.0, 0.0, 10.0, 1.0], 1, plain), &unit, 1.0));
+        assert!(exact_run(&run([0.0, 0.0, 10.0, 0.51], 1, plain), &twice, 1.0));
+        assert!(!exact_run(&run([0.0, 0.0, 10.0, 0.5], 1, plain), &twice, 1.0));
+        assert!(!exact_run(&one, &unit, 2.0), "2 units at half a pixel each");
+        // A quarter turn is on the axes; a slight turn is not, nor a row
+        // whose resolved map is off them, nor an unflagged run.
+        let turn = geom([[0.0, 3.0], [-3.0, 0.0], [0.0, 0.0]], true);
+        assert!(exact_run(&one, &turn, 1.0));
+        let tilted = geom([[1.0, 1.0e-7], [0.0, 1.0], [0.0, 0.0]], true);
+        assert!(!exact_run(&one, &tilted, 1.0));
+        assert!(!exact_run(&one, &geom(IDENTITY, false), 1.0));
+        assert!(!exact_run(&run([0.0, 0.0, 10.0, 2.0], 1, 0), &unit, 1.0));
+        // More records than one: only a wide run, whose records span 2
+        // units each.
+        let many = run([0.0, 0.0, 10.0, 10.0], 3, plain);
+        assert!(!exact_run(&many, &twice, 1.0));
+        let wide = run([0.0, 0.0, 10.0, 10.0], 3, plain | Run::WIDE);
+        assert!(exact_run(&wide, &unit, 1.0));
+        let half = geom([[0.5, 0.0], [0.0, 0.5], [0.0, 0.0]], true);
+        assert!(!exact_run(&wide, &half, 1.0));
+        // Bounds that are not numbers, or out of order.
+        assert!(!exact_run(&run([f32::NAN, 0.0, 10.0, 2.0], 1, plain), &unit, 1.0));
+        assert!(!exact_run(&run([10.0, 0.0, 0.0, 2.0], 1, plain), &unit, 1.0));
+    }
+
+    #[test]
+    fn rows_on_the_axes_have_exact_zeros() {
+        assert!(on_axes(&IDENTITY));
+        assert!(on_axes(&[[-2.0, 0.0], [0.0, 3.0], [5.5, 1.25]]));
+        assert!(on_axes(&[[0.0, -1.0], [1.0, 0.0], [0.0, 0.0]]));
+        assert!(!on_axes(&[[1.0, -0.0001], [0.0, 1.0], [0.0, 0.0]]));
+        assert!(!on_axes(&[[0.7, 0.7], [-0.7, 0.7], [0.0, 0.0]]));
+    }
+
+    #[test]
+    fn touching_boxes_share_no_interior() {
+        let a = [0.0, 0.0, 1.0, 1.0];
+        assert!(!interiors_meet(&a, &[1.0, 0.0, 2.0, 1.0]));
+        assert!(!interiors_meet(&a, &[0.0, 1.0, 1.0, 2.0]));
+        assert!(!interiors_meet(&a, &[1.0, 1.0, 2.0, 2.0]));
+        assert!(interiors_meet(&a, &[0.999, 0.0, 2.0, 1.0]));
+        assert!(interiors_meet(&a, &[0.25, 0.25, 0.5, 0.5]));
     }
 
     #[test]

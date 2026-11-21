@@ -23,8 +23,10 @@
 // - Hard: a snapped quad without radii. Its edges are whole pixels and
 //   the rasterizer's pixel-centre rule is its coverage; a border's inner
 //   edge is tested the same way. A quad snaps only under a row of whole
-//   quarter turns; under any other it is soft. A snapped quad keeps at
-//   least one pixel on each axis it spans, so a hairline divider draws.
+//   quarter turns; under any other it is soft. Each corner's device
+//   position snaps on its own, so quads that share an edge share no
+//   pixel. A snapped quad keeps at least one pixel on each axis it spans,
+//   so a hairline divider draws.
 // - Shadow: Evan Wallace's rounded-box shadow, an erf across and six
 //   bands down: each band's exact Gaussian mass (erf at its edges) times
 //   the box's mass across at the band's middle row, with the radii of
@@ -133,14 +135,20 @@ fn quad_vertex(vertex: u32, record: u32) -> QuadOut {
         mode = QUAD_SHADOW;
         reach = 3.0 * width + 1.0;
     } else if (quad.flags & FLAG_SNAP) != 0u && quad_on_axes(ux) {
-        // The device box's half extents (a quarter turn swaps the frame's
-        // axes), snapped, and turned back into the frame's.
+        // Each corner's own device position, snapped: two quads of one row
+        // that share an edge compute it with the same expression of the
+        // same value, so they snap it to the same pixel edge and share no
+        // pixel (F-143). The device box's half extents (a quarter turn swaps
+        // the frame's axes) tell a hairline, and the snapped box is turned
+        // back into the frame's.
         let ext = vec2(
             dot(half, abs(vec2(ux.x, uy.x))),
             dot(half, abs(vec2(ux.y, uy.y))),
         );
-        var a = kui_snap(centre - ext);
-        var b = kui_snap(centre + ext);
+        let corner_lo = kui_to_device(row, lo);
+        let corner_hi = kui_to_device(row, hi);
+        var a = kui_snap(min(corner_lo, corner_hi));
+        var b = kui_snap(max(corner_lo, corner_hi));
         // A hairline keeps one pixel: an axis the quad spans at all, however
         // thinly, snaps to at least the pixel its centre lies in.
         let thin = ext > vec2(0.0) & b <= a;
