@@ -732,3 +732,211 @@ fn bodies_are_seen_through() {
     assert_eq!(lease.body::<Item>(child).unwrap().does, 0);
     assert!(lease.body::<List>(child).is_none(), "not another type");
 }
+
+/// A key named twice mounts a new child the second time, before an index
+/// build or after one, and the next reconcile keeps both, in order.
+#[test]
+fn a_key_named_twice_is_two_children() {
+    // Before an index build: the second 0 is a lookup that finds nothing.
+    let mut w = Window::new(entries(&[0, 1, 2]));
+    let ids = w.list().ids.clone();
+    w.set_list(entries(&[0, 0, 1, 2]));
+    let twice = w.list().ids.clone();
+    assert_eq!(twice[0], ids[0]);
+    assert!(!ids.contains(&twice[1]), "a new child");
+    assert_eq!(twice[2..], ids[1..]);
+    assert_eq!(w.children(), twice);
+    let builds = w.phases.index_builds();
+    w.set_list(entries(&[0, 0, 1, 2]));
+    assert_eq!(w.list().ids, twice, "both kept, in order");
+    assert_eq!(w.phases.index_builds(), builds, "on the cursor");
+    // After one: 0, named at the cursor while the index holds it, is not
+    // given out again.
+    let mut w = Window::new(entries(&[0, 1, 2]));
+    let ids = w.list().ids.clone();
+    let builds = w.phases.index_builds();
+    w.set_list(entries(&[2, 0, 0, 1]));
+    assert_eq!(w.phases.index_builds(), builds + 1);
+    let now = w.list().ids.clone();
+    assert_eq!([now[0], now[1], now[3]], [ids[2], ids[0], ids[1]]);
+    assert!(!ids.contains(&now[2]), "a new child");
+    assert_eq!(w.children(), now);
+}
+
+/// Past `u32::MAX` index builds the stamps start again, cleared: a child
+/// named that many builds ago is not taken for one named now. Its control
+/// is the stamp itself: without the clear, the old stamp equals the new.
+#[test]
+fn the_stamps_start_again_cleared() {
+    let mut w = Window::new(entries(&[0, 1, 2, 3]));
+    let ids = w.list().ids.clone();
+    let keyed = &mut w.phases.tree.keyed;
+    keyed.stamp = u32::MAX;
+    keyed.slots[ids[2].index() as usize].named = 1;
+    w.set_list(entries(&[3, 2, 0, 1]));
+    assert_eq!(w.phases.tree.keyed.stamp, 1);
+    assert_eq!(
+        w.list().ids,
+        [ids[3], ids[2], ids[0], ids[1]],
+        "every child kept"
+    );
+}
+
+/// A node a reconcile did not mount has no key, even in a slot a keyed
+/// child left: the index does not take it for that key's child, which is
+/// kept, and the reconcile, which owns the parent's children, unmounts it.
+#[test]
+fn a_plain_child_in_a_keyed_childs_slot_has_no_key() {
+    let mut w = Window::new(entries(&[0, 3, 1, 1, 2]));
+    let ids = w.list().ids.clone();
+    w.set_list(entries(&[0, 3, 1, 2]));
+    assert!(!w.phases.nodes().contains(ids[3]), "the second 1 went");
+    let root = w.phases.root();
+    let plain = w
+        .phases
+        .lease()
+        .mount(Some(root), At::End, MountSpec::new(NodeKind::new(0)), ())
+        .expect("a mount");
+    assert_eq!(plain.index(), ids[3].index(), "the slot the second 1 left");
+    w.set_list(entries(&[2, 1, 0, 3]));
+    assert_eq!(w.list().ids, [ids[4], ids[2], ids[0], ids[1]]);
+    assert!(!w.phases.nodes().contains(plain));
+}
+
+/// The root of [`renames_from_below`]: it names a [`Holds`] (key 0) and a
+/// [`Reads`] (key 1, props 0).
+struct Top {
+    root: Option<NodeId>,
+}
+
+impl Body for Top {
+    fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let root = self.root.expect("told its id");
+        cx.children(|kids| {
+            kids.child(0, (), || Holds { root }).ok();
+            kids.child(1, 0_u64, Reads::default).ok();
+        });
+    }
+}
+
+/// It keeps a [`Renames`], below the root's list.
+struct Holds {
+    root: NodeId,
+}
+
+impl Body for Holds {
+    fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let root = self.root;
+        cx.children(|kids| kids.child(0, (), || Renames { root }).ok());
+    }
+}
+
+/// Its Build reads its props.
+#[derive(Default)]
+struct Reads {
+    builds: u32,
+    seen: u64,
+}
+
+impl Body for Reads {
+    fn build(&mut self, rd: &Rd<'_, lane::Build>, _cx: &mut BuildCx<'_>) {
+        self.builds += 1;
+        self.seen = *rd.props::<u64>();
+    }
+}
+
+/// From below the root's list, it names the list again through
+/// `children_of`, the [`Reads`] with props 1.
+struct Renames {
+    root: NodeId,
+}
+
+impl Body for Renames {
+    fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let root = self.root;
+        cx.children_of(
+            root,
+            |_| {},
+            |kids| {
+                kids.child(0, (), || Holds { root }).ok();
+                kids.child(1, 1_u64, Reads::default).ok();
+            },
+        );
+    }
+}
+
+/// A Build below a list rebinds the list's child, which built this frame:
+/// the rebind stands, the child's Build waits for the next frame, counted,
+/// and the rest of the list is kept.
+fn renames_from_below(strict: bool) {
+    let config = Config {
+        strict_phase_writes: strict,
+        ..Config::default()
+    };
+    let mut phases = Phases::new(config, || {}, Top { root: None });
+    let root = phases.root();
+    phases.lease().body_mut::<Top>(root).expect("the root").root = Some(root);
+    let mut delta = FrameDelta::with_capacity(DELTA);
+    let first = phases.frame(false, &mut delta);
+    delta.reset();
+    let kids: Vec<NodeId> = phases
+        .nodes()
+        .children(root)
+        .expect("the root")
+        .iter()
+        .collect();
+    assert_eq!(kids.len(), 2);
+    assert!(phases.body::<Holds>(kids[0]).is_some(), "kept, equal");
+    let reads = |phases: &Phases| {
+        let reads = phases.body::<Reads>(kids[1]).expect("kept");
+        (reads.builds, reads.seen)
+    };
+    assert_eq!((first.deferred, reads(&phases)), (1, (1, 0)), "it waits");
+    let second = phases.frame(false, &mut delta);
+    assert_eq!((second.deferred, reads(&phases)), (0, (2, 1)), "then runs");
+}
+
+#[test]
+fn a_rebind_from_below_defers_a_built_childs_build() {
+    renames_from_below(false);
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "was marked again after it built this frame")
+)]
+fn a_rebind_from_below_stops_a_strict_debug_build() {
+    renames_from_below(true);
+}
+
+/// A Build that names its own node in its parent's list panics: its body
+/// is out of the tree, so it could only be remounted. (The node it would
+/// mount instead names nothing, so without the panic the frame ends.)
+#[test]
+#[should_panic(expected = "cannot name its own node")]
+fn a_build_naming_itself_panics() {
+    struct Lists;
+    impl Body for Lists {
+        fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+            cx.children(|kids| kids.child(0, (), || NamesItself(true)).ok());
+        }
+    }
+    /// While `.0`, its Build names itself in its parent's list.
+    struct NamesItself(bool);
+    impl Body for NamesItself {
+        fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+            if !self.0 {
+                return;
+            }
+            let parent = cx.nodes().node(cx.node).and_then(NodeRef::parent);
+            cx.children_of(
+                parent.expect("a parent"),
+                |_| {},
+                |kids| kids.child(0, (), || NamesItself(false)).ok(),
+            );
+        }
+    }
+    let mut phases = Phases::new(Config::default(), || {}, Lists);
+    phases.frame(false, &mut FrameDelta::with_capacity(DELTA));
+}

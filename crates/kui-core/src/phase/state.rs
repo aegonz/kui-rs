@@ -187,6 +187,45 @@ macro_rules! state {
 /// }
 /// ```
 ///
+/// Nor through its field, a deref or a clone, each of which would be a
+/// read the phase does not record:
+///
+/// ```compile_fail,E0616
+/// # use kui_core::cells::Local;
+/// # use kui_core::phase::{Body, PaintCx, Rd, StateId, Untracked, lane::Paint};
+/// # kui_core::state! { struct Book { rows: Local<u32>, note: Untracked<String> } }
+/// # struct View { st: StateId<Book>, len: usize }
+/// # impl Body for View {
+/// #     fn paint(&mut self, rd: &Rd<'_, Paint>, _cx: &mut PaintCx<'_>) {
+///         self.len = rd.state(self.st).note.0.len();
+/// #     }
+/// # }
+/// ```
+///
+/// ```compile_fail,E0614
+/// # use kui_core::cells::Local;
+/// # use kui_core::phase::{Body, PaintCx, Rd, StateId, Untracked, lane::Paint};
+/// # kui_core::state! { struct Book { rows: Local<u32>, note: Untracked<String> } }
+/// # struct View { st: StateId<Book>, len: usize }
+/// # impl Body for View {
+/// #     fn paint(&mut self, rd: &Rd<'_, Paint>, _cx: &mut PaintCx<'_>) {
+///         self.len = (*rd.state(self.st).note).len();
+/// #     }
+/// # }
+/// ```
+///
+/// ```compile_fail,E0507
+/// # use kui_core::cells::Local;
+/// # use kui_core::phase::{Body, PaintCx, Rd, StateId, Untracked, lane::Paint};
+/// # kui_core::state! { struct Book { rows: Local<u32>, note: Untracked<String> } }
+/// # struct View { st: StateId<Book>, len: usize }
+/// # impl Body for View {
+/// #     fn paint(&mut self, rd: &Rd<'_, Paint>, _cx: &mut PaintCx<'_>) {
+///         self.len = rd.state(self.st).note.clone().into_inner().len();
+/// #     }
+/// # }
+/// ```
+///
 /// The twin reads it with a lease, outside the phases:
 ///
 /// ```

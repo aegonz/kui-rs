@@ -81,7 +81,8 @@ impl<T> std::fmt::Debug for Local<T> {
 mod tests {
     use super::*;
 
-    /// A local's `Debug` names its id, never its value (F13).
+    /// A local's `Debug` names its id, never its value: formatting it is
+    /// no untracked read.
     #[test]
     fn debug_prints_the_id_only() {
         let secret = Local::tracked(String::from("secret"), 41);

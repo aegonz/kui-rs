@@ -90,7 +90,7 @@ use std::collections::BinaryHeap;
 
 use kui_records::FrameDelta;
 
-pub use action::{Action, ActionCx};
+pub use action::{Action, ActionCx, Reducer};
 pub use cx::{BuildCx, Marks, MeasureCx, PaintCx, PlaceCx, PropsCx, Rd, SemanticsCx};
 pub use dispatch::EventCx;
 #[cfg(feature = "mutants")]

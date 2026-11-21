@@ -1,5 +1,4 @@
-//! `Action`: an event's write to state, as data (design rule 4;
-//! `s5-design.md` §3).
+//! `Action`: an event's write to state, as data (design rule 4).
 //!
 //! A view that reacts to input holds an [`Action`] in its props instead of
 //! a closure, so its props still compare: an action is a reducer `fn`, the
