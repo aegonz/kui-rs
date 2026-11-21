@@ -1,0 +1,486 @@
+//! Rekeys that keep the order: a respread of draw-order labels reaches the
+//! window as key writes. A frame of them alone sorts nothing, lays out
+//! nothing and builds no list, and every frame draws what a new window
+//! fed the same scene draws, including when the rekeys break their
+//! promise (a fold after moves, a move back to a key a respread crossed,
+//! or a bad caller). Needs the Metal adapter; never skipped.
+
+mod common;
+
+use common::{Rng, differing, root_prop, root_row};
+use kui_records::{
+    DeltaCapacity, DeltaFlags, FrameDelta, Layer, Paint, PaletteEntry, QuadRec, RowIndex,
+    SegmentHeader, SegmentId,
+};
+use kui_render::{RetainedTarget, WindowConfig, WindowRenderer};
+use kui_types::Color;
+
+const WIDTH: u32 = 96;
+const HEIGHT: u32 = 64;
+const PALETTE: usize = 4;
+/// The first keys' spacing: room for respreads and moves between them.
+const SPACING: u64 = 1 << 12;
+
+/// The app's side: each segment's quads, key, generation and liveness.
+struct Scene {
+    quads: Vec<Vec<QuadRec>>,
+    keys: Vec<u64>,
+    generations: Vec<u32>,
+    live: Vec<bool>,
+    palette: Vec<PaletteEntry>,
+}
+
+impl Scene {
+    /// `segments` live segments of overlapping translucent quads, keyed
+    /// about [`SPACING`] apart in index order, unevenly, so a respread
+    /// changes every key it spreads.
+    fn new(rng: &mut Rng, segments: usize) -> Self {
+        let mut scene = Self {
+            quads: vec![Vec::new(); segments],
+            keys: (0..segments as u64)
+                .map(|i| (i + 1) * SPACING + 1 + rng.below(SPACING / 2))
+                .collect(),
+            generations: vec![0; segments],
+            live: vec![true; segments],
+            palette: (0..PALETTE)
+                .map(|_| PaletteEntry::from_color(color(rng)))
+                .collect(),
+        };
+        for index in 0..segments {
+            scene.repaint(rng, index);
+        }
+        scene
+    }
+
+    fn id(&self, index: usize) -> SegmentId {
+        SegmentId::new(index as u32, self.generations[index]).expect("small index")
+    }
+
+    fn repaint(&mut self, rng: &mut Rng, index: usize) {
+        let count = 1 + rng.below(3) as usize;
+        self.quads[index] = (0..count).map(|_| quad(rng)).collect();
+    }
+
+    fn write(&self, delta: &mut FrameDelta, index: usize) {
+        let mut segment = delta.begin_segment(SegmentHeader {
+            id: self.id(index),
+            layer: Layer::Base,
+            root_row: RowIndex::ZERO,
+            order_key: self.keys[index],
+            clip_group: 0,
+        });
+        segment.push(&self.quads[index]);
+        segment.finish();
+    }
+
+    /// Everything, as a FULL delta.
+    fn full(&self) -> FrameDelta {
+        let mut delta = FrameDelta::new();
+        delta.flags.insert(DeltaFlags::FULL);
+        for index in (0..self.quads.len()).filter(|&i| self.live[i]) {
+            self.write(&mut delta, index);
+        }
+        delta.write_row(root_prop(), root_row(1.0, 0.0, 0.0));
+        delta.write_palette(0, &self.palette).expect("palette fits");
+        delta
+    }
+
+    /// The live segments in painter's order.
+    fn sorted(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.quads.len()).filter(|&i| self.live[i]).collect();
+        order.sort_unstable_by_key(|&i| (self.keys[i], i));
+        order
+    }
+
+    /// Respread `len` segments from place `from` in painter's order: new
+    /// keys spread evenly between their neighbours' keys, so the order is
+    /// kept. Rekeyed in `delta`; the segments whose keys changed.
+    fn respread(&mut self, delta: &mut FrameDelta, from: usize, len: usize) -> Vec<usize> {
+        let order = self.sorted();
+        let window = &order[from.min(order.len())..(from + len).min(order.len())];
+        let low = from
+            .checked_sub(1)
+            .and_then(|at| order.get(at))
+            .map_or(0, |&i| self.keys[i]);
+        let high = order
+            .get(from + window.len())
+            .map_or(u64::MAX >> 1, |&i| self.keys[i]);
+        let step = (high - low) / (window.len() as u64 + 1);
+        let mut changed = Vec::new();
+        if step == 0 {
+            return changed;
+        }
+        for (n, &index) in window.iter().enumerate() {
+            let key = low + step * (n as u64 + 1);
+            if key != self.keys[index] {
+                self.keys[index] = key;
+                delta.rekey_keeping_order(self.id(index), key);
+                changed.push(index);
+            }
+        }
+        changed
+    }
+
+    /// A key free between two neighbours in painter's order, near place
+    /// `at`, if any gap is wide enough.
+    fn gap_key(&self, at: usize) -> Option<u64> {
+        let order = self.sorted();
+        let keys: Vec<u64> = std::iter::once(0)
+            .chain(order.iter().map(|&i| self.keys[i]))
+            .chain(std::iter::once(u64::MAX >> 1))
+            .collect();
+        let at = at.min(keys.len() - 2);
+        (at..keys.len() - 1)
+            .chain(0..at)
+            .map(|i| (keys[i], keys[i + 1]))
+            .find(|(low, high)| high - low >= 2)
+            .map(|(low, high)| low + (high - low) / 2)
+    }
+
+    fn key_taken(&self, key: u64) -> bool {
+        (0..self.quads.len()).any(|i| self.live[i] && self.keys[i] == key)
+    }
+
+    /// One frame of random edits, applied here and recorded in `delta`.
+    /// Rekeys come before the frame's writes, as paint makes them.
+    fn edit(&mut self, rng: &mut Rng, delta: &mut FrameDelta) {
+        let segments = self.quads.len() as u64;
+        let live = self.sorted().len();
+        if rng.below(2) == 0 && live > 0 {
+            let from = rng.below(live as u64) as usize;
+            let len = 1 + rng.below(12) as usize;
+            let rekeyed = self.respread(delta, from, len);
+            // A respread segment re-recorded in the same frame.
+            if let Some(&index) = rekeyed.first()
+                && rng.below(3) == 0
+            {
+                self.repaint(rng, index);
+                self.write(delta, index);
+            }
+        }
+        let index = rng.below(segments) as usize;
+        match rng.below(16) {
+            0 | 1 if self.live[index] => {
+                self.repaint(rng, index);
+                self.write(delta, index);
+            }
+            2 | 3 if self.live[index] => {
+                // A move to a gap elsewhere.
+                if let Some(key) = self.gap_key(rng.below(segments) as usize) {
+                    self.keys[index] = key;
+                    delta.set_order_key(self.id(index), key);
+                }
+            }
+            4 | 5 if self.live[index] => {
+                // Moved away, a respread where it was, and moved back to
+                // its old key when that key is still free: one order edit
+                // to the key the window holds, while rekeys may cross it.
+                let old = self.keys[index];
+                let at = self.sorted().iter().position(|&i| i == index).unwrap_or(0);
+                self.keys[index] = u64::MAX >> 2;
+                delta.set_order_key(self.id(index), self.keys[index]);
+                self.respread(delta, at.saturating_sub(2), 4);
+                if !self.key_taken(old) {
+                    self.keys[index] = old;
+                    delta.set_order_key(self.id(index), old);
+                }
+            }
+            6 if self.live[index] => {
+                // A caller that breaks the promise.
+                let key = rng.below(segments + 2) * SPACING / 2 + 1;
+                if !self.key_taken(key) {
+                    self.keys[index] = key;
+                    delta.rekey_keeping_order(self.id(index), key);
+                }
+            }
+            7 if self.live[index] => {
+                delta.remove_segment(self.id(index));
+                self.live[index] = false;
+                self.generations[index] += 1;
+            }
+            7..=9 if !self.live[index] => {
+                if let Some(key) = self.gap_key(rng.below(segments) as usize) {
+                    self.keys[index] = key;
+                    self.live[index] = true;
+                    self.repaint(rng, index);
+                    self.write(delta, index);
+                }
+            }
+            10 => {
+                let slot = rng.below(PALETTE as u64) as usize;
+                self.palette[slot] = PaletteEntry::from_color(color(rng));
+                delta
+                    .write_palette(slot as u16, &self.palette[slot..=slot])
+                    .expect("fits");
+            }
+            _ => {}
+        }
+    }
+}
+
+fn color(rng: &mut Rng) -> Color {
+    let channel = |rng: &mut Rng| rng.below(256) as u8;
+    let alpha = [255, 160, 96][rng.below(3) as usize];
+    Color::rgba(channel(rng), channel(rng), channel(rng), alpha)
+}
+
+/// A random quad over a good part of the target: segments overlap, so
+/// painter's order shows in the pixels.
+fn quad(rng: &mut Rng) -> QuadRec {
+    let x = rng.unit() * WIDTH as f32 - 12.0;
+    let y = rng.unit() * HEIGHT as f32 - 12.0;
+    let rect = [
+        x,
+        y,
+        x + 12.0 + rng.unit() * 40.0,
+        y + 10.0 + rng.unit() * 30.0,
+    ];
+    let fill = if rng.below(2) == 0 {
+        Paint::Literal(color(rng))
+    } else {
+        Paint::slot(rng.below(PALETTE as u64) as u16)
+    };
+    QuadRec::new(rect, fill, RowIndex::ZERO)
+}
+
+fn config() -> WindowConfig {
+    common::small_config()
+}
+
+fn new_window() -> (WindowRenderer, RetainedTarget) {
+    let shared = common::shared();
+    (
+        WindowRenderer::new(&shared, config()),
+        RetainedTarget::new(&shared, WIDTH, HEIGHT),
+    )
+}
+
+/// The pixels a new window draws for the scene.
+fn fresh(scene: &Scene) -> Vec<u8> {
+    let (mut window, target) = new_window();
+    window.apply(&scene.full());
+    window.render_full(&target);
+    target.read_pixels(&common::shared())
+}
+
+/// A frame of rekeys that keep the order, alone: no sort, no walk of the
+/// painter list, no footprint, no layer, no list, and the pixels a new
+/// window draws. The same keys as order edits (the positive control)
+/// sort and lay those segments out again.
+#[test]
+fn a_respread_frame_sorts_lays_out_and_builds_nothing() {
+    let shared = common::shared();
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    let mut scene = Scene::new(&mut rng, 24);
+    let (mut window, target) = new_window();
+    window.apply(&scene.full());
+    let first = window.render_full(&target);
+    assert!(first.lists_built && first.footprint_writes > 0 && first.layer_writes > 0);
+    window.render_full(&target);
+    let before = window.counters().store;
+
+    let mut delta = FrameDelta::new();
+    let rekeyed = scene.respread(&mut delta, 6, 10);
+    assert_eq!(rekeyed.len(), 10, "every key of the window changed");
+    assert_eq!((delta.rekeys().len(), delta.order_edits().len()), (10, 0));
+    window.apply(&delta);
+    let report = window.render_full(&target);
+    let store = window.counters().store;
+    assert_eq!(
+        (store.sorts, store.rebuilds),
+        (before.sorts, before.rebuilds),
+        "a respread sorts nothing and walks nothing"
+    );
+    assert_eq!(
+        (store.rekeys - before.rekeys, store.rekey_fallbacks),
+        (10, 0)
+    );
+    assert_eq!(
+        (report.footprint_writes, report.layer_writes),
+        (0, 0),
+        "a respread lays nothing out: {report:?}"
+    );
+    assert!(
+        !report.lists_built && report.order_bytes == 0,
+        "a respread builds no list: {report:?}"
+    );
+    assert_eq!(
+        differing(&target.read_pixels(&shared), &fresh(&scene)),
+        0,
+        "the window draws what a new one does"
+    );
+
+    // A respread whose first segment is re-recorded in the same frame,
+    // after its rekey and with the same runs: a rewrite in place, still
+    // no sort. The window applies rekeys before writes for this.
+    let before = window.counters().store;
+    let mut delta = FrameDelta::new();
+    let rekeyed = scene.respread(&mut delta, 2, 3);
+    assert!(!rekeyed.is_empty());
+    scene.write(&mut delta, rekeyed[0]);
+    window.apply(&delta);
+    let report = window.render_full(&target);
+    let store = window.counters().store;
+    assert_eq!(
+        (store.sorts, store.rebuilds, store.rekey_fallbacks),
+        (before.sorts, before.rebuilds, 0),
+        "a rekeyed segment re-recorded with its key is no move"
+    );
+    assert_eq!((report.footprint_writes, report.layer_writes), (0, 0));
+    assert_eq!(differing(&target.read_pixels(&shared), &fresh(&scene)), 0);
+
+    // The positive control: the same kind of keys as order edits.
+    let before = window.counters().store;
+    let mut delta = FrameDelta::new();
+    let order = scene.sorted();
+    for (n, &index) in order[6..16].iter().enumerate() {
+        scene.keys[index] += 1 + n as u64;
+        delta.set_order_key(scene.id(index), scene.keys[index]);
+    }
+    window.apply(&delta);
+    let report = window.render_full(&target);
+    let store = window.counters().store;
+    assert_eq!(store.sorts, before.sorts + 1, "an order edit sorts");
+    assert!(
+        report.footprint_writes > 0 && report.layer_writes > 0 && report.lists_built,
+        "an order edit lays out again: {report:?}"
+    );
+    assert_eq!(differing(&target.read_pixels(&shared), &fresh(&scene)), 0);
+}
+
+/// Rekeys that break the order draw as the moves they are: one past its
+/// neighbours, two that cross an unmoved segment together, and a respread
+/// over the key a moved segment comes back to in the same delta.
+#[test]
+fn rekeys_that_break_the_order_draw_as_moves() {
+    let shared = common::shared();
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let mut scene = Scene::new(&mut rng, 8);
+    scene.keys = (1..=8).map(|i| i * SPACING).collect();
+    // Every segment one large quad over the whole target, of its own
+    // translucent colour: the pixels show the whole order.
+    for index in 0..8 {
+        let rgb = (
+            32 * index as u8,
+            255 - 32 * index as u8,
+            64 + 16 * index as u8,
+        );
+        scene.quads[index] = vec![QuadRec::new(
+            [
+                4.0 + index as f32,
+                2.0,
+                WIDTH as f32 - 4.0,
+                HEIGHT as f32 - 2.0,
+            ],
+            Paint::Literal(Color::rgba(rgb.0, rgb.1, rgb.2, 128)),
+            RowIndex::ZERO,
+        )];
+    }
+    let (mut window, target) = new_window();
+    window.apply(&scene.full());
+    window.render_full(&target);
+    let check = |window: &mut WindowRenderer, scene: &Scene, what: &str| {
+        window.render_full(&target);
+        assert_eq!(
+            differing(&target.read_pixels(&shared), &fresh(scene)),
+            0,
+            "{what}: the window draws what a new one does"
+        );
+    };
+    let rekey = |scene: &mut Scene, delta: &mut FrameDelta, index: usize, key: u64| {
+        scene.keys[index] = key;
+        delta.rekey_keeping_order(scene.id(index), key);
+    };
+
+    // Segment 0 past segments 1 and 2.
+    let mut delta = FrameDelta::new();
+    rekey(&mut scene, &mut delta, 0, 3 * SPACING + 1);
+    window.apply(&delta);
+    assert_eq!(window.counters().store.rekey_fallbacks, 1);
+    check(&mut window, &scene, "one past its neighbours");
+
+    // Segments 4 and 5 together past unmoved segment 6: the pair out of
+    // order is (5, 6), and 4 crossed 6 as well.
+    let mut delta = FrameDelta::new();
+    rekey(&mut scene, &mut delta, 4, 7 * SPACING + 10);
+    rekey(&mut scene, &mut delta, 5, 7 * SPACING + 20);
+    window.apply(&delta);
+    assert_eq!(window.counters().store.rekey_fallbacks, 2);
+    check(&mut window, &scene, "two past an unmoved one");
+
+    // Segment 6, now just before segment 4, moves away and back to its
+    // own key in one delta, while a respread carries segment 4 from after
+    // it to before it. The store sees an edit to the key it holds.
+    assert_eq!(&scene.sorted()[4..7], [6, 4, 5]);
+    let old = scene.keys[6];
+    let mut delta = FrameDelta::new();
+    delta.set_order_key(scene.id(6), u64::MAX >> 2);
+    rekey(&mut scene, &mut delta, 4, old - 1);
+    delta.set_order_key(scene.id(6), old);
+    assert_eq!(delta.order_edits().len(), 1, "one edit, to the old key");
+    window.apply(&delta);
+    assert_eq!(window.counters().store.rekey_fallbacks, 3);
+    check(&mut window, &scene, "a move back over a respread");
+}
+
+/// Two thousand frames of random respreads, moves, moves back over
+/// respreads, bad rekeys, rewrites, removals and remounts, some frames
+/// folded together before they apply, now and then a FULL delta: every
+/// frame draws what a new window draws. Both the key-write path and the
+/// fallback run, and the key-write path takes most frames with rekeys.
+#[test]
+fn random_rekeys_draw_what_a_new_window_draws() {
+    const FRAMES: u32 = 2000;
+    let shared = common::shared();
+    let mut rng = Rng(0x5851_f42d_4c95_7f2d);
+    let mut scene = Scene::new(&mut rng, 32);
+    let (mut window, target) = new_window();
+    let (mut reference, reference_target) = new_window();
+    window.apply(&scene.full());
+    // Pooled shells, as the mailbox's: a fold needs room it never grows.
+    let mut accumulated = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    let mut newer = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    let mut full;
+    let (mut folds, mut fulls, mut rekeyed_frames) = (0u32, 0u32, 0u32);
+    for frame in 1..=FRAMES {
+        let delta = if rng.below(100) == 0 {
+            fulls += 1;
+            full = scene.full();
+            &full
+        } else {
+            accumulated.reset();
+            scene.edit(&mut rng, &mut accumulated);
+            // Frames the drawing thread missed, folded into this one.
+            for _ in 0..rng.below(4).saturating_sub(1) {
+                newer.reset();
+                scene.edit(&mut rng, &mut newer);
+                let report = accumulated.absorb_newer(&newer);
+                assert!(!report.overflowed, "frame {frame}");
+                folds += 1;
+            }
+            &accumulated
+        };
+        rekeyed_frames += u32::from(!delta.rekeys().is_empty());
+        window.apply(delta);
+        window.render_full(&target);
+        reference.apply(&scene.full());
+        reference.render_full(&reference_target);
+        let differ = differing(
+            &target.read_pixels(&shared),
+            &reference_target.read_pixels(&shared),
+        );
+        assert_eq!(differ, 0, "frame {frame}: {differ} pixels differ");
+    }
+    let store = window.counters().store;
+    eprintln!(
+        "rekeys: {FRAMES} frames, {rekeyed_frames} with rekeys, {} keys written, {} fallbacks, \
+         {folds} folds, {fulls} FULL, {} sorts",
+        store.rekeys, store.rekey_fallbacks, store.sorts
+    );
+    assert!(folds > 500 && fulls > 5, "the folds and FULL deltas ran");
+    assert!(store.rekey_fallbacks > 50, "the fallback ran");
+    assert!(
+        u64::from(rekeyed_frames) > 2 * store.rekey_fallbacks,
+        "most frames with rekeys write keys only"
+    );
+}

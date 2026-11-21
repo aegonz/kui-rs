@@ -60,6 +60,13 @@ fn apply(model: &mut Model, delta: &FrameDelta) {
         model.palette.clear();
         model.slots.clear();
     }
+    for rekey in delta.rekeys() {
+        if let Some(segment) = model.segments.get_mut(&rekey.id.index())
+            && segment.0 == rekey.id.generation()
+        {
+            segment.1 = rekey.key;
+        }
+    }
     for id in delta.removed() {
         if model
             .segments
@@ -114,6 +121,9 @@ enum Op {
     Write(u32, u32, u64, u32),
     Remove(u32, u32),
     Order(u32, u32, u64),
+    /// A rekey that keeps the order (the model holds keys, not the order
+    /// promise, which the drawing thread checks).
+    Rekey(u32, u32, u64),
     /// Row (index, generation) with a parent.
     Row(u32, u32, u32),
     /// Palette from a slot, a count and a value.
@@ -165,6 +175,9 @@ fn build_into(delta: &mut FrameDelta, flags: DeltaFlags, ops: &[Op]) {
             }
             Op::Remove(index, generation) => delta.remove_segment(seg(index, generation)),
             Op::Order(index, generation, key) => delta.set_order_key(seg(index, generation), key),
+            Op::Rekey(index, generation, key) => {
+                delta.rekey_keeping_order(seg(index, generation), key);
+            }
             Op::Row(index, generation, parent) => {
                 delta.write_row(
                     PropId::new(index, generation).expect("24-bit index"),
@@ -230,6 +243,16 @@ fn assigned(delta: &FrameDelta) -> Vec<(u32, u8, u32)> {
         .slot_assignments()
         .iter()
         .map(|a| (a.slot.index(), a.slot.generation(), a.key.words()[0]))
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+fn rekeyed(delta: &FrameDelta) -> Vec<(u32, u32, u64)> {
+    let mut out: Vec<_> = delta
+        .rekeys()
+        .iter()
+        .map(|r| (r.id.index(), r.id.generation(), r.key))
         .collect();
     out.sort_unstable();
     out
@@ -384,6 +407,73 @@ fn fold_rules() {
             },
         ),
         (
+            "rekeys fold by id, newest wins, beside an older one's",
+            &[Write(1, 0, 0, 0), Write(2, 0, 0, 0)],
+            (none, &[Rekey(1, 0, 5), Rekey(2, 0, 6)]),
+            (none, &[Rekey(1, 0, 7)]),
+            |d| {
+                assert_eq!(rekeyed(d), [(1, 0, 7), (2, 0, 6)]);
+                assert!(d.order_edits().is_empty());
+            },
+        ),
+        (
+            "a newer write keeps an older rekey",
+            &[Write(1, 0, 0, 0)],
+            (none, &[Rekey(1, 0, 5)]),
+            (none, &[Write(1, 0, 5, 2)]),
+            |d| {
+                assert_eq!((written(d), rekeyed(d)), (vec![(1, 0, 5)], vec![(1, 0, 5)]));
+            },
+        ),
+        (
+            "a newer rekey is an older write's key",
+            &[],
+            (none, &[Write(1, 0, 5, 3)]),
+            (none, &[Rekey(1, 0, 9)]),
+            |d| {
+                assert_eq!((written(d), rekeyed(d)), (vec![(1, 0, 9)], vec![]));
+            },
+        ),
+        (
+            "a newer rekey is an older order edit's key",
+            &[Write(1, 0, 0, 0)],
+            (none, &[Order(1, 0, 5)]),
+            (none, &[Rekey(1, 0, 9)]),
+            |d| {
+                assert!(rekeyed(d).is_empty());
+                assert_eq!(d.order_edits().len(), 1);
+                assert_eq!(d.order_edits()[0].key, 9);
+            },
+        ),
+        (
+            "a newer order edit replaces an older rekey",
+            &[Write(1, 0, 0, 0)],
+            (none, &[Rekey(1, 0, 5)]),
+            (none, &[Order(1, 0, 9)]),
+            |d| {
+                assert!(rekeyed(d).is_empty());
+                assert_eq!(d.order_edits()[0].key, 9);
+            },
+        ),
+        (
+            "a remove drops an older rekey",
+            &[Write(1, 0, 0, 0)],
+            (none, &[Rekey(1, 0, 5)]),
+            (none, &[Remove(1, 0)]),
+            |d| {
+                assert!(rekeyed(d).is_empty());
+            },
+        ),
+        (
+            "a rekey of a remounted segment applies before its write",
+            &[Write(1, 0, 0, 0)],
+            (none, &[Rekey(1, 0, 5)]),
+            (none, &[Write(1, 1, 2, 2)]),
+            |d| {
+                assert_eq!((written(d), rekeyed(d)), (vec![(1, 1, 2)], vec![(1, 0, 5)]));
+            },
+        ),
+        (
             "the newest row per id wins",
             &[],
             (none, &[Row(3, 0, 1), Row(4, 0, 2)]),
@@ -418,12 +508,15 @@ fn fold_rules() {
                     Palette(1, 2, 0.5),
                     Write(1, 0, 4, 3),
                     Remove(5, 0),
+                    Rekey(1, 0, 6),
+                    Rekey(7, 0, 2),
                     Palette(0, 1, 0.25),
                 ],
             ),
             (full, &[Write(2, 0, 1, 2), Palette(0, 3, 1.0)]),
             |d| {
                 assert_eq!((written(d), removed(d)), (vec![(2, 0, 1)], vec![]));
+                assert!(rekeyed(d).is_empty());
                 let firsts: Vec<_> = d.palette_writes().iter().map(|p| p.first).collect();
                 assert_eq!(firsts, [0], "only the full delta's palette");
                 assert!(d.flags.contains(DeltaFlags::FULL | DeltaFlags::PALETTE));
@@ -676,7 +769,7 @@ impl App {
         for _ in 0..rng.below(12) {
             let index = rng.below(12);
             let live = self.live.get(&index).copied();
-            let op = match (rng.below(9), live) {
+            let op = match (rng.below(11), live) {
                 (0 | 1, Some((generation, key, _))) => {
                     let tag = rng.below(1000);
                     let key = if rng.below(2) == 0 {
@@ -727,6 +820,19 @@ impl App {
                 (8, _) if !self.dead.is_empty() => {
                     let (index, generation) = self.dead[rng.below(self.dead.len() as u32) as usize];
                     Op::Remove(index, generation)
+                }
+                (9, Some((generation, _, tag))) => {
+                    let key = u64::from(rng.below(100));
+                    self.live.insert(index, (generation, key, tag));
+                    Op::Rekey(index, generation, key)
+                }
+                // A stale rekey, of a segment unmounted or replaced.
+                (10, _) if !self.dead.is_empty() => {
+                    let (index, generation) = self.dead[rng.below(self.dead.len() as u32) as usize];
+                    if self.live.get(&index).is_some_and(|l| l.0 == generation) {
+                        continue;
+                    }
+                    Op::Rekey(index, generation, u64::from(rng.below(100)))
                 }
                 (_, None) => self.mount(index, rng),
                 _ => continue,

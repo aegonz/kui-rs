@@ -13,8 +13,9 @@ use crate::delta::{ARENA_BUDGET_BYTES, DeltaFlags, FrameDelta, Run, SegmentWrite
 #[must_use = "an overflowed fold must be answered with a FULL delta"]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FoldReport {
-    /// The newer delta's entries replayed: removals, segment writes, runs,
-    /// order edits, rows, palette writes and slot assignments.
+    /// The newer delta's entries replayed: rekeys, removals, segment
+    /// writes, runs, order edits, rows, palette writes and slot
+    /// assignments.
     pub entries: usize,
     /// Bytes copied into the accumulated arena.
     pub bytes_copied: usize,
@@ -86,11 +87,14 @@ impl FrameDelta {
     /// Absorb `newer`, the delta published after this one, so that applying
     /// the result equals applying this delta and then `newer`.
     ///
-    /// `newer` is replayed onto this delta in its apply order (removals,
-    /// writes, order edits, rows, palette writes, slot assignments) through
-    /// the builder's own rules, so each of its entries costs O(1) lookups
-    /// plus the copy of its bytes, and this delta's size never enters the
-    /// cost. Superseded
+    /// `newer` is replayed onto this delta in its apply order (rekeys,
+    /// removals, writes, order edits, rows, palette writes, slot
+    /// assignments) through the builder's own rules, so each of its entries
+    /// costs O(1) lookups plus the copy of its bytes, and this delta's size
+    /// never enters the cost. A rekey folded after this delta's moves may
+    /// no longer keep the order against the state before them; the drawing
+    /// thread's check catches that and applies the rekeys as order edits.
+    /// Superseded
     /// runs and bytes stay here as garbage until the shell is reset. The
     /// sequence number and target come from `newer`; each rider is
     /// `newer`'s when it has one.
@@ -105,9 +109,9 @@ impl FrameDelta {
     ///   slots.
     /// - **The fold never allocates.** If replaying `newer` would pass
     ///   `budget_bytes` or the capacity of the arena, of any list (runs,
-    ///   segment writes, removals, order edits, rows, palette writes, slot
-    ///   assignments) or of the private indexes, the changes are dropped
-    ///   and the result is
+    ///   segment writes, removals, order edits, rekeys, rows, palette
+    ///   writes, slot assignments) or of the private indexes, the changes
+    ///   are dropped and the result is
     ///   [`DeltaFlags::OVERFLOWED`]: riders only, until a FULL delta is
     ///   absorbed. The one exception is a delta emptied by a FULL `newer`:
     ///   it takes that delta whatever its size, since refusing could never
@@ -150,6 +154,9 @@ impl FrameDelta {
         self.flags = self.flags | newer.flags;
 
         let mut report = FoldReport::default();
+        for rekey in &newer.rekeys {
+            self.rekey_keeping_order(rekey.id, rekey.key);
+        }
         for &id in &newer.removed {
             self.remove_segment(id);
         }
@@ -181,7 +188,8 @@ impl FrameDelta {
         for &assign in &newer.slots {
             self.put_slot(assign);
         }
-        report.entries += newer.removed.len()
+        report.entries += newer.rekeys.len()
+            + newer.removed.len()
             + newer.segments.len()
             + newer.order.len()
             + newer.rows.len()
@@ -211,6 +219,11 @@ impl FrameDelta {
                 self.removed.capacity(),
             )
             && fits(self.order.len(), newer.order.len(), self.order.capacity())
+            && fits(
+                self.rekeys.len(),
+                newer.rekeys.len(),
+                self.rekeys.capacity(),
+            )
             && fits(self.rows.len(), newer.rows.len(), self.rows.capacity())
             && fits(
                 self.palette.len(),
