@@ -1,6 +1,7 @@
 //! Paint to records (S7a), through a window's frames: the cutoff, roots
 //! and moves, removals, keys, FULL, the palette, and records in their
-//! root's units.
+//! root's units; and the test hooks (the replay, the stored segments, the
+//! Paint recheck).
 
 use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind, RecordReserve, SegmentSpec};
 use kui_core::paint::PaintStats;
@@ -11,7 +12,7 @@ use kui_core::slots::At;
 use kui_records::PropId;
 use kui_records::{
     DeltaCapacity, DeltaFlags, FrameDelta, KindId, Layer, LineRec, Paint, PaletteEntry, QuadRec,
-    Record, RowIndex, RowKind, flags,
+    Record, RowIndex, RowKind, RowWrite, SegmentId, flags,
 };
 
 const CAP: DeltaCapacity = DeltaCapacity {
@@ -87,7 +88,9 @@ impl Body for Tile {
     }
 
     fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
-        self.paints += 1;
+        if !cx.is_recheck() {
+            self.paints += 1;
+        }
         let paint = Paint::slot(self.slot);
         let mut rects = self.rects.as_slice();
         if let (Some(row), [first, rest @ ..]) = (self.group, rects) {
@@ -914,4 +917,145 @@ fn set_rows_on_a_root_leaves_its_descendants_right() {
     // The child's stored records still name the root's origin row.
     w.full();
     assert_eq!(w.quads(child)[0].row(), origin.index());
+}
+
+/// A delta's segment writes (id, key, layer, root row, record bytes), row
+/// writes and palette writes, in order.
+type Contents = (
+    Vec<(SegmentId, u64, Layer, RowIndex, Vec<u8>)>,
+    Vec<RowWrite>,
+    Vec<(u32, Vec<PaletteEntry>)>,
+);
+
+fn contents(delta: &FrameDelta) -> Contents {
+    let segments = delta
+        .segments()
+        .iter()
+        .map(|write| {
+            let bytes = delta
+                .runs_of(write)
+                .iter()
+                .flat_map(|run| delta.run_bytes(run).to_vec())
+                .collect();
+            (
+                write.id,
+                write.order_key,
+                write.layer,
+                write.root_row,
+                bytes,
+            )
+        })
+        .collect();
+    let palette = delta
+        .palette_writes()
+        .iter()
+        .map(|write| (write.first, delta.palette_entries(write).to_vec()))
+        .collect();
+    (segments, delta.rows().to_vec(), palette)
+}
+
+/// The replay is what a FULL frame publishes, and changes nothing: no
+/// stat moves and the next frame writes nothing. The stored segments are
+/// what was published, keyed by the node's label; a node with no segment
+/// has none, and one that stopped drawing holds no records.
+#[test]
+fn a_replay_is_the_full_frame_and_the_store_is_what_was_published() {
+    let mut w = Window::new();
+    let root = w.root();
+    let a = w.mount(root, leaf(), Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 1));
+    let b = w.mount(root, root_leaf(), Tile::new(&[[0.0, 0.0, 2.0, 2.0]], 2));
+    let c = w.mount(root, container(), Tile::default());
+    let gone = w.mount(root, leaf(), Tile::new(&[[0.0, 0.0, 3.0, 3.0]], 3));
+    w.phases
+        .lease()
+        .set_palette(2, &[PaletteEntry { rgba: [1.0; 4] }; 3])
+        .unwrap();
+    w.frame();
+    let published = w.quads(a);
+    w.edit(gone, PAINT_LANE, |tile| tile.rects.clear());
+    w.frame();
+    let stats = w.stats();
+    let mut replay = FrameDelta::with_capacity(CAP);
+    w.phases.replay(&mut replay);
+    assert_eq!(w.stats(), stats, "the replay moves no stat");
+    assert!(replay.flags.contains(DeltaFlags::FULL));
+    w.frame();
+    assert!(w.delta.is_empty(), "the replay queued nothing");
+    w.full();
+    assert_eq!(contents(&replay), contents(&w.delta), "the FULL frame's");
+    let stored = w.phases.stored_segment(a).expect("a declared a segment");
+    assert!(stored.published);
+    assert_eq!(stored.key, label(&w, a));
+    assert_eq!(
+        (stored.layer, stored.root_row),
+        (Layer::Base, row(root, &w.phases))
+    );
+    let bytes: Vec<(KindId, Vec<u8>)> = published
+        .iter()
+        .map(|quad| (KindId::Quad, bytemuck::bytes_of(quad).to_vec()))
+        .collect();
+    assert_eq!(stored.records, bytes, "what was published");
+    assert_eq!(
+        w.phases.stored_segment(b).map(|b| b.root_row),
+        Some(row(b, &w.phases)),
+        "a root draws with its own origin row"
+    );
+    assert_eq!(w.phases.stored_segment(c), None, "no segment");
+    let emptied = w.phases.stored_segment(gone).expect("a segment");
+    assert!(!emptied.published && emptied.records.is_empty());
+}
+
+/// F-163: the recheck re-runs each painting node that waits for no Paint,
+/// tells it so, and reports one whose stored records it no longer draws;
+/// it skips a node marked to paint, counts no visit, moves no stat and
+/// queues nothing.
+#[test]
+fn a_recheck_reports_a_stale_store_and_changes_nothing() {
+    let mut w = Window::new();
+    let root = w.root();
+    let a = w.mount(root, leaf(), Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 1));
+    let b = w.mount(root, leaf(), Tile::new(&[[0.0, 0.0, 2.0, 2.0]], 2));
+    w.frame();
+    assert_eq!(w.phases.recheck_paint(), [], "a fresh store");
+    // The control: a stale one, changed with no Paint marked.
+    w.edit(a, LaneBits::NONE, |tile| tile.slot = 7);
+    let (visits, stats, paints) = (w.phases.visits(), w.stats(), w.tile(a).paints);
+    assert_eq!(w.phases.recheck_paint(), [a]);
+    assert_eq!(w.phases.visits(), visits, "no visit counted");
+    assert_eq!(w.stats(), stats, "no stat moved");
+    assert_eq!(w.tile(a).paints, paints, "told it is a recheck");
+    w.frame();
+    assert!(w.delta.is_empty(), "nothing queued");
+    // A node marked to paint is left to its Paint.
+    w.edit(b, PAINT_LANE, |tile| tile.slot = 8);
+    assert_eq!(w.phases.recheck_paint(), [a]);
+    w.frame();
+    assert_eq!(w.written(), [b.index()]);
+}
+
+/// What a FULL frame writes counts as written: a move that leaves a root
+/// it wrote in place writes nothing, and an unmount removes a segment it
+/// wrote.
+#[test]
+fn what_a_full_frame_writes_counts_as_published() {
+    let mut w = Window::new();
+    let root = w.root();
+    let c = w.mount(root, container(), Tile::default());
+    let r = w.mount(c, root_leaf(), Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 1));
+    let a = w.mount(root, leaf(), Tile::new(&[[0.0, 0.0, 2.0, 2.0]], 2));
+    w.edit(root, PLACE_LANE, |tile| tile.at = vec![[10.0, 0.0]]);
+    w.edit(c, PLACE_LANE, |tile| tile.at = vec![[5.0, 0.0]]);
+    w.full();
+    assert_eq!(w.written(), [r.index(), a.index()]);
+    w.edit(root, PLACE_LANE, |tile| tile.at = vec![[10.5, 0.0]]);
+    w.edit(c, PLACE_LANE, |tile| tile.at = vec![[4.5, 0.0]]);
+    let frame = w.frame();
+    assert!(w.phases.moved().contains(&r));
+    assert!(!frame.shown && w.delta.is_empty(), "{:?}", w.delta.rows());
+    w.phases.lease().unmount(a).expect("an unmount");
+    w.frame();
+    assert_eq!(
+        w.delta.removed(),
+        [SegmentId::new(a.index(), a.generation()).unwrap()]
+    );
 }

@@ -11,7 +11,9 @@ use kui_host::app::headless::HeadlessLoop;
 use kui_host::app::wake::WakeReason;
 use kui_host::event::WindowEvent;
 use kui_host::input::{EventTimestamp, InputEvent, Modifiers, MouseButton};
+use kui_records::FrameDelta;
 
+use crate::window::Tap;
 use crate::{CoreWindow, Drawing, Viewport};
 
 /// Refreshes a new or busy harness may take to settle: its frame, two
@@ -120,12 +122,35 @@ impl Harness {
     ///
     /// As [`Self::new`].
     pub fn with_config(env: Env, config: Config, root: impl Body) -> Self {
+        Self::make(env, config, root, None)
+    }
+
+    /// [`Self::with_config`], with `tap` called with every frame's delta
+    /// from the first ([`CoreWindow::tap`]).
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::new`].
+    pub fn tapped(
+        env: Env,
+        config: Config,
+        root: impl Body,
+        tap: impl FnMut(&FrameDelta) + Send + 'static,
+    ) -> Self {
+        Self::make(env, config, root, Some(Box::new(tap)))
+    }
+
+    fn make(env: Env, config: Config, root: impl Body, tap: Option<Box<Tap>>) -> Self {
         let drawing = env.pixels.then(|| {
             let renderer = crate::renderer_config(&config, super::window_config());
             Drawing::new(&super::device(), renderer, env.viewport)
         });
         let driver = HeadlessLoop::with_core(env.period, |wake| {
-            CoreWindow::new(env.viewport, wake, config, root, drawing)
+            let mut core = CoreWindow::new(env.viewport, wake, config, root, drawing);
+            if let Some(tap) = tap {
+                core.tap(tap);
+            }
+            core
         });
         // The harness's own hub, never registered: no report reads it.
         #[cfg(feature = "metrics")]

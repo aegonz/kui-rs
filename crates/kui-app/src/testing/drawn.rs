@@ -1,0 +1,184 @@
+//! The oracle's drawing side ([`Drawn`]): what kui-render would hold after
+//! applying every delta a window published, kept as plain maps with no
+//! GPU, so the oracle can compare it with the reference's records.
+//!
+//! A delta applies in its own order: a FULL delta clears everything
+//! first; then removals (an index's live segment of a generation no newer
+//! than the removal's), the order edits and rekeys (the live segment of
+//! the same id takes the key), the segment writes (each replaces its
+//! index), the row writes and the palette writes.
+//!
+//! A window's tap ([`tap`], `Harness::tapped`) applies each frame's delta
+//! to a shared [`Tapped`].
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use kui_records::{
+    DeltaFlags, FrameDelta, KindId, Layer, LineRec, PaletteEntry, QuadRec, Record, RowIndex,
+    RowLocal, SegmentId,
+};
+
+/// One record, as its kind and bytes.
+pub type Rec = (KindId, Vec<u8>);
+
+/// A live segment on the drawing side.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Seg {
+    /// Its id.
+    pub id: SegmentId,
+    /// Its layer.
+    pub layer: Layer,
+    /// The row its order hangs from.
+    pub root_row: RowIndex,
+    /// Its painter's-order key.
+    pub key: u64,
+    /// Its records, in recording order.
+    pub records: Vec<Rec>,
+}
+
+/// What the last delta carried.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Last {
+    /// It was FULL.
+    pub full: bool,
+    /// The segments it wrote.
+    pub written: Vec<SegmentId>,
+    /// The segments it removed.
+    pub removed: Vec<SegmentId>,
+    /// Its order edits and rekeys.
+    pub key_edits: usize,
+    /// Its row writes.
+    pub rows: usize,
+    /// Its palette writes.
+    pub palette: usize,
+    /// It carried nothing.
+    pub empty: bool,
+}
+
+/// The drawing side: segments by index, rows by index, the palette.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Drawn {
+    /// Live segments, by index.
+    pub segments: BTreeMap<u32, Seg>,
+    /// Local rows written, by index.
+    pub rows: BTreeMap<u32, RowLocal>,
+    /// The palette's slots written.
+    pub palette: Vec<PaletteEntry>,
+    /// Deltas applied.
+    pub deltas: u64,
+}
+
+/// The drawing side a window's frames built, and what each delta carried
+/// since the last [`Tapped::take`].
+#[derive(Debug, Default)]
+pub struct Tapped {
+    /// The drawing side.
+    pub drawn: Drawn,
+    lasts: Vec<Last>,
+}
+
+impl Tapped {
+    /// What each delta carried since the last take, in order.
+    pub fn take(&mut self) -> Vec<Last> {
+        std::mem::take(&mut self.lasts)
+    }
+}
+
+/// A window tap that applies every delta to `shared`.
+pub fn tap(shared: &Arc<Mutex<Tapped>>) -> impl FnMut(&FrameDelta) + Send + 'static {
+    let shared = Arc::clone(shared);
+    move |delta| {
+        let mut tapped = shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let last = tapped.drawn.apply(delta);
+        tapped.lasts.push(last);
+    }
+}
+
+/// `delta`'s records of `write`, in recording order.
+pub fn records_of(delta: &FrameDelta, write: &kui_records::SegmentWrite) -> Vec<Rec> {
+    let mut records = Vec::new();
+    for run in delta.runs_of(write) {
+        if let Some(quads) = delta.run_records::<QuadRec>(run) {
+            records.extend(
+                quads
+                    .iter()
+                    .map(|quad| (KindId::Quad, bytemuck::bytes_of(quad).to_vec())),
+            );
+        } else if let Some(lines) = delta.run_records::<LineRec>(run) {
+            records.extend(
+                lines
+                    .iter()
+                    .map(|line| (KindId::Line, bytemuck::bytes_of(line).to_vec())),
+            );
+        } else {
+            panic!("the oracle draws quads and lines, not {:?}", run.kind);
+        }
+    }
+    records
+}
+
+/// A record's bytes.
+pub fn rec<R: Record>(record: &R) -> Rec {
+    (R::KIND, bytemuck::bytes_of(record).to_vec())
+}
+
+impl Drawn {
+    /// Apply `delta`; returns what it carried.
+    pub fn apply(&mut self, delta: &FrameDelta) -> Last {
+        self.deltas += 1;
+        let full = delta.flags.contains(DeltaFlags::FULL);
+        if full {
+            self.segments.clear();
+            self.rows.clear();
+            self.palette.clear();
+        }
+        for &id in delta.removed() {
+            if self
+                .segments
+                .get(&id.index())
+                .is_some_and(|seg| seg.id.generation() <= id.generation())
+            {
+                self.segments.remove(&id.index());
+            }
+        }
+        for edit in delta.order_edits().iter().chain(delta.rekeys()) {
+            if let Some(seg) = self.segments.get_mut(&edit.id.index())
+                && seg.id == edit.id
+            {
+                seg.key = edit.key;
+            }
+        }
+        for write in delta.segments() {
+            self.segments.insert(
+                write.id.index(),
+                Seg {
+                    id: write.id,
+                    layer: write.layer,
+                    root_row: write.root_row,
+                    key: write.order_key,
+                    records: records_of(delta, write),
+                },
+            );
+        }
+        for write in delta.rows() {
+            self.rows.insert(write.id.index(), write.row);
+        }
+        for write in delta.palette_writes() {
+            let end = (write.first + write.count) as usize;
+            if self.palette.len() < end {
+                self.palette.resize(end, PaletteEntry::default());
+            }
+            self.palette[write.first as usize..end].copy_from_slice(delta.palette_entries(write));
+        }
+        Last {
+            full,
+            written: delta.segments().iter().map(|write| write.id).collect(),
+            removed: delta.removed().to_vec(),
+            key_edits: delta.order_edits().len() + delta.rekeys().len(),
+            rows: delta.rows().len(),
+            palette: delta.palette_writes().len(),
+            empty: delta.is_empty(),
+        }
+    }
+}
