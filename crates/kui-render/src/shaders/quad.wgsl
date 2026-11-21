@@ -138,9 +138,9 @@ fn quad_vertex(vertex: u32, record: u32) -> QuadOut {
         // Each corner's own device position, snapped: two quads of one row
         // that share an edge compute it with the same expression of the
         // same value, so they snap it to the same pixel edge and share no
-        // pixel (F-143). The device box's half extents (a quarter turn swaps
-        // the frame's axes) tell a hairline, and the snapped box is turned
-        // back into the frame's.
+        // pixel (the layering relies on it). The device box's half extents
+        // (a quarter turn swaps the frame's axes) tell a hairline, and the
+        // snapped box is turned back into the frame's.
         let ext = vec2(
             dot(half, abs(vec2(ux.x, uy.x))),
             dot(half, abs(vec2(ux.y, uy.y))),

@@ -10,7 +10,7 @@
 //! one pass over the live segments; it grows only when the live runs alone
 //! fill it, a structural frame, counted.
 
-use kui_records::{KindId, Layer};
+use kui_records::{KindId, Layer, Run};
 
 use super::alloc::Block;
 use crate::kinds::DRAWN;
@@ -45,7 +45,8 @@ pub(crate) struct RunInfo {
     /// The run's layer within that group.
     pub(crate) layer: i32,
     /// Bounds, row, pad, kind or flags changed since the layering last saw
-    /// the run (or it is new): its footprint and layer are recomputed.
+    /// the run, or it became one record or more than one (or it is new):
+    /// its footprint, exactness and layer are recomputed.
     pub(crate) stale: bool,
 }
 
@@ -70,15 +71,19 @@ impl Default for RunInfo {
 
 impl RunInfo {
     /// Whether `other` draws over the same box, row and kind, with the same
-    /// run flags: its cached footprint, exactness and layer still hold. (A
-    /// plain quad that becomes a shadow of no reach keeps its bounds and
-    /// pad, and loses the flags.)
+    /// run flags, and (for a plain run that is not wide, whose exactness
+    /// reads it) is one record exactly when this is: its cached footprint,
+    /// exactness and layer still hold. (A plain quad that becomes a shadow
+    /// of no reach keeps its bounds and pad, and loses the flags; a narrow
+    /// quad split in two along its box keeps its bounds and flags, and is
+    /// exact no longer.)
     pub(crate) fn same_shape(&self, other: &Self) -> bool {
         self.bounds == other.bounds
             && self.row == other.row
             && self.pad == other.pad
             && self.kind == other.kind
             && self.flags == other.flags
+            && (self.flags != Run::SNAPPED_PLAIN || (self.count == 1) == (other.count == 1))
     }
 }
 

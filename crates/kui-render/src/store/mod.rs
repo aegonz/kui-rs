@@ -632,11 +632,11 @@ impl Store {
     }
 
     /// Store a write's kept runs. A run that keeps its slot and its shape
-    /// (bounds, row, pad, kind and run flags) keeps its cached footprint
-    /// and layer; any other is stale, and the footprints it had are
-    /// vacated. `moved`: the live segment changed its place in painter's
-    /// order, so all its runs are. Whether the runs' kinds or counts
-    /// changed, which moves the painter entries' addresses.
+    /// ([`RunInfo::same_shape`]) keeps its cached footprint and layer; any
+    /// other is stale, and the footprints it had are vacated. `moved`: the
+    /// live segment changed its place in painter's order, so all its runs
+    /// are. Whether the runs' kinds or counts changed, which moves the
+    /// painter entries' addresses.
     fn place_runs(&mut self, index: usize, runs: &[Run], kept_runs: usize, moved: bool) -> bool {
         let max_rows = self.max_rows;
         let same_len = self.table.runs_of(index).len() == kept_runs;
