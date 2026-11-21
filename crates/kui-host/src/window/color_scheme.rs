@@ -10,3 +10,31 @@ pub enum SystemColorScheme {
     #[default]
     Dark,
 }
+
+impl From<winit::window::Theme> for SystemColorScheme {
+    /// The scheme of winit's `ThemeChanged`, for the host's
+    /// `WindowEvent::ThemeChanged`.
+    fn from(theme: winit::window::Theme) -> Self {
+        match theme {
+            winit::window::Theme::Light => Self::Light,
+            winit::window::Theme::Dark => Self::Dark,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn winit_themes_map_to_their_schemes() {
+        assert_eq!(
+            SystemColorScheme::from(winit::window::Theme::Light),
+            SystemColorScheme::Light
+        );
+        assert_eq!(
+            SystemColorScheme::from(winit::window::Theme::Dark),
+            SystemColorScheme::Dark
+        );
+    }
+}

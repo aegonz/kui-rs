@@ -99,8 +99,8 @@ use crate::window::WindowPresentation;
 pub trait UiCore<T = SurfaceFrame>: Send + 'static {
     /// One window event, at the loop's clock sample `now`. Returns whether
     /// it changed what the window shows. Input is scheduled whatever this
-    /// returns (the scheduler times pointer input); other events (a theme,
-    /// a background) ask for a frame only when this returns `true`.
+    /// returns (the scheduler times pointer input); other events (a theme)
+    /// ask for a frame only when this returns `true`.
     fn event(&mut self, event: &WindowEvent, now: Instant) -> bool;
 
     /// When the core next needs a frame of its own accord (an animation, a
