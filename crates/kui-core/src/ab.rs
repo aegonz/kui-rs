@@ -7,13 +7,16 @@
 //! layout changes the bodies here, and the check measures it as a product
 //! change.
 
+use std::time::Instant;
+
 use kui_records::{DeltaCapacity, FrameDelta};
 
 use crate::cells::{Changes, Latest, LatestTx, Local, Rows, Shared, SharedTx};
 use crate::inbox::{Budget, Inbox, InboxTx, Overflow};
-use crate::layout::{Flex, ParentData, Size};
-use crate::node::{MountSpec, NodeId, NodeKind};
-use crate::phase::{Body, Config, Marks, MeasureCx, Phases, Rd, StateId, lane};
+use crate::input::{Input, Pending, Point, Stamp};
+use crate::layout::{Constraints, Flex, ParentData, Size};
+use crate::node::{MountSpec, NodeFlags, NodeId, NodeKind};
+use crate::phase::{Body, Config, Marks, MeasureCx, Phases, PlaceCx, Rd, StateId, lane};
 use crate::slots::At;
 
 /// Ticks pushed and drained per [`CellStore`] frame.
@@ -417,9 +420,174 @@ impl LayoutLoad {
     }
 }
 
+/// [`HitLoad`]'s tiles' pitch: 10 points and a 2-point gap.
+const PITCH: f32 = 12.0;
+
+/// A 10-point tile that takes the pointer.
+struct Tile;
+
+impl Body for Tile {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
+        Size::new(10.0, 10.0)
+    }
+}
+
+/// The root: its tiles in rows of `columns`, at [`PITCH`].
+struct Board {
+    columns: usize,
+}
+
+impl Body for Board {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let mut child = cx.first_child();
+        while let Some(at) = child {
+            cx.measure(
+                at,
+                Constraints::loose(Size::new(f32::INFINITY, f32::INFINITY)),
+            );
+            child = cx.next_sibling(at);
+        }
+        cx.constraints().max
+    }
+
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        let mut child = cx.first_child();
+        let mut k = 0;
+        while let Some(at) = child {
+            let (column, row) = (k % self.columns, k / self.columns);
+            cx.place(at, column as f32 * PITCH, row as f32 * PITCH);
+            k += 1;
+            child = cx.next_sibling(at);
+        }
+    }
+}
+
+/// `core/pointer_1k`'s, `core/hit_100k`'s and `core/hit_100k_append`'s
+/// window and frame.
+///
+/// A window whose root lays out `tiles` tiles that take the pointer, in
+/// rows of `columns`, so its root keeps a hit index over them. Per frame:
+/// one pointer move into a tile, its dispatch (the hit test, and the hover
+/// chain's leave and enter), the frame, and the hover's re-test after the
+/// present, which keeps the index. With `append`, each frame first mounts
+/// one tile last by a lease, as a tape does, and the pointer stays over
+/// the oldest tile: the hit tests the new tile alone (the tail rule), then
+/// asks the index, and the re-test after the present extends the index by
+/// the new leaf.
+pub struct HitLoad {
+    phases: Phases,
+    pending: Pending,
+    delta: FrameDelta,
+    tiles: usize,
+    columns: usize,
+    append: bool,
+    /// The one clock sample every dispatch takes.
+    now: Instant,
+}
+
+impl HitLoad {
+    /// `core/pointer_1k`: 1,000 tiles in rows of 32, the pointer moving to
+    /// another tile each frame.
+    #[must_use]
+    pub fn pointer_1k() -> Self {
+        Self::new(1_000, 32, false)
+    }
+
+    /// `core/hit_100k` (`append` false): a column of 100,000 tiles, the
+    /// pointer moving to another each frame. `core/hit_100k_append`: one
+    /// tile mounted last each frame, the pointer over the first.
+    #[must_use]
+    pub fn hit_100k(append: bool) -> Self {
+        Self::new(100_000, 1, append)
+    }
+
+    /// The window, laid out once and its index kept.
+    fn new(tiles: usize, columns: usize, append: bool) -> Self {
+        // Room for every tile a run of appends mounts.
+        let room = tiles + 8_192;
+        let config = Config {
+            cells: 64,
+            nodes: room,
+            rows: 64,
+            ..Config::default()
+        };
+        let mut phases = Phases::new(config, || {}, Board { columns });
+        let rows = u32::try_from(room / columns + 1).expect("a small board");
+        let width = u32::try_from(columns).expect("a small board") * PITCH as u32;
+        phases.set_viewport(width, rows * PITCH as u32, 1.0);
+        let mut load = Self {
+            phases,
+            pending: Pending::new(),
+            delta: FrameDelta::with_capacity(DeltaCapacity {
+                arena_bytes: 4 << 10,
+                segments: 8,
+                runs: 8,
+                edits: 8,
+                ids: 8,
+            }),
+            tiles,
+            columns,
+            append,
+            now: Instant::now(),
+        };
+        for _ in 0..tiles {
+            load.mount();
+        }
+        load.frame(0);
+        load
+    }
+
+    fn mount(&mut self) {
+        let root = self.phases.root();
+        let spec = MountSpec {
+            flags: NodeFlags::POINTER,
+            ..MountSpec::new(NodeKind::new(1))
+        };
+        self.phases
+            .lease()
+            .mount(Some(root), At::End, spec, Tile)
+            .expect("the root takes tiles");
+    }
+
+    /// Frame `k`; returns the hover chain's length plus whether it showed,
+    /// summed into nothing the frame reads.
+    ///
+    /// # Panics
+    ///
+    /// Never: the root takes every mount.
+    #[inline]
+    pub fn frame(&mut self, k: u64) -> u64 {
+        if self.append {
+            self.mount();
+        }
+        let tile = if self.append {
+            0
+        } else {
+            (k as usize).wrapping_mul(7_919) % self.tiles
+        };
+        let (column, row) = (tile % self.columns, tile / self.columns);
+        // Two spots in the tile, so the pointer moves every frame.
+        let at = Point::new(
+            column as f32 * PITCH + 2.0 + (k % 2) as f32 * 4.0,
+            row as f32 * PITCH + 5.0,
+        );
+        self.pending.push(Input::Move {
+            at,
+            stamp: Stamp::at(self.now),
+        });
+        self.phases.dispatch(&mut self.pending, self.now);
+        let shown = self.phases.frame(false, &mut self.delta).shown;
+        self.delta.reset();
+        self.phases.rehover(self.now);
+        u64::from(shown) + self.phases.hovered().count() as u64
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{BURST, CellStore, CellStoreEqual, EQUAL, LayoutLoad, LayoutStep, RowsLoad};
+    use super::{
+        BURST, CellStore, CellStoreEqual, EQUAL, HitLoad, LayoutLoad, LayoutStep, RowsLoad,
+    };
     use crate::phase::{MEASURE, PLACE};
 
     /// Each frame reads `k` from each of the three value cells, takes the
@@ -508,6 +676,22 @@ mod tests {
             let visits = load.phases().visits().since(before);
             assert_eq!(width, 200 + k, "frame {k}");
             assert_eq!(visits.lane(MEASURE), 2 + 2 * 32, "frame {k}: {visits:?}");
+        }
+    }
+
+    /// Each frame's pointer lands on a tile, which hovers alone; a frame
+    /// shows only when it mounted a tile.
+    #[test]
+    fn hit_loads_hover_a_tile_each_frame() {
+        for (mut load, shows) in [
+            (HitLoad::pointer_1k(), 0),
+            (HitLoad::new(2_000, 1, false), 0),
+            (HitLoad::new(2_000, 1, true), 1),
+        ] {
+            assert_eq!(load.phases.hit_indexes(), 1);
+            for k in 1..=10 {
+                assert_eq!(load.frame(k), 1 + shows, "frame {k}");
+            }
         }
     }
 }

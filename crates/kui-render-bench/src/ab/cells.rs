@@ -21,6 +21,18 @@
 //!   Per frame, one bar's width changes (the bar, its row and the row's
 //!   flex leaf run Measure), or the viewport widens by a device pixel
 //!   (every row and flex leaf run, W5's step); then Build to Props.
+//! - `core/pointer_1k`: a window of 1,000 tiles that take the pointer, in
+//!   rows of 32 under one root, which keeps a hit index over them. Per
+//!   frame, one pointer move into another tile, its dispatch (the hit
+//!   test, the hover chain's leave and enter), the frame, and the hover's
+//!   re-test after the present, which keeps the index.
+//! - `core/hit_100k`: the same over a column of 100,000 tiles.
+//! - `core/hit_100k_append`: the same column, with one tile mounted last
+//!   by a lease each frame (a tape) and the pointer over the first: the
+//!   hit tests the new tile alone (the tail rule), then asks the index;
+//!   the frame lays the new tile out, and the re-test after the present
+//!   extends the index by its leaf. It measures 240 frames after 60, since
+//!   each frame measures and places the column's 100,000 children again.
 //!
 //! The frames themselves are `kui_core::ab`'s: base's copy of this file is
 //! built against head's `kui-core`, so it names none of the cells' API, and
@@ -33,7 +45,7 @@
 
 use std::hint::black_box;
 
-use kui_core::ab::{CellStore, CellStoreEqual, LayoutLoad, LayoutStep, RowsLoad};
+use kui_core::ab::{CellStore, CellStoreEqual, HitLoad, LayoutLoad, LayoutStep, RowsLoad};
 
 use super::compare::WorkloadRun;
 use super::measure::{Mark, Tally};
@@ -60,8 +72,11 @@ const LAYOUT: [(&str, LayoutStep); 2] = [
     ("core/layout_resize_1k", LayoutStep::Resize),
 ];
 
+/// The hit-test workloads.
+const HITS: [&str; 3] = ["core/pointer_1k", "core/hit_100k", "core/hit_100k_append"];
+
 /// The workloads, in report order.
-pub const NAMES: [&str; 10] = [
+pub const NAMES: [&str; 13] = [
     "core/cell_store",
     "core/cell_store_equal",
     ROWS[0].0,
@@ -72,6 +87,9 @@ pub const NAMES: [&str; 10] = [
     ROWS[5].0,
     LAYOUT[0].0,
     LAYOUT[1].0,
+    HITS[0],
+    HITS[1],
+    HITS[2],
 ];
 
 /// Run the workload `name` (one of [`NAMES`]).
@@ -88,6 +106,9 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     }
     if let Some(&(_, step)) = LAYOUT.iter().find(|workload| workload.0 == name) {
         return layout(name, advisory, step);
+    }
+    if HITS.contains(&name) {
+        return hits(name, advisory);
     }
     let &(_, cells, stored) = ROWS
         .iter()
@@ -127,17 +148,45 @@ fn layout(name: &str, advisory: bool, step: LayoutStep) -> WorkloadRun {
     })
 }
 
+/// A `core/` hit-test workload (one of [`HITS`]).
+fn hits(name: &str, advisory: bool) -> WorkloadRun {
+    let mut load = match name {
+        "core/pointer_1k" => HitLoad::pointer_1k(),
+        "core/hit_100k" => HitLoad::hit_100k(false),
+        _ => HitLoad::hit_100k(true),
+    };
+    let (warmup, frames) = if name == HITS[2] {
+        (60, 240)
+    } else {
+        (WARMUP, FRAMES)
+    };
+    measure_for(name, advisory, warmup, frames, |k| {
+        black_box(load.frame(k));
+    })
+}
+
 /// Warm up, then count [`FRAMES`] frames over one interval.
-fn measure(name: &str, advisory: bool, mut frame: impl FnMut(u64)) -> WorkloadRun {
-    for k in 0..WARMUP {
+fn measure(name: &str, advisory: bool, frame: impl FnMut(u64)) -> WorkloadRun {
+    measure_for(name, advisory, WARMUP, FRAMES, frame)
+}
+
+/// Warm up for `warmup` frames, then count `frames` over one interval.
+fn measure_for(
+    name: &str,
+    advisory: bool,
+    warmup: u64,
+    frames: u64,
+    mut frame: impl FnMut(u64),
+) -> WorkloadRun {
+    for k in 0..warmup {
         frame(k);
     }
     let before = Mark::start();
-    for k in WARMUP..WARMUP + FRAMES {
+    for k in warmup..warmup + frames {
         frame(k);
     }
     let after = Mark::end();
     let mut tally = Tally::default();
-    tally.add(before, after, FRAMES, FRAMES);
+    tally.add(before, after, frames, frames);
     tally.into_run(name.to_owned(), advisory)
 }
