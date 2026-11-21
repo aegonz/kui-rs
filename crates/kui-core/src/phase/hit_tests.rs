@@ -609,17 +609,45 @@ fn overlapping_indexed_levels_answer_as_the_scan_does() {
             scanned.frame();
         }
     }
-    assert_eq!(indexed.phases.hit_indexes(), 1 + 32, "card 4 took card 3's");
+    assert_eq!(indexed.phases.hit_indexes(), 1 + 32);
+    assert_eq!(
+        indexed.phases.hit_index_slots(),
+        1 + 32,
+        "card 4 took card 3's freed index"
+    );
 }
 
-/// Where [`Lane`] puts its first child: far to the left, as a panned
-/// timeline's bar.
+/// Where [`Lane`] puts its first child: far to the left (or above), as a
+/// panned timeline's bar.
 const FAR: f32 = -16_777_216.0;
-/// The far child's width: it ends 100 points right of its parent's origin.
+/// The far child's length: it ends 100 points past its parent's origin.
 const REACH: f32 = 16_777_316.0;
 
-/// A parent whose first child starts at [`FAR`]; the rest in a column.
-struct Lane;
+/// A root that places its one child at `at`.
+struct Offset {
+    at: Point,
+}
+
+impl Body for Offset {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        if let Some(child) = cx.first_child() {
+            cx.measure(child, Constraints::loose(cx.constraints().max));
+        }
+        cx.constraints().max
+    }
+
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        if let Some(child) = cx.first_child() {
+            cx.place(child, self.at.x, self.at.y);
+        }
+    }
+}
+
+/// A parent whose first child starts at [`FAR`] on x (on y when `down`);
+/// the rest of its children in a line across, 10 points thick.
+struct Lane {
+    down: bool,
+}
 
 impl Body for Lane {
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
@@ -631,17 +659,22 @@ impl Body for Lane {
             );
             child = cx.next_sibling(at);
         }
-        Size::new(200.0, 1_000.0)
+        Size::new(600.0, 600.0)
     }
 
     fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
         let mut child = cx.first_child();
         let mut k = 0;
         while let Some(at) = child {
-            if k == 0 {
-                cx.place(at, FAR, 0.0);
+            let (along, across) = if k == 0 {
+                (FAR, 0.0)
             } else {
-                cx.place(at, 0.0, k as f32 * PITCH);
+                (0.0, k as f32 * PITCH)
+            };
+            if self.down {
+                cx.place(at, across, along);
+            } else {
+                cx.place(at, along, across);
             }
             k += 1;
             child = cx.next_sibling(at);
@@ -649,57 +682,95 @@ impl Body for Lane {
     }
 }
 
-/// A child that starts far off its parent's left and ends past the
-/// pointer takes the hit through the index, as through the scan. At a
+/// The hit at `(along, 5)` (transposed when `down`) over a [`Lane`] at
+/// 2/3 of a point along its axis, at a scale of 1.5; the far child; and
+/// the parents indexed.
+fn far_hit(index: HitIndex, down: bool, along: f32) -> (Option<NodeId>, Option<NodeId>, usize) {
+    let config = Config {
+        cells: 64,
+        nodes: 64,
+        rows: 64,
+        hit_index: index,
+        ..Config::default()
+    };
+    let flip = |a: f32, b: f32| {
+        if down {
+            Point::new(b, a)
+        } else {
+            Point::new(a, b)
+        }
+    };
+    let root = Offset {
+        at: flip(2.0 / 3.0, 0.0),
+    };
+    let mut phases = Phases::new(config, || {}, root);
+    phases.set_viewport(1_500, 1_500, 1.5);
+    let root = phases.root();
+    let spec = MountSpec::new(NodeKind::new(2));
+    let lane = phases
+        .lease()
+        .mount(Some(root), At::End, spec, Lane { down });
+    let lane = lane.unwrap();
+    let spec = MountSpec {
+        flags: NodeFlags::POINTER,
+        ..MountSpec::new(NodeKind::new(1))
+    };
+    let mut far = None;
+    for k in 0..40 {
+        let length = if k == 0 { REACH } else { 10.0 };
+        let size = flip(length, 10.0);
+        let size = Size::new(size.x, size.y);
+        let tile = phases
+            .lease()
+            .mount(Some(lane), At::End, spec, Tile { size });
+        far = far.or(tile.ok());
+    }
+    let mut delta = FrameDelta::with_capacity(DELTA);
+    phases.frame(false, &mut delta);
+    phases.keep_hits();
+    let at = flip(along, 5.0);
+    (phases.hit(at), far, phases.hit_indexes())
+}
+
+/// A child that starts far off its parent's left (or top) and ends past
+/// the pointer takes the hit through the index, as through the scan. At a
 /// scale of 1.5 its parent sits at 2/3 of a point, so the child's absolute
-/// left, 2/3 + FAR, rounds up by a third (to the integer below 2^24) and
-/// its right edge to 101, while its box in its parent's coordinates ends
-/// at 100: a point at 100.9 is 0.23 past the box, far more than a margin
-/// of the point's size.
+/// start, 2/3 + FAR, rounds up by a third (to the integer below 2^24) and
+/// its end to 101, while its box in its parent's coordinates ends at 100:
+/// a point at 100.9 is 0.23 past the box, far more than a margin of the
+/// point's size. Its siblings end at 10, so no union covers the point
+/// either: without the leaf's padding the index answers nothing.
 #[test]
 fn a_far_child_reaching_the_pointer_takes_the_hit() {
-    let answer = |index| {
-        let config = Config {
-            cells: 64,
-            nodes: 64,
-            rows: 64,
-            hit_index: index,
-            ..Config::default()
-        };
-        let board = Board {
-            shape: Shape::Column,
-            shift: 2.0 / 3.0,
-        };
-        let mut phases = Phases::new(config, || {}, board);
-        phases.set_viewport(600, 1_500, 1.5);
-        let root = phases.root();
-        let spec = MountSpec::new(NodeKind::new(2));
-        let lane = phases.lease().mount(Some(root), At::End, spec, Lane);
-        let lane = lane.unwrap();
-        let spec = MountSpec {
-            flags: NodeFlags::POINTER,
-            ..MountSpec::new(NodeKind::new(1))
-        };
-        let mut far = None;
-        for k in 0..40 {
-            let width = if k == 0 { REACH } else { 10.0 };
-            let size = Size::new(width, 10.0);
-            let tile = phases
-                .lease()
-                .mount(Some(lane), At::End, spec, Tile { size });
-            far = far.or(tile.ok());
-        }
-        let mut delta = FrameDelta::with_capacity(DELTA);
-        phases.frame(false, &mut delta);
-        phases.keep_hits();
-        let hit = phases.hit(Point::new(100.9, 5.0));
-        (hit, far, phases.hit_indexes())
-    };
-    let (scanned, far, _) = answer(HitIndex::OFF);
-    assert_eq!(scanned, far, "the scan takes the far child");
-    let (indexed, _, built) = answer(HitIndex::DEFAULT);
-    assert_eq!(built, 1, "the lane is indexed");
-    assert_eq!(indexed, scanned);
+    for down in [false, true] {
+        let (scanned, far, _) = far_hit(HitIndex::OFF, down, 100.9);
+        assert_eq!(scanned, far, "the scan takes the far child (down {down})");
+        let (indexed, _, built) = far_hit(HitIndex::DEFAULT, down, 100.9);
+        assert_eq!(built, 1, "the lane is indexed");
+        assert_eq!(indexed, scanned, "down {down}");
+        let (past, _, _) = far_hit(HitIndex::DEFAULT, down, 101.2);
+        assert_eq!(past, None, "past its end (down {down})");
+    }
+}
+
+/// One tile of a column widened, nothing else moved: its leaf is refit and
+/// the unions above it climb, so a point in the width it gained finds it,
+/// where every other box ends at 10.
+#[test]
+fn a_widened_tile_climbs_its_unions() {
+    let mut win = Win::new(Shape::Column, 1_000, HitIndex::DEFAULT);
+    let tile = win.tiles[500];
+    let size = Size::new(20.0, 10.0);
+    win.phases.lease().body_mut::<Tile>(tile).unwrap().size = size;
+    win.phases
+        .lease()
+        .dirty(tile, LaneBits::from_bits(1 << MEASURE));
+    win.frame();
+    let (_, y) = win.centre(500);
+    assert_eq!(win.probe(15.0, y).0, Some(tile));
+    let (_, y) = win.centre(501);
+    assert_eq!(win.probe(15.0, y).0, None);
+    assert_eq!(win.probe(5.0, y).0, Some(win.tiles[501]));
 }
 
 /// Over a stack the last child takes the hit, and a card brought to the

@@ -737,6 +737,12 @@ impl Phases {
         self.tree.hits.live
     }
 
+    /// The indexes made so far, live or on the free list.
+    #[cfg(test)]
+    pub(super) const fn hit_index_slots(&self) -> usize {
+        self.tree.hits.indexes.len()
+    }
+
     /// Plant `mutant` on the hit indexes (the oracle's and the floors'
     /// tests).
     #[cfg(feature = "mutants")]
