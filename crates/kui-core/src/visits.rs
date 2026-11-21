@@ -10,13 +10,15 @@
 //! Beside them, outside [`Visits::total`]: the read edges written or
 //! removed (`edge_writes`, 0 on a frame whose readers read what they read
 //! before), the reverse entries walked by propagation (`edges_walked`),
-//! layout's per-child costs: the commits a child's committed entry
-//! answered (`layout_hits`) and the children placed (`placements`), and
-//! input's: the inputs dispatched (`dispatches`), the hit tests run
-//! (`hit_tests`), the nodes and index boxes they tested (`hit_nodes`) and
-//! the leaves the hit indexes' upkeep wrote (`index_leaves`), and a keyed
-//! reconcile's: the props it compared (`compares`) and the rebinds it
-//! found equal and skipped (`skips`).
+//! layout's per-child costs: the commits and dry queries a child's entry
+//! answered (`layout_hits`), the children placed (`placements`), the dry
+//! runs (`dry_runs`) and the writes they dropped (`dry_writes`), and the
+//! layout rounds past the first (`rounds`) and frames that reached the cap
+//! (`round_caps`); input's: the inputs dispatched (`dispatches`), the hit
+//! tests run (`hit_tests`), the nodes and index boxes they tested
+//! (`hit_nodes`) and the leaves the hit indexes' upkeep wrote
+//! (`index_leaves`); and a keyed reconcile's: the props it compared
+//! (`compares`) and the rebinds it found equal and skipped (`skips`).
 
 #![forbid(unsafe_code)]
 
@@ -41,6 +43,10 @@ pub struct Visits {
     index_leaves: u64,
     compares: u64,
     skips: u64,
+    dry_runs: u64,
+    dry_writes: u64,
+    rounds: u64,
+    round_caps: u64,
 }
 
 impl Visits {
@@ -59,6 +65,10 @@ impl Visits {
         index_leaves: 0,
         compares: 0,
         skips: 0,
+        dry_runs: 0,
+        dry_writes: 0,
+        rounds: 0,
+        round_caps: 0,
     };
 
     /// One node visited for lane `lane`: bit `lane` of [`LaneBits`]. A
@@ -104,7 +114,51 @@ impl Visits {
         self.edges_walked += 1;
     }
 
-    /// One commit its child's committed entry answered (no run).
+    /// One dry run (a measure in dry mode).
+    #[inline]
+    pub const fn dry_run(&mut self) {
+        self.dry_runs += 1;
+    }
+
+    /// One queued write a dry run dropped.
+    #[inline]
+    pub const fn dry_write(&mut self) {
+        self.dry_writes += 1;
+    }
+
+    /// One layout round past a frame's first (F-132).
+    #[inline]
+    pub const fn round(&mut self) {
+        self.rounds += 1;
+    }
+
+    /// One frame whose rounds reached the cap.
+    #[inline]
+    pub const fn round_cap(&mut self) {
+        self.round_caps += 1;
+    }
+
+    /// Dry runs (not in [`Self::total`]).
+    pub const fn dry_runs(&self) -> u64 {
+        self.dry_runs
+    }
+
+    /// Writes dry runs dropped (not in [`Self::total`]).
+    pub const fn dry_writes(&self) -> u64 {
+        self.dry_writes
+    }
+
+    /// Layout rounds past each frame's first (not in [`Self::total`]).
+    pub const fn rounds(&self) -> u64 {
+        self.rounds
+    }
+
+    /// Frames whose layout rounds reached the cap (not in [`Self::total`]).
+    pub const fn round_caps(&self) -> u64 {
+        self.round_caps
+    }
+
+    /// One commit or dry query a child's entry answered (no run).
     #[inline]
     pub const fn layout_hit(&mut self) {
         self.layout_hits += 1;
@@ -184,7 +238,8 @@ impl Visits {
         self.index_leaves
     }
 
-    /// Commits answered by a committed entry (not in [`Self::total`]).
+    /// Commits and dry queries answered by an entry (not in
+    /// [`Self::total`]).
     pub const fn layout_hits(&self) -> u64 {
         self.layout_hits
     }
@@ -246,6 +301,10 @@ impl Visits {
             index_leaves: self.index_leaves - before.index_leaves,
             compares: self.compares - before.compares,
             skips: self.skips - before.skips,
+            dry_runs: self.dry_runs - before.dry_runs,
+            dry_writes: self.dry_writes - before.dry_writes,
+            rounds: self.rounds - before.rounds,
+            round_caps: self.round_caps - before.round_caps,
         }
     }
 
@@ -266,6 +325,10 @@ impl Visits {
             index_leaves: self.index_leaves + other.index_leaves,
             compares: self.compares + other.compares,
             skips: self.skips + other.skips,
+            dry_runs: self.dry_runs + other.dry_runs,
+            dry_writes: self.dry_writes + other.dry_writes,
+            rounds: self.rounds + other.rounds,
+            round_caps: self.round_caps + other.round_caps,
         }
     }
 }
@@ -312,6 +375,20 @@ mod tests {
         visits.compare();
         visits.skip();
         assert_eq!((visits.compares(), visits.skips()), (2, 1));
+        visits.dry_run();
+        visits.dry_write();
+        visits.dry_write();
+        visits.round();
+        visits.round_cap();
+        assert_eq!(
+            (
+                visits.dry_runs(),
+                visits.dry_writes(),
+                visits.rounds(),
+                visits.round_caps()
+            ),
+            (1, 2, 1, 1)
+        );
         assert_eq!(
             visits.total(),
             8,

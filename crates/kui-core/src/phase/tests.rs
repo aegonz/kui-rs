@@ -973,7 +973,7 @@ fn a_node_builds_once_a_frame_when_not_strict() {
 #[test]
 #[cfg_attr(
     debug_assertions,
-    should_panic(expected = "was marked again after it built this frame")
+    should_panic(expected = "was marked again after it built in this round")
 )]
 fn a_strict_window_stops_a_debug_build_at_a_second_build() {
     builds_once_a_frame(true);

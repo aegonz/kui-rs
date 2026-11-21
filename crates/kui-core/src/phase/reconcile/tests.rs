@@ -923,7 +923,7 @@ fn a_rebind_from_below_defers_a_built_childs_build() {
 #[test]
 #[cfg_attr(
     debug_assertions,
-    should_panic(expected = "was marked again after it built this frame")
+    should_panic(expected = "was marked again after it built in this round")
 )]
 fn a_rebind_from_below_stops_a_strict_debug_build() {
     renames_from_below(true);

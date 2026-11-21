@@ -85,6 +85,11 @@ pub enum Cross {
     /// Across the whole of it: each child is committed tight to the cross
     /// constraints' max (loose when that is unbounded).
     Stretch,
+    /// A row's children with their baselines on one line (a child that
+    /// declares none has its bottom there): the row is as thick as the
+    /// most above the line and the most below it, and declares the line
+    /// as its own baseline. A column's are at the start.
+    Baseline,
 }
 
 /// How long a [`Flex`] is along its main axis.
@@ -109,7 +114,8 @@ pub enum MainSize {
 /// or up to it ([`Fit::Loose`]). Under unbounded main constraints there is
 /// no space to split, so a flex child is committed as one without. The
 /// flex is [`MainSize`] long and as thick as its thickest child (the cross
-/// max under a bounded stretch), within its constraints.
+/// max under a bounded stretch; the most above and below the line for a
+/// baseline row), within its constraints.
 ///
 /// **Place.** From its size and the children's committed sizes alone: the
 /// free space along the main axis (none when the children overflow) is
@@ -192,6 +198,31 @@ fn children<'c>(cx: &'c PlaceCx<'_>) -> impl Iterator<Item = NodeId> + 'c {
 
 impl Body for Flex {
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        if self.baselines() {
+            self.measure_as::<true>(cx)
+        } else {
+            self.measure_as::<false>(cx)
+        }
+    }
+
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        if self.baselines() {
+            self.place_as::<true>(cx);
+        } else {
+            self.place_as::<false>(cx);
+        }
+    }
+}
+
+impl Flex {
+    /// Whether it lines its children's baselines up: a baseline row.
+    fn baselines(&self) -> bool {
+        self.cross == Cross::Baseline && self.axis == Axis::Row
+    }
+
+    /// Measure, keeping the baseline line only for a baseline row
+    /// (`LINE`), so another flex pays nothing for it.
+    fn measure_as<const LINE: bool>(&self, cx: &mut MeasureCx<'_>) -> Size {
         let (c, scale, axis) = (cx.constraints(), cx.scale(), self.axis);
         let main_max = axis.main(c.max);
         let cross_max = axis.cross(c.max);
@@ -203,6 +234,18 @@ impl Body for Flex {
             (0.0, cross_max)
         };
         let gap = pixels(self.gap, scale);
+        // The most a child has above its baseline and below it (pixels).
+        let (mut above, mut below) = (0_u64, 0_u64);
+        let mut line = |cx: &MeasureCx<'_>, child: NodeId, size: Size| {
+            if LINE {
+                let height = pixels(size.height, scale);
+                let up = cx
+                    .baseline(child)
+                    .map_or(height, |y| pixels(y, scale).min(height));
+                above = above.max(up);
+                below = below.max(height - up);
+            }
+        };
         // Pixels the committed children take, and the thickest; the flex
         // children, their factors' sum, and the factor they all have (0
         // when they differ).
@@ -224,6 +267,7 @@ impl Body for Flex {
                 continue;
             }
             let size = cx.measure(child, axis.constraints((0.0, f32::INFINITY), cross));
+            line(cx, child, size);
             used += pixels(axis.main(size), scale);
             thickest = thickest.max(axis.cross(size));
         }
@@ -252,6 +296,7 @@ impl Body for Flex {
                     Fit::Loose => (0.0, extent),
                 };
                 let size = cx.measure(child, axis.constraints(main, cross));
+                line(cx, child, size);
                 used += pixels(axis.main(size), scale);
                 thickest = thickest.max(axis.cross(size));
             }
@@ -260,19 +305,36 @@ impl Body for Flex {
             MainSize::Max if bounded => main_max,
             _ => (used + gaps) as f32 / scale,
         };
-        let thickness = if stretch { cross_max } else { thickest };
+        let thickness = if stretch {
+            cross_max
+        } else if LINE {
+            cx.set_baseline(above as f32 / scale);
+            (above + below) as f32 / scale
+        } else {
+            thickest
+        };
         c.constrain(axis.size(length, thickness))
     }
 
-    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+    /// Place, as [`Self::measure_as`].
+    fn place_as<const LINE: bool>(&self, cx: &mut PlaceCx<'_>) {
         let (scale, axis) = (cx.scale(), self.axis);
         let size = cx.size();
         let thickness = pixels(axis.cross(size), scale);
         let gap = pixels(self.gap, scale);
-        let (mut count, mut used) = (0_u64, 0_u64);
+        // A child's pixels above its baseline (its height without one).
+        let up = |cx: &PlaceCx<'_>, child: NodeId| {
+            let height = pixels(cx.child_size(child).height, scale);
+            cx.baseline(child)
+                .map_or(height, |y| pixels(y, scale).min(height))
+        };
+        let (mut count, mut used, mut line) = (0_u64, 0_u64, 0_u64);
         for child in children(cx) {
             count += 1;
             used += pixels(axis.main(cx.child_size(child)), scale);
+            if LINE {
+                line = line.max(up(cx, child));
+            }
         }
         if count == 0 {
             return;
@@ -303,7 +365,8 @@ impl Body for Flex {
             let child_size = cx.child_size(child);
             let room = thickness.saturating_sub(pixels(axis.cross(child_size), scale));
             let across = match self.cross {
-                Cross::Start | Cross::Stretch => 0,
+                Cross::Baseline if LINE => line - up(cx, child),
+                Cross::Start | Cross::Stretch | Cross::Baseline => 0,
                 Cross::End => room,
                 Cross::Center => room - room / 2,
             };

@@ -9,9 +9,9 @@ use kui_records::FrameDelta;
 
 use super::edges::Fwd;
 use super::lane::Lane;
-use super::measure::{self, Entry, Nest};
+use super::measure::{self, Charge, Entry, Nest};
 use super::state::{State, States};
-use super::{Body, StateId, Tree};
+use super::{Body, MEASURE, StateId, Tree};
 use crate::cells::{Latest, Local, Rows, Shared, Words};
 use crate::layout::{Constraints, ParentData, Size, snap};
 use crate::node::{
@@ -453,6 +453,18 @@ impl BuildCx<'_> {
         &self.tree.table
     }
 
+    /// The constraints of the node's last commit (`None` before its first
+    /// and once unmeasured), for a build that depends on its layout (a
+    /// virtual list, F-132). Measure committing it under new ones builds it
+    /// again in the same frame, in a layout round: at most once a round
+    /// and twice a frame, in up to 8 rounds; a Build past that waits for
+    /// the next frame.
+    pub fn constraints(&mut self) -> Option<Constraints> {
+        let entry = &mut self.tree.entries[self.node.index() as usize];
+        entry.reads_constraints = true;
+        entry.committed
+    }
+
     /// Mount a node with `body` under `parent` (a root when `None`) at
     /// `at`. It runs Build to Props this frame, after this call, and the
     /// parent's Measure and Place run too.
@@ -565,20 +577,109 @@ impl BuildCx<'_> {
     }
 }
 
-/// Measure's writer: the node's constraints, its children's commits, and
-/// queued writes.
+/// `$c` on the grid, once `$child` is checked to be the writer's node's
+/// child, and whether its Measure bit is clear, read in the same lookup
+/// (a hit needs no second); `$verb` names the call in the panic. A macro,
+/// so the message is a literal and a commit's path builds nothing for it.
+macro_rules! child_constraints {
+    ($cx:expr, $child:expr, $c:expr, $verb:literal) => {{
+        let (child, c) = ($child, $c);
+        let at = $cx.nest.table.node(child);
+        let parent = at.and_then(NodeRef::parent);
+        let measure = LaneBits::from_bits(1 << MEASURE);
+        let clean = at.is_some_and(|node| !node.lanes().contains(measure));
+        assert!(
+            parent == Some($cx.node),
+            concat!("{:?} ", $verb, " {:?}, which is not its child"),
+            $cx.node,
+            child
+        );
+        debug_assert!(
+            c.is_valid(),
+            concat!(
+                "{:?} ",
+                $verb,
+                " {:?} under {:?}: a min must be finite and at most the max"
+            ),
+            $cx.node,
+            child,
+            c
+        );
+        (c.snap($cx.nest.layout.scale), clean)
+    }};
+}
+
+/// Measure's writer: the node's constraints, its children's commits and
+/// dry queries, its baseline, and queued writes.
 ///
-/// A parent learns a child's size only by measuring it ([`Self::measure`]),
-/// once a run. The default measure is [`Self::stack`].
+/// A parent learns a child's size by measuring it ([`Self::measure`]),
+/// once a run, or by asking ([`Self::size_of`]), which commits nothing.
+/// The default measure is [`Self::stack`].
+///
+/// **Dry mode.** A dry query runs the child's measure with a writer in
+/// dry mode, which a body cannot tell apart: its measures are queries, its
+/// queued writes are dropped (and counted: the commit run repeats them),
+/// and its reads are charged to the run that asked.
 pub struct MeasureCx<'a> {
     pub(crate) node: NodeId,
     pub(crate) constraints: Constraints,
     pub(crate) queue: &'a mut Queue,
     pub(crate) nest: Nest<'a>,
+    /// The commit run this dry run is charged to (`None`: a commit run).
+    charge: Option<Charge>,
+    /// The baseline this run declared.
+    baseline: Option<f32>,
+    /// The child last asked about, and its baseline then.
+    last: Option<(NodeId, Option<f32>)>,
+}
+
+impl<'a> MeasureCx<'a> {
+    pub(crate) const fn new(
+        node: NodeId,
+        constraints: Constraints,
+        queue: &'a mut Queue,
+        nest: Nest<'a>,
+        charge: Option<Charge>,
+    ) -> Self {
+        Self {
+            node,
+            constraints,
+            queue,
+            nest,
+            charge,
+            baseline: None,
+            last: None,
+        }
+    }
+
+    /// The baseline the run declared.
+    pub(crate) const fn declared(&self) -> Option<f32> {
+        self.baseline
+    }
 }
 
 impl MeasureCx<'_> {
-    update!();
+    /// Queue a write of state `id`, applied at this phase's boundary in
+    /// push order. Its edits must mark only later phases' readers: a mark
+    /// of a lane already run is deferred to the next frame (and stops a
+    /// debug build unless `Config::strict_phase_writes` is off). In dry
+    /// mode the write is dropped.
+    pub fn update<S, F>(&mut self, id: StateId<S>, write: F)
+    where
+        S: Send + 'static,
+        F: FnOnce(&mut S, &mut Marks) + Send + 'static,
+    {
+        if self.charge.is_some() {
+            self.nest.visits.dry_write();
+        } else {
+            self.queue.push(id, write);
+        }
+    }
+
+    /// The node this call runs for.
+    pub const fn node(&self) -> NodeId {
+        self.node
+    }
 
     /// The constraints the node is measured under, on the device grid.
     pub const fn constraints(&self) -> Constraints {
@@ -616,11 +717,17 @@ impl MeasureCx<'_> {
         self.nest.entries[child.index() as usize].data
     }
 
+    /// The constraints of `child`'s last commit: `None` before its first
+    /// and once unmeasured.
+    pub fn committed(&self, child: NodeId) -> Option<Constraints> {
+        self.nest.entries[child.index() as usize].committed
+    }
+
     /// Commit `child` under `c`, rounded to the device grid, and return
     /// its size: the committed size when `child` is clean and was last
     /// committed under the same constraints, otherwise its measure runs
     /// here. A child this run does not measure is unmeasured: size 0,
-    /// with its subtree.
+    /// with its subtree. In dry mode, [`Self::size_of`].
     ///
     /// # Panics
     ///
@@ -628,19 +735,64 @@ impl MeasureCx<'_> {
     /// already (a parent measures each child once a run); in a debug
     /// build, when `c`'s min is infinite or above its max.
     pub fn measure(&mut self, child: NodeId, c: Constraints) -> Size {
-        let parent = self.nest.table.node(child).and_then(NodeRef::parent);
-        assert!(
-            parent == Some(self.node),
-            "{:?} measured {child:?}, which is not its child",
-            self.node
-        );
-        debug_assert!(
-            c.is_valid(),
-            "{:?} measured {child:?} under {c:?}: a min must be finite and at most the max",
-            self.node
-        );
-        let c = c.snap(self.nest.layout.scale);
-        measure::commit(&mut self.nest, self.queue, child, c)
+        let (c, clean) = child_constraints!(self, child, c, "measured");
+        if self.charge.is_some() {
+            return self.ask(child, c);
+        }
+        measure::commit(&mut self.nest, self.queue, child, c, clean)
+    }
+
+    /// `child`'s size under `c`, rounded to the device grid, without
+    /// committing it: its committed entry answers at its committed
+    /// constraints, a repeat in this run is answered from the spare, and
+    /// otherwise its measure runs in dry mode, its reads charged to this
+    /// run. Ask as often as needed, but each run of the node asks again,
+    /// and a two-pass parent of a two-pass parent asks exponentially often:
+    /// query one level deep.
+    ///
+    /// # Panics
+    ///
+    /// When `child` is not the node's child; in a debug build, when `c`'s
+    /// min is infinite or above its max.
+    pub fn size_of(&mut self, child: NodeId, c: Constraints) -> Size {
+        let (c, _) = child_constraints!(self, child, c, "asked the size of");
+        self.ask(child, c)
+    }
+
+    /// Declare the node's first baseline, `y` from its top (rounded to the
+    /// device grid at commit): a parent aligning baselines reads it
+    /// ([`Self::baseline`], [`PlaceCx::baseline`]).
+    pub const fn set_baseline(&mut self, y: f32) {
+        self.baseline = Some(y);
+    }
+
+    /// `child`'s baseline: its committed one once this run committed it;
+    /// otherwise (and always in dry mode, which commits nothing) as its
+    /// last answer here gave it when `child` is the child last asked
+    /// about; its committed one otherwise.
+    pub fn baseline(&self, child: NodeId) -> Option<f32> {
+        let entry = &self.nest.entries[child.index() as usize];
+        match self.last {
+            Some((last, baseline))
+                if last == child
+                    && (self.charge.is_some() || entry.run != self.nest.layout.run) =>
+            {
+                baseline
+            }
+            _ => entry.baseline,
+        }
+    }
+
+    // Out of line: a commit's path stays as short as before dry queries.
+    #[inline(never)]
+    fn ask(&mut self, child: NodeId, c: Constraints) -> Size {
+        let charge = self.charge.unwrap_or(Charge {
+            node: self.node,
+            level: self.nest.level - 1,
+        });
+        let (size, baseline) = measure::query(&mut self.nest, self.queue, charge, child, c);
+        self.last = Some((child, baseline));
+        size
     }
 
     /// The stack rule, every body's default measure: each child is
@@ -692,6 +844,17 @@ impl PlaceCx<'_> {
     pub fn child_size(&self, child: NodeId) -> Size {
         self.check_child(child, "read the size of");
         measure::rect_size(&self.rects[child.index() as usize])
+    }
+
+    /// `child`'s committed baseline from its top (`None`: it declared
+    /// none, or is unmeasured).
+    ///
+    /// # Panics
+    ///
+    /// When `child` is not the node's child.
+    pub fn baseline(&self, child: NodeId) -> Option<f32> {
+        self.check_child(child, "read the baseline of");
+        self.entries[child.index() as usize].baseline
     }
 
     /// Device pixels per logical unit.

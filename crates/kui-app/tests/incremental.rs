@@ -1,11 +1,12 @@
-//! The incremental oracle: incremental equals fresh, and twenty-one planted
-//! bugs (on the table, the edges, layout, the `Shared` store compare, the
-//! hit index and the reconcile's rebind) and the alternating control are
-//! caught by the checks they break; the two edge bugs also by a behaviour
-//! check, with the edge check off. Each layout, store and reconcile bug is
-//! hunted by the check named, the others it may trip first ignored. The
-//! hit index's two order bugs need overlapping siblings, which the
-//! oracle's rows and columns never have: kui-core's own tests catch them.
+//! The incremental oracle: incremental equals fresh, and twenty-seven
+//! planted bugs (on the table, the edges, layout, the `Shared` store
+//! compare, the hit index and the reconcile's rebind) and the alternating
+//! control are caught by the checks they break; the two edge bugs also by
+//! a behaviour check, with the edge check off. Each layout, store and
+//! reconcile bug is hunted by the check named, the others it may trip
+//! first ignored. The hit index's two order bugs need overlapping
+//! siblings, which the oracle's rows and columns never have: kui-core's
+//! own tests catch them.
 
 use kui_app::testing::incremental::{self, Check, Failure, Run};
 use kui_core::cells::StoreMutant;
@@ -77,6 +78,14 @@ fn passes_and_covers(run: Run) {
         summary.rebinds[0] > 0 && summary.rebinds_read > 0,
         "no equal rebind, or no unequal one a lane read: {summary:?}"
     );
+    assert!(
+        summary.late_runs > 0 && summary.dry_runs > summary.late_runs,
+        "no dry query, or none run late (F1's case): {summary:?}"
+    );
+    assert!(
+        summary.rounds[1] > 0,
+        "no frame with a third layout round (a nested pair): {summary:?}"
+    );
     // Deferred runs put fresh comparisons off; a loop that deferred for
     // ever would starve them. At least half of those owed are made.
     let owed = summary.steps / run.fresh_every;
@@ -100,7 +109,16 @@ fn passes_and_covers(run: Run) {
 
 /// A run with `mutant` planted on the live table: it must fail.
 fn hunt(mutant: Mutant) -> Failure {
-    let failure = incremental::check_with(&Run::HUNT, |phases| phases.plant_table(mutant))
+    hunt_past(mutant, &[])
+}
+
+/// [`hunt`] with `ignore` not checked.
+fn hunt_past(mutant: Mutant, ignore: &'static [Check]) -> Failure {
+    let run = Run {
+        ignore,
+        ..Run::HUNT
+    };
+    let failure = incremental::check_with(&run, |phases| phases.plant_table(mutant))
         .expect_err("the planted bug went unseen");
     println!("{mutant:?}: {failure}");
     failure
@@ -119,16 +137,23 @@ fn hunt_edges(mutant: EdgeMutant, ignore: &'static [Check]) -> Failure {
     failure
 }
 
+/// The child left may be a virtual list's item, which only the checks
+/// that count nodes see.
 #[test]
 fn an_unmount_that_leaves_a_child_mounted_is_caught() {
     let failure = hunt(Mutant::UnmountLeavesChild);
-    for check in [
-        Check::Structure,
-        Check::UnmountReport,
-        Check::Reachable,
-        Check::Totals,
-        Check::Fresh,
-    ] {
+    for check in [Check::UnmountReport, Check::Reachable, Check::Totals] {
+        assert!(failure.failed(check), "{check:?}: {failure}");
+    }
+}
+
+/// Past the items left: a model node left is in the projection, and a
+/// fresh window lacks it.
+#[test]
+fn an_unmount_that_leaves_a_model_node_mounted_is_caught() {
+    const COUNTS: &[Check] = &[Check::UnmountReport, Check::Reachable, Check::Totals];
+    let failure = hunt_past(Mutant::UnmountLeavesChild, COUNTS);
+    for check in [Check::Structure, Check::Fresh] {
         assert!(failure.failed(check), "{check:?}: {failure}");
     }
 }
@@ -205,16 +230,46 @@ fn an_alternating_read_order_is_caught() {
 /// A run with `mutant` planted on the live layout, every check but
 /// `check` and the ones it needs ignored: it must fail `check`.
 fn hunt_layout(mutant: LayoutMutant, check: Check) {
+    hunt_layout_over(mutant, check, Run::HUNT.ops);
+}
+
+/// [`hunt_layout`] over `ops` ops: for a bug that shows only once the
+/// generator has built a two-pass parent over a deep enough subtree.
+fn hunt_layout_over(mutant: LayoutMutant, check: Check, ops: usize) {
     // A wrong rect moves the model's hit targets too.
-    const LAYOUT: &[Check] = &[Check::Frames, Check::Lanes, Check::Fresh, Check::Hits];
-    const LANES: &[Check] = &[Check::Frames, Check::Layout, Check::Fresh, Check::Hits];
+    const LAYOUT: &[Check] = &[
+        Check::Frames,
+        Check::Lanes,
+        Check::Edges,
+        Check::EdgeWrites,
+        Check::Fresh,
+        Check::Hits,
+    ];
+    const LANES: &[Check] = &[
+        Check::Frames,
+        Check::Layout,
+        Check::Edges,
+        Check::EdgeWrites,
+        Check::Fresh,
+        Check::Hits,
+    ];
+    const EDGES: &[Check] = &[
+        Check::Frames,
+        Check::Lanes,
+        Check::Layout,
+        Check::EdgeWrites,
+        Check::Fresh,
+        Check::Hits,
+    ];
     let ignore = match check {
         Check::Layout => LAYOUT,
         Check::Lanes => LANES,
-        _ => unreachable!("a layout bug is hunted by Layout or Lanes"),
+        Check::Edges => EDGES,
+        _ => unreachable!("a layout bug is hunted by Layout, Lanes or Edges"),
     };
     let run = Run {
         ignore,
+        ops,
         ..Run::HUNT
     };
     let failure = incremental::check_with(&run, |phases| phases.plant_layout(mutant))
@@ -276,6 +331,77 @@ fn a_climb_past_an_unchanged_size_is_caught() {
 #[test]
 fn a_commit_that_never_hits_is_caught() {
     hunt_layout(LayoutMutant::NeverHits, Check::Lanes);
+}
+
+/// The long hunt's ops: the slowest planted dry bug shows at about step
+/// 1,250 (about 5,700 ops), under half of this.
+const LONG_HUNT: usize = 12_000;
+
+/// Design §8's example: a dry query under c1, a commit under c2, then a
+/// commit under c1 answered by the spare, its subtree still laid out under
+/// c2.
+#[test]
+fn a_commit_that_hits_the_spare_is_caught() {
+    hunt_layout_over(LayoutMutant::CommitHitsSpare, Check::Layout, LONG_HUNT);
+}
+
+/// The spare's answer skips the dry run the model makes.
+#[test]
+fn a_commit_that_hits_the_spare_is_caught_by_the_lanes_that_run() {
+    hunt_layout_over(LayoutMutant::CommitHitsSpare, Check::Lanes, LONG_HUNT);
+}
+
+/// Rule 1: a two-pass parent's log lacks what its questions read. Only
+/// the edge check sees it: each asked child is also committed, so its own
+/// reads mark it and the rule 2 walk marks the parent.
+#[test]
+fn a_dry_read_not_charged_is_caught() {
+    hunt_layout(LayoutMutant::DryReadNotCharged, Check::Edges);
+}
+
+/// Rule 4 (F1): a child asked about at its committed constraints, then
+/// committed under others, is never run for real under the first.
+#[test]
+fn a_dry_hit_never_run_late_is_caught() {
+    hunt_layout(LayoutMutant::DryHitNeverLate, Check::Edges);
+}
+
+#[test]
+fn a_dry_hit_never_run_late_is_caught_by_the_lanes_that_run() {
+    hunt_layout(LayoutMutant::DryHitNeverLate, Check::Lanes);
+}
+
+/// Rule 2: a mount inside an asked subtree leaves the asker as it was.
+#[test]
+fn a_mark_that_does_not_walk_past_a_dry_run_is_caught() {
+    hunt_layout(LayoutMutant::NoDryWalk, Check::Lanes);
+}
+
+#[test]
+fn a_mark_that_does_not_walk_past_a_dry_run_is_caught_by_the_layout() {
+    hunt_layout_over(LayoutMutant::NoDryWalk, Check::Layout, LONG_HUNT);
+}
+
+/// Rule 3: a later run's question answered without its reads.
+#[test]
+fn a_spare_that_outlives_its_run_is_caught() {
+    hunt_layout(LayoutMutant::SpareOutlivesRun, Check::Edges);
+}
+
+#[test]
+fn a_spare_that_outlives_its_run_is_caught_by_the_lanes_that_run() {
+    hunt_layout(LayoutMutant::SpareOutlivesRun, Check::Lanes);
+}
+
+/// F-132: a virtual list keeps the rows of its old constraints.
+#[test]
+fn new_constraints_that_list_no_second_round_are_caught() {
+    hunt_layout(LayoutMutant::NoSecondRound, Check::Layout);
+}
+
+#[test]
+fn new_constraints_that_list_no_second_round_are_caught_by_the_lanes_that_run() {
+    hunt_layout(LayoutMutant::NoSecondRound, Check::Lanes);
 }
 
 /// A run with `mutant` planted on the live `Shared` writers, `ignore` not

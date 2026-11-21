@@ -52,28 +52,40 @@
 //!   sidebar local, a Measure read besides its list, which
 //!   [`Op::Sidebar`] sets to one of [`SIDEBARS`] (A5's 180 and 189 among
 //!   them), so the flex children beside it are committed under A, B and A
-//!   again (F-9 through flex). [`Op::Viewport`] resizes the window and
-//!   changes its scale.
+//!   again (F-9 through flex). A node of kind 5 mod 8 below a root is a
+//!   two-pass parent: before it commits a child it asks the child's size
+//!   at the child's committed constraints (F1's case), then at its
+//!   intrinsic width or at its commit's constraints, by its Measure
+//!   reads, and it is as wide as the widest second answer. A node of kind
+//!   0 mod 8 below a root, not keyed, is a virtual list: its Build reads its
+//!   constraints and keeps the number of items they pick (none before its
+//!   first commit), first among its children, and its other children are
+//!   measured in the height the items leave, so a new width takes a
+//!   second round, and a list in a list a third (F-132). Items are not
+//!   model nodes: the projection and the lists leave them out, the unmount
+//!   report counts them without keys, and the node count counts them. [`Op::Viewport`] resizes
+//!   the window and changes its scale.
 //!
-//! The model lays out from scratch every frame (sizes from the values
-//! after the Build lane's writes, offsets from those after Measure's),
-//! with flex of its own (its shares by sorting), and, from the layout
-//! before and after, names the Measure runs: the nodes listed at the
-//! pass's start that were committed (and every root), each in-place run's
-//! size change climbing to its parent, every node committed for the first
-//! time or under new constraints, and on a scale change every node
-//! measured. A node whose size changed (or every node measured, on a
-//! scale change) runs its Place and Paint, and its parent's Place; a
-//! mount, an unmount, an order-changing move and new parent data run the
-//! parent's Measure and Place. The prediction holds because no node that
-//! runs in place commits a child under constraints the before and after
-//! layouts do not show: a column's child constraints come from its own
-//! constraints alone, and a row is a root, run once a frame under its
-//! final constraints (its flex children's shares follow its other
-//! children's final sizes). A node whose children's constraints also
-//! followed its reads would, in a step that changed its own constraints
-//! too, commit a child in place under temporary constraints, which is
-//! why a sidebar's width does not reach its children.
+//! The model lays out by one set of rules in two ways. From scratch,
+//! every frame (sizes from the values after the last round's Build
+//! writes, offsets from those after Measure's), with flex of its own (its
+//! shares by sorting), for the rects. And as a model of kui-core's runner
+//! (`Runner`), for the runs: the nodes listed at the pass's start, each
+//! in-place run's size change climbing to its parent, a commit under the
+//! committed constraints answered without a run, a two-pass question
+//! answered by the committed entry, the run's spare or a dry run charged
+//! to the nearest commit run, a committed answer run again late when the
+//! child is then committed under other constraints, a Measure mark
+//! walking up past nodes a dry run measured, and a Build that read its
+//! constraints asking another round when a commit changes them, at most
+//! [`MAX_ROUNDS`] rounds a frame and two Builds a node. After each pass
+//! the runner model's sizes must equal the fresh layout's. When a Measure
+//! write in an earlier round left Measure readers deferred, the rects come
+//! from the runner model, as the live window's do. A node whose size
+//! changed (or every node measured, on a scale change) runs its Place and
+//! Paint, and its parent's Place; a mount, an unmount, an order-changing
+//! move and new parent data run the parent's Measure and Place; a list's
+//! new or resized item runs the list's Place.
 //!
 //! Each batch is one step. After every step ([`Check`]):
 //! - the step built a frame exactly when the batch woke the window, or
@@ -97,16 +109,20 @@
 //!   changed, the lanes a read list or phase write changed, a new node's
 //!   Build to Props, the lanes that read an unequal rebind's props, the
 //!   runs and Builds deferred from the last frame, and the readers, in
-//!   later lanes, of the phase locals those runs wrote (`Lanes`);
+//!   later lanes, of the phase locals those runs wrote; and the step's dry
+//!   runs, rounds and capped rounds are the runner model's (`Lanes`);
 //! - every node's rect (its offset from its parent and its size) is the
 //!   model's, an unmeasured node's all 0, and the window's root is the
 //!   viewport's size; a frame's resized and moved nodes are the model's,
-//!   each once (`Layout`);
+//!   each once; the runner model's sizes equalled the fresh layout's
+//!   (`Layout`);
 //! - the read edges agree in both directions, and each node's forward
-//!   list is its read list with immediate repeats collapsed, an
-//!   unmeasured node's Measure list empty (`Edges`);
-//! - a batch with no read-list change and no unmount wrote no edge and
-//!   left the edges' fingerprint as it was (`EdgeWrites`);
+//!   list is its read list with immediate repeats collapsed (a two-pass
+//!   parent's Measure list also what its last commit run's questions
+//!   read), an unmeasured node's Measure list empty (`Edges`);
+//! - a batch with no read-list change, no unmount and no change in what
+//!   a two-pass parent's questions read wrote no edge and left the edges'
+//!   fingerprint as it was (`EdgeWrites`);
 //! - every node's last reads saw the model's current values, but for
 //!   the runs deferred to the next frame (`Outputs`);
 //! - four probe points, two at random, one at a live node's centre and
@@ -118,11 +134,14 @@
 //!   `OVERLAY` node, which a debug build refuses.
 //!
 //! Every `fresh_every` steps a fresh window is built from the model, with
-//! its values, props and viewport, and its projection, every node's reads
+//! its values, props and viewport, and run until it wants no frame (up to
+//! three more, for its lists' rounds); its projection, every node's reads
 //! (by name: a swapped state's ids differ) and every rect must equal the
-//! live ones; a step with
-//! deferred runs waiting puts the comparison off to the next. Spins are
-//! not rebuilt: a deferred Build reads what its run read.
+//! live ones. A two-pass parent's Measure reads are left out: which
+//! questions a committed entry answers, reading nothing, follows the
+//! window's past. A step with deferred runs waiting puts the comparison
+//! off to the next. Spins are not rebuilt: a deferred Build reads what its
+//! run read.
 //!
 //! No planted bug is held to trip `RowsDisjoint`, `Refused`, `Frames` or
 //! `Demand` yet. The table's largest reserve and its retired
@@ -153,10 +172,11 @@ use kui_core::node::{
 };
 use kui_core::phase::lane::{self, Lane};
 use kui_core::phase::{
-    Action, ActionCx, BUILD, Body, BuildCx, Config, DemandClass, HitIndex, MEASURE, Marks,
-    MeasureCx, PAINT, PLACE, PROPS, PaintCx, Phases, PlaceCx, PropsCx, Rd, StateId,
+    Action, ActionCx, BUILD, Body, BuildCx, Config, DemandClass, HitIndex, MAX_ROUNDS, MEASURE,
+    Marks, MeasureCx, PAINT, PLACE, PROPS, PaintCx, Phases, PlaceCx, PropsCx, Rd, StateId,
 };
 use kui_core::slots::At;
+use kui_core::visits::Visits;
 use kui_records::{KindId, PropId};
 
 use super::{Env, Harness, Step};
@@ -171,6 +191,8 @@ const UNKNOWN: Key = Key::MAX;
 
 /// Retired node ids and freed row ids kept for the stale checks.
 const RETIRED: usize = 512;
+/// The frames a fresh window may take past its first to settle.
+const SETTLE: usize = 3;
 const FREED_ROWS: usize = 4096;
 
 /// The world's off-thread cells, locals and phase locals.
@@ -317,6 +339,62 @@ mod rules {
         kind % 8 == 6
     }
 
+    /// Whether a node of `kind` below a root is a two-pass parent: before
+    /// it commits a child it asks the child's size at its committed
+    /// constraints (F1's case) and under [`ask`]'s, and it is as wide as
+    /// the widest second answer.
+    pub(super) const fn two_pass(kind: u16) -> bool {
+        kind % 8 == 5
+    }
+
+    /// Whether a node of `kind` below a root is a virtual list: its Build
+    /// keeps [`items`] items, first among its children, and its other
+    /// children are measured in the [`room`] they leave. Never a [`keyed`]
+    /// kind: a keyed parent's reconcile names all its children.
+    pub(super) const fn builder(kind: u16) -> bool {
+        kind % 8 == 0 && !keyed(kind)
+    }
+
+    /// A virtual list item's kind: never drawn for a model node.
+    pub(super) const ITEM_KIND: u16 = 1024;
+
+    /// An item's height, and its width under an unbounded width.
+    const ITEM: Size = Size::new(30.0, 9.5);
+
+    /// The items a virtual list keeps under its committed constraints `c`:
+    /// none before its first commit.
+    pub(super) fn items(c: Option<Constraints>) -> u8 {
+        c.map_or(0, |c| ((c.max.width / 23.0) as u64 % 5) as u8)
+    }
+
+    /// An item's size under `c`: the max width, any other is [`ITEM`]'s.
+    pub(super) fn item(c: Constraints) -> Size {
+        let width = if c.max.width.is_finite() {
+            c.max.width
+        } else {
+            ITEM.width
+        };
+        Size::new(width, ITEM.height)
+    }
+
+    /// What `items` items leave of `c` for a virtual list's other
+    /// children: its max, less their height.
+    pub(super) fn room(c: Constraints, items: u8) -> Constraints {
+        let height = (c.max.height - f32::from(items) * ITEM.height).max(0.0);
+        Constraints::loose(Size::new(c.max.width, height))
+    }
+
+    /// A two-pass parent's second question, by its Measure reads' `sum`:
+    /// the child's intrinsic width (any width, the parent's height) when
+    /// even, its commit's constraints `inner` when odd.
+    pub(super) fn ask(c: Constraints, sum: u64, inner: Constraints) -> Constraints {
+        if sum.is_multiple_of(2) {
+            Constraints::loose(Size::new(f32::INFINITY, c.max.height))
+        } else {
+            inner
+        }
+    }
+
     /// The parent data [`super::Op::Data`] sets, by index. Distinct, so a
     /// new index is new data.
     pub(super) const DATA: [ParentData; 5] = [
@@ -433,6 +511,21 @@ mod rules {
         }
     }
 }
+
+/// The keys `due` lists in `lane`, taken out of it.
+fn take_lane(due: &mut BTreeSet<(Key, u8)>, lane: u8) -> Vec<Key> {
+    let keys = due
+        .iter()
+        .filter(|&&(_, at)| at == lane)
+        .map(|&(key, _)| key)
+        .collect();
+    due.retain(|&(_, at)| at != lane);
+    keys
+}
+
+/// The Builds a node may run in a frame: one a round, and one more when
+/// its layout changed (kui-core's bound, F-132).
+const BUILDS: u8 = 2;
 
 /// The sum of `reads` in `values`, for a node bound to `props`, wrapping.
 fn sum(reads: &[Src], values: &Values, props: u64) -> u64 {
@@ -964,6 +1057,12 @@ struct Node {
     props: u64,
     /// Its parent data, as an index into [`rules::DATA`].
     data: u8,
+    /// A virtual list's items, as its last Build kept them.
+    items: u8,
+    /// A two-pass parent's Measure reads as its last run logged them: its
+    /// own, then those its dry queries charged to it, immediate repeats
+    /// collapsed.
+    charged: Vec<Name>,
 }
 
 impl Node {
@@ -971,6 +1070,345 @@ impl Node {
     /// below a root.
     const fn reads_sidebar(&self) -> bool {
         rules::sidebar(self.spec.kind.get()) && self.parent.is_some() && !self.hidden
+    }
+
+    /// Whether it is a two-pass parent ([`rules::two_pass`]).
+    const fn two_pass(&self) -> bool {
+        rules::two_pass(self.spec.kind.get()) && self.parent.is_some()
+    }
+
+    /// Whether it is a virtual list ([`rules::builder`]).
+    const fn builder(&self) -> bool {
+        rules::builder(self.spec.kind.get()) && self.parent.is_some()
+    }
+}
+
+/// What the layout lays out: a model node, or item `.1` of virtual list
+/// `.0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Id {
+    Node(Key),
+    Item(Key, u8),
+}
+
+/// The commit run a dry run's reads are charged to, and its log's level.
+#[derive(Debug, Clone, Copy)]
+struct Charge {
+    node: Key,
+    level: usize,
+}
+
+/// A layout entry in the runner's model, as kui-core keeps it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Entry {
+    committed: Option<Constraints>,
+    size: Size,
+    /// The outermost run that last committed it.
+    run: u32,
+    /// A dry run measured it since a Measure mark last walked past it.
+    dry_used: bool,
+    /// A dry answer: its constraints and size, and the run and charge
+    /// that asked.
+    spare: Option<(Constraints, Size, u32, Key)>,
+    /// A dry query its committed entry answered: the run and charge.
+    stamp: Option<(u32, Charge)>,
+    /// Its Build read its constraints since its last request (F-132).
+    reads_c: bool,
+}
+
+/// The runner's model: kui-core's Measure runner and dry queries (design
+/// §4 and §8) over the model's tree, by its rules, to name the runs, dry
+/// runs and requests the live window makes. Its sizes must equal the
+/// fresh layout's after each pass (`faults` otherwise).
+#[derive(Debug, Clone, Default)]
+struct Runner {
+    entries: HashMap<Id, Entry>,
+    /// The outermost run's number.
+    run: u32,
+    /// Each run level's log.
+    logs: Vec<Vec<Name>>,
+    /// This pass misses every hit (the first pass after a scale change).
+    all_miss: bool,
+    scale: f32,
+    /// This frame's nodes committed by a run, with their size at its
+    /// start (`None`: uncommitted).
+    touched: BTreeMap<Id, Option<Size>>,
+    /// This pass's commit runs and dry runs of model nodes.
+    commits: Vec<Key>,
+    dried: BTreeSet<Key>,
+    /// Virtual lists committed under new constraints since their Build.
+    requests: Vec<Key>,
+    /// This pass's two-pass parents' logs, in run order (a parent that
+    /// runs twice may write its edges twice).
+    charged: Vec<(Key, Vec<Name>)>,
+    /// This step's dry runs, late ones among them.
+    dry_runs: u64,
+    late: u64,
+    faults: Vec<String>,
+}
+
+impl Runner {
+    fn get(&self, id: Id) -> Entry {
+        self.entries.get(&id).copied().unwrap_or_default()
+    }
+
+    fn entry(&mut self, id: Id) -> &mut Entry {
+        self.entries.entry(id).or_default()
+    }
+
+    /// Whether `id`'s committed entry may answer: no pass-wide miss, and
+    /// committed (every node a run asks about is clean: deeper first).
+    fn eligible(&self, id: Id) -> bool {
+        !self.all_miss && self.get(id).committed.is_some()
+    }
+
+    /// A Measure mark on `key`, walking up while a dry run measured the
+    /// node (rule 2).
+    fn mark(&mut self, model: &Reference, key: Key, listed: &mut BTreeSet<(Reverse<u16>, Key)>) {
+        let mut at = key;
+        listed.insert((Reverse(model.node(at).depth), at));
+        while let Some(entry) = self.entries.get_mut(&Id::Node(at))
+            && std::mem::take(&mut entry.dry_used)
+            && let Some(parent) = model.node(at).parent
+        {
+            listed.insert((Reverse(model.node(parent).depth), parent));
+            at = parent;
+        }
+    }
+
+    /// The Measure pass over `listed`: deepest first, each run in place
+    /// under its committed constraints (a root under the viewport's), a
+    /// never-committed node left to its parent and, missing every hit,
+    /// every node but the roots; a new size marks the parent.
+    fn pass(&mut self, model: &Reference, mut listed: BTreeSet<(Reverse<u16>, Key)>) {
+        while let Some((_, key)) = listed.pop_first() {
+            let parent = model.node(key).parent;
+            let entry = self.get(Id::Node(key));
+            let c = match (parent, entry.committed) {
+                (None, _) => model.screen.root(),
+                (Some(_), _) if self.all_miss => continue,
+                (Some(_), Some(c)) => c,
+                (Some(_), None) => continue,
+            };
+            self.run += 1;
+            let size = self.run_node(model, 0, Id::Node(key), c);
+            if let Some(parent) = parent
+                && size != entry.size
+            {
+                self.mark(model, parent, &mut listed);
+            }
+        }
+    }
+
+    /// `child` committed under `c` by a run at level `level - 1`: a late
+    /// run first if it answered a dry query of this run (rule 4), then
+    /// its entry if it answers, a run otherwise.
+    fn commit(&mut self, model: &Reference, level: usize, child: Id, c: Constraints) -> Size {
+        let run = self.run;
+        assert_ne!(
+            self.get(child).run,
+            run,
+            "the model committed {child:?} twice in a run"
+        );
+        self.entry(child).run = run;
+        self.late(model, child, c);
+        let entry = self.get(child);
+        if self.eligible(child) && entry.committed == Some(c) {
+            return entry.size;
+        }
+        self.run_node(model, level, child, c)
+    }
+
+    /// `id` measured under `c` at `level`, and committed.
+    fn run_node(&mut self, model: &Reference, level: usize, id: Id, c: Constraints) -> Size {
+        let start = self.get(id);
+        self.touched
+            .entry(id)
+            .or_insert(start.committed.map(|_| start.size));
+        if self.logs.len() <= level {
+            self.logs.resize(level + 1, Vec::new());
+        }
+        self.logs[level].clear();
+        let raw = model.measure_node(
+            id,
+            c,
+            &mut Sim {
+                runner: self,
+                id,
+                level,
+                charge: None,
+            },
+        );
+        let size = fit(raw, c, self.scale);
+        let run = self.run;
+        let entry = self.entry(id);
+        let request = entry.reads_c && entry.committed != Some(c);
+        entry.reads_c &= !request;
+        (entry.committed, entry.size, entry.run) = (Some(c), size, run);
+        if let Id::Node(key) = id {
+            self.commits.push(key);
+            if request {
+                self.requests.push(key);
+            }
+            if model.node(key).two_pass() {
+                let mut log = self.logs[level].clone();
+                log.dedup();
+                self.charged.push((key, log));
+            }
+        }
+        size
+    }
+
+    /// A dry query of `child` under `c` for `charge`: the committed entry
+    /// at its own constraints, stamped, unless another charge stamped it
+    /// in this run (rule 4); this run and charge's spare (rule 3); else a
+    /// dry run, kept as the spare.
+    fn query(&mut self, model: &Reference, charge: Charge, child: Id, c: Constraints) -> Size {
+        let (run, entry) = (self.run, self.get(child));
+        let other = entry
+            .stamp
+            .is_some_and(|(at, by)| at == run && by.node != charge.node);
+        if !other && self.eligible(child) && entry.committed == Some(c) {
+            self.entry(child).stamp = Some((run, charge));
+            return entry.size;
+        }
+        if let Some((at, size, by_run, by)) = entry.spare
+            && at == c
+            && by_run == run
+            && by == charge.node
+        {
+            return size;
+        }
+        let size = self.dry_run(model, charge, child, c);
+        self.entry(child).spare = Some((c, size, run, charge.node));
+        size
+    }
+
+    /// Rule 4's late run, before `id` is committed under `c`: a dry query
+    /// its entry answered in this run, at other constraints, runs for real.
+    fn late(&mut self, model: &Reference, id: Id, c: Constraints) {
+        let entry = self.get(id);
+        let (Some((run, charge)), Some(committed)) = (entry.stamp, entry.committed) else {
+            return;
+        };
+        if run != self.run || committed == c {
+            return;
+        }
+        self.entry(id).stamp = None;
+        self.late += 1;
+        let size = self.dry_run(model, charge, id, committed);
+        if size != entry.size {
+            self.faults.push(format!(
+                "{id:?}'s late dry run under {committed:?} gave {size:?}, its entry {:?}",
+                entry.size
+            ));
+        }
+    }
+
+    /// `id` measured in dry mode under `c`, its reads charged to `charge`.
+    fn dry_run(&mut self, model: &Reference, charge: Charge, id: Id, c: Constraints) -> Size {
+        self.dry_runs += 1;
+        self.entry(id).dry_used = true;
+        if let Id::Node(key) = id {
+            self.dried.insert(key);
+        }
+        let raw = model.measure_node(
+            id,
+            c,
+            &mut Sim {
+                runner: self,
+                id,
+                level: charge.level,
+                charge: Some(charge),
+            },
+        );
+        fit(raw, c, self.scale)
+    }
+}
+
+/// How a measure learns its children's sizes.
+trait Measurer {
+    /// `child` committed under `c`.
+    fn commit(&mut self, model: &Reference, child: Id, c: Constraints) -> Size;
+    /// `child`'s size under `c`, asked.
+    fn ask(&mut self, model: &Reference, child: Id, c: Constraints) -> Size;
+    /// `child`'s committed constraints.
+    fn committed(&self, child: Id) -> Option<Constraints>;
+    /// Names the measure read, in order.
+    fn read(&mut self, names: &[Name]);
+}
+
+/// The fresh layout's measurer: every child measured again, each commit
+/// kept but those within an answer.
+#[derive(Default)]
+struct Scratch {
+    laid: Vec<(Id, Constraints, Size)>,
+    asking: u32,
+}
+
+impl Measurer for Scratch {
+    fn commit(&mut self, model: &Reference, child: Id, c: Constraints) -> Size {
+        let c = c.snap(model.screen.scale());
+        let size = fit(model.measure_node(child, c, self), c, model.screen.scale());
+        if self.asking == 0 {
+            self.laid.push((child, c, size));
+        }
+        size
+    }
+
+    fn ask(&mut self, model: &Reference, child: Id, c: Constraints) -> Size {
+        self.asking += 1;
+        let c = c.snap(model.screen.scale());
+        let size = fit(model.measure_node(child, c, self), c, model.screen.scale());
+        self.asking -= 1;
+        size
+    }
+
+    /// None: a two-pass parent's first question does not size it.
+    fn committed(&self, _child: Id) -> Option<Constraints> {
+        None
+    }
+
+    fn read(&mut self, _names: &[Name]) {}
+}
+
+/// The runner model's measurer for a run at `level` (a commit run, or a
+/// dry run charged to `charge`).
+struct Sim<'r> {
+    runner: &'r mut Runner,
+    id: Id,
+    level: usize,
+    charge: Option<Charge>,
+}
+
+impl Measurer for Sim<'_> {
+    fn commit(&mut self, model: &Reference, child: Id, c: Constraints) -> Size {
+        let c = c.snap(self.runner.scale);
+        match self.charge {
+            Some(charge) => self.runner.query(model, charge, child, c),
+            None => self.runner.commit(model, self.level + 1, child, c),
+        }
+    }
+
+    fn ask(&mut self, model: &Reference, child: Id, c: Constraints) -> Size {
+        let Id::Node(node) = self.id else {
+            unreachable!("an item asks nothing");
+        };
+        let c = c.snap(self.runner.scale);
+        let charge = self.charge.unwrap_or(Charge {
+            node,
+            level: self.level,
+        });
+        self.runner.query(model, charge, child, c)
+    }
+
+    fn committed(&self, child: Id) -> Option<Constraints> {
+        self.runner.get(child).committed
+    }
+
+    fn read(&mut self, names: &[Name]) {
+        let level = self.charge.map_or(self.level, |charge| charge.level);
+        self.runner.logs[level].extend_from_slice(names);
     }
 }
 
@@ -1041,6 +1479,23 @@ pub struct Reference {
     /// the viewport, under the constraints of the frame before last and
     /// not of the last (F-9's A, B, A through flex), over the run.
     returns: u64,
+    /// The runner's model.
+    runner: Runner,
+    /// Each virtual list's items' size, in the last frame's layout.
+    items: BTreeMap<Key, Size>,
+    /// What the last frame did besides its runs: its layout rounds past
+    /// the first, whether they reached the cap or a Build waited for the
+    /// two-a-frame bound, and whether an item mounted or resized (its Paint
+    /// ran) or a two-pass parent's log changed (an edge write).
+    rounds: u64,
+    capped: bool,
+    bounded: bool,
+    items_shown: bool,
+    charges_changed: bool,
+    /// A Measure write this frame left Measure readers for the next.
+    stale: bool,
+    /// Items the batch's unmounts freed with their lists.
+    items_unmounted: usize,
 }
 
 impl Reference {
@@ -1052,6 +1507,22 @@ impl Reference {
     /// How many nodes are mounted.
     pub fn len(&self) -> usize {
         self.live.len()
+    }
+
+    /// How many virtual list items are mounted.
+    fn items_mounted(&self) -> usize {
+        self.live
+            .iter()
+            .map(|&key| usize::from(self.node(key).items))
+            .sum()
+    }
+
+    /// Whether `key` is a two-pass parent that measures.
+    fn charges(&self, key: Key) -> bool {
+        self.nodes
+            .get(key as usize)
+            .and_then(Option::as_ref)
+            .is_some_and(|node| node.two_pass() && !node.hidden)
     }
 
     /// Whether no node is mounted.
@@ -1274,16 +1745,22 @@ impl Reference {
     }
 
     /// The live nodes that read `src`, and their lanes: an unmeasured
-    /// node's Measure reads nothing, and a sidebar's reads the sidebar
-    /// local.
+    /// node's Measure reads nothing, a sidebar's reads the sidebar local,
+    /// and a two-pass parent's reads what its last run logged.
     fn readers(&self, src: Src) -> Vec<(Key, u8)> {
         let mut readers = Vec::new();
         for &key in &self.live {
             let node = self.node(key);
             for (lane, reads) in node.reads.iter().enumerate() {
-                let sidebar =
-                    lane == MEASURE as usize && src == Src::Sidebar && node.reads_sidebar();
-                if (sidebar || reads.contains(&src)) && !(node.hidden && lane == MEASURE as usize) {
+                let reads = if lane != MEASURE as usize {
+                    reads.contains(&src)
+                } else if self.charges(key) {
+                    node.charged.contains(&Name::Src(src))
+                } else {
+                    let sidebar = src == Src::Sidebar && node.reads_sidebar();
+                    (sidebar || reads.contains(&src)) && !node.hidden
+                };
+                if reads {
                     readers.push((key, lane as u8));
                 }
             }
@@ -1291,17 +1768,34 @@ impl Reference {
         readers
     }
 
-    /// The names `key`'s runs in `lane` read, in order, with immediate
-    /// repeats collapsed (its forward edge list), if the model has `key`:
-    /// a sidebar's Measure reads the sidebar local first.
-    fn forward(&self, key: Key, lane: u8) -> Option<Vec<Name>> {
-        let reads = self.reads_at(key, lane)?;
-        let sidebar = lane == MEASURE && self.node(key).reads_sidebar();
-        let mut names: Vec<Name> = sidebar
+    /// The names `key`'s Measure reads itself, in order: a sidebar reads
+    /// the sidebar local first.
+    fn measure_names(&self, key: Key) -> Vec<Name> {
+        let node = self.node(key);
+        node.reads_sidebar()
             .then_some(Name::Src(Src::Sidebar))
             .into_iter()
-            .chain(reads.iter().flat_map(|&src| src.names()))
-            .collect();
+            .chain(
+                node.reads[MEASURE as usize]
+                    .iter()
+                    .flat_map(|&src| src.names()),
+            )
+            .collect()
+    }
+
+    /// The names `key`'s runs in `lane` read, in order, with immediate
+    /// repeats collapsed (its forward edge list), if the model has `key`:
+    /// a two-pass parent's Measure, what its last run logged.
+    fn forward(&self, key: Key, lane: u8) -> Option<Vec<Name>> {
+        let reads = self.reads_at(key, lane)?;
+        if lane == MEASURE && self.charges(key) {
+            return Some(self.node(key).charged.clone());
+        }
+        let mut names: Vec<Name> = if lane == MEASURE && !self.node(key).hidden {
+            self.measure_names(key)
+        } else {
+            reads.iter().flat_map(|&src| src.names()).collect()
+        };
         names.dedup();
         Some(names)
     }
@@ -1333,12 +1827,11 @@ impl Reference {
     }
 
     /// The next frame: the deferred runs and Builds, the ingest's events,
-    /// then each lane in order, each run's phase write applied at its
-    /// lane's boundary; a write's readers in a lane already run are
-    /// deferred to the next frame, and so is a spinning node's Build (it
-    /// built this frame). Measure's runs are the layout's ([`Self::lay_out`]),
-    /// and Place lays the offsets out first. Returns the (key, lane) pairs
-    /// that ran.
+    /// then Build and Measure, again in each layout round (F-132), the
+    /// resized marks, then Place, Paint and Props. Each run's phase write
+    /// applies at its lane's boundary; a write's readers in a lane already
+    /// run wait for the next frame, as does a spinning node's Build. Place
+    /// lays the offsets out first. Returns the (key, lane) pairs that ran.
     fn frame(&mut self) -> BTreeSet<(Key, u8)> {
         self.ingest();
         let mut due = std::mem::take(&mut self.due);
@@ -1354,137 +1847,223 @@ impl Reference {
             due.extend(self.readers(src));
         }
         let mut ran = BTreeSet::new();
-        for lane in 0..LANES as u8 {
-            let runs: Vec<Key> = match lane {
-                MEASURE => self.lay_out(&mut due),
-                _ => {
-                    if lane == PLACE {
-                        self.place();
-                    }
-                    due.iter()
-                        .filter(|(_, l)| *l == lane)
-                        .map(|&(key, _)| key)
-                        .collect()
-                }
-            };
-            let mut writes = Vec::new();
-            for key in runs {
-                ran.insert((key, lane));
-                if lane == BUILD {
-                    let node = self.node_mut(key);
-                    if node.spin > 0 {
-                        node.spin -= 1;
-                        self.spun.insert(key);
-                    }
-                }
-                let node = self.node(key);
-                if let Some((_, cell)) = node.write.filter(|w| w.0 == lane) {
-                    let sum = sum(&node.reads[lane as usize], &self.values, node.props);
-                    writes.push((cell, sum.wrapping_add(1)));
-                }
+        let start = self.layout.clone();
+        let mut runner = std::mem::take(&mut self.runner);
+        runner.touched.clear();
+        (runner.dry_runs, runner.late) = (0, 0);
+        (self.rounds, self.capped, self.bounded) = (0, false, false);
+        (self.items_shown, self.charges_changed, self.stale) = (false, false, false);
+        // Each node's last round and its Builds this frame.
+        let mut built = BTreeMap::new();
+        let mut builds = take_lane(&mut due, BUILD);
+        let mut round = 1;
+        loop {
+            self.build(
+                &builds,
+                (round, &mut built),
+                &mut due,
+                &mut ran,
+                &mut runner,
+            );
+            self.measure(round == 1, &mut due, &mut ran, &mut runner);
+            builds = std::mem::take(&mut runner.requests);
+            if builds.is_empty() {
+                break;
             }
-            for (cell, value) in writes {
-                let old = self.values.get_mut(Src::Phase(cell));
-                if *old != value {
-                    *old = value;
-                    for (key, reader) in self.readers(Src::Phase(cell)) {
-                        if reader > lane {
-                            due.insert((key, reader));
-                        } else {
-                            self.deferred.insert((key, reader));
-                        }
-                    }
-                }
+            if round == MAX_ROUNDS {
+                self.deferred.extend(builds.iter().map(|&key| (key, BUILD)));
+                self.capped = true;
+                break;
             }
+            round += 1;
+            self.rounds += 1;
+        }
+        self.resize(start, &mut due, &runner);
+        self.runner = runner;
+        for lane in PLACE..LANES as u8 {
+            if lane == PLACE {
+                self.place();
+            }
+            let runs = take_lane(&mut due, lane);
+            self.runs(lane, &runs, &mut due, &mut ran);
         }
         ran
     }
 
-    /// The Measure pass: the layout from scratch under the values after
-    /// the Build lane's writes, and the nodes whose Measure ran. Deepest
-    /// first, each node listed at the pass's start runs in place if it
-    /// was committed (a root always), under its committed constraints,
-    /// and a new size marks its parent (the climb). A node committed for
-    /// the first time or under new constraints runs too, nested in its
-    /// parent's run, and on a scale change every node measured does.
-    /// Each node that ran with a new size (each, on a scale change) adds
-    /// its Place and Paint to `due`, and its parent's Place.
-    fn lay_out(&mut self, due: &mut BTreeSet<(Key, u8)>) -> Vec<Key> {
-        let scale = self.screen.scale();
-        let values = self.values;
-        let mut laid = Vec::new();
-        for &root in &self.roots {
-            self.measure(root, self.screen.root(), scale, &values, &mut laid);
+    /// A Build pass over `keys`, in round `round`: a node builds once a
+    /// round and twice a frame (`built`), the rest wait for the next
+    /// frame; a virtual list keeps the items its committed constraints ask
+    /// for, and a change marks its Measure and Place.
+    fn build(
+        &mut self,
+        keys: &[Key],
+        (round, built): (u8, &mut BTreeMap<Key, (u8, u8)>),
+        due: &mut BTreeSet<(Key, u8)>,
+        ran: &mut BTreeSet<(Key, u8)>,
+        runner: &mut Runner,
+    ) {
+        let mut runs = Vec::with_capacity(keys.len());
+        for &key in keys {
+            let (last, count) = built.get(&key).copied().unwrap_or((0, 0));
+            if last == round || count == BUILDS {
+                self.deferred.insert((key, BUILD));
+                self.bounded |= count == BUILDS;
+                continue;
+            }
+            built.insert(key, (round, count + 1));
+            runs.push(key);
         }
-        let after: BTreeMap<Key, Laid> = std::mem::take(&mut laid)
-            .into_iter()
-            .map(|(key, c, size)| {
-                let rect = [0.0, 0.0, size.width, size.height];
-                (key, Laid { c, rect })
-            })
-            .collect();
-        let before = std::mem::take(&mut self.layout);
+        for &key in &runs {
+            if !self.node(key).builder() {
+                continue;
+            }
+            let entry = runner.entry(Id::Node(key));
+            entry.reads_c = true;
+            let (want, have) = (rules::items(entry.committed), self.node(key).items);
+            if want == have {
+                continue;
+            }
+            for at in want..have {
+                runner.entries.remove(&Id::Item(key, at));
+                runner.touched.remove(&Id::Item(key, at));
+            }
+            self.items_shown |= want > have;
+            self.node_mut(key).items = want;
+            due.insert((key, MEASURE));
+            due.insert((key, PLACE));
+        }
+        self.runs(BUILD, &runs, due, ran);
+    }
+
+    /// A Measure pass: the runner's model over the nodes listed (and in
+    /// the first pass every root after a resize, missing every hit after a
+    /// scale change), each mark walking up past nodes a dry run measured;
+    /// then the fresh layout under the values now, which it must match.
+    /// Its commit runs and dry runs ran; only commit runs write.
+    fn measure(
+        &mut self,
+        first: bool,
+        due: &mut BTreeSet<(Key, u8)>,
+        ran: &mut BTreeSet<(Key, u8)>,
+        runner: &mut Runner,
+    ) {
+        let mut keys = take_lane(due, MEASURE);
+        if first && self.roots_marked {
+            keys.extend(&self.roots);
+        }
+        let mut listed = BTreeSet::new();
+        for key in keys {
+            runner.mark(self, key, &mut listed);
+        }
+        (runner.all_miss, runner.scale) = (first && self.rescale, self.screen.scale());
+        runner.pass(self, listed);
+        runner.all_miss = false;
+        self.lay_out(runner);
+        for (key, log) in std::mem::take(&mut runner.charged) {
+            let node = self.node_mut(key);
+            let changed = node.charged != log;
+            node.charged = log;
+            self.charges_changed |= changed;
+        }
+        ran.extend(runner.dried.iter().map(|&key| (key, MEASURE)));
+        runner.dried.clear();
+        let commits = std::mem::take(&mut runner.commits);
+        self.runs(MEASURE, &commits, due, ran);
+    }
+
+    /// Lane `lane`'s runs `keys`: each noted in `ran` (a Build's spin
+    /// counted down), then their phase writes at the lane's boundary: a
+    /// reader in a later lane runs this frame, any other the next.
+    fn runs(
+        &mut self,
+        lane: u8,
+        keys: &[Key],
+        due: &mut BTreeSet<(Key, u8)>,
+        ran: &mut BTreeSet<(Key, u8)>,
+    ) {
+        let mut writes = Vec::new();
+        for &key in keys {
+            ran.insert((key, lane));
+            if lane == BUILD {
+                let node = self.node_mut(key);
+                if node.spin > 0 {
+                    node.spin -= 1;
+                    self.spun.insert(key);
+                }
+            }
+            let node = self.node(key);
+            if let Some((_, cell)) = node.write.filter(|w| w.0 == lane) {
+                let sum = sum(&node.reads[lane as usize], &self.values, node.props);
+                writes.push((cell, sum.wrapping_add(1)));
+            }
+        }
+        for (cell, value) in writes {
+            let old = self.values.get_mut(Src::Phase(cell));
+            if *old != value {
+                *old = value;
+                for (key, reader) in self.readers(Src::Phase(cell)) {
+                    if reader > lane {
+                        due.insert((key, reader));
+                    } else {
+                        self.deferred.insert((key, reader));
+                        self.stale |= lane == MEASURE && reader == MEASURE;
+                    }
+                }
+            }
+        }
+    }
+
+    /// After the last round, against `start` (the frame's first layout):
+    /// each node a run committed whose size changed (each, on a scale
+    /// change) is resized, and its Place, Paint and parent's Place run; an
+    /// item's runs its list's Place, and its own Paint.
+    fn resize(
+        &mut self,
+        start: BTreeMap<Key, Laid>,
+        due: &mut BTreeSet<(Key, u8)>,
+        runner: &Runner,
+    ) {
         // F-9 through flex: a row's child committed again, in a step that
         // changed the sidebar and not the viewport, under the constraints
         // of the frame before last (`self.before` until it is replaced
         // below).
         if self.toggled && !self.roots_marked {
-            let returns = after
+            let returns = self
+                .layout
                 .iter()
                 .filter(|&(&key, now)| {
                     let parent = self.node(key).parent;
                     parent.is_some_and(|parent| self.node(parent).parent.is_none())
-                        && before.get(&key).is_some_and(|was| was.c != now.c)
+                        && start.get(&key).is_some_and(|was| was.c != now.c)
                         && self.before.get(&key).is_some_and(|then| then.c == now.c)
                 })
                 .count();
             self.returns += returns as u64;
         }
-        let depth = |key: Key| Reverse(self.node(key).depth);
-        let mut listed: BTreeSet<(Reverse<u16>, Key)> = due
-            .iter()
-            .filter(|(_, lane)| *lane == MEASURE)
-            .map(|&(key, _)| (depth(key), key))
-            .collect();
-        if self.roots_marked {
-            listed.extend(self.roots.iter().map(|&root| (depth(root), root)));
-        }
-        let mut runs = BTreeSet::new();
-        while let Some((_, key)) = listed.pop_first() {
-            let Some(parent) = self.node(key).parent else {
-                runs.insert(key);
-                continue;
-            };
-            // After a scale change only the roots run in place; every
-            // measured node runs nested in them (below).
-            if self.rescale {
-                continue;
-            }
-            let Some(was) = before.get(&key) else {
-                continue;
-            };
-            runs.insert(key);
-            let size = self.measure(key, was.c, scale, &values, &mut laid);
-            laid.clear();
-            if size != was.size() {
-                listed.insert((depth(parent), parent));
-            }
-        }
-        for (&key, now) in &after {
-            if self.rescale || before.get(&key).is_none_or(|was| was.c != now.c) {
-                runs.insert(key);
-            }
-        }
         self.resized.clear();
-        for &key in &runs {
-            let start = before.get(&key).map(Laid::size);
-            let end = after.get(&key).map(Laid::size);
-            if start != end || (self.rescale && end.is_some()) {
-                self.resized.insert(key);
-                due.insert((key, PLACE));
-                due.insert((key, PAINT));
-                if let Some(parent) = self.node(key).parent {
-                    due.insert((parent, PLACE));
+        for (&id, &was) in &runner.touched {
+            let now = match id {
+                Id::Node(key) => self.layout.get(&key).map(Laid::size),
+                Id::Item(..) => {
+                    let entry = runner.get(id);
+                    entry.committed.map(|_| entry.size)
+                }
+            };
+            if was == now && !(self.rescale && now.is_some()) {
+                continue;
+            }
+            match id {
+                Id::Node(key) => {
+                    self.resized.insert(key);
+                    due.insert((key, PLACE));
+                    due.insert((key, PAINT));
+                    if let Some(parent) = self.node(key).parent {
+                        due.insert((parent, PLACE));
+                    }
+                }
+                Id::Item(list, _) => {
+                    self.items_shown = true;
+                    due.insert((list, PLACE));
                 }
             }
         }
@@ -1492,44 +2071,104 @@ impl Reference {
         self.framed = self.screen;
         self.roots_marked = false;
         self.rescale = false;
-        self.layout = after;
-        self.before = before;
-        runs.into_iter().collect()
+        self.before = start;
     }
 
-    /// `key`'s subtree measured from scratch under `c` on the grid of
-    /// `scale`, its Measure reads in `values`: each measured node's
-    /// constraints and size pushed to `laid`, children first. Returns
-    /// `key`'s size.
-    fn measure(
-        &self,
-        key: Key,
-        c: Constraints,
-        scale: f32,
-        values: &Values,
-        laid: &mut Vec<(Key, Constraints, Size)>,
-    ) -> Size {
-        let node = self.node(key);
-        let size = if node.parent.is_none() {
-            self.row(key, c, scale, values, laid)
-        } else {
-            let mut children = Size::ZERO;
-            for &child in &node.children {
-                let kind = self.node(child).spec.kind.get();
-                if rules::hidden(kind) {
+    /// The fresh layout under the values now: each root under the
+    /// viewport, each measured node's constraints and size, and each
+    /// virtual list's items' size. The runner's model must hold the same.
+    ///
+    /// After a Measure write an earlier round made, whose Measure readers
+    /// wait for the next frame, no fresh layout holds their old reads: the
+    /// runner's model is the layout until then.
+    fn lay_out(&mut self, runner: &mut Runner) {
+        self.layout.clear();
+        self.items.clear();
+        if self.stale {
+            for (&id, entry) in &runner.entries {
+                let Some(c) = entry.committed else {
                     continue;
+                };
+                match id {
+                    Id::Node(key) => {
+                        let rect = [0.0, 0.0, entry.size.width, entry.size.height];
+                        self.layout.insert(key, Laid { c, rect });
+                    }
+                    Id::Item(list, _) => {
+                        self.items.insert(list, entry.size);
+                    }
                 }
-                let inner = rules::inner(kind, c).snap(scale);
-                let size = self.measure(child, inner, scale, values, laid);
-                children = rules::stack(children, size);
             }
-            let sum = sum(&node.reads[MEASURE as usize], values, node.props);
-            let sidebar = node.reads_sidebar().then_some(values.sidebar);
-            rules::size(node.spec.kind.get(), c, sum, sidebar, children)
+            return;
+        }
+        let mut scratch = Scratch::default();
+        for &root in &self.roots {
+            scratch.commit(self, Id::Node(root), self.screen.root());
+        }
+        for (id, c, size) in scratch.laid {
+            let entry = runner.get(id);
+            if entry.committed != Some(c) || entry.size != size {
+                runner.faults.push(format!(
+                    "the runner's model holds {id:?} at {:?} under {:?}, the fresh layout \
+                     {size:?} under {c:?}",
+                    entry.size, entry.committed
+                ));
+            }
+            match id {
+                Id::Node(key) => {
+                    let rect = [0.0, 0.0, size.width, size.height];
+                    self.layout.insert(key, Laid { c, rect });
+                }
+                Id::Item(list, _) => {
+                    self.items.insert(list, size);
+                }
+            }
+        }
+    }
+
+    /// `id`'s measure under `c`, before the runner fits it, by the rules,
+    /// its children's sizes learned through `m`: a root's row; an item's;
+    /// any other node's measured children in a column (a virtual list's
+    /// items first, a two-pass parent's children each asked about first),
+    /// and its size from theirs and its Measure reads.
+    fn measure_node(&self, id: Id, c: Constraints, m: &mut impl Measurer) -> Size {
+        let key = match id {
+            Id::Item(..) => return rules::item(c),
+            Id::Node(key) => key,
         };
-        let size = fit(size, c, scale);
-        laid.push((key, c, size));
-        size
+        let node = self.node(key);
+        m.read(&self.measure_names(key));
+        if node.parent.is_none() {
+            return self.row(key, c, m);
+        }
+        let sum = sum(&node.reads[MEASURE as usize], &self.values, node.props);
+        let mut children = Size::ZERO;
+        let mut room = c;
+        if node.builder() {
+            let inner = rules::inner(rules::ITEM_KIND, c);
+            for at in 0..node.items {
+                children = rules::stack(children, m.commit(self, Id::Item(key, at), inner));
+            }
+            room = rules::room(c, node.items);
+        }
+        let mut widest = 0.0_f32;
+        for &child in &node.children {
+            let kind = self.node(child).spec.kind.get();
+            if rules::hidden(kind) {
+                continue;
+            }
+            let (child, inner) = (Id::Node(child), rules::inner(kind, room));
+            if node.two_pass() {
+                if let Some(at) = m.committed(child) {
+                    m.ask(self, child, at);
+                }
+                widest = widest.max(m.ask(self, child, rules::ask(c, sum, inner)).width);
+            }
+            children = rules::stack(children, m.commit(self, child, inner));
+        }
+        let sidebar = node.reads_sidebar().then_some(self.values.sidebar);
+        let size = rules::size(node.spec.kind.get(), c, sum, sidebar, children);
+        Size::new(size.width.max(widest), size.height)
     }
 
     /// A root's row measured under `c` (tight: the viewport), Flutter's
@@ -1538,14 +2177,8 @@ impl Reference {
     /// constraints, then the width they and the gaps leave split among
     /// the flex children by weight, each committed tight to its share or
     /// up to it. The row is its constraints' size.
-    fn row(
-        &self,
-        key: Key,
-        c: Constraints,
-        scale: f32,
-        values: &Values,
-        laid: &mut Vec<(Key, Constraints, Size)>,
-    ) -> Size {
+    fn row(&self, key: Key, c: Constraints, m: &mut impl Measurer) -> Size {
+        let scale = self.screen.scale();
         let node = self.node(key);
         let flex = rules::row(node.spec.kind.get());
         let height = c.max.height;
@@ -1565,7 +2198,7 @@ impl Reference {
         let mut used = 0;
         for &child in &node.children {
             if data(child).flex == 0 {
-                let size = self.measure(child, under(0.0, f32::INFINITY), scale, values, laid);
+                let size = m.commit(self, Id::Node(child), under(0.0, f32::INFINITY));
                 used += pixels(size.width, scale);
             }
         }
@@ -1584,7 +2217,7 @@ impl Reference {
             }
             let extent = share as f32 / scale;
             let min = if data.fit == Fit::Tight { extent } else { 0.0 };
-            self.measure(child, under(min, extent), scale, values, laid);
+            m.commit(self, Id::Node(child), under(min, extent));
         }
         c.max
     }
@@ -1617,6 +2250,13 @@ impl Reference {
         } else {
             let width = layout[&key].rect[2];
             let mut y = rules::top(sum);
+            // A virtual list's items come first.
+            if node.builder() {
+                let item = self.items.get(&key).copied().unwrap_or_default();
+                for _ in 0..node.items {
+                    y += item.height;
+                }
+            }
             for &child in &node.children {
                 let Some(laid) = layout.get_mut(&child) else {
                     continue;
@@ -1674,6 +2314,7 @@ impl Reference {
                 Cross::Start | Cross::Stretch => 0,
                 Cross::End => room,
                 Cross::Center => room - room / 2,
+                Cross::Baseline => unreachable!("the oracle's rows align no baselines"),
             };
             laid.rect[0] = snap(at as f32 / scale, scale);
             laid.rect[1] = snap(across as f32 / scale, scale);
@@ -1891,6 +2532,8 @@ impl Verbs for Reference {
             data: rules::data(spec.kind.get()),
             keyed,
             props: 0,
+            items: 0,
+            charged: Vec::new(),
         });
         self.live.push(key);
         self.due.extend((0..LANES as u8).map(|lane| (key, lane)));
@@ -1918,6 +2561,12 @@ impl Verbs for Reference {
             );
         }
         for &gone in &removed[start..] {
+            let items = self.node(gone).items;
+            self.items_unmounted += usize::from(items);
+            for at in 0..items {
+                self.runner.entries.remove(&Id::Item(gone, at));
+            }
+            self.runner.entries.remove(&Id::Node(gone));
             self.nodes[gone as usize] = None;
             self.due.retain(|&(key, _)| key != gone);
             self.deferred.retain(|&(key, _)| key != gone);
@@ -2236,6 +2885,8 @@ struct Leaf {
     /// (and keeps what it saw in list order).
     alternate: bool,
     turn: std::cell::Cell<bool>,
+    /// A virtual list's items, first among its children.
+    items: Vec<NodeId>,
 }
 
 impl Leaf {
@@ -2244,6 +2895,7 @@ impl Leaf {
             world,
             kind,
             root,
+            items: Vec::new(),
             reads: [const { Vec::new() }; LANES],
             write: None,
             spin: 0,
@@ -2290,11 +2942,30 @@ impl Body for Leaf {
             self.spin -= 1;
             cx.dirty(rd.node(), LaneBits::from_bits(1 << BUILD));
         }
+        if !self.root && rules::builder(self.kind) {
+            let count = usize::from(rules::items(cx.constraints()));
+            while self.items.len() > count {
+                let item = self.items.pop().expect("counted");
+                cx.unmount(item, |_| {}).expect("a list's item is mounted");
+            }
+            while self.items.len() < count {
+                let at = self.items.last().map_or(At::Start, |&last| At::After(last));
+                let spec = MountSpec::new(NodeKind::new(rules::ITEM_KIND));
+                let item = cx
+                    .mount(Some(rd.node()), at, spec, Item)
+                    .expect("a list mounts its items");
+                self.items.push(item);
+            }
+        }
     }
 
     /// A root: its row's. Any other: its measured children in a column
-    /// under their kinds' constraints, and its own size from theirs and
-    /// its reads (a sidebar's width from the sidebar local, read first).
+    /// under their kinds' constraints (a virtual list's items first, the
+    /// rest in the room they leave; a two-pass parent's children each
+    /// asked about at their committed constraints and under the rules'
+    /// second question first), and its own size from theirs and its reads
+    /// (a sidebar's width from the sidebar local, read first; a two-pass
+    /// parent at least as wide as its widest second answer).
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let sidebar = (!self.root && rules::sidebar(self.kind))
             .then(|| rd.state(self.world).read(rd, Src::Sidebar));
@@ -2306,18 +2977,33 @@ impl Body for Leaf {
             return Body::measure(&rules::row(self.kind), rd, cx);
         }
         let c = cx.constraints();
-        let mut children = Size::ZERO;
+        let room = rules::room(c, self.items.len() as u8);
+        let two_pass = rules::two_pass(self.kind);
+        let (mut children, mut widest) = (Size::ZERO, 0.0_f32);
         let mut next = cx.first_child();
         while let Some(child) = next {
             next = cx.next_sibling(child);
             let kind = cx.nodes().node(child).map_or(0, |node| node.kind().get());
+            if kind == rules::ITEM_KIND {
+                let size = cx.measure(child, rules::inner(kind, c));
+                children = rules::stack(children, size);
+                continue;
+            }
             if rules::hidden(kind) {
                 continue;
             }
-            let size = cx.measure(child, rules::inner(kind, c));
+            let inner = rules::inner(kind, room);
+            if two_pass {
+                if let Some(at) = cx.committed(child) {
+                    cx.size_of(child, at);
+                }
+                widest = widest.max(cx.size_of(child, rules::ask(c, sum, inner)).width);
+            }
+            let size = cx.measure(child, inner);
             children = rules::stack(children, size);
         }
-        rules::size(self.kind, c, sum, sidebar, children)
+        let size = rules::size(self.kind, c, sum, sidebar, children);
+        Size::new(size.width.max(widest), size.height)
     }
 
     /// A root: its row's, the main alignment from its reads. Any other:
@@ -2355,6 +3041,22 @@ impl Body for Leaf {
     }
 }
 
+/// A virtual list's item ([`rules::item`]): it reads nothing.
+struct Item;
+
+impl Body for Item {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        rules::item(cx.constraints())
+    }
+}
+
+/// Whether `id` is a virtual list's item, which no model node is.
+fn is_item(nodes: &NodeTable, id: NodeId) -> bool {
+    nodes
+        .node(id)
+        .is_some_and(|node| node.kind().get() == rules::ITEM_KIND)
+}
+
 /// What the root's Builds did since the last check.
 #[derive(Default)]
 struct Report {
@@ -2362,6 +3064,8 @@ struct Report {
     removed: Vec<Key>,
     /// Ids they retired.
     retired: Vec<NodeId>,
+    /// Virtual list items among them (no model node, no key).
+    items: usize,
     /// Row ids unmounts and row changes freed.
     freed_rows: Vec<PropId>,
     /// Ops the table refused.
@@ -2400,9 +3104,20 @@ impl Root {
         id
     }
 
-    fn at(&mut self, at: Place, verb: &str) -> Option<At> {
+    /// `at` among `parent`'s children: the start is past a virtual list's
+    /// items.
+    fn at(
+        &mut self,
+        cx: &mut BuildCx<'_>,
+        parent: Option<NodeId>,
+        at: Place,
+        verb: &str,
+    ) -> Option<At> {
         Some(match at {
-            Place::Start => At::Start,
+            Place::Start => parent
+                .and_then(|parent| cx.body_mut::<Leaf>(parent))
+                .and_then(|list| list.items.last().copied())
+                .map_or(At::Start, At::After),
             Place::End => At::End,
             Place::Before(anchor) => At::Before(self.id(anchor, verb)?),
             Place::After(anchor) => At::After(self.id(anchor, verb)?),
@@ -2443,7 +3158,7 @@ impl Root {
             return;
         }
         let parent = parent.map(|parent| parent.1);
-        let Some(at) = self.at(at, "mount") else {
+        let Some(at) = self.at(cx, parent, at, "mount") else {
             return;
         };
         let kind = spec.kind.get();
@@ -2487,8 +3202,14 @@ impl Root {
     }
 
     /// `node` was unmounted: its key, phase write and list go, and the
-    /// report notes it.
+    /// report notes it (a virtual list's item has no model node).
     fn forget(&mut self, node: &Unmounted) {
+        self.report.retired.push(node.id);
+        self.report.freed_rows.extend(node.rows.iter());
+        if node.kind.get() == rules::ITEM_KIND {
+            self.report.items += 1;
+            return;
+        }
         let key = self.keys.remove(&node.id).unwrap_or(UNKNOWN);
         if let Some(slot) = self.ids.get_mut(key as usize) {
             *slot = None;
@@ -2500,8 +3221,6 @@ impl Root {
         }
         self.lists.remove(&key);
         self.report.removed.push(key);
-        self.report.retired.push(node.id);
-        self.report.freed_rows.extend(node.rows.iter());
     }
 
     /// Name keyed parent `parent`'s children from its list, through
@@ -2591,7 +3310,8 @@ impl Root {
                     self.move_listed(cx, world, parent, key, at);
                     return;
                 }
-                let Some(at) = self.at(at, verb) else {
+                let parent = cx.nodes().node(id).and_then(|node| node.parent());
+                let Some(at) = self.at(cx, parent, at, verb) else {
                     return;
                 };
                 if let Err(error) = cx.move_to(id, at) {
@@ -3116,6 +3836,7 @@ impl Live {
                     children: node
                         .children()
                         .iter()
+                        .filter(|&child| !is_item(nodes, child))
                         .map(|child| self.key_of(child))
                         .collect(),
                     depth: node.depth(),
@@ -3180,7 +3901,7 @@ impl Live {
         let keys = |ids: &[NodeId]| {
             let mut keys: Vec<Key> = ids
                 .iter()
-                .filter(|&&id| id != root)
+                .filter(|&&id| id != root && !is_item(self.nodes(), id))
                 .map(|&id| self.key_of(id))
                 .collect();
             keys.sort_unstable();
@@ -3212,7 +3933,8 @@ pub enum Check {
     /// The live projection differs from the model's.
     Structure,
     /// The batch's unmounts reported other nodes than the model's
-    /// subtrees, children first, or in another order.
+    /// subtrees, children first, or in another order, or another number
+    /// of their lists' items.
     UnmountReport,
     /// An id an unmount retired names a node.
     StaleIds,
@@ -3356,6 +4078,15 @@ pub struct Summary {
     pub rebinds: [u64; 2],
     /// Unequal rebinds of a child with a lane that reads its props.
     pub rebinds_read: u64,
+    /// Dry runs, and the late ones among them (rule 4: F1's case).
+    pub dry_runs: u64,
+    /// See [`Self::dry_runs`].
+    pub late_runs: u64,
+    /// Frames with a second layout round, and with a third (a nested
+    /// pair).
+    pub rounds: [u64; 2],
+    /// Frames that deferred a Build past two a frame.
+    pub bounded: u64,
 }
 
 impl Summary {
@@ -3461,6 +4192,36 @@ pub fn check_with_shared(
     })
 }
 
+/// The step's dry runs, rounds and capped rounds against the runner
+/// model's (`Lanes`), its faults (`Layout`), and their tallies.
+fn check_runner(
+    reference: &mut Reference,
+    visits: Visits,
+    summary: &mut Summary,
+    failures: &mut Vec<(Check, String)>,
+) {
+    let counts = (visits.dry_runs(), visits.rounds(), visits.round_caps());
+    let model = (
+        reference.runner.dry_runs,
+        reference.rounds,
+        u64::from(reference.capped),
+    );
+    if counts != model {
+        failures.push((
+            Check::Lanes,
+            format!("(dry runs, rounds, caps) {counts:?}, the model's {model:?}"),
+        ));
+    }
+    for fault in reference.runner.faults.drain(..) {
+        failures.push((Check::Layout, fault));
+    }
+    summary.dry_runs += reference.runner.dry_runs;
+    summary.late_runs += reference.runner.late;
+    summary.rounds[0] += u64::from(reference.rounds >= 1);
+    summary.rounds[1] += u64::from(reference.rounds >= 2);
+    summary.bounded += u64::from(reference.bounded);
+}
+
 /// Run `run`, with `plant` applied to the live side before the first op.
 fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Failure> {
     let mut rng = Rng(run.seed);
@@ -3505,12 +4266,22 @@ fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Fa
             ));
         }
         let ran = reference.frame();
+        let quiet = quiet && !reference.charges_changed;
+        check_runner(
+            &mut reference,
+            seen.step.visits,
+            &mut summary,
+            &mut failures,
+        );
         summary.steps += 1;
         summary.deferred += u64::from(!reference.deferred.is_empty());
         summary.spilled += u64::from(reference.events.iter().any(|queue| !queue.is_empty()));
         summary.spun += u64::from(!reference.spun.is_empty());
-        // The window's own root paints when the viewport resizes it.
-        let shown = reference.repainted || ran.iter().any(|&(_, lane)| lane >= PAINT);
+        // The window's own root paints when the viewport resizes it, and
+        // an item when it mounts or resizes.
+        let shown = reference.repainted
+            || reference.items_shown
+            || ran.iter().any(|&(_, lane)| lane >= PAINT);
         let want = (u64::from(woke), u64::from(woke && shown));
         if (seen.step.builds, seen.step.frames) != want {
             failures.push((
@@ -3521,12 +4292,13 @@ fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Fa
                 ),
             ));
         }
-        if seen.report.removed != removed {
+        let items = std::mem::take(&mut reference.items_unmounted);
+        if seen.report.removed != removed || seen.report.items != items {
             failures.push((
                 Check::UnmountReport,
                 format!(
-                    "the batch removed {:?}, the model {removed:?}",
-                    seen.report.removed
+                    "the batch removed {:?} and {} items, the model {removed:?} and {items}",
+                    seen.report.removed, seen.report.items
                 ),
             ));
         }
@@ -3687,8 +4459,12 @@ fn check_step(
     if let Some(detail) = overlap.or(past) {
         failures.push((Check::RowsDisjoint, detail));
     }
-    // The window's own root is no model node.
-    let model = (reference.totals(), reference.rows(), reference.len());
+    // The window's own root is no model node; an item has no reserve.
+    let model = (
+        reference.totals(),
+        reference.rows(),
+        reference.len() + reference.items_mounted(),
+    );
     let table = (nodes.reserve_totals(), nodes.live_rows(), nodes.len() - 1);
     if model != table {
         failures.push((Check::Totals, format!("table {table:?}, model {model:?}")));
@@ -3810,6 +4586,14 @@ fn check_fresh(reference: &Reference, live: &Live, failures: &mut Vec<(Check, St
     for refused in seen.report.refused {
         failures.push((Check::Fresh, format!("the fresh window refused: {refused}")));
     }
+    // Builds past F-132's bounds wait for the next frame: a fresh nested
+    // pair settles in a second.
+    for _ in 0..SETTLE {
+        if !fresh.phases().wants_frame() {
+            break;
+        }
+        fresh.step();
+    }
     if let Some(difference) = fresh.project().first_difference(&live.project()) {
         failures.push((Check::Fresh, format!("fresh against live: {difference}")));
     }
@@ -3826,7 +4610,14 @@ fn check_fresh(reference: &Reference, live: &Live, failures: &mut Vec<(Check, St
             ),
         ));
     }
-    let (fresh, live) = (fresh.reads(), live.reads());
+    let (mut fresh, mut live) = (fresh.reads(), live.reads());
+    // A two-pass parent's log follows its history: a fresh one asked no
+    // question at a committed constraint yet.
+    for (&(key, lane), both) in fresh.iter_mut().chain(live.iter_mut()) {
+        if lane == MEASURE && reference.charges(key) {
+            both.0.clear();
+        }
+    }
     if let Some(((key, lane), (fwd, seen))) =
         fresh.iter().find(|&(at, both)| live.get(at) != Some(both))
     {

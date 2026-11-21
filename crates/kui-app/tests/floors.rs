@@ -6,10 +6,11 @@ use kui_app::testing::{Env, Harness};
 use kui_core::cells::{Latest, LatestTx, Local};
 use kui_core::inbox::{Inbox, Overflow};
 use kui_core::layout::{Constraints, Flex, ParentData, Size};
-use kui_core::node::{LaneBits, MountSpec, NodeKind};
+use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind};
 use kui_core::phase::lane::{self, Paint};
 use kui_core::phase::{
-    Body, BuildCx, Config, MEASURE, Marks, MeasureCx, PAINT, PaintCx, PlaceCx, Rd, StateId,
+    Body, BuildCx, Config, LayoutMutant, MEASURE, Marks, MeasureCx, PAINT, PaintCx, PlaceCx, Rd,
+    StateId,
 };
 use kui_core::slots::At;
 use kui_counters::alloc::Counting;
@@ -744,4 +745,171 @@ fn layout_edge_floor_control() {
     });
     harness.step();
     harness.assert_no_edge_writes(120, ticks(tx));
+}
+
+/// A virtual list: its Build keeps a row per `step` of its committed
+/// width (none before its first commit), after an inner list of rows per
+/// 10 when `nest`; its Measure splits its width between its children and
+/// stacks them, so the inner list's width follows the outer's rows.
+struct Virtual {
+    step: f32,
+    nest: bool,
+    rows: Vec<NodeId>,
+}
+
+impl Virtual {
+    const fn new(step: f32, nest: bool) -> Self {
+        Self {
+            step,
+            nest,
+            rows: Vec::new(),
+        }
+    }
+}
+
+impl Body for Virtual {
+    fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let node = cx.node();
+        let spec = MountSpec::new(NodeKind::new(3));
+        if std::mem::take(&mut self.nest) {
+            cx.mount(Some(node), At::Start, spec, Self::new(10.0, false))
+                .expect("a mount");
+        }
+        let Some(c) = cx.constraints() else {
+            return;
+        };
+        let rows = (c.max.width / self.step) as usize;
+        while self.rows.len() < rows {
+            let row = Row {
+                count: None,
+                alternate: None,
+            };
+            let row = cx.mount(Some(node), At::End, spec, row).expect("a mount");
+            self.rows.push(row);
+        }
+        while self.rows.len() > rows {
+            let row = self.rows.pop().expect("a row");
+            cx.unmount(row, |_| {}).expect("an unmount");
+        }
+    }
+
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let c = cx.constraints();
+        let children = std::iter::successors(cx.first_child(), |&at| cx.next_sibling(at)).count();
+        let width = (c.max.width / children.max(1) as f32).floor();
+        let under = Constraints {
+            min: Size::new(width, 0.0),
+            max: Size::new(width, f32::INFINITY),
+        };
+        let mut height = 0.0;
+        let mut next = cx.first_child();
+        while let Some(child) = next {
+            next = cx.next_sibling(child);
+            height += cx.measure(child, under).height;
+        }
+        c.constrain(Size::new(c.max.width, height))
+    }
+
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        let mut y = 0.0;
+        let mut next = cx.first_child();
+        while let Some(child) = next {
+            next = cx.next_sibling(child);
+            cx.place(child, 0.0, y);
+            y += cx.child_size(child).height;
+        }
+    }
+}
+
+/// A settled harness whose root holds a [`Virtual`] list of a row per
+/// 200 (with an inner list when `nest`); with the lists, outer first.
+fn lists(nest: bool) -> (Harness, Vec<NodeId>) {
+    let mut harness = Harness::new(Env::PANEL, ());
+    let root = harness.root();
+    let outer = harness.edit(|lease| {
+        let spec = MountSpec::new(NodeKind::new(3));
+        lease
+            .mount(Some(root), At::End, spec, Virtual::new(200.0, nest))
+            .expect("a mount")
+    });
+    // The first frame's inner list builds a third time, past the bound.
+    for _ in 0..3 {
+        harness.step();
+    }
+    let mut lists = vec![outer];
+    if nest {
+        let nodes = harness.core().nodes();
+        let inner = nodes.children(outer).and_then(|kids| kids.first());
+        lists.push(inner.expect("the inner list"));
+    }
+    (harness, lists)
+}
+
+/// The rows `list` shows: as many as its width's (one a `step`, besides
+/// the inner list), each laid out across its split of the width.
+fn assert_rows(harness: &Harness, list: NodeId, step: f32, at: f32) {
+    let (nodes, phases) = (harness.core().nodes(), harness.core().phases());
+    let rect = phases.rect(list).expect("mounted");
+    let kids = nodes.children(list).expect("a list has children");
+    let rows = kids
+        .iter()
+        .filter(|&kid| nodes.children(kid).is_none_or(|kids| kids.is_empty()))
+        .count();
+    let width = (rect[2] / kids.len().max(1) as f32).floor();
+    let laid: f32 = kids
+        .iter()
+        .map(|kid| phases.rect(kid).expect("mounted"))
+        .inspect(|kid| assert_eq!(kid[2], width, "virtual list floor: a row's width at {at}"))
+        .map(|kid| kid[3])
+        .sum();
+    assert_eq!(
+        (rows, laid),
+        ((rect[2] / step) as usize, rect[3]),
+        "virtual list floor: the rows at {at}, {rect:?}"
+    );
+}
+
+/// A virtual list's resize frame, and a nested pair's, show the new rows
+/// in it, with no deferred frame: the outer list builds in round 2 under
+/// its new width, the inner in round 3 under the width the outer's new
+/// rows leave it, and the next refresh builds nothing.
+#[test]
+fn virtual_list_floor() {
+    virtual_lists(false);
+}
+
+fn virtual_lists(plant: bool) {
+    for nest in [false, true] {
+        let (mut harness, lists) = lists(nest);
+        if plant {
+            let phases = harness.core_mut().phases_mut();
+            phases.plant_layout(LayoutMutant::NoSecondRound);
+        }
+        for width in [2024, 3024, 1424] {
+            harness
+                .core_mut()
+                .phases_mut()
+                .set_viewport(width, 1964, 2.0);
+            harness.edit(|_| {});
+            let step = harness.step();
+            let at = width as f32 / 2.0;
+            for (&list, step) in lists.iter().zip([200.0, 10.0]) {
+                assert_rows(&harness, list, step, at);
+            }
+            assert!(step.visits.rounds() > 0, "virtual list floor: {step:?}");
+            assert!(
+                !harness.core().phases().wants_frame(),
+                "virtual list floor: a deferred frame at {at}"
+            );
+            assert_eq!(harness.step().builds, 0, "virtual list floor at {at}");
+        }
+    }
+}
+
+/// Planted: new constraints that ask no second round, so each resize
+/// frame shows the old rows.
+#[test]
+#[should_panic(expected = "virtual list floor: the rows at 1012")]
+fn virtual_list_floor_control() {
+    virtual_lists(true);
 }
