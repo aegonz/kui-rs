@@ -372,4 +372,14 @@ mod tests {
         let effect = EffectRec::new([0.0; 4], 1, 0, RowIndex::ZERO).with_common_flags(u32::MAX);
         assert_eq!(effect.flags(), flags::SETTABLE);
     }
+
+    #[test]
+    fn a_glyph_takes_the_settable_common_flags_and_keeps_its_literal() {
+        let slot = SlotRef::new(3, 1).unwrap();
+        let lit = GlyphRec::new([0.0; 2], slot, Paint::Literal(Color::RED), RowIndex::ZERO);
+        let snapped = lit.with_common_flags(u32::MAX);
+        assert_eq!(snapped.flags(), flags::SETTABLE | flags::LIT0);
+        let plain = GlyphRec::new([0.0; 2], slot, Paint::slot(5), RowIndex::ZERO);
+        assert_eq!(plain.with_common_flags(flags::SNAP).flags(), flags::SNAP);
+    }
 }

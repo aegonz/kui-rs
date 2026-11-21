@@ -20,7 +20,8 @@
 use kui_records::KindId;
 
 /// The records one node may draw in a frame: their bytes, in how many
-/// runs, and how many of them are glyphs.
+/// runs (and how many of those are of a kind whose extent paint gives:
+/// glyphs, series draws), and how many of them are glyphs.
 ///
 /// Built from the record kinds' sizes, so it is exact for the layout the
 /// GPU reads. Every sum saturates rather than overflows.
@@ -28,6 +29,7 @@ use kui_records::KindId;
 pub struct RecordReserve {
     record_bytes: u32,
     runs: u32,
+    given: u32,
     glyphs: u32,
 }
 
@@ -36,6 +38,7 @@ impl RecordReserve {
     pub const NONE: Self = Self {
         record_bytes: 0,
         runs: 0,
+        given: 0,
         glyphs: 0,
     };
 
@@ -51,9 +54,11 @@ impl RecordReserve {
         } else {
             0
         };
+        let given = matches!(kind, KindId::Glyph | KindId::SeriesDraw) as u32;
         Self {
             record_bytes: self.record_bytes.saturating_add(bytes),
             runs: self.runs.saturating_add(1),
+            given: self.given.saturating_add(given),
             glyphs: self.glyphs.saturating_add(glyphs),
         }
     }
@@ -75,6 +80,12 @@ impl RecordReserve {
         self.runs
     }
 
+    /// How many of the runs are of a kind whose extent paint gives
+    /// (glyphs, series draws): each keeps its bounds beside its records.
+    pub const fn given_runs(self) -> u32 {
+        self.given
+    }
+
     /// How many of the records are glyphs.
     pub const fn glyphs(self) -> u32 {
         self.glyphs
@@ -93,6 +104,11 @@ impl RecordReserve {
                 self.runs
             } else {
                 other.runs
+            },
+            given: if self.given > other.given {
+                self.given
+            } else {
+                other.given
             },
             glyphs: if self.glyphs > other.glyphs {
                 self.glyphs
@@ -144,5 +160,18 @@ mod tests {
         assert_eq!(huge.record_bytes(), u32::MAX, "saturates");
         assert_eq!(r.max(huge).record_bytes(), u32::MAX);
         assert_eq!(r.max(huge).glyphs(), 12);
+    }
+
+    #[test]
+    fn glyph_and_series_runs_count_as_given_runs() {
+        let r = RecordReserve::NONE
+            .records(KindId::Quad, 2)
+            .glyph_run(3)
+            .records(KindId::SeriesDraw, 1)
+            .records(KindId::Glyph, 0);
+        assert_eq!((r.runs(), r.given_runs()), (3, 2));
+        let quads = RecordReserve::NONE.records(KindId::Line, 5);
+        assert_eq!(quads.given_runs(), 0);
+        assert_eq!(quads.max(r).given_runs(), 2);
     }
 }
