@@ -509,6 +509,47 @@ fn a_layout_move_re_tests_the_hover() {
     );
 }
 
+/// A lease's mount between frames waits for its frame to be re-tested:
+/// none on the last frame's rects, one after the frame.
+#[test]
+fn a_lease_mount_is_re_tested_after_its_frame() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.add(root, "back", [0.0, 0.0, 1000.0, 1000.0], TAKES);
+    w.frame();
+    w.send(&[mv(110.0, 110.0)]);
+    w.phases.rehover(w.now);
+    let tests = w.phases.visits().hit_tests();
+    w.add(root, "chip", [100.0, 100.0, 50.0, 50.0], TAKES);
+    w.phases.rehover(w.now);
+    assert_eq!(
+        w.phases.visits().hit_tests(),
+        tests,
+        "it waits for the frame"
+    );
+    w.frame();
+    w.phases.rehover(w.now);
+    assert_eq!(w.take(), ["back leave", "chip enter"]);
+    assert_eq!(w.phases.visits().hit_tests(), tests + 1);
+}
+
+/// The up a cancel swallows still moves the hover chain: no node gets the
+/// up, and the chain follows the pointer.
+#[test]
+fn a_swallowed_up_still_moves_the_hover() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.add(root, "left", [0.0, 0.0, 100.0, 100.0], HANDLES);
+    w.add(root, "right", [200.0, 0.0, 100.0, 100.0], HANDLES);
+    w.frame();
+    w.send(&[down(10.0, 10.0), Input::Cancel { stamp: stamp() }]);
+    assert_eq!(
+        w.send(&[up(210.0, 10.0)]),
+        ["left leave", "right enter"],
+        "no up"
+    );
+}
+
 /// No re-test while a captor holds the pointer: the hover stays frozen
 /// until the capture ends.
 #[test]

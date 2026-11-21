@@ -267,19 +267,20 @@ impl Phases {
 
     /// Keep the hover chain against the last frame: once per frame, when
     /// it moved, resized or restructured anything (a mount, an unmount, an
-    /// order-changing move, a `POINTER` or `OVERLAY` change), and again
-    /// when a lease restructures between frames, re-test the chain at the
-    /// pointer's last position, while it is in the window and no captor
-    /// holds it; `Leave` and `Enter` go out only if it changed. A press
-    /// whose target unmounted is cancelled here too. Call it after the
-    /// frame's present, or before the next dispatch when it had none; a
-    /// second call with nothing new does nothing.
+    /// order-changing move, a `POINTER` or `OVERLAY` change), re-test the
+    /// chain at the pointer's last position, while it is in the window and
+    /// no captor holds it; `Leave` and `Enter` go out only if it changed. A
+    /// restructure between frames waits for the frame it asks for, on
+    /// fresh rects; one that asks for none (a flags change) is re-tested at
+    /// once. A press whose target unmounted is cancelled here too. Call it
+    /// after the frame's present, or before the next dispatch when it had
+    /// none; a second call with nothing new does nothing.
     pub fn rehover(&mut self, now: Instant) {
-        if self.input.kept == self.number && self.tree.restructures == self.input.restructures {
+        let restructured = self.tree.restructures != self.input.restructures;
+        if self.input.kept == self.number && (!restructured || self.wants_frame()) {
             return;
         }
         self.input.kept = self.number;
-        let restructured = self.tree.restructures != self.input.restructures;
         self.input.restructures = self.tree.restructures;
         if !restructured && self.layout.moved.is_empty() && self.layout.resized.is_empty() {
             return;
