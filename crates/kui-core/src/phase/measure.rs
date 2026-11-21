@@ -17,7 +17,7 @@ use super::edges::Edges;
 use super::state::States;
 use super::{Body, MEASURE};
 use crate::cells::Rows;
-use crate::layout::{Constraints, Size, fit};
+use crate::layout::{Constraints, ParentData, Size, fit};
 use crate::node::{LaneBits, NodeId, NodeTable};
 use crate::visits::Visits;
 
@@ -44,6 +44,8 @@ pub enum LayoutMutant {
     NoClimb,
     /// A mount marks neither the parent's Measure nor its Place.
     NoParentMark,
+    /// New parent data marks neither the parent's Measure nor its Place.
+    NoDataMark,
     /// An unchanged size marks the parent's Measure too.
     CutoffNeverStops,
     /// No commit hits.
@@ -65,6 +67,8 @@ pub(crate) struct Entry {
     pub(crate) touched: u32,
     /// The frame it last moved in: [`Layout::moved`] holds it once.
     pub(crate) moved: u32,
+    /// What it tells its parent's layout (its flex factor).
+    pub(crate) data: ParentData,
     /// The commit before last ([`LayoutMutant::CommitHitsPrevious`]).
     #[cfg(feature = "mutants")]
     pub(crate) spare: Option<(Constraints, Size)>,
@@ -77,6 +81,7 @@ impl Entry {
         run: 0,
         touched: 0,
         moved: 0,
+        data: ParentData::NONE,
         #[cfg(feature = "mutants")]
         spare: None,
     };

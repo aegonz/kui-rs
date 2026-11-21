@@ -5,7 +5,7 @@ use std::cell::Cell;
 use kui_app::testing::{Env, Harness};
 use kui_core::cells::{Latest, LatestTx, Local};
 use kui_core::inbox::{Inbox, Overflow};
-use kui_core::layout::{Constraints, Size};
+use kui_core::layout::{Constraints, Flex, ParentData, Size};
 use kui_core::node::{LaneBits, MountSpec, NodeKind};
 use kui_core::phase::lane::{self, Paint};
 use kui_core::phase::{
@@ -537,6 +537,184 @@ fn layout_edge_floor() {
     let (mut harness, _count, tx) = column(64, 1, COLUMN);
     harness.assert_no_edge_writes(120, ticks(tx));
     harness.assert_no_edge_writes(120, resizes());
+}
+
+/// A `Flex` column, with planted faults: `allocates` allocates in every
+/// Measure; `twice` places its children twice.
+struct Planted {
+    allocates: bool,
+    twice: bool,
+}
+
+/// A [`Planted`] with no fault.
+const FLEX: Planted = Planted {
+    allocates: false,
+    twice: false,
+};
+
+impl Body for Planted {
+    fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        if self.allocates {
+            drop(std::hint::black_box(vec![0_u8; 32]));
+        }
+        Body::measure(&Flex::column(), rd, cx)
+    }
+
+    fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        if self.twice {
+            Flex::column().place(rd, cx);
+        }
+        Flex::column().place(rd, cx);
+    }
+}
+
+/// A settled harness whose root holds a `Flex` column of `readers` rows
+/// reading the counter in Measure, `units` children of no size and a last
+/// row of flex 1, which takes the height the others leave; with the
+/// counter and its writer.
+fn flex(units: usize, readers: usize, flex: Planted) -> (Harness, Latest<u64>, LatestTx<u64>) {
+    let config = Config {
+        nodes: units + readers + 3,
+        ..Config::default()
+    };
+    let mut harness = Harness::with_config(Env::PANEL, config, ());
+    let (count, tx) = harness.latest(0);
+    let root = harness.root();
+    harness.edit(|lease| {
+        let spec = MountSpec::new(NodeKind::new(3));
+        let column = lease
+            .mount(Some(root), At::End, spec, flex)
+            .expect("a mount");
+        for _ in 0..readers {
+            let row = Row {
+                count: Some(count.clone()),
+                alternate: None,
+            };
+            lease
+                .mount(Some(column), At::End, spec, row)
+                .expect("a mount");
+        }
+        for _ in 0..units {
+            lease
+                .mount(Some(column), At::End, spec, ())
+                .expect("a mount");
+        }
+        let row = Row {
+            count: None,
+            alternate: None,
+        };
+        let rest = lease
+            .mount(Some(column), At::End, spec, row)
+            .expect("a mount");
+        lease
+            .set_parent_data(rest, ParentData::flex(1))
+            .expect("mounted");
+    });
+    harness.step();
+    (harness, count, tx)
+}
+
+/// A row that grows and shrinks in a `Flex` column runs Measure in
+/// itself, the column (whose size is its max: the climb stops there) and
+/// the flex row, whose share it changed; whatever the column's length.
+/// The column's run hits its other children's commits and places them
+/// all, a named cost. A frame that changed nothing lays nothing out.
+#[test]
+fn flex_floor() {
+    for units in [1_000, 10_000, 100_000] {
+        let (mut harness, _count, tx) = flex(units, 1, FLEX);
+        let children = units as u64 + 2;
+        harness.assert_layout(120, 3, children, ticks(tx));
+        harness.edit(|_| {});
+        let visits = harness.step().visits;
+        assert_eq!(
+            (
+                visits.lane(MEASURE),
+                visits.layout_hits(),
+                visits.placements()
+            ),
+            (0, 0, 0),
+            "a frame that changed nothing: {visits:?}"
+        );
+    }
+}
+
+/// Planted: four rows read the counter, so they, the column and the flex
+/// row run in each tick.
+#[test]
+#[should_panic(expected = "layout floor")]
+fn flex_floor_control() {
+    let (mut harness, _count, tx) = flex(8, 4, FLEX);
+    harness.assert_layout(120, 3, 13, ticks(tx));
+}
+
+/// Planted: a flex column that places each child twice.
+#[test]
+#[should_panic(expected = "3 Measure visits (bound 3), 10 hits and 22 placements (bound 11)")]
+fn flex_floor_control_placements() {
+    let twice = Planted {
+        twice: true,
+        ..FLEX
+    };
+    let (mut harness, _count, tx) = flex(9, 1, twice);
+    harness.assert_layout(120, 3, 11, ticks(tx));
+}
+
+/// A row's change, which splits the column's height again, and a resize
+/// allocate nothing once warm.
+#[test]
+fn flex_allocation_floor() {
+    let (mut harness, _count, tx) = flex(64, 1, FLEX);
+    harness.assert_no_allocs(120, ticks(tx));
+    harness.assert_no_allocs(120, resizes());
+}
+
+/// Planted: a flex column whose Measure allocates.
+#[test]
+#[should_panic(expected = "allocation floor")]
+fn flex_allocation_floor_control() {
+    let allocates = Planted {
+        allocates: true,
+        ..FLEX
+    };
+    let (mut harness, _count, _tx) = flex(64, 1, allocates);
+    harness.assert_no_allocs(120, resizes());
+}
+
+/// A flex relayout that reads nothing new writes no edge.
+#[test]
+fn flex_edge_floor() {
+    let (mut harness, _count, tx) = flex(64, 1, FLEX);
+    harness.assert_no_edge_writes(120, ticks(tx));
+    harness.assert_no_edge_writes(120, resizes());
+}
+
+/// Planted: a row of the flex column whose Measure reads alternate in
+/// order.
+#[test]
+#[should_panic(expected = "edge floor")]
+fn flex_edge_floor_control() {
+    let (mut harness, count, tx) = flex(64, 1, FLEX);
+    let (other, _other_tx) = harness.latest(0_u64);
+    let root = harness.root();
+    let column = harness
+        .core()
+        .nodes()
+        .children(root)
+        .and_then(|children| children.first())
+        .expect("the column");
+    harness.edit(|lease| {
+        let row = Row {
+            count: Some(count),
+            alternate: Some((other, Cell::new(true))),
+        };
+        let spec = MountSpec::new(NodeKind::new(3));
+        lease
+            .mount(Some(column), At::Start, spec, row)
+            .expect("a mount");
+    });
+    harness.step();
+    harness.assert_no_edge_writes(120, ticks(tx));
 }
 
 /// Planted: a row whose Measure reads alternate in order.

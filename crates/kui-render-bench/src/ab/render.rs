@@ -168,6 +168,8 @@ mod tests {
                 "core/rows_4k_none",
                 "core/rows_4k_1pct",
                 "core/rows_4k_all",
+                "core/layout_leaf_1k",
+                "core/layout_resize_1k",
                 "render/rrect_tick",
                 "render/lines_tick",
                 "render/quads_145k_churn",

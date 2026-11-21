@@ -31,26 +31,40 @@
 //! - spinning nodes ([`Op::Spin`]), whose Build marks its own Build
 //!   again: a node builds once a frame, so the mark waits for the next;
 //! - nodes with and without the overlay flag;
-//! - layout: each leaf stacks its measured children in a column, under
-//!   constraints its child's kind picks, and sizes itself from them and
-//!   its Measure reads; it places them from its Place reads. A child of
-//!   kind 7 mod 8 is never measured. [`Op::Viewport`] resizes the window
-//!   and changes its scale.
+//! - layout: each root lays out as a `kui_core::layout::Flex` row, its
+//!   cross alignment and gap from its kind, its main alignment from its
+//!   Place reads, and each child's flex factor from the child's parent
+//!   data ([`Op::Data`]; at mount, from its kind). Below the roots each
+//!   leaf stacks its measured children in a column, under constraints
+//!   its child's kind picks, and sizes itself from them and its Measure
+//!   reads; it places them from its Place reads. A column never measures
+//!   a child of kind 7 mod 8 (a row measures every child). A node of kind
+//!   6 mod 8 below a root is a sidebar: it is as wide as the world's
+//!   sidebar local, a Measure read besides its list, which
+//!   [`Op::Sidebar`] sets to one of [`SIDEBARS`] (A5's 180 and 189 among
+//!   them), so the flex children beside it are committed under A, B and A
+//!   again (F-9 through flex). [`Op::Viewport`] resizes the window and
+//!   changes its scale.
 //!
 //! The model lays out from scratch every frame (sizes from the values
-//! after the Build lane's writes, offsets from those after Measure's)
-//! and, from the layout before and after, names the Measure runs: the
-//! nodes listed at the pass's start that were committed (and every
-//! root), each in-place run's size change climbing to its parent, every
-//! node committed for the first time or under new constraints, and on a
-//! scale change every node measured. A node whose size changed (or every
-//! node measured, on a scale change) runs its Place and Paint, and its
-//! parent's Place; a mount, an unmount and an order-changing move run the
-//! parent's Measure and Place. The prediction holds because a child's
-//! constraints come from its parent's alone: a node whose children's
-//! constraints also followed its reads would, in a step that changed its
-//! own constraints too, commit a child in place under constraints the
-//! before and after layouts do not show.
+//! after the Build lane's writes, offsets from those after Measure's),
+//! with flex of its own (its shares by sorting), and, from the layout
+//! before and after, names the Measure runs: the nodes listed at the
+//! pass's start that were committed (and every root), each in-place run's
+//! size change climbing to its parent, every node committed for the first
+//! time or under new constraints, and on a scale change every node
+//! measured. A node whose size changed (or every node measured, on a
+//! scale change) runs its Place and Paint, and its parent's Place; a
+//! mount, an unmount, an order-changing move and new parent data run the
+//! parent's Measure and Place. The prediction holds because no node that
+//! runs in place commits a child under constraints the before and after
+//! layouts do not show: a column's child constraints come from its own
+//! constraints alone, and a row is a root, run once a frame under its
+//! final constraints (its flex children's shares follow its other
+//! children's final sizes). A node whose children's constraints also
+//! followed its reads would, in a step that changed its own constraints
+//! too, commit a child in place under temporary constraints, which is
+//! why a sidebar's width does not reach its children.
 //!
 //! Each batch is one step. After every step ([`Check`]):
 //! - the step built a frame exactly when the batch woke the window, or
@@ -115,7 +129,7 @@ use std::fmt;
 
 use kui_core::cells::{CellId, Changes, Latest, LatestTx, Local, Shared, SharedTx};
 use kui_core::inbox::{Budget, Inbox, InboxTx, Overflow};
-use kui_core::layout::{Constraints, Size, fit, snap};
+use kui_core::layout::{Constraints, Cross, Fit, Main, Size, fit, snap};
 use kui_core::node::{
     LaneBits, MountSpec, NodeFlags, NodeId, NodeKind, NodeTable, RecordReserve, ReserveTotals,
 };
@@ -260,32 +274,88 @@ const SCREENS: [Screen; 5] = [
     Screen::PANEL,
 ];
 
-/// The layout both sides follow: the live leaf in its Measure and Place,
-/// the model from scratch. A leaf stacks its measured children in a
-/// column.
-mod rules {
-    use kui_core::layout::{Constraints, Size};
+/// The widths [`Op::Sidebar`] draws, in logical units: A5's 180 and 189
+/// (283.5 device pixels at scale 1.5, so 189.33 on the grid), and others.
+pub const SIDEBARS: [u16; 5] = [0, 120, 180, 189, 240];
 
-    /// Whether a child of `kind` is never measured by its parent (a root
-    /// always is).
+/// The layout both sides follow: the live leaf in its Measure and Place,
+/// the model from scratch. A root lays out as a flex row; any other leaf
+/// stacks its measured children in a column.
+mod rules {
+    use kui_core::layout::{Constraints, Cross, Flex, Main, ParentData, Size};
+
+    /// Whether a column never measures a child of `kind` (a row measures
+    /// every child).
     pub(super) const fn hidden(kind: u16) -> bool {
         kind % 8 == 7
+    }
+
+    /// Whether a node of `kind` below a root is a sidebar: as wide as the
+    /// world's sidebar local, which its Measure reads besides its list.
+    pub(super) const fn sidebar(kind: u16) -> bool {
+        kind % 8 == 6
+    }
+
+    /// The parent data [`super::Op::Data`] sets, by index. Distinct, so a
+    /// new index is new data.
+    pub(super) const DATA: [ParentData; 5] = [
+        ParentData::NONE,
+        ParentData::flex(1),
+        ParentData::flex(2),
+        ParentData::loose(1),
+        ParentData::loose(3),
+    ];
+
+    /// A node's parent data at mount, as an index into [`DATA`]: none for
+    /// a sidebar, otherwise by its kind.
+    pub(super) const fn data(kind: u16) -> u8 {
+        if sidebar(kind) {
+            0
+        } else {
+            (kind % DATA.len() as u16) as u8
+        }
+    }
+
+    /// A root of `kind`'s row: its cross alignment by `kind % 4`, its gap
+    /// by `kind % 3` (off the grid at 1.5 and 2 on purpose).
+    pub(super) fn row(kind: u16) -> Flex {
+        let cross = [Cross::Start, Cross::End, Cross::Center, Cross::Stretch];
+        Flex::row()
+            .cross(cross[usize::from(kind % 4)])
+            .gap([0.0, 1.3, 4.0][usize::from(kind % 3)])
+    }
+
+    /// A row's main alignment, by its Place reads' `sum`.
+    pub(super) const fn main(sum: u64) -> Main {
+        const MAIN: [Main; 6] = [
+            Main::Start,
+            Main::End,
+            Main::Center,
+            Main::SpaceBetween,
+            Main::SpaceAround,
+            Main::SpaceEvenly,
+        ];
+        MAIN[(sum % 6) as usize]
     }
 
     /// The constraints a child of `kind` is measured under, in its
     /// parent's `c`, by `kind % 4`: the parent's max loosened; its width,
     /// any height; a little narrower; a tight row half as wide. Each
-    /// depends on `c` alone, and every width stays finite.
+    /// depends on `c` alone. Under an unbounded width (a row's child that
+    /// is not flex) the second is the loose max and the last 40 wide, so
+    /// every min stays finite.
     pub(super) fn inner(kind: u16, c: Constraints) -> Constraints {
         let width = c.max.width;
+        let finite = width.is_finite();
         match kind % 4 {
             0 => Constraints::loose(c.max),
-            1 => Constraints {
+            1 if finite => Constraints {
                 min: Size::new(width, 0.0),
                 max: Size::new(width, f32::INFINITY),
             },
+            1 => Constraints::loose(c.max),
             2 => Constraints::loose(Size::new((width - 3.3).max(0.0), c.max.height)),
-            _ => Constraints::tight(Size::new(width * 0.5, 12.25)),
+            _ => Constraints::tight(Size::new(if finite { width * 0.5 } else { 40.0 }, 12.25)),
         }
     }
 
@@ -298,12 +368,21 @@ mod rules {
     }
 
     /// The size a node of `kind` measures under `c`, before the runner
-    /// fits it: a kind 0 mod 3 fills the width, any other is as wide as
-    /// its widest child or its Measure reads' `sum` asks; it is as tall
-    /// as its children and a little more, by `sum`. Off the grid on
-    /// purpose: the runner rounds it.
-    pub(super) fn size(kind: u16, c: Constraints, sum: u64, children: Size) -> Size {
-        let width = if kind.is_multiple_of(3) && c.max.width.is_finite() {
+    /// fits it: a sidebar is `sidebar` wide (the world's sidebar local), a
+    /// kind 0 mod 3 fills the width, any other is as wide as its widest
+    /// child or its Measure reads' `sum` asks; it is as tall as its
+    /// children and a little more, by `sum`. Off the grid on purpose: the
+    /// runner rounds it.
+    pub(super) fn size(
+        kind: u16,
+        c: Constraints,
+        sum: u64,
+        sidebar: Option<u64>,
+        children: Size,
+    ) -> Size {
+        let width = if let Some(width) = sidebar {
+            width as f32
+        } else if kind.is_multiple_of(3) && c.max.width.is_finite() {
             c.max.width
         } else {
             children.width.max((sum % 5) as f32 * 2.5 + 1.3)
@@ -334,6 +413,34 @@ fn sum(reads: &[Src], values: &Values) -> u64 {
         .fold(0_u64, |sum, &src| sum.wrapping_add(values.get(src)))
 }
 
+/// The model's own split of `free` device pixels by `weights`: each slot
+/// its share rounded down, then one more pixel each to the largest
+/// remainders, ties to the earlier slot, by sorting (not
+/// `kui_core::layout::Shares`, which it judges).
+fn split(free: u64, weights: &[u64]) -> Vec<u64> {
+    let total: u64 = weights.iter().sum();
+    if total == 0 {
+        return vec![0; weights.len()];
+    }
+    let mut shares: Vec<u64> = weights
+        .iter()
+        .map(|&weight| free * weight / total)
+        .collect();
+    let extra = free - shares.iter().sum::<u64>();
+    let mut order: Vec<usize> = (0..weights.len()).filter(|&at| weights[at] > 0).collect();
+    order.sort_by_key(|&at| (Reverse(free * weights[at] % total), at));
+    for &at in order.iter().take(extra as usize) {
+        shares[at] += 1;
+    }
+    shares
+}
+
+/// `value`, on the grid of `scale`, in whole device pixels (the model's
+/// lengths are finite and not negative).
+fn pixels(value: f32, scale: f32) -> u64 {
+    (value * scale).round() as u64
+}
+
 /// A source a node reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Src {
@@ -345,6 +452,9 @@ pub enum Src {
     Phase(u8),
     /// A local of the extra state, read through the pointer local.
     Extra(u8),
+    /// The sidebar local ([`Op::Sidebar`]), which every sidebar's Measure
+    /// reads before its list.
+    Sidebar,
 }
 
 /// A read's name on both sides: a source, the extra state's pointer, or
@@ -511,6 +621,20 @@ pub enum Op {
         /// The scale, times 2.
         halves: u8,
     },
+    /// Set the sidebar local, through a lease, to `width` logical units
+    /// (an equal value marks nothing).
+    Sidebar {
+        /// One of [`SIDEBARS`].
+        width: u16,
+    },
+    /// Give `key` parent data `data` (an index into the rules' table):
+    /// new data runs its parent's Measure and Place.
+    Data {
+        /// The node.
+        key: Key,
+        /// The data's index.
+        data: u8,
+    },
 }
 
 impl Op {
@@ -525,6 +649,7 @@ impl Op {
                 | Self::Peer { .. }
                 | Self::Swap { .. }
                 | Self::Viewport { .. }
+                | Self::Sidebar { .. }
         )
     }
 
@@ -546,6 +671,8 @@ impl Op {
             Self::PhaseWrite { .. } => "phase write",
             Self::Spin { .. } => "spin",
             Self::Viewport { .. } => "viewport",
+            Self::Sidebar { .. } => "sidebar",
+            Self::Data { .. } => "data",
         }
     }
 
@@ -595,6 +722,8 @@ impl Op {
                 height,
                 halves,
             }),
+            Self::Sidebar { width } => side.sidebar(width),
+            Self::Data { key, data } => side.data(key, data),
         }
     }
 }
@@ -632,6 +761,10 @@ pub trait Verbs {
     fn spin(&mut self, key: Key, frames: u8);
     /// Lay out in `screen` from the next frame.
     fn viewport(&mut self, screen: Screen);
+    /// Set the sidebar local to `width`.
+    fn sidebar(&mut self, width: u16);
+    /// Give `key` parent data `data`.
+    fn data(&mut self, key: Key, data: u8);
 }
 
 /// One node as both sides are compared.
@@ -692,6 +825,8 @@ pub struct Values {
     pub phase: [u64; PHASE],
     /// The extra state's locals'.
     pub extra: [u64; EXTRA],
+    /// The sidebar local's.
+    pub sidebar: u64,
 }
 
 impl Values {
@@ -701,6 +836,7 @@ impl Values {
             Src::Local(k) => self.locals[k as usize],
             Src::Phase(k) => self.phase[k as usize],
             Src::Extra(k) => self.extra[k as usize],
+            Src::Sidebar => self.sidebar,
         }
     }
 
@@ -710,6 +846,7 @@ impl Values {
             Src::Local(k) => &mut self.locals[k as usize],
             Src::Phase(k) => &mut self.phase[k as usize],
             Src::Extra(k) => &mut self.extra[k as usize],
+            Src::Sidebar => &mut self.sidebar,
         }
     }
 }
@@ -727,9 +864,19 @@ struct Node {
     write: Option<(u8, u8)>,
     /// Its Builds still to mark its Build again ([`Op::Spin`]).
     spin: u8,
-    /// It or an ancestor below its root is of a kind its parent never
-    /// measures ([`rules::hidden`]): it is never measured.
+    /// It or an ancestor below its root is of a kind its column parent
+    /// never measures ([`rules::hidden`]): it is never measured.
     hidden: bool,
+    /// Its parent data, as an index into [`rules::DATA`].
+    data: u8,
+}
+
+impl Node {
+    /// Whether its Measure reads the sidebar local: a measured sidebar
+    /// below a root.
+    const fn reads_sidebar(&self) -> bool {
+        rules::sidebar(self.spec.kind.get()) && self.parent.is_some() && !self.hidden
+    }
 }
 
 /// A measured node's layout in the model: the constraints it is
@@ -793,6 +940,12 @@ pub struct Reference {
     /// The nodes the last frame resized, and those whose offset it moved.
     resized: BTreeSet<Key>,
     moved: BTreeSet<Key>,
+    /// The sidebar local changed since the last frame.
+    toggled: bool,
+    /// Row children committed, after a sidebar's change alone, under the
+    /// constraints of the frame before last and not of the last (F-9's
+    /// A, B, A through flex), over the run.
+    returns: u64,
 }
 
 impl Reference {
@@ -900,10 +1053,16 @@ impl Reference {
     }
 
     /// Whether `op`, applied now, leaves every edge as it is: it unmounts
-    /// nothing, changes no read list and swaps no state.
+    /// nothing, changes no read list, swaps no state and mounts no
+    /// measured sidebar (whose first Measure reads the sidebar local).
     fn keeps_edges(&self, op: &Op) -> bool {
         match *op {
             Op::Unmount { .. } | Op::Swap { .. } => false,
+            Op::Mount {
+                parent: Some(parent),
+                spec,
+                ..
+            } => !rules::sidebar(spec.kind.get()) || self.node(parent).hidden,
             Op::Reads {
                 key,
                 lane,
@@ -1001,18 +1160,36 @@ impl Reference {
     }
 
     /// The live nodes that read `src`, and their lanes: an unmeasured
-    /// node's Measure reads nothing.
+    /// node's Measure reads nothing, and a sidebar's reads the sidebar
+    /// local.
     fn readers(&self, src: Src) -> Vec<(Key, u8)> {
         let mut readers = Vec::new();
         for &key in &self.live {
             let node = self.node(key);
             for (lane, reads) in node.reads.iter().enumerate() {
-                if reads.contains(&src) && !(node.hidden && lane == MEASURE as usize) {
+                let sidebar =
+                    lane == MEASURE as usize && src == Src::Sidebar && node.reads_sidebar();
+                if (sidebar || reads.contains(&src)) && !(node.hidden && lane == MEASURE as usize) {
                     readers.push((key, lane as u8));
                 }
             }
         }
         readers
+    }
+
+    /// The names `key`'s runs in `lane` read, in order, with immediate
+    /// repeats collapsed (its forward edge list), if the model has `key`:
+    /// a sidebar's Measure reads the sidebar local first.
+    fn forward(&self, key: Key, lane: u8) -> Option<Vec<Name>> {
+        let reads = self.reads_at(key, lane)?;
+        let sidebar = lane == MEASURE && self.node(key).reads_sidebar();
+        let mut names: Vec<Name> = sidebar
+            .then_some(Name::Src(Src::Sidebar))
+            .into_iter()
+            .chain(reads.iter().flat_map(|&src| src.names()))
+            .collect();
+        names.dedup();
+        Some(names)
     }
 
     /// The ingest: the inboxes with events, from the one past the inbox
@@ -1057,7 +1234,9 @@ impl Reference {
                 .into_iter()
                 .map(|key| (key, BUILD)),
         );
-        for src in std::mem::take(&mut self.marked) {
+        let marked = std::mem::take(&mut self.marked);
+        self.toggled = marked.contains(&Src::Sidebar);
+        for src in marked {
             due.extend(self.readers(src));
         }
         let mut ran = BTreeSet::new();
@@ -1131,6 +1310,21 @@ impl Reference {
             })
             .collect();
         let before = std::mem::take(&mut self.layout);
+        // F-9 through flex: a row's child committed again, after a
+        // sidebar's change alone, under the constraints of the frame
+        // before last (`self.before` until it is replaced below).
+        if self.toggled && !self.roots_marked {
+            let returns = after
+                .iter()
+                .filter(|&(&key, now)| {
+                    let parent = self.node(key).parent;
+                    parent.is_some_and(|parent| self.node(parent).parent.is_none())
+                        && before.get(&key).is_some_and(|was| was.c != now.c)
+                        && self.before.get(&key).is_some_and(|then| then.c == now.c)
+                })
+                .count();
+            self.returns += returns as u64;
+        }
         let depth = |key: Key| Reverse(self.node(key).depth);
         let mut listed: BTreeSet<(Reverse<u16>, Key)> = due
             .iter()
@@ -1201,24 +1395,83 @@ impl Reference {
         laid: &mut Vec<(Key, Constraints, Size)>,
     ) -> Size {
         let node = self.node(key);
-        let mut children = Size::ZERO;
-        for &child in &node.children {
-            let kind = self.node(child).spec.kind.get();
-            if rules::hidden(kind) {
-                continue;
+        let size = if node.parent.is_none() {
+            self.row(key, c, scale, values, laid)
+        } else {
+            let mut children = Size::ZERO;
+            for &child in &node.children {
+                let kind = self.node(child).spec.kind.get();
+                if rules::hidden(kind) {
+                    continue;
+                }
+                let inner = rules::inner(kind, c).snap(scale);
+                let size = self.measure(child, inner, scale, values, laid);
+                children = rules::stack(children, size);
             }
-            let inner = rules::inner(kind, c).snap(scale);
-            let size = self.measure(child, inner, scale, values, laid);
-            children = rules::stack(children, size);
-        }
-        let sum = sum(&node.reads[MEASURE as usize], values);
-        let size = fit(
-            rules::size(node.spec.kind.get(), c, sum, children),
-            c,
-            scale,
-        );
+            let sum = sum(&node.reads[MEASURE as usize], values);
+            let sidebar = node.reads_sidebar().then_some(values.sidebar);
+            rules::size(node.spec.kind.get(), c, sum, sidebar, children)
+        };
+        let size = fit(size, c, scale);
         laid.push((key, c, size));
         size
+    }
+
+    /// A root's row measured under `c` (tight: the viewport), Flutter's
+    /// way, written out apart from `kui_core::layout::Flex`: the children
+    /// without a flex factor under an unbounded width and the cross
+    /// constraints, then the width they and the gaps leave split among
+    /// the flex children by weight, each committed tight to its share or
+    /// up to it. The row is its constraints' size.
+    fn row(
+        &self,
+        key: Key,
+        c: Constraints,
+        scale: f32,
+        values: &Values,
+        laid: &mut Vec<(Key, Constraints, Size)>,
+    ) -> Size {
+        let node = self.node(key);
+        let flex = rules::row(node.spec.kind.get());
+        let height = c.max.height;
+        let cross = if flex.cross == Cross::Stretch {
+            (height, height)
+        } else {
+            (0.0, height)
+        };
+        let data = |child: Key| rules::DATA[usize::from(self.node(child).data)];
+        let under = |min: f32, max: f32| {
+            Constraints {
+                min: Size::new(min, cross.0),
+                max: Size::new(max, cross.1),
+            }
+            .snap(scale)
+        };
+        let mut used = 0;
+        for &child in &node.children {
+            if data(child).flex == 0 {
+                let size = self.measure(child, under(0.0, f32::INFINITY), scale, values, laid);
+                used += pixels(size.width, scale);
+            }
+        }
+        let gaps = pixels(flex.gap, scale) * (node.children.len() as u64).saturating_sub(1);
+        let free = pixels(c.max.width, scale).saturating_sub(used + gaps);
+        let weights: Vec<u64> = node
+            .children
+            .iter()
+            .map(|&child| u64::from(data(child).flex))
+            .collect();
+        let shares = split(free, &weights);
+        for (&child, share) in node.children.iter().zip(shares) {
+            let data = data(child);
+            if data.flex == 0 {
+                continue;
+            }
+            let extent = share as f32 / scale;
+            let min = if data.fit == Fit::Tight { extent } else { 0.0 };
+            self.measure(child, under(min, extent), scale, values, laid);
+        }
+        c.max
     }
 
     /// The Place pass's offsets, from scratch: each measured child below
@@ -1243,16 +1496,73 @@ impl Reference {
         let scale = self.screen.scale();
         let node = self.node(key);
         let kind = node.spec.kind.get();
-        let width = layout[&key].rect[2];
-        let mut y = rules::top(sum(&node.reads[PLACE as usize], &self.values));
+        let sum = sum(&node.reads[PLACE as usize], &self.values);
+        if node.parent.is_none() {
+            self.place_row(key, sum, layout);
+        } else {
+            let width = layout[&key].rect[2];
+            let mut y = rules::top(sum);
+            for &child in &node.children {
+                let Some(laid) = layout.get_mut(&child) else {
+                    continue;
+                };
+                laid.rect[0] = snap(rules::left(kind, width, laid.rect[2]), scale);
+                laid.rect[1] = snap(y, scale);
+                y += laid.rect[3];
+            }
+        }
         for &child in &node.children {
-            let Some(laid) = layout.get_mut(&child) else {
-                continue;
+            if layout.contains_key(&child) {
+                self.place_under(child, layout);
+            }
+        }
+    }
+
+    /// A root's row placed, its main alignment by its Place reads' `sum`:
+    /// the free width (none when the children overflow) before, between
+    /// and after the children by the alignment, in whole device pixels,
+    /// and each child across by the row's cross alignment.
+    fn place_row(&self, key: Key, sum: u64, layout: &mut BTreeMap<Key, Laid>) {
+        let scale = self.screen.scale();
+        let node = self.node(key);
+        let flex = rules::row(node.spec.kind.get());
+        let rect = layout[&key].rect;
+        let count = node.children.len();
+        if count == 0 {
+            return;
+        }
+        let gap = pixels(flex.gap, scale);
+        let width = |child: &Key| pixels(layout[child].rect[2], scale);
+        let used: u64 = node.children.iter().map(width).sum();
+        let free = pixels(rect[2], scale).saturating_sub(used + gap * (count as u64 - 1));
+        // The space before each child: the lead, then the shares between.
+        let mut before = vec![0; count];
+        match rules::main(sum) {
+            Main::Start => {}
+            Main::End => before[0] = free,
+            Main::Center => before[0] = free - free / 2,
+            Main::SpaceBetween => before[1..].copy_from_slice(&split(free, &vec![1; count - 1])),
+            Main::SpaceAround => {
+                let mut weights = vec![2; count + 1];
+                (weights[0], weights[count]) = (1, 1);
+                before.copy_from_slice(&split(free, &weights)[..count]);
+            }
+            Main::SpaceEvenly => before.copy_from_slice(&split(free, &vec![1; count + 1])[..count]),
+        }
+        let thickness = pixels(rect[3], scale);
+        let mut at = 0;
+        for (&child, lead) in node.children.iter().zip(before) {
+            at += lead;
+            let laid = layout.get_mut(&child).expect("a row measures every child");
+            let room = thickness.saturating_sub(pixels(laid.rect[3], scale));
+            let across = match flex.cross {
+                Cross::Start | Cross::Stretch => 0,
+                Cross::End => room,
+                Cross::Center => room - room / 2,
             };
-            laid.rect[0] = snap(rules::left(kind, width, laid.rect[2]), scale);
-            laid.rect[1] = snap(y, scale);
-            y += laid.rect[3];
-            self.place_under(child, layout);
+            laid.rect[0] = snap(at as f32 / scale, scale);
+            laid.rect[1] = snap(across as f32 / scale, scale);
+            at += pixels(laid.rect[2], scale) + gap;
         }
     }
 
@@ -1283,7 +1593,7 @@ impl Reference {
 
     /// Ops that build this tree from nothing: each root, then each node's
     /// children in order, depth first, each placed last; then each node's
-    /// read lists and phase write.
+    /// read lists, phase write and parent data (where not its kind's).
     pub fn rebuild(&self) -> Vec<Op> {
         let mut ops = Vec::with_capacity(self.live.len());
         let mut stack: Vec<Key> = self.roots.iter().rev().copied().collect();
@@ -1311,6 +1621,12 @@ impl Reference {
             if let Some((lane, cell)) = node.write {
                 then.push(Op::PhaseWrite { key, lane, cell });
             }
+            if node.data != rules::data(node.spec.kind.get()) {
+                then.push(Op::Data {
+                    key,
+                    data: node.data,
+                });
+            }
             stack.extend(node.children.iter().rev());
         }
         ops.extend(then);
@@ -1321,8 +1637,11 @@ impl Reference {
 impl Verbs for Reference {
     fn mount(&mut self, key: Key, parent: Option<Key>, at: Place, spec: MountSpec) {
         let depth = parent.map_or(0, |parent| self.node(parent).depth + 1);
-        let hidden =
-            parent.is_some_and(|parent| rules::hidden(spec.kind.get()) || self.node(parent).hidden);
+        // A row (a root) measures every child; a column skips some.
+        let hidden = parent.is_some_and(|parent| {
+            let parent = self.node(parent);
+            parent.hidden || (parent.parent.is_some() && rules::hidden(spec.kind.get()))
+        });
         self.mark_parent(parent);
         let siblings = self.siblings_mut(parent);
         let index = Self::index(siblings, at);
@@ -1340,6 +1659,7 @@ impl Verbs for Reference {
             write: None,
             spin: 0,
             hidden,
+            data: rules::data(spec.kind.get()),
         });
         self.live.push(key);
         self.due.extend((0..LANES as u8).map(|lane| (key, lane)));
@@ -1465,6 +1785,21 @@ impl Verbs for Reference {
         }
         self.screen = screen;
     }
+
+    fn sidebar(&mut self, width: u16) {
+        if std::mem::replace(&mut self.values.sidebar, u64::from(width)) != u64::from(width) {
+            self.marked.insert(Src::Sidebar);
+        }
+    }
+
+    /// As `BuildCx::set_parent_data`: new data marks the parent.
+    fn data(&mut self, key: Key, data: u8) {
+        let node = self.node_mut(key);
+        if std::mem::replace(&mut node.data, data) != data {
+            let parent = node.parent;
+            self.mark_parent(parent);
+        }
+    }
 }
 
 /// One of the world's off-thread cells.
@@ -1560,6 +1895,8 @@ struct World {
     phase: [Local<u64>; PHASE],
     /// The extra state: a read of its locals reads this first.
     extra: Local<StateId<Extra>>,
+    /// The sidebars' width, in logical units.
+    sidebar: Local<u64>,
     /// The step's number and its structure ops.
     ops: Local<(u64, Vec<Op>)>,
 }
@@ -1574,6 +1911,7 @@ impl World {
                 let extra = *rd.local(&self.extra);
                 *rd.local(&rd.state(extra).locals[k as usize])
             }
+            Src::Sidebar => *rd.local(&self.sidebar),
         }
     }
 }
@@ -1592,12 +1930,14 @@ fn phase_write(cell: u8, value: u64) -> impl FnOnce(&mut World, &mut Marks) + Se
 
 /// A model node's live body: it reads its read list in each lane, keeps
 /// what it saw, writes its phase local, lays its children out by the
-/// [`rules`], and while it spins marks its own Build again. Measure takes
-/// `&self`, so what a run keeps is in cells.
+/// [`rules`] (a root as a `Flex` row), and while it spins marks its own
+/// Build again. Measure takes `&self`, so what a run keeps is in cells.
 struct Leaf {
     world: StateId<World>,
     /// Its kind: the [`rules`] it lays out by.
     kind: u16,
+    /// It is a root, so a row.
+    root: bool,
     reads: [Vec<Src>; LANES],
     write: Option<(u8, u8)>,
     /// Builds still to mark its Build again ([`Op::Spin`]).
@@ -1612,10 +1952,11 @@ struct Leaf {
 }
 
 impl Leaf {
-    const fn new(world: StateId<World>, kind: u16, alternate: bool) -> Self {
+    const fn new(world: StateId<World>, kind: u16, root: bool, alternate: bool) -> Self {
         Self {
             world,
             kind,
+            root,
             reads: [const { Vec::new() }; LANES],
             write: None,
             spin: 0,
@@ -1664,12 +2005,18 @@ impl Body for Leaf {
         }
     }
 
-    /// Its measured children in a column under their kinds'
-    /// constraints, and its own size from theirs and its reads.
+    /// A root: its row's. Any other: its measured children in a column
+    /// under their kinds' constraints, and its own size from theirs and
+    /// its reads (a sidebar's width from the sidebar local, read first).
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let sidebar = (!self.root && rules::sidebar(self.kind))
+            .then(|| rd.state(self.world).read(rd, Src::Sidebar));
         let sum = self.run(rd);
         if let Some(cell) = self.writes(MEASURE) {
             cx.update(self.world, phase_write(cell, sum.wrapping_add(1)));
+        }
+        if self.root {
+            return Body::measure(&rules::row(self.kind), rd, cx);
         }
         let c = cx.constraints();
         let mut children = Size::ZERO;
@@ -1683,14 +2030,20 @@ impl Body for Leaf {
             let size = cx.measure(child, rules::inner(kind, c));
             children = rules::stack(children, size);
         }
-        rules::size(self.kind, c, sum, children)
+        rules::size(self.kind, c, sum, sidebar, children)
     }
 
-    /// Each child below the one before, from a top its reads pick.
+    /// A root: its row's, the main alignment from its reads. Any other:
+    /// each child below the one before, from a top its reads pick.
     fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
         let sum = self.run(rd);
         if let Some(cell) = self.writes(PLACE) {
             cx.update(self.world, phase_write(cell, sum.wrapping_add(1)));
+        }
+        if self.root {
+            let mut row = rules::row(self.kind).main(rules::main(sum));
+            row.place(rd, cx);
+            return;
         }
         let width = cx.size().width;
         let mut y = rules::top(sum);
@@ -1775,6 +2128,45 @@ impl Root {
         leaf
     }
 
+    /// Mount `key`'s leaf under `parent` at `at`, with its kind's parent
+    /// data.
+    fn mount(
+        &mut self,
+        (key, parent, at, spec): (Key, Option<Key>, Place, MountSpec),
+        world: StateId<World>,
+        cx: &mut BuildCx<'_>,
+    ) {
+        let parent = match parent {
+            None => None,
+            Some(parent) => match self.id(parent, "mount") {
+                Some(id) => Some(id),
+                None => return,
+            },
+        };
+        let Some(at) = self.at(at, "mount") else {
+            return;
+        };
+        let kind = spec.kind.get();
+        let leaf = Leaf::new(world, kind, parent.is_none(), self.alternate);
+        match cx.mount(parent, at, spec, leaf) {
+            Ok(id) => {
+                let slot = key as usize;
+                if self.ids.len() <= slot {
+                    self.ids.resize(slot + 1, None);
+                }
+                self.ids[slot] = Some(id);
+                self.keys.insert(id, key);
+                let data = rules::DATA[usize::from(rules::data(kind))];
+                if let Err(error) = cx.set_parent_data(id, data) {
+                    self.report
+                        .refused
+                        .push(format!("mount {key}'s data: {error}"));
+                }
+            }
+            Err(error) => self.report.refused.push(format!("mount {key}: {error}")),
+        }
+    }
+
     fn apply(&mut self, op: Op, world: StateId<World>, cx: &mut BuildCx<'_>) {
         let verb = op.name();
         match op {
@@ -1783,28 +2175,13 @@ impl Root {
                 parent,
                 at,
                 spec,
-            } => {
-                let parent = match parent {
-                    None => None,
-                    Some(parent) => match self.id(parent, verb) {
-                        Some(id) => Some(id),
-                        None => return,
-                    },
-                };
-                let Some(at) = self.at(at, verb) else {
+            } => self.mount((key, parent, at, spec), world, cx),
+            Op::Data { key, data } => {
+                let Some(id) = self.id(key, verb) else {
                     return;
                 };
-                let leaf = Leaf::new(world, spec.kind.get(), self.alternate);
-                match cx.mount(parent, at, spec, leaf) {
-                    Ok(id) => {
-                        let slot = key as usize;
-                        if self.ids.len() <= slot {
-                            self.ids.resize(slot + 1, None);
-                        }
-                        self.ids[slot] = Some(id);
-                        self.keys.insert(id, key);
-                    }
-                    Err(error) => self.report.refused.push(format!("mount {key}: {error}")),
+                if let Err(error) = cx.set_parent_data(id, rules::DATA[usize::from(data)]) {
+                    self.report.refused.push(format!("data {key}: {error}"));
                 }
             }
             Op::Unmount { key } => {
@@ -1881,7 +2258,8 @@ impl Root {
             | Op::Push { .. }
             | Op::Peer { .. }
             | Op::Swap { .. }
-            | Op::Viewport { .. } => {
+            | Op::Viewport { .. }
+            | Op::Sidebar { .. } => {
                 self.report
                     .refused
                     .push(format!("{op:?}: not a structure op"));
@@ -1960,6 +2338,7 @@ struct Srcs {
     phase: [u32; PHASE],
     extra: [u32; EXTRA],
     pointer: u32,
+    sidebar: u32,
 }
 
 impl Srcs {
@@ -1976,6 +2355,7 @@ impl Srcs {
             phase: world.phase.each_ref().map(Local::src),
             extra: extra.locals.each_ref().map(Local::src),
             pointer: world.extra.src(),
+            sidebar: world.sidebar.src(),
         }
     }
 
@@ -1994,6 +2374,7 @@ impl Srcs {
             .chain(each(&self.extra, Src::Extra))
             .collect();
         names.insert(self.pointer, Name::Pointer);
+        names.insert(self.sidebar, Name::Src(Src::Sidebar));
         names
     }
 }
@@ -2074,6 +2455,7 @@ impl Live {
                 locals: values.locals.map(|value| cx.local(value)),
                 phase: values.phase.map(|value| cx.local(value)),
                 extra: cx.local(extra),
+                sidebar: cx.local(values.sidebar),
                 ops: cx.local((0, Vec::new())),
             });
             for inbox in inboxes {
@@ -2180,6 +2562,14 @@ impl Live {
                 };
                 self.harness.core_mut().resize(screen.viewport());
                 self.harness.edit(|_| {});
+            }
+            Op::Sidebar { width } => {
+                let world = self.world;
+                self.harness.edit(|lease| {
+                    lease.update(world, |world, marks| {
+                        world.sidebar.set(marks, u64::from(width));
+                    });
+                });
             }
             _ => self.queued.push(op),
         }
@@ -2499,6 +2889,10 @@ pub struct Summary {
     pub shared_equal: [u64; 2],
     /// Stores of a new value into each `Shared`.
     pub shared_unequal: [u64; 2],
+    /// Row children committed, after a sidebar's change alone, under the
+    /// constraints of the frame before last and not of the last (F-9's
+    /// A, B, A through flex).
+    pub returns: u64,
 }
 
 impl Summary {
@@ -2717,6 +3111,7 @@ fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Fa
         }
         summary.ops += batch.len();
     }
+    summary.returns = reference.returns;
     Ok(summary)
 }
 
@@ -2849,11 +3244,11 @@ fn check_step(
     let outputs = reference.outputs();
     for ((key, lane), (fwd, seen)) in live.reads() {
         // A node the model lacks is the structure check's.
-        let Some(reads) = reference.reads_at(key, lane) else {
+        let (Some(reads), Some(want)) =
+            (reference.reads_at(key, lane), reference.forward(key, lane))
+        else {
             continue;
         };
-        let mut want: Vec<Name> = reads.iter().flat_map(|&src| src.names()).collect();
-        want.dedup();
         if fwd != want {
             failures.push((
                 Check::Edges,
@@ -2953,6 +3348,8 @@ const DRAWS: &[(u64, Draw)] = &[
     (8, draw_phase_write),
     (3, draw_spin),
     (4, draw_viewport),
+    (6, draw_sidebar),
+    (5, draw_data),
 ];
 
 /// One op for the model as it stands.
@@ -3157,6 +3554,32 @@ fn draw_viewport(rng: &mut Rng, _reference: &Reference, _run: &Run) -> Option<Op
         width: screen.width,
         height: screen.height,
         halves: screen.halves,
+    })
+}
+
+/// Mostly A5's toggle, 180 to 189 and back (so a flex child beside a
+/// sidebar is committed under A, B and A), otherwise any of
+/// [`SIDEBARS`], the one it has among them.
+// A draw table entry: every draw returns an `Option`.
+#[allow(clippy::unnecessary_wraps)]
+fn draw_sidebar(rng: &mut Rng, reference: &Reference, _run: &Run) -> Option<Op> {
+    let width = if rng.chance(60) {
+        if reference.values.sidebar == 180 {
+            189
+        } else {
+            180
+        }
+    } else {
+        SIDEBARS[rng.below(SIDEBARS.len())]
+    };
+    Some(Op::Sidebar { width })
+}
+
+/// Any node's parent data, now and then the one it has.
+fn draw_data(rng: &mut Rng, reference: &Reference, _run: &Run) -> Option<Op> {
+    (!reference.is_empty()).then(|| Op::Data {
+        key: any_live(rng, reference),
+        data: rng.below(rules::DATA.len()) as u8,
     })
 }
 

@@ -44,9 +44,10 @@
 //! pass's end each node whose size changed since the frame began runs its
 //! Place and Paint, and its parent's Place ([`Phases::resized`]); Place
 //! sets each child's offset ([`PlaceCx::place`], [`Phases::moved`]). A
-//! mount, an unmount and an order-changing move mark the parent's Measure
-//! and Place. A frame that changes no size, constraint or tree runs no
-//! Measure and no Place.
+//! mount, an unmount, an order-changing move and new parent data
+//! ([`BuildCx::set_parent_data`]) mark the parent's Measure and Place. A
+//! frame that changes no size, constraint or tree runs no Measure and no
+//! Place. The containers are bodies in [`crate::layout`].
 //!
 //! **Outside the frame** a [`Lease`] edits the window: states, nodes,
 //! queued-ingest inboxes, and untracked reads (`get`). No writer context
@@ -89,7 +90,7 @@ pub use state::{StateCx, StateId};
 use crate::cells::{CellId, Changes, Rows};
 use crate::inbox::{Budget, Inbox};
 use crate::input::{Event, Handled};
-use crate::layout::{Constraints, Size};
+use crate::layout::{Constraints, ParentData, Size};
 use crate::node::{
     LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeKind, NodeRef, NodeTable, Unmounted,
 };
@@ -347,6 +348,9 @@ pub(crate) struct Tree {
     /// [`LayoutMutant::NoParentMark`] is planted.
     #[cfg(feature = "mutants")]
     no_parent_mark: bool,
+    /// [`LayoutMutant::NoDataMark`] is planted.
+    #[cfg(feature = "mutants")]
+    no_data_mark: bool,
 }
 
 /// Whether a flags change from `old` to `new` changes what a hit test
@@ -418,6 +422,16 @@ impl Tree {
         false
     }
 
+    #[cfg(feature = "mutants")]
+    const fn planted_no_data_mark(&self) -> bool {
+        self.no_data_mark
+    }
+
+    #[cfg(not(feature = "mutants"))]
+    const fn planted_no_data_mark(&self) -> bool {
+        false
+    }
+
     /// Move `node` among its siblings; a new order marks the parent. The
     /// order is unchanged exactly when the next sibling is.
     fn move_to(&mut self, node: NodeId, at: At) -> Result<(), NodeError> {
@@ -430,6 +444,21 @@ impl Tree {
             self.mark_parent(parent);
         }
         Ok(())
+    }
+
+    /// Give `node` `data` for its parent's layout; a change runs the
+    /// parent's Measure and Place. Returns the old data.
+    fn set_parent_data(&mut self, node: NodeId, data: ParentData) -> Result<ParentData, NodeError> {
+        let parent = self.table.node(node).ok_or(NodeError::Stale)?.parent();
+        let old = std::mem::replace(&mut self.entries[node.index() as usize].data, data);
+        if old != data
+            && !self.planted_no_data_mark()
+            && let Some(parent) = parent
+        {
+            dirty(&mut self.table, &mut self.work, parent, MEASURE);
+            dirty(&mut self.table, &mut self.work, parent, PLACE);
+        }
+        Ok(old)
     }
 
     fn dirty_all(&mut self, node: NodeId, lanes: LaneBits) {
@@ -656,6 +685,8 @@ impl Phases {
             work: Work::default(),
             #[cfg(feature = "mutants")]
             no_parent_mark: false,
+            #[cfg(feature = "mutants")]
+            no_data_mark: false,
         };
         let root = tree
             .mount(
@@ -769,6 +800,7 @@ impl Phases {
     pub fn plant_layout(&mut self, mutant: LayoutMutant) {
         self.layout.mutant = Some(mutant);
         self.tree.no_parent_mark = mutant == LayoutMutant::NoParentMark;
+        self.tree.no_data_mark = mutant == LayoutMutant::NoDataMark;
     }
 
     /// Lay out in a viewport of `width` by `height` device pixels at
@@ -1522,6 +1554,21 @@ impl Lease<'_> {
     /// Mark `lanes` of `node` to run next frame.
     pub fn dirty(&mut self, node: NodeId, lanes: LaneBits) {
         self.phases.tree.dirty_all(node, lanes);
+    }
+
+    /// Give `node` `data` for its parent's layout (its flex factor); a
+    /// change runs the parent's Measure and Place next frame. Returns the
+    /// old data.
+    ///
+    /// # Errors
+    ///
+    /// [`NodeError::Stale`] when `node` is not mounted.
+    pub fn set_parent_data(
+        &mut self,
+        node: NodeId,
+        data: ParentData,
+    ) -> Result<ParentData, NodeError> {
+        self.phases.tree.set_parent_data(node, data)
     }
 
     /// `node`'s body, if it is a `B`.

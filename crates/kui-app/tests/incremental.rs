@@ -1,4 +1,4 @@
-//! The incremental oracle: incremental equals fresh, and fourteen planted
+//! The incremental oracle: incremental equals fresh, and fifteen planted
 //! bugs (on the table, the edges, layout and the `Shared` store compare)
 //! and the alternating control are caught by the checks they break;
 //! the two edge bugs also by a behaviour check, with the edge check off.
@@ -43,6 +43,8 @@ fn passes_and_covers(run: Run) {
         "phase write",
         "spin",
         "viewport",
+        "sidebar",
+        "data",
     ] {
         assert!(
             summary.by_kind.get(kind).is_some_and(|n| *n > 0),
@@ -62,6 +64,10 @@ fn passes_and_covers(run: Run) {
             "no equal or no unequal store into Shared {shared}: {summary:?}"
         );
     }
+    assert!(
+        summary.returns > 0,
+        "no row child back under the constraints of the frame before last: {summary:?}"
+    );
     // Deferred runs put fresh comparisons off; a loop that deferred for
     // ever would starve them. At least half of those owed are made.
     let owed = summary.steps / run.fresh_every;
@@ -226,6 +232,17 @@ fn a_mount_that_does_not_mark_its_parent_is_caught() {
 #[test]
 fn a_mount_that_does_not_mark_its_parent_is_caught_by_the_lanes_that_run() {
     hunt_layout(LayoutMutant::NoParentMark, Check::Lanes);
+}
+
+/// A child's new flex factor leaves its row laid out by the old one.
+#[test]
+fn new_parent_data_that_does_not_mark_the_parent_is_caught() {
+    hunt_layout(LayoutMutant::NoDataMark, Check::Layout);
+}
+
+#[test]
+fn new_parent_data_that_does_not_mark_the_parent_is_caught_by_the_lanes_that_run() {
+    hunt_layout(LayoutMutant::NoDataMark, Check::Lanes);
 }
 
 /// Sizes stay right: only the runs past the cutoff show.

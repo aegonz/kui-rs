@@ -14,7 +14,7 @@
 //! - [`phase`]: the lanes, read edges and phase contexts, and the phase
 //!   runner a window's frame is;
 //! - [`layout`]: layout's units, sizes and constraints on the device
-//!   grid;
+//!   grid, and its containers;
 //! - [`input`]: the input vocabulary and the queue that coalesces it
 //!   until the phases dispatch it (S9a).
 
