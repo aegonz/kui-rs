@@ -6,17 +6,25 @@
 //! slots go in place, staged into the region a running frame reads, or
 //! (the lists are short) whole to another region. Every frame's pixels are
 //! compared, from copies queued behind it. Quads and lines both draw
-//! through the patched lists and their spare slots. Needs the Metal
-//! adapter; never skipped.
+//! through the patched lists and their spare slots.
+//!
+//! Beside it: spare slots drawing nothing through each kind's shader, a
+//! direct unit whose count ticks (its frames build exactly, with no spare
+//! slot), and a frame with more changes than the store notes. Needs the
+//! Metal adapter; never skipped.
 
 mod common;
+
+use std::sync::Arc;
 
 use common::{Rng, busy_pass, differing, root_prop, root_row};
 use kui_records::{
     DeltaFlags, FrameDelta, Layer, LineCap, LineRec, Paint, PaletteEntry, QuadRec, RowIndex,
     SegmentHeader, SegmentId,
 };
-use kui_render::{EncodeMode, RetainedTarget, WindowConfig, WindowRenderer};
+use kui_render::{
+    DIRECT_MIN, DeviceShared, EncodeMode, FrameReport, RetainedTarget, WindowConfig, WindowRenderer,
+};
 use kui_types::Color;
 
 const WIDTH: u32 = 256;
@@ -38,6 +46,12 @@ const SEGMENTS: usize = COLUMNS * ROWS + OVER;
 const FRAMES: u32 = 600;
 /// The frames whose many changes pass what a staged patch writes.
 const MANY: usize = 120;
+/// The grid's cells.
+const CELLS: usize = COLUMNS * ROWS;
+/// Frames of each kind's spare-slot run.
+const SPARE_FRAMES: u32 = 40;
+/// Frames of the ticking unit.
+const TICKS: u32 = 20;
 
 /// A segment: an outer quad and line, and how many inner copies of each
 /// it draws inside them.
@@ -169,11 +183,43 @@ fn write(delta: &mut FrameDelta, segments: &[Segment], index: usize) {
     segment.finish();
 }
 
+/// Segment `index` with its records of kind `kind` (0 quads, 1 lines) cut
+/// to its outer one, translucent: one record of that kind a segment.
+fn write_filling(delta: &mut FrameDelta, segments: &[Segment], index: usize, kind: usize) {
+    let segment = &segments[index];
+    let (mut quads, mut lines) = (segment.quads(), segment.lines());
+    if kind == 0 {
+        let paint = Paint::Literal(Color::rgba(30, 90, 200, 150));
+        quads = vec![QuadRec::new(segment.quad.rect, paint, RowIndex::ZERO)];
+    } else {
+        let [x0, y0, x1, y1] = segment.line.ab;
+        let paint = Paint::Literal(Color::rgba(250, 200, 10, 150));
+        let line = LineRec::new(
+            [x0, y0],
+            [x1, y1],
+            segment.line.width,
+            paint,
+            RowIndex::ZERO,
+        );
+        lines = vec![line.with_cap(LineCap::Butt)];
+    }
+    let mut writer = delta.begin_segment(header(index));
+    writer.push(&quads);
+    writer.push(&lines);
+    writer.finish();
+}
+
 fn full(segments: &[Segment]) -> FrameDelta {
+    full_by(segments.len(), |delta, index| write(delta, segments, index))
+}
+
+/// A FULL delta of `count` segments, each written by `write`, with the
+/// root row and the palette.
+fn full_by(count: usize, mut write: impl FnMut(&mut FrameDelta, usize)) -> FrameDelta {
     let mut delta = FrameDelta::new();
     delta.flags.insert(DeltaFlags::FULL);
-    for index in 0..segments.len() {
-        write(&mut delta, segments, index);
+    for index in 0..count {
+        write(&mut delta, index);
     }
     delta.write_row(root_prop(), root_row(1.0, 0.0, 0.0));
     let palette = [
@@ -191,6 +237,45 @@ fn config() -> WindowConfig {
     WindowConfig {
         max_rows: 1,
         ..common::small_config()
+    }
+}
+
+/// A window drawing through its lists and the per-run reference beside
+/// it, each into its own target.
+struct Pair {
+    layered: WindowRenderer,
+    reference: WindowRenderer,
+    targets: [RetainedTarget; 2],
+}
+
+impl Pair {
+    /// Both windows on `config`, drawing `first`.
+    fn new(shared: &Arc<DeviceShared>, config: WindowConfig, first: &FrameDelta) -> Self {
+        let mut pair = Self {
+            layered: WindowRenderer::new(shared, config),
+            reference: WindowRenderer::new(shared, config),
+            targets: [0, 1].map(|_| RetainedTarget::new(shared, WIDTH, HEIGHT)),
+        };
+        pair.reference.set_encode_mode(EncodeMode::PerRun);
+        pair.frame(shared, first, "the first frame");
+        pair
+    }
+
+    /// Apply `delta` to both windows and draw: the layered window's
+    /// report, once its pixels are found to match the reference's.
+    fn frame(&mut self, shared: &Arc<DeviceShared>, delta: &FrameDelta, what: &str) -> FrameReport {
+        self.layered.apply(delta);
+        self.reference.apply(delta);
+        let report = self.layered.render_full(&self.targets[0]);
+        self.reference.render_full(&self.targets[1]);
+        let [pixels, expected] = [0, 1].map(|at| self.targets[at].read_pixels(shared));
+        assert!(pixels.chunks(4).any(|p| p != [0; 4]), "{what} draws");
+        assert_eq!(
+            differing(&pixels, &expected),
+            0,
+            "{what}: the lists and the reference differ; {report:?}"
+        );
+        report
     }
 }
 
@@ -325,5 +410,176 @@ fn patched_lists_draw_what_the_reference_draws() {
             &fresh_target.read_pixels(&shared)
         ),
         0
+    );
+}
+
+#[test]
+fn spare_slots_draw_nothing_in_either_kind() {
+    // One kind's records fill its slab, one translucent record a grid
+    // cell, so the slab's last slot holds a live record: a spare slot read
+    // as a record (an index past the slab reads the last) draws it again
+    // and changes pixels. The other kind's counts change, so the lists are
+    // built with spans and patched, the full kind's list holding spare
+    // slots too.
+    let shared = common::shared();
+    for kind in 0..2 {
+        let config = WindowConfig {
+            transient_records: 0,
+            max_quads: if kind == 0 { CELLS as u32 } else { 8192 },
+            max_lines: if kind == 1 { CELLS as u32 } else { 8192 },
+            ..config()
+        };
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d ^ kind as u64);
+        let mut segments: Vec<Segment> = (0..CELLS)
+            .map(|index| Segment::new(&mut rng, index))
+            .collect();
+        let first = full_by(CELLS, |delta, index| {
+            write_filling(delta, &segments, index, kind);
+        });
+        let mut pair = Pair::new(&shared, config, &first);
+        let (mut delta, mut spare) = (FrameDelta::new(), 0);
+        for frame in 1..=SPARE_FRAMES {
+            delta.reset();
+            for _ in 0..=rng.below(4) {
+                let index = rng.below(CELLS as u64) as usize;
+                segments[index].recount(&mut rng);
+                write_filling(&mut delta, &segments, index, kind);
+            }
+            let report = pair.frame(&shared, &delta, &format!("kind {kind}, frame {frame}"));
+            spare += u32::from(report.spare_slots > 0);
+        }
+        let counters = pair.layered.counters();
+        assert!(
+            spare > SPARE_FRAMES / 2 && counters.encode.order_patches > 0,
+            "kind {kind}: {spare} frames with spare slots; {:?}",
+            counters.encode
+        );
+        let store = counters.store;
+        assert_eq!(
+            (store.slab_grows, store.over_budget, store.not_drawn),
+            (0, 0, 0),
+            "kind {kind}: its slab stays full; {store:?}"
+        );
+    }
+}
+
+/// The ticking unit's segment: [`DIRECT_MIN`] and a few small quads over
+/// the target, then `extra` more over the first (the run's bounds keep).
+fn unit(extra: usize) -> Vec<QuadRec> {
+    let quads = DIRECT_MIN as usize + 4;
+    (0..quads + extra)
+        .map(|k| {
+            let at = if k < quads { k } else { 0 };
+            let (x, y) = ((at % 64) as f32 * 4.0, (at / 64) as f32 * 2.9);
+            let colour = Color::rgba(40 + (k % 200) as u8, 90, 200, 200);
+            QuadRec::new(
+                [x, y, x + 3.0, y + 2.0],
+                Paint::Literal(colour),
+                RowIndex::ZERO,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_ticking_direct_unit_builds_exactly() {
+    // A segment of a direct unit's records whose count ticks, and a small
+    // one over it whose count changes too: only addresses change, but no
+    // slack lets a patch take the unit, so every frame builds its lists
+    // exactly, with no spare slot.
+    let shared = common::shared();
+    let config = WindowConfig {
+        max_quads: 1 << 15,
+        ..config()
+    };
+    let small = |delta: &mut FrameDelta, extra: usize| {
+        let mut segment = delta.begin_segment(header(1));
+        // Enough records that a build with spans would give them slack.
+        let quads: Vec<QuadRec> = (0..16 + extra)
+            .map(|k| {
+                let inset = k as f32;
+                let rect = [40.0 + inset, 30.0 + inset, 120.0 - inset, 90.0 - inset];
+                let paint = Paint::Literal(Color::rgba(230, 60, 30, 160));
+                QuadRec::new(rect, paint, RowIndex::ZERO)
+            })
+            .collect();
+        segment.push(&quads);
+        segment.finish();
+    };
+    let first = full_by(1, |delta, _| {
+        let mut segment = delta.begin_segment(header(0));
+        segment.push(&unit(0));
+        segment.finish();
+        small(delta, 0);
+    });
+    let mut pair = Pair::new(&shared, config, &first);
+    let mut delta = FrameDelta::new();
+    for frame in 1..=TICKS {
+        delta.reset();
+        let mut segment = delta.begin_segment(header(0));
+        segment.push(&unit(frame as usize % 2));
+        segment.finish();
+        small(&mut delta, frame as usize % 3);
+        let report = pair.frame(&shared, &delta, &format!("tick {frame}"));
+        assert!(
+            report.lists_built && report.spare_slots == 0,
+            "tick {frame}: {report:?}"
+        );
+    }
+    let encode = pair.layered.counters().encode;
+    assert_eq!(
+        (encode.order_relayouts, encode.order_patches),
+        (u64::from(TICKS), 0),
+        "{encode:?}"
+    );
+}
+
+#[test]
+fn more_changes_than_noted_build_exactly() {
+    // The store notes a sixteenth of the runs' changes a frame (64 at the
+    // fewest): past them a frame builds its lists exactly. The next frame
+    // that changes few builds with spans, and the one after it patches.
+    let shared = common::shared();
+    let config = WindowConfig {
+        max_runs: 1024,
+        ..config()
+    };
+    let mut rng = Rng(0x1234_5678_9abc_def0);
+    let mut segments: Vec<Segment> = (0..CELLS)
+        .map(|index| Segment::new(&mut rng, index))
+        .collect();
+    let mut pair = Pair::new(&shared, config, &full(&segments));
+    let mut delta = FrameDelta::new();
+    // A new count of quads in 100 cells: 100 changed entries.
+    for index in 0..100 {
+        segments[index].inner_quads = (segments[index].inner_quads + 1) % 4;
+        write(&mut delta, &segments, index);
+    }
+    let report = pair.frame(&shared, &delta, "many changes");
+    assert!(report.lists_built && report.spare_slots == 0, "{report:?}");
+    // Two cells, then two cells shrunk (they fit their spans).
+    delta.reset();
+    for index in [200, 201] {
+        segments[index].inner_quads = (segments[index].inner_quads + 1) % 4;
+        write(&mut delta, &segments, index);
+    }
+    let report = pair.frame(&shared, &delta, "few changes");
+    assert!(report.lists_built && report.spare_slots > 0, "{report:?}");
+    delta.reset();
+    let shrunk: Vec<usize> = (0..100)
+        .filter(|&i| segments[i].inner_quads > 0)
+        .take(2)
+        .collect();
+    for index in shrunk {
+        segments[index].inner_quads = 0;
+        write(&mut delta, &segments, index);
+    }
+    let report = pair.frame(&shared, &delta, "a few shrunk");
+    assert!(report.lists_patched, "{report:?}");
+    let encode = pair.layered.counters().encode;
+    assert_eq!(
+        (encode.order_relayouts, encode.order_patches),
+        (2, 1),
+        "{encode:?}"
     );
 }

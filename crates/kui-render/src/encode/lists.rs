@@ -30,9 +30,13 @@
 //! it in its sub-list, which move right as far as it needs (else those of
 //! the entries before it, which move left), never past the sub-list's ends.
 //! Painter's order inside a list is kept, and the slots a list holds and
-//! its draws do not change. A build after a structural or
-//! layer change is exact (no slack, no spans, R3a's cost); the first frame
-//! after it that changes only addresses builds with spans instead.
+//! its draws do not change. A build after a structural or layer change is
+//! exact: no slack and no spans, so it costs what a build without them
+//! does. A frame that changes only addresses and cannot patch builds with
+//! spans, so the next such frame finds room ([`Patch::Spans`]), unless an
+//! entry it changes is in a segment with `direct_min` or more records of
+//! its kind: no slack lets a patch take that entry (a direct unit may be
+//! made or broken), so the frame builds exactly ([`Patch::Exact`]).
 
 use crate::kinds::DRAWN;
 use crate::store::{BARRIER, MAX_RECORDS, PRun};
@@ -93,6 +97,20 @@ struct Unit {
     count: u32,
     /// Its place among its bucket's units.
     rank: u32,
+}
+
+/// What [`Lists::patch`] did, else how the lists are to be built again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Patch {
+    /// The lists are patched.
+    Done,
+    /// Built again with spans: the lists had no spans, or no room, for the
+    /// frame's changes, and slack may give the next such frame the room.
+    Spans,
+    /// Built again exactly: an entry changed is in a segment holding
+    /// `direct_min` records of its kind, which no patch takes however much
+    /// slack the lists hold.
+    Exact,
 }
 
 /// An ordered entry's place in its sub-list, from a build with spans.
@@ -337,6 +355,15 @@ impl Lists {
                 counts[sub] += entry.count
             });
         }
+        // Room for a build with spans, made on every build: the scratch
+        // grows with `counts` and the painter list (a structural frame,
+        // the painter's own growth counted), not on the first build with
+        // spans, an address-only frame.
+        let subs = self.counts.len();
+        room(&mut self.live, subs);
+        room(&mut self.filled, subs);
+        room(&mut self.sub_slot, subs);
+        room(&mut self.spans, painter.len());
     }
 
     /// Each sub-list's place, then the ordered entries' records scattered
@@ -577,59 +604,75 @@ impl Lists {
     /// in [`Self::dirty`]. An entry whose records fit its span is
     /// rewritten there; one that outgrows it grows ([`Self::grow`]).
     ///
-    /// False when the lists must be built again (what they hold is then
-    /// partly patched): they have no spans, or an entry has none (it held
-    /// no records, or was in a direct unit), its segment's records of its
-    /// kind reach `direct_min` (a direct unit may be made or broken), a
-    /// grow finds no spare slot in reach, a sub-list is left more than
-    /// half spare, or the changes pass the ranges the lists hold.
-    pub(crate) fn patch(&mut self, painter: &[PRun], changed: &[u32], direct_min: u32) -> bool {
+    /// Else the lists must be built again (what they hold is then partly
+    /// patched). [`Patch::Exact`] when an entry's segment holds
+    /// `direct_min` records of its kind (a direct unit may be made or
+    /// broken). Otherwise [`Patch::Spans`] when the lists have no spans, an
+    /// entry has none (it held no records, or was in a direct unit), a
+    /// grow finds no spare slot in reach, a sub-list is left more than half
+    /// spare, or the changes pass the ranges the lists hold.
+    pub(crate) fn patch(&mut self, painter: &[PRun], changed: &[u32], direct_min: u32) -> Patch {
         self.dirty.clear();
         if !self.patchable {
-            return false;
+            return Self::rebuild(painter, changed, direct_min);
         }
         self.gather(changed);
         // The last segment read, and its records of each kind.
         let mut segment = (u32::MAX, [0u32; S]);
-        for &index in changed {
+        for (at, &index) in changed.iter().enumerate() {
             let Some(&entry) = painter.get(index as usize) else {
-                return false;
+                return Patch::Exact;
             };
-            let Some(span) = self.span_of(index) else {
-                return false;
-            };
-            if self.sub_slot[span.sub as usize] != entry.slot
-                || self.dirty.len() == self.dirty.capacity()
-            {
-                return false;
+            if near_direct(painter, index as usize, &mut segment, direct_min) {
+                return Patch::Exact;
             }
-            if segment.0 != entry.seg {
-                segment = (entry.seg, segment_records(painter, index as usize));
-            }
-            if segment.1[entry.slot as usize] >= direct_min {
-                return false;
-            }
-            if entry.count <= span.cap {
-                self.place(index, span, entry, false);
-                self.dirty.push((span.pos, span.pos + span.cap));
-            } else if !self.grow(painter, index, span, entry) {
-                return false;
-            }
-            let sub = span.sub as usize;
-            let spare = self.counts[sub] - self.live[sub];
-            if spare > SPARE_FLOOR && 2 * spare > self.counts[sub] {
-                return false;
+            if !self.patch_entry(painter, index, entry) {
+                return Self::rebuild(painter, &changed[at + 1..], direct_min);
             }
         }
-        true
+        Patch::Done
+    }
+
+    /// Patch entry `index`, which stands now as `entry`; false when the
+    /// lists lack the room or a span for it.
+    fn patch_entry(&mut self, painter: &[PRun], index: u32, entry: PRun) -> bool {
+        let Some(span) = self.span_of(index) else {
+            return false;
+        };
+        if self.sub_slot[span.sub as usize] != entry.slot
+            || self.dirty.len() == self.dirty.capacity()
+        {
+            return false;
+        }
+        if entry.count <= span.cap {
+            self.place(index, span, entry, false);
+            self.dirty.push((span.pos, span.pos + span.cap));
+        } else if !self.grow(painter, index, span, entry) {
+            return false;
+        }
+        let sub = span.sub as usize;
+        let spare = self.counts[sub] - self.live[sub];
+        !(spare > SPARE_FLOOR && 2 * spare > self.counts[sub])
+    }
+
+    /// How lists that cannot take the changes `changed` are built again:
+    /// with spans, unless an entry's segment holds `direct_min` records of
+    /// its kind (or the entry is past the painter list).
+    fn rebuild(painter: &[PRun], changed: &[u32], direct_min: u32) -> Patch {
+        let mut segment = (u32::MAX, [0u32; S]);
+        let exact = changed.iter().any(|&index| {
+            (index as usize) >= painter.len()
+                || near_direct(painter, index as usize, &mut segment, direct_min)
+        });
+        if exact { Patch::Exact } else { Patch::Spans }
     }
 
     /// Load each changed entry's span and its first slot (map and list)
     /// with no dependence between entries, so their cache misses overlap:
     /// the patch then finds them in cache. Over a large list's scattered
-    /// changes the patch waits on memory more than it computes (at 145,000
-    /// entries and 1,435 changes this pass takes it from about 120 µs to
-    /// about 75).
+    /// changes the patch waits on memory more than it computes, and this
+    /// pass cut its time by about a third when it was added (145,000
+    /// entries, 1,435 changes a frame).
     fn gather(&self, changed: &[u32]) {
         let mut seen = 0u32;
         for &index in changed {
@@ -841,6 +884,11 @@ impl Lists {
     }
 }
 
+/// Make `scratch` hold `len` items without growing.
+fn room<T>(scratch: &mut Vec<T>, len: usize) {
+    scratch.reserve(len.saturating_sub(scratch.len()));
+}
+
 /// The spare slots of `span`, whose entry is `entry` as it stands now: a
 /// grow may take them.
 const fn spare(span: Span, entry: PRun) -> u32 {
@@ -856,6 +904,25 @@ fn write_span(slots: &mut [u32], first: u32, count: u32) {
         *slot = record;
     }
     spare.fill(SKIP);
+}
+
+/// Whether the segment of painter entry `at` holds `direct_min` or more
+/// records of the entry's kind, so a change may make or break a direct
+/// unit; `segment` keeps the last segment read and its records.
+fn near_direct(
+    painter: &[PRun],
+    at: usize,
+    segment: &mut (u32, [u32; S]),
+    direct_min: u32,
+) -> bool {
+    let entry = &painter[at];
+    if segment.0 != entry.seg {
+        *segment = (entry.seg, segment_records(painter, at));
+    }
+    segment
+        .1
+        .get(entry.slot as usize)
+        .is_some_and(|&records| records >= direct_min)
 }
 
 /// The records of each kind of the segment whose painter entry is `at`:
@@ -1153,7 +1220,7 @@ mod tests {
             Ok(())
         );
         check_spans(&lists, &painter);
-        let (mut patched, mut relayouts, mut grows) = (0, 0, 0);
+        let (mut patched, mut relayouts, mut grows, mut exacts) = (0, 0, 0, 0);
         for round in 0..400 {
             let mut changed = Vec::new();
             for _ in 0..=step() % 6 {
@@ -1173,17 +1240,34 @@ mod tests {
                 next += 8;
                 changed.push(at as u32);
             }
-            if lists.patch(&painter, &changed, 8) {
+            if round % 40 == 20 && !changed.contains(&40) {
+                // The unit's segment moves, eight records or more: no
+                // slack lets a patch take it, so the lists build exactly.
+                painter[40].first = next;
+                painter[40].count = 8 + step() % 3;
+                next += 16;
+                changed.push(40);
+            }
+            // As the encoder goes: patched, else built again as the patch
+            // says (exactly, then with spans on the next round).
+            let patch = lists.patch(&painter, &changed, 8);
+            if patch == Patch::Done {
                 patched += 1;
                 check_spans(&lists, &painter);
                 assert!(!lists.dirty.is_empty() || changed.is_empty());
             } else {
                 relayouts += 1;
+                exacts += u32::from(patch == Patch::Exact);
+                let spans = patch == Patch::Spans;
                 assert_eq!(
-                    lists.build(&painter, &layer, &[2, 2], 8, 1 << 12, true),
+                    lists.build(&painter, &layer, &[2, 2], 8, 1 << 12, spans),
                     Ok(())
                 );
-                check_spans(&lists, &painter);
+                if spans {
+                    check_spans(&lists, &painter);
+                } else {
+                    assert_eq!(lists.spare_slots(), 0);
+                }
             }
             assert_eq!(
                 exact.build(&painter, &layer, &[2, 2], 8, 1 << 12, false),
@@ -1192,10 +1276,12 @@ mod tests {
             assert_eq!(drawn(&lists), drawn(&exact), "round {round}");
             assert!(lists.ordered_instances() >= exact.ordered_instances());
         }
-        eprintln!("{patched} patched, {relayouts} built again, {grows} grows");
+        let counts =
+            format!("{patched} patched, {relayouts} built again ({exacts} exactly), {grows} grows");
+        eprintln!("{counts}");
         assert!(
-            patched > 300 && relayouts > 0 && grows > 50,
-            "{patched} patched, {relayouts} built again, {grows} grows"
+            patched > 300 && relayouts > exacts && exacts > 0 && grows > 50,
+            "{counts}"
         );
     }
 
@@ -1214,42 +1300,42 @@ mod tests {
         assert_eq!(lists.spare_slots(), 1);
         // The first grows to two: the others move right into it.
         painter[0].count = 2;
-        assert!(lists.patch(&painter, &[0], 4096));
+        assert_eq!(lists.patch(&painter, &[0], 4096), Patch::Done);
         assert_eq!(lists.order, [0, 1, 10, 20, 30, 40, 50]);
         assert_eq!(lists.dirty, [(0, 7)]);
         check_spans(&lists, &painter);
         // Back to one: rewritten in its span, which keeps the spare slot.
         painter[0].count = 1;
-        assert!(lists.patch(&painter, &[0], 4096));
+        assert_eq!(lists.patch(&painter, &[0], 4096), Patch::Done);
         assert_eq!(lists.order, [0, SKIP, 10, 20, 30, 40, 50]);
         assert_eq!(lists.dirty, [(0, 2)]);
         // A new first record moves no other entry.
         painter[3].first = 99;
-        assert!(lists.patch(&painter, &[3], 4096));
+        assert_eq!(lists.patch(&painter, &[3], 4096), Patch::Done);
         assert_eq!(lists.order, [0, SKIP, 10, 20, 99, 40, 50]);
         assert_eq!(lists.dirty, [(4, 5)]);
         // The third grows by one: no spare slot on its right, so the
         // entries before it move left into the first's.
         painter[2].count = 2;
-        assert!(lists.patch(&painter, &[2], 4096));
+        assert_eq!(lists.patch(&painter, &[2], 4096), Patch::Done);
         assert_eq!(lists.order, [0, 10, 20, 21, 99, 40, 50]);
         assert_eq!(lists.dirty, [(0, 4)]);
         check_spans(&lists, &painter);
         // And by one more: no spare slot on either side.
         painter[2].count = 3;
-        assert!(!lists.patch(&painter, &[2], 4096));
+        assert_eq!(lists.patch(&painter, &[2], 4096), Patch::Spans);
     }
 
     #[test]
     fn lists_without_room_build_again() {
         let painter: Vec<PRun> = (0..200).map(|i| run(i, 0, 10 * i, 1)).collect();
-        // Exact lists hold no spans.
+        // Exact lists hold no spans: built again with them.
         let mut lists = spanned();
         assert_eq!(
             lists.build(&painter, &[0; 200], &[0], 4096, 1 << 10, false),
             Ok(())
         );
-        assert!(!lists.patch(&painter, &[3], 4096));
+        assert_eq!(lists.patch(&painter, &[3], 4096), Patch::Spans);
         // A list left more than half spare (and past the floor).
         assert_eq!(
             lists.build(&painter, &[0; 200], &[0], 4096, 1 << 10, true),
@@ -1260,7 +1346,7 @@ mod tests {
         for entry in &mut emptied[..120] {
             entry.count = 0;
         }
-        assert!(!lists.patch(&emptied, &changed, 4096));
+        assert_eq!(lists.patch(&emptied, &changed, 4096), Patch::Spans);
         // An entry that held no records has no span.
         let mut lists = spanned();
         assert_eq!(
@@ -1269,26 +1355,7 @@ mod tests {
         );
         let mut refilled = emptied.clone();
         refilled[5].count = 1;
-        assert!(!lists.patch(&refilled, &[5], 4096));
-        // A segment whose records of a kind reach the fewest a direct unit
-        // holds: two runs of three, one grown to four (seven: it patches),
-        // then five, with 8; one-record segments after them give the room.
-        let mut pair = vec![run(0, 0, 0, 3), run(0, 0, 3, 3)];
-        pair.extend((1..40).map(|seg| run(seg, 0, 100 * seg, 1)));
-        let mut lists = spanned();
-        assert_eq!(lists.build(&pair, &[0; 41], &[0], 8, 1 << 10, true), Ok(()));
-        let mut grown = pair.clone();
-        grown[1].count = 4;
-        assert!(lists.patch(&grown, &[1], 8), "seven records patch");
-        grown[1].count = 5;
-        assert!(!lists.patch(&grown, &[1], 8));
-        // The unit itself has no span.
-        let unit = [run(0, 0, 0, 8), run(1, 0, 100, 1)];
-        let mut lists = spanned();
-        assert_eq!(lists.build(&unit, &[0; 2], &[0], 8, 1 << 10, true), Ok(()));
-        let mut moved = unit;
-        moved[0].first = 50;
-        assert!(!lists.patch(&moved, &[0], 8));
+        assert_eq!(lists.patch(&refilled, &[5], 4096), Patch::Spans);
         // Built with spans but a region with no room to spare: no slack,
         // and a grow finds no spare slot.
         let mut lists = spanned();
@@ -1299,7 +1366,7 @@ mod tests {
         assert_eq!(lists.ordered_instances(), 200);
         let mut grown = painter.clone();
         grown[7].count = 2;
-        assert!(!lists.patch(&grown, &[7], 4096));
+        assert_eq!(lists.patch(&grown, &[7], 4096), Patch::Spans);
         // An entry whose kind changed belongs to another list.
         let mut lists = spanned();
         assert_eq!(
@@ -1308,8 +1375,64 @@ mod tests {
         );
         let mut swapped = painter.clone();
         swapped[9].slot = 1;
-        assert!(!lists.patch(&swapped, &[9], 4096));
-        assert!(lists.patch(&painter, &[9], 4096), "the same kind patches");
+        assert_eq!(lists.patch(&swapped, &[9], 4096), Patch::Spans);
+        assert_eq!(
+            lists.patch(&painter, &[9], 4096),
+            Patch::Done,
+            "the same kind patches"
+        );
+    }
+
+    #[test]
+    fn segments_near_a_direct_unit_build_exactly() {
+        // Two runs of three in one segment, one-record segments after them
+        // for the room, and 8 the fewest records a unit holds: one run
+        // grown to four (seven) patches; to five (eight, back to back: a
+        // unit) no slack would let a patch take, so the lists build
+        // exactly.
+        let mut pair = vec![run(0, 0, 0, 3), run(0, 0, 3, 3)];
+        pair.extend((1..40).map(|seg| run(seg, 0, 100 * seg, 1)));
+        let mut lists = spanned();
+        assert_eq!(lists.build(&pair, &[0; 41], &[0], 8, 1 << 10, true), Ok(()));
+        let mut grown = pair.clone();
+        grown[1].count = 4;
+        assert_eq!(lists.patch(&grown, &[1], 8), Patch::Done, "seven records");
+        grown[1].count = 5;
+        assert_eq!(lists.patch(&grown, &[1], 8), Patch::Exact);
+        // Built exactly: the unit's segment moving builds exactly again,
+        // another segment's change with spans.
+        assert_eq!(
+            lists.build(&grown, &[0; 41], &[0], 8, 1 << 10, false),
+            Ok(())
+        );
+        let ordered: Vec<_> = lists.items.iter().map(|item| item.ordered).collect();
+        assert_eq!(ordered, [false, true], "the unit, then the list");
+        let mut moved = grown.clone();
+        (moved[0].first, moved[1].first) = (50, 53);
+        assert_eq!(lists.patch(&moved, &[0, 1], 8), Patch::Exact);
+        moved[2].first = 60;
+        assert_eq!(lists.patch(&moved, &[2], 8), Patch::Spans);
+        assert_eq!(lists.patch(&moved, &[2, 1], 8), Patch::Exact);
+        // Built with spans, the unit has no span: moved, it builds
+        // exactly; cut below 8 it breaks, and builds with spans.
+        assert_eq!(
+            lists.build(&grown, &[0; 41], &[0], 8, 1 << 10, true),
+            Ok(())
+        );
+        assert_eq!(lists.patch(&moved, &[0, 1], 8), Patch::Exact);
+        let mut broken = grown.clone();
+        broken[1].count = 4;
+        assert_eq!(lists.patch(&broken, &[1], 8), Patch::Spans);
+        // A patch that fails for want of room checks the entries after
+        // the one that failed: one of them in the unit's segment, it
+        // builds exactly.
+        let mut lists = spanned();
+        assert_eq!(lists.build(&pair, &[0; 41], &[0], 8, 45, true), Ok(()));
+        assert_eq!(lists.spare_slots(), 0, "a region with no room to spare");
+        let mut both = grown.clone();
+        both[2].count = 2;
+        assert_eq!(lists.patch(&both, &[2], 8), Patch::Spans);
+        assert_eq!(lists.patch(&both, &[2, 1], 8), Patch::Exact);
     }
 
     #[test]
