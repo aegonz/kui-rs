@@ -36,9 +36,11 @@ const BUTTON_COLOR: Color = Color::rgb(70, 130, 230);
 /// The bars' colour.
 pub const BAR_COLOR: Color = Color::rgb(90, 200, 120);
 
-/// The chart's cell: how many clicks it has taken.
-pub struct Chart {
-    clicks: Local<u32>,
+kui_core::state! {
+    /// The chart's cell: how many clicks it has taken.
+    pub struct Chart {
+        clicks: Local<u32>,
+    }
 }
 
 /// The button and the chart.
