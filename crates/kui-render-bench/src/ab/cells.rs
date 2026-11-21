@@ -58,6 +58,13 @@
 //!   places down, which it does in two long ones (behind the unnamed
 //!   children, then back). What a parent's re-run costs a child, compare
 //!   included.
+//! - `core/paint_{tick,equal,full}`: a window's phases over the paint
+//!   floor's B1-shaped desk (six charts of 16 chunk segments of 32 bars, a
+//!   grid, a strip and an overlay crosshair), with no renderer. Per frame,
+//!   `tick` moves the tick on (each chart's live chunk re-records, the
+//!   crosshair moves by its origin row), `equal` re-paints every chunk to
+//!   the records it holds (the cutoff writes nothing), and `full` replays
+//!   every segment, origin row and the palette.
 //!
 //! The frames themselves are `kui_core::ab`'s: base's copy of this file is
 //! built against head's `kui-core`, so it names none of the cells' API, and
@@ -72,8 +79,8 @@ use std::hint::black_box;
 use std::sync::Arc;
 
 use kui_core::ab::{
-    CellStore, CellStoreEqual, GridLoad, HitLoad, LayoutLoad, LayoutStep, ReconcileLoad, RowsLoad,
-    TextLoad, TextStep,
+    CellStore, CellStoreEqual, GridLoad, HitLoad, LayoutLoad, LayoutStep, PaintKind, PaintLoad,
+    ReconcileLoad, RowsLoad, TextLoad, TextStep,
 };
 
 use super::compare::WorkloadRun;
@@ -130,8 +137,15 @@ const RECONCILE: [&str; 4] = [
 /// The reconcile workloads' children.
 const SIBLINGS: usize = 10_000;
 
+/// The paint workloads: name and what a frame changes.
+const PAINTS: [(&str, PaintKind); 3] = [
+    ("core/paint_tick", PaintKind::Tick),
+    ("core/paint_equal", PaintKind::Equal),
+    ("core/paint_full", PaintKind::Full),
+];
+
 /// The workloads, in report order.
-pub const NAMES: [&str; 22] = [
+pub const NAMES: [&str; 25] = [
     "core/cell_store",
     "core/cell_store_equal",
     ROWS[0].0,
@@ -154,6 +168,9 @@ pub const NAMES: [&str; 22] = [
     RECONCILE[1],
     RECONCILE[2],
     RECONCILE[3],
+    PAINTS[0].0,
+    PAINTS[1].0,
+    PAINTS[2].0,
 ];
 
 /// Run the workload `name` (one of [`NAMES`]).
@@ -203,6 +220,9 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
         return measure(name, advisory, |k| {
             black_box(load.frame_move_down(k));
         });
+    }
+    if let Some(&(_, kind)) = PAINTS.iter().find(|workload| workload.0 == name) {
+        return paint(name, advisory, kind);
     }
     let &(_, cells, stored) = ROWS
         .iter()
@@ -261,6 +281,14 @@ fn text(name: &str, advisory: bool, step: TextStep) -> WorkloadRun {
         TextStep::Resize => (60, 240),
     };
     measure_for(name, advisory, warmup, frames, |k| {
+        black_box(load.frame(k));
+    })
+}
+
+/// A `core/paint_*` workload: the desk's frames of `kind`.
+fn paint(name: &str, advisory: bool, kind: PaintKind) -> WorkloadRun {
+    let mut load = PaintLoad::new(kind);
+    measure(name, advisory, |k| {
         black_box(load.frame(k));
     })
 }
