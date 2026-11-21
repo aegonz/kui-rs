@@ -370,30 +370,31 @@ fn respread(delta: &mut FrameDelta, frame: u32, count: u32, as_rekeys: bool) {
     }
 }
 
-/// A respread of 2,000 segments a frame, twice the default shell's 1,024
-/// order edits, folds a thousand times into its own list: one entry an
-/// index, no allocation, no overflow. The same keys as order edits (the
-/// positive control) overflow the first fold.
+/// A respread of 2,500 segments a frame, past the default shell's 1,024
+/// order edits and past half its 4,096-entry rekey list, folds a thousand
+/// times into that list: one entry an index, no allocation, no overflow.
+/// The same keys as order edits (the positive control) overflow the
+/// first fold.
 #[test]
 fn respreads_past_the_edit_list_fold_and_allocate_nothing() {
     let mut accumulated = FrameDelta::with_capacity(DeltaCapacity::STARTING);
     let mut frame = FrameDelta::with_capacity(DeltaCapacity::STARTING);
-    respread(&mut accumulated, 0, 2000, true);
+    respread(&mut accumulated, 0, 2500, true);
     let mut reports = Vec::with_capacity(1000);
     let allocations = allocations_during(|| {
         for n in 1..=1000 {
-            respread(&mut frame, n, 2000, true);
+            respread(&mut frame, n, 2500, true);
             reports.push(accumulated.absorb_newer(&frame));
         }
     });
     assert_eq!(allocations, 0, "a respread or its fold allocated");
     let expected = FoldReport {
-        entries: 2000,
+        entries: 2500,
         bytes_copied: 0,
         overflowed: false,
     };
     assert!(reports.iter().all(|r| *r == expected), "{:?}", reports[0]);
-    assert_eq!(accumulated.rekeys().len(), 2000, "one rekey an index");
+    assert_eq!(accumulated.rekeys().len(), 2500, "one rekey an index");
     assert!(accumulated.order_edits().is_empty());
     assert!(
         accumulated.rekeys().iter().all(|r| r.key >> 32 == 1000),

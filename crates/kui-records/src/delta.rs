@@ -508,10 +508,11 @@ impl SlotIndex {
 /// every live glyph slot). Then:
 /// 1. rekeys that keep the order: each applies only if the live
 ///    generation equals its own. No rekey survives in a delta beside a
-///    removal that covers it, so rekeys and removals touch different
-///    segments and either could go first; rekeys go first so that a
-///    segment rekeyed and then re-recorded in one delta reaches its write
-///    with the key the write carries;
+///    removal that covers it, so rekeys and removals write the same keys
+///    in either order; rekeys go first so that a segment rekeyed and then
+///    re-recorded in one delta reaches its write with the key the write
+///    carries. The drawing thread checks that they keep the order once
+///    the rest of the delta is in;
 /// 2. removals: a removal of (index, g) removes whatever is live at that
 ///    index with a generation not newer than g;
 /// 3. segment writes: a write replaces whatever is live at its index;
@@ -780,19 +781,21 @@ impl FrameDelta {
     /// promise against its sorted order, and a delta whose rekeys break it
     /// has them applied as order edits.
     ///
-    /// Like [`Self::set_order_key`], a write of the same id in this delta
-    /// takes the key in place, and an order edit of it does too: the
-    /// segment moves in that delta anyway, so the key goes where the move
-    /// goes. Call it before re-recording a segment; a write after it keeps
-    /// the rekey. A rekey that can match nothing live is dropped.
+    /// A write of the same id in this delta takes the key in place, as
+    /// with [`Self::set_order_key`], and the rekey is kept beside it: the
+    /// rekey applies first, so the write is a rewrite in place when the key
+    /// keeps the order. A write after a rekey keeps the rekey too. An
+    /// order edit of the same id takes the key instead: the segment moves
+    /// in that delta anyway. A rekey that can match nothing live is
+    /// dropped.
     pub fn rekey_keeping_order(&mut self, id: SegmentId, key: u64) {
         let slot = self.index.segment(id.index());
         if slot.write != NONE {
             let write = &mut self.segments[slot.write as usize];
-            if write.id == id {
-                write.order_key = key;
+            if write.id != id {
+                return;
             }
-            return;
+            write.order_key = key;
         }
         if slot.remove != NONE && id.generation() <= self.removed[slot.remove as usize].generation()
         {
@@ -999,6 +1002,16 @@ impl FrameDelta {
     /// without growing.
     pub(crate) fn index_holds(&self, newer: &Self) -> bool {
         self.index.holds(&newer.index)
+    }
+
+    /// Whether folding `newer`'s rekeys here fits the rekey list without
+    /// growing it. The list holds one entry an index, so it never holds
+    /// more than the larger of the two deltas' index bounds, however many
+    /// rekeys both carry.
+    pub(crate) fn rekeys_fit(&self, newer: &Self) -> bool {
+        let room = self.rekeys.capacity();
+        self.rekeys.len() + newer.rekeys.len() <= room
+            || self.index.segment_bound.max(newer.index.segment_bound) <= room
     }
 
     /// Whether `newer`'s slot assignments fit here without growing: it has
@@ -1658,7 +1671,8 @@ mod tests {
         assert_eq!(delta.rekeys(), [edit(1, 0, 6), edit(2, 0, 7)]);
         assert!(delta.order_edits().is_empty() && !delta.is_empty());
         // A write after a rekey keeps it; a rekey after a write is the
-        // write's key, and one of another generation is dropped.
+        // write's key and is kept beside it; one of another generation is
+        // dropped.
         delta.begin_segment(header(1, 0, 6)).finish();
         delta.begin_segment(header(3, 0, 1)).finish();
         delta.rekey_keeping_order(seg(3, 0), 9);
@@ -1671,24 +1685,34 @@ mod tests {
             .collect();
         written.sort_unstable();
         assert_eq!(written, [(1, 6), (3, 9), (6, 1)]);
-        assert_eq!(delta.rekeys(), [edit(1, 0, 6), edit(2, 0, 7)]);
+        assert_eq!(
+            delta.rekeys(),
+            [edit(1, 0, 6), edit(2, 0, 7), edit(3, 0, 9)]
+        );
         // An order edit replaces a rekey; a rekey after an edit is the
         // edit's key.
         delta.set_order_key(seg(2, 0), 8);
-        assert_eq!(delta.rekeys(), [edit(1, 0, 6)]);
+        assert_eq!(delta.rekeys(), [edit(1, 0, 6), edit(3, 0, 9)]);
         delta.rekey_keeping_order(seg(2, 0), 10);
         assert_eq!(delta.order_edits(), [edit(2, 0, 10)]);
-        assert_eq!(delta.rekeys(), [edit(1, 0, 6)]);
+        assert_eq!(delta.rekeys(), [edit(1, 0, 6), edit(3, 0, 9)]);
         // A removal drops a rekey it covers, and a covered rekey is refused.
         delta.rekey_keeping_order(seg(7, 0), 1);
         delta.remove_segment(seg(1, 0));
         delta.rekey_keeping_order(seg(1, 0), 11);
-        assert_eq!(delta.rekeys(), [edit(7, 0, 1)], "the moved entry kept");
+        assert_eq!(
+            delta.rekeys(),
+            [edit(7, 0, 1), edit(3, 0, 9)],
+            "the moved entry kept"
+        );
         // Of two generations, the newer one's entry stands, whichever verb.
         delta.rekey_keeping_order(seg(4, 1), 1);
         delta.rekey_keeping_order(seg(4, 0), 2);
         delta.set_order_key(seg(4, 0), 3);
-        assert_eq!(delta.rekeys(), [edit(7, 0, 1), edit(4, 1, 1)]);
+        assert_eq!(
+            delta.rekeys(),
+            [edit(7, 0, 1), edit(3, 0, 9), edit(4, 1, 1)]
+        );
         delta.set_order_key(seg(5, 0), 3);
         delta.rekey_keeping_order(seg(5, 1), 4);
         delta.set_order_key(seg(8, 1), 3);
@@ -1696,7 +1720,7 @@ mod tests {
         assert_eq!(delta.order_edits(), [edit(2, 0, 10), edit(8, 1, 3)]);
         assert_eq!(
             delta.rekeys(),
-            [edit(7, 0, 1), edit(4, 1, 1), edit(5, 1, 4)]
+            [edit(7, 0, 1), edit(3, 0, 9), edit(4, 1, 1), edit(5, 1, 4)]
         );
         delta.reset();
         assert!(delta.is_empty());

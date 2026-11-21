@@ -783,10 +783,11 @@ impl WindowRenderer {
             store.reset(frame);
             rows.reset();
         }
-        store.apply_rekeys(delta);
+        let rekeyed = store.write_rekeys(delta);
         store.apply_removals(delta, frame);
         let placed = store.place(delta, frame);
         store.apply_order(delta);
+        store.check_rekeys(delta, rekeyed);
         #[cfg(feature = "metrics")]
         {
             report.structure_ns = start.elapsed().as_nanos() as u64;

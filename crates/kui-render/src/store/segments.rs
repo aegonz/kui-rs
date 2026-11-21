@@ -134,10 +134,16 @@ pub(crate) struct Segment {
     pub(crate) parts: [Part; DRAWN.len()],
     /// The segment's first entry in the store's painter list.
     pub(crate) painter: u32,
-    /// Its place in the store's sorted order as the last sort left it;
-    /// read only where that entry still names this index.
+    /// Its place in the store's sorted order as the last sort left it, or
+    /// [`UNSORTED`] once it is removed, moved or placed anew: then that
+    /// entry no longer stands for it until the next sort, even if it moves
+    /// back to the entry's key.
     pub(crate) order_at: u32,
 }
+
+/// [`Segment::order_at`] of a segment removed, moved or placed since the
+/// last sort.
+pub(crate) const UNSORTED: u32 = u32::MAX;
 
 /// The table and its runs.
 #[derive(Debug)]

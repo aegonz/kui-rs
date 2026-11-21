@@ -49,7 +49,7 @@ use budget::{Budget, Transient};
 pub(crate) use resync::Resync;
 pub(crate) use rows::{Rows, compose, map_box, viewport};
 pub(crate) use segments::{NO_CONTAINER, RunInfo};
-use segments::{Part, Place, SegmentTable};
+use segments::{Part, Place, SegmentTable, UNSORTED};
 
 use crate::kinds::{DRAWN, slot};
 use crate::upload::{Fence, Sink};
@@ -410,14 +410,6 @@ fn sort_key(&(layer, key, index): &(Layer, u64, u32)) -> (u8, u64, u32) {
     (layer as u8, key, index)
 }
 
-/// Whether the entry at `at` of the sorted order sorts after the one
-/// before it and before the one after it.
-fn in_order(order: &[(Layer, u64, u32)], at: usize) -> bool {
-    let here = sort_key(&order[at]);
-    (at == 0 || sort_key(&order[at - 1]) < here)
-        && order.get(at + 1).is_none_or(|next| here < sort_key(next))
-}
-
 /// The segment table, each kind's blocks, and the painter list.
 pub(crate) struct Store {
     table: SegmentTable,
@@ -674,6 +666,7 @@ impl Store {
             self.geometry_dirty = true;
             self.table.clear_runs(index);
             self.table.set_live(index, false);
+            self.table.rows_mut()[index].order_at = UNSORTED;
             self.order_dirty = true;
         }
     }
@@ -708,6 +701,7 @@ impl Store {
             let moved = !was_live || segment.key != write.order_key || segment.layer != write.layer;
             if moved {
                 self.order_dirty = true;
+                segment.order_at = UNSORTED;
             }
             segment.generation = write.id.generation();
             segment.key = write.order_key;
@@ -1065,6 +1059,7 @@ impl Store {
     /// checked, and where they drew is noted as damage.
     fn moved_in_order(&mut self, index: usize) {
         self.order_dirty = true;
+        self.table.rows_mut()[index].order_at = UNSORTED;
         Self::vacate(
             &mut self.vacated,
             &mut self.vacated_overflow,
@@ -1084,29 +1079,20 @@ impl Store {
         (segment.live && segment.generation == edit.id.generation()).then_some(index)
     }
 
-    /// Apply a delta's rekeys that keep the order, before anything else of
+    /// Write a delta's rekeys that keep the order, before anything else of
     /// it: each writes the key of the live segment of its generation, in
-    /// the table and in the sorted order, and nothing else. No sort, no
-    /// layering and no damage follow.
-    ///
-    /// The promise is checked against the sorted order, which always sorts
-    /// by its own keys: a sort leaves it so, rekeys that keep the order
-    /// keep it so, and a fallback sorts it again at once. Nothing else
-    /// writes its keys: a segment moved or placed since the last sort is
-    /// laid out again anyway, and its entry, if it has one, keeps the old
-    /// key as a value to compare against. So after this delta's key
-    /// writes the order still sorts exactly when every pair of neighbours
-    /// with a rekeyed segment does, and then no rekeyed segment crossed an
-    /// unmoved one. When a pair is out of order, every rekey of the delta
-    /// is applied as an order edit: an inversion has a rekeyed segment in
-    /// it, though not always one of the pair found.
-    pub(crate) fn apply_rekeys(&mut self, delta: &FrameDelta) {
-        let rekeys = delta.rekeys();
-        if rekeys.is_empty() || self.table.live() == 0 {
-            return;
+    /// the table and in the sorted order, and nothing else. A segment
+    /// rekeyed and then re-recorded with that key is then a rewrite in
+    /// place. How many keys changed: [`Self::check_rekeys`] takes it once
+    /// the delta's removals, writes and order edits are in.
+    pub(crate) fn write_rekeys(&mut self, delta: &FrameDelta) -> u64 {
+        if self.table.live() == 0 {
+            // Nothing to rekey: the store is empty, or a FULL delta just
+            // emptied it.
+            return 0;
         }
         let mut written = 0;
-        for rekey in rekeys {
+        for rekey in delta.rekeys() {
             let Some(index) = self.target(rekey) else {
                 continue;
             };
@@ -1116,19 +1102,48 @@ impl Store {
             }
             segment.key = rekey.key;
             written += 1;
-            if let Some(entry) = self.order.get_mut(segment.order_at as usize)
-                && entry.2 == index as u32
-            {
+            // A segment moved since the last sort has no entry to write
+            // (`UNSORTED` is past the end); it is laid out again anyway.
+            if let Some(entry) = self.order.get_mut(segment.order_at as usize) {
+                debug_assert_eq!(entry.2, index as u32, "order_at names its entry");
                 entry.1 = rekey.key;
             }
         }
+        written
+    }
+
+    /// Check the promise of the rekeys [`Self::write_rekeys`] wrote
+    /// (`written` keys changed), once the rest of the delta is in: no sort,
+    /// no layering and no damage follow when it holds.
+    ///
+    /// An entry of the sorted order is current while its segment has not
+    /// been removed, moved or placed anew since the last sort: the
+    /// segment's `order_at` still points at it. Any other entry is skipped,
+    /// since its segment is laid out again anyway. The mark holds until the
+    /// next sort: a segment moved away and back has an entry that matches
+    /// its key again, but rekeys checked in between were free to cross it.
+    /// So the current entries only shrink between sorts, and they always
+    /// sort by their own keys: a sort leaves them so, only rekeys write
+    /// their keys, rekeys that keep the order keep them so, and a fallback
+    /// marks every segment it rekeyed. They still sort after this delta
+    /// exactly when each rekeyed entry sorts between its nearest current
+    /// neighbours, and then no rekeyed segment crossed one laid out as
+    /// before: a respread across the keys of segments this delta removes
+    /// or moves keeps the order.
+    ///
+    /// When one does not, every rekey of the delta is applied as an order
+    /// edit (marked, laid out again, and sorted with the next refresh): an
+    /// inversion has a rekeyed segment in it, though not always one of the
+    /// pair found.
+    pub(crate) fn check_rekeys(&mut self, delta: &FrameDelta, written: u64) {
+        if written == 0 {
+            return;
+        }
+        let rekeys = delta.rekeys();
         let kept = rekeys.iter().all(|rekey| {
             self.target(rekey).is_none_or(|index| {
                 let at = self.table.rows()[index].order_at as usize;
-                self.order
-                    .get(at)
-                    .is_none_or(|entry| entry.2 != index as u32)
-                    || in_order(&self.order, at)
+                !self.current(at, index) || self.between_current(at)
             })
         });
         if kept {
@@ -1140,8 +1155,35 @@ impl Store {
                     self.moved_in_order(index);
                 }
             }
-            self.sort();
         }
+    }
+
+    /// Whether the sorted order's entry at `at` exists, names `index` (any
+    /// index when `None`), and is current: its segment is live and not
+    /// removed, moved or placed anew since the last sort.
+    fn current(&self, at: usize, index: impl Into<Option<usize>>) -> bool {
+        let Some(&(layer, key, named)) = self.order.get(at) else {
+            return false;
+        };
+        let segment = &self.table.rows()[named as usize];
+        let current = index.into().is_none_or(|index| index == named as usize)
+            && segment.live
+            && segment.order_at == at as u32;
+        debug_assert!(
+            !current || (segment.key, segment.layer) == (key, layer),
+            "a current entry holds its segment's key and layer"
+        );
+        current
+    }
+
+    /// Whether the entry at `at` sorts after the nearest current entry
+    /// before it and before the nearest current entry after it.
+    fn between_current(&self, at: usize) -> bool {
+        let here = sort_key(&self.order[at]);
+        let before = (0..at).rev().find(|&q| self.current(q, None));
+        let after = (at + 1..self.order.len()).find(|&q| self.current(q, None));
+        before.is_none_or(|q| sort_key(&self.order[q]) < here)
+            && after.is_none_or(|q| here < sort_key(&self.order[q]))
     }
 
     /// Bring the painter list up to date: sorted and walked again after a

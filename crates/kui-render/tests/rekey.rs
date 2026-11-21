@@ -28,6 +28,9 @@ struct Scene {
     generations: Vec<u32>,
     live: Vec<bool>,
     palette: Vec<PaletteEntry>,
+    /// A segment moved away, to come back to its old key in a later frame:
+    /// its index, that key and its generation.
+    away: Option<(usize, u64, u32)>,
 }
 
 impl Scene {
@@ -45,6 +48,7 @@ impl Scene {
             palette: (0..PALETTE)
                 .map(|_| PaletteEntry::from_color(color(rng)))
                 .collect(),
+            away: None,
         };
         for index in 0..segments {
             scene.repaint(rng, index);
@@ -145,6 +149,15 @@ impl Scene {
     /// Rekeys come before the frame's writes, as paint makes them.
     fn edit(&mut self, rng: &mut Rng, delta: &mut FrameDelta) {
         let segments = self.quads.len() as u64;
+        if let Some((index, old, generation)) = self.away
+            && rng.below(3) == 0
+        {
+            self.away = None;
+            if self.live[index] && self.generations[index] == generation && !self.key_taken(old) {
+                self.keys[index] = old;
+                delta.set_order_key(self.id(index), old);
+            }
+        }
         let live = self.sorted().len();
         if rng.below(2) == 0 && live > 0 {
             let from = rng.below(live as u64) as usize;
@@ -212,6 +225,14 @@ impl Scene {
                 delta
                     .write_palette(slot as u16, &self.palette[slot..=slot])
                     .expect("fits");
+            }
+            11 if self.live[index] && self.away.is_none() => {
+                // Moved away now, and back to its old key a few frames on:
+                // respreads in between may cross that key, and the drawing
+                // thread may apply both with no sort between them.
+                self.away = Some((index, self.keys[index], self.generations[index]));
+                self.keys[index] = (u64::MAX >> 2) + index as u64;
+                delta.set_order_key(self.id(index), self.keys[index]);
             }
             _ => {}
         }
@@ -423,11 +444,124 @@ fn rekeys_that_break_the_order_draw_as_moves() {
     check(&mut window, &scene, "a move back over a respread");
 }
 
+/// Two applies with no render between them, so no sort. The first moves
+/// segment 1 away and respreads segment 2 across its old key, which keeps
+/// the order. The second moves segment 1 back to that key and rekeys
+/// segment 0 past segment 2. Segment 1's entry matches its key again, but
+/// segment 2 crossed it, so it stays skipped until a sort and the second
+/// rekey falls back. Segments 0 and 2 overlap and segment 1 overlaps
+/// neither. A frame that sorts lays every layering group out again, so
+/// today the pixels match even when the fallback is missed: the count
+/// shows the miss. What a miss leaves out is the stale runs and vacated
+/// footprints that damage reads.
+#[test]
+fn a_move_back_between_two_applies_is_checked_as_moved() {
+    let shared = common::shared();
+    let mut rng = Rng(0x1405_7b7e_f767_814f);
+    let mut scene = Scene::new(&mut rng, 3);
+    scene.keys = vec![SPACING, 2 * SPACING, 3 * SPACING];
+    let fill = |r, g, b| Paint::Literal(Color::rgba(r, g, b, 160));
+    let corner = [4.0, 4.0, WIDTH as f32 / 2.0, HEIGHT as f32 / 2.0];
+    let far = [
+        WIDTH as f32 / 2.0 + 8.0,
+        HEIGHT as f32 / 2.0 + 8.0,
+        WIDTH as f32 - 4.0,
+        HEIGHT as f32 - 4.0,
+    ];
+    scene.quads[0] = vec![QuadRec::new(corner, fill(220, 40, 40), RowIndex::ZERO)];
+    scene.quads[1] = vec![QuadRec::new(far, fill(40, 220, 40), RowIndex::ZERO)];
+    scene.quads[2] = vec![QuadRec::new(corner, fill(40, 40, 220), RowIndex::ZERO)];
+    let (mut window, target) = new_window();
+    window.apply(&scene.full());
+    window.render_full(&target);
+
+    let mut delta = FrameDelta::new();
+    scene.keys[1] = u64::MAX >> 2;
+    delta.set_order_key(scene.id(1), scene.keys[1]);
+    scene.keys[2] = SPACING + 10;
+    delta.rekey_keeping_order(scene.id(2), scene.keys[2]);
+    window.apply(&delta);
+    assert_eq!(
+        window.counters().store.rekey_fallbacks,
+        0,
+        "a respread across a key moved away keeps the order"
+    );
+    let mut delta = FrameDelta::new();
+    scene.keys[1] = 2 * SPACING;
+    delta.set_order_key(scene.id(1), scene.keys[1]);
+    scene.keys[0] = SPACING + 20;
+    delta.rekey_keeping_order(scene.id(0), scene.keys[0]);
+    window.apply(&delta);
+    window.render_full(&target);
+    assert_eq!(
+        differing(&target.read_pixels(&shared), &fresh(&scene)),
+        0,
+        "segment 0 draws over segment 2"
+    );
+    assert_eq!(window.counters().store.rekey_fallbacks, 1);
+}
+
+/// A list scrolled one segment a frame: the first segment in painter's
+/// order is removed and a new one written past the last, and every third
+/// frame the first eight segments are respread from key 0, across the
+/// removed segment's old key, as the draw-order labels respread after a
+/// removal at the top. Removals do not count against the rekeys: no frame
+/// falls back, and every frame draws what a new window draws.
+#[test]
+fn a_scrolled_list_respreads_with_key_writes_only() {
+    let shared = common::shared();
+    let mut rng = Rng(0x0bad_5eed_1234_5678);
+    let mut scene = Scene::new(&mut rng, 40);
+    let (mut window, target) = new_window();
+    let (mut reference, reference_target) = new_window();
+    window.apply(&scene.full());
+    let mut respreads = 0;
+    for frame in 1..=300u32 {
+        let mut delta = FrameDelta::new();
+        let order = scene.sorted();
+        let (top, last) = (order[0], order[order.len() - 1]);
+        if frame % 3 == 0 {
+            // The labels respread first, over the keys the top row had.
+            scene.live[top] = false;
+            let rekeyed = scene.respread(&mut delta, 0, 8);
+            scene.live[top] = true;
+            respreads += u32::from(!rekeyed.is_empty());
+        }
+        delta.remove_segment(scene.id(top));
+        scene.generations[top] += 1;
+        scene.keys[top] = scene.keys[last] + SPACING;
+        scene.repaint(&mut rng, top);
+        scene.write(&mut delta, top);
+        window.apply(&delta);
+        window.render_full(&target);
+        reference.apply(&scene.full());
+        reference.render_full(&reference_target);
+        let differ = differing(
+            &target.read_pixels(&shared),
+            &reference_target.read_pixels(&shared),
+        );
+        assert_eq!(differ, 0, "frame {frame}: {differ} pixels differ");
+    }
+    let store = window.counters().store;
+    eprintln!(
+        "scroll: 300 frames, {respreads} respreads, {} keys written, {} fallbacks, {} sorts",
+        store.rekeys, store.rekey_fallbacks, store.sorts
+    );
+    assert_eq!(respreads, 100);
+    assert!(store.rekeys >= 700, "the respreads wrote keys: {store:?}");
+    assert_eq!(
+        store.rekey_fallbacks, 0,
+        "no respread crossed an unmoved segment"
+    );
+}
+
 /// Two thousand frames of random respreads, moves, moves back over
 /// respreads, bad rekeys, rewrites, removals and remounts, some frames
-/// folded together before they apply, now and then a FULL delta: every
-/// frame draws what a new window draws. Both the key-write path and the
-/// fallback run, and the key-write path takes most frames with rekeys.
+/// folded together before they apply, now and then a FULL delta, and one
+/// frame in three applied with no render (no sort runs between its apply
+/// and the next): every rendered frame draws what a new window draws.
+/// Both the key-write path and the fallback run, and the key-write path
+/// takes most frames with rekeys.
 #[test]
 fn random_rekeys_draw_what_a_new_window_draws() {
     const FRAMES: u32 = 2000;
@@ -441,7 +575,7 @@ fn random_rekeys_draw_what_a_new_window_draws() {
     let mut accumulated = FrameDelta::with_capacity(DeltaCapacity::STARTING);
     let mut newer = FrameDelta::with_capacity(DeltaCapacity::STARTING);
     let mut full;
-    let (mut folds, mut fulls, mut rekeyed_frames) = (0u32, 0u32, 0u32);
+    let (mut folds, mut fulls, mut rekeyed_frames, mut unrendered) = (0u32, 0u32, 0u32, 0u32);
     for frame in 1..=FRAMES {
         let delta = if rng.below(100) == 0 {
             fulls += 1;
@@ -462,6 +596,10 @@ fn random_rekeys_draw_what_a_new_window_draws() {
         };
         rekeyed_frames += u32::from(!delta.rekeys().is_empty());
         window.apply(delta);
+        if rng.below(3) == 0 {
+            unrendered += 1;
+            continue;
+        }
         window.render_full(&target);
         reference.apply(&scene.full());
         reference.render_full(&reference_target);
@@ -474,10 +612,11 @@ fn random_rekeys_draw_what_a_new_window_draws() {
     let store = window.counters().store;
     eprintln!(
         "rekeys: {FRAMES} frames, {rekeyed_frames} with rekeys, {} keys written, {} fallbacks, \
-         {folds} folds, {fulls} FULL, {} sorts",
+         {folds} folds, {fulls} FULL, {unrendered} not rendered, {} sorts",
         store.rekeys, store.rekey_fallbacks, store.sorts
     );
     assert!(folds > 500 && fulls > 5, "the folds and FULL deltas ran");
+    assert!(unrendered > 500, "applies with no sort between them ran");
     assert!(store.rekey_fallbacks > 50, "the fallback ran");
     assert!(
         u64::from(rekeyed_frames) > 2 * store.rekey_fallbacks,
