@@ -36,7 +36,7 @@
 use std::ops::Deref;
 use std::sync::atomic::AtomicU64 as StdAtomicU64;
 
-use super::changed::{CellId, Changes};
+use super::changed::{CellId, Changes, InWindow};
 use super::marks::{CellMarks, Sub, SubscribeError, new_marks};
 use super::sync::{Arc, AtomicU64, ConstPtr, Ordering, UnsafeCell, yield_now};
 
@@ -136,6 +136,7 @@ pub struct Shared<T> {
     pub(crate) inner: Arc<Inner<T>>,
     /// The window's subscription, for a cell made for several windows.
     sub: Option<Sub>,
+    at: InWindow,
 }
 
 /// The one writer of a [`Shared`].
@@ -193,7 +194,8 @@ impl<T: Send + Sync> Shared<T> {
             inner: Arc::clone(&inner),
             current: 0,
         };
-        (Self { inner, sub }, tx)
+        let at = InWindow::new(inner.marks.window(sub.as_ref()), Arc::as_ptr(&inner).addr());
+        (Self { inner, sub, at }, tx)
     }
 
     /// This cell in `changes`' window: its own handle, with its own id
@@ -206,9 +208,11 @@ impl<T: Send + Sync> Shared<T> {
     /// When the cell was made for one window, every slot is taken, or the
     /// window's change set is full.
     pub fn subscribe(&self, changes: &Changes) -> Result<Self, SubscribeError> {
+        let sub = self.inner.marks.subscribe(changes)?;
         Ok(Self {
             inner: Arc::clone(&self.inner),
-            sub: Some(self.inner.marks.subscribe(changes)?),
+            at: InWindow::new((sub.changes(), sub.id()), self.at.cell),
+            sub: Some(sub),
         })
     }
 
@@ -243,12 +247,12 @@ impl<T: Send + Sync> Shared<T> {
 impl<T> Shared<T> {
     /// The cell's bit in this handle's window's [`Changes`].
     pub fn id(&self) -> CellId {
-        self.window().1
+        self.at.id
     }
 
     /// This handle's window and the cell's id there.
-    pub(crate) fn window(&self) -> (&Changes, CellId) {
-        self.inner.marks.window(self.sub.as_ref())
+    pub(crate) const fn at(&self) -> InWindow {
+        self.at
     }
 }
 
@@ -257,6 +261,7 @@ impl<T> Clone for Shared<T> {
         Self {
             inner: Arc::clone(&self.inner),
             sub: self.sub.clone(),
+            at: self.at,
         }
     }
 }
