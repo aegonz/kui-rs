@@ -160,12 +160,14 @@ fn clean_floor_control() {
     });
 }
 
-/// The allocation floor's state: what Measure writes, what Paint writes
-/// back, and what the inbox feeds.
-struct Wide {
-    size: Local<u64>,
-    echo: Local<u64>,
-    fed: Local<u64>,
+kui_core::state! {
+    /// The allocation floor's state: what Measure writes, what Paint
+    /// writes back, and what the inbox feeds.
+    struct Wide {
+        size: Local<u64>,
+        echo: Local<u64>,
+        fed: Local<u64>,
+    }
 }
 
 /// A node of the allocation floor's scene, by its part.

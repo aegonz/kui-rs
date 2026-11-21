@@ -10,7 +10,7 @@ use kui_records::FrameDelta;
 use super::edges::Fwd;
 use super::lane::Lane;
 use super::measure::{self, Entry, Nest};
-use super::state::States;
+use super::state::{State, States};
 use super::{Body, StateId, Tree};
 use crate::cells::{Latest, Local, Rows, Shared, Words};
 use crate::layout::{Constraints, ParentData, Size, snap};
@@ -164,13 +164,52 @@ impl Log {
 /// let (price, _tx) = Latest::new(phases.changes(), 1.5_f64);
 /// assert_eq!(price.get(&phases.lease()), 1.5);
 /// ```
+///
+/// A state is read only when it is a [`crate::state!`] struct, whose
+/// fields are all cells (F-S0-2), so a plain field cannot be read through
+/// it untracked:
+///
+/// ```compile_fail,E0277
+/// # use kui_core::phase::{Body, PaintCx, Rd, StateId, lane::Paint};
+/// struct Plain { last: u64 }
+/// struct Tag { st: StateId<Plain>, shown: u64 }
+/// impl Body for Tag {
+///     fn paint(&mut self, rd: &Rd<'_, Paint>, _cx: &mut PaintCx<'_>) {
+///         self.shown = rd.state(self.st).last;
+///     }
+/// }
+/// ```
+///
+/// The twin declares it with `state!` and reads its cell:
+///
+/// ```
+/// # use kui_core::cells::Local;
+/// # use kui_core::phase::{Body, PaintCx, Rd, StateId, lane::Paint};
+/// kui_core::state! { struct Tracked { last: Local<u64> } }
+/// struct Tag { st: StateId<Tracked>, shown: u64 }
+/// impl Body for Tag {
+///     fn paint(&mut self, rd: &Rd<'_, Paint>, _cx: &mut PaintCx<'_>) {
+///         self.shown = *rd.local(&rd.state(self.st).last);
+///     }
+/// }
+/// ```
 pub struct Rd<'f, L: Lane> {
     rows: &'f Rows,
     states: &'f States,
     prev: &'f [Fwd],
     log: &'f Log,
     node: NodeId,
+    /// A keyed child's props and the lanes that read them (`Bound`).
+    props: Option<Props<'f>>,
     lane: PhantomData<fn() -> L>,
+}
+
+/// A keyed child's props, as its lanes read them: the value, and the mask
+/// of the lanes whose last run read it.
+#[derive(Clone, Copy)]
+pub(crate) struct Props<'f> {
+    value: &'f dyn Any,
+    mask: &'f Cell<u8>,
 }
 
 impl<'f, L: Lane> Rd<'f, L> {
@@ -187,6 +226,22 @@ impl<'f, L: Lane> Rd<'f, L> {
             prev,
             log,
             node,
+            props: None,
+            lane: PhantomData,
+        }
+    }
+
+    /// This reader with a keyed child's props: its reads go to the same
+    /// log, and [`Self::props`] reads `value` and sets this lane's bit in
+    /// `mask`.
+    pub(crate) fn with_props<'a>(&'a self, value: &'a dyn Any, mask: &'a Cell<u8>) -> Rd<'a, L> {
+        Rd {
+            rows: self.rows,
+            states: self.states,
+            prev: self.prev,
+            log: self.log,
+            node: self.node,
+            props: Some(Props { value, mask }),
             lane: PhantomData,
         }
     }
@@ -239,12 +294,41 @@ impl<'f, L: Lane> Rd<'f, L> {
         self.rows.shared(cell)
     }
 
-    /// The state `id`, to read its cells through: no edge of its own.
+    /// The node's props: what its parent's reconcile bound it to
+    /// ([`super::Kids::child`]). The read joins `L` to the node's props
+    /// mask, so an unequal rebind re-runs this lane, and only the lanes
+    /// whose last run read them; it records no edge.
+    ///
+    /// # Panics
+    ///
+    /// When the node was not made by a reconcile, or its props are not a
+    /// `P`.
+    pub fn props<P: 'static>(&self) -> &'f P {
+        let Some(props) = self.props else {
+            panic!(
+                "{} read the props of {:?}, which a reconcile did not make",
+                L::NAME,
+                self.node
+            );
+        };
+        props.mask.set(props.mask.get() | 1 << L::BIT);
+        props.value.downcast_ref().unwrap_or_else(|| {
+            panic!(
+                "{} read the props of {:?} as {}, which they are not",
+                L::NAME,
+                self.node,
+                std::any::type_name::<P>()
+            )
+        })
+    }
+
+    /// The state `id`, to read its cells through: no edge of its own. Only
+    /// a [`crate::state!`] struct is read, so every field is a cell.
     ///
     /// # Panics
     ///
     /// When the state was removed.
-    pub fn state<S: Send + 'static>(&self, id: StateId<S>) -> &'f S {
+    pub fn state<S: State>(&self, id: StateId<S>) -> &'f S {
         self.states
             .get(id)
             .unwrap_or_else(|| panic!("{} read state {id:?}, which was removed", L::NAME))

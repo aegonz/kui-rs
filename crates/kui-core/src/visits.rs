@@ -14,7 +14,9 @@
 //! answered (`layout_hits`) and the children placed (`placements`), and
 //! input's: the inputs dispatched (`dispatches`), the hit tests run
 //! (`hit_tests`), the nodes and index boxes they tested (`hit_nodes`) and
-//! the leaves the hit indexes' upkeep wrote (`index_leaves`).
+//! the leaves the hit indexes' upkeep wrote (`index_leaves`), and a keyed
+//! reconcile's: the props it compared (`compares`) and the rebinds it
+//! found equal and skipped (`skips`).
 
 #![forbid(unsafe_code)]
 
@@ -37,6 +39,8 @@ pub struct Visits {
     hit_tests: u64,
     hit_nodes: u64,
     index_leaves: u64,
+    compares: u64,
+    skips: u64,
 }
 
 impl Visits {
@@ -53,6 +57,8 @@ impl Visits {
         hit_tests: 0,
         hit_nodes: 0,
         index_leaves: 0,
+        compares: 0,
+        skips: 0,
     };
 
     /// One node visited for lane `lane`: bit `lane` of [`LaneBits`]. A
@@ -132,6 +138,28 @@ impl Visits {
     #[inline]
     pub const fn index_leaf(&mut self) {
         self.index_leaves += 1;
+    }
+
+    /// One child's props compared by a reconcile.
+    #[inline]
+    pub const fn compare(&mut self) {
+        self.compares += 1;
+    }
+
+    /// One rebind found equal: nothing at the child or below it runs.
+    #[inline]
+    pub const fn skip(&mut self) {
+        self.skips += 1;
+    }
+
+    /// Props a reconcile compared (not in [`Self::total`]).
+    pub const fn compares(&self) -> u64 {
+        self.compares
+    }
+
+    /// Equal rebinds a reconcile skipped (not in [`Self::total`]).
+    pub const fn skips(&self) -> u64 {
+        self.skips
     }
 
     /// Inputs dispatched (not in [`Self::total`]).
@@ -216,6 +244,8 @@ impl Visits {
             hit_tests: self.hit_tests - before.hit_tests,
             hit_nodes: self.hit_nodes - before.hit_nodes,
             index_leaves: self.index_leaves - before.index_leaves,
+            compares: self.compares - before.compares,
+            skips: self.skips - before.skips,
         }
     }
 
@@ -234,6 +264,8 @@ impl Visits {
             hit_tests: self.hit_tests + other.hit_tests,
             hit_nodes: self.hit_nodes + other.hit_nodes,
             index_leaves: self.index_leaves + other.index_leaves,
+            compares: self.compares + other.compares,
+            skips: self.skips + other.skips,
         }
     }
 }
@@ -276,15 +308,20 @@ mod tests {
             ),
             (1, 1, 2, 1)
         );
+        visits.compare();
+        visits.compare();
+        visits.skip();
+        assert_eq!((visits.compares(), visits.skips()), (2, 1));
         assert_eq!(
             visits.total(),
             8,
-            "edges, layout's per-child costs and input's are counted apart"
+            "edges, layout's per-child costs, input's and a reconcile's are counted apart"
         );
         let before = visits;
         visits.node(3);
+        visits.compare();
         let step = visits.since(before);
-        assert_eq!((step.lane(3), step.total()), (1, 1));
+        assert_eq!((step.lane(3), step.total(), step.compares()), (1, 1, 1));
         assert_eq!(before.plus(step), visits);
     }
 

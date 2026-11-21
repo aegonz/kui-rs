@@ -10,10 +10,12 @@ use kui_records::DeltaCapacity;
 use super::*;
 use crate::cells::Local;
 
-/// What the test nodes read: wanted sizes and switches.
-struct Wants {
-    sizes: Vec<Local<(f32, f32)>>,
-    flags: Vec<Local<bool>>,
+crate::state! {
+    /// What the test nodes read: wanted sizes and switches.
+    struct Wants {
+        sizes: Box<[Local<(f32, f32)>]>,
+        flags: Box<[Local<bool>]>,
+    }
 }
 
 /// How a [`Boxy`] constrains its children.

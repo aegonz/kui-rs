@@ -33,6 +33,11 @@
 //!   the frame lays the new tile out, and the re-test after the present
 //!   extends the index by its leaf. It measures 240 frames after 60, since
 //!   each frame measures and places the column's 100,000 children again.
+//! - `core/reconcile_10k_{equal,one}`: a root that reconciles 10,000 keyed
+//!   children, each bound to a `u64` its Paint reads. Per frame the root's
+//!   Build re-runs and compares every child: all equal (each skipped), or
+//!   one unequal, whose Paint alone re-runs. What a parent's re-run costs
+//!   a child, compare included.
 //!
 //! The frames themselves are `kui_core::ab`'s: base's copy of this file is
 //! built against head's `kui-core`, so it names none of the cells' API, and
@@ -45,7 +50,9 @@
 
 use std::hint::black_box;
 
-use kui_core::ab::{CellStore, CellStoreEqual, HitLoad, LayoutLoad, LayoutStep, RowsLoad};
+use kui_core::ab::{
+    CellStore, CellStoreEqual, HitLoad, LayoutLoad, LayoutStep, ReconcileLoad, RowsLoad,
+};
 
 use super::compare::WorkloadRun;
 use super::measure::{Mark, Tally};
@@ -75,8 +82,13 @@ const LAYOUT: [(&str, LayoutStep); 2] = [
 /// The hit-test workloads.
 const HITS: [&str; 3] = ["core/pointer_1k", "core/hit_100k", "core/hit_100k_append"];
 
+/// The reconcile workloads: all children equal, then one unequal.
+const RECONCILE: [&str; 2] = ["core/reconcile_10k_equal", "core/reconcile_10k_one"];
+/// The reconcile workloads' children.
+const SIBLINGS: usize = 10_000;
+
 /// The workloads, in report order.
-pub const NAMES: [&str; 13] = [
+pub const NAMES: [&str; 15] = [
     "core/cell_store",
     "core/cell_store_equal",
     ROWS[0].0,
@@ -90,6 +102,8 @@ pub const NAMES: [&str; 13] = [
     HITS[0],
     HITS[1],
     HITS[2],
+    RECONCILE[0],
+    RECONCILE[1],
 ];
 
 /// Run the workload `name` (one of [`NAMES`]).
@@ -109,6 +123,18 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     }
     if HITS.contains(&name) {
         return hits(name, advisory);
+    }
+    if name == RECONCILE[0] {
+        let mut load = ReconcileLoad::new(SIBLINGS);
+        return measure(name, advisory, |_| {
+            black_box(load.frame_equal());
+        });
+    }
+    if name == RECONCILE[1] {
+        let mut load = ReconcileLoad::new(SIBLINGS);
+        return measure(name, advisory, |k| {
+            black_box(load.frame_one(k));
+        });
     }
     let &(_, cells, stored) = ROWS
         .iter()

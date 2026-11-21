@@ -10,7 +10,8 @@ use crate::phase::{Lease, Marks};
 /// `Rd`, which records the reader; an edit pushes the id onto the window's
 /// [`Marks`], and the next propagation marks the readers. Outside the
 /// phases, [`Self::get`] reads it untracked with the window's [`Lease`].
-#[derive(Debug)]
+/// Its `Debug` prints its source id only: printing the value would read it
+/// untracked.
 pub struct Local<T> {
     value: T,
     src: u32,
@@ -68,9 +69,26 @@ impl<T> Local<T> {
     }
 }
 
+impl<T> std::fmt::Debug for Local<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Local")
+            .field("src", &self.src)
+            .finish_non_exhaustive()
+    }
+}
+
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
+
+    /// A local's `Debug` names its id, never its value (F13).
+    #[test]
+    fn debug_prints_the_id_only() {
+        let secret = Local::tracked(String::from("secret"), 41);
+        let shown = format!("{secret:?}");
+        assert_eq!(shown, "Local { src: 41, .. }");
+        assert!(!shown.contains("secret"));
+    }
 
     #[test]
     fn edits_mark_and_equal_sets_do_not() {

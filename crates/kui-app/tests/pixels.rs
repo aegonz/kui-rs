@@ -23,9 +23,11 @@ static ALLOC: Counting = Counting::tagged(current_index);
 
 const TILES: usize = 4;
 
-/// The tile a click chose (`u32::MAX`: none).
-struct Clicked {
-    tile: Local<u32>,
+kui_core::state! {
+    /// The tile a click chose (`u32::MAX`: none).
+    struct Clicked {
+        tile: Local<u32>,
+    }
 }
 
 /// A clicked tile's colour.

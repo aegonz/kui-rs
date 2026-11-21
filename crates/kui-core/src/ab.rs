@@ -16,8 +16,11 @@ use crate::inbox::{Budget, Inbox, InboxTx, Overflow};
 use crate::input::{Input, Pending, Point, Stamp};
 use crate::layout::{Constraints, Flex, ParentData, Size};
 use crate::node::{MountSpec, NodeFlags, NodeId, NodeKind};
-use crate::phase::{Body, Config, Marks, MeasureCx, Phases, PlaceCx, Rd, StateId, lane};
+use crate::phase::{
+    Body, BuildCx, Config, Marks, MeasureCx, PaintCx, Phases, PlaceCx, Rd, StateId, lane,
+};
 use crate::slots::At;
+use crate::visits::Visits;
 
 /// Ticks pushed and drained per [`CellStore`] frame.
 const BURST: u64 = 64;
@@ -274,9 +277,11 @@ const ROWS: usize = 32;
 /// Each row's children: a flex leaf first, then fixed bars.
 const BARS: usize = 31;
 
-/// The toggled bar's width.
-struct Width {
-    width: Local<f32>,
+crate::state! {
+    /// The toggled bar's width.
+    struct Width {
+        width: Local<f32>,
+    }
 }
 
 /// A bar `width` wide (the toggled one: its state's width), 12 tall,
@@ -462,6 +467,77 @@ impl Body for Board {
     }
 }
 
+crate::state! {
+    /// [`ReconcileLoad`]'s state.
+    struct Siblings {
+        /// The children's keys, in order.
+        order: Local<Vec<u64>>,
+        /// Each key's props, by key.
+        props: Local<Vec<u64>>,
+        /// Read by the list's Build alone: a re-run that changes no child.
+        tick: Local<u64>,
+        /// Read in Paint by key 0's child: a source of its own.
+        own: Local<u64>,
+    }
+}
+
+/// [`ReconcileLoad`]'s root: its Build names one child a key, in order,
+/// bound to the key's props.
+struct SiblingList {
+    st: Option<StateId<Siblings>>,
+}
+
+impl Body for SiblingList {
+    fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let Some(st) = self.st else {
+            return;
+        };
+        let siblings = rd.state(st);
+        rd.local(&siblings.tick);
+        let props = rd.local(&siblings.props);
+        let order = rd.local(&siblings.order);
+        cx.children(|kids| {
+            for &key in order {
+                kids.child(key, props[key as usize], || Sibling::new(st, key))
+                    .expect("the table holds every sibling");
+            }
+        });
+    }
+}
+
+/// A child: its Paint reads its props; key 0's also reads
+/// [`Siblings::own`], and its Build keeps one grandchild.
+struct Sibling {
+    st: StateId<Siblings>,
+    key: u64,
+    seen: u64,
+}
+
+impl Sibling {
+    const fn new(st: StateId<Siblings>, key: u64) -> Self {
+        Self { st, key, seen: 0 }
+    }
+}
+
+impl Body for Sibling {
+    fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        if self.key == 0 {
+            let st = self.st;
+            cx.children(|kids| {
+                kids.child(0, 0_u64, || Sibling::new(st, u64::MAX))
+                    .expect("the table holds the grandchild");
+            });
+        }
+    }
+
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, _cx: &mut PaintCx<'_>) {
+        self.seen = *rd.props::<u64>();
+        if self.key == 0 {
+            self.seen = self.seen.wrapping_add(*rd.local(&rd.state(self.st).own));
+        }
+    }
+}
+
 /// `core/pointer_1k`'s, `core/hit_100k`'s and `core/hit_100k_append`'s
 /// window and frame.
 ///
@@ -583,10 +659,161 @@ impl HitLoad {
     }
 }
 
+/// `core/reconcile_*`'s window and frames, and the reconcile bars'
+/// (`tests/reconcile_bars.rs`).
+///
+/// A root whose Build reconciles `children` keyed children, each bound to
+/// a `u64` of props its Paint reads. Key 0's child also reads a source of
+/// its own in Paint and keeps one grandchild. A write stages a change and
+/// [`Self::frame`] runs the window's frame: a [`Self::tick`] re-runs the
+/// root with every child equal, a [`Self::bump`] makes one child's props
+/// unequal, a [`Self::move_child`] reorders one child, and
+/// [`Self::set_own`] reaches key 0's child without the root.
+pub struct ReconcileLoad {
+    phases: Phases,
+    delta: FrameDelta,
+    st: StateId<Siblings>,
+    children: usize,
+}
+
+impl ReconcileLoad {
+    /// The window, past its first frame.
+    ///
+    /// # Panics
+    ///
+    /// When `children` is 0.
+    #[must_use]
+    pub fn new(children: usize) -> Self {
+        assert!(children > 0, "a reconcile load has a child");
+        let config = Config {
+            nodes: children + 8,
+            rows: 64,
+            ..Config::default()
+        };
+        let mut phases = Phases::new(config, || {}, SiblingList { st: None });
+        let mut lease = phases.lease();
+        let keys = 0..children as u64;
+        let st = lease.insert_state(|cx| Siblings {
+            order: cx.local(keys.clone().collect()),
+            props: cx.local(keys.collect()),
+            tick: cx.local(0),
+            own: cx.local(0),
+        });
+        let root = lease.root();
+        lease
+            .body_mut::<SiblingList>(root)
+            .expect("the list is the root")
+            .st = Some(st);
+        let mut load = Self {
+            phases,
+            delta: FrameDelta::with_capacity(DeltaCapacity::STARTING),
+            st,
+            children,
+        };
+        load.frame();
+        load
+    }
+
+    /// Stage a re-run of the root that changes no child.
+    pub fn tick(&mut self) {
+        self.write(|siblings, marks| siblings.tick.edit(marks, |tick| *tick += 1));
+    }
+
+    /// Stage one more on `key`'s props.
+    pub fn bump(&mut self, key: u64) {
+        self.write(|siblings, marks| siblings.props.edit(marks, |props| props[key as usize] += 1));
+    }
+
+    /// Stage a move of the child at `from` to `to`, places in the order.
+    pub fn move_child(&mut self, from: usize, to: usize) {
+        self.write(|siblings, marks| {
+            siblings.order.edit(marks, |order| {
+                let key = order.remove(from);
+                order.insert(to, key);
+            });
+        });
+    }
+
+    /// Stage `value` for key 0's own source.
+    pub fn set_own(&mut self, value: u64) {
+        self.write(|siblings, marks| {
+            siblings.own.set(marks, value);
+        });
+    }
+
+    fn write(&mut self, write: impl FnOnce(&mut Siblings, &mut Marks)) {
+        let st = self.st;
+        self.phases.lease().update(st, write);
+    }
+
+    /// Run the window's frame: what it visited.
+    pub fn frame(&mut self) -> Visits {
+        let before = self.phases.visits();
+        self.phases.frame(false, &mut self.delta);
+        self.delta.reset();
+        self.phases.visits().since(before)
+    }
+
+    /// `core/reconcile_equal`'s frame: a tick. Returns what it visited,
+    /// folded.
+    #[inline]
+    pub fn frame_equal(&mut self) -> u64 {
+        self.tick();
+        fold(self.frame())
+    }
+
+    /// `core/reconcile_one`'s frame `k`: a bump of key `k` (mod the
+    /// children). Returns what it visited, folded.
+    #[inline]
+    pub fn frame_one(&mut self, k: u64) -> u64 {
+        self.bump(k % self.children as u64);
+        fold(self.frame())
+    }
+
+    /// Index builds so far.
+    #[must_use]
+    pub const fn index_builds(&self) -> u64 {
+        self.phases.index_builds()
+    }
+
+    /// What `key`'s child's last Paint read, if it is mounted: a walk
+    /// over the children, for tests.
+    #[must_use]
+    pub fn seen(&self, key: u64) -> Option<u64> {
+        let root = self.phases.root();
+        self.phases
+            .nodes()
+            .children(root)?
+            .iter()
+            .filter_map(|node| self.phases.body::<Sibling>(node))
+            .find(|sibling| sibling.key == key)
+            .map(|sibling| sibling.seen)
+    }
+
+    /// The children's keys, in table order, for tests.
+    #[must_use]
+    pub fn keys(&self) -> Vec<u64> {
+        let root = self.phases.root();
+        let children = self.phases.nodes().children(root);
+        children
+            .into_iter()
+            .flatten()
+            .filter_map(|node| self.phases.body::<Sibling>(node))
+            .map(|sibling| sibling.key)
+            .collect()
+    }
+}
+
+/// A frame's visits in one word, for `black_box`.
+fn fold(visits: Visits) -> u64 {
+    visits.total() + (visits.compares() << 20) + (visits.skips() << 40)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        BURST, CellStore, CellStoreEqual, EQUAL, HitLoad, LayoutLoad, LayoutStep, RowsLoad,
+        BURST, CellStore, CellStoreEqual, EQUAL, HitLoad, LayoutLoad, LayoutStep, ReconcileLoad,
+        RowsLoad,
     };
     use crate::phase::{MEASURE, PLACE};
 
@@ -693,5 +920,39 @@ mod tests {
                 assert_eq!(load.frame(k), 1 + shows, "frame {k}");
             }
         }
+    }
+
+    /// An equal frame re-runs the root alone and compares every child,
+    /// all equal; a bump re-runs the root and the one child's Paint, which
+    /// sees the new props.
+    #[test]
+    fn reconcile_load_skips_equal_children() {
+        let mut load = ReconcileLoad::new(64);
+        for _ in 0..3 {
+            load.tick();
+            let step = load.frame();
+            assert_eq!((step.total(), step.compares(), step.skips()), (1, 64, 64));
+        }
+        load.bump(5);
+        let step = load.frame();
+        assert_eq!((step.total(), step.compares(), step.skips()), (2, 64, 63));
+        assert_eq!(load.seen(5), Some(6));
+        assert_eq!(load.frame_equal(), 1 + (64 << 20) + (64 << 40));
+        assert_eq!(load.frame_one(70), 2 + (64 << 20) + (63 << 40));
+        assert_eq!(load.seen(6), Some(7));
+    }
+
+    /// A move reorders the children and keeps them; key 0's own source
+    /// reaches it alone.
+    #[test]
+    fn reconcile_load_moves_and_owns() {
+        let mut load = ReconcileLoad::new(8);
+        load.move_child(6, 1);
+        load.frame();
+        assert_eq!(load.keys(), [0, 6, 1, 2, 3, 4, 5, 7]);
+        load.set_own(40);
+        let step = load.frame();
+        assert_eq!((step.total(), step.compares()), (1, 0));
+        assert_eq!(load.seen(0), Some(40));
     }
 }
