@@ -259,14 +259,15 @@ impl Encoder {
             }
             return prepared;
         }
-        let (painter, runs, vacated, geometry) = store.layering_input();
+        let input = store.layering_input();
         prepared.layers = self.layering.update(
             LayerInput {
                 changes,
-                geometry,
-                painter,
-                runs,
-                vacated,
+                geometry: input.geometry,
+                painter: input.painter,
+                runs: input.runs,
+                vacated: input.vacated,
+                reshaped: input.reshaped,
             },
             rows,
             self.max_rows,
@@ -282,6 +283,12 @@ impl Encoder {
         self.stats.list_builds += 1;
         self.build(store.painter(), true);
         prepared
+    }
+
+    /// Each painter entry's absolute layer.
+    #[cfg(feature = "testing")]
+    pub(crate) fn layers(&self) -> &[u32] {
+        &self.layering.layer
     }
 
     /// Instances in the current order list.
