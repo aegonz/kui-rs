@@ -92,9 +92,8 @@ pub struct WindowOptions {
     pub title: String,
     /// The content's size, in points.
     pub size: Size,
-    /// Whether the user can resize the window. Off by default: a
-    /// `CoreWindow`'s retained target keeps its first size, so a resized
-    /// window shows its scene cropped or padded.
+    /// Whether the user can resize the window (off by default). A
+    /// `CoreWindow`'s retained target follows each resize (F-170).
     pub resizable: bool,
     /// The phases' settings.
     pub config: Config,

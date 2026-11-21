@@ -20,6 +20,7 @@ use kui_host::input::{
     PointerSignalEvent, ScrollDelta,
 };
 use kui_records::{DeltaCapacity, FrameDelta};
+use kui_render::WindowConfig;
 use winit::window::CursorIcon;
 
 use crate::drawing::{Drawable, Drawing, Present};
@@ -30,15 +31,36 @@ use crate::drawing::{Drawable, Drawing, Present};
 /// renderer that never settles costs no frame every refresh.
 pub const RESYNC_ASKS: u32 = 3;
 
-/// The frame's records: a shell sized so a steady frame's reset and
-/// refill allocate nothing.
-const DELTA: DeltaCapacity = DeltaCapacity {
-    arena_bytes: 64 << 10,
-    segments: 256,
-    runs: 256,
-    edits: 64,
-    ids: 256,
-};
+/// The frame's records, sized from `config`.
+///
+/// A frame of the nodes and rows it holds writes into them without
+/// growing: a segment write and two runs a node (FULL writes every
+/// segment), a row write a row and an origin row a node, an order edit or
+/// removal a node, and an index past every node and row. The arena starts
+/// at 64 KiB and keeps what a frame grows it to.
+pub fn delta_capacity(config: &Config) -> DeltaCapacity {
+    DeltaCapacity {
+        arena_bytes: 64 << 10,
+        segments: config.nodes,
+        runs: 2 * config.nodes,
+        edits: config.nodes + config.rows,
+        ids: config.nodes + config.rows,
+    }
+}
+
+/// `base` with room for `config`'s window.
+///
+/// A segment index a node, and a resolved row each of the table's rows
+/// and origin rows (kui-render drops a row past `max_rows`).
+pub fn renderer_config(config: &Config, base: WindowConfig) -> WindowConfig {
+    let nodes = u32::try_from(config.nodes).unwrap_or(u32::MAX);
+    let rows = u32::try_from(config.rows).unwrap_or(u32::MAX);
+    WindowConfig {
+        max_segments: base.max_segments.max(nodes),
+        max_rows: base.max_rows.max(rows.saturating_add(nodes)),
+        ..base
+    }
+}
 
 /// A window's drawable size in device pixels, and its device pixels per
 /// point.
@@ -404,6 +426,7 @@ impl CoreWindow {
         root: impl Body,
         drawing: Option<Drawing>,
     ) -> Self {
+        let delta = FrameDelta::with_capacity(delta_capacity(&config));
         let cover = Arc::new(Cover::default());
         let (paint_wake, feed_wake) = (Arc::clone(wake), Arc::clone(wake));
         let (paint_cover, feed_cover) = (Arc::clone(&cover), Arc::clone(&cover));
@@ -445,7 +468,7 @@ impl CoreWindow {
         phases.set_viewport(viewport.width, viewport.height, viewport.scale);
         Self {
             phases,
-            delta: FrameDelta::with_capacity(DELTA),
+            delta,
             viewport,
             drawing,
             full: true,
@@ -672,7 +695,10 @@ impl CoreWindow {
     /// (only what changed is drawn again). Returns whether the loop
     /// acquires and presents it ([`Present::decide`]): the renderer drew
     /// it (with no renderer: Paint or Props ran, or the frame was FULL), or
-    /// a repaint was owed, and the device is not lost.
+    /// a repaint was owed, and the device is not lost. A target that took
+    /// a new size is drawn in this frame whatever the delta holds (F-170):
+    /// a new target is all damage to the renderer, so the frame is drawn
+    /// whole and presents; the resize's event owed that repaint too.
     fn frame(&mut self) -> bool {
         let shown = self.phases.frame(self.full, &mut self.delta).shown;
         #[cfg(feature = "testing")]
@@ -682,16 +708,24 @@ impl CoreWindow {
         }
         let mut resync = false;
         let mut rendered = None;
-        if shown && let Some(drawing) = &mut self.drawing {
-            let applied = drawing.renderer.apply(&self.delta);
-            let drawn = drawing.renderer.render(&drawing.target);
-            resync = applied.resync_requested || drawn.awaiting_resync;
-            rendered = Some(drawn);
+        if let Some(drawing) = &mut self.drawing {
+            let refit = drawing.fit(self.viewport);
+            if shown {
+                resync = drawing.renderer.apply(&self.delta).resync_requested;
+            }
+            if shown || refit {
+                let drawn = drawing.renderer.render(&drawing.target);
+                resync |= drawn.awaiting_resync;
+                rendered = Some(drawn);
+            }
         }
         // A shown frame answers the FULL duty, unless the renderer asked
-        // for another; a clean one leaves it owed.
+        // for another; a clean one leaves it owed, and a refit one's render
+        // may ask for it.
         if shown {
             self.full = resync;
+        } else {
+            self.full |= resync;
         }
         self.resync_run = if resync { self.resync_run + 1 } else { 0 };
         self.resync = resync && self.resync_run <= RESYNC_ASKS;

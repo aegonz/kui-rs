@@ -36,7 +36,7 @@ pub use drawing::{Drawable, Drawing};
 pub use runner::{RunError, WindowOptions, run};
 #[cfg(feature = "metrics")]
 pub use window::WindowCounts;
-pub use window::{CoreWindow, RESYNC_ASKS, Viewport};
+pub use window::{CoreWindow, RESYNC_ASKS, Viewport, delta_capacity, renderer_config};
 
 #[cfg(feature = "testing")]
 pub mod testing;
