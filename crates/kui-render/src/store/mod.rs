@@ -1131,6 +1131,11 @@ impl Store {
     /// before: a respread across the keys of segments this delta removes
     /// or moves keeps the order.
     ///
+    /// Each rekey is checked at its index, whatever generation is live
+    /// there now: a rekey and then a write of a newer generation with the
+    /// rekey's key places no move, and that segment's entry holds the key
+    /// the rekey wrote.
+    ///
     /// When one does not, every rekey of the delta is applied as an order
     /// edit (marked, laid out again, and sorted with the next refresh): an
     /// inversion has a rekeyed segment in it, though not always one of the
@@ -1141,8 +1146,9 @@ impl Store {
         }
         let rekeys = delta.rekeys();
         let kept = rekeys.iter().all(|rekey| {
-            self.target(rekey).is_none_or(|index| {
-                let at = self.table.rows()[index].order_at as usize;
+            let index = rekey.id.index() as usize;
+            self.table.get(index).is_none_or(|segment| {
+                let at = segment.order_at as usize;
                 !self.current(at, index) || self.between_current(at)
             })
         });
@@ -1151,7 +1157,8 @@ impl Store {
         } else {
             self.stats.rekey_fallbacks += 1;
             for rekey in rekeys {
-                if let Some(index) = self.target(rekey) {
+                let index = rekey.id.index() as usize;
+                if self.table.get(index).is_some_and(|segment| segment.live) {
                     self.moved_in_order(index);
                 }
             }
