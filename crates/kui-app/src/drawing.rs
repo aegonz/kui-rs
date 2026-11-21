@@ -129,6 +129,17 @@ impl Drawing {
     pub fn read_pixels(&self) -> Vec<u8> {
         self.target.read_pixels(&self.shared)
     }
+
+    /// Give the target `viewport`'s size (F-170): a new target when the
+    /// size changed. Returns whether it did; the new target holds nothing
+    /// until a frame renders into it, and the renderer draws it whole.
+    pub(crate) fn fit(&mut self, viewport: Viewport) -> bool {
+        if self.target.size() == (viewport.width, viewport.height) {
+            return false;
+        }
+        self.target = RetainedTarget::new(&self.shared, viewport.width, viewport.height);
+        true
+    }
 }
 
 impl std::fmt::Debug for Drawing {

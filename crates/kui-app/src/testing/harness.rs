@@ -120,9 +120,10 @@ impl Harness {
     ///
     /// As [`Self::new`].
     pub fn with_config(env: Env, config: Config, root: impl Body) -> Self {
-        let drawing = env
-            .pixels
-            .then(|| Drawing::new(&super::device(), super::window_config(), env.viewport));
+        let drawing = env.pixels.then(|| {
+            let renderer = crate::renderer_config(&config, super::window_config());
+            Drawing::new(&super::device(), renderer, env.viewport)
+        });
         let driver = HeadlessLoop::with_core(env.period, |wake| {
             CoreWindow::new(env.viewport, wake, config, root, drawing)
         });

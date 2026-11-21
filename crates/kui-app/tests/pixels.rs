@@ -13,7 +13,7 @@ use kui_core::node::{
 use kui_core::phase::{self, Body, BuildCx, EventCx, PaintCx, PropsCx, Rd, StateId, lane};
 use kui_core::slots::At;
 use kui_counters::alloc::Counting;
-use kui_host::event::WindowEvent;
+use kui_host::event::{WindowEvent, WindowGeometry};
 use kui_oracle::{Item, OracleTolerance, Scene};
 use kui_records::{
     DashEntry, KindId, Paint, QuadRec, RowIndex, RowKind, RowLocal, RowResolved, flags,
@@ -165,9 +165,10 @@ fn tiles(harness: &Harness) -> &Tiles {
     harness.body::<Tiles>(harness.root()).expect("the tiles")
 }
 
-/// The oracle's frame of `tiles` against the harness's pixels.
+/// The oracle's frame of `tiles` against the harness's pixels, at the
+/// window's size now.
 fn assert_matches_the_oracle(harness: &Harness) {
-    let viewport = harness.env().viewport;
+    let viewport = harness.core().viewport();
     let root = root_row(viewport.scale);
     let rows = [RowResolved::new(
         root.affine,
@@ -213,6 +214,30 @@ fn the_harness_draws_what_the_oracle_draws() {
     let step = harness.step();
     assert_eq!((step.builds, step.frames), (1, 1), "{step:?}");
     assert_matches_the_oracle(&harness);
+}
+
+/// F-170: a resize reaches the retained target in the frame that lays the
+/// new size out, though nothing records anew, and that frame draws what
+/// the oracle draws at the new size; so does a scale change.
+#[test]
+fn a_resize_reaches_the_target_in_the_same_frame() {
+    let mut harness = Harness::new(Env::PANEL.with_pixels(), Tiles::new());
+    let target = |harness: &Harness| harness.core().drawing().expect("it draws").target().size();
+    harness.send(WindowEvent::Resized {
+        geometry: WindowGeometry::from_logical_pixels(800, 500, 2.0),
+    });
+    let step = harness.step();
+    assert_eq!((step.builds, step.frames), (1, 1), "{step:?}");
+    assert_eq!(target(&harness), (1600, 1000));
+    assert_matches_the_oracle(&harness);
+    harness.send(WindowEvent::ScaleFactorChanged {
+        geometry: WindowGeometry::from_logical_pixels(800, 500, 1.5),
+    });
+    let step = harness.step();
+    assert_eq!((step.builds, step.frames), (1, 1), "{step:?}");
+    assert_eq!(target(&harness), (1200, 750));
+    assert_matches_the_oracle(&harness);
+    assert_eq!(harness.steps(30).builds, 0, "then nothing");
 }
 
 /// The renderer draws nothing of an overflowed delta and asks for a FULL
