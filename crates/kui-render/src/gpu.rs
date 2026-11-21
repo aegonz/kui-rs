@@ -135,6 +135,23 @@ impl<'e> Pass<'e> {
         let _wgpu = AllocRegion::Wgpu.enter();
         self.pass().draw(0..4, instances);
     }
+
+    /// Keep the draws that follow to the device-pixel rect `x0, y0, x1, y1`
+    /// (half open).
+    pub(crate) fn scissor(&mut self, [x0, y0, x1, y1]: [u32; 4]) {
+        let _wgpu = AllocRegion::Wgpu.enter();
+        self.pass().set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+    }
+
+    /// Bind the fill `pipeline` and the window's bind group, and draw its
+    /// one triangle: the scissor's rect takes the clear colour.
+    pub(crate) fn fill(&mut self, pipeline: &wgpu::RenderPipeline, group: &wgpu::BindGroup) {
+        let _wgpu = AllocRegion::Wgpu.enter();
+        let pass = self.pass();
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(kui_records::bindings::GROUP, group, &[]);
+        pass.draw(0..3, 0..1);
+    }
 }
 
 impl Drop for Pass<'_> {

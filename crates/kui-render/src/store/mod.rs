@@ -79,6 +79,87 @@ pub(crate) const BARRIER: u8 = u8::MAX;
 /// container's units.
 pub(crate) type Vacated = (u32, [f32; 4]);
 
+/// The damage notes each list holds ([`Store::damage_notes`]): past them
+/// the frame is full damage. A frame with more than 256 boxes is full
+/// damage anyway (`encode::damage`).
+pub(crate) const DAMAGE_NOTES: usize = 1024;
+
+/// Where a run drew that it no longer draws: its row, bounds and
+/// device-pixel pad, so its old box is its bounds under the row as the
+/// last drawn frame read it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Gone {
+    pub(crate) row: u32,
+    pub(crate) bounds: [f32; 4],
+    pub(crate) pad: f32,
+}
+
+/// For damage, since the last drawn frame ([`Store::drawn`]): the drawn
+/// runs removed, replaced by runs of another shape, or moved in painter's
+/// order (their old boxes), and the segments written (their runs' new
+/// boxes). Only these notes damage anything: an edit that notes nothing (a
+/// key change that keeps painter's order, say) leaves the picture as it
+/// is. Reserved at [`DAMAGE_NOTES`]; past either, `overflow`, and the
+/// frame is full damage. Taken only while `on` ([`Store::set_noting`]).
+#[derive(Debug)]
+struct Notes {
+    gone: Vec<Gone>,
+    written: Vec<u32>,
+    overflow: bool,
+    on: bool,
+}
+
+impl Notes {
+    fn new() -> Self {
+        Self {
+            gone: Vec::with_capacity(DAMAGE_NOTES),
+            written: Vec::with_capacity(DAMAGE_NOTES),
+            overflow: false,
+            on: false,
+        }
+    }
+
+    /// Note where the drawn runs of `runs` drew. Effect barriers draw
+    /// nothing.
+    fn gone(&mut self, runs: &[RunInfo]) {
+        if self.on {
+            for run in runs {
+                self.gone_one(run);
+            }
+        }
+    }
+
+    /// [`Self::gone`] for one run.
+    #[inline]
+    fn gone_one(&mut self, run: &RunInfo) {
+        if !self.on || slot(run.kind).is_none() {
+            return;
+        }
+        if self.gone.len() == self.gone.capacity() {
+            self.overflow = true;
+            return;
+        }
+        self.gone.push(Gone {
+            row: run.row,
+            bounds: run.bounds,
+            pad: run.pad,
+        });
+    }
+
+    /// Note the segment at `index` written.
+    #[inline]
+    fn written(&mut self, index: u32) {
+        if !self.on {
+            return;
+        }
+        if self.written.len() < self.written.capacity() {
+            self.written.push(index);
+        } else {
+            self.overflow = true;
+        }
+    }
+}
+
 /// The changes a frame notes one by one for a window of `runs` runs (a
 /// sixteenth of them, at least 64): the segments reshaped, and the painter
 /// entries whose addresses changed. Past them the frame works from the
@@ -353,6 +434,8 @@ pub(crate) struct Store {
     /// and the layering walks every entry.
     reshaped: Vec<(u32, u32)>,
     reshaped_overflow: bool,
+    /// What damage reads since the last drawn frame.
+    notes: Notes,
     /// The painter entries whose first record or count the last
     /// [`Self::refresh`] changed, segment by segment, for the encode's
     /// patch. Reserved as `reshaped` is; past it, `readdressed_overflow`,
@@ -404,6 +487,7 @@ impl Store {
             vacated_overflow: false,
             reshaped: Vec::with_capacity(changes_capacity(runs)),
             reshaped_overflow: false,
+            notes: Notes::new(),
             readdressed: Vec::with_capacity(changes_capacity(runs)),
             readdressed_overflow: false,
             geometry_dirty: false,
@@ -559,6 +643,7 @@ impl Store {
                 &mut self.vacated_overflow,
                 self.table.runs_of(index),
             );
+            self.notes.gone(self.table.runs_of(index));
             self.geometry_dirty = true;
             self.table.clear_runs(index);
             self.table.set_live(index, false);
@@ -590,6 +675,7 @@ impl Store {
                 }
             }
             let index = write.id.index() as usize;
+            self.notes.written(index as u32);
             let segment = self.table.row(index);
             let was_live = segment.live;
             let moved = !was_live || segment.key != write.order_key || segment.layer != write.layer;
@@ -646,6 +732,7 @@ impl Store {
                 &mut self.vacated_overflow,
                 self.table.runs_of(index),
             );
+            self.notes.gone(self.table.runs_of(index));
             self.geometry_dirty = true;
         }
         if self.table.replace_runs(index, kept_runs) {
@@ -685,6 +772,7 @@ impl Store {
                     // to another slot of its group's profile, which the
                     // layering then computes whole.
                     regroup |= slot.row != new.row || slot.kind != new.kind;
+                    self.notes.gone_one(slot);
                     if slot.container != NO_CONTAINER {
                         if self.vacated.len() < self.vacated.capacity() {
                             self.vacated.push((slot.container, slot.foot));
@@ -949,6 +1037,7 @@ impl Store {
                     &mut self.vacated_overflow,
                     self.table.runs_of(index),
                 );
+                self.notes.gone(self.table.runs_of(index));
                 for run in self.table.runs_of_mut(index) {
                     run.stale = true;
                 }
@@ -1035,6 +1124,42 @@ impl Store {
         self.reshaped.clear();
         self.reshaped_overflow = false;
         self.geometry_dirty = false;
+    }
+
+    /// The damage notes since the last drawn frame: the runs gone and the
+    /// segments written; `None` when more were noted than the lists hold,
+    /// or none were taken.
+    pub(crate) fn damage_notes(&self) -> Option<(&[Gone], &[u32])> {
+        let notes = &self.notes;
+        (notes.on && !notes.overflow).then_some((notes.gone.as_slice(), notes.written.as_slice()))
+    }
+
+    /// Take damage notes from now on, or stop: they are taken while the
+    /// window holds a picture `render` can damage, so a window drawn only
+    /// with `render_full` pays a test a note.
+    pub(crate) fn set_noting(&mut self, on: bool) {
+        self.notes.on = on;
+    }
+
+    /// The runs of the live segment at `index`; none for a segment that is
+    /// not live.
+    pub(crate) fn live_runs(&self, index: u32) -> &[RunInfo] {
+        match self.table.get(index as usize) {
+            Some(segment) if segment.live => self.table.runs_of(index as usize),
+            _ => &[],
+        }
+    }
+
+    /// The run table.
+    pub(crate) fn runs(&self) -> &[RunInfo] {
+        self.table.runs()
+    }
+
+    /// A frame drew the store as it is: the damage notes start over.
+    pub(crate) fn drawn(&mut self) {
+        self.notes.gone.clear();
+        self.notes.written.clear();
+        self.notes.overflow = false;
     }
 
     /// Where the segment at `index`'s runs start in each kind's slab.

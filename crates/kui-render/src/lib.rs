@@ -41,9 +41,10 @@ mod upload;
 mod window;
 
 pub use device::{DeviceOptions, DeviceShared, LockWaits, NoAdapter, upload_from_env};
-pub use encode::{DIRECT_MIN, EncodeMode, EncodeStats};
+pub use encode::{DIRECT_MIN, DamageStats, EncodeMode, EncodeStats};
 pub use store::StoreStats;
 pub use upload::{TextureWrite, UploadRoute, UploadStats};
 pub use window::{
-    ApplyReport, Counters, FrameReport, Readback, RetainedTarget, WindowConfig, WindowRenderer,
+    ApplyReport, Counters, FrameReport, Outcome, Readback, RetainedTarget, WindowConfig,
+    WindowRenderer,
 };

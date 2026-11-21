@@ -6,6 +6,7 @@
 //! window. Without an adapter it prints the `NO GPU ADAPTER` banner, writes
 //! no rows and exits 2.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,7 @@ use kui_render::{
 };
 
 use crate::counters::Snapshot as AllocSnapshot;
+use crate::scenes::board::QuoteBoard;
 use crate::scenes::lines::LineGrid;
 use crate::scenes::list::{FLUSH_FAMILY, ListRows, ListScene, ListSize, ListStyle};
 use crate::scenes::quads::{self, GridSize, Phase, QuadGrid, QuadStyle};
@@ -194,6 +196,21 @@ pub struct PhaseReport {
     /// The most bytes the store held in live and retiring blocks after any
     /// measured frame; read only in the churn phases (0 otherwise).
     pub peak_held_bytes: u64,
+    /// The frames were drawn with `render` (only what changed since the
+    /// last picture), not `render_full`.
+    pub damaged: bool,
+    /// Of the measured frames drawn with `render`: those drawn in their
+    /// damaged rects only, those that submitted nothing, those redrawn
+    /// whole, and the pixels the damaged ones covered.
+    pub partial_frames: u64,
+    pub identical_frames: u64,
+    pub full_frames: u64,
+    pub damage_pixels: u64,
+    /// Of the frames redrawn whole: those whose damage passed a
+    /// reservation, and those whose rects covered more than half the
+    /// target.
+    pub overflow_frames: u64,
+    pub large_frames: u64,
 }
 
 impl PhaseReport {
@@ -218,6 +235,12 @@ impl PhaseReport {
         self.ring_grows = now.ring_grows - was.ring_grows;
         self.live_bytes = after.store.live_bytes;
         self.high_water_bytes = after.store.high_water_bytes;
+        let (was, now) = (&before.damage, &after.damage);
+        self.partial_frames = now.partial_frames - was.partial_frames;
+        self.identical_frames = now.identical_frames - was.identical_frames;
+        self.full_frames = now.full_frames - was.full_frames;
+        self.overflow_frames = now.overflows - was.overflows;
+        self.large_frames = now.large - was.large;
     }
 
     /// The report line.
@@ -240,7 +263,9 @@ impl PhaseReport {
              encode_us={encode} ordered_instances={} lists_built={} lists_patched={} \
              order_relayouts={} order_patch_fallbacks={} ring_grows={} order_bytes={} \
              order_mismatches={} footprint_writes={} layer_writes={} entries_walked={} \
-             live_bytes={} high_water_bytes={} peak_held_bytes={}",
+             live_bytes={} high_water_bytes={} peak_held_bytes={} render={} partial_frames={} \
+             identical_frames={} full_frames={} overflow_frames={} large_frames={} \
+             damage_px_per_partial={}",
             self.family,
             self.scene,
             self.phase.name(),
@@ -280,6 +305,13 @@ impl PhaseReport {
             self.live_bytes,
             self.high_water_bytes,
             self.peak_held_bytes,
+            if self.damaged { "damaged" } else { "full" },
+            self.partial_frames,
+            self.identical_frames,
+            self.full_frames,
+            self.overflow_frames,
+            self.large_frames,
+            self.damage_pixels / self.partial_frames.max(1),
         )
     }
 }
@@ -292,6 +324,8 @@ pub struct SceneRun {
     delta: FrameDelta,
     /// The window draws with the per-run reference renderer.
     reference: bool,
+    /// Frames are drawn with `render`, else `render_full`.
+    damaged: bool,
     /// The FULL frame's bytes: what its delta and the renderer's derived
     /// streams (resolved rows, globals, the dash table, the order ring)
     /// carried, and what was uploaded. The record and palette bytes come
@@ -338,6 +372,7 @@ impl SceneRun {
             grid,
             delta: FrameDelta::new(),
             reference: false,
+            damaged: false,
             setup_bytes: (written, 0),
         };
         run.setup_bytes.1 = run.uploaded();
@@ -366,6 +401,19 @@ impl SceneRun {
         } else {
             kui_render::EncodeMode::Layered
         });
+    }
+
+    /// Draw the next frames with `render`, only what changed since the
+    /// last picture, or with `render_full` (`false`, the default).
+    pub fn set_damaged(&mut self, damaged: bool) {
+        self.damaged = damaged;
+    }
+
+    /// Keep at most `cap` damage rects a frame from the next frame on. A
+    /// measurement only, so only with the `metrics` feature.
+    #[cfg(feature = "metrics")]
+    pub fn set_damage_rects(&mut self, cap: usize) {
+        self.window.set_damage_rects(cap);
     }
 
     /// The retained target's pixels, once the last frame has completed;
@@ -399,7 +447,11 @@ impl SceneRun {
         let a1 = AllocSnapshot::now();
         let applied = self.window.apply(&self.delta);
         let t2 = Instant::now();
-        let report = self.window.render_full(&self.target);
+        let report = if self.damaged {
+            self.window.render(&self.target)
+        } else {
+            self.window.render_full(&self.target)
+        };
         let t3 = Instant::now();
         let draw_list_us = report.draw_list_ns as f64 / 1e3;
         let a2 = AllocSnapshot::now();
@@ -474,6 +526,13 @@ impl SceneRun {
             live_bytes: 0,
             high_water_bytes: 0,
             peak_held_bytes: 0,
+            damaged: self.damaged,
+            partial_frames: 0,
+            identical_frames: 0,
+            full_frames: 0,
+            damage_pixels: 0,
+            overflow_frames: 0,
+            large_frames: 0,
         }
     }
 
@@ -547,7 +606,9 @@ impl SceneRun {
             report.lists_built += u64::from(drawn.lists_built);
             report.lists_patched += u64::from(drawn.lists_patched);
             report.order_bytes += drawn.order_bytes;
-            report.order_mismatches += u64::from(ring_bytes != order_bytes(&drawn));
+            report.order_mismatches +=
+                u64::from(ring_bytes != order_bytes(&drawn) + drawn.damage_bytes);
+            report.damage_pixels += drawn.damage_pixels;
             report.footprint_writes += u64::from(drawn.footprint_writes);
             report.layer_writes += u64::from(drawn.layer_writes);
             report.entries_walked += u64::from(drawn.entries_walked);
@@ -650,7 +711,8 @@ fn load_average() -> Option<f64> {
 /// It runs every scene and phase paced (sleeping, then spinning) and back
 /// to back, one line each on stdout. `--frames=N` sets the measured frames
 /// per phase (default 480); `--family=NAME` runs only that family's scenes
-/// (`quads`, `rrect`, `lines`, `ui/list` or `ui/list_flush`). With the
+/// (`quads`, `rrect`, `lines`, `ui/list` or `ui/list_flush`), or `damage`
+/// runs the damage family alone ([`damage_main`]). With the
 /// `metrics` feature the list scenes also run each phase paced (sleeping,
 /// then spinning) with the per-run reference renderer, and a summary
 /// follows (`list_summary`). The flush rows and their reference
@@ -685,6 +747,10 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
         RetainedTarget::FORMAT,
         cfg!(feature = "metrics")
     );
+    if family.as_deref() == Some(DAMAGE) {
+        damage_main(&shared, frames);
+        return 0;
+    }
     let grids: [MakeGrid; 11] = [
         || Box::new(QuadGrid::new(GridSize::K1)),
         || Box::new(QuadGrid::new(GridSize::K145)),
@@ -791,6 +857,102 @@ fn flush_summary(reports: &[PhaseReport]) {
 
 /// The list scene's family.
 const LIST: &str = "ui/list";
+
+/// The damage family's name (`--family=damage`).
+const DAMAGE: &str = "damage";
+
+/// The rect caps the damage family measures, with the `metrics` feature;
+/// without it, the renderer's own alone.
+const DAMAGE_CAPS: [usize; 3] = [8, 16, 32];
+
+/// The damage family: each tick drawn whole with `render_full`, then with
+/// `render` at each of [`DAMAGE_CAPS`], then whole again (the control for
+/// the GPU's clock moving between runs), paced and spinning, a line each;
+/// then a summary per tick: the CPU and GPU p50 of each and their sum, the
+/// cost the cap is chosen on. The ticks: the rounded grid's and the line
+/// grid's 100 scattered rewrites (`tick_scattered`), the quote board's 30
+/// cells, and one and [`crate::scenes::list::TICK_ROWS`] list rows on
+/// screen.
+fn damage_main(shared: &Arc<DeviceShared>, frames: u32) {
+    let ticks: [(MakeGrid, Phase); 5] = [
+        (
+            || Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded)),
+            Phase::Tick,
+        ),
+        (|| Box::new(LineGrid::new()), Phase::Tick),
+        (|| Box::new(QuoteBoard::new()), Phase::Tick),
+        (
+            || Box::new(ListScene::new(ListSize::Rows2k)),
+            Phase::TickRow,
+        ),
+        (
+            || Box::new(ListScene::new(ListSize::Rows2k)),
+            Phase::TickRows,
+        ),
+    ];
+    let caps: &[usize] = if cfg!(feature = "metrics") {
+        &DAMAGE_CAPS
+    } else {
+        &[0]
+    };
+    let p50 = |spread: Option<Spread>| spread.map(|s| s.p50);
+    let text = |value: Option<f64>| value.map_or_else(|| "none".to_owned(), |v| format!("{v:.3}"));
+    for (grid, phase) in ticks {
+        let mut run = SceneRun::with_grid(shared, grid(), GPU_TIMING_FRAMES);
+        let full = run.phase(phase, Pacing::PacedSpin, frames);
+        println!("{DAMAGE} cap=none {}", full.line());
+        // CPU and GPU p50, in ms, and their sum.
+        let cost = |report: &PhaseReport| {
+            let cpu = report.frame_cpu_us.p50 / 1e3;
+            let gpu = p50(report.gpu_ms);
+            (cpu, gpu, gpu.map(|gpu| cpu + gpu))
+        };
+        let (cpu, gpu, sum) = cost(&full);
+        let mut summary = format!(
+            "{DAMAGE} summary scene={}/{} phase={} full_cpu_ms={cpu:.3} full_gpu_ms={} \
+             full_cost_ms={}",
+            full.family,
+            full.scene,
+            phase.name(),
+            text(gpu),
+            text(sum)
+        );
+        run.set_damaged(true);
+        for &cap in caps {
+            #[cfg(feature = "metrics")]
+            run.set_damage_rects(cap);
+            let report = run.phase(phase, Pacing::PacedSpin, frames);
+            let name = if cap == 0 {
+                "default".to_owned()
+            } else {
+                cap.to_string()
+            };
+            println!("{DAMAGE} cap={name} {}", report.line());
+            let (cpu, gpu, sum) = cost(&report);
+            let _ = write!(
+                summary,
+                " cap{name}_cpu_ms={cpu:.3} cap{name}_gpu_ms={} cap{name}_cost_ms={} \
+                 cap{name}_partial={} cap{name}_full={} cap{name}_px={}",
+                text(gpu),
+                text(sum),
+                report.partial_frames,
+                report.full_frames,
+                report.damage_pixels / report.partial_frames.max(1)
+            );
+        }
+        run.set_damaged(false);
+        let after = run.phase(phase, Pacing::PacedSpin, frames);
+        println!("{DAMAGE} cap=none_after {}", after.line());
+        let (cpu, gpu, sum) = cost(&after);
+        let _ = write!(
+            summary,
+            " after_cpu_ms={cpu:.3} after_gpu_ms={} after_cost_ms={}",
+            text(gpu),
+            text(sum)
+        );
+        println!("{summary}");
+    }
+}
 
 /// The list phases whose cost must follow what changed, not the list.
 pub const CROSSHAIR: [Phase; 3] = [Phase::Move, Phase::MoveFlat, Phase::Reshape];

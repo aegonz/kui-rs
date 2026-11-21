@@ -114,6 +114,10 @@ pub enum Phase {
     MoveFlat,
     /// One list row re-recorded wider, or back.
     Reshape,
+    /// One list row on screen recoloured: a damaged frame's smallest tick.
+    TickRow,
+    /// [`super::list::TICK_ROWS`] list rows on screen recoloured.
+    TickRows,
 }
 
 impl Phase {
@@ -131,6 +135,8 @@ impl Phase {
             Self::Move => "move",
             Self::MoveFlat => "move_flat",
             Self::Reshape => "reshape",
+            Self::TickRow => "tick_row",
+            Self::TickRows => "tick_rows",
         }
     }
 }
@@ -288,7 +294,9 @@ impl QuadGrid {
             | Phase::Resize
             | Phase::Move
             | Phase::MoveFlat
-            | Phase::Reshape => {}
+            | Phase::Reshape
+            | Phase::TickRow
+            | Phase::TickRows => {}
             Phase::Tick => {
                 for _ in 0..TICK_REWRITES {
                     let index = (self.step() % self.len() as u64) as usize;
@@ -375,7 +383,7 @@ fn header(index: usize) -> SegmentHeader {
 }
 
 /// The root row at [`SCALE`] and `palette`, into a FULL delta.
-fn write_root_and_palette(delta: &mut FrameDelta, palette: &[PaletteEntry]) {
+pub(crate) fn write_root_and_palette(delta: &mut FrameDelta, palette: &[PaletteEntry]) {
     let root =
         RowLocal::new(None, RowKind::Affine).with_affine([[SCALE, 0.0], [0.0, SCALE], [0.0, 0.0]]);
     delta.write_row(PropId::new(0, 0).expect("row 0"), root);

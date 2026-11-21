@@ -10,6 +10,7 @@ use kui_render::WindowConfig;
 
 use crate::harness::SceneEntry;
 
+pub mod board;
 pub mod lines;
 pub mod list;
 pub mod quads;

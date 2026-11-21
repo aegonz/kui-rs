@@ -23,6 +23,11 @@
 //!   target; each effect barrier ends the pass and starts one that loads
 //!   it. Each draw is one instanced 4-vertex strip, `vs_ordered` over its
 //!   span of the ring or `vs_direct` over a direct unit's records.
+//! - **Damage** (`damage`): a frame drawn with
+//!   [`crate::WindowRenderer::render`] redraws only the rects its changes
+//!   damaged, through lists of its own in the ring's damage areas, after
+//!   the three steps above (so the full lists stay current); or nothing,
+//!   when nothing changed.
 //!
 //! Lists that pass a ring region grow the ring (a transition frame,
 //! counted `ring_grows`: the GPU is waited for and the slab replaced) to
@@ -30,9 +35,13 @@
 //! when that is less. Past the most the device binds,
 //! they fall back to direct draws run by run (counted `order_overflows`).
 
+mod damage;
 mod layers;
 mod lists;
 mod timer;
+
+pub use damage::DamageStats;
+pub(crate) use damage::{DAMAGE_AREAS, DAMAGE_SLOTS, Gathered};
 
 pub(crate) use timer::GpuTimer;
 
@@ -176,6 +185,8 @@ pub(crate) struct Encoder {
     mode: EncodeMode,
     /// The frame's order list, padded to 16 bytes when shorter.
     pad: [u32; 4],
+    /// The damage of a frame drawn with `render`, and its redraw.
+    damage: damage::Damage,
     pub(crate) stats: EncodeStats,
 }
 
@@ -204,13 +215,17 @@ impl Encoder {
             spans: false,
             mode: EncodeMode::Layered,
             pad: [0; 4],
+            damage: damage::Damage::new(max_rows as usize),
             stats: EncodeStats::default(),
         }
     }
 
-    /// The ring slab's size in bytes.
+    /// The ring slab's size in bytes: its list regions, then its damage
+    /// areas.
     pub(crate) fn ring_bytes(region_instances: u32) -> u64 {
-        RING_REGIONS as u64 * u64::from(region_instances.max(4)) * 4
+        (RING_REGIONS as u64 * u64::from(region_instances.max(4))
+            + DAMAGE_AREAS as u64 * u64::from(DAMAGE_SLOTS))
+            * 4
     }
 
     /// The fewest records a direct unit holds; the next frame builds its
@@ -241,6 +256,7 @@ impl Encoder {
         self.ring.region_instances = region_instances;
         self.ring.tags = [0; RING_REGIONS];
         self.ring.current = 0;
+        self.damage.ring_grown();
         self.lists.reserve(region_instances);
         self.stats.ring_grows += 1;
         self.build(painter, false, self.spans);
@@ -342,6 +358,12 @@ impl Encoder {
         self.stats.list_builds += 1;
         self.build(store.painter(), true, spans);
         prepared
+    }
+
+    /// Whether the window draws with the layered lists, whose layering
+    /// damage reads: the per-run reference redraws whole.
+    pub(crate) fn layered(&self) -> bool {
+        self.mode == EncodeMode::Layered
     }
 
     /// Each painter entry's absolute layer.
@@ -530,32 +552,45 @@ impl Encoder {
                     multiview_mask: None,
                 },
             );
-            draw_chunk(&mut pass, chunk, kinds, group, base, &mut recorded);
+            let mut bound = None;
+            draw_items(
+                &mut pass,
+                chunk,
+                kinds,
+                group,
+                base,
+                &mut bound,
+                &mut recorded,
+            );
         }
         self.stats.effect_barriers += u64::from(recorded.barriers);
         recorded
     }
 }
 
-/// Encode one pass's draws.
-fn draw_chunk(
+/// The pipeline key of the fill: no kind's, and it binds the group.
+const FILL_KEY: (u8, bool) = (BARRIER, true);
+
+/// Encode draws of a pass; `bound` is the pipeline bound so far (none:
+/// nor the group).
+fn draw_items(
     pass: &mut Pass<'_>,
     items: &[Item],
     kinds: &Kinds,
     group: &wgpu::BindGroup,
     base: u32,
+    bound: &mut Option<(u8, bool)>,
     recorded: &mut Recorded,
 ) {
-    let mut bound = None;
     for item in items {
         let key = (item.slot, item.ordered);
         let pipeline = kinds.pipeline(item.slot as usize, item.ordered);
-        match bound {
+        match *bound {
             None => pass.bind(pipeline, group),
             Some(last) if last != key => pass.switch(pipeline),
             Some(_) => {}
         }
-        bound = Some(key);
+        *bound = Some(key);
         let first = if item.ordered {
             base + item.first
         } else {

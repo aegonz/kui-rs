@@ -4,7 +4,9 @@
 //! frame, their draw list patched in place),
 //! `render/rrect_dense/<backend>/{own,wgpu}` (145,000 rounded quads) and
 //! `render/lines_grid/<backend>/{own,wgpu}` (50,000 chart-grid lines),
-//! both ticking: 100 single-record rewrites a frame;
+//! both ticking: 100 single-record rewrites a frame, and the same two
+//! drawn with `render` (only what changed since the last picture),
+//! `render/{rrect_dense,lines_grid}_damaged/<backend>/{own,wgpu}`;
 //! `render/list_2k_<phase>/<backend>/{own,wgpu}`, the 2,000-row list
 //! scene's phases (`first`, `full_theme`, `full_scroll`, `resize`,
 //! `tick`, `move`, `move_flat`, `reshape`); and
@@ -94,13 +96,15 @@ fn sample(run: &mut SceneRun, phase: Phase, region: AllocRegion) -> AllocTotals 
     }
 }
 
-/// One row: `id` (under `render/`) over `grid`'s `phase` in `region`.
+/// One row: `id` (under `render/`) over `grid`'s `phase` in `region`,
+/// drawn with `render` when `damaged`, else `render_full`.
 fn row(
     group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
     id: &str,
     grid: MakeGrid,
     phase: Phase,
     region: AllocRegion,
+    damaged: bool,
 ) {
     let full_id = format!("render/{id}");
     // Made on the first call: listing the rows builds nothing.
@@ -110,6 +114,7 @@ fn row(
             Some(run) => run,
             empty => {
                 let mut run = SceneRun::with_grid(shared(), grid(), 0);
+                run.set_damaged(damaged);
                 let totals = sample(&mut run, phase, region);
                 eprintln!(
                     "{}",
@@ -141,7 +146,7 @@ fn render_alloc(c: &mut Criterion) {
         for phase in [Phase::Static, Phase::Tick, Phase::Churn] {
             for (region, name) in REGIONS {
                 let id = format!("quads_{}/{}/{BACKEND}/{name}", phase.name(), size.name());
-                row(&mut group, &id, grid, phase, region);
+                row(&mut group, &id, grid, phase, region, false);
             }
         }
     }
@@ -154,21 +159,27 @@ fn render_alloc(c: &mut Criterion) {
     for (family, grid) in ticking {
         for (region, name) in REGIONS {
             let id = format!("{family}/{BACKEND}/{name}");
-            row(&mut group, &id, grid, Phase::Tick, region);
+            row(&mut group, &id, grid, Phase::Tick, region, false);
         }
     }
     let list: MakeGrid = || Box::new(ListScene::new(ListSize::Rows2k));
     for phase in ListScene::new(ListSize::Rows2k).phases() {
         for (region, name) in REGIONS {
             let id = format!("list_2k_{}/{BACKEND}/{name}", phase.name());
-            row(&mut group, &id, list, *phase, region);
+            row(&mut group, &id, list, *phase, region, false);
         }
     }
     let flush: MakeGrid = || Box::new(ListScene::with_style(ListSize::Rows2k, ListStyle::FLUSH[0]));
     for phase in [Phase::First, Phase::Resize, Phase::Reshape] {
         for (region, name) in REGIONS {
             let id = format!("list_flush_2k_{}/{BACKEND}/{name}", phase.name());
-            row(&mut group, &id, flush, phase, region);
+            row(&mut group, &id, flush, phase, region, false);
+        }
+    }
+    for (family, grid) in ticking {
+        for (region, name) in REGIONS {
+            let id = format!("{family}_damaged/{BACKEND}/{name}");
+            row(&mut group, &id, grid, Phase::Tick, region, true);
         }
     }
     group.finish();

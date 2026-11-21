@@ -282,6 +282,28 @@ fn viewport_foot(world: &Affine, chain: &Affine, view: &Bounds) -> Bounds {
     }
 }
 
+/// The box of device box `rect` in the units `affine` maps to device
+/// pixels: its corners under the inverse. Everywhere when the map has no
+/// inverse.
+fn into_units(affine: &Affine, rect: &Bounds) -> Bounds {
+    let [[a, b], [c, d], [tx, ty]] = *affine;
+    let det = a * d - b * c;
+    if !det.is_finite() || det.abs() < 1.0e-12 {
+        return EVERYWHERE;
+    }
+    let inverse = [
+        [d / det, -b / det],
+        [-c / det, a / det],
+        [(c * ty - d * tx) / det, (b * tx - a * ty) / det],
+    ];
+    let mapped = map_box(&inverse, rect);
+    if mapped.iter().all(|v| v.is_finite()) {
+        mapped
+    } else {
+        EVERYWHERE
+    }
+}
+
 fn geom(rows: &Rows, index: u32) -> RowGeom {
     let Some(local) = rows.local(index) else {
         return RowGeom::NONE;
@@ -548,6 +570,8 @@ pub(crate) struct Layering {
     containers: Containers,
     groups: Vec<Group>,
     trees: Vec<BoundsTree>,
+    /// Each epoch's root group, in order: damage queries start there.
+    roots: Vec<u32>,
     /// Per entry position: a painter index, or [`GROUP`] | group.
     entries: Vec<u32>,
     /// Per entry: its layer offset in its group.
@@ -920,9 +944,101 @@ impl Layering {
         self.settle(g, foot, top, bot, report);
     }
 
+    /// The painter entries of the runs on row `row`, as of the last
+    /// structural update (none past the row index).
+    pub(crate) fn row_entries(&self, row: u32) -> &[u32] {
+        let at = row as usize;
+        match (self.row_first.get(at), self.row_first.get(at + 1)) {
+            (Some(&from), Some(&to)) => &self.row_entries[from as usize..to as usize],
+            _ => &[],
+        }
+    }
+
+    /// Row `row`'s container: itself for a container row, else the nearest
+    /// one above it, or [`ROOT`].
+    pub(crate) fn container_of(&self, row: u32) -> u32 {
+        self.containers.at(row).container
+    }
+
+    /// Each group as its container, its entries and the union of their
+    /// footprints in the container's units.
+    pub(crate) fn group_hulls(&self) -> impl Iterator<Item = (u32, u32, Bounds)> + '_ {
+        self.groups
+            .iter()
+            .zip(&self.trees)
+            .map(|(group, tree)| (group.container, group.end - group.first, tree.total()))
+    }
+
+    /// The epochs: one more than the effect barriers.
+    pub(crate) fn epochs(&self) -> usize {
+        self.max_layer.len().max(1)
+    }
+
+    /// Painter entry `p`'s epoch (a run's; a barrier's is not asked).
+    pub(crate) fn epoch_of(&self, p: u32) -> u32 {
+        self.group_of
+            .get(p as usize)
+            .and_then(|&g| self.groups.get(g as usize))
+            .map_or(0, |group| group.epoch)
+    }
+
+    /// The painter entries of the runs whose footprints meet the device box
+    /// `rect`, unsorted, into `hits`: each epoch's root group queried with
+    /// it, and each child group it meets with it mapped into the child's
+    /// container units (the container row's resolved map inverted). A run
+    /// draws only inside its footprint, so every run that can draw a pixel
+    /// of `rect` is found. False when more are found than `hits` or `found`
+    /// (a group's scratch) has room for: nothing grows.
+    pub(crate) fn hits(
+        &self,
+        rect: &Bounds,
+        rows: &Rows,
+        found: &mut Vec<u32>,
+        stack: &mut Vec<u32>,
+        hits: &mut Vec<u32>,
+    ) -> bool {
+        stack.clear();
+        stack.extend(self.roots.iter().rev());
+        while let Some(g) = stack.pop() {
+            let group = &self.groups[g as usize];
+            let query = if group.container == ROOT {
+                *rect
+            } else {
+                into_units(&rows.now(group.container).affine, rect)
+            };
+            found.clear();
+            let mut room = true;
+            self.trees[g as usize].query(0, (group.end - group.first) as usize, &query, |at| {
+                if found.len() < found.capacity() {
+                    found.push(at as u32);
+                } else {
+                    room = false;
+                }
+            });
+            if !room {
+                return false;
+            }
+            for &at in found.iter() {
+                let entry = self.entries[(group.first + at) as usize];
+                if entry & GROUP != 0 {
+                    if stack.len() == stack.capacity() {
+                        return false;
+                    }
+                    stack.push(entry & !GROUP);
+                } else if hits.len() < hits.capacity() {
+                    hits.push(entry);
+                } else {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Cut the painter list into groups, and index its entries by row.
     fn build_groups(&mut self, painter: &[PRun], runs: &[RunInfo], max_rows: usize) {
         self.groups.clear();
+        self.roots.clear();
         self.pairs.clear();
         self.stack.clear();
         self.group_of.clear();
@@ -982,7 +1098,9 @@ impl Layering {
                         epoch,
                         profile_at: 0,
                     });
-                    if parent != NO_GROUP {
+                    if parent == NO_GROUP {
+                        self.roots.push(g);
+                    } else {
                         self.pairs.push((parent, GROUP | g));
                     }
                     self.stack.push(g);

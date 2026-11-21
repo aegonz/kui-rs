@@ -841,6 +841,18 @@ impl Uploader {
         }
     }
 
+    /// End a frame that submits no frame (an identical composite): its
+    /// staged copies, if any, are submitted on their own (whether they
+    /// were), and the next frame runs its own completion check.
+    pub(crate) fn end_unsubmitted(&mut self, shared: &DeviceShared) -> bool {
+        let alone = !self.lost && (!self.copies.is_empty() || !self.textures.is_empty());
+        self.flush_pending(shared);
+        self.mode = Mode::Undecided;
+        self.staged_this_frame = false;
+        self.reserved = 0;
+        alone
+    }
+
     /// Submit the copies staged so far on their own, closing the active
     /// region.
     fn flush_copies(&mut self, shared: &DeviceShared) {

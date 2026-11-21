@@ -38,6 +38,19 @@ pub(crate) struct Rows {
     /// The rows the last [`Self::resolve`] changed, for [`Self::write`];
     /// reserved at the table's size, so it never grows.
     changed: Vec<u32>,
+    /// For damage, since the last drawn frame ([`Self::drawn`]): each row
+    /// whose resolved bytes changed, once, with what they were then
+    /// (`before`, valid where `noted`), and whether the table was resolved
+    /// whole (every row new: full damage). Reserved at the table's size.
+    moved: Vec<u32>,
+    before: Vec<RowResolved>,
+    noted: Vec<bool>,
+    whole_since: bool,
+    /// Since the last drawn frame: the rows whose local row was written
+    /// (each once), so damage knows which rows a moved container carried
+    /// as they were. Reserved at the table's size.
+    rewritten: Vec<u32>,
+    rewritten_at: Vec<bool>,
     pub(crate) out_of_range: u64,
     pub(crate) depth_exceeded: u64,
     /// Bumped whenever a local row is written or dropped: the layering's
@@ -78,6 +91,12 @@ impl Rows {
             whole: true,
             pending: true,
             changed: Vec::with_capacity(rows),
+            moved: Vec::with_capacity(rows),
+            before: vec![RowResolved::IDENTITY; rows],
+            noted: vec![false; rows],
+            whole_since: true,
+            rewritten: Vec::with_capacity(rows),
+            rewritten_at: vec![false; rows],
             out_of_range: 0,
             depth_exceeded: 0,
             version: 0,
@@ -121,6 +140,13 @@ impl Rows {
             match self.local.get_mut(index as usize) {
                 Some(slot) => {
                     *slot = Some(write.row);
+                    let at = index as usize;
+                    if !self.rewritten_at[at] {
+                        // Once per row between drawn frames: within the
+                        // reservation.
+                        self.rewritten_at[at] = true;
+                        self.rewritten.push(index);
+                    }
                     self.high = self.high.max(index + 1);
                     self.pending = true;
                     self.version += 1;
@@ -166,13 +192,69 @@ impl Rows {
         for index in 0..end {
             let row = self.resolve_one(index);
             if self.whole || row != self.resolved[index] {
+                if !self.noted[index] {
+                    // At most once per row between drawn frames: within the
+                    // reservation.
+                    self.noted[index] = true;
+                    self.before[index] = self.resolved[index];
+                    self.moved.push(index as u32);
+                }
                 self.resolved[index] = row;
                 // At most one per row: within the reservation.
                 self.changed.push(index as u32);
             }
         }
+        self.whole_since |= self.whole;
         self.whole = false;
         self.changed.len() as u64 * ROW_SIZE
+    }
+
+    /// The rows whose resolved bytes changed since the last drawn frame,
+    /// each once.
+    pub(crate) fn moved(&self) -> &[u32] {
+        &self.moved
+    }
+
+    /// Row `index` as the last drawn frame read it: before its first change
+    /// since, else as it is.
+    pub(crate) fn before(&self, index: u32) -> &RowResolved {
+        let at = index as usize;
+        match self.noted.get(at) {
+            Some(true) => &self.before[at],
+            _ => self.resolved.get(at).unwrap_or(&RowResolved::IDENTITY),
+        }
+    }
+
+    /// Row `index` as it is now (the identity past the table).
+    pub(crate) fn now(&self, index: u32) -> &RowResolved {
+        self.resolved
+            .get(index as usize)
+            .unwrap_or(&RowResolved::IDENTITY)
+    }
+
+    /// Whether row `index`'s local row was written since the last drawn
+    /// frame.
+    pub(crate) fn rewritten(&self, index: u32) -> bool {
+        self.rewritten_at.get(index as usize) == Some(&true)
+    }
+
+    /// Whether the table was resolved whole since the last drawn frame: a
+    /// new window, or a loss.
+    pub(crate) const fn whole_since(&self) -> bool {
+        self.whole_since
+    }
+
+    /// A frame drew the rows as they are: the changes since start over.
+    pub(crate) fn drawn(&mut self) {
+        for &index in &self.moved {
+            self.noted[index as usize] = false;
+        }
+        self.moved.clear();
+        for &index in &self.rewritten {
+            self.rewritten_at[index as usize] = false;
+        }
+        self.rewritten.clear();
+        self.whole_since = false;
     }
 
     /// Write the rows the last [`Self::resolve`] changed; returns the bytes.
