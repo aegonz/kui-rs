@@ -16,8 +16,8 @@
 //!   for three windows, a `Shared`, and a `Shared` made for three
 //!   windows. Two peer windows take and drop slots of the several-window
 //!   cells ([`Op::Peer`]), which must not change what the live window
-//!   sees. A `Shared` store re-runs its readers even when equal (no
-//!   compare yet);
+//!   sees. A store equal to the cell's value is skipped, by both kinds
+//!   ([`compares`]), so it wakes nothing and re-runs no reader;
 //! - locals, phase locals, and an extra state behind a pointer local:
 //!   [`Op::Swap`] removes it and inserts another, whose locals take the
 //!   freed ids (in another order), and the pointer's mark re-runs its
@@ -186,10 +186,10 @@ fn burst(local: u8, value: u64, count: u8) -> impl Iterator<Item = (u8, u64)> {
     (0..count).map(move |i| ((local + i) % LOCALS as u8, (value + u64::from(i)) % VALUES))
 }
 
-/// Whether a store of the value cell `cell` holds is skipped: a `Latest`
-/// compares, a `Shared` does not yet.
+/// Whether a store of the value cell `cell` holds is skipped: every cell
+/// compares, a `Latest` by words and a `Shared` by `PartialEq` (S5b1).
 pub const fn compares(cell: u8) -> bool {
-    cell < SHARED
+    cell < CELLS as u8
 }
 
 /// A window's size: device pixels, and the scale in halves (2 is scale 1).
@@ -1519,7 +1519,17 @@ impl Tx {
             Self::Latest(tx) => {
                 tx.store(value);
             }
-            Self::Shared(tx) => tx.store(value),
+            Self::Shared(tx) => {
+                tx.store(value);
+            }
+        }
+    }
+
+    /// This writer, if it is a `Shared`'s.
+    const fn shared_mut(&mut self) -> Option<&mut SharedTx<u64>> {
+        match self {
+            Self::Shared(tx) => Some(tx),
+            Self::Latest(_) => None,
         }
     }
 }
@@ -2493,6 +2503,25 @@ pub struct Summary {
     pub spilled: u64,
     /// Frames that deferred a spinning node's second Build.
     pub spun: u64,
+    /// `Shared` stores equal to the cell's value (skipped).
+    pub shared_equal: u64,
+    /// `Shared` stores of a new value.
+    pub shared_unequal: u64,
+}
+
+impl Summary {
+    /// Count `op`, before it applies, if it is a `Shared` store.
+    fn tally_shared(&mut self, reference: &Reference, op: &Op) {
+        if let Op::Store { cell, .. } = *op
+            && cell >= SHARED
+        {
+            if reference.wakes(op) {
+                self.shared_unequal += 1;
+            } else {
+                self.shared_equal += 1;
+            }
+        }
+    }
 }
 
 /// A run that failed: where, which checks, and the batch that made it.
@@ -2556,10 +2585,29 @@ pub fn check(run: &Run) -> Result<Summary, Failure> {
 /// first op (a mutant's tests plant one there; the fresh windows stay
 /// clean).
 pub fn check_with(run: &Run, plant: impl FnOnce(&mut Phases)) -> Result<Summary, Failure> {
+    check_planted(run, |live| plant(live.harness.core_mut().phases_mut()))
+}
+
+/// Run `run`, with `plant` applied to each of the live world's `Shared`
+/// writers before the first op (a store mutant's tests plant one there).
+pub fn check_with_shared(
+    run: &Run,
+    mut plant: impl FnMut(&mut SharedTx<u64>),
+) -> Result<Summary, Failure> {
+    check_planted(run, |live| {
+        live.txs
+            .iter_mut()
+            .filter_map(Tx::shared_mut)
+            .for_each(&mut plant);
+    })
+}
+
+/// Run `run`, with `plant` applied to the live side before the first op.
+fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Failure> {
     let mut rng = Rng(run.seed);
     let mut reference = Reference::default();
     let mut live = Live::new(reference.values(), reference.screen);
-    plant(live.harness.core_mut().phases_mut());
+    plant(&mut live);
     let mut summary = Summary::default();
     let mut batch = Vec::with_capacity(8);
     let mut removed = Vec::new();
@@ -2573,6 +2621,7 @@ pub fn check_with(run: &Run, plant: impl FnOnce(&mut Phases)) -> Result<Summary,
         let size = (1 + rng.below(8)).min(run.ops - summary.ops);
         for _ in 0..size {
             let op = draw(&mut rng, &reference, run);
+            summary.tally_shared(&reference, &op);
             woke |= reference.wakes(&op);
             quiet &= reference.keeps_edges(&op);
             structure |= op.is_structure();

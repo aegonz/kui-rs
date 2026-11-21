@@ -7,7 +7,7 @@
 //! The positive control plants one allocation in a measured region and
 //! sees it counted, so a zero is a reading, not a counter that never moves.
 
-use kui_core::ab::CellStore;
+use kui_core::ab::{CellStore, CellStoreEqual};
 use kui_core::cells::{Changes, Latest, Rows, Shared, writer_waits};
 use kui_core::inbox::{Budget, Inbox, Overflow};
 use kui_counters::alloc::{Counting, Snapshot};
@@ -110,6 +110,22 @@ fn a_drain_of_4096_changed_cells_allocates_nothing_and_no_writer_waits() {
 #[test]
 fn the_cell_store_frame_allocates_nothing() {
     let mut store = CellStore::new();
+    for k in 0..8 {
+        store.frame(k);
+    }
+    let measured = allocations(|| {
+        for k in 8..1_000 {
+            store.frame(k);
+        }
+    });
+    assert_eq!(measured, 0);
+}
+
+/// The timing check's `core/cell_store_equal` frame: an equal store of
+/// each value cell, the empty drain and a read of each.
+#[test]
+fn the_equal_cell_store_frame_allocates_nothing() {
+    let mut store = CellStoreEqual::new();
     for k in 0..8 {
         store.frame(k);
     }
