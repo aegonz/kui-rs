@@ -384,7 +384,8 @@ impl<T> std::fmt::Debug for Inbox<T> {
 
 impl<T> std::fmt::Debug for InboxTx<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // A closed inbox's id is free, or another cell's.
+        // A closed inbox's id is free, or another cell's. Takes the queue
+        // lock, so a `{:?}` contends with pushes for a moment.
         if self.shared.lock().closed {
             return f.debug_struct("InboxTx").field("closed", &true).finish();
         }
