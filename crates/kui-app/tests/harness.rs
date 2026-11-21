@@ -1,6 +1,7 @@
 //! The frame step: a kui-core window at the panel's size, through
 //! kui-host's real window loop on a scripted clock.
 
+use kui_app::Viewport;
 use kui_app::testing::{Env, Harness, Step};
 use kui_core::cells::{Latest, Shared};
 use kui_core::node::{LaneBits, MountSpec, NodeKind};
@@ -8,7 +9,7 @@ use kui_core::phase::{Body, PAINT, PaintCx, Rd, lane::Paint};
 use kui_core::slots::At;
 use kui_frame::SlotOutcome;
 use kui_host::app::window_loop::UiCore;
-use kui_host::event::WindowEvent;
+use kui_host::event::{WindowEvent, WindowGeometry};
 
 /// A root that reads a price and a book in Paint. Its cells are made
 /// through the harness, after it.
@@ -138,6 +139,39 @@ fn a_frame_the_loop_asks_for_presents_the_picture() {
     harness.send(WindowEvent::Occluded { occluded: false });
     let step = harness.steps(30);
     assert_eq!((step.builds, step.frames), (1, 1), "{step:?}");
+}
+
+/// A resize and a scale change lay the window out in its new geometry
+/// from the next frame, which shows it: the root's rect is the logical
+/// size, on the device grid.
+#[test]
+fn a_resize_lays_the_window_out_again() {
+    let mut harness = Harness::new(Env::PANEL, ());
+    let root = harness.root();
+    let rect = |harness: &Harness| harness.core().phases().rect(root);
+    assert_eq!(rect(&harness), Some([0.0, 0.0, 1512.0, 982.0]));
+    harness.send(WindowEvent::Resized {
+        geometry: WindowGeometry::from_logical_pixels(800, 601, 2.0),
+    });
+    let step = harness.step();
+    assert_eq!((step.builds, step.frames), (1, 1), "{step:?}");
+    let viewport = Viewport {
+        width: 1600,
+        height: 1202,
+        scale: 2.0,
+    };
+    assert_eq!(harness.core().viewport(), viewport);
+    assert_eq!(rect(&harness), Some([0.0, 0.0, 800.0, 601.0]));
+    harness.send(WindowEvent::ScaleFactorChanged {
+        geometry: WindowGeometry::from_logical_pixels(801, 601, 1.5),
+    });
+    let step = harness.step();
+    assert_eq!((step.builds, step.frames), (1, 1), "{step:?}");
+    assert_eq!(harness.core().phases().scale(), 1.5);
+    // 1202 by 902 device pixels at 1.5: 801.33 by 601.33 points, on the
+    // grid.
+    assert_eq!(rect(&harness), Some([0.0, 0.0, 1202.0 / 1.5, 902.0 / 1.5]));
+    assert_eq!(harness.steps(30), Step::default(), "then nothing");
 }
 
 /// A frame drawn but never presented (its acquire failed) is presented by

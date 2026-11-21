@@ -5,9 +5,10 @@
 //! node table and bodies, change set and cell rows, read edges, states and
 //! visit counts), the frame's records, and, when it draws, a kui-render
 //! window and its retained target. A frame runs the phases (the drain,
-//! ingest, then Build to Props), and applies and renders the records Paint
-//! and Props wrote, all on the window's one UI thread; the encode copies
-//! the retained target onto the drawable. It reads no clock.
+//! ingest, then Build to Props, laid out in the window's viewport, which a
+//! resize or a scale change sets), and applies and renders the records
+//! Paint and Props wrote, all on the window's one UI thread; the encode
+//! copies the retained target onto the drawable. It reads no clock.
 //!
 //! With `testing`, [`testing`] steps a `CoreWindow` headless through
 //! kui-host's real window loop on a scripted clock, at production scale,

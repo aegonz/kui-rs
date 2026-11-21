@@ -30,6 +30,24 @@
 //! 5. Semantics, while assistive technology is on
 //!    ([`Phases::set_semantics`]); otherwise its marks drop.
 //!
+//! **Layout** (S6): constraints go down, sizes come up. A parent measures
+//! each child it shows once a run ([`MeasureCx::measure`]): the child's
+//! committed entry answers when the child is clean and the constraints
+//! are those of its last commit; otherwise its measure runs there, nested,
+//! with its own log level. The Measure pass re-measures each listed node
+//! in place under its committed constraints (every root under the
+//! viewport's, [`Phases::set_viewport`]); a size change marks the parent
+//! (the climb), an unchanged one stops there (the cutoff), so tight
+//! constraints are a relayout boundary. A child its parent's run did not
+//! measure is unmeasured: size 0 with its subtree. Sizes, constraints and
+//! offsets are rounded to whole device pixels ([`crate::layout`]). At the
+//! pass's end each node whose size changed since the frame began runs its
+//! Place and Paint, and its parent's Place ([`Phases::resized`]); Place
+//! sets each child's offset ([`PlaceCx::place`], [`Phases::moved`]). A
+//! mount, an unmount and an order-changing move mark the parent's Measure
+//! and Place. A frame that changes no size, constraint or tree runs no
+//! Measure and no Place.
+//!
 //! **Outside the frame** a [`Lease`] edits the window: states, nodes,
 //! queued-ingest inboxes, and untracked reads (`get`). No writer context
 //! holds one, so phase code cannot read a cell untracked. Removing a state
@@ -39,11 +57,12 @@
 //! from the pending sources' lane summaries, for the scheduler's latch
 //! (not yet wired: every write wakes as Paint).
 //!
-//! Left to later stages: the equality skip, reconcile and memos,
-//! measure and relayout boundaries, records, and publish.
+//! Left to later stages: the equality skip, reconcile and memos, dry
+//! layout queries and layout rounds (S6c), records, and publish.
 
 mod cx;
 mod edges;
+mod measure;
 mod state;
 
 use std::any::Any;
@@ -55,17 +74,21 @@ use kui_records::FrameDelta;
 pub use cx::{BuildCx, Marks, MeasureCx, PaintCx, PlaceCx, PropsCx, Rd, SemanticsCx};
 #[cfg(feature = "mutants")]
 pub use edges::EdgeMutant;
+#[cfg(feature = "mutants")]
+pub use measure::LayoutMutant;
 pub use state::{StateCx, StateId};
 
 use crate::cells::{CellId, Changes, Rows};
 use crate::inbox::{Budget, Inbox};
+use crate::layout::{Constraints, Size};
 use crate::node::{
-    LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeKind, NodeTable, Unmounted,
+    LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeKind, NodeRef, NodeTable, Unmounted,
 };
 use crate::slots::At;
 use crate::visits::Visits;
 use cx::{Log, Queue};
 use edges::{Edges, Fwd, LANES, OVERLAY_PAINT, OVERLAY_PROPS};
+use measure::{Entry, Layout, MAX_NESTING, Nest, rect_size};
 use state::{StateKey, States};
 
 /// The lanes, as types: a reader's lane is its [`Rd`]'s.
@@ -194,15 +217,29 @@ impl DemandClass {
     }
 }
 
-/// What a node does in each lane. Each method's default does nothing.
+/// What a node does in each lane. Each method's default does nothing, but
+/// Measure's and Place's: the stack rule ([`MeasureCx::stack`]) and every
+/// child at the node's origin.
 #[allow(unused_variables)]
 pub trait Body: Any + Send + 'static {
     /// Build: read what the node shows, mount and keep its children.
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {}
-    /// Measure: its size.
-    fn measure(&mut self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) {}
-    /// Place: its rect.
-    fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {}
+    /// Measure: its size under [`MeasureCx::constraints`], from the sizes
+    /// of the children it measures. The runner clamps the size to the
+    /// constraints and rounds it to the device grid. It takes `&self`:
+    /// layout state kept in a body is deliberate (a `Cell`).
+    fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        cx.stack()
+    }
+    /// Place: its children's offsets from its origin, from its size and
+    /// theirs ([`PlaceCx::place`]).
+    fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        let mut child = cx.first_child();
+        while let Some(at) = child {
+            cx.place(at, 0.0, 0.0);
+            child = cx.next_sibling(at);
+        }
+    }
     /// Paint: its records.
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {}
     /// Props: its property rows.
@@ -275,14 +312,21 @@ struct Built {
     entry: u8,
 }
 
-/// The node table, each node's body, rect and Build stamp, and the work
-/// lists.
+/// The node table, each node's body, rect, Build stamp and layout entry,
+/// and the work lists.
 pub(crate) struct Tree {
     table: NodeTable,
     bodies: Vec<Option<Box<dyn Body>>>,
+    /// Each node's offset from its parent's origin and committed size.
     rects: Vec<[f32; 4]>,
     built: Vec<Built>,
+    entries: Vec<Entry>,
+    /// The deepest depth mounted so far: the log stack's size.
+    deepest: u16,
     work: Work,
+    /// [`LayoutMutant::NoParentMark`] is planted.
+    #[cfg(feature = "mutants")]
+    no_parent_mark: bool,
 }
 
 /// Set `lane`'s bit on `node` and list it, unless it is set.
@@ -312,13 +356,51 @@ impl Tree {
             self.bodies.resize_with(index + 1, || None);
             self.rects.resize(index + 1, [0.0; 4]);
             self.built.resize(index + 1, Built::default());
+            self.entries.resize(index + 1, Entry::NONE);
         }
         self.bodies[index] = Some(body);
         self.rects[index] = [0.0; 4];
-        // A new node in a reused slot has not built.
+        // A new node in a reused slot has not built, nor been measured.
         self.built[index] = Built::default();
+        self.entries[index] = Entry::NONE;
+        let depth = self.table.node(node).map_or(0, NodeRef::depth);
+        self.deepest = self.deepest.max(depth);
         self.dirty_all(node, LaneBits::from_bits(0b1_1111));
+        if !self.planted_no_parent_mark() {
+            self.mark_parent(parent);
+        }
         Ok(node)
+    }
+
+    /// A child of `parent` came, went or moved: its Measure and Place run.
+    fn mark_parent(&mut self, parent: Option<NodeId>) {
+        if let Some(parent) = parent {
+            dirty(&mut self.table, &mut self.work, parent, MEASURE);
+            dirty(&mut self.table, &mut self.work, parent, PLACE);
+        }
+    }
+
+    #[cfg(feature = "mutants")]
+    const fn planted_no_parent_mark(&self) -> bool {
+        self.no_parent_mark
+    }
+
+    #[cfg(not(feature = "mutants"))]
+    const fn planted_no_parent_mark(&self) -> bool {
+        false
+    }
+
+    /// Move `node` among its siblings; a new order marks the parent. The
+    /// order is unchanged exactly when the next sibling is.
+    fn move_to(&mut self, node: NodeId, at: At) -> Result<(), NodeError> {
+        let before = self.table.node(node).map(NodeRef::next_sibling);
+        self.table.move_to(node, at)?;
+        let after = self.table.node(node).map(NodeRef::next_sibling);
+        if before != after {
+            let parent = self.table.node(node).and_then(NodeRef::parent);
+            self.mark_parent(parent);
+        }
+        Ok(())
     }
 
     fn dirty_all(&mut self, node: NodeId, lanes: LaneBits) {
@@ -338,6 +420,7 @@ impl Tree {
         mut removed: impl FnMut(Unmounted),
     ) -> Result<u32, NodeError> {
         gone.clear();
+        let parent = self.table.node(node).and_then(NodeRef::parent);
         let count = self.table.unmount(node, |node| {
             gone.push(node.id);
             removed(node);
@@ -346,6 +429,7 @@ impl Tree {
             edges.unmount(&self.table, node, visits);
             self.bodies[node.index() as usize] = None;
         }
+        self.mark_parent(parent);
         Ok(count)
     }
 
@@ -496,7 +580,11 @@ pub struct Phases {
     inboxes: Inboxes,
     queue: Queue,
     marks: Marks,
-    log: Log,
+    /// The read logs: level 0 for every lane's run, and one more for each
+    /// nested Measure run (S6 §4), sized before the Measure pass to the
+    /// deepest depth plus one.
+    levels: Vec<Log>,
+    layout: Layout,
     /// Build's copy of a reader's previous reads (its writer may change
     /// other nodes' edges).
     prev: Vec<Fwd>,
@@ -531,7 +619,11 @@ impl Phases {
             bodies: Vec::with_capacity(config.nodes),
             rects: Vec::with_capacity(config.nodes),
             built: Vec::with_capacity(config.nodes),
+            entries: Vec::with_capacity(config.nodes),
+            deepest: 0,
             work: Work::default(),
+            #[cfg(feature = "mutants")]
+            no_parent_mark: false,
         };
         let root = tree
             .mount(
@@ -552,7 +644,8 @@ impl Phases {
             },
             queue: Queue::default(),
             marks: Marks::new(),
-            log: Log::new(),
+            levels: vec![Log::new()],
+            layout: Layout::new(),
             prev: Vec::new(),
             gone: Vec::new(),
             changed: Vec::with_capacity(capacity),
@@ -638,6 +731,101 @@ impl Phases {
         self.edges.plant(mutant);
     }
 
+    /// Plant `mutant` on layout (the oracle's tests).
+    #[cfg(feature = "mutants")]
+    pub fn plant_layout(&mut self, mutant: LayoutMutant) {
+        self.layout.mutant = Some(mutant);
+        self.tree.no_parent_mark = mutant == LayoutMutant::NoParentMark;
+    }
+
+    /// Lay out in a viewport of `width` by `height` device pixels at
+    /// `scale` device pixels per logical unit: every root's constraints
+    /// are tight to its logical size, on the device grid. A change marks
+    /// every root's Measure; a scale change also turns every hit into a
+    /// miss in the next Measure pass, and every node it measures counts
+    /// as resized, so every offset is rounded on the new grid. The first
+    /// viewport is 0 by 0 at scale 1.
+    ///
+    /// # Panics
+    ///
+    /// When `scale` is not finite and positive.
+    pub fn set_viewport(&mut self, width: u32, height: u32, scale: f32) {
+        assert!(
+            scale.is_finite() && scale > 0.0,
+            "a viewport's scale must be finite and positive, not {scale}"
+        );
+        let size = Size::new(width as f32 / scale, height as f32 / scale).snap(scale);
+        let root = Constraints::tight(size);
+        let rescale = scale != self.layout.scale;
+        if root == self.layout.root && !rescale {
+            return;
+        }
+        self.layout.root = root;
+        self.layout.scale = scale;
+        self.layout.rescale |= rescale;
+        let Tree { table, work, .. } = &mut self.tree;
+        let mut next = table.roots().first();
+        while let Some(root) = next {
+            next = table.node(root).and_then(NodeRef::next_sibling);
+            dirty(table, work, root, MEASURE);
+        }
+    }
+
+    /// The viewport's logical size: every root's size.
+    pub const fn viewport(&self) -> Size {
+        self.layout.root.max
+    }
+
+    /// Device pixels per logical unit.
+    pub const fn scale(&self) -> f32 {
+        self.layout.scale
+    }
+
+    /// `node`'s rect: its offset from its parent's origin (a root's is 0)
+    /// and its committed size, on the device grid; all 0 while it is
+    /// unmeasured.
+    pub fn rect(&self, node: NodeId) -> Option<[f32; 4]> {
+        self.tree
+            .table
+            .contains(node)
+            .then(|| self.tree.rects[node.index() as usize])
+    }
+
+    /// `node`'s rect from the window's origin: a walk up its parents (for
+    /// tests).
+    pub fn abs_rect(&self, node: NodeId) -> Option<[f32; 4]> {
+        let mut rect = self.rect(node)?;
+        for parent in self.tree.table.ancestors(node).skip(1) {
+            let origin = self.tree.rects[parent.index() as usize];
+            rect[0] += origin[0];
+            rect[1] += origin[1];
+        }
+        Some(rect)
+    }
+
+    /// The constraints of `node`'s last commit: `None` before its first,
+    /// once unmeasured, and when it is not mounted.
+    pub fn constraints(&self, node: NodeId) -> Option<Constraints> {
+        if !self.tree.table.contains(node) {
+            return None;
+        }
+        self.tree.entries[node.index() as usize].committed
+    }
+
+    /// The nodes whose size changed in the last frame, each once: a new
+    /// size, a first commit, an unmeasure, or any measure after a scale
+    /// change.
+    pub fn resized(&self) -> &[NodeId] {
+        &self.layout.resized
+    }
+
+    /// The nodes whose offset changed in the frame running or last run,
+    /// each once: complete from its Place→Paint boundary on (only Place
+    /// places) until the next frame starts.
+    pub fn moved(&self) -> &[NodeId] {
+        &self.layout.moved
+    }
+
     /// Whether work waits that no wake will ask for: deferred lanes, a
     /// lease's marks or lane bits.
     pub fn wants_frame(&self) -> bool {
@@ -674,38 +862,12 @@ impl Phases {
     /// One frame. See the module doc. `full`: every node paints and
     /// writes its props (a FULL delta).
     pub fn frame(&mut self, full: bool, delta: &mut FrameDelta) -> Frame {
-        self.number = self.number.wrapping_add(1);
-        if self.number == 0 {
-            // Wrapped: no stamp may name a frame to come.
-            self.tree.built.fill(Built::default());
-            self.number = 1;
-        }
-        let Tree { table, work, .. } = &mut self.tree;
-        for (node, lane) in self.deferred.drain(..) {
-            dirty(table, work, node, lane);
-        }
-        self.take();
-        self.propagate(None);
-        if full {
-            for index in 0..self.tree.table.slots() {
-                if let Some(node) = self.tree.table.id_at(index) {
-                    self.tree
-                        .dirty_all(node, LaneBits::from_bits(1 << PAINT | 1 << PROPS));
-                }
-            }
-        }
+        self.begin(full);
         let mut shown = full;
-        for lane in BUILD..=PROPS {
-            if lane == PAINT {
-                // Paint is the first reader of draw-order labels; every
-                // mount and move of the frame (a lease's, each Build's) is
-                // labelled by now.
-                self.tree.table.label_pending(|_, _, _| {});
-            }
-            let ran = self.pass(lane, full, delta);
-            shown |= lane >= PAINT && ran;
-            self.boundary(lane);
-        }
+        shown |= self.lanes(BUILD..=PLACE, full, delta);
+        // The Place→Paint boundary: every placement is made, so `moved()`
+        // names this frame's moves, each once (S7 drains it here).
+        shown |= self.lanes(PAINT..=PROPS, full, delta);
         if self.semantics {
             self.pass(SEMANTICS, full, delta);
             self.boundary(SEMANTICS);
@@ -719,6 +881,62 @@ impl Phases {
         Frame {
             shown,
             deferred: self.deferred.len(),
+        }
+    }
+
+    /// `lanes`' passes in order, each with its boundary; returns whether
+    /// Paint or Props ran.
+    fn lanes(
+        &mut self,
+        lanes: std::ops::RangeInclusive<u8>,
+        full: bool,
+        delta: &mut FrameDelta,
+    ) -> bool {
+        let mut shown = false;
+        for lane in lanes {
+            if lane == PAINT {
+                // Paint is the first reader of draw-order labels; every
+                // mount and move of the frame (a lease's, each Build's) is
+                // labelled by now.
+                self.tree.table.label_pending(|_, _, _| {});
+            }
+            let ran = self.pass(lane, full, delta);
+            shown |= lane >= PAINT && ran;
+            self.boundary(lane);
+        }
+        shown
+    }
+
+    /// A frame's start: its number, the layout lists cleared, the deferred
+    /// marks listed, the drain and ingest, and a FULL frame's marks.
+    fn begin(&mut self, full: bool) {
+        self.number = self.number.wrapping_add(1);
+        if self.number == 0 {
+            // Wrapped: no stamp may name a frame to come.
+            self.tree.built.fill(Built::default());
+            for entry in &mut self.tree.entries {
+                entry.touched = 0;
+                entry.moved = 0;
+            }
+            self.number = 1;
+        }
+        self.layout.frame = self.number;
+        self.layout.touched.clear();
+        self.layout.resized.clear();
+        self.layout.moved.clear();
+        let Tree { table, work, .. } = &mut self.tree;
+        for (node, lane) in self.deferred.drain(..) {
+            dirty(table, work, node, lane);
+        }
+        self.take();
+        self.propagate(None);
+        if full {
+            for index in 0..self.tree.table.slots() {
+                if let Some(node) = self.tree.table.id_at(index) {
+                    self.tree
+                        .dirty_all(node, LaneBits::from_bits(1 << PAINT | 1 << PROPS));
+                }
+            }
         }
     }
 
@@ -819,6 +1037,9 @@ impl Phases {
 
     /// Run every node listed in `lane`; returns whether any ran.
     fn pass(&mut self, lane: u8, full: bool, delta: &mut FrameDelta) -> bool {
+        if lane == MEASURE {
+            return self.measure_pass();
+        }
         let bit = LaneBits::from_bits(1 << lane);
         let mut ran = false;
         while let Some(node) = self.tree.work.pop(lane) {
@@ -835,7 +1056,7 @@ impl Phases {
             };
             self.visits.node(lane);
             ran = true;
-            self.log.reset();
+            self.levels[0].reset();
             self.run(lane, node, &mut *body, full, delta);
             if self.tree.table.contains(node) {
                 self.commit(node, lane);
@@ -884,7 +1105,8 @@ impl Phases {
             rows,
             states,
             edges,
-            log,
+            levels,
+            layout,
             prev,
             tree,
             queue,
@@ -892,6 +1114,7 @@ impl Phases {
             gone,
             ..
         } = self;
+        let log = &levels[0];
         let index = node.index() as usize;
         if lane == BUILD {
             prev.clear();
@@ -910,17 +1133,32 @@ impl Phases {
             );
             return;
         }
+        if lane == PLACE {
+            let Tree {
+                table,
+                rects,
+                entries,
+                ..
+            } = &mut *tree;
+            body.place(
+                &Rd::new(rows, states, edges.fwd(node, lane), log, node),
+                &mut PlaceCx {
+                    node,
+                    queue,
+                    table,
+                    rects,
+                    entries,
+                    moved: &mut layout.moved,
+                    visits,
+                    scale: layout.scale,
+                    frame: layout.frame,
+                },
+            );
+            return;
+        }
         let prev = edges.fwd(node, lane);
         let rect = &mut tree.rects[index];
         match lane {
-            MEASURE => body.measure(
-                &Rd::new(rows, states, prev, log, node),
-                &mut MeasureCx { node, queue, rect },
-            ),
-            PLACE => body.place(
-                &Rd::new(rows, states, prev, log, node),
-                &mut PlaceCx { node, queue, rect },
-            ),
             PAINT => body.paint(
                 &Rd::new(rows, states, prev, log, node),
                 &mut PaintCx {
@@ -944,13 +1182,177 @@ impl Phases {
 
     /// Commit a call's reads: nothing when they matched the last call's.
     fn commit(&mut self, node: NodeId, lane: u8) {
-        let keep = self.log.cursor.get();
-        if !self.log.diverged.get() && keep as usize == self.edges.fwd(node, lane).len() {
+        let log = &self.levels[0];
+        let keep = log.cursor.get();
+        if !log.diverged.get() && keep as usize == self.edges.fwd(node, lane).len() {
             return;
         }
-        let tail = self.log.tail.borrow();
+        let tail = log.tail.borrow();
         self.edges
             .commit(&self.tree.table, node, lane, keep, &tail, &mut self.visits);
+    }
+
+    /// The Measure pass (S6 §3): deepest first, each listed node measured
+    /// in place under its committed constraints (a root under the
+    /// viewport's); a never-committed one is left to its parent, which its
+    /// mount marked. A size change marks the parent's Measure (the climb);
+    /// an unchanged size stops it (the cutoff). Returns whether any ran.
+    fn measure_pass(&mut self) -> bool {
+        let need = (usize::from(self.tree.deepest) + 1).min(MAX_NESTING);
+        if self.levels.len() < need {
+            self.levels.resize_with(need, Log::new);
+        }
+        self.layout.all_miss = std::mem::take(&mut self.layout.rescale);
+        let bit = LaneBits::from_bits(1 << MEASURE);
+        let mut ran = false;
+        while let Some(node) = self.tree.work.pop(MEASURE) {
+            let Some(lanes) = self.tree.table.lanes_mut(node) else {
+                continue;
+            };
+            lanes.remove(bit);
+            let parent = self.tree.table.node(node).and_then(NodeRef::parent);
+            let index = node.index() as usize;
+            let c = match (parent, self.tree.entries[index].committed) {
+                (None, _) => self.layout.root,
+                (Some(_), Some(c)) => c,
+                (Some(_), None) => continue,
+            };
+            let before = rect_size(&self.tree.rects[index]);
+            self.next_run();
+            ran = true;
+            let size = self.measure_in_place(node, c);
+            self.commit_deferred();
+            if let Some(parent) = parent
+                && (size != before || self.planted_endless_climb())
+                && !self.planted_no_climb()
+            {
+                dirty(&mut self.tree.table, &mut self.tree.work, parent, MEASURE);
+            }
+        }
+        self.mark_resized();
+        self.layout.all_miss = false;
+        ran
+    }
+
+    /// [`LayoutMutant::CutoffNeverStops`] is planted.
+    #[cfg(feature = "mutants")]
+    fn planted_endless_climb(&self) -> bool {
+        self.layout.planted(LayoutMutant::CutoffNeverStops)
+    }
+
+    #[cfg(not(feature = "mutants"))]
+    const fn planted_endless_climb(&self) -> bool {
+        false
+    }
+
+    /// [`LayoutMutant::NoClimb`] is planted.
+    #[cfg(feature = "mutants")]
+    fn planted_no_climb(&self) -> bool {
+        self.layout.planted(LayoutMutant::NoClimb)
+    }
+
+    #[cfg(not(feature = "mutants"))]
+    const fn planted_no_climb(&self) -> bool {
+        false
+    }
+
+    /// Start an outermost run: a new stamp, every stamp forgotten when
+    /// the count wraps.
+    fn next_run(&mut self) {
+        self.layout.run = self.layout.run.wrapping_add(1);
+        if self.layout.run == 0 {
+            for entry in &mut self.tree.entries {
+                entry.run = 0;
+            }
+            self.layout.run = 1;
+        }
+    }
+
+    /// Run `node`'s measure under `c` at level 0.
+    fn measure_in_place(&mut self, node: NodeId, c: Constraints) -> Size {
+        let Self {
+            rows,
+            states,
+            edges,
+            levels,
+            layout,
+            tree,
+            queue,
+            visits,
+            ..
+        } = self;
+        let Tree {
+            table,
+            bodies,
+            rects,
+            entries,
+            ..
+        } = tree;
+        let mut nest = Nest {
+            rows,
+            states,
+            edges,
+            table,
+            bodies,
+            levels,
+            rects,
+            entries,
+            layout,
+            visits,
+            level: 0,
+        };
+        measure::run(&mut nest, queue, node, c)
+    }
+
+    /// Commit the read lists the outermost run left, in run order.
+    fn commit_deferred(&mut self) {
+        let Layout { commits, tails, .. } = &mut self.layout;
+        for deferred in commits.drain(..) {
+            let start = deferred.start as usize;
+            let tail = &tails[start..start + deferred.len as usize];
+            self.edges.commit(
+                &self.tree.table,
+                deferred.node,
+                MEASURE,
+                deferred.keep,
+                tail,
+                &mut self.visits,
+            );
+        }
+        tails.clear();
+    }
+
+    /// At the pass's end, against the frame's start: each node whose size
+    /// changed (a first commit and an unmeasure count, and on a scale
+    /// change every node measured) is resized: its Place and Paint run,
+    /// and its parent's Place.
+    fn mark_resized(&mut self) {
+        let Layout {
+            touched,
+            resized,
+            all_miss,
+            ..
+        } = &mut self.layout;
+        let Tree {
+            table,
+            work,
+            rects,
+            entries,
+            ..
+        } = &mut self.tree;
+        for &(node, start) in touched.iter() {
+            let index = node.index() as usize;
+            let end = entries[index].committed.map(|_| rect_size(&rects[index]));
+            if start == end && !(*all_miss && end.is_some()) {
+                continue;
+            }
+            resized.push(node);
+            dirty(table, work, node, PLACE);
+            dirty(table, work, node, PAINT);
+            if let Some(parent) = table.node(node).and_then(NodeRef::parent) {
+                dirty(table, work, parent, PLACE);
+            }
+        }
     }
 }
 
@@ -1122,5 +1524,7 @@ impl Lease<'_> {
     }
 }
 
+#[cfg(all(test, not(loom)))]
+mod layout_tests;
 #[cfg(all(test, not(loom)))]
 mod tests;

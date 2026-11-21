@@ -1,10 +1,12 @@
-//! The incremental oracle: incremental equals fresh, and five planted
+//! The incremental oracle: incremental equals fresh, and eleven planted
 //! bugs and the alternating control are caught by the checks they break;
 //! the two edge bugs also by a behaviour check, with the edge check off.
+//! Each layout bug is hunted by the check named, the others it may trip
+//! first ignored.
 
 use kui_app::testing::incremental::{self, Check, Failure, Run};
 use kui_core::node::Mutant;
-use kui_core::phase::EdgeMutant;
+use kui_core::phase::{EdgeMutant, LayoutMutant};
 
 #[test]
 fn incremental_equals_fresh_over_the_suite() {
@@ -38,6 +40,7 @@ fn passes_and_covers(run: Run) {
         "reads",
         "phase write",
         "spin",
+        "viewport",
     ] {
         assert!(
             summary.by_kind.get(kind).is_some_and(|n| *n > 0),
@@ -163,4 +166,68 @@ fn an_alternating_read_order_is_caught() {
         .expect_err("the alternating reads went unseen");
     println!("alternating: {failure}");
     assert!(failure.failed(Check::EdgeWrites), "{failure}");
+}
+
+/// A run with `mutant` planted on the live layout, every check but
+/// `check` and the ones it needs ignored: it must fail `check`.
+fn hunt_layout(mutant: LayoutMutant, check: Check) {
+    const LAYOUT: &[Check] = &[Check::Frames, Check::Lanes, Check::Fresh];
+    const LANES: &[Check] = &[Check::Frames, Check::Layout, Check::Fresh];
+    let ignore = match check {
+        Check::Layout => LAYOUT,
+        Check::Lanes => LANES,
+        _ => unreachable!("a layout bug is hunted by Layout or Lanes"),
+    };
+    let run = Run {
+        ignore,
+        ..Run::HUNT
+    };
+    let failure = incremental::check_with(&run, |phases| phases.plant_layout(mutant))
+        .expect_err("the planted bug went unseen");
+    println!("{mutant:?}: {failure}");
+    assert!(failure.failed(check), "{check:?}: {failure}");
+}
+
+/// F-9: the commit before last answers, its subtree laid out since under
+/// other constraints.
+#[test]
+fn a_commit_that_hits_the_commit_before_last_is_caught() {
+    hunt_layout(LayoutMutant::CommitHitsPrevious, Check::Layout);
+}
+
+#[test]
+fn a_hit_under_new_constraints_is_caught() {
+    hunt_layout(LayoutMutant::HitIgnoresConstraints, Check::Layout);
+}
+
+#[test]
+fn a_size_change_that_does_not_climb_is_caught() {
+    hunt_layout(LayoutMutant::NoClimb, Check::Layout);
+}
+
+#[test]
+fn a_size_change_that_does_not_climb_is_caught_by_the_lanes_that_run() {
+    hunt_layout(LayoutMutant::NoClimb, Check::Lanes);
+}
+
+#[test]
+fn a_mount_that_does_not_mark_its_parent_is_caught() {
+    hunt_layout(LayoutMutant::NoParentMark, Check::Layout);
+}
+
+#[test]
+fn a_mount_that_does_not_mark_its_parent_is_caught_by_the_lanes_that_run() {
+    hunt_layout(LayoutMutant::NoParentMark, Check::Lanes);
+}
+
+/// Sizes stay right: only the runs past the cutoff show.
+#[test]
+fn a_climb_past_an_unchanged_size_is_caught() {
+    hunt_layout(LayoutMutant::CutoffNeverStops, Check::Lanes);
+}
+
+/// Sizes stay right: only the runs a hit would have saved show.
+#[test]
+fn a_commit_that_never_hits_is_caught() {
+    hunt_layout(LayoutMutant::NeverHits, Check::Lanes);
 }

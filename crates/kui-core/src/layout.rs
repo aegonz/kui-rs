@@ -1,0 +1,189 @@
+//! Layout's units: [`Size`] and [`Constraints`], on the device grid.
+//!
+//! A window lays out in logical units (points). Constraints go down,
+//! sizes come up (`phase::Body::measure`), and each parent places its
+//! children (`phase::Body::place`). The runner rounds every constraint
+//! bound, committed size and offset to whole device pixels with [`snap`]:
+//! `(v · s).round() / s`, with an infinite bound kept. Hit tests and
+//! records therefore see the same rects, and two paths to one size give
+//! the same bits, so the size cutoff and the layout cache hold exactly.
+//!
+//! The rounding is monotone, keeps `min <= max` and infinity, and is
+//! idempotent in `f32`. At a fractional scale (1.5) a whole logical
+//! coordinate is not a whole device pixel: 1 rounds to 4/3.
+
+#![forbid(unsafe_code)]
+
+/// A width and a height, in logical units.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Size {
+    /// Across.
+    pub width: f32,
+    /// Down.
+    pub height: f32,
+}
+
+impl Size {
+    /// Nothing across or down.
+    pub const ZERO: Self = Self::new(0.0, 0.0);
+
+    /// `width` by `height`.
+    pub const fn new(width: f32, height: f32) -> Self {
+        Self { width, height }
+    }
+
+    /// Whether both sides are finite.
+    pub const fn is_finite(self) -> bool {
+        self.width.is_finite() && self.height.is_finite()
+    }
+
+    /// Each side rounded to the device grid of `scale` ([`snap`]).
+    #[must_use]
+    pub fn snap(self, scale: f32) -> Self {
+        Self::new(snap(self.width, scale), snap(self.height, scale))
+    }
+}
+
+/// The sizes a parent allows a child: from `min` to `max` on each side.
+/// `max` may be infinite (unbounded); `min` is finite and at most `max`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Constraints {
+    /// The smallest size allowed.
+    pub min: Size,
+    /// The largest size allowed.
+    pub max: Size,
+}
+
+impl Constraints {
+    /// Any size at all.
+    pub const UNBOUNDED: Self = Self::loose(Size::new(f32::INFINITY, f32::INFINITY));
+
+    /// Exactly `size`.
+    pub const fn tight(size: Size) -> Self {
+        Self {
+            min: size,
+            max: size,
+        }
+    }
+
+    /// Up to `max`.
+    pub const fn loose(max: Size) -> Self {
+        Self {
+            min: Size::ZERO,
+            max,
+        }
+    }
+
+    /// These with no minimum.
+    #[must_use]
+    pub const fn loosen(self) -> Self {
+        Self::loose(self.max)
+    }
+
+    /// Whether they allow one size alone: a child under them cannot change
+    /// size, so a size change below it climbs no further.
+    pub fn is_tight(self) -> bool {
+        self.min == self.max
+    }
+
+    /// Whether `min` is finite and at most `max` on each side.
+    pub fn is_valid(self) -> bool {
+        self.min.is_finite()
+            && self.min.width <= self.max.width
+            && self.min.height <= self.max.height
+    }
+
+    /// `size` clamped to these, side by side.
+    pub fn constrain(self, size: Size) -> Size {
+        Size::new(
+            size.width.min(self.max.width).max(self.min.width),
+            size.height.min(self.max.height).max(self.min.height),
+        )
+    }
+
+    /// Each bound rounded to the device grid of `scale` ([`snap`]).
+    #[must_use]
+    pub fn snap(self, scale: f32) -> Self {
+        Self {
+            min: self.min.snap(scale),
+            max: self.max.snap(scale),
+        }
+    }
+}
+
+/// `value` rounded to the device grid of `scale`, in logical units:
+/// `(value · scale).round() / scale`. An infinite value is kept, and so is
+/// a NaN.
+pub fn snap(value: f32, scale: f32) -> f32 {
+    if value.is_finite() {
+        (value * scale).round() / scale
+    } else {
+        value
+    }
+}
+
+/// The size a measure that returned `raw` under `c` commits on the grid
+/// of `scale`: clamped to `c` and rounded.
+///
+/// A side that is NaN, or still infinite once clamped (an unbounded
+/// measure under an unbounded constraint), takes `c.min`'s side.
+pub fn fit(raw: Size, c: Constraints, scale: f32) -> Size {
+    let side = |value: f32, min: f32, max: f32| {
+        let clamped = if value.is_nan() {
+            min
+        } else {
+            value.min(max).max(min)
+        };
+        snap(if clamped.is_finite() { clamped } else { min }, scale)
+    };
+    Size::new(
+        side(raw.width, c.min.width, c.max.width),
+        side(raw.height, c.min.height, c.max.height),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On the grid of each scale, every rounded value is a whole number of
+    /// device pixels, rounding is idempotent, and infinity stays.
+    #[test]
+    fn values_round_to_whole_device_pixels() {
+        for scale in [1.0_f32, 1.5, 2.0] {
+            for k in -400..400 {
+                let value = k as f32 * 0.37 + 0.011;
+                let snapped = snap(value, scale);
+                let pixels = snapped * scale;
+                assert!(
+                    (pixels - pixels.round()).abs() < 1e-3,
+                    "{value} at {scale}: {snapped} is {pixels} px"
+                );
+                assert_eq!(snap(snapped, scale), snapped, "idempotent");
+            }
+            assert_eq!(snap(f32::INFINITY, scale), f32::INFINITY);
+        }
+        // A whole logical unit is not a whole device pixel at 1.5.
+        assert_eq!(snap(1.0, 1.5), 4.0 / 3.0);
+        assert_eq!(snap(-0.2, 1.0), 0.0, "-0.0 equals 0.0");
+    }
+
+    #[test]
+    fn a_measure_is_clamped_rounded_and_never_nan() {
+        let c = Constraints {
+            min: Size::new(10.0, 0.0),
+            max: Size::new(100.0, f32::INFINITY),
+        };
+        assert_eq!(fit(Size::new(3.2, 7.3), c, 2.0), Size::new(10.0, 7.5));
+        assert_eq!(fit(Size::new(240.0, 1e9), c, 1.0), Size::new(100.0, 1e9));
+        assert_eq!(
+            fit(Size::new(f32::NAN, f32::INFINITY), c, 1.0),
+            Size::new(10.0, 0.0),
+            "NaN and an unbounded measure take min"
+        );
+        assert_eq!(c.constrain(Size::ZERO), Size::new(10.0, 0.0));
+        assert!(Constraints::tight(Size::new(5.0, 5.0)).is_tight());
+        assert!(!c.loosen().is_tight() && c.loosen().min == Size::ZERO);
+        assert!(c.is_valid() && !Constraints::tight(Size::new(f32::INFINITY, 1.0)).is_valid());
+    }
+}

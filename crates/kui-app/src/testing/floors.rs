@@ -1,6 +1,7 @@
 //! The floors: one-line asserts on a [`Harness`], each with a stated
 //! warm-up. Each has a planted-failure control in `tests/floors.rs`.
 
+use kui_core::phase::MEASURE;
 use kui_counters::alloc::Snapshot;
 use kui_render::regions::AllocRegion;
 
@@ -138,6 +139,45 @@ impl Harness {
                 step.builds >= 1 && step.visits.edge_writes() == 0,
                 "edge floor: tick {frame} of {frames} wrote {} edges: {step:?}",
                 step.visits.edge_writes()
+            );
+        }
+    }
+
+    /// Layout in proportion to change: each of `frames` refreshes runs
+    /// `tick` first, builds, and counts at most `measures` Measure visits,
+    /// and at most `children` commits answered by a committed entry and at
+    /// most `children` children placed (the children of the nodes that
+    /// ran, a named cost).
+    ///
+    /// Warm-up: none. Every tick's frame is held to the bounds.
+    ///
+    /// # Panics
+    ///
+    /// On the first refresh that builds nothing or counts past a bound.
+    pub fn assert_layout(
+        &mut self,
+        frames: u32,
+        measures: u64,
+        children: u64,
+        mut tick: impl FnMut(&mut Self),
+    ) {
+        for frame in 0..frames {
+            tick(self);
+            let step = self.step();
+            let visits = step.visits;
+            assert!(
+                step.builds >= 1,
+                "layout floor: tick {frame} of {frames} built no frame: {step:?}"
+            );
+            assert!(
+                visits.lane(MEASURE) <= measures
+                    && visits.layout_hits() <= children
+                    && visits.placements() <= children,
+                "layout floor: tick {frame} of {frames} counted {} Measure visits (bound \
+                 {measures}), {} hits and {} placements (bound {children}): {visits:?}",
+                visits.lane(MEASURE),
+                visits.layout_hits(),
+                visits.placements()
             );
         }
     }

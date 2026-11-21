@@ -145,7 +145,8 @@ impl CoreWindow {
         let wake = Arc::clone(wake);
         // A cell write is new paint until the scheduler reads the demand
         // class (`Phases::pending_class`).
-        let phases = Phases::new(config, move || wake.signal(WakeReason::PAINT), root);
+        let mut phases = Phases::new(config, move || wake.signal(WakeReason::PAINT), root);
+        phases.set_viewport(viewport.width, viewport.height, viewport.scale);
         Self {
             phases,
             delta: FrameDelta::with_capacity(DELTA),
@@ -203,9 +204,17 @@ impl CoreWindow {
         self.phases.visits()
     }
 
-    /// The window's size.
+    /// The window's size: the last resize's or scale change's.
     pub const fn viewport(&self) -> Viewport {
         self.viewport
+    }
+
+    /// Lay out in `viewport` from the next frame (a resize or a scale
+    /// change).
+    pub(crate) fn resize(&mut self, viewport: Viewport) {
+        self.viewport = viewport;
+        self.phases
+            .set_viewport(viewport.width, viewport.height, viewport.scale);
     }
 
     /// The renderer and its target, when the window draws.
@@ -254,19 +263,28 @@ impl CoreWindow {
 }
 
 impl<T: Blit> UiCore<T> for CoreWindow {
-    /// Window events change no state yet: the scheduler times input
-    /// itself, and the window keeps its size and hit-tests nothing. The
-    /// events the loop answers with a frame (a redraw, a resize, an
-    /// un-occlusion) owe a repaint of the retained target. Every
-    /// un-occlusion owes one, whatever the window knew of its cover: one
-    /// the loop already knew of asks for no frame, and the next frame
-    /// presents once more than it needed to.
+    /// A resize or a scale change lays the window out in its new
+    /// geometry (its device pixels and scale) from the next frame. Other
+    /// events change no state yet: the scheduler times input itself, and
+    /// the window hit-tests nothing. The events the loop answers with a
+    /// frame (a redraw, a resize, an un-occlusion) owe a repaint of the
+    /// retained target. Every un-occlusion owes one, whatever the window
+    /// knew of its cover: one the loop already knew of asks for no frame,
+    /// and the next frame presents once more than it needed to.
     fn event(&mut self, event: &WindowEvent, _now: Instant) -> bool {
         match *event {
-            WindowEvent::RedrawRequested
-            | WindowEvent::Resized { .. }
-            | WindowEvent::ScaleFactorChanged { .. }
-            | WindowEvent::Occluded { occluded: false } => self.repaint_owed = true,
+            WindowEvent::Resized { geometry } | WindowEvent::ScaleFactorChanged { geometry } => {
+                let (width, height) = geometry.physical_size();
+                self.resize(Viewport {
+                    width,
+                    height,
+                    scale: geometry.scale_factor as f32,
+                });
+                self.repaint_owed = true;
+            }
+            WindowEvent::RedrawRequested | WindowEvent::Occluded { occluded: false } => {
+                self.repaint_owed = true;
+            }
             _ => {}
         }
         false
