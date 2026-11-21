@@ -10,14 +10,19 @@
 //! the leaves' ids and a column from each node to its leaf, both written at
 //! build time. A parent drops its index below [`HitIndex::below`] children,
 //! so a parent at the edge does not build one every frame. The index costs
-//! about 40 bytes a child: 4 MB at 100k.
+//! 40 bytes a leaf of its capacity (the next power of two), so 40 to 80 a
+//! child, and once any index exists the node column costs about 20 bytes
+//! a node of the window: about 7 MB at 100k children. A dropped index
+//! keeps its buffers on a free list for the next parent that indexes, so
+//! a window holds its largest indexes' memory for its life.
 //!
 //! **A query** (`dispatch`'s scan, at an indexed level) goes depth first,
 //! later half first, pruned by the unions. It tests each leaf it reaches
 //! with the scan's own rect test, so it yields the children under the point
-//! from last to first, as the scan does. The unions are tested with a
-//! margin of a few ulps of the coordinates (`SLACK`), so their arithmetic,
-//! which differs from the scan's, never prunes a hit.
+//! from last to first, as the scan does. Each leaf's box is padded by a few
+//! ulps of its own coordinates, and the unions are tested with a margin of
+//! a few ulps of the point's and the level's (`SLACK`), so their
+//! arithmetic, which differs from the scan's, never prunes a hit.
 //!
 //! **Restructures.** A mount, an unmount and an order-changing move all
 //! reach `Tree::mark_parent`, in every phase and in a handler. It queues the
@@ -58,6 +63,7 @@ pub struct HitIndex {
     /// A parent with more children than this builds an index.
     pub above: usize,
     /// An indexed parent with fewer children than this drops its index.
+    /// At most `above + 1`, or a new index would drop at its next upkeep.
     pub below: usize,
 }
 
@@ -127,19 +133,25 @@ const EMPTY: [f32; 4] = [
     f32::NEG_INFINITY,
     f32::NEG_INFINITY,
 ];
-/// The unions' margin, per unit of the coordinates' size: 2^-20, at
-/// least 8 ulps of an f32 there. The scan's test and a union's differ by
-/// at most 2.
+/// The boxes' padding, per unit of the coordinates' size: 2^-20, at least
+/// 8 ulps of an f32 there. The scan rounds `base + x`, then `+ width`; the
+/// query rounds `at - origin`, and a leaf's box `x + width`. Each rounding
+/// is at most half an ulp of its terms, so a box padded by its own `|x|`
+/// and `width` (`leaf_box`) and tested with a margin of `|at|`, `|origin|`
+/// and 1 (`open`) covers them many times over.
 const SLACK: f32 = 1.0 / 1_048_576.0;
 /// An index that upkeep has already refilled in this pass.
 const DONE: u32 = u32::MAX;
 /// Boxes the query's stack holds before it allocates.
 pub(super) const STACK: usize = 256;
 
-/// A child's box, from its rect: empty when it has no area.
+/// A child's box, from its rect, padded by [`SLACK`] of its own size:
+/// empty when it has no area. The leaf still decides by the scan's test.
 fn leaf_box([x, y, width, height]: [f32; 4]) -> [f32; 4] {
     if width > 0.0 && height > 0.0 {
-        [x, y, x + width, y + height]
+        let pad_x = (x.abs() + width) * SLACK;
+        let pad_y = (y.abs() + height) * SLACK;
+        [x - pad_x, y - pad_y, x + width + pad_x, y + height + pad_y]
     } else {
         EMPTY
     }
@@ -251,6 +263,10 @@ pub(crate) struct Hits {
 
 impl Hits {
     pub(super) const fn new(config: HitIndex) -> Self {
+        debug_assert!(
+            config.below <= config.above.saturating_add(1),
+            "a hit index's `below` is above its `above` + 1"
+        );
         Self {
             config,
             indexes: Vec::new(),
