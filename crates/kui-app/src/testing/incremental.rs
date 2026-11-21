@@ -91,7 +91,12 @@
 //!   (`ModelText`), at the node's max width in whole device pixels, so the
 //!   `Layout` check holds every text leaf's rect, and the width its last
 //!   Paint would draw at (`PaintCx::text_width_px`); the sidebar's A5
-//!   widths run with wrapping labels beside them.
+//!   widths run with wrapping labels beside them;
+//! - paint: a leaf mounted with a segment draws rects and a line from its
+//!   Paint reads' sum and its size (`strokes`), now and then nothing;
+//!   [`Op::Palette`] sets palette slots through a lease. The window's
+//!   deltas are applied to a drawing-side model (`drawn`), as kui-render
+//!   would hold them.
 //!
 //! The model lays out by one set of rules in two ways. From scratch,
 //! every frame (sizes from the values after the last round's Build
@@ -125,8 +130,10 @@
 //!   when the model's drawing side changed: a segment root's origin row
 //!   (its offset from the root above, in whole device pixels, or a table
 //!   root's scale) was written with a new value, a new root's first, or
-//!   the scale changed the window's own root's (the leaves record
-//!   nothing yet);
+//!   the scale changed the window's own root's; a painting node's records
+//!   changed, or it stopped drawing; or the palette was set. A delta's key
+//!   edits may present a frame too: they follow label respreads, which the
+//!   model does not, and the store check judges them;
 //! - before it, the window's demand class was no lower than the class of
 //!   the work the model was asked for (`Demand`);
 //! - the live table's projection (each node's parent, child order, depth,
@@ -170,6 +177,19 @@
 //!   with more than two children, so the probes go through the hit index
 //!   and its upkeep. `POINTER` is drawn for no node at or under a nested
 //!   `OVERLAY` node, which the node table refuses.
+//! - the drawing side holds a segment for exactly the painting nodes
+//!   that draw, each with the model's records (what its last Paint drew,
+//!   at its size now, offset from its root now by the accumulation rule),
+//!   layer and root row; the model's origin rows; keys rising along the
+//!   tree; the model's palette (`Records`);
+//! - it holds each segment the store published as the store holds it,
+//!   keyed by its node's label, and no other (`Store`);
+//! - the step wrote exactly the segments whose model records changed and
+//!   removed those that stopped drawing (`Writes`);
+//! - a FULL replay applied to an empty drawing side gives the same
+//!   segments, every live origin row as drawn, and the palette (`Replay`);
+//! - every painting node that waits for no Paint, re-run now, draws what
+//!   the store holds (`Recheck`).
 //!
 //! Every `fresh_every` steps a fresh window is built from the model, with
 //! its values, props and viewport, and run until it wants no frame (up to
@@ -202,7 +222,7 @@ use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use kui_core::cells::{CellId, Changes, Latest, LatestTx, Local, Shared, SharedTx};
 use kui_core::inbox::{Budget, Inbox, InboxTx, Never};
@@ -220,9 +240,13 @@ use kui_core::phase::{
 };
 use kui_core::slots::At;
 use kui_core::visits::Visits;
-use kui_records::{KindId, PropId};
+use kui_records::{
+    FrameDelta, KindId, Layer, LineRec, Paint, PaletteEntry, PropId, QuadRec, RowIndex, RowKind,
+    RowLocal, SegmentId, flags,
+};
 use kui_text::{DeclaredStyles, StyleId, TextEngine, TextStyle};
 
+use super::drawn::{self, Drawn, Last, Rec, Tapped};
 use super::{Env, Harness, Step};
 use crate::Viewport;
 
@@ -779,6 +803,62 @@ fn pixels(value: f32, scale: f32) -> u64 {
 }
 
 /// A source a node reads.
+/// One thing a painting leaf draws, in its local points.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Stroke {
+    Rect([f32; 4], Paint),
+    Line([f32; 2], [f32; 2], f32, Paint),
+}
+
+/// What a painting leaf draws from its Paint reads' sum and its size: as
+/// many rects as `(sum + 1) % 4`, and a line when bit 2 of `sum` is set, in
+/// palette slots `sum` picks. A sum of 3 mod 8 draws nothing, so the
+/// segment is removed.
+fn strokes(sum: u64, size: Size) -> impl Iterator<Item = Stroke> {
+    let slot = ((sum >> 3) & 0xff) as u16;
+    let (w, h) = (size.width.min(64.0), size.height.min(64.0));
+    let rects = (0..sum.wrapping_add(1) % 4).map(move |k| {
+        let paint = Paint::slot(slot + k as u16);
+        let k = k as f32;
+        Stroke::Rect([k, 0.5 * k, w + k, h + 1.0], paint)
+    });
+    let line = (sum & 4 != 0).then(|| Stroke::Line([0.0, 0.0], [w, h], 1.0, Paint::slot(slot)));
+    rects.chain(line)
+}
+
+/// `strokes` as `PaintCx` records them at `base` (in the root's units)
+/// with `row`: rects as snapped quads, lines as lines.
+fn records(strokes: &[Stroke], [x, y]: [f32; 2], row: RowIndex) -> Vec<Rec> {
+    strokes
+        .iter()
+        .map(|&stroke| match stroke {
+            Stroke::Rect([x0, y0, x1, y1], paint) => drawn::rec(
+                &QuadRec::new([x0 + x, y0 + y, x1 + x, y1 + y], paint, row)
+                    .with_common_flags(flags::SNAP),
+            ),
+            Stroke::Line(a, b, width, paint) => drawn::rec(&LineRec::new(
+                [a[0] + x, a[1] + y],
+                [b[0] + x, b[1] + y],
+                width,
+                paint,
+                row,
+            )),
+        })
+        .collect()
+}
+
+/// [`Op::Palette`]'s entries: `count` greys from `seed`.
+fn palette_entries(count: u8, seed: u8) -> Vec<PaletteEntry> {
+    (0..count)
+        .map(|k| {
+            let grey = f32::from(seed.wrapping_add(k)) / 255.0;
+            PaletteEntry {
+                rgba: [grey, grey, grey, 1.0],
+            }
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Src {
     /// An off-thread cell.
@@ -1019,6 +1099,16 @@ pub enum Op {
         /// Its value.
         value: u64,
     },
+    /// Set `count` palette slots from `first` through a lease, to greys
+    /// from `seed`.
+    Palette {
+        /// The first slot.
+        first: u16,
+        /// The slots, 1 to 4.
+        count: u8,
+        /// The first grey.
+        seed: u8,
+    },
 }
 
 impl Op {
@@ -1036,6 +1126,7 @@ impl Op {
                 | Self::Sidebar { .. }
                 | Self::Fire { .. }
                 | Self::MemoInput { .. }
+                | Self::Palette { .. }
         )
     }
 
@@ -1063,6 +1154,7 @@ impl Op {
             Self::Reorder { .. } => "reorder",
             Self::Fire { .. } => "fire",
             Self::MemoInput { .. } => "memo input",
+            Self::Palette { .. } => "palette",
         }
     }
 
@@ -1118,6 +1210,9 @@ impl Op {
             Self::Reorder { parent, how } => side.reorder(parent, how),
             Self::Fire { local, value } => side.fire(local, value),
             Self::MemoInput { input, value } => side.memo_input(input, value),
+            Self::Palette { first, count, seed } => {
+                side.palette(first, &palette_entries(count, seed));
+            }
         }
     }
 }
@@ -1167,6 +1262,8 @@ pub trait Verbs {
     fn fire(&mut self, local: u8, value: u64);
     /// Set memo input `input` to `value`.
     fn memo_input(&mut self, input: u8, value: u64);
+    /// Set palette slots from `first`.
+    fn palette(&mut self, first: u16, entries: &[PaletteEntry]);
 }
 
 /// One node as both sides are compared.
@@ -1782,6 +1879,26 @@ pub struct Reference {
     /// Paint runs of text leaves at an unchanged size that nothing else
     /// asked for, over the run.
     text_repaints: u64,
+    /// Each painting node's Paint reads' sum at its last Paint.
+    painted: BTreeMap<Key, u64>,
+    /// The palette as set ([`Op::Palette`]), and whether a set waits for
+    /// a frame.
+    palette: Vec<PaletteEntry>,
+    palette_set: bool,
+}
+
+/// What the model says a painting node's segment holds after a frame.
+#[derive(Debug, Clone, PartialEq)]
+struct Expect {
+    /// Its segment root: itself, for a root.
+    root: Key,
+    /// Its offset from its root, in the root's units, by the accumulation
+    /// rule.
+    base: [f32; 2],
+    /// What it draws: [`strokes`] of its last Paint's sum and its size.
+    strokes: Vec<Stroke>,
+    /// It is in the overlay band.
+    overlay: bool,
 }
 
 impl Reference {
@@ -2360,9 +2477,12 @@ impl Reference {
                 }
             }
             let node = self.node(key);
+            let read = sum(&node.reads[lane as usize], &self.values, node.props);
             if let Some((_, cell)) = node.write.filter(|w| w.0 == lane) {
-                let sum = sum(&node.reads[lane as usize], &self.values, node.props);
-                writes.push((cell, sum.wrapping_add(1)));
+                writes.push((cell, read.wrapping_add(1)));
+            }
+            if lane == PAINT && node.spec.flags.contains(NodeFlags::PAINTS) {
+                self.painted.insert(key, read);
             }
         }
         for (cell, value) in writes {
@@ -2949,6 +3069,60 @@ impl Reference {
         flags
     }
 
+    /// The segment root at or above `key`: every model root is a table
+    /// root, so one is always met.
+    fn root_of(&self, key: Key) -> Key {
+        let mut at = key;
+        while !self.node(at).spec.flags.contains(NodeFlags::ORIGIN) {
+            at = self
+                .node(at)
+                .parent
+                .expect("every model root is a segment root");
+        }
+        at
+    }
+
+    /// Every painting node's segment after the last frame, as the painter
+    /// records it: what its last Paint drew, at its offset from its root
+    /// now (its own and those of the nodes between summed in whole device
+    /// pixels, divided by the scale once), at its size now. A node that
+    /// should have re-painted after a move or a resize shows here.
+    fn expected(&self) -> BTreeMap<Key, Expect> {
+        let scale = self.screen.scale();
+        let mut expected = BTreeMap::new();
+        for &key in &self.live {
+            let node = self.node(key);
+            let Some(&sum) = self.painted.get(&key) else {
+                continue;
+            };
+            let root = self.root_of(key);
+            let base = if root == key {
+                [0.0; 2]
+            } else {
+                let mut sum = [0.0f32; 2];
+                let mut at = key;
+                while at != root {
+                    let rect = self.rect(at);
+                    sum[0] += (rect[0] * scale).round();
+                    sum[1] += (rect[1] * scale).round();
+                    at = self.node(at).parent.expect("below its root");
+                }
+                [sum[0] / scale, sum[1] / scale]
+            };
+            let rect = self.rect(key);
+            expected.insert(
+                key,
+                Expect {
+                    root,
+                    base,
+                    strokes: strokes(sum, Size::new(rect[2], rect[3])).collect(),
+                    overlay: node.spec.flags.contains(NodeFlags::OVERLAY),
+                },
+            );
+        }
+        expected
+    }
+
     /// The live nodes' reserves, summed.
     fn totals(&self) -> ReserveTotals {
         let mut totals = ReserveTotals::default();
@@ -3112,6 +3286,7 @@ impl Verbs for Reference {
             }
             self.runner.entries.remove(&Id::Node(gone));
             self.nodes[gone as usize] = None;
+            self.painted.remove(&gone);
             self.due.retain(|&(key, _)| key != gone);
             self.deferred.retain(|&(key, _)| key != gone);
             self.spun.remove(&gone);
@@ -3265,6 +3440,15 @@ impl Verbs for Reference {
         if std::mem::replace(&mut self.values.inputs[input as usize], value) != value {
             self.marked.insert(Src::Input(input));
         }
+    }
+
+    fn palette(&mut self, first: u16, entries: &[PaletteEntry]) {
+        let (start, end) = (usize::from(first), usize::from(first) + entries.len());
+        if self.palette.len() < end {
+            self.palette.resize(end, PaletteEntry::default());
+        }
+        self.palette[start..end].copy_from_slice(entries);
+        self.palette_set = true;
     }
 }
 
@@ -3472,14 +3656,17 @@ fn phase_write(cell: u8, value: u64) -> impl FnOnce(&mut World, &mut Marks) + Se
 
 /// A model node's live body: it reads its read list in each lane, keeps
 /// what it saw, writes its phase local, lays its children out by the
-/// [`rules`] (a root as a `Flex` row), and while it spins marks its own
-/// Build again. Measure takes `&self`, so what a run keeps is in cells.
+/// [`rules`] (a root as a `Flex` row), draws its [`strokes`] when it has a
+/// segment, and while it spins marks its own Build again. Measure takes
+/// `&self`, so what a run keeps is in cells.
 struct Leaf {
     world: StateId<World>,
     /// Its kind: the [`rules`] it lays out by.
     kind: u16,
     /// It is a root, so a row.
     root: bool,
+    /// It was mounted with a segment: it draws.
+    paints: bool,
     reads: [Vec<Src>; LANES],
     write: Option<(u8, u8)>,
     /// Builds still to mark its Build again ([`Op::Spin`]).
@@ -3507,13 +3694,20 @@ enum Painted {
 }
 
 impl Leaf {
-    const fn new(world: StateId<World>, kind: u16, root: bool, alternate: bool) -> Self {
+    const fn new(
+        world: StateId<World>,
+        kind: u16,
+        root: bool,
+        alternate: bool,
+        paints: bool,
+    ) -> Self {
         Self {
             world,
             kind,
             root,
             items: Vec::new(),
             painted: Painted::Never,
+            paints,
             reads: [const { Vec::new() }; LANES],
             write: None,
             spin: 0,
@@ -3542,6 +3736,14 @@ impl Leaf {
             seen[at] = world.read(rd, reads[at]);
         }
         seen.iter().fold(0, |sum, &value| sum.wrapping_add(value))
+    }
+
+    /// The sum `L`'s reads see now, nothing kept (a recheck's run).
+    fn sum<L: Lane>(&self, rd: &Rd<'_, L>) -> u64 {
+        let world = rd.state(self.world);
+        self.reads[L::BIT as usize]
+            .iter()
+            .fold(0, |sum, &src| sum.wrapping_add(world.read(rd, src)))
     }
 
     /// The phase local this lane writes, if any.
@@ -3657,14 +3859,30 @@ impl Body for Leaf {
         }
     }
 
-    /// A text leaf keeps the width it would draw its text at.
+    /// Its strokes, when it has a segment; a text leaf also keeps the
+    /// width it would draw its text at. A recheck draws the same and keeps
+    /// and writes nothing.
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
-        let sum = self.run(rd);
-        if let Some(cell) = self.writes(PAINT) {
-            cx.update(self.world, phase_write(cell, sum.wrapping_add(1)));
-        }
-        if !self.root && rules::text(self.kind).is_some() {
+        let sum = if cx.is_recheck() {
+            self.sum(rd)
+        } else {
+            let sum = self.run(rd);
+            if let Some(cell) = self.writes(PAINT) {
+                cx.update(self.world, phase_write(cell, sum.wrapping_add(1)));
+            }
+            sum
+        };
+        if !cx.is_recheck() && !self.root && rules::text(self.kind).is_some() {
             self.painted = Painted::At(cx.text_width_px());
+        }
+        if !self.paints {
+            return;
+        }
+        for stroke in strokes(sum, cx.size()) {
+            match stroke {
+                Stroke::Rect(rect, paint) => cx.fill_rect(rect, paint),
+                Stroke::Line(a, b, width, paint) => cx.draw_line(a, b, width, paint),
+            }
         }
     }
 
@@ -3794,7 +4012,13 @@ impl Root {
             return;
         };
         let kind = spec.kind.get();
-        let leaf = Leaf::new(world, kind, parent.is_none(), self.alternate);
+        let leaf = Leaf::new(
+            world,
+            kind,
+            parent.is_none(),
+            self.alternate,
+            spec.segment.is_some(),
+        );
         match cx.mount(parent, at, spec, leaf) {
             Ok(id) => {
                 self.register(key, id);
@@ -3868,7 +4092,8 @@ impl Root {
             |node| gone.push(node),
             |kids| {
                 for &(key, props, spec) in list {
-                    let leaf = || Leaf::new(world, spec.kind.get(), false, alternate);
+                    let paints = spec.segment.is_some();
+                    let leaf = || Leaf::new(world, spec.kind.get(), false, alternate, paints);
                     match kids.child_with(u64::from(key), spec, props, leaf) {
                         Ok(id) => named.push((key, id, spec.kind.get())),
                         Err(error) => refused.push(format!("reconcile {key}: {error}")),
@@ -3998,7 +4223,8 @@ impl Root {
             | Op::Viewport { .. }
             | Op::Sidebar { .. }
             | Op::Fire { .. }
-            | Op::MemoInput { .. } => {
+            | Op::MemoInput { .. }
+            | Op::Palette { .. } => {
                 self.report
                     .refused
                     .push(format!("{op:?}: not a structure op"));
@@ -4228,6 +4454,8 @@ struct Live {
     retired: VecDeque<NodeId>,
     /// Row ids recent unmounts and row changes freed.
     freed_rows: VecDeque<PropId>,
+    /// The drawing side its frames built, from the first.
+    tapped: Arc<Mutex<Tapped>>,
 }
 
 impl Live {
@@ -4243,7 +4471,8 @@ impl Live {
         }
         .with_text(oracle_text().0.clone());
         let env = Env::PANEL.with_viewport(screen.viewport());
-        let mut harness = Harness::with_config(env, config, Root::default());
+        let tapped = Arc::new(Mutex::new(Tapped::default()));
+        let mut harness = Harness::tapped(env, config, Root::default(), drawn::tap(&tapped));
         let root = harness.root();
         let changes = harness.core().changes().clone();
         let (cells, txs): (Vec<_>, Vec<_>) = (0..CELLS as u8)
@@ -4306,7 +4535,13 @@ impl Live {
             steps: 0,
             retired: VecDeque::with_capacity(RETIRED),
             freed_rows: VecDeque::with_capacity(FREED_ROWS),
+            tapped,
         }
+    }
+
+    /// The drawing side, and what each delta carried since the last take.
+    fn tapped(&self) -> std::sync::MutexGuard<'_, Tapped> {
+        self.tapped.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn phases(&self) -> &Phases {
@@ -4400,6 +4635,13 @@ impl Live {
                     })
                 });
             }
+            Op::Palette { first, count, seed } => {
+                self.harness.edit(|lease| {
+                    lease
+                        .set_palette(first, &palette_entries(count, seed))
+                        .expect("the oracle's slots fit the palette");
+                });
+            }
             _ => self.queued.push(op),
         }
     }
@@ -4478,6 +4720,17 @@ impl Live {
 
     fn key_of(&self, id: NodeId) -> Key {
         self.root().keys.get(&id).copied().unwrap_or(UNKNOWN)
+    }
+
+    /// `key`'s id, when the live side has one.
+    fn id_of(&self, key: Key) -> Option<NodeId> {
+        self.root().ids.get(key as usize).copied().flatten()
+    }
+
+    /// `key`'s origin row's index, when its live node has one.
+    fn origin_of(&self, key: Key) -> Option<RowIndex> {
+        let origin = self.nodes().node(self.id_of(key)?)?.origin_row()?;
+        RowIndex::new(origin.index()).ok()
     }
 
     /// The live table's projection, without the window's own root.
@@ -4647,6 +4900,25 @@ pub enum Check {
     /// frame, which its memo boundary does not follow (a limit of the
     /// model, not a fault of kui-core).
     Premise,
+    /// The drawing side differs from the model's: a painting node's
+    /// segment (drawn exactly when it records something; its records, in
+    /// its root's units, its layer and its root's origin row), a segment
+    /// root's origin row, the drawing order along the tree, or the
+    /// palette (S7 §8 a).
+    Records,
+    /// The drawing side differs from the painter's store: a published
+    /// segment's id, key (its node's label), layer, root row or records,
+    /// or a drawn segment the store holds no published one for (§8 b).
+    Store,
+    /// The segments a step wrote or removed are not those whose model
+    /// records changed (§8 c).
+    Writes,
+    /// A FULL replay applied to an empty drawing side differs from the
+    /// one the frames built (§8 d).
+    Replay,
+    /// A painting node that waits for no Paint draws, re-run now, other
+    /// records than the painter holds (F-163).
+    Recheck,
 }
 
 /// A run's shape.
@@ -4777,6 +5049,12 @@ pub struct Summary {
     /// Steps that ended with a cut leaf cut in its rect: as wide as its
     /// cut shape, narrower than its max and than its unbounded shape.
     pub cut_seen: u64,
+    /// The most segments drawn at once.
+    pub peak_segments: usize,
+    /// Segments written, but by FULL frames.
+    pub segment_writes: u64,
+    /// Segments removed.
+    pub segment_removals: u64,
 }
 
 impl Summary {
@@ -4934,52 +5212,6 @@ fn check_runner(
     summary.stale += u64::from(reference.stale);
 }
 
-/// What the live step `seen` showed against the model's frame, which ran
-/// `ran`, after a batch that unmounted `removed` and woke the window or
-/// not: its builds and frames, its unmount report, its refusals and the
-/// lanes it ran.
-fn check_seen(
-    reference: &mut Reference,
-    seen: &Seen,
-    ran: &BTreeSet<(Key, u8)>,
-    removed: &[Key],
-    woke: bool,
-    failures: &mut Vec<(Check, String)>,
-) {
-    let shown = reference.rows_written;
-    let want = (u64::from(woke), u64::from(woke && shown));
-    if (seen.step.builds, seen.step.frames) != want {
-        failures.push((
-            Check::Frames,
-            format!(
-                "the step {:?}; the model's (builds, frames) {want:?}",
-                seen.step
-            ),
-        ));
-    }
-    let items = std::mem::take(&mut reference.items_unmounted);
-    if seen.report.removed != removed || seen.report.items != items {
-        failures.push((
-            Check::UnmountReport,
-            format!(
-                "the batch removed {:?} and {} items, the model {removed:?} and {items}",
-                seen.report.removed, seen.report.items
-            ),
-        ));
-    }
-    for refused in &seen.report.refused {
-        failures.push((Check::Refused, refused.clone()));
-    }
-    if seen.ran != *ran {
-        let extra: Vec<_> = seen.ran.difference(ran).collect();
-        let missing: Vec<_> = ran.difference(&seen.ran).collect();
-        failures.push((
-            Check::Lanes,
-            format!("(key, lane) ran but not in the model {extra:?}; missing {missing:?}"),
-        ));
-    }
-}
-
 /// Run `run`, with `plant` applied to the live side before the first op.
 fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Failure> {
     let mut rng = Rng(run.seed);
@@ -4988,6 +5220,10 @@ fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Fa
     let mut reference = Reference::default();
     let mut live = Live::new(reference.values(), reference.screen);
     plant(&mut live);
+    // The first frame's FULL delta is drawn; what it carried is not a
+    // step's.
+    live.tapped().take();
+    let mut before = BTreeMap::new();
     let mut summary = Summary::default();
     let mut batch = Vec::with_capacity(8);
     let mut removed = Vec::new();
@@ -5014,6 +5250,7 @@ fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Fa
         let fingerprint = live.phases().edge_fingerprint();
         let demand = reference.demand(structure);
         let seen = live.step();
+        let lasts = live.tapped().take();
         if seen.class < demand {
             failures.push((
                 Check::Demand,
@@ -5040,7 +5277,16 @@ fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Fa
         summary.wrapped_beside[1] +=
             u64::from(wrapped && reference.values.sidebar == 189 && reference.screen.halves == 3);
         summary.cut_seen += u64::from(reference.cuts_in_view());
-        check_seen(&mut reference, &seen, &ran, &removed, woke, &mut failures);
+        let want_drawn = wanted(&reference.expected(), &live);
+        check_frames(
+            &mut reference,
+            &seen.step,
+            woke,
+            want_drawn != before,
+            &lasts,
+            &mut failures,
+        );
+        check_report(&mut reference, &seen, &removed, &ran, &mut failures);
         let writes = seen.step.visits.edge_writes();
         let rewritten = live.phases().edge_fingerprint() != fingerprint;
         if quiet && (writes != 0 || rewritten) {
@@ -5060,6 +5306,20 @@ fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Fa
             &mut summary,
             &mut failures,
         );
+        check_drawing(
+            &reference,
+            &mut live,
+            &before,
+            &want_drawn,
+            &lasts,
+            &mut failures,
+        );
+        summary.peak_segments = summary.peak_segments.max(want_drawn.len());
+        for last in lasts.iter().filter(|last| !last.full) {
+            summary.segment_writes += last.written.len() as u64;
+            summary.segment_removals += last.removed.len() as u64;
+        }
+        before = want_drawn;
         // A fresh window runs what the live one deferred: the comparison
         // waits for a step with nothing deferred.
         fresh_owed |= summary.steps % run.fresh_every == 0;
@@ -5088,6 +5348,90 @@ fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Fa
     summary.returns = reference.returns;
     summary.text_repaints = reference.text_repaints;
     Ok(summary)
+}
+
+/// The step's own report: it unmounted what the model removed (and as
+/// many items), the table refused nothing, and the lanes that ran are the
+/// model's.
+fn check_report(
+    reference: &mut Reference,
+    seen: &Seen,
+    removed: &[Key],
+    ran: &BTreeSet<(Key, u8)>,
+    failures: &mut Vec<(Check, String)>,
+) {
+    let items = std::mem::take(&mut reference.items_unmounted);
+    if seen.report.removed != removed || seen.report.items != items {
+        failures.push((
+            Check::UnmountReport,
+            format!(
+                "the batch removed {:?} and {} items, the model {removed:?} and {items}",
+                seen.report.removed, seen.report.items
+            ),
+        ));
+    }
+    for refused in &seen.report.refused {
+        failures.push((Check::Refused, refused.clone()));
+    }
+    if seen.ran != *ran {
+        let extra: Vec<_> = seen.ran.difference(ran).collect();
+        let missing: Vec<_> = ran.difference(&seen.ran).collect();
+        failures.push((
+            Check::Lanes,
+            format!("(key, lane) ran but not in the model {extra:?}; missing {missing:?}"),
+        ));
+    }
+}
+
+/// A step built once if it woke, and presented if it also changed what is
+/// drawn: an origin row, a segment's records or the palette. Key edits
+/// come with respreads the model does not follow: a step may present them,
+/// and the store and records checks judge them.
+fn check_frames(
+    reference: &mut Reference,
+    step: &Step,
+    woke: bool,
+    records_changed: bool,
+    lasts: &[Last],
+    failures: &mut Vec<(Check, String)>,
+) {
+    let why = (
+        reference.rows_written,
+        records_changed,
+        std::mem::take(&mut reference.palette_set),
+        lasts.iter().any(|last| last.key_edits > 0),
+    );
+    let shown = why.0 || why.1 || why.2 || why.3;
+    let want = (u64::from(woke), u64::from(woke && shown));
+    if (step.builds, step.frames) != want {
+        failures.push((
+            Check::Frames,
+            format!(
+                "the step {step:?}; the model's (builds, frames) {want:?}, as (origin rows, \
+                 records, palette, key edits) changed: {why:?}"
+            ),
+        ));
+    }
+}
+
+/// The drawing side after a step, against the model's segments before and
+/// after it: §8 (a) to (d), then the F-163 recheck.
+fn check_drawing(
+    reference: &Reference,
+    live: &mut Live,
+    before: &BTreeMap<Key, Want>,
+    want: &BTreeMap<Key, Want>,
+    lasts: &[Last],
+    failures: &mut Vec<(Check, String)>,
+) {
+    {
+        let tapped = live.tapped();
+        check_records(reference, live, want, &tapped.drawn, failures);
+        check_store(live, &tapped.drawn, failures);
+        check_writes(before, want, lasts, failures);
+        check_replay(live, &tapped.drawn, failures);
+    }
+    check_recheck(live, failures);
 }
 
 /// The first fault in the draw-order labels along the table's tree order
@@ -5416,6 +5760,415 @@ fn check_fresh(reference: &Reference, live: &Live, failures: &mut Vec<(Check, St
     }
 }
 
+/// A painting node's segment as the model says the drawing side holds it.
+#[derive(Debug, Clone, PartialEq)]
+struct Want {
+    id: SegmentId,
+    layer: Layer,
+    root_row: RowIndex,
+    records: Vec<Rec>,
+}
+
+/// The segment id a node's segment takes.
+fn segment_of(id: NodeId) -> SegmentId {
+    SegmentId::new(id.index(), id.generation()).expect("node indices are below 2^24")
+}
+
+/// The model's segments after a frame, by key: each painting node that
+/// records something, with its live id and drawn with its root's live
+/// origin row (a node the live side lacks is the structure check's).
+fn wanted(expected: &BTreeMap<Key, Expect>, live: &Live) -> BTreeMap<Key, Want> {
+    expected
+        .iter()
+        .filter(|(_, expect)| !expect.strokes.is_empty())
+        .filter_map(|(&key, expect)| {
+            let id = live.id_of(key)?;
+            let root_row = live.origin_of(expect.root)?;
+            let layer = if expect.overlay {
+                Layer::Overlay
+            } else {
+                Layer::Base
+            };
+            let records = records(&expect.strokes, expect.base, root_row);
+            Some((
+                key,
+                Want {
+                    id: segment_of(id),
+                    layer,
+                    root_row,
+                    records,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// The table root's origin row at `scale`.
+fn scale_row(scale: f32) -> RowLocal {
+    RowLocal::new(None, RowKind::Affine).with_affine([[scale, 0.0], [0.0, scale], [0.0, 0.0]])
+}
+
+/// Part of §8 (a): the window's origin row is the scale, and each segment
+/// root's is its offset under its parent root's row.
+fn check_origin_rows(
+    reference: &Reference,
+    live: &Live,
+    drawn: &Drawn,
+    failures: &mut Vec<(Check, String)>,
+) {
+    let scale = reference.screen.scale();
+    let window = live
+        .nodes()
+        .node(live.harness.root())
+        .and_then(|root| root.origin_row());
+    if let Some(row) = window
+        && drawn.rows.get(&row.index()) != Some(&scale_row(scale))
+    {
+        failures.push((
+            Check::Records,
+            format!(
+                "the window's origin row is {:?} at scale {scale}",
+                drawn.rows.get(&row.index())
+            ),
+        ));
+    }
+    for (&key, &[dx, dy]) in &reference.origin_rows {
+        let Some(row) = live.origin_of(key) else {
+            continue;
+        };
+        let want = match reference.node(key).parent {
+            None => scale_row(scale),
+            Some(parent) => {
+                let Some(above) = live.origin_of(reference.root_of(parent)) else {
+                    continue;
+                };
+                RowLocal::new(Some(above), RowKind::Affine)
+                    .with_translation(f32::from_bits(dx), f32::from_bits(dy))
+            }
+        };
+        let held = drawn.rows.get(&row.get());
+        if held != Some(&want) {
+            failures.push((
+                Check::Records,
+                format!("node {key}'s origin row {row:?} is {held:?}; the model's {want:?}"),
+            ));
+        }
+    }
+}
+
+/// §8 (a): the drawing side holds the model's segments and no other, its
+/// origin rows, its order along the tree and its palette.
+fn check_records(
+    reference: &Reference,
+    live: &Live,
+    want: &BTreeMap<Key, Want>,
+    drawn: &Drawn,
+    failures: &mut Vec<(Check, String)>,
+) {
+    for (key, want) in want {
+        match drawn.segments.get(&want.id.index()) {
+            Some(seg) if seg.id == want.id => {
+                if (seg.layer, seg.root_row) != (want.layer, want.root_row) {
+                    failures.push((
+                        Check::Records,
+                        format!(
+                            "node {key}'s segment is in {:?} with row {:?}; the model's in {:?} \
+                             with {:?}",
+                            seg.layer, seg.root_row, want.layer, want.root_row
+                        ),
+                    ));
+                }
+                if seg.records != want.records {
+                    let at = seg
+                        .records
+                        .iter()
+                        .zip(&want.records)
+                        .position(|(drawn, want)| drawn != want);
+                    failures.push((
+                        Check::Records,
+                        format!(
+                            "node {key} draws {} records, the model {}; first difference at \
+                             {at:?}",
+                            seg.records.len(),
+                            want.records.len()
+                        ),
+                    ));
+                }
+            }
+            held => failures.push((
+                Check::Records,
+                format!(
+                    "node {key}'s segment {:?} is not drawn (its slot holds {:?})",
+                    want.id,
+                    held.map(|seg| seg.id)
+                ),
+            )),
+        }
+    }
+    let ids: HashSet<SegmentId> = want.values().map(|want| want.id).collect();
+    if let Some(seg) = drawn.segments.values().find(|seg| !ids.contains(&seg.id)) {
+        let key = live
+            .nodes()
+            .id_at(seg.id.index())
+            .filter(|&id| segment_of(id) == seg.id)
+            .map(|id| live.key_of(id));
+        failures.push((
+            Check::Records,
+            format!(
+                "segment {:?} (node {key:?}) is drawn; the model draws nothing there",
+                seg.id
+            ),
+        ));
+    }
+    check_origin_rows(reference, live, drawn, failures);
+    // Painter's order: the drawn keys rise along the tree.
+    let mut last: Option<(Key, u64)> = None;
+    let mut stack: Vec<Key> = reference.roots.iter().rev().copied().collect();
+    while let Some(key) = stack.pop() {
+        if let Some(want) = want.get(&key)
+            && let Some(seg) = drawn
+                .segments
+                .get(&want.id.index())
+                .filter(|seg| seg.id == want.id)
+        {
+            if let Some((before, at)) = last
+                && seg.key <= at
+            {
+                failures.push((
+                    Check::Records,
+                    format!(
+                        "node {key}'s key {} is not past node {before}'s {at}",
+                        seg.key
+                    ),
+                ));
+                break;
+            }
+            last = Some((key, seg.key));
+        }
+        stack.extend(reference.node(key).children.iter().rev());
+    }
+    if drawn.palette != reference.palette {
+        failures.push((
+            Check::Records,
+            format!(
+                "the drawn palette ({} slots) is not the model's ({} slots)",
+                drawn.palette.len(),
+                reference.palette.len()
+            ),
+        ));
+    }
+}
+
+/// §8 (b): the drawing side holds each published segment as the store
+/// does, keyed by its node's label, and nothing the store has not
+/// published.
+fn check_store(live: &Live, drawn: &Drawn, failures: &mut Vec<(Check, String)>) {
+    let (nodes, phases) = (live.nodes(), live.phases());
+    for index in 0..nodes.slots() {
+        let Some(id) = nodes.id_at(index) else {
+            continue;
+        };
+        let Some(stored) = phases.stored_segment(id) else {
+            continue;
+        };
+        let key = live.key_of(id);
+        if stored.published == stored.records.is_empty() {
+            failures.push((
+                Check::Store,
+                format!(
+                    "node {key}: published {} with {} records",
+                    stored.published,
+                    stored.records.len()
+                ),
+            ));
+        }
+        if let Some(label) = nodes.node(id).and_then(|node| node.label())
+            && stored.key != label
+        {
+            failures.push((
+                Check::Store,
+                format!(
+                    "node {key}'s stored key {} is not its label {label}",
+                    stored.key
+                ),
+            ));
+        }
+        let seg = drawn
+            .segments
+            .get(&index)
+            .filter(|seg| seg.id == segment_of(id));
+        match (stored.published, seg) {
+            (true, Some(seg)) => {
+                let held = (seg.key, seg.layer, seg.root_row);
+                let store = (stored.key, stored.layer, stored.root_row);
+                if held != store {
+                    failures.push((
+                        Check::Store,
+                        format!("node {key}'s drawn (key, layer, row) {held:?}, stored {store:?}"),
+                    ));
+                }
+                if seg.records != stored.records {
+                    failures.push((
+                        Check::Store,
+                        format!(
+                            "node {key} draws {} records, the store holds {}, or others",
+                            seg.records.len(),
+                            stored.records.len()
+                        ),
+                    ));
+                }
+            }
+            (true, None) => failures.push((
+                Check::Store,
+                format!("node {key}'s published segment is not drawn"),
+            )),
+            (false, Some(seg)) => failures.push((
+                Check::Store,
+                format!("node {key}'s segment {:?} is drawn, not published", seg.id),
+            )),
+            (false, None) => {}
+        }
+    }
+    if let Some(seg) = drawn.segments.values().find(|seg| {
+        !nodes
+            .id_at(seg.id.index())
+            .filter(|&id| segment_of(id) == seg.id)
+            .and_then(|id| phases.stored_segment(id))
+            .is_some_and(|stored| stored.published)
+    }) {
+        failures.push((
+            Check::Store,
+            format!(
+                "segment {:?} is drawn; the store holds no published one",
+                seg.id
+            ),
+        ));
+    }
+}
+
+/// §8 (c): a step wrote exactly the segments whose model records changed
+/// and removed exactly those that stopped drawing (but on a FULL step).
+fn check_writes(
+    before: &BTreeMap<Key, Want>,
+    want: &BTreeMap<Key, Want>,
+    lasts: &[Last],
+    failures: &mut Vec<(Check, String)>,
+) {
+    if lasts.iter().any(|last| last.full) {
+        return;
+    }
+    let written: BTreeSet<SegmentId> = lasts.iter().flat_map(|last| last.written.clone()).collect();
+    let removed: BTreeSet<SegmentId> = lasts.iter().flat_map(|last| last.removed.clone()).collect();
+    let want_written: BTreeSet<SegmentId> = want
+        .iter()
+        .filter(|&(key, want)| before.get(key) != Some(want))
+        .map(|(_, want)| want.id)
+        .collect();
+    let want_removed: BTreeSet<SegmentId> = before
+        .iter()
+        .filter(|&(key, _)| !want.contains_key(key))
+        .map(|(_, was)| was.id)
+        .collect();
+    for (verb, done, model) in [
+        ("wrote", &written, &want_written),
+        ("removed", &removed, &want_removed),
+    ] {
+        if done != model {
+            let extra: Vec<_> = done.difference(model).collect();
+            let missing: Vec<_> = model.difference(done).collect();
+            failures.push((
+                Check::Writes,
+                format!("the step {verb} {extra:?} the model did not, and not {missing:?}"),
+            ));
+        }
+    }
+}
+
+/// §8 (d): what a FULL frame would publish now, applied to an empty
+/// drawing side, is the drawing side the frames built: its segments, its
+/// origin rows (every live one; the frames' side keeps the rows of nodes
+/// since gone) and its palette.
+fn check_replay(live: &Live, drawn: &Drawn, failures: &mut Vec<(Check, String)>) {
+    let mut delta = FrameDelta::new();
+    live.phases().replay(&mut delta);
+    let mut fresh = Drawn::default();
+    fresh.apply(&delta);
+    let nodes = live.nodes();
+    let origins: BTreeSet<u32> = (0..nodes.slots())
+        .filter_map(|index| nodes.node(nodes.id_at(index)?)?.origin_row())
+        .map(|row| row.index())
+        .collect();
+    let replayed: BTreeSet<u32> = fresh.rows.keys().copied().collect();
+    if replayed != origins {
+        failures.push((
+            Check::Replay,
+            format!(
+                "the replay writes rows {:?} past the origin rows, and not {:?}",
+                replayed.difference(&origins).collect::<Vec<_>>(),
+                origins.difference(&replayed).collect::<Vec<_>>()
+            ),
+        ));
+    }
+    let indices: BTreeSet<u32> = fresh
+        .segments
+        .keys()
+        .chain(drawn.segments.keys())
+        .copied()
+        .collect();
+    let brief = |seg: Option<&drawn::Seg>| {
+        seg.map(|seg| (seg.id, seg.key, seg.layer, seg.root_row, seg.records.len()))
+    };
+    if let Some(index) = indices
+        .into_iter()
+        .find(|index| fresh.segments.get(index) != drawn.segments.get(index))
+    {
+        failures.push((
+            Check::Replay,
+            format!(
+                "segment slot {index}: replayed {:?}, drawn {:?}",
+                brief(fresh.segments.get(&index)),
+                brief(drawn.segments.get(&index))
+            ),
+        ));
+    }
+    if let Some((index, row)) = fresh
+        .rows
+        .iter()
+        .find(|&(index, row)| drawn.rows.get(index) != Some(row))
+    {
+        failures.push((
+            Check::Replay,
+            format!(
+                "row {index}: replayed {row:?}, drawn {:?}",
+                drawn.rows.get(index)
+            ),
+        ));
+    }
+    if fresh.palette != drawn.palette {
+        failures.push((
+            Check::Replay,
+            format!(
+                "the replayed palette ({} slots) is not the drawn one ({} slots)",
+                fresh.palette.len(),
+                drawn.palette.len()
+            ),
+        ));
+    }
+}
+
+/// F-163: every painting node that waits for no Paint draws, re-run now,
+/// what the painter holds.
+fn check_recheck(live: &mut Live, failures: &mut Vec<(Check, String)>) {
+    let differ = live.harness.core_mut().phases_mut().recheck_paint();
+    if !differ.is_empty() {
+        let keys: Vec<Key> = differ.iter().map(|&id| live.key_of(id)).collect();
+        failures.push((
+            Check::Recheck,
+            format!("nodes {keys:?}, re-run now, draw other records than the store holds"),
+        ));
+    }
+}
+
 /// A draw: an op for the model as it stands, or `None` when its kind has
 /// nothing to act on.
 type Draw = fn(&mut Rng, &Reference, &Run) -> Option<Op>;
@@ -5442,6 +6195,7 @@ const DRAWS: &[(u64, Draw)] = &[
     (14, draw_rebind),
     (4, draw_reorder),
     (4, draw_fire),
+    (4, draw_palette),
 ];
 
 /// One op for the model as it stands.
@@ -5535,9 +6289,25 @@ fn draw_reserve(rng: &mut Rng, reference: &Reference, _run: &Run) -> Option<Op> 
     })
 }
 
+/// Half of them on a segment root, whose records and descendants keep
+/// its origin row.
 fn draw_rows(rng: &mut Rng, reference: &Reference, _run: &Run) -> Option<Op> {
-    (!reference.is_empty()).then(|| Op::Rows {
-        key: any_live(rng, reference),
+    if reference.is_empty() {
+        return None;
+    }
+    let roots: Vec<Key> = reference
+        .live
+        .iter()
+        .copied()
+        .filter(|&key| reference.node(key).spec.flags.contains(NodeFlags::ORIGIN))
+        .collect();
+    let key = if !roots.is_empty() && rng.chance(50) {
+        roots[rng.below(roots.len())]
+    } else {
+        any_live(rng, reference)
+    };
+    Some(Op::Rows {
+        key,
         rows: rows(rng),
     })
 }
@@ -5742,6 +6512,17 @@ fn draw_data(rng: &mut Rng, reference: &Reference, _run: &Run) -> Option<Op> {
     (!reference.is_empty()).then(|| Op::Data {
         key: any_live(rng, reference),
         data: rng.below(rules::DATA.len()) as u8,
+    })
+}
+
+/// A few palette slots near the start.
+// A draw table entry: every draw returns an `Option`.
+#[allow(clippy::unnecessary_wraps)]
+fn draw_palette(rng: &mut Rng, _reference: &Reference, _run: &Run) -> Option<Op> {
+    Some(Op::Palette {
+        first: rng.below(64) as u16,
+        count: 1 + rng.below(4) as u8,
+        seed: rng.below(256) as u8,
     })
 }
 

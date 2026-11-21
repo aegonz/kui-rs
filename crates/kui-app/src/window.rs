@@ -124,6 +124,10 @@ pub struct CoreWindow {
     /// past its budget marks it (a test plants them).
     #[cfg(feature = "testing")]
     overflows: u32,
+    /// Called with each frame's delta after publish (a test's drawing
+    /// side).
+    #[cfg(feature = "testing")]
+    tap: Option<Box<Tap>>,
 }
 
 /// A window's counts, read from any thread while it runs (`metrics`).
@@ -412,6 +416,10 @@ struct Cover {
     fed: AtomicBool,
 }
 
+/// A frame's delta, seen after publish ([`CoreWindow::tap`]).
+#[cfg(feature = "testing")]
+pub(crate) type Tap = dyn FnMut(&FrameDelta) + Send;
+
 impl CoreWindow {
     /// A window of `viewport`'s size with `config`, whose root node shows
     /// `root`, whose cell writes wake `wake` (the window loop's slot) while
@@ -496,6 +504,8 @@ impl CoreWindow {
             }),
             #[cfg(feature = "testing")]
             overflows: 0,
+            #[cfg(feature = "testing")]
+            tap: None,
         }
     }
 
@@ -547,6 +557,14 @@ impl CoreWindow {
     #[cfg(feature = "testing")]
     pub const fn pending_mut(&mut self) -> &mut Pending {
         &mut self.pending
+    }
+
+    /// Call `tap` with each frame's delta after publish, before it is
+    /// applied (a test's model of the drawing side; an empty delta is
+    /// passed too).
+    #[cfg(feature = "testing")]
+    pub fn tap(&mut self, tap: impl FnMut(&FrameDelta) + Send + 'static) {
+        self.tap = Some(Box::new(tap));
     }
 
     /// Mark the next `frames` frames' deltas overflowed after publish, as
@@ -701,6 +719,10 @@ impl CoreWindow {
     /// whole and presents; the resize's event owed that repaint too.
     fn frame(&mut self) -> bool {
         let shown = self.phases.frame(self.full, &mut self.delta).shown;
+        #[cfg(feature = "testing")]
+        if let Some(tap) = &mut self.tap {
+            tap(&self.delta);
+        }
         #[cfg(feature = "testing")]
         if shown && self.overflows > 0 {
             self.overflows -= 1;

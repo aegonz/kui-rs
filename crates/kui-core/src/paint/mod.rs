@@ -29,6 +29,8 @@
 //!   the store; the origin rows whose value changed; the palette.
 //! - **FULL** replays every recorded segment, every origin row and the
 //!   whole palette from what the painter holds, without running Paint.
+//!   The replay changes nothing, so a test can take it at any time
+//!   (`Phases::replay`) and compare it with what the drawing side holds.
 
 #![forbid(unsafe_code)]
 
@@ -41,6 +43,54 @@ use kui_records::{
 
 use crate::node::{LabelChange, NodeFlags, NodeId, NodeTable, RecordReserve};
 use store::{Block, Chunk, Store};
+
+/// A bug planted on one painter (`mutants`), so the incremental oracle's
+/// tests can show that its checks catch it (`Phases::plant_paint`).
+#[cfg(feature = "mutants")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaintMutant {
+    /// The cutoff never fires: an equal re-record is written.
+    CutoffNeverFires,
+    /// An unmount leaves its published segment on the drawing side.
+    UnmountKeepsSegment,
+    /// A segment that now records nothing stays on the drawing side.
+    EmptyKeepsSegment,
+    /// A published segment's new label sends no key edit.
+    RelabelDropsEdit,
+    /// A moved segment root's origin row is not written.
+    MoveSkipsOriginRow,
+    /// A FULL replay leaves the palette out.
+    FullSkipsPalette,
+}
+
+/// Whether `$mutant` is planted on `$painter`: never, in a build without
+/// `mutants`.
+macro_rules! planted {
+    ($painter:expr, $mutant:ident) => {{
+        #[cfg(feature = "mutants")]
+        let planted = $painter.mutant == Some(PaintMutant::$mutant);
+        #[cfg(not(feature = "mutants"))]
+        let planted = false;
+        planted
+    }};
+}
+
+/// A painting node's segment as the painter holds it
+/// (`Phases::stored_segment`): for tests that compare it with the drawing
+/// side.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSegment {
+    /// Its painter's-order key: the node's draw-order label.
+    pub key: u64,
+    /// Its layer.
+    pub layer: Layer,
+    /// The origin row its records are drawn with.
+    pub root_row: RowIndex,
+    /// It is live on the drawing side.
+    pub published: bool,
+    /// Its records, in recording order: each one's kind and bytes.
+    pub records: Vec<(KindId, Vec<u8>)>,
+}
 
 /// What the painter did since the window was made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -204,6 +254,35 @@ fn reserve_blocks(reserve: RecordReserve) -> u32 {
         .saturating_add(reserve.runs())
 }
 
+/// A record kind's size in blocks.
+fn blocks_of(kind: KindId) -> usize {
+    match kind {
+        KindId::Quad => QuadRec::SIZE / 16,
+        KindId::Line => LineRec::SIZE / 16,
+        _ => unreachable!("paint records only quads and lines, not {kind:?}"),
+    }
+}
+
+/// A chunk's kind runs, each its kind and its records' blocks.
+fn runs(mut blocks: &[Block]) -> impl Iterator<Item = (KindId, &[Block])> {
+    std::iter::from_fn(move || {
+        let [header, rest @ ..] = blocks else {
+            return None;
+        };
+        let [kind, count, ..] = header.0;
+        let kind = if kind == KindId::Quad as u32 {
+            KindId::Quad
+        } else if kind == KindId::Line as u32 {
+            KindId::Line
+        } else {
+            unreachable!("paint records only quads and lines, not kind {kind}")
+        };
+        let (run, next) = rest.split_at(count as usize * blocks_of(kind));
+        blocks = next;
+        Some((kind, run))
+    })
+}
+
 fn segment(id: NodeId) -> SegmentId {
     SegmentId::new(id.index(), id.generation()).expect("node indices are below 2^24")
 }
@@ -267,6 +346,8 @@ pub(crate) struct Painter {
     /// The scale the table roots' origin rows were last queued for.
     scale: f32,
     stats: PaintStats,
+    #[cfg(feature = "mutants")]
+    mutant: Option<PaintMutant>,
 }
 
 impl Painter {
@@ -284,7 +365,15 @@ impl Painter {
             palette_dirty: None,
             scale: 0.0,
             stats: PaintStats::default(),
+            #[cfg(feature = "mutants")]
+            mutant: None,
         }
+    }
+
+    /// Plant `mutant` (`mutants`).
+    #[cfg(feature = "mutants")]
+    pub(crate) const fn plant(&mut self, mutant: PaintMutant) {
+        self.mutant = Some(mutant);
     }
 
     pub(crate) fn stats(&self) -> PaintStats {
@@ -364,7 +453,7 @@ impl Painter {
         };
         let (published, chunk) = (dir.published, dir.chunk);
         *dir = Dir::EMPTY;
-        if published {
+        if published && !planted!(self, UnmountKeepsSegment) {
             self.removed.push(segment(id));
         }
         self.store.free(chunk);
@@ -399,11 +488,12 @@ impl Painter {
     /// `id`'s draw-order label is now `key`. A published segment's key is
     /// sent at publish: as a rekey when it kept its place.
     pub(crate) fn relabel(&mut self, id: NodeId, key: u64, change: LabelChange) {
+        let drop_edit = planted!(self, RelabelDropsEdit);
         let Some(dir) = self.entry_mut(id) else {
             return;
         };
         dir.key = key;
-        if dir.published {
+        if dir.published && !drop_edit {
             self.keys.push((id, key, change == LabelChange::Kept));
         }
     }
@@ -411,6 +501,14 @@ impl Painter {
     /// A painting node was marked to re-paint for a move.
     pub(crate) const fn count_move_rerecord(&mut self) {
         self.stats.move_rerecords += 1;
+    }
+
+    /// A moved segment root: write its origin row at publish (when its
+    /// value changed).
+    pub(crate) fn queue_moved_origin(&mut self, id: NodeId) {
+        if !planted!(self, MoveSkipsOriginRow) {
+            self.queue_origin(id);
+        }
     }
 
     /// Write `id`'s origin row at publish (when its value changed).
@@ -473,17 +571,20 @@ impl Painter {
             self.stats.over_reserve += 1;
         }
         let len = self.scratch.blocks.len() as u32;
-        if self.store.get(dir.chunk, dir.len) == self.scratch.blocks.as_slice() {
+        if !planted!(self, CutoffNeverFires)
+            && self.store.get(dir.chunk, dir.len) == self.scratch.blocks.as_slice()
+        {
             self.stats.equal += 1;
             self.scratch.clear();
             return;
         }
         let index = id.index() as usize;
         if len == 0 {
+            let keep = planted!(self, EmptyKeepsSegment);
             let dir = &mut self.dir[index];
             dir.len = 0;
             dir.queued = false;
-            if std::mem::take(&mut dir.published) {
+            if std::mem::take(&mut dir.published) && !keep {
                 self.removed.push(segment(id));
             }
             return;
@@ -584,6 +685,7 @@ impl Painter {
                 dir.published = true;
                 let dir = *dir;
                 self.write(delta, id, &dir);
+                self.stats.writes += 1;
             }
         }
         queue.clear();
@@ -593,7 +695,7 @@ impl Painter {
             if let Some(dir) = self.entry_mut(id)
                 && std::mem::take(&mut dir.origin_queued)
             {
-                self.write_origin(delta, id, false, table, rects, scale);
+                self.write_origin(delta, id, table, rects, scale);
             }
         }
         origins.clear();
@@ -605,7 +707,9 @@ impl Painter {
         }
     }
 
-    /// Every recorded segment, every origin row and the whole palette.
+    /// A FULL publish: the replay, and the painter's state as if each
+    /// write had been sent (every recorded segment published, every origin
+    /// row written, nothing queued).
     fn publish_full(
         &mut self,
         delta: &mut FrameDelta,
@@ -613,33 +717,60 @@ impl Painter {
         rects: &[[f32; 4]],
         scale: f32,
     ) {
-        delta.flags.insert(DeltaFlags::FULL);
         self.stats.fulls += 1;
         self.removed.clear();
         self.keys.clear();
         self.queue.clear();
         self.origins.clear();
+        self.palette_dirty = None;
+        self.replay(delta, table, rects, scale);
         for index in 0..self.dir.len() {
-            let dir = &mut self.dir[index];
-            if dir.generation == 0 {
+            if self.dir[index].generation == 0 {
                 continue;
             }
+            let id = table.id_at(index as u32);
+            let origin = id.and_then(|id| self.origin_local(id, table, rects, scale));
+            let dir = &mut self.dir[index];
             dir.queued = false;
             dir.origin_queued = false;
             dir.published = dir.paints && dir.len > 0;
-            let dir = *dir;
+            if dir.published && id.is_some() {
+                self.stats.writes += 1;
+            }
+            if let Some((_, _, value)) = origin {
+                dir.origin_written = true;
+                dir.origin_value = value;
+                self.stats.origin_writes += 1;
+            }
+        }
+    }
+
+    /// Everything the painter holds, as a FULL delta: every recorded
+    /// segment, every origin row from the layout now and the whole
+    /// palette. It changes nothing.
+    pub(crate) fn replay(
+        &self,
+        delta: &mut FrameDelta,
+        table: &NodeTable,
+        rects: &[[f32; 4]],
+        scale: f32,
+    ) {
+        delta.flags.insert(DeltaFlags::FULL);
+        for (index, dir) in self.dir.iter().enumerate() {
+            if dir.generation == 0 {
+                continue;
+            }
             let Some(id) = table.id_at(index as u32) else {
                 continue;
             };
-            if dir.published {
-                self.write(delta, id, &dir);
+            if dir.paints && dir.len > 0 {
+                self.write(delta, id, dir);
             }
-            if dir.origin.is_some() {
-                self.write_origin(delta, id, true, table, rects, scale);
+            if let Some((origin, row, _)) = self.origin_local(id, table, rects, scale) {
+                delta.write_row(origin, row);
             }
         }
-        self.palette_dirty = None;
-        if !self.palette.is_empty() {
+        if !self.palette.is_empty() && !planted!(self, FullSkipsPalette) {
             delta
                 .write_palette(0, &self.palette)
                 .expect("the mirror's slots fit the palette");
@@ -647,8 +778,7 @@ impl Painter {
     }
 
     /// Replay `id`'s chunk as a segment write.
-    fn write(&mut self, delta: &mut FrameDelta, id: NodeId, dir: &Dir) {
-        self.stats.writes += 1;
+    fn write(&self, delta: &mut FrameDelta, id: NodeId, dir: &Dir) {
         let mut recorder = delta.begin_segment(SegmentHeader {
             id: segment(id),
             layer: dir.layer,
@@ -656,40 +786,27 @@ impl Painter {
             order_key: dir.key,
             clip_group: 0,
         });
-        let mut blocks = self.store.get(dir.chunk, dir.len);
-        while let [header, rest @ ..] = blocks {
-            let [kind, count, ..] = header.0;
-            let len = if kind == KindId::Quad as u32 {
-                let len = count as usize * QuadRec::SIZE / 16;
-                recorder.push::<QuadRec>(bytemuck::cast_slice(&rest[..len]));
-                len
-            } else if kind == KindId::Line as u32 {
-                let len = count as usize * LineRec::SIZE / 16;
-                recorder.push::<LineRec>(bytemuck::cast_slice(&rest[..len]));
-                len
-            } else {
-                unreachable!("paint records only quads and lines, not kind {kind}")
-            };
-            blocks = &rest[len..];
+        for (kind, run) in runs(self.store.get(dir.chunk, dir.len)) {
+            match kind {
+                KindId::Quad => recorder.push::<QuadRec>(bytemuck::cast_slice(run)),
+                _ => recorder.push::<LineRec>(bytemuck::cast_slice(run)),
+            }
         }
         recorder.finish();
     }
 
-    /// Write `id`'s origin row when its value changed since the last
-    /// write, or always with `force`.
-    fn write_origin(
-        &mut self,
-        delta: &mut FrameDelta,
+    /// `id`'s origin row, the row it holds from the layout now, and its
+    /// value's bits (the translation, or the scale twice for a table
+    /// root), when `id` is a segment root.
+    fn origin_local(
+        &self,
         id: NodeId,
-        force: bool,
         table: &NodeTable,
         rects: &[[f32; 4]],
         scale: f32,
-    ) {
-        let Some(node) = table.node(id) else {
-            return;
-        };
-        let (row, value) = match node.parent() {
+    ) -> Option<(PropId, RowLocal, [u32; 2])> {
+        let origin = self.entry(id)?.origin?;
+        let (row, value) = match table.node(id)?.parent() {
             None => (
                 RowLocal::new(None, RowKind::Affine).with_affine([
                     [scale, 0.0],
@@ -714,14 +831,61 @@ impl Painter {
                 )
             }
         };
+        Some((origin, row, value))
+    }
+
+    /// Write `id`'s origin row when its value changed since the last
+    /// write.
+    fn write_origin(
+        &mut self,
+        delta: &mut FrameDelta,
+        id: NodeId,
+        table: &NodeTable,
+        rects: &[[f32; 4]],
+        scale: f32,
+    ) {
+        let Some((origin, row, value)) = self.origin_local(id, table, rects, scale) else {
+            return;
+        };
         let dir = &mut self.dir[id.index() as usize];
-        if !force && dir.origin_written && dir.origin_value == value {
+        if dir.origin_written && dir.origin_value == value {
             return;
         }
         dir.origin_written = true;
         dir.origin_value = value;
-        let origin = dir.origin.expect("only a root's origin row is queued");
         delta.write_row(origin, row);
         self.stats.origin_writes += 1;
+    }
+
+    /// `id`'s segment as the painter holds it, when it declared one.
+    pub(crate) fn stored(&self, id: NodeId) -> Option<StoredSegment> {
+        let dir = self.entry(id).filter(|dir| dir.paints)?;
+        let mut records = Vec::new();
+        for (kind, run) in runs(self.store.get(dir.chunk, dir.len)) {
+            records.extend(
+                run.chunks(blocks_of(kind))
+                    .map(|record| (kind, bytemuck::cast_slice(record).to_vec())),
+            );
+        }
+        Some(StoredSegment {
+            key: dir.key,
+            layer: dir.layer,
+            root_row: dir.root_row,
+            published: dir.published,
+            records,
+        })
+    }
+
+    /// Whether the scratch holds what `id`'s chunk holds (nothing, for a
+    /// node with no segment); the scratch is cleared.
+    pub(crate) fn recheck(&mut self, id: NodeId) -> bool {
+        let equal = match self.entry(id) {
+            Some(dir) if dir.paints => {
+                self.store.get(dir.chunk, dir.len) == self.scratch.blocks.as_slice()
+            }
+            _ => self.scratch.is_empty(),
+        };
+        self.scratch.clear();
+        equal
     }
 }

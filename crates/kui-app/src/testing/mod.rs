@@ -31,6 +31,7 @@ use std::sync::{Arc, OnceLock};
 use kui_render::{DeviceOptions, DeviceShared, WindowConfig};
 use kui_text::FontLibrary;
 
+mod drawn;
 mod floors;
 mod harness;
 pub mod incremental;

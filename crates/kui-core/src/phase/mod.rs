@@ -117,6 +117,8 @@ use std::collections::BinaryHeap;
 
 use kui_records::{FrameDelta, PaletteEntry, PaletteRangeError};
 
+#[cfg(feature = "mutants")]
+pub use crate::paint::PaintMutant;
 pub use action::{Action, ActionCx, Reducer};
 pub use cx::{BuildCx, Marks, MeasureCx, PaintCx, PlaceCx, PropsCx, Rd, SemanticsCx};
 pub use dispatch::{CursorCx, EventCx};
@@ -147,7 +149,7 @@ use crate::node::{
     LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeKind, NodeRef, NodeTable, SegmentSpec,
     Unmounted,
 };
-use crate::paint::{PaintStats, Painter};
+use crate::paint::{PaintStats, Painter, StoredSegment};
 use crate::slots::At;
 use crate::visits::Visits;
 use cx::{Log, Queue};
@@ -1323,6 +1325,12 @@ impl Phases {
         self.tree.work.no_dry_walk = mutant == LayoutMutant::NoDryWalk;
     }
 
+    /// Plant `mutant` on the painter (the oracle's tests).
+    #[cfg(feature = "mutants")]
+    pub const fn plant_paint(&mut self, mutant: PaintMutant) {
+        self.tree.paint.plant(mutant);
+    }
+
     /// Lay out in a viewport of `width` by `height` device pixels at
     /// `scale` device pixels per logical unit: every root's constraints
     /// are tight to its logical size, on the device grid. A change marks
@@ -1432,6 +1440,75 @@ impl Phases {
     /// What the painter did since the window was made.
     pub fn paint_stats(&self) -> PaintStats {
         self.tree.paint.stats()
+    }
+
+    /// `node`'s segment as the painter holds it, when it declared one: for
+    /// tests that compare it with the drawing side.
+    pub fn stored_segment(&self, node: NodeId) -> Option<StoredSegment> {
+        self.tree.paint.stored(node)
+    }
+
+    /// Write into `delta` what a FULL frame would publish now: every
+    /// recorded segment, every origin row from the last layout and the
+    /// whole palette, the delta marked FULL. It changes nothing, so a test
+    /// can apply it to an empty drawing side and compare that with the
+    /// one the frames built.
+    pub fn replay(&self, delta: &mut FrameDelta) {
+        let Tree {
+            table,
+            rects,
+            paint,
+            ..
+        } = &self.tree;
+        paint.replay(delta, table, rects, self.layout.scale);
+    }
+
+    /// Re-run the Paint of every painting node that waits for none
+    /// (F-163), each into the scratch, and compare what it draws with what
+    /// the painter holds: returns the nodes that differ. The calls are
+    /// told they are rechecks ([`PaintCx::is_recheck`]); their writes are
+    /// dropped, their reads not committed and no visit is counted. For
+    /// tests: a node that should have re-painted and did not shows here.
+    pub fn recheck_paint(&mut self) -> Vec<NodeId> {
+        let pending = LaneBits::from_bits(1 << PAINT);
+        let mut differ = Vec::new();
+        let mut queue = Queue::default();
+        for index in 0..self.tree.table.slots() {
+            let Some(node) = self.tree.table.id_at(index) else {
+                continue;
+            };
+            let Some(entry) = self.tree.table.node(node) else {
+                continue;
+            };
+            if !entry.flags().contains(NodeFlags::PAINTS)
+                || entry.lanes().contains(pending)
+                || self.deferred.contains(&(node, PAINT))
+            {
+                continue;
+            }
+            let Some(mut body) = self.tree.bodies[index as usize].take() else {
+                continue;
+            };
+            self.levels[0].reset();
+            let Self {
+                rows,
+                states,
+                memos,
+                edges,
+                levels,
+                layout,
+                tree,
+                ..
+            } = self;
+            let rd = Rd::new(rows, states, memos, edges.fwd(node, PAINT), &levels[0], node);
+            paint_call(tree, &rd, &mut queue, node, &mut *body, layout.scale, true);
+            if !tree.paint.recheck(node) {
+                differ.push(node);
+            }
+            self.tree.bodies[index as usize] = Some(body);
+        }
+        self.levels[0].reset();
+        differ
     }
 
     /// Whether work waits that no wake will ask for: deferred lanes, a
@@ -1551,7 +1628,7 @@ impl Phases {
                 continue;
             };
             if node.flags().contains(NodeFlags::ORIGIN) {
-                tree.paint.queue_origin(moved);
+                tree.paint.queue_moved_origin(moved);
                 continue;
             }
             walk.clear();
@@ -1572,7 +1649,7 @@ impl Phases {
                 let node = tree.table.node(id).expect("listed just now");
                 let flags = node.flags();
                 if flags.contains(NodeFlags::ORIGIN) {
-                    tree.paint.queue_origin(id);
+                    tree.paint.queue_moved_origin(id);
                 } else if flags.contains(NodeFlags::PAINTS) {
                     let paint = LaneBits::from_bits(1 << PAINT);
                     if !node.lanes().contains(paint) {
@@ -2015,7 +2092,6 @@ impl Phases {
             ..
         } = self;
         let log = &levels[0];
-        let index = node.index() as usize;
         if lane == BUILD {
             prev.clear();
             prev.extend_from_slice(edges.fwd(node, lane));
@@ -2059,32 +2135,9 @@ impl Phases {
         let prev = edges.fwd(node, lane);
         match lane {
             PAINT => {
-                let Tree {
-                    table,
-                    rects,
-                    paint,
-                    entries,
-                    ..
-                } = &mut *tree;
-                let spot = paint.spot(node, table, rects, layout.scale);
-                let rect = rects[index];
-                body.paint(
-                    &Rd::new(rows, states, memos, prev, log, node),
-                    &mut PaintCx {
-                        node,
-                        queue,
-                        scratch: &mut paint.scratch,
-                        size: Size::new(rect[2], rect[3]),
-                        base: spot.base,
-                        row: spot.row,
-                        root: spot.root,
-                        own: table.node(node).map(NodeRef::rows).unwrap_or_default(),
-                        recheck: false,
-                        committed: &entries[index].committed,
-                        scale: layout.scale,
-                    },
-                );
-                paint.finish(node);
+                let rd = Rd::new(rows, states, memos, prev, log, node);
+                paint_call(tree, &rd, queue, node, body, layout.scale, false);
+                tree.paint.finish(node);
             }
             PROPS => {
                 let (own, origin) = tree
@@ -2331,6 +2384,45 @@ impl Phases {
             }
         }
     }
+}
+
+/// One Paint call of `node`'s `body`, recorded into the painter's
+/// scratch at the node's spot; `recheck`: a test's re-check.
+fn paint_call(
+    tree: &mut Tree,
+    rd: &Rd<'_, lane::Paint>,
+    queue: &mut Queue,
+    node: NodeId,
+    body: &mut dyn Body,
+    scale: f32,
+    recheck: bool,
+) {
+    let Tree {
+        table,
+        rects,
+        paint,
+        entries,
+        ..
+    } = tree;
+    let spot = paint.spot(node, table, rects, scale);
+    let index = node.index() as usize;
+    let rect = rects[index];
+    body.paint(
+        rd,
+        &mut PaintCx {
+            node,
+            queue,
+            scratch: &mut paint.scratch,
+            size: Size::new(rect[2], rect[3]),
+            base: spot.base,
+            row: spot.row,
+            root: spot.root,
+            own: table.node(node).map(NodeRef::rows).unwrap_or_default(),
+            recheck,
+            committed: &entries[index].committed,
+            scale,
+        },
+    );
 }
 
 impl std::fmt::Debug for Phases {

@@ -1,20 +1,23 @@
-//! The incremental oracle: incremental equals fresh, and thirty-two
-//! planted bugs (on the table, the edges, layout and text, the `Shared` store
-//! compare, the hit index, the reconcile's rebind and the memos) and the
-//! alternating control are caught by the checks they break; the two edge
-//! bugs also by a behaviour check, with the edge check off, and a memo
-//! kept as equal when it is not also by the recheck. Each layout, store,
-//! reconcile and memo bug is hunted by the check named, the others it may
-//! trip first ignored. The hit index's three order bugs need overlapping
-//! siblings, which the oracle's rows and columns never have (a missing
-//! shift also breaks the next extension, which panics): kui-core's own
-//! tests catch them.
+//! The incremental oracle: incremental equals fresh, and thirty-eight
+//! planted bugs (on the table, the edges, layout and text, the `Shared`
+//! store compare, the hit index, the reconcile's rebind, the memos and the
+//! painter) and the alternating control are caught by the checks they
+//! break; the two edge bugs also by a behaviour check, with the edge check
+//! off, and a memo kept as equal when it is not also by the recheck. Each
+//! layout, store, reconcile and memo bug is hunted by the check named, the
+//! others it may trip first ignored. Each paint bug is caught by the
+//! drawing-side checks S7 §8 names for it, and a dropped edge by the Paint
+//! recheck alone (F-163). The hit index's three order bugs need
+//! overlapping siblings, which the oracle's rows and columns never have (a
+//! missing shift also breaks the next extension, which panics): kui-core's
+//! own tests catch them.
 
 use kui_app::testing::incremental::{self, Check, Failure, Run};
 use kui_core::cells::StoreMutant;
 use kui_core::node::Mutant;
 use kui_core::phase::{
-    EdgeMutant, HitMutant, LayoutMutant, MemoMutant, PAINT, Phases, ReconcileMutant,
+    EdgeMutant, HitMutant, LayoutMutant, MemoMutant, PAINT, PaintMutant, Phases,
+    ReconcileMutant,
 };
 
 #[test]
@@ -73,6 +76,7 @@ fn passes_and_covers(run: Run, plant: impl FnOnce(&mut Phases)) {
         "reorder",
         "fire",
         "memo input",
+        "palette",
     ] {
         assert!(
             summary.by_kind.get(kind).is_some_and(|n| *n > 0),
@@ -136,6 +140,13 @@ fn passes_and_covers(run: Run, plant: impl FnOnce(&mut Phases)) {
         summary.cut_seen > 0,
         "no cut label cut in view: {summary:?}"
     );
+    // Paint drew, re-recorded and emptied segments.
+    assert!(summary.peak_segments >= 16, "few segments: {summary:?}");
+    assert!(
+        summary.segment_writes > summary.peak_segments as u64,
+        "no re-record: {summary:?}"
+    );
+    assert!(summary.segment_removals > 0, "no removal: {summary:?}");
     // Deferred runs put fresh comparisons off; a loop that deferred for
     // ever would starve them. At least half of those owed are made.
     let owed = summary.steps / run.fresh_every;
@@ -247,10 +258,11 @@ fn a_stale_back_pointer_is_caught() {
 }
 
 /// Without the edge check, a stale back pointer leaves the edges changed
-/// by a batch that changed no read list.
+/// by a batch that changed no read list. The lanes that run may show it
+/// first (the next test), so they are off too.
 #[test]
 fn a_stale_back_pointer_is_caught_without_the_edge_check() {
-    let failure = hunt_edges(EdgeMutant::StaleBack, &[Check::Edges]);
+    let failure = hunt_edges(EdgeMutant::StaleBack, &[Check::Edges, Check::Lanes]);
     assert!(failure.failed(Check::EdgeWrites), "{failure}");
 }
 
@@ -652,4 +664,85 @@ fn a_skipped_memo_reader_is_caught_by_the_lanes_that_run() {
 #[test]
 fn a_skipped_memo_reader_is_caught_by_the_outputs() {
     hunt_memos(MemoMutant::SkipCheck, MEMO_OUTPUTS, Check::Outputs);
+}
+
+/// A run with `mutant` planted on the live painter: it must fail every
+/// one of `checks`, at the first step it shows in.
+fn hunt_paint(mutant: PaintMutant, checks: &[Check]) {
+    let failure = incremental::check_with(&Run::HUNT, |phases| phases.plant_paint(mutant))
+        .expect_err("the planted bug went unseen");
+    println!("{mutant:?}: {failure}");
+    for &check in checks {
+        assert!(failure.failed(check), "{check:?}: {failure}");
+    }
+}
+
+#[test]
+fn an_equal_re_record_that_is_written_is_caught() {
+    hunt_paint(PaintMutant::CutoffNeverFires, &[Check::Writes]);
+}
+
+#[test]
+fn an_unmount_that_keeps_its_segment_is_caught() {
+    hunt_paint(
+        PaintMutant::UnmountKeepsSegment,
+        &[Check::Records, Check::Store],
+    );
+}
+
+#[test]
+fn a_segment_that_stops_drawing_and_is_kept_is_caught() {
+    hunt_paint(
+        PaintMutant::EmptyKeepsSegment,
+        &[Check::Records, Check::Store],
+    );
+}
+
+#[test]
+fn a_relabel_that_sends_no_key_edit_is_caught() {
+    hunt_paint(PaintMutant::RelabelDropsEdit, &[Check::Store]);
+}
+
+#[test]
+fn a_move_that_skips_the_origin_row_is_caught() {
+    hunt_paint(PaintMutant::MoveSkipsOriginRow, &[Check::Records]);
+}
+
+#[test]
+fn a_full_replay_without_the_palette_is_caught() {
+    hunt_paint(PaintMutant::FullSkipsPalette, &[Check::Replay]);
+}
+
+/// Every check but the recheck off: a dropped edge leaves a painting node
+/// that should have re-painted with its old records, and re-running its
+/// Paint shows it.
+#[test]
+fn a_paint_that_should_have_re_run_is_caught_by_the_recheck() {
+    const ALL_BUT_RECHECK: &[Check] = &[
+        Check::Refused,
+        Check::Frames,
+        Check::Structure,
+        Check::UnmountReport,
+        Check::StaleIds,
+        Check::StaleRows,
+        Check::Reachable,
+        Check::RowsDisjoint,
+        Check::Totals,
+        Check::Order,
+        Check::Demand,
+        Check::Lanes,
+        Check::Layout,
+        Check::Edges,
+        Check::EdgeWrites,
+        Check::Outputs,
+        Check::Fresh,
+        Check::Hits,
+        Check::Premise,
+        Check::Records,
+        Check::Store,
+        Check::Writes,
+        Check::Replay,
+    ];
+    let failure = hunt_edges(EdgeMutant::DropEdge, ALL_BUT_RECHECK);
+    assert!(failure.failed(Check::Recheck), "{failure}");
 }
