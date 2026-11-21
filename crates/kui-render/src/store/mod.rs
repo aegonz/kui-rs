@@ -116,8 +116,8 @@ pub(crate) struct PRun {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct PainterChanges {
     /// The list was walked again (entries added, removed or reordered, or
-    /// moved in the run table), or a kept run's row changed: the layering
-    /// cuts its groups again.
+    /// moved in the run table), or a kept run's row or kind changed: the
+    /// layering cuts its groups again.
     pub(crate) structure: bool,
     /// An entry's first record or count changed.
     pub(crate) addresses: bool,
@@ -349,8 +349,9 @@ pub(crate) struct Store {
     geometry_dirty: bool,
     /// A FULL delta dropped everything since the encode last read the list.
     reset_since: bool,
-    /// A kept run's row changed since the encode last read the list: its
-    /// container may have, so the layering cuts its groups again.
+    /// A kept run's row or kind changed since the encode last read the
+    /// list: its container, or its slot in its group's profile, may have,
+    /// so the layering cuts its groups again.
     regroup_since: bool,
     grows: [Option<Grow>; DRAWN.len()],
     max_records: [u32; DRAWN.len()],
