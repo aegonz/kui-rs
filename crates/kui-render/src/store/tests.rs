@@ -55,10 +55,11 @@ fn apply(store: &mut Store, delta: &FrameDelta, frame: Frame) -> Recorder {
     if delta.flags.contains(DeltaFlags::FULL) {
         store.reset(frame);
     }
-    store.apply_rekeys(delta);
+    let rekeyed = store.write_rekeys(delta);
     store.apply_removals(delta, frame);
     store.place(delta, frame);
     store.apply_order(delta);
+    store.check_rekeys(delta, rekeyed);
     let mut sink = Recorder::default();
     store.write_records(delta, 0, Filter::All, frame, &mut sink);
     sink
@@ -610,7 +611,7 @@ fn a_rekey_past_a_neighbour_is_applied_as_an_edit() {
     apply(&mut store, &delta, idle(1));
     let stats = store.stats();
     assert_eq!((stats.rekeys, stats.rekey_fallbacks), (0, 1));
-    assert!(store.painter_dirty && stale(&store, 0));
+    assert!(store.order_dirty && stale(&store, 0));
     store.refresh();
     assert_eq!(drawn_order(&store), [1, 2, 0, 3, 4]);
 }
@@ -659,9 +660,9 @@ fn a_rekeyed_segment_rewritten_with_its_key_is_no_move() {
 
 /// An apply that moved a segment and was never followed by a sort: the
 /// next delta's rekeys are checked against the last sort's order, where
-/// the moved segment's entry still holds its old key. Segment 1 crosses
-/// unmoved segment 3; the moved segment 2's new key (100) sits past both,
-/// so a check against the table's keys would pass it.
+/// the moved segment's entry no longer matches its key and is skipped.
+/// Segment 1 crosses unmoved segment 3; a check that took the moved
+/// segment 2's new key (100) as segment 1's neighbour would pass it.
 #[test]
 fn rekeys_after_an_unsorted_move_are_checked_against_the_last_sort() {
     let mut store = five_laid_out();
@@ -677,13 +678,13 @@ fn rekeys_after_an_unsorted_move_are_checked_against_the_last_sort() {
     assert_eq!(drawn_order(&store), [0, 3, 1, 4, 2]);
 }
 
-/// A delta whose rekeys broke the order, then, before any render, a
-/// delta whose rekey crosses an unmoved segment. The first left its
-/// rekeyed entry far from its place in the sorted order; a check against
-/// that order would pass the second (segment 0's new neighbour would be
-/// segment 1, at 50). The fallback sorts at once, so the second is caught.
+/// A delta whose rekeys broke the order, then, before any sort, a delta
+/// whose rekey crosses an unmoved segment. The first left its rekeyed
+/// entry far from its place in the sorted order; a check that took it as
+/// a neighbour would pass the second (segment 0's next would be segment
+/// 1, at 50). The fallback marked segment 1, so the second is caught.
 #[test]
-fn rekeys_after_a_fallback_are_checked_against_a_sorted_order() {
+fn rekeys_after_a_fallback_skip_the_segments_it_moved() {
     let mut store = five_laid_out();
     let mut delta = FrameDelta::new();
     delta.rekey_keeping_order(id(1), 50);
@@ -695,6 +696,89 @@ fn rekeys_after_a_fallback_are_checked_against_a_sorted_order() {
     assert!(stale(&store, 0), "segment 0 crossed segment 2");
     store.refresh();
     assert_eq!(drawn_order(&store), [2, 0, 3, 4, 1]);
+}
+
+/// The scroll's shape: one delta removes segment 1, moves segment 3 away,
+/// and respreads segments 2 and 4 across the old keys of both. No
+/// unmoved segment is crossed, so the rekeys write keys only, and the
+/// removed and moved segments' entries are skipped by the check.
+#[test]
+fn a_respread_across_removed_and_moved_keys_writes_keys_only() {
+    let mut store = five_laid_out();
+    let mut delta = FrameDelta::new();
+    delta.rekey_keeping_order(id(2), 5);
+    delta.rekey_keeping_order(id(4), 25);
+    delta.remove_segment(id(1));
+    delta.set_order_key(id(3), 100);
+    apply(&mut store, &delta, idle(1));
+    let stats = store.stats();
+    assert_eq!((stats.rekeys, stats.rekey_fallbacks), (2, 0));
+    assert!(!stale(&store, 2) && !stale(&store, 4), "laid out as before");
+    assert!(stale(&store, 3), "the moved segment is laid out again");
+    store.refresh();
+    assert_eq!(drawn_order(&store), [0, 2, 4, 3]);
+}
+
+/// A rewrite that moves segment 3 (to key 100) and a rekey of segment 4
+/// across its old key (to 25), in one delta: the rewritten segment is laid
+/// out again and skipped, so the rekey writes its key only.
+#[test]
+fn a_respread_across_a_rewritten_segments_old_key_writes_keys_only() {
+    let mut store = five_laid_out();
+    let mut delta = FrameDelta::new();
+    write_keyed(&mut delta, 3, 100, 1);
+    delta.rekey_keeping_order(id(4), 25);
+    apply(&mut store, &delta, idle(1));
+    let stats = store.stats();
+    assert_eq!((stats.rekeys, stats.rekey_fallbacks), (1, 0));
+    assert!(!stale(&store, 4), "laid out as before");
+    assert!(stale(&store, 3), "the rewritten segment is laid out again");
+    store.refresh();
+    assert_eq!(drawn_order(&store), [0, 1, 2, 4, 3]);
+}
+
+/// Two applies with no sort between them. The first moves segment 2 away
+/// and rekeys segment 3 across its old key (to 15): segment 2 is skipped,
+/// so that keeps the order. The second moves segment 2 back to its old
+/// key and rekeys segment 1 to 17, which crosses segment 3. Segment 2's
+/// entry matches its key again, but the first rekey crossed it: a check
+/// that took it as segment 1's neighbour again would pass the second
+/// rekey, and segments 1 and 3, neither laid out again, would swap.
+#[test]
+fn a_segment_moved_away_and_back_before_a_sort_stays_skipped() {
+    let mut store = five_laid_out();
+    let mut delta = FrameDelta::new();
+    delta.set_order_key(id(2), 100);
+    delta.rekey_keeping_order(id(3), 15);
+    apply(&mut store, &delta, idle(1));
+    assert_eq!(store.stats().rekey_fallbacks, 0);
+    let mut delta = FrameDelta::new();
+    delta.set_order_key(id(2), 20);
+    delta.rekey_keeping_order(id(1), 17);
+    apply(&mut store, &delta, idle(2));
+    assert_eq!(store.stats().rekey_fallbacks, 1);
+    assert!(stale(&store, 1), "segment 1 crossed segment 3");
+    store.refresh();
+    assert_eq!(drawn_order(&store), [0, 3, 1, 2, 4]);
+}
+
+/// A write folded with a later rekey of the same segment: the folded
+/// delta carries the write with the rekey's key and the rekey beside it,
+/// so the window sees a rewrite in place, not a move.
+#[test]
+fn a_rekey_folded_onto_a_write_is_a_rewrite_in_place() {
+    let mut store = five_laid_out();
+    let before = store.stats().sorts;
+    let mut delta = FrameDelta::with_capacity(kui_records::DeltaCapacity::STARTING);
+    write_keyed(&mut delta, 2, 20, 1);
+    let mut newer = FrameDelta::new();
+    newer.rekey_keeping_order(id(2), 15);
+    assert!(!delta.absorb_newer(&newer).overflowed);
+    apply(&mut store, &delta, idle(1));
+    untouched(&store).expect("a rekey folded onto a rewrite in place");
+    assert_eq!(store.table.rows()[2].key, 15);
+    store.refresh();
+    assert_eq!(store.stats().sorts, before);
 }
 
 /// After a FULL delta nothing is live when its rekeys apply: they are

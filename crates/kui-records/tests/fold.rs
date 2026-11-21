@@ -426,12 +426,12 @@ fn fold_rules() {
             },
         ),
         (
-            "a newer rekey is an older write's key",
+            "a newer rekey is an older write's key, kept beside it",
             &[],
             (none, &[Write(1, 0, 5, 3)]),
             (none, &[Rekey(1, 0, 9)]),
             |d| {
-                assert_eq!((written(d), rekeyed(d)), (vec![(1, 0, 9)], vec![]));
+                assert_eq!((written(d), rekeyed(d)), (vec![(1, 0, 9)], vec![(1, 0, 9)]));
             },
         ),
         (

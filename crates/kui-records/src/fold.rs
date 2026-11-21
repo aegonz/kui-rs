@@ -219,11 +219,7 @@ impl FrameDelta {
                 self.removed.capacity(),
             )
             && fits(self.order.len(), newer.order.len(), self.order.capacity())
-            && fits(
-                self.rekeys.len(),
-                newer.rekeys.len(),
-                self.rekeys.capacity(),
-            )
+            && self.rekeys_fit(newer)
             && fits(self.rows.len(), newer.rows.len(), self.rows.capacity())
             && fits(
                 self.palette.len(),
