@@ -74,9 +74,10 @@ impl WakeReason {
     /// window closed or the app is exiting. Once signalled it stays set.
     pub const SHUTDOWN: Self = Self(1 << 11);
 
-    /// Both sets of reasons.
+    /// Both sets of reasons (the tests' way to name several).
+    #[cfg(test)]
     #[must_use]
-    pub const fn union(self, other: Self) -> Self {
+    const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
 
@@ -406,7 +407,7 @@ mod tests {
 
     /// A signal whose bits are all pending skips the unpark: the signal
     /// that set them unparked after its own `fetch_or`, and the bits stay
-    /// set until the window task takes them.
+    /// set until the window loop takes them.
     #[test]
     fn a_reason_already_pending_does_not_notify_again() {
         let wake = WakeSlot::new();

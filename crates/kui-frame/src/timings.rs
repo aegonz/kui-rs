@@ -1,8 +1,8 @@
-//! Per-frame stage stamps (KUI v2; moved from `kui::metrics` in V1).
+//! Per-frame stage stamps.
 //!
-//! `kui::metrics` owns the ring, the per-window hub and the link-slot
-//! accountant; this module owns the record types, so the frame loop, the
-//! perf harness and kui-canary share one definition.
+//! kui-host's `metrics` owns the ring and the per-window hub; this module
+//! owns the record types, so the window loop, the perf harnesses and the
+//! first-light demo share one definition.
 //!
 //! Every stamp is nanoseconds since the process-wide [`timing_epoch`], so
 //! records from different windows and threads share one clock domain. A
@@ -15,33 +15,6 @@ use serde::Serialize;
 
 use crate::demand::{FrameDemand, Lane};
 use crate::info::FrameKind;
-
-/// One frame's main-pass GPU timing, from pass-level timestamp writes.
-///
-/// Durations only: wgpu-profiler reports times in an undefined origin.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct GpuFrameTiming {
-    /// The frame these passes belong to.
-    pub frame_id: u64,
-    /// Timed passes in the frame.
-    pub pass_count: u32,
-    /// Passes whose timestamps were missing or had `end <= begin`. On Apple
-    /// Metal, resolving a frame's queries before the GPU has completed it
-    /// reads a stale end value (`end < begin`). `gpu-timing` resolves only
-    /// completed frames, so a nonzero count points at the driver.
-    pub degenerate_pass_count: u32,
-    /// Sum of valid pass durations.
-    pub busy_ns: u64,
-    /// First valid pass begin → last valid pass end.
-    pub span_ns: u64,
-}
-
-impl GpuFrameTiming {
-    /// True when at least one pass was timed and none was degenerate.
-    pub const fn is_valid(&self) -> bool {
-        self.pass_count > 0 && self.degenerate_pass_count == 0
-    }
-}
 
 static TIMING_EPOCH: OnceLock<Instant> = OnceLock::new();
 
@@ -151,13 +124,6 @@ pub enum FrameOutcome {
     SkippedTransient,
     /// The window was occluded, so there was no present.
     SkippedOccluded,
-    /// Its damage was empty: nothing changed on screen, so it was neither
-    /// rendered nor presented (V1-D14). Not a failure; no retry is owed.
-    SkippedEmptyDamage,
-    /// Displaced in the latest-wins mailbox before the render thread
-    /// dequeued it. Its consumed input is also carried by the frame that
-    /// displaced it.
-    Overwritten,
 }
 
 /// Where [`FrameTimings::presented_ns`] came from.
@@ -171,7 +137,7 @@ pub enum PresentedSource {
     PresentCallLowerBound,
     /// Exact: the drawable's own `presentedTime`, from its presented
     /// handler on Metal. It replaces the lower bound one to three
-    /// refreshes after the present call, when the render thread drains the
+    /// refreshes after the present call, when the window loop drains the
     /// reading.
     DrawablePresentedTime,
     /// The drawable's presented handler reported no time (`presentedTime`
@@ -266,7 +232,7 @@ impl FrameClass {
     pub const INPUT: Self = Self(1 << 5);
     /// It applied a new size or scale factor.
     pub const GEOMETRY: Self = Self(1 << 6);
-    /// It asked the render thread to redraw the whole frame (a resize, an
+    /// It asked the renderer to redraw the whole frame (a resize, an
     /// exposure, the devtools cursor), whatever its damage.
     pub const FULL_DAMAGE: Self = Self(1 << 7);
     /// Its rebuild ran the tree's reconcile, whether or not that changed
@@ -364,12 +330,6 @@ pub struct FrameTimings {
     /// Stage stamps indexed by [`FrameStage::index`]; 0 means not reached.
     pub stamps_ns: [u64; FRAME_STAGE_COUNT],
     /// Redraw-requesting input events consumed since the previous frame.
-    ///
-    /// The four `input_*` fields also cover input from frames this one
-    /// displaced in the latest-wins mailbox, because this frame is the one
-    /// that shows it. A displaced frame's `Overwritten` record keeps the
-    /// input it carried too, so a consumer that totals input over a batch
-    /// should skip `Overwritten` records.
     pub input_count: u32,
     /// Event time of the oldest consumed input (0 if none): the OS event
     /// time, or the receive time (see [`InputLatency`]).
@@ -383,8 +343,9 @@ pub struct FrameTimings {
     /// among it. The host takes it for the scheduler, so carrying it here
     /// costs no clock read.
     pub input_newest_received_ns: u64,
-    /// Window-task dequeue of the newest consumed input (0 if none): the
-    /// loop-top clock read of the iteration that took it off the channel.
+    /// The window loop's dequeue of the newest consumed input (0 if none):
+    /// the loop-top clock read of the iteration that took it off the
+    /// channel.
     pub input_newest_dequeued_ns: u64,
     /// When the host's main thread received the oldest consumed input (0 if
     /// none). A fold keeps the one beside the older oldest.
@@ -396,12 +357,6 @@ pub struct FrameTimings {
     /// [`OsEventTime::FutureSkew`]); 0 otherwise, `input_newest_ns` being
     /// that time.
     pub input_newest_os_ns: u64,
-    /// The newest input came from a frame this one displaced: this frame
-    /// consumed no input of its own.
-    pub input_newest_carried: bool,
-    /// Frames with input this one displaced, directly or through a frame it
-    /// displaced, whose input it now carries.
-    pub input_folded_frames: u32,
     /// When the frame step began, after the iteration's event batch was
     /// dispatched (0 if not stamped): `ProduceStart` is the iteration's
     /// loop-top read, before the batch.
@@ -459,20 +414,10 @@ pub struct FrameTimings {
     /// The reserve L(k) left after the estimate, m + h + a, in ns.
     pub latch_reserve_ns: Option<u64>,
     /// The frame's UI cost u, in ns, exactly as the late latch's estimator
-    /// takes it: the loop's clock sample that started the step to its first
-    /// reading after the publish call returned. It is written by the path
-    /// that feeds the estimator, once the publish has returned, so it
-    /// includes the publish call (the mailbox hand-off and the drawing
-    /// thread's wake), which [`Self::ui_ns`] leaves out. `None` for a frame
-    /// that was not published.
+    /// takes it: the window loop gives it the frame's start to the build's
+    /// return, the span [`Self::ui_ns`] reads from the stamps. `None` for a
+    /// frame that was not built.
     pub latch_ui_ns: Option<u64>,
-    /// Main-pass GPU timing, amended frames later (`gpu-timing`). Frames are
-    /// sampled, with at most one timed frame in flight: 1 frame in 2 is
-    /// timed when frames are paced, roughly 1 in 3 when a swapchain bounds
-    /// the frames in flight, and fewer when frames outrun the GPU. `None`
-    /// therefore also means "not timed", so compute GPU percentiles over the
-    /// records that have it.
-    pub gpu: Option<GpuFrameTiming>,
 }
 
 impl FrameTimings {
@@ -533,8 +478,10 @@ impl FrameTimings {
         self.span_ns(FrameStage::ProduceStart, FrameStage::Published)
     }
 
-    /// From the build's end through the present call, the acquire's wait
-    /// included: `Published` → `PresentCalled`.
+    /// From the build's end through the present call: `Published` →
+    /// `PresentCalled`. It includes the acquire's wait and, for a paced
+    /// frame, the hold to the pacer's call instant, so it is not CPU time
+    /// alone.
     pub fn render_cpu_ns(&self) -> Option<u64> {
         self.span_ns(FrameStage::Published, FrameStage::PresentCalled)
     }
@@ -612,54 +559,6 @@ impl FrameTimings {
             newest_ns: end_ns.saturating_sub(self.input_newest_ns),
             oldest_ns: end_ns.saturating_sub(self.input_oldest_ns),
         })
-    }
-}
-
-/// The late latch's figures for earlier frames, which a published frame
-/// carries to its commit.
-///
-/// The drawing thread holds the record lock there already. The carry holds
-/// the previous frame's u, measured once its publish returned
-/// ([`FrameTimings::latch_ui_ns`]), and the GPU term of each frame the
-/// latch joined since the last publish ([`FrameTimings::latch_gpu_ns`]).
-///
-/// It holds [`JOIN_PENDING`](crate::JOIN_PENDING) GPU terms, which is
-/// never too few: the join holds at most that many frames, a frame enters it
-/// only when it is published, and every publish takes the carry, so no
-/// more frames can complete between two publishes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LatchCarry {
-    ui: Option<(u64, u64)>,
-    gpu: [(u64, u64); crate::JOIN_PENDING],
-    gpu_len: usize,
-}
-
-impl LatchCarry {
-    /// Carry frame `frame_id`'s latch u, in ns.
-    pub const fn set_ui(&mut self, frame_id: u64, ui_ns: u64) {
-        self.ui = Some((frame_id, ui_ns));
-    }
-
-    /// Carry frame `frame_id`'s latch GPU term, in ns.
-    pub fn push_gpu(&mut self, frame_id: u64, gpu_ns: u64) {
-        debug_assert!(
-            self.gpu_len < self.gpu.len(),
-            "more frames joined than the join holds"
-        );
-        if let Some(slot) = self.gpu.get_mut(self.gpu_len) {
-            *slot = (frame_id, gpu_ns);
-            self.gpu_len += 1;
-        }
-    }
-
-    /// The carried `(frame id, latch u in ns)`.
-    pub const fn ui(&self) -> Option<(u64, u64)> {
-        self.ui
-    }
-
-    /// The carried `(frame id, latch GPU term in ns)`, in join order.
-    pub fn gpu(&self) -> &[(u64, u64)] {
-        &self.gpu[..self.gpu_len]
     }
 }
 
@@ -841,18 +740,6 @@ mod tests {
         assert_eq!(record.native_period_ns, 8_333_000);
     }
 
-    #[test]
-    fn gpu_frame_timing_is_valid_only_with_clean_passes() {
-        let mut gpu = GpuFrameTiming {
-            frame_id: 1,
-            pass_count: 2,
-            ..GpuFrameTiming::default()
-        };
-        assert!(gpu.is_valid());
-        gpu.degenerate_pass_count = 1;
-        assert!(!gpu.is_valid());
-    }
-
     /// The stages are the six the window loop stamps, in its order.
     #[test]
     fn the_stages_are_the_window_loops_in_its_order() {
@@ -904,35 +791,9 @@ mod tests {
         assert_eq!(record.latch_sample_ns(), Some(2_100_000));
     }
 
-    /// The carry holds one u and up to [`crate::JOIN_PENDING`] GPU terms, in
-    /// join order.
-    #[test]
-    fn a_latch_carry_holds_a_u_and_the_joined_gpu_terms() {
-        let mut carry = LatchCarry::default();
-        assert_eq!((carry.ui(), carry.gpu()), (None, &[][..]));
-        carry.set_ui(9, 400_000);
-        for frame_id in 1..=crate::JOIN_PENDING as u64 {
-            carry.push_gpu(frame_id, frame_id * 1_000);
-        }
-        assert_eq!(carry.ui(), Some((9, 400_000)));
-        assert_eq!(carry.gpu().len(), crate::JOIN_PENDING);
-        assert_eq!(carry.gpu()[0], (1, 1_000));
-        let taken = std::mem::take(&mut carry);
-        assert_eq!(taken.gpu().len(), crate::JOIN_PENDING);
-        assert_eq!(
-            carry,
-            LatchCarry::default(),
-            "a publish takes the carry whole"
-        );
-    }
-
     #[test]
     fn a_new_record_is_pending() {
         let record = FrameTimings::new(3);
         assert_eq!(record.outcome, FrameOutcome::Pending);
-        assert_ne!(
-            FrameOutcome::SkippedEmptyDamage,
-            FrameOutcome::SkippedOccluded
-        );
     }
 }

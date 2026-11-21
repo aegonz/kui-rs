@@ -13,7 +13,7 @@ pub mod latency_histogram;
 pub mod window_timings;
 
 #[cfg(feature = "metrics")]
-pub use frame_timings_ring::{FrameTimingsRing, GPU_AMEND_SCAN};
+pub use frame_timings_ring::FrameTimingsRing;
 #[cfg(feature = "metrics")]
 pub use input_latency::{InputLatencyHistograms, InputSpan};
 #[cfg(feature = "metrics")]

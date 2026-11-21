@@ -1,6 +1,6 @@
 //! Frame-budgeted event drain coalescing.
 //!
-//! The window task still receives every event in order, but replaceable bursts
+//! The window loop still receives every event in order, but replaceable bursts
 //! such as pointer movement, resize, and redraw requests can be reduced to the
 //! newest event before a frame is presented. Discrete input is flushed in order.
 

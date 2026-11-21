@@ -71,7 +71,7 @@ fn on_a_ui_thread<T: Send + 'static>(
         on_death: None,
     };
     let handle = thread
-        .spawn_with(WakeSlot::new(), move |_| {
+        .spawn_with(WakeSlot::new(), move || {
             let _ = tx.send(body());
         })
         .expect("a UI thread");

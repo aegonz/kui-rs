@@ -14,7 +14,7 @@
 //! With a [`DrawableTap`], which every KUI window's layer has, the layer
 //! adds one presented handler to each drawable it hands out and notes the
 //! drawable's id; the handler writes the drawable's presented time into the
-//! tap's ring. The handler and the drawing thread share the ring and
+//! tap's ring. The handler and the window loop share the ring and
 //! nothing else.
 //!
 //! Cost, in every build. Every acquire passes through the override: a
@@ -53,13 +53,14 @@ use objc2_quartz_core_03::{
 
 use kui_types::Color;
 
-/// What a window's layer shares with the render thread: the ring its
+/// What a window's layer shares with the window loop: the ring its
 /// drawables' presented handlers write, and the id of the drawable its last
 /// `nextDrawable` returned.
 ///
 /// The handlers run on a thread Metal picks and touch only the ring. The
 /// last-acquired id is written in `nextDrawable`, which wgpu calls on the
-/// render thread inside `get_current_texture`, and read there right after.
+/// window loop's thread inside `get_current_texture`, and read there right
+/// after.
 #[derive(Debug)]
 pub struct DrawableTap {
     ring: PresentedRing,
@@ -106,7 +107,7 @@ impl DrawableTap {
 /// few refreshes, still finds its entry.
 pub(crate) const DISCARDED_CAPACITY: usize = 8;
 
-/// The render thread's book of the drawable it holds: which one a present
+/// The window loop's book of the drawable it holds: which one a present
 /// shows, and which ones it dropped without a present.
 ///
 /// Metal reports every drawable it hands out, presented or not (a dropped
