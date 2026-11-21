@@ -19,7 +19,10 @@
 //! stamp. Focus changes and file drops have no OS event time: AppKit
 //! delivers them as notifications or drag callbacks. A focus change is
 //! stamped with its receipt ([`EventClock::receipt`]), which is not counted
-//! but takes part in the order bound.
+//! but takes part in the order bound. So a click that focuses the window,
+//! which AppKit dispatches after the focus change, is raised to that
+//! receipt: its latency reads short by the dispatch delay. Its `received`,
+//! which scheduling uses, is untouched.
 
 use std::time::{Duration, Instant};
 
@@ -150,10 +153,13 @@ impl EventClock {
     /// receipt. It is counted neither as an OS stamp nor as a fallback, but
     /// it is in the order bound: input stamped after it is never earlier.
     pub fn receipt(&mut self) -> EventTimestamp {
-        let stamp = EventTimestamp::now();
-        // `Instant` never goes back, and every earlier stamp was at or
-        // before its own receipt.
-        debug_assert!(self.last.is_none_or(|last| last <= stamp.instant));
+        let mut stamp = EventTimestamp::now();
+        // Never before the previous stamp, as in `stamp_with`. Every earlier
+        // stamp was at or before its own receipt and `Instant` never goes
+        // back, so this raises nothing today.
+        stamp.instant = self
+            .last
+            .map_or(stamp.instant, |last| stamp.instant.max(last));
         self.last = Some(stamp.instant);
         stamp
     }

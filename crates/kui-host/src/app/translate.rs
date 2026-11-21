@@ -39,8 +39,8 @@
 //! when a window gains focus, and synthetic releases for those held when it
 //! loses it. The presses are dropped, since the user typed nothing in this
 //! window; the releases are kept. On macOS winit sends neither: keys held at
-//! a focus loss get no release, and the core sees a `ModifiersChanged` with
-//! nothing held, then `WindowFocusLost`.
+//! a focus loss get no release. The core sees `WindowFocusLost`, preceded,
+//! when a modifier was held, by a `ModifiersChanged` with nothing held.
 
 use winit::event::{ElementState, KeyEvent, WindowEvent};
 
