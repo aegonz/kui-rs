@@ -3,9 +3,13 @@
 //! A seeded run draws ops ([`Op`]) in batches of 1 to 8 and applies each
 //! to two sides: the [`Reference`], a spec model of plain vectors, and a
 //! live [`Harness`] window. The live window's structure ops (mounts,
-//! moves, read lists, phase writes) are queued in a local its root node
-//! reads in Build, so each is applied by a phase, through `BuildCx`; its
-//! cell ops are off-thread stores, lease writes and inbox events.
+//! moves, read lists, phase writes, spins) are queued in a local its root
+//! node reads in Build, so each is applied by a phase, through `BuildCx`;
+//! its cell ops are off-thread stores, lease writes and inbox events.
+//!
+//! The model takes each structure op before the frame's Builds, as the
+//! live root applies it before any leaf builds: the root is the first
+//! node of depth 0 (index 0), and Build runs shallowest first, by id.
 //!
 //! The live window's world (`World`):
 //! - eight off-thread cells: five one-window `Latest`s, a `Latest` made
@@ -23,6 +27,8 @@
 //! - phase writes in Build to Paint, read in any lane: a write into a
 //!   lane already run is deferred to the next frame (the window is not
 //!   strict);
+//! - spinning nodes ([`Op::Spin`]), whose Build marks its own Build
+//!   again: a node builds once a frame, so the mark waits for the next;
 //! - nodes with and without the overlay flag.
 //!
 //! Each batch is one step. After every step ([`Check`]):
@@ -41,8 +47,9 @@
 //!   count match;
 //! - the (node, lane) pairs that ran are the model's: the readers of what
 //!   changed, the lanes a read list or phase write changed, a new node's
-//!   Build to Props, and the Paint and Props readers of the phase locals
-//!   those runs wrote (`Lanes`);
+//!   Build to Props, the runs and Builds deferred from the last frame, and
+//!   the readers, in later lanes, of the phase locals those runs wrote
+//!   (`Lanes`);
 //! - the read edges agree in both directions, and each node's forward
 //!   list is its read list with immediate repeats collapsed (`Edges`);
 //! - a batch with no read-list change and no unmount wrote no edge and
@@ -53,7 +60,8 @@
 //! Every `fresh_every` steps a fresh window is built from the model, with
 //! its values, and its projection and every node's reads (by name: a
 //! swapped state's ids differ) must equal the live ones; a step with
-//! deferred runs waiting puts the comparison off to the next.
+//! deferred runs waiting puts the comparison off to the next. Spins are
+//! not rebuilt: a deferred Build reads what its run read.
 //!
 //! No planted bug is held to trip `RowsDisjoint`, `Refused`, `Frames`,
 //! `Demand` or `Outputs` yet. The table's largest reserve and its retired
@@ -309,6 +317,14 @@ pub enum Op {
         /// The phase local.
         cell: u8,
     },
+    /// `key`'s next `frames` Builds each mark its own Build again, which a
+    /// node that built this frame defers to the next (F-153).
+    Spin {
+        /// The node.
+        key: Key,
+        /// The Builds that mark it again.
+        frames: u8,
+    },
 }
 
 impl Op {
@@ -341,6 +357,7 @@ impl Op {
             Self::Swap { .. } => "swap",
             Self::Reads { .. } => "reads",
             Self::PhaseWrite { .. } => "phase write",
+            Self::Spin { .. } => "spin",
         }
     }
 
@@ -380,6 +397,7 @@ impl Op {
                 len,
             } => side.reads(key, lane, &srcs[..len as usize]),
             Self::PhaseWrite { key, lane, cell } => side.phase_write(key, lane, cell),
+            Self::Spin { key, frames } => side.spin(key, frames),
         }
     }
 }
@@ -413,6 +431,8 @@ pub trait Verbs {
     fn reads(&mut self, key: Key, lane: u8, srcs: &[Src]);
     /// `key` writes phase local `cell` in `lane`.
     fn phase_write(&mut self, key: Key, lane: u8, cell: u8);
+    /// `key`'s next `frames` Builds mark its Build again.
+    fn spin(&mut self, key: Key, frames: u8);
 }
 
 /// One node as both sides are compared.
@@ -506,6 +526,8 @@ struct Node {
     reads: [Vec<Src>; LANES],
     /// The lane and phase local it writes.
     write: Option<(u8, u8)>,
+    /// Its Builds still to mark its Build again ([`Op::Spin`]).
+    spin: u8,
 }
 
 /// The spec model, in plain vectors.
@@ -528,6 +550,9 @@ pub struct Reference {
     /// (key, lane) pairs a phase write into a lane already run deferred
     /// to the next frame.
     deferred: BTreeSet<(Key, u8)>,
+    /// Keys whose Build marked itself again: they build next frame. Kept
+    /// apart from `deferred`: the run that marked them saw every value.
+    spun: BTreeSet<Key>,
     /// Sources changed since the last frame.
     marked: BTreeSet<Src>,
     /// Each inbox's events, waiting for an ingest.
@@ -579,10 +604,12 @@ impl Reference {
         }
     }
 
-    /// Whether work waits from earlier frames: deferred runs, or events
-    /// the budget left.
+    /// Whether work waits from earlier frames: deferred runs and Builds,
+    /// or events the budget left.
     fn pending(&self) -> bool {
-        !self.deferred.is_empty() || self.events.iter().any(|queue| !queue.is_empty())
+        !self.deferred.is_empty()
+            || !self.spun.is_empty()
+            || self.events.iter().any(|queue| !queue.is_empty())
     }
 
     /// The events waiting in inbox `inbox`.
@@ -591,11 +618,15 @@ impl Reference {
     }
 
     /// The class of the work the next frame was asked for, before its
-    /// ingest: the root's Build for a structure op, the due and deferred
-    /// runs, and the readers of what changed, an overlay node's Paint and
-    /// Props in their own bits.
+    /// ingest: the root's Build for a structure op, the deferred Builds,
+    /// the due and deferred runs, and the readers of what changed, an
+    /// overlay node's Paint and Props in their own bits.
     fn demand(&self, structure: bool) -> DemandClass {
-        let mut bits: u8 = if structure { 1 << BUILD } else { 0 };
+        let mut bits: u8 = if structure || !self.spun.is_empty() {
+            1 << BUILD
+        } else {
+            0
+        };
         let mut add = |(key, lane): (Key, u8)| {
             let overlay = self.node(key).spec.flags.contains(NodeFlags::OVERLAY);
             bits |= match (overlay, lane) {
@@ -756,14 +787,20 @@ impl Reference {
         }
     }
 
-    /// The next frame: the deferred runs, the ingest's events, then each
-    /// lane in order, each run's phase write applied at its lane's
-    /// boundary; a write's readers in a lane already run are deferred to
-    /// the next frame. Returns the (key, lane) pairs that ran.
+    /// The next frame: the deferred runs and Builds, the ingest's events,
+    /// then each lane in order, each run's phase write applied at its
+    /// lane's boundary; a write's readers in a lane already run are
+    /// deferred to the next frame, and so is a spinning node's Build (it
+    /// built this frame). Returns the (key, lane) pairs that ran.
     fn frame(&mut self) -> BTreeSet<(Key, u8)> {
         self.ingest();
         let mut due = std::mem::take(&mut self.due);
         due.append(&mut self.deferred);
+        due.extend(
+            std::mem::take(&mut self.spun)
+                .into_iter()
+                .map(|key| (key, BUILD)),
+        );
         for src in std::mem::take(&mut self.marked) {
             due.extend(self.readers(src));
         }
@@ -772,6 +809,13 @@ impl Reference {
             let mut writes = Vec::new();
             for &(key, _) in due.iter().filter(|(_, l)| *l == lane) {
                 ran.insert((key, lane));
+                if lane == BUILD {
+                    let node = self.node_mut(key);
+                    if node.spin > 0 {
+                        node.spin -= 1;
+                        self.spun.insert(key);
+                    }
+                }
                 let node = self.node(key);
                 if let Some((_, cell)) = node.write.filter(|w| w.0 == lane) {
                     let sum = node.reads[lane as usize]
@@ -871,6 +915,7 @@ impl Verbs for Reference {
             spec,
             reads: Default::default(),
             write: None,
+            spin: 0,
         });
         self.live.push(key);
         self.due.extend((0..LANES as u8).map(|lane| (key, lane)));
@@ -900,6 +945,7 @@ impl Verbs for Reference {
             self.nodes[gone as usize] = None;
             self.due.retain(|&(key, _)| key != gone);
             self.deferred.retain(|&(key, _)| key != gone);
+            self.spun.remove(&gone);
             for writer in &mut self.writers {
                 if *writer == Some(gone) {
                     *writer = None;
@@ -976,6 +1022,10 @@ impl Verbs for Reference {
             self.writers[was as usize] = None;
         }
         self.due.insert((key, lane));
+    }
+
+    fn spin(&mut self, key: Key, frames: u8) {
+        self.node_mut(key).spin = frames;
     }
 }
 
@@ -1093,11 +1143,14 @@ fn phase_write(cell: u8, value: u64) -> impl FnOnce(&mut World, &mut Marks) + Se
 }
 
 /// A model node's live body: it reads its read list in each lane, keeps
-/// what it saw, and writes its phase local.
+/// what it saw, writes its phase local, and while it spins marks its own
+/// Build again.
 struct Leaf {
     world: StateId<World>,
     reads: [Vec<Src>; LANES],
     write: Option<(u8, u8)>,
+    /// Builds still to mark its Build again ([`Op::Spin`]).
+    spin: u8,
     /// The lanes run since the last check, as bits.
     ran: u8,
     seen: [Vec<u64>; LANES],
@@ -1113,6 +1166,7 @@ impl Leaf {
             world,
             reads: [const { Vec::new() }; LANES],
             write: None,
+            spin: 0,
             ran: 0,
             seen: [const { Vec::new() }; LANES],
             alternate,
@@ -1150,6 +1204,10 @@ impl Body for Leaf {
         let sum = self.run(rd);
         if let Some(cell) = self.writes(BUILD) {
             cx.update(self.world, phase_write(cell, sum.wrapping_add(1)));
+        }
+        if self.spin > 0 {
+            self.spin -= 1;
+            cx.dirty(rd.node(), LaneBits::from_bits(1 << BUILD));
         }
     }
 
@@ -1334,6 +1392,11 @@ impl Root {
                 len,
             } => self.reads(cx, key, lane, &srcs[..len as usize]),
             Op::PhaseWrite { key, lane, cell } => self.phase_write(cx, key, lane, cell),
+            Op::Spin { key, frames } => {
+                if let Some(leaf) = self.leaf(cx, key, verb) {
+                    leaf.spin = frames;
+                }
+            }
             Op::Store { .. }
             | Op::Set { .. }
             | Op::Push { .. }
@@ -1888,6 +1951,8 @@ pub struct Summary {
     pub deferred: u64,
     /// Frames that left events for a later ingest.
     pub spilled: u64,
+    /// Frames that deferred a spinning node's second Build.
+    pub spun: u64,
 }
 
 /// A run that failed: where, which checks, and the batch that made it.
@@ -1993,6 +2058,7 @@ pub fn check_with(run: &Run, plant: impl FnOnce(&mut Phases)) -> Result<Summary,
         summary.steps += 1;
         summary.deferred += u64::from(!reference.deferred.is_empty());
         summary.spilled += u64::from(reference.events.iter().any(|queue| !queue.is_empty()));
+        summary.spun += u64::from(!reference.spun.is_empty());
         let shown = ran.iter().any(|&(_, lane)| lane >= PAINT);
         let want = (u64::from(woke), u64::from(woke && shown));
         if (seen.step.builds, seen.step.frames) != want {
@@ -2218,6 +2284,7 @@ const DRAWS: &[(u64, Draw)] = &[
     (4, draw_swap),
     (26, draw_reads),
     (8, draw_phase_write),
+    (3, draw_spin),
 ];
 
 /// One op for the model as it stands.
@@ -2401,6 +2468,15 @@ fn draw_phase_write(rng: &mut Rng, reference: &Reference, _run: &Run) -> Option<
         key: any_live(rng, reference),
         lane: rng.below(usize::from(PAINT) + 1) as u8,
         cell: rng.below(PHASE) as u8,
+    })
+}
+
+/// A spin of one to three Builds: short, so most steps still have a
+/// quiet window to check that nothing wakes it.
+fn draw_spin(rng: &mut Rng, reference: &Reference, _run: &Run) -> Option<Op> {
+    (!reference.is_empty()).then(|| Op::Spin {
+        key: any_live(rng, reference),
+        frames: 1 + rng.below(3) as u8,
     })
 }
 

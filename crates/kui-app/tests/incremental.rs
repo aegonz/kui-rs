@@ -26,6 +26,7 @@ fn incremental_equals_fresh_over_the_suite() {
         "swap",
         "reads",
         "phase write",
+        "spin",
     ] {
         assert!(
             summary.by_kind.get(kind).is_some_and(|n| *n > 0),
@@ -38,7 +39,15 @@ fn incremental_equals_fresh_over_the_suite() {
         summary.spilled > 0,
         "no events left by the budget: {summary:?}"
     );
-    assert!(summary.fresh > 0, "no fresh comparison: {summary:?}");
+    assert!(summary.spun > 0, "no deferred Build: {summary:?}");
+    // Deferred runs put fresh comparisons off; a loop that deferred for
+    // ever would starve them. At least half of those owed are made.
+    let owed = summary.steps / run.fresh_every;
+    assert!(
+        summary.fresh * 2 >= owed,
+        "{} of {owed} fresh comparisons: {summary:?}",
+        summary.fresh
+    );
 }
 
 #[test]
