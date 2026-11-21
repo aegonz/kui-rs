@@ -536,7 +536,7 @@ fn a_reclaimed_slot_is_never_rewritten_under_the_writer() {
         let dropper = thread::spawn(move || drop(in_b));
         // As `Rows::take`: the drain only after a take that took a change.
         let frame = |b: &Changes| {
-            if b.take(|_| {}) {
+            if b.is_changed() && b.take(|_| {}) {
                 b.drain_retired(&mut Vec::new(), |_| {});
             }
         };
