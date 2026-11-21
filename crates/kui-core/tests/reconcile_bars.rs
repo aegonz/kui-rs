@@ -1,4 +1,4 @@
-//! The keyed reconcile's bars at 100,000 siblings (`s5-design.md` §2),
+//! The keyed reconcile's bars at 100,000 siblings,
 //! counted by `kui-counters`' allocator for this thread:
 //! - (a) one child changed through its own source: 1 visit, 0 compares;
 //! - (b) an equal rebind: nothing visited below the child;

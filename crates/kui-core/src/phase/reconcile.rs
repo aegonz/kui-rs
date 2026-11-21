@@ -1,5 +1,5 @@
 //! The keyed reconcile: a Build names its children by key and props, and
-//! an equal child is skipped whole (design rule 4; `s5-design.md` §2).
+//! an equal child is skipped whole (design rule 4).
 //!
 //! [`BuildCx::children`] runs a closure whose [`Kids::child`] calls name the
 //! node's children in order, each by a key and its props (`P: PartialEq`):
@@ -14,8 +14,9 @@
 //! - the children the call did not name are unmounted when it returns.
 //!
 //! The node's Measure and Place run when its child list changes (a mount,
-//! an unmount or a reorder), as P3 found they must (D35): every change goes
-//! through the tree's mount, unmount and move, which mark them.
+//! an unmount or a reorder), since the children's sizes and order feed
+//! them: every change goes through the tree's mount, unmount and move,
+//! which mark them.
 //!
 //! **The walk.** The old children not yet named stay in sibling order
 //! after the last one named, so the next is at a cursor. A key there, or
@@ -24,8 +25,8 @@
 //! key (a move, or a new one) is looked up in a scratch index the window
 //! keeps, built once per reconcile over the unnamed children and keeping
 //! its capacity, so a warm reconcile allocates nothing. A new key at the
-//! cursor therefore builds it: an insert costs O(the unnamed children)
-//! once, as P3's did.
+//! cursor therefore builds it: an insert, or a swap of neighbours, costs
+//! O(the unnamed children) once.
 //!
 //! **Cost.** A parent that re-runs compares each child it names: one
 //! compare a child ([`crate::visits::Visits::compares`]), and one skip a
@@ -105,33 +106,85 @@ impl Hasher for KeyHasher {
     }
 }
 
+/// A node slot's reconcile data.
+#[derive(Clone, Copy, Default)]
+struct Slot {
+    /// The key of the child a reconcile mounted in the slot.
+    key: u64,
+    /// That child's generation: the key is its own and no later
+    /// occupant's (0: no reconcile mounted one here).
+    owner: u32,
+    /// The index build during which it was named ([`Keyed::stamp`]; 0:
+    /// none).
+    named: u32,
+}
+
 /// The window's keys and scratch index.
 #[derive(Default)]
 pub(crate) struct Keyed {
-    /// Each node's key, by slot: the key of a reconcile's child (a slot
-    /// another node took keeps its last; a body that is not a reconcile's
-    /// never matches one).
-    keys: Vec<u64>,
+    /// By slot: the reconcile's child there, its key and when it was named.
+    slots: Vec<Slot>,
     /// During a reconcile that looked a key up: each unnamed child, by
-    /// key. Empty between reconciles.
+    /// key. Empty between reconciles. A child named after the build stays
+    /// in it, stamped instead ([`Slot::named`]): one store, not a hash
+    /// removal, for each child the walk finds in place.
     index: HashMap<u64, NodeId, BuildHasherDefault<KeyHasher>>,
     /// Index builds so far.
     builds: u64,
+    /// The last index build's stamp, 1 to `u32::MAX` once one ran: past
+    /// the last, every slot's stamp is cleared and it starts again at 1.
+    stamp: u32,
     #[cfg(feature = "mutants")]
     mutant: Option<ReconcileMutant>,
 }
 
 impl Keyed {
+    /// `node`'s key, if a reconcile mounted it: a node mounted otherwise
+    /// in a slot a reconcile's child left has none.
     fn key(&self, node: NodeId) -> Option<u64> {
-        self.keys.get(node.index() as usize).copied()
+        self.slots
+            .get(node.index() as usize)
+            .filter(|slot| slot.owner == node.generation())
+            .map(|slot| slot.key)
     }
 
     fn set(&mut self, node: NodeId, key: u64) {
         let index = node.index() as usize;
-        if self.keys.len() <= index {
-            self.keys.resize(index + 1, 0);
+        if self.slots.len() <= index {
+            self.slots.resize(index + 1, Slot::default());
         }
-        self.keys[index] = key;
+        self.slots[index] = Slot {
+            key,
+            owner: node.generation(),
+            named: 0,
+        };
+    }
+
+    /// A new index build: the next stamp.
+    fn next_build(&mut self) {
+        self.builds += 1;
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            for slot in &mut self.slots {
+                slot.named = 0;
+            }
+            self.stamp = 1;
+        }
+    }
+
+    /// `node` is named, during the reconcile whose index is built.
+    fn name(&mut self, node: NodeId) {
+        if let Some(slot) = self.slots.get_mut(node.index() as usize) {
+            slot.named = self.stamp;
+        }
+    }
+
+    /// Whether the index may give `node` out: it is still the child the
+    /// index was built over, and was not named since.
+    fn unnamed(&self, node: NodeId) -> bool {
+        self.slots
+            .get(node.index() as usize)
+            .is_some_and(|slot| slot.owner == node.generation() && slot.named != self.stamp)
     }
 
     /// `equal`, and the lanes `mask` re-runs, with a planted bug.
@@ -169,7 +222,9 @@ impl Phases {
 impl BuildCx<'_> {
     /// Reconcile the node's children: `name` names them in order through
     /// [`Kids::child`]; the children it does not name are unmounted when it
-    /// returns. See the module (`reconcile`) for what each child costs.
+    /// returns. The reconcile owns every child of the node: one mounted
+    /// otherwise ([`Self::mount`]) is never kept, so is unmounted. See the
+    /// module (`reconcile`) for what each child costs.
     pub fn children<R>(&mut self, name: impl FnOnce(&mut Kids<'_, '_>) -> R) -> R {
         self.children_with(|_| {}, name)
     }
@@ -187,11 +242,18 @@ impl BuildCx<'_> {
 
     /// [`Self::children_with`] for `parent`'s children: for a Build that
     /// keeps another node's children, as the structure verbs
-    /// ([`Self::mount`]) do for any node. When `parent` is neither the
-    /// building node nor below it, a child may have built this frame
-    /// already, and a rebind that re-runs its Build then waits for the next
-    /// frame (F-153). A `parent` that is not mounted has no child to keep,
-    /// and every [`Kids::child`] is refused.
+    /// ([`Self::mount`]) do for any node. A `parent` that is not mounted
+    /// has no child to keep, and every [`Kids::child`] is refused.
+    ///
+    /// When `parent` is neither the building node nor below it, a child
+    /// may have built this frame already. A rebind that re-runs its Build
+    /// then defers that Build to the next frame, counted, and stops a
+    /// debug build unless `Config::strict_phase_writes` is off (F-153).
+    ///
+    /// # Panics
+    ///
+    /// When `name` names the building node itself, a child of `parent`:
+    /// its body is out of the tree while it builds, so it cannot be kept.
     pub fn children_of<R>(
         &mut self,
         parent: NodeId,
@@ -246,6 +308,10 @@ impl Kids<'_, '_> {
     /// # Errors
     ///
     /// As [`crate::node::NodeTable::mount`], when it mounts.
+    ///
+    /// # Panics
+    ///
+    /// When `key` names the building node ([`BuildCx::children_of`]).
     pub fn child_with<B: Body, P: PartialEq + Send + 'static>(
         &mut self,
         key: u64,
@@ -254,6 +320,10 @@ impl Kids<'_, '_> {
         make: impl FnOnce() -> B,
     ) -> Result<NodeId, NodeError> {
         let props = match self.take(key) {
+            Some(node) if node == self.cx.node => panic!(
+                "a Build cannot name its own node ({node:?}, key {key}) in a reconcile: its body \
+                 is out of the tree while it builds (BuildCx::children_of)"
+            ),
             Some(node) => match self.rebind::<B, P>(node, props) {
                 Ok(()) => {
                     self.prev = Some(node);
@@ -316,7 +386,11 @@ impl Kids<'_, '_> {
         if !self.indexed {
             self.index(at);
         }
-        let found = self.cx.tree.keyed.index.remove(&key)?;
+        let keyed = &mut self.cx.tree.keyed;
+        let found = keyed
+            .index
+            .remove(&key)
+            .filter(|&node| keyed.unnamed(node))?;
         let after = self.after();
         self.cx
             .tree
@@ -329,7 +403,7 @@ impl Kids<'_, '_> {
     fn index(&mut self, first: NodeId) {
         let Tree { table, keyed, .. } = &mut *self.cx.tree;
         keyed.index.clear();
-        keyed.builds += 1;
+        keyed.next_build();
         let mut next = Some(first);
         while let Some(node) = next {
             if let Some(key) = keyed.key(node) {
@@ -340,16 +414,10 @@ impl Kids<'_, '_> {
         self.indexed = true;
     }
 
-    /// `node` is named: out of the index, if it is there.
+    /// `node` is named: stamped, so the index no longer gives it out.
     fn claim(&mut self, node: NodeId) {
-        if !self.indexed {
-            return;
-        }
-        let keyed = &mut self.cx.tree.keyed;
-        if let Some(key) = keyed.key(node)
-            && keyed.index.get(&key) == Some(&node)
-        {
-            keyed.index.remove(&key);
+        if self.indexed {
+            self.cx.tree.keyed.name(node);
         }
     }
 
