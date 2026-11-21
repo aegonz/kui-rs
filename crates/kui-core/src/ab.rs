@@ -14,7 +14,7 @@ use kui_records::{DeltaCapacity, FrameDelta};
 use crate::cells::{Changes, Latest, LatestTx, Local, Rows, Shared, SharedTx};
 use crate::inbox::{Budget, Inbox, InboxTx, Overflow};
 use crate::input::{Input, Pending, Point, Stamp};
-use crate::layout::{Constraints, Flex, ParentData, Size};
+use crate::layout::{Constraints, Flex, Grid, ParentData, Size, Track};
 use crate::node::{MountSpec, NodeFlags, NodeId, NodeKind};
 use crate::phase::{
     Body, BuildCx, Config, Marks, MeasureCx, PaintCx, Phases, PlaceCx, Rd, StateId, lane,
@@ -425,6 +425,111 @@ impl LayoutLoad {
     }
 }
 
+/// `core/layout_grid_auto_1k`'s auto columns.
+const GRID_COLUMNS: usize = 8;
+/// Its rows: 1,024 cells.
+const GRID_ROWS: usize = 128;
+
+/// `core/layout_grid_auto_1k`'s window and frame.
+///
+/// A window of 1,026 nodes at scale 1: its root and a `Grid` of 8 auto
+/// columns, 4 apart, of 128 bars each, 12 tall and 16 to 22 wide by their
+/// row; the first column's first bar reads its width from a state. Per
+/// frame that width is set to 20 or 27 by turns, so its column is 22 or 27
+/// wide: the bar runs in place, its mark walks to the grid (a dry run
+/// measured it), and the grid asks each of its 1,024 bars its width under
+/// an unbounded width (1,024 dry runs, design §8's named cost), commits
+/// the first column's 128 under its new width, hits the rest and places
+/// them all. Then the frame runs Build to Props.
+pub struct GridLoad {
+    phases: Phases,
+    delta: FrameDelta,
+    toggled: StateId<Width>,
+    cell: NodeId,
+}
+
+impl GridLoad {
+    /// The window, after its first frame.
+    ///
+    /// # Panics
+    ///
+    /// Never: the table holds its nodes.
+    #[must_use]
+    pub fn new() -> Self {
+        let config = Config {
+            nodes: 1 + 1 + GRID_COLUMNS * GRID_ROWS,
+            ..Config::default()
+        };
+        let mut phases = Phases::new(config, || {}, ());
+        phases.set_viewport(800, 600, 1.0);
+        let spec = MountSpec::new(NodeKind::new(1));
+        let (toggled, cell) = {
+            let mut lease = phases.lease();
+            let toggled = lease.insert_state(|cx| Width {
+                width: cx.local(20.0),
+            });
+            let root = lease.root();
+            let grid = Grid::new([Track::Auto; GRID_COLUMNS], 4.0);
+            let grid = lease
+                .mount(Some(root), At::End, spec, grid)
+                .expect("a mount");
+            let mut cell = None;
+            for index in 0..GRID_COLUMNS * GRID_ROWS {
+                let row = index / GRID_COLUMNS;
+                let bar = Bar {
+                    width: 16.0 + (row % 7) as f32,
+                    toggled: (index == 0).then_some(toggled),
+                };
+                let bar = lease
+                    .mount(Some(grid), At::End, spec, bar)
+                    .expect("a mount");
+                if index == GRID_COLUMNS {
+                    cell = Some(bar);
+                }
+            }
+            (toggled, cell.expect("a second row"))
+        };
+        let mut load = Self {
+            phases,
+            delta: FrameDelta::with_capacity(DeltaCapacity {
+                arena_bytes: 4 << 10,
+                segments: 8,
+                runs: 8,
+                edits: 8,
+                ids: 8,
+            }),
+            toggled,
+            cell,
+        };
+        load.frame(0);
+        load
+    }
+
+    /// Frame `k`; returns the first column's width.
+    #[inline]
+    pub fn frame(&mut self, k: u64) -> u64 {
+        let width = if k.is_multiple_of(2) { 20.0 } else { 27.0 };
+        self.phases
+            .lease()
+            .update(self.toggled, |state, marks| state.width.set(marks, width));
+        self.phases.frame(false, &mut self.delta);
+        self.delta.reset();
+        self.phases.rect(self.cell).map_or(0, |rect| rect[2] as u64)
+    }
+
+    /// The window (tests).
+    #[must_use]
+    pub const fn phases(&self) -> &Phases {
+        &self.phases
+    }
+}
+
+impl Default for GridLoad {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// [`HitLoad`]'s tiles' pitch: 10 points and a 2-point gap.
 const PITCH: f32 = 12.0;
 
@@ -812,8 +917,8 @@ fn fold(visits: Visits) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        BURST, CellStore, CellStoreEqual, EQUAL, HitLoad, LayoutLoad, LayoutStep, ReconcileLoad,
-        RowsLoad,
+        BURST, CellStore, CellStoreEqual, EQUAL, GRID_COLUMNS, GRID_ROWS, GridLoad, HitLoad,
+        LayoutLoad, LayoutStep, ReconcileLoad, RowsLoad,
     };
     use crate::phase::{MEASURE, PLACE};
 
@@ -903,6 +1008,33 @@ mod tests {
             let visits = load.phases().visits().since(before);
             assert_eq!(width, 200 + k, "frame {k}");
             assert_eq!(visits.lane(MEASURE), 2 + 2 * 32, "frame {k}: {visits:?}");
+        }
+    }
+
+    /// A grid frame asks each of its cells in dry mode; Measure runs the
+    /// toggled bar in place, the grid, the window's root (the grid's width
+    /// changed) and the first column's bars under its new width, 22 or 27,
+    /// and the grid's other commits hit, as does the root's.
+    #[test]
+    fn a_grid_frame_asks_every_cell_and_commits_its_column() {
+        let mut load = GridLoad::new();
+        let cells = (GRID_COLUMNS * GRID_ROWS) as u64;
+        let column = GRID_ROWS as u64;
+        for k in 1..=6 {
+            let before = load.phases().visits();
+            let width = load.frame(k);
+            let visits = load.phases().visits().since(before);
+            assert_eq!(width, if k.is_multiple_of(2) { 22 } else { 27 });
+            assert_eq!(
+                (
+                    visits.dry_runs(),
+                    visits.lane(MEASURE),
+                    visits.layout_hits(),
+                    visits.placements()
+                ),
+                (cells, 3 + column, cells - column + 1, cells + 1),
+                "frame {k}: {visits:?}"
+            );
         }
     }
 

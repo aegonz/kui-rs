@@ -21,6 +21,10 @@
 //!   Per frame, one bar's width changes (the bar, its row and the row's
 //!   flex leaf run Measure), or the viewport widens by a device pixel
 //!   (every row and flex leaf run, W5's step); then Build to Props.
+//! - `core/layout_grid_auto_1k`: a window of 1,026 nodes, a `Grid` of 8
+//!   auto columns of 128 bars. Per frame, one bar's width changes its
+//!   column's: the grid asks each bar its width in dry mode (1,024 dry
+//!   runs) and commits the column's 128 bars; then Build to Props.
 //! - `core/pointer_1k`: a window of 1,000 tiles that take the pointer, in
 //!   rows of 32 under one root, which keeps a hit index over them. Per
 //!   frame, one pointer move into another tile, its dispatch (the hit
@@ -51,7 +55,7 @@
 use std::hint::black_box;
 
 use kui_core::ab::{
-    CellStore, CellStoreEqual, HitLoad, LayoutLoad, LayoutStep, ReconcileLoad, RowsLoad,
+    CellStore, CellStoreEqual, GridLoad, HitLoad, LayoutLoad, LayoutStep, ReconcileLoad, RowsLoad,
 };
 
 use super::compare::WorkloadRun;
@@ -79,6 +83,9 @@ const LAYOUT: [(&str, LayoutStep); 2] = [
     ("core/layout_resize_1k", LayoutStep::Resize),
 ];
 
+/// The auto-sized grid's workload.
+const GRID: &str = "core/layout_grid_auto_1k";
+
 /// The hit-test workloads.
 const HITS: [&str; 3] = ["core/pointer_1k", "core/hit_100k", "core/hit_100k_append"];
 
@@ -88,7 +95,7 @@ const RECONCILE: [&str; 2] = ["core/reconcile_10k_equal", "core/reconcile_10k_on
 const SIBLINGS: usize = 10_000;
 
 /// The workloads, in report order.
-pub const NAMES: [&str; 15] = [
+pub const NAMES: [&str; 16] = [
     "core/cell_store",
     "core/cell_store_equal",
     ROWS[0].0,
@@ -99,6 +106,7 @@ pub const NAMES: [&str; 15] = [
     ROWS[5].0,
     LAYOUT[0].0,
     LAYOUT[1].0,
+    GRID,
     HITS[0],
     HITS[1],
     HITS[2],
@@ -120,6 +128,9 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     }
     if let Some(&(_, step)) = LAYOUT.iter().find(|workload| workload.0 == name) {
         return layout(name, advisory, step);
+    }
+    if name == GRID {
+        return grid(name, advisory);
     }
     if HITS.contains(&name) {
         return hits(name, advisory);
@@ -169,6 +180,14 @@ fn rows(name: &str, advisory: bool, cells: usize, stored: usize) -> WorkloadRun 
 /// A `core/layout_*` workload: `step` each frame.
 fn layout(name: &str, advisory: bool, step: LayoutStep) -> WorkloadRun {
     let mut load = LayoutLoad::new(step);
+    measure(name, advisory, |k| {
+        black_box(load.frame(k));
+    })
+}
+
+/// `core/layout_grid_auto_1k`.
+fn grid(name: &str, advisory: bool) -> WorkloadRun {
+    let mut load = GridLoad::new();
     measure(name, advisory, |k| {
         black_box(load.frame(k));
     })

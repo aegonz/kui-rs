@@ -177,6 +177,7 @@ mod tests {
                 "core/rows_4k_all",
                 "core/layout_leaf_1k",
                 "core/layout_resize_1k",
+                "core/layout_grid_auto_1k",
                 "core/pointer_1k",
                 "core/hit_100k",
                 "core/hit_100k_append",
