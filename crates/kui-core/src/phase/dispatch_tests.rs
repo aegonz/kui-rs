@@ -1,6 +1,7 @@
 //! Dispatch: the hit rule (fall-through, `POINTER` blocking, roots and
 //! layers, the rect rule), bubbling, hover, capture, cancel, the swallowed
-//! up, the hover re-test, stale targets and keys.
+//! up, the hover re-test, stale targets and keys. Its window and nodes
+//! serve the focus tests too.
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -10,20 +11,23 @@ use kui_records::DeltaCapacity;
 use super::*;
 use crate::input::{Button, Input, Key, Modifiers, Pending, Point, Stamp, WheelPhase};
 
-type Log = Arc<Mutex<Vec<String>>>;
+pub(super) type Log = Arc<Mutex<Vec<String>>>;
 
 /// A test node: its own size, its children's offsets by order, and a
-/// handler that logs every event as "name event" in the window's log.
-struct Pad {
+/// handler that logs every event as "name event" in the window's log (an
+/// event with no position with the node's origin, "@x y").
+pub(super) struct Pad {
     name: &'static str,
     size: Size,
-    kids: Vec<[f32; 2]>,
+    pub(super) kids: Vec<[f32; 2]>,
     /// It handles every event but Enter and Leave.
-    handles: bool,
+    pub(super) handles: bool,
     /// It captures on a down.
     captures: bool,
     /// It gives the pointer back on a move.
     releases: bool,
+    /// It takes the focus on a key and in a focus event's handler.
+    pub(super) focuses: bool,
     log: Log,
 }
 
@@ -36,6 +40,8 @@ fn short(event: &Event<'_>) -> String {
         Event::Enter => "enter".to_owned(),
         Event::Leave => "leave".to_owned(),
         Event::Cancel => "cancel".to_owned(),
+        Event::FocusGained => "gained".to_owned(),
+        Event::FocusLost => "lost".to_owned(),
         Event::Key { key, text, .. } => format!("key {key:?} {text:?}"),
     }
 }
@@ -65,10 +71,22 @@ impl Body for Pad {
     }
 
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
-        self.log
-            .lock()
-            .unwrap()
-            .push(format!("{} {}", self.name, short(event)));
+        let line = match event {
+            Event::Key { .. } | Event::FocusGained | Event::FocusLost => {
+                let at = cx.origin();
+                format!("{} {} @{} {}", self.name, short(event), at.x, at.y)
+            }
+            _ => format!("{} {}", self.name, short(event)),
+        };
+        self.log.lock().unwrap().push(line);
+        if self.focuses
+            && matches!(
+                event,
+                Event::Key { .. } | Event::FocusGained | Event::FocusLost
+            )
+        {
+            cx.focus();
+        }
         if self.captures && matches!(event, Event::Down { .. }) {
             cx.capture();
         }
@@ -92,44 +110,44 @@ const DELTA: DeltaCapacity = DeltaCapacity {
 };
 
 /// A 1000 × 1000 window whose root is a [`Pad`] named "root".
-struct Win {
-    phases: Phases,
+pub(super) struct Win {
+    pub(super) phases: Phases,
     delta: FrameDelta,
-    pending: Pending,
+    pub(super) pending: Pending,
     log: Log,
-    now: Instant,
+    pub(super) now: Instant,
 }
 
 /// What a node is mounted as: handling, capturing, releasing, flags.
 #[derive(Clone, Copy, Default)]
-struct As {
-    flags: NodeFlags,
-    handles: bool,
-    captures: bool,
-    releases: bool,
+pub(super) struct As {
+    pub(super) flags: NodeFlags,
+    pub(super) handles: bool,
+    pub(super) captures: bool,
+    pub(super) releases: bool,
 }
 
-const PLAIN: As = As {
+pub(super) const PLAIN: As = As {
     flags: NodeFlags::NONE,
     handles: false,
     captures: false,
     releases: false,
 };
-const TAKES: As = As {
+pub(super) const TAKES: As = As {
     flags: NodeFlags::POINTER,
     ..PLAIN
 };
-const HANDLES: As = As {
+pub(super) const HANDLES: As = As {
     handles: true,
     ..TAKES
 };
-const CAPTURES: As = As {
+pub(super) const CAPTURES: As = As {
     captures: true,
     ..HANDLES
 };
 
 impl Win {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let log = Log::default();
         let config = Config {
             cells: 64,
@@ -158,16 +176,23 @@ impl Win {
             handles: how.handles,
             captures: how.captures,
             releases: how.releases,
+            focuses: false,
             log: Arc::clone(log),
         }
     }
 
-    fn root(&self) -> NodeId {
+    pub(super) fn root(&self) -> NodeId {
         self.phases.root()
     }
 
     /// Mount a [`Pad`] under `parent` at `[x, y, width, height]`.
-    fn add(&mut self, parent: NodeId, name: &'static str, rect: [f32; 4], how: As) -> NodeId {
+    pub(super) fn add(
+        &mut self,
+        parent: NodeId,
+        name: &'static str,
+        rect: [f32; 4],
+        how: As,
+    ) -> NodeId {
         let pad = Self::pad(&self.log, name, rect[2], rect[3], how);
         let mut lease = self.phases.lease();
         let spec = MountSpec {
@@ -184,7 +209,7 @@ impl Win {
     }
 
     /// Mount another root.
-    fn add_root(&mut self, name: &'static str, how: As) -> NodeId {
+    pub(super) fn add_root(&mut self, name: &'static str, how: As) -> NodeId {
         let pad = Self::pad(&self.log, name, 0.0, 0.0, how);
         let spec = MountSpec {
             flags: how.flags,
@@ -193,13 +218,13 @@ impl Win {
         self.phases.lease().mount(None, At::End, spec, pad).unwrap()
     }
 
-    fn frame(&mut self) {
+    pub(super) fn frame(&mut self) {
         self.phases.frame(false, &mut self.delta);
         self.delta.reset();
     }
 
     /// Dispatch `inputs`; returns the log since the last call.
-    fn send(&mut self, inputs: &[Input]) -> Vec<String> {
+    pub(super) fn send(&mut self, inputs: &[Input]) -> Vec<String> {
         for &input in inputs {
             self.pending.push(input);
         }
@@ -207,12 +232,12 @@ impl Win {
         self.take()
     }
 
-    fn take(&self) -> Vec<String> {
+    pub(super) fn take(&self) -> Vec<String> {
         std::mem::take(&mut *self.log.lock().unwrap())
     }
 
     /// The log's lines that mention `what`.
-    fn only(log: &[String], what: &str) -> Vec<String> {
+    pub(super) fn only(log: &[String], what: &str) -> Vec<String> {
         log.iter()
             .filter(|line| line.contains(what))
             .cloned()
@@ -220,18 +245,18 @@ impl Win {
     }
 }
 
-fn stamp() -> Stamp {
+pub(super) fn stamp() -> Stamp {
     Stamp::at(Instant::now())
 }
 
-fn mv(x: f32, y: f32) -> Input {
+pub(super) fn mv(x: f32, y: f32) -> Input {
     Input::Move {
         at: Point::new(x, y),
         stamp: stamp(),
     }
 }
 
-fn down(x: f32, y: f32) -> Input {
+pub(super) fn down(x: f32, y: f32) -> Input {
     Input::Down {
         button: Button::Primary,
         at: Point::new(x, y),
@@ -240,7 +265,7 @@ fn down(x: f32, y: f32) -> Input {
     }
 }
 
-fn up(x: f32, y: f32) -> Input {
+pub(super) fn up(x: f32, y: f32) -> Input {
     Input::Up {
         button: Button::Primary,
         at: Point::new(x, y),
@@ -249,7 +274,7 @@ fn up(x: f32, y: f32) -> Input {
     }
 }
 
-fn wheel(dy: f32) -> Input {
+pub(super) fn wheel(dy: f32) -> Input {
     Input::Wheel {
         delta: Point::new(0.0, dy),
         phase: WheelPhase::None,
@@ -716,11 +741,11 @@ fn a_key_goes_to_the_last_root_with_keys() {
     };
     key(&mut pending);
     w.phases.dispatch(&mut pending, w.now);
-    assert_eq!(w.take(), [r#"root key Character('a') "a""#]);
+    assert_eq!(w.take(), [r#"root key Character('a') "a" @0 0"#]);
     w.phases.lease().set_flags(tip, NodeFlags::KEYS).unwrap();
     key(&mut pending);
     w.phases.dispatch(&mut pending, w.now);
-    assert_eq!(w.take(), [r#"tip key Character('a') "a""#]);
+    assert_eq!(w.take(), [r#"tip key Character('a') "a" @0 0"#]);
 }
 
 /// Between barriers a dispatch delivers one move and one wheel sum, the

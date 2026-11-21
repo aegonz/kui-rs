@@ -76,6 +76,8 @@ fn short(event: &Event<'_>) -> String {
         Event::Enter => "enter".to_owned(),
         Event::Leave => "leave".to_owned(),
         Event::Cancel => "cancel".to_owned(),
+        Event::FocusGained => "gained".to_owned(),
+        Event::FocusLost => "lost".to_owned(),
         Event::Key { key, text, .. } => format!("key {key:?} {text:?}"),
     }
 }

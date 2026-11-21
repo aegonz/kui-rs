@@ -296,10 +296,12 @@ pub trait Body: Any + Send + 'static {
     /// Semantics: its accessibility node.
     fn semantics(&mut self, rd: &Rd<'_, lane::Semantics>, cx: &mut SemanticsCx) {}
     /// Input: `event`, at the produce point, before the frame. A node gets
-    /// pointer events only with [`NodeFlags::POINTER`] and key events
-    /// only with [`NodeFlags::KEYS`]. An unhandled event bubbles to the
-    /// next ancestor that takes it; the writes are a lease's
-    /// ([`EventCx::update`]), so they show in this frame.
+    /// pointer events only with [`NodeFlags::POINTER`], and key events
+    /// when it has the focus or, with [`NodeFlags::KEYS`], when it is on
+    /// the focus's path (or is the last root with `KEYS` while nothing has
+    /// the focus). An unhandled event bubbles to the next ancestor that
+    /// takes it; the writes are a lease's ([`EventCx::update`]), so they
+    /// show in this frame.
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
         Handled::No
     }
@@ -1850,6 +1852,8 @@ impl Lease<'_> {
 mod dispatch_tests;
 #[cfg(all(test, not(loom)))]
 mod dry_tests;
+#[cfg(all(test, not(loom)))]
+mod focus_tests;
 #[cfg(all(test, not(loom)))]
 mod hit_tests;
 #[cfg(all(test, not(loom)))]

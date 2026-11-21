@@ -1,0 +1,317 @@
+//! Focus and keys: a down's focus, the focus events' order, keys up the
+//! focus path and past a tooltip root, Tab's one lap within a root, the
+//! fallback when the focused node unmounts, and a handler's
+//! [`EventCx::focus`].
+
+use super::dispatch_tests::{As, HANDLES, PLAIN, Pad, TAKES, Win, down, stamp, up};
+use super::*;
+use crate::input::{Input, Key, Modifiers, NamedKey, Text};
+
+const FOCUSABLE: NodeFlags = NodeFlags::FOCUSABLE;
+const KEYS: NodeFlags = NodeFlags::KEYS;
+const POINTER: NodeFlags = NodeFlags::POINTER;
+const TAB: Key = Key::Named(NamedKey::Tab);
+
+fn how(flags: NodeFlags, handles: bool) -> As {
+    As {
+        flags,
+        handles,
+        ..PLAIN
+    }
+}
+
+/// A field: it takes the focus and pointer input, and handles nothing.
+fn field() -> As {
+    how(FOCUSABLE | POINTER, false)
+}
+
+/// `key` pressed with `modifiers`; returns the log.
+fn press(w: &mut Win, key: Key, modifiers: Modifiers) -> Vec<String> {
+    let text = match key {
+        Key::Character(c) => w.pending.text(c.encode_utf8(&mut [0; 4])),
+        _ => Text::EMPTY,
+    };
+    w.send(&[Input::Key {
+        key,
+        pressed: true,
+        repeat: false,
+        modifiers,
+        text,
+        stamp: stamp(),
+    }])
+}
+
+fn click(w: &mut Win, x: f32, y: f32) -> Vec<String> {
+    w.send(&[down(x, y), up(x, y)])
+}
+
+/// A down focuses the deepest `FOCUSABLE` node among its target's
+/// ancestors, `POINTER` or not, before the down is delivered; `FocusLost`
+/// goes out before `FocusGained`; a down with no `FOCUSABLE` ancestor, or
+/// on nothing, keeps the focus.
+#[test]
+fn a_down_focuses_the_deepest_focusable_ancestor_first() {
+    let mut w = Win::new();
+    let root = w.root();
+    // A card that takes the focus but no pointer input; in it a button
+    // that takes pointer input but not the focus, and a field.
+    let card = w.add(
+        root,
+        "card",
+        [100.0, 100.0, 300.0, 300.0],
+        how(FOCUSABLE, false),
+    );
+    w.add(card, "button", [10.0, 10.0, 50.0, 50.0], HANDLES);
+    let field = w.add(
+        card,
+        "field",
+        [100.0, 10.0, 100.0, 30.0],
+        how(FOCUSABLE | POINTER, true),
+    );
+    w.add(field, "label", [5.0, 5.0, 20.0, 20.0], TAKES);
+    w.add(root, "other", [600.0, 600.0, 50.0, 50.0], HANDLES);
+    w.frame();
+    assert_eq!(
+        w.send(&[down(210.0, 120.0)]),
+        [
+            "field enter",
+            "label enter",
+            "field gained @200 110",
+            "label down 5 5",
+            "field down 10 10"
+        ]
+    );
+    assert_eq!(w.phases.focused(), Some(field));
+    w.send(&[up(210.0, 120.0)]);
+    assert_eq!(
+        w.send(&[down(120.0, 120.0)]),
+        [
+            "label leave",
+            "field leave",
+            "button enter",
+            "field lost @200 110",
+            "card gained @100 100",
+            "button down 10 10"
+        ]
+    );
+    assert_eq!(w.phases.focused(), Some(card));
+    w.send(&[up(120.0, 120.0)]);
+    let log = click(&mut w, 610.0, 610.0);
+    let log = [log, click(&mut w, 900.0, 100.0)].concat();
+    assert!(Win::only(&log, "gained").is_empty(), "{log:?}");
+    assert!(Win::only(&log, "lost").is_empty(), "{log:?}");
+    assert_eq!(w.phases.focused(), Some(card));
+}
+
+/// A key goes to the focused node, then up its ancestors to each one with
+/// `KEYS` (one without is passed) until one handles it, each at its
+/// origin; a later root with `KEYS` (a tooltip's) hears nothing while a
+/// node has the focus, and takes the key while none has.
+#[test]
+fn a_key_goes_to_the_focus_then_up_its_keys_ancestors() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.phases.lease().set_flags(root, KEYS).unwrap();
+    let panel = w.add(
+        root,
+        "panel",
+        [100.0, 100.0, 500.0, 500.0],
+        how(KEYS, false),
+    );
+    let group = w.add(panel, "group", [10.0, 10.0, 300.0, 300.0], PLAIN);
+    w.add(group, "field", [20.0, 20.0, 100.0, 30.0], field());
+    w.add_root("tip", how(KEYS, false));
+    w.frame();
+    let a = Key::Character('a');
+    assert_eq!(
+        press(&mut w, a, Modifiers::NONE),
+        [r#"tip key Character('a') "a" @0 0"#]
+    );
+    click(&mut w, 140.0, 140.0);
+    assert_eq!(
+        press(&mut w, a, Modifiers::NONE),
+        [
+            r#"field key Character('a') "a" @130 130"#,
+            r#"panel key Character('a') "a" @100 100"#,
+            r#"root key Character('a') "a" @0 0"#
+        ]
+    );
+    w.phases.lease().body_mut::<Pad>(panel).unwrap().handles = true;
+    assert_eq!(
+        press(&mut w, a, Modifiers::NONE),
+        [
+            r#"field key Character('a') "a" @130 130"#,
+            r#"panel key Character('a') "a" @100 100"#
+        ]
+    );
+}
+
+/// An unhandled Tab moves the focus to the next `FOCUSABLE` node in tree
+/// order within the focused node's root, wrapping once; Shift-Tab to the
+/// previous one. Another modifier, a handled Tab, or a lone focusable node
+/// moves nothing, and a second root keeps its focus in it.
+#[test]
+fn tab_makes_one_lap_in_tree_order_within_the_focus_root() {
+    let mut w = Win::new();
+    let root = w.root();
+    let fa = w.add(root, "a", [0.0, 0.0, 50.0, 50.0], field());
+    let fb = w.add(root, "b", [100.0, 0.0, 200.0, 200.0], field());
+    let fc = w.add(fb, "c", [10.0, 10.0, 50.0, 50.0], field());
+    w.add(root, "plain", [400.0, 0.0, 50.0, 50.0], TAKES);
+    let fd = w.add(root, "d", [500.0, 0.0, 50.0, 50.0], field());
+    let modal = w.add_root("modal", PLAIN);
+    let m1 = w.add(modal, "m1", [0.0, 600.0, 50.0, 50.0], field());
+    let m2 = w.add(modal, "m2", [100.0, 600.0, 50.0, 50.0], field());
+    w.frame();
+    click(&mut w, 10.0, 10.0);
+    assert_eq!(w.phases.focused(), Some(fa));
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        press(&mut w, TAB, Modifiers::NONE);
+        seen.push(w.phases.focused());
+    }
+    assert_eq!(seen, [Some(fb), Some(fc), Some(fd)]);
+    assert_eq!(
+        press(&mut w, TAB, Modifiers::NONE),
+        [
+            r#"d key Named(Tab) "" @500 0"#,
+            "d lost @500 0",
+            "a gained @0 0"
+        ],
+        "it wraps"
+    );
+    press(&mut w, TAB, Modifiers::SHIFT);
+    assert_eq!(w.phases.focused(), Some(fd), "Shift-Tab wraps back");
+    press(&mut w, TAB, Modifiers::SHIFT);
+    assert_eq!(w.phases.focused(), Some(fc));
+    for modifiers in [Modifiers::CONTROL, Modifiers::SHIFT | Modifiers::ALT] {
+        press(&mut w, TAB, modifiers);
+        assert_eq!(w.phases.focused(), Some(fc), "{modifiers:?}");
+    }
+    w.phases.lease().body_mut::<Pad>(fc).unwrap().handles = true;
+    assert_eq!(
+        press(&mut w, TAB, Modifiers::NONE),
+        [r#"c key Named(Tab) "" @110 10"#]
+    );
+    click(&mut w, 10.0, 610.0);
+    assert_eq!(w.phases.focused(), Some(m1));
+    press(&mut w, TAB, Modifiers::NONE);
+    assert_eq!(w.phases.focused(), Some(m2));
+    press(&mut w, TAB, Modifiers::NONE);
+    assert_eq!(w.phases.focused(), Some(m1), "it stays in its root");
+    w.phases.lease().unmount(m2).unwrap();
+    assert_eq!(
+        press(&mut w, TAB, Modifiers::NONE),
+        [r#"m1 key Named(Tab) "" @0 600"#],
+        "a lone focusable node"
+    );
+}
+
+/// With no focus, Tab focuses the first `FOCUSABLE` node (Shift-Tab the
+/// last) in the last root with `KEYS`, or else in the window's first
+/// root: later roots without `KEYS` (a modal's, a tooltip's) are passed.
+#[test]
+fn with_no_focus_tab_starts_in_the_last_root_with_keys() {
+    let mut w = Win::new();
+    let root = w.root();
+    let a = w.add(root, "a", [0.0, 0.0, 50.0, 50.0], field());
+    let b = w.add(root, "b", [100.0, 0.0, 50.0, 50.0], field());
+    let modal = w.add_root("modal", PLAIN);
+    w.add(modal, "m1", [0.0, 600.0, 50.0, 50.0], field());
+    w.add_root("tip", PLAIN);
+    w.frame();
+    assert_eq!(press(&mut w, TAB, Modifiers::NONE), ["a gained @0 0"]);
+    w.phases.lease().unmount(a).unwrap();
+    assert_eq!(press(&mut w, TAB, Modifiers::SHIFT), ["b gained @100 0"]);
+    w.phases.lease().set_flags(modal, KEYS).unwrap();
+    w.phases.lease().unmount(b).unwrap();
+    assert_eq!(
+        press(&mut w, TAB, Modifiers::NONE),
+        [r#"modal key Named(Tab) "" @0 0"#, "m1 gained @0 600"]
+    );
+}
+
+/// When the focused node unmounts, the focus falls to the deepest live
+/// `FOCUSABLE` node on its last path (a node without the flag is passed,
+/// and so is a shallower focusable one), at the re-test after the frame;
+/// with none left, at the next input, to none.
+#[test]
+fn an_unmounted_focus_falls_to_the_deepest_live_focusable_on_its_path() {
+    let mut w = Win::new();
+    let root = w.root();
+    let outer = w.add(
+        root,
+        "outer",
+        [0.0, 0.0, 1000.0, 1000.0],
+        how(FOCUSABLE, false),
+    );
+    let card = w.add(
+        outer,
+        "card",
+        [100.0, 100.0, 500.0, 500.0],
+        how(FOCUSABLE, false),
+    );
+    let group = w.add(card, "group", [10.0, 10.0, 300.0, 300.0], PLAIN);
+    let field = w.add(group, "field", [10.0, 10.0, 100.0, 30.0], field());
+    w.frame();
+    click(&mut w, 125.0, 125.0);
+    assert_eq!(w.phases.focused(), Some(field));
+    w.phases.rehover(w.now);
+    w.take();
+    w.phases.lease().unmount(group).unwrap();
+    w.phases.rehover(w.now);
+    assert!(w.take().is_empty(), "it waits for the frame");
+    w.frame();
+    w.phases.rehover(w.now);
+    assert_eq!(w.take(), ["card gained @100 100"]);
+    assert_eq!(w.phases.focused(), Some(card));
+    w.phases.lease().unmount(outer).unwrap();
+    assert!(press(&mut w, Key::Character('x'), Modifiers::NONE).is_empty());
+    assert_eq!(w.phases.focused(), None);
+}
+
+/// A handler takes the focus for its node once the input is delivered: a
+/// list that hears its item's unhandled key takes it. A node without
+/// `FOCUSABLE` cannot take it, and a focus event's handler cannot either
+/// (the list's `FocusLost` does not take it back).
+#[test]
+fn a_handler_takes_the_focus_for_its_focusable_node() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.phases.lease().set_flags(root, KEYS).unwrap();
+    let list = w.add(
+        root,
+        "list",
+        [0.0, 0.0, 500.0, 500.0],
+        how(FOCUSABLE | KEYS, false),
+    );
+    let item = w.add(list, "item", [0.0, 0.0, 100.0, 20.0], field());
+    w.frame();
+    w.phases.lease().body_mut::<Pad>(root).unwrap().focuses = true;
+    w.phases.lease().body_mut::<Pad>(list).unwrap().focuses = true;
+    let x = Key::Character('x');
+    assert_eq!(
+        press(&mut w, x, Modifiers::NONE),
+        [r#"root key Character('x') "x" @0 0"#]
+    );
+    assert_eq!(w.phases.focused(), None, "the root is not FOCUSABLE");
+    click(&mut w, 10.0, 10.0);
+    assert_eq!(w.phases.focused(), Some(item));
+    assert_eq!(
+        press(&mut w, x, Modifiers::NONE),
+        [
+            r#"item key Character('x') "x" @0 0"#,
+            r#"list key Character('x') "x" @0 0"#,
+            r#"root key Character('x') "x" @0 0"#,
+            "item lost @0 0",
+            "list gained @0 0"
+        ]
+    );
+    assert_eq!(w.phases.focused(), Some(list));
+    let log = w.send(&[down(10.0, 10.0)]);
+    assert_eq!(
+        [Win::only(&log, "lost"), Win::only(&log, "gained")].concat(),
+        ["list lost @0 0", "item gained @0 0"]
+    );
+    assert_eq!(w.phases.focused(), Some(item));
+}
