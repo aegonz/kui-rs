@@ -9,8 +9,8 @@ use kui_core::layout::{Constraints, Flex, ParentData, Size};
 use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind};
 use kui_core::phase::lane::{self, Paint};
 use kui_core::phase::{
-    Body, BuildCx, Config, LayoutMutant, MEASURE, Marks, MeasureCx, PAINT, PaintCx, PlaceCx, Rd,
-    StateId,
+    Body, BuildCx, Config, LayoutMutant, MEASURE, Marks, MeasureCx, Memo, MemoMutant, PAINT,
+    PaintCx, PlaceCx, Rd, StateId,
 };
 use kui_core::slots::At;
 use kui_counters::alloc::Counting;
@@ -163,18 +163,53 @@ fn clean_floor_control() {
 
 kui_core::state! {
     /// The allocation floor's state: what Measure writes, what Paint
-    /// writes back, and what the inbox feeds.
+    /// writes back, what the inbox feeds, and the counter; and memos over
+    /// them, two that change every tick (`parity`, and `flip` over it) and
+    /// three that do not (`steady`, `chain` over it, and `big` over
+    /// Measure's write).
     struct Wide {
         size: Local<u64>,
         echo: Local<u64>,
         fed: Local<u64>,
+        count: Latest<u64>,
+        parity: Memo<u64>,
+        flip: Memo<u64>,
+        steady: Memo<u64>,
+        chain: Memo<u64>,
+        big: Memo<bool>,
     }
+}
+
+/// The counter's parity: new every tick.
+fn parity(rd: &Rd<'_, lane::Memo>, st: StateId<Wide>) -> u64 {
+    rd.latest(&rd.state(st).count) % 2
+}
+
+/// `parity` flipped, a memo over a memo: new every tick.
+fn flip(rd: &Rd<'_, lane::Memo>, st: StateId<Wide>) -> u64 {
+    1 - *rd.memo(&rd.state(st).parity)
+}
+
+/// Whether the counter moved: the same from the first tick on.
+fn steady(rd: &Rd<'_, lane::Memo>, st: StateId<Wide>) -> u64 {
+    rd.latest(&rd.state(st).count).min(1)
+}
+
+/// `steady` doubled, a memo over a memo: validated, never recomputed.
+fn chain(rd: &Rd<'_, lane::Memo>, st: StateId<Wide>) -> u64 {
+    *rd.memo(&rd.state(st).steady) * 2
+}
+
+/// Whether Measure's write is set: the same every tick, read in Build,
+/// so it is validated at Measure's boundary.
+fn big(rd: &Rd<'_, lane::Memo>, st: StateId<Wide>) -> bool {
+    *rd.local(&rd.state(st).size) > 0
 }
 
 /// A node of the allocation floor's scene, by its part.
 #[derive(Clone, Copy)]
 enum Part {
-    /// Reads the counter in Build.
+    /// Reads the counter and `big` in Build.
     Build,
     /// Reads the counter in Measure and writes `size` (a phase write).
     Size,
@@ -183,6 +218,13 @@ enum Part {
     Paint,
     /// Reads `echo` in Measure.
     Echo,
+    /// Reads `parity` in Paint.
+    Parity,
+    /// Reads `flip` in Paint.
+    Flip,
+    /// Reads `steady` in Measure and `chain` in Paint: check-dirty in
+    /// both, and run in neither.
+    Steady,
 }
 
 struct Scene {
@@ -195,7 +237,8 @@ struct Scene {
 impl Body for Scene {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, _cx: &mut BuildCx<'_>) {
         if matches!(self.part, Part::Build) {
-            self.seen.set(rd.latest(&self.count));
+            let big = *rd.memo(&rd.state(self.st).big);
+            self.seen.set(rd.latest(&self.count) + u64::from(big));
         }
     }
 
@@ -208,27 +251,36 @@ impl Body for Scene {
                 });
             }
             Part::Echo => self.seen.set(*rd.local(&rd.state(self.st).echo)),
-            Part::Build | Part::Paint => {}
+            Part::Steady => self.seen.set(*rd.memo(&rd.state(self.st).steady)),
+            Part::Build | Part::Paint | Part::Parity | Part::Flip => {}
         }
         cx.stack()
     }
 
     fn paint(&mut self, rd: &Rd<'_, Paint>, cx: &mut PaintCx<'_>) {
-        if matches!(self.part, Part::Paint) {
-            let wide = rd.state(self.st);
-            let size = *rd.local(&wide.size);
-            self.seen.set(size + *rd.local(&wide.fed));
-            cx.update(self.st, move |wide: &mut Wide, marks: &mut Marks| {
-                wide.echo.set(marks, size);
-            });
+        let wide = rd.state(self.st);
+        match self.part {
+            Part::Paint => {
+                let size = *rd.local(&wide.size);
+                self.seen.set(size + *rd.local(&wide.fed));
+                cx.update(self.st, move |wide: &mut Wide, marks: &mut Marks| {
+                    wide.echo.set(marks, size);
+                });
+            }
+            Part::Parity => self.seen.set(*rd.memo(&wide.parity)),
+            Part::Flip => self.seen.set(*rd.memo(&wide.flip)),
+            Part::Steady => self.seen.set(*rd.memo(&wide.chain)),
+            Part::Build | Part::Size | Part::Echo => {}
         }
     }
 }
 
 /// The allocation floor's window: four Paint readers of the counter, and
 /// a scene that builds, writes in Measure and Paint, defers a mark to the
-/// next frame (the window is not strict) and ingests an event each tick.
-/// Returns the harness, the counter and the tick.
+/// next frame (the window is not strict), ingests an event and runs four
+/// memos each tick (a changed one, a memo over it, an equal one and an
+/// equal one at a boundary), and skips two check-dirty lanes. Returns the
+/// harness, the counter and the tick.
 fn wide() -> (Harness, Latest<u64>, impl FnMut(&mut Harness)) {
     let config = Config {
         strict_phase_writes: false,
@@ -242,11 +294,25 @@ fn wide() -> (Harness, Latest<u64>, impl FnMut(&mut Harness)) {
             size: cx.local(0),
             echo: cx.local(0),
             fed: cx.local(0),
+            count: count.clone(),
+            parity: cx.memo(parity),
+            flip: cx.memo(flip),
+            steady: cx.memo(steady),
+            chain: cx.memo(chain),
+            big: cx.memo(big),
         });
         lease.own_inbox(inbox, st, |wide: &mut Wide, marks, event: &mut u64| {
             wide.fed.set(marks, *event);
         });
-        for part in [Part::Build, Part::Size, Part::Paint, Part::Echo] {
+        for part in [
+            Part::Build,
+            Part::Size,
+            Part::Paint,
+            Part::Echo,
+            Part::Parity,
+            Part::Flip,
+            Part::Steady,
+        ] {
             let scene = Scene {
                 st,
                 count: count.clone(),
@@ -271,11 +337,14 @@ fn wide() -> (Harness, Latest<u64>, impl FnMut(&mut Harness)) {
 
 #[test]
 fn allocation_floor() {
-    let (mut harness, _count, tick) = wide();
-    harness.assert_no_allocs(120, tick);
+    let (mut harness, _count, mut tick) = wide();
+    harness.assert_no_allocs(120, &mut tick);
     // The scene did what it is there for: the last frame deferred Echo's
-    // Measure to the next.
+    // Measure to the next, and a tick runs its four memos.
     assert!(harness.core().phases().wants_frame());
+    tick(&mut harness);
+    let step = harness.step();
+    assert_eq!(step.visits.memo_runs(), 4, "{step:?}");
 }
 
 /// Planted: a Paint that allocates.
@@ -340,6 +409,157 @@ fn visits_do_not_grow_with_the_tree() {
             step.visits.total()
         );
     }
+}
+
+kui_core::state! {
+    /// The memo floors' state: a counter, a second cell, and one memo.
+    struct Counted {
+        count: Latest<u64>,
+        other: Local<u64>,
+        memo: Memo<u64>,
+    }
+}
+
+/// A memo of the memo floors'.
+type MemoFn = fn(&Rd<'_, lane::Memo>, StateId<Counted>) -> u64;
+
+/// Whether the counter reached its end: never, so a recompute is always
+/// equal.
+fn at_end(rd: &Rd<'_, lane::Memo>, st: StateId<Counted>) -> u64 {
+    u64::from(rd.latest(&rd.state(st).count) == u64::MAX)
+}
+
+/// The counter's parity: new every tick.
+fn count_parity(rd: &Rd<'_, lane::Memo>, st: StateId<Counted>) -> u64 {
+    rd.latest(&rd.state(st).count) % 2
+}
+
+/// The counter's parity, reading the second cell on even counts: the
+/// memo's reads differ every tick.
+fn alternating(rd: &Rd<'_, lane::Memo>, st: StateId<Counted>) -> u64 {
+    let counted = rd.state(st);
+    let count = rd.latest(&counted.count);
+    if count.is_multiple_of(2) {
+        rd.local(&counted.other);
+    }
+    count % 2
+}
+
+/// A Paint reader of the memo floors' memo.
+struct MemoReader {
+    st: StateId<Counted>,
+    seen: u64,
+}
+
+impl Body for MemoReader {
+    fn paint(&mut self, rd: &Rd<'_, Paint>, _cx: &mut PaintCx<'_>) {
+        self.seen = *rd.memo(&rd.state(self.st).memo);
+    }
+}
+
+/// A settled harness whose root holds `readers` Paint readers of one memo
+/// of `f` over a counter, after their first frame; with the readers and
+/// the counter's writer.
+fn memo_ticker(readers: usize, f: MemoFn) -> (Harness, Vec<NodeId>, LatestTx<u64>) {
+    let config = Config {
+        nodes: readers + 1,
+        ..Config::default()
+    };
+    let mut harness = Harness::with_config(Env::PANEL, config, ());
+    let (count, tx) = harness.latest(0);
+    let root = harness.root();
+    let nodes = harness.edit(|lease| {
+        let st = lease.insert_state(|cx| Counted {
+            count,
+            other: cx.local(0),
+            memo: cx.memo(f),
+        });
+        (0..readers)
+            .map(|_| {
+                let reader = MemoReader { st, seen: u64::MAX };
+                let spec = MountSpec::new(NodeKind::new(1));
+                lease
+                    .mount(Some(root), At::End, spec, reader)
+                    .expect("a mount")
+            })
+            .collect()
+    });
+    harness.step();
+    (harness, nodes, tx)
+}
+
+/// A memo's equal recompute runs none of its readers: 31 Paint readers of
+/// a memo over the ticking counter whose value never changes, one memo run
+/// and the ingest a tick (the bound of 2).
+#[test]
+fn memo_visit_floor() {
+    let (mut harness, _readers, tx) = memo_ticker(31, at_end);
+    harness.assert_visits(120, 2, ticks(tx));
+}
+
+/// Planted: a memo whose value changes every tick, so its 31 readers run.
+#[test]
+#[should_panic(expected = "visit floor")]
+fn memo_visit_floor_control() {
+    let (mut harness, _readers, tx) = memo_ticker(31, count_parity);
+    harness.assert_visits(120, 2, ticks(tx));
+}
+
+/// A memo over a ticking source writes no edge on a steady tick: its 31
+/// readers run each tick, and its reads and theirs are unchanged.
+#[test]
+fn memo_edge_floor() {
+    let (mut harness, _readers, tx) = memo_ticker(31, count_parity);
+    harness.assert_no_edge_writes(120, ticks(tx));
+}
+
+/// Planted: a memo whose reads differ every tick.
+#[test]
+#[should_panic(expected = "edge floor")]
+fn memo_edge_floor_control() {
+    let (mut harness, _readers, tx) = memo_ticker(31, alternating);
+    harness.assert_no_edge_writes(120, ticks(tx));
+}
+
+/// Two check-dirty readers of one memo both run each tick it changes, and
+/// see its new value: the first validates it, and the upgrade walk makes
+/// the second definite (R2-1).
+fn assert_memo_readers(harness: &mut Harness, readers: &[NodeId], tx: LatestTx<u64>) {
+    let mut tick = ticks(tx);
+    for frame in 0..120_u64 {
+        tick(harness);
+        let step = harness.step();
+        let seen: Vec<u64> = readers
+            .iter()
+            .map(|&node| harness.body::<MemoReader>(node).expect("a reader").seen)
+            .collect();
+        let parity = (frame + 1) % 2;
+        assert!(
+            step.visits.lane(PAINT) == 2 && seen == [parity; 2],
+            "memo reader floor: tick {frame} ran {} Paint readers of 2 and they saw {seen:?}, \
+             not {parity}: {step:?}",
+            step.visits.lane(PAINT)
+        );
+    }
+}
+
+#[test]
+fn memo_reader_floor() {
+    let (mut harness, readers, tx) = memo_ticker(2, count_parity);
+    assert_memo_readers(&mut harness, &readers, tx);
+}
+
+/// Planted: the upgrade walk passes the node readers by
+/// ([`MemoMutant::SkipCheck`]), so the second reader is skipped.
+#[test]
+#[should_panic(expected = "memo reader floor")]
+fn memo_reader_floor_control() {
+    let (mut harness, readers, tx) = memo_ticker(2, count_parity);
+    harness
+        .core_mut()
+        .phases_mut()
+        .plant_memos(MemoMutant::SkipCheck);
+    assert_memo_readers(&mut harness, &readers, tx);
 }
 
 /// A row of a [`column`]: 10 tall, or 10 to 13 by the counter when it

@@ -40,6 +40,16 @@
 //!   keyed child goes through the list too;
 //! - [`Op::Fire`]: an `Action` fired through a lease, whose reducer sets a
 //!   local;
+//! - memos ([`Src::Memo`]): four of the world's, over two input locals
+//!   ([`Op::MemoInput`], through a lease), a cell, each other (a chain) and
+//!   phase local 0, and the extra state's, over its locals, freed with it
+//!   on a swap. Each is coarse (a value mod 2 or 3), so an input's change
+//!   often recomputes it equal: its readers then do not run. The world's
+//!   memos take their inputs at the frame's start but the last, whose
+//!   phase local changes at most once a frame (it has one writer), so the
+//!   model names a memo's runs from its value then and at the write. The
+//!   live window rechecks every memo it validates clean
+//!   (`Config::recheck_memos`);
 //! - layout: each root lays out as a `kui_core::layout::Flex` row, its
 //!   cross alignment and gap from its kind, its main alignment from its
 //!   Place reads, and each child's flex factor from the child's parent
@@ -106,7 +116,8 @@
 //!   order, none sits under an unlabelled parent, and after a step that
 //!   built every node has one (`Order`);
 //! - the (node, lane) pairs that ran are the model's: the readers of what
-//!   changed, the lanes a read list or phase write changed, a new node's
+//!   changed (of a memo, when its value changed), the lanes a read list or
+//!   phase write changed, a new node's
 //!   Build to Props, the lanes that read an unequal rebind's props, the
 //!   runs and Builds deferred from the last frame, and the readers, in
 //!   later lanes, of the phase locals those runs wrote; and the step's dry
@@ -123,8 +134,9 @@
 //! - a batch with no read-list change, no unmount and no change in what
 //!   a two-pass parent's questions read wrote no edge and left the edges'
 //!   fingerprint as it was (`EdgeWrites`);
-//! - every node's last reads saw the model's current values, but for
-//!   the runs deferred to the next frame (`Outputs`);
+//! - every node's last reads saw the model's current values, a memo's
+//!   its function of them, but for the runs deferred to the next frame
+//!   (`Outputs`);
 //! - four probe points, two at random, one at a live node's centre and
 //!   one on a live node's corner (its first point or the first past it),
 //!   find the target the model's layout and flags give by the dispatch
@@ -173,7 +185,8 @@ use kui_core::node::{
 use kui_core::phase::lane::{self, Lane};
 use kui_core::phase::{
     Action, ActionCx, BUILD, Body, BuildCx, Config, DemandClass, HitIndex, MAX_ROUNDS, MEASURE,
-    Marks, MeasureCx, PAINT, PLACE, PROPS, PaintCx, Phases, PlaceCx, PropsCx, Rd, StateId,
+    Marks, MeasureCx, Memo, PAINT, PLACE, PROPS, PaintCx, Phases, PlaceCx, PropsCx, Rd, StateCx,
+    StateId,
 };
 use kui_core::slots::At;
 use kui_core::visits::Visits;
@@ -204,6 +217,10 @@ pub const LOCALS: usize = 8;
 pub const PHASE: usize = 4;
 /// The extra state's locals ([`Op::Swap`]).
 pub const EXTRA: usize = 2;
+/// The memos' input locals ([`Op::MemoInput`]).
+pub const INPUTS: usize = 2;
+/// The world's memos ([`Src::Memo`]).
+pub const MEMOS: usize = 4;
 /// The most reads a read list names.
 pub const READS: usize = 4;
 /// The lanes the oracle's nodes run in: Build to Props.
@@ -595,6 +612,13 @@ pub enum Src {
     /// records no edge, and an unequal rebind re-runs the lanes that read
     /// them.
     Props,
+    /// A memos' input local, written by [`Op::MemoInput`].
+    Input(u8),
+    /// One of the world's memos ([`Values::memo`]).
+    Memo(u8),
+    /// The extra state's memo, read through the pointer local: its locals'
+    /// sum mod 2.
+    ExtraMemo,
 }
 
 /// A read's name on both sides: a source, the extra state's pointer, or
@@ -613,7 +637,7 @@ impl Src {
     /// The names a read of this source records, in order: an extra local
     /// is read through the pointer, and the props record none.
     fn names(self) -> impl Iterator<Item = Name> {
-        let pointer = matches!(self, Self::Extra(_)).then_some(Name::Pointer);
+        let pointer = matches!(self, Self::Extra(_) | Self::ExtraMemo).then_some(Name::Pointer);
         let own = (self != Self::Props).then_some(Name::Src(self));
         pointer.into_iter().chain(own)
     }
@@ -802,6 +826,15 @@ pub enum Op {
         /// Its value.
         value: u64,
     },
+    /// Set memo input `input` to `value` through a lease (an equal value
+    /// marks nothing): the memos over it are flagged, and their readers run
+    /// only if a memo's value changed.
+    MemoInput {
+        /// The input local.
+        input: u8,
+        /// Its value.
+        value: u64,
+    },
 }
 
 impl Op {
@@ -818,6 +851,7 @@ impl Op {
                 | Self::Viewport { .. }
                 | Self::Sidebar { .. }
                 | Self::Fire { .. }
+                | Self::MemoInput { .. }
         )
     }
 
@@ -844,6 +878,7 @@ impl Op {
             Self::Rebind { .. } => "rebind",
             Self::Reorder { .. } => "reorder",
             Self::Fire { .. } => "fire",
+            Self::MemoInput { .. } => "memo input",
         }
     }
 
@@ -898,6 +933,7 @@ impl Op {
             Self::Rebind { key, props } => side.rebind(key, props),
             Self::Reorder { parent, how } => side.reorder(parent, how),
             Self::Fire { local, value } => side.fire(local, value),
+            Self::MemoInput { input, value } => side.memo_input(input, value),
         }
     }
 }
@@ -945,6 +981,8 @@ pub trait Verbs {
     fn reorder(&mut self, parent: Key, how: u8);
     /// An action sets local `local` to `value`.
     fn fire(&mut self, local: u8, value: u64);
+    /// Set memo input `input` to `value`.
+    fn memo_input(&mut self, input: u8, value: u64);
 }
 
 /// One node as both sides are compared.
@@ -1007,6 +1045,8 @@ pub struct Values {
     pub extra: [u64; EXTRA],
     /// The sidebar local's.
     pub sidebar: u64,
+    /// The memos' input locals'.
+    pub inputs: [u64; INPUTS],
 }
 
 impl Values {
@@ -1019,7 +1059,27 @@ impl Values {
             Src::Extra(k) => self.extra[k as usize],
             Src::Sidebar => self.sidebar,
             Src::Props => props,
+            Src::Input(k) => self.inputs[k as usize],
+            Src::Memo(m) => self.memo(m),
+            Src::ExtraMemo => self.extra_memo(),
         }
+    }
+
+    /// The world's memo `m`, as the live one computes it: input 0 mod 2;
+    /// cell 1 and input 1 mod 3; memos 0 and 1 mod 2 (a chain); phase
+    /// local 0 mod 3. Coarse, so an input's change often leaves it equal.
+    pub const fn memo(&self, m: u8) -> u64 {
+        match m {
+            0 => self.inputs[0] % 2,
+            1 => (self.cells[1] + self.inputs[1]) % 3,
+            2 => (self.memo(0) + self.memo(1)) % 2,
+            _ => self.phase[0] % 3,
+        }
+    }
+
+    /// The extra state's memo: its locals' sum mod 2.
+    pub const fn extra_memo(&self) -> u64 {
+        (self.extra[0] + self.extra[1]) % 2
     }
 
     /// The world's `src`; the props are a node's, not the world's.
@@ -1030,7 +1090,9 @@ impl Values {
             Src::Phase(k) => &mut self.phase[k as usize],
             Src::Extra(k) => &mut self.extra[k as usize],
             Src::Sidebar => &mut self.sidebar,
+            Src::Input(k) => &mut self.inputs[k as usize],
             Src::Props => panic!("the props are a node's"),
+            Src::Memo(_) | Src::ExtraMemo => panic!("a memo's value is derived"),
         }
     }
 }
@@ -1454,6 +1516,9 @@ pub struct Reference {
     spun: BTreeSet<Key>,
     /// Sources changed since the last frame.
     marked: BTreeSet<Src>,
+    /// Each world memo's value as its readers last saw it: a memo whose
+    /// value differs from it now has its readers run.
+    memo_seen: [u64; MEMOS],
     /// Each inbox's events, waiting for an ingest.
     events: [VecDeque<(u8, u64)>; INBOXES],
     /// The inbox that went first in the last ingest with both due.
@@ -1606,6 +1671,11 @@ impl Reference {
             .for_each(&mut add);
         for &src in &self.marked {
             self.readers(src).into_iter().for_each(&mut add);
+            // A memo's readers are its inputs' readers too: the window's
+            // summaries push their lanes down.
+            for &memo in memos_over(src) {
+                self.readers(Src::Memo(memo)).into_iter().for_each(&mut add);
+            }
         }
         if bits & 0b111 != 0 {
             DemandClass::Structural
@@ -1848,6 +1918,11 @@ impl Reference {
         for src in marked {
             due.extend(self.readers(src));
         }
+        // A memo whose value changed runs its readers; one recomputed
+        // equal (backdated) runs none.
+        for (key, lane) in self.memos_changed() {
+            due.insert((key, lane));
+        }
         let mut ran = BTreeSet::new();
         let start = self.layout.clone();
         let mut runner = std::mem::take(&mut self.runner);
@@ -1975,7 +2050,8 @@ impl Reference {
 
     /// Lane `lane`'s runs `keys`: each noted in `ran` (a Build's spin
     /// counted down), then their phase writes at the lane's boundary: a
-    /// reader in a later lane runs this frame, any other the next.
+    /// reader in a later lane runs this frame, any other the next; so do
+    /// the readers of a memo whose value those writes changed.
     fn runs(
         &mut self,
         lane: u8,
@@ -2013,6 +2089,30 @@ impl Reference {
                 }
             }
         }
+        // The boundary: a memo over a phase local that changed runs its
+        // readers in later lanes, and defers those in lanes run, only if
+        // its value changed.
+        for (key, reader) in self.memos_changed() {
+            if reader > lane {
+                due.insert((key, reader));
+            } else {
+                self.deferred.insert((key, reader));
+                self.stale |= lane == MEASURE && reader == MEASURE;
+            }
+        }
+    }
+
+    /// The readers of each world memo whose value differs from the one
+    /// its readers last saw, which it becomes.
+    fn memos_changed(&mut self) -> Vec<(Key, u8)> {
+        let mut readers = Vec::new();
+        for memo in 0..MEMOS as u8 {
+            let value = self.values.memo(memo);
+            if std::mem::replace(&mut self.memo_seen[memo as usize], value) != value {
+                readers.extend(self.readers(Src::Memo(memo)));
+            }
+        }
+        readers
     }
 
     /// After the last round, against `start` (the frame's first layout):
@@ -2628,10 +2728,12 @@ impl Verbs for Reference {
 
     fn peer(&mut self, _peer: u8, _cell: u8) {}
 
-    /// The pointer's mark re-runs every reader of an extra local.
+    /// The pointer's mark re-runs every reader of an extra local, and of
+    /// the extra memo.
     fn swap(&mut self, values: [u64; EXTRA]) {
         self.values.extra = values;
         self.marked.extend((0..EXTRA as u8).map(Src::Extra));
+        self.marked.insert(Src::ExtraMemo);
     }
 
     fn reads(&mut self, key: Key, lane: u8, srcs: &[Src]) {
@@ -2711,6 +2813,22 @@ impl Verbs for Reference {
     fn fire(&mut self, local: u8, value: u64) {
         self.set(local, value);
     }
+
+    fn memo_input(&mut self, input: u8, value: u64) {
+        if std::mem::replace(&mut self.values.inputs[input as usize], value) != value {
+            self.marked.insert(Src::Input(input));
+        }
+    }
+}
+
+/// The world's memos that read `src`, directly or through another memo.
+const fn memos_over(src: Src) -> &'static [u8] {
+    match src {
+        Src::Input(0) => &[0, 2],
+        Src::Input(_) | Src::Cell(1) => &[1, 2],
+        Src::Phase(0) => &[3],
+        _ => &[],
+    }
 }
 
 /// One of the world's off-thread cells.
@@ -2780,9 +2898,38 @@ fn cell(changes: &Changes, k: u8, value: u64) -> (Cell, Tx) {
 }
 
 kui_core::state! {
-    /// The state [`Op::Swap`] replaces.
+    /// The state [`Op::Swap`] replaces, and its memo
+    /// ([`Values::extra_memo`]).
     struct Extra {
         locals: [Local<u64>; EXTRA],
+        sum: Memo<u64>,
+    }
+}
+
+impl Extra {
+    /// A new extra state's fields, holding `values`.
+    fn make(cx: &mut StateCx<'_, Self>, values: [u64; EXTRA]) -> Self {
+        Self {
+            locals: values.map(|value| cx.local(value)),
+            sum: cx.memo(extra_memo),
+        }
+    }
+}
+
+/// The extra state's memo ([`Values::extra_memo`]).
+fn extra_memo(rd: &Rd<'_, lane::Memo>, extra: StateId<Extra>) -> u64 {
+    let locals = &rd.state(extra).locals;
+    (*rd.local(&locals[0]) + *rd.local(&locals[1])) % 2
+}
+
+/// The world's memo `M` ([`Values::memo`]), over the world's sources.
+fn world_memo<const M: u8>(rd: &Rd<'_, lane::Memo>, world: StateId<World>) -> u64 {
+    let world = rd.state(world);
+    match M {
+        0 => world.read(rd, Src::Input(0)) % 2,
+        1 => (world.read(rd, Src::Cell(1)) + world.read(rd, Src::Input(1))) % 3,
+        2 => (world.read(rd, Src::Memo(0)) + world.read(rd, Src::Memo(1))) % 2,
+        _ => world.read(rd, Src::Phase(0)) % 3,
     }
 }
 
@@ -2799,6 +2946,10 @@ kui_core::state! {
         extra: Local<StateId<Extra>>,
         /// The sidebars' width, in logical units.
         sidebar: Local<u64>,
+        /// The memos' inputs ([`Op::MemoInput`]).
+        inputs: [Local<u64>; INPUTS],
+        /// The world's memos ([`Values::memo`]).
+        memos: [Memo<u64>; MEMOS],
         /// The step's number and its structure ops.
         ops: Local<(u64, Vec<Op>)>,
     }
@@ -2843,6 +2994,12 @@ impl World {
             }
             Src::Sidebar => *rd.local(&self.sidebar),
             Src::Props => *rd.props::<u64>(),
+            Src::Input(k) => *rd.local(&self.inputs[k as usize]),
+            Src::Memo(m) => *rd.memo(&self.memos[m as usize]),
+            Src::ExtraMemo => {
+                let extra = *rd.local(&self.extra);
+                *rd.memo(&rd.state(extra).sum)
+            }
         }
     }
 }
@@ -3366,7 +3523,8 @@ impl Root {
             | Op::Swap { .. }
             | Op::Viewport { .. }
             | Op::Sidebar { .. }
-            | Op::Fire { .. } => {
+            | Op::Fire { .. }
+            | Op::MemoInput { .. } => {
                 self.report
                     .refused
                     .push(format!("{op:?}: not a structure op"));
@@ -3505,6 +3663,9 @@ struct Srcs {
     extra: [u32; EXTRA],
     pointer: u32,
     sidebar: u32,
+    inputs: [u32; INPUTS],
+    memos: [u32; MEMOS],
+    extra_memo: u32,
 }
 
 impl Srcs {
@@ -3522,6 +3683,9 @@ impl Srcs {
             extra: extra.locals.each_ref().map(Local::src),
             pointer: world.extra.src(),
             sidebar: world.sidebar.src(),
+            inputs: world.inputs.each_ref().map(Local::src),
+            memos: world.memos.map(|memo| memo.src()),
+            extra_memo: extra.sum.src(),
         }
     }
 
@@ -3538,9 +3702,12 @@ impl Srcs {
             .chain(each(&self.locals, Src::Local))
             .chain(each(&self.phase, Src::Phase))
             .chain(each(&self.extra, Src::Extra))
+            .chain(each(&self.inputs, Src::Input))
+            .chain(each(&self.memos, Src::Memo))
             .collect();
         names.insert(self.pointer, Name::Pointer);
         names.insert(self.sidebar, Name::Src(Src::Sidebar));
+        names.insert(self.extra_memo, Name::Src(Src::ExtraMemo));
         names
     }
 }
@@ -3597,6 +3764,7 @@ impl Live {
             ingest: Budget::events(INGEST),
             strict_phase_writes: false,
             hit_index: HIT_INDEX,
+            recheck_memos: true,
             ..Config::default()
         };
         let env = Env::PANEL.with_viewport(screen.viewport());
@@ -3614,9 +3782,7 @@ impl Live {
             .map(|_| Inbox::new(&changes, INBOX, Overflow::Block))
             .unzip();
         let world = harness.edit(|lease| {
-            let extra = lease.insert_state(|cx| Extra {
-                locals: values.extra.map(|value| cx.local(value)),
-            });
+            let extra = lease.insert_state(|cx| Extra::make(cx, values.extra));
             let (latest, shared) = World::cells(cells);
             let world = lease.insert_state(|cx| World {
                 latest,
@@ -3625,6 +3791,13 @@ impl Live {
                 phase: values.phase.map(|value| cx.local(value)),
                 extra: cx.local(extra),
                 sidebar: cx.local(values.sidebar),
+                inputs: values.inputs.map(|value| cx.local(value)),
+                memos: [
+                    cx.memo(world_memo::<0>),
+                    cx.memo(world_memo::<1>),
+                    cx.memo(world_memo::<2>),
+                    cx.memo(world_memo::<3>),
+                ],
                 ops: cx.local((0, Vec::new())),
             });
             for inbox in inboxes {
@@ -3713,9 +3886,7 @@ impl Live {
                 self.harness.edit(|lease| {
                     let old = *lease.state(world).expect("the world").extra.get(lease);
                     assert!(lease.remove_state(old), "the extra state was live");
-                    let new = lease.insert_state(|cx| Extra {
-                        locals: values.map(|value| cx.local(value)),
-                    });
+                    let new = lease.insert_state(|cx| Extra::make(cx, values));
                     lease.update(world, |world, marks| world.extra.set(marks, new));
                 });
             }
@@ -3744,6 +3915,14 @@ impl Live {
                 let world = self.world;
                 self.harness.edit(|lease| {
                     lease.fire(&Action::new(world, local, set_local), value);
+                });
+            }
+            Op::MemoInput { input, value } => {
+                let world = self.world;
+                self.harness.edit(|lease| {
+                    lease.update(world, |world, marks| {
+                        world.inputs[input as usize].set(marks, value);
+                    })
                 });
             }
             _ => self.queued.push(op),
@@ -4092,11 +4271,14 @@ pub struct Summary {
     /// Frames whose layout check held the runner's model, not a fresh
     /// layout: a Measure write left Measure readers for the next frame.
     pub stale: u64,
+    /// Memo input changes that left every memo over the input as it was
+    /// (each recomputes equal: a backdate), and those that changed one.
+    pub memo_inputs: [u64; 2],
 }
 
 impl Summary {
-    /// Count `op`, before it applies, if it is a `Shared` store or a
-    /// rebind.
+    /// Count `op`, before it applies, if it is a `Shared` store, a rebind
+    /// or a memo input's change.
     fn tally(&mut self, reference: &Reference, op: &Op) {
         match *op {
             Op::Store { cell, .. } if cell >= SHARED => {
@@ -4113,6 +4295,15 @@ impl Summary {
                 self.rebinds[usize::from(unequal)] += 1;
                 let read = node.reads.iter().any(|reads| reads.contains(&Src::Props));
                 self.rebinds_read += u64::from(unequal && read);
+            }
+            Op::MemoInput { input, value } if reference.values.inputs[input as usize] != value => {
+                let before = reference.values;
+                let mut after = before;
+                after.inputs[input as usize] = value;
+                let changed = memos_over(Src::Input(input))
+                    .iter()
+                    .any(|&memo| after.memo(memo) != before.memo(memo));
+                self.memo_inputs[usize::from(changed)] += 1;
             }
             _ => {}
         }
@@ -4785,12 +4976,23 @@ fn draw_store(rng: &mut Rng, _reference: &Reference, _run: &Run) -> Option<Op> {
     })
 }
 
+/// A set of a local, or now and then of a memo input instead: picked
+/// from a copy of the stream at another state, which leaves the stream
+/// where it was, so the ops drawn after are the ones drawn before memos
+/// came (each hunt fails where it failed before).
 // A draw table entry: every draw returns an `Option`.
 #[allow(clippy::unnecessary_wraps)]
 fn draw_set(rng: &mut Rng, _reference: &Reference, _run: &Run) -> Option<Op> {
-    Some(Op::Set {
-        local: rng.below(LOCALS) as u8,
-        value: value(rng),
+    let local = rng.below(LOCALS) as u8;
+    let value = value(rng);
+    let mut side = Rng(rng.0 ^ 0x4d45_4d4f_494e_5055);
+    Some(if side.chance(40) {
+        Op::MemoInput {
+            input: side.below(INPUTS) as u8,
+            value,
+        }
+    } else {
+        Op::Set { local, value }
     })
 }
 
@@ -4835,7 +5037,8 @@ fn draw_swap(rng: &mut Rng, _reference: &Reference, _run: &Run) -> Option<Op> {
 /// A read list: now and then the node's own again (no edge may change),
 /// otherwise up to four sources of every kind, phase locals in any lane,
 /// a keyed parent's child's props often, now and then an immediate
-/// repeat.
+/// repeat. A memo or a memo input takes a source's place now and then,
+/// picked from a copy of the stream (see [`draw_set`]).
 fn draw_reads(rng: &mut Rng, reference: &Reference, _run: &Run) -> Option<Op> {
     if reference.is_empty() {
         return None;
@@ -4867,6 +5070,14 @@ fn draw_reads(rng: &mut Rng, reference: &Reference, _run: &Run) -> Option<Op> {
                 _ => Src::Props,
             }
         };
+        let mut side = Rng(rng.0 ^ 0x4d45_4d4f_5245_4144 ^ at as u64);
+        if side.chance(30) {
+            srcs[at] = match side.below(8) {
+                0..=4 => Src::Memo(side.below(MEMOS) as u8),
+                5 | 6 => Src::Input(side.below(INPUTS) as u8),
+                _ => Src::ExtraMemo,
+            };
+        }
     }
     Some(Op::Reads {
         key,

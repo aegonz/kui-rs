@@ -8,8 +8,9 @@ use std::marker::PhantomData;
 use kui_records::FrameDelta;
 
 use super::edges::Fwd;
-use super::lane::Lane;
+use super::lane::{self, Lane};
 use super::measure::{self, Charge, Entry, Nest};
+use super::memo::{Env, Memo, Memos};
 use super::state::{State, States};
 use super::{Body, MEASURE, StateId, Tree};
 use crate::cells::{Latest, Local, Rows, Shared, Words};
@@ -87,6 +88,22 @@ impl Log {
         self.last.set(u32::MAX);
         self.diverged.set(false);
         self.tail.borrow_mut().clear();
+    }
+
+    /// A memo compute's log: every read joins `buffer` (a memo's list is
+    /// compared whole when it commits).
+    pub(crate) const fn for_memo(buffer: Vec<u32>) -> Self {
+        Self {
+            cursor: Cell::new(0),
+            last: Cell::new(u32::MAX),
+            diverged: Cell::new(true),
+            tail: RefCell::new(buffer),
+        }
+    }
+
+    /// The reads logged, as a buffer to keep.
+    pub(crate) fn into_tail(self) -> Vec<u32> {
+        self.tail.into_inner()
     }
 }
 
@@ -196,6 +213,7 @@ impl Log {
 pub struct Rd<'f, L: Lane> {
     rows: &'f Rows,
     states: &'f States,
+    memos: &'f Memos,
     prev: &'f [Fwd],
     log: &'f Log,
     node: NodeId,
@@ -216,6 +234,7 @@ impl<'f, L: Lane> Rd<'f, L> {
     pub(crate) fn new(
         rows: &'f Rows,
         states: &'f States,
+        memos: &'f Memos,
         prev: &'f [Fwd],
         log: &'f Log,
         node: NodeId,
@@ -223,11 +242,22 @@ impl<'f, L: Lane> Rd<'f, L> {
         Self {
             rows,
             states,
+            memos,
             prev,
             log,
             node,
             props: None,
             lane: PhantomData,
+        }
+    }
+
+    /// What a memo read here computes in.
+    const fn env(&self) -> Env<'f> {
+        Env {
+            rows: self.rows,
+            states: self.states,
+            memos: self.memos,
+            node: self.node,
         }
     }
 
@@ -238,6 +268,7 @@ impl<'f, L: Lane> Rd<'f, L> {
         Rd {
             rows: self.rows,
             states: self.states,
+            memos: self.memos,
             prev: self.prev,
             log: self.log,
             node: self.node,
@@ -334,9 +365,51 @@ impl<'f, L: Lane> Rd<'f, L> {
             .unwrap_or_else(|| panic!("{} read state {id:?}, which was removed", L::NAME))
     }
 
+    /// `memo`'s value, validated here: computed if an input changed (a
+    /// result equal to the last one keeps it, and its readers' runs), read
+    /// as it is otherwise. Its changes re-run this reader in `L`.
+    ///
+    /// # Panics
+    ///
+    /// When the memo's state was removed, or the memo reads itself through
+    /// its inputs (a cycle).
+    pub fn memo<T: 'static>(&self, memo: &Memo<T>) -> &'f T {
+        let key = memo.key();
+        self.memos.validate(self.env(), key);
+        self.record(memo.src());
+        self.memos
+            .value(key)
+            .expect("a validated memo holds its value")
+    }
+
     /// The reader.
+    ///
+    /// # Panics
+    ///
+    /// In a memo's compute, which has no node of its own.
     pub const fn node(&self) -> NodeId {
+        assert!(
+            L::BIT != lane::Memo::BIT,
+            "a memo's compute has no node: it is shared by its readers"
+        );
         self.node
+    }
+}
+
+impl<'f> Rd<'f, lane::Memo> {
+    /// A memo compute's reader, logging to `log`, for the reader `env`
+    /// names.
+    pub(crate) const fn for_memo(env: Env<'f>, log: &'f Log) -> Self {
+        Self {
+            rows: env.rows,
+            states: env.states,
+            memos: env.memos,
+            prev: &[],
+            log,
+            node: env.node,
+            props: None,
+            lane: PhantomData,
+        }
     }
 }
 

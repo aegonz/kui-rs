@@ -367,9 +367,30 @@ fn a_toggling_first_read_rewrites_its_list_once() {
     w.phases.check_edges().unwrap();
 }
 
+crate::state! {
+    /// A memo over one `Latest`.
+    struct Over {
+        cell: Latest<u64>,
+        memo: Memo<u64>,
+    }
+}
+
+fn over_cell(rd: &Rd<'_, lane::Memo>, st: StateId<Over>) -> u64 {
+    rd.latest(&rd.state(st).cell)
+}
+
+/// A Props reader of a memo.
+struct MemoProps(Memo<u64>);
+
+impl Body for MemoProps {
+    fn props(&mut self, rd: &Rd<'_, lane::Props>, _cx: &mut PropsCx<'_>) {
+        rd.memo(&self.0);
+    }
+}
+
 #[test]
 fn each_demand_class_is_named_by_its_lowest_reader() {
-    let mut w = Window::new(config(), 1, 6);
+    let mut w = Window::new(config(), 1, 7);
     let st = w.st;
     let overlay = MountSpec {
         flags: NodeFlags::OVERLAY,
@@ -408,6 +429,21 @@ fn each_demand_class_is_named_by_its_lowest_reader() {
         w.phases.pending_class(),
         DemandClass::Props,
         "a lease's mark"
+    );
+    w.frame();
+    // Through a memo: its source takes the class of the memo's readers.
+    let cell = w.phases.lease().state(st).unwrap().latest[6].clone();
+    let over = w.phases.lease().insert_state(|cx| Over {
+        cell,
+        memo: cx.memo(over_cell),
+    });
+    let memo = w.phases.lease().state(over).unwrap().memo;
+    w.mount(MountSpec::new(NodeKind::new(1)), MemoProps(memo));
+    w.tx[6].store(1);
+    assert_eq!(
+        w.phases.pending_class(),
+        DemandClass::Props,
+        "through a memo"
     );
 }
 

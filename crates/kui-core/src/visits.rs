@@ -96,6 +96,12 @@ impl Visits {
         self.memo_runs += 1;
     }
 
+    /// `runs` memo runs.
+    #[inline]
+    pub(crate) const fn memo_runs_add(&mut self, runs: u64) {
+        self.memo_runs += runs;
+    }
+
     /// One ingest call.
     #[inline]
     pub const fn ingest(&mut self) {
