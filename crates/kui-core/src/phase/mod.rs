@@ -22,10 +22,15 @@
 //!    is deferred to the next frame ([`Frame::deferred`]), and stops a
 //!    debug build unless [`Config::strict_phase_writes`] is off; a later
 //!    stage runs such a write in the same frame instead. A node builds
-//!    once a frame: a second Build mark (a `BuildCx::dirty` of a node
-//!    that built) is deferred the same way, so nodes that dirty each
-//!    other end the frame. Before Paint, the node table labels the
-//!    frame's mounts and moves in draw order
+//!    once a round: a second Build mark in a round (a `BuildCx::dirty` of
+//!    a node that built in it) is deferred the same way, so nodes that
+//!    dirty each other end the frame. **Layout rounds** (F-132): while
+//!    Measure committed new constraints to nodes whose Build read them
+//!    ([`BuildCx::constraints`]), Build and Measure run again, each node
+//!    building at most twice a frame, in up to [`MAX_ROUNDS`] rounds; a
+//!    Build past either bound waits for the next frame, counted in
+//!    [`Frame::deferred`], with no stop. Before Paint, the node table
+//!    labels the frame's mounts and moves in draw order
 //!    ([`NodeTable::label_pending`]);
 //! 5. Semantics, while assistive technology is on
 //!    ([`Phases::set_semantics`]); otherwise its marks drop.
@@ -47,7 +52,11 @@
 //! mount, an unmount, an order-changing move and new parent data
 //! ([`BuildCx::set_parent_data`]) mark the parent's Measure and Place. A
 //! frame that changes no size, constraint or tree runs no Measure and no
-//! Place. The containers are bodies in [`crate::layout`].
+//! Place. A node may declare a baseline ([`MeasureCx::set_baseline`]),
+//! which the cutoff compares too: a new one marks its parent's Measure in
+//! place and its Place. A parent may also ask a child's size without
+//! committing it ([`MeasureCx::size_of`], a dry query; see `measure`).
+//! The containers are bodies in [`crate::layout`].
 //!
 //! **Outside the frame** a [`Lease`] edits the window: states, nodes,
 //! queued-ingest inboxes, and untracked reads (`get`). No writer context
@@ -72,8 +81,7 @@
 //! a lease ([`Lease::fire`]). **States** read in a phase are
 //! [`crate::state!`] structs, whose fields are all cells (F-S0-2).
 //!
-//! Left to later stages: memos, dry layout queries and layout rounds,
-//! records, and publish.
+//! Left to later stages: memos, records, and publish.
 
 mod action;
 mod cx;
@@ -119,7 +127,7 @@ use crate::visits::Visits;
 use cx::{Log, Queue};
 use edges::{Edges, Fwd, LANES, OVERLAY_PAINT, OVERLAY_PROPS};
 use hit::Change;
-use measure::{Entry, Layout, MAX_NESTING, Nest, rect_size};
+use measure::{Dry, Entry, Layout, MAX_NESTING, Nest, rect_size};
 use state::{StateKey, States};
 
 /// The lanes, as types: a reader's lane is its [`Rd`]'s.
@@ -317,18 +325,24 @@ pub struct Frame {
     /// Paint or Props ran, or the frame was FULL: it shows something new.
     pub shown: bool,
     /// Lane marks deferred to the next frame: writes into lanes already
-    /// run, and second Builds of nodes that built this frame.
+    /// run, second Builds of nodes in a round, and Builds past F-132's
+    /// bounds (two a node a frame, [`MAX_ROUNDS`] rounds).
     pub deferred: usize,
 }
 
 /// The lanes' work lists: a lane's bit is set on a node exactly while the
-/// node is in its list.
+/// node is in its list. Beside them, each node's `dry_used` bit: a dry
+/// run measured it, so a Measure mark on it marks its parent too.
 #[derive(Debug, Default)]
 struct Work {
     build: BinaryHeap<Reverse<(u16, NodeId)>>,
     measure: BinaryHeap<(u16, NodeId)>,
     place: BinaryHeap<Reverse<(u16, NodeId)>>,
     flat: [Vec<NodeId>; 3],
+    dry_used: Vec<bool>,
+    /// [`LayoutMutant::NoDryWalk`] is planted.
+    #[cfg(feature = "mutants")]
+    no_dry_walk: bool,
 }
 
 impl Work {
@@ -360,15 +374,20 @@ impl Work {
     }
 }
 
-/// The Builds a node may run in one frame (F-153). F-132's one bounded
-/// re-entry for layout-dependent builds would make it 2.
-const BUILDS_PER_FRAME: u8 = 1;
+/// The Builds a node may run in one frame: one a round (F-153), and one
+/// more for F-132's re-entry when its layout changed.
+const BUILDS_PER_FRAME: u8 = 2;
 
-/// When a node last built: the frame's number (0: never) and its entry in
-/// that frame, from 1.
+/// The layout rounds a frame runs at most (F-132): Build and Measure the
+/// first time, and again while Measure requests Builds.
+pub const MAX_ROUNDS: u8 = 8;
+
+/// When a node last built: the frame's number (0: never), the round, and
+/// its entry in that frame, from 1.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Built {
     frame: u32,
+    round: u8,
     entry: u8,
 }
 
@@ -381,6 +400,8 @@ pub(crate) struct Tree {
     rects: Vec<[f32; 4]>,
     built: Vec<Built>,
     entries: Vec<Entry>,
+    /// Each node's dry-query state (only dry queries read it).
+    dry: Vec<Dry>,
     /// The deepest depth mounted so far: the log stack's size.
     deepest: u16,
     /// Mounts, unmounts, order-changing moves and `POINTER` or `OVERLAY`
@@ -406,8 +427,39 @@ const fn hit_flags_changed(old: NodeFlags, new: NodeFlags) -> bool {
     (old.bits() ^ new.bits()) & hit != 0
 }
 
-/// Set `lane`'s bit on `node` and list it, unless it is set.
+/// Set `lane`'s bit on `node` and list it, unless it is set. A Measure
+/// mark on a node a dry run measured walks up: each such node's bit is
+/// cleared and its parent's Measure marked, while the bit is set (dry
+/// query rule 2).
 fn dirty(table: &mut NodeTable, work: &mut Work, node: NodeId, lane: u8) {
+    mark(table, work, node, lane);
+    if lane == MEASURE
+        && work.dry_used.get(node.index() as usize) == Some(&true)
+        && !walks_no_further(work)
+    {
+        walk_dry(table, work, node);
+    }
+}
+
+/// Rule 2's walk from `node`, whose `dry_used` bit is set: out of line,
+/// so a mark with no dry run below pays one bit test.
+#[inline(never)]
+fn walk_dry(table: &mut NodeTable, work: &mut Work, node: NodeId) {
+    let mut at = node;
+    while let Some(used) = work.dry_used.get_mut(at.index() as usize)
+        && std::mem::take(used)
+        && let Some(parent) = table.node(at).and_then(NodeRef::parent)
+    {
+        mark(table, work, parent, MEASURE);
+        at = parent;
+    }
+}
+
+/// Set `lane`'s bit on `node` and list it, unless it is set. Always
+/// inline: a mark makes no call it did not make before the rule 2 walk.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn mark(table: &mut NodeTable, work: &mut Work, node: NodeId, lane: u8) {
     let Some(depth) = table.node(node).map(|node| node.depth()) else {
         return;
     };
@@ -417,6 +469,16 @@ fn dirty(table: &mut NodeTable, work: &mut Work, node: NodeId, lane: u8) {
         lanes.insert(bit);
         work.push(lane, depth, node);
     }
+}
+
+#[cfg(feature = "mutants")]
+const fn walks_no_further(work: &Work) -> bool {
+    work.no_dry_walk
+}
+
+#[cfg(not(feature = "mutants"))]
+const fn walks_no_further(_work: &Work) -> bool {
+    false
 }
 
 impl Tree {
@@ -434,12 +496,16 @@ impl Tree {
             self.rects.resize(index + 1, [0.0; 4]);
             self.built.resize(index + 1, Built::default());
             self.entries.resize(index + 1, Entry::NONE);
+            self.dry.resize(index + 1, Dry::default());
+            self.work.dry_used.resize(index + 1, false);
         }
         self.bodies[index] = Some(body);
         self.rects[index] = [0.0; 4];
         // A new node in a reused slot has not built, nor been measured.
         self.built[index] = Built::default();
         self.entries[index] = Entry::NONE;
+        self.dry[index] = Dry::default();
+        self.work.dry_used[index] = false;
         let depth = self.table.node(node).map_or(0, NodeRef::depth);
         self.deepest = self.deepest.max(depth);
         self.restructures += 1;
@@ -724,6 +790,8 @@ pub struct Phases {
     pass: u32,
     /// The frame's number, for the Build stamps (0: never built).
     number: u32,
+    /// The frame's layout round, from 1 (F-132).
+    round: u8,
     visits: Visits,
     root: NodeId,
     semantics: bool,
@@ -749,6 +817,7 @@ impl Phases {
             rects: Vec::with_capacity(config.nodes),
             built: Vec::with_capacity(config.nodes),
             entries: Vec::with_capacity(config.nodes),
+            dry: Vec::with_capacity(config.nodes),
             deepest: 0,
             restructures: 0,
             work: Work::default(),
@@ -786,6 +855,7 @@ impl Phases {
             deferred: Vec::new(),
             pass: 0,
             number: 0,
+            round: 1,
             visits: Visits::ZERO,
             root,
             semantics: false,
@@ -872,6 +942,7 @@ impl Phases {
         self.layout.mutant = Some(mutant);
         self.tree.no_parent_mark = mutant == LayoutMutant::NoParentMark;
         self.tree.no_data_mark = mutant == LayoutMutant::NoDataMark;
+        self.tree.work.no_dry_walk = mutant == LayoutMutant::NoDryWalk;
     }
 
     /// Lay out in a viewport of `width` by `height` device pixels at
@@ -1002,11 +1073,10 @@ impl Phases {
         // clear next.
         self.keep_hits();
         self.begin(full);
-        let mut shown = full;
-        shown |= self.lanes(BUILD..=PLACE, full, delta);
+        self.lay_out(full, delta);
         // The Place→Paint boundary: every placement is made, so `moved()`
         // names this frame's moves, each once, for Paint's records.
-        shown |= self.lanes(PAINT..=PROPS, full, delta);
+        let shown = full | self.lanes(PAINT..=PROPS, full, delta);
         if self.semantics {
             self.pass(SEMANTICS, full, delta);
             self.boundary(SEMANTICS);
@@ -1046,9 +1116,53 @@ impl Phases {
         shown
     }
 
+    /// Build, Measure and their rounds, the resized marks, and Place.
+    fn lay_out(&mut self, full: bool, delta: &mut FrameDelta) {
+        self.lanes(BUILD..=MEASURE, full, delta);
+        if !self.layout.requests.is_empty() {
+            self.rounds(full, delta);
+        }
+        self.mark_resized();
+        self.pass(PLACE, full, delta);
+        self.boundary(PLACE);
+    }
+
+    /// F-132's layout rounds, after the first Build and Measure, when
+    /// Measure requested Builds (new constraints of nodes whose Build read
+    /// them): Build, Measure and their boundaries run again while it does.
+    /// Only requests can be in the Build list here: every other Build mark
+    /// after Build's pass is deferred, so a frame with no request skips
+    /// this. Past [`MAX_ROUNDS`] the requests are deferred to
+    /// the next frame, and the cap is counted.
+    fn rounds(&mut self, full: bool, delta: &mut FrameDelta) {
+        loop {
+            let Tree { table, work, .. } = &mut self.tree;
+            for node in self.layout.requests.drain(..) {
+                dirty(table, work, node, BUILD);
+            }
+            if work.is_empty(BUILD) {
+                return;
+            }
+            if self.round == MAX_ROUNDS {
+                while let Some(node) = work.pop(BUILD) {
+                    if let Some(lanes) = table.lanes_mut(node) {
+                        lanes.remove(LaneBits::from_bits(1 << BUILD));
+                        self.deferred.push((node, BUILD));
+                    }
+                }
+                self.visits.round_cap();
+                return;
+            }
+            self.round += 1;
+            self.visits.round();
+            self.lanes(BUILD..=MEASURE, full, delta);
+        }
+    }
+
     /// A frame's start: its number, the layout lists cleared, the deferred
     /// marks listed, the drain and ingest, and a FULL frame's marks.
     fn begin(&mut self, full: bool) {
+        self.round = 1;
         self.number = self.number.wrapping_add(1);
         if self.number == 0 {
             // Wrapped: no stamp may name a frame to come.
@@ -1188,8 +1302,11 @@ impl Phases {
             };
             lanes.remove(bit);
             let index = node.index() as usize;
-            if lane == BUILD && !self.enter_build(node) {
-                continue;
+            if lane == BUILD {
+                if !self.enter_build(node) {
+                    continue;
+                }
+                self.tree.entries[index].reads_constraints = false;
             }
             let Some(mut body) = self.tree.bodies[index].take() else {
                 continue;
@@ -1206,27 +1323,29 @@ impl Phases {
         ran
     }
 
-    /// Stamp `node`'s Build in this frame; false, and the mark deferred to
-    /// the next frame, when it has run its Builds this frame already
-    /// (F-153).
+    /// Stamp `node`'s Build in this round; false, and the mark deferred to
+    /// the next frame, when it built in this round already (F-153, which
+    /// stops a strict debug build) or twice this frame (F-132's bound: the
+    /// program did nothing wrong, so no stop).
     fn enter_build(&mut self, node: NodeId) -> bool {
         let built = &mut self.tree.built[node.index() as usize];
-        let entry = if built.frame == self.number {
-            built.entry
+        let (round, entry) = if built.frame == self.number {
+            (built.round, built.entry)
         } else {
-            0
+            (0, 0)
         };
-        if entry < BUILDS_PER_FRAME {
+        if round != self.round && entry < BUILDS_PER_FRAME {
             *built = Built {
                 frame: self.number,
+                round: self.round,
                 entry: entry + 1,
             };
             return true;
         }
         assert!(
-            !(cfg!(debug_assertions) && self.config.strict_phase_writes),
-            "Build of {node:?} was marked again after it built this frame; it builds next frame \
-             (Config::strict_phase_writes)"
+            !(round == self.round && cfg!(debug_assertions) && self.config.strict_phase_writes),
+            "Build of {node:?} was marked again after it built in this round; it builds next \
+             frame (Config::strict_phase_writes)"
         );
         self.deferred.push((node, BUILD));
         false
@@ -1343,7 +1462,9 @@ impl Phases {
         if self.levels.len() < need {
             self.levels.resize_with(need, Log::new);
         }
+        // A scale change misses every hit in the frame's first pass only.
         self.layout.all_miss = std::mem::take(&mut self.layout.rescale);
+        self.layout.rescaled |= self.layout.all_miss;
         let bit = LaneBits::from_bits(1 << MEASURE);
         let mut ran = false;
         while let Some(node) = self.tree.work.pop(MEASURE) {
@@ -1363,18 +1484,19 @@ impl Phases {
                 (Some(_), None) => continue,
             };
             let before = rect_size(&self.tree.rects[index]);
+            let baseline = self.tree.entries[index].baseline;
             self.next_run();
             ran = true;
             let size = self.measure_in_place(node, c);
             self.commit_deferred();
+            let changed = size != before || self.tree.entries[index].baseline != baseline;
             if let Some(parent) = parent
-                && (size != before || self.planted_endless_climb())
+                && (changed || self.planted_endless_climb())
                 && !self.planted_no_climb()
             {
                 dirty(&mut self.tree.table, &mut self.tree.work, parent, MEASURE);
             }
         }
-        self.mark_resized();
         self.layout.all_miss = false;
         ran
     }
@@ -1406,9 +1528,12 @@ impl Phases {
     fn next_run(&mut self) {
         self.layout.run = self.layout.run.wrapping_add(1);
         if self.layout.run == 0 {
+            // Wrapped: no stamp may name a run to come.
             for entry in &mut self.tree.entries {
                 entry.run = 0;
             }
+            self.tree.dry.fill(Dry::default());
+            self.layout.asked = 0;
             self.layout.run = 1;
         }
     }
@@ -1431,6 +1556,8 @@ impl Phases {
             bodies,
             rects,
             entries,
+            dry,
+            work,
             ..
         } = tree;
         let mut nest = Nest {
@@ -1442,6 +1569,8 @@ impl Phases {
             levels,
             rects,
             entries,
+            dry,
+            dry_used: &mut work.dry_used,
             layout,
             visits,
             level: 0,
@@ -1467,17 +1596,19 @@ impl Phases {
         tails.clear();
     }
 
-    /// At the pass's end, against the frame's start: each node whose size
-    /// changed (a first commit and an unmeasure count, and on a scale
-    /// change every node measured) is resized: its Place and Paint run,
-    /// and its parent's Place.
+    /// After the last round, against the frame's start: each node still
+    /// mounted whose size changed (a first commit and an unmeasure count,
+    /// and on a scale change every node measured) is resized: its Place and
+    /// Paint run, and its parent's Place. A new baseline alone runs the
+    /// parent's Place.
     fn mark_resized(&mut self) {
         let Layout {
             touched,
             resized,
-            all_miss,
+            rescaled,
             ..
         } = &mut self.layout;
+        let all = std::mem::take(rescaled);
         let Tree {
             table,
             work,
@@ -1485,16 +1616,25 @@ impl Phases {
             entries,
             ..
         } = &mut self.tree;
-        for &(node, start) in touched.iter() {
-            let index = node.index() as usize;
+        for start in touched.iter() {
+            let (node, index) = (start.node, start.node.index() as usize);
+            // A later round's Build unmounted it: no list names it.
+            let Some(parent) = table.node(node).map(NodeRef::parent) else {
+                continue;
+            };
             let end = entries[index].committed.map(|_| rect_size(&rects[index]));
-            if start == end && !(*all_miss && end.is_some()) {
+            if start.size == end && !(all && end.is_some()) {
+                if start.baseline != entries[index].baseline
+                    && let Some(parent) = parent
+                {
+                    dirty(table, work, parent, PLACE);
+                }
                 continue;
             }
             resized.push(node);
             dirty(table, work, node, PLACE);
             dirty(table, work, node, PAINT);
-            if let Some(parent) = table.node(node).and_then(NodeRef::parent) {
+            if let Some(parent) = parent {
                 dirty(table, work, parent, PLACE);
             }
         }
@@ -1699,6 +1839,8 @@ impl Lease<'_> {
 
 #[cfg(all(test, not(loom)))]
 mod dispatch_tests;
+#[cfg(all(test, not(loom)))]
+mod dry_tests;
 #[cfg(all(test, not(loom)))]
 mod hit_tests;
 #[cfg(all(test, not(loom)))]

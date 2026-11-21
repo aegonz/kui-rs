@@ -9,15 +9,33 @@
 //! same in every lane; its read list is committed after the outermost run
 //! returns, from a deferred buffer, since every level borrows the edges.
 //!
+//! **Dry queries** ([`query`], design §8) answer a child's size without
+//! committing it: its measure runs in dry mode, where its own commits are
+//! queries too and its queued writes are dropped (counted). Four rules
+//! keep them sound:
+//! 1. a dry run's reads are logged at its charge's level: the nearest
+//!    commit run, which a change of them re-runs;
+//! 2. each node a dry run measured gets a `dry_used` bit, and a Measure
+//!    mark on it walks up, clearing the bits and marking each parent, so
+//!    a mount, an unmount or a climb inside a queried subtree reaches the
+//!    caller;
+//! 3. the spare holds a dry result for the outermost run and the charge
+//!    that asked: a repeat there answers, a later run asks again;
+//! 4. a query at the child's committed constraints is answered by the
+//!    committed entry, which is stamped; if the same run then commits the
+//!    child under other constraints, or unmeasures it, the query is run
+//!    for real first, under the committed ones (F1, N1).
+//!
 //! Nested runs take the calling thread's stack, so a thread that lays out
-//! needs a stack sized for [`MAX_NESTING`] levels (F-169).
+//! needs a stack sized for [`MAX_NESTING`] levels (F-169); a dry run is one
+//! level, like a run.
 
 use super::cx::{Log, MeasureCx, Queue, Rd};
 use super::edges::Edges;
 use super::state::States;
 use super::{Body, MEASURE};
 use crate::cells::Rows;
-use crate::layout::{Constraints, ParentData, Size, fit};
+use crate::layout::{Constraints, ParentData, Size, fit, snap};
 use crate::node::{LaneBits, NodeId, NodeTable};
 use crate::visits::Visits;
 
@@ -28,6 +46,21 @@ use crate::visits::Visits;
 /// in a dev build before the cap's panic, so every thread KUI spawns to
 /// lay out is given an explicit 8 MB stack from a named constant (F-169).
 pub(crate) const MAX_NESTING: usize = 1024;
+
+/// Whether layout mutant `$mutant` is planted in `$layout`: never without
+/// the `mutants` feature.
+macro_rules! planted {
+    ($layout:expr, $mutant:ident) => {{
+        #[cfg(feature = "mutants")]
+        let planted = $layout.planted(LayoutMutant::$mutant);
+        #[cfg(not(feature = "mutants"))]
+        let planted = {
+            let _ = &$layout;
+            false
+        };
+        planted
+    }};
+}
 
 /// A planted layout bug, for the incremental oracle's tests
 /// ([`super::Phases::plant_layout`]).
@@ -50,6 +83,21 @@ pub enum LayoutMutant {
     CutoffNeverStops,
     /// No commit hits.
     NeverHits,
+    /// A commit under the spare's constraints hits the spare, whatever
+    /// run and charge it holds a dry answer for.
+    CommitHitsSpare,
+    /// A dry run's reads go to a log of their own, which nothing commits.
+    DryReadNotCharged,
+    /// A dry hit is never run for real, when its child is committed under
+    /// other constraints or unmeasured.
+    DryHitNeverLate,
+    /// A Measure mark on a node a dry run measured walks no further.
+    NoDryWalk,
+    /// The spare answers a query of its constraints in any run, for any
+    /// charge.
+    SpareOutlivesRun,
+    /// New constraints of a node whose Build read them list no Build.
+    NoSecondRound,
 }
 
 /// A node's layout entry.
@@ -69,9 +117,16 @@ pub(crate) struct Entry {
     pub(crate) moved: u32,
     /// What it tells its parent's layout (its flex factor).
     pub(crate) data: ParentData,
+    /// Its first baseline from its top, on the grid, as its last commit
+    /// declared it ([`MeasureCx::set_baseline`]): a declared output the
+    /// cutoff compares.
+    pub(crate) baseline: Option<f32>,
+    /// Its Build read its constraints since it last built
+    /// ([`super::BuildCx::constraints`]): new ones list its Build (F-132).
+    pub(crate) reads_constraints: bool,
     /// The commit before last ([`LayoutMutant::CommitHitsPrevious`]).
     #[cfg(feature = "mutants")]
-    pub(crate) spare: Option<(Constraints, Size)>,
+    pub(crate) previous: Option<(Constraints, Size)>,
 }
 
 impl Entry {
@@ -82,9 +137,48 @@ impl Entry {
         touched: 0,
         moved: 0,
         data: ParentData::NONE,
+        baseline: None,
+        reads_constraints: false,
         #[cfg(feature = "mutants")]
-        spare: None,
+        previous: None,
     };
+}
+
+/// The commit run a dry run's reads are charged to: its node, and the log
+/// level its reads are recorded at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Charge {
+    pub(crate) node: NodeId,
+    pub(crate) level: usize,
+}
+
+/// A dry answer, kept for the outermost run and the charge that asked
+/// (rule 3).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Spare {
+    c: Constraints,
+    size: Size,
+    baseline: Option<f32>,
+    run: u32,
+    charge: u32,
+}
+
+/// A node's dry-query state, apart from its entry (only dry queries read
+/// it): the spare, and the stamp of a dry query its committed entry
+/// answered (rule 4).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Dry {
+    spare: Option<Spare>,
+    hit: Option<(u32, Charge)>,
+}
+
+/// A node's state at the frame's start: its size (`None`: uncommitted)
+/// and baseline.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Touched {
+    pub(crate) node: NodeId,
+    pub(crate) size: Option<Size>,
+    pub(crate) baseline: Option<f32>,
 }
 
 /// A read list waiting for the outermost run to return.
@@ -111,9 +205,12 @@ pub(crate) struct Layout {
     pub(crate) run: u32,
     /// The frame's number.
     pub(crate) frame: u32,
+    /// A scale change made this frame's first Measure pass miss every
+    /// hit: every node measured counts as resized.
+    pub(crate) rescaled: bool,
     /// This frame's nodes whose entry a run or an unmeasure touched, each
-    /// once, with its size at the frame's start (`None`: uncommitted).
-    pub(crate) touched: Vec<(NodeId, Option<Size>)>,
+    /// once, with its state at the frame's start.
+    pub(crate) touched: Vec<Touched>,
     /// This frame's nodes whose size changed ([`super::Phases::resized`]).
     pub(crate) resized: Vec<NodeId>,
     /// This frame's nodes whose offset changed ([`super::Phases::moved`]).
@@ -122,6 +219,12 @@ pub(crate) struct Layout {
     pub(crate) commits: Vec<Deferred>,
     /// Their tails, back to back.
     pub(crate) tails: Vec<u32>,
+    /// Nodes whose Build read their constraints and that were committed
+    /// under new ones: the next round's Builds (F-132).
+    pub(crate) requests: Vec<NodeId>,
+    /// The last run that asked a dry query (0: none): only in it may a
+    /// commit owe a late run (rule 4), checked on a commit's miss path.
+    pub(crate) asked: u32,
     #[cfg(feature = "mutants")]
     pub(crate) mutant: Option<LayoutMutant>,
 }
@@ -133,6 +236,7 @@ impl Layout {
             scale: 1.0,
             rescale: false,
             all_miss: false,
+            rescaled: false,
             run: 0,
             frame: 0,
             touched: Vec::new(),
@@ -140,6 +244,8 @@ impl Layout {
             moved: Vec::new(),
             commits: Vec::new(),
             tails: Vec::new(),
+            requests: Vec::new(),
+            asked: 0,
             #[cfg(feature = "mutants")]
             mutant: None,
         }
@@ -156,8 +262,11 @@ impl Layout {
         let i = node.index() as usize;
         if entries[i].touched != self.frame {
             entries[i].touched = self.frame;
-            let start = entries[i].committed.map(|_| rect_size(&rects[i]));
-            self.touched.push((node, start));
+            self.touched.push(Touched {
+                node,
+                size: entries[i].committed.map(|_| rect_size(&rects[i])),
+                baseline: entries[i].baseline,
+            });
         }
     }
 
@@ -189,6 +298,8 @@ pub(crate) struct Nest<'a> {
     pub(crate) levels: &'a [Log],
     pub(crate) rects: &'a mut [[f32; 4]],
     pub(crate) entries: &'a mut [Entry],
+    pub(crate) dry: &'a mut [Dry],
+    pub(crate) dry_used: &'a mut [bool],
     pub(crate) layout: &'a mut Layout,
     pub(crate) visits: &'a mut Visits,
     pub(crate) level: usize,
@@ -197,7 +308,7 @@ pub(crate) struct Nest<'a> {
 impl Nest<'_> {
     /// The borrow a run's own children are committed through: one level
     /// deeper.
-    fn deeper(&mut self) -> Nest<'_> {
+    pub(crate) fn deeper(&mut self) -> Nest<'_> {
         Nest {
             rows: self.rows,
             states: self.states,
@@ -207,102 +318,118 @@ impl Nest<'_> {
             levels: self.levels,
             rects: self.rects,
             entries: self.entries,
+            dry: self.dry,
+            dry_used: self.dry_used,
             layout: self.layout,
             visits: self.visits,
             level: self.level + 1,
         }
     }
 
-    /// The committed size, when `child`'s entry answers a commit under
-    /// `c`: its Measure bit is clear and `c` is its committed constraints.
-    fn hit(&mut self, child: NodeId, c: Constraints) -> Option<Size> {
-        if self.layout.all_miss || self.planted_never_hits() {
-            return None;
+    /// Whether `child`'s committed entry may answer: no pass-wide miss,
+    /// its Measure bit clear, and committed.
+    fn eligible(&self, child: NodeId) -> bool {
+        if self.layout.all_miss || planted!(self.layout, NeverHits) {
+            return false;
         }
         let measure = LaneBits::from_bits(1 << MEASURE);
         let clean = self
             .table
             .node(child)
             .is_some_and(|node| !node.lanes().contains(measure));
-        if !clean {
+        clean && self.entries[child.index() as usize].committed.is_some()
+    }
+
+    /// Whether `child`'s committed entry answers under `c`: it may, and
+    /// `c` is its committed constraints.
+    fn answers(&self, child: NodeId, c: Constraints) -> bool {
+        self.eligible(child) && self.entries[child.index() as usize].committed == Some(c)
+    }
+
+    /// The committed size, when `child`'s entry answers a commit under
+    /// `c`: its Measure bit is clear (`clean`, read by the caller) and `c`
+    /// is its committed constraints. Always inline (measured: a call here
+    /// costs the layout workloads about 3 %).
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn hit(&mut self, child: NodeId, c: Constraints, clean: bool) -> Option<Size> {
+        if !clean || self.layout.all_miss || planted!(self.layout, NeverHits) {
             return None;
         }
         let i = child.index() as usize;
         let committed = self.entries[i].committed?;
-        if committed == c || self.planted_ignores_constraints() {
+        if committed == c || planted!(self.layout, HitIgnoresConstraints) {
             return Some(rect_size(&self.rects[i]));
         }
-        self.spare_hit(i, c)
+        self.mutant_hit(i, c)
     }
 
+    /// [`LayoutMutant::CommitHitsPrevious`]: the commit before last
+    /// answers a commit under its constraints, and takes the committed
+    /// entry's place. [`LayoutMutant::CommitHitsSpare`]: so does the
+    /// spare.
     #[cfg(feature = "mutants")]
-    fn planted_never_hits(&self) -> bool {
-        self.layout.planted(LayoutMutant::NeverHits)
-    }
-
-    #[cfg(not(feature = "mutants"))]
-    const fn planted_never_hits(&self) -> bool {
-        false
-    }
-
-    #[cfg(feature = "mutants")]
-    fn planted_ignores_constraints(&self) -> bool {
-        self.layout.planted(LayoutMutant::HitIgnoresConstraints)
-    }
-
-    #[cfg(not(feature = "mutants"))]
-    const fn planted_ignores_constraints(&self) -> bool {
-        false
-    }
-
-    /// [`LayoutMutant::CommitHitsPrevious`]: the spare answers a commit
-    /// under its constraints, and takes the committed entry's place.
-    #[cfg(feature = "mutants")]
-    fn spare_hit(&mut self, i: usize, c: Constraints) -> Option<Size> {
-        if !self.layout.planted(LayoutMutant::CommitHitsPrevious) {
-            return None;
-        }
-        let (spare, size) = self.entries[i].spare.filter(|(spare, _)| *spare == c)?;
+    fn mutant_hit(&mut self, i: usize, c: Constraints) -> Option<Size> {
         let entry = &mut self.entries[i];
-        entry.spare = entry.committed.map(|c| (c, rect_size(&self.rects[i])));
-        entry.committed = Some(spare);
+        let found = if self.layout.planted(LayoutMutant::CommitHitsPrevious) {
+            entry.previous.filter(|(previous, _)| *previous == c)
+        } else if self.layout.planted(LayoutMutant::CommitHitsSpare) {
+            self.dry[i]
+                .spare
+                .filter(|spare| spare.c == c)
+                .map(|spare| (spare.c, spare.size))
+        } else {
+            None
+        };
+        let (c, size) = found?;
+        entry.previous = entry.committed.map(|c| (c, rect_size(&self.rects[i])));
+        entry.committed = Some(c);
         self.rects[i][2] = size.width;
         self.rects[i][3] = size.height;
         Some(size)
     }
 
     #[cfg(not(feature = "mutants"))]
-    #[allow(clippy::unnecessary_wraps)]
-    fn spare_hit(&mut self, _i: usize, _c: Constraints) -> Option<Size> {
+    #[allow(clippy::unnecessary_wraps, clippy::unused_self)]
+    const fn mutant_hit(&self, _i: usize, _c: Constraints) -> Option<Size> {
         None
     }
 
-    /// Keep the commit being replaced as the spare
+    /// Keep the commit being replaced as the previous one
     /// ([`LayoutMutant::CommitHitsPrevious`]).
     #[cfg(feature = "mutants")]
-    fn keep_spare(&mut self, i: usize) {
+    fn keep_previous(&mut self, i: usize) {
         if self.layout.planted(LayoutMutant::CommitHitsPrevious) {
             let entry = &mut self.entries[i];
-            entry.spare = entry.committed.map(|c| (c, rect_size(&self.rects[i])));
+            entry.previous = entry.committed.map(|c| (c, rect_size(&self.rects[i])));
         }
     }
 
     #[cfg(not(feature = "mutants"))]
-    fn keep_spare(&mut self, _i: usize) {}
+    const fn keep_previous(&self, _i: usize) {}
 }
 
 /// Commit `child` under `c` (on the grid) in its parent's run: its
-/// committed size when its entry answers, a run otherwise.
+/// committed size when its entry answers (`clean`: its Measure bit is
+/// clear), a run otherwise. Before a run,
+/// in a run that asked a dry query, a dry hit of this run is run for real
+/// first when `c` is not its constraints (rule 4): a hit needs no check,
+/// since its constraints are the committed ones.
 ///
 /// # Panics
 ///
 /// When this outermost run committed `child` already: a parent measures
 /// each child once a run.
+// Always inline (measured: a call here costs the layout workloads about
+// 3 %): a commit makes no call it did not make before dry queries.
+#[allow(clippy::inline_always)]
+#[inline(always)]
 pub(crate) fn commit(
     nest: &mut Nest<'_>,
     queue: &mut Queue,
     child: NodeId,
     c: Constraints,
+    clean: bool,
 ) -> Size {
     let i = child.index() as usize;
     let run = nest.layout.run;
@@ -312,16 +439,156 @@ pub(crate) fn commit(
          once a run, since a second commit could truncate the first one's reads"
     );
     nest.entries[i].run = run;
-    if let Some(size) = nest.hit(child, c) {
+    if let Some(size) = nest.hit(child, c, clean) {
         nest.visits.layout_hit();
         return size;
     }
-    self::run(nest, queue, child, c)
+    miss(nest, queue, child, c)
+}
+
+/// A commit's miss: [`run`], after rule 4's late run when this run asked a
+/// dry query. One call, as a miss made before dry queries, so a hit's path
+/// keeps no more registers.
+#[inline(never)]
+fn miss(nest: &mut Nest<'_>, queue: &mut Queue, child: NodeId, c: Constraints) -> Size {
+    if nest.layout.asked == nest.layout.run {
+        late(nest, queue, child, Some(c));
+    }
+    run(nest, queue, child, c)
+}
+
+/// Answer a dry query of `child` under `c` (on the grid) for `charge`:
+/// the committed entry at its own constraints, stamped (rule 4), unless a
+/// dry hit of this run is another charge's; the spare, when this run and
+/// charge left it under `c` (rule 3); otherwise a dry run, kept as the
+/// spare. Returns the size and baseline.
+pub(crate) fn query(
+    nest: &mut Nest<'_>,
+    queue: &mut Queue,
+    charge: Charge,
+    child: NodeId,
+    c: Constraints,
+) -> (Size, Option<f32>) {
+    let i = child.index() as usize;
+    let run = nest.layout.run;
+    nest.layout.asked = run;
+    let other = nest.dry[i]
+        .hit
+        .is_some_and(|(at, by)| at == run && by.node != charge.node);
+    if !other && nest.answers(child, c) {
+        nest.dry[i].hit = Some((run, charge));
+        nest.visits.layout_hit();
+        return (rect_size(&nest.rects[i]), nest.entries[i].baseline);
+    }
+    let outlives = planted!(nest.layout, SpareOutlivesRun);
+    if let Some(spare) = nest.dry[i].spare
+        && spare.c == c
+        && (outlives || (spare.run == run && spare.charge == charge.node.index()))
+    {
+        nest.visits.layout_hit();
+        return (spare.size, spare.baseline);
+    }
+    let (size, baseline) = dry_run(nest, queue, charge, child, c);
+    nest.dry[i].spare = Some(Spare {
+        c,
+        size,
+        baseline,
+        run,
+        charge: charge.node.index(),
+    });
+    (size, baseline)
+}
+
+/// Rule 4's late run: when `node`'s committed entry answered a dry query
+/// in this run and is about to be committed under other constraints (or,
+/// with `None`, unmeasured), run that query for real under the committed
+/// constraints first, charged as it was. Its size is the one answered.
+/// Out of line: a commit's path stays as short as before dry queries.
+#[cold]
+#[inline(never)]
+fn late(nest: &mut Nest<'_>, queue: &mut Queue, node: NodeId, c: Option<Constraints>) {
+    let i = node.index() as usize;
+    let Some((run, charge)) = nest.dry[i].hit else {
+        return;
+    };
+    let Some(committed) = nest.entries[i].committed else {
+        return;
+    };
+    if run != nest.layout.run || c == Some(committed) {
+        return;
+    }
+    nest.dry[i].hit = None;
+    if planted!(nest.layout, DryHitNeverLate) {
+        return;
+    }
+    let (size, _) = dry_run(nest, queue, charge, node, committed);
+    debug_assert_eq!(
+        size,
+        rect_size(&nest.rects[i]),
+        "{node:?}'s late dry run under {committed:?} differs from the size its entry answered"
+    );
+}
+
+/// Run `node`'s measure in dry mode under `c`: its reads logged at
+/// `charge`'s level (rule 1), its `dry_used` bit set (rule 2), its own
+/// commits answered as queries and its queued writes dropped. Returns the
+/// size, clamped and rounded, and the baseline, rounded.
+///
+/// # Panics
+///
+/// Past [`MAX_NESTING`] levels.
+fn dry_run(
+    nest: &mut Nest<'_>,
+    queue: &mut Queue,
+    charge: Charge,
+    node: NodeId,
+    c: Constraints,
+) -> (Size, Option<f32>) {
+    let level = nest.level;
+    assert!(
+        level < MAX_NESTING,
+        "layout nests {level} runs deep at {node:?}, past the cap of {MAX_NESTING} levels: a \
+         tree this deep cannot lay out"
+    );
+    debug_assert!(charge.level < level, "a charge is an enclosing run");
+    let i = node.index() as usize;
+    nest.visits.dry_run();
+    nest.dry_used[i] = true;
+    let (rows, states, edges, levels, bodies) =
+        (nest.rows, nest.states, nest.edges, nest.levels, nest.bodies);
+    let (log, prev) = if planted!(nest.layout, DryReadNotCharged) {
+        levels[level].reset();
+        (&levels[level], edges.fwd(node, MEASURE))
+    } else {
+        (&levels[charge.level], edges.fwd(charge.node, MEASURE))
+    };
+    let body = bodies[i].as_deref().expect("a mounted node has its body");
+    let scale = nest.layout.scale;
+    let mut cx = MeasureCx::new(node, c, queue, nest.deeper(), Some(charge));
+    let raw = body.measure(&Rd::new(rows, states, prev, log, node), &mut cx);
+    let baseline = cx.declared();
+    debug_assert!(
+        !raw.width.is_nan() && !raw.height.is_nan() && c.constrain(raw).is_finite(),
+        "{node:?} measured {raw:?} under {c:?}: a size must be finite"
+    );
+    (fit(raw, c, scale), on_grid(baseline, scale))
+}
+
+/// A declared baseline on the grid of `scale`; one that is not finite is
+/// none (a debug build stops at it).
+fn on_grid(baseline: Option<f32>, scale: f32) -> Option<f32> {
+    let baseline = baseline?;
+    debug_assert!(
+        baseline.is_finite(),
+        "a baseline must be finite, not {baseline}"
+    );
+    baseline.is_finite().then(|| snap(baseline, scale))
 }
 
 /// Run `node`'s measure under `c` at `nest`'s level and commit it: the
-/// entry, the size (clamped and rounded), the unmeasured children, and the
-/// read list (deferred).
+/// entry, the size (clamped and rounded), the baseline, the unmeasured
+/// children, and the read list (deferred). New constraints of a node whose
+/// Build read them list its Build (F-132).
 ///
 /// # Panics
 ///
@@ -342,25 +609,31 @@ pub(crate) fn run(nest: &mut Nest<'_>, queue: &mut Queue, node: NodeId, c: Const
     let prev = edges.fwd(node, MEASURE);
     let body = bodies[i].as_deref().expect("a mounted node has its body");
     nest.visits.node(MEASURE);
-    let raw = body.measure(
-        &Rd::new(rows, states, prev, log, node),
-        &mut MeasureCx {
-            node,
-            constraints: c,
-            queue,
-            nest: nest.deeper(),
-        },
-    );
-    unmeasure_unvisited(nest, node);
+    let (raw, baseline) = {
+        let mut cx = MeasureCx::new(node, c, queue, nest.deeper(), None);
+        let raw = body.measure(&Rd::new(rows, states, prev, log, node), &mut cx);
+        (raw, cx.declared())
+    };
+    unmeasure_unvisited(nest, queue, node);
     debug_assert!(
         !raw.width.is_nan() && !raw.height.is_nan() && c.constrain(raw).is_finite(),
         "{node:?} measured {raw:?} under {c:?}: a size must be finite (a release build takes \
          the constraints' min)"
     );
-    let size = fit(raw, c, nest.layout.scale);
-    nest.keep_spare(i);
-    nest.entries[i].committed = Some(c);
-    nest.entries[i].run = nest.layout.run;
+    let scale = nest.layout.scale;
+    let size = fit(raw, c, scale);
+    nest.keep_previous(i);
+    let entry = &mut nest.entries[i];
+    if entry.reads_constraints
+        && entry.committed != Some(c)
+        && !planted!(nest.layout, NoSecondRound)
+    {
+        entry.reads_constraints = false;
+        nest.layout.requests.push(node);
+    }
+    entry.committed = Some(c);
+    entry.baseline = on_grid(baseline, scale);
+    entry.run = nest.layout.run;
     nest.rects[i][2] = size.width;
     nest.rects[i][3] = size.height;
     let keep = log.cursor.get();
@@ -372,17 +645,18 @@ pub(crate) fn run(nest: &mut Nest<'_>, queue: &mut Queue, node: NodeId, c: Const
 
 /// After `parent`'s run: each child it did not commit, and was committed,
 /// is unmeasured with its subtree (entry cleared, size 0), so the subtree
-/// paints nothing and never climbs. Offsets stay: Place leaves an
-/// unmeasured child where it was, so showing it again moves nothing that
-/// did not move. O(the children), and the subtree once.
-fn unmeasure_unvisited(nest: &mut Nest<'_>, parent: NodeId) {
+/// paints nothing and never climbs; a dry hit of this run among them is run
+/// for real first (rule 4, N1). Offsets stay: Place leaves an unmeasured
+/// child where it was, so showing it again moves nothing that did not
+/// move. O(the children), and the subtree once.
+fn unmeasure_unvisited(nest: &mut Nest<'_>, queue: &mut Queue, parent: NodeId) {
     let table = nest.table;
     let Some(children) = table.children(parent) else {
         return;
     };
     let run = nest.layout.run;
     for child in children {
-        let entry = nest.entries[child.index() as usize];
+        let entry = &nest.entries[child.index() as usize];
         if entry.run == run || entry.committed.is_none() {
             continue;
         }
@@ -391,8 +665,13 @@ fn unmeasure_unvisited(nest: &mut Nest<'_>, parent: NodeId) {
             if nest.entries[i].committed.is_none() {
                 continue;
             }
+            // One level below the parent's run, as its children's runs.
+            if nest.layout.asked == nest.layout.run {
+                late(&mut nest.deeper(), queue, node, None);
+            }
             nest.layout.touch(nest.entries, nest.rects, node);
             nest.entries[i].committed = None;
+            nest.entries[i].baseline = None;
             nest.rects[i][2] = 0.0;
             nest.rects[i][3] = 0.0;
         }

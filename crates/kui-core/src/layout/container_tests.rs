@@ -1,6 +1,7 @@
 //! The containers on a window's phases: flex shares and alignment in
 //! whole device pixels, one commit a child, parent data, the sidebar's
-//! 180 and 189 toggle (F-9), and the single-box containers.
+//! 180 and 189 toggle (F-9), the single-box containers, baselines and the
+//! grid.
 
 use std::cell::Cell;
 
@@ -40,6 +41,23 @@ impl Body for Leaf {
             width
         };
         c.constrain(Size::new(width, height))
+    }
+}
+
+/// A leaf of the wanted size size local `k` names, within its
+/// constraints, that declares size local `base`'s width as its baseline.
+struct Based {
+    st: StateId<Wants>,
+    k: usize,
+    base: usize,
+}
+
+impl Body for Based {
+    fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let wants = rd.state(self.st);
+        let (width, height) = *rd.local(&wants.sizes[self.k]);
+        cx.set_baseline(rd.local(&wants.sizes[self.base]).0);
+        cx.constraints().constrain(Size::new(width, height))
     }
 }
 
@@ -653,4 +671,158 @@ fn a_sized_box_constrains_within_its_parent() {
     let empty = lay.mount(Some(align), SizedBox::fixed(Size::new(40.0, 30.0)));
     lay.frame();
     assert_eq!(lay.rect(empty)[2..], [40.0, 30.0], "no child: its min");
+}
+
+/// A baseline row puts its children's baselines on one line (a child with
+/// none has its bottom there), is as thick as the most above it and the
+/// most below, and declares the line as its own baseline.
+#[test]
+fn a_baseline_row_lines_up_its_children() {
+    let mut lay = Lay::new(800, 600, 1.0);
+    let st = lay.st;
+    let window = lay.phases.root();
+    let row = lay.mount(Some(window), Flex::row().cross(Cross::Baseline));
+    let a = lay.mount(Some(row), Based { st, k: 0, base: 3 });
+    let b = lay.mount(Some(row), Based { st, k: 1, base: 4 });
+    let c = lay.leaf(row, 2);
+    lay.want(0, 20.0, 30.0);
+    lay.want(1, 20.0, 12.0);
+    lay.want(2, 20.0, 16.0);
+    lay.want(3, 24.3, 0.0);
+    lay.want(4, 10.0, 0.0);
+    lay.frame();
+    // 24 above the line (a's, rounded), 6 below (a's 30 less 24).
+    assert_eq!(lay.rect(row), [0.0, 0.0, 800.0, 30.0]);
+    assert_eq!(lay.offsets(&[a, b, c], true), [0.0, 14.0, 8.0]);
+    let outer = lay.mount(Some(window), Flex::row().cross(Cross::Baseline));
+    let inner = lay.mount(Some(outer), Flex::row().cross(Cross::Baseline));
+    lay.mount(Some(inner), Based { st, k: 0, base: 3 });
+    lay.mount(Some(outer), Based { st, k: 1, base: 4 });
+    lay.frame();
+    assert_eq!(lay.rect(outer)[3], 30.0, "the inner row's baseline is 24");
+    // A column's baseline alignment is its start.
+    let column = lay.mount(Some(window), Flex::column().cross(Cross::Baseline));
+    let d = lay.leaf(column, 2);
+    lay.frame();
+    assert_eq!(lay.rect(d)[0], 0.0);
+}
+
+/// A new baseline at the same size climbs in place to the row, whose size
+/// stays (the cutoff), and re-places it: only the child moves.
+#[test]
+fn a_new_baseline_alone_places_the_row_again() {
+    let mut lay = Lay::new(800, 600, 1.0);
+    let st = lay.st;
+    let window = lay.phases.root();
+    let row = lay.mount(Some(window), Flex::row().cross(Cross::Baseline));
+    lay.mount(Some(row), Based { st, k: 0, base: 3 });
+    let b = lay.mount(Some(row), Based { st, k: 1, base: 4 });
+    lay.want(0, 20.0, 30.0);
+    lay.want(1, 20.0, 12.0);
+    lay.want(3, 24.0, 0.0);
+    lay.want(4, 10.0, 0.0);
+    lay.frame();
+    assert_eq!(lay.rect(b)[1], 14.0);
+    lay.want(4, 12.0, 0.0);
+    let visits = lay.frame();
+    assert_eq!(lay.rect(b)[1], 12.0, "on the line again");
+    assert_eq!(lay.phases.moved(), [b]);
+    assert!(lay.phases.resized().is_empty(), "no size changed");
+    assert_eq!(
+        (visits.lane(MEASURE), visits.lane(PLACE)),
+        (2, 1),
+        "the child and the row: {visits:?}"
+    );
+    // 4 above the line leaves 8 below: the row grows to 32.
+    lay.want(4, 4.0, 0.0);
+    lay.frame();
+    assert_eq!((lay.rect(row)[3], lay.rect(b)[1]), (32.0, 20.0));
+}
+
+/// Fixed columns take their width, an auto column its widest cell's (each
+/// asked dry), and fraction columns split the rest by weight; rows are
+/// their tallest cell's height, with the gap between.
+#[test]
+fn a_grid_sizes_fixed_auto_and_fraction_columns() {
+    let mut lay = Lay::new(800, 600, 1.0);
+    let columns = [
+        Track::Fixed(50.0),
+        Track::Auto,
+        Track::Fraction(1),
+        Track::Fraction(2),
+    ];
+    let grid = lay.mount(None, Grid::new(columns, 4.0));
+    let cells: Vec<NodeId> = (0..7).map(|k| lay.leaf(grid, k)).collect();
+    lay.want(0, 10.0, 20.0);
+    lay.want(1, 30.0, 25.0);
+    lay.want(2, 10.0, 5.0);
+    lay.want(3, 10.0, 5.0);
+    lay.want(4, 10.0, 8.0);
+    lay.want(5, 45.0, 9.0);
+    lay.want(6, 10.0, 10.0);
+    let visits = lay.frame();
+    // 800 less 50, 45 and three gaps of 4 leave 693: 231 and 462.
+    let widths: Vec<f32> = cells.iter().map(|&cell| lay.rect(cell)[2]).collect();
+    assert_eq!(widths, [50.0, 45.0, 231.0, 462.0, 50.0, 45.0, 231.0]);
+    assert_eq!(
+        lay.offsets(&cells, false),
+        [0.0, 54.0, 103.0, 338.0, 0.0, 54.0, 103.0]
+    );
+    assert_eq!(
+        lay.offsets(&cells, true),
+        [0.0, 0.0, 0.0, 0.0, 29.0, 29.0, 29.0]
+    );
+    assert_eq!(
+        (visits.dry_runs(), visits.lane(MEASURE)),
+        (2, 8),
+        "{visits:?}"
+    );
+}
+
+/// The dry cost, named (design §8): a change in an auto cell re-runs the
+/// grid, which asks its auto cells again (O(the auto cells), not the
+/// tree), and commits the cells whose column width changed; a steady
+/// frame asks nothing.
+#[test]
+fn a_grid_asks_its_auto_cells_again_when_one_changes() {
+    let mut lay = Lay::new(800, 600, 1.0);
+    let columns = [Track::Auto, Track::Fraction(1)];
+    let grid = lay.mount(None, Grid::new(columns, 0.0));
+    let cells: Vec<NodeId> = (0..6).map(|k| lay.leaf(grid, k % 2)).collect();
+    lay.want(0, 30.0, 10.0);
+    lay.want(1, 10.0, 10.0);
+    lay.frame();
+    assert_eq!(lay.rect(cells[1])[2], 770.0);
+    lay.want(0, 40.0, 10.0);
+    let visits = lay.frame();
+    assert_eq!(
+        (lay.rect(cells[0])[2], lay.rect(cells[1])[2]),
+        (40.0, 760.0)
+    );
+    // The three auto cells in place (deepest first, before the grid), the
+    // grid, and every cell again under its column's new width: no hit.
+    assert_eq!(
+        (
+            visits.dry_runs(),
+            visits.lane(MEASURE),
+            visits.layout_hits()
+        ),
+        (3, 10, 0),
+        "{visits:?}"
+    );
+    let visits = lay.frame();
+    assert_eq!((visits.dry_runs(), visits.lane(MEASURE)), (0, 0));
+}
+
+/// Under an unbounded width a fraction column is sized as an auto one.
+#[test]
+fn a_fraction_column_under_an_unbounded_width_is_auto() {
+    let mut lay = Lay::new(800, 600, 1.0);
+    let row = lay.mount(None, Flex::row());
+    let grid = lay.mount(Some(row), Grid::new([Track::Fraction(1)], 0.0));
+    let cell = lay.leaf(grid, 0);
+    lay.want(0, 33.0, 10.0);
+    lay.frame();
+    assert_eq!(lay.rect(cell)[2], 33.0);
+    assert_eq!(lay.rect(grid)[2], 33.0);
 }

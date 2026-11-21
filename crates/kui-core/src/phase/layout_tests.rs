@@ -621,7 +621,7 @@ fn the_moves_are_complete_when_paint_starts() {
     lay.frame();
     lay.want(0, 10.0, 14.0);
     lay.phases.begin(false);
-    lay.phases.lanes(BUILD..=PLACE, false, &mut lay.delta);
+    lay.phases.lay_out(false, &mut lay.delta);
     assert_eq!(lay.phases.moved(), [below], "at the boundary");
     assert_eq!(lay.rect(below), [0.0, 14.0, 10.0, 10.0]);
     lay.phases.lanes(PAINT..=PROPS, false, &mut lay.delta);

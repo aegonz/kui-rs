@@ -14,7 +14,9 @@
 //!
 //! **The containers** are bodies written here, with no dependency:
 //! [`Flex`] (a row or a column, with flex factors, main and cross
-//! alignment and a gap), [`Stack`], [`Padding`], [`SizedBox`] and [`Align`].
+//! alignment, baselines among them, and a gap), [`Grid`] (fixed, fraction
+//! and auto columns, the auto ones sized by dry queries), [`Stack`],
+//! [`Padding`], [`SizedBox`] and [`Align`].
 //! Each commits every child once a run, and places from its own size and
 //! its children's committed sizes, never from what its measure kept.
 //! Space they split (flex shares, the free space of an alignment) is split
@@ -32,12 +34,16 @@ mod container_tests;
 #[cfg(not(all(test, loom)))]
 mod flex;
 #[cfg(not(all(test, loom)))]
+mod grid;
+#[cfg(not(all(test, loom)))]
 mod split;
 
 #[cfg(not(all(test, loom)))]
 pub use boxes::{Align, Alignment, Anchor, Insets, Padding, SizedBox, Stack, StackFit};
 #[cfg(not(all(test, loom)))]
 pub use flex::{Axis, Cross, Flex, Main, MainSize};
+#[cfg(not(all(test, loom)))]
+pub use grid::{Grid, Track};
 
 /// How a flex child takes its share of the free space.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
