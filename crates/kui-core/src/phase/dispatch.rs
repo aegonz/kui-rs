@@ -96,11 +96,20 @@
 //! inner scroller that slides under the pointer does not take it. The OS
 //! taking the pointer ([`Input::Cancel`]) sends that target a `Cancelled`
 //! wheel and drops the rest of the sequence, and so does the target's
-//! unmount (with no event); the next sequence begins afresh. A wheel click (no phase) is hit-tested, and a
-//! captor takes every wheel.
+//! unmount (with no event); the next sequence begins afresh. A wheel click
+//! (no phase) is hit-tested, and a captor takes every wheel.
+//!
+//! **The cursor.** After each dispatch that delivered input and each hover
+//! re-test, while the pointer is in the window, the captor is asked for
+//! the cursor ([`super::Body::cursor`]), then the hover target and up the
+//! chain; the first answer wins, and with none it is the default.
+//! [`Phases::take_cursor`] gives it once each time it changes, for the
+//! host. The pointer leaving the window keeps it: the host shows the
+//! window's cursor only over the window.
 //!
 //! **Cost.** A frame with no input and no deadline due dispatches nothing.
-//! Nothing here allocates once the chain, the scan's path, the focus and
+//! The cursor costs a call per node asked, at most the chain's depth, per
+//! dispatch and per re-test. Nothing here allocates once the chain, the scan's path, the focus and
 //! gesture paths and the index's stack have held as many entries as they
 //! hold now; the chain and the paths hold 64 from the start, and the stack
 //! 256.
@@ -111,7 +120,8 @@ use super::hit::{Cursor, STACK};
 use super::measure::rect_size;
 use super::{Lease, Marks, Phases, StateId, Tree};
 use crate::input::{
-    Button, Event, Handled, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp, WheelPhase,
+    Button, CursorIcon, Event, Handled, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp,
+    WheelPhase,
 };
 use crate::layout::Size;
 use crate::node::{NodeFlags, NodeId, NodeTable};
@@ -257,6 +267,10 @@ pub(super) struct InputState {
     /// A gesture's target and its ancestors, each at its origin.
     path: Vec<Hop>,
     latch: Latch,
+    /// The cursor last answered ([`Phases::take_cursor`]).
+    cursor: CursorIcon,
+    /// It changed since the last take.
+    cursor_owed: bool,
 }
 
 impl InputState {
@@ -282,6 +296,8 @@ impl InputState {
             gesture_by: None,
             path: Vec::with_capacity(DEPTH),
             latch: Latch::Open,
+            cursor: CursorIcon::Default,
+            cursor_owed: false,
         }
     }
 }
@@ -432,6 +448,18 @@ impl Phases {
         }
         pending.drain(|input, text| self.one(input, text, now));
         self.fire_due(now, now);
+        self.ask_cursor();
+    }
+
+    /// The cursor the window shows, when it changed since the last take
+    /// (see `dispatch`'s module doc).
+    pub const fn take_cursor(&mut self) -> Option<CursorIcon> {
+        if self.input.cursor_owed {
+            self.input.cursor_owed = false;
+            Some(self.input.cursor)
+        } else {
+            None
+        }
     }
 
     /// When the input needs a dispatch of its own: an armed long press's
@@ -471,6 +499,7 @@ impl Phases {
             self.hover(at, stamp, now);
         }
         self.take_asked(stamp, now);
+        self.ask_cursor();
     }
 
     /// The pointer's last position in the window, while it is inside.
@@ -1038,6 +1067,41 @@ impl Phases {
             self.deliver(hop, &Event::Enter, stamp, now, false);
         }
         std::mem::swap(&mut self.input.hover, &mut self.input.next);
+    }
+
+    /// Ask for the cursor at the pointer, while it is in the window: the
+    /// captor first, then the hover chain deepest first, the first answer
+    /// winning, and the default with none; owe it when it changed.
+    fn ask_cursor(&mut self) {
+        let Some(at) = self.input.pointer else {
+            return;
+        };
+        let captor = self.input.captor.map(|node| Hop {
+            node,
+            origin: self.origin_of(node),
+        });
+        let icon = captor
+            .iter()
+            .chain(self.input.hover.iter().rev())
+            .find_map(|&hop| self.cursor_of(hop, at))
+            .unwrap_or_default();
+        if icon != self.input.cursor {
+            self.input.cursor = icon;
+            self.input.cursor_owed = true;
+        }
+    }
+
+    /// `hop`'s answer for the cursor at `at`, in its own coordinates.
+    fn cursor_of(&self, hop: Hop, at: Point) -> Option<CursorIcon> {
+        if !self.tree.table.contains(hop.node) {
+            return None;
+        }
+        let index = hop.node.index() as usize;
+        let body = self.tree.bodies[index].as_ref()?;
+        body.cursor(
+            rect_size(&self.tree.rects[index]),
+            at.relative_to(hop.origin),
+        )
     }
 
     /// `Leave` to the whole chain, deepest first, and empty it.

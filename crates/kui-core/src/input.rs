@@ -516,6 +516,49 @@ pub enum Handled {
     Yes,
 }
 
+/// The pointer's shape over a node ([`crate::phase::Body::cursor`]), in
+/// CSS's names, as the host's cursors are.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum CursorIcon {
+    /// The arrow.
+    #[default]
+    Default,
+    /// A hand: something to click.
+    Pointer,
+    /// An I-beam: text to select.
+    Text,
+    /// A crosshair: a point to pick.
+    Crosshair,
+    /// Something to move.
+    Move,
+    /// Something to drag.
+    Grab,
+    /// Something being dragged.
+    Grabbing,
+    /// An action that is not allowed here.
+    NotAllowed,
+    /// Busy: no input taken.
+    Wait,
+    /// Busy, but still taking input.
+    Progress,
+    /// A column's edge, to resize it.
+    ColResize,
+    /// A row's edge, to resize it.
+    RowResize,
+    /// An edge that resizes east and west.
+    EwResize,
+    /// An edge that resizes north and south.
+    NsResize,
+    /// A corner that resizes north-east and south-west.
+    NeswResize,
+    /// A corner that resizes north-west and south-east.
+    NwseResize,
+    /// Something to zoom into.
+    ZoomIn,
+    /// Something to zoom out of.
+    ZoomOut,
+}
+
 /// A planted break in [`Pending`]'s coalescing (the input tests).
 #[cfg(feature = "mutants")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
