@@ -62,7 +62,8 @@
 //! [`crate::input::Pending`], is delivered at the produce point, before
 //! the frame, to each target's [`Body::event`]; a handler's writes are a
 //! lease's, so they show in the same frame. See `dispatch` for the hit
-//! rule, bubbling, hover, capture and cancel.
+//! rule, bubbling, hover, capture and cancel, and `hit` for the index a
+//! parent with many children keeps ([`Config::hit_index`]).
 //!
 //! Left to later stages: the equality skip, reconcile and memos, dry
 //! layout queries and layout rounds, records, and publish.
@@ -70,6 +71,7 @@
 mod cx;
 mod dispatch;
 mod edges;
+mod hit;
 mod measure;
 mod state;
 
@@ -83,6 +85,9 @@ pub use cx::{BuildCx, Marks, MeasureCx, PaintCx, PlaceCx, PropsCx, Rd, Semantics
 pub use dispatch::EventCx;
 #[cfg(feature = "mutants")]
 pub use edges::EdgeMutant;
+pub use hit::HitIndex;
+#[cfg(feature = "mutants")]
+pub use hit::HitMutant;
 #[cfg(feature = "mutants")]
 pub use measure::LayoutMutant;
 pub use state::{StateCx, StateId};
@@ -98,6 +103,7 @@ use crate::slots::At;
 use crate::visits::Visits;
 use cx::{Log, Queue};
 use edges::{Edges, Fwd, LANES, OVERLAY_PAINT, OVERLAY_PROPS};
+use hit::Change;
 use measure::{Entry, Layout, MAX_NESTING, Nest, rect_size};
 use state::{StateKey, States};
 
@@ -181,6 +187,8 @@ pub struct Config {
     /// this frame, or at a second Build of a node in one frame. Either
     /// way, the mark is deferred to the next frame.
     pub strict_phase_writes: bool,
+    /// When a parent indexes its children for hit tests.
+    pub hit_index: HitIndex,
 }
 
 impl Default for Config {
@@ -191,6 +199,7 @@ impl Default for Config {
             rows: 4096,
             ingest: Budget::events(4096),
             strict_phase_writes: true,
+            hit_index: HitIndex::DEFAULT,
         }
     }
 }
@@ -345,6 +354,8 @@ pub(crate) struct Tree {
     /// changes so far: the hover chain is re-tested after a change.
     restructures: u64,
     work: Work,
+    /// The hit indexes, kept from the rects and the restructures.
+    hits: hit::Hits,
     /// [`LayoutMutant::NoParentMark`] is planted.
     #[cfg(feature = "mutants")]
     no_parent_mark: bool,
@@ -399,16 +410,28 @@ impl Tree {
         self.restructures += 1;
         self.dirty_all(node, LaneBits::from_bits(0b1_1111));
         if !self.planted_no_parent_mark() {
-            self.mark_parent(parent);
+            let last = self
+                .table
+                .node(node)
+                .and_then(NodeRef::next_sibling)
+                .is_none();
+            let change = if last { Change::Append } else { Change::Other };
+            self.mark_parent(parent, change);
         }
         Ok(node)
     }
 
-    /// A child of `parent` came, went or moved: its Measure and Place run.
-    fn mark_parent(&mut self, parent: Option<NodeId>) {
+    /// A child of `parent` came, went or moved (`change`): its Measure and
+    /// Place run, and its hit index is queued for upkeep.
+    fn mark_parent(&mut self, parent: Option<NodeId>, change: Change) {
         if let Some(parent) = parent {
             dirty(&mut self.table, &mut self.work, parent, MEASURE);
             dirty(&mut self.table, &mut self.work, parent, PLACE);
+            let children = self
+                .table
+                .children(parent)
+                .map_or(0, |children| children.len());
+            self.hits.restructure(parent, children, change);
         }
     }
 
@@ -441,7 +464,7 @@ impl Tree {
         if before != after {
             self.restructures += 1;
             let parent = self.table.node(node).and_then(NodeRef::parent);
-            self.mark_parent(parent);
+            self.mark_parent(parent, Change::Other);
         }
         Ok(())
     }
@@ -488,9 +511,10 @@ impl Tree {
         for &node in gone.iter() {
             edges.unmount(&self.table, node, visits);
             self.bodies[node.index() as usize] = None;
+            self.hits.gone(node);
         }
         self.restructures += 1;
-        self.mark_parent(parent);
+        self.mark_parent(parent, Change::Other);
         Ok(count)
     }
 
@@ -685,6 +709,7 @@ impl Phases {
             deepest: 0,
             restructures: 0,
             work: Work::default(),
+            hits: hit::Hits::new(config.hit_index),
             #[cfg(feature = "mutants")]
             no_parent_mark: false,
             #[cfg(feature = "mutants")]
@@ -929,6 +954,9 @@ impl Phases {
     /// One frame. See the module doc. `full`: every node paints and
     /// writes its props (a FULL delta).
     pub fn frame(&mut self, full: bool, delta: &mut FrameDelta) -> Frame {
+        // The last frame's hit upkeep, if its present never came: its lists
+        // clear next.
+        self.keep_hits();
         self.begin(full);
         let mut shown = full;
         shown |= self.lanes(BUILD..=PLACE, full, delta);
@@ -985,6 +1013,7 @@ impl Phases {
                 entry.touched = 0;
                 entry.moved = 0;
             }
+            self.tree.hits.wrapped();
             self.number = 1;
         }
         self.layout.frame = self.number;
@@ -1520,6 +1549,16 @@ impl Lease<'_> {
         self.phases.tree.mount(parent, at, spec, Box::new(body))
     }
 
+    /// Move `node` among its siblings (a handler's bring to front); a new
+    /// order runs its parent's Measure and Place next frame.
+    ///
+    /// # Errors
+    ///
+    /// As [`NodeTable::move_to`].
+    pub fn move_to(&mut self, node: NodeId, at: At) -> Result<(), NodeError> {
+        self.phases.tree.move_to(node, at)
+    }
+
     /// Unmount `node` and its subtree; returns the count removed.
     ///
     /// # Errors
@@ -1616,6 +1655,8 @@ impl Lease<'_> {
 
 #[cfg(all(test, not(loom)))]
 mod dispatch_tests;
+#[cfg(all(test, not(loom)))]
+mod hit_tests;
 #[cfg(all(test, not(loom)))]
 mod layout_tests;
 #[cfg(all(test, not(loom)))]
