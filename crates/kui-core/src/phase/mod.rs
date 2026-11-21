@@ -57,10 +57,17 @@
 //! from the pending sources' lane summaries, for the scheduler's latch
 //! (not yet wired: every write wakes as Paint).
 //!
+//! **Input** ([`Phases::dispatch`]): the frame's input, coalesced in an
+//! [`crate::input::Pending`], is delivered at the produce point, before
+//! the frame, to each target's [`Body::event`]; a handler's writes are a
+//! lease's, so they show in the same frame. See `dispatch` for the hit
+//! rule, bubbling, hover, capture and cancel.
+//!
 //! Left to later stages: the equality skip, reconcile and memos, dry
 //! layout queries and layout rounds, records, and publish.
 
 mod cx;
+mod dispatch;
 mod edges;
 mod measure;
 mod state;
@@ -72,6 +79,7 @@ use std::collections::BinaryHeap;
 use kui_records::FrameDelta;
 
 pub use cx::{BuildCx, Marks, MeasureCx, PaintCx, PlaceCx, PropsCx, Rd, SemanticsCx};
+pub use dispatch::EventCx;
 #[cfg(feature = "mutants")]
 pub use edges::EdgeMutant;
 #[cfg(feature = "mutants")]
@@ -80,6 +88,7 @@ pub use state::{StateCx, StateId};
 
 use crate::cells::{CellId, Changes, Rows};
 use crate::inbox::{Budget, Inbox};
+use crate::input::{Event, Handled};
 use crate::layout::{Constraints, Size};
 use crate::node::{
     LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeKind, NodeRef, NodeTable, Unmounted,
@@ -246,6 +255,14 @@ pub trait Body: Any + Send + 'static {
     fn props(&mut self, rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {}
     /// Semantics: its accessibility node.
     fn semantics(&mut self, rd: &Rd<'_, lane::Semantics>, cx: &mut SemanticsCx) {}
+    /// Input: `event`, at the produce point, before the frame. A node gets
+    /// pointer events only with [`NodeFlags::POINTER`] and key events
+    /// only with [`NodeFlags::KEYS`]. An unhandled event bubbles to the
+    /// next ancestor that takes it; the writes are a lease's
+    /// ([`EventCx::update`]), so they show in this frame.
+    fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        Handled::No
+    }
 }
 
 /// A body that does nothing.
@@ -323,6 +340,9 @@ pub(crate) struct Tree {
     entries: Vec<Entry>,
     /// The deepest depth mounted so far: the log stack's size.
     deepest: u16,
+    /// Mounts, unmounts, order-changing moves and `POINTER` changes so
+    /// far: the hover chain is re-tested after a frame that changed it.
+    restructures: u64,
     work: Work,
     /// [`LayoutMutant::NoParentMark`] is planted.
     #[cfg(feature = "mutants")]
@@ -365,6 +385,7 @@ impl Tree {
         self.entries[index] = Entry::NONE;
         let depth = self.table.node(node).map_or(0, NodeRef::depth);
         self.deepest = self.deepest.max(depth);
+        self.restructures += 1;
         self.dirty_all(node, LaneBits::from_bits(0b1_1111));
         if !self.planted_no_parent_mark() {
             self.mark_parent(parent);
@@ -397,6 +418,7 @@ impl Tree {
         self.table.move_to(node, at)?;
         let after = self.table.node(node).map(NodeRef::next_sibling);
         if before != after {
+            self.restructures += 1;
             let parent = self.table.node(node).and_then(NodeRef::parent);
             self.mark_parent(parent);
         }
@@ -429,6 +451,7 @@ impl Tree {
             edges.unmount(&self.table, node, visits);
             self.bodies[node.index() as usize] = None;
         }
+        self.restructures += 1;
         self.mark_parent(parent);
         Ok(count)
     }
@@ -599,6 +622,7 @@ pub struct Phases {
     visits: Visits,
     root: NodeId,
     semantics: bool,
+    input: dispatch::InputState,
 }
 
 impl Phases {
@@ -621,6 +645,7 @@ impl Phases {
             built: Vec::with_capacity(config.nodes),
             entries: Vec::with_capacity(config.nodes),
             deepest: 0,
+            restructures: 0,
             work: Work::default(),
             #[cfg(feature = "mutants")]
             no_parent_mark: false,
@@ -655,6 +680,7 @@ impl Phases {
             visits: Visits::ZERO,
             root,
             semantics: false,
+            input: dispatch::InputState::new(),
             config,
         }
     }
@@ -1480,6 +1506,9 @@ impl Lease<'_> {
         if old.contains(NodeFlags::OVERLAY) != flags.contains(NodeFlags::OVERLAY) {
             phases.edges.reflag(&phases.tree.table, node);
         }
+        if old.contains(NodeFlags::POINTER) != flags.contains(NodeFlags::POINTER) {
+            phases.tree.restructures += 1;
+        }
         Ok(old)
     }
 
@@ -1529,6 +1558,8 @@ impl Lease<'_> {
     }
 }
 
+#[cfg(all(test, not(loom)))]
+mod dispatch_tests;
 #[cfg(all(test, not(loom)))]
 mod layout_tests;
 #[cfg(all(test, not(loom)))]

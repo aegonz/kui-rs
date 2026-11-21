@@ -10,6 +10,7 @@ use kui_counters::alloc::Snapshot;
 use kui_host::app::headless::HeadlessLoop;
 use kui_host::app::wake::WakeReason;
 use kui_host::event::WindowEvent;
+use kui_host::input::{EventTimestamp, InputEvent, Modifiers, MouseButton};
 
 use crate::{CoreWindow, Drawing, Viewport};
 
@@ -239,6 +240,21 @@ impl Harness {
     /// the clock's reading; the next step delivers it.
     pub fn pointer_move(&self, x: f32, y: f32) {
         self.driver.pointer_move(x, y);
+    }
+
+    /// Send the window a press (`pressed`) or release of the primary
+    /// button at (`x`, `y`) points, stamped with the clock's reading; the
+    /// next step delivers it.
+    pub fn pointer_button(&self, pressed: bool, x: f32, y: f32) {
+        let now = self.now();
+        self.send(WindowEvent::Input(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed,
+            modifiers: Modifiers::default(),
+            x,
+            y,
+            timestamp: EventTimestamp::new(now, now, 0),
+        }));
     }
 
     /// Send the window `event`; the next step delivers it.

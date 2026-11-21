@@ -1,0 +1,642 @@
+//! Dispatch: the hit rule (fall-through, `POINTER` blocking, roots and
+//! layers, the rect rule), bubbling, hover, capture, cancel, the swallowed
+//! up, the hover re-test, stale targets and keys.
+
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use kui_records::DeltaCapacity;
+
+use super::*;
+use crate::input::{Button, Input, Key, Modifiers, Pending, Point, Stamp, WheelPhase};
+
+type Log = Arc<Mutex<Vec<String>>>;
+
+/// A test node: its own size, its children's offsets by order, and a
+/// handler that logs every event as "name event" in the window's log.
+struct Pad {
+    name: &'static str,
+    size: Size,
+    kids: Vec<[f32; 2]>,
+    /// It handles every event but Enter and Leave.
+    handles: bool,
+    /// It captures on a down.
+    captures: bool,
+    log: Log,
+}
+
+fn short(event: &Event<'_>) -> String {
+    match *event {
+        Event::Move { at } => format!("move {} {}", at.x, at.y),
+        Event::Down { at, .. } => format!("down {} {}", at.x, at.y),
+        Event::Up { at, .. } => format!("up {} {}", at.x, at.y),
+        Event::Wheel { at, delta, .. } => format!("wheel {} at {} {}", delta.y, at.x, at.y),
+        Event::Enter => "enter".to_owned(),
+        Event::Leave => "leave".to_owned(),
+        Event::Cancel => "cancel".to_owned(),
+        Event::Key { key, text, .. } => format!("key {key:?} {text:?}"),
+    }
+}
+
+impl Body for Pad {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let mut child = cx.first_child();
+        while let Some(at) = child {
+            cx.measure(
+                at,
+                Constraints::loose(Size::new(f32::INFINITY, f32::INFINITY)),
+            );
+            child = cx.next_sibling(at);
+        }
+        self.size
+    }
+
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        let mut child = cx.first_child();
+        let mut k = 0;
+        while let Some(at) = child {
+            let [x, y] = self.kids.get(k).copied().unwrap_or([0.0; 2]);
+            cx.place(at, x, y);
+            k += 1;
+            child = cx.next_sibling(at);
+        }
+    }
+
+    fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("{} {}", self.name, short(event)));
+        if self.captures && matches!(event, Event::Down { .. }) {
+            cx.capture();
+        }
+        if self.handles && !matches!(event, Event::Enter | Event::Leave) {
+            Handled::Yes
+        } else {
+            Handled::No
+        }
+    }
+}
+
+const DELTA: DeltaCapacity = DeltaCapacity {
+    arena_bytes: 4 << 10,
+    segments: 8,
+    runs: 8,
+    edits: 8,
+    ids: 8,
+};
+
+/// A 1000 × 1000 window whose root is a [`Pad`] named "root".
+struct Win {
+    phases: Phases,
+    delta: FrameDelta,
+    pending: Pending,
+    log: Log,
+    now: Instant,
+}
+
+/// What a node is mounted as: handling, capturing, flags.
+#[derive(Clone, Copy, Default)]
+struct As {
+    flags: NodeFlags,
+    handles: bool,
+    captures: bool,
+}
+
+const PLAIN: As = As {
+    flags: NodeFlags::NONE,
+    handles: false,
+    captures: false,
+};
+const TAKES: As = As {
+    flags: NodeFlags::POINTER,
+    handles: false,
+    captures: false,
+};
+const HANDLES: As = As {
+    flags: NodeFlags::POINTER,
+    handles: true,
+    captures: false,
+};
+const CAPTURES: As = As {
+    flags: NodeFlags::POINTER,
+    handles: true,
+    captures: true,
+};
+
+impl Win {
+    fn new() -> Self {
+        let log = Log::default();
+        let config = Config {
+            cells: 64,
+            nodes: 64,
+            rows: 64,
+            ..Config::default()
+        };
+        let mut phases = Phases::new(config, || {}, Self::pad(&log, "root", 0.0, 0.0, PLAIN));
+        phases.set_viewport(1000, 1000, 1.0);
+        let mut win = Self {
+            phases,
+            delta: FrameDelta::with_capacity(DELTA),
+            pending: Pending::new(),
+            log,
+            now: Instant::now(),
+        };
+        win.frame();
+        win
+    }
+
+    fn pad(log: &Log, name: &'static str, width: f32, height: f32, how: As) -> Pad {
+        Pad {
+            name,
+            size: Size::new(width, height),
+            kids: Vec::new(),
+            handles: how.handles,
+            captures: how.captures,
+            log: Arc::clone(log),
+        }
+    }
+
+    fn root(&self) -> NodeId {
+        self.phases.root()
+    }
+
+    /// Mount a [`Pad`] under `parent` at `[x, y, width, height]`.
+    fn add(&mut self, parent: NodeId, name: &'static str, rect: [f32; 4], how: As) -> NodeId {
+        let pad = Self::pad(&self.log, name, rect[2], rect[3], how);
+        let mut lease = self.phases.lease();
+        let spec = MountSpec {
+            flags: how.flags,
+            ..MountSpec::new(NodeKind::new(1))
+        };
+        let node = lease.mount(Some(parent), At::End, spec, pad).unwrap();
+        lease
+            .body_mut::<Pad>(parent)
+            .unwrap()
+            .kids
+            .push([rect[0], rect[1]]);
+        node
+    }
+
+    /// Mount another root.
+    fn add_root(&mut self, name: &'static str, how: As) -> NodeId {
+        let pad = Self::pad(&self.log, name, 0.0, 0.0, how);
+        let spec = MountSpec {
+            flags: how.flags,
+            ..MountSpec::new(NodeKind::new(1))
+        };
+        self.phases.lease().mount(None, At::End, spec, pad).unwrap()
+    }
+
+    fn frame(&mut self) {
+        self.phases.frame(false, &mut self.delta);
+        self.delta.reset();
+    }
+
+    /// Dispatch `inputs`; returns the log since the last call.
+    fn send(&mut self, inputs: &[Input]) -> Vec<String> {
+        for &input in inputs {
+            self.pending.push(input);
+        }
+        self.phases.dispatch(&mut self.pending, self.now);
+        self.take()
+    }
+
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.log.lock().unwrap())
+    }
+
+    /// The log's lines that mention `what`.
+    fn only(log: &[String], what: &str) -> Vec<String> {
+        log.iter()
+            .filter(|line| line.contains(what))
+            .cloned()
+            .collect()
+    }
+}
+
+fn stamp() -> Stamp {
+    Stamp::at(Instant::now())
+}
+
+fn mv(x: f32, y: f32) -> Input {
+    Input::Move {
+        at: Point::new(x, y),
+        stamp: stamp(),
+    }
+}
+
+fn down(x: f32, y: f32) -> Input {
+    Input::Down {
+        button: Button::Primary,
+        at: Point::new(x, y),
+        modifiers: Modifiers::NONE,
+        stamp: stamp(),
+    }
+}
+
+fn up(x: f32, y: f32) -> Input {
+    Input::Up {
+        button: Button::Primary,
+        at: Point::new(x, y),
+        modifiers: Modifiers::NONE,
+        stamp: stamp(),
+    }
+}
+
+fn wheel(dy: f32) -> Input {
+    Input::Wheel {
+        delta: Point::new(0.0, dy),
+        phase: WheelPhase::None,
+        stamp: stamp(),
+    }
+}
+
+/// A foreground child without `POINTER` (a border over a button, and its
+/// ring) blocks nothing: the hit falls through to the button below it.
+/// Control: the same border with `POINTER` takes the hit.
+#[test]
+fn a_hit_falls_through_a_border_without_pointer() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.add(root, "button", [10.0, 10.0, 100.0, 50.0], HANDLES);
+    let border = w.add(root, "border", [0.0, 0.0, 200.0, 200.0], PLAIN);
+    w.add(border, "ring", [5.0, 5.0, 190.0, 190.0], PLAIN);
+    w.frame();
+    assert_eq!(
+        w.send(&[down(20.0, 20.0), up(20.0, 20.0)]),
+        ["button enter", "button down 10 10", "button up 10 10"]
+    );
+    w.phases
+        .lease()
+        .set_flags(border, NodeFlags::POINTER)
+        .unwrap();
+    let log = w.send(&[down(20.0, 20.0)]);
+    assert_eq!(Win::only(&log, "down"), ["border down 20 20"]);
+}
+
+/// A panel with `POINTER` over a button blocks it although it handles
+/// nothing: the down bubbles to the panel's ancestors, not to the button
+/// below. Control: without `POINTER` the panel passes the down.
+#[test]
+fn a_pointer_panel_blocks_the_button_under_it() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.add(root, "button", [10.0, 10.0, 100.0, 50.0], HANDLES);
+    let panel = w.add(root, "panel", [0.0, 0.0, 300.0, 300.0], TAKES);
+    w.frame();
+    assert_eq!(
+        w.send(&[down(20.0, 20.0), up(20.0, 20.0)]),
+        ["panel enter", "panel down 20 20", "panel up 20 20"]
+    );
+    w.phases.lease().set_flags(panel, NodeFlags::NONE).unwrap();
+    let log = w.send(&[down(20.0, 20.0)]);
+    assert_eq!(Win::only(&log, "down"), ["button down 10 10"]);
+}
+
+/// A second root (a tooltip's) fills the viewport, but with a small child
+/// it passes a click elsewhere to the first root. Control: a second root
+/// with `POINTER` blocks the window.
+#[test]
+fn a_second_root_passes_a_click_to_the_first() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.add(root, "button", [10.0, 10.0, 100.0, 50.0], HANDLES);
+    let tip = w.add_root("tip", PLAIN);
+    w.add(tip, "tipkid", [500.0, 500.0, 10.0, 10.0], HANDLES);
+    w.frame();
+    let log = w.send(&[down(20.0, 20.0), up(20.0, 20.0), down(505.0, 505.0)]);
+    assert_eq!(
+        Win::only(&log, "down"),
+        ["button down 10 10", "tipkid down 5 5"]
+    );
+    w.send(&[up(505.0, 505.0)]);
+    w.phases.lease().set_flags(tip, NodeFlags::POINTER).unwrap();
+    let log = w.send(&[down(20.0, 20.0)]);
+    assert_eq!(Win::only(&log, "down"), ["tip down 20 20"]);
+}
+
+/// `OVERLAY` roots are tried first, last to first, then the others: an
+/// overlay root mounted before a plain one still takes the hit first.
+#[test]
+fn overlay_roots_are_hit_first() {
+    let mut w = Win::new();
+    let overlay = w.add_root(
+        "overlay",
+        As {
+            flags: NodeFlags::OVERLAY,
+            ..PLAIN
+        },
+    );
+    w.add(overlay, "menu", [0.0, 0.0, 50.0, 50.0], HANDLES);
+    let later = w.add_root("later", PLAIN);
+    w.add(later, "card", [0.0, 0.0, 50.0, 50.0], HANDLES);
+    w.frame();
+    let log = w.send(&[down(10.0, 10.0)]);
+    assert_eq!(Win::only(&log, "down"), ["menu down 10 10"]);
+    let log = w.send(&[up(10.0, 10.0), down(60.0, 60.0)]);
+    assert!(Win::only(&log, "down").is_empty(), "{log:?}");
+}
+
+/// A hit takes only nodes whose rect holds it, and so does their subtree:
+/// a child overflowing its parent takes none there, and an unmeasured
+/// (size 0) node takes none.
+#[test]
+fn the_rect_rule_bounds_hits() {
+    let mut w = Win::new();
+    let root = w.root();
+    let parent = w.add(root, "parent", [0.0, 0.0, 100.0, 100.0], TAKES);
+    let over = w.add(parent, "over", [50.0, 0.0, 100.0, 50.0], TAKES);
+    let none = w.add(root, "none", [400.0, 400.0, 0.0, 0.0], TAKES);
+    w.frame();
+    assert_eq!(w.phases.hit(Point::new(75.0, 25.0)), Some(over));
+    assert_eq!(w.phases.hit(Point::new(125.0, 25.0)), None, "overflow");
+    assert_eq!(w.phases.hit(Point::new(400.0, 400.0)), None);
+    assert_ne!(w.phases.hit(Point::new(400.0, 400.0)), Some(none));
+    assert_eq!(w.phases.hit(Point::new(100.0, 50.0)), None, "half open");
+}
+
+/// An unhandled event bubbles up the chain until a node handles it; a
+/// handled one stops.
+#[test]
+fn an_unhandled_event_bubbles_up_the_chain() {
+    let mut w = Win::new();
+    let root = w.root();
+    let card = w.add(root, "card", [100.0, 100.0, 200.0, 200.0], HANDLES);
+    let label = w.add(card, "label", [10.0, 10.0, 50.0, 20.0], TAKES);
+    w.frame();
+    assert_eq!(
+        w.send(&[down(115.0, 115.0)]),
+        [
+            "card enter",
+            "label enter",
+            "label down 5 5",
+            "card down 15 15"
+        ]
+    );
+    w.send(&[up(115.0, 115.0)]);
+    w.phases.lease().body_mut::<Pad>(label).unwrap().handles = true;
+    assert_eq!(w.send(&[down(115.0, 115.0)]), ["label down 5 5"]);
+}
+
+/// Hover: the nodes leaving the chain get Leave deepest first, those
+/// joining get Enter shallowest first; the pointer leaving the window
+/// sends Leave to the whole chain.
+#[test]
+fn hover_sends_leave_then_enter_in_depth_order() {
+    let mut w = Win::new();
+    let root = w.root();
+    let a = w.add(root, "a", [0.0, 0.0, 500.0, 500.0], TAKES);
+    let b = w.add(a, "b", [10.0, 10.0, 200.0, 200.0], TAKES);
+    w.add(b, "c", [10.0, 10.0, 50.0, 50.0], TAKES);
+    w.add(a, "d", [300.0, 300.0, 100.0, 100.0], HANDLES);
+    w.frame();
+    assert_eq!(
+        w.send(&[mv(25.0, 25.0)]),
+        [
+            "a enter",
+            "b enter",
+            "c enter",
+            "c move 5 5",
+            "b move 15 15",
+            "a move 25 25"
+        ]
+    );
+    assert_eq!(
+        w.send(&[mv(350.0, 350.0)]),
+        ["c leave", "b leave", "d enter", "d move 50 50"]
+    );
+    assert_eq!(
+        w.send(&[Input::Leave { stamp: stamp() }]),
+        ["d leave", "a leave"]
+    );
+    assert_eq!(w.phases.hovered().count(), 0);
+    assert_eq!(w.phases.pointer(), None);
+}
+
+/// A captor gets the moves and the up outside its rect, in its own
+/// coordinates, with no hit test and the hover frozen; the last up ends the
+/// capture and re-tests the hover.
+#[test]
+fn a_captor_gets_moves_and_the_up_outside_its_rect() {
+    let mut w = Win::new();
+    let root = w.root();
+    let knob = w.add(root, "knob", [100.0, 100.0, 50.0, 50.0], CAPTURES);
+    w.add(root, "other", [400.0, 400.0, 50.0, 50.0], HANDLES);
+    w.frame();
+    assert_eq!(
+        w.send(&[down(110.0, 110.0)]),
+        ["knob enter", "knob down 10 10"]
+    );
+    assert_eq!(w.phases.captor(), Some(knob));
+    let tests = w.phases.visits().hit_tests();
+    assert_eq!(w.send(&[mv(420.0, 420.0)]), ["knob move 320 320"]);
+    assert_eq!(w.phases.visits().hit_tests(), tests, "no hit test");
+    assert_eq!(
+        w.send(&[up(420.0, 420.0)]),
+        ["knob up 320 320", "knob leave", "other enter"]
+    );
+    assert_eq!(w.phases.captor(), None);
+}
+
+/// The OS taking the pointer cancels the capture: Cancel to the captor,
+/// and the later up is swallowed. A new press works.
+#[test]
+fn capture_loss_cancels_and_swallows_the_up() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.add(root, "card", [0.0, 0.0, 300.0, 300.0], HANDLES);
+    let knob = w.add(root, "knob", [100.0, 100.0, 50.0, 50.0], CAPTURES);
+    w.frame();
+    w.send(&[down(110.0, 110.0)]);
+    assert_eq!(w.phases.captor(), Some(knob));
+    assert_eq!(w.send(&[Input::Cancel { stamp: stamp() }]), ["knob cancel"]);
+    assert_eq!(w.phases.captor(), None);
+    let log = w.send(&[mv(120.0, 120.0), up(120.0, 120.0)]);
+    assert!(Win::only(&log, "up").is_empty(), "swallowed: {log:?}");
+    let log = w.send(&[down(120.0, 120.0)]);
+    assert_eq!(Win::only(&log, "down"), ["knob down 20 20"]);
+}
+
+/// The window losing key focus with a button down cancels the press, to
+/// the node that handled it when nothing captured; with no button down it
+/// does nothing.
+#[test]
+fn focus_loss_with_a_button_down_cancels() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.add(root, "button", [0.0, 0.0, 100.0, 100.0], HANDLES);
+    w.frame();
+    assert!(w.send(&[Input::Blur { stamp: stamp() }]).is_empty());
+    w.send(&[down(10.0, 10.0)]);
+    assert_eq!(w.send(&[Input::Blur { stamp: stamp() }]), ["button cancel"]);
+    assert!(w.send(&[up(10.0, 10.0)]).is_empty(), "swallowed");
+}
+
+/// The hover chain is re-tested once after a frame that moved what is
+/// under the pointer; a frame that changes nothing re-tests nothing.
+#[test]
+fn a_layout_move_re_tests_the_hover() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.add(root, "back", [0.0, 0.0, 1000.0, 1000.0], TAKES);
+    w.add(root, "chip", [100.0, 100.0, 50.0, 50.0], TAKES);
+    w.frame();
+    w.send(&[mv(110.0, 110.0)]);
+    w.phases.rehover(w.now);
+    let tests = w.phases.visits().hit_tests();
+    w.frame();
+    w.phases.rehover(w.now);
+    assert_eq!(w.phases.visits().hit_tests(), tests, "nothing changed");
+    {
+        let mut lease = w.phases.lease();
+        lease.body_mut::<Pad>(root).unwrap().kids[1] = [300.0, 300.0];
+        lease.dirty(root, LaneBits::from_bits(1 << PLACE));
+    }
+    w.frame();
+    w.phases.rehover(w.now);
+    assert_eq!(w.take(), ["chip leave", "back enter"]);
+    w.phases.rehover(w.now);
+    assert_eq!(
+        w.phases.visits().hit_tests(),
+        tests + 1,
+        "one re-test for the frame"
+    );
+}
+
+/// No re-test while a captor holds the pointer: the hover stays frozen
+/// until the capture ends.
+#[test]
+fn no_re_test_during_capture() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.add(root, "knob", [100.0, 100.0, 50.0, 50.0], CAPTURES);
+    w.frame();
+    w.send(&[down(110.0, 110.0)]);
+    {
+        let mut lease = w.phases.lease();
+        lease.body_mut::<Pad>(root).unwrap().kids[0] = [300.0, 300.0];
+        lease.dirty(root, LaneBits::from_bits(1 << PLACE));
+    }
+    w.frame();
+    let tests = w.phases.visits().hit_tests();
+    w.phases.rehover(w.now);
+    assert_eq!(w.phases.visits().hit_tests(), tests);
+    assert!(w.take().is_empty());
+    assert_eq!(
+        w.send(&[up(110.0, 110.0)]),
+        ["knob up -190 -190", "knob leave"]
+    );
+}
+
+/// A press whose target unmounts before its up is cancelled, and the up
+/// is swallowed: nothing under the pointer gets it.
+#[test]
+fn a_press_whose_target_unmounts_is_cancelled() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.add(root, "card", [0.0, 0.0, 300.0, 300.0], HANDLES);
+    let row = w.add(root, "row", [0.0, 0.0, 300.0, 50.0], HANDLES);
+    w.frame();
+    w.send(&[down(10.0, 10.0)]);
+    w.phases.lease().unmount(row).unwrap();
+    let log = w.send(&[up(10.0, 10.0)]);
+    assert!(Win::only(&log, "up").is_empty(), "swallowed: {log:?}");
+}
+
+/// A stale id on the hover chain reaches nothing, even when its slot
+/// holds a new node.
+#[test]
+fn a_stale_hover_target_reaches_nothing() {
+    let mut w = Win::new();
+    let root = w.root();
+    let old = w.add(root, "old", [0.0, 0.0, 100.0, 100.0], TAKES);
+    w.frame();
+    w.send(&[mv(10.0, 10.0)]);
+    w.phases.lease().unmount(old).unwrap();
+    w.phases.lease().body_mut::<Pad>(root).unwrap().kids.clear();
+    let new = w.add(root, "new", [500.0, 500.0, 100.0, 100.0], TAKES);
+    assert_eq!(new.index(), old.index(), "the slot is reused");
+    w.frame();
+    assert!(w.send(&[mv(900.0, 900.0)]).is_empty());
+}
+
+/// With no focus, a key goes to the last root with `KEYS`: a tooltip root
+/// without it does not silence the main root, and a modal root with it
+/// takes the key.
+#[test]
+fn a_key_goes_to_the_last_root_with_keys() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.phases.lease().set_flags(root, NodeFlags::KEYS).unwrap();
+    let tip = w.add_root("tip", PLAIN);
+    w.frame();
+    let mut pending = Pending::new();
+    let key = |pending: &mut Pending| {
+        let text = pending.text("a");
+        pending.push(Input::Key {
+            key: Key::Character('a'),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+            text,
+            stamp: stamp(),
+        });
+    };
+    key(&mut pending);
+    w.phases.dispatch(&mut pending, w.now);
+    assert_eq!(w.take(), [r#"root key Character('a') "a""#]);
+    w.phases.lease().set_flags(tip, NodeFlags::KEYS).unwrap();
+    key(&mut pending);
+    w.phases.dispatch(&mut pending, w.now);
+    assert_eq!(w.take(), [r#"tip key Character('a') "a""#]);
+}
+
+/// Between barriers a dispatch delivers one move and one wheel sum, the
+/// wheel at the newest position; an empty queue costs nothing.
+#[test]
+fn a_span_dispatches_one_move_and_one_wheel() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.add(root, "list", [0.0, 0.0, 500.0, 500.0], HANDLES);
+    w.frame();
+    let before = w.phases.visits();
+    w.phases.dispatch(&mut w.pending, w.now);
+    assert_eq!(w.phases.visits(), before, "nothing waiting, nothing done");
+    let log = w.send(&[
+        mv(10.0, 10.0),
+        wheel(1.0),
+        mv(20.0, 20.0),
+        wheel(2.0),
+        mv(30.0, 30.0),
+    ]);
+    assert_eq!(
+        log,
+        ["list enter", "list move 30 30", "list wheel 3 at 30 30"]
+    );
+    let step = w.phases.visits().since(before);
+    assert_eq!((step.dispatches(), step.hit_tests()), (2, 2));
+    assert_eq!(step.total(), 0, "input is counted apart");
+}
+
+/// A `POINTER` node under a nested `OVERLAY` node stops a debug build at
+/// its hit.
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "a hit under a nested OVERLAY node")]
+fn pointer_under_a_nested_overlay_stops_a_debug_build() {
+    let mut w = Win::new();
+    let root = w.root();
+    let crosshair = w.add(
+        root,
+        "crosshair",
+        [0.0, 0.0, 100.0, 100.0],
+        As {
+            flags: NodeFlags::OVERLAY,
+            ..PLAIN
+        },
+    );
+    w.add(crosshair, "dot", [0.0, 0.0, 10.0, 10.0], TAKES);
+    w.frame();
+    w.phases.hit(Point::new(5.0, 5.0));
+}

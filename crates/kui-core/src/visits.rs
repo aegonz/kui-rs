@@ -10,8 +10,10 @@
 //! Beside them, outside [`Visits::total`]: the read edges written or
 //! removed (`edge_writes`, 0 on a frame whose readers read what they read
 //! before), the reverse entries walked by propagation (`edges_walked`),
-//! and layout's per-child costs: the commits a child's committed entry
-//! answered (`layout_hits`) and the children placed (`placements`).
+//! layout's per-child costs: the commits a child's committed entry
+//! answered (`layout_hits`) and the children placed (`placements`), and
+//! input's: the inputs dispatched (`dispatches`), the hit tests run
+//! (`hit_tests`) and the nodes they tested (`hit_nodes`).
 
 #![forbid(unsafe_code)]
 
@@ -30,6 +32,9 @@ pub struct Visits {
     edges_walked: u64,
     layout_hits: u64,
     placements: u64,
+    dispatches: u64,
+    hit_tests: u64,
+    hit_nodes: u64,
 }
 
 impl Visits {
@@ -42,6 +47,9 @@ impl Visits {
         edges_walked: 0,
         layout_hits: 0,
         placements: 0,
+        dispatches: 0,
+        hit_tests: 0,
+        hit_nodes: 0,
     };
 
     /// One node visited for lane `lane`: bit `lane` of [`LaneBits`]. A
@@ -97,6 +105,39 @@ impl Visits {
     #[inline]
     pub const fn placement(&mut self) {
         self.placements += 1;
+    }
+
+    /// One input dispatched.
+    #[inline]
+    pub const fn dispatch(&mut self) {
+        self.dispatches += 1;
+    }
+
+    /// One hit test.
+    #[inline]
+    pub const fn hit_test(&mut self) {
+        self.hit_tests += 1;
+    }
+
+    /// One node a hit test tested.
+    #[inline]
+    pub const fn hit_node(&mut self) {
+        self.hit_nodes += 1;
+    }
+
+    /// Inputs dispatched (not in [`Self::total`]).
+    pub const fn dispatches(&self) -> u64 {
+        self.dispatches
+    }
+
+    /// Hit tests run (not in [`Self::total`]).
+    pub const fn hit_tests(&self) -> u64 {
+        self.hit_tests
+    }
+
+    /// Nodes the hit tests tested (not in [`Self::total`]).
+    pub const fn hit_nodes(&self) -> u64 {
+        self.hit_nodes
     }
 
     /// Commits answered by a committed entry (not in [`Self::total`]).
@@ -155,6 +196,9 @@ impl Visits {
             edges_walked: self.edges_walked - before.edges_walked,
             layout_hits: self.layout_hits - before.layout_hits,
             placements: self.placements - before.placements,
+            dispatches: self.dispatches - before.dispatches,
+            hit_tests: self.hit_tests - before.hit_tests,
+            hit_nodes: self.hit_nodes - before.hit_nodes,
         }
     }
 
@@ -169,6 +213,9 @@ impl Visits {
             edges_walked: self.edges_walked + other.edges_walked,
             layout_hits: self.layout_hits + other.layout_hits,
             placements: self.placements + other.placements,
+            dispatches: self.dispatches + other.dispatches,
+            hit_tests: self.hit_tests + other.hit_tests,
+            hit_nodes: self.hit_nodes + other.hit_nodes,
         }
     }
 }
@@ -197,10 +244,18 @@ mod tests {
         visits.placement();
         visits.placement();
         assert_eq!((visits.layout_hits(), visits.placements()), (1, 2));
+        visits.dispatch();
+        visits.hit_test();
+        visits.hit_node();
+        visits.hit_node();
+        assert_eq!(
+            (visits.dispatches(), visits.hit_tests(), visits.hit_nodes()),
+            (1, 1, 2)
+        );
         assert_eq!(
             visits.total(),
             8,
-            "edges and layout's per-child costs are counted apart"
+            "edges, layout's per-child costs and input's are counted apart"
         );
         let before = visits;
         visits.node(3);
