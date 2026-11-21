@@ -81,7 +81,17 @@
 //! a lease ([`Lease::fire`]). **States** read in a phase are
 //! [`crate::state!`] structs, whose fields are all cells (F-S0-2).
 //!
-//! Left to later stages: memos, records, and publish.
+//! **Memos** ([`Memo`]): values derived from cells, made with a state
+//! ([`StateCx::memo`]) and read with [`Rd::memo`]. Propagation pushes
+//! marks through them and computes nothing: a changed input makes a memo
+//! stale and its readers check-dirty, a lane bit with a check flag beside
+//! it. A check-dirty node, when popped, validates the memos it read in
+//! that lane and runs only if one changed; a recompute equal to the last
+//! value keeps it (backdating), so its readers do not run. Check dirt on a
+//! lane already run is validated at the boundary, and deferred only if a
+//! memo changed. See `memo`.
+//!
+//! Left to later stages: records and publish.
 
 mod action;
 mod cx;
@@ -89,6 +99,7 @@ mod dispatch;
 mod edges;
 mod hit;
 mod measure;
+mod memo;
 mod reconcile;
 mod state;
 
@@ -108,6 +119,9 @@ pub use hit::HitIndex;
 pub use hit::HitMutant;
 #[cfg(feature = "mutants")]
 pub use measure::LayoutMutant;
+pub use memo::Memo;
+#[cfg(feature = "mutants")]
+pub use memo::MemoMutant;
 #[cfg(feature = "mutants")]
 pub use reconcile::ReconcileMutant;
 pub use reconcile::{AlwaysRebuild, Kids};
@@ -125,9 +139,10 @@ use crate::node::{
 use crate::slots::At;
 use crate::visits::Visits;
 use cx::{Log, Queue};
-use edges::{Edges, Fwd, LANES, OVERLAY_PAINT, OVERLAY_PROPS};
+use edges::{Edges, Fwd, LANES, OVERLAY_PAINT, OVERLAY_PROPS, Reader};
 use hit::Change;
 use measure::{Dry, Entry, Layout, MAX_NESTING, Nest, rect_size};
+use memo::{CHECK, Env, Memos, STALE};
 use state::{StateKey, States};
 
 /// The lanes, as types: a reader's lane is its [`Rd`]'s.
@@ -170,7 +185,7 @@ pub mod lane {
         Props = 4;
         /// Its accessibility node.
         Semantics = 5;
-        /// A memo's inputs (no node runs it; memos come later).
+        /// A memo's compute: its reads are its inputs, and no node runs it.
         Memo = 6;
     }
 
@@ -212,6 +227,11 @@ pub struct Config {
     pub strict_phase_writes: bool,
     /// When a parent indexes its children for hit tests.
     pub hit_index: HitIndex,
+    /// Compute each clean memo again on each validation and stop at a
+    /// result unequal to its value: an input changed unmarked, or a
+    /// recompute was kept as equal when it was not (a test aid; each read
+    /// of a memo costs its compute).
+    pub recheck_memos: bool,
 }
 
 impl Default for Config {
@@ -223,6 +243,7 @@ impl Default for Config {
             ingest: Budget::events(4096),
             strict_phase_writes: true,
             hit_index: HitIndex::DEFAULT,
+            recheck_memos: false,
         }
     }
 }
@@ -346,8 +367,10 @@ pub struct Frame {
 }
 
 /// The lanes' work lists: a lane's bit is set on a node exactly while the
-/// node is in its list. Beside them, each node's `dry_used` bit: a dry
-/// run measured it, so a Measure mark on it marks its parent too.
+/// node is in its list. A listed lane with its check flag set is
+/// check-dirty: only memos it read were flagged. Beside them, each node's
+/// `dry_used` bit: a dry run measured it, so a Measure mark on it marks
+/// its parent too.
 #[derive(Debug, Default)]
 struct Work {
     build: BinaryHeap<Reverse<(u16, NodeId)>>,
@@ -358,6 +381,8 @@ struct Work {
     /// [`LayoutMutant::NoDryWalk`] is planted.
     #[cfg(feature = "mutants")]
     no_dry_walk: bool,
+    /// Each node's check flags, by index, a bit per lane.
+    check: Vec<u8>,
 }
 
 impl Work {
@@ -385,6 +410,35 @@ impl Work {
             MEASURE => self.measure.is_empty(),
             PLACE => self.place.is_empty(),
             _ => self.flat[(lane - PAINT) as usize].is_empty(),
+        }
+    }
+
+    /// Whether `node`'s `lane` is check-dirty (when listed).
+    fn checked(&self, node: NodeId, lane: u8) -> bool {
+        self.check
+            .get(node.index() as usize)
+            .is_some_and(|&bits| bits & (1 << lane) != 0)
+    }
+
+    fn set_check(&mut self, node: NodeId, lane: u8) {
+        let at = node.index() as usize;
+        if self.check.len() <= at {
+            self.check.resize(at + 1, 0);
+        }
+        self.check[at] |= 1 << lane;
+    }
+
+    /// `node`'s `lane` is definite: it runs when popped.
+    fn clear_check(&mut self, node: NodeId, lane: u8) {
+        if let Some(bits) = self.check.get_mut(node.index() as usize) {
+            *bits &= !(1 << lane);
+        }
+    }
+
+    /// A node mounts in the slot: no flag of the last one's stays.
+    fn reset_check(&mut self, node: NodeId) {
+        if let Some(bits) = self.check.get_mut(node.index() as usize) {
+            *bits = 0;
         }
     }
 }
@@ -443,11 +497,12 @@ const fn hit_flags_changed(old: NodeFlags, new: NodeFlags) -> bool {
     (old.bits() ^ new.bits()) & hit != 0
 }
 
-/// Set `lane`'s bit on `node` and list it, unless it is set. A Measure
-/// mark on a node a dry run measured walks up: each such node's bit is
-/// cleared and its parent's Measure marked, while the bit is set (dry
-/// query rule 2). A retired id marks nothing and walks nothing: its slot's
-/// bit belongs to the node mounted there since.
+/// Set `lane`'s bit on `node` and list it, unless it is set; either way
+/// the lane is definite (its check flag cleared). A Measure mark on a node
+/// a dry run measured walks up: each such node's bit is cleared and its
+/// parent's Measure marked, while the bit is set (dry query rule 2). A
+/// retired id marks nothing and walks nothing: its slot's bit belongs to
+/// the node mounted there since.
 fn dirty(table: &mut NodeTable, work: &mut Work, node: NodeId, lane: u8) {
     if mark(table, work, node, lane)
         && lane == MEASURE
@@ -472,8 +527,9 @@ fn walk_dry(table: &mut NodeTable, work: &mut Work, node: NodeId) {
     }
 }
 
-/// Set `lane`'s bit on `node` and list it, unless it is set; returns
-/// whether `node` is mounted. Always inline: a mark makes no call it did
+/// Set `lane`'s bit on `node` and list it, unless it is set, and make the
+/// lane definite (its check flag cleared); returns whether `node` is
+/// mounted. Always inline: a mark makes no call it did
 /// not make before the rule 2 walk.
 #[allow(clippy::inline_always)]
 #[inline(always)]
@@ -487,6 +543,7 @@ fn mark(table: &mut NodeTable, work: &mut Work, node: NodeId, lane: u8) -> bool 
         lanes.insert(bit);
         work.push(lane, depth, node);
     }
+    work.clear_check(node, lane);
     true
 }
 
@@ -498,6 +555,29 @@ const fn walks_no_further(work: &Work) -> bool {
 #[cfg(not(feature = "mutants"))]
 const fn walks_no_further(_work: &Work) -> bool {
     false
+}
+
+/// Make `node`'s `lane` check-dirty: set its bit, list it and set its
+/// check flag, unless the lane is listed already (definite or checked). A
+/// Measure mark walks up from a node a dry run measured as [`dirty`]'s
+/// does: the memo may change its answer.
+fn check_mark(table: &mut NodeTable, work: &mut Work, node: NodeId, lane: u8) {
+    let Some(depth) = table.node(node).map(|node| node.depth()) else {
+        return;
+    };
+    let bit = LaneBits::from_bits(1 << lane);
+    let lanes = table.lanes_mut(node).expect("a mounted node");
+    if !lanes.contains(bit) {
+        lanes.insert(bit);
+        work.push(lane, depth, node);
+        work.set_check(node, lane);
+    }
+    if lane == MEASURE
+        && work.dry_used.get(node.index() as usize) == Some(&true)
+        && !walks_no_further(work)
+    {
+        walk_dry(table, work, node);
+    }
 }
 
 impl Tree {
@@ -528,6 +608,7 @@ impl Tree {
         let depth = self.table.node(node).map_or(0, NodeRef::depth);
         self.deepest = self.deepest.max(depth);
         self.restructures += 1;
+        self.work.reset_check(node);
         self.dirty_all(node, LaneBits::from_bits(0b1_1111));
         if !self.planted_no_parent_mark() {
             let last = self
@@ -790,6 +871,7 @@ pub struct Phases {
     tree: Tree,
     edges: Edges,
     states: States,
+    memos: Memos,
     inboxes: Inboxes,
     queue: Queue,
     marks: Marks,
@@ -863,6 +945,7 @@ impl Phases {
             tree,
             edges: Edges::new(config.nodes, capacity),
             states: States::new(cells),
+            memos: Memos::new(config.recheck_memos),
             inboxes: Inboxes {
                 by_id: vec![u32::MAX; capacity],
                 ..Inboxes::default()
@@ -926,6 +1009,17 @@ impl Phases {
         self.semantics = on;
     }
 
+    /// Turn [`Config::recheck_memos`] on or off.
+    pub const fn set_recheck_memos(&mut self, on: bool) {
+        self.config.recheck_memos = on;
+        self.memos.set_recheck(on);
+    }
+
+    /// Memo `memo`'s reads, in order, as source ids (as [`Self::reads`]).
+    pub fn memo_reads<T>(&self, memo: &Memo<T>) -> impl Iterator<Item = u32> + '_ {
+        self.edges.memo_fwd(memo.key()).iter().map(|fwd| fwd.src)
+    }
+
     /// `node`'s reads in lane `lane`, in order, as source ids: a cell's
     /// `CellId` index, or a local's [`crate::cells::Local::src`].
     pub fn reads(&self, node: NodeId, lane: u8) -> impl Iterator<Item = u32> + '_ {
@@ -956,6 +1050,12 @@ impl Phases {
     #[cfg(feature = "mutants")]
     pub const fn plant_edges(&mut self, mutant: EdgeMutant) {
         self.edges.plant(mutant);
+    }
+
+    /// Plant `mutant` on the memos (the oracle's tests).
+    #[cfg(feature = "mutants")]
+    pub const fn plant_memos(&mut self, mutant: MemoMutant) {
+        self.memos.plant(mutant);
     }
 
     /// Plant `mutant` on layout (the oracle's tests).
@@ -1104,6 +1204,7 @@ impl Phases {
             self.boundary(SEMANTICS);
         } else {
             while let Some(node) = self.tree.work.pop(SEMANTICS) {
+                self.tree.work.clear_check(node, SEMANTICS);
                 if let Some(lanes) = self.tree.table.lanes_mut(node) {
                     lanes.remove(LaneBits::from_bits(1 << SEMANTICS));
                 }
@@ -1264,8 +1365,12 @@ impl Phases {
         inboxes.due.clear();
     }
 
-    /// Mark the readers of every marked source. During lane `current`'s
-    /// boundary, a reader in a lane already run is deferred.
+    /// Mark the readers of every marked source: a node's lane dirty, a
+    /// memo Stale; then each newly flagged memo's readers, a node's lane
+    /// check-dirty and a memo Check, until none is new. During lane
+    /// `current`'s boundary, a reader in a lane already run is deferred,
+    /// and check dirt there is validated first, and deferred only if a
+    /// memo it read changed.
     fn propagate(&mut self, current: Option<u8>) {
         if self.marks.srcs().is_empty() {
             return;
@@ -1279,6 +1384,7 @@ impl Phases {
             marks,
             edges,
             tree,
+            memos,
             visits,
             deferred,
             config,
@@ -1286,24 +1392,136 @@ impl Phases {
             layout,
             ..
         } = self;
+        let strict = cfg!(debug_assertions) && config.strict_phase_writes;
         let Tree { table, work, .. } = tree;
         for &src in marks.srcs() {
-            edges.walk(table, src, *pass, visits, |table, node, lane| match current {
-                Some(current) if lane <= current => {
-                    assert!(
-                        !(cfg!(debug_assertions) && config.strict_phase_writes),
-                        "a {} write marked {} of {node:?}, whose pass is over this frame; it runs \
-                         next frame (Config::strict_phase_writes)",
-                        lane::NAMES[current as usize],
-                        lane::NAMES[lane as usize],
-                    );
-                    layout.deferred_measure |= lane == MEASURE;
-                    deferred.push((node, lane));
-                }
-                _ => dirty(table, work, node, lane),
+            edges.walk(table, src, *pass, visits, |table, reader| match reader {
+                Reader::Node(node, lane) => match current {
+                    Some(current) if lane <= current => {
+                        assert!(
+                            !strict,
+                            "a {} write marked {} of {node:?}, whose pass is over this frame; it \
+                             runs next frame (Config::strict_phase_writes)",
+                            lane::NAMES[current as usize],
+                            lane::NAMES[lane as usize],
+                        );
+                        layout.deferred_measure |= lane == MEASURE;
+                        deferred.push((node, lane));
+                    }
+                    _ => dirty(table, work, node, lane),
+                },
+                Reader::Memo(memo) => memos.flag(memo, STALE),
             });
         }
         marks.clear();
+        while let Some(memo) = memos.flagged.pop() {
+            let Some(src) = memos.src(memo) else {
+                continue;
+            };
+            edges.walk(table, src, *pass, visits, |table, reader| match reader {
+                Reader::Node(node, lane) => match current {
+                    Some(current) if lane <= current => memos.checks.push((node, lane)),
+                    _ => check_mark(table, work, node, lane),
+                },
+                Reader::Memo(memo) => memos.flag(memo, CHECK),
+            });
+        }
+        if let Some(current) = current
+            && !self.memos.checks.is_empty()
+        {
+            self.validate_checks(current);
+        }
+    }
+
+    /// Lane `current`'s boundary flagged memos read in lanes already run:
+    /// validate each such reader's memos, and defer it to the next frame
+    /// (definite there) only if one changed (R2-3).
+    fn validate_checks(&mut self, current: u8) {
+        let strict = cfg!(debug_assertions) && self.config.strict_phase_writes;
+        let mut checks = std::mem::take(&mut self.memos.checks);
+        for &(node, lane) in &checks {
+            if self.validate_reads(node, lane) {
+                assert!(
+                    !strict,
+                    "a {} write changed a memo that {node:?} read in {}, whose pass is over \
+                     this frame; it runs next frame (Config::strict_phase_writes)",
+                    lane::NAMES[current as usize],
+                    lane::NAMES[lane as usize],
+                );
+                self.layout.deferred_measure |= lane == MEASURE;
+                self.deferred.push((node, lane));
+            }
+        }
+        checks.clear();
+        self.memos.checks = checks;
+        self.memo_commits();
+        self.memo_upgrades();
+    }
+
+    /// Validate the memos `node` read in `lane`, in read order, up to the
+    /// first that changed; returns whether one did.
+    fn validate_reads(&self, node: NodeId, lane: u8) -> bool {
+        let env = Env {
+            rows: &self.rows,
+            states: &self.states,
+            memos: &self.memos,
+            node,
+        };
+        self.edges.fwd(node, lane).iter().any(|fwd| {
+            self.memos
+                .of(fwd.src)
+                .is_some_and(|memo| self.memos.validate(env, memo))
+        })
+    }
+
+    /// A check-dirty `node` popped from `lane`: validate the memos it read
+    /// there and flush. Returns whether it runs: a memo changed, or an
+    /// upgrade walk made the lane definite (R2-1).
+    fn check_pop(&mut self, node: NodeId, lane: u8) -> bool {
+        let changed = self.validate_reads(node, lane);
+        self.memo_commits();
+        self.memo_upgrades();
+        let run = changed || !self.tree.work.checked(node, lane);
+        self.tree.work.clear_check(node, lane);
+        run
+    }
+
+    /// Commit the read lists the memos' recomputes logged, whatever became
+    /// of the reader that ran them (R2-4).
+    fn memo_commits(&mut self) {
+        self.memos
+            .commit(&mut self.edges, &self.tree.table, &mut self.visits);
+    }
+
+    /// Each memo that changed: its node readers' lanes become definite,
+    /// and its flagged memo readers Stale (R2-1).
+    fn memo_upgrades(&mut self) {
+        if !self.memos.has_upgrades() {
+            return;
+        }
+        let list = self.memos.take_upgrades();
+        let skips = self.memos.skips_checks();
+        let Self {
+            edges,
+            tree,
+            memos,
+            visits,
+            ..
+        } = self;
+        for &memo in &list {
+            let Some(src) = memos.src(memo) else {
+                continue;
+            };
+            edges.readers(&tree.table, src, visits, |reader| match reader {
+                Reader::Node(node, lane) => {
+                    if !skips {
+                        tree.work.clear_check(node, lane);
+                    }
+                }
+                Reader::Memo(reader) => memos.upgrade(reader),
+            });
+        }
+        memos.walked(list);
     }
 
     /// Apply lane `lane`'s queued writes and propagate them.
@@ -1326,6 +1544,9 @@ impl Phases {
                 continue;
             };
             lanes.remove(bit);
+            if self.tree.work.checked(node, lane) && !self.check_pop(node, lane) {
+                continue;
+            }
             let index = node.index() as usize;
             if lane == BUILD {
                 if !self.enter_build(node) {
@@ -1340,10 +1561,12 @@ impl Phases {
             ran = true;
             self.levels[0].reset();
             self.run(lane, node, &mut *body, full, delta);
+            self.memo_commits();
             if self.tree.table.contains(node) {
                 self.commit(node, lane);
                 self.tree.bodies[index] = Some(body);
             }
+            self.memo_upgrades();
         }
         ran
     }
@@ -1388,6 +1611,7 @@ impl Phases {
         let Self {
             rows,
             states,
+            memos,
             edges,
             levels,
             layout,
@@ -1403,7 +1627,7 @@ impl Phases {
         if lane == BUILD {
             prev.clear();
             prev.extend_from_slice(edges.fwd(node, lane));
-            let rd = Rd::new(rows, states, prev, log, node);
+            let rd = Rd::new(rows, states, memos, prev, log, node);
             body.build(
                 &rd,
                 &mut BuildCx {
@@ -1425,7 +1649,7 @@ impl Phases {
                 ..
             } = &mut *tree;
             body.place(
-                &Rd::new(rows, states, edges.fwd(node, lane), log, node),
+                &Rd::new(rows, states, memos, edges.fwd(node, lane), log, node),
                 &mut PlaceCx {
                     node,
                     queue,
@@ -1444,7 +1668,7 @@ impl Phases {
         let rect = &mut tree.rects[index];
         match lane {
             PAINT => body.paint(
-                &Rd::new(rows, states, prev, log, node),
+                &Rd::new(rows, states, memos, prev, log, node),
                 &mut PaintCx {
                     node,
                     queue,
@@ -1454,11 +1678,11 @@ impl Phases {
                 },
             ),
             PROPS => body.props(
-                &Rd::new(rows, states, prev, log, node),
+                &Rd::new(rows, states, memos, prev, log, node),
                 &mut PropsCx { node, delta, full },
             ),
             _ => body.semantics(
-                &Rd::new(rows, states, prev, log, node),
+                &Rd::new(rows, states, memos, prev, log, node),
                 &mut SemanticsCx { node },
             ),
         }
@@ -1497,6 +1721,9 @@ impl Phases {
                 continue;
             };
             lanes.remove(bit);
+            if self.tree.work.checked(node, MEASURE) && !self.check_pop(node, MEASURE) {
+                continue;
+            }
             let parent = self.tree.table.node(node).and_then(NodeRef::parent);
             let index = node.index() as usize;
             let c = match (parent, self.tree.entries[index].committed) {
@@ -1513,8 +1740,10 @@ impl Phases {
             self.next_run();
             ran = true;
             let size = self.measure_in_place(node, c);
+            self.memo_commits();
             self.commit_deferred();
             let changed = size != before || self.tree.entries[index].baseline != baseline;
+            self.memo_upgrades();
             if let Some(parent) = parent
                 && (changed || self.planted_endless_climb())
                 && !self.planted_no_climb()
@@ -1568,6 +1797,7 @@ impl Phases {
         let Self {
             rows,
             states,
+            memos,
             edges,
             levels,
             layout,
@@ -1588,6 +1818,7 @@ impl Phases {
         let mut nest = Nest {
             rows,
             states,
+            memos,
             edges,
             table,
             bodies,
@@ -1701,21 +1932,24 @@ impl Lease<'_> {
         &self.phases.tree.table
     }
 
-    /// A new state, made by `make`, whose locals get the window's source
-    /// ids.
+    /// A new state, made by `make`, whose locals and memos get the
+    /// window's source ids.
     pub fn insert_state<S: Send + 'static>(
         &mut self,
-        make: impl FnOnce(&mut StateCx<'_>) -> S,
+        make: impl FnOnce(&mut StateCx<'_, S>) -> S,
     ) -> StateId<S> {
-        self.phases.states.insert(make)
+        let phases = &mut *self.phases;
+        phases.states.insert(&mut phases.memos, make)
     }
 
-    /// Remove a state and drop it, with the inboxes it owns; its locals'
-    /// ids are free to reuse. Returns whether it existed. The inboxes go
-    /// first (each closed, its id freed), so a state whose drop joins its
-    /// feed thread finds that thread's pushes refused, not waiting on a
-    /// full inbox. The state is dropped, not handed back, so no local
-    /// whose id was freed can move into another state.
+    /// Remove a state and drop it, with the inboxes and memos it owns (a
+    /// memo's edges with it); its locals' and memos' ids are free to
+    /// reuse, and a read of one of its memos panics. Returns whether it
+    /// existed. The inboxes go first (each closed, its id freed), so a
+    /// state whose drop joins its feed thread finds that thread's pushes
+    /// refused, not waiting on a full inbox. The state is dropped, not
+    /// handed back, so no local whose id was freed can move into another
+    /// state.
     #[must_use = "false: the state was removed already"]
     pub fn remove_state<S: Send + 'static>(&mut self, id: StateId<S>) -> bool {
         let phases = &mut *self.phases;
@@ -1723,7 +1957,18 @@ impl Lease<'_> {
             return false;
         }
         phases.inboxes.remove(id.key());
-        phases.states.remove(id)
+        let Phases {
+            states,
+            memos,
+            edges,
+            tree,
+            visits,
+            ..
+        } = phases;
+        states.remove(id, |memo| {
+            edges.remove_memo(&tree.table, memo, visits);
+            memos.remove(memo);
+        })
     }
 
     /// The state `id`.
@@ -1890,5 +2135,7 @@ mod gesture_tests;
 mod hit_tests;
 #[cfg(all(test, not(loom)))]
 mod layout_tests;
+#[cfg(all(test, not(loom)))]
+mod memo_tests;
 #[cfg(all(test, not(loom)))]
 mod tests;

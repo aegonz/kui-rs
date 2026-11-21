@@ -1,17 +1,18 @@
-//! The incremental oracle: incremental equals fresh, and twenty-seven
+//! The incremental oracle: incremental equals fresh, and twenty-nine
 //! planted bugs (on the table, the edges, layout, the `Shared` store
-//! compare, the hit index and the reconcile's rebind) and the alternating
-//! control are caught by the checks they break; the two edge bugs also by
-//! a behaviour check, with the edge check off. Each layout, store and
-//! reconcile bug is hunted by the check named, the others it may trip
-//! first ignored. The hit index's two order bugs need overlapping
+//! compare, the hit index, the reconcile's rebind and the memos) and the
+//! alternating control are caught by the checks they break; the two edge
+//! bugs also by a behaviour check, with the edge check off, and a memo
+//! kept as equal when it is not also by the recheck. Each layout, store,
+//! reconcile and memo bug is hunted by the check named, the others it may
+//! trip first ignored. The hit index's two order bugs need overlapping
 //! siblings, which the oracle's rows and columns never have: kui-core's
 //! own tests catch them.
 
 use kui_app::testing::incremental::{self, Check, Failure, Run};
 use kui_core::cells::StoreMutant;
 use kui_core::node::Mutant;
-use kui_core::phase::{EdgeMutant, HitMutant, LayoutMutant, PAINT, ReconcileMutant};
+use kui_core::phase::{EdgeMutant, HitMutant, LayoutMutant, MemoMutant, PAINT, ReconcileMutant};
 
 #[test]
 fn incremental_equals_fresh_over_the_suite() {
@@ -51,6 +52,7 @@ fn passes_and_covers(run: Run) {
         "rebind",
         "reorder",
         "fire",
+        "memo input",
     ] {
         assert!(
             summary.by_kind.get(kind).is_some_and(|n| *n > 0),
@@ -94,6 +96,10 @@ fn passes_and_covers(run: Run) {
         "{} stale frames in {} steps: {summary:?}",
         summary.stale,
         summary.steps
+    );
+    assert!(
+        summary.memo_inputs[0] > 0 && summary.memo_inputs[1] > 0,
+        "no memo input whose memos stayed equal, or none that changed one: {summary:?}"
     );
     // Deferred runs put fresh comparisons off; a loop that deferred for
     // ever would starve them. At least half of those owed are made.
@@ -520,4 +526,62 @@ fn a_rebind_that_drops_a_masked_lane_is_caught_by_the_outputs() {
         &[Check::Lanes, Check::Frames, Check::Fresh],
         Check::Outputs,
     );
+}
+
+/// A run with `mutant` planted on the live memos and their recheck off,
+/// `ignore` not checked: it must fail `check`.
+fn hunt_memos(mutant: MemoMutant, ignore: &'static [Check], check: Check) {
+    let run = Run {
+        ignore,
+        ..Run::HUNT
+    };
+    let failure = incremental::check_with(&run, |phases| {
+        phases.set_recheck_memos(false);
+        phases.plant_memos(mutant);
+    })
+    .expect_err("the planted bug went unseen");
+    println!("{mutant:?}: {failure}");
+    assert!(failure.failed(check), "{check:?}: {failure}");
+}
+
+/// What a memo's wrong value also moves: the runs, the frames, the sizes
+/// and the hit targets.
+const MEMO_OUTPUTS: &[Check] = &[
+    Check::Lanes,
+    Check::Frames,
+    Check::Fresh,
+    Check::Layout,
+    Check::Hits,
+];
+
+/// "Backdate always": a recompute that changed is kept as equal, so the
+/// memo's readers are skipped and keep the old value.
+#[test]
+fn a_memo_that_always_backdates_is_caught_by_the_outputs() {
+    hunt_memos(MemoMutant::BackdateAlways, MEMO_OUTPUTS, Check::Outputs);
+}
+
+/// The same bug with the recheck on, as the oracle's windows run: the
+/// first result kept as equal that is not stops the window.
+#[test]
+#[should_panic(expected = "Config::recheck_memos")]
+fn a_memo_that_always_backdates_is_caught_by_the_recheck() {
+    let result = incremental::check_with(&Run::HUNT, |phases| {
+        phases.plant_memos(MemoMutant::BackdateAlways);
+    });
+    println!("not stopped: {result:?}");
+}
+
+/// "Skip a lane that did read": the upgrade walk passes the node readers
+/// by, so a second check-dirty reader of a memo that changed is skipped.
+#[test]
+fn a_skipped_memo_reader_is_caught_by_the_lanes_that_run() {
+    hunt_memos(MemoMutant::SkipCheck, &[], Check::Lanes);
+}
+
+/// The same bug with the lanes unchecked: the skipped reader saw the
+/// memo's old value.
+#[test]
+fn a_skipped_memo_reader_is_caught_by_the_outputs() {
+    hunt_memos(MemoMutant::SkipCheck, MEMO_OUTPUTS, Check::Outputs);
 }

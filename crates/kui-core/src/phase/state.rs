@@ -1,4 +1,6 @@
-//! A window's states: app values on the UI thread that hold its locals.
+//! A window's states: app values on the UI thread that hold its locals
+//! and memos. A memo is made with its state ([`StateCx::memo`]), computes
+//! from it, and is freed with it.
 //!
 //! **Only cells are read in a phase (F-S0-2).** [`super::Rd::state`] takes
 //! a [`State`], which only [`crate::state!`] implements, and `state!`
@@ -16,7 +18,8 @@ use std::any::Any;
 use std::fmt;
 use std::marker::PhantomData;
 
-use super::Lease;
+use super::memo::{Memo, MemoKey, Memos};
+use super::{Lease, Rd, lane};
 use crate::cells::{Latest, Local, Shared, Words};
 use crate::handle::{Handle, Slab};
 
@@ -40,6 +43,7 @@ pub trait State: Send + 'static {
 /// phase can open.
 ///
 /// - [`Local`], [`Latest`] and [`Shared`], whose reads record their edges;
+/// - [`Memo`], made with the state ([`StateCx::memo`]), whose reads do too;
 /// - [`Untracked`], read only with a lease or through `&mut`;
 /// - a nested `state!` struct;
 /// - `[T; N]` and `Box<[T]>` of these, fixed when the state is inserted.
@@ -81,6 +85,7 @@ macro_rules! tracked {
 
 tracked! {
     [T] Local<T>;
+    [T] Memo<T>;
     [T: Words] Latest<T>;
     [T] Shared<T>;
     [T] Untracked<T>;
@@ -302,6 +307,15 @@ impl<S> StateId<S> {
     pub(crate) const fn key(self) -> StateKey {
         self.handle
     }
+
+    /// The id of the state in slot `key`, named as an `S` (a memo's own
+    /// state).
+    pub(crate) const fn from_key(key: StateKey) -> Self {
+        Self {
+            handle: key,
+            state: PhantomData,
+        }
+    }
 }
 
 impl<S> fmt::Debug for StateId<S> {
@@ -313,10 +327,12 @@ impl<S> fmt::Debug for StateId<S> {
 /// A state's slot, whatever its type ([`StateId::key`]).
 pub(crate) type StateKey = Handle<StateBox>;
 
-/// A state's value and the source ids of the locals made with it.
+/// A state's value, the source ids of the locals and memos made with it,
+/// and its memos.
 pub(crate) struct StateBox {
     value: Box<dyn Any + Send>,
     locals: Vec<u32>,
+    memos: Vec<MemoKey>,
 }
 
 /// The local source ids: the UI thread's, past the cells' range. No lock,
@@ -327,13 +343,27 @@ struct Sources {
     free: Vec<u32>,
 }
 
-/// Where a new state's locals get their ids ([`super::Lease::insert_state`]).
-pub struct StateCx<'a> {
-    sources: &'a mut Sources,
-    locals: Vec<u32>,
+impl Sources {
+    fn take(&mut self) -> u32 {
+        self.free.pop().unwrap_or_else(|| {
+            let src = self.next;
+            self.next = src.checked_add(1).expect("fewer than 2^32 sources");
+            src
+        })
+    }
 }
 
-impl StateCx<'_> {
+/// Where a new state of type `S` gets its locals' and memos' ids
+/// ([`super::Lease::insert_state`]).
+pub struct StateCx<'a, S> {
+    sources: &'a mut Sources,
+    memos: &'a mut Memos,
+    locals: Vec<u32>,
+    made: Vec<MemoKey>,
+    state: PhantomData<fn() -> S>,
+}
+
+impl<S: Send + 'static> StateCx<'_, S> {
     /// A local holding `value`, with its own source id, freed with the
     /// state.
     ///
@@ -341,13 +371,29 @@ impl StateCx<'_> {
     ///
     /// When the window has made 2^32 sources at once.
     pub fn local<T>(&mut self, value: T) -> Local<T> {
-        let src = self.sources.free.pop().unwrap_or_else(|| {
-            let src = self.sources.next;
-            self.sources.next = src.checked_add(1).expect("fewer than 2^32 sources");
-            src
-        });
+        let src = self.sources.take();
         self.locals.push(src);
         Local::tracked(value, src)
+    }
+
+    /// A memo of `f` over the state: computed when first read, and again
+    /// when read after an input changed; a result equal to the last one
+    /// keeps it, so its readers do not run. It has its own source id and is
+    /// freed with the state. `f` reads through its `Rd` as a phase does,
+    /// and those reads are its inputs.
+    ///
+    /// # Panics
+    ///
+    /// When the window has made 2^32 sources at once.
+    pub fn memo<T: PartialEq + Send + 'static>(
+        &mut self,
+        f: fn(&Rd<'_, lane::Memo>, StateId<S>) -> T,
+    ) -> Memo<T> {
+        let src = self.sources.take();
+        self.locals.push(src);
+        let memo = self.memos.insert(src, f);
+        self.made.push(memo.key());
+        memo
     }
 }
 
@@ -369,34 +415,57 @@ impl States {
         }
     }
 
+    /// A new state, made by `make`; its memos join `memos`, bound to it.
     pub(crate) fn insert<S: Send + 'static>(
         &mut self,
-        make: impl FnOnce(&mut StateCx<'_>) -> S,
+        memos: &mut Memos,
+        make: impl FnOnce(&mut StateCx<'_, S>) -> S,
     ) -> StateId<S> {
         let mut cx = StateCx {
             sources: &mut self.sources,
+            memos,
             locals: Vec::new(),
+            made: Vec::new(),
+            state: PhantomData,
         };
         let value = make(&mut cx);
-        let locals = cx.locals;
+        let StateCx {
+            memos,
+            locals,
+            made,
+            ..
+        } = cx;
+        let handle = self.slab.insert(StateBox {
+            value: Box::new(value),
+            locals,
+            memos: made,
+        });
+        if let Some(state) = self.slab.get(handle) {
+            for &key in &state.memos {
+                memos.bind(key, handle);
+            }
+        }
         StateId {
-            handle: self.slab.insert(StateBox {
-                value: Box::new(value),
-                locals,
-            }),
+            handle,
             state: PhantomData,
         }
     }
 
-    /// Remove a state and drop it; its locals' ids are free to reuse.
-    /// Returns whether it existed.
-    pub(crate) fn remove<S: Send + 'static>(&mut self, id: StateId<S>) -> bool {
+    /// Remove a state and drop it, handing each of its memos to `gone`;
+    /// its locals' and memos' ids are free to reuse. Returns whether it
+    /// existed.
+    pub(crate) fn remove<S: Send + 'static>(
+        &mut self,
+        id: StateId<S>,
+        gone: impl FnMut(MemoKey),
+    ) -> bool {
         if self.get(id).is_none() {
             return false;
         }
         let Some(state) = self.slab.remove(id.handle) else {
             return false;
         };
+        state.memos.into_iter().for_each(gone);
         self.sources.free.extend(state.locals);
         true
     }

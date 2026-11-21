@@ -75,6 +75,18 @@ impl<T> Handle<T> {
     pub const fn generation(self) -> u32 {
         self.generation.get()
     }
+
+    /// The same slot and generation (and debug tag), named as a `U`: the
+    /// read edges keep a memo's handle where a node's goes.
+    pub(crate) const fn cast<U>(self) -> Handle<U> {
+        Handle {
+            index: self.index,
+            generation: self.generation,
+            #[cfg(debug_assertions)]
+            tag: self.tag,
+            marker: PhantomData,
+        }
+    }
 }
 
 impl<T> Clone for Handle<T> {

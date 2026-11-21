@@ -32,9 +32,20 @@
 //! A source id freed and given again keeps its reverse list: the old
 //! readers re-run once on the new source's first change (a spurious run,
 //! as a reused `CellId` gives).
+//!
+//! **Memos** (see `memo`) are a reader kind: a memo's reads are one
+//! forward span of its own, and their reverse entries carry the lane
+//! [`MEMO`] and the memo's handle in the node's place, so they are pruned
+//! by the memo slot's liveness, not the node table's. A per-source column
+//! names a source's memo span. A memo reader's summary bit is the memo's
+//! own summary, its readers' lanes: when a memo's summary gains a bit
+//! (a reader in a new lane commits, or an overlay flag changes), the bit
+//! is pushed down its forward list, through chains (`push_down`), so a
+//! source's summary never lacks a lane a memo above it is read in.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+use super::memo::MemoKey;
 use crate::node::{NodeFlags, NodeId, NodeTable};
 use crate::visits::Visits;
 
@@ -44,6 +55,8 @@ pub(crate) const LANES: usize = 6;
 pub(crate) const OVERLAY_PAINT: u8 = 1 << 6;
 /// A summary's bit for an overlay node's Props.
 pub(crate) const OVERLAY_PROPS: u8 = 1 << 7;
+/// The lane of a memo reader's reverse entry.
+pub(crate) const MEMO: u8 = 6;
 
 const NONE: u32 = u32::MAX;
 const NO_CLASS: u8 = u8::MAX;
@@ -66,12 +79,40 @@ pub(crate) struct Fwd {
     back: u32,
 }
 
-/// A reader, in its source's list.
+/// A reader, in its source's list: a node's lane, or (lane [`MEMO`]) a
+/// memo, whose handle `node` holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Rev {
     node: NodeId,
     lane: u8,
     back: u32,
+}
+
+/// A source's reader, as a walk reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reader {
+    /// A node, in a lane.
+    Node(NodeId, u8),
+    /// A memo.
+    Memo(MemoKey),
+}
+
+impl Rev {
+    fn reader(self) -> Reader {
+        if self.lane == MEMO {
+            Reader::Memo(self.node.cast())
+        } else {
+            Reader::Node(self.node, self.lane)
+        }
+    }
+}
+
+/// A memo's own edges: its slot's occupant, its source id, and its reads.
+#[derive(Debug, Clone, Copy)]
+struct MemoSpan {
+    key: Option<MemoKey>,
+    src: u32,
+    fwd: Span,
 }
 
 /// A run of an arena: `len` entries of `1 << class` room from `start`.
@@ -192,6 +233,12 @@ pub(crate) struct Edges {
     /// Each source's last walk, by propagation number: a source marked
     /// many times in one propagation walks once.
     walked: Vec<u32>,
+    /// Each memo slot's edges, by slot index.
+    memos: Vec<MemoSpan>,
+    /// Each source's memo slot index, or `NONE`.
+    memo_of: Vec<u32>,
+    /// The push-down's work list.
+    push: Vec<(u32, u8)>,
     #[cfg(feature = "mutants")]
     mutant: Option<EdgeMutant>,
 }
@@ -224,6 +271,9 @@ impl Edges {
             revs: vec![Span::EMPTY; sources],
             summary: vec![0; sources],
             walked: vec![0; sources],
+            memos: Vec::new(),
+            memo_of: vec![NONE; sources],
+            push: Vec::new(),
             #[cfg(feature = "mutants")]
             mutant: None,
         }
@@ -269,8 +319,98 @@ impl Edges {
             .map_or(&[], |head| self.fwd.slice(self.heads[head][lane as usize]))
     }
 
+    /// Memo `key`'s reads, in order.
+    pub(crate) fn memo_fwd(&self, key: MemoKey) -> &[Fwd] {
+        self.memo_span(key)
+            .map_or(&[], |at| self.fwd.slice(self.memos[at].fwd))
+    }
+
+    /// Memo `key`'s span index, while `key` holds the slot.
+    fn memo_span(&self, key: MemoKey) -> Option<usize> {
+        let at = key.index() as usize;
+        (self.memos.get(at)?.key == Some(key)).then_some(at)
+    }
+
+    /// A reverse entry's reader's forward span: a mounted node's lane, or
+    /// a live memo's.
+    fn span_of(&self, rev: Rev) -> Option<Span> {
+        if rev.lane == MEMO {
+            Some(self.memos[self.memo_span(rev.node.cast())?].fwd)
+        } else {
+            Some(self.heads[self.head(rev.node)?][rev.lane as usize])
+        }
+    }
+
+    /// Whether `rev`'s reader is there: a mounted node, or a memo whose
+    /// slot it still holds.
+    fn live(&self, table: &NodeTable, rev: Rev) -> bool {
+        if rev.lane == MEMO {
+            self.memo_span(rev.node.cast()).is_some()
+        } else {
+            table.contains(rev.node)
+        }
+    }
+
+    /// `rev`'s summary bit: a node's lane (an overlay node's Paint and
+    /// Props in bits of their own), or a memo's own summary.
+    fn reader_bit(&self, table: &NodeTable, rev: Rev) -> u8 {
+        if rev.lane == MEMO {
+            self.memo_span(rev.node.cast())
+                .map_or(0, |at| self.summary(self.memos[at].src))
+        } else {
+            summary_bit(table, rev.node, rev.lane)
+        }
+    }
+
+    /// Whether source `src` is a memo with edges.
+    fn is_memo(&self, src: u32) -> bool {
+        self.memo_of.get(src as usize).is_some_and(|&at| at != NONE)
+    }
+
+    /// Add `bit` to `src`'s summary; a memo's gain is pushed down its
+    /// reads. Returns the summaries the push-down wrote.
+    fn add_bit(&mut self, src: u32, bit: u8) -> u64 {
+        let summary = &mut self.summary[src as usize];
+        let gained = bit & !*summary;
+        *summary |= gained;
+        if gained != 0 && self.is_memo(src) {
+            self.push_down(src, gained)
+        } else {
+            0
+        }
+    }
+
+    /// Memo source `src` gained the summary bits `bits`: push them down
+    /// its forward list, and through each memo there to its own, as far as
+    /// they are new. Returns the summaries written.
+    fn push_down(&mut self, src: u32, bits: u8) -> u64 {
+        let mut written = 0;
+        let mut stack = std::mem::take(&mut self.push);
+        stack.push((src, bits));
+        while let Some((src, bits)) = stack.pop() {
+            let at = match self.memo_of.get(src as usize) {
+                Some(&at) if at != NONE => at as usize,
+                _ => continue,
+            };
+            let span = self.memos[at].fwd;
+            for n in 0..span.len {
+                let input = self.fwd.items[(span.start + n) as usize].src;
+                let summary = &mut self.summary[input as usize];
+                let gained = bits & !*summary;
+                if gained != 0 {
+                    *summary |= gained;
+                    written += 1;
+                    stack.push((input, gained));
+                }
+            }
+        }
+        self.push = stack;
+        written
+    }
+
     /// `node`'s flags changed: add its summary bits, as the flags now give
-    /// them, to each source it reads (the old bits stay until a walk).
+    /// them, to each source it reads (the old bits stay until a walk), and
+    /// push a memo's gain down its reads.
     pub(crate) fn reflag(&mut self, table: &NodeTable, node: NodeId) {
         let Some(&head) = self.head_of.get(node.index() as usize) else {
             return;
@@ -280,8 +420,10 @@ impl Edges {
         }
         for lane in 0..LANES {
             let bit = summary_bit(table, node, lane as u8);
-            for fwd in self.fwd.slice(self.heads[head as usize][lane]) {
-                self.summary[fwd.src as usize] |= bit;
+            let span = self.heads[head as usize][lane];
+            for n in 0..span.len {
+                let src = self.fwd.items[(span.start + n) as usize].src;
+                self.add_bit(src, bit);
             }
         }
     }
@@ -291,8 +433,9 @@ impl Edges {
         self.summary.get(src as usize).copied().unwrap_or(0)
     }
 
-    fn fwd_entry(&mut self, node: NodeId, lane: u8, at: u32) -> Option<&mut Fwd> {
-        let span = self.heads[self.head(node)?][lane as usize];
+    /// The forward entry at `at` of `rev`'s reader's span.
+    fn fwd_entry(&mut self, rev: Rev, at: u32) -> Option<&mut Fwd> {
+        let span = self.span_of(rev)?;
         (at < span.len).then(|| self.fwd.at(span, at))
     }
 
@@ -312,13 +455,13 @@ impl Edges {
     }
 
     /// Swap-remove `src`'s reverse entry at `at`. The moved entry's back
-    /// pointer is fixed when its reader is mounted and names `src` there;
-    /// an entry whose reader is gone is removed too.
+    /// pointer is fixed when its reader is there and names `src` there; an
+    /// entry whose reader is gone is removed too.
     fn take_rev(&mut self, table: &NodeTable, src: u32, at: u32) {
         let mut span = self.revs[src as usize];
         let mut moved = self.rev.swap_remove(&mut span, at);
         while let Some(entry) = moved {
-            if !table.contains(entry.node) {
+            if !self.live(table, entry) {
                 moved = (at < span.len)
                     .then(|| self.rev.swap_remove(&mut span, at))
                     .flatten();
@@ -327,7 +470,7 @@ impl Edges {
             if self.keeps_stale_backs() {
                 break;
             }
-            if let Some(fwd) = self.fwd_entry(entry.node, entry.lane, entry.back)
+            if let Some(fwd) = self.fwd_entry(entry, entry.back)
                 && fwd.src == src
             {
                 fwd.back = at;
@@ -343,6 +486,7 @@ impl Edges {
             self.revs.resize(need, Span::EMPTY);
             self.summary.resize(need, 0);
             self.walked.resize(need, 0);
+            self.memo_of.resize(need, NONE);
         }
     }
 
@@ -399,9 +543,109 @@ impl Edges {
                 back = NONE;
             }
             self.fwd.push(&mut self.heads[head][l], Fwd { src, back });
-            self.summary[s] |= bit;
+            visits.edge_write();
+            for _ in 0..self.add_bit(src, bit) {
+                visits.edge_write();
+            }
+        }
+    }
+
+    /// Commit memo `key`'s (source `src`) reads: `reads`, in order, in
+    /// place of its last list. An identical list writes nothing (and
+    /// returns false); otherwise the common prefix stays, the rest of the
+    /// old list goes and the rest of the new one is appended, each entry
+    /// and each summary the push-down writes counted.
+    pub(crate) fn commit_memo(
+        &mut self,
+        table: &NodeTable,
+        key: MemoKey,
+        src: u32,
+        reads: &[u32],
+        visits: &mut Visits,
+    ) -> bool {
+        let at = key.index() as usize;
+        if self.memos.len() <= at {
+            self.memos.resize(
+                at + 1,
+                MemoSpan {
+                    key: None,
+                    src: 0,
+                    fwd: Span::EMPTY,
+                },
+            );
+        }
+        if self.memos[at].key != Some(key) {
+            debug_assert!(self.memos[at].key.is_none(), "a freed memo keeps its edges");
+            self.ensure_source(src);
+            self.memos[at] = MemoSpan {
+                key: Some(key),
+                src,
+                fwd: Span::EMPTY,
+            };
+            self.memo_of[src as usize] = at as u32;
+        }
+        let old = self.fwd.slice(self.memos[at].fwd);
+        let keep = old
+            .iter()
+            .zip(reads)
+            .take_while(|&(fwd, &read)| fwd.src == read)
+            .count();
+        if keep == old.len() && keep == reads.len() {
+            return false;
+        }
+        let reader = key.cast();
+        while self.memos[at].fwd.len > keep as u32 {
+            let span = &mut self.memos[at].fwd;
+            span.len -= 1;
+            let fwd = *self.fwd.at(*span, span.len);
+            self.remove_rev(table, fwd.src, fwd.back, reader, MEMO);
             visits.edge_write();
         }
+        let bit = self.summary(src);
+        for &read in &reads[keep..] {
+            self.ensure_source(read);
+            let back = self.memos[at].fwd.len;
+            let rev = self.rev.push(
+                &mut self.revs[read as usize],
+                Rev {
+                    node: reader,
+                    lane: MEMO,
+                    back,
+                },
+            );
+            self.fwd.push(
+                &mut self.memos[at].fwd,
+                Fwd {
+                    src: read,
+                    back: rev,
+                },
+            );
+            visits.edge_write();
+            for _ in 0..self.add_bit(read, bit) {
+                visits.edge_write();
+            }
+        }
+        true
+    }
+
+    /// Memo `key`'s state was removed: remove its reverse entries through
+    /// its forward ones, and free its span.
+    pub(crate) fn remove_memo(&mut self, table: &NodeTable, key: MemoKey, visits: &mut Visits) {
+        let Some(at) = self.memo_span(key) else {
+            return;
+        };
+        let reader = key.cast();
+        while self.memos[at].fwd.len > 0 {
+            let span = &mut self.memos[at].fwd;
+            span.len -= 1;
+            let fwd = *self.fwd.at(*span, span.len);
+            self.remove_rev(table, fwd.src, fwd.back, reader, MEMO);
+            visits.edge_write();
+        }
+        self.fwd.release(&mut self.memos[at].fwd);
+        let src = self.memos[at].src;
+        self.memos[at].key = None;
+        self.memo_of[src as usize] = NONE;
     }
 
     /// `node` was unmounted: remove its reverse entries through its
@@ -424,16 +668,17 @@ impl Edges {
         self.free_heads.push(head as u32);
     }
 
-    /// `src` changed: report each mounted reader's (node, lane) to `hit`,
-    /// prune the entries of unmounted ones, and rewrite the summary. A
-    /// source already walked in propagation `pass` is not walked again.
+    /// `src` changed: report each reader there (a mounted node's lane, or
+    /// a live memo) to `hit`, prune the entries of the others, and rewrite
+    /// the summary. A source already walked in propagation `pass` is not
+    /// walked again.
     pub(crate) fn walk(
         &mut self,
         table: &mut NodeTable,
         src: u32,
         pass: u32,
         visits: &mut Visits,
-        mut hit: impl FnMut(&mut NodeTable, NodeId, u8),
+        mut hit: impl FnMut(&mut NodeTable, Reader),
     ) {
         let Some(walked) = self.walked.get_mut(src as usize) else {
             return;
@@ -446,15 +691,37 @@ impl Edges {
         while at < self.revs[src as usize].len {
             let rev = *self.rev.at(self.revs[src as usize], at);
             visits.edge_walked();
-            if !table.contains(rev.node) {
+            if !self.live(table, rev) {
                 self.take_rev(table, src, at);
                 continue;
             }
-            summary |= summary_bit(table, rev.node, rev.lane);
-            hit(table, rev.node, rev.lane);
+            summary |= self.reader_bit(table, rev);
+            hit(table, rev.reader());
             at += 1;
         }
         self.summary[src as usize] = summary;
+    }
+
+    /// Report each reader of `src` there to `each`, and prune the others:
+    /// a memo's upgrade walk (no stamp, the summary kept).
+    pub(crate) fn readers(
+        &mut self,
+        table: &NodeTable,
+        src: u32,
+        visits: &mut Visits,
+        mut each: impl FnMut(Reader),
+    ) {
+        let mut at = 0;
+        while at < self.revs.get(src as usize).map_or(0, |span| span.len) {
+            let rev = *self.rev.at(self.revs[src as usize], at);
+            visits.edge_walked();
+            if !self.live(table, rev) {
+                self.take_rev(table, src, at);
+                continue;
+            }
+            each(rev.reader());
+            at += 1;
+        }
     }
 
     /// Both directions agree: every mounted reader's forward entry has the
@@ -495,12 +762,40 @@ impl Edges {
                 }
             }
         }
+        for (index, memo) in self.memos.iter().enumerate() {
+            let Some(key) = memo.key else {
+                continue;
+            };
+            if self.memo_of.get(memo.src as usize) != Some(&(index as u32)) {
+                return Err(format!("memo {key:?}'s source {} names another", memo.src));
+            }
+            for (at, fwd) in self.fwd.slice(memo.fwd).iter().enumerate() {
+                let span = self
+                    .revs
+                    .get(fwd.src as usize)
+                    .copied()
+                    .unwrap_or(Span::EMPTY);
+                let rev = (fwd.back < span.len).then(|| self.rev.slice(span)[fwd.back as usize]);
+                let want = Rev {
+                    node: key.cast(),
+                    lane: MEMO,
+                    back: at as u32,
+                };
+                if rev != Some(want) {
+                    return Err(format!(
+                        "memo {key:?} read {at} ({fwd:?}) points at {rev:?}"
+                    ));
+                }
+            }
+        }
         for (src, &span) in self.revs.iter().enumerate() {
             for (at, rev) in self.rev.slice(span).iter().enumerate() {
-                if !table.contains(rev.node) {
-                    return Err(format!("source {src} keeps unmounted reader {rev:?}"));
+                if !self.live(table, *rev) {
+                    return Err(format!("source {src} keeps a reader gone {rev:?}"));
                 }
-                let fwd = self.fwd(rev.node, rev.lane).get(rev.back as usize);
+                let fwd = self
+                    .span_of(*rev)
+                    .and_then(|span| self.fwd.slice(span).get(rev.back as usize));
                 if fwd
                     != Some(&Fwd {
                         src: src as u32,
@@ -527,6 +822,11 @@ impl Edges {
         }
         for &span in &self.revs {
             self.rev.slice(span).hash(&mut hasher);
+        }
+        for memo in &self.memos {
+            if memo.key.is_some() {
+                self.fwd.slice(memo.fwd).hash(&mut hasher);
+            }
         }
         hasher.finish()
     }

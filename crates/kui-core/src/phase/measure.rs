@@ -32,6 +32,7 @@
 
 use super::cx::{Log, MeasureCx, Queue, Rd};
 use super::edges::Edges;
+use super::memo::Memos;
 use super::state::States;
 use super::{Body, MEASURE};
 use crate::cells::Rows;
@@ -299,6 +300,7 @@ pub(crate) const fn rect_size(rect: &[f32; 4]) -> Size {
 pub(crate) struct Nest<'a> {
     pub(crate) rows: &'a Rows,
     pub(crate) states: &'a States,
+    pub(crate) memos: &'a Memos,
     pub(crate) edges: &'a Edges,
     pub(crate) table: &'a NodeTable,
     pub(crate) bodies: &'a [Option<Box<dyn Body>>],
@@ -319,6 +321,7 @@ impl Nest<'_> {
         Nest {
             rows: self.rows,
             states: self.states,
+            memos: self.memos,
             edges: self.edges,
             table: self.table,
             bodies: self.bodies,
@@ -563,8 +566,14 @@ fn dry_run(
     let i = node.index() as usize;
     nest.visits.dry_run();
     nest.dry_used[i] = true;
-    let (rows, states, edges, levels, bodies) =
-        (nest.rows, nest.states, nest.edges, nest.levels, nest.bodies);
+    let (rows, states, memos, edges, levels, bodies) = (
+        nest.rows,
+        nest.states,
+        nest.memos,
+        nest.edges,
+        nest.levels,
+        nest.bodies,
+    );
     let (log, prev) = if planted!(nest.layout, DryReadNotCharged) {
         levels[level].reset();
         (&levels[level], edges.fwd(node, MEASURE))
@@ -574,7 +583,7 @@ fn dry_run(
     let body = bodies[i].as_deref().expect("a mounted node has its body");
     let scale = nest.layout.scale;
     let mut cx = MeasureCx::new(node, c, queue, nest.deeper(), Some(charge));
-    let raw = body.measure(&Rd::new(rows, states, prev, log, node), &mut cx);
+    let raw = body.measure(&Rd::new(rows, states, memos, prev, log, node), &mut cx);
     let baseline = cx.declared();
     debug_assert!(
         !raw.width.is_nan() && !raw.height.is_nan() && c.constrain(raw).is_finite(),
@@ -611,8 +620,14 @@ pub(crate) fn run(nest: &mut Nest<'_>, queue: &mut Queue, node: NodeId, c: Const
     );
     let i = node.index() as usize;
     nest.layout.touch(nest.entries, nest.rects, node);
-    let (rows, states, edges, levels, bodies) =
-        (nest.rows, nest.states, nest.edges, nest.levels, nest.bodies);
+    let (rows, states, memos, edges, levels, bodies) = (
+        nest.rows,
+        nest.states,
+        nest.memos,
+        nest.edges,
+        nest.levels,
+        nest.bodies,
+    );
     let log = &levels[level];
     log.reset();
     let prev = edges.fwd(node, MEASURE);
@@ -620,7 +635,7 @@ pub(crate) fn run(nest: &mut Nest<'_>, queue: &mut Queue, node: NodeId, c: Const
     nest.visits.node(MEASURE);
     let (raw, baseline) = {
         let mut cx = MeasureCx::new(node, c, queue, nest.deeper(), None);
-        let raw = body.measure(&Rd::new(rows, states, prev, log, node), &mut cx);
+        let raw = body.measure(&Rd::new(rows, states, memos, prev, log, node), &mut cx);
         (raw, cx.declared())
     };
     unmeasure_unvisited(nest, queue, node);
