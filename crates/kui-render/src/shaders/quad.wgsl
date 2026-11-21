@@ -91,7 +91,11 @@ fn vs_ordered(
     @builtin(vertex_index) vertex: u32,
     @builtin(instance_index) instance: u32,
 ) -> QuadOut {
-    return quad_vertex(vertex, fetch_index(instance));
+    let record = fetch_index(instance);
+    if kui_skipped(record) {
+        return quad_nothing();
+    }
+    return quad_vertex(vertex, record);
 }
 
 // Corner `vertex` of quad `record`'s strip, clipped to its row's box.

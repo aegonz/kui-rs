@@ -79,6 +79,15 @@ pub(crate) const BARRIER: u8 = u8::MAX;
 /// container's units.
 pub(crate) type Vacated = (u32, [f32; 4]);
 
+/// The changes a frame notes one by one for a window of `runs` runs (a
+/// sixteenth of them, at least 64): the segments reshaped, and the painter
+/// entries whose addresses changed. Past them the frame works from the
+/// whole list.
+pub(crate) const fn changes_capacity(runs: usize) -> usize {
+    let noted = runs.div_ceil(16);
+    if noted > 64 { noted } else { 64 }
+}
+
 /// What the layering reads from the store ([`Store::layering_input`]).
 pub(crate) struct LayeringInput<'a> {
     /// The painter list.
@@ -344,6 +353,12 @@ pub(crate) struct Store {
     /// and the layering walks every entry.
     reshaped: Vec<(u32, u32)>,
     reshaped_overflow: bool,
+    /// The painter entries whose first record or count the last
+    /// [`Self::refresh`] changed, segment by segment, for the encode's
+    /// patch. Reserved as `reshaped` is; past it, `readdressed_overflow`,
+    /// and the encode builds its lists again.
+    readdressed: Vec<u32>,
+    readdressed_overflow: bool,
     /// A run's shape changed, or a footprint was vacated, since the
     /// layering last ran.
     geometry_dirty: bool,
@@ -387,8 +402,10 @@ impl Store {
             touched: Vec::with_capacity(segments),
             vacated: Vec::with_capacity(runs),
             vacated_overflow: false,
-            reshaped: Vec::with_capacity(runs.div_ceil(16).max(64)),
+            reshaped: Vec::with_capacity(changes_capacity(runs)),
             reshaped_overflow: false,
+            readdressed: Vec::with_capacity(changes_capacity(runs)),
+            readdressed_overflow: false,
             geometry_dirty: false,
             reset_since: false,
             regroup_since: false,
@@ -941,13 +958,16 @@ impl Store {
 
     /// Bring the painter list up to date: sorted and walked again after a
     /// structural change, or the entries of the segments written since
-    /// read again. What changed since the last call.
+    /// read again (those whose addresses changed noted,
+    /// [`Self::readdressed`]). What changed since the last call.
     pub(crate) fn refresh(&mut self) -> PainterChanges {
         let mut changes = PainterChanges {
             reset: std::mem::take(&mut self.reset_since),
             structure: std::mem::take(&mut self.regroup_since),
             ..PainterChanges::default()
         };
+        self.readdressed.clear();
+        self.readdressed_overflow = false;
         if self.order_dirty {
             self.sort();
         }
@@ -976,6 +996,13 @@ impl Store {
     /// The painter list as the last [`Self::refresh`] left it.
     pub(crate) fn painter(&self) -> &[PRun] {
         &self.painter
+    }
+
+    /// The painter entries whose first record or count the last
+    /// [`Self::refresh`] changed, when it walked no list again and noted
+    /// them all.
+    pub(crate) fn readdressed(&self) -> Option<&[u32]> {
+        (!self.readdressed_overflow).then_some(self.readdressed.as_slice())
     }
 
     /// What the layering reads, as of [`Self::layered`].
@@ -1021,7 +1048,7 @@ impl Store {
 
     /// Read the segment at `index`'s entries' kinds, first records and
     /// counts again (a rewrite that keeps its run count may change a run's
-    /// kind); whether any changed.
+    /// kind), noting those that changed; whether any did.
     fn read_addresses(&mut self, index: usize) -> bool {
         let bases = self.bases(index);
         let segment = &self.table.rows()[index];
@@ -1033,11 +1060,16 @@ impl Store {
         };
         let mut offsets = [0u32; DRAWN.len()];
         let mut changed = false;
-        for (entry, run) in entries.iter_mut().zip(runs) {
+        for (i, (entry, run)) in entries.iter_mut().zip(runs).enumerate() {
             let read = entry_of(run, &bases, &mut offsets);
             if (entry.slot, entry.first, entry.count) != read {
                 (entry.slot, entry.first, entry.count) = read;
                 changed = true;
+                if self.readdressed.len() < self.readdressed.capacity() {
+                    self.readdressed.push((at + i) as u32);
+                } else {
+                    self.readdressed_overflow = true;
+                }
             }
         }
         changed

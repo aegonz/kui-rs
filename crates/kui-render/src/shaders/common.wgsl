@@ -12,6 +12,18 @@ fn fetch_index(instance: u32) -> u32 {
     return kui_order[instance];
 }
 
+// An order-ring entry that draws nothing: a spare slot an order list keeps
+// so the encode can patch the list in place (encode/lists.rs SKIP). No
+// record index reaches it (they stay below 2^24), and bit 31 stays free.
+const KUI_SKIP: u32 = 0x40000000u;
+
+// Whether an ordered draw's entry is a spare slot. Every kind's
+// `vs_ordered` tests it before reading its slab, and returns a degenerate
+// strip for it.
+fn kui_skipped(index: u32) -> bool {
+    return index == KUI_SKIP;
+}
+
 // Clips: every instance is clipped to its row's device box (`clip_box`), so
 // a clip never splits a draw. The vertex stage drops a strip that lies more
 // than a pixel outside the box and clamps an axis-aligned one to the box

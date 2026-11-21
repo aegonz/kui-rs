@@ -17,11 +17,48 @@
 //! painter's order: the test-only reference renderer, and (merging runs
 //! whose records follow each other) the fallback when the order lists do
 //! not fit a ring region that can grow no more.
+//!
+//! **Patching.** A build *with spans* gives each ordered entry a span of
+//! its sub-list: its first slot and a capacity of at least its records,
+//! the spare slots holding [`SKIP`], which `vs_ordered` draws as nothing
+//! (the test lives in `common.wgsl`). It spreads slack over every sub-list
+//! by its records (a quarter of the instances, or what the ring region has
+//! free when that is less) and notes each slot's entry. A frame that
+//! changes only entries' first records or counts then patches the lists
+//! ([`Lists::patch`]): an entry whose records fit its span is rewritten
+//! there; one that outgrows it takes the spare slots of the entries after
+//! it in its sub-list, which move right as far as it needs (else those of
+//! the entries before it, which move left), never past the sub-list's ends.
+//! Painter's order inside a list is kept, and the slots a list holds and
+//! its draws do not change. A build after a structural or
+//! layer change is exact (no slack, no spans, R3a's cost); the first frame
+//! after it that changes only addresses builds with spans instead.
 
 use crate::kinds::DRAWN;
-use crate::store::{BARRIER, PRun};
+use crate::store::{BARRIER, MAX_RECORDS, PRun};
 
 const S: usize = DRAWN.len();
+
+/// An order-list slot that draws nothing: spare room in a span. Record
+/// indices stay below [`MAX_RECORDS`], so no record is `SKIP`; bit 31 stays
+/// free for the wrap rows of ring-retained containers.
+pub(crate) const SKIP: u32 = 0x4000_0000;
+const _: () = assert!(MAX_RECORDS <= SKIP, "no record index is SKIP");
+
+/// A build with spans spreads slack of one slot per this many ordered
+/// instances (a quarter), or what the ring region has free when less.
+const SLACK_PER: u64 = 4;
+/// The most entries a grow moves, on one side, to find the spare slots it
+/// needs.
+const REACH: usize = 64;
+/// Spare slots a sub-list may hold before more than half spare makes the
+/// frame build again: a small list's spare slots cost nothing worth one.
+const SPARE_FLOOR: u32 = 64;
+/// The most rewritten ranges a staged patch writes; past them its list
+/// goes whole to a free region.
+pub(crate) const STAGED_RANGES: usize = 64;
+/// The fewest slots a staged write holds: 16 bytes.
+const STAGED_SLOTS: u32 = 4;
 
 /// One step of the encode: a draw, or an effect barrier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,11 +95,25 @@ struct Unit {
     rank: u32,
 }
 
-/// The order list and the draws, rebuilt when the painter list's
-/// structure, addresses or layers change.
+/// An ordered entry's place in its sub-list, from a build with spans.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Span {
+    /// Its first slot.
+    pos: u32,
+    /// Its slots: the records it holds, then spare ones holding [`SKIP`].
+    cap: u32,
+    /// The records it holds.
+    held: u32,
+    /// Its sub-list.
+    sub: u32,
+}
+
+/// The order list and the draws, built again when the painter list's
+/// structure or layers change, and patched when only its entries'
+/// addresses do (when built with spans).
 #[derive(Debug, Default)]
 pub(crate) struct Lists {
-    /// Record indices, list by list.
+    /// Record indices, list by list; [`SKIP`] in spare slots.
     pub(crate) order: Vec<u32>,
     pub(crate) items: Vec<Item>,
     /// Per epoch: its first bucket.
@@ -75,11 +126,29 @@ pub(crate) struct Lists {
     unit_count: Vec<u32>,
     /// Per bucket, while scanning: units passed.
     passed: Vec<u32>,
-    /// Per sub-list: instances, then its next position while scattering,
-    /// and one past its last.
+    /// Per sub-list: instances (slots, with spans), then its next position
+    /// while scattering, and one past its last.
     counts: Vec<u32>,
     offsets: Vec<u32>,
     ends: Vec<u32>,
+    /// Built with spans: a frame that changes only addresses may patch.
+    patchable: bool,
+    /// The records the order list holds: its slots less the spare ones.
+    held: u32,
+    /// Per painter entry: its span, valid while [`Self::owner`] names the
+    /// entry at the span's first slot.
+    spans: Vec<Span>,
+    /// Per slot: the painter entry whose span holds it.
+    owner: Vec<u32>,
+    /// Per sub-list: the records it holds, and its kind's slot.
+    live: Vec<u32>,
+    sub_slot: Vec<u8>,
+    /// Per sub-list, while scattering with spans: records placed so far.
+    filled: Vec<u32>,
+    /// The slot ranges (`start..end`) the frame's patch rewrote.
+    pub(crate) dirty: Vec<(u32, u32)>,
+    /// A grow's moved entries: each with its new first slot and capacity.
+    chain: Vec<(u32, u32, u32)>,
 }
 
 /// What a walk over the painter list reads: the direct units, each epoch's
@@ -99,14 +168,20 @@ const fn bucket(base: u32, layer: u32, slot: u8) -> u32 {
 }
 
 impl Lists {
-    /// Instances the order list holds.
+    /// Slots the order list holds: instances, spare ones included.
     pub(crate) fn ordered_instances(&self) -> u32 {
         self.order.len() as u32
     }
 
+    /// Of [`Self::ordered_instances`], the spare slots: they draw nothing.
+    pub(crate) fn spare_slots(&self) -> u32 {
+        self.ordered_instances() - self.held
+    }
+
     /// Build the order lists and draws from the painter list, its runs'
-    /// absolute layers and each epoch's highest layer. When the lists would
-    /// pass `capacity` instances nothing is built, and the error holds the
+    /// absolute layers and each epoch's highest layer; `spans`, with spans
+    /// and slack (it never passes `capacity`). When the lists would pass
+    /// `capacity` instances nothing is built, and the error holds the
     /// instances they need.
     pub(crate) fn build(
         &mut self,
@@ -115,7 +190,10 @@ impl Lists {
         max_layer: &[u32],
         direct_min: u32,
         capacity: u32,
+        spans: bool,
     ) -> Result<(), u64> {
+        self.patchable = false;
+        self.dirty.clear();
         // Buckets: per epoch, layers × kinds.
         self.epoch_base.clear();
         let mut buckets = 0u32;
@@ -129,8 +207,25 @@ impl Lists {
             return Err(ordered);
         }
         self.sub_lists(painter, layer, buckets);
-        let total = self.scatter(painter, layer);
+        let total = if spans {
+            // The slack, as a share of a slot per record in 2^-32 (at most
+            // a quarter), rounded up: every sub-list's is its records'
+            // share rounded down, which sums to the slack at most (the
+            // rounding adds less than a slot over all 2^32 records), so the
+            // slots stay within `capacity`.
+            let slack = (ordered / SLACK_PER).min(u64::from(capacity) - ordered);
+            let share = if ordered > 0 {
+                (slack << 32).div_ceil(ordered)
+            } else {
+                0
+            };
+            self.scatter_spans(painter, layer, share)
+        } else {
+            self.scatter(painter, layer)
+        };
         self.draws(max_layer, total);
+        self.patchable = spans;
+        self.held = ordered as u32;
         Ok(())
     }
 
@@ -238,7 +333,7 @@ impl Lists {
                 passed: &mut self.passed,
             };
             let counts = &mut self.counts;
-            Self::scan(walk, painter, layer, |sub, entry| {
+            Self::scan(walk, painter, layer, |sub, _, entry| {
                 counts[sub] += entry.count
             });
         }
@@ -267,7 +362,7 @@ impl Lists {
         // The sub-list being written, its next place and its end, kept in
         // hand while the painter list stays in it.
         let (mut current, mut at, mut end) = (usize::MAX, 0usize, 0usize);
-        Self::scan(walk, painter, layer, |sub, entry| {
+        Self::scan(walk, painter, layer, |sub, _, entry| {
             if sub != current {
                 if let Some(next) = offsets.get_mut(current) {
                     *next = at as u32;
@@ -292,6 +387,96 @@ impl Lists {
                 }
             }
             at += count;
+        });
+        total
+    }
+
+    /// [`Self::scatter`] with spans: each sub-list's slots are its records
+    /// and its `share` of the slack (in 2^-32 of a slot per record), spread
+    /// over its entries by their records, so spare slots fall every few
+    /// entries. Each entry's span and each slot's entry are noted. The
+    /// slots the lists hold; each sub-list's count becomes its slots.
+    fn scatter_spans(&mut self, painter: &[PRun], layer: &[u32], share: u64) -> u32 {
+        self.offsets.clear();
+        self.ends.clear();
+        self.live.clear();
+        let mut total = 0u32;
+        for count in &mut self.counts {
+            self.live.push(*count);
+            *count += ((u64::from(*count) * share) >> 32) as u32;
+            self.offsets.push(total);
+            total += *count;
+            self.ends.push(total);
+        }
+        let subs = self.counts.len();
+        self.filled.clear();
+        self.filled.resize(subs, 0);
+        self.sub_slot.clear();
+        self.sub_slot.resize(subs, 0);
+        self.order.clear();
+        self.order.resize(total as usize, SKIP);
+        self.owner.clear();
+        self.owner.resize(total as usize, 0);
+        if self.spans.len() < painter.len() {
+            self.spans.resize(painter.len(), Span::default());
+        }
+        let walk = Walk {
+            units: &self.units,
+            epoch_base: &self.epoch_base,
+            sub_base: &self.sub_base,
+            passed: &mut self.passed,
+        };
+        let (order, owner, spans) = (&mut self.order, &mut self.owner, &mut self.spans);
+        let (offsets, ends, filled, sub_slot) = (
+            &mut self.offsets,
+            &self.ends,
+            &mut self.filled,
+            &mut self.sub_slot,
+        );
+        // The sub-list being written, its next place, its end and the
+        // records placed in it, kept in hand while the painter list stays
+        // in it.
+        let (mut current, mut at, mut end, mut placed) = (usize::MAX, 0usize, 0usize, 0u64);
+        Self::scan(walk, painter, layer, |sub, index, entry| {
+            if sub != current {
+                if let Some(next) = offsets.get_mut(current) {
+                    *next = at as u32;
+                    filled[current] = placed as u32;
+                }
+                (current, at, end) = (sub, offsets[sub] as usize, ends[sub] as usize);
+                placed = u64::from(filled[sub]);
+                sub_slot[sub] = entry.slot;
+            }
+            let count = u64::from(entry.count);
+            let extra = (((placed + count) * share) >> 32) - ((placed * share) >> 32);
+            placed += count;
+            let cap = (count + extra) as usize;
+            let index = index as u32;
+            if cap <= 4 && at + 4 <= end {
+                // Four at once, as `scatter` writes them: the places past
+                // the span are the next entries', written again when those
+                // come.
+                let (first, count) = (entry.first, entry.count);
+                let slot = |k: u32| {
+                    if k < count {
+                        first.wrapping_add(k)
+                    } else {
+                        SKIP
+                    }
+                };
+                order[at..at + 4].copy_from_slice(&[slot(0), slot(1), slot(2), slot(3)]);
+                owner[at..at + 4].copy_from_slice(&[index; 4]);
+            } else {
+                write_span(&mut order[at..at + cap], entry.first, entry.count);
+                owner[at..at + cap].fill(index);
+            }
+            spans[index as usize] = Span {
+                pos: at as u32,
+                cap: cap as u32,
+                held: entry.count,
+                sub: sub as u32,
+            };
+            at += cap;
         });
         total
     }
@@ -338,10 +523,10 @@ impl Lists {
         debug_assert_eq!(position, total);
     }
 
-    /// Call `visit` with each ordered entry of the painter list and its
-    /// sub-list, skipping the direct units. It borrows only the fields the
-    /// walk reads, so `visit` may write the others and the walk keeps its
-    /// own in hand.
+    /// Call `visit` with each ordered entry of the painter list, its
+    /// sub-list and its index, skipping the direct units. It borrows only
+    /// the fields the walk reads, so `visit` may write the others and the
+    /// walk keeps its own in hand.
     fn scan(
         Walk {
             units,
@@ -351,7 +536,7 @@ impl Lists {
         }: Walk<'_>,
         painter: &[PRun],
         layer: &[u32],
-        mut visit: impl FnMut(usize, &PRun),
+        mut visit: impl FnMut(usize, usize, &PRun),
     ) {
         passed.clear();
         passed.resize(sub_base.len(), 0);
@@ -380,16 +565,238 @@ impl Lists {
                 } else {
                     (sub_base[bucket] + passed[bucket]) as usize
                 };
-                visit(sub, entry);
+                visit(sub, at, entry);
             }
             at += 1;
         }
+    }
+
+    /// Patch the lists for the painter entries in `changed`, whose first
+    /// records or counts changed and nothing else (no entry's kind, layer
+    /// or place in painter's order), and note the slot ranges rewritten
+    /// in [`Self::dirty`]. An entry whose records fit its span is
+    /// rewritten there; one that outgrows it grows ([`Self::grow`]).
+    ///
+    /// False when the lists must be built again (what they hold is then
+    /// partly patched): they have no spans, or an entry has none (it held
+    /// no records, or was in a direct unit), its segment's records of its
+    /// kind reach `direct_min` (a direct unit may be made or broken), a
+    /// grow finds no spare slot in reach, a sub-list is left more than
+    /// half spare, or the changes pass the ranges the lists hold.
+    pub(crate) fn patch(&mut self, painter: &[PRun], changed: &[u32], direct_min: u32) -> bool {
+        self.dirty.clear();
+        if !self.patchable {
+            return false;
+        }
+        self.gather(changed);
+        // The last segment read, and its records of each kind.
+        let mut segment = (u32::MAX, [0u32; S]);
+        for &index in changed {
+            let Some(&entry) = painter.get(index as usize) else {
+                return false;
+            };
+            let Some(span) = self.span_of(index) else {
+                return false;
+            };
+            if self.sub_slot[span.sub as usize] != entry.slot
+                || self.dirty.len() == self.dirty.capacity()
+            {
+                return false;
+            }
+            if segment.0 != entry.seg {
+                segment = (entry.seg, segment_records(painter, index as usize));
+            }
+            if segment.1[entry.slot as usize] >= direct_min {
+                return false;
+            }
+            if entry.count <= span.cap {
+                self.place(index, span, entry, false);
+                self.dirty.push((span.pos, span.pos + span.cap));
+            } else if !self.grow(painter, index, span, entry) {
+                return false;
+            }
+            let sub = span.sub as usize;
+            let spare = self.counts[sub] - self.live[sub];
+            if spare > SPARE_FLOOR && 2 * spare > self.counts[sub] {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Load each changed entry's span and its first slot (map and list)
+    /// with no dependence between entries, so their cache misses overlap:
+    /// the patch then finds them in cache. Over a large list's scattered
+    /// changes the patch waits on memory more than it computes (at 145,000
+    /// entries and 1,435 changes this pass takes it from about 120 µs to
+    /// about 75).
+    fn gather(&self, changed: &[u32]) {
+        let mut seen = 0u32;
+        for &index in changed {
+            if let Some(span) = self.spans.get(index as usize) {
+                let pos = span.pos as usize;
+                seen ^= self.owner.get(pos).copied().unwrap_or(0)
+                    ^ self.order.get(pos).copied().unwrap_or(0);
+            }
+        }
+        std::hint::black_box(seen);
+    }
+
+    /// Entry `index`'s span, when the lists hold one for it.
+    fn span_of(&self, index: u32) -> Option<Span> {
+        let span = *self.spans.get(index as usize)?;
+        (self.owner.get(span.pos as usize) == Some(&index)).then_some(span)
+    }
+
+    /// Give entry `index` the span `span` and write its records there
+    /// (as many as fit), then spare slots; with `own`, note the span's
+    /// slots as the entry's.
+    fn place(&mut self, index: u32, span: Span, entry: PRun, own: bool) {
+        let (pos, cap) = (span.pos as usize, span.cap as usize);
+        write_span(&mut self.order[pos..pos + cap], entry.first, entry.count);
+        if own {
+            self.owner[pos..pos + cap].fill(index);
+        }
+        let held = entry.count.min(span.cap);
+        let live = &mut self.live[span.sub as usize];
+        *live = *live - span.held + held;
+        self.held = self.held - span.held + held;
+        self.spans[index as usize] = Span { held, ..span };
+    }
+
+    /// Grow entry `index`'s span (`span`) to its records, past its
+    /// capacity, with the spare slots of its neighbours in its sub-list:
+    /// those on its right, else those on its left ([`Self::take_right`],
+    /// [`Self::take_left`]). The entries between it and the spare slots
+    /// move, painter's order kept, and the range rewritten is noted. False,
+    /// with nothing moved, when neither side has the room within
+    /// [`REACH`] entries.
+    fn grow(&mut self, painter: &[PRun], index: u32, span: Span, entry: PRun) -> bool {
+        let need = entry.count - span.cap;
+        let (pos, range) = if let Some(end) = self.take_right(painter, span, need) {
+            (span.pos, (span.pos, end))
+        } else if let Some(start) = self.take_left(painter, span, need) {
+            (span.pos - need, (start, span.pos + span.cap))
+        } else {
+            return false;
+        };
+        let grown = Span {
+            pos,
+            cap: entry.count,
+            ..span
+        };
+        self.place(index, grown, entry, true);
+        for link in 0..self.chain.len() {
+            let (next, pos, cap) = self.chain[link];
+            let moved = Span {
+                pos,
+                cap,
+                ..self.spans[next as usize]
+            };
+            self.place(next, moved, painter[next as usize], true);
+        }
+        self.dirty.push(range);
+        true
+    }
+
+    /// Find `need` spare slots on the right of `span`: each entry after it
+    /// moves right by what the grow still needs and gives up the spare
+    /// slots it has (past its records as they stand now) until the need is
+    /// met, noted in [`Self::chain`] as its new place. The end of the
+    /// range the moves cover; `None` past the sub-list's end or [`REACH`]
+    /// entries.
+    fn take_right(&mut self, painter: &[PRun], span: Span, mut need: u32) -> Option<u32> {
+        let end = self.ends[span.sub as usize];
+        let mut at = span.pos + span.cap;
+        self.chain.clear();
+        while need > 0 {
+            if at >= end || self.chain.len() == REACH {
+                return None;
+            }
+            let next = self.owner[at as usize];
+            let moved = self.spans[next as usize];
+            debug_assert_eq!(moved.pos, at, "spans cover their sub-list side by side");
+            let take = spare(moved, painter[next as usize]).min(need);
+            self.chain.push((next, moved.pos + need, moved.cap - take));
+            need -= take;
+            at = moved.pos + moved.cap;
+        }
+        Some(at)
+    }
+
+    /// [`Self::take_right`] on the left of `span`: each entry before it
+    /// gives up its spare slots and moves left by what the grow still
+    /// needs past them. The start of the range the moves cover; `None`
+    /// past the sub-list's start or [`REACH`] entries.
+    fn take_left(&mut self, painter: &[PRun], span: Span, mut need: u32) -> Option<u32> {
+        let sub = span.sub as usize;
+        let start = self.ends[sub] - self.counts[sub];
+        let mut at = span.pos;
+        self.chain.clear();
+        while need > 0 {
+            if at <= start || self.chain.len() == REACH {
+                return None;
+            }
+            let before = self.owner[at as usize - 1];
+            let moved = self.spans[before as usize];
+            debug_assert_eq!(moved.pos + moved.cap, at, "spans lie side by side");
+            let take = spare(moved, painter[before as usize]).min(need);
+            need -= take;
+            if need > moved.pos - start {
+                // More than the slots before it, spare or not.
+                return None;
+            }
+            self.chain
+                .push((before, moved.pos - need, moved.cap - take));
+            at = moved.pos;
+        }
+        Some(at)
+    }
+
+    /// Make [`Self::dirty`] staged writes: sorted, each at least
+    /// [`STAGED_SLOTS`] slots within the list, and merged. False when they
+    /// are more than [`STAGED_RANGES`] (past four times as many they are
+    /// not sorted), or the list is shorter than one staged write.
+    pub(crate) fn stage_ranges(&mut self) -> bool {
+        let len = self.order.len() as u32;
+        if self.dirty.len() > 4 * STAGED_RANGES || len < STAGED_SLOTS {
+            return false;
+        }
+        self.dirty.sort_unstable();
+        let mut kept = 0;
+        for at in 0..self.dirty.len() {
+            let (mut start, mut end) = self.dirty[at];
+            if end - start < STAGED_SLOTS {
+                end = (start + STAGED_SLOTS).min(len);
+                start = start.min(end - STAGED_SLOTS);
+            }
+            if kept > 0 && start <= self.dirty[kept - 1].1 {
+                let last = &mut self.dirty[kept - 1].1;
+                *last = (*last).max(end);
+            } else {
+                self.dirty[kept] = (start, end);
+                kept += 1;
+            }
+        }
+        self.dirty.truncate(kept);
+        kept <= STAGED_RANGES
+    }
+
+    /// The bytes of [`Self::dirty`]'s slots.
+    pub(crate) fn dirty_bytes(&self) -> u64 {
+        self.dirty
+            .iter()
+            .map(|&(start, end)| u64::from(end - start) * 4)
+            .sum()
     }
 
     /// One direct draw per run in painter's order, a barrier for each
     /// barrier; with `merge`, a run whose records follow the last draw's
     /// of the same kind joins it. Nothing goes in the order list.
     pub(crate) fn per_run(&mut self, painter: &[PRun], merge: bool) {
+        self.patchable = false;
+        self.held = 0;
+        self.dirty.clear();
         self.order.clear();
         self.items.clear();
         for entry in painter {
@@ -418,11 +825,54 @@ impl Lists {
         }
     }
 
-    /// Reserve the order list at a ring region's `capacity` instances, so
-    /// it never grows on the frame path.
+    /// Reserve the order list and its slot map at a ring region's
+    /// `capacity` instances, so they never grow on the frame path.
     pub(crate) fn reserve(&mut self, capacity: u32) {
         self.order.reserve(capacity as usize);
+        self.owner.reserve(capacity as usize);
     }
+
+    /// Reserve the spans for `entries` painter entries and the rewritten
+    /// ranges for `changes` changed entries a frame.
+    pub(crate) fn reserve_spans(&mut self, entries: usize, changes: usize) {
+        self.spans.reserve(entries);
+        self.dirty.reserve(changes);
+        self.chain.reserve(REACH);
+    }
+}
+
+/// The spare slots of `span`, whose entry is `entry` as it stands now: a
+/// grow may take them.
+const fn spare(span: Span, entry: PRun) -> u32 {
+    span.cap.saturating_sub(entry.count)
+}
+
+/// Fill a span's `slots`: `count` records from `first` (as many as fit),
+/// then [`SKIP`].
+fn write_span(slots: &mut [u32], first: u32, count: u32) {
+    let held = (count as usize).min(slots.len());
+    let (records, spare) = slots.split_at_mut(held);
+    for (slot, record) in records.iter_mut().zip(first..) {
+        *slot = record;
+    }
+    spare.fill(SKIP);
+}
+
+/// The records of each kind of the segment whose painter entry is `at`:
+/// its entries lie side by side.
+fn segment_records(painter: &[PRun], at: usize) -> [u32; S] {
+    let seg = painter[at].seg;
+    let start = painter[..at]
+        .iter()
+        .rposition(|entry| entry.seg != seg)
+        .map_or(0, |before| before + 1);
+    let mut records = [0u32; S];
+    for entry in painter[start..].iter().take_while(|entry| entry.seg == seg) {
+        if let Some(kind) = records.get_mut(entry.slot as usize) {
+            *kind += entry.count;
+        }
+    }
+    records
 }
 
 #[cfg(test)]
@@ -452,7 +902,10 @@ mod tests {
         ];
         let layer = [0, 1, 2, 0, 1, 2];
         let mut lists = Lists::default();
-        assert_eq!(lists.build(&painter, &layer, &[2], 4096, 1 << 10), Ok(()));
+        assert_eq!(
+            lists.build(&painter, &layer, &[2], 4096, 1 << 10, false),
+            Ok(())
+        );
         assert_eq!(
             lists.order,
             [10, 20, 50, 51, 52, 53, 60, 61, 62, 63, 11, 21],
@@ -465,6 +918,7 @@ mod tests {
             .collect();
         assert_eq!(draws, [(0, true, 0, 2), (1, true, 2, 8), (0, true, 10, 2)]);
         assert_eq!(lists.ordered_instances(), 12);
+        assert_eq!(lists.spare_slots(), 0, "an exact build has no spare slots");
     }
 
     #[test]
@@ -477,7 +931,10 @@ mod tests {
             run(2, 0, 200, 1),
         ];
         let mut lists = Lists::default();
-        assert_eq!(lists.build(&painter, &[0; 4], &[0], 4, 1 << 10), Ok(()));
+        assert_eq!(
+            lists.build(&painter, &[0; 4], &[0], 4, 1 << 10, false),
+            Ok(())
+        );
         assert_eq!(lists.order, [100, 200]);
         let draws: Vec<_> = lists
             .items
@@ -487,7 +944,10 @@ mod tests {
         assert_eq!(draws, [(0, true, 0, 1), (0, false, 7, 5), (0, true, 1, 1)]);
         // Not contiguous: no unit.
         let painter = [run(1, 0, 7, 3), run(1, 0, 11, 2)];
-        assert_eq!(lists.build(&painter, &[0; 2], &[0], 4, 1 << 10), Ok(()));
+        assert_eq!(
+            lists.build(&painter, &[0; 2], &[0], 4, 1 << 10, false),
+            Ok(())
+        );
         assert_eq!(lists.items.len(), 1);
         assert!(lists.items[0].ordered);
     }
@@ -518,7 +978,10 @@ mod tests {
         painter.insert(50, run(9999, 0, 50_000, 8));
         layer.insert(50, 1);
         let mut lists = Lists::default();
-        assert_eq!(lists.build(&painter, &layer, &[2, 2], 8, 1 << 12), Ok(()));
+        assert_eq!(
+            lists.build(&painter, &layer, &[2, 2], 8, 1 << 12, false),
+            Ok(())
+        );
         assert_eq!(lists.units.len(), 1, "the 8-record run is a unit");
         let mut drawn = Vec::new();
         for item in &lists.items {
@@ -564,7 +1027,10 @@ mod tests {
             run(1, 0, 9, 1),
         ];
         let mut lists = Lists::default();
-        assert_eq!(lists.build(&painter, &[0, 0, 0], &[0, 0], 4096, 3), Ok(()));
+        assert_eq!(
+            lists.build(&painter, &[0, 0, 0], &[0, 0], 4096, 3, false),
+            Ok(())
+        );
         let draws: Vec<_> = lists
             .items
             .iter()
@@ -575,7 +1041,7 @@ mod tests {
             [(1, true, 0, 2), (BARRIER, false, 0, 0), (0, true, 2, 1)]
         );
         assert_eq!(
-            lists.build(&painter, &[0, 0, 0], &[0, 0], 4096, 2),
+            lists.build(&painter, &[0, 0, 0], &[0, 0], 4096, 2, false),
             Err(3),
             "3 instances past 2"
         );
@@ -589,5 +1055,320 @@ mod tests {
             draws,
             [(1, false, 5, 2), (BARRIER, false, 0, 0), (0, false, 9, 1)]
         );
+    }
+
+    /// Lists built with spans and room for `changes` changed entries.
+    fn spanned() -> Lists {
+        let mut lists = Lists::default();
+        lists.reserve_spans(1024, 1024);
+        lists
+    }
+
+    /// The records the draws read in turn, spare slots left out; a
+    /// barrier as `u32::MAX`.
+    fn drawn(lists: &Lists) -> Vec<u32> {
+        let mut drawn = Vec::new();
+        for item in &lists.items {
+            match (item.slot, item.ordered) {
+                (BARRIER, _) => drawn.push(u32::MAX),
+                (_, true) => drawn.extend(
+                    lists.order[item.first as usize..(item.first + item.count) as usize]
+                        .iter()
+                        .filter(|&&slot| slot != SKIP),
+                ),
+                (_, false) => drawn.extend(item.first..item.first + item.count),
+            }
+        }
+        drawn
+    }
+
+    /// What a patched list must hold: every slot is its owner's span's,
+    /// each span its entry's records then spare slots, spans side by side
+    /// within their sub-list, and each sub-list's records counted.
+    fn check_spans(lists: &Lists, painter: &[PRun]) {
+        let mut live = vec![0u32; lists.counts.len()];
+        let mut at = 0usize;
+        while at < lists.order.len() {
+            let index = lists.owner[at];
+            let span = lists.span_of(index).expect("each slot's owner has a span");
+            assert_eq!(span.pos as usize, at, "spans lie side by side");
+            let entry = painter[index as usize];
+            assert!(entry.count <= span.cap, "{entry:?} fits {span:?}");
+            assert_eq!(span.held, entry.count);
+            for k in 0..span.cap {
+                let slot = lists.order[(span.pos + k) as usize];
+                let wanted = if k < entry.count {
+                    entry.first + k
+                } else {
+                    SKIP
+                };
+                assert_eq!(slot, wanted, "slot {k} of {span:?}");
+                assert_eq!(lists.owner[(span.pos + k) as usize], index);
+            }
+            assert!(span.pos + span.cap <= lists.ends[span.sub as usize]);
+            live[span.sub as usize] += span.held;
+            at += span.cap as usize;
+        }
+        assert_eq!(live, lists.live, "each sub-list's records");
+        assert_eq!(
+            lists.spare_slots(),
+            lists.ordered_instances() - live.iter().sum::<u32>()
+        );
+    }
+
+    #[test]
+    fn patched_lists_draw_what_a_build_draws() {
+        // Runs of 0 to 5 records over two kinds and three layers in two
+        // epochs, and a unit; each round changes some entries' first
+        // records and counts (a few to 0), as a frame whose segments'
+        // blocks moved does. Patched or built again, the lists draw what
+        // an exact build of the same painter list draws.
+        let (mut painter, mut layer) = (Vec::new(), Vec::new());
+        let (mut state, mut next) = (7u32, 1000u32);
+        let mut step = || {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            state >> 8
+        };
+        for seg in 0..300u32 {
+            if seg == 150 {
+                painter.push(PRun {
+                    slot: BARRIER,
+                    seg,
+                    ..PRun::default()
+                });
+                layer.push(0);
+                continue;
+            }
+            let count = step() % 6;
+            painter.push(run(seg, (step() % 2) as u8, next, count));
+            layer.push(step() % 3);
+            next += 8;
+        }
+        painter.insert(40, run(9999, 0, 50_000, 8));
+        layer.insert(40, 1);
+        let mut lists = spanned();
+        let mut exact = Lists::default();
+        assert_eq!(
+            lists.build(&painter, &layer, &[2, 2], 8, 1 << 12, true),
+            Ok(())
+        );
+        check_spans(&lists, &painter);
+        let (mut patched, mut relayouts, mut grows) = (0, 0, 0);
+        for round in 0..400 {
+            let mut changed = Vec::new();
+            for _ in 0..=step() % 6 {
+                let at = (step() as usize) % painter.len();
+                if painter[at].slot == BARRIER || changed.contains(&(at as u32)) {
+                    continue;
+                }
+                let count = if round % 50 == 49 { 0 } else { 1 + step() % 5 };
+                if lists
+                    .span_of(at as u32)
+                    .is_some_and(|span| count > span.cap)
+                {
+                    grows += 1;
+                }
+                painter[at].first = next;
+                painter[at].count = count;
+                next += 8;
+                changed.push(at as u32);
+            }
+            if lists.patch(&painter, &changed, 8) {
+                patched += 1;
+                check_spans(&lists, &painter);
+                assert!(!lists.dirty.is_empty() || changed.is_empty());
+            } else {
+                relayouts += 1;
+                assert_eq!(
+                    lists.build(&painter, &layer, &[2, 2], 8, 1 << 12, true),
+                    Ok(())
+                );
+                check_spans(&lists, &painter);
+            }
+            assert_eq!(
+                exact.build(&painter, &layer, &[2, 2], 8, 1 << 12, false),
+                Ok(())
+            );
+            assert_eq!(drawn(&lists), drawn(&exact), "round {round}");
+            assert!(lists.ordered_instances() >= exact.ordered_instances());
+        }
+        eprintln!("{patched} patched, {relayouts} built again, {grows} grows");
+        assert!(
+            patched > 300 && relayouts > 0 && grows > 50,
+            "{patched} patched, {relayouts} built again, {grows} grows"
+        );
+    }
+
+    #[test]
+    fn a_grow_takes_the_nearest_spare_slots() {
+        // Six one-record entries in one list with a quarter's slack: one
+        // spare slot, the last entry's.
+        let mut painter: Vec<PRun> = (0..6).map(|i| run(i, 0, 10 * i, 1)).collect();
+        let mut lists = spanned();
+        assert_eq!(
+            lists.build(&painter, &[0; 6], &[0], 4096, 1 << 10, true),
+            Ok(())
+        );
+        assert_eq!(lists.order, [0, 10, 20, 30, 40, 50, SKIP]);
+        assert_eq!(lists.items[0].count, 7, "the draw reads the spare slot");
+        assert_eq!(lists.spare_slots(), 1);
+        // The first grows to two: the others move right into it.
+        painter[0].count = 2;
+        assert!(lists.patch(&painter, &[0], 4096));
+        assert_eq!(lists.order, [0, 1, 10, 20, 30, 40, 50]);
+        assert_eq!(lists.dirty, [(0, 7)]);
+        check_spans(&lists, &painter);
+        // Back to one: rewritten in its span, which keeps the spare slot.
+        painter[0].count = 1;
+        assert!(lists.patch(&painter, &[0], 4096));
+        assert_eq!(lists.order, [0, SKIP, 10, 20, 30, 40, 50]);
+        assert_eq!(lists.dirty, [(0, 2)]);
+        // A new first record moves no other entry.
+        painter[3].first = 99;
+        assert!(lists.patch(&painter, &[3], 4096));
+        assert_eq!(lists.order, [0, SKIP, 10, 20, 99, 40, 50]);
+        assert_eq!(lists.dirty, [(4, 5)]);
+        // The third grows by one: no spare slot on its right, so the
+        // entries before it move left into the first's.
+        painter[2].count = 2;
+        assert!(lists.patch(&painter, &[2], 4096));
+        assert_eq!(lists.order, [0, 10, 20, 21, 99, 40, 50]);
+        assert_eq!(lists.dirty, [(0, 4)]);
+        check_spans(&lists, &painter);
+        // And by one more: no spare slot on either side.
+        painter[2].count = 3;
+        assert!(!lists.patch(&painter, &[2], 4096));
+    }
+
+    #[test]
+    fn lists_without_room_build_again() {
+        let painter: Vec<PRun> = (0..200).map(|i| run(i, 0, 10 * i, 1)).collect();
+        // Exact lists hold no spans.
+        let mut lists = spanned();
+        assert_eq!(
+            lists.build(&painter, &[0; 200], &[0], 4096, 1 << 10, false),
+            Ok(())
+        );
+        assert!(!lists.patch(&painter, &[3], 4096));
+        // A list left more than half spare (and past the floor).
+        assert_eq!(
+            lists.build(&painter, &[0; 200], &[0], 4096, 1 << 10, true),
+            Ok(())
+        );
+        let mut emptied = painter.clone();
+        let changed: Vec<u32> = (0..120).collect();
+        for entry in &mut emptied[..120] {
+            entry.count = 0;
+        }
+        assert!(!lists.patch(&emptied, &changed, 4096));
+        // An entry that held no records has no span.
+        let mut lists = spanned();
+        assert_eq!(
+            lists.build(&emptied, &[0; 200], &[0], 4096, 1 << 10, true),
+            Ok(())
+        );
+        let mut refilled = emptied.clone();
+        refilled[5].count = 1;
+        assert!(!lists.patch(&refilled, &[5], 4096));
+        // A segment whose records of a kind reach the fewest a direct unit
+        // holds: two runs of three, one grown to four (seven: it patches),
+        // then five, with 8; one-record segments after them give the room.
+        let mut pair = vec![run(0, 0, 0, 3), run(0, 0, 3, 3)];
+        pair.extend((1..40).map(|seg| run(seg, 0, 100 * seg, 1)));
+        let mut lists = spanned();
+        assert_eq!(lists.build(&pair, &[0; 41], &[0], 8, 1 << 10, true), Ok(()));
+        let mut grown = pair.clone();
+        grown[1].count = 4;
+        assert!(lists.patch(&grown, &[1], 8), "seven records patch");
+        grown[1].count = 5;
+        assert!(!lists.patch(&grown, &[1], 8));
+        // The unit itself has no span.
+        let unit = [run(0, 0, 0, 8), run(1, 0, 100, 1)];
+        let mut lists = spanned();
+        assert_eq!(lists.build(&unit, &[0; 2], &[0], 8, 1 << 10, true), Ok(()));
+        let mut moved = unit;
+        moved[0].first = 50;
+        assert!(!lists.patch(&moved, &[0], 8));
+        // Built with spans but a region with no room to spare: no slack,
+        // and a grow finds no spare slot.
+        let mut lists = spanned();
+        assert_eq!(
+            lists.build(&painter, &[0; 200], &[0], 4096, 200, true),
+            Ok(())
+        );
+        assert_eq!(lists.ordered_instances(), 200);
+        let mut grown = painter.clone();
+        grown[7].count = 2;
+        assert!(!lists.patch(&grown, &[7], 4096));
+        // An entry whose kind changed belongs to another list.
+        let mut lists = spanned();
+        assert_eq!(
+            lists.build(&painter, &[0; 200], &[0], 4096, 1 << 10, true),
+            Ok(())
+        );
+        let mut swapped = painter.clone();
+        swapped[9].slot = 1;
+        assert!(!lists.patch(&swapped, &[9], 4096));
+        assert!(lists.patch(&painter, &[9], 4096), "the same kind patches");
+    }
+
+    #[test]
+    fn staged_ranges_are_sorted_widened_and_merged() {
+        let painter: Vec<PRun> = (0..50).map(|i| run(i, 0, i, 1)).collect();
+        let mut lists = spanned();
+        assert_eq!(
+            lists.build(&painter, &[0; 50], &[0], 4096, 50, true),
+            Ok(())
+        );
+        lists.dirty = vec![(30, 40), (12, 13), (0, 1), (10, 11), (49, 50)];
+        assert!(lists.stage_ranges());
+        assert_eq!(lists.dirty, [(0, 4), (10, 16), (30, 40), (46, 50)]);
+        assert_eq!(lists.dirty_bytes(), 4 * (4 + 6 + 10 + 4));
+        lists.dirty = (0..=STAGED_RANGES as u32)
+            .map(|i| (i * 8, i * 8 + 1))
+            .collect();
+        lists.dirty.retain(|&(_, end)| end <= 50);
+        assert!(lists.stage_ranges(), "{} ranges", lists.dirty.len());
+        // Past the most a staged patch writes.
+        let painter: Vec<PRun> = (0..1000).map(|i| run(i, 0, i, 1)).collect();
+        let mut lists = spanned();
+        assert_eq!(
+            lists.build(&painter, &[0; 1000], &[0], 4096, 1000, true),
+            Ok(())
+        );
+        lists.dirty = (0..=STAGED_RANGES as u32)
+            .map(|i| (i * 8, i * 8 + 1))
+            .collect();
+        assert!(!lists.stage_ranges());
+        // A list shorter than one staged write.
+        let mut lists = spanned();
+        assert_eq!(
+            lists.build(&painter[..3], &[0; 3], &[0], 4096, 3, true),
+            Ok(())
+        );
+        lists.dirty = vec![(0, 1)];
+        assert!(!lists.stage_ranges());
+    }
+
+    #[test]
+    fn skip_is_the_shaders_spare_slot() {
+        let common = include_str!("../shaders/common.wgsl");
+        assert!(
+            common.contains(&format!("const KUI_SKIP: u32 = {SKIP:#x}u;")),
+            "common.wgsl names SKIP"
+        );
+        for kind in [
+            include_str!("../shaders/quad.wgsl"),
+            include_str!("../shaders/line.wgsl"),
+        ] {
+            let ordered = kind
+                .split("fn vs_ordered(")
+                .nth(1)
+                .and_then(|rest| rest.split("\n}\n").next())
+                .expect("each kind has vs_ordered");
+            let test = ordered.find("kui_skipped(record)").expect("tests SKIP");
+            let read = ordered.find("_vertex(vertex, record)").expect("reads");
+            assert!(test < read, "vs_ordered tests SKIP before it reads");
+        }
     }
 }
