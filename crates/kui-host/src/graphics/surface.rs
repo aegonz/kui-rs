@@ -370,9 +370,10 @@ impl WindowSurface {
     /// three (other counts are clamped to them), as the window's pacer
     /// decides on its display ([`kui_frame::PaceDisplay::drawables`]); the
     /// loop calls it when the window gets a display and on every display
-    /// move or rate change, and on a display that wants three also after a
-    /// rest, after the burst's eighth present call and on entering full
-    /// screen ([`crate::app::rest_drawables`]). Every call configures, even
+    /// move or rate change, on a display that wants three also after a
+    /// rest and after the burst's eighth present call, and on entering or
+    /// leaving full screen ([`crate::app::rest_drawables`]: three in full
+    /// screen on every display). Every call configures, even
     /// at the same count,
     /// so a display move reads display sync back too; a held drawable is
     /// dropped. Returns the refusal the configure left.

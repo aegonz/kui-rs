@@ -24,10 +24,20 @@
 //!   p50 (6.3 ms at most). Here it comes before anything is built, which
 //!   no window has measured yet.
 //!
-//! **Windowed only.** A full-screen window keeps its display's count: on
-//! the direct-to-display path the display holds one drawable on the glass
-//! and one queued, so with two every acquire waits for the next flip
-//! (F-166: the DELL ran at 53 % of its rate, every frame waiting about 3 ms).
+//! **Windowed only.** A full-screen window gets [`FULL_SCREEN_DRAWABLES`]
+//! (three) on every display, from its move in to its move out, and no rest
+//! drops them. On the direct-to-display path the display holds one drawable
+//! on the glass and one queued, so with two every acquire waits for the
+//! next flip (F-166, plan 3: the DELL at two ran at 53 % of its rate, its
+//! drawable wait 2.8-3.0 ms at p50; the panel at two at 62 %). The panel at
+//! three, with nothing in front of it, landed every frame a refresh after
+//! its target outside one outside GPU event, with drawable waits of
+//! 0.03-0.06 ms at p50. Back in a window, the display's count comes back at
+//! once (two on the panel and the LG).
+//!
+//! The pacer plans a full-screen window with its display's count, as plan 3
+//! measured the panel at three: the layer has one drawable more than the
+//! pacer's reserve key, skip bound and after-idle queue assume.
 //!
 //! The loop drops the count before it plans the burst's first frame, so the
 //! configure's time is not in that frame's acquire wait, which kui-frame's
@@ -42,6 +52,10 @@ pub const REST_DRAWABLES: u32 = 2;
 
 /// The burst's present calls after which its display's count comes back.
 pub const RISE_AFTER_CALLS: u32 = 8;
+
+/// The drawables a full-screen window gets, whatever its display wants
+/// (F-166). See the module doc.
+pub const FULL_SCREEN_DRAWABLES: u32 = 3;
 
 /// A window's drawable count across rests. See the module doc.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,11 +94,12 @@ impl RestDrawables {
     }
 
     /// The window's display wants `steady` drawables and refreshes every
-    /// `period`; the layer was configured with `steady`.
-    pub fn follow(&mut self, steady: u32, period: Duration) {
+    /// `period`: the count to configure the layer with now, `steady` or,
+    /// full screen, [`FULL_SCREEN_DRAWABLES`].
+    pub fn follow(&mut self, steady: u32, period: Duration) -> u32 {
         self.steady = steady;
-        self.layer = steady;
         self.idle = period.saturating_mul(u32::try_from(GRID_MAX_GAP_PERIODS).unwrap_or(u32::MAX));
+        self.configured(self.wanted())
     }
 
     /// A frame is about to be planned at `now`: the count to configure
@@ -107,22 +122,34 @@ impl RestDrawables {
     pub fn called(&mut self, called: Instant) -> Option<u32> {
         self.last_call = Some(called);
         self.calls = self.calls.saturating_add(1);
-        (self.calls == RISE_AFTER_CALLS && self.layer != self.steady)
-            .then(|| self.configured(self.steady))
+        let wanted = self.wanted();
+        (self.calls == RISE_AFTER_CALLS && self.layer != wanted).then(|| self.configured(wanted))
     }
 
     /// The window entered (`true`) or left full screen: the count to
-    /// configure now. Full screen takes the display's count at once.
+    /// configure now. Full screen takes [`FULL_SCREEN_DRAWABLES`] at once,
+    /// and a window the display's count. No display yet moves nothing.
     pub fn set_full_screen(&mut self, full_screen: bool) -> Option<u32> {
         self.full_screen = full_screen;
-        (full_screen && self.layer != self.steady).then(|| self.configured(self.steady))
+        let wanted = self.wanted();
+        (self.steady > 0 && self.layer != wanted).then(|| self.configured(wanted))
+    }
+
+    /// The count outside a rest: [`FULL_SCREEN_DRAWABLES`] or more full
+    /// screen, the display's count in a window (0: no display yet).
+    const fn wanted(&self) -> u32 {
+        if self.full_screen && self.steady > 0 && self.steady < FULL_SCREEN_DRAWABLES {
+            FULL_SCREEN_DRAWABLES
+        } else {
+            self.steady
+        }
     }
 
     /// The count after a rest: [`REST_DRAWABLES`] for a windowed window
-    /// whose display wants more, the display's count otherwise.
+    /// whose display wants more, the count outside a rest otherwise.
     const fn rest(&self) -> u32 {
         if self.full_screen || self.steady <= REST_DRAWABLES {
-            self.steady
+            self.wanted()
         } else {
             REST_DRAWABLES
         }
@@ -218,11 +245,11 @@ mod tests {
         }
     }
 
-    /// Full screen keeps the display's count: entering it at two gives
-    /// three at once, no rest drops it while it lasts, and after it the
-    /// next rest drops again.
+    /// Full screen on the DELL keeps three: entering it at two gives three
+    /// at once, no rest drops them while it lasts, leaving moves nothing
+    /// (the DELL wants three) and after it the next rest drops again.
     #[test]
-    fn full_screen_keeps_the_displays_count() {
+    fn full_screen_keeps_three_on_the_dell() {
         let mut rest = dell();
         let mut at = Instant::now();
         burst(&mut rest, &mut at, 3);
@@ -241,6 +268,44 @@ mod tests {
         assert_eq!(burst(&mut rest, &mut at, 10), [(0, 2, false), (7, 3, true)]);
     }
 
+    /// Full screen gives a display that wants two (the panel, the LG)
+    /// three at once, no rest drops them, a display move while it lasts
+    /// keeps them, and back in a window the display's two come back at
+    /// once and never move again.
+    #[test]
+    fn full_screen_gives_three_where_the_display_wants_two() {
+        let panel = Duration::from_nanos(8_333_333);
+        let mut rest = RestDrawables::new();
+        assert_eq!(rest.follow(2, panel), 2);
+        let mut at = Instant::now();
+        burst(&mut rest, &mut at, 3);
+        assert_eq!(rest.set_full_screen(true), Some(3), "at once");
+        assert_eq!(rest.set_full_screen(true), None, "already three");
+        for _ in 0..3 {
+            at += REST;
+            assert_eq!(burst(&mut rest, &mut at, 12), [], "no rest drops them");
+        }
+        let lg = Duration::from_nanos(13_333_333);
+        assert_eq!(rest.follow(2, lg), 3, "a move in full screen keeps three");
+        assert_eq!(rest.set_full_screen(false), Some(2), "back at once");
+        for _ in 0..3 {
+            at += REST;
+            assert_eq!(burst(&mut rest, &mut at, 12), []);
+        }
+        assert_eq!(rest.layer, 2);
+    }
+
+    /// Full screen before any display moves nothing; the display's first
+    /// reading then configures three.
+    #[test]
+    fn full_screen_before_a_display_waits_for_it() {
+        let mut rest = RestDrawables::new();
+        assert_eq!(rest.set_full_screen(true), None, "no display");
+        assert_eq!(rest.follow(2, Duration::from_nanos(8_333_333)), 3);
+        assert_eq!(rest.follow(3, DELL_PERIOD), 3);
+        assert_eq!(rest.set_full_screen(false), None, "the DELL wants three");
+    }
+
     /// A display move takes the new display's count and drops nothing by
     /// itself; no display at all moves nothing.
     #[test]
@@ -251,9 +316,9 @@ mod tests {
         at += REST;
         burst(&mut rest, &mut at, 4);
         assert_eq!(rest.layer, 2);
-        rest.follow(2, Duration::from_nanos(13_333_333));
+        assert_eq!(rest.follow(2, Duration::from_nanos(13_333_333)), 2);
         assert_eq!(rest.layer, 2);
-        rest.follow(3, DELL_PERIOD);
+        assert_eq!(rest.follow(3, DELL_PERIOD), 3);
         assert_eq!(rest.layer, 3, "configured with the display's count");
         assert_eq!(burst(&mut rest, &mut at, 10), []);
 

@@ -549,14 +549,15 @@ pub enum WindowEvent {
         display: kui_frame::PaceDisplay,
     },
 
-    /// The window entered or left full screen. The window loop keeps the
-    /// display's drawable count while it is full screen, and drops it after
-    /// a rest only while it is not ([`crate::app::rest_drawables`]). Not
-    /// coalesced: rare, and the newest one is applied last.
+    /// The window entered or left full screen. The window loop gives a
+    /// full-screen window three drawables on every display, with no drop
+    /// after a rest, and a window its display's count again, dropped after
+    /// a rest on a display that wants three ([`crate::app::rest_drawables`]).
+    /// Not coalesced: rare, and the newest one is applied last.
     ///
-    /// A loop starts windowed. A host that never sends this gets the drop
-    /// in full screen too, and on the direct-to-display path a burst's
-    /// first eight frames then wait for a flip each (F-166).
+    /// A loop starts windowed. A host that never sends this runs full
+    /// screen with the window's counts, and on the direct-to-display path
+    /// two drawables make every acquire wait for a flip (F-166).
     PresentationChanged {
         /// The window's presentation now.
         presentation: crate::window::WindowPresentation,
