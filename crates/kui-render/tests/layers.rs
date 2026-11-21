@@ -516,13 +516,13 @@ fn ordered_equals_direct() {
 }
 
 /// The instances of [`past_the_ring`]'s scene.
-const PAST_THE_RING: u32 = 70_000;
+const PAST_THE_RING: u32 = 270_000;
 
-/// 70 segments of 1,000 quads on the root row, all ordered (each run is
-/// shorter than `DIRECT_MIN`): 70,000 instances, past the order ring's
-/// first region (64 Ki), and the window's capacities for them.
+/// 270 segments of 1,000 quads on the root row, all ordered (each run is
+/// shorter than `DIRECT_MIN`): 270,000 instances, past the order ring's
+/// first region (256 Ki), and the window's capacities for them.
 fn past_the_ring() -> (Scene, WindowConfig) {
-    const SEGMENTS: usize = 70;
+    const SEGMENTS: usize = 270;
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let mut scene = Scene::new(vec![common::root_row(1.0, 0.0, 0.0)], SEGMENTS, &mut rng);
     for index in 0..SEGMENTS {
@@ -533,8 +533,8 @@ fn past_the_ring() -> (Scene, WindowConfig) {
         scene.live[index] = true;
     }
     let config = WindowConfig {
-        max_quads: 1 << 17,
-        max_segments: 128,
+        max_quads: 1 << 19,
+        max_segments: 512,
         ..config()
     };
     (scene, config)
@@ -550,7 +550,7 @@ fn lists_past_the_most_the_ring_holds_draw_run_by_run() {
     let (scene, config) = past_the_ring();
     let (expected, _) = drawn(&scene.full(), config, EncodeMode::PerRun);
     let shared = common::shared();
-    // A region may hold no more than its first 64 Ki.
+    // A region may hold no more than its first 256 Ki.
     let (mut window, target) = new_window(config, EncodeMode::Layered);
     window.set_order_ring_most(0);
     window.apply(&scene.full());
@@ -563,14 +563,14 @@ fn lists_past_the_most_the_ring_holds_draw_run_by_run() {
     );
     assert_eq!((report.ordered_instances, report.order_bytes), (0, 0));
     assert_eq!(report.instances, PAST_THE_RING);
-    assert!(report.draws <= 70, "{report:?}");
+    assert!(report.draws <= 270, "{report:?}");
     let pixels = target.read_pixels(&shared);
     assert!(pixels.chunks(4).any(|p| p != [0; 4]), "the scene draws");
     assert_eq!(differing(&pixels, &expected), 0);
-    // A region may hold 100,000: the lists' 70,000 fit, though the next
-    // power of two (131,072) does not.
+    // A region may hold 300,000: the lists' 270,000 fit, though the next
+    // power of two (524,288) does not.
     let (mut window, target) = new_window(config, EncodeMode::Layered);
-    window.set_order_ring_most(100_000);
+    window.set_order_ring_most(300_000);
     window.apply(&scene.full());
     let report = window.render_full(&target);
     let encode = window.counters().encode;
@@ -583,7 +583,7 @@ fn lists_past_the_most_the_ring_holds_draw_run_by_run() {
     assert_eq!(differing(&target.read_pixels(&shared), &expected), 0);
 }
 
-/// Lists past the order ring's first region (64 Ki instances) grow the ring
+/// Lists past the order ring's first region (256 Ki instances) grow the ring
 /// on that frame, a transition frame, rather than drawing run by run: the
 /// frame draws through the order list, with 4 bytes an ordered instance,
 /// what the per-run reference draws. The next frame (a theme) keeps it.

@@ -45,9 +45,10 @@ pub const DIRECT_MIN: u32 = 4096;
 /// Regions of the order ring.
 pub(crate) const RING_REGIONS: usize = 3;
 
-/// Instances a ring region holds when the window is made (768 KB for the
-/// three); it grows when a frame's lists need more.
-pub(crate) const RING_START: u32 = 1 << 16;
+/// Instances a ring region holds when the window is made (3 MB for the
+/// three), enough for a scene of about 250,000 ordered instances without a
+/// grow; it grows when a frame's lists need more.
+pub(crate) const RING_START: u32 = 1 << 18;
 
 /// Cumulative encode counters.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

@@ -86,10 +86,10 @@ pub struct WindowConfig {
 }
 
 impl Default for WindowConfig {
-    /// About 60 MB of slabs: 1 Mi retained quads (48 MB), 128 Ki retained
+    /// About 62 MB of slabs: 1 Mi retained quads (48 MB), 128 Ki retained
     /// lines (4 MB) and 4,096 transient records of each, 4,096 rows, the
-    /// 1 MB palette, the 4 KB dash table, the order ring (768 KB at first:
-    /// 64 Ki instances a region, grown when a frame needs more) and three
+    /// 1 MB palette, the 4 KB dash table, the order ring (3 MB at first:
+    /// 256 Ki instances a region, grown when a frame needs more) and three
     /// 2 MB staging regions; the retained
     /// blocks' budget is 52 MB, the whole retained space, inside the 64 MB
     /// per-window store budget. The free queue holds 2^18 frees per kind
