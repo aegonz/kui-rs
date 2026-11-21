@@ -1,14 +1,16 @@
-//! The incremental oracle: incremental equals fresh, and fifteen planted
-//! bugs (on the table, the edges, layout and the `Shared` store compare)
-//! and the alternating control are caught by the checks they break;
-//! the two edge bugs also by a behaviour check, with the edge check off.
-//! Each layout bug and each store bug is hunted by the check named, the
-//! others it may trip first ignored.
+//! The incremental oracle: incremental equals fresh, and eighteen planted
+//! bugs (on the table, the edges, layout, the `Shared` store compare and
+//! the hit index) and the alternating control are caught by the checks
+//! they break; the two edge bugs also by a behaviour check, with the edge
+//! check off. Each layout bug and each store bug is hunted by the check
+//! named, the others it may trip first ignored. The hit index's two
+//! order bugs need overlapping siblings, which the oracle's rows and
+//! columns never have: kui-core's own tests catch them.
 
 use kui_app::testing::incremental::{self, Check, Failure, Run};
 use kui_core::cells::StoreMutant;
 use kui_core::node::Mutant;
-use kui_core::phase::{EdgeMutant, LayoutMutant};
+use kui_core::phase::{EdgeMutant, HitMutant, LayoutMutant};
 
 #[test]
 fn incremental_equals_fresh_over_the_suite() {
@@ -75,6 +77,17 @@ fn passes_and_covers(run: Run) {
         summary.fresh * 2 >= owed,
         "{} of {owed} fresh comparisons: {summary:?}",
         summary.fresh
+    );
+    // The probes went through hit indexes, and found targets.
+    assert!(
+        summary.indexed * 2 > summary.steps,
+        "a hit index in {} of {} steps: {summary:?}",
+        summary.indexed,
+        summary.steps
+    );
+    assert!(
+        summary.probe_hits > 0,
+        "no probe found a target: {summary:?}"
     );
 }
 
@@ -185,8 +198,9 @@ fn an_alternating_read_order_is_caught() {
 /// A run with `mutant` planted on the live layout, every check but
 /// `check` and the ones it needs ignored: it must fail `check`.
 fn hunt_layout(mutant: LayoutMutant, check: Check) {
-    const LAYOUT: &[Check] = &[Check::Frames, Check::Lanes, Check::Fresh];
-    const LANES: &[Check] = &[Check::Frames, Check::Layout, Check::Fresh];
+    // A wrong rect moves the model's hit targets too.
+    const LAYOUT: &[Check] = &[Check::Frames, Check::Lanes, Check::Fresh, Check::Hits];
+    const LANES: &[Check] = &[Check::Frames, Check::Layout, Check::Fresh, Check::Hits];
     let ignore = match check {
         Check::Layout => LAYOUT,
         Check::Lanes => LANES,
@@ -285,4 +299,28 @@ fn a_shared_compare_on_the_wrong_side_is_caught_by_the_outputs() {
         &[Check::Frames, Check::Lanes, Check::Fresh],
         Check::Outputs,
     );
+}
+
+/// A run with `mutant` planted on the live hit index: the probes must
+/// fail.
+fn hunt_hits(mutant: HitMutant) {
+    let failure = incremental::check_with(&Run::HUNT, |phases| phases.plant_hits(mutant))
+        .expect_err("the planted bug went unseen");
+    println!("{mutant:?}: {failure}");
+    assert!(failure.failed(Check::Hits), "{failure}");
+}
+
+#[test]
+fn a_missing_refit_is_caught_by_the_probes() {
+    hunt_hits(HitMutant::NoRefit);
+}
+
+#[test]
+fn a_missing_rebuild_is_caught_by_the_probes() {
+    hunt_hits(HitMutant::NoRebuild);
+}
+
+#[test]
+fn a_refit_of_a_stale_leaf_is_caught_by_the_probes() {
+    hunt_hits(HitMutant::StaleLeaf);
 }

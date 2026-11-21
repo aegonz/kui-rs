@@ -99,7 +99,13 @@
 //! - a batch with no read-list change and no unmount wrote no edge and
 //!   left the edges' fingerprint as it was (`EdgeWrites`);
 //! - every node's last reads saw the model's current values, but for
-//!   the runs deferred to the next frame (`Outputs`).
+//!   the runs deferred to the next frame (`Outputs`);
+//! - four probe points, two at random and two at live nodes' centres,
+//!   find the target the model's layout and flags give by the dispatch
+//!   module's hit rule (`Hits`). The live window indexes every parent
+//!   with more than two children, so the probes go through the hit index
+//!   and its upkeep. `POINTER` is drawn for no node at or under a nested
+//!   `OVERLAY` node, which a debug build refuses.
 //!
 //! Every `fresh_every` steps a fresh window is built from the model, with
 //! its values and viewport, and its projection, every node's reads (by
@@ -129,14 +135,15 @@ use std::fmt;
 
 use kui_core::cells::{CellId, Changes, Latest, LatestTx, Local, Shared, SharedTx};
 use kui_core::inbox::{Budget, Inbox, InboxTx, Overflow};
+use kui_core::input::Point;
 use kui_core::layout::{Constraints, Cross, Fit, Main, Size, fit, snap};
 use kui_core::node::{
     LaneBits, MountSpec, NodeFlags, NodeId, NodeKind, NodeTable, RecordReserve, ReserveTotals,
 };
 use kui_core::phase::lane::{self, Lane};
 use kui_core::phase::{
-    BUILD, Body, BuildCx, Config, DemandClass, MEASURE, Marks, MeasureCx, PAINT, PLACE, PROPS,
-    PaintCx, Phases, PlaceCx, PropsCx, Rd, StateId,
+    BUILD, Body, BuildCx, Config, DemandClass, HitIndex, MEASURE, Marks, MeasureCx, PAINT, PLACE,
+    PROPS, PaintCx, Phases, PlaceCx, PropsCx, Rd, StateId,
 };
 use kui_core::slots::At;
 use kui_records::{KindId, PropId};
@@ -194,6 +201,9 @@ pub const BURST: u8 = 8;
 pub const INGEST: usize = 3;
 /// The values drawn: a small range, so equal stores and sets come up.
 const VALUES: u64 = 4;
+/// The live window's hit index: a parent with more than two children
+/// keeps one, and drops it below two.
+const HIT_INDEX: HitIndex = HitIndex { above: 2, below: 2 };
 
 /// The events of a push of `count` from `local` and `value`: event `i`
 /// sets local `local + i` to `value + i`, both wrapped to their ranges.
@@ -1572,6 +1582,93 @@ impl Reference {
         self.layout.get(&key).map_or([0.0; 4], |laid| laid.rect)
     }
 
+    /// The target a hit at `at` finds on the last frame's layout, by the
+    /// dispatch module's rule: the `OVERLAY` roots, then the others, each
+    /// last to first; a node takes hits only inside its rect, and so does
+    /// its subtree; its children last to first; the deepest `POINTER`
+    /// node. The window's own root takes none.
+    fn hit(&self, at: Point) -> Option<Key> {
+        for overlay in [true, false] {
+            for &root in self.roots.iter().rev() {
+                if self.node(root).spec.flags.contains(NodeFlags::OVERLAY) == overlay
+                    && let Some(target) = self.hit_under(root, Point::ZERO, at)
+                {
+                    return Some(target);
+                }
+            }
+        }
+        None
+    }
+
+    fn hit_under(&self, key: Key, base: Point, at: Point) -> Option<Key> {
+        let [x, y, width, height] = self.rect(key);
+        let origin = Point::new(base.x + x, base.y + y);
+        let inside = at.x >= origin.x
+            && at.x < origin.x + width
+            && at.y >= origin.y
+            && at.y < origin.y + height;
+        if !inside {
+            return None;
+        }
+        let node = self.node(key);
+        node.children
+            .iter()
+            .rev()
+            .find_map(|&child| self.hit_under(child, origin, at))
+            .or_else(|| node.spec.flags.contains(NodeFlags::POINTER).then_some(key))
+    }
+
+    /// `key`'s centre in the window.
+    fn centre(&self, key: Key) -> Point {
+        let [_, _, width, height] = self.rect(key);
+        let mut centre = Point::new(width / 2.0, height / 2.0);
+        let mut at = Some(key);
+        while let Some(key) = at {
+            let [x, y, ..] = self.rect(key);
+            centre = Point::new(centre.x + x, centre.y + y);
+            at = self.node(key).parent;
+        }
+        centre
+    }
+
+    /// Whether `parent` or an ancestor of it, short of its root, has
+    /// `OVERLAY`.
+    fn nested_overlay(&self, parent: Option<Key>) -> bool {
+        let mut at = parent;
+        while let Some(key) = at {
+            let node = self.node(key);
+            if node.parent.is_some() && node.spec.flags.contains(NodeFlags::OVERLAY) {
+                return true;
+            }
+            at = node.parent;
+        }
+        false
+    }
+
+    /// Whether a node below `key` has `POINTER`.
+    fn pointer_below(&self, key: Key) -> bool {
+        self.node(key).children.iter().any(|&child| {
+            self.node(child).spec.flags.contains(NodeFlags::POINTER) || self.pointer_below(child)
+        })
+    }
+
+    /// `flags` for a node under `parent`, kept to the hit rule: no
+    /// `POINTER` node at or under a nested `OVERLAY` node. `below`: a node
+    /// in its subtree has `POINTER`.
+    fn hit_rule(&self, parent: Option<Key>, below: bool, mut flags: NodeFlags) -> NodeFlags {
+        if self.nested_overlay(parent) {
+            flags.remove(NodeFlags::POINTER);
+        }
+        if parent.is_some() && flags.contains(NodeFlags::OVERLAY) {
+            if below {
+                flags.remove(NodeFlags::OVERLAY);
+            } else {
+                flags.remove(NodeFlags::POINTER);
+            }
+        }
+        flags
+    }
+
     /// The live nodes' reserves, summed.
     fn totals(&self) -> ReserveTotals {
         let mut totals = ReserveTotals::default();
@@ -2431,6 +2528,7 @@ impl Live {
         let config = Config {
             ingest: Budget::events(INGEST),
             strict_phase_writes: false,
+            hit_index: HIT_INDEX,
             ..Config::default()
         };
         let env = Env::PANEL.with_viewport(screen.viewport());
@@ -2799,6 +2897,8 @@ pub enum Check {
     /// A fresh window built from the model projects, reads or sees
     /// otherwise.
     Fresh,
+    /// A probe point's hit target differs from the model's.
+    Hits,
 }
 
 /// A run's shape.
@@ -2894,6 +2994,10 @@ pub struct Summary {
     /// the viewport, under the constraints of the frame before last and
     /// not of the last (F-9's A, B, A through flex).
     pub returns: u64,
+    /// Steps that ended with a parent indexed for hit tests.
+    pub indexed: u64,
+    /// Probe points that found a target.
+    pub probe_hits: u64,
 }
 
 impl Summary {
@@ -2993,6 +3097,8 @@ pub fn check_with_shared(
 /// Run `run`, with `plant` applied to the live side before the first op.
 fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Failure> {
     let mut rng = Rng(run.seed);
+    // The probes draw apart, so they leave the ops as they were.
+    let mut probes = Rng(run.seed ^ 0x5052_4f42_4553_0000);
     let mut reference = Reference::default();
     let mut live = Live::new(reference.values(), reference.screen);
     plant(&mut live);
@@ -3068,13 +3174,6 @@ fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Fa
                 format!("(key, lane) ran but not in the model {extra:?}; missing {missing:?}"),
             ));
         }
-        // A frame's lists last until the next frame: a step that built
-        // none shows the one before.
-        if seen.step.builds > 0
-            && let Some(failure) = live.lists_differ(&reference)
-        {
-            failures.push((Check::Layout, failure));
-        }
         let writes = seen.step.visits.edge_writes();
         let rewritten = live.phases().edge_fingerprint() != fingerprint;
         if quiet && (writes != 0 || rewritten) {
@@ -3087,6 +3186,13 @@ fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Fa
             ));
         }
         check_step(&reference, &live, seen.step.builds != 0, &mut failures);
+        check_hits(
+            &reference,
+            &mut live,
+            &mut probes,
+            &mut summary,
+            &mut failures,
+        );
         // A fresh window runs what the live one deferred: the comparison
         // waits for a step with nothing deferred.
         fresh_owed |= summary.steps % run.fresh_every == 0;
@@ -3155,6 +3261,11 @@ fn check_step(
     built: bool,
     failures: &mut Vec<(Check, String)>,
 ) {
+    // A frame's lists last until the next frame: a step that built none
+    // shows the one before.
+    if built && let Some(failure) = live.lists_differ(reference) {
+        failures.push((Check::Layout, failure));
+    }
     if let Some(difference) = live.project().first_difference(&reference.project()) {
         failures.push((Check::Structure, difference));
     }
@@ -3268,6 +3379,44 @@ fn check_step(
             ));
         }
     }
+}
+
+/// Four probe points, two at random in the viewport and two at live
+/// nodes' centres, find the model's targets (see [`Check::Hits`]).
+fn check_hits(
+    reference: &Reference,
+    live: &mut Live,
+    rng: &mut Rng,
+    summary: &mut Summary,
+    failures: &mut Vec<(Check, String)>,
+) {
+    let viewport = reference.screen.root().max;
+    let fraction = |rng: &mut Rng| rng.below(1 << 16) as f32 / 65_536.0;
+    for probe in 0..4 {
+        let at = if probe >= 2 && !reference.is_empty() {
+            reference.centre(any_live(rng, reference))
+        } else {
+            Point::new(
+                fraction(rng) * viewport.width,
+                fraction(rng) * viewport.height,
+            )
+        };
+        let want = reference.hit(at);
+        let found = live.harness.core_mut().phases_mut().hit(at);
+        let got = found.map(|id| live.key_of(id));
+        summary.probe_hits += u64::from(want.is_some());
+        if got != want {
+            failures.push((
+                Check::Hits,
+                format!(
+                    "a hit at {} {} found {got:?}, the model's {want:?}",
+                    at.x, at.y
+                ),
+            ));
+            break;
+        }
+    }
+    summary.indexed += u64::from(live.phases().hit_indexes() > 0);
 }
 
 /// A fresh window built from the model, with its values, projects, reads
@@ -3385,11 +3534,14 @@ fn draw_mount(rng: &mut Rng, reference: &Reference, run: &Run) -> Option<Op> {
     } else {
         Some(any_live(rng, reference))
     };
+    let at = place(rng, reference.siblings(parent));
+    let mut spec = spec(rng);
+    spec.flags = reference.hit_rule(parent, false, spec.flags);
     Some(Op::Mount {
         key: reference.next_key(),
         parent,
-        at: place(rng, reference.siblings(parent)),
-        spec: spec(rng),
+        at,
+        spec,
     })
 }
 
@@ -3412,9 +3564,15 @@ fn draw_move(rng: &mut Rng, reference: &Reference, _run: &Run) -> Option<Op> {
 }
 
 fn draw_flags(rng: &mut Rng, reference: &Reference, _run: &Run) -> Option<Op> {
-    (!reference.is_empty()).then(|| Op::Flags {
-        key: any_live(rng, reference),
-        flags: flags(rng),
+    if reference.is_empty() {
+        return None;
+    }
+    let key = any_live(rng, reference);
+    let parent = reference.node(key).parent;
+    let below = reference.pointer_below(key);
+    Some(Op::Flags {
+        key,
+        flags: reference.hit_rule(parent, below, flags(rng)),
     })
 }
 
@@ -3630,6 +3788,9 @@ fn flags(rng: &mut Rng) -> NodeFlags {
     }
     if rng.chance(15) {
         flags |= NodeFlags::OVERLAY;
+    }
+    if rng.chance(35) {
+        flags |= NodeFlags::POINTER;
     }
     flags
 }
