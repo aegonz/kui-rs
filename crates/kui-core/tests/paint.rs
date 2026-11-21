@@ -1,4 +1,4 @@
-//! Paint to records (S7a), through a window's frames: the cutoff, roots
+//! Paint to records, through a window's frames: the cutoff, roots
 //! and moves, removals, keys, FULL, the palette, and records in their
 //! root's units; and the test hooks (the replay, the stored segments, the
 //! Paint recheck).
@@ -303,6 +303,41 @@ fn a_moved_root_writes_its_row_and_a_moved_non_root_re_records() {
     assert_eq!(w.delta.rows()[0].row.affine[2], [7.0, 9.5]);
 }
 
+/// A moved non-root walks its subtree down to the roots below it and not
+/// into them, so the walk does not grow with what a root below holds; a
+/// moved non-root under another that moved walks nothing more.
+#[test]
+fn a_move_walks_down_to_the_roots_below_once() {
+    let mut w = Window::new();
+    let root = w.root();
+    let outer = w.mount(root, container(), Tile::default());
+    let inner = w.mount(outer, container(), Tile::default());
+    let below = w.mount(inner, root_leaf(), Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 1));
+    for _ in 0..200 {
+        w.mount(below, leaf(), Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 2));
+    }
+    w.frame();
+    // The outer container moves: it, the inner one and the root below.
+    w.edit(root, PLACE_LANE, |tile| tile.at = vec![[3.0, 0.0]]);
+    let before = w.stats();
+    w.frame();
+    assert_eq!(w.stats().move_walked - before.move_walked, 3);
+    assert_eq!(w.stats().origin_writes - before.origin_writes, 1);
+    // Both containers move: the inner one is in the outer one's walk.
+    w.edit(root, PLACE_LANE, |tile| tile.at = vec![[5.0, 0.0]]);
+    w.edit(outer, PLACE_LANE, |tile| tile.at = vec![[1.0, 0.0]]);
+    let before = w.stats();
+    w.frame();
+    assert_eq!(w.stats().move_walked - before.move_walked, 3);
+    assert_eq!(w.stats().origin_writes - before.origin_writes, 1);
+    let row = w.delta.rows()[0].row;
+    assert_eq!(
+        row.affine[2],
+        [6.0, 0.0],
+        "both moves are in the root's row"
+    );
+}
+
 /// A child's records add the offsets of the nodes up to its root, each
 /// rounded to whole device pixels and divided by the scale once.
 #[test]
@@ -532,6 +567,60 @@ fn records_past_the_reserve_are_counted_and_kept() {
     w.edit(a, PAINT_LANE, |tile| tile.line = true);
     assert!(w.frame().shown, "the line is back");
     assert_eq!(w.written(), [a.index()]);
+}
+
+/// Draws quads and lines in the order given.
+struct Runs(Vec<KindId>);
+
+impl Body for Runs {
+    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        for (k, kind) in self.0.iter().enumerate() {
+            let x = k as f32;
+            if *kind == KindId::Quad {
+                cx.fill_rect([x, 0.0, x + 1.0, 1.0], Paint::slot(1));
+            } else {
+                cx.draw_line([x, 0.0], [x, 1.0], 1.0, Paint::slot(1));
+            }
+        }
+    }
+}
+
+/// A Paint within its reserve's bytes but in more runs than it declared
+/// needs more header blocks than its chunk holds: it is past its reserve.
+/// Its control draws the same records in the runs declared.
+#[test]
+fn runs_past_the_reserve_are_counted() {
+    let mut w = Window::new();
+    let root = w.root();
+    let spec = MountSpec {
+        reserve: RecordReserve::NONE
+            .records(KindId::Quad, 2)
+            .records(KindId::Line, 2),
+        ..leaf()
+    };
+    let (quad, line) = (KindId::Quad, KindId::Line);
+    let before = w.stats();
+    let mut lease = w.phases.lease();
+    lease
+        .mount(
+            Some(root),
+            At::End,
+            spec,
+            Runs(vec![quad, quad, line, line]),
+        )
+        .expect("a mount");
+    lease
+        .mount(
+            Some(root),
+            At::End,
+            spec,
+            Runs(vec![quad, line, quad, line]),
+        )
+        .expect("a mount");
+    w.frame();
+    let after = w.stats();
+    assert_eq!(after.paints - before.paints, 2);
+    assert_eq!(after.over_reserve - before.over_reserve, 1, "{after:?}");
 }
 
 /// Paint on a node with no segment stops a debug build and names the fix.
@@ -861,6 +950,45 @@ fn a_group_off_a_root_stops_a_debug_build() {
     };
     w.mount(root, spec, tile);
     w.frame();
+}
+
+/// A release build draws a group off a root, or with a row the node does
+/// not own, as the node's other records (its base, its root's row) and
+/// counts it.
+#[cfg(not(debug_assertions))]
+#[test]
+fn a_bad_group_is_counted_and_drawn_in_place() {
+    let mut w = Window::new();
+    let root = w.root();
+    let parent = w.mount(root, container(), Tile::default());
+    w.edit(root, PLACE_LANE, |tile| tile.at = vec![[4.0, 2.0]]);
+    let spec = MountSpec { rows: 1, ..leaf() };
+    let tile = Tile {
+        group: Some(Group::Own),
+        ..Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 1)
+    };
+    let g = w.mount(parent, spec, tile);
+    let before = w.stats();
+    w.frame();
+    assert_eq!(w.stats().bad_groups - before.bad_groups, 1);
+    let quads = w.quads(g);
+    assert_eq!(quads[0].row(), row(root, &w.phases).get());
+    assert_eq!(quads[0].rect, [4.0, 2.0, 5.0, 3.0]);
+    // A root's group with another node's row.
+    let other = w.phases.nodes().node(root).unwrap().origin_row().unwrap();
+    let tile = Tile {
+        group: Some(Group::Row(other)),
+        ..Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 1)
+    };
+    let spec = MountSpec {
+        rows: 1,
+        ..root_leaf()
+    };
+    let r = w.mount(root, spec, tile);
+    let before = w.stats();
+    w.frame();
+    assert_eq!(w.stats().bad_groups - before.bad_groups, 1);
+    assert_eq!(w.quads(r)[0].row(), row(r, &w.phases).get());
 }
 
 /// A group with a row the node does not own stops a debug build.

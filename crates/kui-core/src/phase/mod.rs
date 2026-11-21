@@ -639,6 +639,25 @@ pub(crate) struct Tree {
     no_data_mark: bool,
 }
 
+/// Whether a non-root between `node` and its segment root moved in frame
+/// `frame`: its move walk covers `node`'s subtree.
+fn moved_above(table: &NodeTable, entries: &[Entry], frame: u32, node: NodeRef<'_>) -> bool {
+    let mut parent = node.parent();
+    while let Some(id) = parent {
+        let Some(up) = table.node(id) else {
+            return false;
+        };
+        if up.flags().contains(NodeFlags::ORIGIN) {
+            return false;
+        }
+        if entries[id.index() as usize].moved == frame {
+            return true;
+        }
+        parent = up.parent();
+    }
+    false
+}
+
 /// Whether a flags change from `old` to `new` changes what a hit test
 /// finds: `POINTER` takes hits, and the chain it finds asks its `CURSOR`
 /// nodes. (`OVERLAY`, which orders the roots, is fixed at mount.)
@@ -1622,10 +1641,11 @@ impl Phases {
         }
     }
 
-    /// The Place→Paint boundary's moves (S7 §3): a moved segment root's
-    /// origin row is queued; a moved non-root re-paints itself and its
-    /// descendants down to the first roots below it, whose origin rows are
-    /// queued.
+    /// The Place→Paint boundary's moves: a moved segment root's origin row
+    /// is queued; a moved non-root re-paints itself and its descendants
+    /// down to the first roots below it, whose origin rows are queued. The
+    /// walk steps over the roots' subtrees, and a moved non-root under
+    /// another one that moved walks nothing: the walk above covers it.
     fn paint_moves(&mut self) {
         let Self {
             tree, layout, walk, ..
@@ -1638,20 +1658,21 @@ impl Phases {
                 tree.paint.queue_moved_origin(moved);
                 continue;
             }
-            walk.clear();
-            // Preorder, skipping the subtree of each root met below.
-            let mut below = None;
-            for id in tree.table.preorder(moved).into_iter().flatten() {
-                let node = tree.table.node(id).expect("a preorder walks mounted nodes");
-                if below.is_some_and(|depth| node.depth() > depth) {
-                    continue;
-                }
-                below = None;
-                if node.flags().contains(NodeFlags::ORIGIN) {
-                    below = Some(node.depth());
-                }
-                walk.push(id);
+            if moved_above(&tree.table, &tree.entries, layout.frame, node) {
+                continue;
             }
+            walk.clear();
+            let Some(mut nodes) = tree.table.preorder(moved) else {
+                continue;
+            };
+            while let Some(id) = nodes.next() {
+                walk.push(id);
+                let node = tree.table.node(id).expect("a preorder walks mounted nodes");
+                if node.flags().contains(NodeFlags::ORIGIN) {
+                    nodes.skip_children();
+                }
+            }
+            tree.paint.count_move_walk(walk.len());
             for &id in walk.iter() {
                 let node = tree.table.node(id).expect("listed just now");
                 let flags = node.flags();

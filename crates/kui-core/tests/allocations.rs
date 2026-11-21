@@ -13,7 +13,7 @@ use kui_core::cells::{Changes, Latest, Rows, Shared, writer_waits};
 use kui_core::inbox::{Budget, Inbox, Never, Tail, TryPushError};
 use kui_core::latest_map::LatestMap;
 use kui_core::layout::{Constraints, Size};
-use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind};
+use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind, SegmentSpec};
 use kui_core::phase::{
     BUILD, Body, BuildCx, Config, MEASURE, MeasureCx, Phases, Rd, TextConfig, lane,
 };
@@ -183,6 +183,42 @@ fn the_paint_frames_allocate_nothing() {
         });
         assert_eq!(measured, 0, "{kind:?}");
     }
+}
+
+/// Segment roots mounted and unmounted between two frames, many more
+/// times than the window has node slots, allocate no more than plain
+/// nodes do: the painter drops the origin rows of the roots gone before
+/// its list grows. (The mount path's own lists grow with the churn either
+/// way.)
+#[test]
+fn root_churn_between_frames_grows_no_painter_list() {
+    let churn = |spec: MountSpec| {
+        let config = Config {
+            nodes: 16,
+            ..Config::default()
+        };
+        let mut phases = Phases::new(config, || {}, ());
+        phases.set_viewport(800, 600, 1.0);
+        let mut delta = FrameDelta::new();
+        phases.frame(true, &mut delta);
+        delta.reset();
+        let measured = allocations(|| {
+            let mut lease = phases.lease();
+            let root = lease.root();
+            for _ in 0..400 {
+                let id = lease.mount(Some(root), At::End, spec, ()).expect("a mount");
+                lease.unmount(id).expect("mounted");
+            }
+        });
+        phases.frame(false, &mut delta);
+        measured
+    };
+    let plain = MountSpec::new(NodeKind::new(1));
+    let root = plain.segment(SegmentSpec {
+        overlay: false,
+        root: true,
+    });
+    assert_eq!(churn(root), churn(plain));
 }
 
 #[test]
