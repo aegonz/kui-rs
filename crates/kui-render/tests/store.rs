@@ -369,10 +369,10 @@ fn two_windows_submit_and_poll_under_the_lock() {
 /// The index rule: each window polls its own last submission, so window
 /// B's heavy frame never makes window A stage once A's own frame is done.
 /// B's busy pass doubles until B's frame is still running when A checks
-/// (a loaded machine can stall the test thread past a short one). A frame
-/// of B that ran past 1 s and still ended before A's check fails the test
-/// (the next would pass 2 s): by then the busy pass is not keeping the
-/// GPU busy.
+/// (a loaded machine can stall the test thread past a short one). The test
+/// fails if B's frame ran 1 s or more, or the pass doubled 16 times,
+/// without outlasting the check: the busy pass is then not keeping the GPU
+/// busy.
 #[test]
 fn another_windows_heavy_frame_never_makes_a_window_stage() {
     let shared = common::shared();
@@ -382,7 +382,7 @@ fn another_windows_heavy_frame_never_makes_a_window_stage() {
     a.apply(&scene.full());
     b.apply(&scene.full());
     let mut iterations = BUSY_ITERATIONS;
-    loop {
+    for doubling in 0.. {
         let busy = common::busy_pipeline(&shared, iterations);
         let staged = a.counters().upload.frames_staged;
         let (_, index) = a.render_full_timed(&a_target, None, || {});
@@ -410,7 +410,7 @@ fn another_windows_heavy_frame_never_makes_a_window_stage() {
             break;
         }
         assert!(
-            b_frame < Duration::from_secs(1),
+            b_frame < Duration::from_secs(1) && doubling < 16,
             "B's frame never outlasted A's check, though it ran {b_frame:?} \
              at {iterations} iterations"
         );
