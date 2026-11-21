@@ -294,6 +294,11 @@ pub struct FrameReport {
     pub footprint_writes: u32,
     /// Layer offsets computed, of runs and container groups.
     pub layer_writes: u32,
+    /// Entries the layering walked in passes over a whole group or the
+    /// whole painter list (footprints, offsets, a group's profile, the
+    /// absolute layers): 0 on a frame that layered only what changed, and
+    /// the measure of a frame's cost that grows with the scene.
+    pub entries_walked: u32,
     /// Nanoseconds preparing the draws: the painter list brought up to
     /// date (a re-sort and a walk after a structural change), the layers
     /// and the draw lists. Only with the `metrics` feature; 0 without.
@@ -765,6 +770,14 @@ impl WindowRenderer {
         self.encoder.set_direct_min(direct_min);
     }
 
+    /// Each painter entry's absolute layer, as the last frame left them
+    /// (barriers 0). For tests: an incremental update must leave what a
+    /// window layering from scratch computes.
+    #[cfg(feature = "testing")]
+    pub fn layers(&self) -> Vec<u32> {
+        self.encoder.layers().to_vec()
+    }
+
     /// The most instances a region of the order ring may grow to, in place
     /// of the device's binding limit (never below the region's size now):
     /// lists past it draw run by run. The next frame builds its lists
@@ -865,6 +878,7 @@ impl WindowRenderer {
         report.lists_built = prepared.rebuilt;
         report.footprint_writes = prepared.layers.footprints;
         report.layer_writes = prepared.layers.layers;
+        report.entries_walked = prepared.layers.walked;
         report.ordered_instances = lists.ordered_instances();
         #[cfg(feature = "metrics")]
         {

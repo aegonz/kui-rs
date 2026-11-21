@@ -195,7 +195,10 @@ struct Containers {
     entry_dirty: Vec<bool>,
     /// Container rows whose pixel changed.
     px_dirty: Vec<bool>,
-    any_dirty: bool,
+    /// The rows `row_dirty` and `entry_dirty` mark, each once: the flags
+    /// are cleared through them, and the layering seeds from them.
+    dirty_rows: Vec<u32>,
+    dirty_entries: Vec<u32>,
     /// A row's container, or a container's parent, changed: the groups
     /// must be cut again.
     regroup: bool,
@@ -212,14 +215,20 @@ impl Containers {
             self.row_dirty = vec![false; max_rows];
             self.entry_dirty = vec![false; max_rows];
             self.px_dirty = vec![false; max_rows];
+            self.dirty_rows = Vec::with_capacity(max_rows);
+            self.dirty_entries = Vec::with_capacity(max_rows);
             self.version = None;
         }
         self.regroup = false;
+        for &row in &self.dirty_rows {
+            self.row_dirty[row as usize] = false;
+        }
+        for &row in &self.dirty_entries {
+            self.entry_dirty[row as usize] = false;
+        }
+        self.dirty_rows.clear();
+        self.dirty_entries.clear();
         if self.version == Some(rows.version) {
-            if std::mem::take(&mut self.any_dirty) {
-                self.row_dirty.fill(false);
-                self.entry_dirty.fill(false);
-            }
             return false;
         }
         self.version = Some(rows.version);
@@ -238,8 +247,14 @@ impl Containers {
                 || px_dirty;
             regroup |= old.container != new.container
                 || (new.container == index as u32 && old.parent != new.parent);
-            self.row_dirty[index] = row_dirty;
-            self.entry_dirty[index] = entry_dirty;
+            if row_dirty {
+                self.row_dirty[index] = true;
+                self.dirty_rows.push(index as u32);
+            }
+            if entry_dirty {
+                self.entry_dirty[index] = true;
+                self.dirty_entries.push(index as u32);
+            }
             self.px_dirty[index] = px_dirty;
             px_moved |= px_dirty;
             any |= row_dirty || entry_dirty;
@@ -248,13 +263,16 @@ impl Containers {
             // A container's pixel sizes its runs' pads.
             for index in 0..high {
                 let geom = self.rows[index];
-                if geom.container != ROOT && self.px_dirty[geom.container as usize] {
+                if geom.container != ROOT
+                    && self.px_dirty[geom.container as usize]
+                    && !self.row_dirty[index]
+                {
                     self.row_dirty[index] = true;
+                    self.dirty_rows.push(index as u32);
                 }
             }
         }
         self.regroup = regroup;
-        self.any_dirty = any;
         any
     }
 
@@ -337,6 +355,10 @@ struct Group {
     foot: Bounds,
     /// Its absolute base layer.
     base: i32,
+    /// Its epoch: barriers before it.
+    epoch: u32,
+    /// The update that last changed its profile.
+    profile_at: u64,
 }
 
 /// A group's key: the segment its first run is in, that run's place among
@@ -361,6 +383,8 @@ pub(crate) struct LayerReport {
     pub(crate) footprints: u32,
     /// Layer offsets computed (runs and group entries).
     pub(crate) layers: u32,
+    /// Entries walked in passes over a whole group or the painter list.
+    pub(crate) walked: u32,
 }
 
 /// What the layering reads from the store.
@@ -373,6 +397,9 @@ pub(crate) struct LayerInput<'a> {
     /// Footprints runs no longer have, as (container, footprint); `None`
     /// when more were vacated than the store keeps.
     pub(crate) vacated: Option<&'a [(u32, Bounds)]>,
+    /// The painter entries of runs whose shape changed in place; `None`
+    /// when more did than the store keeps.
+    pub(crate) reshaped: Option<&'a [u32]>,
 }
 
 /// The layering's state, kept between frames.
@@ -392,6 +419,24 @@ pub(crate) struct Layering {
     pos_of: Vec<u32>,
     marks: Vec<u64>,
     seeds: Vec<u64>,
+    /// Per entry: the kind slot its run was profiled in (runs only).
+    slot_at: Vec<u8>,
+    /// The painter entries by row (a counting sort on structural frames):
+    /// row `r`'s are `row_entries[row_first[r]..row_first[r + 1]]`.
+    row_first: Vec<u32>,
+    row_entries: Vec<u32>,
+    /// An incremental update's work, per group: seeds, the range of
+    /// `touched` its pass filled, and whether it was layered whole.
+    seed_count: Vec<u32>,
+    touched_at: Vec<(u32, u32)>,
+    whole: Vec<bool>,
+    /// Entries a pass layered that are seeds or changed offset, with the
+    /// offset each had before.
+    touched: Vec<(u32, i32)>,
+    /// Updates so far.
+    now: u64,
+    /// The update in progress is incremental.
+    stepwise: bool,
     /// Scratch: (group, entry) pairs, footprints, candidates, a stack, a
     /// chain, the vacated footprints by container.
     pairs: Vec<(u32, u32)>,
@@ -451,6 +496,28 @@ fn take_next(bits: &mut [u64], from: usize, to: usize) -> Option<usize> {
     None
 }
 
+/// Move a kind's highest offset in a profile from an entry's `old`
+/// contribution to its `new` one; whether the entry held it and left it,
+/// so the profile must be walked again.
+fn moved_top(top: &mut i32, old: i32, new: i32) -> bool {
+    if new >= *top {
+        *top = new;
+        false
+    } else {
+        old == *top
+    }
+}
+
+/// As [`moved_top`], for the lowest offset.
+fn moved_bot(bot: &mut i32, old: i32, new: i32) -> bool {
+    if new <= *bot {
+        *bot = new;
+        false
+    } else {
+        old == *bot
+    }
+}
+
 impl Layering {
     /// Bring the layers up to date with the store's painter list and the
     /// rows. `max_rows` sizes the container table.
@@ -466,6 +533,7 @@ impl Layering {
             painter,
             runs,
             vacated,
+            reshaped,
         } = input;
         let rows_moved = self.containers.update(rows, max_rows);
         let mut report = LayerReport::default();
@@ -474,8 +542,9 @@ impl Layering {
         if !structure && !geometry && !rows_moved {
             return report;
         }
+        self.now += 1;
         if structure {
-            self.build_groups(painter, runs);
+            self.build_groups(painter, runs, max_rows);
         }
         // Layer every group whole after a reset, or when the vacated
         // footprints are too many to check one by one.
@@ -491,20 +560,220 @@ impl Layering {
         }
         self.built = true;
         let words = self.entries.len().div_ceil(64);
-        self.marks.clear();
-        self.marks.resize(words, 0);
-        self.seeds.clear();
-        self.seeds.resize(words, 0);
-        // Children before their parents: a child is cut after its parent.
-        for g in (0..self.groups.len()).rev() {
-            self.layer_group(g, painter, runs, full, structure, &mut report);
+        if self.marks.len() != words || structure || full {
+            self.marks.clear();
+            self.marks.resize(words, 0);
+            self.seeds.clear();
+            self.seeds.resize(words, 0);
         }
-        report.changed = self.absolute(painter) || structure;
+        self.stepwise = false;
+        match reshaped {
+            Some(reshaped) if !structure && !full => {
+                self.stepwise = true;
+                self.incremental(painter, runs, reshaped, &mut report);
+                self.stepwise = false;
+            }
+            _ => {
+                // Children before their parents: a child is cut after its
+                // parent.
+                for g in (0..self.groups.len()).rev() {
+                    self.layer_group(g, painter, runs, full, structure, &mut report);
+                }
+                report.walked += painter.len() as u32;
+                report.changed = self.absolute(painter) || structure;
+            }
+        }
         report
     }
 
-    /// Cut the painter list into groups.
-    fn build_groups(&mut self, painter: &[PRun], runs: &[RunInfo]) {
+    /// An update with no structural change, driven by what changed: the
+    /// runs reshaped in place and the runs of rows whose container
+    /// geometry changed are seeds, and so is a child group whose entry
+    /// changed; only groups with a seed, a vacated footprint or a changed
+    /// entry are visited, and only offsets that changed are written back.
+    /// A group with a quarter of its entries seeded is layered whole.
+    fn incremental(
+        &mut self,
+        painter: &[PRun],
+        runs: &mut [RunInfo],
+        reshaped: &[u32],
+        report: &mut LayerReport,
+    ) {
+        self.touched.clear();
+        let groups = self.groups.len();
+        self.seed_count.clear();
+        self.seed_count.resize(groups, 0);
+        self.touched_at.clear();
+        self.touched_at.resize(groups, (0, 0));
+        self.whole.clear();
+        self.whole.resize(groups, false);
+        for &p in reshaped {
+            self.seed_run(p as usize, painter, runs, report);
+        }
+        for at in 0..self.containers.dirty_rows.len() {
+            let row = self.containers.dirty_rows[at] as usize;
+            let (from, to) = (self.row_first[row], self.row_first[row + 1]);
+            for i in from..to {
+                let p = self.row_entries[i as usize] as usize;
+                self.seed_run(p, painter, runs, report);
+            }
+        }
+        for g in (0..groups).rev() {
+            self.layer_group_incremental(g, painter, runs, report);
+        }
+        report.changed = self.absolute_incremental(report);
+    }
+
+    /// The run at painter entry `p`: its footprint computed again, and a
+    /// seed (its tree leaf set) when it moved or the run is stale.
+    fn seed_run(
+        &mut self,
+        p: usize,
+        painter: &[PRun],
+        runs: &mut [RunInfo],
+        report: &mut LayerReport,
+    ) {
+        let entry = painter[p];
+        if entry.slot == BARRIER {
+            return;
+        }
+        let e = self.pos_of[p] as usize;
+        if bit(&self.seeds, e) {
+            return;
+        }
+        let g = self.group_of[p] as usize;
+        let group = self.groups[g];
+        let info = &mut runs[entry.run as usize];
+        let same = info.container == group.container;
+        let was = if same { info.foot } else { EMPTY };
+        let map = self.containers.get(info.row).to_container;
+        let foot = footprint(info, &map, self.containers.px(group.container));
+        report.footprints += 1;
+        let seed = info.stale || foot != was || info.group != group.key;
+        info.foot = foot;
+        info.container = group.container;
+        info.stale = false;
+        if seed {
+            self.prev[e] = was;
+            set_bit(&mut self.seeds, e);
+            set_bit(&mut self.marks, e);
+            self.seed_count[g] += 1;
+            self.trees[g].set(e - group.first as usize, foot);
+        }
+    }
+
+    /// Group `g` in an incremental update, its children done.
+    fn layer_group_incremental(
+        &mut self,
+        g: usize,
+        painter: &[PRun],
+        runs: &mut [RunInfo],
+        report: &mut LayerReport,
+    ) {
+        let group = self.groups[g];
+        let (lo, hi) = (group.first as usize, group.end as usize);
+        let from = self.vacated.partition_point(|&(c, _)| c < group.container);
+        let to = self.vacated.partition_point(|&(c, _)| c <= group.container);
+        let seeds = self.seed_count[g] as usize;
+        let entry_dirty = self.containers.entry_dirty(group.container);
+        if seeds == 0 && from == to && !entry_dirty {
+            return;
+        }
+        if (seeds + to - from) * 4 > hi - lo {
+            // Every footprint is current: the tree built again, every
+            // entry layered and the group closed whole.
+            self.boxes.clear();
+            report.walked += (hi - lo) as u32;
+            for e in lo..hi {
+                let entry = self.entries[e];
+                let foot = if entry & GROUP == 0 {
+                    runs[painter[entry as usize].run as usize].foot
+                } else {
+                    self.groups[(entry & !GROUP) as usize].foot
+                };
+                self.boxes.push(foot);
+            }
+            self.trees[g].build(self.boxes.iter().copied());
+            self.full_pass(g, painter, report);
+            clear_bits(&mut self.seeds, lo, hi);
+            self.whole[g] = true;
+            self.close_group(g, painter, runs, report);
+            return;
+        }
+        let tree = &self.trees[g];
+        for &(_, foot) in &self.vacated[from..to] {
+            tree.query(0, hi - lo, &foot, |at| set_bit(&mut self.marks, lo + at));
+        }
+        let start = self.touched.len() as u32;
+        let processed = self.marked_pass(g, painter, report);
+        let end = self.touched.len() as u32;
+        self.touched_at[g] = (start, end);
+        for at in start..end {
+            let e = self.touched[at as usize].0 as usize;
+            self.seeds[e / 64] &= !(1 << (e % 64));
+        }
+        if processed || entry_dirty {
+            self.close_incremental(g, painter, runs, report);
+        }
+    }
+
+    /// Group `g`'s changed offsets back into its runs' caches, its profile
+    /// moved by them, and its entry footprint; a change to either makes it
+    /// a seed in its parent. The profile is walked whole only when an
+    /// entry that held a kind's highest or lowest offset left it, a run's
+    /// kind changed, or a child's profile changed.
+    fn close_incremental(
+        &mut self,
+        g: usize,
+        painter: &[PRun],
+        runs: &mut [RunInfo],
+        report: &mut LayerReport,
+    ) {
+        let group = self.groups[g];
+        let (mut top, mut bot) = (group.top, group.bot);
+        let mut walk = false;
+        let (start, end) = self.touched_at[g];
+        for at in start..end {
+            let (e, old) = self.touched[at as usize];
+            let e = e as usize;
+            let entry = self.entries[e];
+            let off = self.off[e];
+            if entry & GROUP == 0 {
+                let p = &painter[entry as usize];
+                let info = &mut runs[p.run as usize];
+                info.layer = off;
+                info.group = group.key;
+                let slot = p.slot as usize;
+                if slot == usize::from(self.slot_at[e]) {
+                    walk |=
+                        moved_top(&mut top[slot], old, off) | moved_bot(&mut bot[slot], old, off);
+                } else {
+                    walk = true;
+                }
+            } else {
+                let child = &self.groups[(entry & !GROUP) as usize];
+                if child.profile_at == self.now {
+                    walk = true;
+                    continue;
+                }
+                for k in 0..S {
+                    if child.top[k] != NO_TOP {
+                        walk |= moved_top(&mut top[k], old + child.top[k], off + child.top[k])
+                            | moved_bot(&mut bot[k], old + child.bot[k], off + child.bot[k]);
+                    }
+                }
+            }
+        }
+        if walk {
+            self.close_group(g, painter, runs, report);
+            return;
+        }
+        let foot = self.entry_foot(g);
+        self.settle(g, foot, top, bot, report);
+    }
+
+    /// Cut the painter list into groups, and index its entries by row.
+    fn build_groups(&mut self, painter: &[PRun], runs: &[RunInfo], max_rows: usize) {
         self.groups.clear();
         self.pairs.clear();
         self.stack.clear();
@@ -514,12 +783,14 @@ impl Layering {
         self.pos_of.resize(painter.len(), 0);
         // Where the current segment's entries start.
         let mut seg_first = 0;
+        let mut epoch = 0;
         for (p, entry) in painter.iter().enumerate() {
             if p == 0 || painter[p - 1].seg != entry.seg {
                 seg_first = p;
             }
             if entry.slot == BARRIER {
                 self.stack.clear();
+                epoch += 1;
                 continue;
             }
             let container = self.containers.get(runs[entry.run as usize].row).container;
@@ -560,6 +831,8 @@ impl Layering {
                         bot: [NO_BOT; S],
                         foot: EMPTY,
                         base: 0,
+                        epoch,
+                        profile_at: 0,
                     });
                     if parent != NO_GROUP {
                         self.pairs.push((parent, GROUP | g));
@@ -603,6 +876,51 @@ impl Layering {
         if self.trees.len() < self.groups.len() {
             self.trees
                 .resize_with(self.groups.len(), BoundsTree::default);
+        }
+        self.slot_at.clear();
+        self.slot_at.resize(at as usize, 0);
+        // Sized here, so a frame without a structural change allocates
+        // nothing: each group's seed count, touched range and whole flag,
+        // and the entries a frame touches (each at most once) or a query
+        // finds.
+        let groups = self.groups.len();
+        self.seed_count.resize(groups, 0);
+        self.touched_at.resize(groups, (0, 0));
+        self.whole.resize(groups, false);
+        self.touched.clear();
+        self.touched.reserve(at as usize);
+        self.cands.clear();
+        self.cands.reserve(at as usize);
+        self.index_rows(painter, runs, max_rows);
+    }
+
+    /// The painter entries by row: a stable counting sort.
+    fn index_rows(&mut self, painter: &[PRun], runs: &[RunInfo], max_rows: usize) {
+        self.row_first.clear();
+        self.row_first.resize(max_rows + 1, 0);
+        let row_of = |entry: &PRun| runs[entry.run as usize].row as usize;
+        for entry in painter.iter().filter(|entry| entry.slot != BARRIER) {
+            if let Some(count) = self.row_first.get_mut(row_of(entry) + 1) {
+                *count += 1;
+            }
+        }
+        for row in 0..max_rows {
+            self.row_first[row + 1] += self.row_first[row];
+        }
+        self.row_entries.clear();
+        self.row_entries
+            .resize(self.row_first[max_rows] as usize, 0);
+        // Each row's cursor, from its start; `stack` is free scratch here.
+        self.stack.clear();
+        self.stack.extend_from_slice(&self.row_first[..max_rows]);
+        for (p, entry) in painter.iter().enumerate() {
+            if entry.slot == BARRIER {
+                continue;
+            }
+            if let Some(cursor) = self.stack.get_mut(row_of(entry)) {
+                self.row_entries[*cursor as usize] = p as u32;
+                *cursor += 1;
+            }
         }
     }
 
@@ -718,6 +1036,7 @@ impl Layering {
         let (lo, hi) = (group.first as usize, group.end as usize);
         let px = self.containers.px(group.container);
         let mut seeds = 0usize;
+        report.walked += (hi - lo) as u32;
         self.boxes.clear();
         for e in lo..hi {
             let entry = self.entries[e];
@@ -774,6 +1093,7 @@ impl Layering {
         let (lo, hi) = (group.first as usize, group.end as usize);
         let mut top = [NO_TOP; S];
         let mut bot = [NO_BOT; S];
+        report.walked += (hi - lo) as u32;
         for e in lo..hi {
             let entry = self.entries[e];
             let off = self.off[e];
@@ -783,6 +1103,7 @@ impl Layering {
                 info.layer = off;
                 info.group = group.key;
                 let slot = p.slot as usize;
+                self.slot_at[e] = p.slot;
                 top[slot] = top[slot].max(off);
                 bot[slot] = bot[slot].min(off);
             } else {
@@ -795,33 +1116,69 @@ impl Layering {
                 }
             }
         }
-        let foot = if group.parent == NO_GROUP {
-            EMPTY
-        } else {
-            let geom = self.containers.get(group.container);
-            match geom.viewport {
-                Some(foot) => foot,
-                None => {
-                    let total = self.trees[g].total();
-                    if bounds_tree::is_empty(&total) {
-                        EMPTY
-                    } else {
-                        map_box(&geom.to_parent, &total)
-                    }
+        let foot = self.entry_foot(g);
+        self.settle(g, foot, top, bot, report);
+    }
+
+    /// Group `g`'s entry footprint in its parent's units: its viewport's
+    /// where it has one, else its content's union mapped up.
+    fn entry_foot(&self, g: usize) -> Bounds {
+        let group = &self.groups[g];
+        if group.parent == NO_GROUP {
+            return EMPTY;
+        }
+        let geom = self.containers.get(group.container);
+        match geom.viewport {
+            Some(foot) => foot,
+            None => {
+                let total = self.trees[g].total();
+                if bounds_tree::is_empty(&total) {
+                    EMPTY
+                } else {
+                    map_box(&geom.to_parent, &total)
                 }
             }
-        };
-        let group = &mut self.groups[g];
-        if group.foot != foot || group.top != top || group.bot != bot {
-            report.footprints += u32::from(group.foot != foot);
-            group.foot = foot;
-            group.top = top;
-            group.bot = bot;
-            if group.parent != NO_GROUP {
-                // A seed in its parent.
-                set_bit(&mut self.seeds, group.at as usize);
-            }
         }
+    }
+
+    /// Give group `g` its entry footprint and profile; a change to either
+    /// makes it a seed in its parent (in an incremental update, with its
+    /// parent's tree leaf set, as the parent is not walked).
+    fn settle(
+        &mut self,
+        g: usize,
+        foot: Bounds,
+        top: [i32; S],
+        bot: [i32; S],
+        report: &mut LayerReport,
+    ) {
+        let now = self.now;
+        let group = &mut self.groups[g];
+        let profile = group.top != top || group.bot != bot;
+        if group.foot == foot && !profile {
+            return;
+        }
+        report.footprints += u32::from(group.foot != foot);
+        group.foot = foot;
+        group.top = top;
+        group.bot = bot;
+        if profile {
+            group.profile_at = now;
+        }
+        let (parent, at) = (group.parent, group.at as usize);
+        if parent == NO_GROUP {
+            return;
+        }
+        if self.stepwise && !bit(&self.seeds, at) {
+            let parent = parent as usize;
+            let lo = self.groups[parent].first as usize;
+            self.prev[at] = self.trees[parent].get(at - lo);
+            self.trees[parent].set(at - lo, foot);
+            set_bit(&mut self.marks, at);
+            self.seed_count[parent] += 1;
+        }
+        // A seed in its parent.
+        set_bit(&mut self.seeds, at);
     }
 
     /// Layer the marked entries of group `g` in order; an entry whose
@@ -844,10 +1201,20 @@ impl Layering {
                 best = best.max(self.contrib(self.cands[at] as usize, e, painter));
             }
             report.layers += 1;
-            let changed = best != self.off[e];
+            let old = self.off[e];
+            let changed = best != old;
             self.off[e] = best;
-            if changed || bit(&self.seeds, e) {
-                let reach = bounds_tree::union(&foot, &self.prev[e]);
+            let seed = bit(&self.seeds, e);
+            if self.stepwise && (changed || seed) {
+                self.touched.push((e as u32, old));
+            }
+            if changed || seed {
+                // A seed also reaches what its old footprint overlapped.
+                let reach = if seed {
+                    bounds_tree::union(&foot, &self.prev[e])
+                } else {
+                    foot
+                };
                 let marks = &mut self.marks;
                 self.trees[g].query(e - lo + 1, hi - lo, &reach, |at| set_bit(marks, lo + at));
             }
@@ -868,6 +1235,7 @@ impl Layering {
         };
         let mut e = lo;
         let mut earlier = EMPTY;
+        report.walked += (hi - lo) as u32;
         while e < hi {
             let mut end = e + 1;
             if let Some(seg) = seg_of(self, e) {
@@ -908,6 +1276,51 @@ impl Layering {
         }
         // Every mark of this group is spent.
         clear_bits(&mut self.marks, lo, hi);
+    }
+
+    /// After an incremental update: the bases of groups whose offset in
+    /// their parent changed, and the absolute layers of the runs whose
+    /// offset or group base changed; whether any run's changed. An epoch's
+    /// highest layer only rises here (a stale high one adds empty lists),
+    /// and is computed again on the next structural update.
+    fn absolute_incremental(&mut self, report: &mut LayerReport) -> bool {
+        let mut changed = false;
+        for g in 0..self.groups.len() {
+            let group = self.groups[g];
+            let base = if group.parent == NO_GROUP {
+                0
+            } else {
+                self.groups[group.parent as usize].base + self.off[group.at as usize]
+            };
+            let all = base != group.base || self.whole[g];
+            self.groups[g].base = base;
+            let epoch = group.epoch as usize;
+            let mut set = |layering: &mut Self, e: usize| {
+                let entry = layering.entries[e];
+                if entry & GROUP != 0 {
+                    return;
+                }
+                let layer = (base + layering.off[e]).max(0) as u32;
+                let p = entry as usize;
+                changed |= layering.layer[p] != layer;
+                layering.layer[p] = layer;
+                let most = &mut layering.max_layer[epoch];
+                *most = (*most).max(layer);
+            };
+            if all {
+                report.walked += group.end - group.first;
+                for e in group.first as usize..group.end as usize {
+                    set(self, e);
+                }
+            } else {
+                let (start, end) = self.touched_at[g];
+                for at in start..end {
+                    let e = self.touched[at as usize].0 as usize;
+                    set(self, e);
+                }
+            }
+        }
+        changed
     }
 
     /// Each group's base and each run's absolute layer; whether any run's

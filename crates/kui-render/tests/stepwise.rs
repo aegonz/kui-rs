@@ -1,0 +1,575 @@
+//! Layering driven by what changed: frames of row moves and in-place
+//! reshapes, layered from the changes alone, leave the layers that a window
+//! layering every frame from scratch computes, and draw its pixels; and a
+//! move or a reshape walks no more of a scene ten times larger. Needs the
+//! Metal adapter; never skipped.
+
+mod common;
+
+use common::{Rng, differing};
+use kui_records::{
+    DeltaFlags, FrameDelta, Layer, LineRec, Paint, PaletteEntry, PropId, QuadRec, Record, RowIndex,
+    RowKind, RowLocal, SegmentHeader, SegmentId,
+};
+use kui_render::{EncodeMode, FrameReport, RetainedTarget, WindowConfig, WindowRenderer};
+use kui_types::Color;
+
+const WIDTH: u32 = 160;
+const HEIGHT: u32 = 120;
+const SEGMENTS: usize = 240;
+const FRAMES: u32 = 1500;
+const CHECK_EVERY: u32 = 25;
+
+fn row(index: u32) -> Option<RowIndex> {
+    RowIndex::new(index).ok()
+}
+
+fn config() -> WindowConfig {
+    WindowConfig {
+        max_quads: 1 << 15,
+        max_lines: 1 << 15,
+        max_rows: 16,
+        max_segments: 1 << 13,
+        max_runs: 1 << 15,
+        ..WindowConfig::default()
+    }
+}
+
+/// A stretch of one segment's records of one kind, on one row.
+#[derive(Clone)]
+enum Stretch {
+    Quads(Vec<QuadRec>),
+    Lines(Vec<LineRec>),
+}
+
+/// Row 0 the root; 1 a scroll with a viewport; 2 a panel transform; 3 a
+/// transform inside the scroll; 4 and 5 opacity rows (no container of
+/// their own) under 2 and 1, each with a translation; 6 a transform under
+/// the root and 7 one under 3, each a thin hair.
+fn rows() -> Vec<RowLocal> {
+    let mut scroll = RowLocal::new(row(0), RowKind::Scroll).with_translation(0.0, -4.0);
+    scroll.params = [8.0, 8.0, 150.0, 110.0];
+    let mut faded = RowLocal::new(row(2), RowKind::Opacity).with_translation(3.0, 1.0);
+    faded.opacity = 0.75;
+    let mut inner = RowLocal::new(row(1), RowKind::Opacity).with_translation(-2.0, 5.0);
+    inner.opacity = 0.5;
+    vec![
+        common::root_row(1.0, 0.0, 0.0),
+        scroll,
+        RowLocal::new(row(0), RowKind::Affine).with_translation(20.0, 10.0),
+        RowLocal::new(row(1), RowKind::Affine).with_translation(4.0, 2.0),
+        faded,
+        inner,
+        RowLocal::new(row(0), RowKind::Affine).with_translation(0.0, 40.0),
+        RowLocal::new(row(3), RowKind::Affine).with_translation(60.0, 0.0),
+    ]
+}
+
+/// A translucent colour: draw order shows in the pixels.
+fn color(rng: &mut Rng) -> Color {
+    let channel = |rng: &mut Rng| rng.below(256) as u8;
+    Color::rgba(
+        channel(rng),
+        channel(rng),
+        channel(rng),
+        96 + rng.below(160) as u8,
+    )
+}
+
+fn rect(rng: &mut Rng) -> [f32; 4] {
+    let (x, y) = (rng.unit() * 150.0, rng.unit() * 110.0);
+    let (w, h) = (2.0 + rng.unit() * 40.0, 2.0 + rng.unit() * 30.0);
+    [x, y, x + w, y + h]
+}
+
+fn quad(rng: &mut Rng, on: u32) -> QuadRec {
+    QuadRec::new(
+        rect(rng),
+        Paint::Literal(color(rng)),
+        RowIndex::new(on).expect("small"),
+    )
+}
+
+fn line(rng: &mut Rng, on: u32) -> LineRec {
+    let [x0, y0, x1, y1] = rect(rng);
+    LineRec::new(
+        [x0, y0],
+        [x1, y1],
+        1.0 + rng.unit() * 3.0,
+        Paint::Literal(color(rng)),
+        RowIndex::new(on).expect("small"),
+    )
+}
+
+/// The app side: every segment's stretches, keys and liveness, the rows.
+struct Scene {
+    segments: Vec<Vec<Stretch>>,
+    keys: Vec<u64>,
+    generations: Vec<u32>,
+    live: Vec<bool>,
+    rows: Vec<RowLocal>,
+}
+
+impl Scene {
+    fn new(rng: &mut Rng) -> Self {
+        let mut scene = Self {
+            segments: vec![Vec::new(); SEGMENTS],
+            keys: vec![0; SEGMENTS],
+            generations: vec![0; SEGMENTS],
+            live: vec![false; SEGMENTS],
+            rows: rows(),
+        };
+        for index in 0..SEGMENTS {
+            scene.refill(rng, index);
+        }
+        scene
+    }
+
+    /// New content on random rows: a structural change.
+    fn refill(&mut self, rng: &mut Rng, index: usize) {
+        let stretches = 1 + rng.below(3) as usize;
+        self.segments[index] = (0..stretches)
+            .map(|_| {
+                let on = rng.below(self.rows.len() as u64) as u32;
+                let count = 1 + rng.below(3) as usize;
+                if rng.below(3) == 0 {
+                    Stretch::Lines((0..count).map(|_| line(rng, on)).collect())
+                } else {
+                    Stretch::Quads((0..count).map(|_| quad(rng, on)).collect())
+                }
+            })
+            .collect();
+        self.keys[index] = rng.below(1000);
+        self.live[index] = true;
+    }
+
+    /// New boxes for the same kinds, counts and rows: the runs change shape
+    /// in place.
+    fn reshape(&mut self, rng: &mut Rng, index: usize) {
+        for stretch in &mut self.segments[index] {
+            match stretch {
+                Stretch::Quads(quads) => {
+                    for q in quads.iter_mut() {
+                        *q = quad(rng, q.row());
+                    }
+                }
+                Stretch::Lines(lines) => {
+                    for l in lines.iter_mut() {
+                        *l = line(rng, l.row());
+                    }
+                }
+            }
+        }
+    }
+
+    /// A row's translation moved, by whole and fractional steps.
+    fn move_row(&mut self, rng: &mut Rng, index: usize) {
+        let step =
+            |rng: &mut Rng| (rng.below(13) as f32 - 6.0) * [1.0, 0.5, 0.37][rng.below(3) as usize];
+        let row = &mut self.rows[index];
+        row.affine[2][0] = (row.affine[2][0] + step(rng)).clamp(-40.0, 120.0);
+        row.affine[2][1] = (row.affine[2][1] + step(rng)).clamp(-40.0, 100.0);
+    }
+
+    fn header(&self, index: usize) -> SegmentHeader {
+        SegmentHeader {
+            id: SegmentId::new(index as u32, self.generations[index]).expect("small"),
+            layer: Layer::Base,
+            root_row: RowIndex::ZERO,
+            order_key: self.keys[index],
+            clip_group: 0,
+        }
+    }
+
+    fn write(&self, delta: &mut FrameDelta, index: usize) {
+        let mut segment = delta.begin_segment(self.header(index));
+        for stretch in &self.segments[index] {
+            match stretch {
+                Stretch::Quads(quads) => segment.push(quads),
+                Stretch::Lines(lines) => segment.push(lines),
+            }
+        }
+        segment.finish();
+    }
+
+    fn write_row(&self, delta: &mut FrameDelta, index: usize) {
+        delta.write_row(
+            PropId::new(index as u32, 0).expect("small"),
+            self.rows[index],
+        );
+    }
+
+    fn full(&self) -> FrameDelta {
+        let mut delta = FrameDelta::new();
+        delta.flags.insert(DeltaFlags::FULL);
+        for index in (0..SEGMENTS).filter(|&i| self.live[i]) {
+            self.write(&mut delta, index);
+        }
+        for index in 0..self.rows.len() {
+            self.write_row(&mut delta, index);
+        }
+        delta
+            .write_palette(0, &[PaletteEntry::from_color(Color::rgb(9, 9, 9))])
+            .expect("fits");
+        delta
+    }
+
+    /// One frame of random edits, mostly moves and in-place reshapes.
+    fn edit(&mut self, rng: &mut Rng, delta: &mut FrameDelta) {
+        delta.reset();
+        let roll = rng.below(100);
+        let mut moves = usize::from(roll < 40);
+        let mut reshapes = usize::from((40..70).contains(&roll));
+        if roll >= 85 {
+            moves = 1 + rng.below(2) as usize;
+            reshapes = 2 + rng.below(5) as usize;
+        }
+        for _ in 0..moves {
+            let index = 1 + rng.below(self.rows.len() as u64 - 1) as usize;
+            self.move_row(rng, index);
+            self.write_row(delta, index);
+        }
+        for _ in 0..reshapes {
+            let index = rng.below(SEGMENTS as u64) as usize;
+            if self.live[index] {
+                self.reshape(rng, index);
+                self.write(delta, index);
+            }
+        }
+        match roll {
+            70..75 => {
+                // A new opacity for a row with no container of its own.
+                let index = 4 + rng.below(2) as usize;
+                self.rows[index].opacity = [1.0, 0.75, 0.5][rng.below(3) as usize];
+                self.write_row(delta, index);
+            }
+            75..80 => {
+                let index = rng.below(SEGMENTS as u64) as usize;
+                if self.live[index] {
+                    // Same shape, new colours.
+                    for stretch in &mut self.segments[index] {
+                        if let Stretch::Quads(quads) = stretch {
+                            for q in quads.iter_mut() {
+                                *q = q.with_fill(Paint::Literal(color(rng)));
+                            }
+                        }
+                    }
+                    self.write(delta, index);
+                }
+            }
+            80..85 => {
+                // Structural: new content, a removal or a key change.
+                let index = rng.below(SEGMENTS as u64) as usize;
+                match rng.below(3) {
+                    0 => {
+                        self.refill(rng, index);
+                        self.write(delta, index);
+                    }
+                    1 if self.live[index] => {
+                        delta.remove_segment(self.header(index).id);
+                        self.live[index] = false;
+                        self.generations[index] += 1;
+                    }
+                    _ if self.live[index] => {
+                        self.keys[index] = rng.below(1000);
+                        self.write(delta, index);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A window layering from the changes, and a window layering everything
+/// again every frame, fed the same frames: the same layers every frame,
+/// and the same pixels every [`CHECK_EVERY`] frames. The changes alone
+/// must drive a third of the frames that layer at least (the positive
+/// control that the stepwise path runs).
+#[test]
+fn stepwise_layers_equal_layers_from_scratch() {
+    let shared = common::shared();
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    let mut scene = Scene::new(&mut rng);
+    let mut stepwise = WindowRenderer::new(&shared, config());
+    let mut scratch = WindowRenderer::new(&shared, config());
+    let (target_a, target_b) = (
+        RetainedTarget::new(&shared, WIDTH, HEIGHT),
+        RetainedTarget::new(&shared, WIDTH, HEIGHT),
+    );
+    let full = scene.full();
+    stepwise.apply(&full);
+    scratch.apply(&full);
+    stepwise.render_full(&target_a);
+    scratch.render_full(&target_b);
+    let mut delta = FrameDelta::new();
+    let (mut light, mut layered) = (0u32, 0u32);
+    for frame in 1..=FRAMES {
+        scene.edit(&mut rng, &mut delta);
+        stepwise.apply(&delta);
+        scratch.apply(&delta);
+        // Layered again from nothing: the mode switch drops the layering.
+        scratch.set_encode_mode(EncodeMode::PerRun);
+        scratch.set_encode_mode(EncodeMode::Layered);
+        let report = stepwise.render_full(&target_a);
+        let whole = scratch.render_full(&target_b);
+        assert_eq!(
+            stepwise.layers(),
+            scratch.layers(),
+            "frame {frame}: the layers differ"
+        );
+        if report.footprint_writes + report.layer_writes > 0 {
+            layered += 1;
+            light += u32::from(report.entries_walked < whole.entries_walked / 4);
+        }
+        if frame % CHECK_EVERY == 0 {
+            let (a, b) = (target_a.read_pixels(&shared), target_b.read_pixels(&shared));
+            assert!(a.chunks(4).any(|p| p != [0; 4]), "the scene draws");
+            assert_eq!(differing(&a, &b), 0, "frame {frame}: the pixels differ");
+        }
+    }
+    eprintln!("{light} of {layered} layering frames walked under a quarter of the entries");
+    assert!(light * 3 > layered, "{light} of {layered}");
+}
+
+/// The list of [`list_window`]: `rows` rows in a scroll's content, each a
+/// background quad, two lines and a border quad (three runs), and two
+/// hairs, each its own transform row, under the root (`flat` false) or
+/// inside the scroll's content (`flat` true).
+struct List {
+    rows: u32,
+    flat: bool,
+    hair: f32,
+    wide: Vec<bool>,
+}
+
+impl List {
+    fn hair_rows(&self) -> [RowLocal; 2] {
+        let parent = if self.flat { row(1) } else { row(0) };
+        [
+            RowLocal::new(parent, RowKind::Affine).with_translation(0.0, 30.0 + self.hair),
+            RowLocal::new(parent, RowKind::Affine).with_translation(40.0 + self.hair, 0.0),
+        ]
+    }
+
+    fn write_rows(&self, delta: &mut FrameDelta) {
+        let mut scroll = RowLocal::new(row(0), RowKind::Scroll);
+        scroll.params = [0.0, 0.0, f32::from(WIDTH as u16), f32::from(HEIGHT as u16)];
+        delta.write_row(
+            PropId::new(0, 0).expect("row 0"),
+            common::root_row(1.0, 0.0, 0.0),
+        );
+        delta.write_row(PropId::new(1, 0).expect("row 1"), scroll);
+        for (at, hair) in self.hair_rows().into_iter().enumerate() {
+            delta.write_row(PropId::new(2 + at as u32, 0).expect("small"), hair);
+        }
+    }
+
+    fn header(index: u32) -> SegmentHeader {
+        SegmentHeader {
+            id: SegmentId::new(index, 0).expect("small"),
+            layer: Layer::Base,
+            root_row: RowIndex::ZERO,
+            order_key: u64::from(index),
+            clip_group: 0,
+        }
+    }
+
+    fn write_row(&self, delta: &mut FrameDelta, index: u32) {
+        let content = RowIndex::new(1).expect("row 1");
+        let y = index as f32 * 8.0;
+        let right = if self.wide[index as usize] {
+            150.0
+        } else {
+            130.0
+        };
+        let fill = |shade: u8| Paint::Literal(Color::rgba(shade, 90, 160, 200));
+        let mut segment = delta.begin_segment(Self::header(index));
+        segment.push(&[QuadRec::new([2.0, y, right, y + 6.0], fill(40), content)]);
+        segment.push(&[
+            LineRec::new([4.0, y + 1.0], [20.0, y + 5.0], 1.0, fill(200), content),
+            LineRec::new(
+                [24.0, y + 5.0],
+                [right - 4.0, y + 5.0],
+                1.0,
+                fill(120),
+                content,
+            ),
+        ]);
+        segment
+            .push(&[QuadRec::new([2.0, y, right, y + 6.0], fill(10), content)
+                .with_border(fill(250), 1.0)]);
+        segment.finish();
+    }
+
+    fn write_hairs(&self, delta: &mut FrameDelta) {
+        let fill = Paint::Literal(Color::rgba(250, 250, 40, 220));
+        for (at, (a, b)) in [([0.0, 0.0], [150.0, 0.0]), ([0.0, 0.0], [0.0, 110.0])]
+            .into_iter()
+            .enumerate()
+        {
+            let on = RowIndex::new(2 + at as u32).expect("small");
+            let mut segment = delta.begin_segment(Self::header(self.rows + at as u32));
+            segment.push(&[LineRec::new(a, b, 1.0, fill, on)]);
+            segment.finish();
+        }
+    }
+
+    fn full(&self) -> FrameDelta {
+        let mut delta = FrameDelta::new();
+        delta.flags.insert(DeltaFlags::FULL);
+        for index in 0..self.rows {
+            self.write_row(&mut delta, index);
+        }
+        self.write_hairs(&mut delta);
+        self.write_rows(&mut delta);
+        delta
+            .write_palette(0, &[PaletteEntry::from_color(Color::rgb(9, 9, 9))])
+            .expect("fits");
+        delta
+    }
+}
+
+/// The reports of 16 frames that each move the hairs by 1.5 px, then of
+/// 16 that each re-record one row 20 px wider or back, on a list of `rows`
+/// rows.
+fn list_reports(rows: u32, flat: bool) -> (Vec<FrameReport>, Vec<FrameReport>) {
+    let shared = common::shared();
+    let config = WindowConfig {
+        max_segments: (rows + 2).next_power_of_two().max(1024),
+        max_runs: (4 * rows).next_power_of_two().max(4096),
+        max_quads: (4 * rows).next_power_of_two().max(8192),
+        max_lines: (4 * rows).next_power_of_two().max(8192),
+        ..config()
+    };
+    let mut list = List {
+        rows,
+        flat,
+        hair: 0.0,
+        wide: vec![false; rows as usize],
+    };
+    let mut window = WindowRenderer::new(&shared, config);
+    let target = RetainedTarget::new(&shared, WIDTH, HEIGHT);
+    window.apply(&list.full());
+    window.render_full(&target);
+    let mut delta = FrameDelta::new();
+    let mut moves = Vec::new();
+    for _ in 0..16 {
+        delta.reset();
+        list.hair += 1.5;
+        list.write_rows(&mut delta);
+        window.apply(&delta);
+        moves.push(window.render_full(&target));
+    }
+    let mut reshapes = Vec::new();
+    for frame in 0..16 {
+        delta.reset();
+        let index = (frame * 7) % 12;
+        list.wide[index as usize] = !list.wide[index as usize];
+        list.write_row(&mut delta, index);
+        window.apply(&delta);
+        reshapes.push(window.render_full(&target));
+    }
+    (moves, reshapes)
+}
+
+/// The work of a frame that layered: footprints, offsets and entries
+/// walked.
+fn work(report: &FrameReport) -> (u32, u32, u32) {
+    (
+        report.footprint_writes,
+        report.layer_writes,
+        report.entries_walked,
+    )
+}
+
+/// Moving the hairs (under the root, or inside the list's own group) and
+/// re-recording one row wider each do the same layering work, and walk no
+/// more entries, at 200 rows and at 2,000: what they cost follows what
+/// changed, not the list. The reshape does layer (the positive control).
+#[test]
+fn a_move_or_a_reshape_costs_the_same_in_a_list_ten_times_longer() {
+    for flat in [false, true] {
+        let (small_moves, small_reshapes) = list_reports(200, flat);
+        let (large_moves, large_reshapes) = list_reports(2000, flat);
+        for (small, large) in [
+            (&small_moves, &large_moves),
+            (&small_reshapes, &large_reshapes),
+        ] {
+            let small: Vec<_> = small.iter().map(work).collect();
+            let large: Vec<_> = large.iter().map(work).collect();
+            assert_eq!(small, large, "flat {flat}");
+            assert!(
+                large.iter().all(|&(_, _, walked)| walked <= 16),
+                "flat {flat}: {large:?}"
+            );
+        }
+        assert!(
+            large_reshapes
+                .iter()
+                .all(|r| r.footprint_writes >= 3 && r.layer_writes >= 3),
+            "flat {flat}: each reshape layers its row's three runs"
+        );
+    }
+}
+
+/// A run re-recorded in place starts with an empty cache; its offset,
+/// computed again unchanged, must still be written back, because a later
+/// structural frame that layers only the entries it touched reads every
+/// other run's offset from its cache. Here row 5 is re-recorded wider (its
+/// offsets 0, 1 and 2 stay), then the last row is removed: the layers
+/// still equal a window that layers everything from scratch.
+#[test]
+fn a_reshaped_run_keeps_its_cached_offset_for_a_later_structural_frame() {
+    let shared = common::shared();
+    let rows = 200;
+    let window = || {
+        let config = WindowConfig {
+            max_segments: 1024,
+            max_runs: 4096,
+            max_quads: 8192,
+            max_lines: 8192,
+            ..config()
+        };
+        WindowRenderer::new(&shared, config)
+    };
+    let mut list = List {
+        rows,
+        flat: false,
+        hair: 0.0,
+        wide: vec![false; rows as usize],
+    };
+    let (mut stepwise, mut scratch) = (window(), window());
+    let target = RetainedTarget::new(&shared, WIDTH, HEIGHT);
+    let full = list.full();
+    stepwise.apply(&full);
+    scratch.apply(&full);
+    stepwise.render_full(&target);
+    scratch.render_full(&target);
+    let mut delta = FrameDelta::new();
+    let mut frame = |delta: &FrameDelta, stepwise: &mut WindowRenderer| {
+        stepwise.apply(delta);
+        scratch.apply(delta);
+        scratch.set_encode_mode(EncodeMode::PerRun);
+        scratch.set_encode_mode(EncodeMode::Layered);
+        let report = stepwise.render_full(&target);
+        scratch.render_full(&target);
+        assert_eq!(stepwise.layers(), scratch.layers(), "the layers differ");
+        report
+    };
+    list.wide[5] = true;
+    list.write_row(&mut delta, 5);
+    let reshape = frame(&delta, &mut stepwise);
+    assert!(
+        reshape.layer_writes >= 3 && reshape.entries_walked <= 16,
+        "the reshape is layered stepwise: {reshape:?}"
+    );
+    delta.reset();
+    delta.remove_segment(List::header(rows - 1).id);
+    let removal = frame(&delta, &mut stepwise);
+    assert!(
+        removal.layer_writes < 3 * rows / 4,
+        "the removal layers only what it touched: {removal:?}"
+    );
+}

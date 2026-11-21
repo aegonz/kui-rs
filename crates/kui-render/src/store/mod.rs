@@ -79,6 +79,22 @@ pub(crate) const BARRIER: u8 = u8::MAX;
 /// container's units.
 pub(crate) type Vacated = (u32, [f32; 4]);
 
+/// What the layering reads from the store ([`Store::layering_input`]).
+pub(crate) struct LayeringInput<'a> {
+    /// The painter list.
+    pub(crate) painter: &'a [PRun],
+    /// The run table, for the layering's caches.
+    pub(crate) runs: &'a mut [RunInfo],
+    /// The footprints vacated since [`Store::layered`]; `None` when more
+    /// were vacated than the list holds (the layering starts over).
+    pub(crate) vacated: Option<&'a [Vacated]>,
+    /// The painter entries of runs whose shape changed in place since
+    /// then; `None` when more did than the list holds.
+    pub(crate) reshaped: Option<&'a [u32]>,
+    /// A run's shape changed or a footprint was vacated since then.
+    pub(crate) geometry: bool,
+}
+
 /// One kept run in painter's order, as the encode reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct PRun {
@@ -318,6 +334,13 @@ pub(crate) struct Store {
     /// it the layering starts over.
     vacated: Vec<Vacated>,
     vacated_overflow: bool,
+    /// The painter entries of runs whose shape changed in place (their
+    /// segment kept its runs and its place) since the layering last ran:
+    /// the layering computes those footprints alone. Reserved at a
+    /// sixteenth of the runs; past it, `reshaped_overflow`, and the
+    /// layering walks every entry.
+    reshaped: Vec<u32>,
+    reshaped_overflow: bool,
     /// A run's shape changed, or a footprint was vacated, since the
     /// layering last ran.
     geometry_dirty: bool,
@@ -360,6 +383,8 @@ impl Store {
             touched: Vec::with_capacity(segments),
             vacated: Vec::with_capacity(runs),
             vacated_overflow: false,
+            reshaped: Vec::with_capacity(runs.div_ceil(16).max(64)),
+            reshaped_overflow: false,
             geometry_dirty: false,
             reset_since: false,
             regroup_since: false,
@@ -458,6 +483,8 @@ impl Store {
         self.geometry_dirty = true;
         self.vacated.clear();
         self.vacated_overflow = false;
+        self.reshaped.clear();
+        self.reshaped_overflow = false;
         self.touched.clear();
     }
 
@@ -605,6 +632,9 @@ impl Store {
         }
         let (mut stale, mut regroup) = (false, false);
         let mut readdress = !same_len || moved;
+        // The segment's first painter entry: its runs' entries follow in
+        // order while it keeps its runs and its place.
+        let first_entry = self.table.rows()[index].painter;
         let slots = self.table.runs_of_mut(index);
         let mut at = 0;
         for run in runs {
@@ -637,6 +667,11 @@ impl Store {
                         } else {
                             self.vacated_overflow = true;
                         }
+                    }
+                    if self.reshaped.len() < self.reshaped.capacity() {
+                        self.reshaped.push(first_entry + at as u32);
+                    } else {
+                        self.reshaped_overflow = true;
                     }
                 }
                 *slot = new;
@@ -934,19 +969,15 @@ impl Store {
         &self.painter
     }
 
-    /// What the layering reads: the painter list, the run table (for the
-    /// layering's caches), the footprints vacated since [`Self::layered`]
-    /// (`None` when more were vacated than the list holds: the layering
-    /// starts over), and whether a run's shape changed or a footprint was
-    /// vacated since then.
-    pub(crate) fn layering_input(&mut self) -> (&[PRun], &mut [RunInfo], Option<&[Vacated]>, bool) {
-        let vacated = (!self.vacated_overflow).then_some(self.vacated.as_slice());
-        (
-            &self.painter,
-            self.table.runs_mut(),
-            vacated,
-            self.geometry_dirty,
-        )
+    /// What the layering reads, as of [`Self::layered`].
+    pub(crate) fn layering_input(&mut self) -> LayeringInput<'_> {
+        LayeringInput {
+            painter: &self.painter,
+            runs: self.table.runs_mut(),
+            vacated: (!self.vacated_overflow).then_some(self.vacated.as_slice()),
+            reshaped: (!self.reshaped_overflow).then_some(self.reshaped.as_slice()),
+            geometry: self.geometry_dirty,
+        }
     }
 
     /// Every run's cached footprint and layer is stale: the layering starts
@@ -964,6 +995,8 @@ impl Store {
     pub(crate) fn layered(&mut self) {
         self.vacated.clear();
         self.vacated_overflow = false;
+        self.reshaped.clear();
+        self.reshaped_overflow = false;
         self.geometry_dirty = false;
     }
 
