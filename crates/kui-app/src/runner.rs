@@ -2,7 +2,9 @@
 //! thread, and kui-host's window loop drives the window's [`CoreWindow`] on
 //! the window's own UI thread.
 //!
-//! [`run`] opens one window and returns when it closes.
+//! [`run`] opens one window and returns when it closes. It runs on macOS
+//! only for now: the loop builds no frame until the window server reports
+//! the window visible, and winit does not report that on every platform.
 //! - **Main thread** (winit). It makes the device and the hidden window,
 //!   then the window's surface (kui-host's [`WindowSurface`], whose Metal
 //!   layer reports each drawable's presented time), its event channel, its
@@ -20,17 +22,22 @@
 //!   produce point, runs the phases and draws into its retained target,
 //!   and the encode copies that target onto the drawable.
 //! - **Close.** The close button asks the loop to end and hides the
-//!   window. The main thread keeps the window until the UI thread has ended
-//!   (D4, [`kui_host::app::ui_thread`]), for at most
-//!   [`UI_THREAD_EXIT_TIMEOUT`] after the close; then the event loop exits.
-//!   A panic on the UI thread closes the window, and [`run`] returns
-//!   [`RunError::Died`].
+//!   window. The main thread waits for the UI thread to end, for at most
+//!   [`UI_THREAD_EXIT_TIMEOUT`] after the close, then drops the window and
+//!   exits the event loop. The UI thread's surface holds the window too, so
+//!   the main thread's reference is the last only once that thread has
+//!   ended: winit closes a window on the main thread and waits for it there
+//!   (D4, [`kui_host::app::ui_thread`]). A UI thread still running at the
+//!   timeout is detached, and the main thread keeps its reference for good,
+//!   so the window is never dropped elsewhere. A panic on the UI thread
+//!   closes the window, and [`run`] returns [`RunError::Died`].
 //!
 //! **Costs**, all on the main thread and none on the frame path:
 //! - per OS input event, the translator's stamp (a clock read and the
 //!   current event's time), one channel send (a lock) and one wake of the
 //!   UI thread;
-//! - per move of the window, a read of its display;
+//! - per move of the window, per un-occlusion and per scale change, a read
+//!   of its display;
 //! - per main-thread wake while the window is full screen, and per resize,
 //!   one read of winit's full-screen state.
 
@@ -46,7 +53,8 @@ use kui_host::app::vsync_select::{DisplayFollower, WindowVsync, window_vsync_sou
 use kui_host::app::wake::WakeSlot;
 use kui_host::app::window_loop::{WindowLoop, WindowLoopParts};
 use kui_host::event::{
-    QueueWaker, WindowEvent as HostEvent, WindowEventTx, WindowGeometry, create_window_channel,
+    QueueWaker, TrySendError, WindowEvent as HostEvent, WindowEventTx, WindowGeometry,
+    create_window_channel,
 };
 use kui_host::graphics::{SurfaceOptions, WindowSurface};
 use kui_host::window::display_info::WindowDisplay;
@@ -66,9 +74,11 @@ use crate::window::{CoreWindow, Drawing, Viewport};
 pub struct WindowOptions {
     /// The window's title.
     pub title: String,
-    /// The content's width and height, in points.
-    pub size: (f64, f64),
-    /// Whether the user can resize the window.
+    /// The content's size, in points.
+    pub size: Size,
+    /// Whether the user can resize the window. Off by default: a
+    /// `CoreWindow`'s retained target keeps its first size, so a resized
+    /// window shows its scene cropped or padded.
     pub resizable: bool,
     /// The phases' settings.
     pub config: Config,
@@ -83,8 +93,8 @@ impl Default for WindowOptions {
     fn default() -> Self {
         Self {
             title: "kui".to_owned(),
-            size: (800.0, 600.0),
-            resizable: true,
+            size: Size::new(800.0, 600.0),
+            resizable: false,
             config: Config::default(),
             renderer: WindowConfig::default(),
             background: Color::rgb(0, 0, 0),
@@ -119,8 +129,12 @@ impl std::fmt::Display for RunError {
 
 impl std::error::Error for RunError {}
 
-/// Open a window that shows `root` and run it until it closes. Call it on
-/// the main thread.
+/// Open a window that shows `root` and run it until it closes.
+///
+/// Call it on the main thread, once per process: winit makes one event
+/// loop per process, and a second call returns [`RunError::EventLoop`].
+/// Quitting from the app's menu ends the process inside `run`, after the
+/// UI thread has been joined, so `run` does not return then.
 ///
 /// `root` makes the root node's body, for the window's first viewport.
 /// `setup` runs once on the main thread, before the window's UI thread
@@ -225,6 +239,9 @@ struct Open {
     /// The close asked the loop to end: the main thread gives up waiting
     /// for the UI thread at this instant.
     closing: Option<Instant>,
+    /// The channel refused the last event sent: the warning for this run of
+    /// refusals is logged.
+    refusing: bool,
 }
 
 /// The viewport of a content `size` in device pixels at `scale`.
@@ -286,7 +303,10 @@ impl App {
             .with_title(options.title.clone())
             .with_visible(false)
             .with_resizable(options.resizable)
-            .with_inner_size(LogicalSize::new(options.size.0, options.size.1));
+            .with_inner_size(LogicalSize::new(
+                f64::from(options.size.width),
+                f64::from(options.size.height),
+            ));
         let window = Arc::new(
             event_loop
                 .create_window(attributes)
@@ -323,9 +343,10 @@ impl App {
         let link = LinkThread::global().register(source, Arc::clone(&wake) as _);
         let first = viewport(window.inner_size(), scale);
         let drawing = Drawing::new(&self.shared, options.renderer, first);
-        // Covered until the window server reports it visible, as the loop
-        // is (no event reports the start).
-        let core = make(first, &wake, options.config, drawing).with_occluded(true);
+        // Covered until the window server reports it visible: the loop and
+        // the core start alike, since no event reports the start.
+        let occluded = true;
+        let core = make(first, &wake, options.config, drawing).with_occluded(occluded);
         let proxy = self.proxy.clone();
         let died = self.proxy.clone();
         let thread = WindowLoop::new(WindowLoopParts {
@@ -335,7 +356,7 @@ impl App {
             events: events_rx,
             link: Box::new(link),
             period,
-            occluded: true,
+            occluded,
             display,
         })
         .spawn(UiThread {
@@ -360,30 +381,62 @@ impl App {
             presentation: WindowPresentation::Windowed,
             scale,
             closing: None,
+            refusing: false,
         })
     }
 
-    /// The UI thread ended, or the main thread gave up on it: join it
-    /// (or detach it), drop the window here, and exit.
+    /// The UI thread ended, or the main thread gave up on it: join it or
+    /// detach it, let the window go ([`end`]), and exit.
     fn close(&mut self, event_loop: &ActiveEventLoop, wait: Duration) {
-        if let Some(mut open) = self.open.take() {
-            if let Some(thread) = open.thread.take() {
-                thread.request_shutdown();
-                if thread.join_within(wait) == UiThreadExit::Panicked && self.result.is_ok() {
-                    self.result = Err(RunError::Died);
-                }
+        if let Some(open) = self.open.take() {
+            let Open { window, thread, .. } = open;
+            let exit = thread.map(|thread| {
+                end(thread, window, wait, |window: &Window| {
+                    window.set_visible(false)
+                })
+            });
+            if exit == Some(UiThreadExit::Panicked) && self.result.is_ok() {
+                self.result = Err(RunError::Died);
             }
-            // The last `Arc<Window>`, on the main thread.
-            drop(open);
         }
         event_loop.exit();
     }
 }
 
-/// The host event for a winit event that is the window's occlusion, size,
-/// scale or a redraw; `None` for any other. `scale` is the window's scale
-/// as winit last reported it, and a scale change updates it. `points`
-/// reads the content's size in points now: a scale change keeps it.
+/// Ask a window's UI thread to end and wait up to `wait` for it, then let
+/// the main thread's reference to its window go. Returns how the thread
+/// ended.
+///
+/// The thread's surface holds the window too. An ended thread has dropped
+/// its reference, so this one is the last and drops here, on the main
+/// thread. A detached thread still holds its own, so the window is hidden
+/// with `hide` and this reference is kept for good: the last reference
+/// never drops on the UI thread, where winit would wait on the main thread
+/// forever (D4).
+fn end<W>(
+    thread: UiThreadHandle,
+    window: Arc<W>,
+    wait: Duration,
+    hide: impl FnOnce(&W),
+) -> UiThreadExit {
+    thread.request_shutdown();
+    let exit = thread.join_within(wait);
+    if exit == UiThreadExit::Detached {
+        hide(&window);
+        std::mem::forget(window);
+    }
+    exit
+}
+
+/// The host event for a winit event that is the window's occlusion, size
+/// or scale; `None` for any other. `scale` is the window's scale as winit
+/// last reported it, and a scale change updates it. `points` reads the
+/// content's size in points now: a scale change keeps it.
+///
+/// winit's redraw request is not forwarded: on macOS it comes from the
+/// view's draw at the first show and at each resize step, where the
+/// loop's own frame (the un-occlusion's, the resize's) already presents,
+/// so it would only add a present of the same pixels.
 fn host_event(
     event: &WindowEvent,
     scale: &mut f64,
@@ -404,36 +457,43 @@ fn host_event(
                 ),
             })
         }
-        WindowEvent::RedrawRequested => Some(HostEvent::RedrawRequested),
         _ => None,
     }
 }
 
 impl Open {
-    /// The host event a winit event that is not input stands for, if any.
-    fn forward(&mut self, event: &WindowEvent) -> Option<HostEvent> {
+    /// Send the host events a winit event that is not input stands for.
+    fn forward(&mut self, event: &WindowEvent) {
         match event {
             // A move into full screen reaches the loop before its sizes.
             WindowEvent::Resized(_) => self.follow_presentation(),
-            WindowEvent::Moved(_) => return self.follow_display(),
+            // A display the window could not read when hidden, or one that
+            // changed under a still window, is read again here.
+            WindowEvent::Moved(_)
+            | WindowEvent::Occluded(false)
+            | WindowEvent::ScaleFactorChanged { .. } => self.follow_display(),
             _ => {}
         }
         let window = &self.window;
         // Both reads are the window's own, taken together.
-        host_event(event, &mut self.scale, || {
+        let host = host_event(event, &mut self.scale, || {
             window.inner_size().to_logical(window.scale_factor())
-        })
+        });
+        if let Some(host) = host {
+            self.send(host);
+        }
     }
 
-    /// The window moved: keep a CoreVideo link on its display, and give
-    /// the loop's pacer the display when it changed.
-    fn follow_display(&mut self) -> Option<HostEvent> {
+    /// Keep a CoreVideo link on the window's display, and give the loop's
+    /// pacer the display when it changed.
+    fn follow_display(&mut self) {
         if let Some(follower) = &self.follower {
             follower.follow(&self.window);
         }
-        let display = pace_display(&self.window).filter(|now| Some(*now) != self.display)?;
-        self.display = Some(display);
-        Some(HostEvent::DisplayChanged { display })
+        if let Some(display) = pace_display(&self.window).filter(|now| Some(*now) != self.display) {
+            self.display = Some(display);
+            self.send(HostEvent::DisplayChanged { display });
+        }
     }
 
     /// Tell the loop when the window entered or left full screen.
@@ -441,16 +501,28 @@ impl Open {
         let now = presentation(&self.window);
         if now != self.presentation {
             self.presentation = now;
-            let _ = self
-                .events
-                .send(HostEvent::PresentationChanged { presentation: now });
+            self.send(HostEvent::PresentationChanged { presentation: now });
         }
     }
 
     /// Send `event` to the loop. A full channel refuses only a discrete
-    /// event behind a full queue of them; the loop drains 64 per iteration.
-    fn send(&self, event: HostEvent) {
-        let _ = self.events.send(event);
+    /// event behind a full queue of them (the loop drains 64 per
+    /// iteration), which a UI thread that stopped draining leaves: a
+    /// refused button or key up leaves a press held, so the first refusal
+    /// of a run is logged. A closed channel means the loop has ended.
+    fn send(&mut self, event: HostEvent) {
+        match self.events.send(event) {
+            Ok(()) => self.refusing = false,
+            Err(TrySendError::Full(_)) => {
+                if !std::mem::replace(&mut self.refusing, true) {
+                    tracing::warn!(
+                        "the window's event channel is full: events are dropped until the UI \
+                         thread drains it"
+                    );
+                }
+            }
+            Err(TrySendError::Closed(_)) => {}
+        }
     }
 }
 
@@ -477,9 +549,7 @@ impl ApplicationHandler<Notice> for App {
         if let Some(input) = open.translator.translate(&event) {
             open.send(HostEvent::Input(input));
         }
-        if let Some(host) = open.forward(&event) {
-            open.send(host);
-        }
+        open.forward(&event);
         if matches!(event, WindowEvent::CloseRequested) && open.closing.is_none() {
             // The UI thread's exit notice ends the run; `about_to_wait`
             // gives up on it after the timeout.
@@ -524,7 +594,88 @@ impl ApplicationHandler<Notice> for App {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::sync::mpsc;
+    use std::thread::{self, ThreadId};
+
     use super::*;
+
+    /// Stands in for the window: reports the thread it dropped on.
+    struct DropProbe(mpsc::Sender<ThreadId>);
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            let _ = self.0.send(thread::current().id());
+        }
+    }
+
+    /// A UI thread that holds `window`, as its surface does, until
+    /// `release` closes, drops it, and then reports on `done`.
+    fn holding(
+        window: &Arc<DropProbe>,
+        release: mpsc::Receiver<()>,
+        done: mpsc::Sender<()>,
+    ) -> UiThreadHandle {
+        let held = Arc::clone(window);
+        UiThread {
+            name: "kui-ui-runner-test".to_owned(),
+            on_exit: None,
+            on_death: None,
+        }
+        .spawn_with(WakeSlot::new(), move |_| {
+            let _ = release.recv();
+            drop(held);
+            let _ = done.send(());
+        })
+        .expect("spawn")
+    }
+
+    /// D4: a UI thread that ended in time has dropped its reference, so
+    /// the window drops on the main thread, in `end`.
+    #[test]
+    fn an_ended_ui_thread_leaves_the_window_to_drop_on_the_caller() {
+        let (dropped_tx, dropped) = mpsc::channel();
+        let window = Arc::new(DropProbe(dropped_tx));
+        let (release, released) = mpsc::channel();
+        let (done_tx, done) = mpsc::channel();
+        let handle = holding(&window, released, done_tx);
+        drop(release);
+        done.recv_timeout(Duration::from_secs(2))
+            .expect("the thread dropped its reference");
+        let hidden = Cell::new(false);
+        let exit = end(handle, window, Duration::from_secs(2), |_| hidden.set(true));
+        assert_eq!(exit, UiThreadExit::Returned);
+        assert!(!hidden.get(), "an ended thread's window is not hidden");
+        assert_eq!(
+            dropped.try_recv(),
+            Ok(thread::current().id()),
+            "dropped by end, on the caller's thread"
+        );
+    }
+
+    /// D4: a UI thread still running at the timeout is detached, its window
+    /// hidden, and the caller's reference kept, so the thread's is never
+    /// the last: when it drops its own, the window stays.
+    #[test]
+    fn a_detached_ui_thread_never_drops_the_last_window() {
+        let (dropped_tx, dropped) = mpsc::channel();
+        let window = Arc::new(DropProbe(dropped_tx));
+        let (release, released) = mpsc::channel();
+        let (done_tx, done) = mpsc::channel();
+        let handle = holding(&window, released, done_tx);
+        let hidden = Cell::new(false);
+        let exit = end(handle, window, Duration::ZERO, |_| hidden.set(true));
+        assert_eq!(exit, UiThreadExit::Detached);
+        assert!(hidden.get(), "a detached thread's window is hidden");
+        drop(release);
+        done.recv_timeout(Duration::from_secs(2))
+            .expect("the thread dropped its reference");
+        assert_eq!(
+            dropped.try_recv(),
+            Err(mpsc::TryRecvError::Empty),
+            "the window was not dropped on the UI thread"
+        );
+    }
 
     /// A resize reaches the loop in points, at the window's scale, and
     /// keeps that scale.
@@ -545,11 +696,12 @@ mod tests {
         assert_eq!(scale, 2.0);
     }
 
-    /// Occlusion and redraws reach the loop as they are. A close, focus
-    /// and the window's end are not host events here: the close is the
-    /// runner's, and focus is input, the translator's.
+    /// Occlusion reaches the loop as it is. A redraw request, a close,
+    /// focus and the window's end are not host events here: the loop's own
+    /// frames present at a show and a resize, the close is the runner's,
+    /// and focus is input, the translator's.
     #[test]
-    fn occlusion_and_redraws_reach_the_loop_and_nothing_else_does() {
+    fn occlusion_reaches_the_loop_and_nothing_else_does() {
         let mut scale = 1.0;
         let mut one = |event| host_event(&event, &mut scale, || unreachable!("no size read"));
         assert!(matches!(
@@ -560,11 +712,8 @@ mod tests {
             one(WindowEvent::Occluded(false)),
             Some(HostEvent::Occluded { occluded: false })
         ));
-        assert!(matches!(
-            one(WindowEvent::RedrawRequested),
-            Some(HostEvent::RedrawRequested)
-        ));
         for other in [
+            WindowEvent::RedrawRequested,
             WindowEvent::CloseRequested,
             WindowEvent::Focused(true),
             WindowEvent::Destroyed,

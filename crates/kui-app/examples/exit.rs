@@ -1,4 +1,4 @@
-//! The stage-3 exit's window: a click on the button changes the chart.
+//! A window where a click on the button changes the chart.
 //!
 //! `cargo run -p kui-app --release --example exit`
 //!
@@ -7,10 +7,10 @@
 //! button writes the chart's cell through `EventCx::update`, and the frame
 //! that dispatches the down paints the bars at their new heights.
 //!
-//! Until S7a, the scene writes its own records (`PaintCx::delta`). It takes
-//! its scale from the first viewport, so on a display of another scale it
-//! draws at the old one, and its window does not resize, because the
-//! retained target keeps its first size (F-170).
+//! The scene writes its own records (`PaintCx::delta`) until bodies paint
+//! through the paint API. It takes its scale from the first viewport, so on
+//! a display of another scale it draws at the old one. Its window does not
+//! resize, because a window's retained target keeps its first size.
 
 use std::process::ExitCode;
 
@@ -23,7 +23,7 @@ use kui_records::{
     DeltaFlags, FrameDelta, Layer, Paint, PropId, QuadRec, RowIndex, RowKind, RowLocal,
     SegmentHeader, SegmentId,
 };
-use kui_types::Color;
+use kui_types::{Color, Size};
 
 /// The bars in the chart.
 pub const BARS: usize = 12;
@@ -149,8 +149,7 @@ pub fn setup(lease: &mut Lease<'_>, root: NodeId) {
 fn main() -> ExitCode {
     let options = WindowOptions {
         title: "kui: click the button".to_owned(),
-        size: (560.0, 560.0),
-        resizable: false,
+        size: Size::new(560.0, 560.0),
         background: Color::rgb(24, 24, 28),
         ..WindowOptions::default()
     };

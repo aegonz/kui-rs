@@ -36,6 +36,8 @@ pollster.workspace = true
 wgpu.workspace = true
 # The main thread's event loop (the runner).
 winit.workspace = true
+# The runner's warning when the window's event channel refuses an event.
+tracing.workspace = true
 # The floors' allocation counts (`testing`).
 kui-counters = { workspace = true, optional = true }
 # The bundled face (`testing`).
