@@ -82,7 +82,11 @@ fn vs_ordered(
     @builtin(vertex_index) vertex: u32,
     @builtin(instance_index) instance: u32,
 ) -> LineOut {
-    return line_vertex(vertex, fetch_index(instance));
+    let record = fetch_index(instance);
+    if kui_skipped(record) {
+        return line_nothing();
+    }
+    return line_vertex(vertex, record);
 }
 
 // Corner `vertex` of line `record`'s strip, dropped when it lies outside

@@ -4,14 +4,21 @@
 //! A frame's encode is three steps.
 //! - **Prepare** ([`Encoder::prepare`]): the store's painter list is
 //!   brought up to date, the layers (`layers`) are updated for what changed,
-//!   and the draw lists (`lists`) are built again only when the painter
-//!   list's structure, a run's records or a layer changed. Theme, scroll
-//!   and tick frames build nothing.
+//!   and the draw lists (`lists`) are built again when the painter list's
+//!   structure or a layer changed. When only entries' first records or
+//!   counts changed, the lists are patched in place where they have room
+//!   (counted `order_patches`); a frame they have no room for builds them
+//!   again with slack (counted `order_relayouts`). Theme, scroll and tick
+//!   frames build nothing.
 //! - **The order ring** ([`Encoder::ring_write`]): rebuilt lists go to one
 //!   of three regions of the ring slab, each tagged with the last
 //!   submission that reads it. The region is one no running submission
 //!   reads, written in place; when the GPU is behind on all of them, the
-//!   oldest, staged. Unchanged lists keep their region.
+//!   oldest, staged. Unchanged lists keep their region. Patched lists keep
+//!   theirs too ([`Encoder::patch_write`]): the rewritten slots are written
+//!   in place when no running submission reads it, else staged into it;
+//!   a short list, or one past [`lists::STAGED_RANGES`] ranges, goes whole
+//!   to another region instead (counted `order_patch_fallbacks`).
 //! - **Record** ([`Encoder::record`]): the first pass clears the retained
 //!   target; each effect barrier ends the pass and starts one that loads
 //!   it. Each draw is one instanced 4-vertex strip, `vs_ordered` over its
@@ -34,8 +41,8 @@ use lists::{Item, Lists};
 
 use crate::gpu::Pass;
 use crate::kinds::Kinds;
-use crate::store::{BARRIER, PRun, Rows, Store};
-use crate::upload::Fence;
+use crate::store::{BARRIER, PRun, Rows, Store, changes_capacity};
+use crate::upload::{Fence, Sink};
 
 /// The fewest records a direct unit holds by default: a segment's run of
 /// one kind and layer at least this long draws with `vs_direct` at its
@@ -50,20 +57,42 @@ pub(crate) const RING_REGIONS: usize = 3;
 /// grow; it grows when a frame's lists need more.
 pub(crate) const RING_START: u32 = 1 << 18;
 
+/// A patched list this short (64 KB) goes whole to a region no running
+/// submission reads, when the GPU reads its own, rather than staged into
+/// it: copying it costs less than taking the staging ring, which may wait
+/// for the GPU.
+const WHOLE_FRESH_SLOTS: u32 = 1 << 14;
+
 /// Cumulative encode counters.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct EncodeStats {
-    /// Draw-list builds: the painter list's structure, a run's records or a
-    /// layer changed.
+    /// Draw-list builds: the painter list's structure or a layer changed,
+    /// or (`order_relayouts`) entries' addresses changed and the lists had
+    /// no room for them.
     pub list_builds: u64,
+    /// Frames whose draw lists were patched in place: only entries' first
+    /// records or counts changed, and the lists had room for them.
+    pub order_patches: u64,
+    /// Frames whose entries' addresses alone changed, and the lists were
+    /// built again with slack: built without it (after a structural or
+    /// layer change), an entry with no span (it held no records, or was in
+    /// a direct unit), a segment's records of a kind reaching `DIRECT_MIN`,
+    /// a grow with no spare slot in reach, a list left more than half
+    /// spare, or more changed entries than a frame notes.
+    pub order_relayouts: u64,
+    /// Patched frames whose list went whole to another region because the
+    /// GPU read its own: the list was short and a region was free, or its
+    /// rewritten slots were more ranges than a staged write takes.
+    pub order_patch_fallbacks: u64,
     /// Footprints computed, of runs and of container groups.
     pub footprint_writes: u64,
     /// Layer offsets computed, of runs and of container groups.
     pub layer_writes: u64,
     /// Bytes written to the order ring.
     pub order_bytes: u64,
-    /// Order-list writes staged because the GPU was still reading every
-    /// other ring region.
+    /// Order-list writes staged: a whole list because the GPU was still
+    /// reading every other ring region, or a patch's ranges because it was
+    /// still reading theirs.
     pub order_staged: u64,
     /// Order-ring growths: a build's lists passed a ring region, so the
     /// ring was replaced by a larger one (a transition frame).
@@ -104,10 +133,12 @@ struct OrderRing {
 /// Where the frame's order list goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RingWrite {
-    /// The byte offset in the ring slab.
+    /// The region's byte offset in the ring slab.
     pub(crate) offset: u64,
     /// No running submission reads the region: write it in place.
     pub(crate) fresh: bool,
+    /// Only the slots the frame's patch rewrote, else the whole list.
+    pub(crate) ranges: bool,
 }
 
 /// What [`Encoder::prepare`] did this frame.
@@ -116,6 +147,8 @@ pub(crate) struct Prepared {
     pub(crate) layers: LayerReport,
     /// The lists were built again.
     pub(crate) rebuilt: bool,
+    /// The lists were patched in place.
+    pub(crate) patched: bool,
 }
 
 /// What [`Encoder::record`] encoded.
@@ -136,6 +169,8 @@ pub(crate) struct Encoder {
     max_rows: usize,
     /// The lists must be built again: the first frame, or a mode switch.
     stale: bool,
+    /// The last build was with spans: a ring growth builds the same way.
+    spans: bool,
     mode: EncodeMode,
     /// The frame's order list, padded to 16 bytes when shorter.
     pad: [u32; 4],
@@ -144,11 +179,13 @@ pub(crate) struct Encoder {
 
 impl Encoder {
     /// An encoder for a ring of `region_instances` per region (it grows up
-    /// to `most`), direct units of at least [`DIRECT_MIN`] records and
-    /// `max_rows` rows.
-    pub(crate) fn new(region_instances: u32, most: u32, max_rows: u32) -> Self {
+    /// to `most`), direct units of at least [`DIRECT_MIN`] records,
+    /// `max_rows` rows and `max_runs` painter entries.
+    pub(crate) fn new(region_instances: u32, most: u32, max_rows: u32, max_runs: u32) -> Self {
         let mut lists = Lists::default();
         lists.reserve(region_instances);
+        let runs = max_runs as usize;
+        lists.reserve_spans(runs, changes_capacity(runs));
         Self {
             layering: Layering::default(),
             lists,
@@ -162,6 +199,7 @@ impl Encoder {
             direct_min: DIRECT_MIN,
             max_rows: max_rows as usize,
             stale: true,
+            spans: false,
             mode: EncodeMode::Layered,
             pad: [0; 4],
             stats: EncodeStats::default(),
@@ -203,19 +241,21 @@ impl Encoder {
         self.ring.current = 0;
         self.lists.reserve(region_instances);
         self.stats.ring_grows += 1;
-        self.build(painter, false);
+        self.build(painter, false, self.spans);
     }
 
-    /// Build the lists into the current ring regions. One that passes a
-    /// region asks the ring to grow (`may_grow`) when it can, and draws run
-    /// by run for now.
-    fn build(&mut self, painter: &[PRun], may_grow: bool) {
+    /// Build the lists into the current ring regions, with `spans` and
+    /// slack or exact. One that passes a region asks the ring to grow
+    /// (`may_grow`) when it can, and draws run by run for now.
+    fn build(&mut self, painter: &[PRun], may_grow: bool, spans: bool) {
+        self.spans = spans;
         let built = self.lists.build(
             painter,
             &self.layering.layer,
             &self.layering.max_layer,
             self.direct_min,
             self.ring.region_instances,
+            spans,
         );
         if let Err(needed) = built {
             let most = u64::from(self.ring.most);
@@ -278,10 +318,24 @@ impl Encoder {
         if !(changes.structure || changes.addresses || prepared.layers.changed || self.stale) {
             return prepared;
         }
+        // Only entries' first records or counts changed: patched in place
+        // where the lists have room, else built again with slack.
+        let addresses_only = !(changes.structure || prepared.layers.changed || self.stale);
+        if addresses_only {
+            if store
+                .readdressed()
+                .is_some_and(|changed| self.lists.patch(store.painter(), changed, self.direct_min))
+            {
+                prepared.patched = true;
+                self.stats.order_patches += 1;
+                return prepared;
+            }
+            self.stats.order_relayouts += 1;
+        }
         self.stale = false;
         prepared.rebuilt = true;
         self.stats.list_builds += 1;
-        self.build(store.painter(), true);
+        self.build(store.painter(), true, addresses_only);
         prepared
     }
 
@@ -291,9 +345,14 @@ impl Encoder {
         &self.layering.layer
     }
 
-    /// Instances in the current order list.
+    /// Slots in the current order list: instances, spare ones included.
     pub(crate) fn ordered_instances(&self) -> u32 {
         self.lists.ordered_instances()
+    }
+
+    /// Of those, the spare slots: they draw nothing.
+    pub(crate) fn spare_slots(&self) -> u32 {
+        self.lists.spare_slots()
     }
 
     /// Choose the region a rebuilt order list goes to, with `fence`: one no
@@ -315,25 +374,92 @@ impl Encoder {
         }
         self.ring.current = region;
         Some(RingWrite {
-            offset: region as u64 * u64::from(self.ring.region_instances) * 4,
+            offset: self.region_offset(region),
             fresh,
+            ranges: false,
         })
     }
 
-    /// The order list's bytes for [`Self::ring_write`]'s region: padded to
-    /// 16 bytes when shorter (every staged write is at least 16), so the
-    /// ring takes exactly 4 bytes per ordered instance from 4 instances up.
-    pub(crate) fn order_bytes(&mut self) -> &[u8] {
-        let order = &self.lists.order;
-        let bytes: &[u8] = if order.len() < self.pad.len() {
-            self.pad = [0; 4];
-            self.pad[..order.len()].copy_from_slice(order);
-            bytemuck::cast_slice(&self.pad)
+    /// Where a patched frame's rewritten slots go, with `fence`: into the
+    /// current region, in place when no running submission reads it. When
+    /// one does, a list of at most [`WHOLE_FRESH_SLOTS`] goes whole to a
+    /// region none reads, if there is one; else the slots are staged as
+    /// merged ranges of at least 16 bytes when they are at most
+    /// [`lists::STAGED_RANGES`]; else the whole list goes where
+    /// [`Self::ring_write`] places a build's. Each whole write is counted
+    /// `order_patch_fallbacks`. `None` when nothing was rewritten.
+    pub(crate) fn patch_write(&mut self, fence: Fence) -> Option<RingWrite> {
+        if self.lists.dirty.is_empty() {
+            return None;
+        }
+        let current = self.ring.current;
+        let offset = self.region_offset(current);
+        if self.ring.tags[current] <= fence.done {
+            return Some(RingWrite {
+                offset,
+                fresh: true,
+                ranges: true,
+            });
+        }
+        let free = (0..RING_REGIONS).any(|r| r != current && self.ring.tags[r] <= fence.done);
+        if free && self.lists.ordered_instances() <= WHOLE_FRESH_SLOTS {
+            self.stats.order_patch_fallbacks += 1;
+            return self.ring_write(fence);
+        }
+        if self.lists.stage_ranges() {
+            self.stats.order_staged += 1;
+            return Some(RingWrite {
+                offset,
+                fresh: false,
+                ranges: true,
+            });
+        }
+        self.stats.order_patch_fallbacks += 1;
+        self.ring_write(fence)
+    }
+
+    /// Region `region`'s byte offset in the ring slab.
+    fn region_offset(&self, region: usize) -> u64 {
+        region as u64 * u64::from(self.ring.region_instances) * 4
+    }
+
+    /// The bytes `write` takes: the whole list's, padded to 16 when
+    /// shorter, or the rewritten ranges'.
+    pub(crate) fn order_bound(&self, write: RingWrite) -> u64 {
+        if write.ranges {
+            self.lists.dirty_bytes()
         } else {
-            bytemuck::cast_slice(order)
-        };
-        self.stats.order_bytes += bytes.len() as u64;
-        bytes
+            u64::from(self.lists.ordered_instances()).max(4) * 4
+        }
+    }
+
+    /// Write the frame's order-list bytes through `sink` as `write` says:
+    /// the whole list at its region (padded to 16 bytes when shorter, as
+    /// every staged write is at least 16, so the ring takes exactly 4
+    /// bytes a slot from 4 slots up), or each rewritten range at its place
+    /// in the current one. The bytes written.
+    pub(crate) fn write_order(&mut self, write: RingWrite, sink: &mut dyn Sink) -> u64 {
+        let order = &self.lists.order;
+        let mut written = 0;
+        if write.ranges {
+            for &(start, end) in &self.lists.dirty {
+                let bytes: &[u8] = bytemuck::cast_slice(&order[start as usize..end as usize]);
+                sink.write(write.offset + u64::from(start) * 4, bytes);
+                written += bytes.len() as u64;
+            }
+        } else {
+            let bytes: &[u8] = if order.len() < self.pad.len() {
+                self.pad = [0; 4];
+                self.pad[..order.len()].copy_from_slice(order);
+                bytemuck::cast_slice(&self.pad)
+            } else {
+                bytemuck::cast_slice(order)
+            };
+            sink.write(write.offset, bytes);
+            written = bytes.len() as u64;
+        }
+        self.stats.order_bytes += written;
+        written
     }
 
     /// Encode the frame's passes into `view` for the submission `open`:

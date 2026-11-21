@@ -991,7 +991,11 @@ fn dedicated_blocks_past_half_the_slab() {
         window.apply(&delta);
         let frame = window.render_full(&target);
         let store = window.counters().store;
-        assert_eq!(frame.instances as usize, count + 5, "{count}: {store:?}");
+        assert_eq!(
+            (frame.instances - frame.spare_slots) as usize,
+            count + 5,
+            "{count}: {store:?}"
+        );
         assert_eq!(store.not_drawn, 0, "{count}");
         assert_eq!(
             differing(

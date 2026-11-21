@@ -282,14 +282,24 @@ pub struct FrameReport {
     /// Effect barriers: each ended a pass and loaded the target in the
     /// next.
     pub effect_barriers: u32,
-    /// Instances drawn through the order ring.
+    /// Slots of the order ring drawn: instances, the spare slots a list
+    /// keeps for patching included (they draw nothing).
     pub ordered_instances: u32,
-    /// Bytes written to the order ring: 4 per ordered instance when the
-    /// lists were built again (at least 16), else 0.
+    /// Of `ordered_instances`, the spare slots: `instances` less these are
+    /// the records drawn.
+    pub spare_slots: u32,
+    /// Bytes written to the order ring: 4 a slot (at least 16) when the
+    /// lists were built again or a patched list went whole to a free
+    /// region, the rewritten slots' when they were patched in place, else
+    /// 0.
     pub order_bytes: u64,
-    /// The draw lists were built again: the painter list's structure, a
-    /// run's records or a layer changed.
+    /// The draw lists were built again: the painter list's structure or a
+    /// layer changed, or entries' addresses did and the lists had no room
+    /// for them.
     pub lists_built: bool,
+    /// The draw lists were patched in place: only entries' first records
+    /// or counts changed.
+    pub lists_patched: bool,
     /// Footprints computed, of runs and container groups.
     pub footprint_writes: u32,
     /// Layer offsets computed, of runs and container groups.
@@ -395,11 +405,12 @@ fn grow_kind_slabs(
     true
 }
 
-/// The encode's layers and lists brought up to date, and the ring region a
-/// rebuilt list goes to. When the lists passed a ring region, the frame is
-/// a transition frame: the GPU is waited for, the ring replaced by a larger
-/// one (it keeps nothing: the lists are written whole), the bind group made
-/// again and the lists built into it.
+/// The encode's layers and lists brought up to date, and where the order
+/// list's bytes go: a rebuilt list's region, or a patched one's rewritten
+/// slots. When the lists passed a ring region, the frame is a transition
+/// frame: the GPU is waited for, the ring replaced by a larger one (it
+/// keeps nothing: the lists are written whole), the bind group made again
+/// and the lists built into it.
 fn prepare_lists(
     shared: &DeviceShared,
     uploader: &mut Uploader,
@@ -419,6 +430,8 @@ fn prepare_lists(
     }
     let ring = if prepared.rebuilt {
         lists.ring_write(uploader.fence())
+    } else if prepared.patched {
+        lists.patch_write(uploader.fence())
     } else {
         None
     };
@@ -533,7 +546,12 @@ impl WindowRenderer {
                 max_records,
             }),
             rows: Rows::new(config.max_rows.max(1)),
-            encoder: Encoder::new(ring_instances, ring_most, config.max_rows.max(1)),
+            encoder: Encoder::new(
+                ring_instances,
+                ring_most,
+                config.max_rows.max(1),
+                config.max_runs,
+            ),
             bind_group,
             globals: None,
             timer,
@@ -877,15 +895,17 @@ impl WindowRenderer {
         let start = std::time::Instant::now();
         let (prepared, ring) = prepare_lists(shared, uploader, bind_group, lists, store, rows);
         report.lists_built = prepared.rebuilt;
+        report.lists_patched = prepared.patched;
         report.footprint_writes = prepared.layers.footprints;
         report.layer_writes = prepared.layers.layers;
         report.entries_walked = prepared.layers.walked;
         report.ordered_instances = lists.ordered_instances();
+        report.spare_slots = lists.spare_slots();
         #[cfg(feature = "metrics")]
         {
             report.draw_list_ns = start.elapsed().as_nanos() as u64;
         }
-        let order_bound = ring.map_or(0, |_| u64::from(lists.ordered_instances()).max(4) * 4);
+        let order_bound = ring.map_or(0, |write| lists.order_bound(write));
         let globals_bytes = if *globals == Some(wanted) {
             0
         } else {
@@ -918,14 +938,12 @@ impl WindowRenderer {
         #[cfg(feature = "metrics")]
         let start = std::time::Instant::now();
         if let Some(write) = ring {
-            let bytes = lists.order_bytes();
-            report.order_bytes = bytes.len() as u64;
-            let pass = |sink: &mut dyn crate::upload::Sink| sink.write(write.offset, bytes);
-            if write.fresh {
-                uploader.batch_fresh(shared, SlabId::Order, pass);
+            let pass = |sink: &mut dyn crate::upload::Sink| lists.write_order(write, sink);
+            report.order_bytes = if write.fresh {
+                uploader.batch_fresh(shared, SlabId::Order, pass)
             } else {
-                uploader.batch(shared, SlabId::Order, pass);
-            }
+                uploader.batch(shared, SlabId::Order, pass)
+            };
         }
         #[cfg(feature = "metrics")]
         let ring_ns = start.elapsed().as_nanos() as u64;
