@@ -30,7 +30,7 @@
 //! 5. Semantics, while assistive technology is on
 //!    ([`Phases::set_semantics`]); otherwise its marks drop.
 //!
-//! **Layout** (S6): constraints go down, sizes come up. A parent measures
+//! **Layout**: constraints go down, sizes come up. A parent measures
 //! each child it shows once a run ([`MeasureCx::measure`]): the child's
 //! committed entry answers when the child is clean and the constraints
 //! are those of its last commit; otherwise its measure runs there, nested,
@@ -58,7 +58,7 @@
 //! (not yet wired: every write wakes as Paint).
 //!
 //! Left to later stages: the equality skip, reconcile and memos, dry
-//! layout queries and layout rounds (S6c), records, and publish.
+//! layout queries and layout rounds, records, and publish.
 
 mod cx;
 mod edges;
@@ -581,8 +581,8 @@ pub struct Phases {
     queue: Queue,
     marks: Marks,
     /// The read logs: level 0 for every lane's run, and one more for each
-    /// nested Measure run (S6 §4), sized before the Measure pass to the
-    /// deepest depth plus one.
+    /// nested Measure run, sized before the Measure pass to the deepest
+    /// depth plus one.
     levels: Vec<Log>,
     layout: Layout,
     /// Build's copy of a reader's previous reads (its writer may change
@@ -782,8 +782,8 @@ impl Phases {
     }
 
     /// `node`'s rect: its offset from its parent's origin (a root's is 0)
-    /// and its committed size, on the device grid; all 0 while it is
-    /// unmeasured.
+    /// and its committed size, on the device grid. An unmeasured node's
+    /// size is 0, and its offset the last one placed (0 if never).
     pub fn rect(&self, node: NodeId) -> Option<[f32; 4]> {
         self.tree
             .table
@@ -866,7 +866,7 @@ impl Phases {
         let mut shown = full;
         shown |= self.lanes(BUILD..=PLACE, full, delta);
         // The Place→Paint boundary: every placement is made, so `moved()`
-        // names this frame's moves, each once (S7 drains it here).
+        // names this frame's moves, each once, for Paint's records.
         shown |= self.lanes(PAINT..=PROPS, full, delta);
         if self.semantics {
             self.pass(SEMANTICS, full, delta);
@@ -1192,11 +1192,12 @@ impl Phases {
             .commit(&self.tree.table, node, lane, keep, &tail, &mut self.visits);
     }
 
-    /// The Measure pass (S6 §3): deepest first, each listed node measured
+    /// The Measure pass: deepest first, each listed node measured
     /// in place under its committed constraints (a root under the
     /// viewport's); a never-committed one is left to its parent, which its
-    /// mount marked. A size change marks the parent's Measure (the climb);
-    /// an unchanged size stops it (the cutoff). Returns whether any ran.
+    /// mount marked, and after a scale change every node but the roots is.
+    /// A size change marks the parent's Measure (the climb); an unchanged
+    /// size stops it (the cutoff). Returns whether any ran.
     fn measure_pass(&mut self) -> bool {
         let need = (usize::from(self.tree.deepest) + 1).min(MAX_NESTING);
         if self.levels.len() < need {
@@ -1214,6 +1215,10 @@ impl Phases {
             let index = node.index() as usize;
             let c = match (parent, self.tree.entries[index].committed) {
                 (None, _) => self.layout.root,
+                // A scale change lists every root, and each root's run
+                // misses every commit below it: run in place first, a
+                // node would run its subtree once more.
+                (Some(_), _) if self.layout.all_miss => continue,
                 (Some(_), Some(c)) => c,
                 (Some(_), None) => continue,
             };

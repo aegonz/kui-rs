@@ -600,7 +600,7 @@ impl PlaceCx<'_> {
     /// Put `child`'s origin at (`x`, `y`) from the node's, rounded to the
     /// device grid. An offset change lists `child` in
     /// [`super::Phases::moved`] and marks nothing: paint is local. An
-    /// unmeasured child keeps a zero rect.
+    /// unmeasured child is not placed: it keeps its rect.
     ///
     /// # Panics
     ///

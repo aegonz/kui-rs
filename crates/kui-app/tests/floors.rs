@@ -368,10 +368,18 @@ impl Body for Row {
 }
 
 /// A column 200 across: its rows under that width, stacked. Planted
-/// fault: `allocates` allocates in every Measure.
+/// faults: `allocates` allocates in every Measure; `twice` places each
+/// row twice.
 struct Column {
     allocates: bool,
+    twice: bool,
 }
+
+/// A [`Column`] with no fault.
+const COLUMN: Column = Column {
+    allocates: false,
+    twice: false,
+};
 
 impl Body for Column {
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
@@ -396,6 +404,9 @@ impl Body for Column {
         let mut next = cx.first_child();
         while let Some(child) = next {
             next = cx.next_sibling(child);
+            if self.twice {
+                cx.place(child, 0.0, y);
+            }
             cx.place(child, 0.0, y);
             y += cx.child_size(child).height;
         }
@@ -454,7 +465,7 @@ fn resizes() -> impl FnMut(&mut Harness) {
 #[test]
 fn layout_floor() {
     for rows in [1_000, 10_000, 100_000] {
-        let (mut harness, _count, tx) = column(rows, 1, Column { allocates: false });
+        let (mut harness, _count, tx) = column(rows, 1, COLUMN);
         let bound = rows as u64 + 1;
         harness.assert_layout(120, 3, bound, ticks(tx));
         harness.edit(|_| {});
@@ -476,7 +487,22 @@ fn layout_floor() {
 #[test]
 #[should_panic(expected = "layout floor")]
 fn layout_floor_control() {
-    let (mut harness, _count, tx) = column(8, 4, Column { allocates: false });
+    let (mut harness, _count, tx) = column(8, 4, COLUMN);
+    harness.assert_layout(120, 3, 9, ticks(tx));
+}
+
+/// Planted: a column that places each row twice, so its Place counts
+/// about twice the placements the floor allows, in as many Measure
+/// visits and hits. (A second measure of a row in one run panics, so the
+/// runner itself holds the hits to one a child.)
+#[test]
+#[should_panic(expected = "3 Measure visits (bound 3), 9 hits and 17 placements (bound 9)")]
+fn layout_floor_control_placements() {
+    let twice = Column {
+        twice: true,
+        ..COLUMN
+    };
+    let (mut harness, _count, tx) = column(8, 1, twice);
     harness.assert_layout(120, 3, 9, ticks(tx));
 }
 
@@ -484,7 +510,7 @@ fn layout_floor_control() {
 /// lists and the deferred read lists are kept across frames.
 #[test]
 fn layout_allocation_floor() {
-    let (mut harness, _count, tx) = column(64, 1, Column { allocates: false });
+    let (mut harness, _count, tx) = column(64, 1, COLUMN);
     harness.assert_no_allocs(120, ticks(tx));
     harness.assert_no_allocs(120, resizes());
 }
@@ -493,7 +519,14 @@ fn layout_allocation_floor() {
 #[test]
 #[should_panic(expected = "allocation floor")]
 fn layout_allocation_floor_control() {
-    let (mut harness, _count, _tx) = column(64, 1, Column { allocates: true });
+    let (mut harness, _count, _tx) = column(
+        64,
+        1,
+        Column {
+            allocates: true,
+            ..COLUMN
+        },
+    );
     harness.assert_no_allocs(120, resizes());
 }
 
@@ -501,7 +534,7 @@ fn layout_allocation_floor_control() {
 /// a resize that runs the column nested in the root's run.
 #[test]
 fn layout_edge_floor() {
-    let (mut harness, _count, tx) = column(64, 1, Column { allocates: false });
+    let (mut harness, _count, tx) = column(64, 1, COLUMN);
     harness.assert_no_edge_writes(120, ticks(tx));
     harness.assert_no_edge_writes(120, resizes());
 }
@@ -510,7 +543,7 @@ fn layout_edge_floor() {
 #[test]
 #[should_panic(expected = "edge floor")]
 fn layout_edge_floor_control() {
-    let (mut harness, count, tx) = column(64, 1, Column { allocates: false });
+    let (mut harness, count, tx) = column(64, 1, COLUMN);
     let (other, _other_tx) = harness.latest(0_u64);
     let root = harness.root();
     let column = harness
