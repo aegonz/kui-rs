@@ -891,11 +891,13 @@ where
         }
         let acquired = self.clock.now();
         record.set_stamp(FrameStage::Acquired, acquired);
-        // A drawable that came after the planned call (a miss held both):
-        // the pacer moves the frame to the next target it can make, rather
-        // than call it late into the next latch (kui-frame's pacing rule 7).
+        // A drawable held past the planned call (a miss held both): the
+        // pacer moves the frame to the next target it can make, rather than
+        // call it late into the next latch (kui-frame's pacing rule 7). The
+        // acquire's own wait, from `published`, tells a held drawable from a
+        // build that overran.
         let pace = pace.map(|planned| {
-            self.acquired_paced(frame_id, acquired, &mut info, &mut record)
+            self.acquired_paced(frame_id, (published, acquired), &mut info, &mut record)
                 .unwrap_or(planned)
         });
         let core = &mut self.core;
@@ -966,17 +968,20 @@ where
         }
     }
 
-    /// Paced frame `frame_id` acquired its drawable at `acquired`: the
-    /// pacer's move, if it moved the frame (pacing rule 7). The core is told,
-    /// and the frame's `info` and timing `record` read the moved target.
+    /// Paced frame `frame_id` asked for its drawable and got it at
+    /// `(asked, acquired)`: the pacer's move, if it moved the frame (pacing
+    /// rule 7). The core is told, and the frame's `info` and timing `record`
+    /// read the moved target.
     fn acquired_paced(
         &mut self,
         frame_id: u64,
-        acquired: Instant,
+        (asked, acquired): (Instant, Instant),
         info: &mut kui_frame::FrameInfo,
         record: &mut FrameTimings,
     ) -> Option<PaceStart> {
-        let moved = self.pacer.on_acquired(stamp_ns(acquired))?;
+        let moved = self
+            .pacer
+            .on_acquired(stamp_ns(asked), stamp_ns(acquired))?;
         if let (Some(target), Some(call)) = (
             instant_from_stamp_ns(moved.target_ns),
             instant_from_stamp_ns(moved.call_ns),

@@ -100,7 +100,7 @@ pub use lateness::{
 pub use outcome::{SlotOutcome, SlotOutcomeCounts};
 pub use pacing::{
     FAST_FIXED_HZ, FLOOR_RISE_READINGS, FLOOR_SLOTS, FLOOR_SPAN, GRID_MAX_GAP_PERIODS,
-    GRID_SAMPLES, MOVES_IN_A_ROW, PACE_MAX_SPIN, PROBE_FIRST_GAP, PROBE_MAX_GAP, PaceCounts,
+    GRID_SAMPLES, HELD_DRAWABLE_WAIT, MOVES_IN_A_ROW, PACE_MAX_SPIN, PROBE_FIRST_GAP, PROBE_MAX_GAP, PaceCounts,
     PaceDecision, PaceDisplay, PaceReading, PaceStart, Pacer, PresentedGrid, RefreshKind,
     UNREAD_SLOTS,
 };

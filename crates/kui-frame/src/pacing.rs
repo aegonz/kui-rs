@@ -130,8 +130,13 @@
 //!    [`MOVES_IN_A_ROW`] moves the frames keep their plans (late calls, a
 //!    refresh deep, at full rate, as before rule 7) until a drawable comes
 //!    in time, so a stretch where calls at target − m miss does not halve
-//!    the rate. The host stamps the acquire after the build, so a build
-//!    that overran by more than the slack moves its frame too.
+//!    the rate. Only a held drawable moves a frame: the acquire must also
+//!    have waited more than [`HELD_DRAWABLE_WAIT`]. A frame late from its
+//!    own build (its work estimate undershot after a run of cheap frames;
+//!    the drawable was free) is called late on its plan, as before rule 7:
+//!    on plan 2's panel such calls ran 0.3-0.6 ms late and landed (1 repeat
+//!    from 12 events), where moving them cost one each (15 from the same
+//!    12).
 //!
 //! # The wait the host must use
 //! Waiting is the host's. It waits for the instants the pacer gives
@@ -227,6 +232,17 @@ const PACED_CALL_SLACK_NS: u64 = crate::PACED_CALL_SLACK.as_nanos() as u64;
 /// (calls late, a refresh deep, at full rate, drained by a reading's skip)
 /// until a drawable comes in time.
 pub const MOVES_IN_A_ROW: u32 = 2;
+
+/// How long an acquire must wait for its drawable for the pacer to read the
+/// drawable as held (rule 7).
+///
+/// A frame whose acquire returns after its planned call with a shorter wait
+/// is late from its own build (its work estimate undershot, F-164), not from
+/// a held drawable: it is called late, and keeps its plan. On plan 2's panel
+/// such waits were under 0.11 ms at the p50 and held ones 2.1 ms.
+pub const HELD_DRAWABLE_WAIT: Duration = Duration::from_micros(300);
+
+const HELD_DRAWABLE_WAIT_NS: u64 = HELD_DRAWABLE_WAIT.as_nanos() as u64;
 
 /// How a display refreshes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -327,14 +343,18 @@ pub struct PaceCounts {
     pub late_readings: u64,
     /// Plans given up because the gate or the wake came too late for them.
     pub replans: u64,
-    /// Targets stepped over because a frame's drawable came more than
-    /// [`crate::PACED_CALL_SLACK`] after its planned call (rule 7), less
-    /// a skip already due that the move took (counted in
-    /// `skipped_targets`).
+    /// Targets stepped over because a frame's drawable was held past its
+    /// planned call (rule 7), less a skip already due that the move took
+    /// (counted in `skipped_targets`).
     pub acquire_moves: u64,
-    /// Frames whose drawable came after their call but kept their plan,
+    /// Frames whose drawable was held past their call but kept their plan,
     /// [`MOVES_IN_A_ROW`] frames before them having been moved.
     pub acquire_kept: u64,
+    /// Frames whose acquire returned more than [`crate::PACED_CALL_SLACK`]
+    /// after their planned call with no held drawable (a wait of
+    /// [`HELD_DRAWABLE_WAIT`] or less): late from their own build, called
+    /// late on their plan (rule 7).
+    pub acquire_overruns: u64,
     /// Unread frames pushed out of the ring.
     pub given_up: u64,
     /// Skips and probes dropped because the frame they were due on came
@@ -791,20 +811,22 @@ impl Pacer {
         target_ns > last.saturating_add(queue)
     }
 
-    /// The started frame's drawable was acquired at `acquired_ns` (rule 7).
-    /// When that is more than [`crate::PACED_CALL_SLACK`] after its planned
-    /// call, the frame moves to the first target whose call is still ahead
-    /// of the acquire (the next one, unless the acquire came later still),
-    /// or further when a skip is due, and is called there, unless the
+    /// The started frame asked for its drawable at `asked_ns` (its build
+    /// done) and got it at `acquired_ns` (rule 7). When the drawable was
+    /// held (the acquire waited more than [`HELD_DRAWABLE_WAIT`]) and came
+    /// more than [`crate::PACED_CALL_SLACK`] after the planned call, the
+    /// frame moves to the first target whose call is still ahead of the
+    /// acquire (the next one, unless the acquire came later still), or
+    /// further when a skip is due, and is called there, unless the
     /// [`MOVES_IN_A_ROW`] frames before it were moved. Returns the moved
     /// plan, which the host holds the call to; `None` when the frame keeps
     /// its plan.
     ///
-    /// The host stamps the acquire after the frame's build, so a build that
-    /// overran its work estimate by more than the slack moves the frame
-    /// too, with a drawable that was free: one repeat for certain in place
-    /// of a late call that might still have made its latch.
-    pub fn on_acquired(&mut self, acquired_ns: u64) -> Option<PaceStart> {
+    /// A frame as late with a free drawable overran its build: it keeps
+    /// its plan and is called late (counted in
+    /// [`PaceCounts::acquire_overruns`]), since a late call may still make
+    /// its latch where a move costs a repeat for certain.
+    pub fn on_acquired(&mut self, asked_ns: u64, acquired_ns: u64) -> Option<PaceStart> {
         let period = self.grid.period_ns();
         let pending = self.pending.as_mut().filter(|pending| !pending.called)?;
         if period == 0 {
@@ -812,6 +834,12 @@ impl Pacer {
         }
         if acquired_ns <= pending.call_ns.saturating_add(PACED_CALL_SLACK_NS) {
             self.moves_in_row = 0;
+            return None;
+        }
+        if acquired_ns.saturating_sub(asked_ns) <= HELD_DRAWABLE_WAIT_NS {
+            // The drawable was free: the frame's own build made it late.
+            self.moves_in_row = 0;
+            self.counts.acquire_overruns += 1;
             return None;
         }
         if self.moves_in_row >= MOVES_IN_A_ROW {
@@ -1187,6 +1215,9 @@ mod tests {
         calls: Vec<u64>,
         /// The frames the pacer moved on their acquire (rule 7).
         moved: Vec<usize>,
+        /// Frames whose build overruns, and by how much: frame `.0`'s build
+        /// takes `.1` longer than its half of the work.
+        overruns: Vec<(usize, u64)>,
     }
 
     impl Sim {
@@ -1223,6 +1254,7 @@ mod tests {
                 frame_glass: Vec::new(),
                 calls: Vec::new(),
                 moved: Vec::new(),
+                overruns: Vec::new(),
             }
         }
 
@@ -1316,12 +1348,17 @@ mod tests {
                         let id = self.frames;
                         self.frames += 1;
                         self.starts.push(start);
-                        // The frame's build, then its drawable; the pacer
-                        // may move it (rule 7).
-                        let built = self.now + WORK / 2;
+                        // The frame's build (longer if it overruns), then
+                        // its drawable; the pacer may move it (rule 7).
+                        let overrun = self
+                            .overruns
+                            .iter()
+                            .find(|&&(frame, _)| frame == id as usize)
+                            .map_or(0, |&(_, extra)| extra);
+                        let built = self.now + WORK / 2 + overrun;
                         let acquired = self.drawable_free(id).map_or(built, |free| free.max(built));
                         self.deliver(acquired);
-                        let start = match self.pacer.on_acquired(acquired) {
+                        let start = match self.pacer.on_acquired(built, acquired) {
                             Some(moved) => {
                                 self.starts[id as usize] = moved;
                                 self.moved.push(id as usize);
@@ -2724,7 +2761,8 @@ mod tests {
             let PaceDecision::Start(start) = pacer.decide(BASE, WORK) else {
                 panic!("the first frame starts")
             };
-            let moved = pacer.on_acquired(start.call_ns + after_call);
+            // Its drawable held: the acquire waits from the build's end.
+            let moved = pacer.on_acquired(start.call_ns - WORK / 2, start.call_ns + after_call);
             let expected = (targets > 0).then(|| PaceStart {
                 target_ns: start.target_ns + targets * t,
                 call_ns: start.call_ns + targets * t,
@@ -2733,7 +2771,11 @@ mod tests {
             assert_eq!(moved, expected, "{after_call} ns after the call");
             assert_eq!(pacer.counts().acquire_moves, targets);
             pacer.on_present_called(1, start.call_ns + after_call + MS);
-            assert_eq!(pacer.on_acquired(start.call_ns + 3 * t), None, "called");
+            assert_eq!(
+                pacer.on_acquired(start.call_ns, start.call_ns + 3 * t),
+                None,
+                "called"
+            );
             // The next frame is planned after the moved one.
             let next = match pacer.decide(start.call_ns + after_call + MS, WORK) {
                 PaceDecision::WaitUntil(at) => match pacer.decide(at, WORK) {
@@ -2755,11 +2797,97 @@ mod tests {
         };
         pacer.skip_due = 2;
         let moved = pacer
-            .on_acquired(start.call_ns + PACED_CALL_SLACK_NS + 1)
+            .on_acquired(
+                start.call_ns - WORK / 2,
+                start.call_ns + PACED_CALL_SLACK_NS + 1,
+            )
             .expect("moved");
         assert_eq!(moved.target_ns, start.target_ns + 2 * t);
         assert_eq!((pacer.skip_due, pacer.counts().acquire_moves), (0, 0));
         assert_eq!(pacer.judge_from, Some(moved.target_ns));
+    }
+
+    /// Rule 7 moves a frame only on a held drawable: its acquire after the
+    /// planned call plus the slack, and a wait for it above
+    /// [`HELD_DRAWABLE_WAIT`]. As late with a shorter wait, the frame's own
+    /// build overran: it keeps its plan, counted apart. A held drawable in
+    /// time moves nothing.
+    #[test]
+    fn only_a_held_drawable_moves_a_frame() {
+        let t = LG.period_ns;
+        let held = HELD_DRAWABLE_WAIT_NS;
+        let late = PACED_CALL_SLACK_NS + 1;
+        for (after_call, wait, moves, overruns) in [
+            (0, MS, 0, 0),
+            (PACED_CALL_SLACK_NS, MS, 0, 0),
+            (late, 0, 0, 1),
+            (late, held, 0, 1),
+            (late, held + 1, 1, 0),
+            (t, held, 0, 1),
+            (t, held + 1, 2, 0),
+        ] {
+            let mut pacer = Pacer::new();
+            pacer.follow(LG);
+            let PaceDecision::Start(start) = pacer.decide(BASE, WORK) else {
+                panic!("the first frame starts")
+            };
+            let acquired = start.call_ns + after_call;
+            let moved = pacer.on_acquired(acquired - wait, acquired);
+            let case = format!("{after_call} ns after the call, {wait} ns of wait");
+            assert_eq!(moved.is_some(), moves > 0, "{case}");
+            let counts = pacer.counts();
+            assert_eq!(
+                (counts.acquire_moves, counts.acquire_overruns),
+                (moves, overruns),
+                "{case}"
+            );
+        }
+    }
+
+    /// F-164's overrun on the panel: after cheap frames the work estimate is
+    /// short, a build takes 0.8 ms longer, and the acquire returns 0.3 ms
+    /// after the planned call with the drawable free. The frame keeps its
+    /// plan and is called late; with m's room it still makes its latch, so
+    /// nothing repeats. Moved, it would have cost a repeat for certain (on
+    /// plan 2's panel 15 repeats from 12 such events, against P4's 1).
+    #[test]
+    fn a_build_overrun_past_the_call_is_called_late_not_moved() {
+        let mut sim = Sim::new(PANEL, 2, 250 * US as i64, MS).with_drawables(1_100 * US);
+        sim.run(300);
+        let before = sim.pacer.counts();
+        let late = sim.starts.len();
+        sim.overruns.push((late, 800 * US));
+        sim.run(100);
+        assert_eq!(sim.moved, Vec::<usize>::new(), "not moved");
+        let counts = sim.pacer.counts();
+        assert_eq!(counts.acquire_overruns - before.acquire_overruns, 1);
+        assert_eq!(counts.acquire_moves, before.acquire_moves);
+        assert_eq!(sim.late_calls(late), [late], "called late on its plan");
+        let depths = sim.depths(late);
+        assert!(depths.iter().all(|&depth| depth == 2), "{depths:?}");
+        assert_eq!(sim.glass_repeats(late - 1), 0, "it made its latch");
+        assert_eq!(sim.target_gaps(late - 1)[..3], [1, 1, 1]);
+    }
+
+    /// An overrun right after a miss: the frame behind the miss is late from
+    /// its build and its drawable held (it waits past its call). The held
+    /// drawable decides: it moves, as any frame behind a miss does.
+    #[test]
+    fn a_frame_behind_a_miss_moves_even_when_its_build_overran() {
+        let mut sim = Sim::new(PANEL, 2, 250 * US as i64, MS).with_drawables(1_100 * US);
+        sim.run(300);
+        let before = sim.pacer.counts();
+        let held = sim.starts.len();
+        sim.holds.push_back((before.skips, 1));
+        sim.overruns.push((held + 1, 800 * US));
+        sim.run(100);
+        assert_eq!(sim.moved, [held + 1]);
+        assert_eq!(sim.depths(held)[..5], [3, 2, 2, 2, 2], "one deep frame");
+        assert_eq!(
+            sim.pacer.counts().acquire_overruns,
+            before.acquire_overruns,
+            "a held drawable, not an overrun"
+        );
     }
 
     /// The host's wait spins at most a quarter of a millisecond: the link
