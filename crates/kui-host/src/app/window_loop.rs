@@ -130,6 +130,14 @@ pub trait UiCore<T = SurfaceFrame>: Send + 'static {
         let _ = (frame_id, outcome);
     }
 
+    /// The pacer moved paced frame `frame_id` to a later target after its
+    /// build, before its present call: its drawable came after the planned
+    /// call (kui-frame's pacing rule 7). `pace` is the plan it is called
+    /// with; by default the core keeps nothing of it.
+    fn replanned(&mut self, frame_id: u64, pace: PaceStart) {
+        let _ = (frame_id, pace);
+    }
+
     /// A paced loop's pacer read frame `frame_id`'s presented reading as
     /// `reading`, or (`None`) the loop is about to end. The core may read
     /// the pacer's state after it ([`PaceNote::of`]); by default it reads
@@ -881,6 +889,16 @@ where
         }
         let acquired = self.clock.now();
         record.set_stamp(FrameStage::Acquired, acquired);
+        // A drawable that came after the planned call (a miss held both):
+        // the pacer moves the frame to the next target it can make, rather
+        // than call it late into the next latch (kui-frame's pacing rule 7).
+        let pace = pace.map(|planned| match self.pacer.on_acquired(stamp_ns(acquired)) {
+            Some(moved) => {
+                self.core.replanned(frame_id, moved);
+                moved
+            }
+            None => planned,
+        });
         let core = &mut self.core;
         let call_at = pace.and_then(|pace| instant_from_stamp_ns(pace.call_ns));
         let presentation = match self
@@ -1982,6 +2000,41 @@ mod tests {
         assert_eq!(rig.window_loop.core().built(), 1);
         assert!(rig.presented().is_empty());
         assert!(!rig.pacer_waits_for_a_present(), "clean build");
+    }
+
+    /// A paced frame whose drawable comes after its planned call (a miss
+    /// kept every drawable) is moved by the pacer to the first target whose
+    /// call is still ahead: the core sees the moved plan, and the present
+    /// call is held to the moved instant rather than made late (kui-frame's
+    /// pacing rule 7, F-155). A drawable in time moves nothing.
+    #[test]
+    fn a_drawable_after_the_call_moves_the_frame_to_a_target_it_can_make() {
+        let mut rig = Rig::paced(DELL);
+        rig.settle();
+        let first = rig.window_loop.core().last_pace().expect("a paced frame");
+        rig.reading(1, at(first.target_ns));
+        let before = rig.paced_frame(1.0);
+        assert_eq!(rig.window_loop.core().replanned(), 0, "in time");
+        // The next frame is planned a refresh after it, its call its work
+        // estimate (the 2 ms seed) after its start. Its acquire blocks 1.5
+        // of the rig's periods (12.5 ms), 10.5 ms past the call: the first
+        // call still ahead is 2 DELL refreshes on.
+        rig.window_loop.presenter.slow_acquires = 1;
+        let moved = rig.paced_frame(2.0);
+        let t = DELL.period_ns;
+        assert_eq!(rig.window_loop.core().replanned(), 1);
+        assert_eq!(moved.target_ns, before.target_ns + 3 * t);
+        assert_eq!(
+            moved.call_ns,
+            moved.target_ns - moved.reserve_ns.unsigned_abs()
+        );
+        assert_eq!(
+            rig.window_loop.presenter.calls.last(),
+            Some(&Some(at(moved.call_ns))),
+            "held to the moved instant"
+        );
+        assert_eq!(rig.clock.now(), at(moved.call_ns), "and called there");
+        assert_eq!(rig.window_loop.pacer.counts().acquire_moves, 2);
     }
 
     /// The pacer's work estimate is each frame's start to its readiness for

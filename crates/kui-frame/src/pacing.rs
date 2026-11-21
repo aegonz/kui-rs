@@ -108,6 +108,24 @@
 //!    idle still learns its phase and leaves the ceiling.
 //! 6. **Drawables** ([`PaceDisplay::drawables`]): three on a fixed-rate
 //!    display of 150 Hz or more, two elsewhere. The host applies it.
+//! 7. **A drawable after the call** ([`Pacer::on_acquired`]). A frame
+//!    that misses its latch keeps both drawables held one refresh longer,
+//!    so the next frame's acquire returns only once the following latch
+//!    frees one: on 2026-11-20's panel frames about 1.1 ms after that
+//!    frame's own target (p05-p95 0.88-1.43 ms), whatever m was. Called
+//!    then, the frame lands a refresh deep, and so do the frames behind it
+//!    until the skip its reading asks for: on the panel a miss ran 4
+//!    frames deep, the 3 after it calling 1.8-2.1 ms late, in four windows
+//!    and on every arm (PACE-3's, the vsync probe, PACE-4's head; F-155).
+//!    So a frame whose acquire returns more than
+//!    [`crate::PACED_CALL_SLACK`] after its planned call moves at once to
+//!    the first target whose call is still ahead (the next one), and is
+//!    called there: the miss's repeat is the only one, and no frame runs
+//!    deep behind it. The move drains as many targets of queue as it steps
+//!    over, so a reading of a frame planned before the moved one asks for a
+//!    skip only past those, and the frames planned before the moved one are
+//!    judged as queued. A skip already due when the drawable comes is taken
+//!    whole by the move, as [`Pacer::decide`] takes one.
 //!
 //! # The wait the host must use
 //! Waiting is the host's. It waits for the instants the pacer gives
@@ -193,6 +211,7 @@ const FLOOR_SPAN_NS: u64 = FLOOR_SPAN.as_nanos() as u64;
 const PROBE_FIRST_GAP_NS: u64 = PROBE_FIRST_GAP.as_nanos() as u64;
 const PROBE_MAX_GAP_NS: u64 = PROBE_MAX_GAP.as_nanos() as u64;
 const PACE_MAX_SPIN_NS: u64 = PACE_MAX_SPIN.as_nanos() as u64;
+const PACED_CALL_SLACK_NS: u64 = crate::PACED_CALL_SLACK.as_nanos() as u64;
 
 /// How a display refreshes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -293,6 +312,11 @@ pub struct PaceCounts {
     pub late_readings: u64,
     /// Plans given up because the gate or the wake came too late for them.
     pub replans: u64,
+    /// Targets stepped over because a frame's drawable came more than
+    /// [`crate::PACED_CALL_SLACK`] after its planned call (rule 7), less
+    /// a skip already due that the move took (counted in
+    /// `skipped_targets`).
+    pub acquire_moves: u64,
     /// Unread frames pushed out of the ring.
     pub given_up: u64,
     /// Skips and probes dropped because the frame they were due on came
@@ -520,6 +544,10 @@ pub struct Pacer {
     /// After a skip, readings are judged again from the frame with this
     /// target (the first planned after it) on.
     judge_from: Option<u64>,
+    /// The newest frame its acquire moved (rule 7): its target and the
+    /// targets it stepped over. A reading above the floor of a frame planned
+    /// before it skips only past those, which the move drained.
+    moved: Option<(u64, u64)>,
     window: FloorWindow,
     /// Judged readings in a row at one level above the floor: the level
     /// and how many.
@@ -568,6 +596,7 @@ impl Pacer {
             last_target_ns: None,
             skip_due: 0,
             judge_from: None,
+            moved: None,
             window: FloorWindow::new(),
             rise: None,
             rise_readings: FLOOR_RISE_READINGS,
@@ -598,6 +627,7 @@ impl Pacer {
             self.last_target_ns = None;
             self.skip_due = 0;
             self.judge_from = None;
+            self.moved = None;
             self.window.clear();
             self.rise = None;
             self.base = None;
@@ -736,6 +766,47 @@ impl Pacer {
         target_ns > last.saturating_add(queue)
     }
 
+    /// The started frame's drawable was acquired at `acquired_ns` (rule 7).
+    /// When that is more than [`crate::PACED_CALL_SLACK`] after its planned
+    /// call, the frame moves to the first target whose call is still ahead
+    /// of the acquire (the next one, unless the acquire came later still),
+    /// or further when a skip is due, and is called there. Returns the
+    /// moved plan, which the host holds the call to; `None` when the frame
+    /// keeps its plan.
+    pub fn on_acquired(&mut self, acquired_ns: u64) -> Option<PaceStart> {
+        let period = self.grid.period_ns();
+        let pending = self.pending.as_mut().filter(|pending| !pending.called)?;
+        if period == 0 || acquired_ns <= pending.call_ns.saturating_add(PACED_CALL_SLACK_NS) {
+            return None;
+        }
+        // A skip a reading asked for after this frame was planned is taken
+        // here, whole, as `decide` takes one.
+        let due = self.skip_due;
+        let targets = ((acquired_ns - pending.call_ns) / period + 1).max(due);
+        pending.target_ns += targets * period;
+        pending.call_ns += targets * period;
+        let pending = *pending;
+        self.last_target_ns = Some(pending.target_ns);
+        if due > 0 {
+            if std::mem::take(&mut self.probe_due) {
+                self.probe_gap_ns = (self.probe_gap_ns * 2).min(PROBE_MAX_GAP_NS);
+            }
+            if std::mem::take(&mut self.confirm_due) {
+                self.confirm_at = None;
+            }
+            self.skip_due = 0;
+            self.judge_from = Some(pending.target_ns);
+        }
+        self.counts.acquire_moves += targets - due;
+        self.moved = Some((pending.target_ns, targets));
+        Some(PaceStart {
+            target_ns: pending.target_ns,
+            call_ns: pending.call_ns,
+            reserve_ns: pending.reserve_ns,
+            period_ns: period,
+        })
+    }
+
     /// The started frame's present call returned at `returned_ns`; it is
     /// the host's frame `frame_id`, and waits for its reading.
     pub fn on_present_called(&mut self, frame_id: u64, returned_ns: u64) {
@@ -840,6 +911,12 @@ impl Pacer {
             }
             self.judge_from = None;
         }
+        if self
+            .moved
+            .is_some_and(|(moved, _)| frame.target_ns >= moved)
+        {
+            self.moved = None;
+        }
         // The confirming probe waits for frames that have run for
         // PROBE_FIRST_GAP without a pause, past a burst's first holds.
         if frame.after_idle
@@ -875,9 +952,21 @@ impl Pacer {
         let deepest = self
             .display
             .map_or(1, |display| u64::from(display.drawables()));
-        self.skip_due = excess.unsigned_abs().min(deepest);
+        let mut skip = excess.unsigned_abs().min(deepest);
+        if let Some((moved, stepped)) = self.moved.take() {
+            // A frame planned after this one was moved on its acquire (rule
+            // 7): it drained `stepped` targets of the queue behind this
+            // reading. With nothing left, the frames planned before it are
+            // queued: judged again from it on.
+            skip = skip.saturating_sub(stepped);
+            if skip == 0 {
+                self.judge_from = Some(moved);
+                return;
+            }
+        }
+        self.skip_due = skip;
         self.counts.skips += 1;
-        self.counts.skipped_targets += self.skip_due;
+        self.counts.skipped_targets += skip;
     }
 
     /// The probe rule (rule 4) for a judged reading at the floor, at `at`
@@ -1013,7 +1102,8 @@ mod tests {
     /// the frames queued behind it with it. Each reading arrives `lag`
     /// after the glass. With a `script`, frame i lands `script[i]`
     /// refreshes after its target instead (`None`: no reading), still in
-    /// order: a recorded run replayed.
+    /// order: a recorded run replayed. With drawables modelled
+    /// ([`Sim::with_drawables`]), a frame's acquire waits for one.
     struct Sim {
         pacer: Pacer,
         period: u64,
@@ -1045,6 +1135,18 @@ mod tests {
         /// after the previous one's) lands deeper, cycled frame by frame.
         idle_extra: Vec<u64>,
         idle_frames: usize,
+        /// The path's depth: a frame's latch is its glass less this many
+        /// refreshes.
+        depth: u64,
+        /// The drawables modelled (0: every acquire is in time), and how
+        /// long after a latch the compositor gives one back.
+        drawables: u64,
+        release: u64,
+        /// Each frame's glass and present call, by frame.
+        frame_glass: Vec<Option<u64>>,
+        calls: Vec<u64>,
+        /// The frames the pacer moved on their acquire (rule 7).
+        moved: Vec<usize>,
     }
 
     impl Sim {
@@ -1075,7 +1177,34 @@ mod tests {
                 call_late: 0,
                 idle_extra: Vec::new(),
                 idle_frames: 0,
+                depth,
+                drawables: 0,
+                release: 0,
+                frame_glass: Vec::new(),
+                calls: Vec::new(),
+                moved: Vec::new(),
             }
+        }
+
+        /// The window's drawables modelled: the display's count, each given
+        /// back `release` after the latch of the frame after its own, so an
+        /// acquire waits while all are held.
+        fn with_drawables(mut self, release: u64) -> Self {
+            let display = self.pacer.display().expect("a display");
+            self.drawables = u64::from(display.drawables());
+            self.release = release;
+            self
+        }
+
+        /// When frame `id`'s drawable is free (`None`: at once): `release`
+        /// after the latch of the frame `drawables - 1` before it.
+        fn drawable_free(&self, id: u64) -> Option<u64> {
+            if self.drawables == 0 {
+                return None;
+            }
+            let frees = (id + 1).checked_sub(self.drawables)?;
+            let glass = self.frame_glass[frees as usize]?;
+            Some(glass - self.depth * self.period + self.release)
         }
 
         fn unread(&self) -> usize {
@@ -1147,14 +1276,29 @@ mod tests {
                         let id = self.frames;
                         self.frames += 1;
                         self.starts.push(start);
-                        // The frame's work, then its present call, held
-                        // to its instant.
-                        let call = start.call_ns.max(self.now + WORK) + self.call_late;
+                        // The frame's build, then its drawable; the pacer
+                        // may move it (rule 7).
+                        let built = self.now + WORK / 2;
+                        let acquired = self.drawable_free(id).map_or(built, |free| free.max(built));
+                        self.deliver(acquired);
+                        let start = match self.pacer.on_acquired(acquired) {
+                            Some(moved) => {
+                                self.starts[id as usize] = moved;
+                                self.moved.push(id as usize);
+                                moved
+                            }
+                            None => start,
+                        };
+                        // Its encode, then its present call, held to its
+                        // instant.
+                        let call = start.call_ns.max(acquired + WORK / 2) + self.call_late;
                         self.deliver(call);
+                        self.calls.push(call);
                         let returned = call + 20 * US;
                         self.pacer.on_present_called(id, returned);
                         self.most_unread = self.most_unread.max(self.unread());
                         let glass = self.glass(id, &start, call);
+                        self.frame_glass.push(glass);
                         let due = glass.map_or(call + 3 * self.period, |at| at + self.lag);
                         let at = self.queue.partition_point(|&(other, ..)| other <= due);
                         self.queue.insert(at, (due, id, glass));
@@ -1194,6 +1338,37 @@ mod tests {
             self.readings[from..]
                 .iter()
                 .map(|reading| reading.late)
+                .collect()
+        }
+
+        /// Each frame's depth from frame `from` on: refreshes from its
+        /// target (the moved one's) to its glass.
+        fn depths(&self, from: usize) -> Vec<u64> {
+            (from..self.starts.len())
+                .map(|id| {
+                    let glass = self.frame_glass[id].expect("a glass");
+                    (glass - self.starts[id].target_ns + self.period / 2) / self.period
+                })
+                .collect()
+        }
+
+        /// Refreshes the glass showed no new frame, from frame `from`'s glass
+        /// to the newest's.
+        fn glass_repeats(&self, from: usize) -> u64 {
+            self.frame_glass[from..]
+                .windows(2)
+                .map(|pair| {
+                    let gap = pair[1].expect("a glass") - pair[0].expect("a glass");
+                    (gap + self.period / 2) / self.period - 1
+                })
+                .sum()
+        }
+
+        /// The present calls made later than their instant plus the slack,
+        /// from frame `from` on.
+        fn late_calls(&self, from: usize) -> Vec<usize> {
+            (from..self.starts.len())
+                .filter(|&id| self.calls[id] > self.starts[id].call_ns + PACED_CALL_SLACK_NS)
                 .collect()
         }
     }
@@ -2269,6 +2444,180 @@ mod tests {
             let ceiling = (period_ns * 3 / 4) as i64;
             assert_eq!(pacer.reserve().reserve_ns(), Some(start.min(ceiling)));
         }
+    }
+
+    /// The panel's path as 2026-11-20's frames read it (F-155): two
+    /// drawables, a frame on the glass two refreshes after its target, a
+    /// drawable given back 1.1 ms after the latch of the frame after its
+    /// own, readings 1 ms after the glass. Run 300 frames, then the
+    /// compositor holds the next frame one refresh: returns the sim, the
+    /// held frame and the counts before it.
+    fn a_miss_on_the_panel() -> (Sim, usize, PaceCounts) {
+        let mut sim = Sim::new(PANEL, 2, 250 * US as i64, MS).with_drawables(1_100 * US);
+        sim.run(300);
+        let before = sim.pacer.counts();
+        assert_eq!(before.acquire_moves, 0, "every drawable before its call");
+        assert_eq!(sim.pacer.floor(), Some(2));
+        let held = sim.starts.len();
+        sim.holds.push_back((before.skips, 1));
+        sim.run(100);
+        (sim, held, before)
+    }
+
+    /// F-155 (rule 7). A miss keeps both of the panel's drawables a
+    /// refresh longer, so the next frame's drawable comes 1.1 ms after its
+    /// own target. Moved to the next target and called there, that frame
+    /// lands at the floor: the miss is the only frame deeper than the floor,
+    /// no call is late, and the miss's reading skips nothing (the move
+    /// drained the target it would). Without the move, the frames behind
+    /// the miss called late into the next latch one after another until
+    /// the miss's reading skipped a target: 3 more frames a refresh deep, as
+    /// in the panel's runs.
+    #[test]
+    fn a_miss_holding_both_drawables_costs_one_deep_frame_not_a_chain() {
+        let (sim, held, before) = a_miss_on_the_panel();
+        let depths = sim.depths(held);
+        assert_eq!(depths[..5], [3, 2, 2, 2, 2], "one deep frame");
+        assert!(depths[1..].iter().all(|&depth| depth == 2), "{depths:?}");
+        assert_eq!(sim.late_calls(held), Vec::<usize>::new());
+        assert_eq!(sim.moved, [held + 1], "the frame after the miss moved");
+        // The hold's refresh is the glass's only repeat; the move steps
+        // over that one target, and nothing more is skipped.
+        assert_eq!(sim.glass_repeats(held - 1), 1);
+        let counts = sim.pacer.counts();
+        assert_eq!(counts.acquire_moves, 1);
+        assert_eq!(
+            (counts.skips, counts.skipped_targets, counts.probes),
+            (before.skips, before.skipped_targets, before.probes)
+        );
+        assert_eq!(sim.target_gaps(held - 1)[..3], [1, 2, 1]);
+    }
+
+    /// A skip already due when a drawable comes late is the move. On a path
+    /// at floor 0 whose readings come 0.5 ms after the glass, the miss's
+    /// reading asks for a skip before the next frame's drawable comes, and
+    /// the move takes it; read 2 ms after the glass, the move comes first
+    /// and the reading skips nothing. Either way one target is stepped
+    /// over, and the frame after the miss lands at the floor.
+    #[test]
+    fn a_skip_due_when_the_drawable_comes_is_taken_by_the_move() {
+        for (lag, skips, moves) in [(500 * US, 1, 0), (2 * MS, 0, 1)] {
+            let mut sim = Sim::new(PANEL, 0, 250 * US as i64, lag).with_drawables(1_100 * US);
+            sim.run(300);
+            let before = sim.pacer.counts();
+            let held = sim.starts.len();
+            sim.holds.push_back((before.skips, 1));
+            sim.run(100);
+            let counts = sim.pacer.counts();
+            assert_eq!(sim.moved, [held + 1], "lag {lag}");
+            assert_eq!(
+                (
+                    counts.skips - before.skips,
+                    counts.skipped_targets - before.skipped_targets,
+                    counts.acquire_moves - before.acquire_moves
+                ),
+                (skips, skips, moves),
+                "lag {lag}"
+            );
+            let depths = sim.depths(held);
+            assert_eq!(depths[0], 1, "lag {lag}");
+            assert!(
+                depths[1..].iter().all(|&depth| depth == 0),
+                "lag {lag}: {depths:?}"
+            );
+            assert_eq!(sim.glass_repeats(held - 1), 1, "lag {lag}");
+            assert_eq!(sim.late_calls(held), Vec::<usize>::new(), "lag {lag}");
+        }
+    }
+
+    /// The DELL's three drawables. Held one refresh, a frame leaves one
+    /// drawable free: the frame queued behind it is called on time, nothing
+    /// moves, and the miss's reading drains the queue with one skip, as
+    /// before rule 7. Held two refreshes, the second frame after it waits
+    /// for a drawable and moves one target; the miss's reading then skips
+    /// only the one the move left. Either way the targets stepped over are
+    /// the hold's refreshes, which are the glass's only repeats.
+    #[test]
+    fn the_dell_moves_a_frame_only_when_a_hold_takes_its_third_drawable() {
+        for (hold, moved, depths) in [(1_u64, vec![], [2, 2, 2, 1]), (2, vec![2], [3, 3, 2, 1])] {
+            let mut sim = dell(MS).with_drawables(1_100 * US);
+            sim.run(300);
+            let before = sim.pacer.counts();
+            let held = sim.starts.len();
+            sim.holds.push_back((before.skips, hold));
+            sim.run(100);
+            let counts = sim.pacer.counts();
+            let moved: Vec<_> = moved.iter().map(|after| held + after).collect();
+            assert_eq!(sim.moved, moved, "hold {hold}");
+            assert_eq!(sim.depths(held)[..4], depths, "hold {hold}");
+            assert!(sim.depths(held)[4..].iter().all(|&depth| depth == 1));
+            assert_eq!(
+                counts.skipped_targets - before.skipped_targets + counts.acquire_moves,
+                hold,
+                "hold {hold}"
+            );
+            assert_eq!(counts.skips - before.skips, 1, "hold {hold}");
+            assert_eq!(sim.glass_repeats(held - 1), hold, "hold {hold}");
+            assert_eq!(sim.late_calls(held), Vec::<usize>::new(), "hold {hold}");
+        }
+    }
+
+    /// A drawable in time, or late by no more than the slack, keeps the
+    /// plan; a drawable later than a whole refresh past the call moves the
+    /// frame two targets, to the first whose call is still ahead. A frame
+    /// already called is not moved.
+    #[test]
+    fn a_late_drawable_moves_the_frame_to_the_first_call_still_ahead() {
+        let t = LG.period_ns;
+        for (after_call, targets) in [
+            (0, 0),
+            (PACED_CALL_SLACK_NS, 0),
+            (PACED_CALL_SLACK_NS + 1, 1),
+            (t - 1, 1),
+            (t, 2),
+            (t + MS, 2),
+        ] {
+            let mut pacer = Pacer::new();
+            pacer.follow(LG);
+            let PaceDecision::Start(start) = pacer.decide(BASE, WORK) else {
+                panic!("the first frame starts")
+            };
+            let moved = pacer.on_acquired(start.call_ns + after_call);
+            let expected = (targets > 0).then(|| PaceStart {
+                target_ns: start.target_ns + targets * t,
+                call_ns: start.call_ns + targets * t,
+                ..start
+            });
+            assert_eq!(moved, expected, "{after_call} ns after the call");
+            assert_eq!(pacer.counts().acquire_moves, targets);
+            pacer.on_present_called(1, start.call_ns + after_call + MS);
+            assert_eq!(pacer.on_acquired(start.call_ns + 3 * t), None, "called");
+            // The next frame is planned after the moved one.
+            let next = match pacer.decide(start.call_ns + after_call + MS, WORK) {
+                PaceDecision::WaitUntil(at) => match pacer.decide(at, WORK) {
+                    PaceDecision::Start(next) => next,
+                    other => panic!("{other:?}"),
+                },
+                PaceDecision::Start(next) => next,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(next.target_ns, start.target_ns + (targets + 1) * t);
+        }
+        // Two targets' skip due when the drawable comes a target late: the
+        // move takes it whole, as `decide` would have, and readings are
+        // judged again from the moved frame.
+        let mut pacer = Pacer::new();
+        pacer.follow(LG);
+        let PaceDecision::Start(start) = pacer.decide(BASE, WORK) else {
+            panic!("the first frame starts")
+        };
+        pacer.skip_due = 2;
+        let moved = pacer
+            .on_acquired(start.call_ns + PACED_CALL_SLACK_NS + 1)
+            .expect("moved");
+        assert_eq!(moved.target_ns, start.target_ns + 2 * t);
+        assert_eq!((pacer.skip_due, pacer.counts().acquire_moves), (0, 0));
+        assert_eq!(pacer.judge_from, Some(moved.target_ns));
     }
 
     /// The host's wait spins at most a quarter of a millisecond: the link

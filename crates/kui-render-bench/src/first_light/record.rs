@@ -160,22 +160,28 @@ pub struct FrameRecord {
     /// no bars.
     pub burst_frame: Option<u32>,
     /// The pacer's plan (kui-host's paced window loop): the refresh it
-    /// targets, its present call and the reserve m it was called with.
+    /// targets, its present call and the reserve m it was called with. For
+    /// a frame moved on its acquire, the moved plan.
     pub pace_target_ns: Option<u64>,
     /// See `pace_target_ns`.
     pub pace_call_ns: Option<u64>,
     /// See `pace_target_ns`.
     pub pace_m_ns: Option<i64>,
+    /// The targets the pacer moved the frame on, its drawable having come
+    /// after its planned call (pacing rule 7); `None` when it kept its plan.
+    pub pace_moved_targets: Option<u64>,
     /// How the pacer read the frame: refreshes after its target, and the
     /// floor after the reading.
     pub pace_late: Option<i64>,
     /// See `pace_late`.
     pub pace_floor: Option<i64>,
-    /// The pacer's skipped targets and probes so far, after the frame's
-    /// reading: the repeats it chose.
+    /// The pacer's skipped targets, probes and acquire moves so far, after
+    /// the frame's reading: the repeats it chose.
     pub pace_skipped_targets: Option<u64>,
     /// See `pace_skipped_targets`.
     pub pace_probes: Option<u64>,
+    /// See `pace_skipped_targets`.
+    pub pace_acquire_moves: Option<u64>,
 }
 
 impl FrameRecord {
@@ -206,10 +212,12 @@ impl FrameRecord {
             pace_target_ns: None,
             pace_call_ns: None,
             pace_m_ns: None,
+            pace_moved_targets: None,
             pace_late: None,
             pace_floor: None,
             pace_skipped_targets: None,
             pace_probes: None,
+            pace_acquire_moves: None,
         }
     }
 

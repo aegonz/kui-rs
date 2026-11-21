@@ -74,7 +74,8 @@ use std::time::{Duration, Instant};
 use kui_frame::link_thread::{LinkControl, LinkHandle, LinkThread};
 use kui_frame::timings::{FrameStage, FrameTimings, stamp_ns, timing_epoch};
 use kui_frame::{
-    ControlFlow, LinkSink, LinkTick, PaceDisplay, PaceReading, Pacer, SlotOutcome, TickArrival,
+    ControlFlow, LinkSink, LinkTick, PaceDisplay, PaceReading, PaceStart, Pacer, SlotOutcome,
+    TickArrival,
 };
 use kui_host::app::event_clock::{EventClock, OsInputKind};
 use kui_host::app::ui_thread::{
@@ -1138,6 +1139,7 @@ impl FirstLight {
             "floor_rises": counts.floor_rises,
             "late_readings": counts.late_readings,
             "replans": counts.replans,
+            "acquire_moves": counts.acquire_moves,
             "given_up": counts.given_up,
             "dropped_after_idle": counts.dropped_after_idle,
             "off_after_idle": counts.off_after_idle,
@@ -1376,6 +1378,19 @@ impl UiCore<SurfaceFrame> for FirstLight {
             record.pace_floor = note.floor;
             record.pace_skipped_targets = Some(note.counts.skipped_targets);
             record.pace_probes = Some(note.counts.probes);
+            record.pace_acquire_moves = Some(note.counts.acquire_moves);
+        }
+    }
+
+    fn replanned(&mut self, frame_id: u64, pace: PaceStart) {
+        if let Some(record) = self.record(frame_id) {
+            let planned = record.pace_target_ns.unwrap_or(pace.target_ns);
+            record.pace_moved_targets = pace
+                .target_ns
+                .checked_sub(planned)
+                .and_then(|shift| shift.checked_div(pace.period_ns));
+            record.pace_target_ns = Some(pace.target_ns);
+            record.pace_call_ns = Some(pace.call_ns);
         }
     }
 
