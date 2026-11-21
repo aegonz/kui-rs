@@ -8,7 +8,18 @@ use kui_core::phase::EdgeMutant;
 
 #[test]
 fn incremental_equals_fresh_over_the_suite() {
-    let run = Run::SUITE.from_env();
+    passes_and_covers(Run::SUITE.from_env());
+}
+
+#[test]
+#[ignore = "10^5 ops; run: cargo test -p kui-app --release --test incremental -- --ignored"]
+fn incremental_equals_fresh_over_a_long_run() {
+    passes_and_covers(Run::LONG.from_env());
+}
+
+/// `run` passes, every op kind came up, and so did the cases the ops are
+/// there for.
+fn passes_and_covers(run: Run) {
     let summary = incremental::check(&run).unwrap_or_else(|failure| panic!("{failure}"));
     println!("{summary:?}");
     assert_eq!(summary.ops, run.ops);
@@ -48,15 +59,6 @@ fn incremental_equals_fresh_over_the_suite() {
         "{} of {owed} fresh comparisons: {summary:?}",
         summary.fresh
     );
-}
-
-#[test]
-#[ignore = "10^5 ops; run: cargo test -p kui-app --release --test incremental -- --ignored"]
-fn incremental_equals_fresh_over_a_long_run() {
-    let run = Run::LONG.from_env();
-    let summary = incremental::check(&run).unwrap_or_else(|failure| panic!("{failure}"));
-    println!("{summary:?}");
-    assert_eq!(summary.ops, run.ops);
 }
 
 /// A run with `mutant` planted on the live table: it must fail.
