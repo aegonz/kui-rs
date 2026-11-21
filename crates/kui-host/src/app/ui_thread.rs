@@ -837,7 +837,9 @@ mod tests {
     /// wall time: a loaded machine stretches the wall time a spin takes,
     /// not its CPU time. A thread clock that read the process's time, or
     /// the wall's, would put the other thread's spin, or the waits, in the
-    /// first thread's time, and fail the process bound.
+    /// first thread's time, and fail the process bound when the test runs
+    /// alone (`--exact`); beside other tests, their CPU time in the
+    /// process's figure can cover the gap, as it could before.
     #[cfg(target_os = "macos")]
     #[test]
     fn the_cpu_times_grow_with_the_threads_work() {
