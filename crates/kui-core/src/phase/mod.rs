@@ -65,14 +65,23 @@
 //! rule, bubbling, hover, capture and cancel, and `hit` for the index a
 //! parent with many children keeps ([`Config::hit_index`]).
 //!
-//! Left to later stages: the equality skip, reconcile and memos, dry
-//! layout queries and layout rounds, records, and publish.
+//! **Reconcile** ([`BuildCx::children`]): a Build names its children by
+//! key and props; an equal child is skipped whole, an unequal one re-runs
+//! only the lanes that read its props ([`Rd::props`]). See `reconcile`.
+//! **Actions** ([`Action`]): a reducer and its message as data, fired with
+//! a lease ([`Lease::fire`]). **States** read in a phase are
+//! [`crate::state!`] structs, whose fields are all cells (F-S0-2).
+//!
+//! Left to later stages: memos, dry layout queries and layout rounds,
+//! records, and publish.
 
+mod action;
 mod cx;
 mod dispatch;
 mod edges;
 mod hit;
 mod measure;
+mod reconcile;
 mod state;
 
 use std::any::Any;
@@ -81,6 +90,7 @@ use std::collections::BinaryHeap;
 
 use kui_records::FrameDelta;
 
+pub use action::{Action, ActionCx};
 pub use cx::{BuildCx, Marks, MeasureCx, PaintCx, PlaceCx, PropsCx, Rd, SemanticsCx};
 pub use dispatch::EventCx;
 #[cfg(feature = "mutants")]
@@ -90,7 +100,12 @@ pub use hit::HitIndex;
 pub use hit::HitMutant;
 #[cfg(feature = "mutants")]
 pub use measure::LayoutMutant;
-pub use state::{StateCx, StateId};
+#[cfg(feature = "mutants")]
+pub use reconcile::ReconcileMutant;
+pub use reconcile::{AlwaysRebuild, Kids};
+#[doc(hidden)]
+pub use state::__state;
+pub use state::{State, StateCx, StateId, Tracked, Untracked};
 
 use crate::cells::{CellId, Changes, Rows};
 use crate::inbox::{Budget, Inbox};
@@ -236,6 +251,13 @@ impl DemandClass {
     }
 }
 
+/// What only kui-core can name: the argument of [`Body`]'s hidden
+/// methods, so no other crate implements them.
+mod seal {
+    /// The argument.
+    pub struct Hidden(pub(super) ());
+}
+
 /// What a node does in each lane. Each method's default does nothing, but
 /// Measure's and Place's: the stack rule ([`MeasureCx::stack`]) and every
 /// child at the node's origin.
@@ -272,6 +294,17 @@ pub trait Body: Any + Send + 'static {
     /// ([`EventCx::update`]), so they show in this frame.
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
         Handled::No
+    }
+    /// A reconcile's child's own body, which `body` and `body_mut` see
+    /// through to. Not for implementing (its argument is unnameable).
+    #[doc(hidden)]
+    fn bound_body(&self, _: seal::Hidden) -> Option<&dyn Any> {
+        None
+    }
+    /// See [`Self::bound_body`].
+    #[doc(hidden)]
+    fn bound_body_mut(&mut self, _: seal::Hidden) -> Option<&mut dyn Any> {
+        None
     }
 }
 
@@ -356,6 +389,8 @@ pub(crate) struct Tree {
     work: Work,
     /// The hit indexes, kept from the rects and the restructures.
     hits: hit::Hits,
+    /// The reconcile's keys and scratch index.
+    keyed: reconcile::Keyed,
     /// [`LayoutMutant::NoParentMark`] is planted.
     #[cfg(feature = "mutants")]
     no_parent_mark: bool,
@@ -518,20 +553,28 @@ impl Tree {
         Ok(count)
     }
 
+    /// `node`'s body if it is a `B`, a reconcile's child's seen through.
     fn body_mut<B: Body>(&mut self, node: NodeId) -> Option<&mut B> {
         if !self.table.contains(node) {
             return None;
         }
-        let body: &mut dyn Any = self.bodies[node.index() as usize].as_deref_mut()?;
-        body.downcast_mut()
+        let body: &mut dyn Body = self.bodies[node.index() as usize].as_deref_mut()?;
+        if (&*body as &dyn Any).is::<B>() {
+            return (body as &mut dyn Any).downcast_mut();
+        }
+        body.bound_body_mut(seal::Hidden(()))?.downcast_mut()
     }
 
+    /// `node`'s body if it is a `B`, a reconcile's child's seen through.
     fn body<B: Body>(&self, node: NodeId) -> Option<&B> {
         if !self.table.contains(node) {
             return None;
         }
-        let body: &dyn Any = self.bodies[node.index() as usize].as_deref()?;
-        body.downcast_ref()
+        let body: &dyn Body = self.bodies[node.index() as usize].as_deref()?;
+        match (body as &dyn Any).downcast_ref() {
+            Some(body) => Some(body),
+            None => body.bound_body(seal::Hidden(()))?.downcast_ref(),
+        }
     }
 }
 
@@ -710,6 +753,7 @@ impl Phases {
             restructures: 0,
             work: Work::default(),
             hits: hit::Hits::new(config.hit_index),
+            keyed: reconcile::Keyed::default(),
             #[cfg(feature = "mutants")]
             no_parent_mark: false,
             #[cfg(feature = "mutants")]

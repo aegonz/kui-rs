@@ -7,10 +7,12 @@ use super::*;
 use crate::cells::{Latest, LatestTx, Local};
 use crate::inbox::{Closed, InboxTx, Overflow};
 
-/// The cells the probes read: locals, and one-window `Latest`s.
-struct Cells {
-    locals: Vec<Local<u64>>,
-    latest: Vec<Latest<u64>>,
+crate::state! {
+    /// The cells the probes read: locals, and one-window `Latest`s.
+    struct Cells {
+        locals: Box<[Local<u64>]>,
+        latest: Box<[Latest<u64>]>,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,7 +141,7 @@ impl Window {
             (0..cells).map(|_| Latest::new(&changes, 0_u64)).unzip();
         let st = phases.lease().insert_state(|cx| Cells {
             locals: (0..locals).map(|_| cx.local(0)).collect(),
-            latest,
+            latest: latest.into_boxed_slice(),
         });
         let mut window = Self {
             phases,
@@ -620,8 +622,8 @@ fn a_full_change_set_names_its_setting() {
 fn a_reused_source_id_reruns_its_old_reader_once() {
     let mut w = Window::new(config(), 0, 0);
     let old = w.phases.lease().insert_state(|cx| Cells {
-        locals: vec![cx.local(1)],
-        latest: Vec::new(),
+        locals: Box::new([cx.local(1)]),
+        latest: Box::default(),
     });
     let reader = w.probe(Probe::reading(old, PAINT, &[Src::L(0)]));
     let runs = w.runs(reader)[PAINT as usize];
@@ -630,8 +632,8 @@ fn a_reused_source_id_reruns_its_old_reader_once() {
     lease.body_mut::<Probe>(reader).unwrap().reads[PAINT as usize].clear();
     assert!(lease.remove_state(old));
     let new = lease.insert_state(|cx| Cells {
-        locals: vec![cx.local(2)],
-        latest: Vec::new(),
+        locals: Box::new([cx.local(2)]),
+        latest: Box::default(),
     });
     lease.update(new, |cells, marks| cells.locals[0].set(marks, 3));
     w.frame();
@@ -687,8 +689,10 @@ fn an_owned_inbox_is_ingested_within_the_budget() {
 /// with its state, its drain releases the slot, and it subscribes again.
 #[test]
 fn a_second_window_subscribes_reads_and_subscribes_again() {
-    struct Held {
-        price: Latest<u64>,
+    crate::state! {
+        struct Held {
+            price: Latest<u64>,
+        }
     }
     struct Reader {
         st: StateId<Held>,
@@ -769,8 +773,8 @@ fn removing_a_state_closes_its_inboxes_and_frees_their_ids() {
     let freed = owned.id();
     let mut lease = w.phases.lease();
     let gone = lease.insert_state(|cx| Cells {
-        locals: vec![cx.local(0)],
-        latest: Vec::new(),
+        locals: Box::new([cx.local(0)]),
+        latest: Box::default(),
     });
     lease.own_inbox(owned, gone, set_event);
     lease.own_inbox(kept, st, set_event);
@@ -784,8 +788,8 @@ fn removing_a_state_closes_its_inboxes_and_frees_their_ids() {
     let (cell, mut cell_tx) = Latest::new(&changes, 0_u64);
     assert_eq!(cell.id(), freed, "the id is free at once");
     let holder = w.phases.lease().insert_state(|_| Cells {
-        locals: Vec::new(),
-        latest: vec![cell],
+        locals: Box::default(),
+        latest: Box::new([cell]),
     });
     let cell_reader = w.probe(Probe::reading(holder, PAINT, &[Src::C(0)]));
     cell_tx.store(5);

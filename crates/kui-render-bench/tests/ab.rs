@@ -61,6 +61,7 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          core/rows_4k_1pct\ncore/rows_4k_all\n\
          core/layout_leaf_1k\ncore/layout_resize_1k\n\
          core/pointer_1k\ncore/hit_100k\ncore/hit_100k_append\n\
+         core/reconcile_10k_equal\ncore/reconcile_10k_one\n\
          render/rrect_tick\nrender/lines_tick\nrender/quads_145k_churn\nrender/list_2k_scroll\n\
          render/list_2k_resize\nrender/list_2k_move\nrender/list_2k_reshape\n\
          render/list_flush_2k_resize\n"

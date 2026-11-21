@@ -31,6 +31,15 @@
 //! - spinning nodes ([`Op::Spin`]), whose Build marks its own Build
 //!   again: a node builds once a frame, so the mark waits for the next;
 //! - nodes with and without the overlay flag;
+//! - keyed parents (a kind 4 mod 5): the live root names their children
+//!   through a keyed reconcile (`BuildCx::children_of`) after each op that
+//!   changes the list, each child bound to `u64` props its lanes may read
+//!   ([`Src::Props`], no edge). [`Op::Rebind`] binds new props: equal ones
+//!   re-run nothing, unequal ones the lanes whose reads name them;
+//!   [`Op::Reorder`] permutes the list, and a mount, unmount or move of a
+//!   keyed child goes through the list too;
+//! - [`Op::Fire`]: an `Action` fired through a lease, whose reducer sets a
+//!   local;
 //! - layout: each root lays out as a `kui_core::layout::Flex` row, its
 //!   cross alignment and gap from its kind, its main alignment from its
 //!   Place reads, and each child's flex factor from the child's parent
@@ -86,9 +95,9 @@
 //!   built every node has one (`Order`);
 //! - the (node, lane) pairs that ran are the model's: the readers of what
 //!   changed, the lanes a read list or phase write changed, a new node's
-//!   Build to Props, the runs and Builds deferred from the last frame, and
-//!   the readers, in later lanes, of the phase locals those runs wrote
-//!   (`Lanes`);
+//!   Build to Props, the lanes that read an unequal rebind's props, the
+//!   runs and Builds deferred from the last frame, and the readers, in
+//!   later lanes, of the phase locals those runs wrote (`Lanes`);
 //! - every node's rect (its offset from its parent and its size) is the
 //!   model's, an unmeasured node's all 0, and the window's root is the
 //!   viewport's size; a frame's resized and moved nodes are the model's,
@@ -109,14 +118,14 @@
 //!   `OVERLAY` node, which a debug build refuses.
 //!
 //! Every `fresh_every` steps a fresh window is built from the model, with
-//! its values and viewport, and its projection, every node's reads (by
-//! name: a swapped state's ids differ) and every rect must equal the live
-//! ones; a step with
+//! its values, props and viewport, and its projection, every node's reads
+//! (by name: a swapped state's ids differ) and every rect must equal the
+//! live ones; a step with
 //! deferred runs waiting puts the comparison off to the next. Spins are
 //! not rebuilt: a deferred Build reads what its run read.
 //!
-//! No planted bug is held to trip `RowsDisjoint`, `Refused`, `Frames`,
-//! `Demand` or `Outputs` yet. The table's largest reserve and its retired
+//! No planted bug is held to trip `RowsDisjoint`, `Refused`, `Frames` or
+//! `Demand` yet. The table's largest reserve and its retired
 //! ids and rows are not compared.
 //!
 //! **Growing it.** A new op kind is a variant of [`Op`], a draw function
@@ -140,11 +149,12 @@ use kui_core::input::Point;
 use kui_core::layout::{Constraints, Cross, Fit, Main, Size, fit, snap};
 use kui_core::node::{
     LaneBits, MountSpec, NodeFlags, NodeId, NodeKind, NodeTable, RecordReserve, ReserveTotals,
+    Unmounted,
 };
 use kui_core::phase::lane::{self, Lane};
 use kui_core::phase::{
-    BUILD, Body, BuildCx, Config, DemandClass, HitIndex, MEASURE, Marks, MeasureCx, PAINT, PLACE,
-    PROPS, PaintCx, Phases, PlaceCx, PropsCx, Rd, StateId,
+    Action, ActionCx, BUILD, Body, BuildCx, Config, DemandClass, HitIndex, MEASURE, Marks,
+    MeasureCx, PAINT, PLACE, PROPS, PaintCx, Phases, PlaceCx, PropsCx, Rd, StateId,
 };
 use kui_core::slots::At;
 use kui_records::{KindId, PropId};
@@ -401,6 +411,13 @@ mod rules {
         Size::new(width, children.height + (sum % 7) as f32 * 1.25 + 0.4)
     }
 
+    /// Whether a node of `kind` keeps its children by a keyed reconcile:
+    /// the live root names them through `BuildCx::children_of`, each bound
+    /// to props its lanes may read ([`super::Src::Props`]).
+    pub(super) const fn keyed(kind: u16) -> bool {
+        kind % 5 == 4
+    }
+
     /// The first child's top, by the Place reads' `sum`.
     pub(super) fn top(sum: u64) -> f32 {
         (sum % 3) as f32 * 0.5
@@ -417,11 +434,26 @@ mod rules {
     }
 }
 
-/// The sum of `reads` in `values`, wrapping.
-fn sum(reads: &[Src], values: &Values) -> u64 {
+/// The sum of `reads` in `values`, for a node bound to `props`, wrapping.
+fn sum(reads: &[Src], values: &Values, props: u64) -> u64 {
     reads
         .iter()
-        .fold(0_u64, |sum, &src| sum.wrapping_add(values.get(src)))
+        .fold(0_u64, |sum, &src| sum.wrapping_add(values.read(src, props)))
+}
+
+/// `list` reordered by `how` mod 4: reversed, rotated by one, its ends
+/// swapped, or its middle moved to the front. Both sides reorder alike.
+fn reorder<T>(list: &mut [T], how: u8) {
+    let len = list.len();
+    if len < 2 {
+        return;
+    }
+    match how % 4 {
+        0 => list.reverse(),
+        1 => list.rotate_left(1),
+        2 => list.swap(0, len - 1),
+        _ => list[..=len / 2].rotate_right(1),
+    }
 }
 
 /// The model's own split of `free` device pixels by `weights`: each slot
@@ -466,6 +498,10 @@ pub enum Src {
     /// The sidebar local ([`Op::Sidebar`]), which every sidebar's Measure
     /// reads before its list.
     Sidebar,
+    /// The node's props, which only a keyed parent's child has: a read
+    /// records no edge, and an unequal rebind re-runs the lanes that read
+    /// them.
+    Props,
 }
 
 /// A read's name on both sides: a source, the extra state's pointer, or
@@ -482,10 +518,11 @@ pub enum Name {
 
 impl Src {
     /// The names a read of this source records, in order: an extra local
-    /// is read through the pointer.
+    /// is read through the pointer, and the props record none.
     fn names(self) -> impl Iterator<Item = Name> {
         let pointer = matches!(self, Self::Extra(_)).then_some(Name::Pointer);
-        pointer.into_iter().chain(std::iter::once(Name::Src(self)))
+        let own = (self != Self::Props).then_some(Name::Src(self));
+        pointer.into_iter().chain(own)
     }
 }
 
@@ -646,6 +683,32 @@ pub enum Op {
         /// The data's index.
         data: u8,
     },
+    /// Bind keyed child `key` to `props`: its parent's reconcile names it
+    /// again. Equal props re-run nothing; unequal ones re-run the lanes
+    /// that read them.
+    Rebind {
+        /// The keyed parent's child.
+        key: Key,
+        /// Its new props.
+        props: u64,
+    },
+    /// Reorder keyed parent `parent`'s children by `how` mod 4 (reversed,
+    /// rotated by one, its ends swapped, or its middle moved to the
+    /// front): its reconcile names them in the new order.
+    Reorder {
+        /// The keyed parent.
+        parent: Key,
+        /// How, mod 4.
+        how: u8,
+    },
+    /// Fire an `Action` whose reducer sets local `local` to `value`,
+    /// through a lease: what [`Op::Set`] does, by way of the action.
+    Fire {
+        /// The local.
+        local: u8,
+        /// Its value.
+        value: u64,
+    },
 }
 
 impl Op {
@@ -661,6 +724,7 @@ impl Op {
                 | Self::Swap { .. }
                 | Self::Viewport { .. }
                 | Self::Sidebar { .. }
+                | Self::Fire { .. }
         )
     }
 
@@ -684,6 +748,9 @@ impl Op {
             Self::Viewport { .. } => "viewport",
             Self::Sidebar { .. } => "sidebar",
             Self::Data { .. } => "data",
+            Self::Rebind { .. } => "rebind",
+            Self::Reorder { .. } => "reorder",
+            Self::Fire { .. } => "fire",
         }
     }
 
@@ -735,6 +802,9 @@ impl Op {
             }),
             Self::Sidebar { width } => side.sidebar(width),
             Self::Data { key, data } => side.data(key, data),
+            Self::Rebind { key, props } => side.rebind(key, props),
+            Self::Reorder { parent, how } => side.reorder(parent, how),
+            Self::Fire { local, value } => side.fire(local, value),
         }
     }
 }
@@ -776,6 +846,12 @@ pub trait Verbs {
     fn sidebar(&mut self, width: u16);
     /// Give `key` parent data `data`.
     fn data(&mut self, key: Key, data: u8);
+    /// Bind keyed child `key` to `props`.
+    fn rebind(&mut self, key: Key, props: u64);
+    /// Reorder keyed parent `parent`'s children by `how`.
+    fn reorder(&mut self, parent: Key, how: u8);
+    /// An action sets local `local` to `value`.
+    fn fire(&mut self, local: u8, value: u64);
 }
 
 /// One node as both sides are compared.
@@ -841,16 +917,19 @@ pub struct Values {
 }
 
 impl Values {
-    fn get(&self, src: Src) -> u64 {
+    /// `src`'s value, for a node bound to `props`.
+    fn read(&self, src: Src, props: u64) -> u64 {
         match src {
             Src::Cell(k) => self.cells[k as usize],
             Src::Local(k) => self.locals[k as usize],
             Src::Phase(k) => self.phase[k as usize],
             Src::Extra(k) => self.extra[k as usize],
             Src::Sidebar => self.sidebar,
+            Src::Props => props,
         }
     }
 
+    /// The world's `src`; the props are a node's, not the world's.
     fn get_mut(&mut self, src: Src) -> &mut u64 {
         match src {
             Src::Cell(k) => &mut self.cells[k as usize],
@@ -858,6 +937,7 @@ impl Values {
             Src::Phase(k) => &mut self.phase[k as usize],
             Src::Extra(k) => &mut self.extra[k as usize],
             Src::Sidebar => &mut self.sidebar,
+            Src::Props => panic!("the props are a node's"),
         }
     }
 }
@@ -878,6 +958,10 @@ struct Node {
     /// It or an ancestor below its root is of a kind its column parent
     /// never measures ([`rules::hidden`]): it is never measured.
     hidden: bool,
+    /// Its parent is keyed ([`rules::keyed`]): it has props.
+    keyed: bool,
+    /// Its props: 0 from its mount until a rebind.
+    props: u64,
     /// Its parent data, as an index into [`rules::DATA`].
     data: u8,
 }
@@ -1096,6 +1180,21 @@ impl Reference {
             .expect("an op names a mounted key")
     }
 
+    /// The live keys whose parent is keyed ([`rules::keyed`]).
+    fn keyed_children(&self) -> Vec<Key> {
+        let keyed = |key: &Key| self.node(*key).keyed;
+        self.live.iter().copied().filter(keyed).collect()
+    }
+
+    /// The live keyed parents with two children or more.
+    fn keyed_parents(&self) -> Vec<Key> {
+        let parent = |key: &Key| {
+            let node = self.node(*key);
+            rules::keyed(node.spec.kind.get()) && node.children.len() > 1
+        };
+        self.live.iter().copied().filter(parent).collect()
+    }
+
     /// A child of `parent` came, went or moved: its Measure and Place run.
     fn mark_parent(&mut self, parent: Option<Key>) {
         if let Some(parent) = parent {
@@ -1161,9 +1260,13 @@ impl Reference {
     fn outputs(&self) -> BTreeMap<(Key, u8), Vec<u64>> {
         let mut outputs = BTreeMap::new();
         for &key in &self.live {
+            let props = self.node(key).props;
             for lane in 0..LANES as u8 {
                 let reads = self.reads_at(key, lane).unwrap_or_default();
-                let seen = reads.iter().map(|&src| self.values.get(src)).collect();
+                let seen = reads
+                    .iter()
+                    .map(|&src| self.values.read(src, props))
+                    .collect();
                 outputs.insert((key, lane), seen);
             }
         }
@@ -1276,7 +1379,7 @@ impl Reference {
                 }
                 let node = self.node(key);
                 if let Some((_, cell)) = node.write.filter(|w| w.0 == lane) {
-                    let sum = sum(&node.reads[lane as usize], &self.values);
+                    let sum = sum(&node.reads[lane as usize], &self.values, node.props);
                     writes.push((cell, sum.wrapping_add(1)));
                 }
             }
@@ -1420,7 +1523,7 @@ impl Reference {
                 let size = self.measure(child, inner, scale, values, laid);
                 children = rules::stack(children, size);
             }
-            let sum = sum(&node.reads[MEASURE as usize], values);
+            let sum = sum(&node.reads[MEASURE as usize], values, node.props);
             let sidebar = node.reads_sidebar().then_some(values.sidebar);
             rules::size(node.spec.kind.get(), c, sum, sidebar, children)
         };
@@ -1508,7 +1611,7 @@ impl Reference {
         let scale = self.screen.scale();
         let node = self.node(key);
         let kind = node.spec.kind.get();
-        let sum = sum(&node.reads[PLACE as usize], &self.values);
+        let sum = sum(&node.reads[PLACE as usize], &self.values, node.props);
         if node.parent.is_none() {
             self.place_row(key, sum, layout);
         } else {
@@ -1711,7 +1814,8 @@ impl Reference {
 
     /// Ops that build this tree from nothing: each root, then each node's
     /// children in order, depth first, each placed last; then each node's
-    /// read lists, phase write and parent data (where not its kind's).
+    /// read lists, phase write, parent data (where not its kind's) and
+    /// props.
     pub fn rebuild(&self) -> Vec<Op> {
         let mut ops = Vec::with_capacity(self.live.len());
         let mut stack: Vec<Key> = self.roots.iter().rev().copied().collect();
@@ -1745,6 +1849,12 @@ impl Reference {
                     data: node.data,
                 });
             }
+            if node.props != 0 {
+                then.push(Op::Rebind {
+                    key,
+                    props: node.props,
+                });
+            }
             stack.extend(node.children.iter().rev());
         }
         ops.extend(then);
@@ -1768,6 +1878,7 @@ impl Verbs for Reference {
         if self.nodes.len() <= slot {
             self.nodes.resize(slot + 1, None);
         }
+        let keyed = parent.is_some_and(|parent| rules::keyed(self.node(parent).spec.kind.get()));
         self.nodes[slot] = Some(Node {
             parent,
             children: Vec::new(),
@@ -1778,6 +1889,8 @@ impl Verbs for Reference {
             spin: 0,
             hidden,
             data: rules::data(spec.kind.get()),
+            keyed,
+            props: 0,
         });
         self.live.push(key);
         self.due.extend((0..LANES as u8).map(|lane| (key, lane)));
@@ -1918,6 +2031,35 @@ impl Verbs for Reference {
             self.mark_parent(parent);
         }
     }
+
+    /// Unequal props re-run the lanes whose reads name them (an
+    /// unmeasured node's Measure never ran, so it read none).
+    fn rebind(&mut self, key: Key, props: u64) {
+        let node = self.node_mut(key);
+        if std::mem::replace(&mut node.props, props) == props {
+            return;
+        }
+        let hidden = node.hidden;
+        let lanes: Vec<u8> = (0..LANES as u8)
+            .filter(|&lane| {
+                node.reads[lane as usize].contains(&Src::Props) && !(hidden && lane == MEASURE)
+            })
+            .collect();
+        self.due.extend(lanes.into_iter().map(|lane| (key, lane)));
+    }
+
+    fn reorder(&mut self, parent: Key, how: u8) {
+        let children = &mut self.node_mut(parent).children;
+        let before = children.clone();
+        reorder(children, how);
+        if *children != before {
+            self.mark_parent(Some(parent));
+        }
+    }
+
+    fn fire(&mut self, local: u8, value: u64) {
+        self.set(local, value);
+    }
 }
 
 /// One of the world's off-thread cells.
@@ -1928,20 +2070,6 @@ enum Cell {
 }
 
 impl Cell {
-    fn id(&self) -> CellId {
-        match self {
-            Self::Latest(cell) => cell.id(),
-            Self::Shared(cell) => cell.id(),
-        }
-    }
-
-    fn read<L: Lane>(&self, rd: &Rd<'_, L>) -> u64 {
-        match self {
-            Self::Latest(cell) => rd.latest(cell),
-            Self::Shared(cell) => *rd.shared(cell),
-        }
-    }
-
     /// This cell in `changes`' window.
     fn subscribe(&self, changes: &Changes) -> Self {
         match self {
@@ -2000,29 +2128,62 @@ fn cell(changes: &Changes, k: u8, value: u64) -> (Cell, Tx) {
     }
 }
 
-/// The state [`Op::Swap`] replaces.
-struct Extra {
-    locals: [Local<u64>; EXTRA],
+kui_core::state! {
+    /// The state [`Op::Swap`] replaces.
+    struct Extra {
+        locals: [Local<u64>; EXTRA],
+    }
 }
 
-/// The live window's world: its cells, locals, phase locals and extra
-/// state, and the structure ops its root applies.
-struct World {
-    cells: Vec<Cell>,
-    locals: [Local<u64>; LOCALS],
-    phase: [Local<u64>; PHASE],
-    /// The extra state: a read of its locals reads this first.
-    extra: Local<StateId<Extra>>,
-    /// The sidebars' width, in logical units.
-    sidebar: Local<u64>,
-    /// The step's number and its structure ops.
-    ops: Local<(u64, Vec<Op>)>,
+kui_core::state! {
+    /// The live window's world: its cells (the `Latest`s, cells 0 to
+    /// [`SEVERAL_LATEST`], then the `Shared`s), locals, phase locals and
+    /// extra state, and the structure ops its root applies.
+    struct World {
+        latest: Box<[Latest<u64>]>,
+        shared: Box<[Shared<u64>]>,
+        locals: [Local<u64>; LOCALS],
+        phase: [Local<u64>; PHASE],
+        /// The extra state: a read of its locals reads this first.
+        extra: Local<StateId<Extra>>,
+        /// The sidebars' width, in logical units.
+        sidebar: Local<u64>,
+        /// The step's number and its structure ops.
+        ops: Local<(u64, Vec<Op>)>,
+    }
 }
+
+/// The world's cells by kind: the `Latest`s, then the `Shared`s.
+type Cells = (Box<[Latest<u64>]>, Box<[Shared<u64>]>);
 
 impl World {
+    /// The world's cells, from [`cell`]'s, by kind.
+    fn cells(cells: Vec<Cell>) -> Cells {
+        let (mut latest, mut shared) = (Vec::new(), Vec::new());
+        for cell in cells {
+            match cell {
+                Cell::Latest(cell) => latest.push(cell),
+                Cell::Shared(cell) => shared.push(cell),
+            }
+        }
+        assert_eq!(latest.len(), usize::from(SHARED), "the Latests come first");
+        (latest.into_boxed_slice(), shared.into_boxed_slice())
+    }
+
+    /// Cell `k`'s id.
+    fn cell_id(&self, k: u8) -> CellId {
+        match k.checked_sub(SHARED) {
+            None => self.latest[k as usize].id(),
+            Some(k) => self.shared[k as usize].id(),
+        }
+    }
+
     fn read<L: Lane>(&self, rd: &Rd<'_, L>, src: Src) -> u64 {
         match src {
-            Src::Cell(k) => self.cells[k as usize].read(rd),
+            Src::Cell(k) => match k.checked_sub(SHARED) {
+                None => rd.latest(&self.latest[k as usize]),
+                Some(k) => *rd.shared(&self.shared[k as usize]),
+            },
             Src::Local(k) => *rd.local(&self.locals[k as usize]),
             Src::Phase(k) => *rd.local(&self.phase[k as usize]),
             Src::Extra(k) => {
@@ -2030,8 +2191,16 @@ impl World {
                 *rd.local(&rd.state(extra).locals[k as usize])
             }
             Src::Sidebar => *rd.local(&self.sidebar),
+            Src::Props => *rd.props::<u64>(),
         }
     }
+}
+
+/// [`Op::Fire`]'s reducer: local `local` set to `value`.
+fn set_local(cx: &mut ActionCx<'_>, world: StateId<World>, local: u8, value: u64) {
+    cx.update(world, |world, marks| {
+        world.locals[local as usize].set(marks, value);
+    });
 }
 
 /// An inbox event: local `.0` set to `.1`.
@@ -2200,7 +2369,10 @@ struct Report {
 }
 
 /// The live window's root body: it reads the world's ops in Build and
-/// applies each through `BuildCx`, keeping the keys' ids.
+/// applies each through `BuildCx`, keeping the keys' ids. A keyed
+/// parent's children ([`rules::keyed`]) it keeps in a list of (key, props,
+/// spec), and names them through `BuildCx::children_of` after each op that
+/// changes the list or a props.
 #[derive(Default)]
 struct Root {
     world: Option<StateId<World>>,
@@ -2209,6 +2381,8 @@ struct Root {
     ids: Vec<Option<NodeId>>,
     keys: HashMap<NodeId, Key>,
     writers: [Option<Key>; PHASE],
+    /// Each keyed parent's children, in order.
+    lists: HashMap<Key, Vec<(Key, u64, MountSpec)>>,
     report: Report,
     /// New leaves alternate ([`plant_alternating`]).
     alternate: bool,
@@ -2257,10 +2431,18 @@ impl Root {
         let parent = match parent {
             None => None,
             Some(parent) => match self.id(parent, "mount") {
-                Some(id) => Some(id),
+                Some(id) => Some((parent, id)),
                 None => return,
             },
         };
+        if let Some(parent) = parent.filter(|parent| Self::keyed(cx, parent.1)) {
+            let list = self.lists.entry(parent.0).or_default();
+            let keys: Vec<Key> = list.iter().map(|entry| entry.0).collect();
+            list.insert(Reference::index(&keys, at), (key, 0, spec));
+            self.reconcile(cx, world, parent);
+            return;
+        }
+        let parent = parent.map(|parent| parent.1);
         let Some(at) = self.at(at, "mount") else {
             return;
         };
@@ -2268,12 +2450,7 @@ impl Root {
         let leaf = Leaf::new(world, kind, parent.is_none(), self.alternate);
         match cx.mount(parent, at, spec, leaf) {
             Ok(id) => {
-                let slot = key as usize;
-                if self.ids.len() <= slot {
-                    self.ids.resize(slot + 1, None);
-                }
-                self.ids[slot] = Some(id);
-                self.keys.insert(id, key);
+                self.register(key, id);
                 let data = rules::DATA[usize::from(rules::data(kind))];
                 if let Err(error) = cx.set_parent_data(id, data) {
                     self.report
@@ -2283,6 +2460,90 @@ impl Root {
             }
             Err(error) => self.report.refused.push(format!("mount {key}: {error}")),
         }
+    }
+
+    /// Whether `id` is a keyed parent.
+    fn keyed(cx: &BuildCx<'_>, id: NodeId) -> bool {
+        cx.nodes()
+            .node(id)
+            .is_some_and(|node| rules::keyed(node.kind().get()))
+    }
+
+    /// `id`'s parent, by key and id, if it is keyed.
+    fn keyed_parent(&self, cx: &BuildCx<'_>, id: NodeId) -> Option<(Key, NodeId)> {
+        let parent = cx.nodes().node(id)?.parent()?;
+        Self::keyed(cx, parent)
+            .then(|| (self.keys.get(&parent).copied().unwrap_or(UNKNOWN), parent))
+    }
+
+    /// `key` is `id` from now on.
+    fn register(&mut self, key: Key, id: NodeId) {
+        let slot = key as usize;
+        if self.ids.len() <= slot {
+            self.ids.resize(slot + 1, None);
+        }
+        self.ids[slot] = Some(id);
+        self.keys.insert(id, key);
+    }
+
+    /// `node` was unmounted: its key, phase write and list go, and the
+    /// report notes it.
+    fn forget(&mut self, node: &Unmounted) {
+        let key = self.keys.remove(&node.id).unwrap_or(UNKNOWN);
+        if let Some(slot) = self.ids.get_mut(key as usize) {
+            *slot = None;
+        }
+        for writer in &mut self.writers {
+            if *writer == Some(key) {
+                *writer = None;
+            }
+        }
+        self.lists.remove(&key);
+        self.report.removed.push(key);
+        self.report.retired.push(node.id);
+        self.report.freed_rows.extend(node.rows.iter());
+    }
+
+    /// Name keyed parent `parent`'s children from its list, through
+    /// `BuildCx::children_of`; a new child gets its kind's parent data, as
+    /// a mount does.
+    fn reconcile(&mut self, cx: &mut BuildCx<'_>, world: StateId<World>, parent: (Key, NodeId)) {
+        let list = self.lists.get(&parent.0).map_or(&[][..], Vec::as_slice);
+        let alternate = self.alternate;
+        let (mut gone, mut named, mut refused) = (Vec::new(), Vec::new(), Vec::new());
+        cx.children_of(
+            parent.1,
+            |node| gone.push(node),
+            |kids| {
+                for &(key, props, spec) in list {
+                    let leaf = || Leaf::new(world, spec.kind.get(), false, alternate);
+                    match kids.child_with(u64::from(key), spec, props, leaf) {
+                        Ok(id) => named.push((key, id, spec.kind.get())),
+                        Err(error) => refused.push(format!("reconcile {key}: {error}")),
+                    }
+                }
+            },
+        );
+        for node in &gone {
+            self.forget(node);
+        }
+        for (key, id, kind) in named {
+            let new = self.ids.get(key as usize).copied().flatten() != Some(id);
+            self.register(key, id);
+            if new {
+                let data = rules::DATA[usize::from(rules::data(kind))];
+                if let Err(error) = cx.set_parent_data(id, data) {
+                    refused.push(format!("reconcile {key}'s data: {error}"));
+                }
+            }
+        }
+        self.report.refused.extend(refused);
+    }
+
+    /// `key`'s place in its keyed parent's list.
+    fn listed(&mut self, parent: Key, key: Key) -> Option<&mut Vec<(Key, u64, MountSpec)>> {
+        let list = self.lists.get_mut(&parent)?;
+        list.iter().any(|entry| entry.0 == key).then_some(list)
     }
 
     fn apply(&mut self, op: Op, world: StateId<World>, cx: &mut BuildCx<'_>) {
@@ -2306,34 +2567,39 @@ impl Root {
                 let Some(id) = self.id(key, verb) else {
                     return;
                 };
+                if let Some(parent) = self.keyed_parent(cx, id) {
+                    if let Some(list) = self.listed(parent.0, key) {
+                        list.retain(|entry| entry.0 != key);
+                    }
+                    self.reconcile(cx, world, parent);
+                    return;
+                }
                 let mut gone = Vec::new();
                 if let Err(error) = cx.unmount(id, |node| gone.push(node)) {
                     self.report.refused.push(format!("unmount {key}: {error}"));
                     return;
                 }
-                for node in gone {
-                    let key = self.keys.remove(&node.id).unwrap_or(UNKNOWN);
-                    if let Some(slot) = self.ids.get_mut(key as usize) {
-                        *slot = None;
-                    }
-                    for writer in &mut self.writers {
-                        if *writer == Some(key) {
-                            *writer = None;
-                        }
-                    }
-                    self.report.removed.push(key);
-                    self.report.retired.push(node.id);
-                    self.report.freed_rows.extend(node.rows.iter());
+                for node in &gone {
+                    self.forget(node);
                 }
             }
             Op::Move { key, at } => {
-                let (Some(id), Some(at)) = (self.id(key, verb), self.at(at, verb)) else {
+                let Some(id) = self.id(key, verb) else {
+                    return;
+                };
+                if let Some(parent) = self.keyed_parent(cx, id) {
+                    self.move_listed(cx, world, parent, key, at);
+                    return;
+                }
+                let Some(at) = self.at(at, verb) else {
                     return;
                 };
                 if let Err(error) = cx.move_to(id, at) {
                     self.report.refused.push(format!("move {key}: {error}"));
                 }
             }
+            Op::Rebind { key, props } => self.rebind(cx, world, key, props),
+            Op::Reorder { parent, how } => self.reorder(cx, world, parent, how),
             Op::Flags { key, flags } => {
                 let Some(id) = self.id(key, verb) else {
                     return;
@@ -2377,12 +2643,72 @@ impl Root {
             | Op::Peer { .. }
             | Op::Swap { .. }
             | Op::Viewport { .. }
-            | Op::Sidebar { .. } => {
+            | Op::Sidebar { .. }
+            | Op::Fire { .. } => {
                 self.report
                     .refused
                     .push(format!("{op:?}: not a structure op"));
             }
         }
+    }
+
+    /// Move keyed child `key` in its parent's list, then reconcile.
+    fn move_listed(
+        &mut self,
+        cx: &mut BuildCx<'_>,
+        world: StateId<World>,
+        parent: (Key, NodeId),
+        key: Key,
+        at: Place,
+    ) {
+        let stays = matches!(at, Place::Before(anchor) | Place::After(anchor) if anchor == key);
+        if let Some(list) = self.listed(parent.0, key).filter(|_| !stays) {
+            let from = list
+                .iter()
+                .position(|entry| entry.0 == key)
+                .expect("listed");
+            let entry = list.remove(from);
+            let keys: Vec<Key> = list.iter().map(|entry| entry.0).collect();
+            list.insert(Reference::index(&keys, at), entry);
+        }
+        self.reconcile(cx, world, parent);
+    }
+
+    /// Bind keyed child `key` to `props` in its parent's list, then
+    /// reconcile.
+    fn rebind(&mut self, cx: &mut BuildCx<'_>, world: StateId<World>, key: Key, props: u64) {
+        let Some(id) = self.id(key, "rebind") else {
+            return;
+        };
+        let Some(parent) = self.keyed_parent(cx, id) else {
+            self.report
+                .refused
+                .push(format!("rebind {key}: its parent is not keyed"));
+            return;
+        };
+        if let Some(list) = self.listed(parent.0, key) {
+            for entry in list.iter_mut().filter(|entry| entry.0 == key) {
+                entry.1 = props;
+            }
+        }
+        self.reconcile(cx, world, parent);
+    }
+
+    /// Reorder keyed parent `parent`'s list by `how`, then reconcile.
+    fn reorder(&mut self, cx: &mut BuildCx<'_>, world: StateId<World>, parent: Key, how: u8) {
+        let Some(id) = self.id(parent, "reorder") else {
+            return;
+        };
+        if !Self::keyed(cx, id) {
+            self.report
+                .refused
+                .push(format!("reorder {parent}: not a keyed parent"));
+            return;
+        }
+        if let Some(list) = self.lists.get_mut(&parent) {
+            reorder(list, how);
+        }
+        self.reconcile(cx, world, (parent, id));
     }
 
     fn reads(&mut self, cx: &mut BuildCx<'_>, key: Key, lane: u8, srcs: &[Src]) {
@@ -2468,7 +2794,7 @@ impl Srcs {
             .state(*world.extra.get(&lease))
             .expect("the extra state");
         Self {
-            cells: std::array::from_fn(|k| world.cells[k].id().index() as u32),
+            cells: std::array::from_fn(|k| world.cell_id(k as u8).index() as u32),
             locals: world.locals.each_ref().map(Local::src),
             phase: world.phase.each_ref().map(Local::src),
             extra: extra.locals.each_ref().map(Local::src),
@@ -2569,8 +2895,10 @@ impl Live {
             let extra = lease.insert_state(|cx| Extra {
                 locals: values.extra.map(|value| cx.local(value)),
             });
+            let (latest, shared) = World::cells(cells);
             let world = lease.insert_state(|cx| World {
-                cells,
+                latest,
+                shared,
                 locals: values.locals.map(|value| cx.local(value)),
                 phase: values.phase.map(|value| cx.local(value)),
                 extra: cx.local(extra),
@@ -2688,6 +3016,12 @@ impl Live {
                     lease.update(world, |world, marks| {
                         world.sidebar.set(marks, u64::from(width));
                     });
+                });
+            }
+            Op::Fire { local, value } => {
+                let world = self.world;
+                self.harness.edit(|lease| {
+                    lease.fire(&Action::new(world, local, set_local), value);
                 });
             }
             _ => self.queued.push(op),
@@ -3018,20 +3352,33 @@ pub struct Summary {
     pub indexed: u64,
     /// Probe points that found a target.
     pub probe_hits: u64,
+    /// Rebinds to equal props (skipped), and to unequal ones.
+    pub rebinds: [u64; 2],
+    /// Unequal rebinds of a child with a lane that reads its props.
+    pub rebinds_read: u64,
 }
 
 impl Summary {
-    /// Count `op`, before it applies, if it is a `Shared` store.
-    fn tally_shared(&mut self, reference: &Reference, op: &Op) {
-        if let Op::Store { cell, .. } = *op
-            && cell >= SHARED
-        {
-            let shared = usize::from(cell - SHARED);
-            if reference.wakes(op) {
-                self.shared_unequal[shared] += 1;
-            } else {
-                self.shared_equal[shared] += 1;
+    /// Count `op`, before it applies, if it is a `Shared` store or a
+    /// rebind.
+    fn tally(&mut self, reference: &Reference, op: &Op) {
+        match *op {
+            Op::Store { cell, .. } if cell >= SHARED => {
+                let shared = usize::from(cell - SHARED);
+                if reference.wakes(op) {
+                    self.shared_unequal[shared] += 1;
+                } else {
+                    self.shared_equal[shared] += 1;
+                }
             }
+            Op::Rebind { key, props } => {
+                let node = reference.node(key);
+                let unequal = node.props != props;
+                self.rebinds[usize::from(unequal)] += 1;
+                let read = node.reads.iter().any(|reads| reads.contains(&Src::Props));
+                self.rebinds_read += u64::from(unequal && read);
+            }
+            _ => {}
         }
     }
 }
@@ -3135,7 +3482,7 @@ fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Fa
         let size = (1 + rng.below(8)).min(run.ops - summary.ops);
         for _ in 0..size {
             let op = draw(&mut rng, &reference, run);
-            summary.tally_shared(&reference, &op);
+            summary.tally(&reference, &op);
             woke |= reference.wakes(&op);
             quiet &= reference.keeps_edges(&op);
             structure |= op.is_structure();
@@ -3525,6 +3872,9 @@ const DRAWS: &[(u64, Draw)] = &[
     (4, draw_viewport),
     (6, draw_sidebar),
     (5, draw_data),
+    (14, draw_rebind),
+    (4, draw_reorder),
+    (4, draw_fire),
 ];
 
 /// One op for the model as it stands.
@@ -3673,7 +4023,8 @@ fn draw_swap(rng: &mut Rng, _reference: &Reference, _run: &Run) -> Option<Op> {
 
 /// A read list: now and then the node's own again (no edge may change),
 /// otherwise up to four sources of every kind, phase locals in any lane,
-/// now and then an immediate repeat.
+/// a keyed parent's child's props often, now and then an immediate
+/// repeat.
 fn draw_reads(rng: &mut Rng, reference: &Reference, _run: &Run) -> Option<Op> {
     if reference.is_empty() {
         return None;
@@ -3692,15 +4043,17 @@ fn draw_reads(rng: &mut Rng, reference: &Reference, _run: &Run) -> Option<Op> {
         });
     }
     let len = rng.below(READS + 1);
+    let keyed = reference.node(key).keyed;
     for at in 0..len {
         srcs[at] = if at > 0 && rng.chance(15) {
             srcs[at - 1]
         } else {
-            match rng.below(7) {
+            match rng.below(if keyed { 9 } else { 7 }) {
                 0 | 1 => Src::Cell(rng.below(CELLS) as u8),
                 2 | 3 => Src::Local(rng.below(LOCALS) as u8),
                 4 | 5 => Src::Phase(rng.below(PHASE) as u8),
-                _ => Src::Extra(rng.below(EXTRA) as u8),
+                6 => Src::Extra(rng.below(EXTRA) as u8),
+                _ => Src::Props,
             }
         };
     }
@@ -3726,6 +4079,34 @@ fn draw_spin(rng: &mut Rng, reference: &Reference, _run: &Run) -> Option<Op> {
     (!reference.is_empty()).then(|| Op::Spin {
         key: any_live(rng, reference),
         frames: 1 + rng.below(3) as u8,
+    })
+}
+
+/// New props for a keyed parent's child, from the small range: equal
+/// ones come up.
+fn draw_rebind(rng: &mut Rng, reference: &Reference, _run: &Run) -> Option<Op> {
+    let keyed = reference.keyed_children();
+    (!keyed.is_empty()).then(|| Op::Rebind {
+        key: keyed[rng.below(keyed.len())],
+        props: value(rng),
+    })
+}
+
+/// A reorder of a keyed parent with two children or more.
+fn draw_reorder(rng: &mut Rng, reference: &Reference, _run: &Run) -> Option<Op> {
+    let parents = reference.keyed_parents();
+    (!parents.is_empty()).then(|| Op::Reorder {
+        parent: parents[rng.below(parents.len())],
+        how: rng.below(4) as u8,
+    })
+}
+
+// A draw table entry: every draw returns an `Option`.
+#[allow(clippy::unnecessary_wraps)]
+fn draw_fire(rng: &mut Rng, _reference: &Reference, _run: &Run) -> Option<Op> {
+    Some(Op::Fire {
+        local: rng.below(LOCALS) as u8,
+        value: value(rng),
     })
 }
 

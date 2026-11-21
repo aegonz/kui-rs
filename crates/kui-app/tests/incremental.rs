@@ -1,16 +1,16 @@
-//! The incremental oracle: incremental equals fresh, and eighteen planted
-//! bugs (on the table, the edges, layout, the `Shared` store compare and
-//! the hit index) and the alternating control are caught by the checks
-//! they break; the two edge bugs also by a behaviour check, with the edge
-//! check off. Each layout bug and each store bug is hunted by the check
-//! named, the others it may trip first ignored. The hit index's two
-//! order bugs need overlapping siblings, which the oracle's rows and
-//! columns never have: kui-core's own tests catch them.
+//! The incremental oracle: incremental equals fresh, and twenty-one planted
+//! bugs (on the table, the edges, layout, the `Shared` store compare, the
+//! hit index and the reconcile's rebind) and the alternating control are
+//! caught by the checks they break; the two edge bugs also by a behaviour
+//! check, with the edge check off. Each layout, store and reconcile bug is
+//! hunted by the check named, the others it may trip first ignored. The
+//! hit index's two order bugs need overlapping siblings, which the
+//! oracle's rows and columns never have: kui-core's own tests catch them.
 
 use kui_app::testing::incremental::{self, Check, Failure, Run};
 use kui_core::cells::StoreMutant;
 use kui_core::node::Mutant;
-use kui_core::phase::{EdgeMutant, HitMutant, LayoutMutant};
+use kui_core::phase::{EdgeMutant, HitMutant, LayoutMutant, PAINT, ReconcileMutant};
 
 #[test]
 fn incremental_equals_fresh_over_the_suite() {
@@ -47,6 +47,9 @@ fn passes_and_covers(run: Run) {
         "viewport",
         "sidebar",
         "data",
+        "rebind",
+        "reorder",
+        "fire",
     ] {
         assert!(
             summary.by_kind.get(kind).is_some_and(|n| *n > 0),
@@ -69,6 +72,10 @@ fn passes_and_covers(run: Run) {
     assert!(
         summary.returns > 0,
         "no row child back under the constraints of the frame before last: {summary:?}"
+    );
+    assert!(
+        summary.rebinds[0] > 0 && summary.rebinds_read > 0,
+        "no equal rebind, or no unequal one a lane read: {summary:?}"
     );
     // Deferred runs put fresh comparisons off; a loop that deferred for
     // ever would starve them. At least half of those owed are made.
@@ -323,4 +330,59 @@ fn a_missing_rebuild_is_caught_by_the_probes() {
 #[test]
 fn a_refit_of_a_stale_leaf_is_caught_by_the_probes() {
     hunt_hits(HitMutant::StaleLeaf);
+}
+
+/// A run with `mutant` planted on the live reconcile, `ignore` not
+/// checked: it must fail `check`.
+fn hunt_reconcile(mutant: ReconcileMutant, ignore: &'static [Check], check: Check) {
+    let run = Run {
+        ignore,
+        ..Run::HUNT
+    };
+    let failure = incremental::check_with(&run, |phases| phases.plant_reconcile(mutant))
+        .expect_err("the planted bug went unseen");
+    println!("{mutant:?}: {failure}");
+    assert!(failure.failed(check), "{check:?}: {failure}");
+}
+
+/// "Equality ignored": an equal rebind re-runs the child's props lanes.
+#[test]
+fn an_equal_rebind_that_reruns_is_caught_by_the_lanes_that_run() {
+    hunt_reconcile(ReconcileMutant::EqualityIgnored, &[], Check::Lanes);
+}
+
+/// "Equality inverted": an unequal rebind is skipped, so the lanes that
+/// read the props keep the old ones.
+#[test]
+fn an_inverted_rebind_compare_is_caught_by_the_outputs() {
+    hunt_reconcile(
+        ReconcileMutant::EqualityInverted,
+        // The props size the leaves, so a wrong rect moves the hit targets.
+        &[
+            Check::Lanes,
+            Check::Frames,
+            Check::Fresh,
+            Check::Layout,
+            Check::Hits,
+        ],
+        Check::Outputs,
+    );
+}
+
+/// "Mask drops a lane": an unequal rebind leaves Paint out, though Paint
+/// read the props.
+#[test]
+fn a_rebind_that_drops_a_masked_lane_is_caught_by_the_lanes_that_run() {
+    hunt_reconcile(ReconcileMutant::MaskDrops(PAINT), &[], Check::Lanes);
+}
+
+/// The same bug with the lanes unchecked: the Paint that did not re-run
+/// saw the old props.
+#[test]
+fn a_rebind_that_drops_a_masked_lane_is_caught_by_the_outputs() {
+    hunt_reconcile(
+        ReconcileMutant::MaskDrops(PAINT),
+        &[Check::Lanes, Check::Frames, Check::Fresh],
+        Check::Outputs,
+    );
 }

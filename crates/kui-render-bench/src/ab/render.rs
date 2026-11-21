@@ -180,6 +180,8 @@ mod tests {
                 "core/pointer_1k",
                 "core/hit_100k",
                 "core/hit_100k_append",
+                "core/reconcile_10k_equal",
+                "core/reconcile_10k_one",
                 "render/rrect_tick",
                 "render/lines_tick",
                 "render/quads_145k_churn",

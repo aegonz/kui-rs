@@ -32,10 +32,13 @@ static ALLOC: Counting = Counting::untagged();
 
 type Log = Arc<Mutex<Vec<String>>>;
 
-/// What the board writes: the pointer's last position and the wheel's sum.
-struct Spot {
-    at: Local<(f32, f32)>,
-    wheel: Local<f32>,
+kui_core::state! {
+    /// What the board writes: the pointer's last position and the wheel's
+    /// sum.
+    struct Spot {
+        at: Local<(f32, f32)>,
+        wheel: Local<f32>,
+    }
 }
 
 /// The root: it takes the pointer and keys. A move writes the spot it

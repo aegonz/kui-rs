@@ -1,11 +1,238 @@
 //! A window's states: app values on the UI thread that hold its locals.
+//!
+//! **Only cells are read in a phase (F-S0-2).** [`super::Rd::state`] takes
+//! a [`State`], which only [`crate::state!`] implements, and `state!`
+//! accepts only [`Tracked`] fields: cells, whose reads record their edges.
+//! A plain field, which a phase would read untracked, does not compile,
+//! and data a phase must not read sits in an [`Untracked`], which only a
+//! lease or `&mut` opens.
+//!
+//! One escape is left, and documented: an update holds `&mut` of the
+//! state, so it can swap two of its cells (`mem::swap`) or put a new cell
+//! in a field. Neither marks anything, and the readers keep the edges of
+//! the cells they read.
 
 use std::any::Any;
 use std::fmt;
 use std::marker::PhantomData;
 
-use crate::cells::Local;
+use super::Lease;
+use crate::cells::{Latest, Local, Shared, Words};
 use crate::handle::{Handle, Slab};
+
+/// A state whose every field is a cell.
+///
+/// Phase code reads one through [`super::Rd::state`]. Declare one with
+/// [`crate::state!`]; a generic struct is refused. A hand-written impl
+/// must name a hidden token, which the gates (`scripts/v2-gates.sh`)
+/// report.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not declared with `state!`, so phase code cannot read it",
+    note = "declare it with `kui_core::state!`: its fields must be cells, whose reads record their edges"
+)]
+pub trait State: Send + 'static {
+    /// The token a hand-written impl must name (see the trait).
+    #[doc(hidden)]
+    const STATE_TOKEN: __state::StateToken;
+}
+
+/// A field a [`crate::state!`] struct may hold: a cell, or plain data no
+/// phase can open.
+///
+/// - [`Local`], [`Latest`] and [`Shared`], whose reads record their edges;
+/// - [`Untracked`], read only with a lease or through `&mut`;
+/// - a nested `state!` struct;
+/// - `[T; N]` and `Box<[T]>` of these, fixed when the state is inserted.
+///   A list that changes is a `Local<Vec<_>>`: a `Vec` of cells could be
+///   reordered or grown without a mark.
+///
+/// Sealed: only kui-core and `state!` implement it.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a cell, so a phase would read it untracked",
+    label = "a `state!` field must be a cell",
+    note = "a state's fields are `Local`, `Latest`, `Shared`, `Untracked`, a nested `state!` struct, \
+            or a fixed array or boxed slice of those; a list that changes is a `Local<Vec<_>>`"
+)]
+pub trait Tracked: __state::Sealed {}
+
+/// What [`crate::state!`] names. Not API: a use outside it is a
+/// hand-written impl, which the gates report.
+#[doc(hidden)]
+pub mod __state {
+    /// The seal on [`super::Tracked`].
+    pub trait Sealed {}
+
+    /// The token [`super::State`] names.
+    #[derive(Debug, Clone, Copy)]
+    pub struct StateToken(());
+
+    impl StateToken {
+        /// The token.
+        pub const NEW: Self = Self(());
+    }
+}
+
+macro_rules! tracked {
+    ($([$($generics:tt)*] $ty:ty;)*) => {$(
+        impl<$($generics)*> __state::Sealed for $ty {}
+        impl<$($generics)*> Tracked for $ty {}
+    )*};
+}
+
+tracked! {
+    [T] Local<T>;
+    [T: Words] Latest<T>;
+    [T] Shared<T>;
+    [T] Untracked<T>;
+    [T: Tracked, const N: usize] [T; N];
+    [T: Tracked] Box<[T]>;
+}
+
+/// Declares a state: a struct whose every field is a cell ([`Tracked`]),
+/// with [`phase::State`](crate::phase::State) implemented, so phase code
+/// can read it through `Rd::state` (F-S0-2).
+///
+/// ```
+/// use kui_core::cells::{Latest, Local};
+/// use kui_core::phase::Untracked;
+///
+/// kui_core::state! {
+///     /// A quote and what its view keeps.
+///     pub struct Quote {
+///         pub last: Latest<f64>,
+///         pub pinned: Local<bool>,
+///         pub legs: [Local<u32>; 2],
+///         /// The feed's handle: no phase reads it.
+///         pub feed: Untracked<String>,
+///     }
+/// }
+/// ```
+///
+/// A plain field, which a phase would read untracked, does not compile:
+///
+/// ```compile_fail,E0277
+/// kui_core::state! {
+///     struct Quote { last: f64 }
+/// }
+/// ```
+///
+/// A generic state is refused, since its fields' types are not known:
+///
+/// ```compile_fail
+/// use kui_core::cells::Local;
+/// kui_core::state! {
+///     struct Pair<T> { a: Local<T> }
+/// }
+/// ```
+#[macro_export]
+macro_rules! state {
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident < $($rest:tt)*
+    ) => {
+        ::core::compile_error!(::core::concat!(
+            "state! makes no generic state (`",
+            ::core::stringify!($name),
+            "<..>`): a field of a type parameter could be a plain value that a phase reads \
+             untracked; name the cells' types",
+        ));
+    };
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident {
+            $(
+                $(#[$field_meta:meta])*
+                $field_vis:vis $field:ident : $ty:ty
+            ),* $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        $vis struct $name {
+            $(
+                $(#[$field_meta])*
+                $field_vis $field: $ty,
+            )*
+        }
+
+        impl $crate::phase::__state::Sealed for $name {}
+        impl $crate::phase::Tracked for $name {}
+        impl $crate::phase::State for $name {
+            const STATE_TOKEN: $crate::phase::__state::StateToken =
+                $crate::phase::__state::StateToken::NEW;
+        }
+
+        // Every field is a cell.
+        const _: () = {
+            const fn tracked<T: $crate::phase::Tracked>() {}
+            $(tracked::<$ty>();)*
+        };
+    };
+}
+
+/// Plain data in a state that no phase reads: a cache, a handle, a setting.
+///
+/// It opens only with a [`Lease`] ([`Self::get`]) or through `&mut`
+/// ([`Self::get_mut`]: an update, an ingest, an [`super::ActionCx`]).
+/// Phase code holds `&S` and no lease, so it cannot read it:
+///
+/// ```compile_fail,E0596
+/// # use kui_core::cells::Local;
+/// # use kui_core::phase::{Body, PaintCx, Rd, StateId, Untracked, lane::Paint};
+/// kui_core::state! { struct Book { rows: Local<u32>, note: Untracked<String> } }
+/// struct View { st: StateId<Book>, len: usize }
+/// impl Body for View {
+///     fn paint(&mut self, rd: &Rd<'_, Paint>, _cx: &mut PaintCx<'_>) {
+///         self.len = rd.state(self.st).note.get_mut().len();
+///     }
+/// }
+/// ```
+///
+/// The twin reads it with a lease, outside the phases:
+///
+/// ```
+/// # use kui_core::cells::Local;
+/// # use kui_core::phase::{Config, Phases, Untracked};
+/// kui_core::state! { struct Book { rows: Local<u32>, note: Untracked<String> } }
+/// let mut phases = Phases::new(Config::default(), || {}, ());
+/// let mut lease = phases.lease();
+/// let st = lease.insert_state(|cx| Book {
+///     rows: cx.local(0),
+///     note: Untracked::new("kept".to_owned()),
+/// });
+/// let book = lease.state(st).expect("inserted");
+/// assert_eq!(book.note.get(&lease), "kept");
+/// ```
+#[derive(Default)]
+pub struct Untracked<T>(T);
+
+impl<T> Untracked<T> {
+    /// `value`, which no phase reads.
+    pub const fn new(value: T) -> Self {
+        Self(value)
+    }
+
+    /// The value, read outside the phases.
+    pub const fn get(&self, _lease: &Lease<'_>) -> &T {
+        &self.0
+    }
+
+    /// The value, through `&mut` of its state.
+    pub const fn get_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+
+    /// The value.
+    pub fn into_inner(self) -> T {
+        self.0
+    }
+}
+
+impl<T> fmt::Debug for Untracked<T> {
+    /// Nothing of the value: printing it would read it untracked.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Untracked(..)")
+    }
+}
 
 /// A state of type `S` in a window ([`super::Lease::insert_state`]). It is
 /// `Copy` and names its state only as a type; a removed state's id reads
@@ -150,5 +377,36 @@ impl fmt::Debug for States {
             .field("states", &self.slab.len())
             .field("sources", &self.sources)
             .finish()
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+    use crate::phase::{Config, Phases};
+
+    crate::state! {
+        struct Book {
+            rows: Local<u32>,
+            note: Untracked<String>,
+        }
+    }
+
+    /// An untracked field is written through its state and read with a
+    /// lease; its `Debug` shows nothing of it.
+    #[test]
+    fn untracked_fields_are_written_through_their_state() {
+        let mut phases = Phases::new(Config::default(), || {}, ());
+        let mut lease = phases.lease();
+        let st = lease.insert_state(|cx| Book {
+            rows: cx.local(0),
+            note: Untracked::new("draft".to_owned()),
+        });
+        lease.update(st, |book, _| book.note.get_mut().push_str(" two"));
+        let book = lease.state(st).expect("inserted");
+        assert_eq!(book.note.get(&lease), "draft two");
+        assert_eq!(*book.rows.get(&lease), 0);
+        assert_eq!(format!("{:?}", book.note), "Untracked(..)");
+        assert_eq!(Untracked::new(3).into_inner(), 3);
     }
 }
