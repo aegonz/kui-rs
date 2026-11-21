@@ -1,10 +1,12 @@
-//! The incremental oracle: incremental equals fresh, and eleven planted
-//! bugs and the alternating control are caught by the checks they break;
+//! The incremental oracle: incremental equals fresh, and fourteen planted
+//! bugs (on the table, the edges, layout and the `Shared` store compare)
+//! and the alternating control are caught by the checks they break;
 //! the two edge bugs also by a behaviour check, with the edge check off.
-//! Each layout bug is hunted by the check named, the others it may trip
-//! first ignored.
+//! Each layout bug and each store bug is hunted by the check named, the
+//! others it may trip first ignored.
 
 use kui_app::testing::incremental::{self, Check, Failure, Run};
+use kui_core::cells::StoreMutant;
 use kui_core::node::Mutant;
 use kui_core::phase::{EdgeMutant, LayoutMutant};
 
@@ -54,6 +56,10 @@ fn passes_and_covers(run: Run) {
         "no events left by the budget: {summary:?}"
     );
     assert!(summary.spun > 0, "no deferred Build: {summary:?}");
+    assert!(
+        summary.shared_equal > 0 && summary.shared_unequal > 0,
+        "no equal or no unequal Shared store: {summary:?}"
+    );
     // Deferred runs put fresh comparisons off; a loop that deferred for
     // ever would starve them. At least half of those owed are made.
     let owed = summary.steps / run.fresh_every;
@@ -230,4 +236,34 @@ fn a_climb_past_an_unchanged_size_is_caught() {
 #[test]
 fn a_commit_that_never_hits_is_caught() {
     hunt_layout(LayoutMutant::NeverHits, Check::Lanes);
+}
+
+/// A run with `mutant` planted on the live `Shared` writers, `ignore` not
+/// checked: it must fail `check`.
+fn hunt_stores(mutant: StoreMutant, ignore: &'static [Check], check: Check) {
+    let run = Run {
+        ignore,
+        ..Run::HUNT
+    };
+    let failure = incremental::check_with_shared(&run, |tx| tx.plant(mutant))
+        .expect_err("the planted bug went unseen");
+    println!("{mutant:?}: {failure}");
+    assert!(failure.failed(check), "{check:?}: {failure}");
+}
+
+/// "Equality ignored": an equal store marks, so its readers re-run.
+#[test]
+fn an_equal_shared_store_that_marks_is_caught_by_the_lanes_that_run() {
+    hunt_stores(StoreMutant::EqualityIgnored, &[Check::Frames], Check::Lanes);
+}
+
+/// "Equality on the wrong side": an unequal store is skipped, so its
+/// readers keep the old value.
+#[test]
+fn a_shared_compare_on_the_wrong_side_is_caught_by_the_outputs() {
+    hunt_stores(
+        StoreMutant::EqualityInverted,
+        &[Check::Frames, Check::Lanes, Check::Fresh],
+        Check::Outputs,
+    );
 }

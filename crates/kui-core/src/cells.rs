@@ -10,6 +10,11 @@
 //! - [`Shared<T>`]: a rare, large value written off the UI thread and read
 //!   in place, published like `ArcSwap` with its old values recycled.
 //!
+//! A write equal to the cell's value marks nothing (design.md §2): a
+//! `Local::set` and a `Latest` or `Shared` store compare before they mark,
+//! on the writer's own thread. [`ByPtr`] makes a shared payload's compare
+//! one pointer compare; `SharedTx::publish` skips the compare.
+//!
 //! Every off-thread write sets its cell's bit in the window's [`Changes`];
 //! the first one after a drain wakes the window once. The writer walks no
 //! routes and calls no app code. The window reads cells through its
@@ -31,6 +36,7 @@
 //! No cell carries a durability tier (ADR-049, "Other rulings adopted with
 //! the plan").
 
+mod by_ptr;
 mod changed;
 mod latest;
 mod local;
@@ -40,6 +46,7 @@ mod rows;
 mod shared;
 pub(crate) mod sync;
 
+pub use by_ptr::ByPtr;
 pub(crate) use changed::Mark;
 pub use changed::{CellId, Changes};
 pub use latest::{Latest, LatestTx, Word, Words};
@@ -47,4 +54,6 @@ pub use local::Local;
 pub use marks::{MAX_WINDOWS, SubscribeError};
 #[cfg(not(all(test, loom)))]
 pub use rows::Rows;
+#[cfg(feature = "mutants")]
+pub use shared::StoreMutant;
 pub use shared::{Shared, SharedTx, writer_waits};

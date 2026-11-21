@@ -6,6 +6,11 @@
 //!   pushed and drained whole, and the changed bits taken. Writer and
 //!   reader run on this thread, so the counts are the cells' own work with
 //!   no other thread's timing in them; the wake does nothing.
+//! - `core/cell_store_equal`: per frame, a store of each value cell kind
+//!   equal to its value (a `Local` set, a `Latest` store, a 64-word
+//!   `Shared` store refilled in a recycled buffer and compared whole), the
+//!   drain, which finds nothing, and a read of each cell: what an equal
+//!   store costs, compare included.
 //! - `core/rows_{1k,4k}_{none,1pct,all}`: a window's cell rows over 1,024
 //!   or 4,096 cells, half `Latest` (one word) and half `Shared`, each with
 //!   its row from a first read before the frames. Per frame, none, 1 % or
@@ -23,7 +28,7 @@
 
 use std::hint::black_box;
 
-use kui_core::ab::{CellStore, RowsLoad};
+use kui_core::ab::{CellStore, CellStoreEqual, RowsLoad};
 
 use super::compare::WorkloadRun;
 use super::measure::{Mark, Tally};
@@ -45,8 +50,9 @@ const ROWS: [(&str, usize, usize); 6] = [
 ];
 
 /// The workloads, in report order.
-pub const NAMES: [&str; 7] = [
+pub const NAMES: [&str; 8] = [
     "core/cell_store",
+    "core/cell_store_equal",
     ROWS[0].0,
     ROWS[1].0,
     ROWS[2].0,
@@ -64,6 +70,9 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     if name == NAMES[0] {
         return cell_store(name, advisory);
     }
+    if name == NAMES[1] {
+        return cell_store_equal(name, advisory);
+    }
     let &(_, cells, stored) = ROWS
         .iter()
         .find(|workload| workload.0 == name)
@@ -73,6 +82,13 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
 
 fn cell_store(name: &str, advisory: bool) -> WorkloadRun {
     let mut load = CellStore::new();
+    measure(name, advisory, |k| {
+        black_box(load.frame(k));
+    })
+}
+
+fn cell_store_equal(name: &str, advisory: bool) -> WorkloadRun {
+    let mut load = CellStoreEqual::new();
     measure(name, advisory, |k| {
         black_box(load.frame(k));
     })

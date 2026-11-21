@@ -3,7 +3,7 @@
 //! The timing check builds base's copy of the tool's workloads against
 //! head's crates, so a workload that called the cells' constructors and
 //! reads itself would stop building when a PR changes them. The workloads
-//! call these two loads instead: a PR that changes the cells changes the
+//! call these loads instead: a PR that changes the cells changes the
 //! bodies here, and the check measures it as a product change.
 
 use crate::cells::{Changes, Latest, LatestTx, Local, Rows, Shared, SharedTx};
@@ -106,6 +106,90 @@ impl Default for CellStore {
     }
 }
 
+/// `core/cell_store_equal`'s cells and frame.
+///
+/// Per frame: a store of each value cell kind, each equal to the cell's
+/// value (a `Local` set, a `Latest` store, and a `Shared` store of 64
+/// words refilled in a recycled buffer and compared whole), the window's
+/// drain, which finds nothing changed, and a read of each cell. An equal
+/// store marks nothing, so the frame is the compares, the empty drain and
+/// the reads. Writer and reader run on the calling thread.
+pub struct CellStoreEqual {
+    rows: Rows,
+    marks: Marks,
+    local: Local<[u64; 4]>,
+    latest: Latest<(f64, u64)>,
+    latest_tx: LatestTx<(f64, u64)>,
+    shared: Shared<Vec<u64>>,
+    shared_tx: SharedTx<Vec<u64>>,
+    sum: u64,
+}
+
+/// The value every [`CellStoreEqual`] store writes.
+const EQUAL: u64 = 7;
+
+impl CellStoreEqual {
+    /// The cells, each holding the value every frame stores, each with its
+    /// row from a first read.
+    #[must_use]
+    pub fn new() -> Self {
+        let changes = Changes::new(64, || {});
+        let local = Local::tracked([EQUAL; 4], 64);
+        let (latest, latest_tx) = Latest::new(&changes, (EQUAL as f64, EQUAL));
+        let (shared, shared_tx) = Shared::new(&changes, vec![EQUAL; 64]);
+        let rows = Rows::new(&changes);
+        let sum = rows.latest(&latest).1 + rows.shared(&shared)[63];
+        Self {
+            rows,
+            marks: Marks::new(),
+            local,
+            latest,
+            latest_tx,
+            shared,
+            shared_tx,
+            sum,
+        }
+    }
+
+    /// Frame `k`; returns the running sum of what it read.
+    #[inline]
+    pub fn frame(&mut self, k: u64) -> u64 {
+        let Self {
+            rows,
+            marks,
+            local,
+            latest,
+            latest_tx,
+            shared,
+            shared_tx,
+            sum,
+        } = self;
+        local.set(marks, [EQUAL; 4]);
+        latest_tx.store((EQUAL as f64, EQUAL));
+        // The equal value stays in the free slot, which hands it back
+        // next frame: after the first frame nothing allocates.
+        shared_tx.store_with(|old| {
+            let mut value = old.unwrap_or_default();
+            value.clear();
+            value.resize(64, EQUAL);
+            value
+        });
+        rows.take(|id| *sum = sum.wrapping_add(id.index() as u64));
+        *sum = sum.wrapping_add(local.value()[0]);
+        *sum = sum.wrapping_add(rows.latest(latest).1);
+        *sum = sum.wrapping_add(rows.shared(shared)[63]);
+        *sum = sum.wrapping_add(k);
+        marks.clear();
+        *sum
+    }
+}
+
+impl Default for CellStoreEqual {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// `core/rows_*`'s cells, rows and frame.
 ///
 /// A window's cell rows over `cells` cells, half `Latest` (one word) and
@@ -178,7 +262,7 @@ impl RowsLoad {
 
 #[cfg(test)]
 mod tests {
-    use super::{BURST, CellStore, RowsLoad};
+    use super::{BURST, CellStore, CellStoreEqual, EQUAL, RowsLoad};
 
     /// Each frame reads `k` from each of the three value cells, takes the
     /// three cells it wrote (ids 0, 1 and 2, made in that order) and drains
@@ -191,6 +275,18 @@ mod tests {
         for k in 1..=10 {
             // The ids 0, 1 and 2 sum to 3.
             expected += 3 * k + 3 + ticks;
+            assert_eq!(load.frame(k), expected, "frame {k}");
+        }
+    }
+
+    /// Each frame's stores are equal, so its drain takes no id, and it
+    /// reads the three cells' `EQUAL`s plus `k`.
+    #[test]
+    fn cell_store_equal_takes_nothing() {
+        let mut load = CellStoreEqual::new();
+        let mut expected = 2 * EQUAL;
+        for k in 1..=10 {
+            expected += 3 * EQUAL + k;
             assert_eq!(load.frame(k), expected, "frame {k}");
         }
     }

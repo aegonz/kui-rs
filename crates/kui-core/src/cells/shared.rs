@@ -32,6 +32,15 @@
 //!
 //! Each counter is a `u64`: a slot read 2^56 times without a store would
 //! wrap its claim count, 2 million years at 1,000 reads a second.
+//!
+//! **Equality** (design.md §2, the update rule; S5 note §1). A store is
+//! compared with the current publication on the writer's thread, before it
+//! publishes, marks or wakes anything: an equal store costs the UI thread
+//! nothing. The writer may read the current slot beside the readers, since
+//! it writes only slots that are not current. The compare is against the
+//! last publication, not the window's last capture, so stores A, B, A
+//! between two drains re-run the readers once on an equal value: spurious,
+//! never stale. `publish` skips the compare.
 
 use std::ops::Deref;
 use std::sync::atomic::AtomicU64 as StdAtomicU64;
@@ -140,9 +149,27 @@ pub struct Shared<T> {
 }
 
 /// The one writer of a [`Shared`].
+///
+/// [`Self::store`] and [`Self::store_with`] compare the new value with the
+/// current publication and skip an equal one; [`Self::publish`] and
+/// [`Self::publish_with`] do not compare.
 pub struct SharedTx<T> {
     inner: Arc<Inner<T>>,
     current: usize,
+    #[cfg(feature = "mutants")]
+    mutant: Option<StoreMutant>,
+}
+
+/// A planted store bug (`mutants`), for the incremental oracle's tests.
+#[cfg(feature = "mutants")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StoreMutant {
+    /// Every store publishes and marks: an equal store re-runs its
+    /// readers.
+    EqualityIgnored,
+    /// The compare is inverted: an equal store publishes and an unequal
+    /// one is skipped, so its readers miss it.
+    EqualityInverted,
 }
 
 /// A claimed read of a [`Shared`]: the publication current when it was
@@ -193,6 +220,8 @@ impl<T: Send + Sync> Shared<T> {
         let tx = SharedTx {
             inner: Arc::clone(&inner),
             current: 0,
+            #[cfg(feature = "mutants")]
+            mutant: None,
         };
         let at = InWindow::new(inner.marks.window(sub.as_ref()), Arc::as_ptr(&inner).addr());
         (Self { inner, sub, at }, tx)
@@ -286,27 +315,109 @@ impl<T> Drop for SharedRef<'_, T> {
     }
 }
 
-impl<T: Send + Sync> SharedTx<T> {
-    /// Publish `value`. The value the recycled slot held before, if any,
-    /// is dropped here, on the writer's thread.
-    pub fn store(&mut self, value: T) {
-        self.store_with(|_| value);
+impl<T: Send + Sync + PartialEq> SharedTx<T> {
+    /// Publish `value` unless it equals the current publication: an equal
+    /// store (returns false) publishes, marks and wakes nothing, and drops
+    /// `value` here. The compare comes first, so an equal store neither
+    /// looks for a free slot nor waits for one. A published store drops the
+    /// value its recycled slot held before, if any, here, on the writer's
+    /// thread.
+    ///
+    /// The compare is `T::eq`, on the writer's thread: an unequal value
+    /// usually differs early, but an equal or nearly equal large one is
+    /// compared whole on every store. [`Self::publish`] skips it, and
+    /// [`ByPtr`](super::ByPtr) makes it one pointer compare.
+    pub fn store(&mut self, value: T) -> bool {
+        if self.equals_current(&value) {
+            return false;
+        }
+        self.publish_with(|_| value);
+        true
     }
 
-    /// Publish `make(old)`, where `old` is the value the recycled slot held
-    /// (a publication no reader holds any more), or `None` for a slot not
-    /// yet written. Reusing its buffers makes a store allocate nothing.
-    pub fn store_with(&mut self, make: impl FnOnce(Option<T>) -> T) {
+    /// Publish `make(old)` unless it equals the current publication, where
+    /// `old` is the value a free slot held (a publication no reader holds
+    /// any more), or `None` for a slot not yet written. Reusing its buffers
+    /// makes a store allocate nothing. An equal value (returns false)
+    /// publishes, marks and wakes nothing; it stays in the free slot, which
+    /// the next store hands back as its `old`.
+    ///
+    /// The free slot is found before `make` runs, so this store may wait
+    /// for one as [`Self::publish_with`] does.
+    pub fn store_with(&mut self, make: impl FnOnce(Option<T>) -> T) -> bool {
         let slot = self.free_slot();
-        {
-            // The write ends with this block, before the slot is published.
-            let write = self.inner.slots[slot].value.get_mut();
-            // SAFETY: `slot` is not current and no claim on it is
-            // outstanding, and readers claim only the current slot, so
-            // nothing reads it until the swap below publishes it.
-            let value = unsafe { write.deref() };
-            *value = Some(make(value.take()));
+        self.fill(slot, make);
+        let equal = {
+            let read = self.inner.read(slot);
+            // SAFETY: only this writer writes a slot, and `fill` has
+            // returned; no reader reads a slot that is not current.
+            let filled = unsafe { read.deref() }.as_ref().expect("filled above");
+            self.equals_current(filled)
+        };
+        if equal {
+            return false;
         }
+        self.swap_in(slot);
+        true
+    }
+
+    /// Whether `value` equals the current publication, by `T::eq` (or as
+    /// a planted bug answers, under `mutants`).
+    fn equals_current(&self, value: &T) -> bool {
+        let read = self.inner.read(self.current);
+        // SAFETY: the current slot is written by no one: this writer
+        // writes only slots that are not current, and readers only read.
+        let current = unsafe { read.deref() }
+            .as_ref()
+            .expect("the current slot holds a value");
+        let equal = value == current;
+        #[cfg(feature = "mutants")]
+        match self.mutant {
+            Some(StoreMutant::EqualityIgnored) => return false,
+            Some(StoreMutant::EqualityInverted) => return !equal,
+            None => {}
+        }
+        equal
+    }
+}
+
+impl<T: Send + Sync> SharedTx<T> {
+    /// Publish `value`, with no compare: for a writer that knows its value
+    /// changed, or a type without `PartialEq`. It always marks and wakes
+    /// the cell's windows. The value the recycled slot held before, if
+    /// any, is dropped here, on the writer's thread.
+    pub fn publish(&mut self, value: T) {
+        self.publish_with(|_| value);
+    }
+
+    /// Publish `make(old)`, with no compare, where `old` is as
+    /// [`Self::store_with`]'s.
+    pub fn publish_with(&mut self, make: impl FnOnce(Option<T>) -> T) {
+        let slot = self.free_slot();
+        self.fill(slot, make);
+        self.swap_in(slot);
+    }
+
+    /// Plant `mutant` on this writer's compare (`mutants`): the incremental
+    /// oracle's tests.
+    #[cfg(feature = "mutants")]
+    pub const fn plant(&mut self, mutant: StoreMutant) {
+        self.mutant = Some(mutant);
+    }
+
+    /// Write `make(old)` into the free `slot`.
+    fn fill(&self, slot: usize, make: impl FnOnce(Option<T>) -> T) {
+        // The write ends with this block, before the slot is published.
+        let write = self.inner.slots[slot].value.get_mut();
+        // SAFETY: `slot` is not current and no claim on it is outstanding,
+        // and readers claim only the current slot, so nothing reads it
+        // until a swap publishes it.
+        let value = unsafe { write.deref() };
+        *value = Some(make(value.take()));
+    }
+
+    /// Publish the filled `slot`, retire the current one, and mark.
+    fn swap_in(&mut self, slot: usize) {
         let retired = self.inner.state.swap(slot as u64, Ordering::Release);
         let retired_slot = (retired & SLOT_MASK) as usize;
         self.inner.slots[retired_slot]
@@ -508,6 +619,113 @@ mod tests {
         assert!(writer_waits() > waits, "the wait was counted");
         assert_eq!(*shared.claim_now(), [99]);
         assert_eq!((&*held[0], &*held[1]), (&vec![0], &vec![2]));
+    }
+
+    /// An equal store returns false and marks nothing; an unequal one
+    /// publishes and marks (the positive control); `publish` marks an
+    /// equal value too.
+    #[test]
+    fn an_equal_store_marks_nothing_and_publish_always_marks() {
+        let (changes, shared, mut tx) = cell(vec![1, 2, 3]);
+        changes.take(|_| {});
+        assert!(!tx.store(vec![1, 2, 3]), "equal to the first value");
+        assert!(!changes.is_changed(), "an equal store marked");
+        assert!(tx.store(vec![1, 2, 4]));
+        assert!(changes.take(|id| assert_eq!(id, shared.id())));
+        assert_eq!(*shared.claim_now(), [1, 2, 4]);
+        assert!(!tx.store(vec![1, 2, 4]), "equal to the last store");
+        assert!(!changes.is_changed());
+        tx.publish(vec![1, 2, 4]);
+        assert!(
+            changes.take(|id| assert_eq!(id, shared.id())),
+            "publish marks"
+        );
+        tx.publish_with(|old| old.unwrap_or_default());
+        assert!(changes.take(|_| {}), "and so does publish_with");
+    }
+
+    /// An equal `store` compares before it looks for a slot: with every
+    /// other slot held it returns at once, where an unequal store waits
+    /// (`a_store_waits_while_every_other_slot_is_held`).
+    #[test]
+    fn an_equal_store_neither_scans_nor_waits() {
+        let (changes, shared, mut tx) = cell(vec![0]);
+        let held: Vec<_> = (1..4)
+            .map(|k| {
+                let read = shared.claim_now();
+                tx.store(vec![k]);
+                read
+            })
+            .collect();
+        changes.take(|_| {});
+        let writer = std::thread::spawn(move || {
+            let equal = tx.store(vec![3]);
+            (equal, tx)
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !writer.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(writer.is_finished(), "the equal store waited for a slot");
+        let (stored, _tx) = writer.join().unwrap();
+        assert!(!stored, "equal to the current publication");
+        assert!(!changes.is_changed());
+        drop(held);
+    }
+
+    /// An equal `store_with` leaves its value in the free slot, unpublished,
+    /// and the next store gets it back as `old`; an unequal one publishes.
+    #[test]
+    fn an_equal_store_with_keeps_its_value_for_the_next_store() {
+        let (changes, shared, mut tx) = cell(vec![5; 8]);
+        changes.take(|_| {});
+        let mut buffer = std::ptr::null();
+        let equal = tx.store_with(|old| {
+            assert!(old.is_none(), "a slot not yet written");
+            let made = vec![5; 8];
+            buffer = made.as_ptr();
+            made
+        });
+        assert!(!equal && !changes.is_changed());
+        let stored = tx.store_with(|old| {
+            let mut v = old.expect("the equal value stayed in its slot");
+            assert_eq!(v.as_ptr(), buffer, "its buffer comes back");
+            v[0] = 6;
+            v
+        });
+        assert!(stored);
+        assert!(changes.take(|id| assert_eq!(id, shared.id())));
+        assert_eq!(shared.claim_now()[..2], [6, 5]);
+    }
+
+    /// `ByPtr` stores compare by pointer: a shared handle is equal, an
+    /// equal payload in another allocation is a change.
+    #[test]
+    fn a_by_ptr_store_compares_the_pointer() {
+        use super::super::ByPtr;
+        let changes = Changes::new(8, || {});
+        let payload = ByPtr::new(Arc::new([9_u64; 512]));
+        let (shared, mut tx) = Shared::new(&changes, payload.share());
+        changes.take(|_| {});
+        assert!(!tx.store(payload.share()), "the same allocation");
+        assert!(!changes.is_changed());
+        assert!(tx.store(ByPtr::new(Arc::new([9_u64; 512]))), "another one");
+        assert!(changes.take(|id| assert_eq!(id, shared.id())));
+        assert!(*shared.claim_now() != payload);
+    }
+
+    /// The planted bugs answer the compare wrongly, each its own way.
+    #[cfg(feature = "mutants")]
+    #[test]
+    fn the_planted_store_bugs_answer_wrongly() {
+        let (changes, _shared, mut tx) = cell(vec![1]);
+        changes.take(|_| {});
+        tx.plant(StoreMutant::EqualityIgnored);
+        assert!(tx.store(vec![1]), "an equal store published");
+        assert!(changes.take(|_| {}));
+        tx.plant(StoreMutant::EqualityInverted);
+        assert!(!tx.store(vec![2]), "an unequal store was skipped");
+        assert!(tx.store(vec![1]), "and an equal one published");
     }
 
     #[test]

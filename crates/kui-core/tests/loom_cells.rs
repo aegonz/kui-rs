@@ -1,6 +1,6 @@
 //! loom models of the hand-offs between a writer thread and the UI thread:
 //! the sequence lock of [`Latest`], the claims and recycled slots of
-//! [`Shared`], the drain's capture into a window's cell rows, the window's
+//! [`Shared`] and its store's compare, the drain's capture into a window's cell rows, the window's
 //! changed bits ([`Changes`]), the inbox, and a later window's subscription
 //! to a cell made for several (the pairing per cell shape, and the
 //! slots' reuse across a writer, a last drop and a drain). loom
@@ -155,6 +155,60 @@ fn shared_claims_keep_their_slot_from_the_writer_writer_first() {
 #[test]
 fn shared_claims_keep_their_slot_from_the_writer_reader_first() {
     shared_model(false);
+}
+
+/// The store's compare against a reader (one window: three slots). The
+/// writer stores 1, then 1 again (equal: compared before any slot is
+/// looked for), then makes 1 in a free slot with `store_with` (equal: left
+/// there, unpublished), then stores 2, which may recycle that slot, while
+/// a reader claims twice. The compare reads the current slot beside the
+/// reader's read, and the equal `store_with` writes a slot it never
+/// publishes; loom fails the model if either write overlaps a live read. A
+/// claimed publication is whole and never older than the last, the equal
+/// stores report so, and once quiet the cell holds 2.
+fn equal_store_model(writer_first: bool) {
+    loom::model(move || {
+        let (changes, _) = counted_changes();
+        let (shared, mut tx) = Shared::new(&changes, [0_u64; 2]);
+        let read = {
+            let shared = shared.clone();
+            move || {
+                let mut last = 0;
+                for _ in 0..2 {
+                    let read = shared.claim_now();
+                    assert_eq!(read[0], read[1], "torn publication");
+                    assert!(read[0] >= last, "read {} after {last}", read[0]);
+                    last = read[0];
+                }
+            }
+        };
+        let mut write = move || {
+            assert!(tx.store([1; 2]));
+            assert!(!tx.store([1; 2]), "an equal store published");
+            assert!(!tx.store_with(|_| [1; 2]), "an equal store_with published");
+            assert!(tx.store([2; 2]));
+        };
+        if writer_first {
+            let reader = thread::spawn(read);
+            write();
+            reader.join().expect("reader");
+        } else {
+            let writer = thread::spawn(write);
+            read();
+            writer.join().expect("writer");
+        }
+        assert_eq!(*shared.claim_now(), [2; 2]);
+    });
+}
+
+#[test]
+fn an_equal_store_compares_beside_readers_writer_first() {
+    equal_store_model(true);
+}
+
+#[test]
+fn an_equal_store_compares_beside_readers_reader_first() {
+    equal_store_model(false);
 }
 
 /// A window's rows for the capture model's two cells, kept as `Rows`
@@ -450,6 +504,7 @@ fn a_push_racing_the_inbox_drop_frees_the_id_once() {
         let freed = |changes: &Changes| {
             changes
                 .free_ids()
+                .0
                 .iter()
                 .filter(|&&free| free == id)
                 .count()
@@ -540,7 +595,7 @@ fn a_late_subscription_sees_the_store_or_its_mark_shared() {
             writer_first,
             |a| Shared::with_windows(a, 2, 0_u64),
             |cell, b| cell.subscribe(b).expect("a free slot"),
-            |tx| tx.store(1),
+            |tx| assert!(tx.store(1)),
             |cell| *cell.claim_now(),
         );
     }

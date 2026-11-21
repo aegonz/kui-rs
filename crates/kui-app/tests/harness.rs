@@ -242,7 +242,9 @@ fn script() -> Vec<Step> {
                 0 => {
                     price_tx.store(f64::from(refresh) + 0.5);
                 }
-                1 => book_tx.store(vec![refresh; 16]),
+                1 => {
+                    book_tx.store(vec![refresh; 16]);
+                }
                 2 => harness.pointer_move(f32::from(refresh as u16), 10.0),
                 _ => {
                     harness
