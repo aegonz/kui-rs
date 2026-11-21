@@ -10,7 +10,10 @@
 //! - **The store** (`store`) is the only CPU copy of the records. Each
 //!   painting node owns one chunk, taken at mount from its reserve and
 //!   re-sized when it draws past it. A chunk holds kind runs in recording
-//!   order: a 16-byte header (kind, count), then the run's records.
+//!   order: a 16-byte header (kind, count), then the run's records. A run
+//!   of a kind whose extent paint gives (glyphs, series draws) keeps its
+//!   pad and row in the header and its bounds in one more block, and a
+//!   row change closes it, since the delta takes such a run in one row.
 //! - **The cutoff.** After a node's Paint, the scratch is compared with
 //!   its chunk, length and bytes. Equal, nothing is queued; otherwise
 //!   the scratch is copied into the
@@ -35,10 +38,13 @@
 #![forbid(unsafe_code)]
 
 mod store;
+#[cfg(test)]
+mod tests;
 
 use kui_records::{
-    DeltaFlags, FrameDelta, KindId, Layer, LineRec, PaletteEntry, PaletteRangeError, PropId,
-    QuadRec, Record, RowIndex, RowKind, RowLocal, SegmentHeader, SegmentId,
+    DeltaFlags, FrameDelta, GivenBounds, GlyphRec, KindId, Layer, LineRec, PaletteEntry,
+    PaletteRangeError, PropId, QuadRec, Record, RowIndex, RowKind, RowLocal, SegmentHeader,
+    SegmentId, SegmentRecorder, SeriesDrawRec,
 };
 
 use crate::node::{LabelChange, NodeFlags, NodeId, NodeTable, RecordReserve};
@@ -78,7 +84,7 @@ macro_rules! planted {
 /// A painting node's segment as the painter holds it
 /// (`Phases::stored_segment`): for tests that compare it with the drawing
 /// side.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StoredSegment {
     /// Its painter's-order key: the node's draw-order label.
     pub key: u64,
@@ -90,6 +96,9 @@ pub struct StoredSegment {
     pub published: bool,
     /// Its records, in recording order: each one's kind and bytes.
     pub records: Vec<(KindId, Vec<u8>)>,
+    /// The bounds and pad of each run whose kind does not carry its extent
+    /// (glyphs, series draws), in recording order, as paint gave them.
+    pub bounds: Vec<([f32; 4], f32)>,
 }
 
 /// What the painter did since the window was made.
@@ -223,12 +232,14 @@ impl Dir {
 }
 
 /// The buffer one Paint call records into: kind runs, each a header block
-/// `[kind, count, 0, 0]` and then its records.
+/// `[kind, count, 0, 0]` and then its records. A run of a kind whose
+/// extent paint gives has the header `[kind, count, pad bits, row]` and
+/// then a block of its bounds' bits before its records.
 #[derive(Debug)]
 pub(crate) struct Scratch {
     blocks: Vec<Block>,
-    /// The open run's header and kind: the last record's.
-    open: Option<(usize, KindId)>,
+    /// The open run: the last record's.
+    open: Option<Open>,
     /// Times it grew past what it held.
     grows: u64,
     /// Groups a Paint drew off a root or with another's row.
@@ -263,7 +274,7 @@ impl Scratch {
         const { assert!(R::SIZE % 16 == 0 && align_of::<R>() == 16) };
         let records: &[Block] = bytemuck::cast_slice(std::slice::from_ref(record));
         let header = match self.open {
-            Some((at, kind)) if kind == R::KIND => Some(at),
+            Some(Open { at, kind, .. }) if kind == R::KIND => Some(at),
             _ => None,
         };
         let need = records.len() + usize::from(header.is_none());
@@ -273,10 +284,54 @@ impl Scratch {
         let at = header.unwrap_or_else(|| {
             let at = self.blocks.len();
             self.blocks.push(Block([R::KIND as u32, 0, 0, 0]));
-            self.open = Some((at, R::KIND));
+            self.open = Some(Open {
+                at,
+                kind: R::KIND,
+                row: None,
+            });
             at
         });
         self.blocks[at].0[1] += 1;
+        self.blocks.extend_from_slice(records);
+    }
+
+    /// Append `record`, a kind whose extent paint gives, drawing within
+    /// `bounds` (in its row's units) grown by `pad` device pixels. It joins
+    /// the open run when that run has its kind and its row, which takes
+    /// the union of the bounds and the larger pad; otherwise it opens one.
+    pub(crate) fn push_given<R: GivenBounds>(&mut self, record: &R, bounds: [f32; 4], pad: f32) {
+        const { assert!(R::SIZE % 16 == 0 && align_of::<R>() == 16) };
+        let records: &[Block] = bytemuck::cast_slice(std::slice::from_ref(record));
+        let row = record.row();
+        let open = match self.open {
+            Some(Open {
+                at,
+                kind,
+                row: Some(open),
+            }) if kind == R::KIND && open == row => Some(at),
+            _ => None,
+        };
+        let need = records.len() + if open.is_none() { 2 } else { 0 };
+        if self.blocks.len() + need > self.blocks.capacity() {
+            self.grows += 1;
+        }
+        if let Some(at) = open {
+            let header = &mut self.blocks[at].0;
+            header[1] += 1;
+            header[2] = f32::from_bits(header[2]).max(pad).to_bits();
+            let held = &mut self.blocks[at + 1].0;
+            *held = union(held.map(f32::from_bits), bounds).map(f32::to_bits);
+        } else {
+            let at = self.blocks.len();
+            self.blocks
+                .push(Block([R::KIND as u32, 1, pad.to_bits(), row]));
+            self.blocks.push(Block(bounds.map(f32::to_bits)));
+            self.open = Some(Open {
+                at,
+                kind: R::KIND,
+                row: Some(row),
+            });
+        }
         self.blocks.extend_from_slice(records);
     }
 
@@ -286,18 +341,39 @@ impl Scratch {
     }
 }
 
+/// The scratch's open run: its header's index, its kind, and for a kind
+/// whose extent paint gives, its row.
+#[derive(Debug, Clone, Copy)]
+struct Open {
+    at: usize,
+    kind: KindId,
+    row: Option<u32>,
+}
+
+/// The smallest box holding `a` and `b`.
+fn union(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
+}
+
 /// `id`'s entry in `dir`, when it holds `id`'s generation.
 fn entry_in(dir: &[Dir], id: NodeId) -> Option<&Dir> {
     dir.get(id.index() as usize)
         .filter(|dir| dir.generation == id.generation() && dir.generation != 0)
 }
 
-/// Blocks a reserve's records and run headers fill.
+/// Blocks a reserve's records and run headers fill, with the bounds block
+/// of each run whose extent paint gives.
 fn reserve_blocks(reserve: RecordReserve) -> u32 {
     reserve
         .record_bytes()
         .div_ceil(16)
         .saturating_add(reserve.runs())
+        .saturating_add(reserve.given_runs())
 }
 
 /// A record kind's size in blocks.
@@ -305,27 +381,80 @@ fn blocks_of(kind: KindId) -> usize {
     match kind {
         KindId::Quad => QuadRec::SIZE / 16,
         KindId::Line => LineRec::SIZE / 16,
-        _ => unreachable!("paint records only quads and lines, not {kind:?}"),
+        KindId::Glyph => GlyphRec::SIZE / 16,
+        KindId::SeriesDraw => SeriesDrawRec::SIZE / 16,
+        _ => unreachable!("paint records no {kind:?}"),
     }
 }
 
-/// A chunk's kind runs, each its kind and its records' blocks.
-fn runs(mut blocks: &[Block]) -> impl Iterator<Item = (KindId, &[Block])> {
+/// The kind a run header names.
+fn kind_of(kind: u32) -> KindId {
+    [
+        KindId::Quad,
+        KindId::Line,
+        KindId::Glyph,
+        KindId::SeriesDraw,
+    ]
+    .into_iter()
+    .find(|known| *known as u32 == kind)
+    .unwrap_or_else(|| unreachable!("paint records no kind {kind}"))
+}
+
+/// One stored run: its kind, the bounds and pad paint gave (for a kind
+/// that does not carry its extent), and its records' blocks.
+#[derive(Debug, Clone, Copy)]
+struct StoredRun<'a> {
+    kind: KindId,
+    given: Option<([f32; 4], f32)>,
+    blocks: &'a [Block],
+}
+
+impl StoredRun<'_> {
+    /// Push the run into `recorder` as recorded.
+    fn push_into(&self, recorder: &mut SegmentRecorder<'_>) {
+        const ONE_ROW: &str = "a stored run of given bounds has one row";
+        let blocks = self.blocks;
+        match (self.kind, self.given) {
+            (KindId::Quad, None) => recorder.push::<QuadRec>(bytemuck::cast_slice(blocks)),
+            (KindId::Line, None) => recorder.push::<LineRec>(bytemuck::cast_slice(blocks)),
+            (KindId::Glyph, Some((bounds, pad))) => recorder
+                .push_with_bounds::<GlyphRec>(bytemuck::cast_slice(blocks), bounds, pad)
+                .expect(ONE_ROW),
+            (KindId::SeriesDraw, Some((bounds, pad))) => recorder
+                .push_with_bounds::<SeriesDrawRec>(bytemuck::cast_slice(blocks), bounds, pad)
+                .expect(ONE_ROW),
+            (kind, _) => unreachable!("paint records no {kind:?} run"),
+        }
+    }
+}
+
+/// A chunk's kind runs, in recording order.
+fn runs(mut blocks: &[Block]) -> impl Iterator<Item = StoredRun<'_>> {
     std::iter::from_fn(move || {
         let [header, rest @ ..] = blocks else {
             return None;
         };
-        let [kind, count, ..] = header.0;
-        let kind = if kind == KindId::Quad as u32 {
-            KindId::Quad
-        } else if kind == KindId::Line as u32 {
-            KindId::Line
-        } else {
-            unreachable!("paint records only quads and lines, not kind {kind}")
+        let [kind, count, pad, _] = header.0;
+        let kind = kind_of(kind);
+        let (given, rest) = match kind {
+            KindId::Glyph | KindId::SeriesDraw => {
+                let [bounds, rest @ ..] = rest else {
+                    unreachable!("a run of given bounds holds its bounds block")
+                };
+                (
+                    Some((bounds.0.map(f32::from_bits), f32::from_bits(pad))),
+                    rest,
+                )
+            }
+            _ => (None, rest),
         };
         let (run, next) = rest.split_at(count as usize * blocks_of(kind));
         blocks = next;
-        Some((kind, run))
+        Some(StoredRun {
+            kind,
+            given,
+            blocks: run,
+        })
     })
 }
 
@@ -973,11 +1102,8 @@ impl Painter {
             order_key: dir.key,
             clip_group: 0,
         });
-        for (kind, run) in runs(self.store.get(dir.chunk, dir.len)) {
-            match kind {
-                KindId::Quad => recorder.push::<QuadRec>(bytemuck::cast_slice(run)),
-                _ => recorder.push::<LineRec>(bytemuck::cast_slice(run)),
-            }
+        for run in runs(self.store.get(dir.chunk, dir.len)) {
+            run.push_into(&mut recorder);
         }
         recorder.finish();
     }
@@ -1047,12 +1173,14 @@ impl Painter {
     /// `id`'s segment as the painter holds it, when it declared one.
     pub(crate) fn stored(&self, id: NodeId) -> Option<StoredSegment> {
         let dir = self.entry(id).filter(|dir| dir.paints)?;
-        let mut records = Vec::new();
-        for (kind, run) in runs(self.store.get(dir.chunk, dir.len)) {
+        let (mut records, mut bounds) = (Vec::new(), Vec::new());
+        for run in runs(self.store.get(dir.chunk, dir.len)) {
             records.extend(
-                run.chunks(blocks_of(kind))
-                    .map(|record| (kind, bytemuck::cast_slice(record).to_vec())),
+                run.blocks
+                    .chunks(blocks_of(run.kind))
+                    .map(|record| (run.kind, bytemuck::cast_slice(record).to_vec())),
             );
+            bounds.extend(run.given);
         }
         Some(StoredSegment {
             key: dir.key,
@@ -1060,6 +1188,7 @@ impl Painter {
             root_row: dir.root_row,
             published: dir.published,
             records,
+            bounds,
         })
     }
 

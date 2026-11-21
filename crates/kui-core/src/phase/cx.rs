@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::marker::PhantomData;
 
-use kui_records::{FrameDelta, LineRec, Paint, PropId, QuadRec, RowIndex, flags};
+use kui_records::{FrameDelta, GivenBounds, LineRec, Paint, PropId, QuadRec, RowIndex, flags};
 use kui_text::StyleId;
 
 use super::edges::Fwd;
@@ -1209,6 +1209,18 @@ impl PaintCx<'_> {
     pub fn fill_rrect(&mut self, rect: [f32; 4], radii: [f32; 4], paint: Paint) {
         let quad = QuadRec::new(self.at(rect), paint, self.row).with_radii(radii);
         self.scratch.push(&quad);
+    }
+
+    /// Append `record`, a kind whose extent paint gives (a glyph, a series
+    /// draw), drawing within `bounds` in its row's units, grown by `pad`
+    /// device pixels. The caller builds the record with the row and in the
+    /// units it draws in.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "text and series draws are its callers to come")
+    )]
+    pub(crate) fn push_given<R: GivenBounds>(&mut self, record: &R, bounds: [f32; 4], pad: f32) {
+        self.scratch.push_given(record, bounds, pad);
     }
 
     /// Draw a line from `a` to `b` (local points), `width` points wide.
