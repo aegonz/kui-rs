@@ -15,11 +15,18 @@
 //! nothing ([`NodeTable::node`] is `None`, every write is
 //! [`NodeError::Stale`]) instead of the node that took its slot.
 //!
-//! **Cost.** Mount, a child move and every read or write of one node's
-//! header are O(1). Unmount is O(the subtree it removes). None of them
-//! allocates once the table has held as many nodes as it holds now: a
-//! reused slot is written in place, and unmount walks the subtree through
-//! its links, with no stack.
+//! **Cost.** Mount and every read or write of one node's header are O(1).
+//! A child move is O(1) plus clearing the moved subtree's draw-order
+//! labels. Unmount is O(the subtree it removes). None of them allocates
+//! once the table has held as many nodes as it holds now: a reused slot is
+//! written in place, and unmount walks the subtree through its links, with
+//! no stack. The table holds at most [`NodeTable::MAX_NODES`] nodes, the
+//! segment ids a node index becomes.
+//!
+//! **Draw order.** Each node has a `u64` label that rises along the whole
+//! table's tree order ([`NodeRef::label`]): a segment's draw-order key and
+//! the topmost-hit tie-break. Mounts and moves are labelled in a batch by
+//! [`NodeTable::label_pending`] (see `order`).
 //!
 //! **Keys and focus.** A node that can take keyboard focus has
 //! [`NodeFlags::FOCUSABLE`]; one that handles key events has
@@ -38,6 +45,7 @@
 
 #![forbid(unsafe_code)]
 
+mod order;
 mod reserve;
 mod rows;
 #[cfg(test)]
@@ -47,6 +55,7 @@ use std::fmt;
 use std::iter::FusedIterator;
 use std::ops::{BitOr, BitOrAssign};
 
+pub use order::{END_STEP, OrderStats};
 pub use reserve::{RecordReserve, ReserveTotals};
 pub use rows::{MAX_NODE_ROWS, NodeRows};
 
@@ -255,7 +264,7 @@ pub enum NodeError {
     NotASibling,
     /// The parent is at the deepest depth there is (`u16::MAX`).
     DepthOverflow,
-    /// Every node index is in use.
+    /// Every node index is in use: [`NodeTable::MAX_NODES`] are mounted.
     Full,
     /// More rows than [`MAX_NODE_ROWS`].
     TooManyRows {
@@ -304,6 +313,9 @@ pub enum Mutant {
     /// A reused row block keeps its last occupant's generation, so the
     /// freed rows' ids name the new node's rows.
     RowGenerationStays,
+    /// A move keeps the moved subtree's draw-order labels, so they no
+    /// longer rise along tree order.
+    MoveKeepsLabels,
 }
 
 /// The node table: dense header columns by node index.
@@ -317,6 +329,14 @@ pub struct NodeTable {
     reserve: Vec<RecordReserve>,
     rows: Vec<RowSpan>,
     pub(crate) links: Links,
+    /// Each node's draw-order label (`order`), 0 until it is labelled.
+    label: Vec<u64>,
+    /// Nodes mounted or moved under a labelled parent since the last
+    /// [`NodeTable::label_pending`].
+    pending: Vec<NodeId>,
+    order: OrderStats,
+    /// The most slots the table leases.
+    max_slots: u32,
     row_alloc: RowAlloc,
     totals: ReserveTotals,
     largest: RecordReserve,
@@ -342,6 +362,10 @@ impl fmt::Debug for NodeTable {
 }
 
 impl NodeTable {
+    /// The most nodes a table holds: a node's index is its segment's
+    /// index, which has 24 bits ([`kui_records::SegmentId::MAX_INDEX`]).
+    pub const MAX_NODES: u32 = kui_records::SegmentId::MAX_INDEX + 1;
+
     /// An empty table.
     pub const fn new() -> Self {
         Self {
@@ -354,6 +378,15 @@ impl NodeTable {
             reserve: Vec::new(),
             rows: Vec::new(),
             links: Links::new(),
+            label: Vec::new(),
+            pending: Vec::new(),
+            order: OrderStats {
+                labelled: 0,
+                relabelled: 0,
+                respreads: 0,
+                largest_window: 0,
+            },
+            max_slots: Self::MAX_NODES,
             row_alloc: RowAlloc::new(),
             totals: ReserveTotals {
                 record_bytes: 0,
@@ -379,13 +412,16 @@ impl NodeTable {
             reserve: Vec::with_capacity(nodes),
             rows: Vec::with_capacity(nodes),
             links: Links::with_capacity(nodes),
+            label: Vec::with_capacity(nodes),
+            pending: Vec::with_capacity(nodes),
             row_alloc: RowAlloc::with_capacity(rows),
             ..Self::new()
         }
     }
 
     /// Mount a node under `parent` (a root when `None`), at `at` among its
-    /// siblings. O(1).
+    /// siblings. O(1). It is unlabelled until the next
+    /// [`NodeTable::label_pending`].
     pub fn mount(
         &mut self,
         parent: Option<NodeId>,
@@ -403,7 +439,7 @@ impl NodeTable {
             }
         };
         let pos = self.resolve(parent, at)?;
-        if !self.ids.can_lease() {
+        if !self.ids.can_lease_below(self.max_slots) {
             return Err(NodeError::Full);
         }
         let rows = self.row_alloc.alloc(spec.rows)?;
@@ -424,6 +460,7 @@ impl NodeTable {
             self.flags.push(spec.flags);
             self.reserve.push(spec.reserve);
             self.rows.push(rows);
+            self.label.push(order::UNLABELLED);
         } else {
             self.kind[i] = spec.kind;
             self.parent[i] = parent;
@@ -432,9 +469,11 @@ impl NodeTable {
             self.flags[i] = spec.flags;
             self.reserve[i] = spec.reserve;
             self.rows[i] = rows;
+            self.label[i] = order::UNLABELLED;
         }
         self.links.reset(index);
         self.links.link(parent, index, pos);
+        self.wants_label(id, parent);
         self.totals.add(spec.reserve);
         self.largest = self.largest.max(spec.reserve);
         Ok(id)
@@ -473,7 +512,9 @@ impl NodeTable {
         Ok(removed)
     }
 
-    /// Move `child` to `at` among its siblings. O(1).
+    /// Move `child` to `at` among its siblings. O(1), plus clearing the
+    /// moved subtree's draw-order labels until the next
+    /// [`NodeTable::label_pending`].
     ///
     /// A node keeps its parent for life: to give it another, unmount it
     /// and mount a new one there.
@@ -486,6 +527,11 @@ impl NodeTable {
         }
         self.links.unlink(parent, index);
         self.links.link(parent, index, pos);
+        #[cfg(feature = "mutants")]
+        if self.mutant == Some(Mutant::MoveKeepsLabels) {
+            return Ok(());
+        }
+        self.unlabel(child, index);
         Ok(())
     }
 
@@ -771,6 +817,13 @@ impl NodeTable {
     pub(crate) const fn rows_mut_for_test(&mut self) -> &mut RowAlloc {
         &mut self.row_alloc
     }
+
+    /// Lower the most slots the table leases, so a test reaches
+    /// [`NodeError::Full`] without mounting [`NodeTable::MAX_NODES`] nodes.
+    #[cfg(test)]
+    pub(crate) const fn set_max_slots_for_test(&mut self, slots: u32) {
+        self.max_slots = slots;
+    }
 }
 
 /// An unmount's walk: post-order through the links, each node freed once
@@ -876,6 +929,14 @@ impl<'a> NodeRef<'a> {
     /// Its record reserve.
     pub fn reserve(self) -> RecordReserve {
         self.table.reserve[self.index as usize]
+    }
+
+    /// Its draw-order label, or `None` until the next
+    /// [`NodeTable::label_pending`] after it was mounted or moved. Labels
+    /// rise strictly along the whole table's tree order.
+    pub fn label(self) -> Option<u64> {
+        let label = self.table.label[self.index as usize];
+        (label != order::UNLABELLED).then_some(label)
     }
 
     /// Its rows.

@@ -18,6 +18,11 @@
 //! each node's children in order, parent, depth, header fields, rows
 //! (distinct row ids, all inside the row space), reserve totals, and tree
 //! order from every root.
+//!
+//! Draw-order labels are given at random points (about one operation in
+//! ten). Every check walks the model's whole tree order: the labels given
+//! rise strictly along it, an unlabelled node has no labelled child, and
+//! right after labelling every node has a label.
 
 use std::collections::{HashMap, HashSet};
 
@@ -280,7 +285,35 @@ fn random_place(rng: &mut Rng, siblings: &[NodeId]) -> (At, usize) {
     }
 }
 
+/// The labels along the model's whole tree order: those given rise
+/// strictly, none sits under an unlabelled parent, and with `all` every
+/// node has one.
+fn check_order(t: &NodeTable, tree: &Tree, all: bool) {
+    let mut order = Vec::with_capacity(tree.live.len());
+    for &root in &tree.roots {
+        tree.pre_order(root, &mut order);
+    }
+    let mut last = 0;
+    for id in order {
+        let node = t.node(id).unwrap();
+        match node.label() {
+            Some(label) => {
+                assert!(label > last, "{id:?}'s label {label} is not past {last}");
+                last = label;
+                if let Some(parent) = node.parent() {
+                    assert!(
+                        t.node(parent).unwrap().label().is_some(),
+                        "{id:?} is labelled under an unlabelled parent"
+                    );
+                }
+            }
+            None => assert!(!all, "{id:?} has no label after labelling"),
+        }
+    }
+}
+
 fn full_check(t: &NodeTable, tree: &Tree, bounds: &Bounds, rng: &mut Rng) {
+    check_order(t, tree, false);
     assert_eq!(t.roots().iter().collect::<Vec<_>>(), tree.roots, "roots");
     let mut totals = ReserveTotals::default();
     let mut row_ids = HashSet::new();
@@ -475,6 +508,10 @@ fn random_churn_keeps_ids_bounded_and_never_aliases_a_stale_id() {
             rewrite_one(&mut t, &mut tree, &mut bounds, &mut rng);
         }
         check_bounds(&t, &tree, &mut bounds, op);
+        if rng.chance(10) {
+            t.label_pending(|_, _| ());
+            check_order(&t, &tree, true);
+        }
         if op.is_multiple_of(FULL_CHECK_EVERY) {
             full_check(&t, &tree, &bounds, &mut rng);
         }
@@ -483,7 +520,12 @@ fn random_churn_keeps_ids_bounded_and_never_aliases_a_stale_id() {
     for &old in &bounds.dead {
         assert!(!t.contains(old) && t.node(old).is_none(), "{old:?} answers");
     }
+    t.label_pending(|_, _| ());
+    check_order(&t, &tree, true);
+    let order = t.order_stats();
     let ever_mounted = mounts;
+    println!("labels: {order:?}");
+    assert!(order.labelled >= mounts as u64, "every mount was labelled");
     println!(
         "{op} ops: {mounts} mounts, {unmounts} unmounts, {moves} moves; {} live at the end, \
          peak {} = slots {}; {ever_mounted} ids handed out, {} slot reuses, highest generation {}; \
