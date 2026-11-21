@@ -694,6 +694,28 @@ mod tests {
         assert_eq!(log.tick_count(), stopped_at, "a stopped grid does not tick");
     }
 
+    /// A started 4 ms grid ticks at its rate: 6 ticks or more in 42 ms (the
+    /// floor's grid test waits for its ticks, so a grid that ticked at a
+    /// multiple of its period passes there). A rate, which a starved link
+    /// thread breaks, so the floor skips it. Run it in a quiet window:
+    /// `cargo test --locked -p kui-frame --lib -- --ignored --exact
+    /// link_thread::tests::a_started_grid_ticks_at_its_rate`.
+    #[test]
+    #[ignore = "wall-clock: run quiet"]
+    fn a_started_grid_ticks_at_its_rate() {
+        let thread = LinkThread::spawn("kui-link-test-grid-rate");
+        let log = Arc::new(Log::default());
+        let handle = thread.register(
+            Box::new(DeadlineGrid::new(Duration::from_millis(4), log.clone())),
+            log.clone(),
+        );
+        handle.start();
+        std::thread::sleep(Duration::from_millis(42));
+        handle.stop();
+        let ticks = log.tick_count();
+        assert!(ticks >= 6, "{ticks} ticks in 42 ms at 4 ms");
+    }
+
     #[test]
     fn dropping_the_handle_stops_the_source() {
         let thread = LinkThread::spawn("kui-link-test-drop");

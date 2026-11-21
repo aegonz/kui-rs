@@ -625,6 +625,112 @@ mod tests {
         assert_eq!(age.current(false), GpuCostSample::Unmeasured);
     }
 
+    /// Frames in a headless sentinel run.
+    #[cfg(target_os = "macos")]
+    const SENTINEL_FRAMES: usize = 40;
+
+    /// One headless sentinel run (see
+    /// `sentinels_agree_with_a_blocking_fence_wait_on_a_metal_queue`).
+    #[cfg(target_os = "macos")]
+    struct SentinelRun {
+        /// The cost the ring reported at each frame: frame k−1's at k.
+        costs: Vec<GpuCostSample>,
+        /// Per frame, from its submit's return: when the CPU saw the frame's
+        /// fence.
+        fence: Vec<Duration>,
+    }
+
+    /// Run [`SENTINEL_FRAMES`] frames on a Metal queue, each waited on by a
+    /// blocking fence wait, then its sentinel; `None` without a Metal
+    /// device. Asserts what holds however loaded the machine is: one
+    /// sentinel in flight after each frame, nothing measured before the
+    /// first frame, and every later frame's cost `Fresh`, positive and no
+    /// later than the host read that saw its sentinel finished (the clock
+    /// domain: load only delays host readings).
+    #[cfg(target_os = "macos")]
+    fn sentinel_run() -> Option<SentinelRun> {
+        const WAIT: Duration = Duration::from_secs(5);
+        let _device_lock = METAL_DEVICE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (device, queue) = match metal_device() {
+            Ok(pair) => pair,
+            Err(reason) => {
+                eprintln!("gpu_completion Metal test skipped: {reason}");
+                return None;
+            }
+        };
+        let view = frame_target(&device);
+        let mut ring = GpuCompletion::new(&queue);
+        let mut costs = Vec::with_capacity(SENTINEL_FRAMES);
+        let mut fence = Vec::with_capacity(SENTINEL_FRAMES);
+        let mut settled = Vec::with_capacity(SENTINEL_FRAMES);
+        for frame in 0..SENTINEL_FRAMES {
+            queue.submit(std::iter::once(frame_commands(&device, &view)));
+            let submitted = GpuCompletion::submit_returned();
+            costs.push(ring.after_present(Some(frame as u64), submitted));
+            assert_eq!(
+                ring.in_flight(),
+                1,
+                "frame {frame}: the last frame's sentinel was read and this frame's committed"
+            );
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(WAIT),
+                })
+                .expect("the frame completes");
+            fence.push(Duration::from_nanos(
+                host_now_ns().saturating_sub(submitted),
+            ));
+            // The sentinel is not wgpu's, so the poll does not wait for it.
+            let deadline = std::time::Instant::now() + WAIT;
+            while !ring.settled() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the sentinel completes"
+                );
+                std::thread::yield_now();
+            }
+            settled.push(Duration::from_nanos(
+                host_now_ns().saturating_sub(submitted),
+            ));
+        }
+        eprintln!("gpu_completion headless sentinel g: {costs:?}");
+        eprintln!("gpu_completion headless fence wait: {fence:?}");
+        assert_eq!(
+            costs[0],
+            GpuCostSample::Unmeasured,
+            "nothing is measured before the first frame"
+        );
+        for (frame, cost) in costs.iter().enumerate().skip(1) {
+            let measured = frame - 1;
+            let GpuCostSample::Fresh(g) = *cost else {
+                panic!("frame {frame} reports frame {measured}: {cost:?}");
+            };
+            assert!(g > Duration::ZERO, "frame {measured}: g is positive");
+            // The clock domain: the GPU's end, read as host media time,
+            // cannot follow the host read that saw the sentinel finished.
+            assert!(
+                g <= settled[measured],
+                "frame {measured}: g {g:?} after the CPU saw the sentinel end at {:?}",
+                settled[measured]
+            );
+        }
+        Some(SentinelRun { costs, fence })
+    }
+
+    /// Headless, on a Metal queue: every frame's sentinel reports a fresh,
+    /// positive GPU cost in the host's clock domain (no later than the host
+    /// read that saw it finished). The floor's half of
+    /// `sentinels_agree_with_a_blocking_fence_wait_on_a_metal_queue`: CPU
+    /// load cannot break it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sentinels_report_fresh_costs_in_the_host_clock_domain_on_a_metal_queue() {
+        let _ = sentinel_run();
+    }
+
     /// Headless (no window): on a Metal queue, the sentinels report GPU
     /// costs that agree with a blocking fence wait on the same frame. The
     /// fence reading is the host time when `device.poll(Wait)` returned:
@@ -676,16 +782,23 @@ mod tests {
     /// overlap, or one on fewer frames, is not seen: load and overlap both
     /// lengthen a frame's lead, and only a GPU-side end time for the frame
     /// would tell them apart.
+    ///
+    /// Both bands are wall-clock bounds: a late CPU wake lengthens a frame's
+    /// lead (the floor's builds read medians of 0.4-0.5 ms in other wake
+    /// tests), so the floor skips this test and keeps its clock-domain half
+    /// (`sentinels_report_fresh_costs_in_the_host_clock_domain_on_a_metal_queue`).
+    /// Run it in a quiet window: `cargo test --locked -p kui-host --lib --
+    /// --ignored --exact
+    /// graphics::gpu_completion::tests::sentinels_agree_with_a_blocking_fence_wait_on_a_metal_queue`.
     #[cfg(target_os = "macos")]
     #[test]
+    #[ignore = "wall-clock: run quiet"]
     fn sentinels_agree_with_a_blocking_fence_wait_on_a_metal_queue() {
-        const FRAMES: usize = 40;
         // Frames whose cost a later frame reports: all but the last.
-        const MEASURED: usize = FRAMES - 1;
+        const MEASURED: usize = SENTINEL_FRAMES - 1;
         // Measured frames that must be inside each edge of the band: more
         // than a quarter (10 of 39).
         const INSIDE: usize = MEASURED / 4 + 1;
-        const WAIT: Duration = Duration::from_secs(5);
         // The band around the fence reading (estimates; the PR records the
         // measured gap from the printed series). FENCE_LEAD: the fence's
         // wake trails the frame's GPU end by the completed handler and the
@@ -696,57 +809,9 @@ mod tests {
         const FENCE_LEAD: Duration = Duration::from_micros(500);
         const FENCE_LAG: Duration = Duration::from_millis(2);
 
-        let _device_lock = METAL_DEVICE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (device, queue) = match metal_device() {
-            Ok(pair) => pair,
-            Err(reason) => {
-                eprintln!("gpu_completion Metal test skipped: {reason}");
-                return;
-            }
+        let Some(SentinelRun { costs, fence }) = sentinel_run() else {
+            return;
         };
-        let view = frame_target(&device);
-        let mut ring = GpuCompletion::new(&queue);
-        let mut costs = Vec::with_capacity(FRAMES);
-        // Per frame, measured from its submit's return: when the CPU saw
-        // the frame's fence, and when it saw the frame's sentinel finished.
-        let mut fence = Vec::with_capacity(FRAMES);
-        let mut settled = Vec::with_capacity(FRAMES);
-        for frame in 0..FRAMES {
-            queue.submit(std::iter::once(frame_commands(&device, &view)));
-            let submitted = GpuCompletion::submit_returned();
-            costs.push(ring.after_present(Some(frame as u64), submitted));
-            assert_eq!(
-                ring.in_flight(),
-                1,
-                "frame {frame}: the last frame's sentinel was read and this frame's committed"
-            );
-            device
-                .poll(wgpu::PollType::Wait {
-                    submission_index: None,
-                    timeout: Some(WAIT),
-                })
-                .expect("the frame completes");
-            fence.push(Duration::from_nanos(
-                host_now_ns().saturating_sub(submitted),
-            ));
-            // The sentinel is not wgpu's, so the poll does not wait for it.
-            let deadline = std::time::Instant::now() + WAIT;
-            while !ring.settled() {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "the sentinel completes"
-                );
-                std::thread::yield_now();
-            }
-            settled.push(Duration::from_nanos(
-                host_now_ns().saturating_sub(submitted),
-            ));
-        }
-        eprintln!("gpu_completion headless sentinel g: {costs:?}");
-        eprintln!("gpu_completion headless fence wait: {fence:?}");
-
         // A constant at or under FENCE_LEAD puts outside the band every
         // measured frame whose fence wait exceeds 2 × FENCE_LEAD, so more
         // than MEASURED − INSIDE of them must, for such a constant to fail.
@@ -769,11 +834,6 @@ mod tests {
             );
             return;
         }
-        assert_eq!(
-            costs[0],
-            GpuCostSample::Unmeasured,
-            "nothing is measured before the first frame"
-        );
         // Per measured frame, how far the fence wake trails the sentinel's
         // end, in ns: positive when the sentinel ends first.
         let mut leads = Vec::with_capacity(MEASURED);
@@ -784,14 +844,7 @@ mod tests {
             let GpuCostSample::Fresh(g) = *cost else {
                 panic!("frame {frame} reports frame {measured}: {cost:?}");
             };
-            let (fence_g, settled_g) = (fence[measured], settled[measured]);
-            assert!(g > Duration::ZERO, "frame {measured}: g is positive");
-            // The clock domain: the GPU's end, read as host media time,
-            // cannot follow the host read that saw the sentinel finished.
-            assert!(
-                g <= settled_g,
-                "frame {measured}: g {g:?} after the CPU saw the sentinel end at {settled_g:?}"
-            );
+            let fence_g = fence[measured];
             // A late wake moves the fence later, so CPU load cannot put a
             // frame past this edge; only a sentinel that the GPU ends late,
             // as other GPU work makes it, can.
