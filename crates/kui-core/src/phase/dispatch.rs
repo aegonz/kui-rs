@@ -52,20 +52,38 @@
 //! ([`Input::Blur`]), and when the press's target unmounts. It ends the
 //! capture, and the ups of the buttons held then are swallowed.
 //!
-//! **Keys.** Until focus lands, a key goes to the last root with
-//! [`NodeFlags::KEYS`], so a modal root takes the keys by carrying it.
+//! **Focus.** A down focuses the deepest [`NodeFlags::FOCUSABLE`] node
+//! among its target's ancestors (the target first, `POINTER` or not),
+//! before the down is delivered; a down with none keeps the focus, as
+//! `AppKit` does. [`Event::FocusLost`] goes to the node that had it, then
+//! [`Event::FocusGained`] to the new one, at the produce point. When the
+//! focused node unmounts, the focus falls to the deepest live `FOCUSABLE`
+//! node on its last path, or to none: at the next input, or at the hover
+//! re-test after the frame ([`Phases::rehover`]), whichever comes first.
+//! A handler takes the focus for its own node with [`EventCx::focus`].
+//!
+//! **Keys.** A key goes to the focused node, then up its ancestors to
+//! each node with [`NodeFlags::KEYS`], until one handles it. With no
+//! focus, it goes to the last root with `KEYS`, so a tooltip root does not
+//! silence the main root's keys and a modal root takes them by carrying
+//! it. An unhandled Tab, or Shift-Tab, moves the focus to the next, or
+//! previous, `FOCUSABLE` node in tree order within the focused node's
+//! root, wrapping once (with no focus: the first, or last, in the last
+//! root with `KEYS`, or else in the window's first root). So a modal root
+//! keeps the focus that is in it. That is O(the root's nodes), on that
+//! key's frame only.
 //!
 //! **Cost.** A frame with no input dispatches nothing. Nothing here
-//! allocates once the chain, the scan's path and the index's stack have
-//! held as many entries as they hold now; the chain and the path hold 64
-//! from the start, and the stack 256.
+//! allocates once the chain, the scan's path, the focus path and the
+//! index's stack have held as many entries as they hold now; the chain and
+//! the paths hold 64 from the start, and the stack 256.
 
 use std::time::Instant;
 
 use super::hit::{Cursor, STACK};
 use super::measure::rect_size;
 use super::{Lease, Marks, Phases, StateId, Tree};
-use crate::input::{Event, Handled, Input, Pending, Point, Stamp};
+use crate::input::{Event, Handled, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp};
 use crate::layout::Size;
 use crate::node::{NodeFlags, NodeId, NodeTable};
 use crate::visits::Visits;
@@ -137,6 +155,15 @@ pub(super) struct InputState {
     kept: u32,
     /// The tree's restructure count at that keep.
     restructures: u64,
+    /// The node with key focus.
+    focus: Option<NodeId>,
+    /// The focused node, then its ancestors up to its root, each at its
+    /// origin in the window: rebuilt when the focus moves and for each
+    /// key, and kept for the fallback when the focused node unmounts.
+    focus_path: Vec<Hop>,
+    /// The last `FOCUSABLE` node whose handler took the focus
+    /// ([`EventCx::focus`]) during this input's delivery.
+    asked: Option<NodeId>,
 }
 
 impl InputState {
@@ -154,6 +181,9 @@ impl InputState {
             pressed_by: None,
             kept: 0,
             restructures: 0,
+            focus: None,
+            focus_path: Vec::with_capacity(DEPTH),
+            asked: None,
         }
     }
 }
@@ -169,6 +199,9 @@ pub struct EventCx<'a> {
     now: Instant,
     down: bool,
     ask: Ask,
+    /// A focus event's handler: [`Self::focus`] does nothing.
+    moving_focus: bool,
+    focus: bool,
 }
 
 impl<'a> EventCx<'a> {
@@ -227,6 +260,17 @@ impl<'a> EventCx<'a> {
     pub const fn release(&mut self) {
         self.ask = Ask::Release;
     }
+
+    /// Take the key focus for this node once this input is delivered:
+    /// [`Event::FocusLost`] goes to the node that had it, then
+    /// [`Event::FocusGained`] to this one. Only a
+    /// [`NodeFlags::FOCUSABLE`] node takes it, and a focus event's handler
+    /// cannot (so two nodes cannot pass it back and forth).
+    pub const fn focus(&mut self) {
+        if !self.moving_focus {
+            self.focus = true;
+        }
+    }
 }
 
 impl std::fmt::Debug for EventCx<'_> {
@@ -280,7 +324,8 @@ impl Phases {
     /// no captor holds it; `Leave` and `Enter` go out only if it changed. A
     /// restructure between frames waits for the frame it asks for, on
     /// fresh rects; one that asks for none (a flags change) is re-tested at
-    /// once. A press whose target unmounted is cancelled here too. Call it
+    /// once. A press whose target unmounted is cancelled here too, and a
+    /// focus that unmounted falls back (see the module doc). Call it
     /// after the frame's present, or before the next dispatch when it had
     /// none; a second call with nothing new does nothing.
     pub fn rehover(&mut self, now: Instant) {
@@ -295,13 +340,14 @@ impl Phases {
             return;
         }
         let stamp = Stamp::at(now);
+        self.input.asked = None;
         self.check_live(stamp, now);
-        if self.input.captor.is_some() {
-            return;
-        }
-        if let Some(at) = self.input.pointer {
+        if self.input.captor.is_none()
+            && let Some(at) = self.input.pointer
+        {
             self.hover(at, stamp, now);
         }
+        self.take_asked(stamp, now);
     }
 
     /// The pointer's last position in the window, while it is inside.
@@ -319,6 +365,12 @@ impl Phases {
         self.input.hover.iter().map(|hop| hop.node)
     }
 
+    /// The node with key focus. It can be stale until the next input or
+    /// [`Self::rehover`] runs its fallback.
+    pub const fn focused(&self) -> Option<NodeId> {
+        self.input.focus
+    }
+
     /// The target a hit at `at` finds now, on the last frame's layout (a
     /// hit test, counted; the hover chain is left as it is).
     pub fn hit(&mut self, at: Point) -> Option<NodeId> {
@@ -326,11 +378,28 @@ impl Phases {
         self.input.next.last().map(|hop| hop.node)
     }
 
-    /// One input.
+    /// One input, then the focus a handler took for its node.
     fn one(&mut self, input: &Input, text: &str, now: Instant) {
         self.visits.dispatch();
         let stamp = input.stamp();
+        self.input.asked = None;
         self.check_live(stamp, now);
+        self.deliver_input(input, text, stamp, now);
+        self.take_asked(stamp, now);
+    }
+
+    /// The focus a handler took for its node, if that node is still
+    /// mounted and `FOCUSABLE`.
+    fn take_asked(&mut self, stamp: Stamp, now: Instant) {
+        if let Some(node) = self.input.asked.take()
+            && has(&self.tree.table, node, NodeFlags::FOCUSABLE)
+        {
+            self.set_focus(Some(node), stamp, now);
+        }
+    }
+
+    /// One input's delivery.
+    fn deliver_input(&mut self, input: &Input, text: &str, stamp: Stamp, now: Instant) {
         match *input {
             Input::Move { at, .. } => {
                 self.input.pointer = Some(at);
@@ -425,7 +494,15 @@ impl Phases {
                     modifiers,
                     text,
                 };
-                self.key(&event, stamp, now);
+                let handled = self.key(&event, stamp, now);
+                let back = modifiers == Modifiers::SHIFT;
+                if handled == Handled::No
+                    && pressed
+                    && key == Key::Named(NamedKey::Tab)
+                    && (back || modifiers.is_empty())
+                {
+                    self.tab(back, stamp, now);
+                }
             }
             Input::Modifiers { .. } => {}
         }
@@ -442,6 +519,9 @@ impl Phases {
         down: bool,
     ) -> Outcome {
         if let Some(captor) = self.input.captor {
+            if down {
+                self.focus_down(captor, stamp, now);
+            }
             let hop = Hop {
                 node: captor,
                 origin: self.origin_of(captor),
@@ -455,8 +535,12 @@ impl Phases {
             };
         }
         self.hover(at, stamp, now);
+        let target = self.input.hover.last().map(|hop| hop.node);
+        if down && let Some(target) = target {
+            self.focus_down(target, stamp, now);
+        }
         let mut out = Outcome {
-            target: self.input.hover.last().map(|hop| hop.node),
+            target,
             ..Outcome::default()
         };
         for i in (0..self.input.hover.len()).rev() {
@@ -524,13 +608,83 @@ impl Phases {
     }
 
     /// A press whose target unmounted is cancelled; a captor that
-    /// unmounted holds the pointer no longer.
+    /// unmounted holds the pointer no longer; a focus that unmounted falls
+    /// to the deepest live `FOCUSABLE` node on its last path, or to none.
     fn check_live(&mut self, stamp: Stamp, now: Instant) {
         let table = &self.tree.table;
         if self.input.press.is_some_and(|node| !table.contains(node)) {
             self.cancel(stamp, now);
         } else if self.input.captor.is_some_and(|node| !table.contains(node)) {
             self.end_capture(stamp, now);
+        }
+        let table = &self.tree.table;
+        if self.input.focus.is_some_and(|node| !table.contains(node)) {
+            let to = self
+                .input
+                .focus_path
+                .iter()
+                .skip(1)
+                .map(|hop| hop.node)
+                .find(|&node| has(table, node, NodeFlags::FOCUSABLE));
+            self.set_focus(to, stamp, now);
+        }
+    }
+
+    /// A down on `target` focuses the deepest `FOCUSABLE` node among its
+    /// ancestors, itself first; with none, the focus stays.
+    fn focus_down(&mut self, target: NodeId, stamp: Stamp, now: Instant) {
+        let table = &self.tree.table;
+        let to = table
+            .ancestors(target)
+            .find(|&node| has(table, node, NodeFlags::FOCUSABLE));
+        if to.is_some() {
+            self.set_focus(to, stamp, now);
+        }
+    }
+
+    /// Move the focus to `to`: `FocusLost` to the node that had it, then
+    /// `FocusGained` to `to`.
+    fn set_focus(&mut self, to: Option<NodeId>, stamp: Stamp, now: Instant) {
+        let from = self.input.focus;
+        if from == to {
+            return;
+        }
+        self.input.focus = to;
+        self.input.focus_path.clear();
+        if let Some(node) = from {
+            let hop = Hop {
+                node,
+                origin: self.origin_of(node),
+            };
+            self.deliver(hop, &Event::FocusLost, stamp, now, false);
+        }
+        if let Some(node) = to {
+            // `to` may have unmounted in the `FocusLost` handler: an empty
+            // path, and the fallback at the next check.
+            self.fill_focus_path(node);
+            if let Some(&hop) = self.input.focus_path.first() {
+                self.deliver(hop, &Event::FocusGained, stamp, now, false);
+            }
+        }
+    }
+
+    /// Rebuild the focus path from `node`: it, then its ancestors, each at
+    /// its origin in the window (summed from the root down).
+    fn fill_focus_path(&mut self, node: NodeId) {
+        let Self { tree, input, .. } = self;
+        let path = &mut input.focus_path;
+        path.clear();
+        for id in tree.table.ancestors(node) {
+            let [x, y, ..] = tree.rects[id.index() as usize];
+            path.push(Hop {
+                node: id,
+                origin: Point::new(x, y),
+            });
+        }
+        let mut origin = Point::ZERO;
+        for hop in path.iter_mut().rev() {
+            origin = Point::new(origin.x + hop.origin.x, origin.y + hop.origin.y);
+            hop.origin = origin;
         }
     }
 
@@ -565,22 +719,88 @@ impl Phases {
         self.input.hover.clear();
     }
 
-    /// A key, to the last root with `KEYS`.
-    fn key(&mut self, event: &Event<'_>, stamp: Stamp, now: Instant) {
-        let mut root = self.tree.table.roots().last();
-        while let Some(node) = root {
-            let Some(entry) = self.tree.table.node(node) else {
-                return;
+    /// A key: to the focused node, then up its ancestors with `KEYS` until
+    /// one handles it; with no focus, to the last root with `KEYS`.
+    fn key(&mut self, event: &Event<'_>, stamp: Stamp, now: Instant) -> Handled {
+        let Some(focus) = self.input.focus else {
+            let Some(node) = self.key_root() else {
+                return Handled::No;
             };
-            root = entry.prev_sibling();
-            if entry.flags().contains(NodeFlags::KEYS) {
-                let hop = Hop {
-                    node,
-                    origin: Point::ZERO,
-                };
-                self.deliver(hop, event, stamp, now, false);
-                return;
+            let hop = Hop {
+                node,
+                origin: Point::ZERO,
+            };
+            return self.deliver(hop, event, stamp, now, false).0;
+        };
+        self.fill_focus_path(focus);
+        for i in 0..self.input.focus_path.len() {
+            let hop = self.input.focus_path[i];
+            if i > 0 && !has(&self.tree.table, hop.node, NodeFlags::KEYS) {
+                continue;
             }
+            if self.deliver(hop, event, stamp, now, false).0 == Handled::Yes {
+                return Handled::Yes;
+            }
+        }
+        Handled::No
+    }
+
+    /// The last root with `KEYS`.
+    fn key_root(&self) -> Option<NodeId> {
+        let table = &self.tree.table;
+        let mut root = table.roots().last();
+        while let Some(node) = root {
+            let entry = table.node(node)?;
+            if entry.flags().contains(NodeFlags::KEYS) {
+                return Some(node);
+            }
+            root = entry.prev_sibling();
+        }
+        None
+    }
+
+    /// Tab: the focus to the next `FOCUSABLE` node in tree order within
+    /// the focused node's root, or the previous one when `back`, wrapping
+    /// once. With no focus: the first, or last, in the last root with
+    /// `KEYS`, or else in the window's first root.
+    fn tab(&mut self, back: bool, stamp: Stamp, now: Instant) {
+        let table = &self.tree.table;
+        let focus = self.input.focus;
+        let scope = match focus {
+            Some(node) => table.ancestors(node).last(),
+            None => Some(self.key_root().unwrap_or(self.root)),
+        };
+        let Some(order) = scope.and_then(|root| table.preorder(root)) else {
+            return;
+        };
+        let (mut first, mut last, mut before, mut after) = (None, None, None, None);
+        let mut past = false;
+        for node in order {
+            if Some(node) == focus {
+                if back && before.is_some() {
+                    break;
+                }
+                past = true;
+            } else if has(table, node, NodeFlags::FOCUSABLE) {
+                first = first.or(Some(node));
+                last = Some(node);
+                if !past {
+                    before = Some(node);
+                } else if after.is_none() {
+                    after = Some(node);
+                    if !back {
+                        break;
+                    }
+                }
+            }
+        }
+        let to = if back {
+            before.or(last)
+        } else {
+            after.or(first)
+        };
+        if to.is_some() {
+            self.set_focus(to, stamp, now);
         }
     }
 
@@ -722,9 +942,14 @@ impl Phases {
             now,
             down,
             ask: Ask::Nothing,
+            moving_focus: matches!(event, Event::FocusGained | Event::FocusLost),
+            focus: false,
         };
         let handled = body.event(&mut cx, &event);
         let ask = cx.ask;
+        if cx.focus && has(&self.tree.table, hop.node, NodeFlags::FOCUSABLE) {
+            self.input.asked = Some(hop.node);
+        }
         if self.tree.table.contains(hop.node) {
             self.tree.bodies[index] = Some(body);
         }

@@ -377,6 +377,10 @@ pub enum Event<'a> {
     /// without its up: the OS took the pointer, the window lost key focus,
     /// or the press's target unmounted. The up that follows is swallowed.
     Cancel,
+    /// The node took key focus: keys come to it first.
+    FocusGained,
+    /// The node lost key focus.
+    FocusLost,
     /// A key went down or up.
     Key {
         /// Which.
