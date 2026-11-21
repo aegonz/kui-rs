@@ -13,27 +13,34 @@
 //!   latest modifiers;
 //! - `CursorEntered` → `WindowPointerEntered`, and `CursorLeft` →
 //!   `MouseLeft`;
-//! - `KeyboardInput` → `Keyboard` `Pressed` (with its repeat flag and
-//!   text) or `Released`;
+//! - `KeyboardInput` → `Keyboard` `Pressed` (with its repeat flag and the
+//!   text it typed) or `Released`;
 //! - `ModifiersChanged` → `Keyboard` `ModifiersChanged`;
-//! - `Focused` → `WindowFocusGained` or `WindowFocusLost`;
-//! - `DroppedFile` → `FileDropped`, at the last cursor position.
+//! - `Focused` → `WindowFocusGained` or `WindowFocusLost`.
 //!
 //! `ScaleFactorChanged` updates the scale and yields nothing. The wheel,
-//! trackpad gestures and IME are S9c's; they yield nothing here yet, and
-//! neither does any other event.
+//! trackpad gestures and IME are S9c's; they yield nothing here yet. Nor
+//! does a file drop: winit gives no position with it, and AppKit sends no
+//! moves during a drag, so the last cursor position is not where it
+//! landed. Any other event yields nothing.
 //!
-//! Every pointer and key event is stamped with its OS event time through
-//! the host's [`EventClock`]. Focus changes and file drops arrive as
-//! AppKit notifications and drag callbacks, with no `NSEvent` behind them,
-//! so they are stamped with their receipt ([`EventTimestamp::now`]).
+//! Every pointer, key and modifier event is stamped with its OS event time
+//! through the host's [`EventClock`]. A focus change arrives as an AppKit
+//! notification with no `NSEvent` of its own, so it is stamped with its
+//! receipt ([`EventClock::receipt`]), in time order with the input around
+//! it.
 //!
-//! winit sends synthetic key presses for the keys held when a window gains
-//! focus, and synthetic releases for those held when it loses it. The
-//! presses are dropped: the user typed nothing in this window. The
-//! releases are kept, so a core that tracks held keys sees them go up.
-
-use std::path::Path;
+//! A press's text is what it typed. winit fills it for every press, so
+//! Command+C carries `"c"` and Return `"\r"`. A press with Control or
+//! Command held, or whose text holds a control character, carries none.
+//! Option types on macOS, so a press with Option keeps its text.
+//!
+//! On X11 and Windows, winit sends synthetic key presses for the keys held
+//! when a window gains focus, and synthetic releases for those held when it
+//! loses it. The presses are dropped, since the user typed nothing in this
+//! window; the releases are kept. On macOS winit sends neither: keys held at
+//! a focus loss get no release, and the core sees a `ModifiersChanged` with
+//! nothing held, then `WindowFocusLost`.
 
 use winit::event::{ElementState, KeyEvent, WindowEvent};
 
@@ -49,8 +56,8 @@ pub struct InputTranslator {
     scale_factor: f64,
     /// The latest modifiers winit reported.
     modifiers: Modifiers,
-    /// The last cursor position, in logical pixels: a button press or a
-    /// file drop carries no position of its own.
+    /// The last cursor position, in logical pixels: a button press carries
+    /// no position of its own.
     cursor: (f32, f32),
 }
 
@@ -65,9 +72,8 @@ impl InputTranslator {
         }
     }
 
-    /// The window's scale changed (winit's `ScaleFactorChanged`, which
-    /// [`Self::translate`] reads itself).
-    pub const fn set_scale_factor(&mut self, scale_factor: f64) {
+    /// The window's scale changed (winit's `ScaleFactorChanged`).
+    const fn set_scale_factor(&mut self, scale_factor: f64) {
         self.scale_factor = scale_factor;
     }
 
@@ -108,6 +114,9 @@ impl InputTranslator {
                 is_synthetic,
                 ..
             } => {
+                // No test reaches this arm: winit's `KeyEvent` has private
+                // fields. The `key` helper and `delivers_key` it calls are
+                // tested; the arm itself is checked by reading.
                 let pressed = *state == ElementState::Pressed;
                 // A dropped synthetic press is not stamped, so the clock's
                 // counts see only input that reaches the window.
@@ -123,16 +132,18 @@ impl InputTranslator {
                     clock.stamp(OsInputKind::Key),
                 ))
             }
-            WindowEvent::ModifiersChanged(modifiers) => Some(
-                self.modifiers_changed(modifiers.state().into(), clock.stamp(OsInputKind::Key)),
-            ),
+            WindowEvent::ModifiersChanged(modifiers) => Some(self.modifiers_changed(
+                modifiers.state().into(),
+                clock.stamp(OsInputKind::Modifiers),
+            )),
             WindowEvent::Focused(true) => Some(InputEvent::WindowFocusGained {
-                timestamp: EventTimestamp::now(),
+                timestamp: clock.receipt(),
             }),
             WindowEvent::Focused(false) => Some(InputEvent::WindowFocusLost {
-                timestamp: EventTimestamp::now(),
+                timestamp: clock.receipt(),
             }),
-            WindowEvent::DroppedFile(path) => Some(self.dropped(path, EventTimestamp::now())),
+            // Not reached by a test (winit's size writer has private fields);
+            // the setter it calls is tested.
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.set_scale_factor(*scale_factor);
                 None
@@ -172,7 +183,7 @@ impl InputTranslator {
         }
     }
 
-    /// A key went down (with its repeat flag and text) or up.
+    /// A key went down (with its repeat flag and the text it typed) or up.
     fn key(
         &self,
         key: Key,
@@ -189,7 +200,9 @@ impl InputTranslator {
                 physical_key,
                 modifiers,
                 repeat,
-                text: text.map(str::to_owned),
+                text: text
+                    .filter(|text| typed(text, modifiers))
+                    .map(str::to_owned),
             }
         } else {
             KeyboardEvent::Released {
@@ -213,22 +226,18 @@ impl InputTranslator {
             timestamp,
         }
     }
-
-    /// A file was dropped at the last cursor position.
-    fn dropped(&self, path: &Path, timestamp: EventTimestamp) -> InputEvent {
-        InputEvent::FileDropped {
-            path: path.to_path_buf(),
-            x: self.cursor.0,
-            y: self.cursor.1,
-            timestamp,
-        }
-    }
 }
 
 /// Whether a key event reaches the window: every real one, and a
 /// synthetic release, but not a synthetic press (module doc).
 const fn delivers_key(pressed: bool, is_synthetic: bool) -> bool {
     !(pressed && is_synthetic)
+}
+
+/// Whether a press's winit text is text it typed (module doc): not with
+/// Control or Command held, and not a control character.
+fn typed(text: &str, modifiers: Modifiers) -> bool {
+    !(modifiers.control || modifiers.super_key || text.chars().any(char::is_control))
 }
 
 #[cfg(test)]
@@ -271,15 +280,18 @@ mod tests {
             matches!(moved, Some(InputEvent::MouseMoved { x, y, .. }) if (x, y) == (15.0, 25.0)),
             "{moved:?}"
         );
-        let held =
-            translator.modifiers_changed(ModifiersState::SHIFT.into(), EventTimestamp::now());
+        let held = translator.translate(
+            &WindowEvent::ModifiersChanged(ModifiersState::SHIFT.into()),
+            &mut clock,
+        );
         assert!(matches!(
             held,
-            InputEvent::Keyboard {
+            Some(InputEvent::Keyboard {
                 event: KeyboardEvent::ModifiersChanged { modifiers },
                 ..
-            } if modifiers.shift
+            }) if modifiers.shift && !modifiers.control
         ));
+        assert!(translator.modifiers().shift);
         let pressed =
             translator.translate(&mouse(ElementState::Pressed, WinitButton::Left), &mut clock);
         match pressed {
@@ -302,14 +314,20 @@ mod tests {
             &mouse(ElementState::Released, WinitButton::Right),
             &mut clock,
         );
-        assert!(matches!(
-            released,
-            Some(InputEvent::MouseButton {
-                button: MouseButton::Right,
-                pressed: false,
-                ..
-            })
-        ));
+        assert!(
+            matches!(
+                released,
+                Some(InputEvent::MouseButton {
+                    button: MouseButton::Right,
+                    pressed: false,
+                    modifiers,
+                    x,
+                    y,
+                    ..
+                }) if modifiers.shift && (x, y) == (15.0, 25.0)
+            ),
+            "{released:?}"
+        );
     }
 
     /// A new scale applies to the next move.
@@ -345,13 +363,16 @@ mod tests {
             translator.translate(&left, &mut clock),
             Some(InputEvent::MouseLeft { .. })
         ));
+        // A focus change is stamped with its receipt.
         assert!(matches!(
             translator.translate(&WindowEvent::Focused(true), &mut clock),
-            Some(InputEvent::WindowFocusGained { .. })
+            Some(InputEvent::WindowFocusGained { timestamp })
+                if timestamp.instant == timestamp.received
         ));
         assert!(matches!(
             translator.translate(&WindowEvent::Focused(false), &mut clock),
-            Some(InputEvent::WindowFocusLost { .. })
+            Some(InputEvent::WindowFocusLost { timestamp })
+                if timestamp.instant == timestamp.received
         ));
     }
 
@@ -360,7 +381,7 @@ mod tests {
     #[test]
     fn a_key_press_carries_its_text_and_a_release_does_not() {
         let mut translator = InputTranslator::new(1.0);
-        translator.modifiers_changed(ModifiersState::CONTROL.into(), EventTimestamp::now());
+        translator.modifiers_changed(ModifiersState::ALT.into(), EventTimestamp::now());
         let pressed = translator.key(
             Key::from(winit::keyboard::Key::Character("a".into())),
             PhysicalKey::Code(KeyCode::KeyA),
@@ -383,7 +404,7 @@ mod tests {
             } => {
                 assert_eq!(key, Key::Character('a'));
                 assert_eq!(physical_key, PhysicalKey::Code(KeyCode::KeyA));
-                assert!(modifiers.control);
+                assert!(modifiers.alt && !modifiers.control);
                 assert!(repeat);
                 assert_eq!(text.as_deref(), Some("a"));
             }
@@ -409,6 +430,46 @@ mod tests {
         ));
     }
 
+    /// A shortcut and a control character type nothing; Shift and Option
+    /// type.
+    #[test]
+    fn only_typed_text_rides_a_press() {
+        let text_of = |text: &str, modifiers: ModifiersState| {
+            let mut translator = InputTranslator::new(1.0);
+            translator.modifiers_changed(modifiers.into(), EventTimestamp::now());
+            match translator.key(
+                Key::from(winit::keyboard::Key::Character(text.into())),
+                PhysicalKey::Code(KeyCode::KeyA),
+                true,
+                false,
+                Some(text),
+                EventTimestamp::now(),
+            ) {
+                InputEvent::Keyboard {
+                    event: KeyboardEvent::Pressed { text, .. },
+                    ..
+                } => text,
+                other => panic!("a key press, not {other:?}"),
+            }
+        };
+        assert_eq!(text_of("c", ModifiersState::SUPER), None);
+        assert_eq!(text_of("a", ModifiersState::CONTROL), None);
+        assert_eq!(
+            text_of("a", ModifiersState::CONTROL | ModifiersState::ALT),
+            None
+        );
+        for control in ["\r", "\t", "\u{8}", "\u{1b}", "\u{7f}"] {
+            assert_eq!(
+                text_of(control, ModifiersState::empty()),
+                None,
+                "{control:?}"
+            );
+        }
+        assert_eq!(text_of("A", ModifiersState::SHIFT).as_deref(), Some("A"));
+        assert_eq!(text_of("ø", ModifiersState::ALT).as_deref(), Some("ø"));
+        assert_eq!(text_of(" ", ModifiersState::empty()).as_deref(), Some(" "));
+    }
+
     /// winit's synthetic presses on focus are dropped; its synthetic
     /// releases, and every real key event, are delivered.
     #[test]
@@ -416,21 +477,6 @@ mod tests {
         assert!(!delivers_key(true, true));
         assert!(delivers_key(false, true));
         assert!(delivers_key(true, false) && delivers_key(false, false));
-    }
-
-    /// A drop lands at the last cursor position.
-    #[test]
-    fn a_dropped_file_lands_at_the_cursor() {
-        let mut clock = EventClock::new();
-        let mut translator = InputTranslator::new(1.0);
-        translator.translate(&moved_to(7.0, 9.0), &mut clock);
-        let path = std::path::PathBuf::from("/tmp/dropped.txt");
-        let dropped = translator.translate(&WindowEvent::DroppedFile(path.clone()), &mut clock);
-        assert!(
-            matches!(&dropped, Some(InputEvent::FileDropped { path: at, x, y, .. })
-                if *at == path && (*x, *y) == (7.0, 9.0)),
-            "{dropped:?}"
-        );
     }
 
     /// What is not input this translator handles yields nothing.
@@ -443,6 +489,7 @@ mod tests {
             WindowEvent::Occluded(true),
             WindowEvent::CloseRequested,
             WindowEvent::ThemeChanged(winit::window::Theme::Dark),
+            WindowEvent::DroppedFile("/tmp/dropped.txt".into()),
         ] {
             assert!(
                 translator.translate(&event, &mut clock).is_none(),

@@ -16,8 +16,10 @@
 //! re-entrant dispatch); the current event can then be a newer one of the
 //! same type. The age bound and the order bound keep such a stamp within
 //! [`MAX_OS_EVENT_AGE`] before its receipt and never before the previous
-//! stamp. Focus changes and file drops are not stamped here: AppKit
-//! delivers them as notifications or drag callbacks.
+//! stamp. Focus changes and file drops have no OS event time: AppKit
+//! delivers them as notifications or drag callbacks. A focus change is
+//! stamped with its receipt ([`EventClock::receipt`]), which is not counted
+//! but takes part in the order bound.
 
 use std::time::{Duration, Instant};
 
@@ -64,6 +66,10 @@ pub enum OsInputKind {
     Exited,
     /// `KeyboardInput`, a modifier key's from `flagsChanged:` included.
     Key,
+    /// `ModifiersChanged`: winit's `update_modifiers` runs inside the key,
+    /// flags-changed, button, motion and wheel handlers, so a modifier
+    /// changed while the window was not key arrives with the next move.
+    Modifiers,
     /// `Ime`: AppKit calls `setMarkedText:` and `insertText:` from
     /// `keyDown:`.
     Ime,
@@ -91,6 +97,9 @@ impl OsInputKind {
             Self::Entered => ns_event_type == MOUSE_ENTERED,
             Self::Exited => ns_event_type == MOUSE_EXITED,
             Self::Key => matches!(ns_event_type, KEY_DOWN | KEY_UP | FLAGS_CHANGED),
+            Self::Modifiers => {
+                Self::Key.accepts(ns_event_type) || Self::Pointer.accepts(ns_event_type)
+            }
             Self::Ime => ns_event_type == KEY_DOWN,
         }
     }
@@ -135,6 +144,18 @@ impl EventClock {
         }
         #[cfg(not(target_os = "macos"))]
         self.stamp_with(kind, None, received, |_| received)
+    }
+
+    /// Stamp input with no OS event behind it (a focus change) with its
+    /// receipt. It is counted neither as an OS stamp nor as a fallback, but
+    /// it is in the order bound: input stamped after it is never earlier.
+    pub fn receipt(&mut self) -> EventTimestamp {
+        let stamp = EventTimestamp::now();
+        // `Instant` never goes back, and every earlier stamp was at or
+        // before its own receipt.
+        debug_assert!(self.last.is_none_or(|last| last <= stamp.instant));
+        self.last = Some(stamp.instant);
+        stamp
     }
 
     /// The decision, with the AppKit read and the clock mapping injected.
@@ -443,6 +464,13 @@ mod tests {
         assert_eq!(button, vec![1, 2, 3, 4, 25, 26]);
         let key: Vec<u64> = (0..=40).filter(|t| OsInputKind::Key.accepts(*t)).collect();
         assert_eq!(key, vec![10, 11, 12]);
+        let modifiers: Vec<u64> = (0..=40)
+            .filter(|t| OsInputKind::Modifiers.accepts(*t))
+            .collect();
+        assert_eq!(
+            modifiers,
+            vec![1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 18, 22, 25, 26, 27, 30, 32]
+        );
         for (kind, only) in [
             (OsInputKind::Wheel, 22),
             (OsInputKind::Magnify, 30),
@@ -453,6 +481,27 @@ mod tests {
             let accepted: Vec<u64> = (0..=40).filter(|t| kind.accepts(*t)).collect();
             assert_eq!(accepted, vec![only], "{kind:?}");
         }
+    }
+
+    /// A receipt stamp is its receipt, and an OS time before it, on the
+    /// next input, is raised to it: a click that focuses the window is not
+    /// stamped before the focus change.
+    #[test]
+    fn a_receipt_bounds_the_next_stamp() {
+        let _os = counting_os_stamps();
+        let mut clock = EventClock::new();
+        let focus = clock.receipt();
+        assert_eq!(focus.instant, focus.received);
+        let mouse_down = OsEvent {
+            ns_event_type: 1,
+            timestamp_s: 10.0,
+        };
+        let received = focus.instant + Duration::from_millis(1);
+        let stamp = clock.stamp_with(OsInputKind::Button, Some(mouse_down), received, |_| {
+            focus.instant - Duration::from_micros(300)
+        });
+        assert_eq!(stamp.instant, focus.instant);
+        assert_eq!(stamp.received, received);
     }
 
     #[cfg(feature = "metrics")]
