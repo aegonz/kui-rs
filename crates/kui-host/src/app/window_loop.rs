@@ -133,7 +133,9 @@ pub trait UiCore<T = SurfaceFrame>: Send + 'static {
     /// The pacer moved paced frame `frame_id` to a later target after its
     /// build, before its present call: its drawable came after the planned
     /// call (kui-frame's pacing rule 7). `pace` is the plan it is called
-    /// with; by default the core keeps nothing of it.
+    /// with. The frame was built for the planned target, so what it samples
+    /// at that target shows a refresh or more later. By default the core
+    /// keeps nothing of it.
     fn replanned(&mut self, frame_id: u64, pace: PaceStart) {
         let _ = (frame_id, pace);
     }
@@ -840,7 +842,7 @@ where
     fn produce(&mut self, produce: &Produce, now: Instant, pace: Option<PaceStart>) {
         let frame_id = self.next_frame_id;
         self.next_frame_id += 1;
-        let info = produce.info;
+        let mut info = produce.info;
         let mut record = FrameTimings::new(frame_id);
         record.set_stamp(FrameStage::ProduceStart, now);
         record.set_link(info.begin, info.target, info.native_period);
@@ -892,12 +894,9 @@ where
         // A drawable that came after the planned call (a miss held both):
         // the pacer moves the frame to the next target it can make, rather
         // than call it late into the next latch (kui-frame's pacing rule 7).
-        let pace = pace.map(|planned| match self.pacer.on_acquired(stamp_ns(acquired)) {
-            Some(moved) => {
-                self.core.replanned(frame_id, moved);
-                moved
-            }
-            None => planned,
+        let pace = pace.map(|planned| {
+            self.acquired_paced(frame_id, acquired, &mut info, &mut record)
+                .unwrap_or(planned)
         });
         let core = &mut self.core;
         let call_at = pace.and_then(|pace| instant_from_stamp_ns(pace.call_ns));
@@ -965,6 +964,32 @@ where
         if let Some(timings) = &self.timings {
             timings.commit_frame(record);
         }
+    }
+
+    /// Paced frame `frame_id` acquired its drawable at `acquired`: the
+    /// pacer's move, if it moved the frame (pacing rule 7). The core is told,
+    /// and the frame's `info` and timing `record` read the moved target.
+    fn acquired_paced(
+        &mut self,
+        frame_id: u64,
+        acquired: Instant,
+        info: &mut kui_frame::FrameInfo,
+        record: &mut FrameTimings,
+    ) -> Option<PaceStart> {
+        let moved = self.pacer.on_acquired(stamp_ns(acquired))?;
+        if let (Some(target), Some(call)) = (
+            instant_from_stamp_ns(moved.target_ns),
+            instant_from_stamp_ns(moved.call_ns),
+        ) {
+            info.begin = target
+                .checked_sub(Duration::from_nanos(moved.period_ns))
+                .unwrap_or(info.begin);
+            info.target = target;
+            info.deadline = call;
+            record.set_link(info.begin, info.target, info.native_period);
+        }
+        self.core.replanned(frame_id, moved);
+        Some(moved)
     }
 
     /// A frame built but not presented. Its pacer target goes unused.
@@ -2034,6 +2059,11 @@ mod tests {
             "held to the moved instant"
         );
         assert_eq!(rig.clock.now(), at(moved.call_ns), "and called there");
+        assert_eq!(
+            rig.window_loop.core().last_link_target(),
+            Some(stamp_ns(at(moved.target_ns))),
+            "the host's record reads the moved target"
+        );
         assert_eq!(rig.window_loop.pacer.counts().acquire_moves, 2);
     }
 
