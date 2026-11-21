@@ -142,6 +142,13 @@ fn growth_past_the_sizes_is_counted() {
 }
 
 #[test]
+fn other_buttons_hold_apart_bits() {
+    let bits = [0, 1, 2].map(|id| Button::Other(id).bit());
+    assert_eq!(bits, [1 << 5, 1 << 6, 1 << 7]);
+    assert_eq!(Button::Other(3).bit(), Button::Other(0).bit());
+}
+
+#[test]
 fn an_event_moves_to_its_receivers_origin() {
     let origin = Point::new(10.0, 20.0);
     let event = Event::Down {

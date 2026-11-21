@@ -22,6 +22,8 @@ struct Pad {
     handles: bool,
     /// It captures on a down.
     captures: bool,
+    /// It gives the pointer back on a move.
+    releases: bool,
     log: Log,
 }
 
@@ -70,6 +72,9 @@ impl Body for Pad {
         if self.captures && matches!(event, Event::Down { .. }) {
             cx.capture();
         }
+        if self.releases && matches!(event, Event::Move { .. }) {
+            cx.release();
+        }
         if self.handles && !matches!(event, Event::Enter | Event::Leave) {
             Handled::Yes
         } else {
@@ -95,33 +100,32 @@ struct Win {
     now: Instant,
 }
 
-/// What a node is mounted as: handling, capturing, flags.
+/// What a node is mounted as: handling, capturing, releasing, flags.
 #[derive(Clone, Copy, Default)]
 struct As {
     flags: NodeFlags,
     handles: bool,
     captures: bool,
+    releases: bool,
 }
 
 const PLAIN: As = As {
     flags: NodeFlags::NONE,
     handles: false,
     captures: false,
+    releases: false,
 };
 const TAKES: As = As {
     flags: NodeFlags::POINTER,
-    handles: false,
-    captures: false,
+    ..PLAIN
 };
 const HANDLES: As = As {
-    flags: NodeFlags::POINTER,
     handles: true,
-    captures: false,
+    ..TAKES
 };
 const CAPTURES: As = As {
-    flags: NodeFlags::POINTER,
-    handles: true,
     captures: true,
+    ..HANDLES
 };
 
 impl Win {
@@ -153,6 +157,7 @@ impl Win {
             kids: Vec::new(),
             handles: how.handles,
             captures: how.captures,
+            releases: how.releases,
             log: Arc::clone(log),
         }
     }
@@ -527,6 +532,91 @@ fn no_re_test_during_capture() {
         w.send(&[up(110.0, 110.0)]),
         ["knob up -190 -190", "knob leave"]
     );
+}
+
+/// A captor that unmounts mid-press leaves the cancel to the node that
+/// handled the press: a child that captured but passed the down on, under
+/// a parent that handled it, unmounts, and the parent hears Cancel; the up
+/// is swallowed. Control: a parent that did not handle the down hears
+/// nothing.
+#[test]
+fn a_dead_captor_leaves_the_cancel_to_the_press_handler() {
+    for handles in [true, false] {
+        let mut w = Win::new();
+        let root = w.root();
+        let card = w.add(root, "card", [0.0, 0.0, 300.0, 300.0], TAKES);
+        w.phases.lease().body_mut::<Pad>(card).unwrap().handles = handles;
+        let grip = w.add(
+            card,
+            "grip",
+            [10.0, 10.0, 50.0, 50.0],
+            As {
+                captures: true,
+                ..TAKES
+            },
+        );
+        w.frame();
+        w.send(&[down(20.0, 20.0)]);
+        assert_eq!(w.phases.captor(), Some(grip));
+        w.phases.lease().unmount(grip).unwrap();
+        let log = w.send(&[mv(21.0, 21.0), up(21.0, 21.0)]);
+        let cancels = Win::only(&log, "cancel");
+        if handles {
+            assert_eq!(cancels, ["card cancel"], "{log:?}");
+        } else {
+            assert!(cancels.is_empty(), "{log:?}");
+        }
+        assert!(Win::only(&log, "up").is_empty(), "swallowed: {log:?}");
+    }
+}
+
+/// A captor gets the wheel; the pointer leaving the window during the
+/// capture sends nothing; `release` ends the capture and re-tests the
+/// hover.
+#[test]
+fn a_captor_gets_the_wheel_and_can_release() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.add(
+        root,
+        "knob",
+        [100.0, 100.0, 50.0, 50.0],
+        As {
+            releases: true,
+            ..CAPTURES
+        },
+    );
+    w.add(root, "other", [400.0, 400.0, 50.0, 50.0], HANDLES);
+    w.frame();
+    w.send(&[down(110.0, 110.0)]);
+    assert_eq!(w.send(&[wheel(1.0)]), ["knob wheel 1 at 10 10"]);
+    assert!(w.send(&[Input::Leave { stamp: stamp() }]).is_empty());
+    assert_eq!(
+        w.send(&[mv(420.0, 420.0)]),
+        ["knob move 320 320", "knob leave", "other enter"]
+    );
+    assert_eq!(w.phases.captor(), None);
+}
+
+/// A root's `OVERLAY` change re-tests the hover with no frame: the root
+/// that answers changes.
+#[test]
+fn an_overlay_change_re_tests_the_hover_without_a_frame() {
+    let mut w = Win::new();
+    let first = w.add_root("first", PLAIN);
+    w.add(first, "under", [0.0, 0.0, 100.0, 100.0], TAKES);
+    let second = w.add_root("second", PLAIN);
+    w.add(second, "over", [0.0, 0.0, 100.0, 100.0], TAKES);
+    w.frame();
+    w.send(&[mv(10.0, 10.0)]);
+    w.phases.rehover(w.now);
+    assert_eq!(w.phases.hovered().count(), 1);
+    w.phases
+        .lease()
+        .set_flags(first, NodeFlags::OVERLAY)
+        .unwrap();
+    w.phases.rehover(w.now);
+    assert_eq!(w.take(), ["over leave", "under enter"]);
 }
 
 /// A press whose target unmounts before its up is cancelled, and the up
