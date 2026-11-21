@@ -416,7 +416,7 @@ fn sum(reads: &[Src], values: &Values) -> u64 {
 /// The model's own split of `free` device pixels by `weights`: each slot
 /// its share rounded down, then one more pixel each to the largest
 /// remainders, ties to the earlier slot, by sorting (not
-/// `kui_core::layout::Shares`, which it judges).
+/// the product's `Shares`, which it judges).
 fn split(free: u64, weights: &[u64]) -> Vec<u64> {
     let total: u64 = weights.iter().sum();
     if total == 0 {
@@ -942,9 +942,9 @@ pub struct Reference {
     moved: BTreeSet<Key>,
     /// The sidebar local changed since the last frame.
     toggled: bool,
-    /// Row children committed, after a sidebar's change alone, under the
-    /// constraints of the frame before last and not of the last (F-9's
-    /// A, B, A through flex), over the run.
+    /// Row children committed, in a step that changed the sidebar and not
+    /// the viewport, under the constraints of the frame before last and
+    /// not of the last (F-9's A, B, A through flex), over the run.
     returns: u64,
 }
 
@@ -1310,9 +1310,10 @@ impl Reference {
             })
             .collect();
         let before = std::mem::take(&mut self.layout);
-        // F-9 through flex: a row's child committed again, after a
-        // sidebar's change alone, under the constraints of the frame
-        // before last (`self.before` until it is replaced below).
+        // F-9 through flex: a row's child committed again, in a step that
+        // changed the sidebar and not the viewport, under the constraints
+        // of the frame before last (`self.before` until it is replaced
+        // below).
         if self.toggled && !self.roots_marked {
             let returns = after
                 .iter()
@@ -2889,9 +2890,9 @@ pub struct Summary {
     pub shared_equal: [u64; 2],
     /// Stores of a new value into each `Shared`.
     pub shared_unequal: [u64; 2],
-    /// Row children committed, after a sidebar's change alone, under the
-    /// constraints of the frame before last and not of the last (F-9's
-    /// A, B, A through flex).
+    /// Row children committed, in a step that changed the sidebar and not
+    /// the viewport, under the constraints of the frame before last and
+    /// not of the last (F-9's A, B, A through flex).
     pub returns: u64,
 }
 

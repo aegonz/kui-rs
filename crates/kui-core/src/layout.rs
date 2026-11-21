@@ -14,11 +14,11 @@
 //!
 //! **The containers** are bodies written here, with no dependency:
 //! [`Flex`] (a row or a column, with flex factors, main and cross
-//! alignment and a gap), [`Stack`], [`Padding`], [`Sized`] and [`Align`].
+//! alignment and a gap), [`Stack`], [`Padding`], [`SizedBox`] and [`Align`].
 //! Each commits every child once a run, and places from its own size and
 //! its children's committed sizes, never from what its measure kept.
 //! Space they split (flex shares, the free space of an alignment) is split
-//! in whole device pixels, largest remainder first ([`Shares`]), so
+//! in whole device pixels, largest remainder first, so
 //! adjacent children share an edge exactly. A child tells its container
 //! its flex factor through its [`ParentData`]
 //! (`BuildCx::set_parent_data`).
@@ -31,13 +31,13 @@ mod boxes;
 mod container_tests;
 #[cfg(not(all(test, loom)))]
 mod flex;
+#[cfg(not(all(test, loom)))]
 mod split;
 
 #[cfg(not(all(test, loom)))]
-pub use boxes::{Align, Alignment, Anchor, Insets, Padding, Sized, Stack, StackFit};
+pub use boxes::{Align, Alignment, Anchor, Insets, Padding, SizedBox, Stack, StackFit};
 #[cfg(not(all(test, loom)))]
 pub use flex::{Axis, Cross, Flex, Main, MainSize};
-pub use split::{Shares, pixels};
 
 /// How a flex child takes its share of the free space.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]

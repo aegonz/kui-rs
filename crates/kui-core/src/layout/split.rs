@@ -3,7 +3,7 @@
 
 /// `value`, a length on the device grid of `scale`, in whole device
 /// pixels: 0 for a negative or non-finite one.
-pub fn pixels(value: f32, scale: f32) -> u64 {
+pub(crate) fn pixels(value: f32, scale: f32) -> u64 {
     let pixels = (value * scale).round();
     if pixels.is_finite() && pixels > 0.0 {
         pixels as u64
@@ -24,10 +24,11 @@ pub fn pixels(value: f32, scale: f32) -> u64 {
 /// each slot's share in the same order ([`Self::next`]). It allocates
 /// nothing: the smallest remainder that still rounds up is found by a
 /// binary search over the remainders, so [`Self::new`] walks the weights
-/// about `log2(W) + 2` times ([`Self::equal`] none). `total · w` must fit
-/// a `u64`, as it does for any window's pixels and `u16` weights.
+/// once, and when a pixel is left over `ceil(log2(W)) + 1` more times
+/// ([`Self::equal`] none). The products `total · w` are taken in `u128`,
+/// so any `u64` total splits exactly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Shares {
+pub(crate) struct Shares {
     total: u64,
     /// The weights' sum: 0 shares nothing.
     sum: u64,
@@ -46,13 +47,14 @@ impl Shares {
         ties: 0,
     };
 
-    /// `total` pixels among the slots `weights()` lists, in order.
-    pub fn new<I: Iterator<Item = u64>>(total: u64, weights: impl Fn() -> I) -> Self {
-        let sum: u64 = weights().sum();
+    /// `total` pixels among the slots `weights()` lists, in order; `sum`
+    /// is their sum.
+    pub fn new<I: Iterator<Item = u64>>(total: u64, sum: u64, weights: impl Fn() -> I) -> Self {
+        debug_assert_eq!(weights().sum::<u64>(), sum, "the weights' sum");
         if sum == 0 {
             return Self::NONE;
         }
-        let floors: u64 = weights().map(|weight| total * weight / sum).sum();
+        let floors: u64 = weights().map(|weight| floor(total, weight, sum)).sum();
         let extra = total - floors;
         if extra == 0 {
             return Self {
@@ -67,7 +69,7 @@ impl Shares {
         // is the threshold.
         let past = |at: u64| {
             weights()
-                .filter(|&weight| weight > 0 && total * weight % sum > at)
+                .filter(|&weight| weight > 0 && remainder(total, weight, sum) > at)
                 .count() as u64
         };
         let (mut low, mut high) = (0, sum - 1);
@@ -108,9 +110,8 @@ impl Shares {
         if self.sum == 0 || weight == 0 {
             return 0;
         }
-        let exact = self.total * weight;
-        let remainder = exact % self.sum;
-        let mut share = exact / self.sum;
+        let remainder = remainder(self.total, weight, self.sum);
+        let mut share = floor(self.total, weight, self.sum);
         if remainder > self.above {
             share += 1;
         } else if remainder == self.above && self.ties > 0 {
@@ -121,13 +122,42 @@ impl Shares {
     }
 }
 
+/// `total · weight / sum`, rounded down: no more than `total` while
+/// `weight` is at most `sum`.
+#[allow(clippy::cast_possible_truncation)]
+const fn floor(total: u64, weight: u64, sum: u64) -> u64 {
+    (total as u128 * weight as u128 / sum as u128) as u64
+}
+
+/// `total · weight % sum`: less than `sum`.
+#[allow(clippy::cast_possible_truncation)]
+const fn remainder(total: u64, weight: u64, sum: u64) -> u64 {
+    (total as u128 * weight as u128 % sum as u128) as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn split(total: u64, weights: &[u64]) -> Vec<u64> {
-        let mut shares = Shares::new(total, || weights.iter().copied());
+        let sum = weights.iter().sum();
+        let mut shares = Shares::new(total, sum, || weights.iter().copied());
         weights.iter().map(|&weight| shares.next(weight)).collect()
+    }
+
+    /// The products are taken wide: a total near `u64::MAX` (a huge
+    /// finite length) still splits exactly, 2:3.
+    #[test]
+    fn a_huge_total_splits_without_overflow() {
+        // `u64::MAX` is a multiple of 5.
+        assert_eq!(
+            split(u64::MAX, &[2, 3]),
+            [u64::MAX / 5 * 2, u64::MAX / 5 * 3]
+        );
+        let got = split(u64::MAX - 1, &[2, 3]);
+        assert_eq!(got.iter().sum::<u64>(), u64::MAX - 1);
+        // Remainders 3 and 2: the extra pixel goes to the first.
+        assert_eq!(got, [u64::MAX / 5 * 2, u64::MAX / 5 * 3 - 1]);
     }
 
     /// The shares sum to the total, each is its exact share rounded down
@@ -172,7 +202,7 @@ mod tests {
         assert_eq!(got, [3, 3, 3, 2]);
         assert_eq!(
             Shares::equal(11, 4),
-            Shares::new(11, || [1_u64; 4].into_iter())
+            Shares::new(11, 4, || [1_u64; 4].into_iter())
         );
         assert_eq!(Shares::equal(5, 0).next(1), 0);
     }
