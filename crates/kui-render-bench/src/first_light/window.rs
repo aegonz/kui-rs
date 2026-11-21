@@ -1141,6 +1141,7 @@ impl FirstLight {
             "replans": counts.replans,
             "acquire_moves": counts.acquire_moves,
             "acquire_kept": counts.acquire_kept,
+            "acquire_overruns": counts.acquire_overruns,
             "given_up": counts.given_up,
             "dropped_after_idle": counts.dropped_after_idle,
             "off_after_idle": counts.off_after_idle,
