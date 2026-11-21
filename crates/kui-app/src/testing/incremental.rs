@@ -76,7 +76,8 @@
 //!   (`Lanes`);
 //! - every node's rect (its offset from its parent and its size) is the
 //!   model's, an unmeasured node's all 0, and the window's root is the
-//!   viewport's size (`Layout`);
+//!   viewport's size; a frame's resized and moved nodes are the model's,
+//!   each once (`Layout`);
 //! - the read edges agree in both directions, and each node's forward
 //!   list is its read list with immediate repeats collapsed, an
 //!   unmeasured node's Measure list empty (`Edges`);
@@ -791,8 +792,12 @@ pub struct Reference {
     rescale: bool,
     /// The window's own root resized in the last frame: its Paint ran.
     repainted: bool,
-    /// Every measured node's layout after the last frame.
+    /// Every measured node's layout after the last frame, and before it.
     layout: BTreeMap<Key, Laid>,
+    before: BTreeMap<Key, Laid>,
+    /// The nodes the last frame resized, and those whose offset it moved.
+    resized: BTreeSet<Key>,
+    moved: BTreeSet<Key>,
 }
 
 impl Reference {
@@ -1148,6 +1153,11 @@ impl Reference {
                 runs.insert(key);
                 continue;
             };
+            // After a scale change only the roots run in place; every
+            // measured node runs nested in them (below).
+            if self.rescale {
+                continue;
+            }
             let Some(was) = before.get(&key) else {
                 continue;
             };
@@ -1163,10 +1173,12 @@ impl Reference {
                 runs.insert(key);
             }
         }
+        self.resized.clear();
         for &key in &runs {
             let start = before.get(&key).map(Laid::size);
             let end = after.get(&key).map(Laid::size);
             if start != end || (self.rescale && end.is_some()) {
+                self.resized.insert(key);
                 due.insert((key, PLACE));
                 due.insert((key, PAINT));
                 if let Some(parent) = self.node(key).parent {
@@ -1179,6 +1191,7 @@ impl Reference {
         self.roots_marked = false;
         self.rescale = false;
         self.layout = after;
+        self.before = before;
         runs.into_iter().collect()
     }
 
@@ -1217,12 +1230,19 @@ impl Reference {
 
     /// The Place pass's offsets, from scratch: each measured child below
     /// its siblings, from its parent's Place reads in the values after
-    /// the Measure lane's writes. A root's offset is 0.
+    /// the Measure lane's writes. A root's offset is 0. A node moved if
+    /// its offset differs from the last frame's (a new node's was 0).
     fn place(&mut self) {
         let mut layout = std::mem::take(&mut self.layout);
         for &root in &self.roots {
             self.place_under(root, &mut layout);
         }
+        let offset = |laid: &Laid| [laid.rect[0], laid.rect[1]];
+        self.moved = layout
+            .iter()
+            .filter(|&(key, now)| self.before.get(key).map_or([0.0; 2], offset) != offset(now))
+            .map(|(&key, _)| key)
+            .collect();
         self.layout = layout;
     }
 
@@ -2296,6 +2316,36 @@ impl Live {
         reads
     }
 
+    /// How the last frame's resized and moved nodes differ from the
+    /// model's, if they do.
+    fn lists_differ(&self, reference: &Reference) -> Option<String> {
+        let (resized, moved) = self.lists();
+        let want = |keys: &BTreeSet<Key>| keys.iter().copied().collect::<Vec<_>>();
+        ((&resized, &moved) != (&want(&reference.resized), &want(&reference.moved))).then(|| {
+            format!(
+                "resized {resized:?} and moved {moved:?}, the model's {:?} and {:?}",
+                reference.resized, reference.moved
+            )
+        })
+    }
+
+    /// The last frame's resized and moved nodes, by key and sorted, but
+    /// the window's own root (each once, or a key shows twice).
+    fn lists(&self) -> (Vec<Key>, Vec<Key>) {
+        let root = self.harness.root();
+        let keys = |ids: &[NodeId]| {
+            let mut keys: Vec<Key> = ids
+                .iter()
+                .filter(|&&id| id != root)
+                .map(|&id| self.key_of(id))
+                .collect();
+            keys.sort_unstable();
+            keys
+        };
+        let phases = self.phases();
+        (keys(phases.resized()), keys(phases.moved()))
+    }
+
     /// Each live node's rect, by key.
     fn rects(&self) -> BTreeMap<Key, [f32; 4]> {
         let phases = self.phases();
@@ -2341,8 +2391,9 @@ pub enum Check {
     Demand,
     /// The (node, lane) pairs that ran differ from the model's.
     Lanes,
-    /// A node's rect differs from the model's, or the window's root is not
-    /// the viewport's size.
+    /// A node's rect differs from the model's, the window's root is not
+    /// the viewport's size, or a frame's resized or moved nodes differ
+    /// from the model's.
     Layout,
     /// The edges disagree between directions, or a forward list is not
     /// its read list with immediate repeats collapsed.
@@ -2579,6 +2630,13 @@ pub fn check_with(run: &Run, plant: impl FnOnce(&mut Phases)) -> Result<Summary,
                 Check::Lanes,
                 format!("(key, lane) ran but not in the model {extra:?}; missing {missing:?}"),
             ));
+        }
+        // A frame's lists last until the next frame: a step that built
+        // none shows the one before.
+        if seen.step.builds > 0
+            && let Some(failure) = live.lists_differ(&reference)
+        {
+            failures.push((Check::Layout, failure));
         }
         let writes = seen.step.visits.edge_writes();
         let rewritten = live.phases().edge_fingerprint() != fingerprint;

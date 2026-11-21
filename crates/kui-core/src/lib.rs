@@ -13,8 +13,8 @@
 //!   work to;
 //! - [`phase`]: the lanes, read edges and phase contexts, and the phase
 //!   runner a window's frame is;
-//! - [`layout`]: layout's units, sizes and constraints on the device grid
-//!   (S6).
+//! - [`layout`]: layout's units, sizes and constraints on the device
+//!   grid.
 
 // The frames of the timing check's `core/` workloads, which base's copy of
 // the tool calls on head's crate (not API).

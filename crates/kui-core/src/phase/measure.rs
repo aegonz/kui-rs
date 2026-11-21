@@ -1,6 +1,6 @@
-//! The Measure runner (S6 §2-§4): each node's committed entry, the commit
-//! that hits it or runs the child, nested runs on the log stack, and the
-//! edge commits they defer.
+//! The Measure runner: each node's committed entry, the commit that hits
+//! it or runs the child, nested runs on the log stack, and the edge
+//! commits they defer.
 //!
 //! A commit of a child under constraints `c` skips the child's run if and
 //! only if its Measure bit is clear and `c` equals its committed
@@ -18,8 +18,11 @@ use crate::layout::{Constraints, Size, fit};
 use crate::node::{LaneBits, NodeId, NodeTable};
 use crate::visits::Visits;
 
-/// Runs nest at most this deep (S6 §4): each level is a few native stack
-/// frames, about a kilobyte, on the UI thread's stack.
+/// Runs nest at most this deep, on the UI thread's stack: a level is a few
+/// native frames, measured at about 0.7 KB in a release build and 2.4 KB
+/// in an unoptimized one, so the cap takes about 0.7 MB and 2.5 MB. The
+/// UI thread is the main thread (8 MB on macOS); an unoptimized build on
+/// a thread of Rust's default 2 MB overflows before the cap's panic.
 pub(crate) const MAX_NESTING: usize = 1024;
 
 /// A planted layout bug, for the incremental oracle's tests
@@ -318,8 +321,8 @@ pub(crate) fn run(nest: &mut Nest<'_>, queue: &mut Queue, node: NodeId, c: Const
     let level = nest.level;
     assert!(
         level < MAX_NESTING,
-        "layout nests {level} runs deep at {node:?}, past the cap of {MAX_NESTING} levels (S6 \
-         §4): a tree this deep cannot lay out"
+        "layout nests {level} runs deep at {node:?}, past the cap of {MAX_NESTING} levels: a \
+         tree this deep cannot lay out"
     );
     let i = node.index() as usize;
     nest.layout.touch(nest.entries, nest.rects, node);
@@ -359,9 +362,10 @@ pub(crate) fn run(nest: &mut Nest<'_>, queue: &mut Queue, node: NodeId, c: Const
 }
 
 /// After `parent`'s run: each child it did not commit, and was committed,
-/// is unmeasured with its subtree (entry cleared, rect zero), so the
-/// subtree paints nothing and never climbs. O(the children), and the
-/// subtree once.
+/// is unmeasured with its subtree (entry cleared, size 0), so the subtree
+/// paints nothing and never climbs. Offsets stay: Place leaves an
+/// unmeasured child where it was, so showing it again moves nothing that
+/// did not move. O(the children), and the subtree once.
 fn unmeasure_unvisited(nest: &mut Nest<'_>, parent: NodeId) {
     let table = nest.table;
     let Some(children) = table.children(parent) else {
@@ -380,7 +384,8 @@ fn unmeasure_unvisited(nest: &mut Nest<'_>, parent: NodeId) {
             }
             nest.layout.touch(nest.entries, nest.rects, node);
             nest.entries[i].committed = None;
-            nest.rects[i] = [0.0; 4];
+            nest.rects[i][2] = 0.0;
+            nest.rects[i][3] = 0.0;
         }
     }
 }

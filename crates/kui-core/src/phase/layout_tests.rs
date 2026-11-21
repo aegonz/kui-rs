@@ -1,4 +1,4 @@
-//! Measure and Place (S6a): the cutoff and the climb, first commits,
+//! Measure and Place: the cutoff and the climb, first commits,
 //! unmeasured children, roots, the device grid, a scale change, the moved
 //! and resized lists, the parent marks, F-9, the double commit and the
 //! depth cap.
@@ -44,6 +44,8 @@ struct Boxy {
     twice: bool,
     /// It measures to NaN.
     nan: bool,
+    /// It places its children this far from its left.
+    left: f32,
     measures: Cell<u32>,
     places: u32,
 }
@@ -58,6 +60,7 @@ impl Boxy {
             skip: None,
             twice: false,
             nan: false,
+            left: 0.0,
             measures: Cell::new(0),
             places: 0,
         }
@@ -83,6 +86,10 @@ impl Boxy {
             skip: Some(k),
             ..self
         }
+    }
+
+    const fn left(self, left: f32) -> Self {
+        Self { left, ..self }
     }
 }
 
@@ -137,7 +144,7 @@ impl Body for Boxy {
         let mut y = 0.0;
         let mut child = cx.first_child();
         while let Some(at) = child {
-            cx.place(at, 0.0, y);
+            cx.place(at, self.left, y);
             y += cx.child_size(at).height;
             child = cx.next_sibling(at);
         }
@@ -338,8 +345,8 @@ fn measuring_a_child_twice_in_one_run_panics() {
     lay.frame();
 }
 
-/// A child its parent stops measuring is unmeasured with its subtree: a
-/// zero rect, no constraints, resized; its own change runs nothing and
+/// A child its parent stops measuring is unmeasured with its subtree:
+/// size 0, no constraints, resized; its own change runs nothing and
 /// climbs nowhere. Measured again, it comes back.
 #[test]
 fn a_child_the_parent_stops_measuring_gets_size_0_and_stops_climbing() {
@@ -373,6 +380,35 @@ fn a_child_the_parent_stops_measuring_gets_size_0_and_stops_climbing() {
     assert_eq!(lay.rect(grandchild), [0.0, 0.0, 50.0, 50.0]);
     assert_eq!(lay.rect(child), [0.0, 0.0, 50.0, 60.0]);
     assert_eq!(lay.rect(sibling), [0.0, 60.0, 7.0, 7.0]);
+}
+
+/// An unmeasured child keeps its offset: neither the unmeasure nor its
+/// next measure lists it or its subtree as moved.
+#[test]
+fn an_unmeasured_child_keeps_its_offset() {
+    let mut lay = Lay::new(800, 600, 1.0);
+    let st = lay.st;
+    let parent = lay.mount(None, Boxy::new(st).skip(0).left(3.0));
+    let child = lay.mount(Some(parent), Boxy::new(st).want(0).left(2.0));
+    let grandchild = lay.mount(Some(child), Boxy::new(st).want(1));
+    lay.want(0, 10.0, 10.0);
+    lay.want(1, 5.0, 5.0);
+    lay.frame();
+    let shown = |lay: &Lay| (lay.rect(child), lay.rect(grandchild));
+    let measured = ([3.0, 0.0, 10.0, 15.0], [2.0, 0.0, 5.0, 5.0]);
+    assert_eq!(shown(&lay), measured);
+    lay.flag(0, true);
+    lay.frame();
+    assert_eq!(
+        shown(&lay),
+        ([3.0, 0.0, 0.0, 0.0], [2.0, 0.0, 0.0, 0.0]),
+        "size 0, offset kept"
+    );
+    assert!(lay.phases.moved().is_empty(), "{:?}", lay.phases.moved());
+    lay.flag(0, false);
+    lay.frame();
+    assert_eq!(shown(&lay), measured);
+    assert!(lay.phases.moved().is_empty(), "{:?}", lay.phases.moved());
 }
 
 /// Every root is laid out under the viewport, at the origin.
@@ -492,16 +528,67 @@ fn a_scale_change_relayouts_once_and_keeps_constraints_answering() {
     );
     assert_eq!(lay.rect(second), [0.0, 25.0, 800.0, 3.0]);
     assert_eq!(lay.frame().total(), 0);
+    // A leaf that grows in the frame of a scale change runs once too: only
+    // the roots run in place.
+    lay.phases.set_viewport(1600, 1200, 2.0);
+    lay.want(1, 10.0, 4.0);
+    let step = lay.frame();
+    assert_eq!(step.lane(MEASURE), nodes, "each node once: {step:?}");
+    assert_eq!(lay.measures(second), 3);
+    assert_eq!(lay.rect(second), [0.0, 24.5, 800.0, 4.0]);
 }
 
-/// A leaf that grows resizes itself and its column, and moves the sibling
-/// below it: each listed once.
+/// The outermost run's count wraps to 1 and forgets every stamp, so a
+/// stamp from before the wrap never reads as measured in this run.
+#[test]
+fn the_run_count_wraps_and_forgets_its_stamps() {
+    let mut lay = Lay::new(800, 600, 1.0);
+    let st = lay.st;
+    let parent = lay.mount(None, Boxy::new(st));
+    let a = lay.mount(Some(parent), Boxy::new(st).want(0));
+    let b = lay.mount(Some(parent), Boxy::new(st).want(1));
+    let c = lay.mount(Some(parent), Boxy::new(st));
+    lay.frame();
+    // The parent's run was the second: its children carry stamp 2.
+    assert_eq!(lay.phases.tree.entries[c.index() as usize].run, 2);
+    lay.phases.layout.run = u32::MAX - 1;
+    lay.want(0, 10.0, 10.0);
+    lay.want(1, 10.0, 20.0);
+    lay.frame();
+    assert_eq!(
+        lay.phases.layout.run, 2,
+        "a and b at MAX and 1, the parent 2"
+    );
+    assert_eq!(lay.rect(a), [0.0, 0.0, 10.0, 10.0]);
+    assert_eq!(lay.rect(b), [0.0, 10.0, 10.0, 20.0]);
+    assert_eq!(lay.rect(c), [0.0, 30.0, 0.0, 0.0]);
+}
+
+/// The frame count wraps to 1 and forgets the layout stamps, so a node
+/// last touched in frame 1 is noted again in the new frame 1.
+#[test]
+fn the_frame_count_wraps_and_forgets_the_layout_stamps() {
+    let mut lay = Lay::new(800, 600, 1.0);
+    let window = lay.phases.root();
+    assert_eq!(lay.phases.tree.entries[window.index() as usize].touched, 1);
+    lay.phases.number = u32::MAX;
+    lay.phases.set_viewport(640, 480, 1.0);
+    lay.frame();
+    assert_eq!(lay.phases.number, 1);
+    assert_eq!(lay.phases.resized(), [window]);
+    assert_eq!(lay.rect(window), [0.0, 0.0, 640.0, 480.0]);
+}
+
+/// A leaf that grows resizes itself, its column and the column's parent,
+/// and moves the sibling below it: each listed once. The sibling's rect
+/// from the window adds the column's offset.
 #[test]
 fn the_moved_and_resized_lists_name_each_node_once() {
     let mut lay = Lay::new(800, 600, 1.0);
     let st = lay.st;
     let window = lay.phases.root();
-    let column = lay.mount(Some(window), Boxy::new(st));
+    let outer = lay.mount(Some(window), Boxy::new(st).left(4.0));
+    let column = lay.mount(Some(outer), Boxy::new(st));
     let leaf = lay.mount(Some(column), Boxy::new(st).want(0));
     let below = lay.mount(Some(column), Boxy::new(st).want(1));
     lay.want(0, 10.0, 10.0);
@@ -509,16 +596,17 @@ fn the_moved_and_resized_lists_name_each_node_once() {
     lay.frame();
     lay.want(0, 10.0, 14.0);
     lay.frame();
-    assert_eq!(lay.phases.resized(), [leaf, column]);
+    assert_eq!(lay.phases.resized(), [leaf, column, outer]);
     assert_eq!(lay.phases.moved(), [below]);
     assert_eq!(lay.rect(below), [0.0, 14.0, 10.0, 10.0]);
-    assert_eq!(lay.phases.abs_rect(below), Some([0.0, 14.0, 10.0, 10.0]));
+    assert_eq!(lay.phases.abs_rect(below), Some([4.0, 14.0, 10.0, 10.0]));
     lay.frame();
     assert!(lay.phases.resized().is_empty() && lay.phases.moved().is_empty());
 }
 
-/// S7's seam: at the Place→Paint boundary of the frame that moved them,
-/// `moved()` names the moved nodes already, and Paint and Props add none.
+/// At the Place→Paint boundary of the frame that moved them, `moved()`
+/// names the moved nodes already (Paint's records read it there), and
+/// Paint and Props add none.
 #[test]
 fn the_moves_are_complete_when_paint_starts() {
     let mut lay = Lay::new(800, 600, 1.0);
@@ -642,11 +730,12 @@ fn nested_runs_commit_their_read_lists() {
     lay.phases.check_edges().unwrap();
 }
 
-/// A tree deeper than the cap panics on its first layout, naming the cap.
+/// A tree deeper than the cap panics on its first layout, naming the cap,
+/// on a thread with the UI thread's stack (macOS's main thread: 8 MB).
 #[test]
 fn a_tree_past_the_nesting_cap_panics_naming_it() {
     let outcome = std::thread::Builder::new()
-        .stack_size(256 << 20)
+        .stack_size(8 << 20)
         .spawn(|| {
             let mut lay = Lay::new(800, 600, 1.0);
             let st = lay.st;
