@@ -165,6 +165,19 @@ fn an_event_moves_to_its_receivers_origin() {
         }
     );
     assert_eq!(Event::Enter.relative_to(origin), Event::Enter);
+    let drag = Event::DragStart {
+        button: Button::Primary,
+        from: Point::new(11.0, 21.0),
+        at: Point::new(16.0, 23.0),
+    };
+    assert_eq!(
+        drag.relative_to(origin),
+        Event::DragStart {
+            button: Button::Primary,
+            from: Point::new(1.0, 1.0),
+            at: Point::new(6.0, 3.0),
+        }
+    );
 }
 
 #[cfg(feature = "mutants")]

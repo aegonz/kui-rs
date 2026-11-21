@@ -1,0 +1,324 @@
+//! Gestures: a click and its count, the drag's slop, the long press (armed
+//! only under `GESTURES`, fired once at its deadline, in order among the
+//! input) and what disarms it, and the cancel that reaches the drag's
+//! handler.
+
+use std::time::{Duration, Instant};
+
+use super::dispatch_tests::{As, HANDLES, PLAIN, Pad, TAKES, Win, down, mv, stamp, up};
+use super::*;
+use crate::input::{Button, Input, Modifiers, Point, Stamp};
+
+fn ms(base: Instant, ms: u64) -> Instant {
+    base + Duration::from_millis(ms)
+}
+
+fn press(button: Button, pressed: bool, x: f32, y: f32, at: Instant) -> Input {
+    let (at, modifiers, stamp) = (Point::new(x, y), Modifiers::NONE, Stamp::at(at));
+    if pressed {
+        Input::Down {
+            button,
+            at,
+            modifiers,
+            stamp,
+        }
+    } else {
+        Input::Up {
+            button,
+            at,
+            modifiers,
+            stamp,
+        }
+    }
+}
+
+fn move_at(x: f32, y: f32, at: Instant) -> Input {
+    Input::Move {
+        at: Point::new(x, y),
+        stamp: Stamp::at(at),
+    }
+}
+
+/// `inputs`, dispatched at `now`.
+fn send_at(w: &mut Win, now: Instant, inputs: &[Input]) -> Vec<String> {
+    w.now = now;
+    w.send(inputs)
+}
+
+/// The click lines of a press with `button` at (`x`, `y`) that went down
+/// at `from` and up at `to` (ms from `base`).
+fn clicks(
+    w: &mut Win,
+    base: Instant,
+    button: Button,
+    x: f32,
+    y: f32,
+    from: u64,
+    to: u64,
+) -> Vec<String> {
+    let log = send_at(
+        w,
+        ms(base, to),
+        &[
+            press(button, true, x, y, ms(base, from)),
+            press(button, false, x, y, ms(base, to)),
+        ],
+    );
+    Win::only(&log, "click")
+}
+
+/// A press and its up on one node is a click, after the up and at the up's
+/// position, to the target first and up its `POINTER` ancestors; an up on
+/// another node, even within the slop, is none.
+#[test]
+fn a_press_and_its_up_on_one_node_is_a_click() {
+    let mut w = Win::new();
+    let root = w.root();
+    let card = w.add(root, "card", [0.0, 0.0, 500.0, 500.0], TAKES);
+    let button = w.add(card, "button", [100.0, 100.0, 100.0, 50.0], HANDLES);
+    w.add(button, "label", [5.0, 5.0, 20.0, 20.0], TAKES);
+    w.add(card, "next", [200.0, 100.0, 100.0, 50.0], HANDLES);
+    w.frame();
+    assert_eq!(
+        w.send(&[down(106.0, 106.0), up(107.0, 107.0)]),
+        [
+            "card enter",
+            "button enter",
+            "label enter",
+            "label down 1 1",
+            "button down 6 6",
+            "label up 2 2",
+            "button up 7 7",
+            "label click 2 2 x1",
+            "button click 7 7 x1"
+        ]
+    );
+    let log = w.send(&[down(198.0, 110.0), up(201.0, 110.0)]);
+    assert_eq!(Win::only(&log, "up"), ["next up 1 10"]);
+    assert!(Win::only(&log, "click").is_empty(), "{log:?}");
+}
+
+/// A click counts one more than the last when it went down within 500 ms
+/// of that click's up, within 4 points of its down, on the same node with
+/// the same button; otherwise it counts 1.
+#[test]
+fn a_click_within_500_ms_of_the_last_counts_on() {
+    let mut w = Win::new();
+    let base = w.now;
+    let root = w.root();
+    w.add(root, "a", [0.0, 0.0, 100.0, 100.0], HANDLES);
+    w.add(root, "b", [100.0, 0.0, 100.0, 100.0], HANDLES);
+    w.frame();
+    let primary = Button::Primary;
+    let mut counts = Vec::new();
+    for (x, from, to) in [
+        (10.0, 0, 50),
+        (12.0, 400, 450),
+        (10.0, 950, 1000),
+        (10.0, 1501, 1550),
+    ] {
+        counts.extend(clicks(&mut w, base, primary, x, 10.0, from, to));
+    }
+    assert_eq!(
+        counts,
+        [
+            "a click 10 10 x1",
+            "a click 12 10 x2",
+            "a click 10 10 x3",
+            "a click 10 10 x1"
+        ],
+        "a gap of 500 ms counts on, 501 does not"
+    );
+    let far = clicks(&mut w, base, primary, 15.0, 10.0, 1600, 1650);
+    let other = clicks(&mut w, base, Button::Secondary, 15.0, 10.0, 1700, 1750);
+    let next = clicks(&mut w, base, Button::Secondary, 110.0, 10.0, 1800, 1850);
+    assert_eq!(
+        [far, other, next].concat(),
+        ["a click 15 10 x1", "a click 15 10 x1", "b click 10 10 x1"],
+        "5 points away, another button, another node"
+    );
+}
+
+/// A move past the slop (more than 4 points from the down) starts a drag,
+/// once, before the move that crossed, and no click follows; the drag's
+/// handler may capture.
+#[test]
+fn a_move_past_the_slop_starts_a_drag_and_ends_the_click() {
+    let mut w = Win::new();
+    let root = w.root();
+    let button = w.add(root, "button", [100.0, 100.0, 100.0, 50.0], HANDLES);
+    w.frame();
+    w.send(&[down(110.0, 110.0)]);
+    let near = w.send(&[mv(113.0, 110.0), mv(110.0, 114.0)]);
+    assert_eq!(near, ["button move 10 14"], "4 points is within the slop");
+    assert_eq!(
+        w.send(&[mv(113.0, 113.0)]),
+        ["button drag 10 10 to 13 13", "button move 13 13"]
+    );
+    assert_eq!(
+        w.send(&[mv(150.0, 120.0), up(150.0, 120.0)]),
+        ["button move 50 20", "button up 50 20"],
+        "one drag, and no click"
+    );
+    w.phases.lease().body_mut::<Pad>(button).unwrap().drags = true;
+    w.send(&[down(110.0, 110.0)]);
+    // Each move in its own dispatch: moves coalesce between barriers.
+    let crossed = w.send(&[mv(120.0, 110.0)]);
+    let log = [crossed, w.send(&[mv(600.0, 600.0), up(600.0, 600.0)])].concat();
+    assert_eq!(
+        log,
+        [
+            "button drag 10 10 to 20 10",
+            "button move 20 10",
+            "button move 500 500",
+            "button up 500 500",
+            "button leave"
+        ],
+        "captured at the drag's start"
+    );
+}
+
+/// A press held 500 ms under a `GESTURES` node is a long press: its
+/// deadline is asked for, it fires once at the first dispatch that
+/// reaches it, up the target's `POINTER` ancestors, and no click follows.
+/// Control: with no `GESTURES` node on the chain a held press arms
+/// nothing, and its up is a click.
+#[test]
+fn a_long_press_fires_once_at_its_deadline_only_under_gestures() {
+    let mut w = Win::new();
+    let base = w.now;
+    let root = w.root();
+    let gestures = As {
+        flags: NodeFlags::POINTER | NodeFlags::GESTURES,
+        ..PLAIN
+    };
+    let card = w.add(root, "card", [0.0, 0.0, 500.0, 500.0], gestures);
+    w.add(card, "item", [100.0, 100.0, 100.0, 50.0], TAKES);
+    w.frame();
+    let primary = Button::Primary;
+    send_at(&mut w, base, &[press(primary, true, 110.0, 110.0, base)]);
+    assert_eq!(w.phases.next_deadline(), Some(ms(base, 500)));
+    assert!(send_at(&mut w, ms(base, 499), &[]).is_empty(), "not yet");
+    assert_eq!(
+        send_at(&mut w, ms(base, 500), &[]),
+        ["item long 10 10", "card long 110 110"]
+    );
+    assert_eq!(w.phases.next_deadline(), None);
+    assert!(send_at(&mut w, ms(base, 600), &[]).is_empty(), "once");
+    let log = send_at(
+        &mut w,
+        ms(base, 700),
+        &[press(primary, false, 110.0, 110.0, ms(base, 700))],
+    );
+    assert_eq!(log, ["item up 10 10", "card up 110 110"], "no click");
+    w.phases
+        .lease()
+        .set_flags(card, NodeFlags::POINTER)
+        .unwrap();
+    send_at(
+        &mut w,
+        ms(base, 1000),
+        &[press(primary, true, 110.0, 110.0, ms(base, 1000))],
+    );
+    assert_eq!(w.phases.next_deadline(), None);
+    assert!(send_at(&mut w, ms(base, 2000), &[]).is_empty());
+    let log = send_at(
+        &mut w,
+        ms(base, 2000),
+        &[press(primary, false, 110.0, 110.0, ms(base, 2000))],
+    );
+    assert_eq!(
+        Win::only(&log, "click"),
+        ["item click 10 10 x1", "card click 110 110 x1"]
+    );
+}
+
+/// The long press fires in order among the input, by the OS's stamps: an
+/// up stamped before the deadline disarms it although its frame comes
+/// after; a move past the slop stamped after it comes after the long
+/// press. A cancel and the target's unmount disarm it too.
+#[test]
+fn the_long_press_fires_in_order_among_the_input() {
+    let mut w = Win::new();
+    let base = w.now;
+    let root = w.root();
+    let gestures = As {
+        flags: NodeFlags::POINTER | NodeFlags::GESTURES,
+        ..PLAIN
+    };
+    let item = w.add(root, "item", [100.0, 100.0, 100.0, 50.0], gestures);
+    w.frame();
+    let primary = Button::Primary;
+    let at = |t| press(primary, true, 110.0, 110.0, ms(base, t));
+    // The down in a frame of its own, so the deadline is armed when the
+    // up's frame comes.
+    send_at(&mut w, base, &[at(0)]);
+    let log = send_at(
+        &mut w,
+        ms(base, 510),
+        &[press(primary, false, 110.0, 110.0, ms(base, 490))],
+    );
+    assert!(Win::only(&log, "long").is_empty(), "{log:?}");
+    assert_eq!(Win::only(&log, "click"), ["item click 10 10 x1"]);
+    let log = send_at(
+        &mut w,
+        ms(base, 1530),
+        &[at(1000), move_at(120.0, 110.0, ms(base, 1520))],
+    );
+    assert_eq!(
+        log,
+        [
+            "item down 10 10",
+            "item long 10 10",
+            "item drag 10 10 to 20 10",
+            "item move 20 10"
+        ]
+    );
+    w.send(&[up(120.0, 110.0)]);
+    send_at(
+        &mut w,
+        ms(base, 2000),
+        &[at(2000), Input::Cancel { stamp: stamp() }],
+    );
+    assert_eq!(w.phases.next_deadline(), None, "a cancel disarms it");
+    send_at(
+        &mut w,
+        ms(base, 3000),
+        &[
+            press(primary, false, 110.0, 110.0, ms(base, 3000)),
+            at(3000),
+        ],
+    );
+    w.take();
+    w.phases.lease().unmount(item).unwrap();
+    assert!(send_at(&mut w, ms(base, 3600), &[]).is_empty());
+    assert_eq!(w.phases.next_deadline(), None, "the unmount disarms it");
+}
+
+/// A cancel reaches the node that handled the drag's start as well as the
+/// one that handled the press, once each; the gesture ends, so the moves
+/// after it start no drag and the up is swallowed with no click.
+#[test]
+fn a_cancel_reaches_the_drag_handler_too() {
+    for apart in [true, false] {
+        let mut w = Win::new();
+        let root = w.root();
+        let list = w.add(root, "list", [0.0, 0.0, 500.0, 500.0], HANDLES);
+        let row = w.add(list, "row", [0.0, 100.0, 500.0, 50.0], TAKES);
+        if apart {
+            w.phases.lease().body_mut::<Pad>(row).unwrap().only = "down";
+        }
+        w.frame();
+        w.send(&[down(10.0, 110.0), mv(30.0, 110.0)]);
+        let cancels = w.send(&[Input::Cancel { stamp: stamp() }]);
+        let after = w.send(&[mv(30.0, 120.0), mv(90.0, 140.0), up(90.0, 140.0)]);
+        if apart {
+            assert_eq!(cancels, ["row cancel", "list cancel"]);
+        } else {
+            assert_eq!(cancels, ["list cancel"]);
+        }
+        for what in ["drag", "up", "click"] {
+            assert!(Win::only(&after, what).is_empty(), "{what}: {after:?}");
+        }
+    }
+}

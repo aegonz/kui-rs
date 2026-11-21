@@ -73,23 +73,86 @@
 //! keeps the focus that is in it. That is O(the root's nodes), on that
 //! key's frame only.
 //!
-//! **Cost.** A frame with no input dispatches nothing. Nothing here
-//! allocates once the chain, the scan's path, the focus path and the
-//! index's stack have held as many entries as they hold now; the chain and
-//! the paths hold 64 from the start, and the stack 256.
+//! **Gestures.** They follow the first button of a press, on its target,
+//! by the OS's stamps, and bubble up the target's `POINTER` ancestors as
+//! the down did. A move past the slop (4 points) is a drag:
+//! [`Event::DragStart`], before the move that crossed. An up of that
+//! button on the same target with no drag is a [`Event::Click`], after the
+//! up; it counts one more than the last click's when it went down within
+//! 500 ms of that click's up and 4 points of its down, on the same target
+//! with the same button. A press held 500 ms within the slop is a
+//! [`Event::LongPress`], armed only when a node on the hover chain has
+//! [`NodeFlags::GESTURES`], so a plain held press wakes nothing; it fires
+//! in order among the input (before an input stamped at or after its
+//! deadline), or at the first dispatch whose `now` reaches it
+//! ([`Phases::next_deadline`] asks for that frame), once, and no click
+//! follows it. The up, a drag, a cancel or the target's unmount disarm it.
+//! A cancel also goes to the node that handled the drag's start or the
+//! long press, when that is not the node the cancel already reached.
+//!
+//! **Cost.** A frame with no input and no deadline due dispatches nothing.
+//! Nothing here allocates once the chain, the scan's path, the focus and
+//! gesture paths and the index's stack have held as many entries as they
+//! hold now; the chain and the paths hold 64 from the start, and the stack
+//! 256.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::hit::{Cursor, STACK};
 use super::measure::rect_size;
 use super::{Lease, Marks, Phases, StateId, Tree};
-use crate::input::{Event, Handled, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp};
+use crate::input::{
+    Button, Event, Handled, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp,
+};
 use crate::layout::Size;
 use crate::node::{NodeFlags, NodeId, NodeTable};
 use crate::visits::Visits;
 
 /// Nodes the hover chain and the scan's path hold before they allocate.
 const DEPTH: usize = 64;
+
+/// How far a press moves, in points, before it is a drag.
+const SLOP: f32 = 4.0;
+/// The longest gap from a click's up to the next down that counts on.
+const CLICK_GAP: Duration = Duration::from_millis(500);
+/// How long a press is held for a long press.
+const LONG_PRESS: Duration = Duration::from_millis(500);
+
+/// Whether `b` lies past the slop from `a`.
+fn past_slop(a: Point, b: Point) -> bool {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    dx * dx + dy * dy > SLOP * SLOP
+}
+
+/// The press a click, a drag or a long press may come of: its first
+/// button's.
+#[derive(Debug, Clone, Copy)]
+struct Gesture {
+    button: Button,
+    target: NodeId,
+    /// Where it went down, in the window.
+    at: Point,
+    /// Its click count, should it be a click.
+    count: u32,
+    /// The long press's deadline, while it is armed.
+    long_at: Option<Instant>,
+    /// It moved past the slop: no click, no long press.
+    dragging: bool,
+    /// The long press fired: no click.
+    longed: bool,
+}
+
+/// The last click: the one the next click's count follows.
+#[derive(Debug, Clone, Copy)]
+struct LastClick {
+    target: NodeId,
+    button: Button,
+    /// Where its press went down, in the window.
+    at: Point,
+    /// The OS's stamp of its up.
+    up: Instant,
+    count: u32,
+}
 
 /// A node on the hover chain, and its origin in the window.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -164,6 +227,14 @@ pub(super) struct InputState {
     /// The last `FOCUSABLE` node whose handler took the focus
     /// ([`EventCx::focus`]) during this input's delivery.
     asked: Option<NodeId>,
+    /// The press in progress, for its gestures.
+    gesture: Option<Gesture>,
+    last_click: Option<LastClick>,
+    /// The node that handled the drag's start or the long press: a cancel
+    /// reaches it too.
+    gesture_by: Option<NodeId>,
+    /// A gesture's target and its ancestors, each at its origin.
+    path: Vec<Hop>,
 }
 
 impl InputState {
@@ -184,6 +255,10 @@ impl InputState {
             focus: None,
             focus_path: Vec::with_capacity(DEPTH),
             asked: None,
+            gesture: None,
+            last_click: None,
+            gesture_by: None,
+            path: Vec::with_capacity(DEPTH),
         }
     }
 }
@@ -248,8 +323,8 @@ impl<'a> EventCx<'a> {
 
     /// Take the pointer: its moves and ups come to this node, in its own
     /// coordinates, until the last button is up, [`Self::release`], or the
-    /// node unmounts. Only a down's handler takes it; elsewhere it does
-    /// nothing.
+    /// node unmounts. Only the handler of a down, a drag's start or a long
+    /// press takes it; elsewhere it does nothing.
     pub const fn capture(&mut self) {
         if self.down {
             self.ask = Ask::Capture;
@@ -299,6 +374,24 @@ pub(super) fn inside(
         .then_some(origin)
 }
 
+/// `node`, then its ancestors up to its root, each at its origin in the
+/// window (summed from the root down), into `path`.
+fn fill_path(tree: &Tree, node: NodeId, path: &mut Vec<Hop>) {
+    path.clear();
+    for id in tree.table.ancestors(node) {
+        let [x, y, ..] = tree.rects[id.index() as usize];
+        path.push(Hop {
+            node: id,
+            origin: Point::new(x, y),
+        });
+    }
+    let mut origin = Point::ZERO;
+    for hop in path.iter_mut().rev() {
+        origin = Point::new(origin.x + hop.origin.x, origin.y + hop.origin.y);
+        hop.origin = origin;
+    }
+}
+
 fn has(table: &NodeTable, node: NodeId, flag: NodeFlags) -> bool {
     table
         .node(node)
@@ -311,10 +404,17 @@ impl Phases {
     /// [`Self::frame`]: a handler's writes show in that frame. Nothing
     /// waiting costs nothing. See `dispatch`'s module doc.
     pub fn dispatch(&mut self, pending: &mut Pending, now: Instant) {
-        if pending.is_empty() {
+        if pending.is_empty() && self.next_deadline().is_none_or(|at| at > now) {
             return;
         }
         pending.drain(|input, text| self.one(input, text, now));
+        self.fire_due(now, now);
+    }
+
+    /// When the input needs a dispatch of its own: an armed long press's
+    /// deadline. A frame whose `now` reaches it fires it.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.input.gesture.and_then(|gesture| gesture.long_at)
     }
 
     /// Keep the hover chain against the last frame: once per frame, when
@@ -384,8 +484,28 @@ impl Phases {
         let stamp = input.stamp();
         self.input.asked = None;
         self.check_live(stamp, now);
+        self.fire_due(stamp.os, now);
         self.deliver_input(input, text, stamp, now);
         self.take_asked(stamp, now);
+    }
+
+    /// Fire the long press when its deadline is at or before `at`: to its
+    /// target, then up its `POINTER` ancestors.
+    fn fire_due(&mut self, at: Instant, now: Instant) {
+        let Some(deadline) = self.next_deadline().filter(|&deadline| deadline <= at) else {
+            return;
+        };
+        let stamp = Stamp::at(deadline);
+        self.check_live(stamp, now);
+        let Some(gesture) = self.input.gesture.as_mut().filter(|g| g.long_at.is_some()) else {
+            return;
+        };
+        gesture.long_at = None;
+        gesture.longed = true;
+        let (target, button, at) = (gesture.target, gesture.button, gesture.at);
+        let out = self.bubble(target, &Event::LongPress { button, at }, stamp, now, true);
+        self.input.gesture_by = out.by.or(self.input.gesture_by);
+        self.settle(out, stamp, now);
     }
 
     /// The focus a handler took for its node, if that node is still
@@ -403,6 +523,7 @@ impl Phases {
         match *input {
             Input::Move { at, .. } => {
                 self.input.pointer = Some(at);
+                self.drag(at, stamp, now);
                 let out = self.pointer_event(&Event::Move { at }, at, stamp, now, false);
                 self.settle(out, stamp, now);
             }
@@ -414,6 +535,7 @@ impl Phases {
             } => {
                 self.input.pointer = Some(at);
                 let bit = button.bit();
+                let first = self.input.buttons == 0;
                 self.input.swallow &= !bit;
                 self.input.buttons |= bit;
                 let event = Event::Down {
@@ -425,6 +547,9 @@ impl Phases {
                 if self.input.press.is_none() {
                     self.input.press = out.target;
                     self.input.pressed_by = out.by;
+                }
+                if first {
+                    self.arm(button, at, out.target, stamp);
                 }
                 self.settle(out, stamp, now);
             }
@@ -460,6 +585,7 @@ impl Phases {
                 if self.input.buttons == 0 {
                     self.end_capture(stamp, now);
                 }
+                self.click(button, at, modifiers, stamp, now);
             }
             Input::Wheel { delta, phase, .. } => {
                 if let Some(at) = self.input.pointer {
@@ -571,8 +697,9 @@ impl Phases {
     }
 
     /// The press in progress ends without its up: [`Event::Cancel`] to the
-    /// captor, or else to the node that handled the press; the held
-    /// buttons' ups are swallowed.
+    /// captor, or else to the node that handled the press, and to the node
+    /// that handled its drag's start or long press; its gestures end, and
+    /// the held buttons' ups are swallowed.
     fn cancel(&mut self, stamp: Stamp, now: Instant) {
         // A captor that unmounted hears nothing: the node that handled the
         // press does.
@@ -582,13 +709,20 @@ impl Phases {
             .captor
             .filter(|&node| table.contains(node))
             .or(self.input.pressed_by);
-        if let Some(node) = to {
+        let also = self
+            .input
+            .gesture_by
+            .take()
+            .filter(|&node| Some(node) != to);
+        for node in [to, also].into_iter().flatten() {
             let hop = Hop {
                 node,
                 origin: self.origin_of(node),
             };
             self.deliver(hop, &Event::Cancel, stamp, now, false);
         }
+        self.input.gesture = None;
+        self.input.last_click = None;
         self.input.swallow |= self.input.buttons;
         self.input.buttons = 0;
         self.input.press = None;
@@ -642,6 +776,144 @@ impl Phases {
         }
     }
 
+    /// A press's first down on `target`: its click count, and its long
+    /// press armed when a node on the hover chain has `GESTURES`.
+    fn arm(&mut self, button: Button, at: Point, target: Option<NodeId>, stamp: Stamp) {
+        self.input.gesture_by = None;
+        self.input.gesture = target.map(|target| {
+            let count = self
+                .input
+                .last_click
+                .filter(|last| {
+                    last.target == target
+                        && last.button == button
+                        && stamp.os.saturating_duration_since(last.up) <= CLICK_GAP
+                        && !past_slop(last.at, at)
+                })
+                .map_or(1, |last| last.count + 1);
+            let table = &self.tree.table;
+            let gestures = |hop: &Hop| has(table, hop.node, NodeFlags::GESTURES);
+            let long = self.input.hover.iter().any(gestures);
+            Gesture {
+                button,
+                target,
+                at,
+                count,
+                long_at: long.then(|| stamp.os + LONG_PRESS),
+                dragging: false,
+                longed: false,
+            }
+        });
+    }
+
+    /// A move to `at` past the press's slop starts its drag: `DragStart`
+    /// to its target, then up its `POINTER` ancestors.
+    fn drag(&mut self, at: Point, stamp: Stamp, now: Instant) {
+        let Some(gesture) = self.input.gesture.as_mut() else {
+            return;
+        };
+        if gesture.dragging || !past_slop(gesture.at, at) {
+            return;
+        }
+        gesture.dragging = true;
+        gesture.long_at = None;
+        let (target, button, from) = (gesture.target, gesture.button, gesture.at);
+        let out = self.bubble(
+            target,
+            &Event::DragStart { button, from, at },
+            stamp,
+            now,
+            true,
+        );
+        self.input.gesture_by = out.by.or(self.input.gesture_by);
+        self.settle(out, stamp, now);
+    }
+
+    /// The up of the press's button at `at`: a click when the hover target
+    /// is the press's and it neither dragged nor long-pressed.
+    fn click(
+        &mut self,
+        button: Button,
+        at: Point,
+        modifiers: Modifiers,
+        stamp: Stamp,
+        now: Instant,
+    ) {
+        let Some(gesture) = self.input.gesture.filter(|g| g.button == button) else {
+            return;
+        };
+        self.input.gesture = None;
+        self.input.gesture_by = None;
+        self.input.last_click = None;
+        let target = gesture.target;
+        if gesture.dragging
+            || gesture.longed
+            || self.input.hover.last().map(|hop| hop.node) != Some(target)
+        {
+            return;
+        }
+        self.input.last_click = Some(LastClick {
+            target,
+            button,
+            at: gesture.at,
+            up: stamp.os,
+            count: gesture.count,
+        });
+        let count = gesture.count;
+        let event = Event::Click {
+            button,
+            at,
+            count,
+            modifiers,
+        };
+        self.bubble(target, &event, stamp, now, false);
+    }
+
+    /// `event` to `target`, then up its ancestors with `POINTER` until one
+    /// handles it (`down`: a handler may capture).
+    fn bubble(
+        &mut self,
+        target: NodeId,
+        event: &Event<'_>,
+        stamp: Stamp,
+        now: Instant,
+        down: bool,
+    ) -> Outcome {
+        fill_path(&self.tree, target, &mut self.input.path);
+        self.along(NodeFlags::POINTER, event, stamp, now, down)
+    }
+
+    /// `event` along the gesture path: to its first node, then to each
+    /// later one with `flag`, until one handles it.
+    fn along(
+        &mut self,
+        flag: NodeFlags,
+        event: &Event<'_>,
+        stamp: Stamp,
+        now: Instant,
+        down: bool,
+    ) -> Outcome {
+        let mut out = Outcome {
+            target: self.input.path.first().map(|hop| hop.node),
+            ..Outcome::default()
+        };
+        for i in 0..self.input.path.len() {
+            let hop = self.input.path[i];
+            if i > 0 && !has(&self.tree.table, hop.node, flag) {
+                continue;
+            }
+            let (handled, ask) = self.deliver(hop, event, stamp, now, down);
+            if ask == Ask::Capture {
+                out.capture = Some(hop.node);
+            }
+            if handled == Handled::Yes {
+                out.by = Some(hop.node);
+                break;
+            }
+        }
+        out
+    }
+
     /// Move the focus to `to`: `FocusLost` to the node that had it, then
     /// `FocusGained` to `to`.
     fn set_focus(&mut self, to: Option<NodeId>, stamp: Stamp, now: Instant) {
@@ -668,24 +940,9 @@ impl Phases {
         }
     }
 
-    /// Rebuild the focus path from `node`: it, then its ancestors, each at
-    /// its origin in the window (summed from the root down).
+    /// Rebuild the focus path from `node`.
     fn fill_focus_path(&mut self, node: NodeId) {
-        let Self { tree, input, .. } = self;
-        let path = &mut input.focus_path;
-        path.clear();
-        for id in tree.table.ancestors(node) {
-            let [x, y, ..] = tree.rects[id.index() as usize];
-            path.push(Hop {
-                node: id,
-                origin: Point::new(x, y),
-            });
-        }
-        let mut origin = Point::ZERO;
-        for hop in path.iter_mut().rev() {
-            origin = Point::new(origin.x + hop.origin.x, origin.y + hop.origin.y);
-            hop.origin = origin;
-        }
+        fill_path(&self.tree, node, &mut self.input.focus_path);
     }
 
     /// Re-test the hover chain at `at`: `Leave` to the nodes that left it,
@@ -733,16 +990,16 @@ impl Phases {
             return self.deliver(hop, event, stamp, now, false).0;
         };
         self.fill_focus_path(focus);
-        for i in 0..self.input.focus_path.len() {
-            let hop = self.input.focus_path[i];
-            if i > 0 && !has(&self.tree.table, hop.node, NodeFlags::KEYS) {
-                continue;
-            }
-            if self.deliver(hop, event, stamp, now, false).0 == Handled::Yes {
-                return Handled::Yes;
-            }
+        self.input.path.clone_from(&self.input.focus_path);
+        if self
+            .along(NodeFlags::KEYS, event, stamp, now, false)
+            .by
+            .is_some()
+        {
+            Handled::Yes
+        } else {
+            Handled::No
         }
-        Handled::No
     }
 
     /// The last root with `KEYS`.

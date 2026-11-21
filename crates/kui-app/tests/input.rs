@@ -1,7 +1,7 @@
 //! Input through a kui-core window: the host's events translated and
 //! coalesced, dispatched at the produce point, the paced park, the
-//! occluded rules, the hover re-test after the present, and the
-//! allocation floor of a steady move frame.
+//! occluded rules, the hover re-test after the present, the long press's
+//! one frame, and the allocation floor of a steady move frame.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -41,8 +41,8 @@ kui_core::state! {
     }
 }
 
-/// The root: it takes the pointer and keys. A move writes the spot it
-/// reads in Paint, a wheel adds to the sum; it logs every event when it
+/// The root: it takes the pointer and keys. A move or a long press writes
+/// the spot it reads in Paint, a wheel adds to the sum; it logs every event when it
 /// has a log, captures on a down when asked, and allocates in every
 /// handler when planted to. Its one child sits at `kid`.
 struct Board {
@@ -73,6 +73,11 @@ fn short(event: &Event<'_>) -> String {
         Event::Down { at, .. } => format!("down {} {}", at.x, at.y),
         Event::Up { at, .. } => format!("up {} {}", at.x, at.y),
         Event::Wheel { delta, .. } => format!("wheel {}", delta.y),
+        Event::Click { at, count, .. } => format!("click {} {} x{count}", at.x, at.y),
+        Event::DragStart { from, at, .. } => {
+            format!("drag {} {} to {} {}", from.x, from.y, at.x, at.y)
+        }
+        Event::LongPress { at, .. } => format!("long {} {}", at.x, at.y),
         Event::Enter => "enter".to_owned(),
         Event::Leave => "leave".to_owned(),
         Event::Cancel => "cancel".to_owned(),
@@ -104,7 +109,7 @@ impl Body for Board {
         }
         let st = self.st.expect("the spot");
         match *event {
-            Event::Move { at } => {
+            Event::Move { at } | Event::LongPress { at, .. } => {
                 cx.update(st, |spot, marks| spot.at.set(marks, (at.x, at.y)));
             }
             Event::Wheel { delta, .. } => {
@@ -523,6 +528,36 @@ fn a_shown_layout_frame_re_tests_the_hover_after_its_present() {
     assert_eq!(core.core.visits().hit_tests(), tests + 1);
     assert_eq!(core.next_wake(), ControlFlow::Break, "kept once");
     assert_eq!(core.core.visits().hit_tests(), tests + 1);
+}
+
+/// F-35: a press held under a `GESTURES` node asks, through `next_wake`,
+/// for the frame at its long press's deadline; that frame fires it and
+/// draws once, and leaves no wake. Control: without `GESTURES` the held
+/// press asks for nothing.
+#[test]
+fn a_long_press_draws_once_and_leaves_no_wake() {
+    for gestures in [true, false] {
+        let mut core = Core::new(None);
+        let root = core.core.root();
+        if gestures {
+            let flags = NodeFlags::from_bits(POINTER_KEYS.bits() | NodeFlags::GESTURES.bits());
+            core.core.lease().set_flags(root, flags).unwrap();
+        }
+        let down = core.now;
+        core.event(&button(true, 10.0, 10.0, down));
+        core.build();
+        if !gestures {
+            assert_eq!(core.next_wake(), ControlFlow::Break, "a plain held press");
+            continue;
+        }
+        let deadline = down + Duration::from_millis(500);
+        assert_eq!(core.next_wake(), ControlFlow::WaitUntil(deadline));
+        core.now = deadline;
+        assert!(core.build(), "the long press's frame draws");
+        assert_eq!(core.painted(), (10.0, 10.0));
+        assert_eq!(core.next_wake(), ControlFlow::Break, "no wake after it");
+        assert!(!core.build(), "and once");
+    }
 }
 
 /// A steady stream of moves, one a frame, allocates nothing: the queue,

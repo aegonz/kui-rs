@@ -369,6 +369,42 @@ pub enum Event<'a> {
         /// Its phase.
         phase: WheelPhase,
     },
+    /// A press went down and up on the node, within the slop (4 points),
+    /// with no long press: after the up. `count` is 1, or one more than
+    /// the last click's when this press went down within 500 ms of that
+    /// click's up and 4 points of its down, on the same node with the same
+    /// button (2 for a double click).
+    Click {
+        /// Which.
+        button: Button,
+        /// Where it went up.
+        at: Point,
+        /// The click count.
+        count: u32,
+        /// The modifiers held at the up.
+        modifiers: Modifiers,
+    },
+    /// The press that went down on the node moved past the slop (4
+    /// points): no click and no long press follow. The move that crossed
+    /// comes next. A handler may capture the pointer here
+    /// ([`crate::phase::EventCx::capture`]).
+    DragStart {
+        /// Which.
+        button: Button,
+        /// Where the press went down.
+        from: Point,
+        /// Where the pointer is now.
+        at: Point,
+    },
+    /// The press that went down on the node was held 500 ms within the
+    /// slop, under a node with [`crate::node::NodeFlags::GESTURES`]: no
+    /// click follows its up. A handler may capture the pointer here.
+    LongPress {
+        /// Which.
+        button: Button,
+        /// Where the press went down.
+        at: Point,
+    },
     /// The pointer came over the node.
     Enter,
     /// The pointer left the node, or the window.
@@ -426,6 +462,26 @@ impl Event<'_> {
                 at: at.relative_to(origin),
                 delta,
                 phase,
+            },
+            Self::Click {
+                button,
+                at,
+                count,
+                modifiers,
+            } => Self::Click {
+                button,
+                at: at.relative_to(origin),
+                count,
+                modifiers,
+            },
+            Self::DragStart { button, from, at } => Self::DragStart {
+                button,
+                from: from.relative_to(origin),
+                at: at.relative_to(origin),
+            },
+            Self::LongPress { button, at } => Self::LongPress {
+                button,
+                at: at.relative_to(origin),
             },
             other => other,
         }
