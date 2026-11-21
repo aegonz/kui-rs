@@ -832,30 +832,41 @@ mod tests {
     }
 
     /// The thread's and the process's CPU time read on macOS: the thread's
-    /// grows with its own work, the process's with another thread's too.
+    /// grows with its own work only, the process's with another thread's
+    /// too. Each thread spins until its own CPU time grew 5 ms, not for a
+    /// wall time: a loaded machine stretches the wall time a spin takes,
+    /// not its CPU time. A thread clock that read the process's time, or
+    /// the wall's, would put the other thread's spin, or the waits, in the
+    /// first thread's time, and fail the process bound.
     #[cfg(target_os = "macos")]
     #[test]
     fn the_cpu_times_grow_with_the_threads_work() {
-        fn spin(span: Duration) {
-            let start = Instant::now();
-            while start.elapsed() < span {
+        const SPIN: Duration = Duration::from_millis(5);
+        /// Spin until this thread's CPU time grew `SPIN`, or 10 s passed.
+        fn spin() -> Duration {
+            let from = thread_cpu_time().expect("a CPU time");
+            let give_up = Instant::now() + Duration::from_secs(10);
+            loop {
+                let grown = thread_cpu_time().expect("a CPU time") - from;
+                if grown >= SPIN || Instant::now() >= give_up {
+                    return grown;
+                }
                 std::hint::spin_loop();
             }
         }
         let (thread, process) = (thread_cpu_time(), process_cpu_time());
-        spin(Duration::from_millis(5));
-        std::thread::spawn(|| spin(Duration::from_millis(5)))
-            .join()
-            .expect("the spinner");
+        let own = spin();
+        let other = std::thread::spawn(spin).join().expect("the spinner");
+        assert!(own >= SPIN && other >= SPIN, "{own:?}, {other:?}");
         let spent = |before: Option<Duration>, after: Option<Duration>| {
             after.expect("a CPU time") - before.expect("a CPU time")
         };
         let thread = spent(thread, thread_cpu_time());
         let process = spent(process, process_cpu_time());
-        assert!(thread >= Duration::from_millis(3), "{thread:?}");
+        assert!(thread >= own, "{thread:?} against {own:?}");
         assert!(
-            process >= thread + Duration::from_millis(3),
-            "the other thread's work counts: {process:?} against {thread:?}"
+            process + Duration::from_millis(1) >= thread + other,
+            "the other thread's work counts: {process:?} against {thread:?} and {other:?}"
         );
     }
 }

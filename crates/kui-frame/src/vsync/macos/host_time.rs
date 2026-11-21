@@ -191,12 +191,24 @@ mod tests {
         assert_eq!(ticks_to_ns(7, 1, 0), 7);
     }
 
+    /// A host time read between two instants maps between them, give or
+    /// take 1 ms for the sample's own pairing. The test's reads are
+    /// bracketed, so a test thread descheduled between them (a loaded
+    /// machine) widens the bracket instead of failing the bound.
     #[test]
     fn a_sampled_clock_maps_host_now_to_instant_now() {
         let clock = HostClock::sample();
+        let before = Instant::now();
         let host = host_now_ns();
-        let now = Instant::now();
-        assert!(gap(clock.to_instant(host), now) < Duration::from_millis(1));
+        let after = Instant::now();
+        let mapped = clock.to_instant(host);
+        let slack = Duration::from_millis(1);
+        assert!(
+            mapped + slack > before && mapped < after + slack,
+            "{:?} off a {:?} bracket",
+            gap(mapped, before).max(gap(mapped, after)),
+            after - before
+        );
     }
 
     #[test]

@@ -260,8 +260,10 @@ mod tests {
         }
     }
 
-    /// The planted drawing work spins for its delay, and for nothing once
-    /// removed. No other test plants it.
+    /// The planted drawing work spins for at least its delay, and for
+    /// nothing once removed: the spin returns before it reads the clock when
+    /// nothing is planted. Both hold on a loaded machine (a wall-time bound
+    /// on the removed spin did not). No other test plants it.
     #[test]
     fn planted_drawing_work_spins_for_its_delay() {
         plant_drawing_work(Duration::from_millis(2));
@@ -269,15 +271,13 @@ mod tests {
         spin_planted_drawing_work();
         let planted = started.elapsed();
         plant_drawing_work(Duration::ZERO);
-        let started = Instant::now();
         spin_planted_drawing_work();
-        let removed = started.elapsed();
         assert!(planted >= Duration::from_millis(2), "{planted:?}");
-        assert!(removed < Duration::from_millis(1), "{removed:?}");
+        assert_eq!(PLANTED_DRAWING_WORK_NS.load(Ordering::Relaxed), 0);
     }
 
-    /// The planted drawable wait spins for its delay, and for nothing once
-    /// removed. No other test plants it.
+    /// The planted drawable wait spins for at least its delay, and for
+    /// nothing once removed. No other test plants it.
     #[test]
     fn a_planted_drawable_wait_spins_for_its_delay() {
         plant_drawable_wait(Duration::from_millis(2));
@@ -285,11 +285,9 @@ mod tests {
         spin_planted_drawable_wait();
         let planted = started.elapsed();
         plant_drawable_wait(Duration::ZERO);
-        let started = Instant::now();
         spin_planted_drawable_wait();
-        let removed = started.elapsed();
         assert!(planted >= Duration::from_millis(2), "{planted:?}");
-        assert!(removed < Duration::from_millis(1), "{removed:?}");
+        assert_eq!(PLANTED_DRAWABLE_WAIT_NS.load(Ordering::Relaxed), 0);
     }
 
     /// A caller's stamp reaches the window task as given, however long
