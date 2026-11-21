@@ -63,6 +63,8 @@ pub use order::{END_STEP, LabelChange, OrderStats};
 pub use reserve::{RecordReserve, ReserveTotals};
 pub use rows::{MAX_NODE_ROWS, NodeRows};
 
+use kui_records::PropId;
+
 use crate::handle::{Handle, Ids};
 use crate::slots::{At, ChildSlots, Links, NIL, Pos, Preorder};
 use rows::{RowAlloc, RowSpan};
@@ -165,7 +167,8 @@ impl NodeFlags {
     /// focused node.
     pub const KEYS: Self = Self(1 << 1);
     /// The node is in the overlay band: its Paint and Props demand is the
-    /// overlay class.
+    /// overlay class, and its segment draws in [`kui_records::Layer::Overlay`].
+    /// A node mounted under an overlay node is one too. Fixed at mount.
     pub const OVERLAY: Self = Self(1 << 2);
     /// The node takes pointer input: a hit inside its rect stops at it or
     /// in its subtree, whether or not it handles the event, so what lies
@@ -206,6 +209,17 @@ impl NodeFlags {
     /// [`Self::SCROLLS_X`], for a wheel whose dominant axis is the
     /// vertical.
     pub const SCROLLS_Y: Self = Self(1 << 7);
+    /// The node is a segment root: it owns an origin row, which carries
+    /// its offset from the root above it (every table root's carries the
+    /// device scale), and its records and those of its descendants up to
+    /// the next roots are in its units. Every table root is one. Fixed at
+    /// mount ([`SegmentSpec::root`]).
+    pub const ORIGIN: Self = Self(1 << 8);
+    /// The node declared a segment at mount ([`MountSpec::segment`]): it
+    /// paints. Fixed at mount.
+    pub const PAINTS: Self = Self(1 << 9);
+    /// The flags fixed at mount: [`NodeTable::set_flags`] keeps them.
+    pub const AT_MOUNT: Self = Self(Self::OVERLAY.0 | Self::ORIGIN.0 | Self::PAINTS.0);
 
     /// The bits `bits`.
     pub const fn from_bits(bits: u32) -> Self {
@@ -252,28 +266,57 @@ impl BitOrAssign for NodeFlags {
     }
 }
 
+/// A node's segment, declared at mount ([`MountSpec::segment`]): the unit
+/// its records are cut off, uploaded and drawn by. A node without one
+/// paints nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct SegmentSpec {
+    /// The segment draws in the overlay band ([`NodeFlags::OVERLAY`]). An
+    /// overlay node is a root.
+    pub overlay: bool,
+    /// The node is a segment root ([`NodeFlags::ORIGIN`]): it moves by one
+    /// row write. Containers whose children move on their own (scroll
+    /// content, virtual rows, grid items, overlays) and anything that moves
+    /// every frame (a crosshair, a drag preview) mount them as roots; a
+    /// node whose records are drawn with its own rows must be one, since
+    /// those rows hang from its origin row.
+    pub root: bool,
+}
+
 /// What a node is mounted with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MountSpec {
     /// Its kind.
     pub kind: NodeKind,
-    /// Its flags.
+    /// Its flags. [`NodeFlags::ORIGIN`] and [`NodeFlags::PAINTS`] come from
+    /// [`Self::segment`] and the node's place, not from here.
     pub flags: NodeFlags,
     /// The most records it may draw in a frame.
     pub reserve: RecordReserve,
     /// How many property rows it owns (at most [`MAX_NODE_ROWS`]).
     pub rows: u8,
+    /// Its segment, if it paints.
+    pub segment: Option<SegmentSpec>,
 }
 
 impl MountSpec {
-    /// A node of kind `kind` with no flags, no reserve and no rows.
+    /// A node of kind `kind` with no flags, no reserve, no rows and no
+    /// segment.
     pub const fn new(kind: NodeKind) -> Self {
         Self {
             kind,
             flags: NodeFlags::NONE,
             reserve: RecordReserve::NONE,
             rows: 0,
+            segment: None,
         }
+    }
+
+    /// This spec with segment `spec`: the node paints.
+    #[must_use]
+    pub const fn segment(mut self, spec: SegmentSpec) -> Self {
+        self.segment = Some(spec);
+        self
     }
 }
 
@@ -291,6 +334,8 @@ pub struct Unmounted {
     pub reserve: RecordReserve,
     /// Its rows, now free: their generations are the ones it wrote with.
     pub rows: NodeRows,
+    /// Its origin row, now free, when it was a segment root.
+    pub origin: Option<PropId>,
 }
 
 /// Why the table refused an operation. A refused operation changes
@@ -378,6 +423,8 @@ pub struct NodeTable {
     flags: Vec<NodeFlags>,
     reserve: Vec<RecordReserve>,
     rows: Vec<RowSpan>,
+    /// Each segment root's origin row: a one-row block, kept for life.
+    origin: Vec<RowSpan>,
     pub(crate) links: Links,
     /// Each node's draw-order label (`order`), 0 until it is labelled.
     label: Vec<u64>,
@@ -428,6 +475,7 @@ impl NodeTable {
             flags: Vec::new(),
             reserve: Vec::new(),
             rows: Vec::new(),
+            origin: Vec::new(),
             links: Links::new(),
             label: Vec::new(),
             pending: Vec::new(),
@@ -462,6 +510,7 @@ impl NodeTable {
             flags: Vec::with_capacity(nodes),
             reserve: Vec::with_capacity(nodes),
             rows: Vec::with_capacity(nodes),
+            origin: Vec::with_capacity(nodes),
             links: Links::with_capacity(nodes),
             label: Vec::with_capacity(nodes),
             pending: Vec::with_capacity(nodes),
@@ -474,6 +523,11 @@ impl NodeTable {
     /// siblings. O(1), or O(depth) for a `POINTER` node below a root (the
     /// nested-overlay check). It is unlabelled until the next
     /// [`NodeTable::label_pending`].
+    ///
+    /// Its fixed flags ([`NodeFlags::AT_MOUNT`]) are set here: a segment
+    /// gives [`NodeFlags::PAINTS`]; a table root, a segment root and an
+    /// overlay segment get [`NodeFlags::ORIGIN`] and an origin row; the
+    /// overlay flag comes from the spec, its segment or the parent.
     pub fn mount(
         &mut self,
         parent: Option<NodeId>,
@@ -491,13 +545,27 @@ impl NodeTable {
             }
         };
         let pos = self.resolve(parent, at)?;
-        if self.pointer_in_nested_overlay(parent, spec.flags) {
+        // The flags it takes, the overlay its segment or parent gives
+        // included.
+        let flags = self.mount_flags(parent, spec);
+        if self.pointer_in_nested_overlay(parent, flags) {
             return Err(NodeError::PointerInNestedOverlay);
         }
         if !self.ids.can_lease_below(self.max_slots) {
             return Err(NodeError::Full);
         }
         let rows = self.row_alloc.alloc(spec.rows)?;
+        let origin = if flags.contains(NodeFlags::ORIGIN) {
+            match self.row_alloc.alloc(1) {
+                Ok(origin) => origin,
+                Err(error) => {
+                    self.row_alloc.free(rows);
+                    return Err(error);
+                }
+            }
+        } else {
+            RowSpan::default()
+        };
         #[cfg(feature = "mutants")]
         self.planted_rows(rows);
         let Some(id) = self.ids.lease() else {
@@ -512,18 +580,20 @@ impl NodeTable {
             self.parent.push(parent);
             self.depth.push(depth);
             self.lanes.push(LaneBits::NONE);
-            self.flags.push(spec.flags);
+            self.flags.push(flags);
             self.reserve.push(spec.reserve);
             self.rows.push(rows);
+            self.origin.push(origin);
             self.label.push(order::UNLABELLED);
         } else {
             self.kind[i] = spec.kind;
             self.parent[i] = parent;
             self.depth[i] = depth;
             self.lanes[i] = LaneBits::NONE;
-            self.flags[i] = spec.flags;
+            self.flags[i] = flags;
             self.reserve[i] = spec.reserve;
             self.rows[i] = rows;
+            self.origin[i] = origin;
             self.label[i] = order::UNLABELLED;
         }
         self.links.reset(index);
@@ -696,25 +766,24 @@ impl NodeTable {
         Some(&mut self.lanes[index as usize])
     }
 
-    /// Replace `id`'s flags; returns the old ones. Refused, with the flags
-    /// kept, when the change would leave a `POINTER` node in a nested
-    /// overlay: `POINTER` on a node in one, as at mount; `OVERLAY` added to
-    /// a node below a plain root with a `POINTER` node below it; or
-    /// `OVERLAY` taken from a root with a `POINTER` node at or under a
-    /// nested `OVERLAY` node. A change that adds or removes `OVERLAY` walks
-    /// the node's subtree; any other walks at most to the root. The same
-    /// flags again change nothing and walk nothing: they were checked when
-    /// they were set, and an ancestor's `OVERLAY` change checks below it.
+    /// Replace `id`'s flags but the ones fixed at mount
+    /// ([`NodeFlags::AT_MOUNT`]), which it keeps whatever `flags` says;
+    /// returns the old ones. Changing a fixed flag is an unmount and a
+    /// mount. Refused, with the flags kept, when the change would leave a
+    /// `POINTER` node in a nested overlay, as at mount. `OVERLAY` is fixed
+    /// at mount, so the check walks at most to the root. The same flags
+    /// again change nothing and walk nothing: they were checked when they
+    /// were set.
     pub fn set_flags(&mut self, id: NodeId, flags: NodeFlags) -> Result<NodeFlags, NodeError> {
         let index = self.index_of(id).ok_or(NodeError::Stale)? as usize;
         let old = self.flags[index];
+        let fixed = NodeFlags::from_bits(old.bits() & NodeFlags::AT_MOUNT.bits());
+        let free = NodeFlags::from_bits(flags.bits() & !NodeFlags::AT_MOUNT.bits());
+        let flags = fixed | free;
         if old == flags {
             return Ok(old);
         }
-        if self.pointer_in_nested_overlay(self.parent[index], flags)
-            || (old.contains(NodeFlags::OVERLAY) != flags.contains(NodeFlags::OVERLAY)
-                && self.overlay_change_nests_pointer(id, flags))
-        {
+        if self.pointer_in_nested_overlay(self.parent[index], flags) {
             return Err(NodeError::PointerInNestedOverlay);
         }
         self.flags[index] = flags;
@@ -813,45 +882,28 @@ impl NodeTable {
         }
     }
 
-    /// Whether giving `id` `flags`, which add or remove `OVERLAY`, would put
-    /// a `POINTER` node already mounted below it in a nested overlay. Two
-    /// changes can: a node below a plain root that gains `OVERLAY` over a
-    /// `POINTER` node, and a root that loses it over a `POINTER` node at or
-    /// under a nested `OVERLAY` node. O(depth + the subtree).
-    fn overlay_change_nests_pointer(&self, id: NodeId, flags: NodeFlags) -> bool {
-        let has = |node: NodeId, flag| self.flags[node.index() as usize].contains(flag);
-        let Some(mut below) = self.preorder(id) else {
-            return false;
-        };
-        below.next();
-        let mut root = id.index() as usize;
-        while self.parent[root] != NIL {
-            root = self.parent[root] as usize;
+    /// The flags a node mounted under `parent` (`NIL` for a table root)
+    /// with `spec` takes.
+    fn mount_flags(&self, parent: u32, spec: MountSpec) -> NodeFlags {
+        let mut flags = NodeFlags::from_bits(
+            spec.flags.bits() & !(NodeFlags::ORIGIN.bits() | NodeFlags::PAINTS.bits()),
+        );
+        if parent != NIL && self.flags[parent as usize].contains(NodeFlags::OVERLAY) {
+            flags.insert(NodeFlags::OVERLAY);
         }
-        if root != id.index() as usize {
-            return flags.contains(NodeFlags::OVERLAY)
-                && !self.flags[root].contains(NodeFlags::OVERLAY)
-                && below.any(|node| has(node, NodeFlags::POINTER));
+        if parent == NIL {
+            flags.insert(NodeFlags::ORIGIN);
         }
-        if flags.contains(NodeFlags::OVERLAY) {
-            return false;
-        }
-        // The root turns plain. The depth of the `OVERLAY` node the walk is
-        // under, if any: a node no deeper than it is past its subtree.
-        let mut overlay: Option<u16> = None;
-        for node in below {
-            let depth = self.depth[node.index() as usize];
-            if overlay.is_some_and(|at| depth <= at) {
-                overlay = None;
+        if let Some(segment) = spec.segment {
+            flags.insert(NodeFlags::PAINTS);
+            if segment.overlay {
+                flags.insert(NodeFlags::OVERLAY | NodeFlags::ORIGIN);
             }
-            if overlay.is_none() && has(node, NodeFlags::OVERLAY) {
-                overlay = Some(depth);
-            }
-            if overlay.is_some() && has(node, NodeFlags::POINTER) {
-                return true;
+            if segment.root {
+                flags.insert(NodeFlags::ORIGIN);
             }
         }
-        false
+        flags
     }
 
     /// `id`'s index when it is mounted.
@@ -901,15 +953,19 @@ impl NodeTable {
             .live_at(index)
             .expect("an unmount frees only mounted nodes");
         let span = self.rows[i];
+        let origin = self.origin[i];
         let gone = Unmounted {
             id,
             kind: self.kind[i],
             flags: self.flags[i],
             reserve: self.reserve[i],
             rows: self.row_alloc.rows(span),
+            origin: self.row_alloc.rows(origin).get(0),
         };
         self.row_alloc.free(span);
+        self.row_alloc.free(origin);
         self.rows[i] = RowSpan::default();
+        self.origin[i] = RowSpan::default();
         self.totals.sub(gone.reserve);
         self.ids.release(id);
         gone
@@ -1091,6 +1147,14 @@ impl<'a> NodeRef<'a> {
         self.table
             .row_alloc
             .rows(self.table.rows[self.index as usize])
+    }
+
+    /// Its origin row, when it is a segment root ([`NodeFlags::ORIGIN`]).
+    pub fn origin_row(self) -> Option<PropId> {
+        self.table
+            .row_alloc
+            .rows(self.table.origin[self.index as usize])
+            .get(0)
     }
 
     /// Its children, in order.

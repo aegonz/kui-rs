@@ -839,19 +839,15 @@ impl Tree {
         Ok(old)
     }
 
-    /// Replace `node`'s flags: an `OVERLAY` change re-sorts the overlay
-    /// edges, and a change to what a hit test finds is a restructure.
-    fn set_flags(
-        &mut self,
-        edges: &mut Edges,
-        node: NodeId,
-        flags: NodeFlags,
-    ) -> Result<NodeFlags, NodeError> {
+    /// Replace `node`'s flags but the ones fixed at mount
+    /// ([`NodeFlags::AT_MOUNT`], `OVERLAY` among them, so the overlay
+    /// edges keep their order): a change to what a hit test finds is a
+    /// restructure.
+    fn set_flags(&mut self, node: NodeId, flags: NodeFlags) -> Result<NodeFlags, NodeError> {
         let old = self.table.set_flags(node, flags)?;
-        if old.contains(NodeFlags::OVERLAY) != flags.contains(NodeFlags::OVERLAY) {
-            edges.reflag(&self.table, node);
-        }
-        if hit_flags_changed(old, flags) {
+        // Compare with what the node holds now, its fixed flags kept.
+        let new = self.table.node(node).map_or(old, |node| node.flags());
+        if hit_flags_changed(old, new) {
             self.restructures += 1;
         }
         Ok(old)
@@ -2386,14 +2382,15 @@ impl Lease<'_> {
         self.phases.ask_focus(to);
     }
 
-    /// Replace `node`'s flags.
+    /// Replace `node`'s flags but the ones fixed at mount
+    /// ([`NodeFlags::AT_MOUNT`]).
     ///
     /// # Errors
     ///
     /// As [`NodeTable::set_flags`].
     pub fn set_flags(&mut self, node: NodeId, flags: NodeFlags) -> Result<NodeFlags, NodeError> {
         let phases = &mut *self.phases;
-        phases.tree.set_flags(&mut phases.edges, node, flags)
+        phases.tree.set_flags(node, flags)
     }
 
     /// Mark `lanes` of `node` to run next frame.

@@ -15,8 +15,11 @@
 //!   every id it reports is stale.
 //!
 //! Every 50 operations the whole tree is compared with the model: roots,
-//! each node's children in order, parent, depth, header fields, rows
-//! (distinct row ids, all inside the row space), reserve totals, and tree
+//! each node's children in order, parent, depth, header fields (the flags
+//! fixed at mount as the model derives them: ORIGIN for a table root, a
+//! segment root or an overlay segment, PAINTS for a segment, OVERLAY
+//! inherited), rows and origin rows (distinct row ids, all inside the row
+//! space; an origin row exactly when ORIGIN), reserve totals, and tree
 //! order from every root.
 //!
 //! Draw-order labels are given at random points (about one operation in
@@ -28,10 +31,10 @@ use std::collections::{HashMap, HashSet};
 
 use kui_core::node::{
     MountSpec, NodeError, NodeFlags, NodeId, NodeKind, NodeRows, NodeTable, RecordReserve,
-    ReserveTotals,
+    ReserveTotals, SegmentSpec,
 };
 use kui_core::slots::At;
-use kui_records::KindId;
+use kui_records::{KindId, PropId};
 
 /// Mounts and unmounts together; moves and header writes come on top.
 const MOUNTS_AND_UNMOUNTS: usize = 100_000;
@@ -64,6 +67,8 @@ struct Model {
     parent: Option<NodeId>,
     children: Vec<NodeId>,
     spec: MountSpec,
+    /// The node's flags: the spec's, as the mount fixes them.
+    flags: NodeFlags,
 }
 
 #[derive(Default)]
@@ -83,7 +88,31 @@ impl Tree {
         }
     }
 
+    /// The flags a node mounted under `parent` with `spec` takes.
+    fn mount_flags(&self, parent: Option<NodeId>, spec: MountSpec) -> NodeFlags {
+        let free = NodeFlags::from_bits(spec.flags.bits() & !NodeFlags::AT_MOUNT.bits());
+        let overlay = spec.flags.contains(NodeFlags::OVERLAY)
+            || spec.segment.is_some_and(|segment| segment.overlay)
+            || parent.is_some_and(|p| self.nodes[&p].flags.contains(NodeFlags::OVERLAY));
+        let origin = parent.is_none()
+            || spec
+                .segment
+                .is_some_and(|segment| segment.root || segment.overlay);
+        let mut flags = free;
+        for (on, flag) in [
+            (overlay, NodeFlags::OVERLAY),
+            (origin, NodeFlags::ORIGIN),
+            (spec.segment.is_some(), NodeFlags::PAINTS),
+        ] {
+            if on {
+                flags.insert(flag);
+            }
+        }
+        flags
+    }
+
     fn add(&mut self, id: NodeId, parent: Option<NodeId>, at: usize, spec: MountSpec) {
+        let flags = self.mount_flags(parent, spec);
         self.siblings(parent).insert(at, id);
         self.nodes.insert(
             id,
@@ -91,6 +120,7 @@ impl Tree {
                 parent,
                 children: Vec::new(),
                 spec,
+                flags,
             },
         );
         self.place.insert(id, self.live.len());
@@ -172,21 +202,23 @@ impl Bounds {
     /// Rows just handed out: each reused index must carry a generation
     /// above its last owner's.
     fn rows_handed_out(&mut self, rows: NodeRows) {
-        for row in rows.iter() {
-            let index = row.index() as usize;
-            if index >= self.last_row_generation.len() {
-                self.last_row_generation.resize(index + 1, 0);
-            }
-            let last = self.last_row_generation[index];
-            if last != 0 {
-                assert!(
-                    row.generation() > last,
-                    "row {row:?} after generation {last}"
-                );
-                self.row_reuses += 1;
-            }
-            self.last_row_generation[index] = row.generation();
+        rows.iter().for_each(|row| self.row_handed_out(row));
+    }
+
+    fn row_handed_out(&mut self, row: PropId) {
+        let index = row.index() as usize;
+        if index >= self.last_row_generation.len() {
+            self.last_row_generation.resize(index + 1, 0);
         }
+        let last = self.last_row_generation[index];
+        if last != 0 {
+            assert!(
+                row.generation() > last,
+                "row {row:?} after generation {last}"
+            );
+            self.row_reuses += 1;
+        }
+        self.last_row_generation[index] = row.generation();
     }
 
     fn block_added(&mut self, len: u8) {
@@ -250,14 +282,25 @@ fn random_spec(rng: &mut Rng) -> MountSpec {
     if rng.chance(20) {
         flags |= NodeFlags::KEYS;
     }
+    // Fixed bits named in the flags: dropped at mount, kept by set_flags.
+    for flag in [NodeFlags::OVERLAY, NodeFlags::ORIGIN, NodeFlags::PAINTS] {
+        if rng.chance(5) {
+            flags |= flag;
+        }
+    }
     let reserve = RecordReserve::NONE
         .records(KindId::Quad, rng.below(8) as u32)
         .glyph_run(rng.below(32) as u32);
+    let segment = rng.chance(40).then(|| SegmentSpec {
+        overlay: rng.chance(5),
+        root: rng.chance(30),
+    });
     MountSpec {
         kind: NodeKind::new(rng.below(16) as u16),
         flags,
         reserve,
         rows,
+        segment,
     }
 }
 
@@ -322,7 +365,7 @@ fn full_check(t: &NodeTable, tree: &Tree, bounds: &Bounds, rng: &mut Rng) {
         assert_eq!(node.parent(), model.parent, "parent of {id:?}");
         assert_eq!(node.depth(), tree.depth(id), "depth of {id:?}");
         assert_eq!(node.kind(), model.spec.kind);
-        assert_eq!(node.flags(), model.spec.flags);
+        assert_eq!(node.flags(), model.flags, "flags of {id:?}");
         assert_eq!(node.reserve(), model.spec.reserve);
         let children: Vec<_> = node.children().iter().collect();
         assert_eq!(children, model.children, "children of {id:?}");
@@ -334,7 +377,13 @@ fn full_check(t: &NodeTable, tree: &Tree, bounds: &Bounds, rng: &mut Rng) {
         assert_eq!(node.children().len(), model.children.len());
         let rows = node.rows();
         assert_eq!(rows.len(), model.spec.rows as usize);
-        for row in rows.iter() {
+        let origin = node.origin_row();
+        assert_eq!(
+            origin.is_some(),
+            model.flags.contains(NodeFlags::ORIGIN),
+            "origin row of {id:?}"
+        );
+        for row in rows.iter().chain(origin) {
             assert!(row.index() < t.row_slots(), "row inside the row space");
             assert!(
                 row_ids.insert(row.index()),
@@ -390,6 +439,10 @@ fn mount_one(t: &mut NodeTable, tree: &mut Tree, bounds: &mut Bounds, rng: &mut 
     bounds.highest_generation = bounds.highest_generation.max(id.generation());
     bounds.block_added(spec.rows);
     bounds.rows_handed_out(t.node(id).unwrap().rows());
+    if let Some(origin) = t.node(id).unwrap().origin_row() {
+        bounds.block_added(1);
+        bounds.row_handed_out(origin);
+    }
     tree.add(id, parent, model_at, spec);
 }
 
@@ -402,6 +455,13 @@ fn unmount_one(t: &mut NodeTable, tree: &mut Tree, bounds: &mut Bounds, rng: &mu
             got.push(gone.id);
             assert_eq!(gone.rows.len(), gone.rows.iter().count());
             bounds.block_freed(gone.rows.len() as u8);
+            assert_eq!(
+                gone.origin.is_some(),
+                gone.flags.contains(NodeFlags::ORIGIN)
+            );
+            if gone.origin.is_some() {
+                bounds.block_freed(1);
+            }
         })
         .expect("unmount");
     assert_eq!(got, want, "the subtree, children first");
@@ -437,11 +497,14 @@ fn move_one(t: &mut NodeTable, tree: &mut Tree, rng: &mut Rng) {
 fn rewrite_one(t: &mut NodeTable, tree: &mut Tree, bounds: &mut Bounds, rng: &mut Rng) {
     let id = tree.live[rng.below(tree.live.len())];
     let fresh = random_spec(rng);
-    let model = &mut tree.nodes.get_mut(&id).unwrap().spec;
+    let node = tree.nodes.get_mut(&id).unwrap();
+    let model = &mut node.spec;
     match rng.below(3) {
         0 => {
-            assert_eq!(t.set_flags(id, fresh.flags), Ok(model.flags));
-            model.flags = fresh.flags;
+            assert_eq!(t.set_flags(id, fresh.flags), Ok(node.flags));
+            let fixed = node.flags.bits() & NodeFlags::AT_MOUNT.bits();
+            let free = fresh.flags.bits() & !NodeFlags::AT_MOUNT.bits();
+            node.flags = NodeFlags::from_bits(fixed | free);
         }
         1 => {
             assert_eq!(t.set_reserve(id, fresh.reserve), Ok(model.reserve));

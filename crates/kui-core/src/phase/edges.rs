@@ -38,10 +38,10 @@
 //! [`MEMO`] and the memo's handle in the node's place, so they are pruned
 //! by the memo slot's liveness, not the node table's. A per-source column
 //! names a source's memo span. A memo reader's summary bit is the memo's
-//! own summary, its readers' lanes: when a memo's summary gains a bit
-//! (a reader in a new lane commits, or an overlay flag changes), the bit
-//! is pushed down its forward list, through chains (`push_down`), so a
-//! source's summary never lacks a lane a memo above it is read in.
+//! own summary, its readers' lanes: when a memo's summary gains a bit (a
+//! reader in a new lane commits), the bit is pushed down its forward list,
+//! through chains (`push_down`), so a source's summary never lacks a lane
+//! a memo above it is read in.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -406,26 +406,6 @@ impl Edges {
         }
         self.push = stack;
         written
-    }
-
-    /// `node`'s flags changed: add its summary bits, as the flags now give
-    /// them, to each source it reads (the old bits stay until a walk), and
-    /// push a memo's gain down its reads.
-    pub(crate) fn reflag(&mut self, table: &NodeTable, node: NodeId) {
-        let Some(&head) = self.head_of.get(node.index() as usize) else {
-            return;
-        };
-        if head == NONE {
-            return;
-        }
-        for lane in 0..LANES {
-            let bit = summary_bit(table, node, lane as u8);
-            let span = self.heads[head as usize][lane];
-            for n in 0..span.len {
-                let src = self.fwd.items[(span.start + n) as usize].src;
-                self.add_bit(src, bit);
-            }
-        }
     }
 
     /// The lanes reading `src`, as of its last walk or later.
