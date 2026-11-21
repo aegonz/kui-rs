@@ -88,9 +88,10 @@ pub(crate) struct LayeringInput<'a> {
     /// The footprints vacated since [`Store::layered`]; `None` when more
     /// were vacated than the list holds (the layering starts over).
     pub(crate) vacated: Option<&'a [Vacated]>,
-    /// The painter entries of runs whose shape changed in place since
-    /// then; `None` when more did than the list holds.
-    pub(crate) reshaped: Option<&'a [u32]>,
+    /// The painter entries (ranges, one a segment) of runs whose shape
+    /// changed in place since then; `None` when more segments did than
+    /// the list holds.
+    pub(crate) reshaped: Option<&'a [(u32, u32)]>,
     /// A run's shape changed or a footprint was vacated since then.
     pub(crate) geometry: bool,
 }
@@ -334,12 +335,14 @@ pub(crate) struct Store {
     /// it the layering starts over.
     vacated: Vec<Vacated>,
     vacated_overflow: bool,
-    /// The painter entries of runs whose shape changed in place (their
-    /// segment kept its runs and its place) since the layering last ran:
-    /// the layering computes those footprints alone. Reserved at a
-    /// sixteenth of the runs; past it, `reshaped_overflow`, and the
-    /// layering walks every entry.
-    reshaped: Vec<u32>,
+    /// The painter entries, as ranges (`start..end`), of the segments
+    /// whose runs changed shape in place (the segment kept its runs and
+    /// its place) since the layering last ran: the layering computes
+    /// those runs' footprints alone. One range a segment, so a frame that
+    /// re-records every segment checks the reserve once a segment.
+    /// Reserved at a sixteenth of the runs; past it, `reshaped_overflow`,
+    /// and the layering walks every entry.
+    reshaped: Vec<(u32, u32)>,
     reshaped_overflow: bool,
     /// A run's shape changed, or a footprint was vacated, since the
     /// layering last ran.
@@ -632,6 +635,7 @@ impl Store {
         }
         let (mut stale, mut regroup) = (false, false);
         let mut readdress = !same_len || moved;
+        let mut reshaped = false;
         // The segment's first painter entry: its runs' entries follow in
         // order while it keeps its runs and its place.
         let first_entry = self.table.rows()[index].painter;
@@ -656,11 +660,12 @@ impl Store {
             } else {
                 if same_len && !moved {
                     // A kept slot: what it overlapped is checked. A new row
-                    // may put it in another container's group, and a run
-                    // that becomes an effect barrier, or stops being one,
-                    // leaves its group or joins one.
-                    regroup |= slot.row != new.row
-                        || (slot.kind == KindId::Effect) != (new.kind == KindId::Effect);
+                    // may put it in another container's group; a run that
+                    // becomes an effect barrier, or stops being one, leaves
+                    // its group or joins one; and a new kind moves the run
+                    // to another slot of its group's profile, which the
+                    // layering then computes whole.
+                    regroup |= slot.row != new.row || slot.kind != new.kind;
                     if slot.container != NO_CONTAINER {
                         if self.vacated.len() < self.vacated.capacity() {
                             self.vacated.push((slot.container, slot.foot));
@@ -668,16 +673,19 @@ impl Store {
                             self.vacated_overflow = true;
                         }
                     }
-                    if self.reshaped.len() < self.reshaped.capacity() {
-                        self.reshaped.push(first_entry + at as u32);
-                    } else {
-                        self.reshaped_overflow = true;
-                    }
+                    reshaped = true;
                 }
                 *slot = new;
                 stale = true;
             }
             at += 1;
+        }
+        if reshaped {
+            if self.reshaped.len() < self.reshaped.capacity() {
+                self.reshaped.push((first_entry, first_entry + at as u32));
+            } else {
+                self.reshaped_overflow = true;
+            }
         }
         self.geometry_dirty |= stale;
         self.regroup_since |= regroup;
