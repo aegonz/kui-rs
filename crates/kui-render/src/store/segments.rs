@@ -83,7 +83,8 @@ impl RunInfo {
             && self.pad == other.pad
             && self.kind == other.kind
             && self.flags == other.flags
-            && (self.flags != Run::SNAPPED_PLAIN || (self.count == 1) == (other.count == 1))
+            && (self.flags & (Run::SNAPPED_PLAIN | Run::WIDE) != Run::SNAPPED_PLAIN
+                || (self.count == 1) == (other.count == 1))
     }
 }
 
