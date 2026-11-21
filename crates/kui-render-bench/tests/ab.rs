@@ -60,6 +60,7 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          core/rows_1k_none\ncore/rows_1k_1pct\ncore/rows_1k_all\ncore/rows_4k_none\n\
          core/rows_4k_1pct\ncore/rows_4k_all\n\
          core/layout_leaf_1k\ncore/layout_resize_1k\n\
+         core/pointer_1k\ncore/hit_100k\ncore/hit_100k_append\n\
          render/rrect_tick\nrender/lines_tick\nrender/quads_145k_churn\nrender/list_2k_scroll\n\
          render/list_2k_resize\nrender/list_2k_move\nrender/list_2k_reshape\n\
          render/list_flush_2k_resize\n"
@@ -84,6 +85,46 @@ fn the_binary_lists_and_measures_the_render_workloads() {
         .output()
         .unwrap();
     assert_eq!(none.status.code(), Some(2), "{none:?}");
+}
+
+/// The hit-test workloads, measured through the binary as the gate does:
+/// warm, a pointer move's dispatch, frame and re-test allocate nothing,
+/// and so does a tape's mount and the index's extension.
+#[test]
+fn the_hit_workloads_allocate_nothing_once_warm() {
+    let exe = env!("CARGO_BIN_EXE_kui-render-bench");
+    let output = Command::new(exe)
+        .args([
+            "ab",
+            "run",
+            "--workload",
+            "core/pointer_1k",
+            "--workload",
+            "core/hit_",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let runs: Vec<WorkloadRun> = serde_json::from_slice(&output.stdout).unwrap();
+    let measured: Vec<&str> = runs.iter().map(|run| run.workload.as_str()).collect();
+    assert_eq!(
+        measured,
+        ["core/pointer_1k", "core/hit_100k", "core/hit_100k_append"]
+    );
+    for run in &runs {
+        let frames = if run.workload == "core/hit_100k_append" {
+            240
+        } else {
+            2_400
+        };
+        assert_eq!((run.frames, run.published), (frames, frames), "{run:?}");
+        assert!(!run.advisory && run.thread_instructions > 0, "{run:?}");
+        assert_eq!((run.allocs, run.alloc_bytes), (0, 0), "{run:?}");
+    }
 }
 
 /// The host's workloads, measured as the gate measures them (a child of the
