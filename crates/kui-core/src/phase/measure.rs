@@ -8,6 +8,9 @@
 //! run is a nested call with its own log level, so `Rd::record` is the
 //! same in every lane; its read list is committed after the outermost run
 //! returns, from a deferred buffer, since every level borrows the edges.
+//!
+//! Nested runs take the calling thread's stack, so a thread that lays out
+//! needs a stack sized for [`MAX_NESTING`] levels (F-169).
 
 use super::cx::{Log, MeasureCx, Queue, Rd};
 use super::edges::Edges;
@@ -18,11 +21,12 @@ use crate::layout::{Constraints, Size, fit};
 use crate::node::{LaneBits, NodeId, NodeTable};
 use crate::visits::Visits;
 
-/// Runs nest at most this deep, on the UI thread's stack: a level is a few
-/// native frames, measured at about 0.7 KB in a release build and 2.4 KB
-/// in an unoptimized one, so the cap takes about 0.7 MB and 2.5 MB. The
-/// UI thread is the main thread (8 MB on macOS); an unoptimized build on
-/// a thread of Rust's default 2 MB overflows before the cap's panic.
+/// Runs nest at most this deep, on the stack of the thread that lays out:
+/// a level is a few native frames, measured at about 0.7 KB in a release
+/// build and 2.4 KB in a dev build, so the cap takes about 0.7 MB and
+/// 2.5 MB. A thread spawned with Rust's default 2 MB stack would overflow
+/// in a dev build before the cap's panic, so every thread KUI spawns to
+/// lay out is given an explicit 8 MB stack from a named constant (F-169).
 pub(crate) const MAX_NESTING: usize = 1024;
 
 /// A planted layout bug, for the incremental oracle's tests
