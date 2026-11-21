@@ -89,11 +89,13 @@ struct Ids {
 }
 
 /// A several-window cell's subscription that ended in this window: its id
-/// here, and the cell's slot to release (see `marks`).
+/// here, the cell's slot to release, and the slot's epoch at the drop (see
+/// `marks`).
 pub(crate) struct Retired {
     pub(crate) id: CellId,
     pub(crate) slots: Arc<Slots>,
     pub(crate) slot: usize,
+    pub(crate) epoch: u32,
 }
 
 impl Changes {
@@ -156,14 +158,22 @@ impl Changes {
     /// The set's row table is gone: release every subscription that ended
     /// waiting for its drain, and from now on release them at once.
     pub(crate) fn detach_rows(&self) {
-        let mut ids = self.ids();
-        ids.has_rows = false;
-        let retired = std::mem::take(&mut ids.retired);
+        let retired = {
+            let mut ids = self.ids();
+            ids.has_rows = false;
+            std::mem::take(&mut ids.retired)
+        };
         for retired in retired {
-            if retired.slots.release(retired.slot) {
-                self.free_locked(&mut ids, retired.id);
-            }
+            self.release(&retired);
         }
+    }
+
+    /// Release `retired`'s slot and free its id, if no revival came since
+    /// (the cell's lock, then the ids lock).
+    fn release(&self, retired: &Retired) {
+        retired.slots.release(retired.slot, retired.epoch, || {
+            self.free_locked(&mut self.ids(), retired.id);
+        });
     }
 
     /// Whether `self` and `other` are one set.
@@ -197,15 +207,16 @@ impl Changes {
             // the memory model, but loom 0.7 let the swap read past it and
             // lose the flag (the reclaim model); two RMWs it orders exactly.
             self.inner.retiring.fetch_or(true, Ordering::Release);
-        } else if retired.slots.release(retired.slot) {
+        } else if retired.slots.release_dropped(retired.slot) {
+            // The caller, the last drop, holds the cell's lock.
             self.free_locked(&mut ids, retired.id);
         }
     }
 
     /// The drain's retire pass: for each ended subscription, `release_row`
     /// (its row's claim), then its slot's release, and its id freed if the
-    /// slot was not revived meanwhile. `scratch` is reused. With nothing
-    /// retired it reads one flag.
+    /// slot was not revived since the drop. `scratch` is reused. With
+    /// nothing retired it reads one flag.
     #[inline]
     pub(crate) fn drain_retired(
         &self,
@@ -233,11 +244,8 @@ impl Changes {
         for retired in scratch.iter() {
             release_row(retired);
         }
-        let mut ids = self.ids();
         for retired in scratch.drain(..) {
-            if retired.slots.release(retired.slot) {
-                self.free_locked(&mut ids, retired.id);
-            }
+            self.release(&retired);
         }
     }
 
@@ -248,10 +256,14 @@ impl Changes {
         ids.free.push(id.0);
     }
 
-    /// The ids on the free list, for the loom models' double-free check.
-    #[cfg(all(test, loom))]
-    pub(crate) fn free_ids(&self) -> Vec<u32> {
-        self.ids().free.clone()
+    /// The ids on the free list, sorted, and how many ids were ever made:
+    /// for the double-free checks.
+    #[cfg(test)]
+    pub(crate) fn free_ids(&self) -> (Vec<u32>, u32) {
+        let ids = self.ids();
+        let mut free = ids.free.clone();
+        free.sort_unstable();
+        (free, ids.next)
     }
 
     /// How many cells the set can hold at once.

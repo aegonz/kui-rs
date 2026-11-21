@@ -547,14 +547,61 @@ fn a_reclaimed_slot_is_never_rewritten_under_the_writer() {
         if b.is_changed() {
             frame(&b);
         }
-        let mut free = b.free_ids();
+        let (mut free, made) = b.free_ids();
         let ids = free.len();
-        free.sort_unstable();
         free.dedup();
         assert_eq!(free.len(), ids, "an id was freed twice");
-        assert_eq!(ids, 1, "B's one id is free");
+        assert_eq!((ids, made), (1, 1), "B's one id is free");
         if in_c.is_err() {
             assert!(cell.subscribe(&c).is_ok(), "the released slot is reclaimed");
         }
+    });
+}
+
+/// A revival across B's drain: B's last handle drops on another thread,
+/// which then subscribes B again (reviving the slot with its id, or taking
+/// a new one once the drain released it) and drops that too, while the UI
+/// thread runs B's frame. Then window C subscribes (reclaiming the slot if
+/// it is released) and drops at once, and B and C each run a frame. A
+/// retire entry from before the revival must release nothing: no id is
+/// freed twice, every id B and C took is free, and C can subscribe again.
+#[test]
+fn a_revival_across_the_drain_never_frees_an_id_twice() {
+    loom::model(|| {
+        let (a, _) = counted_changes();
+        let (b, _) = counted_changes();
+        let (c, _) = counted_changes();
+        assert!(b.attach_rows() && c.attach_rows(), "B and C have drains");
+        let (cell, _tx) = Latest::with_windows(&a, 2, 0_u64);
+        let in_b = cell.subscribe(&b).expect("a free slot");
+        let (again, b_there) = (cell.clone(), b.clone());
+        let dropper = thread::spawn(move || {
+            drop(in_b);
+            drop(again.subscribe(&b_there));
+        });
+        // As `Rows::take`: the drain only after a take that took a change.
+        let frame = |window: &Changes| {
+            if window.is_changed() && window.take(|_| {}) {
+                window.drain_retired(&mut Vec::new(), |_| {});
+            }
+        };
+        frame(&b);
+        dropper.join().expect("dropper");
+        drop(cell.subscribe(&c));
+        frame(&b);
+        frame(&c);
+        for (window, name) in [(&b, "B"), (&c, "C")] {
+            let (mut free, made) = window.free_ids();
+            let ids = free.len();
+            free.dedup();
+            assert_eq!(free.len(), ids, "{name}: an id was freed twice");
+            assert_eq!(ids, made as usize, "{name}: an id it took is not free");
+        }
+        // A retire entry left in a list would keep its window alive through
+        // the slot's mark (loom reports the leak), so C drains its last.
+        let again = cell.subscribe(&c);
+        assert!(again.is_ok(), "the slot is released");
+        drop(again);
+        frame(&c);
     });
 }
