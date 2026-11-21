@@ -2890,6 +2890,53 @@ mod tests {
         );
     }
 
+    /// The bound counts moves in a row of held drawables. An overrun ends
+    /// the run (its drawable was free when asked for, so the hold is over)
+    /// and the count starts again: held, held, overrun, held, held, held
+    /// moves, moves, calls late, moves, moves, and keeps the last plan, so
+    /// four moves in six frames is the intended outcome.
+    #[test]
+    fn an_overrun_ends_a_run_of_moves() {
+        let mut pacer = Pacer::new();
+        pacer.follow(LG);
+        let late = PACED_CALL_SLACK_NS + 1;
+        let mut now = BASE;
+        let mut moved = Vec::new();
+        for (frame, held) in [true, true, false, true, true, true]
+            .into_iter()
+            .enumerate()
+        {
+            let start = loop {
+                match pacer.decide(now, WORK) {
+                    PaceDecision::Start(start) => break start,
+                    PaceDecision::WaitUntil(at) => now = at,
+                    other => panic!("frame {frame}: {other:?}"),
+                }
+            };
+            let acquired = start.call_ns + late;
+            let wait = if held {
+                HELD_DRAWABLE_WAIT_NS + 1
+            } else {
+                HELD_DRAWABLE_WAIT_NS
+            };
+            let plan = pacer.on_acquired(acquired - wait, acquired);
+            moved.push(plan.is_some());
+            let called = plan.map_or(acquired, |plan| plan.call_ns);
+            pacer.on_present_called(frame as u64 + 1, called);
+            now = called + MS;
+        }
+        assert_eq!(moved, [true, true, false, true, true, false]);
+        let counts = pacer.counts();
+        assert_eq!(
+            (
+                counts.acquire_moves,
+                counts.acquire_overruns,
+                counts.acquire_kept
+            ),
+            (4, 1, 1)
+        );
+    }
+
     /// The host's wait spins at most a quarter of a millisecond: the link
     /// thread's spin tail does, and a call later than that is a cost miss.
     #[test]
