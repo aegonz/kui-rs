@@ -296,8 +296,9 @@ pub struct FrameReport {
     pub layer_writes: u32,
     /// Entries the layering walked in passes over a whole group or the
     /// whole painter list (footprints, offsets, a group's profile, the
-    /// absolute layers): 0 on a frame that layered only what changed, and
-    /// the measure of a frame's cost that grows with the scene.
+    /// absolute layers): the measure of a frame's cost that grows with the
+    /// scene. Small on a frame layered from what changed: only the groups
+    /// it layered whole, such as a group of a few entries with a seed.
     pub entries_walked: u32,
     /// Nanoseconds preparing the draws: the painter list brought up to
     /// date (a re-sort and a walk after a structural change), the layers

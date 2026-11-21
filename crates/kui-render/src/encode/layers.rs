@@ -37,6 +37,23 @@
 //! sends its later overlapping entries round again in turn. When a
 //! quarter of a group's entries are seeds the group is layered whole.
 //! Theme, scroll and tick frames compute nothing.
+//!
+//! **Frames without a structural change.** A structural change (runs
+//! added, removed or reordered, a row's container, an effect barrier or a
+//! run's kind changed) cuts the groups again and walks every entry, and so
+//! does a frame whose changes overflow the store's lists. Any other frame
+//! is driven by what changed, and walks only what that touches: its seeds
+//! come from the runs the store reshaped in place, the
+//! runs of rows whose container geometry changed (through a row-to-runs
+//! index built with the groups) and the child groups whose entry
+//! changed; only groups with a seed, a vacated footprint or a changed
+//! entry are visited; only offsets that changed, and every seed's, go back
+//! into the caches; a group's kind profile is walked whole only when an
+//! entry that held a kind's highest or lowest offset left it; and absolute
+//! layers are written only where an offset or a group's base changed.
+//! What stays in proportion to the rows each frame the rows move: the
+//! containers' geometry, read again for every row below the highest
+//! written, as the row resolver does.
 
 use kui_records::{RowIndex, RowKind, RowLocal};
 
@@ -397,9 +414,10 @@ pub(crate) struct LayerInput<'a> {
     /// Footprints runs no longer have, as (container, footprint); `None`
     /// when more were vacated than the store keeps.
     pub(crate) vacated: Option<&'a [(u32, Bounds)]>,
-    /// The painter entries of runs whose shape changed in place; `None`
-    /// when more did than the store keeps.
-    pub(crate) reshaped: Option<&'a [u32]>,
+    /// The painter entries, as ranges (one a segment), of runs whose
+    /// shape changed in place; `None` when more segments did than the
+    /// store keeps.
+    pub(crate) reshaped: Option<&'a [(u32, u32)]>,
 }
 
 /// The layering's state, kept between frames.
@@ -419,8 +437,6 @@ pub(crate) struct Layering {
     pos_of: Vec<u32>,
     marks: Vec<u64>,
     seeds: Vec<u64>,
-    /// Per entry: the kind slot its run was profiled in (runs only).
-    slot_at: Vec<u8>,
     /// The painter entries by row (a counting sort on structural frames):
     /// row `r`'s are `row_entries[row_first[r]..row_first[r + 1]]`.
     row_first: Vec<u32>,
@@ -596,7 +612,7 @@ impl Layering {
         &mut self,
         painter: &[PRun],
         runs: &mut [RunInfo],
-        reshaped: &[u32],
+        reshaped: &[(u32, u32)],
         report: &mut LayerReport,
     ) {
         self.touched.clear();
@@ -607,8 +623,10 @@ impl Layering {
         self.touched_at.resize(groups, (0, 0));
         self.whole.clear();
         self.whole.resize(groups, false);
-        for &p in reshaped {
-            self.seed_run(p as usize, painter, runs, report);
+        for &(start, end) in reshaped {
+            for p in start..end {
+                self.seed_run(p as usize, painter, runs, report);
+            }
         }
         for at in 0..self.containers.dirty_rows.len() {
             let row = self.containers.dirty_rows[at] as usize;
@@ -720,8 +738,8 @@ impl Layering {
     /// Group `g`'s changed offsets back into its runs' caches, its profile
     /// moved by them, and its entry footprint; a change to either makes it
     /// a seed in its parent. The profile is walked whole only when an
-    /// entry that held a kind's highest or lowest offset left it, a run's
-    /// kind changed, or a child's profile changed.
+    /// entry that held a kind's highest or lowest offset left it, or a
+    /// child's profile changed.
     fn close_incremental(
         &mut self,
         g: usize,
@@ -743,13 +761,10 @@ impl Layering {
                 let info = &mut runs[p.run as usize];
                 info.layer = off;
                 info.group = group.key;
+                // A run that changes kind is a structural change: its slot
+                // is the one the profile counted it in.
                 let slot = p.slot as usize;
-                if slot == usize::from(self.slot_at[e]) {
-                    walk |=
-                        moved_top(&mut top[slot], old, off) | moved_bot(&mut bot[slot], old, off);
-                } else {
-                    walk = true;
-                }
+                walk |= moved_top(&mut top[slot], old, off) | moved_bot(&mut bot[slot], old, off);
             } else {
                 let child = &self.groups[(entry & !GROUP) as usize];
                 if child.profile_at == self.now {
@@ -877,12 +892,11 @@ impl Layering {
             self.trees
                 .resize_with(self.groups.len(), BoundsTree::default);
         }
-        self.slot_at.clear();
-        self.slot_at.resize(at as usize, 0);
         // Sized here, so a frame without a structural change allocates
         // nothing: each group's seed count, touched range and whole flag,
-        // and the entries a frame touches (each at most once) or a query
-        // finds.
+        // the entries a frame touches (each at most once) or a query
+        // finds, and the vacated footprints it checks (at most a quarter
+        // of the entries, past which it layers every group whole).
         let groups = self.groups.len();
         self.seed_count.resize(groups, 0);
         self.touched_at.resize(groups, (0, 0));
@@ -891,6 +905,8 @@ impl Layering {
         self.touched.reserve(at as usize);
         self.cands.clear();
         self.cands.reserve(at as usize);
+        self.vacated.clear();
+        self.vacated.reserve(at as usize / 4);
         self.index_rows(painter, runs, max_rows);
     }
 
@@ -1103,7 +1119,6 @@ impl Layering {
                 info.layer = off;
                 info.group = group.key;
                 let slot = p.slot as usize;
-                self.slot_at[e] = p.slot;
                 top[slot] = top[slot].max(off);
                 bot[slot] = bot[slot].min(off);
             } else {

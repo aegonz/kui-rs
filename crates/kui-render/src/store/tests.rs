@@ -240,7 +240,8 @@ fn write_mixed(delta: &mut FrameDelta, index: u32, lines_first: bool) {
 }
 
 /// A rewrite that swaps its runs' kinds keeps every count and block, and
-/// still sends each entry to its new kind.
+/// still sends each entry to its new kind. The layering cuts its groups
+/// again: a run's kind is its slot in its group's profile.
 #[test]
 fn a_kind_swap_with_equal_counts_reads_its_addresses_again() {
     let mut store = Store::new(config(1024, u64::MAX));
@@ -257,7 +258,7 @@ fn a_kind_swap_with_equal_counts_reads_its_addresses_again() {
     apply(&mut store, &delta, idle(1));
     assert_eq!(store.touched, [0], "the kinds changed: read again");
     let changes = store.refresh();
-    assert!(changes.addresses && !changes.structure, "{changes:?}");
+    assert!(changes.addresses && changes.structure, "{changes:?}");
     assert_eq!(slots(&store), [before[1], before[0]]);
 }
 
