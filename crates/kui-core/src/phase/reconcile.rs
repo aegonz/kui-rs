@@ -46,7 +46,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use super::cx::{BuildCx, Rd};
 use super::lane::{self, Lane};
 use super::{Body, EventCx, MeasureCx, PaintCx, Phases, PlaceCx, PropsCx, SemanticsCx, Tree, seal};
-use crate::input::{Event, Handled};
+use crate::input::{CursorIcon, Event, Handled, Point};
 use crate::layout::Size;
 use crate::node::{LaneBits, MountSpec, NodeError, NodeId, NodeKind, NodeRef, Unmounted};
 use crate::slots::At;
@@ -524,6 +524,10 @@ impl<B: Body, P: PartialEq + Send + 'static> Body for Bound<B, P> {
 
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
         self.body.event(cx, event)
+    }
+
+    fn cursor(&self, size: Size, local: Point) -> Option<CursorIcon> {
+        self.body.cursor(size, local)
     }
 
     fn bound_body(&self, _: seal::Hidden) -> Option<&dyn Any> {
