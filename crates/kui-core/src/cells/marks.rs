@@ -27,8 +27,8 @@
 //!   to the window's drain ([`Changes::retire`]), and sets its window's
 //!   mark through its own copy of the id;
 //! - the drain releases the row, then, under the cell's lock, makes the
-//!   slot `RELEASED` and frees the id, only if the slot is still `DROPPED`
-//!   at that epoch.
+//!   slot `RELEASED`, only if the slot is still `DROPPED` at that epoch;
+//!   it frees the released slots' ids afterwards, under one ids lock.
 //!
 //! **Epochs.** Each slot counts its moves to `LIVE`, under the lock. A
 //! drop off the window's thread can retire, revive and retire again
