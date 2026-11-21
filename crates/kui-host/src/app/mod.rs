@@ -3,7 +3,8 @@
 //! The loop ([`window_loop::WindowLoop`]) and its UI-core seam, the frame
 //! thread, the wake slot, the frame thread's wait for the pacer's present
 //! call ([`pace_wait`]), the drawables after a rest ([`rest_drawables`]),
-//! host calls, the clipboard, the event clock and vsync-source selection.
+//! host calls, the clipboard, the event clock, the input translator
+//! ([`translate`]) and vsync-source selection.
 //! With `testing`, the stub core and a driver that steps the loop with no
 //! window (`headless`).
 
@@ -17,6 +18,7 @@ pub mod pace_wait;
 pub mod rest_drawables;
 #[cfg(any(test, feature = "testing"))]
 pub mod stub_core;
+pub mod translate;
 pub mod ui_thread;
 #[doc(hidden)]
 pub mod vsync_select;
