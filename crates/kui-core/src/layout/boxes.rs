@@ -1,5 +1,5 @@
 //! The single-box containers: [`Stack`], [`Align`], [`Padding`] and
-//! [`Sized`]. Each commits every child once a run, under the same
+//! [`SizedBox`]. Each commits every child once a run, under the same
 //! constraints, and is as large as its largest child unless it says
 //! otherwise.
 
@@ -201,20 +201,20 @@ impl Insets {
         }
     }
 
-    const fn across(self) -> f32 {
-        self.left + self.right
-    }
-
-    const fn down(self) -> f32 {
-        self.top + self.bottom
+    /// Each inset (left, top, right, bottom) in whole device pixels at
+    /// `scale`.
+    fn pixels(self, scale: f32) -> [u64; 4] {
+        [self.left, self.top, self.right, self.bottom].map(|inset| pixels(inset, scale))
     }
 }
 
 /// Its children inside [`Insets`] (Flutter's `Padding`).
 ///
-/// Each is committed under the node's constraints less the insets (never
-/// below 0), the node is as large as the largest child plus the insets,
-/// and each child sits at the top left inset.
+/// Each inset is rounded to whole device pixels first. Each child is
+/// committed under the node's constraints less the insets (never below 0),
+/// the node is as large as the largest child plus the insets, and each
+/// child sits at the top left inset, so a child that fills its constraints
+/// ends the right inset before the node's edge.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Padding {
     /// The space inside each edge.
@@ -223,22 +223,33 @@ pub struct Padding {
 
 impl Body for Padding {
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
-        let c = cx.constraints();
-        let (across, down) = (self.insets.across(), self.insets.down());
-        let less = |value: f32, inset: f32| (value - inset).max(0.0);
+        let (c, scale) = (cx.constraints(), cx.scale());
+        let [left, top, right, bottom] = self.insets.pixels(scale);
+        let (across, down) = (left + right, top + bottom);
+        let less = |value: f32, inset: u64| {
+            if value.is_finite() {
+                pixels(value, scale).saturating_sub(inset) as f32 / scale
+            } else {
+                value
+            }
+        };
         let inner = Constraints {
             min: Size::new(less(c.min.width, across), less(c.min.height, down)),
             max: Size::new(less(c.max.width, across), less(c.max.height, down)),
         };
         let size = largest(cx, inner);
-        c.constrain(Size::new(size.width + across, size.height + down))
+        let more = |value: f32, inset: u64| (pixels(value, scale) + inset) as f32 / scale;
+        c.constrain(Size::new(more(size.width, across), more(size.height, down)))
     }
 
     fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        let scale = cx.scale();
+        let [left, top, ..] = self.insets.pixels(scale);
+        let (x, y) = (left as f32 / scale, top as f32 / scale);
         let mut next = cx.first_child();
         while let Some(child) = next {
             next = cx.next_sibling(child);
-            cx.place(child, self.insets.left, self.insets.top);
+            cx.place(child, x, y);
         }
     }
 }
@@ -251,20 +262,20 @@ impl Body for Padding {
 /// largest child within it (its min with no child). Each child sits at its
 /// origin.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Sized {
+pub struct SizedBox {
     /// The smallest size it allows.
     pub min: Size,
     /// The largest (infinite: no limit of its own).
     pub max: Size,
 }
 
-impl Default for Sized {
+impl Default for SizedBox {
     fn default() -> Self {
         Self::new(Size::ZERO, Size::new(f32::INFINITY, f32::INFINITY))
     }
 }
 
-impl Sized {
+impl SizedBox {
     /// From `min` to `max`.
     pub const fn new(min: Size, max: Size) -> Self {
         Self { min, max }
@@ -311,7 +322,7 @@ impl Sized {
     }
 }
 
-impl Body for Sized {
+impl Body for SizedBox {
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let inner = self.within(cx.constraints());
         let size = largest(cx, inner);

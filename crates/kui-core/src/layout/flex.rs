@@ -104,7 +104,7 @@ pub enum MainSize {
 /// are committed first, under unbounded main constraints and loose cross
 /// ones (tight to the cross max under [`Cross::Stretch`]). The main space
 /// they and the gaps leave is split among the flex children by weight, in
-/// whole device pixels, largest remainder first ([`Shares`]), and each is
+/// whole device pixels, largest remainder first, and each is
 /// committed once under main constraints tight to its share ([`Fit::Tight`])
 /// or up to it ([`Fit::Loose`]). Under unbounded main constraints there is
 /// no space to split, so a flex child is committed as one without. The
@@ -116,9 +116,10 @@ pub enum MainSize {
 /// split by [`Main`] in whole device pixels, and each child is put across
 /// by [`Cross`]. A gap is rounded to whole device pixels.
 ///
-/// Cost: a run commits each child once, and walks the flex children
-/// `log2` of their total weight more times to split the space; a place
-/// walks the children twice.
+/// Cost: a run commits each child once and walks the children twice.
+/// When the flex factors differ and a pixel is left over, it walks them
+/// `ceil(log2(W)) + 1` more times to split the space (`W` the factors'
+/// sum); equal factors need no more. A place walks the children twice.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Flex {
     /// The main axis.
@@ -202,16 +203,24 @@ impl Body for Flex {
             (0.0, cross_max)
         };
         let gap = pixels(self.gap, scale);
-        // Pixels the committed children take, and the thickest.
-        let (mut count, mut used, mut weight) = (0_u64, 0_u64, 0_u64);
-        let mut thickest = 0.0_f32;
+        // Pixels the committed children take, and the thickest; the flex
+        // children, their factors' sum, and the factor they all have (0
+        // when they differ).
+        let (mut count, mut used, mut thickest) = (0_u64, 0_u64, 0.0_f32);
+        let (mut flexes, mut weight, mut uniform) = (0_u64, 0_u64, None);
         let mut next = cx.first_child();
         while let Some(child) = next {
             next = cx.next_sibling(child);
             count += 1;
             let flex = cx.parent_data(child).flex;
             if bounded && flex > 0 {
+                flexes += 1;
                 weight += u64::from(flex);
+                uniform = match uniform {
+                    None => Some(flex),
+                    Some(factor) if factor == flex => uniform,
+                    Some(_) => Some(0),
+                };
                 continue;
             }
             let size = cx.measure(child, axis.constraints((0.0, f32::INFINITY), cross));
@@ -221,8 +230,14 @@ impl Body for Flex {
         let gaps = gap * count.saturating_sub(1);
         if weight > 0 {
             let free = pixels(main_max, scale).saturating_sub(used + gaps);
-            let view: &MeasureCx<'_> = cx;
-            let mut shares = Shares::new(free, || weights(view));
+            // Equal factors split equally, a slot a child.
+            let equal = uniform != Some(0);
+            let mut shares = if equal {
+                Shares::equal(free, flexes)
+            } else {
+                let view: &MeasureCx<'_> = cx;
+                Shares::new(free, weight, || weights(view))
+            };
             let mut next = cx.first_child();
             while let Some(child) = next {
                 next = cx.next_sibling(child);
@@ -230,7 +245,8 @@ impl Body for Flex {
                 if data.flex == 0 {
                     continue;
                 }
-                let extent = shares.next(u64::from(data.flex)) as f32 / scale;
+                let slot = if equal { 1 } else { u64::from(data.flex) };
+                let extent = shares.next(slot) as f32 / scale;
                 let main = match data.fit {
                     Fit::Tight => (extent, extent),
                     Fit::Loose => (0.0, extent),
@@ -276,7 +292,7 @@ impl Body for Flex {
             Main::SpaceAround => {
                 // A half share at each end, a whole one between two.
                 let ends = |slot: u64| if slot == 0 || slot == count { 1 } else { 2 };
-                let mut shares = Shares::new(free, || (0..=count).map(ends));
+                let mut shares = Shares::new(free, 2 * count, || (0..=count).map(ends));
                 (shares.next(1), shares, 2)
             }
         };

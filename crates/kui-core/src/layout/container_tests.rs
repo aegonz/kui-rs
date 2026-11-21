@@ -559,17 +559,82 @@ fn padding_insets_its_child() {
     );
 }
 
+/// Insets that are not whole device pixels are rounded first, so a child
+/// that fills its padding stays inside it, each gap the rounded inset.
+#[test]
+fn padding_insets_lie_on_the_device_grid() {
+    // (scale, the left and right inset, that inset in pixels)
+    for (scale, inset, pixels) in [(1.0_f32, 0.5, 1.0), (1.5, 1.0, 2.0), (2.0, 0.25, 1.0)] {
+        let mut lay = Lay::new(100, 80, scale);
+        let padding = lay.mount(
+            None,
+            Padding {
+                insets: Insets::new(inset, inset, inset, 0.0),
+            },
+        );
+        let child = lay.mount(
+            Some(padding),
+            Leaf {
+                st: lay.st,
+                k: 0,
+                fill: true,
+                measures: Cell::new(0),
+            },
+        );
+        lay.want(0, 0.0, 10.0);
+        lay.frame();
+        let [x, y, width, _] = lay.rect(child).map(|value| value * scale);
+        let outer = lay.rect(padding)[2] * scale;
+        assert_eq!(
+            (x, y, outer - x - width),
+            (pixels, pixels, pixels),
+            "at {scale}: the left, top and right gaps"
+        );
+    }
+}
+
+/// A container places by its children's parent data as Measure left it.
+#[test]
+fn place_reads_the_parent_data() {
+    /// Puts each child its flex factor in points along.
+    struct ByData;
+    impl Body for ByData {
+        fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            let c = cx.constraints();
+            let mut next = cx.first_child();
+            while let Some(child) = next {
+                next = cx.next_sibling(child);
+                cx.measure(child, c);
+            }
+            c.max
+        }
+
+        fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut crate::phase::PlaceCx<'_>) {
+            let mut next = cx.first_child();
+            while let Some(child) = next {
+                next = cx.next_sibling(child);
+                cx.place(child, f32::from(cx.parent_data(child).flex), 0.0);
+            }
+        }
+    }
+    let mut lay = Lay::new(100, 80, 1.0);
+    let root = lay.mount(None, ByData);
+    let child = lay.flexed(root, 0, ParentData::flex(7));
+    lay.frame();
+    assert_eq!(lay.rect(child)[0], 7.0);
+}
+
 /// Sized boxes clamp their own bounds into their parent's: fixed, one
 /// side fixed, at least and at most.
 #[test]
 fn a_sized_box_constrains_within_its_parent() {
     let cases = [
-        (Sized::fixed(Size::new(40.0, 30.0)), [40.0, 30.0]),
-        (Sized::width(40.0), [40.0, 12.0]),
-        (Sized::height(30.0), [20.0, 30.0]),
-        (Sized::at_least(Size::new(25.0, 25.0)), [25.0, 25.0]),
-        (Sized::at_most(Size::new(15.0, 500.0)), [15.0, 12.0]),
-        (Sized::fixed(Size::new(900.0, 30.0)), [100.0, 30.0]),
+        (SizedBox::fixed(Size::new(40.0, 30.0)), [40.0, 30.0]),
+        (SizedBox::width(40.0), [40.0, 12.0]),
+        (SizedBox::height(30.0), [20.0, 30.0]),
+        (SizedBox::at_least(Size::new(25.0, 25.0)), [25.0, 25.0]),
+        (SizedBox::at_most(Size::new(15.0, 500.0)), [15.0, 12.0]),
+        (SizedBox::fixed(Size::new(900.0, 30.0)), [100.0, 30.0]),
     ];
     for (sized, want) in cases {
         let mut lay = Lay::new(100, 80, 1.0);
@@ -583,7 +648,7 @@ fn a_sized_box_constrains_within_its_parent() {
     }
     let mut lay = Lay::new(100, 80, 1.0);
     let align = lay.mount(None, Align::default());
-    let empty = lay.mount(Some(align), Sized::fixed(Size::new(40.0, 30.0)));
+    let empty = lay.mount(Some(align), SizedBox::fixed(Size::new(40.0, 30.0)));
     lay.frame();
     assert_eq!(lay.rect(empty)[2..], [40.0, 30.0], "no child: its min");
 }

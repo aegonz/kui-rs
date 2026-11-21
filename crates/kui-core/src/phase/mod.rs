@@ -455,6 +455,8 @@ impl Tree {
             && !self.planted_no_data_mark()
             && let Some(parent) = parent
         {
+            // Not `mark_parent`, which marks a change to the parent's
+            // children (a mount, an unmount or a move); new data is not one.
             dirty(&mut self.table, &mut self.work, parent, MEASURE);
             dirty(&mut self.table, &mut self.work, parent, PLACE);
         }
