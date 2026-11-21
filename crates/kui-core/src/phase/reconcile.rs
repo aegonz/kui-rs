@@ -588,7 +588,7 @@ impl Kids<'_> {
     ///
     /// As [`NodeTable::set_flags`].
     pub fn set_flags(&mut self, node: NodeId, flags: NodeFlags) -> Result<NodeFlags, NodeError> {
-        self.tree.set_flags(self.edges, node, flags)
+        self.tree.set_flags(node, flags)
     }
 
     /// Give `node` `data` for its parent's layout, as

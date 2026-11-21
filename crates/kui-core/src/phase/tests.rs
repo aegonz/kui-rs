@@ -7,6 +7,7 @@ use super::*;
 use crate::cells::{Latest, LatestTx, Local};
 use crate::inbox::{Closed, InboxTx, Never};
 use crate::latest_map::LatestMap;
+use crate::node::SegmentSpec;
 
 crate::state! {
     /// The cells the probes read: locals, and one-window `Latest`s.
@@ -448,10 +449,10 @@ fn each_demand_class_is_named_by_its_lowest_reader() {
     );
 }
 
-/// An overlay reader whose flag is cleared is a Paint reader from then on:
-/// its sources' summaries gain the Paint bit.
+/// The overlay flag is fixed at mount: clearing it through `set_flags`
+/// keeps it, and the node's reads stay in the overlay class.
 #[test]
-fn a_cleared_overlay_flag_reclasses_its_reads() {
+fn a_cleared_overlay_flag_is_kept_with_its_reads_class() {
     let mut w = Window::new(config(), 0, 1);
     let st = w.st;
     let overlay = MountSpec {
@@ -462,9 +463,44 @@ fn a_cleared_overlay_flag_reclasses_its_reads() {
     w.tx[0].store(1);
     assert_eq!(w.phases.pending_class(), DemandClass::Overlay);
     w.frame();
-    w.phases.lease().set_flags(node, NodeFlags::NONE).unwrap();
+    let old = w.phases.lease().set_flags(node, NodeFlags::KEYS).unwrap();
+    assert!(old.contains(NodeFlags::OVERLAY));
+    let flags = w.phases.tree.table.node(node).unwrap().flags();
+    assert!(flags.contains(NodeFlags::OVERLAY | NodeFlags::KEYS));
     w.tx[0].store(2);
-    assert_eq!(w.phases.pending_class(), DemandClass::Paint);
+    assert_eq!(w.phases.pending_class(), DemandClass::Overlay);
+}
+
+/// A node mounted under an overlay segment is in the overlay band too, for
+/// its demand class as for its layer.
+#[test]
+fn a_node_under_an_overlay_segment_reads_in_the_overlay_class() {
+    let mut w = Window::new(config(), 0, 1);
+    let st = w.st;
+    let overlay = MountSpec::new(NodeKind::new(2)).segment(SegmentSpec {
+        overlay: true,
+        root: false,
+    });
+    let parent = w.mount(overlay, Probe::reading(st, BUILD, &[]));
+    let child = w
+        .phases
+        .lease()
+        .mount(
+            Some(parent),
+            At::End,
+            MountSpec::new(NodeKind::new(1)),
+            Probe::reading(st, PAINT, &[Src::C(0)]),
+        )
+        .unwrap();
+    w.frame();
+    let flags = w.phases.tree.table.node(child).unwrap().flags();
+    assert!(flags.contains(NodeFlags::OVERLAY));
+    assert!(
+        !flags.contains(NodeFlags::ORIGIN),
+        "an inheritor is no root"
+    );
+    w.tx[0].store(1);
+    assert_eq!(w.phases.pending_class(), DemandClass::Overlay);
 }
 
 /// The source ids past a change set whose capacity rounds up: cell ids run

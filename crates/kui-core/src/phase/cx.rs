@@ -588,13 +588,14 @@ impl BuildCx<'_> {
         self.tree.move_to(node, at, self.visits)
     }
 
-    /// Replace `node`'s flags.
+    /// Replace `node`'s flags but the ones fixed at mount
+    /// ([`NodeFlags::AT_MOUNT`]).
     ///
     /// # Errors
     ///
     /// As [`NodeTable::set_flags`].
     pub fn set_flags(&mut self, node: NodeId, flags: NodeFlags) -> Result<NodeFlags, NodeError> {
-        self.tree.set_flags(self.edges, node, flags)
+        self.tree.set_flags(node, flags)
     }
 
     /// Replace `node`'s record reserve.

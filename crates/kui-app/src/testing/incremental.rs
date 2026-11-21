@@ -203,7 +203,7 @@ use kui_core::input::Point;
 use kui_core::layout::{Constraints, Cross, Fit, Main, Size, fit, snap, snap_size};
 use kui_core::node::{
     LaneBits, MountSpec, NodeFlags, NodeId, NodeKind, NodeTable, RecordReserve, ReserveTotals,
-    Unmounted,
+    SegmentSpec, Unmounted,
 };
 use kui_core::phase::lane::{self, Lane};
 use kui_core::phase::{
@@ -1179,6 +1179,8 @@ pub struct Projected {
     pub reserve: RecordReserve,
     /// Its row count.
     pub rows: usize,
+    /// Whether it holds an origin row.
+    pub origin: bool,
 }
 
 /// A side's whole tree as compared: the roots in order and every node.
@@ -1280,6 +1282,8 @@ struct Node {
     parent: Option<Key>,
     children: Vec<Key>,
     depth: u16,
+    /// Its spec, with the flags as the mount fixes them (as
+    /// [`Reference::mount_flags`] derives them).
     spec: MountSpec,
     /// Its read list in each lane.
     reads: [Vec<Src>; LANES],
@@ -1994,6 +1998,7 @@ impl Reference {
                     flags: node.spec.flags,
                     reserve: node.spec.reserve,
                     rows: usize::from(node.spec.rows),
+                    origin: node.spec.flags.contains(NodeFlags::ORIGIN),
                 };
                 (key, projected)
             })
@@ -2811,13 +2816,31 @@ impl Reference {
     }
 
     /// Whether `parent` or an ancestor of it, short of its root, has
-    /// `OVERLAY`.
+    /// `OVERLAY` under a plain root. Under an overlay root every level has
+    /// it (it is inherited at mount) and all draw in its band, so none is
+    /// nested.
     fn nested_overlay(&self, parent: Option<Key>) -> bool {
+        let mut at = parent;
+        let mut nested = false;
+        while let Some(key) = at {
+            let node = self.node(key);
+            let overlay = node.spec.flags.contains(NodeFlags::OVERLAY);
+            if node.parent.is_none() {
+                return nested && !overlay;
+            }
+            nested |= overlay;
+            at = node.parent;
+        }
+        nested
+    }
+
+    /// Whether `parent`'s root is an overlay root.
+    fn under_overlay_root(&self, parent: Option<Key>) -> bool {
         let mut at = parent;
         while let Some(key) = at {
             let node = self.node(key);
-            if node.parent.is_some() && node.spec.flags.contains(NodeFlags::OVERLAY) {
-                return true;
+            if node.parent.is_none() {
+                return node.spec.flags.contains(NodeFlags::OVERLAY);
             }
             at = node.parent;
         }
@@ -2832,13 +2855,16 @@ impl Reference {
     }
 
     /// `flags` for a node under `parent`, kept to the hit rule: no
-    /// `POINTER` node at or under a nested `OVERLAY` node. `below`: a node
-    /// in its subtree has `POINTER`.
+    /// `POINTER` node at or under a nested `OVERLAY` node (under a plain
+    /// root). `below`: a node in its subtree has `POINTER`.
     fn hit_rule(&self, parent: Option<Key>, below: bool, mut flags: NodeFlags) -> NodeFlags {
         if self.nested_overlay(parent) {
             flags.remove(NodeFlags::POINTER);
         }
-        if parent.is_some() && flags.contains(NodeFlags::OVERLAY) {
+        if parent.is_some()
+            && flags.contains(NodeFlags::OVERLAY)
+            && !self.under_overlay_root(parent)
+        {
             if below {
                 flags.remove(NodeFlags::OVERLAY);
             } else {
@@ -2860,12 +2886,39 @@ impl Reference {
         totals
     }
 
-    /// The live nodes' rows, summed.
+    /// The live nodes' rows, origin rows included, summed.
     fn rows(&self) -> u32 {
         self.live
             .iter()
-            .map(|&key| u32::from(self.node(key).spec.rows))
+            .map(|&key| {
+                let spec = self.node(key).spec;
+                u32::from(spec.rows) + u32::from(spec.flags.contains(NodeFlags::ORIGIN))
+            })
             .sum()
+    }
+
+    /// The flags a node mounted under `parent` with `spec` takes: the
+    /// spec's own but ORIGIN and PAINTS; OVERLAY from the spec, its
+    /// segment or the parent; ORIGIN for a root (every model root is a
+    /// table root), a segment root or an overlay segment; PAINTS for a
+    /// segment.
+    fn mount_flags(&self, parent: Option<Key>, spec: MountSpec) -> NodeFlags {
+        let mut flags = NodeFlags::from_bits(
+            spec.flags.bits() & !(NodeFlags::ORIGIN.bits() | NodeFlags::PAINTS.bits()),
+        );
+        let segment = spec.segment;
+        if parent.is_some_and(|parent| self.node(parent).spec.flags.contains(NodeFlags::OVERLAY))
+            || segment.is_some_and(|segment| segment.overlay)
+        {
+            flags.insert(NodeFlags::OVERLAY);
+        }
+        if parent.is_none() || segment.is_some_and(|segment| segment.root || segment.overlay) {
+            flags.insert(NodeFlags::ORIGIN);
+        }
+        if segment.is_some() {
+            flags.insert(NodeFlags::PAINTS);
+        }
+        flags
     }
 
     /// Ops that build this tree from nothing: each root, then each node's
@@ -2919,7 +2972,8 @@ impl Reference {
 }
 
 impl Verbs for Reference {
-    fn mount(&mut self, key: Key, parent: Option<Key>, at: Place, spec: MountSpec) {
+    fn mount(&mut self, key: Key, parent: Option<Key>, at: Place, mut spec: MountSpec) {
+        spec.flags = self.mount_flags(parent, spec);
         let depth = parent.map_or(0, |parent| self.node(parent).depth + 1);
         // A row (a root) measures every child; a column skips some.
         let hidden = parent.is_some_and(|parent| {
@@ -3012,7 +3066,9 @@ impl Verbs for Reference {
     }
 
     fn set_flags(&mut self, key: Key, flags: NodeFlags) {
-        self.node_mut(key).spec.flags = flags;
+        let spec = &mut self.node_mut(key).spec;
+        let fixed = spec.flags.bits() & NodeFlags::AT_MOUNT.bits();
+        spec.flags = NodeFlags::from_bits(fixed | (flags.bits() & !NodeFlags::AT_MOUNT.bits()));
     }
 
     fn set_reserve(&mut self, key: Key, reserve: RecordReserve) {
@@ -3704,6 +3760,7 @@ impl Root {
     fn forget(&mut self, node: &Unmounted) {
         self.report.retired.push(node.id);
         self.report.freed_rows.extend(node.rows.iter());
+        self.report.freed_rows.extend(node.origin);
         if node.kind.get() == rules::ITEM_KIND {
             self.report.items += 1;
             return;
@@ -4365,6 +4422,7 @@ impl Live {
                     flags: node.flags(),
                     reserve: node.reserve(),
                     rows: node.rows().len(),
+                    origin: node.origin_row().is_some(),
                 };
                 Some((key, projected))
             })
@@ -5010,6 +5068,45 @@ fn painted_off_width(reference: &Reference, live: &Live) -> Option<String> {
 
 /// The checks every step makes on the window as it stands; `built`: the
 /// step built a frame.
+/// Every live node's row block and origin row: none freed and still
+/// live, none overlapping another, none past the row space.
+fn check_rows(
+    nodes: &NodeTable,
+    scanned: &[NodeId],
+    live: &Live,
+    failures: &mut Vec<(Check, String)>,
+) {
+    let mut blocks = Vec::with_capacity(scanned.len());
+    let mut live_rows = HashSet::new();
+    for &id in scanned {
+        let node = nodes.node(id).expect("a scanned id is mounted");
+        let rows = node.rows();
+        if let Some(first) = rows.get(0) {
+            blocks.push((first.index(), rows.len() as u32, id));
+        }
+        live_rows.extend(rows.iter());
+        if let Some(origin) = node.origin_row() {
+            blocks.push((origin.index(), 1, id));
+            live_rows.insert(origin);
+        }
+    }
+    if let Some(row) = live.freed_rows.iter().find(|row| live_rows.contains(row)) {
+        failures.push((Check::StaleRows, format!("freed row {row:?} is live")));
+    }
+    blocks.sort_unstable();
+    let overlap = blocks
+        .windows(2)
+        .find(|pair| pair[0].0 + pair[0].1 > pair[1].0)
+        .map(|pair| format!("{:?} overlaps {:?}", pair[0], pair[1]));
+    let past = blocks
+        .last()
+        .filter(|last| last.0 + last.1 > nodes.row_slots())
+        .map(|last| format!("{last:?} lies past {} rows", nodes.row_slots()));
+    if let Some(detail) = overlap.or(past) {
+        failures.push((Check::RowsDisjoint, detail));
+    }
+}
+
 fn check_step(
     reference: &Reference,
     live: &Live,
@@ -5051,37 +5148,22 @@ fn check_step(
     if let Some(detail) = order_fault(nodes, built) {
         failures.push((Check::Order, detail));
     }
-    let mut blocks = Vec::with_capacity(scanned.len());
-    let mut live_rows = HashSet::new();
-    for &id in &scanned {
-        let rows = nodes.node(id).expect("a scanned id is mounted").rows();
-        if let Some(first) = rows.get(0) {
-            blocks.push((first.index(), rows.len() as u32, id));
-        }
-        live_rows.extend(rows.iter());
-    }
-    if let Some(row) = live.freed_rows.iter().find(|row| live_rows.contains(row)) {
-        failures.push((Check::StaleRows, format!("freed row {row:?} is live")));
-    }
-    blocks.sort_unstable();
-    let overlap = blocks
-        .windows(2)
-        .find(|pair| pair[0].0 + pair[0].1 > pair[1].0)
-        .map(|pair| format!("{:?} overlaps {:?}", pair[0], pair[1]));
-    let past = blocks
-        .last()
-        .filter(|last| last.0 + last.1 > nodes.row_slots())
-        .map(|last| format!("{last:?} lies past {} rows", nodes.row_slots()));
-    if let Some(detail) = overlap.or(past) {
-        failures.push((Check::RowsDisjoint, detail));
-    }
-    // The window's own root is no model node; an item has no reserve.
+    check_rows(nodes, &scanned, live, failures);
+    // The window's own root is no model node: its rows and origin row are
+    // not the model's. An item has no reserve.
     let model = (
         reference.totals(),
         reference.rows(),
         reference.len() + reference.items_mounted(),
     );
-    let table = (nodes.reserve_totals(), nodes.live_rows(), nodes.len() - 1);
+    let own = nodes.node(live.harness.root()).map_or(0, |root| {
+        root.rows().len() as u32 + u32::from(root.origin_row().is_some())
+    });
+    let table = (
+        nodes.reserve_totals(),
+        nodes.live_rows() - own,
+        nodes.len() - 1,
+    );
     if model != table {
         failures.push((Check::Totals, format!("table {table:?}, model {model:?}")));
     }
@@ -5321,7 +5403,14 @@ fn draw_mount(rng: &mut Rng, reference: &Reference, run: &Run) -> Option<Op> {
     };
     let at = place(rng, reference.siblings(parent));
     let mut spec = spec(rng);
-    spec.flags = reference.hit_rule(parent, false, spec.flags);
+    // The rule sees the flags the node takes at mount (OVERLAY from its
+    // parent or its segment too); for a new node it only drops `POINTER`.
+    if !reference
+        .hit_rule(parent, false, reference.mount_flags(parent, spec))
+        .contains(NodeFlags::POINTER)
+    {
+        spec.flags.remove(NodeFlags::POINTER);
+    }
     Some(Op::Mount {
         key: reference.next_key(),
         parent,
@@ -5353,11 +5442,14 @@ fn draw_flags(rng: &mut Rng, reference: &Reference, _run: &Run) -> Option<Op> {
         return None;
     }
     let key = any_live(rng, reference);
-    let parent = reference.node(key).parent;
+    let node = reference.node(key);
     let below = reference.pointer_below(key);
+    // The flags fixed at mount stay whatever the op says: the rule sees
+    // the node's own.
+    let fixed = NodeFlags::from_bits(node.spec.flags.bits() & NodeFlags::AT_MOUNT.bits());
     Some(Op::Flags {
         key,
-        flags: reference.hit_rule(parent, below, flags(rng)),
+        flags: reference.hit_rule(node.parent, below, free_flags(rng) | fixed),
     })
 }
 
@@ -5611,10 +5703,21 @@ fn spec(rng: &mut Rng) -> MountSpec {
         flags: flags(rng),
         reserve: reserve(rng),
         rows: rows(rng),
+        segment: segment(rng),
     }
 }
 
+/// A mount's flags: the free ones, and now and then the overlay band.
 fn flags(rng: &mut Rng) -> NodeFlags {
+    let mut flags = free_flags(rng);
+    if rng.chance(15) {
+        flags |= NodeFlags::OVERLAY;
+    }
+    flags
+}
+
+/// The flags [`Op::Flags`] draws: none fixed at mount.
+fn free_flags(rng: &mut Rng) -> NodeFlags {
     let mut flags = NodeFlags::NONE;
     if rng.chance(20) {
         flags |= NodeFlags::FOCUSABLE;
@@ -5622,16 +5725,22 @@ fn flags(rng: &mut Rng) -> NodeFlags {
     if rng.chance(20) {
         flags |= NodeFlags::KEYS;
     }
-    if rng.chance(15) {
-        flags |= NodeFlags::OVERLAY;
-    }
     // Drawn from a copy of the stream at another state, which leaves the
     // stream where it was: the ops are the ones drawn before `POINTER`
-    // joined the flags, so each hunt fails where it failed before.
+    // joined the flags.
     if Rng(rng.0 ^ 0x504f_494e_5445_5200).chance(35) {
         flags |= NodeFlags::POINTER;
     }
     flags
+}
+
+/// A segment for two mounts in five: a root for about one in three of
+/// them, an overlay now and then.
+fn segment(rng: &mut Rng) -> Option<SegmentSpec> {
+    rng.chance(40).then(|| SegmentSpec {
+        overlay: rng.chance(5),
+        root: rng.chance(30),
+    })
 }
 
 fn reserve(rng: &mut Rng) -> RecordReserve {

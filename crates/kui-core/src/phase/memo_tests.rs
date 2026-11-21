@@ -506,10 +506,10 @@ fn a_memo_commit_outlives_a_reader_that_unmounts_itself() {
     w.phases.check_edges().unwrap();
 }
 
-/// An overlay reader of a memo whose flag is cleared is a Paint reader:
-/// the memo's sources gain the Paint bit (the push-down at `reflag`).
+/// The overlay flag is fixed at mount: clearing it on a memo's overlay
+/// reader keeps it, and the memo's sources stay in the overlay class.
 #[test]
-fn a_cleared_overlay_flag_reclasses_a_memos_sources() {
+fn a_cleared_overlay_flag_keeps_a_memos_sources_class() {
     let mut w = Window::new(config(), 0, 1, &[cell_over::<0, 1>]);
     let st = w.st;
     let overlay = MountSpec {
@@ -520,9 +520,10 @@ fn a_cleared_overlay_flag_reclasses_a_memos_sources() {
     w.tx[0].store(1);
     assert_eq!(w.phases.pending_class(), DemandClass::Overlay);
     w.frame();
-    w.phases.lease().set_flags(node, NodeFlags::NONE).unwrap();
+    let old = w.phases.lease().set_flags(node, NodeFlags::NONE).unwrap();
+    assert!(old.contains(NodeFlags::OVERLAY));
     w.tx[0].store(2);
-    assert_eq!(w.phases.pending_class(), DemandClass::Paint);
+    assert_eq!(w.phases.pending_class(), DemandClass::Overlay);
     w.frame();
     w.phases.check_edges().unwrap();
 }

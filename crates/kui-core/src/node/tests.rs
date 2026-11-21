@@ -164,7 +164,8 @@ fn a_refused_mount_changes_nothing() {
         t.mount(Some(root), At::End, too_many),
         Err(NodeError::TooManyRows { asked: 65 })
     );
-    assert_eq!((t.len(), t.slots(), t.row_slots()), (1, 1, 0));
+    // The one row is the root's origin row.
+    assert_eq!((t.len(), t.slots(), t.row_slots()), (1, 1, 1));
 }
 
 #[test]
@@ -200,23 +201,23 @@ fn rows_are_freed_on_unmount_and_reused_with_new_generations() {
         .chain(b_rows.iter())
         .map(|p| p.index())
         .collect();
-    assert_eq!(indices, [0, 1, 2, 3]);
+    assert_eq!(indices, [1, 2, 3, 4], "row 0 is the root's origin row");
     let mut freed = NodeRows::EMPTY;
     t.unmount(a, |u| freed = u.rows).unwrap();
     assert_eq!(freed, a_rows, "the owner learns which rows to clear");
-    assert_eq!(t.live_rows(), 1);
+    assert_eq!(t.live_rows(), 2);
     let c = t.mount(Some(root), At::End, with(3)).unwrap();
     let c_rows = t.node(c).unwrap().rows();
     for (old, new) in a_rows.iter().zip(c_rows.iter()) {
         assert_eq!(old.index(), new.index());
         assert!(new.generation() > old.generation());
     }
-    assert_eq!((t.live_rows(), t.row_slots()), (4, 4));
+    assert_eq!((t.live_rows(), t.row_slots()), (5, 5));
     // A new count replaces the block; the old one is free for reuse.
     let old = t.set_rows(c, 2).unwrap();
     assert_eq!(old, c_rows);
     assert_eq!(t.node(c).unwrap().rows().len(), 2);
-    assert_eq!((t.live_rows(), t.row_slots()), (3, 6));
+    assert_eq!((t.live_rows(), t.row_slots()), (4, 7));
     assert_eq!(t.set_rows(c, 65), Err(NodeError::TooManyRows { asked: 65 }));
     assert_eq!(t.node(c).unwrap().rows().len(), 2, "kept on an error");
 }
@@ -305,6 +306,137 @@ fn keys_bubble_along_the_ancestors_to_key_handlers() {
     assert_eq!(focusable(&t), 1);
 }
 
+/// The flags fixed at mount. A table root, a segment root and an overlay
+/// segment get ORIGIN and an origin row; a segment gives PAINTS; overlay
+/// is inherited and ORIGIN is not; ORIGIN or PAINTS named in the spec's
+/// flags are dropped; `set_flags` keeps all three and sets none of them.
+#[test]
+fn fixed_flags_come_from_the_mount_and_set_flags_keeps_them() {
+    let mut t = NodeTable::new();
+    let fixed = NodeFlags::OVERLAY | NodeFlags::ORIGIN | NodeFlags::PAINTS;
+    assert_eq!(fixed, NodeFlags::AT_MOUNT);
+    let flags = |t: &NodeTable, id| t.node(id).unwrap().flags();
+    let segment = |overlay, root| spec().segment(SegmentSpec { overlay, root });
+    let root = t.mount(None, At::End, spec()).unwrap();
+    assert_eq!(flags(&t, root), NodeFlags::ORIGIN, "every table root");
+    let plain = t.mount(Some(root), At::End, spec()).unwrap();
+    assert_eq!(flags(&t, plain), NodeFlags::NONE);
+    let asks = MountSpec {
+        flags: NodeFlags::ORIGIN | NodeFlags::PAINTS | NodeFlags::KEYS,
+        ..spec()
+    };
+    let asked = t.mount(Some(root), At::End, asks).unwrap();
+    assert_eq!(
+        flags(&t, asked),
+        NodeFlags::KEYS,
+        "only a segment gives them"
+    );
+    let leaf = t.mount(Some(root), At::End, segment(false, false)).unwrap();
+    assert_eq!(flags(&t, leaf), NodeFlags::PAINTS);
+    let scroll = t.mount(Some(root), At::End, segment(false, true)).unwrap();
+    assert_eq!(flags(&t, scroll), NodeFlags::ORIGIN | NodeFlags::PAINTS);
+    let overlay = t.mount(Some(root), At::End, segment(true, false)).unwrap();
+    assert_eq!(flags(&t, overlay), fixed, "an overlay segment is a root");
+    let inside = t.mount(Some(overlay), At::End, spec()).unwrap();
+    assert_eq!(flags(&t, inside), NodeFlags::OVERLAY, "inherited; no root");
+    let deeper = t
+        .mount(Some(inside), At::End, segment(false, false))
+        .unwrap();
+    assert_eq!(flags(&t, deeper), NodeFlags::OVERLAY | NodeFlags::PAINTS);
+    let flagged = MountSpec {
+        flags: NodeFlags::OVERLAY,
+        ..spec()
+    };
+    let by_flag = t.mount(Some(root), At::End, flagged).unwrap();
+    assert_eq!(
+        flags(&t, by_flag),
+        NodeFlags::OVERLAY,
+        "no segment, no root"
+    );
+    let below = t.mount(Some(by_flag), At::End, spec()).unwrap();
+    assert_eq!(flags(&t, below), NodeFlags::OVERLAY);
+    assert_eq!(t.set_flags(overlay, NodeFlags::FOCUSABLE), Ok(fixed));
+    assert_eq!(flags(&t, overlay), fixed | NodeFlags::FOCUSABLE);
+    assert_eq!(
+        t.set_flags(plain, fixed | NodeFlags::KEYS),
+        Ok(NodeFlags::NONE)
+    );
+    assert_eq!(flags(&t, plain), NodeFlags::KEYS, "nor set by it");
+    for id in [
+        root, plain, asked, leaf, scroll, overlay, inside, deeper, by_flag, below,
+    ] {
+        let node = t.node(id).unwrap();
+        assert_eq!(
+            node.origin_row().is_some(),
+            node.flags().contains(NodeFlags::ORIGIN),
+            "{id:?}: an origin row exactly when ORIGIN"
+        );
+    }
+}
+
+/// An origin row is a one-row block of its own: outside the declared rows,
+/// untouched by `set_rows`, reported and freed at unmount, and reused with
+/// a new generation.
+#[test]
+fn origin_rows_are_their_own_block_for_the_nodes_life() {
+    let mut t = NodeTable::new();
+    let root = t
+        .mount(None, At::End, MountSpec { rows: 2, ..spec() })
+        .unwrap();
+    let origin = t.node(root).unwrap().origin_row().unwrap();
+    let rows = t.node(root).unwrap().rows();
+    assert!(rows.iter().all(|row| row.index() != origin.index()));
+    assert_eq!(t.live_rows(), 3);
+    let inner = spec().segment(SegmentSpec {
+        overlay: false,
+        root: true,
+    });
+    let child = t.mount(Some(root), At::End, inner).unwrap();
+    let child_origin = t.node(child).unwrap().origin_row().unwrap();
+    t.set_rows(child, 4).unwrap();
+    assert_eq!(t.node(child).unwrap().origin_row(), Some(child_origin));
+    assert_eq!(t.live_rows(), 8);
+    let mut gone = Vec::new();
+    t.unmount(root, |u| gone.push((u.id, u.origin))).unwrap();
+    assert_eq!(gone, [(child, Some(child_origin)), (root, Some(origin))]);
+    assert_eq!(t.live_rows(), 0);
+    let again = t.mount(None, At::End, spec()).unwrap();
+    let reused = t.node(again).unwrap().origin_row().unwrap();
+    assert!(
+        [origin, child_origin]
+            .iter()
+            .any(|old| old.index() == reused.index() && reused.generation() > old.generation()),
+        "{reused:?} reuses a freed origin row with a new generation"
+    );
+}
+
+/// A mount whose origin row does not fit is refused, and the block it took
+/// for its declared rows is freed for the next mount.
+#[test]
+fn an_origin_row_past_the_row_space_refuses_the_mount_and_frees_its_rows() {
+    let mut t = NodeTable::new();
+    // Rows 0 to 2: the root's row and origin row, and one more.
+    t.rows_mut_for_test().set_limit_for_test(2);
+    let one = MountSpec { rows: 1, ..spec() };
+    let root = t.mount(None, At::End, one).unwrap();
+    assert_eq!((t.live_rows(), t.row_slots()), (2, 2));
+    let inner = one.segment(SegmentSpec {
+        overlay: false,
+        root: true,
+    });
+    assert_eq!(
+        t.mount(Some(root), At::End, inner),
+        Err(NodeError::RowsFull)
+    );
+    assert_eq!((t.len(), t.live_rows(), t.row_slots()), (1, 2, 3));
+    let plain = t.mount(Some(root), At::End, one).unwrap();
+    assert_eq!(
+        t.node(plain).unwrap().rows().get(0).unwrap().index(),
+        2,
+        "the refused mount's block serves the next"
+    );
+}
+
 #[test]
 fn preorder_walks_a_subtree_and_stops_at_its_root() {
     let mut t = NodeTable::new();
@@ -363,7 +495,9 @@ fn a_slot_and_a_row_block_at_their_last_generation_are_retired() {
         .mount(None, At::End, MountSpec { rows: 2, ..spec() })
         .unwrap();
     assert_eq!(next.index(), 1, "the retired slot is never reused");
-    assert_eq!(t.node(next).unwrap().rows().get(0).unwrap().index(), 2);
+    // Rows 0 and 1 are retired; the old origin row (2) serves again.
+    assert_eq!(t.node(next).unwrap().rows().get(0).unwrap().index(), 3);
+    assert_eq!(t.node(next).unwrap().origin_row().unwrap().index(), 2);
     assert_eq!(t.id_at(0), None);
 }
 
@@ -388,7 +522,11 @@ fn a_mount_anchored_outside_its_parent_is_refused() {
         t.mount(Some(child), At::After(root), with_rows),
         Err(NodeError::NotASibling)
     );
-    assert_eq!((t.len(), t.slots(), t.row_slots()), (4, 4, 0));
+    assert_eq!(
+        (t.len(), t.slots(), t.row_slots()),
+        (4, 4, 2),
+        "the two roots' origin rows"
+    );
     assert_eq!(kids(&t, root), [child]);
     let first = t.mount(None, At::Before(root), spec()).unwrap();
     assert_eq!(t.roots().iter().collect::<Vec<_>>(), [first, root, other]);
@@ -416,18 +554,20 @@ fn siblings_iterate_from_both_ends_until_they_meet() {
 #[test]
 fn a_full_row_space_refuses_a_mount_and_a_new_row_count() {
     let mut t = NodeTable::new();
-    t.rows_mut_for_test().set_limit_for_test(2);
+    // Rows 0 to 3: two for the root's block, one for its origin row, one
+    // spare.
+    t.rows_mut_for_test().set_limit_for_test(3);
     let with = |rows| MountSpec { rows, ..spec() };
     let root = t.mount(None, At::End, with(2)).unwrap();
     assert_eq!(
         t.mount(Some(root), At::End, with(2)),
         Err(NodeError::RowsFull)
     );
-    assert_eq!((t.len(), t.slots(), t.row_slots()), (1, 1, 2));
+    assert_eq!((t.len(), t.slots(), t.row_slots()), (1, 1, 3));
     assert_eq!(t.set_rows(root, 3), Err(NodeError::RowsFull));
     assert_eq!(t.node(root).unwrap().rows().len(), 2, "kept on an error");
     let one = t.mount(Some(root), At::End, with(1)).unwrap();
-    assert_eq!(t.node(one).unwrap().rows().get(0).unwrap().index(), 2);
+    assert_eq!(t.node(one).unwrap().rows().get(0).unwrap().index(), 3);
     assert_eq!(
         t.mount(Some(root), At::End, with(1)),
         Err(NodeError::RowsFull)
@@ -436,7 +576,7 @@ fn a_full_row_space_refuses_a_mount_and_a_new_row_count() {
     let again = t.mount(Some(root), At::End, with(1)).unwrap();
     assert_eq!(
         t.node(again).unwrap().rows().get(0).unwrap().index(),
-        2,
+        3,
         "a freed block still serves at the limit"
     );
 }
@@ -468,7 +608,7 @@ fn a_panicking_unmount_callback_still_removes_the_whole_subtree() {
     for id in [b, b1, b2, b11] {
         assert!(!t.contains(id), "{id:?} is freed");
     }
-    assert_eq!((t.len(), t.live_rows()), (3, 0));
+    assert_eq!((t.len(), t.live_rows()), (3, 1), "the root's origin row");
     assert_eq!(t.preorder(root).unwrap().collect::<Vec<_>>(), [root, a, c]);
     // The freed slots are all reusable.
     for _ in 0..4 {
