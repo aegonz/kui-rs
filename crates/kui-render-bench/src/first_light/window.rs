@@ -6,7 +6,9 @@
 //!   each drawable's presented time), its event channel and its vsync
 //!   source on the process's link thread; stamps each pointer move with
 //!   kui-host's event clock and sends it down the channel; forwards the
-//!   window's occlusion and size; stamps the window's show and its first
+//!   window's occlusion, size and full-screen state (the loop keeps the
+//!   display's drawables in full screen, and drops them after a rest only
+//!   in a window); stamps the window's show and its first
 //!   not-occluded report. It ends the run `--seconds` after the show: the
 //!   core builds nothing from then on, and [`SETTLE`] later the frame
 //!   thread is asked to stop.
@@ -95,6 +97,7 @@ use kui_host::graphics::{
 };
 use kui_host::input::InputEvent;
 use kui_host::window::display_info::WindowDisplay;
+use kui_host::window::placement::WindowPresentation;
 use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, WindowRenderer};
 use kui_types::Size;
 use serde_json::json;
@@ -142,7 +145,11 @@ const LOOP_COSTS: &str = "per frame (frame thread, kui-host's paced window loop)
     stamp, one channel send (a lock), one wake of the frame thread. Per tick (the link's run \
     loop): the run's tick count and the tick's two words (three relaxed atomics), the wake \
     slot's store and, only while the loop runs its link for the scheduler's slots, one wake \
-    (a paced loop's ticks wake nothing). Twice per run (no frame's path): a census of the \
+    (a paced loop's ticks wake nothing). Per configure of the layer's drawables (the loop's: \
+    its display, and on a display that wants three a rest's drop before the burst's first \
+    frame and rise after its eighth present call, F-142): two clock reads and, for the first \
+    64, one push under a lock; see drawable_configures. Per main-thread wake while the window \
+    is full screen, and per resize: one read of winit's full-screen state. Twice per run (no frame's path): a census of the \
     process's threads, after the first frame's present call (frame thread) and at the run's end \
     (main thread), for the per-thread CPU table.";
 /// Where the display check reads its bounds, for the run's files.
@@ -178,7 +185,14 @@ struct Bridge {
     /// The main thread's census of the process's threads at the run's end,
     /// taken before it stamps `end_ns`.
     threads_last: Mutex<Option<Census>>,
+    /// The first [`DRAWABLE_LOG`] configures of the layer's drawables the
+    /// loop made (its display, a rest's drop and rise, full screen): the
+    /// count, the configure's start (a stamp) and its ns.
+    drawable_configures: Mutex<Vec<[u64; 3]>>,
 }
+
+/// The configures [`Bridge::drawable_configures`] keeps.
+const DRAWABLE_LOG: usize = 64;
 
 /// The window's link, counting its starts for the run's files.
 struct CountedLink {
@@ -218,10 +232,15 @@ impl LinkControl for CountedLink {
 }
 
 /// The window's surface, with the `--drawables` arm: the layer keeps the
-/// arm's drawable count whatever the pacer asks for.
+/// arm's drawable count whatever the loop asks for (configured when the
+/// loop first follows the display, and not again: a rest's drop and rise
+/// leave it). Each configure is logged for the run's files.
 struct ArmSurface {
     surface: WindowSurface,
     drawables: Option<u32>,
+    /// The count the loop last configured (0: none yet).
+    layer: u32,
+    bridge: Arc<Bridge>,
 }
 
 impl Present for ArmSurface {
@@ -249,7 +268,19 @@ impl Present for ArmSurface {
     }
 
     fn set_drawables(&mut self, drawables: u32) {
-        Present::set_drawables(&mut self.surface, self.drawables.unwrap_or(drawables));
+        let count = self.drawables.unwrap_or(drawables);
+        if self.drawables.is_some() && count == self.layer {
+            return;
+        }
+        let from = Instant::now();
+        Present::set_drawables(&mut self.surface, count);
+        let took = u64::try_from(from.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.layer = count;
+        if let Ok(mut log) = self.bridge.drawable_configures.lock()
+            && log.len() < DRAWABLE_LOG
+        {
+            log.push([u64::from(count), stamp_ns(from), took]);
+        }
     }
 
     fn frame_latency(&self) -> u32 {
@@ -453,6 +484,8 @@ struct Open {
     _follower: Option<DisplayFollower>,
     /// The display the frame thread's pacer was last given.
     display: PaceDisplay,
+    /// The presentation the frame thread's loop was last given.
+    presentation: WindowPresentation,
     /// When the run ends: `--seconds` after the show.
     end: Instant,
     /// When the frame thread is asked to stop: [`SETTLE`] after the end.
@@ -659,6 +692,8 @@ impl App {
             presenter: ArmSurface {
                 surface,
                 drawables: self.args.drawables,
+                layer: 0,
+                bridge: Arc::clone(&self.bridge),
             },
             wake,
             events: events_rx,
@@ -690,6 +725,7 @@ impl App {
             thread: Some(thread),
             _follower: follower,
             display,
+            presentation: WindowPresentation::Windowed,
             end: shown + self.args.duration(),
             stop_at: None,
         });
@@ -718,6 +754,24 @@ impl App {
                 threads::census(stamp_ns(Instant::now()));
             self.bridge.end_ns.store(stamp_ns(now), Ordering::Release);
             open.stop_at = Some(now + SETTLE);
+        }
+    }
+
+    /// Tell the frame thread's loop when the window entered or left full
+    /// screen, as winit has it: winit marks the window full screen as AppKit
+    /// starts the move in (before the resizes into it) and windowed once the
+    /// move out has ended. A zoomed window counts as windowed.
+    fn follow_presentation(open: &mut Open) {
+        let presentation = if open.window.fullscreen().is_some() {
+            WindowPresentation::Fullscreen
+        } else {
+            WindowPresentation::Windowed
+        };
+        if presentation != open.presentation {
+            open.presentation = presentation;
+            let _ = open
+                .events
+                .send(HostEvent::PresentationChanged { presentation });
         }
     }
 
@@ -774,9 +828,13 @@ impl ApplicationHandler<Done> for App {
                 }
                 Some(HostEvent::Occluded { occluded })
             }
-            WindowEvent::Resized(size) => Some(HostEvent::Resized {
-                geometry: Self::geometry(size, self.scale),
-            }),
+            WindowEvent::Resized(size) => {
+                // A move into full screen reaches the loop before its sizes.
+                Self::follow_presentation(&mut open);
+                Some(HostEvent::Resized {
+                    geometry: Self::geometry(size, self.scale),
+                })
+            }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.scale = scale_factor;
                 Some(HostEvent::ScaleFactorChanged {
@@ -806,6 +864,11 @@ impl ApplicationHandler<Done> for App {
         let Some(mut open) = self.open.take() else {
             return;
         };
+        // The move out of full screen ends after its last resize: read
+        // winit's state on each wake while the window is full screen.
+        if open.presentation == WindowPresentation::Fullscreen {
+            Self::follow_presentation(&mut open);
+        }
         let now = Instant::now();
         if now >= open.end {
             self.end_run(&mut open, now);
@@ -1072,6 +1135,7 @@ impl FirstLight {
                 "frame_thread_wakes": frame_thread_wakes,
                 "scene": self.scene_json(),
                 "pacer": pacer,
+                "drawable_configures": self.drawable_configures(),
                 "frame_thread_cpu": cpu,
                 "process_cpu": process_cpu,
                 "thread_cpu": thread_cpu,
@@ -1098,6 +1162,7 @@ impl FirstLight {
                 "link_ticks": link_ticks,
                 "frame_thread_wakes": frame_thread_wakes,
                 "pacer": pacer,
+                "drawable_configures": self.drawable_configures(),
                 "frame_thread_cpu": cpu,
                 "process_cpu": process_cpu,
                 "thread_cpu": thread_cpu,
@@ -1122,6 +1187,15 @@ impl FirstLight {
             "drawables_arm": args.drawables,
             "keep_link_arm": args.keep_link,
         })
+    }
+
+    /// The layer's drawable configures the run logged.
+    fn drawable_configures(&self) -> Vec<[u64; 3]> {
+        self.bridge
+            .drawable_configures
+            .lock()
+            .map(|log| log.clone())
+            .unwrap_or_default()
     }
 
     /// The pacer's counts and state at the loop's end.
