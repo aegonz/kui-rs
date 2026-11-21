@@ -241,3 +241,49 @@ fn drain_with_a_feed(
     drains.sort_by(f64::total_cmp);
     drains[drains.len() / 2]
 }
+
+/// The retire pass: `n` cells made for two windows, each read in window B
+/// through its own subscription, and every subscription dropped in one
+/// frame, so the next drain releases `n` slots and frees `n` ids. Beside
+/// it, the drain of the same cells all stored and none ended. Medians of
+/// 201 frames.
+#[test]
+#[ignore = "a timing reading; run with --ignored in release"]
+fn retire_pass_costs() {
+    for n in [64_usize, 1_024, 4_096] {
+        let (a, b) = (Changes::new(n, || {}), Changes::new(n, || {}));
+        let mut rows = Rows::new(&b);
+        let mut cells: Vec<_> = (0..n as u64)
+            .map(|value| Latest::with_windows(&a, 2, value))
+            .collect();
+        let (mut ended, mut stored) = (Vec::new(), Vec::new());
+        for frame in 1..=201_u64 {
+            let subs: Vec<_> = cells
+                .iter()
+                .map(|(cell, _)| cell.subscribe(&b).expect("a free slot"))
+                .collect();
+            rows.take(|_| {});
+            for sub in &subs {
+                black_box(rows.latest(sub));
+            }
+            for (value, (_, tx)) in (frame * 100_000..).zip(&mut cells) {
+                tx.store(value);
+            }
+            let start = Instant::now();
+            assert!(rows.take(|_| {}));
+            stored.push(start.elapsed().as_secs_f64() * 1e6);
+            drop(subs);
+            let start = Instant::now();
+            assert!(rows.take(|_| {}));
+            ended.push(start.elapsed().as_secs_f64() * 1e6);
+        }
+        ended.sort_by(f64::total_cmp);
+        stored.sort_by(f64::total_cmp);
+        println!(
+            "{n} subscriptions ended: {:.2} us a drain ({:.1} ns each); {n} stored, none ended: {:.2} us",
+            ended[100],
+            ended[100] * 1e3 / n as f64,
+            stored[100]
+        );
+    }
+}

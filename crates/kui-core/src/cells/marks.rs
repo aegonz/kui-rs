@@ -151,7 +151,10 @@ struct SlotMark {
 }
 
 /// A slot's count of handles, and its epoch: how many times it has moved
-/// to `LIVE`. Both change only under the cell's lock.
+/// to `LIVE`. Both change only under the cell's lock. The epoch wraps: a
+/// stale entry would need 2^32 moves of its slot to `LIVE` while it waits
+/// in one drain's list, and each drop between them pushes an entry of its
+/// own.
 #[derive(Clone, Copy, Default)]
 struct Held {
     handles: u32,
@@ -259,8 +262,6 @@ impl Slots {
         let slot = match free {
             Some(slot) => slot,
             None => {
-                // A drain may have released a slot since the load above.
-                let word = this.word.load(Ordering::Acquire);
                 let released = (0..this.marks.len()).find(|&slot| state(word, slot) == RELEASED);
                 let slot = released.ok_or(SubscribeError::NoSlot)?;
                 // Reclaim: wait out a writer that may be reading it.
@@ -326,16 +327,12 @@ impl Slots {
     }
 
     /// The drain's half of a retired subscription, under the cell's lock:
-    /// if `slot` is still at `epoch` (not revived since the drop that
-    /// retired it), make it `RELEASED` from `DROPPED` and run `free`, which
-    /// takes the window's ids lock (the cell's lock comes first, as in the
-    /// last drop).
-    pub(crate) fn release(&self, slot: usize, epoch: u32, free: impl FnOnce()) {
+    /// if `slot` is still at `epoch` (not moved to `LIVE` since the drop
+    /// that retired it), make it `RELEASED` from `DROPPED`. Returns whether
+    /// it did; the caller then frees the id.
+    pub(crate) fn release(&self, slot: usize, epoch: u32) -> bool {
         let held = self.lock();
-        if held[slot].epoch == epoch && self.cas(slot, DROPPED, RELEASED, false) {
-            free();
-        }
-        drop(held);
+        held[slot].epoch == epoch && self.cas(slot, DROPPED, RELEASED, false)
     }
 
     /// The last drop's own release, in a window with no drain: the caller
@@ -399,10 +396,10 @@ impl Drop for Sub {
         self.slots
             .word
             .fetch_xor((LIVE ^ DROPPED) << (2 * self.slot), Ordering::AcqRel);
-        // Retire, then mark: the frame the mark wakes finds the entry. A
-        // drain that frees the id first leaves a spurious mark, which an id
-        // allows. Through our own copy: the slot's may be reclaimed once
-        // released.
+        // Retire, then mark: the frame the mark wakes finds the entry. In a
+        // window with no drain, `retire` frees the id at once, and the mark
+        // is spurious, which an id allows. Through our own copy: the
+        // slot's may be reclaimed once released.
         self.changes.retire(Retired {
             id: self.id,
             slots: Arc::clone(&self.slots),
@@ -510,19 +507,17 @@ mod tests {
         assert!(taken(&b).is_empty(), "the reclaimed slot no longer marks b");
     }
 
-    /// The review's sequence for a stale retire entry, with the drain's
-    /// middle opened up through its `release_row` call:
+    /// A retire entry made stale by a revival, with the drain's middle
+    /// opened up through its `release_row` call:
     /// 1. B's last handle drops (entry 1), and B's drain takes entry 1;
     /// 2. B subscribes again (a revival, same id) and drops again (entry 2);
-    /// 3. the drain releases through entry 1;
-    /// 4. window C reclaims the slot, if it can, and drops its handle;
-    /// 5. B's next drain releases through entry 2.
+    /// 3. the drain releases through entry 1: nothing, the slot moved since;
+    /// 4. window C finds no slot, B's being still dropped;
+    /// 5. B's next drain releases through entry 2, and C can subscribe.
     ///
-    /// Without the epoch, step 3 releases the slot entry 2 dropped, step 5
-    /// releases C's, and B's id is freed twice while C's never is. Without
-    /// the revival's bump alone, step 3 frees B's id while entry 2's row is
-    /// still to be cleared, so a new cell could take the id over a row that
-    /// holds this cell's claim.
+    /// Without the epoch check, or without the revival's bump, step 3 frees
+    /// B's id while entry 2 still waits, and entry 2's `release_row` later
+    /// clears the row of whichever cell took the id.
     #[test]
     fn a_stale_retire_entry_releases_nothing() {
         let (a, b, c) = (window(), window(), window());
@@ -541,18 +536,42 @@ mod tests {
             (vec![], DROPPED),
             "step 3: the stale entry released nothing"
         );
-        let in_c = Slots::subscribe(&slots, &c);
-        drop(in_c);
+        assert_eq!(
+            Slots::subscribe(&slots, &c).err(),
+            Some(SubscribeError::NoSlot),
+            "step 4: B's slot is still dropped"
+        );
         drain(&b);
-        drain(&c);
         assert_eq!(
             b.free_ids(),
             (vec![id.index() as u32], 1),
-            "B's one id, freed once"
+            "step 5: B's one id, freed once"
         );
-        let (free, made) = c.free_ids();
-        assert_eq!(free.len(), made as usize, "every id C took is free");
-        assert!(Slots::subscribe(&slots, &c).is_ok(), "the slot is free");
+        drop(Slots::subscribe(&slots, &c).expect("step 5 released the slot"));
+        drain(&c);
+        assert_eq!(c.free_ids(), (vec![0], 1), "C's one id is free");
+    }
+
+    /// A reclaim between a drop and its stale entry, all inside the drain's
+    /// `release_row` call: B revives its slot and drops it again, a nested
+    /// drain releases it through the newer entry, and C reclaims the slot
+    /// and drops it. The outer drain then meets C's dropped slot with B's
+    /// first entry. Without the epoch check it releases C's slot and frees
+    /// B's id a second time, and C's id is never freed.
+    #[test]
+    fn a_reclaimed_slot_is_not_released_by_an_older_entry() {
+        let (a, b, c) = (window(), window(), window());
+        let slots = Slots::new(2);
+        let _first = Slots::subscribe(&slots, &a).unwrap();
+        drop(Slots::subscribe(&slots, &b).unwrap());
+        b.drain_retired(&mut Vec::new(), |_| {
+            drop(Slots::subscribe(&slots, &b).unwrap());
+            drain(&b);
+            drop(Slots::subscribe(&slots, &c).expect("the slot was released"));
+        });
+        drain(&c);
+        assert_eq!(b.free_ids(), (vec![0], 1), "B's one id, freed once");
+        assert_eq!(c.free_ids(), (vec![0], 1), "C's one id is free");
     }
 
     #[test]
