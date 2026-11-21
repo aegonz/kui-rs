@@ -763,6 +763,25 @@ fn a_key_named_twice_is_two_children() {
     assert_eq!(w.children(), now);
 }
 
+/// A stale index entry is not given out: after the index is built, key
+/// 1's child changes body type, so it is unmounted and the new child
+/// takes its slot (whose stamp a mount clears); the second 1 looks the
+/// key up and finds the old id, which is no longer the slot's child, so
+/// it mounts a third.
+#[test]
+fn a_stale_entry_in_a_reused_slot_is_not_given_out() {
+    let mut w = Window::new(entries(&[0, 1, 2, 3]));
+    let ids = w.list().ids.clone();
+    let mut list = entries(&[3, 0, 1, 1, 2]);
+    list[2].2 |= Does::OTHER;
+    w.set_list(list);
+    let now = w.list().ids.clone();
+    assert_eq!([now[0], now[1], now[4]], [ids[3], ids[0], ids[2]]);
+    assert_eq!(now[2].index(), ids[1].index(), "the slot is reused");
+    assert!(!ids.contains(&now[2]) && !ids.contains(&now[3]));
+    assert_eq!(w.children(), now);
+}
+
 /// Past `u32::MAX` index builds the stamps start again, cleared: a child
 /// named that many builds ago is not taken for one named now. Its control
 /// is the stamp itself: without the clear, the old stamp equals the new.
