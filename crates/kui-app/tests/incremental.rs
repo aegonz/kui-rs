@@ -56,10 +56,12 @@ fn passes_and_covers(run: Run) {
         "no events left by the budget: {summary:?}"
     );
     assert!(summary.spun > 0, "no deferred Build: {summary:?}");
-    assert!(
-        summary.shared_equal > 0 && summary.shared_unequal > 0,
-        "no equal or no unequal Shared store: {summary:?}"
-    );
+    for shared in 0..2 {
+        assert!(
+            summary.shared_equal[shared] > 0 && summary.shared_unequal[shared] > 0,
+            "no equal or no unequal store into Shared {shared}: {summary:?}"
+        );
+    }
     // Deferred runs put fresh comparisons off; a loop that deferred for
     // ever would starve them. At least half of those owed are made.
     let owed = summary.steps / run.fresh_every;
