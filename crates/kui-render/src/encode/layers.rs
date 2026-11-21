@@ -27,24 +27,28 @@
 //! (the highest and lowest layer of each kind inside it). A run's absolute
 //! layer is its offset plus its groups' bases.
 //!
-//! **Exact runs** (F-143). Footprints are padded and closed, so rows that
-//! touch overlap. A run of snapped plain quads on a row of whole quarter
-//! turns, each record at least a device pixel across ([`exact_run`]), draws
-//! only inside its bounds with each corner snapped to a whole pixel, and
-//! two such runs of one row that share an edge compute it with the same
+//! **Exact runs.** Footprints are padded and closed, so rows that touch
+//! overlap. A run of snapped plain quads on a row of whole quarter turns,
+//! each record at least a device pixel across ([`exact_run`]), draws only
+//! inside its bounds with each corner snapped to a whole pixel, and two
+//! such runs of one row that share an edge compute it with the same
 //! expression. So two exact runs of one row overlap for draw order only if
 //! their bounds' interiors do (an open test); every other pair keeps the
 //! padded test. A flush list then layers as one with gaps between its rows.
+//! The passes read an entry's exactness with its slot, once, and a
+//! candidate's only when the entry is exact.
 //!
 //! **Caching.** A run's footprint, exactness and layer offset live in its
 //! `RunInfo` and are computed again only when the run is new, its shape
-//! (bounds, row, pad, kind, run flags) changed, it moved in painter's
-//! order, its row's container geometry changed (or its row turned on or
-//! off the axes), or its group is not the one its offset was computed in. Such runs are seeds: each is layered again, and so is every
-//! later entry overlapping its old or new footprint, and every entry
-//! overlapping a footprint that was vacated; an entry whose offset changes
-//! sends its later overlapping entries round again in turn. When a
-//! quarter of a group's entries are seeds the group is layered whole.
+//! (bounds, row, pad, kind, run flags, one record or more) changed, it
+//! moved in painter's order, its row's container geometry or device scales
+//! changed (a turn off the axes zeroes them), or its group is not the one
+//! its offset was computed in. Such runs are seeds: each is layered again,
+//! and so is every later entry overlapping its old or new footprint, and
+//! every entry overlapping a footprint that was vacated; an entry whose
+//! offset changes sends its later overlapping entries round again in turn.
+//! When a quarter of a group's entries are seeds the group is layered
+//! whole.
 //! Theme, scroll and tick frames compute nothing.
 //!
 //! **Frames without a structural change.** A structural change (runs
@@ -107,10 +111,12 @@ struct RowGeom {
     /// For a container row: one device pixel in its units (its smallest
     /// scale's inverse).
     px: f32,
-    /// The row's resolved map to device pixels, the one its records are
-    /// drawn with, is a whole number of quarter turns: exact zeros off its
-    /// diagonal, or on it ([`on_axes`]). Its runs can be exact.
-    aligned: bool,
+    /// The device pixels one local unit spans along each local axis, under
+    /// the row's resolved map (the one its records are drawn with) when
+    /// that map is a whole number of quarter turns ([`on_axes`]); 0 when it
+    /// is not, or is not finite. Only a row with both above 0 can hold
+    /// exact runs ([`exact_run`]).
+    scales: [f32; 2],
 }
 
 impl RowGeom {
@@ -121,7 +127,7 @@ impl RowGeom {
         to_parent: IDENTITY,
         viewport: None,
         px: 1.0,
-        aligned: true,
+        scales: [1.0, 1.0],
     };
 }
 
@@ -134,15 +140,33 @@ fn on_axes(affine: &Affine) -> bool {
     (b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0)
 }
 
+/// [`RowGeom::scales`] of a row drawn with `resolved`: on the axes, each
+/// local axis's image is one device axis, so its length is the sum of its
+/// entries' sizes.
+fn device_scales(resolved: &Affine) -> [f32; 2] {
+    let [[a, b], [c, d], _] = *resolved;
+    let scales = [a.abs() + b.abs(), c.abs() + d.abs()];
+    if on_axes(resolved) && scales.iter().all(|s| s.is_finite()) {
+        scales
+    } else {
+        [0.0, 0.0]
+    }
+}
+
 /// The device pixels each record of an exact run spans on each axis, at
 /// least: past one pixel with a 64th of margin, so the quad shader never
 /// takes its hairline branch (a quad that snaps to nothing keeps the pixel
-/// its centre lies in, which can lie outside its snapped box).
+/// its centre lies in, which can lie outside its snapped box). The margin
+/// covers the f32 rounding of each corner's device position while that is
+/// under a 128th of a pixel: at a scale that is not a power of two, up to
+/// about 2^15 device pixels from the origin of the row's resolved map.
+/// Past that, a record just over a pixel across can still snap to nothing,
+/// and then share a pixel with the run beside it.
 const EXACT_SPAN: f32 = 1.0 + 1.0 / 64.0;
 
 /// Whether a run is exact: its records are snapped plain quads (the
 /// recorder's [`Run::SNAPPED_PLAIN`]), its row's resolved map is on the
-/// axes ([`RowGeom::aligned`]), and each record spans at least
+/// axes ([`RowGeom::scales`] above 0), and each record spans at least
 /// [`EXACT_SPAN`] device pixels on each axis. Such a run's pixels lie
 /// inside its bounds with each corner snapped to whole device pixels
 /// (`quad.wgsl`'s snap), so two exact runs of one row whose bounds share
@@ -150,32 +174,36 @@ const EXACT_SPAN: f32 = 1.0 + 1.0 / 64.0;
 /// the same expression of the same f32 value, and snaps to the same pixel
 /// edge.
 ///
-/// The span is the record's, for a run of one record, or
-/// [`Run::WIDE_SPAN`] for a [`Run::WIDE`] run of more; in device pixels at
-/// the least scale the row can have, its map into the container (on the
-/// axes too, so its smallest scale is its smallest entry) times the
-/// container's smallest scale (`px`'s inverse). Neither depends on a
-/// translation, so a scroll keeps every run's exactness.
+/// The spans are [`Run::WIDE_SPAN`] on each axis for a [`Run::WIDE`] run
+/// of any count, or the record's for a run of one record that is not
+/// wide, times the row's device scales. So a wide run's exactness does
+/// not read its count (a segment that draws its quad once, then twice,
+/// keeps its cache), and a wide run is exact from about half a device
+/// pixel a unit. Neither depends on a translation, so a scroll keeps every
+/// run's exactness.
+///
+/// A run of one record whose bounds are NaN or out of order fails the
+/// span test; a wide run's bounds are neither, as each of its records
+/// spans [`Run::WIDE_SPAN`] on each axis.
 ///
 /// [`Run::SNAPPED_PLAIN`]: kui_records::Run::SNAPPED_PLAIN
 /// [`Run::WIDE`]: kui_records::Run::WIDE
 /// [`Run::WIDE_SPAN`]: kui_records::Run::WIDE_SPAN
-fn exact_run(run: &RunInfo, geom: &RowGeom, px: f32) -> bool {
-    if run.flags & Run::SNAPPED_PLAIN == 0 || !geom.aligned || !on_axes(&geom.to_container) {
+#[inline]
+fn exact_run(run: &RunInfo, geom: &RowGeom) -> bool {
+    if run.flags & Run::SNAPPED_PLAIN == 0 {
         return false;
     }
     let [x0, y0, x1, y1] = run.bounds;
-    if !(x0 <= x1 && y0 <= y1 && run.bounds.iter().all(|v| v.is_finite())) {
+    let (w, h) = if run.flags & Run::WIDE != 0 {
+        (Run::WIDE_SPAN, Run::WIDE_SPAN)
+    } else if run.count == 1 {
+        (x1 - x0, y1 - y0)
+    } else {
         return false;
-    }
-    let span = match run.count {
-        1 => (x1 - x0).min(y1 - y0),
-        _ if run.flags & Run::WIDE != 0 => Run::WIDE_SPAN,
-        _ => return false,
     };
-    let [[a, b], [c, d], _] = geom.to_container;
-    let scale = (a.abs() + b.abs()).min(c.abs() + d.abs());
-    span * scale >= EXACT_SPAN * px
+    let [sx, sy] = geom.scales;
+    w * sx >= EXACT_SPAN && h * sy >= EXACT_SPAN
 }
 
 /// Whether two boxes share an interior point: an open test, so boxes that
@@ -266,13 +294,13 @@ fn geom(rows: &Rows, index: u32) -> RowGeom {
             to_parent: compose(chain, local.affine),
             viewport: viewport(local).map(|view| viewport_foot(&world, &chain, &view)),
             px: 1.0 / smallest_scale(&resolved).max(1.0e-6),
-            aligned: on_axes(&resolved),
+            scales: device_scales(&resolved),
         }
     } else {
         RowGeom {
             container: above,
             to_container: compose(chain, local.affine),
-            aligned: on_axes(&resolved),
+            scales: device_scales(&resolved),
             ..RowGeom::NONE
         }
     }
@@ -332,12 +360,13 @@ impl Containers {
         for index in 0..high {
             let new = geom(rows, index as u32);
             let old = std::mem::replace(&mut self.rows[index], new);
-            // A row that turns on or off the axes changes its runs'
-            // exactness, not their footprints: an ancestor's turn moves no
-            // footprint in its container's units.
+            // A row whose device scales change (a turn off the axes zeroes
+            // them) changes its runs' exactness, if not their footprints:
+            // an ancestor's turn moves no footprint in its container's
+            // units.
             let row_dirty = old.container != new.container
                 || old.to_container != new.to_container
-                || old.aligned != new.aligned;
+                || old.scales != new.scales;
             let px_dirty = old.px != new.px;
             let entry_dirty = old.parent != new.parent
                 || old.viewport != new.viewport
@@ -375,10 +404,12 @@ impl Containers {
     }
 
     fn get(&self, row: u32) -> RowGeom {
-        self.rows
-            .get(row as usize)
-            .copied()
-            .unwrap_or(RowGeom::NONE)
+        *self.at(row)
+    }
+
+    /// As [`Self::get`], without the copy.
+    fn at(&self, row: u32) -> &RowGeom {
+        self.rows.get(row as usize).unwrap_or(&RowGeom::NONE)
     }
 
     fn px(&self, container: u32) -> f32 {
@@ -408,6 +439,8 @@ impl Containers {
 
 /// A run's footprint in its container's units: its bounds under `map`,
 /// grown by its pad at `px` units a device pixel and a 64th of a pixel.
+/// Inlined into the footprint walks, as an outlined call costs them.
+#[inline]
 fn footprint(run: &RunInfo, map: &Affine, px: f32) -> Bounds {
     if !run.bounds.iter().all(|v| v.is_finite()) {
         return EVERYWHERE;
@@ -547,6 +580,14 @@ pub(crate) struct Layering {
     /// Per epoch: its highest absolute layer.
     pub(crate) max_layer: Vec<u32>,
     built: bool,
+}
+
+/// An entry as the passes read it ([`Layering::entry`]): its run's slot
+/// in [`DRAWN`], and its run's row and bounds when the run is exact.
+#[derive(Clone, Copy)]
+struct Entry {
+    slot: Option<u8>,
+    tight: Option<(u32, Bounds)>,
 }
 
 fn bit(bits: &[u64], at: usize) -> bool {
@@ -745,13 +786,12 @@ impl Layering {
         let info = &mut runs[entry.run as usize];
         let same = info.container == group.container;
         let was = if same { info.foot } else { EMPTY };
-        let geom = self.containers.get(info.row);
+        let geom = self.containers.at(info.row);
         let px = self.containers.px(group.container);
         let foot = footprint(info, &geom.to_container, px);
-        let exact = exact_run(info, &geom, px);
+        let exact = exact_run(info, geom);
         report.footprints += 1;
-        let seed =
-            info.stale || foot != was || exact != (same && info.exact) || info.group != group.key;
+        let seed = info.stale || foot != was || exact != info.exact || info.group != group.key;
         info.foot = foot;
         info.exact = exact;
         info.container = group.container;
@@ -1025,32 +1065,50 @@ impl Layering {
         }
     }
 
-    /// Entry `e`'s row and bounds when it is an exact run ([`exact_run`]).
-    fn tight(&self, e: usize, painter: &[PRun], runs: &[RunInfo]) -> Option<(u32, Bounds)> {
+    /// Entry `e` as the passes read it, once per entry: its run's slot,
+    /// and its run's row and bounds when the run is exact ([`exact_run`],
+    /// cached in `RunInfo::exact`); neither for a group.
+    #[inline]
+    fn entry(&self, e: usize, painter: &[PRun], runs: &[RunInfo]) -> Entry {
         let entry = self.entries[e];
         if entry & GROUP != 0 {
-            return None;
+            return Entry {
+                slot: None,
+                tight: None,
+            };
         }
-        let info = &runs[painter[entry as usize].run as usize];
-        info.exact.then_some((info.row, info.bounds))
+        let p = &painter[entry as usize];
+        let info = &runs[p.run as usize];
+        Entry {
+            slot: Some(p.slot),
+            tight: info.exact.then_some((info.row, info.bounds)),
+        }
     }
 
-    /// Whether entry `j` is an exact run of `tight`'s row (an exact run's,
-    /// from [`Self::tight`]) whose bounds share no interior point with
-    /// `tight`'s: their pixels never meet, so neither orders the other,
-    /// however their padded footprints touch (F-143).
-    fn apart(
-        &self,
-        j: usize,
-        tight: Option<(u32, Bounds)>,
-        painter: &[PRun],
-        runs: &[RunInfo],
-    ) -> bool {
-        let Some((row, bounds)) = tight else {
-            return false;
-        };
-        self.tight(j, painter, runs)
-            .is_some_and(|(other, box_)| other == row && !interiors_meet(&box_, &bounds))
+    /// The least offset entry `e` (read as `me`) may take after entry `j`,
+    /// whose footprint overlaps it: none when both are exact runs of one row
+    /// whose bounds share no interior point, as their pixels never meet;
+    /// else [`Self::contrib`]'s, a run's after a run's without its call.
+    #[expect(
+        clippy::inline_always,
+        reason = "outlined, it took list_2k_resize to 4.7 % more instructions"
+    )]
+    #[inline(always)]
+    fn after(&self, j: usize, e: usize, me: &Entry, painter: &[PRun], runs: &[RunInfo]) -> i32 {
+        let entry = self.entries[j];
+        if entry & GROUP == 0 {
+            let p = &painter[entry as usize];
+            if let Some((row, bounds)) = me.tight {
+                let info = &runs[p.run as usize];
+                if info.exact && info.row == row && !interiors_meet(&info.bounds, &bounds) {
+                    return i32::MIN;
+                }
+            }
+            if let Some(slot) = me.slot {
+                return self.off[j] + i32::from(p.slot != slot);
+            }
+        }
+        self.contrib(j, e, painter)
     }
 
     /// The slot of the run at entry `e`, or `None` for a group.
@@ -1175,14 +1233,12 @@ impl Layering {
                 let was = if same { info.foot } else { EMPTY };
                 self.prev[e] = was;
                 if info.stale || !same || self.containers.row_dirty(info.row) {
-                    let geom = self.containers.get(info.row);
+                    let geom = self.containers.at(info.row);
                     let foot = footprint(info, &geom.to_container, px);
-                    let exact = exact_run(info, &geom, px);
+                    let exact = exact_run(info, geom);
                     report.footprints += 1;
-                    let seed = info.stale
-                        || foot != was
-                        || exact != (same && info.exact)
-                        || info.group != group.key;
+                    let seed =
+                        info.stale || foot != was || exact != info.exact || info.group != group.key;
                     info.foot = foot;
                     info.exact = exact;
                     info.container = group.container;
@@ -1335,12 +1391,12 @@ impl Layering {
             self.cands.clear();
             let cands = &mut self.cands;
             self.trees[g].query(0, e - lo, &foot, |j| cands.push((lo + j) as u32));
-            let tight = self.tight(e, painter, runs);
             let mut best = 0;
-            for at in 0..self.cands.len() {
-                let j = self.cands[at] as usize;
-                if !self.apart(j, tight, painter, runs) {
-                    best = best.max(self.contrib(j, e, painter));
+            if !self.cands.is_empty() {
+                let me = self.entry(e, painter, runs);
+                for at in 0..self.cands.len() {
+                    let j = self.cands[at] as usize;
+                    best = best.max(self.after(j, e, &me, painter, runs));
                 }
             }
             report.layers += 1;
@@ -1406,21 +1462,21 @@ impl Layering {
             for at in e..end {
                 let tree = &self.trees[g];
                 let foot = tree.get(at - lo);
-                let tight = self.tight(at, painter, runs);
                 let mut best = 0;
-                for c in 0..self.cands.len() {
-                    let j = self.cands[c] as usize;
-                    if bounds_tree::overlaps(&tree.get(j - lo), &foot)
-                        && !self.apart(j, tight, painter, runs)
-                    {
-                        best = best.max(self.contrib(j, at, painter));
+                // The stretch's first entry has no candidate when the
+                // earlier entries were not queried.
+                if at > e || !self.cands.is_empty() {
+                    let me = self.entry(at, painter, runs);
+                    for c in 0..self.cands.len() {
+                        let j = self.cands[c] as usize;
+                        if bounds_tree::overlaps(&tree.get(j - lo), &foot) {
+                            best = best.max(self.after(j, at, &me, painter, runs));
+                        }
                     }
-                }
-                for j in e..at {
-                    if bounds_tree::overlaps(&tree.get(j - lo), &foot)
-                        && !self.apart(j, tight, painter, runs)
-                    {
-                        best = best.max(self.contrib(j, at, painter));
+                    for j in e..at {
+                        if bounds_tree::overlaps(&tree.get(j - lo), &foot) {
+                            best = best.max(self.after(j, at, &me, painter, runs));
+                        }
                     }
                 }
                 self.off[at] = best;
@@ -1563,9 +1619,9 @@ mod tests {
 
     #[test]
     fn a_run_is_exact_when_snapped_plain_on_the_axes_and_a_pixel_across() {
-        let geom = |to_container: Affine, aligned: bool| RowGeom {
-            to_container,
-            aligned,
+        // A row drawn with `resolved`, its map to device pixels.
+        let geom = |resolved: Affine| RowGeom {
+            scales: device_scales(&resolved),
             ..RowGeom::NONE
         };
         let run = |bounds, count, flags| RunInfo {
@@ -1575,35 +1631,66 @@ mod tests {
             ..RunInfo::default()
         };
         let plain = Run::SNAPPED_PLAIN;
-        let unit = geom(IDENTITY, true);
-        let twice = geom([[2.0, 0.0], [0.0, 2.0], [0.3, 0.7]], true);
+        let unit = geom(IDENTITY);
+        let twice = geom([[2.0, 0.0], [0.0, 2.0], [0.3, 0.7]]);
         let one = run([0.0, 0.0, 10.0, 2.0], 1, plain);
-        assert!(exact_run(&one, &unit, 1.0));
-        // A pixel and a 64th at the least, at the smallest scale the row
-        // can have: its map into the container times the container's.
-        assert!(!exact_run(&run([0.0, 0.0, 10.0, 1.0], 1, plain), &unit, 1.0));
-        assert!(exact_run(&run([0.0, 0.0, 10.0, 0.51], 1, plain), &twice, 1.0));
-        assert!(!exact_run(&run([0.0, 0.0, 10.0, 0.5], 1, plain), &twice, 1.0));
-        assert!(!exact_run(&one, &unit, 2.0), "2 units at half a pixel each");
-        // A quarter turn is on the axes; a slight turn is not, nor a row
-        // whose resolved map is off them, nor an unflagged run.
-        let turn = geom([[0.0, 3.0], [-3.0, 0.0], [0.0, 0.0]], true);
-        assert!(exact_run(&one, &turn, 1.0));
-        let tilted = geom([[1.0, 1.0e-7], [0.0, 1.0], [0.0, 0.0]], true);
-        assert!(!exact_run(&one, &tilted, 1.0));
-        assert!(!exact_run(&one, &geom(IDENTITY, false), 1.0));
-        assert!(!exact_run(&run([0.0, 0.0, 10.0, 2.0], 1, 0), &unit, 1.0));
+        assert!(exact_run(&one, &unit));
+        // A pixel and a 64th at the least, on each axis.
+        assert!(!exact_run(&run([0.0, 0.0, 10.0, 1.0], 1, plain), &unit));
+        assert!(!exact_run(&run([0.0, 0.0, 1.0, 10.0], 1, plain), &unit));
+        assert!(exact_run(&run([0.0, 0.0, 10.0, 0.51], 1, plain), &twice));
+        assert!(!exact_run(&run([0.0, 0.0, 10.0, 0.5], 1, plain), &twice));
+        // Each local axis at its own scale: 2 units across at 0.5 px a unit
+        // is not enough, 10 units at 0.5 is.
+        let squeezed = geom([[4.0, 0.0], [0.0, 0.5], [0.0, 0.0]]);
+        assert!(!exact_run(&one, &squeezed));
+        assert!(exact_run(&run([0.0, 0.0, 1.0, 10.0], 1, plain), &squeezed));
+        // A quarter turn is on the axes, its local x along the device's y;
+        // a slight turn is not, nor an unflagged run.
+        let turn = geom([[0.0, 3.0], [-0.5, 0.0], [0.0, 0.0]]);
+        assert!(!exact_run(&one, &turn), "2 units at 0.5 px");
+        assert!(exact_run(&run([0.0, 0.0, 1.0, 10.0], 1, plain), &turn));
+        let tilted = geom([[1.0, 1.0e-7], [0.0, 1.0], [0.0, 0.0]]);
+        assert_eq!(tilted.scales, [0.0, 0.0]);
+        assert!(!exact_run(&one, &tilted));
+        assert!(!exact_run(&run([0.0, 0.0, 10.0, 2.0], 1, 0), &unit));
+        // A map that is not finite.
+        assert!(!exact_run(
+            &one,
+            &geom([[f32::INFINITY, 0.0], [0.0, 1.0], [0.0; 2]])
+        ));
         // More records than one: only a wide run, whose records span 2
         // units each.
         let many = run([0.0, 0.0, 10.0, 10.0], 3, plain);
-        assert!(!exact_run(&many, &twice, 1.0));
+        assert!(!exact_run(&many, &twice));
         let wide = run([0.0, 0.0, 10.0, 10.0], 3, plain | Run::WIDE);
-        assert!(exact_run(&wide, &unit, 1.0));
-        let half = geom([[0.5, 0.0], [0.0, 0.5], [0.0, 0.0]], true);
-        assert!(!exact_run(&wide, &half, 1.0));
+        assert!(exact_run(&wide, &unit));
+        assert!(!exact_run(
+            &wide,
+            &geom([[0.5, 0.0], [0.0, 0.5], [0.0, 0.0]])
+        ));
+        // A wide run of one record is held to the same 2 units: its
+        // exactness does not read its count.
+        let (small, half) = (
+            geom([[0.4, 0.0], [0.0, 0.4], [0.0, 0.0]]),
+            geom([[0.6, 0.0], [0.0, 0.6], [0.0, 0.0]]),
+        );
+        let wide_one = run([0.0, 0.0, 10.0, 10.0], 1, plain | Run::WIDE);
+        assert!(!exact_run(&wide_one, &small));
+        assert!(exact_run(&wide_one, &half));
+        assert!(exact_run(
+            &RunInfo {
+                count: 2,
+                ..wide_one
+            },
+            &half
+        ));
         // Bounds that are not numbers, or out of order.
-        assert!(!exact_run(&run([f32::NAN, 0.0, 10.0, 2.0], 1, plain), &unit, 1.0));
-        assert!(!exact_run(&run([10.0, 0.0, 0.0, 2.0], 1, plain), &unit, 1.0));
+        assert!(!exact_run(
+            &run([f32::NAN, 0.0, 10.0, 2.0], 1, plain),
+            &unit
+        ));
+        assert!(!exact_run(&run([10.0, 0.0, 0.0, 2.0], 1, plain), &unit));
     }
 
     #[test]
