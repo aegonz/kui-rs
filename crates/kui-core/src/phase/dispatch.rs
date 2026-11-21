@@ -90,6 +90,15 @@
 //! A cancel also goes to the node that handled the drag's start or the
 //! long press, when that is not the node the cancel already reached.
 //!
+//! **The wheel latch.** A phased scroll ([`crate::input::WheelPhase`])
+//! keeps to the hit target its first event found, from its `Began`
+//! through the momentum after its fingers lift, with no hit test, so an
+//! inner scroller that slides under the pointer does not take it. The OS
+//! taking the pointer ([`Input::Cancel`]) sends that target a `Cancelled`
+//! wheel and drops the rest of the sequence, and so does the target's
+//! unmount (with no event); the next sequence begins afresh. A wheel click (no phase) is hit-tested, and a
+//! captor takes every wheel.
+//!
 //! **Cost.** A frame with no input and no deadline due dispatches nothing.
 //! Nothing here allocates once the chain, the scan's path, the focus and
 //! gesture paths and the index's stack have held as many entries as they
@@ -102,7 +111,7 @@ use super::hit::{Cursor, STACK};
 use super::measure::rect_size;
 use super::{Lease, Marks, Phases, StateId, Tree};
 use crate::input::{
-    Button, Event, Handled, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp,
+    Button, Event, Handled, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp, WheelPhase,
 };
 use crate::layout::Size;
 use crate::node::{NodeFlags, NodeId, NodeTable};
@@ -140,6 +149,18 @@ struct Gesture {
     dragging: bool,
     /// The long press fired: no click.
     longed: bool,
+}
+
+/// Where a phased scroll goes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Latch {
+    /// No sequence: the next phased wheel is hit-tested and latches.
+    #[default]
+    Open,
+    /// The sequence keeps to this node.
+    To(NodeId),
+    /// The sequence lost its node: the rest of it goes nowhere.
+    Dropped,
 }
 
 /// The last click: the one the next click's count follows.
@@ -235,6 +256,7 @@ pub(super) struct InputState {
     gesture_by: Option<NodeId>,
     /// A gesture's target and its ancestors, each at its origin.
     path: Vec<Hop>,
+    latch: Latch,
 }
 
 impl InputState {
@@ -259,6 +281,7 @@ impl InputState {
             last_click: None,
             gesture_by: None,
             path: Vec::with_capacity(DEPTH),
+            latch: Latch::Open,
         }
     }
 }
@@ -587,20 +610,17 @@ impl Phases {
                 }
                 self.click(button, at, modifiers, stamp, now);
             }
-            Input::Wheel { delta, phase, .. } => {
-                if let Some(at) = self.input.pointer {
-                    let event = Event::Wheel { at, delta, phase };
-                    let out = self.pointer_event(&event, at, stamp, now, false);
-                    self.settle(out, stamp, now);
-                }
-            }
+            Input::Wheel { delta, phase, .. } => self.wheel(delta, phase, stamp, now),
             Input::Leave { .. } => {
                 self.input.pointer = None;
                 if self.input.captor.is_none() {
                     self.leave_all(stamp, now);
                 }
             }
-            Input::Cancel { .. } => self.cancel(stamp, now),
+            Input::Cancel { .. } => {
+                self.cancel(stamp, now);
+                self.end_latch(stamp, now);
+            }
             Input::Blur { .. } => {
                 if self.input.buttons != 0 || self.input.captor.is_some() {
                     self.cancel(stamp, now);
@@ -774,6 +794,59 @@ impl Phases {
         if to.is_some() {
             self.set_focus(to, stamp, now);
         }
+    }
+
+    /// A wheel: to the captor, or by a hit test when it has no phase or
+    /// begins a sequence, or else to its sequence's latch.
+    fn wheel(&mut self, delta: Point, phase: WheelPhase, stamp: Stamp, now: Instant) {
+        let Some(at) = self.input.pointer else {
+            if phase.ends() {
+                self.input.latch = Latch::Open;
+            }
+            return;
+        };
+        let event = Event::Wheel { at, delta, phase };
+        let latch = self.input.latch;
+        if self.input.captor.is_some()
+            || phase == WheelPhase::None
+            || phase == WheelPhase::Began
+            || latch == Latch::Open
+        {
+            let out = self.pointer_event(&event, at, stamp, now, false);
+            self.settle(out, stamp, now);
+            if phase != WheelPhase::None && self.input.captor.is_none() {
+                self.input.latch = match out.target {
+                    Some(node) if !phase.ends() => Latch::To(node),
+                    _ => Latch::Open,
+                };
+            }
+            return;
+        }
+        match latch {
+            Latch::To(node) if self.tree.table.contains(node) => {
+                self.bubble(node, &event, stamp, now, false);
+                if phase.ends() {
+                    self.input.latch = Latch::Open;
+                }
+            }
+            _ if phase.ends() => self.input.latch = Latch::Open,
+            _ => self.input.latch = Latch::Dropped,
+        }
+    }
+
+    /// The OS took the pointer: a latched scroll hears `Cancelled`, and the
+    /// rest of its sequence goes nowhere.
+    fn end_latch(&mut self, stamp: Stamp, now: Instant) {
+        let Latch::To(node) = self.input.latch else {
+            return;
+        };
+        self.input.latch = Latch::Dropped;
+        let event = Event::Wheel {
+            at: self.input.pointer.unwrap_or(Point::ZERO),
+            delta: Point::ZERO,
+            phase: WheelPhase::Cancelled,
+        };
+        self.bubble(node, &event, stamp, now, false);
     }
 
     /// A press's first down on `target`: its click count, and its long

@@ -202,6 +202,10 @@ pub enum NamedKey {
 }
 
 /// A wheel's or trackpad scroll's phase. Discrete wheel clicks have none.
+///
+/// A phased scroll is a sequence, from `Began` through its fingers'
+/// `Ended` and the momentum after it, to `MomentumEnded`, or to
+/// `Cancelled`; dispatch keeps it on the node it began over.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum WheelPhase {
     /// A wheel click, outside any gesture.
@@ -219,6 +223,16 @@ pub enum WheelPhase {
     Momentum,
     /// Momentum ended.
     MomentumEnded,
+    /// The sequence was cancelled, by the OS or by a cancel of the
+    /// pointer: discard its velocity and start no momentum.
+    Cancelled,
+}
+
+impl WheelPhase {
+    /// Whether the phase ends its sequence: no momentum follows it.
+    pub const fn ends(self) -> bool {
+        matches!(self, Self::MomentumEnded | Self::Cancelled)
+    }
 }
 
 /// Key text kept in a [`Pending`]'s arena.
@@ -268,7 +282,9 @@ pub enum Input {
     /// The wheel or a trackpad scrolled by `delta` points, at the
     /// pointer's position.
     Wheel {
-        /// Points right and down.
+        /// How far the content moves, in points: positive x and y move it
+        /// right and down, revealing what lies left and above (winit's
+        /// convention).
         delta: Point,
         /// Its phase.
         phase: WheelPhase,
@@ -360,11 +376,13 @@ pub enum Event<'a> {
         /// The modifiers held.
         modifiers: Modifiers,
     },
-    /// The wheel or a trackpad scrolled over the node.
+    /// The wheel or a trackpad scrolled over the node, or a phased scroll
+    /// that began over it scrolled on ([`WheelPhase`]).
     Wheel {
         /// The pointer's position.
         at: Point,
-        /// Points right and down.
+        /// How far the content moves, in points: positive x and y move it
+        /// right and down.
         delta: Point,
         /// Its phase.
         phase: WheelPhase,

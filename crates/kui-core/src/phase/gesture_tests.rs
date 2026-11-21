@@ -1,13 +1,13 @@
 //! Gestures: a click and its count, the drag's slop, the long press (armed
 //! only under `GESTURES`, fired once at its deadline, in order among the
-//! input) and what disarms it, and the cancel that reaches the drag's
-//! handler.
+//! input) and what disarms it, the cancel that reaches the drag's handler,
+//! and the wheel latch.
 
 use std::time::{Duration, Instant};
 
 use super::dispatch_tests::{As, HANDLES, PLAIN, Pad, TAKES, Win, down, mv, stamp, up};
 use super::*;
-use crate::input::{Button, Input, Modifiers, Point, Stamp};
+use crate::input::{Button, Input, Modifiers, Point, Stamp, WheelPhase};
 
 fn ms(base: Instant, ms: u64) -> Instant {
     base + Duration::from_millis(ms)
@@ -321,4 +321,102 @@ fn a_cancel_reaches_the_drag_handler_too() {
             assert!(Win::only(&after, what).is_empty(), "{what}: {after:?}");
         }
     }
+}
+
+fn scroll(dy: f32, phase: WheelPhase) -> Input {
+    Input::Wheel {
+        delta: Point::new(0.0, dy),
+        phase,
+        stamp: stamp(),
+    }
+}
+
+/// A phased scroll keeps to the node it began over, through its momentum,
+/// with no hit test, though the pointer comes over an inner scroller; a
+/// wheel click is hit-tested, and the next sequence begins afresh.
+#[test]
+fn a_phased_scroll_keeps_to_the_node_it_began_over() {
+    let mut w = Win::new();
+    let root = w.root();
+    let outer = w.add(root, "outer", [0.0, 0.0, 500.0, 500.0], HANDLES);
+    w.add(outer, "inner", [100.0, 100.0, 100.0, 100.0], HANDLES);
+    w.frame();
+    w.send(&[mv(10.0, 10.0)]);
+    assert_eq!(
+        w.send(&[scroll(0.0, WheelPhase::Began)]),
+        ["outer wheel 0 at 10 10 Began"]
+    );
+    let tests = w.phases.visits().hit_tests();
+    let phases = [
+        WheelPhase::Changed,
+        WheelPhase::Ended,
+        WheelPhase::MomentumBegan,
+        WheelPhase::Momentum,
+        WheelPhase::MomentumEnded,
+    ];
+    let mut log = Vec::new();
+    for phase in phases {
+        w.take();
+        w.send(&[mv(150.0, 150.0)]);
+        w.take();
+        log.extend(w.send(&[scroll(1.0, phase)]));
+    }
+    assert_eq!(
+        log,
+        [
+            "outer wheel 1 at 150 150 Changed",
+            "outer wheel 1 at 150 150 Ended",
+            "outer wheel 1 at 150 150 MomentumBegan",
+            "outer wheel 1 at 150 150 Momentum",
+            "outer wheel 1 at 150 150 MomentumEnded"
+        ]
+    );
+    assert_eq!(
+        w.phases.visits().hit_tests(),
+        tests + 5,
+        "the moves' hit tests alone"
+    );
+    assert_eq!(
+        w.send(&[scroll(0.0, WheelPhase::Began)]),
+        ["inner wheel 0 at 50 50 Began"],
+        "the next sequence"
+    );
+    assert_eq!(
+        w.send(&[mv(10.0, 10.0), scroll(2.0, WheelPhase::None)]),
+        ["inner leave", "outer move 10 10", "outer wheel 2 at 10 10"],
+        "a wheel click is hit-tested"
+    );
+}
+
+/// The OS taking the pointer sends the latched node a `Cancelled` wheel
+/// and drops the rest of its sequence; so does the node's unmount, with no
+/// event. The next sequence begins afresh.
+#[test]
+fn a_cancel_or_an_unmount_ends_the_latch() {
+    let mut w = Win::new();
+    let root = w.root();
+    let outer = w.add(root, "outer", [0.0, 0.0, 500.0, 500.0], HANDLES);
+    let inner = w.add(outer, "inner", [100.0, 100.0, 100.0, 100.0], HANDLES);
+    w.frame();
+    w.send(&[mv(150.0, 150.0), scroll(0.0, WheelPhase::Began)]);
+    w.take();
+    assert_eq!(
+        w.send(&[Input::Cancel { stamp: stamp() }]),
+        ["inner wheel 0 at 50 50 Cancelled"]
+    );
+    for phase in [WheelPhase::Changed, WheelPhase::Ended, WheelPhase::Momentum] {
+        assert!(w.send(&[scroll(1.0, phase)]).is_empty(), "{phase:?}");
+    }
+    w.send(&[scroll(0.0, WheelPhase::MomentumEnded)]);
+    assert_eq!(
+        w.send(&[scroll(0.0, WheelPhase::Began)]),
+        ["inner wheel 0 at 50 50 Began"]
+    );
+    w.phases.lease().unmount(inner).unwrap();
+    assert!(w.send(&[scroll(1.0, WheelPhase::Changed)]).is_empty());
+    assert!(w.send(&[scroll(1.0, WheelPhase::Cancelled)]).is_empty());
+    assert_eq!(
+        w.send(&[scroll(0.0, WheelPhase::Began)]),
+        ["outer wheel 0 at 150 150 Began"]
+    );
 }
