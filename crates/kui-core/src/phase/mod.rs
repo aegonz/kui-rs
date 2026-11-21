@@ -700,7 +700,7 @@ impl Phases {
                 // Paint is the first reader of draw-order labels; every
                 // mount and move of the frame (a lease's, each Build's) is
                 // labelled by now.
-                self.tree.table.label_pending(|_, _| {});
+                self.tree.table.label_pending(|_, _, _| {});
             }
             let ran = self.pass(lane, full, delta);
             shown |= lane >= PAINT && ran;

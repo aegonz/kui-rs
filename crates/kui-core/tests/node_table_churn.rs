@@ -509,7 +509,7 @@ fn random_churn_keeps_ids_bounded_and_never_aliases_a_stale_id() {
         }
         check_bounds(&t, &tree, &mut bounds, op);
         if rng.chance(10) {
-            t.label_pending(|_, _| ());
+            t.label_pending(|_, _, _| ());
             check_order(&t, &tree, true);
         }
         if op.is_multiple_of(FULL_CHECK_EVERY) {
@@ -520,7 +520,7 @@ fn random_churn_keeps_ids_bounded_and_never_aliases_a_stale_id() {
     for &old in &bounds.dead {
         assert!(!t.contains(old) && t.node(old).is_none(), "{old:?} answers");
     }
-    t.label_pending(|_, _| ());
+    t.label_pending(|_, _, _| ());
     check_order(&t, &tree, true);
     let order = t.order_stats();
     let ever_mounted = mounts;
