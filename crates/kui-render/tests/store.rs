@@ -5,7 +5,7 @@
 mod common;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{Mirror, Rng, busy_pass, differing, root_row};
 use kui_records::{FrameDelta, Paint, PaletteEntry, QuadRec, RowIndex, SegmentId};
@@ -368,6 +368,11 @@ fn two_windows_submit_and_poll_under_the_lock() {
 
 /// The index rule: each window polls its own last submission, so window
 /// B's heavy frame never makes window A stage once A's own frame is done.
+/// B's busy pass doubles until B's frame is still running when A checks
+/// (a loaded machine can stall the test thread past a short one). A frame
+/// of B that ran past 1 s and still ended before A's check fails the test
+/// (the next would pass 2 s): by then the busy pass is not keeping the
+/// GPU busy.
 #[test]
 fn another_windows_heavy_frame_never_makes_a_window_stage() {
     let shared = common::shared();
@@ -376,11 +381,12 @@ fn another_windows_heavy_frame_never_makes_a_window_stage() {
     let scene = mirror(vec![vec![whole(Color::rgb(1, 2, 3))]]);
     a.apply(&scene.full());
     b.apply(&scene.full());
-    let mut conclusive = false;
-    for iterations in [BUSY_ITERATIONS, 4 * BUSY_ITERATIONS, 16 * BUSY_ITERATIONS] {
+    let mut iterations = BUSY_ITERATIONS;
+    loop {
         let busy = common::busy_pipeline(&shared, iterations);
         let staged = a.counters().upload.frames_staged;
         let (_, index) = a.render_full_timed(&a_target, None, || {});
+        let start = Instant::now();
         b.render_full_after(&b_target, |encoder| busy_pass(encoder, &busy, &b_target));
         shared
             .wait(&index.expect("submitted"), Duration::from_secs(10))
@@ -398,12 +404,18 @@ fn another_windows_heavy_frame_never_makes_a_window_stage() {
         while !b.poll_completion() {
             std::thread::yield_now();
         }
+        let b_frame = start.elapsed();
         if b_running {
-            conclusive = true;
+            eprintln!("B's frame ran {b_frame:?} at {iterations} iterations");
             break;
         }
+        assert!(
+            b_frame < Duration::from_secs(1),
+            "B's frame never outlasted A's check, though it ran {b_frame:?} \
+             at {iterations} iterations"
+        );
+        iterations = iterations.saturating_mul(2);
     }
-    assert!(conclusive, "B's frame never outlasted A's check");
 }
 
 fn read_texture(shared: &DeviceShared, texture: &wgpu::Texture) -> Vec<u8> {
