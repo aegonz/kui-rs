@@ -162,13 +162,20 @@ impl Scene {
         }
     }
 
-    /// A row's translation moved, by whole and fractional steps.
+    /// A row's translation moved, by whole and fractional steps, and one
+    /// time in four its scale changed: a container's pixel then changes,
+    /// and with it the pads, in its units, of every run under it.
     fn move_row(&mut self, rng: &mut Rng, index: usize) {
         let step =
             |rng: &mut Rng| (rng.below(13) as f32 - 6.0) * [1.0, 0.5, 0.37][rng.below(3) as usize];
         let row = &mut self.rows[index];
         row.affine[2][0] = (row.affine[2][0] + step(rng)).clamp(-40.0, 120.0);
         row.affine[2][1] = (row.affine[2][1] + step(rng)).clamp(-40.0, 100.0);
+        if rng.below(4) == 0 {
+            let scale = [0.5, 1.0, 1.25, 2.0][rng.below(4) as usize];
+            row.affine[0][0] = scale;
+            row.affine[1][1] = scale;
+        }
     }
 
     fn header(&self, index: usize) -> SegmentHeader {
@@ -283,8 +290,9 @@ impl Scene {
 }
 
 /// A window layering from the changes, and a window layering everything
-/// again every frame, fed the same frames: the same layers every frame,
-/// and the same pixels every [`CHECK_EVERY`] frames. The changes alone
+/// again every frame, fed the same frames (an eighth of them two deltas
+/// before one render): the same layers every frame, and the same pixels
+/// every [`CHECK_EVERY`] frames. The changes alone
 /// must drive a third of the frames that layer at least (the positive
 /// control that the stepwise path runs).
 #[test]
@@ -306,6 +314,12 @@ fn stepwise_layers_equal_layers_from_scratch() {
     let mut delta = FrameDelta::new();
     let (mut light, mut layered) = (0u32, 0u32);
     for frame in 1..=FRAMES {
+        if rng.below(8) == 0 {
+            // Two deltas before one render.
+            scene.edit(&mut rng, &mut delta);
+            stepwise.apply(&delta);
+            scratch.apply(&delta);
+        }
         scene.edit(&mut rng, &mut delta);
         stepwise.apply(&delta);
         scratch.apply(&delta);
@@ -572,4 +586,58 @@ fn a_reshaped_run_keeps_its_cached_offset_for_a_later_structural_frame() {
         removal.layer_writes < 3 * rows / 4,
         "the removal layers only what it touched: {removal:?}"
     );
+}
+
+/// More segments reshaped in one frame than the store lists (64 ranges at
+/// these capacities), with few enough vacated footprints that those alone
+/// would not layer everything (210 of about 900 entries), overflow its
+/// list, and the frame layers every entry: the layers and pixels still
+/// equal a window layering from scratch. A store that dropped the
+/// reshapes past its list would leave those runs' footprints empty, and
+/// their lines and borders a layer too low.
+#[test]
+fn reshapes_past_the_stores_list_layer_every_entry() {
+    let shared = common::shared();
+    let rows = 300;
+    let window = || {
+        let config = WindowConfig {
+            max_segments: 1024,
+            max_runs: 1024,
+            max_quads: 8192,
+            max_lines: 8192,
+            ..config()
+        };
+        WindowRenderer::new(&shared, config)
+    };
+    let mut list = List {
+        rows,
+        flat: false,
+        hair: 0.0,
+        wide: vec![false; rows as usize],
+    };
+    let (mut stepwise, mut scratch) = (window(), window());
+    let (target_a, target_b) = (
+        RetainedTarget::new(&shared, WIDTH, HEIGHT),
+        RetainedTarget::new(&shared, WIDTH, HEIGHT),
+    );
+    let full = list.full();
+    stepwise.apply(&full);
+    scratch.apply(&full);
+    stepwise.render_full(&target_a);
+    scratch.render_full(&target_b);
+    let mut delta = FrameDelta::new();
+    for index in 0..70 {
+        list.wide[index as usize] = true;
+        list.write_row(&mut delta, index);
+    }
+    stepwise.apply(&delta);
+    scratch.apply(&delta);
+    scratch.set_encode_mode(EncodeMode::PerRun);
+    scratch.set_encode_mode(EncodeMode::Layered);
+    let report = stepwise.render_full(&target_a);
+    scratch.render_full(&target_b);
+    assert!(report.footprint_writes >= 210, "{report:?}");
+    assert_eq!(stepwise.layers(), scratch.layers(), "the layers differ");
+    let (a, b) = (target_a.read_pixels(&shared), target_b.read_pixels(&shared));
+    assert_eq!(differing(&a, &b), 0, "the pixels differ");
 }
