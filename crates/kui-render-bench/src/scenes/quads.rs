@@ -107,6 +107,13 @@ pub enum Phase {
     FullScroll,
     /// The list scene's segments re-recorded at a new width.
     Resize,
+    /// The list scene's crosshair, two hairs on transform rows under the
+    /// root, moved a step.
+    Move,
+    /// The same crosshair on rows inside the list's scroll content.
+    MoveFlat,
+    /// One list row re-recorded wider, or back.
+    Reshape,
 }
 
 impl Phase {
@@ -121,6 +128,9 @@ impl Phase {
             Self::FullTheme => "full_theme",
             Self::FullScroll => "full_scroll",
             Self::Resize => "resize",
+            Self::Move => "move",
+            Self::MoveFlat => "move_flat",
+            Self::Reshape => "reshape",
         }
     }
 }
@@ -271,8 +281,14 @@ impl QuadGrid {
         delta.reset();
         match phase {
             // The list scene's phases leave a grid as it is.
-            Phase::Static | Phase::First | Phase::FullTheme | Phase::FullScroll | Phase::Resize => {
-            }
+            Phase::Static
+            | Phase::First
+            | Phase::FullTheme
+            | Phase::FullScroll
+            | Phase::Resize
+            | Phase::Move
+            | Phase::MoveFlat
+            | Phase::Reshape => {}
             Phase::Tick => {
                 for _ in 0..TICK_REWRITES {
                     let index = (self.step() % self.len() as u64) as usize;

@@ -174,6 +174,8 @@ pub struct PhaseReport {
     /// Footprints and layer offsets computed.
     pub footprint_writes: u64,
     pub layer_writes: u64,
+    /// Layering entries visited: what a frame's layering cost follows.
+    pub entries_walked: u64,
     /// The store's live and high-water bytes after the phase.
     pub live_bytes: u64,
     pub high_water_bytes: u64,
@@ -220,7 +222,7 @@ impl PhaseReport {
              gpu_ms={gpu} gpu_invalid={} \
              load={load} moves={} structure_us_per_change={structure} draw_list_us={draw_list} \
              encode_us={encode} ordered_instances={} lists_built={} order_bytes={} \
-             order_mismatches={} footprint_writes={} layer_writes={} \
+             order_mismatches={} footprint_writes={} layer_writes={} entries_walked={} \
              live_bytes={} high_water_bytes={} peak_held_bytes={}",
             self.family,
             self.scene,
@@ -253,6 +255,7 @@ impl PhaseReport {
             self.order_mismatches,
             self.footprint_writes,
             self.layer_writes,
+            self.entries_walked,
             self.live_bytes,
             self.high_water_bytes,
             self.peak_held_bytes,
@@ -442,6 +445,7 @@ impl SceneRun {
             order_mismatches: 0,
             footprint_writes: 0,
             layer_writes: 0,
+            entries_walked: 0,
             live_bytes: 0,
             high_water_bytes: 0,
             peak_held_bytes: 0,
@@ -520,6 +524,7 @@ impl SceneRun {
             report.order_mismatches += u64::from(ring_bytes != order_bytes(&drawn));
             report.footprint_writes += u64::from(drawn.footprint_writes);
             report.layer_writes += u64::from(drawn.layer_writes);
+            report.entries_walked += u64::from(drawn.entries_walked);
             times[0].push(micros(frame.apply));
             times[1].push(micros(frame.cpu));
             times[2].push(micros(frame.poll));
@@ -645,13 +650,14 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
         RetainedTarget::FORMAT,
         cfg!(feature = "metrics")
     );
-    let grids: [MakeGrid; 6] = [
+    let grids: [MakeGrid; 7] = [
         || Box::new(QuadGrid::new(GridSize::K1)),
         || Box::new(QuadGrid::new(GridSize::K145)),
         || Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded)),
         || Box::new(LineGrid::new()),
         || Box::new(ListScene::new(ListSize::Rows2k)),
         || Box::new(ListScene::new(ListSize::Rows200)),
+        || Box::new(ListScene::new(ListSize::Rows20k)),
     ];
     let mut lists = Vec::new();
     for grid in grids {
@@ -679,8 +685,11 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
                 }
             }
         }
+        // Not at 20,000 rows: 60,000 draws a frame, and the summary reads
+        // the reference at 2,000 (`list_layered_equals_per_run` checks the
+        // pixels at 20,000).
         #[cfg(feature = "metrics")]
-        if list {
+        if list && run.grid.size_name() != ListSize::Rows20k.name() {
             run.set_reference(true);
             for &phase in run.grid.phases() {
                 for pacing in [Pacing::Paced, Pacing::PacedSpin] {
@@ -703,7 +712,11 @@ const LIST: &str = "ui/list";
 /// the draws at 2,000 and 200 rows (at most 24, within 2 of each other),
 /// the encode p50 at both sizes (the larger against its bar) with the
 /// per-run reference's at 2,000 rows beside it, the order-ring mismatches
-/// and the wgpu allocations per frame at both sizes; then the cost of one
+/// and the wgpu allocations per frame at both sizes; then, for each phase
+/// the 20,000-row list runs (a move, a flat move and a reshape), its
+/// encode and frame CPU p50 and its layering work per frame at 2,000 and
+/// 20,000 rows, which should match (`follows_change`: at most twice the
+/// entries walked at ten times the rows); then the cost of one
 /// draw, from the theme phase's layered and per-run frames (neither builds
 /// lists there, so the difference is the draws: their recording, their
 /// submit and their GPU time). It is the cost of a draw as the per-run
@@ -769,6 +782,44 @@ fn list_summary(reports: &[PhaseReport]) {
             large.order_mismatches + small.order_mismatches,
             large.wgpu_allocs_per_frame(),
             small.wgpu_allocs_per_frame(),
+        );
+    }
+    for phase in ListScene::new(ListSize::Rows20k).phases() {
+        let (Some(large), Some(small)) = (
+            find("20k", *phase, awake, false),
+            find("2k", *phase, awake, false),
+        ) else {
+            continue;
+        };
+        // Footprints, offsets and entries walked, per frame.
+        let per_frame = |report: &PhaseReport| {
+            let frames = f64::from(report.frames.max(1));
+            [
+                report.footprint_writes,
+                report.layer_writes,
+                report.entries_walked,
+            ]
+            .map(|work| work as f64 / frames)
+        };
+        let (two, twenty) = (per_frame(small), per_frame(large));
+        println!(
+            "{LIST} scaling phase={} encode_us_p50_2k={} encode_us_p50_20k={} \
+             frame_cpu_us_p50_2k={:.2} frame_cpu_us_p50_20k={:.2} \
+             footprints_per_frame_2k={:.2} footprints_per_frame_20k={:.2} \
+             layers_per_frame_2k={:.2} layers_per_frame_20k={:.2} \
+             walked_per_frame_2k={:.2} walked_per_frame_20k={:.2} follows_change={}",
+            phase.name(),
+            text(p50(Some(small))),
+            text(p50(Some(large))),
+            small.frame_cpu_us.p50,
+            large.frame_cpu_us.p50,
+            two[0],
+            twenty[0],
+            two[1],
+            twenty[1],
+            two[2],
+            twenty[2],
+            twenty[2] <= 2.0 * two[2].max(1.0),
         );
     }
     for pacing in [awake, asleep] {
