@@ -1,11 +1,16 @@
 //! The floors, each with a planted-failure control.
 
+use std::cell::Cell;
+
 use kui_app::testing::{Env, Harness};
 use kui_core::cells::{Latest, LatestTx, Local};
 use kui_core::inbox::{Inbox, Overflow};
+use kui_core::layout::{Constraints, Size};
 use kui_core::node::{LaneBits, MountSpec, NodeKind};
 use kui_core::phase::lane::{self, Paint};
-use kui_core::phase::{Body, BuildCx, Config, Marks, MeasureCx, PAINT, PaintCx, Rd, StateId};
+use kui_core::phase::{
+    Body, BuildCx, Config, MEASURE, Marks, MeasureCx, PAINT, PaintCx, PlaceCx, Rd, StateId,
+};
 use kui_core::slots::At;
 use kui_counters::alloc::Counting;
 
@@ -181,17 +186,17 @@ struct Scene {
     st: StateId<Wide>,
     count: Latest<u64>,
     part: Part,
-    seen: u64,
+    seen: Cell<u64>,
 }
 
 impl Body for Scene {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, _cx: &mut BuildCx<'_>) {
         if matches!(self.part, Part::Build) {
-            self.seen = rd.latest(&self.count);
+            self.seen.set(rd.latest(&self.count));
         }
     }
 
-    fn measure(&mut self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) {
+    fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         match self.part {
             Part::Size => {
                 let size = rd.latest(&self.count) + 1;
@@ -199,16 +204,17 @@ impl Body for Scene {
                     wide.size.set(marks, size);
                 });
             }
-            Part::Echo => self.seen = *rd.local(&rd.state(self.st).echo),
+            Part::Echo => self.seen.set(*rd.local(&rd.state(self.st).echo)),
             Part::Build | Part::Paint => {}
         }
+        cx.stack()
     }
 
     fn paint(&mut self, rd: &Rd<'_, Paint>, cx: &mut PaintCx<'_>) {
         if matches!(self.part, Part::Paint) {
             let wide = rd.state(self.st);
             let size = *rd.local(&wide.size);
-            self.seen = size + *rd.local(&wide.fed);
+            self.seen.set(size + *rd.local(&wide.fed));
             cx.update(self.st, move |wide: &mut Wide, marks: &mut Marks| {
                 wide.echo.set(marks, size);
             });
@@ -242,7 +248,7 @@ fn wide() -> (Harness, Latest<u64>, impl FnMut(&mut Harness)) {
                 st,
                 count: count.clone(),
                 part,
-                seen: 0,
+                seen: Cell::new(0),
             };
             lease
                 .mount(Some(root), At::End, MountSpec::new(NodeKind::new(2)), scene)
@@ -331,4 +337,198 @@ fn visits_do_not_grow_with_the_tree() {
             step.visits.total()
         );
     }
+}
+
+/// A row of a [`column`]: 10 tall, or 10 to 13 by the counter when it
+/// reads it. Planted faults: `alternate` reads a second cell, before and
+/// after the counter by turns.
+struct Row {
+    count: Option<Latest<u64>>,
+    alternate: Option<(Latest<u64>, Cell<bool>)>,
+}
+
+impl Body for Row {
+    fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let mut height = 10.0;
+        if let Some((other, first)) = &self.alternate
+            && first.replace(!first.get())
+        {
+            rd.latest(other);
+        }
+        if let Some(count) = &self.count {
+            height += (rd.latest(count) % 4) as f32;
+        }
+        if let Some((other, first)) = &self.alternate
+            && first.get()
+        {
+            rd.latest(other);
+        }
+        cx.constraints().constrain(Size::new(0.0, height))
+    }
+}
+
+/// A column 200 across: its rows under that width, stacked. Planted
+/// fault: `allocates` allocates in every Measure.
+struct Column {
+    allocates: bool,
+}
+
+impl Body for Column {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let row = Constraints {
+            min: Size::new(200.0, 0.0),
+            max: Size::new(200.0, f32::INFINITY),
+        };
+        let mut height = 0.0;
+        let mut next = cx.first_child();
+        while let Some(child) = next {
+            next = cx.next_sibling(child);
+            height += cx.measure(child, row).height;
+        }
+        if self.allocates {
+            drop(std::hint::black_box(vec![0_u8; 32]));
+        }
+        cx.constraints().constrain(Size::new(200.0, height))
+    }
+
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        let mut y = 0.0;
+        let mut next = cx.first_child();
+        while let Some(child) = next {
+            next = cx.next_sibling(child);
+            cx.place(child, 0.0, y);
+            y += cx.child_size(child).height;
+        }
+    }
+}
+
+/// A settled harness whose root holds a [`Column`] of `rows` rows, the
+/// first `readers` of them reading the counter in Measure; with the
+/// counter and its writer.
+fn column(rows: usize, readers: usize, column: Column) -> (Harness, Latest<u64>, LatestTx<u64>) {
+    let config = Config {
+        nodes: rows + 2,
+        ..Config::default()
+    };
+    let mut harness = Harness::with_config(Env::PANEL, config, ());
+    let (count, tx) = harness.latest(0);
+    let root = harness.root();
+    harness.edit(|lease| {
+        let spec = MountSpec::new(NodeKind::new(3));
+        let column = lease
+            .mount(Some(root), At::End, spec, column)
+            .expect("a mount");
+        for row in 0..rows {
+            let row = Row {
+                count: (row < readers).then(|| count.clone()),
+                alternate: None,
+            };
+            lease
+                .mount(Some(column), At::End, spec, row)
+                .expect("a mount");
+        }
+    });
+    harness.step();
+    (harness, count, tx)
+}
+
+/// Resizes: each widens or narrows the viewport by a device pixel.
+fn resizes() -> impl FnMut(&mut Harness) {
+    let mut wide = false;
+    move |harness| {
+        wide = !wide;
+        let width = 3024 + u32::from(wide);
+        harness
+            .core_mut()
+            .phases_mut()
+            .set_viewport(width, 1964, 2.0);
+        harness.edit(|_| {});
+    }
+}
+
+/// A row that grows and shrinks runs Measure in itself, its column and at
+/// most the window's root (whose size is the viewport's: the climb stops
+/// there at the latest), whatever the column's length; the column's run
+/// hits its rows' commits and places them, a named cost. A frame that
+/// changed nothing lays nothing out.
+#[test]
+fn layout_floor() {
+    for rows in [1_000, 10_000, 100_000] {
+        let (mut harness, _count, tx) = column(rows, 1, Column { allocates: false });
+        let bound = rows as u64 + 1;
+        harness.assert_layout(120, 3, bound, ticks(tx));
+        harness.edit(|_| {});
+        let visits = harness.step().visits;
+        assert_eq!(
+            (
+                visits.lane(MEASURE),
+                visits.layout_hits(),
+                visits.placements()
+            ),
+            (0, 0, 0),
+            "a frame that changed nothing: {visits:?}"
+        );
+    }
+}
+
+/// Planted: four rows read the counter, so four of them and the column
+/// run in each tick.
+#[test]
+#[should_panic(expected = "layout floor")]
+fn layout_floor_control() {
+    let (mut harness, _count, tx) = column(8, 4, Column { allocates: false });
+    harness.assert_layout(120, 3, 9, ticks(tx));
+}
+
+/// A row's change and a resize allocate nothing once warm: the layout
+/// lists and the deferred read lists are kept across frames.
+#[test]
+fn layout_allocation_floor() {
+    let (mut harness, _count, tx) = column(64, 1, Column { allocates: false });
+    harness.assert_no_allocs(120, ticks(tx));
+    harness.assert_no_allocs(120, resizes());
+}
+
+/// Planted: a column whose Measure allocates.
+#[test]
+#[should_panic(expected = "allocation floor")]
+fn layout_allocation_floor_control() {
+    let (mut harness, _count, _tx) = column(64, 1, Column { allocates: true });
+    harness.assert_no_allocs(120, resizes());
+}
+
+/// A relayout that reads nothing new writes no edge: a row's change, and
+/// a resize that runs the column nested in the root's run.
+#[test]
+fn layout_edge_floor() {
+    let (mut harness, _count, tx) = column(64, 1, Column { allocates: false });
+    harness.assert_no_edge_writes(120, ticks(tx));
+    harness.assert_no_edge_writes(120, resizes());
+}
+
+/// Planted: a row whose Measure reads alternate in order.
+#[test]
+#[should_panic(expected = "edge floor")]
+fn layout_edge_floor_control() {
+    let (mut harness, count, tx) = column(64, 1, Column { allocates: false });
+    let (other, _other_tx) = harness.latest(0_u64);
+    let root = harness.root();
+    let column = harness
+        .core()
+        .nodes()
+        .children(root)
+        .and_then(|children| children.first())
+        .expect("the column");
+    harness.edit(|lease| {
+        let row = Row {
+            count: Some(count),
+            alternate: Some((other, Cell::new(true))),
+        };
+        let spec = MountSpec::new(NodeKind::new(3));
+        lease
+            .mount(Some(column), At::End, spec, row)
+            .expect("a mount");
+    });
+    harness.step();
+    harness.assert_no_edge_writes(120, ticks(tx));
 }

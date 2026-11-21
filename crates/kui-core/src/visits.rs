@@ -9,8 +9,9 @@
 //!
 //! Beside them, outside [`Visits::total`]: the read edges written or
 //! removed (`edge_writes`, 0 on a frame whose readers read what they read
-//! before) and the reverse entries walked by propagation
-//! (`edges_walked`).
+//! before), the reverse entries walked by propagation (`edges_walked`),
+//! and layout's per-child costs: the commits a child's committed entry
+//! answered (`layout_hits`) and the children placed (`placements`).
 
 #![forbid(unsafe_code)]
 
@@ -27,6 +28,8 @@ pub struct Visits {
     ingests: u64,
     edge_writes: u64,
     edges_walked: u64,
+    layout_hits: u64,
+    placements: u64,
 }
 
 impl Visits {
@@ -37,6 +40,8 @@ impl Visits {
         ingests: 0,
         edge_writes: 0,
         edges_walked: 0,
+        layout_hits: 0,
+        placements: 0,
     };
 
     /// One node visited for lane `lane`: bit `lane` of [`LaneBits`]. A
@@ -80,6 +85,28 @@ impl Visits {
     #[inline]
     pub const fn edge_walked(&mut self) {
         self.edges_walked += 1;
+    }
+
+    /// One commit its child's committed entry answered (no run).
+    #[inline]
+    pub const fn layout_hit(&mut self) {
+        self.layout_hits += 1;
+    }
+
+    /// One child placed.
+    #[inline]
+    pub const fn placement(&mut self) {
+        self.placements += 1;
+    }
+
+    /// Commits answered by a committed entry (not in [`Self::total`]).
+    pub const fn layout_hits(&self) -> u64 {
+        self.layout_hits
+    }
+
+    /// Children placed (not in [`Self::total`]).
+    pub const fn placements(&self) -> u64 {
+        self.placements
     }
 
     /// Read edges written or removed (not in [`Self::total`]).
@@ -126,6 +153,8 @@ impl Visits {
             ingests: self.ingests - before.ingests,
             edge_writes: self.edge_writes - before.edge_writes,
             edges_walked: self.edges_walked - before.edges_walked,
+            layout_hits: self.layout_hits - before.layout_hits,
+            placements: self.placements - before.placements,
         }
     }
 
@@ -138,6 +167,8 @@ impl Visits {
             ingests: self.ingests + other.ingests,
             edge_writes: self.edge_writes + other.edge_writes,
             edges_walked: self.edges_walked + other.edges_walked,
+            layout_hits: self.layout_hits + other.layout_hits,
+            placements: self.placements + other.placements,
         }
     }
 }
@@ -162,7 +193,15 @@ mod tests {
         visits.edge_write();
         visits.edge_walked();
         assert_eq!((visits.edge_writes(), visits.edges_walked()), (1, 1));
-        assert_eq!(visits.total(), 8, "edges are counted apart");
+        visits.layout_hit();
+        visits.placement();
+        visits.placement();
+        assert_eq!((visits.layout_hits(), visits.placements()), (1, 2));
+        assert_eq!(
+            visits.total(),
+            8,
+            "edges and layout's per-child costs are counted apart"
+        );
         let before = visits;
         visits.node(3);
         let step = visits.since(before);

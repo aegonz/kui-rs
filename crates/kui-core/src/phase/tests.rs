@@ -1,3 +1,5 @@
+use std::cell::{Cell, RefCell};
+
 use kui_records::DeltaCapacity;
 
 use super::lane::Lane;
@@ -19,13 +21,13 @@ enum Src {
 
 /// A node that reads `reads[lane]` in each lane, counts its runs, keeps
 /// what it saw, and in lane `write.0` sets local `write.1` to one more than
-/// the sum it read.
+/// the sum it read. Measure takes `&self`, so the counts are cells.
 #[derive(Default)]
 struct Probe {
     st: Option<StateId<Cells>>,
     reads: [Vec<Src>; 6],
-    runs: [u32; 6],
-    seen: [Vec<u64>; 6],
+    runs: [Cell<u32>; 6],
+    seen: [RefCell<Vec<u64>>; 6],
     write: Option<(u8, usize)>,
 }
 
@@ -44,10 +46,11 @@ impl Probe {
         self
     }
 
-    fn read<L: Lane>(&mut self, rd: &Rd<'_, L>) -> u64 {
+    fn read<L: Lane>(&self, rd: &Rd<'_, L>) -> u64 {
         let lane = L::BIT as usize;
-        self.runs[lane] += 1;
-        self.seen[lane].clear();
+        self.runs[lane].set(self.runs[lane].get() + 1);
+        let mut seen = self.seen[lane].borrow_mut();
+        seen.clear();
         let Some(st) = self.st.filter(|_| !self.reads[lane].is_empty()) else {
             return 1;
         };
@@ -57,9 +60,14 @@ impl Probe {
                 Src::L(k) => *rd.local(&cells.locals[k]),
                 Src::C(k) => rd.latest(&cells.latest[k]),
             };
-            self.seen[lane].push(value);
+            seen.push(value);
         }
-        self.seen[lane].iter().sum::<u64>() + 1
+        seen.iter().sum::<u64>() + 1
+    }
+
+    /// What its last run in `lane` saw.
+    fn saw(&self, lane: u8) -> Vec<u64> {
+        self.seen[lane as usize].borrow().clone()
     }
 
     /// The write this lane makes, if any.
@@ -81,11 +89,12 @@ impl Body for Probe {
             cx.update(st, set_local(k, value));
         }
     }
-    fn measure(&mut self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) {
+    fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let value = self.read(rd);
         if let (Some(k), Some(st)) = (self.write(MEASURE), self.st) {
             cx.update(st, set_local(k, value));
         }
+        cx.stack()
     }
     fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
         let value = self.read(rd);
@@ -169,7 +178,7 @@ impl Window {
     }
 
     fn runs(&mut self, node: NodeId) -> [u32; 6] {
-        self.body(node).runs
+        self.body(node).runs.each_ref().map(Cell::get)
     }
 
     fn set(&mut self, k: usize, value: u64) {
@@ -204,7 +213,7 @@ fn a_change_reruns_its_readers_in_their_lanes_alone() {
     w.tx[0].store(7);
     w.frame();
     assert_eq!(w.runs(paint)[PAINT as usize], p[PAINT as usize] + 1);
-    assert_eq!(w.body(paint).seen[PAINT as usize], [7, 0]);
+    assert_eq!(w.body(paint).saw(PAINT), [7, 0]);
     assert_eq!(
         (w.runs(build), w.runs(other)),
         (b, o),
@@ -232,7 +241,7 @@ fn a_place_write_reruns_paint_in_the_same_frame() {
     let frame = w.frame();
     assert_eq!(w.runs(writer)[PLACE as usize], 2);
     assert_eq!(w.runs(reader)[PAINT as usize], before + 1, "same frame");
-    assert_eq!(w.body(reader).seen[PAINT as usize], [42]);
+    assert_eq!(w.body(reader).saw(PAINT), [42]);
     assert_eq!(
         frame,
         Frame {
@@ -266,7 +275,7 @@ fn deferred(strict: bool) {
     assert_eq!(w.phases.pending_class(), DemandClass::Structural);
     assert_eq!(w.frame().deferred, 0);
     assert_eq!(w.runs(reader)[MEASURE as usize], before + 1);
-    assert_eq!(w.body(reader).seen[MEASURE as usize], [10]);
+    assert_eq!(w.body(reader).saw(MEASURE), [10]);
 }
 
 #[test]
@@ -665,11 +674,11 @@ fn an_owned_inbox_is_ingested_within_the_budget() {
         "an inbox's class is unknown before its first ingest"
     );
     w.frame();
-    assert_eq!(w.body(reader).seen[PAINT as usize], [2]);
+    assert_eq!(w.body(reader).saw(PAINT), [2]);
     assert_eq!(w.phases.pending_class(), DemandClass::Paint, "learned");
     w.frame();
     w.frame();
-    assert_eq!(w.body(reader).seen[PAINT as usize], [5]);
+    assert_eq!(w.body(reader).saw(PAINT), [5]);
     assert_eq!(w.phases.pending_class(), DemandClass::None);
 }
 
@@ -782,14 +791,14 @@ fn removing_a_state_closes_its_inboxes_and_frees_their_ids() {
     cell_tx.store(5);
     kept_tx.push((0, 7)).unwrap();
     w.frame();
-    assert_eq!(w.body(cell_reader).seen[PAINT as usize], [5]);
-    assert_eq!(w.body(reader).seen[PAINT as usize], [7]);
+    assert_eq!(w.body(cell_reader).saw(PAINT), [5]);
+    assert_eq!(w.body(reader).saw(PAINT), [7]);
     // A new inbox takes the empty slot.
     let (again, again_tx) = Inbox::new(&changes, 8, Overflow::Block);
     w.phases.lease().own_inbox(again, st, set_event);
     again_tx.push((0, 9)).unwrap();
     w.frame();
-    assert_eq!(w.body(reader).seen[PAINT as usize], [9]);
+    assert_eq!(w.body(reader).saw(PAINT), [9]);
     assert!(!w.phases.wants_frame());
 }
 

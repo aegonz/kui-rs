@@ -9,11 +9,13 @@ use kui_records::FrameDelta;
 
 use super::edges::Fwd;
 use super::lane::Lane;
+use super::measure::{self, Entry, Nest};
 use super::state::States;
 use super::{Body, StateId, Tree};
 use crate::cells::{Latest, Local, Rows, Shared, Words};
+use crate::layout::{Constraints, Size, snap};
 use crate::node::{
-    LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeRows, NodeTable, RecordReserve,
+    LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeRef, NodeRows, NodeTable, RecordReserve,
     Unmounted,
 };
 use crate::slots::At;
@@ -368,7 +370,8 @@ impl BuildCx<'_> {
     }
 
     /// Mount a node with `body` under `parent` (a root when `None`) at
-    /// `at`. It runs Build to Props this frame, after this call.
+    /// `at`. It runs Build to Props this frame, after this call, and the
+    /// parent's Measure and Place run too.
     ///
     /// # Errors
     ///
@@ -384,7 +387,8 @@ impl BuildCx<'_> {
     }
 
     /// Unmount `node` and its subtree, reporting each removed node to
-    /// `removed`, children first; their bodies and edges go with them.
+    /// `removed`, children first; their bodies and edges go with them. The
+    /// parent's Measure and Place run this frame.
     ///
     /// # Errors
     ///
@@ -398,13 +402,14 @@ impl BuildCx<'_> {
             .unmount(self.edges, self.visits, self.gone, node, removed)
     }
 
-    /// Move `node` among its siblings.
+    /// Move `node` among its siblings. A move that changes the order
+    /// marks the parent's Measure and Place.
     ///
     /// # Errors
     ///
     /// As [`NodeTable::move_to`].
     pub fn move_to(&mut self, node: NodeId, at: At) -> Result<(), NodeError> {
-        self.tree.table.move_to(node, at)
+        self.tree.move_to(node, at)
     }
 
     /// Replace `node`'s flags.
@@ -458,42 +463,187 @@ impl BuildCx<'_> {
     }
 }
 
-/// Measure's writer: the node's size, and queued writes.
+/// Measure's writer: the node's constraints, its children's commits, and
+/// queued writes.
+///
+/// A parent learns a child's size only by measuring it ([`Self::measure`]),
+/// once a run. The default measure is [`Self::stack`].
 pub struct MeasureCx<'a> {
     pub(crate) node: NodeId,
+    pub(crate) constraints: Constraints,
     pub(crate) queue: &'a mut Queue,
-    pub(crate) rect: &'a mut [f32; 4],
+    pub(crate) nest: Nest<'a>,
 }
 
 impl MeasureCx<'_> {
     update!();
 
-    /// Set the node's size.
-    pub const fn set_size(&mut self, width: f32, height: f32) {
-        self.rect[2] = width;
-        self.rect[3] = height;
+    /// The constraints the node is measured under, on the device grid.
+    pub const fn constraints(&self) -> Constraints {
+        self.constraints
+    }
+
+    /// Device pixels per logical unit: a leaf that must not clip (text)
+    /// rounds its size up to the grid itself.
+    pub fn scale(&self) -> f32 {
+        self.nest.layout.scale
+    }
+
+    /// The node table: a child's kind and flags.
+    pub const fn nodes(&self) -> &NodeTable {
+        self.nest.table
+    }
+
+    /// The node's first child.
+    pub fn first_child(&self) -> Option<NodeId> {
+        self.nest.table.children(self.node)?.first()
+    }
+
+    /// The sibling after `child`.
+    pub fn next_sibling(&self, child: NodeId) -> Option<NodeId> {
+        self.nest.table.node(child)?.next_sibling()
+    }
+
+    /// Commit `child` under `c`, rounded to the device grid, and return
+    /// its size: the committed size when `child` is clean and was last
+    /// committed under the same constraints, otherwise its measure runs
+    /// here. A child this run does not measure is unmeasured: size 0,
+    /// with its subtree.
+    ///
+    /// # Panics
+    ///
+    /// When `child` is not the node's child, or this run measured it
+    /// already (a parent measures each child once a run); in a debug
+    /// build, when `c`'s min is infinite or above its max.
+    pub fn measure(&mut self, child: NodeId, c: Constraints) -> Size {
+        let parent = self.nest.table.node(child).and_then(NodeRef::parent);
+        assert!(
+            parent == Some(self.node),
+            "{:?} measured {child:?}, which is not its child",
+            self.node
+        );
+        debug_assert!(
+            c.is_valid(),
+            "{:?} measured {child:?} under {c:?}: a min must be finite and at most the max",
+            self.node
+        );
+        let c = c.snap(self.nest.layout.scale);
+        measure::commit(&mut self.nest, self.queue, child, c)
+    }
+
+    /// The stack rule, every body's default measure: each child is
+    /// measured under the loosened constraints, and the size is the
+    /// largest child's on each side, constrained (`min` with no child).
+    pub fn stack(&mut self) -> Size {
+        let loose = self.constraints.loosen();
+        let mut size = Size::ZERO;
+        let mut child = self.first_child();
+        while let Some(at) = child {
+            let measured = self.measure(at, loose);
+            size = Size::new(
+                size.width.max(measured.width),
+                size.height.max(measured.height),
+            );
+            child = self.next_sibling(at);
+        }
+        self.constraints.constrain(size)
     }
 }
 
-/// Place's writer: the node's rect, and queued writes.
+/// Place's writer: the node's size, its children's committed sizes and
+/// offsets, and queued writes.
 pub struct PlaceCx<'a> {
     pub(crate) node: NodeId,
     pub(crate) queue: &'a mut Queue,
-    pub(crate) rect: &'a mut [f32; 4],
+    pub(crate) table: &'a NodeTable,
+    pub(crate) rects: &'a mut [[f32; 4]],
+    pub(crate) entries: &'a mut [Entry],
+    pub(crate) moved: &'a mut Vec<NodeId>,
+    pub(crate) visits: &'a mut Visits,
+    pub(crate) scale: f32,
+    pub(crate) frame: u32,
 }
 
 impl PlaceCx<'_> {
     update!();
 
-    /// The node's rect: origin, then the size Measure set.
-    pub const fn rect(&self) -> [f32; 4] {
-        *self.rect
+    /// The node's committed size.
+    pub fn size(&self) -> Size {
+        measure::rect_size(&self.rects[self.node.index() as usize])
     }
 
-    /// Set the node's origin.
-    pub const fn set_origin(&mut self, x: f32, y: f32) {
-        self.rect[0] = x;
-        self.rect[1] = y;
+    /// `child`'s committed size (0 when unmeasured).
+    ///
+    /// # Panics
+    ///
+    /// When `child` is not the node's child.
+    pub fn child_size(&self, child: NodeId) -> Size {
+        self.check_child(child, "read the size of");
+        measure::rect_size(&self.rects[child.index() as usize])
+    }
+
+    /// Device pixels per logical unit.
+    pub const fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// The node's first child.
+    pub fn first_child(&self) -> Option<NodeId> {
+        self.table.children(self.node)?.first()
+    }
+
+    /// The sibling after `child`.
+    pub fn next_sibling(&self, child: NodeId) -> Option<NodeId> {
+        self.table.node(child)?.next_sibling()
+    }
+
+    /// Put `child`'s origin at (`x`, `y`) from the node's, rounded to the
+    /// device grid. An offset change lists `child` in
+    /// [`super::Phases::moved`] and marks nothing: paint is local. An
+    /// unmeasured child keeps a zero rect.
+    ///
+    /// # Panics
+    ///
+    /// When `child` is not the node's child; in a debug build, when an
+    /// offset is not finite (a release build takes 0).
+    pub fn place(&mut self, child: NodeId, x: f32, y: f32) {
+        self.check_child(child, "placed");
+        let i = child.index() as usize;
+        if self.entries[i].committed.is_none() {
+            return;
+        }
+        debug_assert!(
+            x.is_finite() && y.is_finite(),
+            "{:?} placed {child:?} at ({x}, {y}): an offset must be finite",
+            self.node
+        );
+        let finite = |v: f32| {
+            if v.is_finite() {
+                snap(v, self.scale)
+            } else {
+                0.0
+            }
+        };
+        let (x, y) = (finite(x), finite(y));
+        self.visits.placement();
+        let rect = &mut self.rects[i];
+        if rect[0] != x || rect[1] != y {
+            rect[0] = x;
+            rect[1] = y;
+            if self.entries[i].moved != self.frame {
+                self.entries[i].moved = self.frame;
+                self.moved.push(child);
+            }
+        }
+    }
+
+    fn check_child(&self, child: NodeId, verb: &str) {
+        let parent = self.table.node(child).and_then(NodeRef::parent);
+        assert!(
+            parent == Some(self.node),
+            "{:?} {verb} {child:?}, which is not its child",
+            self.node
+        );
     }
 }
 
