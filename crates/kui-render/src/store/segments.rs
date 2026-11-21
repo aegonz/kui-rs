@@ -134,6 +134,9 @@ pub(crate) struct Segment {
     pub(crate) parts: [Part; DRAWN.len()],
     /// The segment's first entry in the store's painter list.
     pub(crate) painter: u32,
+    /// Its place in the store's sorted order as the last sort left it;
+    /// read only where that entry still names this index.
+    pub(crate) order_at: u32,
 }
 
 /// The table and its runs.

@@ -42,7 +42,7 @@ mod resync;
 mod rows;
 mod segments;
 
-use kui_records::{FrameDelta, KindId, Layer, Run};
+use kui_records::{FrameDelta, KindId, Layer, OrderEdit, Run};
 
 use alloc::{KindAlloc, capacity_for};
 use budget::{Budget, Transient};
@@ -276,6 +276,11 @@ pub struct StoreStats {
     pub row_out_of_range: u64,
     /// Painter-order sorts (the live set, a key or a layer changed).
     pub sorts: u64,
+    /// Keys written by rekeys that kept the order: no sort, no layering,
+    /// no damage.
+    pub rekeys: u64,
+    /// Deltas whose rekeys did not keep the order, applied as order edits.
+    pub rekey_fallbacks: u64,
     /// Painter-list walks (any structural change).
     pub rebuilds: u64,
     /// FULL deltas applied: transition frames.
@@ -398,6 +403,19 @@ fn drawn_slot(run: &Run, max_rows: u32) -> Option<usize> {
         Kept::Draw(slot) => Some(slot),
         Kept::Barrier => None,
     }
+}
+
+/// What painter's order sorts a live segment by.
+fn sort_key(&(layer, key, index): &(Layer, u64, u32)) -> (u8, u64, u32) {
+    (layer as u8, key, index)
+}
+
+/// Whether the entry at `at` of the sorted order sorts after the one
+/// before it and before the one after it.
+fn in_order(order: &[(Layer, u64, u32)], at: usize) -> bool {
+    let here = sort_key(&order[at]);
+    (at == 0 || sort_key(&order[at - 1]) < here)
+        && order.get(at + 1).is_none_or(|next| here < sort_key(next))
 }
 
 /// The segment table, each kind's blocks, and the painter list.
@@ -1037,21 +1055,92 @@ impl Store {
                 && segment.key != edit.key
             {
                 segment.key = edit.key;
-                self.order_dirty = true;
-                let index = edit.id.index() as usize;
-                // Its runs move in painter's order: their layers are
-                // computed again, and what they overlapped is checked.
-                Self::vacate(
-                    &mut self.vacated,
-                    &mut self.vacated_overflow,
-                    self.table.runs_of(index),
-                );
-                self.notes.gone(self.table.runs_of(index));
-                for run in self.table.runs_of_mut(index) {
-                    run.stale = true;
-                }
-                self.geometry_dirty = true;
+                self.moved_in_order(edit.id.index() as usize);
             }
+        }
+    }
+
+    /// The segment at `index` moved in painter's order: the list is sorted
+    /// again, its runs' layers are computed again, what they overlapped is
+    /// checked, and where they drew is noted as damage.
+    fn moved_in_order(&mut self, index: usize) {
+        self.order_dirty = true;
+        Self::vacate(
+            &mut self.vacated,
+            &mut self.vacated_overflow,
+            self.table.runs_of(index),
+        );
+        self.notes.gone(self.table.runs_of(index));
+        for run in self.table.runs_of_mut(index) {
+            run.stale = true;
+        }
+        self.geometry_dirty = true;
+    }
+
+    /// The live segment a rekey or edit applies to: of its generation.
+    fn target(&self, edit: &OrderEdit) -> Option<usize> {
+        let index = edit.id.index() as usize;
+        let segment = self.table.get(index)?;
+        (segment.live && segment.generation == edit.id.generation()).then_some(index)
+    }
+
+    /// Apply a delta's rekeys that keep the order, before anything else of
+    /// it: each writes the key of the live segment of its generation, in
+    /// the table and in the sorted order, and nothing else. No sort, no
+    /// layering and no damage follow.
+    ///
+    /// The promise is checked against the sorted order, which always sorts
+    /// by its own keys: a sort leaves it so, rekeys that keep the order
+    /// keep it so, and a fallback sorts it again at once. Nothing else
+    /// writes its keys: a segment moved or placed since the last sort is
+    /// laid out again anyway, and its entry, if it has one, keeps the old
+    /// key as a value to compare against. So after this delta's key
+    /// writes the order still sorts exactly when every pair of neighbours
+    /// with a rekeyed segment does, and then no rekeyed segment crossed an
+    /// unmoved one. When a pair is out of order, every rekey of the delta
+    /// is applied as an order edit: an inversion has a rekeyed segment in
+    /// it, though not always one of the pair found.
+    pub(crate) fn apply_rekeys(&mut self, delta: &FrameDelta) {
+        let rekeys = delta.rekeys();
+        if rekeys.is_empty() || self.table.live() == 0 {
+            return;
+        }
+        let mut written = 0;
+        for rekey in rekeys {
+            let Some(index) = self.target(rekey) else {
+                continue;
+            };
+            let segment = &mut self.table.rows_mut()[index];
+            if segment.key == rekey.key {
+                continue;
+            }
+            segment.key = rekey.key;
+            written += 1;
+            if let Some(entry) = self.order.get_mut(segment.order_at as usize)
+                && entry.2 == index as u32
+            {
+                entry.1 = rekey.key;
+            }
+        }
+        let kept = rekeys.iter().all(|rekey| {
+            self.target(rekey).is_none_or(|index| {
+                let at = self.table.rows()[index].order_at as usize;
+                self.order
+                    .get(at)
+                    .is_none_or(|entry| entry.2 != index as u32)
+                    || in_order(&self.order, at)
+            })
+        });
+        if kept {
+            self.stats.rekeys += written;
+        } else {
+            self.stats.rekey_fallbacks += 1;
+            for rekey in rekeys {
+                if let Some(index) = self.target(rekey) {
+                    self.moved_in_order(index);
+                }
+            }
+            self.sort();
         }
     }
 
@@ -1229,8 +1318,10 @@ impl Store {
             }
         }
         // Unstable sort allocates nothing; the index breaks key ties.
-        self.order
-            .sort_unstable_by_key(|&(layer, key, index)| (layer as u8, key, index));
+        self.order.sort_unstable_by_key(sort_key);
+        for (at, &(_, _, index)) in self.order.iter().enumerate() {
+            self.table.rows_mut()[index as usize].order_at = at as u32;
+        }
     }
 
     /// Walk every live segment's runs in painter's order into the list.

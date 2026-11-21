@@ -355,6 +355,60 @@ fn a_fold_into_a_bare_shell_with_assignments_overflows_instead_of_growing() {
     assert!(accumulated.slot_assignments().is_empty());
 }
 
+/// One frame of a respread: `count` unmoved segments from index 1000
+/// rekeyed, as order edits or as rekeys that keep the order.
+fn respread(delta: &mut FrameDelta, frame: u32, count: u32, as_rekeys: bool) {
+    delta.reset();
+    delta.seq = u64::from(frame);
+    for i in 0..count {
+        let (id, key) = (seg(1000 + i, 0), u64::from(frame) << 32 | u64::from(i));
+        if as_rekeys {
+            delta.rekey_keeping_order(id, key);
+        } else {
+            delta.set_order_key(id, key);
+        }
+    }
+}
+
+/// A respread of 2,000 segments a frame, twice the default shell's 1,024
+/// order edits, folds a thousand times into its own list: one entry an
+/// index, no allocation, no overflow. The same keys as order edits (the
+/// positive control) overflow the first fold.
+#[test]
+fn respreads_past_the_edit_list_fold_and_allocate_nothing() {
+    let mut accumulated = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    let mut frame = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    respread(&mut accumulated, 0, 2000, true);
+    let mut reports = Vec::with_capacity(1000);
+    let allocations = allocations_during(|| {
+        for n in 1..=1000 {
+            respread(&mut frame, n, 2000, true);
+            reports.push(accumulated.absorb_newer(&frame));
+        }
+    });
+    assert_eq!(allocations, 0, "a respread or its fold allocated");
+    let expected = FoldReport {
+        entries: 2000,
+        bytes_copied: 0,
+        overflowed: false,
+    };
+    assert!(reports.iter().all(|r| *r == expected), "{:?}", reports[0]);
+    assert_eq!(accumulated.rekeys().len(), 2000, "one rekey an index");
+    assert!(accumulated.order_edits().is_empty());
+    assert!(
+        accumulated.rekeys().iter().all(|r| r.key >> 32 == 1000),
+        "the newest keys"
+    );
+
+    let mut accumulated = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    respread(&mut accumulated, 0, 1000, false);
+    respread(&mut frame, 1, 2000, false);
+    assert!(
+        accumulated.absorb_newer(&frame).overflowed,
+        "as order edits, the same respread passes the edit list"
+    );
+}
+
 #[test]
 fn the_counter_sees_allocations() {
     let counted = allocations_during(|| drop(std::hint::black_box(vec![0u8; 64])));

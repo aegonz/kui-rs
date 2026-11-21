@@ -711,10 +711,10 @@ impl WindowRenderer {
         self.uploader.poll_completion(&self.shared)
     }
 
-    /// Apply `delta`: removals, segment writes, order edits, local rows,
-    /// palette writes, in that order. A FULL delta first drops everything;
-    /// an overflowed one only requests a resync, and so does any other
-    /// while the slabs' contents are lost.
+    /// Apply `delta`: rekeys that keep the order, removals, segment
+    /// writes, order edits, local rows, palette writes, in that order. A
+    /// FULL delta first drops everything; an overflowed one only requests
+    /// a resync, and so does any other while the slabs' contents are lost.
     pub fn apply(&mut self, delta: &FrameDelta) -> ApplyReport {
         let _own = AllocRegion::Own.enter();
         let in_place = self.begin();
@@ -783,6 +783,7 @@ impl WindowRenderer {
             store.reset(frame);
             rows.reset();
         }
+        store.apply_rekeys(delta);
         store.apply_removals(delta, frame);
         let placed = store.place(delta, frame);
         store.apply_order(delta);
