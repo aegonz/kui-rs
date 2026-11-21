@@ -1,7 +1,5 @@
 //! Fixed, allocation-free logarithmic latency histogram.
 
-use std::time::Duration;
-
 /// Number of sub-buckets retained per power-of-two nanosecond range.
 const SUB_BUCKETS: usize = 16;
 /// Number of powers of two representable by `u64` nanoseconds.
@@ -16,7 +14,7 @@ const EXPONENTS: usize = u64::BITS as usize;
 /// bucket boundary cannot manufacture a 10% regression.
 pub const FRAME_LATENCY_HISTOGRAM_BUCKETS: usize = EXPONENTS * SUB_BUCKETS;
 
-/// Cumulative fixed histogram used by render-thread latency metrics.
+/// Cumulative fixed histogram, for the input-latency metrics.
 ///
 /// Buckets are logarithmic and cover the complete `u64` nanosecond domain.
 /// Percentiles and histogram-derived maxima are reported as conservative
@@ -111,159 +109,8 @@ impl Default for FrameLatencyHistogram {
     }
 }
 
-/// Coherent cumulative present-submission snapshot for one collector epoch.
-///
-/// The latency boundary ends when [`wgpu::Queue::present`] returns after
-/// scheduling the acquired surface texture. WGPU exposes no portable signal
-/// for compositor/display completion, so these metrics are deliberately not
-/// display latency, scan-out latency, or input-to-photon latency.
-/// Backend-native facilities such as Metal drawable-presented handlers are not
-/// exposed through WGPU's public `SurfaceTexture` API; using them would require
-/// a non-portable backend fork rather than a sound framework-level metric.
-#[derive(Debug, Clone, Default)]
-pub struct PresentSubmissionMetrics {
-    /// Opaque provenance assigned by the collector that produced this
-    /// snapshot. Zero is reserved for snapshots without valid provenance.
-    #[doc(hidden)]
-    pub collector_epoch: u64,
-    /// Snapshots published into render mailboxes.
-    pub published_frame_count: u64,
-    /// Sum of per-mailbox forward frame-id advances. A mailbox's first
-    /// publication contributes one; consecutive frame ids contribute one.
-    pub published_frame_id_span: u64,
-    /// Published snapshots terminally displaced by latest-wins overwrite.
-    pub mailbox_overwrite_count: u64,
-    /// Dequeued snapshots for which `Queue::present` returned after scheduling.
-    pub present_submission_count: u64,
-    /// Dequeued snapshots that did not reach `Queue::present`: surface
-    /// acquisition or reconfiguration reported a skip, (V1-D14) the frame's
-    /// damage was empty and nothing was rendered, or (A9) a newer
-    /// publication replaced the checked frame after the acquire.
-    pub present_submission_failure_count: u64,
-    /// Successful submission outcomes carrying a valid monotonic latency stamp.
-    pub publish_to_present_submission_sample_count: u64,
-    pub publish_to_present_submission_total_time: Duration,
-    pub publish_to_present_submission_max_time: Duration,
-    pub render_thread_present_submission_total_time: Duration,
-    pub render_thread_present_submission_max_time: Duration,
-    pub publish_to_present_submission_histogram: FrameLatencyHistogram,
-    pub render_thread_present_submission_histogram: FrameLatencyHistogram,
-    /// Published snapshots without a terminal outcome at this cursor.
-    pub inflight_frame_count: u64,
-    /// Cumulative count of submission-metric writers that waited for another
-    /// publication or terminal-outcome writer in this collector epoch.
-    pub writer_contentions: u64,
-    /// Render loops alive when this cumulative cursor was captured.
-    /// Zero is the lifecycle barrier used before a final present-submission report.
-    pub active_render_threads: u64,
-    /// Terminal: exact future interval subtraction is unavailable once any
-    /// cumulative counter or histogram bucket saturates.
-    pub saturated: bool,
-}
-
-impl PresentSubmissionMetrics {
-    /// Compute a checked interval within the same monotonic lifetime epoch.
-    ///
-    /// Opaque collector provenance must match before numeric subtraction is
-    /// attempted. Present-submission epochs are never reset, so a backwards value
-    /// then identifies an invalid cursor order. Saturation is terminal because
-    /// additional events cannot be represented exactly. The returned interval
-    /// also verifies the population conservation law across in-flight work.
-    #[must_use]
-    pub fn checked_delta_since(&self, earlier: &Self) -> Option<PresentSubmissionInterval> {
-        if self.collector_epoch == 0
-            || self.collector_epoch != earlier.collector_epoch
-            || self.saturated
-            || earlier.saturated
-        {
-            return None;
-        }
-        let published_frame_count = self
-            .published_frame_count
-            .checked_sub(earlier.published_frame_count)?;
-        let published_frame_id_span = self
-            .published_frame_id_span
-            .checked_sub(earlier.published_frame_id_span)?;
-        let mailbox_overwrite_count = self
-            .mailbox_overwrite_count
-            .checked_sub(earlier.mailbox_overwrite_count)?;
-        let present_submission_count = self
-            .present_submission_count
-            .checked_sub(earlier.present_submission_count)?;
-        let present_submission_failure_count = self
-            .present_submission_failure_count
-            .checked_sub(earlier.present_submission_failure_count)?;
-        let sample_count = self
-            .publish_to_present_submission_sample_count
-            .checked_sub(earlier.publish_to_present_submission_sample_count)?;
-        let publish_histogram = self
-            .publish_to_present_submission_histogram
-            .checked_delta_since(&earlier.publish_to_present_submission_histogram)?;
-        let render_histogram = self
-            .render_thread_present_submission_histogram
-            .checked_delta_since(&earlier.render_thread_present_submission_histogram)?;
-        if publish_histogram.sample_count() != sample_count
-            || render_histogram.sample_count() != sample_count
-            || sample_count > present_submission_count
-        {
-            return None;
-        }
-        let population_entered =
-            u128::from(earlier.inflight_frame_count) + u128::from(published_frame_count);
-        let population_terminal_or_inflight = u128::from(mailbox_overwrite_count)
-            + u128::from(present_submission_count)
-            + u128::from(present_submission_failure_count)
-            + u128::from(self.inflight_frame_count);
-        if population_entered != population_terminal_or_inflight {
-            return None;
-        }
-        Some(PresentSubmissionInterval {
-            published_frame_count,
-            published_frame_id_span,
-            mailbox_overwrite_count,
-            present_submission_count,
-            present_submission_failure_count,
-            publish_to_present_submission_sample_count: sample_count,
-            starting_inflight_frame_count: earlier.inflight_frame_count,
-            ending_inflight_frame_count: self.inflight_frame_count,
-            publish_to_present_submission_total_time: self
-                .publish_to_present_submission_total_time
-                .checked_sub(earlier.publish_to_present_submission_total_time)?,
-            render_thread_present_submission_total_time: self
-                .render_thread_present_submission_total_time
-                .checked_sub(earlier.render_thread_present_submission_total_time)?,
-            publish_to_present_submission_histogram: publish_histogram,
-            render_thread_present_submission_histogram: render_histogram,
-            writer_contentions: self
-                .writer_contentions
-                .checked_sub(earlier.writer_contentions)?,
-        })
-    }
-}
-
-/// Exact delivery population, latency samples, and fixed histograms for a
-/// measured present-submission interval.
-#[derive(Debug, Clone, Default)]
-pub struct PresentSubmissionInterval {
-    pub published_frame_count: u64,
-    pub published_frame_id_span: u64,
-    pub mailbox_overwrite_count: u64,
-    pub present_submission_count: u64,
-    pub present_submission_failure_count: u64,
-    pub publish_to_present_submission_sample_count: u64,
-    pub starting_inflight_frame_count: u64,
-    pub ending_inflight_frame_count: u64,
-    pub publish_to_present_submission_total_time: Duration,
-    pub render_thread_present_submission_total_time: Duration,
-    pub publish_to_present_submission_histogram: FrameLatencyHistogram,
-    pub render_thread_present_submission_histogram: FrameLatencyHistogram,
-    /// Writer collisions observed during this exact interval.
-    pub writer_contentions: u64,
-}
-
 /// Map a nanosecond sample to one of sixteen sub-buckets in its power-of-two
 /// range. The final range naturally ends at `u64::MAX`.
-#[cfg(any(feature = "metrics", test))]
 #[inline]
 pub fn latency_bucket_index(nanoseconds: u64) -> usize {
     if nanoseconds == 0 {

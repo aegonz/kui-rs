@@ -96,8 +96,8 @@ use kui_host::graphics::{
     DrawablePresented, Presentation, SurfaceFrame, SurfaceOptions, WindowSurface,
 };
 use kui_host::input::InputEvent;
+use kui_host::window::WindowPresentation;
 use kui_host::window::display_info::WindowDisplay;
-use kui_host::window::placement::WindowPresentation;
 use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, WindowRenderer};
 use kui_types::Size;
 use serde_json::json;
@@ -287,8 +287,8 @@ impl Present for ArmSurface {
         Present::frame_latency(&self.surface)
     }
 
-    fn drain_presented(&mut self, each: impl FnMut(DrawablePresented)) -> u64 {
-        Present::drain_presented(&mut self.surface, each)
+    fn drain_presented(&mut self, each: impl FnMut(DrawablePresented)) {
+        Present::drain_presented(&mut self.surface, each);
     }
 }
 

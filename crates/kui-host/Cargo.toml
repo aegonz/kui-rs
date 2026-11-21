@@ -16,12 +16,13 @@ workspace = true
 [features]
 # Frame-timing records, input-latency histograms and input-stamp counts.
 metrics = []
-# The host's live devtools switches: the present-mode override, the GPU-cost
-# source and the vsync-source override.
+# The host's live devtools switch: the vsync-source override
+# (`KUI_FORCE_VSYNC`).
 devtools = []
-# Test hooks for other crates' tests: the frame-timings ring's lock count,
-# the stub core and the headless loop driver (`app::headless`), which
-# kui-render-bench's `host/` timing-check workloads step.
+# Test hooks for other crates' tests: the counting host-call sink, the wake
+# slot's pending read, the stub core and the headless loop driver
+# (`app::headless`), which kui-render-bench's `host/` timing-check workloads
+# step.
 testing = ["kui-frame/testing"]
 
 [dependencies]
@@ -29,7 +30,6 @@ arboard.workspace = true
 kui-frame.workspace = true
 kui-types.workspace = true
 parking_lot.workspace = true
-rustc-hash.workspace = true
 serde.workspace = true
 tracing.workspace = true
 uuid.workspace = true

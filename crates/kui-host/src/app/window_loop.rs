@@ -36,9 +36,7 @@
 //! scheduler's late-latch estimator through [`StageCostJoin`].
 //!
 //! The produce and the present run on one thread: there is no mailbox
-//! between them. `Dequeued` is the `Published` instant (no hand-off, so
-//! the acquire wait is `Dequeued` to `Acquired`), and the hand-off's other
-//! stamps (`TakeLatest`, `DamageDiffed`) are not taken.
+//! between them, so the acquire's wait is `Published` to `Acquired`.
 //!
 //! **Paced**: a loop that knows its window's display
 //! ([`WindowLoopParts::display`], [`WindowEvent::DisplayChanged`]) times
@@ -93,7 +91,7 @@ use crate::event::{CoalescedWindowEventDrain, TryRecvError, WindowEvent, WindowE
 use crate::graphics::GpuCostSample;
 use crate::graphics::surface::{DrawablePresented, Presentation, SurfaceFrame, WindowSurface};
 use crate::input::InputEvent;
-use crate::window::placement::WindowPresentation;
+use crate::window::WindowPresentation;
 
 /// What a window shows, and how it answers its events: the UI core a
 /// [`WindowLoop`] drives. `T` is what a frame draws onto: the surface's
@@ -245,9 +243,8 @@ pub trait Present: Send + 'static {
     /// The swapchain's frame latency.
     fn frame_latency(&self) -> u32;
 
-    /// Hand each presented reading that arrived to `each`; returns how many
-    /// the ring dropped unread.
-    fn drain_presented(&mut self, each: impl FnMut(DrawablePresented)) -> u64;
+    /// Hand each presented reading that arrived to `each`.
+    fn drain_presented(&mut self, each: impl FnMut(DrawablePresented));
 }
 
 impl Present for WindowSurface {
@@ -283,8 +280,8 @@ impl Present for WindowSurface {
         Self::frame_latency(self)
     }
 
-    fn drain_presented(&mut self, each: impl FnMut(DrawablePresented)) -> u64 {
-        Self::drain_presented(self, each)
+    fn drain_presented(&mut self, each: impl FnMut(DrawablePresented)) {
+        Self::drain_presented(self, each);
     }
 }
 
@@ -369,10 +366,6 @@ where
     work: WorkEstimate,
     #[cfg(feature = "metrics")]
     timings: Option<Arc<crate::metrics::window_timings::WindowTimings>>,
-    /// The core asked for every slot at this iteration's registration read:
-    /// the hub keeps the slot's demand active from the frame's start.
-    #[cfg(feature = "metrics")]
-    continues: bool,
 }
 
 impl<U, P> WindowLoop<U, P>
@@ -425,8 +418,6 @@ where
             work: WorkEstimate::new(PACED_WORK_SEED),
             #[cfg(feature = "metrics")]
             timings: None,
-            #[cfg(feature = "metrics")]
-            continues: false,
         };
         if let Some(display) = parts.display {
             this.follow(display);
@@ -434,7 +425,7 @@ where
         this
     }
 
-    /// Record the loop's frames and wakes in `timings` (`metrics`).
+    /// Record the loop's frames in `timings` (`metrics`).
     #[cfg(feature = "metrics")]
     #[must_use]
     pub fn with_timings(
@@ -466,22 +457,13 @@ where
     }
 
     /// Run the loop on `thread`, a frame thread of its own at
-    /// user-interactive QoS. With `metrics`, the loop first records whether
-    /// the thread got its QoS class.
+    /// user-interactive QoS.
     pub fn spawn(
         self,
         thread: super::ui_thread::UiThread,
     ) -> std::io::Result<super::ui_thread::UiThreadHandle> {
         let wake = Arc::clone(&self.wake);
-        thread.spawn_with(wake, move |qos_ok| {
-            #[cfg(feature = "metrics")]
-            if let Some(timings) = &self.timings {
-                timings.note_qos(qos_ok);
-            }
-            #[cfg(not(feature = "metrics"))]
-            let _ = qos_ok;
-            self.run();
-        })
+        thread.spawn_with(wake, move |_qos_set| self.run())
     }
 
     /// Run until the window closes or the host signals `SHUTDOWN`.
@@ -512,16 +494,12 @@ where
             return Iteration::End;
         }
         self.settle_presented(now);
-        self.observe_wake(now);
+        self.observe_wake();
         if self.retry.take_due(now) {
             self.demand(Lane::Paint);
         }
         let flow = self.core.next_wake(now);
         self.scheduler.observe(SchedulerEvent::Registrations(flow));
-        #[cfg(feature = "metrics")]
-        {
-            self.continues = matches!(flow, ControlFlow::Continue);
-        }
         let next = if self.paced() {
             self.paced_step(now)
         } else {
@@ -739,7 +717,6 @@ where
                     self.demand(Lane::Rebuild);
                 }
             }
-            WindowEvent::Background { .. } => self.scheduler.observe(SchedulerEvent::Geometry),
             WindowEvent::FrameIntervalChanged { interval } => {
                 let period_ns = u64::try_from(interval.as_nanos()).unwrap_or(u64::MAX);
                 match self.pacer.display() {
@@ -834,7 +811,7 @@ where
     }
 
     /// Drain the wake bits into scheduler events.
-    fn observe_wake(&mut self, now: Instant) {
+    fn observe_wake(&mut self) {
         let reasons = self.wake.take();
         if reasons.is_empty() {
             return;
@@ -851,20 +828,10 @@ where
             && let Some(tick) = self.wake.take_link()
         {
             self.scheduler.observe(SchedulerEvent::Link(tick));
-            #[cfg(feature = "metrics")]
-            if let Some(timings) = &self.timings {
-                timings.note_link_tick(tick.timestamp, tick.period);
-            }
         }
         let lanes = reasons.lanes();
         if !lanes.is_empty() {
             self.scheduler.observe(SchedulerEvent::Demand(lanes));
-        }
-        #[cfg(not(feature = "metrics"))]
-        let _ = now;
-        #[cfg(feature = "metrics")]
-        if let Some(timings) = &self.timings {
-            timings.note_wake(now);
         }
     }
 
@@ -890,28 +857,10 @@ where
             self.pacer.abandon();
             // A clean frame reports no `Completed`: the scheduler counts it
             // as published, so it keeps its slot and cannot spin.
-            #[cfg(feature = "metrics")]
-            if let Some(timings) = &self.timings {
-                timings.note_clean_skip(now);
-            }
             return;
-        }
-        // The hub's slot grid is anchored on the frame's slot, and the
-        // produce counted in it, from the frame's start. A paced frame's
-        // `begin` is on the pacer's grid, not its slot's: it anchors
-        // nothing.
-        #[cfg(feature = "metrics")]
-        if let Some(timings) = &self.timings {
-            if pace.is_some() {
-                timings.note_produced_paced(now, self.continues);
-            } else {
-                timings.note_produced_in_slot(&info, now, self.continues);
-            }
         }
         let published = self.clock.now();
         record.set_stamp(FrameStage::Published, published);
-        // One thread: the frame is "dequeued" where it is published.
-        record.set_stamp(FrameStage::Dequeued, published);
         let ui = published.saturating_duration_since(now);
         self.cost_join.note_ui(frame_id, ui);
         self.scheduler.observe(SchedulerEvent::Completed {
@@ -992,7 +941,7 @@ where
                 &info,
                 presentation.present_called,
                 self.presenter.frame_latency(),
-                self.wake.display_generation(),
+                self.pacer.display().map_or(0, |display| display.id),
             );
         }
         self.core.presented_call(&record);
@@ -1065,7 +1014,6 @@ where
         }
         #[cfg(feature = "metrics")]
         if let Some(timings) = &self.timings {
-            timings.note_slot_outcome(outcome);
             timings.commit_frame(*record);
         }
     }
@@ -1096,7 +1044,7 @@ where
         } = self;
         #[cfg(feature = "metrics")]
         let timings = self.timings.as_deref();
-        let dropped = presenter.drain_presented(|reading| {
+        presenter.drain_presented(|reading| {
             if reading.discarded {
                 return;
             }
@@ -1114,9 +1062,8 @@ where
                 let drawable = reading.at.map_or(DrawableReading::Missing, |at| {
                     DrawableReading::Presented(stamp_ns(at))
                 });
-                match timings.ring().amend_presented(frame_id, drawable) {
-                    Some(record) => timings.note_presented_glass(&record),
-                    None => timings.note_presented_amend_missed(),
+                if let Some(record) = timings.ring().amend_presented(frame_id, drawable) {
+                    timings.note_presented_glass(&record);
                 }
             }
         });
@@ -1124,14 +1071,6 @@ where
             self.scheduler
                 .observe(SchedulerEvent::LatchReserve(reserve));
         }
-        #[cfg(feature = "metrics")]
-        if let Some(timings) = &self.timings
-            && dropped > 0
-        {
-            timings.note_presented_dropped(dropped);
-        }
-        #[cfg(not(feature = "metrics"))]
-        let _ = dropped;
     }
 
     /// Arm the deadline on the link thread; re-arming replaces it there.
@@ -1313,18 +1252,14 @@ const READING_WAIT_REFRESHES: u32 = 4;
 /// The controller takes a key at its first exact reading, so a window with
 /// none (no Metal layer) keeps the scheduler's m.
 ///
-/// Cost per presented frame: one table write and one atomic load (the
-/// window's display generation) when it is noted; per reading, a scan of
-/// the 16-entry table, a depth sample and one reserve outcome. No lock, no
-/// allocation.
+/// Cost per presented frame: one table write when it is noted; per
+/// reading, a scan of the 16-entry table, a depth sample and one reserve
+/// outcome. No lock, no allocation.
 struct PresentedTimes {
     join: kui_frame::PresentedJoin,
     depth: kui_frame::DisplayDepth,
     reserve: kui_frame::ReserveController,
     key: kui_frame::ReserveKey,
-    /// The window's display generation ([`WakeSlot::display_generation`])
-    /// the depth and the key belong to.
-    display_generation: u64,
     reserve_armed: bool,
     depth_estimate: Option<i64>,
     published_reserve: Option<Duration>,
@@ -1351,7 +1286,6 @@ impl PresentedTimes {
                 display: 0,
                 frame_latency: 0,
             },
-            display_generation: 0,
             reserve_armed: false,
             depth_estimate: None,
             published_reserve: None,
@@ -1380,8 +1314,8 @@ impl PresentedTimes {
 
     /// Remember a presented frame's drawable, with the refresh it aimed at
     /// and its present call's return. A change of frame latency or of
-    /// display generation restarts the depth and the reserve under the new
-    /// key.
+    /// display (its system id, 0 when unknown) restarts the depth and the
+    /// reserve under the new key.
     fn note(
         &mut self,
         frame_id: u64,
@@ -1389,15 +1323,14 @@ impl PresentedTimes {
         info: &kui_frame::FrameInfo,
         present_called: Instant,
         frame_latency: u32,
-        display_generation: u64,
+        display: u32,
     ) {
-        if frame_latency != self.key.frame_latency || display_generation != self.display_generation
-        {
-            self.display_generation = display_generation;
-            self.key = kui_frame::ReserveKey {
-                display: super::wake::display_of(display_generation),
-                frame_latency,
-            };
+        let key = kui_frame::ReserveKey {
+            display,
+            frame_latency,
+        };
+        if key != self.key {
+            self.key = key;
             self.restart();
         }
         self.newest_noted = frame_id;
@@ -1732,11 +1665,10 @@ mod tests {
             1
         }
 
-        fn drain_presented(&mut self, mut each: impl FnMut(DrawablePresented)) -> u64 {
+        fn drain_presented(&mut self, mut each: impl FnMut(DrawablePresented)) {
             for reading in self.readings.drain(..) {
                 each(reading);
             }
-            0
         }
     }
 
@@ -2592,8 +2524,8 @@ mod tests {
     }
 
     /// A display change restarts the display depth and the learned reserve:
-    /// a new refresh rate (`FrameIntervalChanged`), or a new display
-    /// generation (the window moved), whose display keys the reserve.
+    /// a new refresh rate (`FrameIntervalChanged`), or a new display (the
+    /// window moved, `DisplayChanged`), whose id keys the reserve.
     #[test]
     fn a_display_change_restarts_the_depth_and_the_reserve() {
         let mut rig = Rig::new(false);
@@ -2616,17 +2548,18 @@ mod tests {
         assert_eq!(presented.depth_estimate, None);
         assert_eq!(presented.reset_at_frame, 1, "frame 1 feeds neither");
 
-        rig.wake.note_display_changed(7);
-        rig.clock.advance(PERIOD);
-        rig.pointer(10.0);
-        rig.tick();
+        rig.events
+            .send(WindowEvent::DisplayChanged { display: DELL })
+            .expect("queued");
         rig.settle();
+        rig.paced_frame(10.0);
         assert_eq!(rig.presented().len(), 2);
-        assert_eq!(rig.window_loop.presented.key.display, 7);
+        let presented = &rig.window_loop.presented;
+        assert_eq!(presented.key.display, DELL.id);
+        assert!(!presented.reserve_armed, "the reserve follows afresh");
     }
 
-    /// With `metrics`, each frame's record carries its scheduler slot, on
-    /// the hub's slot grid.
+    /// With `metrics`, each frame's record carries its scheduler slot.
     #[cfg(feature = "metrics")]
     #[test]
     fn each_frame_record_carries_its_slot() {
@@ -2653,11 +2586,10 @@ mod tests {
         assert_eq!(slots.len(), 3, "three frames, three slots: {records:?}");
     }
 
-    /// With `metrics`, a paced frame is counted by the hub but anchors no
-    /// slot: its `begin` is on the pacer's grid, not the scheduler's slots.
+    /// With `metrics`, a paced frame's record reaches the hub's ring.
     #[cfg(feature = "metrics")]
     #[test]
-    fn a_paced_frame_is_counted_by_the_hub_without_anchoring_its_slots() {
+    fn a_paced_frames_record_reaches_the_hub() {
         use crate::metrics::window_timings::WindowTimings;
         use crate::window::WindowId;
 
@@ -2669,12 +2601,10 @@ mod tests {
         rig.paced_frame(1.0);
         rig.paced_frame(2.0);
         assert_eq!(rig.presented(), &[1, 2, 3]);
-        let counters = timings.link_slot_counters(rig.clock.now());
-        assert_eq!(
-            (counters.frames_produced, counters.frames_presented),
-            (3, 3)
-        );
-        assert!(!timings.slot_grid_linked(), "no slot anchored the grid");
+        let mut records = Vec::new();
+        timings.ring().latest(8, &mut records);
+        let ids: Vec<u64> = records.iter().map(|record| record.frame_id).collect();
+        assert_eq!(ids, [1, 2, 3]);
     }
 
     /// The loop ends when the window's channel closes, or on `SHUTDOWN`,

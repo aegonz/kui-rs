@@ -6,7 +6,6 @@
 //! `maximumRefreshInterval` (macOS 12+) and `CGDisplayIsBuiltin`. On
 //! other platforms it reports whatever winit knows.
 
-use std::cell::RefCell;
 use std::fmt;
 use std::time::Duration;
 
@@ -222,18 +221,12 @@ impl DisplayInfo {
     }
 }
 
-/// The display a window is on, read on the main thread
-/// ([`crate::WindowController::display`]): its system id and UUID beside
-/// its [`DisplayInfo`].
+/// The display a window is on, read on the main thread: its system id
+/// beside its [`DisplayInfo`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowDisplay {
-    /// The system id (`CGDirectDisplayID`, winit's `native_id`), as
-    /// [`super::active_displays`] lists it.
+    /// The system id (`CGDirectDisplayID`, winit's `native_id`).
     pub id: u32,
-    /// The display's UUID (`CGDisplayCreateUUIDFromDisplayID`), which
-    /// survives a re-plug where the id may not. `None` when the system
-    /// gives none.
-    pub uuid: Option<String>,
     /// Its name, refresh rates and whether it is built in.
     pub info: DisplayInfo,
 }
@@ -248,11 +241,7 @@ impl WindowDisplay {
 
             let info = DisplayInfo::for_window(window)?;
             let id = window.current_monitor()?.native_id();
-            Some(Self {
-                id,
-                uuid: super::active_displays::display_uuid(id),
-                info,
-            })
+            Some(Self { id, info })
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -281,16 +270,6 @@ impl WindowDisplay {
             kind,
         })
     }
-}
-
-/// Store `info` as a window's cached display when a field changed. Returns
-/// whether it did.
-pub fn cache_display_info(cached: &RefCell<Option<DisplayInfo>>, info: DisplayInfo) -> bool {
-    if cached.borrow().as_ref() == Some(&info) {
-        return false;
-    }
-    *cached.borrow_mut() = Some(info);
-    true
 }
 
 #[cfg(test)]
@@ -382,11 +361,7 @@ mod tests {
     fn the_pacer_reads_a_displays_id_period_and_kind() {
         use kui_frame::{PaceDisplay, RefreshKind};
 
-        let on = |id, info| WindowDisplay {
-            id,
-            uuid: None,
-            info,
-        };
+        let on = |id, info| WindowDisplay { id, info };
         let dell = on(2, display(165, 165, false)).pace_display();
         assert_eq!(
             dell,
@@ -408,16 +383,5 @@ mod tests {
             Some((1, RefreshKind::Adaptive, 2))
         );
         assert_eq!(on(4, rate_only(None)).pace_display(), None);
-    }
-
-    #[test]
-    fn the_display_cache_stores_only_a_changed_display() {
-        let cached = RefCell::new(None);
-        let panel = display(120, 10, true);
-        assert!(cache_display_info(&cached, panel.clone()));
-        assert!(!cache_display_info(&cached, panel), "unchanged: not stored");
-        let fixed = display(60, 60, true);
-        assert!(cache_display_info(&cached, fixed.clone()));
-        assert_eq!(cached.borrow().as_ref(), Some(&fixed));
     }
 }

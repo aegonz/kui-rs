@@ -533,15 +533,14 @@ impl WindowSurface {
     }
 
     /// Hand each presented reading that arrived since the last call to
-    /// `each`, in arrival order, and return how many the ring dropped
-    /// unread meanwhile. Reads no clock, except to resample the host clock
-    /// once a second; never allocates. Nothing arrives off macOS.
-    pub fn drain_presented(&mut self, mut each: impl FnMut(DrawablePresented)) -> u64 {
+    /// `each`, in arrival order. Reads no clock, except to resample the
+    /// host clock once a second; never allocates. Nothing arrives off
+    /// macOS.
+    pub fn drain_presented(&mut self, mut each: impl FnMut(DrawablePresented)) {
         #[cfg(target_os = "macos")]
         {
             use kui_frame::vsync::macos::host_time::{HostClock, secs_to_host_ns};
 
-            let dropped_before = self.presented_reader.dropped();
             let clock = &mut self.host_clock;
             let book = &mut self.drawable_book;
             self.drawable_tap
@@ -560,21 +559,9 @@ impl WindowSurface {
                         discarded: book.take_discarded(entry.drawable_id),
                     });
                 });
-            self.presented_reader.dropped() - dropped_before
         }
         #[cfg(not(target_os = "macos"))]
-        {
-            let _ = &mut each;
-            0
-        }
-    }
-
-    /// Presented readings the ring dropped unread, in all.
-    pub fn presented_dropped(&self) -> u64 {
-        #[cfg(target_os = "macos")]
-        return self.presented_reader.dropped();
-        #[cfg(not(target_os = "macos"))]
-        0
+        let _ = &mut each;
     }
 }
 

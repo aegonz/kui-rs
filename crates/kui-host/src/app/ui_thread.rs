@@ -6,23 +6,20 @@
 //! (ADR-047 rule 6). The loop never awaits; it parks on its window's
 //! `WakeSlot`.
 //!
-//! The host keeps one [`UiThreadHandle`] per window in [`UiThreads`].
+//! Layout runs on this thread, so its stack is [`UI_THREAD_STACK`], 8 MB:
+//! enough for kui-core's nesting cap in a dev build, where Rust's default
+//! 2 MB for a spawned thread is not (F-169).
+//!
 //! winit's macOS `Window` drop closes the `NSWindow` on the main thread and
 //! waits for it (`dispatch_sync` to the main queue), so the last
 //! `Arc<Window>` must drop on the main thread: a UI thread that dropped it
-//! after the event loop returned would wait forever (D4). Two rules follow.
-//! - Closing a window releases its handle without waiting: `SHUTDOWN` is
-//!   signalled and the host's dropped event sender disconnects the channel,
-//!   so the loop ends on its own. The host hides the window at once and
-//!   hands its `Arc<Window>` to [`UiThreads::release`], which keeps it until
-//!   the thread has ended. The thread's last act wakes the host
-//!   ([`UiThread::on_exit`]), and [`UiThreads::prune`] on that turn drops
-//!   the `Arc` on the main thread, which closes the `NSWindow` at once, not
-//!   at the next OS event.
-//! - App exit signals every loop `SHUTDOWN` and joins every UI thread, of
-//!   open windows and of windows still closing, within one
-//!   [`UI_THREAD_EXIT_TIMEOUT`], before the host's handler drops its own
-//!   `Arc`s. A thread still running then is detached.
+//! after the event loop returned would wait forever (D4). The host keeps
+//! its `Arc<Window>` until the thread has ended. The thread's last act
+//! wakes the host ([`UiThread::on_exit`]) once the handle reads the thread
+//! as ended, so the join on that turn ([`UiThreadHandle::join_within`])
+//! waits only for the notice to return. App exit signals every loop
+//! `SHUTDOWN` and joins each UI thread within [`UI_THREAD_EXIT_TIMEOUT`];
+//! a thread still running then is detached.
 //!
 //! # Failure and profiling
 //!
@@ -40,13 +37,18 @@
 
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
-
-use rustc_hash::FxHashMap;
-
-use crate::window::WindowId;
+use std::time::Duration;
 
 use super::wake::{WakeReason, WakeSlot};
+
+/// The UI thread's stack size: 8 MB, what macOS gives its main thread.
+///
+/// Layout's nested runs take this thread's stack, about 0.7 KB a level in
+/// a release build and 2.4 KB in a dev build, so kui-core's cap of 1,024
+/// levels takes up to about 2.5 MB: more than Rust's default 2 MB for a
+/// spawned thread (F-169). It is address space: the OS backs only the
+/// pages the thread touches.
+pub const UI_THREAD_STACK: usize = 8 << 20;
 
 /// How long app exit waits for every UI thread to end, in all (D4).
 ///
@@ -59,19 +61,19 @@ pub const UI_THREAD_EXIT_TIMEOUT: Duration = Duration::from_millis(250);
 pub struct UiThread {
     /// The thread's name: `kui-ui-<window id>`.
     pub name: String,
-    /// Called once on the thread as its last act, when
-    /// [`UiThreadHandle::has_finished`] already reads `true`: on return, and
-    /// on unwind when [`Self::on_death`] is unset. It runs after the window
-    /// loop dropped, so it cannot reach the loop. The host's notice wakes its event loop, whose
-    /// turn then prunes the closed window ([`UiThreads::prune`]). It may run
-    /// during an unwind, so it must not panic.
+    /// Called once on the thread as its last act, when the handle already
+    /// reads the thread as ended: on return, and on unwind when
+    /// [`Self::on_death`] is unset. It runs after the window loop dropped,
+    /// so it cannot reach the loop. The host's notice wakes its event loop,
+    /// whose turn then joins the thread ([`UiThreadHandle::join_within`]).
+    /// It may run during an unwind, so it must not panic.
     pub on_exit: Option<Box<dyn FnOnce() + Send>>,
     /// Called in place of [`Self::on_exit`] when the thread unwinds, once,
     /// at the same point and under the same limits: the window task, with
     /// its event receiver and its render-thread join, has dropped, and the
     /// handle reads the thread as ended. Never called when the body
     /// returns. The host's notice asks the event loop to close the window
-    /// (H07 cut 1), and that turn also prunes it. A build with
+    /// (H07 cut 1), and that turn also joins the thread. A build with
     /// `panic = "abort"`, as KUI's own release profile sets, aborts instead,
     /// so it runs in unwind builds only.
     pub on_death: Option<Box<dyn FnOnce() + Send>>,
@@ -100,12 +102,11 @@ impl Drop for ExitGuard {
 }
 
 impl UiThread {
-    /// Spawn the thread and run `body` on it, at user-interactive QoS,
-    /// marked as a [`FramePath::Ui`](kui_types::FramePath) thread. `body`
-    /// receives whether the QoS class
-    /// was set.
-    /// `wake` is the slot `body`'s loop parks on: the handle signals
-    /// `SHUTDOWN` there.
+    /// Spawn the thread, with a [`UI_THREAD_STACK`] stack, and run `body` on
+    /// it, at user-interactive QoS, marked as a
+    /// [`FramePath::Ui`](kui_types::FramePath) thread. `body` receives
+    /// whether the QoS class was set. `wake` is the slot `body`'s loop parks
+    /// on: the handle signals `SHUTDOWN` there.
     ///
     /// # Errors
     ///
@@ -123,11 +124,14 @@ impl UiThread {
         // Nothing is sent: the thread drops the only sender as it ends, by
         // return or by unwind, so the handle sees a disconnect.
         let (done, finished) = mpsc::sync_channel::<()>(0);
-        let join = std::thread::Builder::new().name(name).spawn(move || {
+        let thread = std::thread::Builder::new()
+            .name(name)
+            .stack_size(UI_THREAD_STACK);
+        let join = thread.spawn(move || {
             // Declared first, so it drops after every other local: the
             // notice fires once the handle reads the thread as ended, so the
-            // host turn it wakes prunes, and after an unwind also closes the
-            // window.
+            // host turn it wakes joins at once, and after an unwind also
+            // closes the window.
             let _exit = ExitGuard { on_exit, on_death };
             // Dropped after the body and the window loop it consumed.
             let _done = done;
@@ -179,13 +183,6 @@ impl UiThreadHandle {
         self.wake.signal(WakeReason::SHUTDOWN);
     }
 
-    /// Whether the thread has ended: its body returned or unwound, and the
-    /// window task it owned has dropped. Never waits.
-    pub fn has_finished(&self) -> bool {
-        // Nothing is ever sent, so only the dropped sender ends `Empty`.
-        !matches!(self.finished.try_recv(), Err(mpsc::TryRecvError::Empty))
-    }
-
     /// Wait up to `timeout` for the thread to end, then join it. A thread
     /// still running is detached. It does not signal `SHUTDOWN` first.
     pub fn join_within(mut self, timeout: Duration) -> UiThreadExit {
@@ -212,95 +209,6 @@ impl Drop for UiThreadHandle {
         // A released window's loop ends at its disconnect or here; a joined
         // one has ended already, and the bit is harmless.
         self.request_shutdown();
-    }
-}
-
-/// A closed window whose UI thread may still be running, with what the
-/// host keeps alive for it until then (its `Arc<Window>`, D4).
-struct Closing {
-    handle: UiThreadHandle,
-    /// Dropped on the host's thread once the thread ended, never read.
-    _keep: Box<dyn Send>,
-}
-
-impl std::fmt::Debug for Closing {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Closing")
-            .field("handle", &self.handle)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Every window's UI thread, owned by the host: open windows by id, closed
-/// ones until their thread ended.
-#[derive(Debug, Default)]
-pub struct UiThreads {
-    threads: FxHashMap<WindowId, UiThreadHandle>,
-    closing: Vec<Closing>,
-}
-
-impl UiThreads {
-    /// Keep `handle` for window `id` until it closes or the app exits.
-    pub fn insert(&mut self, id: WindowId, handle: UiThreadHandle) {
-        self.prune();
-        let replaced = self.threads.insert(id, handle);
-        debug_assert!(replaced.is_none(), "window ids are unique");
-    }
-
-    /// The window closed: ask its loop to end and return without waiting.
-    /// `keep` (the window's `Arc<Window>`) stays with the handle until the
-    /// thread ended, so the window's last `Arc` drops on the caller's
-    /// thread, the main thread, in [`Self::prune`] or [`Self::shutdown_all`],
-    /// never on the UI thread (D4).
-    pub fn release(&mut self, id: WindowId, keep: impl Send + 'static) {
-        self.prune();
-        if let Some(handle) = self.threads.remove(&id) {
-            handle.request_shutdown();
-            self.closing.push(Closing {
-                handle,
-                _keep: Box::new(keep),
-            });
-        }
-    }
-
-    /// Signal `reason` on every open window's slot. Never waits and takes no
-    /// lock (`WakeSlot::signal`). A closed window's loop is ending and is
-    /// not signalled. The host signals `EVENT` after it publishes new OS
-    /// activity flags, which every loop reads at the top of its next
-    /// iteration (DLH-i).
-    pub fn signal_all(&self, reason: WakeReason) {
-        for handle in self.threads.values() {
-            handle.wake.signal(reason);
-        }
-    }
-
-    /// Drop every closed window whose thread has ended, with what the host
-    /// kept for it, on the calling thread. Never waits; the host calls it
-    /// on each turn of its event loop.
-    pub fn prune(&mut self) {
-        self.closing
-            .retain(|closing| !closing.handle.has_finished());
-    }
-
-    /// App exit: signal every loop `SHUTDOWN`, then join each thread, open
-    /// windows' and closing ones', within one shared `timeout`, and drop
-    /// what the host kept for a closing window after its join. Returns how
-    /// many were detached.
-    pub fn shutdown_all(&mut self, timeout: Duration) -> usize {
-        for handle in self.threads.values() {
-            handle.request_shutdown();
-        }
-        let deadline = Instant::now() + timeout;
-        let left = || deadline.saturating_duration_since(Instant::now());
-        let mut detached = 0;
-        for (_, handle) in self.threads.drain() {
-            detached += usize::from(handle.join_within(left()) == UiThreadExit::Detached);
-        }
-        for closing in std::mem::take(&mut self.closing) {
-            detached += usize::from(closing.handle.join_within(left()) == UiThreadExit::Detached);
-            // `closing._keep` drops here, after the join.
-        }
-        detached
     }
 }
 
@@ -347,6 +255,7 @@ mod cpu_clock {
 mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc as std_mpsc;
+    use std::time::Instant;
 
     use super::*;
 
@@ -447,143 +356,31 @@ mod tests {
         drop(release);
     }
 
-    /// App exit signals every loop `SHUTDOWN`, then joins each thread.
+    /// F-169: the thread has the named 8 MB stack that layout's nesting cap
+    /// needs, not Rust's default 2 MB.
     #[test]
-    fn shutdown_all_signals_every_loop_and_joins_it() {
-        assert_eq!(
-            UI_THREAD_EXIT_TIMEOUT,
-            Duration::from_millis(250),
-            "D4: app exit waits for the UI threads 250 ms in all"
-        );
-        let mut threads = UiThreads::default();
-        for n in 0..3 {
-            let wake = WakeSlot::new();
-            let observed = Arc::clone(&wake);
-            let handle = ui_thread(&format!("kui-ui-exit-test-{n}"))
-                .spawn_with(wake, move |_| {
-                    while !observed.take_channels().contains(WakeReason::SHUTDOWN) {
-                        observed.wait();
-                    }
-                })
-                .expect("spawn");
-            threads.insert(WindowId::next(), handle);
+    #[cfg(target_os = "macos")]
+    fn a_ui_thread_has_the_layout_stack() {
+        unsafe extern "C" {
+            fn pthread_self() -> *mut std::ffi::c_void;
+            fn pthread_get_stacksize_np(thread: *mut std::ffi::c_void) -> usize;
         }
-        assert_eq!(
-            threads.shutdown_all(Duration::from_secs(2)),
-            0,
-            "no thread was detached"
-        );
-        assert!(threads.threads.is_empty());
-    }
-
-    /// DLH-i: the host's one call reaches every open window's slot. The
-    /// bodies block on a channel of their own, not on their slot, so no loop
-    /// takes the bit before the check.
-    #[test]
-    fn signal_all_reaches_every_window() {
-        let mut threads = UiThreads::default();
-        let mut gates = Vec::new();
-        let mut slots = Vec::new();
-        for n in 0..3 {
-            let wake = WakeSlot::new();
-            let (release, released) = std_mpsc::channel::<()>();
-            let handle = ui_thread(&format!("kui-ui-signal-all-test-{n}"))
-                .spawn_with(Arc::clone(&wake), move |_| {
-                    let _ = released.recv();
-                })
-                .expect("spawn");
-            threads.insert(WindowId::next(), handle);
-            gates.push(release);
-            slots.push(wake);
-        }
-        threads.signal_all(WakeReason::EVENT);
-        for wake in &slots {
-            assert!(
-                wake.pending().contains(WakeReason::EVENT),
-                "every open window's slot is signalled: {:?}",
-                wake.pending()
-            );
-        }
-        drop(gates);
-        assert_eq!(
-            threads.shutdown_all(Duration::from_secs(2)),
-            0,
-            "no thread was detached"
-        );
-    }
-
-    /// Closing a window never waits on its UI thread, and asks its loop to
-    /// end. The handle moves to the closing list.
-    #[test]
-    fn release_signals_shutdown_without_waiting() {
-        let wake = WakeSlot::new();
-        let (release, released) = std_mpsc::channel::<()>();
-        let mut threads = UiThreads::default();
-        let id = WindowId::next();
-        let handle = ui_thread("kui-ui-release-test")
-            .spawn_with(Arc::clone(&wake), move |_| {
-                let _ = released.recv();
-            })
-            .expect("spawn");
-        threads.insert(id, handle);
-        let (done, returned) = std_mpsc::channel();
-        let host = std::thread::spawn(move || {
-            threads.release(id, ());
-            let _ = done.send((threads.threads.len(), threads.closing.len()));
-        });
-        assert_eq!(
-            returned.recv_timeout(Duration::from_secs(2)),
-            Ok((0, 1)),
-            "release returned without waiting for the thread"
-        );
-        assert!(
-            wake.pending().contains(WakeReason::SHUTDOWN),
-            "the released loop is asked to end"
-        );
-        host.join().expect("host thread");
-        drop(release);
-    }
-
-    /// Stands in for a closing window's `Arc<Window>`: reports the thread
-    /// it dropped on and when.
-    struct DropProbe(std_mpsc::Sender<(std::thread::ThreadId, Instant)>);
-
-    impl Drop for DropProbe {
-        fn drop(&mut self) {
-            let _ = self.0.send((std::thread::current().id(), Instant::now()));
-        }
-    }
-
-    /// D4: what the host keeps for a closing window stays while the window's
-    /// UI thread runs, and drops in `prune` on the host's thread once that
-    /// thread ended. The UI thread never drops the window's last `Arc`.
-    #[test]
-    fn prune_drops_a_closing_window_on_the_host_once_its_thread_ended() {
-        let (release, released) = std_mpsc::channel::<()>();
-        let mut threads = UiThreads::default();
-        let id = WindowId::next();
-        let handle = ui_thread("kui-ui-prune-test")
+        assert_eq!(UI_THREAD_STACK, 8 << 20);
+        let (tx, rx) = std_mpsc::channel();
+        let handle = ui_thread("kui-ui-stack-test")
             .spawn_with(WakeSlot::new(), move |_| {
-                let _ = released.recv();
+                // SAFETY: both calls read the calling thread's own
+                // attributes, and the thread is alive.
+                let size = unsafe { pthread_get_stacksize_np(pthread_self()) };
+                tx.send(size).expect("receiver alive");
             })
             .expect("spawn");
-        threads.insert(id, handle);
-        let (dropped_tx, dropped) = std_mpsc::channel();
-        threads.release(id, DropProbe(dropped_tx));
-        threads.prune();
-        assert!(dropped.try_recv().is_err(), "kept while the thread runs");
-        drop(release);
-        let end = Instant::now() + Duration::from_secs(2);
-        while !threads.closing.is_empty() && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(1));
-            threads.prune();
-        }
-        assert!(threads.closing.is_empty(), "pruned once the thread ended");
         assert_eq!(
-            dropped.try_recv().map(|(thread, _)| thread),
-            Ok(std::thread::current().id()),
-            "dropped by prune, on the host's thread"
+            handle.join_within(Duration::from_secs(2)),
+            UiThreadExit::Returned
         );
+        let size = rx.recv().expect("reported");
+        assert!(size >= UI_THREAD_STACK, "a {size}-byte stack");
     }
 
     /// Which of a UI thread's two notices a test installs.
@@ -608,7 +405,14 @@ mod tests {
         let reading: Box<dyn FnOnce() + Send> = Box::new({
             let stored = Arc::clone(&stored);
             move || {
-                let finished = stored.lock().as_ref().map(UiThreadHandle::has_finished);
+                // Nothing is ever sent, so only the dropped sender ends
+                // `Empty`.
+                let finished = stored.lock().as_ref().map(|handle| {
+                    !matches!(
+                        handle.finished.try_recv(),
+                        Err(std_mpsc::TryRecvError::Empty)
+                    )
+                });
                 let _ = seen_tx.send(finished);
             }
         });
@@ -641,8 +445,8 @@ mod tests {
     }
 
     /// A returning thread's exit notice fires once, when the handle already
-    /// reads the thread as ended, so the host turn it wakes prunes the
-    /// closed window.
+    /// reads the thread as ended, so the join on the host turn it wakes
+    /// waits only for the notice.
     #[test]
     fn the_exit_notice_fires_after_a_returning_thread_reads_as_ended() {
         assert_eq!(
@@ -665,8 +469,8 @@ mod tests {
     }
 
     /// The death notice fires from the exit notice's guard: once the
-    /// handle reads the thread as ended, so the
-    /// host turn it wakes both closes the window and prunes it.
+    /// handle reads the thread as ended, so the host turn it wakes both
+    /// closes the window and joins its thread.
     #[test]
     fn the_death_notice_fires_after_the_thread_reads_as_ended() {
         assert_eq!(
@@ -756,79 +560,6 @@ mod tests {
             UiThreadExit::Panicked
         );
         assert_eq!(*log.lock(), ["state", "notice"]);
-    }
-
-    /// The host's turn that the exit notice wakes may run while the UI
-    /// thread is still inside the notice; one `prune` then drops the
-    /// closed window, with no later turn needed.
-    #[test]
-    fn one_prune_on_the_exit_notice_drops_the_closing_window() {
-        let (release, released) = std_mpsc::channel::<()>();
-        let (notice_tx, notice) = std_mpsc::channel();
-        let (resume, resumed) = std_mpsc::channel::<()>();
-        let mut thread = ui_thread("kui-ui-notice-prune-test");
-        thread.on_exit = Some(Box::new(move || {
-            let _ = notice_tx.send(());
-            // Stays inside the notice until the host's prune ran.
-            let _ = resumed.recv();
-        }));
-        let handle = thread
-            .spawn_with(WakeSlot::new(), move |_| {
-                let _ = released.recv();
-            })
-            .expect("spawn");
-        let mut threads = UiThreads::default();
-        let id = WindowId::next();
-        threads.insert(id, handle);
-        let (dropped_tx, dropped) = std_mpsc::channel();
-        threads.release(id, DropProbe(dropped_tx));
-        drop(release);
-        notice
-            .recv_timeout(Duration::from_secs(2))
-            .expect("the exit notice fired");
-        threads.prune();
-        let pruned = threads.closing.is_empty();
-        drop(resume);
-        assert!(
-            pruned,
-            "the prune on the notice's wake found the thread ended"
-        );
-        assert_eq!(
-            dropped.try_recv().map(|(thread, _)| thread),
-            Ok(std::thread::current().id()),
-            "the window dropped in that prune, on the host's thread"
-        );
-    }
-
-    /// D4: app exit joins a window that is still closing, then drops what
-    /// the host kept for it on the host's thread, after the thread ended.
-    #[test]
-    fn shutdown_all_joins_a_closing_thread_before_its_window_drops() {
-        let (ended_tx, ended) = std_mpsc::channel();
-        let mut threads = UiThreads::default();
-        let id = WindowId::next();
-        let handle = ui_thread("kui-ui-closing-test")
-            .spawn_with(WakeSlot::new(), move |_| {
-                // Still tearing down when the app exits.
-                std::thread::sleep(Duration::from_millis(50));
-                let _ = ended_tx.send(Instant::now());
-            })
-            .expect("spawn");
-        threads.insert(id, handle);
-        let (dropped_tx, dropped) = std_mpsc::channel();
-        threads.release(id, DropProbe(dropped_tx));
-        assert_eq!(
-            threads.shutdown_all(Duration::from_secs(2)),
-            0,
-            "the closing thread was joined, not detached"
-        );
-        assert!(threads.closing.is_empty());
-        let ended = ended
-            .try_recv()
-            .expect("the body ended before shutdown_all returned");
-        let (thread, at) = dropped.try_recv().expect("shutdown_all dropped the keep");
-        assert_eq!(thread, std::thread::current().id(), "on the host's thread");
-        assert!(at >= ended, "after the thread ended");
     }
 
     /// The thread's and the process's CPU time read on macOS: the thread's

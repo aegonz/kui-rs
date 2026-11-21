@@ -3,9 +3,9 @@
 //! The loop ([`window_loop::WindowLoop`]) and its UI-core seam, the frame
 //! thread, the wake slot, the frame thread's wait for the pacer's present
 //! call ([`pace_wait`]), the drawables after a rest ([`rest_drawables`]),
-//! host calls, the clipboard, the event clock,
-//! vsync-source selection and window activity. With `testing`, the stub
-//! core and a driver that steps the loop with no window (`headless`).
+//! host calls, the clipboard, the event clock and vsync-source selection.
+//! With `testing`, the stub core and a driver that steps the loop with no
+//! window (`headless`).
 
 pub mod clipboard;
 #[doc(hidden)]
@@ -21,6 +21,4 @@ pub mod ui_thread;
 #[doc(hidden)]
 pub mod vsync_select;
 pub mod wake;
-#[doc(hidden)]
-pub mod window_activity;
 pub mod window_loop;

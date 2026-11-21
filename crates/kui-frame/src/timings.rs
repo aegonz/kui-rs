@@ -78,76 +78,43 @@ pub fn instant_from_stamp_ns(stamp: u64) -> Option<Instant> {
 }
 
 /// Number of stamped stages per frame.
-pub const FRAME_STAGE_COUNT: usize = 13;
+pub const FRAME_STAGE_COUNT: usize = 6;
 
-/// Pipeline stages stamped per frame, in pipeline order.
+/// Stages stamped per frame, in the order the window loop reaches them.
 ///
-/// UI stages are stamped by the window task, `Published` by
-/// `RenderThread::publish`, and the render stages by the render thread from
-/// the instants the surface returns in `SurfaceFrameOutcome`.
+/// One thread builds, encodes and presents a frame (kui-host's
+/// `WindowLoop`), so there is no hand-off between them: the loop stamps
+/// the build's two ends from its own clock, then the acquire, then the
+/// three instants the surface returns from its present.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[repr(u8)]
 pub enum FrameStage {
-    /// UI: `FrameStep::run` entry, the loop's clock sample for the frame. The
-    /// frame's link slot is in `slot_index`, `link_timestamp` and `link_target`.
+    /// The loop's clock sample for the frame, at the top of its iteration.
+    /// The frame's link slot is in `slot_index`, `link_timestamp` and
+    /// `link_target`.
     ProduceStart = 0,
-    /// UI: `ViewContainer::rebuild` returned.
-    Rebuilt = 1,
-    /// UI: layout plus cursor, focus and scene sync finished.
-    LaidOut = 2,
-    /// Kept for the record layout. Since FW1' accessibility is built after
-    /// publish, off the frame's path, so the step stamps this at `LaidOut`:
-    /// `a11y_ns` reads 0 and `record_ns` still spans the record.
-    A11yDone = 3,
-    /// UI: primitives recorded into the snapshot.
-    Recorded = 4,
-    /// UI: snapshot handed to the render-thread mailbox.
-    Published = 5,
-    /// Render: the render thread woke for a pending publication. The render
-    /// thread then takes the newest publication, checks it and acquires
-    /// (A9). This is the wake for the slot, not for the frame taken: on a
-    /// frame taken in place of the one the thread woke for
-    /// ([`FrameTimings::swapped_after_acquire`]) it precedes that frame's
-    /// own `Published`. A replaced frame's acquire wait is measured from it
-    /// (`Dequeued` → `Acquired`), which is why it stays at the wake.
-    Dequeued = 6,
-    /// Render: `Surface::get_current_texture` returned a drawable. After the
-    /// check (A9); a frame replaced after the acquire keeps the acquire's
-    /// stamp. A frame taken after the acquire with a rider still on it
-    /// reconfigures the surface in its check and acquires again after
-    /// `DamageDiffed`, and this stamp is that later acquire.
-    Acquired = 7,
-    /// Render: `FrameMailbox::take_latest` returned the newest publication,
-    /// the take of the frame presented: before the check, or after the
-    /// acquire when it replaced the frame first taken.
-    TakeLatest = 8,
-    /// Render: the check's damage diff finished: before the acquire (A9),
-    /// or after it on a frame that replaced the one first taken.
-    DamageDiffed = 9,
-    /// Render: `CommandEncoder::finish` returned for the frame's commands
-    /// (prep, encode and the retained-frame copy). wgpu-core does the real
-    /// encode inside `finish`, so `Encoded`→`Submitted` is `Queue::submit`
-    /// alone.
-    Encoded = 10,
-    /// Render: `Queue::submit` returned.
-    Submitted = 11,
-    /// Render: `Queue::present` returned.
-    PresentCalled = 12,
+    /// The core's build returned: the frame is built, laid out and
+    /// recorded.
+    Published = 1,
+    /// The surface returned a drawable. `Published` → `Acquired` is the
+    /// acquire's wait: Fifo blocks there until the swapchain frees one.
+    Acquired = 2,
+    /// `CommandEncoder::finish` returned for the frame's commands. wgpu-core
+    /// does the real encode inside `finish`, so `Encoded`→`Submitted` is
+    /// `Queue::submit` alone.
+    Encoded = 3,
+    /// `Queue::submit` returned.
+    Submitted = 4,
+    /// `Queue::present` returned.
+    PresentCalled = 5,
 }
 
 impl FrameStage {
-    /// Every stage, in pipeline order.
+    /// Every stage, in the loop's order.
     pub const ALL: [Self; FRAME_STAGE_COUNT] = [
         Self::ProduceStart,
-        Self::Rebuilt,
-        Self::LaidOut,
-        Self::A11yDone,
-        Self::Recorded,
         Self::Published,
-        Self::Dequeued,
         Self::Acquired,
-        Self::TakeLatest,
-        Self::DamageDiffed,
         Self::Encoded,
         Self::Submitted,
         Self::PresentCalled,
@@ -162,15 +129,8 @@ impl FrameStage {
     pub const fn name(self) -> &'static str {
         match self {
             Self::ProduceStart => "produce_start",
-            Self::Rebuilt => "rebuilt",
-            Self::LaidOut => "laid_out",
-            Self::A11yDone => "a11y_done",
-            Self::Recorded => "recorded",
             Self::Published => "published",
-            Self::Dequeued => "dequeued",
-            Self::DamageDiffed => "damage_diffed",
             Self::Acquired => "acquired",
-            Self::TakeLatest => "take_latest",
             Self::Encoded => "encoded",
             Self::Submitted => "submitted",
             Self::PresentCalled => "present_called",
@@ -452,13 +412,6 @@ pub struct FrameTimings {
     pub presented_source: PresentedSource,
     /// Terminal outcome.
     pub outcome: FrameOutcome,
-    /// A newer publication displaced the one the render thread woke for,
-    /// while the thread configured the surface before its take or acquired
-    /// the drawable after its check, so this frame was taken in its place
-    /// (V1-D12, MR-05, A9). Its `Dequeued` stamp is that earlier wake and
-    /// precedes its `Published` stamp: [`Self::handoff_ns`] reads 0, and
-    /// [`Self::render_cpu_ns`] starts before the frame was published.
-    pub swapped_after_acquire: bool,
     /// Work items this frame's rebuild and layout deferred to a later frame
     /// (FW1'). Accessibility, built after publish, is not counted here; the
     /// window's running total is `FrameStep::deferrals_total` in kui.
@@ -573,26 +526,17 @@ impl FrameTimings {
         )
     }
 
-    /// UI produce cost: `ProduceStart` → `Published`. The `Published`
-    /// stamp is taken inside the publish call, before the mailbox
-    /// hand-off, so this is shorter than the late latch's u by the rest of
-    /// that call: [`Self::latch_ui_ns`] is the latch's own figure.
+    /// UI produce cost: `ProduceStart` → `Published`, the span the window
+    /// loop gives the late latch as u ([`Self::latch_ui_ns`] is the figure
+    /// the latch joined).
     pub fn ui_ns(&self) -> Option<u64> {
         self.span_ns(FrameStage::ProduceStart, FrameStage::Published)
     }
 
-    /// Mailbox handoff, until the render thread wakes: `Published` →
-    /// `Dequeued`. It is 0 on a `swapped_after_acquire` frame: the thread
-    /// was already awake, acquiring, when the frame was published.
-    pub fn handoff_ns(&self) -> Option<u64> {
-        self.span_ns(FrameStage::Published, FrameStage::Dequeued)
-    }
-
-    /// Render thread from its wake for the slot through the present call,
-    /// acquire wait included: `Dequeued` → `PresentCalled`. On a
-    /// `swapped_after_acquire` frame that wake precedes the frame's publish.
+    /// From the build's end through the present call, the acquire's wait
+    /// included: `Published` → `PresentCalled`.
     pub fn render_cpu_ns(&self) -> Option<u64> {
-        self.span_ns(FrameStage::Dequeued, FrameStage::PresentCalled)
+        self.span_ns(FrameStage::Published, FrameStage::PresentCalled)
     }
 
     /// Input → present-call latency for the newest and the oldest consumed
@@ -798,11 +742,9 @@ mod tests {
         let mut record = FrameTimings::new(1);
         record.set_stamp(FrameStage::ProduceStart, at(Duration::from_micros(100)));
         record.set_stamp(FrameStage::Published, at(Duration::from_micros(190)));
-        record.set_stamp(FrameStage::Dequeued, at(Duration::from_micros(200)));
         record.set_stamp(FrameStage::PresentCalled, at(Duration::from_micros(900)));
         assert_eq!(record.ui_ns(), Some(90_000));
-        assert_eq!(record.handoff_ns(), Some(10_000));
-        assert_eq!(record.render_cpu_ns(), Some(700_000));
+        assert_eq!(record.render_cpu_ns(), Some(710_000));
         assert_eq!(
             record.span_ns(FrameStage::Acquired, FrameStage::Encoded),
             None,
@@ -911,26 +853,21 @@ mod tests {
         assert!(!gpu.is_valid());
     }
 
+    /// The stages are the six the window loop stamps, in its order.
     #[test]
-    fn take_latest_sits_between_the_acquire_and_the_damage_diff() {
-        let render: Vec<&str> = FrameStage::ALL[FrameStage::Dequeued.index()..]
-            .iter()
-            .map(|stage| stage.name())
-            .collect();
+    fn the_stages_are_the_window_loops_in_its_order() {
+        let names: Vec<&str> = FrameStage::ALL.iter().map(|stage| stage.name()).collect();
         assert_eq!(
-            render,
+            names,
             [
-                "dequeued",
+                "produce_start",
+                "published",
                 "acquired",
-                "take_latest",
-                "damage_diffed",
                 "encoded",
                 "submitted",
                 "present_called"
-            ],
-            "V1-D12: the render thread acquires before it takes the newest publication"
+            ]
         );
-        assert_eq!(FRAME_STAGE_COUNT, 13);
     }
 
     /// The record names its slot's latch, and the sample the estimator
@@ -990,9 +927,8 @@ mod tests {
     }
 
     #[test]
-    fn a_new_record_is_pending_and_not_swapped() {
+    fn a_new_record_is_pending() {
         let record = FrameTimings::new(3);
-        assert!(!record.swapped_after_acquire);
         assert_eq!(record.outcome, FrameOutcome::Pending);
         assert_ne!(
             FrameOutcome::SkippedEmptyDamage,

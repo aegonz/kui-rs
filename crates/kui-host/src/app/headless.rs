@@ -140,7 +140,6 @@ where
                     period,
                     next_drawable: 1,
                     readings: [None; READINGS],
-                    dropped: 0,
                 },
                 wake,
                 events: events_rx,
@@ -368,9 +367,8 @@ struct HeadlessSurface {
     origin: Instant,
     period: Duration,
     next_drawable: u64,
+    /// Readings not yet reported; a reading with no free place is lost.
     readings: [Option<DrawablePresented>; READINGS],
-    /// Readings with no free place, not yet reported.
-    dropped: u64,
 }
 
 impl HeadlessSurface {
@@ -406,9 +404,8 @@ impl Present for HeadlessSurface {
             at: Some(self.vsync_after(at)),
             discarded: false,
         };
-        match self.readings.iter_mut().find(|slot| slot.is_none()) {
-            Some(slot) => *slot = Some(reading),
-            None => self.dropped += 1,
+        if let Some(slot) = self.readings.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(reading);
         }
         Ok(Presentation {
             encoded: at,
@@ -429,7 +426,7 @@ impl Present for HeadlessSurface {
         1
     }
 
-    fn drain_presented(&mut self, mut each: impl FnMut(DrawablePresented)) -> u64 {
+    fn drain_presented(&mut self, mut each: impl FnMut(DrawablePresented)) {
         let now = self.clock.now();
         for slot in &mut self.readings {
             if let Some(reading) = slot.filter(|r| r.at.is_some_and(|at| at <= now)) {
@@ -437,7 +434,6 @@ impl Present for HeadlessSurface {
                 each(reading);
             }
         }
-        std::mem::take(&mut self.dropped)
     }
 }
 

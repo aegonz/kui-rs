@@ -170,9 +170,8 @@ pub struct InputLatencyHistograms {
     /// Oldest consumed input → presented.
     pub to_presented_oldest: FrameLatencyHistogram,
     /// Newest consumed input → the glass: the drawable's exact presented
-    /// time, fed when its reading lands. Only exact readings; a frame
-    /// whose reading is missing, given up or unmatched is counted by
-    /// `WindowTimings::presented_counters`, never here.
+    /// time, fed when its reading lands. Only exact readings: a frame
+    /// whose reading is missing, given up or unmatched adds nothing here.
     pub to_glass_newest: FrameLatencyHistogram,
     /// Oldest consumed input → the glass.
     pub to_glass_oldest: FrameLatencyHistogram,

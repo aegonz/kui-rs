@@ -77,9 +77,6 @@ objc2-app-kit-03 = { package = "objc2-app-kit", version = "0.3.2", default-featu
     "NSAccessibility",
     "NSApplication",
     "NSEvent",
-    # `NSScreen.deviceDescription`, which names a screen's display id
-    # (`kui::window::active_displays`). It enables no dependency.
-    "NSGraphics",
     "NSResponder",
     "NSScreen",
     "NSView",
@@ -123,9 +120,6 @@ objc2-core-graphics-03 = { package = "objc2-core-graphics", version = "0.3.2", d
     "std",
     "CGDirectDisplay",
     "CGDisplayConfiguration",
-    # `CGGetActiveDisplayList`, which lists the displays a window can open
-    # on (`kui::window::active_displays`). It enables no dependency.
-    "CGError",
     "libc",
     # The window layer's background colour, and its colour space (tests).
     "CGColor",

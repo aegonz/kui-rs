@@ -28,7 +28,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError};
 
-use kui_types::{Color, Size};
+use kui_types::Size;
 
 use crate::input::{EventTimestamp, InputEvent, PointerGestureEvent, PointerSignalEvent};
 use crate::window::SystemColorScheme;
@@ -76,24 +76,6 @@ impl WindowGeometry {
             logical_size: sanitize_logical_size(logical_size),
             scale_factor: sanitize_scale_factor(scale_factor),
         }
-    }
-
-    /// Return this geometry with a different display scale.
-    #[inline]
-    pub fn with_scale_factor(self, scale_factor: f64) -> Self {
-        Self::new(self.logical_size, scale_factor)
-    }
-
-    /// Logical width rounded to a positive integer.
-    #[inline]
-    pub fn logical_width(self) -> u32 {
-        positive_rounded_u32(f64::from(self.logical_size.width))
-    }
-
-    /// Logical height rounded to a positive integer.
-    #[inline]
-    pub fn logical_height(self) -> u32 {
-        positive_rounded_u32(f64::from(self.logical_size.height))
     }
 
     /// Physical backing size rounded from logical size and scale factor.
@@ -146,8 +128,6 @@ enum QueueCoalesceKey {
     /// current monitor refresh rate. Coalesces because only the most
     /// recent monitor wins; intermediate values are stale.
     FrameInterval,
-    /// The window's background: only the newest colour matters.
-    Background,
 }
 
 /// Wakes a receiver that polls with `try_recv` instead of awaiting: the
@@ -278,28 +258,13 @@ impl<T> BoundedEventSender<T> {
         }
     }
 
-    /// Alias for [`send`](Self::send) to make the non-blocking behavior explicit.
-    pub fn try_send(&self, event: T) -> Result<(), TrySendError<T>> {
-        self.send(event)
-    }
-
-    /// Return the number of currently queued events.
-    pub fn len(&self) -> usize {
+    /// The number of queued events, for the sender's `Debug`.
+    fn len(&self) -> usize {
         self.inner
             .queue
             .lock()
             .expect("bounded event queue mutex poisoned")
             .len()
-    }
-
-    /// Return true when there are no queued events.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Return true if the receiver has been dropped.
-    pub fn is_closed(&self) -> bool {
-        !self.inner.receiver_alive.load(Ordering::Acquire)
     }
 }
 
@@ -378,15 +343,8 @@ impl<T> BoundedEventReceiver<T> {
     }
 }
 
-fn bounded_event_channel<T>(
-    capacity: usize,
-    coalesce_key: fn(&T) -> Option<QueueCoalesceKey>,
-) -> (BoundedEventSender<T>, BoundedEventReceiver<T>) {
-    waking_channel(capacity, coalesce_key, None)
-}
-
-/// [`bounded_event_channel`] whose admitted sends and last-sender drop also
-/// call `waker`.
+/// A bounded queue whose admitted sends and last-sender drop also call
+/// `waker`.
 fn waking_channel<T>(
     capacity: usize,
     coalesce_key: fn(&T) -> Option<QueueCoalesceKey>,
@@ -399,15 +357,6 @@ fn waking_channel<T>(
         },
         BoundedEventReceiver { inner },
     )
-}
-
-fn no_coalescing<T>(_event: &T) -> Option<QueueCoalesceKey> {
-    None
-}
-
-/// A bounded queue with no coalescing (the host command queue).
-pub fn plain_channel<T>(capacity: usize) -> (BoundedEventSender<T>, BoundedEventReceiver<T>) {
-    bounded_event_channel(capacity, no_coalescing)
 }
 
 fn eviction_index<T>(
@@ -611,24 +560,14 @@ pub enum WindowEvent {
     /// first eight frames then wait for a flip each (F-166).
     PresentationChanged {
         /// The window's presentation now.
-        presentation: crate::window::placement::WindowPresentation,
-    },
-
-    /// The window's background changed (`WindowHandle::set_background`).
-    ///
-    /// The main thread has already set the layer's colour; the window task
-    /// stages the new clear colour and one full repaint for the render
-    /// thread.
-    Background {
-        /// The new background colour.
-        color: Color,
+        presentation: crate::window::WindowPresentation,
     },
 }
 
 /// Sender half of a per-window event channel.
 ///
-/// Stored in `WindowEntry` on the main thread. Sending is non-blocking and
-/// bounded, and an admitted send wakes the window's UI thread.
+/// Held by the main thread. Sending is non-blocking and bounded, and an
+/// admitted send wakes the window's UI thread.
 pub type WindowEventTx = BoundedEventSender<WindowEvent>;
 
 /// Receiver half of a per-window event channel, drained with `try_recv` on
@@ -654,7 +593,6 @@ fn window_event_coalesce_key(event: &WindowEvent) -> Option<QueueCoalesceKey> {
         WindowEvent::RedrawRequested => Some(QueueCoalesceKey::Redraw),
         WindowEvent::Input(InputEvent::MouseMoved { .. }) => Some(QueueCoalesceKey::PointerMove),
         WindowEvent::FrameIntervalChanged { .. } => Some(QueueCoalesceKey::FrameInterval),
-        WindowEvent::Background { .. } => Some(QueueCoalesceKey::Background),
         WindowEvent::Input(_)
         | WindowEvent::PointerSignal(_)
         | WindowEvent::PointerGesture(_)
@@ -722,13 +660,22 @@ mod tests {
         })
     }
 
+    fn bounded_event_channel<T>(
+        capacity: usize,
+        coalesce_key: fn(&T) -> Option<QueueCoalesceKey>,
+    ) -> (BoundedEventSender<T>, BoundedEventReceiver<T>) {
+        waking_channel(capacity, coalesce_key, None)
+    }
+
+    fn no_coalescing<T>(_event: &T) -> Option<QueueCoalesceKey> {
+        None
+    }
+
     #[test]
     fn window_geometry_converts_logical_size_to_physical_density() {
         let geometry = WindowGeometry::from_logical_pixels(800, 600, 2.0);
 
         assert_eq!(geometry.logical_size, Size::new(800.0, 600.0));
-        assert_eq!(geometry.logical_width(), 800);
-        assert_eq!(geometry.logical_height(), 600);
         assert_eq!(geometry.physical_size(), (1600, 1200));
     }
 
@@ -759,24 +706,6 @@ mod tests {
         assert!(matches!(
             rx.try_recv().expect("new pointer move should remain queued"),
             WindowEvent::Input(InputEvent::MouseMoved { x, .. }) if x == 2.0
-        ));
-        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
-    }
-
-    #[test]
-    fn a_newer_background_replaces_the_queued_one_on_a_full_queue() {
-        let (tx, mut rx) = bounded_event_channel(1, window_event_coalesce_key);
-        tx.send(WindowEvent::Background {
-            color: Color::rgb(1, 1, 1),
-        })
-        .expect("the first colour queues");
-        tx.send(WindowEvent::Background {
-            color: Color::rgb(2, 2, 2),
-        })
-        .expect("the newer colour replaces the queued one");
-        assert!(matches!(
-            rx.try_recv().expect("the newest colour is queued"),
-            WindowEvent::Background { color } if color == Color::rgb(2, 2, 2)
         ));
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
     }
