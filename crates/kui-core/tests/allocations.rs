@@ -8,7 +8,7 @@
 //! sees it counted, so a zero is a reading, not a counter that never moves.
 //! The mount churn floor has its own control, a body whose box allocates.
 
-use kui_core::ab::{CellStore, CellStoreEqual, LayoutLoad, LayoutStep};
+use kui_core::ab::{CellStore, CellStoreEqual, LayoutLoad, LayoutStep, PaintKind, PaintLoad};
 use kui_core::cells::{Changes, Latest, Rows, Shared, writer_waits};
 use kui_core::inbox::{Budget, Inbox, Never, Tail, TryPushError};
 use kui_core::latest_map::LatestMap;
@@ -162,6 +162,26 @@ fn the_layout_frames_allocate_nothing() {
             }
         });
         assert_eq!(measured, 0, "{step:?}");
+    }
+}
+
+/// The timing check's `core/paint_*` frames, after the floor's 16-frame
+/// warm-up: a tick (the live chunks re-record, the crosshair moves, the
+/// grid and the strip grow within their reserves), a pulse (every chunk
+/// re-paints, the cutoff writes nothing) and a FULL replay.
+#[test]
+fn the_paint_frames_allocate_nothing() {
+    for kind in [PaintKind::Tick, PaintKind::Equal, PaintKind::Full] {
+        let mut load = PaintLoad::new(kind);
+        for k in 0..16 {
+            load.frame(k);
+        }
+        let measured = allocations(|| {
+            for k in 16..200 {
+                load.frame(k);
+            }
+        });
+        assert_eq!(measured, 0, "{kind:?}");
     }
 }
 

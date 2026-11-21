@@ -84,6 +84,11 @@ wgpu = { workspace = true, features = ["noop"] }
 name = "render_alloc"
 harness = false
 
+# The core's allocation row: the paint floor's desk ticking (`core/paint_tick`).
+[[bench]]
+name = "core_alloc"
+harness = false
+
 [[bin]]
 name = "kui-first-light"
 path = "src/bin/kui-first-light.rs"

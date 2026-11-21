@@ -3,24 +3,29 @@
 //! The timing check builds base's copy of the tool's workloads against
 //! head's crates, so a workload that called the cells' constructors and
 //! reads itself would stop building when a PR changes them. The workloads
-//! call these loads instead: a PR that changes the cells, the phases or
-//! layout changes the bodies here, and the check measures it as a product
-//! change.
+//! call these loads instead: a PR that changes the cells, the phases,
+//! layout or paint changes the bodies here, and the check measures it as
+//! a product change.
+//!
+//! [`Desk`] is also the paint allocation floor's scene (kui-app's
+//! `tests/floors.rs`), and [`PaintLoad`]'s tick is its allocation row
+//! (`kui-render-bench`'s `core_alloc` bench).
 
 use std::sync::Arc;
 use std::time::Instant;
 
-use kui_records::{DeltaCapacity, FrameDelta};
+use kui_records::{DeltaCapacity, FrameDelta, KindId, Paint as Fill};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 
 use crate::cells::{Changes, Latest, LatestTx, Local, Rows, Shared, SharedTx};
 use crate::inbox::{Budget, Inbox, InboxTx, Never};
 use crate::input::{Input, Pending, Point, Stamp};
 use crate::layout::{Constraints, Flex, Grid, ParentData, Size, Track};
-use crate::node::{MountSpec, NodeFlags, NodeId, NodeKind};
+use crate::node::{MountSpec, NodeError, NodeFlags, NodeId, NodeKind, RecordReserve, SegmentSpec};
+use crate::paint::PaintStats;
 use crate::phase::{
-    Body, BuildCx, Config, Marks, MeasureCx, PaintCx, Phases, PlaceCx, Rd, StateId, TextConfig,
-    lane,
+    Body, BuildCx, Config, Lease, Marks, MeasureCx, PaintCx, Phases, PlaceCx, Rd, StateId,
+    TextConfig, lane,
 };
 use crate::slots::At;
 use crate::visits::Visits;
@@ -874,6 +879,234 @@ impl Body for Sibling {
     }
 }
 
+/// Charts on the [`Desk`].
+pub const CHARTS: u32 = 6;
+/// Chunk segments a chart holds.
+pub const CHUNKS: u32 = 16;
+/// Bars a chunk draws.
+pub const CHUNK_BARS: u32 = 32;
+/// A bar's width and a chart's height, in points.
+const BAR: f32 = 1.0;
+const CHART_H: f32 = 300.0;
+/// The tick after which the grid and the strip grow: the allocation
+/// floor's warm-up (kui-app's `ALLOC_WARM_UP`).
+const GROW_FROM: u64 = 16;
+/// The most lines the grid draws: its reserve.
+pub const GRID_LINES: u32 = 9;
+/// The most quads the strip draws: its reserve.
+pub const STRIP_QUADS: u32 = 43;
+
+/// The grid's lines at tick `t`: 5, then one more every 24 ticks after
+/// tick 16 (the floor's warm-up), up to [`GRID_LINES`] at tick 112.
+pub fn grid_lines(t: u64) -> u32 {
+    let grown = t.saturating_sub(GROW_FROM) / 24;
+    GRID_LINES.min(5 + u32::try_from(grown).unwrap_or(u32::MAX))
+}
+
+/// The strip's quads at tick `t`: 42, and [`STRIP_QUADS`] from tick 76.
+pub fn strip_quads(t: u64) -> u32 {
+    STRIP_QUADS - u32::from(t < 76)
+}
+
+/// A B1-shaped paint scene of quads and lines (S7 §7).
+///
+/// [`CHARTS`] charts, each a segment root of [`CHUNKS`] chunk segments
+/// of [`CHUNK_BARS`] bars, each chart's last chunk drawing its last bar
+/// from the tick; a grid whose lines grow from 5 to [`GRID_LINES`] and a
+/// strip whose quads grow from 42 to [`STRIP_QUADS`] (Am-6's cause:
+/// records that grow in the steady phase); an overlay crosshair the tick
+/// moves, by its origin row.
+///
+/// Every chunk reads a pulse in Paint and draws the same bars whatever it
+/// holds, so storing the pulse re-paints every chunk and the cutoff writes
+/// nothing.
+///
+/// With reserves, each node declares the most it draws: a growing node's
+/// chunk is its reserve's from mount, and the scratch holds the largest.
+/// The strip is the largest node, so with none declared its 43rd quad
+/// takes the scratch past what any Paint before it drew.
+#[derive(Debug, Clone, Copy)]
+pub struct Desk {
+    /// The node that places the rest by the tick.
+    pub board: NodeId,
+    /// The growing grid of lines.
+    pub grid: NodeId,
+    /// The growing strip of quads.
+    pub strip: NodeId,
+    /// The overlay crosshair.
+    pub cross: NodeId,
+}
+
+impl Desk {
+    /// Mount the desk under `parent`: its nodes read `tick` and `pulse`,
+    /// and declare their reserves when `reserves`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Lease::mount`].
+    pub fn mount(
+        lease: &mut Lease<'_>,
+        parent: NodeId,
+        tick: &Latest<u64>,
+        pulse: &Latest<u64>,
+        reserves: bool,
+    ) -> Result<Self, NodeError> {
+        let reserve = |kind: KindId, count: u32| {
+            if reserves {
+                RecordReserve::NONE.records(kind, count)
+            } else {
+                RecordReserve::NONE
+            }
+        };
+        let spec = |kind: u16, segment: SegmentSpec, reserve: RecordReserve| MountSpec {
+            reserve,
+            ..MountSpec::new(NodeKind::new(kind)).segment(segment)
+        };
+        let root = SegmentSpec {
+            overlay: false,
+            root: true,
+        };
+        let board = lease.mount(
+            Some(parent),
+            At::End,
+            MountSpec::new(NodeKind::new(30)),
+            DeskBoard { tick: tick.clone() },
+        )?;
+        for chart in 0..CHARTS {
+            let at = lease.mount(
+                Some(board),
+                At::End,
+                spec(31, root, reserve(KindId::Quad, 1)),
+                Chart,
+            )?;
+            for chunk in 0..CHUNKS {
+                let bars = Bars {
+                    chunk: chart * CHUNKS + chunk,
+                    live: (chunk == CHUNKS - 1).then(|| tick.clone()),
+                    pulse: pulse.clone(),
+                };
+                let segment = SegmentSpec::default();
+                lease.mount(
+                    Some(at),
+                    At::End,
+                    spec(32, segment, reserve(KindId::Quad, CHUNK_BARS)),
+                    bars,
+                )?;
+            }
+        }
+        let grid = lease.mount(
+            Some(board),
+            At::End,
+            spec(
+                33,
+                SegmentSpec::default(),
+                reserve(KindId::Line, GRID_LINES),
+            ),
+            GridLines { tick: tick.clone() },
+        )?;
+        let strip = lease.mount(
+            Some(board),
+            At::End,
+            spec(
+                34,
+                SegmentSpec::default(),
+                reserve(KindId::Quad, STRIP_QUADS),
+            ),
+            Strip { tick: tick.clone() },
+        )?;
+        let overlay = SegmentSpec {
+            overlay: true,
+            root: true,
+        };
+        let cross = lease.mount(
+            Some(board),
+            At::End,
+            spec(35, overlay, reserve(KindId::Line, 2)),
+            Cross,
+        )?;
+        Ok(Self {
+            board,
+            grid,
+            strip,
+            cross,
+        })
+    }
+}
+
+/// The desk's top: the charts in three columns, the grid over them, the
+/// strip below, and the crosshair at the tick's place.
+struct DeskBoard {
+    tick: Latest<u64>,
+}
+
+impl Body for DeskBoard {
+    fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        let t = rd.latest(&self.tick);
+        let width = (CHUNKS * CHUNK_BARS) as f32 * BAR;
+        let mut child = cx.first_child();
+        let mut index = 0_u32;
+        while let Some(at) = child {
+            // The charts, then the grid, the strip and the crosshair: half
+            // a point (a device pixel) further each tick.
+            let (x, y) = match index {
+                i if i < CHARTS => ((i % 3) as f32 * width, (i / 3) as f32 * CHART_H),
+                i if i == CHARTS + 1 => (0.0, 2.0 * CHART_H + 10.0),
+                i if i == CHARTS + 2 => ((t % 1024) as f32 * 0.5, CHART_H),
+                _ => (0.0, 0.0),
+            };
+            cx.place(at, x, y);
+            child = cx.next_sibling(at);
+            index += 1;
+        }
+    }
+}
+
+/// A chart: its background, and its chunks side by side.
+struct Chart;
+
+impl Body for Chart {
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        let mut child = cx.first_child();
+        let mut x = 0.0;
+        while let Some(at) = child {
+            cx.place(at, x, 0.0);
+            x += CHUNK_BARS as f32 * BAR;
+            child = cx.next_sibling(at);
+        }
+    }
+
+    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let width = (CHUNKS * CHUNK_BARS) as f32 * BAR;
+        cx.fill_rect([0.0, 0.0, width, CHART_H], Fill::slot(0));
+    }
+}
+
+/// A chunk's bars; the live chunk's last bar is the tick's.
+struct Bars {
+    chunk: u32,
+    live: Option<Latest<u64>>,
+    pulse: Latest<u64>,
+}
+
+impl Body for Bars {
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        rd.latest(&self.pulse);
+        let last = self.live.as_ref().map(|tick| rd.latest(tick));
+        for bar in 0..CHUNK_BARS {
+            let height = match last {
+                Some(t) if bar == CHUNK_BARS - 1 => 10 + (t % 200) as u32,
+                _ => 10 + (self.chunk * 37 + bar * 11) % 200,
+            };
+            let x = bar as f32 * BAR;
+            let top = CHART_H - height as f32;
+            cx.fill_rect(
+                [x, top, x + BAR, CHART_H],
+                Fill::slot(1 + (height & 1) as u16),
+            );
+        }
+    }
+}
+
 /// `core/pointer_1k`'s, `core/hit_100k`'s, `core/hit_100k_append`'s and
 /// `core/hit_10k_move`'s window and frame.
 ///
@@ -1221,6 +1454,129 @@ fn fold(visits: Visits) -> u64 {
     visits.total() + (visits.compares() << 20) + (visits.skips() << 40)
 }
 
+/// The grid's lines across the charts, [`grid_lines`] of the tick.
+struct GridLines {
+    tick: Latest<u64>,
+}
+
+impl Body for GridLines {
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let lines = grid_lines(rd.latest(&self.tick));
+        let width = (3 * CHUNKS * CHUNK_BARS) as f32 * BAR;
+        for line in 0..lines {
+            let y = (line as f32 + 0.5) * 2.0 * CHART_H / lines as f32;
+            cx.draw_line([0.0, y], [width, y], 1.0, Fill::slot(3));
+        }
+    }
+}
+
+/// The strip's quads, [`strip_quads`] of the tick.
+struct Strip {
+    tick: Latest<u64>,
+}
+
+impl Body for Strip {
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        for quad in 0..strip_quads(rd.latest(&self.tick)) {
+            let x = quad as f32 * 12.0;
+            cx.fill_rect([x, 0.0, x + 10.0, 8.0], Fill::slot(4));
+        }
+    }
+}
+
+/// The crosshair: two lines about its origin, moved by its place.
+struct Cross;
+
+impl Body for Cross {
+    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        cx.draw_line([0.0, -CHART_H], [0.0, CHART_H], 1.0, Fill::slot(5));
+        cx.draw_line([-50.0, 0.0], [50.0, 0.0], 1.0, Fill::slot(5));
+    }
+}
+
+/// What a [`PaintLoad`] frame changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaintKind {
+    /// `core/paint_tick`: the tick moves on. Each chart's live chunk
+    /// re-records, the crosshair moves by its origin row, and the grid and
+    /// the strip re-paint what they hold (until they grow).
+    Tick,
+    /// `core/paint_equal`: the pulse moves on. Every chunk re-paints the
+    /// bars it holds, and the cutoff writes nothing.
+    Equal,
+    /// `core/paint_full`: a FULL frame, which replays every segment, every
+    /// origin row and the palette from the store.
+    Full,
+}
+
+/// `core/paint_*`'s window and frame.
+///
+/// A [`Desk`] with its reserves on a window of the default config, at
+/// the owner's panel's size and scale, after its first (FULL) frame. The
+/// frame is the phases' alone, with no renderer: Build to Props, then
+/// publish.
+pub struct PaintLoad {
+    phases: Phases,
+    delta: FrameDelta,
+    tick: LatestTx<u64>,
+    pulse: LatestTx<u64>,
+    kind: PaintKind,
+}
+
+impl PaintLoad {
+    /// The window and its first frame.
+    ///
+    /// # Panics
+    ///
+    /// Never: the desk fits the default window.
+    #[must_use]
+    pub fn new(kind: PaintKind) -> Self {
+        let mut phases = Phases::new(Config::default(), || {}, ());
+        phases.set_viewport(3024, 1964, 2.0);
+        let (tick, tick_tx) = Latest::new(phases.changes(), 0_u64);
+        let (pulse, pulse_tx) = Latest::new(phases.changes(), 0_u64);
+        let mut lease = phases.lease();
+        let root = lease.root();
+        Desk::mount(&mut lease, root, &tick, &pulse, true).expect("the desk fits the window");
+        let mut delta = FrameDelta::new();
+        phases.frame(true, &mut delta);
+        delta.reset();
+        Self {
+            phases,
+            delta,
+            tick: tick_tx,
+            pulse: pulse_tx,
+            kind,
+        }
+    }
+
+    /// Frame `k`; returns the segments it wrote, plus one when it showed
+    /// something.
+    #[inline]
+    pub fn frame(&mut self, k: u64) -> u64 {
+        let full = match self.kind {
+            PaintKind::Tick => {
+                self.tick.store(k + 1);
+                false
+            }
+            PaintKind::Equal => {
+                self.pulse.store(k + 1);
+                false
+            }
+            PaintKind::Full => true,
+        };
+        let frame = self.phases.frame(full, &mut self.delta);
+        let written = self.delta.segments().len() as u64 + u64::from(frame.shown);
+        self.delta.reset();
+        written
+    }
+
+    /// What the window's painter did so far.
+    pub fn paint_stats(&self) -> PaintStats {
+        self.phases.paint_stats()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, OnceLock};
@@ -1228,9 +1584,9 @@ mod tests {
     use kui_text::FontLibrary;
 
     use super::{
-        BURST, CellStore, CellStoreEqual, EQUAL, GRID_COLUMNS, GRID_ROWS, GridLoad, HitLoad,
-        LABELS, LayoutLoad, LayoutStep, NOTE_EVERY, PRICES, ReconcileLoad, RowsLoad, TICK_EVERY,
-        TextLoad, TextStep,
+        BURST, CHARTS, CHUNKS, CellStore, CellStoreEqual, EQUAL, GRID_COLUMNS, GRID_ROWS, GridLoad,
+        HitLoad, LABELS, LayoutLoad, LayoutStep, NOTE_EVERY, PRICES, PaintKind, PaintLoad,
+        ReconcileLoad, RowsLoad, TICK_EVERY, TextLoad, TextStep, grid_lines, strip_quads,
     };
     use crate::phase::{MEASURE, PAINT, PLACE};
 
@@ -1350,6 +1706,47 @@ mod tests {
             (now - shapes) as f64 / steps,
             (gone - evicted) as f64 / steps
         );
+    }
+
+    /// The grid grows from 5 to 9 lines and the strip from 42 to 43 quads,
+    /// all after the floor's warm-up and within its 120 counted ticks.
+    #[test]
+    fn the_desk_grows_after_the_warm_up() {
+        assert_eq!((grid_lines(0), strip_quads(0)), (5, 42));
+        assert_eq!((grid_lines(39), grid_lines(40)), (5, 6));
+        assert_eq!((grid_lines(111), grid_lines(112)), (8, 9));
+        assert_eq!(grid_lines(10_000), 9);
+        assert_eq!((strip_quads(75), strip_quads(76)), (42, 43));
+        assert_eq!(strip_quads(10_000), 43);
+    }
+
+    /// A tick writes each chart's live chunk (and the grid when it grows);
+    /// a pulse re-paints every chunk and writes nothing; a FULL frame
+    /// writes every segment: the charts, their chunks, the grid, the strip
+    /// and the crosshair.
+    #[test]
+    fn paint_loads_write_what_they_change() {
+        let mut tick = PaintLoad::new(PaintKind::Tick);
+        assert_eq!(tick.frame(0), u64::from(CHARTS) + 1);
+        assert_eq!(tick.frame(38), u64::from(CHARTS) + 1, "tick 39");
+        assert_eq!(
+            tick.frame(39),
+            u64::from(CHARTS) + 2,
+            "tick 40: the grid grew"
+        );
+        let mut equal = PaintLoad::new(PaintKind::Equal);
+        let before = equal.paint_stats();
+        assert_eq!(equal.frame(0), 0);
+        let after = equal.paint_stats();
+        let chunks = u64::from(CHARTS * CHUNKS);
+        assert_eq!(
+            (after.paints - before.paints, after.equal - before.equal),
+            (chunks, chunks),
+            "every chunk re-painted, every one cut off"
+        );
+        let mut full = PaintLoad::new(PaintKind::Full);
+        let segments = CHARTS * (1 + CHUNKS) + 3;
+        assert_eq!(full.frame(0), u64::from(segments) + 1);
     }
 
     /// Each frame reads `k` from each of the three value cells, takes the

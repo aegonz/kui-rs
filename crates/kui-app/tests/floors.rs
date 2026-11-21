@@ -2,7 +2,8 @@
 
 use std::cell::Cell;
 
-use kui_app::testing::{Env, Harness};
+use kui_app::testing::{ALLOC_WARM_UP, Env, Harness};
+use kui_core::ab::{self, Desk};
 use kui_core::cells::{Latest, LatestTx, Local};
 use kui_core::inbox::{Inbox, Never};
 use kui_core::layout::{Constraints, Flex, ParentData, Size};
@@ -14,6 +15,7 @@ use kui_core::phase::{
 };
 use kui_core::slots::At;
 use kui_counters::alloc::Counting;
+use kui_records::KindId;
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
@@ -389,6 +391,75 @@ fn allocation_floor_control() {
     let mut reader = Reader::new(count);
     reader.allocates = true;
     mount(&mut harness, reader);
+    harness.assert_no_allocs(120, tick);
+}
+
+/// The paint floor's window (A26, S7 §7): a B1-shaped desk of quads and
+/// lines ([`Desk`]) under the root, after its first frame, with its
+/// reserves when `reserves`; and the tick that moves it on.
+fn desk(reserves: bool) -> (Harness, Desk, impl FnMut(&mut Harness)) {
+    let mut harness = Harness::new(Env::PANEL, ());
+    let (tick, tx) = harness.latest(0_u64);
+    let (pulse, _pulse) = harness.latest(0_u64);
+    let root = harness.root();
+    let desk = harness
+        .edit(|lease| Desk::mount(lease, root, &tick, &pulse, reserves))
+        .expect("the desk fits the window");
+    harness.step();
+    (harness, desk, ticks(tx))
+}
+
+/// The kinds of `node`'s stored records, in recording order.
+fn kinds(harness: &Harness, node: NodeId) -> Vec<KindId> {
+    let stored = harness
+        .core()
+        .phases()
+        .stored_segment(node)
+        .expect("a painting node");
+    stored.records.iter().map(|(kind, _)| *kind).collect()
+}
+
+/// Each tick re-records each chart's live chunk and moves the crosshair;
+/// in the counted ticks the grid grows from 5 to 9 lines and the strip
+/// from 42 to 43 quads, within their reserves: nothing allocates.
+#[test]
+fn paint_floor() {
+    let (mut harness, desk, tick) = desk(true);
+    let before = harness.core().phases().paint_stats();
+    harness.assert_no_allocs(120, tick);
+    let after = harness.core().phases().paint_stats();
+    // The scene did what it is there for: the nodes grew, every tick wrote
+    // the live chunks and the crosshair's origin row, and no chunk moved,
+    // drew past its reserve or grew the scratch.
+    assert_eq!(kinds(&harness, desk.grid), [KindId::Line; 9]);
+    assert_eq!(kinds(&harness, desk.strip), [KindId::Quad; 43]);
+    let ticks = u64::from(ALLOC_WARM_UP + 120);
+    assert!(after.writes - before.writes >= u64::from(ab::CHARTS) * ticks);
+    assert!(after.origin_writes - before.origin_writes >= ticks);
+    assert_eq!(
+        (
+            after.chunk_moves,
+            after.over_reserve,
+            after.scratch_grows,
+            after.pages
+        ),
+        (
+            before.chunk_moves,
+            before.over_reserve,
+            before.scratch_grows,
+            before.pages
+        )
+    );
+}
+
+/// Planted: the same desk with no reserves declared. A chunk that
+/// outgrows its class is served from the store's free lists or its last
+/// page, which allocate nothing; the scratch does, when the strip's 43rd
+/// quad takes it past what any Paint before it drew.
+#[test]
+#[should_panic(expected = "allocation floor")]
+fn paint_floor_control() {
+    let (mut harness, _desk, tick) = desk(false);
     harness.assert_no_allocs(120, tick);
 }
 
