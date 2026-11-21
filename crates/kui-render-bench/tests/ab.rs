@@ -39,6 +39,7 @@ fn a_render_run_reports_what_the_names_list() {
         &[
             "render/rrect_tick",
             "render/lines_tick",
+            "render/quads_145k_churn",
             "render/list_2k_scroll",
             "render/list_2k_resize",
             "render/list_2k_move",
@@ -56,8 +57,8 @@ fn the_binary_lists_and_measures_the_render_workloads() {
         String::from_utf8_lossy(&list.stdout),
         "host/idle_tick\nhost/pointer_frame\ncore/cell_store\ncore/rows_1k_none\ncore/rows_1k_1pct\n\
          core/rows_1k_all\ncore/rows_4k_none\ncore/rows_4k_1pct\ncore/rows_4k_all\n\
-         render/rrect_tick\nrender/lines_tick\nrender/list_2k_scroll\nrender/list_2k_resize\n\
-         render/list_2k_move\nrender/list_2k_reshape\n"
+         render/rrect_tick\nrender/lines_tick\nrender/quads_145k_churn\nrender/list_2k_scroll\n\
+         render/list_2k_resize\nrender/list_2k_move\nrender/list_2k_reshape\n"
     );
     let _gpu = GPU
         .lock()

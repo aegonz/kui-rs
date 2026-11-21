@@ -3,10 +3,11 @@
 //!
 //! Each is a scene of this crate drawn into kui-render's retained target on
 //! the GPU, headless, with no window and no frame loop: the grids ticking
-//! (100 single-record rewrites a frame), and the 2,000-row list scrolling
-//! (its encode with cached layers), resizing (every footprint and layer
-//! computed again), moving a crosshair and reshaping one row (layered from
-//! what changed).
+//! (100 single-record rewrites a frame), the 145,000-quad grid churning (1 %
+//! of its segments change size class a frame: its draw list patched in
+//! place), and the 2,000-row list scrolling (its encode with cached
+//! layers), resizing (every footprint and layer computed again), moving a
+//! crosshair and reshaping one row (layered from what changed).
 //!
 //! The grid workloads moved here from kui-ab with their names, frame counts
 //! and readings, so they outlive the old core. The host's and the state
@@ -30,7 +31,7 @@ const WARMUP: u64 = 60;
 const FRAMES: u64 = 240;
 
 /// The workloads: a name, its scene and the phase each frame runs.
-const RUNS: [(&str, MakeGrid, Phase); 6] = [
+const RUNS: [(&str, MakeGrid, Phase); 7] = [
     (
         "render/rrect_tick",
         || Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded)),
@@ -40,6 +41,11 @@ const RUNS: [(&str, MakeGrid, Phase); 6] = [
         "render/lines_tick",
         || Box::new(LineGrid::new()),
         Phase::Tick,
+    ),
+    (
+        "render/quads_145k_churn",
+        || Box::new(QuadGrid::new(GridSize::K145)),
+        Phase::Churn,
     ),
     (
         "render/list_2k_scroll",
@@ -163,6 +169,7 @@ mod tests {
                 "core/rows_4k_all",
                 "render/rrect_tick",
                 "render/lines_tick",
+                "render/quads_145k_churn",
                 "render/list_2k_scroll",
                 "render/list_2k_resize",
                 "render/list_2k_move",

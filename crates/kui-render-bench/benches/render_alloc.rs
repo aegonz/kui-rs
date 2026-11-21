@@ -1,8 +1,10 @@
 //! The renderer's allocation rows for `cargo perfcheck`:
-//! `render/quads_{static,tick}/{1k,145k}/<backend>/{own,wgpu}` (snapped
-//! flat quads), `render/rrect_dense/<backend>/{own,wgpu}` (145,000
-//! rounded quads) and `render/lines_grid/<backend>/{own,wgpu}` (50,000
-//! chart-grid lines), both ticking: 100 single-record rewrites a frame;
+//! `render/quads_{static,tick,churn}/{1k,145k}/<backend>/{own,wgpu}`
+//! (snapped flat quads; churn: 1 % of the segments change size class a
+//! frame, their draw list patched in place),
+//! `render/rrect_dense/<backend>/{own,wgpu}` (145,000 rounded quads) and
+//! `render/lines_grid/<backend>/{own,wgpu}` (50,000 chart-grid lines),
+//! both ticking: 100 single-record rewrites a frame;
 //! and `render/list_2k_<phase>/<backend>/{own,wgpu}`, the 2,000-row list
 //! scene's phases (`first`, `full_theme`, `full_scroll`, `resize`,
 //! `tick`, `move`, `move_flat`, `reshape`).
@@ -133,7 +135,7 @@ fn render_alloc(c: &mut Criterion) {
         (GridSize::K145, || Box::new(QuadGrid::new(GridSize::K145))),
     ];
     for (size, grid) in sizes {
-        for phase in [Phase::Static, Phase::Tick] {
+        for phase in [Phase::Static, Phase::Tick, Phase::Churn] {
             for (region, name) in REGIONS {
                 let id = format!("quads_{}/{}/{BACKEND}/{name}", phase.name(), size.name());
                 row(&mut group, &id, grid, phase, region);
