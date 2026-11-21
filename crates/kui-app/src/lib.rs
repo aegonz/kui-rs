@@ -8,10 +8,13 @@
 //! ingest, then Build to Props, laid out in the window's viewport, which a
 //! resize or a scale change sets), and applies and renders the records
 //! Paint and Props wrote, all on the window's one UI thread; the encode
-//! copies the retained target onto the drawable. It reads no clock.
+//! copies the retained target onto the drawable. It reads no clock. The
+//! cursor its bodies ask for goes to the host through kui-host's
+//! `HostCallCell`, once per change.
 //!
-//! [`run`] opens a `CoreWindow` on screen: winit on the main thread, and
-//! the window loop on the window's own UI thread.
+//! [`run`] opens a `CoreWindow` on screen: winit on the main thread, which
+//! makes the window's host calls, and the window loop on the window's own
+//! UI thread.
 //!
 //! With `testing`, [`testing`] steps a `CoreWindow` headless through
 //! kui-host's real window loop on a scripted clock, at production scale,

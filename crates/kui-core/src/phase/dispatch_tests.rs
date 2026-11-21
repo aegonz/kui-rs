@@ -1,7 +1,7 @@
 //! Dispatch: the hit rule (fall-through, `POINTER` blocking, roots and
 //! layers, the rect rule), bubbling, hover, capture, cancel, the swallowed
 //! up, the hover re-test, stale targets and keys. Its window and nodes
-//! serve the focus tests too.
+//! serve the focus, gesture and cursor tests too.
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -9,7 +9,7 @@ use std::time::Instant;
 use kui_records::DeltaCapacity;
 
 use super::*;
-use crate::input::{Button, Input, Key, Modifiers, Pending, Point, Stamp, WheelPhase};
+use crate::input::{Button, CursorIcon, Input, Key, Modifiers, Pending, Point, Stamp, WheelPhase};
 
 pub(super) type Log = Arc<Mutex<Vec<String>>>;
 
@@ -33,6 +33,10 @@ pub(super) struct Pad {
     /// When not empty, it handles only the events whose log line (after
     /// its name) starts with this, and `handles` is passed over.
     pub(super) only: &'static str,
+    /// Its cursor.
+    pub(super) cursor: Option<CursorIcon>,
+    /// Its cursor within 4 points of its right edge, when it has one.
+    pub(super) edge: Option<CursorIcon>,
     log: Log,
 }
 
@@ -126,6 +130,14 @@ impl Body for Pad {
             Handled::No
         }
     }
+
+    fn cursor(&self, size: Size, local: Point) -> Option<CursorIcon> {
+        if local.x >= size.width - 4.0 {
+            self.edge.or(self.cursor)
+        } else {
+            self.cursor
+        }
+    }
 }
 
 const DELTA: DeltaCapacity = DeltaCapacity {
@@ -206,6 +218,8 @@ impl Win {
             focuses: false,
             drags: false,
             only: "",
+            cursor: None,
+            edge: None,
             log: Arc::clone(log),
         }
     }

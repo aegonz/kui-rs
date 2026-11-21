@@ -10,6 +10,7 @@ use kui_core::phase::{Body, Config, Lease, Phases};
 use kui_core::visits::Visits;
 use kui_frame::timings::FrameTimings;
 use kui_frame::{ControlFlow, SlotOutcome};
+use kui_host::app::host_calls::{HostCallCell, HostCalls};
 use kui_host::app::wake::{WakeReason, WakeSlot};
 use kui_host::app::window_loop::{FrameContext, UiCore};
 use kui_host::event::{PointerMomentumPhase, WheelSequenceKind, WindowEvent};
@@ -20,6 +21,7 @@ use kui_host::input::{
 };
 use kui_records::{DeltaCapacity, FrameDelta};
 use kui_render::{DeviceShared, RetainedTarget, WindowConfig, WindowRenderer};
+use winit::window::CursorIcon;
 
 /// Frames in a row a window asks for while its renderer asks for FULL.
 ///
@@ -142,6 +144,32 @@ pub struct CoreWindow {
     now: Instant,
     builds: u64,
     clean: u64,
+    /// Where the cursor goes to the host, when it has one.
+    host_calls: Option<Arc<HostCallCell>>,
+}
+
+/// kui-core's cursor in winit's names.
+const fn cursor(icon: input::CursorIcon) -> CursorIcon {
+    match icon {
+        input::CursorIcon::Default => CursorIcon::Default,
+        input::CursorIcon::Pointer => CursorIcon::Pointer,
+        input::CursorIcon::Text => CursorIcon::Text,
+        input::CursorIcon::Crosshair => CursorIcon::Crosshair,
+        input::CursorIcon::Move => CursorIcon::Move,
+        input::CursorIcon::Grab => CursorIcon::Grab,
+        input::CursorIcon::Grabbing => CursorIcon::Grabbing,
+        input::CursorIcon::NotAllowed => CursorIcon::NotAllowed,
+        input::CursorIcon::Wait => CursorIcon::Wait,
+        input::CursorIcon::Progress => CursorIcon::Progress,
+        input::CursorIcon::ColResize => CursorIcon::ColResize,
+        input::CursorIcon::RowResize => CursorIcon::RowResize,
+        input::CursorIcon::EwResize => CursorIcon::EwResize,
+        input::CursorIcon::NsResize => CursorIcon::NsResize,
+        input::CursorIcon::NeswResize => CursorIcon::NeswResize,
+        input::CursorIcon::NwseResize => CursorIcon::NwseResize,
+        input::CursorIcon::ZoomIn => CursorIcon::ZoomIn,
+        input::CursorIcon::ZoomOut => CursorIcon::ZoomOut,
+    }
 }
 
 /// A host button in kui-core's vocabulary.
@@ -388,7 +416,18 @@ impl CoreWindow {
             now: Instant::now(),
             builds: 0,
             clean: 0,
+            host_calls: None,
         }
+    }
+
+    /// This window, sending its cursor to the host through `calls`, once
+    /// each time it changes: after a dispatch and after a hover re-test.
+    /// A runner passes its window's cell; without one the cursor stays
+    /// with the phases ([`Phases::take_cursor`]).
+    #[must_use]
+    pub fn with_host_calls(mut self, calls: Arc<HostCallCell>) -> Self {
+        self.host_calls = Some(calls);
+        self
     }
 
     /// This window, made while covered (`occluded`) or not: the loop's
@@ -485,6 +524,26 @@ impl CoreWindow {
     fn dispatch(&mut self, now: Instant) {
         self.phases.rehover(now);
         self.phases.dispatch(&mut self.pending, now);
+        self.send_cursor();
+    }
+
+    /// Keep the hover chain against the last frame, at `now`.
+    fn rehover(&mut self, now: Instant) {
+        self.phases.rehover(now);
+        self.send_cursor();
+    }
+
+    /// The cursor to the host, when it changed: a lock and a wake only
+    /// then.
+    fn send_cursor(&mut self) {
+        if let Some(icon) = self.phases.take_cursor()
+            && let Some(calls) = &self.host_calls
+        {
+            calls.write(HostCalls {
+                cursor: Some(cursor(icon)),
+                ..HostCalls::default()
+            });
+        }
     }
 
     /// One frame on the UI thread: the phases, then apply and render.
@@ -584,7 +643,7 @@ impl<T: Blit> UiCore<T> for CoreWindow {
     /// for no frame, so a still pointer does not wait for the next input
     /// to leave what moved away.
     fn next_wake(&mut self, now: Instant) -> ControlFlow {
-        self.phases.rehover(now);
+        self.rehover(now);
         if self.resync || self.phases.wants_frame() {
             ControlFlow::Continue
         } else if let Some(at) = self.phases.next_deadline() {
@@ -605,7 +664,7 @@ impl<T: Blit> UiCore<T> for CoreWindow {
     /// The hover chain is kept against the frame just presented, outside
     /// the frame's work.
     fn presented_call(&mut self, _record: &FrameTimings) {
-        self.phases.rehover(self.now);
+        self.rehover(self.now);
     }
 
     /// The frame was drawn into the retained target but never reached the

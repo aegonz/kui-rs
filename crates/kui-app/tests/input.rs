@@ -1,7 +1,8 @@
 //! Input through a kui-core window: the host's events translated and
 //! coalesced, dispatched at the produce point, the paced park, the
 //! occluded rules, the hover re-test after the present, the long press's
-//! one frame, and the allocation floor of a steady move frame.
+//! one frame, the cursor's host call, and the allocation floor of a steady
+//! move frame.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -9,7 +10,7 @@ use std::time::{Duration, Instant};
 use kui_app::testing::{Env, Harness};
 use kui_app::{CoreWindow, Viewport};
 use kui_core::cells::Local;
-use kui_core::input::{Event, Handled, Input, PendingMutant, Point, Stamp, WheelPhase};
+use kui_core::input::{CursorIcon, Event, Handled, Input, PendingMutant, Point, Stamp, WheelPhase};
 use kui_core::layout::Size;
 use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind};
 use kui_core::phase::lane::{self, Paint};
@@ -20,6 +21,7 @@ use kui_core::slots::At;
 use kui_counters::alloc::Counting;
 use kui_frame::timings::FrameTimings;
 use kui_frame::{ControlFlow, FrameInfo, FrameKind, LatchPoint, Produce, SlotIndex};
+use kui_host::app::host_calls::HostCallCell;
 use kui_host::app::wake::WakeSlot;
 use kui_host::app::window_loop::{FrameContext, UiCore};
 use kui_host::event::{
@@ -30,6 +32,8 @@ use kui_host::input::{
     EventTimestamp, InputEvent, Key, KeyboardEvent, Modifiers, MouseButton, NamedKey, PhysicalKey,
     PointerGestureEvent, PointerSignalEvent, ScrollDelta,
 };
+use kui_host::window::WindowId;
+use winit::window::CursorIcon as Icon;
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
@@ -48,7 +52,8 @@ kui_core::state! {
 /// The root: it takes the pointer and keys. A move or a long press writes
 /// the spot it reads in Paint, a wheel adds to the sum; it logs every event when it
 /// has a log, captures on a down when asked, and allocates in every
-/// handler when planted to. Its one child sits at `kid`.
+/// handler when planted to. Its one child sits at `kid`, and its cursor
+/// is `cursor`.
 struct Board {
     st: Option<StateId<Spot>>,
     log: Option<Log>,
@@ -56,6 +61,7 @@ struct Board {
     allocates: bool,
     kid: [f32; 2],
     painted: (f32, f32),
+    cursor: Option<CursorIcon>,
 }
 
 impl Board {
@@ -67,6 +73,7 @@ impl Board {
             allocates: false,
             kid: [0.0; 2],
             painted: (0.0, 0.0),
+            cursor: None,
         }
     }
 }
@@ -125,6 +132,10 @@ impl Body for Board {
             _ => {}
         }
         Handled::Yes
+    }
+
+    fn cursor(&self, _size: Size, _local: Point) -> Option<CursorIcon> {
+        self.cursor
     }
 }
 
@@ -211,6 +222,11 @@ struct Core {
 
 impl Core {
     fn new(log: Option<&Log>) -> Self {
+        Self::with_calls(log, None)
+    }
+
+    /// A core that writes its host calls into `calls`, when given.
+    fn with_calls(log: Option<&Log>, calls: Option<Arc<HostCallCell>>) -> Self {
         let viewport = Viewport {
             width: 800,
             height: 600,
@@ -223,6 +239,9 @@ impl Core {
             Board::new(),
             None,
         );
+        if let Some(calls) = calls {
+            core = core.with_host_calls(calls);
+        }
         setup(&mut core.lease(), log);
         let mut core = Self {
             core,
@@ -636,6 +655,59 @@ fn a_long_press_draws_once_and_leaves_no_wake() {
         assert_eq!(core.next_wake(), ControlFlow::Break, "no wake after it");
         assert!(!core.build(), "and once");
     }
+}
+
+/// A child that takes the pointer and shows the I-beam over itself.
+struct Tip;
+
+impl Body for Tip {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
+        Size::new(50.0, 50.0)
+    }
+
+    fn cursor(&self, _size: Size, _local: Point) -> Option<CursorIcon> {
+        Some(CursorIcon::Text)
+    }
+}
+
+/// The cursor reaches the host once per change, through the window's
+/// host-call cell and in winit's names: after the frame's dispatch, and
+/// after the hover re-test that follows a present. A move that keeps it
+/// writes nothing.
+#[test]
+fn the_cursor_reaches_the_host_once_per_change() {
+    let (calls, sink) = HostCallCell::counting(WindowId::next());
+    let mut core = Core::with_calls(None, Some(Arc::clone(&calls)));
+    let root = core.core.root();
+    let spec = MountSpec {
+        flags: NodeFlags::POINTER,
+        ..MountSpec::new(NodeKind::new(1))
+    };
+    {
+        let mut lease = core.core.lease();
+        lease.body_mut::<Board>(root).unwrap().cursor = Some(CursorIcon::Pointer);
+        lease.mount(Some(root), At::End, spec, Tip).unwrap();
+    }
+    core.build();
+    core.event(&moved(10.0, 10.0, core.now));
+    core.build();
+    assert_eq!((sink.wakes(), calls.take().cursor), (1, Some(Icon::Text)));
+    core.event(&moved(20.0, 20.0, core.now));
+    core.build();
+    assert_eq!(sink.wakes(), 1, "the same cursor writes nothing");
+    {
+        let mut lease = core.core.lease();
+        lease.body_mut::<Board>(root).unwrap().kid = [200.0, 200.0];
+        lease.dirty(root, LaneBits::from_bits(1 << PLACE | 1 << PAINT));
+    }
+    assert!(core.build(), "the frame shows");
+    assert_eq!(sink.wakes(), 1, "the build re-tests nothing");
+    UiCore::<()>::presented_call(&mut core.core, &FrameTimings::new(core.frames));
+    assert_eq!(
+        (sink.wakes(), calls.take().cursor),
+        (2, Some(Icon::Pointer)),
+        "the board's, once the tip moved away"
+    );
 }
 
 /// A steady stream of moves, one a frame, allocates nothing: the queue,

@@ -117,7 +117,7 @@ pub use state::{State, StateCx, StateId, Tracked, Untracked};
 
 use crate::cells::{CellId, Changes, Rows};
 use crate::inbox::{Budget, Inbox};
-use crate::input::{Event, Handled};
+use crate::input::{CursorIcon, Event, Handled, Point};
 use crate::layout::{Constraints, ParentData, Size};
 use crate::node::{
     LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeKind, NodeRef, NodeTable, Unmounted,
@@ -304,6 +304,16 @@ pub trait Body: Any + Send + 'static {
     /// show in this frame.
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
         Handled::No
+    }
+    /// The cursor over the node, `size` big, at `local` in its own
+    /// coordinates; `None` leaves it to the next ancestor on the hover
+    /// chain. It is asked only with [`NodeFlags::POINTER`], after each
+    /// dispatch that delivered input and each hover re-test, while the
+    /// pointer is in the window: the captor first, then the hover target
+    /// and up the chain, and [`CursorIcon::Default`] when none answers. An
+    /// answer that changes with no input or re-test waits for the next one.
+    fn cursor(&self, size: Size, local: Point) -> Option<CursorIcon> {
+        None
     }
     /// A reconcile's child's own body, which `body` and `body_mut` see
     /// through to. Not for implementing (its argument is unnameable).
@@ -1848,6 +1858,8 @@ impl Lease<'_> {
     }
 }
 
+#[cfg(all(test, not(loom)))]
+mod cursor_tests;
 #[cfg(all(test, not(loom)))]
 mod dispatch_tests;
 #[cfg(all(test, not(loom)))]

@@ -22,6 +22,11 @@
 //!   window's [`CoreWindow`] dispatches the waiting input at each frame's
 //!   produce point, runs the phases and draws into its retained target,
 //!   and the encode copies that target onto the drawable.
+//! - **Host calls.** The window writes a changed cursor into its
+//!   [`HostCallCell`], which wakes the main thread through the event
+//!   loop's proxy without waiting for it. The main thread makes the owed
+//!   calls on its window at the start of each turn, before each window
+//!   event, and at the wake.
 //! - **Close.** The close button asks the loop to end and hides the
 //!   window. The main thread waits for the UI thread to end, for at most
 //!   [`UI_THREAD_EXIT_TIMEOUT`] after the close, then drops the window and
@@ -40,7 +45,9 @@
 //! - per move of the window, per un-occlusion and per scale change, a read
 //!   of its display;
 //! - per main-thread wake while the window is full screen, and per resize,
-//!   one read of winit's full-screen state.
+//!   one read of winit's full-screen state;
+//! - per turn and per window event, one atomic load for the host calls,
+//!   and per changed cursor, a lock and the call itself.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -49,6 +56,7 @@ use kui_core::phase::{Body, Config};
 use kui_frame::PaceDisplay;
 use kui_frame::link_thread::LinkThread;
 use kui_host::app::event_clock::EventClock;
+use kui_host::app::host_calls::{HostCallCell, HostCallSink, make_owed_host_calls};
 use kui_host::app::translate::InputTranslator;
 use kui_host::app::ui_thread::{UI_THREAD_EXIT_TIMEOUT, UiThread, UiThreadExit, UiThreadHandle};
 use kui_host::app::vsync_select::{DisplayFollower, WindowVsync, window_vsync_source};
@@ -59,13 +67,14 @@ use kui_host::event::{
     create_window_channel,
 };
 use kui_host::graphics::{SurfaceOptions, WindowSurface};
+use kui_host::window::WindowId as HostWindowId;
 use kui_host::window::WindowPresentation;
 use kui_host::window::display_info::WindowDisplay;
 use kui_render::{DeviceOptions, DeviceShared, NoAdapter, RetainedTarget, WindowConfig};
 use kui_types::{Color, Size};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
-use winit::event::WindowEvent;
+use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow as WinitFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
@@ -196,13 +205,27 @@ where
     app.result
 }
 
-/// What the UI thread tells the main thread as it ends.
+/// What the UI thread tells the main thread: that it ended, or that its
+/// window owes host calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Notice {
     /// The loop returned.
     Ended,
     /// The loop panicked.
     Died,
+    /// The window wrote host calls: the main thread makes them.
+    Calls,
+}
+
+/// Wakes the main thread, through the event loop's proxy, to make a
+/// window's host calls.
+struct CallsSink(EventLoopProxy<Notice>);
+
+impl HostCallSink for CallsSink {
+    fn queue(&self, _id: HostWindowId) {
+        // An event loop that has exited ignores it.
+        let _ = self.0.send_event(Notice::Calls);
+    }
 }
 
 /// Makes the window's core, on the main thread, from its viewport, its
@@ -247,6 +270,8 @@ struct Open {
     /// The channel refused the last event sent: the warning for this run of
     /// refusals is logged.
     refusing: bool,
+    /// The host calls the window writes (its cursor).
+    calls: Arc<HostCallCell>,
 }
 
 /// The viewport of a content `size` in device pixels at `scale`.
@@ -351,7 +376,13 @@ impl App {
         // Covered until the window server reports it visible: the loop and
         // the core start alike, since no event reports the start.
         let occluded = true;
-        let core = make(first, &wake, options.config, drawing).with_occluded(occluded);
+        let calls = Arc::new(HostCallCell::new(
+            HostWindowId::next(),
+            Arc::new(CallsSink(self.proxy.clone())),
+        ));
+        let core = make(first, &wake, options.config, drawing)
+            .with_occluded(occluded)
+            .with_host_calls(Arc::clone(&calls));
         let proxy = self.proxy.clone();
         let died = self.proxy.clone();
         let thread = WindowLoop::new(WindowLoopParts {
@@ -387,6 +418,7 @@ impl App {
             scale,
             closing: None,
             refusing: false,
+            calls,
         })
     }
 
@@ -465,6 +497,11 @@ fn host_event(
 }
 
 impl Open {
+    /// Make the host calls the window owes, if any.
+    fn make_calls(&self) {
+        make_owed_host_calls([(&*self.calls, &*self.window)]);
+    }
+
     /// Send the host events a winit event that is not input stands for.
     fn forward(&mut self, event: &WindowEvent) {
         match event {
@@ -543,11 +580,18 @@ impl ApplicationHandler<Notice> for App {
         }
     }
 
+    fn new_events(&mut self, _: &ActiveEventLoop, _: StartCause) {
+        if let Some(open) = &self.open {
+            open.make_calls();
+        }
+    }
+
     fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         let Self { open, clock, .. } = self;
         let Some(open) = open else {
             return;
         };
+        open.make_calls();
         // The translator first, while the OS event is current: it stamps
         // the input and keeps the modifiers, the cursor and the scale.
         if let Some(input) = open.translator.translate(&event, clock) {
@@ -580,12 +624,21 @@ impl ApplicationHandler<Notice> for App {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, notice: Notice) {
-        if notice == Notice::Died {
-            self.result = Err(RunError::Died);
+        match notice {
+            Notice::Calls => {
+                if let Some(open) = &self.open {
+                    open.make_calls();
+                }
+            }
+            Notice::Ended | Notice::Died => {
+                if notice == Notice::Died {
+                    self.result = Err(RunError::Died);
+                }
+                // The thread has ended (its notice is its last act), so the
+                // join waits at most for the notice to return.
+                self.close(event_loop, UI_THREAD_EXIT_TIMEOUT);
+            }
         }
-        // The thread has ended (its notice is its last act), so the join
-        // waits at most for the notice to return.
-        self.close(event_loop, UI_THREAD_EXIT_TIMEOUT);
     }
 
     fn exiting(&mut self, event_loop: &ActiveEventLoop) {
