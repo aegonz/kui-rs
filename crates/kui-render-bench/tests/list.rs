@@ -7,7 +7,7 @@
 //! never skipped.
 
 use kui_render::{DeviceOptions, DeviceShared};
-use kui_render_bench::acceptance::{Pacing, PhaseReport, SceneRun};
+use kui_render_bench::acceptance::{CROSSHAIR, Pacing, PhaseReport, SceneRun};
 use kui_render_bench::counters::{self, Counting};
 use kui_render_bench::scenes::SceneGrid;
 use kui_render_bench::scenes::list::{ListScene, ListSize};
@@ -140,15 +140,21 @@ fn work(report: &PhaseReport) -> [u64; 3] {
 /// what they cost follows what changed, not the list. The reshape computes
 /// its row's three footprints and the move its two hairs' (the positive
 /// control that each phase layers).
+///
+/// Over these frames (the 60 warm-up and 120 measured of each phase) the
+/// hairs, once over the first band's panels in the warm-up, stay over
+/// one, so no measured frame changes a hair's layer. A frame that does
+/// rebuilds the draw lists, and walks the hair's group's profile whole
+/// when the hair was its kind's only top (the acceptance run's longer
+/// phases show it): more frames here could pass the 16-entry bound by
+/// design, not by a fault.
 #[test]
 fn a_move_or_a_reshape_walks_no_more_of_a_longer_list() {
     let shared = DeviceShared::new(&DeviceOptions::default())
         .unwrap_or_else(|error| panic!("{error}: the GPU tests need a Metal adapter"));
-    let phases = ListScene::new(ListSize::Rows20k).phases();
-    assert_eq!(phases, [Phase::Move, Phase::MoveFlat, Phase::Reshape]);
     let (large, small) = (
-        reports_of(&shared, ListSize::Rows20k, phases),
-        reports_of(&shared, ListSize::Rows200, phases),
+        reports_of(&shared, ListSize::Rows20k, &CROSSHAIR),
+        reports_of(&shared, ListSize::Rows200, &CROSSHAIR),
     );
     for (large, small) in large.iter().zip(&small) {
         let lines = format!("\n{}\n{}", large.line(), small.line());
@@ -177,9 +183,10 @@ fn a_move_or_a_reshape_walks_no_more_of_a_longer_list() {
 }
 
 /// The list drawn with layered order lists equals the per-run reference
-/// (one draw per run), pixel for pixel, after each phase, at 200, 2,000
-/// and 20,000 rows; the theme, the scroll, the resize, the moves and the
-/// reshape each change the picture (the comparison sees a change).
+/// (one draw per run), pixel for pixel, after each phase, at 200 and 2,000
+/// rows, and after the crosshair phases at 20,000; the theme, the scroll,
+/// the resize, the moves and the reshape each change the picture (the
+/// comparison sees a change).
 #[cfg(feature = "metrics")]
 #[test]
 fn list_layered_equals_per_run() {
@@ -187,7 +194,14 @@ fn list_layered_equals_per_run() {
         .unwrap_or_else(|error| panic!("{error}: the GPU tests need a Metal adapter"));
     for size in [ListSize::Rows200, ListSize::Rows2k, ListSize::Rows20k] {
         let scene = ListScene::new(size);
-        let (phases, runs) = (scene.phases(), 3 * scene.segments());
+        // 60,000 per-run draws a frame at 20,000 rows: only the phases
+        // whose layering is new there.
+        let phases: &[Phase] = if size == ListSize::Rows20k {
+            &CROSSHAIR
+        } else {
+            scene.phases()
+        };
+        let runs = 3 * scene.segments();
         // The crosshair's two hairs, each one run, once a move phase added
         // them.
         let mut hairs = 0;

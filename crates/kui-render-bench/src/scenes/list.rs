@@ -78,8 +78,8 @@ pub enum ListSize {
     Rows200,
     /// 2,000 rows: `ui/list_2k`.
     Rows2k,
-    /// 20,000 rows: `ui/list_20k`, for the phases whose cost must not grow
-    /// with the list.
+    /// 20,000 rows: `ui/list_20k`, to show which phases' cost does not
+    /// grow with the list.
     Rows20k,
 }
 
@@ -470,20 +470,16 @@ impl SceneGrid for ListScene {
     }
 
     fn phases(&self) -> &'static [Phase] {
-        match self.size {
-            // Only the phases whose cost must not grow with the list.
-            ListSize::Rows20k => &[Phase::Move, Phase::MoveFlat, Phase::Reshape],
-            ListSize::Rows200 | ListSize::Rows2k => &[
-                Phase::First,
-                Phase::FullTheme,
-                Phase::FullScroll,
-                Phase::Resize,
-                Phase::Tick,
-                Phase::Move,
-                Phase::MoveFlat,
-                Phase::Reshape,
-            ],
-        }
+        &[
+            Phase::First,
+            Phase::FullTheme,
+            Phase::FullScroll,
+            Phase::Resize,
+            Phase::Tick,
+            Phase::Move,
+            Phase::MoveFlat,
+            Phase::Reshape,
+        ]
     }
 }
 
