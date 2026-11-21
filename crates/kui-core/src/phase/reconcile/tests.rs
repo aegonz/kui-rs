@@ -733,6 +733,29 @@ fn bodies_are_seen_through() {
     assert!(lease.body::<List>(child).is_none(), "not another type");
 }
 
+/// A reconcile's child answers the cursor query with its own body's
+/// answer, at the same size and point.
+#[test]
+fn the_cursor_is_seen_through() {
+    struct Edge;
+    impl Body for Edge {
+        fn cursor(&self, size: Size, local: Point) -> Option<CursorIcon> {
+            (local.x >= size.width - 4.0).then_some(CursorIcon::ColResize)
+        }
+    }
+    let bound = super::Bound {
+        body: Edge,
+        props: 0_u64,
+        mask: Cell::new(0),
+    };
+    let size = Size::new(100.0, 20.0);
+    assert_eq!(
+        bound.cursor(size, Point::new(98.0, 5.0)),
+        Some(CursorIcon::ColResize)
+    );
+    assert_eq!(bound.cursor(size, Point::new(10.0, 5.0)), None);
+}
+
 /// A key named twice mounts a new child the second time, before an index
 /// build or after one, and the next reconcile keeps both, in order.
 #[test]
