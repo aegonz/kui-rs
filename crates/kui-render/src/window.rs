@@ -2,9 +2,20 @@
 //! [`FrameDelta`] at a time and drawn into a retained target.
 //!
 //! A frame is `begin_frame` (optional: the completion check, once), any
-//! number of `apply` and `write_texture`, then `render_full`. Every entry
-//! point runs in [`AllocRegion::Own`]; a steady frame allocates nothing
-//! there.
+//! number of `apply` and `write_texture`, then `render` (the product: only
+//! what changed is drawn again, and nothing when nothing did) or
+//! `render_full` (everything, the reference). Every entry point runs in
+//! [`AllocRegion::Own`]; a steady frame allocates nothing there.
+//!
+//! **What `render` damages from.** The window keeps the picture its last
+//! frame left: the target's identity and size, valid only after a frame
+//! of `render` that drew. Anything else is full damage: the first frame,
+//! another target or size, a `render_full` frame (its `before` may draw
+//! into the target) or a per-run one in between, a loss or an early
+//! return, a FULL or overflowed delta, a resync request, a palette write,
+//! an encode-mode switch, a texture write while a drawn kind samples
+//! textures (none does yet), and any list of the damage past its
+//! reservation (`encode::damage`).
 //!
 //! The split: the window owns everything that is one window's (slabs,
 //! store, rows, staging ring, completion record, bind group, counters) and
@@ -12,6 +23,7 @@
 //! by every window of the device.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use kui_records::{
     DashEntry, DeltaFlags, FrameDelta, FrameGlobals, LineRec, PaletteEntry, QuadRec, RowResolved,
@@ -19,7 +31,8 @@ use kui_records::{
 
 use crate::device::{DeviceShared, LockWaits};
 use crate::encode::{
-    EncodeStats, Encoder, GpuTimer, Prepared, RING_REGIONS, RING_START, RingWrite,
+    DAMAGE_AREAS, DAMAGE_SLOTS, DamageStats, EncodeStats, Encoder, Gathered, GpuTimer, Prepared,
+    RING_REGIONS, RING_START, RingWrite,
 };
 use crate::gpu;
 use crate::kinds::{DRAWN, Kinds, TARGET_FORMAT};
@@ -111,11 +124,16 @@ impl Default for WindowConfig {
     }
 }
 
+/// The next target's identity.
+static NEXT_TARGET: AtomicU64 = AtomicU64::new(1);
+
 /// The retained target a window draws into: sRGB storage, linear blending.
 #[derive(Debug)]
 pub struct RetainedTarget {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+    /// Its identity: a window damages only the picture it drew into it.
+    id: u64,
 }
 
 impl RetainedTarget {
@@ -141,7 +159,11 @@ impl RetainedTarget {
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        Self { texture, view }
+        Self {
+            texture,
+            view,
+            id: NEXT_TARGET.fetch_add(1, Ordering::Relaxed),
+        }
     }
 
     /// The texture.
@@ -260,12 +282,33 @@ pub struct ApplyReport {
     pub structure_ns: u64,
 }
 
-/// What one [`WindowRenderer::render_full`] did.
+/// What a frame drawn with [`WindowRenderer::render`] did to its target.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// Redrawn whole: cleared, and every run drawn (always so for
+    /// [`WindowRenderer::render_full`]).
+    #[default]
+    Full,
+    /// Only this many damaged rects were filled and drawn again
+    /// ([`WindowRenderer::damage_rects`]).
+    Damaged(u32),
+    /// Nothing changed: nothing was drawn or submitted, and the target holds
+    /// the frame already (its staged copies, if any, went out alone).
+    IdenticalComposite,
+}
+
+/// What one [`WindowRenderer::render`] or [`WindowRenderer::render_full`]
+/// did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct FrameReport {
-    /// The frame's number; the first is 1.
+    /// The frame's number; the first is 1. An identical composite submits
+    /// no frame and takes no number: 0.
     pub frame: u64,
-    /// Draw calls.
+    /// What the frame did to its target.
+    pub outcome: Outcome,
+    /// Pixels the damaged rects cover (a damaged frame only).
+    pub damage_pixels: u64,
+    /// Draw calls (a damaged frame's fills included).
     pub draws: u32,
     /// Instances drawn, the order lists' spare slots included
     /// (`spare_slots`).
@@ -294,6 +337,9 @@ pub struct FrameReport {
     /// region, the rewritten slots' when they were patched in place, else
     /// 0.
     pub order_bytes: u64,
+    /// Bytes of a damaged frame's lists, written to the ring's damage area:
+    /// 4 a slot, at least 16 (0 when its rects draw only directly).
+    pub damage_bytes: u64,
     /// The draw lists were built again: the painter list's structure or a
     /// layer changed, or entries' addresses did and the lists had no room
     /// for them.
@@ -334,6 +380,8 @@ pub struct Counters {
     pub store: StoreStats,
     /// The encode: layers, lists, the order ring and barriers.
     pub encode: EncodeStats,
+    /// The damage of the frames drawn with `render`.
+    pub damage: DamageStats,
     /// Resync requests: overflowed deltas, upload waits past their bound,
     /// a loss of the slabs' contents, and each apply while that loss waits
     /// for its FULL delta.
@@ -406,6 +454,35 @@ fn grow_kind_slabs(
     true
 }
 
+/// What a damaged frame draws over a picture still current: the rects
+/// the frame damaged, or nothing when it damaged none. Sets the report's
+/// outcome, and counts the frame full when its damage cannot be drawn in
+/// rects (the report keeps [`Outcome::Full`]).
+fn damage_outcome(
+    lists: &mut Encoder,
+    store: &Store,
+    rows: &Rows,
+    size: (u32, u32),
+    report: &mut FrameReport,
+) {
+    let full = match lists.gather(store, rows, size) {
+        Gathered::Rects if lists.damage_rects().is_empty() => {
+            report.outcome = Outcome::IdenticalComposite;
+            return;
+        }
+        Gathered::Rects => match lists.damage_lists(store.painter(), rows) {
+            Ok(()) => {
+                report.outcome = Outcome::Damaged(lists.damage_rects().len() as u32);
+                report.damage_pixels = lists.damage_pixels();
+                return;
+            }
+            Err(full) => full,
+        },
+        Gathered::Full(full) => full,
+    };
+    lists.count_full(Some(full));
+}
+
 /// The encode's layers and lists brought up to date, and where the order
 /// list's bytes go: a rebuilt list's region, or a patched one's rewritten
 /// slots. When the lists passed a ring region, the frame is a transition
@@ -439,6 +516,15 @@ fn prepare_lists(
     (prepared, ring)
 }
 
+/// How [`WindowRenderer::draw`] draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Draw {
+    /// Everything (`render_full`): the picture is not one to damage from.
+    Full,
+    /// What changed since the last picture (`render`).
+    Damaged,
+}
+
 /// One window's renderer.
 pub struct WindowRenderer {
     shared: Arc<DeviceShared>,
@@ -456,6 +542,11 @@ pub struct WindowRenderer {
     lost: bool,
     /// The dash table is in its slab.
     dashes_written: bool,
+    /// The picture the last frame left: its target's identity and size,
+    /// when it is whole and current (`render` damages from it).
+    picture: Option<(u64, (u32, u32))>,
+    /// A change since the last frame damages everything.
+    whole_next: bool,
 }
 
 impl std::fmt::Debug for WindowRenderer {
@@ -485,9 +576,11 @@ impl WindowRenderer {
         });
         let initial =
             |records: u32, slot: usize| (records.max(1) + transient).min(max_records[slot]);
-        // The order ring's three regions, each up to the binding's size.
-        let ring_most =
-            (binding / (RING_REGIONS as u64 * 4)).min(u64::from(MAX_RECORDS) * 2) as u32;
+        // The order ring's three regions, each up to what the binding holds
+        // beside the damage areas.
+        let damage_slots = DAMAGE_AREAS as u64 * u64::from(DAMAGE_SLOTS);
+        let ring_most = ((binding / 4).saturating_sub(damage_slots) / RING_REGIONS as u64)
+            .min(u64::from(MAX_RECORDS) * 2) as u32;
         let ring_instances = RING_START.min(ring_most);
         let specs = [
             SlabSpec {
@@ -560,6 +653,8 @@ impl WindowRenderer {
             frame_begun: false,
             lost: false,
             dashes_written: false,
+            picture: None,
+            whole_next: true,
         }
     }
 
@@ -616,8 +711,12 @@ impl WindowRenderer {
         let full = delta.flags.contains(DeltaFlags::FULL);
         if delta.flags.contains(DeltaFlags::OVERFLOWED) || (self.store.resync.is_lost() && !full) {
             report.resync_requested = self.store.resync.request();
+            self.whole_next = true;
             return report;
         }
+        // A FULL delta drops everything, and a palette write may change any
+        // run's colour: both damage the whole picture.
+        self.whole_next |= full || !delta.palette_writes().is_empty();
         let Self {
             shared,
             uploader,
@@ -730,6 +829,7 @@ impl WindowRenderer {
         }
         if uploader.take_resync() {
             report.resync_requested = store.resync.request();
+            self.whole_next = true;
         }
         report
     }
@@ -742,6 +842,9 @@ impl WindowRenderer {
     pub fn write_texture(&mut self, write: &TextureWrite<'_>) -> bool {
         let _own = AllocRegion::Own.enter();
         self.begin();
+        // No drawn kind samples a texture yet: a write changes no pixel of
+        // the picture until one does.
+        self.whole_next |= Kinds::SAMPLES_TEXTURES;
         self.uploader.stage_texture(&self.shared, write)
     }
 
@@ -766,6 +869,7 @@ impl WindowRenderer {
             });
         }
         self.store.resync.lose();
+        self.whole_next = true;
     }
 
     /// Encode with the layered order lists (the product) or one direct
@@ -778,7 +882,29 @@ impl WindowRenderer {
         let _own = AllocRegion::Own.enter();
         if self.encoder.set_mode(mode) {
             self.store.restale();
+            self.whole_next = true;
         }
+    }
+
+    /// The most rects a frame's damage keeps (8 by default, at most 64):
+    /// past them boxes join the rect they add least area to. For tests and
+    /// the bench's measurement of the cap.
+    #[cfg(any(feature = "testing", feature = "metrics"))]
+    pub fn set_damage_rects(&mut self, cap: usize) {
+        self.encoder.set_damage_rects(cap);
+    }
+
+    /// Let a frame's damage lists take at most `slots` order slots (64 Ki at
+    /// most and by default): past them the frame is full damage. For tests.
+    #[cfg(feature = "testing")]
+    pub fn set_damage_room(&mut self, slots: u32) {
+        self.encoder.set_damage_room(slots);
+    }
+
+    /// The damaged rects of the last frame [`Self::render`] drew damaged,
+    /// each `x0, y0, x1, y1` in device pixels (half open).
+    pub fn damage_rects(&self) -> &[[u32; 4]] {
+        self.encoder.damage_rects()
     }
 
     /// The fewest records a direct unit holds ([`crate::DIRECT_MIN`] by
@@ -807,7 +933,20 @@ impl WindowRenderer {
         self.encoder.set_ring_most(most);
     }
 
-    /// Redraw everything into `target` and submit.
+    /// Draw into `target` what changed since the picture the last frame
+    /// left there, and submit: the product's entry. When nothing changed,
+    /// nothing is drawn or submitted ([`Outcome::IdenticalComposite`]); when
+    /// the changes damage at most a few rects, only those are filled with
+    /// the clear colour and drawn again ([`Outcome::Damaged`]); else
+    /// everything is ([`Outcome::Full`]). The picture is the same as
+    /// [`Self::render_full`]'s, pixel for pixel.
+    pub fn render(&mut self, target: &RetainedTarget) -> FrameReport {
+        self.draw(target, |_| {}, PassTiming::Own, || {}, Draw::Damaged)
+            .0
+    }
+
+    /// Redraw everything into `target` and submit: the reference. A
+    /// [`Self::render`] after it redraws everything too.
     pub fn render_full(&mut self, target: &RetainedTarget) -> FrameReport {
         self.render_full_after(target, |_| {})
     }
@@ -820,7 +959,8 @@ impl WindowRenderer {
         target: &RetainedTarget,
         before: impl FnOnce(&mut wgpu::CommandEncoder),
     ) -> FrameReport {
-        self.draw(target, before, PassTiming::Own, || {}).0
+        self.draw(target, before, PassTiming::Own, || {}, Draw::Full)
+            .0
     }
 
     /// As [`Self::render_full`], timed by the caller: the frame's pass
@@ -850,6 +990,7 @@ impl WindowRenderer {
             |_| {},
             PassTiming::External(timestamps),
             before_submit,
+            Draw::Full,
         )
     }
 
@@ -859,6 +1000,7 @@ impl WindowRenderer {
         before: impl FnOnce(&mut wgpu::CommandEncoder),
         timing: PassTiming<'_>,
         before_submit: impl FnOnce(),
+        how: Draw,
     ) -> (FrameReport, Option<wgpu::SubmissionIndex>) {
         let _own = AllocRegion::Own.enter();
         self.begin();
@@ -872,8 +1014,95 @@ impl WindowRenderer {
             self.uploader.flush_pending(&self.shared);
             report.device_lost = self.lost;
             report.awaiting_resync = !self.lost;
+            self.picture = None;
+            self.store.set_noting(false);
             return (report, None);
         }
+        let picture = (target.id, target.size());
+        self.prepare_frame(picture, how, &mut report);
+        let Self {
+            shared,
+            config,
+            uploader,
+            store,
+            rows,
+            encoder: lists,
+            bind_group,
+            timer,
+            ..
+        } = self;
+        if report.outcome == Outcome::IdenticalComposite {
+            // Nothing to draw: the writes stay where they went (the next
+            // frame's lists read them), the staged copies go out alone.
+            let alone = uploader.end_unsubmitted(shared);
+            lists.count_identical(alone);
+            store.drawn();
+            rows.drawn();
+            report.frame = 0;
+            self.frame_begun = false;
+            return (report, None);
+        }
+        let mut encoder = gpu::encoder(shared.device());
+        uploader.encode_copies(&mut encoder);
+        {
+            let _measure = AllocRegion::Measure.enter();
+            before(&mut encoder);
+        }
+        #[cfg(feature = "metrics")]
+        let start = std::time::Instant::now();
+        let writes = match timing {
+            PassTiming::Own => timer.as_ref().map(|timer| timer.writes(frame)),
+            PassTiming::External(writes) => writes,
+        };
+        let recorded = if let Outcome::Damaged(_) = report.outcome {
+            lists.record_damage(
+                &mut encoder,
+                &target.view,
+                &shared.kinds,
+                bind_group,
+                writes,
+                uploader.fence().open(),
+            )
+        } else {
+            lists.record(
+                &mut encoder,
+                &target.view,
+                config.clear,
+                &shared.kinds,
+                bind_group,
+                writes,
+                uploader.fence().open(),
+            )
+        };
+        #[cfg(feature = "metrics")]
+        {
+            report.encode_ns += start.elapsed().as_nanos() as u64;
+        }
+        report.draws = recorded.draws;
+        report.instances = recorded.instances;
+        report.effect_barriers = recorded.barriers;
+        before_submit();
+        let index = uploader.submit_frame(shared, encoder);
+        if let Outcome::Damaged(_) = report.outcome {
+            lists.count_partial();
+        }
+        store.drawn();
+        rows.drawn();
+        // Damage notes are taken while there is a picture to damage.
+        store.set_noting(how == Draw::Damaged);
+        self.picture = (how == Draw::Damaged).then_some(picture);
+        self.whole_next = false;
+        self.frame += 1;
+        self.frame_begun = false;
+        (report, Some(index))
+    }
+
+    /// A frame's lists, what it draws over `picture` (`how`: everything,
+    /// or for [`Draw::Damaged`] the damaged rects, or nothing when nothing
+    /// changed), and the writes those take, into the upload ring. Fills
+    /// the report's list, outcome and upload fields and, with `metrics`,
+    /// its encode time so far.
+    fn prepare_frame(&mut self, picture: (u64, (u32, u32)), how: Draw, report: &mut FrameReport) {
         let Self {
             shared,
             config,
@@ -883,12 +1112,13 @@ impl WindowRenderer {
             encoder: lists,
             bind_group,
             globals,
-            timer,
             dashes_written,
             ..
         } = self;
-        let (width, height) = target.size();
-        let wanted = FrameGlobals::for_target(width, height);
+        let (width, height) = picture.1;
+        let clear = config.clear;
+        let wanted = FrameGlobals::for_target(width, height)
+            .with_clear([clear.r, clear.g, clear.b, clear.a].map(|c| c as f32));
         // A window drawn before any apply still needs its identity rows;
         // resolved first, as the layering reads them.
         let row_bytes = if rows.is_pending() { rows.resolve() } else { 0 };
@@ -902,11 +1132,31 @@ impl WindowRenderer {
         report.entries_walked = prepared.layers.walked;
         report.ordered_instances = lists.ordered_instances();
         report.spare_slots = lists.spare_slots();
+        if how == Draw::Damaged {
+            // Damage is drawn over the last picture only while all that
+            // picture was drawn from is still current.
+            if !self.whole_next
+                && self.picture == Some(picture)
+                && !rows.whole_since()
+                && lists.layered()
+                && *dashes_written
+                && *globals == Some(wanted)
+            {
+                damage_outcome(lists, store, rows, picture.1, report);
+            } else {
+                lists.count_full(None);
+            }
+        }
         #[cfg(feature = "metrics")]
         {
             report.draw_list_ns = start.elapsed().as_nanos() as u64;
         }
-        let order_bound = ring.map_or(0, |write| lists.order_bound(write));
+        let damage_write = match report.outcome {
+            Outcome::Damaged(_) => lists.damage_write(uploader.fence()),
+            _ => None,
+        };
+        let order_bound = ring.map_or(0, |write| lists.order_bound(write))
+            + damage_write.map_or(0, |_| lists.damage_bound());
         let globals_bytes = if *globals == Some(wanted) {
             0
         } else {
@@ -946,40 +1196,18 @@ impl WindowRenderer {
                 uploader.batch(shared, SlabId::Order, pass)
             };
         }
-        #[cfg(feature = "metrics")]
-        let ring_ns = start.elapsed().as_nanos() as u64;
-        let mut encoder = gpu::encoder(shared.device());
-        uploader.encode_copies(&mut encoder);
-        {
-            let _measure = AllocRegion::Measure.enter();
-            before(&mut encoder);
+        if let Some(write) = damage_write {
+            let pass = |sink: &mut dyn crate::upload::Sink| lists.write_damage(write, sink);
+            report.damage_bytes = if write.fresh {
+                uploader.batch_fresh(shared, SlabId::Order, pass)
+            } else {
+                uploader.batch(shared, SlabId::Order, pass)
+            };
         }
         #[cfg(feature = "metrics")]
-        let start = std::time::Instant::now();
-        let recorded = lists.record(
-            &mut encoder,
-            &target.view,
-            config.clear,
-            &shared.kinds,
-            bind_group,
-            match timing {
-                PassTiming::Own => timer.as_ref().map(|timer| timer.writes(frame)),
-                PassTiming::External(writes) => writes,
-            },
-            uploader.fence().open(),
-        );
-        #[cfg(feature = "metrics")]
         {
-            report.encode_ns = report.draw_list_ns + ring_ns + start.elapsed().as_nanos() as u64;
+            report.encode_ns = report.draw_list_ns + start.elapsed().as_nanos() as u64;
         }
-        report.draws = recorded.draws;
-        report.instances = recorded.instances;
-        report.effect_barriers = recorded.barriers;
-        before_submit();
-        let index = uploader.submit_frame(shared, encoder);
-        self.frame += 1;
-        self.frame_begun = false;
-        (report, Some(index))
     }
 
     /// Every counter so far.
@@ -990,6 +1218,7 @@ impl WindowRenderer {
             upload: self.uploader.stats(),
             store: self.store.stats(),
             encode: self.encoder.stats,
+            damage: self.encoder.damage_stats(),
             resync_requests: self.store.resync.requests,
             row_errors: self.rows.out_of_range + self.rows.depth_exceeded,
             invalid_gpu_times: self.timer.as_ref().map_or(0, GpuTimer::invalid),

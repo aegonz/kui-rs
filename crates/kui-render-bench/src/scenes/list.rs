@@ -31,6 +31,9 @@
 //!   they are entries of the list's own group.
 //! - **reshape**: one row on screen re-recorded 20 pt wider, or back: its
 //!   three runs take new footprints.
+//! - **tick_row** and **tick_rows**: one row on screen, or [`TICK_ROWS`],
+//!   a new background colour: the damage family's ticks (`acceptance
+//!   --family=damage`), not in [`SceneGrid::phases`].
 //!
 //! At 20,000 rows (`ui/list_20k`) the move and reshape phases are compared
 //! with 2,000 rows: what they cost follows what changed, not the list.
@@ -53,6 +56,8 @@ use super::quads::{self, Phase, SCALE, TARGET};
 
 /// A row's height with its gap, in points.
 pub const PITCH: f32 = 24.0;
+/// Rows on screen the `tick_rows` phase recolours a frame.
+pub const TICK_ROWS: u32 = 16;
 /// Panels across a band.
 pub const PANEL_COLUMNS: u32 = 4;
 /// Bands of panels.
@@ -535,15 +540,33 @@ impl ListScene {
             Phase::Reshape => {
                 // A row on screen (its right border shows the change), so
                 // the work is the same at any list length.
-                let first = (self.offset / PITCH) as u32;
-                let visible = (self.height() / PITCH) as u64;
-                let index = (first + (quads::step(&mut self.rng) % visible) as u32)
-                    .min(self.size.rows() - 1) as usize;
+                let index = self.row_on_screen() as usize;
                 self.wider[index] = !self.wider[index];
                 self.write_list_row(delta, index as u32);
             }
+            Phase::TickRow | Phase::TickRows => {
+                // Rows on screen, so each recolour damages its row's box.
+                let rows = if phase == Phase::TickRow {
+                    1
+                } else {
+                    TICK_ROWS
+                };
+                for _ in 0..rows {
+                    let index = self.row_on_screen();
+                    let color = quads::color(quads::step(&mut self.rng));
+                    self.backgrounds[index as usize] = Paint::Literal(color);
+                    self.write_list_row(delta, index);
+                }
+            }
             Phase::Static | Phase::Churn | Phase::ChurnMixed => {}
         }
+    }
+
+    /// A random row on screen.
+    fn row_on_screen(&mut self) -> u32 {
+        let first = (self.offset / PITCH) as u32;
+        let visible = (self.height() / PITCH) as u64;
+        (first + (quads::step(&mut self.rng) % visible) as u32).min(self.size.rows() - 1)
     }
 
     /// A window's capacities for the scene: room for its records twice

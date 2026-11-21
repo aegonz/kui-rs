@@ -9,7 +9,8 @@
 //! layers), resizing (every footprint and layer computed again), moving a
 //! crosshair and reshaping one row (layered from what changed), and the
 //! same list with flush rows resizing (its exact runs layered
-//! apart).
+//! apart); then the two grid ticks again, drawn with `render` (only what
+//! changed since the last picture) where the others use `render_full`.
 //!
 //! The grid workloads moved here from kui-ab with their names, frame counts
 //! and readings, so they outlive the old core. The host's and the state
@@ -32,47 +33,68 @@ const WARMUP: u64 = 60;
 /// Measured frames.
 const FRAMES: u64 = 240;
 
-/// The workloads: a name, its scene and the phase each frame runs.
-const RUNS: [(&str, MakeGrid, Phase); 8] = [
+/// The workloads: a name, its scene, the phase each frame runs, and
+/// whether its frames are drawn with `render` (damaged) or `render_full`.
+const RUNS: [(&str, MakeGrid, Phase, bool); 10] = [
     (
         "render/rrect_tick",
         || Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded)),
         Phase::Tick,
+        false,
     ),
     (
         "render/lines_tick",
         || Box::new(LineGrid::new()),
         Phase::Tick,
+        false,
     ),
     (
         "render/quads_145k_churn",
         || Box::new(QuadGrid::new(GridSize::K145)),
         Phase::Churn,
+        false,
     ),
     (
         "render/list_2k_scroll",
         || Box::new(ListScene::new(ListSize::Rows2k)),
         Phase::FullScroll,
+        false,
     ),
     (
         "render/list_2k_resize",
         || Box::new(ListScene::new(ListSize::Rows2k)),
         Phase::Resize,
+        false,
     ),
     (
         "render/list_2k_move",
         || Box::new(ListScene::new(ListSize::Rows2k)),
         Phase::Move,
+        false,
     ),
     (
         "render/list_2k_reshape",
         || Box::new(ListScene::new(ListSize::Rows2k)),
         Phase::Reshape,
+        false,
     ),
     (
         "render/list_flush_2k_resize",
         || Box::new(ListScene::with_style(ListSize::Rows2k, ListStyle::FLUSH[0])),
         Phase::Resize,
+        false,
+    ),
+    (
+        "render/rrect_damaged_tick",
+        || Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded)),
+        Phase::Tick,
+        true,
+    ),
+    (
+        "render/lines_damaged_tick",
+        || Box::new(LineGrid::new()),
+        Phase::Tick,
+        true,
     ),
 ];
 
@@ -89,7 +111,7 @@ fn names() -> Vec<String> {
     host::NAMES
         .into_iter()
         .chain(cells::NAMES)
-        .chain(RUNS.iter().map(|(name, _, _)| *name))
+        .chain(RUNS.iter().map(|(name, _, _, _)| *name))
         .map(str::to_owned)
         .collect()
 }
@@ -111,14 +133,14 @@ fn run(selectors: &[String]) -> Vec<WorkloadRun> {
         .map(|name| cells::run_one(name, TOOL.is_advisory(name)));
     let render = RUNS
         .into_iter()
-        .filter(|(name, _, _)| selects(selectors, name))
-        .map(|(name, grid, phase)| run_one(name, grid, phase));
+        .filter(|(name, _, _, _)| selects(selectors, name))
+        .map(|(name, grid, phase, damaged)| run_one(name, grid, phase, damaged));
     host.chain(cells).chain(render).collect()
 }
 
 /// Run one workload: a window of kui-render on its own device drawing
 /// `grid`'s FULL frame, then [`WARMUP`] and [`FRAMES`] frames of `phase`
-/// into its retained target.
+/// into its retained target, with `render` when `damaged`.
 ///
 /// A frame is the scene recording its delta, then the renderer's
 /// completion check, apply, encode and submit, all on this thread. Each
@@ -131,10 +153,11 @@ fn run(selectors: &[String]) -> Vec<WorkloadRun> {
 /// # Panics
 ///
 /// Without a GPU adapter: the workload cannot run.
-fn run_one(name: &str, grid: MakeGrid, phase: Phase) -> WorkloadRun {
+fn run_one(name: &str, grid: MakeGrid, phase: Phase, damaged: bool) -> WorkloadRun {
     let shared = DeviceShared::new(&DeviceOptions::from_env())
         .unwrap_or_else(|error| panic!("{error}: {name} needs a GPU adapter"));
     let mut run = SceneRun::with_grid(&shared, grid(), 0);
+    run.set_damaged(damaged);
     for _ in 0..WARMUP {
         run.wait();
         run.frame(phase);
@@ -145,7 +168,8 @@ fn run_one(name: &str, grid: MakeGrid, phase: Phase) -> WorkloadRun {
         let before = Mark::start();
         run.frame(phase);
         let after = Mark::end();
-        // Every frame is submitted: it publishes one frame.
+        // Every frame publishes one frame; a damaged one with nothing to
+        // draw submits none, and still counts as published.
         tally.add(before, after, 1, 1);
     }
     run.wait();
@@ -190,7 +214,9 @@ mod tests {
                 "render/list_2k_resize",
                 "render/list_2k_move",
                 "render/list_2k_reshape",
-                "render/list_flush_2k_resize"
+                "render/list_flush_2k_resize",
+                "render/rrect_damaged_tick",
+                "render/lines_damaged_tick"
             ]
         );
         assert!(TOOL.advisory.is_empty());

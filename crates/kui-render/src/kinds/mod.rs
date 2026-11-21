@@ -242,11 +242,59 @@ fn pipeline(
     })
 }
 
+/// The fill's shader.
+const FILL_WGSL: &str = include_str!("../shaders/fill.wgsl");
+
+/// The fill: a triangle over the whole target in the frame globals' clear
+/// colour, written with no blending, so a damaged rect (its scissor) is
+/// left as a full redraw's clear leaves it.
+fn fill_pipeline(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> wgpu::RenderPipeline {
+    let mut source = String::with_capacity(wgsl::PRELUDE_WGSL.len() + FILL_WGSL.len());
+    source.push_str(wgsl::PRELUDE_WGSL);
+    source.push_str(FILL_WGSL);
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("kui fill"),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("kui fill"),
+        bind_group_layouts: &[Some(layout)],
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("kui fill"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("vs_fill"),
+            buffers: &[],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("fs_fill"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: TARGET_FORMAT,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 /// The pipelines every window draws with, built once per device.
 pub(crate) struct Kinds {
     pub(crate) layout: wgpu::BindGroupLayout,
     pub(crate) quad: KindPipelines,
     pub(crate) line: KindPipelines,
+    /// The damaged rects' fill.
+    pub(crate) fill: wgpu::RenderPipeline,
 }
 
 impl Kinds {
@@ -254,8 +302,22 @@ impl Kinds {
         let layout = layout(device);
         let quad = quad::pipelines(device, &layout);
         let line = line::pipelines(device, &layout);
-        Self { layout, quad, line }
+        let fill = fill_pipeline(device, &layout);
+        Self {
+            layout,
+            quad,
+            line,
+            fill,
+        }
     }
+
+    /// Whether any drawn kind samples a texture or the dash table, so a
+    /// write to one changes what that kind's runs draw. Lines read the
+    /// dash table, which only the window writes (its first frame, and the
+    /// first after a loss: both full redraws); no kind samples a texture
+    /// yet. A kind that comes to sample either (R2b, R7) names its runs'
+    /// damage for such a write, or a texture write takes full damage.
+    pub(crate) const SAMPLES_TEXTURES: bool = false;
 
     /// The pipeline that draws the kind in `slot` of [`DRAWN`], through the
     /// order ring or directly.

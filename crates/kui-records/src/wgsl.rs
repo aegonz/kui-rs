@@ -195,6 +195,7 @@ macro_rules! frame_globals_wgsl {
     viewport: vec4<f32>,
     scale: vec2<f32>,
     reserved: vec2<f32>,
+    clear: vec4<f32>,
 }
 "
     };

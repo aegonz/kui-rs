@@ -169,7 +169,8 @@ fn rust_layouts() -> Vec<RustLayout> {
         rust_layout!(FrameGlobals {
             viewport,
             scale,
-            reserved
+            reserved,
+            clear
         }),
     ]
 }
