@@ -24,6 +24,16 @@
 //! - **resize**: every segment re-recorded at the other of two list widths
 //!   (the viewport follows).
 //! - **tick**: one row's background a new literal colour.
+//! - **move**: a crosshair's two hairs, each a line on its own transform
+//!   row under the root, moved 3 device pixels a frame (a structural first
+//!   frame adds them). Its cost must not grow with the list.
+//! - **move_flat**: the same hairs on rows inside the scroll's content, so
+//!   they are entries of the list's own group.
+//! - **reshape**: one row on screen re-recorded 20 pt wider, or back: its
+//!   three runs take new footprints.
+//!
+//! At 20,000 rows (`ui/list_20k`) the move and reshape phases are compared
+//! with 2,000 rows: what they cost follows what changed, not the list.
 
 use kui_records::{
     DeltaFlags, FrameDelta, Layer, LineCap, LineRec, Paint, PaletteEntry, PropId, QuadRec,
@@ -54,6 +64,12 @@ const PALETTE: usize = 8;
 
 /// The scroll row.
 const SCROLL_ROW: u32 = 1;
+/// The hairs' rows: the horizontal hair's, then the vertical one's.
+const HAIR_ROWS: [u32; 2] = [2, 3];
+/// A move frame's step: 3 device pixels, in points.
+const HAIR_STEP: f32 = 3.0 / SCALE;
+/// How much wider a reshaped row is, in points.
+const RESHAPE_WIDER: f32 = 20.0;
 
 /// How many rows a list scene has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +78,9 @@ pub enum ListSize {
     Rows200,
     /// 2,000 rows: `ui/list_2k`.
     Rows2k,
+    /// 20,000 rows: `ui/list_20k`, for the phases whose cost must not grow
+    /// with the list.
+    Rows20k,
 }
 
 impl ListSize {
@@ -70,6 +89,7 @@ impl ListSize {
         match self {
             Self::Rows200 => 200,
             Self::Rows2k => 2000,
+            Self::Rows20k => 20_000,
         }
     }
 
@@ -78,6 +98,7 @@ impl ListSize {
         match self {
             Self::Rows200 => "200",
             Self::Rows2k => "2k",
+            Self::Rows20k => "20k",
         }
     }
 }
@@ -99,6 +120,19 @@ pub struct ListScene {
     /// Themes so far: each full_theme frame takes the next.
     theme: u64,
     rng: u64,
+    /// The crosshair, once a move phase added it.
+    hairs: Option<Hairs>,
+    /// Which rows a reshape left wider.
+    wider: Vec<bool>,
+}
+
+/// The crosshair: where its hairs are, in points, and whether their rows
+/// are inside the scroll's content (`flat`) or under the root.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Hairs {
+    flat: bool,
+    x: f32,
+    y: f32,
 }
 
 impl ListScene {
@@ -116,6 +150,8 @@ impl ListScene {
             palette: palette(0),
             theme: 0,
             rng: 0x2545_f491_4f6c_dd1d,
+            hairs: None,
+            wider: vec![false; size.rows() as usize],
         }
     }
 
@@ -152,12 +188,102 @@ impl ListScene {
             PropId::new(SCROLL_ROW, 0).expect("row 1"),
             self.scroll_row(),
         );
+        if let Some(hairs) = self.hairs {
+            self.write_hair_rows(delta, hairs);
+        }
+    }
+
+    /// The hairs' rows: each a transform under the root, or inside the
+    /// scroll's content (where the content's offset is added back, so the
+    /// hairs stay where they are on screen).
+    fn write_hair_rows(&self, delta: &mut FrameDelta, hairs: Hairs) {
+        let (parent, dy) = if hairs.flat {
+            (SCROLL_ROW, self.offset)
+        } else {
+            (0, 0.0)
+        };
+        let parent = RowIndex::new(parent).expect("small");
+        let rows = [
+            RowLocal::new(Some(parent), RowKind::Affine).with_translation(0.0, hairs.y + dy),
+            RowLocal::new(Some(parent), RowKind::Affine).with_translation(hairs.x, dy),
+        ];
+        for (row, local) in HAIR_ROWS.into_iter().zip(rows) {
+            delta.write_row(PropId::new(row, 0).expect("small"), local);
+        }
+    }
+
+    /// The hairs' segments, after the panels: a line across the list and
+    /// one down the window, each on its own row.
+    fn write_hairs(&self, delta: &mut FrameDelta) {
+        let ends = [
+            [[0.0, 0.0], [self.width(), 0.0]],
+            [[0.0, 0.0], [0.0, TARGET.1 as f32 / SCALE]],
+        ];
+        for (at, ([a, b], row)) in ends.into_iter().zip(HAIR_ROWS).enumerate() {
+            let row = RowIndex::new(row).expect("small");
+            let hair = LineRec::new(
+                a,
+                b,
+                1.0,
+                Paint::Literal(Color::rgba(250, 210, 40, 230)),
+                row,
+            )
+            .with_cap(LineCap::Butt);
+            let mut segment = delta.begin_segment(header(self.segments() + at as u32));
+            segment.push(&[hair]);
+            segment.finish();
+        }
+    }
+
+    /// A move phase's frame: the hairs added (or moved into or out of the
+    /// scroll's content) on the phase's first frame, else moved a step,
+    /// turning at the window's edges.
+    fn move_hairs(&mut self, flat: bool, delta: &mut FrameDelta) {
+        let (width, height) = (self.width(), TARGET.1 as f32 / SCALE);
+        match self.hairs {
+            Some(hairs) if hairs.flat == flat => {
+                let wrap = |at: f32, most: f32| {
+                    if at + HAIR_STEP > most {
+                        40.0
+                    } else {
+                        at + HAIR_STEP
+                    }
+                };
+                let moved = Hairs {
+                    flat,
+                    x: wrap(hairs.x, width - 40.0),
+                    y: wrap(hairs.y, height - 40.0),
+                };
+                self.hairs = Some(moved);
+                self.write_hair_rows(delta, moved);
+            }
+            Some(hairs) => {
+                let moved = Hairs { flat, ..hairs };
+                self.hairs = Some(moved);
+                self.write_hair_rows(delta, moved);
+            }
+            None => {
+                let hairs = Hairs {
+                    flat,
+                    x: 40.0,
+                    y: 40.0,
+                };
+                self.hairs = Some(hairs);
+                self.write_hair_rows(delta, hairs);
+                self.write_hairs(delta);
+            }
+        }
     }
 
     /// Row `index`'s segment: its background, its icon strokes and
     /// underline, and its border.
     fn write_list_row(&self, delta: &mut FrameDelta, index: u32) {
-        let width = self.width();
+        let wider = if self.wider[index as usize] {
+            RESHAPE_WIDER
+        } else {
+            0.0
+        };
+        let width = self.width() + wider;
         let y = index as f32 * PITCH;
         let rect = [8.0, y + 1.0, width - 8.0, y + PITCH - 1.0];
         let row = content_row();
@@ -224,6 +350,9 @@ impl ListScene {
         for index in 0..PANEL_COLUMNS * PANEL_BANDS {
             self.write_panel(delta, index);
         }
+        if self.hairs.is_some() {
+            self.write_hairs(delta);
+        }
     }
 
     /// Everything, as a FULL delta into `delta`: every segment, the root
@@ -283,6 +412,18 @@ impl ListScene {
                 self.backgrounds[index as usize] = Paint::Literal(color);
                 self.write_list_row(delta, index as u32);
             }
+            Phase::Move => self.move_hairs(false, delta),
+            Phase::MoveFlat => self.move_hairs(true, delta),
+            Phase::Reshape => {
+                // A row on screen (its right border shows the change), so
+                // the work is the same at any list length.
+                let first = (self.offset / PITCH) as u32;
+                let visible = (TARGET.1 as f32 / SCALE / PITCH) as u64;
+                let index = (first + (quads::step(&mut self.rng) % visible) as u32)
+                    .min(self.size.rows() - 1) as usize;
+                self.wider[index] = !self.wider[index];
+                self.write_list_row(delta, index as u32);
+            }
             Phase::Static | Phase::Churn | Phase::ChurnMixed => {}
         }
     }
@@ -290,7 +431,7 @@ impl ListScene {
     /// A window's capacities for the scene: room for its records twice
     /// over, its segments and runs.
     pub fn config(&self) -> WindowConfig {
-        let segments = self.segments();
+        let segments = self.segments() + HAIR_ROWS.len() as u32;
         let room = |records: u32| (2 * records).next_power_of_two().max(4096);
         WindowConfig {
             max_quads: room(2 * segments),
@@ -329,13 +470,20 @@ impl SceneGrid for ListScene {
     }
 
     fn phases(&self) -> &'static [Phase] {
-        &[
-            Phase::First,
-            Phase::FullTheme,
-            Phase::FullScroll,
-            Phase::Resize,
-            Phase::Tick,
-        ]
+        match self.size {
+            // Only the phases whose cost must not grow with the list.
+            ListSize::Rows20k => &[Phase::Move, Phase::MoveFlat, Phase::Reshape],
+            ListSize::Rows200 | ListSize::Rows2k => &[
+                Phase::First,
+                Phase::FullTheme,
+                Phase::FullScroll,
+                Phase::Resize,
+                Phase::Tick,
+                Phase::Move,
+                Phase::MoveFlat,
+                Phase::Reshape,
+            ],
+        }
     }
 }
 

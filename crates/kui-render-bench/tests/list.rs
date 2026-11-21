@@ -1,8 +1,10 @@
 //! The list scene's acceptance checks: its draws do not grow with
 //! its rows, the order ring takes 4 bytes per ordered instance, wgpu
 //! allocates the same at 200 and 2,000 rows, a scroll or a theme computes
-//! no footprint, layer or list, and the layered encode draws the per-run
-//! reference's picture. Needs the Metal adapter; never skipped.
+//! no footprint, layer or list, a crosshair move or a row reshape walks
+//! as few layering entries at 20,000 rows as at 200, and the layered
+//! encode draws the per-run reference's picture. Needs the Metal adapter;
+//! never skipped.
 
 use kui_render::{DeviceOptions, DeviceShared};
 use kui_render_bench::acceptance::{Pacing, PhaseReport, SceneRun};
@@ -16,8 +18,16 @@ static ALLOC: Counting = counters::counting();
 
 /// Each phase's fenced frames at `size`, on `shared`.
 fn reports(shared: &std::sync::Arc<DeviceShared>, size: ListSize) -> Vec<PhaseReport> {
+    reports_of(shared, size, ListScene::new(size).phases())
+}
+
+/// The fenced frames of `phases`, in order, on a new list of `size`.
+fn reports_of(
+    shared: &std::sync::Arc<DeviceShared>,
+    size: ListSize,
+    phases: &[Phase],
+) -> Vec<PhaseReport> {
     let scene = ListScene::new(size);
-    let phases = scene.phases();
     let mut run = SceneRun::with_grid(shared, Box::new(scene), 0);
     phases
         .iter()
@@ -47,16 +57,25 @@ fn list_draws_and_allocations_do_not_grow_with_rows() {
             large.draws <= 24 && small.draws <= 24 && large.draws.abs_diff(small.draws) <= 2,
             "draws grow with rows:{lines}"
         );
+        // The crosshair's two hairs, once a move phase added them.
+        let crosshair = matches!(large.phase, Phase::Move | Phase::MoveFlat | Phase::Reshape);
+        let hairs = 2 * u32::from(crosshair);
         assert_eq!(
             (large.instances, small.instances),
-            (12_120, 1_320),
+            (12_120 + hairs, 1_320 + hairs),
             "{lines}"
         );
-        assert_eq!(
-            large.wgpu_allocs_per_frame(),
-            small.wgpu_allocs_per_frame(),
-            "wgpu allocations per frame depend on the rows:{lines}"
-        );
+        // The crosshair runs where the scroll left each list: a hair that
+        // crosses a panel's edge there changes its layer and rebuilds the
+        // lists, which the other list may not do. New lists compare it
+        // (`a_move_or_a_reshape_walks_no_more_of_a_longer_list`).
+        if !crosshair {
+            assert_eq!(
+                large.wgpu_allocs_per_frame(),
+                small.wgpu_allocs_per_frame(),
+                "wgpu allocations per frame depend on the rows:{lines}"
+            );
+        }
         assert!(
             small.wgpu_allocs > 0,
             "the region guard counts wgpu's allocations"
@@ -104,26 +123,90 @@ fn list_draws_and_allocations_do_not_grow_with_rows() {
     }
 }
 
+/// The layering work of a phase's frames: footprints, offsets and
+/// entries walked.
+fn work(report: &PhaseReport) -> [u64; 3] {
+    [
+        report.footprint_writes,
+        report.layer_writes,
+        report.entries_walked,
+    ]
+}
+
+/// A crosshair move (its rows under the root, or inside the list's
+/// content) and a reshape of a row on screen, each run on a new list, do
+/// the same layering work, draws and wgpu allocations at 200 rows and at
+/// 20,000, with none of their own, and walk at most 16 entries a frame:
+/// what they cost follows what changed, not the list. The reshape computes
+/// its row's three footprints and the move its two hairs' (the positive
+/// control that each phase layers).
+#[test]
+fn a_move_or_a_reshape_walks_no_more_of_a_longer_list() {
+    let shared = DeviceShared::new(&DeviceOptions::default())
+        .unwrap_or_else(|error| panic!("{error}: the GPU tests need a Metal adapter"));
+    let phases = ListScene::new(ListSize::Rows20k).phases();
+    assert_eq!(phases, [Phase::Move, Phase::MoveFlat, Phase::Reshape]);
+    let (large, small) = (
+        reports_of(&shared, ListSize::Rows20k, phases),
+        reports_of(&shared, ListSize::Rows200, phases),
+    );
+    for (large, small) in large.iter().zip(&small) {
+        let lines = format!("\n{}\n{}", large.line(), small.line());
+        assert_eq!(large.phase, small.phase);
+        assert_eq!(work(large), work(small), "{lines}");
+        assert_eq!(
+            (large.draws, large.wgpu_allocs_per_frame()),
+            (small.draws, small.wgpu_allocs_per_frame()),
+            "{lines}"
+        );
+        for report in [large, small] {
+            assert_eq!(
+                (report.own_allocs, report.order_mismatches),
+                (0, 0),
+                "{}",
+                report.line()
+            );
+        }
+        let [footprints, layers, walked] = work(large).map(|n| n / u64::from(large.frames));
+        let least = if large.phase == Phase::Reshape { 3 } else { 2 };
+        assert!(
+            footprints >= least && layers >= least && walked <= 16,
+            "{lines}"
+        );
+    }
+}
+
 /// The list drawn with layered order lists equals the per-run reference
-/// (one draw per run), pixel for pixel, after each phase; the theme, the
-/// scroll and the resize each change the picture (the comparison sees a
-/// change).
+/// (one draw per run), pixel for pixel, after each phase, at 200, 2,000
+/// and 20,000 rows; the theme, the scroll, the resize, the moves and the
+/// reshape each change the picture (the comparison sees a change).
 #[cfg(feature = "metrics")]
 #[test]
 fn list_layered_equals_per_run() {
     let shared = DeviceShared::new(&DeviceOptions::default())
         .unwrap_or_else(|error| panic!("{error}: the GPU tests need a Metal adapter"));
-    for size in [ListSize::Rows200, ListSize::Rows2k] {
+    for size in [ListSize::Rows200, ListSize::Rows2k, ListSize::Rows20k] {
         let scene = ListScene::new(size);
         let (phases, runs) = (scene.phases(), 3 * scene.segments());
+        // The crosshair's two hairs, each one run, once a move phase added
+        // them.
+        let mut hairs = 0;
         let mut layered = SceneRun::with_grid(&shared, Box::new(scene.clone()), 0);
         let mut reference = SceneRun::with_grid(&shared, Box::new(scene), 0);
         reference.set_reference(true);
         let mut last = layered.pixels(&shared);
         for &phase in phases {
+            if matches!(phase, Phase::Move | Phase::MoveFlat) {
+                hairs = 2;
+            }
             for _ in 0..3 {
                 let (a, b) = (layered.frame(phase), reference.frame(phase));
-                assert!(a.draws <= 24 && b.draws == runs, "{} {}", a.draws, b.draws);
+                assert!(
+                    a.draws <= 24 && b.draws == runs + hairs,
+                    "{} {}",
+                    a.draws,
+                    b.draws
+                );
             }
             let (a, b) = (layered.pixels(&shared), reference.pixels(&shared));
             let differing =
@@ -135,7 +218,7 @@ fn list_layered_equals_per_run() {
                 size.rows(),
                 phase.name()
             );
-            if matches!(phase, Phase::FullTheme | Phase::FullScroll | Phase::Resize) {
+            if !matches!(phase, Phase::First | Phase::Tick) {
                 assert!(
                     differing(&a, &last) > 0,
                     "{} rows, phase {} changed nothing",

@@ -4,8 +4,9 @@
 //! Each is a scene of this crate drawn into kui-render's retained target on
 //! the GPU, headless, with no window and no frame loop: the grids ticking
 //! (100 single-record rewrites a frame), and the 2,000-row list scrolling
-//! (its encode with cached layers) and resizing (every footprint and layer
-//! computed again).
+//! (its encode with cached layers), resizing (every footprint and layer
+//! computed again), moving a crosshair and reshaping one row (layered from
+//! what changed).
 //!
 //! The grid workloads moved here from kui-ab with their names, frame counts
 //! and readings, so they outlive the old core. The host's and the state
@@ -29,7 +30,7 @@ const WARMUP: u64 = 60;
 const FRAMES: u64 = 240;
 
 /// The workloads: a name, its scene and the phase each frame runs.
-const RUNS: [(&str, MakeGrid, Phase); 4] = [
+const RUNS: [(&str, MakeGrid, Phase); 6] = [
     (
         "render/rrect_tick",
         || Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded)),
@@ -49,6 +50,16 @@ const RUNS: [(&str, MakeGrid, Phase); 4] = [
         "render/list_2k_resize",
         || Box::new(ListScene::new(ListSize::Rows2k)),
         Phase::Resize,
+    ),
+    (
+        "render/list_2k_move",
+        || Box::new(ListScene::new(ListSize::Rows2k)),
+        Phase::Move,
+    ),
+    (
+        "render/list_2k_reshape",
+        || Box::new(ListScene::new(ListSize::Rows2k)),
+        Phase::Reshape,
     ),
 ];
 
@@ -153,7 +164,9 @@ mod tests {
                 "render/rrect_tick",
                 "render/lines_tick",
                 "render/list_2k_scroll",
-                "render/list_2k_resize"
+                "render/list_2k_resize",
+                "render/list_2k_move",
+                "render/list_2k_reshape"
             ]
         );
         assert!(TOOL.advisory.is_empty());

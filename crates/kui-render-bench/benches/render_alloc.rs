@@ -5,7 +5,7 @@
 //! chart-grid lines), both ticking: 100 single-record rewrites a frame;
 //! and `render/list_2k_<phase>/<backend>/{own,wgpu}`, the 2,000-row list
 //! scene's phases (`first`, `full_theme`, `full_scroll`, `resize`,
-//! `tick`).
+//! `tick`, `move`, `move_flat`, `reshape`).
 //!
 //! Each row draws fenced frames (each after the last has completed, so
 //! every write is in place and the counts repeat exactly) and prints one
