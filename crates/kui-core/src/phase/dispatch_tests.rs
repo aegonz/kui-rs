@@ -28,6 +28,11 @@ pub(super) struct Pad {
     releases: bool,
     /// It takes the focus on a key and in a focus event's handler.
     pub(super) focuses: bool,
+    /// It captures on a drag's start.
+    pub(super) drags: bool,
+    /// When not empty, it handles only the events whose log line (after
+    /// its name) starts with this, and `handles` is passed over.
+    pub(super) only: &'static str,
     log: Log,
 }
 
@@ -37,6 +42,11 @@ fn short(event: &Event<'_>) -> String {
         Event::Down { at, .. } => format!("down {} {}", at.x, at.y),
         Event::Up { at, .. } => format!("up {} {}", at.x, at.y),
         Event::Wheel { at, delta, .. } => format!("wheel {} at {} {}", delta.y, at.x, at.y),
+        Event::Click { at, count, .. } => format!("click {} {} x{count}", at.x, at.y),
+        Event::DragStart { from, at, .. } => {
+            format!("drag {} {} to {} {}", from.x, from.y, at.x, at.y)
+        }
+        Event::LongPress { at, .. } => format!("long {} {}", at.x, at.y),
         Event::Enter => "enter".to_owned(),
         Event::Leave => "leave".to_owned(),
         Event::Cancel => "cancel".to_owned(),
@@ -79,6 +89,16 @@ impl Body for Pad {
             _ => format!("{} {}", self.name, short(event)),
         };
         self.log.lock().unwrap().push(line);
+        if self.drags && matches!(event, Event::DragStart { .. }) {
+            cx.capture();
+        }
+        if !self.only.is_empty() {
+            return if short(event).starts_with(self.only) {
+                Handled::Yes
+            } else {
+                Handled::No
+            };
+        }
         if self.focuses
             && matches!(
                 event,
@@ -177,6 +197,8 @@ impl Win {
             captures: how.captures,
             releases: how.releases,
             focuses: false,
+            drags: false,
+            only: "",
             log: Arc::clone(log),
         }
     }
@@ -295,7 +317,12 @@ fn a_hit_falls_through_a_border_without_pointer() {
     w.frame();
     assert_eq!(
         w.send(&[down(20.0, 20.0), up(20.0, 20.0)]),
-        ["button enter", "button down 10 10", "button up 10 10"]
+        [
+            "button enter",
+            "button down 10 10",
+            "button up 10 10",
+            "button click 10 10 x1"
+        ]
     );
     w.phases
         .lease()
@@ -317,7 +344,12 @@ fn a_pointer_panel_blocks_the_button_under_it() {
     w.frame();
     assert_eq!(
         w.send(&[down(20.0, 20.0), up(20.0, 20.0)]),
-        ["panel enter", "panel down 20 20", "panel up 20 20"]
+        [
+            "panel enter",
+            "panel down 20 20",
+            "panel up 20 20",
+            "panel click 20 20 x1"
+        ]
     );
     w.phases.lease().set_flags(panel, NodeFlags::NONE).unwrap();
     let log = w.send(&[down(20.0, 20.0)]);
@@ -460,7 +492,10 @@ fn a_captor_gets_moves_and_the_up_outside_its_rect() {
     );
     assert_eq!(w.phases.captor(), Some(knob));
     let tests = w.phases.visits().hit_tests();
-    assert_eq!(w.send(&[mv(420.0, 420.0)]), ["knob move 320 320"]);
+    assert_eq!(
+        w.send(&[mv(420.0, 420.0)]),
+        ["knob drag 10 10 to 320 320", "knob move 320 320"]
+    );
     assert_eq!(w.phases.visits().hit_tests(), tests, "no hit test");
     assert_eq!(
         w.send(&[up(420.0, 420.0)]),
@@ -659,7 +694,12 @@ fn a_captor_gets_the_wheel_and_can_release() {
     assert!(w.send(&[Input::Leave { stamp: stamp() }]).is_empty());
     assert_eq!(
         w.send(&[mv(420.0, 420.0)]),
-        ["knob move 320 320", "knob leave", "other enter"]
+        [
+            "knob drag 10 10 to 320 320",
+            "knob move 320 320",
+            "knob leave",
+            "other enter"
+        ]
     );
     assert_eq!(w.phases.captor(), None);
 }

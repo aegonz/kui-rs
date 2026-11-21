@@ -492,14 +492,18 @@ impl<T: Blit> UiCore<T> for CoreWindow {
     /// One frame while the renderer waits for a FULL delta, for at most
     /// [`RESYNC_ASKS`] frames in a row, or while the phases have work no
     /// wake asks for (a write deferred to the next frame, a lease's
-    /// marks, a hover handler's). The hover chain is kept here too, after
-    /// a frame with no present (a clean build) and after a flags change
-    /// that asks for no frame, so a still pointer does not wait for the
-    /// next input to leave what moved away.
+    /// marks, a hover handler's); else the first frame at the input's
+    /// next deadline (an armed long press, which that frame's dispatch
+    /// fires), or none. The hover chain is kept here too, after a frame
+    /// with no present (a clean build) and after a flags change that asks
+    /// for no frame, so a still pointer does not wait for the next input
+    /// to leave what moved away.
     fn next_wake(&mut self, now: Instant) -> ControlFlow {
         self.phases.rehover(now);
         if self.resync || self.phases.wants_frame() {
             ControlFlow::Continue
+        } else if let Some(at) = self.phases.next_deadline() {
+            ControlFlow::WaitUntil(at)
         } else {
             ControlFlow::Break
         }

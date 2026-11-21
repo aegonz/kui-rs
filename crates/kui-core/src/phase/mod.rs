@@ -1855,6 +1855,8 @@ mod dry_tests;
 #[cfg(all(test, not(loom)))]
 mod focus_tests;
 #[cfg(all(test, not(loom)))]
+mod gesture_tests;
+#[cfg(all(test, not(loom)))]
 mod hit_tests;
 #[cfg(all(test, not(loom)))]
 mod layout_tests;

@@ -173,6 +173,12 @@ impl NodeFlags {
     /// `OVERLAY` node (not a root) must not set it: it would be hit in
     /// sibling order, not draw order (a debug build stops at such a hit).
     pub const POINTER: Self = Self(1 << 3);
+    /// The node takes the gestures that wake the window on their own: a
+    /// press held under it arms a long press, whose deadline asks for a
+    /// frame. A press under no node with it arms nothing, so it wakes
+    /// nothing. It counts only on a `POINTER` node, the ones a press's
+    /// events reach.
+    pub const GESTURES: Self = Self(1 << 4);
 
     /// The bits `bits`.
     pub const fn from_bits(bits: u32) -> Self {
