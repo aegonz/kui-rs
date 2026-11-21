@@ -158,9 +158,30 @@ pub struct Run {
     pub pad: f32,
     /// Their kind.
     pub kind: KindId,
+    /// What every record of the run has in common ([`Run::SNAPPED_PLAIN`],
+    /// [`Run::WIDE`]), set by the recorder from the records it copies, so
+    /// the drawing thread never reads them. A run that extends another
+    /// keeps the bits both have.
+    pub flags: u8,
 }
 
 impl Run {
+    /// Every record is a plain quad (variant 0, no radii, a fill and an
+    /// inset border at most) with [`crate::flags::SNAP`] set. Under a row
+    /// of whole quarter turns such a quad's pixels lie inside its rect with
+    /// each corner snapped to whole device pixels, so two of them on one
+    /// row that share only an edge share no pixel (F-143).
+    pub const SNAPPED_PLAIN: u8 = 1 << 0;
+    /// With [`Run::SNAPPED_PLAIN`]: every record's rect spans at least
+    /// [`Run::WIDE_SPAN`] local units on each axis, so a run of several
+    /// records holds no hairline (a snapped quad under a device pixel
+    /// across keeps the pixel its centre lies in, which can lie outside
+    /// the run's snapped box).
+    pub const WIDE: u8 = 1 << 1;
+    /// The span, in local units, every record of a [`Run::WIDE`] run has on
+    /// each axis.
+    pub const WIDE_SPAN: f32 = 2.0;
+
     /// The run's length in bytes.
     pub const fn byte_len(&self) -> usize {
         self.count as usize * self.kind.record_size()
@@ -845,6 +866,7 @@ impl SegmentRecorder<'_> {
             row: record.row(),
             pad: record.device_pad(),
             kind: R::KIND,
+            flags: record.run_flags(),
         });
     }
 
@@ -857,10 +879,12 @@ impl SegmentRecorder<'_> {
             let row = records[start].row();
             let mut bounds = records[start].local_bounds();
             let mut pad = records[start].device_pad();
+            let mut flags = records[start].run_flags();
             let mut end = start + 1;
             while end < records.len() && records[end].row() == row {
                 bounds = union(bounds, records[end].local_bounds());
                 pad = pad.max(records[end].device_pad());
+                flags &= records[end].run_flags();
                 end += 1;
             }
             self.add_run(Run {
@@ -870,6 +894,7 @@ impl SegmentRecorder<'_> {
                 row,
                 pad,
                 kind: R::KIND,
+                flags,
             });
             start = end;
         }
@@ -947,6 +972,7 @@ impl SegmentRecorder<'_> {
             row,
             pad: pad.max(AA_PAD_PX),
             kind: R::KIND,
+            flags: 0,
         });
         Ok(())
     }
@@ -963,6 +989,7 @@ impl SegmentRecorder<'_> {
             last.count += run.count;
             last.bounds = union(last.bounds, run.bounds);
             last.pad = last.pad.max(run.pad);
+            last.flags &= run.flags;
         } else {
             delta.runs.push(run);
         }
@@ -1177,6 +1204,57 @@ mod tests {
         assert_eq!(
             (run.count, run.bounds, run.pad),
             (2, [0.0, 0.0, 30.0, 30.0], 6.0)
+        );
+    }
+
+    #[test]
+    fn a_run_keeps_the_flags_every_record_has() {
+        let snapped = |rect: [f32; 4]| {
+            QuadRec::new(rect, Paint::slot(1), RowIndex::ZERO).with_common_flags(flags::SNAP)
+        };
+        let wide = snapped([0.0, 0.0, 10.0, 4.0]);
+        let thin = snapped([0.0, 0.0, 10.0, 1.5]);
+        let both = Run::SNAPPED_PLAIN | Run::WIDE;
+        let flags_of = |push: &dyn Fn(&mut SegmentRecorder<'_>)| {
+            let mut delta = FrameDelta::new();
+            let mut segment = delta.begin_segment(header(0, 0, 0));
+            push(&mut segment);
+            segment.finish();
+            delta.runs().iter().map(|run| run.flags).collect::<Vec<_>>()
+        };
+        assert_eq!(flags_of(&|s| s.push(&[wide, wide])), [both]);
+        assert_eq!(flags_of(&|s| s.push(&[wide, thin])), [Run::SNAPPED_PLAIN]);
+        // One push at a time extends the run with the bits both have.
+        assert_eq!(
+            flags_of(&|s| {
+                s.push_one(&wide);
+                s.push_one(&thin);
+            }),
+            [Run::SNAPPED_PLAIN]
+        );
+        let rounded = wide.with_radii([1.0; 4]);
+        assert_eq!(flags_of(&|s| s.push(&[wide, rounded])), [0]);
+        // A line between them: three runs, the quads' own.
+        let line = LineRec::new([0.0; 2], [1.0; 2], 1.0, Paint::slot(2), RowIndex::ZERO);
+        assert_eq!(
+            flags_of(&|s| {
+                s.push_one(&wide);
+                s.push_one(&line);
+                s.push_one(&thin);
+            }),
+            [both, 0, Run::SNAPPED_PLAIN]
+        );
+        let glyph = crate::GlyphRec::new(
+            [0.0; 2],
+            crate::SlotRef::new(1, 1).expect("fits"),
+            Paint::slot(1),
+            RowIndex::ZERO,
+        );
+        assert_eq!(
+            flags_of(&|s| s
+                .push_with_bounds(&[glyph], [0.0, 0.0, 8.0, 8.0], 1.0)
+                .expect("one row")),
+            [0]
         );
     }
 
