@@ -601,6 +601,19 @@ pub enum WindowEvent {
         display: kui_frame::PaceDisplay,
     },
 
+    /// The window entered or left full screen. The window loop keeps the
+    /// display's drawable count while it is full screen, and drops it after
+    /// a rest only while it is not ([`crate::app::rest_drawables`]). Not
+    /// coalesced: rare, and the newest one is applied last.
+    ///
+    /// A loop starts windowed. A host that never sends this gets the drop
+    /// in full screen too, and on the direct-to-display path a burst's
+    /// first eight frames then wait for a flip each (F-166).
+    PresentationChanged {
+        /// The window's presentation now.
+        presentation: crate::window::placement::WindowPresentation,
+    },
+
     /// The window's background changed (`WindowHandle::set_background`).
     ///
     /// The main thread has already set the layer's colour; the window task
@@ -648,6 +661,7 @@ fn window_event_coalesce_key(event: &WindowEvent) -> Option<QueueCoalesceKey> {
         | WindowEvent::WheelSequence(_)
         | WindowEvent::Occluded { .. }
         | WindowEvent::DisplayChanged { .. }
+        | WindowEvent::PresentationChanged { .. }
         | WindowEvent::ThemeChanged { .. } => None,
     }
 }

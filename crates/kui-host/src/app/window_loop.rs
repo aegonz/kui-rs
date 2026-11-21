@@ -58,7 +58,11 @@
 //! wake nothing: the pacer times the frames. On the slots a tick wakes the
 //! loop only while its link runs. The layer holds the drawables the pacer
 //! wants on the display; a display move or a rate change (beyond the
-//! scheduler's T/1024 hold) resets the pacer's grid. The pacer's work
+//! scheduler's T/1024 hold) resets the pacer's grid. A window that is not
+//! full screen, on a display that wants three, holds two after a rest, for
+//! the burst's first eight frames ([`crate::app::rest_drawables`]: the drop
+//! is configured before the burst's first frame is planned, the rise
+//! straight after its eighth present call). The pacer's work
 //! estimate is the p95 of each frame's start to its readiness for the
 //! present call (after the submit and the GPU sentinel,
 //! [`Presentation::ready`]); it includes the acquire's
@@ -67,7 +71,9 @@
 //! that arrives alone is left out ([`WorkEstimate`]). Cost per frame over
 //! the slot path: one decide, one reading (a scan of eight slots), one p95
 //! update of a 64-sample window (two sorts of at most 64 integers on the
-//! stack); no lock, no allocation.
+//! stack), the rest check (an instant compare and a count); no lock, no
+//! allocation. Per rest on a display that wants three: two configures and
+//! one more clock read.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -81,11 +87,13 @@ use kui_frame::{
     SchedulerConfig, SchedulerEvent, SlotOutcome, StageCostJoin, SystemClock,
 };
 
+use super::rest_drawables::RestDrawables;
 use super::wake::{WakeReason, WakeSlot};
 use crate::event::{CoalescedWindowEventDrain, TryRecvError, WindowEvent, WindowEventRx};
 use crate::graphics::GpuCostSample;
 use crate::graphics::surface::{DrawablePresented, Presentation, SurfaceFrame, WindowSurface};
 use crate::input::InputEvent;
+use crate::window::placement::WindowPresentation;
 
 /// What a window shows, and how it answers its events: the UI core a
 /// [`WindowLoop`] drives. `T` is what a frame draws onto: the surface's
@@ -226,8 +234,10 @@ pub trait Present: Send + 'static {
     /// display sync off refuses later acquires ([`SlotOutcome::NotVsynced`]).
     fn resize(&mut self, width: u32, height: u32);
 
-    /// Configure again with the drawables the pacer wants on the window's
-    /// display, when it gets one or moves; refused as `resize` is.
+    /// Configure again with `drawables`: the pacer's count when the window
+    /// gets a display or moves, fewer after a rest and the count again
+    /// after the burst's eighth call, or the count on entering full screen
+    /// ([`crate::app::rest_drawables`]); refused as `resize` is.
     fn set_drawables(&mut self, drawables: u32) {
         let _ = drawables;
     }
@@ -352,6 +362,8 @@ where
     presented: PresentedTimes,
     /// Times every frame while it has a display (module doc).
     pacer: Pacer,
+    /// The layer's drawables across rests and full screen (F-142).
+    rest: RestDrawables,
     /// The pacer's work estimate: each paced frame's start to its
     /// readiness for the present call.
     work: WorkEstimate,
@@ -409,6 +421,7 @@ where
             cost_join: StageCostJoin::new(),
             presented: PresentedTimes::new(),
             pacer: Pacer::new(),
+            rest: RestDrawables::new(),
             work: WorkEstimate::new(PACED_WORK_SEED),
             #[cfg(feature = "metrics")]
             timings: None,
@@ -547,6 +560,17 @@ where
             self.wait(Some(due));
             return Iteration::Park;
         }
+        // After a rest the layer takes fewer drawables (F-142). It is
+        // configured before the frame is planned, on a clock read after it:
+        // the configure's time is in no frame's lead, nor in the acquire
+        // wait that pacing rule 7 reads as a held drawable.
+        let now = match self.rest.before_frame(now) {
+            Some(drawables) => {
+                self.presenter.set_drawables(drawables);
+                self.clock.now()
+            }
+            None => now,
+        };
         let work = self.work.p95();
         let work_ns = u64::try_from(work.as_nanos()).unwrap_or(u64::MAX);
         match self.pacer.decide(stamp_ns(now), work_ns) {
@@ -629,6 +653,8 @@ where
         }
         let drawables = self.pacer.follow(display);
         self.presenter.set_drawables(drawables);
+        self.rest
+            .follow(drawables, Duration::from_nanos(display.period_ns));
         if display.period_ns > 0 {
             let period = Duration::from_nanos(display.period_ns);
             self.scheduler.observe(SchedulerEvent::Period(period));
@@ -733,6 +759,12 @@ where
                 }
             }
             WindowEvent::DisplayChanged { display } => self.follow(*display),
+            WindowEvent::PresentationChanged { presentation } => {
+                let full_screen = *presentation == WindowPresentation::Fullscreen;
+                if let Some(drawables) = self.rest.set_full_screen(full_screen) {
+                    self.presenter.set_drawables(drawables);
+                }
+            }
             WindowEvent::Input(input) => {
                 match input {
                     InputEvent::WindowFocusGained { .. } => self.set_key(true),
@@ -917,11 +949,13 @@ where
         record.set_stamp(FrameStage::PresentCalled, presentation.present_called);
         record.outcome = FrameOutcome::Submitted;
         record.set_presented_lower_bound();
+        let mut rise = None;
         if pace.is_some() {
             self.pacer
                 .on_present_called(frame_id, stamp_ns(presentation.present_called));
             self.work
                 .record(presentation.ready.saturating_duration_since(now));
+            rise = self.rest.called(presentation.present_called);
         }
         // A present succeeded: the screen is current, so a retry still owed
         // is moot and the failure run is over (H-3).
@@ -965,6 +999,12 @@ where
         #[cfg(feature = "metrics")]
         if let Some(timings) = &self.timings {
             timings.commit_frame(record);
+        }
+        // The burst's eighth present call: the display's drawables come
+        // back, after the call and before the next frame is planned (no
+        // drawable is held here).
+        if let Some(drawables) = rise {
+            self.presenter.set_drawables(drawables);
         }
     }
 
@@ -1613,14 +1653,18 @@ mod tests {
     /// A paced frame's present call is held to its instant: the clock moves
     /// there, after `sentinel` (the GPU sentinel's commit, before the hold).
     /// `calls` holds each present's instant, `drawables` each count the
-    /// loop configured, `leads` each paced frame's start to its call and its
-    /// own work (start to ready; the steps before the submit take no time).
+    /// loop configured (each configure takes `configure`, and `configured`
+    /// holds how many presents came before it), `leads` each paced frame's
+    /// start to its call and its own work (start to ready; the steps before
+    /// the submit take no time).
     struct FakePresenter {
         clock: Arc<ManualClock>,
         next_drawable: u64,
         fail: Vec<SlotOutcome>,
         slow_acquires: u32,
         sentinel: Duration,
+        configure: Duration,
+        configured: Vec<usize>,
         leads: Vec<(Duration, Duration)>,
         presented: Vec<u64>,
         readings: Vec<DrawablePresented>,
@@ -1680,6 +1724,8 @@ mod tests {
 
         fn set_drawables(&mut self, drawables: u32) {
             self.drawables.push(drawables);
+            self.configured.push(self.presented.len());
+            self.clock.advance(self.configure);
         }
 
         fn frame_latency(&self) -> u32 {
@@ -1736,6 +1782,8 @@ mod tests {
                         fail: Vec::new(),
                         slow_acquires: 0,
                         sentinel: Duration::ZERO,
+                        configure: Duration::ZERO,
+                        configured: Vec::new(),
                         leads: Vec::new(),
                         presented: Vec::new(),
                         readings: Vec::new(),
@@ -2070,6 +2118,118 @@ mod tests {
             "the host's record reads the moved target"
         );
         assert_eq!(rig.window_loop.pacer.counts().acquire_moves, 2);
+    }
+
+    /// Longer than any gap the pacer's grid bridges: a rest.
+    const REST_GAP: Duration = Duration::from_secs(2);
+
+    /// `n` paced frames from pointer position `from`.
+    fn paced_frames(rig: &mut Rig, from: u8, n: u8) {
+        for x in from..from + n {
+            rig.paced_frame(f32::from(x));
+        }
+    }
+
+    /// After a rest the DELL's layer (three drawables) holds two, configured
+    /// before the burst's first frame, and three again straight after the
+    /// burst's eighth present call, so its ninth frame is the first acquired
+    /// with three (F-142). The LG, which wants two, never moves.
+    #[test]
+    fn after_a_rest_the_dells_layer_holds_two_for_the_bursts_first_eight_frames() {
+        let mut rig = Rig::paced(DELL);
+        rig.settle();
+        paced_frames(&mut rig, 0, 12);
+        assert_eq!(rig.window_loop.presenter.drawables, [3], "no rest yet");
+        for _ in 0..2 {
+            rig.clock.advance(REST_GAP);
+            let before = rig.presented().len();
+            let configured = rig.window_loop.presenter.drawables.len();
+            paced_frames(&mut rig, 0, 20);
+            let presenter = &rig.window_loop.presenter;
+            assert_eq!(presenter.drawables[configured..], [2, 3]);
+            assert_eq!(
+                presenter.configured[configured..],
+                [before, before + 8],
+                "before the burst's first present, straight after its eighth"
+            );
+        }
+
+        let mut rig = Rig::paced(LG);
+        rig.settle();
+        for _ in 0..3 {
+            paced_frames(&mut rig, 0, 12);
+            rig.clock.advance(REST_GAP);
+        }
+        assert_eq!(rig.window_loop.presenter.drawables, [2]);
+    }
+
+    /// A full-screen window keeps its display's drawables (F-166: on the
+    /// direct path two wait for every flip): entering full screen at two
+    /// configures three at once, and no rest drops them while it lasts.
+    /// Back in a window, leaving configures nothing and the next rest drops.
+    #[test]
+    fn a_full_screen_window_keeps_its_displays_drawables() {
+        let mut rig = Rig::paced(DELL);
+        rig.settle();
+        rig.clock.advance(REST_GAP);
+        paced_frames(&mut rig, 0, 3);
+        assert_eq!(rig.window_loop.presenter.drawables, [3, 2]);
+        let presentation = |presentation| WindowEvent::PresentationChanged { presentation };
+        rig.events
+            .send(presentation(WindowPresentation::Fullscreen))
+            .expect("queued");
+        rig.settle();
+        assert_eq!(rig.window_loop.presenter.drawables, [3, 2, 3], "at once");
+        paced_frames(&mut rig, 0, 10);
+        rig.clock.advance(REST_GAP);
+        paced_frames(&mut rig, 0, 10);
+        assert_eq!(
+            rig.window_loop.presenter.drawables,
+            [3, 2, 3],
+            "no rest in full screen drops them"
+        );
+        rig.events
+            .send(presentation(WindowPresentation::Windowed))
+            .expect("queued");
+        rig.settle();
+        assert_eq!(rig.window_loop.presenter.drawables.len(), 3, "leaving");
+        rig.clock.advance(REST_GAP);
+        paced_frames(&mut rig, 0, 10);
+        assert_eq!(rig.window_loop.presenter.drawables, [3, 2, 3, 2, 3]);
+    }
+
+    /// The drop's configure, however slow (wgpu's waits for the GPU work
+    /// already submitted), is in no frame's lead or acquire wait: the
+    /// burst's first frame is planned on a clock read after it, so the
+    /// pacer neither moves it as a frame whose drawable was held (pacing
+    /// rule 7) nor plans it again, and its present call is made at its
+    /// instant. The plan itself starts the configure's time later.
+    #[test]
+    fn a_slow_drop_neither_moves_nor_delays_the_bursts_first_frame() {
+        let mut rig = Rig::paced(DELL);
+        rig.settle();
+        paced_frames(&mut rig, 0, 3);
+        rig.window_loop.presenter.configure = Duration::from_millis(10);
+        rig.clock.advance(REST_GAP);
+        let counts = rig.window_loop.pacer.counts();
+        let pace = rig.paced_frame(0.0);
+        assert_eq!(rig.window_loop.presenter.drawables, [3, 2]);
+        assert_eq!(rig.window_loop.core().replanned(), 0, "not moved");
+        let after = rig.window_loop.pacer.counts();
+        assert_eq!(
+            (after.acquire_moves, after.acquire_overruns, after.replans),
+            (
+                counts.acquire_moves,
+                counts.acquire_overruns,
+                counts.replans
+            ),
+            "not moved, not overrun, not planned again"
+        );
+        assert_eq!(
+            rig.window_loop.presenter.calls.last(),
+            Some(&Some(at(pace.call_ns)))
+        );
+        assert_eq!(rig.clock.now(), at(pace.call_ns), "called at its instant");
     }
 
     /// The pacer's work estimate is each frame's start to its readiness for
