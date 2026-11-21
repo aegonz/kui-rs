@@ -14,7 +14,9 @@
 //! - [`phase`]: the lanes, read edges and phase contexts, and the phase
 //!   runner a window's frame is;
 //! - [`layout`]: layout's units, sizes and constraints on the device
-//!   grid.
+//!   grid;
+//! - [`input`]: the input vocabulary and the queue that coalesces it
+//!   until the phases dispatch it (S9a).
 
 // The frames of the timing check's `core/` workloads, which base's copy of
 // the tool calls on head's crate (not API).
@@ -24,6 +26,7 @@ pub mod ab;
 pub mod cells;
 pub mod handle;
 pub mod inbox;
+pub mod input;
 pub mod layout;
 pub mod node;
 #[cfg(not(all(test, loom)))]

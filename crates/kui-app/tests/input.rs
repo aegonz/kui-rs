@@ -1,0 +1,508 @@
+//! Input through a kui-core window: the host's events translated and
+//! coalesced, dispatched at the produce point, the paced park, the
+//! occluded rules, the hover re-test after the present, and the
+//! allocation floor of a steady move frame.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use kui_app::testing::{Env, Harness};
+use kui_app::{CoreWindow, Viewport};
+use kui_core::cells::Local;
+use kui_core::input::{Event, Handled, Input, PendingMutant, Point, Stamp, WheelPhase};
+use kui_core::layout::Size;
+use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind};
+use kui_core::phase::lane::{self, Paint};
+use kui_core::phase::{Body, Config, EventCx, MeasureCx, PLACE, PaintCx, PlaceCx, Rd, StateId};
+use kui_core::slots::At;
+use kui_counters::alloc::Counting;
+use kui_frame::{ControlFlow, FrameInfo, FrameKind, LatchPoint, Produce, SlotIndex};
+use kui_host::app::wake::WakeSlot;
+use kui_host::app::window_loop::{FrameContext, UiCore};
+use kui_host::event::WindowEvent;
+use kui_host::input::{
+    EventTimestamp, InputEvent, Key, KeyboardEvent, Modifiers, MouseButton, NamedKey, PhysicalKey,
+};
+
+#[global_allocator]
+static ALLOC: Counting = Counting::untagged();
+
+type Log = Arc<Mutex<Vec<String>>>;
+
+/// What the board writes: the pointer's last position and the wheel's sum.
+struct Spot {
+    at: Local<(f32, f32)>,
+    wheel: Local<f32>,
+}
+
+/// The root: it takes the pointer and keys. A move writes the spot it
+/// reads in Paint, a wheel adds to the sum; it logs every event when it
+/// has a log, captures on a down when asked, and allocates in every
+/// handler when planted to. Its one child sits at `kid`.
+struct Board {
+    st: Option<StateId<Spot>>,
+    log: Option<Log>,
+    captures: bool,
+    allocates: bool,
+    kid: [f32; 2],
+    painted: (f32, f32),
+}
+
+impl Board {
+    const fn new() -> Self {
+        Self {
+            st: None,
+            log: None,
+            captures: false,
+            allocates: false,
+            kid: [0.0; 2],
+            painted: (0.0, 0.0),
+        }
+    }
+}
+
+fn short(event: &Event<'_>) -> String {
+    match *event {
+        Event::Move { at } => format!("move {} {}", at.x, at.y),
+        Event::Down { at, .. } => format!("down {} {}", at.x, at.y),
+        Event::Up { at, .. } => format!("up {} {}", at.x, at.y),
+        Event::Wheel { delta, .. } => format!("wheel {}", delta.y),
+        Event::Enter => "enter".to_owned(),
+        Event::Leave => "leave".to_owned(),
+        Event::Cancel => "cancel".to_owned(),
+        Event::Key { key, text, .. } => format!("key {key:?} {text:?}"),
+    }
+}
+
+impl Body for Board {
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        if let Some(child) = cx.first_child() {
+            cx.place(child, self.kid[0], self.kid[1]);
+        }
+    }
+
+    fn paint(&mut self, rd: &Rd<'_, Paint>, _cx: &mut PaintCx<'_>) {
+        if let Some(st) = self.st {
+            self.painted = *rd.local(&rd.state(st).at);
+        }
+    }
+
+    fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        if let Some(log) = &self.log {
+            log.lock().unwrap().push(format!("board {}", short(event)));
+        }
+        if self.allocates {
+            drop(std::hint::black_box(Box::new(0_u64)));
+        }
+        let st = self.st.expect("the spot");
+        match *event {
+            Event::Move { at } => {
+                cx.update(st, |spot, marks| spot.at.set(marks, (at.x, at.y)));
+            }
+            Event::Wheel { delta, .. } => {
+                cx.update(st, |spot, marks| {
+                    spot.wheel.edit(marks, |sum| *sum += delta.y)
+                });
+            }
+            Event::Down { .. } if self.captures => cx.capture(),
+            _ => {}
+        }
+        Handled::Yes
+    }
+}
+
+/// A child that takes the pointer and logs its events.
+struct Chip {
+    log: Log,
+}
+
+impl Body for Chip {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
+        Size::new(50.0, 50.0)
+    }
+
+    fn event(&mut self, _cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("chip {}", short(event)));
+        Handled::No
+    }
+}
+
+const POINTER_KEYS: NodeFlags =
+    NodeFlags::from_bits(NodeFlags::POINTER.bits() | NodeFlags::KEYS.bits());
+
+/// Give `board` (the root) its spot and its flags, through `lease`.
+fn setup(lease: &mut kui_core::phase::Lease<'_>, log: Option<&Log>) -> StateId<Spot> {
+    let root = lease.root();
+    let st = lease.insert_state(|cx| Spot {
+        at: cx.local((0.0, 0.0)),
+        wheel: cx.local(0.0),
+    });
+    let board = lease.body_mut::<Board>(root).expect("the board");
+    board.st = Some(st);
+    board.log = log.cloned();
+    lease.set_flags(root, POINTER_KEYS).unwrap();
+    lease.dirty(root, LaneBits::from_bits(0b1_1111));
+    st
+}
+
+fn timestamp(at: Instant) -> EventTimestamp {
+    EventTimestamp::new(at, at, 0)
+}
+
+fn moved(x: f32, y: f32, at: Instant) -> WindowEvent {
+    WindowEvent::Input(InputEvent::MouseMoved {
+        x,
+        y,
+        timestamp: timestamp(at),
+    })
+}
+
+fn button(pressed: bool, x: f32, y: f32, at: Instant) -> WindowEvent {
+    WindowEvent::Input(InputEvent::MouseButton {
+        button: MouseButton::Left,
+        pressed,
+        modifiers: Modifiers::default(),
+        x,
+        y,
+        timestamp: timestamp(at),
+    })
+}
+
+fn key(text: &str, at: Instant) -> WindowEvent {
+    WindowEvent::Input(InputEvent::Keyboard {
+        event: KeyboardEvent::Pressed {
+            key: Key::Named(NamedKey::Enter),
+            physical_key: PhysicalKey::Unidentified,
+            modifiers: Modifiers::default(),
+            repeat: false,
+            text: Some(text.to_owned()),
+        },
+        timestamp: timestamp(at),
+    })
+}
+
+/// A window core driven by hand, as the loop drives it, with no display:
+/// what the harness cannot show (it never parks between events).
+struct Core {
+    core: CoreWindow,
+    now: Instant,
+    frames: u64,
+}
+
+impl Core {
+    fn new(log: Option<&Log>) -> Self {
+        let viewport = Viewport {
+            width: 800,
+            height: 600,
+            scale: 1.0,
+        };
+        let mut core = CoreWindow::new(
+            viewport,
+            &WakeSlot::new(),
+            Config::default(),
+            Board::new(),
+            None,
+        );
+        setup(&mut core.lease(), log);
+        let mut core = Self {
+            core,
+            now: Instant::now(),
+            frames: 0,
+        };
+        core.build();
+        core
+    }
+
+    fn event(&mut self, event: &WindowEvent) {
+        self.now += Duration::from_millis(1);
+        UiCore::<()>::event(&mut self.core, event, self.now);
+    }
+
+    fn next_wake(&mut self) -> ControlFlow {
+        UiCore::<()>::next_wake(&mut self.core, self.now)
+    }
+
+    fn build(&mut self) -> bool {
+        self.frames += 1;
+        let period = Duration::from_nanos(8_333_333);
+        let now = self.now;
+        let frame = FrameContext {
+            frame_id: self.frames,
+            produce: Produce {
+                info: FrameInfo {
+                    slot: SlotIndex(self.frames),
+                    begin: now,
+                    now,
+                    target: now + period,
+                    deadline: now + period,
+                    period,
+                    native_period: period,
+                    kind: FrameKind::Input,
+                },
+                budget: period,
+                latch: LatchPoint {
+                    at: now,
+                    estimate: Duration::ZERO,
+                    reserve: Duration::ZERO,
+                },
+            },
+            pace: None,
+        };
+        UiCore::<()>::build(&mut self.core, &frame)
+    }
+
+    fn dispatches(&self) -> u64 {
+        self.core.visits().dispatches()
+    }
+
+    fn painted(&self) -> (f32, f32) {
+        self.core.body::<Board>(self.core.root()).unwrap().painted
+    }
+}
+
+/// Eight moves over three loop iterations (the host folds moves only
+/// within one) give one dispatch at the frame, at the newest position.
+/// Control: a queue that never coalesces dispatches all eight.
+#[test]
+fn eight_moves_over_three_iterations_give_one_dispatch() {
+    for (planted, dispatches) in [(false, 1), (true, 8)] {
+        let mut core = Core::new(None);
+        if planted {
+            core.core.pending_mut().plant(PendingMutant::NeverCoalesce);
+        }
+        let before = core.dispatches();
+        for (iteration, moves) in [3, 3, 2].into_iter().enumerate() {
+            for k in 0..moves {
+                let x = (iteration * 3 + k) as f32 * 10.0;
+                core.event(&moved(x, 5.0, core.now));
+            }
+            assert_eq!(core.next_wake(), ControlFlow::Break, "the input waits");
+        }
+        assert!(core.build(), "the moves' frame shows");
+        assert_eq!(core.dispatches() - before, dispatches, "planted: {planted}");
+        assert_eq!(core.painted(), (70.0, 5.0));
+    }
+}
+
+/// The paced park: input that arrives while the loop waits for its
+/// produce point asks for no frame of its own, and the frame dispatches
+/// it all.
+#[test]
+fn the_paced_park_keeps_input_for_the_produce_point() {
+    let mut core = Core::new(None);
+    let before = core.dispatches();
+    core.event(&moved(10.0, 10.0, core.now));
+    core.event(&button(true, 10.0, 10.0, core.now));
+    assert_eq!(core.next_wake(), ControlFlow::Break);
+    core.event(&moved(30.0, 30.0, core.now));
+    assert_eq!(
+        core.dispatches(),
+        before,
+        "nothing before the produce point"
+    );
+    assert!(core.build());
+    assert_eq!(core.dispatches() - before, 3, "move, down, move");
+    assert_eq!(core.painted(), (30.0, 30.0));
+}
+
+/// A wheel and moves interleaved in one span give one move and one wheel
+/// sum (pushed into the queue directly: the wheel's translation comes
+/// later).
+#[test]
+fn an_interleaved_wheel_and_move_give_one_and_one() {
+    let mut core = Core::new(None);
+    let before = core.dispatches();
+    let stamp = Stamp::at(core.now);
+    for k in 0..4 {
+        let pending = core.core.pending_mut();
+        pending.push(Input::Move {
+            at: Point::new(k as f32, 1.0),
+            stamp,
+        });
+        pending.push(Input::Wheel {
+            delta: Point::new(0.0, 2.0),
+            phase: WheelPhase::None,
+            stamp,
+        });
+    }
+    core.build();
+    assert_eq!(core.dispatches() - before, 2);
+    let st = core
+        .core
+        .body::<Board>(core.core.root())
+        .unwrap()
+        .st
+        .unwrap();
+    let lease = core.core.lease();
+    assert_eq!(*lease.state(st).unwrap().wheel.get(&lease), 8.0);
+    assert_eq!(core.painted(), (3.0, 1.0));
+}
+
+/// While covered the loop builds no frame, so input is dispatched as it
+/// arrives: a key, the cover, a key, and both reached the board before any
+/// frame; the cover cancels a held capture. A window made covered
+/// dispatches at once too.
+#[test]
+fn occluded_input_is_dispatched_as_it_arrives() {
+    let log = Log::default();
+    let mut core = Core::new(Some(&log));
+    let root = core.core.root();
+    core.core.lease().body_mut::<Board>(root).unwrap().captures = true;
+    let builds = core.core.builds();
+    log.lock().unwrap().clear();
+    core.event(&button(true, 10.0, 10.0, core.now));
+    core.event(&key("a", core.now));
+    assert!(log.lock().unwrap().is_empty(), "waits for the frame");
+    core.event(&WindowEvent::Occluded { occluded: true });
+    core.event(&key("b", core.now));
+    assert_eq!(
+        *log.lock().unwrap(),
+        [
+            "board enter",
+            "board down 10 10",
+            r#"board key Named(Enter) "a""#,
+            "board cancel",
+            r#"board key Named(Enter) "b""#,
+        ]
+    );
+    assert_eq!(core.core.builds(), builds, "no frame was built");
+    assert_eq!(core.core.phases().captor(), None);
+
+    let covered = Log::default();
+    let viewport = core.core.viewport();
+    let mut window = CoreWindow::new(
+        viewport,
+        &WakeSlot::new(),
+        Config::default(),
+        Board::new(),
+        None,
+    )
+    .with_occluded(true);
+    setup(&mut window.lease(), Some(&covered));
+    UiCore::<()>::event(&mut window, &key("c", core.now), core.now);
+    assert_eq!(*covered.lock().unwrap(), [r#"board key Named(Enter) "c""#]);
+}
+
+/// The host's pointer, key and focus events reach the bodies through the
+/// loop: translated, then dispatched at the frame.
+#[test]
+fn the_host_events_reach_the_board() {
+    let log = Log::default();
+    let mut harness = Harness::new(Env::PANEL, Board::new());
+    harness.edit(|lease| setup(lease, Some(&log)));
+    harness.steps(4);
+    let now = harness.now();
+    harness.pointer_move(100.0, 50.0);
+    harness.pointer_button(true, 100.0, 50.0);
+    harness.send(WindowEvent::Input(InputEvent::PointerCaptureLost {
+        timestamp: timestamp(now),
+    }));
+    harness.pointer_button(false, 100.0, 50.0);
+    harness.send(key("x", now));
+    harness.send(WindowEvent::Input(InputEvent::MouseLeft {
+        timestamp: timestamp(now),
+    }));
+    harness.send(WindowEvent::Input(InputEvent::WindowFocusLost {
+        timestamp: timestamp(now),
+    }));
+    let step = harness.steps(2);
+    assert_eq!(
+        *log.lock().unwrap(),
+        [
+            "board enter",
+            "board move 100 50",
+            "board down 100 50",
+            "board cancel",
+            r#"board key Named(Enter) "x""#,
+            "board leave",
+        ],
+        "the up after the cancel is swallowed"
+    );
+    assert_eq!(step.visits.dispatches(), 7);
+    assert_eq!(
+        harness.body::<Board>(harness.root()).unwrap().painted,
+        (100.0, 50.0)
+    );
+}
+
+/// After a frame that moved the node under the pointer, the hover is
+/// re-tested after its present: the chip hears Leave with no input.
+#[test]
+fn a_layout_move_re_tests_the_hover_after_the_present() {
+    let log = Log::default();
+    let mut harness = Harness::new(Env::PANEL, Board::new());
+    let chip = harness.edit(|lease| {
+        setup(lease, None);
+        let spec = MountSpec {
+            flags: NodeFlags::POINTER,
+            ..MountSpec::new(NodeKind::new(1))
+        };
+        let root = lease.root();
+        lease
+            .mount(
+                Some(root),
+                At::End,
+                spec,
+                Chip {
+                    log: Arc::clone(&log),
+                },
+            )
+            .unwrap()
+    });
+    harness.steps(4);
+    harness.pointer_move(10.0, 10.0);
+    harness.steps(2);
+    assert_eq!(*log.lock().unwrap(), ["chip enter", "chip move 10 10"]);
+    let root = harness.root();
+    harness.edit_body::<Board, _>(root, LaneBits::from_bits(1 << PLACE), |board| {
+        board.kid = [200.0, 200.0];
+    });
+    let step = harness.steps(3);
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["chip enter", "chip move 10 10", "chip leave"]
+    );
+    assert_eq!(step.visits.dispatches(), 0, "no input");
+    assert_eq!(step.visits.hit_tests(), 1, "one re-test");
+    assert_eq!(harness.core().phases().rect(chip).unwrap()[0], 200.0);
+}
+
+/// A steady stream of moves, one a frame, allocates nothing: the queue,
+/// the hit test, the chain and the handler's write all reuse what they
+/// hold.
+#[test]
+fn a_steady_move_frame_allocates_nothing() {
+    let mut harness = Harness::new(Env::PANEL, Board::new());
+    harness.edit(|lease| setup(lease, None));
+    harness.steps(4);
+    let mut x = 0.0;
+    harness.assert_no_allocs(64, |harness| {
+        x += 1.0;
+        harness.pointer_move(x, 7.0);
+    });
+    assert_eq!(
+        harness.body::<Board>(harness.root()).unwrap().painted,
+        (x, 7.0)
+    );
+}
+
+/// Control: a handler that allocates fails the floor.
+#[test]
+#[should_panic(expected = "times on the app side")]
+fn an_allocating_handler_fails_the_floor() {
+    let mut harness = Harness::new(Env::PANEL, Board::new());
+    harness.edit(|lease| {
+        setup(lease, None);
+        let root = lease.root();
+        lease.body_mut::<Board>(root).unwrap().allocates = true;
+    });
+    harness.steps(4);
+    let mut x = 0.0;
+    harness.assert_no_allocs(16, |harness| {
+        x += 1.0;
+        harness.pointer_move(x, 7.0);
+    });
+}

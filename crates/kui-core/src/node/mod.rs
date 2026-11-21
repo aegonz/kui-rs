@@ -34,7 +34,9 @@
 //! [`NodeTable::ancestors`] to each node with [`NodeFlags::KEYS`] until one
 //! handles it; focus traversal visits the focusable nodes in tree order
 //! ([`NodeTable::preorder`]). A focused node's id goes stale when it is
-//! unmounted, so whoever keeps the focus sees it.
+//! unmounted, so whoever keeps the focus sees it. A node that takes
+//! pointer input has [`NodeFlags::POINTER`] (the hit rule is in
+//! `crate::phase`'s dispatch).
 //!
 //! **Rows and records.** A node owns up to [`MAX_NODE_ROWS`] property rows
 //! (its transforms, scrolls, opacity and parameters), recycled with their
@@ -163,6 +165,14 @@ impl NodeFlags {
     /// The node is in the overlay band: its Paint and Props demand is the
     /// overlay class.
     pub const OVERLAY: Self = Self(1 << 2);
+    /// The node takes pointer input: a hit inside its rect stops at it or
+    /// in its subtree, whether or not it handles the event, so what lies
+    /// under it gets nothing. Every body that paints an opaque surface over
+    /// other content sets it. A node without it passes the hit to its
+    /// subtree and then to the sibling below. A node nested under an
+    /// `OVERLAY` node (not a root) must not set it: it would be hit in
+    /// sibling order, not draw order (a debug build stops at such a hit).
+    pub const POINTER: Self = Self(1 << 3);
 
     /// The bits `bits`.
     pub const fn from_bits(bits: u32) -> Self {

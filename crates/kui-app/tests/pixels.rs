@@ -1,12 +1,14 @@
-//! The harness's pixels at the panel's size, judged by kui-oracle, and a
-//! drawing window's allocation floor. Needs a Metal adapter: no adapter is
-//! a failure.
+//! The harness's pixels at the panel's size, judged by kui-oracle, a
+//! click's frame, and a drawing window's allocation floor. Needs a Metal
+//! adapter: no adapter is a failure.
 
 use image::RgbaImage;
 use kui_app::RESYNC_ASKS;
 use kui_app::testing::{Env, Harness};
-use kui_core::node::LaneBits;
-use kui_core::phase::{self, Body, PaintCx, Rd, lane};
+use kui_core::cells::Local;
+use kui_core::input::{Event, Handled};
+use kui_core::node::{LaneBits, NodeFlags};
+use kui_core::phase::{self, Body, EventCx, PaintCx, Rd, StateId, lane};
 use kui_counters::alloc::Counting;
 use kui_oracle::{Item, OracleTolerance, Scene};
 use kui_records::{
@@ -21,6 +23,14 @@ static ALLOC: Counting = Counting::tagged(current_index);
 
 const TILES: usize = 4;
 
+/// The tile a click chose (`u32::MAX`: none).
+struct Clicked {
+    tile: Local<u32>,
+}
+
+/// A clicked tile's colour.
+const CLICKED: Color = Color::rgb(250, 250, 250);
+
 /// Four flat tiles on the point grid, one segment each, under a root row
 /// that scales by the window's scale. A full frame writes everything; a
 /// later one rewrites the tiles whose colour changed.
@@ -34,6 +44,9 @@ struct Tiles {
     fulls: u32,
     /// The window's scale.
     scale: f32,
+    /// The click's cell: a down on a tile writes it, and Paint colours
+    /// that tile [`CLICKED`].
+    clicked: Option<StateId<Clicked>>,
 }
 
 impl Tiles {
@@ -49,6 +62,7 @@ impl Tiles {
             overflows: 0,
             fulls: 0,
             scale: Env::PANEL.viewport.scale,
+            clicked: None,
         }
     }
 
@@ -84,7 +98,13 @@ fn root_row(scale: f32) -> RowLocal {
 }
 
 impl Body for Tiles {
-    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        if let Some(st) = self.clicked {
+            let tile = *rd.local(&rd.state(st).tile) as usize;
+            if tile < TILES {
+                self.colors[tile] = CLICKED;
+            }
+        }
         let full = cx.full();
         let delta = cx.delta();
         if full {
@@ -102,6 +122,21 @@ impl Body for Tiles {
                 self.drawn[index] = Some(self.colors[index]);
             }
         }
+    }
+
+    /// A down on a tile writes the click's cell.
+    fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        let (Event::Down { at, .. }, Some(st)) = (*event, self.clicked) else {
+            return Handled::No;
+        };
+        let Some(tile) = (0..TILES).find(|&index| {
+            let [left, top, right, bottom] = Self::rect(index);
+            (left..right).contains(&at.x) && (top..bottom).contains(&at.y)
+        }) else {
+            return Handled::No;
+        };
+        cx.update(st, |clicked, marks| clicked.tile.set(marks, tile as u32));
+        Handled::Yes
     }
 }
 
@@ -196,6 +231,53 @@ fn a_resync_that_never_settles_stops_asking() {
     let step = harness.steps(30);
     assert_eq!(step.builds, 1 + u64::from(RESYNC_ASKS), "{step:?}");
     assert_eq!(harness.steps(30).builds, 0, "then nothing");
+}
+
+/// A click's handler writes a cell, and the click's own frame paints its
+/// tile: that frame's records and pixels change, as the oracle draws them.
+/// Control: a root without `POINTER` takes no click, and the frame shows
+/// nothing.
+#[test]
+fn a_click_changes_the_frames_records_and_pixels() {
+    for takes in [false, true] {
+        let mut harness = Harness::new(Env::PANEL.with_pixels(), Tiles::new());
+        let root = harness.root();
+        harness.edit(|lease| {
+            let st = lease.insert_state(|cx| Clicked {
+                tile: cx.local(u32::MAX),
+            });
+            lease.body_mut::<Tiles>(root).expect("the tiles").clicked = Some(st);
+            if takes {
+                lease.set_flags(root, NodeFlags::POINTER).expect("the root");
+            }
+            lease.dirty(root, LaneBits::from_bits(1 << phase::PAINT));
+        });
+        harness.steps(4);
+        let before = harness.pixels();
+        let [left, top, right, bottom] = Tiles::rect(2);
+        let (x, y) = ((left + right) / 2.0, (top + bottom) / 2.0);
+        harness.pointer_button(true, x, y);
+        let step = harness.step();
+        assert_eq!(step.visits.dispatches(), 1, "{step:?}");
+        let after = harness.pixels();
+        let viewport = harness.env().viewport;
+        let index = |x: f32, y: f32| {
+            let scale = viewport.scale;
+            ((y * scale) as usize * viewport.width as usize + (x * scale) as usize) * 4
+        };
+        let at = index(x, y);
+        if takes {
+            assert_eq!(step.frames, 1, "the click's own frame presents: {step:?}");
+            assert_eq!(tiles(&harness).colors[2], CLICKED);
+            assert_ne!(before[at..at + 4], after[at..at + 4]);
+            let other = index(x - 130.0, y);
+            assert_eq!(before[other..other + 4], after[other..other + 4]);
+            assert_matches_the_oracle(&harness);
+        } else {
+            assert_eq!(step.frames, 0, "nothing to show: {step:?}");
+            assert_eq!(before, after);
+        }
+    }
 }
 
 #[test]

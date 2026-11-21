@@ -4,14 +4,17 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use kui_core::cells::Changes;
+use kui_core::input::{self, Input, Pending, Point, Stamp, Text};
 use kui_core::node::{NodeId, NodeTable};
 use kui_core::phase::{Body, Config, Lease, Phases};
 use kui_core::visits::Visits;
+use kui_frame::timings::FrameTimings;
 use kui_frame::{ControlFlow, SlotOutcome};
 use kui_host::app::wake::{WakeReason, WakeSlot};
 use kui_host::app::window_loop::{FrameContext, UiCore};
 use kui_host::event::WindowEvent;
 use kui_host::graphics::surface::SurfaceFrame;
+use kui_host::input::{EventTimestamp, InputEvent, KeyboardEvent, MouseButton, NamedKey};
 use kui_records::{DeltaCapacity, FrameDelta};
 use kui_render::{DeviceShared, RetainedTarget, WindowConfig, WindowRenderer};
 
@@ -126,8 +129,157 @@ pub struct CoreWindow {
     /// resize, an un-occlusion, a failed acquire's retry): the next build
     /// presents the retained target even when it shows nothing new.
     repaint_owed: bool,
+    /// The input waiting for the next produce point.
+    pending: Pending,
+    /// The window is covered: the loop builds no frame, so input is
+    /// dispatched as it arrives.
+    occluded: bool,
+    /// The last build's clock sample: the hover re-test after its present
+    /// runs at it.
+    now: Instant,
     builds: u64,
     clean: u64,
+}
+
+/// A host button in kui-core's vocabulary.
+const fn button(button: MouseButton) -> input::Button {
+    match button {
+        MouseButton::Left => input::Button::Primary,
+        MouseButton::Right => input::Button::Secondary,
+        MouseButton::Middle => input::Button::Middle,
+        MouseButton::Back => input::Button::Back,
+        MouseButton::Forward => input::Button::Forward,
+        MouseButton::Other(id) => input::Button::Other(id),
+    }
+}
+
+/// Host modifiers in kui-core's vocabulary.
+fn modifiers(held: kui_host::input::Modifiers) -> input::Modifiers {
+    let mut out = input::Modifiers::NONE;
+    for (on, modifier) in [
+        (held.shift, input::Modifiers::SHIFT),
+        (held.control, input::Modifiers::CONTROL),
+        (held.alt, input::Modifiers::ALT),
+        (held.super_key, input::Modifiers::SUPER),
+    ] {
+        if on {
+            out |= modifier;
+        }
+    }
+    out
+}
+
+/// A host key in kui-core's vocabulary: the named keys share their names.
+const fn key(key: &kui_host::input::Key) -> input::Key {
+    macro_rules! named {
+        ($named:expr; $($name:ident)*) => {
+            match $named {
+                NamedKey::Unidentified => input::Key::Unidentified,
+                $(NamedKey::$name => input::Key::Named(input::NamedKey::$name),)*
+            }
+        };
+    }
+    match *key {
+        kui_host::input::Key::Character(c) => input::Key::Character(c),
+        kui_host::input::Key::Named(named) => named!(named;
+            Alt CapsLock Control Shift Super Enter Tab Space ArrowUp ArrowDown ArrowLeft
+            ArrowRight Home End PageUp PageDown Backspace Delete Insert Escape F1 F2 F3 F4 F5 F6
+            F7 F8 F9 F10 F11 F12 NumLock ScrollLock PrintScreen Pause ContextMenu),
+        kui_host::input::Key::Unidentified => input::Key::Unidentified,
+    }
+}
+
+const fn stamp(timestamp: &EventTimestamp) -> Stamp {
+    Stamp {
+        os: timestamp.instant,
+        received: timestamp.received,
+    }
+}
+
+/// Push the pointer or key input `event` carries into `pending`, in
+/// kui-core's vocabulary; false for any other event (the wheel and
+/// trackpad gestures come later).
+fn translate(event: &InputEvent, pending: &mut Pending) -> bool {
+    let input = match event {
+        InputEvent::MouseMoved { x, y, timestamp } => Input::Move {
+            at: Point::new(*x, *y),
+            stamp: stamp(timestamp),
+        },
+        &InputEvent::MouseButton {
+            button: which,
+            pressed,
+            modifiers: held,
+            x,
+            y,
+            ref timestamp,
+        } => {
+            let (button, at, modifiers, stamp) = (
+                button(which),
+                Point::new(x, y),
+                modifiers(held),
+                stamp(timestamp),
+            );
+            if pressed {
+                Input::Down {
+                    button,
+                    at,
+                    modifiers,
+                    stamp,
+                }
+            } else {
+                Input::Up {
+                    button,
+                    at,
+                    modifiers,
+                    stamp,
+                }
+            }
+        }
+        InputEvent::MouseLeft { timestamp } => Input::Leave {
+            stamp: stamp(timestamp),
+        },
+        InputEvent::PointerCaptureLost { timestamp } => Input::Cancel {
+            stamp: stamp(timestamp),
+        },
+        InputEvent::WindowFocusLost { timestamp } => Input::Blur {
+            stamp: stamp(timestamp),
+        },
+        InputEvent::Keyboard { event, timestamp } => match event {
+            KeyboardEvent::Pressed {
+                key: which,
+                modifiers: held,
+                repeat,
+                text,
+                ..
+            } => Input::Key {
+                key: key(which),
+                pressed: true,
+                repeat: *repeat,
+                modifiers: modifiers(*held),
+                text: pending.text(text.as_deref().unwrap_or_default()),
+                stamp: stamp(timestamp),
+            },
+            KeyboardEvent::Released {
+                key: which,
+                modifiers: held,
+                ..
+            } => Input::Key {
+                key: key(which),
+                pressed: false,
+                repeat: false,
+                modifiers: modifiers(*held),
+                text: Text::EMPTY,
+                stamp: stamp(timestamp),
+            },
+            KeyboardEvent::ModifiersChanged { modifiers: held } => Input::Modifiers {
+                modifiers: modifiers(*held),
+                stamp: stamp(timestamp),
+            },
+        },
+        _ => return false,
+    };
+    pending.push(input);
+    true
 }
 
 impl CoreWindow {
@@ -156,9 +308,26 @@ impl CoreWindow {
             resync: false,
             resync_run: 0,
             repaint_owed: false,
+            pending: Pending::new(),
+            occluded: false,
+            now: Instant::now(),
             builds: 0,
             clean: 0,
         }
+    }
+
+    /// This window, made while covered (`occluded`) or not: the loop's
+    /// starting occlusion, which no event reports.
+    #[must_use]
+    pub const fn with_occluded(mut self, occluded: bool) -> Self {
+        self.occluded = occluded;
+        self
+    }
+
+    /// The input waiting for the next produce point (a test pushes input
+    /// the host does not translate yet).
+    pub const fn pending_mut(&mut self) -> &mut Pending {
+        &mut self.pending
     }
 
     /// The window's change set: its off-thread cells are made against it
@@ -232,6 +401,14 @@ impl CoreWindow {
         self.clean
     }
 
+    /// Dispatch the waiting input at `now`, after keeping the hover chain
+    /// against the last frame when its present never came (a clean build,
+    /// a failed acquire or present).
+    fn dispatch(&mut self, now: Instant) {
+        self.phases.rehover(now);
+        self.phases.dispatch(&mut self.pending, now);
+    }
+
     /// One frame on the UI thread: the phases, then apply and render.
     /// Returns whether the loop presents it: Paint or Props ran (or the
     /// frame was FULL), or a repaint was owed.
@@ -263,16 +440,24 @@ impl CoreWindow {
 }
 
 impl<T: Blit> UiCore<T> for CoreWindow {
-    /// A resize or a scale change lays the window out in its new
-    /// geometry (its device pixels and scale) from the next frame. Other
-    /// events change no state yet: the scheduler times input itself, and
-    /// the window hit-tests nothing. The events the loop answers with a
-    /// frame (a redraw, a resize, an un-occlusion) owe a repaint of the
-    /// retained target. Every un-occlusion owes one, whatever the window
-    /// knew of its cover: one the loop already knew of asks for no frame,
-    /// and the next frame presents once more than it needed to.
-    fn event(&mut self, event: &WindowEvent, _now: Instant) -> bool {
-        match *event {
+    /// Pointer and key input waits in the window's [`Pending`], coalesced,
+    /// for the next produce point; the scheduler times it itself. While
+    /// the window is covered the loop builds no frame, so input is
+    /// dispatched as it arrives, and covering it flushes what waits and
+    /// cancels any press. A resize or a scale change lays the window out
+    /// in its new geometry (its device pixels and scale) from the next
+    /// frame. The events the loop answers with a frame (a redraw, a
+    /// resize, an un-occlusion) owe a repaint of the retained target. Every
+    /// un-occlusion owes one, whatever the window knew of its cover: one
+    /// the loop already knew of asks for no frame, and the next frame
+    /// presents once more than it needed to.
+    fn event(&mut self, event: &WindowEvent, now: Instant) -> bool {
+        match event {
+            WindowEvent::Input(input) => {
+                if translate(input, &mut self.pending) && self.occluded {
+                    self.dispatch(now);
+                }
+            }
             WindowEvent::Resized { geometry } | WindowEvent::ScaleFactorChanged { geometry } => {
                 let (width, height) = geometry.physical_size();
                 self.resize(Viewport {
@@ -282,9 +467,20 @@ impl<T: Blit> UiCore<T> for CoreWindow {
                 });
                 self.repaint_owed = true;
             }
-            WindowEvent::RedrawRequested | WindowEvent::Occluded { occluded: false } => {
+            WindowEvent::Occluded { occluded: true } => {
+                // No frame comes while covered: what waits is dispatched
+                // now, and a held press ends.
+                self.occluded = true;
+                self.pending.push(Input::Cancel {
+                    stamp: Stamp::at(now),
+                });
+                self.dispatch(now);
+            }
+            WindowEvent::Occluded { occluded: false } => {
+                self.occluded = false;
                 self.repaint_owed = true;
             }
+            WindowEvent::RedrawRequested => self.repaint_owed = true,
             _ => {}
         }
         false
@@ -293,8 +489,11 @@ impl<T: Blit> UiCore<T> for CoreWindow {
     /// One frame while the renderer waits for a FULL delta, for at most
     /// [`RESYNC_ASKS`] frames in a row, or while the phases have work no
     /// wake asks for (a write deferred to the next frame, a lease's
-    /// marks).
-    fn next_wake(&mut self, _now: Instant) -> ControlFlow {
+    /// marks, a hover handler's). The hover chain is kept here too, after
+    /// a frame with no present (a clean build), so a still pointer does
+    /// not wait for the next input to leave what moved away.
+    fn next_wake(&mut self, now: Instant) -> ControlFlow {
+        self.phases.rehover(now);
         if self.resync || self.phases.wants_frame() {
             ControlFlow::Continue
         } else {
@@ -302,8 +501,18 @@ impl<T: Blit> UiCore<T> for CoreWindow {
         }
     }
 
-    fn build(&mut self, _frame: &FrameContext) -> bool {
+    /// The waiting input is dispatched at the frame's clock sample, then
+    /// the frame runs: a handler's writes show in it.
+    fn build(&mut self, frame: &FrameContext) -> bool {
+        self.now = frame.produce.info.now;
+        self.dispatch(self.now);
         self.frame()
+    }
+
+    /// The hover chain is kept against the frame just presented, outside
+    /// the frame's work.
+    fn presented_call(&mut self, _record: &FrameTimings) {
+        self.phases.rehover(self.now);
     }
 
     /// The frame was drawn into the retained target but never reached the

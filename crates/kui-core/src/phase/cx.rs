@@ -422,6 +422,9 @@ impl BuildCx<'_> {
         if old.contains(NodeFlags::OVERLAY) != flags.contains(NodeFlags::OVERLAY) {
             self.edges.reflag(&self.tree.table, node);
         }
+        if old.contains(NodeFlags::POINTER) != flags.contains(NodeFlags::POINTER) {
+            self.tree.restructures += 1;
+        }
         Ok(old)
     }
 

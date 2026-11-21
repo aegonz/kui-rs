@@ -1,0 +1,661 @@
+//! Input: the vocabulary, and the queue that coalesces it.
+//!
+//! [`Pending`] holds a window's pointer and key input, in this crate's own
+//! `Copy` vocabulary, from its arrival until the frame's produce point
+//! dispatches it ([`crate::phase::Phases::dispatch`]).
+//!
+//! **The vocabulary.** Positions are logical points from the window's
+//! top-left, and each input carries both of the OS's stamps ([`Stamp`]).
+//! This crate names no host crate, so whoever implements the host's UI
+//! core (kui-app's `CoreWindow`) translates the host's events into
+//! [`Input`]. A body receives an [`Event`], whose positions are in its own
+//! coordinates, and answers [`Handled`].
+//!
+//! **Coalescing.** Between two barriers [`Pending`] keeps one move, the
+//! newest, and one wheel sum, wherever they fall among each other. A
+//! barrier is any other input (a button, a key, a modifier change, a
+//! leave, a cancel, a focus loss), or a wheel of another phase than the
+//! sum's. When a barrier closes the span, the move goes first and the
+//! wheel sum second, both at the barrier's place, so the wheel is
+//! hit-tested at the newest position. A frame therefore dispatches at most
+//! one move and one wheel between barriers, each with one hit test.
+//!
+//! **Sizes.** [`Pending`] holds [`Pending::ENTRIES`] inputs and
+//! [`Pending::TEXT`] bytes of key text before it allocates. Past them it
+//! grows, and counts each growth ([`Pending::growths`]).
+
+#![forbid(unsafe_code)]
+
+use std::ops::{BitOr, BitOrAssign};
+use std::time::Instant;
+
+/// A position in logical points.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Point {
+    /// Points right.
+    pub x: f32,
+    /// Points down.
+    pub y: f32,
+}
+
+impl Point {
+    /// The origin.
+    pub const ZERO: Self = Self { x: 0.0, y: 0.0 };
+
+    /// (`x`, `y`).
+    pub const fn new(x: f32, y: f32) -> Self {
+        Self { x, y }
+    }
+
+    /// This point from `origin`.
+    #[must_use]
+    pub fn relative_to(self, origin: Self) -> Self {
+        Self::new(self.x - origin.x, self.y - origin.y)
+    }
+}
+
+/// An input's two stamps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    /// When the input happened: the OS's event time.
+    pub os: Instant,
+    /// When the host's main thread received it. The latency bars start
+    /// here.
+    pub received: Instant,
+}
+
+impl Stamp {
+    /// An input that happened and was received at `at`.
+    pub const fn at(at: Instant) -> Self {
+        Self {
+            os: at,
+            received: at,
+        }
+    }
+}
+
+/// A pointer button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Button {
+    /// The primary button (left on a right-handed mouse).
+    Primary,
+    /// The secondary button.
+    Secondary,
+    /// The middle button.
+    Middle,
+    /// The back button.
+    Back,
+    /// The forward button.
+    Forward,
+    /// Another button, by the OS's number.
+    Other(u16),
+}
+
+impl Button {
+    /// Its bit in a set of held buttons: every [`Button::Other`] shares one.
+    pub(crate) const fn bit(self) -> u8 {
+        match self {
+            Self::Primary => 1,
+            Self::Secondary => 1 << 1,
+            Self::Middle => 1 << 2,
+            Self::Back => 1 << 3,
+            Self::Forward => 1 << 4,
+            Self::Other(_) => 1 << 5,
+        }
+    }
+}
+
+/// The modifier keys held.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Modifiers(u8);
+
+impl Modifiers {
+    /// None held.
+    pub const NONE: Self = Self(0);
+    /// Shift.
+    pub const SHIFT: Self = Self(1);
+    /// Control.
+    pub const CONTROL: Self = Self(1 << 1);
+    /// Alt (Option).
+    pub const ALT: Self = Self(1 << 2);
+    /// Super (Command).
+    pub const SUPER: Self = Self(1 << 3);
+
+    /// Whether every key of `other` is held.
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// Whether none is held.
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl BitOr for Modifiers {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+impl BitOrAssign for Modifiers {
+    fn bitor_assign(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+}
+
+/// A logical key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Key {
+    /// A key that types a character, as the layout maps it.
+    Character(char),
+    /// A key with a name.
+    Named(NamedKey),
+    /// A key the OS did not identify.
+    Unidentified,
+}
+
+/// A key with a name.
+#[allow(missing_docs)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NamedKey {
+    Alt,
+    CapsLock,
+    Control,
+    Shift,
+    Super,
+    Enter,
+    Tab,
+    Space,
+    ArrowUp,
+    ArrowDown,
+    ArrowLeft,
+    ArrowRight,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Backspace,
+    Delete,
+    Insert,
+    Escape,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
+    NumLock,
+    ScrollLock,
+    PrintScreen,
+    Pause,
+    ContextMenu,
+}
+
+/// A wheel's or trackpad scroll's phase. Discrete wheel clicks have none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum WheelPhase {
+    /// A wheel click, outside any gesture.
+    #[default]
+    None,
+    /// The fingers touched down.
+    Began,
+    /// The fingers moved.
+    Changed,
+    /// The fingers lifted.
+    Ended,
+    /// Momentum began after the lift.
+    MomentumBegan,
+    /// Momentum went on.
+    Momentum,
+    /// Momentum ended.
+    MomentumEnded,
+}
+
+/// Key text kept in a [`Pending`]'s arena.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Text {
+    start: u32,
+    len: u32,
+}
+
+impl Text {
+    /// No text.
+    pub const EMPTY: Self = Self { start: 0, len: 0 };
+}
+
+/// One input, as it arrived.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Input {
+    /// The pointer moved to `at`.
+    Move {
+        /// Where, from the window's origin.
+        at: Point,
+        /// Its stamps.
+        stamp: Stamp,
+    },
+    /// A button went down at `at`.
+    Down {
+        /// Which.
+        button: Button,
+        /// Where, from the window's origin.
+        at: Point,
+        /// The modifiers held.
+        modifiers: Modifiers,
+        /// Its stamps.
+        stamp: Stamp,
+    },
+    /// A button went up at `at`.
+    Up {
+        /// Which.
+        button: Button,
+        /// Where, from the window's origin.
+        at: Point,
+        /// The modifiers held.
+        modifiers: Modifiers,
+        /// Its stamps.
+        stamp: Stamp,
+    },
+    /// The wheel or a trackpad scrolled by `delta` points, at the
+    /// pointer's position.
+    Wheel {
+        /// Points right and down.
+        delta: Point,
+        /// Its phase.
+        phase: WheelPhase,
+        /// Its stamps (a sum's: the newest's).
+        stamp: Stamp,
+    },
+    /// The pointer left the window.
+    Leave {
+        /// Its stamps.
+        stamp: Stamp,
+    },
+    /// The OS took the pointer: the press or capture in progress ends
+    /// without its up.
+    Cancel {
+        /// Its stamps.
+        stamp: Stamp,
+    },
+    /// The window lost key focus.
+    Blur {
+        /// Its stamps.
+        stamp: Stamp,
+    },
+    /// A key went down (`pressed`) or up.
+    Key {
+        /// Which.
+        key: Key,
+        /// Down, or up.
+        pressed: bool,
+        /// A repeat of a held key.
+        repeat: bool,
+        /// The modifiers held.
+        modifiers: Modifiers,
+        /// What it typed ([`Pending::text`]).
+        text: Text,
+        /// Its stamps.
+        stamp: Stamp,
+    },
+    /// The modifiers held changed.
+    Modifiers {
+        /// The modifiers held now.
+        modifiers: Modifiers,
+        /// Its stamps.
+        stamp: Stamp,
+    },
+}
+
+impl Input {
+    /// Its stamps.
+    pub const fn stamp(&self) -> Stamp {
+        match *self {
+            Self::Move { stamp, .. }
+            | Self::Down { stamp, .. }
+            | Self::Up { stamp, .. }
+            | Self::Wheel { stamp, .. }
+            | Self::Leave { stamp }
+            | Self::Cancel { stamp }
+            | Self::Blur { stamp }
+            | Self::Key { stamp, .. }
+            | Self::Modifiers { stamp, .. } => stamp,
+        }
+    }
+}
+
+/// What a body receives: positions are in its own coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Event<'a> {
+    /// The pointer moved to `at`: over the node, or anywhere while the
+    /// node holds the pointer ([`crate::phase::EventCx::capture`]).
+    Move {
+        /// Where.
+        at: Point,
+    },
+    /// A button went down over the node.
+    Down {
+        /// Which.
+        button: Button,
+        /// Where.
+        at: Point,
+        /// The modifiers held.
+        modifiers: Modifiers,
+    },
+    /// A button went up over the node, or anywhere while the node holds
+    /// the pointer.
+    Up {
+        /// Which.
+        button: Button,
+        /// Where.
+        at: Point,
+        /// The modifiers held.
+        modifiers: Modifiers,
+    },
+    /// The wheel or a trackpad scrolled over the node.
+    Wheel {
+        /// The pointer's position.
+        at: Point,
+        /// Points right and down.
+        delta: Point,
+        /// Its phase.
+        phase: WheelPhase,
+    },
+    /// The pointer came over the node.
+    Enter,
+    /// The pointer left the node, or the window.
+    Leave,
+    /// The press or capture the node took part in is over without its
+    /// up: the OS took the pointer, the window lost key focus, or the
+    /// press's target unmounted. The up that follows is swallowed.
+    Cancel,
+    /// A key went down or up.
+    Key {
+        /// Which.
+        key: Key,
+        /// Down, or up.
+        pressed: bool,
+        /// A repeat of a held key.
+        repeat: bool,
+        /// The modifiers held.
+        modifiers: Modifiers,
+        /// What it typed.
+        text: &'a str,
+    },
+}
+
+impl Event<'_> {
+    /// This event with its position from `origin`.
+    #[must_use]
+    pub(crate) fn relative_to(self, origin: Point) -> Self {
+        match self {
+            Self::Move { at } => Self::Move {
+                at: at.relative_to(origin),
+            },
+            Self::Down {
+                button,
+                at,
+                modifiers,
+            } => Self::Down {
+                button,
+                at: at.relative_to(origin),
+                modifiers,
+            },
+            Self::Up {
+                button,
+                at,
+                modifiers,
+            } => Self::Up {
+                button,
+                at: at.relative_to(origin),
+                modifiers,
+            },
+            Self::Wheel { at, delta, phase } => Self::Wheel {
+                at: at.relative_to(origin),
+                delta,
+                phase,
+            },
+            other => other,
+        }
+    }
+}
+
+/// Whether a body handled an event: an unhandled one bubbles on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Handled {
+    /// Not handled: it goes on to the next ancestor that takes it.
+    #[default]
+    No,
+    /// Handled: it stops here.
+    Yes,
+}
+
+/// A planted break in [`Pending`]'s coalescing (the input tests).
+#[cfg(feature = "mutants")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PendingMutant {
+    /// Every input is kept, in order.
+    NeverCoalesce,
+    /// A span keeps its oldest move.
+    OldestMove,
+    /// A wheel replaces the span's sum instead of adding to it.
+    WheelReplaces,
+    /// A barrier leaves the span open: its move and wheel go after it.
+    NoBarrier,
+    /// A closed span's wheel goes before its move.
+    WheelFirst,
+    /// A wheel of another phase joins the sum.
+    PhaseJoins,
+}
+
+/// The input waiting for the next dispatch. See the module doc.
+#[derive(Debug)]
+pub struct Pending {
+    /// The closed spans' inputs, in order.
+    entries: Vec<Input>,
+    /// The key text.
+    text: String,
+    /// The open span's newest move.
+    moved: Option<Input>,
+    /// The open span's wheel sum.
+    wheel: Option<Input>,
+    growths: u32,
+    #[cfg(feature = "mutants")]
+    mutant: Option<PendingMutant>,
+}
+
+impl Default for Pending {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Pending {
+    /// Inputs held before it allocates.
+    pub const ENTRIES: usize = 256;
+    /// Bytes of key text held before it allocates.
+    pub const TEXT: usize = 4096;
+
+    /// An empty queue, at its sizes.
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::with_capacity(Self::ENTRIES),
+            text: String::with_capacity(Self::TEXT),
+            moved: None,
+            wheel: None,
+            growths: 0,
+            #[cfg(feature = "mutants")]
+            mutant: None,
+        }
+    }
+
+    /// Plant `mutant` (the input tests).
+    #[cfg(feature = "mutants")]
+    pub const fn plant(&mut self, mutant: PendingMutant) {
+        self.mutant = Some(mutant);
+    }
+
+    #[cfg(feature = "mutants")]
+    fn planted(&self, mutant: PendingMutant) -> bool {
+        self.mutant == Some(mutant)
+    }
+
+    #[cfg(not(feature = "mutants"))]
+    #[allow(clippy::unused_self)]
+    const fn planted(&self, _mutant: Mutant) -> bool {
+        false
+    }
+
+    /// Whether nothing waits.
+    pub const fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.moved.is_none() && self.wheel.is_none()
+    }
+
+    /// The inputs a dispatch would deliver now.
+    pub fn len(&self) -> usize {
+        self.entries.len() + usize::from(self.moved.is_some()) + usize::from(self.wheel.is_some())
+    }
+
+    /// Times it grew past its sizes since it was made.
+    pub const fn growths(&self) -> u32 {
+        self.growths
+    }
+
+    /// Keep `text` for a key input about to be pushed.
+    ///
+    /// # Panics
+    ///
+    /// When the text held would pass 4 GB.
+    pub fn text(&mut self, text: &str) -> Text {
+        if text.is_empty() {
+            return Text::EMPTY;
+        }
+        if self.text.len() + text.len() > self.text.capacity() {
+            self.growths += 1;
+        }
+        let start = u32::try_from(self.text.len()).expect("key text under 4 GB");
+        self.text.push_str(text);
+        Text {
+            start,
+            len: u32::try_from(text.len()).expect("key text under 4 GB"),
+        }
+    }
+
+    /// Queue `input`, coalescing it (see the module doc).
+    pub fn push(&mut self, input: Input) {
+        if self.planted(Mutant::NeverCoalesce) {
+            self.put(input);
+            return;
+        }
+        match input {
+            Input::Move { .. } => {
+                if !(self.planted(Mutant::OldestMove) && self.moved.is_some()) {
+                    self.moved = Some(input);
+                }
+            }
+            Input::Wheel {
+                delta,
+                phase,
+                stamp,
+            } => {
+                let joins = self.planted(Mutant::PhaseJoins);
+                let replaces = self.planted(Mutant::WheelReplaces);
+                match &mut self.wheel {
+                    Some(Input::Wheel {
+                        delta: sum,
+                        phase: open,
+                        stamp: newest,
+                    }) if *open == phase || joins => {
+                        if replaces {
+                            *sum = delta;
+                        } else {
+                            sum.x += delta.x;
+                            sum.y += delta.y;
+                        }
+                        *newest = stamp;
+                    }
+                    Some(_) => {
+                        // A phase change is a barrier.
+                        self.close();
+                        self.wheel = Some(input);
+                    }
+                    None => self.wheel = Some(input),
+                }
+            }
+            _ => {
+                if !self.planted(Mutant::NoBarrier) {
+                    self.close();
+                }
+                self.put(input);
+            }
+        }
+    }
+
+    /// Close the open span: its move, then its wheel sum.
+    fn close(&mut self) {
+        let (moved, wheel) = (self.moved.take(), self.wheel.take());
+        let (first, second) = if self.planted(Mutant::WheelFirst) {
+            (wheel, moved)
+        } else {
+            (moved, wheel)
+        };
+        if let Some(input) = first {
+            self.put(input);
+        }
+        if let Some(input) = second {
+            self.put(input);
+        }
+    }
+
+    fn put(&mut self, input: Input) {
+        if self.entries.len() == self.entries.capacity() {
+            self.growths += 1;
+        }
+        self.entries.push(input);
+    }
+
+    /// Hand each input waiting to `each` in order, with its key text (empty
+    /// for any other input), and empty the queue. The open span closes
+    /// first.
+    pub fn drain(&mut self, mut each: impl FnMut(&Input, &str)) {
+        self.close();
+        for input in &self.entries {
+            let text = match *input {
+                Input::Key { text, .. } => {
+                    let start = text.start as usize;
+                    &self.text[start..start + text.len as usize]
+                }
+                _ => "",
+            };
+            each(input, text);
+        }
+        self.entries.clear();
+        self.text.clear();
+    }
+}
+
+/// The mutants' names, whether or not the feature plants them.
+#[cfg(feature = "mutants")]
+use PendingMutant as Mutant;
+
+/// The mutants' names without the feature: never planted.
+#[cfg(not(feature = "mutants"))]
+#[derive(Debug, Clone, Copy)]
+enum Mutant {
+    NeverCoalesce,
+    OldestMove,
+    WheelReplaces,
+    NoBarrier,
+    WheelFirst,
+    PhaseJoins,
+}
+
+#[cfg(test)]
+mod tests;
