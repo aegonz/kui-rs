@@ -182,9 +182,10 @@ const EXACT_SPAN: f32 = 1.0 + 1.0 / 64.0;
 /// pixel a unit. Neither depends on a translation, so a scroll keeps every
 /// run's exactness.
 ///
-/// A run of one record whose bounds are NaN or out of order fails the
-/// span test; a wide run's bounds are neither, as each of its records
-/// spans [`Run::WIDE_SPAN`] on each axis.
+/// A run whose bounds are NaN or infinite is not exact, as the shader's
+/// snap of such a quad is not defined. A run of one record whose bounds
+/// are out of order fails the span test; a wide run's are in order, as
+/// each of its records spans [`Run::WIDE_SPAN`] on each axis.
 ///
 /// [`Run::SNAPPED_PLAIN`]: kui_records::Run::SNAPPED_PLAIN
 /// [`Run::WIDE`]: kui_records::Run::WIDE
@@ -195,10 +196,16 @@ fn exact_run(run: &RunInfo, geom: &RowGeom) -> bool {
         return false;
     }
     let [x0, y0, x1, y1] = run.bounds;
+    let (dx, dy) = (x1 - x0, y1 - y0);
+    // Not finite when a bound is NaN or infinite (or the box spans past
+    // f32's range).
+    if !(dx + dy).is_finite() {
+        return false;
+    }
     let (w, h) = if run.flags & Run::WIDE != 0 {
         (Run::WIDE_SPAN, Run::WIDE_SPAN)
     } else if run.count == 1 {
-        (x1 - x0, y1 - y0)
+        (dx, dy)
     } else {
         return false;
     };
@@ -206,10 +213,11 @@ fn exact_run(run: &RunInfo, geom: &RowGeom) -> bool {
     w * sx >= EXACT_SPAN && h * sy >= EXACT_SPAN
 }
 
-/// Whether two boxes share an interior point: an open test, so boxes that
-/// only touch do not.
-fn interiors_meet(a: &Bounds, b: &Bounds) -> bool {
-    a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+/// Whether two boxes share no interior point: on some axis one lies on a
+/// side of the other, touching it at most. A NaN bound separates nothing,
+/// so boxes only a NaN would separate keep their order.
+fn apart(a: &Bounds, b: &Bounds) -> bool {
+    b[2] <= a[0] || a[2] <= b[0] || b[3] <= a[1] || a[3] <= b[1]
 }
 
 fn is_container(row: &RowLocal) -> bool {
@@ -1100,7 +1108,7 @@ impl Layering {
             let p = &painter[entry as usize];
             if let Some((row, bounds)) = me.tight {
                 let info = &runs[p.run as usize];
-                if info.exact && info.row == row && !interiors_meet(&info.bounds, &bounds) {
+                if info.exact && info.row == row && apart(&info.bounds, &bounds) {
                     return i32::MIN;
                 }
             }
@@ -1685,12 +1693,24 @@ mod tests {
             },
             &half
         ));
-        // Bounds that are not numbers, or out of order.
+        // Bounds that are not numbers, infinite, or out of order, for a
+        // run of one record and a wide run.
         assert!(!exact_run(
             &run([f32::NAN, 0.0, 10.0, 2.0], 1, plain),
             &unit
         ));
         assert!(!exact_run(&run([10.0, 0.0, 0.0, 2.0], 1, plain), &unit));
+        let inf = f32::INFINITY;
+        assert!(!exact_run(&run([0.0, 0.0, inf, 1.5], 1, plain), &unit));
+        assert!(!exact_run(&run([0.0, -inf, 10.0, 2.0], 1, plain), &unit));
+        assert!(!exact_run(
+            &run([0.0, 0.0, inf, 10.0], 1, plain | Run::WIDE),
+            &unit
+        ));
+        assert!(!exact_run(
+            &run([0.0, 0.0, 10.0, f32::NAN], 3, plain | Run::WIDE),
+            &unit
+        ));
     }
 
     #[test]
@@ -1705,11 +1725,16 @@ mod tests {
     #[test]
     fn touching_boxes_share_no_interior() {
         let a = [0.0, 0.0, 1.0, 1.0];
-        assert!(!interiors_meet(&a, &[1.0, 0.0, 2.0, 1.0]));
-        assert!(!interiors_meet(&a, &[0.0, 1.0, 1.0, 2.0]));
-        assert!(!interiors_meet(&a, &[1.0, 1.0, 2.0, 2.0]));
-        assert!(interiors_meet(&a, &[0.999, 0.0, 2.0, 1.0]));
-        assert!(interiors_meet(&a, &[0.25, 0.25, 0.5, 0.5]));
+        assert!(apart(&a, &[1.0, 0.0, 2.0, 1.0]));
+        assert!(apart(&a, &[0.0, 1.0, 1.0, 2.0]));
+        assert!(apart(&a, &[1.0, 1.0, 2.0, 2.0]));
+        assert!(apart(&[1.0, 0.0, 2.0, 1.0], &a));
+        assert!(apart(&[0.0, -1.0, 1.0, 0.0], &a));
+        assert!(!apart(&a, &[0.999, 0.0, 2.0, 1.0]));
+        assert!(!apart(&a, &[0.25, 0.25, 0.5, 0.5]));
+        // A bound that is not a number separates nothing.
+        assert!(!apart(&a, &[f32::NAN, 0.0, 2.0, 1.0]));
+        assert!(!apart(&[0.5, f32::NAN, 2.0, 1.0], &a));
     }
 
     #[test]

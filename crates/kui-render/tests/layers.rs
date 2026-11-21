@@ -714,10 +714,7 @@ fn a_row_that_turns_in_a_structural_frame_layers_its_runs_again() {
     }
     // The positive control: on the axes the rows share layers; turned,
     // they chain.
-    assert!(draws[1] > draws[0], "{draws:?}");
-    assert_eq!(draws[2], draws[0], "{draws:?}");
-    assert!(draws[3] > draws[0], "{draws:?}");
-    assert_eq!(draws[4], draws[0], "{draws:?}");
+    assert_eq!(draws, [3, 5, 3, 5, 3]);
 }
 
 /// A background split in two along its box keeps its run's bounds, row,
@@ -749,6 +746,36 @@ fn a_quad_split_in_two_is_layered_again() {
         differing(&pixels, &swapped) > 0,
         "the hairline's pixel is shared"
     );
+}
+
+/// The other way: a thin background of two records, which is not exact,
+/// joined into one record, which is. The second row's background is a
+/// strip 1.5 units tall along the row's top, against the first row's
+/// border: as two records it is ordered after that border, as one it is
+/// apart from it, and the layering changes.
+#[test]
+fn a_quad_joined_from_two_is_exact_again() {
+    let mut scene = flush_scene(common::root_row(1.0, 0.0, 0.0), [30.0, 42.5, 55.0]);
+    let Stretch::Quads(background) = &mut scene.segments[1][0] else {
+        unreachable!("the background comes first");
+    };
+    let mut strip = background[0];
+    strip.rect = [10.3, 42.5, 140.7, 44.0];
+    let (mut upper, mut lower) = (strip, strip);
+    upper.rect[3] = 43.25;
+    lower.rect[1] = 43.25;
+    *background = vec![upper, lower];
+    let (mut window, target) = new_window(config(), EncodeMode::Layered);
+    let split = checked(&mut window, &target, &scene, &scene.full(), "two records");
+    let Stretch::Quads(background) = &mut scene.segments[1][0] else {
+        unreachable!("the background comes first");
+    };
+    *background = vec![strip];
+    let mut delta = FrameDelta::new();
+    scene.write(&mut delta, 1);
+    let joined = checked(&mut window, &target, &scene, &delta, "one record");
+    // The positive control: the two layerings differ.
+    assert_eq!([split, joined], [4, 5]);
 }
 
 /// Exact runs on two rows are never apart, however their bounds touch in
