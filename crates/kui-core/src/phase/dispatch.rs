@@ -851,19 +851,18 @@ impl Phases {
 
     /// Keep the hover chain against the last frame: once per frame, when
     /// it moved, resized or restructured anything (a mount, an unmount, an
-    /// order-changing move, a `POINTER`, `OVERLAY` or `CURSOR` change),
-    /// re-test the chain at the pointer's last position, while it is in
-    /// the window and no captor holds it; `Leave` and `Enter` go out only
-    /// if it changed. A restructure between frames waits for the frame it
-    /// asks for, on fresh rects; one that asks for none (a flags change)
-    /// is re-tested at once. A press whose target unmounted is cancelled
-    /// here too, and a focus that unmounted falls back (see the module
-    /// doc). A lease's focus ask lands first, whatever else is new. A frame
-    /// that rebound a `CURSOR` node to unequal props and moved, resized and
-    /// restructured nothing asks for the cursor again on the standing
-    /// chain, with no hit test. Call it after the frame's present, or
-    /// before the next dispatch when it had none; a second call with
-    /// nothing new does nothing.
+    /// order-changing move, a `POINTER` or `CURSOR` change), re-test the
+    /// chain at the pointer's last position, while it is in the window and
+    /// no captor holds it; `Leave` and `Enter` go out only if it changed. A
+    /// restructure between frames waits for the frame it asks for, on
+    /// fresh rects; one that asks for none (a flags change) is re-tested at
+    /// once. A press whose target unmounted is cancelled here too, and a
+    /// focus that unmounted falls back (see the module doc). A lease's
+    /// focus ask lands first, whatever else is new. A frame that rebound a
+    /// `CURSOR` node to unequal props and moved, resized and restructured
+    /// nothing asks for the cursor again on the standing chain, with no hit
+    /// test. Call it after the frame's present, or before the next dispatch
+    /// when it had none; a second call with nothing new does nothing.
     pub fn rehover(&mut self, now: Instant) {
         if self.input.asked.waits() {
             // A lease's ask: before the next dispatch, and for a window
@@ -1898,8 +1897,9 @@ impl Phases {
                 });
             }
         }
-        // In an overlay root sibling order is draw order; under a plain
-        // root, an OVERLAY level is a nested overlay.
+        // A node mounted under an OVERLAY node is one too, so in an overlay
+        // root every level is; under a plain root, an OVERLAY level is a
+        // nested one.
         debug_assert!(
             has(table, root, NodeFlags::OVERLAY)
                 || levels[1..]
