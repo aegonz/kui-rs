@@ -16,8 +16,9 @@
 //!   for three windows, a `Shared`, and a `Shared` made for three
 //!   windows. Two peer windows take and drop slots of the several-window
 //!   cells ([`Op::Peer`]), which must not change what the live window
-//!   sees. A store equal to the cell's value is skipped, by both kinds
-//!   ([`compares`]), so it wakes nothing and re-runs no reader;
+//!   sees. A store equal to the cell's value is skipped by both kinds (a
+//!   `Latest` compares words, a `Shared` `PartialEq`), so it wakes
+//!   nothing and re-runs no reader;
 //! - locals, phase locals, and an extra state behind a pointer local:
 //!   [`Op::Swap`] removes it and inserts another, whose locals take the
 //!   freed ids (in another order), and the pointer's mark re-runs its
@@ -100,8 +101,8 @@
 //! **Growing it.** A new op kind is a variant of [`Op`], a draw function
 //! and a line in the draw table; the model applies it as a verb
 //! ([`Verbs`]), the live side through its root's Build or a lease. A new
-//! kind of cell is one more slot of the world's eight, with the model's
-//! rule for an equal store ([`compares`]).
+//! kind of cell is one more slot of the world's eight; an equal store
+//! marks nothing, whatever its kind.
 //!
 //! **Replaying.** A run is its seed: a failure prints the seed, the step
 //! and the batch, and `KUI_ORACLE_SEED` / `KUI_ORACLE_OPS` rerun it
@@ -184,12 +185,6 @@ const VALUES: u64 = 4;
 /// sets local `local + i` to `value + i`, both wrapped to their ranges.
 fn burst(local: u8, value: u64, count: u8) -> impl Iterator<Item = (u8, u64)> {
     (0..count).map(move |i| ((local + i) % LOCALS as u8, (value + u64::from(i)) % VALUES))
-}
-
-/// Whether a store of the value cell `cell` holds is skipped: every cell
-/// compares, a `Latest` by words and a `Shared` by `PartialEq` (S5b1).
-pub const fn compares(cell: u8) -> bool {
-    cell < CELLS as u8
 }
 
 /// A window's size: device pixels, and the scale in halves (2 is scale 1).
@@ -434,7 +429,7 @@ pub enum Op {
         rows: u8,
     },
     /// Store `value` in cell `cell`, as a feed thread does (an equal value
-    /// is no store for a cell that [`compares`]).
+    /// is no store).
     Store {
         /// The cell.
         cell: u8,
@@ -839,12 +834,10 @@ impl Reference {
     }
 
     /// Whether `op`, applied now, wakes the window: every op does but a
-    /// peer's, and a store of the value a cell that [`compares`] holds.
+    /// peer's, and a store of the value the cell holds.
     fn wakes(&self, op: &Op) -> bool {
         match *op {
-            Op::Store { cell, value } => {
-                !compares(cell) || self.values.cells[cell as usize] != value
-            }
+            Op::Store { cell, value } => self.values.cells[cell as usize] != value,
             Op::Peer { .. } => false,
             _ => true,
         }
@@ -1416,9 +1409,7 @@ impl Verbs for Reference {
     }
 
     fn store(&mut self, cell: u8, value: u64) {
-        if std::mem::replace(&mut self.values.cells[cell as usize], value) != value
-            || !compares(cell)
-        {
+        if std::mem::replace(&mut self.values.cells[cell as usize], value) != value {
             self.marked.insert(Src::Cell(cell));
         }
     }
@@ -2503,10 +2494,11 @@ pub struct Summary {
     pub spilled: u64,
     /// Frames that deferred a spinning node's second Build.
     pub spun: u64,
-    /// `Shared` stores equal to the cell's value (skipped).
-    pub shared_equal: u64,
-    /// `Shared` stores of a new value.
-    pub shared_unequal: u64,
+    /// Stores equal to the cell's value (skipped), into the one-window and
+    /// the several-window `Shared`.
+    pub shared_equal: [u64; 2],
+    /// Stores of a new value into each `Shared`.
+    pub shared_unequal: [u64; 2],
 }
 
 impl Summary {
@@ -2515,10 +2507,11 @@ impl Summary {
         if let Op::Store { cell, .. } = *op
             && cell >= SHARED
         {
+            let shared = usize::from(cell - SHARED);
             if reference.wakes(op) {
-                self.shared_unequal += 1;
+                self.shared_unequal[shared] += 1;
             } else {
-                self.shared_equal += 1;
+                self.shared_equal[shared] += 1;
             }
         }
     }

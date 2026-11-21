@@ -323,10 +323,12 @@ impl<T: Send + Sync + PartialEq> SharedTx<T> {
     /// value its recycled slot held before, if any, here, on the writer's
     /// thread.
     ///
-    /// The compare is `T::eq`, on the writer's thread: an unequal value
-    /// usually differs early, but an equal or nearly equal large one is
-    /// compared whole on every store. [`Self::publish`] skips it, and
-    /// [`ByPtr`](super::ByPtr) makes it one pointer compare.
+    /// The compare is `T::eq`, on the writer's thread, on every store, and
+    /// costs what `T::eq` costs: a slice stops at its first differing word,
+    /// but a fixed array of words compares them all (a `[u64; 8]` store
+    /// costs about 31 more instructions on an M4, slot lookup included),
+    /// and an equal large value is compared whole. [`Self::publish`] skips
+    /// it, and [`ByPtr`](super::ByPtr) makes it one pointer compare.
     pub fn store(&mut self, value: T) -> bool {
         if self.equals_current(&value) {
             return false;
@@ -339,8 +341,8 @@ impl<T: Send + Sync + PartialEq> SharedTx<T> {
     /// `old` is the value a free slot held (a publication no reader holds
     /// any more), or `None` for a slot not yet written. Reusing its buffers
     /// makes a store allocate nothing. An equal value (returns false)
-    /// publishes, marks and wakes nothing; it stays in the free slot, which
-    /// the next store hands back as its `old`.
+    /// publishes, marks and wakes nothing; it stays in the free slot, and a
+    /// later store that takes that slot gets it as its `old`.
     ///
     /// The free slot is found before `make` runs, so this store may wait
     /// for one as [`Self::publish_with`] does.
@@ -349,8 +351,8 @@ impl<T: Send + Sync + PartialEq> SharedTx<T> {
         self.fill(slot, make);
         let equal = {
             let read = self.inner.read(slot);
-            // SAFETY: only this writer writes a slot, and `fill` has
-            // returned; no reader reads a slot that is not current.
+            // SAFETY: `fill` has returned, and `slot` is free: not current
+            // and with no claim outstanding, so no reader holds it.
             let filled = unsafe { read.deref() }.as_ref().expect("filled above");
             self.equals_current(filled)
         };

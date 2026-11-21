@@ -1,7 +1,8 @@
 //! loom models of the hand-offs between a writer thread and the UI thread:
 //! the sequence lock of [`Latest`], the claims and recycled slots of
-//! [`Shared`] and its store's compare, the drain's capture into a window's cell rows, the window's
-//! changed bits ([`Changes`]), the inbox, and a later window's subscription
+//! [`Shared`] and its store's compare, the drain's capture into a window's
+//! cell rows, the window's changed bits ([`Changes`]), the inbox, and a
+//! later window's subscription
 //! to a cell made for several (the pairing per cell shape, and the
 //! slots' reuse across a writer, a last drop and a drain). loom
 //! runs each model under every interleaving up to the preemption bound,
