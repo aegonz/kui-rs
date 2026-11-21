@@ -13,7 +13,8 @@
 //!   then on, each winit event becomes a host event and goes down the
 //!   channel:
 //!   - input goes through kui-host's [`InputTranslator`], which stamps each
-//!     event with the event clock while the OS event is still current;
+//!     event with the host's [`EventClock`] while the OS event is still
+//!     current;
 //!   - the window's occlusion, size, scale, display and full-screen state
 //!     go as they are.
 //! - **UI thread** (`kui-ui-<id>`, user-interactive QoS). kui-host's
@@ -47,6 +48,7 @@ use std::time::{Duration, Instant};
 use kui_core::phase::{Body, Config};
 use kui_frame::PaceDisplay;
 use kui_frame::link_thread::LinkThread;
+use kui_host::app::event_clock::EventClock;
 use kui_host::app::translate::InputTranslator;
 use kui_host::app::ui_thread::{UI_THREAD_EXIT_TIMEOUT, UiThread, UiThreadExit, UiThreadHandle};
 use kui_host::app::vsync_select::{DisplayFollower, WindowVsync, window_vsync_source};
@@ -57,8 +59,8 @@ use kui_host::event::{
     create_window_channel,
 };
 use kui_host::graphics::{SurfaceOptions, WindowSurface};
+use kui_host::window::WindowPresentation;
 use kui_host::window::display_info::WindowDisplay;
-use kui_host::window::placement::WindowPresentation;
 use kui_render::{DeviceOptions, DeviceShared, NoAdapter, RetainedTarget, WindowConfig};
 use kui_types::{Color, Size};
 use winit::application::ApplicationHandler;
@@ -184,6 +186,7 @@ where
         instance,
         adapter,
         shared,
+        clock: EventClock::new(),
         open: None,
         result: Ok(()),
     };
@@ -214,6 +217,8 @@ struct App {
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     shared: Arc<DeviceShared>,
+    /// Stamps every window's input: one per host.
+    clock: EventClock,
     open: Option<Open>,
     result: Result<(), RunError>,
 }
@@ -541,12 +546,13 @@ impl ApplicationHandler<Notice> for App {
     }
 
     fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
-        let Some(open) = &mut self.open else {
+        let Self { open, clock, .. } = self;
+        let Some(open) = open else {
             return;
         };
         // The translator first, while the OS event is current: it stamps
         // the input and keeps the modifiers, the cursor and the scale.
-        if let Some(input) = open.translator.translate(&event) {
+        if let Some(input) = open.translator.translate(&event, clock) {
             open.send(HostEvent::Input(input));
         }
         open.forward(&event);
@@ -622,7 +628,7 @@ mod tests {
             on_exit: None,
             on_death: None,
         }
-        .spawn_with(WakeSlot::new(), move |_| {
+        .spawn_with(WakeSlot::new(), move || {
             let _ = release.recv();
             drop(held);
             let _ = done.send(());
