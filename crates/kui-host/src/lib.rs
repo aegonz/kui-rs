@@ -4,8 +4,8 @@
 //! - [`input`]: the input vocabulary a window delivers (keys, buttons,
 //!   scroll deltas, cursor styles and the input, pointer-signal and
 //!   pointer-gesture events with their timestamps).
-//! - [`window`]: window identity, its display, its presentation and the OS
-//!   color scheme.
+//! - [`window`]: window identity, its display, its presentation, the
+//!   system's chrome over a full-screen window and the OS color scheme.
 //! - [`app`]: the window's frame loop and the OS services around it
 //!   (clipboard, host calls, event clock, vsync-source selection).
 //! - [`graphics`]: the window surface, the Metal layer and the GPU
