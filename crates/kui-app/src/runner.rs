@@ -226,11 +226,11 @@ struct App {
 /// The open window.
 struct Open {
     /// Kept on the main thread until the UI thread has ended, so the last
-    /// reference drops here (D4).
+    /// reference drops here (D4); kept for good after a detach ([`end`]).
     window: Arc<Window>,
     events: WindowEventTx,
-    /// `None` once the thread was joined or detached.
-    thread: Option<UiThreadHandle>,
+    /// Joined or detached by [`App::close`], which takes the `Open`.
+    thread: UiThreadHandle,
     translator: InputTranslator,
     /// Keeps a CoreVideo link on the window's display; the view link needs
     /// none.
@@ -380,7 +380,7 @@ impl App {
             translator: InputTranslator::new(scale),
             window,
             events,
-            thread: Some(thread),
+            thread,
             follower,
             display,
             presentation: WindowPresentation::Windowed,
@@ -395,12 +395,10 @@ impl App {
     fn close(&mut self, event_loop: &ActiveEventLoop, wait: Duration) {
         if let Some(open) = self.open.take() {
             let Open { window, thread, .. } = open;
-            let exit = thread.map(|thread| {
-                end(thread, window, wait, |window: &Window| {
-                    window.set_visible(false)
-                })
+            let exit = end(thread, window, wait, |window: &Window| {
+                window.set_visible(false);
             });
-            if exit == Some(UiThreadExit::Panicked) && self.result.is_ok() {
+            if exit == UiThreadExit::Panicked && self.result.is_ok() {
                 self.result = Err(RunError::Died);
             }
         }
@@ -560,9 +558,7 @@ impl ApplicationHandler<Notice> for App {
             // The UI thread's exit notice ends the run; `about_to_wait`
             // gives up on it after the timeout.
             open.window.set_visible(false);
-            if let Some(thread) = &open.thread {
-                thread.request_shutdown();
-            }
+            open.thread.request_shutdown();
             open.closing = Some(Instant::now() + UI_THREAD_EXIT_TIMEOUT);
         }
     }
