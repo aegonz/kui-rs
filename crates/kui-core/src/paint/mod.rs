@@ -1,6 +1,6 @@
-//! Paint to records (S7a; design note `s7-design.md`): each painting
-//! node's segment is recorded into one scratch buffer, cut off against the
-//! store, and published into the frame's delta.
+//! Paint to records: each painting node's segment is recorded into one
+//! scratch buffer, cut off against the store, and published into the
+//! frame's delta.
 //!
 //! - **Segments.** A node paints when it declares a segment at mount
 //!   ([`crate::node::MountSpec::segment`]); its segment id is its node id.
@@ -113,8 +113,16 @@ pub struct PaintStats {
     /// Painting nodes re-painted because they or a non-root above them
     /// moved.
     pub move_rerecords: u64,
-    /// Paints that drew more record bytes than their node's reserve.
+    /// Nodes the move walks visited: each moved non-root's subtree down to
+    /// the segment roots below it, and once a frame.
+    pub move_walked: u64,
+    /// Paints that drew past their node's reserve: more record bytes, or
+    /// more runs, than it declared.
     pub over_reserve: u64,
+    /// Groups drawn by a node that is no segment root, or with a row it
+    /// does not own (a debug build stops there): their records were drawn
+    /// with the node's other records.
+    pub bad_groups: u64,
     /// Paints that drew on a node with no segment; their records were
     /// dropped.
     pub undeclared: u64,
@@ -139,8 +147,8 @@ struct Dir {
     chunk: Chunk,
     /// Blocks recorded in the chunk.
     len: u32,
-    /// The record bytes its reserve allows.
-    reserve_bytes: u32,
+    /// The blocks its reserve allows: its records and a header a run.
+    reserve_blocks: u32,
     /// Its segment is live on the drawing side.
     published: bool,
     /// Its segment waits for publish.
@@ -167,7 +175,7 @@ impl Dir {
         paints: false,
         chunk: Chunk::NONE,
         len: 0,
-        reserve_bytes: 0,
+        reserve_blocks: 0,
         published: false,
         queued: false,
         layer: Layer::Base,
@@ -187,10 +195,10 @@ pub(crate) struct Scratch {
     blocks: Vec<Block>,
     /// The open run's header and kind: the last record's.
     open: Option<(usize, KindId)>,
-    /// Record bytes written, headers not counted.
-    bytes: u32,
     /// Times it grew past what it held.
     grows: u64,
+    /// Groups a Paint drew off a root or with another's row.
+    pub(crate) bad_groups: u64,
 }
 
 impl Scratch {
@@ -198,15 +206,14 @@ impl Scratch {
         Self {
             blocks: Vec::new(),
             open: None,
-            bytes: 0,
             grows: 0,
+            bad_groups: 0,
         }
     }
 
     fn clear(&mut self) {
         self.blocks.clear();
         self.open = None;
-        self.bytes = 0;
     }
 
     /// Room for `blocks` blocks, counted when that grows it.
@@ -237,13 +244,18 @@ impl Scratch {
         });
         self.blocks[at].0[1] += 1;
         self.blocks.extend_from_slice(records);
-        self.bytes = self.bytes.saturating_add(R::SIZE as u32);
     }
 
     /// Whether nothing is recorded.
     pub(crate) fn is_empty(&self) -> bool {
         self.blocks.is_empty()
     }
+}
+
+/// `id`'s entry in `dir`, when it holds `id`'s generation.
+fn entry_in(dir: &[Dir], id: NodeId) -> Option<&Dir> {
+    dir.get(id.index() as usize)
+        .filter(|dir| dir.generation == id.generation() && dir.generation != 0)
 }
 
 /// Blocks a reserve's records and run headers fill.
@@ -332,13 +344,16 @@ pub(crate) struct Painter {
     dir: Vec<Dir>,
     pub(crate) scratch: Scratch,
     /// Segments to write, by node id (an entry whose node is gone is
-    /// skipped).
+    /// skipped). Publish empties it, and a node joins it at most once a
+    /// frame, when it paints, so it holds at most the live painting nodes.
     queue: Vec<NodeId>,
     /// Published segments to remove.
     removed: Vec<SegmentId>,
     /// Published segments' new keys: (node, key, kept its place).
     keys: Vec<(NodeId, u64, bool)>,
-    /// Origin rows to write.
+    /// Origin rows to write, by node id. A root joins it at mount, so roots
+    /// mounted and unmounted between two publishes leave entries behind:
+    /// those are dropped before it grows.
     origins: Vec<NodeId>,
     palette: Vec<PaletteEntry>,
     /// The palette's slots written since the last publish, [first, end).
@@ -379,15 +394,14 @@ impl Painter {
     pub(crate) fn stats(&self) -> PaintStats {
         PaintStats {
             scratch_grows: self.scratch.grows,
+            bad_groups: self.scratch.bad_groups,
             pages: self.store.pages() as u64,
             ..self.stats
         }
     }
 
     fn entry(&self, id: NodeId) -> Option<&Dir> {
-        self.dir
-            .get(id.index() as usize)
-            .filter(|dir| dir.generation == id.generation() && dir.generation != 0)
+        entry_in(&self.dir, id)
     }
 
     fn entry_mut(&mut self, id: NodeId) -> Option<&mut Dir> {
@@ -428,7 +442,7 @@ impl Painter {
             generation: id.generation(),
             paints,
             chunk,
-            reserve_bytes: reserve.record_bytes(),
+            reserve_blocks: reserve_blocks(reserve),
             layer: if flags.contains(NodeFlags::OVERLAY) {
                 Layer::Overlay
             } else {
@@ -466,7 +480,7 @@ impl Painter {
             return;
         };
         let index = id.index() as usize;
-        self.dir[index].reserve_bytes = reserve.record_bytes();
+        self.dir[index].reserve_blocks = reserve_blocks(reserve);
         let blocks = reserve_blocks(reserve).max(dir.len);
         let class = store::class_for(blocks);
         if dir.paints
@@ -503,6 +517,11 @@ impl Painter {
         self.stats.move_rerecords += 1;
     }
 
+    /// A move walk visited `nodes` nodes.
+    pub(crate) const fn count_move_walk(&mut self, nodes: usize) {
+        self.stats.move_walked += nodes as u64;
+    }
+
     /// A moved segment root: write its origin row at publish (when its
     /// value changed).
     pub(crate) fn queue_moved_origin(&mut self, id: NodeId) {
@@ -518,6 +537,13 @@ impl Painter {
             && !dir.origin_queued
         {
             dir.origin_queued = true;
+            if self.origins.len() == self.origins.capacity() {
+                // Roots mounted and unmounted since the last publish left
+                // entries behind: drop them before the list grows.
+                let dir = &self.dir;
+                self.origins
+                    .retain(|&id| entry_in(dir, id).is_some_and(|dir| dir.origin_queued));
+            }
             self.origins.push(id);
         }
     }
@@ -567,10 +593,10 @@ impl Painter {
             return;
         }
         self.stats.paints += 1;
-        if self.scratch.bytes > dir.reserve_bytes {
+        let len = self.scratch.blocks.len() as u32;
+        if len > dir.reserve_blocks {
             self.stats.over_reserve += 1;
         }
-        let len = self.scratch.blocks.len() as u32;
         if !planted!(self, CutoffNeverFires)
             && self.store.get(dir.chunk, dir.len) == self.scratch.blocks.as_slice()
         {

@@ -6,7 +6,7 @@
 //! off, and a memo kept as equal when it is not also by the recheck. Each
 //! layout, store, reconcile and memo bug is hunted by the check named, the
 //! others it may trip first ignored. Each paint bug is caught by the
-//! drawing-side checks S7 §8 names for it, and a dropped edge by the Paint
+//! drawing-side checks it breaks, and a dropped edge by the Paint
 //! recheck alone (F-163). The hit index's three order bugs need
 //! overlapping siblings, which the oracle's rows and columns never have (a
 //! missing shift also breaks the next extension, which panics): kui-core's
@@ -77,6 +77,7 @@ fn passes_and_covers(run: Run, plant: impl FnOnce(&mut Phases)) {
         "fire",
         "memo input",
         "palette",
+        "full",
     ] {
         assert!(
             summary.by_kind.get(kind).is_some_and(|n| *n > 0),

@@ -575,6 +575,13 @@ impl CoreWindow {
         self.overflows = frames;
     }
 
+    /// Make the next frame FULL, as a renderer's resync does (a test's
+    /// FULL frame, with or without a renderer).
+    #[cfg(feature = "testing")]
+    pub const fn ask_full(&mut self) {
+        self.full = true;
+    }
+
     /// The window's change set: its off-thread cells are made against it
     /// (`Latest::new(window.changes(), ..)`).
     pub fn changes(&self) -> &Changes {

@@ -394,9 +394,9 @@ fn allocation_floor_control() {
     harness.assert_no_allocs(120, tick);
 }
 
-/// The paint floor's window (A26, S7 §7): a B1-shaped desk of quads and
-/// lines ([`Desk`]) under the root, after its first frame, with its
-/// reserves when `reserves`; and the tick that moves it on.
+/// The paint floor's window: a chart-shaped desk of quads and lines
+/// ([`Desk`]) under the root, after its first frame, with its reserves when
+/// `reserves`; and the tick that moves it on.
 fn desk(reserves: bool) -> (Harness, Desk, impl FnMut(&mut Harness)) {
     let mut harness = Harness::new(Env::PANEL, ());
     let (tick, tx) = harness.latest(0_u64);
@@ -454,13 +454,29 @@ fn paint_floor() {
 
 /// Planted: the same desk with no reserves declared. A chunk that
 /// outgrows its class is served from the store's free lists or its last
-/// page, which allocate nothing; the scratch does, when the strip's 43rd
-/// quad takes it past what any Paint before it drew.
+/// page, which allocate nothing; the scratch does, once, when the strip's
+/// 43rd quad takes it past what any Paint before it drew. The floor sees
+/// that one allocation, and the painter's counts say it is the scratch's.
 #[test]
-#[should_panic(expected = "allocation floor")]
 fn paint_floor_control() {
     let (mut harness, _desk, tick) = desk(false);
-    harness.assert_no_allocs(120, tick);
+    let before = harness.core().phases().paint_stats();
+    let floor = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        harness.assert_no_allocs(120, tick);
+    }));
+    let failure = floor.expect_err("the floor sees the allocation");
+    let message = failure.downcast_ref::<String>().map_or("", String::as_str);
+    assert!(
+        message.contains("allocation floor: 120 frames allocated 1 times on the app side"),
+        "{message}"
+    );
+    let after = harness.core().phases().paint_stats();
+    assert_eq!(after.scratch_grows - before.scratch_grows, 1, "{after:?}");
+    assert_eq!(after.pages, before.pages, "no page was made");
+    assert!(
+        after.chunk_moves > before.chunk_moves,
+        "chunks outgrew their class"
+    );
 }
 
 /// A steady tick writes no edge: 31 readers re-run, their reads unchanged.

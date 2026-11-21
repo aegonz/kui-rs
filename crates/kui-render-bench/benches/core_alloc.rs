@@ -1,6 +1,6 @@
-//! The core's allocation row for `cargo perfcheck`: `core/paint_tick`,
-//! the paint allocation floor's desk (A26, S7 §7) ticking on a window's
-//! phases with no renderer (`kui_core::ab::PaintLoad`, the timing check's
+//! The core's allocation row for `cargo perfcheck`: `core/paint_tick`, the
+//! paint allocation floor's desk ticking on a window's phases with no
+//! renderer (`kui_core::ab::PaintLoad`, the timing check's
 //! `core/paint_tick`): each chart's live chunk re-records, the crosshair
 //! moves by its origin row, and the grid and the strip grow within their
 //! reserves.

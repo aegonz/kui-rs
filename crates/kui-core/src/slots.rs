@@ -345,12 +345,14 @@ impl fmt::Debug for Siblings<'_> {
 ///
 /// It keeps no stack: from each node it steps to the first child, or else
 /// to the next sibling of the nearest ancestor that has one, below the
-/// root.
+/// root. [`Self::skip_children`] steps over the last node's subtree.
 #[derive(Clone)]
 pub struct Preorder<'a> {
     table: &'a NodeTable,
     root: u32,
     next: u32,
+    /// The node `next` returned last.
+    last: u32,
 }
 
 impl<'a> Preorder<'a> {
@@ -359,6 +361,31 @@ impl<'a> Preorder<'a> {
             table,
             root,
             next: root,
+            last: NIL,
+        }
+    }
+
+    /// Go on past the subtree of the node `next` returned last, without
+    /// visiting its descendants (nothing before the first `next`).
+    pub fn skip_children(&mut self) {
+        if self.last != NIL {
+            self.next = self.past(self.last);
+        }
+    }
+
+    /// The node after `index`'s subtree: the next sibling of `index` or of
+    /// its nearest ancestor that has one, below the root.
+    fn past(&self, mut index: u32) -> u32 {
+        let links = &self.table.links;
+        loop {
+            if index == self.root {
+                break NIL;
+            }
+            let next = links.next(index);
+            if next != NIL {
+                break next;
+            }
+            index = self.table.parent_index(index);
         }
     }
 }
@@ -371,23 +398,13 @@ impl Iterator for Preorder<'_> {
         if current == NIL {
             return None;
         }
-        let links = &self.table.links;
-        let first = links.first(current);
+        let first = self.table.links.first(current);
         self.next = if first == NIL {
-            let mut index = current;
-            loop {
-                if index == self.root {
-                    break NIL;
-                }
-                let next = links.next(index);
-                if next != NIL {
-                    break next;
-                }
-                index = self.table.parent_index(index);
-            }
+            self.past(current)
         } else {
             first
         };
+        self.last = current;
         self.table.id_of_linked(current)
     }
 }

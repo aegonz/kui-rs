@@ -1,4 +1,5 @@
-//! The paint store: the only CPU copy of the records (`delta.rs:4`).
+//! The paint store: the only CPU copy of the records (a frame's delta
+//! carries copies of the changed segments only).
 //!
 //! Fixed pages of 16-byte blocks that never move and are never freed, cut
 //! into power-of-two chunks from 64 B (four blocks). Each class keeps a

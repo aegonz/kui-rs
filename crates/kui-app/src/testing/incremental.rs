@@ -94,7 +94,8 @@
 //!   widths run with wrapping labels beside them;
 //! - paint: a leaf mounted with a segment draws rects and a line from its
 //!   Paint reads' sum and its size (`strokes`), now and then nothing;
-//!   [`Op::Palette`] sets palette slots through a lease. The window's
+//!   [`Op::Palette`] sets palette slots through a lease, and [`Op::Full`]
+//!   makes the next frame FULL, as a renderer's resync does. The window's
 //!   deltas are applied to a drawing-side model (`drawn`), as kui-render
 //!   would hold them.
 //!
@@ -304,6 +305,9 @@ const INBOX_ROOM: usize = 16;
 pub const BURST: u8 = 8;
 /// The events the live window ingests a frame, both inboxes together.
 pub const INGEST: usize = 3;
+
+/// Steps between FULL frames ([`Op::Full`]).
+const FULL_EVERY: u64 = 29;
 /// The values drawn: a small range, so equal stores and sets come up.
 const VALUES: u64 = 4;
 /// The live window's hit index: a parent with more than two children
@@ -1099,6 +1103,10 @@ pub enum Op {
         /// Its value.
         value: u64,
     },
+    /// Make the next frame FULL, as a renderer's resync does: it replays
+    /// the painter's store and writes every node's props again. Not drawn:
+    /// every 29th step has one.
+    Full,
     /// Set `count` palette slots from `first` through a lease, to greys
     /// from `seed`.
     Palette {
@@ -1127,6 +1135,7 @@ impl Op {
                 | Self::Fire { .. }
                 | Self::MemoInput { .. }
                 | Self::Palette { .. }
+                | Self::Full
         )
     }
 
@@ -1155,6 +1164,7 @@ impl Op {
             Self::Fire { .. } => "fire",
             Self::MemoInput { .. } => "memo input",
             Self::Palette { .. } => "palette",
+            Self::Full => "full",
         }
     }
 
@@ -1213,6 +1223,7 @@ impl Op {
             Self::Palette { first, count, seed } => {
                 side.palette(first, &palette_entries(count, seed));
             }
+            Self::Full => side.full(),
         }
     }
 }
@@ -1264,6 +1275,8 @@ pub trait Verbs {
     fn memo_input(&mut self, input: u8, value: u64);
     /// Set palette slots from `first`.
     fn palette(&mut self, first: u16, entries: &[PaletteEntry]);
+    /// Make the next frame FULL.
+    fn full(&mut self);
 }
 
 /// One node as both sides are compared.
@@ -1885,6 +1898,9 @@ pub struct Reference {
     /// a frame.
     palette: Vec<PaletteEntry>,
     palette_set: bool,
+    /// The next frame is FULL ([`Op::Full`]): every node's Props runs, and
+    /// it presents.
+    full: bool,
 }
 
 /// What the model says a painting node's segment holds after a frame.
@@ -2254,6 +2270,9 @@ impl Reference {
                 .into_iter()
                 .map(|key| (key, BUILD)),
         );
+        if self.full {
+            due.extend(self.live.iter().map(|&key| (key, PROPS)));
+        }
         let marked = std::mem::take(&mut self.marked);
         self.toggled = marked.contains(&Src::Sidebar);
         for src in marked {
@@ -3450,6 +3469,12 @@ impl Verbs for Reference {
         self.palette[start..end].copy_from_slice(entries);
         self.palette_set = true;
     }
+
+    /// As `Phases::frame` with `full`: every mounted node's Props is
+    /// marked at the frame's start.
+    fn full(&mut self) {
+        self.full = true;
+    }
 }
 
 /// The world's memos that read `src`, directly or through another memo.
@@ -4224,7 +4249,8 @@ impl Root {
             | Op::Sidebar { .. }
             | Op::Fire { .. }
             | Op::MemoInput { .. }
-            | Op::Palette { .. } => {
+            | Op::Palette { .. }
+            | Op::Full => {
                 self.report
                     .refused
                     .push(format!("{op:?}: not a structure op"));
@@ -4642,6 +4668,10 @@ impl Live {
                         .expect("the oracle's slots fit the palette");
                 });
             }
+            Op::Full => {
+                self.harness.core_mut().ask_full();
+                self.harness.edit(|_| {});
+            }
             _ => self.queued.push(op),
         }
     }
@@ -4904,17 +4934,17 @@ pub enum Check {
     /// segment (drawn exactly when it records something; its records, in
     /// its root's units, its layer and its root's origin row), a segment
     /// root's origin row, the drawing order along the tree, or the
-    /// palette (S7 §8 a).
+    /// palette.
     Records,
     /// The drawing side differs from the painter's store: a published
     /// segment's id, key (its node's label), layer, root row or records,
-    /// or a drawn segment the store holds no published one for (§8 b).
+    /// or a drawn segment the store holds no published one for.
     Store,
     /// The segments a step wrote or removed are not those whose model
-    /// records changed (§8 c).
+    /// records changed.
     Writes,
     /// A FULL replay applied to an empty drawing side differs from the
-    /// one the frames built (§8 d).
+    /// one the frames built.
     Replay,
     /// A painting node that waits for no Paint draws, re-run now, other
     /// records than the painter holds (F-163).
@@ -5246,6 +5276,16 @@ fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Fa
             *summary.by_kind.entry(op.name()).or_default() += 1;
             batch.push(op);
         }
+        // Every FULL_EVERY-th step is FULL too, with its batch. It is not
+        // drawn, so the draws stay as they were without it.
+        if (summary.steps + 1).is_multiple_of(FULL_EVERY) && summary.ops + batch.len() < run.ops {
+            let op = Op::Full;
+            woke |= reference.wakes(&op);
+            op.apply(&mut reference, &mut removed);
+            live.apply(op);
+            *summary.by_kind.entry(op.name()).or_default() += 1;
+            batch.push(op);
+        }
         summary.peak = summary.peak.max(reference.len());
         let fingerprint = live.phases().edge_fingerprint();
         let demand = reference.demand(structure);
@@ -5384,9 +5424,9 @@ fn check_report(
 }
 
 /// A step built once if it woke, and presented if it also changed what is
-/// drawn: an origin row, a segment's records or the palette. Key edits
-/// come with respreads the model does not follow: a step may present them,
-/// and the store and records checks judge them.
+/// drawn (an origin row, a segment's records or the palette) or was FULL.
+/// Key edits come with respreads the model does not follow: a step may
+/// present them, and the store and records checks judge them.
 fn check_frames(
     reference: &mut Reference,
     step: &Step,
@@ -5400,22 +5440,24 @@ fn check_frames(
         records_changed,
         std::mem::take(&mut reference.palette_set),
         lasts.iter().any(|last| last.key_edits > 0),
+        std::mem::take(&mut reference.full),
     );
-    let shown = why.0 || why.1 || why.2 || why.3;
+    let shown = why.0 || why.1 || why.2 || why.3 || why.4;
     let want = (u64::from(woke), u64::from(woke && shown));
     if (step.builds, step.frames) != want {
         failures.push((
             Check::Frames,
             format!(
                 "the step {step:?}; the model's (builds, frames) {want:?}, as (origin rows, \
-                 records, palette, key edits) changed: {why:?}"
+                 records, palette, key edits, FULL) changed: {why:?}"
             ),
         ));
     }
 }
 
 /// The drawing side after a step, against the model's segments before and
-/// after it: §8 (a) to (d), then the F-163 recheck.
+/// after it: the records, the store, the writes and the replay, then the
+/// F-163 recheck.
 fn check_drawing(
     reference: &Reference,
     live: &mut Live,
@@ -5808,8 +5850,8 @@ fn scale_row(scale: f32) -> RowLocal {
     RowLocal::new(None, RowKind::Affine).with_affine([[scale, 0.0], [0.0, scale], [0.0, 0.0]])
 }
 
-/// Part of §8 (a): the window's origin row is the scale, and each segment
-/// root's is its offset under its parent root's row.
+/// Part of the records check: the window's origin row is the scale, and
+/// each segment root's is its offset under its parent root's row.
 fn check_origin_rows(
     reference: &Reference,
     live: &Live,
@@ -5856,8 +5898,8 @@ fn check_origin_rows(
     }
 }
 
-/// §8 (a): the drawing side holds the model's segments and no other, its
-/// origin rows, its order along the tree and its palette.
+/// The records check: the drawing side holds the model's segments and no
+/// other, its origin rows, its order along the tree and its palette.
 fn check_records(
     reference: &Reference,
     live: &Live,
@@ -5959,8 +6001,8 @@ fn check_records(
     }
 }
 
-/// §8 (b): the drawing side holds each published segment as the store
-/// does, keyed by its node's label, and nothing the store has not
+/// The store check: the drawing side holds each published segment as the
+/// store does, keyed by its node's label, and nothing the store has not
 /// published.
 fn check_store(live: &Live, drawn: &Drawn, failures: &mut Vec<(Check, String)>) {
     let (nodes, phases) = (live.nodes(), live.phases());
@@ -6046,8 +6088,9 @@ fn check_store(live: &Live, drawn: &Drawn, failures: &mut Vec<(Check, String)>) 
     }
 }
 
-/// §8 (c): a step wrote exactly the segments whose model records changed
-/// and removed exactly those that stopped drawing (but on a FULL step).
+/// The writes check: a step wrote exactly the segments whose model records
+/// changed and removed exactly those that stopped drawing (but on a FULL
+/// step).
 fn check_writes(
     before: &BTreeMap<Key, Want>,
     want: &BTreeMap<Key, Want>,
@@ -6084,7 +6127,7 @@ fn check_writes(
     }
 }
 
-/// §8 (d): what a FULL frame would publish now, applied to an empty
+/// The replay check: what a FULL frame would publish now, applied to an empty
 /// drawing side, is the drawing side the frames built: its segments, its
 /// origin rows (every live one; the frames' side keeps the rows of nodes
 /// since gone) and its palette.

@@ -59,7 +59,7 @@
 //!   children, then back). What a parent's re-run costs a child, compare
 //!   included.
 //! - `core/paint_{tick,equal,full}`: a window's phases over the paint
-//!   floor's B1-shaped desk (six charts of 16 chunk segments of 32 bars, a
+//!   floor's chart-shaped desk (six charts of 16 chunk segments of 32 bars, a
 //!   grid, a strip and an overlay crosshair), with no renderer. Per frame,
 //!   `tick` moves the tick on (each chart's live chunk re-records, the
 //!   crosshair moves by its origin row), `equal` re-paints every chunk to

@@ -908,13 +908,14 @@ pub fn strip_quads(t: u64) -> u32 {
     STRIP_QUADS - u32::from(t < 76)
 }
 
-/// A B1-shaped paint scene of quads and lines (S7 §7).
+/// A chart-shaped paint scene of quads and lines: the paint allocation
+/// floor's.
 ///
-/// [`CHARTS`] charts, each a segment root of [`CHUNKS`] chunk segments
-/// of [`CHUNK_BARS`] bars, each chart's last chunk drawing its last bar
-/// from the tick; a grid whose lines grow from 5 to [`GRID_LINES`] and a
-/// strip whose quads grow from 42 to [`STRIP_QUADS`] (Am-6's cause:
-/// records that grow in the steady phase); an overlay crosshair the tick
+/// [`CHARTS`] charts, each a segment root of [`CHUNKS`] chunk segments of
+/// [`CHUNK_BARS`] bars, each chart's last chunk drawing its last bar from
+/// the tick; a grid whose lines grow from 5 to [`GRID_LINES`] and a strip
+/// whose quads grow from 42 to [`STRIP_QUADS`] (records that grow in the
+/// steady phase, which a floor must see); an overlay crosshair the tick
 /// moves, by its origin row.
 ///
 /// Every chunk reads a pulse in Paint and draws the same bars whatever it

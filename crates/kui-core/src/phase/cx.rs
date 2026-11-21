@@ -1193,7 +1193,9 @@ impl PaintCx<'_> {
     /// Draw `f`'s records with `row`, one of the node's own rows, in that
     /// row's units: Props gives the row its transform, parented to the
     /// node's origin row ([`PropsCx::origin_row`]). Only a segment root
-    /// has an origin row, so only a root draws groups.
+    /// has an origin row, so only a root draws groups. A release build
+    /// draws a group off a root or with another's row as the node's other
+    /// records, and counts it ([`crate::paint::PaintStats::bad_groups`]).
     ///
     /// # Panics
     ///
@@ -1211,6 +1213,13 @@ impl PaintCx<'_> {
             "{:?} draws a group with {row:?}, which is not one of its rows",
             self.node
         );
+        if !(self.root && self.own.iter().any(|own| own == row)) {
+            if !self.recheck {
+                self.scratch.bad_groups += 1;
+            }
+            f(self);
+            return;
+        }
         let (base, outer) = (self.base, self.row);
         self.base = [0.0; 2];
         self.row = RowIndex::new(row.index()).expect("row indices are below 2^24");

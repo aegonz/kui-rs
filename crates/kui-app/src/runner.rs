@@ -83,7 +83,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow as WinitFlow, EventLoop, Ev
 use winit::window::{Window, WindowId};
 
 use crate::drawing::Drawing;
-use crate::window::{CoreWindow, Viewport};
+use crate::window::{CoreWindow, Viewport, renderer_config};
 
 /// What [`run`] opens.
 #[derive(Debug, Clone)]
@@ -97,8 +97,10 @@ pub struct WindowOptions {
     pub resizable: bool,
     /// The phases' settings.
     pub config: Config,
-    /// The renderer's capacities. Its `clear` is not read: the background
-    /// sets it.
+    /// The renderer's capacities, raised to hold `config`'s window: a
+    /// segment a node, and a row each of its rows and origin rows
+    /// ([`crate::renderer_config`]). Its `clear` is not read: the
+    /// background sets it.
     pub renderer: WindowConfig,
     /// The colour the layer shows before the first frame and beside the
     /// last frame during a live resize, the renderer's clear colour, and
@@ -329,7 +331,7 @@ fn clear_colour(background: Color) -> wgpu::Color {
 }
 
 /// The surface's options and the renderer's config for a window of
-/// `options`. The composite is a render pass, so the drawable asks no
+/// `options` ([`renderer`]). The composite is a render pass, so the drawable asks no
 /// usage but `RENDER_ATTACHMENT` and the layer keeps `framebufferOnly`;
 /// the renderer clears to the background ([`clear_colour`]).
 fn drawing_options(options: &WindowOptions) -> (SurfaceOptions, WindowConfig) {
@@ -338,11 +340,11 @@ fn drawing_options(options: &WindowOptions) -> (SurfaceOptions, WindowConfig) {
         extra_usages: wgpu::TextureUsages::empty(),
         background: options.background,
     };
-    let renderer = WindowConfig {
+    let config = WindowConfig {
         clear: clear_colour(options.background),
-        ..options.renderer
+        ..renderer(options)
     };
-    (surface, renderer)
+    (surface, config)
 }
 
 /// The geometry of a content `size` in device pixels at `scale`.
@@ -729,6 +731,12 @@ impl ApplicationHandler<Notice> for App {
     }
 }
 
+/// The renderer a window of `options` opens with: its capacities raised
+/// to hold its phases' nodes and rows.
+fn renderer(options: &WindowOptions) -> WindowConfig {
+    renderer_config(&options.config, options.renderer)
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
@@ -765,6 +773,22 @@ mod tests {
             let _ = done.send(());
         })
         .expect("spawn")
+    }
+
+    /// A window's renderer holds a segment for each of its nodes and a row
+    /// for each of its rows and origin rows (kui-render drops rows past
+    /// its `max_rows`), above the renderer's defaults.
+    #[test]
+    fn a_window_s_renderer_holds_its_phases() {
+        let options = WindowOptions::default();
+        let config = options.config;
+        let renderer = renderer(&options);
+        assert!(renderer.max_segments as usize >= config.nodes);
+        assert!(renderer.max_rows as usize >= config.rows + config.nodes);
+        assert!(
+            renderer.max_rows > options.renderer.max_rows,
+            "the defaults are raised"
+        );
     }
 
     /// D4: a UI thread that ended in time has dropped its reference, so
