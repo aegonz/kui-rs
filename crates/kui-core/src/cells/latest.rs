@@ -23,7 +23,7 @@
 
 use std::marker::PhantomData;
 
-use super::changed::{CellId, Changes};
+use super::changed::{CellId, Changes, InWindow};
 use super::marks::{CellMarks, Sub, SubscribeError, new_marks};
 use super::sync::{Arc, AtomicU64, Ordering, spin_loop};
 
@@ -217,6 +217,7 @@ pub struct Latest<T: Words> {
     pub(crate) inner: Arc<Inner>,
     /// The window's subscription, for a cell made for several windows.
     sub: Option<Sub>,
+    at: InWindow,
     value: PhantomData<fn() -> T>,
 }
 
@@ -271,10 +272,12 @@ impl<T: Words> Latest<T> {
             last: words,
             value: PhantomData,
         };
+        let at = InWindow::new(inner.marks.window(sub.as_ref()), Arc::as_ptr(&inner).addr());
         (
             Self {
                 inner,
                 sub,
+                at,
                 value: PhantomData,
             },
             tx,
@@ -291,9 +294,11 @@ impl<T: Words> Latest<T> {
     /// When the cell was made for one window, every slot is taken, or the
     /// window's change set is full.
     pub fn subscribe(&self, changes: &Changes) -> Result<Self, SubscribeError> {
+        let sub = self.inner.marks.subscribe(changes)?;
         Ok(Self {
             inner: Arc::clone(&self.inner),
-            sub: Some(self.inner.marks.subscribe(changes)?),
+            at: InWindow::new((sub.changes(), sub.id()), self.at.cell),
+            sub: Some(sub),
             value: PhantomData,
         })
     }
@@ -307,12 +312,12 @@ impl<T: Words> Latest<T> {
 
     /// The cell's bit in this handle's window's [`Changes`].
     pub fn id(&self) -> CellId {
-        self.window().1
+        self.at.id
     }
 
     /// This handle's window and the cell's id there.
-    pub(crate) fn window(&self) -> (&Changes, CellId) {
-        self.inner.marks.window(self.sub.as_ref())
+    pub(crate) const fn at(&self) -> InWindow {
+        self.at
     }
 
     /// The value this window's last drain captured (on the cell's first
@@ -333,6 +338,7 @@ impl<T: Words> Clone for Latest<T> {
         Self {
             inner: Arc::clone(&self.inner),
             sub: self.sub.clone(),
+            at: self.at,
             value: PhantomData,
         }
     }

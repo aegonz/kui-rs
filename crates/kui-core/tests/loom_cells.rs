@@ -515,12 +515,12 @@ fn a_late_subscription_sees_the_store_or_its_mark_shared() {
 
 /// Slot reuse across three threads: a writer stores while window B's
 /// last handle drops on another thread and the UI thread runs B's frame
-/// (its take, then its drain), then subscribes window C (which reclaims
-/// B's slot once it is released). Once all are done, B runs a second frame
-/// only if it was woken again. loom fails the model if a slot's mark is
-/// rewritten while the writer reads it; at the end B's ids hold no
-/// duplicate (no id freed twice), B's one id is free (a drop the first
-/// frame missed woke the second), and C can subscribe.
+/// (its take, then, when it took a change, its drain), then subscribes
+/// window C (which reclaims B's slot once it is released). Once all are
+/// done, B runs a second frame only if it was woken again. loom fails the
+/// model if a slot's mark is rewritten while the writer reads it; at the
+/// end B's ids hold no duplicate (no id freed twice), B's one id is free (a
+/// drop the first frame missed woke the second), and C can subscribe.
 #[test]
 fn a_reclaimed_slot_is_never_rewritten_under_the_writer() {
     loom::model(|| {
@@ -534,9 +534,11 @@ fn a_reclaimed_slot_is_never_rewritten_under_the_writer() {
             tx.store(1);
         });
         let dropper = thread::spawn(move || drop(in_b));
+        // As `Rows::take`: the drain only after a take that took a change.
         let frame = |b: &Changes| {
-            b.take(|_| {});
-            b.drain_retired(&mut Vec::new(), |_| {});
+            if b.take(|_| {}) {
+                b.drain_retired(&mut Vec::new(), |_| {});
+            }
         };
         frame(&b);
         let in_c = cell.subscribe(&c);

@@ -35,13 +35,15 @@
 use std::cell::Cell;
 use std::sync::{Arc, Weak};
 
-use super::changed::{CellId, Changes, Retired};
+use super::changed::{CellId, Changes, InWindow, Retired};
 use super::latest::{self, Latest, Words};
 use super::shared::{self, Shared};
 
 /// One window's cell rows, owned by its UI thread.
 pub struct Rows {
     changes: Changes,
+    /// The set's address, which each read's handle is checked against.
+    set: usize,
     rows: Box<[Row]>,
     /// The drain's list of ended subscriptions, reused.
     retired: Vec<Retired>,
@@ -96,6 +98,7 @@ impl Rows {
         assert!(changes.attach_rows(), "a change set has one row table");
         Self {
             changes: changes.clone(),
+            set: changes.addr(),
             rows: (0..changes.capacity()).map(|_| Row::default()).collect(),
             retired: Vec::new(),
         }
@@ -103,10 +106,19 @@ impl Rows {
 
     /// The window's drain: take its changed bits, refresh the row of each
     /// changed cell that has one, and report each changed id to `changed`
-    /// (to mark its readers). Then release the rows and ids of the
-    /// several-window cells whose subscriptions here ended. Returns
-    /// whether anything changed.
-    pub fn take(&mut self, mut changed: impl FnMut(CellId)) -> bool {
+    /// (to mark its readers). Then, when it took a change, release the rows
+    /// and ids of the several-window cells whose subscriptions here ended.
+    /// Returns whether anything changed.
+    #[inline]
+    pub fn take(&mut self, changed: impl FnMut(CellId)) -> bool {
+        // An idle window's frame reads one flag, inline.
+        self.changes.is_changed() && self.take_changed(changed)
+    }
+
+    /// [`Self::take`] past its flag load. Out of line, so the frame's
+    /// own loops keep their registers.
+    #[inline(never)]
+    fn take_changed(&mut self, mut changed: impl FnMut(CellId)) -> bool {
         let rows = &mut self.rows;
         let any = self.changes.take(|id| {
             let row = &mut rows[id.index()];
@@ -118,9 +130,13 @@ impl Rows {
             }
             changed(id);
         });
-        self.changes.drain_retired(&mut self.retired, |retired| {
-            rows[retired.id.index()].clear();
-        });
+        // A retire marks its id after it, so a drain that took no change
+        // has nothing retired to find.
+        if any {
+            self.changes.drain_retired(&mut self.retired, |retired| {
+                rows[retired.id.index()].clear();
+            });
+        }
         any
     }
 
@@ -131,14 +147,10 @@ impl Rows {
     ///
     /// If `cell` belongs to another window's [`Changes`].
     pub fn latest<T: Words>(&self, cell: &Latest<T>) -> T {
-        let key = Arc::as_ptr(&cell.inner).addr();
-        let row = self.row(cell.window());
-        if row.key.get() != key {
-            row.fill(
-                key,
-                cell.inner.read(),
-                Arc::<latest::Inner>::downgrade(&cell.inner),
-            );
+        let at = cell.at();
+        let row = self.row(at);
+        if row.key.get() != at.cell {
+            row.fill_latest(at.cell, &cell.inner);
         }
         T::from_words(row.words.get())
     }
@@ -150,29 +162,25 @@ impl Rows {
     ///
     /// If `cell` belongs to another window's [`Changes`].
     pub fn shared<'a, T: Send + Sync + 'static>(&'a self, cell: &'a Shared<T>) -> &'a T {
-        let key = Arc::as_ptr(&cell.inner).addr();
-        let row = self.row(cell.window());
-        if row.key.get() != key {
-            let slot = cell.inner.claim() as u64;
-            row.fill(
-                key,
-                [slot, 0, 0, 0],
-                Arc::<shared::Inner<T>>::downgrade(&cell.inner),
-            );
+        let at = cell.at();
+        let row = self.row(at);
+        if row.key.get() != at.cell {
+            row.fill_shared(at.cell, &cell.inner);
         }
         // SAFETY: the row holds a claim on this slot of `cell` (its key is
-        // the cell's address, and the weak hold keeps the address from
+        // the cell's address, which the handle took from its own `inner`
+        // when it was made, and the weak hold keeps the address from
         // naming another cell). Only `take` and `drop` move the claim, both
         // through `&mut self`, so it outlives every `&T` this `&self` lends.
         unsafe { cell.inner.pinned(row.words.get()[0] as usize) }
     }
 
-    fn row(&self, (changes, id): (&Changes, CellId)) -> &Row {
+    fn row(&self, at: InWindow) -> &Row {
         assert!(
-            changes.same(&self.changes),
+            at.set == self.set,
             "a row table reads only its own window's cells"
         );
-        &self.rows[id.index()]
+        &self.rows[at.id.index()]
     }
 
     /// The change set this table reads.
@@ -182,6 +190,28 @@ impl Rows {
 }
 
 impl Row {
+    /// A `Latest`'s first read in this window: its words now. Out of line,
+    /// as a read's rare branch, so the loops that read rows keep no
+    /// registers for it.
+    #[cold]
+    #[inline(never)]
+    fn fill_latest(&self, key: usize, cell: &Arc<latest::Inner>) {
+        self.fill(key, cell.read(), Arc::<latest::Inner>::downgrade(cell));
+    }
+
+    /// A `Shared`'s first read in this window: a claim on its current
+    /// publication. Out of line, as [`Self::fill_latest`].
+    #[cold]
+    #[inline(never)]
+    fn fill_shared<T: Send + Sync + 'static>(&self, key: usize, cell: &Arc<shared::Inner<T>>) {
+        let slot = cell.claim() as u64;
+        self.fill(
+            key,
+            [slot, 0, 0, 0],
+            Arc::<shared::Inner<T>>::downgrade(cell),
+        );
+    }
+
     /// Make this the row of the cell at `key`. A cell the row named before
     /// is gone (its id was free to reuse), so what it held is moot.
     fn fill(&self, key: usize, words: [u64; 4], cell: Weak<dyn Capture>) {

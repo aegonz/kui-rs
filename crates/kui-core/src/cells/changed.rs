@@ -27,6 +27,31 @@ use super::sync::{Arc, AtomicBool, AtomicU64, Mutex, MutexGuard, Ordering};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CellId(u32);
 
+/// A handle's place in its window: its change set's address, the cell's
+/// id there, and the cell's own address (its row's key). A row read
+/// checks, indexes and matches with these, kept in the handle so a read
+/// that finds its row filled does not look through the cell. The handle
+/// keeps its set and its cell alive, so neither address names anything
+/// else while the handle lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InWindow {
+    pub(crate) set: usize,
+    pub(crate) cell: usize,
+    pub(crate) id: CellId,
+}
+
+impl InWindow {
+    /// The place of the cell at address `cell` in `changes`' window, as
+    /// `id`.
+    pub(crate) fn new((changes, id): (&Changes, CellId), cell: usize) -> Self {
+        Self {
+            set: changes.addr(),
+            cell,
+            id,
+        }
+    }
+}
+
 impl CellId {
     /// The id as an index (below [`Changes::capacity`]).
     pub const fn index(self) -> usize {
@@ -146,6 +171,11 @@ impl Changes {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 
+    /// The set's address: equal for two live sets only when they are one.
+    pub(crate) fn addr(&self) -> usize {
+        Arc::as_ptr(&self.inner).addr()
+    }
+
     /// Mark `id` changed; the first mark after a take wakes the window.
     pub(crate) fn mark(&self, id: CellId) {
         let inner = &*self.inner;
@@ -176,17 +206,27 @@ impl Changes {
     /// (its row's claim), then its slot's release, and its id freed if the
     /// slot was not revived meanwhile. `scratch` is reused. With nothing
     /// retired it reads one flag.
+    #[inline]
     pub(crate) fn drain_retired(
         &self,
         scratch: &mut Vec<Retired>,
-        mut release_row: impl FnMut(&Retired),
+        release_row: impl FnMut(&Retired),
     ) {
         // A load first: most frames retire nothing, and a load is cheaper
         // than the swap. A retire's flag precedes its mark, so the frame
         // that mark wakes sees it.
-        if !self.inner.retiring.load(Ordering::Acquire)
-            || !self.inner.retiring.swap(false, Ordering::AcqRel)
-        {
+        if self.inner.retiring.load(Ordering::Acquire) {
+            self.drain_retired_now(scratch, release_row);
+        }
+    }
+
+    /// [`Self::drain_retired`] past its flag load. Out of line: a frame
+    /// rarely has a subscription that ended, and inlined, the pass's locks
+    /// and loops took registers from the frame's own loops.
+    #[cold]
+    #[inline(never)]
+    fn drain_retired_now(&self, scratch: &mut Vec<Retired>, mut release_row: impl FnMut(&Retired)) {
+        if !self.inner.retiring.swap(false, Ordering::AcqRel) {
             return;
         }
         std::mem::swap(&mut self.ids().retired, scratch);
