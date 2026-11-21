@@ -45,6 +45,9 @@
 //!   row freed earlier, every mounted node is reachable from the roots,
 //!   row blocks are disjoint, and the reserve totals, live rows and node
 //!   count match;
+//! - the draw-order labels given rise strictly along the table's tree
+//!   order, none sits under an unlabelled parent, and after a step that
+//!   built every node has one (`Order`);
 //! - the (node, lane) pairs that ran are the model's: the readers of what
 //!   changed, the lanes a read list or phase write changed, a new node's
 //!   Build to Props, the runs and Builds deferred from the last frame, and
@@ -1849,6 +1852,10 @@ pub enum Check {
     RowsDisjoint,
     /// The reserve totals, live rows or node count differ from the model's.
     Totals,
+    /// A draw-order label is not past the one before it in tree order, a
+    /// labelled node has an unlabelled parent, or a node is unlabelled
+    /// after a step that built.
+    Order,
     /// The window's demand class before a step was below the class of
     /// the work the model was asked for: that work would be scheduled
     /// late.
@@ -2101,7 +2108,7 @@ pub fn check_with(run: &Run, plant: impl FnOnce(&mut Phases)) -> Result<Summary,
                 ),
             ));
         }
-        check_step(&reference, &live, &mut failures);
+        check_step(&reference, &live, seen.step.builds != 0, &mut failures);
         // A fresh window runs what the live one deferred: the comparison
         // waits for a step with nothing deferred.
         fresh_owed |= summary.steps % run.fresh_every == 0;
@@ -2130,8 +2137,45 @@ pub fn check_with(run: &Run, plant: impl FnOnce(&mut Phases)) -> Result<Summary,
     Ok(summary)
 }
 
-/// The checks every step makes on the window as it stands.
-fn check_step(reference: &Reference, live: &Live, failures: &mut Vec<(Check, String)>) {
+/// The first fault in the draw-order labels along the table's tree order
+/// (see [`Check::Order`]); with `built`, an unlabelled node is one.
+fn order_fault(nodes: &NodeTable, built: bool) -> Option<String> {
+    let mut last = None;
+    for root in nodes.roots() {
+        for id in nodes.preorder(root).into_iter().flatten() {
+            let node = nodes.node(id).expect("a walked id is mounted");
+            let Some(label) = node.label() else {
+                if built {
+                    return Some(format!("{id:?} is unlabelled after a frame"));
+                }
+                continue;
+            };
+            if let Some((before, at)) = last
+                && label <= at
+            {
+                return Some(format!(
+                    "{id:?}'s label {label} is not past {before:?}'s {at}"
+                ));
+            }
+            if let Some(parent) = node.parent()
+                && nodes.node(parent).and_then(|p| p.label()).is_none()
+            {
+                return Some(format!("{id:?} is labelled under unlabelled {parent:?}"));
+            }
+            last = Some((id, label));
+        }
+    }
+    None
+}
+
+/// The checks every step makes on the window as it stands; `built`: the
+/// step built a frame.
+fn check_step(
+    reference: &Reference,
+    live: &Live,
+    built: bool,
+    failures: &mut Vec<(Check, String)>,
+) {
     if let Some(difference) = live.project().first_difference(&reference.project()) {
         failures.push((Check::Structure, difference));
     }
@@ -2158,6 +2202,9 @@ fn check_step(reference: &Reference, live: &Live, failures: &mut Vec<(Check, Str
                 walked.len()
             ),
         ));
+    }
+    if let Some(detail) = order_fault(nodes, built) {
+        failures.push((Check::Order, detail));
     }
     let mut blocks = Vec::with_capacity(scanned.len());
     let mut live_rows = HashSet::new();

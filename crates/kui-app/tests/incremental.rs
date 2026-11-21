@@ -109,6 +109,12 @@ fn a_row_block_that_keeps_its_generation_is_caught() {
 }
 
 #[test]
+fn a_move_that_keeps_its_draw_order_labels_is_caught() {
+    let failure = hunt(Mutant::MoveKeepsLabels);
+    assert!(failure.failed(Check::Order), "{failure}");
+}
+
+#[test]
 fn a_dropped_reverse_edge_is_caught() {
     let failure = hunt_edges(EdgeMutant::DropEdge, &[]);
     assert!(failure.failed(Check::Edges), "{failure}");

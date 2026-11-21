@@ -243,7 +243,15 @@ impl<T> Ids<T> {
     /// Whether a lease would succeed: a slot is free, or the space has
     /// room for a new one.
     pub fn can_lease(&self) -> bool {
-        self.free != END || self.entries.len() < Self::MAX_SLOTS as usize
+        self.can_lease_below(Self::MAX_SLOTS)
+    }
+
+    /// Whether a lease would succeed in a space capped at `slots` slots
+    /// (at most [`Ids::MAX_SLOTS`]): a slot is free, or the space holds
+    /// fewer. A space never leased past the cap has every free slot below
+    /// it.
+    pub fn can_lease_below(&self, slots: u32) -> bool {
+        self.free != END || self.entries.len() < slots.min(Self::MAX_SLOTS) as usize
     }
 
     /// Lease a slot: the most recently freed one, with its generation

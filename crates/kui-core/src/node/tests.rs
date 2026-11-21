@@ -500,3 +500,266 @@ fn the_table_crosses_threads() {
     send_sync::<NodeTable>();
     send_sync::<NodeId>();
 }
+
+/// Every node in the whole table's tree order: the roots in order, each
+/// subtree in pre-order.
+fn tree_order(t: &NodeTable) -> Vec<NodeId> {
+    t.roots()
+        .iter()
+        .flat_map(|root| t.preorder(root).unwrap())
+        .collect()
+}
+
+/// Check the labels: those given rise strictly along tree order, and an
+/// unlabelled node's subtree is unlabelled. Returns how many are not
+/// labelled yet.
+fn check_labels(t: &NodeTable) -> usize {
+    let mut last = 0;
+    let mut unlabelled = 0;
+    for id in tree_order(t) {
+        let node = t.node(id).unwrap();
+        match node.label() {
+            Some(label) => {
+                assert!(label > last, "{id:?}'s label {label} is not past {last}");
+                last = label;
+                let parent = node.parent().map(|p| t.node(p).unwrap().label());
+                assert_ne!(
+                    parent,
+                    Some(None),
+                    "{id:?} is labelled under an unlabelled parent"
+                );
+            }
+            None => unlabelled += 1,
+        }
+    }
+    unlabelled
+}
+
+/// Label the table; returns the nodes `label_pending` reported.
+fn label(t: &mut NodeTable) -> Vec<(NodeId, u64)> {
+    let mut given = Vec::new();
+    t.label_pending(|id, label| given.push((id, label)));
+    assert!(!t.labels_pending());
+    assert_eq!(check_labels(t), 0, "every node is labelled");
+    given
+}
+
+#[test]
+fn labels_rise_along_tree_order_across_roots() {
+    let mut t = NodeTable::new();
+    let a = t.mount(None, At::End, spec()).unwrap();
+    let b = t.mount(None, At::End, spec()).unwrap();
+    let a1 = t.mount(Some(a), At::End, spec()).unwrap();
+    let b1 = t.mount(Some(b), At::End, spec()).unwrap();
+    let a0 = t.mount(Some(a), At::Start, spec()).unwrap();
+    assert!(t.labels_pending());
+    assert_eq!(check_labels(&t), 5, "nothing is labelled at mount");
+    let given = label(&mut t);
+    let order = [a, a0, a1, b, b1];
+    assert_eq!(tree_order(&t), order);
+    let mut reported: Vec<_> = given.iter().map(|&(id, _)| id).collect();
+    reported.sort_by_key(|id| id.index());
+    let mut want = order.to_vec();
+    want.sort_by_key(|id| id.index());
+    assert_eq!(reported, want, "each node reported once");
+    for (id, label) in given {
+        assert_eq!(t.node(id).unwrap().label(), Some(label));
+    }
+    // Past the last label, nodes are END_STEP apart.
+    let labels: Vec<u64> = order
+        .iter()
+        .map(|&id| t.node(id).unwrap().label().unwrap())
+        .collect();
+    assert!(
+        labels.windows(2).all(|w| w[1] - w[0] == END_STEP),
+        "{labels:?}"
+    );
+    assert_eq!(label(&mut t), [], "a second call labels nothing");
+    let stats = t.order_stats();
+    assert_eq!(
+        (stats.labelled, stats.relabelled, stats.respreads),
+        (5, 0, 0)
+    );
+}
+
+/// Mount `fanout` children under each of `parents`, a level at a time as
+/// Build does (shallowest first); returns the deepest level.
+fn mount_levels(t: &mut NodeTable, parents: &[NodeId], fanout: usize, levels: usize) -> usize {
+    let mut level = parents.to_vec();
+    let mut mounted = 0;
+    for _ in 0..levels {
+        let mut next = Vec::new();
+        for &parent in &level {
+            for _ in 0..fanout {
+                next.push(t.mount(Some(parent), At::End, spec()).unwrap());
+            }
+        }
+        mounted += next.len();
+        level = next;
+    }
+    mounted
+}
+
+#[test]
+fn a_tree_mounted_level_by_level_mid_tree_relabels_no_node() {
+    let mut t = NodeTable::new();
+    let root = t.mount(None, At::End, spec()).unwrap();
+    let left = t.mount(Some(root), At::End, spec()).unwrap();
+    let right = t.mount(Some(root), At::End, spec()).unwrap();
+    t.mount(Some(right), At::End, spec()).unwrap();
+    label(&mut t);
+    let before = t.order_stats();
+    // 10 + 100 + 1,000 nodes, four levels deep, between `left` and
+    // `right`.
+    let mounted = mount_levels(&mut t, &[left], 10, 3);
+    assert_eq!(mounted, 1_110);
+    let given = label(&mut t);
+    assert_eq!(given.len(), mounted, "only the new nodes are labelled");
+    let stats = t.order_stats();
+    assert_eq!(
+        stats.relabelled, before.relabelled,
+        "no existing node moved"
+    );
+    assert_eq!(stats.respreads, before.respreads);
+    // The first frame of a deep tree, at the end of the order.
+    let mut t = NodeTable::new();
+    let root = t.mount(None, At::End, spec()).unwrap();
+    let mounted = mount_levels(&mut t, &[root], 4, 6);
+    assert_eq!(label(&mut t).len(), mounted + 1);
+    assert_eq!(t.order_stats().respreads, 0);
+}
+
+#[test]
+fn a_moved_subtree_is_labelled_again_in_its_new_place() {
+    let mut t = NodeTable::new();
+    let root = t.mount(None, At::End, spec()).unwrap();
+    let [a, b, c] = [(); 3].map(|()| t.mount(Some(root), At::End, spec()).unwrap());
+    let a1 = t.mount(Some(a), At::End, spec()).unwrap();
+    let a11 = t.mount(Some(a1), At::End, spec()).unwrap();
+    let c1 = t.mount(Some(c), At::End, spec()).unwrap();
+    label(&mut t);
+    t.move_to(a, At::After(c)).unwrap();
+    for id in [a, a1, a11] {
+        assert_eq!(
+            t.node(id).unwrap().label(),
+            None,
+            "{id:?} waits for a label"
+        );
+    }
+    assert_eq!(check_labels(&t), 3);
+    let given = label(&mut t);
+    let mut reported: Vec<_> = given.iter().map(|&(id, _)| id).collect();
+    reported.sort_by_key(|id| id.index());
+    assert_eq!(reported, [a, a1, a11], "only the moved subtree");
+    assert_eq!(tree_order(&t), [root, b, c, c1, a, a1, a11]);
+    // A move to where the node is keeps its labels.
+    let kept = t.node(a).unwrap().label();
+    t.move_to(a, At::After(a)).unwrap();
+    assert_eq!(t.node(a).unwrap().label(), kept);
+    // A node moved twice before it is labelled is labelled once.
+    t.move_to(b, At::End).unwrap();
+    t.move_to(b, At::Start).unwrap();
+    assert_eq!(label(&mut t).len(), 1);
+    assert_eq!(t.order_stats().relabelled, 0);
+}
+
+#[test]
+fn a_pending_node_unmounted_before_it_is_labelled_is_skipped() {
+    let mut t = NodeTable::new();
+    let root = t.mount(None, At::End, spec()).unwrap();
+    label(&mut t);
+    let gone = t.mount(Some(root), At::End, spec()).unwrap();
+    t.mount(Some(gone), At::End, spec()).unwrap();
+    t.unmount(gone, |_| ()).unwrap();
+    // The slot is reused by a node in another place.
+    let other = t.mount(Some(root), At::Start, spec()).unwrap();
+    assert_eq!(other.index(), gone.index());
+    let given = label(&mut t);
+    assert_eq!(given.len(), 1, "{given:?}");
+    assert_eq!(given[0].0, other);
+}
+
+/// Insert `count` nodes, one a frame, all at one point of the order (after
+/// `anchor`, before its next sibling); returns the most labels one frame
+/// gave and how many frames gave more than 1,000.
+fn insert_at_one_point(t: &mut NodeTable, anchor: NodeId, count: usize) -> (usize, usize) {
+    let parent = t.node(anchor).unwrap().parent();
+    let mut most = 0;
+    let mut big = 0;
+    for done in 0..count {
+        t.mount(parent, At::After(anchor), spec()).unwrap();
+        let mut given = 0;
+        t.label_pending(|_, _| given += 1);
+        most = most.max(given);
+        big += usize::from(given > 1_000);
+        if done % 10_000 == 0 {
+            assert_eq!(check_labels(t), 0);
+        }
+    }
+    assert_eq!(check_labels(t), 0);
+    (most, big)
+}
+
+#[test]
+fn inserts_at_one_point_respread_small_windows() {
+    const INSERTS: usize = 100_000;
+    let mut t = NodeTable::with_capacity(INSERTS + 8, 0);
+    let root = t.mount(None, At::End, spec()).unwrap();
+    let first = t.mount(Some(root), At::End, spec()).unwrap();
+    let last = t.mount(Some(root), At::End, spec()).unwrap();
+    t.mount(Some(last), At::End, spec()).unwrap();
+    label(&mut t);
+    let (most, big) = insert_at_one_point(&mut t, first, INSERTS);
+    let stats = t.order_stats();
+    let per_insert = stats.relabelled as f64 / INSERTS as f64;
+    println!(
+        "{INSERTS} inserts at one point: {stats:?}, {per_insert:.2} relabels per insert, \
+         at most {most} labels in one frame, {big} frames over 1,000"
+    );
+    assert!(stats.respreads > 0, "the gap ran out: {stats:?}");
+    // Amortized O(log n), measured 10.5; a rare respread takes most of
+    // the run (measured 67,005 nodes once, and 107 frames over 1,000).
+    assert!(per_insert < 16.0, "{per_insert:.2} relabels per insert");
+    assert!(big < 250, "{big} frames gave more than 1,000 labels");
+    assert!(most < 80_000, "{most} labels in one frame");
+    assert_eq!(t.len(), INSERTS + 4);
+}
+
+#[test]
+fn prepends_to_the_roots_respread_too() {
+    const INSERTS: usize = 20_000;
+    let mut t = NodeTable::new();
+    let mut first = t.mount(None, At::End, spec()).unwrap();
+    label(&mut t);
+    for _ in 0..INSERTS {
+        first = t.mount(None, At::Before(first), spec()).unwrap();
+        t.label_pending(|_, _| ());
+    }
+    assert_eq!(check_labels(&t), 0);
+    assert!(t.order_stats().respreads > 0);
+}
+
+#[test]
+fn the_table_refuses_a_mount_past_its_cap() {
+    assert_eq!(NodeTable::MAX_NODES, kui_records::SegmentId::MAX_INDEX + 1);
+    assert_eq!(NodeTable::MAX_NODES, 1 << 24);
+    let mut t = NodeTable::new();
+    t.set_max_slots_for_test(3);
+    let root = t.mount(None, At::End, spec()).unwrap();
+    let a = t.mount(Some(root), At::End, spec()).unwrap();
+    t.mount(Some(root), At::End, spec()).unwrap();
+    assert_eq!(t.mount(Some(root), At::End, spec()), Err(NodeError::Full));
+    assert_eq!(
+        (t.len(), t.slots()),
+        (3, 3),
+        "a refused mount changes nothing"
+    );
+    t.unmount(a, |_| ()).unwrap();
+    let again = t.mount(Some(root), At::End, spec()).unwrap();
+    assert_eq!(
+        again.index(),
+        a.index(),
+        "a freed slot below the cap is reused"
+    );
+    assert_eq!(t.mount(None, At::End, spec()), Err(NodeError::Full));
+}

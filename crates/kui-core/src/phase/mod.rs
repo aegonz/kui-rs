@@ -24,7 +24,9 @@
 //!    stage runs such a write in the same frame instead. A node builds
 //!    once a frame: a second Build mark (a `BuildCx::dirty` of a node
 //!    that built) is deferred the same way, so nodes that dirty each
-//!    other end the frame;
+//!    other end the frame. Before Paint, the node table labels the
+//!    frame's mounts and moves in draw order
+//!    ([`NodeTable::label_pending`]);
 //! 5. Semantics, while assistive technology is on
 //!    ([`Phases::set_semantics`]); otherwise its marks drop.
 //!
@@ -694,6 +696,12 @@ impl Phases {
         }
         let mut shown = full;
         for lane in BUILD..=PROPS {
+            if lane == PAINT {
+                // Paint is the first reader of draw-order labels; every
+                // mount and move of the frame (a lease's, each Build's) is
+                // labelled by now.
+                self.tree.table.label_pending(|_, _| {});
+            }
             let ran = self.pass(lane, full, delta);
             shown |= lane >= PAINT && ran;
             self.boundary(lane);

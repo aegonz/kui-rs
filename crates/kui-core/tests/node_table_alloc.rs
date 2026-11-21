@@ -3,9 +3,10 @@
 //!
 //! A tree of 2,000 nodes churns: a random subtree is unmounted and as many
 //! nodes are mounted back (with the same row counts) under random parents,
-//! and nodes are moved, re-flagged, given new reserves and new rows, and
-//! walked. After a warm-up the churn makes 0 allocations. The control: a
-//! mount that needs a new slot does allocate, and the count sees it.
+//! and nodes are moved, re-flagged, given new reserves and new rows,
+//! walked, and labelled in draw order. After a warm-up the churn makes 0
+//! allocations. The control: a mount that needs a new slot does allocate,
+//! and the count sees it.
 
 use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeId, NodeKind, NodeTable, RecordReserve};
 use kui_core::slots::At;
@@ -123,6 +124,7 @@ impl Churn {
         self.t.set_rows(id, len).unwrap();
         let walked = self.t.ancestors(id).count() + self.t.preorder(id).unwrap().count();
         assert!(walked >= 2);
+        self.t.label_pending(|_, _| ());
     }
 }
 
@@ -142,14 +144,23 @@ fn churn_at_a_steady_size_allocates_nothing() {
     }
     let slots = churn.t.slots();
     let churned = churn.churned;
+    let labelled = churn.t.order_stats().labelled;
     let before = Snapshot::now();
     for _ in 0..20_000 {
         churn.round();
     }
     let counted = Snapshot::now().since(before);
     let churned = churn.churned - churned;
-    println!("20,000 rounds: {churned} nodes unmounted and mounted back, {counted:?}");
+    let labelled = churn.t.order_stats().labelled - labelled;
+    println!(
+        "20,000 rounds: {churned} nodes unmounted and mounted back, {labelled} labels given, \
+         {counted:?}"
+    );
     assert_eq!(counted.allocs(), 0, "{counted:?}");
+    assert!(
+        labelled > churned as u64,
+        "the labelling did real work: {labelled}"
+    );
     assert!(
         churned > 100_000,
         "the churn did real work: {churned} nodes"
