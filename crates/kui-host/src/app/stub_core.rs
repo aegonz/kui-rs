@@ -24,6 +24,7 @@ pub struct StubCore {
     replanned: u64,
     last_presented: Option<(u64, Option<Instant>)>,
     last_pace: Option<PaceStart>,
+    last_link_target: Option<u64>,
     last_note: Option<(Option<u64>, PaceNote)>,
     next_wake: ControlFlow,
     clean: bool,
@@ -48,6 +49,7 @@ impl StubCore {
             replanned: 0,
             last_presented: None,
             last_pace: None,
+            last_link_target: None,
             last_note: None,
             next_wake: ControlFlow::Break,
             clean: false,
@@ -108,6 +110,12 @@ impl StubCore {
         self.last_pace
     }
 
+    /// The newest presented call's link target, as its timing record holds
+    /// it (`FrameTimings::link_target`).
+    pub const fn last_link_target(&self) -> Option<u64> {
+        self.last_link_target
+    }
+
     /// The newest pacer note and the frame it read (`None`: the loop's
     /// end).
     pub const fn last_note(&self) -> Option<(Option<u64>, PaceNote)> {
@@ -140,8 +148,9 @@ impl<T> UiCore<T> for StubCore {
         self.encoded += 1;
     }
 
-    fn presented_call(&mut self, _record: &FrameTimings) {
+    fn presented_call(&mut self, record: &FrameTimings) {
         self.presented_calls += 1;
+        self.last_link_target = Some(record.link_target);
     }
 
     fn presented(&mut self, frame_id: u64, at: Option<Instant>) {
