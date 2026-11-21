@@ -49,10 +49,13 @@ pub trait Footprint: Record {
     /// any pixel-fixed extent.
     fn device_pad(&self) -> f32;
 
-    /// The [`Run`] flags this record allows its run: a run keeps the bits
-    /// every record of it has. None, unless the kind says otherwise.
+    /// The [`Run`] flags this record allows its run, given its
+    /// [`Footprint::local_bounds`] (which the recorder has computed): a run
+    /// keeps the bits every record of it has. None, unless the kind says
+    /// otherwise.
     #[inline]
-    fn run_flags(&self) -> u8 {
+    fn run_flags(&self, bounds: [f32; 4]) -> u8 {
+        let _ = bounds;
         0
     }
 }
@@ -109,6 +112,8 @@ impl QuadRec {
 }
 
 impl Footprint for QuadRec {
+    // Inlined into the recorder's pushes, the first record's included.
+    #[inline]
     fn local_bounds(&self) -> [f32; 4] {
         let rect = ordered(self.rect);
         if pixel_fixed(self.flags) {
@@ -128,14 +133,19 @@ impl Footprint for QuadRec {
 
     /// [`Run::SNAPPED_PLAIN`] for a snapped rect (variant 0) whose radii are
     /// all zero bits, with [`Run::WIDE`] when its rect spans
-    /// [`Run::WIDE_SPAN`] on each axis.
+    /// [`Run::WIDE_SPAN`] on each axis: such a quad reaches nothing past
+    /// its rect, so its bounds are its ordered rect, which the recorder has
+    /// in hand.
     #[inline]
-    fn run_flags(&self) -> u8 {
-        let plain = self.flags & (flags::SNAP | flags::QUAD_VARIANT_MASK) == flags::SNAP
-            && self.radii == [0, 0];
-        let [x0, y0, x1, y1] = self.rect;
-        let wide = (x1 - x0).abs() >= Run::WIDE_SPAN && (y1 - y0).abs() >= Run::WIDE_SPAN;
-        (u8::from(plain) * Run::SNAPPED_PLAIN) | (u8::from(plain && wide) * Run::WIDE)
+    fn run_flags(&self, [x0, y0, x1, y1]: [f32; 4]) -> u8 {
+        // Most quads are not snapped plain ones: one test, and no float work.
+        if self.flags & (flags::SNAP | flags::QUAD_VARIANT_MASK) != flags::SNAP
+            || self.radii != [0, 0]
+        {
+            return 0;
+        }
+        let wide = x1 - x0 >= Run::WIDE_SPAN && y1 - y0 >= Run::WIDE_SPAN;
+        Run::SNAPPED_PLAIN | (u8::from(wide) * Run::WIDE)
     }
 }
 
@@ -267,47 +277,47 @@ mod tests {
         assert_eq!(sprite.device_pad(), AA_PAD_PX + SNAP_PAD_PX);
     }
 
+    fn flags_of<R: Footprint>(record: &R) -> u8 {
+        record.run_flags(record.local_bounds())
+    }
+
     #[test]
     fn only_snapped_plain_quads_allow_run_flags() {
         let both = Run::SNAPPED_PLAIN | Run::WIDE;
         let quad = |rect| QuadRec::new(rect, Paint::slot(1), R0);
         let snapped = |rect| quad(rect).with_common_flags(flags::SNAP);
         // Corners in either order; a border is inset, so it is plain.
-        assert_eq!(snapped([10.0, 10.0, 0.0, 0.0]).run_flags(), both);
+        assert_eq!(flags_of(&snapped([10.0, 10.0, 0.0, 0.0])), both);
         let bordered = snapped([0.0, 0.0, 10.0, 10.0]).with_border(Paint::slot(2), 3.0);
-        assert_eq!(bordered.run_flags(), both);
+        assert_eq!(flags_of(&bordered), both);
         assert_eq!(
-            bordered
-                .with_common_flags(flags::PIXEL_FIXED | flags::OPAQUE)
-                .run_flags(),
+            flags_of(&bordered.with_common_flags(flags::PIXEL_FIXED | flags::OPAQUE)),
             both
         );
         // Under two units on an axis: plain, not wide.
         assert_eq!(
-            snapped([0.0, 0.0, 10.0, 1.9]).run_flags(),
+            flags_of(&snapped([0.0, 0.0, 10.0, 1.9])),
             Run::SNAPPED_PLAIN
         );
         assert_eq!(
-            snapped([0.0, 0.0, 1.0, 10.0]).run_flags(),
+            flags_of(&snapped([0.0, 0.0, 1.0, 10.0])),
             Run::SNAPPED_PLAIN
         );
         assert_eq!(
-            snapped([0.0, 0.0, f32::NAN, 10.0]).run_flags(),
+            flags_of(&snapped([0.0, 0.0, f32::NAN, 10.0])),
             Run::SNAPPED_PLAIN
         );
         // Not snapped, rounded, or a shadow: nothing.
-        assert_eq!(quad([0.0, 0.0, 10.0, 10.0]).run_flags(), 0);
+        assert_eq!(flags_of(&quad([0.0, 0.0, 10.0, 10.0])), 0);
         assert_eq!(
-            snapped([0.0, 0.0, 10.0, 10.0])
-                .with_radii([0.0, 0.0, 0.5, 0.0])
-                .run_flags(),
+            flags_of(&snapped([0.0, 0.0, 10.0, 10.0]).with_radii([0.0, 0.0, 0.5, 0.0])),
             0
         );
         let shadow = QuadRec::shadow([0.0, 0.0, 10.0, 10.0], Paint::slot(1), 0.0, 0.0, R0)
             .with_common_flags(flags::SNAP);
-        assert_eq!(shadow.run_flags(), 0);
+        assert_eq!(flags_of(&shadow), 0);
         let line = LineRec::new([0.0, 3.0], [8.0, 3.0], 4.0, Paint::slot(1), R0)
             .with_common_flags(flags::SNAP);
-        assert_eq!(line.run_flags(), 0);
+        assert_eq!(flags_of(&line), 0);
     }
 }

@@ -161,7 +161,8 @@ pub struct Run {
     /// What every record of the run has in common ([`Run::SNAPPED_PLAIN`],
     /// [`Run::WIDE`]), set by the recorder from the records it copies, so
     /// the drawing thread never reads them. A run that extends another
-    /// keeps the bits both have.
+    /// keeps the bits both have. The renderer trusts them: a run built by
+    /// hand leaves them 0 unless every one of its records has the bit.
     pub flags: u8,
 }
 
@@ -170,7 +171,7 @@ impl Run {
     /// inset border at most) with [`crate::flags::SNAP`] set. Under a row
     /// of whole quarter turns such a quad's pixels lie inside its rect with
     /// each corner snapped to whole device pixels, so two of them on one
-    /// row that share only an edge share no pixel (F-143).
+    /// row that share only an edge share no pixel.
     pub const SNAPPED_PLAIN: u8 = 1 << 0;
     /// With [`Run::SNAPPED_PLAIN`]: every record's rect spans at least
     /// [`Run::WIDE_SPAN`] local units on each axis, so a run of several
@@ -859,14 +860,15 @@ impl SegmentRecorder<'_> {
     #[inline]
     pub fn push_one<R: Footprint>(&mut self, record: &R) {
         let offset = self.delta.bytes.push(std::slice::from_ref(record));
+        let bounds = record.local_bounds();
         self.add_run(Run {
-            bounds: record.local_bounds(),
+            bounds,
             offset,
             count: 1,
             row: record.row(),
             pad: record.device_pad(),
             kind: R::KIND,
-            flags: record.run_flags(),
+            flags: record.run_flags(bounds),
         });
     }
 
@@ -879,12 +881,13 @@ impl SegmentRecorder<'_> {
             let row = records[start].row();
             let mut bounds = records[start].local_bounds();
             let mut pad = records[start].device_pad();
-            let mut flags = records[start].run_flags();
+            let mut flags = records[start].run_flags(bounds);
             let mut end = start + 1;
             while end < records.len() && records[end].row() == row {
-                bounds = union(bounds, records[end].local_bounds());
+                let local = records[end].local_bounds();
+                bounds = union(bounds, local);
                 pad = pad.max(records[end].device_pad());
-                flags &= records[end].run_flags();
+                flags &= records[end].run_flags(local);
                 end += 1;
             }
             self.add_run(Run {
