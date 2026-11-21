@@ -18,7 +18,7 @@ use kui_render::{
 
 use crate::counters::Snapshot as AllocSnapshot;
 use crate::scenes::lines::LineGrid;
-use crate::scenes::list::{ListScene, ListSize};
+use crate::scenes::list::{FLUSH_FAMILY, ListRows, ListScene, ListSize, ListStyle};
 use crate::scenes::quads::{self, GridSize, Phase, QuadGrid, QuadStyle};
 use crate::scenes::{MakeGrid, SceneGrid};
 
@@ -650,9 +650,12 @@ fn load_average() -> Option<f64> {
 /// It runs every scene and phase paced (sleeping, then spinning) and back
 /// to back, one line each on stdout. `--frames=N` sets the measured frames
 /// per phase (default 480); `--family=NAME` runs only that family's scenes
-/// (`quads`, `rrect`, `lines` or `ui/list`). With the `metrics` feature the
-/// list scenes also run each phase paced (sleeping, then spinning) with the
-/// per-run reference renderer, and a summary follows (`list_summary`).
+/// (`quads`, `rrect`, `lines`, `ui/list` or `ui/list_flush`). With the
+/// `metrics` feature the list scenes also run each phase paced (sleeping,
+/// then spinning) with the per-run reference renderer, and a summary
+/// follows (`list_summary`). The flush rows and their reference
+/// (`ui/list_flush`, 2,000 rows at scale 2 and at 1) run spinning only, and
+/// their summary follows (`flush_summary`).
 pub fn main(args: impl Iterator<Item = String>) -> i32 {
     let (mut frames, mut family) = (480, None);
     for arg in args {
@@ -681,7 +684,7 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
         RetainedTarget::FORMAT,
         cfg!(feature = "metrics")
     );
-    let grids: [MakeGrid; 7] = [
+    let grids: [MakeGrid; 11] = [
         || Box::new(QuadGrid::new(GridSize::K1)),
         || Box::new(QuadGrid::new(GridSize::K145)),
         || Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded)),
@@ -689,8 +692,12 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
         || Box::new(ListScene::new(ListSize::Rows2k)),
         || Box::new(ListScene::new(ListSize::Rows200)),
         || Box::new(ListScene::new(ListSize::Rows20k)),
+        || Box::new(ListScene::with_style(ListSize::Rows2k, ListStyle::FLUSH[0])),
+        || Box::new(ListScene::with_style(ListSize::Rows2k, ListStyle::FLUSH[1])),
+        || Box::new(ListScene::with_style(ListSize::Rows2k, ListStyle::FLUSH[2])),
+        || Box::new(ListScene::with_style(ListSize::Rows2k, ListStyle::FLUSH[3])),
     ];
-    let mut lists = Vec::new();
+    let (mut lists, mut flush) = (Vec::new(), Vec::new());
     for grid in grids {
         let grid = grid();
         if family
@@ -700,6 +707,7 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
             continue;
         }
         let list = grid.family() == LIST;
+        let flushed = grid.family() == FLUSH_FAMILY;
         let mut run = SceneRun::with_grid(&shared, grid, GPU_TIMING_FRAMES);
         let (written, uploaded) = run.setup_bytes;
         println!(
@@ -707,12 +715,19 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
             run.grid.family(),
             run.grid.size_name()
         );
+        let pacings: &[Pacing] = if flushed {
+            &[Pacing::PacedSpin]
+        } else {
+            &[Pacing::Paced, Pacing::PacedSpin, Pacing::BackToBack]
+        };
         for &phase in run.grid.phases() {
-            for pacing in [Pacing::Paced, Pacing::PacedSpin, Pacing::BackToBack] {
+            for &pacing in pacings {
                 let report = run.phase(phase, pacing, frames);
                 println!("{}", report.line());
                 if list && pacing != Pacing::BackToBack {
                     lists.push(report);
+                } else if flushed {
+                    flush.push(report);
                 }
             }
         }
@@ -733,7 +748,44 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
         }
     }
     list_summary(&lists);
+    flush_summary(&flush);
     0
+}
+
+/// The flush rows' summary (F-143): per phase and scale, the draws of the
+/// flush list and of its spaced reference (each at most 24, within 2 of
+/// each other: `draws_ok`), and both encodes' p50, from the spinning run.
+fn flush_summary(reports: &[PhaseReport]) {
+    let scenes =
+        ListStyle::FLUSH.map(|style| ListScene::with_style(ListSize::Rows2k, style).size_name());
+    let find = |scene: &str, phase: Phase| {
+        reports
+            .iter()
+            .find(|report| report.scene == scene && report.phase == phase)
+    };
+    let text = |value: Option<f64>| value.map_or_else(|| "off".to_owned(), |v| format!("{v:.2}"));
+    for phase in ListScene::new(ListSize::Rows200).phases() {
+        for (pair, styles) in scenes.chunks(2).zip(ListStyle::FLUSH.chunks(2)) {
+            debug_assert_eq!(styles[0].rows, ListRows::Flush);
+            let (Some(flush), Some(spaced)) = (find(pair[0], *phase), find(pair[1], *phase)) else {
+                continue;
+            };
+            println!(
+                "{FLUSH_FAMILY} summary phase={} scale={} draws_flush={} draws_spaced={} \
+                 draws_ok={} instances_flush={} instances_spaced={} encode_us_p50_flush={} \
+                 encode_us_p50_spaced={}",
+                phase.name(),
+                styles[0].scale.factor(),
+                flush.draws,
+                spaced.draws,
+                flush.draws <= 24 && spaced.draws <= 24 && flush.draws.abs_diff(spaced.draws) <= 2,
+                flush.instances,
+                spaced.instances,
+                text(flush.encode_us.map(|s| s.p50)),
+                text(spaced.encode_us.map(|s| s.p50)),
+            );
+        }
+    }
 }
 
 /// The list scene's family.
