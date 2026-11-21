@@ -36,6 +36,7 @@ use kui_host::input::{
     PhysicalKey, PointerGestureEvent, PointerSignalEvent, ScrollDelta,
 };
 use kui_host::window::WindowId;
+use kui_records::Paint as Fill;
 use winit::dpi::PhysicalPosition;
 use winit::event::{DeviceId, MouseScrollDelta, TouchPhase, WindowEvent as WinitEvent};
 use winit::window::CursorIcon as Icon;
@@ -58,7 +59,9 @@ kui_core::state! {
 /// the spot it reads in Paint, a wheel adds to the sum, and a key's text
 /// adds its length to `typed`; it logs every event when it has a log,
 /// captures on a down when asked, and allocates in every handler when
-/// planted to. Its one child sits at `kid`, and its cursor is `cursor`.
+/// planted to. Its one child sits at `kid`, and its cursor is `cursor`. It
+/// draws a dot at the spot and a pad under the child, so a frame that
+/// moves either shows.
 struct Board {
     st: Option<StateId<Spot>>,
     log: Option<Log>,
@@ -117,10 +120,13 @@ impl Body for Board {
         }
     }
 
-    fn paint(&mut self, rd: &Rd<'_, Paint>, _cx: &mut PaintCx<'_>) {
+    fn paint(&mut self, rd: &Rd<'_, Paint>, cx: &mut PaintCx<'_>) {
         if let Some(st) = self.st {
             self.painted = *rd.local(&rd.state(st).at);
         }
+        let ((x, y), [left, top]) = (self.painted, self.kid);
+        cx.fill_rect([x, y, x + 2.0, y + 2.0], Fill::slot(0));
+        cx.fill_rect([left, top, left + 50.0, top + 50.0], Fill::slot(1));
     }
 
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {

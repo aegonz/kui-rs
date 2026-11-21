@@ -807,15 +807,16 @@ fn a_captor_gets_the_wheel_and_can_release() {
     assert_eq!(w.phases.captor(), None);
 }
 
-/// A root's `OVERLAY` change re-tests the hover with no frame: the root
-/// that answers changes.
+/// `OVERLAY` is fixed at mount: setting it on a mounted root keeps the
+/// root's band and re-tests nothing. A `POINTER` change re-tests the
+/// hover with no frame: the node that answers changes.
 #[test]
-fn an_overlay_change_re_tests_the_hover_without_a_frame() {
+fn a_pointer_change_re_tests_the_hover_without_a_frame() {
     let mut w = Win::new();
     let first = w.add_root("first", PLAIN);
     w.add(first, "under", [0.0, 0.0, 100.0, 100.0], TAKES);
     let second = w.add_root("second", PLAIN);
-    w.add(second, "over", [0.0, 0.0, 100.0, 100.0], TAKES);
+    let over = w.add(second, "over", [0.0, 0.0, 100.0, 100.0], TAKES);
     w.frame();
     w.send(&[mv(10.0, 10.0)]);
     w.phases.rehover(w.now);
@@ -824,6 +825,9 @@ fn an_overlay_change_re_tests_the_hover_without_a_frame() {
         .lease()
         .set_flags(first, NodeFlags::OVERLAY)
         .unwrap();
+    w.phases.rehover(w.now);
+    assert!(w.take().is_empty(), "OVERLAY is fixed at mount");
+    w.phases.lease().set_flags(over, NodeFlags::NONE).unwrap();
     w.phases.rehover(w.now);
     assert_eq!(w.take(), ["over leave", "under enter"]);
 }

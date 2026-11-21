@@ -613,8 +613,8 @@ pub(crate) struct Tree {
     dry: Vec<Dry>,
     /// The deepest depth mounted so far: the log stack's size.
     deepest: u16,
-    /// Mounts, unmounts, order-changing moves and `POINTER`, `OVERLAY` or
-    /// `CURSOR` changes so far: the hover chain is re-tested after a change.
+    /// Mounts, unmounts, order-changing moves and `POINTER` or `CURSOR`
+    /// changes so far: the hover chain is re-tested after a change.
     restructures: u64,
     /// A `CURSOR` node was rebound to unequal props since the last hover
     /// re-test, which asks for the cursor again.
@@ -640,10 +640,10 @@ pub(crate) struct Tree {
 }
 
 /// Whether a flags change from `old` to `new` changes what a hit test
-/// finds: `POINTER` takes hits, `OVERLAY` orders the roots, and the chain
-/// it finds asks its `CURSOR` nodes.
+/// finds: `POINTER` takes hits, and the chain it finds asks its `CURSOR`
+/// nodes. (`OVERLAY`, which orders the roots, is fixed at mount.)
 const fn hit_flags_changed(old: NodeFlags, new: NodeFlags) -> bool {
-    let hit = NodeFlags::POINTER.bits() | NodeFlags::OVERLAY.bits() | NodeFlags::CURSOR.bits();
+    let hit = NodeFlags::POINTER.bits() | NodeFlags::CURSOR.bits();
     (old.bits() ^ new.bits()) & hit != 0
 }
 
@@ -1500,7 +1500,14 @@ impl Phases {
                 tree,
                 ..
             } = self;
-            let rd = Rd::new(rows, states, memos, edges.fwd(node, PAINT), &levels[0], node);
+            let rd = Rd::new(
+                rows,
+                states,
+                memos,
+                edges.fwd(node, PAINT),
+                &levels[0],
+                node,
+            );
             paint_call(tree, &rd, &mut queue, node, &mut *body, layout.scale, true);
             if !tree.paint.recheck(node) {
                 differ.push(node);
