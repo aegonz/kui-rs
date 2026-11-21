@@ -26,8 +26,15 @@
 //!   overruns its deadline by up to 16 events: an inbox of snapshot pages,
 //!   where one event is a large apply, uses [`Budget::events`].
 //! - **Owned by a state.** A window's frame drains each inbox a state
-//!   owns (`phase::Lease::own_inbox`) in its ingest, in registration
-//!   order, within the window's `Config::ingest`.
+//!   owns (`phase::Lease::own_inbox`) in its ingest, within the window's
+//!   `Config::ingest`, each frame starting past the inbox that went first
+//!   in the last frame with two or more due. Removing the state drops its
+//!   inboxes.
+//! - **Closed by its drop.** Dropping the UI thread's end closes the
+//!   inbox: a later push gets its event back ([`Closed`]), and the inbox's
+//!   id is freed at once, whatever producers still hold. A push that was
+//!   already past the closed check may still mark the freed id: one
+//!   spurious change, which a [`CellId`] allows.
 
 use std::time::Instant;
 
@@ -156,7 +163,10 @@ struct Shared<T> {
     space: Condvar,
     capacity: usize,
     overflow: Overflow<T>,
-    mark: Mark,
+    /// The window's change set and the inbox's id there, for the
+    /// producers' marks. The id's lifetime is the UI end's [`Mark`].
+    changes: Changes,
+    id: CellId,
 }
 
 impl<T> Shared<T> {
@@ -167,12 +177,15 @@ impl<T> Shared<T> {
     }
 }
 
-/// The UI thread's end of an inbox.
+/// The UI thread's end of an inbox. Its drop closes the inbox and frees
+/// its id.
 pub struct Inbox<T> {
     shared: Arc<Shared<T>>,
     /// The buffer the last drain took; `taken.slots[next..taken.len]` wait.
     taken: Buffer<T>,
     next: usize,
+    /// The inbox's bit, freed with this end.
+    mark: Mark,
 }
 
 /// A producer's end of an inbox. Clones push into the same inbox.
@@ -191,6 +204,7 @@ impl<T: Send> Inbox<T> {
     /// If `capacity` is 0.
     pub fn new(changes: &Changes, capacity: usize, overflow: Overflow<T>) -> (Self, InboxTx<T>) {
         assert!(capacity > 0, "an inbox holds at least one event");
+        let mark = changes.register();
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue {
                 fill: Buffer::new(capacity),
@@ -200,7 +214,8 @@ impl<T: Send> Inbox<T> {
             space: Condvar::new(),
             capacity,
             overflow,
-            mark: changes.register(),
+            changes: changes.clone(),
+            id: mark.id(),
         });
         let tx = InboxTx {
             shared: Arc::clone(&shared),
@@ -210,19 +225,20 @@ impl<T: Send> Inbox<T> {
             shared,
             taken: Buffer::new(capacity),
             next: 0,
+            mark,
         };
         (inbox, tx)
     }
 
     /// The inbox's bit in its window's [`Changes`].
     pub fn id(&self) -> CellId {
-        self.shared.mark.id()
+        self.mark.id()
     }
 
     /// Whether its bit is in `changes`.
     #[cfg(not(all(test, loom)))]
     pub(crate) fn is_in(&self, changes: &Changes) -> bool {
-        self.shared.mark.is_in(changes)
+        self.mark.is_in(changes)
     }
 
     /// Apply waiting events in order, within `budget`: first those an
@@ -253,7 +269,7 @@ impl<T: Send> Inbox<T> {
         }
         let left = self.taken.len - self.next;
         if left > 0 {
-            self.shared.mark.set();
+            self.mark.set();
         }
         Drained { applied, left }
     }
@@ -274,6 +290,8 @@ impl<T: Send> Inbox<T> {
 }
 
 impl<T> Drop for Inbox<T> {
+    /// Close the inbox, wake the producers waiting on it, then (with the
+    /// fields) free its id.
     fn drop(&mut self) {
         self.shared.lock().closed = true;
         self.shared.space.notify_all();
@@ -338,7 +356,9 @@ impl<T: Send> InboxTx<T> {
         let first = !std::mem::replace(&mut queue.marked, true);
         drop(queue);
         if first {
-            shared.mark.set();
+            // Past the lock, the UI end may have closed the inbox and
+            // freed the id: a spurious change at most.
+            shared.changes.mark(shared.id);
         }
         Ok(displaced)
     }
@@ -356,7 +376,7 @@ impl<T> Clone for InboxTx<T> {
 impl<T> std::fmt::Debug for Inbox<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Inbox")
-            .field("id", &self.shared.mark.id())
+            .field("id", &self.mark.id())
             .field("left", &(self.taken.len - self.next))
             .finish()
     }
@@ -365,7 +385,7 @@ impl<T> std::fmt::Debug for Inbox<T> {
 impl<T> std::fmt::Debug for InboxTx<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InboxTx")
-            .field("id", &self.shared.mark.id())
+            .field("id", &self.shared.id)
             .finish()
     }
 }
@@ -586,6 +606,25 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         drop(inbox);
         assert_eq!(waiting.join().unwrap(), Err(Closed(2)));
+    }
+
+    /// The UI end's drop frees the inbox's id at once, while a producer
+    /// still holds its end: the pending mark goes with it, a later push
+    /// gets its event back, and the next cell made takes the id.
+    #[test]
+    fn a_dropped_inbox_frees_its_id_while_a_producer_holds_on() {
+        let (changes, _) = counted();
+        let (inbox, tx) = Inbox::new(&changes, 4, Overflow::Block);
+        let id = inbox.id();
+        tx.push(1_u32).unwrap();
+        drop(inbox);
+        let mut seen = Vec::new();
+        changes.take(|id| seen.push(id));
+        assert!(seen.is_empty(), "the freed id's mark is cleared");
+        assert_eq!(tx.push(2), Err(Closed(2)));
+        assert!(!changes.is_changed(), "a closed push marks nothing");
+        let (again, _again_tx) = Inbox::<u32>::new(&changes, 4, Overflow::Block);
+        assert_eq!(again.id(), id, "the id is free at once");
     }
 
     #[test]

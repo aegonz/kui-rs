@@ -3,7 +3,7 @@ use kui_records::DeltaCapacity;
 use super::lane::Lane;
 use super::*;
 use crate::cells::{Latest, LatestTx, Local};
-use crate::inbox::Overflow;
+use crate::inbox::{Closed, InboxTx, Overflow};
 
 /// The cells the probes read: locals, and one-window `Latest`s.
 struct Cells {
@@ -619,7 +619,7 @@ fn a_reused_source_id_reruns_its_old_reader_once() {
     // The reader stops reading it without running, then the state goes.
     let mut lease = w.phases.lease();
     lease.body_mut::<Probe>(reader).unwrap().reads[PAINT as usize].clear();
-    assert!(lease.remove_state(old).is_some());
+    assert!(lease.remove_state(old));
     let new = lease.insert_state(|cx| Cells {
         locals: vec![cx.local(2)],
         latest: Vec::new(),
@@ -716,8 +716,7 @@ fn a_second_window_subscribes_reads_and_subscribes_again() {
     assert_eq!((seen(&mut a, reader_a), seen(&mut b, reader_b)), (5, 5));
     // B lets go: the reader goes first, then the state holding the handle.
     b.phases.lease().unmount(reader_b).unwrap();
-    let Held { price: gone } = b.phases.lease().remove_state(held_b).unwrap();
-    drop(gone);
+    assert!(b.phases.lease().remove_state(held_b));
     b.frame();
     let held = a.phases.lease().state(held_a).unwrap().price.clone();
     let again = held.subscribe(b.phases.changes()).unwrap();
@@ -732,6 +731,289 @@ fn a_second_window_subscribes_reads_and_subscribes_again() {
     tx.store(6);
     b.frame();
     assert_eq!(seen(&mut b, reader_b), 6);
+}
+
+/// An event setting local `.0` to `.1`.
+fn set_event(cells: &mut Cells, marks: &mut Marks, event: &mut (usize, u64)) {
+    cells.locals[event.0].set(marks, event.1);
+}
+
+/// The values of the window's state's locals.
+fn locals(w: &mut Window) -> Vec<u64> {
+    let st = w.st;
+    let lease = w.phases.lease();
+    let cells = lease.state(st).expect("the window's state");
+    cells.locals.iter().map(|local| *local.value()).collect()
+}
+
+/// Removing a state drops its inboxes (F-151): a producer gets its event
+/// back, and the inbox's id is free at once and read as a cell's once a
+/// cell takes it. Another state's inbox, and a new inbox in the freed
+/// slot, are ingested as before.
+#[test]
+fn removing_a_state_closes_its_inboxes_and_frees_their_ids() {
+    let mut w = Window::new(config(), 1, 0);
+    let st = w.st;
+    let changes = w.phases.changes().clone();
+    let (kept, kept_tx) = Inbox::new(&changes, 8, Overflow::Block);
+    let (owned, owned_tx) = Inbox::new(&changes, 8, Overflow::Block);
+    let freed = owned.id();
+    let mut lease = w.phases.lease();
+    let gone = lease.insert_state(|cx| Cells {
+        locals: vec![cx.local(0)],
+        latest: Vec::new(),
+    });
+    lease.own_inbox(owned, gone, set_event);
+    lease.own_inbox(kept, st, set_event);
+    let reader = w.probe(Probe::reading(st, PAINT, &[Src::L(0)]));
+    owned_tx.push((0, 1)).unwrap();
+    let mut lease = w.phases.lease();
+    assert!(lease.remove_state(gone));
+    assert!(!lease.remove_state(gone), "removed once");
+    assert_eq!(owned_tx.push((0, 2)), Err(Closed((0, 2))));
+    // The next cell made takes the freed id, and is read as a cell.
+    let (cell, mut cell_tx) = Latest::new(&changes, 0_u64);
+    assert_eq!(cell.id(), freed, "the id is free at once");
+    let holder = w.phases.lease().insert_state(|_| Cells {
+        locals: Vec::new(),
+        latest: vec![cell],
+    });
+    let cell_reader = w.probe(Probe::reading(holder, PAINT, &[Src::C(0)]));
+    cell_tx.store(5);
+    kept_tx.push((0, 7)).unwrap();
+    w.frame();
+    assert_eq!(w.body(cell_reader).seen[PAINT as usize], [5]);
+    assert_eq!(w.body(reader).seen[PAINT as usize], [7]);
+    // A new inbox takes the empty slot.
+    let (again, again_tx) = Inbox::new(&changes, 8, Overflow::Block);
+    w.phases.lease().own_inbox(again, st, set_event);
+    again_tx.push((0, 9)).unwrap();
+    w.frame();
+    assert_eq!(w.body(reader).seen[PAINT as usize], [9]);
+    assert!(!w.phases.wants_frame());
+}
+
+/// Inboxes the budget cannot all serve take turns at going first (F-151).
+/// With a budget of one event a frame: two of three inboxes due (sparse)
+/// alternate; a frame with one due leaves the turn as it was; all three
+/// due go round. Each frame's one event names the inbox that went first.
+#[test]
+fn inboxes_the_budget_cannot_all_serve_take_turns() {
+    let mut w = Window::new(
+        Config {
+            ingest: Budget::events(1),
+            ..config()
+        },
+        3,
+        0,
+    );
+    let st = w.st;
+    let changes = w.phases.changes().clone();
+    let txs: Vec<InboxTx<(usize, u64)>> = (0..3)
+        .map(|_| {
+            let (inbox, tx) = Inbox::new(&changes, 8, Overflow::Block);
+            w.phases.lease().own_inbox(inbox, st, set_event);
+            tx
+        })
+        .collect();
+    let mut sent = [0_u64; 3];
+    let mut load = |k: usize, events: u64| {
+        for _ in 0..events {
+            sent[k] += 1;
+            txs[k].push((k, sent[k])).unwrap();
+        }
+    };
+    // The inbox each of `frames` frames served: the local it set.
+    fn served(w: &mut Window, frames: usize) -> Vec<usize> {
+        let mut order = Vec::new();
+        for _ in 0..frames {
+            let before = locals(w);
+            w.frame();
+            let after = locals(w);
+            let changed: Vec<usize> = (0..3).filter(|&k| before[k] != after[k]).collect();
+            assert_eq!(
+                changed.len(),
+                1,
+                "one event a frame: {before:?} -> {after:?}"
+            );
+            order.push(changed[0]);
+        }
+        order
+    }
+    // Sparse: 0 and 2 due, two events each; the last frame has 2 alone.
+    load(0, 2);
+    load(2, 2);
+    assert_eq!(served(&mut w, 4), [0, 2, 0, 2]);
+    // The lone frame kept the turn past 0, so the full set starts at 1.
+    for k in 0..3 {
+        load(k, 3);
+    }
+    assert_eq!(served(&mut w, 9), [1, 2, 0, 1, 2, 0, 1, 2, 0]);
+    assert!(!w.phases.wants_frame());
+    assert!(!changes.is_changed(), "every event applied");
+}
+
+/// A node that marks Build of a node that built this frame (another, or
+/// itself) defers it to the next frame (F-153): two nodes that dirty each
+/// other, and one that dirties itself, build once a frame each, and every
+/// frame asks for the next.
+fn builds_once_a_frame(strict: bool) {
+    #[derive(Default)]
+    struct Pong {
+        other: Option<NodeId>,
+        builds: u32,
+    }
+    impl Body for Pong {
+        fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+            self.builds += 1;
+            if let Some(other) = self.other {
+                cx.dirty(other, LaneBits::from_bits(1 << BUILD));
+            }
+        }
+    }
+    let mut w = Window::new(
+        Config {
+            strict_phase_writes: strict,
+            ..config()
+        },
+        0,
+        0,
+    );
+    let spec = MountSpec::new(NodeKind::new(1));
+    let (a, b, own) = (
+        w.mount(spec, Pong::default()),
+        w.mount(spec, Pong::default()),
+        w.mount(spec, Pong::default()),
+    );
+    let mut lease = w.phases.lease();
+    lease.body_mut::<Pong>(a).unwrap().other = Some(b);
+    lease.body_mut::<Pong>(b).unwrap().other = Some(a);
+    lease.body_mut::<Pong>(own).unwrap().other = Some(own);
+    lease.dirty(a, LaneBits::from_bits(1 << BUILD));
+    lease.dirty(own, LaneBits::from_bits(1 << BUILD));
+    let builds = |w: &Window, node| w.phases.body::<Pong>(node).unwrap().builds;
+    let before = [a, b, own].map(|node| builds(&w, node));
+    for frame in 1..=3 {
+        let deferred = w.frame().deferred;
+        assert_eq!(deferred, 2, "frame {frame}: a's and own's second Builds");
+        assert_eq!(
+            [a, b, own].map(|node| builds(&w, node)),
+            before.map(|n| n + frame),
+            "frame {frame}: one Build each"
+        );
+        assert!(w.phases.wants_frame());
+    }
+    w.phases.check_edges().unwrap();
+}
+
+#[test]
+fn a_node_builds_once_a_frame_when_not_strict() {
+    builds_once_a_frame(false);
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "was marked again after it built this frame")
+)]
+fn a_strict_window_stops_a_debug_build_at_a_second_build() {
+    builds_once_a_frame(true);
+}
+
+/// A Build that cuts nodes: it reads local 0 in Build, local 1 in Paint,
+/// and in Build unmounts the nodes in `cut`.
+struct Cutter {
+    st: StateId<Cells>,
+    cut: Vec<NodeId>,
+    builds: u32,
+}
+
+impl Cutter {
+    const fn new(st: StateId<Cells>) -> Self {
+        Self {
+            st,
+            cut: Vec::new(),
+            builds: 0,
+        }
+    }
+}
+
+impl Body for Cutter {
+    fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        self.builds += 1;
+        rd.local(&rd.state(self.st).locals[0]);
+        for node in std::mem::take(&mut self.cut) {
+            cx.unmount(node, |_| {}).unwrap();
+        }
+    }
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, _cx: &mut PaintCx<'_>) {
+        rd.local(&rd.state(self.st).locals[1]);
+    }
+}
+
+/// A child whose Build unmounts its parent, and so itself, mid-run: both
+/// had edges, and neither leaves an edge, a body or work.
+#[test]
+fn a_build_that_unmounts_its_parent_leaves_nothing() {
+    let mut w = Window::new(config(), 2, 0);
+    let st = w.st;
+    let root = w.phases.root();
+    let spec = MountSpec::new(NodeKind::new(1));
+    let mut lease = w.phases.lease();
+    let parent = lease
+        .mount(Some(root), At::End, spec, Cutter::new(st))
+        .unwrap();
+    let child = lease
+        .mount(Some(parent), At::End, spec, Cutter::new(st))
+        .unwrap();
+    w.frame();
+    assert_eq!(
+        w.phases.reads(child, BUILD).count(),
+        1,
+        "the child has edges"
+    );
+    w.phases.lease().body_mut::<Cutter>(child).unwrap().cut = vec![parent];
+    // Both re-run in Build: the parent first, then the child cuts it.
+    w.set(0, 1);
+    w.frame();
+    let nodes = w.phases.nodes();
+    assert!(!nodes.contains(parent) && !nodes.contains(child));
+    assert_eq!(w.phases.check_edges(), Ok(()));
+    assert!(!w.phases.wants_frame());
+    w.set(0, 2);
+    w.set(1, 2);
+    w.frame();
+    assert!(!w.phases.wants_frame());
+}
+
+/// A Build that unmounts a sibling that built this frame and one still to
+/// build: neither runs again, and neither leaves an edge or work; the
+/// cutter itself paints on.
+#[test]
+fn a_build_that_unmounts_its_siblings_leaves_nothing() {
+    let mut w = Window::new(config(), 2, 0);
+    let st = w.st;
+    let spec = MountSpec::new(NodeKind::new(1));
+    let built = w.mount(spec, Cutter::new(st));
+    let cutter = w.mount(spec, Cutter::new(st));
+    let waiting = w.mount(spec, Cutter::new(st));
+    // Siblings build in id order: `built` before the cutter, `waiting`
+    // after it.
+    assert!(built < cutter && cutter < waiting);
+    w.phases.lease().body_mut::<Cutter>(cutter).unwrap().cut = vec![built, waiting];
+    w.set(0, 1);
+    w.set(1, 1);
+    w.frame();
+    let nodes = w.phases.nodes();
+    assert!(!nodes.contains(built) && !nodes.contains(waiting));
+    assert!(nodes.contains(cutter));
+    assert_eq!(w.phases.check_edges(), Ok(()));
+    assert!(!w.phases.wants_frame());
+    let builds = w.phases.body::<Cutter>(cutter).unwrap().builds;
+    w.set(0, 2);
+    w.frame();
+    assert_eq!(w.phases.body::<Cutter>(cutter).unwrap().builds, builds + 1);
+    assert_eq!(w.phases.check_edges(), Ok(()));
 }
 
 /// The planted edge bugs break the edges' own check.

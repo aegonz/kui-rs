@@ -5,10 +5,32 @@
 //! live [`Harness`] window. The live window's structure ops (mounts,
 //! moves, read lists, phase writes) are queued in a local its root node
 //! reads in Build, so each is applied by a phase, through `BuildCx`; its
-//! cell ops are off-thread stores, lease writes and inbox events. Each
-//! batch is one step. After every step ([`Check`]):
-//! - the step built a frame exactly when the batch woke the window, and
-//!   presented one exactly when the model ran Paint or Props;
+//! cell ops are off-thread stores, lease writes and inbox events.
+//!
+//! The live window's world (`World`):
+//! - eight off-thread cells: five one-window `Latest`s, a `Latest` made
+//!   for three windows, a `Shared`, and a `Shared` made for three
+//!   windows. Two peer windows take and drop slots of the several-window
+//!   cells ([`Op::Peer`]), which must not change what the live window
+//!   sees. A `Shared` store re-runs its readers even when equal (no
+//!   compare yet);
+//! - locals, phase locals, and an extra state behind a pointer local:
+//!   [`Op::Swap`] removes it and inserts another, whose locals take the
+//!   freed ids (in another order), and the pointer's mark re-runs its
+//!   readers;
+//! - two inboxes, ingested within a budget of [`INGEST`] events a frame,
+//!   so a burst spills into later frames and the two take turns;
+//! - phase writes in Build to Paint, read in any lane: a write into a
+//!   lane already run is deferred to the next frame (the window is not
+//!   strict);
+//! - nodes with and without the overlay flag.
+//!
+//! Each batch is one step. After every step ([`Check`]):
+//! - the step built a frame exactly when the batch woke the window, or
+//!   deferred work or spilled events waited, and presented one exactly
+//!   when the model ran Paint or Props;
+//! - before it, the window's demand class was no lower than the class of
+//!   the work the model was asked for (`Demand`);
 //! - the live table's projection (each node's parent, child order, depth,
 //!   kind, flags, reserve and row count; the roots' order) equals the
 //!   model's, and the batch's unmounts reported the model's subtrees,
@@ -25,19 +47,23 @@
 //!   list is its read list with immediate repeats collapsed (`Edges`);
 //! - a batch with no read-list change and no unmount wrote no edge and
 //!   left the edges' fingerprint as it was (`EdgeWrites`);
-//! - every node's last reads saw the model's current values (`Outputs`).
+//! - every node's last reads saw the model's current values, but for
+//!   the runs deferred to the next frame (`Outputs`).
 //!
 //! Every `fresh_every` steps a fresh window is built from the model, with
-//! its values, and its projection and every node's reads must equal the
-//! live ones.
+//! its values, and its projection and every node's reads (by name: a
+//! swapped state's ids differ) must equal the live ones; a step with
+//! deferred runs waiting puts the comparison off to the next.
 //!
-//! No planted bug is held to trip `RowsDisjoint`, `Refused`, `Frames` or
-//! `Outputs` yet. The table's largest reserve and its retired ids and rows
-//! are not compared.
+//! No planted bug is held to trip `RowsDisjoint`, `Refused`, `Frames`,
+//! `Demand` or `Outputs` yet. The table's largest reserve and its retired
+//! ids and rows are not compared.
 //!
 //! **Growing it.** A new op kind is a variant of [`Op`], a draw function
 //! and a line in the draw table; the model applies it as a verb
-//! ([`Verbs`]), the live side through its root's Build or a lease.
+//! ([`Verbs`]), the live side through its root's Build or a lease. A new
+//! kind of cell is one more slot of the world's eight, with the model's
+//! rule for an equal store ([`compares`]).
 //!
 //! **Replaying.** A run is its seed: a failure prints the seed, the step
 //! and the batch, and `KUI_ORACLE_SEED` / `KUI_ORACLE_OPS` rerun it
@@ -46,15 +72,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 
-use kui_core::cells::{Latest, LatestTx, Local};
-use kui_core::inbox::{Inbox, InboxTx, Overflow};
+use kui_core::cells::{CellId, Changes, Latest, LatestTx, Local, Shared, SharedTx};
+use kui_core::inbox::{Budget, Inbox, InboxTx, Overflow};
 use kui_core::node::{
     LaneBits, MountSpec, NodeFlags, NodeId, NodeKind, NodeTable, RecordReserve, ReserveTotals,
 };
 use kui_core::phase::lane::{self, Lane};
 use kui_core::phase::{
-    BUILD, Body, BuildCx, MEASURE, Marks, MeasureCx, PAINT, PLACE, PaintCx, Phases, PlaceCx,
-    PropsCx, Rd, StateId,
+    BUILD, Body, BuildCx, Config, DemandClass, MEASURE, Marks, MeasureCx, PAINT, PLACE, PROPS,
+    PaintCx, Phases, PlaceCx, PropsCx, Rd, StateId,
 };
 use kui_core::slots::At;
 use kui_records::{KindId, PropId};
@@ -76,23 +102,86 @@ const FREED_ROWS: usize = 4096;
 pub const CELLS: usize = 8;
 /// See [`CELLS`].
 pub const LOCALS: usize = 8;
-/// See [`CELLS`]. A phase local is written by a Build, Measure or Place
-/// run and read only in Paint and Props.
+/// See [`CELLS`]. A phase local is written by a Build to Paint run and
+/// read in any lane.
 pub const PHASE: usize = 4;
+/// The extra state's locals ([`Op::Swap`]).
+pub const EXTRA: usize = 2;
 /// The most reads a read list names.
 pub const READS: usize = 4;
 /// The lanes the oracle's nodes run in: Build to Props.
 const LANES: usize = 5;
 
+/// The cell made for several windows that is a `Latest`.
+pub const SEVERAL_LATEST: u8 = 5;
+/// The cell that is a one-window `Shared`.
+pub const SHARED: u8 = 6;
+/// The cell made for several windows that is a `Shared`.
+pub const SEVERAL_SHARED: u8 = 7;
+/// The windows a several-window cell is made for: the live one and its
+/// peers.
+const WINDOWS: usize = 3;
+/// The peer windows.
+pub const PEERS: usize = 2;
+/// The inboxes.
+pub const INBOXES: usize = 2;
+/// Each inbox's capacity.
+const INBOX: usize = 64;
+/// A push is not drawn into an inbox with fewer than this many places
+/// left: the oracle pushes from the UI thread, where a full inbox would
+/// wait for ever. A push is at most [`BURST`] events.
+const INBOX_ROOM: usize = 16;
+/// The most events one push brings.
+pub const BURST: u8 = 8;
+/// The events the live window ingests a frame, both inboxes together.
+pub const INGEST: usize = 3;
+/// The values drawn: a small range, so equal stores and sets come up.
+const VALUES: u64 = 4;
+
+/// The events of a push of `count` from `local` and `value`: event `i`
+/// sets local `local + i` to `value + i`, both wrapped to their ranges.
+fn burst(local: u8, value: u64, count: u8) -> impl Iterator<Item = (u8, u64)> {
+    (0..count).map(move |i| ((local + i) % LOCALS as u8, (value + u64::from(i)) % VALUES))
+}
+
+/// Whether a store of the value cell `cell` holds is skipped: a `Latest`
+/// compares, a `Shared` does not yet.
+pub const fn compares(cell: u8) -> bool {
+    cell < SHARED
+}
+
 /// A source a node reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Src {
-    /// An off-thread `Latest` cell.
+    /// An off-thread cell.
     Cell(u8),
     /// A local, written by lease or ingest.
     Local(u8),
     /// A phase local.
     Phase(u8),
+    /// A local of the extra state, read through the pointer local.
+    Extra(u8),
+}
+
+/// A read's name on both sides: a source, the extra state's pointer, or
+/// an id the live window gave no source the world has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Name {
+    /// A source.
+    Src(Src),
+    /// The local holding the extra state's id.
+    Pointer,
+    /// An id no source of the world has now.
+    Unknown(u32),
+}
+
+impl Src {
+    /// The names a read of this source records, in order: an extra local
+    /// is read through the pointer.
+    fn names(self) -> impl Iterator<Item = Name> {
+        let pointer = matches!(self, Self::Extra(_)).then_some(Name::Pointer);
+        pointer.into_iter().chain(std::iter::once(Name::Src(self)))
+    }
 }
 
 /// Where a node goes among its siblings, by key.
@@ -156,7 +245,7 @@ pub enum Op {
         rows: u8,
     },
     /// Store `value` in cell `cell`, as a feed thread does (an equal value
-    /// is no store).
+    /// is no store for a cell that [`compares`]).
     Store {
         /// The cell.
         cell: u8,
@@ -171,13 +260,32 @@ pub enum Op {
         /// Its value.
         value: u64,
     },
-    /// Push an event that the next ingest applies: local `local` set to
-    /// `value`.
+    /// Push into inbox `inbox` a burst of `count` events that ingests
+    /// apply, within the budget: the first sets local `local` to `value`,
+    /// each next one the next local to the next value.
     Push {
-        /// The local.
+        /// The inbox.
+        inbox: u8,
+        /// The first event's local.
         local: u8,
         /// Its value.
         value: u64,
+        /// The events, 1 to [`BURST`].
+        count: u8,
+    },
+    /// Peer window `peer` takes a slot of several-window cell `cell`, or
+    /// drops the one it holds. The live window sees nothing of it.
+    Peer {
+        /// The peer.
+        peer: u8,
+        /// The cell: [`SEVERAL_LATEST`] or [`SEVERAL_SHARED`].
+        cell: u8,
+    },
+    /// Remove the extra state and insert another holding `values`, its
+    /// locals taking the freed ids; the pointer local names the new one.
+    Swap {
+        /// The new state's locals' values.
+        values: [u64; EXTRA],
     },
     /// From now on `key` reads `srcs[..len]` in lane `lane`, which runs.
     Reads {
@@ -190,9 +298,9 @@ pub enum Op {
         /// How many.
         len: u8,
     },
-    /// `key`'s runs in `lane` (Build, Measure or Place) set phase local
-    /// `cell` to one more than the sum they read; the cell's earlier
-    /// writer, and the cell `key` wrote before, are let go.
+    /// `key`'s runs in `lane` (Build to Paint) set phase local `cell` to
+    /// one more than the sum they read; the cell's earlier writer, and the
+    /// cell `key` wrote before, are let go.
     PhaseWrite {
         /// The node.
         key: Key,
@@ -204,6 +312,19 @@ pub enum Op {
 }
 
 impl Op {
+    /// Whether the live side applies it in its root's Build (the rest are
+    /// stores, lease writes, events and peers', at once).
+    pub const fn is_structure(&self) -> bool {
+        !matches!(
+            self,
+            Self::Store { .. }
+                | Self::Set { .. }
+                | Self::Push { .. }
+                | Self::Peer { .. }
+                | Self::Swap { .. }
+        )
+    }
+
     /// The op's kind, for counts.
     pub const fn name(&self) -> &'static str {
         match self {
@@ -216,6 +337,8 @@ impl Op {
             Self::Store { .. } => "store",
             Self::Set { .. } => "set",
             Self::Push { .. } => "push",
+            Self::Peer { .. } => "peer",
+            Self::Swap { .. } => "swap",
             Self::Reads { .. } => "reads",
             Self::PhaseWrite { .. } => "phase write",
         }
@@ -238,7 +361,18 @@ impl Op {
             Self::Rows { key, rows } => side.set_rows(key, rows),
             Self::Store { cell, value } => side.store(cell, value),
             Self::Set { local, value } => side.set(local, value),
-            Self::Push { local, value } => side.push(local, value),
+            Self::Push {
+                inbox,
+                local,
+                value,
+                count,
+            } => {
+                for (local, value) in burst(local, value, count) {
+                    side.push(inbox, local, value);
+                }
+            }
+            Self::Peer { peer, cell } => side.peer(peer, cell),
+            Self::Swap { values } => side.swap(values),
             Self::Reads {
                 key,
                 lane,
@@ -269,8 +403,12 @@ pub trait Verbs {
     fn store(&mut self, cell: u8, value: u64);
     /// Set local `local` to `value`.
     fn set(&mut self, local: u8, value: u64);
-    /// Queue an event setting local `local` to `value`.
-    fn push(&mut self, local: u8, value: u64);
+    /// Queue in inbox `inbox` an event setting local `local` to `value`.
+    fn push(&mut self, inbox: u8, local: u8, value: u64);
+    /// Peer `peer` takes or drops its slot of cell `cell`.
+    fn peer(&mut self, peer: u8, cell: u8);
+    /// Replace the extra state with one holding `values`.
+    fn swap(&mut self, values: [u64; EXTRA]);
     /// `key` reads `srcs` in `lane` from now on.
     fn reads(&mut self, key: Key, lane: u8, srcs: &[Src]);
     /// `key` writes phase local `cell` in `lane`.
@@ -324,7 +462,7 @@ impl Projection {
     }
 }
 
-/// The world's values: every cell, local and phase local.
+/// The world's values: every cell, local, phase local and extra local.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Values {
     /// The cells'.
@@ -333,6 +471,8 @@ pub struct Values {
     pub locals: [u64; LOCALS],
     /// The phase locals'.
     pub phase: [u64; PHASE],
+    /// The extra state's locals'.
+    pub extra: [u64; EXTRA],
 }
 
 impl Values {
@@ -341,6 +481,7 @@ impl Values {
             Src::Cell(k) => self.cells[k as usize],
             Src::Local(k) => self.locals[k as usize],
             Src::Phase(k) => self.phase[k as usize],
+            Src::Extra(k) => self.extra[k as usize],
         }
     }
 
@@ -349,6 +490,7 @@ impl Values {
             Src::Cell(k) => &mut self.cells[k as usize],
             Src::Local(k) => &mut self.locals[k as usize],
             Src::Phase(k) => &mut self.phase[k as usize],
+            Src::Extra(k) => &mut self.extra[k as usize],
         }
     }
 }
@@ -383,10 +525,15 @@ pub struct Reference {
     /// (key, lane) pairs the next frame runs, besides the readers of
     /// `marked`.
     due: BTreeSet<(Key, u8)>,
+    /// (key, lane) pairs a phase write into a lane already run deferred
+    /// to the next frame.
+    deferred: BTreeSet<(Key, u8)>,
     /// Sources changed since the last frame.
     marked: BTreeSet<Src>,
-    /// Events the next ingest applies.
-    events: Vec<(u8, u64)>,
+    /// Each inbox's events, waiting for an ingest.
+    events: [VecDeque<(u8, u64)>; INBOXES],
+    /// The inbox that went first in the last ingest with both due.
+    first: Option<usize>,
 }
 
 impl Reference {
@@ -421,19 +568,68 @@ impl Reference {
     }
 
     /// Whether `op`, applied now, wakes the window: every op does but a
-    /// store of the value the cell holds.
+    /// peer's, and a store of the value a cell that [`compares`] holds.
     fn wakes(&self, op: &Op) -> bool {
         match *op {
-            Op::Store { cell, value } => self.values.cells[cell as usize] != value,
+            Op::Store { cell, value } => {
+                !compares(cell) || self.values.cells[cell as usize] != value
+            }
+            Op::Peer { .. } => false,
             _ => true,
         }
     }
 
+    /// Whether work waits from earlier frames: deferred runs, or events
+    /// the budget left.
+    fn pending(&self) -> bool {
+        !self.deferred.is_empty() || self.events.iter().any(|queue| !queue.is_empty())
+    }
+
+    /// The events waiting in inbox `inbox`.
+    fn backlog(&self, inbox: usize) -> usize {
+        self.events[inbox].len()
+    }
+
+    /// The class of the work the next frame was asked for, before its
+    /// ingest: the root's Build for a structure op, the due and deferred
+    /// runs, and the readers of what changed, an overlay node's Paint and
+    /// Props in their own bits.
+    fn demand(&self, structure: bool) -> DemandClass {
+        let mut bits: u8 = if structure { 1 << BUILD } else { 0 };
+        let mut add = |(key, lane): (Key, u8)| {
+            let overlay = self.node(key).spec.flags.contains(NodeFlags::OVERLAY);
+            bits |= match (overlay, lane) {
+                (true, PAINT) => 1 << 6,
+                (true, PROPS) => 1 << 7,
+                _ => 1 << lane,
+            };
+        };
+        self.due
+            .iter()
+            .chain(&self.deferred)
+            .copied()
+            .for_each(&mut add);
+        for &src in &self.marked {
+            self.readers(src).into_iter().for_each(&mut add);
+        }
+        if bits & 0b111 != 0 {
+            DemandClass::Structural
+        } else if bits & (1 << PAINT) != 0 {
+            DemandClass::Paint
+        } else if bits & (1 << PROPS) != 0 {
+            DemandClass::Props
+        } else if bits != 0 {
+            DemandClass::Overlay
+        } else {
+            DemandClass::None
+        }
+    }
+
     /// Whether `op`, applied now, leaves every edge as it is: it unmounts
-    /// nothing and changes no read list.
+    /// nothing, changes no read list and swaps no state.
     fn keeps_edges(&self, op: &Op) -> bool {
         match *op {
-            Op::Unmount { .. } => false,
+            Op::Unmount { .. } | Op::Swap { .. } => false,
             Op::Reads {
                 key,
                 lane,
@@ -534,14 +730,40 @@ impl Reference {
         readers
     }
 
-    /// The next frame: the ingest's events, then each lane in order, each
-    /// run's phase write applied at its lane's boundary. Returns the
-    /// (key, lane) pairs that ran.
-    fn frame(&mut self) -> BTreeSet<(Key, u8)> {
-        for (local, value) in std::mem::take(&mut self.events) {
-            self.set(local, value);
+    /// The ingest: the inboxes with events, from the one past the inbox
+    /// that went first in the last ingest with both due, within
+    /// [`INGEST`] events together.
+    fn ingest(&mut self) {
+        let mut due: Vec<usize> = (0..INBOXES)
+            .filter(|&inbox| !self.events[inbox].is_empty())
+            .collect();
+        if due.len() > 1 {
+            let start = self.first.map_or(0, |first| {
+                let past = due.partition_point(|&inbox| inbox <= first);
+                if past == due.len() { 0 } else { past }
+            });
+            due.rotate_left(start);
+            self.first = Some(due[0]);
         }
+        let mut budget = INGEST;
+        for inbox in due {
+            let take = budget.min(self.events[inbox].len());
+            budget -= take;
+            for _ in 0..take {
+                let (local, value) = self.events[inbox].pop_front().expect("counted");
+                self.set(local, value);
+            }
+        }
+    }
+
+    /// The next frame: the deferred runs, the ingest's events, then each
+    /// lane in order, each run's phase write applied at its lane's
+    /// boundary; a write's readers in a lane already run are deferred to
+    /// the next frame. Returns the (key, lane) pairs that ran.
+    fn frame(&mut self) -> BTreeSet<(Key, u8)> {
+        self.ingest();
         let mut due = std::mem::take(&mut self.due);
+        due.append(&mut self.deferred);
         for src in std::mem::take(&mut self.marked) {
             due.extend(self.readers(src));
         }
@@ -562,7 +784,13 @@ impl Reference {
                 let old = self.values.get_mut(Src::Phase(cell));
                 if *old != value {
                     *old = value;
-                    due.extend(self.readers(Src::Phase(cell)));
+                    for (key, reader) in self.readers(Src::Phase(cell)) {
+                        if reader > lane {
+                            due.insert((key, reader));
+                        } else {
+                            self.deferred.insert((key, reader));
+                        }
+                    }
                 }
             }
         }
@@ -671,6 +899,7 @@ impl Verbs for Reference {
         for &gone in &removed[start..] {
             self.nodes[gone as usize] = None;
             self.due.retain(|&(key, _)| key != gone);
+            self.deferred.retain(|&(key, _)| key != gone);
             for writer in &mut self.writers {
                 if *writer == Some(gone) {
                     *writer = None;
@@ -705,7 +934,9 @@ impl Verbs for Reference {
     }
 
     fn store(&mut self, cell: u8, value: u64) {
-        if std::mem::replace(&mut self.values.cells[cell as usize], value) != value {
+        if std::mem::replace(&mut self.values.cells[cell as usize], value) != value
+            || !compares(cell)
+        {
             self.marked.insert(Src::Cell(cell));
         }
     }
@@ -716,8 +947,16 @@ impl Verbs for Reference {
         }
     }
 
-    fn push(&mut self, local: u8, value: u64) {
-        self.events.push((local, value));
+    fn push(&mut self, inbox: u8, local: u8, value: u64) {
+        self.events[inbox as usize].push_back((local, value));
+    }
+
+    fn peer(&mut self, _peer: u8, _cell: u8) {}
+
+    /// The pointer's mark re-runs every reader of an extra local.
+    fn swap(&mut self, values: [u64; EXTRA]) {
+        self.values.extra = values;
+        self.marked.extend((0..EXTRA as u8).map(Src::Extra));
     }
 
     fn reads(&mut self, key: Key, lane: u8, srcs: &[Src]) {
@@ -740,12 +979,89 @@ impl Verbs for Reference {
     }
 }
 
-/// The live window's world: its cells, locals and phase locals, and the
-/// structure ops its root applies.
+/// One of the world's off-thread cells.
+#[derive(Clone)]
+enum Cell {
+    Latest(Latest<u64>),
+    Shared(Shared<u64>),
+}
+
+impl Cell {
+    fn id(&self) -> CellId {
+        match self {
+            Self::Latest(cell) => cell.id(),
+            Self::Shared(cell) => cell.id(),
+        }
+    }
+
+    fn read<L: Lane>(&self, rd: &Rd<'_, L>) -> u64 {
+        match self {
+            Self::Latest(cell) => rd.latest(cell),
+            Self::Shared(cell) => *rd.shared(cell),
+        }
+    }
+
+    /// This cell in `changes`' window.
+    fn subscribe(&self, changes: &Changes) -> Self {
+        match self {
+            Self::Latest(cell) => Self::Latest(cell.subscribe(changes).expect("a free slot")),
+            Self::Shared(cell) => Self::Shared(cell.subscribe(changes).expect("a free slot")),
+        }
+    }
+}
+
+/// A cell's writer.
+enum Tx {
+    Latest(LatestTx<u64>),
+    Shared(SharedTx<u64>),
+}
+
+impl Tx {
+    fn store(&mut self, value: u64) {
+        match self {
+            Self::Latest(tx) => {
+                tx.store(value);
+            }
+            Self::Shared(tx) => tx.store(value),
+        }
+    }
+}
+
+/// The world's cell `k`, of its kind, holding `value`, and its writer.
+fn cell(changes: &Changes, k: u8, value: u64) -> (Cell, Tx) {
+    match k {
+        SEVERAL_LATEST => {
+            let (cell, tx) = Latest::with_windows(changes, WINDOWS, value);
+            (Cell::Latest(cell), Tx::Latest(tx))
+        }
+        SHARED => {
+            let (cell, tx) = Shared::new(changes, value);
+            (Cell::Shared(cell), Tx::Shared(tx))
+        }
+        SEVERAL_SHARED => {
+            let (cell, tx) = Shared::with_windows(changes, WINDOWS, value);
+            (Cell::Shared(cell), Tx::Shared(tx))
+        }
+        _ => {
+            let (cell, tx) = Latest::new(changes, value);
+            (Cell::Latest(cell), Tx::Latest(tx))
+        }
+    }
+}
+
+/// The state [`Op::Swap`] replaces.
+struct Extra {
+    locals: [Local<u64>; EXTRA],
+}
+
+/// The live window's world: its cells, locals, phase locals and extra
+/// state, and the structure ops its root applies.
 struct World {
-    cells: Vec<Latest<u64>>,
+    cells: Vec<Cell>,
     locals: [Local<u64>; LOCALS],
     phase: [Local<u64>; PHASE],
+    /// The extra state: a read of its locals reads this first.
+    extra: Local<StateId<Extra>>,
     /// The step's number and its structure ops.
     ops: Local<(u64, Vec<Op>)>,
 }
@@ -753,9 +1069,13 @@ struct World {
 impl World {
     fn read<L: Lane>(&self, rd: &Rd<'_, L>, src: Src) -> u64 {
         match src {
-            Src::Cell(k) => rd.latest(&self.cells[k as usize]),
+            Src::Cell(k) => self.cells[k as usize].read(rd),
             Src::Local(k) => *rd.local(&self.locals[k as usize]),
             Src::Phase(k) => *rd.local(&self.phase[k as usize]),
+            Src::Extra(k) => {
+                let extra = *rd.local(&self.extra);
+                *rd.local(&rd.state(extra).locals[k as usize])
+            }
         }
     }
 }
@@ -847,8 +1167,11 @@ impl Body for Leaf {
         }
     }
 
-    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, _cx: &mut PaintCx<'_>) {
-        self.run(rd);
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let sum = self.run(rd);
+        if let Some(cell) = self.writes(PAINT) {
+            cx.update(self.world, phase_write(cell, sum.wrapping_add(1)));
+        }
     }
 
     fn props(&mut self, rd: &Rd<'_, lane::Props>, _cx: &mut PropsCx<'_>) {
@@ -1011,7 +1334,11 @@ impl Root {
                 len,
             } => self.reads(cx, key, lane, &srcs[..len as usize]),
             Op::PhaseWrite { key, lane, cell } => self.phase_write(cx, key, lane, cell),
-            Op::Store { .. } | Op::Set { .. } | Op::Push { .. } => {
+            Op::Store { .. }
+            | Op::Set { .. }
+            | Op::Push { .. }
+            | Op::Peer { .. }
+            | Op::Swap { .. } => {
                 self.report
                     .refused
                     .push(format!("{op:?}: not a structure op"));
@@ -1082,40 +1409,87 @@ pub fn plant_alternating(phases: &mut Phases) {
         .alternate = true;
 }
 
-/// The source ids the live window gave the world's sources.
-#[derive(Debug, Clone, Copy)]
+/// The source ids the live window gave the world's sources now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Srcs {
     cells: [u32; CELLS],
     locals: [u32; LOCALS],
     phase: [u32; PHASE],
+    extra: [u32; EXTRA],
+    pointer: u32,
 }
 
 impl Srcs {
-    const fn of(&self, src: Src) -> u32 {
-        match src {
-            Src::Cell(k) => self.cells[k as usize],
-            Src::Local(k) => self.locals[k as usize],
-            Src::Phase(k) => self.phase[k as usize],
+    /// The ids the world's sources have in `harness`'s window now.
+    fn of(harness: &mut Harness, world: StateId<World>) -> Self {
+        let lease = harness.core_mut().lease();
+        let world = lease.state(world).expect("the world");
+        let extra = lease
+            .state(*world.extra.get(&lease))
+            .expect("the extra state");
+        Self {
+            cells: std::array::from_fn(|k| world.cells[k].id().index() as u32),
+            locals: world.locals.each_ref().map(Local::src),
+            phase: world.phase.each_ref().map(Local::src),
+            extra: extra.locals.each_ref().map(Local::src),
+            pointer: world.extra.src(),
         }
+    }
+
+    /// Each id's name.
+    fn names(&self) -> HashMap<u32, Name> {
+        let each = |ids: &[u32], src: fn(u8) -> Src| {
+            ids.iter()
+                .enumerate()
+                .map(move |(k, &id)| (id, Name::Src(src(k as u8))))
+                .collect::<Vec<_>>()
+        };
+        let mut names: HashMap<u32, Name> = each(&self.cells, Src::Cell)
+            .into_iter()
+            .chain(each(&self.locals, Src::Local))
+            .chain(each(&self.phase, Src::Phase))
+            .chain(each(&self.extra, Src::Extra))
+            .collect();
+        names.insert(self.pointer, Name::Pointer);
+        names
     }
 }
 
 /// What one live step did, read after it.
 struct Seen {
     step: Step,
+    /// The window's demand class just before it.
+    class: DemandClass,
     /// The (key, lane) pairs that ran.
     ran: BTreeSet<(Key, u8)>,
     report: Report,
 }
 
+/// A peer window: its change set, and the slots it holds of the
+/// several-window cells.
+struct Peer {
+    changes: Changes,
+    held: [Option<Cell>; 2],
+}
+
+/// Where cell `cell`'s handles are kept among the several-window cells.
+const fn several(cell: u8) -> usize {
+    (cell == SEVERAL_SHARED) as usize
+}
+
 /// The live side: a harness window whose root applies the structure ops,
-/// the cells' writers and the inbox.
+/// the cells' writers, the inboxes and the peers.
 struct Live {
     harness: Harness,
     world: StateId<World>,
-    txs: Vec<LatestTx<u64>>,
-    inbox: InboxTx<(u8, u64)>,
+    txs: Vec<Tx>,
+    inboxes: Vec<InboxTx<(u8, u64)>>,
+    peers: Vec<Peer>,
+    /// The live window's own handles of the several-window cells, which
+    /// the peers subscribe from.
+    several: [Cell; 2],
     srcs: Srcs,
+    names: HashMap<u32, Name>,
     /// Structure ops for the next step's root Build.
     queued: Vec<Op>,
     steps: u64,
@@ -1126,24 +1500,41 @@ struct Live {
 }
 
 impl Live {
-    /// A window whose world holds `values`, its root's first Build run.
+    /// A window whose world holds `values`, its root's first Build run:
+    /// not strict, and ingesting [`INGEST`] events a frame.
     fn new(values: &Values) -> Self {
-        let mut harness = Harness::new(Env::PANEL, Root::default());
+        let config = Config {
+            ingest: Budget::events(INGEST),
+            strict_phase_writes: false,
+            ..Config::default()
+        };
+        let mut harness = Harness::with_config(Env::PANEL, config, Root::default());
         let root = harness.root();
-        let (cells, txs): (Vec<_>, Vec<_>) = values
-            .cells
-            .iter()
-            .map(|&value| harness.latest(value))
+        let changes = harness.core().changes().clone();
+        let (cells, txs): (Vec<_>, Vec<_>) = (0..CELLS as u8)
+            .map(|k| cell(&changes, k, values.cells[k as usize]))
             .unzip();
-        let (inbox, tx) = Inbox::new(harness.core().changes(), 64, Overflow::Block);
+        let several = [
+            cells[SEVERAL_LATEST as usize].clone(),
+            cells[SEVERAL_SHARED as usize].clone(),
+        ];
+        let (inboxes, txs_in): (Vec<_>, Vec<_>) = (0..INBOXES)
+            .map(|_| Inbox::new(&changes, INBOX, Overflow::Block))
+            .unzip();
         let world = harness.edit(|lease| {
+            let extra = lease.insert_state(|cx| Extra {
+                locals: values.extra.map(|value| cx.local(value)),
+            });
             let world = lease.insert_state(|cx| World {
                 cells,
                 locals: values.locals.map(|value| cx.local(value)),
                 phase: values.phase.map(|value| cx.local(value)),
+                extra: cx.local(extra),
                 ops: cx.local((0, Vec::new())),
             });
-            lease.own_inbox(inbox, world, apply_event);
+            for inbox in inboxes {
+                lease.own_inbox(inbox, world, apply_event);
+            }
             lease
                 .body_mut::<Root>(root)
                 .expect("the oracle's root")
@@ -1152,22 +1543,22 @@ impl Live {
             world
         });
         harness.step();
-        let state = harness
-            .core_mut()
-            .lease()
-            .state(world)
-            .map(|world| Srcs {
-                cells: std::array::from_fn(|k| world.cells[k].id().index() as u32),
-                locals: world.locals.each_ref().map(Local::src),
-                phase: world.phase.each_ref().map(Local::src),
+        let srcs = Srcs::of(&mut harness, world);
+        let peers = (0..PEERS)
+            .map(|_| Peer {
+                changes: Changes::new(8, || {}),
+                held: [None, None],
             })
-            .expect("the world");
+            .collect();
         Self {
             harness,
             world,
             txs,
-            inbox: tx,
-            srcs: state,
+            inboxes: txs_in,
+            peers,
+            several,
+            srcs,
+            names: srcs.names(),
             queued: Vec::new(),
             steps: 0,
             retired: VecDeque::with_capacity(RETIRED),
@@ -1203,10 +1594,35 @@ impl Live {
                     })
                 });
             }
-            Op::Push { local, value } => {
-                self.inbox
-                    .push((local, value))
-                    .expect("the window owns the inbox");
+            Op::Push {
+                inbox,
+                local,
+                value,
+                count,
+            } => {
+                for event in burst(local, value, count) {
+                    self.inboxes[inbox as usize]
+                        .push(event)
+                        .expect("the window owns the inbox");
+                }
+            }
+            Op::Peer { peer, cell } => {
+                let at = several(cell);
+                let peer = &mut self.peers[peer as usize];
+                if peer.held[at].take().is_none() {
+                    peer.held[at] = Some(self.several[at].subscribe(&peer.changes));
+                }
+            }
+            Op::Swap { values } => {
+                let world = self.world;
+                self.harness.edit(|lease| {
+                    let old = *lease.state(world).expect("the world").extra.get(lease);
+                    assert!(lease.remove_state(old), "the extra state was live");
+                    let new = lease.insert_state(|cx| Extra {
+                        locals: values.map(|value| cx.local(value)),
+                    });
+                    lease.update(world, |world, marks| world.extra.set(marks, new));
+                });
             }
             _ => self.queued.push(op),
         }
@@ -1228,7 +1644,13 @@ impl Live {
             });
             self.queued.clear();
         }
+        let class = self.phases().pending_class();
         let step = self.harness.step();
+        let srcs = Srcs::of(&mut self.harness, self.world);
+        if srcs != self.srcs {
+            self.srcs = srcs;
+            self.names = srcs.names();
+        }
         let ids: Vec<(Key, NodeId)> = self.ids().collect();
         let mut lease = self.harness.core_mut().lease();
         let root = lease.root();
@@ -1261,7 +1683,12 @@ impl Live {
             }
             self.freed_rows.push_back(row);
         }
-        Seen { step, ran, report }
+        Seen {
+            step,
+            class,
+            ran,
+            report,
+        }
     }
 
     /// Each live key and its id.
@@ -1312,9 +1739,9 @@ impl Live {
         }
     }
 
-    /// Each live node's forward lists and what its last runs saw, by
-    /// (key, lane).
-    fn reads(&self) -> BTreeMap<(Key, u8), (Vec<u32>, Vec<u64>)> {
+    /// Each live node's forward lists, by name, and what its last runs
+    /// saw, by (key, lane).
+    fn reads(&self) -> BTreeMap<(Key, u8), (Vec<Name>, Vec<u64>)> {
         let phases = self.phases();
         let mut reads = BTreeMap::new();
         for (key, id) in self.ids() {
@@ -1322,7 +1749,10 @@ impl Live {
                 continue;
             };
             for lane in 0..LANES as u8 {
-                let fwd = phases.reads(id, lane).collect();
+                let fwd = phases
+                    .reads(id, lane)
+                    .map(|id| self.names.get(&id).copied().unwrap_or(Name::Unknown(id)))
+                    .collect();
                 reads.insert((key, lane), (fwd, leaf.seen[lane as usize].clone()));
             }
         }
@@ -1356,6 +1786,10 @@ pub enum Check {
     RowsDisjoint,
     /// The reserve totals, live rows or node count differ from the model's.
     Totals,
+    /// The window's demand class before a step was below the class of
+    /// the work the model was asked for: that work would be scheduled
+    /// late.
+    Demand,
     /// The (node, lane) pairs that ran differ from the model's.
     Lanes,
     /// The edges disagree between directions, or a forward list is not
@@ -1364,7 +1798,8 @@ pub enum Check {
     /// A batch that changed no read list and unmounted nothing wrote an
     /// edge.
     EdgeWrites,
-    /// A node's last reads saw other values than the model's.
+    /// A node's last reads saw other values than the model's (but for
+    /// runs deferred to the next frame).
     Outputs,
     /// A fresh window built from the model projects, reads or sees
     /// otherwise.
@@ -1449,6 +1884,10 @@ pub struct Summary {
     pub by_kind: BTreeMap<&'static str, u64>,
     /// The most nodes mounted at once.
     pub peak: usize,
+    /// Frames that deferred a run to the next frame.
+    pub deferred: u64,
+    /// Frames that left events for a later ingest.
+    pub spilled: u64,
 }
 
 /// A run that failed: where, which checks, and the batch that made it.
@@ -1520,15 +1959,18 @@ pub fn check_with(run: &Run, plant: impl FnOnce(&mut Phases)) -> Result<Summary,
     let mut batch = Vec::with_capacity(8);
     let mut removed = Vec::new();
     let mut failures = Vec::new();
+    let mut fresh_owed = false;
     while summary.ops < run.ops {
         batch.clear();
         removed.clear();
-        let (mut woke, mut quiet) = (false, true);
+        // Deferred runs and spilled events make a frame of their own.
+        let (mut woke, mut quiet, mut structure) = (reference.pending(), true, false);
         let size = (1 + rng.below(8)).min(run.ops - summary.ops);
         for _ in 0..size {
             let op = draw(&mut rng, &reference, run);
             woke |= reference.wakes(&op);
             quiet &= reference.keeps_edges(&op);
+            structure |= op.is_structure();
             op.apply(&mut reference, &mut removed);
             live.apply(op);
             *summary.by_kind.entry(op.name()).or_default() += 1;
@@ -1536,9 +1978,21 @@ pub fn check_with(run: &Run, plant: impl FnOnce(&mut Phases)) -> Result<Summary,
         }
         summary.peak = summary.peak.max(reference.len());
         let fingerprint = live.phases().edge_fingerprint();
+        let demand = reference.demand(structure);
         let seen = live.step();
+        if seen.class < demand {
+            failures.push((
+                Check::Demand,
+                format!(
+                    "the window's class {:?}, the model's {demand:?}",
+                    seen.class
+                ),
+            ));
+        }
         let ran = reference.frame();
         summary.steps += 1;
+        summary.deferred += u64::from(!reference.deferred.is_empty());
+        summary.spilled += u64::from(reference.events.iter().any(|queue| !queue.is_empty()));
         let shown = ran.iter().any(|&(_, lane)| lane >= PAINT);
         let want = (u64::from(woke), u64::from(woke && shown));
         if (seen.step.builds, seen.step.frames) != want {
@@ -1582,7 +2036,11 @@ pub fn check_with(run: &Run, plant: impl FnOnce(&mut Phases)) -> Result<Summary,
             ));
         }
         check_step(&reference, &live, &mut failures);
-        if summary.steps % run.fresh_every == 0 {
+        // A fresh window runs what the live one deferred: the comparison
+        // waits for a step with nothing deferred.
+        fresh_owed |= summary.steps % run.fresh_every == 0;
+        if fresh_owed && reference.deferred.is_empty() {
+            fresh_owed = false;
             summary.fresh += 1;
             check_fresh(&reference, &live, &mut failures);
         }
@@ -1674,13 +2132,17 @@ fn check_step(reference: &Reference, live: &Live, failures: &mut Vec<(Check, Str
         let Some(reads) = reference.reads_at(key, lane) else {
             continue;
         };
-        let mut want: Vec<u32> = reads.iter().map(|&src| live.srcs.of(src)).collect();
+        let mut want: Vec<Name> = reads.iter().flat_map(|&src| src.names()).collect();
         want.dedup();
         if fwd != want {
             failures.push((
                 Check::Edges,
                 format!("node {key} lane {lane} reads {fwd:?}; its list {reads:?} is {want:?}"),
             ));
+        }
+        // A deferred run has not seen the write that deferred it yet.
+        if reference.deferred.contains(&(key, lane)) {
+            continue;
         }
         let model = outputs.get(&(key, lane)).map_or(&[][..], Vec::as_slice);
         if seen != model {
@@ -1752,6 +2214,8 @@ const DRAWS: &[(u64, Draw)] = &[
     (24, draw_store),
     (12, draw_set),
     (10, draw_push),
+    (6, draw_peer),
+    (4, draw_swap),
     (26, draw_reads),
     (8, draw_phase_write),
 ];
@@ -1853,18 +2317,47 @@ fn draw_set(rng: &mut Rng, _reference: &Reference, _run: &Run) -> Option<Op> {
     })
 }
 
-// A draw table entry: every draw returns an `Option`.
-#[allow(clippy::unnecessary_wraps)]
-fn draw_push(rng: &mut Rng, _reference: &Reference, _run: &Run) -> Option<Op> {
-    Some(Op::Push {
+/// A push into either inbox, short of its capacity: a push from the UI
+/// thread into a full inbox would wait for ever. Mostly one event, now
+/// and then a burst past the frame's budget.
+fn draw_push(rng: &mut Rng, reference: &Reference, _run: &Run) -> Option<Op> {
+    let inbox = rng.below(INBOXES);
+    (reference.backlog(inbox) < INBOX - INBOX_ROOM).then(|| Op::Push {
+        inbox: inbox as u8,
         local: rng.below(LOCALS) as u8,
         value: value(rng),
+        count: if rng.chance(60) {
+            1
+        } else {
+            2 + rng.below(usize::from(BURST) - 1) as u8
+        },
+    })
+}
+
+// A draw table entry: every draw returns an `Option`.
+#[allow(clippy::unnecessary_wraps)]
+fn draw_peer(rng: &mut Rng, _reference: &Reference, _run: &Run) -> Option<Op> {
+    Some(Op::Peer {
+        peer: rng.below(PEERS) as u8,
+        cell: if rng.chance(50) {
+            SEVERAL_LATEST
+        } else {
+            SEVERAL_SHARED
+        },
+    })
+}
+
+// A draw table entry: every draw returns an `Option`.
+#[allow(clippy::unnecessary_wraps)]
+fn draw_swap(rng: &mut Rng, _reference: &Reference, _run: &Run) -> Option<Op> {
+    Some(Op::Swap {
+        values: [value(rng), value(rng)],
     })
 }
 
 /// A read list: now and then the node's own again (no edge may change),
-/// otherwise up to four sources, now and then an immediate repeat; phase
-/// locals only in Paint and Props.
+/// otherwise up to four sources of every kind, phase locals in any lane,
+/// now and then an immediate repeat.
 fn draw_reads(rng: &mut Rng, reference: &Reference, _run: &Run) -> Option<Op> {
     if reference.is_empty() {
         return None;
@@ -1887,10 +2380,11 @@ fn draw_reads(rng: &mut Rng, reference: &Reference, _run: &Run) -> Option<Op> {
         srcs[at] = if at > 0 && rng.chance(15) {
             srcs[at - 1]
         } else {
-            match rng.below(if lane >= PAINT { 3 } else { 2 }) {
-                0 => Src::Cell(rng.below(CELLS) as u8),
-                1 => Src::Local(rng.below(LOCALS) as u8),
-                _ => Src::Phase(rng.below(PHASE) as u8),
+            match rng.below(7) {
+                0 | 1 => Src::Cell(rng.below(CELLS) as u8),
+                2 | 3 => Src::Local(rng.below(LOCALS) as u8),
+                4 | 5 => Src::Phase(rng.below(PHASE) as u8),
+                _ => Src::Extra(rng.below(EXTRA) as u8),
             }
         };
     }
@@ -1905,14 +2399,14 @@ fn draw_reads(rng: &mut Rng, reference: &Reference, _run: &Run) -> Option<Op> {
 fn draw_phase_write(rng: &mut Rng, reference: &Reference, _run: &Run) -> Option<Op> {
     (!reference.is_empty()).then(|| Op::PhaseWrite {
         key: any_live(rng, reference),
-        lane: rng.below(usize::from(PLACE) + 1) as u8,
+        lane: rng.below(usize::from(PAINT) + 1) as u8,
         cell: rng.below(PHASE) as u8,
     })
 }
 
 /// A value from a small range, so equal stores and sets come up.
 fn value(rng: &mut Rng) -> u64 {
-    rng.below(4) as u64
+    rng.below(VALUES as usize) as u64
 }
 
 fn any_live(rng: &mut Rng, reference: &Reference) -> Key {
@@ -1953,6 +2447,9 @@ fn flags(rng: &mut Rng) -> NodeFlags {
     }
     if rng.chance(20) {
         flags |= NodeFlags::KEYS;
+    }
+    if rng.chance(15) {
+        flags |= NodeFlags::OVERLAY;
     }
     flags
 }

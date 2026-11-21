@@ -409,6 +409,36 @@ mod tests {
         );
     }
 
+    /// The maker is the first of 31 windows: 30 more subscribe, and the
+    /// next window gets `NoSlot`, an error and not a panic. A window that
+    /// subscribed gets another handle on its slot, and a store marks the
+    /// 31 windows and no other.
+    #[test]
+    fn a_cell_for_31_windows_refuses_the_32nd_with_an_error() {
+        let windows: Vec<Changes> = (0..=super::super::MAX_WINDOWS)
+            .map(|_| Changes::new(8, || {}))
+            .collect();
+        let (last, first) = windows.split_last().expect("32 windows");
+        let (cell, mut tx) = Latest::with_windows(&first[0], super::super::MAX_WINDOWS, 0_u64);
+        let subs: Vec<_> = first[1..]
+            .iter()
+            .map(|window| cell.subscribe(window).expect("a free slot"))
+            .collect();
+        assert_eq!(subs.len(), 30);
+        assert_eq!(cell.subscribe(last).err(), Some(SubscribeError::NoSlot));
+        let again = cell.subscribe(&first[30]).expect("its own slot");
+        assert_eq!(again.id(), subs[29].id());
+        for window in &windows {
+            window.take(|_| {});
+        }
+        assert!(tx.store(1));
+        for (k, window) in first.iter().enumerate() {
+            assert!(window.take(|_| {}), "window {k} is marked");
+        }
+        assert!(!last.is_changed(), "the refused window is not");
+        assert_eq!(subs[29].read_now(), 1);
+    }
+
     /// A reader on another thread never sees half of two stores.
     #[test]
     fn reads_racing_stores_are_whole() {

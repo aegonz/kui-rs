@@ -447,10 +447,12 @@ impl BuildCx<'_> {
         self.tree.body_mut(node)
     }
 
-    /// Mark `lanes` of `node` to run (this frame for a lane not yet run;
-    /// Build runs again for a node no deeper than this one). Nothing bounds
-    /// the re-runs: two nodes that dirty each other's Build every run never
-    /// end the frame.
+    /// Mark `lanes` of `node` to run this frame. A node builds once a
+    /// frame: a Build mark of a node that built this frame, this one
+    /// included, is deferred to the next frame, and stops a debug build
+    /// unless `Config::strict_phase_writes` is off. Two nodes that dirty
+    /// each other's Build every run therefore build once a frame each, and
+    /// ask for the next frame.
     pub fn dirty(&mut self, node: NodeId, lanes: LaneBits) {
         self.tree.dirty_all(node, lanes);
     }

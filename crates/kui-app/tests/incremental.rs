@@ -1,5 +1,6 @@
 //! The incremental oracle: incremental equals fresh, and five planted
-//! bugs and the alternating control are caught by the checks they break.
+//! bugs and the alternating control are caught by the checks they break;
+//! the two edge bugs also by a behaviour check, with the edge check off.
 
 use kui_app::testing::incremental::{self, Check, Failure, Run};
 use kui_core::node::Mutant;
@@ -21,6 +22,8 @@ fn incremental_equals_fresh_over_the_suite() {
         "store",
         "set",
         "push",
+        "peer",
+        "swap",
         "reads",
         "phase write",
     ] {
@@ -29,6 +32,13 @@ fn incremental_equals_fresh_over_the_suite() {
             "no {kind}: {summary:?}"
         );
     }
+    // The cases the ops are there for came up.
+    assert!(summary.deferred > 0, "no deferred run: {summary:?}");
+    assert!(
+        summary.spilled > 0,
+        "no events left by the budget: {summary:?}"
+    );
+    assert!(summary.fresh > 0, "no fresh comparison: {summary:?}");
 }
 
 #[test]
@@ -105,6 +115,23 @@ fn a_dropped_reverse_edge_is_caught_by_the_lanes_that_run() {
 fn a_stale_back_pointer_is_caught() {
     let failure = hunt_edges(EdgeMutant::StaleBack, &[]);
     assert!(failure.failed(Check::Edges), "{failure}");
+}
+
+/// Without the edge check, a stale back pointer leaves the edges changed
+/// by a batch that changed no read list.
+#[test]
+fn a_stale_back_pointer_is_caught_without_the_edge_check() {
+    let failure = hunt_edges(EdgeMutant::StaleBack, &[Check::Edges]);
+    assert!(failure.failed(Check::EdgeWrites), "{failure}");
+}
+
+/// Without either edge check, a stale back pointer leaves a reverse entry
+/// behind when its reader stops reading the source, so the source's next
+/// change re-runs a node that no longer reads it.
+#[test]
+fn a_stale_back_pointer_is_caught_by_the_lanes_that_run() {
+    let failure = hunt_edges(EdgeMutant::StaleBack, &[Check::Edges, Check::EdgeWrites]);
+    assert!(failure.failed(Check::Lanes), "{failure}");
 }
 
 /// The control: leaves that read their list rotated every other run
