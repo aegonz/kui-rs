@@ -100,7 +100,8 @@
 //!   left the edges' fingerprint as it was (`EdgeWrites`);
 //! - every node's last reads saw the model's current values, but for
 //!   the runs deferred to the next frame (`Outputs`);
-//! - four probe points, two at random and two at live nodes' centres,
+//! - four probe points, two at random, one at a live node's centre and
+//!   one on a live node's corner (its first point or the first past it),
 //!   find the target the model's layout and flags give by the dispatch
 //!   module's hit rule (`Hits`). The live window indexes every parent
 //!   with more than two children, so the probes go through the hit index
@@ -1616,6 +1617,25 @@ impl Reference {
             .rev()
             .find_map(|&child| self.hit_under(child, origin, at))
             .or_else(|| node.spec.flags.contains(NodeFlags::POINTER).then_some(key))
+    }
+
+    /// `key`'s top-left corner in the window, summed from its root down as
+    /// the hit rule sums it; with `far`, its exclusive bottom-right one.
+    fn corner(&self, key: Key, far: bool) -> Point {
+        let mut path = vec![key];
+        while let Some(parent) = path.last().and_then(|&key| self.node(key).parent) {
+            path.push(parent);
+        }
+        let origin = path.iter().rev().fold(Point::ZERO, |base, &key| {
+            let [x, y, ..] = self.rect(key);
+            Point::new(base.x + x, base.y + y)
+        });
+        let [_, _, width, height] = self.rect(key);
+        if far {
+            Point::new(origin.x + width, origin.y + height)
+        } else {
+            origin
+        }
     }
 
     /// `key`'s centre in the window.
@@ -3381,8 +3401,10 @@ fn check_step(
     }
 }
 
-/// Four probe points, two at random in the viewport and two at live
-/// nodes' centres, find the model's targets (see [`Check::Hits`]).
+/// Four probe points find the model's targets (see [`Check::Hits`]): two
+/// at random in the viewport, one at a live node's centre and one on a
+/// live node's corner, its top-left (inside it) or its bottom-right (the
+/// first point past it).
 fn check_hits(
     reference: &Reference,
     live: &mut Live,
@@ -3393,8 +3415,11 @@ fn check_hits(
     let viewport = reference.screen.root().max;
     let fraction = |rng: &mut Rng| rng.below(1 << 16) as f32 / 65_536.0;
     for probe in 0..4 {
-        let at = if probe >= 2 && !reference.is_empty() {
+        let at = if probe == 2 && !reference.is_empty() {
             reference.centre(any_live(rng, reference))
+        } else if probe == 3 && !reference.is_empty() {
+            let key = any_live(rng, reference);
+            reference.corner(key, rng.chance(50))
         } else {
             Point::new(
                 fraction(rng) * viewport.width,
