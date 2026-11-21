@@ -60,7 +60,8 @@
 //! full screen, on a display that wants three, holds two after a rest, for
 //! the burst's first eight frames ([`crate::app::rest_drawables`]: the drop
 //! is configured before the burst's first frame is planned, the rise
-//! straight after its eighth present call). The pacer's work
+//! straight after its eighth present call). A full-screen window holds
+//! three on every display, with no drop (F-166). The pacer's work
 //! estimate is the p95 of each frame's start to its readiness for the
 //! present call (after the submit and the GPU sentinel,
 //! [`Presentation::ready`]); it includes the acquire's
@@ -234,8 +235,9 @@ pub trait Present: Send + 'static {
 
     /// Configure again with `drawables`: the pacer's count when the window
     /// gets a display or moves, fewer after a rest and the count again
-    /// after the burst's eighth call, or the count on entering full screen
-    /// ([`crate::app::rest_drawables`]); refused as `resize` is.
+    /// after the burst's eighth call, three on entering full screen and the
+    /// pacer's count on leaving it ([`crate::app::rest_drawables`]);
+    /// refused as `resize` is.
     fn set_drawables(&mut self, drawables: u32) {
         let _ = drawables;
     }
@@ -616,7 +618,8 @@ where
     }
 
     /// The window is on `display`: the pacer follows it (a new display or
-    /// rate resets its grid), the layer is configured with its drawables,
+    /// rate resets its grid), the layer is configured with its drawables
+    /// (full screen, three: [`crate::app::rest_drawables`]),
     /// and the scheduler's period, the link's, and the presented depth and
     /// reserve follow it too. The same display at a period within the
     /// scheduler's T/1024 hold (the link's interval against the screen's)
@@ -629,10 +632,11 @@ where
         }) {
             return;
         }
-        let drawables = self.pacer.follow(display);
+        let steady = self.pacer.follow(display);
+        let drawables = self
+            .rest
+            .follow(steady, Duration::from_nanos(display.period_ns));
         self.presenter.set_drawables(drawables);
-        self.rest
-            .follow(drawables, Duration::from_nanos(display.period_ns));
         if display.period_ns > 0 {
             let period = Duration::from_nanos(display.period_ns);
             self.scheduler.observe(SchedulerEvent::Period(period));
@@ -2095,7 +2099,42 @@ mod tests {
         assert_eq!(rig.window_loop.presenter.drawables, [2]);
     }
 
-    /// A full-screen window keeps its display's drawables (F-166: on the
+    /// A full-screen window on a display that wants two (the LG) gets three
+    /// at once (F-166: on the direct path two wait for every flip), keeps
+    /// them through rests, and gets two again at once back in a window.
+    /// The pacer keeps the display's count.
+    #[test]
+    fn a_full_screen_window_gets_three_where_its_display_wants_two() {
+        let mut rig = Rig::paced(LG);
+        rig.settle();
+        assert_eq!(rig.window_loop.presenter.drawables, [2]);
+        let presentation = |presentation| WindowEvent::PresentationChanged { presentation };
+        rig.events
+            .send(presentation(WindowPresentation::Fullscreen))
+            .expect("queued");
+        rig.settle();
+        assert_eq!(rig.window_loop.presenter.drawables, [2, 3], "at once");
+        for _ in 0..3 {
+            paced_frames(&mut rig, 0, 12);
+            rig.clock.advance(REST_GAP);
+        }
+        assert_eq!(rig.window_loop.presenter.drawables, [2, 3]);
+        assert_eq!(
+            rig.window_loop.pacer.display().map(|d| d.drawables()),
+            Some(2)
+        );
+        rig.events
+            .send(presentation(WindowPresentation::Windowed))
+            .expect("queued");
+        rig.settle();
+        assert_eq!(
+            rig.window_loop.presenter.drawables,
+            [2, 3, 2],
+            "back at once"
+        );
+    }
+
+    /// A full-screen window on the DELL keeps its three (F-166: on the
     /// direct path two wait for every flip): entering full screen at two
     /// configures three at once, and no rest drops them while it lasts.
     /// Back in a window, leaving configures nothing and the next rest drops.
