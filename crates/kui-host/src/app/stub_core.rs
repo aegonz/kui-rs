@@ -21,6 +21,7 @@ pub struct StubCore {
     encoded: u64,
     presented_calls: u64,
     skipped: u64,
+    replanned: u64,
     last_presented: Option<(u64, Option<Instant>)>,
     last_pace: Option<PaceStart>,
     last_note: Option<(Option<u64>, PaceNote)>,
@@ -44,6 +45,7 @@ impl StubCore {
             encoded: 0,
             presented_calls: 0,
             skipped: 0,
+            replanned: 0,
             last_presented: None,
             last_pace: None,
             last_note: None,
@@ -90,12 +92,18 @@ impl StubCore {
         self.skipped
     }
 
+    /// Paced frames the pacer moved after their build (pacing rule 7).
+    pub const fn replanned(&self) -> u64 {
+        self.replanned
+    }
+
     /// The newest presented reading: its frame and its time.
     pub const fn last_presented(&self) -> Option<(u64, Option<Instant>)> {
         self.last_presented
     }
 
-    /// The newest frame's pacer plan, `None` on the scheduler's slots.
+    /// The newest frame's pacer plan (the moved one, if the pacer moved
+    /// it), `None` on the scheduler's slots.
     pub const fn last_pace(&self) -> Option<PaceStart> {
         self.last_pace
     }
@@ -142,6 +150,11 @@ impl<T> UiCore<T> for StubCore {
 
     fn skipped(&mut self, _frame_id: u64, _outcome: SlotOutcome) {
         self.skipped += 1;
+    }
+
+    fn replanned(&mut self, _frame_id: u64, pace: PaceStart) {
+        self.replanned += 1;
+        self.last_pace = Some(pace);
     }
 
     fn paced(&mut self, frame_id: Option<u64>, pacer: &Pacer, reading: Option<PaceReading>) {
