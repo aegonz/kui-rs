@@ -23,11 +23,18 @@
 //!   slot, or fills a `FREE` one, or reclaims a `RELEASED` one (a CAS that
 //!   needs `BUSY` clear), and makes it `LIVE`;
 //! - the subscription's last handle (each window's handles are counted
-//!   under the lock), makes it `DROPPED`,
-//!   sets its window's mark through its own copy of the id, and hands the
-//!   id to the window's drain ([`Changes::retire`]);
-//! - the drain releases the row, makes the slot `RELEASED` (a CAS, lost to
-//!   a revival) and frees the id only if it won.
+//!   under the lock), makes it `DROPPED`, hands the id and the slot's epoch
+//!   to the window's drain ([`Changes::retire`]), and sets its window's
+//!   mark through its own copy of the id;
+//! - the drain releases the row, then, under the cell's lock, makes the
+//!   slot `RELEASED` and frees the id, only if the slot is still `DROPPED`
+//!   at that epoch.
+//!
+//! **Epochs.** Each slot counts its moves to `LIVE`, under the lock. A
+//! drop off the window's thread can retire, revive and retire again
+//! while the drain holds the first entry; without the count, that stale
+//! entry would release the slot after another window reclaimed it, and
+//! free the id a second time.
 //!
 //! The writer reads only `LIVE` slots, while `BUSY` is set, and a slot is
 //! rewritten only after a reclaim that saw `BUSY` clear, so the writer
@@ -143,12 +150,20 @@ struct SlotMark {
     id: CellId,
 }
 
+/// A slot's count of handles, and its epoch: how many times it has moved
+/// to `LIVE`. Both change only under the cell's lock.
+#[derive(Clone, Copy, Default)]
+struct Held {
+    handles: u32,
+    epoch: u32,
+}
+
 /// A cell's window slots. See the module doc.
 pub(crate) struct Slots {
     word: AtomicU64,
     marks: Box<[UnsafeCell<Option<SlotMark>>]>,
-    /// The cell's lock, over each slot's count of handles.
-    handles: Mutex<Vec<u32>>,
+    /// The cell's lock, over each slot's handles and epoch.
+    held: Mutex<Vec<Held>>,
 }
 
 // SAFETY: a slot's mark is written only under the cell's lock while the
@@ -167,7 +182,7 @@ impl Slots {
         Arc::new(Self {
             word: AtomicU64::new(0),
             marks: (0..windows).map(|_| UnsafeCell::new(None)).collect(),
-            handles: Mutex::new(vec![0; windows]),
+            held: Mutex::new(vec![Held::default(); windows]),
         })
     }
 
@@ -190,8 +205,8 @@ impl Slots {
     }
 
     /// The cell's lock.
-    fn lock(&self) -> MutexGuard<'_, Vec<u32>> {
-        self.handles
+    fn lock(&self) -> MutexGuard<'_, Vec<Held>> {
+        self.held
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -211,7 +226,7 @@ impl Slots {
 
     /// Subscribe `changes`' window. See the module doc.
     pub(crate) fn subscribe(this: &Arc<Self>, changes: &Changes) -> Result<Sub, SubscribeError> {
-        let mut handles = this.lock();
+        let mut held = this.lock();
         let word = this.word.load(Ordering::Acquire);
         let ours = |slot: usize| {
             let read = this.marks[slot].get();
@@ -227,14 +242,17 @@ impl Slots {
             let Some(id) = ours(slot) else { continue };
             let live = match state(word, slot) {
                 LIVE => true,
-                DROPPED => this.cas(slot, DROPPED, LIVE, false),
+                DROPPED if this.cas(slot, DROPPED, LIVE, false) => {
+                    held[slot].epoch = held[slot].epoch.wrapping_add(1);
+                    true
+                }
                 _ => false,
             };
             if live {
-                if handles[slot] == 0 {
+                if held[slot].handles == 0 {
                     changes.mark(id);
                 }
-                return Ok(Self::handle(this, &mut handles, slot, changes, id));
+                return Ok(Self::handle(this, &mut held, slot, changes, id));
             }
         }
         let free = (0..this.marks.len()).find(|&slot| state(word, slot) == FREE);
@@ -264,19 +282,20 @@ impl Slots {
             });
         }
         this.word.fetch_or(LIVE << (2 * slot), Ordering::AcqRel);
+        held[slot].epoch = held[slot].epoch.wrapping_add(1);
         changes.mark(id);
-        Ok(Self::handle(this, &mut handles, slot, changes, id))
+        Ok(Self::handle(this, &mut held, slot, changes, id))
     }
 
     /// One more handle on `slot`, live for `changes` with `id`.
     fn handle(
         this: &Arc<Self>,
-        handles: &mut [u32],
+        held: &mut [Held],
         slot: usize,
         changes: &Changes,
         id: CellId,
     ) -> Sub {
-        handles[slot] += 1;
+        held[slot].handles += 1;
         Sub {
             slots: Arc::clone(this),
             slot,
@@ -306,9 +325,22 @@ impl Slots {
         }
     }
 
-    /// The drain's half of a retired subscription: `DROPPED` to `RELEASED`.
-    /// False when a revival won.
-    pub(crate) fn release(&self, slot: usize) -> bool {
+    /// The drain's half of a retired subscription, under the cell's lock:
+    /// if `slot` is still at `epoch` (not revived since the drop that
+    /// retired it), make it `RELEASED` from `DROPPED` and run `free`, which
+    /// takes the window's ids lock (the cell's lock comes first, as in the
+    /// last drop).
+    pub(crate) fn release(&self, slot: usize, epoch: u32, free: impl FnOnce()) {
+        let held = self.lock();
+        if held[slot].epoch == epoch && self.cas(slot, DROPPED, RELEASED, false) {
+            free();
+        }
+        drop(held);
+    }
+
+    /// The last drop's own release, in a window with no drain: the caller
+    /// holds the cell's lock and has just made the slot `DROPPED`.
+    pub(crate) fn release_dropped(&self, slot: usize) -> bool {
         self.cas(slot, DROPPED, RELEASED, false)
     }
 
@@ -346,8 +378,8 @@ impl Sub {
 
 impl Clone for Sub {
     fn clone(&self) -> Self {
-        let mut handles = self.slots.lock();
-        handles[self.slot] += 1;
+        let mut held = self.slots.lock();
+        held[self.slot].handles += 1;
         Self {
             slots: Arc::clone(&self.slots),
             slot: self.slot,
@@ -359,9 +391,9 @@ impl Clone for Sub {
 
 impl Drop for Sub {
     fn drop(&mut self) {
-        let mut handles = self.slots.lock();
-        handles[self.slot] -= 1;
-        if handles[self.slot] > 0 {
+        let mut held = self.slots.lock();
+        held[self.slot].handles -= 1;
+        if held[self.slot].handles > 0 {
             return;
         }
         self.slots
@@ -375,9 +407,10 @@ impl Drop for Sub {
             id: self.id,
             slots: Arc::clone(&self.slots),
             slot: self.slot,
+            epoch: held[self.slot].epoch,
         });
         self.changes.mark(self.id);
-        drop(handles);
+        drop(held);
     }
 }
 
@@ -475,6 +508,51 @@ mod tests {
         slots.set();
         assert_eq!(taken(&c), [third.id().index()]);
         assert!(taken(&b).is_empty(), "the reclaimed slot no longer marks b");
+    }
+
+    /// The review's sequence for a stale retire entry, with the drain's
+    /// middle opened up through its `release_row` call:
+    /// 1. B's last handle drops (entry 1), and B's drain takes entry 1;
+    /// 2. B subscribes again (a revival, same id) and drops again (entry 2);
+    /// 3. the drain releases through entry 1;
+    /// 4. window C reclaims the slot, if it can, and drops its handle;
+    /// 5. B's next drain releases through entry 2.
+    ///
+    /// Without the epoch, step 3 releases the slot entry 2 dropped, step 5
+    /// releases C's, and B's id is freed twice while C's never is. Without
+    /// the revival's bump alone, step 3 frees B's id while entry 2's row is
+    /// still to be cleared, so a new cell could take the id over a row that
+    /// holds this cell's claim.
+    #[test]
+    fn a_stale_retire_entry_releases_nothing() {
+        let (a, b, c) = (window(), window(), window());
+        let slots = Slots::new(2);
+        let _first = Slots::subscribe(&slots, &a).unwrap();
+        let in_b = Slots::subscribe(&slots, &b).unwrap();
+        let id = in_b.id();
+        drop(in_b);
+        b.drain_retired(&mut Vec::new(), |_| {
+            let again = Slots::subscribe(&slots, &b).unwrap();
+            assert_eq!(again.id(), id, "revived");
+            drop(again);
+        });
+        assert_eq!(
+            (b.free_ids().0, slots.states()[1]),
+            (vec![], DROPPED),
+            "step 3: the stale entry released nothing"
+        );
+        let in_c = Slots::subscribe(&slots, &c);
+        drop(in_c);
+        drain(&b);
+        drain(&c);
+        assert_eq!(
+            b.free_ids(),
+            (vec![id.index() as u32], 1),
+            "B's one id, freed once"
+        );
+        let (free, made) = c.free_ids();
+        assert_eq!(free.len(), made as usize, "every id C took is free");
+        assert!(Slots::subscribe(&slots, &c).is_ok(), "the slot is free");
     }
 
     #[test]
