@@ -1180,7 +1180,9 @@ dependencies = [
  "kui-render",
  "kui-text",
  "kui-types",
+ "pollster",
  "wgpu",
+ "winit",
 ]
 
 [[package]]

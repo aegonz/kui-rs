@@ -3,7 +3,7 @@ name = "kui-app"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "KUI's new core in a window: the UI core a kui-core window runs, and its headless harness (`testing`)"
+description = "KUI's new core in a window: the UI core a kui-core window runs, the runner that opens it on screen, and its headless harness (`testing`)"
 license.workspace = true
 repository.workspace = true
 keywords = ["gui", "testing", "kui"]
@@ -29,7 +29,13 @@ kui-frame.workspace = true
 kui-host.workspace = true
 kui-records.workspace = true
 kui-render.workspace = true
+# The window's size and the layer's background (the runner).
+kui-types.workspace = true
+# The adapter request (the runner).
+pollster.workspace = true
 wgpu.workspace = true
+# The main thread's event loop (the runner).
+winit.workspace = true
 # The floors' allocation counts (`testing`).
 kui-counters = { workspace = true, optional = true }
 # The bundled face (`testing`).
@@ -43,5 +49,4 @@ kui-app = { path = ".", features = ["testing"] }
 kui-core = { workspace = true, features = ["mutants"] }
 # The pixel oracle the harness's frames are judged against.
 kui-oracle.workspace = true
-kui-types.workspace = true
 image.workspace = true

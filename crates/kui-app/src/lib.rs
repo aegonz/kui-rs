@@ -10,6 +10,9 @@
 //! Paint and Props wrote, all on the window's one UI thread; the encode
 //! copies the retained target onto the drawable. It reads no clock.
 //!
+//! [`run`] opens a `CoreWindow` on screen: winit on the main thread, and
+//! the window loop on the window's own UI thread.
+//!
 //! With `testing`, [`testing`] steps a `CoreWindow` headless through
 //! kui-host's real window loop on a scripted clock, at production scale,
 //! with a deterministic font: the floors and the incremental oracle run on
@@ -18,8 +21,10 @@
 //! kui-core and kui-host name no part of this crate
 //! (kui-core's `tests/dependency_gate.rs`).
 
+mod runner;
 mod window;
 
+pub use runner::{RunError, WindowOptions, run};
 pub use window::{Blit, CoreWindow, Drawing, RESYNC_ASKS, Viewport};
 
 #[cfg(feature = "testing")]
