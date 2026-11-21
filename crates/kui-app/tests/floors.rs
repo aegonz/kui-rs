@@ -148,17 +148,46 @@ fn clean_floor() {
     // A cell no node reads: a build and nothing new.
     let (_unread, unread_tx) = harness.latest(0_u64);
     harness.assert_clean(60, ticks(unread_tx));
+    // A Paint that records what is stored: the cutoff keeps it clean.
+    let mut harness = Harness::new(Env::PANEL, Tile::default());
+    let root = harness.root();
+    harness.assert_clean(60, |harness| {
+        harness.edit_body::<Tile, _>(root, LaneBits::from_bits(1 << PAINT), |_| ());
+    });
 }
 
-/// Planted: an edit that runs Paint.
+/// Planted: an edit whose Paint records something new.
 #[test]
 #[should_panic(expected = "clean floor")]
 fn clean_floor_control() {
-    let (mut harness, _count, _tx) = ticker(0, 0);
+    let mut harness = Harness::new(
+        Env::PANEL,
+        Tile {
+            turns: true,
+            slot: 0,
+        },
+    );
     let root = harness.root();
     harness.assert_clean(60, |harness| {
-        harness.edit_body::<(), _>(root, LaneBits::from_bits(1 << PAINT), |_| ());
+        harness.edit_body::<Tile, _>(root, LaneBits::from_bits(1 << PAINT), |_| ());
     });
+}
+
+/// A root that paints one tile: in the same slot every Paint, or, with
+/// `turns`, in the next slot each time.
+#[derive(Default)]
+struct Tile {
+    turns: bool,
+    slot: u16,
+}
+
+impl Body for Tile {
+    fn paint(&mut self, _rd: &Rd<'_, Paint>, cx: &mut PaintCx<'_>) {
+        if self.turns {
+            self.slot = self.slot.wrapping_add(1);
+        }
+        cx.fill_rect([0.0, 0.0, 8.0, 8.0], kui_records::Paint::slot(self.slot));
+    }
 }
 
 kui_core::state! {

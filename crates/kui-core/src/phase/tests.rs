@@ -233,7 +233,8 @@ fn a_change_reruns_its_readers_in_their_lanes_alone() {
 }
 
 /// A Place write of a local only Paint reads re-runs Paint in the same
-/// frame, which then shows the written value.
+/// frame, which then reads the written value. The probes record nothing,
+/// so the frame shows nothing: shown is a delta that changes something.
 #[test]
 fn a_place_write_reruns_paint_in_the_same_frame() {
     let mut w = Window::new(config(), 1, 1);
@@ -249,7 +250,7 @@ fn a_place_write_reruns_paint_in_the_same_frame() {
     assert_eq!(
         frame,
         Frame {
-            shown: true,
+            shown: false,
             deferred: 0
         }
     );

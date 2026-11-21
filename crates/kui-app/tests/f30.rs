@@ -18,7 +18,8 @@ use std::sync::Arc;
 
 use kui_app::testing::{Env, Harness};
 use kui_core::node::LaneBits;
-use kui_core::phase::PAINT;
+use kui_core::phase::lane::Paint;
+use kui_core::phase::{Body, PAINT, PaintCx, Rd};
 use kui_frame::timings::{FrameOutcome, FrameStage, PresentedSource};
 use kui_host::metrics::window_timings::{
     WindowTimings, register_window_timings, window_timings_sessions,
@@ -28,6 +29,18 @@ use kui_host::window::WindowId;
 
 const FRAMES: usize = 8;
 
+/// A root that paints a tile in the next slot every Paint, so each edit's
+/// frame shows something new.
+#[derive(Default)]
+struct Turning(u16);
+
+impl Body for Turning {
+    fn paint(&mut self, _rd: &Rd<'_, Paint>, cx: &mut PaintCx<'_>) {
+        self.0 = self.0.wrapping_add(1);
+        cx.fill_rect([0.0, 0.0, 8.0, 8.0], kui_records::Paint::slot(self.0));
+    }
+}
+
 #[test]
 fn a_captured_frame_is_presented_in_the_harness_hub_and_read_by_no_report() {
     let period = Env::PANEL.period;
@@ -35,12 +48,12 @@ fn a_captured_frame_is_presented_in_the_harness_hub_and_read_by_no_report() {
     let _registration = register_window_timings(&registered);
     let stamps = input_stamp_counts();
 
-    let mut harness = Harness::new(Env::PANEL, ());
+    let mut harness = Harness::new(Env::PANEL, Turning::default());
     let root = harness.root();
     let first = harness.timings().ring().total_committed();
     assert_eq!(first, 1, "the first frame");
     for _ in 0..FRAMES {
-        harness.edit_body::<(), _>(root, LaneBits::from_bits(1 << PAINT), |_| ());
+        harness.edit_body::<Turning, _>(root, LaneBits::from_bits(1 << PAINT), |_| ());
         harness.pointer_move(3.0, 4.0);
         assert_eq!(harness.step().frames, 1);
     }

@@ -7,14 +7,16 @@ use kui_app::RESYNC_ASKS;
 use kui_app::testing::{Env, Harness, Step};
 use kui_core::cells::Local;
 use kui_core::input::{Event, Handled};
-use kui_core::node::{LaneBits, NodeFlags};
-use kui_core::phase::{self, Body, EventCx, PaintCx, Rd, StateId, lane};
+use kui_core::node::{
+    LaneBits, MountSpec, NodeFlags, NodeId, NodeKind, RecordReserve, SegmentSpec,
+};
+use kui_core::phase::{self, Body, BuildCx, EventCx, PaintCx, PropsCx, Rd, StateId, lane};
+use kui_core::slots::At;
 use kui_counters::alloc::Counting;
 use kui_host::event::WindowEvent;
 use kui_oracle::{Item, OracleTolerance, Scene};
 use kui_records::{
-    DashEntry, DeltaFlags, FrameDelta, Layer, Paint, PropId, QuadRec, RowIndex, RowKind, RowLocal,
-    RowResolved, SegmentHeader, SegmentId,
+    DashEntry, KindId, Paint, QuadRec, RowIndex, RowKind, RowLocal, RowResolved, flags,
 };
 use kui_render::regions::{AllocRegion, current_index};
 use kui_types::Color;
@@ -34,20 +36,17 @@ kui_core::state! {
 /// A clicked tile's colour.
 const CLICKED: Color = Color::rgb(250, 250, 250);
 
-/// Four flat tiles on the point grid, one segment each, under a root row
-/// that scales by the window's scale. A full frame writes everything; a
-/// later one rewrites the tiles whose colour changed.
+/// Four flat tiles on the point grid, each a child node with a segment of
+/// its own, under the window's root, whose origin row carries the scale.
+/// The root's Build mounts them and hands each its colour (a clicked
+/// tile's [`CLICKED`]); each paints its quad, so a frame writes the tiles
+/// whose colour changed.
 struct Tiles {
     colors: [Color; TILES],
-    drawn: [Option<Color>; TILES],
-    /// Frames whose delta is marked overflowed, as a fold past its budget
-    /// marks it, from the next one on.
-    overflows: u32,
-    /// FULL frames written.
+    tiles: Vec<NodeId>,
+    /// FULL frames written, as the root's Props sees them.
     fulls: u32,
-    /// The window's scale.
-    scale: f32,
-    /// The click's cell: a down on a tile writes it, and Paint colours
+    /// The click's cell: a down on a tile writes it, and Build colours
     /// that tile [`CLICKED`].
     clicked: Option<StateId<Clicked>>,
 }
@@ -61,10 +60,8 @@ impl Tiles {
                 Color::rgb(40, 90, 230),
                 Color::rgb(240, 200, 20),
             ],
-            drawn: [None; TILES],
-            overflows: 0,
+            tiles: Vec::new(),
             fulls: 0,
-            scale: Env::PANEL.viewport.scale,
             clicked: None,
         }
     }
@@ -75,55 +72,66 @@ impl Tiles {
         [left, 40.0, left + 100.0, 120.0]
     }
 
+    /// The quad tile `index` paints: on the root's origin row, row 0.
     fn quad(&self, index: usize) -> QuadRec {
         QuadRec::new(
             Self::rect(index),
             Paint::Literal(self.colors[index]),
             RowIndex::ZERO,
         )
-    }
-
-    fn write(&self, index: usize, delta: &mut FrameDelta) {
-        let mut segment = delta.begin_segment(SegmentHeader {
-            id: SegmentId::new(index as u32, 0).expect("a small segment"),
-            layer: Layer::Base,
-            root_row: RowIndex::ZERO,
-            order_key: index as u64,
-            clip_group: 0,
-        });
-        segment.push(&[self.quad(index)]);
-        segment.finish();
+        .with_common_flags(flags::SNAP)
     }
 }
 
-fn root_row(scale: f32) -> RowLocal {
-    RowLocal::new(None, RowKind::Affine).with_affine([[scale, 0.0], [0.0, scale], [0.0, 0.0]])
+/// One tile: its quad, in its colour.
+struct Tile {
+    index: usize,
+    color: Color,
+}
+
+impl Body for Tile {
+    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        cx.fill_rect(Tiles::rect(self.index), Paint::Literal(self.color));
+    }
 }
 
 impl Body for Tiles {
-    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+    fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
         if let Some(st) = self.clicked {
             let tile = *rd.local(&rd.state(st).tile) as usize;
             if tile < TILES {
                 self.colors[tile] = CLICKED;
             }
         }
-        let full = cx.full();
-        let delta = cx.delta();
-        if full {
-            self.fulls += 1;
-            delta.flags.insert(DeltaFlags::FULL);
-            delta.write_row(PropId::new(0, 0).expect("row 0"), root_row(self.scale));
-        }
-        if self.overflows > 0 {
-            self.overflows -= 1;
-            delta.flags.insert(DeltaFlags::OVERFLOWED);
-        }
-        for index in 0..TILES {
-            if full || self.drawn[index] != Some(self.colors[index]) {
-                self.write(index, delta);
-                self.drawn[index] = Some(self.colors[index]);
+        let root = cx.node();
+        if self.tiles.is_empty() {
+            for index in 0..TILES {
+                let spec = MountSpec {
+                    reserve: RecordReserve::NONE.records(KindId::Quad, 1),
+                    ..MountSpec::new(NodeKind::new(1))
+                }
+                .segment(SegmentSpec::default());
+                let tile = Tile {
+                    index,
+                    color: self.colors[index],
+                };
+                let id = cx.mount(Some(root), At::End, spec, tile).expect("a tile");
+                self.tiles.push(id);
             }
+        }
+        for (index, &id) in self.tiles.iter().enumerate() {
+            let color = self.colors[index];
+            let tile = cx.body_mut::<Tile>(id).expect("a tile");
+            if tile.color != color {
+                tile.color = color;
+                cx.dirty(id, LaneBits::from_bits(1 << phase::PAINT));
+            }
+        }
+    }
+
+    fn props(&mut self, _rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
+        if cx.full() {
+            self.fulls += 1;
         }
     }
 
@@ -143,10 +151,14 @@ impl Body for Tiles {
     }
 }
 
-/// Change the tiles, and paint them next frame.
+fn root_row(scale: f32) -> RowLocal {
+    RowLocal::new(None, RowKind::Affine).with_affine([[scale, 0.0], [0.0, scale], [0.0, 0.0]])
+}
+
+/// Change the tiles, and build them next frame.
 fn edit(harness: &mut Harness, edit: impl FnOnce(&mut Tiles)) {
     let root = harness.root();
-    harness.edit_body(root, LaneBits::from_bits(1 << phase::PAINT), edit);
+    harness.edit_body(root, LaneBits::from_bits(1 << phase::BUILD), edit);
 }
 
 fn tiles(harness: &Harness) -> &Tiles {
@@ -212,8 +224,8 @@ fn an_overflowed_delta_is_answered_by_a_full_frame() {
     assert_eq!(tiles(&harness).fulls, 1);
     edit(&mut harness, |tiles| {
         tiles.colors[0] = Color::rgb(250, 250, 250);
-        tiles.overflows = 1;
     });
+    harness.core_mut().plant_overflows(1);
     assert_eq!(harness.step().builds, 1);
     let step = harness.step();
     assert_eq!((step.builds, step.frames), (1, 1), "{step:?}");
@@ -229,8 +241,8 @@ fn a_resync_that_never_settles_stops_asking() {
     let mut harness = Harness::new(Env::PANEL.with_pixels(), Tiles::new());
     edit(&mut harness, |tiles| {
         tiles.colors[3] = Color::rgb(250, 250, 250);
-        tiles.overflows = u32::MAX;
     });
+    harness.core_mut().plant_overflows(u32::MAX);
     let step = harness.steps(30);
     assert_eq!(step.builds, 1 + u64::from(RESYNC_ASKS), "{step:?}");
     assert_eq!(harness.steps(30).builds, 0, "then nothing");
@@ -253,7 +265,7 @@ fn a_click_changes_the_frames_records_and_pixels() {
             if takes {
                 lease.set_flags(root, NodeFlags::POINTER).expect("the root");
             }
-            lease.dirty(root, LaneBits::from_bits(1 << phase::PAINT));
+            lease.dirty(root, LaneBits::from_bits(1 << phase::BUILD));
         });
         harness.steps(4);
         let before = harness.pixels();

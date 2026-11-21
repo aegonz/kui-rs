@@ -1204,6 +1204,7 @@ dependencies = [
 name = "kui-core"
 version = "0.32.1"
 dependencies = [
+ "bytemuck",
  "kui-counters",
  "kui-records",
  "kui-text",

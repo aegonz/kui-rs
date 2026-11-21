@@ -115,7 +115,7 @@ use std::any::Any;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use kui_records::FrameDelta;
+use kui_records::{FrameDelta, PaletteEntry, PaletteRangeError};
 
 pub use action::{Action, ActionCx, Reducer};
 pub use cx::{BuildCx, Marks, MeasureCx, PaintCx, PlaceCx, PropsCx, Rd, SemanticsCx};
@@ -144,8 +144,10 @@ use crate::input::{CursorIcon, Event, Handled};
 use crate::latest_map::{DenseKey, LatestMap};
 use crate::layout::{Constraints, ParentData, Size, snap_size};
 use crate::node::{
-    LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeKind, NodeRef, NodeTable, Unmounted,
+    LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeKind, NodeRef, NodeTable, SegmentSpec,
+    Unmounted,
 };
+use crate::paint::{PaintStats, Painter};
 use crate::slots::At;
 use crate::visits::Visits;
 use cx::{Log, Queue};
@@ -378,7 +380,9 @@ impl Body for () {}
 /// What a frame did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Frame {
-    /// Paint or Props ran, or the frame was FULL: it shows something new.
+    /// The frame was FULL or its delta changes something: it shows
+    /// something new. A Paint whose records equal the stored ones shows
+    /// nothing.
     pub shown: bool,
     /// Lane marks deferred to the next frame: writes into lanes already
     /// run, second Builds of nodes in a round, and Builds past F-132's
@@ -594,9 +598,10 @@ struct Built {
 }
 
 /// The node table, each node's body, rect, Build stamp and layout entry,
-/// and the work lists.
+/// the work lists, and the painter.
 pub(crate) struct Tree {
     table: NodeTable,
+    paint: Painter,
     bodies: Vec<Option<Box<dyn Body>>>,
     /// Each node's offset from its parent's origin and committed size.
     rects: Vec<[f32; 4]>,
@@ -730,6 +735,7 @@ impl Tree {
         body: Box<dyn Body>,
     ) -> Result<NodeId, NodeError> {
         let node = self.table.mount(parent, at, spec)?;
+        self.paint.mount(node, &self.table);
         let index = node.index() as usize;
         if self.bodies.len() <= index {
             self.bodies.resize_with(index + 1, || None);
@@ -871,8 +877,10 @@ impl Tree {
     ) -> Result<u32, NodeError> {
         gone.clear();
         let parent = self.table.node(node).and_then(NodeRef::parent);
-        let count = self.table.unmount(node, |node| {
+        let Self { table, paint, .. } = self;
+        let count = table.unmount(node, |node| {
             gone.push(node.id);
+            paint.unmount(node.id);
             removed(node);
         })?;
         for &node in gone.iter() {
@@ -1084,6 +1092,8 @@ pub struct Phases {
     /// other nodes' edges).
     prev: Vec<Fwd>,
     gone: Vec<NodeId>,
+    /// The subtree a moved non-root re-paints, listed before it is marked.
+    walk: Vec<NodeId>,
     changed: Vec<CellId>,
     deferred: Vec<(NodeId, u8)>,
     /// The propagation's number, for the edges' walk-once stamps (0:
@@ -1133,6 +1143,7 @@ impl Phases {
         let cells = u32::try_from(capacity).expect("Config::cells fits a u32");
         let mut tree = Tree {
             table: NodeTable::with_capacity(config.nodes, config.rows),
+            paint: Painter::new(config.nodes),
             bodies: Vec::with_capacity(config.nodes),
             rects: Vec::with_capacity(config.nodes),
             built: Vec::with_capacity(config.nodes),
@@ -1154,11 +1165,16 @@ impl Phases {
             #[cfg(feature = "mutants")]
             no_data_mark: false,
         };
+        // The window's root is a segment root: it may paint the window's
+        // background.
         let root = tree
             .mount(
                 None,
                 At::End,
-                MountSpec::new(NodeKind::new(0)),
+                MountSpec::new(NodeKind::new(0)).segment(SegmentSpec {
+                    overlay: false,
+                    root: true,
+                }),
                 Box::new(root),
             )
             .expect("an empty table mounts a root");
@@ -1182,6 +1198,7 @@ impl Phases {
             layout: Layout::new(),
             prev: Vec::new(),
             gone: Vec::new(),
+            walk: Vec::with_capacity(config.nodes),
             changed: Vec::with_capacity(capacity),
             deferred: Vec::new(),
             pass: 0,
@@ -1412,6 +1429,11 @@ impl Phases {
         &self.layout.moved
     }
 
+    /// What the painter did since the window was made.
+    pub fn paint_stats(&self) -> PaintStats {
+        self.tree.paint.stats()
+    }
+
     /// Whether work waits that no wake will ask for: deferred lanes, a
     /// lease's marks, lane bits, or every node's Semantics, owed when it
     /// is on and the last frame ran without it or a node was mounted
@@ -1461,8 +1483,9 @@ impl Phases {
         applied
     }
 
-    /// One frame. See the module doc. `full`: every node paints and
-    /// writes its props (a FULL delta).
+    /// One frame. See the module doc. `full`: a FULL delta, which
+    /// replays every recorded segment and origin row and the palette, and
+    /// in which every node writes its props.
     pub fn frame(&mut self, full: bool, delta: &mut FrameDelta) -> Frame {
         // The last frame's hit upkeep, if its present never came: its lists
         // clear next.
@@ -1471,7 +1494,15 @@ impl Phases {
         self.lay_out(full, delta);
         // The Place→Paint boundary: every placement is made, so `moved()`
         // names this frame's moves, each once, for Paint's records.
-        let shown = full | self.lanes(PAINT..=PROPS, full, delta);
+        self.lanes(PAINT..=PROPS, full, delta);
+        let Tree {
+            table,
+            rects,
+            paint,
+            ..
+        } = &mut self.tree;
+        paint.publish(delta, full, table, rects, self.layout.scale);
+        let shown = full || !delta.is_empty();
         if self.tree.semantics {
             self.pass(SEMANTICS, full, delta);
             self.boundary(SEMANTICS);
@@ -1490,27 +1521,67 @@ impl Phases {
         }
     }
 
-    /// `lanes`' passes in order, each with its boundary; returns whether
-    /// Paint or Props ran.
-    fn lanes(
-        &mut self,
-        lanes: std::ops::RangeInclusive<u8>,
-        full: bool,
-        delta: &mut FrameDelta,
-    ) -> bool {
-        let mut shown = false;
+    /// `lanes`' passes in order, each with its boundary.
+    fn lanes(&mut self, lanes: std::ops::RangeInclusive<u8>, full: bool, delta: &mut FrameDelta) {
         for lane in lanes {
             if lane == PAINT {
                 // Paint is the first reader of draw-order labels; every
                 // mount and move of the frame (a lease's, each Build's) is
-                // labelled by now.
-                self.tree.table.label_pending(|_, _, _| {});
+                // labelled by now. A published segment's new label is sent
+                // before any segment is written.
+                let Tree { table, paint, .. } = &mut self.tree;
+                table.label_pending(|id, label, change| paint.relabel(id, label, change));
+                self.paint_moves();
             }
-            let ran = self.pass(lane, full, delta);
-            shown |= lane >= PAINT && ran;
+            self.pass(lane, full, delta);
             self.boundary(lane);
         }
-        shown
+    }
+
+    /// The Place→Paint boundary's moves (S7 §3): a moved segment root's
+    /// origin row is queued; a moved non-root re-paints itself and its
+    /// descendants down to the first roots below it, whose origin rows are
+    /// queued.
+    fn paint_moves(&mut self) {
+        let Self {
+            tree, layout, walk, ..
+        } = self;
+        for &moved in &layout.moved {
+            let Some(node) = tree.table.node(moved) else {
+                continue;
+            };
+            if node.flags().contains(NodeFlags::ORIGIN) {
+                tree.paint.queue_origin(moved);
+                continue;
+            }
+            walk.clear();
+            // Preorder, skipping the subtree of each root met below.
+            let mut below = None;
+            for id in tree.table.preorder(moved).into_iter().flatten() {
+                let node = tree.table.node(id).expect("a preorder walks mounted nodes");
+                if below.is_some_and(|depth| node.depth() > depth) {
+                    continue;
+                }
+                below = None;
+                if node.flags().contains(NodeFlags::ORIGIN) {
+                    below = Some(node.depth());
+                }
+                walk.push(id);
+            }
+            for &id in walk.iter() {
+                let node = tree.table.node(id).expect("listed just now");
+                let flags = node.flags();
+                if flags.contains(NodeFlags::ORIGIN) {
+                    tree.paint.queue_origin(id);
+                } else if flags.contains(NodeFlags::PAINTS) {
+                    let paint = LaneBits::from_bits(1 << PAINT);
+                    if !node.lanes().contains(paint) {
+                        tree.paint.count_move_rerecord();
+                        dirty(&mut tree.table, &mut tree.work, id, PAINT);
+                    }
+                }
+            }
+        }
     }
 
     /// Build, Measure and their rounds, the resized marks, and Place.
@@ -1588,7 +1659,9 @@ impl Phases {
         self.propagate(None);
         let mut lanes = 0;
         if full {
-            lanes |= 1 << PAINT | 1 << PROPS;
+            // FULL replays the painter's records; only props, which have
+            // no CPU copy, are written again.
+            lanes |= 1 << PROPS;
         }
         if self.semantics_owed() {
             lanes |= 1 << SEMANTICS;
@@ -1984,24 +2057,52 @@ impl Phases {
             return;
         }
         let prev = edges.fwd(node, lane);
-        let rect = &mut tree.rects[index];
         match lane {
-            PAINT => body.paint(
-                &Rd::new(rows, states, memos, prev, log, node),
-                &mut PaintCx {
-                    node,
-                    queue,
-                    delta,
-                    full,
-                    rect: *rect,
-                    committed: &tree.entries[index].committed,
-                    scale: layout.scale,
-                },
-            ),
-            PROPS => body.props(
-                &Rd::new(rows, states, memos, prev, log, node),
-                &mut PropsCx { node, delta, full },
-            ),
+            PAINT => {
+                let Tree {
+                    table,
+                    rects,
+                    paint,
+                    entries,
+                    ..
+                } = &mut *tree;
+                let spot = paint.spot(node, table, rects, layout.scale);
+                let rect = rects[index];
+                body.paint(
+                    &Rd::new(rows, states, memos, prev, log, node),
+                    &mut PaintCx {
+                        node,
+                        queue,
+                        scratch: &mut paint.scratch,
+                        size: Size::new(rect[2], rect[3]),
+                        base: spot.base,
+                        row: spot.row,
+                        root: spot.root,
+                        own: table.node(node).map(NodeRef::rows).unwrap_or_default(),
+                        recheck: false,
+                        committed: &entries[index].committed,
+                        scale: layout.scale,
+                    },
+                );
+                paint.finish(node);
+            }
+            PROPS => {
+                let (own, origin) = tree
+                    .table
+                    .node(node)
+                    .map(|node| (node.rows(), node.origin_row()))
+                    .unwrap_or_default();
+                body.props(
+                    &Rd::new(rows, states, memos, prev, log, node),
+                    &mut PropsCx {
+                        node,
+                        delta,
+                        full,
+                        own,
+                        origin,
+                    },
+                );
+            }
             _ => body.semantics(
                 &Rd::new(rows, states, memos, prev, log, node),
                 &mut SemanticsCx { node },
@@ -2391,6 +2492,20 @@ impl Lease<'_> {
     pub fn set_flags(&mut self, node: NodeId, flags: NodeFlags) -> Result<NodeFlags, NodeError> {
         let phases = &mut *self.phases;
         phases.tree.set_flags(node, flags)
+    }
+
+    /// Set palette slots from `first`; the next frame publishes them, and
+    /// every FULL frame the whole palette.
+    ///
+    /// # Errors
+    ///
+    /// When the slots run past the palette's 2^16.
+    pub fn set_palette(
+        &mut self,
+        first: u16,
+        entries: &[PaletteEntry],
+    ) -> Result<(), PaletteRangeError> {
+        self.phases.tree.paint.set_palette(first, entries)
     }
 
     /// Mark `lanes` of `node` to run next frame.

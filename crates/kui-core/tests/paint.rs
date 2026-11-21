@@ -1,0 +1,917 @@
+//! Paint to records (S7a), through a window's frames: the cutoff, roots
+//! and moves, removals, keys, FULL, the palette, and records in their
+//! root's units.
+
+use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind, RecordReserve, SegmentSpec};
+use kui_core::paint::PaintStats;
+use kui_core::phase::{
+    BUILD, Body, BuildCx, Config, Frame, PAINT, PLACE, PaintCx, Phases, PlaceCx, Rd, lane,
+};
+use kui_core::slots::At;
+use kui_records::PropId;
+use kui_records::{
+    DeltaCapacity, DeltaFlags, FrameDelta, KindId, Layer, LineRec, Paint, PaletteEntry, QuadRec,
+    Record, RowIndex, RowKind, flags,
+};
+
+const CAP: DeltaCapacity = DeltaCapacity {
+    arena_bytes: 64 << 10,
+    segments: 64,
+    runs: 64,
+    edits: 64,
+    ids: 256,
+};
+const SCALE: f32 = 2.0;
+const PAINT_LANE: LaneBits = LaneBits::from_bits(1 << PAINT);
+const PLACE_LANE: LaneBits = LaneBits::from_bits(1 << PLACE);
+const BUILD_LANE: LaneBits = LaneBits::from_bits(1 << BUILD);
+
+/// A node that fills `rects` with palette slot `slot` (a line too, when
+/// `line`), places its children at `at`, in order, and makes `moves`,
+/// `reserve` and `rows` in its next Build. With `group`, its first rect is
+/// drawn in a group with that row.
+#[derive(Debug, Default)]
+struct Tile {
+    rects: Vec<[f32; 4]>,
+    slot: u16,
+    line: bool,
+    at: Vec<[f32; 2]>,
+    moves: Vec<(NodeId, At)>,
+    reserve: Option<(NodeId, RecordReserve)>,
+    rows: Option<(NodeId, u8)>,
+    group: Option<Group>,
+    paints: u32,
+}
+
+/// The row a tile's group draws with.
+#[derive(Debug, Clone, Copy)]
+enum Group {
+    /// Its own row 0.
+    Own,
+    /// Another row.
+    Row(PropId),
+}
+
+impl Tile {
+    fn new(rects: &[[f32; 4]], slot: u16) -> Self {
+        Self {
+            rects: rects.to_vec(),
+            slot,
+            ..Self::default()
+        }
+    }
+}
+
+impl Body for Tile {
+    fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        for (node, at) in self.moves.drain(..) {
+            cx.move_to(node, at).expect("a move");
+        }
+        if let Some((node, reserve)) = self.reserve.take() {
+            cx.set_reserve(node, reserve).expect("a reserve");
+        }
+        if let Some((node, rows)) = self.rows.take() {
+            cx.set_rows(node, rows).expect("rows");
+        }
+    }
+
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        let mut child = cx.first_child();
+        let mut k = 0;
+        while let Some(at) = child {
+            let [x, y] = self.at.get(k).copied().unwrap_or_default();
+            cx.place(at, x, y);
+            child = cx.next_sibling(at);
+            k += 1;
+        }
+    }
+
+    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        self.paints += 1;
+        let paint = Paint::slot(self.slot);
+        let mut rects = self.rects.as_slice();
+        if let (Some(row), [first, rest @ ..]) = (self.group, rects) {
+            let row = match row {
+                Group::Own => cx.row(0).expect("a row of its own"),
+                Group::Row(row) => row,
+            };
+            cx.group(row, |cx| cx.fill_rect(*first, paint));
+            rects = rest;
+        }
+        for &rect in rects {
+            cx.fill_rect(rect, paint);
+        }
+        if self.line {
+            cx.draw_line([0.0, 0.0], [4.0, 0.0], 1.0, Paint::slot(self.slot));
+        }
+    }
+}
+
+fn leaf() -> MountSpec {
+    MountSpec {
+        reserve: RecordReserve::NONE.records(KindId::Quad, 4),
+        ..MountSpec::new(NodeKind::new(1))
+    }
+    .segment(SegmentSpec::default())
+}
+
+fn root_leaf() -> MountSpec {
+    leaf().segment(SegmentSpec {
+        overlay: false,
+        root: true,
+    })
+}
+
+/// No segment: a container that paints nothing.
+fn container() -> MountSpec {
+    MountSpec::new(NodeKind::new(2))
+}
+
+struct Window {
+    phases: Phases,
+    delta: FrameDelta,
+}
+
+impl Window {
+    /// A 400 by 300 window at scale 2, its first (FULL) frame run.
+    fn new() -> Self {
+        let mut phases = Phases::new(Config::default(), || {}, Tile::default());
+        phases.set_viewport(400, 300, SCALE);
+        let mut window = Self {
+            phases,
+            delta: FrameDelta::with_capacity(CAP),
+        };
+        window.full();
+        window
+    }
+
+    fn root(&self) -> NodeId {
+        self.phases.root()
+    }
+
+    fn frame(&mut self) -> Frame {
+        self.delta.reset();
+        self.phases.frame(false, &mut self.delta)
+    }
+
+    fn full(&mut self) -> Frame {
+        self.delta.reset();
+        self.phases.frame(true, &mut self.delta)
+    }
+
+    fn mount(&mut self, parent: NodeId, spec: MountSpec, body: Tile) -> NodeId {
+        self.phases
+            .lease()
+            .mount(Some(parent), At::End, spec, body)
+            .expect("a mount")
+    }
+
+    fn edit(&mut self, node: NodeId, lanes: LaneBits, edit: impl FnOnce(&mut Tile)) {
+        let mut lease = self.phases.lease();
+        edit(lease.body_mut::<Tile>(node).expect("a tile"));
+        lease.dirty(node, lanes);
+    }
+
+    fn tile(&self, node: NodeId) -> &Tile {
+        self.phases.body::<Tile>(node).expect("a tile")
+    }
+
+    fn stats(&self) -> PaintStats {
+        self.phases.paint_stats()
+    }
+
+    /// The quads of the delta's write of `node`.
+    fn quads(&self, node: NodeId) -> Vec<QuadRec> {
+        let write = self
+            .delta
+            .segments()
+            .iter()
+            .find(|write| write.id.index() == node.index())
+            .unwrap_or_else(|| panic!("{node:?} is written"));
+        self.delta
+            .runs_of(write)
+            .iter()
+            .filter_map(|run| self.delta.run_records::<QuadRec>(run))
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    fn written(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self
+            .delta
+            .segments()
+            .iter()
+            .map(|write| write.id.index())
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+}
+
+fn row(node: NodeId, phases: &Phases) -> RowIndex {
+    let origin = phases
+        .nodes()
+        .node(node)
+        .and_then(|node| node.origin_row())
+        .expect("a root's origin row");
+    RowIndex::new(origin.index()).unwrap()
+}
+
+/// The cutoff: a Paint that records what is stored queues nothing, so the
+/// frame writes and shows nothing; its control, a one-slot change, writes
+/// exactly that segment.
+#[test]
+fn an_equal_re_record_shows_nothing_and_a_change_writes_one_segment() {
+    let mut w = Window::new();
+    let root = w.root();
+    let a = w.mount(root, leaf(), Tile::new(&[[0.0, 0.0, 10.0, 10.0]], 1));
+    let b = w.mount(root, leaf(), Tile::new(&[[0.0, 0.0, 20.0, 20.0]], 2));
+    assert!(w.frame().shown);
+    assert_eq!(w.written(), [a.index(), b.index()]);
+    let before = w.stats();
+    w.edit(a, PAINT_LANE, |_| ());
+    let frame = w.frame();
+    assert_eq!(w.tile(a).paints, 2, "Paint ran");
+    assert!(
+        !frame.shown && w.delta.is_empty(),
+        "{:?}",
+        w.delta.segments()
+    );
+    assert_eq!(w.stats().equal, before.equal + 1);
+    w.edit(a, PAINT_LANE, |tile| tile.slot = 3);
+    assert!(w.frame().shown);
+    assert_eq!(w.written(), [a.index()], "only the changed segment");
+    assert_eq!(w.stats().writes, before.writes + 1);
+    assert_eq!(w.quads(a)[0].fill_paint(), Some(Paint::slot(3)));
+}
+
+/// A moved segment root costs one origin-row write and no re-record; a
+/// moved non-root is re-recorded, and so is its non-root child, while the
+/// root below it gets its origin row rewritten instead and its own
+/// subtree keeps its records.
+#[test]
+fn a_moved_root_writes_its_row_and_a_moved_non_root_re_records() {
+    let mut w = Window::new();
+    let root = w.root();
+    let parent = w.mount(root, container(), Tile::default());
+    let mover = w.mount(parent, root_leaf(), Tile::new(&[[0.0, 0.0, 5.0, 5.0]], 1));
+    let plain = w.mount(parent, leaf(), Tile::new(&[[0.0, 0.0, 5.0, 5.0]], 1));
+    let child = w.mount(plain, leaf(), Tile::new(&[[1.0, 1.0, 2.0, 2.0]], 2));
+    let inner = w.mount(plain, root_leaf(), Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 3));
+    w.mount(inner, leaf(), Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 4));
+    w.frame();
+    // Move the root.
+    w.edit(parent, PLACE_LANE, |tile| tile.at = vec![[30.0, 40.0]]);
+    let before = w.stats();
+    assert!(w.frame().shown);
+    assert!(
+        w.delta.segments().is_empty(),
+        "a root's move re-records nothing"
+    );
+    let rows: Vec<_> = w.delta.rows().iter().map(|write| write.id).collect();
+    let mover_row = w.phases.nodes().node(mover).unwrap().origin_row().unwrap();
+    assert_eq!(rows, [mover_row]);
+    let local = w.delta.rows()[0].row;
+    assert_eq!(local.affine[2], [30.0, 40.0]);
+    assert_eq!(local.parent(), Some(row(root, &w.phases)));
+    assert_eq!(local.row_kind(), Some(RowKind::Affine));
+    assert_eq!(w.stats().move_rerecords, before.move_rerecords);
+    assert_eq!(w.stats().origin_writes, before.origin_writes + 1);
+    // Move the non-root: it and its child are re-recorded in the root's
+    // units, and the root below gets a new origin row.
+    w.edit(parent, PLACE_LANE, |tile| {
+        tile.at = vec![[30.0, 40.0], [7.0, 9.5]];
+    });
+    let before = w.stats();
+    assert!(w.frame().shown);
+    assert_eq!(w.written(), {
+        let mut ids = vec![plain.index(), child.index()];
+        ids.sort_unstable();
+        ids
+    });
+    assert_eq!(w.stats().move_rerecords, before.move_rerecords + 2);
+    assert_eq!(w.quads(plain)[0].rect, [7.0, 9.5, 12.0, 14.5]);
+    assert_eq!(w.quads(child)[0].rect, [8.0, 10.5, 9.0, 11.5]);
+    assert_eq!(w.quads(child)[0].row(), row(root, &w.phases).get());
+    let inner_row = w.phases.nodes().node(inner).unwrap().origin_row().unwrap();
+    let rows: Vec<_> = w.delta.rows().iter().map(|write| write.id).collect();
+    assert_eq!(rows, [inner_row], "the root below: one row write");
+    assert_eq!(w.delta.rows()[0].row.affine[2], [7.0, 9.5]);
+}
+
+/// A child's records add the offsets of the nodes up to its root, each
+/// rounded to whole device pixels and divided by the scale once.
+#[test]
+fn records_are_in_the_root_s_units_on_the_device_grid() {
+    let mut w = Window::new();
+    let root = w.root();
+    let outer = w.mount(root, container(), Tile::default());
+    let middle = w.mount(outer, container(), Tile::default());
+    let leaf = w.mount(middle, leaf(), Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 1));
+    w.edit(root, PLACE_LANE, |tile| tile.at = vec![[10.25, 3.0]]);
+    w.edit(outer, PLACE_LANE, |tile| tile.at = vec![[0.75, 0.25]]);
+    w.frame();
+    // Place rounds each offset to the device grid (halves at scale 2).
+    let rects: Vec<_> = [outer, middle]
+        .iter()
+        .map(|&node| w.phases.rect(node).unwrap())
+        .collect();
+    let want = [
+        rects.iter().map(|r| (r[0] * SCALE).round()).sum::<f32>() / SCALE,
+        rects.iter().map(|r| (r[1] * SCALE).round()).sum::<f32>() / SCALE,
+    ];
+    let quad = w.quads(leaf)[0];
+    assert_eq!([quad.rect[0], quad.rect[1]], want);
+    assert_eq!(quad.row(), row(root, &w.phases).get());
+}
+
+/// Two unmounts in one frame remove both segments; a node that stops
+/// drawing has its segment removed too.
+#[test]
+fn unmounts_and_empty_paints_remove_their_segments() {
+    let mut w = Window::new();
+    let root = w.root();
+    let a = w.mount(root, leaf(), Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 1));
+    let b = w.mount(root, leaf(), Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 1));
+    let c = w.mount(root, leaf(), Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 1));
+    w.frame();
+    {
+        let mut lease = w.phases.lease();
+        lease.unmount(a).unwrap();
+        lease.unmount(b).unwrap();
+    }
+    assert!(w.frame().shown);
+    let mut removed: Vec<_> = w.delta.removed().iter().map(|id| id.index()).collect();
+    removed.sort_unstable();
+    assert_eq!(removed, [a.index(), b.index()]);
+    w.edit(c, PAINT_LANE, |tile| tile.rects.clear());
+    assert!(w.frame().shown);
+    assert_eq!(w.delta.removed().len(), 1);
+    assert_eq!(w.delta.removed()[0].index(), c.index());
+    // Drawing again writes it anew.
+    w.edit(c, PAINT_LANE, |tile| {
+        tile.rects = vec![[0.0, 0.0, 2.0, 2.0]]
+    });
+    w.frame();
+    assert_eq!(w.written(), [c.index()]);
+}
+
+/// FULL replays every recorded segment, every origin row and the palette
+/// without running Paint, and marks the delta FULL.
+#[test]
+fn full_replays_the_store_without_paint() {
+    let mut w = Window::new();
+    let root = w.root();
+    let a = w.mount(root, leaf(), Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 1));
+    let b = w.mount(root, root_leaf(), Tile::new(&[[0.0, 0.0, 2.0, 2.0]], 2));
+    w.phases
+        .lease()
+        .set_palette(2, &[PaletteEntry { rgba: [1.0; 4] }; 3])
+        .unwrap();
+    w.frame();
+    assert_eq!(w.delta.palette_writes().len(), 1);
+    let write = w.delta.palette_writes()[0];
+    assert_eq!((write.first, write.count), (2, 3), "the slots set");
+    // Two sets in a frame: one write over both, from the mirror.
+    {
+        let mut lease = w.phases.lease();
+        lease
+            .set_palette(0, &[PaletteEntry { rgba: [0.5; 4] }])
+            .unwrap();
+        lease
+            .set_palette(6, &[PaletteEntry { rgba: [0.25; 4] }])
+            .unwrap();
+    }
+    w.frame();
+    let writes: Vec<_> = w
+        .delta
+        .palette_writes()
+        .iter()
+        .map(|write| (write.first, write.count))
+        .collect();
+    assert_eq!(writes, [(0, 7)]);
+    let entries = w.delta.palette_entries(&w.delta.palette_writes()[0]);
+    assert_eq!(
+        (entries[0].rgba, entries[3].rgba, entries[6].rgba),
+        ([0.5; 4], [1.0; 4], [0.25; 4])
+    );
+    let paints = (w.tile(a).paints, w.tile(b).paints);
+    let frame = w.full();
+    assert!(frame.shown);
+    assert!(w.delta.flags.contains(DeltaFlags::FULL));
+    assert_eq!((w.tile(a).paints, w.tile(b).paints), paints, "no Paint");
+    assert_eq!(w.written(), [a.index(), b.index()]);
+    assert_eq!(w.quads(b)[0].rect, [0.0, 0.0, 2.0, 2.0]);
+    let mut rows: Vec<_> = w
+        .delta
+        .rows()
+        .iter()
+        .map(|write| write.id.index())
+        .collect();
+    rows.sort_unstable();
+    let mut want = vec![row(root, &w.phases).get(), row(b, &w.phases).get()];
+    want.sort_unstable();
+    assert_eq!(rows, want, "every origin row");
+    let palette = w.delta.palette_writes()[0];
+    assert_eq!((palette.first, palette.count), (0, 7), "the whole mirror");
+}
+
+/// The window's root carries the device scale; a scale change rewrites it.
+#[test]
+fn a_table_root_s_origin_row_carries_the_scale() {
+    let mut w = Window::new();
+    let root = w.root();
+    let row_of_root = w.phases.nodes().node(root).unwrap().origin_row().unwrap();
+    w.phases.set_viewport(400, 300, 3.0);
+    w.frame();
+    let write = w
+        .delta
+        .rows()
+        .iter()
+        .find(|write| write.id == row_of_root)
+        .expect("the root's row is rewritten");
+    assert_eq!(write.row.affine, [[3.0, 0.0], [0.0, 3.0], [0.0, 0.0]]);
+    assert_eq!(write.row.parent(), None);
+    // An unchanged scale writes nothing more.
+    w.phases.set_viewport(400, 300, 3.0);
+    w.frame();
+    assert!(w.delta.rows().is_empty());
+}
+
+/// Draw-order keys are the labels: they rise along preorder, a move sends
+/// a published segment's new key, and an overlay segment draws in the
+/// overlay layer with the nodes below it.
+#[test]
+fn keys_follow_preorder_and_overlays_draw_in_their_layer() {
+    let mut w = Window::new();
+    let root = w.root();
+    let a = w.mount(root, leaf(), Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 1));
+    let overlay = MountSpec {
+        reserve: RecordReserve::NONE.records(KindId::Quad, 1),
+        ..MountSpec::new(NodeKind::new(3))
+    }
+    .segment(SegmentSpec {
+        overlay: true,
+        root: false,
+    });
+    let o = w.mount(root, overlay, Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 2));
+    let under = w.mount(o, leaf(), Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 3));
+    let b = w.mount(root, leaf(), Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 4));
+    w.frame();
+    let key = |w: &Window, node: NodeId| {
+        w.delta
+            .segments()
+            .iter()
+            .find(|write| write.id.index() == node.index())
+            .map(|write| (write.order_key, write.layer))
+            .unwrap()
+    };
+    let keys: Vec<_> = [a, o, under, b].iter().map(|&n| key(&w, n)).collect();
+    assert!(
+        keys.windows(2).all(|pair| pair[0].0 < pair[1].0),
+        "{keys:?}"
+    );
+    assert_eq!(
+        keys.iter().map(|k| k.1).collect::<Vec<_>>(),
+        [Layer::Base, Layer::Overlay, Layer::Overlay, Layer::Base]
+    );
+    let label = |w: &Window, node| w.phases.nodes().node(node).unwrap().label().unwrap();
+    assert_eq!(keys[0].0, label(&w, a));
+    // Move b first: its new key goes out as an order edit, not a write.
+    let before = w.stats();
+    w.edit(root, BUILD_LANE, |tile| tile.moves = vec![(b, At::Start)]);
+    assert!(w.frame().shown);
+    assert!(w.delta.segments().is_empty(), "a move writes no records");
+    let edits: Vec<_> = w
+        .delta
+        .order_edits()
+        .iter()
+        .map(|edit| (edit.id.index(), edit.key))
+        .collect();
+    assert_eq!(edits, [(b.index(), label(&w, b))]);
+    assert!(label(&w, b) < label(&w, a));
+    assert_eq!(w.stats().order_edits, before.order_edits + 1);
+}
+
+/// Records past the reserve are counted, never refused; a chunk too small
+/// moves to a larger class.
+#[test]
+fn records_past_the_reserve_are_counted_and_kept() {
+    let mut w = Window::new();
+    let root = w.root();
+    let rects: Vec<[f32; 4]> = (0..10)
+        .map(|k| [k as f32, 0.0, k as f32 + 1.0, 1.0])
+        .collect();
+    let a = w.mount(root, leaf(), Tile::new(&rects, 1));
+    w.frame();
+    assert_eq!(w.stats().over_reserve, 1);
+    assert_eq!(w.quads(a).len(), 10);
+    w.edit(a, PAINT_LANE, |tile| tile.line = true);
+    w.frame();
+    let write = w.delta.segments()[0];
+    let kinds: Vec<_> = w.delta.runs_of(&write).iter().map(|run| run.kind).collect();
+    assert_eq!(kinds, [KindId::Quad, KindId::Line]);
+    let lines: Vec<LineRec> = w
+        .delta
+        .runs_of(&write)
+        .iter()
+        .filter_map(|run| w.delta.run_records::<LineRec>(run))
+        .flatten()
+        .copied()
+        .collect();
+    assert_eq!(lines.len(), 1);
+    // Fewer runs, then the two again: the chunk still holds the line past
+    // the stored length, and the cutoff must not take it for the record.
+    w.edit(a, PAINT_LANE, |tile| tile.line = false);
+    w.frame();
+    assert_eq!(w.written(), [a.index()]);
+    w.edit(a, PAINT_LANE, |tile| tile.line = true);
+    assert!(w.frame().shown, "the line is back");
+    assert_eq!(w.written(), [a.index()]);
+}
+
+/// Paint on a node with no segment stops a debug build and names the fix.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "mount it with `MountSpec::segment`")]
+fn paint_without_a_segment_stops_a_debug_build() {
+    let mut w = Window::new();
+    let root = w.root();
+    w.mount(root, container(), Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 1));
+    w.frame();
+}
+
+/// Offsets add in whole device pixels: at scale 1.75 three offsets of 31
+/// device pixels give 93, where adding them unrounded would drift by an
+/// ulp (the control below shows it does).
+#[test]
+fn offsets_add_in_whole_device_pixels() {
+    let mut w = Window::new();
+    let root = w.root();
+    let scale = 1.75;
+    w.phases.set_viewport(400, 300, scale);
+    let step = 31.0 / scale;
+    let drifted = (0..3).fold(0.0_f32, |sum, _| sum + step * scale) / scale;
+    let want = 93.0 / scale;
+    assert_ne!(drifted, want, "the case drifts unrounded");
+    let a = w.mount(root, container(), Tile::default());
+    let b = w.mount(a, container(), Tile::default());
+    let leaf = w.mount(b, leaf(), Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 1));
+    let inner = w.mount(b, root_leaf(), Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 2));
+    for node in [root, a] {
+        w.edit(node, PLACE_LANE, |tile| tile.at = vec![[step, step]]);
+    }
+    w.edit(b, PLACE_LANE, |tile| tile.at = vec![[step, step]; 2]);
+    w.frame();
+    assert_eq!(
+        w.phases.rect(leaf).unwrap()[0],
+        step,
+        "Place kept the offset"
+    );
+    let quad = w.quads(leaf)[0];
+    assert_eq!([quad.rect[0], quad.rect[1]], [want, want]);
+    assert_ne!(quad.flags() & flags::SNAP, 0, "a filled rect snaps");
+    let origin = w.phases.nodes().node(inner).unwrap().origin_row().unwrap();
+    let write = w
+        .delta
+        .rows()
+        .iter()
+        .find(|write| write.id == origin)
+        .unwrap();
+    assert_eq!(write.row.affine[2], [want, want]);
+}
+
+/// A root inside a root: its origin row is parented to the outer root's
+/// and carries its offset from it alone; a plain node of the outer root
+/// draws in the outer root's units.
+#[test]
+fn a_root_s_row_carries_its_offset_from_the_root_above() {
+    let mut w = Window::new();
+    let root = w.root();
+    let outer = w.mount(root, root_leaf(), Tile::default());
+    let inner = w.mount(outer, root_leaf(), Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 1));
+    let plain = w.mount(outer, leaf(), Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 2));
+    w.edit(root, PLACE_LANE, |tile| tile.at = vec![[5.0, 6.0]]);
+    w.edit(outer, PLACE_LANE, |tile| {
+        tile.at = vec![[1.0, 2.0], [3.0, 4.0]];
+    });
+    w.frame();
+    let local = |w: &Window, node: NodeId| {
+        let origin = w.phases.nodes().node(node).unwrap().origin_row().unwrap();
+        w.delta
+            .rows()
+            .iter()
+            .find(|write| write.id == origin)
+            .unwrap_or_else(|| panic!("{node:?}'s row is written"))
+            .row
+    };
+    let outer_row = local(&w, outer);
+    assert_eq!(outer_row.parent(), Some(row(root, &w.phases)));
+    assert_eq!(outer_row.affine[2], [5.0, 6.0]);
+    let inner_row = local(&w, inner);
+    assert_eq!(inner_row.parent(), Some(row(outer, &w.phases)));
+    assert_eq!(inner_row.affine[2], [1.0, 2.0]);
+    let quad = w.quads(plain)[0];
+    assert_eq!(quad.rect, [3.0, 4.0, 4.0, 5.0]);
+    assert_eq!(quad.row(), row(outer, &w.phases).get());
+    assert_eq!(
+        w.quads(inner)[0].rect,
+        [0.0, 0.0, 1.0, 1.0],
+        "a root's base is 0"
+    );
+}
+
+/// A move that leaves a root where it was relative to the root above
+/// queues its origin row and writes nothing; its control moves the root.
+#[test]
+fn a_move_that_leaves_a_root_in_place_writes_nothing() {
+    let mut w = Window::new();
+    let root = w.root();
+    let c = w.mount(root, container(), Tile::default());
+    let r = w.mount(c, root_leaf(), Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 1));
+    w.edit(root, PLACE_LANE, |tile| tile.at = vec![[10.0, 0.0]]);
+    w.edit(c, PLACE_LANE, |tile| tile.at = vec![[5.0, 0.0]]);
+    w.frame();
+    let before = w.stats();
+    w.edit(root, PLACE_LANE, |tile| tile.at = vec![[10.5, 0.0]]);
+    w.edit(c, PLACE_LANE, |tile| tile.at = vec![[4.5, 0.0]]);
+    let frame = w.frame();
+    assert!(w.phases.moved().contains(&c) && w.phases.moved().contains(&r));
+    assert!(!frame.shown && w.delta.is_empty(), "{:?}", w.delta.rows());
+    assert_eq!(w.stats().origin_writes, before.origin_writes);
+    w.edit(root, PLACE_LANE, |tile| tile.at = vec![[11.0, 0.0]]);
+    assert!(w.frame().shown);
+    let origin = w.phases.nodes().node(r).unwrap().origin_row().unwrap();
+    let rows: Vec<_> = w
+        .delta
+        .rows()
+        .iter()
+        .map(|write| (write.id, write.row.affine[2]))
+        .collect();
+    assert_eq!(rows, [(origin, [15.5, 0.0])]);
+}
+
+/// Mount a tile at the start of the root, a frame each, until a respread
+/// gives published segments new labels; with `edit`, every tile mounted
+/// before is re-recorded in each of those frames. Returns the window
+/// after that frame and the tiles, the last one new.
+fn respread(edit: bool) -> (Window, Vec<NodeId>) {
+    let mut w = Window::new();
+    let root = w.root();
+    let mut tiles = vec![w.mount(root, leaf(), Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 1))];
+    w.frame();
+    for _ in 0..200 {
+        if edit {
+            for &tile in &tiles {
+                w.edit(tile, PAINT_LANE, |tile| tile.slot += 1);
+            }
+        }
+        let new = w
+            .phases
+            .lease()
+            .mount(
+                Some(root),
+                At::Start,
+                leaf(),
+                Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 1),
+            )
+            .expect("a mount");
+        tiles.push(new);
+        w.frame();
+        if !w.delta.rekeys().is_empty() {
+            return (w, tiles);
+        }
+    }
+    panic!("no respread in 200 frames");
+}
+
+fn label(w: &Window, node: NodeId) -> u64 {
+    w.phases.nodes().node(node).unwrap().label().unwrap()
+}
+
+/// A respread's new labels go out as rekeys that keep the order: each
+/// names a published tile, with its new label, and nothing is re-recorded
+/// but the new tile.
+#[test]
+fn a_respread_rekeys_published_segments_in_place() {
+    let (w, tiles) = respread(false);
+    let new = *tiles.last().unwrap();
+    assert_eq!(w.written(), [new.index()], "only the new tile records");
+    assert!(
+        w.delta.order_edits().is_empty(),
+        "{:?}",
+        w.delta.order_edits()
+    );
+    for rekey in w.delta.rekeys() {
+        let tile = tiles[..tiles.len() - 1]
+            .iter()
+            .find(|tile| tile.index() == rekey.id.index())
+            .unwrap_or_else(|| panic!("{rekey:?} names a published tile"));
+        assert_eq!(rekey.id.generation(), tile.generation());
+        assert_eq!(rekey.key, label(&w, *tile));
+    }
+    assert_eq!(w.stats().rekeys, w.delta.rekeys().len() as u64);
+}
+
+/// A rekeyed segment re-recorded in the same frame: its write carries the
+/// new label, and the rekey stays beside it.
+#[test]
+fn a_rekeyed_segment_re_recorded_in_the_same_frame_keeps_both() {
+    let (w, tiles) = respread(true);
+    for rekey in w.delta.rekeys() {
+        let write = w
+            .delta
+            .segments()
+            .iter()
+            .find(|write| write.id == rekey.id)
+            .unwrap_or_else(|| panic!("{rekey:?} is re-recorded"));
+        assert_eq!(write.order_key, rekey.key);
+    }
+    for &tile in &tiles {
+        let write = w
+            .delta
+            .segments()
+            .iter()
+            .find(|write| write.id.index() == tile.index());
+        assert_eq!(write.map(|write| write.order_key), Some(label(&w, tile)));
+    }
+}
+
+/// A new reserve moves the node's chunk to its class with the records in
+/// it: the next equal re-record is still cut off.
+#[test]
+fn a_new_reserve_keeps_the_stored_records() {
+    let mut w = Window::new();
+    let root = w.root();
+    let rects = [[0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 2.0, 2.0]];
+    let a = w.mount(root, leaf(), Tile::new(&rects, 1));
+    w.frame();
+    for quads in [64, 0, 4] {
+        let reserve = RecordReserve::NONE.records(KindId::Quad, quads);
+        w.edit(root, BUILD_LANE, |tile| tile.reserve = Some((a, reserve)));
+        w.frame();
+        let before = w.stats();
+        w.edit(a, PAINT_LANE, |_| ());
+        assert!(!w.frame().shown, "{quads} quads: the records moved with it");
+        assert_eq!(w.stats().equal, before.equal + 1);
+    }
+}
+
+/// An unmounted node's chunk serves the next mount: churn makes no page.
+#[test]
+fn unmounted_chunks_are_reused() {
+    let mut w = Window::new();
+    let root = w.root();
+    let big = MountSpec {
+        reserve: RecordReserve::NONE.records(KindId::Quad, 64),
+        ..MountSpec::new(NodeKind::new(1))
+    }
+    .segment(SegmentSpec::default());
+    let mut last = w.mount(root, big, Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 1));
+    w.frame();
+    let pages = w.stats().pages;
+    for _ in 0..100 {
+        w.phases.lease().unmount(last).unwrap();
+        last = w.mount(root, big, Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 1));
+        w.frame();
+    }
+    assert_eq!(w.stats().pages, pages);
+}
+
+/// A slot freed and taken again in one frame: the old generation's
+/// segment is removed and the new one's written.
+#[test]
+fn a_slot_reused_in_one_frame_removes_the_old_segment_and_writes_the_new() {
+    let mut w = Window::new();
+    let root = w.root();
+    let a = w.mount(root, leaf(), Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 1));
+    w.frame();
+    let b = {
+        let mut lease = w.phases.lease();
+        lease.unmount(a).unwrap();
+        lease
+            .mount(
+                Some(root),
+                At::End,
+                leaf(),
+                Tile::new(&[[0.0, 0.0, 2.0, 2.0]], 2),
+            )
+            .unwrap()
+    };
+    assert_eq!(b.index(), a.index(), "the slot is taken again");
+    w.frame();
+    let removed: Vec<_> = w
+        .delta
+        .removed()
+        .iter()
+        .map(|id| (id.index(), id.generation()))
+        .collect();
+    assert_eq!(removed, [(a.index(), a.generation())]);
+    let written: Vec<_> = w
+        .delta
+        .segments()
+        .iter()
+        .map(|write| (write.id.index(), write.id.generation()))
+        .collect();
+    assert_eq!(written, [(b.index(), b.generation())]);
+}
+
+/// A segment root draws a group with one of its rows: the group's records
+/// carry that row, and those after it the origin row again.
+#[test]
+fn a_root_s_group_draws_with_its_own_row() {
+    let mut w = Window::new();
+    let root = w.root();
+    let spec = MountSpec {
+        rows: 1,
+        ..root_leaf()
+    };
+    let tile = Tile {
+        group: Some(Group::Own),
+        ..Tile::new(&[[1.0, 1.0, 2.0, 2.0], [3.0, 3.0, 4.0, 4.0]], 1)
+    };
+    let g = w.mount(root, spec, tile);
+    w.frame();
+    let own = w.phases.nodes().node(g).unwrap().rows().get(0).unwrap();
+    let quads = w.quads(g);
+    assert_eq!(quads[0].row(), own.index());
+    assert_eq!(quads[0].rect, [1.0, 1.0, 2.0, 2.0]);
+    assert_eq!(
+        quads[1].row(),
+        row(g, &w.phases).get(),
+        "the origin row again"
+    );
+}
+
+/// A group on a node that is no segment root stops a debug build.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "is no segment root")]
+fn a_group_off_a_root_stops_a_debug_build() {
+    let mut w = Window::new();
+    let root = w.root();
+    let spec = MountSpec { rows: 1, ..leaf() };
+    let tile = Tile {
+        group: Some(Group::Own),
+        ..Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 1)
+    };
+    w.mount(root, spec, tile);
+    w.frame();
+}
+
+/// A group with a row the node does not own stops a debug build.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "which is not one of its rows")]
+fn a_group_with_another_s_row_stops_a_debug_build() {
+    let mut w = Window::new();
+    let root = w.root();
+    let other = w.phases.nodes().node(root).unwrap().origin_row().unwrap();
+    let tile = Tile {
+        group: Some(Group::Row(other)),
+        ..Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 1)
+    };
+    w.mount(
+        root,
+        MountSpec {
+            rows: 1,
+            ..root_leaf()
+        },
+        tile,
+    );
+    w.frame();
+}
+
+/// `set_rows` on a segment root: a new block for its own rows, while its
+/// origin row is kept for its life, so its descendants' records, drawn
+/// with that row, stay right and are not re-recorded; the root's Paint
+/// runs again.
+#[test]
+fn set_rows_on_a_root_leaves_its_descendants_right() {
+    let mut w = Window::new();
+    let root = w.root();
+    let spec = MountSpec {
+        rows: 1,
+        ..root_leaf()
+    };
+    let r = w.mount(root, spec, Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 1));
+    let child = w.mount(r, leaf(), Tile::new(&[[2.0, 2.0, 3.0, 3.0]], 2));
+    w.frame();
+    let origin = w.phases.nodes().node(r).unwrap().origin_row().unwrap();
+    let rows = w.phases.nodes().node(r).unwrap().rows();
+    let (r_paints, child_paints) = (w.tile(r).paints, w.tile(child).paints);
+    w.edit(root, BUILD_LANE, |tile| tile.rows = Some((r, 3)));
+    w.frame();
+    let node = w.phases.nodes().node(r).unwrap();
+    assert_eq!(node.origin_row(), Some(origin), "the origin row is kept");
+    assert_ne!(node.rows(), rows, "a new block");
+    assert_eq!(node.rows().len(), 3);
+    assert_eq!(w.tile(r).paints, r_paints + 1, "the root re-paints");
+    assert_eq!(w.tile(child).paints, child_paints, "its child does not");
+    assert!(w.delta.rows().is_empty(), "no origin row moved");
+    assert!(w.written().is_empty(), "equal records: {:?}", w.written());
+    // The child's stored records still name the root's origin row.
+    w.full();
+    assert_eq!(w.quads(child)[0].row(), origin.index());
+}
