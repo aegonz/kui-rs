@@ -13,7 +13,8 @@
 //! layout's per-child costs: the commits a child's committed entry
 //! answered (`layout_hits`) and the children placed (`placements`), and
 //! input's: the inputs dispatched (`dispatches`), the hit tests run
-//! (`hit_tests`) and the nodes they tested (`hit_nodes`).
+//! (`hit_tests`), the nodes and index boxes they tested (`hit_nodes`) and
+//! the leaves the hit indexes' upkeep wrote (`index_leaves`).
 
 #![forbid(unsafe_code)]
 
@@ -35,6 +36,7 @@ pub struct Visits {
     dispatches: u64,
     hit_tests: u64,
     hit_nodes: u64,
+    index_leaves: u64,
 }
 
 impl Visits {
@@ -50,6 +52,7 @@ impl Visits {
         dispatches: 0,
         hit_tests: 0,
         hit_nodes: 0,
+        index_leaves: 0,
     };
 
     /// One node visited for lane `lane`: bit `lane` of [`LaneBits`]. A
@@ -119,10 +122,16 @@ impl Visits {
         self.hit_tests += 1;
     }
 
-    /// One node a hit test tested.
+    /// One node, or one hit index box, a hit test tested.
     #[inline]
     pub const fn hit_node(&mut self) {
         self.hit_nodes += 1;
+    }
+
+    /// One leaf a hit index's build or extension wrote.
+    #[inline]
+    pub const fn index_leaf(&mut self) {
+        self.index_leaves += 1;
     }
 
     /// Inputs dispatched (not in [`Self::total`]).
@@ -135,9 +144,16 @@ impl Visits {
         self.hit_tests
     }
 
-    /// Nodes the hit tests tested (not in [`Self::total`]).
+    /// Nodes and index boxes the hit tests tested (not in
+    /// [`Self::total`]).
     pub const fn hit_nodes(&self) -> u64 {
         self.hit_nodes
+    }
+
+    /// Leaves the hit indexes' builds and extensions wrote (not in
+    /// [`Self::total`]).
+    pub const fn index_leaves(&self) -> u64 {
+        self.index_leaves
     }
 
     /// Commits answered by a committed entry (not in [`Self::total`]).
@@ -199,6 +215,7 @@ impl Visits {
             dispatches: self.dispatches - before.dispatches,
             hit_tests: self.hit_tests - before.hit_tests,
             hit_nodes: self.hit_nodes - before.hit_nodes,
+            index_leaves: self.index_leaves - before.index_leaves,
         }
     }
 
@@ -216,6 +233,7 @@ impl Visits {
             dispatches: self.dispatches + other.dispatches,
             hit_tests: self.hit_tests + other.hit_tests,
             hit_nodes: self.hit_nodes + other.hit_nodes,
+            index_leaves: self.index_leaves + other.index_leaves,
         }
     }
 }
@@ -248,9 +266,15 @@ mod tests {
         visits.hit_test();
         visits.hit_node();
         visits.hit_node();
+        visits.index_leaf();
         assert_eq!(
-            (visits.dispatches(), visits.hit_tests(), visits.hit_nodes()),
-            (1, 1, 2)
+            (
+                visits.dispatches(),
+                visits.hit_tests(),
+                visits.hit_nodes(),
+                visits.index_leaves()
+            ),
+            (1, 1, 2, 1)
         );
         assert_eq!(
             visits.total(),

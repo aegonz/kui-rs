@@ -24,7 +24,10 @@
 //! pointer input (a debug build stops at such a hit).
 //!
 //! **The scan.** Each level is scanned last to first: O(the siblings it
-//! passes) per level. It stays as the reference a later index answers
+//! passes) per level. A parent with many children answers from its hit
+//! index instead (see `hit`): the same children in the same order, pruned
+//! by their bounding boxes, so O(log s) per level where layout follows
+//! sibling order. The scan stays as the reference the index answers
 //! against.
 //!
 //! **Bubbling and hover.** The hover chain is the `POINTER` nodes from the
@@ -53,11 +56,13 @@
 //! [`NodeFlags::KEYS`], so a modal root takes the keys by carrying it.
 //!
 //! **Cost.** A frame with no input dispatches nothing. Nothing here
-//! allocates once the chain and the scan's path have held as many nodes as
-//! they hold now; each holds 64 from the start.
+//! allocates once the chain, the scan's path and the index's stack have
+//! held as many entries as they hold now; the chain and the path hold 64
+//! from the start, and the stack 256.
 
 use std::time::Instant;
 
+use super::hit::{Cursor, STACK};
 use super::measure::rect_size;
 use super::{Lease, Marks, Phases, StateId, Tree};
 use crate::input::{Event, Handled, Input, Pending, Point, Stamp};
@@ -75,13 +80,13 @@ struct Hop {
     origin: Point,
 }
 
-/// A node on the scan's path, its origin in the window, and its next child
-/// to test (towards the first).
+/// A node on the scan's path, its origin in the window, and where it
+/// stands in its children (the scan's or the index's cursor).
 #[derive(Debug, Clone, Copy)]
 struct Level {
     node: NodeId,
     origin: Point,
-    next: Option<NodeId>,
+    cursor: Cursor,
 }
 
 /// What a handler asked of the pointer.
@@ -117,6 +122,8 @@ pub(super) struct InputState {
     next: Vec<Hop>,
     /// The scan's path.
     levels: Vec<Level>,
+    /// The indexed levels' boxes still to test.
+    stack: Vec<u32>,
     captor: Option<NodeId>,
     /// The buttons held, by [`crate::input::Button`]'s bits.
     buttons: u8,
@@ -139,6 +146,7 @@ impl InputState {
             hover: Vec::with_capacity(DEPTH),
             next: Vec::with_capacity(DEPTH),
             levels: Vec::with_capacity(DEPTH),
+            stack: Vec::with_capacity(STACK),
             captor: None,
             buttons: 0,
             swallow: 0,
@@ -233,7 +241,7 @@ impl std::fmt::Debug for EventCx<'_> {
 
 /// `node`'s origin under `base` when `at` lies in its rect (one node
 /// tested).
-fn inside(
+pub(super) fn inside(
     rects: &[[f32; 4]],
     visits: &mut Visits,
     node: NodeId,
@@ -276,6 +284,7 @@ impl Phases {
     /// after the frame's present, or before the next dispatch when it had
     /// none; a second call with nothing new does nothing.
     pub fn rehover(&mut self, now: Instant) {
+        self.keep_hits();
         let restructured = self.tree.restructures != self.input.restructures;
         if self.input.kept == self.number && (!restructured || self.wants_frame()) {
             return;
@@ -576,8 +585,10 @@ impl Phases {
     }
 
     /// A hit test at `at` into the next chain: the roots in turn (see the
-    /// module doc) until one yields a target.
+    /// module doc) until one yields a target, on hit indexes kept against
+    /// the last frame.
     fn test(&mut self, at: Point) {
+        self.keep_hits();
         self.visits.hit_test();
         self.input.next.clear();
         for overlay in [true, false] {
@@ -594,8 +605,9 @@ impl Phases {
         }
     }
 
-    /// Scan `root`'s subtree for the target at `at`, the reference hit
-    /// test: true, with the chain in `next`, when it yields one.
+    /// Search `root`'s subtree for the target at `at`, each level by its
+    /// index or by the scan: true, with the chain in `next`, when it yields
+    /// one.
     fn scan(&mut self, root: NodeId, at: Point) -> bool {
         let Self {
             tree,
@@ -603,25 +615,35 @@ impl Phases {
             visits,
             ..
         } = self;
-        let Tree { table, rects, .. } = &*tree;
-        let InputState { levels, next, .. } = input;
+        let Tree {
+            table, rects, hits, ..
+        } = &*tree;
+        let InputState {
+            levels,
+            next,
+            stack,
+            ..
+        } = input;
         levels.clear();
+        stack.clear();
         let Some(origin) = inside(rects, visits, root, Point::ZERO, at) else {
             return false;
         };
         let Some(entry) = table.node(root) else {
             return false;
         };
+        let cursor = hits.cursor(root, entry.children().last(), origin, at, stack);
         levels.push(Level {
             node: root,
             origin,
-            next: entry.children().last(),
+            cursor,
         });
         loop {
             let Some(top) = levels.last_mut() else {
                 return false;
             };
-            let Some(child) = top.next else {
+            let found = hits.next_hit(&mut top.cursor, top.origin, at, table, rects, visits, stack);
+            let Some((child, origin)) = found else {
                 // Every child passed: the node is the target, or the hit
                 // falls through to the sibling below it.
                 if has(table, top.node, NodeFlags::POINTER) {
@@ -631,17 +653,13 @@ impl Phases {
                 continue;
             };
             let entry = table.node(child).expect("a child is mounted");
-            top.next = entry.prev_sibling();
-            let base = top.origin;
-            let Some(origin) = inside(rects, visits, child, base, at) else {
-                continue;
-            };
             let last = entry.children().last();
             if last.is_some() || entry.flags().contains(NodeFlags::POINTER) {
+                let cursor = hits.cursor(child, last, origin, at, stack);
                 levels.push(Level {
                     node: child,
                     origin,
-                    next: last,
+                    cursor,
                 });
             }
         }
