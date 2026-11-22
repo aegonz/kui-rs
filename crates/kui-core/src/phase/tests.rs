@@ -1214,3 +1214,53 @@ fn a_full_work_list_with_no_unmount_grows_without_a_drop() {
     assert_eq!(work.flat[0].len(), capacity + 1, "the full list grew");
     assert!(work.flat[0].contains(&nodes[0]), "and dropped nothing");
 }
+
+/// A node mounted while Semantics is on runs its Semantics in its first
+/// frame, whether a lease or a Build mounts it (F-230). One mounted while
+/// it is off is not listed for it, and runs it once Semantics is on.
+#[test]
+fn a_node_mounted_while_semantics_is_on_runs_its_semantics() {
+    /// Mounts one probe under itself in its first Build.
+    struct Mounter {
+        child: Option<NodeId>,
+    }
+    impl Body for Mounter {
+        fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+            if self.child.is_none() {
+                let node = cx.node();
+                let spec = MountSpec::new(NodeKind::new(1));
+                self.child = Some(
+                    cx.mount(Some(node), At::End, spec, Probe::default())
+                        .unwrap(),
+                );
+            }
+        }
+    }
+    let mut w = Window::new(config(), 0, 0);
+    let spec = MountSpec::new(NodeKind::new(1));
+    let root = w.phases.root();
+    let off = w
+        .phases
+        .lease()
+        .mount(Some(root), At::End, spec, Probe::default())
+        .unwrap();
+    let bit = LaneBits::from_bits(1 << SEMANTICS);
+    let listed = |w: &Window, node| w.phases.nodes().node(node).unwrap().lanes().contains(bit);
+    assert!(!listed(&w, off), "off: a mount lists no Semantics");
+    w.frame();
+    let semantics = |w: &mut Window, node| w.runs(node)[SEMANTICS as usize];
+    assert_eq!(semantics(&mut w, off), 0, "off: no run");
+    w.phases.set_semantics(true);
+    w.frame();
+    assert_eq!(semantics(&mut w, off), 1, "turned on, every node runs");
+    let leased = w.probe(Probe::default());
+    let mounter = w.mount(spec, Mounter { child: None });
+    let built = w.phases.body::<Mounter>(mounter).unwrap().child.unwrap();
+    for (node, name) in [(leased, "a lease's mount"), (built, "a Build's mount")] {
+        assert_eq!(semantics(&mut w, node), 1, "{name} runs in its first frame");
+    }
+    w.frame();
+    for node in [off, leased, built] {
+        assert_eq!(semantics(&mut w, node), 1, "and once");
+    }
+}
