@@ -20,6 +20,13 @@ use crate::GlyphKey;
 /// Its fields are private: compare, hash and order it, and look its face
 /// up in [`RasterFonts`].
 ///
+/// ```
+/// fn same_face(a: kui_text::GlyphKey, b: kui_text::GlyphKey) -> bool {
+///     let face: kui_text::FaceKey = a.face();
+///     face == b.face()
+/// }
+/// ```
+///
 /// ```compile_fail,E0616
 /// fn weight(face: kui_text::FaceKey) -> u16 {
 ///     face.weight.0
@@ -424,7 +431,7 @@ mod tests {
     }
 
     #[test]
-    fn located_pairs_each_glyph_with_its_own_run_s_baseline() {
+    fn located_pairs_each_glyph_with_the_baseline_of_its_run() {
         let library = three_faces();
         let mut engine = TextEngine::new(&library);
         let style = TextStyle::default().font_size(16.0);
@@ -435,15 +442,15 @@ mod tests {
         assert!(runs.len() >= 3, "anchor: it wraps ({} lines)", runs.len());
         let mut last_row = None;
         for run in runs {
-            let located = run.located();
-            assert_eq!(located.len(), run.glyphs().len(), "one per glyph");
+            assert_eq!(run.located().len(), run.glyphs().len(), "one per glyph");
+            let located: Vec<_> = run.located().collect();
             let each: Vec<_> = run
                 .glyphs()
                 .iter()
                 .map(|glyph| glyph.locate(run.line_y()))
                 .collect();
-            assert_eq!(located.collect::<Vec<_>>(), each, "at the run's baseline");
-            let row = each.first().expect("a glyph on every line").1[1];
+            assert_eq!(located, each, "at the run's baseline");
+            let row = located.first().expect("a glyph on every line").1[1];
             if let Some(last) = last_row {
                 assert!(
                     row >= last + 10,

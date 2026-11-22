@@ -163,6 +163,7 @@ impl GlyphRun {
     ///     Some(run.glyphs().first()?.locate(run.line_y()))
     /// }
     /// ```
+    #[inline]
     pub fn located(&self) -> impl ExactSizeIterator<Item = (GlyphKey, [i32; 2])> + '_ {
         self.glyphs.iter().map(|glyph| glyph.locate(self.line_y))
     }
