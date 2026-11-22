@@ -85,7 +85,12 @@ impl GlyphBounds {
                 let Some([left, top, right, bottom]) = held else {
                     continue;
                 };
-                let glyph = [x + left, y + top, x + right, y + bottom];
+                let glyph = [
+                    x.saturating_add(left),
+                    y.saturating_add(top),
+                    x.saturating_add(right),
+                    y.saturating_add(bottom),
+                ];
                 ink = Some(ink.map_or(glyph, |held| union(held, glyph)));
             }
         }
@@ -542,7 +547,12 @@ mod tests {
             .shape_style("AAPL 123.45 Wg@&% ÅÉÎõü", &style, None, 1.0)
             .clone();
         let fonts = engine.raster_fonts();
+        // The control: the counter sees this thread's allocations, and the
+        // map is allocated whole at once.
+        let before = allocations();
         let mut bounds = GlyphBounds::new();
+        assert!(allocations() > before, "the counter counts");
+        assert!(bounds.boxes.capacity() >= GLYPH_BOUNDS_CAPACITY);
         let first = bounds.ink_of(&shaped, &fonts.0);
         let measured = bounds.measured;
         assert!(measured >= 15, "anchor: {measured} keys measured");
@@ -554,20 +564,36 @@ mod tests {
         assert_eq!(first, shaped.ink(), "what the engine gave the shape");
     }
 
+    /// A full map starts again, and the ink stays right. Once the
+    /// rasterizer is warm for a face and size, the misses and clears of
+    /// the third text allocate nothing.
     #[test]
     fn a_full_map_starts_again_and_keeps_the_ink_right() {
         let library = three_faces();
         let mut engine = TextEngine::new(&library);
         let style = TextStyle::default().font_size(13.0);
+        let texts = ["abcdefghij", "klmnopqrst", "abcdefghij"];
+        let shapes: Vec<std::sync::Arc<ShapedText>> = texts
+            .iter()
+            .map(|text| engine.shape_style(text, &style, None, 1.0).clone())
+            .collect();
+        let fonts = engine.raster_fonts();
         let mut small = GlyphBounds::with_capacity(5);
-        for text in ["abcdefghij", "klmnopqrst", "abcdefghij"] {
-            let shaped = engine.shape_style(text, &style, None, 1.0).clone();
-            let fonts = engine.raster_fonts();
-            assert_eq!(small.ink_of(&shaped, &fonts.0), shaped.ink(), "{text}");
+        for (k, shaped) in shapes.iter().enumerate() {
+            let (before, measured) = (allocations(), small.measured);
+            assert_eq!(small.ink_of(shaped, &fonts.0), shaped.ink(), "{}", texts[k]);
+            assert_eq!(
+                small.measured - measured,
+                10,
+                "{}: every key is a miss",
+                texts[k]
+            );
+            if k == 2 {
+                assert_eq!(allocations() - before, 0, "a warm miss allocates nothing");
+            }
             assert!(small.len() <= 5, "{} keys held", small.len());
         }
         assert!(small.clears >= 5, "anchor: {} clears", small.clears);
-        assert_eq!(small.measured, 30, "the third text is measured again");
     }
 
     /// The median of `runs`.

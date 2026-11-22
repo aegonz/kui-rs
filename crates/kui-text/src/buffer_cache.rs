@@ -67,7 +67,7 @@ impl PositionedGlyph {
     ///
     /// The offset stays in f32 so sub-pixel tracking (e.g. 0.27px)
     /// accumulates exactly across clusters; rounding happens only when
-    /// [`Self::physical`] resolves the final pixel position + subpixel
+    /// [`Self::locate`] resolves the final pixel position + subpixel
     /// bin, identical to untracked glyphs.
     pub(crate) fn from_layout_glyph_tracked(glyph: &LayoutGlyph, x_offset: f32) -> Self {
         let mut glyph = glyph.clone();
@@ -388,8 +388,9 @@ impl ShapedText {
         &self.glyph_runs[..self.displayed as usize]
     }
 
-    /// The box the displayed glyphs' pixels lie in, in whole device pixels
-    /// from the text's top-left (x right, y down, max exclusive): the union
+    /// The box the displayed glyphs' pixels lie in, as `[left, top, right,
+    /// bottom]` in whole device pixels from the text's top-left (x right,
+    /// y down, max exclusive; `left` and `top` may be negative): the union
     /// of each displayed glyph's raster box at its located position
     /// ([`GlyphRun::located`]), measured once per glyph key when the shape
     /// was made. Drawn at a whole-pixel origin, the pixels are inside this

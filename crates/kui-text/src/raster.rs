@@ -188,13 +188,37 @@ impl std::fmt::Debug for RasterImage {
 }
 
 /// The box an image with `placement` covers from the glyph's whole-pixel
-/// position, x right and y down, max exclusive; `None` when it is empty.
+/// position, as `[left, top, right, bottom]` (x right, y down, max
+/// exclusive); `None` when it is empty. Saturates at `i32`'s range.
 fn box_of(placement: swash::zeno::Placement) -> Option<[i32; 4]> {
-    let [width, height] = [placement.width, placement.height].map(|v| v as i32);
+    let [width, height] =
+        [placement.width, placement.height].map(|v| i32::try_from(v).unwrap_or(i32::MAX));
     (width > 0 && height > 0).then(|| {
-        let top = -placement.top;
-        [placement.left, top, placement.left + width, top + height]
+        let top = placement.top.saturating_neg();
+        [
+            placement.left,
+            top,
+            placement.left.saturating_add(width),
+            top.saturating_add(height),
+        ]
     })
+}
+
+/// Render the glyph `key` names with `scaler` into `out`, as cosmic-text
+/// does; returns whether the face has an image for it.
+fn render(scaler: &mut Scaler<'_>, key: &CacheKey, out: &mut RasterImage) -> bool {
+    // `render_into` resizes the pixels without zeroing what an earlier
+    // glyph left; a fresh image (`get_image_uncached`) starts at zero.
+    out.0.clear();
+    Render::new(&[
+        Source::ColorOutline(0),
+        Source::ColorBitmap(StrikeWith::BestFit),
+        Source::Outline,
+    ])
+    .format(Format::Alpha)
+    .offset(offset_of(key))
+    .transform(skew_of(key))
+    .render_into(scaler, key.glyph_id, &mut out.0)
 }
 
 /// The scaler `key` rasters with: its size, its hinting and, for a
@@ -278,22 +302,12 @@ impl GlyphRasterizer {
     ) -> bool {
         debug_assert_eq!(font.0.id(), key.font_id, "the face the key names");
         let mut scaler = scaler_for(&mut self.context, font, &key);
-        // `render_into` resizes the pixels without zeroing what an earlier
-        // glyph left; a fresh image (`get_image_uncached`) starts at zero.
-        out.0.clear();
-        Render::new(&[
-            Source::ColorOutline(0),
-            Source::ColorBitmap(StrikeWith::BestFit),
-            Source::Outline,
-        ])
-        .format(Format::Alpha)
-        .offset(offset_of(&key))
-        .transform(skew_of(&key))
-        .render_into(&mut scaler, key.glyph_id, &mut out.0)
+        render(&mut scaler, &key, out)
     }
 
     /// The box the glyph `key` names rasters into from its whole-pixel
-    /// position (x right, y down from the baseline, max exclusive): the
+    /// position, as `[left, top, right, bottom]` (x right, y down from the
+    /// baseline, max exclusive; `left` and `top` may be negative): the
     /// placement [`Self::rasterize_key`] gives it, found from the hinted
     /// outline without drawing it. A glyph of a face with colour glyphs
     /// is drawn to measure it, as the outline may not be what it draws.
@@ -305,17 +319,14 @@ impl GlyphRasterizer {
     /// allocating). A colour glyph costs a draw.
     pub(crate) fn ink_box(&mut self, font: &RasterFont, key: GlyphKey) -> Option<[i32; 4]> {
         let key = key.cache_key();
+        debug_assert_eq!(font.0.id(), key.font_id, "the face the key names");
         let mut scaler = scaler_for(&mut self.context, font, &key);
         if scaler.has_color_outlines() || scaler.has_color_bitmaps() {
-            let mut image = std::mem::take(&mut self.image);
-            let drew = self.rasterize(font, key, &mut image);
-            let ink = if drew {
-                box_of(image.0.placement)
+            return if render(&mut scaler, &key, &mut self.image) {
+                box_of(self.image.0.placement)
             } else {
                 None
             };
-            self.image = image;
-            return ink;
         }
         // What `rasterize` does for a face of outlines alone, short of
         // drawing: the outline as scaled and slanted, its bounds moved by
@@ -348,7 +359,9 @@ impl GlyphRasterizer {
     /// Rasterize the glyph `key` names from `font` into `out`, as
     /// cosmic-text's `SwashCache::get_image_uncached` does over a
     /// handed-over face. Returns `false`, leaving `out` empty, when the
-    /// glyph has no image (a space). The image's top-left corner is at the
+    /// face has no image for the glyph. A glyph that draws nothing (a
+    /// space) may still return `true`, with an image of no width or no
+    /// height. The image's top-left corner is at the
     /// glyph's whole-pixel position ([`crate::GlyphRun::located`]) plus
     /// [`RasterImage::offset`].
     ///
