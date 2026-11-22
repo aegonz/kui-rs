@@ -80,11 +80,20 @@ fn passes_and_covers(run: Run) {
     );
     assert!(
         summary.late_runs > 0 && summary.dry_runs > summary.late_runs,
-        "no dry query, or none run late (F1's case): {summary:?}"
+        "no dry query, or none run late (rule 4): {summary:?}"
     );
     assert!(
         summary.rounds[1] > 0,
         "no frame with a third layout round (a nested pair): {summary:?}"
+    );
+    // A stale frame's layout check holds the runner's model, which mirrors
+    // kui-core, not a fresh layout: such frames stay a few in a hundred
+    // (the long run had 576 in 22,247 steps).
+    assert!(
+        summary.stale > 0 && summary.stale * 20 <= summary.steps,
+        "{} stale frames in {} steps: {summary:?}",
+        summary.stale,
+        summary.steps
     );
     // Deferred runs put fresh comparisons off; a loop that deferred for
     // ever would starve them. At least half of those owed are made.
@@ -359,7 +368,7 @@ fn a_dry_read_not_charged_is_caught() {
     hunt_layout(LayoutMutant::DryReadNotCharged, Check::Edges);
 }
 
-/// Rule 4 (F1): a child asked about at its committed constraints, then
+/// Rule 4: a child asked about at its committed constraints, then
 /// committed under others, is never run for real under the first.
 #[test]
 fn a_dry_hit_never_run_late_is_caught() {

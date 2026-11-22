@@ -1,5 +1,6 @@
 //! Dry queries (design §8: the charge, the `dry_used` walk, the spare's
-//! scope, the late run of a dry hit, F1 and N1) and F-132's layout rounds
+//! scope, the late run of a dry hit before a commit under other constraints
+//! or an unmeasure) and F-132's layout rounds
 //! (§9: a virtual list, a node mounted in round 2, a nested pair, the
 //! two-a-frame bound and the cap).
 
@@ -51,7 +52,7 @@ enum Commit {
 
 /// A two-pass parent: it asks each child its size, under `ask` (`twice`:
 /// twice) and, with `at_committed`, first under its committed constraints
-/// (F1's query); then commits it, unless flag 0 is set and `skip`. Its
+/// (the query its entry answers); then commits it, unless flag 0 is set and `skip`. Its
 /// width is the widest answer, its height its children's.
 struct Asker {
     st: StateId<World>,
@@ -245,10 +246,17 @@ struct Lay {
 
 impl Lay {
     fn new(width: u32) -> Self {
+        Self::with(width, true)
+    }
+
+    /// With `strict` off, a phase write that marks a lane already run
+    /// defers its reader to the next frame instead of stopping the test.
+    fn with(width: u32, strict: bool) -> Self {
         let config = Config {
             cells: 64,
             nodes: 256,
             rows: 64,
+            strict_phase_writes: strict,
             ..Config::default()
         };
         let mut phases = Phases::new(config, || {}, ());
@@ -468,7 +476,7 @@ fn the_spare_answers_only_the_run_and_charge_that_asked() {
     assert_eq!((lay.width(grand), lay.width(middle)), (30.0, 50.0));
 }
 
-/// Rule 4 and F1 (A5's 189 then 180): the parent asks its child at the
+/// Rule 4 (A5's 189 then 180): the parent asks its child at the
 /// committed constraints (answered by the entry), then commits it under
 /// others, so the query runs late, for real, under the old ones. A later
 /// change that moves the child's size only under the old constraints
@@ -515,7 +523,7 @@ fn a_dry_hit_then_a_commit_under_other_constraints_runs_late() {
     assert_eq!((lay.width(parent), lay.width(child)), (180.0, 180.0));
 }
 
-/// N1: a dry hit the parent then leaves unmeasured runs late before its
+/// Rule 4, unmeasured: a dry hit the parent then leaves unmeasured runs late before its
 /// entry is cleared, so a later change of the child re-runs the parent.
 #[test]
 fn a_dry_hit_left_unmeasured_runs_late() {
@@ -554,6 +562,119 @@ fn a_dry_hit_left_unmeasured_runs_late() {
         "the late charge re-ran the parent"
     );
     assert_eq!(lay.width(parent), 0.0, "its child is unmeasured now");
+}
+
+/// A parent that asks each child at its committed constraints, then
+/// commits it up to 100 plus value 7 wide, in a column.
+struct Widening {
+    st: StateId<World>,
+}
+
+impl Body for Widening {
+    fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let more = *rd.local(&rd.state(self.st).values[7]);
+        let mut height = 0.0;
+        let mut next = cx.first_child();
+        while let Some(child) = next {
+            next = cx.next_sibling(child);
+            if let Some(c) = cx.committed(child) {
+                cx.size_of(child, c);
+            }
+            height += cx
+                .measure(child, Constraints::loose(Size::new(100.0 + more, 100.0)))
+                .height;
+        }
+        cx.constraints().constrain(Size::new(0.0, height))
+    }
+}
+
+/// With strict phase writes off, a round-1 Measure write defers its
+/// Measure reader to the next frame, so in round 2 the reader's entry is
+/// stale: a late run that differs from its answer stops nothing, and the
+/// next frame re-measures it.
+#[test]
+fn a_late_run_of_a_reader_deferred_this_frame_may_differ() {
+    let mut lay = Lay::with(800, false);
+    let st = lay.st;
+    let window = lay.phases.root();
+    let list = lay.mount(Some(window), List::new(st, 100.0));
+    let parent = lay.mount(Some(list), Widening { st });
+    let reader = lay.mount(
+        Some(parent),
+        Item {
+            st,
+            w: 7,
+            writes: false,
+        },
+    );
+    lay.mount(
+        Some(window),
+        Item {
+            st,
+            w: 0,
+            writes: true,
+        },
+    );
+    for _ in 0..4 {
+        lay.frame();
+    }
+    assert_eq!(lay.width(reader), 0.0);
+    // The resize gives the list a second round; the writer's new width is
+    // value 7 at round 1's boundary, past the reader's pass.
+    lay.phases.set_viewport(500, 600, 1.0);
+    lay.value(0, 25.0);
+    let step = lay.frame();
+    assert!(step.rounds() >= 1, "a second round: {step:?}");
+    assert!(step.dry_runs() >= 1, "the late run: {step:?}");
+    assert!(lay.last.deferred >= 1, "the reader waits: {:?}", lay.last);
+    assert_eq!(lay.width(reader), 25.0, "committed under the new value");
+    lay.frame();
+    assert_eq!(lay.last.deferred, 0, "settled: {:?}", lay.last);
+    assert_eq!(lay.width(reader), 25.0);
+}
+
+/// A Measure mark of a retired id marks nothing and leaves the `dry_used`
+/// bit of the node mounted in its slot since, so rule 2's walk from that
+/// node still reaches the caller.
+#[test]
+fn a_mark_of_a_retired_id_keeps_the_new_nodes_walk() {
+    let mut lay = Lay::new(800);
+    let st = lay.st;
+    let window = lay.phases.root();
+    let asker = lay.mount(
+        Some(window),
+        Asker {
+            ask: Some(UNBOUNDED),
+            ..Asker::new(st, Commit::Tight(Size::new(40.0, 10.0)))
+        },
+    );
+    let gone = lay.mount(Some(window), ());
+    lay.frame();
+    lay.phases.lease().unmount(gone).expect("an unmount");
+    let column = lay.mount(Some(asker), ());
+    assert_eq!(column.index(), gone.index(), "the slot is reused");
+    assert_ne!(column, gone);
+    lay.frame();
+    assert_eq!(lay.width(asker), 0.0);
+    lay.phases
+        .lease()
+        .dirty(gone, LaneBits::from_bits(1 << MEASURE));
+    lay.frame();
+    lay.value(0, 25.0);
+    lay.mount(
+        Some(column),
+        Item {
+            st,
+            w: 0,
+            writes: false,
+        },
+    );
+    lay.frame();
+    assert_eq!(
+        (lay.width(column), lay.width(asker)),
+        (40.0, 25.0),
+        "the mount inside the asked column re-ran the asker"
+    );
 }
 
 /// A virtual list settles in the frame: its first frame builds it with no

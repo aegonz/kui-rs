@@ -430,10 +430,11 @@ const fn hit_flags_changed(old: NodeFlags, new: NodeFlags) -> bool {
 /// Set `lane`'s bit on `node` and list it, unless it is set. A Measure
 /// mark on a node a dry run measured walks up: each such node's bit is
 /// cleared and its parent's Measure marked, while the bit is set (dry
-/// query rule 2).
+/// query rule 2). A retired id marks nothing and walks nothing: its slot's
+/// bit belongs to the node mounted there since.
 fn dirty(table: &mut NodeTable, work: &mut Work, node: NodeId, lane: u8) {
-    mark(table, work, node, lane);
-    if lane == MEASURE
+    if mark(table, work, node, lane)
+        && lane == MEASURE
         && work.dry_used.get(node.index() as usize) == Some(&true)
         && !walks_no_further(work)
     {
@@ -455,13 +456,14 @@ fn walk_dry(table: &mut NodeTable, work: &mut Work, node: NodeId) {
     }
 }
 
-/// Set `lane`'s bit on `node` and list it, unless it is set. Always
-/// inline: a mark makes no call it did not make before the rule 2 walk.
+/// Set `lane`'s bit on `node` and list it, unless it is set; returns
+/// whether `node` is mounted. Always inline: a mark makes no call it did
+/// not make before the rule 2 walk.
 #[allow(clippy::inline_always)]
 #[inline(always)]
-fn mark(table: &mut NodeTable, work: &mut Work, node: NodeId, lane: u8) {
+fn mark(table: &mut NodeTable, work: &mut Work, node: NodeId, lane: u8) -> bool {
     let Some(depth) = table.node(node).map(|node| node.depth()) else {
-        return;
+        return false;
     };
     let bit = LaneBits::from_bits(1 << lane);
     let lanes = table.lanes_mut(node).expect("a mounted node");
@@ -469,6 +471,7 @@ fn mark(table: &mut NodeTable, work: &mut Work, node: NodeId, lane: u8) {
         lanes.insert(bit);
         work.push(lane, depth, node);
     }
+    true
 }
 
 #[cfg(feature = "mutants")]
@@ -820,7 +823,10 @@ impl Phases {
             dry: Vec::with_capacity(config.nodes),
             deepest: 0,
             restructures: 0,
-            work: Work::default(),
+            work: Work {
+                dry_used: Vec::with_capacity(config.nodes),
+                ..Work::default()
+            },
             hits: hit::Hits::new(config.hit_index),
             keyed: reconcile::Keyed::default(),
             #[cfg(feature = "mutants")]
@@ -1175,6 +1181,7 @@ impl Phases {
             self.number = 1;
         }
         self.layout.frame = self.number;
+        self.layout.deferred_measure = false;
         self.layout.touched.clear();
         self.layout.resized.clear();
         self.layout.moved.clear();
@@ -1260,6 +1267,7 @@ impl Phases {
             deferred,
             config,
             pass,
+            layout,
             ..
         } = self;
         let Tree { table, work, .. } = tree;
@@ -1273,6 +1281,7 @@ impl Phases {
                         lane::NAMES[current as usize],
                         lane::NAMES[lane as usize],
                     );
+                    layout.deferred_measure |= lane == MEASURE;
                     deferred.push((node, lane));
                 }
                 _ => dirty(table, work, node, lane),
