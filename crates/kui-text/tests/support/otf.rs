@@ -2,8 +2,9 @@
 //!
 //! `write-fonts` is not in the lockfile, so the faces are written here:
 //! `head`, `hhea`, `maxp`, `hmtx`, `cmap` (format 4), `name`, `post`,
-//! `OS/2`, `GDEF`, `GSUB`, `GPOS` and, for some faces, an empty `morx` or a
-//! legacy `kern`. There are no outlines: shaping needs none.
+//! `OS/2`, `GDEF`, `GSUB`, `GPOS` and, for some faces, an empty `morx`, a
+//! legacy `kern`, a `kerx` or an `fvar`. There are no outlines: shaping
+//! needs none.
 //!
 //! Every face maps the price alphabet `0123456789.,-+%:() ` to glyphs 1 to
 //! 19 in that order, with proportional digits, and carries ten tabular
@@ -172,6 +173,56 @@ pub enum Rule {
     RequiredFrac,
     /// No `0` in the cmap: it takes another face.
     MissingZero,
+    /// `ccmp`, an alternate set: `+` to the alternate colon, the first of
+    /// two.
+    Alternate,
+    /// `rand`, the same set: a random pick, off under the numeric style.
+    RandomAlternate,
+    /// `ccmp`, a format 1 context (glyphs): `(` then this glyph takes the
+    /// alternate colon at `(`.
+    Context1(u16),
+    /// The same, format 2 (classes).
+    Context2(u16),
+    /// `ccmp`, a format 1 chained context: `(` after the first glyph (the
+    /// backtrack) and before the second (the lookahead) takes the
+    /// alternate colon.
+    Chained1(u16, u16),
+    /// The same, format 2 (classes, a class table for each part).
+    Chained2(u16, u16),
+    /// `mark`, mark-to-ligature: `,`, a base glyph in the mark coverage,
+    /// attached to this glyph, a ligature of one component.
+    MarkToLigature(u16),
+    /// `mkmk`: `,` in the first mark coverage, this glyph in the second.
+    MarkToMark(u16),
+    /// A `wght` axis (100 to 900, default 400) and a feature variation
+    /// under this condition: `ccmp` (empty) then reaches the ligature
+    /// `+ -` to the alternate colon.
+    FeatureVariation(Condition),
+    /// A `kerx` state machine of this format (1 or 4) that classes this
+    /// glyph.
+    KerxMachine(u32, u16),
+}
+
+/// The condition of a [`Rule::FeatureVariation`] record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Condition {
+    /// Axis 0 from 0.5 to 0.75, normalized.
+    Range,
+    /// No condition set: the record holds at every instance.
+    Always,
+    /// A format 2 condition (a variable value), which harfrust never
+    /// holds.
+    VariableValue,
+    /// A condition of no known format, which harfrust skips: its set
+    /// holds.
+    Unknown,
+    /// A condition set that does not read (its offset is past the table),
+    /// which harfrust skips.
+    UnreadableSet,
+    /// Two records: the range's, then one with no condition set whose
+    /// `ccmp` reaches a ligature of `( )` instead. harfrust takes the
+    /// first that holds.
+    RangeThenAlways,
 }
 
 /// Face (a) plus `rule`.
@@ -228,6 +279,70 @@ pub fn with_rule(rule: Rule) -> Vec<u8> {
             gsub.required = Some(*b"frac");
         }
         Rule::MissingZero => font.cmap.retain(|(code, _)| *code != u16::from(b'0')),
+        Rule::Alternate | Rule::RandomAlternate => {
+            // An alternate set is laid out as a multiple substitution's
+            // sequence.
+            let lookup = gsub.lookup(3, 0, multiple(glyph(b'+'), &[COLON_ALT, glyph(b'-')]));
+            let tag = if rule == Rule::Alternate {
+                b"ccmp"
+            } else {
+                b"rand"
+            };
+            gsub.feature(*tag, &[lookup]);
+        }
+        Rule::Context1(next)
+        | Rule::Context2(next)
+        | Rule::Chained1(_, next)
+        | Rule::Chained2(_, next) => {
+            let (kind, format, backtrack) = match rule {
+                Rule::Context1(_) => (5, 1, None),
+                Rule::Context2(_) => (5, 2, None),
+                Rule::Chained1(back, _) => (6, 1, Some(back)),
+                Rule::Chained2(back, _) => (6, 2, Some(back)),
+                _ => unreachable!("a context rule"),
+            };
+            let nested = gsub.lookup(1, 0, to_colon(b'('));
+            let rule = context12(format, backtrack, glyph(b'('), next, nested);
+            let lookup = gsub.lookup(kind, 0, rule);
+            gsub.feature(*b"ccmp", &[lookup]);
+        }
+        Rule::MarkToLigature(ligature) => {
+            let attach = mark_lig1(glyph(b','), ligature, (100, 0), (200, 50));
+            let lookup = gpos.lookup(5, 0, attach);
+            gpos.feature(*b"mark", &[lookup]);
+        }
+        Rule::MarkToMark(mark2) => {
+            // Laid out as mark-to-base, the second marks as the bases.
+            let attach = mark_base1(glyph(b','), mark2, (100, 0), (200, 50));
+            let lookup = gpos.lookup(6, 0, attach);
+            gpos.feature(*b"mkmk", &[lookup]);
+        }
+        Rule::FeatureVariation(condition) => {
+            let ligature_of = |first, second| ligature(glyph(first), &[glyph(second)], COLON_ALT);
+            let plus = gsub.lookup(4, 0, ligature_of(b'+', b'-'));
+            gsub.feature(*b"ccmp", &[]);
+            let range = Set::Of([u16(1), u16(0), i16(0x2000), i16(0x3000)].concat());
+            let set = match condition {
+                Condition::Range | Condition::RangeThenAlways => range,
+                Condition::Always => Set::None,
+                Condition::VariableValue => Set::Of([u16(2), i16(0), u32(0)].concat()),
+                Condition::Unknown => Set::Of(u16(9)),
+                Condition::UnreadableSet => Set::Unreadable,
+            };
+            let mut records = vec![(set, vec![plus])];
+            if condition == Condition::RangeThenAlways {
+                let parens = gsub.lookup(4, 0, ligature_of(b'(', b')'));
+                records.push((Set::None, vec![parens]));
+            }
+            gsub.variation = Some(Variation {
+                feature: *b"ccmp",
+                records,
+            });
+            font.extra.push((*b"fvar", fvar_wght()));
+        }
+        Rule::KerxMachine(format, classed) => {
+            font.extra.push((*b"kerx", kerx_machine(format, classed)));
+        }
     }
     font.gsub = Some(gsub);
     if !gpos.lookups.is_empty() {
@@ -520,6 +635,25 @@ pub struct Layout {
     pub features: Vec<([u8; 4], Vec<u16>)>,
     /// The feature the language system requires, reached by no tag.
     pub required: Option<[u8; 4]>,
+    /// One feature variation, written as a version 1.1 table.
+    pub variation: Option<Variation>,
+}
+
+/// Feature variation records for one feature: at the first whose set
+/// holds, `feature` reaches that record's lookups instead of its own.
+pub struct Variation {
+    pub feature: [u8; 4],
+    pub records: Vec<(Set, Vec<u16>)>,
+}
+
+/// A feature variation record's condition set.
+pub enum Set {
+    /// A null offset: the record holds at every instance.
+    None,
+    /// A set of this one condition, as written.
+    Of(Vec<u8>),
+    /// An offset past the table's end.
+    Unreadable,
 }
 
 impl Layout {
@@ -572,21 +706,88 @@ impl Layout {
             })
             .collect();
         let lookup_list = offsets_then(&lookups);
-        let script_at = 10;
+        let variations = self.variation.as_ref().map(|variation| {
+            let index = features
+                .iter()
+                .position(|(tag, _)| *tag == variation.feature);
+            let index = index.expect("a listed feature") as u16;
+            feature_variations(index, &variation.records)
+        });
+        // Version 1.1 adds a 32-bit offset to the variations.
+        let script_at = if variations.is_some() { 14 } else { 10 };
         let feature_at = script_at + scripts.len();
         let lookup_at = feature_at + list.len();
-        [
+        let mut out = [
             u16(1),
-            u16(0),
+            u16(u16::from(variations.is_some())),
             u16(script_at as u16),
             u16(feature_at as u16),
             u16(lookup_at as u16),
+        ]
+        .concat();
+        if variations.is_some() {
+            out.extend(u32((lookup_at + lookup_list.len()) as u32));
+        }
+        [
+            out,
             scripts,
             list,
             lookup_list,
+            variations.unwrap_or_default(),
         ]
         .concat()
     }
+}
+
+/// A feature variations table of `records`, each swapping feature
+/// `index` for one reaching its lookups.
+fn feature_variations(index: u16, records: &[(Set, Vec<u16>)]) -> Vec<u8> {
+    // Version 1.0, the record count, then two 32-bit offsets a record.
+    let mut head = [u16(1), u16(0), u32(records.len() as u32)].concat();
+    let start = 8 + 8 * records.len();
+    let mut body = Vec::new();
+    for (set, lookups) in records {
+        let set_at = match set {
+            Set::None => 0,
+            Set::Unreadable => 0xFFFF_0000,
+            Set::Of(condition) => {
+                let at = start + body.len();
+                // One condition, after its 32-bit offset.
+                body.extend([u16(1), u32(6), condition.clone()].concat());
+                at as u32
+            }
+        };
+        let substitution_at = (start + body.len()) as u32;
+        // Version 1.0, one substitution, its feature after the record.
+        body.extend([u16(1), u16(0), u16(1), u16(index), u32(12)].concat());
+        body.extend([u16(0), u16(lookups.len() as u16)].concat());
+        body.extend(lookups.iter().flat_map(|lookup| u16(*lookup)));
+        head.extend([u32(set_at), u32(substitution_at)].concat());
+    }
+    [head, body].concat()
+}
+
+/// An `fvar` table of one axis, `wght` from 100 to 900, default 400, and
+/// no named instance.
+fn fvar_wght() -> Vec<u8> {
+    let fixed = |value: u32| u32(value << 16);
+    [
+        u16(1),
+        u16(0),
+        u16(16), // axes
+        u16(2),
+        u16(1),
+        u16(20), // one axis of 20 bytes
+        u16(0),
+        u16(8), // no instance, of 8 bytes
+        b"wght".to_vec(),
+        fixed(100),
+        fixed(400),
+        fixed(900),
+        u16(0),   // flags
+        u16(256), // name id
+    ]
+    .concat()
 }
 
 /// A count, then a 16-bit offset to each part, then the parts.
@@ -867,6 +1068,146 @@ pub fn kern1(classed: u16) -> Vec<u8> {
     .concat();
     let length = 6 + machine.len() as u16;
     [u16(0), u16(1), u16(0), u16(length), u16(0x0101), machine].concat()
+}
+
+/// A `kerx` table of one horizontal state machine of `format` (1 or 4)
+/// whose class table gives `classed` class 4, and every other glyph none.
+/// Its one entry does nothing.
+pub fn kerx_machine(format: u32, classed: u16) -> Vec<u8> {
+    let machine = [
+        u32(5),  // classes
+        u32(20), // class table
+        u32(28), // state array
+        u32(48), // entry table
+        u32(54), // format 1: the values; format 4: action type 0, its actions
+        u16(8),
+        u16(classed),
+        u16(1),
+        u16(4),      // a format 8 lookup: one glyph, class 4
+        vec![0; 20], // two states of five classes
+        u16(0),
+        u16(0),
+        u16(0xFFFF), // one entry: state 0, no flags, no value or action
+    ]
+    .concat();
+    let length = 12 + machine.len() as u32;
+    [
+        u16(2),
+        u16(0),
+        u32(1),
+        u32(length),
+        u32(format),
+        u32(0),
+        machine,
+    ]
+    .concat()
+}
+
+/// A format 1 mark-to-ligature attachment of `mark` at `mark_anchor` to
+/// `ligature`, one component, at `ligature_anchor`, in one mark class.
+pub fn mark_lig1(
+    mark: u16,
+    ligature: u16,
+    mark_anchor: (i16, i16),
+    ligature_anchor: (i16, i16),
+) -> Vec<u8> {
+    [
+        u16(1),
+        u16(12),
+        u16(18),
+        u16(1),
+        u16(24),
+        u16(36), // coverages, class count, arrays
+        coverage(&[mark]),
+        coverage(&[ligature]),
+        u16(1),
+        u16(0),
+        u16(6),
+        anchor(mark_anchor), // MarkArray
+        u16(1),
+        u16(4), // LigatureArray: one attachment
+        u16(1),
+        u16(4),
+        anchor(ligature_anchor), // one component, one anchor
+    ]
+    .concat()
+}
+
+/// A format 1 (glyphs) or 2 (classes) context rule: `first` then `next`
+/// applies `nested` at `first`. Chained (GSUB 6) when `backtrack` is
+/// given: `first` after `backtrack`, with `next` the lookahead. Otherwise
+/// (GSUB 5), `next` is the second input glyph.
+pub fn context12(
+    format: u16,
+    backtrack: Option<u16>,
+    first: u16,
+    next: u16,
+    nested: u16,
+) -> Vec<u8> {
+    // In format 2, `first` is class 1, `next` class 2 and `backtrack`
+    // class 3, each in its own class table when chained.
+    let next_value = if format == 1 { next } else { 2 };
+    let rule = match backtrack {
+        Some(back) => {
+            let back = if format == 1 { back } else { 3 };
+            // One backtrack, one input glyph, one lookahead, one record.
+            words(&[1, back, 1, 1, next_value, 1, 0, nested])
+        }
+        None => words(&[2, 1, next_value, 0, nested]),
+    };
+    let set = [u16(1), u16(4), rule].concat();
+    // Format 1 has one rule set, for `first`; format 2 has one per class,
+    // 0 (none) and 1.
+    let header = match (format, backtrack) {
+        (1, _) => 8,
+        (_, None) => 12,
+        (_, Some(_)) => 16,
+    };
+    let coverage_at = header + set.len() as u16;
+    let first_coverage = coverage(&[first]);
+    let classes_at = coverage_at + first_coverage.len() as u16;
+    let (offsets, classes) = match (format, backtrack) {
+        (1, _) => (words(&[1, header]), Vec::new()),
+        (_, None) => (
+            words(&[classes_at, 2, 0, header]),
+            class_def2(&[(first, 1), (next, 2)]),
+        ),
+        (_, Some(back)) => {
+            let input = class_def2(&[(first, 1)]);
+            let lookahead = class_def2(&[(next, 2)]);
+            let lookahead_at = classes_at + input.len() as u16;
+            let backtrack_at = lookahead_at + lookahead.len() as u16;
+            (
+                words(&[backtrack_at, classes_at, lookahead_at, 2, 0, header]),
+                [input, lookahead, class_def2(&[(back, 3)])].concat(),
+            )
+        }
+    };
+    [
+        u16(format),
+        u16(coverage_at),
+        offsets,
+        set,
+        first_coverage,
+        classes,
+    ]
+    .concat()
+}
+
+/// Big-endian 16-bit words.
+fn words(values: &[u16]) -> Vec<u8> {
+    values.iter().flat_map(|value| u16(*value)).collect()
+}
+
+/// A format 2 class table of `(glyph, class)` pairs.
+fn class_def2(classes: &[(u16, u16)]) -> Vec<u8> {
+    let mut classes = classes.to_vec();
+    classes.sort_unstable();
+    let mut out = [u16(2), u16(classes.len() as u16)].concat();
+    for (glyph, class) in classes {
+        out.extend([u16(glyph), u16(glyph), u16(class)].concat());
+    }
+    out
 }
 
 /// The font file: a table directory, then each table padded to 4 bytes,
