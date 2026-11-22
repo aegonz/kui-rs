@@ -675,10 +675,11 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
     };
     let info = shared.adapter_info();
     println!(
-        "# kui-render-bench quads: adapter={:?} backend={:?} route={} timestamps={} \
-         format={:?} metrics={}",
+        "# kui-render-bench quads: adapter={:?} backend={:?} device_type={:?} route={} \
+         timestamps={} format={:?} metrics={}",
         info.name,
         info.backend,
+        info.device_type,
         shared.route().name(),
         shared.timestamp_period().is_some(),
         RetainedTarget::FORMAT,
