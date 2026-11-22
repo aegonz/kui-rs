@@ -121,8 +121,8 @@ use kui_host::event::{
     QueueWaker, WindowEvent as HostEvent, WindowEventTx, WindowGeometry, create_window_channel,
 };
 use kui_host::graphics::{
-    DeviceAccess, DrawablePresented, FrameGpuCost, Presentation, SurfaceFrame, SurfaceOptions,
-    WindowSurface,
+    DeviceAccess, DrawablePresented, FrameGpuCost, GpuEndDropped, Presentation, SurfaceFrame,
+    SurfaceOptions, WindowSurface,
 };
 use kui_host::input::InputEvent;
 use kui_host::window::WindowPresentation;
@@ -241,13 +241,16 @@ struct Bridge {
     /// The run was aborted ([`App::abort`]): the core writes no files, so
     /// no window leaves files for a run that failed, and none is cut short.
     abort: AtomicBool,
-    /// The surface's frames that gave no G-time (kui-host's
-    /// `WindowSurface::gpu_end_dropped`): frame-end frames whose submit
-    /// handed no command buffer over, and sync-word sentinels that copied a
-    /// wrong word. Stored by the presenter when they change; the frame
-    /// thread writes and reads them both.
+    /// The surface's frames that gave no G-time, by cause (kui-host's
+    /// `WindowSurface::gpu_end_dropped`, `GpuEndDropped`): frame-end frames
+    /// whose submit handed no command buffer over, sync-word sentinels that
+    /// copied a wrong word, and entries that completed with a 0 end time or
+    /// errored. Stored by the presenter when they change; the frame thread
+    /// writes and reads them all.
     frame_end_misses: AtomicU64,
     wrong_words: AtomicU64,
+    unstamped: AtomicU64,
+    errored: AtomicU64,
 }
 
 /// [`LockWaits`] in relaxed atomics, for the one thread that writes them
@@ -311,10 +314,13 @@ fn submit_copy(shared: &DeviceShared, waits: &CopyWaits, commands: wgpu::Command
 
 impl Bridge {
     /// The surface's dropped GPU ends as they stand now.
-    fn note_gpu_end_dropped(&self, (frame_end_misses, wrong_words): (u64, u64)) {
+    fn note_gpu_end_dropped(&self, dropped: GpuEndDropped) {
         self.frame_end_misses
-            .store(frame_end_misses, Ordering::Relaxed);
-        self.wrong_words.store(wrong_words, Ordering::Relaxed);
+            .store(dropped.frame_end_misses, Ordering::Relaxed);
+        self.wrong_words
+            .store(dropped.wrong_words, Ordering::Relaxed);
+        self.unstamped.store(dropped.unstamped, Ordering::Relaxed);
+        self.errored.store(dropped.errored, Ordering::Relaxed);
     }
 }
 
@@ -368,7 +374,7 @@ struct ArmSurface {
     /// The count the loop last configured (0: none yet).
     layer: u32,
     /// The surface's dropped GPU ends last handed to the bridge.
-    dropped: (u64, u64),
+    dropped: GpuEndDropped,
     bridge: Arc<Bridge>,
 }
 
@@ -379,13 +385,13 @@ impl ArmSurface {
             surface,
             drawables,
             layer: 0,
-            dropped: (0, 0),
+            dropped: GpuEndDropped::default(),
             bridge,
         }
     }
 
     /// Hand the surface's dropped GPU ends to the run's files when they
-    /// changed: a steady frame compares two words and stores nothing.
+    /// changed: a steady frame compares four words and stores nothing.
     #[inline]
     fn note_gpu_end_dropped(&mut self) {
         let dropped = self.surface.gpu_end_dropped();
@@ -1671,12 +1677,14 @@ impl FirstLight {
     }
 
     /// The run's end record of its GPU ends: the source the surface took
-    /// (the meta's), and its frames that gave no G-time.
+    /// (the meta's), and its frames that gave no G-time, by cause.
     fn gpu_end_json(&self) -> serde_json::Value {
         json!({
             "source": self.meta.gpu_end,
             "frame_end_misses": self.bridge.frame_end_misses.load(Ordering::Relaxed),
             "wrong_words": self.bridge.wrong_words.load(Ordering::Relaxed),
+            "unstamped": self.bridge.unstamped.load(Ordering::Relaxed),
+            "errored": self.bridge.errored.load(Ordering::Relaxed),
         })
     }
 
@@ -2944,8 +2952,9 @@ mod tests {
     /// The `--gpu-end` arm's records (F-253): both files' meta name the
     /// source the surface took and the scene the arm asked for, and both
     /// files' end record carry it with the frames that gave no G-time, as
-    /// the presenter hands them to the bridge (a frame-end run's misses
-    /// apart from a sync-word run's wrong words).
+    /// the presenter hands them to the bridge, each cause apart (a
+    /// frame-end run's misses, a sync-word run's wrong words, and entries
+    /// read with a 0 end time or errored).
     #[test]
     fn the_gpu_end_source_and_its_misses_reach_both_files() {
         let shared = DeviceShared::new(&DeviceOptions::default())
@@ -2960,7 +2969,16 @@ mod tests {
             serde_json::from_str(&text).expect("a JSON file")
         };
         // Each arm's flag value is its source's name in the files.
-        for (arm, dropped) in [("frame-end", (3, 0)), ("sentinel", (0, 2))] {
+        let causes = |frame_end_misses, wrong_words, unstamped, errored| GpuEndDropped {
+            frame_end_misses,
+            wrong_words,
+            unstamped,
+            errored,
+        };
+        for (arm, dropped) in [
+            ("frame-end", causes(3, 0, 5, 7)),
+            ("sentinel", causes(0, 2, 0, 11)),
+        ] {
             let bridge = Arc::new(Bridge::default());
             let mut core = core_with(
                 &shared,
@@ -2976,8 +2994,10 @@ mod tests {
             let _refused = core.write_run();
             let end = serde_json::json!({
                 "source": arm,
-                "frame_end_misses": dropped.0,
-                "wrong_words": dropped.1,
+                "frame_end_misses": dropped.frame_end_misses,
+                "wrong_words": dropped.wrong_words,
+                "unstamped": dropped.unstamped,
+                "errored": dropped.errored,
             });
             for file in [format!("{arm}-frames.json"), format!("{arm}-summary.json")] {
                 let json = read(&file);
