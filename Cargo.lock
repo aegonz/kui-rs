@@ -1192,6 +1192,7 @@ version = "0.32.1"
 dependencies = [
  "kui-counters",
  "kui-records",
+ "kui-text",
  "loom",
  "serde_json",
 ]

@@ -1,8 +1,9 @@
 //! Declared font styles and what prewarming them cost.
 //!
 //! An app declares the styles it draws ([`FontSpec`]); each window's
-//! engine prewarms them at UI-thread start, before the first frame
-//! ([`TextEngine::prewarm`](crate::TextEngine::prewarm)), so a declared
+//! engine prewarms them before its first frame, on the thread that builds
+//! the window ([`TextEngine::prepared`](crate::TextEngine::prepared),
+//! [`TextEngine::prewarm`](crate::TextEngine::prewarm)), so a declared
 //! style's first shape inside a frame pays no font cost: no font-match
 //! scan, no face build, no shape-plan build. What cosmic-text 0.19.0 keeps
 //! per engine limits it (`cosmic-text-0.19.0/src/font/system.rs`,
@@ -25,8 +26,12 @@
 
 use std::time::{Duration, Instant};
 
-use crate::engine::TextEngine;
+use rustc_hash::FxHashSet;
+
+use crate::engine::{StyleId, TextEngine};
 use crate::family::FontFamily;
+use crate::glyph_key::GlyphKey;
+use crate::library::FontLibrary;
 use crate::raster::FaceKey;
 use crate::style::{FontStyle, FontWeight, TextShaping, TextStyle};
 
@@ -37,6 +42,12 @@ pub const SHAPE_PLAN_CACHE_LIMIT: usize = 6;
 /// The text prewarm shapes per declared style to build its shape plans:
 /// a Latin word, and a word of figures and the price punctuation.
 pub(crate) const PREWARM_SAMPLE: &str = "Ag 0123456789.,%";
+
+/// The printable ASCII characters, U+0020 to U+007E, in order: the text
+/// [`TextEngine::prewarm_glyphs`] shapes in each declared style.
+pub const PRINTABLE_ASCII: &str = " !\"#$%&'()*+,-./0123456789:;<=>?@\
+                                   ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`\
+                                   abcdefghijklmnopqrstuvwxyz{|}~";
 
 /// The shape plans [`PREWARM_SAMPLE`] builds per face and shaping: one for
 /// the Latin word, one for the word with no script of its own (harfrust
@@ -199,6 +210,141 @@ impl PrewarmReport {
     }
 }
 
+/// The text styles an app declares, in order: what every window's engine
+/// registers before anything else ([`TextEngine::prepared`]), so the id
+/// [`Self::declare`] returns names one style in every window.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeclaredStyles {
+    styles: Vec<TextStyle>,
+}
+
+impl DeclaredStyles {
+    /// No style declared.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { styles: Vec::new() }
+    }
+
+    /// Declare `style` and return its id: an equal style's id when one was
+    /// declared before, as [`TextEngine::style`] answers, else the next.
+    ///
+    /// # Panics
+    ///
+    /// Past 65,536 distinct styles.
+    pub fn declare(&mut self, style: &TextStyle) -> StyleId {
+        if let Some(index) = self.styles.iter().position(|known| known == style) {
+            // Every index `declare` pushed fits a `u16`.
+            return StyleId::at(index as u16);
+        }
+        // Checked before the push, so a caught panic leaves the styles as
+        // they were.
+        let Ok(index) = u16::try_from(self.styles.len()) else {
+            panic!("DeclaredStyles: more than {} styles", u16::MAX as usize + 1);
+        };
+        self.styles.push(*style);
+        StyleId::at(index)
+    }
+
+    /// The declared styles, the style of id `i` at index `i`.
+    #[must_use]
+    pub fn styles(&self) -> &[TextStyle] {
+        &self.styles
+    }
+
+    /// The declared styles' ids, in order.
+    pub fn ids(&self) -> impl ExactSizeIterator<Item = StyleId> + use<> {
+        // `declare` holds each index to a `u16`; the count may be 2^16.
+        (0..self.styles.len()).map(|index| StyleId::at(index as u16))
+    }
+
+    /// The font specs the declared styles are drawn with, each once, in
+    /// declaration order: what [`TextEngine::prepared`] prewarms. With no
+    /// style declared, [`FontSpec::DEFAULT_DECLARATION`].
+    #[must_use]
+    pub fn specs(&self) -> Vec<FontSpec> {
+        if self.styles.is_empty() {
+            return FontSpec::DEFAULT_DECLARATION.to_vec();
+        }
+        let mut specs: Vec<FontSpec> = Vec::with_capacity(self.styles.len());
+        for spec in self.styles.iter().map(FontSpec::of) {
+            if !specs.contains(&spec) {
+                specs.push(spec);
+            }
+        }
+        specs
+    }
+}
+
+impl TextEngine {
+    /// An engine over `library` with `declared`'s styles registered in
+    /// order and their specs prewarmed ([`DeclaredStyles::specs`],
+    /// [`Self::prewarm`]), and what the prewarm cost.
+    ///
+    /// The engine belongs to the thread that prepares it until
+    /// [`Self::release`] hands it on. So the thread that builds a window
+    /// prepares its engine, may use it until the window moves to its UI
+    /// thread, and releases it then; the UI thread owns it from its first
+    /// frame. Prepared on a thread that is not marked as a frame path, the
+    /// prewarm's scans count as worker scans, as [`Self::prewarm`]'s
+    /// contract wants.
+    #[must_use]
+    pub fn prepared(library: &FontLibrary, declared: &DeclaredStyles) -> (Self, PrewarmReport) {
+        let mut engine = Self::new(library);
+        for (index, style) in declared.styles.iter().enumerate() {
+            let id = engine.style(style);
+            debug_assert_eq!(
+                id.index(),
+                index,
+                "a new engine numbers declared styles in order"
+            );
+        }
+        let report = engine.prewarm(&declared.specs());
+        engine.declared = declared.styles.len() as u32;
+        (engine, report)
+    }
+
+    /// Append to `out` the glyph keys of the printable ASCII characters
+    /// ([`PRINTABLE_ASCII`]) in each style [`Self::prepared`] declared, at
+    /// `scale`, each key once (with those `out` holds already): what a
+    /// glyph cache rasters before the first frame. An engine with no
+    /// declared style appends nothing.
+    ///
+    /// The keys are those one shape of the whole string gives: each glyph
+    /// in the subpixel bin its pen position falls in, and a face's
+    /// ligatures or contextual forms over the string (a code font's `<=`)
+    /// replace the glyphs they join. The plain-key PR replaces this shape
+    /// with a per-face template of the characters' glyphs.
+    ///
+    /// Start-up work, not frame work: a style's string is a shape miss the
+    /// first time, which allocates, and so does the set of keys seen.
+    ///
+    /// # Panics
+    ///
+    /// Only if a declared id were missing from the style table, which
+    /// [`Self::prepared`] rules out. A debug build also stops at a use
+    /// from a thread that does not own the engine.
+    pub fn prewarm_glyphs(&mut self, scale: f32, out: &mut Vec<GlyphKey>) {
+        self.check_owner();
+        if self.declared == 0 {
+            return;
+        }
+        let mut seen: FxHashSet<GlyphKey> = out.iter().copied().collect();
+        seen.reserve(self.declared as usize * PRINTABLE_ASCII.len());
+        for id in self.declared_ids() {
+            let shaped = self
+                .shape(PRINTABLE_ASCII, id, None, scale)
+                .expect("`prepared` registered every declared style");
+            for run in shaped.displayed_runs() {
+                out.extend(
+                    run.located()
+                        .map(|(key, _)| key)
+                        .filter(|&key| seen.insert(key)),
+                );
+            }
+        }
+    }
+}
+
 impl TextEngine {
     /// Pay every cold font cost of `specs` now: for each style, the
     /// font-match scan, the face build and the shape plan, each timed with
@@ -209,10 +355,12 @@ impl TextEngine {
     /// an empty `specs` warms nothing, so the host passes
     /// [`FontSpec::DEFAULT_DECLARATION`] when the app declares nothing.
     ///
-    /// The contract the host's start-up follows: each window's UI thread
-    /// calls this before its first frame and **before it marks itself as
-    /// the UI thread** (`kui_types::FramePath::mark_current_thread`). The
-    /// scans paid here are then counted as worker scans
+    /// The contract the host's start-up follows: each window's engine is
+    /// prewarmed before its first frame and **on a thread not marked as the
+    /// UI thread** (`kui_types::FramePath::mark_current_thread`): the
+    /// thread that builds the window, through [`Self::prepared`], or the UI
+    /// thread before it marks itself. The scans paid here are then counted
+    /// as worker scans
     /// ([`FontMatchScans`](crate::FontMatchScans)), so the UI-thread count
     /// (ADR-047 rule 5) holds only scans made inside frames: those of styles
     /// no declaration named ([`Self::undeclared_scans`]). A prewarm on a
@@ -266,7 +414,7 @@ impl TextEngine {
 
 #[cfg(test)]
 mod tests {
-    use kui_types::FramePath;
+    use kui_types::{Color, FramePath};
 
     use super::*;
     use crate::library::tests::{PLEX, PLEX_ITALIC, TUFFY, bundled};
@@ -540,5 +688,209 @@ mod tests {
         assert!(report.past_plan_cache());
         let shapes = engine.counters().shape_invocations;
         assert_eq!(shapes, 16, "one sample shape per declared style");
+    }
+
+    /// The styles of [`prepared_engines_agree_on_declared_ids`]: Tuffy at
+    /// 13 and 21 px (one spec), Tuffy bold, and Plex numeric.
+    fn four_styles() -> [TextStyle; 4] {
+        let plex = Some(FontFamily::intern("IBM Plex Sans"));
+        [
+            TextStyle::default().font_size(13.0),
+            TextStyle::default().font_size(21.0),
+            TextStyle::default().bold(),
+            FontSpec {
+                shaping: TextShaping::Numeric,
+                ..FontSpec::new(plex, FontWeight::Normal)
+            }
+            .text_style(),
+        ]
+    }
+
+    #[test]
+    fn declared_styles_number_each_distinct_style_once() {
+        let [small, large, bold, numeric] = four_styles();
+        let mut declared = DeclaredStyles::new();
+        let ids = [small, large, small, bold, numeric, bold].map(|style| declared.declare(&style));
+        assert_eq!(ids.map(StyleId::index), [0, 1, 0, 2, 3, 2]);
+        assert_eq!(
+            declared.ids().map(StyleId::index).collect::<Vec<_>>(),
+            [0, 1, 2, 3]
+        );
+        assert_eq!(declared.styles(), &[small, large, bold, numeric]);
+        assert_eq!(
+            declared.specs(),
+            [small, bold, numeric].map(|style| FontSpec::of(&style)),
+            "the two sizes share a spec"
+        );
+        assert_eq!(
+            DeclaredStyles::new().specs(),
+            FontSpec::DEFAULT_DECLARATION,
+            "nothing declared prewarms the default declaration"
+        );
+    }
+
+    #[test]
+    fn prepared_engines_agree_on_declared_ids() {
+        let library = library();
+        let mut declared = DeclaredStyles::new();
+        let ids = four_styles().map(|style| declared.declare(&style));
+        assert_eq!(FramePath::current(), None, "a test thread is a worker");
+        let before = FontMatchScans::this_thread();
+        let (mut first, report) = TextEngine::prepared(&library, &declared);
+        let scans = FontMatchScans::this_thread().since(before);
+        assert_eq!(scans.worker, 3, "one scan per spec, on this thread");
+        assert_eq!(scans.ui_thread, 0);
+        assert_eq!(
+            report
+                .styles
+                .iter()
+                .map(|style| style.spec)
+                .collect::<Vec<_>>(),
+            declared.specs()
+        );
+        let (mut second, _) = TextEngine::prepared(&library, &declared);
+        for (id, style) in ids.iter().zip(four_styles()) {
+            assert_eq!(first.text_style(*id), Some(&style));
+            assert_eq!(second.text_style(*id), Some(&style));
+        }
+        // Registering a declared style again gives its declared id; a new
+        // style takes the next one.
+        assert_eq!(first.style(&four_styles()[2]), ids[2]);
+        assert_eq!(
+            first.style(&TextStyle::default().italic()).index(),
+            declared.styles().len()
+        );
+
+        // Every declared style shapes inside a frame with no scan.
+        let _ui = FramePath::Ui.enter();
+        let before = FontMatchScans::this_thread();
+        for id in ids {
+            let _ = second.shape("AAPL 187.42 +1.3%", id, None, 2.0);
+        }
+        assert_eq!(
+            FontMatchScans::this_thread().since(before),
+            FontMatchScans::ZERO
+        );
+        assert_eq!(second.undeclared_scans(), 0);
+    }
+
+    /// The thread that prepares an engine owns it until it releases it;
+    /// the next thread to use it then owns it, and from then on that
+    /// thread alone.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_released_engine_belongs_to_the_next_thread_that_uses_it() {
+        let library = library();
+        let mut declared = DeclaredStyles::new();
+        let id = declared.declare(&TextStyle::default());
+        let (mut engine, _) = TextEngine::prepared(&library, &declared);
+        engine.prewarm_glyphs(2.0, &mut Vec::new());
+        assert!(engine.owned(), "the preparing thread owns it");
+        let (mut engine, kept) = std::thread::spawn(move || {
+            let mut engine = engine;
+            let kept = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = engine.shape("too soon", id, None, 2.0);
+            }))
+            .is_err();
+            (engine, kept)
+        })
+        .join()
+        .expect("the thread hands the engine back");
+        assert!(kept, "unreleased, it stays the preparing thread's");
+        engine.release();
+        let mut engine = std::thread::spawn(move || {
+            let mut engine = engine;
+            let _ = engine.shape("first frame", id, None, 2.0);
+            engine.prewarm_glyphs(1.5, &mut Vec::new());
+            engine
+        })
+        .join()
+        .expect("the thread that uses a released engine owns it");
+        let back = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = engine.shape("again here", id, None, 2.0);
+        }));
+        assert!(back.is_err(), "the preparing thread no longer owns it");
+    }
+
+    /// The glyph prewarm gives each printable ASCII glyph of each declared
+    /// style at the scale once, and a second call or a second style's
+    /// shared glyphs add none; another scale gives other keys.
+    #[test]
+    fn the_glyph_prewarm_keys_each_glyph_once() {
+        let library = library();
+        let mut declared = DeclaredStyles::new();
+        for style in four_styles() {
+            declared.declare(&style);
+        }
+        let (mut engine, _) = TextEngine::prepared(&library, &declared);
+        let mut keys = Vec::new();
+        engine.prewarm_glyphs(2.0, &mut keys);
+        let distinct: FxHashSet<GlyphKey> = keys.iter().copied().collect();
+        assert_eq!(distinct.len(), keys.len(), "each key once");
+        let ascii = PRINTABLE_ASCII.chars().count();
+        assert_eq!(ascii, 95);
+        assert!(
+            keys.len() > ascii && keys.len() <= ascii * declared.styles().len(),
+            "{} keys",
+            keys.len()
+        );
+        let held = keys.len();
+        engine.prewarm_glyphs(2.0, &mut keys);
+        assert_eq!(keys.len(), held, "a second call adds nothing");
+        engine.prewarm_glyphs(1.0, &mut keys);
+        assert!(keys.len() > held, "another scale, other keys");
+        // A fifth style that differs only in colour is its own style with
+        // the first one's glyphs: it adds no key.
+        let red = declared.declare(&four_styles()[0].color(Color::RED));
+        assert_eq!(red.index(), 4);
+        let (mut five, _) = TextEngine::prepared(&library, &declared);
+        let mut shared = Vec::new();
+        five.prewarm_glyphs(2.0, &mut shared);
+        assert_eq!(
+            shared.len(),
+            held,
+            "a second style's shared glyphs add none"
+        );
+        let (mut bare, _) = TextEngine::prepared(&library, &DeclaredStyles::new());
+        let mut none = Vec::new();
+        bare.prewarm_glyphs(2.0, &mut none);
+        assert!(none.is_empty(), "no style, no key");
+    }
+
+    /// At the limit, `declare` panics before it adds the style, so the
+    /// styles stay as they were and every one keeps its id.
+    #[test]
+    fn declaring_past_the_limit_leaves_the_styles_as_they_were() {
+        let limit = u16::MAX as usize + 1;
+        let mut declared = DeclaredStyles {
+            styles: vec![TextStyle::default(); limit],
+        };
+        assert_eq!(declared.ids().len(), limit);
+        assert_eq!(declared.ids().last().map(StyleId::index), Some(limit - 1));
+        let past = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            declared.declare(&TextStyle::default().bold())
+        }));
+        assert!(past.is_err(), "past the limit");
+        assert_eq!(declared.styles().len(), limit, "nothing added");
+        assert_eq!(declared.declare(&TextStyle::default()).index(), 0);
+    }
+
+    /// An engine with no declared style still checks its owner in the
+    /// glyph prewarm (debug builds).
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_glyph_prewarm_checks_the_owner_with_no_declared_style() {
+        let library = library();
+        let (mut bare, _) = TextEngine::prepared(&library, &DeclaredStyles::new());
+        bare.prewarm_glyphs(2.0, &mut Vec::new());
+        let used = std::thread::spawn(move || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                bare.prewarm_glyphs(2.0, &mut Vec::new());
+            }))
+            .is_err()
+        })
+        .join()
+        .expect("the thread returns");
+        assert!(used, "a second thread's use stops");
     }
 }

@@ -102,6 +102,7 @@ mod measure;
 mod memo;
 mod reconcile;
 mod state;
+mod text;
 
 use std::any::Any;
 use std::cmp::Reverse;
@@ -128,6 +129,7 @@ pub use reconcile::{AlwaysRebuild, Kids};
 #[doc(hidden)]
 pub use state::__state;
 pub use state::{State, StateCx, StateId, Tracked, Untracked};
+pub use text::TextConfig;
 
 use crate::cells::{CellId, Changes, Rows};
 use crate::inbox::{Budget, Inbox};
@@ -207,7 +209,7 @@ pub const PROPS: u8 = 4;
 pub const SEMANTICS: u8 = 5;
 
 /// A window's settings.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Config {
     /// Off-thread cells (and inboxes) the window's change set holds at
     /// once: its `Changes` capacity, which a full set's panic names.
@@ -233,6 +235,10 @@ pub struct Config {
     /// of a memo costs its compute). The compare is `PartialEq`, so a
     /// value unequal to itself (a NaN) stops it too.
     pub recheck_memos: bool,
+    /// The fonts and declared styles of the window's text engine, built
+    /// and prewarmed in [`Phases::new`] ([`Phases::text`]); `None`, no
+    /// engine.
+    pub text: Option<TextConfig>,
 }
 
 impl Default for Config {
@@ -245,6 +251,7 @@ impl Default for Config {
             strict_phase_writes: true,
             hit_index: HitIndex::DEFAULT,
             recheck_memos: false,
+            text: None,
         }
     }
 }
@@ -1038,6 +1045,9 @@ pub struct Phases {
     visits: Visits,
     root: NodeId,
     input: dispatch::InputState,
+    /// The text engine, when [`Config::text`] is set: boxed, as an engine
+    /// is large and `Phases` moves whole.
+    text: Option<Box<text::WindowText>>,
 }
 
 impl Phases {
@@ -1083,6 +1093,10 @@ impl Phases {
                 Box::new(root),
             )
             .expect("an empty table mounts a root");
+        let text = config
+            .text
+            .as_ref()
+            .map(|text| Box::new(text::WindowText::new(text)));
         Self {
             rows: Rows::new(&changes),
             tree,
@@ -1107,6 +1121,7 @@ impl Phases {
             visits: Visits::ZERO,
             root,
             input: dispatch::InputState::new(),
+            text,
             config,
         }
     }

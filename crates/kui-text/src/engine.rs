@@ -47,11 +47,21 @@ use crate::{PositionedGlyph, ShapedText, TextBuffer, TextCounters, TextKey};
 const SHAPE_CACHE_CAPACITY: usize = 10_000;
 
 /// A style registered with one engine ([`TextEngine::style`]): a dense
-/// index into that engine's style table, meaningless to any other engine.
+/// index into that engine's style table.
+///
+/// It is meaningless to any other engine, except that every engine
+/// prepared from one declaration ([`TextEngine::prepared`]) gives each
+/// declared style the id
+/// [`DeclaredStyles::declare`](crate::DeclaredStyles::declare) returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StyleId(u16);
 
 impl StyleId {
+    /// The id at `index` in a style table.
+    pub(crate) const fn at(index: u16) -> Self {
+        Self(index)
+    }
+
     /// The index into the engine's style table.
     #[must_use]
     pub const fn index(self) -> usize {
@@ -199,6 +209,20 @@ impl DebugOwner {
             );
         }
     }
+
+    /// Whether a thread has used the engine (always `false` in a release
+    /// build, which keeps no owner).
+    #[cfg(test)]
+    const fn owned(&self) -> bool {
+        #[cfg(debug_assertions)]
+        {
+            self.thread.is_some()
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            false
+        }
+    }
 }
 
 /// An owned text engine: fonts, styles and shapes for one thread, with no
@@ -226,6 +250,9 @@ pub struct TextEngine {
     /// Whether [`Self::prewarm`] has run: from then on, a scan inside a
     /// shape is an undeclared style's.
     prewarmed: bool,
+    /// How many styles [`Self::prepared`] registered first: the declared
+    /// styles are ids `0..declared`.
+    pub(crate) declared: u32,
     undeclared_scans: u32,
     /// Lookups of a style id past the table ([`Self::unknown_styles`]).
     /// A `Cell`: the engine is not `Sync`, and `&self` lookups count too.
@@ -261,6 +288,7 @@ impl TextEngine {
             faces_changed: false,
             library_generation: library.generation(),
             prewarmed: false,
+            declared: 0,
             undeclared_scans: 0,
             unknown_styles: Cell::new(0),
             wrapping_numeric_styles: 0,
@@ -547,6 +575,35 @@ impl TextEngine {
     /// From now on, a scan inside a shape is an undeclared style's.
     pub(crate) fn mark_prewarmed(&mut self) {
         self.prewarmed = true;
+    }
+
+    /// Hand the engine to another thread: forget the thread that used it,
+    /// so the next thread to use it owns it (debug builds; a release build
+    /// keeps no owner). `&mut self` proves no other reference exists. Call
+    /// it only where the calling thread will not use the engine again, as
+    /// a window's engine moves from the thread that built the window to
+    /// the thread that runs its frames.
+    pub fn release(&mut self) {
+        self.owner = DebugOwner::default();
+    }
+
+    /// The debug owner check every use of the engine makes (no-op in a
+    /// release build).
+    pub(crate) fn check_owner(&mut self) {
+        self.owner.check();
+    }
+
+    /// Whether a thread has used the engine since it was built or last
+    /// released (debug builds; `false` in release).
+    #[cfg(test)]
+    pub(crate) const fn owned(&self) -> bool {
+        self.owner.owned()
+    }
+
+    /// The declared styles [`Self::prepared`] registered: ids
+    /// `0..declared`.
+    pub(crate) fn declared_ids(&self) -> impl ExactSizeIterator<Item = StyleId> + use<> {
+        (0..self.declared).map(|index| StyleId::at(index as u16))
     }
 
     /// Caret x offsets of `text` at each grapheme boundary, start and end
