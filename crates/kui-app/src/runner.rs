@@ -178,6 +178,19 @@ where
     .map_err(|error| RunError::NoAdapter(NoAdapter::NotFound(error.to_string())))?;
     let shared = DeviceShared::from_adapter(&adapter, &DeviceOptions::default())
         .map_err(RunError::NoAdapter)?;
+    // The upload route keys on the backend (Metal), while the recorded rule
+    // is to route by memory model, changed once a discrete GPU can be
+    // measured. The device type gives the memory model (on Metal,
+    // integrated means unified memory), so a discrete GPU on the mapped
+    // route shows here.
+    let info = shared.adapter_info();
+    tracing::info!(
+        adapter = %info.name,
+        backend = ?info.backend,
+        device_type = ?info.device_type,
+        route = shared.route().name(),
+        "GPU device ready"
+    );
     let event_loop = EventLoop::<Notice>::with_user_event()
         .build()
         .map_err(|error| RunError::EventLoop(error.to_string()))?;

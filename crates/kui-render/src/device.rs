@@ -225,6 +225,7 @@ impl std::fmt::Debug for DeviceShared {
         f.debug_struct("DeviceShared")
             .field("adapter", &self.info.name)
             .field("backend", &self.info.backend)
+            .field("device_type", &self.info.device_type)
             .field("route", &self.route)
             .finish_non_exhaustive()
     }
@@ -276,6 +277,12 @@ impl DeviceShared {
         let lost = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&lost);
         device.set_device_lost_callback(move |_, _| flag.store(true, Ordering::Release));
+        // The rule is to route by memory model, not by backend name: mapped
+        // slabs suit unified memory. Keying on Metal gives the same answer on
+        // Apple silicon, but a discrete Metal GPU takes the mapped route too
+        // and reads its slabs from shared memory over the bus. That changes
+        // only once a discrete GPU can be measured; the adapter's device
+        // type is logged beside the route at start-up so one can be seen.
         let mappable = device
             .features()
             .contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
