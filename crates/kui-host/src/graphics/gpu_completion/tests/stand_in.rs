@@ -12,16 +12,16 @@
 //! Each test has a control that does overlap the frame, which shows that
 //! the comparison sees an early end where there is one: an empty sentinel
 //! on a second queue, and a copy on the frame's own queue of a buffer the
-//! frame does not write. Measured headless on an M4 Pro (two probe runs,
-//! 40 frames each):
+//! frame does not write. Measured headless on an M4 Pro, 40 frames a
+//! run, over three runs:
 //!
-//! - the ring's empty sentinel ended 57 to 138 µs after its frame (median
-//!   69 and 81 µs) and never before it. It runs no GPU work, so its end is
+//! - the ring's empty sentinel ended 57 to 192 µs after its frame (median
+//!   69 to 83 µs) and never before it. It runs no GPU work, so its end is
 //!   not a GPU time: Metal stamps it when it retires the buffer after the
 //!   frame's. Metal does not promise that order;
 //! - with the sync word, the copy started 0.5 to 1.2 µs after its frame's
 //!   end (two frames of 80 later, by 0.3 and 0.7 ms) and ended a median 7.6
-//!   and 8.3 µs after it, never before;
+//!   to 8.3 µs after it (at most 21 µs), never before;
 //! - the copy of an unrelated buffer ran while the frame did on 39 of 40
 //!   frames, ending a median 0.6 ms before it: the sync word's order comes
 //!   from the word, not from the queue;
@@ -30,12 +30,17 @@
 //!   does not order buffers across queues, so the ring commits on wgpu's.
 //!
 //! The sync word costs the frame thread a blit encoder per frame. On a
-//! quiet machine (F-249's headless probe, 12,000 frames a ring, release
+//! quiet machine (a headless timing probe, 12,000 frames a ring, release
 //! build) the ring's part after the submit took 4.75 µs at the median and
 //! 22.2 µs at the 99th percentile with the word, against 0.83 and 3.0 µs
-//! for an empty sentinel; the 22 µs median first measured here came from
-//! a loaded machine. The tests print both rings' costs; the floor's
-//! `gpu-band` step records them.
+//! for an empty sentinel; a loaded machine read about 22 µs at the
+//! median. The tests print both rings' costs; the floor's `gpu-band` step
+//! records them.
+//!
+//! Every reading must be a time: a buffer's `GPUEndTime` reads 0 before
+//! its completion reaches the CPU, and a frame that read 0 would make any
+//! sentinel look late. [`run`] refuses such a reading, and a frame shorter
+//! than [`MIN_FRAME_NS`].
 
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
@@ -65,6 +70,12 @@ const CONTROL_EARLY: usize = FRAMES / 4 + 1;
 /// The longest any one buffer may take.
 const WAIT: Duration = Duration::from_secs(5);
 
+/// The least median GPU span of the stand-in frame, ns: shorter, and the
+/// controls' overlap and the sentinel's order prove little. The frame's
+/// span follows the GPU's clock: about 1.2 ms on a quiet M4 Pro, 0.29 ms
+/// with other GPU work keeping the clock high.
+const MIN_FRAME_NS: u64 = 100_000;
+
 /// The sync draw, as the frame's last pass would make it: a full-screen
 /// triangle scissored to one pixel, whose fragment stores this frame's
 /// value to the word.
@@ -88,10 +99,10 @@ type Mtl<T> = Retained<ProtocolObject<T>>;
 /// What follows each stand-in frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Arm {
-    /// The ring's empty sentinel, on wgpu's queue (F-11 arm a).
+    /// The ring's empty sentinel, on wgpu's queue.
     Empty,
     /// The ring's sentinel with the sync word, on wgpu's queue; the frame's
-    /// last pass writes the word (F-11 arm c).
+    /// last pass writes the word.
     SyncWord,
     /// Control: an empty buffer on a second queue.
     EmptyElsewhere,
@@ -301,7 +312,11 @@ fn run(arm: Arm) -> Option<Vec<Reading>> {
     let (device, queue) = match metal_device() {
         Ok(pair) => pair,
         Err(reason) => {
-            eprintln!("gpu_completion stand-in test skipped: {reason}");
+            assert!(
+                std::env::var_os("KUI_SKIP_METAL_TESTS").is_some_and(|skip| skip == "1"),
+                "{reason}: set KUI_SKIP_METAL_TESTS=1 to skip the stand-in tests"
+            );
+            println!("SKIPPED gpu_completion stand-in test: {reason}");
             return None;
         }
     };
@@ -400,7 +415,30 @@ fn run(arm: Arm) -> Option<Vec<Reading>> {
             timeout: Some(WAIT),
         })
         .expect("the frames complete");
+    assert_times(arm, &readings);
     Some(readings)
+}
+
+/// Assert that every reading is a time: each frame started and ended (a
+/// non-zero start, an end after it), each sentinel ended, and the frame's
+/// median span is at least [`MIN_FRAME_NS`].
+fn assert_times(arm: Arm, readings: &[Reading]) {
+    for (frame, reading) in readings.iter().enumerate() {
+        assert!(
+            reading.frame.0 > 0 && reading.frame.1 > reading.frame.0 && reading.sentinel.1 > 0,
+            "{arm:?} frame {frame}: a GPU time read 0 or backwards: {reading:?}"
+        );
+    }
+    let mut spans: Vec<u64> = readings
+        .iter()
+        .map(|reading| reading.frame.1 - reading.frame.0)
+        .collect();
+    spans.sort_unstable();
+    let median = spans[spans.len() / 2];
+    assert!(
+        median >= MIN_FRAME_NS,
+        "{arm:?}: the stand-in frame's median GPU span is {median} ns, under {MIN_FRAME_NS}"
+    );
 }
 
 /// The arm's line, printed for the floor's record: early frames, the
@@ -435,8 +473,8 @@ fn assert_control_overlaps(control: Arm, readings: &[Reading]) {
     );
 }
 
-/// F-11 arm (a), headless: the ring's empty sentinel never ends before its
-/// frame's own GPU end, while an empty buffer on a second queue does (the
+/// Headless: the ring's empty sentinel never ends before its frame's own
+/// GPU end, while an empty buffer on a second queue does (the
 /// control). The empty sentinel runs no GPU work: Metal stamps it when it
 /// retires it, after the frame (see the module's measurements). Metal does
 /// not promise that order, so this test is the alarm if it changes.
@@ -464,7 +502,7 @@ fn the_empty_sentinel_ends_after_its_frames_own_gpu_end() {
     );
 }
 
-/// F-11 arm (c), headless: with the sync word, the ring's sentinel copies
+/// Headless: with the sync word, the ring's sentinel copies
 /// what the frame's last pass wrote on every frame, and never ends before
 /// the frame; a copy on the same queue of a buffer the frame does not write
 /// (the control) ends before it. So the order comes from the word: Metal's
