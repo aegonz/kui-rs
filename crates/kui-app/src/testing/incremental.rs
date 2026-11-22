@@ -45,11 +45,16 @@
 //!   phase local 0, and the extra state's, over its locals, freed with it
 //!   on a swap. Each is coarse (a value mod 2 or 3), so an input's change
 //!   often recomputes it equal: its readers then do not run. The world's
-//!   memos take their inputs at the frame's start but the last, whose
-//!   phase local changes at most once a frame (it has one writer), so the
-//!   model names a memo's runs from its value then and at the write. The
-//!   live window rechecks every memo it validates clean
-//!   (`Config::recheck_memos`);
+//!   memos take their inputs at the frame's start but the last, over
+//!   phase local 0, so the model names a memo's runs from its value then
+//!   and at each lane boundary. That holds while the last memo changes at
+//!   most once a frame: its writer can run twice in a frame (a Measure
+//!   writer in two layout rounds, a builder's two Builds), and if the memo
+//!   went back to its first value, kui-core's readers would find it equal
+//!   to what they last saw and skip what the model ran. A second change in
+//!   a frame therefore fails the run as the model's limit (`Premise`), not
+//!   as kui-core's fault; the gate's seed never makes one. The live window
+//!   rechecks every memo it validates clean (`Config::recheck_memos`);
 //! - layout: each root lays out as a `kui_core::layout::Flex` row, its
 //!   cross alignment and gap from its kind, its main alignment from its
 //!   Place reads, and each child's flex factor from the child's parent
@@ -1519,6 +1524,9 @@ pub struct Reference {
     /// Each world memo's value as its readers last saw it: a memo whose
     /// value differs from it now has its readers run.
     memo_seen: [u64; MEMOS],
+    /// The last world memo's changes this frame: a second breaks the
+    /// model's premise (`Premise`).
+    last_memo_changes: u8,
     /// Each inbox's events, waiting for an ingest.
     events: [VecDeque<(u8, u64)>; INBOXES],
     /// The inbox that went first in the last ingest with both due.
@@ -1906,6 +1914,7 @@ impl Reference {
     /// lays the offsets out first. Returns the (key, lane) pairs that ran.
     fn frame(&mut self) -> BTreeSet<(Key, u8)> {
         self.ingest();
+        self.last_memo_changes = 0;
         let mut due = std::mem::take(&mut self.due);
         due.append(&mut self.deferred);
         due.extend(
@@ -2110,6 +2119,9 @@ impl Reference {
             let value = self.values.memo(memo);
             if std::mem::replace(&mut self.memo_seen[memo as usize], value) != value {
                 readers.extend(self.readers(Src::Memo(memo)));
+                if usize::from(memo) == MEMOS - 1 {
+                    self.last_memo_changes = self.last_memo_changes.saturating_add(1);
+                }
             }
         }
         readers
@@ -4156,6 +4168,10 @@ pub enum Check {
     Fresh,
     /// A probe point's hit target differs from the model's.
     Hits,
+    /// The model's premise broke: the last world memo changed twice in a
+    /// frame, which its memo boundary does not follow (a limit of the
+    /// model, not a fault of kui-core).
+    Premise,
 }
 
 /// A run's shape.
@@ -4389,13 +4405,25 @@ pub fn check_with_shared(
 }
 
 /// The step's dry runs, rounds and capped rounds against the runner
-/// model's (`Lanes`), its faults (`Layout`), and their tallies.
+/// model's (`Lanes`), its faults (`Layout`), its premise (`Premise`), and
+/// their tallies.
 fn check_runner(
     reference: &mut Reference,
     visits: Visits,
     summary: &mut Summary,
     failures: &mut Vec<(Check, String)>,
 ) {
+    if reference.last_memo_changes > 1 {
+        failures.push((
+            Check::Premise,
+            format!(
+                "memo {} changed {} times in a frame: the model's memo boundary follows one \
+                 change a frame (a limit of the model)",
+                MEMOS - 1,
+                reference.last_memo_changes
+            ),
+        ));
+    }
     let counts = (visits.dry_runs(), visits.rounds(), visits.round_caps());
     let model = (
         reference.runner.dry_runs,
