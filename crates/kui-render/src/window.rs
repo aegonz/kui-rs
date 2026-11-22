@@ -365,6 +365,10 @@ pub struct FrameReport {
     /// ring's write and the passes' recording (not the uploads, the staged
     /// copies or the submit). Only with the `metrics` feature; 0 without.
     pub encode_ns: u64,
+    /// Nanoseconds of the submit: the command buffer finished and handed
+    /// to the queue with the staged copies'. Only with the `metrics`
+    /// feature; 0 without, and on a frame that submits nothing.
+    pub submit_ns: u64,
 }
 
 /// Every counter of a window, cumulative.
@@ -560,8 +564,17 @@ impl std::fmt::Debug for WindowRenderer {
 
 impl WindowRenderer {
     /// A window on `shared` with the capacities of `config`.
-    pub fn new(shared: &Arc<DeviceShared>, config: WindowConfig) -> Self {
+    pub fn new(shared: &Arc<DeviceShared>, mut config: WindowConfig) -> Self {
         let _own = AllocRegion::Own.enter();
+        // The clear colour at f32 once: a full redraw's clear and a damaged
+        // rect's fill (the globals) then start from the same value.
+        let clear = config.clear;
+        config.clear = wgpu::Color {
+            r: f64::from(clear.r as f32),
+            g: f64::from(clear.g as f32),
+            b: f64::from(clear.b as f32),
+            a: f64::from(clear.a as f32),
+        };
         let device = shared.device();
         let storage = wgpu::BufferUsages::STORAGE;
         // A kind's slab is the source of its growth's copy.
@@ -886,7 +899,7 @@ impl WindowRenderer {
         }
     }
 
-    /// The most rects a frame's damage keeps (8 by default, at most 64):
+    /// The most rects a frame's damage keeps (16 by default, at most 64):
     /// past them boxes join the rect they add least area to. For tests and
     /// the bench's measurement of the cap.
     #[cfg(any(feature = "testing", feature = "metrics"))]
@@ -901,8 +914,10 @@ impl WindowRenderer {
         self.encoder.set_damage_room(slots);
     }
 
-    /// The damaged rects of the last frame [`Self::render`] drew damaged,
-    /// each `x0, y0, x1, y1` in device pixels (half open).
+    /// The damaged rects the last [`Self::render`] gathered, each
+    /// `x0, y0, x1, y1` in device pixels (half open): the rects it drew, or,
+    /// for a frame it then redrew whole (too large, a list past its
+    /// reservation), those it had gathered when it gave up.
     pub fn damage_rects(&self) -> &[[u32; 4]] {
         self.encoder.damage_rects()
     }
@@ -940,6 +955,14 @@ impl WindowRenderer {
     /// the clear colour and drawn again ([`Outcome::Damaged`]); else
     /// everything is ([`Outcome::Full`]). The picture is the same as
     /// [`Self::render_full`]'s, pixel for pixel.
+    ///
+    /// The picture is this window's last frame into `target` at its size:
+    /// nothing else may draw into `target` between two calls, or the next
+    /// frame draws only what this window changed over what the other
+    /// drew. A frame that draws nothing because the device is lost or a
+    /// resync is awaited says so in [`FrameReport::device_lost`] and
+    /// [`FrameReport::awaiting_resync`], which come before its `outcome`
+    /// (left [`Outcome::Full`]).
     pub fn render(&mut self, target: &RetainedTarget) -> FrameReport {
         self.draw(target, |_| {}, PassTiming::Own, || {}, Draw::Damaged)
             .0
@@ -1016,6 +1039,7 @@ impl WindowRenderer {
             report.awaiting_resync = !self.lost;
             self.picture = None;
             self.store.set_noting(false);
+            self.rows.set_noting(false);
             return (report, None);
         }
         let picture = (target.id, target.size());
@@ -1082,7 +1106,13 @@ impl WindowRenderer {
         report.instances = recorded.instances;
         report.effect_barriers = recorded.barriers;
         before_submit();
+        #[cfg(feature = "metrics")]
+        let start = std::time::Instant::now();
         let index = uploader.submit_frame(shared, encoder);
+        #[cfg(feature = "metrics")]
+        {
+            report.submit_ns = start.elapsed().as_nanos() as u64;
+        }
         if let Outcome::Damaged(_) = report.outcome {
             lists.count_partial();
         }
@@ -1090,6 +1120,7 @@ impl WindowRenderer {
         rows.drawn();
         // Damage notes are taken while there is a picture to damage.
         store.set_noting(how == Draw::Damaged);
+        rows.set_noting(how == Draw::Damaged);
         self.picture = (how == Draw::Damaged).then_some(picture);
         self.whole_next = false;
         self.frame += 1;

@@ -11,7 +11,7 @@ use kui_records::{
     DeltaFlags, EffectRec, FrameDelta, Layer, LineCap, LineRec, Paint, PaletteEntry, PropId,
     QuadRec, RowIndex, RowKind, RowLocal, SegmentHeader, SegmentId, flags,
 };
-use kui_render::{Outcome, RetainedTarget, WindowConfig, WindowRenderer};
+use kui_render::{EncodeMode, FrameReport, Outcome, RetainedTarget, WindowConfig, WindowRenderer};
 use kui_types::Color;
 
 /// Wide enough that a moved viewport (100 × 80) is under a fifth of it:
@@ -230,17 +230,28 @@ impl Scene {
             scene.refill(rng, index);
         }
         for cell in 0..GRID {
-            scene.segments[SEGMENTS + cell] = vec![Stretch::Quads(vec![scene.cell(rng, cell)])];
+            scene.segments[SEGMENTS + cell] = Self::cell(rng, cell);
             scene.keys[SEGMENTS + cell] = 2000 + cell as u64;
         }
         scene
     }
 
     /// Grid cell `cell`: a 7-unit quad on a 6 × 4 grid of 8-unit cells, in
-    /// the grid container.
-    fn cell(&self, rng: &mut Rng, cell: usize) -> QuadRec {
+    /// the grid container, crossed by a line 4 device pixels wide (its
+    /// half-width is in its pad, which a zoom of the container resizes).
+    fn cell(rng: &mut Rng, cell: usize) -> Vec<Stretch> {
         let (x, y) = ((cell % 6) as f32 * 8.0, (cell / 6) as f32 * 8.0);
-        QuadRec::new([x, y, x + 7.0, y + 7.0], paint(rng), row_index(GRID_ROW))
+        let quad = QuadRec::new([x, y, x + 7.0, y + 7.0], paint(rng), row_index(GRID_ROW));
+        let line = LineRec::new(
+            [x, y + 3.5],
+            [x + 7.0, y + 3.5],
+            4.0,
+            paint(rng),
+            row_index(GRID_ROW),
+        )
+        .with_cap(LineCap::Butt)
+        .with_common_flags(flags::PIXEL_FIXED);
+        vec![Stretch::Quads(vec![quad]), Stretch::Lines(vec![line])]
     }
 
     fn id(&self, index: usize) -> SegmentId {
@@ -323,6 +334,22 @@ impl Scene {
         }
     }
 
+    /// Zoom the grid's container to a scale of 0.5 to 2 about a random
+    /// point of the target (often outside the grid), its offset kept on
+    /// the target.
+    fn zoom_grid(&mut self, rng: &mut Rng) {
+        let grid = &mut self.rows[GRID_ROW as usize];
+        let [[scale, _], _, [x, y]] = grid.affine;
+        let to = 0.5 + rng.unit() * 1.5;
+        let by = to / scale;
+        let [ax, ay] = [rng.unit() * WIDTH as f32, rng.unit() * HEIGHT as f32];
+        let [x, y] = [
+            (ax + by * (x - ax)).clamp(-20.0, WIDTH as f32 - 20.0),
+            (ay + by * (y - ay)).clamp(-20.0, HEIGHT as f32 - 20.0),
+        ];
+        grid.affine = [[to, 0.0], [0.0, to], [x, y]];
+    }
+
     /// One frame's random edits into `delta`; what it was, for the tally.
     fn edit(&mut self, rng: &mut Rng, delta: &mut FrameDelta) -> Op {
         let index = rng.below(SEGMENTS as u64) as usize;
@@ -338,7 +365,8 @@ impl Scene {
             650..=769 => Op::MoveRow,
             770..=799 => Op::Rover,
             800..=899 => Op::Cell,
-            900..=949 => Op::MoveGrid,
+            900..=924 => Op::MoveGrid,
+            925..=949 => Op::ZoomGrid,
             _ => Op::MoveAndReshape,
         };
         match op {
@@ -394,11 +422,15 @@ impl Scene {
             }
             Op::Cell => {
                 let cell = rng.below(GRID as u64) as usize;
-                self.segments[SEGMENTS + cell] = vec![Stretch::Quads(vec![self.cell(rng, cell)])];
+                self.segments[SEGMENTS + cell] = Self::cell(rng, cell);
                 self.write(delta, SEGMENTS + cell);
             }
             Op::MoveGrid => {
                 self.move_row(rng, GRID_ROW as usize);
+                self.write_row(delta, GRID_ROW as usize);
+            }
+            Op::ZoomGrid => {
+                self.zoom_grid(rng);
                 self.write_row(delta, GRID_ROW as usize);
             }
             Op::MoveAndReshape => {
@@ -430,6 +462,7 @@ enum Op {
     Rover,
     Cell,
     MoveGrid,
+    ZoomGrid,
     MoveAndReshape,
 }
 
@@ -464,8 +497,10 @@ fn frames() -> u32 {
 /// 1 to 8 frames, when the two targets must hold the same bytes. The ops:
 /// segments repainted (same shape), reshaped, refilled, removed and
 /// reordered; scrolls, viewport boxes, pans and opacities; a row that
-/// changes its parent and kind; a container of 24 cells ticked and moved
-/// (its hull); moves and reshapes in one frame; effect barriers with
+/// changes its parent and kind; a container of 24 cells (each a quad and a
+/// line of a device width) ticked, moved (its hull) and zoomed about a
+/// point (zoomed in, its runs: the hull's pads would fall short); moves
+/// and reshapes in one frame; effect barriers with
 /// translucent runs after them; runs that draw directly; two applies per
 /// render now and then; idle frames (nothing submitted); now and then a
 /// second target (redrawn whole); frames staged behind a busy GPU; and,
@@ -586,9 +621,16 @@ fn damage_equals_full_redraw_from(seed: u64, frames: u32) {
         counters.encode.effect_barriers, counters.upload.frames_staged
     );
     assert_eq!(idle_identical, idle_frames, "an idle frame submits nothing");
+    // The scene keeps the test on the damage path: at least 3 frames in 5
+    // drawn in rects, fewer than 1 in 5 redrawn whole (2026-11-21: about
+    // 64 % and 12 %).
     assert!(
-        stats.partial_frames * 2 > u64::from(frames),
+        stats.partial_frames * 5 >= u64::from(frames) * 3,
         "most frames draw damaged rects only: {stats:?}"
+    );
+    assert!(
+        stats.full_frames * 5 < u64::from(frames),
+        "few frames are redrawn whole: {stats:?}"
     );
     assert!(stats.identical_frames > 0 && counters.encode.effect_barriers > 0);
     // Read back every frame, the GPU never runs behind.
@@ -629,16 +671,46 @@ fn one_quad(index: u32, rect: [f32; 4]) -> FrameDelta {
 
 /// Segment `index` (generation 0) as one quad at `rect` in `color`.
 fn write_quad(delta: &mut FrameDelta, index: u32, rect: [f32; 4], color: Color) {
-    let header = SegmentHeader {
-        id: SegmentId::new(index, 0).expect("small"),
+    write_quads(
+        delta,
+        index,
+        &[QuadRec::new(rect, Paint::Literal(color), RowIndex::ZERO)],
+    );
+}
+
+/// Segment `index` (generation 0, key `index`) holding `quads`.
+fn write_quads(delta: &mut FrameDelta, index: u32, quads: &[QuadRec]) {
+    let mut segment = delta.begin_segment(header(index));
+    segment.push(quads);
+    segment.finish();
+}
+
+/// Segment `index` (generation 0, key `index`) holding `lines`.
+fn write_lines(delta: &mut FrameDelta, index: u32, lines: &[LineRec]) {
+    let mut segment = delta.begin_segment(header(index));
+    segment.push(lines);
+    segment.finish();
+}
+
+fn header(index: u32) -> SegmentHeader {
+    SegmentHeader {
+        id: segment_id(index),
         layer: Layer::Base,
         root_row: RowIndex::ZERO,
         order_key: u64::from(index),
         clip_group: 0,
-    };
-    let mut segment = delta.begin_segment(header);
-    segment.push(&[QuadRec::new(rect, Paint::Literal(color), RowIndex::ZERO)]);
-    segment.finish();
+    }
+}
+
+fn segment_id(index: u32) -> SegmentId {
+    SegmentId::new(index, 0).expect("small")
+}
+
+/// Rows `0..rows.len()`.
+fn write_rows(delta: &mut FrameDelta, rows: &[RowLocal]) {
+    for (index, local) in rows.iter().enumerate() {
+        delta.write_row(PropId::new(index as u32, 0).expect("small"), *local);
+    }
 }
 
 /// A rect's fill writes what the clear writes: a quad removed leaves its
@@ -790,4 +862,590 @@ fn a_damage_area_overflow_redraws_whole() {
         0
     );
     assert!(overflowed > 0, "the small area overflowed");
+}
+
+/// Two windows fed the same deltas: one drawn with `render`, the reference
+/// redrawn whole with `render_full` when the two are compared.
+struct Pair {
+    damaged: WindowRenderer,
+    reference: WindowRenderer,
+    a: RetainedTarget,
+    b: RetainedTarget,
+}
+
+impl Pair {
+    fn new(config: WindowConfig) -> Self {
+        let shared = common::shared();
+        Self {
+            damaged: WindowRenderer::new(&shared, config),
+            reference: WindowRenderer::new(&shared, config),
+            a: target(),
+            b: target(),
+        }
+    }
+
+    fn apply(&mut self, delta: &FrameDelta) {
+        self.damaged.apply(delta);
+        self.reference.apply(delta);
+    }
+
+    fn render(&mut self) -> FrameReport {
+        self.damaged.render(&self.a)
+    }
+
+    /// The pixels in which the damaged picture differs from a full redraw.
+    fn differing(&mut self) -> usize {
+        let shared = common::shared();
+        self.reference.render_full(&self.b);
+        differing(&self.a.read_pixels(&shared), &self.b.read_pixels(&shared))
+    }
+
+    /// Apply `delta` and render: drawn in rects, holding every pixel of
+    /// `held` (a box that must be drawn again), and equal to a full redraw.
+    fn damaged_holding(&mut self, delta: &FrameDelta, held: [u32; 4], what: &str) {
+        self.apply(delta);
+        let report = self.render();
+        assert!(
+            matches!(report.outcome, Outcome::Damaged(_)),
+            "{what}: {report:?}"
+        );
+        let rects = self.damaged.damage_rects();
+        assert!(
+            holds_every_pixel(rects, held),
+            "{what}: the rects {rects:?} miss part of {held:?}"
+        );
+        assert_eq!(self.differing(), 0, "{what}");
+    }
+}
+
+/// Whether the disjoint `rects` hold every pixel of `b`.
+fn holds_every_pixel(rects: &[[u32; 4]], b: [u32; 4]) -> bool {
+    let inside: u64 = rects
+        .iter()
+        .map(|r| {
+            let w = r[2].min(b[2]).saturating_sub(r[0].max(b[0]));
+            let h = r[3].min(b[3]).saturating_sub(r[1].max(b[1]));
+            u64::from(w) * u64::from(h)
+        })
+        .sum();
+    inside == u64::from(b[2] - b[0]) * u64::from(b[3] - b[1])
+}
+
+const RED: Color = Color::rgba(200, 40, 90, 255);
+const BLUE: Color = Color::rgba(20, 90, 200, 160);
+
+/// Row 0 the root; 1 a scroll under it whose viewport is (10, 10) to
+/// (110, 90); 2 a plain row under the root.
+fn viewport_rows() -> [RowLocal; 3] {
+    let mut scroll = RowLocal::new(row(0), RowKind::Scroll);
+    scroll.params = [10.0, 10.0, 110.0, 90.0];
+    [
+        common::root_row(1.0, 0.0, 0.0),
+        scroll,
+        RowLocal::new(row(0), RowKind::Opacity),
+    ]
+}
+
+fn literal(rect: [f32; 4], color: Color, row: u32) -> QuadRec {
+    QuadRec::new(rect, Paint::Literal(color), row_index(row))
+}
+
+/// A segment removed in the frame its row moves 50 px is cleared where it
+/// was drawn: its old box is taken under the row's old map.
+#[test]
+fn a_segment_removed_as_its_row_moves_is_cleared_where_it_was() {
+    let mut pair = Pair::new(config(CLEAR));
+    let plain = |dx| RowLocal::new(row(0), RowKind::Opacity).with_translation(dx, 20.0);
+    let mut delta = FrameDelta::new();
+    write_rows(&mut delta, &[common::root_row(1.0, 0.0, 0.0), plain(20.0)]);
+    write_quads(&mut delta, 0, &[literal([0.0, 0.0, 30.0, 20.0], RED, 1)]);
+    pair.apply(&delta);
+    assert_eq!(pair.render().outcome, Outcome::Full);
+    delta.reset();
+    delta.write_row(PropId::new(1, 0).expect("small"), plain(70.0));
+    delta.remove_segment(segment_id(0));
+    pair.damaged_holding(&delta, [20, 20, 50, 40], "moved and removed");
+}
+
+/// A segment removed as its clip changes is cleared where it was drawn:
+/// its old box is cut to the row's old clip, not its new one. Its row
+/// moved under a viewport that does not hold it; then a viewport shrunk
+/// off a segment removed in the same frame.
+#[test]
+fn a_segment_removed_as_its_clip_changes_is_cleared_where_it_was() {
+    let rows = viewport_rows();
+    let mut pair = Pair::new(config(CLEAR));
+    let mut delta = FrameDelta::new();
+    write_rows(&mut delta, &rows);
+    write_quads(
+        &mut delta,
+        0,
+        &[literal([150.0, 100.0, 180.0, 130.0], RED, 2)],
+    );
+    write_quads(&mut delta, 1, &[literal([20.0, 20.0, 60.0, 50.0], BLUE, 1)]);
+    pair.apply(&delta);
+    assert_eq!(pair.render().outcome, Outcome::Full);
+    delta.reset();
+    delta.write_row(
+        PropId::new(2, 0).expect("small"),
+        RowLocal::new(row(1), RowKind::Opacity),
+    );
+    delta.remove_segment(segment_id(0));
+    pair.damaged_holding(&delta, [150, 100, 180, 130], "reparented and removed");
+
+    let mut pair = Pair::new(config(CLEAR));
+    delta.reset();
+    write_rows(&mut delta, &rows[..2]);
+    write_quads(&mut delta, 0, &[literal([80.0, 20.0, 100.0, 40.0], RED, 1)]);
+    pair.apply(&delta);
+    assert_eq!(pair.render().outcome, Outcome::Full);
+    let mut shrunk = rows[1];
+    shrunk.params = [10.0, 10.0, 50.0, 90.0];
+    delta.reset();
+    delta.write_row(PropId::new(1, 0).expect("small"), shrunk);
+    delta.remove_segment(segment_id(0));
+    pair.damaged_holding(&delta, [80, 20, 100, 40], "shrunk off and removed");
+}
+
+/// A row moved under a viewport that scrolls in the same frame is cleared
+/// where it was drawn, outside the viewport: the viewport's boxes hold its
+/// new clip, not its old one, so they do not hold the row.
+#[test]
+fn a_row_moved_into_a_scrolling_viewport_is_cleared_where_it_was() {
+    let rows = viewport_rows();
+    let mut pair = Pair::new(config(CLEAR));
+    let mut delta = FrameDelta::new();
+    write_rows(&mut delta, &rows);
+    write_quads(
+        &mut delta,
+        0,
+        &[literal([150.0, 100.0, 180.0, 130.0], RED, 2)],
+    );
+    write_quads(&mut delta, 1, &[literal([20.0, 20.0, 60.0, 50.0], BLUE, 1)]);
+    pair.apply(&delta);
+    assert_eq!(pair.render().outcome, Outcome::Full);
+    delta.reset();
+    delta.write_row(
+        PropId::new(1, 0).expect("small"),
+        rows[1].with_translation(0.0, -6.0),
+    );
+    delta.write_row(
+        PropId::new(2, 0).expect("small"),
+        RowLocal::new(row(1), RowKind::Opacity),
+    );
+    pair.damaged_holding(&delta, [150, 100, 180, 130], "moved into a scroll");
+}
+
+/// A container of more than 16 entries zoomed in 2x about a point outside
+/// them is cleared to the edge of its old picture. Its lines are 8 device
+/// pixels wide: their half-width is in their pads, which, sized at the
+/// container's new pixel, would fall short of the old picture under the
+/// old map, so its groups' hulls cannot stand for its runs. Zoomed out
+/// again (the hulls), the picture is a full redraw's too.
+#[test]
+fn a_container_zoomed_in_is_cleared_to_its_old_pads() {
+    let mut pair = Pair::new(config(CLEAR));
+    let container = |scale: f32, [x, y]: [f32; 2]| {
+        RowLocal::new(row(0), RowKind::Affine).with_affine([[scale, 0.0], [0.0, scale], [x, y]])
+    };
+    let (at, anchor) = ([100.0, 60.0], [40.0f32, 30.0f32]);
+    let mut delta = FrameDelta::new();
+    write_rows(
+        &mut delta,
+        &[common::root_row(1.0, 0.0, 0.0), container(1.0, at)],
+    );
+    for index in 0..20 {
+        let y = 2.0 * index as f32;
+        let line = LineRec::new([0.0, y], [30.0, y], 8.0, Paint::Literal(BLUE), row_index(1))
+            .with_cap(LineCap::Butt)
+            .with_common_flags(flags::PIXEL_FIXED);
+        write_lines(&mut delta, index, &[line]);
+    }
+    pair.apply(&delta);
+    assert_eq!(pair.render().outcome, Outcome::Full);
+    let zoomed = [0, 1].map(|axis| anchor[axis] + 2.0 * (at[axis] - anchor[axis]));
+    delta.reset();
+    delta.write_row(PropId::new(1, 0).expect("small"), container(2.0, zoomed));
+    // The old picture: the lines' ends, 4 px of half-width and 1 of
+    // anti-aliasing past them across, 1 along.
+    pair.damaged_holding(&delta, [99, 55, 131, 103], "zoomed in");
+    delta.reset();
+    delta.write_row(PropId::new(1, 0).expect("small"), container(1.0, at));
+    pair.damaged_holding(&delta, [99, 55, 131, 103], "zoomed out");
+}
+
+/// A frame opens no pass past the last epoch it draws in: a quad repainted
+/// before an effect barrier is drawn in one pass, with no barrier; one
+/// after it takes the second pass.
+#[test]
+fn a_damaged_frame_stops_at_its_last_drawn_epoch() {
+    let mut pair = Pair::new(config(CLEAR));
+    let mut delta = one_quad(0, [20.0, 20.0, 60.0, 50.0]);
+    let mut effect = delta.begin_segment(header(1));
+    effect.push(&[EffectRec::new([0.0, 0.0, 8.0, 8.0], 0, 0, RowIndex::ZERO)]);
+    effect.finish();
+    write_quad(&mut delta, 2, [150.0, 100.0, 190.0, 130.0], BLUE);
+    pair.apply(&delta);
+    assert!(pair.render().effect_barriers > 0);
+    for (index, rect, barriers) in [
+        (0, [20.0, 20.0, 60.0, 50.0], 0),
+        (2, [150.0, 100.0, 190.0, 130.0], 1),
+    ] {
+        delta.reset();
+        write_quad(&mut delta, index, rect, Color::rgba(90, 200, 40, 200));
+        pair.apply(&delta);
+        let report = pair.render();
+        assert!(matches!(report.outcome, Outcome::Damaged(_)), "{report:?}");
+        assert_eq!(report.effect_barriers, barriers, "segment {index}");
+        assert_eq!(pair.differing(), 0);
+    }
+}
+
+/// The linear value of sRGB-encoded `s`.
+fn linear(s: f64) -> f64 {
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// The linear value whose sRGB encoding lies halfway between the 8-bit
+/// steps `k` and `k + 1` (`k` below 255), by the formula: where a clear
+/// and a fill that start from different values could round apart.
+fn srgb_boundary(k: u32) -> f64 {
+    linear((f64::from(k % 255) + 0.5) / 255.0)
+}
+
+/// A rect's fill writes what the clear writes, for every clear colour:
+/// each channel at its 255 sRGB8 midpoints (as f64, which no f32 holds),
+/// alpha at its own, and random colours. Each window clears its target,
+/// then fills the part a removed quad held; every pixel must hold the same
+/// bytes. (On Metal it holds with the clear colour unrounded too: the
+/// rounding to f32 at window creation is a guard, not a fix this GPU
+/// needs.)
+#[test]
+fn a_fill_matches_the_clear_at_the_rounding_midpoints() {
+    let shared = common::shared();
+    let mut rng = Rng(29);
+    let mut clears: Vec<wgpu::Color> = (0..255)
+        .map(|k| wgpu::Color {
+            r: srgb_boundary(k),
+            g: srgb_boundary(k + 85),
+            b: srgb_boundary(k + 170),
+            a: (f64::from(k) + 0.5) / 255.0,
+        })
+        .collect();
+    let mut channel = || f64::from(rng.unit());
+    clears.extend((0..64).map(|_| wgpu::Color {
+        r: channel(),
+        g: channel(),
+        b: channel(),
+        a: channel(),
+    }));
+    let mut apart = Vec::new();
+    for clear in clears {
+        let mut window = WindowRenderer::new(&shared, config(clear));
+        let target = RetainedTarget::new(&shared, 32, 8);
+        window.apply(&one_quad(0, [0.0, 0.0, 12.0, 8.0]));
+        assert_eq!(window.render(&target).outcome, Outcome::Full);
+        let mut delta = FrameDelta::new();
+        delta.remove_segment(segment_id(0));
+        window.apply(&delta);
+        let report = window.render(&target);
+        assert!(matches!(report.outcome, Outcome::Damaged(_)), "{report:?}");
+        let pixels = target.read_pixels(&shared);
+        let cleared = &pixels[pixels.len() - 4..];
+        if pixels.chunks(4).any(|pixel| pixel != cleared) {
+            apart.push(clear);
+        }
+    }
+    assert!(
+        apart.is_empty(),
+        "{} clear colours fill otherwise than they clear, such as {:?}",
+        apart.len(),
+        &apart[..apart.len().min(4)]
+    );
+    // The control: the sweep's values lie at the GPU's own rounding
+    // boundaries, so a clear a 20th of a step below one stores another
+    // byte than one above it. Measured 2026-11-21 on the M4 Pro: 202 of the
+    // 255 steps; below about step 78 the GPU's conversion strays from the
+    // formula by more than that (within its tolerance), so not all do.
+    let mut flipped = 0;
+    for k in 0..255u32 {
+        let [below, above] = [-0.05, 0.05].map(|by| {
+            let clear = wgpu::Color {
+                g: linear((f64::from(k) + 0.5 + by) / 255.0),
+                ..wgpu::Color::BLACK
+            };
+            let mut window = WindowRenderer::new(&shared, config(clear));
+            let target = RetainedTarget::new(&shared, 4, 4);
+            window.render(&target);
+            target.read_pixels(&shared)[..4].to_vec()
+        });
+        flipped += u32::from(below != above);
+    }
+    assert!(
+        flipped >= 190,
+        "{flipped} of 255 steps flip at the sweep's values"
+    );
+}
+
+/// A window with room for the reservations' tests: 2048 segments, 64 rows.
+fn roomy() -> WindowConfig {
+    WindowConfig {
+        max_segments: 2048,
+        max_rows: 64,
+        ..config(CLEAR)
+    }
+}
+
+/// `count` segments from `first`, each a 1 × 1 quad on a 20-wide grid of
+/// pixels from `at`, in `color`.
+fn dots(delta: &mut FrameDelta, first: u32, count: u32, at: [f32; 2], color: Color) {
+    for index in 0..count {
+        let [x, y] = [at[0] + (index % 20) as f32, at[1] + (index / 20) as f32];
+        write_quad(delta, first + index, [x, y, x + 1.0, y + 1.0], color);
+    }
+}
+
+/// Apply `delta` and render: redrawn whole and equal to a full redraw,
+/// counted an overflow (`overflow`) or not.
+fn expect_full(pair: &mut Pair, delta: &FrameDelta, overflow: bool, what: &str) {
+    let before = pair.damaged.counters().damage;
+    pair.apply(delta);
+    let report = pair.render();
+    let after = pair.damaged.counters().damage;
+    assert_eq!(report.outcome, Outcome::Full, "{what}: {report:?}");
+    assert_eq!(after.full_frames, before.full_frames + 1, "{what}");
+    assert_eq!(
+        after.overflows,
+        before.overflows + u64::from(overflow),
+        "{what}"
+    );
+    assert_eq!(after.large, before.large, "{what}: not for its area");
+    assert_eq!(pair.differing(), 0, "{what}");
+}
+
+/// More segments written in a frame than the store's notes hold (1024) is
+/// a full redraw, counted; 1000 are not. The segments are off the target,
+/// so the frame just inside draws nothing.
+#[test]
+fn notes_past_their_reservation_redraw_whole() {
+    let mut pair = Pair::new(roomy());
+    let mut delta = one_quad(2000, [20.0, 20.0, 60.0, 50.0]);
+    dots(&mut delta, 0, 1100, [400.0, 300.0], RED);
+    pair.apply(&delta);
+    assert_eq!(pair.render().outcome, Outcome::Full);
+    delta.reset();
+    dots(&mut delta, 0, 1000, [400.0, 300.0], BLUE);
+    pair.apply(&delta);
+    assert_eq!(pair.render().outcome, Outcome::IdenticalComposite);
+    delta.reset();
+    dots(&mut delta, 0, 1100, [400.0, 300.0], RED);
+    expect_full(&mut pair, &delta, true, "1100 notes");
+}
+
+/// More boxes in a frame than 256 is a full redraw, counted; 250 are
+/// drawn in rects.
+#[test]
+fn boxes_past_their_reservation_redraw_whole() {
+    let mut pair = Pair::new(roomy());
+    let mut delta = FrameDelta::new();
+    delta.write_row(common::root_prop(), common::root_row(1.0, 0.0, 0.0));
+    dots(&mut delta, 0, 300, [20.0, 20.0], RED);
+    pair.apply(&delta);
+    assert_eq!(pair.render().outcome, Outcome::Full);
+    delta.reset();
+    dots(&mut delta, 0, 250, [20.0, 20.0], BLUE);
+    pair.damaged_holding(&delta, [20, 20, 40, 32], "250 boxes");
+    delta.reset();
+    dots(&mut delta, 0, 300, [20.0, 20.0], RED);
+    expect_full(&mut pair, &delta, true, "300 boxes");
+}
+
+/// More runs met by a frame's rects than 16 384, over all its rects, is a
+/// full redraw, found before any list is built: 1100 quads over the whole
+/// target meet each of 16 dots' rects (17 616 hits); 8 dots' (8808) are
+/// drawn in rects.
+#[test]
+fn hits_past_the_frame_budget_redraw_whole() {
+    let mut pair = Pair::new(roomy());
+    let mut delta = FrameDelta::new();
+    delta.write_row(common::root_prop(), common::root_row(1.0, 0.0, 0.0));
+    let whole = [0.0, 0.0, WIDTH as f32, HEIGHT as f32];
+    for index in 0..1100 {
+        write_quad(&mut delta, index, whole, Color::rgba(4, 3, 2, 2));
+    }
+    let spot = |index: u32| {
+        let [x, y] = [
+            10.0 + 60.0 * (index % 4) as f32,
+            10.0 + 45.0 * (index / 4) as f32,
+        ];
+        [x, y, x + 4.0, y + 4.0]
+    };
+    for index in 0..16 {
+        write_quad(&mut delta, 1100 + index, spot(index), RED);
+    }
+    pair.apply(&delta);
+    assert_eq!(pair.render().outcome, Outcome::Full);
+    for (count, full) in [(8, false), (16, true)] {
+        delta.reset();
+        for index in 0..count {
+            write_quad(
+                &mut delta,
+                1100 + index,
+                spot(index),
+                Color::rgba(9, 9, 200, 255),
+            );
+        }
+        if full {
+            expect_full(&mut pair, &delta, true, "16 rects' hits");
+        } else {
+            pair.damaged_holding(&delta, [10, 10, 14, 14], "8 rects' hits");
+        }
+    }
+}
+
+/// More viewport boxes in a frame than 64 is a full redraw, counted: 40
+/// scrolled viewports take 80; 30 take 60 and are drawn in rects.
+#[test]
+fn views_past_their_reservation_redraw_whole() {
+    let mut pair = Pair::new(roomy());
+    let scroll = |index: u32, dy: f32| {
+        let [x, y] = [
+            4.0 + 12.0 * (index % 8) as f32,
+            4.0 + 12.0 * (index / 8) as f32,
+        ];
+        let mut scroll = RowLocal::new(row(0), RowKind::Scroll).with_translation(0.0, dy);
+        scroll.params = [x, y, x + 6.0, y + 6.0];
+        scroll
+    };
+    let mut delta = FrameDelta::new();
+    delta.write_row(common::root_prop(), common::root_row(1.0, 0.0, 0.0));
+    for index in 0..40 {
+        delta.write_row(
+            PropId::new(index + 1, 0).expect("small"),
+            scroll(index, 0.0),
+        );
+        let [x, y] = [
+            4.0 + 12.0 * (index % 8) as f32,
+            4.0 + 12.0 * (index / 8) as f32,
+        ];
+        write_quads(
+            &mut delta,
+            index,
+            &[literal([x, y, x + 6.0, y + 6.0], RED, index + 1)],
+        );
+    }
+    pair.apply(&delta);
+    assert_eq!(pair.render().outcome, Outcome::Full);
+    for (count, dy) in [(30, -2.0), (40, -3.0)] {
+        delta.reset();
+        for index in 0..count {
+            delta.write_row(PropId::new(index + 1, 0).expect("small"), scroll(index, dy));
+        }
+        if count == 40 {
+            expect_full(&mut pair, &delta, true, "80 views");
+        } else {
+            pair.damaged_holding(&delta, [4, 4, 10, 10], "60 views");
+        }
+    }
+}
+
+/// A box that is not finite is a full redraw, not counted an overflow.
+#[test]
+fn a_box_not_finite_redraws_whole() {
+    let mut pair = Pair::new(config(CLEAR));
+    pair.apply(&one_quad(0, [20.0, 20.0, 60.0, 50.0]));
+    assert_eq!(pair.render().outcome, Outcome::Full);
+    let mut delta = FrameDelta::new();
+    write_quad(&mut delta, 1, [30.0, 30.0, f32::INFINITY, 40.0], BLUE);
+    expect_full(&mut pair, &delta, false, "an infinite quad");
+}
+
+/// A picture that cannot be damaged from is redrawn whole, and is a full
+/// redraw's: after content loss (and the FULL resync it awaits), after an
+/// overflowed delta and its resync, and across an encode-mode switch each
+/// way; a frame that awaits a resync draws nothing and says so.
+#[test]
+fn a_lost_picture_is_redrawn_whole() {
+    let mut rng = Rng(17);
+    let mut scene = Scene::new(&mut rng);
+    let mut pair = Pair::new(config(CLEAR));
+    pair.apply(&scene.full());
+    assert_eq!(pair.render().outcome, Outcome::Full);
+    let mut delta = FrameDelta::new();
+    let mut edit = |pair: &mut Pair, scene: &mut Scene, rng: &mut Rng| {
+        delta.reset();
+        let op = scene.edit(rng, &mut delta);
+        pair.apply(&delta);
+        op
+    };
+    edit(&mut pair, &mut scene, &mut rng);
+    pair.render();
+    // Content loss: nothing is drawn until the resync.
+    pair.damaged.simulate_content_loss();
+    let waiting = pair.render();
+    assert!(waiting.awaiting_resync && waiting.draws == 0, "{waiting:?}");
+    pair.apply(&scene.full());
+    assert_eq!(pair.render().outcome, Outcome::Full, "after content loss");
+    assert_eq!(pair.differing(), 0, "after content loss");
+    // An overflowed delta is dropped, the next frame drawn whole, and so is
+    // the FULL resync's.
+    let mut overflowed = FrameDelta::new();
+    overflowed.flags.insert(DeltaFlags::OVERFLOWED);
+    pair.apply(&overflowed);
+    assert_eq!(pair.render().outcome, Outcome::Full, "after an overflow");
+    assert_eq!(pair.differing(), 0, "after an overflow");
+    pair.apply(&scene.full());
+    assert_eq!(pair.render().outcome, Outcome::Full, "the resync");
+    assert_eq!(pair.differing(), 0, "the resync");
+    // The reference renderer's frames, then the layered lists again.
+    pair.damaged.set_encode_mode(EncodeMode::PerRun);
+    for _ in 0..3 {
+        edit(&mut pair, &mut scene, &mut rng);
+        assert_eq!(pair.render().outcome, Outcome::Full, "drawn run by run");
+    }
+    pair.damaged.set_encode_mode(EncodeMode::Layered);
+    assert_eq!(pair.render().outcome, Outcome::Full, "layered again");
+    assert_eq!(pair.differing(), 0, "after the switches");
+}
+
+/// A damage area that a running submission may still read is not written
+/// in place: with the GPU busy, damaged frames in a row (whose full lists
+/// write nothing) stage their lists once every area is taken, and the
+/// picture is a full redraw's.
+#[test]
+fn a_damage_area_still_read_is_staged() {
+    let shared = common::shared();
+    let mut pair = Pair::new(config(CLEAR));
+    let mut delta = one_quad(0, [20.0, 20.0, 60.0, 50.0]);
+    write_quad(&mut delta, 1, [100.0, 60.0, 140.0, 90.0], BLUE);
+    pair.apply(&delta);
+    assert_eq!(pair.render().outcome, Outcome::Full);
+    while !pair.damaged.poll_completion() {
+        std::thread::yield_now();
+    }
+    let busy = common::busy_pipeline(&shared, 20_000);
+    let busy_target = target();
+    let mut encoder = shared
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    common::busy_pass(&mut encoder, &busy, &busy_target);
+    shared.submit(encoder.finish());
+    let before = pair.damaged.counters().encode.order_staged;
+    for frame in 0..6u8 {
+        delta.reset();
+        let color = Color::rgba(40 * frame, 200, 90, 255);
+        write_quad(&mut delta, 0, [20.0, 20.0, 60.0, 50.0], color);
+        pair.apply(&delta);
+        let report = pair.render();
+        assert!(matches!(report.outcome, Outcome::Damaged(_)), "{report:?}");
+        assert_eq!(report.order_bytes, 0, "the full lists write nothing");
+        assert!(report.damage_bytes > 0);
+    }
+    let staged = pair.damaged.counters().encode.order_staged - before;
+    assert!(staged > 0, "no damage list was staged behind the busy GPU");
+    assert_eq!(pair.differing(), 0);
 }

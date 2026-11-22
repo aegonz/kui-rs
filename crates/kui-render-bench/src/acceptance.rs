@@ -161,6 +161,13 @@ pub struct PhaseReport {
     /// ring's write and the passes' recording; not the submit), in µs;
     /// only with the `metrics` feature.
     pub encode_us: Option<Spread>,
+    /// The renderer's `render` or `render_full` call per frame, in µs: the
+    /// CPU a frame spends drawing, without the scene's delta, the apply
+    /// and the completion check.
+    pub render_us: Spread,
+    /// The submit per frame (frames that submitted), in µs; only with the
+    /// `metrics` feature.
+    pub submit_us: Option<Spread>,
     /// The frames were drawn by the per-run reference renderer.
     pub reference: bool,
     /// Slots of the order ring drawn in the last frame: instances, spare
@@ -251,8 +258,13 @@ impl PhaseReport {
         let load = self
             .load
             .map_or_else(|| "unknown".to_owned(), |load| format!("{load:.2}"));
-        let [structure, draw_list, encode] = [self.structure_us, self.draw_list_us, self.encode_us]
-            .map(|spread| spread.map_or_else(|| "off".to_owned(), |spread| spread.to_string()));
+        let [structure, draw_list, encode, submit] = [
+            self.structure_us,
+            self.draw_list_us,
+            self.encode_us,
+            self.submit_us,
+        ]
+        .map(|spread| spread.map_or_else(|| "off".to_owned(), |spread| spread.to_string()));
         format!(
             "{} scene={} phase={} pacing={} encode={} route={} frames={} draws={} instances={} \
              written_bytes={} uploaded_bytes={} own_allocs={} wgpu_allocs_per_frame={:.2} \
@@ -260,7 +272,8 @@ impl PhaseReport {
              late_frames={} upload_waits={} upload_wait_us={} ring_waits={} ring_wait_us={} \
              gpu_ms={gpu} gpu_invalid={} \
              load={load} moves={} structure_us_per_change={structure} draw_list_us={draw_list} \
-             encode_us={encode} ordered_instances={} lists_built={} lists_patched={} \
+             encode_us={encode} render_us={} submit_us={submit} ordered_instances={} \
+             lists_built={} lists_patched={} \
              order_relayouts={} order_patch_fallbacks={} ring_grows={} order_bytes={} \
              order_mismatches={} footprint_writes={} layer_writes={} entries_walked={} \
              live_bytes={} high_water_bytes={} peak_held_bytes={} render={} partial_frames={} \
@@ -291,6 +304,7 @@ impl PhaseReport {
             self.ring_wait_us,
             self.gpu_invalid,
             self.moves,
+            self.render_us,
             self.ordered_instances,
             self.lists_built,
             self.lists_patched,
@@ -470,6 +484,7 @@ impl SceneRun {
                 + report.dash_bytes,
             poll: t1 - t0,
             apply: t2 - t1,
+            render: t3 - t2,
             cpu: t3 - t0,
             structure_us: applied.structure_ns as f64
                 / 1e3
@@ -511,6 +526,8 @@ impl SceneRun {
             structure_us: None,
             draw_list_us: None,
             encode_us: None,
+            render_us: Spread::default(),
+            submit_us: None,
             reference: self.reference,
             ordered_instances: 0,
             lists_built: 0,
@@ -541,7 +558,7 @@ impl SceneRun {
         let mut gpu = Vec::new();
         self.window.read_gpu_times(&mut gpu);
         gpu.clear();
-        let mut times: [Vec<f64>; 6] = Default::default();
+        let mut times: [Vec<f64>; 8] = Default::default();
         for list in &mut times {
             list.reserve(frames as usize);
         }
@@ -621,15 +638,30 @@ impl SceneRun {
                 }
                 times[4].push(frame.draw_list_us);
                 times[5].push(drawn.encode_ns as f64 / 1e3);
+                if drawn.frame > 0 {
+                    times[7].push(drawn.submit_ns as f64 / 1e3);
+                }
             }
+            times[6].push(micros(frame.render));
         }
         let after = self.window.counters();
         report.uploaded_bytes = self.uploaded() - uploaded;
         report.take_counters(&before, &after);
-        let [apply, cpu, poll, structure, draw_list, encode] = &mut times;
+        let [
+            apply,
+            cpu,
+            poll,
+            structure,
+            draw_list,
+            encode,
+            render,
+            submit,
+        ] = &mut times;
         report.structure_us = Spread::of(structure);
         report.draw_list_us = Spread::of(draw_list);
         report.encode_us = Spread::of(encode);
+        report.render_us = Spread::of(render).unwrap_or_default();
+        report.submit_us = Spread::of(submit);
         report.apply_us = Spread::of(apply).unwrap_or_default();
         report.frame_cpu_us = Spread::of(cpu).unwrap_or_default();
         report.poll_us = Spread::of(poll).unwrap_or_default();
@@ -667,6 +699,8 @@ pub struct Frame {
     pub poll: Duration,
     /// `apply`.
     pub apply: Duration,
+    /// `render` or `render_full`.
+    pub render: Duration,
     /// The check, apply, encode and submit.
     pub cpu: Duration,
     /// The store's structural passes per changed segment, in µs (0 without
@@ -868,8 +902,9 @@ const DAMAGE_CAPS: [usize; 3] = [8, 16, 32];
 /// The damage family: each tick drawn whole with `render_full`, then with
 /// `render` at each of [`DAMAGE_CAPS`], then whole again (the control for
 /// the GPU's clock moving between runs), paced and spinning, a line each;
-/// then a summary per tick: the CPU and GPU p50 of each and their sum, the
-/// cost the cap is chosen on. The ticks: the rounded grid's and the line
+/// then a summary per tick: the CPU p50 through `render` (or
+/// `render_full`) and the GPU p50 of each and their sum, the cost the cap
+/// is chosen on. The ticks: the rounded grid's and the line
 /// grid's 100 scattered rewrites (`tick_scattered`), the quote board's 30
 /// cells, and one and [`crate::scenes::list::TICK_ROWS`] list rows on
 /// screen.
@@ -901,9 +936,10 @@ fn damage_main(shared: &Arc<DeviceShared>, frames: u32) {
         let mut run = SceneRun::with_grid(shared, grid(), GPU_TIMING_FRAMES);
         let full = run.phase(phase, Pacing::PacedSpin, frames);
         println!("{DAMAGE} cap=none {}", full.line());
-        // CPU and GPU p50, in ms, and their sum.
+        // The CPU through the renderer's call and the GPU p50, in ms, and
+        // their sum.
         let cost = |report: &PhaseReport| {
-            let cpu = report.frame_cpu_us.p50 / 1e3;
+            let cpu = report.render_us.p50 / 1e3;
             let gpu = p50(report.gpu_ms);
             (cpu, gpu, gpu.map(|gpu| cpu + gpu))
         };

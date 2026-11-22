@@ -143,14 +143,11 @@ impl<'e> Pass<'e> {
         self.pass().set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
     }
 
-    /// Bind the fill `pipeline` and the window's bind group, and draw its
-    /// one triangle: the scissor's rect takes the clear colour.
-    pub(crate) fn fill(&mut self, pipeline: &wgpu::RenderPipeline, group: &wgpu::BindGroup) {
+    /// Draw the fill pipeline's one triangle, bound with [`Self::bind`]:
+    /// the scissor's rect takes the clear colour.
+    pub(crate) fn fill(&mut self) {
         let _wgpu = AllocRegion::Wgpu.enter();
-        let pass = self.pass();
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(kui_records::bindings::GROUP, group, &[]);
-        pass.draw(0..3, 0..1);
+        self.pass().draw(0..3, 0..1);
     }
 }
 

@@ -315,8 +315,9 @@ impl Kinds {
     /// write to one changes what that kind's runs draw. Lines read the
     /// dash table, which only the window writes (its first frame, and the
     /// first after a loss: both full redraws); no kind samples a texture
-    /// yet. A kind that comes to sample either (R2b, R7) names its runs'
-    /// damage for such a write, or a texture write takes full damage.
+    /// yet. A kind that comes to sample a texture or the dash table names
+    /// its runs' damage for such a write, or a texture write takes full
+    /// damage.
     pub(crate) const SAMPLES_TEXTURES: bool = false;
 
     /// The pipeline that draws the kind in `slot` of [`DRAWN`], through the
