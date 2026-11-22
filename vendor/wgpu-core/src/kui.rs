@@ -1,11 +1,20 @@
 //! KUI patch (`KUI-PATCH.md`, change 2): the Metal command buffer that a
 //! submit's own commands end in, for the thread that submitted.
 //!
-//! RECONSTRUCTED 2026-11-22 00:15 by a second F-249 build agent that had
-//! overwritten this file by mistake (two agents were working in this
-//! worktree at once). It matches the calls in `command/mod.rs`
-//! (`recording`, `Noted`) and `device/queue.rs` (`record`) as they stood at
-//! 00:14; check it against your own design before relying on it.
+//! wgpu-hal 30 keeps a finished Metal command buffer's handle private, and a
+//! Metal submit ends in buffers wgpu-core adds itself (the empty
+//! "(wgpu internal) Present" barrier, which wgpu-hal relabels "Signal" and
+//! hangs its fence on). So each [`crate::command::InnerCommandEncoder`]
+//! notes the raw buffer it last appends to the end of its list, read from
+//! the open encoder just before it closes ([`recording`]), and
+//! `Queue::submit` keeps the note of its last command buffer that has one,
+//! taken before the transit buffer joins. After a successful submit the note
+//! is kept for the submitting thread if that thread armed itself with
+//! [`arm_frame_end`]; [`take_frame_end`] hands it over. KUI reads its
+//! `GPUEndTime` as the frame's GPU end, with no sentinel of its own.
+//!
+//! Each note costs a downcast, a retain and the previous note's release; a
+//! submit on a thread that is not armed drops its note.
 
 use core::cell::{Cell, RefCell};
 
@@ -47,21 +56,27 @@ pub(crate) fn recording(encoder: &dyn hal::DynCommandEncoder) -> Option<Noted> {
 }
 
 /// Keep, for this thread's next [`take_frame_end`], the Metal command buffer
-/// that its `Queue::submit` calls from now on end in (the newest wins).
+/// that its `Queue::submit` calls from now on end in (the newest submit
+/// wins). Drops a buffer an earlier armed submit left untaken.
 pub fn arm_frame_end() {
     ARMED.set(true);
     drop(LAST.take());
 }
 
 /// The Metal command buffer this thread's newest submit since
-/// [`arm_frame_end`] ended in, and disarm.
+/// [`arm_frame_end`] ended in, and disarm. `None` when no submit ran on this
+/// thread since, or the newest one failed or noted no Metal command buffer
+/// (its command buffers recorded nothing, or the backend is not Metal); a
+/// caller then needs a sentinel of its own, never an older submit's buffer.
 pub fn take_frame_end() -> Option<FrameEnd> {
     ARMED.set(false);
     LAST.take()
 }
 
-/// A submit's last noted buffer: kept while this thread is armed, else
-/// dropped.
+/// A successful submit's last noted buffer: kept while this thread is
+/// armed, else dropped. A submit with no note clears an older one, so a
+/// later submit's work (its pending writes, say) is never read as ended by
+/// an earlier submit's buffer.
 pub(crate) fn record(end: Option<Noted>) {
     if ARMED.get() {
         LAST.set(end.map(|Noted(buffer)| buffer));
