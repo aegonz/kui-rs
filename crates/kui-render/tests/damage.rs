@@ -1449,3 +1449,34 @@ fn a_damage_area_still_read_is_staged() {
     assert!(staged > 0, "no damage list was staged behind the busy GPU");
     assert_eq!(pair.differing(), 0);
 }
+
+/// A row that becomes a viewport, and back, leaves a full redraw's
+/// picture: its runs outside the new viewport are cleared, and drawn again
+/// when it is plain once more.
+#[test]
+fn a_row_that_becomes_a_viewport_and_back_is_redrawn_right() {
+    let mut pair = Pair::new(config(CLEAR));
+    let plain = RowLocal::new(row(0), RowKind::Opacity);
+    let mut scroll = RowLocal::new(row(0), RowKind::Scroll);
+    scroll.params = [10.0, 10.0, 110.0, 90.0];
+    let mut delta = FrameDelta::new();
+    write_rows(&mut delta, &[common::root_row(1.0, 0.0, 0.0), plain]);
+    write_quads(
+        &mut delta,
+        0,
+        &[
+            literal([20.0, 20.0, 60.0, 50.0], RED, 1),
+            literal([150.0, 100.0, 180.0, 130.0], BLUE, 1),
+        ],
+    );
+    pair.apply(&delta);
+    assert_eq!(pair.render().outcome, Outcome::Full);
+    for (local, what) in [(scroll, "a viewport"), (plain, "plain again")] {
+        delta.reset();
+        delta.write_row(PropId::new(1, 0).expect("small"), local);
+        pair.apply(&delta);
+        let report = pair.render();
+        assert_ne!(report.outcome, Outcome::IdenticalComposite, "{what}");
+        assert_eq!(pair.differing(), 0, "{what}");
+    }
+}
