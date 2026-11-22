@@ -70,6 +70,8 @@ platforms build as published.
   (pushed to the front) and the present barrier (pushed to the back) join,
   keeps the newest command buffer's that recorded one, and stores it in the
   thread's slot after `submission.submit` succeeds, only if the thread armed.
+  A submit that noted none clears the slot, so a later submit's work is
+  never read as ended by an earlier submit's buffer.
 - `Cargo.toml`: the `metal` feature also enables `objc2` 0.6 and
   `objc2-metal` 0.3 (`MTLCommandBuffer`), which wgpu-hal already uses, so
   `Cargo.lock` gains two dependency edges and no package.
@@ -125,7 +127,7 @@ the hunks above.
   of 2026-11-21) and kui-host reads the last buffer through them. Until then,
   re-apply it at every wgpu bump, 31 included; kui-host's `wgpu-frame-end`
   feature (on by default) is the only user, and without it the host falls
-  back to an empty sentinel.
+  back to a sentinel (copying the sync word when the ring has one).
 
 Delete `vendor/wgpu-core` and the `[patch.crates-io]` entry (and the
 `exclude` line, if nothing else is vendored) only when neither change is
