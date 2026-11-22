@@ -3,10 +3,12 @@
 //! root's units; and the test hooks (the replay, the stored segments, the
 //! Paint recheck).
 
+use kui_core::cells::Local;
 use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind, RecordReserve, SegmentSpec};
 use kui_core::paint::PaintStats;
 use kui_core::phase::{
-    BUILD, Body, BuildCx, Config, Frame, PAINT, PLACE, PaintCx, Phases, PlaceCx, Rd, lane,
+    BUILD, Body, BuildCx, Config, Frame, Memo, PAINT, PLACE, PaintCx, Phases, PlaceCx, Rd, StateId,
+    lane,
 };
 use kui_core::slots::At;
 use kui_records::PropId;
@@ -301,6 +303,75 @@ fn a_moved_root_writes_its_row_and_a_moved_non_root_re_records() {
     let rows: Vec<_> = w.delta.rows().iter().map(|write| write.id).collect();
     assert_eq!(rows, [inner_row], "the root below: one row write");
     assert_eq!(w.delta.rows()[0].row.affine[2], [7.0, 9.5]);
+}
+
+kui_core::state! {
+    /// A level and its band: a memo that keeps its value while the level
+    /// stays within a band of ten.
+    struct Banded {
+        level: Local<u64>,
+        band: Memo<u64>,
+    }
+}
+
+/// The level's band of ten.
+fn band_of(rd: &Rd<'_, lane::Memo>, st: StateId<Banded>) -> u64 {
+    *rd.local(&rd.state(st).level) / 10
+}
+
+/// A leaf whose Paint reads the band: a rect one wider per band.
+struct BandLeaf {
+    st: StateId<Banded>,
+    paints: u32,
+}
+
+impl Body for BandLeaf {
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        if !cx.is_recheck() {
+            self.paints += 1;
+        }
+        let band = *rd.memo(&rd.state(self.st).band);
+        cx.fill_rect([0.0, 0.0, 1.0 + band as f32, 1.0], Paint::slot(1));
+    }
+}
+
+/// A move re-records a non-root whose Paint is listed only to check its
+/// memos: the memo's input changed in the move's frame and the memo kept
+/// its value, so the check alone would skip the Paint the move needs.
+#[test]
+fn a_move_re_records_a_paint_listed_to_check_its_memos() {
+    let mut w = Window::new();
+    let root = w.root();
+    let mut lease = w.phases.lease();
+    let st = lease.insert_state(|cx| Banded {
+        level: cx.local(1),
+        band: cx.memo(band_of),
+    });
+    let parent = lease
+        .mount(Some(root), At::End, container(), Tile::default())
+        .expect("a mount");
+    let reader = lease
+        .mount(Some(parent), At::End, leaf(), BandLeaf { st, paints: 0 })
+        .expect("a mount");
+    drop(lease);
+    w.frame();
+    let paints = |w: &Window| w.phases.body::<BandLeaf>(reader).expect("a reader").paints;
+    assert_eq!(paints(&w), 1);
+    // The control: the level stays in its band, so the check runs no Paint.
+    w.phases
+        .lease()
+        .update(st, |state, marks| state.level.set(marks, 2));
+    assert!(!w.frame().shown);
+    assert_eq!(paints(&w), 1, "the band kept its value");
+    // The level stays in its band and the parent moves.
+    w.phases
+        .lease()
+        .update(st, |state, marks| state.level.set(marks, 3));
+    w.edit(root, PLACE_LANE, |tile| tile.at = vec![[7.0, 9.5]]);
+    assert!(w.frame().shown);
+    assert_eq!(paints(&w), 2, "the move re-records it");
+    assert_eq!(w.written(), [reader.index()]);
+    assert_eq!(w.quads(reader)[0].rect, [7.0, 9.5, 8.0, 10.5]);
 }
 
 /// A moved non-root walks its subtree down to the roots below it and not

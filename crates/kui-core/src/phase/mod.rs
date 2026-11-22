@@ -1679,8 +1679,10 @@ impl Phases {
                 if flags.contains(NodeFlags::ORIGIN) {
                     tree.paint.queue_moved_origin(id);
                 } else if flags.contains(NodeFlags::PAINTS) {
+                    // A Paint listed only to check its memos runs only if
+                    // one changed: the move makes it definite.
                     let paint = LaneBits::from_bits(1 << PAINT);
-                    if !node.lanes().contains(paint) {
+                    if !node.lanes().contains(paint) || tree.work.checked(id, PAINT) {
                         tree.paint.count_move_rerecord();
                         dirty(&mut tree.table, &mut tree.work, id, PAINT);
                     }
