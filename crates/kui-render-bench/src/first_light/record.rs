@@ -204,7 +204,7 @@ pub struct FrameRecord {
     /// The frame's GPU end is `submitted_ns + gpu_cost_ns`.
     pub gpu_cost_ns: Option<u64>,
     /// With `--trailing-pass`, the GPU's start and end of the frame's last
-    /// pass, after its copy onto the drawable (F-11 arm b); `None` without
+    /// pass, after its copy onto the drawable; `None` without
     /// the arm, for a frame never encoded, or when the GPU wrote no time.
     pub trail_begin_ns: Option<u64>,
     /// See `trail_begin_ns`.

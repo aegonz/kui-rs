@@ -1,5 +1,4 @@
-//! The trailing pass (`--trailing-pass`; F-11 arm b, a window arm, not the
-//! product).
+//! The trailing pass (`--trailing-pass`: a window arm, not the product).
 //!
 //! After the copy onto the drawable, the frame ends with one more render
 //! pass on the drawable: load and store, a 1-pixel draw that writes
@@ -10,11 +9,11 @@
 //! headless stand-in test does with a raw command buffer's end
 //! (`kui-host`'s `gpu_completion::tests::stand_in`).
 //!
-//! The timestamps are resolved once, after the run, in a submission of
-//! their own: on Metal, a resolve in the frame's own submission can read
-//! a pass's end before the GPU wrote it. On Apple silicon they are host
-//! nanoseconds (wgpu-hal's period there is 1), which one offset turns into
-//! the run's stamps (ns since kui-frame's timing epoch).
+//! The timestamps are resolved once, after the run and after every frame's
+//! GPU work is done, in a submission of their own: on Metal, a resolve can
+//! read a pass's end before the GPU wrote it. On Apple silicon they are
+//! host nanoseconds (wgpu-hal's period there is 1), which one offset turns
+//! into the run's stamps (ns since kui-frame's timing epoch).
 //!
 //! The pass costs every frame a load and a store of the whole drawable on
 //! the GPU, and a texture view on the CPU (an allocation): the plan runs
@@ -32,10 +31,14 @@ const FRAMES_PER_SET: u32 = wgpu::QUERY_SET_MAX_QUERIES / 2;
 /// Bytes per frame in the resolved buffer: two u64 timestamps.
 const FRAME_BYTES: u64 = 16;
 
-/// The longest the resolve may take.
+/// The longest the resolve may take, and the run's last frames before it.
 const RESOLVE_WAIT: Duration = Duration::from_secs(5);
 
-/// A full-screen triangle; the pipeline writes no channel.
+/// The sleep between two zero-timeout polls while the last frames finish.
+const WAIT_STEP: Duration = Duration::from_micros(50);
+
+/// A full-screen triangle scissored to pixel (0, 0), whose fragment is
+/// [`MARKER`]; the window arm's pipeline writes no channel of it.
 const WGSL: &str = "
 @vertex fn vs(@builtin(vertex_index) id: u32) -> @builtin(position) vec4<f32> {
     let p = vec2<f32>(f32((id << 1u) & 2u), f32(id & 2u));
@@ -43,35 +46,62 @@ const WGSL: &str = "
 }
 
 @fragment fn fs() -> @location(0) vec4<f32> {
-    return vec4<f32>(0.0);
+    return vec4<f32>(1.0, 0.0, 1.0, 1.0);
 }
 ";
+
+/// The colour the pass's draw makes at pixel (0, 0) when its pipeline
+/// writes it (a test's pass only), as 8-bit R, G, B, A.
+pub const MARKER: [u8; 4] = [255, 0, 255, 255];
 
 /// One frame's trailing pass, on the run's stamp clock (ns since the
 /// timing epoch).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrailTimes {
-    pub frame_id: u64,
+    /// The index of the frame's record, as given to
+    /// [`TrailingPass::encode`].
+    pub record: usize,
     pub begin_ns: u64,
     pub end_ns: u64,
 }
 
 /// The run's trailing passes: the pipeline, query sets with room for the
-/// run's frames, and the frame each slot was used by.
+/// run's frames, and the frame record each slot was used by.
 pub struct TrailingPass {
     pipeline: wgpu::RenderPipeline,
     sets: Vec<wgpu::QuerySet>,
-    /// The frame each used slot belongs to, in slot order; its capacity is
-    /// the sets' room, so a push never reallocates.
-    frames: Vec<u64>,
+    /// The record each used slot belongs to, in slot order; its capacity
+    /// is the sets' room, so a push never reallocates.
+    records: Vec<usize>,
     /// ns per timestamp tick.
     period: f64,
 }
 
 impl TrailingPass {
-    /// Room for `frames` frames, drawing onto drawables of `format`. `None`
-    /// when the device has no timestamp queries.
+    /// Room for `frames` frames, drawing onto drawables of `format`: the
+    /// window arm's pass, whose draw writes nothing. `None` when the device
+    /// has no timestamp queries.
     pub fn new(shared: &DeviceShared, format: wgpu::TextureFormat, frames: u32) -> Option<Self> {
+        Self::writing(shared, format, frames, wgpu::ColorWrites::empty())
+    }
+
+    /// As [`Self::new`], but the draw writes [`MARKER`] at pixel (0, 0), so
+    /// a test can see that the pass ran after the copy (tests).
+    #[cfg(test)]
+    pub(crate) fn writing_its_marker(
+        shared: &DeviceShared,
+        format: wgpu::TextureFormat,
+        frames: u32,
+    ) -> Option<Self> {
+        Self::writing(shared, format, frames, wgpu::ColorWrites::ALL)
+    }
+
+    fn writing(
+        shared: &DeviceShared,
+        format: wgpu::TextureFormat,
+        frames: u32,
+        writes: wgpu::ColorWrites,
+    ) -> Option<Self> {
         let period = f64::from(shared.timestamp_period()?);
         let device = shared.device();
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -97,7 +127,7 @@ impl TrailingPass {
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: None,
-                    write_mask: wgpu::ColorWrites::empty(),
+                    write_mask: writes,
                 })],
             }),
             multiview_mask: None,
@@ -116,20 +146,21 @@ impl TrailingPass {
         Some(Self {
             pipeline,
             sets,
-            frames: Vec::with_capacity(room),
+            records: Vec::with_capacity(room),
             period,
         })
     }
 
-    /// Encode frame `frame_id`'s pass onto `drawable`, after its copy. A run
-    /// past the sets' room encodes nothing more.
+    /// Encode the pass of the frame whose record is at index `record` onto
+    /// `drawable`, after its copy. A run past the sets' room encodes
+    /// nothing more.
     pub fn encode(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         drawable: &wgpu::Texture,
-        frame_id: u64,
+        record: usize,
     ) {
-        let slot = u32::try_from(self.frames.len()).unwrap_or(u32::MAX);
+        let slot = u32::try_from(self.records.len()).unwrap_or(u32::MAX);
         let Some(set) = self.sets.get((slot / FRAMES_PER_SET) as usize) else {
             return;
         };
@@ -159,18 +190,23 @@ impl TrailingPass {
         pass.set_scissor_rect(0, 0, 1, 1);
         pass.draw(0..3, 0..1);
         drop(pass);
-        self.frames.push(frame_id);
+        self.records.push(record);
     }
 
-    /// Resolve every frame's timestamps in a submission of their own, wait
-    /// for it, and return each frame's pass on the run's stamp clock. A
-    /// frame whose GPU wrote no timestamp (a zero) is left out. Call it
-    /// once, after the run's last frame was submitted.
+    /// Wait for every frame's GPU work, resolve every frame's timestamps in
+    /// a submission of their own, wait for it, and return each frame's pass
+    /// on the run's stamp clock. A frame with a timestamp the GPU did not
+    /// write (zero, or Metal's error value) or a pass that ends before it
+    /// begins is left out. Call it once, after the run's last frame was
+    /// submitted.
     pub fn read(&self, shared: &DeviceShared) -> Result<Vec<TrailTimes>, String> {
-        let used = u32::try_from(self.frames.len()).unwrap_or(u32::MAX);
+        let used = u32::try_from(self.records.len()).unwrap_or(u32::MAX);
         if used == 0 {
             return Ok(Vec::new());
         }
+        // A resolve shares no tracked resource with the frames, so Metal
+        // may run it beside the last ones: wait for them first.
+        last_frames_done(shared)?;
         let device = shared.device();
         let bytes = u64::from(used) * FRAME_BYTES;
         let buffer = |label, usage| {
@@ -209,38 +245,97 @@ impl TrailingPass {
             .get_mapped_range()
             .map_err(|error| format!("the trailing pass's readback: {error}"))?;
         // Both clocks are host ns: the offset from the GPU's to the run's
-        // stamps, read now (two reads within a microsecond).
-        let offset = host_now_ns().saturating_sub(stamp_ns(Instant::now()));
-        let to_stamp = |ticks| stamp_of(ticks, self.period, offset);
+        // stamps, read now.
+        let offset = host_lead_over_stamps();
         let times = data
             .chunks_exact(FRAME_BYTES as usize)
-            .zip(&self.frames)
-            .filter_map(|(pair, &frame_id)| {
+            .zip(&self.records)
+            .filter_map(|(pair, &record)| {
                 let (begin, end) = pair.split_at(8);
                 let tick = |bytes: &[u8]| {
                     u64::from_le_bytes(bytes.try_into().expect("an 8-byte timestamp"))
                 };
-                Some(TrailTimes {
-                    frame_id,
-                    begin_ns: to_stamp(tick(begin))?,
-                    end_ns: to_stamp(tick(end))?,
-                })
+                trail_times(record, (tick(begin), tick(end)), self.period, offset)
             })
             .collect();
         Ok(times)
     }
 }
 
+/// Block until the queue's last submission is done, at most
+/// [`RESOLVE_WAIT`]: zero-timeout polls through the device's maintain lock,
+/// with a short sleep between them, as [`DeviceShared::wait`] does.
+fn last_frames_done(shared: &DeviceShared) -> Result<(), String> {
+    let start = Instant::now();
+    loop {
+        let poll = wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(Duration::ZERO),
+        };
+        match shared.poll(poll) {
+            Ok(_) => return Ok(()),
+            Err(wgpu::PollError::Timeout) if start.elapsed() < RESOLVE_WAIT => {
+                std::thread::sleep(WAIT_STEP);
+            }
+            Err(error) => return Err(format!("the run's last frames: {error}")),
+        }
+    }
+}
+
+/// The frame at `record`'s pass from its (begin, end) `ticks`, on the run's
+/// stamp clock; `None` if either timestamp is not one (see [`stamp_of`]) or
+/// the pass ends before it begins, which Apple GPUs report under load.
+fn trail_times(record: usize, ticks: (u64, u64), period: f64, offset: u64) -> Option<TrailTimes> {
+    let begin_ns = stamp_of(ticks.0, period, offset)?;
+    let end_ns = stamp_of(ticks.1, period, offset)?;
+    (end_ns >= begin_ns).then_some(TrailTimes {
+        record,
+        begin_ns,
+        end_ns,
+    })
+}
+
+/// The host clock's lead over the run's stamps, ns: of eight reads of the
+/// host clock, each between two stamps, the one whose stamps are closest,
+/// against their midpoint. A preemption inside one read widens its bracket
+/// and loses it, instead of shifting the whole run.
+fn host_lead_over_stamps() -> u64 {
+    let mut best: Option<(u64, u64)> = None;
+    for _ in 0..8 {
+        let before = stamp_ns(Instant::now());
+        let host = host_now_ns();
+        let after = stamp_ns(Instant::now());
+        let width = after.saturating_sub(before);
+        let lead = host.saturating_sub(before + width / 2);
+        if best.is_none_or(|(narrowest, _)| width < narrowest) {
+            best = Some((width, lead));
+        }
+    }
+    best.map_or(0, |(_, lead)| lead)
+}
+
 /// A timestamp of `ticks` on the run's stamp clock: `period` ns a tick,
 /// less `offset`, the host clock's lead over the stamps. `None` for a
-/// timestamp the GPU never wrote (zero).
+/// timestamp the GPU did not write: zero, Metal's error value (all ones),
+/// or one at or before the stamps' epoch.
+///
+/// A period of exactly 1 keeps the ticks as integers: an f64 holds host
+/// ns exactly only up to 2^53 (104 days of uptime).
 fn stamp_of(ticks: u64, period: f64, offset: u64) -> Option<u64> {
-    (ticks != 0).then(|| ((ticks as f64 * period).round() as u64).saturating_sub(offset))
+    if ticks == 0 || ticks == u64::MAX {
+        return None;
+    }
+    let host_ns = if period == 1.0 {
+        ticks
+    } else {
+        (ticks as f64 * period).round() as u64
+    };
+    host_ns.checked_sub(offset).filter(|&ns| ns > 0)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::stamp_of;
+    use super::{TrailTimes, stamp_of, trail_times};
 
     /// Ticks are scaled by the period before the offset moves them onto
     /// the run's clock. Apple silicon's period is 1, so the window test
@@ -253,5 +348,27 @@ mod tests {
         assert_eq!(stamp_of(24_000_000, period, 400_000_000), Some(600_000_000));
         assert_eq!(stamp_of(5, 1.0, 2), Some(3));
         assert_eq!(stamp_of(0, period, 0), None, "an unwritten timestamp");
+        assert_eq!(stamp_of(u64::MAX, 1.0, 0), None, "Metal's error value");
+        assert_eq!(stamp_of(5, 1.0, 5), None, "at the epoch");
+        assert_eq!(stamp_of(5, 1.0, 9), None, "before the epoch");
+        let late = (1_u64 << 53) + 1;
+        assert_eq!(stamp_of(late, 1.0, 0), Some(late), "past 2^53 ns, exact");
+    }
+
+    /// A pass is kept only when both its timestamps are times and it ends
+    /// no earlier than it begins.
+    #[test]
+    fn a_pass_with_a_bad_or_reversed_timestamp_is_left_out() {
+        let times = |begin_ns, end_ns| TrailTimes {
+            record: 7,
+            begin_ns,
+            end_ns,
+        };
+        assert_eq!(trail_times(7, (10, 30), 1.0, 4), Some(times(6, 26)));
+        assert_eq!(trail_times(7, (10, 10), 1.0, 4), Some(times(6, 6)));
+        assert_eq!(trail_times(7, (30, 10), 1.0, 4), None, "reversed");
+        assert_eq!(trail_times(7, (0, 30), 1.0, 4), None, "no begin");
+        assert_eq!(trail_times(7, (10, u64::MAX), 1.0, 4), None, "an error end");
+        assert_eq!(trail_times(7, (3, 30), 1.0, 4), None, "before the epoch");
     }
 }
