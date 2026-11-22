@@ -23,6 +23,15 @@
 // square-capped box (a dash under a pixel covers less than its half
 // planes). Dashes near the pixel are summed, each clipped to the line and
 // capped.
+//
+// Taken apart, the shares can both be positive at a pixel the stroke
+// misses: under a row that stretches one axis more than the other a
+// slanted stroke's frame is sheared on the device, and its corners' shares
+// reach pixels past them; a round cap's share, taken along its gradient,
+// does too. A pixel whose square misses the stroke's device box (its
+// square-capped box, or a round-capped stroke's own) covers nothing, so it
+// draws nothing; that keeps every drawn pixel inside the record's
+// footprint.
 
 const LINE_BUTT: u32 = 0u;
 const LINE_SQUARE: u32 = 1u;
@@ -48,6 +57,8 @@ struct LineOut {
     @location(4) @interpolate(flat) cap: u32,
     // The row whose clip box the strip crosses, or KUI_NO_CLIP.
     @location(5) @interpolate(flat) clip_row: u32,
+    // The stroke's device box: its centre, then its half extent.
+    @location(6) @interpolate(flat) stroke_box: vec4<f32>,
 }
 
 fn line_nothing() -> LineOut {
@@ -181,6 +192,12 @@ fn line_vertex(vertex: u32, record: u32) -> LineOut {
     out.color = kui_paint(line.color, (line.flags & FLAG_LIT0) != 0u) * row.opacity;
     out.frame = vec4(origin, u_cov);
     out.shape = vec4(v_cov, len, half);
+    // A round cap's box is the ends' ellipses': the frame's rows are the
+    // row map's, turned.
+    let box_centre = origin + u_axis * (len * 0.5);
+    let rows = vec2(length(vec2(u_axis.x, v_axis.x)), length(vec2(u_axis.y, v_axis.y)));
+    let box_ends = select(abs(u_axis) * ext + abs(v_axis) * half, rows * half, cap == LINE_ROUND);
+    out.stroke_box = vec4(box_centre, abs(u_axis) * (len * 0.5) + box_ends);
     let dash = (line.flags & LINE_DASH_MASK) >> LINE_DASH_SHIFT;
     var dashes = vec4(0.0);
     if dash != 0u && len > 0.0 {
@@ -227,6 +244,10 @@ fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
 
 // The line's premultiplied colour at the pixel, unclipped.
 fn line_shade(in: LineOut) -> vec4<f32> {
+    // The pixel square misses the stroke's device box.
+    if any(abs(in.position.xy - in.stroke_box.xy) >= in.stroke_box.zw + 0.5) {
+        return vec4(0.0);
+    }
     let u_cov = in.frame.zw;
     let v_cov = in.shape.xy;
     let len = in.shape.z;
