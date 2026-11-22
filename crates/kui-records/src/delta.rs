@@ -1355,9 +1355,15 @@ mod tests {
         .with_common_flags(flags::PIXEL_FIXED)]);
         segment.finish();
         let run = delta.runs()[0];
+        // The pixel-fixed shadow's reach (3 sigma and its spread) is
+        // padded by the square root of 2: a turned row turns it.
         assert_eq!(
             (run.count, run.bounds, run.pad),
-            (2, [0.0, 0.0, 30.0, 30.0], 6.0)
+            (
+                2,
+                [0.0, 0.0, 30.0, 30.0],
+                AA_PAD_PX + 5.0 * std::f32::consts::SQRT_2
+            )
         );
     }
 
