@@ -1,13 +1,13 @@
 //! A test-only OpenType writer, for the numeric proof's test faces.
 //!
-//! `write-fonts` is not in the lock (text-lane plan, open point 3), so the
-//! faces are written here: `head`, `hhea`, `maxp`, `hmtx`, `cmap` (format
-//! 4), `name`, `post`, `OS/2`, `GDEF`, `GSUB`, `GPOS` and, for one face, an
-//! empty `morx`. There are no outlines: shaping needs none.
+//! `write-fonts` is not in the lockfile, so the faces are written here:
+//! `head`, `hhea`, `maxp`, `hmtx`, `cmap` (format 4), `name`, `post`,
+//! `OS/2`, `GDEF`, `GSUB`, `GPOS` and, for some faces, an empty `morx` or a
+//! legacy `kern`. There are no outlines: shaping needs none.
 //!
 //! Every face maps the price alphabet `0123456789.,-+%:() ` to glyphs 1 to
 //! 19 in that order, with proportional digits, and carries ten tabular
-//! digits (20 to 29) that `tnum` substitutes. The faces of the plan:
+//! digits (20 to 29) that `tnum` substitutes. The faces:
 //!
 //! - (a) [`Face::A`]: the `tnum` single substitution alone.
 //! - (b) [`Face::B`]: (a) plus a `calt` rule, a colon between digits.
@@ -15,6 +15,9 @@
 //! - (d) [`Face::D`]: (a) plus a `dist` pair, `1` before `.`.
 //! - (e) [`Face::E`]: (a) with `7` and its tabular glyph classed as marks.
 //! - (f) [`Face::F`]: (a) plus a `morx` table.
+//!
+//! [`with_rule`] writes (a) plus one more [`Rule`], one per kind of rule
+//! the walk excludes characters for.
 #![allow(dead_code)]
 
 /// The price alphabet, in glyph order from glyph 1.
@@ -55,7 +58,7 @@ pub enum Face {
 }
 
 impl Face {
-    /// Every face, in plan order.
+    /// Every face, (a) to (f).
     pub const ALL: [Self; 6] = [Self::A, Self::B, Self::C, Self::D, Self::E, Self::F];
 
     /// The family name the face carries.
@@ -76,16 +79,7 @@ impl Face {
         let digits: Vec<u16> = (b'0'..=b'9').map(glyph).collect();
         let tabulars: Vec<u16> = (b'0'..=b'9').map(tabular).collect();
         let mut gsub = Layout::default();
-        let tnum = gsub.lookup(
-            1,
-            0,
-            single_subst(
-                &(b'0'..=b'9')
-                    .map(|digit| (glyph(digit), tabular(digit)))
-                    .collect::<Vec<_>>(),
-            ),
-        );
-        gsub.feature(*b"tnum", &[tnum]);
+        add_tnum(&mut gsub);
         let mut gpos = Layout::default();
         match self {
             Self::A | Self::E | Self::F => {}
@@ -136,6 +130,100 @@ impl Face {
     }
 }
 
+/// Add face (a)'s `tnum` substitution to `gsub`.
+fn add_tnum(gsub: &mut Layout) {
+    let pairs: Vec<(u16, u16)> = (b'0'..=b'9')
+        .map(|digit| (glyph(digit), tabular(digit)))
+        .collect();
+    let tnum = gsub.lookup(1, 0, single_subst(&pairs));
+    gsub.feature(*b"tnum", &[tnum]);
+}
+
+/// The family of every [`with_rule`] face.
+pub const RULE_FAMILY: &str = "Kui Numeric Rule";
+
+/// One more rule on face (a), each under a feature the numeric style
+/// keeps on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rule {
+    /// `ccmp`: `+` to the alternate colon, in a lookup that ignores base
+    /// glyphs, so it never applies.
+    IgnoreBase,
+    /// The required feature: `1 2` to one ligature glyph.
+    RequiredLigature,
+    /// `ccmp`, a format 3 context: `(` before `)` takes the alternate
+    /// colon.
+    Context,
+    /// `dist`, a format 2 class pair: `-` before `,`.
+    PairClasses,
+    /// `ccmp`: `%` into two glyphs.
+    Multiple,
+    /// `ccmp`, reverse chaining: `:` before `+` takes the alternate colon.
+    Reverse,
+    /// `curs`: `(`'s exit to `)`'s entry.
+    Cursive,
+    /// `mark`: `,`, a base glyph in the mark coverage, attached to `.`.
+    MarkToBase,
+    /// A legacy `kern` format 1 state machine that classes this glyph.
+    KernMachine(u16),
+}
+
+/// Face (a) plus `rule`.
+pub fn with_rule(rule: Rule) -> Vec<u8> {
+    let mut font = Font::new(RULE_FAMILY);
+    let mut gsub = Layout::default();
+    add_tnum(&mut gsub);
+    let mut gpos = Layout::default();
+    let to_colon = |from: u8| single_subst(&[(glyph(from), COLON_ALT)]);
+    match rule {
+        Rule::IgnoreBase => {
+            let lookup = gsub.lookup(1, 0x0002, to_colon(b'+'));
+            gsub.feature(*b"ccmp", &[lookup]);
+        }
+        Rule::RequiredLigature => {
+            let lookup = gsub.lookup(4, 0, ligature(glyph(b'1'), &[glyph(b'2')], COLON_ALT));
+            gsub.feature(*b"zreq", &[lookup]);
+            gsub.required = Some(*b"zreq");
+        }
+        Rule::Context => {
+            let nested = gsub.lookup(1, 0, to_colon(b'('));
+            let input: [&[u16]; 2] = [&[glyph(b'(')], &[glyph(b')')]];
+            let lookup = gsub.lookup(5, 0, context3(&input, &[(0, nested)]));
+            gsub.feature(*b"ccmp", &[lookup]);
+        }
+        Rule::PairClasses => {
+            let lookup = gpos.lookup(2, 0, pair_pos2(glyph(b'-'), glyph(b','), -40));
+            gpos.feature(*b"dist", &[lookup]);
+        }
+        Rule::Multiple => {
+            let lookup = gsub.lookup(2, 0, multiple(glyph(b'%'), &[glyph(b'%'); 2]));
+            gsub.feature(*b"ccmp", &[lookup]);
+        }
+        Rule::Reverse => {
+            let lookup = gsub.lookup(8, 0, reverse1(glyph(b':'), glyph(b'+'), COLON_ALT));
+            gsub.feature(*b"ccmp", &[lookup]);
+        }
+        Rule::Cursive => {
+            let lookup = gpos.lookup(3, 0, cursive1(glyph(b'('), (300, 0), glyph(b')'), (0, 100)));
+            gpos.feature(*b"curs", &[lookup]);
+        }
+        Rule::MarkToBase => {
+            let lookup = gpos.lookup(
+                4,
+                0,
+                mark_base1(glyph(b','), glyph(b'.'), (100, 0), (200, 50)),
+            );
+            gpos.feature(*b"mark", &[lookup]);
+        }
+        Rule::KernMachine(classed) => font.extra.push((*b"kern", kern1(classed))),
+    }
+    font.gsub = Some(gsub);
+    if !gpos.lookups.is_empty() {
+        font.gpos = Some(gpos);
+    }
+    font.build()
+}
+
 /// One face to write.
 pub struct Font {
     pub family: &'static str,
@@ -148,6 +236,8 @@ pub struct Font {
     pub gsub: Option<Layout>,
     pub gpos: Option<Layout>,
     pub morx: bool,
+    /// Further tables, written as given.
+    pub extra: Vec<([u8; 4], Vec<u8>)>,
 }
 
 impl Font {
@@ -186,6 +276,7 @@ impl Font {
             gsub: None,
             gpos: None,
             morx: false,
+            extra: Vec::new(),
         }
     }
 
@@ -212,6 +303,7 @@ impl Font {
             // Version 2, no chain: present is enough to fail closed.
             tables.push((*b"morx", [u16(2), u16(0), u32(0)].concat()));
         }
+        tables.extend(self.extra.iter().cloned());
         sfnt(tables)
     }
 
@@ -414,6 +506,8 @@ pub struct Layout {
     /// (type, flag, one subtable).
     pub lookups: Vec<(u16, u16, Vec<u8>)>,
     pub features: Vec<([u8; 4], Vec<u16>)>,
+    /// The feature the language system requires, reached by no tag.
+    pub required: Option<[u8; 4]>,
 }
 
 impl Layout {
@@ -433,9 +527,17 @@ impl Layout {
         let mut features = self.features.clone();
         features.sort_by_key(|(tag, _)| *tag);
         let count = features.len() as u16;
-        // ScriptList: DFLT, whose default language system takes every feature.
-        let mut langsys = [u16(0), u16(0xFFFF), u16(count)].concat();
-        langsys.extend((0..count).flat_map(u16));
+        // ScriptList: DFLT, whose default language system takes every
+        // feature, the required one as required only.
+        let required = self
+            .required
+            .and_then(|tag| features.iter().position(|(known, _)| *known == tag));
+        let listed: Vec<u16> = (0..count)
+            .filter(|index| Some(usize::from(*index)) != required)
+            .collect();
+        let required = required.map_or(0xFFFF, |at| at as u16);
+        let mut langsys = [u16(0), u16(required), u16(listed.len() as u16)].concat();
+        langsys.extend(listed.iter().flat_map(|index| u16(*index)));
         let script = [u16(4), u16(0), langsys].concat();
         let scripts = [u16(1), b"DFLT".to_vec(), u16(8), script].concat();
         // FeatureList.
@@ -583,6 +685,176 @@ pub fn pair_pos1(pairs: &[(u16, u16, i16)]) -> Vec<u8> {
     }
     out.extend(coverage(&firsts));
     out
+}
+
+/// A format 1 anchor.
+fn anchor((x, y): (i16, i16)) -> Vec<u8> {
+    [u16(1), i16(x), i16(y)].concat()
+}
+
+/// A format 1 ligature substitution: `first` then `rest` to `to`.
+pub fn ligature(first: u16, rest: &[u16], to: u16) -> Vec<u8> {
+    let mut ligature = [u16(to), u16(rest.len() as u16 + 1)].concat();
+    ligature.extend(rest.iter().flat_map(|glyph| u16(*glyph)));
+    let set = [u16(1), u16(4), ligature].concat();
+    let coverage_at = 8 + set.len() as u16;
+    [
+        u16(1),
+        u16(coverage_at),
+        u16(1),
+        u16(8),
+        set,
+        coverage(&[first]),
+    ]
+    .concat()
+}
+
+/// A format 1 multiple substitution of `from` into `to`.
+pub fn multiple(from: u16, to: &[u16]) -> Vec<u8> {
+    let mut sequence = u16(to.len() as u16);
+    sequence.extend(to.iter().flat_map(|glyph| u16(*glyph)));
+    let coverage_at = 8 + sequence.len() as u16;
+    [
+        u16(1),
+        u16(coverage_at),
+        u16(1),
+        u16(8),
+        sequence,
+        coverage(&[from]),
+    ]
+    .concat()
+}
+
+/// A format 3 context rule: one coverage per input position, and
+/// `(sequence index, lookup index)` records.
+pub fn context3(input: &[&[u16]], records: &[(u16, u16)]) -> Vec<u8> {
+    let header = 6 + 2 * input.len() + 4 * records.len();
+    let mut out = [u16(3), u16(input.len() as u16), u16(records.len() as u16)].concat();
+    let mut coverages = Vec::new();
+    for glyphs in input {
+        out.extend(u16((header + coverages.len()) as u16));
+        coverages.extend(coverage(glyphs));
+    }
+    for (sequence, lookup) in records {
+        out.extend([u16(*sequence), u16(*lookup)].concat());
+    }
+    out.extend(coverages);
+    out
+}
+
+/// A format 1 reverse chaining substitution of `input` before
+/// `lookahead`, to `to`.
+pub fn reverse1(input: u16, lookahead: u16, to: u16) -> Vec<u8> {
+    let first = coverage(&[input]);
+    let header = 14_u16;
+    let lookahead_at = header + first.len() as u16;
+    [
+        u16(1),
+        u16(header), // coverage
+        u16(0),      // no backtrack
+        u16(1),
+        u16(lookahead_at),
+        u16(1),
+        u16(to),
+        first,
+        coverage(&[lookahead]),
+    ]
+    .concat()
+}
+
+/// A format 2 pair adjustment: `first`'s class before `second`'s class
+/// moves `first`'s x advance by `value`.
+pub fn pair_pos2(first: u16, second: u16, value: i16) -> Vec<u8> {
+    let class_of = |glyph: u16| [u16(1), u16(glyph), u16(1), u16(1)].concat();
+    let first_coverage = coverage(&[first]);
+    let classes_at = 24 + first_coverage.len() as u16;
+    [
+        u16(2),
+        u16(24),     // coverage, after the records
+        u16(0x0004), // valueFormat1: XAdvance
+        u16(0),      // valueFormat2
+        u16(classes_at),
+        u16(classes_at + 8),
+        u16(2),
+        u16(2), // class counts
+        i16(0),
+        i16(0),
+        i16(0),
+        i16(value), // records, class 1 by class 2
+        first_coverage,
+        class_of(first),
+        class_of(second),
+    ]
+    .concat()
+}
+
+/// A format 1 cursive attachment: `exit_glyph` exits at `exit`,
+/// `entry_glyph` (the higher id) enters at `entry`.
+pub fn cursive1(exit_glyph: u16, exit: (i16, i16), entry_glyph: u16, entry: (i16, i16)) -> Vec<u8> {
+    let glyphs = coverage(&[exit_glyph, entry_glyph]);
+    let anchors_at = 14 + glyphs.len() as u16;
+    [
+        u16(1),
+        u16(14),
+        u16(2),
+        u16(0),
+        u16(anchors_at),
+        u16(anchors_at + 6),
+        u16(0),
+        glyphs,
+        anchor(exit),
+        anchor(entry),
+    ]
+    .concat()
+}
+
+/// A format 1 mark-to-base attachment of `mark` at `mark_anchor` to `base`
+/// at `base_anchor`, in one mark class.
+pub fn mark_base1(
+    mark: u16,
+    base: u16,
+    mark_anchor: (i16, i16),
+    base_anchor: (i16, i16),
+) -> Vec<u8> {
+    [
+        u16(1),
+        u16(12),
+        u16(18),
+        u16(1),
+        u16(24),
+        u16(36), // coverages, class count, arrays
+        coverage(&[mark]),
+        coverage(&[base]),
+        u16(1),
+        u16(0),
+        u16(6),
+        anchor(mark_anchor), // MarkArray
+        u16(1),
+        u16(4),
+        anchor(base_anchor), // BaseArray
+    ]
+    .concat()
+}
+
+/// A legacy (OpenType) `kern` table of one format 1 state machine whose
+/// class table gives `classed` class 4, and every other glyph none.
+pub fn kern1(classed: u16) -> Vec<u8> {
+    let machine = [
+        u16(5),  // classes
+        u16(10), // class table
+        u16(16), // state array
+        u16(26), // entry table
+        u16(30), // value table
+        u16(classed),
+        u16(1),
+        vec![4, 0],  // the class, padded
+        vec![0; 10], // two states of five classes
+        u16(0),
+        u16(0), // one entry: state 0, no flags
+    ]
+    .concat();
+    let length = 6 + machine.len() as u16;
+    [u16(0), u16(1), u16(0), u16(length), u16(0x0101), machine].concat()
 }
 
 /// The font file: a table directory, then each table padded to 4 bytes,

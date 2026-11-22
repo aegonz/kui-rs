@@ -74,6 +74,12 @@ fn the_engine_api_names_no_lock() {
 /// The owned engine's own files: none may hold a lock, an atomic or a
 /// clock read anywhere outside its tests. The scan is per file: a lock
 /// reached through a call into another module is not seen.
+///
+/// One module is reached on purpose: `numeric/table.rs`, where the
+/// numeric tables are published. At frame start the engine makes one
+/// atomic load there, and takes the board's lock only by `try_lock`, so
+/// no frame waits on it; declaring a numeric style at prewarm locks the
+/// board and may start the proof's thread.
 const ENGINE_FILES: &[&str] = &["engine.rs", "library.rs", "raster.rs"];
 
 /// Lock, atomic and clock spellings, the old core's lock among them.

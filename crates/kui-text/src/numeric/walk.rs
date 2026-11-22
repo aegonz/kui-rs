@@ -14,7 +14,7 @@
 //! are allocated but never set on alphabet glyphs (only around U+2044).
 //!
 //! Every character starts at its cmap glyph and follows the reached lookups
-//! in harfrust's order. The binding rule (TR ruling 1):
+//! in harfrust's order. A rule binds the characters it can change:
 //!
 //! - GSUB single substitution, and alternate at value 1, move the glyph:
 //!   context-free, so the single shape holds the result.
@@ -106,8 +106,12 @@ const RAND: Tag = Tag::new(b"rand");
 /// switches applied.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WalkFeatures {
-    /// Each feature on, and whether its alternates are random.
+    /// Each feature on every glyph.
     on: Vec<Tag>,
+    /// The features harfrust's map holds for the glyphs a range sets
+    /// (`frac`, `numr`, `dnom`): on no alphabet glyph, but they still
+    /// stage a required feature of their tag.
+    ranged: Vec<Tag>,
 }
 
 impl WalkFeatures {
@@ -121,14 +125,20 @@ impl WalkFeatures {
             .filter(|(_, global)| *global)
             .map(|(tag, _)| Tag::new(tag))
             .collect();
+        let mut ranged: Vec<Tag> = HARFRUST_DEFAULT_FEATURES
+            .iter()
+            .filter(|(_, global)| !*global)
+            .map(|(tag, _)| Tag::new(tag))
+            .collect();
         for (tag, value) in switches {
             let tag = Tag::new(tag);
             on.retain(|known| *known != tag);
+            ranged.retain(|known| *known != tag);
             if *value != 0 {
                 on.push(tag);
             }
         }
-        Self { on }
+        Self { on, ranged }
     }
 
     /// The numeric style's features ([`crate::style::NUMERIC_FEATURES`]).
@@ -148,6 +158,13 @@ impl WalkFeatures {
     #[must_use]
     pub fn is_on(&self, tag: Tag) -> bool {
         self.on.contains(&tag)
+    }
+
+    /// Whether harfrust's feature map holds `tag` with a non-zero value,
+    /// on every glyph or on a range's: a required feature of that tag
+    /// takes its stage (`hb/ot_map.rs`, `compile`).
+    fn mapped(&self, tag: Tag) -> bool {
+        self.is_on(tag) || self.ranged.contains(&tag)
     }
 
     /// `kern` is on: the AAT kerning formats that read the kern mask apply.
@@ -674,7 +691,7 @@ impl<'a> Walker<'a> {
         let unreadable = |_| FailClosed::Unreadable;
         if let Some(table) = optional(self.font.kerx()).map_err(unreadable)? {
             for subtable in table.subtables().iter() {
-                let Ok(subtable) = subtable else { continue };
+                let subtable = subtable.map_err(unreadable)?;
                 let machine = match subtable.kind() {
                     Ok(kerx::SubtableKind::Format1(format)) => {
                         classes_a_glyph(&|glyph| format.state_table.class(glyph.into()).ok())
@@ -692,7 +709,7 @@ impl<'a> Walker<'a> {
         }
         if let Some(table) = optional(self.font.kern()).map_err(unreadable)? {
             for subtable in table.subtables() {
-                let Ok(subtable) = subtable else { continue };
+                let subtable = subtable.map_err(unreadable)?;
                 let machine = match subtable.kind() {
                     Ok(kern::SubtableKind::Format1(format)) => {
                         classes_a_glyph(&|glyph| format.class(glyph).ok().map(u16::from))
@@ -1015,7 +1032,7 @@ fn reached_lookups(
     let required = langsys.required_feature_index();
     if required != 0xFFFF {
         let tag = list.get(required)?.tag;
-        let stage = if gsub && tag != FIRST_STAGE && features.is_on(tag) {
+        let stage = if gsub && tag != FIRST_STAGE && features.mapped(tag) {
             &mut rest
         } else {
             &mut first
