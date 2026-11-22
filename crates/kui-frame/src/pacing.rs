@@ -7,7 +7,7 @@
 //! refresh it targets, and when to make the present call. It is pure: the
 //! host gives it the time (stamps on the [`crate::timings::stamp_ns`]
 //! clock) and the presented readings, and it reads no clock, takes no lock
-//! and allocates nothing. It productises the V3' pacer that session 7
+//! and allocates nothing after [`Pacer::new`]. It productises the V3' pacer that session 7
 //! measured (`leo/v2-f101-probe`, 35bc990d), without that probe's timer.
 //!
 //! # The rules
@@ -385,6 +385,9 @@ pub struct PaceReading {
     /// Its G-time ([`Pacer::on_gpu_time`]), when it was known at the
     /// reading.
     pub gpu_ns: Option<u64>,
+    /// Its GPU end as the judge read it: its submit's return
+    /// ([`Pacer::on_present_called`]) plus `gpu_ns`, on the stamp clock.
+    pub gpu_end_ns: Option<u64>,
 }
 
 /// The pacer's counts since it was made.
@@ -700,14 +703,19 @@ pub struct Pacer {
     /// The skip due is that probe: applied, it is done; dropped after idle,
     /// it is due again.
     confirm_due: bool,
-    reserve: ReserveController,
+    /// Boxed, as is `gpu`: the two hold about 2.7 KB that an unpaced loop
+    /// never reads, kept out of the window loop's own struct so that its
+    /// other fields stay near its start (measured on the timing check:
+    /// host/idle_tick +1.18 % with them inline, +0.53 % boxed). One
+    /// allocation each, in [`Pacer::new`].
+    reserve: Box<ReserveController>,
     /// How the call lead is planned (rule 5).
     plan_kind: PacePlan,
     /// The window's presentation path: the GPU-end plan's key names it.
     path: PacePath,
     /// The newest G-times on this display and path, and the prediction for
     /// the next frame they give, kept as each arrives.
-    gpu: GpuTimes,
+    gpu: Box<GpuTimes>,
     gpu_predicted: Option<GpuPrediction>,
     /// The newest frame id a present call gave ([`Pacer::on_present_called`]).
     last_called_id: Option<u64>,
@@ -730,7 +738,7 @@ impl Default for Pacer {
 }
 
 impl Pacer {
-    /// No display yet.
+    /// No display yet. Allocates the reserve and the G-time ring, once.
     pub fn new() -> Self {
         Self {
             display: None,
@@ -754,10 +762,10 @@ impl Pacer {
             probe_due: false,
             confirm_at: None,
             confirm_due: false,
-            reserve: ReserveController::new(),
+            reserve: Box::new(ReserveController::new()),
             plan_kind: PacePlan::GpuEnd,
             path: PacePath::WINDOWED,
-            gpu: GpuTimes::new(),
+            gpu: Box::new(GpuTimes::new()),
             gpu_predicted: None,
             last_called_id: None,
             gpu_from_id: 0,
@@ -1257,6 +1265,9 @@ impl Pacer {
             floor: after.unwrap_or(floor),
             landing,
             gpu_ns: frame.gpu_ns,
+            gpu_end_ns: frame
+                .gpu_ns
+                .map(|gpu| frame.submitted_ns.saturating_add(gpu)),
         })
     }
 
@@ -3543,9 +3554,9 @@ mod tests {
         assert_eq!(sim.pacer.reserve().reserve_ns(), windowed);
     }
 
-    /// A path change holds the frames planned on the key it leaves (the
-    /// started frame and those waiting for their readings): their landings
-    /// move nothing on the new key. The G-times of frames called before it
+    /// A path change, or a plan change, holds the frames planned on the key
+    /// it leaves (the started frame and those waiting for their readings):
+    /// their landings move nothing on the new key. The G-times of frames called before it
     /// join neither the new path's prediction nor its count of eight, though
     /// a frame waiting for its reading still takes its own; the next frame's
     /// G-time joins (the positive control).
@@ -3586,6 +3597,16 @@ mod tests {
         assert_eq!(frame.gpu_ns, Some(9 * MS));
         sim.pacer.on_gpu_time(newest + 1, 1_400 * US);
         assert_eq!(sim.pacer.gpu.pushed(), 1, "the new path's");
+
+        // A plan change holds them too.
+        let mut plan = Sim::gpu_end(PANEL, 1, 0, MS, 1_400 * US);
+        plan.run(100);
+        plan.pacer.set_plan(PacePlan::OneSided);
+        let after = in_flight(&plan.pacer);
+        assert!(
+            !after.is_empty() && after.iter().all(|&(_, held)| held),
+            "{after:?}"
+        );
     }
 
     /// A GPU event (three frames of 9 ms) is the GPU's: the judge reads
