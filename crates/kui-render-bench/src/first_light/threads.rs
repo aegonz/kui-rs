@@ -324,10 +324,35 @@ mod mach {
         use super::super::{CpuTable, Group};
         use super::census;
 
-        fn spin(time: Duration) {
-            let end = Instant::now() + time;
-            while Instant::now() < end {
-                std::hint::spin_loop();
+        /// The CPU time the spinner spins for: 10 ms over what the census
+        /// must see.
+        const SPIN: Duration = Duration::from_millis(30);
+        /// How long the spinner may take to get it before the test gives up
+        /// on a machine too loaded for it (as the CPU-time test in
+        /// `kui_host::app::ui_thread` does); a pass returns long before.
+        const SPIN_CAP: Duration = Duration::from_secs(10);
+
+        /// This thread's own CPU time (user and system),
+        /// `CLOCK_THREAD_CPUTIME_ID`: the kernel's count the census reads.
+        fn thread_cpu() -> Duration {
+            kui_host::app::ui_thread::thread_cpu_time().expect("a thread CPU clock")
+        }
+
+        /// Spin until this thread has had `cpu` of CPU time, or `cap` of
+        /// wall time has passed; returns the CPU time it had. A wall-time
+        /// spin gets less CPU than its length on a loaded machine (F-271:
+        /// 17.5 ms in a 30 ms spin under the full floor).
+        fn spin_cpu(cpu: Duration, cap: Duration) -> Duration {
+            let start = thread_cpu();
+            let end = Instant::now() + cap;
+            loop {
+                let had = thread_cpu().saturating_sub(start);
+                if had >= cpu || Instant::now() >= end {
+                    return had;
+                }
+                for _ in 0..1_000 {
+                    std::hint::spin_loop();
+                }
             }
         }
 
@@ -335,16 +360,20 @@ mod mach {
         fn a_census_sees_a_named_thread_spin_and_its_taker() {
             let first = census(1).expect("a census");
             let (go, wait) = std::sync::mpsc::channel::<()>();
-            let (done, finished) = std::sync::mpsc::channel::<()>();
+            let (done, finished) = std::sync::mpsc::channel::<Duration>();
             let spinner = std::thread::Builder::new()
                 .name("census-spinner".to_owned())
                 .spawn(move || {
-                    spin(Duration::from_millis(30));
-                    done.send(()).expect("the test waits");
+                    let had = spin_cpu(SPIN, SPIN_CAP);
+                    done.send(had).expect("the test waits");
                     let _ = wait.recv();
                 })
                 .expect("a thread");
-            finished.recv().expect("the spinner spun");
+            let had = finished.recv().expect("the spinner spun");
+            assert!(
+                had >= SPIN,
+                "the spinner had only {had:?} of CPU in {SPIN_CAP:?} of wall time: the machine is too loaded for this test"
+            );
             let last = census(1 + 40_000_000).expect("a census");
             go.send(()).expect("the spinner waits");
             spinner.join().expect("the spinner");
