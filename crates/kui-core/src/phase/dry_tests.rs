@@ -1,8 +1,8 @@
 //! Dry queries (design §8: the charge, the `dry_used` walk, the spare's
-//! scope, the late run of a dry hit before a commit under other constraints
-//! or an unmeasure) and F-132's layout rounds
-//! (§9: a virtual list, a node mounted in round 2, a nested pair, the
-//! two-a-frame bound and the cap).
+//! scope, the late run of a dry hit before a commit under other
+//! constraints or an unmeasure) and F-132's layout rounds (§9: a virtual
+//! list, a node mounted in round 2, a nested pair, the two-a-frame bound
+//! and the cap).
 
 use std::cell::Cell;
 
@@ -52,8 +52,8 @@ enum Commit {
 
 /// A two-pass parent: it asks each child its size, under `ask` (`twice`:
 /// twice) and, with `at_committed`, first under its committed constraints
-/// (the query its entry answers); then commits it, unless flag 0 is set and `skip`. Its
-/// width is the widest answer, its height its children's.
+/// (the query its entry answers); then commits it, unless flag 0 is set
+/// and `skip`. Its width is the widest answer, its height its children's.
 struct Asker {
     st: StateId<World>,
     ask: Option<Constraints>,
@@ -523,8 +523,9 @@ fn a_dry_hit_then_a_commit_under_other_constraints_runs_late() {
     assert_eq!((lay.width(parent), lay.width(child)), (180.0, 180.0));
 }
 
-/// Rule 4, unmeasured: a dry hit the parent then leaves unmeasured runs late before its
-/// entry is cleared, so a later change of the child re-runs the parent.
+/// Rule 4, unmeasured: a dry hit the parent then leaves unmeasured runs
+/// late before its entry is cleared, so a later change of the child
+/// re-runs the parent.
 #[test]
 fn a_dry_hit_left_unmeasured_runs_late() {
     let mut lay = Lay::new(800);

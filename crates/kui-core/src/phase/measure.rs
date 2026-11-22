@@ -226,9 +226,10 @@ pub(crate) struct Layout {
     /// commit owe a late run (rule 4), checked on a commit's miss path.
     pub(crate) asked: u32,
     /// A Measure mark was deferred to the next frame in this one (a
-    /// Measure write's reader, with strict phase writes off): until then a
-    /// clean node's committed size may be stale, so a late run may answer
-    /// otherwise than its entry did.
+    /// Measure reader of a write applied at or after Measure's boundary,
+    /// with strict phase writes off): until then a clean node's committed
+    /// size may be stale, so a late run may answer otherwise than its entry
+    /// did.
     pub(crate) deferred_measure: bool,
     #[cfg(feature = "mutants")]
     pub(crate) mutant: Option<LayoutMutant>,
