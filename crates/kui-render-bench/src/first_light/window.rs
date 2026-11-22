@@ -102,8 +102,8 @@ use std::time::{Duration, Instant};
 use kui_frame::link_thread::{LinkControl, LinkHandle, LinkThread};
 use kui_frame::timings::{FrameStage, FrameTimings, stamp_ns, timing_epoch};
 use kui_frame::{
-    ControlFlow, LinkSink, LinkTick, PaceDisplay, PaceReading, PaceStart, Pacer, SlotOutcome,
-    TickArrival,
+    ControlFlow, Landing, LinkSink, LinkTick, PaceDisplay, PacePlan, PaceReading, PaceStart, Pacer,
+    SlotOutcome, TickArrival,
 };
 use kui_host::app::event_clock::{EventClock, OsInputKind};
 use kui_host::app::ui_thread::{
@@ -138,7 +138,7 @@ use winit::window::{Window, WindowId};
 
 use objc2_app_kit_03::{NSScreen, NSWindow};
 
-use super::args::{Args, FirstFrame};
+use super::args::{Args, FirstFrame, PacePlanArm};
 use super::placement::{
     self, DisplayCheck, Placement, RATE_TOLERANCE, RateCheck, Rect, WindowRead,
 };
@@ -870,6 +870,7 @@ impl App {
         );
         let proxy = self.proxy.clone();
         let id = window.id();
+        let (plan, fixed_lead) = pace_arms(args);
         let thread = WindowLoop::new(WindowLoopParts {
             core,
             presenter: ArmSurface {
@@ -886,6 +887,7 @@ impl App {
             occluded: true,
             display: Some(display),
         })
+        .with_pace_arms(plan, fixed_lead)
         .spawn(UiThread {
             name: if measured {
                 "kui-first-light-frame".to_owned()
@@ -1548,6 +1550,9 @@ impl FirstLight {
             "jitter_span_ns": args.jitter_seed.map(|_| self.meta.pace_period_ns),
             "drawables_arm": args.drawables,
             "keep_link_arm": args.keep_link,
+            "pace_plan_arm": format!("{:?}", args.pace_plan),
+            "pace_fixed_m_us_arm": args.pace_fixed_m_us,
+            "pace_fixed_e_us_arm": args.pace_fixed_e_us,
         })
     }
 
@@ -1721,6 +1726,9 @@ impl UiCore<SurfaceFrame> for FirstLight {
             record.pace_target_ns = Some(pace.target_ns);
             record.pace_call_ns = Some(pace.call_ns);
             record.pace_m_ns = Some(pace.reserve_ns);
+            record.pace_margin_ns = pace.margin_ns;
+            record.pace_gpu_predicted_ns = pace.gpu_predicted_ns;
+            record.pace_lead_held = Some(pace.lead_held);
         }
         if let Some(input) = self.input.take() {
             self.scene.move_pointer(self.pointer, &mut self.delta);
@@ -1818,6 +1826,8 @@ impl UiCore<SurfaceFrame> for FirstLight {
             record.pace_skipped_targets = Some(note.counts.skipped_targets);
             record.pace_probes = Some(note.counts.probes);
             record.pace_acquire_moves = Some(note.counts.acquire_moves);
+            record.pace_landing = note.reading.map(|reading| landing_name(reading.landing));
+            record.gpu_cost_ns = note.reading.and_then(|reading| reading.gpu_ns);
         }
     }
 
@@ -2083,6 +2093,29 @@ fn write_json(path: &Path, value: &serde_json::Value) -> Result<(), String> {
         std::fs::File::create(path).map_err(|error| format!("{}: {error}", path.display()))?;
     serde_json::to_writer(std::io::BufWriter::new(file), value)
         .map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// The pacer's plan and fixed lead for the run's `--pace-*` arms.
+fn pace_arms(args: &Args) -> (PacePlan, Option<i64>) {
+    let plan = match args.pace_plan {
+        PacePlanArm::GpuEnd => PacePlan::GpuEnd,
+        PacePlanArm::Call => PacePlan::Call,
+        PacePlanArm::OneSided => PacePlan::OneSided,
+    };
+    (plan, args.pace_fixed_lead_ns())
+}
+
+/// A reserve landing's name in the frame file.
+const fn landing_name(landing: Landing) -> &'static str {
+    match landing {
+        Landing::Off => "off",
+        Landing::Clean => "clean",
+        Landing::ReserveMiss => "reserve",
+        Landing::CostMiss => "cost",
+        Landing::Stretch => "stretch",
+        Landing::CompositorMiss => "compositor",
+        Landing::GpuMiss => "gpu",
+    }
 }
 
 #[cfg(test)]
@@ -2479,5 +2512,81 @@ mod tests {
         assert!(matches!(core.next_wake(woke), ControlFlow::WaitUntil(_)));
         assert_eq!(core.wake_ns, None);
         assert_eq!((core.iterations, core.built), (2, 2));
+    }
+
+    /// A paced frame's record carries the GPU-end plan it was planned with
+    /// (E, g_hat, held) from its start, and how the pacer read it (its
+    /// landing, its G-time) from its reading, filed under its own frame
+    /// when the reading comes after a later frame's start.
+    #[test]
+    fn a_paced_frames_record_carries_its_gpu_end_plan_and_reading() {
+        let shared = DeviceShared::new(&DeviceOptions::default())
+            .unwrap_or_else(|error| panic!("{error}: the GPU tests need a Metal adapter"));
+        let bridge = Arc::new(Bridge::default());
+        let mut core = core(&shared, &bridge);
+        let at = Instant::now();
+        let planned = |frame_id: u64, margin_ns, held| FrameContext {
+            pace: Some(PaceStart {
+                target_ns: stamp_ns(at) + frame_id * 8_333_333,
+                call_ns: stamp_ns(at) + frame_id * 8_333_333 - 700_000,
+                reserve_ns: 700_000,
+                period_ns: 8_333_333,
+                margin_ns,
+                gpu_predicted_ns: Some(900_000),
+                lead_held: held,
+            }),
+            ..frame(frame_id, at + PERIOD * u32::try_from(frame_id).unwrap_or(0))
+        };
+        assert!(core.build(&planned(1, Some(-200_000), false)));
+        assert!(core.build(&planned(2, None, true)));
+        let pacer = Pacer::new();
+        let reading = PaceReading {
+            late: 1,
+            floor: 0,
+            landing: Landing::GpuMiss,
+            gpu_ns: Some(1_234_000),
+        };
+        core.paced(Some(1), &pacer, Some(reading));
+        let first = core.frames[0];
+        assert_eq!(first.pace_margin_ns, Some(-200_000));
+        assert_eq!(first.pace_gpu_predicted_ns, Some(900_000));
+        assert_eq!(first.pace_lead_held, Some(false));
+        assert_eq!(first.pace_landing, Some("gpu"));
+        assert_eq!(first.gpu_cost_ns, Some(1_234_000));
+        let second = core.frames[1];
+        assert_eq!(
+            (
+                second.pace_margin_ns,
+                second.pace_lead_held,
+                second.pace_landing
+            ),
+            (None, Some(true), None)
+        );
+        let json = serde_json::to_value(first).expect("a record");
+        assert_eq!(json["pace_landing"], "gpu");
+        assert_eq!(json["gpu_cost_ns"], 1_234_000);
+    }
+
+    /// Each `--pace-plan` arm reaches the pacer as its plan, with its fixed
+    /// m or E in ns.
+    #[test]
+    fn the_pace_arms_reach_the_pacer_as_named() {
+        let arms = |flags: &[&str]| {
+            let command = std::iter::once("kui-first-light").chain(flags.iter().copied());
+            pace_arms(&Args::parse_from_checked(command).expect("the flags"))
+        };
+        assert_eq!(arms(&[]), (PacePlan::GpuEnd, None));
+        assert_eq!(
+            arms(&["--pace-fixed-e-us", "-717"]),
+            (PacePlan::GpuEnd, Some(-717_000))
+        );
+        assert_eq!(
+            arms(&["--pace-plan", "call", "--pace-fixed-m-us", "900"]),
+            (PacePlan::Call, Some(900_000))
+        );
+        assert_eq!(
+            arms(&["--pace-plan", "one-sided"]),
+            (PacePlan::OneSided, None)
+        );
     }
 }

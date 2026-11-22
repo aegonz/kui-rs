@@ -89,12 +89,37 @@
 //!    it is the lowest reading since the last burst; a burst's own readings
 //!    replace it within [`FLOOR_SPAN`], and a path that went deeper becomes
 //!    the floor by the floor-rise rule (three skipped targets).
-//! 5. **The lead is the learned reserve m** ([`ReserveController`], keyed
-//!    by display and drawables, learned per display from its misses). The
-//!    call goes at target − m; m is signed, but starts at
-//!    [`crate::PACED_RESERVE_START`] (1.5 ms) on every display and is
-//!    learned down to [`crate::PACED_RESERVE_MIN`] (0.5 ms) at the least,
-//!    from session 8's lead sweep (the evidence is on those constants).
+//! 5. **The lead is planned from the frame's predicted GPU end** (ADR-050,
+//!    [`PacePlan::GpuEnd`], the default). The present call returns before
+//!    the GPU is done, so a fixed lead serves one GPU cost. The host gives
+//!    the pacer each frame's G-time as a later present finds it
+//!    ([`Pacer::on_gpu_time`]); [`GpuTimes`] predicts the next frame's
+//!    (g_hat), and the call goes at target − m' with m' = E + g_hat, held
+//!    within [[`crate::PACED_RESERVE_MIN`], 3/4 T]: the frame's predicted
+//!    GPU end lands E before its target. E is learned by the reserve
+//!    ([`ReserveController::follow_end_lead`]) per display, drawables and
+//!    path ([`Pacer::set_path`]: full screen is another surface), from
+//!    misses judged on the GPU end; its first value puts the first frame
+//!    planned with a prediction at [`crate::PACED_RESERVE_START`] (1.5 ms),
+//!    the start a call lead had before. A frame is planned cold, at that
+//!    start, with fewer than [`crate::GPU_KNOWN_MIN`] G-times known (after a
+//!    display or path change they start again), and after idle: on the DELL
+//!    a burst's first frame after a 2 s rest took the GPU 2.4 ms at the
+//!    p90 against 0.79 ms in steady frames (the 2026-11-20 and -21 window
+//!    runs). The judge reads the GPU end of each frame from its G-time,
+//!    which in every steady frame of those runs was known before its
+//!    reading; a late frame whose G-time is unknown at its reading, or ran
+//!    [`crate::GPU_MISS_EXCESS`] past its prediction, is a GPU miss
+//!    ([`Landing::GpuMiss`]): it moves nothing, and is not the display's for
+//!    the floor-rise rule.
+//!
+//!    The other plans: [`PacePlan::Call`] calls at target − m, the reserve m
+//!    learned per display and drawables from its misses (signed, starting
+//!    at 1.5 ms and learned down to 0.5 ms at the least, from session 8's
+//!    lead sweep; the evidence is on those constants), and
+//!    [`PacePlan::OneSided`], the fallback, at m + max(0, g_hat − g_ref).
+//!    [`Pacer::set_fixed_lead`] holds m, or E, for a measurement arm.
+//!
 //!    The reserve judges each frame against the floor. Until the first
 //!    judged reading teaches the reserve its on-time phase, frames are
 //!    called at the reserve's ceiling (3/4 T), so the first floor is read
@@ -163,8 +188,11 @@
 
 use std::time::Duration;
 
+use crate::gpu_time::{GPU_REF_FRAMES, GpuTimes};
 use crate::presented_join::refreshes_after_target;
-use crate::reserve::{Landing, PresentedOutcome, ReserveController, ReserveKey};
+use crate::reserve::{
+    GpuEndOutcome, Landing, PacePath, PresentedOutcome, ReserveController, ReserveKey, Scheduled,
+};
 
 /// The lowest rate, in Hz, at which a fixed-rate display takes three
 /// drawables.
@@ -257,6 +285,24 @@ pub enum RefreshKind {
     Adaptive,
 }
 
+/// How the pacer places each frame's present call (rule 5 in the module
+/// docs; ADR-050).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PacePlan {
+    /// From the frame's predicted GPU end (the default): the call lead is
+    /// m' = E + g_hat, so the GPU's predicted end lands E before the
+    /// target; E is learned per (display, frame latency, path).
+    #[default]
+    GpuEnd,
+    /// At target − m, with m learned per (display, frame latency): the plan
+    /// before ADR-050, and the measurement arms' fixed m.
+    Call,
+    /// The fallback (ADR-050, "Alternatives"): m' = m + max(0, g_hat −
+    /// g_ref), m learned as [`PacePlan::Call`]'s and g_ref a slow baseline
+    /// ([`crate::GPU_REF_FRAMES`]). It never calls later than m.
+    OneSided,
+}
+
 /// The display a window is on, as the host reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PaceDisplay {
@@ -293,10 +339,22 @@ pub struct PaceStart {
     pub target_ns: u64,
     /// When its present call goes: target − m. Hold the call until then.
     pub call_ns: u64,
-    /// The m it is scheduled with, signed.
+    /// The call lead m it is scheduled with, signed (on the GPU-end plan
+    /// m' = E + g_hat within the bounds).
     pub reserve_ns: i64,
     /// The grid's period.
     pub period_ns: u64,
+    /// The GPU-end plan's margin E it was planned with; `None` on the
+    /// other plans, and before E is anchored.
+    pub margin_ns: Option<i64>,
+    /// The GPU time predicted for it when it was planned
+    /// ([`GpuTimes::predict_ns`]), on every plan; `None` while fewer than
+    /// [`crate::GPU_KNOWN_MIN`] were known. A held lead did not use it.
+    pub gpu_predicted_ns: Option<u64>,
+    /// The GPU-end plan held its lead at a bound, at the start (a cold
+    /// frame) or at the ceiling (the phase not yet learned): its landing
+    /// moves nothing.
+    pub lead_held: bool,
 }
 
 /// What the host does next.
@@ -324,6 +382,9 @@ pub struct PaceReading {
     /// a late one (planned before the skip that drains it), which the
     /// reserve does not read.
     pub landing: Landing,
+    /// Its G-time ([`Pacer::on_gpu_time`]), when it was known at the
+    /// reading.
+    pub gpu_ns: Option<u64>,
 }
 
 /// The pacer's counts since it was made.
@@ -467,6 +528,12 @@ struct Unread {
     on_grid: bool,
     /// Planned after idle (rule 4).
     after_idle: bool,
+    /// Its GPU-end plan ([`Lead`]).
+    lead: Lead,
+    /// Its submit's return, on the stamp clock.
+    submitted_ns: u64,
+    /// Its G-time, once [`Pacer::on_gpu_time`] gave it.
+    gpu_ns: Option<u64>,
 }
 
 /// The newest started frame.
@@ -477,7 +544,19 @@ struct Pending {
     reserve_ns: i64,
     on_grid: bool,
     after_idle: bool,
+    lead: Lead,
     called: bool,
+}
+
+/// What a frame's call lead was planned from, beyond the lead itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Lead {
+    /// The GPU-end plan's E.
+    margin_ns: Option<i64>,
+    /// The G-time it was planned with.
+    gpu_predicted_ns: Option<u64>,
+    /// Held at a bound, cold, or before the phase (GPU-end plan).
+    held: bool,
 }
 
 /// The next frame's plan.
@@ -491,6 +570,7 @@ struct Plan {
     /// More than (drawables + floor) refreshes after the previous target:
     /// no queue is in front of it (rule 4).
     after_idle: bool,
+    lead: Lead,
     /// Planned again after a late wake: woken late again, it is planned
     /// from the wake and starts at once.
     replanned: bool,
@@ -621,6 +701,20 @@ pub struct Pacer {
     /// it is due again.
     confirm_due: bool,
     reserve: ReserveController,
+    /// How the call lead is planned (rule 5).
+    plan_kind: PacePlan,
+    /// The window's presentation path: the GPU-end plan's key names it.
+    path: PacePath,
+    /// The newest G-times on this display and path, and the prediction for
+    /// the next frame they give, kept as each arrives.
+    gpu: GpuTimes,
+    gpu_predicted: Option<u64>,
+    /// The one-sided plan's baseline g_ref; `None` until
+    /// [`GPU_REF_FRAMES`] G-times are known.
+    gpu_ref: Option<u64>,
+    /// A measurement arm, not the product: the plan's learned quantity held
+    /// at this value (m on the call-lead plans, E on the GPU-end plan).
+    fixed_lead_ns: Option<i64>,
     counts: PaceCounts,
 }
 
@@ -656,14 +750,113 @@ impl Pacer {
             confirm_at: None,
             confirm_due: false,
             reserve: ReserveController::new(),
+            plan_kind: PacePlan::GpuEnd,
+            path: PacePath::WINDOWED,
+            gpu: GpuTimes::new(),
+            gpu_predicted: None,
+            gpu_ref: None,
+            fixed_lead_ns: None,
             counts: PaceCounts::default(),
         }
     }
 
+    /// Plan the call lead by `plan` (the GPU-end plan by default). A change
+    /// follows the display's reserve key for that plan.
+    pub fn set_plan(&mut self, plan: PacePlan) {
+        if plan != self.plan_kind {
+            self.plan_kind = plan;
+            self.follow_key();
+        }
+    }
+
+    /// How the call lead is planned.
+    pub const fn plan(&self) -> PacePlan {
+        self.plan_kind
+    }
+
+    /// A measurement arm, not the product: hold the plan's learned quantity
+    /// at `lead_ns` (m on the call-lead plans, for every frame; E on the
+    /// GPU-end plan, for each frame it plans from a prediction), or learn
+    /// it again (`None`). The reserve still reads every landing; only the
+    /// plans ignore it. Kept across display moves.
+    pub const fn set_fixed_lead(&mut self, lead_ns: Option<i64>) {
+        self.fixed_lead_ns = lead_ns;
+    }
+
+    /// The window's frames now take `path` to the glass (full screen or on
+    /// the desktop). Another path is another surface: the G-times start
+    /// again, and the GPU-end plan follows that path's key (its E is kept
+    /// per path).
+    pub fn set_path(&mut self, path: PacePath) {
+        if path != self.path {
+            self.path = path;
+            self.clear_gpu();
+            self.follow_key();
+        }
+    }
+
+    /// One frame's G-time: from its submit's return to the end of the GPU
+    /// sentinel committed after it (kui-host's `gpu_completion`), as a
+    /// later frame's present read it. It joins the prediction and, while
+    /// the frame waits for its reading, the frame (rule 5).
+    pub fn on_gpu_time(&mut self, frame_id: u64, gpu_ns: u64) {
+        self.gpu.push(gpu_ns);
+        self.gpu_predicted = self.gpu.predict_ns();
+        if self.gpu_ref.is_none() && self.gpu.pushed() >= GPU_REF_FRAMES {
+            self.gpu_ref = self.gpu.median_ns();
+        }
+        if let Some(frame) = self
+            .unread
+            .iter_mut()
+            .flatten()
+            .find(|frame| frame.id == frame_id)
+        {
+            frame.gpu_ns = Some(gpu_ns);
+        }
+    }
+
+    /// The GPU time predicted for the next frame; `None` while fewer than
+    /// [`crate::GPU_KNOWN_MIN`] are known on this display and path.
+    pub const fn gpu_prediction(&self) -> Option<u64> {
+        self.gpu_predicted
+    }
+
+    /// Forget the G-times: a new display or path.
+    const fn clear_gpu(&mut self) {
+        self.gpu.clear();
+        self.gpu_predicted = None;
+        self.gpu_ref = None;
+    }
+
+    /// Follow the display's reserve key for the plan: the GPU-end plan's
+    /// names the path, the call-lead plans' the desktop's (their m is the
+    /// display's, as before ADR-050).
+    fn follow_key(&mut self) {
+        let Some(display) = self.display else {
+            return;
+        };
+        let period = Duration::from_nanos(display.period_ns);
+        let mut key = ReserveKey {
+            display: display.id,
+            frame_latency: display.drawables() - 1,
+            path: PacePath::WINDOWED,
+        };
+        match self.plan_kind {
+            PacePlan::GpuEnd => {
+                key.path = self.path;
+                self.reserve.follow_end_lead(key, period);
+            }
+            PacePlan::Call | PacePlan::OneSided => {
+                self.reserve.follow_paced(key, period);
+            }
+        }
+    }
+
     /// The window is on `display`. A new display, or a new rate or kind on
-    /// the same one, resets the grid, the floor, the skip state and the
-    /// unread frames, and follows the display's reserve key (its m is kept
-    /// per display). Returns the drawables the host gives the layer.
+    /// the same one, resets the grid, the floor, the skip state, the unread
+    /// frames and the G-times, and follows the display's reserve key (its
+    /// lead is kept per display). Returns the drawables the host gives the
+    /// layer.
     pub fn follow(&mut self, display: PaceDisplay) -> u32 {
         if self.display != Some(display) {
             self.display = Some(display);
@@ -686,12 +879,8 @@ impl Pacer {
             self.probe_due = false;
             self.confirm_at = None;
             self.confirm_due = false;
-            let key = ReserveKey {
-                display: display.id,
-                frame_latency: display.drawables() - 1,
-            };
-            self.reserve
-                .follow_paced(key, Duration::from_nanos(display.period_ns));
+            self.clear_gpu();
+            self.follow_key();
         }
         display.drawables()
     }
@@ -762,28 +951,49 @@ impl Pacer {
         }
         self.plan = None;
         self.last_target_ns = Some(plan.target_ns);
-        self.pending = Some(Pending {
+        let pending = Pending {
             target_ns: plan.target_ns,
             call_ns: plan.call_ns,
             reserve_ns: plan.reserve_ns,
             on_grid: plan.on_grid,
             after_idle: plan.after_idle,
+            lead: plan.lead,
             called: false,
-        });
-        PaceDecision::Start(PaceStart {
-            target_ns: plan.target_ns,
-            call_ns: plan.call_ns,
-            reserve_ns: plan.reserve_ns,
+        };
+        self.pending = Some(pending);
+        PaceDecision::Start(self.start_of(&pending))
+    }
+
+    /// The start the host is given for `pending`.
+    const fn start_of(&self, pending: &Pending) -> PaceStart {
+        PaceStart {
+            target_ns: pending.target_ns,
+            call_ns: pending.call_ns,
+            reserve_ns: pending.reserve_ns,
             period_ns: self.grid.period_ns(),
-        })
+            margin_ns: pending.lead.margin_ns,
+            gpu_predicted_ns: pending.lead.gpu_predicted_ns,
+            lead_held: pending.lead.held,
+        }
     }
 
     /// The plan of a frame deciding at `now_ns`: the first refresh of the
     /// grid at or after `now + work + m`, and more than half a period after
-    /// the previous target (`target_k + T` on the grid as it stands).
+    /// the previous target (`target_k + T` on the grid as it stands). m is
+    /// the plan's call lead (rule 5); a frame planned after idle is planned
+    /// again cold, at the GPU-end plan's start (the one-sided plan's m).
     fn plan_at(&mut self, now_ns: u64, work_ns: u64) -> Plan {
+        let plan = self.plan_with(now_ns, work_ns, false);
+        if plan.after_idle && self.plan_kind != PacePlan::Call {
+            return self.plan_with(now_ns, work_ns, true);
+        }
+        plan
+    }
+
+    /// [`Self::plan_at`] with the lead planned warm or `cold`.
+    fn plan_with(&mut self, now_ns: u64, work_ns: u64, cold: bool) -> Plan {
         let period = self.grid.period_ns();
-        let m = self.reserve.reserve_to_schedule_ns().unwrap_or(0);
+        let (m, lead) = self.lead(cold);
         let mut need = add_signed(now_ns.saturating_add(work_ns), m);
         if let Some(last) = self.last_target_ns {
             need = need.max(last + period / 2 + 1);
@@ -798,8 +1008,41 @@ impl Pacer {
             reserve_ns: m,
             on_grid,
             after_idle: self.after_idle(target_ns),
+            lead,
             replanned: false,
         }
+    }
+
+    /// The call lead for the next frame and what it was planned from (rule
+    /// 5): the GPU-end plan's m' = E + g_hat from the reserve; the call-lead
+    /// plan's m; the one-sided plan's m + max(0, g_hat − g_ref), within the
+    /// ceiling, once m is learned and the frame is warm.
+    fn lead(&mut self, cold: bool) -> (i64, Lead) {
+        let predicted = self.gpu_predicted;
+        let Some(Scheduled {
+            lead_ns,
+            margin_ns,
+            held,
+        }) = self.reserve.schedule(predicted, cold, self.fixed_lead_ns)
+        else {
+            return (0, Lead::default());
+        };
+        let lead = Lead {
+            margin_ns,
+            gpu_predicted_ns: predicted,
+            held,
+        };
+        if self.plan_kind != PacePlan::OneSided {
+            return (lead_ns, lead);
+        }
+        let rise = match (predicted, self.gpu_ref) {
+            (Some(g), Some(base)) if !cold && self.reserve.learned() => {
+                i64::try_from(g.saturating_sub(base)).unwrap_or(i64::MAX)
+            }
+            _ => 0,
+        };
+        let ceiling = self.reserve.ceiling_ns().unwrap_or(i64::MAX);
+        (lead_ns.saturating_add(rise).min(ceiling).max(lead_ns), lead)
     }
 
     /// Whether a frame aimed at `target_ns` comes after idle: more than
@@ -871,17 +1114,13 @@ impl Pacer {
         }
         self.counts.acquire_moves += targets - due;
         self.moved = Some((pending.target_ns, targets));
-        Some(PaceStart {
-            target_ns: pending.target_ns,
-            call_ns: pending.call_ns,
-            reserve_ns: pending.reserve_ns,
-            period_ns: period,
-        })
+        Some(self.start_of(&pending))
     }
 
-    /// The started frame's present call returned at `returned_ns`; it is
-    /// the host's frame `frame_id`, and waits for its reading.
-    pub fn on_present_called(&mut self, frame_id: u64, returned_ns: u64) {
+    /// The started frame's submit returned at `submitted_ns` and its present
+    /// call at `returned_ns`; it is the host's frame `frame_id`, and waits
+    /// for its reading (and, on the GPU-end plan, its G-time).
+    pub fn on_present_called(&mut self, frame_id: u64, submitted_ns: u64, returned_ns: u64) {
         let Some(pending) = self.pending.as_mut().filter(|pending| !pending.called) else {
             return;
         };
@@ -893,6 +1132,9 @@ impl Pacer {
             returned_ns,
             on_grid: pending.on_grid,
             after_idle: pending.after_idle,
+            lead: pending.lead,
+            submitted_ns,
+            gpu_ns: None,
         };
         if self.unread[self.unread_next].replace(unread).is_some() {
             self.counts.given_up += 1;
@@ -943,6 +1185,16 @@ impl Pacer {
         let landing = if queued || idle {
             Landing::Off
         } else {
+            // The judge of a GPU-end key reads its GPU end (ADR-050); a
+            // call-lead key ignores it.
+            let gpu_end = GpuEndOutcome {
+                margin_ns: frame.lead.margin_ns.unwrap_or(0),
+                held: frame.lead.held || frame.lead.margin_ns.is_none(),
+                predicted_ns: frame.lead.gpu_predicted_ns.unwrap_or(0),
+                measured: frame
+                    .gpu_ns
+                    .map(|gpu| (frame.submitted_ns.saturating_add(gpu), gpu)),
+            };
             self.reserve.observe(
                 &PresentedOutcome {
                     presented_ns: presented,
@@ -951,6 +1203,7 @@ impl Pacer {
                     deadline_ns: add_signed(frame.target_ns, -frame.reserve_ns),
                     present_returned_ns: frame.returned_ns,
                     period_ns: display.period_ns,
+                    gpu_end: Some(gpu_end),
                 },
                 Some(floor),
             )
@@ -968,6 +1221,7 @@ impl Pacer {
             late,
             floor: after.unwrap_or(floor),
             landing,
+            gpu_ns: frame.gpu_ns,
         })
     }
 
@@ -1002,11 +1256,13 @@ impl Pacer {
             self.at_floor(floor, at, !frame.after_idle);
             return;
         }
-        // A reserve or cost miss is ours: it drains, and says nothing
+        // A reserve, cost or GPU miss is ours: it drains, and says nothing
         // about the display's path; nor does a frame after idle say what
         // the path is for a stream of frames.
-        let by_display =
-            !matches!(landing, Landing::ReserveMiss | Landing::CostMiss) && !frame.after_idle;
+        let by_display = !matches!(
+            landing,
+            Landing::ReserveMiss | Landing::CostMiss | Landing::GpuMiss
+        ) && !frame.after_idle;
         let run = match self.rise {
             Some((level, run)) if level == late && by_display => run + 1,
             _ => 1,
@@ -1146,6 +1402,14 @@ mod tests {
     /// A frame's work from its start to its present call.
     const WORK: u64 = MS;
 
+    /// A pacer on the call-lead plan: the plan these tests were written for
+    /// (before ADR-050). The GPU-end plan's tests use [`Pacer::new`].
+    fn call_pacer() -> Pacer {
+        let mut pacer = Pacer::new();
+        pacer.set_plan(PacePlan::Call);
+        pacer
+    }
+
     /// Session 7's displays, at the periods their presented times showed.
     const DELL: PaceDisplay = PaceDisplay {
         id: 2,
@@ -1222,6 +1486,17 @@ mod tests {
         /// Frames whose build overruns, and by how much: frame `.0`'s build
         /// takes `.1` longer than its half of the work.
         overruns: Vec<(usize, u64)>,
+        /// The GPU model ([`Sim::gpu_end`]): from frame `.0` on, each
+        /// frame's G-time is `.1` (none: the frames land by their call).
+        /// A frame's GPU ends its G-time after its submit, and it lands by
+        /// its GPU end, as a call lands by the call.
+        gpu: Vec<(usize, u64)>,
+        /// G-times not yet found: each frame's GPU end, id and G-time. The
+        /// next frame's submit finds those ended by then, as kui-host's
+        /// sentinel poll does.
+        gpu_queue: VecDeque<(u64, u64, u64)>,
+        /// Each frame's GPU end, by frame (the GPU model only).
+        gpu_ends: Vec<u64>,
     }
 
     impl Sim {
@@ -1229,7 +1504,7 @@ mod tests {
         /// refreshes after its target when its call is made `need` (signed)
         /// before the target.
         fn new(display: PaceDisplay, depth: u64, need: i64, lag: u64) -> Self {
-            let mut pacer = Pacer::new();
+            let mut pacer = call_pacer();
             pacer.follow(display);
             Self {
                 pacer,
@@ -1259,7 +1534,29 @@ mod tests {
                 calls: Vec::new(),
                 moved: Vec::new(),
                 overruns: Vec::new(),
+                gpu: Vec::new(),
+                gpu_queue: VecDeque::new(),
+                gpu_ends: Vec::new(),
             }
+        }
+
+        /// A window on `display` on the GPU-end plan whose frames take
+        /// `gpu_ns` on the GPU and land `depth` refreshes after their target
+        /// when their GPU ends `need` (signed) before it.
+        fn gpu_end(display: PaceDisplay, depth: u64, need: i64, lag: u64, gpu_ns: u64) -> Self {
+            let mut sim = Self::new(display, depth, need, lag);
+            sim.pacer.set_plan(PacePlan::GpuEnd);
+            sim.gpu = vec![(0, gpu_ns)];
+            sim
+        }
+
+        /// Frame `id`'s G-time under the GPU model.
+        fn gpu_time(&self, id: usize) -> Option<u64> {
+            self.gpu
+                .iter()
+                .rev()
+                .find(|&&(from, _)| from <= id)
+                .map(|&(_, gpu)| gpu)
         }
 
         /// The window's drawables modelled: the display's count, each given
@@ -1373,12 +1670,29 @@ mod tests {
                         // Its encode, then its present call, held to its
                         // instant.
                         let call = start.call_ns.max(acquired + WORK / 2) + self.call_late;
+                        let submitted = (acquired + WORK / 2).min(call);
                         self.deliver(call);
                         self.calls.push(call);
                         let returned = call + 20 * US;
-                        self.pacer.on_present_called(id, returned);
+                        self.pacer.on_present_called(id, submitted, returned);
+                        // This submit's poll finds the GPU times ended by it.
+                        while let Some(&(end, done, gpu)) = self.gpu_queue.front()
+                            && end <= submitted
+                        {
+                            self.gpu_queue.pop_front();
+                            self.pacer.on_gpu_time(done, gpu);
+                        }
+                        let lands_from = match self.gpu_time(id as usize) {
+                            Some(gpu) => {
+                                let end = submitted + gpu;
+                                self.gpu_queue.push_back((end, id, gpu));
+                                self.gpu_ends.push(end);
+                                end.max(call)
+                            }
+                            None => call,
+                        };
                         self.most_unread = self.most_unread.max(self.unread());
-                        let glass = self.glass(id, &start, call);
+                        let glass = self.glass(id, &start, lands_from);
                         self.frame_glass.push(glass);
                         let due = glass.map_or(call + 3 * self.period, |at| at + self.lag);
                         let at = self.queue.partition_point(|&(other, ..)| other <= due);
@@ -1475,7 +1789,7 @@ mod tests {
     /// planned start re-plans for the next refresh.
     #[test]
     fn one_pending_starts_after_the_call_and_its_instant_and_never_plans_a_refresh_twice() {
-        let mut pacer = Pacer::new();
+        let mut pacer = call_pacer();
         assert_eq!(pacer.decide(BASE, WORK), PaceDecision::NoDisplay);
         assert_eq!(pacer.follow(DELL), 3);
         let t = DELL.period_ns;
@@ -1497,7 +1811,7 @@ mod tests {
         // A call made 2 ms early: frame 2's start (1 ms before frame 1's
         // instant) comes, and the gate holds it to the instant.
         let early = first.call_ns - 2 * MS;
-        pacer.on_present_called(1, early);
+        pacer.on_present_called(1, early, early);
         let planned = first.call_ns - MS;
         assert_eq!(pacer.decide(early, work), PaceDecision::WaitUntil(planned));
         assert_eq!(
@@ -1513,7 +1827,7 @@ mod tests {
         assert_eq!(pacer.unread.iter().flatten().count(), 1);
         // Frame 3 (light) wakes 1 ms late, more than half its work behind
         // its start: it aims a refresh later.
-        pacer.on_present_called(2, second.call_ns);
+        pacer.on_present_called(2, second.call_ns, second.call_ns);
         let start = second.target_ns + t - m as u64 - WORK;
         assert_eq!(
             pacer.decide(second.call_ns, WORK),
@@ -1535,7 +1849,7 @@ mod tests {
     /// host gives it up; its refresh is not planned again.
     #[test]
     fn an_abandoned_frame_opens_the_gate() {
-        let mut pacer = Pacer::new();
+        let mut pacer = call_pacer();
         pacer.follow(LG);
         let PaceDecision::Start(first) = pacer.decide(BASE, WORK) else {
             panic!("the first frame starts")
@@ -1744,7 +2058,11 @@ mod tests {
             loop {
                 match pacer.decide(now, WORK) {
                     PaceDecision::Start(start) => {
-                        pacer.on_present_called(id, start.call_ns + 20 * US);
+                        pacer.on_present_called(
+                            id,
+                            start.call_ns + 20 * US,
+                            start.call_ns + 20 * US,
+                        );
                         now = start.call_ns + 20 * US;
                         called.push(start);
                         break;
@@ -1901,12 +2219,12 @@ mod tests {
     fn a_late_wake_re_plans_and_never_stalls() {
         let t = DELL.period_ns;
         for (work, late) in [(0, 1), (0, 240 * US), (200 * US, 240 * US), (MS, 400 * US)] {
-            let mut pacer = Pacer::new();
+            let mut pacer = call_pacer();
             pacer.follow(DELL);
             let PaceDecision::Start(first) = pacer.decide(BASE, work) else {
                 panic!("the first frame starts")
             };
-            pacer.on_present_called(1, first.call_ns);
+            pacer.on_present_called(1, first.call_ns, first.call_ns);
             let PaceDecision::WaitUntil(at) = pacer.decide(first.call_ns, work) else {
                 panic!("the second frame is planned")
             };
@@ -1918,7 +2236,7 @@ mod tests {
         }
         // A host always 300 µs late, with no work estimate: every wake is
         // past the tolerance, and every frame still starts.
-        let mut pacer = Pacer::new();
+        let mut pacer = call_pacer();
         pacer.follow(DELL);
         let mut now = BASE;
         let mut started = 0;
@@ -1928,7 +2246,7 @@ mod tests {
                     started += 1;
                     assert!(start.target_ns > now, "a refresh still ahead");
                     now = now.max(start.call_ns) + 300 * US;
-                    pacer.on_present_called(started, now);
+                    pacer.on_present_called(started, now, now);
                 }
                 PaceDecision::WaitUntil(at) => now = at + 300 * US,
                 other => panic!("{other:?}"),
@@ -2527,7 +2845,7 @@ mod tests {
                 kind,
             };
             assert_eq!(display.drawables(), expected, "{display:?}");
-            let mut pacer = Pacer::new();
+            let mut pacer = call_pacer();
             assert_eq!(pacer.follow(display), expected);
             let start = PACED_RESERVE_START.as_nanos() as i64;
             let ceiling = (period_ns * 3 / 4) as i64;
@@ -2760,7 +3078,7 @@ mod tests {
             (t, 2),
             (t + MS, 2),
         ] {
-            let mut pacer = Pacer::new();
+            let mut pacer = call_pacer();
             pacer.follow(LG);
             let PaceDecision::Start(start) = pacer.decide(BASE, WORK) else {
                 panic!("the first frame starts")
@@ -2774,7 +3092,11 @@ mod tests {
             });
             assert_eq!(moved, expected, "{after_call} ns after the call");
             assert_eq!(pacer.counts().acquire_moves, targets);
-            pacer.on_present_called(1, start.call_ns + after_call + MS);
+            pacer.on_present_called(
+                1,
+                start.call_ns + after_call + MS,
+                start.call_ns + after_call + MS,
+            );
             assert_eq!(
                 pacer.on_acquired(start.call_ns, start.call_ns + 3 * t),
                 None,
@@ -2794,7 +3116,7 @@ mod tests {
         // Two targets' skip due when the drawable comes a target late: the
         // move takes it whole, as `decide` would have, and readings are
         // judged again from the moved frame.
-        let mut pacer = Pacer::new();
+        let mut pacer = call_pacer();
         pacer.follow(LG);
         let PaceDecision::Start(start) = pacer.decide(BASE, WORK) else {
             panic!("the first frame starts")
@@ -2830,7 +3152,7 @@ mod tests {
             (t, held, 0, 1),
             (t, held + 1, 2, 0),
         ] {
-            let mut pacer = Pacer::new();
+            let mut pacer = call_pacer();
             pacer.follow(LG);
             let PaceDecision::Start(start) = pacer.decide(BASE, WORK) else {
                 panic!("the first frame starts")
@@ -2901,7 +3223,7 @@ mod tests {
     /// four moves in six frames is the intended outcome.
     #[test]
     fn an_overrun_ends_a_run_of_moves() {
-        let mut pacer = Pacer::new();
+        let mut pacer = call_pacer();
         pacer.follow(LG);
         let late = PACED_CALL_SLACK_NS + 1;
         let mut now = BASE;
@@ -2926,7 +3248,7 @@ mod tests {
             let plan = pacer.on_acquired(acquired - wait, acquired);
             moved.push(plan.is_some());
             let called = plan.map_or(acquired, |plan| plan.call_ns);
-            pacer.on_present_called(frame as u64 + 1, called);
+            pacer.on_present_called(frame as u64 + 1, called, called);
             now = called + MS;
         }
         assert_eq!(moved, [true, true, false, true, true, false]);
@@ -3024,5 +3346,218 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{wrong:?}");
         assert_eq!(runs, 20, "seven DELL, seven LG and six panel runs");
+    }
+
+    const fn signed_us(us: u64) -> i64 {
+        (us * US) as i64
+    }
+
+    /// Frames from `from` to `to` whose GPU ended after their target: under
+    /// [`Sim::gpu_end`] with no need (`need` 0), the frames that missed.
+    fn gpu_late(sim: &Sim, from: usize, to: usize) -> Vec<usize> {
+        (from..to)
+            .filter(|&id| sim.gpu_ends[id] > sim.starts[id].target_ns)
+            .collect()
+    }
+
+    /// The GPU-end plan (ADR-050) calls each frame from its predicted GPU
+    /// time: with E held at 50 us, a GPU step from 1.4 to 1.8 ms moves the
+    /// call 0.4 ms earlier once four of the newest eight G-times hold it
+    /// (each is known at the next frame's submit, so frames 300 to 304 are
+    /// planned before), and only those five end late. The call-lead plan,
+    /// its m held at the same 1.45 ms, ends every frame after the step late
+    /// (the positive control).
+    #[test]
+    fn the_gpu_end_plan_moves_the_call_with_a_gpu_step() {
+        let run = |plan: PacePlan, fixed: i64| {
+            let mut sim = Sim::gpu_end(PANEL, 1, 0, MS, 1_400 * US);
+            sim.pacer.set_plan(plan);
+            sim.pacer.set_fixed_lead(Some(fixed));
+            sim.gpu.push((300, 1_800 * US));
+            sim.run(400);
+            sim
+        };
+        let sim = run(PacePlan::GpuEnd, signed_us(50));
+        assert!(sim.starts[100..300].iter().all(|start| {
+            start.reserve_ns == signed_us(1_450)
+                && start.margin_ns == Some(signed_us(50))
+                && start.gpu_predicted_ns == Some(1_400 * US)
+                && !start.lead_held
+        }));
+        assert!(
+            sim.starts[305..]
+                .iter()
+                .all(|start| start.reserve_ns == signed_us(1_850)),
+            "{:?}",
+            &sim.starts[300..310]
+        );
+        assert_eq!(gpu_late(&sim, 0, 400), (300..305).collect::<Vec<_>>());
+
+        let control = run(PacePlan::Call, signed_us(1_450));
+        assert!(
+            control
+                .starts
+                .iter()
+                .all(|start| start.reserve_ns == signed_us(1_450))
+        );
+        assert_eq!(gpu_late(&control, 0, 400), (300..400).collect::<Vec<_>>());
+    }
+
+    /// E is learned on the GPU end: anchored where the first frame planned
+    /// from a prediction calls at the 1.5 ms start (E = 1.5 − 1.4 ms), it
+    /// steps down 50 us a 120 clean frames to the path's edge (a GPU end
+    /// 0.3 ms after the target still lands), misses once past it, steps up
+    /// 100 us (added, not a quarter: E is negative), and settles one step
+    /// above the miss. Frames planned cold or at the ceiling count no clean
+    /// frame.
+    #[test]
+    fn e_is_learned_down_to_the_gpus_edge() {
+        let mut sim = Sim::gpu_end(PANEL, 1, -signed_us(300), MS, 1_400 * US);
+        sim.run(1_500);
+        let held = sim
+            .starts
+            .iter()
+            .take_while(|start| start.lead_held)
+            .count();
+        assert!(
+            (8..=12).contains(&held),
+            "{held} frames before the first warm one"
+        );
+        assert_eq!(sim.starts[held].margin_ns, Some(signed_us(100)));
+        assert_eq!(sim.starts[held].reserve_ns, signed_us(1_500));
+        let reserve = sim.pacer.reserve();
+        let entry = reserve.report().entries[0].expect("the panel's entry");
+        assert_eq!(entry.key().path, PacePath::WINDOWED);
+        assert_eq!(reserve.reserve_ns(), Some(-signed_us(250)));
+        let counts = entry.counts();
+        assert_eq!((counts.steps_down, counts.steps_up), (9, 1), "{counts:?}");
+        assert_eq!(
+            entry.miss_level(),
+            Some(Duration::ZERO),
+            "-350 us reads as zero"
+        );
+        sim.run(1_300);
+        assert_eq!(sim.pacer.reserve().reserve_ns(), Some(-signed_us(300)));
+        let last = sim.starts.last().expect("a frame");
+        assert_eq!(last.reserve_ns, signed_us(1_100), "E + g_hat");
+    }
+
+    /// A frame after idle is planned cold, at the 1.5 ms start, and moves
+    /// nothing: a burst's first frame after a rest takes the GPU longer. The
+    /// next frame is warm again. The call-lead plan has no cold frame (the
+    /// positive control).
+    #[test]
+    fn a_frame_after_idle_is_planned_cold() {
+        let mut sim = Sim::gpu_end(PANEL, 1, 0, MS, 1_400 * US);
+        sim.pacer.set_fixed_lead(Some(signed_us(50)));
+        sim.run(200);
+        let (_, idle) = sim.after_idle(500 * MS);
+        assert_eq!(
+            (idle.reserve_ns, idle.lead_held, idle.margin_ns),
+            (signed_us(1_500), true, Some(signed_us(50)))
+        );
+        sim.run(2);
+        let next = sim.starts.last().expect("a frame");
+        assert_eq!((next.reserve_ns, next.lead_held), (signed_us(1_450), false));
+
+        let mut control = Sim::gpu_end(PANEL, 1, 0, MS, 1_400 * US);
+        control.pacer.set_plan(PacePlan::Call);
+        control.pacer.set_fixed_lead(Some(signed_us(1_450)));
+        control.run(200);
+        let (_, idle) = control.after_idle(500 * MS);
+        assert_eq!((idle.reserve_ns, idle.lead_held), (signed_us(1_450), false));
+    }
+
+    /// Full screen is another path: its own key and E, and the G-times
+    /// start again (frames are cold until eight are known); back on the
+    /// desktop the windowed key's E is where it was.
+    #[test]
+    fn each_path_keeps_its_own_e() {
+        let mut sim = Sim::gpu_end(PANEL, 1, -signed_us(300), MS, 1_400 * US);
+        sim.run(1_500);
+        let windowed = sim.pacer.reserve().reserve_ns();
+        assert_eq!(windowed, Some(-signed_us(250)));
+        let full_screen = PacePath {
+            full_screen: true,
+            ..PacePath::WINDOWED
+        };
+        sim.pacer.set_path(full_screen);
+        assert_eq!(sim.pacer.gpu_prediction(), None);
+        assert_eq!(
+            sim.pacer.reserve().report().current.map(|key| key.path),
+            Some(full_screen)
+        );
+        let from = sim.starts.len();
+        sim.run(30);
+        let held = sim.starts[from..]
+            .iter()
+            .take_while(|start| start.lead_held)
+            .count();
+        assert!((8..=12).contains(&held), "{held}");
+        let warm = sim.starts[from + held];
+        assert_eq!(warm.margin_ns, Some(signed_us(100)), "a new key's anchor");
+        sim.pacer.set_path(PacePath::WINDOWED);
+        let from = sim.starts.len();
+        sim.run(30);
+        assert!(
+            sim.starts[from..]
+                .iter()
+                .filter(|start| !start.lead_held)
+                .all(|start| start.margin_ns == windowed)
+        );
+        assert_eq!(sim.pacer.reserve().reserve_ns(), windowed);
+    }
+
+    /// A GPU event (three frames of 9 ms) is the GPU's: the judge reads
+    /// each frame's G-time far past its prediction, E does not move, and
+    /// the floor does not rise, even with the floor-rise rule set to one
+    /// reading (at three, the first late reading drains and the frames
+    /// behind it are not judged, so the rule would never see the event).
+    #[test]
+    fn a_gpu_event_moves_no_e_and_no_floor() {
+        let mut sim = Sim::gpu_end(PANEL, 1, -signed_us(300), MS, 1_400 * US);
+        sim.run(1_500);
+        let before = sim.pacer.reserve().report().entries[0]
+            .expect("the panel's entry")
+            .counts();
+        sim.gpu.push((1_500, 9 * MS));
+        sim.gpu.push((1_503, 1_400 * US));
+        let rises = sim.pacer.counts().floor_rises;
+        sim.pacer.rise_readings = 1;
+        sim.run(200);
+        let after = sim.pacer.reserve().report().entries[0]
+            .expect("the panel's entry")
+            .counts();
+        assert!(after.gpu_misses > before.gpu_misses, "{after:?}");
+        assert_eq!(after.steps_up, before.steps_up);
+        assert_eq!(sim.pacer.reserve().reserve_ns(), Some(-signed_us(250)));
+        assert_eq!(sim.pacer.counts().floor_rises, rises);
+        assert!(
+            sim.readings.iter().any(
+                |reading| reading.landing == Landing::GpuMiss && reading.gpu_ns == Some(9 * MS)
+            )
+        );
+    }
+
+    /// The fallback, m' = m + max(0, g_hat − g_ref): g_ref is the median
+    /// once 256 G-times are known; a GPU step up raises the call lead by
+    /// the step, and a step down never takes it below m.
+    #[test]
+    fn the_one_sided_plan_never_calls_later_than_m() {
+        let mut sim = Sim::gpu_end(PANEL, 1, -signed_us(500), MS, 1_400 * US);
+        sim.pacer.set_plan(PacePlan::OneSided);
+        sim.pacer.set_fixed_lead(Some(signed_us(1_000)));
+        sim.gpu.push((300, 1_800 * US));
+        sim.gpu.push((400, 1_000 * US));
+        sim.run(500);
+        let leads = |from: usize, to: usize| -> Vec<i64> {
+            sim.starts[from..to]
+                .iter()
+                .map(|start| start.reserve_ns)
+                .collect()
+        };
+        assert!(leads(0, 300).iter().all(|&lead| lead == signed_us(1_000)));
+        assert!(leads(310, 400).iter().all(|&lead| lead == signed_us(1_400)));
+        assert!(leads(420, 500).iter().all(|&lead| lead == signed_us(1_000)));
     }
 }

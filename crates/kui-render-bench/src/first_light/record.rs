@@ -182,6 +182,26 @@ pub struct FrameRecord {
     pub pace_probes: Option<u64>,
     /// See `pace_skipped_targets`.
     pub pace_acquire_moves: Option<u64>,
+    /// On the GPU-end plan (ADR-050), the margin E the frame was planned
+    /// with, ns, signed; `None` on the call-lead plans and before E is
+    /// anchored.
+    pub pace_margin_ns: Option<i64>,
+    /// The GPU time the pacer predicted for the frame when it planned it
+    /// (g_hat), ns; `None` while fewer than eight G-times were known.
+    pub pace_gpu_predicted_ns: Option<u64>,
+    /// Whether the frame's call lead was not E + g_hat: held at a bound,
+    /// planned cold (after idle, or with no prediction), or on a key whose
+    /// phase is not yet learned.
+    pub pace_lead_held: Option<bool>,
+    /// How the reserve read the frame (`clean`, `reserve`, `compositor`,
+    /// `cost`, `stretch`, `gpu`, `off`): misses by kind.
+    pub pace_landing: Option<&'static str>,
+    /// The frame's G-time, ns: from its submit's return to the end of the
+    /// GPU sentinel committed after it (kui-host's `GpuDone`), as the pacer
+    /// had it at the frame's reading; `None` when it was not known by then
+    /// (the pacer reads such a late frame as the GPU's) or not measured.
+    /// The frame's GPU end is `submitted_ns + gpu_cost_ns`.
+    pub gpu_cost_ns: Option<u64>,
 }
 
 impl FrameRecord {
@@ -218,6 +238,11 @@ impl FrameRecord {
             pace_skipped_targets: None,
             pace_probes: None,
             pace_acquire_moves: None,
+            pace_margin_ns: None,
+            pace_gpu_predicted_ns: None,
+            pace_lead_held: None,
+            pace_landing: None,
+            gpu_cost_ns: None,
         }
     }
 

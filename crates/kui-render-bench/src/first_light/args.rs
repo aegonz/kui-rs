@@ -24,6 +24,20 @@ pub enum FirstFrame {
     AnimationOff,
 }
 
+/// The pacer's plan, a window arm (kui-frame's `PacePlan`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum PacePlanArm {
+    /// The product (ADR-050): each frame is called E plus its predicted
+    /// GPU time before its target, with the margin E learned from the
+    /// frames' GPU ends.
+    GpuEnd,
+    /// The call-lead plan before ADR-050: each frame is called m before
+    /// its target, with m learned from the present calls.
+    Call,
+    /// The one-sided fallback: m plus max(0, g_hat - g_ref).
+    OneSided,
+}
+
 /// A window's content size in logical points, `WxH`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Size {
@@ -112,6 +126,25 @@ pub struct Args {
     /// force through idle.
     #[arg(long)]
     pub keep_link: bool,
+    /// A window arm: the pacer's plan (`gpu-end` is the product).
+    #[arg(long, value_enum, default_value_t = PacePlanArm::GpuEnd)]
+    pub pace_plan: PacePlanArm,
+    /// A window arm, not the product: on the `call` and `one-sided` plans
+    /// the pacer plans every frame with this reserve m, in µs, instead of
+    /// the one it learns.
+    #[arg(long, value_name = "US", value_parser = clap::value_parser!(u64).range(0..=8_000))]
+    pub pace_fixed_m_us: Option<u64>,
+    /// A window arm, not the product: on the `gpu-end` plan the pacer plans
+    /// every frame with this margin E, in µs, instead of the one it learns.
+    /// E may be negative (the GPU's end is then planned after the target's
+    /// latch less the call's own lead).
+    #[arg(
+        long,
+        value_name = "US",
+        allow_negative_numbers = true,
+        value_parser = clap::value_parser!(i64).range(-8_000..=8_000)
+    )]
+    pub pace_fixed_e_us: Option<i64>,
     /// How the first frame reaches the screen.
     #[arg(long, value_enum, default_value_t = FirstFrame::AsNow)]
     pub first_frame: FirstFrame,
@@ -174,6 +207,12 @@ impl Args {
                 }
             }
         }
+        if self.pace_fixed_m_us.is_some() && self.pace_plan == PacePlanArm::GpuEnd {
+            return Err("--pace-fixed-m-us needs --pace-plan call or one-sided".to_owned());
+        }
+        if self.pace_fixed_e_us.is_some() && self.pace_plan != PacePlanArm::GpuEnd {
+            return Err("--pace-fixed-e-us needs --pace-plan gpu-end".to_owned());
+        }
         if self.name.is_empty() || self.name.contains(['/', '\\']) {
             return Err(format!("--name `{}` must be a plain file stem", self.name));
         }
@@ -216,6 +255,17 @@ impl Args {
     /// The run's length.
     pub fn duration(&self) -> Duration {
         Duration::from_secs_f64(self.seconds)
+    }
+
+    /// The fixed m or E the pacer plans with, in ns, signed; `None`: the
+    /// one it learns.
+    pub fn pace_fixed_lead_ns(&self) -> Option<i64> {
+        self.pace_fixed_e_us
+            .or_else(|| {
+                self.pace_fixed_m_us
+                    .map(|m| i64::try_from(m).unwrap_or(i64::MAX))
+            })
+            .map(|us| us.saturating_mul(1_000))
     }
 
     /// The reach, in ns.

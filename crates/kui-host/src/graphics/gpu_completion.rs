@@ -84,6 +84,50 @@ pub struct FrameGpuCost {
     pub cost: Duration,
 }
 
+/// Every frame-tagged GPU cost one poll read, oldest first.
+///
+/// At most [`IN_FLIGHT`]. The pacer takes each (kui-frame's
+/// `Pacer::on_gpu_time`), so a poll that finds two frames done, behind a
+/// slow GPU, loses neither.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuDone {
+    costs: [FrameGpuCost; IN_FLIGHT],
+    len: usize,
+}
+
+impl GpuDone {
+    /// None read.
+    pub const EMPTY: Self = Self {
+        costs: [FrameGpuCost {
+            frame_id: 0,
+            cost: Duration::ZERO,
+        }; IN_FLIGHT],
+        len: 0,
+    };
+
+    /// The costs, oldest first.
+    pub fn costs(&self) -> &[FrameGpuCost] {
+        &self.costs[..self.len]
+    }
+
+    /// The newest, if any.
+    pub fn newest(&self) -> Option<FrameGpuCost> {
+        self.costs().last().copied()
+    }
+
+    /// One more; past [`IN_FLIGHT`] (which a poll cannot read) the oldest
+    /// is dropped.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn push(&mut self, cost: FrameGpuCost) {
+        if self.len == IN_FLIGHT {
+            self.costs.rotate_left(1);
+            self.len -= 1;
+        }
+        self.costs[self.len] = cost;
+        self.len += 1;
+    }
+}
+
 /// The newest measured GPU cost and how many polls ago it was read.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -133,7 +177,7 @@ mod metal {
     use objc2_06::runtime::ProtocolObject;
     use objc2_metal_03::{MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue};
 
-    use super::{FrameGpuCost, GpuCostSample, IN_FLIGHT, SampleAge};
+    use super::{FrameGpuCost, GpuCostSample, GpuDone, IN_FLIGHT, SampleAge};
 
     /// A committed sentinel, the frame it follows (`None`: a present that
     /// named no frame) and the host time (ns) at which that frame's submit
@@ -153,8 +197,8 @@ mod metal {
         age: SampleAge,
         /// The newest cost the last poll read, tagged or not.
         newest: Option<Duration>,
-        /// The newest frame-tagged cost the last poll read.
-        newest_tagged: Option<FrameGpuCost>,
+        /// Every frame-tagged cost the last poll read, oldest first.
+        done: GpuDone,
     }
 
     // SAFETY: the ring owns retained Metal command buffers and only reads
@@ -186,7 +230,7 @@ mod metal {
                 in_flight: VecDeque::with_capacity(IN_FLIGHT),
                 age: SampleAge::default(),
                 newest: None,
-                newest_tagged: None,
+                done: GpuDone::EMPTY,
             }
         }
 
@@ -228,8 +272,15 @@ mod metal {
         /// The newest frame-tagged cost the last [`Self::after_present`]
         /// read.
         #[inline]
-        pub const fn newest_tagged(&self) -> Option<FrameGpuCost> {
-            self.newest_tagged
+        pub fn newest_tagged(&self) -> Option<FrameGpuCost> {
+            self.done.newest()
+        }
+
+        /// Every frame-tagged cost the last [`Self::after_present`] read,
+        /// oldest first.
+        #[inline]
+        pub const fn done(&self) -> GpuDone {
+            self.done
         }
 
         /// Pop every finished sentinel, oldest first, keeping the newest
@@ -237,7 +288,7 @@ mod metal {
         /// without a sample.
         fn poll(&mut self) {
             self.newest = None;
-            self.newest_tagged = None;
+            self.done = GpuDone::EMPTY;
             while let Some(sentinel) = self.in_flight.front() {
                 let status = sentinel.buffer.status();
                 if status == MTLCommandBufferStatus::Completed {
@@ -249,7 +300,7 @@ mod metal {
                             Duration::from_nanos(end_ns.saturating_sub(sentinel.submitted_ns));
                         self.newest = Some(cost);
                         if let Some(frame_id) = sentinel.frame_id {
-                            self.newest_tagged = Some(FrameGpuCost { frame_id, cost });
+                            self.done.push(FrameGpuCost { frame_id, cost });
                         }
                     }
                 } else if status != MTLCommandBufferStatus::Error {
@@ -295,7 +346,7 @@ mod metal {
                 in_flight: VecDeque::with_capacity(IN_FLIGHT),
                 age: SampleAge::default(),
                 newest: None,
-                newest_tagged: None,
+                done: GpuDone::EMPTY,
             }
         }
 
@@ -377,6 +428,10 @@ impl GpuCompletion {
 
     pub const fn newest_tagged(&self) -> Option<FrameGpuCost> {
         None
+    }
+
+    pub const fn done(&self) -> GpuDone {
+        GpuDone::EMPTY
     }
 }
 

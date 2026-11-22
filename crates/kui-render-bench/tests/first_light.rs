@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 use kui_render::regions::AllocRegion;
 use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, WindowRenderer};
 use kui_render_bench::counters::{self, Counting, Snapshot as AllocSnapshot};
-use kui_render_bench::first_light::args::{Args, FirstFrame};
+use kui_render_bench::first_light::args::{Args, FirstFrame, PacePlanArm};
 use kui_render_bench::first_light::record::{
     AnsweredInput, Coverage, FrameRecord, Glass, JOIN_WINDOW, Outcome, STRETCH_MIN_FRAMES, Startup,
     Summary, first_reachable_refresh, glass_stretch_mask, join_presented, percentile,
@@ -569,6 +569,8 @@ fn flags_default_to_one_run_on_the_main_display() {
         (2560.0, 1440.0)
     );
     assert_eq!(args.load(), None);
+    assert_eq!(args.pace_plan, PacePlanArm::GpuEnd);
+    assert_eq!(args.pace_fixed_lead_ns(), None);
 }
 
 #[test]
@@ -627,6 +629,21 @@ fn the_load_window_runs_a_bar_change_every_refresh_on_its_own_display() {
         load.frames_out, args.frames_out,
         "beside the run's own files"
     );
+}
+
+#[test]
+fn the_pace_plan_arms_parse_with_their_own_fixed_lead() {
+    let fixed_m = parse(&["--pace-plan", "call", "--pace-fixed-m-us", "1100"]).unwrap();
+    assert_eq!(fixed_m.pace_plan, PacePlanArm::Call);
+    assert_eq!(fixed_m.pace_fixed_lead_ns(), Some(1_100_000));
+    let one_sided = parse(&["--pace-plan", "one-sided", "--pace-fixed-m-us", "900"]).unwrap();
+    assert_eq!(one_sided.pace_plan, PacePlanArm::OneSided);
+    assert_eq!(one_sided.pace_fixed_lead_ns(), Some(900_000));
+    let fixed_e = parse(&["--pace-fixed-e-us", "-250"]).unwrap();
+    assert_eq!(fixed_e.pace_plan, PacePlanArm::GpuEnd);
+    assert_eq!(fixed_e.pace_fixed_lead_ns(), Some(-250_000));
+    let learned = parse(&["--pace-plan", "call"]).unwrap();
+    assert_eq!(learned.pace_fixed_lead_ns(), None);
 }
 
 #[test]
@@ -720,6 +737,15 @@ fn bad_flags_are_refused() {
         &["--load-display", "3", "--place-on", "1"],
         &["--load-display", "main"],
         &["--load-size", "800"],
+        // A fixed m is a call-lead plan's; a fixed E the GPU-end plan's.
+        &["--pace-fixed-m-us", "900"],
+        &["--pace-plan", "gpu-end", "--pace-fixed-m-us", "900"],
+        &["--pace-plan", "call", "--pace-fixed-e-us", "100"],
+        &["--pace-plan", "one-sided", "--pace-fixed-e-us", "100"],
+        &["--pace-plan", "call", "--pace-fixed-m-us", "8001"],
+        &["--pace-plan", "call", "--pace-fixed-m-us", "-1"],
+        &["--pace-fixed-e-us", "-8001"],
+        &["--pace-plan", "later"],
     ] {
         assert!(parse(bad).is_err(), "{bad:?} parsed");
     }
