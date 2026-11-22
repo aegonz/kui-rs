@@ -16,7 +16,7 @@ use crate::handles::{RowIndex, SlotRef};
 ///
 /// `origin` @0, `slot` @8, `color` @12, 8 reserved bytes @16, `row` @24,
 /// `flags` @28. The glyph's extent is not in the record (it comes from the
-/// slot), so paint gives a glyph run's bounds itself, with
+/// slot's entry), so paint gives a glyph run's bounds itself, with
 /// [`crate::SegmentRecorder::push_with_bounds`]: the union of each glyph's
 /// atlas box placed at its origin.
 #[repr(C, align(16))]
@@ -24,7 +24,9 @@ use crate::handles::{RowIndex, SlotRef};
 pub struct GlyphRec {
     /// The glyph's origin in the local units of the record's row.
     pub origin: [f32; 2],
-    /// The glyph's atlas slot.
+    /// The glyph's slot in the window's slot table, a glyph slot below
+    /// [`crate::GLYPH_SLOTS`]; its [`crate::SlotEntry`] says where the
+    /// raster is.
     pub slot: SlotRef,
     pub(crate) color: Paint32,
     pub(crate) reserved: [u32; 2],

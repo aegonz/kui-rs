@@ -25,7 +25,8 @@ pub const DASHES: u32 = 5;
 pub const GLYPHS: u32 = 6;
 /// The sprite slab ([`crate::SpriteRec`]).
 pub const SPRITES: u32 = 7;
-/// The slot table (atlas, sprite and image slots).
+/// The window's slot table ([`crate::SlotEntry`]): glyph slots
+/// `0..GLYPH_SLOTS` ([`crate::GLYPH_SLOTS`]), sprite and image slots above.
 pub const SLOTS: u32 = 8;
 /// Series-draw descriptors ([`crate::SeriesDrawRec`]).
 pub const SERIES_DRAWS: u32 = 9;
@@ -46,9 +47,17 @@ pub const ORDER: u32 = 15;
 /// The image slab ([`crate::ImageRec`]). Images have their own binding
 /// because one storage array holds one element size.
 pub const IMAGES: u32 = 16;
-/// The first texture or sampler binding (mask atlas array, RGBA array,
-/// images, a sampler).
-pub const FIRST_TEXTURE: u32 = 17;
+/// Reserved for the shadow slab (kind 7, R2b; F-262 ruling 3). Nothing
+/// declares it yet.
+pub const SHADOWS: u32 = 17;
+/// The device's glyph coverage heap (`u32` words).
+///
+/// Each word holds four bytes of one-byte coverage, low byte first. A
+/// [`crate::SlotEntry`] of format [`crate::SlotFormat::Coverage`] gives a
+/// raster's byte offset in it.
+pub const GLYPH_HEAP: u32 = 18;
+/// The first texture or sampler binding (RGBA array, images, a sampler).
+pub const FIRST_TEXTURE: u32 = 19;
 
 /// The vertex entry point that reads `slab[order[instance_index]]`.
 pub const VS_ORDERED: &str = "vs_ordered";

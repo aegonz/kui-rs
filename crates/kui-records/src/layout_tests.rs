@@ -14,7 +14,7 @@ use crate::flags::*;
 use crate::wgsl::{PRELUDE_WGSL, RECORDS_WGSL};
 use crate::{
     DashEntry, EffectRec, FrameGlobals, GlyphRec, ImageRec, LineRec, Paint32, PaletteEntry,
-    QuadRec, RowResolved, SeriesDrawRec, SlotRef, SpriteRec,
+    QuadRec, RowResolved, SeriesDrawRec, SlotEntry, SlotFormat, SlotRef, SpriteRec,
 };
 
 /// The scalar kind of a member, as WGSL declares it.
@@ -160,7 +160,17 @@ fn rust_layouts() -> Vec<RustLayout> {
         }),
         rust_layout!(PaletteEntry { rgba }),
         rust_layout!(DashEntry { intervals }),
-        rust_layout!(FrameGlobals { viewport }),
+        rust_layout!(SlotEntry {
+            location,
+            size,
+            aux,
+            info
+        }),
+        rust_layout!(FrameGlobals {
+            viewport,
+            scale,
+            reserved
+        }),
     ]
 }
 
@@ -380,6 +390,10 @@ fn wgsl_constants_match_rust() {
         ("FLAG_OPAQUE", OPAQUE),
         ("QUAD_VARIANT_SHIFT", QUAD_VARIANT_SHIFT),
         ("QUAD_VARIANT_MASK", QUAD_VARIANT_MASK),
+        ("QUAD_AUX_LITERAL", QUAD_AUX_LITERAL),
+        ("QUAD_GRADIENT", QUAD_GRADIENT),
+        ("QUAD_GRADIENT_ANGLE_SHIFT", QUAD_GRADIENT_ANGLE_SHIFT),
+        ("QUAD_GRADIENT_ANGLE_MASK", QUAD_GRADIENT_ANGLE_MASK),
         ("LINE_CAP_SHIFT", LINE_CAP_SHIFT),
         ("LINE_CAP_MASK", LINE_CAP_MASK),
         ("LINE_DASH_SHIFT", LINE_DASH_SHIFT),
@@ -388,6 +402,11 @@ fn wgsl_constants_match_rust() {
         ("SPRITE_LINEAR", SPRITE_LINEAR),
         ("PAINT_SLOT_MASK", Paint32::SLOT_MASK),
         ("PAINT_ALPHA_SHIFT", Paint32::ALPHA_SHIFT),
+        ("SLOT_GENERATION_MASK", SlotEntry::GENERATION_MASK),
+        ("SLOT_FORMAT_SHIFT", SlotEntry::FORMAT_SHIFT),
+        ("SLOT_FORMAT_MASK", SlotEntry::FORMAT_MASK),
+        ("SLOT_FORMAT_COVERAGE", SlotFormat::Coverage as u32),
+        ("SLOT_FORMAT_RGBA8", SlotFormat::Rgba8 as u32),
         ("KUI_GROUP", bindings::GROUP),
         ("BINDING_GLOBALS", bindings::GLOBALS),
         ("BINDING_ROWS", bindings::ROWS),
@@ -406,6 +425,8 @@ fn wgsl_constants_match_rust() {
         ("BINDING_CLIPS", bindings::CLIPS),
         ("BINDING_ORDER", bindings::ORDER),
         ("BINDING_IMAGES", bindings::IMAGES),
+        ("BINDING_SHADOWS", bindings::SHADOWS),
+        ("BINDING_GLYPH_HEAP", bindings::GLYPH_HEAP),
         ("BINDING_FIRST_TEXTURE", bindings::FIRST_TEXTURE),
     ];
     let module = parse(PRELUDE_WGSL);
@@ -433,9 +454,11 @@ fn bindings_match_rust() {
         ("kui_dashes", bindings::DASHES, "DashEntry"),
         ("kui_glyphs", bindings::GLYPHS, "GlyphRec"),
         ("kui_sprites", bindings::SPRITES, "SpriteRec"),
+        ("kui_slots", bindings::SLOTS, "SlotEntry"),
         ("kui_series_draws", bindings::SERIES_DRAWS, "SeriesDrawRec"),
         ("kui_order", bindings::ORDER, "u32"),
         ("kui_images", bindings::IMAGES, "ImageRec"),
+        ("kui_glyph_heap", bindings::GLYPH_HEAP, "u32"),
     ];
     let uniforms = 1;
     let module = parse(PRELUDE_WGSL);
@@ -508,8 +531,10 @@ fn bindings_match_rust() {
         bindings::CLIPS,
         bindings::ORDER,
         bindings::IMAGES,
+        bindings::SHADOWS,
+        bindings::GLYPH_HEAP,
     ];
     numbers.sort_unstable();
-    assert_eq!(numbers.to_vec(), (0..=16).collect::<Vec<_>>());
-    assert_eq!(bindings::FIRST_TEXTURE, 17, "textures follow the buffers");
+    assert_eq!(numbers.to_vec(), (0..=18).collect::<Vec<_>>());
+    assert_eq!(bindings::FIRST_TEXTURE, 19, "textures follow the buffers");
 }

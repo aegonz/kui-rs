@@ -7,9 +7,9 @@
 use std::collections::BTreeMap;
 
 use kui_records::{
-    ARENA_BUDGET_BYTES, DeltaCapacity, DeltaFlags, FoldBudget, FrameDelta, KindId, Layer, LineRec,
-    Paint, PaletteEntry, PropId, QuadRec, Riders, RowIndex, RowKind, RowLocal, SegmentHeader,
-    SegmentId, SurfaceGeometry,
+    ARENA_BUDGET_BYTES, DeltaCapacity, DeltaFlags, FoldBudget, FrameDelta, GlyphKeyBits, KindId,
+    Layer, LineRec, Paint, PaletteEntry, PropId, QuadRec, Riders, RowIndex, RowKind, RowLocal,
+    SegmentHeader, SegmentId, SlotRef, SurfaceGeometry,
 };
 
 /// Room for every delta these tests build: a fold that would pass a
@@ -44,6 +44,8 @@ struct Model {
     /// Row index to (generation, parent).
     rows: BTreeMap<u32, (u32, u32)>,
     palette: BTreeMap<u32, [f32; 4]>,
+    /// The slot table: slot index to (generation, key words).
+    slots: BTreeMap<u32, (u8, [u32; 4])>,
 }
 
 /// The drawing thread's apply, in the order `FrameDelta` documents.
@@ -56,6 +58,7 @@ fn apply(model: &mut Model, delta: &FrameDelta) {
         model.segments.clear();
         model.rows.clear();
         model.palette.clear();
+        model.slots.clear();
     }
     for id in delta.removed() {
         if model
@@ -94,6 +97,15 @@ fn apply(model: &mut Model, delta: &FrameDelta) {
             model.palette.insert(write.first + i as u32, entry.rgba);
         }
     }
+    if delta.flags.contains(DeltaFlags::SLOTS_RESET) {
+        model.slots.clear();
+    }
+    for assign in delta.slot_assignments() {
+        model.slots.insert(
+            assign.slot.index(),
+            (assign.slot.generation(), assign.key.words()),
+        );
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -106,6 +118,11 @@ enum Op {
     Row(u32, u32, u32),
     /// Palette from a slot, a count and a value.
     Palette(u16, u16, f32),
+    /// Assign glyph slot (index, generation) to the key with this first
+    /// word.
+    Slot(u32, u8, u32),
+    /// Drop the whole slot table.
+    ResetSlots,
 }
 
 fn seg(index: u32, generation: u32) -> SegmentId {
@@ -158,6 +175,13 @@ fn build_into(delta: &mut FrameDelta, flags: DeltaFlags, ops: &[Op]) {
                 let entries = vec![PaletteEntry { rgba: [value; 4] }; count.into()];
                 delta.write_palette(first, &entries).expect("in range");
             }
+            Op::Slot(index, generation, word) => {
+                let slot = SlotRef::new(index, generation).expect("24-bit index");
+                delta
+                    .assign_slot(slot, GlyphKeyBits::from_words([word, 0, 0, 0]))
+                    .expect("a glyph slot");
+            }
+            Op::ResetSlots => delta.reset_slots(),
         }
     }
 }
@@ -196,6 +220,16 @@ fn removed(delta: &FrameDelta) -> Vec<(u32, u32)> {
         .removed()
         .iter()
         .map(|id| (id.index(), id.generation()))
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+fn assigned(delta: &FrameDelta) -> Vec<(u32, u8, u32)> {
+    let mut out: Vec<_> = delta
+        .slot_assignments()
+        .iter()
+        .map(|a| (a.slot.index(), a.slot.generation(), a.key.words()[0]))
         .collect();
     out.sort_unstable();
     out
@@ -405,6 +439,61 @@ fn fold_rules() {
                 assert_eq!(written(d), [(1, 0, 1), (2, 0, 2)]);
             },
         ),
+        (
+            "the newest assignment per slot wins",
+            &[Slot(4, 1, 4)],
+            (none, &[Slot(1, 1, 10), Slot(2, 1, 20)]),
+            (none, &[Slot(1, 2, 30)]),
+            |d| {
+                assert_eq!(assigned(d), [(1, 2, 30), (2, 1, 20)]);
+            },
+        ),
+        (
+            "a newer slot reset drops the older assignments",
+            &[Slot(5, 1, 1)],
+            (none, &[Slot(1, 1, 10), Slot(2, 1, 20)]),
+            (none, &[ResetSlots, Slot(2, 2, 40)]),
+            |d| {
+                assert!(d.flags.contains(DeltaFlags::SLOTS_RESET));
+                assert_eq!(assigned(d), [(2, 2, 40)]);
+            },
+        ),
+        (
+            "an older slot reset carries through the fold",
+            &[Slot(5, 1, 1)],
+            (none, &[ResetSlots, Slot(1, 1, 10)]),
+            (none, &[Slot(3, 1, 30)]),
+            |d| {
+                assert!(d.flags.contains(DeltaFlags::SLOTS_RESET));
+                assert_eq!(assigned(d), [(1, 1, 10), (3, 1, 30)]);
+            },
+        ),
+        (
+            "a slot reset keeps the segments and rows",
+            &[Write(1, 0, 0, 0)],
+            (none, &[Write(1, 0, 4, 3), Row(2, 0, 1), Slot(1, 1, 1)]),
+            (none, &[ResetSlots]),
+            |d| {
+                assert_eq!(written(d), [(1, 0, 4)]);
+                assert_eq!(d.rows().len(), 1);
+                assert!(d.slot_assignments().is_empty());
+            },
+        ),
+        (
+            "a full newer delta replaces the slot assignments",
+            &[Slot(5, 1, 1)],
+            (none, &[Slot(1, 1, 10), ResetSlots, Slot(2, 1, 20)]),
+            (full, &[Slot(3, 1, 30)]),
+            |d| {
+                assert_eq!(assigned(d), [(3, 1, 30)]);
+                assert!(d.flags.contains(DeltaFlags::FULL));
+                assert!(
+                    !d.flags.contains(DeltaFlags::SLOTS_RESET),
+                    "the full delta's flags replace the older ones"
+                );
+                assert!(d.flags.resets_slots());
+            },
+        ),
     ];
     for &(rule, start, (older_flags, older_ops), (newer_flags, newer_ops), check) in cases {
         let mut model = Model::default();
@@ -547,6 +636,8 @@ struct App {
     rows: BTreeMap<u32, (u32, u32)>,
     /// Slot to value of every palette entry written.
     palette: BTreeMap<u16, f32>,
+    /// Glyph slot index to (generation, key word) of every live assignment.
+    slots: BTreeMap<u32, (u8, u32)>,
 }
 
 impl App {
@@ -570,6 +661,12 @@ impl App {
             self.palette
                 .iter()
                 .map(|(&slot, &v)| Op::Palette(slot, 1, v)),
+        );
+        // And assigns every live slot: the full delta drops the table.
+        ops.extend(
+            self.slots
+                .iter()
+                .map(|(&index, &(generation, word))| Op::Slot(index, generation, word)),
         );
         ops
     }
@@ -636,6 +733,18 @@ impl App {
             };
             ops.push(op);
         }
+        for _ in 0..rng.below(4) {
+            if rng.below(8) == 0 {
+                self.slots.clear();
+                ops.push(Op::ResetSlots);
+            } else {
+                let index = rng.below(10);
+                let generation = 1 + rng.below(255) as u8;
+                let word = rng.below(1000);
+                self.slots.insert(index, (generation, word));
+                ops.push(Op::Slot(index, generation, word));
+            }
+        }
         ops
     }
 }
@@ -681,7 +790,10 @@ fn passing_the_budget_overflows_until_a_full_delta() {
     );
     let frame_bytes = frame.arena().len() as usize;
     let budget = 3 * frame_bytes;
-    let mut accumulated = build(DeltaFlags::EMPTY, &[Op::Write(2, 0, 1, 3)]);
+    let mut accumulated = build(
+        DeltaFlags::EMPTY,
+        &[Op::Write(2, 0, 1, 3), Op::Slot(1, 1, 7)],
+    );
     accumulated.riders.geometry = Some(geometry(800.0));
     let mut overflowed = Vec::new();
     for _ in 0..4 {
@@ -696,6 +808,10 @@ fn passing_the_budget_overflows_until_a_full_delta() {
     );
     assert!(accumulated.flags.contains(DeltaFlags::OVERFLOWED));
     assert!(accumulated.segments().is_empty() && accumulated.rows().is_empty());
+    assert!(
+        accumulated.slot_assignments().is_empty(),
+        "an overflow drops the slot assignments too"
+    );
     assert_eq!(accumulated.riders.geometry, Some(geometry(800.0)));
     let mut model = Model::default();
     apply(

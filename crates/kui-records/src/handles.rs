@@ -140,13 +140,27 @@ impl RowIndex {
     }
 }
 
-/// A slot in a device-level table (glyph atlas, sprite and image slots).
+/// The number of glyph slots in a window: glyph slot indices are
+/// `0..GLYPH_SLOTS`.
+///
+/// The one capacity both sides size from. kui-core's `LocalSlots` hands out
+/// at most this many glyph slots; a delta's slot assignment list holds this
+/// many without growing, so a FULL delta's whole map never overflows a
+/// fold; the window's slot table holds this glyph range; and R2b's sprite
+/// and image slots take the indices from `GLYPH_SLOTS` up.
+pub const GLYPH_SLOTS: u32 = 4096;
+
+/// A slot in a window's slot table (glyph slots `0..GLYPH_SLOTS`, sprite
+/// and image slots above), at [`crate::bindings::SLOTS`].
 ///
 /// A 24-bit index and an 8-bit generation in one word, as the GPU reads it
-/// from a record. A record holding a stale generation draws nothing.
-/// Unlike the handles above, the 8-bit generation wraps, and it skips 0:
-/// generation 0 is never live, so [`SlotRef::NULL`] (and a zeroed record)
-/// draws nothing.
+/// from a record. The table is per window: the same reference means
+/// different slots in two windows. A record whose generation differs from
+/// its slot's [`crate::SlotEntry`] draws nothing. Unlike the handles above,
+/// the 8-bit generation wraps, and it skips 0: generation 0 is never live,
+/// so [`SlotRef::NULL`] (and a zeroed record) draws nothing. Whoever hands
+/// the slots out owns their generations and decides when one may wrap
+/// (for glyph slots, kui-core's `LocalSlots`).
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Pod, Zeroable)]
 pub struct SlotRef(u32);
