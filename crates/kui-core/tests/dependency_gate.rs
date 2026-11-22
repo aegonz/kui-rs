@@ -80,6 +80,7 @@ const LEAF_DIRECT: &[(&str, &[&str])] = &[
             "libc",
             "lru",
             "parking_lot",
+            "read-fonts",
             "rustc-hash",
             "swash",
             "tracing",
