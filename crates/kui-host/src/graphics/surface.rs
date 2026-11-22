@@ -33,7 +33,10 @@ use std::time::Instant;
 use kui_frame::SlotOutcome;
 use kui_types::Color;
 use tracing::error;
-use wgpu::{PresentMode, Surface, SurfaceColorSpace, SurfaceConfiguration, TextureFormat};
+use wgpu::{
+    CompositeAlphaMode, PresentMode, Surface, SurfaceColorSpace, SurfaceConfiguration,
+    TextureFormat,
+};
 use winit::window::Window;
 
 use super::gpu_completion::{FrameGpuCost, GpuCompletion, GpuCostSample};
@@ -264,6 +267,7 @@ impl WindowSurface {
         if !caps.usages.contains(options.extra_usages) {
             return Err(SurfaceError::Usages(options.extra_usages));
         }
+        let alpha_mode = alpha_mode(&caps.alpha_modes)?;
         let config = SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | options.extra_usages,
             format,
@@ -276,7 +280,7 @@ impl WindowSurface {
             height: height.max(1),
             // Every surface offers Fifo (wgpu's guarantee).
             present_mode: PresentMode::Fifo,
-            alpha_mode: caps.alpha_modes[0],
+            alpha_mode,
             view_formats: vec![],
             desired_maximum_frame_latency: FRAME_LATENCY,
         };
@@ -576,9 +580,40 @@ const fn vsynced(display_sync: Option<bool>) -> Result<(), SurfaceError> {
     }
 }
 
+/// The surface's alpha mode: `Opaque` whenever the surface offers it, so
+/// the layer is opaque (wgpu-hal's Metal configure sets the layer opaque
+/// for it) whatever order the backend lists its modes in; otherwise the
+/// first mode offered.
+fn alpha_mode(offered: &[CompositeAlphaMode]) -> Result<CompositeAlphaMode, SurfaceError> {
+    if offered.contains(&CompositeAlphaMode::Opaque) {
+        return Ok(CompositeAlphaMode::Opaque);
+    }
+    offered
+        .first()
+        .copied()
+        .ok_or_else(|| SurfaceError::NoSurface("no alpha mode".to_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_alpha_mode_is_opaque_whenever_the_surface_offers_it() {
+        use CompositeAlphaMode::{Inherit, Opaque, PostMultiplied, PreMultiplied};
+
+        assert_eq!(alpha_mode(&[Opaque, PostMultiplied]), Ok(Opaque));
+        assert_eq!(
+            alpha_mode(&[PostMultiplied, PreMultiplied, Opaque]),
+            Ok(Opaque),
+            "not the first mode listed"
+        );
+        assert_eq!(alpha_mode(&[PostMultiplied, Inherit]), Ok(PostMultiplied));
+        assert_eq!(
+            alpha_mode(&[]),
+            Err(SurfaceError::NoSurface("no alpha mode".to_owned()))
+        );
+    }
 
     #[test]
     fn a_layer_that_does_not_read_display_sync_on_is_refused() {
@@ -641,6 +676,8 @@ mod tests {
             (tap, None),
         )
         .expect("a vsync'd surface");
+        assert_eq!(window.config.alpha_mode, CompositeAlphaMode::Opaque);
+        assert!(layer.isOpaque(), "an Opaque surface makes the layer opaque");
         assert_eq!(window.drawables(), 2);
         assert_eq!(window.acquire(), Ok(()));
         // The pacer's three drawables, on a configure that reads sync on.
