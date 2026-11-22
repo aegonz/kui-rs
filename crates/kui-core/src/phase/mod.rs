@@ -598,6 +598,10 @@ pub(crate) struct Tree {
     /// Semantics runs each frame ([`Phases::set_semantics`]), so a mount
     /// marks it too.
     semantics: bool,
+    /// Some node may lack a Semantics mark it is owed: the last frame ran
+    /// without Semantics (and dropped its marks), or a node was mounted
+    /// with Semantics off since. Turned on, every node's runs.
+    semantics_stale: bool,
     /// [`LayoutMutant::NoParentMark`] is planted.
     #[cfg(feature = "mutants")]
     no_parent_mark: bool,
@@ -725,8 +729,9 @@ impl Tree {
         self.restructures += 1;
         self.work.reset_check(node);
         // Build to Props, and Semantics while it runs (F-230); while it is
-        // off its marks would drop, and turned on it runs every node's.
+        // off the mark is owed, and turned on it runs every node's.
         let lanes = 0b1_1111 | u8::from(self.semantics) << SEMANTICS;
+        self.semantics_stale |= !self.semantics;
         self.dirty_all(node, LaneBits::from_bits(lanes));
         if !self.planted_no_parent_mark() {
             let last = self
@@ -1014,9 +1019,6 @@ pub struct Phases {
     round: u8,
     visits: Visits,
     root: NodeId,
-    /// The last frame ran Semantics, so it dropped no Semantics mark.
-    /// Semantics on without it: the next frame runs every node's.
-    ran_semantics: bool,
     input: dispatch::InputState,
 }
 
@@ -1049,6 +1051,7 @@ impl Phases {
             hits: hit::Hits::new(config.hit_index),
             keyed: reconcile::Keyed::default(),
             semantics: false,
+            semantics_stale: true,
             #[cfg(feature = "mutants")]
             no_parent_mark: false,
             #[cfg(feature = "mutants")]
@@ -1085,7 +1088,6 @@ impl Phases {
             round: 1,
             visits: Visits::ZERO,
             root,
-            ran_semantics: false,
             input: dispatch::InputState::new(),
             config,
         }
@@ -1128,19 +1130,20 @@ impl Phases {
 
     /// Run Semantics each frame (assistive technology is on); a node
     /// mounted while it is on runs its Semantics in its first frame.
-    /// Turned on after a frame that ran without it, the next frame runs
-    /// every node's Semantics, and [`Phases::wants_frame`] asks for that
-    /// frame: the marks dropped while it was off are owed, a memo's check
+    /// Turned on after a frame that ran without it, or after a node was
+    /// mounted while it was off, the next frame runs every node's
+    /// Semantics, and [`Phases::wants_frame`] asks for that frame: the
+    /// marks dropped or skipped while it was off are owed, a memo's check
     /// dirt among them (a memo left flagged marks its readers no more
     /// until one validates it). Turned off and on again between two
-    /// frames, nothing was dropped and nothing is owed.
+    /// frames that ran it, with no mount between, nothing is owed.
     pub const fn set_semantics(&mut self, on: bool) {
         self.tree.semantics = on;
     }
 
-    /// Semantics is on and the last frame ran without it.
+    /// Semantics is on and some node may lack a mark it is owed.
     const fn semantics_owed(&self) -> bool {
-        self.tree.semantics && !self.ran_semantics
+        self.tree.semantics && self.tree.semantics_stale
     }
 
     /// Turn [`Config::recheck_memos`] on or off.
@@ -1290,8 +1293,9 @@ impl Phases {
     }
 
     /// Whether work waits that no wake will ask for: deferred lanes, a
-    /// lease's marks, lane bits, or the Semantics owed since it was
-    /// turned on.
+    /// lease's marks, lane bits, or every node's Semantics, owed when it
+    /// is on and the last frame ran without it or a node was mounted
+    /// while it was off.
     pub fn wants_frame(&self) -> bool {
         self.semantics_owed()
             || !self.deferred.is_empty()
@@ -1346,7 +1350,7 @@ impl Phases {
                 }
             }
         }
-        self.ran_semantics = self.tree.semantics;
+        self.tree.semantics_stale = !self.tree.semantics;
         Frame {
             shown,
             deferred: self.deferred.len(),

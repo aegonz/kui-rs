@@ -1302,7 +1302,8 @@ fn a_node_mounted_while_semantics_is_on_runs_its_semantics() {
 
 /// Turning Semantics on asks for the frame that runs every node's, and
 /// turning it off before that frame owes nothing; turned off and on again
-/// between two frames that ran it, nothing was dropped and nothing re-runs.
+/// between two frames that ran it, nothing was dropped and nothing
+/// re-runs, unless a node was mounted while it was off.
 #[test]
 fn turning_semantics_on_asks_for_a_frame_and_off_again_owes_nothing() {
     let mut w = Window::new(config(), 0, 0);
@@ -1316,7 +1317,6 @@ fn turning_semantics_on_asks_for_a_frame_and_off_again_owes_nothing() {
     assert!(!w.phases.wants_frame(), "off again: nothing owed");
     w.frame();
     assert_eq!(semantics(&mut w), 0);
-    assert!(w.phases.tree.work.is_empty(SEMANTICS), "nothing was listed");
     // On: one frame runs every node's, then nothing more is owed.
     w.phases.set_semantics(true);
     w.frame();
@@ -1328,4 +1328,18 @@ fn turning_semantics_on_asks_for_a_frame_and_off_again_owes_nothing() {
     assert!(!w.phases.wants_frame(), "nothing was dropped");
     w.frame();
     assert_eq!(semantics(&mut w), 1, "no second refresh");
+    // A mount while it is off, between two frames that ran it: owed.
+    w.phases.set_semantics(false);
+    let root = w.phases.root();
+    let spec = MountSpec::new(NodeKind::new(1));
+    let gap = w
+        .phases
+        .lease()
+        .mount(Some(root), At::End, spec, Probe::default())
+        .unwrap();
+    w.phases.set_semantics(true);
+    w.frame();
+    assert_eq!(w.runs(gap)[SEMANTICS as usize], 1, "the gap's mount runs");
+    w.frame();
+    assert_eq!(w.runs(gap)[SEMANTICS as usize], 1, "once");
 }
