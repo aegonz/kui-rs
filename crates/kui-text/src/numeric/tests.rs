@@ -198,6 +198,90 @@ fn a_morx_face_is_rejected_whole() {
     assert_eq!(table.place(b"12", 13.0, &mut out), None);
 }
 
+/// The glyphs of `text` shaped in `style`, as laid out: id, x, width and
+/// offsets, as bits.
+fn laid(library: &FontLibrary, style: &TextStyle, text: &str) -> Vec<[u32; 5]> {
+    let mut fonts = library.font_system();
+    let shaped = ShapedText::from_buffer(&TextBuffer::new(&mut fonts, text, style, None));
+    shaped
+        .glyph_runs
+        .iter()
+        .flat_map(|run| &run.glyphs)
+        .map(|glyph| {
+            let layout = glyph.layout();
+            [
+                u32::from(layout.glyph_id),
+                layout.x.to_bits(),
+                layout.w.to_bits(),
+                layout.x_offset.to_bits(),
+                layout.y_offset.to_bits(),
+            ]
+        })
+        .collect()
+}
+
+#[test]
+fn each_kind_of_rule_rejects_the_characters_it_can_change() {
+    use otf::Rule;
+    let plain = library_of(Face::A);
+    let plain_style = numeric_style(Face::A.family());
+    // The rule, the characters the walk rejects, a string the rule acts
+    // on, and whether the shaper then differs from face (a).
+    let rules: [(Rule, &[u8], &str, bool); 8] = [
+        // A lookup that ignores base glyphs could match across any of them.
+        (Rule::IgnoreBase, ALPHABET.as_slice(), "+", false),
+        (Rule::RequiredLigature, b"12", "12", true),
+        (Rule::Context, b"()", "()", true),
+        (Rule::PairClasses, b"-,", "-,", true),
+        (Rule::Multiple, b"%", "%", true),
+        (Rule::Reverse, b":", ":+", true),
+        (Rule::Cursive, b"()", "()", true),
+        (Rule::MarkToBase, b",", ".,", true),
+    ];
+    for (rule, rejected, text, changes) in rules {
+        let data = otf::with_rule(rule);
+        let report = walk(&data, 0, &[], &WalkFeatures::numeric());
+        assert_eq!(report.safe, ALL & !bits(rejected), "{rule:?}");
+        // Control: the rule is live in the shaper under the numeric style
+        // (for IgnoreBase, its flag is: `+` keeps face (a)'s glyph).
+        let library = bundled()
+            .font_data(data)
+            .default_family(otf::RULE_FAMILY)
+            .build();
+        let style = numeric_style(otf::RULE_FAMILY);
+        let ours = laid(&library, &style, text);
+        let theirs = laid(&plain, &plain_style, text);
+        assert_eq!(
+            ours != theirs,
+            changes,
+            "{rule:?}: {ours:?} against {theirs:?}"
+        );
+        let table = prove_face(&library, &style);
+        let proof = table.proof();
+        assert_eq!(
+            (table.accepted, proof.walker_misses),
+            (report.safe, 0),
+            "{rule:?}"
+        );
+    }
+}
+
+#[test]
+fn a_kerning_state_machine_over_the_alphabet_fails_closed() {
+    // `%` keeps its cmap glyph: a digit's is gone after `tnum`, before the
+    // machine runs.
+    let classed = otf::with_rule(otf::Rule::KernMachine(otf::glyph(b'%')));
+    let report = walk(&classed, 0, &[], &WalkFeatures::numeric());
+    assert_eq!(
+        (report.fail_closed, report.safe),
+        (Some(FailClosed::KerningStateMachine), 0)
+    );
+    // Control: a machine that classes no alphabet glyph leaves the face open.
+    let elsewhere = otf::with_rule(otf::Rule::KernMachine(otf::COLON_ALT));
+    let report = walk(&elsewhere, 0, &[], &WalkFeatures::numeric());
+    assert_eq!((report.fail_closed, report.safe), (None, ALL));
+}
+
 /// The locked harfrust's `src/hb/ot_shape.rs`, from the cargo registry.
 fn harfrust_source() -> String {
     let lock = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"))

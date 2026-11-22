@@ -17,7 +17,9 @@ use cosmic_text::{CacheKeyFlags, FontSystem as CosmicFontSystem, ShapeGlyph};
 
 use super::table::NumericKey;
 use super::walk::WalkReport;
-use super::{ALL, ALPHABET, ALPHABET_LEN, NumericFace, ProofDigest, Single, alphabet_bits};
+use super::{
+    ALL, ALPHABET, ALPHABET_LEN, FailClosed, NumericFace, ProofDigest, Single, alphabet_bits,
+};
 use crate::TextBuffer;
 use crate::style::TextStyle;
 
@@ -82,7 +84,7 @@ struct Singles {
     valid: u32,
     /// The face's ascent and descent in ems, as cosmic-text stores them.
     metrics: Option<(f32, f32)>,
-    /// The cache-key flags the first single carried.
+    /// The cache-key flags the first single in the face carried.
     flags: Option<CacheKeyFlags>,
 }
 
@@ -125,6 +127,11 @@ fn singles(fonts: &mut CosmicFontSystem, key: NumericKey, style: &TextStyle) -> 
         let (Some(glyph), None) = (glyphs.next(), glyphs.next()) else {
             continue;
         };
+        // The line metrics and flags are the face's: a character that fell
+        // back to another face is not valid and lends neither.
+        if glyph.font_id != key.face.id || glyph.font_weight != key.face.weight {
+            continue;
+        }
         let single = Single {
             glyph: glyph.glyph_id,
             adv: glyph.x_advance,
@@ -195,6 +202,12 @@ pub(crate) fn accept(
         return NumericFace::rejecting(key, digest);
     }
     let found = singles(fonts, key, style);
+    if found.metrics.is_none() {
+        // No character shaped in the face at all: not a walk the probe
+        // can check.
+        digest.fail_closed = Some(FailClosed::NoFace);
+        return NumericFace::rejecting(key, digest);
+    }
     // The characters of each failing string, without repeats.
     let mut failures: Vec<u32> = Vec::new();
     let mut strings = 0_u32;

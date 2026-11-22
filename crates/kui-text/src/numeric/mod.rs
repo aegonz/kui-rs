@@ -48,7 +48,8 @@ use cosmic_text::CacheKeyFlags;
 
 use crate::raster::FaceKey;
 
-pub use table::{NUMERIC_THREAD, NumericKey};
+pub use table::NUMERIC_THREAD;
+pub(crate) use table::NumericKey;
 
 /// The characters a price is written in: the ten digits, `.`, `,`, `-`,
 /// `+`, `%`, `:`, `(`, `)` and the space, in index order. `/` is not one
@@ -141,7 +142,8 @@ pub enum FailClosed {
     /// A `kerx` (format 1 or 4) or legacy `kern` (format 1) state machine
     /// classes an alphabet glyph.
     KerningStateMachine,
-    /// cosmic-text could not load the face, or shaped the probe in another.
+    /// cosmic-text could not load the face, or shaped no character of the
+    /// alphabet in it.
     NoFace,
 }
 

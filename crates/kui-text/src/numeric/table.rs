@@ -12,8 +12,8 @@
 //!
 //! An engine checks that count at frame start ([`NumericTables::pending`]):
 //! one atomic load and a compare when nothing landed. Only when the count
-//! moved does it take the lock and copy the new tables
-//! ([`NumericTables::drain`]). Until a face's table lands, its numerics
+//! moved does it try the lock, never waiting on it, and copy the new
+//! tables ([`NumericTables::drain`]). Until a face's table lands, its numerics
 //! take the normal shaper. Reading a table is a scan of the engine's own
 //! few tables: no lock, no atomic and no allocation.
 //!
@@ -42,11 +42,11 @@ pub const NUMERIC_THREAD: &str = "kui-numeric";
 /// italic style drawn in an upright face. The proof depends on the face
 /// alone; the flags only change how its glyphs are rasterized.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct NumericKey {
+pub(crate) struct NumericKey {
     /// The face, as glyph cache keys name it.
-    pub face: FaceKey,
+    pub(crate) face: FaceKey,
     /// The glyph cache-key flags.
-    pub flags: CacheKeyFlags,
+    pub(crate) flags: CacheKeyFlags,
 }
 
 impl NumericKey {
@@ -275,6 +275,10 @@ impl NumericTables {
         let key = NumericKey::of(fonts, face, spec.style);
         if !self.declared.iter().any(|(known, _)| *known == spec) {
             self.declared.push((spec, key));
+            // Room for every declared key's table, so the frame a table
+            // lands on allocates nothing.
+            self.tables
+                .reserve(self.declared.len().saturating_sub(self.tables.len()));
         }
         self.store.request(fonts, face, spec);
         // A face another engine had proved landed before this declaration:
@@ -306,7 +310,12 @@ impl NumericTables {
     #[cold]
     #[inline(never)]
     pub(crate) fn drain(&mut self) -> bool {
-        let tables = self.board.tables.lock();
+        // The worker holds the lock only to push one table. A frame that
+        // finds it held does not wait: `seen` stays behind, so the next
+        // frame drains.
+        let Some(tables) = self.board.tables.try_lock() else {
+            return false;
+        };
         let mut landed = false;
         for (face, table) in tables.iter() {
             for (_, key) in &self.declared {

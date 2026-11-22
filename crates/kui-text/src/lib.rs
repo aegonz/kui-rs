@@ -68,8 +68,7 @@ pub use glyph_key::GlyphKey;
 pub use library::{FamilyStatus, FontLibrary};
 pub use measurer::{TextMeasurer, TextMetrics};
 pub use numeric::{
-    ALPHABET, FailClosed, GlyphPlace, NUMERIC_THREAD, NumericFace, NumericKey, ProofCost,
-    ProofDigest,
+    ALPHABET, FailClosed, GlyphPlace, NUMERIC_THREAD, NumericFace, ProofCost, ProofDigest,
 };
 pub use prewarm::{FontSpec, PrewarmReport, SHAPE_PLAN_CACHE_LIMIT, StylePrewarm};
 pub use raster::{FaceKey, GlyphRasterizer, RasterFont, RasterFonts, RasterImage};

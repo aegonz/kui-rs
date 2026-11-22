@@ -42,8 +42,10 @@ fn the_numeric_feature_list_was_checked_against_the_locked_shaper() {
             "the locked {name} is {locked:?}, but TextShaping::Numeric's feature list \
              (crates/kui-text/src/style.rs, NUMERIC_FEATURES) was checked against {name} \
              {checked}. Re-check that list against the new shaper's default features (a \
-             default-on feature that depends on position must be turned off), then update \
-             CHECKED in this test."
+             default-on feature that depends on position must be turned off), and the \
+             numeric proof's walk (crates/kui-text/src/numeric/walk.rs: its default feature \
+             list, stages, the morx rule and the kerning gates) against the new shaper, then \
+             update CHECKED in this test."
         );
     }
 }
