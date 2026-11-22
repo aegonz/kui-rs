@@ -25,7 +25,7 @@ use kui_render::{DeviceOptions, DeviceShared};
 use super::compare::WorkloadRun;
 use super::measure::{Mark, Tally};
 use super::{Tool, cells, host};
-use crate::acceptance::SceneRun;
+use crate::acceptance::{Drawn, SceneRun};
 use crate::scenes::MakeGrid;
 use crate::scenes::lines::LineGrid;
 use crate::scenes::list::{ListScene, ListSize, ListStyle};
@@ -36,74 +36,74 @@ const WARMUP: u64 = 60;
 /// Measured frames.
 const FRAMES: u64 = 240;
 
-/// The workloads: a name, its scene, the phase each frame runs, and
-/// whether its frames are drawn with `render` (damaged) or `render_full`.
-const RUNS: [(&str, MakeGrid, Phase, bool); 11] = [
+/// The workloads: a name, its scene, the phase each frame runs, and how
+/// its frames are drawn (`render_full`, or `render`).
+const RUNS: [(&str, MakeGrid, Phase, Drawn); 11] = [
     (
         "render/rrect_tick",
         || Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded)),
         Phase::Tick,
-        false,
+        Drawn::Whole,
     ),
     (
         "render/lines_tick",
         || Box::new(LineGrid::new()),
         Phase::Tick,
-        false,
+        Drawn::Whole,
     ),
     (
         "render/quads_145k_churn",
         || Box::new(QuadGrid::new(GridSize::K145)),
         Phase::Churn,
-        false,
+        Drawn::Whole,
     ),
     (
         "render/list_2k_scroll",
         || Box::new(ListScene::new(ListSize::Rows2k)),
         Phase::FullScroll,
-        false,
+        Drawn::Whole,
     ),
     (
         "render/list_2k_resize",
         || Box::new(ListScene::new(ListSize::Rows2k)),
         Phase::Resize,
-        false,
+        Drawn::Whole,
     ),
     (
         "render/list_2k_move",
         || Box::new(ListScene::new(ListSize::Rows2k)),
         Phase::Move,
-        false,
+        Drawn::Whole,
     ),
     (
         "render/list_2k_reshape",
         || Box::new(ListScene::new(ListSize::Rows2k)),
         Phase::Reshape,
-        false,
+        Drawn::Whole,
     ),
     (
         "render/list_flush_2k_resize",
         || Box::new(ListScene::with_style(ListSize::Rows2k, ListStyle::FLUSH[0])),
         Phase::Resize,
-        false,
+        Drawn::Whole,
     ),
     (
         "render/rrect_damaged_tick",
         || Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded)),
         Phase::Tick,
-        true,
+        Drawn::Damaged,
     ),
     (
         "render/lines_damaged_tick",
         || Box::new(LineGrid::new()),
         Phase::Tick,
-        true,
+        Drawn::Damaged,
     ),
     (
         "render/list_2k_damaged_row",
         || Box::new(ListScene::new(ListSize::Rows2k)),
         Phase::TickRow,
-        true,
+        Drawn::InRects,
     ),
 ];
 
@@ -143,13 +143,13 @@ fn run(selectors: &[String]) -> Vec<WorkloadRun> {
     let render = RUNS
         .into_iter()
         .filter(|(name, _, _, _)| selects(selectors, name))
-        .map(|(name, grid, phase, damaged)| run_one(name, grid, phase, damaged));
+        .map(|(name, grid, phase, drawn)| run_one(name, grid, phase, drawn));
     host.chain(cells).chain(render).collect()
 }
 
 /// Run one workload: a window of kui-render on its own device drawing
 /// `grid`'s FULL frame, then [`WARMUP`] and [`FRAMES`] frames of `phase`
-/// into its retained target, with `render` when `damaged`.
+/// into its retained target, drawn as `drawn` says.
 ///
 /// A frame is the scene recording its delta, then the renderer's
 /// completion check, apply, encode and submit, all on this thread. Each
@@ -161,16 +161,19 @@ fn run(selectors: &[String]) -> Vec<WorkloadRun> {
 ///
 /// # Panics
 ///
-/// Without a GPU adapter: the workload cannot run.
-fn run_one(name: &str, grid: MakeGrid, phase: Phase, damaged: bool) -> WorkloadRun {
+/// Without a GPU adapter: the workload cannot run. When a workload drawn
+/// [`Drawn::InRects`] drew a measured frame otherwise: it measured
+/// something else.
+fn run_one(name: &str, grid: MakeGrid, phase: Phase, drawn: Drawn) -> WorkloadRun {
     let shared = DeviceShared::new(&DeviceOptions::from_env())
         .unwrap_or_else(|error| panic!("{error}: {name} needs a GPU adapter"));
     let mut run = SceneRun::with_grid(&shared, grid(), 0);
-    run.set_damaged(damaged);
+    run.set_damaged(drawn != Drawn::Whole);
     for _ in 0..WARMUP {
         run.wait();
         run.frame(phase);
     }
+    let partial = run.partial_frames();
     let mut tally = Tally::default();
     for _ in 0..FRAMES {
         run.wait();
@@ -182,6 +185,13 @@ fn run_one(name: &str, grid: MakeGrid, phase: Phase, damaged: bool) -> WorkloadR
         tally.add(before, after, 1, 1);
     }
     run.wait();
+    if drawn == Drawn::InRects {
+        assert_eq!(
+            run.partial_frames() - partial,
+            FRAMES,
+            "{name}: every measured frame is drawn in its damaged rects"
+        );
+    }
     tally.into_run(name.to_owned(), TOOL.is_advisory(name))
 }
 

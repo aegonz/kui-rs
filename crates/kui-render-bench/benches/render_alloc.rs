@@ -35,7 +35,7 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use kui_perf_schema::AllocTotals;
 use kui_render::regions::AllocRegion;
 use kui_render::{DeviceOptions, DeviceShared, UploadRoute};
-use kui_render_bench::acceptance::SceneRun;
+use kui_render_bench::acceptance::{Drawn, SceneRun};
 use kui_render_bench::counters::{self, Counting, Snapshot as AllocSnapshot};
 use kui_render_bench::scenes::lines::LineGrid;
 use kui_render_bench::scenes::list::{ListScene, ListSize, ListStyle};
@@ -73,8 +73,9 @@ fn shared() -> &'static Arc<DeviceShared> {
     })
 }
 
-/// The region's counts over [`SAMPLE_FRAMES`] fenced frames of `phase`.
-fn sample(run: &mut SceneRun, phase: Phase, region: AllocRegion) -> AllocTotals {
+/// The region's counts over [`SAMPLE_FRAMES`] fenced frames of `phase`;
+/// drawn [`Drawn::InRects`], each of them must be drawn in its rects.
+fn sample(run: &mut SceneRun, phase: Phase, region: AllocRegion, drawn: Drawn) -> AllocTotals {
     for _ in 0..WARMUP_FRAMES {
         run.wait();
         run.frame(phase);
@@ -82,12 +83,20 @@ fn sample(run: &mut SceneRun, phase: Phase, region: AllocRegion) -> AllocTotals 
     // The sample covers the wait too: its first poll after the frame
     // completes retires that frame inside wgpu, which the product's own
     // completion check pays.
+    let partial = run.partial_frames();
     let start = AllocSnapshot::now();
     for _ in 0..SAMPLE_FRAMES {
         run.wait();
         run.frame(phase);
     }
     let total = AllocSnapshot::now().since(start);
+    if drawn == Drawn::InRects {
+        assert_eq!(
+            run.partial_frames() - partial,
+            SAMPLE_FRAMES,
+            "every sampled frame is drawn in its damaged rects"
+        );
+    }
     let counts = total.region(region);
     AllocTotals {
         iters: SAMPLE_FRAMES,
@@ -99,14 +108,14 @@ fn sample(run: &mut SceneRun, phase: Phase, region: AllocRegion) -> AllocTotals 
 }
 
 /// One row: `id` (under `render/`) over `grid`'s `phase` in `region`,
-/// drawn with `render` when `damaged`, else `render_full`.
+/// drawn as `drawn` says.
 fn row(
     group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
     id: &str,
     grid: MakeGrid,
     phase: Phase,
     region: AllocRegion,
-    damaged: bool,
+    drawn: Drawn,
 ) {
     let full_id = format!("render/{id}");
     // Made on the first call: listing the rows builds nothing.
@@ -116,8 +125,8 @@ fn row(
             Some(run) => run,
             empty => {
                 let mut run = SceneRun::with_grid(shared(), grid(), 0);
-                run.set_damaged(damaged);
-                let totals = sample(&mut run, phase, region);
+                run.set_damaged(drawn != Drawn::Whole);
+                let totals = sample(&mut run, phase, region, drawn);
                 eprintln!(
                     "{}",
                     kui_perf_schema::format_alloc_totals_line(&full_id, &totals)
@@ -148,7 +157,7 @@ fn render_alloc(c: &mut Criterion) {
         for phase in [Phase::Static, Phase::Tick, Phase::Churn] {
             for (region, name) in REGIONS {
                 let id = format!("quads_{}/{}/{BACKEND}/{name}", phase.name(), size.name());
-                row(&mut group, &id, grid, phase, region, false);
+                row(&mut group, &id, grid, phase, region, Drawn::Whole);
             }
         }
     }
@@ -161,32 +170,39 @@ fn render_alloc(c: &mut Criterion) {
     for (family, grid) in ticking {
         for (region, name) in REGIONS {
             let id = format!("{family}/{BACKEND}/{name}");
-            row(&mut group, &id, grid, Phase::Tick, region, false);
+            row(&mut group, &id, grid, Phase::Tick, region, Drawn::Whole);
         }
     }
     let list: MakeGrid = || Box::new(ListScene::new(ListSize::Rows2k));
     for phase in ListScene::new(ListSize::Rows2k).phases() {
         for (region, name) in REGIONS {
             let id = format!("list_2k_{}/{BACKEND}/{name}", phase.name());
-            row(&mut group, &id, list, *phase, region, false);
+            row(&mut group, &id, list, *phase, region, Drawn::Whole);
         }
     }
     let flush: MakeGrid = || Box::new(ListScene::with_style(ListSize::Rows2k, ListStyle::FLUSH[0]));
     for phase in [Phase::First, Phase::Resize, Phase::Reshape] {
         for (region, name) in REGIONS {
             let id = format!("list_flush_2k_{}/{BACKEND}/{name}", phase.name());
-            row(&mut group, &id, flush, phase, region, false);
+            row(&mut group, &id, flush, phase, region, Drawn::Whole);
         }
     }
     for (family, grid) in ticking {
         for (region, name) in REGIONS {
             let id = format!("{family}_damaged/{BACKEND}/{name}");
-            row(&mut group, &id, grid, Phase::Tick, region, true);
+            row(&mut group, &id, grid, Phase::Tick, region, Drawn::Damaged);
         }
     }
     for (region, name) in REGIONS {
         let id = format!("list_2k_damaged_row/{BACKEND}/{name}");
-        row(&mut group, &id, list, Phase::TickRow, region, true);
+        row(
+            &mut group,
+            &id,
+            list,
+            Phase::TickRow,
+            region,
+            Drawn::InRects,
+        );
     }
     group.finish();
 }

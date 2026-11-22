@@ -1126,6 +1126,14 @@ impl Store {
         self.geometry_dirty = false;
     }
 
+    /// The bytes the damage notes hold room for. For tests that nothing
+    /// grows.
+    #[cfg(feature = "testing")]
+    pub(crate) fn notes_capacity(&self) -> usize {
+        self.notes.gone.capacity() * size_of::<Gone>()
+            + self.notes.written.capacity() * size_of::<u32>()
+    }
+
     /// The damage notes since the last drawn frame: the runs gone and the
     /// segments written; `None` when more were noted than the lists hold,
     /// or none were taken.

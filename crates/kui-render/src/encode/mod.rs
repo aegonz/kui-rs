@@ -136,9 +136,15 @@ struct OrderRing {
     most: u32,
     /// The region size a build asked for: the window grows the ring to it.
     wanted: Option<u32>,
-    /// Per region: the last submission that reads it (0: none).
+    /// Per region: the last submission that reads it, or that carries a
+    /// staged copy into it (0: none).
     tags: [u64; RING_REGIONS],
     current: usize,
+    /// The frame's write into the current region is staged: its copy goes
+    /// out with a later submission, which tags the region even when the
+    /// frame does not read it (drawn in damaged rects, or not drawn), so no
+    /// later frame writes the region in place before the copy has run.
+    staged: bool,
 }
 
 /// Where the frame's order list goes.
@@ -208,6 +214,7 @@ impl Encoder {
                 wanted: None,
                 tags: [0; RING_REGIONS],
                 current: 0,
+                staged: false,
             },
             direct_min: DIRECT_MIN,
             max_rows: max_rows as usize,
@@ -256,6 +263,7 @@ impl Encoder {
         self.ring.region_instances = region_instances;
         self.ring.tags = [0; RING_REGIONS];
         self.ring.current = 0;
+        self.ring.staged = false;
         self.damage.ring_grown();
         self.lists.reserve(region_instances);
         self.stats.ring_grows += 1;
@@ -360,6 +368,23 @@ impl Encoder {
         prepared
     }
 
+    /// The frame's staged write into the current ring region, if it made
+    /// one, goes out with submission `carrier`: tag the region with it.
+    /// For frames that do not read the region (drawn in damaged rects, or
+    /// not drawn).
+    pub(crate) fn ring_carried(&mut self, carrier: u64) {
+        if std::mem::take(&mut self.ring.staged) {
+            let tag = &mut self.ring.tags[self.ring.current];
+            *tag = (*tag).max(carrier);
+        }
+    }
+
+    /// The submission the current ring region is tagged with. For tests.
+    #[cfg(feature = "testing")]
+    pub(crate) fn ring_current_tag(&self) -> u64 {
+        self.ring.tags[self.ring.current]
+    }
+
     /// Whether the window draws with the layered lists, whose layering
     /// damage reads: the per-run reference redraws whole.
     pub(crate) fn layered(&self) -> bool {
@@ -386,6 +411,7 @@ impl Encoder {
     /// running submission reads (other than the current one), else the
     /// oldest. `None` when the list is empty.
     pub(crate) fn ring_write(&mut self, fence: Fence) -> Option<RingWrite> {
+        self.ring.staged = false;
         if self.lists.order.is_empty() {
             return None;
         }
@@ -400,6 +426,7 @@ impl Encoder {
             self.stats.order_staged += 1;
         }
         self.ring.current = region;
+        self.ring.staged = !fresh;
         Some(RingWrite {
             offset: self.region_offset(region),
             fresh,
@@ -416,6 +443,7 @@ impl Encoder {
     /// [`Self::ring_write`] places a build's. Each whole write is counted
     /// `order_patch_fallbacks`. `None` when nothing was rewritten.
     pub(crate) fn patch_write(&mut self, fence: Fence) -> Option<RingWrite> {
+        self.ring.staged = false;
         if self.lists.dirty.is_empty() {
             return None;
         }
@@ -435,6 +463,7 @@ impl Encoder {
         }
         if self.lists.stage_ranges() {
             self.stats.order_staged += 1;
+            self.ring.staged = true;
             return Some(RingWrite {
                 offset,
                 fresh: false,
@@ -505,6 +534,7 @@ impl Encoder {
         if !self.lists.order.is_empty() {
             self.ring.tags[self.ring.current] = open;
         }
+        self.ring.staged = false;
         let base = self.ring.current as u32 * self.ring.region_instances;
         let items = &self.lists.items;
         let passes = items.iter().filter(|item| item.slot == BARRIER).count() + 1;
