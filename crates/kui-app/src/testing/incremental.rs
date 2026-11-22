@@ -148,7 +148,7 @@
 //!   module's hit rule (`Hits`). The live window indexes every parent
 //!   with more than two children, so the probes go through the hit index
 //!   and its upkeep. `POINTER` is drawn for no node at or under a nested
-//!   `OVERLAY` node, which a debug build refuses.
+//!   `OVERLAY` node, which the node table refuses.
 //!
 //! Every `fresh_every` steps a fresh window is built from the model, with
 //! its values, props and viewport, and run until it wants no frame (up to

@@ -169,9 +169,12 @@ impl NodeFlags {
     /// in its subtree, whether or not it handles the event, so what lies
     /// under it gets nothing. Every body that paints an opaque surface over
     /// other content sets it. A node without it passes the hit to its
-    /// subtree and then to the sibling below. A node nested under an
-    /// `OVERLAY` node (not a root) must not set it: it would be hit in
-    /// sibling order, not draw order (a debug build stops at such a hit).
+    /// subtree and then to the sibling below. Under a plain root, a node in
+    /// a nested overlay (an `OVERLAY` node below the root, or a node under
+    /// one) cannot set it: it draws above its later siblings but would be
+    /// hit in sibling order, so mounting it with this flag or setting the
+    /// flag on it is refused ([`NodeError::PointerInNestedOverlay`]). In an
+    /// overlay root every node may set it.
     pub const POINTER: Self = Self(1 << 3);
     /// The node takes the gestures that wake the window on their own: a
     /// press held under it arms a long press, whose deadline asks for a
@@ -295,6 +298,9 @@ pub enum NodeError {
     },
     /// Every row index a [`kui_records::PropId`] can name is in use.
     RowsFull,
+    /// A [`NodeFlags::POINTER`] node in a nested overlay, under a plain
+    /// root: it would be hit in sibling order, not draw order.
+    PointerInNestedOverlay,
 }
 
 impl fmt::Display for NodeError {
@@ -315,6 +321,10 @@ impl fmt::Display for NodeError {
                 )
             }
             Self::RowsFull => f.write_str("every row index is in use"),
+            Self::PointerInNestedOverlay => f.write_str(
+                "a node in a nested overlay cannot take pointer input: it would be hit in \
+                 sibling order, not draw order",
+            ),
         }
     }
 }
@@ -462,6 +472,9 @@ impl NodeTable {
             }
         };
         let pos = self.resolve(parent, at)?;
+        if self.pointer_in_nested_overlay(parent, spec.flags) {
+            return Err(NodeError::PointerInNestedOverlay);
+        }
         if !self.ids.can_lease_below(self.max_slots) {
             return Err(NodeError::Full);
         }
@@ -664,10 +677,17 @@ impl NodeTable {
         Some(&mut self.lanes[index as usize])
     }
 
-    /// Replace `id`'s flags; returns the old ones.
+    /// Replace `id`'s flags; returns the old ones. `POINTER` on a node in a
+    /// nested overlay is refused, as at mount, and the flags stay. (An
+    /// `OVERLAY` change that puts `POINTER` nodes already mounted below it
+    /// in a nested overlay is not checked here: the hit test's debug check
+    /// stops at a hit on one.)
     pub fn set_flags(&mut self, id: NodeId, flags: NodeFlags) -> Result<NodeFlags, NodeError> {
-        let index = self.index_of(id).ok_or(NodeError::Stale)?;
-        Ok(std::mem::replace(&mut self.flags[index as usize], flags))
+        let index = self.index_of(id).ok_or(NodeError::Stale)? as usize;
+        if self.pointer_in_nested_overlay(self.parent[index], flags) {
+            return Err(NodeError::PointerInNestedOverlay);
+        }
+        Ok(std::mem::replace(&mut self.flags[index], flags))
     }
 
     /// Replace `id`'s record reserve; returns the old one.
@@ -736,6 +756,26 @@ impl NodeTable {
     /// Rows in blocks retired after their last generation.
     pub const fn retired_rows(&self) -> u32 {
         self.row_alloc.retired()
+    }
+
+    /// Whether a node with `flags` under `parent` (`NIL`: it is a root)
+    /// would be a `POINTER` node in a nested overlay: its root is plain,
+    /// and it or a node between it and the root has `OVERLAY`. O(depth),
+    /// and only for a `POINTER` node below a root.
+    fn pointer_in_nested_overlay(&self, parent: u32, flags: NodeFlags) -> bool {
+        if parent == NIL || !flags.contains(NodeFlags::POINTER) {
+            return false;
+        }
+        let mut overlay = flags.contains(NodeFlags::OVERLAY);
+        let mut at = parent as usize;
+        loop {
+            let up = self.parent[at];
+            if up == NIL {
+                return overlay && !self.flags[at].contains(NodeFlags::OVERLAY);
+            }
+            overlay |= self.flags[at].contains(NodeFlags::OVERLAY);
+            at = up as usize;
+        }
     }
 
     /// `id`'s index when it is mounted.

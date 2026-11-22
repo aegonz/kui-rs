@@ -19,9 +19,15 @@
 //! target: the `OVERLAY` roots first, last to first, since they draw above
 //! everything, then the others, last to first. Every root is the
 //! viewport's size, so a modal root blocks what is under it by carrying
-//! `POINTER` itself. A node nested under an `OVERLAY` node draws above its
-//! later siblings but would be hit in sibling order, so it must not take
-//! pointer input (a debug build stops at such a hit).
+//! `POINTER` itself. Under a plain root, a node in a nested overlay (an
+//! `OVERLAY` node below the root, or a node under one) draws above its
+//! later siblings but would be hit in sibling order, so it cannot take
+//! pointer input: the table refuses `POINTER` on one at mount and in
+//! `set_flags` ([`PointerInNestedOverlay`]), and a debug build stops at a
+//! hit on one an `OVERLAY` change made. An overlay root's subtree is the
+//! overlay band, so there sibling order is draw order.
+//!
+//! [`PointerInNestedOverlay`]: crate::node::NodeError::PointerInNestedOverlay
 //!
 //! **The scan.** Each level is scanned last to first: O(the siblings it
 //! passes) per level. A parent with many children answers from its hit
@@ -1463,10 +1469,13 @@ impl Phases {
                 });
             }
         }
+        // In an overlay root sibling order is draw order; under a plain
+        // root, an OVERLAY level is a nested overlay.
         debug_assert!(
-            levels[1..]
-                .iter()
-                .all(|level| !has(table, level.node, NodeFlags::OVERLAY)),
+            has(table, root, NodeFlags::OVERLAY)
+                || levels[1..]
+                    .iter()
+                    .all(|level| !has(table, level.node, NodeFlags::OVERLAY)),
             "a hit under a nested OVERLAY node: a node it draws above would take it (no POINTER \
              under a nested OVERLAY node)"
         );

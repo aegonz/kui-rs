@@ -259,19 +259,30 @@ impl Win {
         rect: [f32; 4],
         how: As,
     ) -> NodeId {
+        self.try_add(parent, name, rect, how).unwrap()
+    }
+
+    /// [`Win::add`], or the table's refusal.
+    fn try_add(
+        &mut self,
+        parent: NodeId,
+        name: &'static str,
+        rect: [f32; 4],
+        how: As,
+    ) -> Result<NodeId, NodeError> {
         let pad = Self::pad(&self.log, name, rect[2], rect[3], how);
         let mut lease = self.phases.lease();
         let spec = MountSpec {
             flags: how.flags,
             ..MountSpec::new(NodeKind::new(1))
         };
-        let node = lease.mount(Some(parent), At::End, spec, pad).unwrap();
+        let node = lease.mount(Some(parent), At::End, spec, pad)?;
         lease
             .body_mut::<Pad>(parent)
             .unwrap()
             .kids
             .push([rect[0], rect[1]]);
-        node
+        Ok(node)
     }
 
     /// Mount another root.
@@ -859,24 +870,71 @@ fn a_span_dispatches_one_move_and_one_wheel() {
     assert_eq!(step.total(), 0, "input is counted apart");
 }
 
-/// A `POINTER` node under a nested `OVERLAY` node stops a debug build at
-/// its hit.
+const OVERLAY: As = As {
+    flags: NodeFlags::OVERLAY,
+    ..PLAIN
+};
+
+/// Under a plain root, `POINTER` in a nested overlay (the `OVERLAY` node
+/// or a node under it) is refused at mount and in `set_flags`, in every
+/// build, and the flags stay. In an overlay root every node may take
+/// pointer input, an `OVERLAY` node under it too.
+#[test]
+fn pointer_in_a_nested_overlay_is_refused_under_a_plain_root() {
+    let mut w = Win::new();
+    let root = w.root();
+    let at = [0.0, 0.0, 100.0, 100.0];
+    let crosshair = w.add(root, "crosshair", at, OVERLAY);
+    let refused = NodeError::PointerInNestedOverlay;
+    assert_eq!(w.try_add(crosshair, "dot", at, TAKES), Err(refused));
+    let pointer_overlay = As {
+        flags: NodeFlags::OVERLAY | NodeFlags::POINTER,
+        ..PLAIN
+    };
+    assert_eq!(
+        w.try_add(root, "pointer overlay", at, pointer_overlay),
+        Err(refused)
+    );
+    let deep = w.add(crosshair, "group", at, PLAIN);
+    assert_eq!(w.try_add(deep, "deep dot", at, TAKES), Err(refused));
+    {
+        let mut lease = w.phases.lease();
+        assert_eq!(lease.set_flags(deep, NodeFlags::POINTER), Err(refused));
+        assert_eq!(
+            lease.set_flags(crosshair, pointer_overlay.flags),
+            Err(refused)
+        );
+    }
+    let flags = |w: &Win, node| w.phases.tree.table.node(node).map(NodeRef::flags);
+    assert_eq!(
+        flags(&w, deep),
+        Some(NodeFlags::NONE),
+        "a refused change keeps the flags"
+    );
+    assert_eq!(flags(&w, crosshair), Some(NodeFlags::OVERLAY));
+
+    // A plain node and an overlay root's nodes take pointer input.
+    assert!(w.try_add(root, "button", at, TAKES).is_ok());
+    let overlay = w.add_root("menu", OVERLAY);
+    assert!(w.try_add(overlay, "item", at, TAKES).is_ok());
+    let band = w.add(overlay, "band", at, OVERLAY);
+    assert!(w.try_add(band, "band item", at, TAKES).is_ok());
+}
+
+/// An `OVERLAY` change that puts an already mounted `POINTER` node in a
+/// nested overlay is not refused; a debug build stops at its hit.
 #[test]
 #[cfg(debug_assertions)]
 #[should_panic(expected = "a hit under a nested OVERLAY node")]
-fn pointer_under_a_nested_overlay_stops_a_debug_build() {
+fn an_overlay_change_that_nests_a_pointer_node_stops_a_debug_build() {
     let mut w = Win::new();
     let root = w.root();
-    let crosshair = w.add(
-        root,
-        "crosshair",
-        [0.0, 0.0, 100.0, 100.0],
-        As {
-            flags: NodeFlags::OVERLAY,
-            ..PLAIN
-        },
-    );
+    let crosshair = w.add(root, "crosshair", [0.0, 0.0, 100.0, 100.0], PLAIN);
     w.add(crosshair, "dot", [0.0, 0.0, 10.0, 10.0], TAKES);
+    assert_eq!(
+        w.phases.lease().set_flags(crosshair, NodeFlags::OVERLAY),
+        Ok(NodeFlags::NONE)
+    );
     w.frame();
     w.phases.hit(Point::new(5.0, 5.0));
 }
