@@ -76,7 +76,7 @@ pub use prewarm::{FontSpec, PrewarmReport, SHAPE_PLAN_CACHE_LIMIT, StylePrewarm}
 pub use raster::{FaceKey, GlyphRasterizer, RasterFont, RasterFonts, RasterImage};
 pub use raster_cache::{GlyphRasterCache, RasterCacheStats, RasterizedGlyph};
 pub(crate) use shaped_text_cache::shape_cached;
-pub use shaped_text_cache::{ShapedTextCache, TextKey, WidthKey};
+pub use shaped_text_cache::{MAX_EXACT_PX, ShapedTextCache, TextKey, WidthKey};
 pub use style::{
     FontStyle, FontWeight, ShapeAttrs, TextDecoration, TextOverflow, TextShaping, TextStyle,
 };
