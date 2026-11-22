@@ -295,9 +295,11 @@ impl NumericFace {
 
     /// Lay `bytes` out at `size` pixels, one [`GlyphPlace`] per byte into
     /// `out`, as the engine's shape of the same text in the proved style
-    /// at that size (unbounded width, no letter spacing) lays it out, bit
-    /// for bit. Returns the line's right edge, the width `measure_buffer`
-    /// takes before rounding up (`ShapedText::size` holds its ceiling).
+    /// at that size (unbounded width, no letter spacing, single-line: the
+    /// only styles a table serves) lays it out, bit for bit. Returns the
+    /// line's right edge, the width `measure_buffer` takes for a
+    /// single-line style before rounding up (`ShapedText::size` holds its
+    /// ceiling).
     ///
     /// `None`, with `out` unspecified, when `bytes` is empty, longer than
     /// `out`, or holds a byte this face did not accept: take the normal

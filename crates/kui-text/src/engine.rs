@@ -10,8 +10,11 @@
 //!
 //! Shaping itself is the old core's: a miss builds the same `TextBuffer`
 //! (ellipsis search, separator guard, letter spacing) and the same
-//! `ShapedText`, and the cache shares a shape across widths by the same
-//! rules as `ShapedTextCache`.
+//! `ShapedText`. Widths come in whole device pixels ([`TextEngine::shape`]),
+//! keyed in one lane ([`WidthKey::Px`]), and a fitting shape is shared
+//! across widths under `Unbounded` by `ShapedTextCache`'s rule. There is no
+//! laid-out alias: a caller paints at the width it measured at, so it asks
+//! for the same key twice.
 //!
 //! Before its first frame, an engine prewarms the styles the app declares
 //! ([`TextEngine::prewarm`]): their scans, faces and shape plans are paid
@@ -63,6 +66,22 @@ struct ResolvedStyle {
     style: TextStyle,
     status: FamilyStatus,
     numeric: Option<NumericKey>,
+    /// Its one-line box at the scale whose bits it holds
+    /// ([`TextEngine::line_box`]).
+    line_box: Option<(u32, LineBox)>,
+}
+
+/// One line of a style with no text in it, in device pixels at the scale
+/// it was asked at ([`TextEngine::line_box`]): what a label that shows
+/// nothing reports, so its row keeps its baseline.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LineBox {
+    /// The line's height, rounded up: a one-line shape's
+    /// [`ShapedText::size`] height.
+    pub height: f32,
+    /// The baseline from the line's top: a one-line shape's
+    /// [`ShapedText::first_baseline`] in the style's face.
+    pub baseline: f32,
 }
 
 /// One family this engine has resolved.
@@ -79,8 +98,8 @@ struct FamilyState {
 
 struct CacheEntry {
     /// The shaped string: the key holds only its hash, so every hit
-    /// compares it. An `Arc` so a laid-out alias shares it.
-    content: Arc<str>,
+    /// compares it.
+    content: Box<str>,
     shaped: Arc<ShapedText>,
 }
 
@@ -126,9 +145,8 @@ impl ShapeCache {
     }
 
     /// Store `shaped`, made for `key`'s request in `style` (the shaping
-    /// style), as `ShapedTextCache::insert` does: under `Unbounded` when it
-    /// is the unbounded shape, else under `key` and its laid-out alias.
-    /// Returns the slot it went under.
+    /// style): under `Unbounded` when it is the unbounded shape, else under
+    /// `key`. Returns the slot it went under.
     fn insert(
         &mut self,
         key: TextKey,
@@ -136,31 +154,19 @@ impl ShapeCache {
         style: &TextStyle,
         shaped: Arc<ShapedText>,
     ) -> TextKey {
-        let (target, alias) = match key.width().shaping_width() {
+        let target = match key.width().shaping_width() {
             Some(width) if shaped.equals_unbounded_shape(style, Some(width)) => {
-                (key.with_width(WidthKey::Unbounded), None)
+                key.with_width(WidthKey::Unbounded)
             }
-            Some(width) => {
-                let alias = shaped
-                    .laid_out_alias(style, width)
-                    .map(|laid_out| key.with_width(WidthKey::for_request(style, Some(laid_out))))
-                    .filter(|alias| *alias != key);
-                (key, alias)
-            }
-            None => (key, None),
+            _ => key,
         };
-        let content: Arc<str> = Arc::from(content);
-        if let Some(alias) = alias {
-            self.map.put(
-                alias,
-                CacheEntry {
-                    content: Arc::clone(&content),
-                    shaped: Arc::clone(&shaped),
-                },
-            );
-        }
-        // Last, so it is the most recent entry and outlives the alias.
-        self.map.put(target, CacheEntry { content, shaped });
+        self.map.put(
+            target,
+            CacheEntry {
+                content: Box::from(content),
+                shaped,
+            },
+        );
         target
     }
 }
@@ -218,6 +224,12 @@ pub struct TextEngine {
     /// shape is an undeclared style's.
     prewarmed: bool,
     undeclared_scans: u32,
+    /// Lookups of a style id past the table ([`Self::unknown_styles`]).
+    /// A `Cell`: the engine is not `Sync`, and `&self` lookups count too.
+    unknown_styles: Cell<u32>,
+    /// Numeric styles registered that can wrap, which get no table
+    /// ([`Self::wrapping_numeric_styles`]).
+    wrapping_numeric_styles: u32,
     /// The numeric tables of the styles prewarm declared, as they land.
     numeric: NumericTables,
     /// Each glyph key's raster box, for the ink box of a shape.
@@ -247,6 +259,8 @@ impl TextEngine {
             library_generation: library.generation(),
             prewarmed: false,
             undeclared_scans: 0,
+            unknown_styles: Cell::new(0),
+            wrapping_numeric_styles: 0,
             numeric: NumericTables::new(library.numeric_store()),
             bounds: GlyphBounds::new(),
             owner: DebugOwner::default(),
@@ -276,40 +290,65 @@ impl TextEngine {
         let Ok(id) = u16::try_from(self.styles.len()) else {
             panic!("TextEngine: more than {} styles", u16::MAX as usize + 1);
         };
+        if style.shape.shaping == TextShaping::Numeric && style.shape.max_lines != 1 {
+            self.wrapping_numeric_styles += 1;
+            if self.wrapping_numeric_styles == 1 {
+                tracing::warn!(
+                    max_lines = style.shape.max_lines,
+                    "a numeric style that can wrap gets no numeric table and is shaped; \
+                     declare it single-line (`max_lines(1)`)"
+                );
+            }
+        }
         self.styles.push(ResolvedStyle {
             style: *style,
             status,
             numeric: self.numeric.key_for(style),
+            line_box: None,
         });
         StyleId(id)
     }
 
-    /// The style registered as `id`.
-    #[must_use]
-    pub fn text_style(&self, id: StyleId) -> &TextStyle {
-        &self.styles[id.index()].style
+    /// The style registered as `id`, or `None` past the table (counted).
+    fn resolved(&self, id: StyleId) -> Option<&ResolvedStyle> {
+        let resolved = self.styles.get(id.index());
+        if resolved.is_none() {
+            self.unknown_styles
+                .set(self.unknown_styles.get().saturating_add(1));
+        }
+        resolved
     }
 
-    /// Whether the family of the style registered as `id` is installed.
+    /// The style registered as `id`; `None` for an id past the table,
+    /// which is counted ([`Self::unknown_styles`]).
     #[must_use]
-    pub fn family_status(&self, id: StyleId) -> FamilyStatus {
-        self.styles[id.index()].status
+    pub fn text_style(&self, id: StyleId) -> Option<&TextStyle> {
+        self.resolved(id).map(|resolved| &resolved.style)
+    }
+
+    /// Whether the family of the style registered as `id` is installed;
+    /// `None` for an id past the table (counted).
+    #[must_use]
+    pub fn family_status(&self, id: StyleId) -> Option<FamilyStatus> {
+        self.resolved(id).map(|resolved| resolved.status)
     }
 
     /// The numeric table of the style registered as `id`, once its face's
-    /// table has landed ([`Self::drain_numeric`]): for a numeric style
-    /// ([`TextShaping::Numeric`]) with no letter spacing whose spec a
-    /// prewarm declared. `None` until then and for every other style: take
-    /// [`Self::shape`].
+    /// table has landed ([`Self::drain_numeric`]): for a single-line
+    /// (`max_lines(1)`) numeric style ([`TextShaping::Numeric`]) with no
+    /// letter spacing whose spec a prewarm declared. `None` until then, for
+    /// a numeric style that can wrap (warned and counted when registered,
+    /// [`Self::wrapping_numeric_styles`]), for every other style, and for an
+    /// id past the table (counted): take [`Self::shape`].
     ///
     /// [`NumericFace::place`] lays an accepted string out as
-    /// [`Self::shape`] lays it out with no width (`max_width` `None`), at
-    /// the style's size times the scale. Reading the table allocates
+    /// [`Self::shape`] lays it out with no width (`max_width_px` `None`),
+    /// at the style's size times the scale. Reading the table allocates
     /// nothing and shapes nothing.
     #[inline]
     #[must_use]
     pub fn numeric(&self, id: StyleId) -> Option<&NumericFace> {
-        self.styles[id.index()]
+        self.resolved(id)?
             .numeric
             .and_then(|key| self.numeric.get(key))
     }
@@ -323,56 +362,92 @@ impl TextEngine {
         self.numeric.pending() && self.numeric.drain()
     }
 
-    /// The shape of `text` in the style registered as `id`, at `max_width`
-    /// logical pixels, shaped at `scale`; see [`Self::shape_style`].
+    /// The shape of `text` in the style registered as `id`, at
+    /// `max_width_px` device pixels, shaped at `scale`; see
+    /// [`Self::shape_style`]. `None` for an id past the table, which is
+    /// counted ([`Self::unknown_styles`]) and shapes nothing.
     pub fn shape(
         &mut self,
         text: &str,
         id: StyleId,
-        max_width: Option<f32>,
+        max_width_px: Option<u32>,
         scale: f32,
-    ) -> &Arc<ShapedText> {
-        let style = self.styles[id.index()].style;
-        self.shape_style(text, &style, max_width, scale)
+    ) -> Option<&Arc<ShapedText>> {
+        let style = self.resolved(id)?.style;
+        Some(self.shape_style(text, &style, max_width_px, scale))
     }
 
-    /// The shape of `text` in `style` at `max_width` logical pixels, shaped
-    /// at `scale` (font size, letter spacing and width multiplied by it).
+    /// The shape of `text` in `style` at `max_width_px` whole device pixels
+    /// (`None`: no width), shaped at `scale` (font size and letter spacing
+    /// multiplied by it; the width is already in device pixels). A width
+    /// past [`MAX_EXACT_PX`](crate::shaped_text_cache::MAX_EXACT_PX) is no
+    /// width.
+    ///
+    /// The width is whole so a measure and a paint that hand it the same
+    /// pixels share one key ([`WidthKey::Px`]) and one shape: logical
+    /// widths multiplied by a fractional scale come back an ulp off, and
+    /// an ellipsis label that fits would be cut.
     ///
     /// A hit hashes the text once, takes no lock, allocates nothing and
-    /// shapes nothing. A miss shapes once and keeps the shape under the
-    /// same keys and width lanes as the old core's cache.
+    /// shapes nothing. A miss shapes once.
     pub fn shape_style(
         &mut self,
         text: &str,
         style: &TextStyle,
-        max_width: Option<f32>,
+        max_width_px: Option<u32>,
         scale: f32,
     ) -> &Arc<ShapedText> {
         self.owner.check();
-        let key = TextKey::scaled(text, style, max_width, scale);
+        let key = TextKey::scaled_px(text, style, max_width_px, scale);
         let slot = match self.cache.find(key, text, style) {
             Some(slot) => slot,
-            None => self.shape_miss(key, text, style, max_width, scale),
+            None => self.shape_miss(key, text, style, scale),
         };
         self.cache
             .get(slot)
             .expect("the slot was just found or filled")
     }
 
+    /// One line of the style registered as `id` with no text in it, at
+    /// `scale`, in device pixels: its height and baseline, as a one-line
+    /// shape in that style lays them out. `None` for an id past the table
+    /// (counted).
+    ///
+    /// Made once per style and scale from a shape of a short sample
+    /// (`"Ag 0123456789.,%"`, the prewarm's) outside the shape cache, then
+    /// read from the style table: no hash, no probe, no allocation.
+    pub fn line_box(&mut self, id: StyleId, scale: f32) -> Option<LineBox> {
+        self.owner.check();
+        let resolved = self.resolved(id)?;
+        if let Some((bits, line)) = resolved.line_box
+            && bits == scale.to_bits()
+        {
+            return Some(line);
+        }
+        Some(self.line_box_miss(id, scale))
+    }
+
     #[cold]
-    fn shape_miss(
-        &mut self,
-        key: TextKey,
-        text: &str,
-        style: &TextStyle,
-        max_width: Option<f32>,
-        scale: f32,
-    ) -> TextKey {
+    fn line_box_miss(&mut self, id: StyleId, scale: f32) -> LineBox {
+        let style = self.styles[id.index()].style;
+        let scaled = self.scaled(&style, scale);
+        let buffer = TextBuffer::new(&mut self.fonts, PREWARM_SAMPLE, &scaled, None);
+        self.counters.shape_invocations += 1;
+        let height = buffer.size().height;
+        let line = LineBox {
+            height,
+            baseline: buffer.first_baseline().unwrap_or(height),
+        };
+        self.styles[id.index()].line_box = Some((scale.to_bits(), line));
+        line
+    }
+
+    /// `style` at `scale` (font size and letter spacing multiplied by it),
+    /// noting a font-match scan an undeclared style pays inside a frame.
+    fn scaled(&mut self, style: &TextStyle, scale: f32) -> TextStyle {
         let mut scaled = *style;
         scaled.font_size *= scale;
         scaled.shape.letter_spacing *= scale;
-        let max_width = max_width.map(|width| width * scale);
         if self.ledger.observe(&scaled) && self.prewarmed {
             self.undeclared_scans += 1;
             if self.undeclared_scans == 1 {
@@ -384,6 +459,13 @@ impl TextEngine {
                 );
             }
         }
+        scaled
+    }
+
+    #[cold]
+    fn shape_miss(&mut self, key: TextKey, text: &str, style: &TextStyle, scale: f32) -> TextKey {
+        let scaled = self.scaled(style, scale);
+        let max_width = key.width().shaping_width();
         let buffer = TextBuffer::new(&mut self.fonts, text, &scaled, max_width);
         self.counters.shape_invocations += 1;
         let mut shaped = ShapedText::from_buffer(&buffer);
@@ -526,6 +608,22 @@ impl TextEngine {
     #[must_use]
     pub const fn undeclared_scans(&self) -> u32 {
         self.undeclared_scans
+    }
+
+    /// Lookups of a style id past this engine's table, which answered
+    /// `None` ([`Self::shape`], [`Self::line_box`], [`Self::text_style`],
+    /// [`Self::family_status`], [`Self::numeric`]). A caller that draws or
+    /// measures nothing for one also asserts in debug builds.
+    #[must_use]
+    pub fn unknown_styles(&self) -> u32 {
+        self.unknown_styles.get()
+    }
+
+    /// Numeric styles registered with `max_lines` other than 1: each gets
+    /// no numeric table and is shaped; the first is warned about.
+    #[must_use]
+    pub const fn wrapping_numeric_styles(&self) -> u32 {
+        self.wrapping_numeric_styles
     }
 
     /// The library generation this engine was built at
@@ -698,7 +796,7 @@ mod tests {
         for round in 0..2 {
             for index in 0..500 {
                 let text = format!("PX {:.2}", index as f64 * 0.37);
-                let _ = engine.shape(&text, style, Some(200.0), 1.0);
+                let _ = engine.shape(&text, style, Some(200), 1.0);
             }
             assert_eq!(
                 shapes(&engine),
@@ -747,11 +845,12 @@ mod tests {
                 natural,
             ] {
                 for scale in [1.0, 2.0] {
-                    let served = Arc::clone(engine.shape_style(text, &style, Some(width), scale));
+                    let px = (width * scale) as u32;
+                    let served = Arc::clone(engine.shape_style(text, &style, Some(px), scale));
                     let mut scaled = style;
                     scaled.font_size *= scale;
                     scaled.shape.letter_spacing *= scale;
-                    let reference = fresh(&library, text, &scaled, Some(width * scale));
+                    let reference = fresh(&library, text, &scaled, Some(px as f32));
                     assert_same_layout(&served, &reference, &format!("{style:?} {width} x{scale}"));
                 }
             }
@@ -763,15 +862,15 @@ mod tests {
         let library = tuffy();
         let mut engine = TextEngine::new(&library);
         let style = TextStyle::default();
-        let first = Arc::clone(engine.shape_style("label 7", &style, Some(400.0), 1.0));
+        let first = Arc::clone(engine.shape_style("label 7", &style, Some(400), 1.0));
         for step in 0..100 {
-            let served = engine.shape_style("label 7", &style, Some(401.0 + step as f32), 1.0);
+            let served = engine.shape_style("label 7", &style, Some(401 + step), 1.0);
             assert!(Arc::ptr_eq(served, &first));
         }
         assert_eq!(shapes(&engine), 1);
         assert_eq!(engine.cache.map.len(), 1);
         // A hit compares the text, not only its hash.
-        let other = engine.shape_style("label 8", &style, Some(400.0), 1.0);
+        let other = engine.shape_style("label 8", &style, Some(400), 1.0);
         assert!(!Arc::ptr_eq(other, &first));
         assert_eq!(shapes(&engine), 2);
     }
@@ -785,15 +884,25 @@ mod tests {
         assert_eq!(engine.style(&base), id, "an equal style is the same id");
         let red = engine.style(&base.color(Color::RED));
         assert_ne!(red, id, "a paint field is part of the style");
-        assert_eq!(engine.text_style(red).color, Color::RED);
+        assert_eq!(
+            engine.text_style(red).map(|style| style.color),
+            Some(Color::RED)
+        );
         assert_eq!((id.index(), red.index()), (0, 1), "dense");
-        let by_id = Arc::clone(engine.shape("AAPL", id, None, 1.0));
+        let by_id = Arc::clone(
+            engine
+                .shape("AAPL", id, None, 1.0)
+                .expect("a registered id"),
+        );
         assert!(Arc::ptr_eq(
             engine.shape_style("AAPL", &base, None, 1.0),
             &by_id
         ));
         assert!(
-            Arc::ptr_eq(engine.shape("AAPL", red, None, 1.0), &by_id),
+            Arc::ptr_eq(
+                engine.shape("AAPL", red, None, 1.0).expect("registered"),
+                &by_id
+            ),
             "colour does not change a shape"
         );
         assert_eq!(shapes(&engine), 1);
@@ -856,9 +965,12 @@ mod tests {
         let mut engine = TextEngine::new(&library);
         let jetbrains = TextStyle::default().font_family("JetBrains Mono");
         let id = engine.style(&jetbrains);
-        assert_eq!(engine.family_status(id), FamilyStatus::Missing);
+        assert_eq!(engine.family_status(id), Some(FamilyStatus::Missing));
         let installed = engine.style(&TextStyle::default().font_family("Tuffy"));
-        assert_eq!(engine.family_status(installed), FamilyStatus::Installed);
+        assert_eq!(
+            engine.family_status(installed),
+            Some(FamilyStatus::Installed)
+        );
         let missing: Vec<_> = engine.missing_families().collect();
         assert_eq!(
             missing,
@@ -874,7 +986,7 @@ mod tests {
         let _ = engine.shape("", id, None, 1.0);
         for index in 0..10 {
             let text = format!("AAPL {index}.45");
-            let served = Arc::clone(engine.shape(&text, id, None, 1.0));
+            let served = Arc::clone(engine.shape(&text, id, None, 1.0).expect("registered"));
             let reference = fresh(&library, &text, &TextStyle::default(), None);
             assert_same_layout(&served, &reference, "the shape is the fallback's");
         }
@@ -1009,12 +1121,12 @@ mod tests {
         // width it wraps at (its own entry, after a miss on the unbounded).
         for (lane, width) in [
             ("unbounded", None),
-            ("fits", Some(1_000.0)),
-            ("wraps", Some(30.0)),
+            ("fits", Some(1_000)),
+            ("wraps", Some(30)),
         ] {
             for text in &texts {
                 let _ = engine.shape_style(text, &style, width, 1.0);
-                let _ = shape_cached(&system, &old, text, &style, width, 1.0);
+                let _ = shape_cached(&system, &old, text, &style, width.map(|px| px as f32), 1.0);
             }
             let shapes = (
                 engine.counters().shape_invocations,
@@ -1036,8 +1148,9 @@ mod tests {
                 best
             };
             let new = ns(&mut |text| engine.shape_style(text, &style, width, 1.0).width());
-            let legacy =
-                ns(&mut |text| shape_cached(&system, &old, text, &style, width, 1.0).width());
+            let legacy = ns(&mut |text| {
+                shape_cached(&system, &old, text, &style, width.map(|px| px as f32), 1.0).width()
+            });
             assert_eq!(
                 engine.counters().shape_invocations,
                 shapes.0,
@@ -1057,5 +1170,278 @@ mod tests {
                 assert!(ratio <= max, "{lane}: engine/old {ratio:.2} is over {max}");
             }
         }
+    }
+
+    /// Plex Sans alone: its digits share one advance, so digit words sum
+    /// to whole pixels often, where cosmic-text's word sums and the glyph
+    /// chain fall either side of one.
+    fn plex() -> FontLibrary {
+        bundled()
+            .font_data(PLEX)
+            .default_family("IBM Plex Sans")
+            .build()
+    }
+
+    /// Strings of digit words, the kind whose two sums disagree.
+    fn digit_words() -> Vec<String> {
+        let mut texts = Vec::new();
+        for seed in 0_u32..240 {
+            let mut text = String::new();
+            let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(17);
+            for word in 0..(2 + seed % 3) {
+                if word > 0 {
+                    text.push(' ');
+                }
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                for _ in 0..=((state >> 16) % 4) {
+                    state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    text.push(char::from(b'0' + ((state >> 16) % 10) as u8));
+                }
+            }
+            texts.push(text);
+        }
+        texts
+    }
+
+    #[test]
+    fn a_wrapping_shape_keeps_its_lines_at_its_own_width() {
+        let library = plex();
+        let mut engine = TextEngine::new(&library);
+        let mut checked = 0;
+        for text in digit_words() {
+            for size in [9.0, 11.0, 12.5, 13.0, 17.0, 24.0] {
+                for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+                    for style in [
+                        TextStyle::default().font_size(size),
+                        TextStyle::default().font_size(size).letter_spacing(0.5),
+                        TextStyle::default().font_size(size).numeric(),
+                    ] {
+                        let unbounded = Arc::clone(engine.shape_style(&text, &style, None, scale));
+                        let own = unbounded.size.width as u32;
+                        let at_own = engine.shape_style(&text, &style, Some(own), scale);
+                        assert_eq!(
+                            at_own.glyph_runs.len(),
+                            unbounded.glyph_runs.len(),
+                            "{text:?} at {size} px x{scale}, {own} px wide: a parent that \
+                             commits it at its own width gets its lines"
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 240 * 6 * 5 * 3);
+    }
+
+    #[test]
+    fn a_label_as_wide_as_its_limit_is_not_cut_at_a_fractional_scale() {
+        let library = plex();
+        let mut engine = TextEngine::new(&library);
+        let label = TextStyle::default().font_size(13.0).single_line();
+        for text in digit_words().iter().take(60) {
+            for scale in [1.25, 1.5, 1.75, 2.25] {
+                let before = shapes(&engine);
+                let unbounded = Arc::clone(engine.shape_style(text, &label, None, scale));
+                let own = unbounded.size.width as u32;
+                let at_own = engine.shape_style(text, &label, Some(own), scale);
+                assert!(
+                    Arc::ptr_eq(at_own, &unbounded),
+                    "{text:?} x{scale}: the label fits its own {own} px"
+                );
+                assert!(
+                    shapes(&engine) <= before + 1,
+                    "{text:?} x{scale}: one shape"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_label_wider_than_its_limit_is_cut_once() {
+        let library = tuffy();
+        let mut engine = TextEngine::new(&library);
+        let label = TextStyle::default().single_line();
+        let text = "AAPL 187.42 and a tail";
+        let natural = engine.shape_style(text, &label, None, 1.5).size.width as u32;
+        let limit = natural / 2;
+        let before = shapes(&engine);
+        let cut = Arc::clone(engine.shape_style(text, &label, Some(limit), 1.5));
+        assert!(cut.fit.truncated, "the ellipsis search cut it");
+        assert!(
+            cut.size.width <= limit as f32,
+            "{} > {limit}",
+            cut.size.width
+        );
+        assert!(Arc::ptr_eq(
+            engine.shape_style(text, &label, Some(limit), 1.5),
+            &cut
+        ));
+        assert_eq!(
+            shapes(&engine),
+            before + 1,
+            "a measure and a paint, one shape"
+        );
+    }
+
+    #[test]
+    fn a_wrapped_shape_is_one_key_and_no_alias() {
+        let library = tuffy();
+        let mut engine = TextEngine::new(&library);
+        let style = TextStyle::default();
+        let text = "one two three four five six seven";
+        let (limit, wrapped) = (60..200)
+            .find_map(|limit| {
+                let shaped = Arc::clone(engine.shape_style(text, &style, Some(limit), 1.0));
+                (shaped.fit.wrapped && (shaped.size.width as u32) < limit)
+                    .then_some((limit, shaped))
+            })
+            .expect("anchor: a width it wraps narrower than");
+        let entries = engine.cache.map.len();
+        let _ = engine.shape_style(text, &style, Some(limit), 1.0);
+        assert_eq!(engine.cache.map.len(), entries, "a hit");
+        let laid_out = wrapped.size.width as u32;
+        assert!(
+            !engine
+                .cache
+                .map
+                .contains(&TextKey::scaled_px(text, &style, Some(laid_out), 1.0)),
+            "no laid-out alias"
+        );
+        let before = shapes(&engine);
+        let _ = engine.shape_style(text, &style, Some(laid_out), 1.0);
+        assert_eq!(
+            shapes(&engine),
+            before + 1,
+            "the laid-out width is its own key"
+        );
+    }
+
+    #[test]
+    fn unbounded_ellipsis_text_keeps_its_line_budget() {
+        let library = tuffy();
+        let mut engine = TextEngine::new(&library);
+        let two = TextStyle::default()
+            .max_lines(2)
+            .overflow(TextOverflow::Ellipsis);
+        for text in [
+            "one\ntwo\nthree",
+            "one\r\ntwo\r\nthree",
+            "one\rtwo\rthree",
+            "one\u{2029}two\u{2029}three",
+            "one\ntwo\n",
+        ] {
+            let shaped = engine.shape_style(text, &two, None, 1.0);
+            assert!(shaped.fit.truncated, "{text:?}");
+            assert_eq!(shaped.glyph_runs.len(), 2, "{text:?}");
+            assert_eq!(shaped.displayed_runs().len(), 2, "{text:?}");
+            let last = shaped.glyph_runs[1].glyphs.len();
+            assert!(last >= 3, "{text:?}: the last line ends in the ellipsis");
+        }
+        for text in ["one\ntwo", "one", ""] {
+            let shaped = engine.shape_style(text, &two, None, 1.0);
+            assert!(!shaped.fit.truncated, "{text:?} is within its budget");
+        }
+        // Wrapping text with no ellipsis is not cut.
+        let plain = TextStyle::default().max_lines(2);
+        assert!(
+            !engine
+                .shape_style("one\ntwo\nthree", &plain, None, 1.0)
+                .fit
+                .truncated
+        );
+    }
+
+    #[test]
+    fn a_style_past_the_table_answers_none_and_is_counted() {
+        let library = tuffy();
+        let mut wide = TextEngine::new(&library);
+        let _ = wide.style(&TextStyle::default());
+        let past = wide.style(&TextStyle::default().bold());
+        let mut engine = TextEngine::new(&library);
+        let _ = engine.style(&TextStyle::default());
+        assert!(engine.shape("AAPL", past, Some(40), 1.0).is_none());
+        assert!(engine.text_style(past).is_none());
+        assert!(engine.family_status(past).is_none());
+        assert!(engine.numeric(past).is_none());
+        assert!(engine.line_box(past, 1.0).is_none());
+        assert_eq!(engine.unknown_styles(), 5);
+        assert_eq!(shapes(&engine), 0, "nothing is shaped for it");
+    }
+
+    #[test]
+    fn a_line_box_is_a_one_line_shape_of_the_style() {
+        let library = plex();
+        let mut engine = TextEngine::new(&library);
+        for style in [
+            TextStyle::default(),
+            TextStyle::default().font_size(24.0).line_height(1.0),
+            TextStyle::default().font_size(11.0).single_line(),
+        ] {
+            let id = engine.style(&style);
+            for scale in [1.0, 1.5, 1.75, 2.0] {
+                let line = engine.line_box(id, scale).expect("registered");
+                let shaped = engine.shape_style("AAPL 187.42", &style, None, scale);
+                assert_eq!(line.height, shaped.size.height, "{style:?} x{scale}");
+                assert_eq!(
+                    Some(line.baseline),
+                    shaped.first_baseline,
+                    "{style:?} x{scale}: the row a non-empty label draws on"
+                );
+                let before = shapes(&engine);
+                assert_eq!(engine.line_box(id, scale), Some(line));
+                assert_eq!(shapes(&engine), before, "kept: no shape the second time");
+            }
+        }
+    }
+
+    #[test]
+    fn a_numeric_style_that_can_wrap_gets_no_table() {
+        let library = plex();
+        let mut engine = TextEngine::new(&library);
+        let single = TextStyle::default().font_size(13.0).numeric().max_lines(1);
+        engine.prewarm(&[crate::FontSpec::of(&single)]);
+        let wraps = engine.style(&single.max_lines(0));
+        let id = engine.style(&single);
+        assert_eq!(engine.wrapping_numeric_styles(), 1);
+        let started = std::time::Instant::now();
+        while engine.numeric(id).is_none() {
+            engine.drain_numeric();
+            assert!(started.elapsed().as_secs() < 120, "no numeric table landed");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(
+            engine.numeric(wraps).is_none(),
+            "a style that can wrap is shaped"
+        );
+        let _ = engine.style(&single.max_lines(3));
+        let _ = engine.style(&single.max_lines(0));
+        assert_eq!(
+            engine.wrapping_numeric_styles(),
+            2,
+            "an equal style is not counted again"
+        );
+    }
+
+    #[test]
+    fn widths_past_the_exact_range_are_unbounded() {
+        let style = TextStyle::default();
+        let label = TextStyle::default().single_line();
+        let key = |style: &TextStyle, px| TextKey::scaled_px("x", style, px, 1.0).width();
+        assert_eq!(key(&style, Some(80)), WidthKey::Px(80));
+        assert_eq!(
+            key(&label, Some(80)),
+            WidthKey::Px(80),
+            "ellipsis keys on its width"
+        );
+        let clip = TextStyle::default().max_lines(1);
+        assert_eq!(
+            key(&clip, Some(80)),
+            WidthKey::Unbounded,
+            "single-line clip text"
+        );
+        let max = crate::shaped_text_cache::MAX_EXACT_PX;
+        assert_eq!(key(&style, Some(max)), WidthKey::Px(max));
+        assert_eq!(key(&style, Some(max + 1)), WidthKey::Unbounded);
+        assert_eq!(key(&style, None), WidthKey::Unbounded);
     }
 }

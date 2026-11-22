@@ -394,7 +394,7 @@ mod tests {
             let id = engine.style(style);
             assert_eq!(
                 engine.family_status(id),
-                crate::FamilyStatus::Installed,
+                Some(crate::FamilyStatus::Installed),
                 "{:?}",
                 style.shape.family
             );
@@ -493,7 +493,8 @@ mod tests {
                 ] {
                     let style = style.font_size(size);
                     for text in inky() {
-                        for width in [None, Some(60.0)] {
+                        for width in [None, Some(60.0_f32)] {
+                            let width = width.map(|width| (width * scale) as u32);
                             let shaped = engine.shape_style(&text, &style, width, scale).clone();
                             let fonts = engine.raster_fonts();
                             let (ink, pixels) = drawn_ink(&fonts, shaped.displayed_runs());
@@ -518,7 +519,7 @@ mod tests {
             .shape_style(
                 "one two three four five six seven eight",
                 &capped,
-                Some(40.0),
+                Some(40),
                 1.0,
             )
             .clone();

@@ -41,12 +41,14 @@ fn library_of(face: Face) -> FontLibrary {
         .build()
 }
 
-/// A numeric style in `family` at 13 px.
+/// A single-line numeric style in `family` at 13 px: the kind a table
+/// serves.
 fn numeric_style(family: &str) -> TextStyle {
     TextStyle::default()
         .font_family(family)
         .font_size(13.0)
         .numeric()
+        .max_lines(1)
 }
 
 /// The walk of `face` under `features`.
@@ -631,7 +633,13 @@ fn numerics_take_the_normal_path_until_the_table_lands() {
     assert!(engine.numeric(early).is_none());
     assert!(engine.numeric(late).is_none());
     let before = engine.counters().shape_invocations;
-    assert!(engine.shape("187.42", early, None, 1.0).width() > 0.0);
+    assert!(
+        engine
+            .shape("187.42", early, None, 1.0)
+            .expect("registered")
+            .width()
+            > 0.0
+    );
     assert_eq!(engine.counters().shape_invocations, before + 1);
     barrier.wait();
     library.numeric_store().hold(None);
@@ -670,7 +678,7 @@ fn engines_of_one_library_share_one_proof() {
     assert_eq!(upright.flags(), CacheKeyFlags::empty());
     assert_eq!(slanted_table.flags(), CacheKeyFlags::FAKE_ITALIC);
     // Control: the flag is the one cosmic-text sets on the shape.
-    let shaped = engine.shape("12", slanted, None, 1.0);
+    let shaped = engine.shape("12", slanted, None, 1.0).expect("registered");
     let glyph = shaped.glyph_runs[0].glyphs[0].layout();
     assert_eq!(glyph.cache_key_flags, slanted_table.flags());
     assert_eq!(slanted_table.with_flags(CacheKeyFlags::empty()), upright);

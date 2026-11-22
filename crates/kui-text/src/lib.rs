@@ -63,7 +63,7 @@ pub use builder::{
 };
 pub use counters::TextCounters;
 pub(crate) use counters::note_shape;
-pub use engine::{StyleId, TextEngine};
+pub use engine::{LineBox, StyleId, TextEngine};
 pub use family::FontFamily;
 pub use font_match_scans::FontMatchScans;
 pub use glyph_key::GlyphKey;
