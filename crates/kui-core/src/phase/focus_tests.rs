@@ -434,6 +434,64 @@ fn a_focus_events_handler_cannot_lease_the_focus() {
     assert_eq!(w.phases.focused(), Some(fa));
     assert!(w.send(&[]).is_empty(), "no ask left over");
     assert_eq!(w.phases.focused(), Some(fa));
+    w.phases.lease().body_mut::<Pad>(fa).unwrap().leases_focus = ("lost", Some(fa));
+    w.phases.lease().body_mut::<Pad>(fb).unwrap().leases_focus = ("", None);
+    click(&mut w, 10.0, 50.0);
+    assert!(w.send(&[]).is_empty(), "nor in its lost handler");
+    assert_eq!(w.phases.focused(), Some(fb));
+}
+
+/// In one handler `EventCx::focus` wins over its lease's ask; an ask made
+/// earlier in an input outlives the focus a down moves in that input, and
+/// lands at its end.
+#[test]
+fn a_handlers_own_focus_wins_and_an_earlier_ask_outlives_a_down() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.phases.lease().set_flags(root, KEYS).unwrap();
+    let fa = w.add(root, "fa", [0.0, 0.0, 100.0, 20.0], field());
+    let fb = w.add(root, "fb", [0.0, 40.0, 100.0, 20.0], field());
+    let card = w.add(root, "card", [0.0, 100.0, 300.0, 300.0], TAKES);
+    let fc = w.add(card, "fc", [0.0, 0.0, 100.0, 20.0], field());
+    w.frame();
+    click(&mut w, 10.0, 10.0);
+    {
+        let mut lease = w.phases.lease();
+        let pad = lease.body_mut::<Pad>(fa).unwrap();
+        pad.asks_on = "key";
+        pad.leases_focus = ("key", Some(fb));
+    }
+    press(&mut w, Key::Character('x'), Modifiers::NONE);
+    assert_eq!(w.phases.focused(), Some(fa), "its own ask wins");
+    w.phases.lease().body_mut::<Pad>(card).unwrap().leases_focus = ("enter", Some(fb));
+    // Straight onto the card's field: the card's Enter asks first, then
+    // the down focuses fc, then the ask lands.
+    w.send(&[down(10.0, 110.0)]);
+    assert_eq!(w.phases.focused(), Some(fb));
+    assert!(w.phases.hovered().any(|node| node == fc));
+}
+
+/// An ask for a node that unmounts before it lands changes nothing; an
+/// ask made while the focus is stale (its node unmounted) moves it with no
+/// `FocusLost` and no fallback.
+#[test]
+fn a_lease_ask_for_a_gone_node_and_one_from_a_stale_focus() {
+    let mut w = Win::new();
+    let root = w.root();
+    let fa = w.add(root, "fa", [0.0, 0.0, 100.0, 20.0], field());
+    let fb = w.add(root, "fb", [0.0, 40.0, 100.0, 20.0], field());
+    let fc = w.add(root, "fc", [0.0, 80.0, 100.0, 20.0], field());
+    w.frame();
+    click(&mut w, 10.0, 10.0);
+    w.take();
+    w.phases.lease().focus(Some(fb));
+    w.phases.lease().unmount(fb).unwrap();
+    assert!(w.send(&[]).is_empty());
+    assert_eq!(w.phases.focused(), Some(fa));
+    w.phases.lease().unmount(fa).unwrap();
+    w.phases.lease().focus(Some(fc));
+    assert_eq!(w.send(&[]), ["fc gained @0 80"]);
+    assert_eq!(w.phases.focused(), Some(fc));
 }
 
 /// Tab passes a `FOCUSABLE` node laid out at zero size (it cannot be
@@ -453,4 +511,21 @@ fn tab_passes_a_zero_size_node() {
     assert_eq!(w.phases.focused(), Some(fb));
     press(&mut w, TAB, Modifiers::SHIFT);
     assert_eq!(w.phases.focused(), Some(fa));
+}
+
+/// A node mounted since the last frame has no layout yet, so Tab stops at
+/// it: a modal opened in the same batch as the Tab takes the focus.
+#[test]
+fn tab_stops_at_a_node_not_laid_out_yet() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.phases.lease().set_flags(root, KEYS).unwrap();
+    w.add(root, "fa", [0.0, 0.0, 100.0, 20.0], field());
+    w.frame();
+    click(&mut w, 10.0, 10.0);
+    let modal = w.add_root("modal", how(KEYS | POINTER, false));
+    let ok = w.add(modal, "ok", [0.0, 0.0, 100.0, 20.0], field());
+    w.phases.lease().focus(None);
+    press(&mut w, TAB, Modifiers::NONE);
+    assert_eq!(w.phases.focused(), Some(ok));
 }
