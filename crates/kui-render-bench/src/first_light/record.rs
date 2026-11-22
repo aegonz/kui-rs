@@ -203,6 +203,12 @@ pub struct FrameRecord {
     /// (the pacer reads such a late frame as the GPU's) or not measured.
     /// The frame's GPU end is `submitted_ns + gpu_cost_ns`.
     pub gpu_cost_ns: Option<u64>,
+    /// With `--trailing-pass`, the GPU's start and end of the frame's last
+    /// pass, after its copy onto the drawable (F-11 arm b); `None` without
+    /// the arm, for a frame never encoded, or when the GPU wrote no time.
+    pub trail_begin_ns: Option<u64>,
+    /// See `trail_begin_ns`.
+    pub trail_end_ns: Option<u64>,
 }
 
 impl FrameRecord {
@@ -244,6 +250,8 @@ impl FrameRecord {
             pace_lead_held: None,
             pace_landing: None,
             gpu_cost_ns: None,
+            trail_begin_ns: None,
+            trail_end_ns: None,
         }
     }
 

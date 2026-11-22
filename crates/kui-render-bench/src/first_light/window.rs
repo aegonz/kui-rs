@@ -149,6 +149,7 @@ use super::record::{
 };
 use super::scene::{BACKGROUND, BarSchedule, DemoScene};
 use super::threads::{self, Census, CpuTable};
+use super::trail::TrailingPass;
 use crate::counters::{Region, Snapshot};
 use crate::noadapter::{EXIT_NO_ADAPTER, EXIT_PREFLIGHT_REFUSED};
 use crate::preflight;
@@ -1270,6 +1271,8 @@ struct FirstLight {
     /// The renderer's and the drawable copy's maintain-lock waits at the
     /// first frame's start: the run's waits are counted from there.
     lock_first: (LockWaits, LockWaits),
+    /// The `--trailing-pass` arm's passes (F-11 arm b).
+    trail: Option<TrailingPass>,
 }
 
 impl FirstLight {
@@ -1285,7 +1288,22 @@ impl FirstLight {
         let scene = DemoScene::new(width as f32 / scale, height as f32 / scale, scale);
         // Room for every frame at 240 Hz and some: no reallocation while
         // the run is measured.
-        let frames = Vec::with_capacity((args.seconds * 240.0) as usize + 4096);
+        let room = (args.seconds * 240.0) as usize + 4096;
+        let frames = Vec::with_capacity(room);
+        let trail = args.trailing_pass.then(|| {
+            let trail = TrailingPass::new(
+                shared,
+                RetainedTarget::FORMAT,
+                u32::try_from(room).unwrap_or(u32::MAX),
+            );
+            if trail.is_none() {
+                eprintln!(
+                    "kui-first-light: warning: --trailing-pass, but the device has no timestamp \
+                     queries: no pass is drawn and no frame gets its times"
+                );
+            }
+            trail
+        });
         let bars = BarSchedule::new(args.bars_ms, args.idle_burst_ms, args.burst_frames)
             .with_burst_span(args.burst_ms)
             .with_jitter(args.jitter_seed, meta.pace_period_ns);
@@ -1313,6 +1331,7 @@ impl FirstLight {
             threads_first: None,
             threads_tried: false,
             lock_first: (LockWaits::default(), LockWaits::default()),
+            trail: trail.flatten(),
             shared: Arc::clone(shared),
             args,
             meta,
@@ -1415,6 +1434,30 @@ impl FirstLight {
             startup.first_glass = Some(first.glass);
         }
         startup
+    }
+
+    /// The `--trailing-pass` arm's times, resolved after the last frame,
+    /// into each frame's record. A failed resolve leaves every record
+    /// without them and says so.
+    fn read_trail(&mut self) {
+        let Some(trail) = &self.trail else {
+            return;
+        };
+        match trail.read(&self.shared) {
+            Ok(times) => {
+                for time in times {
+                    // Records are in frame order, one per frame id.
+                    if let Ok(at) = self
+                        .frames
+                        .binary_search_by_key(&time.frame_id, |record| record.frame_id)
+                    {
+                        self.frames[at].trail_begin_ns = Some(time.begin_ns);
+                        self.frames[at].trail_end_ns = Some(time.end_ns);
+                    }
+                }
+            }
+            Err(error) => eprintln!("kui-first-light: warning: {error}; no frame gets its times"),
+        }
     }
 
     /// Write the files and print the summary.
@@ -1558,6 +1601,8 @@ impl FirstLight {
             "pace_plan_arm": format!("{:?}", args.pace_plan),
             "pace_fixed_m_us_arm": args.pace_fixed_m_us,
             "pace_fixed_e_us_arm": args.pace_fixed_e_us,
+            // Whether the passes were drawn: off without timestamp queries.
+            "trailing_pass_arm": self.trail.is_some(),
         })
     }
 
@@ -1783,6 +1828,12 @@ impl UiCore<SurfaceFrame> for FirstLight {
                 depth_or_array_layers: 1,
             },
         );
+        // The frame being encoded is the newest one built.
+        if let Some(trail) = &mut self.trail
+            && let Some(record) = self.frames.last()
+        {
+            trail.encode(&mut frame.encoder, &frame.texture, record.frame_id);
+        }
     }
 
     fn presented_call(&mut self, timings: &FrameTimings) {
@@ -1867,6 +1918,7 @@ impl UiCore<SurfaceFrame> for FirstLight {
         if self.bridge.abort.load(Ordering::Acquire) {
             return;
         }
+        self.read_trail();
         let outcome = self.write_run();
         *self
             .bridge
@@ -2208,7 +2260,10 @@ mod tests {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: RetainedTarget::FORMAT,
-            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+            // A render attachment as the drawable is, for the trailing pass.
+            usage: wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
         let mut frame = SurfaceFrame {
@@ -2573,6 +2628,56 @@ mod tests {
         let json = serde_json::to_value(first).expect("a record");
         assert_eq!(json["pace_landing"], "gpu");
         assert_eq!(json["gpu_cost_ns"], 1_234_000);
+    }
+
+    /// The `--trailing-pass` arm (F-11 arm b), headless: each encoded frame
+    /// ends with its timestamped pass, and after the run its record gets the
+    /// pass's GPU times on the run's clock, begin before end, both between
+    /// the frame's encode starting and the CPU seeing the frame done. A
+    /// timestamp left on the GPU's own clock, or converted with a wrong
+    /// offset, falls outside. Without the arm no pass is drawn and no frame
+    /// gets times.
+    #[test]
+    fn the_trailing_pass_records_each_frames_gpu_times_on_the_run_clock() {
+        let shared = DeviceShared::new(&DeviceOptions::default())
+            .unwrap_or_else(|error| panic!("{error}: the GPU tests need a Metal adapter"));
+        let bridge = Arc::new(Bridge::default());
+        let mut traced = core_with(&shared, &bridge, &["--trailing-pass"]);
+        assert!(
+            traced.trail.is_some(),
+            "the test's device has timestamp queries"
+        );
+        let t0 = Instant::now();
+        let mut bounds = Vec::new();
+        for frame_id in 1..=3_u32 {
+            let at = t0 + PERIOD * frame_id;
+            assert!(traced.event(&pointer(100.0 + 10.0 * frame_id as f32, 80.0, at), at));
+            assert!(traced.build(&frame(u64::from(frame_id), at)));
+            let before = stamp_ns(Instant::now());
+            let _ = encode(&mut traced, &shared);
+            bounds.push((before, stamp_ns(Instant::now())));
+        }
+        traced.read_trail();
+        assert_eq!(traced.frames.len(), bounds.len());
+        for (record, &(before, after)) in traced.frames.iter().zip(&bounds) {
+            let begin = record.trail_begin_ns.expect("the pass's begin");
+            let end = record.trail_end_ns.expect("the pass's end");
+            assert!(
+                before <= begin && begin <= end && end <= after,
+                "frame {}: encode {before} <= begin {begin} <= end {end} <= done {after}",
+                record.frame_id
+            );
+        }
+
+        let mut plain = core(&shared, &bridge);
+        assert!(plain.trail.is_none());
+        assert!(plain.build(&frame(1, t0)));
+        let _ = encode(&mut plain, &shared);
+        plain.read_trail();
+        assert_eq!(
+            (plain.frames[0].trail_begin_ns, plain.frames[0].trail_end_ns),
+            (None, None)
+        );
     }
 
     /// Each `--pace-plan` arm reaches the pacer as its plan, with its fixed
