@@ -810,6 +810,24 @@ impl Tree {
         Ok(old)
     }
 
+    /// Replace `node`'s flags: an `OVERLAY` change re-sorts the overlay
+    /// edges, and a change to what a hit test finds is a restructure.
+    fn set_flags(
+        &mut self,
+        edges: &mut Edges,
+        node: NodeId,
+        flags: NodeFlags,
+    ) -> Result<NodeFlags, NodeError> {
+        let old = self.table.set_flags(node, flags)?;
+        if old.contains(NodeFlags::OVERLAY) != flags.contains(NodeFlags::OVERLAY) {
+            edges.reflag(&self.table, node);
+        }
+        if hit_flags_changed(old, flags) {
+            self.restructures += 1;
+        }
+        Ok(old)
+    }
+
     fn dirty_all(&mut self, node: NodeId, lanes: LaneBits) {
         for lane in 0..LANES as u8 {
             if lanes.contains(LaneBits::from_bits(1 << lane)) {
@@ -2225,14 +2243,7 @@ impl Lease<'_> {
     /// As [`NodeTable::set_flags`].
     pub fn set_flags(&mut self, node: NodeId, flags: NodeFlags) -> Result<NodeFlags, NodeError> {
         let phases = &mut *self.phases;
-        let old = phases.tree.table.set_flags(node, flags)?;
-        if old.contains(NodeFlags::OVERLAY) != flags.contains(NodeFlags::OVERLAY) {
-            phases.edges.reflag(&phases.tree.table, node);
-        }
-        if hit_flags_changed(old, flags) {
-            phases.tree.restructures += 1;
-        }
-        Ok(old)
+        phases.tree.set_flags(&mut phases.edges, node, flags)
     }
 
     /// Mark `lanes` of `node` to run next frame.
