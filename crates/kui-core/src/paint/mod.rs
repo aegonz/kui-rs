@@ -410,8 +410,9 @@ fn kind_of(kind: u32) -> KindId {
     }
 }
 
-/// One stored run: its kind, the bounds and pad paint gave (for a kind
-/// that does not carry its extent), and its records' blocks.
+/// One stored run: its kind, its bounds and pad as stored (for a kind that
+/// does not carry its extent: the union of the bounds paint gave and the
+/// largest pad, floored at the fringe), and its records' blocks.
 #[derive(Debug, Clone, Copy)]
 struct StoredRun<'a> {
     kind: KindId,

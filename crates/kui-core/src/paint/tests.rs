@@ -6,10 +6,11 @@
 //! [`PaintCx::push_given`].
 
 use kui_records::{
-    AA_PAD_PX, DeltaCapacity, FrameDelta, GlyphRec, KindId, Paint, RowIndex, Run, SeriesDrawRec,
-    SlotRef,
+    AA_PAD_PX, DeltaCapacity, FrameDelta, GlyphRec, KindId, Paint, RowIndex, Run, SNAP_PAD_PX,
+    SeriesDrawRec, SlotRef,
 };
 
+use super::Scratch;
 use crate::node::{LaneBits, MountSpec, NodeId, NodeKind, RecordReserve, SegmentSpec};
 use crate::phase::{BUILD, Body, BuildCx, Config, PAINT, PaintCx, Phases, Rd, lane};
 use crate::slots::At;
@@ -453,7 +454,12 @@ fn the_replay_and_the_stored_segment_keep_the_bounds() {
     );
     let literal = [
         (KindId::Glyph, 1, LEFT, 1.5),
-        (KindId::Quad, 1, [0.0, 0.0, 4.0, 4.0], AA_PAD_PX + 0.5),
+        (
+            KindId::Quad,
+            1,
+            [0.0, 0.0, 4.0, 4.0],
+            AA_PAD_PX + SNAP_PAD_PX,
+        ),
         (KindId::Glyph, 1, RIGHT, AA_PAD_PX),
         (KindId::SeriesDraw, 1, SERIES, 2.5),
     ];
@@ -500,6 +506,33 @@ fn a_reserve_holds_a_given_run_s_extra_block() {
         "within the reserve"
     );
     assert_eq!(after.chunk_moves, before.chunk_moves, "the chunk stays put");
+    assert_eq!(
+        after.scratch_grows,
+        before.scratch_grows + 1,
+        "the mount's reserve grew the scratch once, to hold all 17 blocks"
+    );
+}
+
+#[test]
+fn the_scratch_counts_each_time_a_given_push_outgrows_it() {
+    let row = RowIndex::new(3).expect("a row");
+    let other = RowIndex::new(4).expect("a row");
+    let slot = SlotRef::new(1, 1).expect("a slot");
+    let glyph = |row| GlyphRec::new([0.0; 2], slot, Paint::slot(1), row);
+    let mut scratch = Scratch::new();
+    scratch.reserve(7);
+    let base = scratch.grows;
+    // A new run is a header, a bounds block and a glyph's two blocks. In
+    // 7 blocks the first fits; a second, in another row, needs 8; a glyph
+    // joining it needs 2 of the 14 the scratch then holds.
+    let mut grew = 0;
+    for (record, counted) in [(glyph(row), 0), (glyph(other), 1), (glyph(other), 1)] {
+        let capacity = scratch.blocks.capacity();
+        scratch.push_given(&record, LEFT, 0.0);
+        grew += u64::from(scratch.blocks.capacity() != capacity);
+        assert_eq!(scratch.grows - base, counted, "the count");
+        assert_eq!(scratch.grows - base, grew, "every growth, and only those");
+    }
 }
 
 #[test]
@@ -546,24 +579,68 @@ fn a_chunk_move_and_a_new_reserve_keep_a_given_run() {
     assert_eq!(w.phases.paint_stats().equal, moved.equal + 1);
 }
 
+/// The panic message of `w`'s frame after `node` is edited to draw
+/// `items`.
+#[cfg(debug_assertions)]
+fn panic_of(mut w: Window, node: NodeId, items: Vec<Item>) -> String {
+    w.edit(node, items);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.frame(false)))
+        .expect_err("the frame panics");
+    unwound
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_default()
+}
+
 #[cfg(debug_assertions)]
 #[test]
-#[should_panic(expected = "the bounds must be finite and ordered")]
 fn inverted_bounds_are_named_at_the_paint_call() {
     let mut w = Window::new();
-    w.mount(
+    let node = w.mount(
         RecordReserve::NONE.glyph_run(1),
-        vec![glyph(0.0, 1, [8.0, 0.0, 0.0, 12.0], 0.0)],
+        vec![glyph(0.0, 1, LEFT, 0.0)],
+    );
+    let message = panic_of(w, node, vec![glyph(0.0, 1, [8.0, 0.0, 0.0, 12.0], 0.0)]);
+    assert!(
+        message.starts_with(&format!(
+            "{node:?} drew a Glyph run within [8.0, 0.0, 0.0, 12.0]"
+        )) && message.contains("the bounds must be finite and ordered"),
+        "{message}"
     );
 }
 
 #[cfg(debug_assertions)]
 #[test]
-#[should_panic(expected = "the bounds must be finite and ordered")]
 fn a_nan_pad_is_named_at_the_paint_call() {
     let mut w = Window::new();
-    w.mount(
+    let node = w.mount(
         RecordReserve::NONE.glyph_run(1),
-        vec![glyph(0.0, 1, LEFT, f32::NAN)],
+        vec![glyph(0.0, 1, LEFT, 0.0)],
     );
+    let message = panic_of(w, node, vec![glyph(0.0, 1, LEFT, f32::NAN)]);
+    assert!(
+        message.starts_with(&format!("{node:?} drew a Glyph run within"))
+            && message.contains("padded by NaN"),
+        "{message}"
+    );
+}
+
+#[cfg(not(debug_assertions))]
+#[test]
+fn a_release_build_stores_a_nan_pad_as_the_fringe() {
+    let mut w = Window::new();
+    let node = w.mount(
+        RecordReserve::NONE.glyph_run(1),
+        vec![glyph(0.0, 1, LEFT, 0.0)],
+    );
+    let equal = w.phases.paint_stats().equal;
+    w.edit(node, vec![glyph(0.0, 1, LEFT, f32::NAN)]);
+    w.frame(false);
+    assert!(
+        Window::runs_in(&w.delta, node).is_none(),
+        "a NaN pad is the fringe: nothing to write"
+    );
+    assert_eq!(w.phases.paint_stats().equal, equal + 1);
+    let stored = w.phases.stored_segment(node).expect("stored");
+    assert_eq!(stored.bounds, [(LEFT, AA_PAD_PX)]);
 }
