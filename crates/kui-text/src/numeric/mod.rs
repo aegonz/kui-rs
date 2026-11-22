@@ -44,8 +44,9 @@ mod tests;
 
 use std::time::Duration;
 
-use cosmic_text::CacheKeyFlags;
+use cosmic_text::{CacheKey, CacheKeyFlags};
 
+use crate::glyph_key::GlyphKey;
 use crate::raster::FaceKey;
 
 pub use table::NUMERIC_THREAD;
@@ -330,6 +331,34 @@ impl NumericFace {
             x += w;
         }
         Some(right)
+    }
+
+    /// The key and whole-pixel position (x, then the baseline y) of
+    /// `glyph`, placed at `size` ([`Self::place`]) in a line whose baseline
+    /// is `line_y` ([`Self::baseline`]): what the engine's shape gives the
+    /// same glyph (`PositionedGlyph::locate`).
+    ///
+    /// cosmic-text's arithmetic, repeated (`cosmic-text-0.19.0/src/layout.rs`,
+    /// `LayoutGlyph::physical`) at scale 1 and origin `(0, line_y)`, for a
+    /// glyph whose `y` is 0, as a placed line's are.
+    #[inline]
+    #[must_use]
+    pub fn locate(&self, glyph: &GlyphPlace, size: f32, line_y: f32) -> (GlyphKey, [i32; 2]) {
+        let scale = 1.0_f32;
+        let x_offset = size * glyph.x_offset;
+        let y_offset = size * glyph.y_offset;
+        let (key, x, y) = CacheKey::new(
+            self.face.id,
+            glyph.glyph,
+            size * scale,
+            (
+                (glyph.x + x_offset).mul_add(scale, 0.0),
+                (0.0 - y_offset).mul_add(scale, line_y).trunc(),
+            ),
+            self.face.weight,
+            self.flags,
+        );
+        (GlyphKey::new(key), [x, y])
     }
 
     /// The baseline of a placed line from its top, for text at `size`

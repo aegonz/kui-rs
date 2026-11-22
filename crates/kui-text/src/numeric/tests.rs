@@ -651,21 +651,12 @@ fn differs(
                 "glyph {position}: {field}: {theirs:?} against {ours:?}"
             ));
         }
-        let mut mine = theirs.clone();
-        mine.glyph_id = ours.glyph;
-        mine.x = ours.x;
-        mine.w = ours.w;
-        mine.x_offset = ours.x_offset;
-        mine.y_offset = ours.y_offset;
-        mine.y = 0.0;
-        mine.font_id = table.face.id;
-        mine.font_weight = table.face.weight;
-        mine.cache_key_flags = table.flags();
-        mine.font_size = size;
-        let ours = mine.physical((0.0, baseline), 1.0);
-        let theirs = glyph.physical((0.0, run.line_y));
-        if (ours.cache_key, ours.x, ours.y) != (theirs.cache_key, theirs.x, theirs.y) {
-            return Some(format!("glyph {position}: physical"));
+        let ours = table.locate(ours, size, baseline);
+        let theirs = glyph.locate(run.line_y);
+        if ours != theirs {
+            return Some(format!(
+                "glyph {position}: located {ours:?} against {theirs:?}"
+            ));
         }
     }
     None
