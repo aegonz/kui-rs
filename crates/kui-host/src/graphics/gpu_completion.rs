@@ -611,10 +611,11 @@ mod tests {
     #[cfg(target_os = "macos")]
     mod stand_in;
 
-    /// The headless Metal tests run one at a time, so that one's device and
-    /// polling do not land inside the other's fence readings.
+    // The headless Metal tests run one at a time, and one at a time with
+    // every other kui-host test that opens a Metal device (F-255), so that
+    // one's device and polling do not land inside another's fence readings.
     #[cfg(target_os = "macos")]
-    static METAL_DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use crate::graphics::METAL_DEVICE;
 
     /// A poll keeps every frame it finds done, oldest first; past
     /// [`IN_FLIGHT`] (which no poll reads) the oldest is dropped, and the

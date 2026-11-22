@@ -708,6 +708,9 @@ fn alpha_mode(offered: &[CompositeAlphaMode]) -> Result<CompositeAlphaMode, Surf
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Every test here that opens a Metal device holds it (F-255).
+    #[cfg(target_os = "macos")]
+    use crate::graphics::METAL_DEVICE;
 
     #[test]
     fn the_alpha_mode_is_opaque_whenever_the_surface_offers_it() {
@@ -752,6 +755,9 @@ mod tests {
 
         use super::super::metal_layer::{DrawableTap, WindowLayer, test_surface_on};
 
+        let _device_lock = METAL_DEVICE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = CALayer::new();
         let tap = DrawableTap::new();
         let layer = WindowLayer::new(&root, Some(Arc::clone(&tap)));
@@ -887,7 +893,8 @@ mod tests {
 
     /// A [`BareSurface`] made with `extra_usages`. Without a Metal adapter
     /// it fails, unless `KUI_SKIP_METAL_TESTS=1` asks it to skip, which it
-    /// says for `test` and returns `None`.
+    /// says for `test` and returns `None`. Its caller holds
+    /// [`METAL_DEVICE`] from before this call until the surface drops.
     #[cfg(target_os = "macos")]
     fn bare_surface(extra_usages: wgpu::TextureUsages, test: &str) -> Option<BareSurface> {
         use objc2_quartz_core_03::CALayer;
@@ -951,6 +958,9 @@ mod tests {
     #[test]
     fn every_configure_reads_framebuffer_only_back() {
         const TEST: &str = "every_configure_reads_framebuffer_only_back";
+        let _device_lock = METAL_DEVICE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(mut bare) = bare_surface(wgpu::TextureUsages::empty(), TEST) else {
             return;
         };
@@ -1169,6 +1179,9 @@ mod tests {
         const FRAMES: u32 = 8;
         const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+        let _device_lock = METAL_DEVICE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(bare) = bare_surface(wgpu::TextureUsages::empty(), TEST) else {
             return;
         };

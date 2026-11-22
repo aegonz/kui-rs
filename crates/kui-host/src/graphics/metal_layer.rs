@@ -497,6 +497,8 @@ mod tests {
     use objc2_quartz_core_03::{CAAction, CALayer, CALayerDelegate, CATransaction};
 
     use super::*;
+    // The tests that make a device hold it (F-255); the rest open none.
+    use crate::graphics::METAL_DEVICE;
 
     define_class!(
         // SAFETY: NSObject has no subclassing requirements; the probe only
@@ -796,6 +798,9 @@ mod tests {
     /// unless `KUI_SKIP_METAL_TESTS=1` asks it to skip, which it says.
     #[test]
     fn acquires_on_the_surface_pass_through_the_window_layer() {
+        let _device_lock = METAL_DEVICE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = CALayer::new();
         let tap = DrawableTap::new();
         let layer = WindowLayer::new(&root, Some(Arc::clone(&tap)));
@@ -865,6 +870,9 @@ mod tests {
     /// one it fails, unless `KUI_SKIP_METAL_TESTS=1` asks it to skip.
     #[test]
     fn display_sync_reads_what_the_configure_set() {
+        let _device_lock = METAL_DEVICE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = CALayer::new();
         let layer = WindowLayer::new(&root, None);
         let (instance, surface) = window_surface_on(&layer);
