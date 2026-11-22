@@ -51,11 +51,15 @@ pub(crate) fn shader_source(kind: &str) -> String {
     source
 }
 
-fn sized(size: usize) -> Option<NonZeroU64> {
+const fn sized(size: usize) -> Option<NonZeroU64> {
     NonZeroU64::new(size as u64)
 }
 
-fn entry(binding: u32, ty: wgpu::BufferBindingType, min: usize) -> wgpu::BindGroupLayoutEntry {
+const fn entry(
+    binding: u32,
+    ty: wgpu::BufferBindingType,
+    min: usize,
+) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
@@ -69,26 +73,80 @@ fn entry(binding: u32, ty: wgpu::BufferBindingType, min: usize) -> wgpu::BindGro
     }
 }
 
-/// The window's bind group layout: globals, rows, palette, quads, lines,
-/// dashes and the order ring. Later kinds add their bindings at the
-/// numbers `kui_records::bindings` fixes.
-pub(crate) fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+/// The window's bindings: globals, rows, palette, quads, lines, dashes and
+/// the order ring. Later kinds add their bindings at the numbers
+/// `kui_records::bindings` fixes.
+const ENTRIES: [wgpu::BindGroupLayoutEntry; 7] = {
     let storage = wgpu::BufferBindingType::Storage { read_only: true };
+    [
+        entry(
+            bindings::GLOBALS,
+            wgpu::BufferBindingType::Uniform,
+            size_of::<FrameGlobals>(),
+        ),
+        entry(bindings::ROWS, storage, size_of::<RowResolved>()),
+        entry(bindings::PALETTE, storage, size_of::<PaletteEntry>()),
+        entry(bindings::QUADS, storage, size_of::<QuadRec>()),
+        entry(bindings::LINES, storage, size_of::<LineRec>()),
+        entry(bindings::DASHES, storage, size_of::<DashEntry>()),
+        entry(bindings::ORDER, storage, size_of::<u32>()),
+    ]
+};
+
+/// The storage buffers [`ENTRIES`] binds, each visible to the vertex and
+/// the fragment stage.
+const STORAGE_BINDINGS: u32 = {
+    let mut count = 0;
+    let mut at = 0;
+    while at < ENTRIES.len() {
+        if matches!(
+            ENTRIES[at].ty,
+            wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { .. },
+                ..
+            }
+        ) {
+            count += 1;
+        }
+        at += 1;
+    }
+    count
+};
+
+/// The window's bind group layout, from [`ENTRIES`].
+pub(crate) fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("kui window"),
-        entries: &[
-            entry(
-                bindings::GLOBALS,
-                wgpu::BufferBindingType::Uniform,
-                size_of::<FrameGlobals>(),
-            ),
-            entry(bindings::ROWS, storage, size_of::<RowResolved>()),
-            entry(bindings::PALETTE, storage, size_of::<PaletteEntry>()),
-            entry(bindings::QUADS, storage, size_of::<QuadRec>()),
-            entry(bindings::LINES, storage, size_of::<LineRec>()),
-            entry(bindings::DASHES, storage, size_of::<DashEntry>()),
-            entry(bindings::ORDER, storage, size_of::<u32>()),
-        ],
+        entries: &ENTRIES,
+    })
+}
+
+/// Why an adapter with `downlevel` flags and `limits` cannot run the
+/// renderer, or `None` when it can.
+///
+/// These are hard requirements, with no other path: every kind pulls its
+/// records from storage buffers in the vertex stage (no vertex buffers),
+/// and every binding is visible to both stages, so the adapter must allow
+/// storage buffers in vertex shaders and [`STORAGE_BINDINGS`] of them in
+/// one stage. GLES and WebGL2 adapters, and some downlevel Vulkan ones,
+/// fail this. Without the check wgpu would refuse the layout or a
+/// pipeline at creation, a panic in its default error handler.
+pub(crate) fn unmet_requirement(
+    downlevel: wgpu::DownlevelFlags,
+    limits: &wgpu::Limits,
+) -> Option<String> {
+    if !downlevel.contains(wgpu::DownlevelFlags::VERTEX_STORAGE) {
+        return Some(
+            "it has no storage buffers in vertex shaders, which every kind reads its records from"
+                .to_owned(),
+        );
+    }
+    let offered = limits.max_storage_buffers_per_shader_stage;
+    (offered < STORAGE_BINDINGS).then(|| {
+        format!(
+            "it allows {offered} storage buffers in one shader stage, and the window's bind \
+             group binds {STORAGE_BINDINGS}"
+        )
     })
 }
 
@@ -189,5 +247,41 @@ impl Kinds {
             kind => unreachable!("{kind:?} is not drawn"),
         };
         if ordered { &kind.ordered } else { &kind.direct }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{STORAGE_BINDINGS, unmet_requirement};
+
+    #[test]
+    fn the_bind_group_binds_six_storage_buffers() {
+        assert_eq!(
+            STORAGE_BINDINGS, 6,
+            "rows, palette, quads, lines, dashes and the order ring; the globals are a uniform"
+        );
+    }
+
+    #[test]
+    fn an_adapter_is_refused_without_vertex_storage_or_enough_storage_bindings() {
+        let all = wgpu::DownlevelFlags::all();
+        let limits = |offered| wgpu::Limits {
+            max_storage_buffers_per_shader_stage: offered,
+            ..wgpu::Limits::default()
+        };
+        assert_eq!(unmet_requirement(all, &limits(STORAGE_BINDINGS)), None);
+        assert_eq!(unmet_requirement(all, &wgpu::Limits::default()), None);
+        let short = unmet_requirement(all, &limits(STORAGE_BINDINGS - 1))
+            .expect("one storage binding short is refused");
+        assert!(
+            short.contains("allows 5 storage buffers") && short.contains("binds 6"),
+            "{short}"
+        );
+        let flat = unmet_requirement(
+            all - wgpu::DownlevelFlags::VERTEX_STORAGE,
+            &limits(STORAGE_BINDINGS),
+        )
+        .expect("no vertex-stage storage is refused");
+        assert!(flat.contains("vertex shaders"), "{flat}");
     }
 }
