@@ -474,7 +474,7 @@ impl PendingWrites {
                     api: crate::command::EncodingApi::InternalUse,
                     label: "(wgpu internal) PendingWrites command encoder".into(),
                     #[cfg(all(metal, feature = "std"))]
-                    kui_last: None,
+                    kui_notes: None,
                 },
                 trackers: Tracker::new(device.ordered_buffer_usages, device.ordered_texture_usages),
                 temp_resources: mem::take(&mut self.temp_resources),
@@ -1360,10 +1360,10 @@ impl Queue {
             .map_err(|(index, e)| (index, e.into()))?;
         let submit_index = submission.index;
 
-        // KUI patch (KUI-PATCH.md): the newest command buffer's last
-        // recorded Metal buffer, for the submitting thread.
+        // KUI patch (KUI-PATCH.md): every Metal buffer the command buffers
+        // recorded, for the submitting thread.
         #[cfg(all(metal, feature = "std"))]
-        let mut kui_end = None;
+        let mut kui_notes = crate::kui::Notes::new();
 
         let res = 'error: {
             let mut used_surface_textures = track::TextureUsageScope::default();
@@ -1452,13 +1452,17 @@ impl Queue {
                             break 'error Err(e.into());
                         }
 
-                        // KUI patch: the frame's own last buffer, taken
-                        // before the transit and present buffers join; a
-                        // command buffer that recorded nothing keeps the
-                        // last one's.
+                        // KUI patch: the command buffer's own buffers,
+                        // taken after its deferred query resolves and before
+                        // the transit and present buffers join, which the
+                        // encoder then does not note.
                         #[cfg(all(metal, feature = "std"))]
-                        if let Some(end) = baked.encoder.kui_last.take() {
-                            kui_end = Some(end);
+                        if let Some(notes) = baked.encoder.kui_notes.take() {
+                            if kui_notes.is_empty() {
+                                kui_notes = notes;
+                            } else {
+                                kui_notes.extend(notes);
+                            }
                         }
 
                         // execute resource transitions
@@ -1549,7 +1553,7 @@ impl Queue {
                 Err(e) => break 'error Err(e.into()),
             };
             #[cfg(all(metal, feature = "std"))]
-            crate::kui::record(kui_end.take());
+            crate::kui::record(&mut kui_notes);
 
             profiling::scope!("cleanup");
 

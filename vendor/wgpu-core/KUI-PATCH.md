@@ -24,8 +24,9 @@
 
 ## The changes
 
-Two changes. The plain copy and each change are separate commits, so
-`git show` of a change's commit is exactly that change.
+Two changes. The plain copy and change 1 are a commit each, so `git show`
+of change 1's commit is exactly that change; change 2 is its first commit
+and the ones after it that rework it (`git log -- vendor/wgpu-core`).
 
 ### 1. The poll-race fix (upstream PR 9958)
 
@@ -51,72 +52,103 @@ kept apart from submits, by this lock or a narrower one.
 
 ### 2. The frame-end capture (KUI, F-249)
 
-**What.** `Queue::submit` hands the submitting thread the Metal command
-buffer that the submit's own commands ended in, if the thread asked for it.
-All of it is `cfg(all(metal, feature = "std"))`; other backends and
-platforms build as published.
+**What.** `Queue::submit` hands the submitting thread, if the thread asked
+for them, the Metal command buffers that the submit's own commands were
+recorded in. All of it is `cfg(all(metal, feature = "std"))`; other
+backends and platforms build as published. The F-249 review reworked it
+from the last recorded buffer to every one.
 
-- `src/kui.rs` (new): `arm_frame_end()`, `take_frame_end()` (public, as
-  `wgpu::wgc::kui`), a thread-local slot, and `recording()`, which downcasts
-  a hal encoder to Metal's and retains the command buffer it is recording
-  into (wgpu-hal's public `CommandEncoder::raw_command_buffer`).
-- `src/command/mod.rs`: `InnerCommandEncoder::kui_last`, the buffer last
-  appended to `list`, noted before its encoder closes: in `close`,
-  `close_if_open`, and `close_and_insert_at` when the index is the end of the
-  list. A pass's transition buffer (`close_and_swap`) is inserted before the
-  pass, so it never counts.
-- `src/device/queue.rs`: `Queue::submit` takes each command buffer's
-  `kui_last` after its deferred query resolves and before the transit buffer
-  (pushed to the front) and the present barrier (pushed to the back) join,
-  keeps the newest command buffer's that recorded one, and stores it in the
-  thread's slot after `submission.submit` succeeds, only if the thread armed.
-  A submit that noted none clears the slot, so a later submit's work is
-  never read as ended by an earlier submit's buffer.
+- `src/kui.rs` (new): `arm_frame_end()` and
+  `take_frame_ends(&mut Vec<FrameEnd>)` (public, as `wgpu::wgc::kui`), a
+  thread-local armed flag and set, `note()`, which downcasts a hal encoder
+  to Metal's and retains the command buffer it is recording into (wgpu-hal's
+  public `CommandEncoder::raw_command_buffer`), and `record()`.
+- `src/command/mod.rs`: `InnerCommandEncoder::kui_notes`, every buffer
+  added to `list`, noted before its encoder closes: in `close`,
+  `close_if_open` and `close_and_insert_at` (each pass's buffer, each run
+  of commands outside a pass, each deferred query resolve), but not in
+  `close_and_swap`, a pass's "(wgpu internal) Pre Pass" buffer.
+- `src/device/queue.rs`: `Queue::submit` takes each command buffer's notes
+  after its deferred query resolves and before the transit buffer (pushed
+  to the front) and the present barrier (pushed to the back) join, so the
+  encoder notes neither; after `submission.submit` succeeds it adds them all
+  to the thread's set, only if the thread armed (else drops them). A thread
+  that armed and whose submits noted nothing takes an empty set: no sample,
+  never an earlier submit's buffers. PendingWrites' encoder notes nothing.
 - `Cargo.toml`: the `metal` feature also enables `objc2` 0.6 and
   `objc2-metal` 0.3 (`MTLCommandBuffer`), which wgpu-hal already uses, so
   `Cargo.lock` gains two dependency edges and no package.
 
-Cost per appended buffer: one downcast, one retain and one release; per
-submit, two thread-local reads. No allocation.
+**Not noted, and why that never reads early.** Each excluded buffer holds
+only work that a noted buffer touching the same resource waits for through
+Metal's hazard tracking (wgpu-hal 30 makes every buffer and texture
+tracked; only bindless argument buffers are untracked, and they hold ids):
+a "Pre Pass" buffer (discarded-texture zero-fills and indirect-draw
+validation for its pass; Metal's transitions and query resets are no-ops),
+the transit buffer (zero-fills of uninitialised memory the command buffer
+uses) and pending writes (`write_buffer`/`write_texture` uploads). The
+present barrier is empty. An empty buffer is stamped when Metal retires it,
+measured up to about 300 µs after the frame's last work, so noting them
+would only read late; KUI's surface test saw a pre-encoded sentinel ending
+before a "Pre Pass" buffer's stamp on most runs until it was excluded. An
+empty buffer that is noted (a debug group's pop after the last pass opens
+one) still reads late, tens of µs, never early.
+
+Cost: every Metal encoder pays it, armed or not (there is no runtime
+switch, which would cost a check on every close instead): per noted buffer
+one downcast, one retain and a push into a `SmallVec` held inline up to four
+per command buffer (an allocation past that), and one release when the set
+or the dropped notes go; per submit, the notes' moves and two thread-local
+reads. The caller hands back the previous `Vec` on `take_frame_ends`, so a
+steady frame allocates nothing on either side.
 
 **Why.** KUI reads each frame's GPU end from Metal's `GPUEndTime`
 (`crates/kui-host/src/graphics/gpu_completion.rs`). A sentinel committed
 after the frame either may end first (an empty one shares nothing with the
 frame) or costs the frame thread a blit copy (the sync word, about 20 µs).
-The frame's own last command buffer ends exactly when the frame's last
-recorded work does, and costs nothing to commit. wgpu-hal 30 keeps a
-finished command buffer's Metal handle private (`metal::CommandBuffer::raw`),
-and the submit's last buffer is not the frame's: wgpu-core appends an empty
-"(wgpu internal) Present" barrier buffer after a drawable's frame, which is
-also where wgpu-hal hangs its fence, and which Metal stamps tens of µs after
-the frame. So the handle is retained while its encoder is still open, and
-taken before wgpu-core's own buffers join.
+Metal may overlap a queue's command buffers, so a frame's last buffer can
+end before an earlier one (a trailing command after the last pass gets its
+own buffer, and a light command buffer submitted after a heavy one ended
+first on 38 to 40 of 40 frames in KUI's test): the latest end over every
+buffer the frame recorded is its GPU end, and costs nothing to commit.
+wgpu-hal 30 keeps a finished command buffer's Metal handle private
+(`metal::CommandBuffer::raw`), and the submit's last buffer is not the
+frame's: wgpu-core appends an empty "(wgpu internal) Present" barrier buffer
+after a drawable's frame, which wgpu-hal relabels "(wgpu internal) Signal"
+and hangs its fence on, and which Metal stamps tens of µs after the frame.
+So each handle is retained while its encoder is still open, and taken
+before wgpu-core's own buffers join.
 
-**Rules it relies on.** wgpu-core appends a command buffer's raw buffers in
-submission order except for the inserts named above; a command buffer is
-encoded (in `finish`) before it is submitted; the submit runs on the thread
-that armed. KUI's tests pin the first two
-(`crates/kui-host/src/graphics/gpu_completion/tests/stand_in.rs`: the
-captured buffer is the raw stand-in's own buffer, and through the wgpu API
-the buffer after the frame's last pass, never a pass's, the transit's or an
-empty command buffer's after it; `surface.rs`: through a real drawable, the
-frame's "kui-frame" buffer, not the present barrier).
+**Rules it relies on.** wgpu-core adds a command buffer's raw buffers only
+through the closes named above; a command buffer is encoded (in `finish`)
+before it is submitted; the submit runs on the thread that armed; Metal's
+hazard tracking orders the excluded buffers' work before the noted work
+that uses it. KUI's tests pin the first three
+(`crates/kui-host/src/graphics/gpu_completion/tests/gpu_end.rs`: the set is
+the raw stand-in frame's own buffer; through the wgpu API, each pass's and
+each run of commands outside a pass, a trailing one included, and no "Pre
+Pass", transit or present buffer; every command buffer and every submit
+since the arm; nothing for a submit on another thread or none at all; the
+set's latest end bounded by a sync-word copy committed after the submit.
+`surface.rs`: through a real drawable, the passes' and the "kui-frame"
+buffer, not the present barrier).
 
 **Upstream path.** Two small PRs would make this patch unnecessary (check
 trunk and the issue tracker first):
 1. wgpu-hal: a public raw accessor on `metal::CommandBuffer`, mirroring
    `CommandEncoder::raw_command_buffer` and `Buffer::raw_handle` (#10924).
 2. wgpu / wgpu-core: `CommandBuffer::as_hal(|bufs: &[&A::CommandBuffer]| ..)`.
-   wgpu-core 30 encodes in `finish`, so a frame's last buffer is
-   `bufs.last()` before submit; the transit and present buffers only appear
-   at submit.
-With both, KUI reads the last buffer before its submit and needs no
+   wgpu-core 30 encodes in `finish`, so a frame's buffers are `bufs` before
+   submit; the transit and present buffers only appear at submit. The
+   "Pre Pass" buffers are among `bufs`, so the accessor would also have to
+   mark them (or KUI accepts their late stamps).
+With both, KUI retains the buffers before its submit and needs no
 thread-local; the thread-local itself is not upstreamable.
 
 To check the tree against the registry:
 `diff -r ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.2 vendor/wgpu-core`
-lists only `.cargo-ok`, this file, the `resource.rs` hunks, `src/kui.rs` and
-the hunks above.
+lists only `.cargo-ok`, this file, the `resource.rs` hunks, `src/kui.rs`,
+the module line in `src/lib.rs` and the hunks above.
 
 ## When to remove it
 
@@ -126,8 +158,9 @@ the hunks above.
 - Change 2: only when both upstream PRs above have shipped (not in wgpu 31 as
   of 2026-11-21) and kui-host reads the last buffer through them. Until then,
   re-apply it at every wgpu bump, 31 included; kui-host's `wgpu-frame-end`
-  feature (on by default) is the only user, and without it the host falls
-  back to a sentinel (copying the sync word when the ring has one).
+  feature (on by default) is the only user, and without it a
+  `GpuEndSource::FrameEnd` ring measures nothing (no sample, each frame a
+  miss); the sentinel sources need no patch.
 
 Delete `vendor/wgpu-core` and the `[patch.crates-io]` entry (and the
 `exclude` line, if nothing else is vendored) only when neither change is

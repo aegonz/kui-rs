@@ -649,22 +649,24 @@ pub(crate) struct InnerCommandEncoder {
 
     pub(crate) label: String,
 
-    /// KUI patch (KUI-PATCH.md): the Metal command buffer last appended to
-    /// [`Self::list`], retained before its encoder closed (wgpu-hal 30 keeps
-    /// a finished buffer's handle private). Buffers inserted before the end
-    /// of the list (a pass's transitions, the submit's transit buffer) do
-    /// not change it.
+    /// KUI patch (KUI-PATCH.md): the Metal command buffers added to
+    /// [`Self::list`] (each pass's, each run of commands outside a pass,
+    /// each deferred query resolve; not a pass's "Pre Pass" transitions),
+    /// retained before their encoder closed (wgpu-hal 30 keeps a finished
+    /// buffer's handle private). `Queue::submit` takes them before its
+    /// transit buffer joins and leaves `None`, so the transit and present
+    /// buffers it adds are never noted. `None` from the start for
+    /// wgpu-core's own pending-writes encoder.
     #[cfg(all(metal, feature = "std"))]
-    pub(crate) kui_last: Option<crate::kui::Noted>,
+    pub(crate) kui_notes: Option<crate::kui::Notes>,
 }
 
 impl InnerCommandEncoder {
-    /// KUI patch: note the buffer being recorded as the list's last; call
-    /// it while the encoder is still open, right before it closes to the
-    /// end of the list.
+    /// KUI patch: note the buffer being recorded; call it while the encoder
+    /// is still open, right before it closes into the list.
     #[cfg(all(metal, feature = "std"))]
-    fn kui_note_last(&mut self) {
-        self.kui_last = crate::kui::recording(&**self.raw);
+    fn kui_note(&mut self) {
+        crate::kui::note(&mut self.kui_notes, &**self.raw);
     }
 
     /// Finish the current command buffer and insert it just before
@@ -699,7 +701,8 @@ impl InnerCommandEncoder {
     /// [`transition_textures`]: hal::CommandEncoder::transition_textures
     /// [`DeferredQuerySetResolve::insertion_point`]: query::DeferredQuerySetResolve::insertion_point
     fn close_and_swap(&mut self) -> Result<(), DeviceError> {
-        self.close_and_insert_at(self.list.len() - 1)
+        // KUI patch (KUI-PATCH.md): the transitions buffer is not noted.
+        self.close_and_insert_noted(self.list.len() - 1, false)
     }
 
     /// Finish the current command buffer and insert it at the beginning
@@ -739,12 +742,23 @@ impl InnerCommandEncoder {
     /// [l]: InnerCommandEncoder::list
     /// [`DeferredQuerySetResolve::insertion_point`]: query::DeferredQuerySetResolve::insertion_point
     pub(crate) fn close_and_insert_at(&mut self, index: usize) -> Result<(), DeviceError> {
+        self.close_and_insert_noted(index, true)
+    }
+
+    /// KUI patch: [`Self::close_and_insert_at`], noting the buffer when
+    /// `note` (on Metal). A pass's transitions buffer ("Pre Pass", from
+    /// [`Self::close_and_swap`]) holds only work its pass waits for, and,
+    /// when empty, Metal stamps it when it retires it, which can be well
+    /// after the frame's last pass; so it is not noted.
+    fn close_and_insert_noted(&mut self, index: usize, note: bool) -> Result<(), DeviceError> {
         assert!(self.is_open);
         self.is_open = false;
         #[cfg(all(metal, feature = "std"))]
-        if index == self.list.len() {
-            self.kui_note_last();
+        if note {
+            self.kui_note();
         }
+        #[cfg(not(all(metal, feature = "std")))]
+        let _ = note;
 
         let cmd_buf =
             unsafe { self.raw.end_encoding() }.map_err(|e| self.device.handle_hal_error(e))?;
@@ -767,7 +781,7 @@ impl InnerCommandEncoder {
         assert!(self.is_open);
         self.is_open = false;
         #[cfg(all(metal, feature = "std"))]
-        self.kui_note_last();
+        self.kui_note();
 
         let cmd_buf =
             unsafe { self.raw.end_encoding() }.map_err(|e| self.device.handle_hal_error(e))?;
@@ -790,7 +804,7 @@ impl InnerCommandEncoder {
         if self.is_open {
             self.is_open = false;
             #[cfg(all(metal, feature = "std"))]
-            self.kui_note_last();
+            self.kui_note();
             let cmd_buf =
                 unsafe { self.raw.end_encoding() }.map_err(|e| self.device.handle_hal_error(e))?;
             self.list.push(cmd_buf);
@@ -992,7 +1006,7 @@ impl CommandEncoder {
                         api: EncodingApi::Undecided,
                         label: label.to_string(),
                         #[cfg(all(metal, feature = "std"))]
-                        kui_last: None,
+                        kui_notes: Some(crate::kui::Notes::new()),
                     },
                     trackers: Tracker::new(
                         device.ordered_buffer_usages,
