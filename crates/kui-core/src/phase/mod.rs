@@ -1784,6 +1784,19 @@ impl Lease<'_> {
         )
     }
 
+    /// Move the key focus to `to`, or clear it with `None`:
+    /// [`Event::FocusLost`] goes to the node that had it, then
+    /// [`Event::FocusGained`] to `to`. From a handler (through
+    /// [`EventCx::lease`]) it lands once that input is delivered, as
+    /// [`EventCx::focus`] does; from outside one, before the next input, at
+    /// the next dispatch or hover re-test. The last ask before it lands
+    /// wins. A node that is not [`NodeFlags::FOCUSABLE`] or not mounted by
+    /// then changes nothing, and a focus event's handler cannot ask. It asks
+    /// for no frame: the focus handlers' writes do.
+    pub fn focus(&mut self, to: Option<NodeId>) {
+        self.phases.ask_focus(to);
+    }
+
     /// Replace `node`'s flags.
     ///
     /// # Errors
