@@ -39,6 +39,11 @@
 //! ([`GpuCompletion::newest_tagged`]): the window loop joins that cost to
 //! its own frame, one to [`IN_FLIGHT`] frames after that frame was
 //! presented.
+//!
+//! A ring with a sync word ([`GpuCompletion::sync_word`]) closes the
+//! overlap: each sentinel copies a 4-byte word that the frame writes in a
+//! final 1-pixel draw, so Metal's hazard tracking starts the copy only
+//! after that draw's pass, and the sentinel's end is the frame's (F-11).
 
 use std::time::Duration;
 
@@ -46,6 +51,9 @@ use std::time::Duration;
 /// no new sentinel until one completes, and one poll reads at most this
 /// many frames' costs.
 pub const IN_FLIGHT: usize = 4;
+
+/// The sync word's size, bytes ([`GpuCompletion::sync_word`]).
+pub const SYNC_WORD_SIZE: u64 = 4;
 
 /// Polls without a new sample after which the last one is no longer
 /// fresh (an estimate; see the carry-over plan's open questions).
@@ -181,9 +189,12 @@ mod metal {
     use objc2_06::Message;
     use objc2_06::rc::{Retained, autoreleasepool};
     use objc2_06::runtime::ProtocolObject;
-    use objc2_metal_03::{MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue};
+    use objc2_metal_03::{
+        MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus,
+        MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLResourceOptions,
+    };
 
-    use super::{FrameGpuCost, GpuCostSample, GpuDone, IN_FLIGHT, SampleAge};
+    use super::{FrameGpuCost, GpuCostSample, GpuDone, IN_FLIGHT, SYNC_WORD_SIZE, SampleAge};
 
     /// A committed sentinel, the frame it follows (`None`: a present that
     /// named no frame) and the host time (ns) at which that frame's submit
@@ -194,11 +205,23 @@ mod metal {
         submitted_ns: u64,
     }
 
+    /// The frame's sync word and the ring's copy of it
+    /// ([`GpuCompletion::sync_word`]).
+    struct SyncWord {
+        /// The word the frame's last pass writes: each sentinel's copy
+        /// source.
+        word: Retained<ProtocolObject<dyn MTLBuffer>>,
+        /// Where each sentinel copies the word to; only tests read it.
+        copy: Retained<ProtocolObject<dyn MTLBuffer>>,
+    }
+
     /// One surface's sentinel ring.
     pub struct GpuCompletion {
         /// wgpu's raw Metal queue, retained once; `None` when the queue is
         /// not Metal, and then the ring commits nothing.
         queue: Option<Retained<ProtocolObject<dyn MTLCommandQueue>>>,
+        /// The sync word each sentinel copies; `None`: empty sentinels.
+        sync: Option<SyncWord>,
         in_flight: VecDeque<Sentinel>,
         age: SampleAge,
         /// The newest cost the last poll read, tagged or not.
@@ -213,8 +236,10 @@ mod metal {
     // the same for its own (`wgpu-hal-30.0.0/src/metal/mod.rs:1381`,
     // `unsafe impl Send for CommandBuffer`). The retained queue is `Send`
     // and `Sync` already: objc2-metal declares `MTLCommandQueue: Send +
-    // Sync`. The ring belongs to one `WindowSurface`, which one render
-    // thread owns.
+    // Sync`, and so are the sync word's buffers (`MTLBuffer: Send + Sync`
+    // through `MTLResource`), as wgpu-hal asserts for its own
+    // (`unsafe impl Send for Buffer`). The ring belongs to one
+    // `WindowSurface`, which one render thread owns.
     // The allow: `Retained<ProtocolObject<dyn MTLCommandBuffer>>` is not
     // `Send`, so clippy's denied nursery lint fires on this impl, as it does
     // for the same shape on `SendLink`'s `Send` impl in
@@ -233,11 +258,60 @@ mod metal {
                 unsafe { queue.as_hal::<wgpu::hal::api::Metal>() }.map(|hal| hal.as_raw().retain());
             Self {
                 queue,
+                sync: None,
                 in_flight: VecDeque::with_capacity(IN_FLIGHT),
                 age: SampleAge::default(),
                 newest: None,
                 done: GpuDone::EMPTY,
             }
+        }
+
+        /// Make the frame's sync word, a zeroed 4-byte buffer on `device`,
+        /// and copy it in every sentinel from now on. The frame writes it in
+        /// its last pass: a 1-pixel draw whose fragment stage stores any
+        /// value to it, in its own small pipeline, every frame. The copy
+        /// reads what that draw wrote, and Metal's hazard tracking (on for
+        /// this buffer, and the default for wgpu-hal's) starts the copy only
+        /// after the draw's pass: the sentinel ends after the frame's last
+        /// pass, where an empty sentinel may end while the frame still runs.
+        /// A frame that does not write the word leaves its sentinel as
+        /// independent as an empty one.
+        ///
+        /// Returns the word as a storage buffer for the frame to bind; the
+        /// ring holds the Metal buffer, so dropping or destroying the
+        /// returned one does not free what the copy reads. `None`, and no
+        /// copy, when the device or the queue is not Metal. A second call
+        /// replaces the word.
+        ///
+        /// The copy is outside wgpu: wgpu-hal inserts no barriers on Metal,
+        /// so Metal alone orders the draw's write and the copy's read.
+        pub fn sync_word(&mut self, device: &wgpu::Device) -> Option<wgpu::Buffer> {
+            self.queue.as_ref()?;
+            // SAFETY: `as_hal` asks that the raw device is not destroyed;
+            // it is only retained and asked for two buffers.
+            let raw_device = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }
+                .map(|hal| hal.raw_device().clone())?;
+            let (word, copy) =
+                autoreleasepool(|_| Some((zeroed_word(&raw_device)?, zeroed_word(&raw_device)?)))?;
+            // SAFETY: `word` was made on this device's raw Metal device, is
+            // `SYNC_WORD_SIZE` bytes as the descriptor says, and is
+            // initialised (zeroed above). The descriptor's usages need no
+            // Metal option at creation: wgpu-hal makes such a buffer with
+            // default hazard tracking, and in private storage only because
+            // it is not mapped, which this one never is.
+            let buffer = unsafe {
+                device.create_buffer_from_hal::<wgpu::hal::api::Metal>(
+                    wgpu::hal::metal::Device::buffer_from_raw(word.clone(), SYNC_WORD_SIZE),
+                    &wgpu::BufferDescriptor {
+                        label: Some("kui-sync-word"),
+                        size: SYNC_WORD_SIZE,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                        mapped_at_creation: false,
+                    },
+                )
+            };
+            self.sync = Some(SyncWord { word, copy });
+            Some(buffer)
         }
 
         /// The host time now (ns). Read right after a frame's submit returns.
@@ -263,7 +337,7 @@ mod metal {
             // this frame's cost will never arrive.
             if let Some(queue) = &self.queue
                 && let Some(buffer) = (self.in_flight.len() < IN_FLIGHT)
-                    .then(|| commit_sentinel(queue))
+                    .then(|| commit_sentinel(queue, self.sync.as_ref()))
                     .flatten()
             {
                 self.in_flight.push_back(Sentinel {
@@ -349,6 +423,7 @@ mod metal {
         pub(crate) fn without_queue() -> Self {
             Self {
                 queue: None,
+                sync: None,
                 in_flight: VecDeque::with_capacity(IN_FLIGHT),
                 age: SampleAge::default(),
                 newest: None,
@@ -372,6 +447,51 @@ mod metal {
                 })
                 .collect()
         }
+
+        /// The GPU's start and end (host ns) of each sentinel in flight,
+        /// oldest first; `None` for one that has not completed (tests).
+        #[cfg(test)]
+        pub(crate) fn times_in_flight(&self) -> Vec<Option<(u64, u64)>> {
+            self.in_flight
+                .iter()
+                .map(|sentinel| {
+                    (sentinel.buffer.status() == MTLCommandBufferStatus::Completed).then(|| {
+                        (
+                            secs_to_host_ns(sentinel.buffer.GPUStartTime()),
+                            secs_to_host_ns(sentinel.buffer.GPUEndTime()),
+                        )
+                    })
+                })
+                .collect()
+        }
+
+        /// The sync word's Metal buffer, for a test's raw-Metal frame to
+        /// write (tests).
+        #[cfg(test)]
+        pub(crate) fn sync_word_raw(&self) -> Option<&ProtocolObject<dyn MTLBuffer>> {
+            self.sync.as_ref().map(|sync| &*sync.word)
+        }
+
+        /// The word the newest finished copy left, or `None` without a
+        /// sync word (tests; read only once the sentinels have settled).
+        #[cfg(test)]
+        pub(crate) fn copied_word(&self) -> Option<u32> {
+            // SAFETY: a shared 4-byte buffer; the caller waits for every
+            // sentinel to finish, so no copy writes it during the read.
+            self.sync
+                .as_ref()
+                .map(|sync| unsafe { sync.copy.contents().cast::<u32>().read_volatile() })
+        }
+
+        /// Zero the ring's copy of the word, so that a test can tell a fresh
+        /// copy from an old one (tests; with every sentinel settled).
+        #[cfg(test)]
+        pub(crate) fn clear_copied_word(&self) {
+            if let Some(sync) = &self.sync {
+                // SAFETY: as `copied_word`.
+                unsafe { sync.copy.contents().cast::<u32>().write_volatile(0) };
+            }
+        }
     }
 
     /// A command buffer enqueued and not committed. Metal schedules a
@@ -388,23 +508,56 @@ mod metal {
         }
     }
 
-    /// Commit one empty command buffer on wgpu's raw queue. `None` when
-    /// Metal gives no buffer.
+    /// Commit one sentinel on wgpu's raw queue: empty, or with one 4-byte
+    /// blit copy of the sync word when the ring has one. `None` when Metal
+    /// gives no buffer or no blit encoder; an encoder-less buffer is then
+    /// dropped uncommitted.
     ///
-    /// The buffer records no encoder and no resource, so wgpu's resource
-    /// tracking is not bypassed, and wgpu-hal commits its own internal
-    /// buffers on this queue the same way
-    /// (`wgpu-hal-30.0.0/src/metal/mod.rs:625-627`). As in wgpu-hal, the
+    /// An empty buffer records no resource, and wgpu-hal commits its own
+    /// internal buffers on this queue the same way
+    /// (`wgpu-hal-30.0.0/src/metal/mod.rs:625-627`). The copy records only
+    /// the ring's two buffers, which wgpu never writes; the buffer retains
+    /// them until it completes (Metal's default). As in wgpu-hal, the
     /// messages run inside an autorelease pool; the buffer returned is
     /// retained, so it outlives the pool.
     fn commit_sentinel(
         queue: &ProtocolObject<dyn MTLCommandQueue>,
+        sync: Option<&SyncWord>,
     ) -> Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
         autoreleasepool(|_| {
             let buffer = queue.commandBuffer()?;
+            if let Some(sync) = sync {
+                let blit = buffer.blitCommandEncoder()?;
+                // SAFETY: both buffers are `SYNC_WORD_SIZE` bytes, and the
+                // ring and then this buffer keep them alive.
+                unsafe {
+                    blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                        &sync.word,
+                        0,
+                        &sync.copy,
+                        0,
+                        SYNC_WORD_SIZE as usize,
+                    );
+                }
+                blit.endEncoding();
+            }
             buffer.commit();
             Some(buffer)
         })
+    }
+
+    /// A zeroed shared 4-byte buffer, hazard tracked.
+    fn zeroed_word(
+        device: &ProtocolObject<dyn MTLDevice>,
+    ) -> Option<Retained<ProtocolObject<dyn MTLBuffer>>> {
+        let buffer = device.newBufferWithLength_options(
+            SYNC_WORD_SIZE as usize,
+            MTLResourceOptions::StorageModeShared | MTLResourceOptions::HazardTrackingModeTracked,
+        )?;
+        // SAFETY: a new shared buffer of `SYNC_WORD_SIZE` bytes, page
+        // aligned, that no GPU work uses yet.
+        unsafe { buffer.contents().cast::<u32>().write(0) };
+        Some(buffer)
     }
 }
 
@@ -439,6 +592,10 @@ impl GpuCompletion {
     pub const fn done(&self) -> &GpuDone {
         &GpuDone::EMPTY
     }
+
+    pub const fn sync_word(&mut self, _device: &wgpu::Device) -> Option<wgpu::Buffer> {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -449,6 +606,10 @@ mod tests {
     use kui_frame::vsync::macos::host_time::host_now_ns;
 
     use super::*;
+
+    /// The sentinel against a raw-Metal stand-in frame's own GPU end (F-11).
+    #[cfg(target_os = "macos")]
+    mod stand_in;
 
     /// The headless Metal tests run one at a time, so that one's device and
     /// polling do not land inside the other's fence readings.

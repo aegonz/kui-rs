@@ -229,6 +229,11 @@ pub struct WindowSurface {
     /// Why presents are refused: the layer did not read display sync on
     /// after the last configure.
     refused: Option<SurfaceError>,
+    /// The layer's `framebufferOnly` as the last configure left it.
+    framebuffer_only: Option<bool>,
+    /// The word every frame's last pass writes, which each GPU sentinel
+    /// copies ([`Self::with_sync_word`]).
+    sync_word: Option<wgpu::Buffer>,
     /// The frame thread's wait for a paced frame's present call.
     pace_wait: PaceWait,
 }
@@ -364,6 +369,8 @@ impl WindowSurface {
             access,
             gpu_completion: GpuCompletion::new(queue),
             refused: None,
+            framebuffer_only: None,
+            sync_word: None,
             pace_wait: PaceWait::new(),
         };
         this.configure()?;
@@ -385,12 +392,17 @@ impl WindowSurface {
     /// the layer's display sync back (macOS; wgpu-hal sets it from the
     /// present mode, and the read is the window server's own word that
     /// presents wait for the vsync). A layer that does not read it on
-    /// refuses every present until a configure that does. Every
-    /// configure goes through here, and through the surface's
+    /// refuses every present until a configure that does. The layer's
+    /// `framebufferOnly` is read back too ([`Self::framebuffer_only`]).
+    /// Every configure goes through here, and through the surface's
     /// [`DeviceAccess::configure`]: creation, a resize, a lost or outdated
     /// surface, a new drawable count.
     fn configure(&mut self) -> Result<(), SurfaceError> {
         (self.access.configure)(&self.surface, &self.config);
+        #[cfg(target_os = "macos")]
+        {
+            self.framebuffer_only = super::metal_layer::framebuffer_only(&self.surface);
+        }
         #[cfg(target_os = "macos")]
         let checked = vsynced(super::metal_layer::display_sync(&self.surface));
         #[cfg(not(target_os = "macos"))]
@@ -407,6 +419,39 @@ impl WindowSurface {
     /// The refusal the last configure left, if any.
     fn vsync_state(&self) -> Result<(), SurfaceError> {
         self.refused.clone().map_or(Ok(()), Err)
+    }
+
+    /// Make the frame's sync word and copy it in every GPU sentinel from
+    /// now on, so that a frame's measured GPU time ends at its last pass
+    /// (macOS): an empty sentinel shares nothing with the frame, and Metal
+    /// may end it while the frame still runs. The word is
+    /// [`Self::sync_word`], a 4-byte storage buffer. From the next frame
+    /// on, every frame's last pass must write it: a 1-pixel draw at the
+    /// pass's end, in its own small pipeline whose fragment stage stores
+    /// any value to the word. A frame that skips it is measured as with
+    /// an empty sentinel. Without a Metal device nothing changes and
+    /// [`Self::sync_word`] is `None`.
+    #[must_use]
+    pub fn with_sync_word(mut self) -> Self {
+        self.sync_word = self.gpu_completion.sync_word(&self.device);
+        self
+    }
+
+    /// The word every frame's last pass writes ([`Self::with_sync_word`]);
+    /// `None` before that call or without a Metal device.
+    pub const fn sync_word(&self) -> Option<&wgpu::Buffer> {
+        self.sync_word.as_ref()
+    }
+
+    /// The layer's `framebufferOnly` as the last configure left it, read
+    /// back after each one (macOS; `None` elsewhere, or when the layer
+    /// could not be read). wgpu-hal turns it on exactly when the surface's
+    /// usage is a render attachment alone, so any
+    /// [`SurfaceOptions::extra_usages`] turn it off. While it is on, a
+    /// drawable can only be a render pass's target, and Metal may optimise
+    /// it for display.
+    pub const fn framebuffer_only(&self) -> Option<bool> {
+        self.framebuffer_only
     }
 
     /// Resize the swapchain to `width` by `height` device pixels. A zero
@@ -827,5 +872,353 @@ mod tests {
         );
         assert_eq!(window.acquire(), Err(SlotOutcome::NotVsynced));
         drop(window);
+    }
+
+    /// A window surface on a bare layer (no window) and its device. The
+    /// fields drop in order: the surface before its layer.
+    #[cfg(target_os = "macos")]
+    struct BareSurface {
+        window: WindowSurface,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        layer: objc2_06::rc::Retained<super::super::metal_layer::WindowLayer>,
+        _root: objc2_06::rc::Retained<objc2_quartz_core_03::CALayer>,
+    }
+
+    /// A [`BareSurface`] made with `extra_usages`. Without a Metal adapter
+    /// it fails, unless `KUI_SKIP_METAL_TESTS=1` asks it to skip, which it
+    /// says for `test` and returns `None`.
+    #[cfg(target_os = "macos")]
+    fn bare_surface(extra_usages: wgpu::TextureUsages, test: &str) -> Option<BareSurface> {
+        use objc2_quartz_core_03::CALayer;
+
+        use super::super::metal_layer::{DrawableTap, WindowLayer, test_surface_on};
+
+        let root = CALayer::new();
+        let tap = DrawableTap::new();
+        let layer = WindowLayer::new(&root, Some(Arc::clone(&tap)));
+        let (instance, surface) = test_surface_on(&layer);
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                compatible_surface: Some(&surface),
+                ..Default::default()
+            }))
+        else {
+            assert!(
+                std::env::var_os("KUI_SKIP_METAL_TESTS").is_some_and(|skip| skip == "1"),
+                "no Metal adapter: set KUI_SKIP_METAL_TESTS=1 to skip this test"
+            );
+            println!("SKIPPED {test}: no Metal adapter");
+            return None;
+        };
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .expect("a device on the Metal adapter");
+        let options = SurfaceOptions {
+            format: None,
+            extra_usages,
+            background: Color::rgb(0, 0, 0),
+        };
+        let window = WindowSurface::on_surface(
+            surface,
+            &adapter,
+            &device,
+            &queue,
+            options,
+            (64, 64),
+            DeviceAccess::direct(&device, &queue),
+            (tap, None),
+        )
+        .expect("a vsync'd surface");
+        Some(BareSurface {
+            window,
+            device,
+            queue,
+            layer,
+            _root: root,
+        })
+    }
+
+    /// Every configure reads the layer's `framebufferOnly` back, as it
+    /// reads display sync: on for a surface whose usage is a render
+    /// attachment alone, off with an extra usage, at creation and after a
+    /// resize, a new drawable count and a lost surface's configure. The
+    /// test changes the configured usage between configures as the
+    /// stand-in for a surface made with other options (the surface itself
+    /// never changes it), so a flag read once at creation fails. Needs a
+    /// Metal device, not a window (see [`bare_surface`]).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn every_configure_reads_framebuffer_only_back() {
+        const TEST: &str = "every_configure_reads_framebuffer_only_back";
+        let Some(mut bare) = bare_surface(wgpu::TextureUsages::empty(), TEST) else {
+            return;
+        };
+        let window = &mut bare.window;
+        assert_eq!(
+            window.framebuffer_only(),
+            Some(true),
+            "a render attachment alone"
+        );
+        assert!(bare.layer.framebufferOnly(), "the layer's own flag");
+
+        window.config.usage |= wgpu::TextureUsages::COPY_DST;
+        assert_eq!(window.resize(96, 48), Ok(()));
+        assert_eq!(
+            window.framebuffer_only(),
+            Some(false),
+            "a resize, with a copy usage"
+        );
+        assert!(!bare.layer.framebufferOnly());
+
+        window.config.usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        assert_eq!(window.set_drawables(3), Ok(()));
+        assert_eq!(
+            window.framebuffer_only(),
+            Some(true),
+            "a new drawable count"
+        );
+
+        window.config.usage |= wgpu::TextureUsages::COPY_SRC;
+        assert_eq!(
+            window.reconfigure(SlotOutcome::SurfaceLost),
+            SlotOutcome::SurfaceLost
+        );
+        assert_eq!(
+            window.framebuffer_only(),
+            Some(false),
+            "a lost surface's configure"
+        );
+        drop(bare);
+
+        // Made with an extra usage, it reads off from the first configure.
+        let Some(bare) = bare_surface(wgpu::TextureUsages::COPY_SRC, TEST) else {
+            return;
+        };
+        assert_eq!(
+            bare.window.framebuffer_only(),
+            Some(false),
+            "made with COPY_SRC"
+        );
+    }
+
+    /// The sync word test's draw: [`SYNC_HEAVY_PASSES`] clear passes on a
+    /// 16 MiB target, then a 1-pixel draw on the drawable whose fragment
+    /// stores the frame's value (a uniform) to the sync word.
+    #[cfg(target_os = "macos")]
+    struct SyncWordDraw {
+        heavy: wgpu::TextureView,
+        value: wgpu::Buffer,
+        pipeline: wgpu::RenderPipeline,
+        bind_group: wgpu::BindGroup,
+    }
+
+    /// Clear passes before the sync draw: over a millisecond of GPU time on
+    /// an M4 Pro, so a copy that does not wait for the draw runs while the
+    /// frame does.
+    #[cfg(target_os = "macos")]
+    const SYNC_HEAVY_PASSES: usize = 32;
+
+    #[cfg(target_os = "macos")]
+    impl SyncWordDraw {
+        const WGSL: &str = "
+            @group(0) @binding(0) var<storage, read_write> word: u32;
+            @group(0) @binding(1) var<uniform> frame: vec4<u32>;
+
+            @vertex fn vs(@builtin(vertex_index) id: u32) -> @builtin(position) vec4<f32> {
+                let p = vec2<f32>(f32((id << 1u) & 2u), f32(id & 2u));
+                return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+            }
+
+            @fragment fn fs() -> @location(0) vec4<f32> {
+                word = frame.x;
+                return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+            }
+        ";
+
+        fn new(device: &wgpu::Device, format: TextureFormat, word: &wgpu::Buffer) -> Self {
+            let heavy = device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("sync_word_heavy"),
+                    size: wgpu::Extent3d {
+                        width: 2048,
+                        height: 2048,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: TextureFormat::Bgra8Unorm,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                })
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            let value = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("sync_word_value"),
+                size: 16,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("sync_word_draw"),
+                source: wgpu::ShaderSource::Wgsl(Self::WGSL.into()),
+            });
+            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("sync_word_draw"),
+                layout: None,
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(format.into())],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("sync_word_draw"),
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: word.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: value.as_entire_binding(),
+                    },
+                ],
+            });
+            Self {
+                heavy,
+                value,
+                pipeline,
+                bind_group,
+            }
+        }
+
+        /// One pass on `view`, cleared and stored.
+        fn pass<'a>(
+            encoder: &'a mut wgpu::CommandEncoder,
+            view: &wgpu::TextureView,
+            label: &str,
+        ) -> wgpu::RenderPass<'a> {
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(label),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            })
+        }
+
+        /// Encode the frame onto `target`.
+        fn encode(&self, target: &mut SurfaceFrame) {
+            for _ in 0..SYNC_HEAVY_PASSES {
+                drop(Self::pass(
+                    &mut target.encoder,
+                    &self.heavy,
+                    "sync_word_heavy",
+                ));
+            }
+            let drawable = target
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            let mut pass = Self::pass(&mut target.encoder, &drawable, "sync_word_last");
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_scissor_rect(0, 0, 1, 1);
+            pass.draw(0..3, 0..1);
+        }
+    }
+
+    /// The sync word's route, through the surface's own present (F-11 arm
+    /// (c)): a surface made `with_sync_word` hands out a 4-byte storage
+    /// word; each frame runs [`SYNC_HEAVY_PASSES`] clear passes, then writes
+    /// its own value to the word in a final 1-pixel draw on the drawable,
+    /// and the sentinel the present commits copies that value, every
+    /// frame. The sentinel is committed while the frame still runs, so a
+    /// copy that did not wait for the draw (one committed before the
+    /// submit, or on a queue of its own) would carry the last frame's
+    /// value, and a sentinel without the copy, or a copy of a buffer the
+    /// frame does not write, the zero the test leaves between frames. A
+    /// surface made without it has no word. Needs a Metal device, not a
+    /// window (see [`bare_surface`]).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_sync_word_sentinel_copies_what_the_frame_last_wrote() {
+        const TEST: &str = "a_sync_word_sentinel_copies_what_the_frame_last_wrote";
+        const FRAMES: u32 = 8;
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+        let Some(bare) = bare_surface(wgpu::TextureUsages::empty(), TEST) else {
+            return;
+        };
+        assert!(bare.window.sync_word().is_none(), "no word until asked for");
+        let BareSurface {
+            window,
+            device,
+            queue,
+            layer,
+            _root,
+        } = bare;
+        let mut window = window.with_sync_word();
+        let word = window.sync_word().expect("a Metal device makes a word");
+        assert_eq!(word.size(), super::super::gpu_completion::SYNC_WORD_SIZE);
+        assert!(word.usage().contains(wgpu::BufferUsages::STORAGE));
+        let draw = SyncWordDraw::new(&device, window.format(), word);
+
+        let mut copied = Vec::with_capacity(FRAMES as usize);
+        for frame in 1..=FRAMES {
+            queue.write_buffer(
+                &draw.value,
+                0,
+                &[frame, 0, 0, 0].map(u32::to_le_bytes).concat(),
+            );
+            window
+                .present(Some(u64::from(frame)), None, |target| draw.encode(target))
+                .expect("a present on the bare layer");
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(WAIT),
+                })
+                .expect("the frame completes");
+            let deadline = std::time::Instant::now() + WAIT;
+            while !window.gpu_completion.settled() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the sentinel completes"
+                );
+                std::thread::yield_now();
+            }
+            copied.push(window.gpu_completion.copied_word());
+            window.gpu_completion.clear_copied_word();
+        }
+        let expected: Vec<Option<u32>> = (1..=FRAMES).map(Some).collect();
+        assert_eq!(
+            copied, expected,
+            "each sentinel copies its own frame's word"
+        );
+        drop(window);
+        drop(layer);
     }
 }
