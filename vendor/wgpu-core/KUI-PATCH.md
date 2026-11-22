@@ -22,11 +22,15 @@
   build rooted in another workspace that depends on KUI's crates gets the
   unfixed registry wgpu-core unless it repeats the entry.
 
-## The change
+## The changes
 
-One file differs from the published package: `src/device/resource.rs`, in
-`Device::maintain`. It carries the `wgpu-core/src/device/resource.rs` part of
-upstream's fix, **gfx-rs/wgpu PR 9958** (a spurious assertion failure in
+Two changes. The plain copy and each change are separate commits, so
+`git show` of a change's commit is exactly that change.
+
+### 1. The poll-race fix (upstream PR 9958)
+
+`src/device/resource.rs`, in `Device::maintain`. It carries the
+`wgpu-core/src/device/resource.rs` part of upstream's fix, **gfx-rs/wgpu PR 9958** (a spurious assertion failure in
 `Device::maintain` when threads race to poll one device), merged on
 **2026-08-07**, applied unchanged. Its four hunks apply to 30.0.2 at
 an offset of 130 lines with no fuzz. The PR's CHANGELOG hunk is not applied.
@@ -45,15 +49,84 @@ and fails (`GpuWaitTimeout`) when another thread submits meanwhile
 (`configure_surface` in `src/device/resource.rs`), so configures must still be
 kept apart from submits, by this lock or a narrower one.
 
-The plain copy and the fix are separate commits, so `git show` of the second
-one is exactly upstream's change. To check the tree against the registry:
+### 2. The frame-end capture (KUI, F-249)
+
+**What.** `Queue::submit` hands the submitting thread the Metal command
+buffer that the submit's own commands ended in, if the thread asked for it.
+All of it is `cfg(all(metal, feature = "std"))`; other backends and
+platforms build as published.
+
+- `src/kui.rs` (new): `arm_frame_end()`, `take_frame_end()` (public, as
+  `wgpu::wgc::kui`), a thread-local slot, and `recording()`, which downcasts
+  a hal encoder to Metal's and retains the command buffer it is recording
+  into (wgpu-hal's public `CommandEncoder::raw_command_buffer`).
+- `src/command/mod.rs`: `InnerCommandEncoder::kui_last`, the buffer last
+  appended to `list`, noted before its encoder closes: in `close`,
+  `close_if_open`, and `close_and_insert_at` when the index is the end of the
+  list. A pass's transition buffer (`close_and_swap`) is inserted before the
+  pass, so it never counts.
+- `src/device/queue.rs`: `Queue::submit` takes each command buffer's
+  `kui_last` after its deferred query resolves and before the transit buffer
+  (pushed to the front) and the present barrier (pushed to the back) join,
+  keeps the newest command buffer's that recorded one, and stores it in the
+  thread's slot after `submission.submit` succeeds, only if the thread armed.
+- `Cargo.toml`: the `metal` feature also enables `objc2` 0.6 and
+  `objc2-metal` 0.3 (`MTLCommandBuffer`), which wgpu-hal already uses, so
+  `Cargo.lock` gains two dependency edges and no package.
+
+Cost per appended buffer: one downcast, one retain and one release; per
+submit, two thread-local reads. No allocation.
+
+**Why.** KUI reads each frame's GPU end from Metal's `GPUEndTime`
+(`crates/kui-host/src/graphics/gpu_completion.rs`). A sentinel committed
+after the frame either may end first (an empty one shares nothing with the
+frame) or costs the frame thread a blit copy (the sync word, about 20 µs).
+The frame's own last command buffer ends exactly when the frame's last
+recorded work does, and costs nothing to commit. wgpu-hal 30 keeps a
+finished command buffer's Metal handle private (`metal::CommandBuffer::raw`),
+and the submit's last buffer is not the frame's: wgpu-core appends an empty
+"(wgpu internal) Present" barrier buffer after a drawable's frame, which is
+also where wgpu-hal hangs its fence, and which Metal stamps tens of µs after
+the frame. So the handle is retained while its encoder is still open, and
+taken before wgpu-core's own buffers join.
+
+**Rules it relies on.** wgpu-core appends a command buffer's raw buffers in
+submission order except for the inserts named above; a command buffer is
+encoded (in `finish`) before it is submitted; the submit runs on the thread
+that armed. KUI's tests pin the first two
+(`crates/kui-host/src/graphics/gpu_completion/tests/stand_in.rs`: the
+captured buffer is the raw stand-in's own buffer, and through the wgpu API
+the buffer after the frame's last pass, never a pass's, the transit's or an
+empty command buffer's after it; `surface.rs`: through a real drawable, the
+frame's "kui-frame" buffer, not the present barrier).
+
+**Upstream path.** Two small PRs would make this patch unnecessary (check
+trunk and the issue tracker first):
+1. wgpu-hal: a public raw accessor on `metal::CommandBuffer`, mirroring
+   `CommandEncoder::raw_command_buffer` and `Buffer::raw_handle` (#10924).
+2. wgpu / wgpu-core: `CommandBuffer::as_hal(|bufs: &[&A::CommandBuffer]| ..)`.
+   wgpu-core 30 encodes in `finish`, so a frame's last buffer is
+   `bufs.last()` before submit; the transit and present buffers only appear
+   at submit.
+With both, KUI reads the last buffer before its submit and needs no
+thread-local; the thread-local itself is not upstreamable.
+
+To check the tree against the registry:
 `diff -r ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.2 vendor/wgpu-core`
-lists only `.cargo-ok`, this file and the `resource.rs` hunks.
+lists only `.cargo-ok`, this file, the `resource.rs` hunks, `src/kui.rs` and
+the hunks above.
 
 ## When to remove it
 
+- Change 1: when KUI moves to a wgpu release whose wgpu-core contains PR
+  9958, a 30.0.x backport (requested on the PR) or wgpu 31; run the ignored
+  test above, which must still pass.
+- Change 2: only when both upstream PRs above have shipped (not in wgpu 31 as
+  of 2026-11-21) and kui-host reads the last buffer through them. Until then,
+  re-apply it at every wgpu bump, 31 included; kui-host's `wgpu-frame-end`
+  feature (on by default) is the only user, and without it the host falls
+  back to an empty sentinel.
+
 Delete `vendor/wgpu-core` and the `[patch.crates-io]` entry (and the
-`exclude` line, if nothing else is vendored) when KUI moves to a wgpu release
-whose wgpu-core contains PR 9958: a 30.0.x backport (requested on the PR) or
-wgpu 31. Then run `cargo update -p wgpu-core` (or the wgpu upgrade itself)
-and the ignored test above, which must still pass.
+`exclude` line, if nothing else is vendored) only when neither change is
+needed. Then run `cargo update -p wgpu-core` (or the wgpu upgrade itself).

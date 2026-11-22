@@ -648,9 +648,25 @@ pub(crate) struct InnerCommandEncoder {
     pub(crate) api: EncodingApi,
 
     pub(crate) label: String,
+
+    /// KUI patch (KUI-PATCH.md): the Metal command buffer last appended to
+    /// [`Self::list`], retained before its encoder closed (wgpu-hal 30 keeps
+    /// a finished buffer's handle private). Buffers inserted before the end
+    /// of the list (a pass's transitions, the submit's transit buffer) do
+    /// not change it.
+    #[cfg(all(metal, feature = "std"))]
+    pub(crate) kui_last: Option<crate::kui::Noted>,
 }
 
 impl InnerCommandEncoder {
+    /// KUI patch: note the buffer being recorded as the list's last; call
+    /// it while the encoder is still open, right before it closes to the
+    /// end of the list.
+    #[cfg(all(metal, feature = "std"))]
+    fn kui_note_last(&mut self) {
+        self.kui_last = crate::kui::recording(&**self.raw);
+    }
+
     /// Finish the current command buffer and insert it just before
     /// the last element in [`self.list`][l].
     ///
@@ -725,6 +741,10 @@ impl InnerCommandEncoder {
     pub(crate) fn close_and_insert_at(&mut self, index: usize) -> Result<(), DeviceError> {
         assert!(self.is_open);
         self.is_open = false;
+        #[cfg(all(metal, feature = "std"))]
+        if index == self.list.len() {
+            self.kui_note_last();
+        }
 
         let cmd_buf =
             unsafe { self.raw.end_encoding() }.map_err(|e| self.device.handle_hal_error(e))?;
@@ -746,6 +766,8 @@ impl InnerCommandEncoder {
     pub(crate) fn close(&mut self) -> Result<(), DeviceError> {
         assert!(self.is_open);
         self.is_open = false;
+        #[cfg(all(metal, feature = "std"))]
+        self.kui_note_last();
 
         let cmd_buf =
             unsafe { self.raw.end_encoding() }.map_err(|e| self.device.handle_hal_error(e))?;
@@ -767,6 +789,8 @@ impl InnerCommandEncoder {
     fn close_if_open(&mut self) -> Result<(), DeviceError> {
         if self.is_open {
             self.is_open = false;
+            #[cfg(all(metal, feature = "std"))]
+            self.kui_note_last();
             let cmd_buf =
                 unsafe { self.raw.end_encoding() }.map_err(|e| self.device.handle_hal_error(e))?;
             self.list.push(cmd_buf);
@@ -967,6 +991,8 @@ impl CommandEncoder {
                         is_open: false,
                         api: EncodingApi::Undecided,
                         label: label.to_string(),
+                        #[cfg(all(metal, feature = "std"))]
+                        kui_last: None,
                     },
                     trackers: Tracker::new(
                         device.ordered_buffer_usages,
