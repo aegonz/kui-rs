@@ -31,10 +31,12 @@
 //!   frame; it reads no clock and allocates nothing.
 //! - [`Pacer`]: the vsync'd pacer (KUI never tears). Per frame it answers
 //!   when to start, which refresh to target and when to make the present
-//!   call, from the presented readings it is fed and the time the host
-//!   gives it, with its own [`ReserveController`] for the lead m. Its
-//!   module docs hold the wait the host must use and the acceptance line
-//!   of the host's window proof.
+//!   call, from the presented readings and GPU times it is fed and the time
+//!   the host gives it, with its own [`ReserveController`] for the lead. By
+//!   default it plans each frame from its predicted GPU end ([`PacePlan`],
+//!   ADR-050), the GPU time predicted by [`GpuTimes`]. Its module docs hold
+//!   the wait the host must use and the acceptance line of the host's
+//!   window proof.
 //!
 //! The crate depends only on `serde` (the timing records derive
 //! `Serialize`) and, on macOS only, `libc` (thread QoS, [`qos`]), the objc2
@@ -63,6 +65,7 @@ mod budget;
 mod clock;
 mod cost_join;
 mod demand;
+mod gpu_time;
 mod handoff;
 mod info;
 mod latch;
@@ -87,6 +90,10 @@ pub use clock::ManualClock;
 pub use clock::{Clock, SystemClock};
 pub use cost_join::{GpuTerm, JOIN_PENDING, JoinedCosts, RenderCost, StageCostJoin};
 pub use demand::{Activity, ControlFlow, FrameDemand, Lane};
+pub use gpu_time::{
+    GPU_CAP_FRAMES, GPU_KNOWN_MIN, GPU_QUANTILE_PERMILLE, GPU_REF_FRAMES, GPU_RISE_FRAMES,
+    GPU_TIMES, GpuTimes,
+};
 pub use handoff::{SeqWords, WakeBits};
 pub use info::{FrameInfo, FrameKind, SlotIndex};
 pub use latch::{
@@ -102,7 +109,7 @@ pub use outcome::{SlotOutcome, SlotOutcomeCounts};
 pub use pacing::{
     FAST_FIXED_HZ, FLOOR_RISE_READINGS, FLOOR_SLOTS, FLOOR_SPAN, GRID_MAX_GAP_PERIODS,
     GRID_SAMPLES, HELD_DRAWABLE_WAIT, MOVES_IN_A_ROW, PACE_MAX_SPIN, PROBE_FIRST_GAP,
-    PROBE_MAX_GAP, PaceCounts, PaceDecision, PaceDisplay, PaceReading, PaceStart, Pacer,
+    PROBE_MAX_GAP, PaceCounts, PaceDecision, PaceDisplay, PacePlan, PaceReading, PaceStart, Pacer,
     PresentedGrid, RefreshKind, UNREAD_SLOTS,
 };
 pub use presented::{PRESENTED_RING_CAPACITY, PresentedEntry, PresentedReader, PresentedRing};
@@ -111,11 +118,12 @@ pub use presented_join::{
     PendingPresent, PresentedJoin, refreshes_after_target,
 };
 pub use reserve::{
-    CLEAN_FRAMES_PER_STEP_DOWN, FAST_CLEAN_FRAMES_PER_STEP_DOWN, LEAD_WINDOW_FRAMES, Landing,
-    MIN_FLOOR_SAMPLES, MISS_MEMORY, OSCILLATION_STEPS_UP, PACED_CALL_SLACK, PACED_RESERVE_MIN,
-    PACED_RESERVE_START, PresentedOutcome, RESERVE_CEILING_CAP, RESERVE_FLOOR_GUARD, RESERVE_KEYS,
-    RESERVE_START, RESERVE_STEP_DOWN, RESERVE_STEP_UP, ReserveController, ReserveCounts,
-    ReserveEntry, ReserveKey, ReserveReport, UNMEASURED_RESERVE_FLOOR, reserve_floor,
+    CLEAN_FRAMES_PER_STEP_DOWN, FAST_CLEAN_FRAMES_PER_STEP_DOWN, GPU_MISS_EXCESS, GpuEndOutcome,
+    LEAD_WINDOW_FRAMES, Landing, MIN_FLOOR_SAMPLES, MISS_MEMORY, OSCILLATION_STEPS_UP,
+    PACED_CALL_SLACK, PACED_MARGIN_STEP_UP, PACED_RESERVE_MIN, PACED_RESERVE_START, PacePath,
+    PresentedOutcome, RESERVE_CEILING_CAP, RESERVE_FLOOR_GUARD, RESERVE_KEYS, RESERVE_START,
+    RESERVE_STEP_DOWN, RESERVE_STEP_UP, ReserveController, ReserveCounts, ReserveEntry, ReserveKey,
+    ReserveReport, Scheduled, UNMEASURED_RESERVE_FLOOR, reserve_floor,
 };
 pub use scheduler::{
     COVERED_INGEST_PERIOD, Decision, FrameScheduler, InputRule, LatchPoint, PacedFrame, Presented,

@@ -475,6 +475,7 @@ impl Present for HeadlessSurface {
             drawable_id: Some(drawable_id),
             gpu_cost: GpuCostSample::Unmeasured,
             gpu_newest: None,
+            gpu_done: crate::graphics::GpuDone::EMPTY,
         })
     }
 

@@ -8,7 +8,7 @@ pub mod gpu_completion;
 pub mod metal_layer;
 pub mod surface;
 
-pub use gpu_completion::GpuCostSample;
+pub use gpu_completion::{FrameGpuCost, GpuCostSample, GpuDone};
 pub use surface::{
     Configure, DeviceAccess, DrawablePresented, FRAME_LATENCY, Presentation, Submit, SurfaceError,
     SurfaceFrame, SurfaceOptions, WindowSurface,

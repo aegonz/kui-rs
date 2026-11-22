@@ -39,7 +39,7 @@ use wgpu::{
 };
 use winit::window::Window;
 
-use super::gpu_completion::{FrameGpuCost, GpuCompletion, GpuCostSample};
+use super::gpu_completion::{FrameGpuCost, GpuCompletion, GpuCostSample, GpuDone};
 use crate::app::pace_wait::PaceWait;
 
 /// What a frame draws onto: the acquired drawable's texture and the
@@ -74,6 +74,9 @@ pub struct Presentation {
     pub gpu_cost: GpuCostSample,
     /// The newest frame whose GPU sentinel finished, with its GPU time.
     pub gpu_newest: Option<FrameGpuCost>,
+    /// Every frame whose GPU sentinel the present found finished, oldest
+    /// first, with its GPU time (the newest is `gpu_newest`).
+    pub gpu_done: GpuDone,
 }
 
 /// A presented-time reading for one drawable.
@@ -581,6 +584,7 @@ impl WindowSurface {
             drawable_id,
             gpu_cost,
             gpu_newest: self.gpu_completion.newest_tagged(),
+            gpu_done: self.gpu_completion.done(),
         })
     }
 

@@ -123,6 +123,50 @@
 //! depth to [`ReserveController::observe`], and forgets the phase
 //! ([`ReserveController::forget_phase`]) when the floor moves.
 //!
+//! # The end-lead keys (ADR-050, 2026-11-21)
+//!
+//! The present call returns before the GPU is done, so a call lead m that
+//! is fixed serves one GPU cost (F-165). The pacer's default plan
+//! ([`crate::PacePlan::GpuEnd`]) takes the lead of each frame's call from
+//! the GPU time it predicts for it ([`crate::GpuTimes`]): m' = E + g_hat,
+//! held within the paced bounds above, so the frame's predicted GPU end
+//! lands E before its target. Its keys ([`ReserveController::follow_end_lead`])
+//! learn E, the margin past the predicted GPU time, and differ from the
+//! call-lead paced keys in these things; the rest (the phase, the lead
+//! window, the miss memory, the step down and its cadences, the cost miss
+//! and the stretch) is the same, in E:
+//! - **The key** also names the presentation path ([`PacePath`]): full
+//!   screen and windowed are other surfaces, and the offline proof found a
+//!   work path whose submits sit about 100 us later against the call needs
+//!   another E.
+//! - **The start.** E is anchored when the first frame is planned with a
+//!   prediction: E = [`PACED_RESERVE_START`] less that prediction, so that
+//!   frame's lead is the call-lead keys' start. A frame planned with no
+//!   prediction (fewer than [`crate::GPU_KNOWN_MIN`] G-times known), after
+//!   idle, or before the phase is learned (at the ceiling) is cold: it is
+//!   planned at that start (at the ceiling) and moves nothing. E is kept per
+//!   key, as m is.
+//! - **The bounds** are on the call: m' within [[`PACED_RESERVE_MIN`],
+//!   3/4 T]. A frame whose m' was held at a bound moves nothing (no clean
+//!   count, no step up, no miss remembered), so E does not wind up at a bound
+//!   it cannot move. E itself stays within [−T, 3/4 T].
+//! - **The step up** is [`PACED_MARGIN_STEP_UP`], added: 1.25 m has no
+//!   meaning for a negative E (the panel's was about −0.7 ms in the proof).
+//! - **The judge** compares GPU end leads, target − (submit + G-time): a
+//!   frame a refresh late whose GPU ended as early as a recent clean frame's
+//!   is the compositor's. A call that moves per frame makes the present-call
+//!   lead the wrong test: it would read a GPU-tail miss as the compositor's
+//!   and a frame planned later as E's.
+//! - **The GPU miss** ([`Landing::GpuMiss`]): a frame a refresh late whose
+//!   G-time ran more than [`GPU_MISS_EXCESS`] past its prediction, or whose
+//!   G-time was not known when it was read (the GPU was then still on it a
+//!   present after its own), is a GPU event, which the prediction follows:
+//!   it is counted and moves nothing, as a cost miss is.
+//!
+//! The call-lead keys stay for the other plans: [`crate::PacePlan::Call`]
+//! (today's form, and the measurement arms' fixed m) and
+//! [`crate::PacePlan::OneSided`] (the fallback, m' = m + max(0, g_hat − g_ref)).
+//!
 //! The latch path's start ([`RESERVE_START`]), ceiling
 //! ([`RESERVE_CEILING_CAP`]) and fixtures were learned under Immediate,
 //! which the owner's decision voids. They stay only for the old core's
@@ -135,7 +179,10 @@ use crate::lateness::LatenessHistogram;
 use crate::presented_join::refreshes_after_target;
 
 /// Keys one controller keeps. A new key past them replaces the oldest.
-pub const RESERVE_KEYS: usize = 4;
+///
+/// Eight: three displays, each windowed and in full screen, with room to
+/// spare (ADR-050 puts the presentation path in the key).
+pub const RESERVE_KEYS: usize = 8;
 
 /// The start value on a display with no fixture, capped at the ceiling.
 pub const RESERVE_START: Duration = Duration::from_millis(4);
@@ -241,6 +288,24 @@ pub const PACED_RESERVE_MIN: Duration = Duration::from_micros(500);
 /// late at the p99.
 pub const PACED_CALL_SLACK: Duration = Duration::from_micros(250);
 
+/// An end-lead key's step up of E, added.
+///
+/// About the width of the edge the offline proof found between landing and
+/// missing (one 100 us bin of the GPU end lead on the panel and the DELL;
+/// f165-proof.md section 1), and under the prediction's p99 error (94 to
+/// 172 us). Today's call-lead step, max(m + 0.25 ms, 1.25 m), is 275 us at
+/// the DELL's m and has no meaning for a negative E.
+pub const PACED_MARGIN_STEP_UP: Duration = Duration::from_micros(100);
+
+/// How far past its prediction a frame's G-time may run and its miss still
+/// be E's. Later, the miss is the GPU's ([`Landing::GpuMiss`]).
+///
+/// About twice the prediction's p99.9 error on plan 2's frames of every
+/// display (248, 141 and 188 us on the panel, the DELL and the LG;
+/// f165-proof.md section 2), and under the 9 ms frames of plan 3's GPU
+/// event on the panel.
+pub const GPU_MISS_EXCESS: Duration = Duration::from_micros(500);
+
 const fn nanos(duration: Duration) -> u64 {
     let ns = duration.as_nanos();
     if ns > u64::MAX as u128 {
@@ -274,14 +339,68 @@ const fn duration_of(ns: i64) -> Duration {
     }
 }
 
-/// What a reserve is kept for: the display a window is on and its
-/// surface's frame latency.
+/// What a reserve is kept for: the display a window is on, its surface's
+/// frame latency and the path its frames take there.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ReserveKey {
     /// The display's system id (`CGDirectDisplayID`); 0 when unknown.
     pub display: u32,
     /// The surface's desired maximum frame latency; 0 when unknown.
     pub frame_latency: u32,
+    /// The presentation and work path (the latch path's keys: the
+    /// default).
+    pub path: PacePath,
+}
+
+/// The path a window's frames take to the glass, past the display: an
+/// end-lead key's E is kept per path (ADR-050).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PacePath {
+    /// The window is in full screen (its own space), not on the desktop.
+    pub full_screen: bool,
+    /// The host's work path: 0 for the frame thread at user-interactive
+    /// QoS, the only one today; another path (a work interval, F-95) takes
+    /// another id.
+    pub work: u8,
+}
+
+impl PacePath {
+    /// A window on the desktop, on the frame thread's own work path: the
+    /// latch path's and the call-lead keys' path.
+    pub const WINDOWED: Self = Self {
+        full_screen: false,
+        work: 0,
+    };
+}
+
+/// A frame as the pacer planned it and measured its GPU end, for an
+/// end-lead key's judge (ADR-050). A call-lead key ignores it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuEndOutcome {
+    /// The margin E it was planned with (0 when it was planned with none).
+    pub margin_ns: i64,
+    /// Its call lead was held at a bound, or it was planned cold or with no
+    /// E: it moves nothing.
+    pub held: bool,
+    /// The G-time it was planned with, ns (0 for none).
+    pub predicted_ns: u64,
+    /// Its measured GPU end (its submit's return plus its G-time, on the
+    /// stamp clock) and G-time, ns; `None` when they were not known at its
+    /// reading.
+    pub measured: Option<(u64, u64)>,
+}
+
+/// A frame's plan from [`ReserveController::schedule`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scheduled {
+    /// The call lead m': the present call goes at target − m'.
+    pub lead_ns: i64,
+    /// The margin E an end-lead key planned the lead with; `None` on a
+    /// call-lead key, and on an end-lead key before E is anchored.
+    pub margin_ns: Option<i64>,
+    /// An end-lead key's lead was held at a bound, or the frame was planned
+    /// cold: it moves nothing. Always `false` on a call-lead key.
+    pub held: bool,
 }
 
 /// One frame joined with its drawable's presented reading. Stamps are
@@ -302,6 +421,9 @@ pub struct PresentedOutcome {
     pub present_returned_ns: u64,
     /// The display's native period T.
     pub period_ns: u64,
+    /// An end-lead key's frame: its plan and its GPU end; `None` on the
+    /// other keys.
+    pub gpu_end: Option<GpuEndOutcome>,
 }
 
 /// How [`ReserveController::observe`] read one outcome.
@@ -321,8 +443,13 @@ pub enum Landing {
     /// It missed by two or more refreshes (a depth stretch).
     Stretch,
     /// It missed by one refresh with its present call back no later than a
-    /// recent clean frame's, or the ceiling before V(k+1).
+    /// recent clean frame's, or the ceiling before V(k+1) (on an end-lead
+    /// key: with its GPU end no later than a recent clean frame's).
     CompositorMiss,
+    /// On an end-lead key, it missed by one refresh with its G-time more
+    /// than [`GPU_MISS_EXCESS`] past its prediction, or not known at its
+    /// reading.
+    GpuMiss,
 }
 
 /// What one key's reserve did since the controller first took the key.
@@ -345,6 +472,11 @@ pub struct ReserveCounts {
     pub stretch_frames: u64,
     /// Frames a refresh late that the display, not m, missed.
     pub compositor_misses: u64,
+    /// End-lead keys: frames a refresh late that the GPU, not E, missed.
+    pub gpu_misses: u64,
+    /// End-lead keys: frames read whose call lead was held at a bound, or
+    /// planned cold (they move nothing).
+    pub frames_held: u64,
 }
 
 /// One key's reserve.
@@ -354,8 +486,14 @@ pub struct ReserveEntry {
     /// A paced key's (signed m, its own bounds and cost-miss test; see
     /// the module docs), or the latch path's.
     paced: bool,
+    /// An end-lead key's (a paced key whose `reserve_ns` is E; see the
+    /// module docs).
+    end_lead: bool,
+    /// An end-lead key's E was set from a first prediction.
+    anchored: bool,
     /// A paced key's least m ([`PACED_RESERVE_MIN`]).
     min_ns: i64,
+    /// m, or an end-lead key's E.
     reserve_ns: i64,
     ceiling_ns: i64,
     fixture_ns: u64,
@@ -411,10 +549,20 @@ impl ReserveEntry {
         entry
     }
 
+    /// A new end-lead key's entry: E is anchored by the first frame planned
+    /// with a prediction ([`ReserveController::schedule`]).
+    fn end_lead(key: ReserveKey, period_ns: u64) -> Self {
+        let mut entry = Self::paced(key, period_ns);
+        entry.end_lead = true;
+        entry
+    }
+
     fn blank(key: ReserveKey, period_ns: u64, fixture_ns: u64, paced: bool) -> Self {
         Self {
             key,
             paced,
+            end_lead: false,
+            anchored: false,
             min_ns: signed_nanos(PACED_RESERVE_MIN),
             reserve_ns: 0,
             ceiling_ns: ceiling_ns(period_ns, fixture_ns, paced),
@@ -437,13 +585,25 @@ impl ReserveEntry {
     }
 
     /// The lowest m: the frame-start floor on the latch path, the key's
-    /// minimum on a paced key (see the module docs).
+    /// minimum on a paced key (see the module docs); an end-lead key's
+    /// lowest E, −T.
     fn lower_bound(&self, floor_ns: u64) -> i64 {
-        if self.paced {
+        if self.end_lead {
+            -signed(self.period_ns)
+        } else if self.paced {
             self.min_ns
         } else {
             signed(floor_ns)
         }
+    }
+
+    /// A call lead within the paced bounds [min, ceiling] (the ceiling wins
+    /// over a minimum above it), and whether a bound held it.
+    fn within_call_bounds(&self, want: i64) -> (i64, bool) {
+        let lead = want
+            .max(self.min_ns.min(self.ceiling_ns))
+            .min(self.ceiling_ns);
+        (lead, lead != want)
     }
 
     /// `m` within [lower bound, ceiling]; the ceiling wins over a lower
@@ -542,11 +702,7 @@ impl ReserveEntry {
     /// 120th before the key's first reserve miss) steps m down, never below
     /// the floor, and never to a remembered miss's reserve.
     fn clean(&mut self, floor_ns: u64, presented_ns: u64) {
-        if self.miss_ns.is_some()
-            && presented_ns.saturating_sub(self.miss_at_ns) >= nanos(MISS_MEMORY)
-        {
-            self.miss_ns = None;
-        }
+        self.expire_miss(presented_ns);
         self.clean_run += 1;
         let run = if self.counts.reserve_misses == 0 {
             FAST_CLEAN_FRAMES_PER_STEP_DOWN
@@ -572,6 +728,16 @@ impl ReserveEntry {
         }
     }
 
+    /// Forget the remembered miss once [`MISS_MEMORY`] has passed by
+    /// `presented_ns`.
+    const fn expire_miss(&mut self, presented_ns: u64) {
+        if self.miss_ns.is_some()
+            && presented_ns.saturating_sub(self.miss_at_ns) >= nanos(MISS_MEMORY)
+        {
+            self.miss_ns = None;
+        }
+    }
+
     /// A reserve miss of a frame scheduled with `frame_reserve_ns`, shown
     /// at `presented_ns`: m steps up at once, unless the frame was
     /// scheduled before the m in force (its miss was answered already) or
@@ -585,10 +751,14 @@ impl ReserveEntry {
         let m = self.reserve_ns;
         self.miss_ns = Some(frame_reserve_ns.max(m));
         self.miss_at_ns = presented_ns;
-        // At least 0.25 ms, and a quarter of a positive m.
-        let up = m
-            .saturating_add(signed_nanos(RESERVE_STEP_UP).max(m / 4))
-            .min(self.ceiling_ns);
+        // An end-lead key's E steps by a fixed amount; m by at least
+        // 0.25 ms, and a quarter of a positive m.
+        let step = if self.end_lead {
+            signed_nanos(PACED_MARGIN_STEP_UP)
+        } else {
+            signed_nanos(RESERVE_STEP_UP).max(m / 4)
+        };
+        let up = m.saturating_add(step).min(self.ceiling_ns);
         if up <= m {
             return;
         }
@@ -602,8 +772,10 @@ impl ReserveEntry {
         self.recent_steps_up[0] = presented_ns;
     }
 
-    /// One late frame read with `lateness` refreshes (1 or more).
-    fn late(&mut self, outcome: &PresentedOutcome, lateness: i64, lead: i64) -> Landing {
+    /// One late frame read with `lateness` refreshes (1 or more); `lead`
+    /// is its present-call lead, or on an end-lead key its GPU end lead
+    /// (`None` when its GPU end is not known).
+    fn late(&mut self, outcome: &PresentedOutcome, lateness: i64, lead: Option<i64>) -> Landing {
         let slack = if self.paced {
             nanos(PACED_CALL_SLACK)
         } else {
@@ -621,11 +793,40 @@ impl ReserveEntry {
         if frame_reserve_ns.saturating_add(SAME_RESERVE_NS) >= self.ceiling_ns {
             self.forget_phase();
         }
-        if lead >= self.recent_clean_lead().min(self.ceiling_ns) {
+        if self.end_lead {
+            return self.late_end_lead(outcome, lead);
+        }
+        if lead.is_none_or(|lead| lead >= self.recent_clean_lead().min(self.ceiling_ns)) {
             self.counts.compositor_misses += 1;
             return Landing::CompositorMiss;
         }
         self.reserve_miss(frame_reserve_ns, outcome.presented_ns);
+        Landing::ReserveMiss
+    }
+
+    /// An end-lead key's frame one refresh late, its call in time: the
+    /// GPU's, the compositor's, or E's (see the module docs). `lead` is its
+    /// GPU end lead, `None` when its G-time was not known at its reading.
+    fn late_end_lead(&mut self, outcome: &PresentedOutcome, lead: Option<i64>) -> Landing {
+        let gpu = outcome.gpu_end.unwrap_or_default();
+        let overran = gpu
+            .measured
+            .is_none_or(|(_, g)| g > gpu.predicted_ns.saturating_add(nanos(GPU_MISS_EXCESS)));
+        let Some(lead) = lead.filter(|_| !overran) else {
+            self.counts.gpu_misses += 1;
+            return Landing::GpuMiss;
+        };
+        if lead >= self.recent_clean_lead().min(self.ceiling_ns) {
+            self.counts.compositor_misses += 1;
+            return Landing::CompositorMiss;
+        }
+        if gpu.held {
+            // E's miss, but its lead was not E's: counted, E stays.
+            self.counts.reserve_misses += 1;
+            self.clean_run = 0;
+            return Landing::ReserveMiss;
+        }
+        self.reserve_miss(gpu.margin_ns, outcome.presented_ns);
         Landing::ReserveMiss
     }
 
@@ -789,7 +990,7 @@ impl ReserveController {
         let period_ns = nanos(period);
         let floor_ns = self.floor_ns;
         let new = |key| ReserveEntry::new(key, period_ns, fixture.map_or(0, nanos), floor_ns);
-        self.take_key(key, false, period_ns, new).reserve()
+        self.take_key(key, (false, false), period_ns, new).reserve()
     }
 
     /// The window's pacer is on `key`, at native period `period`
@@ -797,10 +998,88 @@ impl ReserveController {
     /// [`PACED_RESERVE_START`]. Restarts the key's learning. Returns its m.
     pub fn follow_paced(&mut self, key: ReserveKey, period: Duration) -> i64 {
         let period_ns = nanos(period);
-        self.take_key(key, true, period_ns, |key| {
+        self.take_key(key, (true, false), period_ns, |key| {
             ReserveEntry::paced(key, period_ns)
         })
         .reserve_ns
+    }
+
+    /// The window's pacer plans from the GPU's end on `key`, at native
+    /// period `period` ([`crate::PacePlan::GpuEnd`]): take its end-lead
+    /// entry, or a new one whose E the first frame planned with a
+    /// prediction anchors. Restarts the key's learning; E stays. Returns
+    /// whether E is anchored.
+    pub fn follow_end_lead(&mut self, key: ReserveKey, period: Duration) -> bool {
+        let period_ns = nanos(period);
+        self.take_key(key, (true, true), period_ns, |key| {
+            ReserveEntry::end_lead(key, period_ns)
+        })
+        .anchored
+    }
+
+    /// The current key's plan for a frame predicted to take `g_ns` on the
+    /// GPU (`None`: no prediction), `cold` when it is planned after idle.
+    /// `None` before the first follow.
+    /// - A call-lead key's lead is `fixed` (a measurement arm's m) or else
+    ///   its m once its phase is learned and its ceiling before; it holds
+    ///   nothing, and ignores `g_ns` and `cold`.
+    /// - An end-lead key's ([`Self::follow_end_lead`]) is its ceiling before
+    ///   the phase is learned; [`PACED_RESERVE_START`] within the bounds
+    ///   with no prediction or `cold`; else E + `g_ns` within the bounds,
+    ///   E being `fixed` (a measurement arm's) or the key's own, which its
+    ///   first such frame anchors at [`PACED_RESERVE_START`] less `g_ns`.
+    ///   The ceiling and the start are held (they move nothing), as is a
+    ///   lead a bound held.
+    pub fn schedule(
+        &mut self,
+        g_ns: Option<u64>,
+        cold: bool,
+        fixed: Option<i64>,
+    ) -> Option<Scheduled> {
+        let entry = self.entries[self.current?].as_mut()?;
+        if !entry.end_lead {
+            let lead_ns = match fixed {
+                Some(m) => m,
+                None if entry.learned => entry.reserve_ns,
+                None => entry.ceiling_ns,
+            };
+            return Some(Scheduled {
+                lead_ns,
+                margin_ns: None,
+                held: false,
+            });
+        }
+        let start = signed_nanos(PACED_RESERVE_START);
+        let warm = g_ns.filter(|_| entry.learned && !cold);
+        let Some(g) = warm else {
+            let lead_ns = if entry.learned {
+                entry.within_call_bounds(start).0
+            } else {
+                entry.ceiling_ns
+            };
+            return Some(Scheduled {
+                lead_ns,
+                margin_ns: fixed.or(entry.anchored.then_some(entry.reserve_ns)),
+                held: true,
+            });
+        };
+        if !entry.anchored {
+            entry.anchored = true;
+            entry.reserve_ns = entry.bounded(start.saturating_sub(signed(g)), 0);
+        }
+        let margin = fixed.unwrap_or(entry.reserve_ns);
+        let (lead_ns, held) = entry.within_call_bounds(margin.saturating_add(signed(g)));
+        Some(Scheduled {
+            lead_ns,
+            margin_ns: Some(margin),
+            held,
+        })
+    }
+
+    /// The current key's ceiling (3/4 T on a paced key), signed; `None`
+    /// before the first follow.
+    pub fn ceiling_ns(&self) -> Option<i64> {
+        self.entries[self.current?].map(|entry| entry.ceiling_ns)
     }
 
     /// Test only: set the current paced key's least m (signed), to drive
@@ -812,13 +1091,13 @@ impl ReserveController {
         }
     }
 
-    /// Make `key` current: its entry of the same kind with its learning
-    /// restarted, or `new(key)` in place of another kind's entry for it, or
-    /// else of the oldest.
+    /// Make `key` current: its entry of the same kind (`(paced, end_lead)`)
+    /// with its learning restarted, or `new(key)` in place of another kind's
+    /// entry for it, or else of the oldest.
     fn take_key(
         &mut self,
         key: ReserveKey,
-        paced: bool,
+        (paced, end_lead): (bool, bool),
         period_ns: u64,
         new: impl FnOnce(ReserveKey) -> ReserveEntry,
     ) -> ReserveEntry {
@@ -830,6 +1109,7 @@ impl ReserveController {
         if let Some(index) = found
             && let Some(entry) = self.entries[index].as_mut()
             && entry.paced == paced
+            && entry.end_lead == end_lead
         {
             self.current = Some(index);
             entry.set_period(period_ns, floor_ns);
@@ -862,7 +1142,8 @@ impl ReserveController {
             .is_some_and(|entry| entry.learned)
     }
 
-    /// The current key's m in ns, signed.
+    /// The current key's m in ns, signed; on an end-lead key its E, which
+    /// may be negative (ADR-050).
     pub fn reserve_ns(&self) -> Option<i64> {
         self.current
             .and_then(|index| self.entries[index].map(|entry| entry.reserve_ns))
@@ -911,15 +1192,34 @@ impl ReserveController {
             return Landing::Off;
         };
         entry.set_period(outcome.period_ns, floor_ns);
-        if entry.reserve_ns >= entry.ceiling_ns {
-            entry.counts.frames_at_ceiling += 1;
-        }
+        let target = signed(outcome.target_ns);
+        let call_lead = target - signed(outcome.deadline_ns);
+        // An end-lead key's frame planned without its plan is held.
+        let held = entry.end_lead && outcome.gpu_end.is_none_or(|gpu| gpu.held);
+        let at_ceiling = if entry.end_lead {
+            call_lead >= entry.ceiling_ns
+        } else {
+            entry.reserve_ns >= entry.ceiling_ns
+        };
+        entry.counts.frames_at_ceiling += u64::from(at_ceiling);
+        entry.counts.frames_held += u64::from(held);
         let lateness = entry.lateness(outcome, refreshes.saturating_sub(depth));
         entry.learned |= entry.phase_ns.is_some();
-        let lead = signed(outcome.target_ns) - signed(outcome.present_returned_ns);
+        let lead = if entry.end_lead {
+            outcome
+                .gpu_end
+                .and_then(|gpu| gpu.measured)
+                .map(|(end_ns, _)| target - signed(end_ns))
+        } else {
+            Some(target - signed(outcome.present_returned_ns))
+        };
         if lateness <= 0 {
-            entry.clean(floor_ns, outcome.presented_ns);
-            entry.note_lead(Some(lead));
+            if held {
+                entry.expire_miss(outcome.presented_ns);
+            } else {
+                entry.clean(floor_ns, outcome.presented_ns);
+            }
+            entry.note_lead(lead);
             return Landing::Clean;
         }
         let landing = entry.late(outcome, lateness, lead);
@@ -931,7 +1231,9 @@ impl ReserveController {
 
     /// The m the scheduler is to use on the current key: its m once the
     /// key's phase is learned, its ceiling before (see the module docs);
-    /// `None` before the first [`Self::follow`].
+    /// `None` before the first [`Self::follow`]. On an end-lead key it is
+    /// E, not a call lead: the pacer plans that key's call lead with
+    /// [`Self::schedule`].
     pub fn reserve_to_schedule(&self) -> Option<Duration> {
         self.reserve_to_schedule_ns().map(duration_of)
     }
@@ -1024,6 +1326,7 @@ mod tests {
     const PANEL: ReserveKey = ReserveKey {
         display: 1,
         frame_latency: 1,
+        path: PacePath::WINDOWED,
     };
 
     /// Frame `k` on a display of period `period` scheduled with reserve
@@ -1038,6 +1341,7 @@ mod tests {
             deadline_ns: target - m,
             present_returned_ns: target - lead,
             period_ns: period,
+            gpu_end: None,
         }
     }
 
@@ -1100,6 +1404,7 @@ mod tests {
             deadline_ns: deadline,
             present_returned_ns: deadline.saturating_add_signed(after),
             period_ns: T75,
+            gpu_end: None,
         }
     }
 
@@ -1115,10 +1420,12 @@ mod tests {
         const DELL: ReserveKey = ReserveKey {
             display: 2,
             frame_latency: 2,
+            path: PacePath::WINDOWED,
         };
         const LG: ReserveKey = ReserveKey {
             display: 3,
             frame_latency: 1,
+            path: PacePath::WINDOWED,
         };
         let start = signed_nanos(PACED_RESERVE_START);
         let min = signed_nanos(PACED_RESERVE_MIN);
@@ -1483,17 +1790,19 @@ mod tests {
 
     /// Each (display, frame latency) keeps its own m; a key the window
     /// comes back to resumes the m it learned there, with its learning
-    /// restarted. A fifth key replaces the oldest.
+    /// restarted. A ninth key replaces the oldest.
     #[test]
     fn each_display_and_latency_keeps_its_own_reserve() {
         let t = Duration::from_nanos(T120);
         let latency_2 = ReserveKey {
             display: 1,
             frame_latency: 2,
+            path: PacePath::WINDOWED,
         };
         let other_display = ReserveKey {
             display: 2,
             frame_latency: 1,
+            path: PacePath::WINDOWED,
         };
         let mut controller = panel();
         clean_frames(&mut controller, 0, FAST);
@@ -1510,23 +1819,15 @@ mod tests {
         assert_eq!(report.current, Some(latency_2));
         assert_eq!(report.entries.iter().flatten().count(), 3);
 
-        // A fifth key replaces the oldest, the panel's.
-        controller.follow(
-            ReserveKey {
-                display: 3,
+        // A ninth key replaces the oldest, the panel's.
+        for display in 3..=8 {
+            let key = ReserveKey {
+                display,
                 frame_latency: 1,
-            },
-            t,
-            None,
-        );
-        controller.follow(
-            ReserveKey {
-                display: 4,
-                frame_latency: 1,
-            },
-            t,
-            None,
-        );
+                path: PacePath::WINDOWED,
+            };
+            controller.follow(key, t, None);
+        }
         assert_eq!(controller.follow(PANEL, t, None), ms(4), "a new entry");
         assert_eq!(
             controller.follow(other_display, t, None),
@@ -1544,6 +1845,7 @@ mod tests {
         let other = ReserveKey {
             display: 2,
             frame_latency: 1,
+            path: PacePath::WINDOWED,
         };
         let mut controller = panel();
         let k = clean_frames(&mut controller, 0, FAST - 20);
@@ -1648,6 +1950,7 @@ mod tests {
                 deadline_ns: target - m,
                 present_returned_ns: target - lead,
                 period_ns: display.period,
+                gpu_end: None,
             };
             let estimate = depth.estimate();
             depth.sample(refreshes as i64);
@@ -1818,6 +2121,7 @@ mod tests {
                     deadline_ns: target - m,
                     present_returned_ns: target.saturating_add_signed(-lead),
                     period_ns: period,
+                    gpu_end: None,
                 };
                 controller.observe(&outcome, estimate);
                 in_flight[k % 2] = nanos(controller.reserve_to_schedule().expect("a key"));
@@ -1878,6 +2182,7 @@ mod tests {
             deadline_ns: target - m,
             present_returned_ns: target.saturating_sub(lead_us * US),
             period_ns: LINK,
+            gpu_end: None,
         }
     }
 
@@ -2033,6 +2338,7 @@ mod tests {
             deadline_ns: target - m,
             present_returned_ns: target - lead,
             period_ns: period,
+            gpu_end: None,
         }
     }
 
@@ -2357,5 +2663,317 @@ mod tests {
             reserve_floor(&latch, &LatenessHistogram::EMPTY, true),
             us(80 + 250)
         );
+    }
+
+    /// The panel's key on the GPU-end plan.
+    const PANEL_END: ReserveKey = PANEL;
+
+    /// An end-lead frame `k` at 120 Hz planned as `plan` with the GPU time
+    /// `predicted`: its call at target − lead, its submit 100 us before the
+    /// call, its GPU taking `gpu` (`None`: not known at its reading), shown
+    /// `refreshes` after its target.
+    fn gpu_frame(
+        k: u64,
+        plan: Scheduled,
+        predicted: u64,
+        gpu: Option<u64>,
+        refreshes: u64,
+    ) -> PresentedOutcome {
+        let target = BASE + k * T120;
+        let call = target.saturating_add_signed(-plan.lead_ns);
+        let submitted = call - 100 * US;
+        PresentedOutcome {
+            presented_ns: target + refreshes * T120 + 20 * US,
+            exact: true,
+            target_ns: target,
+            deadline_ns: call,
+            present_returned_ns: call + 20 * US,
+            period_ns: T120,
+            gpu_end: Some(GpuEndOutcome {
+                margin_ns: plan.margin_ns.unwrap_or(0),
+                held: plan.held || plan.margin_ns.is_none(),
+                predicted_ns: predicted,
+                measured: gpu.map(|gpu| (submitted + gpu, gpu)),
+            }),
+        }
+    }
+
+    /// A controller on the panel's end-lead key with its phase learned (one
+    /// clean frame at the ceiling) and E anchored by a 1.4 ms prediction:
+    /// E = 1.5 − 1.4 ms = 100 us. Returns it and the next frame index.
+    fn end_lead_panel() -> (ReserveController, u64) {
+        let mut controller = ReserveController::new();
+        assert!(!controller.follow_end_lead(PANEL_END, Duration::from_nanos(T120)));
+        let ceiling = signed(T120 * 3 / 4);
+        let first = controller.schedule(Some(1_400 * US), false, None);
+        assert_eq!(
+            first,
+            Some(Scheduled {
+                lead_ns: ceiling,
+                margin_ns: None,
+                held: true,
+            }),
+            "the ceiling until the phase is learned"
+        );
+        let first = first.expect("a plan");
+        let landing = controller.observe(&gpu_frame(0, first, 0, Some(1_400 * US), 0), Some(0));
+        assert_eq!(landing, Landing::Clean);
+        assert!(controller.learned());
+        let warm = controller.schedule(Some(1_400 * US), false, None);
+        assert_eq!(
+            warm,
+            Some(Scheduled {
+                lead_ns: signed(1_500 * US),
+                margin_ns: Some(signed(100 * US)),
+                held: false,
+            })
+        );
+        (controller, 1)
+    }
+
+    /// `n` clean end-lead frames from frame `k`, each predicted and taking
+    /// `gpu` on the GPU: returns the next frame index.
+    fn clean_gpu_frames(controller: &mut ReserveController, k: u64, n: u64, gpu: u64) -> u64 {
+        for i in 0..n {
+            let plan = controller.schedule(Some(gpu), false, None).expect("a key");
+            let landing = controller.observe(&gpu_frame(k + i, plan, gpu, Some(gpu), 0), Some(0));
+            assert_eq!(landing, Landing::Clean);
+        }
+        k + n
+    }
+
+    /// An end-lead key (ADR-050): E is anchored by the first frame planned
+    /// from a prediction, at the 1.5 ms start less it; a frame with no
+    /// prediction, or cold, is planned at the start and held; the call lead
+    /// is E + g_hat within [0.5 ms, 3/4 T], held at a bound; a fixed E (a
+    /// measurement arm) replaces the key's own in the plan; and following
+    /// the key again keeps E.
+    #[test]
+    fn an_end_lead_key_plans_e_plus_the_predicted_gpu_time() {
+        let mut controller = ReserveController::new();
+        controller.follow_end_lead(PANEL_END, Duration::from_nanos(T120));
+        let first = controller.schedule(None, false, None).expect("the ceiling");
+        controller.observe(&gpu_frame(0, first, 0, None, 0), Some(0));
+        let start = signed_nanos(PACED_RESERVE_START);
+        let cold = Scheduled {
+            lead_ns: start,
+            margin_ns: None,
+            held: true,
+        };
+        assert_eq!(controller.schedule(None, false, None), Some(cold));
+        assert_eq!(
+            controller.schedule(Some(1_400 * US), true, None),
+            Some(cold)
+        );
+        let plan = |c: &mut ReserveController, g_us: u64, fixed: Option<i64>| {
+            let plan = c.schedule(Some(g_us * US), false, fixed).expect("a key");
+            (
+                plan.lead_ns / 1_000,
+                plan.margin_ns.map(|e| e / 1_000),
+                plan.held,
+            )
+        };
+        assert_eq!(
+            plan(&mut controller, 1_400, None),
+            (1_500, Some(100), false)
+        );
+        assert_eq!(
+            plan(&mut controller, 1_800, None),
+            (1_900, Some(100), false)
+        );
+        assert_eq!(
+            plan(&mut controller, 200, None),
+            (500, Some(100), true),
+            "the minimum"
+        );
+        assert_eq!(
+            plan(&mut controller, 7_000, None),
+            (6_249, Some(100), true),
+            "3/4 T"
+        );
+        assert_eq!(
+            plan(&mut controller, 1_400, Some(-700_000)),
+            (700, Some(-700), false),
+            "a fixed E"
+        );
+        assert_eq!(
+            controller
+                .schedule(None, true, None)
+                .map(|plan| plan.margin_ns),
+            Some(Some(signed(100 * US))),
+            "cold, with E anchored"
+        );
+        assert!(controller.follow_end_lead(PANEL_END, Duration::from_nanos(T120)));
+        assert_eq!(controller.reserve_ns(), Some(signed(100 * US)));
+    }
+
+    /// E steps down 50 us a 120 clean frames, through zero, and a miss
+    /// judged on the GPU end steps it up 100 us, added (not max(0.25 ms,
+    /// E/4), which means nothing for a negative E); a frame planned with
+    /// the E before that step, still in flight, is counted and steps
+    /// nothing.
+    #[test]
+    fn e_steps_up_by_an_added_100_us() {
+        let (mut controller, k) = end_lead_panel();
+        let k = clean_gpu_frames(&mut controller, k, 16 * FAST, 1_400 * US);
+        assert_eq!(controller.reserve_ns(), Some(-signed(700 * US)));
+        let plan = controller
+            .schedule(Some(1_400 * US), false, None)
+            .expect("a key");
+        assert_eq!(plan.lead_ns, signed(700 * US));
+        // Its GPU ran 200 us past the prediction: it ended later than any
+        // clean frame's, so the miss is E's.
+        let late = gpu_frame(k, plan, 1_400 * US, Some(1_600 * US), 1);
+        assert_eq!(controller.observe(&late, Some(0)), Landing::ReserveMiss);
+        assert_eq!(controller.reserve_ns(), Some(-signed(600 * US)));
+        let in_flight = gpu_frame(k + 1, plan, 1_400 * US, Some(1_600 * US), 1);
+        assert_eq!(
+            controller.observe(&in_flight, Some(0)),
+            Landing::ReserveMiss
+        );
+        assert_eq!(controller.reserve_ns(), Some(-signed(600 * US)));
+        let counts = counts(&controller);
+        assert_eq!(
+            (counts.steps_down, counts.steps_up, counts.reserve_misses),
+            (16, 1, 2)
+        );
+    }
+
+    /// A frame whose call lead a bound held moves nothing: no clean count
+    /// (E does not wind down at the minimum it cannot go below) and no step
+    /// up (nor at the ceiling); its miss is counted.
+    #[test]
+    fn a_held_lead_moves_nothing() {
+        let (mut controller, mut k) = end_lead_panel();
+        // A 0.2 ms GPU time puts E + g_hat under the 0.5 ms minimum.
+        for _ in 0..2 * FAST {
+            let plan = controller
+                .schedule(Some(200 * US), false, None)
+                .expect("a key");
+            assert!(plan.held);
+            let frame = gpu_frame(k, plan, 200 * US, Some(200 * US), 0);
+            assert_eq!(controller.observe(&frame, Some(0)), Landing::Clean);
+            k += 1;
+        }
+        assert_eq!(controller.reserve_ns(), Some(signed(100 * US)));
+        let plan = controller
+            .schedule(Some(200 * US), false, None)
+            .expect("a key");
+        let late = gpu_frame(k, plan, 200 * US, Some(600 * US), 1);
+        assert_eq!(controller.observe(&late, Some(0)), Landing::ReserveMiss);
+        assert_eq!(controller.reserve_ns(), Some(signed(100 * US)));
+        let counts = counts(&controller);
+        assert_eq!(
+            (counts.steps_down, counts.steps_up, counts.reserve_misses),
+            (0, 0, 1)
+        );
+        assert_eq!(
+            counts.frames_held,
+            2 * FAST + 2,
+            "and the first, at the ceiling"
+        );
+        let entry = controller.report().entries[0].expect("the panel's entry");
+        assert_eq!(entry.miss_level(), None, "no miss remembered");
+    }
+
+    /// A late frame whose G-time ran more than 0.5 ms past its prediction,
+    /// or was not known at its reading, is the GPU's: counted, and E does
+    /// not move. 0.4 ms past it is E's (the positive control).
+    #[test]
+    fn a_gpu_overrun_or_an_unknown_gpu_time_is_the_gpus() {
+        let (mut controller, k) = end_lead_panel();
+        let k = clean_gpu_frames(&mut controller, k, 10, 1_400 * US);
+        let plan = controller
+            .schedule(Some(1_400 * US), false, None)
+            .expect("a key");
+        let e = controller.reserve_ns();
+        let overran = gpu_frame(k, plan, 1_400 * US, Some(1_901 * US), 1);
+        assert_eq!(controller.observe(&overran, Some(0)), Landing::GpuMiss);
+        let unknown = gpu_frame(k + 1, plan, 1_400 * US, None, 1);
+        assert_eq!(controller.observe(&unknown, Some(0)), Landing::GpuMiss);
+        assert_eq!(controller.reserve_ns(), e);
+        assert_eq!(counts(&controller).gpu_misses, 2);
+        let within = gpu_frame(k + 2, plan, 1_400 * US, Some(1_800 * US), 1);
+        assert_eq!(controller.observe(&within, Some(0)), Landing::ReserveMiss);
+        assert_ne!(controller.reserve_ns(), e);
+    }
+
+    /// The end-lead judge compares GPU ends, where the call-lead judge
+    /// compares present calls. Clean frames call 1.5 ms early and their GPU
+    /// ends 0.2 ms early. A frame planned 0.5 ms later from a GPU time
+    /// 0.5 ms shorter ends as early: a refresh late, it is the
+    /// compositor's, where the call-lead judge reads a reserve miss. A
+    /// frame called as early whose GPU ran 0.3 ms longer ends later: it is
+    /// E's, where the call-lead judge reads the compositor's.
+    #[test]
+    fn the_end_lead_judge_reads_the_gpu_end() {
+        let at = |lead_us: i64, margin_us: i64| Scheduled {
+            lead_ns: lead_us * 1_000,
+            margin_ns: Some(margin_us * 1_000),
+            held: false,
+        };
+        let later_call = |k| gpu_frame(k, at(1_000, 100), 900 * US, Some(900 * US), 1);
+        let longer_gpu = |k| gpu_frame(k, at(1_500, 100), 1_400 * US, Some(1_700 * US), 1);
+
+        let (mut end_lead, k) = end_lead_panel();
+        let k = clean_gpu_frames(&mut end_lead, k, 10, 1_400 * US);
+        assert_eq!(
+            end_lead.observe(&later_call(k), Some(0)),
+            Landing::CompositorMiss
+        );
+        assert_eq!(
+            end_lead.observe(&longer_gpu(k + 1), Some(0)),
+            Landing::ReserveMiss
+        );
+
+        let mut call_lead = ReserveController::new();
+        call_lead.follow_paced(PANEL, Duration::from_nanos(T120));
+        for i in 0..10 {
+            let clean = gpu_frame(i, at(1_500, 0), 1_400 * US, Some(1_400 * US), 0);
+            assert_eq!(call_lead.observe(&clean, Some(0)), Landing::Clean);
+        }
+        assert_eq!(
+            call_lead.observe(&later_call(10), Some(0)),
+            Landing::ReserveMiss
+        );
+        assert_eq!(
+            call_lead.observe(&longer_gpu(11), Some(0)),
+            Landing::CompositorMiss
+        );
+    }
+
+    /// Each path keeps its own E (full screen is another surface), and a
+    /// call-lead key and an end-lead key for the same key replace each
+    /// other.
+    #[test]
+    fn each_path_and_kind_keeps_its_own_lead() {
+        let (mut controller, k) = end_lead_panel();
+        clean_gpu_frames(&mut controller, k, 2 * FAST, 1_400 * US);
+        assert_eq!(controller.reserve_ns(), Some(0));
+        let full_screen = ReserveKey {
+            path: PacePath {
+                full_screen: true,
+                ..PacePath::WINDOWED
+            },
+            ..PANEL_END
+        };
+        let period = Duration::from_nanos(T120);
+        assert!(
+            !controller.follow_end_lead(full_screen, period),
+            "a new key"
+        );
+        assert!(controller.follow_end_lead(PANEL_END, period));
+        assert_eq!(controller.reserve_ns(), Some(0), "the windowed E");
+        assert_eq!(
+            controller.follow_paced(PANEL_END, period),
+            signed_nanos(PACED_RESERVE_START),
+            "a call-lead key in its place"
+        );
+        assert!(
+            !controller.follow_end_lead(PANEL_END, period),
+            "E was replaced"
+        );
+        let keys = controller.report().entries.iter().flatten().count();
+        assert_eq!(keys, 2);
     }
 }
