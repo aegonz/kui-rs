@@ -16,8 +16,7 @@ use kui_app::testing::incremental::{self, Check, Failure, Run};
 use kui_core::cells::StoreMutant;
 use kui_core::node::Mutant;
 use kui_core::phase::{
-    EdgeMutant, HitMutant, LayoutMutant, MemoMutant, PAINT, PaintMutant, Phases,
-    ReconcileMutant,
+    EdgeMutant, HitMutant, LayoutMutant, MemoMutant, PAINT, PaintMutant, Phases, ReconcileMutant,
 };
 
 #[test]
@@ -232,9 +231,21 @@ fn a_row_block_that_keeps_its_generation_is_caught() {
     assert!(failure.failed(Check::StaleRows), "{failure}");
 }
 
+/// A kept-label move beside nodes labelled in the same frame can invert
+/// the labels around them, and labelling them then fails a subtraction (a
+/// debug overflow panic) before any check runs; from the suite's seed the
+/// first such move does. From this seed the order check sees the first.
 #[test]
 fn a_move_that_keeps_its_draw_order_labels_is_caught() {
-    let failure = hunt(Mutant::MoveKeepsLabels);
+    let run = Run {
+        seed: 0x4b55_495f_4855_4e54,
+        ..Run::HUNT
+    };
+    let failure = incremental::check_with(&run, |phases| {
+        phases.plant_table(Mutant::MoveKeepsLabels);
+    })
+    .expect_err("the planted bug went unseen");
+    println!("MoveKeepsLabels: {failure}");
     assert!(failure.failed(Check::Order), "{failure}");
 }
 
@@ -427,10 +438,11 @@ fn a_dry_read_not_charged_is_caught() {
 }
 
 /// Rule 4: a child asked about at its committed constraints, then
-/// committed under others, is never run for real under the first.
+/// committed under others, is never run for real under the first. The
+/// edges see it only when the late run would have read otherwise.
 #[test]
 fn a_dry_hit_never_run_late_is_caught() {
-    hunt_layout(LayoutMutant::DryHitNeverLate, Check::Edges);
+    hunt_layout_over(LayoutMutant::DryHitNeverLate, Check::Edges, LONG_HUNT);
 }
 
 #[test]
@@ -714,9 +726,10 @@ fn a_full_replay_without_the_palette_is_caught() {
     hunt_paint(PaintMutant::FullSkipsPalette, &[Check::Replay]);
 }
 
-/// Every check but the recheck off: a dropped edge leaves a painting node
-/// that should have re-painted with its old records, and re-running its
-/// Paint shows it.
+/// Every check but the recheck off: a dropped Paint edge leaves a painting
+/// node that should have re-painted with its old records, and re-running
+/// its Paint shows it. (The edge is a Paint one so layout stays right: a
+/// dropped Measure edge, unchecked, trips layout's own debug checks.)
 #[test]
 fn a_paint_that_should_have_re_run_is_caught_by_the_recheck() {
     const ALL_BUT_RECHECK: &[Check] = &[
@@ -744,6 +757,6 @@ fn a_paint_that_should_have_re_run_is_caught_by_the_recheck() {
         Check::Writes,
         Check::Replay,
     ];
-    let failure = hunt_edges(EdgeMutant::DropEdge, ALL_BUT_RECHECK);
+    let failure = hunt_edges(EdgeMutant::DropPaintEdge, ALL_BUT_RECHECK);
     assert!(failure.failed(Check::Recheck), "{failure}");
 }
