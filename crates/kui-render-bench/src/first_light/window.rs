@@ -1271,7 +1271,7 @@ struct FirstLight {
     /// The renderer's and the drawable copy's maintain-lock waits at the
     /// first frame's start: the run's waits are counted from there.
     lock_first: (LockWaits, LockWaits),
-    /// The `--trailing-pass` arm's passes (F-11 arm b).
+    /// The `--trailing-pass` arm's passes.
     trail: Option<TrailingPass>,
 }
 
@@ -1446,13 +1446,9 @@ impl FirstLight {
         match trail.read(&self.shared) {
             Ok(times) => {
                 for time in times {
-                    // Records are in frame order, one per frame id.
-                    if let Ok(at) = self
-                        .frames
-                        .binary_search_by_key(&time.frame_id, |record| record.frame_id)
-                    {
-                        self.frames[at].trail_begin_ns = Some(time.begin_ns);
-                        self.frames[at].trail_end_ns = Some(time.end_ns);
+                    if let Some(record) = self.frames.get_mut(time.record) {
+                        record.trail_begin_ns = Some(time.begin_ns);
+                        record.trail_end_ns = Some(time.end_ns);
                     }
                 }
             }
@@ -1830,9 +1826,9 @@ impl UiCore<SurfaceFrame> for FirstLight {
         );
         // The frame being encoded is the newest one built.
         if let Some(trail) = &mut self.trail
-            && let Some(record) = self.frames.last()
+            && let Some(record) = self.frames.len().checked_sub(1)
         {
-            trail.encode(&mut frame.encoder, &frame.texture, record.frame_id);
+            trail.encode(&mut frame.encoder, &frame.texture, record);
         }
     }
 
@@ -2183,6 +2179,7 @@ mod tests {
     use kui_host::input::EventTimestamp;
 
     use super::super::scene::CROSSHAIR;
+    use super::super::trail::MARKER;
     use super::*;
 
     const PERIOD: Duration = Duration::from_nanos(8_333_333);
@@ -2245,17 +2242,20 @@ mod tests {
         })
     }
 
+    /// The drawable's size in the tests.
+    const DRAWABLE: wgpu::Extent3d = wgpu::Extent3d {
+        width: WIDTH,
+        height: HEIGHT,
+        depth_or_array_layers: 1,
+    };
+
     /// Encode the core's frame onto a drawable-sized texture, as the
-    /// window loop does, and read it back (B, G, R, A, rows packed).
-    fn encode(core: &mut FirstLight, shared: &DeviceShared) -> Vec<u8> {
-        let size = wgpu::Extent3d {
-            width: WIDTH,
-            height: HEIGHT,
-            depth_or_array_layers: 1,
-        };
+    /// window loop does, after `busy` clear passes on that texture (GPU
+    /// work the frame's copy waits for), and return the frame unsubmitted.
+    fn encode_only(core: &mut FirstLight, shared: &DeviceShared, busy: u32) -> SurfaceFrame {
         let texture = shared.device().create_texture(&wgpu::TextureDescriptor {
             label: Some("drawable"),
-            size,
+            size: DRAWABLE,
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -2267,12 +2267,45 @@ mod tests {
             view_formats: &[],
         });
         let mut frame = SurfaceFrame {
-            texture: texture.clone(),
+            texture,
             encoder: shared
                 .device()
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor::default()),
         };
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        for _ in 0..busy {
+            drop(
+                frame
+                    .encoder
+                    .begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("busy"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                            depth_slice: None,
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    }),
+            );
+        }
         core.encode(&mut frame);
+        frame
+    }
+
+    /// Encode the core's frame onto a drawable-sized texture, as the
+    /// window loop does, and read it back (B, G, R, A, rows packed).
+    fn encode(core: &mut FirstLight, shared: &DeviceShared) -> Vec<u8> {
+        let mut frame = encode_only(core, shared, 0);
+        let texture = frame.texture.clone();
         // 4096 bytes a row: already a multiple of the copy alignment.
         let buffer = shared.device().create_buffer(&wgpu::BufferDescriptor {
             label: Some("drawable readback"),
@@ -2290,7 +2323,7 @@ mod tests {
                     rows_per_image: Some(HEIGHT),
                 },
             },
-            size,
+            DRAWABLE,
         );
         let index = shared.submit(frame.encoder.finish());
         let slice = buffer.slice(..);
@@ -2630,7 +2663,7 @@ mod tests {
         assert_eq!(json["gpu_cost_ns"], 1_234_000);
     }
 
-    /// The `--trailing-pass` arm (F-11 arm b), headless: each encoded frame
+    /// The `--trailing-pass` arm, headless: each encoded frame
     /// ends with its timestamped pass, and after the run its record gets the
     /// pass's GPU times on the run's clock, begin before end, both between
     /// the frame's encode starting and the CPU seeing the frame done. A
@@ -2678,6 +2711,81 @@ mod tests {
             (plain.frames[0].trail_begin_ns, plain.frames[0].trail_end_ns),
             (None, None)
         );
+    }
+
+    /// The trailing pass's times are read only after the run's last frames
+    /// finish: read straight after frames that nobody waited for, the last
+    /// one [`BUSY`] clear passes long, every frame still has its pass, in
+    /// each of [`RUNS`] runs. A resolve run beside the last frames reads
+    /// timestamps the GPU has not written yet, and those frames get none:
+    /// without the wait, the last frame lost its times in about half the
+    /// runs, so four runs catch it about 15 times in 16.
+    #[test]
+    fn the_trailing_pass_is_read_after_the_last_frames_finish() {
+        const FRAMES: u32 = 8;
+        /// Clear passes before the last frame: milliseconds of GPU time.
+        const BUSY: u32 = 512;
+        const RUNS: usize = 4;
+        let shared = DeviceShared::new(&DeviceOptions::default())
+            .unwrap_or_else(|error| panic!("{error}: the GPU tests need a Metal adapter"));
+        let bridge = Arc::new(Bridge::default());
+        for run in 0..RUNS {
+            let mut traced = core_with(&shared, &bridge, &["--trailing-pass"]);
+            assert!(
+                traced.trail.is_some(),
+                "the test's device has timestamp queries"
+            );
+            let t0 = Instant::now();
+            for frame_id in 1..=FRAMES {
+                let at = t0 + PERIOD * frame_id;
+                assert!(traced.event(&pointer(100.0 + 10.0 * frame_id as f32, 80.0, at), at));
+                assert!(traced.build(&frame(u64::from(frame_id), at)));
+                let busy = if frame_id == FRAMES { BUSY } else { 0 };
+                let frame = encode_only(&mut traced, &shared, busy);
+                let _ = shared.submit(frame.encoder.finish());
+            }
+            traced.read_trail();
+            let missing: Vec<u64> = traced
+                .frames
+                .iter()
+                .filter(|record| record.trail_begin_ns.is_none() || record.trail_end_ns.is_none())
+                .map(|record| record.frame_id)
+                .collect();
+            assert_eq!(traced.frames.len(), FRAMES as usize);
+            assert!(
+                missing.is_empty(),
+                "run {run}: frames without their pass's times: {missing:?}"
+            );
+        }
+    }
+
+    /// The trailing pass runs after the frame's copy onto the drawable: a
+    /// pass whose draw writes its marker leaves it at pixel (0, 0), where
+    /// a pass encoded before the copy is overwritten by it. The window
+    /// arm's pass, which writes nothing, goes through the same `encode`.
+    /// Without the pass, pixel (0, 0) is the scene's (the control).
+    #[test]
+    fn the_trailing_pass_runs_after_the_frames_copy() {
+        let shared = DeviceShared::new(&DeviceOptions::default())
+            .unwrap_or_else(|error| panic!("{error}: the GPU tests need a Metal adapter"));
+        let bridge = Arc::new(Bridge::default());
+        let rgba = |pixels: &[u8]| [pixels[2], pixels[1], pixels[0], pixels[3]];
+        let mut marked = core_with(&shared, &bridge, &["--trailing-pass"]);
+        marked.trail = TrailingPass::writing_its_marker(&shared, RetainedTarget::FORMAT, 4);
+        assert!(
+            marked.trail.is_some(),
+            "the test's device has timestamp queries"
+        );
+        assert!(marked.build(&frame(1, Instant::now())));
+        assert_eq!(
+            rgba(&encode(&mut marked, &shared)),
+            MARKER,
+            "the pass's draw is the drawable's last write"
+        );
+
+        let mut plain = core(&shared, &bridge);
+        assert!(plain.build(&frame(1, Instant::now())));
+        assert_ne!(rgba(&encode(&mut plain, &shared)), MARKER);
     }
 
     /// Each `--pace-plan` arm reaches the pacer as its plan, with its fixed
