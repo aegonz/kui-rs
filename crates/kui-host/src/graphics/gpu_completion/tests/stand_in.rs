@@ -29,11 +29,13 @@
 //!   80 frames, and the sync word's copy on all 80: Metal's hazard tracking
 //!   does not order buffers across queues, so the ring commits on wgpu's.
 //!
-//! The sync word costs the frame thread a blit encoder per frame: about
-//! 1 µs for the command buffer, 10 µs for the encoder, 8 µs for the copy
-//! and its end and 3 µs for the commit (the probe's split), where an empty
-//! sentinel takes about 2.6 µs. The tests print both rings' costs; the
-//! floor's `gpu-band` step records them.
+//! The sync word costs the frame thread a blit encoder per frame. On a
+//! quiet machine (F-249's headless probe, 12,000 frames a ring, release
+//! build) the ring's part after the submit took 4.75 µs at the median and
+//! 22.2 µs at the 99th percentile with the word, against 0.83 and 3.0 µs
+//! for an empty sentinel; the 22 µs median first measured here came from
+//! a loaded machine. The tests print both rings' costs; the floor's
+//! `gpu-band` step records them.
 
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
