@@ -1129,3 +1129,49 @@ fn the_planted_edge_bugs_fail_the_edge_check() {
     w.phases.lease().unmount(first).unwrap();
     assert!(w.phases.check_edges().is_err(), "StaleBack");
 }
+
+/// A full work list drops the entries of nodes unmounted while listed,
+/// and only those, and pops what stays in its lane's order: Build by
+/// depth then id, Measure the reverse, Paint last pushed first (F-185).
+#[test]
+fn a_full_work_list_drops_only_stale_entries_and_keeps_its_order() {
+    let mut table = NodeTable::with_capacity(64, 0);
+    let spec = MountSpec::new(NodeKind::new(1));
+    let root = table.mount(None, At::End, spec).unwrap();
+    let mut work = Work::default();
+    let lanes = [BUILD, MEASURE, PAINT];
+    let mut live = Vec::new();
+    for k in 0..40 {
+        let node = table.mount(Some(root), At::End, spec).unwrap();
+        for lane in lanes {
+            dirty(&mut table, &mut work, node, lane);
+        }
+        if k % 2 == 0 {
+            table.unmount(node, |_| {}).unwrap();
+        } else {
+            live.push(node);
+        }
+    }
+    let lens = [work.build.len(), work.measure.len(), work.flat[0].len()];
+    assert!(
+        lens.iter().all(|&len| (live.len()..40).contains(&len)),
+        "stale entries were dropped, and no live one: {lens:?}"
+    );
+    let mut pops = |lane| {
+        let mut out = Vec::new();
+        while let Some(node) = work.pop(lane) {
+            if table.contains(node) {
+                out.push(node);
+            }
+        }
+        out
+    };
+    let mut ascending = live.clone();
+    ascending.sort_unstable();
+    assert_eq!(pops(BUILD), ascending);
+    assert_eq!(
+        pops(MEASURE),
+        ascending.iter().rev().copied().collect::<Vec<_>>()
+    );
+    assert_eq!(pops(PAINT), live.iter().rev().copied().collect::<Vec<_>>());
+}

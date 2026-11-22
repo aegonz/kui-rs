@@ -372,6 +372,11 @@ pub struct Frame {
 /// check-dirty: only memos it read were flagged. Beside them, each node's
 /// `dry_used` bit: a dry run measured it, so a Measure mark on it marks
 /// its parent too, a check-dirty one once a memo it read changes.
+///
+/// A node unmounted while listed leaves a stale entry, which a pop skips.
+/// A full list drops its stale entries before it grows, so its length is
+/// bounded by the nodes listed in it, not by the mounts and unmounts
+/// between two frames (F-185).
 #[derive(Debug, Default)]
 struct Work {
     build: BinaryHeap<Reverse<(u16, NodeId)>>,
@@ -390,16 +395,80 @@ struct Work {
 }
 
 impl Work {
-    /// Always inline: [`mark`] and [`check_mark`] both list through it,
-    /// and an out-of-line call costs a mark more than its work.
+    /// List `node` in `lane`, whose bit `table` has just set on it; a
+    /// full list first makes room ([`Self::make_room`]). Always inline:
+    /// [`mark`] and [`check_mark`] both list through it, and an
+    /// out-of-line call costs a mark more than its work.
     #[allow(clippy::inline_always)]
     #[inline(always)]
-    fn push(&mut self, lane: u8, depth: u16, node: NodeId) {
+    fn push(&mut self, table: &NodeTable, lane: u8, depth: u16, node: NodeId) {
+        if self.full(lane) {
+            self.make_room(table, lane);
+        }
         match lane {
             BUILD => self.build.push(Reverse((depth, node))),
             MEASURE => self.measure.push((depth, node)),
             PLACE => self.place.push(Reverse((depth, node))),
             _ => self.flat[(lane - PAINT) as usize].push(node),
+        }
+    }
+
+    /// Whether `lane`'s list is at its capacity: a push would grow it.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn full(&self, lane: u8) -> bool {
+        match lane {
+            BUILD => self.build.len() == self.build.capacity(),
+            MEASURE => self.measure.len() == self.measure.capacity(),
+            PLACE => self.place.len() == self.place.capacity(),
+            _ => {
+                let list = &self.flat[(lane - PAINT) as usize];
+                list.len() == list.capacity()
+            }
+        }
+    }
+
+    /// `lane`'s list is full: drop the entries of nodes no longer listed
+    /// there (unmounted since), and grow it only when more than half of it
+    /// is still listed, so the drops cost O(1) a push, amortized. A heap
+    /// pops in its keys' order, and the keys are distinct, so its order is
+    /// unchanged; a flat list keeps the order of what stays. Cold and out
+    /// of line: a list is full only when it would grow.
+    #[cold]
+    #[inline(never)]
+    fn make_room(&mut self, table: &NodeTable, lane: u8) {
+        let bit = LaneBits::from_bits(1 << lane);
+        let listed = |id: NodeId| {
+            table
+                .node(id)
+                .is_some_and(|node| node.lanes().contains(bit))
+        };
+        let (len, capacity) = match lane {
+            BUILD => {
+                self.build.retain(|&Reverse((_, id))| listed(id));
+                (self.build.len(), self.build.capacity())
+            }
+            MEASURE => {
+                self.measure.retain(|&(_, id)| listed(id));
+                (self.measure.len(), self.measure.capacity())
+            }
+            PLACE => {
+                self.place.retain(|&Reverse((_, id))| listed(id));
+                (self.place.len(), self.place.capacity())
+            }
+            _ => {
+                let list = &mut self.flat[(lane - PAINT) as usize];
+                list.retain(|&id| listed(id));
+                (list.len(), list.capacity())
+            }
+        };
+        if len > capacity / 2 {
+            match lane {
+                BUILD => self.build.reserve(capacity),
+                MEASURE => self.measure.reserve(capacity),
+                PLACE => self.place.reserve(capacity),
+                _ => self.flat[(lane - PAINT) as usize].reserve(capacity),
+            }
         }
     }
 
@@ -567,7 +636,7 @@ fn mark(table: &mut NodeTable, work: &mut Work, node: NodeId, lane: u8) -> bool 
     } else {
         debug_assert!(!work.checked(node, lane), "an unlisted lane is check-dirty");
         lanes.insert(bit);
-        work.push(lane, depth, node);
+        work.push(table, lane, depth, node);
     }
     true
 }
@@ -595,7 +664,7 @@ fn check_mark(table: &mut NodeTable, work: &mut Work, node: NodeId, lane: u8) {
     let lanes = table.lanes_mut(node).expect("a mounted node");
     if !lanes.contains(bit) {
         lanes.insert(bit);
-        work.push(lane, depth, node);
+        work.push(table, lane, depth, node);
         work.set_check(node, lane);
     }
 }
