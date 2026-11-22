@@ -47,8 +47,7 @@ pub const ORDER: u32 = 15;
 /// The image slab ([`crate::ImageRec`]). Images have their own binding
 /// because one storage array holds one element size.
 pub const IMAGES: u32 = 16;
-/// Reserved for the shadow slab (kind 7, R2b; F-262 ruling 3). Nothing
-/// declares it yet.
+/// Reserved for the shadow slab (kind 7). Nothing declares it yet.
 pub const SHADOWS: u32 = 17;
 /// The device's glyph coverage heap (`u32` words).
 ///

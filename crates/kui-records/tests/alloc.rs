@@ -312,6 +312,33 @@ fn a_whole_slot_map_builds_and_folds_into_any_shell_without_allocating() {
 }
 
 #[test]
+fn a_fold_into_a_bare_shell_with_assignments_overflows_instead_of_growing() {
+    // A shell made by `FrameDelta::new` has no room for slot assignments:
+    // folding one in would grow its list under the mailbox lock. A reset
+    // alone needs no room and folds.
+    let mut accumulated = FrameDelta::new();
+    let mut reset = FrameDelta::new();
+    reset.reset_slots();
+    let mut assigning = FrameDelta::new();
+    let slot = SlotRef::new(3, 1).expect("24-bit index");
+    assigning
+        .assign_slot(slot, GlyphKeyBits::from_words([3, 0, 0, 0]))
+        .expect("a glyph slot");
+    let mut reports = [FoldReport::default(); 2];
+    let allocations = allocations_during(|| {
+        reports = [
+            accumulated.absorb_newer(&reset),
+            accumulated.absorb_newer(&assigning),
+        ];
+    });
+    assert_eq!(allocations, 0, "a fold grew the slot list");
+    assert!(!reports[0].overflowed, "a reset alone folds");
+    assert!(reports[1].overflowed, "the assignment overflows");
+    assert!(accumulated.flags.contains(DeltaFlags::OVERFLOWED));
+    assert!(accumulated.slot_assignments().is_empty());
+}
+
+#[test]
 fn the_counter_sees_allocations() {
     let counted = allocations_during(|| drop(std::hint::black_box(vec![0u8; 64])));
     assert_eq!(counted, 1, "the allocator would miss a planted allocation");
