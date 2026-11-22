@@ -15,8 +15,10 @@
 //! nothing ([`NodeTable::node`] is `None`, every write is
 //! [`NodeError::Stale`]) instead of the node that took its slot.
 //!
-//! **Cost.** Mount and every read or write of one node's header are O(1).
-//! A child move is O(1) plus clearing the moved subtree's draw-order
+//! **Cost.** Mount and every read or write of one node's header are O(1),
+//! but for the nested-overlay check: mounting a `POINTER` node below a root,
+//! or setting `POINTER` on one, walks to its root (O(depth)), and adding or
+//! removing `OVERLAY` walks the node's subtree (O(the subtree)). A child move is O(1) plus clearing the moved subtree's draw-order
 //! labels. Unmount is O(the subtree it removes). None of them allocates
 //! once the table has held as many nodes as it holds now: a reused slot is
 //! written in place, and unmount walks the subtree through its links, with
@@ -172,9 +174,10 @@ impl NodeFlags {
     /// subtree and then to the sibling below. Under a plain root, a node in
     /// a nested overlay (an `OVERLAY` node below the root, or a node under
     /// one) cannot set it: it draws above its later siblings but would be
-    /// hit in sibling order, so mounting it with this flag or setting the
-    /// flag on it is refused ([`NodeError::PointerInNestedOverlay`]). In an
-    /// overlay root every node may set it.
+    /// hit in sibling order, so mounting it with this flag, setting the
+    /// flag on it, and an `OVERLAY` change that would put a node with it in
+    /// a nested overlay are refused ([`NodeError::PointerInNestedOverlay`]).
+    /// In an overlay root every node may set it.
     pub const POINTER: Self = Self(1 << 3);
     /// The node takes the gestures that wake the window on their own: a
     /// press held under it arms a long press, whose deadline asks for a
@@ -453,7 +456,8 @@ impl NodeTable {
     }
 
     /// Mount a node under `parent` (a root when `None`), at `at` among its
-    /// siblings. O(1). It is unlabelled until the next
+    /// siblings. O(1), or O(depth) for a `POINTER` node below a root (the
+    /// nested-overlay check). It is unlabelled until the next
     /// [`NodeTable::label_pending`].
     pub fn mount(
         &mut self,
@@ -677,17 +681,24 @@ impl NodeTable {
         Some(&mut self.lanes[index as usize])
     }
 
-    /// Replace `id`'s flags; returns the old ones. `POINTER` on a node in a
-    /// nested overlay is refused, as at mount, and the flags stay. (An
-    /// `OVERLAY` change that puts `POINTER` nodes already mounted below it
-    /// in a nested overlay is not checked here: the hit test's debug check
-    /// stops at a hit on one.)
+    /// Replace `id`'s flags; returns the old ones. Refused, with the flags
+    /// kept, when the change would leave a `POINTER` node in a nested
+    /// overlay: `POINTER` on a node in one, as at mount; `OVERLAY` added to
+    /// a node below a plain root with a `POINTER` node below it; or
+    /// `OVERLAY` taken from a root with a `POINTER` node at or under a
+    /// nested `OVERLAY` node. A change that adds or removes `OVERLAY` walks
+    /// the node's subtree; any other walks at most to the root.
     pub fn set_flags(&mut self, id: NodeId, flags: NodeFlags) -> Result<NodeFlags, NodeError> {
         let index = self.index_of(id).ok_or(NodeError::Stale)? as usize;
-        if self.pointer_in_nested_overlay(self.parent[index], flags) {
+        let old = self.flags[index];
+        if self.pointer_in_nested_overlay(self.parent[index], flags)
+            || (old.contains(NodeFlags::OVERLAY) != flags.contains(NodeFlags::OVERLAY)
+                && self.overlay_change_nests_pointer(id, flags))
+        {
             return Err(NodeError::PointerInNestedOverlay);
         }
-        Ok(std::mem::replace(&mut self.flags[index], flags))
+        self.flags[index] = flags;
+        Ok(old)
     }
 
     /// Replace `id`'s record reserve; returns the old one.
@@ -776,6 +787,47 @@ impl NodeTable {
             overlay |= self.flags[at].contains(NodeFlags::OVERLAY);
             at = up as usize;
         }
+    }
+
+    /// Whether giving `id` `flags`, which add or remove `OVERLAY`, would put
+    /// a `POINTER` node already mounted below it in a nested overlay. Two
+    /// changes can: a node below a plain root that gains `OVERLAY` over a
+    /// `POINTER` node, and a root that loses it over a `POINTER` node at or
+    /// under a nested `OVERLAY` node. O(depth + the subtree).
+    fn overlay_change_nests_pointer(&self, id: NodeId, flags: NodeFlags) -> bool {
+        let has = |node: NodeId, flag| self.flags[node.index() as usize].contains(flag);
+        let Some(mut below) = self.preorder(id) else {
+            return false;
+        };
+        below.next();
+        let mut root = id.index() as usize;
+        while self.parent[root] != NIL {
+            root = self.parent[root] as usize;
+        }
+        if root != id.index() as usize {
+            return flags.contains(NodeFlags::OVERLAY)
+                && !self.flags[root].contains(NodeFlags::OVERLAY)
+                && below.any(|node| has(node, NodeFlags::POINTER));
+        }
+        if flags.contains(NodeFlags::OVERLAY) {
+            return false;
+        }
+        // The root turns plain. The depth of the `OVERLAY` node the walk is
+        // under, if any: a node no deeper than it is past its subtree.
+        let mut overlay: Option<u16> = None;
+        for node in below {
+            let depth = self.depth[node.index() as usize];
+            if overlay.is_some_and(|at| depth <= at) {
+                overlay = None;
+            }
+            if overlay.is_none() && has(node, NodeFlags::OVERLAY) {
+                overlay = Some(depth);
+            }
+            if overlay.is_some() && has(node, NodeFlags::POINTER) {
+                return true;
+            }
+        }
+        false
     }
 
     /// `id`'s index when it is mounted.
