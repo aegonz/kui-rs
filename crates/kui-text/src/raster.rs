@@ -62,6 +62,12 @@ impl FaceKey {
 /// A loaded face a raster thread can rasterize from: cheap to clone,
 /// `Send + Sync`. Outside the crate it is only handed to the rasterizer:
 ///
+/// ```
+/// fn hand_over(font: &kui_text::RasterFont) -> kui_text::RasterFont {
+///     font.clone()
+/// }
+/// ```
+///
 /// ```compile_fail,E0624
 /// let _ = kui_text::RasterFont::as_swash;
 /// ```
@@ -84,7 +90,7 @@ impl RasterFont {
 /// let _ = kui_text::RasterFonts::for_key;
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0599
 /// let _ = kui_text::RasterFonts::for_glyph;
 /// ```
 #[derive(Clone, Debug, Default)]
@@ -294,7 +300,9 @@ impl GlyphRasterizer {
     /// `None` when the glyph draws no pixel (a space).
     ///
     /// `font` must be the face `key` names. A warm rasterizer allocates
-    /// nothing for an outline glyph.
+    /// nothing for an outline glyph whose face and size are among the 8
+    /// swash keeps hinting set up for; another sets one up (8 to 20 µs,
+    /// allocating). A colour glyph costs a draw.
     pub(crate) fn ink_box(&mut self, font: &RasterFont, key: GlyphKey) -> Option<[i32; 4]> {
         let key = key.cache_key();
         let mut scaler = scaler_for(&mut self.context, font, &key);
