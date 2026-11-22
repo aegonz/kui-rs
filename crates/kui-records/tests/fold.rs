@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 
 use kui_records::{
     ARENA_BUDGET_BYTES, DeltaCapacity, DeltaFlags, FoldBudget, FrameDelta, KindId, Layer, LineRec,
-    Paint, PaletteEntry, PresentModeRequest, PropId, QuadRec, Riders, RowIndex, RowKind, RowLocal,
-    SegmentHeader, SegmentId, SurfaceGeometry,
+    Paint, PaletteEntry, PropId, QuadRec, Riders, RowIndex, RowKind, RowLocal, SegmentHeader,
+    SegmentId, SurfaceGeometry,
 };
 
 /// Room for every delta these tests build: a fold that would pass a
@@ -476,31 +476,40 @@ fn surviving_writes_carry_their_bytes() {
     }
 }
 
-#[test]
-fn riders_keep_the_newest_request_and_fill_gaps() {
-    let geometry = SurfaceGeometry {
-        width: 800.0,
+/// A resize of `width` by 600 at scale 2.
+fn geometry(width: f32) -> SurfaceGeometry {
+    SurfaceGeometry {
+        width,
         height: 600.0,
         scale: 2.0,
-    };
+    }
+}
+
+#[test]
+fn riders_keep_the_newest_request_and_fill_gaps() {
     let mut accumulated = FrameDelta::new();
     accumulated.riders = Riders {
-        geometry: Some(geometry),
-        present_mode: Some(PresentModeRequest::Immediate),
+        geometry: Some(geometry(800.0)),
     };
     let mut newer = FrameDelta::new();
     newer.seq = 9;
-    newer.riders.present_mode = Some(PresentModeRequest::Fifo);
     newer.flags.insert(DeltaFlags::FULL);
     let report = accumulated.absorb_newer(&newer);
     assert!(!report.overflowed);
     assert_eq!(accumulated.seq, 9);
     assert_eq!(
-        accumulated.riders,
-        Riders {
-            geometry: Some(geometry),
-            present_mode: Some(PresentModeRequest::Fifo)
-        }
+        accumulated.riders.geometry,
+        Some(geometry(800.0)),
+        "a delta with no resize keeps the folded one"
+    );
+    newer.seq = 10;
+    newer.riders.geometry = Some(geometry(1024.0));
+    let report = accumulated.absorb_newer(&newer);
+    assert!(!report.overflowed);
+    assert_eq!(
+        accumulated.riders.geometry,
+        Some(geometry(1024.0)),
+        "the newer delta's resize wins"
     );
 }
 
@@ -663,7 +672,7 @@ fn passing_the_budget_overflows_until_a_full_delta() {
     let frame_bytes = frame.arena().len() as usize;
     let budget = 3 * frame_bytes;
     let mut accumulated = build(DeltaFlags::EMPTY, &[Op::Write(2, 0, 1, 3)]);
-    accumulated.riders.present_mode = Some(PresentModeRequest::Mailbox);
+    accumulated.riders.geometry = Some(geometry(800.0));
     let mut overflowed = Vec::new();
     for _ in 0..4 {
         let report = accumulated.absorb_newer_within(&frame, budget);
@@ -677,10 +686,7 @@ fn passing_the_budget_overflows_until_a_full_delta() {
     );
     assert!(accumulated.flags.contains(DeltaFlags::OVERFLOWED));
     assert!(accumulated.segments().is_empty() && accumulated.rows().is_empty());
-    assert_eq!(
-        accumulated.riders.present_mode,
-        Some(PresentModeRequest::Mailbox)
-    );
+    assert_eq!(accumulated.riders.geometry, Some(geometry(800.0)));
     let mut model = Model::default();
     apply(
         &mut model,

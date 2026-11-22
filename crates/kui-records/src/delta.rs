@@ -237,28 +237,18 @@ pub struct SurfaceGeometry {
     pub scale: f32,
 }
 
-/// A present mode the drawing thread is asked to switch to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PresentModeRequest {
-    /// Wait for the vertical blank.
-    Fifo,
-    /// Present at once.
-    Immediate,
-    /// Replace a queued frame.
-    Mailbox,
-}
-
 /// One-shot requests riding a delta.
 ///
 /// The drawing thread applies them before it draws. Folding never loses
 /// one: the newer delta's own request wins, and a field it leaves empty
 /// keeps the accumulated one's.
+///
+/// There is no present-mode request: every present waits for the
+/// vertical blank, on every display, so no mode is ever switched to.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Riders {
     /// A resize.
     pub geometry: Option<SurfaceGeometry>,
-    /// A present-mode switch.
-    pub present_mode: Option<PresentModeRequest>,
 }
 
 impl Riders {
@@ -266,7 +256,6 @@ impl Riders {
     /// none.
     pub fn absorb_newer(&mut self, newer: &Self) {
         self.geometry = newer.geometry.or(self.geometry);
-        self.present_mode = newer.present_mode.or(self.present_mode);
     }
 }
 
