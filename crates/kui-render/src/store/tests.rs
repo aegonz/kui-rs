@@ -498,6 +498,17 @@ fn write_keyed(delta: &mut FrameDelta, index: u32, key: u64, quads: usize) {
 }
 
 fn write_keyed_as(delta: &mut FrameDelta, index: u32, generation: u32, key: u64, quads: usize) {
+    write_layered(delta, index, generation, Layer::Base, key, quads);
+}
+
+fn write_layered(
+    delta: &mut FrameDelta,
+    index: u32,
+    generation: u32,
+    layer: Layer,
+    key: u64,
+    quads: usize,
+) {
     let quad = QuadRec::new(
         [0.0, 0.0, 1.0, 1.0],
         Paint::Literal(Color::rgb(1, 2, 3)),
@@ -505,7 +516,7 @@ fn write_keyed_as(delta: &mut FrameDelta, index: u32, generation: u32, key: u64,
     );
     let mut segment = delta.begin_segment(SegmentHeader {
         id: SegmentId::new(index, generation).expect("small id"),
-        layer: Layer::Base,
+        layer,
         root_row: RowIndex::ZERO,
         order_key: key,
         clip_group: 0,
@@ -660,6 +671,83 @@ fn a_rekeyed_segment_rewritten_with_its_key_is_no_move() {
         store.order_dirty && stale(&store, 3),
         "a write's new key moves it"
     );
+}
+
+/// A segment rekeyed and rewritten with the rekey's key, then given its
+/// live key back by an order edit in the same delta: the edit drops the
+/// rekey, so the window sees a rewrite in place at the live key, with no
+/// rekey written and no move. A rekey left beside the write would set
+/// key 15, and the write at 20 would then be a move.
+#[test]
+fn an_order_edit_back_to_the_live_key_is_no_move() {
+    let mut store = five_laid_out();
+    let before = store.stats();
+    let mut delta = FrameDelta::new();
+    delta.rekey_keeping_order(id(2), 15);
+    write_keyed(&mut delta, 2, 15, 1);
+    delta.set_order_key(id(2), 20);
+    apply(&mut store, &delta, idle(1));
+    untouched(&store).expect("a rewrite in place at the live key");
+    assert!(delta.rekeys().is_empty(), "the edit replaced the rekey");
+    let stats = store.stats();
+    assert_eq!(
+        (stats.sorts, stats.rekeys, stats.rekey_fallbacks),
+        (before.sorts, before.rekeys, before.rekey_fallbacks)
+    );
+    assert_eq!(store.table.rows()[2].key, 20);
+}
+
+/// Rekeys onto a neighbour's exact key: the order breaks the tie by
+/// index. Segment 2 taking segment 1's key still sorts after it, so the
+/// order holds and only the key is written. Segment 4, moved before
+/// segment 1 and then given 1's key, would sort after 1 and 2: a move.
+#[test]
+fn a_rekey_onto_a_neighbours_key_keeps_the_order_by_index() {
+    let mut store = five_laid_out();
+    let mut delta = FrameDelta::new();
+    delta.rekey_keeping_order(id(2), 10);
+    apply(&mut store, &delta, idle(1));
+    let stats = store.stats();
+    assert_eq!((stats.rekeys, stats.rekey_fallbacks), (1, 0));
+    untouched(&store).expect("a tie that keeps the order");
+    store.refresh();
+    assert_eq!(drawn_order(&store), [0, 1, 2, 3, 4]);
+
+    let mut delta = FrameDelta::new();
+    delta.set_order_key(id(4), 5);
+    apply(&mut store, &delta, idle(2));
+    store.refresh();
+    assert_eq!(drawn_order(&store), [0, 4, 1, 2, 3]);
+    let mut delta = FrameDelta::new();
+    delta.rekey_keeping_order(id(4), 10);
+    apply(&mut store, &delta, idle(3));
+    assert_eq!(store.stats().rekey_fallbacks, 1, "the tie puts 4 after 1");
+    store.refresh();
+    assert_eq!(drawn_order(&store), [0, 1, 2, 4, 3]);
+}
+
+/// Overlay segments sort after every base segment, whatever their keys:
+/// a base segment rekeyed past the overlay segments' keys, and an overlay
+/// segment rekeyed below every base key, keep the order.
+#[test]
+fn a_rekey_keeps_the_order_by_layer_before_key() {
+    let mut store = Store::new(config(1024, u64::MAX));
+    let mut delta = FrameDelta::new();
+    write_keyed(&mut delta, 0, 10, 1);
+    write_keyed(&mut delta, 1, 20, 1);
+    write_layered(&mut delta, 2, 0, Layer::Overlay, 5, 1);
+    write_layered(&mut delta, 3, 0, Layer::Overlay, 15, 1);
+    apply(&mut store, &delta, idle(0));
+    store.refresh();
+    assert_eq!(drawn_order(&store), [0, 1, 2, 3]);
+    let mut delta = FrameDelta::new();
+    delta.rekey_keeping_order(id(1), 50);
+    delta.rekey_keeping_order(id(2), 1);
+    apply(&mut store, &delta, idle(1));
+    let stats = store.stats();
+    assert_eq!((stats.rekeys, stats.rekey_fallbacks), (2, 0));
+    store.refresh();
+    assert_eq!(drawn_order(&store), [0, 1, 2, 3]);
 }
 
 /// An apply that moved a segment and was never followed by a sort: the

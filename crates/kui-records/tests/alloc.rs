@@ -358,10 +358,15 @@ fn a_fold_into_a_bare_shell_with_assignments_overflows_instead_of_growing() {
 /// One frame of a respread: `count` unmoved segments from index 1000
 /// rekeyed, as order edits or as rekeys that keep the order.
 fn respread(delta: &mut FrameDelta, frame: u32, count: u32, as_rekeys: bool) {
+    respread_from(delta, frame, 1000, count, as_rekeys);
+}
+
+/// [`respread`] from index `first`.
+fn respread_from(delta: &mut FrameDelta, frame: u32, first: u32, count: u32, as_rekeys: bool) {
     delta.reset();
     delta.seq = u64::from(frame);
     for i in 0..count {
-        let (id, key) = (seg(1000 + i, 0), u64::from(frame) << 32 | u64::from(i));
+        let (id, key) = (seg(first + i, 0), u64::from(frame) << 32 | u64::from(i));
         if as_rekeys {
             delta.rekey_keeping_order(id, key);
         } else {
@@ -408,6 +413,43 @@ fn respreads_past_the_edit_list_fold_and_allocate_nothing() {
         accumulated.absorb_newer(&frame).overflowed,
         "as order edits, the same respread passes the edit list"
     );
+}
+
+/// A scene with more segments than the rekey list holds (4,096): once
+/// both shells' indices have grown to 10,000 segments, as a FULL of that
+/// scene grows them, respreads of the same 2,500 segments at indices past
+/// the list's capacity fold with no allocation and no overflow, though
+/// neither the two lists' lengths nor the index bound fit the list. A
+/// respread of 2,500 other segments (the positive control: 5,000 rekeys
+/// in all) overflows, with no allocation.
+#[test]
+fn respreads_past_the_rekey_lists_capacity_fold_by_index() {
+    let mut accumulated = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    let mut frame = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    for delta in [&mut accumulated, &mut frame] {
+        for i in 0..10_000 {
+            delta.set_order_key(seg(i, 0), 0);
+        }
+        delta.reset();
+    }
+    respread_from(&mut accumulated, 0, 5000, 2500, true);
+    let mut reports = Vec::with_capacity(10);
+    let allocations = allocations_during(|| {
+        for n in 1..=10 {
+            respread_from(&mut frame, n, 5000, 2500, true);
+            reports.push(accumulated.absorb_newer(&frame));
+        }
+    });
+    assert_eq!(allocations, 0, "a respread or its fold allocated");
+    assert!(reports.iter().all(|r| !r.overflowed), "{:?}", reports[0]);
+    assert_eq!(accumulated.rekeys().len(), 2500, "one rekey an index");
+    assert_eq!(accumulated.rekeys().first().map(|r| r.key >> 32), Some(10));
+
+    respread_from(&mut frame, 11, 7500, 2500, true);
+    let mut report = FoldReport::default();
+    let allocations = allocations_during(|| report = accumulated.absorb_newer(&frame));
+    assert_eq!(allocations, 0, "the overflow allocated");
+    assert!(report.overflowed, "5,000 rekeys pass the 4,096-entry list");
 }
 
 #[test]
