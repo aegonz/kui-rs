@@ -901,23 +901,26 @@ fn grids_and_baseline_rows_lie_on_the_device_grid() {
 }
 
 /// A parent that asks its child under a height of at most 20, twice (the
-/// repeat answered by the spare), and reads the child's baseline after
-/// each answer, then commits it under its own max and reads it again.
+/// repeat answered by the spare), then under 28, and reads the child's
+/// baseline after each answer; then commits it under its own max and reads
+/// it again.
 struct AsksBaseline {
-    seen: Cell<[Option<f32>; 3]>,
+    seen: Cell<[Option<f32>; 4]>,
 }
 
 impl Body for AsksBaseline {
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let c = cx.constraints();
         let child = cx.first_child().expect("a child");
-        let ask = Constraints::loose(Size::new(f32::INFINITY, 20.0));
-        cx.size_of(child, ask);
+        let under = |height| Constraints::loose(Size::new(f32::INFINITY, height));
+        cx.size_of(child, under(20.0));
         let asked = cx.baseline(child);
-        cx.size_of(child, ask);
+        cx.size_of(child, under(20.0));
         let again = cx.baseline(child);
+        cx.size_of(child, under(28.0));
+        let taller = cx.baseline(child);
         let size = cx.measure(child, Constraints::loose(c.max));
-        self.seen.set([asked, again, cx.baseline(child)]);
+        self.seen.set([asked, again, taller, cx.baseline(child)]);
         c.constrain(size)
     }
 }
@@ -933,7 +936,7 @@ fn a_baseline_row_asked_dry_answers_its_dry_line() {
     let asker = lay.mount(
         None,
         AsksBaseline {
-            seen: Cell::new([None; 3]),
+            seen: Cell::new([None; 4]),
         },
     );
     let row = lay.mount(Some(asker), Flex::row().cross(Cross::Baseline));
@@ -951,11 +954,13 @@ fn a_baseline_row_asked_dry_answers_its_dry_line() {
         .seen
         .get();
     // Asked under a height of 20, the first child is 20 tall: 20 above the
-    // line. Committed, it is 30 tall and its baseline 24.
-    assert_eq!(seen, [Some(20.0), Some(20.0), Some(24.0)]);
+    // line. Under 28 it is 28 tall, so its own baseline, 24, makes the line
+    // (a child with no baseline would put it at 28). Committed, it is 30
+    // tall and its baseline 24.
+    assert_eq!(seen, [Some(20.0), Some(20.0), Some(24.0), Some(24.0)]);
     assert_eq!(
         visits.dry_runs(),
-        3,
-        "the row and its children once, the repeat from the spare: {visits:?}"
+        6,
+        "the row and its children under 20 and under 28, the repeat from the spare: {visits:?}"
     );
 }

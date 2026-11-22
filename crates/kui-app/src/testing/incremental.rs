@@ -4235,7 +4235,9 @@ fn check_runner(
 fn check_seen(
     reference: &mut Reference,
     seen: &Seen,
-    (ran, removed, woke): (&BTreeSet<(Key, u8)>, &[Key], bool),
+    ran: &BTreeSet<(Key, u8)>,
+    removed: &[Key],
+    woke: bool,
     failures: &mut Vec<(Check, String)>,
 ) {
     // The window's own root paints when the viewport resizes it, and
@@ -4330,7 +4332,7 @@ fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Fa
         summary.deferred += u64::from(!reference.deferred.is_empty());
         summary.spilled += u64::from(reference.events.iter().any(|queue| !queue.is_empty()));
         summary.spun += u64::from(!reference.spun.is_empty());
-        check_seen(&mut reference, &seen, (&ran, &removed, woke), &mut failures);
+        check_seen(&mut reference, &seen, &ran, &removed, woke, &mut failures);
         let writes = seen.step.visits.edge_writes();
         let rewritten = live.phases().edge_fingerprint() != fingerprint;
         if quiet && (writes != 0 || rewritten) {
