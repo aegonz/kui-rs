@@ -81,7 +81,8 @@ use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow as WinitFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
-use crate::window::{CoreWindow, Drawing, Viewport};
+use crate::drawing::Drawing;
+use crate::window::{CoreWindow, Viewport};
 
 /// What [`run`] opens.
 #[derive(Debug, Clone)]
