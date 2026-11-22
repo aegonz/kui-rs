@@ -1,0 +1,502 @@
+//! The sentinel against a raw-Metal stand-in frame's own GPU end (F-11).
+//!
+//! A frame drawn through wgpu has no command buffer KUI can read, so these
+//! tests draw a stand-in frame by hand into wgpu's own command buffer
+//! (`CommandEncoder::as_hal_mut`, which hands the raw Metal buffer out and
+//! forbids wgpu-API encoding on that encoder): [`PASSES`] clear passes on a
+//! 16 MiB target, about a millisecond and a fifth of GPU time on an M4 Pro.
+//! The frame's own `GPUEndTime` is then the reference the sentinel's is
+//! checked against, both on the GPU's clock, so CPU load cannot move
+//! either: a sentinel is early when it ends before its frame does.
+//!
+//! Each test has a control that does overlap the frame, which shows that
+//! the comparison sees an early end where there is one: an empty sentinel
+//! on a second queue, and a copy on the frame's own queue of a buffer the
+//! frame does not write. Measured headless on an M4 Pro (two probe runs,
+//! 40 frames each):
+//!
+//! - the ring's empty sentinel ended 57 to 138 µs after its frame (median
+//!   69 and 81 µs) and never before it. It runs no GPU work, so its end is
+//!   not a GPU time: Metal stamps it when it retires the buffer after the
+//!   frame's. Metal does not promise that order;
+//! - with the sync word, the copy started 0.5 to 1.2 µs after its frame's
+//!   end (two frames of 80 later, by 0.3 and 0.7 ms) and ended a median 7.6
+//!   and 8.3 µs after it, never before;
+//! - the copy of an unrelated buffer ran while the frame did on 39 of 40
+//!   frames, ending a median 0.6 ms before it: the sync word's order comes
+//!   from the word, not from the queue;
+//! - on a second queue, the empty sentinel ended before its frame on 79 of
+//!   80 frames, and the sync word's copy on all 80: Metal's hazard tracking
+//!   does not order buffers across queues, so the ring commits on wgpu's.
+//!
+//! The sync word costs the frame thread a blit encoder per frame: about
+//! 1 µs for the command buffer, 10 µs for the encoder, 8 µs for the copy
+//! and its end and 3 µs for the commit (the probe's split), where an empty
+//! sentinel takes about 2.6 µs. The tests print both rings' costs; the
+//! floor's `gpu-band` step records them.
+
+use std::ptr::NonNull;
+use std::time::{Duration, Instant};
+
+use kui_frame::vsync::macos::host_time::secs_to_host_ns;
+use objc2_06::Message;
+use objc2_06::rc::{Retained, autoreleasepool};
+use objc2_06::runtime::ProtocolObject;
+use objc2_foundation_03::NSString;
+use objc2_metal_03::{
+    MTLBlitCommandEncoder, MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandBufferStatus,
+    MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLLibrary, MTLLoadAction, MTLPixelFormat,
+    MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLScissorRect,
+    MTLStoreAction, MTLTexture,
+};
+
+use super::{GpuCompletion, METAL_DEVICE, PASSES, metal_device};
+
+/// Frames per arm.
+const FRAMES: usize = 40;
+
+/// Frames on which a control must end before its frame: more than a
+/// quarter, as the band test's edges ask (it measured 39 or 40 of 40).
+const CONTROL_EARLY: usize = FRAMES / 4 + 1;
+
+/// The longest any one buffer may take.
+const WAIT: Duration = Duration::from_secs(5);
+
+/// The sync draw, as the frame's last pass would make it: a full-screen
+/// triangle scissored to one pixel, whose fragment stores this frame's
+/// value to the word.
+const SYNC_MSL: &str = r"
+#include <metal_stdlib>
+using namespace metal;
+
+vertex float4 sync_vs(uint id [[vertex_id]]) {
+    float2 p = float2(float((id << 1) & 2), float(id & 2));
+    return float4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+
+fragment float4 sync_fs(device uint *word [[buffer(0)]], constant uint &value [[buffer(1)]]) {
+    word[0] = value;
+    return float4(0.0, 0.0, 0.0, 1.0);
+}
+";
+
+type Mtl<T> = Retained<ProtocolObject<T>>;
+
+/// What follows each stand-in frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Arm {
+    /// The ring's empty sentinel, on wgpu's queue (F-11 arm a).
+    Empty,
+    /// The ring's sentinel with the sync word, on wgpu's queue; the frame's
+    /// last pass writes the word (F-11 arm c).
+    SyncWord,
+    /// Control: an empty buffer on a second queue.
+    EmptyElsewhere,
+    /// Control: a copy, on wgpu's queue, of a buffer the frame does not
+    /// write.
+    UnrelatedCopy,
+}
+
+/// One frame's reading, host ns on the GPU's clock.
+#[derive(Clone, Copy, Debug)]
+struct Reading {
+    /// The frame's command buffer: GPU start and end.
+    frame: (u64, u64),
+    /// The sentinel's (or the control's): GPU start and end.
+    sentinel: (u64, u64),
+    /// With the sync word: the frame's value and the one the copy carried.
+    word: Option<(u32, u32)>,
+    /// The frame thread's time to commit the sentinel, ns (the ring's poll
+    /// included).
+    commit_ns: u64,
+}
+
+impl Reading {
+    /// How far the sentinel's end trails the frame's, ns; negative: early.
+    const fn margin_ns(&self) -> i64 {
+        self.sentinel.1 as i64 - self.frame.1 as i64
+    }
+
+    const fn early(&self) -> bool {
+        self.sentinel.1 < self.frame.1
+    }
+}
+
+/// The frame's sync draw and the word it writes.
+struct SyncDraw {
+    pipeline: Mtl<dyn MTLRenderPipelineState>,
+    word: Mtl<dyn MTLBuffer>,
+}
+
+impl SyncDraw {
+    fn new(device: &ProtocolObject<dyn MTLDevice>, word: Mtl<dyn MTLBuffer>) -> Self {
+        autoreleasepool(|_| {
+            let library = device
+                .newLibraryWithSource_options_error(&NSString::from_str(SYNC_MSL), None)
+                .unwrap_or_else(|error| panic!("the sync draw compiles: {error:?}"));
+            let vertex = library
+                .newFunctionWithName(&NSString::from_str("sync_vs"))
+                .expect("sync_vs");
+            let fragment = library
+                .newFunctionWithName(&NSString::from_str("sync_fs"))
+                .expect("sync_fs");
+            let descriptor = MTLRenderPipelineDescriptor::new();
+            descriptor.setVertexFunction(Some(&vertex));
+            descriptor.setFragmentFunction(Some(&fragment));
+            // SAFETY: index 0 is within Metal's colour attachments.
+            unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) }
+                .setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+            let pipeline = device
+                .newRenderPipelineStateWithDescriptor_error(&descriptor)
+                .unwrap_or_else(|error| panic!("the sync pipeline builds: {error:?}"));
+            Self { pipeline, word }
+        })
+    }
+
+    fn encode(&self, encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>, value: u32) {
+        encoder.setRenderPipelineState(&self.pipeline);
+        encoder.setScissorRect(MTLScissorRect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        });
+        // SAFETY: the word is 4 bytes and outlives the run; `value` is 4
+        // bytes, which Metal copies when it encodes; the draw is 3 vertices
+        // that the vertex function makes from their ids.
+        unsafe {
+            encoder.setFragmentBuffer_offset_atIndex(Some(&self.word), 0, 0);
+            encoder.setFragmentBytes_length_atIndex(NonNull::from(&value).cast(), 4, 1);
+            encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+        }
+    }
+}
+
+/// A zeroed shared 4-byte buffer.
+fn shared_word(device: &ProtocolObject<dyn MTLDevice>) -> Mtl<dyn MTLBuffer> {
+    let buffer = device
+        .newBufferWithLength_options(4, MTLResourceOptions::StorageModeShared)
+        .expect("a 4-byte buffer");
+    write_word(&buffer, 0);
+    buffer
+}
+
+fn write_word(buffer: &ProtocolObject<dyn MTLBuffer>, value: u32) {
+    // SAFETY: a shared 4-byte buffer that no GPU work uses now: each frame
+    // writes it before its submit, after the last one completed.
+    unsafe { buffer.contents().cast::<u32>().write_volatile(value) }
+}
+
+/// [`PASSES`] clear passes on `target`; with `sync`, the last one ends
+/// with the sync draw.
+fn encode_frame(
+    buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+    target: &ProtocolObject<dyn MTLTexture>,
+    sync: Option<(&SyncDraw, u32)>,
+) {
+    autoreleasepool(|_| {
+        for pass in 0..PASSES {
+            let descriptor = MTLRenderPassDescriptor::new();
+            // SAFETY: index 0 is within Metal's colour attachments.
+            let attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+            attachment.setTexture(Some(target));
+            let shade = pass as f64 / PASSES as f64;
+            attachment.setClearColor(MTLClearColor {
+                red: shade,
+                green: shade,
+                blue: shade,
+                alpha: 1.0,
+            });
+            attachment.setLoadAction(MTLLoadAction::Clear);
+            attachment.setStoreAction(MTLStoreAction::Store);
+            let encoder = buffer
+                .renderCommandEncoderWithDescriptor(&descriptor)
+                .expect("a render encoder");
+            if pass == PASSES - 1
+                && let Some((draw, value)) = sync
+            {
+                draw.encode(&encoder, value);
+            }
+            encoder.endEncoding();
+        }
+    });
+}
+
+/// Commit a 4-byte copy from `from` to `to` on `queue`.
+fn commit_copy(
+    queue: &ProtocolObject<dyn MTLCommandQueue>,
+    from: &ProtocolObject<dyn MTLBuffer>,
+    to: &ProtocolObject<dyn MTLBuffer>,
+) -> Mtl<dyn MTLCommandBuffer> {
+    autoreleasepool(|_| {
+        let buffer = queue.commandBuffer().expect("a command buffer");
+        let blit = buffer.blitCommandEncoder().expect("a blit encoder");
+        // SAFETY: both buffers are 4 bytes and outlive the run.
+        unsafe {
+            blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(from, 0, to, 0, 4)
+        };
+        blit.endEncoding();
+        buffer.commit();
+        buffer
+    })
+}
+
+/// Commit an empty buffer on `queue`.
+fn commit_empty(queue: &ProtocolObject<dyn MTLCommandQueue>) -> Mtl<dyn MTLCommandBuffer> {
+    autoreleasepool(|_| {
+        let buffer = queue.commandBuffer().expect("a command buffer");
+        buffer.commit();
+        buffer
+    })
+}
+
+/// A completed buffer's GPU start and end, host ns.
+fn times(buffer: &ProtocolObject<dyn MTLCommandBuffer>) -> (u64, u64) {
+    (
+        secs_to_host_ns(buffer.GPUStartTime()),
+        secs_to_host_ns(buffer.GPUEndTime()),
+    )
+}
+
+fn wait_completed(buffer: &ProtocolObject<dyn MTLCommandBuffer>) {
+    let deadline = Instant::now() + WAIT;
+    while buffer.status() != MTLCommandBufferStatus::Completed {
+        assert_ne!(
+            buffer.status(),
+            MTLCommandBufferStatus::Error,
+            "the buffer errored"
+        );
+        assert!(Instant::now() < deadline, "the buffer completes");
+        std::thread::yield_now();
+    }
+}
+
+/// The frame's target: 2048 x 2048 Bgra8, 16 MiB.
+fn target(device: &wgpu::Device) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("gpu_completion_stand_in_target"),
+        size: wgpu::Extent3d {
+            width: 2048,
+            height: 2048,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Bgra8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    })
+}
+
+/// Run [`FRAMES`] stand-in frames, each followed by `arm`'s sentinel and
+/// waited on before the next; `None` without a Metal device.
+fn run(arm: Arm) -> Option<Vec<Reading>> {
+    let _device_lock = METAL_DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (device, queue) = match metal_device() {
+        Ok(pair) => pair,
+        Err(reason) => {
+            eprintln!("gpu_completion stand-in test skipped: {reason}");
+            return None;
+        }
+    };
+    // SAFETY: the raw device, queues and texture are only retained and used
+    // to make buffers and a pipeline and to encode and commit work; none is
+    // destroyed.
+    let raw_device = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }
+        .map(|hal| hal.raw_device().clone())
+        .expect("a Metal device");
+    // SAFETY: as above.
+    let raw_queue = unsafe { queue.as_hal::<wgpu::hal::api::Metal>() }
+        .map(|hal| hal.as_raw().retain())
+        .expect("a Metal queue");
+    let other = raw_device.newCommandQueue().expect("a second queue");
+    let texture = target(&device);
+    // SAFETY: as above.
+    let raw_target = unsafe { texture.as_hal::<wgpu::hal::api::Metal>() }
+        .map(|hal| hal.raw_handle().retain())
+        .expect("a Metal texture");
+    let mut ring = GpuCompletion::new(&queue);
+    let sync = (arm == Arm::SyncWord).then(|| {
+        // The returned wgpu buffer is the one the frame would bind; the
+        // stand-in writes the same Metal buffer through its raw draw.
+        let _bound = ring
+            .sync_word(&device)
+            .expect("a Metal device makes a word");
+        let word = ring.sync_word_raw().expect("the ring's word").retain();
+        SyncDraw::new(&raw_device, word)
+    });
+    let unrelated = shared_word(&raw_device);
+    let unrelated_copy = shared_word(&raw_device);
+    let mut readings = Vec::with_capacity(FRAMES);
+    for frame in 0..FRAMES {
+        let value = u32::try_from(frame).expect("a few frames") + 1;
+        if let Some(draw) = &sync {
+            write_word(&draw.word, 0);
+        }
+        ring.clear_copied_word();
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("gpu_completion_stand_in_frame"),
+        });
+        // SAFETY: the raw encoder only records render passes on the target
+        // this run owns, and a draw writing the ring's word; nothing is
+        // destroyed, and nothing else encodes on this encoder.
+        let frame_buffer = unsafe {
+            encoder.as_hal_mut::<wgpu::hal::api::Metal, _, _>(|hal| {
+                let buffer = hal
+                    .and_then(|hal| hal.raw_command_buffer())
+                    .expect("an open Metal encoder")
+                    .retain();
+                encode_frame(
+                    &buffer,
+                    &raw_target,
+                    sync.as_ref().map(|draw| (draw, value)),
+                );
+                buffer
+            })
+        };
+        queue.submit(std::iter::once(encoder.finish()));
+        let submitted = GpuCompletion::submit_returned();
+        let commit_start = Instant::now();
+        let control = match arm {
+            Arm::Empty | Arm::SyncWord => {
+                let _ = ring.after_present(Some(frame as u64), submitted);
+                None
+            }
+            Arm::EmptyElsewhere => Some(commit_empty(&other)),
+            Arm::UnrelatedCopy => Some(commit_copy(&raw_queue, &unrelated, &unrelated_copy)),
+        };
+        let commit_ns = u64::try_from(commit_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        wait_completed(&frame_buffer);
+        let sentinel = if let Some(buffer) = &control {
+            wait_completed(buffer);
+            times(buffer)
+        } else {
+            let deadline = Instant::now() + WAIT;
+            while !ring.settled() {
+                assert!(Instant::now() < deadline, "the sentinel completes");
+                std::thread::yield_now();
+            }
+            // This frame's poll popped the last frame's sentinel: one left.
+            ring.times_in_flight()[0].expect("the ring's sentinel completed")
+        };
+        readings.push(Reading {
+            frame: times(&frame_buffer),
+            sentinel,
+            word: sync
+                .as_ref()
+                .map(|_| (value, ring.copied_word().expect("the ring copies its word"))),
+            commit_ns,
+        });
+    }
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(WAIT),
+        })
+        .expect("the frames complete");
+    Some(readings)
+}
+
+/// The arm's line, printed for the floor's record: early frames, the
+/// margin's spread (µs) and the median commit (µs).
+fn summary(arm: Arm, readings: &[Reading]) -> String {
+    let mut margins: Vec<i64> = readings.iter().map(Reading::margin_ns).collect();
+    margins.sort_unstable();
+    let mut commits: Vec<u64> = readings.iter().map(|reading| reading.commit_ns).collect();
+    commits.sort_unstable();
+    let us = |ns: i64| ns as f64 / 1_000.0;
+    format!(
+        "{arm:?}: early {}/{}, sentinel end − frame end µs min {:.1} p50 {:.1} max {:.1}, \
+         commit p50 {:.1} µs",
+        readings.iter().filter(|reading| reading.early()).count(),
+        readings.len(),
+        us(margins[0]),
+        us(margins[margins.len() / 2]),
+        us(margins[margins.len() - 1]),
+        commits[commits.len() / 2] as f64 / 1_000.0
+    )
+}
+
+/// Assert that `control` ended before its frame on at least
+/// [`CONTROL_EARLY`] frames: the comparison can see an overlap.
+fn assert_control_overlaps(control: Arm, readings: &[Reading]) {
+    let early = readings.iter().filter(|reading| reading.early()).count();
+    assert!(
+        early >= CONTROL_EARLY,
+        "the control {control:?} ended before its frame on only {early} of {} frames (it must \
+         on {CONTROL_EARLY}): the stand-in frame is too short to show an overlap",
+        readings.len()
+    );
+}
+
+/// F-11 arm (a), headless: the ring's empty sentinel never ends before its
+/// frame's own GPU end, while an empty buffer on a second queue does (the
+/// control). The empty sentinel runs no GPU work: Metal stamps it when it
+/// retires it, after the frame (see the module's measurements). Metal does
+/// not promise that order, so this test is the alarm if it changes.
+#[test]
+fn the_empty_sentinel_ends_after_its_frames_own_gpu_end() {
+    let (Some(empty), Some(control)) = (run(Arm::Empty), run(Arm::EmptyElsewhere)) else {
+        return;
+    };
+    eprintln!(
+        "gpu_completion stand-in (a): {}",
+        summary(Arm::Empty, &empty)
+    );
+    eprintln!(
+        "gpu_completion stand-in (a): {}",
+        summary(Arm::EmptyElsewhere, &control)
+    );
+    assert_control_overlaps(Arm::EmptyElsewhere, &control);
+    let early: Vec<usize> = (0..empty.len())
+        .filter(|&frame| empty[frame].early())
+        .collect();
+    assert!(
+        early.is_empty(),
+        "the empty sentinel ended before its frame on frames {early:?}: {:?}",
+        early.iter().map(|&frame| empty[frame]).collect::<Vec<_>>()
+    );
+}
+
+/// F-11 arm (c), headless: with the sync word, the ring's sentinel copies
+/// what the frame's last pass wrote on every frame, and never ends before
+/// the frame; a copy on the same queue of a buffer the frame does not write
+/// (the control) ends before it. So the order comes from the word: Metal's
+/// hazard tracking holds the copy until the pass that writes the word is
+/// done. Fails if the ring drops the copy (no word arrives), copies a
+/// buffer the frame does not write, or commits on a queue of its own (the
+/// copy then ends early: no tracking across queues).
+#[test]
+fn a_sync_word_sentinel_waits_for_its_frames_last_pass() {
+    let (Some(synced), Some(control)) = (run(Arm::SyncWord), run(Arm::UnrelatedCopy)) else {
+        return;
+    };
+    eprintln!(
+        "gpu_completion stand-in (c): {}",
+        summary(Arm::SyncWord, &synced)
+    );
+    eprintln!(
+        "gpu_completion stand-in (c): {}",
+        summary(Arm::UnrelatedCopy, &control)
+    );
+    assert_control_overlaps(Arm::UnrelatedCopy, &control);
+    let words: Vec<Option<(u32, u32)>> = synced.iter().map(|reading| reading.word).collect();
+    assert!(
+        words
+            .iter()
+            .all(|word| word.is_some_and(|(written, copied)| written == copied)),
+        "each sentinel copies its own frame's word (written, copied): {words:?}"
+    );
+    let early: Vec<usize> = (0..synced.len())
+        .filter(|&frame| synced[frame].early())
+        .collect();
+    assert!(
+        early.is_empty(),
+        "the sync word's sentinel ended before its frame on frames {early:?}: {:?}",
+        early.iter().map(|&frame| synced[frame]).collect::<Vec<_>>()
+    );
+}

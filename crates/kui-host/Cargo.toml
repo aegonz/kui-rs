@@ -50,3 +50,16 @@ objc2-quartz-core-03.workspace = true
 kui-frame = { workspace = true, features = ["testing"] }
 pollster.workspace = true
 serde_json.workspace = true
+
+# The G-time sentinel's raw-Metal stand-in frame (F-11): render passes and a
+# 1-pixel draw encoded by hand. wgpu-hal already builds these parts of the
+# same package.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-metal-03 = { workspace = true, features = [
+    "MTLLibrary",
+    "MTLPixelFormat",
+    "MTLRenderCommandEncoder",
+    "MTLRenderPass",
+    "MTLRenderPipeline",
+    "MTLTexture",
+] }

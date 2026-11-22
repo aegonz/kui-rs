@@ -455,6 +455,21 @@ pub(crate) fn display_sync(surface: &wgpu::Surface<'_>) -> Option<bool> {
     Some(layer.displaySyncEnabled())
 }
 
+/// The layer's `framebufferOnly`, which wgpu-hal sets on every configure:
+/// on only when the usage is exactly a render attachment, so a drawable a
+/// pass may also sample, copy or store into turns it off. `None` when the
+/// surface is not Metal.
+///
+/// A read, under wgpu-hal's lock and with no transaction, like
+/// [`display_sync`]: every configure calls it, on the frame thread.
+pub(crate) fn framebuffer_only(surface: &wgpu::Surface<'_>) -> Option<bool> {
+    // SAFETY: the hal surface is used only to lock its layer and read one
+    // property, which wgpu-hal itself writes under the same lock.
+    let hal = unsafe { surface.as_hal::<wgpu::hal::api::Metal>() }?;
+    let layer = hal.render_layer().lock();
+    Some(layer.framebufferOnly())
+}
+
 fn with_layer(surface: &wgpu::Surface<'_>, apply: impl FnOnce(&CAMetalLayer)) -> bool {
     // SAFETY: the hal surface is used only to lock its layer and set layer
     // properties, which wgpu-hal itself does under the same lock when it

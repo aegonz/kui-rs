@@ -102,15 +102,22 @@ objc2-quartz-core-03 = { package = "objc2-quartz-core", version = "0.3.2", defau
     # The window's own layer overrides `nextDrawable`.
     "objc2-metal",
 ] }
-# G-time: an empty sentinel command buffer per frame on wgpu's Metal queue,
-# polled for its `GPUEndTime`. The package is already in Cargo.lock
-# (wgpu-hal); `objc2-core-foundation` (for `CFTimeInterval`) adds a lock
-# edge to a package that is already there.
+# G-time: a sentinel command buffer per frame on wgpu's Metal queue, polled
+# for its `GPUEndTime`, empty or with one blit copy of the frame's sync word
+# (F-11). The package is already in Cargo.lock (wgpu-hal);
+# `objc2-core-foundation` (for `CFTimeInterval`) adds a lock edge to a
+# package that is already there.
 objc2-metal-03 = { package = "objc2-metal", version = "0.3.2", default-features = false, features = [
     "std",
     "objc2-core-foundation",
+    "MTLAllocation",
+    "MTLBlitCommandEncoder",
+    "MTLBuffer",
     "MTLCommandBuffer",
+    "MTLCommandEncoder",
     "MTLCommandQueue",
+    "MTLDevice",
+    "MTLResource",
     # Drawables' presented handlers: their id and presented time.
     "MTLDrawable",
     "block2",
