@@ -13,7 +13,10 @@ use kui_records::{
     DeltaFlags, EffectRec, FrameDelta, Layer, LineCap, LineRec, Paint, PaletteEntry, PropId,
     QuadRec, RowIndex, RowKind, RowLocal, SegmentHeader, SegmentId, flags,
 };
-use kui_render::{EncodeMode, FrameReport, Outcome, RetainedTarget, WindowConfig, WindowRenderer};
+use kui_render::{
+    DeviceShared, EncodeMode, FrameReport, Outcome, RetainedTarget, TextureWrite, WindowConfig,
+    WindowRenderer,
+};
 use kui_types::Color;
 
 /// Wide enough that a moved viewport (100 × 80) is under a fifth of it:
@@ -140,7 +143,9 @@ impl Place {
     }
 }
 
-/// A small quad at `place`.
+/// A small quad at `place`: one in ten a shadow, half of those pixel-fixed
+/// (under the turned rows their spread reaches further on the device's
+/// axes than on the row's).
 fn quad(rng: &mut Rng, row: u32, place: Place) -> QuadRec {
     let [x, y] = place.point(rng);
     let rect = [
@@ -149,6 +154,20 @@ fn quad(rng: &mut Rng, row: u32, place: Place) -> QuadRec {
         x + 2.0 + rng.unit() * 18.0,
         y + 2.0 + rng.unit() * 14.0,
     ];
+    if rng.below(10) == 0 {
+        let (sigma, spread) = (rng.unit() * 4.0, rng.unit() * 8.0 - 1.0);
+        let shadow = QuadRec::shadow(rect, paint(rng), sigma, spread, row_index(row));
+        let shadow = if rng.below(3) == 0 {
+            shadow.with_radii([3.0; 4])
+        } else {
+            shadow
+        };
+        return if rng.below(2) == 0 {
+            shadow.with_common_flags(flags::PIXEL_FIXED)
+        } else {
+            shadow
+        };
+    }
     let mut record = QuadRec::new(rect, paint(rng), row_index(row));
     if rng.below(4) == 0 {
         record = record.with_radii([2.0; 4]);
@@ -1326,6 +1345,58 @@ fn a_snapped_capped_line_under_a_stretched_row_draws_inside_its_footprint() {
     }
 }
 
+/// A pixel-fixed shadow under a turned row draws nothing past its
+/// footprint. Its spread and blur grow its box along the row's turned
+/// axes, so on the device a corner reaches up to the square root of 2
+/// times as far as on an axis: a damaged frame that draws or clears it
+/// must still cover every pixel it touches. One shadow is all spread (a
+/// hard, opaque box), one is blurred.
+#[test]
+fn a_pixel_fixed_shadow_under_a_turned_row_draws_inside_its_footprint() {
+    let mut pair = Pair::new(config(CLEAR));
+    let (sin, cos) = 45.0f32.to_radians().sin_cos();
+    let turned =
+        RowLocal::new(row(0), RowKind::Affine).with_affine([[cos, sin], [-sin, cos], [0.0, 0.0]]);
+    let mut delta = FrameDelta::new();
+    write_rows(&mut delta, &[common::root_row(1.0, 0.0, 0.0), turned]);
+    write_quad(&mut delta, 0, [200.0, 150.0, 230.0, 170.0], RED);
+    pair.apply(&delta);
+    assert_eq!(pair.render().outcome, Outcome::Full);
+    let shadow = |centre: [f32; 2], sigma: f32, spread: f32| {
+        // The rect's centre at `centre` on the device, under the turn.
+        let x = cos * centre[0] + sin * centre[1];
+        let y = -sin * centre[0] + cos * centre[1];
+        QuadRec::shadow(
+            [x - 5.0, y - 5.0, x + 5.0, y + 5.0],
+            Paint::Literal(BLUE),
+            sigma,
+            spread,
+            row_index(1),
+        )
+        .with_common_flags(flags::PIXEL_FIXED)
+    };
+    let shadows = [
+        shadow([60.0, 60.0], 0.0, 20.0),
+        shadow([160.0, 80.0], 4.0, 6.0),
+    ];
+    delta.reset();
+    for (index, quad) in shadows.iter().enumerate() {
+        write_quads(&mut delta, 1 + index as u32, &[*quad]);
+    }
+    pair.apply(&delta);
+    let report = pair.render();
+    assert!(matches!(report.outcome, Outcome::Damaged(_)), "{report:?}");
+    assert_eq!(pair.differing(), 0, "drawn");
+    delta.reset();
+    for index in 0..shadows.len() {
+        delta.remove_segment(segment_id(1 + index as u32));
+    }
+    pair.apply(&delta);
+    let report = pair.render();
+    assert!(matches!(report.outcome, Outcome::Damaged(_)), "{report:?}");
+    assert_eq!(pair.differing(), 0, "cleared");
+}
+
 /// A frame opens no pass past the last epoch it draws in: a quad repainted
 /// before an effect barrier is drawn in one pass, with no barrier; one
 /// after it takes the second pass.
@@ -1918,6 +1989,168 @@ fn a_lost_picture_is_redrawn_whole() {
     assert_eq!(pair.differing(), 0, "after the switches");
 }
 
+/// Keeps the GPU busy: a pass long enough to outlast the next few frames,
+/// so the window's next submission waits behind it.
+fn keep_busy(shared: &DeviceShared) {
+    let busy = common::busy_pipeline(shared, 200_000);
+    let busy_target = target();
+    let mut encoder = shared
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    common::busy_pass(&mut encoder, &busy, &busy_target);
+    shared.submit(encoder.finish());
+}
+
+fn wait_done(window: &mut WindowRenderer) {
+    while !window.poll_completion() {
+        std::thread::yield_now();
+    }
+}
+
+/// A block freed on a staged frame that then submits nothing (an identical
+/// frame: the segment removed was off the target) is retired once the
+/// submissions before it are done, not held until some later frame
+/// submits.
+#[test]
+fn a_block_freed_by_an_identical_frame_is_retired_without_a_later_submit() {
+    let shared = common::shared();
+    let mut pair = Pair::new(config(CLEAR));
+    let mut delta = one_quad(0, [20.0, 20.0, 60.0, 50.0]);
+    write_quad(&mut delta, 1, [400.0, 60.0, 440.0, 90.0], BLUE);
+    pair.apply(&delta);
+    assert_eq!(pair.render().outcome, Outcome::Full);
+    wait_done(&mut pair.damaged);
+    keep_busy(&shared);
+    // A frame submitted behind the busy pass.
+    delta.reset();
+    write_quad(&mut delta, 0, [20.0, 20.0, 60.0, 50.0], BLUE);
+    pair.apply(&delta);
+    assert!(matches!(pair.render().outcome, Outcome::Damaged(_)));
+    delta.reset();
+    delta.remove_segment(segment_id(1));
+    let applied = pair.damaged.apply(&delta);
+    assert!(!applied.in_place, "the GPU was busy: the frame is staged");
+    let alone = pair.damaged.counters().damage.copies_alone;
+    let report = pair.damaged.render(&pair.a);
+    assert_eq!(report.outcome, Outcome::IdenticalComposite, "{report:?}");
+    assert_eq!(
+        pair.damaged.counters().damage.copies_alone,
+        alone,
+        "nothing submitted"
+    );
+    wait_done(&mut pair.damaged);
+    delta.reset();
+    pair.damaged.apply(&delta);
+    assert_eq!(pair.damaged.counters().store.retiring_bytes, 0);
+}
+
+/// A frame that awaits a resync ends the frame it began: the FULL delta's
+/// apply after it runs its own completion check. The waiting frame began
+/// with the window's last submission running (so it would have staged);
+/// by the FULL delta that submission is done, and its writes go in place.
+#[test]
+fn a_frame_awaiting_a_resync_ends_its_frame() {
+    let shared = common::shared();
+    let mut pair = Pair::new(config(CLEAR));
+    let mut delta = one_quad(0, [20.0, 20.0, 60.0, 50.0]);
+    pair.apply(&delta);
+    assert_eq!(pair.render().outcome, Outcome::Full);
+    wait_done(&mut pair.damaged);
+    keep_busy(&shared);
+    delta.reset();
+    write_quad(&mut delta, 0, [20.0, 20.0, 60.0, 50.0], BLUE);
+    pair.apply(&delta);
+    assert!(matches!(pair.render().outcome, Outcome::Damaged(_)));
+    pair.damaged.simulate_content_loss();
+    let waiting = pair.render();
+    assert!(waiting.awaiting_resync, "{waiting:?}");
+    wait_done(&mut pair.damaged);
+    let mut full = one_quad(0, [20.0, 20.0, 60.0, 50.0]);
+    write_quad(&mut full, 0, [20.0, 20.0, 60.0, 50.0], BLUE);
+    full.flags.insert(DeltaFlags::FULL);
+    let applied = pair.damaged.apply(&full);
+    assert!(
+        applied.in_place,
+        "a fresh completion check saw the GPU done"
+    );
+    pair.reference.apply(&full);
+    assert_eq!(pair.render().outcome, Outcome::Full);
+    assert_eq!(pair.differing(), 0);
+}
+
+/// A frame during which an upload wait timed out (a buffer or region may
+/// have been reused while the GPU read it) leaves no picture to trust: the
+/// next frame is drawn whole, whether the frame drew or had nothing to
+/// draw.
+#[test]
+fn a_frame_whose_upload_wait_timed_out_leaves_no_picture() {
+    let mut pair = Pair::new(config(CLEAR));
+    let mut delta = one_quad(0, [20.0, 20.0, 60.0, 50.0]);
+    pair.apply(&delta);
+    assert_eq!(pair.render().outcome, Outcome::Full);
+    // Drawn in rects.
+    delta.reset();
+    write_quad(&mut delta, 0, [20.0, 20.0, 60.0, 50.0], BLUE);
+    pair.apply(&delta);
+    pair.damaged.time_out_an_upload_wait();
+    assert!(matches!(pair.render().outcome, Outcome::Damaged(_)));
+    assert!(!pair.damaged.damage_rects().is_empty());
+    assert_eq!(pair.render().outcome, Outcome::Full, "after a drawn frame");
+    assert!(
+        pair.damaged.damage_rects().is_empty(),
+        "a frame drawn whole for want of a picture gathered no rects"
+    );
+    // Nothing to draw.
+    delta.reset();
+    pair.apply(&delta);
+    assert_eq!(pair.render().outcome, Outcome::Full, "the resync's apply");
+    assert_eq!(pair.render().outcome, Outcome::IdenticalComposite);
+    pair.damaged.time_out_an_upload_wait();
+    assert_eq!(pair.render().outcome, Outcome::IdenticalComposite);
+    assert_eq!(
+        pair.render().outcome,
+        Outcome::Full,
+        "after an identical frame"
+    );
+    assert_eq!(pair.differing(), 0);
+}
+
+/// A texture write while no drawn kind samples textures damages nothing:
+/// the frame after it has nothing to draw, and the write's copy goes out
+/// on its own.
+#[test]
+fn a_texture_write_no_kind_samples_damages_nothing() {
+    let shared = common::shared();
+    let mut pair = Pair::new(config(CLEAR));
+    pair.apply(&one_quad(0, [20.0, 20.0, 60.0, 50.0]));
+    assert_eq!(pair.render().outcome, Outcome::Full);
+    let texture = shared.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("a texture no kind samples"),
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let alone = pair.damaged.counters().damage.copies_alone;
+    assert!(pair.damaged.write_texture(&TextureWrite {
+        texture: &texture,
+        mip_level: 0,
+        origin: wgpu::Origin3d::ZERO,
+        size: texture.size(),
+        data: &[7; 64],
+    }));
+    assert_eq!(pair.render().outcome, Outcome::IdenticalComposite);
+    assert_eq!(pair.damaged.counters().damage.copies_alone, alone + 1);
+    assert_eq!(pair.differing(), 0);
+}
+
 /// A damage area that a running submission may still read is not written
 /// in place: with the GPU busy, damaged frames in a row (whose full lists
 /// write nothing) stage their lists once every area is taken, and the
@@ -2065,6 +2298,7 @@ fn list_staged_then_patched(drawn: bool) -> bool {
         write_quads(&mut delta, 1, &run(400.0, 2, 1));
     }
     pair.apply(&delta);
+    let alone = pair.damaged.counters().damage.copies_alone;
     let report = pair.render();
     if drawn {
         assert!(matches!(report.outcome, Outcome::Damaged(_)), "{report:?}");
@@ -2074,6 +2308,13 @@ fn list_staged_then_patched(drawn: bool) -> bool {
     assert!(report.lists_built, "drawn {drawn}: {report:?}");
     if !b_staged || pair.damaged.counters().encode.order_staged == order_staged {
         return false;
+    }
+    if !drawn {
+        assert_eq!(
+            pair.damaged.counters().damage.copies_alone,
+            alone + 1,
+            "the identical frame's staged copy went out alone"
+        );
     }
     let (tag, last) = pair.damaged.order_region_tag();
     assert_eq!(
@@ -2130,12 +2371,14 @@ fn a_row_that_becomes_a_viewport_and_back_is_redrawn_right() {
     );
     pair.apply(&delta);
     assert_eq!(pair.render().outcome, Outcome::Full);
-    for (local, what) in [(scroll, "a viewport"), (plain, "plain again")] {
-        delta.reset();
-        delta.write_row(PropId::new(1, 0).expect("small"), local);
-        pair.apply(&delta);
-        let report = pair.render();
-        assert_ne!(report.outcome, Outcome::IdenticalComposite, "{what}");
-        assert_eq!(pair.differing(), 0, "{what}");
-    }
+    delta.reset();
+    delta.write_row(PropId::new(1, 0).expect("small"), scroll);
+    pair.apply(&delta);
+    let report = pair.render();
+    assert_ne!(report.outcome, Outcome::IdenticalComposite, "a viewport");
+    assert_eq!(pair.differing(), 0, "a viewport");
+    // Plain again: the quad the viewport hid is drawn again in rects.
+    delta.reset();
+    delta.write_row(PropId::new(1, 0).expect("small"), plain);
+    pair.damaged_holding(&delta, [150, 100, 180, 130], "plain again");
 }

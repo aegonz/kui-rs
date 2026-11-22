@@ -1,7 +1,8 @@
 //! Damage: what changed since the last drawn frame, as at most a few
 //! device-pixel rects, and the draws that redraw only those.
 //!
-//! **Sources.** Only explicit notes damage anything, never a key's value:
+//! **Sources.** Only explicit notes damage anything (a changed order key
+//! notes its runs gone; a key set to its own value notes nothing):
 //! - the drawn runs the store noted gone (removed, replaced by runs of
 //!   another shape, moved in painter's order): each at its old box, its
 //!   bounds under its row as the last drawn frame read it (the old map and
@@ -465,6 +466,10 @@ impl Encoder {
     /// Count a frame [`crate::WindowRenderer::render`] redrew whole, for
     /// `why` (none: no picture to damage, or a change that damages it all).
     pub(crate) fn count_full(&mut self, why: Option<Full>) {
+        if why.is_none() {
+            // Nothing was gathered: no earlier frame's rects stay reported.
+            self.damage.rects.rects.clear();
+        }
         let stats = &mut self.damage.stats;
         stats.full_frames += 1;
         match why {

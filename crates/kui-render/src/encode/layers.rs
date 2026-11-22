@@ -225,13 +225,22 @@ fn is_container(row: &RowLocal) -> bool {
 }
 
 /// The smallest scale of an affine's linear part: its smallest singular
-/// value.
+/// value, as the determinant over the largest, in f64. The difference of
+/// the two eigenvalues' sum and root would cancel catastrophically on a
+/// row that scales one axis thousands of times more than the other (a
+/// zoomed chart's time axis).
 pub(crate) fn smallest_scale(affine: &Affine) -> f32 {
-    let [[a, b], [c, d]] = [affine[0], affine[1]];
+    let [a, b] = affine[0].map(f64::from);
+    let [c, d] = affine[1].map(f64::from);
     let sum = a * a + b * b + c * c + d * d;
-    let det = a * d - b * c;
+    let det = (a * d - b * c).abs();
     let root = (sum * sum - 4.0 * det * det).max(0.0).sqrt();
-    ((sum - root) * 0.5).max(0.0).sqrt()
+    let largest = ((sum + root) * 0.5).sqrt();
+    if largest > 0.0 {
+        ((det / largest) as f32).max(0.0)
+    } else {
+        0.0
+    }
 }
 
 /// From `start` upward: the nearest container row, and the map from
@@ -1700,6 +1709,43 @@ mod tests {
         assert!((smallest_scale(&scale) - 2.0).abs() < 1e-5);
         let turn = [[0.0, 4.0], [-4.0, 0.0], [0.0, 0.0]];
         assert!((smallest_scale(&turn) - 4.0).abs() < 1e-4);
+        // A row stretched thousands of times more on one axis: in f32 the
+        // eigenvalues' difference cancelled to 0.707 and 1.414.
+        for (wide, narrow) in [(4096.0f32, 0.62f32), (8192.0, 1.23), (1.0e5, 0.01)] {
+            let stretched = [[wide, 0.0], [0.0, narrow], [0.0, 0.0]];
+            let found = smallest_scale(&stretched);
+            assert!(
+                (found - narrow).abs() <= narrow * 1e-6,
+                "{wide} x {narrow}: {found}"
+            );
+            if wide > 1.0e4 {
+                continue;
+            }
+            // Turned, its f32 entries no longer hold `narrow` exactly: the
+            // reference is the textbook form in f64, whose cancellation
+            // costs about 1e-16 times the squared stretch (1e-9 here).
+            let (sin, cos) = 0.3f32.sin_cos();
+            let turned = [
+                [wide * cos, wide * sin],
+                [-narrow * sin, narrow * cos],
+                [0.0, 0.0],
+            ];
+            let [[a, b], [c, d]] = [turned[0].map(f64::from), turned[1].map(f64::from)];
+            let sum = a * a + b * b + c * c + d * d;
+            let det = a * d - b * c;
+            let root = (sum * sum - 4.0 * det * det).sqrt();
+            let reference = ((sum - root) * 0.5).sqrt() as f32;
+            let found = smallest_scale(&turned);
+            assert!(
+                (found - reference).abs() <= reference * 1e-5,
+                "turned {wide} x {narrow}: {found} against {reference}"
+            );
+        }
+        assert_eq!(smallest_scale(&[[0.0; 2]; 3]), 0.0);
+        assert_eq!(
+            smallest_scale(&[[f32::NAN, 0.0], [0.0, 1.0], [0.0, 0.0]]),
+            0.0
+        );
     }
 
     #[test]

@@ -238,6 +238,19 @@ impl KindAlloc {
         self.retiring = 0;
         self.reset_reader = self.reset_reader.max(reader);
     }
+
+    /// The frame being built ends with no submission (nothing staged), so
+    /// no submission after `last` reads what it freed: blocks queued for a
+    /// later one wait for `last` instead, and are not held until some later
+    /// frame submits.
+    pub(crate) fn unsubmitted(&mut self, last: u64) {
+        let len = self.pending.len();
+        for at in 0..self.queued {
+            let entry = &mut self.pending[(self.head + at) % len];
+            entry.reader = entry.reader.min(last);
+        }
+        self.reset_reader = self.reset_reader.min(last);
+    }
 }
 
 #[cfg(test)]

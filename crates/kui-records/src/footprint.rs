@@ -123,9 +123,12 @@ impl Footprint for QuadRec {
         }
     }
 
+    /// A pixel-fixed shadow's spread and blur grow its box along its row's
+    /// axes, which a turned row turns: a corner then reaches up to the
+    /// square root of 2 times as far along the device's axes.
     fn device_pad(&self) -> f32 {
         if pixel_fixed(self.flags) {
-            base_pad(self.flags) + self.reach()
+            base_pad(self.flags) + self.reach() * std::f32::consts::SQRT_2
         } else {
             base_pad(self.flags)
         }
@@ -218,7 +221,11 @@ mod tests {
         assert_eq!(shadow.local_bounds(), [-7.0, -7.0, 17.0, 17.0]);
         let fixed = shadow.with_common_flags(flags::PIXEL_FIXED);
         assert_eq!(fixed.local_bounds(), [0.0, 0.0, 10.0, 10.0]);
-        assert_eq!(fixed.device_pad(), AA_PAD_PX + 7.0);
+        assert_eq!(
+            fixed.device_pad(),
+            AA_PAD_PX + 7.0 * std::f32::consts::SQRT_2,
+            "a turned row's corner"
+        );
         let inset = QuadRec::shadow([0.0, 0.0, 10.0, 10.0], Paint::slot(1), 1.0, -8.0, R0);
         assert_eq!(
             inset.local_bounds(),

@@ -468,9 +468,23 @@ impl Uploader {
         resync
     }
 
+    /// Whether a wait timed out since the last [`Self::take_resync`]: a
+    /// buffer or region may have been reused while the GPU read it, so the
+    /// target a frame drew is not trusted.
+    pub(crate) const fn resync_pending(&self) -> bool {
+        self.resync
+    }
+
     fn timed_out(&mut self) {
         self.stats.upload_wait_timeouts += 1;
         self.resync = true;
+    }
+
+    /// A wait timed out, as if the GPU had stalled past the bound. For
+    /// tests.
+    #[cfg(feature = "testing")]
+    pub(crate) fn time_out(&mut self) {
+        self.timed_out();
     }
 
     /// From now on every write is refused: the device is lost.
