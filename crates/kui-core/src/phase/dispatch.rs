@@ -73,9 +73,11 @@
 //! silence the main root's keys and a modal root takes them by carrying
 //! it. An unhandled Tab, or Shift-Tab, moves the focus to the next, or
 //! previous, `FOCUSABLE` node in tree order within the focused node's
-//! root, passing a node laid out at zero size (it cannot be seen),
-//! wrapping once (with no focus: the first, or last, in the last
-//! root with `KEYS`, or else in the window's first root). So a modal root
+//! root, passing a node laid out at zero size (a node mounted since the
+//! last frame, not laid out yet, is a stop; only the node's own size
+//! counts, not its ancestors'), wrapping once (with no focus: the first,
+//! or last, in the last root with `KEYS`, or else in the window's first
+//! root). So a modal root
 //! keeps the focus that is in it. That is O(the root's nodes), on that
 //! key's frame only.
 //!
@@ -294,10 +296,11 @@ pub(super) struct InputState {
     /// lease's from outside any handler ([`super::Lease::focus`]), before
     /// the next input.
     asked: Asked,
-    /// A first down, or a handler's focus ask, since the last dispatch's
-    /// end; it stays set while a press lasts. The long press's deadline and
-    /// the focus asked are checked only while it is set, so it is set
-    /// whenever either exists (see [`Phases::settled`]).
+    /// A first down or a focus ask (a handler's or a lease's), since the
+    /// last dispatch's end that ran with it set; it stays set while a press
+    /// lasts. The long press's deadline and the focus asked are checked
+    /// only while it is set, so it is set whenever either exists (see
+    /// [`Phases::settled`]).
     armed: bool,
     /// The press in progress, for its gestures.
     gesture: Option<Gesture>,
@@ -454,6 +457,14 @@ fn has_area(&[_, _, width, height]: &[f32; 4]) -> bool {
     width > 0.0 && height > 0.0
 }
 
+/// Whether Tab may stop at `node`: it has area in the last frame's
+/// layout, or it was mounted since and has no layout yet (a modal opened
+/// in the same batch as the Tab).
+fn tab_stop(tree: &Tree, node: NodeId) -> bool {
+    let index = node.index() as usize;
+    tree.entries[index].committed.is_none() || has_area(&tree.rects[index])
+}
+
 /// `node`'s origin under `base` when `at` lies in its rect (one node
 /// tested).
 pub(super) fn inside(
@@ -563,17 +574,17 @@ impl Phases {
     /// order-changing move, a `POINTER`, `OVERLAY` or `CURSOR` change),
     /// re-test the chain at the pointer's last position, while it is in
     /// the window and no captor holds it; `Leave` and `Enter` go out only
-    /// if it changed. A
-    /// restructure between frames waits for the frame it asks for, on
-    /// fresh rects; one that asks for none (a flags change) is re-tested at
-    /// once. A press whose target unmounted is cancelled here too, and a
-    /// focus that unmounted falls back (see the module doc), and a lease's
-    /// focus ask lands. Call it
-    /// after the frame's present, or before the next dispatch when it had
-    /// none; a second call with nothing new does nothing.
+    /// if it changed. A restructure between frames waits for the frame it
+    /// asks for, on fresh rects; one that asks for none (a flags change)
+    /// is re-tested at once. A press whose target unmounted is cancelled
+    /// here too, and a focus that unmounted falls back (see the module
+    /// doc). A lease's focus ask lands first, whatever else is new. Call
+    /// it after the frame's present, or before the next dispatch when it
+    /// had none; a second call with nothing new does nothing.
     pub fn rehover(&mut self, now: Instant) {
         if self.input.asked.waits() {
-            // A lease's ask, for a window that builds no frame (occluded).
+            // A lease's ask: before the next dispatch, and for a window
+            // that builds no frame (occluded).
             self.take_asked(Stamp::at(now), now);
         }
         self.keep_hits();
@@ -626,7 +637,7 @@ impl Phases {
         self.input.next.last().map(|hop| hop.node)
     }
 
-    /// One input, then the focus a handler took for its node.
+    /// One input, then the focus asked for during it.
     fn one(&mut self, input: &Input, text: &str, now: Instant) {
         debug_assert!(self.settled(), "a focus ask or a press unarmed");
         self.visits.dispatch();
@@ -1291,8 +1302,9 @@ impl Phases {
 
     /// Tab: the focus to the next `FOCUSABLE` node in tree order within
     /// the focused node's root, or the previous one when `back`, passing
-    /// nodes laid out at zero size, wrapping once. With no focus: the first, or last, in the last root with
-    /// `KEYS`, or else in the window's first root.
+    /// nodes laid out at zero size, wrapping once. With no focus: the
+    /// first, or last, in the last root with `KEYS`, or else in the
+    /// window's first root.
     fn tab(&mut self, back: bool, stamp: Stamp, now: Instant) {
         let table = &self.tree.table;
         let focus = self.input.focus;
@@ -1311,9 +1323,7 @@ impl Phases {
                     break;
                 }
                 past = true;
-            } else if has(table, node, NodeFlags::FOCUSABLE)
-                && has_area(&self.tree.rects[node.index() as usize])
-            {
+            } else if has(table, node, NodeFlags::FOCUSABLE) && tab_stop(&self.tree, node) {
                 first = first.or(Some(node));
                 last = Some(node);
                 if !past {
