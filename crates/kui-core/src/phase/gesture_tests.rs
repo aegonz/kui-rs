@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::dispatch_tests::{As, HANDLES, PLAIN, Pad, TAKES, Win, down, mv, stamp, up};
+use super::dispatch_tests::{As, CAPTURES, HANDLES, PLAIN, Pad, TAKES, Win, down, mv, stamp, up};
 use super::*;
 use crate::input::{Button, Input, Modifiers, Point, Stamp, WheelPhase};
 
@@ -527,6 +527,105 @@ fn a_latch_outlives_a_leave_and_a_scroll_begun_over_nothing_drops() {
     assert_eq!(
         w.send(&[scroll(0.0, WheelPhase::Began)]),
         ["inner wheel 0 at 50 50 Began"]
+    );
+}
+
+/// An end with no latch goes nowhere: no node holds its sequence. Momentum
+/// begun over nothing latches nothing, and its cancel or end, with the
+/// pointer since come over a node, is not hit-tested to that node (as
+/// kui-app's cancel of a sequence kui-core never latched must not be).
+/// Control: a latched sequence's cancel reaches its node.
+#[test]
+fn an_end_with_no_latch_goes_nowhere() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.add(root, "inner", [100.0, 100.0, 100.0, 100.0], HANDLES);
+    w.frame();
+    for end in [WheelPhase::Cancelled, WheelPhase::MomentumEnded] {
+        w.send(&[mv(700.0, 700.0)]);
+        assert!(w.send(&[scroll(1.0, WheelPhase::MomentumBegan)]).is_empty());
+        w.send(&[mv(150.0, 150.0)]);
+        assert!(w.send(&[scroll(0.0, end)]).is_empty(), "{end:?}");
+    }
+    w.send(&[scroll(0.0, WheelPhase::Began)]);
+    assert_eq!(
+        w.send(&[scroll(0.0, WheelPhase::Cancelled)]),
+        ["inner wheel 0 at 50 50 Cancelled"]
+    );
+}
+
+/// A list, a grip that captures on a down, and a pane, side by side.
+fn list_grip_pane() -> Win {
+    let mut w = Win::new();
+    let root = w.root();
+    w.add(root, "list", [0.0, 0.0, 100.0, 100.0], HANDLES);
+    w.add(root, "grip", [300.0, 0.0, 100.0, 100.0], CAPTURES);
+    w.add(root, "pane", [600.0, 0.0, 100.0, 100.0], HANDLES);
+    w.frame();
+    w
+}
+
+/// A sequence's end opens the latch even when a captor takes it: a
+/// sequence begun over the list latched it; a grip captures and takes the
+/// sequence's end; after the capture, momentum that opens a sequence of
+/// its own is hit-tested, so it reaches the pane under the pointer, not
+/// the list.
+#[test]
+fn an_end_under_a_captor_opens_the_latch() {
+    let mut w = list_grip_pane();
+    w.send(&[mv(50.0, 50.0)]);
+    for phase in [WheelPhase::Began, WheelPhase::Ended] {
+        w.send(&[scroll(1.0, phase)]);
+    }
+    w.send(&[scroll(1.0, WheelPhase::MomentumBegan)]);
+    w.send(&[mv(350.0, 50.0), down(350.0, 50.0)]);
+    w.take();
+    assert_eq!(
+        w.send(&[scroll(0.0, WheelPhase::MomentumEnded)]),
+        ["grip wheel 0 at 50 50 MomentumEnded"]
+    );
+    w.send(&[up(350.0, 50.0), mv(650.0, 50.0)]);
+    assert_eq!(
+        w.send(&[scroll(1.0, WheelPhase::MomentumBegan)]),
+        ["pane wheel 1 at 50 50 MomentumBegan"]
+    );
+}
+
+/// A captor holds the sequence it began: the cancel that ends the last
+/// sequence (lifted over the list with no momentum) and the next one's
+/// start go to the grip, and after the capture the rest of that sequence,
+/// its end too, stays on the grip though the pointer is over the pane.
+#[test]
+fn a_captor_holds_the_sequence_it_began() {
+    let mut w = list_grip_pane();
+    w.send(&[mv(50.0, 50.0)]);
+    for phase in [WheelPhase::Began, WheelPhase::Changed, WheelPhase::Ended] {
+        w.send(&[scroll(1.0, phase)]);
+    }
+    w.send(&[mv(350.0, 50.0), down(350.0, 50.0)]);
+    w.take();
+    assert_eq!(
+        w.send(&[
+            scroll(0.0, WheelPhase::Cancelled),
+            scroll(0.0, WheelPhase::Began)
+        ]),
+        [
+            "grip wheel 0 at 50 50 Cancelled",
+            "grip wheel 0 at 50 50 Began"
+        ]
+    );
+    w.send(&[up(350.0, 50.0), mv(650.0, 50.0)]);
+    assert_eq!(
+        w.send(&[
+            scroll(1.0, WheelPhase::Changed),
+            scroll(0.0, WheelPhase::Ended),
+            scroll(0.0, WheelPhase::Cancelled)
+        ]),
+        [
+            "grip wheel 1 at 350 50 Changed",
+            "grip wheel 0 at 350 50 Ended",
+            "grip wheel 0 at 350 50 Cancelled"
+        ]
     );
 }
 
