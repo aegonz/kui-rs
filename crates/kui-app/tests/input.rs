@@ -90,7 +90,7 @@ fn short(event: &Event<'_>) -> String {
         Event::Move { at } => format!("move {} {}", at.x, at.y),
         Event::Down { at, .. } => format!("down {} {}", at.x, at.y),
         Event::Up { at, .. } => format!("up {} {}", at.x, at.y),
-        Event::Wheel { delta, .. } => format!("wheel {}", delta.y),
+        Event::Wheel { delta, phase, .. } => format!("wheel {} {phase:?}", delta.y),
         Event::Click { at, count, .. } => format!("click {} {} x{count}", at.x, at.y),
         Event::DragStart { from, at, .. } => {
             format!("drag {} {} to {} {}", from.x, from.y, at.x, at.y)
@@ -394,10 +394,146 @@ fn signal(delta: ScrollDelta, at: Instant) -> PointerSignalEvent {
 }
 
 fn sequence(kind: WheelSequenceKind) -> WindowEvent {
+    in_sequence(7, kind)
+}
+
+fn in_sequence(id: u64, kind: WheelSequenceKind) -> WindowEvent {
     WindowEvent::WheelSequence(WheelSequenceEvent {
-        id: WheelSequenceId(7),
+        id: WheelSequenceId(id),
         kind,
     })
+}
+
+/// Trackpad sequence `id`'s fingers at `at`: a touch, a pan of `dy` and
+/// the lift.
+fn touch_pan_lift(id: u64, dy: f32, at: Instant) -> [WindowEvent; 3] {
+    let (x, y, timestamp) = (10.0, 10.0, timestamp(at));
+    [
+        PointerGestureEvent::PanZoomStart { x, y, timestamp },
+        PointerGestureEvent::PanZoomUpdate {
+            pan_delta: (0.0, dy),
+            scale_delta: 0.0,
+            x,
+            y,
+            timestamp,
+        },
+        PointerGestureEvent::PanZoomEnd { x, y, timestamp },
+    ]
+    .map(|gesture| in_sequence(id, WheelSequenceKind::Direct(gesture)))
+}
+
+/// Trackpad sequence `id`'s momentum at `at`: a start and an update of
+/// `dy` each, and the end.
+fn momentum_of(id: u64, dy: f64, at: Instant) -> [WindowEvent; 3] {
+    [
+        (PointerMomentumPhase::Start, dy),
+        (PointerMomentumPhase::Update, dy),
+        (PointerMomentumPhase::End, 0.0),
+    ]
+    .map(|(phase, y)| {
+        let signal = signal(ScrollDelta::Pixels { x: 0.0, y }, at);
+        in_sequence(
+            id,
+            WheelSequenceKind::Momentum(PointerMomentumEvent { signal, phase }),
+        )
+    })
+}
+
+/// A hand-driven core whose board logs into `log`, with a `POINTER` chip
+/// at its origin (50 × 50 points).
+fn core_with_chip(log: &Log) -> Core {
+    let mut core = Core::new(Some(log));
+    let root = core.core.root();
+    let spec = MountSpec {
+        flags: NodeFlags::POINTER,
+        ..MountSpec::new(NodeKind::new(1))
+    };
+    let chip = Chip {
+        log: Arc::clone(log),
+    };
+    core.core
+        .lease()
+        .mount(Some(root), At::End, spec, chip)
+        .unwrap();
+    core.build();
+    core
+}
+
+/// F-232: a lift with no momentum is its sequence's last event, so when
+/// momentum then opens a sequence of its own, kui-app first ends the last
+/// one with a `Cancelled` wheel. The chip that took the lifted scroll
+/// hears that cancel, and the momentum is hit-tested afresh: it reaches
+/// the board under the pointer, not the chip.
+#[test]
+fn momentum_after_a_lift_with_no_momentum_is_hit_tested_afresh() {
+    let log = Log::default();
+    let mut core = core_with_chip(&log);
+    core.event(&moved(10.0, 10.0, core.now));
+    for event in &touch_pan_lift(7, 3.0, core.now) {
+        core.event(event);
+    }
+    core.build();
+    log.lock().unwrap().clear();
+    core.event(&moved(300.0, 300.0, core.now));
+    for event in &momentum_of(8, 1.0, core.now) {
+        core.event(event);
+    }
+    core.build();
+    assert_eq!(
+        *log.lock().unwrap(),
+        [
+            "chip leave",
+            "board move 300 300",
+            "chip wheel 0 Cancelled",
+            "board wheel 0 Cancelled",
+            "board wheel 1 MomentumBegan",
+            "board wheel 1 Momentum",
+            "board wheel 0 MomentumEnded"
+        ]
+    );
+}
+
+/// kui-app ends the last sequence only while kui-core holds it open, once:
+/// a sequence lifted with no momentum hears one `Cancelled` when the next
+/// one starts; a sequence that ended with its momentum hears none, and
+/// the next one costs no extra dispatch; nor does a sequence the OS
+/// cancelled (its cancel came from kui-core's latch), and the one after
+/// it reaches no node.
+#[test]
+fn a_new_sequence_ends_the_last_one_only_while_it_is_open() {
+    let log = Log::default();
+    let mut core = core_with_chip(&log);
+    core.event(&moved(10.0, 10.0, core.now));
+    let cancels = |log: &Log| {
+        let lines = std::mem::take(&mut *log.lock().unwrap());
+        lines
+            .iter()
+            .filter(|line| *line == "chip wheel 0 Cancelled")
+            .count()
+    };
+    let frame = |core: &mut Core, events: &[WindowEvent]| {
+        for event in events {
+            core.event(event);
+        }
+        let before = core.dispatches();
+        core.build();
+        core.dispatches() - before
+    };
+    let at = core.now;
+    frame(&mut core, &touch_pan_lift(7, 3.0, at));
+    cancels(&log);
+    let ended = [touch_pan_lift(8, 3.0, at), momentum_of(8, 1.0, at)].concat();
+    assert_eq!(frame(&mut core, &ended), 7, "the cancel, then six");
+    assert_eq!(cancels(&log), 1, "the lifted sequence's");
+    assert_eq!(frame(&mut core, &touch_pan_lift(9, 3.0, at)), 3);
+    assert_eq!(cancels(&log), 0, "the last sequence ended");
+    let lost = WindowEvent::Input(InputEvent::PointerCaptureLost {
+        timestamp: timestamp(at),
+    });
+    frame(&mut core, &[lost]);
+    assert_eq!(cancels(&log), 1, "kui-core's, to its latch");
+    assert_eq!(frame(&mut core, &touch_pan_lift(10, 3.0, at)), 4);
+    assert_eq!(cancels(&log), 0, "no node holds the cancelled sequence");
 }
 
 /// The host's wheel events reach the board as points: a wheel's lines at

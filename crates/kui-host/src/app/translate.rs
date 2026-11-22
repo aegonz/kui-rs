@@ -60,9 +60,10 @@
 //!
 //! So the fingers' part and the momentum each end once. A lift with no
 //! momentum after it is its sequence's last event: a consumer learns that
-//! the sequence is over when the next one starts. kui-app passes the core
-//! no id, so momentum that opens its own sequence after such a lift goes
-//! to the core's latch of the sequence before it.
+//! the sequence is over when the next one starts. kui-app does just that:
+//! it ends such a sequence for kui-core with a cancelled wheel when an
+//! event of another id arrives, so momentum that opens its own sequence
+//! after the lift is not taken by the latch of the sequence before it.
 //!
 //! Every pointer, key and modifier event is stamped with its OS event time
 //! through the host's [`EventClock`]. A focus change arrives as an AppKit

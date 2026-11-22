@@ -13,7 +13,7 @@ use kui_frame::{ControlFlow, SlotOutcome};
 use kui_host::app::host_calls::{HostCallCell, HostCalls};
 use kui_host::app::wake::{WakeReason, WakeSlot};
 use kui_host::app::window_loop::{FrameContext, UiCore};
-use kui_host::event::{PointerMomentumPhase, WheelSequenceKind, WindowEvent};
+use kui_host::event::{PointerMomentumPhase, WheelSequenceId, WheelSequenceKind, WindowEvent};
 use kui_host::graphics::surface::SurfaceFrame;
 use kui_host::input::{
     EventTimestamp, InputEvent, KeyboardEvent, MouseButton, NamedKey, PointerGestureEvent,
@@ -136,6 +136,9 @@ pub struct CoreWindow {
     repaint_owed: bool,
     /// The input waiting for the next produce point.
     pending: Pending,
+    /// The trackpad sequence kui-core holds open: the last wheel it was
+    /// given of that sequence did not end it ([`WheelPhase::ends`]).
+    wheel_open: Option<WheelSequenceId>,
     /// The window is covered: the loop builds no frame, so input is
     /// dispatched as it arrives.
     occluded: bool,
@@ -412,6 +415,7 @@ impl CoreWindow {
             resync_run: 0,
             repaint_owed: false,
             pending: Pending::new(),
+            wheel_open: None,
             occluded: false,
             now: Instant::now(),
             builds: 0,
@@ -518,6 +522,27 @@ impl CoreWindow {
         self.clean
     }
 
+    /// Before `input`, a wheel of trackpad sequence `id`: when kui-core
+    /// still holds another sequence open, end it with a `Cancelled` wheel
+    /// at `input`'s stamps (F-232). A lift with no momentum after it is
+    /// its sequence's last event, and kui-core's latch, which keeps a
+    /// sequence on the node it began over, would otherwise take momentum
+    /// that opens a sequence of its own. kui-core passes an end with no
+    /// latch to no node, so a sequence it never latched hears nothing.
+    fn follow(&mut self, id: WheelSequenceId, input: Input) {
+        let Input::Wheel { phase, stamp, .. } = input else {
+            return;
+        };
+        if self.wheel_open.is_some_and(|open| open != id) {
+            self.pending.push(Input::Wheel {
+                delta: Point::ZERO,
+                phase: WheelPhase::Cancelled,
+                stamp,
+            });
+        }
+        self.wheel_open = (!phase.ends()).then_some(id);
+    }
+
     /// Dispatch the waiting input at `now`, after keeping the hover chain
     /// against the last frame when its present never came (a clean build,
     /// a failed acquire or present).
@@ -578,7 +603,9 @@ impl CoreWindow {
 
 impl<T: Blit> UiCore<T> for CoreWindow {
     /// Pointer and key input waits in the window's [`Pending`], coalesced,
-    /// for the next produce point; the scheduler times it itself. While
+    /// for the next produce point; the scheduler times it itself. A
+    /// trackpad sequence kui-core still holds open when another starts (a
+    /// lift with no momentum) is ended first with a `Cancelled` wheel. While
     /// the window is covered the loop builds no frame, so input is
     /// dispatched as it arrives, and covering it flushes what waits and
     /// cancels any press. A resize or a scale change lays the window out
@@ -599,6 +626,9 @@ impl<T: Blit> UiCore<T> for CoreWindow {
             | WindowEvent::PointerGesture(_)
             | WindowEvent::WheelSequence(_) => {
                 if let Some(input) = wheel(event) {
+                    if let WindowEvent::WheelSequence(sequence) = event {
+                        self.follow(sequence.id, input);
+                    }
                     self.pending.push(input);
                     if self.occluded {
                         self.dispatch(now);
