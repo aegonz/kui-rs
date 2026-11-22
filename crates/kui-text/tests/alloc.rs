@@ -165,7 +165,10 @@ fn place_allocates_nothing() {
             width += table
                 .place(black_box(price.as_bytes()), 13.0, out)
                 .expect("every byte accepted");
-            black_box(&out[..price.len()]);
+            let line_y = table.baseline(13.0, 16.0);
+            for glyph in &out[..price.len()] {
+                black_box(table.locate(glyph, 13.0, line_y));
+            }
         }
         width
     };
@@ -183,7 +186,7 @@ fn place_allocates_nothing() {
     assert_eq!(
         allocations() - before,
         0,
-        "allocations in 10,000 changed prices read and placed"
+        "allocations in 10,000 changed prices read, placed and located"
     );
     assert_eq!(engine.counters().shape_invocations, shapes, "and no shape");
 }
