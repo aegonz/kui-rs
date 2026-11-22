@@ -1187,9 +1187,10 @@ mod tests {
     /// their target's corner onto the drawable, then writes its own value
     /// to the word in a final 1-pixel draw on the drawable, and the
     /// sentinel the present commits copies that value, every frame, every
-    /// other one paced (its sentinel committed before the present call). The sentinel is committed while the frame still runs, so a
-    /// copy that did not wait for the draw (one committed before the
-    /// submit, or on a queue of its own) would carry the last frame's
+    /// other one paced (its sentinel committed before the present call).
+    /// The sentinel is committed while the frame still runs, so a copy
+    /// that did not wait for the draw (one committed before the submit, or
+    /// on a queue of its own) would carry the last frame's
     /// value, and a sentinel without the copy, or a copy of a buffer the
     /// frame does not write, the zero the test leaves between frames. A
     /// surface made without it has no word. Needs a Metal device, not a

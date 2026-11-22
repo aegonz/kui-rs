@@ -65,6 +65,27 @@ pub struct TrailTimes {
     pub end_ns: u64,
 }
 
+/// What [`TrailingPass::read`] found: every frame's pass with times, and
+/// how many frames have none, by cause.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrailRead {
+    pub times: Vec<TrailTimes>,
+    /// Frames with a timestamp that is not a time: zero (not written when
+    /// resolved), Metal's error value, or one at or before the stamps'
+    /// epoch.
+    pub unwritten: usize,
+    /// Frames whose pass ends before it begins, which Apple GPUs report
+    /// under load.
+    pub reversed: usize,
+}
+
+/// Why a frame's pass has no times.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoTimes {
+    Unwritten,
+    Reversed,
+}
+
 /// The run's trailing passes: the pipeline, query sets with room for the
 /// run's frames, and the frame record each slot was used by.
 pub struct TrailingPass {
@@ -195,14 +216,14 @@ impl TrailingPass {
 
     /// Wait for every frame's GPU work, resolve every frame's timestamps in
     /// a submission of their own, wait for it, and return each frame's pass
-    /// on the run's stamp clock. A frame with a timestamp the GPU did not
-    /// write (zero, or Metal's error value) or a pass that ends before it
-    /// begins is left out. Call it once, after the run's last frame was
+    /// on the run's stamp clock. A frame with a timestamp that is not a
+    /// time, or a pass that ends before it begins, is left out and counted
+    /// ([`TrailRead`]). Call it once, after the run's last frame was
     /// submitted.
-    pub fn read(&self, shared: &DeviceShared) -> Result<Vec<TrailTimes>, String> {
+    pub fn read(&self, shared: &DeviceShared) -> Result<TrailRead, String> {
         let used = u32::try_from(self.records.len()).unwrap_or(u32::MAX);
         if used == 0 {
-            return Ok(Vec::new());
+            return Ok(TrailRead::default());
         }
         // A resolve shares no tracked resource with the frames, so Metal
         // may run it beside the last ones: wait for them first.
@@ -247,24 +268,33 @@ impl TrailingPass {
         // Both clocks are host ns: the offset from the GPU's to the run's
         // stamps, read now.
         let offset = host_lead_over_stamps();
-        let times = data
-            .chunks_exact(FRAME_BYTES as usize)
-            .zip(&self.records)
-            .filter_map(|(pair, &record)| {
-                let (begin, end) = pair.split_at(8);
-                let tick = |bytes: &[u8]| {
-                    u64::from_le_bytes(bytes.try_into().expect("an 8-byte timestamp"))
-                };
-                trail_times(record, (tick(begin), tick(end)), self.period, offset)
-            })
-            .collect();
-        Ok(times)
+        let mut read = TrailRead::default();
+        for (pair, &record) in data.chunks_exact(FRAME_BYTES as usize).zip(&self.records) {
+            let (begin, end) = pair.split_at(8);
+            let tick =
+                |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().expect("an 8-byte timestamp"));
+            match trail_times(record, (tick(begin), tick(end)), self.period, offset) {
+                Ok(times) => read.times.push(times),
+                Err(NoTimes::Unwritten) => read.unwritten += 1,
+                Err(NoTimes::Reversed) => read.reversed += 1,
+            }
+        }
+        Ok(read)
     }
 }
 
 /// Block until the queue's last submission is done, at most
 /// [`RESOLVE_WAIT`]: zero-timeout polls through the device's maintain lock,
 /// with a short sleep between them, as [`DeviceShared::wait`] does.
+///
+/// That the earlier frames are done too rests on Metal completing one
+/// queue's command buffers in the order they were committed: wgpu-hal's
+/// Metal fence takes the value of any buffer it finds completed
+/// (`wgpu-hal-30.0.2/src/metal/mod.rs:1272-1284`), and Metal may run
+/// buffers that share nothing side by side. First light's frames share
+/// the retained target, so each one's passes wait for the last's. The
+/// test that reads straight after unwaited frames makes the last frame
+/// the long one in half its runs and a middle one in the other half.
 fn last_frames_done(shared: &DeviceShared) -> Result<(), String> {
     let start = Instant::now();
     loop {
@@ -283,12 +313,24 @@ fn last_frames_done(shared: &DeviceShared) -> Result<(), String> {
 }
 
 /// The frame at `record`'s pass from its (begin, end) `ticks`, on the run's
-/// stamp clock; `None` if either timestamp is not one (see [`stamp_of`]) or
-/// the pass ends before it begins, which Apple GPUs report under load.
-fn trail_times(record: usize, ticks: (u64, u64), period: f64, offset: u64) -> Option<TrailTimes> {
-    let begin_ns = stamp_of(ticks.0, period, offset)?;
-    let end_ns = stamp_of(ticks.1, period, offset)?;
-    (end_ns >= begin_ns).then_some(TrailTimes {
+/// stamp clock; no times if either timestamp is not one (see [`stamp_of`])
+/// or the pass ends before it begins.
+fn trail_times(
+    record: usize,
+    ticks: (u64, u64),
+    period: f64,
+    offset: u64,
+) -> Result<TrailTimes, NoTimes> {
+    let (Some(begin_ns), Some(end_ns)) = (
+        stamp_of(ticks.0, period, offset),
+        stamp_of(ticks.1, period, offset),
+    ) else {
+        return Err(NoTimes::Unwritten);
+    };
+    if end_ns < begin_ns {
+        return Err(NoTimes::Reversed);
+    }
+    Ok(TrailTimes {
         record,
         begin_ns,
         end_ns,
@@ -335,7 +377,7 @@ fn stamp_of(ticks: u64, period: f64, offset: u64) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{TrailTimes, stamp_of, trail_times};
+    use super::{NoTimes, TrailTimes, stamp_of, trail_times};
 
     /// Ticks are scaled by the period before the offset moves them onto
     /// the run's clock. Apple silicon's period is 1, so the window test
@@ -364,11 +406,20 @@ mod tests {
             begin_ns,
             end_ns,
         };
-        assert_eq!(trail_times(7, (10, 30), 1.0, 4), Some(times(6, 26)));
-        assert_eq!(trail_times(7, (10, 10), 1.0, 4), Some(times(6, 6)));
-        assert_eq!(trail_times(7, (30, 10), 1.0, 4), None, "reversed");
-        assert_eq!(trail_times(7, (0, 30), 1.0, 4), None, "no begin");
-        assert_eq!(trail_times(7, (10, u64::MAX), 1.0, 4), None, "an error end");
-        assert_eq!(trail_times(7, (3, 30), 1.0, 4), None, "before the epoch");
+        assert_eq!(trail_times(7, (10, 30), 1.0, 4), Ok(times(6, 26)));
+        assert_eq!(trail_times(7, (10, 10), 1.0, 4), Ok(times(6, 6)));
+        assert_eq!(trail_times(7, (30, 10), 1.0, 4), Err(NoTimes::Reversed));
+        let unwritten = Err(NoTimes::Unwritten);
+        assert_eq!(trail_times(7, (0, 30), 1.0, 4), unwritten, "no begin");
+        assert_eq!(
+            trail_times(7, (10, u64::MAX), 1.0, 4),
+            unwritten,
+            "an error end"
+        );
+        assert_eq!(
+            trail_times(7, (3, 30), 1.0, 4),
+            unwritten,
+            "before the epoch"
+        );
     }
 }
