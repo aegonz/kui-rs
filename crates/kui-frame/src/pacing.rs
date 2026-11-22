@@ -188,7 +188,7 @@
 
 use std::time::Duration;
 
-use crate::gpu_time::{GPU_REF_FRAMES, GpuPrediction, GpuTimes};
+use crate::gpu_time::{GPU_REF_FRAMES, GpuPrediction, GpuTimes, order_statistic};
 use crate::presented_join::refreshes_after_target;
 use crate::reserve::{
     GpuEndOutcome, Landing, PacePath, PresentedOutcome, ReserveController, ReserveKey, Scheduled,
@@ -722,9 +722,15 @@ pub struct Pacer {
     /// The first frame id whose G-time joins [`Self::gpu`]: frames called
     /// before the G-times were last cleared ran on another display or path.
     gpu_from_id: u64,
-    /// The one-sided plan's baseline g_ref; `None` until
-    /// [`GPU_REF_FRAMES`] G-times are known.
+    /// The one-sided plan's baseline g_ref, the median of the first
+    /// [`GPU_REF_FRAMES`] predictions since the G-times were last cleared;
+    /// `None` until then.
     gpu_ref: Option<u64>,
+    /// Those predictions, `gpu_ref_len` of them so far. Boxed, as `gpu` is
+    /// (2 KB an unpaced loop never reads); one allocation, in
+    /// [`Pacer::new`].
+    gpu_ref_from: Box<[u64; GPU_REF_FRAMES as usize]>,
+    gpu_ref_len: usize,
     /// A measurement arm, not the product: the plan's learned quantity held
     /// at this value (m on the call-lead plans, E on the GPU-end plan).
     fixed_lead_ns: Option<i64>,
@@ -770,6 +776,8 @@ impl Pacer {
             last_called_id: None,
             gpu_from_id: 0,
             gpu_ref: None,
+            gpu_ref_from: Box::new([0; GPU_REF_FRAMES as usize]),
+            gpu_ref_len: 0,
             fixed_lead_ns: None,
             counts: PaceCounts::default(),
         }
@@ -836,8 +844,14 @@ impl Pacer {
         if frame_id >= self.gpu_from_id {
             self.gpu.push(gpu_ns);
             self.gpu_predicted = self.gpu.predict();
-            if self.gpu_ref.is_none() && self.gpu.pushed() >= GPU_REF_FRAMES {
-                self.gpu_ref = self.gpu.median_ns();
+            if self.gpu_ref.is_none()
+                && let Some(prediction) = self.gpu_predicted
+            {
+                self.gpu_ref_from[self.gpu_ref_len] = prediction.predicted_ns;
+                self.gpu_ref_len += 1;
+                if self.gpu_ref_len == self.gpu_ref_from.len() {
+                    self.gpu_ref = Some(order_statistic(&mut self.gpu_ref_from[..], 500));
+                }
             }
         }
         if let Some(frame) = self
@@ -862,6 +876,7 @@ impl Pacer {
         self.gpu.clear();
         self.gpu_predicted = None;
         self.gpu_ref = None;
+        self.gpu_ref_len = 0;
         self.gpu_from_id = match self.last_called_id {
             Some(id) => id.saturating_add(1),
             None => 0,
@@ -3640,8 +3655,31 @@ mod tests {
         );
     }
 
+    /// F-245: the one-sided plan's g_ref is the median of the first 256
+    /// predictions, as the offline proof took it, not the median G-time. On
+    /// G-times of 1.0, 1.0, 1.0 and 1.4 ms in turn, every prediction is
+    /// 1.4 ms (the 0.9 quantile, under the cap) and so is g_ref, where the
+    /// median G-time, the baseline before, is 1.0 ms: the fallback then
+    /// called every frame 0.4 ms early. A clear starts it over.
+    #[test]
+    fn g_ref_is_the_median_of_the_first_256_predictions() {
+        let mut pacer = Pacer::new();
+        let gpu = |id: u64| if id % 4 == 3 { 1_400 * US } else { MS };
+        // The 8th G-time gives the first prediction, the 263rd the 256th.
+        for id in 0..262 {
+            pacer.on_gpu_time(id, gpu(id));
+        }
+        assert_eq!(pacer.gpu_prediction(), Some(1_400 * US));
+        assert_eq!(pacer.gpu.median_ns(), Some(MS));
+        assert_eq!(pacer.gpu_ref, None, "255 predictions");
+        pacer.on_gpu_time(262, gpu(262));
+        assert_eq!(pacer.gpu_ref, Some(1_400 * US));
+        pacer.clear_gpu();
+        assert_eq!((pacer.gpu_ref, pacer.gpu_ref_len), (None, 0));
+    }
+
     /// The fallback, m' = m + max(0, g_hat − g_ref): g_ref is the median
-    /// once 256 G-times are known; a GPU step up raises the call lead by
+    /// of the first 256 predictions; a GPU step up raises the call lead by
     /// the step, and a step down never takes it below m.
     #[test]
     fn the_one_sided_plan_never_calls_later_than_m() {
