@@ -1,5 +1,6 @@
-//! The presented-time ring: Metal's presented handlers hand each drawable's
-//! `presentedTime` to the window's render thread through it.
+//! The presented-time ring: the platform's presented handlers (Metal's, on
+//! macOS) hand each drawable's presented time to the window's render
+//! thread through it.
 //!
 //! A presented handler runs on a thread Metal does not name, some time
 //! after the drawable reached the glass (or was dropped). It pushes one
@@ -16,7 +17,7 @@
 //! Each push takes the next ticket `t` from `head` and writes slot
 //! `t % capacity` as a sequence lock whose word carries the ticket: it
 //! claims the slot by moving its sequence word from an even value below
-//! `2t + 1` to `2t + 1`, stores the drawable's id and its `presentedTime`,
+//! `2t + 1` to `2t + 1`, stores the drawable's id and its presented time,
 //! then stores `2t + 2`. The ticket in the word is what lets the reader
 //! tell the entry it expects (`2t + 2`) from one not written yet (lower)
 //! and from a later push that lapped it (higher). A push that finds a
@@ -51,15 +52,17 @@ pub const PRESENTED_RING_CAPACITY: usize = 32;
 pub struct PresentedEntry {
     /// The drawable's `drawableID`, unique per layer.
     pub drawable_id: u64,
-    /// The drawable's `presentedTime`, in host seconds
-    /// (`CACurrentMediaTime`'s clock). Metal reports 0 for a drawable it
-    /// could not time, or did not show.
+    /// When the drawable reached the glass, in seconds on the platform's
+    /// presentation clock: on macOS, Metal's `presentedTime`, on
+    /// `CACurrentMediaTime`'s clock. The host that pushes the entry is the
+    /// one that turns it into an `Instant`. 0 means no reading: Metal
+    /// reports 0 for a drawable it could not time, or did not show.
     pub presented_host_s: f64,
 }
 
 impl PresentedEntry {
-    /// The presented time in host seconds, or `None` when the handler had
-    /// no reading: a time of 0, or one that is not a positive finite
+    /// The presented time in seconds on the platform's presentation clock,
+    /// or `None` when the handler had no reading: a time of 0, or one that is not a positive finite
     /// number, is never a time.
     pub fn reading_host_s(self) -> Option<f64> {
         (self.presented_host_s.is_finite() && self.presented_host_s > 0.0)
