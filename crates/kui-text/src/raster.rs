@@ -161,7 +161,9 @@ impl GlyphRasterizer {
     /// Rasterize the glyph `key` names from `font` into `out`: the same
     /// pixels and placement as [`Self::rasterize`] of the cache key it
     /// wraps. The placement is from the glyph's whole-pixel position
-    /// ([`crate::PositionedGlyph::locate`]).
+    /// `(x, y)` ([`crate::PositionedGlyph::locate`], y at the baseline):
+    /// the image's left edge is at `x + placement.left` and its top edge
+    /// at `y - placement.top`, y down.
     ///
     /// `font` must be the face `key` names ([`RasterFonts::for_key`]).
     pub fn rasterize_key(
@@ -336,7 +338,7 @@ mod tests {
     fn locate_is_the_line_origin_position_of_the_shape_alone() {
         let library = three_faces();
         let mut engine = TextEngine::new(&library);
-        let (mut glyphs, mut binned, mut flipped) = (0, 0, 0);
+        let (mut glyphs, mut binned, mut flipped, mut above) = (0, 0, 0, 0);
         for scale in [1.0, 1.5, 2.0] {
             for size in [9.0, 13.0, 17.5, 24.0] {
                 let base = TextStyle::default().font_size(size);
@@ -355,11 +357,14 @@ mod tests {
                             let at = glyph.physical((0.0, run.line_y()));
                             assert_eq!((key, [x, y]), (GlyphKey::new(at.cache_key), [at.x, at.y]));
                             let bin = key.cache_key().x_bin.as_float();
-                            // Resolved at a whole-pixel origin instead, the
-                            // glyph is the same one within a subpixel bin
-                            // and a pixel down: the bin and the truncated y
-                            // may differ, by f32 rounding of the origin.
-                            for (dx, dy) in [(1, 0), (7, 3), (64, 40), (1000, 250)] {
+                            // Paint draws the glyph at `locate`'s position
+                            // plus a whole-pixel origin, with `locate`'s key.
+                            // cosmic-text resolving it at that origin instead
+                            // gives the same glyph within a subpixel bin and
+                            // a pixel row: f32 rounding of the origin can
+                            // change the bin, and above the origin (y < 0)
+                            // its truncation toward zero moves the row.
+                            for (dx, dy) in [(1, 0), (7, 3), (64, 40), (1000, 250), (-20, -40)] {
                                 let moved = glyph.physical((dx as f32, run.line_y() + dy as f32));
                                 let mut same = moved.cache_key;
                                 same.x_bin = key.cache_key().x_bin;
@@ -370,7 +375,11 @@ mod tests {
                                     moved.y,
                                     y + dy
                                 );
-                                flipped += usize::from(moved.y != y + dy);
+                                if dy < 0 {
+                                    above += usize::from(moved.y != y + dy);
+                                } else {
+                                    flipped += usize::from(moved.y != y + dy);
+                                }
                                 let there = moved.x as f32 + moved.cache_key.x_bin.as_float();
                                 let here = (x + dx) as f32 + bin;
                                 assert!((there - here).abs() <= 0.25, "{there} against {here}");
@@ -389,10 +398,14 @@ mod tests {
             binned * 2 > glyphs,
             "anchor: most glyphs sit between pixels ({binned} of {glyphs})"
         );
-        eprintln!(
-            "{flipped} bin or row changes in {} resolutions at a moved origin",
-            glyphs * 4
+        // 26 of 4,392 resolutions at the four positive origins changed bin
+        // or row when this was written.
+        let resolutions = glyphs * 5;
+        assert!(
+            flipped * 20 < resolutions,
+            "{flipped} bin or row changes in {resolutions} resolutions at a moved origin"
         );
+        assert!(above > 0, "anchor: the origin above moves some rows");
     }
 
     #[test]
@@ -421,11 +434,51 @@ mod tests {
             "control: uncapped"
         );
         let empty = engine.shape_style("", &capped, None, 1.0).clone();
+        assert!(empty.displayed_runs().len() <= 1);
         assert!(
             empty
                 .displayed_runs()
                 .iter()
                 .all(|run| run.glyphs().is_empty())
+        );
+        let single = TextStyle::default().font_size(16.0).single_line();
+        let lines = engine.shape_style("one\ntwo", &single, None, 1.0).clone();
+        assert_eq!(
+            lines.displayed_runs().len(),
+            1,
+            "a single line over a newline"
+        );
+        let two = engine
+            .shape_style("one\ntwo", &capped.max_lines(0), None, 1.0)
+            .clone();
+        assert_eq!(
+            two.displayed_runs().len(),
+            2,
+            "control: a newline is a line"
+        );
+        let ellipsis = capped.overflow(TextOverflow::Ellipsis);
+        let cut = engine.shape_style(text, &ellipsis, Some(40.0), 1.0).clone();
+        assert_eq!(cut.displayed_runs().len(), 2, "an ellipsis at two lines");
+        let rtl = engine
+            .shape_style(
+                "\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{5e2}\u{5d5}\u{5dc}\u{5dd} \u{5d8}\u{5d5}\u{5d1}",
+                &capped,
+                Some(30.0),
+                1.0,
+            )
+            .clone();
+        assert!(
+            rtl.glyph_runs().len() > 2,
+            "anchor: the Hebrew wraps past two lines"
+        );
+        assert_eq!(rtl.displayed_runs().len(), 2, "right to left");
+        let flat = engine
+            .shape_style(text, &capped.line_height(0.2), Some(40.0), 1.0)
+            .clone();
+        assert_eq!(
+            flat.displayed_runs().len(),
+            2,
+            "lines closer than their text"
         );
     }
 }
