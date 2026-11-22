@@ -24,11 +24,13 @@
 //! kui-core and kui-host name no part of this crate
 //! (kui-core's `tests/dependency_gate.rs`).
 
+mod drawing;
 mod runner;
 mod window;
 
 pub use runner::{RunError, WindowOptions, run};
-pub use window::{Blit, CoreWindow, Drawing, RESYNC_ASKS, Viewport};
+pub use drawing::{Blit, Drawing};
+pub use window::{CoreWindow, RESYNC_ASKS, Viewport};
 
 #[cfg(feature = "testing")]
 pub mod testing;
