@@ -1444,8 +1444,17 @@ impl FirstLight {
             return;
         };
         match trail.read(&self.shared) {
-            Ok(times) => {
-                for time in times {
+            Ok(read) => {
+                if read.unwritten + read.reversed > 0 {
+                    eprintln!(
+                        "kui-first-light: trailing pass: {} frames without times ({} not \
+                         written, {} reversed)",
+                        read.unwritten + read.reversed,
+                        read.unwritten,
+                        read.reversed
+                    );
+                }
+                for time in read.times {
                     if let Some(record) = self.frames.get_mut(time.record) {
                         record.trail_begin_ns = Some(time.begin_ns);
                         record.trail_end_ns = Some(time.end_ns);
@@ -2714,47 +2723,43 @@ mod tests {
     }
 
     /// The trailing pass's times are read only after the run's last frames
-    /// finish: read straight after frames that nobody waited for, the last
-    /// one [`BUSY`] clear passes long, every frame still has its pass, in
-    /// each of [`RUNS`] runs. A resolve run beside the last frames reads
-    /// timestamps the GPU has not written yet, and those frames get none:
-    /// without the wait, the last frame lost its times in about half the
-    /// runs, so four runs catch it about 15 times in 16.
+    /// finish: read straight after frames that nobody waited for, one of
+    /// them [`BUSY`] clear passes long (the last in half the runs, a middle
+    /// one in the others), no frame's timestamp is unwritten, in each of
+    /// [`RUNS`] runs. A resolve run beside the last frames reads timestamps
+    /// the GPU has not written yet: without the wait, the last frame lost
+    /// its times in about half the runs. A pass that ends before it begins,
+    /// which a loaded GPU can report, is not the wait's to answer.
     #[test]
     fn the_trailing_pass_is_read_after_the_last_frames_finish() {
         const FRAMES: u32 = 8;
-        /// Clear passes before the last frame: milliseconds of GPU time.
+        /// Clear passes before the busy frame: milliseconds of GPU time.
         const BUSY: u32 = 512;
-        const RUNS: usize = 4;
+        const RUNS: u32 = 6;
         let shared = DeviceShared::new(&DeviceOptions::default())
             .unwrap_or_else(|error| panic!("{error}: the GPU tests need a Metal adapter"));
         let bridge = Arc::new(Bridge::default());
         for run in 0..RUNS {
+            let busy_frame = if run % 2 == 0 { FRAMES } else { FRAMES / 2 };
             let mut traced = core_with(&shared, &bridge, &["--trailing-pass"]);
-            assert!(
-                traced.trail.is_some(),
-                "the test's device has timestamp queries"
-            );
             let t0 = Instant::now();
             for frame_id in 1..=FRAMES {
                 let at = t0 + PERIOD * frame_id;
                 assert!(traced.event(&pointer(100.0 + 10.0 * frame_id as f32, 80.0, at), at));
                 assert!(traced.build(&frame(u64::from(frame_id), at)));
-                let busy = if frame_id == FRAMES { BUSY } else { 0 };
+                let busy = if frame_id == busy_frame { BUSY } else { 0 };
                 let frame = encode_only(&mut traced, &shared, busy);
                 let _ = shared.submit(frame.encoder.finish());
             }
-            traced.read_trail();
-            let missing: Vec<u64> = traced
-                .frames
-                .iter()
-                .filter(|record| record.trail_begin_ns.is_none() || record.trail_end_ns.is_none())
-                .map(|record| record.frame_id)
-                .collect();
-            assert_eq!(traced.frames.len(), FRAMES as usize);
-            assert!(
-                missing.is_empty(),
-                "run {run}: frames without their pass's times: {missing:?}"
+            let trail = traced
+                .trail
+                .as_ref()
+                .expect("the test's device has timestamp queries");
+            let read = trail.read(&shared).expect("the run's passes resolve");
+            assert_eq!(
+                (read.unwritten, read.times.len() + read.reversed),
+                (0, FRAMES as usize),
+                "run {run} (busy frame {busy_frame}): (unwritten, frames read) of {read:?}"
             );
         }
     }

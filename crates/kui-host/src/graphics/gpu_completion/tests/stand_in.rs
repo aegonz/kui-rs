@@ -39,8 +39,8 @@
 //!
 //! Every reading must be a time: a buffer's `GPUEndTime` reads 0 before
 //! its completion reaches the CPU, and a frame that read 0 would make any
-//! sentinel look late. [`run`] refuses such a reading, and a frame shorter
-//! than [`MIN_FRAME_NS`].
+//! sentinel look late. [`run`] refuses such a reading; a frame shorter than
+//! [`MIN_FRAME_NS`] makes the run one to repeat (see [`ATTEMPTS`]).
 
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
@@ -58,7 +58,7 @@ use objc2_metal_03::{
     MTLStoreAction, MTLTexture,
 };
 
-use super::{GpuCompletion, METAL_DEVICE, PASSES, metal_device};
+use super::{GpuCompletion, METAL_DEVICE, PASSES, metal_device, skip_without_metal};
 
 /// Frames per arm.
 const FRAMES: usize = 40;
@@ -66,6 +66,13 @@ const FRAMES: usize = 40;
 /// Frames on which a control must end before its frame: more than a
 /// quarter, as the band test's edges ask (it measured 39 or 40 of 40).
 const CONTROL_EARLY: usize = FRAMES / 4 + 1;
+
+/// Runs of an arm and its control before a control that cannot show an
+/// overlap (or a frame too short to) fails the test. GPU work in another
+/// process can take the overlap away for a run (the control read 1 of 40
+/// once beside other sessions' builds); the arm's own assertions hold on
+/// every run, kept or not.
+const ATTEMPTS: usize = 3;
 
 /// The longest any one buffer may take.
 const WAIT: Duration = Duration::from_secs(5);
@@ -312,11 +319,7 @@ fn run(arm: Arm) -> Option<Vec<Reading>> {
     let (device, queue) = match metal_device() {
         Ok(pair) => pair,
         Err(reason) => {
-            assert!(
-                std::env::var_os("KUI_SKIP_METAL_TESTS").is_some_and(|skip| skip == "1"),
-                "{reason}: set KUI_SKIP_METAL_TESTS=1 to skip the stand-in tests"
-            );
-            println!("SKIPPED gpu_completion stand-in test: {reason}");
+            skip_without_metal(&reason);
             return None;
         }
     };
@@ -420,8 +423,7 @@ fn run(arm: Arm) -> Option<Vec<Reading>> {
 }
 
 /// Assert that every reading is a time: each frame started and ended (a
-/// non-zero start, an end after it), each sentinel ended, and the frame's
-/// median span is at least [`MIN_FRAME_NS`].
+/// non-zero start, an end after it) and each sentinel ended.
 fn assert_times(arm: Arm, readings: &[Reading]) {
     for (frame, reading) in readings.iter().enumerate() {
         assert!(
@@ -429,16 +431,22 @@ fn assert_times(arm: Arm, readings: &[Reading]) {
             "{arm:?} frame {frame}: a GPU time read 0 or backwards: {reading:?}"
         );
     }
+}
+
+/// Why a run cannot show an overlap: its frame's median GPU span is under
+/// [`MIN_FRAME_NS`]; `None` when it is long enough.
+fn short_frame(arm: Arm, readings: &[Reading]) -> Option<String> {
     let mut spans: Vec<u64> = readings
         .iter()
         .map(|reading| reading.frame.1 - reading.frame.0)
         .collect();
     spans.sort_unstable();
     let median = spans[spans.len() / 2];
-    assert!(
-        median >= MIN_FRAME_NS,
-        "{arm:?}: the stand-in frame's median GPU span is {median} ns, under {MIN_FRAME_NS}"
-    );
+    (median < MIN_FRAME_NS).then(|| {
+        format!(
+            "{arm:?}: the stand-in frame's median GPU span is {median} ns, under {MIN_FRAME_NS}"
+        )
+    })
 }
 
 /// The arm's line, printed for the floor's record: early frames, the
@@ -461,16 +469,57 @@ fn summary(arm: Arm, readings: &[Reading]) -> String {
     )
 }
 
-/// Assert that `control` ended before its frame on at least
-/// [`CONTROL_EARLY`] frames: the comparison can see an overlap.
-fn assert_control_overlaps(control: Arm, readings: &[Reading]) {
+/// Why `control` cannot vouch for its arm: a frame too short, or it ended
+/// before its frame on fewer than [`CONTROL_EARLY`] frames; `None` when the
+/// comparison can see an overlap.
+fn control_shortfall(control: Arm, readings: &[Reading]) -> Option<String> {
     let early = readings.iter().filter(|reading| reading.early()).count();
-    assert!(
-        early >= CONTROL_EARLY,
-        "the control {control:?} ended before its frame on only {early} of {} frames (it must \
-         on {CONTROL_EARLY}): the stand-in frame is too short to show an overlap",
-        readings.len()
-    );
+    short_frame(control, readings).or_else(|| {
+        (early < CONTROL_EARLY).then(|| {
+            format!(
+                "the control {control:?} ended before its frame on only {early} of {} frames \
+                 (it must on {CONTROL_EARLY}): nothing overlapped the stand-in frame",
+                readings.len()
+            )
+        })
+    })
+}
+
+/// Run `arm` and `control` until the control vouches for the arm, at
+/// most [`ATTEMPTS`] times, checking the arm's own assertions (`check`)
+/// on every run, and print the kept pair's lines for the floor's record
+/// (`label`). `None` when the test skips without a Metal device; a panic
+/// when no run's control could vouch.
+fn vouched_pair(
+    label: &str,
+    arm: Arm,
+    control: Arm,
+    check: impl Fn(&[Reading]),
+) -> Option<(Vec<Reading>, Vec<Reading>)> {
+    let mut reason = String::new();
+    for attempt in 1..=ATTEMPTS {
+        let readings = run(arm)?;
+        check(&readings);
+        let controls = run(control)?;
+        match short_frame(arm, &readings).or_else(|| control_shortfall(control, &controls)) {
+            None => {
+                eprintln!(
+                    "gpu_completion stand-in ({label}): {}",
+                    summary(arm, &readings)
+                );
+                eprintln!(
+                    "gpu_completion stand-in ({label}): {}",
+                    summary(control, &controls)
+                );
+                return Some((readings, controls));
+            }
+            Some(why) => {
+                eprintln!("stand-in pair ({label}) run {attempt} of {ATTEMPTS} not kept: {why}");
+                reason = why;
+            }
+        }
+    }
+    panic!("no run of {ATTEMPTS} could vouch for {arm:?}: {reason}");
 }
 
 /// Headless: the ring's empty sentinel never ends before its frame's own
@@ -480,26 +529,17 @@ fn assert_control_overlaps(control: Arm, readings: &[Reading]) {
 /// not promise that order, so this test is the alarm if it changes.
 #[test]
 fn the_empty_sentinel_ends_after_its_frames_own_gpu_end() {
-    let (Some(empty), Some(control)) = (run(Arm::Empty), run(Arm::EmptyElsewhere)) else {
-        return;
+    let never_early = |empty: &[Reading]| {
+        let early: Vec<usize> = (0..empty.len())
+            .filter(|&frame| empty[frame].early())
+            .collect();
+        assert!(
+            early.is_empty(),
+            "the empty sentinel ended before its frame on frames {early:?}: {:?}",
+            early.iter().map(|&frame| empty[frame]).collect::<Vec<_>>()
+        );
     };
-    eprintln!(
-        "gpu_completion stand-in (a): {}",
-        summary(Arm::Empty, &empty)
-    );
-    eprintln!(
-        "gpu_completion stand-in (a): {}",
-        summary(Arm::EmptyElsewhere, &control)
-    );
-    assert_control_overlaps(Arm::EmptyElsewhere, &control);
-    let early: Vec<usize> = (0..empty.len())
-        .filter(|&frame| empty[frame].early())
-        .collect();
-    assert!(
-        early.is_empty(),
-        "the empty sentinel ended before its frame on frames {early:?}: {:?}",
-        early.iter().map(|&frame| empty[frame]).collect::<Vec<_>>()
-    );
+    let _ = vouched_pair("a", Arm::Empty, Arm::EmptyElsewhere, never_early);
 }
 
 /// Headless: with the sync word, the ring's sentinel copies
@@ -512,31 +552,22 @@ fn the_empty_sentinel_ends_after_its_frames_own_gpu_end() {
 /// copy then ends early: no tracking across queues).
 #[test]
 fn a_sync_word_sentinel_waits_for_its_frames_last_pass() {
-    let (Some(synced), Some(control)) = (run(Arm::SyncWord), run(Arm::UnrelatedCopy)) else {
-        return;
+    let copies_and_waits = |synced: &[Reading]| {
+        let words: Vec<Option<(u32, u32)>> = synced.iter().map(|reading| reading.word).collect();
+        assert!(
+            words
+                .iter()
+                .all(|word| word.is_some_and(|(written, copied)| written == copied)),
+            "each sentinel copies its own frame's word (written, copied): {words:?}"
+        );
+        let early: Vec<usize> = (0..synced.len())
+            .filter(|&frame| synced[frame].early())
+            .collect();
+        assert!(
+            early.is_empty(),
+            "the sync word's sentinel ended before its frame on frames {early:?}: {:?}",
+            early.iter().map(|&frame| synced[frame]).collect::<Vec<_>>()
+        );
     };
-    eprintln!(
-        "gpu_completion stand-in (c): {}",
-        summary(Arm::SyncWord, &synced)
-    );
-    eprintln!(
-        "gpu_completion stand-in (c): {}",
-        summary(Arm::UnrelatedCopy, &control)
-    );
-    assert_control_overlaps(Arm::UnrelatedCopy, &control);
-    let words: Vec<Option<(u32, u32)>> = synced.iter().map(|reading| reading.word).collect();
-    assert!(
-        words
-            .iter()
-            .all(|word| word.is_some_and(|(written, copied)| written == copied)),
-        "each sentinel copies its own frame's word (written, copied): {words:?}"
-    );
-    let early: Vec<usize> = (0..synced.len())
-        .filter(|&frame| synced[frame].early())
-        .collect();
-    assert!(
-        early.is_empty(),
-        "the sync word's sentinel ended before its frame on frames {early:?}: {:?}",
-        early.iter().map(|&frame| synced[frame]).collect::<Vec<_>>()
-    );
+    let _ = vouched_pair("c", Arm::SyncWord, Arm::UnrelatedCopy, copies_and_waits);
 }

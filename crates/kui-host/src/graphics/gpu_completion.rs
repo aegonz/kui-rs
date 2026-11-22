@@ -44,8 +44,9 @@
 //! ([`crate::graphics::WindowSurface::with_sync_word`]) closes the overlap:
 //! each sentinel copies a 4-byte word that the frame writes in a final
 //! 1-pixel draw, so Metal's hazard tracking starts the copy only after that
-//! draw's pass, and the sentinel ends 7 to 21 µs after it instead of 57 to
-//! 192 µs after the frame (F-11).
+//! draw's pass: the sentinel then ends a median 8 µs (at most 21 µs) after
+//! that pass, ordered by Metal's hazard tracking, not by the order in which
+//! Metal retires buffers, which it does not promise (F-11).
 
 use std::time::Duration;
 
@@ -523,9 +524,9 @@ mod metal {
     /// (`wgpu-hal-30.0.0/src/metal/mod.rs:625-627`). The copy records only
     /// the ring's two buffers: it reads the word, which the frame writes
     /// through wgpu, and writes the copy, which only the ring touches; the
-    /// buffer retains them until it completes (Metal's default). As in wgpu-hal, the
-    /// messages run inside an autorelease pool; the buffer returned is
-    /// retained, so it outlives the pool.
+    /// buffer retains them until it completes (Metal's default). As in
+    /// wgpu-hal, the messages run inside an autorelease pool; the buffer
+    /// returned is retained, so it outlives the pool.
     fn commit_sentinel(
         queue: &ProtocolObject<dyn MTLCommandQueue>,
         sync: Option<&SyncWord>,
@@ -732,7 +733,7 @@ mod tests {
         let (device, queue) = match metal_device() {
             Ok(pair) => pair,
             Err(reason) => {
-                eprintln!("gpu_completion Metal test skipped: {reason}");
+                skip_without_metal(&reason);
                 return None;
             }
         };
@@ -990,7 +991,7 @@ mod tests {
         let (_device, queue) = match metal_device() {
             Ok(pair) => pair,
             Err(reason) => {
-                eprintln!("gpu_completion Metal test skipped: {reason}");
+                skip_without_metal(&reason);
                 return;
             }
         };
@@ -1034,7 +1035,7 @@ mod tests {
         let (_device, queue) = match metal_device() {
             Ok(pair) => pair,
             Err(reason) => {
-                eprintln!("gpu_completion Metal test skipped: {reason}");
+                skip_without_metal(&reason);
                 return;
             }
         };
@@ -1095,6 +1096,18 @@ mod tests {
             }),
             "the newest cost names its own frame"
         );
+    }
+
+    /// A Metal test that found no device: a failure, unless
+    /// `KUI_SKIP_METAL_TESTS=1` asks it to skip, which it says (as the
+    /// surface tests do), so the tests cannot pass by not running.
+    #[cfg(target_os = "macos")]
+    fn skip_without_metal(reason: &str) {
+        assert!(
+            std::env::var_os("KUI_SKIP_METAL_TESTS").is_some_and(|skip| skip == "1"),
+            "{reason}: set KUI_SKIP_METAL_TESTS=1 to skip the Metal tests"
+        );
+        println!("SKIPPED gpu_completion Metal test: {reason}");
     }
 
     #[cfg(target_os = "macos")]
