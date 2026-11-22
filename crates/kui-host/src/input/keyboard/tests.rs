@@ -337,7 +337,7 @@ fn keyboard_event_pressed() {
         physical_key: PhysicalKey::Unidentified,
         modifiers: Modifiers::empty(),
         repeat: false,
-        text: Some("a".to_string()),
+        text: Some("a".into()),
     };
 
     match event {
@@ -352,7 +352,7 @@ fn keyboard_event_pressed() {
             assert_eq!(physical_key, PhysicalKey::Unidentified);
             assert!(modifiers.is_empty());
             assert!(!repeat);
-            assert_eq!(text, Some("a".to_string()));
+            assert_eq!(text, Some("a".into()));
         }
         _ => panic!("Expected Pressed event"),
     }
@@ -389,7 +389,7 @@ fn keyboard_event_pressed_repeat() {
         physical_key: PhysicalKey::Unidentified,
         modifiers: Modifiers::empty(),
         repeat: true,
-        text: Some("a".to_string()),
+        text: Some("a".into()),
     };
 
     match event {
@@ -496,21 +496,21 @@ fn keyboard_event_equality() {
         physical_key: PhysicalKey::Unidentified,
         modifiers: Modifiers::empty(),
         repeat: false,
-        text: Some("a".to_string()),
+        text: Some("a".into()),
     };
     let event2 = KeyboardEvent::Pressed {
         key: Key::Character('a'),
         physical_key: PhysicalKey::Unidentified,
         modifiers: Modifiers::empty(),
         repeat: false,
-        text: Some("a".to_string()),
+        text: Some("a".into()),
     };
     let event3 = KeyboardEvent::Pressed {
         key: Key::Character('b'),
         physical_key: PhysicalKey::Unidentified,
         modifiers: Modifiers::empty(),
         repeat: false,
-        text: Some("b".to_string()),
+        text: Some("b".into()),
     };
 
     assert_eq!(event1, event2);
@@ -543,7 +543,7 @@ fn keyboard_event_clone() {
         physical_key: PhysicalKey::Unidentified,
         modifiers: Modifiers::empty(),
         repeat: false,
-        text: Some("a".to_string()),
+        text: Some("a".into()),
     };
     let cloned = event.clone();
     assert_eq!(event, cloned);

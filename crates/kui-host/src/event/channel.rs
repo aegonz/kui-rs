@@ -628,7 +628,7 @@ mod tests {
                 physical_key: PhysicalKey::Unidentified,
                 modifiers: Modifiers::empty(),
                 repeat: false,
-                text: Some(key.to_string()),
+                text: Some(key.to_string().into()),
             },
             timestamp: EventTimestamp::now(),
         })

@@ -9,5 +9,7 @@ pub mod mouse;
 
 pub use cursor::CursorStyle;
 pub use event::{EventTimestamp, InputEvent, PointerGestureEvent, PointerSignalEvent};
-pub use keyboard::{Key, KeyboardEvent, Modifiers, NamedKey, PhysicalKey, PhysicalKeyCode};
+pub use keyboard::{
+    Key, KeyText, KeyboardEvent, Modifiers, NamedKey, PhysicalKey, PhysicalKeyCode,
+};
 pub use mouse::{MouseButton, ScrollDelta, TouchPhase};
