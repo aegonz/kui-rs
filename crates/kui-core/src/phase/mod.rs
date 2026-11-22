@@ -390,6 +390,10 @@ struct Work {
 }
 
 impl Work {
+    /// Always inline: [`mark`] and [`check_mark`] both list through it,
+    /// and an out-of-line call costs a mark more than its work.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn push(&mut self, lane: u8, depth: u16, node: NodeId) {
         match lane {
             BUILD => self.build.push(Reverse((depth, node))),
@@ -557,11 +561,14 @@ fn mark(table: &mut NodeTable, work: &mut Work, node: NodeId, lane: u8) -> bool 
     };
     let bit = LaneBits::from_bits(1 << lane);
     let lanes = table.lanes_mut(node).expect("a mounted node");
-    if !lanes.contains(bit) {
+    if lanes.contains(bit) {
+        // Only a listed lane can carry a check flag: each pop clears it.
+        work.clear_check(node, lane);
+    } else {
+        debug_assert!(!work.checked(node, lane), "an unlisted lane is check-dirty");
         lanes.insert(bit);
         work.push(lane, depth, node);
     }
-    work.clear_check(node, lane);
     true
 }
 
@@ -1603,12 +1610,17 @@ impl Phases {
             ran = true;
             self.levels[0].reset();
             self.run(lane, node, &mut *body, full, delta);
-            self.memo_commits();
+            let computed = self.memos.computed();
+            if computed {
+                self.memo_commits();
+            }
             if self.tree.table.contains(node) {
                 self.commit(node, lane);
                 self.tree.bodies[index] = Some(body);
             }
-            self.memo_upgrades();
+            if computed {
+                self.memo_upgrades();
+            }
         }
         ran
     }
@@ -1782,10 +1794,15 @@ impl Phases {
             self.next_run();
             ran = true;
             let size = self.measure_in_place(node, c);
-            self.memo_commits();
+            let computed = self.memos.computed();
+            if computed {
+                self.memo_commits();
+            }
             self.commit_deferred();
             let changed = size != before || self.tree.entries[index].baseline != baseline;
-            self.memo_upgrades();
+            if computed {
+                self.memo_upgrades();
+            }
             if let Some(parent) = parent
                 && (changed || self.planted_endless_climb())
                 && !self.planted_no_climb()
