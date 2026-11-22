@@ -68,6 +68,9 @@ pub enum EdgeMutant {
     /// A commit leaves out the reverse entry of its tail's last read: that
     /// source's change no longer reaches the reader.
     DropEdge,
+    /// `DropEdge` in the Paint lane alone: a Paint reader misses a change
+    /// while layout stays right.
+    DropPaintEdge,
     /// A swap-remove does not fix the moved entry's back pointer.
     StaleBack,
 }
@@ -284,15 +287,19 @@ impl Edges {
         self.mutant = Some(mutant);
     }
 
-    /// `DropEdge` is planted.
+    /// `DropEdge` is planted, or `DropPaintEdge` and `lane` is Paint.
     #[cfg(feature = "mutants")]
-    fn drops_edges(&self) -> bool {
-        self.mutant == Some(EdgeMutant::DropEdge)
+    fn drops_edges(&self, lane: u8) -> bool {
+        match self.mutant {
+            Some(EdgeMutant::DropEdge) => true,
+            Some(EdgeMutant::DropPaintEdge) => lane == super::PAINT,
+            _ => false,
+        }
     }
 
     #[cfg(not(feature = "mutants"))]
     #[allow(clippy::unused_self)]
-    const fn drops_edges(&self) -> bool {
+    const fn drops_edges(&self, _lane: u8) -> bool {
         false
     }
 
@@ -518,7 +525,7 @@ impl Edges {
                     back: at,
                 },
             );
-            if n + 1 == tail.len() && self.drops_edges() {
+            if n + 1 == tail.len() && self.drops_edges(lane) {
                 self.revs[s].len -= 1;
                 back = NONE;
             }

@@ -1866,18 +1866,20 @@ mod tests {
         }
     }
 
-    /// Each frame's pointer lands on a tile, which hovers alone; a frame
-    /// shows only when it mounted a tile.
+    /// Each frame's pointer lands on a tile, which hovers alone. The tiles
+    /// draw nothing, so no frame shows, not even one that mounts a tile.
     #[test]
     fn hit_loads_hover_a_tile_each_frame() {
-        for (mut load, shows) in [
+        for (mut load, mounts) in [
             (HitLoad::pointer_1k(), 0),
             (HitLoad::new(2_000, 1, false), 0),
             (HitLoad::new(2_000, 1, true), 1),
         ] {
             assert_eq!(load.phases.hit_indexes(), 1);
             for k in 1..=10 {
-                assert_eq!(load.frame(k), 1 + shows, "frame {k}");
+                let before = load.phases.nodes().len();
+                assert_eq!(load.frame(k), 1, "frame {k}");
+                assert_eq!(load.phases.nodes().len(), before + mounts);
             }
         }
     }
