@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
-use crate::kinds::Kinds;
+use crate::kinds::{self, Kinds};
 use crate::upload::{UploadRoute, mapped};
 
 const _: fn() = || {
@@ -161,6 +161,14 @@ pub enum NoAdapter {
     NotFound(String),
     /// The adapter refused a device.
     Device(String),
+    /// The adapter lacks what the renderer cannot do without: storage
+    /// buffers in vertex shaders, or enough of them in one stage.
+    Unsupported {
+        /// The adapter's name.
+        adapter: String,
+        /// What it lacks.
+        why: String,
+    },
 }
 
 impl std::fmt::Display for NoAdapter {
@@ -169,6 +177,12 @@ impl std::fmt::Display for NoAdapter {
             Self::Forced => f.write_str("NO GPU ADAPTER (forced by KUI_RENDER_FORCE_NO_ADAPTER)"),
             Self::NotFound(why) => write!(f, "NO GPU ADAPTER: {why}"),
             Self::Device(why) => write!(f, "NO GPU ADAPTER: the device was refused: {why}"),
+            Self::Unsupported { adapter, why } => {
+                write!(
+                    f,
+                    "NO GPU ADAPTER: {adapter} cannot run the renderer: {why}"
+                )
+            }
         }
     }
 }
@@ -257,12 +271,26 @@ impl DeviceShared {
 
     /// The device of `adapter`, with `MAPPABLE_PRIMARY_BUFFERS` and
     /// `TIMESTAMP_QUERY` when it offers them and its own limits.
+    ///
+    /// An adapter without storage buffers in vertex shaders, or with fewer
+    /// per stage than the window's bind group binds, is refused with
+    /// [`NoAdapter::Unsupported`] before a device is asked for: the
+    /// renderer has no path without them.
     pub fn from_adapter(
         adapter: &wgpu::Adapter,
         options: &DeviceOptions,
     ) -> Result<Arc<Self>, NoAdapter> {
         if options.force_no_adapter {
             return Err(NoAdapter::Forced);
+        }
+        if let Some(why) = kinds::unmet_requirement(
+            adapter.get_downlevel_capabilities().flags,
+            &adapter.limits(),
+        ) {
+            return Err(NoAdapter::Unsupported {
+                adapter: adapter.get_info().name,
+                why,
+            });
         }
         let wanted = wgpu::Features::MAPPABLE_PRIMARY_BUFFERS | wgpu::Features::TIMESTAMP_QUERY;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {

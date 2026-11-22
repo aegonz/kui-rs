@@ -6,7 +6,9 @@ mod common;
 
 use common::{Mirror, differing, root_row};
 use kui_records::{Paint, PaletteEntry, QuadRec, RowIndex, flags};
-use kui_render::{DeviceOptions, UploadRoute, WindowConfig, WindowRenderer};
+use kui_render::{
+    DeviceOptions, DeviceShared, NoAdapter, UploadRoute, WindowConfig, WindowRenderer,
+};
 use kui_types::Color;
 use resvg::tiny_skia;
 
@@ -156,6 +158,42 @@ fn a_metal_adapter_with_mappable_buffers_takes_the_mapped_route() {
         UploadRoute::Mapped,
         "never queue_write unless forced"
     );
+}
+
+/// A noop adapter offering `storage` storage buffers per shader stage.
+fn noop_adapter(storage: u32) -> wgpu::Adapter {
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = wgpu::Backends::NOOP;
+    descriptor.backend_options.noop = wgpu::NoopBackendOptions {
+        enable: true,
+        limits: Some(wgpu::Limits {
+            max_storage_buffers_per_shader_stage: storage,
+            ..wgpu::Limits::default()
+        }),
+        ..wgpu::NoopBackendOptions::default()
+    };
+    let instance = wgpu::Instance::new(descriptor);
+    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        .expect("the noop adapter")
+}
+
+#[test]
+fn an_adapter_short_of_storage_bindings_is_refused_by_name() {
+    // The window's bind group binds six storage buffers to each stage.
+    let refused = DeviceShared::from_adapter(&noop_adapter(5), &DeviceOptions::default())
+        .expect_err("five storage buffers a stage is one short");
+    assert!(
+        matches!(refused, NoAdapter::Unsupported { .. }),
+        "{refused:?}"
+    );
+    let said = refused.to_string();
+    assert!(
+        said.contains("noop wgpu backend cannot run the renderer")
+            && said.contains("allows 5 storage buffers"),
+        "{said}"
+    );
+    DeviceShared::from_adapter(&noop_adapter(6), &DeviceOptions::default())
+        .expect("six storage buffers a stage are enough");
 }
 
 #[test]
