@@ -1131,15 +1131,16 @@ fn the_planted_edge_bugs_fail_the_edge_check() {
 }
 
 /// A full work list drops the entries of nodes unmounted while listed,
-/// and only those, and pops what stays in its lane's order: Build by
-/// depth then id, Measure the reverse, Paint last pushed first (F-185).
+/// and only those, and pops what stays in its lane's order: Build and
+/// Place by depth then id, Measure the reverse, the flat lanes last
+/// pushed first (F-185).
 #[test]
 fn a_full_work_list_drops_only_stale_entries_and_keeps_its_order() {
     let mut table = NodeTable::with_capacity(64, 0);
     let spec = MountSpec::new(NodeKind::new(1));
     let root = table.mount(None, At::End, spec).unwrap();
     let mut work = Work::default();
-    let lanes = [BUILD, MEASURE, PAINT];
+    let lanes = [BUILD, MEASURE, PLACE, PAINT, PROPS, SEMANTICS];
     let mut live = Vec::new();
     for k in 0..40 {
         let node = table.mount(Some(root), At::End, spec).unwrap();
@@ -1148,11 +1149,19 @@ fn a_full_work_list_drops_only_stale_entries_and_keeps_its_order() {
         }
         if k % 2 == 0 {
             table.unmount(node, |_| {}).unwrap();
+            work.unmounted();
         } else {
             live.push(node);
         }
     }
-    let lens = [work.build.len(), work.measure.len(), work.flat[0].len()];
+    let lens = [
+        work.build.len(),
+        work.measure.len(),
+        work.place.len(),
+        work.flat[0].len(),
+        work.flat[1].len(),
+        work.flat[2].len(),
+    ];
     assert!(
         lens.iter().all(|&len| (live.len()..40).contains(&len)),
         "stale entries were dropped, and no live one: {lens:?}"
@@ -1168,10 +1177,40 @@ fn a_full_work_list_drops_only_stale_entries_and_keeps_its_order() {
     };
     let mut ascending = live.clone();
     ascending.sort_unstable();
+    let descending: Vec<_> = ascending.iter().rev().copied().collect();
+    let last_first: Vec<_> = live.iter().rev().copied().collect();
     assert_eq!(pops(BUILD), ascending);
-    assert_eq!(
-        pops(MEASURE),
-        ascending.iter().rev().copied().collect::<Vec<_>>()
-    );
-    assert_eq!(pops(PAINT), live.iter().rev().copied().collect::<Vec<_>>());
+    assert_eq!(pops(MEASURE), descending);
+    assert_eq!(pops(PLACE), ascending);
+    for lane in [PAINT, PROPS, SEMANTICS] {
+        assert_eq!(pops(lane), last_first, "lane {lane}");
+    }
+}
+
+/// With no unmount since its last drop, a full list grows and drops
+/// nothing: it holds no stale entry to look for.
+#[test]
+fn a_full_work_list_with_no_unmount_grows_without_a_drop() {
+    let mut table = NodeTable::with_capacity(64, 0);
+    let spec = MountSpec::new(NodeKind::new(1));
+    let root = table.mount(None, At::End, spec).unwrap();
+    let mut work = Work::default();
+    let mut nodes = Vec::new();
+    for _ in 0..40 {
+        let node = table.mount(Some(root), At::End, spec).unwrap();
+        dirty(&mut table, &mut work, node, PAINT);
+        nodes.push(node);
+    }
+    assert_eq!(work.stale, 0, "no unmount, no stale lane");
+    assert_eq!(work.flat[0].len(), 40);
+    // An unmount the list was not told of keeps its entry: only a stale
+    // lane is searched.
+    table.unmount(nodes[0], |_| {}).unwrap();
+    let capacity = work.flat[0].capacity();
+    for _ in work.flat[0].len()..=capacity {
+        let node = table.mount(Some(root), At::End, spec).unwrap();
+        dirty(&mut table, &mut work, node, PAINT);
+    }
+    assert_eq!(work.flat[0].len(), capacity + 1, "the full list grew");
+    assert!(work.flat[0].contains(&nodes[0]), "and dropped nothing");
 }

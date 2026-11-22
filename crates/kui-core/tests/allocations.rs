@@ -203,10 +203,12 @@ impl Body for Boxed {}
 
 /// Mounts and unmounts between two frames, under the root of a window at
 /// 16 nodes after its first frame and a warm-up burst of 64 (the work
-/// lists', the unmount's and the Measure log stack's first buffers): the
-/// allocations of each burst of `bursts`, a burst being that many pairs
-/// and then a frame. By turns a pair is a `POINTER` child, a child with
-/// two children of its own, and an `OVERLAY` root.
+/// lists', the hit queue's, the unmount's and the Measure log stack's
+/// first buffers): the allocations of each burst of `bursts`, a burst
+/// being that many pairs and then a frame. By turns a pair is a `POINTER`
+/// child, a child with two children of its own, an `OVERLAY` root, and a
+/// child with 40 children (past the hit index's 32, so it is queued for
+/// an index).
 fn mount_churn<B: Body>(bursts: &[usize], body: impl Fn() -> B) -> Vec<u64> {
     let config = Config {
         nodes: 16,
@@ -222,7 +224,7 @@ fn mount_churn<B: Body>(bursts: &[usize], body: impl Fn() -> B) -> Vec<u64> {
         let mut lease = phases.lease();
         let root = lease.root();
         for k in 0..pairs {
-            let (parent, spec) = match k % 3 {
+            let (parent, spec) = match k % 4 {
                 0 => (
                     Some(root),
                     MountSpec {
@@ -230,26 +232,23 @@ fn mount_churn<B: Body>(bursts: &[usize], body: impl Fn() -> B) -> Vec<u64> {
                         ..plain
                     },
                 ),
-                1 => (Some(root), plain),
-                _ => (
+                2 => (
                     None,
                     MountSpec {
                         flags: NodeFlags::OVERLAY,
                         ..plain
                     },
                 ),
+                _ => (Some(root), plain),
             };
             let id = lease.mount(parent, At::End, spec, body()).expect("a mount");
-            if k % 3 == 1 {
-                for _ in 0..2 {
-                    lease
-                        .mount(Some(id), At::End, plain, body())
-                        .expect("a child");
-                }
+            for _ in 0..children(k) {
+                lease
+                    .mount(Some(id), At::End, plain, body())
+                    .expect("a child");
             }
             lease.unmount(id).expect("mounted");
         }
-        drop(lease);
         phases.frame(false, delta);
         delta.reset();
     };
@@ -260,11 +259,19 @@ fn mount_churn<B: Body>(bursts: &[usize], body: impl Fn() -> B) -> Vec<u64> {
         .collect()
 }
 
+/// The children pair `k` of [`mount_churn`] mounts under its node.
+const fn children(k: usize) -> usize {
+    match k % 4 {
+        1 => 2,
+        3 => 40,
+        _ => 0,
+    }
+}
+
 /// F-185: mounts and unmounts between two frames, many more than the
 /// window has node slots, allocate nothing once it is warm. Each lane's
-/// work list drops the entries of nodes gone before it grows, so its size
-/// follows the nodes listed, not the churn (before, a burst ten times the
-/// last grew each list again).
+/// work list and the hit queue drop the entries of nodes gone before they
+/// grow, so their size follows the nodes listed, not the churn.
 #[test]
 fn mount_churn_between_frames_allocates_nothing() {
     assert_eq!(mount_churn(&[400, 4_000, 40_000], || ()), [0, 0, 0]);
@@ -274,8 +281,7 @@ fn mount_churn_between_frames_allocates_nothing() {
 /// allocation a mount, so the floor's zeros are readings.
 #[test]
 fn mount_churn_counts_a_planted_allocation() {
-    // Pair `k` mounts three nodes when `k % 3 == 1`, one otherwise.
-    let mounts = |pairs: u64| -> u64 { (0..pairs).map(|k| if k % 3 == 1 { 3 } else { 1 }).sum() };
+    let mounts = |pairs: usize| (0..pairs).map(|k| 1 + children(k) as u64).sum::<u64>();
     assert_eq!(
         mount_churn(&[400, 4_000], || Boxed(7)),
         [mounts(400), mounts(4_000)]
