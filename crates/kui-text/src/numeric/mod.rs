@@ -1,0 +1,302 @@
+//! The numeric fast path: a proof, per face, of which price characters
+//! shape exactly as they shape alone, and the advance table that places
+//! them with no shaping.
+//!
+//! A price drawn in a [`TextShaping::Numeric`](crate::TextShaping::Numeric)
+//! style changes every tick, and shaping it costs a cache miss: a shape
+//! and its allocations. For most faces the characters of a price (the
+//! [`ALPHABET`]) shape the same in any string as they do alone, so a
+//! string's glyphs are its characters' single glyphs placed side by side.
+//! A [`NumericFace`] holds those singles for the characters proved safe in
+//! one face at one weight, and [`NumericFace::place`] lays a string out
+//! from them with cosmic-text's own arithmetic: bit for bit the glyphs the
+//! engine's shape would hold, with no shape and no allocation.
+//!
+//! **"Safe", precisely.** A set `A` of alphabet characters is safe in face
+//! `F` when every non-empty string over `A`, shaped by cosmic-text with `F`
+//! as its primary face (one line, left to right, no wrap, no ellipsis, no
+//! letter spacing), gives exactly one glyph per character, each in `F`
+//! with its single glyph id, advance and offsets, covering its own byte,
+//! with no fallback face and line metrics that depend on `F` and the size
+//! only.
+//!
+//! The proof has two halves, run once per face off the UI thread
+//! ([`table`]):
+//!
+//! - **The static walk** ([`walk`]) reads the face's tables (cmap, the
+//!   GSUB and GPOS lookups harfrust reaches under the numeric features,
+//!   GDEF, feature variations at the face's instance, and the AAT tables)
+//!   and excludes every character a context-dependent rule could touch.
+//! - **The probe** ([`probe`]) shapes every string over the alphabet up to
+//!   three characters (7,239) through the engine's own shaping path and
+//!   compares each with its singles, field for field. A failure the walk
+//!   did not predict is a walker bug.
+//!
+//! The accepted set is the walk's set, less the fewest characters that
+//! clear every probe failure ([`probe::largest_clear_subset`]).
+
+pub(crate) mod probe;
+pub(crate) mod table;
+pub(crate) mod walk;
+
+#[cfg(test)]
+mod tests;
+
+use cosmic_text::CacheKeyFlags;
+
+use crate::raster::FaceKey;
+
+pub use table::NumericKey;
+
+/// The characters a price is written in: the ten digits, `.`, `,`, `-`,
+/// `+`, `%`, `:`, `(`, `)` and the space, in index order. `/` is not one
+/// (a fraction slash would turn on `frac`).
+pub const ALPHABET: [u8; 19] = *b"0123456789.,-+%:() ";
+
+/// The alphabet's size.
+pub const ALPHABET_LEN: usize = ALPHABET.len();
+
+/// Marks a byte outside the alphabet in [`INDEX`].
+const NOT_IN_ALPHABET: u8 = u8::MAX;
+
+/// Each ASCII byte's index in [`ALPHABET`], or [`NOT_IN_ALPHABET`].
+const INDEX: [u8; 128] = {
+    let mut index = [NOT_IN_ALPHABET; 128];
+    let mut i = 0;
+    while i < ALPHABET_LEN {
+        index[ALPHABET[i] as usize] = i as u8;
+        i += 1;
+    }
+    index
+};
+
+/// Every alphabet character's bit.
+pub const ALL: u32 = (1 << ALPHABET_LEN) - 1;
+
+/// `byte`'s index in [`ALPHABET`], if it is one.
+#[inline]
+#[must_use]
+pub const fn alphabet_index(byte: u8) -> Option<usize> {
+    if byte >= 0x80 {
+        return None;
+    }
+    let index = INDEX[byte as usize];
+    if index == NOT_IN_ALPHABET {
+        None
+    } else {
+        Some(index as usize)
+    }
+}
+
+/// The bits of the characters in `bytes` that are alphabet characters.
+#[must_use]
+pub fn alphabet_bits(bytes: &[u8]) -> u32 {
+    bytes
+        .iter()
+        .filter_map(|byte| alphabet_index(*byte))
+        .fold(0, |bits, index| bits | 1 << index)
+}
+
+/// What the proof found, kept with the table it made.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProofDigest {
+    /// The characters the face maps to a glyph (cmap).
+    pub mapped: u32,
+    /// The characters the static walk proved safe.
+    pub walk: u32,
+    /// The characters the probe's failures took out of the walk's set.
+    pub probe_dropped: u32,
+    /// Probe strings shaped (7,239 when the walk proved any character).
+    pub strings: u32,
+    /// Probe strings over the walk's set that failed: walker bugs.
+    pub walker_misses: u32,
+    /// Why the whole face failed closed, if it did.
+    pub fail_closed: Option<FailClosed>,
+}
+
+/// Why a face has no fast path at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FailClosed {
+    /// The face's data did not parse as a font.
+    Unreadable,
+    /// The face has `morx`: harfrust then applies no GSUB, so the GSUB walk
+    /// proves nothing.
+    Morx,
+    /// A `kerx` (format 1 or 4) or legacy `kern` (format 1) state machine
+    /// classes an alphabet glyph.
+    KerningStateMachine,
+    /// cosmic-text could not load the face, or shaped the probe in another.
+    NoFace,
+}
+
+/// One placed glyph of a numeric string, in cosmic-text's `LayoutGlyph`
+/// units: `x` and `w` in pixels at the size placed, the offsets in ems, as
+/// cosmic-text stores them. The face, weight and cache-key flags are the
+/// [`NumericFace`]'s.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GlyphPlace {
+    /// The glyph id.
+    pub glyph: u16,
+    /// The pen position: the sum of the advances before it.
+    pub x: f32,
+    /// The advance at the size placed.
+    pub w: f32,
+    /// The horizontal offset, in ems.
+    pub x_offset: f32,
+    /// The vertical offset, in ems.
+    pub y_offset: f32,
+}
+
+/// The numeric table of one face at one weight: the alphabet characters
+/// proved safe ([`Self::accepted`]) and each one's single glyph. `Copy`,
+/// and reading it allocates nothing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NumericFace {
+    /// The face, as glyph cache keys name it.
+    pub face: FaceKey,
+    /// A bit per [`ALPHABET`] index: the characters proved safe.
+    pub accepted: u32,
+    glyph: [u16; ALPHABET_LEN],
+    /// `x_advance` in ems, exactly as cosmic-text stores it.
+    adv: [f32; ALPHABET_LEN],
+    x_off: [f32; ALPHABET_LEN],
+    y_off: [f32; ALPHABET_LEN],
+    /// The face's ascent and descent in ems, as cosmic-text stores them.
+    ascent: f32,
+    descent: f32,
+    flags: CacheKeyFlags,
+    proof: ProofDigest,
+}
+
+/// One character's single shape, as the probe read it from cosmic-text.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Single {
+    pub(crate) glyph: u16,
+    pub(crate) adv: f32,
+    pub(crate) x_off: f32,
+    pub(crate) y_off: f32,
+}
+
+impl NumericFace {
+    /// A table accepting the characters in `accepted` with their `singles`.
+    pub(crate) fn new(
+        key: NumericKey,
+        accepted: u32,
+        singles: &[Single; ALPHABET_LEN],
+        (ascent, descent): (f32, f32),
+        proof: ProofDigest,
+    ) -> Self {
+        let mut face = Self::rejecting(key, proof);
+        face.accepted = accepted & ALL;
+        for (index, single) in singles.iter().enumerate() {
+            face.glyph[index] = single.glyph;
+            face.adv[index] = single.adv;
+            face.x_off[index] = single.x_off;
+            face.y_off[index] = single.y_off;
+        }
+        face.ascent = ascent;
+        face.descent = descent;
+        face
+    }
+
+    /// A table accepting nothing: the face has no fast path.
+    pub(crate) const fn rejecting(key: NumericKey, proof: ProofDigest) -> Self {
+        Self {
+            face: key.face,
+            accepted: 0,
+            glyph: [0; ALPHABET_LEN],
+            adv: [0.0; ALPHABET_LEN],
+            x_off: [0.0; ALPHABET_LEN],
+            y_off: [0.0; ALPHABET_LEN],
+            ascent: 0.0,
+            descent: 0.0,
+            flags: key.flags,
+            proof,
+        }
+    }
+
+    /// The glyph cache-key flags every glyph of this table carries
+    /// (synthesized italic, for an italic style in an upright face).
+    #[must_use]
+    pub const fn flags(&self) -> CacheKeyFlags {
+        self.flags
+    }
+
+    /// What the proof found.
+    #[must_use]
+    pub const fn proof(&self) -> ProofDigest {
+        self.proof
+    }
+
+    /// Whether `byte` is an accepted character.
+    #[inline]
+    #[must_use]
+    pub const fn accepts(&self, byte: u8) -> bool {
+        match alphabet_index(byte) {
+            Some(index) => self.accepted & (1 << index) != 0,
+            None => false,
+        }
+    }
+
+    /// The single glyph of `byte`, if it is an accepted character.
+    #[must_use]
+    pub const fn glyph(&self, byte: u8) -> Option<u16> {
+        match alphabet_index(byte) {
+            Some(index) if self.accepted & (1 << index) != 0 => Some(self.glyph[index]),
+            _ => None,
+        }
+    }
+
+    /// Lay `bytes` out at `size` pixels, one [`GlyphPlace`] per byte into
+    /// `out`, as the engine's shape of the same text in the proved style
+    /// at that size (unbounded width, no letter spacing) lays it out, bit
+    /// for bit. Returns the line's right edge, the width `measure_buffer`
+    /// takes before rounding up (`ShapedText::size` holds its ceiling).
+    ///
+    /// `None`, with `out` unspecified, when `bytes` is empty, longer than
+    /// `out`, or holds a byte this face did not accept: take the normal
+    /// path ([`TextEngine::shape`](crate::TextEngine::shape)).
+    ///
+    /// cosmic-text's arithmetic, repeated (`cosmic-text-0.19.0/src/shape.rs`,
+    /// `layout_to_buffer`): each glyph's width is the fused
+    /// `size.mul_add(x_advance, 0.0)`, and the pen starts at `0.0` and adds
+    /// each width in order.
+    #[inline]
+    pub fn place(&self, bytes: &[u8], size: f32, out: &mut [GlyphPlace]) -> Option<f32> {
+        if bytes.is_empty() || bytes.len() > out.len() {
+            return None;
+        }
+        let mut x = 0.0_f32;
+        let mut right = 0.0_f32;
+        for (byte, slot) in bytes.iter().zip(out.iter_mut()) {
+            let index = alphabet_index(*byte)?;
+            if self.accepted & (1 << index) == 0 {
+                return None;
+            }
+            let w = size.mul_add(self.adv[index], 0.0);
+            *slot = GlyphPlace {
+                glyph: self.glyph[index],
+                x,
+                w,
+                x_offset: self.x_off[index],
+                y_offset: self.y_off[index],
+            };
+            right = right.max(x + w);
+            x += w;
+        }
+        Some(right)
+    }
+
+    /// The baseline of a placed line from its top, for text at `size`
+    /// pixels in lines `line_height` pixels tall: cosmic-text's `line_y`
+    /// (`cosmic-text-0.19.0/src/buffer.rs`, `LayoutRunIter::next`) for a
+    /// line of this face's glyphs.
+    #[must_use]
+    pub fn baseline(&self, size: f32, line_height: f32) -> f32 {
+        let max_ascent = 0.0_f32.max(size * self.ascent);
+        let max_descent = 0.0_f32.max(size * self.descent);
+        let line_top = 0.0_f32 - 0.0;
+        let centering_offset = (line_height - (max_ascent + max_descent)) / 2.0;
+        line_top + centering_offset + max_ascent
+    }
+}
