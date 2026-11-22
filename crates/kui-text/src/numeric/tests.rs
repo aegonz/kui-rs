@@ -596,21 +596,33 @@ fn expected_strings(accepted: u32, longest: u32) -> u64 {
 
 #[test]
 fn the_judge_finds_no_mismatch_on_the_test_faces() {
-    for face in Face::ALL {
-        let library = library_of(face);
-        let style = numeric_style(face.family());
-        let table = prove_face(&library, &style);
-        let judged = judge(&table, &library, &style, 4);
+    let mut faces: Vec<(String, FontLibrary)> = Face::ALL
+        .iter()
+        .map(|face| (face.family().to_owned(), library_of(*face)))
+        .collect();
+    // A real face, whose GSUB and GPOS carry live rules.
+    faces.push((
+        "IBM Plex Sans".to_owned(),
+        bundled().font_data(PLEX).build(),
+    ));
+    for (family, library) in &faces {
+        let style = numeric_style(family);
+        let table = prove_face(library, &style);
+        let judged = judge(&table, library, &style, 4);
+        if table.proof().fail_closed.is_none() {
+            assert_ne!(table.accepted & bits(b"0123456789"), 0, "{family}");
+        }
+        println!("{family}: accepts {:?}", accepted_text(table.accepted));
         assert_eq!(
             judged.mismatches,
             Vec::<String>::new(),
-            "{face:?}: {} mismatches",
+            "{family}: {} mismatches",
             judged.mismatches.len()
         );
         assert_eq!(
             judged.compared,
             expected_strings(table.accepted, 4),
-            "{face:?}"
+            "{family}"
         );
     }
     assert_eq!(
