@@ -14,8 +14,8 @@
 //! that did.
 //!
 //! The sum counts every instant of a frame's chain once. r runs from the
-//! render start to the present call's return. The GPU time the sentinel ring
-//! measures runs from the submit's return, which comes before the present
+//! render start to the present call's return. The GPU time the host's GPU-end
+//! ring measures runs from the submit's return, which comes before the present
 //! call, so it overlaps r by the present call ([`RenderCost::present_call`]).
 //! The GPU term is therefore the GPU's end minus the present call's return:
 //! the measured time less that overlap, at most one period.
@@ -35,7 +35,7 @@ use std::time::Duration;
 
 /// Frames the join holds while they wait for their render and GPU costs.
 ///
-/// GPU times lag one to four frames (the sentinel ring holds four), so eight
+/// GPU times lag one to four frames (the GPU-end ring holds four), so eight
 /// leave room for a frame whose render feedback is late as well.
 pub const JOIN_PENDING: usize = 8;
 

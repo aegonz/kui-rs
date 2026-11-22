@@ -845,8 +845,9 @@ impl Pacer {
         }
     }
 
-    /// One frame's G-time: from its submit's return to the end of the GPU
-    /// sentinel committed after it (kui-host's `gpu_completion`), as a
+    /// One frame's G-time: from its submit's return to its GPU end (by
+    /// default the latest end of the frame's own command buffers, else a
+    /// sentinel committed after it: kui-host's `gpu_completion`), as a
     /// later frame's present read it. It joins the prediction, unless the
     /// frame was called before the G-times were last cleared, and, while
     /// the frame waits for its reading, the frame (rule 5).
@@ -1567,7 +1568,7 @@ mod tests {
         gpu: Vec<(usize, u64)>,
         /// G-times not yet found: each frame's GPU end, id and G-time. The
         /// next frame's submit finds those ended by then, as kui-host's
-        /// sentinel poll does.
+        /// GPU-end poll does.
         gpu_queue: VecDeque<(u64, u64, u64)>,
         /// Each frame's GPU end, by frame (the GPU model only).
         gpu_ends: Vec<u64>,
