@@ -42,11 +42,13 @@ pub(crate) mod walk;
 #[cfg(test)]
 mod tests;
 
+use std::time::Duration;
+
 use cosmic_text::CacheKeyFlags;
 
 use crate::raster::FaceKey;
 
-pub use table::NumericKey;
+pub use table::{NUMERIC_THREAD, NumericKey};
 
 /// The characters a price is written in: the ten digits, `.`, `,`, `-`,
 /// `+`, `%`, `:`, `(`, `)` and the space, in index order. `/` is not one
@@ -54,7 +56,7 @@ pub use table::NumericKey;
 pub const ALPHABET: [u8; 19] = *b"0123456789.,-+%:() ";
 
 /// The alphabet's size.
-pub const ALPHABET_LEN: usize = ALPHABET.len();
+pub(crate) const ALPHABET_LEN: usize = ALPHABET.len();
 
 /// Marks a byte outside the alphabet in [`INDEX`].
 const NOT_IN_ALPHABET: u8 = u8::MAX;
@@ -71,12 +73,12 @@ const INDEX: [u8; 128] = {
 };
 
 /// Every alphabet character's bit.
-pub const ALL: u32 = (1 << ALPHABET_LEN) - 1;
+pub(crate) const ALL: u32 = (1 << ALPHABET_LEN) - 1;
 
 /// `byte`'s index in [`ALPHABET`], if it is one.
 #[inline]
 #[must_use]
-pub const fn alphabet_index(byte: u8) -> Option<usize> {
+pub(crate) const fn alphabet_index(byte: u8) -> Option<usize> {
     if byte >= 0x80 {
         return None;
     }
@@ -90,7 +92,7 @@ pub const fn alphabet_index(byte: u8) -> Option<usize> {
 
 /// The bits of the characters in `bytes` that are alphabet characters.
 #[must_use]
-pub fn alphabet_bits(bytes: &[u8]) -> u32 {
+pub(crate) fn alphabet_bits(bytes: &[u8]) -> u32 {
     bytes
         .iter()
         .filter_map(|byte| alphabet_index(*byte))
@@ -114,6 +116,20 @@ pub struct ProofDigest {
     pub fail_closed: Option<FailClosed>,
 }
 
+/// What one proof cost on the worker ([`NUMERIC_THREAD`]): reported, not
+/// gated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProofCost {
+    /// Loading the face into the worker's font system.
+    pub face: Duration,
+    /// The static walk.
+    pub walk: Duration,
+    /// The probe's shapes.
+    pub probe: Duration,
+    /// Whether the worker ran at utility QoS (macOS only).
+    pub utility_qos: bool,
+}
+
 /// Why a face has no fast path at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FailClosed {
@@ -129,10 +145,11 @@ pub enum FailClosed {
     NoFace,
 }
 
-/// One placed glyph of a numeric string, in cosmic-text's `LayoutGlyph`
-/// units: `x` and `w` in pixels at the size placed, the offsets in ems, as
-/// cosmic-text stores them. The face, weight and cache-key flags are the
-/// [`NumericFace`]'s.
+/// One placed glyph of a numeric string.
+///
+/// In cosmic-text's `LayoutGlyph` units: `x` and `w` in pixels at the size
+/// placed, the offsets in ems, as cosmic-text stores them. The face,
+/// weight and cache-key flags are the [`NumericFace`]'s.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct GlyphPlace {
     /// The glyph id.
@@ -166,6 +183,7 @@ pub struct NumericFace {
     descent: f32,
     flags: CacheKeyFlags,
     proof: ProofDigest,
+    cost: ProofCost,
 }
 
 /// One character's single shape, as the probe read it from cosmic-text.
@@ -212,7 +230,26 @@ impl NumericFace {
             descent: 0.0,
             flags: key.flags,
             proof,
+            cost: ProofCost {
+                face: Duration::ZERO,
+                walk: Duration::ZERO,
+                probe: Duration::ZERO,
+                utility_qos: false,
+            },
         }
+    }
+
+    /// This table with its glyphs carrying `flags`: one face's proof
+    /// serves its upright and its synthesized-italic styles.
+    pub(crate) const fn with_flags(mut self, flags: CacheKeyFlags) -> Self {
+        self.flags = flags;
+        self
+    }
+
+    /// This table with what its proof cost.
+    pub(crate) const fn with_cost(mut self, cost: ProofCost) -> Self {
+        self.cost = cost;
+        self
     }
 
     /// The glyph cache-key flags every glyph of this table carries
@@ -226,6 +263,12 @@ impl NumericFace {
     #[must_use]
     pub const fn proof(&self) -> ProofDigest {
         self.proof
+    }
+
+    /// What the proof cost on the worker.
+    #[must_use]
+    pub const fn cost(&self) -> ProofCost {
+        self.cost
     }
 
     /// Whether `byte` is an accepted character.
@@ -295,7 +338,9 @@ impl NumericFace {
     pub fn baseline(&self, size: f32, line_height: f32) -> f32 {
         let max_ascent = 0.0_f32.max(size * self.ascent);
         let max_descent = 0.0_f32.max(size * self.descent);
-        let line_top = 0.0_f32 - 0.0;
+        // cosmic-text's line top less its vertical scroll: both 0 for a
+        // placed line.
+        let line_top = 0.0_f32;
         let centering_offset = (line_height - (max_ascent + max_descent)) / 2.0;
         line_top + centering_offset + max_ascent
     }

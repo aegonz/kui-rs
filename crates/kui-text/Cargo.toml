@@ -36,6 +36,10 @@ cosmic-text.workspace = true
 # pulls in, with the features it already turns on.
 fontdb = "0.23"
 swash = "0.2.10"
+# The numeric proof's static walk reads a face's cmap, GSUB, GPOS, GDEF
+# and AAT tables (`numeric/walk.rs`). The version harfrust and skrifa
+# already pull in, with no feature of its own.
+read-fonts = { version = "0.37", default-features = false }
 lru.workspace = true
 parking_lot.workspace = true
 rustc-hash.workspace = true

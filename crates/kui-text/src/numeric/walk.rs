@@ -138,6 +138,7 @@ impl WalkFeatures {
     }
 
     /// The advanced style's features: harfrust's defaults.
+    #[cfg(test)]
     #[must_use]
     pub fn advanced() -> Self {
         Self::with(&[])
@@ -287,7 +288,8 @@ impl<'a> Walker<'a> {
             }
         }
         let mapped = start.live;
-        if self.font.morx().is_ok() {
+        // Present at all: harfrust then applies no GSUB.
+        if self.font.table_data(Tag::new(b"morx")).is_some() {
             return failed(mapped, FailClosed::Morx);
         }
         let Ok((gsub, gpos)) = self.reached() else {
@@ -296,7 +298,7 @@ impl<'a> Walker<'a> {
         let mut passes = 0;
         loop {
             passes += 1;
-            let pass = self.pass(start, &gsub, &gpos);
+            let pass = self.pass(start, gsub.as_ref(), gpos.as_ref());
             let (excluded, glyphs) = match pass {
                 Ok(pass) => pass,
                 Err(why) => return failed(mapped, why),
@@ -323,8 +325,8 @@ impl<'a> Walker<'a> {
     fn pass(
         &self,
         start: Glyphs,
-        gsub: &Option<Reached>,
-        gpos: &Option<Reached>,
+        gsub: Option<&Reached>,
+        gpos: Option<&Reached>,
     ) -> Result<(u32, Glyphs), FailClosed> {
         let mut glyphs = start;
         let mut excluded = self.excluded_by_class(&glyphs);
@@ -336,7 +338,11 @@ impl<'a> Walker<'a> {
                         .lookups()
                         .get(usize::from(index))
                         .map_err(|_| FailClosed::Unreadable)?;
-                    excluded |= self.skipped(&glyphs, lookup.lookup_flag().to_bits());
+                    excluded |= self.skipped(
+                        &glyphs,
+                        lookup.lookup_flag().to_bits(),
+                        lookup.mark_filtering_set(),
+                    );
                     let random = reached.random.contains(&index);
                     excluded |= self
                         .substitute(&lookup, &mut glyphs, random)
@@ -353,7 +359,11 @@ impl<'a> Walker<'a> {
                         .lookups()
                         .get(usize::from(index))
                         .map_err(|_| FailClosed::Unreadable)?;
-                    excluded |= self.skipped(&glyphs, lookup.lookup_flag().to_bits());
+                    excluded |= self.skipped(
+                        &glyphs,
+                        lookup.lookup_flag().to_bits(),
+                        lookup.mark_filtering_set(),
+                    );
                     excluded |= self
                         .position(&lookup, &glyphs)
                         .map_err(|_| FailClosed::Unreadable)?;
@@ -382,41 +392,85 @@ impl<'a> Walker<'a> {
         glyphs.matching(|glyph| matches!(self.props(glyph), Props::Ligature | Props::Mark))
     }
 
-    /// Characters a lookup with `flag` would skip: base glyphs when it
-    /// ignores them. Marks and ligatures are excluded already, and mark
-    /// filtering and attachment classes act on marks only.
-    fn skipped(&self, glyphs: &Glyphs, flag: u16) -> u32 {
+    /// Characters a lookup with `flag` (and `filter`, its mark filtering
+    /// set) would skip, as harfbuzz's `check_glyph_property` decides: base
+    /// glyphs, ligatures or marks it ignores, and marks outside its
+    /// filtering set or attachment class. Components and unclassified
+    /// glyphs are never skipped.
+    fn skipped(&self, glyphs: &Glyphs, flag: u16, filter: Option<u16>) -> u32 {
         const IGNORE_BASE_GLYPHS: u16 = 0x0002;
-        if flag & IGNORE_BASE_GLYPHS == 0 {
-            return 0;
-        }
-        let _ = &self.gdef;
-        glyphs.matching(|glyph| self.props(glyph) == Props::Base)
+        const IGNORE_LIGATURES: u16 = 0x0004;
+        const IGNORE_MARKS: u16 = 0x0008;
+        const USE_MARK_FILTERING_SET: u16 = 0x0010;
+        const MARK_ATTACHMENT_TYPE: u16 = 0xFF00;
+        glyphs.matching(|glyph| match self.props(glyph) {
+            Props::Base => flag & IGNORE_BASE_GLYPHS != 0,
+            Props::Ligature => flag & IGNORE_LIGATURES != 0,
+            Props::Mark => {
+                if flag & IGNORE_MARKS != 0 {
+                    true
+                } else if flag & USE_MARK_FILTERING_SET != 0 {
+                    !self.in_mark_set(filter, glyph)
+                } else {
+                    let wanted = flag & MARK_ATTACHMENT_TYPE;
+                    wanted != 0 && self.attach_class(glyph) << 8 != wanted
+                }
+            }
+            Props::Component | Props::Unclassified => false,
+        })
     }
 
-    /// The lookups GSUB and GPOS reach under the features.
+    /// Whether `glyph` is in GDEF's mark glyph set `filter`; an unreadable
+    /// or missing set holds nothing.
+    fn in_mark_set(&self, filter: Option<u16>, glyph: GlyphId) -> bool {
+        let Some(sets) = self
+            .gdef
+            .as_ref()
+            .and_then(Gdef::mark_glyph_sets_def)
+            .and_then(Result::ok)
+        else {
+            return false;
+        };
+        filter
+            .and_then(|index| sets.coverages().get(usize::from(index)).ok())
+            .is_some_and(|coverage| coverage.get(glyph).is_some())
+    }
+
+    /// `glyph`'s GDEF mark attachment class (0 when GDEF has none).
+    fn attach_class(&self, glyph: GlyphId) -> u16 {
+        self.gdef
+            .as_ref()
+            .and_then(Gdef::mark_attach_class_def)
+            .and_then(Result::ok)
+            .map_or(0, |classes| classes.get(glyph))
+    }
+
+    /// The lookups GSUB and GPOS reach under the features. A table that
+    /// is present but unreadable is an error: the face fails closed.
     fn reached(&self) -> Result<(Option<Reached>, Option<Reached>), ReadError> {
-        let gsub = match self.font.gsub() {
-            Ok(table) => reached_lookups(
+        let gsub = match optional(self.font.gsub())? {
+            Some(table) => reached_lookups(
                 &table.script_list()?,
                 &table.feature_list()?,
                 table.feature_variations().transpose()?,
+                table.lookup_list()?.lookup_count(),
                 self.coords,
                 self.features,
                 true,
             )?,
-            Err(_) => None,
+            None => None,
         };
-        let gpos = match self.font.gpos() {
-            Ok(table) => reached_lookups(
+        let gpos = match optional(self.font.gpos())? {
+            Some(table) => reached_lookups(
                 &table.script_list()?,
                 &table.feature_list()?,
                 table.feature_variations().transpose()?,
+                table.lookup_list()?.lookup_count(),
                 self.coords,
                 self.features,
                 false,
             )?,
-            Err(_) => None,
+            None => None,
         };
         Ok((gsub, gpos))
     }
@@ -617,7 +671,8 @@ impl<'a> Walker<'a> {
                     .is_some_and(|class| class != u16::from(OUT_OF_BOUNDS))
             })
         };
-        if let Ok(table) = self.font.kerx() {
+        let unreadable = |_| FailClosed::Unreadable;
+        if let Some(table) = optional(self.font.kerx()).map_err(unreadable)? {
             for subtable in table.subtables().iter() {
                 let Ok(subtable) = subtable else { continue };
                 let machine = match subtable.kind() {
@@ -635,13 +690,13 @@ impl<'a> Walker<'a> {
                 }
             }
         }
-        if let Ok(table) = self.font.kern() {
+        if let Some(table) = optional(self.font.kern()).map_err(unreadable)? {
             for subtable in table.subtables() {
                 let Ok(subtable) = subtable else { continue };
                 let machine = match subtable.kind() {
-                    Ok(kern::SubtableKind::Format1(format)) => classes_a_glyph(&|glyph| {
-                        format.state_table.class(glyph).ok().map(u16::from)
-                    }),
+                    Ok(kern::SubtableKind::Format1(format)) => {
+                        classes_a_glyph(&|glyph| format.class(glyph).ok().map(u16::from))
+                    }
                     Ok(_) => self.features.kerning(),
                     Err(_) => true,
                 };
@@ -651,6 +706,16 @@ impl<'a> Walker<'a> {
             }
         }
         Ok(())
+    }
+}
+
+/// An absent table is `None`; a present one that does not parse is an
+/// error.
+fn optional<T>(table: Result<T, ReadError>) -> Result<Option<T>, ReadError> {
+    match table {
+        Ok(table) => Ok(Some(table)),
+        Err(ReadError::TableIsMissing(_)) => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -678,7 +743,7 @@ fn single(subtable: &SingleSubst, glyph: GlyphId) -> Result<Option<GlyphId>, Rea
 
 /// Whether an optional anchor offset names an anchor.
 fn anchor(anchor: Option<Result<AnchorTable, ReadError>>) -> bool {
-    !matches!(anchor, None)
+    anchor.is_some()
 }
 
 /// Whether a value record changes nothing: no adjustment, no device.
@@ -710,7 +775,8 @@ fn pairs(subtable: &PairPos, glyphs: &Glyphs) -> Excluded {
                     let record = record?;
                     let second = glyphs.is(record.second_glyph());
                     if second != 0
-                        && !(null_value(record.value_record1()) && null_value(record.value_record2()))
+                        && !(null_value(record.value_record1())
+                            && null_value(record.value_record2()))
                     {
                         excluded |= (1 << first) | second;
                     }
@@ -729,10 +795,7 @@ fn pairs(subtable: &PairPos, glyphs: &Glyphs) -> Excluded {
                 let row = rows.get(usize::from(first_classes.get(glyph)))?;
                 for (second, other) in glyphs.iter() {
                     let class = usize::from(second_classes.get(other));
-                    let cell = row
-                        .class2_records()
-                        .get(class)
-                        .ok_or(ReadError::OutOfBounds)??;
+                    let cell = row.class2_records().get(class)?;
                     if !(null_value(cell.value_record1()) && null_value(cell.value_record2())) {
                         excluded |= (1 << first) | (1 << second);
                     }
@@ -869,13 +932,13 @@ fn chained(subtable: &ChainedSequenceContext, glyphs: &Glyphs) -> Excluded {
                 };
                 for rule in set.chained_class_seq_rules().iter() {
                     let rule = rule?;
-                    let parts = |classes: &ClassDef,
-                                 sequence: &[read_fonts::types::BigEndian<u16>]| {
-                        sequence
-                            .iter()
-                            .map(|class| glyphs.in_class(classes, class.get()))
-                            .collect::<Vec<u32>>()
-                    };
+                    let parts =
+                        |classes: &ClassDef, sequence: &[read_fonts::types::BigEndian<u16>]| {
+                            sequence
+                                .iter()
+                                .map(|class| glyphs.in_class(classes, class.get()))
+                                .collect::<Vec<u32>>()
+                        };
                     let input = parts(&input_classes, rule.input_sequence());
                     if meets_all(&input)
                         && meets_all(&parts(&backtrack, rule.backtrack_sequence()))
@@ -914,6 +977,7 @@ fn reached_lookups(
     scripts: &ScriptList,
     list: &FeatureList,
     variations: Option<FeatureVariations>,
+    lookup_count: u16,
     coords: &[F2Dot14],
     features: &WalkFeatures,
     gsub: bool,
@@ -945,7 +1009,6 @@ fn reached_lookups(
         }
         Ok(list.get(index)?.element)
     };
-    let lookup_count = u16::MAX;
     let mut first = Vec::new();
     let mut rest = Vec::new();
     let mut random = Vec::new();
@@ -957,7 +1020,13 @@ fn reached_lookups(
         } else {
             &mut first
         };
-        stage.extend(feature(required)?.lookup_list_indices().iter().map(|i| i.get()));
+        stage.extend(
+            feature(required)?
+                .lookup_list_indices()
+                .iter()
+                .map(|i| i.get())
+                .filter(|i| *i < lookup_count),
+        );
     }
     for tag in &features.on {
         let Some(index) = langsys.feature_index_for_tag(list, *tag) else {
@@ -970,9 +1039,19 @@ fn reached_lookups(
         } else {
             &mut rest
         };
-        stage.extend(lookups.iter().map(|i| i.get()).filter(|i| *i < lookup_count));
+        stage.extend(
+            lookups
+                .iter()
+                .map(|i| i.get())
+                .filter(|i| *i < lookup_count),
+        );
         if *tag == RAND {
-            random.extend(lookups.iter().map(|i| i.get()));
+            random.extend(
+                lookups
+                    .iter()
+                    .map(|i| i.get())
+                    .filter(|i| *i < lookup_count),
+            );
         }
     }
     let mut stages = Vec::new();
@@ -1003,19 +1082,21 @@ fn variation_index(variations: &FeatureVariations, coords: &[F2Dot14]) -> Option
         let Some(Ok(set)) = record.condition_set(data) else {
             continue;
         };
-        let holds = set.conditions().iter().filter_map(Result::ok).all(|condition| {
-            match condition {
-                Condition::Format1AxisRange(range) => {
-                    let coord = coords
-                        .get(usize::from(range.axis_index()))
-                        .copied()
-                        .unwrap_or_default();
-                    coord >= range.filter_range_min_value()
-                        && coord <= range.filter_range_max_value()
-                }
-                _ => false,
-            }
-        });
+        let holds =
+            set.conditions()
+                .iter()
+                .filter_map(Result::ok)
+                .all(|condition| match condition {
+                    Condition::Format1AxisRange(range) => {
+                        let coord = coords
+                            .get(usize::from(range.axis_index()))
+                            .copied()
+                            .unwrap_or_default();
+                        coord >= range.filter_range_min_value()
+                            && coord <= range.filter_range_max_value()
+                    }
+                    _ => false,
+                });
         if holds {
             return Some(index as u32);
         }
@@ -1039,8 +1120,5 @@ fn substitution<'a>(
     let at = records
         .binary_search_by_key(&index, |record| record.feature_index())
         .ok()?;
-    records
-        .get(at)?
-        .alternate_feature(table.offset_data())
-        .ok()
+    records.get(at)?.alternate_feature(table.offset_data()).ok()
 }
