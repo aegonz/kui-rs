@@ -179,6 +179,12 @@ impl NodeFlags {
     /// nothing. It counts only on a `POINTER` node, the ones a press's
     /// events reach.
     pub const GESTURES: Self = Self(1 << 4);
+    /// The node answers the cursor query ([`crate::phase::Body::cursor`]):
+    /// a node without it is not asked, so a hover chain with none shows the
+    /// default for nothing. It counts only on a `POINTER` node or the
+    /// captor, the ones asked. Setting or clearing it costs one hit test,
+    /// at the next hover re-test.
+    pub const CURSOR: Self = Self(1 << 5);
 
     /// The bits `bits`.
     pub const fn from_bits(bits: u32) -> Self {

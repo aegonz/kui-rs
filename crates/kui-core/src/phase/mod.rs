@@ -307,11 +307,14 @@ pub trait Body: Any + Send + 'static {
     }
     /// The cursor over the node, `size` big, at `local` in its own
     /// coordinates; `None` leaves it to the next ancestor on the hover
-    /// chain. It is asked only with [`NodeFlags::POINTER`], after each
-    /// dispatch that delivered input and each hover re-test, while the
-    /// pointer is in the window: the captor first, then the hover target
-    /// and up the chain, and [`CursorIcon::Default`] when none answers. An
-    /// answer that changes with no input or re-test waits for the next one.
+    /// chain. Only a node with [`NodeFlags::CURSOR`] is asked, so a body
+    /// that answers sets it: the captor, then the hover chain's `POINTER`
+    /// nodes from the target up, after each dispatch that delivered input
+    /// and each hover re-test, while the pointer is in the window, with
+    /// [`CursorIcon::Default`] when none answers. An answer that changes
+    /// with no input or re-test waits for the next one, and so does a
+    /// node's own answer when its handler sets `CURSOR` on it (the flag's
+    /// change re-tests the chain at the next hover re-test).
     fn cursor(&self, size: Size, local: Point) -> Option<CursorIcon> {
         None
     }
@@ -416,8 +419,8 @@ pub(crate) struct Tree {
     dry: Vec<Dry>,
     /// The deepest depth mounted so far: the log stack's size.
     deepest: u16,
-    /// Mounts, unmounts, order-changing moves and `POINTER` or `OVERLAY`
-    /// changes so far: the hover chain is re-tested after a change.
+    /// Mounts, unmounts, order-changing moves and `POINTER`, `OVERLAY` or
+    /// `CURSOR` changes so far: the hover chain is re-tested after a change.
     restructures: u64,
     work: Work,
     /// The hit indexes, kept from the rects and the restructures.
@@ -433,9 +436,10 @@ pub(crate) struct Tree {
 }
 
 /// Whether a flags change from `old` to `new` changes what a hit test
-/// finds: `POINTER` takes hits, and `OVERLAY` orders the roots.
+/// finds: `POINTER` takes hits, `OVERLAY` orders the roots, and the chain
+/// it finds asks its `CURSOR` nodes.
 const fn hit_flags_changed(old: NodeFlags, new: NodeFlags) -> bool {
-    let hit = NodeFlags::POINTER.bits() | NodeFlags::OVERLAY.bits();
+    let hit = NodeFlags::POINTER.bits() | NodeFlags::OVERLAY.bits() | NodeFlags::CURSOR.bits();
     (old.bits() ^ new.bits()) & hit != 0
 }
 

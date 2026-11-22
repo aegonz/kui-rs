@@ -3,7 +3,7 @@
 //! fallback when the focused node unmounts, and a handler's
 //! [`EventCx::focus`].
 
-use super::dispatch_tests::{As, HANDLES, PLAIN, Pad, TAKES, Win, down, stamp, up};
+use super::dispatch_tests::{As, HANDLES, PLAIN, Pad, TAKES, Win, down, mv, stamp, up};
 use super::*;
 use crate::input::{Input, Key, Modifiers, NamedKey, Text};
 
@@ -314,4 +314,32 @@ fn a_handler_takes_the_focus_for_its_focusable_node() {
         ["list lost @0 0", "item gained @0 0"]
     );
     assert_eq!(w.phases.focused(), Some(item));
+}
+
+/// A focus asked in an `Enter` handler, on a move with no press, is taken
+/// at that input's end; so is one asked in a `Cancel` handler when the
+/// next input finds the press's target gone.
+#[test]
+fn a_focus_asked_on_enter_or_on_cancel_is_taken() {
+    let mut w = Win::new();
+    let root = w.root();
+    let entry = w.add(root, "entry", [0.0, 0.0, 100.0, 100.0], field());
+    let list = w.add(root, "list", [200.0, 0.0, 300.0, 300.0], how(POINTER, true));
+    let row = w.add(list, "row", [0.0, 0.0, 300.0, 50.0], TAKES);
+    w.frame();
+    w.phases.lease().body_mut::<Pad>(entry).unwrap().asks_on = "enter";
+    w.send(&[mv(10.0, 10.0)]);
+    assert_eq!(w.phases.focused(), Some(entry), "asked on its enter");
+    // The list handles the press on its row, nothing focusable under it.
+    w.send(&[down(210.0, 10.0)]);
+    assert_eq!(w.phases.focused(), Some(entry));
+    {
+        let mut lease = w.phases.lease();
+        lease.set_flags(list, POINTER | FOCUSABLE).unwrap();
+        lease.body_mut::<Pad>(list).unwrap().asks_on = "cancel";
+        lease.unmount(row).unwrap();
+    }
+    let log = w.send(&[mv(220.0, 20.0)]);
+    assert!(log.contains(&"list cancel".to_owned()), "{log:?}");
+    assert_eq!(w.phases.focused(), Some(list), "asked on its cancel");
 }
