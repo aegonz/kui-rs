@@ -1,7 +1,7 @@
 //! Shaped text: glyph runs with their cluster-tracked positions, and the
 //! fit facts the shaped-text cache keys on.
 
-use cosmic_text::{CacheKey, LayoutGlyph};
+use cosmic_text::LayoutGlyph;
 
 use crate::TextBuffer;
 use crate::glyph_key::GlyphKey;
@@ -95,6 +95,7 @@ impl PositionedGlyph {
     }
 
     /// Convert this shaped glyph into a physical glyph for a final run origin.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn physical(&self, offset: (f32, f32)) -> PhysicalPositionedGlyph {
         let physical = self.glyph.physical(offset, 1.0);
@@ -107,10 +108,11 @@ impl PositionedGlyph {
 }
 
 /// A shaped glyph resolved to a physical pixel position and raster cache key.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PhysicalPositionedGlyph {
+pub(crate) struct PhysicalPositionedGlyph {
     /// Cache key for atlas/raster lookup.
-    pub cache_key: CacheKey,
+    pub cache_key: cosmic_text::CacheKey,
     /// Integer physical X position for glyph rendering.
     pub x: i32,
     /// Integer physical Y baseline position for glyph rendering.
@@ -128,8 +130,9 @@ pub struct GlyphRun {
 
 impl GlyphRun {
     /// The run's glyphs, in emission order.
+    #[cfg(test)]
     #[must_use]
-    pub fn glyphs(&self) -> &[PositionedGlyph] {
+    pub(crate) fn glyphs(&self) -> &[PositionedGlyph] {
         &self.glyphs
     }
 
@@ -155,12 +158,12 @@ impl GlyphRun {
     /// }
     /// ```
     ///
-    /// A glyph is not located against a baseline of the caller's choosing:
+    /// The glyphs themselves stay inside the crate, so none is located
+    /// against a baseline of the caller's choosing:
     ///
-    /// ```compile_fail,E0624
-    /// fn first(text: &kui_text::ShapedText) -> Option<(kui_text::GlyphKey, [i32; 2])> {
-    ///     let run = text.displayed_runs().first()?;
-    ///     Some(run.glyphs().first()?.locate(run.line_y()))
+    /// ```compile_fail,E0599
+    /// fn count(run: &kui_text::GlyphRun) -> usize {
+    ///     run.glyphs().len()
     /// }
     /// ```
     #[inline]
@@ -185,6 +188,9 @@ pub struct ShapedText {
     pub(crate) last_baseline: Option<f32>,
     /// How many of `glyph_runs` are displayed: at most `max_lines`.
     pub(crate) displayed: u32,
+    /// The box the displayed glyphs raster into ([`Self::ink`]); set by
+    /// the engine that made the shape, `None` from the locked system.
+    pub(crate) ink: Option<[i32; 4]>,
     /// What the shaped-text cache needs to share this shape across widths.
     pub(crate) fit: FitInfo,
 }
@@ -288,6 +294,7 @@ impl ShapedText {
             first_baseline: buffer.first_baseline(),
             last_baseline: buffer.last_baseline(),
             displayed,
+            ink: None,
             fit,
         }
     }
@@ -379,6 +386,23 @@ impl ShapedText {
     #[must_use]
     pub fn displayed_runs(&self) -> &[GlyphRun] {
         &self.glyph_runs[..self.displayed as usize]
+    }
+
+    /// The box the displayed glyphs' pixels lie in, in whole device pixels
+    /// from the text's top-left (x right, y down, max exclusive): the union
+    /// of each displayed glyph's raster box at its located position
+    /// ([`GlyphRun::located`]), measured once per glyph key when the shape
+    /// was made. Drawn at a whole-pixel origin, the pixels are inside this
+    /// box plus the origin. `None` when no displayed glyph draws a pixel
+    /// (empty text, blanks).
+    ///
+    /// Only a [`TextEngine`](crate::TextEngine) measures it: a shape from
+    /// the locked [`TextSystem`](crate::TextSystem) path (the shaped-text
+    /// cache behind [`TextMeasurer`](crate::TextMeasurer)) has `None`.
+    /// Reading it is a field read: no glyph is measured here.
+    #[must_use]
+    pub const fn ink(&self) -> Option<[i32; 4]> {
+        self.ink
     }
 
     /// The laid-out size, letter spacing included.
@@ -685,6 +709,7 @@ mod tests {
             first_baseline: None,
             last_baseline: None,
             displayed: 0,
+            ink: None,
             fit: FitInfo::default(),
         };
         assert!(empty.is_empty());
@@ -698,6 +723,7 @@ mod tests {
             first_baseline: None,
             last_baseline: None,
             displayed: 0,
+            ink: None,
             fit: FitInfo::default(),
         };
         assert!(empty_runs.is_empty());
@@ -721,6 +747,7 @@ mod tests {
             first_baseline: None,
             last_baseline: None,
             displayed: 0,
+            ink: None,
             fit: FitInfo::default(),
         };
         assert!(!non_empty.is_empty());

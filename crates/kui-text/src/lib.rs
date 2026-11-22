@@ -36,6 +36,7 @@ mod counters;
 mod engine;
 mod family;
 mod font_match_scans;
+mod glyph_bounds;
 mod glyph_key;
 mod library;
 mod match_ledger;
@@ -54,7 +55,8 @@ mod system;
 #[cfg(feature = "testing")]
 pub mod testing;
 
-pub use buffer_cache::{GlyphRun, PositionedGlyph, ShapedText};
+pub(crate) use buffer_cache::PositionedGlyph;
+pub use buffer_cache::{GlyphRun, ShapedText};
 pub use builder::{
     CURATED_FALLBACK_FAMILIES, CURATED_SYMBOL_FAMILIES, FONTS_THREAD, FontLibraryBuilder,
     LibraryBuild, PendingLibrary, SystemFonts,
@@ -110,7 +112,6 @@ impl DefaultFontFamily {
 /// stable API: its items may change or go without notice.
 #[doc(hidden)]
 pub mod internal {
-    pub use crate::buffer_cache::PhysicalPositionedGlyph;
     pub use crate::counters::lock_text_system;
     #[cfg(feature = "metrics")]
     pub use crate::counters::{FRAME_TEXT_COUNTERS, FrameTextCounters};
@@ -153,13 +154,5 @@ pub mod internal {
             max_width,
             scale,
         )
-    }
-
-    /// A shaped glyph resolved, for kui's renderer, to a physical pixel
-    /// position for a final run origin and its raster cache key.
-    #[inline]
-    #[must_use]
-    pub fn physical(glyph: &crate::PositionedGlyph, offset: (f32, f32)) -> PhysicalPositionedGlyph {
-        glyph.physical(offset)
     }
 }

@@ -27,6 +27,7 @@ use cosmic_text::fallback::FontFallbackIter;
 use lru::LruCache;
 
 use crate::family::FontFamily;
+use crate::glyph_bounds::GlyphBounds;
 use crate::library::{FamilyStatus, FontLibrary, family_status};
 use crate::match_ledger::FontMatchLedger;
 use crate::numeric::table::NumericTables;
@@ -219,6 +220,8 @@ pub struct TextEngine {
     undeclared_scans: u32,
     /// The numeric tables of the styles prewarm declared, as they land.
     numeric: NumericTables,
+    /// Each glyph key's raster box, for the ink box of a shape.
+    bounds: GlyphBounds,
     owner: DebugOwner,
     /// Not `Sync`: shared references would let two threads in.
     not_sync: PhantomData<Cell<()>>,
@@ -245,6 +248,7 @@ impl TextEngine {
             prewarmed: false,
             undeclared_scans: 0,
             numeric: NumericTables::new(library.numeric_store()),
+            bounds: GlyphBounds::new(),
             owner: DebugOwner::default(),
             not_sync: PhantomData,
         }
@@ -382,12 +386,13 @@ impl TextEngine {
         }
         let buffer = TextBuffer::new(&mut self.fonts, text, &scaled, max_width);
         self.counters.shape_invocations += 1;
-        let shaped = Arc::new(ShapedText::from_buffer(&buffer));
+        let mut shaped = ShapedText::from_buffer(&buffer);
         self.note_faces(&shaped);
+        shaped.ink = self.bounds.ink_of(&shaped, &self.faces);
         if let Some(family) = scaled.shape.family {
             self.note_family(family, &shaped);
         }
-        self.cache.insert(key, text, &scaled, shaped)
+        self.cache.insert(key, text, &scaled, Arc::new(shaped))
     }
 
     /// Prewarm one declared style ([`Self::prewarm`], in `prewarm.rs`,
