@@ -54,7 +54,7 @@
 //!   them), so the flex children beside it are committed under A, B and A
 //!   again (F-9 through flex). A node of kind 5 mod 8 below a root is a
 //!   two-pass parent: before it commits a child it asks the child's size
-//!   at the child's committed constraints (F1's case), then at its
+//!   at the child's committed constraints (rule 4's case), then at its
 //!   intrinsic width or at its commit's constraints, by its Measure
 //!   reads, and it is as wide as the widest second answer. A node of kind
 //!   0 mod 8 below a root, not keyed, is a virtual list: its Build reads its
@@ -341,7 +341,7 @@ mod rules {
 
     /// Whether a node of `kind` below a root is a two-pass parent: before
     /// it commits a child it asks the child's size at its committed
-    /// constraints (F1's case) and under [`ask`]'s, and it is as wide as
+    /// constraints (rule 4's case) and under [`ask`]'s, and it is as wide as
     /// the widest second answer.
     pub(super) const fn two_pass(kind: u16) -> bool {
         kind % 8 == 5
@@ -352,7 +352,7 @@ mod rules {
     /// children are measured in the [`room`] they leave. Never a [`keyed`]
     /// kind: a keyed parent's reconcile names all its children.
     pub(super) const fn builder(kind: u16) -> bool {
-        kind % 8 == 0 && !keyed(kind)
+        kind.is_multiple_of(8) && !keyed(kind)
     }
 
     /// A virtual list item's kind: never drawn for a model node.
@@ -1286,6 +1286,8 @@ impl Runner {
 
     /// Rule 4's late run, before `id` is committed under `c`: a dry query
     /// its entry answered in this run, at other constraints, runs for real.
+    /// It gives the entry's size unless a Measure write this frame left a
+    /// Measure reader for the next (`stale`), as kui-core asserts.
     fn late(&mut self, model: &Reference, id: Id, c: Constraints) {
         let entry = self.get(id);
         let (Some((run, charge)), Some(committed)) = (entry.stamp, entry.committed) else {
@@ -1297,7 +1299,7 @@ impl Runner {
         self.entry(id).stamp = None;
         self.late += 1;
         let size = self.dry_run(model, charge, id, committed);
-        if size != entry.size {
+        if size != entry.size && !model.stale {
             self.faults.push(format!(
                 "{id:?}'s late dry run under {committed:?} gave {size:?}, its entry {:?}",
                 entry.size
@@ -4078,7 +4080,7 @@ pub struct Summary {
     pub rebinds: [u64; 2],
     /// Unequal rebinds of a child with a lane that reads its props.
     pub rebinds_read: u64,
-    /// Dry runs, and the late ones among them (rule 4: F1's case).
+    /// Dry runs, and the late ones among them (rule 4).
     pub dry_runs: u64,
     /// See [`Self::dry_runs`].
     pub late_runs: u64,
@@ -4087,6 +4089,9 @@ pub struct Summary {
     pub rounds: [u64; 2],
     /// Frames that deferred a Build past two a frame.
     pub bounded: u64,
+    /// Frames whose layout check held the runner's model, not a fresh
+    /// layout: a Measure write left Measure readers for the next frame.
+    pub stale: u64,
 }
 
 impl Summary {
@@ -4220,6 +4225,54 @@ fn check_runner(
     summary.rounds[0] += u64::from(reference.rounds >= 1);
     summary.rounds[1] += u64::from(reference.rounds >= 2);
     summary.bounded += u64::from(reference.bounded);
+    summary.stale += u64::from(reference.stale);
+}
+
+/// What the live step `seen` showed against the model's frame, which ran
+/// `ran`, after a batch that unmounted `removed` and woke the window or
+/// not: its builds and frames, its unmount report, its refusals and the
+/// lanes it ran.
+fn check_seen(
+    reference: &mut Reference,
+    seen: &Seen,
+    (ran, removed, woke): (&BTreeSet<(Key, u8)>, &[Key], bool),
+    failures: &mut Vec<(Check, String)>,
+) {
+    // The window's own root paints when the viewport resizes it, and
+    // an item when it mounts or resizes.
+    let shown =
+        reference.repainted || reference.items_shown || ran.iter().any(|&(_, lane)| lane >= PAINT);
+    let want = (u64::from(woke), u64::from(woke && shown));
+    if (seen.step.builds, seen.step.frames) != want {
+        failures.push((
+            Check::Frames,
+            format!(
+                "the step {:?}; the model's (builds, frames) {want:?}",
+                seen.step
+            ),
+        ));
+    }
+    let items = std::mem::take(&mut reference.items_unmounted);
+    if seen.report.removed != removed || seen.report.items != items {
+        failures.push((
+            Check::UnmountReport,
+            format!(
+                "the batch removed {:?} and {} items, the model {removed:?} and {items}",
+                seen.report.removed, seen.report.items
+            ),
+        ));
+    }
+    for refused in &seen.report.refused {
+        failures.push((Check::Refused, refused.clone()));
+    }
+    if seen.ran != *ran {
+        let extra: Vec<_> = seen.ran.difference(ran).collect();
+        let missing: Vec<_> = ran.difference(&seen.ran).collect();
+        failures.push((
+            Check::Lanes,
+            format!("(key, lane) ran but not in the model {extra:?}; missing {missing:?}"),
+        ));
+    }
 }
 
 /// Run `run`, with `plant` applied to the live side before the first op.
@@ -4277,42 +4330,7 @@ fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Fa
         summary.deferred += u64::from(!reference.deferred.is_empty());
         summary.spilled += u64::from(reference.events.iter().any(|queue| !queue.is_empty()));
         summary.spun += u64::from(!reference.spun.is_empty());
-        // The window's own root paints when the viewport resizes it, and
-        // an item when it mounts or resizes.
-        let shown = reference.repainted
-            || reference.items_shown
-            || ran.iter().any(|&(_, lane)| lane >= PAINT);
-        let want = (u64::from(woke), u64::from(woke && shown));
-        if (seen.step.builds, seen.step.frames) != want {
-            failures.push((
-                Check::Frames,
-                format!(
-                    "the step {:?}; the model's (builds, frames) {want:?}",
-                    seen.step
-                ),
-            ));
-        }
-        let items = std::mem::take(&mut reference.items_unmounted);
-        if seen.report.removed != removed || seen.report.items != items {
-            failures.push((
-                Check::UnmountReport,
-                format!(
-                    "the batch removed {:?} and {} items, the model {removed:?} and {items}",
-                    seen.report.removed, seen.report.items
-                ),
-            ));
-        }
-        for refused in &seen.report.refused {
-            failures.push((Check::Refused, refused.clone()));
-        }
-        if seen.ran != ran {
-            let extra: Vec<_> = seen.ran.difference(&ran).collect();
-            let missing: Vec<_> = ran.difference(&seen.ran).collect();
-            failures.push((
-                Check::Lanes,
-                format!("(key, lane) ran but not in the model {extra:?}; missing {missing:?}"),
-            ));
-        }
+        check_seen(&mut reference, &seen, (&ran, &removed, woke), &mut failures);
         let writes = seen.step.visits.edge_writes();
         let rewritten = live.phases().edge_fingerprint() != fingerprint;
         if quiet && (writes != 0 || rewritten) {

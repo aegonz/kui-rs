@@ -826,3 +826,136 @@ fn a_fraction_column_under_an_unbounded_width_is_auto() {
     assert_eq!(lay.rect(cell)[2], 33.0);
     assert_eq!(lay.rect(grid)[2], 33.0);
 }
+
+/// Off scale 1 too, a grid's columns, gaps and rows lie on the device
+/// grid and its columns fill its width; a baseline row's children meet on
+/// one line, on the grid.
+#[test]
+fn grids_and_baseline_rows_lie_on_the_device_grid() {
+    for scale in [1.0_f32, 1.5, 2.0] {
+        let px = |value: f32| {
+            let pixels = value * scale;
+            assert!((pixels - pixels.round()).abs() < 1e-3, "{value} at {scale}");
+            pixels.round() as i64
+        };
+        let gap = px(snap(1.3, scale));
+        let mut lay = Lay::new((101.0 * scale) as u32, (60.0 * scale) as u32, scale);
+        let columns = [
+            Track::Fixed(10.3),
+            Track::Auto,
+            Track::Fraction(1),
+            Track::Fraction(2),
+        ];
+        let grid = lay.mount(None, Grid::new(columns, 1.3));
+        let cells: Vec<NodeId> = (0..8).map(|k| lay.leaf(grid, k % 2)).collect();
+        lay.want(0, 7.7, 3.3);
+        lay.want(1, 12.2, 5.1);
+        lay.frame();
+        for row in cells.chunks(4) {
+            for pair in row.windows(2) {
+                let (a, b) = (lay.rect(pair[0]), lay.rect(pair[1]));
+                assert_eq!(px(a[0]) + px(a[2]) + gap, px(b[0]), "{scale}: {a:?} {b:?}");
+                assert_eq!(px(a[1]), px(b[1]), "{scale}: one row");
+            }
+            let last = lay.rect(row[3]);
+            assert_eq!(
+                px(last[0]) + px(last[2]),
+                px(lay.rect(grid)[2]),
+                "{scale}: the columns fill the grid"
+            );
+        }
+        let tallest = cells[..4].iter().map(|&cell| px(lay.rect(cell)[3])).max();
+        assert_eq!(
+            Some(px(lay.rect(cells[4])[1])),
+            tallest.map(|height| height + gap),
+            "{scale}: the second row"
+        );
+        assert_eq!(
+            px(lay.rect(cells[1])[2]),
+            px(snap(12.2, scale)),
+            "{scale}: the auto column"
+        );
+
+        let mut lay = Lay::new((101.0 * scale) as u32, (60.0 * scale) as u32, scale);
+        let st = lay.st;
+        let row = lay.mount(None, Flex::row().cross(Cross::Baseline).gap(1.3));
+        let a = lay.mount(Some(row), Based { st, k: 0, base: 2 });
+        let b = lay.mount(Some(row), Based { st, k: 1, base: 3 });
+        lay.want(0, 20.3, 30.1);
+        lay.want(1, 20.3, 12.2);
+        lay.want(2, 24.3, 0.0);
+        lay.want(3, 10.1, 0.0);
+        lay.frame();
+        let (ra, rb) = (lay.rect(a), lay.rect(b));
+        assert_eq!(
+            px(ra[1]) + px(snap(24.3, scale)),
+            px(rb[1]) + px(snap(10.1, scale)),
+            "{scale}: one line"
+        );
+        assert_eq!(px(ra[0]) + px(ra[2]) + gap, px(rb[0]), "{scale}");
+        assert_eq!(
+            (px(ra[3]), px(rb[2])),
+            (px(snap(30.1, scale)), px(snap(20.3, scale)))
+        );
+    }
+}
+
+/// A parent that asks its child under a height of at most 20, twice (the
+/// repeat answered by the spare), and reads the child's baseline after
+/// each answer, then commits it under its own max and reads it again.
+struct AsksBaseline {
+    seen: Cell<[Option<f32>; 3]>,
+}
+
+impl Body for AsksBaseline {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let c = cx.constraints();
+        let child = cx.first_child().expect("a child");
+        let ask = Constraints::loose(Size::new(f32::INFINITY, 20.0));
+        cx.size_of(child, ask);
+        let asked = cx.baseline(child);
+        cx.size_of(child, ask);
+        let again = cx.baseline(child);
+        let size = cx.measure(child, Constraints::loose(c.max));
+        self.seen.set([asked, again, cx.baseline(child)]);
+        c.constrain(size)
+    }
+}
+
+/// A baseline row asked dry declares the line its children's dry answers
+/// give: its asker reads it from the answer, then from the spare, and
+/// reads the committed one once it commits the row under other
+/// constraints.
+#[test]
+fn a_baseline_row_asked_dry_answers_its_dry_line() {
+    let mut lay = Lay::new(800, 600, 1.0);
+    let st = lay.st;
+    let asker = lay.mount(
+        None,
+        AsksBaseline {
+            seen: Cell::new([None; 3]),
+        },
+    );
+    let row = lay.mount(Some(asker), Flex::row().cross(Cross::Baseline));
+    lay.mount(Some(row), Based { st, k: 0, base: 2 });
+    lay.mount(Some(row), Based { st, k: 1, base: 3 });
+    lay.want(0, 20.0, 30.0);
+    lay.want(1, 20.0, 12.0);
+    lay.want(2, 24.0, 0.0);
+    lay.want(3, 10.0, 0.0);
+    let visits = lay.frame();
+    let seen = lay
+        .phases
+        .body::<AsksBaseline>(asker)
+        .expect("the asker")
+        .seen
+        .get();
+    // Asked under a height of 20, the first child is 20 tall: 20 above the
+    // line. Committed, it is 30 tall and its baseline 24.
+    assert_eq!(seen, [Some(20.0), Some(20.0), Some(24.0)]);
+    assert_eq!(
+        visits.dry_runs(),
+        3,
+        "the row and its children once, the repeat from the spare: {visits:?}"
+    );
+}

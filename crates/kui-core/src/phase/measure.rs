@@ -24,7 +24,7 @@
 //! 4. a query at the child's committed constraints is answered by the
 //!    committed entry, which is stamped; if the same run then commits the
 //!    child under other constraints, or unmeasures it, the query is run
-//!    for real first, under the committed ones (F1, N1).
+//!    for real first, under the committed ones.
 //!
 //! Nested runs take the calling thread's stack, so a thread that lays out
 //! needs a stack sized for [`MAX_NESTING`] levels (F-169); a dry run is one
@@ -225,6 +225,11 @@ pub(crate) struct Layout {
     /// The last run that asked a dry query (0: none): only in it may a
     /// commit owe a late run (rule 4), checked on a commit's miss path.
     pub(crate) asked: u32,
+    /// A Measure mark was deferred to the next frame in this one (a
+    /// Measure write's reader, with strict phase writes off): until then a
+    /// clean node's committed size may be stale, so a late run may answer
+    /// otherwise than its entry did.
+    pub(crate) deferred_measure: bool,
     #[cfg(feature = "mutants")]
     pub(crate) mutant: Option<LayoutMutant>,
 }
@@ -246,6 +251,7 @@ impl Layout {
             tails: Vec::new(),
             requests: Vec::new(),
             asked: 0,
+            deferred_measure: false,
             #[cfg(feature = "mutants")]
             mutant: None,
         }
@@ -502,8 +508,10 @@ pub(crate) fn query(
 /// Rule 4's late run: when `node`'s committed entry answered a dry query
 /// in this run and is about to be committed under other constraints (or,
 /// with `None`, unmeasured), run that query for real under the committed
-/// constraints first, charged as it was. Its size is the one answered.
-/// Out of line: a commit's path stays as short as before dry queries.
+/// constraints first, charged as it was. Its size is the one answered,
+/// unless a Measure mark was deferred this frame (a stale entry, re-measured
+/// next frame through rule 2's walk). Out of line: a commit's path stays as
+/// short as before dry queries.
 #[cold]
 #[inline(never)]
 fn late(nest: &mut Nest<'_>, queue: &mut Queue, node: NodeId, c: Option<Constraints>) {
@@ -522,10 +530,10 @@ fn late(nest: &mut Nest<'_>, queue: &mut Queue, node: NodeId, c: Option<Constrai
         return;
     }
     let (size, _) = dry_run(nest, queue, charge, node, committed);
-    debug_assert_eq!(
-        size,
-        rect_size(&nest.rects[i]),
-        "{node:?}'s late dry run under {committed:?} differs from the size its entry answered"
+    debug_assert!(
+        nest.layout.deferred_measure || size == rect_size(&nest.rects[i]),
+        "{node:?}'s late dry run under {committed:?} gave {size:?}, but its entry answered {:?}",
+        rect_size(&nest.rects[i])
     );
 }
 
@@ -646,7 +654,7 @@ pub(crate) fn run(nest: &mut Nest<'_>, queue: &mut Queue, node: NodeId, c: Const
 /// After `parent`'s run: each child it did not commit, and was committed,
 /// is unmeasured with its subtree (entry cleared, size 0), so the subtree
 /// paints nothing and never climbs; a dry hit of this run among them is run
-/// for real first (rule 4, N1). Offsets stay: Place leaves an unmeasured
+/// for real first (rule 4). Offsets stay: Place leaves an unmeasured
 /// child where it was, so showing it again moves nothing that did not
 /// move. O(the children), and the subtree once.
 fn unmeasure_unvisited(nest: &mut Nest<'_>, queue: &mut Queue, parent: NodeId) {

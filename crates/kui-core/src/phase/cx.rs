@@ -457,8 +457,8 @@ impl BuildCx<'_> {
     /// and once unmeasured), for a build that depends on its layout (a
     /// virtual list, F-132). Measure committing it under new ones builds it
     /// again in the same frame, in a layout round: at most once a round
-    /// and twice a frame, in up to 8 rounds; a Build past that waits for
-    /// the next frame.
+    /// and twice a frame, in up to [`MAX_ROUNDS`](super::MAX_ROUNDS)
+    /// rounds; a Build past that waits for the next frame.
     pub fn constraints(&mut self) -> Option<Constraints> {
         let entry = &mut self.tree.entries[self.node.index() as usize];
         entry.reads_constraints = true;
@@ -707,19 +707,30 @@ impl MeasureCx<'_> {
         self.nest.table.node(child)?.next_sibling()
     }
 
-    /// What `child` tells the node's layout ([`BuildCx::set_parent_data`]).
-    pub fn parent_data(&self, child: NodeId) -> ParentData {
+    /// In a debug build, panics unless `child` is the node's child: a
+    /// retired id would read the entry of the node mounted in its slot.
+    fn debug_child(&self, child: NodeId, what: &str) {
         debug_assert!(
             self.nest.table.node(child).and_then(NodeRef::parent) == Some(self.node),
-            "{:?} read the parent data of {child:?}, which is not its child",
+            "{:?} read the {what} of {child:?}, which is not its child",
             self.node
         );
+    }
+
+    /// What `child` tells the node's layout ([`BuildCx::set_parent_data`]).
+    pub fn parent_data(&self, child: NodeId) -> ParentData {
+        self.debug_child(child, "parent data");
         self.nest.entries[child.index() as usize].data
     }
 
     /// The constraints of `child`'s last commit: `None` before its first
     /// and once unmeasured.
+    ///
+    /// # Panics
+    ///
+    /// In a debug build, when `child` is not the node's child.
     pub fn committed(&self, child: NodeId) -> Option<Constraints> {
+        self.debug_child(child, "committed constraints");
         self.nest.entries[child.index() as usize].committed
     }
 
@@ -770,7 +781,12 @@ impl MeasureCx<'_> {
     /// otherwise (and always in dry mode, which commits nothing) as its
     /// last answer here gave it when `child` is the child last asked
     /// about; its committed one otherwise.
+    ///
+    /// # Panics
+    ///
+    /// In a debug build, when `child` is not the node's child.
     pub fn baseline(&self, child: NodeId) -> Option<f32> {
+        self.debug_child(child, "baseline");
         let entry = &self.nest.entries[child.index() as usize];
         match self.last {
             Some((last, baseline))
