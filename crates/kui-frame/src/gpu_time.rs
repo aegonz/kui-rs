@@ -2,8 +2,9 @@
 //! pacer plans the frame's GPU end from.
 //!
 //! The host measures each frame's G-time, from its submit's return to the
-//! end of the sentinel it commits after the frame (kui-host's
-//! `gpu_completion`), and a later frame's present reads it back.
+//! frame's GPU end (by default the latest end of its own command buffers,
+//! else a sentinel committed after it: kui-host's `gpu_completion`), and a
+//! later frame's present reads it back.
 //! [`GpuTimes`] keeps the newest [`GPU_TIMES`] of them in a fixed ring. The
 //! prediction for the next frame is
 //!

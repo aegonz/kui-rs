@@ -381,8 +381,9 @@ pub struct FrameTimings {
     /// present call's return, acquire wait left out. `None` for a frame
     /// that was not presented or still carried a surface rider.
     pub render_cost_ns: Option<u64>,
-    /// The frame's GPU cost g, in ns: its submit's return to the end of the
-    /// sentinel committed after its present. It arrives with a later
+    /// The frame's GPU cost g, in ns: its submit's return to its GPU end
+    /// (kui-host's `gpu_completion`: by default its own command buffers'
+    /// latest end, else a sentinel's). It arrives with a later
     /// frame's present, one to four frames on, and is amended onto this
     /// record by frame id; until then, and off Metal, it is `None`. The
     /// frame's UI cost is [`Self::ui_ns`].

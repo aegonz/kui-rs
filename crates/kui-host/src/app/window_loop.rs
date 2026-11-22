@@ -57,7 +57,7 @@
 //! reading of a frame feeds the pacer, which learns the refresh grid, the
 //! floor and its margin E from them (ADR-050: each frame is called E plus
 //! its predicted GPU time before its target; each paced present hands the
-//! pacer the G-times its GPU sentinel poll found done, [`Present::gpu_done`]),
+//! pacer the G-times its GPU-end poll found done, [`Present::gpu_done`]),
 //! and the core may read the pacer after
 //! each ([`UiCore::paced`]); the slot path's display depth and reserve are
 //! not fed. The link runs while a frame is due or waits for its timed read
@@ -72,9 +72,9 @@
 //! straight after its eighth present call). A full-screen window holds
 //! three on every display, with no drop (F-166). The pacer's work
 //! estimate is the p95 of each frame's start to its readiness for the
-//! present call (after the submit and the GPU sentinel's commit,
-//! [`Presentation::ready`]; the sentinels' reads come after the present
-//! call); it includes the acquire's
+//! present call (after the submit and the GPU-end ring's take or commit,
+//! [`Presentation::ready`]; the ring's reads come after the present call);
+//! it includes the acquire's
 //! wait for a drawable, which starting earlier cannot shorten when a
 //! refresh frees the drawable. A sample above 4 times the window's median
 //! that arrives alone is left out (`WorkEstimate`). Cost per frame over
@@ -267,8 +267,8 @@ pub trait Present: Send + 'static {
     /// The swapchain's frame latency.
     fn frame_latency(&self) -> u32;
 
-    /// Every frame whose GPU sentinel the last present found finished,
-    /// oldest first, with its GPU time; empty where nothing is measured.
+    /// Every frame whose GPU end the last present found, oldest first,
+    /// with its GPU time; empty where nothing is measured.
     fn gpu_done(&self) -> &[FrameGpuCost];
 
     /// Hand each presented reading that arrived to `each`.
@@ -969,8 +969,8 @@ where
                 .record(presentation.ready.saturating_duration_since(now));
             rise = self.rest.called(presentation.present_called);
         }
-        // Each earlier frame whose GPU sentinel this present found done: the
-        // pacer plans the next frame from their G-times (ADR-050).
+        // Each earlier frame whose GPU end this present found: the pacer
+        // plans the next frame from their G-times (ADR-050).
         if self.paced() {
             for done in self.presenter.gpu_done() {
                 let gpu_ns = u64::try_from(done.cost.as_nanos()).unwrap_or(u64::MAX);
@@ -1206,7 +1206,7 @@ const UNMEASURED_GPU_COST: Duration = Duration::from_micros(500);
 /// (G-time), by the sample at its present.
 /// - A fresh ring: the frame's own measured GPU time, which arrives one to
 ///   four frames later; the join caps it at one period.
-/// - A stale ring (a sentinel waiting without a sample): the GPU budget.
+/// - A stale ring (an entry waiting without a sample): the GPU budget.
 /// - Nothing measured: [`UNMEASURED_GPU_COST`], never above the budget.
 fn gpu_term(sample: GpuCostSample, budget: Duration) -> GpuTerm {
     match sample {
@@ -1668,7 +1668,8 @@ mod tests {
     /// next `slow_acquires` acquires blocks a period and a half, as Fifo's
     /// does when both drawables are queued, so the frame outlasts its slot.
     /// A paced frame's present call is held to its instant: the clock moves
-    /// there, after `sentinel` (the GPU sentinel's commit, before the hold).
+    /// there, after `sentinel` (the GPU-end ring's take or commit, before
+    /// the hold).
     /// `calls` holds each present's instant, `drawables` each count the
     /// loop configured (each configure takes `configure`, and `configured`
     /// holds how many presents came before it), `leads` each paced frame's
@@ -2419,9 +2420,10 @@ mod tests {
     }
 
     /// The pacer's work estimate is each frame's start to its readiness for
-    /// the present call: after the submit and the GPU sentinel's commit,
-    /// where the hold starts. Here the frames take no time to the submit
-    /// and the commit 0.3 ms, so the estimate leaves its seed for 0.3 ms.
+    /// the present call: after the submit and the GPU-end ring's take or
+    /// commit, where the hold starts. Here the frames take no time to the
+    /// submit and the commit 0.3 ms, so the estimate leaves its seed for
+    /// 0.3 ms.
     #[test]
     fn the_work_estimate_ends_where_the_hold_starts() {
         let mut rig = Rig::paced(DELL);

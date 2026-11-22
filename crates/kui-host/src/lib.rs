@@ -9,7 +9,7 @@
 //! - [`app`]: the window's frame loop and the OS services around it
 //!   (clipboard, host calls, event clock, vsync-source selection).
 //! - [`graphics`]: the window surface, the Metal layer and the GPU
-//!   completion sentinels.
+//!   completion ring.
 //! - [`metrics`]: frame-timing records and latency histograms.
 //!
 //! This crate never depends on a UI core: the core's glue (kui-app) uses
