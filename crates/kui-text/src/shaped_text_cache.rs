@@ -79,7 +79,17 @@ pub enum WidthKey {
     Bin(i32),
     /// Ellipsis text truncated at this exact width (`f32` bits).
     Exact(u32),
+    /// Wrapping or ellipsis text shaped at this width in whole device
+    /// pixels: the owned engine's one bounded lane
+    /// ([`TextKey::scaled_px`]). A whole width needs no rounding and no
+    /// float bits, so a measure and a paint that hand the engine the same
+    /// pixels share one key.
+    Px(u32),
 }
+
+/// The widest width, in device pixels, the [`WidthKey::Px`] lane keeps:
+/// past it `px as f32` is no longer exact, and a request is unbounded.
+pub const MAX_EXACT_PX: u32 = 1 << 24;
 
 impl WidthKey {
     /// The lane of a request at `max_width` (already at the shaping scale).
@@ -99,12 +109,32 @@ impl WidthKey {
         }
     }
 
+    /// The lane of an engine request at `max_width_px` whole device
+    /// pixels: [`Self::for_request`]'s rule with one bounded lane. Ellipsis
+    /// text keys on its width, other single-line text is unbounded, and
+    /// everything else wraps at its width. A width past [`MAX_EXACT_PX`] is
+    /// unbounded.
+    pub(crate) fn for_px(style: &TextStyle, max_width_px: Option<u32>) -> Self {
+        match max_width_px {
+            Some(px) if px <= MAX_EXACT_PX => {
+                if ellipsis_truncates(style) || style.shape.max_lines != 1 {
+                    Self::Px(px)
+                } else {
+                    // `TextBuffer::new` shapes single-line text unbounded.
+                    Self::Unbounded
+                }
+            }
+            _ => Self::Unbounded,
+        }
+    }
+
     /// The width cosmic-text gets for this lane.
     pub(crate) const fn shaping_width(self) -> Option<f32> {
         match self {
             Self::Unbounded => None,
             Self::Bin(px) => Some(px as f32),
             Self::Exact(bits) => Some(f32::from_bits(bits)),
+            Self::Px(px) => Some(px as f32),
         }
     }
 }
@@ -236,6 +266,27 @@ impl TextKey {
     /// is the only string hashed.
     #[must_use]
     pub fn scaled(content: &str, style: &TextStyle, max_width: Option<f32>, scale: f32) -> Self {
+        Self::unbounded(content, style, scale).with_width(WidthKey::for_request(
+            style,
+            max_width.map(|width| width * scale),
+        ))
+    }
+
+    /// The owned engine's key for shaping at `scale` at `max_width_px`
+    /// whole device pixels ([`WidthKey::Px`]): [`Self::scaled`]'s fields,
+    /// with the width taken as it is.
+    #[must_use]
+    pub fn scaled_px(
+        content: &str,
+        style: &TextStyle,
+        max_width_px: Option<u32>,
+        scale: f32,
+    ) -> Self {
+        Self::unbounded(content, style, scale).with_width(WidthKey::for_px(style, max_width_px))
+    }
+
+    /// The key's fields for shaping at `scale`, in the unbounded lane.
+    fn unbounded(content: &str, style: &TextStyle, scale: f32) -> Self {
         let TextStyle {
             shape,
             font_size,
@@ -279,7 +330,7 @@ impl TextKey {
             content_len,
             font_size_bits,
             shape,
-            width: WidthKey::for_request(style, max_width.map(|width| width * scale)),
+            width: WidthKey::Unbounded,
         }
     }
 
@@ -291,6 +342,7 @@ impl TextKey {
             WidthKey::Unbounded => 0,
             WidthKey::Bin(px) => (1 << 32) | px as u32 as u64,
             WidthKey::Exact(bits) => (2 << 32) | bits as u64,
+            WidthKey::Px(px) => (3 << 32) | px as u64,
         };
         mix64(self.base_hash ^ mix64(lane))
     }
@@ -936,19 +988,21 @@ mod tests {
     /// ellipsis search's own test, a positive width and at most `max_lines`
     /// lines, tells the unbounded shape from the shape at the width: the
     /// search cuts three source lines to two, and an empty line to nothing
-    /// at zero width.
+    /// at zero width. The unbounded shape of the three lines is cut too
+    /// (it keeps its two-line budget with no width), and a cut shape is
+    /// never shared: the width's own search decides.
     #[test]
     fn a_multi_line_ellipsis_label_the_search_would_cut_is_not_shared() {
         let system = system();
         let style = TextStyle::default()
             .max_lines(2)
             .overflow(TextOverflow::Ellipsis);
-        for (text, width) in [("one\ntwo\nthree", 400.0), ("\n", 0.0)] {
+        for (text, width, cut) in [("one\ntwo\nthree", 400.0, true), ("\n", 0.0, false)] {
             let cache = ShapedTextCache::new();
             let unbounded = shape_cached(&system, &cache, text, &style, None, 1.0);
             assert!(
                 !unbounded.fit.wrapped
-                    && !unbounded.fit.truncated
+                    && unbounded.fit.truncated == cut
                     && unbounded.fit.untracked_width <= width,
                 "anchor: {text:?} fits {width} unwrapped: {:?}",
                 unbounded.fit

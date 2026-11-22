@@ -231,6 +231,8 @@ pub(crate) fn prove_with(
     let walked = Instant::now();
     let mut style: TextStyle = spec.text_style();
     style.shape.shaping = TextShaping::Numeric;
+    // The styles a table serves are single-line (`key_for`).
+    style.shape.max_lines = 1;
     style.font_size = f32::from(font.metrics().units_per_em);
     let table = probe::accept(fonts, key, &style, &report, plant);
     let cost = ProofCost {
@@ -286,10 +288,15 @@ impl NumericTables {
         self.seen = usize::MAX;
     }
 
-    /// The key of `style`'s table: a numeric style with no letter spacing
-    /// whose spec this engine declared.
+    /// The key of `style`'s table: a single-line numeric style with no
+    /// letter spacing whose spec this engine declared.
     pub(crate) fn key_for(&self, style: &TextStyle) -> Option<NumericKey> {
-        if style.shape.shaping != TextShaping::Numeric || style.shape.letter_spacing != 0.0 {
+        // A table lays a string out on one line with the glyph chain's edge
+        // as its width, which only a single-line shape is bit for bit.
+        if style.shape.shaping != TextShaping::Numeric
+            || style.shape.letter_spacing != 0.0
+            || style.shape.max_lines != 1
+        {
             return None;
         }
         let spec = FontSpec::of(style);

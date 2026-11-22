@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use cosmic_text::{
     Attrs, Buffer, Family, Feature, FeatureTag, FontFeatures, FontSystem as CosmicFontSystem,
-    Metrics, Shaping, Style, Weight,
+    LineEnding, LineIter, Metrics, Shaping, Style, Weight,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -218,7 +218,16 @@ impl TextBuffer {
             Some(width)
                 if style.shape.overflow == TextOverflow::Ellipsis && style.shape.max_lines > 1 =>
             {
-                ellipsize_to_max_lines(font_system, text, style, width)
+                ellipsize_to_max_lines(font_system, text, style, Some(width))
+            }
+            // With no width only line breaks make lines: text with more
+            // than `max_lines` of them keeps that many, the last ending in
+            // the ellipsis, so the shape draws the lines it is measured at.
+            None if style.shape.overflow == TextOverflow::Ellipsis
+                && style.shape.max_lines > 1
+                && unbounded_lines(text) > style.shape.max_lines as usize =>
+            {
+                ellipsize_to_max_lines(font_system, text, style, None)
             }
             _ => text.to_string(),
         };
@@ -461,8 +470,9 @@ fn visual_line_count(buffer: &Buffer) -> u32 {
     u32::try_from(buffer.layout_runs().count()).unwrap_or(u32::MAX)
 }
 
-/// Rewrite `text` so that, wrapped at `max_width`, it occupies at most
-/// `style.shape.max_lines` visual lines, ending in an ellipsis when truncated.
+/// Rewrite `text` so that, wrapped at `max_width` (`None`: broken at its
+/// line breaks only), it occupies at most `style.shape.max_lines` visual
+/// lines, ending in an ellipsis when truncated.
 ///
 /// Multi-line sibling of [`ellipsize_single_line`]: the same grapheme-prefix
 /// binary search, but with a *line-count* predicate — wrapping at
@@ -473,27 +483,24 @@ fn ellipsize_to_max_lines(
     font_system: &mut CosmicFontSystem,
     text: &str,
     style: &TextStyle,
-    max_width: f32,
+    max_width: Option<f32>,
 ) -> String {
-    if max_width <= 0.0 || text.is_empty() {
+    if max_width.is_some_and(|width| width <= 0.0) || text.is_empty() {
         return String::new();
     }
 
     let line_budget = style.shape.max_lines;
     let fits = |font_system: &mut CosmicFontSystem, candidate: &str| {
-        visual_line_count(&shape_buffer(
-            font_system,
-            candidate,
-            style,
-            Some(max_width),
-        )) <= line_budget
+        visual_line_count(&shape_buffer(font_system, candidate, style, max_width)) <= line_budget
     };
 
     if fits(font_system, text) {
         return text.to_string();
     }
 
-    if measure_single_line_width(font_system, ELLIPSIS, style) > max_width {
+    if max_width
+        .is_some_and(|width| measure_single_line_width(font_system, ELLIPSIS, style) > width)
+    {
         return String::new();
     }
 
@@ -512,6 +519,25 @@ fn ellipsize_to_max_lines(
     }
 
     format!("{}{}", graphemes[..low].concat(), ELLIPSIS)
+}
+
+/// The lines cosmic-text makes of `text` with no width: one per line
+/// ending (after the separator guard, as [`shape_buffer`] guards it), and
+/// a last one with none, which `Buffer::set_text` adds when the text ends
+/// in a line ending or is empty.
+fn unbounded_lines(text: &str) -> usize {
+    let text = crate::separators::guard_paragraph_separators(text, false);
+    let mut lines = 0;
+    let mut last = LineEnding::None;
+    for (_, ending) in LineIter::new(&text) {
+        lines += 1;
+        last = ending;
+    }
+    if lines == 0 || last != LineEnding::None {
+        lines + 1
+    } else {
+        lines
+    }
 }
 
 /// Measure the size of a shaped buffer.
@@ -561,7 +587,18 @@ fn measure_buffer(buffer: &Buffer, max_lines: u32, letter_spacing: f32) -> Size 
                 .iter()
                 .map(|glyph| glyph.x + glyph.w)
                 .fold(0.0_f32, f32::max);
-            width = width.max(right_edge + tracking);
+            // A style that can wrap takes cosmic-text's own line width too:
+            // its word-by-word sum can land past the glyph chain's edge, and
+            // the wrap test compares that sum, so text measured unbounded
+            // would wrap at its own measured width. Single-line styles never
+            // wrap and keep the edge, which a numeric table repeats bit for
+            // bit (`NumericFace::place`).
+            let edge = if max_lines == 1 {
+                right_edge
+            } else {
+                right_edge.max(run.line_w)
+            };
+            width = width.max(edge + tracking);
         }
     }
 

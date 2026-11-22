@@ -101,12 +101,13 @@ fn an_engine_hit_allocates_nothing() {
         for text in texts {
             black_box(engine.shape_style(text, &plain, None, 1.0));
             // A width it fits: served from the unbounded entry.
-            black_box(engine.shape_style(text, &plain, Some(400.0), 1.0));
-            // Wrapped, then at its laid-out width (the alias).
-            let wrapped = engine.shape_style(text, &plain, Some(60.0), 2.0).width() / 2.0;
+            black_box(engine.shape_style(text, &plain, Some(400), 1.0));
+            // Wrapped at 120 device pixels, then at its laid-out width: a
+            // key of its own (no alias), a miss once and a hit after.
+            let wrapped = engine.shape_style(text, &plain, Some(120), 2.0).width() as u32;
             black_box(engine.shape_style(text, &plain, Some(wrapped), 2.0));
             // Truncated by the ellipsis search.
-            black_box(engine.shape(text, label, Some(40.0), 1.0));
+            black_box(engine.shape(text, label, Some(40), 1.0));
         }
     };
     // Control: the misses allocate, so the counter sees this thread's work.
@@ -144,7 +145,8 @@ fn place_allocates_nothing() {
     let style = TextStyle::default()
         .font_family(face.family())
         .font_size(13.0)
-        .numeric();
+        .numeric()
+        .max_lines(1);
     engine.prewarm(&[FontSpec::of(&style)]);
     let id = engine.style(&style);
     let started = std::time::Instant::now();

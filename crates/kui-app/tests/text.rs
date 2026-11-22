@@ -34,9 +34,12 @@ fn the_bundled_face_has_its_known_advances() {
             .font_family(PLEX_SANS_FAMILY)
             .font_size(UNITS_PER_EM),
     );
-    assert_eq!(engine.family_status(style), FamilyStatus::Installed);
+    assert_eq!(engine.family_status(style), Some(FamilyStatus::Installed));
     for (text, units) in [("0", 600.0), ("H", 707.0), ("0123456789", 6000.0)] {
-        let width = engine.shape(text, style, None, 1.0).width();
+        let width = engine
+            .shape(text, style, None, 1.0)
+            .expect("a registered style")
+            .width();
         assert_eq!(width, units, "{text:?} is {width} px at 1,000 px");
     }
 }
@@ -46,5 +49,5 @@ fn the_bundled_face_has_its_known_advances() {
 fn the_library_holds_no_host_font() {
     let mut engine = TextEngine::new(font_library());
     let style = engine.style(&TextStyle::default().font_family("Helvetica"));
-    assert_eq!(engine.family_status(style), FamilyStatus::Missing);
+    assert_eq!(engine.family_status(style), Some(FamilyStatus::Missing));
 }

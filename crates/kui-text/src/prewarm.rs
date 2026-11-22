@@ -301,7 +301,7 @@ mod tests {
     /// One frame's text in every declared style, at two sizes and widths.
     fn frame(engine: &mut TextEngine) {
         for spec in declared() {
-            for (size, width) in [(13.0, None), (21.0, Some(40.0))] {
+            for (size, width) in [(13.0, None), (21.0, Some(80))] {
                 let style = spec.text_style().font_size(size);
                 let _ = engine.shape_style("AAPL 187.42 +1.3%", &style, width, 2.0);
             }
@@ -446,7 +446,7 @@ mod tests {
         let shapes = engine.counters().shape_invocations;
         for style in [TextStyle::default(), TextStyle::default().bold()] {
             for size in [11.0, 13.0, 17.0, 24.0] {
-                for (scale, width) in [(1.0, None), (2.0, Some(90.0))] {
+                for (scale, width) in [(1.0, None), (2.0, Some(180))] {
                     let _ = engine.shape_style(
                         "AAPL 187.42 +1.3%",
                         &style.font_size(size),

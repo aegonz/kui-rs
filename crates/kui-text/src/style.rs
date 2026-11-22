@@ -133,6 +133,12 @@ pub enum TextShaping {
     /// `kern` and `rand` off, `tnum` on, where the font has them. For prices and other
     /// figures that change in place: a digit's advance does not depend on
     /// its neighbours.
+    ///
+    /// A numeric style gets the engine's numeric table (0 shapes per
+    /// changed figure, `TextEngine::numeric`) only when it is single-line,
+    /// `max_lines(1)`: the default `max_lines` (0) wraps, and a numeric
+    /// style that can wrap is shaped, warned about once and counted
+    /// (`TextEngine::wrapping_numeric_styles`).
     Numeric,
 }
 
@@ -371,7 +377,8 @@ impl TextStyle {
 
     /// Shape for figures that change in place.
     ///
-    /// Equivalent to `shaping(TextShaping::Numeric)`.
+    /// Equivalent to `shaping(TextShaping::Numeric)`. Add `max_lines(1)`
+    /// for the numeric table ([`TextShaping::Numeric`]).
     #[inline]
     pub fn numeric(mut self) -> Self {
         self.shape.shaping = TextShaping::Numeric;

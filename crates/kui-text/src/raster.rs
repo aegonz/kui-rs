@@ -549,7 +549,12 @@ mod tests {
                     base.font_family("IBM Plex Sans").italic(),
                 ] {
                     let shaped = engine
-                        .shape_style("AAPL 123.45 Wg@&% one two", &style, Some(90.0), scale)
+                        .shape_style(
+                            "AAPL 123.45 Wg@&% one two",
+                            &style,
+                            Some((90.0 * scale) as u32),
+                            scale,
+                        )
                         .clone();
                     for run in shaped.glyph_runs() {
                         for glyph in run.glyphs() {
@@ -614,7 +619,7 @@ mod tests {
         let mut engine = TextEngine::new(&library);
         let style = TextStyle::default().font_size(16.0);
         let shaped = engine
-            .shape_style("one two three four five six", &style, Some(40.0), 1.0)
+            .shape_style("one two three four five six", &style, Some(40), 1.0)
             .clone();
         let runs = shaped.glyph_runs();
         assert!(runs.len() >= 3, "anchor: it wraps ({} lines)", runs.len());
@@ -648,7 +653,7 @@ mod tests {
             .font_size(16.0)
             .max_lines(2)
             .overflow(TextOverflow::Clip);
-        let shaped = engine.shape_style(text, &capped, Some(40.0), 1.0).clone();
+        let shaped = engine.shape_style(text, &capped, Some(40), 1.0).clone();
         assert!(
             shaped.glyph_runs().len() > 2,
             "anchor: it wraps past two lines"
@@ -657,7 +662,7 @@ mod tests {
         assert_eq!(shown.len(), 2);
         assert_eq!(Some(shown[1].line_y()), shaped.last_baseline());
         let all = engine
-            .shape_style(text, &capped.max_lines(0), Some(40.0), 1.0)
+            .shape_style(text, &capped.max_lines(0), Some(40), 1.0)
             .clone();
         assert_eq!(
             all.displayed_runs().len(),
@@ -688,13 +693,13 @@ mod tests {
             "control: a newline is a line"
         );
         let ellipsis = capped.overflow(TextOverflow::Ellipsis);
-        let cut = engine.shape_style(text, &ellipsis, Some(40.0), 1.0).clone();
+        let cut = engine.shape_style(text, &ellipsis, Some(40), 1.0).clone();
         assert_eq!(cut.displayed_runs().len(), 2, "an ellipsis at two lines");
         let rtl = engine
             .shape_style(
                 "\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{5e2}\u{5d5}\u{5dc}\u{5dd} \u{5d8}\u{5d5}\u{5d1}",
                 &capped,
-                Some(30.0),
+                Some(30),
                 1.0,
             )
             .clone();
@@ -704,7 +709,7 @@ mod tests {
         );
         assert_eq!(rtl.displayed_runs().len(), 2, "right to left");
         let flat = engine
-            .shape_style(text, &capped.line_height(0.2), Some(40.0), 1.0)
+            .shape_style(text, &capped.line_height(0.2), Some(40), 1.0)
             .clone();
         assert_eq!(
             flat.displayed_runs().len(),
