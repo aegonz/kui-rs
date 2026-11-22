@@ -70,7 +70,9 @@ use kui_host::graphics::{SurfaceOptions, WindowSurface};
 use kui_host::window::WindowId as HostWindowId;
 use kui_host::window::WindowPresentation;
 use kui_host::window::display_info::WindowDisplay;
-use kui_render::{DeviceOptions, DeviceShared, NoAdapter, RetainedTarget, WindowConfig};
+use kui_render::{
+    DeviceOptions, DeviceShared, NoAdapter, RetainedTarget, UploadRoute, WindowConfig,
+};
 use kui_types::{Color, Size};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
@@ -191,6 +193,17 @@ where
         route = shared.route().name(),
         "GPU device ready"
     );
+    // Release builds compile `info!` out, so the one case the rule above
+    // waits on, a GPU that is not integrated on the mapped route, also
+    // warns.
+    if shared.route() == UploadRoute::Mapped && info.device_type != wgpu::DeviceType::IntegratedGpu
+    {
+        tracing::warn!(
+            adapter = %info.name,
+            device_type = ?info.device_type,
+            "the mapped upload route on a GPU that is not integrated: the route is measured on unified memory only"
+        );
+    }
     let event_loop = EventLoop::<Notice>::with_user_event()
         .build()
         .map_err(|error| RunError::EventLoop(error.to_string()))?;

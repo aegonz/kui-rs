@@ -93,25 +93,35 @@ const ENTRIES: [wgpu::BindGroupLayoutEntry; 7] = {
     ]
 };
 
-/// The storage buffers [`ENTRIES`] binds, each visible to the vertex and
-/// the fragment stage.
-const STORAGE_BINDINGS: u32 = {
+/// The buffers [`ENTRIES`] binds: all of them with `storage_only` false,
+/// the storage buffers alone with it true.
+const fn buffers(storage_only: bool) -> u32 {
     let mut count = 0;
     let mut at = 0;
     while at < ENTRIES.len() {
-        if matches!(
-            ENTRIES[at].ty,
+        let counted = match ENTRIES[at].ty {
             wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Storage { .. },
                 ..
-            }
-        ) {
+            } => true,
+            wgpu::BindingType::Buffer { .. } => !storage_only,
+            _ => false,
+        };
+        if counted {
             count += 1;
         }
         at += 1;
     }
     count
-};
+}
+
+/// The storage buffers [`ENTRIES`] binds, each visible to the vertex and
+/// the fragment stage.
+const STORAGE_BINDINGS: u32 = buffers(true);
+
+/// Every buffer [`ENTRIES`] binds, the uniform and the storage buffers,
+/// each visible to both stages.
+const BUFFER_BINDINGS: u32 = buffers(false);
 
 /// The window's bind group layout, from [`ENTRIES`].
 pub(crate) fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
@@ -127,10 +137,12 @@ pub(crate) fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
 /// These are hard requirements, with no other path: every kind pulls its
 /// records from storage buffers in the vertex stage (no vertex buffers),
 /// and every binding is visible to both stages, so the adapter must allow
-/// storage buffers in vertex shaders and [`STORAGE_BINDINGS`] of them in
-/// one stage. GLES and WebGL2 adapters, and some downlevel Vulkan ones,
-/// fail this. Without the check wgpu would refuse the layout or a
-/// pipeline at creation, a panic in its default error handler.
+/// storage buffers in vertex shaders, [`STORAGE_BINDINGS`] of them in one
+/// stage, and [`BUFFER_BINDINGS`] buffers of any kind in one stage (a
+/// limit wgpu-core checks beside the storage one). GLES and WebGL2
+/// adapters, and some downlevel Vulkan ones, fail this. Without the check
+/// wgpu would refuse the layout or a pipeline at creation, a panic in its
+/// default error handler.
 pub(crate) fn unmet_requirement(
     downlevel: wgpu::DownlevelFlags,
     limits: &wgpu::Limits,
@@ -142,10 +154,17 @@ pub(crate) fn unmet_requirement(
         );
     }
     let offered = limits.max_storage_buffers_per_shader_stage;
-    (offered < STORAGE_BINDINGS).then(|| {
-        format!(
+    if offered < STORAGE_BINDINGS {
+        return Some(format!(
             "it allows {offered} storage buffers in one shader stage, and the window's bind \
              group binds {STORAGE_BINDINGS}"
+        ));
+    }
+    let offered = limits.max_buffers_and_acceleration_structures_per_shader_stage;
+    (offered < BUFFER_BINDINGS).then(|| {
+        format!(
+            "it allows {offered} buffers in one shader stage, and the window's bind group \
+             binds {BUFFER_BINDINGS}"
         )
     })
 }
@@ -252,13 +271,17 @@ impl Kinds {
 
 #[cfg(test)]
 mod tests {
-    use super::{STORAGE_BINDINGS, unmet_requirement};
+    use super::{BUFFER_BINDINGS, STORAGE_BINDINGS, unmet_requirement};
 
     #[test]
-    fn the_bind_group_binds_six_storage_buffers() {
+    fn the_bind_group_binds_six_storage_buffers_and_seven_in_all() {
         assert_eq!(
             STORAGE_BINDINGS, 6,
             "rows, palette, quads, lines, dashes and the order ring; the globals are a uniform"
+        );
+        assert_eq!(
+            BUFFER_BINDINGS, 7,
+            "the six storage buffers and the globals"
         );
     }
 
@@ -283,5 +306,16 @@ mod tests {
         )
         .expect("no vertex-stage storage is refused");
         assert!(flat.contains("vertex shaders"), "{flat}");
+        let buffers = |offered| wgpu::Limits {
+            max_buffers_and_acceleration_structures_per_shader_stage: offered,
+            ..wgpu::Limits::default()
+        };
+        assert_eq!(unmet_requirement(all, &buffers(BUFFER_BINDINGS)), None);
+        let few = unmet_requirement(all, &buffers(BUFFER_BINDINGS - 1))
+            .expect("one buffer short in all is refused");
+        assert!(
+            few.contains("allows 6 buffers") && few.contains("binds 7"),
+            "{few}"
+        );
     }
 }

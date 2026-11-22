@@ -511,6 +511,16 @@ fn riders_keep_the_newest_request_and_fill_gaps() {
         Some(geometry(1024.0)),
         "the newer delta's resize wins"
     );
+    let mut empty = FrameDelta::new();
+    newer.seq = 11;
+    newer.riders.geometry = Some(geometry(640.0));
+    let report = empty.absorb_newer(&newer);
+    assert!(!report.overflowed);
+    assert_eq!(
+        empty.riders.geometry,
+        Some(geometry(640.0)),
+        "a fold with no resize yet takes the newer one"
+    );
 }
 
 /// A small xorshift generator: the run is the same on every machine.
