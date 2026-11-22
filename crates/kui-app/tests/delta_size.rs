@@ -1,7 +1,8 @@
 //! The frame's delta is sized from the window's `Config`
 //! (`kui_app::delta_capacity`): a frame that writes every node's segment
-//! with two runs each, every row and origin row, and an edit a node fills
-//! it without growing it; the renderer has room for its rows.
+//! with two runs each, every row and origin row, and an edit a node (a
+//! removal, an order edit or a rekey) fills it without growing it; the
+//! renderer has room for its rows.
 
 use kui_app::delta_capacity;
 use kui_core::phase::Config;
@@ -57,6 +58,21 @@ fn a_frame_of_the_configured_window_fills_its_delta_without_growing_it() {
     assert_eq!(delta.segments().len(), config.nodes);
     assert_eq!(delta.rows().len(), config.nodes + config.rows);
     assert_eq!(grew, 0, "the delta grew {grew} times");
+    // A frame's key edits, a segment each: on segments it does not write,
+    // an order edit each, or a rekey each.
+    delta.reset();
+    let before = Snapshot::now();
+    for index in 0..config.nodes as u32 {
+        delta.set_order_key(SegmentId::new(index, 1).unwrap(), u64::from(index));
+    }
+    let edits = delta.order_edits().len();
+    delta.reset();
+    for index in 0..config.nodes as u32 {
+        delta.rekey_keeping_order(SegmentId::new(index, 1).unwrap(), u64::from(index));
+    }
+    let grew = Snapshot::now().since(before).allocs();
+    assert_eq!((edits, delta.rekeys().len()), (config.nodes, config.nodes));
+    assert_eq!(grew, 0, "the key edits grew the delta {grew} times");
 }
 
 /// The renderer is sized for the window: a segment index a node, and a

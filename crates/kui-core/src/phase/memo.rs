@@ -256,6 +256,14 @@ pub(crate) struct Memos {
     walking: Vec<MemoKey>,
     /// Recompute every memo on every hit and compare (a test aid).
     recheck: bool,
+    /// A Paint recheck runs ([`super::Phases::recheck_paint`]): see
+    /// [`Self::frozen_read`].
+    frozen: Cell<bool>,
+    /// Reads, while frozen, of memos that were not clean.
+    unclean: Cell<u32>,
+    /// Flagged memos whose value a frozen read took back, to set aside
+    /// again when the recheck ends.
+    thawed: RefCell<Vec<MemoKey>>,
     #[cfg(feature = "mutants")]
     mutant: Option<MemoMutant>,
 }
@@ -274,8 +282,65 @@ impl Memos {
             checks: Vec::new(),
             walking: Vec::new(),
             recheck,
+            frozen: Cell::new(false),
+            unclean: Cell::new(0),
+            thawed: RefCell::new(Vec::new()),
             #[cfg(feature = "mutants")]
             mutant: None,
+        }
+    }
+
+    /// Freeze the memos for a Paint recheck: reads validate nothing
+    /// ([`Self::frozen_read`]) until [`Self::thaw`].
+    pub(crate) fn freeze(&self) {
+        self.frozen.set(true);
+    }
+
+    /// Reads, while frozen, of memos that were not clean: each is a reader
+    /// a mark missed.
+    pub(crate) fn unclean_reads(&self) -> u32 {
+        self.unclean.get()
+    }
+
+    /// Whether a read of `key` takes its value without validating it:
+    /// only while frozen. A clean memo's value is read as it is. A flagged
+    /// one is counted as not clean and its value set aside is read (and
+    /// set aside again by [`Self::thaw`]), so its flag, inputs and value
+    /// are as before. A memo never computed is counted and computed: no
+    /// value exists to read, and only a reader whose last run did not read
+    /// it reads it here.
+    #[inline]
+    pub(crate) fn frozen_read(&self, key: MemoKey) -> bool {
+        if !self.frozen.get() {
+            return false;
+        }
+        let Some(slot) = self.slots.get(key) else {
+            return false;
+        };
+        let flag = slot.flag.get();
+        if flag & (LEVEL | CHANGED) != CLEAN {
+            self.unclean.set(self.unclean.get() + 1);
+        }
+        match flag & LEVEL {
+            CLEAN => true,
+            NEW => false,
+            _ => {
+                slot.cache.restore();
+                self.thawed.borrow_mut().push(key);
+                true
+            }
+        }
+    }
+
+    /// End a Paint recheck: each flagged memo a read took the value of has
+    /// it set aside again, and reads validate again.
+    pub(crate) fn thaw(&mut self) {
+        self.frozen.set(false);
+        self.unclean.set(0);
+        for key in self.thawed.get_mut().drain(..) {
+            if let Some(slot) = self.slots.get_mut(key) {
+                slot.cache.stash();
+            }
         }
     }
 

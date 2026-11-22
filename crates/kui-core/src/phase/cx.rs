@@ -383,7 +383,9 @@ impl<'f, L: Lane> Rd<'f, L> {
     /// its inputs (a cycle).
     pub fn memo<T: 'static>(&self, memo: &Memo<T>) -> &'f T {
         let key = memo.key();
-        self.memos.validate(self.env(), key);
+        if !self.memos.frozen_read(key) {
+            self.memos.validate(self.env(), key);
+        }
         self.record(memo.src());
         self.memos
             .value(key)
