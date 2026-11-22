@@ -104,10 +104,10 @@ impl DefaultFontFamily {
     }
 }
 
-/// Items `kui` needs across the crate boundary: its renderer, its metrics
-/// collector and its incremental oracle. Not part of the stable API: they
-/// may change or go without notice. `kui`'s `internal_seam_gate` test fails
-/// when any other crate names this module.
+/// What the deleted `kui` crate reached across the crate boundary. No
+/// crate in the v2 workspace names this module, and nothing checks who
+/// does: the `internal_seam_gate` test went with `kui`. Not part of the
+/// stable API: its items may change or go without notice.
 #[doc(hidden)]
 pub mod internal {
     pub use crate::buffer_cache::PhysicalPositionedGlyph;

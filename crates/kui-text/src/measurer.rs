@@ -154,7 +154,8 @@ impl TextMeasurer {
 
     /// The shaped text for `content` in `style` at `max_width`, shaped at
     /// `scale`, through this measurer's system and that system's own
-    /// shaped-text cache. Reached from kui through `internal::shape_cached`.
+    /// shaped-text cache. Reached from outside the crate through
+    /// `internal::shape_cached`.
     #[inline]
     pub(crate) fn shape(
         &self,
