@@ -540,6 +540,19 @@ impl Memos {
         tails.clear();
     }
 
+    /// Whether a memo recomputed since the last flush: only a recompute
+    /// queues a read list or a change, so a reader call that ran none
+    /// skips both flushes.
+    #[inline]
+    pub(crate) fn computed(&self) -> bool {
+        let computed = self.runs.get() != 0;
+        debug_assert!(
+            computed || (self.commits.borrow().is_empty() && self.upgrades.borrow().is_empty()),
+            "a memo's read list or change was queued without a recompute"
+        );
+        computed
+    }
+
     /// Whether a memo changed and its upgrade walk waits.
     pub(crate) fn has_upgrades(&mut self) -> bool {
         !self.upgrades.get_mut().is_empty()
