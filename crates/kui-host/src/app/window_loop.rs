@@ -1682,6 +1682,8 @@ mod tests {
         gpu_done: GpuDone,
         /// What the last present's poll found done.
         gpu_done_now: GpuDone,
+        /// Each present's submit, in present order (beside `presented`).
+        submits: Vec<Instant>,
     }
 
     impl Present for FakePresenter {
@@ -1707,6 +1709,7 @@ mod tests {
             encode(&mut ());
             self.gpu_done_now = std::mem::take(&mut self.gpu_done);
             let submitted = self.clock.now();
+            self.submits.push(submitted);
             let mut ready = submitted;
             if let Some(call) = call_at {
                 self.clock.advance(self.sentinel);
@@ -1807,6 +1810,7 @@ mod tests {
                         drawables: Vec::new(),
                         gpu_done: GpuDone::EMPTY,
                         gpu_done_now: GpuDone::EMPTY,
+                        submits: Vec::new(),
                     },
                     wake: Arc::clone(&wake),
                     events: events_rx,
@@ -2019,6 +2023,7 @@ mod tests {
             done
         };
         let mut rig = Rig::paced(DELL);
+        rig.window_loop.presenter.sentinel = Duration::from_micros(300);
         rig.settle();
         let mut target = rig
             .window_loop
@@ -2051,8 +2056,21 @@ mod tests {
             margin + 900_000,
             "{last:?}"
         );
-        let (_, note) = rig.window_loop.core().last_note().expect("a note");
+        let (read_id, note) = rig.window_loop.core().last_note().expect("a note");
         assert_eq!(note.reading.and_then(|read| read.gpu_ns), Some(900_000));
+        // Its GPU end is its submit's return plus the G-time, not its
+        // present call's, which the sentinel holds 0.3 ms after the submit.
+        let presenter = &rig.window_loop.presenter;
+        let at_present = presenter
+            .presented
+            .iter()
+            .position(|&id| Some(id) == read_id)
+            .expect("the read frame was presented");
+        assert_eq!(
+            note.reading.and_then(|read| read.gpu_end_ns),
+            Some(stamp_ns(presenter.submits[at_present]) + 900_000),
+            "{note:?}"
+        );
 
         let mut unpaced = Rig::new(false);
         unpaced.settle();

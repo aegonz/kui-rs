@@ -2552,6 +2552,7 @@ mod tests {
             floor: 0,
             landing: Landing::GpuMiss,
             gpu_ns: Some(1_234_000),
+            gpu_end_ns: Some(5_000_000),
         };
         core.paced(Some(1), &pacer, Some(reading));
         let first = core.frames[0];

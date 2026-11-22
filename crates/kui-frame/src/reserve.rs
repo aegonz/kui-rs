@@ -485,8 +485,9 @@ pub struct ReserveCounts {
     pub compositor_misses: u64,
     /// End-lead keys: frames a refresh late that the GPU, not E, missed.
     pub gpu_misses: u64,
-    /// End-lead keys: frames read whose call lead was held at a bound, or
-    /// planned cold (they move nothing).
+    /// End-lead keys: frames read that move nothing: their call lead held
+    /// at a bound or the ceiling, planned cold or on another key, or their
+    /// G-time not known at the reading.
     pub frames_held: u64,
 }
 
