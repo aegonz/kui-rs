@@ -938,9 +938,9 @@ fn a_hit_under_an_overlay_node_in_an_overlay_root_reaches_it() {
 /// An `OVERLAY` change that would leave a `POINTER` node in a nested
 /// overlay is refused, and the flags stay: a node below a plain root that
 /// gains `OVERLAY` over one, and an overlay root that loses `OVERLAY` over
-/// one under its band. The same changes pass with no `POINTER` node in
-/// reach, inside an overlay root, and for a root whose `POINTER` nodes are
-/// all outside its bands.
+/// one at or under a nested `OVERLAY` node. The same changes pass with no
+/// `POINTER` node in reach, inside an overlay root, and for a root whose
+/// `POINTER` nodes are all outside its nested `OVERLAY` nodes.
 #[test]
 fn an_overlay_change_that_would_nest_a_pointer_node_is_refused() {
     let mut w = Win::new();
@@ -960,7 +960,16 @@ fn an_overlay_change_that_would_nest_a_pointer_node_is_refused() {
     w.add(empty, "plain", at, PLAIN);
     assert_eq!(set(&mut w, empty, NodeFlags::OVERLAY), Ok(NodeFlags::NONE));
 
-    // An overlay root losing OVERLAY over its band's POINTER node.
+    // An overlay root losing OVERLAY over a POINTER node at, then under, a
+    // nested OVERLAY node.
+    let popup = w.add_root("popup", OVERLAY);
+    let pointer_overlay = As {
+        flags: NodeFlags::OVERLAY | NodeFlags::POINTER,
+        ..PLAIN
+    };
+    w.add(popup, "pointer overlay", at, pointer_overlay);
+    assert_eq!(set(&mut w, popup, NodeFlags::NONE), refused);
+    assert_eq!(flags(&w, popup), Some(NodeFlags::OVERLAY));
     let menu = w.add_root("menu", OVERLAY);
     w.add(menu, "item", at, TAKES);
     let band = w.add(menu, "band", at, OVERLAY);
@@ -973,7 +982,8 @@ fn an_overlay_change_that_would_nest_a_pointer_node_is_refused() {
     w.add(panel, "button", at, TAKES);
     assert_eq!(set(&mut w, panel, NodeFlags::OVERLAY), Ok(NodeFlags::NONE));
 
-    // A root whose POINTER nodes come after its band, outside it.
+    // A root whose POINTER nodes come after its nested OVERLAY node, outside
+    // it.
     let sheet = w.add_root("sheet", OVERLAY);
     let shade = w.add(sheet, "shade", at, OVERLAY);
     w.add(shade, "label", at, PLAIN);

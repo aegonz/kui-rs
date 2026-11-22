@@ -868,7 +868,7 @@ mod tests {
     /// spin's end. A third window's later deadline, armed after it, does
     /// not move the end back. No link thread runs here; the test parks on a
     /// thread of its own with a spin tail longer than the wait, so it spins
-    /// toward an end far off and the arms land mid-spin for certain.
+    /// toward an end far off, and arms once the spin has begun.
     #[test]
     fn a_deadline_armed_mid_spin_ends_the_spin_at_it() {
         let shared = Arc::new(Shared::new());
@@ -896,7 +896,11 @@ mod tests {
                 ended
             })
         };
-        std::thread::sleep(Duration::from_millis(20));
+        // An arm moves the end only once the spin has begun.
+        while lock(&shared.state).spin_end.is_none() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(5));
         let armed = Instant::now() + Duration::from_millis(5);
         other.arm_deadline(armed);
         third.arm_deadline(end - Duration::from_millis(100));
@@ -941,9 +945,9 @@ mod tests {
         };
         let log = Arc::new(Log::default());
         let handle = thread.register(idle_source(&log), log.clone());
-        shared.spin_end.store(7, Ordering::Relaxed);
+        shared.spin_end.store(u64::MAX, Ordering::Relaxed);
         handle.arm_deadline(Instant::now());
-        assert_eq!(shared.spin_end.load(Ordering::Relaxed), 7);
+        assert_eq!(shared.spin_end.load(Ordering::Relaxed), u64::MAX);
         assert_eq!(lock(&shared.state).spin_end, None);
     }
 

@@ -18,8 +18,8 @@
 //! **Cost.** Mount and every read or write of one node's header are O(1),
 //! but for the nested-overlay check: mounting a `POINTER` node below a root,
 //! or setting `POINTER` on one, walks to its root (O(depth)), and adding or
-//! removing `OVERLAY` walks the node's subtree (O(the subtree)). A child move is O(1) plus clearing the moved subtree's draw-order
-//! labels. Unmount is O(the subtree it removes). None of them allocates
+//! removing `OVERLAY` walks the node's subtree (O(the subtree)). A child
+//! move is O(1) plus clearing the moved subtree's draw-order labels. Unmount is O(the subtree it removes). None of them allocates
 //! once the table has held as many nodes as it holds now: a reused slot is
 //! written in place, and unmount walks the subtree through its links, with
 //! no stack. The table holds at most [`NodeTable::MAX_NODES`] nodes, the
