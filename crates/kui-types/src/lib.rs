@@ -1,14 +1,14 @@
-//! KUI's plain value types, shared by `kui`, `kui-text` and the crates
-//! built beside them.
+//! KUI's plain value types, shared by the records, the renderer and its
+//! pixel oracle, the text engine, the host and the app.
 //!
 //! The crate holds geometry (`Point`, `Size`, `Rect`, insets, radii and
 //! alignment) and `Color` with its colour-space arithmetic, all values
 //! with no behaviour beyond their own arithmetic, plus `FramePath`, the
 //! thread mark that says which half of a frame the calling thread runs and
-//! that the cold-path counters read. Layout policy and diagnostics stay in
-//! `kui`. It never depends on another KUI crate, the view tree, winit or
-//! wgpu; kui-core's `tests/dependency_gate.rs` checks that and holds its
-//! direct dependencies to a reviewed list.
+//! that the cold-path counters read. Layout policy is the core's
+//! (`kui-core`), not this crate's. It never depends on another KUI crate,
+//! winit or wgpu; kui-core's `tests/dependency_gate.rs` checks that and
+//! holds its direct dependencies to a reviewed list.
 
 mod color;
 mod frame_path;
