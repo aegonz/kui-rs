@@ -921,6 +921,20 @@ fn pointer_in_a_nested_overlay_is_refused_under_a_plain_root() {
     assert!(w.try_add(band, "band item", at, TAKES).is_ok());
 }
 
+/// A hit inside an overlay root reaches a node under an `OVERLAY` node
+/// there: in an overlay root sibling order is draw order, so the debug hit
+/// check lets it through.
+#[test]
+fn a_hit_under_an_overlay_node_in_an_overlay_root_reaches_it() {
+    let mut w = Win::new();
+    let menu = w.add_root("menu", OVERLAY);
+    let band = w.add(menu, "band", [0.0, 0.0, 100.0, 100.0], OVERLAY);
+    w.add(band, "item", [0.0, 0.0, 50.0, 50.0], HANDLES);
+    w.frame();
+    let log = w.send(&[down(10.0, 10.0)]);
+    assert_eq!(Win::only(&log, "down"), ["item down 10 10"]);
+}
+
 /// An `OVERLAY` change that puts an already mounted `POINTER` node in a
 /// nested overlay is not refused; a debug build stops at its hit.
 #[test]

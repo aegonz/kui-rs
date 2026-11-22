@@ -260,11 +260,10 @@ impl LinkControl for LinkHandle {
     /// instant ends its spin at `at`.
     fn arm_deadline(&self, at: Instant) {
         let shared = &*self.shared;
+        let nanos = shared.nanos(at);
         self.update(|entry| {
             entry.deadline = Some(at);
-            shared
-                .spin_armed
-                .fetch_min(shared.nanos(at), Ordering::Relaxed);
+            shared.spin_armed.fetch_min(nanos, Ordering::Relaxed);
         });
     }
 
