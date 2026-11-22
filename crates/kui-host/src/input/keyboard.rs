@@ -38,7 +38,7 @@ use std::fmt;
 
 pub use winit::keyboard::KeyCode as PhysicalKeyCode;
 /// A key press's text: up to 23 bytes inline, and a longer one shared, so
-/// neither a press nor its clone allocates (winit's `SmolStr`, the type of
+/// taking or cloning one never allocates (winit's `SmolStr`, the type of
 /// winit's own key text).
 pub use winit::keyboard::SmolStr as KeyText;
 

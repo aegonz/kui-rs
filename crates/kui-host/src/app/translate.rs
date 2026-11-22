@@ -49,11 +49,20 @@
 //! with the open sequence or is a signal with none open, and `Ended` and
 //! `Cancelled` end the open one; momentum is then not told apart.
 //!
-//! Every sequence ends once. One that begins while another is open first
-//! ends that one with a cancel (a touch during momentum: AppKit stops the
-//! momentum without its end), so a wheel event is at most three host
-//! events. A start or change that finds no sequence open opens one (a
-//! missed begin), and an end with none open yields nothing.
+//! A touch, or the fingers' begin or change over a running momentum,
+//! first ends the open sequence with a cancel (a touch during momentum:
+//! AppKit may stop the momentum without its end), so a wheel event is at
+//! most three host events. A begin over an open direct part goes on with
+//! it, since `MayBegin` then `Began` is one sequence. A change or momentum
+//! that finds nothing open opens its sequence (a missed begin), momentum
+//! over an open direct part ends that part first (a missed lift), and an
+//! end with nothing open yields nothing.
+//!
+//! So the fingers' part and the momentum each end once. A lift with no
+//! momentum after it is its sequence's last event: a consumer learns that
+//! the sequence is over when the next one starts. kui-app passes the core
+//! no id, so momentum that opens its own sequence after such a lift goes
+//! to the core's latch of the sequence before it.
 //!
 //! Every pointer, key and modifier event is stamped with its OS event time
 //! through the host's [`EventClock`]. A focus change arrives as an AppKit
@@ -455,15 +464,23 @@ impl InputTranslator {
 
     /// A step of the momentum after the lift, carrying `signal`.
     fn momentum(&mut self, step: Step, signal: PointerSignalEvent, out: &mut Translated) {
-        let phase = match (step, self.open) {
+        let (id, phase) = match (step, self.open) {
             (Step::Touch | Step::Begin | Step::Change, Open::Momentum(id)) => {
                 (id, PointerMomentumPhase::Update)
             }
-            // A begin, or a change after a missed begin: the lifted
-            // sequence's momentum, or one of its own.
+            // A begin, or a change after a missed begin, starts the lifted
+            // sequence's momentum, or one of its own. A missed lift first
+            // ends the fingers' part.
             (Step::Touch | Step::Begin | Step::Change, open) => {
                 let id = match open {
-                    Open::Direct(id) | Open::Lifted(id) => id,
+                    Open::Direct(id) => {
+                        let (x, y) = self.cursor;
+                        let timestamp = signal.timestamp();
+                        let end = PointerGestureEvent::PanZoomEnd { x, y, timestamp };
+                        out.push(sequence(id, WheelSequenceKind::Direct(end)));
+                        id
+                    }
+                    Open::Lifted(id) => id,
                     Open::None | Open::Momentum(_) => self.next_id(),
                 };
                 self.open = Open::Momentum(id);
@@ -485,7 +502,6 @@ impl InputTranslator {
             }
             (Step::End | Step::Cancel, Open::None | Open::Direct(_)) => return,
         };
-        let (id, phase) = phase;
         out.push(sequence(
             id,
             WheelSequenceKind::Momentum(PointerMomentumEvent { signal, phase }),
@@ -1109,9 +1125,9 @@ mod tests {
         assert_eq!(translator.open, Open::None);
     }
 
-    /// A touch during momentum, or a scroll begun before the last one
-    /// ended, first ends the open sequence with a cancel: a wheel event is
-    /// then up to three host events.
+    /// A touch during momentum, or a scroll begun over it, first ends the
+    /// momentum with a cancel, and a touch over an open direct part ends
+    /// that part: a wheel event is then up to three host events.
     #[test]
     fn a_sequence_begun_over_an_open_one_cancels_it() {
         let mut translator = InputTranslator::new(1.0);
@@ -1166,6 +1182,14 @@ mod tests {
         at(0.0, TouchPhase::Started, (BEGAN, 0));
         at(0.0, TouchPhase::Ended, (ENDED, 0));
         assert!(at(0.0, TouchPhase::Ended, (0, ENDED)).is_empty());
+        // Momentum over an open direct part: the lift was missed.
+        at(0.0, TouchPhase::Started, (BEGAN, 0));
+        at(2.0, TouchPhase::Moved, (CHANGED, 0));
+        assert_eq!(
+            at(9.0, TouchPhase::Started, (0, BEGAN)),
+            ["direct 4 end", "momentum 4 Start px 0 9"]
+        );
+        at(0.0, TouchPhase::Ended, (0, ENDED));
         assert_eq!(translator.open, Open::None);
     }
 
