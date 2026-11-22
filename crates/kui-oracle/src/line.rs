@@ -14,9 +14,16 @@
 //!   stroked on the device too: its width (the local width as the row
 //!   stretches it across the line, unless pixel-fixed) rounds to whole
 //!   pixels, halves up and at least one; its centre goes to a pixel centre
-//!   (odd widths) or edge (even widths), and its ends to pixel edges.
+//!   (odd widths) or edge (even widths), and its ends to pixel edges. Its
+//!   caps reach no further along than its footprint holds: the record's
+//!   local reach (half the width, a square cap's corner half the diagonal)
+//!   as the row stretches it along the line, plus one pixel. Where half the
+//!   snapped width reaches further, the stroke is squashed along by that
+//!   ratio (a round cap becomes an ellipse), with its dashes kept at their
+//!   device lengths.
 //!
-//! Dash lengths are in widths of the stroked line, in its frame's units.
+//! Dash lengths are in widths of the stroked line; a squashed line's are
+//! taken before the squash.
 
 use kui_records::{DashEntry, LineCap, LineRec, RowResolved, flags};
 use resvg::tiny_skia::{self, FillRule, Mask, PathBuilder, Stroke, StrokeDash, Transform};
@@ -56,6 +63,15 @@ fn snap_centre(v: f32, width: f32) -> f32 {
     }
 }
 
+/// How far a cap reaches from the end, in half widths, at any angle (the
+/// record's footprint grows its ends by this much).
+fn cap_reach(cap: LineCap) -> f32 {
+    match cap {
+        LineCap::Square => std::f32::consts::SQRT_2,
+        LineCap::Butt | LineCap::Round => 1.0,
+    }
+}
+
 /// The shape `line` draws under `row` with the dash `table`, or `None` for
 /// one that draws nothing (no width, a reserved cap, a collapsing row).
 pub(crate) fn shape(line: &LineRec, row: &RowResolved, table: &[DashEntry]) -> Option<LineShape> {
@@ -76,11 +92,14 @@ pub(crate) fn shape(line: &LineRec, row: &RowResolved, table: &[DashEntry]) -> O
     let horizontal = (a[1] - b[1]).abs() <= AXIS_EPSILON;
     let vertical = (a[0] - b[0]).abs() <= AXIS_EPSILON;
     let snapped = line.flags() & flags::SNAP != 0 && horizontal != vertical;
+    // The squash along a snapped line's frame (1 for every other line).
+    let mut squash = 1.0;
     let (a, b, width, to_device) = if snapped {
         let width = if fixed {
             line.width
         } else {
-            // The local width as the row stretches it across the line.
+            // The local width as the row stretches it across the line, and
+            // the footprint's reach as it stretches it along.
             let det = (ex[0] * ey[1] - ex[1] * ey[0]).abs();
             let along = [bx - ax, by - ay];
             let length = along[0].hypot(along[1]);
@@ -89,16 +108,25 @@ pub(crate) fn shape(line: &LineRec, row: &RowResolved, table: &[DashEntry]) -> O
                 ex[0] * unit[0] + ey[0] * unit[1],
                 ex[1] * unit[0] + ey[1] * unit[1],
             ];
-            line.width * det / stretched[0].hypot(stretched[1])
+            let along = stretched[0].hypot(stretched[1]);
+            let width = line.width * det / along;
+            let reach = line.width * 0.5 * cap_reach(cap);
+            squash = ((reach * along + 1.0) / (snap(width).max(1.0) * 0.5)).min(1.0);
+            width
         };
         let width = snap(width).max(1.0);
         let (across, along) = if horizontal { (1, 0) } else { (0, 1) };
         let centre = snap_centre((a[across] + b[across]) * 0.5, width);
         a[across] = centre;
         b[across] = centre;
-        a[along] = snap(a[along]);
-        b[along] = snap(b[along]);
-        (a, b, width, Transform::identity())
+        a[along] = snap(a[along]) / squash;
+        b[along] = snap(b[along]) / squash;
+        let to_device = if horizontal {
+            Transform::from_scale(squash, 1.0)
+        } else {
+            Transform::from_scale(1.0, squash)
+        };
+        (a, b, width, to_device)
     } else if fixed {
         (a, b, line.width, Transform::identity())
     } else {
@@ -113,7 +141,7 @@ pub(crate) fn shape(line: &LineRec, row: &RowResolved, table: &[DashEntry]) -> O
         .get(usize::from(line.dash()))
         .copied()
         .unwrap_or_default();
-    let dashes = entry.lengths().iter().map(|l| l * width).collect();
+    let dashes = entry.lengths().iter().map(|l| l * width / squash).collect();
     Some(LineShape {
         a,
         b,
@@ -255,6 +283,38 @@ mod tests {
         let diagonal = line([0.3, 0.3], [5.3, 4.3], 1.2).with_common_flags(flags::SNAP);
         let diagonal = shape(&diagonal, &identity, &TABLE).expect("drawn");
         assert_eq!((diagonal.a, diagonal.width), ([0.3, 0.3], 1.2));
+        assert_eq!(up.to_device, Transform::identity(), "a cap that fits");
+    }
+
+    #[test]
+    fn a_snapped_cap_past_its_footprint_is_squashed_along() {
+        // A quarter along and 4 across: 8 px across, so half the width (4
+        // px) passes the round cap's footprint along (1 x 0.25 + 1 px).
+        let stretch = row([[0.25, 0.0], [0.0, 4.0], [0.0, 0.0]]);
+        let round = line([0.0, 1.0], [40.0, 1.0], 2.0)
+            .with_cap(LineCap::Round)
+            .with_dash(1)
+            .with_common_flags(flags::SNAP);
+        let round = shape(&round, &stretch, &TABLE).expect("drawn");
+        assert_eq!(round.width, 8.0);
+        assert_eq!(round.to_device, Transform::from_scale(0.3125, 1.0));
+        assert_eq!((round.a, round.b), ([0.0, 4.0], [32.0, 4.0]));
+        // The dashes keep their device lengths: 4 and 2 widths of 8 px.
+        assert_eq!(round.dashes, vec![32.0 / 0.3125, 16.0 / 0.3125]);
+        // A square cap's corner reaches half the diagonal of the local cap.
+        let square = line([1.0, 0.0], [1.0, 40.0], 2.0)
+            .with_cap(LineCap::Square)
+            .with_common_flags(flags::SNAP);
+        let tall = row([[4.0, 0.0], [0.0, 0.25], [0.0, 0.0]]);
+        let square = shape(&square, &tall, &TABLE).expect("drawn");
+        let squash = (std::f32::consts::SQRT_2 * 0.25 + 1.0) / 4.0;
+        assert_eq!(square.to_device, Transform::from_scale(1.0, squash));
+        // Vertical lines under the stretch row fit: nothing changes.
+        let fits = line([1.0, 0.0], [1.0, 40.0], 2.0)
+            .with_cap(LineCap::Round)
+            .with_common_flags(flags::SNAP);
+        let fits = shape(&fits, &stretch, &TABLE).expect("drawn");
+        assert_eq!((fits.to_device, fits.width), (Transform::identity(), 1.0));
     }
 
     #[test]
