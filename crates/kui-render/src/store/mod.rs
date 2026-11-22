@@ -97,9 +97,10 @@ pub(crate) struct Gone {
 /// For damage, since the last drawn frame ([`Store::drawn`]): the drawn
 /// runs removed, replaced by runs of another shape, or moved in painter's
 /// order (their old boxes), and the segments written (their runs' new
-/// boxes). Only these notes damage anything: an edit that notes nothing (a
-/// key change that keeps painter's order, say) leaves the picture as it
-/// is. Reserved at [`DAMAGE_NOTES`]; past either, `overflow`, and the
+/// boxes). Only these notes damage anything: an edit that notes nothing
+/// (an order key set to the value it has, or one for a stale generation)
+/// leaves the picture as it is; a key that changes notes its runs gone,
+/// whether or not painter's order moves. Reserved at [`DAMAGE_NOTES`]; past either, `overflow`, and the
 /// frame is full damage. Taken only while `on` ([`Store::set_noting`]).
 #[derive(Debug)]
 struct Notes {
@@ -548,6 +549,14 @@ impl Store {
     pub(crate) fn retire(&mut self, fence: Fence) {
         for alloc in &mut self.allocs {
             alloc.retire(fence.done);
+        }
+    }
+
+    /// The frame ended with no submission: what it freed waits only for
+    /// the submissions up to `last`.
+    pub(crate) fn unsubmitted(&mut self, last: u64) {
+        for alloc in &mut self.allocs {
+            alloc.unsubmitted(last);
         }
     }
 

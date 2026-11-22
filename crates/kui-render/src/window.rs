@@ -310,8 +310,9 @@ pub struct FrameReport {
     pub damage_pixels: u64,
     /// Draw calls (a damaged frame's fills included).
     pub draws: u32,
-    /// Instances drawn, the order lists' spare slots included
-    /// (`spare_slots`).
+    /// Instances drawn: on a frame drawn whole, the order lists' spare
+    /// slots included (`spare_slots`); on a frame drawn in rects, the
+    /// damage lists' (which keep none).
     pub instances: u32,
     /// Frame-globals bytes written (when the target size changed).
     pub globals_bytes: u64,
@@ -326,11 +327,12 @@ pub struct FrameReport {
     /// Effect barriers: each ended a pass and loaded the target in the
     /// next.
     pub effect_barriers: u32,
-    /// Slots of the order ring drawn: instances, the spare slots a list
-    /// keeps for patching included (they draw nothing).
+    /// Slots of the cached full order lists, the spare slots a list keeps
+    /// for patching included (they draw nothing): what a frame drawn whole
+    /// draws, reported on every frame.
     pub ordered_instances: u32,
-    /// Of `ordered_instances`, the spare slots: `instances` less these are
-    /// the records drawn.
+    /// Of `ordered_instances`, the spare slots: on a frame drawn whole,
+    /// `instances` less these are the records drawn.
     pub spare_slots: u32,
     /// Bytes written to the order ring: 4 a slot (at least 16) when the
     /// lists were built again or a patched list went whole to a free
@@ -947,6 +949,14 @@ impl WindowRenderer {
         self.store.notes_capacity() + self.encoder.damage_capacity()
     }
 
+    /// An upload wait times out now, as one past its bound inside the next
+    /// frame would: the window asks for a resync at its next apply. For
+    /// tests.
+    #[cfg(feature = "testing")]
+    pub fn time_out_an_upload_wait(&mut self) {
+        self.uploader.time_out();
+    }
+
     /// The submission the order ring's current region is tagged with (no
     /// later write may go into it in place before that one is done), and
     /// the window's last submission. For tests.
@@ -1049,13 +1059,17 @@ impl WindowRenderer {
             ..FrameReport::default()
         };
         if self.lost || self.store.resync.is_lost() {
-            // Staged copies (texture writes) go out now rather than wait.
-            self.uploader.flush_pending(&self.shared);
+            // Staged copies (texture writes) go out now rather than wait, and
+            // the frame ends: the next runs its own completion check.
+            if !self.uploader.end_unsubmitted(&self.shared) {
+                self.store.unsubmitted(self.uploader.fence().last);
+            }
             report.device_lost = self.lost;
             report.awaiting_resync = !self.lost;
             self.picture = None;
             self.store.set_noting(false);
             self.rows.set_noting(false);
+            self.frame_begun = false;
             return (report, None);
         }
         let picture = (target.id, target.size());
@@ -1077,9 +1091,20 @@ impl WindowRenderer {
             let alone = uploader.end_unsubmitted(shared);
             // A staged write of the full lists went out with the copies.
             lists.ring_carried(uploader.fence().last);
+            if !alone {
+                // No submission carries what this frame freed.
+                store.unsubmitted(uploader.fence().last);
+            }
             lists.count_identical(alone);
             store.drawn();
             rows.drawn();
+            if uploader.resync_pending() {
+                // A wait timed out: the picture may hold what the GPU read
+                // from a reused buffer.
+                self.picture = None;
+                store.set_noting(false);
+                rows.set_noting(false);
+            }
             report.frame = 0;
             self.frame_begun = false;
             return (report, None);
@@ -1136,10 +1161,13 @@ impl WindowRenderer {
         }
         store.drawn();
         rows.drawn();
-        // Damage notes are taken while there is a picture to damage.
-        store.set_noting(how == Draw::Damaged);
-        rows.set_noting(how == Draw::Damaged);
-        self.picture = (how == Draw::Damaged).then_some(picture);
+        // Damage notes are taken while there is a picture to damage. A wait
+        // that timed out (a buffer or region reused while the GPU may read
+        // it) leaves no picture to trust: the next frame is drawn whole.
+        let kept = how == Draw::Damaged && !uploader.resync_pending();
+        store.set_noting(kept);
+        rows.set_noting(kept);
+        self.picture = kept.then_some(picture);
         self.whole_next = false;
         self.frame += 1;
         self.frame_begun = false;
