@@ -12,7 +12,7 @@
 //! transitions buffer, whose work (discard fix-ups, query resets,
 //! indirect-draw validation; transitions are no-ops on Metal) its pass
 //! waits for through Metal's hazard tracking, and which, when empty, Metal
-//! stamps when it retires it, up to about 150 µs after the frame's last
+//! stamps when it retires it, up to about 300 µs after the frame's last
 //! pass (measured). A submit takes the notes of each of its command buffers
 //! before the transit buffer joins, after which the encoder notes nothing
 //! more. After a successful submit, the notes are added to the submitting

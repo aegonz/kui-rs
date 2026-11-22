@@ -105,7 +105,7 @@ steady frame allocates nothing on either side.
 **Why.** KUI reads each frame's GPU end from Metal's `GPUEndTime`
 (`crates/kui-host/src/graphics/gpu_completion.rs`). A sentinel committed
 after the frame either may end first (an empty one shares nothing with the
-frame) or costs the frame thread a blit copy (the sync word, about 20 µs).
+frame) or costs the frame thread a blit copy (the sync word, about 4.5 µs).
 Metal may overlap a queue's command buffers, so a frame's last buffer can
 end before an earlier one (a trailing command after the last pass gets its
 own buffer, and a light command buffer submitted after a heavy one ended
