@@ -37,6 +37,10 @@
 use std::fmt;
 
 pub use winit::keyboard::KeyCode as PhysicalKeyCode;
+/// A key press's text: up to 23 bytes inline, and a longer one shared, so
+/// neither a press nor its clone allocates (winit's `SmolStr`, the type of
+/// winit's own key text).
+pub use winit::keyboard::SmolStr as KeyText;
 
 /// Identifies the physical key location on the keyboard.
 ///
@@ -430,8 +434,9 @@ pub enum KeyboardEvent {
         /// Text produced by this key press, if any.
         ///
         /// This is `None` for non-text keys (arrows, function keys, etc.)
-        /// and `Some` for keys that produce text input.
-        text: Option<String>,
+        /// and `Some` for keys that produce text input. A key's text is a
+        /// few bytes, kept inline ([`KeyText`]).
+        text: Option<KeyText>,
     },
 
     /// A key was released.

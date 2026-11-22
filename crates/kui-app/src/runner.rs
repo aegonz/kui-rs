@@ -14,7 +14,7 @@
 //!   channel:
 //!   - input goes through kui-host's [`InputTranslator`], which stamps each
 //!     event with the host's [`EventClock`] while the OS event is still
-//!     current;
+//!     current, and reads a scroll's phases from it;
 //!   - the window's occlusion, size, scale, display and full-screen state
 //!     go as they are.
 //! - **UI thread** (`kui-ui-<id>`, user-interactive QoS). kui-host's
@@ -41,7 +41,8 @@
 //! **Costs**, all on the main thread and none on the frame path:
 //! - per OS input event, the translator's stamp (a clock read and the
 //!   current event's time), one channel send (a lock) and one wake of the
-//!   UI thread;
+//!   UI thread; a wheel event also reads the current event's two phases,
+//!   and is up to three sends;
 //! - per move of the window, per un-occlusion and per scale change, a read
 //!   of its display;
 //! - per main-thread wake while the window is full screen, and per resize,
@@ -620,8 +621,8 @@ impl ApplicationHandler<Notice> for App {
         open.make_calls();
         // The translator first, while the OS event is current: it stamps
         // the input and keeps the modifiers, the cursor and the scale.
-        if let Some(input) = open.translator.translate(&event, clock) {
-            open.send(HostEvent::Input(input));
+        for input in open.translator.translate(&event, clock) {
+            open.send(input);
         }
         open.forward(&event);
         if matches!(event, WindowEvent::CloseRequested) && open.closing.is_none() {

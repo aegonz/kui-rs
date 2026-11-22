@@ -1,8 +1,9 @@
 //! Input through a kui-core window: the host's events translated and
 //! coalesced, dispatched at the produce point, the paced park, the
 //! occluded rules, the hover re-test after the present, the long press's
-//! one frame, the cursor's host call, and the allocation floor of a steady
-//! move frame.
+//! one frame, the cursor's host call, winit's wheel through the host's
+//! translator, and the allocation floors of steady move, gesture and
+//! typed-key frames.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,7 +22,9 @@ use kui_core::slots::At;
 use kui_counters::alloc::Counting;
 use kui_frame::timings::FrameTimings;
 use kui_frame::{ControlFlow, FrameInfo, FrameKind, LatchPoint, Produce, SlotIndex};
+use kui_host::app::event_clock::EventClock;
 use kui_host::app::host_calls::HostCallCell;
+use kui_host::app::translate::InputTranslator;
 use kui_host::app::wake::WakeSlot;
 use kui_host::app::window_loop::{FrameContext, UiCore};
 use kui_host::event::{
@@ -29,10 +32,12 @@ use kui_host::event::{
     WheelSequenceKind, WindowEvent,
 };
 use kui_host::input::{
-    EventTimestamp, InputEvent, Key, KeyboardEvent, Modifiers, MouseButton, NamedKey, PhysicalKey,
-    PointerGestureEvent, PointerSignalEvent, ScrollDelta,
+    EventTimestamp, InputEvent, Key, KeyText, KeyboardEvent, Modifiers, MouseButton, NamedKey,
+    PhysicalKey, PointerGestureEvent, PointerSignalEvent, ScrollDelta,
 };
 use kui_host::window::WindowId;
+use winit::dpi::PhysicalPosition;
+use winit::event::{DeviceId, MouseScrollDelta, TouchPhase, WindowEvent as WinitEvent};
 use winit::window::CursorIcon as Icon;
 
 #[global_allocator]
@@ -50,10 +55,10 @@ kui_core::state! {
 }
 
 /// The root: it takes the pointer and keys. A move or a long press writes
-/// the spot it reads in Paint, a wheel adds to the sum; it logs every event when it
-/// has a log, captures on a down when asked, and allocates in every
-/// handler when planted to. Its one child sits at `kid`, and its cursor
-/// is `cursor`.
+/// the spot it reads in Paint, a wheel adds to the sum, and a key's text
+/// adds its length to `typed`; it logs every event when it has a log,
+/// captures on a down when asked, and allocates in every handler when
+/// planted to. Its one child sits at `kid`, and its cursor is `cursor`.
 struct Board {
     st: Option<StateId<Spot>>,
     log: Option<Log>,
@@ -62,6 +67,7 @@ struct Board {
     kid: [f32; 2],
     painted: (f32, f32),
     cursor: Option<CursorIcon>,
+    typed: usize,
 }
 
 impl Board {
@@ -74,6 +80,7 @@ impl Board {
             kid: [0.0; 2],
             painted: (0.0, 0.0),
             cursor: None,
+            typed: 0,
         }
     }
 }
@@ -129,6 +136,7 @@ impl Body for Board {
                 });
             }
             Event::Down { .. } if self.captures => cx.capture(),
+            Event::Key { text, .. } => self.typed += text.len(),
             _ => {}
         }
         Handled::Yes
@@ -206,7 +214,7 @@ fn key(text: &str, at: Instant) -> WindowEvent {
             physical_key: PhysicalKey::Unidentified,
             modifiers: Modifiers::default(),
             repeat: false,
-            text: Some(text.to_owned()),
+            text: Some(text.into()),
         },
         timestamp: timestamp(at),
     })
@@ -449,6 +457,52 @@ fn the_host_wheels_reach_the_board() {
         .unwrap();
     let lease = core.core.lease();
     assert_eq!(*lease.state(st).unwrap().wheel.get(&lease), 47.5);
+}
+
+/// winit's wheel, through the host's translator as the runner sends it: a
+/// click of 40 points and a trackpad scroll's pan reach the board. (Off
+/// the main thread no AppKit phase is read: winit's phase decides.)
+#[test]
+fn the_translated_wheels_reach_the_board() {
+    let mut core = Core::new(None);
+    let mut clock = EventClock::new();
+    let mut translator = InputTranslator::new(2.0);
+    let wheel = |delta, phase| WinitEvent::MouseWheel {
+        device_id: DeviceId::dummy(),
+        delta,
+        phase,
+    };
+    let pixels = |y| MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, y));
+    let events = [
+        WinitEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: PhysicalPosition::new(20.0, 20.0),
+        },
+        wheel(MouseScrollDelta::LineDelta(0.0, 1.0), TouchPhase::Moved),
+        wheel(pixels(6.0), TouchPhase::Started),
+        wheel(pixels(8.0), TouchPhase::Moved),
+        wheel(pixels(0.0), TouchPhase::Ended),
+    ];
+    let mut sent = 0;
+    for event in &events {
+        for host in translator.translate(event, &mut clock) {
+            core.event(&host);
+            sent += 1;
+        }
+    }
+    assert_eq!(
+        sent, 6,
+        "a move, a click, a start with its update, an update, an end"
+    );
+    core.build();
+    let st = core
+        .core
+        .body::<Board>(core.core.root())
+        .unwrap()
+        .st
+        .unwrap();
+    let lease = core.core.lease();
+    assert_eq!(*lease.state(st).unwrap().wheel.get(&lease), 47.0);
 }
 
 /// While covered the loop builds no frame, so input is dispatched as it
@@ -788,6 +842,53 @@ fn a_steady_gesture_and_key_frame_allocates_nothing() {
         let delta = ScrollDelta::Pixels { x: 0.0, y: 1.0 };
         harness.send(WindowEvent::PointerSignal(signal(delta, now)));
     });
+}
+
+/// A frame of typed keys to the focused board allocates nothing: the
+/// host's key text rides inline, or shared when it is long, into the
+/// core's text arena (F-205a).
+#[test]
+fn a_typed_key_frame_allocates_nothing() {
+    let mut harness = Harness::new(Env::PANEL, Board::new());
+    harness.edit(|lease| {
+        setup(lease, None);
+        let root = lease.root();
+        lease
+            .set_flags(root, POINTER_KEYS | NodeFlags::FOCUSABLE)
+            .unwrap();
+        lease.focus(Some(root));
+    });
+    harness.steps(4);
+    let texts = [
+        KeyText::new("a"),
+        KeyText::new("a key's text longer than 23 bytes"),
+    ];
+    assert!(!texts[0].is_heap_allocated() && texts[1].is_heap_allocated());
+    let mut x = 0.0;
+    harness.assert_no_allocs(64, |harness| {
+        x += 1.0;
+        let now = harness.now();
+        // The move's write gives each tick its frame.
+        harness.pointer_move(x, 7.0);
+        for text in &texts {
+            harness.send(WindowEvent::Input(InputEvent::Keyboard {
+                event: KeyboardEvent::Pressed {
+                    key: Key::Character('a'),
+                    physical_key: PhysicalKey::Unidentified,
+                    modifiers: Modifiers::default(),
+                    repeat: false,
+                    text: Some(KeyText::clone(text)),
+                },
+                timestamp: timestamp(now),
+            }));
+        }
+    });
+    let typed = harness.body::<Board>(harness.root()).unwrap().typed;
+    assert_eq!(typed % 34, 0, "{typed}");
+    assert!(
+        typed >= 64 * 34,
+        "every frame's keys reached the board: {typed}"
+    );
 }
 
 /// Control: a handler that allocates fails the floor.

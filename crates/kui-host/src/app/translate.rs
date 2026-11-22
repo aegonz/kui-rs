@@ -1,11 +1,11 @@
-//! The input translator: one window's winit events to the host's
-//! [`InputEvent`]s, on the main thread.
+//! The input translator: one window's winit events to the host's input
+//! events, on the main thread.
 //!
 //! The host calls [`InputTranslator::translate`] from winit's
-//! `window_event`, before it sends the result to the window's loop as
-//! `WindowEvent::Input`. It must run there: the [`EventClock`] reads the OS
-//! time of the `NSEvent` AppKit is dispatching, which is only that event
-//! while winit's handler runs.
+//! `window_event`, and sends the host events it gives, in order, to the
+//! window's loop. It must run there: the [`EventClock`] reads the OS time
+//! of the `NSEvent` AppKit is dispatching, and the wheel reads that
+//! event's phases, which are only that event's while winit's handler runs.
 //!
 //! What it translates:
 //! - `CursorMoved` → `MouseMoved`, in logical pixels;
@@ -16,13 +16,44 @@
 //! - `KeyboardInput` → `Keyboard` `Pressed` (with its repeat flag and the
 //!   text it typed) or `Released`;
 //! - `ModifiersChanged` → `Keyboard` `ModifiersChanged`;
-//! - `Focused` → `WindowFocusGained` or `WindowFocusLost`.
+//! - `Focused` → `WindowFocusGained` or `WindowFocusLost`;
+//! - `MouseWheel` → `PointerSignal` or `WheelSequence` (below).
 //!
-//! `ScaleFactorChanged` updates the scale and yields nothing. The wheel,
-//! trackpad gestures and IME are S9c's; they yield nothing here yet. Nor
-//! does a file drop: winit gives no position with it, and AppKit sends no
-//! moves during a drag, so the last cursor position is not where it
-//! landed. Any other event yields nothing.
+//! Each of those is one `WindowEvent::Input`, except the wheel's.
+//! `ScaleFactorChanged` updates the scale and yields nothing. A pinch,
+//! the other trackpad gestures and IME yield nothing yet. Nor does a file
+//! drop: winit gives no position with it, and AppKit sends no moves during
+//! a drag, so the last cursor position is not where it landed. Any other
+//! event yields nothing.
+//!
+//! **The wheel.** A wheel event lands at the last cursor position, its
+//! delta in logical pixels, or in lines for a wheel's click. A click, or a
+//! precise scroll with no phase (some mice), is a `PointerSignal`. A
+//! trackpad's scroll is a sequence, one [`WheelSequenceId`] from the
+//! fingers' touch through the momentum after their lift, carried as
+//! `WheelSequence` events:
+//! - the fingers' part is `Direct`: `PanZoomStart` at the touch (AppKit's
+//!   `MayBegin`, or its `Began` without one), a `PanZoomUpdate` per move
+//!   (also for a start's own delta, so a start with a delta is two
+//!   events), then `PanZoomEnd` at the lift or `PanZoomCancel`;
+//! - the momentum is `Momentum`, each event a scroll signal with its
+//!   phase: `Start`, `Update`, then `End`, or `Cancel`.
+//!
+//! winit folds AppKit's two phases, `phase` and `momentumPhase`, into one
+//! `TouchPhase`, and a cancel into `Ended`, so on macOS the translator
+//! reads both from the current `NSEvent`, which is the scroll winit
+//! translated (a re-entrant dispatch aside, as for the clock: a read
+//! whose phases winit would not have folded into the event's phase is not
+//! used). Without them (another platform, or that check failing) winit's
+//! phase alone decides: `Started` begins a direct sequence, `Moved` goes on
+//! with the open sequence or is a signal with none open, and `Ended` and
+//! `Cancelled` end the open one; momentum is then not told apart.
+//!
+//! Every sequence ends once. One that begins while another is open first
+//! ends that one with a cancel (a touch during momentum: AppKit stops the
+//! momentum without its end), so a wheel event is at most three host
+//! events. A start or change that finds no sequence open opens one (a
+//! missed begin), and an end with none open yields nothing.
 //!
 //! Every pointer, key and modifier event is stamped with its OS event time
 //! through the host's [`EventClock`]. A focus change arrives as an AppKit
@@ -33,7 +64,9 @@
 //! A press's text is what it typed. winit fills it for every press, so
 //! Command+C carries `"c"` and Return `"\r"`. A press with Control or
 //! Command held, or whose text holds a control character, carries none.
-//! Option types on macOS, so a press with Option keeps its text.
+//! Option types on macOS, so a press with Option keeps its text. The text
+//! is winit's own [`KeyText`], taken without a copy: a press allocates
+//! nothing.
 //!
 //! On X11 and Windows, winit sends synthetic key presses for the keys held
 //! when a window gains focus, and synthetic releases for those held when it
@@ -42,10 +75,99 @@
 //! a focus loss get no release. The core sees `WindowFocusLost`, preceded,
 //! when a modifier was held, by a `ModifiersChanged` with nothing held.
 
-use winit::event::{ElementState, KeyEvent, WindowEvent};
+use winit::event::{ElementState, KeyEvent, MouseScrollDelta, TouchPhase, WindowEvent};
 
 use super::event_clock::{EventClock, OsInputKind};
-use crate::input::{EventTimestamp, InputEvent, Key, KeyboardEvent, Modifiers, PhysicalKey};
+use crate::event::{
+    PointerMomentumEvent, PointerMomentumPhase, WheelSequenceEvent, WheelSequenceId,
+    WheelSequenceKind, WindowEvent as HostEvent,
+};
+use crate::input::{
+    EventTimestamp, InputEvent, Key, KeyText, KeyboardEvent, Modifiers, PhysicalKey,
+    PointerGestureEvent, PointerSignalEvent, ScrollDelta,
+};
+
+/// The host events one winit event stands for, in order (module doc):
+/// none, one, or for a wheel event up to three.
+#[derive(Debug, Default)]
+pub struct Translated {
+    events: [Option<HostEvent>; 3],
+    len: usize,
+    next: usize,
+}
+
+impl Translated {
+    /// Add `event` after the others.
+    fn push(&mut self, event: HostEvent) {
+        self.events[self.len] = Some(event);
+        self.len += 1;
+    }
+}
+
+impl Iterator for Translated {
+    type Item = HostEvent;
+
+    fn next(&mut self) -> Option<HostEvent> {
+        let event = self.events.get_mut(self.next)?.take()?;
+        self.next += 1;
+        Some(event)
+    }
+}
+
+/// The trackpad sequence a translator has open (module doc).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Open {
+    /// None.
+    #[default]
+    None,
+    /// The fingers are on the trackpad.
+    Direct(WheelSequenceId),
+    /// The fingers lifted: momentum may follow, under the same id.
+    Lifted(WheelSequenceId),
+    /// The momentum after the lift is running.
+    Momentum(WheelSequenceId),
+}
+
+/// One wheel event's place in its sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scroll {
+    /// No sequence: a wheel's click, or a precise scroll with no phase.
+    Signal,
+    /// The fingers' own scroll.
+    Direct(Step),
+    /// The momentum after the lift.
+    Momentum(Step),
+}
+
+/// A step of a sequence's part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// The fingers touched with no scroll yet (AppKit's `MayBegin`).
+    Touch,
+    /// It began.
+    Begin,
+    /// It went on.
+    Change,
+    /// It ended.
+    End,
+    /// It was cancelled.
+    Cancel,
+}
+
+/// A scroll's two AppKit phases: raw `NSEventPhase` bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AppKitPhases {
+    /// `NSEvent.phase`, the fingers'.
+    phase: usize,
+    /// `NSEvent.momentumPhase`.
+    momentum: usize,
+}
+
+// Raw `NSEventPhase` bits (objc2-app-kit 0.3.2, `NSEvent.rs:547-565`).
+const BEGAN: usize = 1;
+const ENDED: usize = 1 << 3;
+const CANCELLED: usize = 1 << 4;
+const MAY_BEGIN: usize = 1 << 5;
 
 /// Translates one window's winit events. One per window, on the main
 /// thread; the [`EventClock`] it stamps with is the host's, one for every
@@ -56,9 +178,13 @@ pub struct InputTranslator {
     scale_factor: f64,
     /// The latest modifiers winit reported.
     modifiers: Modifiers,
-    /// The last cursor position, in logical pixels: a button press carries
-    /// no position of its own.
+    /// The last cursor position, in logical pixels: a button press and a
+    /// wheel event carry no position of their own.
     cursor: (f32, f32),
+    /// The trackpad sequence open now.
+    open: Open,
+    /// The last sequence id given.
+    sequence: u64,
 }
 
 impl InputTranslator {
@@ -69,6 +195,8 @@ impl InputTranslator {
             scale_factor,
             modifiers: Modifiers::default(),
             cursor: (0.0, 0.0),
+            open: Open::None,
+            sequence: 0,
         }
     }
 
@@ -82,10 +210,22 @@ impl InputTranslator {
         self.modifiers
     }
 
-    /// Translate `event`, stamping it with `clock`. `None` for an event
+    /// Translate `event`, stamping it with `clock`: nothing for an event
     /// that is not input, or not input this translator handles (see the
     /// module doc).
-    pub fn translate(&mut self, event: &WindowEvent, clock: &mut EventClock) -> Option<InputEvent> {
+    pub fn translate(&mut self, event: &WindowEvent, clock: &mut EventClock) -> Translated {
+        let mut out = Translated::default();
+        if let WindowEvent::MouseWheel { delta, phase, .. } = event {
+            let timestamp = clock.stamp(OsInputKind::Wheel);
+            self.wheel(*delta, *phase, appkit_phases(), timestamp, &mut out);
+        } else if let Some(input) = self.input(event, clock) {
+            out.push(HostEvent::Input(input));
+        }
+        out
+    }
+
+    /// The input event `event` is, if any; the wheel's are [`Self::wheel`]'s.
+    fn input(&mut self, event: &WindowEvent, clock: &mut EventClock) -> Option<InputEvent> {
         match event {
             WindowEvent::CursorMoved { position, .. } => {
                 Some(self.moved(position.x, position.y, clock.stamp(OsInputKind::Pointer)))
@@ -128,7 +268,7 @@ impl InputTranslator {
                     PhysicalKey::from(*physical_key),
                     pressed,
                     *repeat,
-                    text.as_deref(),
+                    text.as_ref(),
                     clock.stamp(OsInputKind::Key),
                 ))
             }
@@ -190,7 +330,7 @@ impl InputTranslator {
         physical_key: PhysicalKey,
         pressed: bool,
         repeat: bool,
-        text: Option<&str>,
+        text: Option<&KeyText>,
         timestamp: EventTimestamp,
     ) -> InputEvent {
         let modifiers = self.modifiers;
@@ -200,9 +340,7 @@ impl InputTranslator {
                 physical_key,
                 modifiers,
                 repeat,
-                text: text
-                    .filter(|text| typed(text, modifiers))
-                    .map(str::to_owned),
+                text: text.filter(|text| typed(text, modifiers)).cloned(),
             }
         } else {
             KeyboardEvent::Released {
@@ -226,6 +364,250 @@ impl InputTranslator {
             timestamp,
         }
     }
+
+    /// A wheel event, with winit's `phase` and AppKit's `appkit` phases when
+    /// read, at the last cursor position, into `out` (module doc).
+    fn wheel(
+        &mut self,
+        delta: MouseScrollDelta,
+        phase: TouchPhase,
+        appkit: Option<AppKitPhases>,
+        timestamp: EventTimestamp,
+        out: &mut Translated,
+    ) {
+        let delta = match delta {
+            MouseScrollDelta::LineDelta(x, y) => ScrollDelta::Lines { x, y },
+            MouseScrollDelta::PixelDelta(at) => ScrollDelta::Pixels {
+                x: at.x / self.scale_factor,
+                y: at.y / self.scale_factor,
+            },
+        };
+        let (x, y) = self.cursor;
+        let signal = PointerSignalEvent::Scroll {
+            delta,
+            x,
+            y,
+            timestamp,
+        };
+        match (classify(phase, appkit, self.open), delta) {
+            (Scroll::Direct(step), ScrollDelta::Pixels { x: dx, y: dy }) => {
+                self.direct(step, (dx as f32, dy as f32), timestamp, out);
+            }
+            (Scroll::Momentum(step), ScrollDelta::Pixels { .. }) => {
+                self.momentum(step, signal, out);
+            }
+            // A line delta is a wheel's click whatever its phase.
+            _ => out.push(HostEvent::PointerSignal(signal)),
+        }
+    }
+
+    /// A step of the fingers' scroll, moving by `pan`.
+    fn direct(
+        &mut self,
+        step: Step,
+        pan: (f32, f32),
+        timestamp: EventTimestamp,
+        out: &mut Translated,
+    ) {
+        let (x, y) = self.cursor;
+        let update = PointerGestureEvent::PanZoomUpdate {
+            pan_delta: pan,
+            scale_delta: 0.0,
+            x,
+            y,
+            timestamp,
+        };
+        let moved = pan != (0.0, 0.0);
+        let id = match (step, self.open) {
+            (Step::Touch, _) => {
+                self.close(timestamp, out);
+                self.start(timestamp, out)
+            }
+            (Step::Begin | Step::Change, Open::Direct(id)) => id,
+            (Step::Begin | Step::Change, _) => {
+                self.close(timestamp, out);
+                self.start(timestamp, out)
+            }
+            (Step::End, Open::Direct(id)) => {
+                if moved {
+                    out.push(sequence(id, WheelSequenceKind::Direct(update)));
+                }
+                self.open = Open::Lifted(id);
+                let end = PointerGestureEvent::PanZoomEnd { x, y, timestamp };
+                out.push(sequence(id, WheelSequenceKind::Direct(end)));
+                return;
+            }
+            (Step::Cancel, Open::Direct(id)) => {
+                self.open = Open::None;
+                let cancel = PointerGestureEvent::PanZoomCancel { x, y, timestamp };
+                out.push(sequence(id, WheelSequenceKind::Direct(cancel)));
+                return;
+            }
+            // Nothing open to end.
+            (Step::End | Step::Cancel, _) => return,
+        };
+        // A change is a sample even when it moved nothing; a begin's own
+        // delta is an update after it.
+        if step == Step::Change || (step == Step::Begin && moved) {
+            out.push(sequence(id, WheelSequenceKind::Direct(update)));
+        }
+    }
+
+    /// A step of the momentum after the lift, carrying `signal`.
+    fn momentum(&mut self, step: Step, signal: PointerSignalEvent, out: &mut Translated) {
+        let phase = match (step, self.open) {
+            (Step::Touch | Step::Begin | Step::Change, Open::Momentum(id)) => {
+                (id, PointerMomentumPhase::Update)
+            }
+            // A begin, or a change after a missed begin: the lifted
+            // sequence's momentum, or one of its own.
+            (Step::Touch | Step::Begin | Step::Change, open) => {
+                let id = match open {
+                    Open::Direct(id) | Open::Lifted(id) => id,
+                    Open::None | Open::Momentum(_) => self.next_id(),
+                };
+                self.open = Open::Momentum(id);
+                (id, PointerMomentumPhase::Start)
+            }
+            (Step::End | Step::Cancel, Open::Momentum(id)) => {
+                self.open = Open::None;
+                let phase = if step == Step::End {
+                    PointerMomentumPhase::End
+                } else {
+                    PointerMomentumPhase::Cancel
+                };
+                (id, phase)
+            }
+            // The lift's momentum ended before it began.
+            (Step::End | Step::Cancel, Open::Lifted(_)) => {
+                self.open = Open::None;
+                return;
+            }
+            (Step::End | Step::Cancel, Open::None | Open::Direct(_)) => return,
+        };
+        let (id, phase) = phase;
+        out.push(sequence(
+            id,
+            WheelSequenceKind::Momentum(PointerMomentumEvent { signal, phase }),
+        ));
+    }
+
+    /// Open a direct sequence with its start, and give its id.
+    fn start(&mut self, timestamp: EventTimestamp, out: &mut Translated) -> WheelSequenceId {
+        let id = self.next_id();
+        self.open = Open::Direct(id);
+        let (x, y) = self.cursor;
+        let start = PointerGestureEvent::PanZoomStart { x, y, timestamp };
+        out.push(sequence(id, WheelSequenceKind::Direct(start)));
+        id
+    }
+
+    /// End the open sequence with a cancel, if it has not ended.
+    fn close(&mut self, timestamp: EventTimestamp, out: &mut Translated) {
+        let (x, y) = self.cursor;
+        match std::mem::take(&mut self.open) {
+            Open::Direct(id) => {
+                let cancel = PointerGestureEvent::PanZoomCancel { x, y, timestamp };
+                out.push(sequence(id, WheelSequenceKind::Direct(cancel)));
+            }
+            Open::Momentum(id) => {
+                let signal = PointerSignalEvent::Scroll {
+                    delta: ScrollDelta::Pixels { x: 0.0, y: 0.0 },
+                    x,
+                    y,
+                    timestamp,
+                };
+                let phase = PointerMomentumPhase::Cancel;
+                out.push(sequence(
+                    id,
+                    WheelSequenceKind::Momentum(PointerMomentumEvent { signal, phase }),
+                ));
+            }
+            Open::None | Open::Lifted(_) => {}
+        }
+    }
+
+    /// A new sequence id.
+    const fn next_id(&mut self) -> WheelSequenceId {
+        self.sequence += 1;
+        WheelSequenceId(self.sequence)
+    }
+}
+
+/// A sequence's host event.
+const fn sequence(id: WheelSequenceId, kind: WheelSequenceKind) -> HostEvent {
+    HostEvent::WheelSequence(WheelSequenceEvent { id, kind })
+}
+
+/// Where a wheel event falls (module doc): by AppKit's phases when they
+/// are the event winit translated, or else by winit's `phase` and the
+/// sequence `open`.
+fn classify(phase: TouchPhase, appkit: Option<AppKitPhases>, open: Open) -> Scroll {
+    if let Some(appkit) = appkit.filter(|appkit| folded(*appkit) == phase) {
+        return match (step(appkit.momentum), step(appkit.phase)) {
+            (Some(momentum), _) => Scroll::Momentum(momentum),
+            (None, Some(direct)) => Scroll::Direct(direct),
+            (None, None) => Scroll::Signal,
+        };
+    }
+    match (phase, open) {
+        (TouchPhase::Started, _) => Scroll::Direct(Step::Begin),
+        (TouchPhase::Moved, Open::Direct(_)) => Scroll::Direct(Step::Change),
+        (TouchPhase::Moved, Open::Momentum(_)) => Scroll::Momentum(Step::Change),
+        (TouchPhase::Moved, Open::None | Open::Lifted(_)) => Scroll::Signal,
+        (TouchPhase::Ended, Open::Momentum(_)) => Scroll::Momentum(Step::End),
+        (TouchPhase::Cancelled, Open::Momentum(_)) => Scroll::Momentum(Step::Cancel),
+        (TouchPhase::Ended, _) => Scroll::Direct(Step::End),
+        (TouchPhase::Cancelled, _) => Scroll::Direct(Step::Cancel),
+    }
+}
+
+/// The step one AppKit phase is; `None` for no phase.
+const fn step(bits: usize) -> Option<Step> {
+    match bits {
+        0 => None,
+        BEGAN => Some(Step::Begin),
+        ENDED => Some(Step::End),
+        CANCELLED => Some(Step::Cancel),
+        MAY_BEGIN => Some(Step::Touch),
+        // `Changed`, `Stationary`, and any mix AppKit does not document.
+        _ => Some(Step::Change),
+    }
+}
+
+/// The phase winit gives a scroll with these AppKit phases (winit 0.30.13,
+/// `platform_impl/macos/view.rs`, `scroll_wheel`): the momentum's begin
+/// or end first, then the fingers'.
+const fn folded(appkit: AppKitPhases) -> TouchPhase {
+    match appkit.momentum {
+        MAY_BEGIN | BEGAN => TouchPhase::Started,
+        ENDED | CANCELLED => TouchPhase::Ended,
+        _ => match appkit.phase {
+            MAY_BEGIN | BEGAN => TouchPhase::Started,
+            ENDED | CANCELLED => TouchPhase::Ended,
+            _ => TouchPhase::Moved,
+        },
+    }
+}
+
+/// The phases of the scroll AppKit is dispatching: `None` off the main
+/// thread, between events, or when the current event is not a scroll.
+#[cfg(target_os = "macos")]
+fn appkit_phases() -> Option<AppKitPhases> {
+    use objc2_app_kit_03::{NSApplication, NSEventType};
+
+    let mtm = objc2_06::MainThreadMarker::new()?;
+    let event = NSApplication::sharedApplication(mtm).currentEvent()?;
+    (event.r#type() == NSEventType::ScrollWheel).then(|| AppKitPhases {
+        phase: event.phase().0,
+        momentum: event.momentumPhase().0,
+    })
+}
+
+/// No AppKit off macOS: winit's phase alone decides.
+#[cfg(not(target_os = "macos"))]
+const fn appkit_phases() -> Option<AppKitPhases> {
+    None
 }
 
 /// Whether a key event reaches the window: every real one, and a
@@ -275,12 +657,12 @@ mod tests {
     fn a_press_lands_at_the_last_move_with_the_held_modifiers() {
         let mut clock = EventClock::new();
         let mut translator = InputTranslator::new(2.0);
-        let moved = translator.translate(&moved_to(30.0, 50.0), &mut clock);
+        let moved = translator.input(&moved_to(30.0, 50.0), &mut clock);
         assert!(
             matches!(moved, Some(InputEvent::MouseMoved { x, y, .. }) if (x, y) == (15.0, 25.0)),
             "{moved:?}"
         );
-        let held = translator.translate(
+        let held = translator.input(
             &WindowEvent::ModifiersChanged(ModifiersState::SHIFT.into()),
             &mut clock,
         );
@@ -293,7 +675,7 @@ mod tests {
         ));
         assert!(translator.modifiers().shift);
         let pressed =
-            translator.translate(&mouse(ElementState::Pressed, WinitButton::Left), &mut clock);
+            translator.input(&mouse(ElementState::Pressed, WinitButton::Left), &mut clock);
         match pressed {
             Some(InputEvent::MouseButton {
                 button,
@@ -310,7 +692,7 @@ mod tests {
             }
             other => panic!("a button press, not {other:?}"),
         }
-        let released = translator.translate(
+        let released = translator.input(
             &mouse(ElementState::Released, WinitButton::Right),
             &mut clock,
         );
@@ -336,7 +718,7 @@ mod tests {
         let mut clock = EventClock::new();
         let mut translator = InputTranslator::new(1.0);
         translator.set_scale_factor(4.0);
-        let moved = translator.translate(&moved_to(40.0, 8.0), &mut clock);
+        let moved = translator.input(&moved_to(40.0, 8.0), &mut clock);
         assert!(
             matches!(moved, Some(InputEvent::MouseMoved { x, y, .. }) if (x, y) == (10.0, 2.0)),
             "{moved:?}"
@@ -356,21 +738,21 @@ mod tests {
             device_id: device(),
         };
         assert!(matches!(
-            translator.translate(&entered, &mut clock),
+            translator.input(&entered, &mut clock),
             Some(InputEvent::WindowPointerEntered { .. })
         ));
         assert!(matches!(
-            translator.translate(&left, &mut clock),
+            translator.input(&left, &mut clock),
             Some(InputEvent::MouseLeft { .. })
         ));
         // A focus change is stamped with its receipt.
         assert!(matches!(
-            translator.translate(&WindowEvent::Focused(true), &mut clock),
+            translator.input(&WindowEvent::Focused(true), &mut clock),
             Some(InputEvent::WindowFocusGained { timestamp })
                 if timestamp.instant == timestamp.received
         ));
         assert!(matches!(
-            translator.translate(&WindowEvent::Focused(false), &mut clock),
+            translator.input(&WindowEvent::Focused(false), &mut clock),
             Some(InputEvent::WindowFocusLost { timestamp })
                 if timestamp.instant == timestamp.received
         ));
@@ -387,7 +769,7 @@ mod tests {
             PhysicalKey::Code(KeyCode::KeyA),
             true,
             true,
-            Some("a"),
+            Some(&KeyText::new_inline("a")),
             EventTimestamp::now(),
         );
         match pressed {
@@ -442,7 +824,7 @@ mod tests {
                 PhysicalKey::Code(KeyCode::KeyA),
                 true,
                 false,
-                Some(text),
+                Some(&KeyText::new(text)),
                 EventTimestamp::now(),
             ) {
                 InputEvent::Keyboard {
@@ -491,10 +873,362 @@ mod tests {
             WindowEvent::ThemeChanged(winit::window::Theme::Dark),
             WindowEvent::DroppedFile("/tmp/dropped.txt".into()),
         ] {
-            assert!(
-                translator.translate(&event, &mut clock).is_none(),
-                "{event:?}"
-            );
+            assert!(translator.input(&event, &mut clock).is_none(), "{event:?}");
         }
+    }
+
+    /// A press allocates nothing: winit's text is taken inline, or shared
+    /// when it is too long to inline (F-205a).
+    #[test]
+    fn a_key_press_allocates_nothing() {
+        let translator = InputTranslator::new(1.0);
+        let texts = [
+            KeyText::new_inline("a"),
+            KeyText::new("a press's text longer than 23 bytes"),
+        ];
+        assert!(!texts[0].is_heap_allocated() && texts[1].is_heap_allocated());
+        let timestamp = EventTimestamp::now();
+        let before = crate::alloc_counter::thread_snapshot();
+        for text in &texts {
+            let pressed = translator.key(
+                Key::Character('a'),
+                PhysicalKey::Code(KeyCode::KeyA),
+                true,
+                false,
+                Some(text),
+                timestamp,
+            );
+            let InputEvent::Keyboard {
+                event:
+                    KeyboardEvent::Pressed {
+                        text: Some(typed), ..
+                    },
+                ..
+            } = pressed
+            else {
+                panic!("a key press with text, not {pressed:?}");
+            };
+            assert_eq!(&typed, text);
+        }
+        let delta = crate::alloc_counter::thread_snapshot().delta_since(before);
+        assert!(delta.is_zero(), "a key press allocated: {delta:?}");
+    }
+
+    // AppKit's `NSEventPhase` bits the wheel tests use beyond the module's.
+    const STATIONARY: usize = 1 << 1;
+    const CHANGED: usize = 1 << 2;
+
+    /// `event`, in a line: a signal's delta, or a sequence's id, part and
+    /// step.
+    fn short(event: &HostEvent) -> String {
+        let delta = |signal: &PointerSignalEvent| match signal {
+            PointerSignalEvent::Scroll {
+                delta: ScrollDelta::Lines { x, y },
+                ..
+            } => format!("lines {x} {y}"),
+            PointerSignalEvent::Scroll {
+                delta: ScrollDelta::Pixels { x, y },
+                ..
+            } => format!("px {x} {y}"),
+        };
+        let HostEvent::WheelSequence(WheelSequenceEvent {
+            id: WheelSequenceId(id),
+            kind,
+        }) = event
+        else {
+            return match event {
+                HostEvent::PointerSignal(signal) => format!("signal {}", delta(signal)),
+                other => format!("{other:?}"),
+            };
+        };
+        match kind {
+            WheelSequenceKind::Direct(PointerGestureEvent::PanZoomStart { .. }) => {
+                format!("direct {id} start")
+            }
+            WheelSequenceKind::Direct(PointerGestureEvent::PanZoomUpdate {
+                pan_delta: (x, y),
+                ..
+            }) => format!("direct {id} update {x} {y}"),
+            WheelSequenceKind::Direct(PointerGestureEvent::PanZoomEnd { .. }) => {
+                format!("direct {id} end")
+            }
+            WheelSequenceKind::Direct(PointerGestureEvent::PanZoomCancel { .. }) => {
+                format!("direct {id} cancel")
+            }
+            WheelSequenceKind::Momentum(PointerMomentumEvent { signal, phase }) => {
+                format!("momentum {id} {phase:?} {}", delta(signal))
+            }
+        }
+    }
+
+    /// What a precise scroll by physical `dy`, with winit's `phase` and
+    /// AppKit's `(phase, momentumPhase)` when read, gives.
+    fn scroll(
+        translator: &mut InputTranslator,
+        dy: f64,
+        phase: TouchPhase,
+        appkit: Option<(usize, usize)>,
+    ) -> Vec<String> {
+        let mut out = Translated::default();
+        translator.wheel(
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, dy)),
+            phase,
+            appkit.map(|(phase, momentum)| AppKitPhases { phase, momentum }),
+            EventTimestamp::now(),
+            &mut out,
+        );
+        out.map(|event| short(&event)).collect()
+    }
+
+    /// A wheel's click and a precise scroll with no phase are signals, at
+    /// the last cursor position, in logical pixels or lines; a line delta
+    /// is a click whatever its phase.
+    #[test]
+    fn a_click_and_a_phaseless_scroll_are_signals() {
+        let mut clock = EventClock::new();
+        let mut translator = InputTranslator::new(2.0);
+        translator.input(&moved_to(30.0, 50.0), &mut clock);
+        let wheel = |delta| WindowEvent::MouseWheel {
+            device_id: device(),
+            delta,
+            phase: TouchPhase::Moved,
+        };
+        let mut events =
+            translator.translate(&wheel(MouseScrollDelta::LineDelta(0.0, 1.0)), &mut clock);
+        assert!(
+            matches!(
+                events.next(),
+                Some(HostEvent::PointerSignal(PointerSignalEvent::Scroll {
+                    delta: ScrollDelta::Lines { x: dx, y: dy },
+                    x,
+                    y,
+                    ..
+                })) if (dx, dy, x, y) == (0.0, 1.0, 15.0, 25.0)
+            ),
+            "a click at the cursor"
+        );
+        assert!(events.next().is_none());
+        assert_eq!(
+            scroll(&mut translator, 10.0, TouchPhase::Moved, Some((0, 0))),
+            ["signal px 0 5"]
+        );
+        assert_eq!(
+            scroll(&mut translator, 10.0, TouchPhase::Moved, None),
+            ["signal px 0 5"]
+        );
+        let mut out = Translated::default();
+        translator.wheel(
+            MouseScrollDelta::LineDelta(0.0, 2.0),
+            TouchPhase::Started,
+            Some(AppKitPhases {
+                phase: BEGAN,
+                momentum: 0,
+            }),
+            EventTimestamp::now(),
+            &mut out,
+        );
+        assert_eq!(
+            out.map(|event| short(&event)).collect::<Vec<_>>(),
+            ["signal lines 0 2"]
+        );
+        assert_eq!(translator.open, Open::None, "a click opens no sequence");
+    }
+
+    /// The fingers' scroll and the momentum after their lift are one
+    /// sequence; the next scroll is another. A begin's own delta is an
+    /// update after its start.
+    #[test]
+    fn a_scroll_and_its_momentum_are_one_sequence() {
+        let mut translator = InputTranslator::new(1.0);
+        let mut at = |dy, phase, appkit| scroll(&mut translator, dy, phase, Some(appkit));
+        assert_eq!(
+            at(0.0, TouchPhase::Started, (MAY_BEGIN, 0)),
+            ["direct 1 start"]
+        );
+        assert_eq!(
+            at(3.0, TouchPhase::Started, (BEGAN, 0)),
+            ["direct 1 update 0 3"]
+        );
+        assert_eq!(
+            at(4.0, TouchPhase::Moved, (CHANGED, 0)),
+            ["direct 1 update 0 4"]
+        );
+        assert_eq!(
+            at(0.0, TouchPhase::Moved, (STATIONARY, 0)),
+            ["direct 1 update 0 0"]
+        );
+        assert_eq!(at(0.0, TouchPhase::Ended, (ENDED, 0)), ["direct 1 end"]);
+        assert_eq!(
+            at(9.0, TouchPhase::Started, (0, BEGAN)),
+            ["momentum 1 Start px 0 9"]
+        );
+        assert_eq!(
+            at(5.0, TouchPhase::Moved, (0, CHANGED)),
+            ["momentum 1 Update px 0 5"]
+        );
+        assert_eq!(
+            at(0.0, TouchPhase::Ended, (0, ENDED)),
+            ["momentum 1 End px 0 0"]
+        );
+        assert_eq!(
+            at(2.0, TouchPhase::Started, (BEGAN, 0)),
+            ["direct 2 start", "direct 2 update 0 2"]
+        );
+        assert_eq!(
+            at(1.0, TouchPhase::Ended, (ENDED, 0)),
+            ["direct 2 update 0 1", "direct 2 end"]
+        );
+        // No momentum: the next scroll is the next sequence.
+        assert_eq!(at(0.0, TouchPhase::Started, (BEGAN, 0)), ["direct 3 start"]);
+    }
+
+    /// A touch lifted with no scroll is a cancel, which winit folds into
+    /// `Ended`; and a cancelled momentum is a cancel.
+    #[test]
+    fn a_cancel_is_told_from_an_end() {
+        let mut translator = InputTranslator::new(1.0);
+        let mut at = |dy, phase, appkit| scroll(&mut translator, dy, phase, Some(appkit));
+        assert_eq!(
+            at(0.0, TouchPhase::Started, (MAY_BEGIN, 0)),
+            ["direct 1 start"]
+        );
+        assert_eq!(
+            at(0.0, TouchPhase::Ended, (CANCELLED, 0)),
+            ["direct 1 cancel"]
+        );
+        assert_eq!(at(0.0, TouchPhase::Started, (BEGAN, 0)), ["direct 2 start"]);
+        assert_eq!(at(0.0, TouchPhase::Ended, (ENDED, 0)), ["direct 2 end"]);
+        assert_eq!(
+            at(6.0, TouchPhase::Started, (0, BEGAN)),
+            ["momentum 2 Start px 0 6"]
+        );
+        assert_eq!(
+            at(0.0, TouchPhase::Ended, (0, CANCELLED)),
+            ["momentum 2 Cancel px 0 0"]
+        );
+        assert_eq!(translator.open, Open::None);
+    }
+
+    /// A touch during momentum, or a scroll begun before the last one
+    /// ended, first ends the open sequence with a cancel: a wheel event is
+    /// then up to three host events.
+    #[test]
+    fn a_sequence_begun_over_an_open_one_cancels_it() {
+        let mut translator = InputTranslator::new(1.0);
+        let mut at = |dy, phase, appkit| scroll(&mut translator, dy, phase, Some(appkit));
+        at(0.0, TouchPhase::Started, (BEGAN, 0));
+        at(0.0, TouchPhase::Ended, (ENDED, 0));
+        at(9.0, TouchPhase::Started, (0, BEGAN));
+        assert_eq!(
+            at(0.0, TouchPhase::Started, (MAY_BEGIN, 0)),
+            ["momentum 1 Cancel px 0 0", "direct 2 start"]
+        );
+        assert_eq!(
+            at(0.0, TouchPhase::Started, (MAY_BEGIN, 0)),
+            ["direct 2 cancel", "direct 3 start"]
+        );
+        at(0.0, TouchPhase::Ended, (ENDED, 0));
+        at(9.0, TouchPhase::Started, (0, BEGAN));
+        assert_eq!(
+            at(2.0, TouchPhase::Started, (BEGAN, 0)),
+            [
+                "momentum 3 Cancel px 0 0",
+                "direct 4 start",
+                "direct 4 update 0 2"
+            ]
+        );
+    }
+
+    /// A change, or momentum, with no begin before it opens its sequence;
+    /// an end with none open gives nothing.
+    #[test]
+    fn a_missed_begin_opens_the_sequence_and_a_lone_end_gives_nothing() {
+        let mut translator = InputTranslator::new(1.0);
+        let mut at = |dy, phase, appkit| scroll(&mut translator, dy, phase, Some(appkit));
+        assert!(at(0.0, TouchPhase::Ended, (ENDED, 0)).is_empty());
+        assert!(at(0.0, TouchPhase::Ended, (0, ENDED)).is_empty());
+        assert_eq!(
+            at(4.0, TouchPhase::Moved, (CHANGED, 0)),
+            ["direct 1 start", "direct 1 update 0 4"]
+        );
+        at(0.0, TouchPhase::Ended, (ENDED, 0));
+        assert_eq!(
+            at(5.0, TouchPhase::Moved, (0, CHANGED)),
+            ["momentum 1 Start px 0 5"]
+        );
+        at(0.0, TouchPhase::Ended, (0, ENDED));
+        assert_eq!(
+            at(5.0, TouchPhase::Moved, (0, CHANGED)),
+            ["momentum 2 Start px 0 5"]
+        );
+        // A lift whose momentum ends before it begins closes the sequence.
+        at(0.0, TouchPhase::Ended, (0, ENDED));
+        at(0.0, TouchPhase::Started, (BEGAN, 0));
+        at(0.0, TouchPhase::Ended, (ENDED, 0));
+        assert!(at(0.0, TouchPhase::Ended, (0, ENDED)).is_empty());
+        assert_eq!(translator.open, Open::None);
+    }
+
+    /// Without AppKit's phases, or with phases winit would not have folded
+    /// into the event's own (a re-entrant read), winit's phase decides, and
+    /// momentum is not told apart.
+    #[test]
+    fn without_appkits_phases_winits_decides() {
+        let mut translator = InputTranslator::new(1.0);
+        let mut at = |dy, phase| scroll(&mut translator, dy, phase, None);
+        assert_eq!(at(3.0, TouchPhase::Moved), ["signal px 0 3"]);
+        assert!(at(0.0, TouchPhase::Ended).is_empty());
+        assert_eq!(
+            at(3.0, TouchPhase::Started),
+            ["direct 1 start", "direct 1 update 0 3"]
+        );
+        assert_eq!(at(0.0, TouchPhase::Started), Vec::<String>::new());
+        assert_eq!(at(4.0, TouchPhase::Moved), ["direct 1 update 0 4"]);
+        assert_eq!(at(0.0, TouchPhase::Ended), ["direct 1 end"]);
+        assert_eq!(at(2.0, TouchPhase::Moved), ["signal px 0 2"]);
+        assert_eq!(at(0.0, TouchPhase::Started), ["direct 2 start"]);
+        assert_eq!(at(0.0, TouchPhase::Cancelled), ["direct 2 cancel"]);
+        // A stale read: AppKit's cancel would fold into `Ended`, not `Moved`.
+        let mut translator = InputTranslator::new(1.0);
+        scroll(&mut translator, 0.0, TouchPhase::Started, Some((BEGAN, 0)));
+        assert_eq!(
+            scroll(
+                &mut translator,
+                1.0,
+                TouchPhase::Moved,
+                Some((CANCELLED, 0))
+            ),
+            ["direct 1 update 0 1"]
+        );
+        // A momentum already open goes on and ends by winit's phase alone.
+        scroll(&mut translator, 0.0, TouchPhase::Ended, Some((ENDED, 0)));
+        scroll(&mut translator, 9.0, TouchPhase::Started, Some((0, BEGAN)));
+        assert_eq!(
+            scroll(&mut translator, 5.0, TouchPhase::Moved, None),
+            ["momentum 1 Update px 0 5"]
+        );
+        assert_eq!(
+            scroll(&mut translator, 0.0, TouchPhase::Ended, None),
+            ["momentum 1 End px 0 0"]
+        );
+    }
+
+    /// Input is one `Input` host event, and what is not input none.
+    #[test]
+    fn input_is_one_host_event() {
+        let mut clock = EventClock::new();
+        let mut translator = InputTranslator::new(1.0);
+        let mut moved = translator.translate(&moved_to(4.0, 6.0), &mut clock);
+        assert!(matches!(
+            moved.next(),
+            Some(HostEvent::Input(InputEvent::MouseMoved { x, y, .. })) if (x, y) == (4.0, 6.0)
+        ));
+        assert!(moved.next().is_none());
+        assert!(
+            translator
+                .translate(&WindowEvent::RedrawRequested, &mut clock)
+                .next()
+                .is_none()
+        );
     }
 }
