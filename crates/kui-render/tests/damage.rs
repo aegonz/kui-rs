@@ -14,8 +14,8 @@ use kui_records::{
     QuadRec, RowIndex, RowKind, RowLocal, SegmentHeader, SegmentId, flags,
 };
 use kui_render::{
-    DeviceShared, EncodeMode, FrameReport, Outcome, RetainedTarget, TextureWrite, WindowConfig,
-    WindowRenderer,
+    DeviceOptions, DeviceShared, EncodeMode, FrameReport, Outcome, RetainedTarget, TextureWrite,
+    WindowConfig, WindowRenderer,
 };
 use kui_types::Color;
 
@@ -2038,44 +2038,103 @@ fn a_block_freed_by_an_identical_frame_is_retired_without_a_later_submit() {
         alone,
         "nothing submitted"
     );
+    assert!(
+        pair.damaged.counters().store.retiring_bytes > 0,
+        "the freed block waits"
+    );
     wait_done(&mut pair.damaged);
     delta.reset();
     pair.damaged.apply(&delta);
     assert_eq!(pair.damaged.counters().store.retiring_bytes, 0);
 }
 
+/// A 4 by 4 texture no kind samples, and a write of all of it.
+fn unsampled_texture(shared: &DeviceShared) -> wgpu::Texture {
+    shared.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("a texture no kind samples"),
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+fn whole_write(texture: &wgpu::Texture) -> TextureWrite<'_> {
+    TextureWrite {
+        texture,
+        mip_level: 0,
+        origin: wgpu::Origin3d::ZERO,
+        size: texture.size(),
+        data: &[7; 64],
+    }
+}
+
 /// A frame that awaits a resync ends the frame it began: the FULL delta's
-/// apply after it runs its own completion check. The waiting frame began
-/// with the window's last submission running (so it would have staged);
-/// by the FULL delta that submission is done, and its writes go in place.
+/// apply after it runs its own completion check. The mode the earlier
+/// frames saw is in place (losing the contents waited for the GPU); by the
+/// FULL delta the window's last submission is a texture copy sent alone
+/// behind a busy pass, so a fresh check finds it running and stages.
 #[test]
 fn a_frame_awaiting_a_resync_ends_its_frame() {
     let shared = common::shared();
     let mut pair = Pair::new(config(CLEAR));
-    let mut delta = one_quad(0, [20.0, 20.0, 60.0, 50.0]);
-    pair.apply(&delta);
+    pair.apply(&one_quad(0, [20.0, 20.0, 60.0, 50.0]));
     assert_eq!(pair.render().outcome, Outcome::Full);
     wait_done(&mut pair.damaged);
-    keep_busy(&shared);
-    delta.reset();
-    write_quad(&mut delta, 0, [20.0, 20.0, 60.0, 50.0], BLUE);
-    pair.apply(&delta);
-    assert!(matches!(pair.render().outcome, Outcome::Damaged(_)));
     pair.damaged.simulate_content_loss();
     let waiting = pair.render();
     assert!(waiting.awaiting_resync, "{waiting:?}");
-    wait_done(&mut pair.damaged);
+    keep_busy(&shared);
+    let texture = unsampled_texture(&shared);
+    assert!(pair.damaged.write_texture(&whole_write(&texture)));
+    let waiting = pair.render();
+    assert!(waiting.awaiting_resync, "{waiting:?}");
     let mut full = one_quad(0, [20.0, 20.0, 60.0, 50.0]);
     write_quad(&mut full, 0, [20.0, 20.0, 60.0, 50.0], BLUE);
     full.flags.insert(DeltaFlags::FULL);
     let applied = pair.damaged.apply(&full);
     assert!(
-        applied.in_place,
-        "a fresh completion check saw the GPU done"
+        !applied.in_place,
+        "a fresh completion check saw the texture copy still running"
     );
+    wait_done(&mut pair.damaged);
     pair.reference.apply(&full);
     assert_eq!(pair.render().outcome, Outcome::Full);
     assert_eq!(pair.differing(), 0);
+}
+
+/// A frame that awaits a resync ends the frame it began, so the next frame
+/// reads the device's state again: a device lost while the window awaits a
+/// resync is reported lost, not still awaiting.
+#[test]
+fn a_device_lost_while_awaiting_a_resync_is_reported() {
+    // Its own device: destroying the shared one would end the other tests.
+    let shared = common::device(&DeviceOptions::default());
+    let mut window = WindowRenderer::new(&shared, config(CLEAR));
+    let target = RetainedTarget::new(&shared, WIDTH, HEIGHT);
+    window.apply(&one_quad(0, [20.0, 20.0, 60.0, 50.0]));
+    assert_eq!(window.render(&target).outcome, Outcome::Full);
+    window.simulate_content_loss();
+    let waiting = window.render(&target);
+    assert!(
+        waiting.awaiting_resync && !waiting.device_lost,
+        "{waiting:?}"
+    );
+    shared.device().destroy();
+    let _ = shared.poll(wgpu::PollType::wait_indefinitely());
+    assert!(shared.is_lost(), "destroying the device reports its loss");
+    let report = window.render(&target);
+    assert!(
+        report.device_lost,
+        "the next frame reads the loss: {report:?}"
+    );
 }
 
 /// A frame during which an upload wait timed out (a buffer or region may
@@ -2124,28 +2183,9 @@ fn a_texture_write_no_kind_samples_damages_nothing() {
     let mut pair = Pair::new(config(CLEAR));
     pair.apply(&one_quad(0, [20.0, 20.0, 60.0, 50.0]));
     assert_eq!(pair.render().outcome, Outcome::Full);
-    let texture = shared.device().create_texture(&wgpu::TextureDescriptor {
-        label: Some("a texture no kind samples"),
-        size: wgpu::Extent3d {
-            width: 4,
-            height: 4,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
+    let texture = unsampled_texture(&shared);
     let alone = pair.damaged.counters().damage.copies_alone;
-    assert!(pair.damaged.write_texture(&TextureWrite {
-        texture: &texture,
-        mip_level: 0,
-        origin: wgpu::Origin3d::ZERO,
-        size: texture.size(),
-        data: &[7; 64],
-    }));
+    assert!(pair.damaged.write_texture(&whole_write(&texture)));
     assert_eq!(pair.render().outcome, Outcome::IdenticalComposite);
     assert_eq!(pair.damaged.counters().damage.copies_alone, alone + 1);
     assert_eq!(pair.differing(), 0);
