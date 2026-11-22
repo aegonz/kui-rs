@@ -70,7 +70,8 @@
 //! The ring retains wgpu's raw Metal queue once, when it is built, so a
 //! frame reaches the queue without wgpu-core's registry lock
 //! (`wgpu::Queue::as_hal`). A frame's cost is reported by a later frame's
-//! read. What the ring knows is a
+//! read; a frame read without one is counted by its cause
+//! ([`GpuCompletion::dropped`]). What the ring knows is a
 //! [`GpuCostSample`]; the window loop turns it into the late latch's g.
 //!
 //! Each buffer also carries the id of the frame it ends, so a read names
@@ -151,6 +152,28 @@ impl Default for GpuEndSource {
     fn default() -> Self {
         Self::DEFAULT
     }
+}
+
+/// The frames whose GPU end a ring read no sample from, by cause.
+///
+/// Read by [`GpuCompletion::dropped`]; all 0 off macOS, where nothing is
+/// read. Each such frame is left out of the pacer's G-times, never given a
+/// sentinel's or a guessed end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuEndDropped {
+    /// [`GpuEndSource::FrameEnd`] frames whose submit handed no command
+    /// buffer over (a submit off the frame thread, a failed one, or one
+    /// that recorded nothing).
+    pub frame_end_misses: u64,
+    /// Sync-word sentinels that did not copy their frame's value
+    /// ([`GpuCompletion::sync_word`]).
+    pub wrong_words: u64,
+    /// Entries whose buffers all completed with one reading a 0
+    /// `GPUEndTime`: Metal said done before the end reached the CPU.
+    pub unstamped: u64,
+    /// Entries with a buffer that ended in error, or whose sync word a
+    /// second [`GpuCompletion::sync_word`] replaced since its copy.
+    pub errored: u64,
 }
 
 /// What the sentinel ring knows about the GPU's time when a frame is
@@ -292,8 +315,8 @@ mod metal {
     use tracing::warn;
 
     use super::{
-        FrameGpuCost, GpuCostSample, GpuDone, GpuEndSource, IN_FLIGHT, SYNC_WORD_SIZE, SampleAge,
-        sync_value,
+        FrameGpuCost, GpuCostSample, GpuDone, GpuEndDropped, GpuEndSource, IN_FLIGHT,
+        SYNC_WORD_SIZE, SampleAge, sync_value,
     };
 
     type CommandBuffer = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
@@ -343,16 +366,19 @@ mod metal {
         check: Option<Check>,
     }
 
-    /// A finished entry's reading.
+    /// A finished entry's reading; each but `Ended` gives no sample and is
+    /// counted ([`GpuEndDropped`]).
     enum Finished {
         /// The frame it ends and its cost.
         Ended(Option<u64>, Duration),
-        /// A buffer errored or read no end time, or the word it copied was
-        /// replaced since: no sample.
-        Dropped,
+        /// Every buffer completed, and one read a 0 `GPUEndTime`.
+        Unstamped,
+        /// A buffer ended in error, or the word it copied was replaced
+        /// since.
+        Errored,
         /// The sentinel did not copy its frame's value
         /// ([`super::sync_value`]): the frame did not write the word last,
-        /// so the sentinel did not wait for it. No sample.
+        /// so the sentinel did not wait for it.
         WrongWord,
     }
 
@@ -449,10 +475,8 @@ mod metal {
         newest: Option<Duration>,
         /// Every frame-tagged cost this frame's reads found, oldest first.
         done: GpuDone,
-        /// [`GpuEndSource::FrameEnd`] frames that handed no buffer over.
-        frame_end_misses: u64,
-        /// Sync-word sentinels that did not copy their frame's value.
-        wrong_words: u64,
+        /// Frames read without a sample, by cause.
+        dropped: GpuEndDropped,
     }
 
     // SAFETY: the ring owns retained Metal command buffers: committed ones,
@@ -504,8 +528,7 @@ mod metal {
                 age: SampleAge::default(),
                 newest: None,
                 done: GpuDone::EMPTY,
-                frame_end_misses: 0,
-                wrong_words: 0,
+                dropped: GpuEndDropped::default(),
             }
         }
 
@@ -610,13 +633,23 @@ mod metal {
         }
 
         /// Right before the frame's submit, on the thread that submits: a
-        /// [`GpuEndSource::FrameEnd`] ring asks wgpu-core to collect the
-        /// command buffers the submit records. Two thread-local writes.
+        /// [`GpuEndSource::FrameEnd`] ring on a Metal queue asks wgpu-core
+        /// to collect the command buffers the submit records. Two
+        /// thread-local writes.
         #[inline]
         pub fn before_submit(&self) {
-            if self.source == GpuEndSource::FrameEnd {
+            if self.takes_frame_ends() {
                 frame_end::arm();
             }
+        }
+
+        /// A [`GpuEndSource::FrameEnd`] ring on a Metal queue: it arms
+        /// before each submit and takes the frame's buffers after it. A
+        /// ring with no Metal queue reads nothing, so it neither arms nor
+        /// takes (an armed thread left untaken would keep collecting).
+        #[inline]
+        fn takes_frame_ends(&self) -> bool {
+            self.source == GpuEndSource::FrameEnd && self.queue.is_some()
         }
 
         /// Right after frame `frame_id`'s submit returned at
@@ -626,7 +659,8 @@ mod metal {
         /// and keep it in flight. A frame-end frame that handed nothing over
         /// (a submit off this thread, a failed one, or one that recorded
         /// nothing) gets no sample, never a sentinel: an empty one is not
-        /// promised to end after the frame ([`Self::frame_end_misses`]).
+        /// promised to end after the frame ([`Self::frame_end_misses`]). A
+        /// ring with no Metal queue does nothing here, and counts nothing.
         /// Nothing is read here, unless the ring is full: the GPU is then
         /// [`IN_FLIGHT`] frames behind, and the ring reads first so that
         /// this frame still gets an entry once one finished. Still full, the
@@ -637,8 +671,12 @@ mod metal {
             self.newest = None;
             self.done.clear();
             self.pushed = false;
+            // No queue: nothing was armed, and no frame end can be read.
+            if self.queue.is_none() {
+                return;
+            }
             // Taken first, so the thread's slot never keeps them.
-            let frame = (self.source == GpuEndSource::FrameEnd).then(|| {
+            let frame = self.takes_frame_ends().then(|| {
                 let mut ends = self.spare.pop().unwrap_or_default();
                 frame_end::take(&mut ends);
                 ends
@@ -647,10 +685,6 @@ mod metal {
                 && ends.is_empty()
             {
                 self.missed(frame_id);
-            }
-            if self.queue.is_none() {
-                self.recycle(frame);
-                return;
             }
             if self.in_flight.len() == IN_FLIGHT {
                 self.read_finished(IN_FLIGHT);
@@ -722,27 +756,38 @@ mod metal {
             &self.done
         }
 
+        /// Frames read without a sample so far, by cause.
+        #[inline]
+        pub const fn dropped(&self) -> GpuEndDropped {
+            self.dropped
+        }
+
         /// [`GpuEndSource::FrameEnd`] frames whose submit handed no buffer
         /// over, and so gave no sample.
         #[inline]
         pub const fn frame_end_misses(&self) -> u64 {
-            self.frame_end_misses
+            self.dropped.frame_end_misses
         }
 
         /// Sync-word sentinels that did not copy their frame's value
         /// ([`Self::sync_word`]), and so gave no sample.
         #[inline]
         pub const fn wrong_words(&self) -> u64 {
-            self.wrong_words
+            self.dropped.wrong_words
         }
 
-        /// A frame-end frame handed nothing over; warns once per ring.
+        /// A frame-end frame handed nothing over. Warns at the 1st, 2nd,
+        /// 4th, 8th... miss, so that a surface that keeps missing (its
+        /// submit left the frame thread) keeps saying so, at a line per
+        /// doubling and no cost to a frame that hands its buffers over.
         #[cold]
         fn missed(&mut self, frame_id: Option<u64>) {
-            self.frame_end_misses += 1;
-            if self.frame_end_misses == 1 {
+            self.dropped.frame_end_misses += 1;
+            let misses = self.dropped.frame_end_misses;
+            if misses.is_power_of_two() {
                 warn!(
                     ?frame_id,
+                    misses,
                     "the frame's submit handed no command buffer over (FrameEnd): no GPU \
                      sample for it; is the submit on the frame thread, and is kui-host's \
                      wgpu-frame-end feature on?"
@@ -796,7 +841,7 @@ mod metal {
 
         /// Pop up to `limit` finished entries, oldest first, keeping the
         /// newest cost. One that errored, read no end time, or copied the
-        /// wrong word is dropped without a sample.
+        /// wrong word is dropped without a sample, and counted.
         fn read_finished(&mut self, limit: usize) {
             for _ in 0..limit {
                 let Some(finished) = self.read_front() else {
@@ -830,17 +875,17 @@ mod metal {
                     stamped &= end != 0;
                     end_ns = end_ns.max(end);
                 } else if status == MTLCommandBufferStatus::Error {
-                    return Some(Finished::Dropped);
+                    return Some(Finished::Errored);
                 } else {
                     return None;
                 }
             }
             if !stamped {
-                return Some(Finished::Dropped);
+                return Some(Finished::Unstamped);
             }
             if let Some(check) = sentinel.check {
                 let Some(sync) = self.sync.as_ref().filter(|sync| sync.id == check.word) else {
-                    return Some(Finished::Dropped);
+                    return Some(Finished::Errored);
                 };
                 let expected = sentinel
                     .frame_id
@@ -864,8 +909,9 @@ mod metal {
                         self.done.push(FrameGpuCost { frame_id, cost });
                     }
                 }
-                Finished::Dropped => {}
-                Finished::WrongWord => self.wrong_words += 1,
+                Finished::Unstamped => self.dropped.unstamped += 1,
+                Finished::Errored => self.dropped.errored += 1,
+                Finished::WrongWord => self.dropped.wrong_words += 1,
             }
         }
     }
@@ -939,6 +985,17 @@ mod metal {
         /// A ring on a queue that is not Metal: it commits nothing.
         pub(crate) fn without_queue() -> Self {
             Self::on(None)
+        }
+
+        /// Note an entry read without a sample as its read would: one
+        /// whose buffers completed with a 0 end (`unstamped`), else one
+        /// that errored. No headless queue produces either.
+        pub(crate) fn note_unread(&mut self, unstamped: bool) {
+            self.note(if unstamped {
+                Finished::Unstamped
+            } else {
+                Finished::Errored
+            });
         }
 
         /// The cost each entry in flight measured, oldest first (its
@@ -1246,6 +1303,15 @@ impl GpuCompletion {
 
     pub const fn done(&self) -> &GpuDone {
         &GpuDone::EMPTY
+    }
+
+    pub const fn dropped(&self) -> GpuEndDropped {
+        GpuEndDropped {
+            frame_end_misses: 0,
+            wrong_words: 0,
+            unstamped: 0,
+            errored: 0,
+        }
     }
 
     pub const fn frame_end_misses(&self) -> u64 {
@@ -1665,22 +1731,62 @@ mod tests {
         );
     }
 
-    /// A ring whose queue is not Metal commits no sentinel, so no sentinel
-    /// ever waits: it reports `Unmeasured` however long it runs, never
-    /// `Stale`. (A ring whose every sentinel ends in `Error`, or with a 0
-    /// `GPUEndTime`, empties the same way; no headless queue produces one.)
+    /// A ring whose queue is not Metal commits no sentinel and takes no
+    /// frame's buffers, whatever its source, so nothing ever waits: it
+    /// reports `Unmeasured` however long it runs, never `Stale`, and drops
+    /// nothing, since nothing could be read. (A frame-end ring once counted
+    /// each such frame a miss and warned that its submit had left the frame
+    /// thread.) A ring whose every entry ends in `Error`, or with a 0
+    /// `GPUEndTime`, empties the same way and counts each
+    /// (`an_entry_read_without_a_sample_is_counted_by_its_cause`).
     #[cfg(target_os = "macos")]
     #[test]
     fn a_ring_that_commits_nothing_stays_unmeasured() {
-        let mut ring = GpuCompletion::without_queue();
-        for poll in 0..2 * STALE_AFTER_FRAMES {
+        for source in [
+            GpuEndSource::Sentinel,
+            GpuEndSource::PreEncodedSentinel,
+            GpuEndSource::FrameEnd,
+        ] {
+            let mut ring = GpuCompletion::without_queue();
+            ring.set_source(source);
+            for poll in 0..2 * STALE_AFTER_FRAMES {
+                ring.before_submit();
+                assert_eq!(
+                    ring.after_present(Some(u64::from(poll)), GpuCompletion::submit_returned()),
+                    GpuCostSample::Unmeasured,
+                    "{source:?}, poll {poll}: nothing waits, so nothing says the GPU is behind"
+                );
+                assert_eq!(ring.in_flight(), 0, "{source:?}");
+            }
             assert_eq!(
-                ring.after_present(Some(u64::from(poll)), GpuCompletion::submit_returned()),
-                GpuCostSample::Unmeasured,
-                "poll {poll}: nothing waits, so nothing says the GPU is behind"
+                ring.dropped(),
+                GpuEndDropped::default(),
+                "{source:?}: nothing could be read, so nothing was dropped"
             );
-            assert_eq!(ring.in_flight(), 0);
         }
+    }
+
+    /// An entry read without a sample is counted by its cause (F-253): one
+    /// whose buffers all completed with a 0 end apart from one that
+    /// errored, so that a window run can tell such losses from its reader's
+    /// edges. Neither gives a sample.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_entry_read_without_a_sample_is_counted_by_its_cause() {
+        let mut ring = GpuCompletion::without_queue();
+        ring.note_unread(true);
+        ring.note_unread(false);
+        ring.note_unread(false);
+        assert_eq!(
+            ring.dropped(),
+            GpuEndDropped {
+                unstamped: 1,
+                errored: 2,
+                ..GpuEndDropped::default()
+            }
+        );
+        assert!(ring.done().costs().is_empty(), "no frame's cost");
+        assert_eq!(ring.after_present_call(), GpuCostSample::Unmeasured);
     }
 
     /// A present that names no frame still measures the GPU's time for the

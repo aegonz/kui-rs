@@ -45,7 +45,9 @@ use wgpu::{
 };
 use winit::window::Window;
 
-use super::gpu_completion::{FrameGpuCost, GpuCompletion, GpuCostSample, GpuEndSource};
+use super::gpu_completion::{
+    FrameGpuCost, GpuCompletion, GpuCostSample, GpuEndDropped, GpuEndSource,
+};
 use crate::app::pace_wait::PaceWait;
 
 /// What a frame draws onto: the acquired drawable's texture and the
@@ -68,8 +70,9 @@ pub struct Presentation {
     /// The submit returned.
     pub submitted: Instant,
     /// The frame was ready for its present call: a paced frame's hold
-    /// started here, after its submit and its GPU sentinel's commit; any
-    /// other frame's is `submitted`.
+    /// started here, after its submit and the GPU-end ring's take of the
+    /// frame's buffers (or a sentinel's commit); any other frame's is
+    /// `submitted`.
     pub ready: Instant,
     /// `Queue::present` returned.
     pub present_called: Instant,
@@ -78,8 +81,9 @@ pub struct Presentation {
     pub drawable_id: Option<u64>,
     /// The GPU's time as the ring knew it after this present call.
     pub gpu_cost: GpuCostSample,
-    /// The newest frame whose GPU sentinel finished, with its GPU time.
-    /// Every frame the present found finished is [`WindowSurface::gpu_done`].
+    /// The newest frame whose GPU end the present found, with its GPU
+    /// time. Every frame the present found finished is
+    /// [`WindowSurface::gpu_done`].
     pub gpu_newest: Option<FrameGpuCost>,
 }
 
@@ -484,14 +488,12 @@ impl WindowSurface {
         self.gpu_completion.source()
     }
 
-    /// Frames whose GPU end was not read, so gave no GPU sample: frame-end
-    /// frames whose submit handed no command buffer over, and sync-word
-    /// sentinels that did not copy their frame's value.
-    pub const fn gpu_end_dropped(&self) -> (u64, u64) {
-        (
-            self.gpu_completion.frame_end_misses(),
-            self.gpu_completion.wrong_words(),
-        )
+    /// Frames whose GPU end gave no GPU sample, by cause
+    /// ([`GpuEndDropped`]): frame-end frames whose submit handed no command
+    /// buffer over, sync-word sentinels that did not copy their frame's
+    /// value, and entries that completed without an end time or errored.
+    pub const fn gpu_end_dropped(&self) -> GpuEndDropped {
+        self.gpu_completion.dropped()
     }
 
     /// The word every frame's last pass writes ([`Self::with_sync_word`]);
@@ -1313,7 +1315,11 @@ mod tests {
             copied, expected,
             "each sentinel copies its own frame's word"
         );
-        assert_eq!(window.gpu_end_dropped(), (0, 0), "no sample dropped");
+        assert_eq!(
+            window.gpu_end_dropped(),
+            GpuEndDropped::default(),
+            "no sample dropped"
+        );
         drop(window);
         drop(layer);
     }
@@ -1509,7 +1515,7 @@ mod tests {
             "{source:?}: each later frame reports a fresh cost: {costs:?}"
         );
         assert_eq!(
-            window.gpu_end_dropped().1,
+            window.gpu_end_dropped().wrong_words,
             0,
             "{source:?}: no sentinel copied a wrong word"
         );
@@ -1633,7 +1639,11 @@ mod tests {
                 .all(|cost| matches!(cost, GpuCostSample::Fresh(_))),
             "each later frame reports a fresh cost: {costs:?}"
         );
-        assert_eq!(window.gpu_end_dropped(), (0, 0), "no frame missed");
+        assert_eq!(
+            window.gpu_end_dropped(),
+            GpuEndDropped::default(),
+            "no frame missed"
+        );
         drop(window);
         drop(layer);
     }
