@@ -5246,6 +5246,47 @@ fn check_runner(
     summary.stale += u64::from(reference.stale);
 }
 
+/// The step's batch, drawn and applied to both sides: up to 8 ops, and
+/// every [`FULL_EVERY`]-th step a FULL too. Returns whether it wakes the
+/// window, keeps every read list, and changes the structure.
+fn next_batch(
+    rng: &mut Rng,
+    run: &Run,
+    reference: &mut Reference,
+    live: &mut Live,
+    summary: &mut Summary,
+    batch: &mut Vec<Op>,
+    removed: &mut Vec<Key>,
+) -> (bool, bool, bool) {
+    batch.clear();
+    removed.clear();
+    // Deferred runs and spilled events make a frame of their own.
+    let (mut woke, mut quiet, mut structure) = (reference.pending(), true, false);
+    let size = (1 + rng.below(8)).min(run.ops - summary.ops);
+    for _ in 0..size {
+        let op = draw(rng, reference, run);
+        summary.tally(reference, &op);
+        woke |= reference.wakes(&op);
+        quiet &= reference.keeps_edges(&op);
+        structure |= op.is_structure();
+        op.apply(reference, removed);
+        live.apply(op);
+        *summary.by_kind.entry(op.name()).or_default() += 1;
+        batch.push(op);
+    }
+    // Every FULL_EVERY-th step is FULL too, with its batch. It is not
+    // drawn, so the draws stay as they were without it.
+    if (summary.steps + 1).is_multiple_of(FULL_EVERY) && summary.ops + batch.len() < run.ops {
+        let op = Op::Full;
+        woke |= reference.wakes(&op);
+        op.apply(reference, removed);
+        live.apply(op);
+        *summary.by_kind.entry(op.name()).or_default() += 1;
+        batch.push(op);
+    }
+    (woke, quiet, structure)
+}
+
 /// Run `run`, with `plant` applied to the live side before the first op.
 fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Failure> {
     let mut rng = Rng(run.seed);
@@ -5264,32 +5305,15 @@ fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Fa
     let mut failures = Vec::new();
     let mut fresh_owed = false;
     while summary.ops < run.ops {
-        batch.clear();
-        removed.clear();
-        // Deferred runs and spilled events make a frame of their own.
-        let (mut woke, mut quiet, mut structure) = (reference.pending(), true, false);
-        let size = (1 + rng.below(8)).min(run.ops - summary.ops);
-        for _ in 0..size {
-            let op = draw(&mut rng, &reference, run);
-            summary.tally(&reference, &op);
-            woke |= reference.wakes(&op);
-            quiet &= reference.keeps_edges(&op);
-            structure |= op.is_structure();
-            op.apply(&mut reference, &mut removed);
-            live.apply(op);
-            *summary.by_kind.entry(op.name()).or_default() += 1;
-            batch.push(op);
-        }
-        // Every FULL_EVERY-th step is FULL too, with its batch. It is not
-        // drawn, so the draws stay as they were without it.
-        if (summary.steps + 1).is_multiple_of(FULL_EVERY) && summary.ops + batch.len() < run.ops {
-            let op = Op::Full;
-            woke |= reference.wakes(&op);
-            op.apply(&mut reference, &mut removed);
-            live.apply(op);
-            *summary.by_kind.entry(op.name()).or_default() += 1;
-            batch.push(op);
-        }
+        let (woke, quiet, structure) = next_batch(
+            &mut rng,
+            run,
+            &mut reference,
+            &mut live,
+            &mut summary,
+            &mut batch,
+            &mut removed,
+        );
         summary.peak = summary.peak.max(reference.len());
         let fingerprint = live.phases().edge_fingerprint();
         let demand = reference.demand(structure);

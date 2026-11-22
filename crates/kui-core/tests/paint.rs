@@ -342,18 +342,20 @@ impl Body for BandLeaf {
 fn a_move_re_records_a_paint_listed_to_check_its_memos() {
     let mut w = Window::new();
     let root = w.root();
-    let mut lease = w.phases.lease();
-    let st = lease.insert_state(|cx| Banded {
-        level: cx.local(1),
-        band: cx.memo(band_of),
-    });
-    let parent = lease
-        .mount(Some(root), At::End, container(), Tile::default())
-        .expect("a mount");
-    let reader = lease
-        .mount(Some(parent), At::End, leaf(), BandLeaf { st, paints: 0 })
-        .expect("a mount");
-    drop(lease);
+    let (st, reader) = {
+        let mut lease = w.phases.lease();
+        let st = lease.insert_state(|cx| Banded {
+            level: cx.local(1),
+            band: cx.memo(band_of),
+        });
+        let parent = lease
+            .mount(Some(root), At::End, container(), Tile::default())
+            .expect("a mount");
+        let reader = lease
+            .mount(Some(parent), At::End, leaf(), BandLeaf { st, paints: 0 })
+            .expect("a mount");
+        (st, reader)
+    };
     w.frame();
     let paints = |w: &Window| w.phases.body::<BandLeaf>(reader).expect("a reader").paints;
     assert_eq!(paints(&w), 1);
