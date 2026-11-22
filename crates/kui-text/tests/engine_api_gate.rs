@@ -80,7 +80,7 @@ fn the_engine_api_names_no_lock() {
 /// atomic load there, and takes the board's lock only by `try_lock`, so
 /// no frame waits on it; declaring a numeric style at prewarm locks the
 /// board and may start the proof's thread.
-const ENGINE_FILES: &[&str] = &["engine.rs", "library.rs", "raster.rs"];
+const ENGINE_FILES: &[&str] = &["engine.rs", "glyph_bounds.rs", "library.rs", "raster.rs"];
 
 /// Lock, atomic and clock spellings, the old core's lock among them.
 const ENGINE_FORBIDDEN: &[&str] = &[
