@@ -27,7 +27,8 @@
 //! `kui::style`. Its plain values (`Size`, `Rect`, `Color`)
 //! come from `kui-types`, and so does the thread class its font-scan
 //! counter reads. kui-core's `tests/dependency_gate.rs` checks the
-//! dependency rule.
+//! dependency rule and holds this crate's direct dependencies to a reviewed
+//! list: a new one is added there too.
 
 mod buffer_cache;
 mod builder;
