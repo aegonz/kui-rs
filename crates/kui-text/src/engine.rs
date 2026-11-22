@@ -380,7 +380,7 @@ impl TextEngine {
     /// The shape of `text` in `style` at `max_width_px` whole device pixels
     /// (`None`: no width), shaped at `scale` (font size and letter spacing
     /// multiplied by it; the width is already in device pixels). A width
-    /// past [`MAX_EXACT_PX`](crate::shaped_text_cache::MAX_EXACT_PX) is no
+    /// past [`MAX_EXACT_PX`](crate::MAX_EXACT_PX) is no
     /// width.
     ///
     /// The width is whole so a measure and a paint that hand it the same
@@ -1203,10 +1203,43 @@ mod tests {
         texts
     }
 
+    /// Shapes whose cosmic-text line width lands past the next whole pixel
+    /// of their glyph edge, found by a search over 267,720 shapes (sizes
+    /// 8 to 32 px by quarters, ten scales): a width taken from the edge
+    /// alone wraps each of them.
+    const PAST_THE_EDGE: [(&str, f32, f32); 4] = [
+        ("12.5% 100% 12.5% 100%", 8.75, 1.25),
+        ("12.5% 187.42 12.5% 187.42", 20.0, 1.0),
+        ("12.5% 187.42 12.5% 187.42", 14.0, 2.0),
+        ("12.5% 3.14159 12.5% 3.14159", 20.0, 1.0),
+    ];
+
     #[test]
     fn a_wrapping_shape_keeps_its_lines_at_its_own_width() {
         let library = plex();
         let mut engine = TextEngine::new(&library);
+        for (text, size, scale) in PAST_THE_EDGE {
+            let style = TextStyle::default().font_size(size);
+            let unbounded = Arc::clone(engine.shape_style(text, &style, None, scale));
+            let edge = unbounded.glyph_runs[0]
+                .glyphs
+                .iter()
+                .map(|glyph| glyph.layout().x + glyph.layout().w)
+                .fold(0.0_f32, f32::max);
+            assert!(
+                unbounded.fit.untracked_width > edge.ceil(),
+                "{text:?} at {size} px x{scale}: the case no longer lands past its edge's \
+                 pixel ({} against {edge}); search for a new one",
+                unbounded.fit.untracked_width
+            );
+            let own = unbounded.size.width as u32;
+            let at_own = engine.shape_style(text, &style, Some(own), scale);
+            assert_eq!(
+                at_own.glyph_runs.len(),
+                unbounded.glyph_runs.len(),
+                "{text:?} at {size} px x{scale}, {own} px wide: its line width is past its edge"
+            );
+        }
         let mut checked = 0;
         for text in digit_words() {
             for size in [9.0, 11.0, 12.5, 13.0, 17.0, 24.0] {
@@ -1217,6 +1250,10 @@ mod tests {
                         TextStyle::default().font_size(size).numeric(),
                     ] {
                         let unbounded = Arc::clone(engine.shape_style(&text, &style, None, scale));
+                        assert!(
+                            unbounded.fit.untracked_width <= unbounded.size.width,
+                            "{text:?} at {size} px x{scale}: one line, no negative tracking"
+                        );
                         let own = unbounded.size.width as u32;
                         let at_own = engine.shape_style(&text, &style, Some(own), scale);
                         assert_eq!(
@@ -1237,23 +1274,36 @@ mod tests {
     fn a_label_as_wide_as_its_limit_is_not_cut_at_a_fractional_scale() {
         let library = plex();
         let mut engine = TextEngine::new(&library);
-        let label = TextStyle::default().font_size(13.0).single_line();
-        for text in digit_words().iter().take(60) {
-            for scale in [1.25, 1.5, 1.75, 2.25] {
-                let before = shapes(&engine);
-                let unbounded = Arc::clone(engine.shape_style(text, &label, None, scale));
-                let own = unbounded.size.width as u32;
-                let at_own = engine.shape_style(text, &label, Some(own), scale);
-                assert!(
-                    Arc::ptr_eq(at_own, &unbounded),
-                    "{text:?} x{scale}: the label fits its own {own} px"
-                );
-                assert!(
-                    shapes(&engine) <= before + 1,
-                    "{text:?} x{scale}: one shape"
-                );
+        // At these scales some whole widths `w` give `(w / s) * s < w` in
+        // f32: the widths a round trip through logical pixels would lose a
+        // pixel of. The search must meet some of them.
+        let mut lossy = 0;
+        for size in [11.0, 13.0, 17.0] {
+            let label = TextStyle::default().font_size(size).single_line();
+            for text in &digit_words() {
+                for scale in [1.1_f32, 1.2, 1.4, 1.75] {
+                    let before = shapes(&engine);
+                    let unbounded = Arc::clone(engine.shape_style(text, &label, None, scale));
+                    let own = unbounded.size.width as u32;
+                    if (own as f32 / scale) * scale < own as f32 {
+                        lossy += 1;
+                    }
+                    let at_own = engine.shape_style(text, &label, Some(own), scale);
+                    assert!(
+                        Arc::ptr_eq(at_own, &unbounded),
+                        "{text:?} at {size} px x{scale}: the label fits its own {own} px"
+                    );
+                    assert!(
+                        shapes(&engine) <= before + 1,
+                        "{text:?} at {size} px x{scale}: one shape"
+                    );
+                }
             }
         }
+        assert!(
+            lossy > 0,
+            "no width the search met is one a round trip loses"
+        );
     }
 
     #[test]
