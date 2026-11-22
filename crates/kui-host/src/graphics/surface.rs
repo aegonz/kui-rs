@@ -1403,7 +1403,8 @@ mod tests {
     /// wgpu-core patch, the frame's own buffers are collected alongside
     /// (armed in the frame's encode), and each sentinel ends no earlier
     /// than the latest of them: the word's write in the drawable copy's
-    /// encoder orders the sentinel after the copy.
+    /// encoder orders the sentinel after the copy. Its caller holds
+    /// [`METAL_DEVICE`].
     #[cfg(target_os = "macos")]
     fn the_word_after_the_drawable_copy(source: GpuEndSource, test: &str) {
         const FRAMES: u32 = 8;
@@ -1534,6 +1535,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_sentinel_copies_the_word_written_after_the_drawable_copy() {
+        let _device_lock = METAL_DEVICE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         the_word_after_the_drawable_copy(
             GpuEndSource::Sentinel,
             "a_sentinel_copies_the_word_written_after_the_drawable_copy",
@@ -1546,6 +1550,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_pre_encoded_sentinel_copies_the_word_written_after_the_drawable_copy() {
+        let _device_lock = METAL_DEVICE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         the_word_after_the_drawable_copy(
             GpuEndSource::PreEncodedSentinel,
             "a_pre_encoded_sentinel_copies_the_word_written_after_the_drawable_copy",
@@ -1570,6 +1577,9 @@ mod tests {
         const FRAMES: u32 = 8;
         const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+        let _device_lock = METAL_DEVICE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(bare) = bare_surface(wgpu::TextureUsages::COPY_DST, TEST) else {
             return;
         };

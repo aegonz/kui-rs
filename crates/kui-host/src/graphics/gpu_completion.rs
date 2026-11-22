@@ -1335,6 +1335,11 @@ mod tests {
     use kui_frame::vsync::macos::host_time::host_now_ns;
 
     use super::*;
+    // The headless Metal tests run one at a time, and one at a time with
+    // every other kui-host test that opens a Metal device (F-255), so that
+    // one's device and polling do not land inside another's fence readings.
+    #[cfg(target_os = "macos")]
+    use crate::graphics::METAL_DEVICE;
 
     /// The sentinel against a raw-Metal stand-in frame's own GPU end (F-11).
     #[cfg(target_os = "macos")]
@@ -1344,12 +1349,6 @@ mod tests {
     /// the probe that times them (F-249).
     #[cfg(target_os = "macos")]
     mod gpu_end;
-
-    // The headless Metal tests run one at a time, and one at a time with
-    // every other kui-host test that opens a Metal device (F-255), so that
-    // one's device and polling do not land inside another's fence readings.
-    #[cfg(target_os = "macos")]
-    use crate::graphics::METAL_DEVICE;
 
     /// The product's GPU-end source (F-253): with KUI's wgpu-core patch on
     /// macOS, the frame's own command buffers, which a new ring reads.
