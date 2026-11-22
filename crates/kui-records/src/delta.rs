@@ -1580,8 +1580,8 @@ mod tests {
 
     #[test]
     fn every_shell_holds_an_assignment_of_every_glyph_slot() {
-        // S7's condition: a FULL delta's whole map fits any pooled shell,
-        // however small its other capacities.
+        // A FULL delta's whole map fits any pooled shell, however small its
+        // other capacities.
         let tiny = DeltaCapacity {
             arena_bytes: 0,
             segments: 0,

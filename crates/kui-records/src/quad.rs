@@ -42,16 +42,14 @@ use crate::{f16, flags};
 /// - A shadow's spread grows the rect and its non-zero radii; its sigma and
 ///   spread scale as the border does.
 ///
-/// Reserved meanings (F-262 ruling 1), drawn by no renderer yet (R2a-n
-/// builds them) and set by no constructor here, so no record carries them
-/// today:
+/// Reserved meanings, drawn by no renderer yet and set by no constructor
+/// here, so no record carries them today:
 /// - **Variant 2, the inset shadow:** the shadow cast inside the rounded
 ///   rect, offset by `border_w`'s two f16 (x low), with sigma and spread in
 ///   `aux` as the outer shadow has them. Sigma 0 draws the 1 px directional
 ///   bevel catchlight.
-/// - **Variant 3, the arc:** the border ring masked to an angle range, for
-///   rings, gauges, hold-to-actuate and reticles. Its encoding is not
-///   chosen yet.
+/// - **Variant 3, the arc:** reserved for arcs (rings, gauges,
+///   hold-to-actuate, reticles). Its encoding is not chosen yet.
 /// - **The gradient, a flag on variant 0** ([`flags::QUAD_GRADIENT`]), so
 ///   a square snapped gradient strip stays on the exact-run path. The fill
 ///   word is the start colour and `aux` the end colour, a literal sRGB8
@@ -60,6 +58,9 @@ use crate::{f16, flags};
 ///   n in 0..1024 is n/1024 of a full turn, measured as CSS measures a
 ///   linear gradient's angle (0 points up, clockwise), so 45°, 90° and
 ///   135° are exact. Every gradient is dithered by 1 LSB.
+/// - **Shadow early-outs:** the renderer skips the hollow part of an outer
+///   shadow and the untouched interior of an inset one. They are shader
+///   work and add no record field.
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable)]
 pub struct QuadRec {

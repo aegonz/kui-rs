@@ -100,9 +100,9 @@ impl FrameDelta {
     ///   (every FULL delta writes the whole palette and assigns every live
     ///   glyph slot), and clears [`DeltaFlags::OVERFLOWED`].
     /// - A `newer` that is [`DeltaFlags::SLOTS_RESET`] drops this delta's
-    ///   slot assignments before anything else is checked, and the flag
-    ///   carries over, so the result resets the table and then assigns only
-    ///   `newer`'s slots.
+    ///   slot assignments before the room check, and the flag carries over,
+    ///   so the result resets the table and then assigns only `newer`'s
+    ///   slots.
     /// - **The fold never allocates.** If replaying `newer` would pass
     ///   `budget_bytes` or the capacity of the arena, of any list (runs,
     ///   segment writes, removals, order edits, rows, palette writes, slot
@@ -131,8 +131,10 @@ impl FrameDelta {
             };
         } else {
             if newer.flags.contains(DeltaFlags::SLOTS_RESET) {
-                // Before the room check: the reset frees the room `newer`'s
-                // whole map needs.
+                // The reset drops the older assignments: the table is
+                // emptied before `newer`'s are applied. The room check
+                // never depends on it, as every pooled shell holds an
+                // assignment of every glyph slot.
                 self.clear_slots();
             }
             if !self.holds_room_for(newer, budget_bytes) {

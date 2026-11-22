@@ -6,8 +6,8 @@
 //! slot to a key in the frame's delta ([`crate::FrameDelta::assign_slot`]).
 //! The drawing thread resolves each key against the device's atlas and
 //! writes the window's slot table at [`crate::bindings::SLOTS`], one
-//! [`SlotEntry`] per slot. Glyph slots are `0..GLYPH_SLOTS`; R2b's sprites
-//! take the indices above.
+//! [`SlotEntry`] per slot. Glyph slots are `0..GLYPH_SLOTS`; sprite and
+//! image slots take the indices above.
 
 use std::mem::offset_of;
 
