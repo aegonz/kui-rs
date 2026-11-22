@@ -13,21 +13,36 @@ use swash::zeno::{Angle, Format, Transform, Vector};
 
 use crate::GlyphKey;
 
-/// A face as glyph cache keys name it: its font-database id and weight.
-/// Equal in every engine built from one
+/// A face as glyph keys name it: a face of the font library at the weight
+/// a variable face is instanced at. Equal in every engine built from one
 /// [`FontLibrary`](crate::FontLibrary).
+///
+/// Its fields are private: compare, hash and order it, and look its face
+/// up in [`RasterFonts`].
+///
+/// ```compile_fail,E0616
+/// fn weight(face: kui_text::FaceKey) -> u16 {
+///     face.weight.0
+/// }
+/// ```
+///
+/// Nor is one made from a cosmic-text key outside the crate:
+///
+/// ```compile_fail,E0624
+/// let _ = kui_text::FaceKey::of;
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FaceKey {
     /// The face's font-database id.
-    pub id: fontdb::ID,
+    pub(crate) id: fontdb::ID,
     /// The weight a variable face is instanced at.
-    pub weight: fontdb::Weight,
+    pub(crate) weight: fontdb::Weight,
 }
 
 impl FaceKey {
     /// The face a glyph cache key names.
     #[must_use]
-    pub const fn of(key: &CacheKey) -> Self {
+    pub(crate) const fn of(key: &CacheKey) -> Self {
         Self {
             id: key.font_id,
             weight: key.font_weight,
@@ -161,7 +176,7 @@ impl GlyphRasterizer {
     /// Rasterize the glyph `key` names from `font` into `out`: the same
     /// pixels and placement as [`Self::rasterize`] of the cache key it
     /// wraps. The placement is from the glyph's whole-pixel position
-    /// `(x, y)` ([`crate::PositionedGlyph::locate`], y at the baseline):
+    /// `(x, y)` ([`crate::GlyphRun::located`], y at the baseline):
     /// the image's left edge is at `x + placement.left` and its top edge
     /// at `y - placement.top`, y down.
     ///
@@ -406,6 +421,37 @@ mod tests {
             "{flipped} bin or row changes in {resolutions} resolutions at a moved origin"
         );
         assert!(above > 0, "anchor: the origin above moves some rows");
+    }
+
+    #[test]
+    fn located_pairs_each_glyph_with_its_own_run_s_baseline() {
+        let library = three_faces();
+        let mut engine = TextEngine::new(&library);
+        let style = TextStyle::default().font_size(16.0);
+        let shaped = engine
+            .shape_style("one two three four five six", &style, Some(40.0), 1.0)
+            .clone();
+        let runs = shaped.glyph_runs();
+        assert!(runs.len() >= 3, "anchor: it wraps ({} lines)", runs.len());
+        let mut last_row = None;
+        for run in runs {
+            let located = run.located();
+            assert_eq!(located.len(), run.glyphs().len(), "one per glyph");
+            let each: Vec<_> = run
+                .glyphs()
+                .iter()
+                .map(|glyph| glyph.locate(run.line_y()))
+                .collect();
+            assert_eq!(located.collect::<Vec<_>>(), each, "at the run's baseline");
+            let row = each.first().expect("a glyph on every line").1[1];
+            if let Some(last) = last_row {
+                assert!(
+                    row >= last + 10,
+                    "each run on its own row: {row} after {last}"
+                );
+            }
+            last_row = Some(row);
+        }
     }
 
     #[test]

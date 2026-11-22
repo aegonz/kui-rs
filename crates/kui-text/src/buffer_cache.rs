@@ -83,19 +83,13 @@ impl PositionedGlyph {
 
     /// The glyph's key and its whole-pixel position (x, then the baseline
     /// y) relative to the text's top-left, for the run whose baseline is
-    /// `line_y` ([`GlyphRun::line_y`]), from the shape alone: the key and
-    /// position cosmic-text gives the glyph for a run origin of
-    /// `(0, line_y)`.
-    ///
-    /// Drawn at a whole-pixel origin, the glyph is at this position plus
-    /// the origin with the same key, so a label keeps its keys wherever it
-    /// is drawn. (Resolving the glyph at the final origin instead, as
-    /// the crate's `physical` does, adds the origin in `f32` before binning:
-    /// the bin can change with the origin, and the y truncation toward
-    /// zero differs above the origin.)
+    /// `line_y`, from the shape alone: the key and position cosmic-text
+    /// gives the glyph for a run origin of `(0, line_y)`.
+    /// [`GlyphRun::located`] is the public form: it pairs each glyph with
+    /// its own run's baseline.
     #[inline]
     #[must_use]
-    pub fn locate(&self, line_y: f32) -> (GlyphKey, [i32; 2]) {
+    pub(crate) fn locate(&self, line_y: f32) -> (GlyphKey, [i32; 2]) {
         let physical = self.glyph.physical((0.0, line_y), 1.0);
         (GlyphKey::new(physical.cache_key), [physical.x, physical.y])
     }
@@ -143,6 +137,34 @@ impl GlyphRun {
     #[must_use]
     pub const fn line_y(&self) -> f32 {
         self.line_y
+    }
+
+    /// Each glyph's key and whole-pixel position (x, then the baseline y)
+    /// relative to the text's top-left, in emission order, from the shape
+    /// alone.
+    ///
+    /// Drawn at a whole-pixel origin, a glyph is at its position plus the
+    /// origin with the same key, so a label keeps its keys wherever it is
+    /// drawn. (Resolving the glyph at the final origin instead adds the
+    /// origin in `f32` before binning: the bin can change with the origin,
+    /// and the y truncation toward zero differs above the origin.)
+    ///
+    /// ```
+    /// fn first(text: &kui_text::ShapedText) -> Option<(kui_text::GlyphKey, [i32; 2])> {
+    ///     text.displayed_runs().first()?.located().next()
+    /// }
+    /// ```
+    ///
+    /// A glyph is not located against a baseline of the caller's choosing:
+    ///
+    /// ```compile_fail,E0624
+    /// fn first(text: &kui_text::ShapedText) -> Option<(kui_text::GlyphKey, [i32; 2])> {
+    ///     let run = text.displayed_runs().first()?;
+    ///     Some(run.glyphs().first()?.locate(run.line_y()))
+    /// }
+    /// ```
+    pub fn located(&self) -> impl ExactSizeIterator<Item = (GlyphKey, [i32; 2])> + '_ {
+        self.glyphs.iter().map(|glyph| glyph.locate(self.line_y))
     }
 }
 
