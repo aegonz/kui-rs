@@ -51,6 +51,10 @@ pub(crate) struct Rows {
     /// as they were. Reserved at the table's size.
     rewritten: Vec<u32>,
     rewritten_at: Vec<bool>,
+    /// `moved`, `before` and `rewritten` are kept only while there is a
+    /// picture to damage ([`Self::set_noting`]): a window drawn whole pays
+    /// nothing for them.
+    noting: bool,
     pub(crate) out_of_range: u64,
     pub(crate) depth_exceeded: u64,
     /// Bumped whenever a local row is written or dropped: the layering's
@@ -97,6 +101,7 @@ impl Rows {
             whole_since: true,
             rewritten: Vec::with_capacity(rows),
             rewritten_at: vec![false; rows],
+            noting: false,
             out_of_range: 0,
             depth_exceeded: 0,
             version: 0,
@@ -141,7 +146,7 @@ impl Rows {
                 Some(slot) => {
                     *slot = Some(write.row);
                     let at = index as usize;
-                    if !self.rewritten_at[at] {
+                    if self.noting && !self.rewritten_at[at] {
                         // Once per row between drawn frames: within the
                         // reservation.
                         self.rewritten_at[at] = true;
@@ -192,7 +197,7 @@ impl Rows {
         for index in 0..end {
             let row = self.resolve_one(index);
             if self.whole || row != self.resolved[index] {
-                if !self.noted[index] {
+                if self.noting && !self.noted[index] {
                     // At most once per row between drawn frames: within the
                     // reservation.
                     self.noted[index] = true;
@@ -242,6 +247,13 @@ impl Rows {
     /// new window, or a loss.
     pub(crate) const fn whole_since(&self) -> bool {
         self.whole_since
+    }
+
+    /// Keep the changes damage reads from the next change on (`on`), or
+    /// not: set after each drawn frame, on while it left a picture to
+    /// damage. Off, the next frame is redrawn whole and reads none of them.
+    pub(crate) const fn set_noting(&mut self, on: bool) {
+        self.noting = on;
     }
 
     /// A frame drew the rows as they are: the changes since start over.

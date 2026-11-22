@@ -226,7 +226,7 @@ fn is_container(row: &RowLocal) -> bool {
 
 /// The smallest scale of an affine's linear part: its smallest singular
 /// value.
-fn smallest_scale(affine: &Affine) -> f32 {
+pub(crate) fn smallest_scale(affine: &Affine) -> f32 {
     let [[a, b], [c, d]] = [affine[0], affine[1]];
     let sum = a * a + b * b + c * c + d * d;
     let det = a * d - b * c;

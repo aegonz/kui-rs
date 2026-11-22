@@ -11,9 +11,12 @@
 //! - the rows whose resolved bytes changed:
 //!   - a Scroll row with a viewport: its old and its new clip box, which
 //!     hold every pixel it and the rows below it can draw;
-//!   - a container row without one (a pan, a zoom, an opacity) whose
+//!   - a container row without one (a pan, a zoom out, an opacity) whose
 //!     groups hold more than [`HULL_ENTRIES`] entries: each group's
-//!     footprints' union under the old and the new map, two boxes a group;
+//!     footprints' union under the old and the new map, two boxes a group.
+//!     Not a zoom in: the footprints' pads are sized at the container's new
+//!     pixel, smaller in its units than the old one, so the hull under the
+//!     old map would fall short of the old picture's edge;
 //!   - any other: each of its runs (the row reverse index) under the old
 //!     and the new row. A row is skipped when viewport boxes hold its old
 //!     and its new clip box, or a hulled container above it carried it as
@@ -34,18 +37,23 @@
 //! redraw independent: no pixel is filled or drawn twice.
 //!
 //! **Full damage** instead: more than [`MOST_BOXES`] boxes, rects covering
-//! more than half the target, a box that is not finite, or a list past its
-//! reservation (the notes, the hits, the damage area), each counted.
+//! more than half the target (known as soon as a box makes them so: their
+//! area only grows), a box that is not finite, or a list past its
+//! reservation (the notes, the frame's hits, a rect's buckets, the damage
+//! area), each counted.
 //!
-//! **The redraw.** Each rect's hits ([`Layering::hits`]: every run whose
-//! footprint meets it) are sorted into painter's order, their layers
+//! **The redraw.** Every rect's hits ([`Layering::hits`]: every run whose
+//! footprint meets it) are found first, at most [`MOST_HITS`] for the
+//! frame, so a frame past them stops before any list is built. Each rect's
+//! are then sorted into painter's order, their layers
 //! renumbered densely per epoch (so a tick does not pay for the scene's
 //! layer count), and built into order lists by a second, reserved
 //! [`Lists`] into a damage area of the order ring ([`DAMAGE_AREAS`] areas of
 //! [`DAMAGE_SLOTS`] after the list regions, each tagged with the last
-//! submission that reads it). The frame's first pass loads the target and,
-//! per rect, sets its scissor, fills it with the clear colour and draws its
-//! first epoch; each later epoch's pass draws its own. The cached full
+//! submission that reads it). The frame's first pass loads the target,
+//! fills every rect with the clear colour under its scissor, then draws
+//! each rect's first epoch; each later epoch's pass, up to the last with a
+//! draw, draws its own. The cached full
 //! lists are still brought up to date on such a frame, so the next full
 //! frame finds them current.
 //!
@@ -53,6 +61,7 @@
 
 use kui_records::RowResolved;
 
+use super::layers::smallest_scale;
 use super::lists::{Item, Lists};
 use super::{Encoder, RING_REGIONS, RingWrite};
 use crate::bounds_tree::{self, Bounds};
@@ -77,8 +86,17 @@ pub(crate) const MOST_BOXES: u32 = 256;
 pub(crate) const DAMAGE_SLOTS: u32 = 1 << 16;
 /// Damage areas of the order ring, after its list regions.
 pub(crate) const DAMAGE_AREAS: usize = 3;
-/// Runs a rect's redraw finds before the frame is full damage.
+/// Runs a frame's redraw finds, over all its rects, before the frame is
+/// full damage: it bounds what a frame that then runs out wastes.
 const MOST_HITS: usize = 1 << 14;
+/// Buckets (an epoch's dense layers times the kinds, summed over the
+/// epochs) a rect's lists are reserved for; past them the frame is full
+/// damage.
+const MOST_BUCKETS: usize = 1 << 12;
+/// Epochs a frame drawn in rects may have; past them it is full damage.
+const MOST_EPOCHS: usize = 256;
+/// Draws the frame's rects' lists are reserved for.
+const MOST_ITEMS: usize = 1 << 14;
 /// A moved container whose groups hold more entries than this damages
 /// their hulls, two boxes a group, rather than each run.
 const HULL_ENTRIES: u32 = 16;
@@ -105,7 +123,8 @@ pub struct DamageStats {
     /// Frames redrawn whole.
     pub full_frames: u64,
     /// Of those, the frames whose damage passed a reservation: the store's
-    /// notes, [`MOST_BOXES`] boxes, a rect's hits, the damage area.
+    /// notes (1024 segments), 256 boxes, 64 viewport boxes, the frame's
+    /// hits (16 384 runs), a rect's buckets, the draws, the damage area.
     pub overflows: u64,
     /// Of those, the frames whose rects covered more than half the target.
     pub large: u64,
@@ -208,8 +227,10 @@ pub(crate) struct Damage {
     marks: Vec<u8>,
     entries: Vec<u32>,
     marked: Vec<u32>,
-    /// A rect's hits, a group's scratch and the groups to visit.
+    /// Every rect's hits, back to back, and each rect's as a range of
+    /// them; a group's scratch and the groups to visit.
     hits: Vec<u32>,
+    rect_hits: Vec<(u32, u32)>,
     found: Vec<u32>,
     stack: Vec<u32>,
     /// A rect's runs in painter's order, with barriers between epochs, and
@@ -240,8 +261,8 @@ pub(crate) struct Damage {
 impl Damage {
     /// Damage for `max_rows` rows, reserved.
     pub(crate) fn new(max_rows: usize) -> Self {
-        let mut lists = Lists::default();
-        lists.reserve(DAMAGE_SLOTS);
+        let entries = MOST_HITS + MOST_EPOCHS;
+        let lists = Lists::without_spans(DAMAGE_SLOTS, MOST_EPOCHS, entries, MOST_BUCKETS);
         Self {
             rects: Rects::new(DEFAULT_RECTS),
             boxes: 0,
@@ -251,15 +272,17 @@ impl Damage {
             entries: vec![0; max_rows],
             marked: Vec::with_capacity(max_rows),
             hits: Vec::with_capacity(MOST_HITS),
+            rect_hits: Vec::with_capacity(MOST_RECTS),
             found: Vec::with_capacity(MOST_HITS),
             stack: Vec::with_capacity(MOST_HITS),
-            painter: Vec::with_capacity(MOST_HITS),
-            layer: Vec::with_capacity(MOST_HITS),
-            max_layer: Vec::with_capacity(256),
+            // A rect's hits and a barrier per epoch.
+            painter: Vec::with_capacity(entries),
+            layer: Vec::with_capacity(entries),
+            max_layer: Vec::with_capacity(MOST_EPOCHS),
             distinct: Vec::with_capacity(MOST_HITS),
             lists,
             order: Vec::with_capacity(DAMAGE_SLOTS as usize),
-            items: Vec::with_capacity(4096),
+            items: Vec::with_capacity(MOST_ITEMS),
             rect_items: Vec::with_capacity(MOST_RECTS),
             cursor: Vec::with_capacity(MOST_RECTS),
             room: DAMAGE_SLOTS,
@@ -300,7 +323,8 @@ impl Damage {
     }
 
     /// Take device box `b`, already cut to its clip: its pixels join the
-    /// rects.
+    /// rects. Full damage as soon as the rects cover more than half the
+    /// target: joining only grows them.
     fn take(&mut self, b: &Bounds) -> Result<(), Full> {
         if !b.iter().all(|v| v.is_finite()) {
             return Err(Full::Unbounded);
@@ -311,6 +335,9 @@ impl Damage {
                 return Err(Full::Overflow);
             }
             self.rects.add(rect);
+            if self.large() {
+                return Err(Full::Large);
+            }
         }
         Ok(())
     }
@@ -486,16 +513,21 @@ impl Encoder {
                 }
             }
             for at in 0..damage.marked.len() {
-                let row = damage.marked[at] as usize;
-                if damage.entries[row] > HULL_ENTRIES {
-                    damage.marks[row] = 2;
+                let row = damage.marked[at];
+                // Not zoomed in: its footprints' pads, sized at its pixel
+                // now, reach as far as they did under the old map.
+                let kept = smallest_scale(&rows.now(row).affine)
+                    <= smallest_scale(&rows.before(row).affine);
+                if damage.entries[row as usize] > HULL_ENTRIES && kept {
+                    damage.marks[row as usize] = 2;
                 }
             }
             for (container, _, total) in layering.group_hulls() {
                 if damage.marks.get(container as usize) == Some(&2)
                     && !bounds_tree::is_empty(&total)
                 {
-                    // The footprints hold their pads already.
+                    // The footprints hold their pads already, at a pixel no
+                    // smaller than the old one.
                     damage.run(&total, 0.0, rows.before(container))?;
                     damage.run(&total, 0.0, rows.now(container))?;
                 }
@@ -543,20 +575,26 @@ impl Encoder {
             && damage.viewed(&rows.now(row).clip_box)
     }
 
-    /// Each damaged rect's redraw: its hits sorted into painter's order,
-    /// their layers renumbered densely per epoch, and built into the
-    /// damage lists. Full damage when a rect's hits or the damage area
-    /// run out.
+    /// Each damaged rect's redraw: every rect's hits found first (at most
+    /// [`MOST_HITS`] for the frame), then each rect's sorted into painter's
+    /// order, their layers renumbered densely per epoch, and built into
+    /// the damage lists. Full damage when the frame's hits, a rect's
+    /// buckets, the draws or the damage area run out.
     pub(crate) fn damage_lists(&mut self, painter: &[PRun], rows: &Rows) -> Result<(), Full> {
         let epochs = self.layering.epochs();
         let damage = &mut self.damage;
+        if epochs > MOST_EPOCHS {
+            return Err(Full::Overflow);
+        }
         damage.order.clear();
         damage.items.clear();
         damage.rect_items.clear();
+        damage.hits.clear();
+        damage.rect_hits.clear();
         for at in 0..damage.rects.rects.len() {
             let [x0, y0, x1, y1] = damage.rects.rects[at];
             let rect = [x0 as f32, y0 as f32, x1 as f32, y1 as f32];
-            damage.hits.clear();
+            let start = damage.hits.len();
             if !self.layering.hits(
                 &rect,
                 rows,
@@ -566,17 +604,24 @@ impl Encoder {
             ) {
                 return Err(Full::Overflow);
             }
-            damage.hits.sort_unstable();
+            damage.hits[start..].sort_unstable();
+            damage
+                .rect_hits
+                .push((start as u32, damage.hits.len() as u32));
+        }
+        let layers = &self.layering.layer;
+        for at in 0..damage.rect_hits.len() {
+            let (start, end) = damage.rect_hits[at];
+            let hits = &damage.hits[start as usize..end as usize];
             damage.painter.clear();
             damage.layer.clear();
             damage.max_layer.clear();
-            let layers = &self.layering.layer;
             // The epoch the rect's painter list is in: each epoch before a
             // hit's ends with a barrier, an epoch with no hits (its highest
             // layer 0) as one with them.
             let (mut from, mut open) = (0, 0u32);
-            while from < damage.hits.len() {
-                let epoch = self.layering.epoch_of(damage.hits[from]);
+            while from < hits.len() {
+                let epoch = self.layering.epoch_of(hits[from]);
                 while open < epoch {
                     if damage.max_layer.len() as u32 == open {
                         damage.max_layer.push(0);
@@ -589,16 +634,16 @@ impl Encoder {
                     open += 1;
                 }
                 let mut to = from + 1;
-                while to < damage.hits.len() && self.layering.epoch_of(damage.hits[to]) == epoch {
+                while to < hits.len() && self.layering.epoch_of(hits[to]) == epoch {
                     to += 1;
                 }
                 damage.distinct.clear();
                 damage
                     .distinct
-                    .extend(damage.hits[from..to].iter().map(|&p| layers[p as usize]));
+                    .extend(hits[from..to].iter().map(|&p| layers[p as usize]));
                 damage.distinct.sort_unstable();
                 damage.distinct.dedup();
-                for &p in &damage.hits[from..to] {
+                for &p in &hits[from..to] {
                     let dense = damage
                         .distinct
                         .binary_search(&layers[p as usize])
@@ -612,6 +657,9 @@ impl Encoder {
             while damage.max_layer.len() < epochs {
                 damage.max_layer.push(0);
             }
+            if Lists::buckets(&damage.max_layer) > MOST_BUCKETS {
+                return Err(Full::Overflow);
+            }
             let room = damage.room - damage.order.len() as u32;
             damage
                 .lists
@@ -624,6 +672,9 @@ impl Encoder {
                     false,
                 )
                 .map_err(|_| Full::Overflow)?;
+            if damage.items.len() + damage.lists.items.len() > damage.items.capacity() {
+                return Err(Full::Overflow);
+            }
             let offset = damage.order.len() as u32;
             damage.order.extend_from_slice(&damage.lists.order);
             let start = damage.items.len() as u32;
@@ -690,9 +741,11 @@ impl Encoder {
     }
 
     /// Encode the damaged frame's passes into `view` for the submission
-    /// `open`: one a epoch, loading the target; in the first, each rect's
-    /// scissor, its fill and its first epoch's draws; in each later one,
-    /// each rect's draws of that epoch. Fills count as draws.
+    /// `open`: one an epoch up to the last any rect draws in, loading the
+    /// target; in the first, every rect's fill with the clear colour under
+    /// its scissor (the rects are disjoint, so the fills go first, under one
+    /// bind), then each rect's first epoch's draws; in each later one, each
+    /// rect's draws of that epoch. Fills count as draws.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_damage(
         &mut self,
@@ -704,11 +757,24 @@ impl Encoder {
         open: u64,
     ) -> super::Recorded {
         let base = self.damage_base(self.damage.area);
-        let passes = self.layering.epochs();
         let damage = &mut self.damage;
         if !damage.order.is_empty() {
             damage.tags[damage.area] = open;
         }
+        // The last epoch with a draw: each barrier item before a rect's last
+        // draw starts a later one.
+        let mut last = 0;
+        for &(start, end) in &damage.rect_items {
+            let items = &damage.items[start as usize..end as usize];
+            if let Some(at) = items.iter().rposition(|item| item.slot != BARRIER) {
+                let epoch = items[..at]
+                    .iter()
+                    .filter(|item| item.slot == BARRIER)
+                    .count();
+                last = last.max(epoch);
+            }
+        }
+        let passes = last + 1;
         damage.cursor.clear();
         damage
             .cursor
@@ -753,6 +819,17 @@ impl Encoder {
                 },
             );
             let mut bound = None;
+            if index == 0 {
+                for (at, rect) in damage.rects.rects.iter().enumerate() {
+                    pass.scissor(*rect);
+                    if at == 0 {
+                        pass.bind(&kinds.fill, group);
+                    }
+                    pass.fill();
+                    recorded.draws += 1;
+                }
+                bound = Some(super::FILL_KEY);
+            }
             for (rect, &(_, end)) in damage.rect_items.iter().enumerate() {
                 let from = damage.cursor[rect] as usize;
                 let end = end as usize;
@@ -761,15 +838,10 @@ impl Encoder {
                     .position(|item| item.slot == BARRIER)
                     .map_or(end, |at| from + at);
                 damage.cursor[rect] = if to < end { to as u32 + 1 } else { end as u32 };
-                if index > 0 && from == to {
+                if from == to {
                     continue;
                 }
                 pass.scissor(damage.rects.rects[rect]);
-                if index == 0 {
-                    pass.fill(&kinds.fill, group);
-                    bound = Some(super::FILL_KEY);
-                    recorded.draws += 1;
-                }
                 super::draw_items(
                     &mut pass,
                     &damage.items[from..to],

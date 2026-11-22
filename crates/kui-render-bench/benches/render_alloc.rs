@@ -6,7 +6,9 @@
 //! `render/lines_grid/<backend>/{own,wgpu}` (50,000 chart-grid lines),
 //! both ticking: 100 single-record rewrites a frame, and the same two
 //! drawn with `render` (only what changed since the last picture),
-//! `render/{rrect_dense,lines_grid}_damaged/<backend>/{own,wgpu}`;
+//! `render/{rrect_dense,lines_grid}_damaged/<backend>/{own,wgpu}`, and the
+//! 2,000-row list recolouring one row on screen a frame with `render`, every
+//! frame drawn in its damage rect, `render/list_2k_damaged_row/<backend>/{own,wgpu}`;
 //! `render/list_2k_<phase>/<backend>/{own,wgpu}`, the 2,000-row list
 //! scene's phases (`first`, `full_theme`, `full_scroll`, `resize`,
 //! `tick`, `move`, `move_flat`, `reshape`); and
@@ -181,6 +183,10 @@ fn render_alloc(c: &mut Criterion) {
             let id = format!("{family}_damaged/{BACKEND}/{name}");
             row(&mut group, &id, grid, Phase::Tick, region, true);
         }
+    }
+    for (region, name) in REGIONS {
+        let id = format!("list_2k_damaged_row/{BACKEND}/{name}");
+        row(&mut group, &id, list, Phase::TickRow, region, true);
     }
     group.finish();
 }

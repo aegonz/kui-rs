@@ -167,6 +167,8 @@ pub(crate) struct Lists {
     pub(crate) dirty: Vec<(u32, u32)>,
     /// A grow's moved entries: each with its new first slot and capacity.
     chain: Vec<(u32, u32, u32)>,
+    /// Never built with spans (the damage lists): no room is made for them.
+    no_spans: bool,
 }
 
 /// What a walk over the painter list reads: the direct units, each epoch's
@@ -363,7 +365,9 @@ impl Lists {
         room(&mut self.live, subs);
         room(&mut self.filled, subs);
         room(&mut self.sub_slot, subs);
-        room(&mut self.spans, painter.len());
+        if !self.no_spans {
+            room(&mut self.spans, painter.len());
+        }
     }
 
     /// Each sub-list's place, then the ordered entries' records scattered
@@ -873,6 +877,49 @@ impl Lists {
     pub(crate) fn reserve(&mut self, capacity: u32) {
         self.order.reserve(capacity as usize);
         self.owner.reserve(capacity as usize);
+    }
+
+    /// Lists never built with spans, every scratch reserved for builds of
+    /// at most `slots` instances, `epochs` epochs, `entries` painter
+    /// entries and `buckets` buckets ([`Self::buckets`]): such a build
+    /// never grows them. The damage lists.
+    pub(crate) fn without_spans(slots: u32, epochs: usize, entries: usize, buckets: usize) -> Self {
+        let mut lists = Self {
+            no_spans: true,
+            ..Self::default()
+        };
+        lists.order.reserve(slots as usize);
+        lists.epoch_base.reserve(epochs);
+        lists.units.reserve(entries);
+        lists.by_bucket.reserve(entries);
+        // A bucket's sub-lists are one more than its units.
+        let subs = buckets + entries;
+        for scratch in [
+            &mut lists.unit_count,
+            &mut lists.sub_base,
+            &mut lists.passed,
+        ] {
+            scratch.reserve(buckets);
+        }
+        for scratch in [
+            &mut lists.counts,
+            &mut lists.offsets,
+            &mut lists.ends,
+            &mut lists.live,
+            &mut lists.filled,
+        ] {
+            scratch.reserve(subs);
+        }
+        lists.sub_slot.reserve(subs);
+        // A draw per sub-list and per unit, and a barrier per epoch.
+        lists.items.reserve(subs + entries + epochs);
+        lists
+    }
+
+    /// The buckets a build over epochs whose highest layers are
+    /// `max_layer` takes: per epoch, its layers times the kinds.
+    pub(crate) fn buckets(max_layer: &[u32]) -> usize {
+        max_layer.iter().map(|&top| top as usize + 1).sum::<usize>() * S
     }
 
     /// Reserve the spans for `entries` painter entries and the rewritten

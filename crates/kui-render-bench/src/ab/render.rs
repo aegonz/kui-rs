@@ -10,7 +10,10 @@
 //! crosshair and reshaping one row (layered from what changed), and the
 //! same list with flush rows resizing (its exact runs layered
 //! apart); then the two grid ticks again, drawn with `render` (only what
-//! changed since the last picture) where the others use `render_full`.
+//! changed since the last picture) where the others use `render_full`,
+//! and the list recolouring one row on screen a frame with `render`, whose
+//! every frame is drawn in its damaged rects (the grid ticks' mostly are
+//! not: their 100 scattered rewrites cover most of the target).
 //!
 //! The grid workloads moved here from kui-ab with their names, frame counts
 //! and readings, so they outlive the old core. The host's and the state
@@ -35,7 +38,7 @@ const FRAMES: u64 = 240;
 
 /// The workloads: a name, its scene, the phase each frame runs, and
 /// whether its frames are drawn with `render` (damaged) or `render_full`.
-const RUNS: [(&str, MakeGrid, Phase, bool); 10] = [
+const RUNS: [(&str, MakeGrid, Phase, bool); 11] = [
     (
         "render/rrect_tick",
         || Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded)),
@@ -94,6 +97,12 @@ const RUNS: [(&str, MakeGrid, Phase, bool); 10] = [
         "render/lines_damaged_tick",
         || Box::new(LineGrid::new()),
         Phase::Tick,
+        true,
+    ),
+    (
+        "render/list_2k_damaged_row",
+        || Box::new(ListScene::new(ListSize::Rows2k)),
+        Phase::TickRow,
         true,
     ),
 ];
@@ -216,7 +225,8 @@ mod tests {
                 "render/list_2k_reshape",
                 "render/list_flush_2k_resize",
                 "render/rrect_damaged_tick",
-                "render/lines_damaged_tick"
+                "render/lines_damaged_tick",
+                "render/list_2k_damaged_row"
             ]
         );
         assert!(TOOL.advisory.is_empty());
