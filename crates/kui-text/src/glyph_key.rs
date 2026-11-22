@@ -3,7 +3,7 @@
 //!
 //! Paint turns a shape into glyph records: each glyph's key (which atlas
 //! slot it draws from) and its whole-pixel position relative to the
-//! text's top-left ([`crate::PositionedGlyph::locate`]). A raster thread
+//! text's top-left ([`crate::GlyphRun::located`]). A raster thread
 //! turns a key back into pixels ([`crate::GlyphRasterizer::rasterize_key`],
 //! with the face [`crate::RasterFonts::for_key`] finds). Neither side
 //! names a cosmic-text type.
