@@ -24,8 +24,9 @@
 //! - **`unsafe`** is denied crate-wide; only the mapped-upload module
 //!   allows it, each block with its safety argument.
 //!
-//! The crate depends on no framework crate (`crates/kui`) and no text crate
-//! (checked by `kui-test`'s `leaf_crate_dependencies`).
+//! The crate reaches no KUI crate but `kui-records` and `kui-types`: not the
+//! core, the host or the text crate, and not winit (checked by kui-core's
+//! `tests/dependency_gate.rs`).
 
 #![deny(unsafe_code)]
 

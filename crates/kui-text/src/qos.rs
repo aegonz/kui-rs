@@ -3,7 +3,7 @@
 //! work a frame waits on runs at user-initiated QoS.
 //!
 //! The workspace's QoS calls live in `kui_frame::qos`, but kui-text is a
-//! leaf crate and may not depend on kui-frame (`leaf_crate_dependencies`),
+//! leaf crate and may not depend on kui-frame (kui-core's `dependency_gate`),
 //! so the one class this crate's thread needs is set here with the same
 //! platform call, `pthread_set_qos_class_self_np`. macOS applies it to the
 //! calling thread only. Elsewhere both calls do nothing.

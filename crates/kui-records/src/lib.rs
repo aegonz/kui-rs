@@ -15,9 +15,10 @@
 //! palette writes. Each run carries its row and footprint, so the drawing
 //! thread never scans records. A reused delta allocates nothing.
 //!
-//! The crate depends on no GPU, window or framework crate (checked by
-//! `kui-test`'s `leaf_crate_dependencies` test), so paint code can write
-//! records without pulling in wgpu. Each GPU-visible struct's WGSL
+//! The crate depends on no GPU, window or framework crate, so paint code
+//! can write records without pulling in wgpu. kui-core's
+//! `tests/dependency_gate.rs` checks this and holds its direct dependencies
+//! to `bytemuck` and `kui-types`. Each GPU-visible struct's WGSL
 //! declaration is exported from [`wgsl`], and the `records_match_wgsl` test
 //! holds the Rust and WGSL layouts equal member by member.
 
