@@ -475,7 +475,6 @@ impl Present for HeadlessSurface {
             drawable_id: Some(drawable_id),
             gpu_cost: GpuCostSample::Unmeasured,
             gpu_newest: None,
-            gpu_done: crate::graphics::GpuDone::EMPTY,
         })
     }
 
@@ -485,6 +484,10 @@ impl Present for HeadlessSurface {
 
     fn frame_latency(&self) -> u32 {
         1
+    }
+
+    fn gpu_done(&self) -> &[crate::graphics::FrameGpuCost] {
+        &[]
     }
 
     fn drain_presented(&mut self, mut each: impl FnMut(DrawablePresented)) {

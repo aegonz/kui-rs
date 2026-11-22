@@ -160,8 +160,9 @@ pub struct FrameRecord {
     /// no bars.
     pub burst_frame: Option<u32>,
     /// The pacer's plan (kui-host's paced window loop): the refresh it
-    /// targets, its present call and the reserve m it was called with. For
-    /// a frame moved on its acquire, the moved plan.
+    /// targets, its present call and the call lead it was called with (m,
+    /// or on the GPU-end plan E + g_hat). For a frame moved on its acquire,
+    /// the moved plan.
     pub pace_target_ns: Option<u64>,
     /// See `pace_target_ns`.
     pub pace_call_ns: Option<u64>,

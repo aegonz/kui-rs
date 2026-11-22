@@ -119,7 +119,8 @@ use kui_host::event::{
     QueueWaker, WindowEvent as HostEvent, WindowEventTx, WindowGeometry, create_window_channel,
 };
 use kui_host::graphics::{
-    DeviceAccess, DrawablePresented, Presentation, SurfaceFrame, SurfaceOptions, WindowSurface,
+    DeviceAccess, DrawablePresented, FrameGpuCost, Presentation, SurfaceFrame, SurfaceOptions,
+    WindowSurface,
 };
 use kui_host::input::InputEvent;
 use kui_host::window::WindowPresentation;
@@ -390,6 +391,10 @@ impl Present for ArmSurface {
 
     fn frame_latency(&self) -> u32 {
         Present::frame_latency(&self.surface)
+    }
+
+    fn gpu_done(&self) -> &[FrameGpuCost] {
+        Present::gpu_done(&self.surface)
     }
 
     fn drain_presented(&mut self, each: impl FnMut(DrawablePresented)) {
@@ -1565,7 +1570,9 @@ impl FirstLight {
             .unwrap_or_default()
     }
 
-    /// The pacer's counts and state at the loop's end.
+    /// The pacer's counts and state at the loop's end; `m_ns` is the
+    /// reserve it schedules with, E on the GPU-end plan (kui-host's
+    /// `PaceNote::reserve_ns`).
     fn pacer_json(&self) -> serde_json::Value {
         let Some(note) = self.pace else {
             return serde_json::Value::Null;

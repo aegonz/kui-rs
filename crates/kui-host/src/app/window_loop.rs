@@ -56,8 +56,8 @@
 //! then at most [`kui_frame::PACE_MAX_SPIN`] of spin). Each presented
 //! reading of a frame feeds the pacer, which learns the refresh grid, the
 //! floor and its margin E from them (ADR-050: each frame is called E plus
-//! its predicted GPU time before its target; each present hands the pacer
-//! the G-times its GPU sentinel poll found done, [`Presentation::gpu_done`]),
+//! its predicted GPU time before its target; each paced present hands the
+//! pacer the G-times its GPU sentinel poll found done, [`Present::gpu_done`]),
 //! and the core may read the pacer after
 //! each ([`UiCore::paced`]); the slot path's display depth and reserve are
 //! not fed. The link runs while a frame is due or waits for its timed read
@@ -99,8 +99,8 @@ use kui_frame::{
 use super::rest_drawables::RestDrawables;
 use super::wake::{WakeReason, WakeSlot};
 use crate::event::{CoalescedWindowEventDrain, TryRecvError, WindowEvent, WindowEventRx};
-use crate::graphics::GpuCostSample;
 use crate::graphics::surface::{DrawablePresented, Presentation, SurfaceFrame, WindowSurface};
+use crate::graphics::{FrameGpuCost, GpuCostSample};
 use crate::input::InputEvent;
 use crate::window::WindowPresentation;
 
@@ -200,7 +200,10 @@ pub struct PaceNote {
     pub counts: PaceCounts,
     /// The floor, in refreshes after target.
     pub floor: Option<i64>,
-    /// The reserve m it schedules with, ns.
+    /// The reserve it schedules with, ns: m on the call-lead plans; on the
+    /// GPU-end plan E (ADR-050), the call lead less the predicted G-time,
+    /// which reads [`kui_frame::PACED_RESERVE_START`] until the key's first
+    /// warm frame anchors it. The ceiling before the phase is learned.
     pub reserve_ns: Option<i64>,
     /// The presented grid's period and the gaps it learned it from.
     pub grid_period_ns: u64,
@@ -263,6 +266,10 @@ pub trait Present: Send + 'static {
     /// The swapchain's frame latency.
     fn frame_latency(&self) -> u32;
 
+    /// Every frame whose GPU sentinel the last present found finished,
+    /// oldest first, with its GPU time; empty where nothing is measured.
+    fn gpu_done(&self) -> &[FrameGpuCost];
+
     /// Hand each presented reading that arrived to `each`.
     fn drain_presented(&mut self, each: impl FnMut(DrawablePresented));
 }
@@ -298,6 +305,10 @@ impl Present for WindowSurface {
 
     fn frame_latency(&self) -> u32 {
         Self::frame_latency(self)
+    }
+
+    fn gpu_done(&self) -> &[FrameGpuCost] {
+        Self::gpu_done(self)
     }
 
     fn drain_presented(&mut self, each: impl FnMut(DrawablePresented)) {
@@ -960,7 +971,7 @@ where
         // Each earlier frame whose GPU sentinel this present found done: the
         // pacer plans the next frame from their G-times (ADR-050).
         if self.paced() {
-            for done in presentation.gpu_done.costs() {
+            for done in self.presenter.gpu_done() {
                 let gpu_ns = u64::try_from(done.cost.as_nanos()).unwrap_or(u64::MAX);
                 self.pacer.on_gpu_time(done.frame_id, gpu_ns);
             }
@@ -1588,7 +1599,7 @@ mod tests {
     use super::*;
     use crate::app::stub_core::StubCore;
     use crate::event::{WindowEventTx, create_window_channel};
-    use crate::graphics::{FrameGpuCost, GpuCostSample, GpuDone};
+    use crate::graphics::{GpuCostSample, GpuDone};
     use crate::input::EventTimestamp;
 
     const PERIOD: Duration = Duration::from_micros(8_333);
@@ -1669,6 +1680,8 @@ mod tests {
         calls: Vec<Option<Instant>>,
         drawables: Vec<u32>,
         gpu_done: GpuDone,
+        /// What the last present's poll found done.
+        gpu_done_now: GpuDone,
     }
 
     impl Present for FakePresenter {
@@ -1692,6 +1705,7 @@ mod tests {
             encode: impl FnOnce(&mut ()),
         ) -> Result<Presentation, SlotOutcome> {
             encode(&mut ());
+            self.gpu_done_now = std::mem::take(&mut self.gpu_done);
             let submitted = self.clock.now();
             let mut ready = submitted;
             if let Some(call) = call_at {
@@ -1714,7 +1728,6 @@ mod tests {
                 drawable_id: Some(drawable_id),
                 gpu_cost: GpuCostSample::Unmeasured,
                 gpu_newest: None,
-                gpu_done: std::mem::take(&mut self.gpu_done),
             })
         }
 
@@ -1730,6 +1743,10 @@ mod tests {
 
         fn frame_latency(&self) -> u32 {
             1
+        }
+
+        fn gpu_done(&self) -> &[FrameGpuCost] {
+            self.gpu_done_now.costs()
         }
 
         fn drain_presented(&mut self, mut each: impl FnMut(DrawablePresented)) {
@@ -1789,6 +1806,7 @@ mod tests {
                         calls: Vec::new(),
                         drawables: Vec::new(),
                         gpu_done: GpuDone::EMPTY,
+                        gpu_done_now: GpuDone::EMPTY,
                     },
                     wake: Arc::clone(&wake),
                     events: events_rx,
@@ -2242,6 +2260,15 @@ mod tests {
             .expect("queued");
         rig.settle();
         assert_eq!(rig.window_loop.presenter.drawables, [2, 3], "at once");
+        let path = |rig: &Rig| {
+            rig.window_loop
+                .pacer
+                .reserve()
+                .report()
+                .current
+                .map(|key| key.path.full_screen)
+        };
+        assert_eq!(path(&rig), Some(true), "the pacer's key is full screen's");
         for _ in 0..3 {
             paced_frames(&mut rig, 0, 12);
             rig.clock.advance(REST_GAP);
@@ -2260,6 +2287,33 @@ mod tests {
             [2, 3, 2],
             "back at once"
         );
+        assert_eq!(path(&rig), Some(false), "and the desktop's");
+    }
+
+    /// The measurement arms reach the pacer as named: the call-lead plan
+    /// with m held at 1.2 ms calls every paced frame 1.2 ms before its
+    /// target and plans no E. The default, the GPU-end plan with no G-time
+    /// known, holds its frames (the positive control).
+    #[test]
+    fn the_pace_arms_reach_the_pacer() {
+        let mut rig = Rig::with(false, Some(DELL), |window_loop| {
+            window_loop.with_pace_arms(PacePlan::Call, Some(1_200_000))
+        });
+        rig.settle();
+        let paces: Vec<PaceStart> = (1..=6_u8).map(|x| rig.paced_frame(f32::from(x))).collect();
+        assert_eq!(rig.window_loop.pacer.plan(), PacePlan::Call);
+        assert!(
+            paces
+                .iter()
+                .all(|pace| pace.reserve_ns == 1_200_000 && pace.margin_ns.is_none()),
+            "{paces:?}"
+        );
+
+        let mut control = Rig::paced(DELL);
+        control.settle();
+        let pace = control.paced_frame(1.0);
+        assert_eq!(control.window_loop.pacer.plan(), PacePlan::GpuEnd);
+        assert!(pace.lead_held && pace.reserve_ns != 1_200_000, "{pace:?}");
     }
 
     /// A full-screen window on the DELL keeps its three (F-166: on the

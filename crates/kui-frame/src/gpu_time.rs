@@ -12,6 +12,9 @@
 //! with q the 0.9 quantile ([`GPU_QUANTILE_PERMILLE`]), once at least
 //! [`GPU_KNOWN_MIN`] times are known; before that there is none, and the
 //! pacer plans the frame at its key's start (a cold frame).
+//! The evidence is PACE-4's window runs (in the orchestrator's audits,
+//! `first-light/pace4`: plan 2's `runs-arms` and `runs-arms-2`, plan 3's
+//! `runs-plan3`), read offline by `f165-proof.md`.
 //! - **The quantile** is the base the offline proof read (f165-proof.md
 //!   section 2): its error, the frame's G-time less the prediction, had a
 //!   p99 of 172, 94 and 116 us on plan 2's panel, DELL and LG frames.
@@ -143,6 +146,12 @@ impl GpuTimes {
     /// The predicted G-time of the next frame, ns: see the module docs.
     /// `None` while fewer than [`GPU_KNOWN_MIN`] are known.
     pub fn predict_ns(&self) -> Option<u64> {
+        self.predict().map(|prediction| prediction.predicted_ns)
+    }
+
+    /// The prediction and the median it is at least ([`GpuPrediction`]);
+    /// `None` while fewer than [`GPU_KNOWN_MIN`] are known.
+    pub fn predict(&self) -> Option<GpuPrediction> {
         if self.len < GPU_KNOWN_MIN {
             return None;
         }
@@ -160,8 +169,23 @@ impl GpuTimes {
         rise[..rise_n].copy_from_slice(&times[n - rise_n..n]);
         let median = order_statistic(&mut rise[..rise_n], 500);
         let quantile = order_statistic(&mut times[..n], GPU_QUANTILE_PERMILLE);
-        Some(quantile.min(cap).max(median))
+        Some(GpuPrediction {
+            predicted_ns: quantile.min(cap).max(median),
+            recent_median_ns: median,
+        })
     }
+}
+
+/// The next frame's predicted G-time, with the median of the newest
+/// [`GPU_RISE_FRAMES`] that it is at least.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuPrediction {
+    /// g_hat, ns (see the module docs).
+    pub predicted_ns: u64,
+    /// The median of the newest [`GPU_RISE_FRAMES`] G-times, ns: what an
+    /// end-lead key anchors E from (two slow frames among the first eight
+    /// to sixteen move it not at all, where they set the 0.9 quantile).
+    pub recent_median_ns: u64,
 }
 
 /// The `permille` quantile of `values` by the nearest rank,
@@ -255,6 +279,25 @@ mod tests {
 
     /// The median and the count since a clear, which the one-sided plan's
     /// baseline waits for.
+    /// The prediction carries the median of the newest eight beside g_hat:
+    /// two slow frames among the first eight raise the 0.9 quantile, not the
+    /// median.
+    #[test]
+    fn the_prediction_carries_the_recent_median() {
+        let mut times = GpuTimes::new();
+        for gpu in [4_000, 4_000, 1_400, 1_400, 1_400, 1_400, 1_400, 1_400] {
+            times.push(gpu);
+        }
+        assert_eq!(
+            times.predict(),
+            Some(GpuPrediction {
+                predicted_ns: 4_000,
+                recent_median_ns: 1_400,
+            })
+        );
+        assert_eq!(times.predict_ns(), Some(4_000));
+    }
+
     #[test]
     fn the_median_and_the_count_since_a_clear() {
         let mut ring = GpuTimes::new();
