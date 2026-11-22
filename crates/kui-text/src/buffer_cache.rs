@@ -160,6 +160,8 @@ pub struct ShapedText {
     pub(crate) first_baseline: Option<f32>,
     /// Y offset of the last displayed baseline (capped at `max_lines`).
     pub(crate) last_baseline: Option<f32>,
+    /// How many of `glyph_runs` are displayed: at most `max_lines`.
+    pub(crate) displayed: u32,
     /// What the shaped-text cache needs to share this shape across widths.
     pub(crate) fit: FitInfo,
 }
@@ -251,11 +253,18 @@ impl ShapedText {
             truncated: buffer.truncated(),
             line_count: u32::try_from(glyph_runs.len()).unwrap_or(u32::MAX),
         };
+        // The runs `last_baseline` counts: the first `max_lines`, or all
+        // of them when it is 0.
+        let displayed = match buffer.max_lines() {
+            0 => fit.line_count,
+            cap => cap.min(fit.line_count),
+        };
         Self {
             glyph_runs,
             size: buffer.size(),
             first_baseline: buffer.first_baseline(),
             last_baseline: buffer.last_baseline(),
+            displayed,
             fit,
         }
     }
@@ -340,21 +349,13 @@ impl ShapedText {
         &self.glyph_runs
     }
 
-    /// The glyph runs that are shown: those down to the last displayed
-    /// baseline ([`Self::last_baseline`], capped at the style's `max_lines`).
-    /// Text wrapped past `max_lines` keeps its other runs in
-    /// [`Self::glyph_runs`], outside the shape's size.
+    /// The glyph runs that are shown: the first `max_lines` of them (all
+    /// when the style's `max_lines` is 0), down to
+    /// [`Self::last_baseline`]. Text wrapped past `max_lines` keeps its
+    /// other runs in [`Self::glyph_runs`], outside the shape's size.
     #[must_use]
     pub fn displayed_runs(&self) -> &[GlyphRun] {
-        let Some(last) = self.last_baseline else {
-            return &[];
-        };
-        let shown = self
-            .glyph_runs
-            .iter()
-            .take_while(|run| run.line_y <= last)
-            .count();
-        &self.glyph_runs[..shown]
+        &self.glyph_runs[..self.displayed as usize]
     }
 
     /// The laid-out size, letter spacing included.
@@ -660,6 +661,7 @@ mod tests {
             size: Size::new(0.0, 0.0),
             first_baseline: None,
             last_baseline: None,
+            displayed: 0,
             fit: FitInfo::default(),
         };
         assert!(empty.is_empty());
@@ -672,6 +674,7 @@ mod tests {
             size: Size::new(0.0, 20.0),
             first_baseline: None,
             last_baseline: None,
+            displayed: 0,
             fit: FitInfo::default(),
         };
         assert!(empty_runs.is_empty());
@@ -694,6 +697,7 @@ mod tests {
             size: Size::new(10.0, 20.0),
             first_baseline: None,
             last_baseline: None,
+            displayed: 0,
             fit: FitInfo::default(),
         };
         assert!(!non_empty.is_empty());

@@ -1,13 +1,12 @@
 //! What names one rastered glyph outside this crate: [`GlyphKey`], the
 //! owned form of cosmic-text's glyph cache key.
 //!
-//! The new core's paint turns a shape into glyph records: each glyph's
-//! key (which atlas slot it draws from) and its whole-pixel position
-//! relative to the text's top-left ([`crate::PositionedGlyph::locate`]).
-//! A raster thread turns a key back into pixels
-//! ([`crate::GlyphRasterizer::rasterize_key`], with the face
-//! [`crate::RasterFonts::for_key`] finds). Neither side names a
-//! cosmic-text type.
+//! Paint turns a shape into glyph records: each glyph's key (which atlas
+//! slot it draws from) and its whole-pixel position relative to the
+//! text's top-left ([`crate::PositionedGlyph::locate`]). A raster thread
+//! turns a key back into pixels ([`crate::GlyphRasterizer::rasterize_key`],
+//! with the face [`crate::RasterFonts::for_key`] finds). Neither side
+//! names a cosmic-text type.
 
 use cosmic_text::CacheKey;
 
@@ -16,10 +15,10 @@ use crate::FaceKey;
 /// One glyph as the raster cache and an atlas slot know it.
 ///
 /// It names the face, the glyph id, the pixel size, the subpixel bins and
-/// the raster flags (synthesized italic, hinting). Equal keys raster to
-/// equal pixels. Its fields are private: compare, hash and order it, and read its face
-/// ([`Self::face`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// the raster flags (synthesized italic, hinting, pixel font). Equal keys
+/// raster to equal pixels. Its fields are private: compare and hash it,
+/// and read its face, glyph id and size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GlyphKey(CacheKey);
 
 impl GlyphKey {
