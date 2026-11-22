@@ -19,9 +19,12 @@
 //!    planned again and woken late again is planned from the wake and
 //!    starts at once, so a stalled host loses no frame and skips nothing.
 //! 2. **The presented grid** ([`PresentedGrid`]). T and the refreshes are
-//!    learned from presented times, never from link timestamps (the 165 Hz
-//!    DELL's are not a refresh grid). A display move or a rate change
-//!    ([`Pacer::follow`]) resets all of it.
+//!    learned from presented times, never from link timestamps: a presented
+//!    time is when the frame reached the glass, the compositor's depth
+//!    included, and a link timestamp is only when the link fired. Under
+//!    vsync even the 165 Hz DELL's link gaps sit on its period (session 7),
+//!    but a gap's length says nothing of its phase against the glass. A
+//!    display move or a rate change ([`Pacer::follow`]) resets all of it.
 //! 3. **Every unread frame** is tracked in a ring of [`UNREAD_SLOTS`]: each
 //!    reading, the older ones too, reaches the grid, the floor and the skip
 //!    judge, and the reserve unless it was queued behind a late frame.
