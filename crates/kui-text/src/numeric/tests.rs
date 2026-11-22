@@ -227,7 +227,7 @@ fn each_kind_of_rule_rejects_the_characters_it_can_change() {
     let plain_style = numeric_style(Face::A.family());
     // The rule, the characters the walk rejects, a string the rule acts
     // on, and whether the shaper then differs from face (a).
-    let rules: [(Rule, &[u8], &str, bool); 8] = [
+    let rules: [(Rule, &[u8], &str, bool); 10] = [
         // A lookup that ignores base glyphs could match across any of them.
         (Rule::IgnoreBase, ALPHABET.as_slice(), "+", false),
         (Rule::RequiredLigature, b"12", "12", true),
@@ -237,6 +237,10 @@ fn each_kind_of_rule_rejects_the_characters_it_can_change() {
         (Rule::Reverse, b":", ":+", true),
         (Rule::Cursive, b"()", "()", true),
         (Rule::MarkToBase, b",", ".,", true),
+        // Context-free, but staged after `tnum` as harfrust stages `frac`.
+        (Rule::RequiredFrac, b"", "5", true),
+        // Plex's `0` lends the probe no metrics.
+        (Rule::MissingZero, b"0", "0", true),
     ];
     for (rule, rejected, text, changes) in rules {
         let data = otf::with_rule(rule);
@@ -244,8 +248,11 @@ fn each_kind_of_rule_rejects_the_characters_it_can_change() {
         assert_eq!(report.safe, ALL & !bits(rejected), "{rule:?}");
         // Control: the rule is live in the shaper under the numeric style
         // (for IgnoreBase, its flag is: `+` keeps face (a)'s glyph).
+        // IBM Plex Sans beside it: the face a character it lacks falls
+        // back to.
         let library = bundled()
             .font_data(data)
+            .font_data(PLEX)
             .default_family(otf::RULE_FAMILY)
             .build();
         let style = numeric_style(otf::RULE_FAMILY);
