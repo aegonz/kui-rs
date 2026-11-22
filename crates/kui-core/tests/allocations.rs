@@ -6,11 +6,16 @@
 //!
 //! The positive control plants one allocation in a measured region and
 //! sees it counted, so a zero is a reading, not a counter that never moves.
+//! The mount churn floor has its own control, a body whose box allocates.
 
 use kui_core::ab::{CellStore, CellStoreEqual, LayoutLoad, LayoutStep};
 use kui_core::cells::{Changes, Latest, Rows, Shared, writer_waits};
 use kui_core::inbox::{Budget, Inbox, Overflow};
+use kui_core::node::{MountSpec, NodeFlags, NodeKind};
+use kui_core::phase::{Body, Config, Phases};
+use kui_core::slots::At;
 use kui_counters::alloc::{Counting, Snapshot};
+use kui_records::FrameDelta;
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
@@ -189,4 +194,90 @@ fn a_steady_inbox_burst_allocates_nothing() {
     });
     assert_eq!(measured, 0);
     assert!(total > 0);
+}
+
+/// A body whose box allocates: the mount churn floor's control.
+struct Boxed(#[expect(dead_code, reason = "its size is what makes its box allocate")] u64);
+
+impl Body for Boxed {}
+
+/// Mounts and unmounts between two frames, under the root of a window at
+/// 16 nodes after its first frame and a warm-up burst of 64 (the work
+/// lists', the unmount's and the Measure log stack's first buffers): the
+/// allocations of each burst of `bursts`, a burst being that many pairs
+/// and then a frame. By turns a pair is a `POINTER` child, a child with
+/// two children of its own, and an `OVERLAY` root.
+fn mount_churn<B: Body>(bursts: &[usize], body: impl Fn() -> B) -> Vec<u64> {
+    let config = Config {
+        nodes: 16,
+        ..Config::default()
+    };
+    let mut phases = Phases::new(config, || {}, ());
+    phases.set_viewport(800, 600, 1.0);
+    let mut delta = FrameDelta::new();
+    phases.frame(false, &mut delta);
+    delta.reset();
+    let plain = MountSpec::new(NodeKind::new(1));
+    let burst = |phases: &mut Phases, delta: &mut FrameDelta, pairs: usize| {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        for k in 0..pairs {
+            let (parent, spec) = match k % 3 {
+                0 => (
+                    Some(root),
+                    MountSpec {
+                        flags: NodeFlags::POINTER,
+                        ..plain
+                    },
+                ),
+                1 => (Some(root), plain),
+                _ => (
+                    None,
+                    MountSpec {
+                        flags: NodeFlags::OVERLAY,
+                        ..plain
+                    },
+                ),
+            };
+            let id = lease.mount(parent, At::End, spec, body()).expect("a mount");
+            if k % 3 == 1 {
+                for _ in 0..2 {
+                    lease
+                        .mount(Some(id), At::End, plain, body())
+                        .expect("a child");
+                }
+            }
+            lease.unmount(id).expect("mounted");
+        }
+        drop(lease);
+        phases.frame(false, delta);
+        delta.reset();
+    };
+    burst(&mut phases, &mut delta, 64);
+    bursts
+        .iter()
+        .map(|&pairs| allocations(|| burst(&mut phases, &mut delta, pairs)))
+        .collect()
+}
+
+/// F-185: mounts and unmounts between two frames, many more than the
+/// window has node slots, allocate nothing once it is warm. Each lane's
+/// work list drops the entries of nodes gone before it grows, so its size
+/// follows the nodes listed, not the churn (before, a burst ten times the
+/// last grew each list again).
+#[test]
+fn mount_churn_between_frames_allocates_nothing() {
+    assert_eq!(mount_churn(&[400, 4_000, 40_000], || ()), [0, 0, 0]);
+}
+
+/// The control: the same churn with a body whose box allocates counts one
+/// allocation a mount, so the floor's zeros are readings.
+#[test]
+fn mount_churn_counts_a_planted_allocation() {
+    // Pair `k` mounts three nodes when `k % 3 == 1`, one otherwise.
+    let mounts = |pairs: u64| -> u64 { (0..pairs).map(|k| if k % 3 == 1 { 3 } else { 1 }).sum() };
+    assert_eq!(
+        mount_churn(&[400, 4_000], || Boxed(7)),
+        [mounts(400), mounts(4_000)]
+    );
 }
