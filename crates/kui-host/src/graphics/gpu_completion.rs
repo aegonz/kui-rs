@@ -126,6 +126,12 @@ impl GpuDone {
         self.costs[self.len] = cost;
         self.len += 1;
     }
+
+    /// None read: the next poll's start.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) const fn clear(&mut self) {
+        self.len = 0;
+    }
 }
 
 /// The newest measured GPU cost and how many polls ago it was read.
@@ -279,8 +285,8 @@ mod metal {
         /// Every frame-tagged cost the last [`Self::after_present`] read,
         /// oldest first.
         #[inline]
-        pub const fn done(&self) -> GpuDone {
-            self.done
+        pub const fn done(&self) -> &GpuDone {
+            &self.done
         }
 
         /// Pop every finished sentinel, oldest first, keeping the newest
@@ -288,7 +294,7 @@ mod metal {
         /// without a sample.
         fn poll(&mut self) {
             self.newest = None;
-            self.done = GpuDone::EMPTY;
+            self.done.clear();
             while let Some(sentinel) = self.in_flight.front() {
                 let status = sentinel.buffer.status();
                 if status == MTLCommandBufferStatus::Completed {
@@ -430,8 +436,8 @@ impl GpuCompletion {
         None
     }
 
-    pub const fn done(&self) -> GpuDone {
-        GpuDone::EMPTY
+    pub const fn done(&self) -> &GpuDone {
+        &GpuDone::EMPTY
     }
 }
 
@@ -448,6 +454,28 @@ mod tests {
     /// polling do not land inside the other's fence readings.
     #[cfg(target_os = "macos")]
     static METAL_DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A poll keeps every frame it finds done, oldest first; past
+    /// [`IN_FLIGHT`] (which no poll reads) the oldest is dropped, and the
+    /// next poll's clear empties it.
+    #[test]
+    fn the_done_frames_keep_the_newest_in_flight() {
+        let cost = |frame_id: u64| FrameGpuCost {
+            frame_id,
+            cost: Duration::from_micros(frame_id),
+        };
+        let mut done = GpuDone::EMPTY;
+        let past = IN_FLIGHT as u64 + 2;
+        for frame_id in 1..=past {
+            done.push(cost(frame_id));
+        }
+        let ids: Vec<u64> = done.costs().iter().map(|done| done.frame_id).collect();
+        assert_eq!(ids, (3..=past).collect::<Vec<_>>());
+        assert_eq!(done.newest(), Some(cost(past)));
+        done.clear();
+        assert!(done.costs().is_empty());
+        assert_eq!(done.newest(), None);
+    }
 
     #[test]
     fn a_sample_is_fresh_until_four_polls_read_nothing() {

@@ -39,7 +39,7 @@ use wgpu::{
 };
 use winit::window::Window;
 
-use super::gpu_completion::{FrameGpuCost, GpuCompletion, GpuCostSample, GpuDone};
+use super::gpu_completion::{FrameGpuCost, GpuCompletion, GpuCostSample};
 use crate::app::pace_wait::PaceWait;
 
 /// What a frame draws onto: the acquired drawable's texture and the
@@ -73,10 +73,8 @@ pub struct Presentation {
     /// The GPU's time as the sentinels knew it after this present.
     pub gpu_cost: GpuCostSample,
     /// The newest frame whose GPU sentinel finished, with its GPU time.
+    /// Every frame the present found finished is [`WindowSurface::gpu_done`].
     pub gpu_newest: Option<FrameGpuCost>,
-    /// Every frame whose GPU sentinel the present found finished, oldest
-    /// first, with its GPU time (the newest is `gpu_newest`).
-    pub gpu_done: GpuDone,
 }
 
 /// A presented-time reading for one drawable.
@@ -584,8 +582,15 @@ impl WindowSurface {
             drawable_id,
             gpu_cost,
             gpu_newest: self.gpu_completion.newest_tagged(),
-            gpu_done: self.gpu_completion.done(),
         })
+    }
+
+    /// Every frame whose GPU sentinel the last present found finished,
+    /// oldest first, with its GPU time (the newest is the presentation's
+    /// `gpu_newest`). Read by reference: the loop takes it only when paced.
+    #[inline]
+    pub fn gpu_done(&self) -> &[FrameGpuCost] {
+        self.gpu_completion.done().costs()
     }
 
     /// Drop a held drawable without presenting it. wgpu discards it back to

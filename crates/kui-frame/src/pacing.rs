@@ -188,7 +188,7 @@
 
 use std::time::Duration;
 
-use crate::gpu_time::{GPU_REF_FRAMES, GpuTimes};
+use crate::gpu_time::{GPU_REF_FRAMES, GpuPrediction, GpuTimes};
 use crate::presented_join::refreshes_after_target;
 use crate::reserve::{
     GpuEndOutcome, Landing, PacePath, PresentedOutcome, ReserveController, ReserveKey, Scheduled,
@@ -708,7 +708,12 @@ pub struct Pacer {
     /// The newest G-times on this display and path, and the prediction for
     /// the next frame they give, kept as each arrives.
     gpu: GpuTimes,
-    gpu_predicted: Option<u64>,
+    gpu_predicted: Option<GpuPrediction>,
+    /// The newest frame id a present call gave ([`Pacer::on_present_called`]).
+    last_called_id: Option<u64>,
+    /// The first frame id whose G-time joins [`Self::gpu`]: frames called
+    /// before the G-times were last cleared ran on another display or path.
+    gpu_from_id: u64,
     /// The one-sided plan's baseline g_ref; `None` until
     /// [`GPU_REF_FRAMES`] G-times are known.
     gpu_ref: Option<u64>,
@@ -754,6 +759,8 @@ impl Pacer {
             path: PacePath::WINDOWED,
             gpu: GpuTimes::new(),
             gpu_predicted: None,
+            last_called_id: None,
+            gpu_from_id: 0,
             gpu_ref: None,
             fixed_lead_ns: None,
             counts: PaceCounts::default(),
@@ -765,6 +772,7 @@ impl Pacer {
     pub fn set_plan(&mut self, plan: PacePlan) {
         if plan != self.plan_kind {
             self.plan_kind = plan;
+            self.hold_in_flight();
             self.follow_key();
         }
     }
@@ -791,19 +799,38 @@ impl Pacer {
         if path != self.path {
             self.path = path;
             self.clear_gpu();
+            self.hold_in_flight();
             self.follow_key();
+        }
+    }
+
+    /// The frames planned on the key being left (the next plan, the started
+    /// frame and those waiting for their readings) are held: their landings
+    /// move nothing on the key followed next.
+    fn hold_in_flight(&mut self) {
+        for frame in self.unread.iter_mut().flatten() {
+            frame.lead.held = true;
+        }
+        if let Some(pending) = self.pending.as_mut() {
+            pending.lead.held = true;
+        }
+        if let Some(plan) = self.plan.as_mut() {
+            plan.lead.held = true;
         }
     }
 
     /// One frame's G-time: from its submit's return to the end of the GPU
     /// sentinel committed after it (kui-host's `gpu_completion`), as a
-    /// later frame's present read it. It joins the prediction and, while
+    /// later frame's present read it. It joins the prediction, unless the
+    /// frame was called before the G-times were last cleared, and, while
     /// the frame waits for its reading, the frame (rule 5).
     pub fn on_gpu_time(&mut self, frame_id: u64, gpu_ns: u64) {
-        self.gpu.push(gpu_ns);
-        self.gpu_predicted = self.gpu.predict_ns();
-        if self.gpu_ref.is_none() && self.gpu.pushed() >= GPU_REF_FRAMES {
-            self.gpu_ref = self.gpu.median_ns();
+        if frame_id >= self.gpu_from_id {
+            self.gpu.push(gpu_ns);
+            self.gpu_predicted = self.gpu.predict();
+            if self.gpu_ref.is_none() && self.gpu.pushed() >= GPU_REF_FRAMES {
+                self.gpu_ref = self.gpu.median_ns();
+            }
         }
         if let Some(frame) = self
             .unread
@@ -817,15 +844,20 @@ impl Pacer {
 
     /// The GPU time predicted for the next frame; `None` while fewer than
     /// [`crate::GPU_KNOWN_MIN`] are known on this display and path.
-    pub const fn gpu_prediction(&self) -> Option<u64> {
-        self.gpu_predicted
+    pub fn gpu_prediction(&self) -> Option<u64> {
+        self.gpu_predicted.map(|prediction| prediction.predicted_ns)
     }
 
-    /// Forget the G-times: a new display or path.
+    /// Forget the G-times: a new display or path. The G-times of frames
+    /// called before now, still to come, are left out.
     const fn clear_gpu(&mut self) {
         self.gpu.clear();
         self.gpu_predicted = None;
         self.gpu_ref = None;
+        self.gpu_from_id = match self.last_called_id {
+            Some(id) => id.saturating_add(1),
+            None => 0,
+        };
     }
 
     /// Follow the display's reserve key for the plan: the GPU-end plan's
@@ -1018,15 +1050,17 @@ impl Pacer {
     /// plan's m; the one-sided plan's m + max(0, g_hat − g_ref), within the
     /// ceiling, once m is learned and the frame is warm.
     fn lead(&mut self, cold: bool) -> (i64, Lead) {
-        let predicted = self.gpu_predicted;
         let Some(Scheduled {
             lead_ns,
             margin_ns,
             held,
-        }) = self.reserve.schedule(predicted, cold, self.fixed_lead_ns)
+        }) = self
+            .reserve
+            .schedule(self.gpu_predicted, cold, self.fixed_lead_ns)
         else {
             return (0, Lead::default());
         };
+        let predicted = self.gpu_prediction();
         let lead = Lead {
             margin_ns,
             gpu_predicted_ns: predicted,
@@ -1121,6 +1155,7 @@ impl Pacer {
     /// call at `returned_ns`; it is the host's frame `frame_id`, and waits
     /// for its reading (and, on the GPU-end plan, its G-time).
     pub fn on_present_called(&mut self, frame_id: u64, submitted_ns: u64, returned_ns: u64) {
+        self.last_called_id = Some(frame_id);
         let Some(pending) = self.pending.as_mut().filter(|pending| !pending.called) else {
             return;
         };
@@ -3506,6 +3541,51 @@ mod tests {
                 .all(|start| start.margin_ns == windowed)
         );
         assert_eq!(sim.pacer.reserve().reserve_ns(), windowed);
+    }
+
+    /// A path change holds the frames planned on the key it leaves (the
+    /// started frame and those waiting for their readings): their landings
+    /// move nothing on the new key. The G-times of frames called before it
+    /// join neither the new path's prediction nor its count of eight, though
+    /// a frame waiting for its reading still takes its own; the next frame's
+    /// G-time joins (the positive control).
+    #[test]
+    fn a_path_change_holds_the_frames_in_flight() {
+        let mut sim = Sim::gpu_end(PANEL, 1, 0, MS, 1_400 * US);
+        sim.run(100);
+        let in_flight = |pacer: &Pacer| -> Vec<(u64, bool)> {
+            pacer
+                .unread
+                .iter()
+                .flatten()
+                .map(|frame| (frame.id, frame.lead.held))
+                .collect()
+        };
+        let before = in_flight(&sim.pacer);
+        assert!(
+            !before.is_empty() && before.iter().all(|&(_, held)| !held),
+            "{before:?}"
+        );
+        sim.pacer.set_path(PacePath {
+            full_screen: true,
+            ..PacePath::WINDOWED
+        });
+        let after = in_flight(&sim.pacer);
+        assert!(after.iter().all(|&(_, held)| held), "{after:?}");
+        assert!(sim.pacer.pending.is_some_and(|pending| pending.lead.held));
+        let newest = sim.frames - 1;
+        sim.pacer.on_gpu_time(newest, 9 * MS);
+        assert_eq!(sim.pacer.gpu.pushed(), 0, "the old path's G-time");
+        let frame = sim
+            .pacer
+            .unread
+            .iter()
+            .flatten()
+            .find(|frame| frame.id == newest)
+            .expect("the newest waits for its reading");
+        assert_eq!(frame.gpu_ns, Some(9 * MS));
+        sim.pacer.on_gpu_time(newest + 1, 1_400 * US);
+        assert_eq!(sim.pacer.gpu.pushed(), 1, "the new path's");
     }
 
     /// A GPU event (three frames of 9 ms) is the GPU's: the judge reads

@@ -92,7 +92,7 @@ pub use cost_join::{GpuTerm, JOIN_PENDING, JoinedCosts, RenderCost, StageCostJoi
 pub use demand::{Activity, ControlFlow, FrameDemand, Lane};
 pub use gpu_time::{
     GPU_CAP_FRAMES, GPU_KNOWN_MIN, GPU_QUANTILE_PERMILLE, GPU_REF_FRAMES, GPU_RISE_FRAMES,
-    GPU_TIMES, GpuTimes,
+    GPU_TIMES, GpuPrediction, GpuTimes,
 };
 pub use handoff::{SeqWords, WakeBits};
 pub use info::{FrameInfo, FrameKind, SlotIndex};
