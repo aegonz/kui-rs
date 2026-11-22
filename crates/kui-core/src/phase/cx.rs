@@ -591,14 +591,7 @@ impl BuildCx<'_> {
     ///
     /// As [`NodeTable::set_flags`].
     pub fn set_flags(&mut self, node: NodeId, flags: NodeFlags) -> Result<NodeFlags, NodeError> {
-        let old = self.tree.table.set_flags(node, flags)?;
-        if old.contains(NodeFlags::OVERLAY) != flags.contains(NodeFlags::OVERLAY) {
-            self.edges.reflag(&self.tree.table, node);
-        }
-        if super::hit_flags_changed(old, flags) {
-            self.tree.restructures += 1;
-        }
-        Ok(old)
+        self.tree.set_flags(self.edges, node, flags)
     }
 
     /// Replace `node`'s record reserve.

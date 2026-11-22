@@ -18,15 +18,23 @@
 //! them: every change goes through the tree's mount, unmount and move,
 //! which mark them.
 //!
+//! **Nesting.** A reconcile can name its last child's children in turn
+//! ([`Kids::nest`]), to any depth, so one Build names a subtree in one
+//! depth-first pass (kui-widgets' builder). The skip is then narrower: a
+//! nested child's children are named by the Build that names it, so they
+//! are compared every time that Build runs, equal or not. Only a child
+//! that names its own children in its own Build (a component, in
+//! kui-widgets' terms) skips its subtree when its props are equal.
+//!
 //! **The walk.** The old children not yet named stay in sibling order
 //! after the last one named, so the next is at a cursor. A key there, or
 //! at the sibling after it, is found without a lookup: the second case is
 //! a removal, and the skipped child goes behind the unnamed ones. Any other
 //! key (a move, or a new one) is looked up in a scratch index the window
-//! keeps, built once per reconcile over the unnamed children and keeping
-//! its capacity, so a warm reconcile allocates nothing. A new key at the
-//! cursor therefore builds it: an insert, or a swap of neighbours, costs
-//! O(the unnamed children) once.
+//! keeps for each nesting depth, built once per reconcile over the unnamed
+//! children and keeping its capacity, so a warm reconcile allocates
+//! nothing. A new key at the cursor therefore builds it: an insert, or a
+//! swap of neighbours, costs O(the unnamed children) once.
 //!
 //! **Cost.** A parent that re-runs compares each child it names: one
 //! compare a child ([`crate::visits::Visits::compares`]), and one skip a
@@ -44,12 +52,17 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 use super::cx::{BuildCx, Rd};
+use super::edges::Edges;
 use super::lane::{self, Lane};
 use super::{Body, EventCx, MeasureCx, PaintCx, Phases, PlaceCx, PropsCx, SemanticsCx, Tree, seal};
 use crate::input::{CursorIcon, Event, Handled, Point};
-use crate::layout::Size;
-use crate::node::{LaneBits, MountSpec, NodeError, NodeId, NodeKind, NodeRef, Unmounted};
+use crate::layout::{ParentData, Size};
+use crate::node::{
+    LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeKind, NodeRef, NodeTable,
+    RecordReserve, Unmounted,
+};
 use crate::slots::At;
+use crate::visits::Visits;
 
 /// A planted reconcile bug (`mutants`), for the incremental oracle's tests.
 #[cfg(feature = "mutants")]
@@ -63,6 +76,10 @@ pub enum ReconcileMutant {
     /// An unequal rebind leaves lane `.0` out, though the child's last run
     /// there read its props.
     MaskDrops(u8),
+    /// Every reconcile names its children with the window's last stamp,
+    /// not its own: a nested reconcile's index build un-names the children
+    /// the reconcile around it named (the stamp the nesting replaced).
+    SharedStamp,
 }
 
 /// Props that are never equal.
@@ -114,38 +131,50 @@ struct Slot {
     /// That child's generation: the key is its own and no later
     /// occupant's (0: no reconcile mounted one here).
     owner: u32,
-    /// The index build during which it was named ([`Keyed::stamp`]; 0:
-    /// none).
+    /// The stamp of the index build after which it was named
+    /// ([`Kids::stamp`]; 0: none).
     named: u32,
 }
 
-/// The window's keys and scratch index.
+/// A scratch index: the unnamed children of one reconcile, by key.
+type Index = HashMap<u64, NodeId, BuildHasherDefault<KeyHasher>>;
+
+/// The window's keys and scratch indexes.
 #[derive(Default)]
 pub(crate) struct Keyed {
     /// By slot: the reconcile's child there, its key and when it was named.
     slots: Vec<Slot>,
-    /// During a reconcile that looked a key up: each unnamed child, by
-    /// key. Empty between reconciles. A child named after the build stays
-    /// in it, stamped instead ([`Slot::named`]): one store, not a hash
-    /// removal, for each child the walk finds in place.
-    index: HashMap<u64, NodeId, BuildHasherDefault<KeyHasher>>,
+    /// By nesting depth ([`Kids::nest`]): during a reconcile at that depth
+    /// that looked a key up, each unnamed child, by key. Empty between
+    /// reconciles; each keeps its capacity. A child named after the build
+    /// stays in it, stamped instead ([`Slot::named`]): one store, not a
+    /// hash removal, for each child the walk finds in place.
+    pool: Vec<Index>,
     /// Index builds so far.
     builds: u64,
-    /// The last index build's stamp, 1 to `u32::MAX` once one ran: past
-    /// the last, every slot's stamp is cleared and it starts again at 1.
+    /// The last stamp an index build took. Each build takes the next, so
+    /// the reconciles live at once, one a depth, hold distinct stamps; a
+    /// stamp marks only its own reconcile's children, which no other live
+    /// one shares (they are another node's). Past half the range when an
+    /// outermost reconcile starts, every slot's stamp is cleared and it
+    /// starts again at 0, so it never wraps while one is live.
     stamp: u32,
     #[cfg(feature = "mutants")]
     mutant: Option<ReconcileMutant>,
 }
 
+/// `node`'s key in `slots`, if a reconcile mounted it: a node mounted
+/// otherwise in a slot a reconcile's child left has none.
+fn key_in(slots: &[Slot], node: NodeId) -> Option<u64> {
+    slots
+        .get(node.index() as usize)
+        .filter(|slot| slot.owner == node.generation())
+        .map(|slot| slot.key)
+}
+
 impl Keyed {
-    /// `node`'s key, if a reconcile mounted it: a node mounted otherwise
-    /// in a slot a reconcile's child left has none.
     fn key(&self, node: NodeId) -> Option<u64> {
-        self.slots
-            .get(node.index() as usize)
-            .filter(|slot| slot.owner == node.generation())
-            .map(|slot| slot.key)
+        key_in(&self.slots, node)
     }
 
     fn set(&mut self, node: NodeId, key: u64) {
@@ -160,31 +189,70 @@ impl Keyed {
         };
     }
 
-    /// A new index build: the next stamp.
-    fn next_build(&mut self) {
-        self.builds += 1;
-        self.stamp = self.stamp.wrapping_add(1);
-        if self.stamp == 0 {
+    /// An outermost reconcile starts: none is live, so the stamps may
+    /// start again.
+    fn begin(&mut self) {
+        if self.stamp > u32::MAX / 2 {
             for slot in &mut self.slots {
                 slot.named = 0;
             }
-            self.stamp = 1;
+            self.stamp = 0;
         }
     }
 
-    /// `node` is named, during the reconcile whose index is built.
-    fn name(&mut self, node: NodeId) {
+    /// Build the index at `depth` over the unnamed children, `first` and
+    /// its next siblings; returns its stamp. One outermost reconcile
+    /// cannot take the half of the range left after [`Self::begin`]: each
+    /// build is a reconcile of another node.
+    fn index(&mut self, table: &NodeTable, depth: usize, first: NodeId) -> u32 {
+        self.builds += 1;
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.pool.len() <= depth {
+            self.pool.resize_with(depth + 1, Index::default);
+        }
+        let index = &mut self.pool[depth];
+        index.clear();
+        let mut next = Some(first);
+        while let Some(node) = next {
+            if let Some(key) = key_in(&self.slots, node) {
+                index.insert(key, node);
+            }
+            next = table.node(node).and_then(NodeRef::next_sibling);
+        }
+        self.stamp
+    }
+
+    /// `node` is named by the reconcile whose index build took `stamp`.
+    fn name(&mut self, node: NodeId, stamp: u32) {
+        let stamp = self.planted_stamp(stamp);
         if let Some(slot) = self.slots.get_mut(node.index() as usize) {
-            slot.named = self.stamp;
+            slot.named = stamp;
         }
     }
 
-    /// Whether the index may give `node` out: it is still the child the
-    /// index was built over, and was not named since.
-    fn unnamed(&self, node: NodeId) -> bool {
+    /// Whether the index whose build took `stamp` may give `node` out: it
+    /// is still the child the index was built over, and was not named
+    /// since.
+    fn unnamed(&self, node: NodeId, stamp: u32) -> bool {
+        let stamp = self.planted_stamp(stamp);
         self.slots
             .get(node.index() as usize)
-            .is_some_and(|slot| slot.owner == node.generation() && slot.named != self.stamp)
+            .is_some_and(|slot| slot.owner == node.generation() && slot.named != stamp)
+    }
+
+    /// A reconcile's `stamp`, with a planted bug.
+    #[cfg(feature = "mutants")]
+    fn planted_stamp(&self, stamp: u32) -> u32 {
+        if self.mutant == Some(ReconcileMutant::SharedStamp) {
+            self.stamp
+        } else {
+            stamp
+        }
+    }
+
+    #[cfg(not(feature = "mutants"))]
+    const fn planted_stamp(&self, stamp: u32) -> u32 {
+        stamp
     }
 
     /// `equal`, and the lanes `mask` re-runs, with a planted bug.
@@ -195,6 +263,7 @@ impl Keyed {
             Some(ReconcileMutant::EqualityIgnored) => (false, mask),
             Some(ReconcileMutant::EqualityInverted) => (!equal, mask),
             Some(ReconcileMutant::MaskDrops(lane)) => (equal, mask & !(1 << lane)),
+            Some(ReconcileMutant::SharedStamp) => (equal, mask),
         }
     }
 
@@ -225,8 +294,18 @@ impl BuildCx<'_> {
     /// returns. The reconcile owns every child of the node: one mounted
     /// otherwise ([`Self::mount`]) is never kept, so is unmounted. See the
     /// module (`reconcile`) for what each child costs.
-    pub fn children<R>(&mut self, name: impl FnOnce(&mut Kids<'_, '_>) -> R) -> R {
+    pub fn children<R>(&mut self, name: impl FnOnce(&mut Kids<'_>) -> R) -> R {
         self.children_with(|_| {}, name)
+    }
+
+    /// [`Self::children`] as a value, for a builder that keeps it: the
+    /// reconcile of the node's children, which ends when it is dropped,
+    /// unmounting the children it did not name (not reported; see
+    /// [`Self::children_with`]).
+    #[must_use = "a reconcile dropped at once names no child, so unmounts them all"]
+    pub fn kids(&mut self) -> Kids<'_> {
+        let node = self.node;
+        self.reconcile(node, None)
     }
 
     /// [`Self::children`], reporting each node it unmounts to `removed`,
@@ -235,7 +314,7 @@ impl BuildCx<'_> {
     pub fn children_with<R>(
         &mut self,
         removed: impl FnMut(Unmounted),
-        name: impl FnOnce(&mut Kids<'_, '_>) -> R,
+        name: impl FnOnce(&mut Kids<'_>) -> R,
     ) -> R {
         self.children_of(self.node, removed, name)
     }
@@ -258,33 +337,58 @@ impl BuildCx<'_> {
         &mut self,
         parent: NodeId,
         mut removed: impl FnMut(Unmounted),
-        name: impl FnOnce(&mut Kids<'_, '_>) -> R,
+        name: impl FnOnce(&mut Kids<'_>) -> R,
     ) -> R {
-        let mut kids = Kids {
-            cx: self,
+        let mut kids = self.reconcile(parent, Some(&mut removed));
+        let named = name(&mut kids);
+        drop(kids);
+        named
+    }
+
+    /// An outermost reconcile of `parent`'s children.
+    fn reconcile<'k>(
+        &'k mut self,
+        parent: NodeId,
+        removed: Option<&'k mut dyn FnMut(Unmounted)>,
+    ) -> Kids<'k> {
+        self.tree.keyed.begin();
+        Kids {
+            tree: &mut *self.tree,
+            edges: &mut *self.edges,
+            visits: &mut *self.visits,
+            gone: &mut *self.gone,
+            building: self.node,
             parent,
             prev: None,
-            indexed: false,
-            removed: &mut removed,
-        };
-        let named = name(&mut kids);
-        kids.finish();
-        named
+            stamp: 0,
+            depth: 0,
+            removed,
+        }
     }
 }
 
-/// A reconcile of a node's children ([`BuildCx::children`]).
-pub struct Kids<'k, 'a> {
-    cx: &'k mut BuildCx<'a>,
+/// A reconcile of a node's children ([`BuildCx::children`]). It ends
+/// when it is dropped, unmounting the children it did not name; a panic
+/// that unwinds past it ends it without that.
+pub struct Kids<'k> {
+    tree: &'k mut Tree,
+    edges: &'k mut Edges,
+    visits: &'k mut Visits,
+    gone: &'k mut Vec<NodeId>,
+    /// The node whose Build runs: its body is out of the tree.
+    building: NodeId,
     parent: NodeId,
     /// The last child named: the unnamed old children follow it.
     prev: Option<NodeId>,
-    /// The scratch index holds the unnamed children.
-    indexed: bool,
-    removed: &'k mut dyn FnMut(Unmounted),
+    /// The stamp its index build took, which marks the children it named
+    /// since (0: no index built).
+    stamp: u32,
+    /// The reconciles it is nested in: its index's depth.
+    depth: usize,
+    removed: Option<&'k mut dyn FnMut(Unmounted)>,
 }
 
-impl Kids<'_, '_> {
+impl Kids<'_> {
     /// Name the next child: `key`'s, bound to `props`, made by `make` if
     /// the node has no child of that key with a `B` bound to a `P`. A
     /// new child is a plain node (kind 0, no flags, reserve or rows); see
@@ -320,7 +424,7 @@ impl Kids<'_, '_> {
         make: impl FnOnce() -> B,
     ) -> Result<NodeId, NodeError> {
         let props = match self.take(key) {
-            Some(node) if node == self.cx.node => panic!(
+            Some(node) if node == self.building => panic!(
                 "a Build cannot name its own node ({node:?}, key {key}) in a reconcile: its body \
                  is out of the tree while it builds (BuildCx::children_of)"
             ),
@@ -337,7 +441,7 @@ impl Kids<'_, '_> {
             None => props,
         };
         let (parent, at) = (self.parent, self.after());
-        let tree = &mut *self.cx.tree;
+        let tree = &mut *self.tree;
         let bound = Bound {
             body: make(),
             props,
@@ -354,9 +458,84 @@ impl Kids<'_, '_> {
         self.prev.map_or(At::Start, At::After)
     }
 
+    /// The reconcile of `child`'s children, nested in this one: its calls
+    /// name them as [`Self::child`] names this node's, and it ends when it
+    /// is dropped, unmounting the children it did not name (reported as
+    /// this reconcile's are). Those children belong to it: `child`'s own
+    /// Build must not reconcile them too, or each reconcile unmounts what
+    /// the other named.
+    ///
+    /// # Panics
+    ///
+    /// When `child` is not the child this reconcile named last: so two
+    /// reconciles live at once are never over one node's children, and a
+    /// nested child is below the parent, so its Build, if a rebind marked
+    /// it, still runs in this pass.
+    #[must_use = "a reconcile dropped at once names no child, so unmounts them all"]
+    pub fn nest(&mut self, child: NodeId) -> Kids<'_> {
+        assert!(
+            self.prev == Some(child),
+            "a reconcile nests only in the child it named last ({child:?}; last {:?})",
+            self.prev
+        );
+        Kids {
+            tree: &mut *self.tree,
+            edges: &mut *self.edges,
+            visits: &mut *self.visits,
+            gone: &mut *self.gone,
+            building: self.building,
+            parent: child,
+            prev: None,
+            stamp: 0,
+            depth: self.depth + 1,
+            removed: self
+                .removed
+                .as_mut()
+                .map(|removed| &mut **removed as &mut dyn FnMut(Unmounted)),
+        }
+    }
+
+    /// Replace `node`'s flags, as [`BuildCx::set_flags`] does: for a child
+    /// just named whose flags follow its props.
+    ///
+    /// # Errors
+    ///
+    /// As [`NodeTable::set_flags`].
+    pub fn set_flags(&mut self, node: NodeId, flags: NodeFlags) -> Result<NodeFlags, NodeError> {
+        self.tree.set_flags(self.edges, node, flags)
+    }
+
+    /// Give `node` `data` for its parent's layout, as
+    /// [`BuildCx::set_parent_data`] does: a change runs the parent's
+    /// Measure and Place this frame. Returns the old data.
+    ///
+    /// # Errors
+    ///
+    /// [`NodeError::Stale`] when `node` is not mounted.
+    pub fn set_parent_data(
+        &mut self,
+        node: NodeId,
+        data: ParentData,
+    ) -> Result<ParentData, NodeError> {
+        self.tree.set_parent_data(node, data)
+    }
+
+    /// Replace `node`'s record reserve, as [`BuildCx::set_reserve`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`NodeTable::set_reserve`].
+    pub fn set_reserve(
+        &mut self,
+        node: NodeId,
+        reserve: RecordReserve,
+    ) -> Result<RecordReserve, NodeError> {
+        self.tree.table.set_reserve(node, reserve)
+    }
+
     /// The first unnamed old child.
     fn cursor(&self) -> Option<NodeId> {
-        let table = &self.cx.tree.table;
+        let table = &self.tree.table;
         match self.prev {
             None => table.children(self.parent)?.first(),
             Some(prev) => table.node(prev)?.next_sibling(),
@@ -367,7 +546,7 @@ impl Kids<'_, '_> {
     /// named; `None` when there is none.
     fn take(&mut self, key: u64) -> Option<NodeId> {
         let at = self.cursor()?;
-        let tree = &mut *self.cx.tree;
+        let tree = &mut *self.tree;
         if tree.keyed.key(at) == Some(key) {
             self.claim(at);
             return Some(at);
@@ -383,41 +562,25 @@ impl Kids<'_, '_> {
             self.claim(next);
             return Some(next);
         }
-        if !self.indexed {
-            self.index(at);
+        if self.stamp == 0 {
+            let Tree { table, keyed, .. } = &mut *self.tree;
+            self.stamp = keyed.index(table, self.depth, at);
         }
-        let keyed = &mut self.cx.tree.keyed;
-        let found = keyed
-            .index
+        let (stamp, keyed) = (self.stamp, &mut self.tree.keyed);
+        let found = keyed.pool[self.depth]
             .remove(&key)
-            .filter(|&node| keyed.unnamed(node))?;
+            .filter(|&node| keyed.unnamed(node, stamp))?;
         let after = self.after();
-        self.cx
-            .tree
+        self.tree
             .move_to(found, after)
             .expect("a child moves among its siblings");
         Some(found)
     }
 
-    /// Index the unnamed children, from `first` on.
-    fn index(&mut self, first: NodeId) {
-        let Tree { table, keyed, .. } = &mut *self.cx.tree;
-        keyed.index.clear();
-        keyed.next_build();
-        let mut next = Some(first);
-        while let Some(node) = next {
-            if let Some(key) = keyed.key(node) {
-                keyed.index.insert(key, node);
-            }
-            next = table.node(node).and_then(NodeRef::next_sibling);
-        }
-        self.indexed = true;
-    }
-
     /// `node` is named: stamped, so the index no longer gives it out.
     fn claim(&mut self, node: NodeId) {
-        if self.indexed {
-            self.cx.tree.keyed.name(node);
+        if self.stamp != 0 {
+            self.tree.keyed.name(node, self.stamp);
         }
     }
 
@@ -428,17 +591,17 @@ impl Kids<'_, '_> {
         node: NodeId,
         props: P,
     ) -> Result<(), P> {
-        let tree = &mut *self.cx.tree;
+        let tree = &mut *self.tree;
         let body: Option<&mut dyn Any> = tree.bodies[node.index() as usize]
             .as_deref_mut()
             .map(|body| body as &mut dyn Any);
         let Some(bound) = body.and_then(|body| body.downcast_mut::<Bound<B, P>>()) else {
             return Err(props);
         };
-        self.cx.visits.compare();
+        self.visits.compare();
         let (equal, mask) = tree.keyed.planted(bound.props == props, bound.mask.get());
         if equal {
-            self.cx.visits.skip();
+            self.visits.skip();
             return Ok(());
         }
         bound.props = props;
@@ -447,24 +610,30 @@ impl Kids<'_, '_> {
     }
 
     fn unmount(&mut self, node: NodeId) {
-        let BuildCx {
-            tree,
-            edges,
-            visits,
-            gone,
-            ..
-        } = &mut *self.cx;
-        tree.unmount(edges, visits, gone, node, &mut *self.removed)
+        let removed = &mut self.removed;
+        let report = |gone: Unmounted| {
+            if let Some(removed) = removed {
+                removed(gone);
+            }
+        };
+        self.tree
+            .unmount(self.edges, self.visits, self.gone, node, report)
             .expect("a mounted child unmounts");
     }
+}
 
-    /// Unmount the children the call did not name, and empty the index.
-    fn finish(&mut self) {
+impl Drop for Kids<'_> {
+    /// Unmount the children the reconcile did not name, and empty its
+    /// index; not while a panic unwinds (the Build stopped mid-way).
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
         while let Some(node) = self.cursor() {
             self.unmount(node);
         }
-        if self.indexed {
-            self.cx.tree.keyed.index.clear();
+        if self.stamp != 0 {
+            self.tree.keyed.pool[self.depth].clear();
         }
     }
 }
