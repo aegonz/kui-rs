@@ -230,7 +230,8 @@ pub struct Config {
     /// Compute each clean memo again on each validation and stop at a
     /// result unequal to its value: an input changed unmarked, or a
     /// recompute was kept as equal when it was not (a test aid; each read
-    /// of a memo costs its compute).
+    /// of a memo costs its compute). The compare is `PartialEq`, so a
+    /// value unequal to itself (a NaN) stops it too.
     pub recheck_memos: bool,
 }
 
@@ -896,6 +897,8 @@ pub struct Phases {
     visits: Visits,
     root: NodeId,
     semantics: bool,
+    /// Semantics was turned on: the next frame runs every node's.
+    refresh_semantics: bool,
     input: dispatch::InputState,
 }
 
@@ -964,6 +967,7 @@ impl Phases {
             visits: Visits::ZERO,
             root,
             semantics: false,
+            refresh_semantics: false,
             input: dispatch::InputState::new(),
             config,
         }
@@ -1004,8 +1008,12 @@ impl Phases {
         Lease { phases: self }
     }
 
-    /// Run Semantics each frame (assistive technology is on).
+    /// Run Semantics each frame (assistive technology is on). Turned on,
+    /// the next frame runs every node's Semantics: the marks dropped while
+    /// it was off are owed, a memo's check dirt among them (a memo left
+    /// flagged marks its readers no more until one validates it).
     pub const fn set_semantics(&mut self, on: bool) {
+        self.refresh_semantics |= on && !self.semantics;
         self.semantics = on;
     }
 
@@ -1283,7 +1291,8 @@ impl Phases {
     }
 
     /// A frame's start: its number, the layout lists cleared, the deferred
-    /// marks listed, the drain and ingest, and a FULL frame's marks.
+    /// marks listed, the drain and ingest, a FULL frame's marks, and
+    /// every node's Semantics when it was just turned on.
     fn begin(&mut self, full: bool) {
         self.round = 1;
         self.number = self.number.wrapping_add(1);
@@ -1308,11 +1317,17 @@ impl Phases {
         }
         self.take();
         self.propagate(None);
+        let mut lanes = 0;
         if full {
+            lanes |= 1 << PAINT | 1 << PROPS;
+        }
+        if std::mem::take(&mut self.refresh_semantics) {
+            lanes |= 1 << SEMANTICS;
+        }
+        if lanes != 0 {
             for index in 0..self.tree.table.slots() {
                 if let Some(node) = self.tree.table.id_at(index) {
-                    self.tree
-                        .dirty_all(node, LaneBits::from_bits(1 << PAINT | 1 << PROPS));
+                    self.tree.dirty_all(node, LaneBits::from_bits(lanes));
                 }
             }
         }
@@ -1435,10 +1450,13 @@ impl Phases {
 
     /// Lane `current`'s boundary flagged memos read in lanes already run:
     /// validate each such reader's memos, and defer it to the next frame
-    /// (definite there) only if one changed (R2-3).
+    /// (definite there) only if one changed.
     fn validate_checks(&mut self, current: u8) {
         let strict = cfg!(debug_assertions) && self.config.strict_phase_writes;
         let mut checks = std::mem::take(&mut self.memos.checks);
+        // A reader of several flagged memos is listed once for each.
+        checks.sort_unstable();
+        checks.dedup();
         for &(node, lane) in &checks {
             if self.validate_reads(node, lane) {
                 assert!(
@@ -1476,25 +1494,28 @@ impl Phases {
 
     /// A check-dirty `node` popped from `lane`: validate the memos it read
     /// there and flush. Returns whether it runs: a memo changed, or an
-    /// upgrade walk made the lane definite (R2-1).
+    /// upgrade walk made the lane definite.
     fn check_pop(&mut self, node: NodeId, lane: u8) -> bool {
         let changed = self.validate_reads(node, lane);
         self.memo_commits();
         self.memo_upgrades();
         let run = changed || !self.tree.work.checked(node, lane);
         self.tree.work.clear_check(node, lane);
+        if !run {
+            self.visits.check_skip();
+        }
         run
     }
 
     /// Commit the read lists the memos' recomputes logged, whatever became
-    /// of the reader that ran them (R2-4).
+    /// of the reader that ran them, before its own.
     fn memo_commits(&mut self) {
         self.memos
             .commit(&mut self.edges, &self.tree.table, &mut self.visits);
     }
 
     /// Each memo that changed: its node readers' lanes become definite,
-    /// and its flagged memo readers Stale (R2-1).
+    /// and its flagged memo readers Stale.
     fn memo_upgrades(&mut self) {
         if !self.memos.has_upgrades() {
             return;

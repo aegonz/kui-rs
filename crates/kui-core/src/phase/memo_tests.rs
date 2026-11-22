@@ -1,6 +1,6 @@
-//! Memos in a window: backdating, the check walk and its upgrade (R2-1),
-//! boundary checks (R2-3), commits past an unmount (R2-4), the summary
-//! push-down, dynamic reads, removal, cycles and the recheck.
+//! Memos in a window: backdating, the check walk and its upgrade walk,
+//! boundary checks, commits past an unmount, the summary push-down,
+//! dynamic reads, removal, cycles, Semantics and the recheck.
 
 use std::cell::{Cell, RefCell};
 
@@ -48,9 +48,22 @@ fn pick(rd: &Rd<'_, lane::Memo>, st: StateId<Inputs>) -> u64 {
     }
 }
 
+/// Memo 0 while `Latest` 0 is 0, memo 1 after: its memo inputs follow
+/// `Latest` 0.
+fn pick_memo(rd: &Rd<'_, lane::Memo>, st: StateId<Inputs>) -> u64 {
+    let inputs = rd.state(st);
+    let at = usize::from(rd.latest(&inputs.latest[0]) != 0);
+    *rd.memo(&inputs.memos[at])
+}
+
 /// A compute that asks for its node, which it has none of.
 fn nodeful(rd: &Rd<'_, lane::Memo>, _st: StateId<Inputs>) -> u64 {
     u64::from(rd.node().index())
+}
+
+/// A compute that asks for props, which it has none of.
+fn propful(rd: &Rd<'_, lane::Memo>, _st: StateId<Inputs>) -> u64 {
+    *rd.props::<u64>()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -144,6 +157,10 @@ impl Body for Reader {
     }
 
     fn props(&mut self, rd: &Rd<'_, lane::Props>, _cx: &mut PropsCx<'_>) {
+        self.read(rd, false);
+    }
+
+    fn semantics(&mut self, rd: &Rd<'_, lane::Semantics>, _cx: &mut SemanticsCx) {
         self.read(rd, false);
     }
 }
@@ -305,7 +322,7 @@ fn a_memo_over_an_equal_memo_is_not_recomputed() {
 }
 
 /// Readers of a memo that changed: two check-dirty node readers both run,
-/// and so does a reader of a memo over it, whichever pops first (R2-1).
+/// and so does a reader of a memo over it, whichever pops first.
 fn readers_of_a_change(w: &mut Window) -> [NodeId; 3] {
     let st = w.st;
     let readers = [
@@ -339,7 +356,7 @@ fn every_check_dirty_reader_of_a_changed_memo_runs() {
 
 /// A memo over a memo that a reader in an earlier lane found changed
 /// recomputes when its own reader pops: the upgrade walk made it Stale
-/// (R2-1, for memo readers).
+/// (the upgrade walk, for memo readers).
 #[test]
 fn a_memo_over_a_memo_changed_in_an_earlier_lane_recomputes() {
     let mut w = Window::new(config(), 0, 1, &[cell_over::<0, 1>, twice::<0>]);
@@ -388,6 +405,15 @@ fn a_memo_cycle_panics() {
     w.reader(Reader::new(st).reading(PAINT, &[Src::M(0)]));
 }
 
+/// A memo's compute has no props to read.
+#[test]
+#[should_panic(expected = "a memo's compute has no props")]
+fn a_memos_compute_has_no_props() {
+    let mut w = Window::new(config(), 0, 0, &[propful]);
+    let st = w.st;
+    w.reader(Reader::new(st).reading(PAINT, &[Src::M(0)]));
+}
+
 /// A memo's compute has no node to name.
 #[test]
 #[should_panic(expected = "a memo's compute has no node")]
@@ -397,21 +423,22 @@ fn a_memos_compute_has_no_node() {
     w.reader(Reader::new(st).reading(PAINT, &[Src::M(0)]));
 }
 
-/// A Paint write that a Measure reader sees through a memo (R2-3): the
+/// A Paint write that a Measure reader sees through a memo: the
 /// boundary validates the memo, and defers the reader only if it changed.
 /// Returns the frame of the write and the reader's Measure runs before
 /// it, after it and after the next frame.
-fn boundary(strict: bool, memo: MemoFn) -> (Frame, [u32; 3], Window, NodeId) {
+fn boundary(strict: bool, memos: &[MemoFn]) -> (Frame, [u32; 3], Window, NodeId) {
     let config = Config {
         strict_phase_writes: strict,
         ..config()
     };
-    let mut w = Window::new(config, 1, 1, &[memo]);
+    let mut w = Window::new(config, 1, 1, memos);
     let st = w.st;
     let mut writer = Reader::new(st).reading(PAINT, &[Src::C(0)]);
     writer.write = Some(0);
     w.reader(writer);
-    let reader = w.reader(Reader::new(st).reading(MEASURE, &[Src::M(0)]));
+    let reads: Vec<Src> = (0..memos.len()).map(Src::M).collect();
+    let reader = w.reader(Reader::new(st).reading(MEASURE, &reads));
     let before = w.measures(reader);
     w.tx[0].store(5);
     let frame = w.frame();
@@ -423,7 +450,7 @@ fn boundary(strict: bool, memo: MemoFn) -> (Frame, [u32; 3], Window, NodeId) {
 
 #[test]
 fn a_boundary_check_whose_memo_is_equal_defers_nothing() {
-    let runs = boundary(true, local_over::<0, 1000>);
+    let runs = boundary(true, &[local_over::<0, 1000>]);
     let (frame, measures, w, _) = runs;
     assert_eq!(frame.deferred, 0, "strict, and not stopped");
     assert_eq!(measures, [measures[0]; 3], "the reader never ran");
@@ -433,7 +460,7 @@ fn a_boundary_check_whose_memo_is_equal_defers_nothing() {
 
 #[test]
 fn a_boundary_check_whose_memo_changed_defers_its_reader() {
-    let (frame, [before, after, next], w, reader) = boundary(false, local_over::<0, 1>);
+    let (frame, [before, after, next], w, reader) = boundary(false, &[local_over::<0, 1>]);
     assert_eq!(frame.deferred, 1);
     assert_eq!((after, next), (before, before + 1), "next frame");
     assert_eq!(w.saw(reader, MEASURE), [6]);
@@ -446,11 +473,21 @@ fn a_boundary_check_whose_memo_changed_defers_its_reader() {
     should_panic(expected = "a Paint write changed a memo")
 )]
 fn a_strict_window_stops_a_debug_build_at_a_changed_boundary_memo() {
-    boundary(true, local_over::<0, 1>);
+    boundary(true, &[local_over::<0, 1>]);
+}
+
+/// A reader of two memos the boundary finds changed is deferred once.
+#[test]
+fn a_reader_of_two_changed_boundary_memos_is_deferred_once() {
+    let memos: [MemoFn; 2] = [local_over::<0, 1>, local_over::<0, 2>];
+    let (frame, [before, after, next], w, reader) = boundary(false, &memos);
+    assert_eq!(frame.deferred, 1);
+    assert_eq!((after, next), (before, before + 1));
+    assert_eq!(w.saw(reader, MEASURE), [6, 3]);
 }
 
 /// A memo first computed in a Build that unmounts its reader keeps its
-/// read list (R2-4): a later reader of it sees its input change.
+/// read list: a later reader of it sees its input change.
 #[test]
 fn a_memo_commit_outlives_a_reader_that_unmounts_itself() {
     let mut w = Window::new(config(), 0, 1, &[cell_over::<0, 1>]);
@@ -540,6 +577,78 @@ fn a_memos_inputs_follow_its_last_compute() {
     w.frame();
     assert_eq!(w.saw(reader, PAINT), [6]);
     assert_eq!(w.memo_runs() - runs, 2);
+    w.phases.check_edges().unwrap();
+}
+
+/// A memo whose memo inputs change: a memo over it validates them, and
+/// the memo it no longer reads marks nothing.
+#[test]
+fn a_memos_memo_inputs_follow_its_last_compute() {
+    let config = Config {
+        recheck_memos: true,
+        ..config()
+    };
+    let memos: [MemoFn; 4] = [cell_over::<1, 1>, cell_over::<2, 1>, pick_memo, twice::<2>];
+    let mut w = Window::new(config, 0, 3, &memos);
+    let st = w.st;
+    let paint = w.reader(Reader::new(st).reading(PAINT, &[Src::M(3)]));
+    let measure = w.reader(Reader::new(st).reading(MEASURE, &[Src::M(2)]));
+    let seen = |w: &Window| (w.saw(measure, MEASURE), w.saw(paint, PAINT));
+    w.tx[1].store(4);
+    w.frame();
+    assert_eq!(seen(&w), (vec![4], vec![8]));
+    w.tx[0].store(1);
+    w.frame();
+    assert_eq!(seen(&w), (vec![0], vec![0]));
+    let (p, m, runs) = (w.paints(paint), w.measures(measure), w.memo_runs());
+    w.tx[1].store(5);
+    w.frame();
+    assert_eq!(
+        (w.paints(paint), w.measures(measure), w.memo_runs()),
+        (p, m, runs),
+        "memo 0 is no input now"
+    );
+    w.tx[2].store(6);
+    w.frame();
+    assert_eq!(seen(&w), (vec![6], vec![12]));
+    w.phases.check_edges().unwrap();
+}
+
+/// A Semantics reader of a memo whose check dirt dropped while Semantics
+/// was off: turned on, every node's Semantics runs, so the memo is
+/// validated and its later changes mark the reader again.
+#[test]
+fn a_memo_read_in_semantics_survives_semantics_off() {
+    let mut w = Window::new(config(), 0, 1, &[cell_over::<0, 1>]);
+    w.phases.set_semantics(true);
+    let st = w.st;
+    let memo = w.reader(Reader::new(st));
+    let direct = w.reader(Reader::new(st));
+    // A mount marks Build to Props, so each reader's Semantics is marked
+    // here.
+    w.reread(memo, SEMANTICS, &[Src::M(0)]);
+    w.reread(direct, SEMANTICS, &[Src::C(0)]);
+    w.frame();
+    let seen = |w: &Window| (w.saw(memo, SEMANTICS), w.saw(direct, SEMANTICS));
+    w.tx[0].store(1);
+    w.frame();
+    assert_eq!(seen(&w), (vec![1], vec![1]), "on: both ran");
+    w.phases.set_semantics(false);
+    w.tx[0].store(2);
+    w.frame();
+    assert_eq!(seen(&w), (vec![1], vec![1]), "off: neither ran");
+    w.phases.set_semantics(true);
+    w.frame();
+    assert_eq!(
+        seen(&w),
+        (vec![2], vec![2]),
+        "the frame after it was turned on"
+    );
+    for value in 3..6 {
+        w.tx[0].store(value);
+        w.frame();
+        assert_eq!(seen(&w), (vec![value], vec![value]));
+    }
     w.phases.check_edges().unwrap();
 }
 

@@ -17,8 +17,10 @@
 //! (`round_caps`); input's: the inputs dispatched (`dispatches`), the hit
 //! tests run (`hit_tests`), the nodes and index boxes they tested
 //! (`hit_nodes`) and the leaves the hit indexes' upkeep wrote
-//! (`index_leaves`); and a keyed reconcile's: the props it compared
-//! (`compares`) and the rebinds it found equal and skipped (`skips`).
+//! (`index_leaves`); a keyed reconcile's: the props it compared
+//! (`compares`) and the rebinds it found equal and skipped (`skips`); and
+//! the check-dirty lanes whose memos stayed equal, popped and skipped
+//! (`check_skips`).
 
 #![forbid(unsafe_code)]
 
@@ -47,6 +49,7 @@ pub struct Visits {
     dry_writes: u64,
     rounds: u64,
     round_caps: u64,
+    check_skips: u64,
 }
 
 impl Visits {
@@ -69,6 +72,7 @@ impl Visits {
         dry_writes: 0,
         rounds: 0,
         round_caps: 0,
+        check_skips: 0,
     };
 
     /// One node visited for lane `lane`: bit `lane` of [`LaneBits`]. A
@@ -212,6 +216,18 @@ impl Visits {
         self.skips += 1;
     }
 
+    /// One check-dirty lane popped whose memos stayed equal: it does not
+    /// run.
+    #[inline]
+    pub const fn check_skip(&mut self) {
+        self.check_skips += 1;
+    }
+
+    /// Check-dirty lanes popped and skipped (not in [`Self::total`]).
+    pub const fn check_skips(&self) -> u64 {
+        self.check_skips
+    }
+
     /// Props a reconcile compared (not in [`Self::total`]).
     pub const fn compares(&self) -> u64 {
         self.compares
@@ -311,6 +327,7 @@ impl Visits {
             dry_writes: self.dry_writes - before.dry_writes,
             rounds: self.rounds - before.rounds,
             round_caps: self.round_caps - before.round_caps,
+            check_skips: self.check_skips - before.check_skips,
         }
     }
 
@@ -335,6 +352,7 @@ impl Visits {
             dry_writes: self.dry_writes + other.dry_writes,
             rounds: self.rounds + other.rounds,
             round_caps: self.round_caps + other.round_caps,
+            check_skips: self.check_skips + other.check_skips,
         }
     }
 }
@@ -395,10 +413,13 @@ mod tests {
             ),
             (1, 2, 1, 1)
         );
+        visits.check_skip();
+        assert_eq!(visits.check_skips(), 1);
         assert_eq!(
             visits.total(),
             8,
-            "edges, layout's per-child costs, input's and a reconcile's are counted apart"
+            "edges, layout's per-child costs, input's, a reconcile's and check skips are \
+             counted apart"
         );
         let before = visits;
         visits.node(3);

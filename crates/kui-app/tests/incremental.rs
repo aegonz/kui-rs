@@ -12,23 +12,42 @@
 use kui_app::testing::incremental::{self, Check, Failure, Run};
 use kui_core::cells::StoreMutant;
 use kui_core::node::Mutant;
-use kui_core::phase::{EdgeMutant, HitMutant, LayoutMutant, MemoMutant, PAINT, ReconcileMutant};
+use kui_core::phase::{
+    EdgeMutant, HitMutant, LayoutMutant, MemoMutant, PAINT, Phases, ReconcileMutant,
+};
 
 #[test]
 fn incremental_equals_fresh_over_the_suite() {
-    passes_and_covers(Run::SUITE.from_env());
+    passes_and_covers(Run::SUITE.from_env(), |_| {});
 }
 
 #[test]
 #[ignore = "10^5 ops; run: cargo test -p kui-app --release --test incremental -- --ignored"]
 fn incremental_equals_fresh_over_a_long_run() {
-    passes_and_covers(Run::LONG.from_env());
+    passes_and_covers(Run::LONG.from_env(), |_| {});
 }
 
-/// `run` passes, every op kind came up, and so did the cases the ops are
-/// there for.
-fn passes_and_covers(run: Run) {
-    let summary = incremental::check(&run).unwrap_or_else(|failure| panic!("{failure}"));
+/// The suite with the memos' recheck off, as a window runs them.
+#[test]
+fn incremental_equals_fresh_over_the_suite_without_the_recheck() {
+    passes_and_covers(Run::SUITE.from_env(), |phases| {
+        phases.set_recheck_memos(false);
+    });
+}
+
+#[test]
+#[ignore = "10^5 ops; run: cargo test -p kui-app --release --test incremental -- --ignored"]
+fn incremental_equals_fresh_over_a_long_run_without_the_recheck() {
+    passes_and_covers(Run::LONG.from_env(), |phases| {
+        phases.set_recheck_memos(false);
+    });
+}
+
+/// `run` passes with `plant` applied to the live window's phases, every
+/// op kind came up, and so did the cases the ops are there for.
+fn passes_and_covers(run: Run, plant: impl FnOnce(&mut Phases)) {
+    let summary =
+        incremental::check_with(&run, plant).unwrap_or_else(|failure| panic!("{failure}"));
     println!("{summary:?}");
     assert_eq!(summary.ops, run.ops);
     for kind in [

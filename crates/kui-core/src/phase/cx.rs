@@ -333,9 +333,13 @@ impl<'f, L: Lane> Rd<'f, L> {
     /// # Panics
     ///
     /// When the node was not made by a reconcile, or its props are not a
-    /// `P`.
+    /// `P`; in a memo's compute, which has none.
     pub fn props<P: 'static>(&self) -> &'f P {
         let Some(props) = self.props else {
+            assert!(
+                L::BIT != lane::Memo::BIT,
+                "a memo's compute has no props: it is shared by its readers"
+            );
             panic!(
                 "{} read the props of {:?}, which a reconcile did not make",
                 L::NAME,

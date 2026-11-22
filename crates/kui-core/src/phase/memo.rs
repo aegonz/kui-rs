@@ -1,6 +1,5 @@
 //! Memos: derived values, read like cells, computed when read and kept
-//! until an input changes (ADR-048 §4; the S5 design note's §4, with
-//! Fable's R2-1 to R2-5).
+//! until an input changes (ADR-048 §4; the S5 design note's §4).
 //!
 //! A memo ([`Memo`]) is made with its state ([`super::StateCx::memo`])
 //! from a function of the state, and read with [`super::Rd::memo`]. Its
@@ -28,17 +27,16 @@
 //! its readers runs. An unequal one marks the memo changed and queues its
 //! upgrade walk, which runs when the reader call returns, before the next
 //! pop: each node reader still check-dirty becomes definitely dirty, and
-//! each flagged memo reader Stale (R2-1). Until that walk, a Check memo
-//! that reads a changed memo recomputes, and a reader that validates it
-//! runs.
+//! each flagged memo reader Stale. Until that walk, a Check memo that
+//! reads a changed memo recomputes, and a reader that validates it runs.
 //!
 //! **Inside a reader call** a memo is interior-mutable: its value a
 //! `OnceCell`, its flags a `Cell`. A recompute logs its reads in a buffer
 //! from the log pool, which keeps its capacity. The memos' commits wait
 //! for the call to return and are made whatever became of the reader, an
 //! unmount included, before the reader's own, so the summary push-down
-//! sees the memo's list (R2-4). An identical list writes nothing, so a
-//! memo over a ticking source writes no edge (R2-2).
+//! sees the memo's list. An identical list writes nothing, so a memo over
+//! a ticking source writes no edge.
 //!
 //! No versions and no durability tiers: marks are pushed, so a memo whose
 //! inputs did not change is never validated again, and a backdated one
@@ -117,7 +115,7 @@ pub enum MemoMutant {
     BackdateAlways,
     /// The upgrade walk passes the node readers by: a second check-dirty
     /// reader of a memo that changed finds it clean and is skipped
-    /// (R2-1's hole).
+    /// (the hole the upgrade walk closes).
     SkipCheck,
 }
 
