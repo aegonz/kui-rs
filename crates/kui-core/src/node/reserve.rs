@@ -43,6 +43,12 @@ impl RecordReserve {
     };
 
     /// Room for one more run of `count` records of `kind` (no run for 0).
+    ///
+    /// A run is the records a node draws one after another in one kind. A
+    /// kind whose extent paint gives (glyphs, series draws) also starts a
+    /// new run at each row change, so every group it draws in is one more
+    /// run: a label drawn in the node's row and again in a group's row is
+    /// two runs. A run that reopens after another kind is one more too.
     #[must_use]
     pub const fn records(self, kind: KindId, count: u32) -> Self {
         if count == 0 {
@@ -64,7 +70,9 @@ impl RecordReserve {
     }
 
     /// Room for one coloured glyph run drawn from up to `bytes` bytes of
-    /// already formatted text: at most one glyph per byte.
+    /// already formatted text: at most one glyph per byte. One run holds
+    /// one row's glyphs: text drawn in several groups needs a run for
+    /// each ([`Self::records`]).
     #[must_use]
     pub const fn glyph_run(self, bytes: u32) -> Self {
         self.records(KindId::Glyph, bytes)

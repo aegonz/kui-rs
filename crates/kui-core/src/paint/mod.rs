@@ -12,8 +12,8 @@
 //!   re-sized when it draws past it. A chunk holds kind runs in recording
 //!   order: a 16-byte header (kind, count), then the run's records. A run
 //!   of a kind whose extent paint gives (glyphs, series draws) keeps its
-//!   pad and row in the header and its bounds in one more block, and a
-//!   row change closes it, since the delta takes such a run in one row.
+//!   pad in the header and its bounds in one more block, and a row change
+//!   closes it, since the delta takes such a run in one row.
 //! - **The cutoff.** After a node's Paint, the scratch is compared with
 //!   its chunk, length and bytes. Equal, nothing is queued; otherwise
 //!   the scratch is copied into the
@@ -42,9 +42,9 @@ mod store;
 mod tests;
 
 use kui_records::{
-    DeltaFlags, FrameDelta, GivenBounds, GlyphRec, KindId, Layer, LineRec, PaletteEntry,
-    PaletteRangeError, PropId, QuadRec, Record, RowIndex, RowKind, RowLocal, SegmentHeader,
-    SegmentId, SegmentRecorder, SeriesDrawRec,
+    AA_PAD_PX, DeltaFlags, Footprint, FrameDelta, GivenBounds, GlyphRec, KindId, Layer, LineRec,
+    PaletteEntry, PaletteRangeError, PropId, QuadRec, Record, RowIndex, RowKind, RowLocal,
+    SegmentHeader, SegmentId, SegmentRecorder, SeriesDrawRec,
 };
 
 use crate::node::{LabelChange, NodeFlags, NodeId, NodeTable, RecordReserve};
@@ -97,7 +97,9 @@ pub struct StoredSegment {
     /// Its records, in recording order: each one's kind and bytes.
     pub records: Vec<(KindId, Vec<u8>)>,
     /// The bounds and pad of each run whose kind does not carry its extent
-    /// (glyphs, series draws), in recording order, as paint gave them.
+    /// (glyphs, series draws), in recording order: the union of the
+    /// bounds paint gave, and the largest pad it gave floored at
+    /// [`kui_records::AA_PAD_PX`], as the delta holds them.
     pub bounds: Vec<([f32; 4], f32)>,
 }
 
@@ -162,7 +164,8 @@ struct Dir {
     chunk: Chunk,
     /// Blocks recorded in the chunk.
     len: u32,
-    /// The blocks its reserve allows: its records and a header a run.
+    /// The blocks its reserve allows: its records, a header a run, and a
+    /// bounds block for each run of a kind whose extent paint gives.
     reserve_blocks: u32,
     /// Its segment is live on the drawing side.
     published: bool,
@@ -233,7 +236,7 @@ impl Dir {
 
 /// The buffer one Paint call records into: kind runs, each a header block
 /// `[kind, count, 0, 0]` and then its records. A run of a kind whose
-/// extent paint gives has the header `[kind, count, pad bits, row]` and
+/// extent paint gives has the header `[kind, count, pad bits, 0]` and
 /// then a block of its bounds' bits before its records.
 #[derive(Debug)]
 pub(crate) struct Scratch {
@@ -270,7 +273,9 @@ impl Scratch {
     }
 
     /// Append `record`, opening a run when its kind is not the open one's.
-    pub(crate) fn push<R: Record>(&mut self, record: &R) {
+    /// Only kinds that carry their extent: a glyph or a series draw goes
+    /// through [`Self::push_given`].
+    pub(crate) fn push<R: Footprint>(&mut self, record: &R) {
         const { assert!(R::SIZE % 16 == 0 && align_of::<R>() == 16) };
         let records: &[Block] = bytemuck::cast_slice(std::slice::from_ref(record));
         let header = match self.open {
@@ -299,8 +304,11 @@ impl Scratch {
     /// `bounds` (in its row's units) grown by `pad` device pixels. It joins
     /// the open run when that run has its kind and its row, which takes
     /// the union of the bounds and the larger pad; otherwise it opens one.
+    /// The pad is kept floored at [`AA_PAD_PX`], as the delta floors it,
+    /// so a pad below the fringe (or NaN) changes nothing the cutoff sees.
     pub(crate) fn push_given<R: GivenBounds>(&mut self, record: &R, bounds: [f32; 4], pad: f32) {
         const { assert!(R::SIZE % 16 == 0 && align_of::<R>() == 16) };
+        let pad = pad.max(AA_PAD_PX);
         let records: &[Block] = bytemuck::cast_slice(std::slice::from_ref(record));
         let row = record.row();
         let open = match self.open {
@@ -324,7 +332,7 @@ impl Scratch {
         } else {
             let at = self.blocks.len();
             self.blocks
-                .push(Block([R::KIND as u32, 1, pad.to_bits(), row]));
+                .push(Block([R::KIND as u32, 1, pad.to_bits(), 0]));
             self.blocks.push(Block(bounds.map(f32::to_bits)));
             self.open = Some(Open {
                 at,
@@ -389,15 +397,17 @@ fn blocks_of(kind: KindId) -> usize {
 
 /// The kind a run header names.
 fn kind_of(kind: u32) -> KindId {
-    [
-        KindId::Quad,
-        KindId::Line,
-        KindId::Glyph,
-        KindId::SeriesDraw,
-    ]
-    .into_iter()
-    .find(|known| *known as u32 == kind)
-    .unwrap_or_else(|| unreachable!("paint records no kind {kind}"))
+    const QUAD: u32 = KindId::Quad as u32;
+    const LINE: u32 = KindId::Line as u32;
+    const GLYPH: u32 = KindId::Glyph as u32;
+    const SERIES: u32 = KindId::SeriesDraw as u32;
+    match kind {
+        QUAD => KindId::Quad,
+        LINE => KindId::Line,
+        GLYPH => KindId::Glyph,
+        SERIES => KindId::SeriesDraw,
+        _ => unreachable!("paint records no kind {kind}"),
+    }
 }
 
 /// One stored run: its kind, the bounds and pad paint gave (for a kind

@@ -51,7 +51,10 @@ impl GlyphRec {
     /// The same glyph with the common `bits` added; only
     /// [`flags::SETTABLE`] bits are taken. With [`flags::SNAP`] the glyph's
     /// device origin snaps to the nearest pixel edge before its raster is
-    /// placed.
+    /// placed. A glyph run's footprint is the bounds and pad paint gives
+    /// ([`crate::SegmentRecorder::push_with_bounds`]), with no pad of the
+    /// record's own, so the pad of a run of snapped glyphs includes
+    /// [`crate::SNAP_PAD_PX`].
     pub const fn with_common_flags(mut self, bits: u32) -> Self {
         self.flags |= bits & flags::SETTABLE;
         self

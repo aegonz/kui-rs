@@ -1214,12 +1214,29 @@ impl PaintCx<'_> {
     /// Append `record`, a kind whose extent paint gives (a glyph, a series
     /// draw), drawing within `bounds` in its row's units, grown by `pad`
     /// device pixels. The caller builds the record with the row and in the
-    /// units it draws in.
+    /// units it draws in. A snapped record's pad includes the half pixel
+    /// snapping can move it ([`kui_records::SNAP_PAD_PX`]).
+    ///
+    /// # Panics
+    ///
+    /// In a debug build, when `bounds` is not finite and ordered (x0 <= x1,
+    /// y0 <= y1) or `pad` is not finite: the delta takes only such bounds,
+    /// so the fault is named here rather than at publish.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "text and series draws are its callers to come")
     )]
     pub(crate) fn push_given<R: GivenBounds>(&mut self, record: &R, bounds: [f32; 4], pad: f32) {
+        debug_assert!(
+            bounds.iter().all(|v| v.is_finite())
+                && bounds[0] <= bounds[2]
+                && bounds[1] <= bounds[3]
+                && pad.is_finite(),
+            "{:?} drew a {:?} run within {bounds:?} padded by {pad}: the bounds must be \
+             finite and ordered and the pad finite",
+            self.node,
+            R::KIND
+        );
         self.scratch.push_given(record, bounds, pad);
     }
 

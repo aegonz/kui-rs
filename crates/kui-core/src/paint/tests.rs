@@ -1,8 +1,9 @@
 //! Runs whose bounds paint gives (glyphs, series draws), through a
 //! window's frames: their bounds and pad reach the delta, a row or kind
-//! change closes one, the cutoff and the replay keep them, and a reserve
-//! counts their extra block. No public verb draws them yet, so a body
-//! pushes them through the crate's own [`PaintCx::push_given`].
+//! change closes one, the cutoff, the replay, a chunk move and a new
+//! reserve keep them, and a reserve counts their extra block. No public
+//! verb draws them yet, so a body pushes them through the crate's own
+//! [`PaintCx::push_given`].
 
 use kui_records::{
     AA_PAD_PX, DeltaCapacity, FrameDelta, GlyphRec, KindId, Paint, RowIndex, Run, SeriesDrawRec,
@@ -10,7 +11,7 @@ use kui_records::{
 };
 
 use crate::node::{LaneBits, MountSpec, NodeId, NodeKind, RecordReserve, SegmentSpec};
-use crate::phase::{Body, Config, PAINT, PaintCx, Phases, Rd, lane};
+use crate::phase::{BUILD, Body, BuildCx, Config, PAINT, PaintCx, Phases, Rd, lane};
 use crate::slots::At;
 
 const CAP: DeltaCapacity = DeltaCapacity {
@@ -21,6 +22,7 @@ const CAP: DeltaCapacity = DeltaCapacity {
     ids: 256,
 };
 const PAINT_LANE: LaneBits = LaneBits::from_bits(1 << PAINT);
+const BUILD_LANE: LaneBits = LaneBits::from_bits(1 << BUILD);
 
 /// One thing a [`Given`] body draws.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -34,19 +36,42 @@ enum Item {
         bounds: [f32; 4],
         pad: f32,
     },
-    /// A series draw of range `range`, giving `bounds`.
-    Series { range: u32, bounds: [f32; 4] },
+    /// A series draw of range `range`, giving `bounds` grown by `pad`.
+    Series {
+        range: u32,
+        bounds: [f32; 4],
+        pad: f32,
+    },
     /// A quad filling `rect`.
     Quad([f32; 4]),
+    /// `item` drawn in a group with the node's first row.
+    InGroup(Glyph),
 }
 
-/// A node that draws its items in order.
+/// A glyph [`Item::InGroup`] draws: at `origin` in slot `slot`, giving
+/// `bounds`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Glyph {
+    origin: [f32; 2],
+    slot: u32,
+    bounds: [f32; 4],
+}
+
+/// A node that draws its items in order, and takes `reserve` as its
+/// reserve at its next Build.
 #[derive(Debug, Default)]
 struct Given {
     items: Vec<Item>,
+    reserve: Option<RecordReserve>,
 }
 
 impl Body for Given {
+    fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        if let Some(reserve) = self.reserve.take() {
+            cx.set_reserve(cx.node(), reserve).expect("a reserve");
+        }
+    }
+
     fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
         for &item in &self.items {
             match item {
@@ -62,11 +87,23 @@ impl Body for Given {
                     let glyph = GlyphRec::new(origin, slot, Paint::slot(1), row);
                     cx.push_given(&glyph, bounds, pad);
                 }
-                Item::Series { range, bounds } => {
+                Item::Series { range, bounds, pad } => {
                     let draw = SeriesDrawRec::new(range, 0, [1, 2, 3, 4], cx.row, cx.row);
-                    cx.push_given(&draw, bounds, 0.0);
+                    cx.push_given(&draw, bounds, pad);
                 }
                 Item::Quad(rect) => cx.fill_rect(rect, Paint::slot(2)),
+                Item::InGroup(Glyph {
+                    origin,
+                    slot,
+                    bounds,
+                }) => {
+                    let row = cx.row(0).expect("the node owns a row");
+                    cx.group(row, |cx| {
+                        let slot = SlotRef::new(slot, 1).expect("a slot");
+                        let glyph = GlyphRec::new(origin, slot, Paint::slot(1), cx.row);
+                        cx.push_given(&glyph, bounds, 0.0);
+                    });
+                }
             }
         }
     }
@@ -108,9 +145,15 @@ impl Window {
     /// A segment root under the window's root drawing `items`, reserving
     /// `reserve`, its mount frame run.
     fn mount(&mut self, reserve: RecordReserve, items: Vec<Item>) -> NodeId {
+        self.mount_rows(reserve, 0, items)
+    }
+
+    /// [`Self::mount`], the node owning `rows` rows.
+    fn mount_rows(&mut self, reserve: RecordReserve, rows: u8, items: Vec<Item>) -> NodeId {
         let root = self.phases.root();
         let spec = MountSpec {
             reserve,
+            rows,
             ..MountSpec::new(NodeKind::new(1))
         }
         .segment(SegmentSpec {
@@ -120,7 +163,15 @@ impl Window {
         let node = self
             .phases
             .lease()
-            .mount(Some(root), At::End, spec, Given { items })
+            .mount(
+                Some(root),
+                At::End,
+                spec,
+                Given {
+                    items,
+                    reserve: None,
+                },
+            )
             .expect("a mount");
         self.frame(false);
         node
@@ -130,6 +181,13 @@ impl Window {
         let mut lease = self.phases.lease();
         lease.body_mut::<Given>(node).expect("a body").items = items;
         lease.dirty(node, PAINT_LANE);
+    }
+
+    /// Give `node` the reserve `reserve` at its next Build.
+    fn set_reserve(&mut self, node: NodeId, reserve: RecordReserve) {
+        let mut lease = self.phases.lease();
+        lease.body_mut::<Given>(node).expect("a body").reserve = Some(reserve);
+        lease.dirty(node, BUILD_LANE);
     }
 
     /// The runs of `delta`'s write of `node`, if it has one.
@@ -222,15 +280,104 @@ fn a_row_or_kind_change_closes_a_given_run() {
 }
 
 #[test]
+fn a_series_draw_right_after_glyphs_in_their_row_opens_its_own_run() {
+    let mut w = Window::new();
+    let series = [0.0, 0.0, 300.0, 120.0];
+    let node = w.mount(
+        RecordReserve::NONE
+            .glyph_run(1)
+            .records(KindId::SeriesDraw, 1),
+        vec![
+            glyph(0.0, 1, LEFT, 0.0),
+            Item::Series {
+                range: 9,
+                bounds: series,
+                pad: 0.0,
+            },
+        ],
+    );
+    let runs = w.runs(node);
+    let shape: Vec<(KindId, u32, u32, [f32; 4])> = runs
+        .iter()
+        .map(|run| (run.kind, run.count, run.row, run.bounds))
+        .collect();
+    let row = runs[0].row;
+    assert_eq!(
+        shape,
+        [
+            (KindId::Glyph, 1, row, LEFT),
+            (KindId::SeriesDraw, 1, row, series)
+        ]
+    );
+}
+
+#[test]
+fn text_a_group_s_text_and_text_are_three_runs_in_their_rows() {
+    let mut w = Window::new();
+    let grouped = Item::InGroup(Glyph {
+        origin: [2.0, 3.0],
+        slot: 4,
+        bounds: [1.0, 1.0, 5.0, 6.0],
+    });
+    let node = w.mount_rows(
+        RecordReserve::NONE.glyph_run(1).glyph_run(1).glyph_run(1),
+        1,
+        vec![glyph(0.0, 1, LEFT, 0.0), grouped, glyph(8.0, 2, RIGHT, 0.0)],
+    );
+    let own = w
+        .phases
+        .nodes()
+        .node(node)
+        .expect("mounted")
+        .rows()
+        .get(0)
+        .expect("one row")
+        .index();
+    let runs = w.runs(node);
+    let shape: Vec<(u32, u32, [f32; 4])> = runs
+        .iter()
+        .map(|run| (run.count, run.row, run.bounds))
+        .collect();
+    let origin = runs[0].row;
+    assert_ne!(origin, own);
+    assert_eq!(
+        shape,
+        [
+            (1, origin, LEFT),
+            (1, own, [1.0, 1.0, 5.0, 6.0]),
+            (1, origin, RIGHT)
+        ]
+    );
+    let stats = w.phases.paint_stats();
+    assert_eq!((stats.bad_groups, stats.over_reserve), (0, 0));
+}
+
+#[test]
 fn an_equal_given_run_is_cut_off_and_a_bounds_change_alone_writes() {
     let mut w = Window::new();
     let items = vec![glyph(0.0, 1, LEFT, 0.0), glyph(8.0, 2, RIGHT, 0.0)];
     let node = w.mount(RecordReserve::NONE.glyph_run(2), items.clone());
+    let warm = w.phases.paint_stats();
     w.edit(node, items.clone());
     w.frame(false);
     assert!(
         Window::runs_in(&w.delta, node).is_none(),
         "an equal re-record writes nothing"
+    );
+    let after = w.phases.paint_stats();
+    assert_eq!(after.equal, warm.equal + 1, "anchor: it re-recorded");
+    assert_eq!(
+        (after.scratch_grows, after.pages, after.chunk_moves),
+        (warm.scratch_grows, warm.pages, warm.chunk_moves),
+        "a warm re-record of given runs grows nothing"
+    );
+    let mut under = items.clone();
+    under[0] = glyph(0.0, 1, LEFT, 0.5);
+    w.edit(node, under);
+    w.frame(false);
+    assert!(
+        Window::runs_in(&w.delta, node).is_none(),
+        "a pad below the fringe is the fringe: nothing to write"
     );
     let mut wider = items.clone();
     wider[1] = glyph(8.0, 2, [8.0, 0.0, 20.0, 14.0], 0.0);
@@ -250,13 +397,17 @@ fn a_series_draw_takes_the_given_bounds_path() {
     let bounds = [0.0, 0.0, 300.0, 120.0];
     let node = w.mount(
         RecordReserve::NONE.records(KindId::SeriesDraw, 1),
-        vec![Item::Series { range: 9, bounds }],
+        vec![Item::Series {
+            range: 9,
+            bounds,
+            pad: 2.5,
+        }],
     );
     let runs = w.runs(node);
     assert_eq!(runs.len(), 1);
     assert_eq!(
-        (runs[0].kind, runs[0].count, runs[0].bounds),
-        (KindId::SeriesDraw, 1, bounds)
+        (runs[0].kind, runs[0].count, runs[0].bounds, runs[0].pad),
+        (KindId::SeriesDraw, 1, bounds, 2.5)
     );
     let draws = w
         .delta
@@ -265,43 +416,154 @@ fn a_series_draw_takes_the_given_bounds_path() {
     assert_eq!(draws[0].range, 9);
 }
 
+/// Each run's kind, count, bounds and pad.
+fn strip(runs: &[Run]) -> Vec<(KindId, u32, [f32; 4], f32)> {
+    runs.iter()
+        .map(|run| (run.kind, run.count, run.bounds, run.pad))
+        .collect()
+}
+
+/// The runs a FULL replay of `w`'s store writes for `node`.
+fn replayed(w: &mut Window, node: NodeId) -> Vec<Run> {
+    let mut replay = FrameDelta::with_capacity(CAP);
+    w.phases.replay(&mut replay);
+    Window::runs_in(&replay, node).expect("replayed")
+}
+
+const SERIES: [f32; 4] = [0.0, 0.0, 300.0, 120.0];
+
 #[test]
 fn the_replay_and_the_stored_segment_keep_the_bounds() {
     let mut w = Window::new();
     let node = w.mount(
-        RecordReserve::NONE.glyph_run(3).records(KindId::Quad, 1),
+        RecordReserve::NONE
+            .glyph_run(3)
+            .records(KindId::Quad, 1)
+            .records(KindId::SeriesDraw, 1),
         vec![
             glyph(0.0, 1, LEFT, 1.5),
             Item::Quad([0.0, 0.0, 4.0, 4.0]),
             glyph(8.0, 2, RIGHT, 0.0),
+            Item::Series {
+                range: 9,
+                bounds: SERIES,
+                pad: 2.5,
+            },
         ],
     );
+    let literal = [
+        (KindId::Glyph, 1, LEFT, 1.5),
+        (KindId::Quad, 1, [0.0, 0.0, 4.0, 4.0], AA_PAD_PX + 0.5),
+        (KindId::Glyph, 1, RIGHT, AA_PAD_PX),
+        (KindId::SeriesDraw, 1, SERIES, 2.5),
+    ];
     let written = w.runs(node);
-    let mut replay = FrameDelta::with_capacity(CAP);
-    w.phases.replay(&mut replay);
-    let replayed = Window::runs_in(&replay, node).expect("replayed");
-    let strip = |runs: &[Run]| -> Vec<(KindId, u32, u32, [f32; 4], f32)> {
-        runs.iter()
-            .map(|run| (run.kind, run.count, run.row, run.bounds, run.pad))
-            .collect()
-    };
-    assert_eq!(strip(&replayed), strip(&written));
+    assert_eq!(strip(&written), literal);
+    let replayed = replayed(&mut w, node);
+    assert_eq!(strip(&replayed), literal);
+    let rows = |runs: &[Run]| runs.iter().map(|run| run.row).collect::<Vec<_>>();
+    assert_eq!(rows(&replayed), rows(&written));
     let stored = w.phases.stored_segment(node).expect("stored");
-    assert_eq!(stored.bounds, [(LEFT, 1.5), (RIGHT, 0.0)], "as given");
+    assert_eq!(
+        stored.bounds,
+        [(LEFT, 1.5), (RIGHT, AA_PAD_PX), (SERIES, 2.5)],
+        "as the delta holds them"
+    );
     let kinds: Vec<KindId> = stored.records.iter().map(|(kind, _)| *kind).collect();
-    assert_eq!(kinds, [KindId::Glyph, KindId::Quad, KindId::Glyph]);
+    assert_eq!(
+        kinds,
+        [
+            KindId::Glyph,
+            KindId::Quad,
+            KindId::Glyph,
+            KindId::SeriesDraw
+        ]
+    );
 }
 
 #[test]
 fn a_reserve_holds_a_given_run_s_extra_block() {
     let mut w = Window::new();
     let before = w.phases.paint_stats();
-    let items: Vec<Item> = (0..4).map(|k| glyph(k as f32, k, LEFT, 0.0)).collect();
-    w.mount(RecordReserve::NONE.glyph_run(4), items);
+    // Four glyphs (8 blocks) and two quads (6) in two runs: with the
+    // bounds block, 17 blocks, one past the 16-block class a reserve
+    // without it would take.
+    let mut items: Vec<Item> = (0..4).map(|k| glyph(k as f32, k, LEFT, 0.0)).collect();
+    items.extend([Item::Quad([0.0; 4]), Item::Quad([1.0; 4])]);
+    w.mount(
+        RecordReserve::NONE.glyph_run(4).records(KindId::Quad, 2),
+        items,
+    );
     let after = w.phases.paint_stats();
     assert_eq!(
         after.over_reserve, before.over_reserve,
         "within the reserve"
     );
     assert_eq!(after.chunk_moves, before.chunk_moves, "the chunk stays put");
+}
+
+#[test]
+fn a_chunk_move_and_a_new_reserve_keep_a_given_run() {
+    let mut w = Window::new();
+    let node = w.mount(
+        RecordReserve::NONE.glyph_run(1),
+        vec![glyph(0.0, 1, LEFT, 0.0)],
+    );
+    let six: Vec<Item> = (0..6)
+        .map(|k| {
+            glyph(
+                k as f32 * 8.0,
+                k,
+                [k as f32 * 8.0, 0.0, k as f32 * 8.0 + 8.0, 12.0],
+                2.0,
+            )
+        })
+        .collect();
+    let literal = [(KindId::Glyph, 6, [0.0, 0.0, 48.0, 12.0], 2.0)];
+    let before = w.phases.paint_stats();
+    w.edit(node, six.clone());
+    w.frame(false);
+    let moved = w.phases.paint_stats();
+    assert_eq!(
+        moved.chunk_moves,
+        before.chunk_moves + 1,
+        "anchor: six glyphs outgrow the chunk"
+    );
+    assert_eq!(strip(&w.runs(node)), literal);
+    assert_eq!(strip(&replayed(&mut w, node)), literal, "after the move");
+
+    w.set_reserve(node, RecordReserve::NONE.glyph_run(20));
+    w.frame(false);
+    assert_eq!(strip(&replayed(&mut w, node)), literal, "after the reserve");
+    let stored = w.phases.stored_segment(node).expect("stored");
+    assert_eq!(stored.bounds, [([0.0, 0.0, 48.0, 12.0], 2.0)]);
+    w.edit(node, six);
+    w.frame(false);
+    assert!(
+        Window::runs_in(&w.delta, node).is_none(),
+        "the copied chunk equals a re-record"
+    );
+    assert_eq!(w.phases.paint_stats().equal, moved.equal + 1);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "the bounds must be finite and ordered")]
+fn inverted_bounds_are_named_at_the_paint_call() {
+    let mut w = Window::new();
+    w.mount(
+        RecordReserve::NONE.glyph_run(1),
+        vec![glyph(0.0, 1, [8.0, 0.0, 0.0, 12.0], 0.0)],
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "the bounds must be finite and ordered")]
+fn a_nan_pad_is_named_at_the_paint_call() {
+    let mut w = Window::new();
+    w.mount(
+        RecordReserve::NONE.glyph_run(1),
+        vec![glyph(0.0, 1, LEFT, f32::NAN)],
+    );
 }
