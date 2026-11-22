@@ -321,6 +321,32 @@ fn an_equal_rebind_skips_the_child_and_its_subtree() {
     );
 }
 
+/// F-230: with Semantics on, a child a reconcile mounts runs its
+/// Semantics in its first frame, and so does the grandchild it keeps, once
+/// each. Its Semantics then read its props, so an unequal rebind re-runs
+/// it, and not its sibling's.
+#[test]
+fn a_reconciled_mount_runs_its_semantics_while_semantics_is_on() {
+    let reads = 1 << SEMANTICS;
+    let mut w = Window::new(vec![(0, 1, reads)]);
+    w.phases.set_semantics(true);
+    w.frame();
+    let sibling = w.list().ids[0];
+    assert_eq!(w.item(sibling).runs()[SEMANTICS as usize], 1);
+    w.set_list(vec![(0, 1, reads), (1, 5, reads | Does::GRAND)]);
+    let child = w.list().ids[1];
+    let below = w.item(child).grand.expect("a grandchild");
+    let semantics = |w: &Window, node| w.item(node).runs()[SEMANTICS as usize];
+    assert_eq!(semantics(&w, child), 1, "the new child runs its Semantics");
+    assert_eq!(semantics(&w, below), 1, "and so does its grandchild");
+    w.frame();
+    assert_eq!((semantics(&w, child), semantics(&w, below)), (1, 1), "once");
+    w.set_list(vec![(0, 1, reads), (1, 6, reads | Does::GRAND)]);
+    assert_eq!(w.item(child).seen.get(), 6);
+    assert_eq!(semantics(&w, child), 2, "an unequal rebind re-runs it");
+    assert_eq!(semantics(&w, sibling), 1, "and not its equal sibling");
+}
+
 /// An unequal rebind re-runs exactly the lanes whose last run read the
 /// props: Build and Props for one child, Measure for another.
 #[test]

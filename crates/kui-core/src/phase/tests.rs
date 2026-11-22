@@ -1216,8 +1216,10 @@ fn a_full_work_list_with_no_unmount_grows_without_a_drop() {
 }
 
 /// A node mounted while Semantics is on runs its Semantics in its first
-/// frame, whether a lease or a Build mounts it (F-230). One mounted while
-/// it is off is not listed for it, and runs it once Semantics is on.
+/// frame, whether a lease or a Build mounts it (F-230), and that run's
+/// reads re-run it alone. One mounted while it is off is not listed for
+/// it, and runs it once Semantics is on; so does one whose mark Semantics
+/// going off dropped.
 #[test]
 fn a_node_mounted_while_semantics_is_on_runs_its_semantics() {
     /// Mounts one probe under itself in its first Build.
@@ -1236,8 +1238,8 @@ fn a_node_mounted_while_semantics_is_on_runs_its_semantics() {
             }
         }
     }
-    let mut w = Window::new(config(), 0, 0);
-    let spec = MountSpec::new(NodeKind::new(1));
+    let mut w = Window::new(config(), 1, 0);
+    let (st, spec) = (w.st, MountSpec::new(NodeKind::new(1)));
     let root = w.phases.root();
     let off = w
         .phases
@@ -1251,16 +1253,79 @@ fn a_node_mounted_while_semantics_is_on_runs_its_semantics() {
     let semantics = |w: &mut Window, node| w.runs(node)[SEMANTICS as usize];
     assert_eq!(semantics(&mut w, off), 0, "off: no run");
     w.phases.set_semantics(true);
+    // Mounted before the frame that runs every node's: listed by both.
+    let early = w
+        .phases
+        .lease()
+        .mount(Some(root), At::End, spec, Probe::default())
+        .unwrap();
     w.frame();
     assert_eq!(semantics(&mut w, off), 1, "turned on, every node runs");
-    let leased = w.probe(Probe::default());
+    let leased = w.probe(Probe::reading(st, SEMANTICS, &[Src::L(0)]));
     let mounter = w.mount(spec, Mounter { child: None });
     let built = w.phases.body::<Mounter>(mounter).unwrap().child.unwrap();
     for (node, name) in [(leased, "a lease's mount"), (built, "a Build's mount")] {
         assert_eq!(semantics(&mut w, node), 1, "{name} runs in its first frame");
     }
     w.frame();
-    for node in [off, leased, built] {
+    for node in [off, early, leased, built] {
         assert_eq!(semantics(&mut w, node), 1, "and once");
     }
+    // The first run's reads were kept: a write re-runs its Semantics alone.
+    let before = w.runs(leased);
+    w.set(0, 5);
+    w.frame();
+    let mut after = w.runs(leased);
+    assert_eq!(after[SEMANTICS as usize], 2, "its read re-runs it");
+    assert_eq!(w.body(leased).saw(SEMANTICS), [5]);
+    after[SEMANTICS as usize] = 1;
+    assert_eq!(after, before, "and no other lane");
+    w.phases.check_edges().unwrap();
+    // A mount's mark dropped when Semantics goes off before its frame is
+    // owed when Semantics comes back on: the node runs once then.
+    let dropped = w
+        .phases
+        .lease()
+        .mount(Some(root), At::End, spec, Probe::default())
+        .unwrap();
+    assert!(listed(&w, dropped), "on: a mount lists Semantics");
+    w.phases.set_semantics(false);
+    w.frame();
+    assert_eq!(semantics(&mut w, dropped), 0, "turned off first: no run");
+    assert!(!listed(&w, dropped), "and its mark is dropped");
+    w.phases.set_semantics(true);
+    w.frame();
+    assert_eq!(semantics(&mut w, dropped), 1, "turned on again: one run");
+    w.frame();
+    assert_eq!(semantics(&mut w, dropped), 1, "and only one");
+}
+
+/// Turning Semantics on asks for the frame that runs every node's, and
+/// turning it off before that frame owes nothing; turned off and on again
+/// between two frames that ran it, nothing was dropped and nothing re-runs.
+#[test]
+fn turning_semantics_on_asks_for_a_frame_and_off_again_owes_nothing() {
+    let mut w = Window::new(config(), 0, 0);
+    let node = w.probe(Probe::default());
+    assert!(!w.phases.wants_frame(), "idle");
+    let semantics = |w: &mut Window| w.runs(node)[SEMANTICS as usize];
+    // On then off before a frame: no frame asked, no node listed or run.
+    w.phases.set_semantics(true);
+    assert!(w.phases.wants_frame(), "on: the refresh asks for a frame");
+    w.phases.set_semantics(false);
+    assert!(!w.phases.wants_frame(), "off again: nothing owed");
+    w.frame();
+    assert_eq!(semantics(&mut w), 0);
+    assert!(w.phases.tree.work.is_empty(SEMANTICS), "nothing was listed");
+    // On: one frame runs every node's, then nothing more is owed.
+    w.phases.set_semantics(true);
+    w.frame();
+    assert_eq!(semantics(&mut w), 1, "turned on: every node runs");
+    assert!(!w.phases.wants_frame(), "and the refresh is done");
+    // Off and on again between two frames that ran it: nothing re-runs.
+    w.phases.set_semantics(false);
+    w.phases.set_semantics(true);
+    assert!(!w.phases.wants_frame(), "nothing was dropped");
+    w.frame();
+    assert_eq!(semantics(&mut w), 1, "no second refresh");
 }
