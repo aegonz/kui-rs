@@ -473,6 +473,8 @@ impl PendingWrites {
                     is_open: false,
                     api: crate::command::EncodingApi::InternalUse,
                     label: "(wgpu internal) PendingWrites command encoder".into(),
+                    #[cfg(all(metal, feature = "std"))]
+                    kui_last: None,
                 },
                 trackers: Tracker::new(device.ordered_buffer_usages, device.ordered_texture_usages),
                 temp_resources: mem::take(&mut self.temp_resources),
@@ -1358,6 +1360,11 @@ impl Queue {
             .map_err(|(index, e)| (index, e.into()))?;
         let submit_index = submission.index;
 
+        // KUI patch (KUI-PATCH.md): the newest command buffer's last
+        // recorded Metal buffer, for the submitting thread.
+        #[cfg(all(metal, feature = "std"))]
+        let mut kui_end = None;
+
         let res = 'error: {
             let mut used_surface_textures = track::TextureUsageScope::default();
 
@@ -1443,6 +1450,15 @@ impl Queue {
                             &submission.snatch_guard,
                         ) {
                             break 'error Err(e.into());
+                        }
+
+                        // KUI patch: the frame's own last buffer, taken
+                        // before the transit and present buffers join; a
+                        // command buffer that recorded nothing keeps the
+                        // last one's.
+                        #[cfg(all(metal, feature = "std"))]
+                        if let Some(end) = baked.encoder.kui_last.take() {
+                            kui_end = Some(end);
                         }
 
                         // execute resource transitions
@@ -1532,6 +1548,8 @@ impl Queue {
                 Ok(result) => result,
                 Err(e) => break 'error Err(e.into()),
             };
+            #[cfg(all(metal, feature = "std"))]
+            crate::kui::record(kui_end.take());
 
             profiling::scope!("cleanup");
 

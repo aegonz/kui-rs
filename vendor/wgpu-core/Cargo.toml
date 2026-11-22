@@ -57,7 +57,11 @@ gles = [
     "wgpu-core-deps-emscripten/gles",
 ]
 glsl = ["naga/glsl-in"]
-metal = ["wgpu-core-deps-apple/metal"]
+metal = [
+    "wgpu-core-deps-apple/metal",
+    "dep:objc2",
+    "dep:objc2-metal",
+]
 noop = []
 observe_locks = [
     "std",
@@ -227,6 +231,21 @@ optional = true
 [target.'cfg(target_vendor = "apple")'.dependencies.wgpu-core-deps-apple]
 version = "30.0.0"
 optional = true
+
+# KUI patch (KUI-PATCH.md): the frame-end capture's Metal types. Both
+# packages are already in KUI's lock through wgpu-hal.
+[target.'cfg(target_vendor = "apple")'.dependencies.objc2]
+version = "0.6.3"
+optional = true
+
+[target.'cfg(target_vendor = "apple")'.dependencies.objc2-metal]
+version = "0.3.2"
+features = [
+    "std",
+    "MTLCommandBuffer",
+]
+optional = true
+default-features = false
 
 [lints.rust]
 missing_debug_implementations = "warn"
