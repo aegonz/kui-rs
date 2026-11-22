@@ -242,12 +242,16 @@ impl KindAlloc {
     /// The frame being built ends with no submission (nothing staged), so
     /// no submission after `last` reads what it freed: blocks queued for a
     /// later one wait for `last` instead, and are not held until some later
-    /// frame submits.
+    /// frame submits. The queue is in reader order, so only its back, this
+    /// frame's frees, can wait past `last`.
     pub(crate) fn unsubmitted(&mut self, last: u64) {
         let len = self.pending.len();
-        for at in 0..self.queued {
+        for at in (0..self.queued).rev() {
             let entry = &mut self.pending[(self.head + at) % len];
-            entry.reader = entry.reader.min(last);
+            if entry.reader <= last {
+                break;
+            }
+            entry.reader = last;
         }
         self.reset_reader = self.reset_reader.min(last);
     }
@@ -316,6 +320,25 @@ mod tests {
         alloc.retire(9);
         assert_eq!(alloc.pending_len(), 0);
         assert_eq!(alloc.live_records(), 0);
+    }
+
+    /// A frame that ends with no submission: its frees, queued for the
+    /// submission it would have made (5), wait for the last one made (4);
+    /// an earlier frame's free keeps its own reader.
+    #[test]
+    fn frees_of_a_frame_that_submits_nothing_wait_for_the_last_submission() {
+        let mut alloc = KindAlloc::new(16, 8);
+        let blocks: Vec<Block> = (0..3).map(|_| alloc.alloc(4, 0).expect("room").0).collect();
+        for (block, reader) in blocks.iter().zip([3, 5, 5]) {
+            alloc.free(*block, reader);
+        }
+        alloc.unsubmitted(4);
+        alloc.retire(2);
+        assert_eq!(alloc.pending_len(), 3, "3 still reads the first");
+        alloc.retire(3);
+        assert_eq!(alloc.pending_len(), 2);
+        alloc.retire(4);
+        assert_eq!(alloc.pending_len(), 0, "nothing after 4 reads the rest");
     }
 
     #[test]
