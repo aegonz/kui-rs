@@ -23,7 +23,7 @@ pub mod surface;
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) static METAL_DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-pub use gpu_completion::{FrameGpuCost, GpuCostSample, GpuDone};
+pub use gpu_completion::{FrameGpuCost, GpuCostSample, GpuDone, GpuEndSource};
 pub use surface::{
     Configure, DeviceAccess, DrawablePresented, FRAME_LATENCY, Presentation, Submit, SurfaceError,
     SurfaceFrame, SurfaceOptions, WindowSurface,

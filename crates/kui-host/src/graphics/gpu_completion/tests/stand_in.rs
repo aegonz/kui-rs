@@ -73,7 +73,7 @@ const FRAMES: usize = 40;
 
 /// Frames on which a control must end before its frame: more than a
 /// quarter, as the band test's edges ask (it measured 39 or 40 of 40).
-const CONTROL_EARLY: usize = FRAMES / 4 + 1;
+pub(super) const CONTROL_EARLY: usize = FRAMES / 4 + 1;
 
 /// Runs of an arm and its control before a test whose control cannot
 /// show an overlap (or whose frame is too short to) is inconclusive. GPU
@@ -88,7 +88,7 @@ const ATTEMPTS: usize = 5;
 const CONTROLS_ENV: &str = "KUI_GPU_CONTROLS";
 
 /// The longest any one buffer may take.
-const WAIT: Duration = Duration::from_secs(5);
+pub(super) const WAIT: Duration = Duration::from_secs(5);
 
 /// The least median GPU span of the stand-in frame, ns: shorter, and the
 /// controls' overlap and the sentinel's order prove little. The frame's
@@ -114,7 +114,7 @@ fragment float4 sync_fs(device uint *word [[buffer(0)]], constant uint &value [[
 }
 ";
 
-type Mtl<T> = Retained<ProtocolObject<T>>;
+pub(super) type Mtl<T> = Retained<ProtocolObject<T>>;
 
 /// What follows each stand-in frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,13 +157,13 @@ impl Reading {
 }
 
 /// The frame's sync draw and the word it writes.
-struct SyncDraw {
+pub(super) struct SyncDraw {
     pipeline: Mtl<dyn MTLRenderPipelineState>,
-    word: Mtl<dyn MTLBuffer>,
+    pub(super) word: Mtl<dyn MTLBuffer>,
 }
 
 impl SyncDraw {
-    fn new(device: &ProtocolObject<dyn MTLDevice>, word: Mtl<dyn MTLBuffer>) -> Self {
+    pub(super) fn new(device: &ProtocolObject<dyn MTLDevice>, word: Mtl<dyn MTLBuffer>) -> Self {
         autoreleasepool(|_| {
             let library = device
                 .newLibraryWithSource_options_error(&NSString::from_str(SYNC_MSL), None)
@@ -207,7 +207,7 @@ impl SyncDraw {
 }
 
 /// A zeroed shared 4-byte buffer.
-fn shared_word(device: &ProtocolObject<dyn MTLDevice>) -> Mtl<dyn MTLBuffer> {
+pub(super) fn shared_word(device: &ProtocolObject<dyn MTLDevice>) -> Mtl<dyn MTLBuffer> {
     let buffer = device
         .newBufferWithLength_options(4, MTLResourceOptions::StorageModeShared)
         .expect("a 4-byte buffer");
@@ -215,7 +215,7 @@ fn shared_word(device: &ProtocolObject<dyn MTLDevice>) -> Mtl<dyn MTLBuffer> {
     buffer
 }
 
-fn write_word(buffer: &ProtocolObject<dyn MTLBuffer>, value: u32) {
+pub(super) fn write_word(buffer: &ProtocolObject<dyn MTLBuffer>, value: u32) {
     // SAFETY: a shared 4-byte buffer that no GPU work uses now: each frame
     // writes it before its submit, after the last one completed.
     unsafe { buffer.contents().cast::<u32>().write_volatile(value) }
@@ -223,7 +223,7 @@ fn write_word(buffer: &ProtocolObject<dyn MTLBuffer>, value: u32) {
 
 /// [`PASSES`] clear passes on `target`; with `sync`, the last one ends
 /// with the sync draw.
-fn encode_frame(
+pub(super) fn encode_frame(
     buffer: &ProtocolObject<dyn MTLCommandBuffer>,
     target: &ProtocolObject<dyn MTLTexture>,
     sync: Option<(&SyncDraw, u32)>,
@@ -257,7 +257,7 @@ fn encode_frame(
 }
 
 /// Commit a 4-byte copy from `from` to `to` on `queue`.
-fn commit_copy(
+pub(super) fn commit_copy(
     queue: &ProtocolObject<dyn MTLCommandQueue>,
     from: &ProtocolObject<dyn MTLBuffer>,
     to: &ProtocolObject<dyn MTLBuffer>,
@@ -285,14 +285,14 @@ fn commit_empty(queue: &ProtocolObject<dyn MTLCommandQueue>) -> Mtl<dyn MTLComma
 }
 
 /// A completed buffer's GPU start and end, host ns.
-fn times(buffer: &ProtocolObject<dyn MTLCommandBuffer>) -> (u64, u64) {
+pub(super) fn times(buffer: &ProtocolObject<dyn MTLCommandBuffer>) -> (u64, u64) {
     (
         secs_to_host_ns(buffer.GPUStartTime()),
         secs_to_host_ns(buffer.GPUEndTime()),
     )
 }
 
-fn wait_completed(buffer: &ProtocolObject<dyn MTLCommandBuffer>) {
+pub(super) fn wait_completed(buffer: &ProtocolObject<dyn MTLCommandBuffer>) {
     let deadline = Instant::now() + WAIT;
     while buffer.status() != MTLCommandBufferStatus::Completed {
         assert_ne!(
@@ -306,7 +306,7 @@ fn wait_completed(buffer: &ProtocolObject<dyn MTLCommandBuffer>) {
 }
 
 /// The frame's target: 2048 x 2048 Bgra8, 16 MiB.
-fn target(device: &wgpu::Device) -> wgpu::Texture {
+pub(super) fn target(device: &wgpu::Device) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("gpu_completion_stand_in_target"),
         size: wgpu::Extent3d {

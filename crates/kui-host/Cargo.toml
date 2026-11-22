@@ -14,6 +14,13 @@ publish.workspace = true
 workspace = true
 
 [features]
+default = ["wgpu-frame-end"]
+# A frame's GPU end read from its own last Metal command buffer
+# (`GpuEndSource::FrameEnd`, F-249), which only the vendored wgpu-core hands
+# over (`wgpu::wgc::kui`, vendor/wgpu-core/KUI-PATCH.md). A build rooted
+# outside KUI's workspace gets the registry wgpu-core, which has no such
+# module, and must turn this off; `FrameEnd` then falls back to a sentinel.
+wgpu-frame-end = []
 # Frame-timing records, input-latency histograms and input-stamp counts.
 metrics = []
 # The host's live devtools switch: the vsync-source override
