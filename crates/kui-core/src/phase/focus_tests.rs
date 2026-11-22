@@ -343,3 +343,114 @@ fn a_focus_asked_on_enter_or_on_cancel_is_taken() {
     assert!(log.contains(&"list cancel".to_owned()), "{log:?}");
     assert_eq!(w.phases.focused(), Some(list), "asked on its cancel");
 }
+
+/// A lease moves the focus outside any handler: at the next hover re-test,
+/// or at the next dispatch with no input waiting. `None` clears it, and a
+/// node without `FOCUSABLE` changes nothing.
+#[test]
+fn a_lease_moves_the_focus_and_clears_it() {
+    let mut w = Win::new();
+    let root = w.root();
+    let fa = w.add(root, "fa", [0.0, 0.0, 100.0, 20.0], field());
+    let fb = w.add(root, "fb", [0.0, 40.0, 100.0, 20.0], field());
+    let plain = w.add(root, "plain", [0.0, 80.0, 100.0, 20.0], TAKES);
+    w.frame();
+    click(&mut w, 10.0, 10.0);
+    assert_eq!(w.phases.focused(), Some(fa));
+    // The re-test of the first frame, so the next one has nothing new.
+    w.phases.rehover(w.now);
+    w.take();
+    w.phases.lease().focus(Some(fb));
+    w.phases.rehover(w.now);
+    assert_eq!(
+        w.phases.focused(),
+        Some(fb),
+        "at a re-test with nothing new"
+    );
+    assert_eq!(w.take(), ["fa lost @0 0", "fb gained @0 40"]);
+    w.phases.lease().focus(None);
+    assert_eq!(
+        w.send(&[]),
+        ["fb lost @0 40"],
+        "at a dispatch with no input"
+    );
+    assert_eq!(w.phases.focused(), None);
+    w.phases.lease().focus(Some(fa));
+    w.phases.lease().focus(Some(plain));
+    assert!(
+        w.send(&[]).is_empty(),
+        "the last ask wins, and plain cannot"
+    );
+    assert_eq!(w.phases.focused(), None);
+}
+
+/// A modal root mounted over a focused field takes the keys and Tab once
+/// its opener clears the focus through the lease; a root's key handler can
+/// focus a field through its lease (a hotkey to a search field).
+#[test]
+fn a_lease_focus_gives_a_modal_root_the_keys() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.phases.lease().set_flags(root, KEYS).unwrap();
+    let search = w.add(root, "search", [0.0, 0.0, 100.0, 20.0], field());
+    let other = w.add(root, "other", [0.0, 40.0, 100.0, 20.0], field());
+    w.frame();
+    click(&mut w, 10.0, 50.0);
+    assert_eq!(w.phases.focused(), Some(other));
+    let modal = w.add_root("modal", how(KEYS | POINTER, false));
+    let ok = w.add(modal, "ok", [0.0, 0.0, 100.0, 20.0], field());
+    w.phases.lease().focus(None);
+    w.frame();
+    w.take();
+    let x = Key::Character('x');
+    assert_eq!(
+        press(&mut w, x, Modifiers::NONE),
+        ["other lost @0 40", r#"modal key Character('x') "x" @0 0"#],
+        "the ask lands before the key"
+    );
+    press(&mut w, TAB, Modifiers::NONE);
+    assert_eq!(w.phases.focused(), Some(ok), "Tab starts in the modal");
+    w.phases.lease().unmount(modal).unwrap();
+    w.frame();
+    w.phases.rehover(w.now);
+    w.phases.lease().body_mut::<Pad>(root).unwrap().leases_focus = ("key", Some(search));
+    w.take();
+    press(&mut w, x, Modifiers::NONE);
+    assert_eq!(w.phases.focused(), Some(search), "the root's hotkey");
+}
+
+/// A focus event's handler cannot move the focus through its lease either,
+/// so two nodes cannot pass it back and forth.
+#[test]
+fn a_focus_events_handler_cannot_lease_the_focus() {
+    let mut w = Win::new();
+    let root = w.root();
+    let fa = w.add(root, "fa", [0.0, 0.0, 100.0, 20.0], field());
+    let fb = w.add(root, "fb", [0.0, 40.0, 100.0, 20.0], field());
+    w.frame();
+    w.phases.lease().body_mut::<Pad>(fa).unwrap().leases_focus = ("gained", Some(fb));
+    w.phases.lease().body_mut::<Pad>(fb).unwrap().leases_focus = ("gained", Some(fa));
+    click(&mut w, 10.0, 10.0);
+    assert_eq!(w.phases.focused(), Some(fa));
+    assert!(w.send(&[]).is_empty(), "no ask left over");
+    assert_eq!(w.phases.focused(), Some(fa));
+}
+
+/// Tab passes a `FOCUSABLE` node laid out at zero size (it cannot be
+/// seen), both ways.
+#[test]
+fn tab_passes_a_zero_size_node() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.phases.lease().set_flags(root, KEYS).unwrap();
+    let fa = w.add(root, "fa", [0.0, 0.0, 100.0, 20.0], field());
+    w.add(root, "hidden", [0.0, 30.0, 0.0, 0.0], field());
+    w.add(root, "flat", [0.0, 30.0, 100.0, 0.0], field());
+    let fb = w.add(root, "fb", [0.0, 40.0, 100.0, 20.0], field());
+    w.frame();
+    click(&mut w, 10.0, 10.0);
+    press(&mut w, TAB, Modifiers::NONE);
+    assert_eq!(w.phases.focused(), Some(fb));
+    press(&mut w, TAB, Modifiers::SHIFT);
+    assert_eq!(w.phases.focused(), Some(fa));
+}

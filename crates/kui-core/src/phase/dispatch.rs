@@ -60,7 +60,12 @@
 //! focused node unmounts, the focus falls to the deepest live `FOCUSABLE`
 //! node on its last path, or to none: at the next input, or at the hover
 //! re-test after the frame ([`Phases::rehover`]), whichever comes first.
-//! A handler takes the focus for its own node with [`EventCx::focus`].
+//! A handler takes the focus for its own node with [`EventCx::focus`],
+//! and any code with a lease moves it, or clears it, with
+//! [`super::Lease::focus`]: from a handler once its input is delivered,
+//! from outside one before the next input (at the next dispatch or hover
+//! re-test). So a modal root takes the keys from a focused field below it
+//! by clearing the focus, and a root's hotkey can focus a search field.
 //!
 //! **Keys.** A key goes to the focused node, then up its ancestors to
 //! each node with [`NodeFlags::KEYS`], until one handles it. With no
@@ -68,7 +73,8 @@
 //! silence the main root's keys and a modal root takes them by carrying
 //! it. An unhandled Tab, or Shift-Tab, moves the focus to the next, or
 //! previous, `FOCUSABLE` node in tree order within the focused node's
-//! root, wrapping once (with no focus: the first, or last, in the last
+//! root, passing a node laid out at zero size (it cannot be seen),
+//! wrapping once (with no focus: the first, or last, in the last
 //! root with `KEYS`, or else in the window's first root). So a modal root
 //! keeps the focus that is in it. That is O(the root's nodes), on that
 //! key's frame only.
@@ -228,6 +234,24 @@ struct Outcome {
     release: bool,
 }
 
+/// A focus ask waiting to land.
+#[derive(Clone, Copy, Debug)]
+enum Asked {
+    /// None waits.
+    No,
+    /// The focus to this node, if it is `FOCUSABLE` when the ask lands.
+    To(NodeId),
+    /// No node focused.
+    Clear,
+}
+
+impl Asked {
+    /// Whether an ask waits.
+    const fn waits(self) -> bool {
+        !matches!(self, Self::No)
+    }
+}
+
 /// The pointer's state between dispatches.
 #[derive(Debug)]
 pub(super) struct InputState {
@@ -265,9 +289,11 @@ pub(super) struct InputState {
     /// origin in the window: rebuilt when the focus moves and for each
     /// key, and kept for the fallback when the focused node unmounts.
     focus_path: Vec<Hop>,
-    /// The last `FOCUSABLE` node whose handler took the focus
-    /// ([`EventCx::focus`]) during this input's delivery.
-    asked: Option<NodeId>,
+    /// The focus asked for, the last ask winning. A handler's ask
+    /// ([`EventCx::focus`], or its lease's) is taken at its input's end; a
+    /// lease's from outside any handler ([`super::Lease::focus`]), before
+    /// the next input.
+    asked: Asked,
     /// A first down, or a handler's focus ask, since the last dispatch's
     /// end; it stays set while a press lasts. The long press's deadline and
     /// the focus asked are checked only while it is set, so it is set
@@ -310,7 +336,7 @@ impl InputState {
             restructures: 0,
             focus: None,
             focus_path: Vec::with_capacity(DEPTH),
-            asked: None,
+            asked: Asked::No,
             armed: false,
             gesture: None,
             last_click: None,
@@ -404,7 +430,8 @@ impl<'a> EventCx<'a> {
     /// [`Event::FocusLost`] goes to the node that had it, then
     /// [`Event::FocusGained`] to this one. Only a
     /// [`NodeFlags::FOCUSABLE`] node takes it, and a focus event's handler
-    /// cannot (so two nodes cannot pass it back and forth).
+    /// cannot, nor through its lease (so two nodes cannot pass it back and
+    /// forth). It wins over a [`Lease::focus`] in the same handler.
     pub const fn focus(&mut self) {
         if !self.moving_focus {
             self.focus = true;
@@ -420,6 +447,11 @@ impl std::fmt::Debug for EventCx<'_> {
             .field("size", &self.size)
             .finish_non_exhaustive()
     }
+}
+
+/// Whether a rect was laid out with both sides above zero.
+fn has_area(&[_, _, width, height]: &[f32; 4]) -> bool {
+    width > 0.0 && height > 0.0
 }
 
 /// `node`'s origin under `base` when `at` lies in its rect (one node
@@ -468,6 +500,10 @@ impl Phases {
     /// [`Self::frame`]: a handler's writes show in that frame. Nothing
     /// waiting costs nothing. See `dispatch`'s module doc.
     pub fn dispatch(&mut self, pending: &mut Pending, now: Instant) {
+        if self.input.asked.waits() {
+            // A lease's ask from outside any handler: the next input sees it.
+            self.take_asked(Stamp::at(now), now);
+        }
         if pending.is_empty() && self.next_deadline().is_none_or(|at| at > now) {
             return;
         }
@@ -479,7 +515,7 @@ impl Phases {
             self.input.armed = self.input.gesture.is_some();
         }
         debug_assert!(
-            self.input.asked.is_none() && self.settled(),
+            !self.input.asked.waits() && self.settled(),
             "a focus ask or a press outlived the dispatch unarmed"
         );
         self.ask_cursor();
@@ -489,7 +525,7 @@ impl Phases {
     /// without it. Every place that sets either sets `armed`, and only the
     /// dispatch's end clears it, after taking the ask.
     const fn settled(&self) -> bool {
-        self.input.armed || (self.input.asked.is_none() && self.input.gesture.is_none())
+        self.input.armed || (!self.input.asked.waits() && self.input.gesture.is_none())
     }
 
     /// Whether the deadline and focus checks run for the next input.
@@ -531,10 +567,15 @@ impl Phases {
     /// restructure between frames waits for the frame it asks for, on
     /// fresh rects; one that asks for none (a flags change) is re-tested at
     /// once. A press whose target unmounted is cancelled here too, and a
-    /// focus that unmounted falls back (see the module doc). Call it
+    /// focus that unmounted falls back (see the module doc), and a lease's
+    /// focus ask lands. Call it
     /// after the frame's present, or before the next dispatch when it had
     /// none; a second call with nothing new does nothing.
     pub fn rehover(&mut self, now: Instant) {
+        if self.input.asked.waits() {
+            // A lease's ask, for a window that builds no frame (occluded).
+            self.take_asked(Stamp::at(now), now);
+        }
         self.keep_hits();
         let restructured = self.tree.restructures != self.input.restructures;
         if self.input.kept == self.number && (!restructured || self.wants_frame()) {
@@ -619,14 +660,25 @@ impl Phases {
         self.settle(out, stamp, now);
     }
 
-    /// The focus a handler took for its node, if that node is still
-    /// mounted and `FOCUSABLE`.
+    /// The focus asked for: to its node if that node is still mounted and
+    /// `FOCUSABLE` (else nothing changes), or to none.
     fn take_asked(&mut self, stamp: Stamp, now: Instant) {
-        if let Some(node) = self.input.asked.take()
-            && has(&self.tree.table, node, NodeFlags::FOCUSABLE)
-        {
-            self.set_focus(Some(node), stamp, now);
+        match std::mem::replace(&mut self.input.asked, Asked::No) {
+            Asked::To(node) if has(&self.tree.table, node, NodeFlags::FOCUSABLE) => {
+                self.set_focus(Some(node), stamp, now);
+            }
+            Asked::Clear => self.set_focus(None, stamp, now),
+            _ => {}
         }
+    }
+
+    /// Ask for the focus to move to `to`, or to none ([`super::Lease::focus`]).
+    pub(super) const fn ask_focus(&mut self, to: Option<NodeId>) {
+        self.input.asked = match to {
+            Some(node) => Asked::To(node),
+            None => Asked::Clear,
+        };
+        self.input.armed = true;
     }
 
     /// One input's delivery.
@@ -1097,6 +1149,8 @@ impl Phases {
         if from == to {
             return;
         }
+        // A focus event's handler cannot ask, through its lease either.
+        let asked = self.input.asked;
         self.input.focus = to;
         self.input.focus_path.clear();
         if let Some(node) = from {
@@ -1114,6 +1168,7 @@ impl Phases {
                 self.deliver(hop, &Event::FocusGained, stamp, now, false);
             }
         }
+        self.input.asked = asked;
     }
 
     /// Rebuild the focus path from `node`.
@@ -1235,8 +1290,8 @@ impl Phases {
     }
 
     /// Tab: the focus to the next `FOCUSABLE` node in tree order within
-    /// the focused node's root, or the previous one when `back`, wrapping
-    /// once. With no focus: the first, or last, in the last root with
+    /// the focused node's root, or the previous one when `back`, passing
+    /// nodes laid out at zero size, wrapping once. With no focus: the first, or last, in the last root with
     /// `KEYS`, or else in the window's first root.
     fn tab(&mut self, back: bool, stamp: Stamp, now: Instant) {
         let table = &self.tree.table;
@@ -1256,7 +1311,9 @@ impl Phases {
                     break;
                 }
                 past = true;
-            } else if has(table, node, NodeFlags::FOCUSABLE) {
+            } else if has(table, node, NodeFlags::FOCUSABLE)
+                && has_area(&self.tree.rects[node.index() as usize])
+            {
                 first = first.or(Some(node));
                 last = Some(node);
                 if !past {
@@ -1427,7 +1484,7 @@ impl Phases {
         let handled = body.event(&mut cx, &event);
         let ask = cx.ask;
         if cx.focus && has(&self.tree.table, hop.node, NodeFlags::FOCUSABLE) {
-            self.input.asked = Some(hop.node);
+            self.input.asked = Asked::To(hop.node);
             self.input.armed = true;
         }
         if self.tree.table.contains(hop.node) {

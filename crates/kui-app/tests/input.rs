@@ -538,6 +538,28 @@ fn the_host_events_reach_the_board() {
     );
 }
 
+/// A lease's focus ask lands with no input, at the window's next build or
+/// wake: the board hears `FocusGained` and no input is dispatched.
+#[test]
+fn a_lease_focus_lands_with_no_input() {
+    let log = Log::default();
+    let mut harness = Harness::new(Env::PANEL, Board::new());
+    harness.edit(|lease| {
+        setup(lease, Some(&log));
+        let root = lease.root();
+        lease
+            .set_flags(root, POINTER_KEYS | NodeFlags::FOCUSABLE)
+            .unwrap();
+    });
+    harness.steps(4);
+    let root = harness.root();
+    harness.edit(|lease| lease.focus(Some(root)));
+    let step = harness.steps(2);
+    assert_eq!(*log.lock().unwrap(), ["board gained"]);
+    assert_eq!(harness.core().phases().focused(), Some(root));
+    assert_eq!(step.visits.dispatches(), 0, "no input");
+}
+
 /// After a frame that only moved the node under the pointer (Place
 /// marks no Paint, so the frame is clean and has no present), the hover
 /// is re-tested at the loop's next `next_wake`: the chip hears Leave with

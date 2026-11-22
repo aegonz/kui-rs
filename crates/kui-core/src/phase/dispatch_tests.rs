@@ -34,6 +34,9 @@ pub(super) struct Pad {
     /// When not empty, it takes the focus on the events whose log line
     /// (after its name) starts with this.
     pub(super) asks_on: &'static str,
+    /// On the events whose log line (after its name) starts with `.0`, it
+    /// asks its lease to move the focus to `.1` ([`Lease::focus`]).
+    pub(super) leases_focus: (&'static str, Option<NodeId>),
     /// When not empty, it handles only the events whose log line (after
     /// its name) starts with this, and `handles` is passed over.
     pub(super) only: &'static str,
@@ -109,6 +112,10 @@ impl Body for Pad {
         }
         if !self.asks_on.is_empty() && short(event).starts_with(self.asks_on) {
             cx.focus();
+        }
+        let (on, to) = self.leases_focus;
+        if !on.is_empty() && short(event).starts_with(on) {
+            cx.lease().focus(to);
         }
         if !self.only.is_empty() {
             return if short(event).starts_with(self.only) {
@@ -225,6 +232,7 @@ impl Win {
             focuses: false,
             drags: false,
             asks_on: "",
+            leases_focus: ("", None),
             only: "",
             cursor: None,
             edge: None,
