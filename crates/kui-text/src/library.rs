@@ -23,6 +23,7 @@ use cosmic_text::FontSystem as CosmicFontSystem;
 
 use crate::builder::{FontLibraryBuilder, LibraryBuild};
 use crate::family::FontFamily;
+use crate::numeric::table::NumericStore;
 
 /// Whether a family names a face in a font library.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -41,20 +42,20 @@ pub struct FontLibrary {
     locale: String,
     generation: u64,
     build: LibraryBuild,
+    /// The numeric tables proved for this library's faces, which every
+    /// engine built from it shares.
+    numeric: Arc<NumericStore>,
 }
 
 impl FontLibrary {
     /// A built library: `db` and `locale` as built, at generation 0.
-    pub(crate) const fn from_parts(
-        db: fontdb::Database,
-        locale: String,
-        build: LibraryBuild,
-    ) -> Self {
+    pub(crate) fn from_parts(db: fontdb::Database, locale: String, build: LibraryBuild) -> Self {
         Self {
             db,
             locale,
             generation: 0,
             build,
+            numeric: NumericStore::new(),
         }
     }
 
@@ -83,6 +84,9 @@ impl FontLibrary {
             .len();
         if faces > 0 {
             self.generation += 1;
+            // The proofs run on a worker over the database as it was: the
+            // rebuilt engines share a store over the new one.
+            self.numeric = NumericStore::new();
         }
         faces
     }
@@ -105,6 +109,11 @@ impl FontLibrary {
     #[must_use]
     pub const fn build_info(&self) -> &LibraryBuild {
         &self.build
+    }
+
+    /// The numeric tables of this library's faces.
+    pub(crate) const fn numeric_store(&self) -> &Arc<NumericStore> {
+        &self.numeric
     }
 
     /// A cosmic-text font system over a clone of this library's database:

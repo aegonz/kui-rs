@@ -29,11 +29,13 @@ use lru::LruCache;
 use crate::family::FontFamily;
 use crate::library::{FamilyStatus, FontLibrary, family_status};
 use crate::match_ledger::FontMatchLedger;
+use crate::numeric::table::NumericTables;
+use crate::numeric::{NumericFace, NumericKey};
 use crate::prewarm::{FontSpec, PREWARM_SAMPLE};
 use crate::raster::{FaceKey, RasterFont, RasterFonts};
 use crate::separators::guard_paragraph_separators;
 use crate::shaped_text_cache::{KeyHashBuilder, WidthKey};
-use crate::style::TextStyle;
+use crate::style::{TextShaping, TextStyle};
 use crate::system::{caret_x_in_line, push_caret_stops, text_style_to_attrs};
 use crate::{PositionedGlyph, ShapedText, TextBuffer, TextCounters, TextKey};
 
@@ -53,11 +55,13 @@ impl StyleId {
     }
 }
 
-/// A registered style and whether its family is installed.
+/// A registered style, whether its family is installed, and the key of
+/// its numeric table when a prewarm declared it.
 #[derive(Debug)]
 struct ResolvedStyle {
     style: TextStyle,
     status: FamilyStatus,
+    numeric: Option<NumericKey>,
 }
 
 /// One family this engine has resolved.
@@ -213,6 +217,8 @@ pub struct TextEngine {
     /// shape is an undeclared style's.
     prewarmed: bool,
     undeclared_scans: u32,
+    /// The numeric tables of the styles prewarm declared, as they land.
+    numeric: NumericTables,
     owner: DebugOwner,
     /// Not `Sync`: shared references would let two threads in.
     not_sync: PhantomData<Cell<()>>,
@@ -238,6 +244,7 @@ impl TextEngine {
             library_generation: library.generation(),
             prewarmed: false,
             undeclared_scans: 0,
+            numeric: NumericTables::new(library.numeric_store()),
             owner: DebugOwner::default(),
             not_sync: PhantomData,
         }
@@ -268,6 +275,7 @@ impl TextEngine {
         self.styles.push(ResolvedStyle {
             style: *style,
             status,
+            numeric: self.numeric.key_for(style),
         });
         StyleId(id)
     }
@@ -282,6 +290,33 @@ impl TextEngine {
     #[must_use]
     pub fn family_status(&self, id: StyleId) -> FamilyStatus {
         self.styles[id.index()].status
+    }
+
+    /// The numeric table of the style registered as `id`, once its face's
+    /// table has landed ([`Self::drain_numeric`]): for a numeric style
+    /// ([`TextShaping::Numeric`]) with no letter spacing whose spec a
+    /// prewarm declared. `None` until then and for every other style: take
+    /// [`Self::shape`].
+    ///
+    /// [`NumericFace::place`] lays an accepted string out as
+    /// [`Self::shape`] lays it out with no width (`max_width` `None`), at
+    /// the style's size times the scale. Reading the table allocates
+    /// nothing and shapes nothing.
+    #[inline]
+    #[must_use]
+    pub fn numeric(&self, id: StyleId) -> Option<&NumericFace> {
+        self.styles[id.index()]
+            .numeric
+            .and_then(|key| self.numeric.get(key))
+    }
+
+    /// Take the numeric tables proved since the last call. Call it at frame
+    /// start: when nothing landed it is one load of the store's count and a
+    /// compare. Returns whether a table landed.
+    #[inline]
+    pub fn drain_numeric(&mut self) -> bool {
+        self.owner.check();
+        self.numeric.pending() && self.numeric.drain()
     }
 
     /// The shape of `text` in the style registered as `id`, at `max_width`
@@ -387,6 +422,16 @@ impl TextEngine {
             id: font.id(),
             weight: attrs.weight,
         });
+        // A numeric style's face is proved off this thread; its styles
+        // take the table once it lands.
+        if spec.shaping == TextShaping::Numeric
+            && let Some(face) = face
+        {
+            self.numeric.declare(&self.fonts, *spec, face);
+            for resolved in &mut self.styles {
+                resolved.numeric = self.numeric.key_for(&resolved.style);
+            }
+        }
         lap();
         let buffer = TextBuffer::new(&mut self.fonts, PREWARM_SAMPLE, &style, None);
         lap();

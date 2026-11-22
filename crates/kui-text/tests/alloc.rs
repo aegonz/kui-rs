@@ -1,5 +1,5 @@
 //! Copying a text style allocates nothing, and neither does a hit in an
-//! owned engine's shape cache.
+//! owned engine's shape cache, nor reading and placing a numeric table.
 //!
 //! This binary installs its own counting allocator: `kui-text` cannot reach
 //! `kui`'s `alloc_counter`, and a test binary may have one global
@@ -10,7 +10,10 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;
 
-use kui_text::{FontLibrary, SystemFonts, TextEngine, TextStyle};
+use kui_text::{FontLibrary, FontSpec, GlyphPlace, SystemFonts, TextEngine, TextStyle};
+
+#[path = "support/otf.rs"]
+mod otf;
 
 struct Counting;
 
@@ -127,4 +130,60 @@ fn an_engine_hit_allocates_nothing() {
         0,
         "allocations in 1,000 frames of cache hits"
     );
+}
+
+#[test]
+fn place_allocates_nothing() {
+    let face = otf::Face::A;
+    let library = FontLibrary::builder()
+        .system_fonts(SystemFonts::None)
+        .font_data(face.data())
+        .default_family(face.family())
+        .build();
+    let mut engine = TextEngine::new(&library);
+    let style = TextStyle::default()
+        .font_family(face.family())
+        .font_size(13.0)
+        .numeric();
+    engine.prewarm(&[FontSpec::of(&style)]);
+    let id = engine.style(&style);
+    let started = std::time::Instant::now();
+    while engine.numeric(id).is_none() {
+        engine.drain_numeric();
+        assert!(started.elapsed().as_secs() < 120, "no numeric table landed");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let prices: Vec<String> = (0..1_000)
+        .map(|tick| format!("{:.2}", 187.0 + f64::from(tick) * 0.37))
+        .collect();
+    let mut out = [GlyphPlace::default(); 16];
+    let frame = |engine: &mut TextEngine, out: &mut [GlyphPlace]| {
+        let mut width = 0.0;
+        engine.drain_numeric();
+        for price in &prices {
+            let table = engine.numeric(black_box(id)).expect("landed");
+            width += table
+                .place(black_box(price.as_bytes()), 13.0, out)
+                .expect("every byte accepted");
+            black_box(&out[..price.len()]);
+        }
+        width
+    };
+    // Control: the counter sees this thread, and a changed price shaped
+    // through the engine allocates.
+    let before = allocations();
+    black_box(engine.shape("187.42", id, None, 1.0));
+    assert!(allocations() - before > 0, "a shape miss allocates");
+
+    let shapes = engine.counters().shape_invocations;
+    let before = allocations();
+    for _ in 0..10 {
+        black_box(frame(&mut engine, &mut out));
+    }
+    assert_eq!(
+        allocations() - before,
+        0,
+        "allocations in 10,000 changed prices read and placed"
+    );
+    assert_eq!(engine.counters().shape_invocations, shapes, "and no shape");
 }

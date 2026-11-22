@@ -49,3 +49,21 @@ pub(crate) fn current_thread_is_user_initiated() -> bool {
 pub(crate) const fn current_thread_is_user_initiated() -> bool {
     false
 }
+
+/// Run the calling thread at utility QoS: work done ahead of need, which
+/// no frame waits on (the numeric proof's worker). Returns whether it was
+/// set.
+#[cfg(target_os = "macos")]
+pub(crate) fn set_current_thread_utility() -> bool {
+    // SAFETY: as in `set_current_thread_user_initiated`: the call changes
+    // only the calling thread's class and reads no memory.
+    let status =
+        unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0) };
+    status == 0
+}
+
+/// Run the calling thread at utility QoS (no QoS classes here).
+#[cfg(not(target_os = "macos"))]
+pub(crate) const fn set_current_thread_utility() -> bool {
+    false
+}

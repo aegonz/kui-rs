@@ -1,0 +1,727 @@
+//! The numeric proof's tests: the walk on the test faces, the pin of
+//! harfrust's default features, the probe against the walk, a planted
+//! probe failure, publication, and the judge (`place` against the engine's
+//! shape, bit for bit, on every string up to four characters).
+
+use std::fmt::Write as _;
+use std::sync::{Arc, Barrier};
+use std::time::{Duration, Instant};
+
+use cosmic_text::CacheKeyFlags;
+
+use super::probe::{PROBE_STRINGS, for_each_string};
+use super::table::prove_with;
+use super::walk::{HARFRUST_DEFAULT_FEATURES, WalkFeatures, WalkReport, walk};
+use super::{ALL, ALPHABET, ALPHABET_LEN, FailClosed, GlyphPlace, NumericFace, alphabet_bits};
+use crate::library::tests::{PLEX, TUFFY, bundled};
+use crate::prewarm::FontSpec;
+use crate::raster::FaceKey;
+use crate::style::FontWeight;
+use crate::{FontLibrary, ShapedText, TextBuffer, TextEngine, TextStyle};
+
+#[path = "../../tests/support/otf.rs"]
+mod otf;
+
+use otf::Face;
+
+fn bits(text: &[u8]) -> u32 {
+    alphabet_bits(text)
+}
+
+fn index(byte: u8) -> usize {
+    super::alphabet_index(byte).expect("an alphabet byte")
+}
+
+/// A library of `face` alone.
+fn library_of(face: Face) -> FontLibrary {
+    bundled()
+        .font_data(face.data())
+        .default_family(face.family())
+        .build()
+}
+
+/// A numeric style in `family` at 13 px.
+fn numeric_style(family: &str) -> TextStyle {
+    TextStyle::default()
+        .font_family(family)
+        .font_size(13.0)
+        .numeric()
+}
+
+/// The walk of `face` under `features`.
+fn walked(face: Face, features: &WalkFeatures) -> WalkReport {
+    walk(&face.data(), 0, &[], features)
+}
+
+/// The frame-start check as a frame makes it, kept out of line so a
+/// disassembly of the optimized test binary can count its instructions.
+#[inline(never)]
+fn frame_start_check(engine: &mut TextEngine) -> bool {
+    engine.drain_numeric()
+}
+
+/// Drain `engine` until the table of `id` lands.
+fn wait_for_table(engine: &mut TextEngine, id: crate::StyleId) -> NumericFace {
+    let started = Instant::now();
+    loop {
+        frame_start_check(engine);
+        if let Some(table) = engine.numeric(id) {
+            return *table;
+        }
+        assert!(
+            started.elapsed() < Duration::from_mins(2),
+            "no numeric table landed"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// `style`'s table, proved on the library's worker through an engine.
+fn prove_face(library: &FontLibrary, style: &TextStyle) -> NumericFace {
+    let mut engine = TextEngine::new(library);
+    engine.prewarm(&[FontSpec::of(style)]);
+    let id = engine.style(style);
+    wait_for_table(&mut engine, id)
+}
+
+/// The glyphs and advances of `text` shaped in `style`.
+fn glyphs(library: &FontLibrary, style: &TextStyle, text: &str) -> Vec<(u16, f32)> {
+    let mut fonts = library.font_system();
+    let shaped = ShapedText::from_buffer(&TextBuffer::new(&mut fonts, text, style, None));
+    shaped
+        .glyph_runs
+        .iter()
+        .flat_map(|run| &run.glyphs)
+        .map(|glyph| (glyph.layout().glyph_id, glyph.layout().w))
+        .collect()
+}
+
+#[test]
+fn a_context_free_tnum_substitution_keeps_digits() {
+    let report = walked(Face::A, &WalkFeatures::numeric());
+    assert_eq!(report.fail_closed, None);
+    assert_eq!((report.mapped, report.safe), (ALL, ALL), "all 19");
+    for digit in b'0'..=b'9' {
+        assert_eq!(report.glyphs[index(digit)], otf::tabular(digit));
+    }
+    assert_eq!(report.glyphs[index(b'.')], otf::glyph(b'.'));
+    // Control: with tnum off, the digits keep their proportional glyphs.
+    let plain = walked(Face::A, &WalkFeatures::advanced());
+    assert_eq!(plain.glyphs[index(b'3')], otf::glyph(b'3'));
+
+    let library = library_of(Face::A);
+    let table = prove_face(&library, &numeric_style(Face::A.family()));
+    assert_eq!(table.accepted, ALL);
+    assert_eq!(table.glyph(b'3'), Some(otf::tabular(b'3')));
+    let proof = table.proof();
+    assert_eq!(
+        (proof.walk, proof.walker_misses, proof.strings),
+        (ALL, 0, PROBE_STRINGS)
+    );
+    // Tabular: every digit is 620 units, as cosmic-text stores it.
+    let mut out = [GlyphPlace::default(); 4];
+    let right = table.place(b"1234", 10.0, &mut out).expect("accepted");
+    let w = 10.0_f32.mul_add(620.0 / f32::from(otf::UPEM), 0.0);
+    assert_eq!(out.map(|glyph| glyph.w), [w; 4]);
+    assert_eq!(right, ((w + w) + w) + w);
+}
+
+#[test]
+fn calt_and_kern_off_accept_under_numeric_and_reject_under_advanced() {
+    for face in [Face::B, Face::C] {
+        assert_eq!(walked(face, &WalkFeatures::numeric()).safe, ALL, "{face:?}");
+    }
+    let calt = walked(Face::B, &WalkFeatures::advanced());
+    assert_eq!(calt.safe, ALL & !bits(b":"), "the colon between digits");
+    let kern = walked(Face::C, &WalkFeatures::advanced());
+    assert_eq!(kern.safe, ALL & !bits(b":1"), "and the 1-1 pair");
+    // Control: both rules are live in the shaper under the advanced style.
+    let library = library_of(Face::C);
+    let advanced = TextStyle::default()
+        .font_family(Face::C.family())
+        .font_size(13.0);
+    let colon = glyphs(&library, &advanced, "1:2");
+    assert_eq!(colon[1].0, otf::COLON_ALT, "calt fired");
+    let pair = glyphs(&library, &advanced, "11");
+    let single = glyphs(&library, &advanced, "1");
+    assert_ne!(pair[0].1, single[0].1, "kern fired");
+    // And off under the numeric style: the proof accepts every character.
+    let table = prove_face(&library, &numeric_style(Face::C.family()));
+    assert_eq!(table.accepted, ALL);
+}
+
+#[test]
+fn dist_pair_rejects_its_characters() {
+    let report = walked(Face::D, &WalkFeatures::numeric());
+    assert_eq!(report.safe, ALL & !bits(b"1."));
+    // Control: `dist` is on under the numeric style, and the pair is live.
+    let library = library_of(Face::D);
+    let style = numeric_style(Face::D.family());
+    assert_ne!(
+        glyphs(&library, &style, "1.")[0].1,
+        glyphs(&library, &style, "1")[0].1
+    );
+    let table = prove_face(&library, &style);
+    assert_eq!(table.accepted, ALL & !bits(b"1."));
+    assert_eq!(table.proof().walker_misses, 0);
+}
+
+#[test]
+fn a_mark_classed_glyph_is_rejected() {
+    let report = walked(Face::E, &WalkFeatures::numeric());
+    assert_eq!(report.safe, ALL & !bits(b"7"));
+    // Control: face A differs only in the class, and keeps the 7.
+    assert_ne!(
+        walked(Face::A, &WalkFeatures::numeric()).safe & bits(b"7"),
+        0
+    );
+    let table = prove_face(&library_of(Face::E), &numeric_style(Face::E.family()));
+    assert_eq!(table.accepted, ALL & !bits(b"7"));
+}
+
+#[test]
+fn a_morx_face_is_rejected_whole() {
+    for (name, data) in [("face f", Face::F.data()), ("Tuffy", TUFFY.to_vec())] {
+        let report = walk(&data, 0, &[], &WalkFeatures::numeric());
+        assert_eq!(report.fail_closed, Some(FailClosed::Morx), "{name}");
+        assert_eq!(report.safe, 0, "{name}");
+        assert_ne!(report.mapped, 0, "{name}: it maps the alphabet");
+    }
+    let table = prove_face(&library_of(Face::F), &numeric_style(Face::F.family()));
+    let proof = table.proof();
+    assert_eq!(
+        (table.accepted, proof.strings, proof.fail_closed),
+        (0, 0, Some(FailClosed::Morx)),
+        "no probe, nothing accepted"
+    );
+    let mut out = [GlyphPlace::default(); 4];
+    assert_eq!(table.place(b"12", 13.0, &mut out), None);
+}
+
+/// The locked harfrust's `src/hb/ot_shape.rs`, from the cargo registry.
+fn harfrust_source() -> String {
+    let lock = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"))
+        .expect("the workspace lock");
+    let at = lock
+        .find("name = \"harfrust\"\nversion = \"")
+        .expect("harfrust in the lock");
+    let version = lock[at..]
+        .lines()
+        .nth(1)
+        .and_then(|line| line.split('"').nth(1))
+        .expect("its version");
+    let home = std::env::var_os("CARGO_HOME").map_or_else(
+        || std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME")).join(".cargo"),
+        std::path::PathBuf::from,
+    );
+    let registry = home.join("registry").join("src");
+    for index in std::fs::read_dir(&registry).expect("the registry") {
+        let path = index
+            .expect("a registry entry")
+            .path()
+            .join(format!("harfrust-{version}"))
+            .join("src/hb/ot_shape.rs");
+        if let Ok(source) = std::fs::read_to_string(&path) {
+            return source;
+        }
+    }
+    panic!("harfrust-{version} is not under {}", registry.display());
+}
+
+/// The features `collect_features` adds for a horizontal, left-to-right
+/// run with the default shaper, in order, each with whether it is global.
+/// The right-to-left and vertical features are left out (and must be
+/// found).
+fn default_features(source: &str) -> Vec<(String, bool)> {
+    let start = source
+        .find("pub fn collect_features")
+        .expect("collect_features");
+    let end = start
+        + source[start..]
+            .find("if !user_features.is_empty()")
+            .expect("the end of the defaults");
+    let body = &source[start..end];
+    let tag_at = |text: &str, at: usize| text[at..at + 4].to_owned();
+    let global = |flags: &str| flags.trim().starts_with("F_GLOBAL");
+    let array = |name: &str| -> Vec<(String, bool)> {
+        let at = body.find(&format!("static {name}")).expect(name);
+        let block = &body[at..at + body[at..].find("];").expect("the array's end")];
+        block
+            .match_indices("hb_tag_t::new(b\"")
+            .map(|(found, needle)| {
+                let tag = found + needle.len();
+                let flags = &block[tag + 7..];
+                (
+                    tag_at(block, tag),
+                    global(&flags[..flags.find(')').expect("the entry's end")]),
+                )
+            })
+            .collect()
+    };
+    let common = array("COMMON_FEATURES");
+    let horizontal = array("HORIZONTAL_FEATURES");
+    let statements = &body[body.find("let empty").expect("the statements")..];
+    let patterns = [
+        "enable_feature(hb_tag_t::new(b\"",
+        "add_feature(hb_tag_t::new(b\"",
+        "in COMMON_FEATURES",
+        "in HORIZONTAL_FEATURES",
+    ];
+    let mut found: Vec<(usize, usize)> = patterns
+        .iter()
+        .enumerate()
+        .flat_map(|(kind, pattern)| {
+            statements
+                .match_indices(pattern)
+                .map(move |(at, _)| (at, kind))
+        })
+        .collect();
+    found.sort_unstable();
+    let mut out = Vec::new();
+    for (at, kind) in found {
+        let tag = at + patterns[kind].len();
+        match kind {
+            0 => out.push((tag_at(statements, tag), true)),
+            1 => {
+                let flags = &statements[tag + 7..];
+                out.push((
+                    tag_at(statements, tag),
+                    global(&flags[..flags.find(',').expect("the flags")]),
+                ));
+            }
+            2 => out.extend(common.iter().cloned()),
+            _ => out.extend(horizontal.iter().cloned()),
+        }
+    }
+    for other in ["rtla", "rtlm", "vert"] {
+        let at = out
+            .iter()
+            .position(|(tag, _)| tag == other)
+            .unwrap_or_else(|| panic!("{other} is among the defaults"));
+        out.remove(at);
+    }
+    out
+}
+
+#[test]
+fn the_default_feature_list_matches_harfrust() {
+    let pinned: Vec<(String, bool)> = HARFRUST_DEFAULT_FEATURES
+        .iter()
+        .map(|(tag, global)| (String::from_utf8(tag.to_vec()).expect("ASCII"), *global))
+        .collect();
+    let source = harfrust_source();
+    assert_eq!(default_features(&source), pinned);
+    // Controls: a default added, and a default no longer global, are found.
+    let added = source.replacen(
+        "self.ot_map.enable_feature(hb_tag_t::new(b\"Buzz\")",
+        "self.ot_map.enable_feature(hb_tag_t::new(b\"zero\"), empty, 1);\n        \
+         self.ot_map.enable_feature(hb_tag_t::new(b\"Buzz\")",
+        1,
+    );
+    assert_ne!(default_features(&added), pinned, "an added feature");
+    let local = source.replacen(
+        "(hb_tag_t::new(b\"dist\"), F_GLOBAL)",
+        "(hb_tag_t::new(b\"dist\"), F_NONE)",
+        1,
+    );
+    assert_ne!(added, source);
+    assert_ne!(local, source);
+    assert_ne!(default_features(&local), pinned, "a feature made local");
+}
+
+#[test]
+fn probe_agrees_with_walker() {
+    let mut faces: Vec<(String, FontLibrary, Vec<u8>)> = Face::ALL
+        .iter()
+        .map(|face| (face.family().to_owned(), library_of(*face), face.data()))
+        .collect();
+    faces.push((
+        "IBM Plex Sans".to_owned(),
+        bundled().font_data(PLEX).build(),
+        PLEX.to_vec(),
+    ));
+    for (family, library, data) in &faces {
+        let table = prove_face(library, &numeric_style(family));
+        let report = walk(data, 0, &[], &WalkFeatures::numeric());
+        let proof = table.proof();
+        assert_eq!(proof.walker_misses, 0, "{family}: {proof:?}");
+        assert_eq!(proof.walk, report.safe, "{family}");
+        assert_eq!(proof.probe_dropped, 0, "{family}");
+        assert_eq!(table.accepted, report.safe, "{family}");
+        let strings = if report.safe == 0 { 0 } else { PROBE_STRINGS };
+        assert_eq!(proof.strings, strings, "{family}");
+    }
+}
+
+/// The one face of a library of one font.
+fn only_face(library: &FontLibrary) -> FaceKey {
+    let face = library.db.faces().next().expect("a face");
+    FaceKey {
+        id: face.id,
+        weight: fontdb::Weight(FontWeight::Normal.to_numeric()),
+    }
+}
+
+#[test]
+fn a_planted_probe_failure_drops_the_preferred_character() {
+    let library = library_of(Face::A);
+    let mut fonts = library.font_system();
+    let face = only_face(&library);
+    let spec = FontSpec::of(&numeric_style(Face::A.family()));
+    let planted = prove_with(&mut fonts, face, spec, false, &|bytes| bytes == b"1.");
+    let proof = planted.proof();
+    assert_eq!(proof.walker_misses, 1, "{proof:?}");
+    assert_eq!(proof.probe_dropped, bits(b"."), "the point, not the digit");
+    assert_eq!(planted.accepted, ALL & !bits(b"."));
+    // Control: nothing planted, nothing dropped.
+    let clean = prove_with(&mut fonts, face, spec, false, &|_| false);
+    assert_eq!((clean.accepted, clean.proof().walker_misses), (ALL, 0));
+}
+
+#[test]
+fn numerics_take_the_normal_path_until_the_table_lands() {
+    let library = library_of(Face::A);
+    let barrier = Arc::new(Barrier::new(2));
+    library.numeric_store().hold(Some(Arc::clone(&barrier)));
+    let style = numeric_style(Face::A.family());
+    let mut engine = TextEngine::new(&library);
+    let early = engine.style(&style);
+    engine.prewarm(&[FontSpec::of(&style)]);
+    let late = engine.style(&style.color(kui_types::Color::RED));
+    // The worker holds its table: nothing lands, and the shaper serves.
+    assert!(!engine.drain_numeric());
+    assert!(engine.numeric(early).is_none());
+    assert!(engine.numeric(late).is_none());
+    let before = engine.counters().shape_invocations;
+    assert!(engine.shape("187.42", early, None, 1.0).width() > 0.0);
+    assert_eq!(engine.counters().shape_invocations, before + 1);
+    barrier.wait();
+    library.numeric_store().hold(None);
+    let table = wait_for_table(&mut engine, early);
+    assert_eq!(table.accepted, ALL);
+    assert_eq!(engine.numeric(late), Some(&table), "a style made after");
+    assert!(!engine.drain_numeric(), "nothing new");
+    // Off the UI thread, at utility QoS.
+    assert_eq!(table.cost().utility_qos, cfg!(target_os = "macos"));
+    // Control: a style no prewarm declared, and an advanced one, get none.
+    let undeclared = engine.style(&style.font_size(20.0).weight(FontWeight::Bold));
+    let advanced = engine.style(&TextStyle::default().font_family(Face::A.family()));
+    assert!(engine.numeric(undeclared).is_none());
+    assert!(engine.numeric(advanced).is_none());
+}
+
+#[test]
+fn engines_of_one_library_share_one_proof() {
+    let library = library_of(Face::A);
+    let style = numeric_style(Face::A.family());
+    let tables: Vec<NumericFace> = (0..2).map(|_| prove_face(&library, &style)).collect();
+    assert_eq!(tables[0], tables[1]);
+    assert_eq!(library.numeric_store().proofs(), 1, "one proof per face");
+    // An engine built after the proof landed takes it with no new proof,
+    // and an italic style in this upright face gets synthesized italic.
+    let italic = style.italic();
+    let mut engine = TextEngine::new(&library);
+    // It reads the board once before declaring: the declaration must make
+    // it read the board again, since no new table will land.
+    assert!(!engine.drain_numeric(), "nothing declared yet");
+    engine.prewarm(&[FontSpec::of(&style), FontSpec::of(&italic)]);
+    let (upright, slanted) = (engine.style(&style), engine.style(&italic));
+    let upright = wait_for_table(&mut engine, upright);
+    let slanted_table = wait_for_table(&mut engine, slanted);
+    assert_eq!(library.numeric_store().proofs(), 1);
+    assert_eq!(upright.flags(), CacheKeyFlags::empty());
+    assert_eq!(slanted_table.flags(), CacheKeyFlags::FAKE_ITALIC);
+    // Control: the flag is the one cosmic-text sets on the shape.
+    let shaped = engine.shape("12", slanted, None, 1.0);
+    let glyph = shaped.glyph_runs[0].glyphs[0].layout();
+    assert_eq!(glyph.cache_key_flags, slanted_table.flags());
+    assert_eq!(slanted_table.with_flags(CacheKeyFlags::empty()), upright);
+}
+
+#[test]
+fn place_takes_only_accepted_characters() {
+    let table = prove_face(&library_of(Face::D), &numeric_style(Face::D.family()));
+    let mut out = [GlyphPlace::default(); 8];
+    assert_eq!(table.place(b"", 13.0, &mut out), None, "empty");
+    assert_eq!(
+        table.place(b"2345", 13.0, &mut out[..3]),
+        None,
+        "longer than out"
+    );
+    assert_eq!(
+        table.place(b"2.5", 13.0, &mut out),
+        None,
+        "a rejected point"
+    );
+    assert_eq!(
+        table.place(b"2/5", 13.0, &mut out),
+        None,
+        "not in the alphabet"
+    );
+    assert_eq!(
+        table.place("2\u{e9}".as_bytes(), 13.0, &mut out),
+        None,
+        "not ASCII"
+    );
+    assert!(table.place(b"(23 45)%", 13.0, &mut out).is_some());
+    assert!(table.accepts(b'2') && !table.accepts(b'1') && !table.accepts(b'/'));
+    assert_eq!(table.glyph(b'1'), None);
+    assert_eq!(table.glyph(b'2'), Some(otf::tabular(b'2')));
+}
+
+/// What [`judge`] found.
+struct Judged {
+    compared: u64,
+    mismatches: Vec<String>,
+}
+
+/// Every string over the alphabet of up to `longest` characters: placed by
+/// `table` and shaped by the engine's path in `style` (whose table it is)
+/// at scales 1 and 2. A string `table` accepts must match bit for bit;
+/// one it does not must be refused.
+fn judge(table: &NumericFace, library: &FontLibrary, style: &TextStyle, longest: usize) -> Judged {
+    let mut fonts = library.font_system();
+    let mut judged = Judged {
+        compared: 0,
+        mismatches: Vec::new(),
+    };
+    let mut out = [GlyphPlace::default(); 8];
+    for scale in [1.0, 2.0] {
+        let mut scaled = *style;
+        scaled.font_size *= scale;
+        let size = scaled.font_size;
+        let line_height = size * scaled.shape.line_height;
+        for_each_string(longest, |bytes| {
+            let text = std::str::from_utf8(bytes).expect("ASCII");
+            let placed = table.place(bytes, size, &mut out);
+            let accepted = bytes.iter().all(|byte| table.accepts(*byte));
+            let Some(right) = placed else {
+                if accepted {
+                    judged.mismatches.push(format!("{text:?}: refused"));
+                }
+                return;
+            };
+            if !accepted {
+                judged.mismatches.push(format!("{text:?}: placed"));
+                return;
+            }
+            judged.compared += 1;
+            let buffer = TextBuffer::new(&mut fonts, text, &scaled, None);
+            let shaped = ShapedText::from_buffer(&buffer);
+            let placed = &out[..bytes.len()];
+            if let Some(why) = differs(table, &shaped, placed, right, size, line_height) {
+                judged
+                    .mismatches
+                    .push(format!("{text:?} at {size} px: {why}"));
+            }
+        });
+    }
+    judged
+}
+
+/// How `placed` differs from `shaped`, if it does.
+fn differs(
+    table: &NumericFace,
+    shaped: &ShapedText,
+    placed: &[GlyphPlace],
+    right: f32,
+    size: f32,
+    line_height: f32,
+) -> Option<String> {
+    let [run] = shaped.glyph_runs.as_slice() else {
+        return Some(format!("{} lines", shaped.glyph_runs.len()));
+    };
+    if run.glyphs.len() != placed.len() {
+        return Some(format!("{} glyphs", run.glyphs.len()));
+    }
+    let baseline = table.baseline(size, line_height);
+    if run.line_y.to_bits() != baseline.to_bits() {
+        return Some(format!("baseline {} against {baseline}", run.line_y));
+    }
+    if shaped.size.width != right.ceil() {
+        return Some(format!("width {} against {right}", shaped.size.width));
+    }
+    for (position, (glyph, ours)) in run.glyphs.iter().zip(placed).enumerate() {
+        let theirs = glyph.layout();
+        let same = |a: f32, b: f32| a.to_bits() == b.to_bits();
+        let fields = [
+            ("glyph", theirs.glyph_id == ours.glyph),
+            ("x", same(theirs.x, ours.x)),
+            ("w", same(theirs.w, ours.w)),
+            ("x_offset", same(theirs.x_offset, ours.x_offset)),
+            ("y_offset", same(theirs.y_offset, ours.y_offset)),
+            ("y", same(theirs.y, 0.0)),
+            (
+                "face",
+                theirs.font_id == table.face.id && theirs.font_weight == table.face.weight,
+            ),
+            ("flags", theirs.cache_key_flags == table.flags()),
+            ("size", same(theirs.font_size, size)),
+            (
+                "bytes",
+                (theirs.start, theirs.end) == (position, position + 1),
+            ),
+        ];
+        if let Some((field, _)) = fields.iter().find(|(_, equal)| !equal) {
+            return Some(format!(
+                "glyph {position}: {field}: {theirs:?} against {ours:?}"
+            ));
+        }
+        let mut mine = theirs.clone();
+        mine.glyph_id = ours.glyph;
+        mine.x = ours.x;
+        mine.w = ours.w;
+        mine.x_offset = ours.x_offset;
+        mine.y_offset = ours.y_offset;
+        mine.y = 0.0;
+        mine.font_id = table.face.id;
+        mine.font_weight = table.face.weight;
+        mine.cache_key_flags = table.flags();
+        mine.font_size = size;
+        let ours = mine.physical((0.0, baseline), 1.0);
+        let theirs = glyph.physical((0.0, run.line_y));
+        if (ours.cache_key, ours.x, ours.y) != (theirs.cache_key, theirs.x, theirs.y) {
+            return Some(format!("glyph {position}: physical"));
+        }
+    }
+    None
+}
+
+/// The strings over `accepted` of one to `longest` characters, at the two
+/// scales.
+fn expected_strings(accepted: u32, longest: u32) -> u64 {
+    let n = u64::from(accepted.count_ones());
+    2 * (1..=longest).map(|length| n.pow(length)).sum::<u64>()
+}
+
+#[test]
+fn the_judge_finds_no_mismatch_on_the_test_faces() {
+    for face in Face::ALL {
+        let library = library_of(face);
+        let style = numeric_style(face.family());
+        let table = prove_face(&library, &style);
+        let judged = judge(&table, &library, &style, 4);
+        assert_eq!(
+            judged.mismatches,
+            Vec::<String>::new(),
+            "{face:?}: {} mismatches",
+            judged.mismatches.len()
+        );
+        assert_eq!(
+            judged.compared,
+            expected_strings(table.accepted, 4),
+            "{face:?}"
+        );
+    }
+    assert_eq!(
+        expected_strings(ALL, 4),
+        2 * 137_560,
+        "every string up to four"
+    );
+}
+
+#[test]
+fn the_judge_catches_a_table_one_unit_off() {
+    let library = library_of(Face::A);
+    let style = numeric_style(Face::A.family());
+    let table = prove_face(&library, &style);
+    let at = index(b'5');
+    let mut off = table;
+    off.adv[at] += 1.0 / f32::from(otf::UPEM);
+    let judged = judge(&off, &library, &style, 2);
+    assert!(
+        judged.mismatches.iter().any(|why| why.contains("\"5\"")),
+        "{:?}",
+        judged.mismatches.first()
+    );
+    let mut moved = table;
+    moved.y_off[at] = 0.25;
+    assert!(!judge(&moved, &library, &style, 1).mismatches.is_empty());
+    // Control: the table as proved has no mismatch.
+    assert!(judge(&table, &library, &style, 2).mismatches.is_empty());
+}
+
+/// This machine's faces the judge reads, when they are installed.
+fn system_fonts() -> Vec<std::path::PathBuf> {
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let mut paths = vec![home.join("Library/Fonts/JetBrainsMonoNerdFont-Regular.ttf")];
+    paths.extend(
+        [
+            "/System/Library/Fonts/SFNS.ttf",
+            "/System/Library/Fonts/SFNSMono.ttf",
+            "/System/Library/Fonts/Menlo.ttc",
+            "/System/Library/Fonts/Monaco.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/System/Library/Fonts/Supplemental/Courier New.ttf",
+        ]
+        .map(std::path::PathBuf::from),
+    );
+    paths.retain(|path| path.exists());
+    paths
+}
+
+/// The accepted characters, as text.
+fn accepted_text(accepted: u32) -> String {
+    (0..ALPHABET_LEN)
+        .filter(|index| accepted & (1 << index) != 0)
+        .map(|index| char::from(ALPHABET[index]))
+        .collect()
+}
+
+/// The judge, the probe's agreement and the cost numbers on this machine's
+/// faces, at regular and bold. Reads installed fonts, so ignored by
+/// default: `cargo test --profile bench -p kui-text --lib -- --ignored
+/// --nocapture the_judge_on_system_faces`.
+#[test]
+#[ignore = "reads this machine's fonts; run it by name"]
+fn the_judge_on_system_faces() {
+    let mut report = String::new();
+    let mut faces = 0;
+    for path in system_fonts() {
+        let data = std::fs::read(&path).expect("a readable font");
+        let library = bundled().font_data(data).build();
+        let mut families: Vec<String> = library
+            .db
+            .faces()
+            .filter(|face| face.style == fontdb::Style::Normal)
+            .filter_map(|face| face.families.first().map(|(name, _)| name.clone()))
+            .collect();
+        families.sort();
+        families.dedup();
+        for family in families {
+            for weight in [FontWeight::Normal, FontWeight::Bold] {
+                let style = numeric_style(&family).weight(weight);
+                let table = prove_face(&library, &style);
+                let judged = judge(&table, &library, &style, 4);
+                let proof = table.proof();
+                let cost = table.cost();
+                let _ = writeln!(
+                    report,
+                    "{family} {}: accepts {:?} ({}), walk {:?}, probe {:?} ({} strings), face load {:?}, \
+                     judged {}, mismatches {}, walker misses {}, fail closed {:?}",
+                    weight.to_numeric(),
+                    accepted_text(table.accepted),
+                    table.accepted.count_ones(),
+                    cost.walk,
+                    cost.probe,
+                    proof.strings,
+                    cost.face,
+                    judged.compared,
+                    judged.mismatches.len(),
+                    proof.walker_misses,
+                    proof.fail_closed,
+                );
+                assert_eq!(judged.mismatches, Vec::<String>::new(), "{family}");
+                assert_eq!(proof.walker_misses, 0, "{family}: {proof:?}");
+                if family == "JetBrainsMono Nerd Font" && weight == FontWeight::Normal {
+                    let needed = bits(b"0123456789.");
+                    assert_eq!(table.accepted & needed, needed, "the owner's face");
+                }
+                faces += 1;
+            }
+        }
+    }
+    println!("{report}");
+    assert!(faces > 0, "no system face read");
+}
