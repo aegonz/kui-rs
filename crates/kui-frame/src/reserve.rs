@@ -3183,9 +3183,22 @@ mod tests {
     /// starts over (a display change) is young again.
     #[test]
     fn a_miss_against_a_young_lead_window_is_not_remembered() {
-        let miss_after = |clean: u64| {
+        let miss_after = |clean: u64, restart: bool| {
             let (mut controller, k) = end_lead_panel();
-            let k = clean_gpu_frames(&mut controller, k, clean, 1_400 * US);
+            let mut k = clean_gpu_frames(&mut controller, k, clean, 1_400 * US);
+            if restart {
+                // Followed again (a display change): E stays, the phase is
+                // learned again on one frame held at the ceiling.
+                assert!(controller.follow_end_lead(PANEL_END, Duration::from_nanos(T120)));
+                let first = controller
+                    .schedule(Some(prediction(1_400 * US)), false, None)
+                    .expect("a plan");
+                assert!(first.held);
+                let landing =
+                    controller.observe(&gpu_frame(k, first, 0, Some(1_400 * US), 0), Some(0));
+                assert_eq!(landing, Landing::Clean);
+                k += 1;
+            }
             let plan = controller
                 .schedule(Some(prediction(1_400 * US)), false, None)
                 .expect("a key");
@@ -3197,18 +3210,24 @@ mod tests {
             (plan.margin_ns, up, controller.reserve_ns(), remembered)
         };
         // Frame 2 of the key: E = 100 us steps to 200 us, and descends.
-        let (before, up, after, remembered) = miss_after(0);
+        let (before, up, after, remembered) = miss_after(0, false);
         assert_eq!(before, Some(signed(100 * US)));
         assert_eq!(up, Some(signed(200 * US)), "the young miss steps E up");
         assert_eq!(remembered, (None, 1), "not remembered, counted young");
         assert_eq!(after, Some(signed(150 * US)), "the fast descent goes on");
         // The window full (600 frames, five fast steps to -150 us).
-        let (before, up, after, remembered) = miss_after(LEAD_WINDOW);
+        let (before, up, after, remembered) = miss_after(LEAD_WINDOW, false);
         assert_eq!(before, Some(-signed(150 * US)));
         assert_eq!(up, Some(-signed(50 * US)));
         assert_eq!(remembered.1, 0, "not a young miss");
         assert!(remembered.0.is_some(), "remembered");
         assert_eq!(after, up, "the descent is over");
+        // The same full window started over: the miss is young again.
+        let (before, up, after, remembered) = miss_after(LEAD_WINDOW, true);
+        assert_eq!(before, Some(-signed(150 * US)), "E stayed");
+        assert_eq!(up, Some(-signed(50 * US)));
+        assert_eq!(remembered, (None, 1), "young after the restart");
+        assert_eq!(after, Some(-signed(100 * US)), "the fast descent goes on");
     }
 
     /// The same guard on a call-lead paced key: a miss in the first frames
