@@ -1189,6 +1189,66 @@ fn a_row_moved_inside_a_hulled_container_is_cleared_where_it_was() {
     pair.damaged_holding(&delta, [200, 60, 210, 70], "moved inside");
 }
 
+/// A slanted line under a row stretched more on one axis than the other
+/// draws nothing past its footprint. On the device its frame is sheared,
+/// and the shares the shader takes apart along and across reach pixels
+/// past its corners that the stroke misses; such a pixel must stay bare,
+/// or a frame that draws the line, or clears it, in its damage rects
+/// leaves it otherwise than a full redraw. Row 1 is a quarter across and
+/// 4 down, row 2 the other way; each holds lines at four angles, with
+/// every cap.
+#[test]
+fn a_slanted_line_under_a_stretched_row_draws_inside_its_footprint() {
+    let mut pair = Pair::new(config(CLEAR));
+    let stretched = |[sx, sy]: [f32; 2], [x, y]: [f32; 2]| {
+        RowLocal::new(row(0), RowKind::Affine).with_affine([[sx, 0.0], [0.0, sy], [x, y]])
+    };
+    let mut delta = FrameDelta::new();
+    write_rows(
+        &mut delta,
+        &[
+            common::root_row(1.0, 0.0, 0.0),
+            stretched([0.25, 4.0], [20.0, 10.0]),
+            stretched([4.0, 0.25], [100.0, 20.0]),
+        ],
+    );
+    write_quad(&mut delta, 0, [200.0, 150.0, 230.0, 170.0], RED);
+    pair.apply(&delta);
+    assert_eq!(pair.render().outcome, Outcome::Full);
+    let caps = [
+        LineCap::Square,
+        LineCap::Round,
+        LineCap::Butt,
+        LineCap::Square,
+    ];
+    let mut lines = Vec::new();
+    for (k, degrees) in [20.0f32, 45.0, 70.0, 110.0].into_iter().enumerate() {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let line = |row: u32, a: [f32; 2], length: f32| {
+            let b = [a[0] + cos * length, a[1] + sin * length];
+            LineRec::new(a, b, 2.0, Paint::Literal(BLUE), row_index(row)).with_cap(caps[k])
+        };
+        lines.push(line(1, [40.0 * k as f32 + 15.0, 5.0], 25.0));
+        lines.push(line(2, [6.5 * k as f32 + 2.0, 100.0], 6.0));
+    }
+    delta.reset();
+    for (index, line) in lines.iter().enumerate() {
+        write_lines(&mut delta, 1 + index as u32, &[*line]);
+    }
+    pair.apply(&delta);
+    let report = pair.render();
+    assert!(matches!(report.outcome, Outcome::Damaged(_)), "{report:?}");
+    assert_eq!(pair.differing(), 0, "drawn");
+    delta.reset();
+    for index in 0..lines.len() {
+        delta.remove_segment(segment_id(1 + index as u32));
+    }
+    pair.apply(&delta);
+    let report = pair.render();
+    assert!(matches!(report.outcome, Outcome::Damaged(_)), "{report:?}");
+    assert_eq!(pair.differing(), 0, "cleared");
+}
+
 /// A frame opens no pass past the last epoch it draws in: a quad repainted
 /// before an effect barrier is drawn in one pass, with no barrier; one
 /// after it takes the second pass.
