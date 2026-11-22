@@ -208,14 +208,16 @@ impl Body for Boxed {}
 /// being that many pairs and then a frame. By turns a pair is a `POINTER`
 /// child, a child with two children of its own, an `OVERLAY` root, and a
 /// child with 40 children (past the hit index's 32, so it is queued for
-/// an index).
-fn mount_churn<B: Body>(bursts: &[usize], body: impl Fn() -> B) -> Vec<u64> {
+/// an index). With `semantics` on, every mount also lists Semantics
+/// (F-230).
+fn mount_churn<B: Body>(bursts: &[usize], semantics: bool, body: impl Fn() -> B) -> Vec<u64> {
     let config = Config {
         nodes: 16,
         ..Config::default()
     };
     let mut phases = Phases::new(config, || {}, ());
     phases.set_viewport(800, 600, 1.0);
+    phases.set_semantics(semantics);
     let mut delta = FrameDelta::new();
     phases.frame(false, &mut delta);
     delta.reset();
@@ -274,7 +276,14 @@ const fn children(k: usize) -> usize {
 /// grow, so their size follows the nodes listed, not the churn.
 #[test]
 fn mount_churn_between_frames_allocates_nothing() {
-    assert_eq!(mount_churn(&[400, 4_000, 40_000], || ()), [0, 0, 0]);
+    assert_eq!(mount_churn(&[400, 4_000, 40_000], false, || ()), [0, 0, 0]);
+}
+
+/// F-230: with Semantics on, a mount lists Semantics too, and that list
+/// is bounded as the others are: the same churn allocates nothing.
+#[test]
+fn mount_churn_with_semantics_on_allocates_nothing() {
+    assert_eq!(mount_churn(&[400, 4_000, 40_000], true, || ()), [0, 0, 0]);
 }
 
 /// The control: the same churn with a body whose box allocates counts one
@@ -283,7 +292,7 @@ fn mount_churn_between_frames_allocates_nothing() {
 fn mount_churn_counts_a_planted_allocation() {
     let mounts = |pairs: usize| (0..pairs).map(|k| 1 + children(k) as u64).sum::<u64>();
     assert_eq!(
-        mount_churn(&[400, 4_000], || Boxed(7)),
+        mount_churn(&[400, 4_000], false, || Boxed(7)),
         [mounts(400), mounts(4_000)]
     );
 }

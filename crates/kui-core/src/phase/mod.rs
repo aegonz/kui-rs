@@ -1014,8 +1014,9 @@ pub struct Phases {
     round: u8,
     visits: Visits,
     root: NodeId,
-    /// Semantics was turned on: the next frame runs every node's.
-    refresh_semantics: bool,
+    /// The last frame ran Semantics, so it dropped no Semantics mark.
+    /// Semantics on without it: the next frame runs every node's.
+    ran_semantics: bool,
     input: dispatch::InputState,
 }
 
@@ -1084,7 +1085,7 @@ impl Phases {
             round: 1,
             visits: Visits::ZERO,
             root,
-            refresh_semantics: false,
+            ran_semantics: false,
             input: dispatch::InputState::new(),
             config,
         }
@@ -1125,14 +1126,21 @@ impl Phases {
         Lease { phases: self }
     }
 
-    /// Run Semantics each frame (assistive technology is on), a mounted
-    /// node's in its first frame. Turned on, the next frame runs every
-    /// node's Semantics: the marks dropped while it was off are owed, a
-    /// memo's check dirt among them (a memo left flagged marks its readers
-    /// no more until one validates it).
+    /// Run Semantics each frame (assistive technology is on); a node
+    /// mounted while it is on runs its Semantics in its first frame.
+    /// Turned on after a frame that ran without it, the next frame runs
+    /// every node's Semantics, and [`Phases::wants_frame`] asks for that
+    /// frame: the marks dropped while it was off are owed, a memo's check
+    /// dirt among them (a memo left flagged marks its readers no more
+    /// until one validates it). Turned off and on again between two
+    /// frames, nothing was dropped and nothing is owed.
     pub const fn set_semantics(&mut self, on: bool) {
-        self.refresh_semantics |= on && !self.tree.semantics;
         self.tree.semantics = on;
+    }
+
+    /// Semantics is on and the last frame ran without it.
+    const fn semantics_owed(&self) -> bool {
+        self.tree.semantics && !self.ran_semantics
     }
 
     /// Turn [`Config::recheck_memos`] on or off.
@@ -1282,9 +1290,11 @@ impl Phases {
     }
 
     /// Whether work waits that no wake will ask for: deferred lanes, a
-    /// lease's marks or lane bits.
+    /// lease's marks, lane bits, or the Semantics owed since it was
+    /// turned on.
     pub fn wants_frame(&self) -> bool {
-        !self.deferred.is_empty()
+        self.semantics_owed()
+            || !self.deferred.is_empty()
             || !self.marks.srcs().is_empty()
             || (0..LANES as u8).any(|lane| !self.tree.work.is_empty(lane))
     }
@@ -1336,6 +1346,7 @@ impl Phases {
                 }
             }
         }
+        self.ran_semantics = self.tree.semantics;
         Frame {
             shown,
             deferred: self.deferred.len(),
@@ -1413,7 +1424,7 @@ impl Phases {
 
     /// A frame's start: its number, the layout lists cleared, the deferred
     /// marks listed, the drain and ingest, a FULL frame's marks, and
-    /// every node's Semantics when it was just turned on.
+    /// every node's Semantics when it is owed.
     fn begin(&mut self, full: bool) {
         self.round = 1;
         self.number = self.number.wrapping_add(1);
@@ -1442,7 +1453,7 @@ impl Phases {
         if full {
             lanes |= 1 << PAINT | 1 << PROPS;
         }
-        if std::mem::take(&mut self.refresh_semantics) {
+        if self.semantics_owed() {
             lanes |= 1 << SEMANTICS;
         }
         if lanes != 0 {
