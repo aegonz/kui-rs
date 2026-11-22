@@ -1,11 +1,37 @@
-//! The core's dependency lines (Fable counsel 2026-11-20, item 1; HC-3's gate
-//! half): `kui-core` reaches no window, GPU or AppKit crate, `kui-host`
-//! reaches no core crate, and neither reaches `kui-app`, the crate that
-//! joins them. Read from `cargo metadata` over normal (not dev or build)
-//! edges, by package id, so two versions of one crate are two nodes.
+//! The workspace's dependency lines, read from `cargo metadata` (every
+//! feature on, every target platform) over normal edges, by package id, so
+//! two versions of one crate are two nodes. Dev- and build-dependencies are
+//! not followed: they never reach a consumer's binary. A KUI crate is a
+//! workspace member.
 //!
-//! Also: only a dev-dependency turns on `kui-core`'s `mutants` feature, so
-//! no build that ships can carry a planted bug.
+//! - **The core and the host** (Fable counsel 2026-11-20, item 1; HC-3's
+//!   gate half): `kui-core` reaches no window, GPU or AppKit crate,
+//!   `kui-host` reaches no core crate, and neither reaches `kui-app`, the
+//!   crate that joins them. Only a dev-dependency turns on `kui-core`'s
+//!   `mutants` feature, so no build that ships can carry a planted bug.
+//! - **The leaf crates** (ADR-049 decision 1; F-189 restores the gate the
+//!   old `kui-test` held): `kui-types`, `kui-records` and `kui-text` are
+//!   shared by the core, the renderer and the host, so none reaches a GPU,
+//!   window or AppKit crate, and each reaches only the KUI crates below it
+//!   ([`LEAVES`]): `kui-types` none, `kui-records` and `kui-text` only
+//!   `kui-types`. `kui-records`' direct dependencies are exactly
+//!   [`RECORDS_ALLOWLIST`].
+//! - **The renderer** reaches no KUI crate but the plain data
+//!   ([`RENDERERS`]): `kui-render` only `kui-records` and `kui-types`; the
+//!   renderer bench also the crates the timing check steps (the core, the
+//!   host and its frame crate) and the counters, but never `kui-app` or
+//!   `kui-text`, through any feature. (The bench's own test,
+//!   `tests/headless.rs`, holds its window crates to kui-host and first
+//!   light.)
+//! - **`kui-oracle`**, the pixel oracle the renderer is judged against,
+//!   reaches no KUI crate but `kui-records` and `kui-types` and no GPU or
+//!   window crate: it shares nothing with what it judges.
+//! - **`kui-counters`**, the counters the timing check and the allocation
+//!   tests read, has no normal dependency: whatever measures may depend on
+//!   it.
+//!
+//! Each line has a control: a walk that found nothing would fail it rather
+//! than pass.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -31,9 +57,42 @@ const CORE_FORBIDDEN: &[&str] = &[
 /// Crates the host must never reach: the core.
 const HOST_FORBIDDEN: &[&str] = &["kui-core", "kui-app"];
 
+/// Each leaf crate and the KUI crates its closure may reach.
+const LEAVES: &[(&str, &[&str])] = &[
+    ("kui-types", &[]),
+    ("kui-records", &["kui-types"]),
+    ("kui-text", &["kui-types"]),
+];
+
+/// The direct normal dependencies `kui-records` has, and may have.
+const RECORDS_ALLOWLIST: &[&str] = &["bytemuck", "kui-types"];
+
+/// Each renderer crate and the KUI crates its closure may reach.
+const RENDERERS: &[(&str, &[&str])] = &[
+    ("kui-render", &["kui-records", "kui-types"]),
+    (
+        "kui-render-bench",
+        &[
+            "kui-core",
+            "kui-counters",
+            "kui-frame",
+            "kui-host",
+            "kui-perf-schema",
+            "kui-records",
+            "kui-render",
+            "kui-types",
+        ],
+    ),
+];
+
+/// The KUI crates `kui-oracle`'s closure may reach.
+const ORACLE_ALLOWED: &[&str] = &["kui-records", "kui-types"];
+
 struct Graph {
     names: HashMap<String, String>,
     edges: HashMap<String, Vec<String>>,
+    /// The workspace members' names: the KUI crates.
+    members: BTreeSet<String>,
 }
 
 /// The workspace's `cargo metadata`, every feature on.
@@ -62,7 +121,7 @@ fn metadata() -> Value {
 
 fn graph() -> Graph {
     let metadata = metadata();
-    let names = metadata["packages"]
+    let names: HashMap<String, String> = metadata["packages"]
         .as_array()
         .expect("packages")
         .iter()
@@ -94,18 +153,41 @@ fn graph() -> Graph {
             (node["id"].as_str().expect("node id").to_owned(), deps)
         })
         .collect();
-    Graph { names, edges }
+    let members = metadata["workspace_members"]
+        .as_array()
+        .expect("workspace members")
+        .iter()
+        .map(|id| names[id.as_str().expect("member id")].clone())
+        .collect();
+    Graph {
+        names,
+        edges,
+        members,
+    }
+}
+
+/// The id of the package named `root`.
+fn id_of<'a>(graph: &'a Graph, root: &str) -> &'a str {
+    graph
+        .names
+        .iter()
+        .find_map(|(id, name)| (name == root).then_some(id.as_str()))
+        .unwrap_or_else(|| panic!("{root} in the graph"))
+}
+
+/// The names of `root`'s direct normal dependencies.
+fn direct(graph: &Graph, root: &str) -> BTreeSet<String> {
+    graph.edges[id_of(graph, root)]
+        .iter()
+        .map(|id| graph.names[id].clone())
+        .collect()
 }
 
 /// The names of every package `root` reaches over normal edges, itself excluded.
 fn reached(graph: &Graph, root: &str) -> BTreeSet<String> {
-    let start = graph
-        .names
-        .iter()
-        .find_map(|(id, name)| (name == root).then_some(id.clone()))
-        .unwrap_or_else(|| panic!("{root} in the graph"));
+    let start = id_of(graph, root).to_owned();
     let mut seen = BTreeSet::new();
-    let mut stack = vec![start.clone()];
+    let mut stack = vec![start];
     while let Some(id) = stack.pop() {
         for dep in graph.edges.get(&id).map(Vec::as_slice).unwrap_or_default() {
             if seen.insert(dep.clone()) {
@@ -200,4 +282,118 @@ fn only_a_dev_dependency_plants_mutants() {
         shipped.is_empty(),
         "mutants reach a shipped build: {shipped:?}"
     );
+}
+
+/// Whether `name` is a GPU, window or AppKit crate.
+fn gpu_or_window(name: &str) -> bool {
+    matches!(name, "wgpu" | "naga" | "winit" | "raw-window-handle")
+        || name.starts_with("wgpu-")
+        || name.starts_with("objc2")
+}
+
+/// The KUI crates among `names` that `allowed` does not list.
+fn kui_outside(graph: &Graph, names: &BTreeSet<String>, allowed: &[&str]) -> Vec<String> {
+    names
+        .iter()
+        .filter(|name| graph.members.contains(*name) && !allowed.contains(&name.as_str()))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn leaf_crates_reach_no_framework_renderer_or_window_crate() {
+    let graph = graph();
+    let mut offenders = Vec::new();
+    for (leaf, allowed) in LEAVES {
+        let names = reached(&graph, leaf);
+        assert!(
+            !names.is_empty(),
+            "{leaf} has no normal dependency in the resolved graph; the gate would check \
+             nothing"
+        );
+        let gpu = names.iter().filter(|name| gpu_or_window(name)).cloned();
+        for name in kui_outside(&graph, &names, allowed).into_iter().chain(gpu) {
+            offenders.push(format!("{leaf} -> {name}"));
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "leaf crates reach crates they must never depend on (normal dependencies, \
+         transitively):\n{}",
+        offenders.join("\n")
+    );
+}
+
+#[test]
+fn kui_records_depends_on_exactly_its_allowlist() {
+    let direct = direct(&graph(), "kui-records");
+    let allowed: BTreeSet<String> = RECORDS_ALLOWLIST.iter().map(|&n| n.to_owned()).collect();
+    assert_eq!(
+        direct, allowed,
+        "kui-records' normal dependencies changed; a new one needs a review of the \
+         leaf-crate rule first"
+    );
+}
+
+#[test]
+fn renderer_crates_reach_no_core_app_or_text_crate() {
+    let graph = graph();
+    let mut offenders = Vec::new();
+    for (renderer, allowed) in RENDERERS {
+        let names = reached(&graph, renderer);
+        assert!(
+            names.contains("wgpu"),
+            "{renderer} does not reach wgpu in the resolved graph; the gate would check \
+             nothing"
+        );
+        for name in kui_outside(&graph, &names, allowed) {
+            offenders.push(format!("{renderer} -> {name}"));
+        }
+    }
+    // The renderer itself opens no window (it reaches `raw-window-handle`
+    // only through wgpu's surface API); the bench's window crates come
+    // through kui-host and first light (`tests/headless.rs` there).
+    if reached(&graph, "kui-render").contains("winit") {
+        offenders.push("kui-render -> winit".to_owned());
+    }
+    assert!(
+        offenders.is_empty(),
+        "renderer crates reach crates they must never depend on (normal dependencies, \
+         transitively):\n{}",
+        offenders.join("\n")
+    );
+}
+
+#[test]
+fn kui_oracle_reaches_only_records_types_and_no_gpu() {
+    let graph = graph();
+    let names = reached(&graph, "kui-oracle");
+    assert!(
+        names.contains("tiny-skia"),
+        "kui-oracle does not reach tiny-skia in the resolved graph; the gate would check \
+         nothing"
+    );
+    let gpu = names.iter().filter(|name| gpu_or_window(name)).cloned();
+    let offenders: Vec<String> = kui_outside(&graph, &names, ORACLE_ALLOWED)
+        .into_iter()
+        .chain(gpu)
+        .collect();
+    assert!(
+        offenders.is_empty(),
+        "kui-oracle reaches crates it must never depend on (normal dependencies, \
+         transitively): {offenders:?}"
+    );
+}
+
+#[test]
+fn kui_counters_has_no_dependencies() {
+    let graph = graph();
+    let direct = direct(&graph, "kui-counters");
+    assert!(
+        direct.is_empty(),
+        "kui-counters gained normal dependencies {direct:?}; it must reach nothing, so the \
+         counters outlive whatever they measure"
+    );
+    // The renderer bench reaches it, so the graph read is the real one.
+    assert!(reached(&graph, "kui-render-bench").contains("kui-counters"));
 }
