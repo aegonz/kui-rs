@@ -43,13 +43,15 @@ pub enum PacePlanArm {
 /// `GpuEndSource`; F-253).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum GpuEndArm {
-    /// The product today: an empty sentinel committed on wgpu's Metal
-    /// queue right after each frame's submit.
-    #[default]
+    /// The product before F-253's window run, an arm now: an empty
+    /// sentinel committed on wgpu's Metal queue right after each frame's
+    /// submit.
     Sentinel,
-    /// The Metal command buffers the frame's submit recorded, which KUI's
-    /// wgpu-core patch hands over (kui-host's `wgpu-frame-end`): no
-    /// sentinel, and a frame that hands none over gets no G-time.
+    /// The product (kui-host's `GpuEndSource::DEFAULT` with its
+    /// `wgpu-frame-end` feature, on by default): the Metal command buffers
+    /// the frame's submit recorded, which KUI's wgpu-core patch hands over.
+    /// No sentinel, and a frame that hands none over gets no G-time.
+    #[default]
     FrameEnd,
 }
 
@@ -190,10 +192,10 @@ pub struct Args {
     pub trailing_pass: bool,
     /// A window arm (F-253): where each frame's GPU end is read, which the
     /// GPU-end plan learns E from and each record's `gpu_cost_ns` carries
-    /// (`sentinel` is the product). The run's meta names the source the
+    /// (`frame-end` is the product). The run's meta names the source the
     /// surface took (`gpu_end`), and its end record (`gpu_end`) the frames
     /// that gave no G-time.
-    #[arg(long, value_enum, default_value_t = GpuEndArm::Sentinel)]
+    #[arg(long, value_enum, default_value_t = GpuEndArm::FrameEnd)]
     pub gpu_end: GpuEndArm,
     /// How the first frame reaches the screen.
     #[arg(long, value_enum, default_value_t = FirstFrame::AsNow)]

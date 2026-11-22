@@ -571,7 +571,7 @@ fn flags_default_to_one_run_on_the_main_display() {
     assert_eq!(args.load(), None);
     assert_eq!(args.pace_plan, PacePlanArm::GpuEnd);
     assert_eq!(args.pace_fixed_lead_ns(), None);
-    assert_eq!(args.gpu_end, GpuEndArm::Sentinel);
+    assert_eq!(args.gpu_end, GpuEndArm::FrameEnd);
 }
 
 #[test]
@@ -679,10 +679,10 @@ fn every_flag_parses() {
         "2",
         "--keep-link",
         "--gpu-end",
-        "frame-end",
+        "sentinel",
     ])
     .unwrap();
-    assert_eq!(args.gpu_end, GpuEndArm::FrameEnd);
+    assert_eq!(args.gpu_end, GpuEndArm::Sentinel);
     assert_eq!((args.burst_ms, args.jitter_seed), (Some(2_000), Some(7)));
     assert_eq!((args.drawables, args.keep_link), (Some(2), true));
     assert_eq!(args.display, Some(3));
@@ -750,8 +750,8 @@ fn bad_flags_are_refused() {
         &["--pace-plan", "call", "--pace-fixed-m-us", "-1"],
         &["--pace-fixed-e-us", "-8001"],
         &["--pace-plan", "later"],
-        // The window arm offers the product's sentinel and the frame's own
-        // end only.
+        // The window arm offers the product's frame end and the sentinel
+        // only.
         &["--gpu-end", "pre-encoded-sentinel"],
         &["--gpu-end", "later"],
     ] {

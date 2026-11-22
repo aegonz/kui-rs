@@ -66,7 +66,9 @@ use objc2_metal_03::{
     MTLStoreAction, MTLTexture,
 };
 
-use super::{GpuCompletion, METAL_DEVICE, PASSES, metal_device, skip_without_metal};
+use super::{
+    GpuCompletion, GpuEndSource, METAL_DEVICE, PASSES, metal_device, skip_without_metal,
+};
 
 /// Frames per arm.
 const FRAMES: usize = 40;
@@ -353,6 +355,7 @@ fn run(arm: Arm) -> Option<Vec<Reading>> {
         .map(|hal| hal.raw_handle().retain())
         .expect("a Metal texture");
     let mut ring = GpuCompletion::new(&queue);
+    ring.set_source(GpuEndSource::Sentinel);
     let sync = (arm == Arm::SyncWord).then(|| {
         // The returned wgpu buffer is the one the frame would bind; the
         // stand-in writes the same Metal buffer through its raw draw.
