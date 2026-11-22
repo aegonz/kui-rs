@@ -340,11 +340,16 @@ fn allocation_floor() {
     let (mut harness, _count, mut tick) = wide();
     harness.assert_no_allocs(120, &mut tick);
     // The scene did what it is there for: the last frame deferred Echo's
-    // Measure to the next, and a tick runs its four memos.
+    // Measure to the next, and a tick runs its four memos and skips
+    // Steady's two check-dirty lanes.
     assert!(harness.core().phases().wants_frame());
     tick(&mut harness);
     let step = harness.step();
-    assert_eq!(step.visits.memo_runs(), 4, "{step:?}");
+    assert_eq!(
+        (step.visits.memo_runs(), step.visits.check_skips()),
+        (4, 2),
+        "{step:?}"
+    );
 }
 
 /// Planted: a Paint that allocates.
@@ -494,7 +499,11 @@ fn memo_ticker(readers: usize, f: MemoFn) -> (Harness, Vec<NodeId>, LatestTx<u64
 #[test]
 fn memo_visit_floor() {
     let (mut harness, _readers, tx) = memo_ticker(31, at_end);
-    harness.assert_visits(120, 2, ticks(tx));
+    let mut tick = ticks(tx);
+    harness.assert_visits(120, 2, &mut tick);
+    // The readers were check-dirty, and each pop skipped them.
+    tick(&mut harness);
+    assert_eq!(harness.step().visits.check_skips(), 31);
 }
 
 /// Planted: a memo whose value changes every tick, so its 31 readers run.
@@ -523,7 +532,7 @@ fn memo_edge_floor_control() {
 
 /// Two check-dirty readers of one memo both run each tick it changes, and
 /// see its new value: the first validates it, and the upgrade walk makes
-/// the second definite (R2-1).
+/// the second definite.
 fn assert_memo_readers(harness: &mut Harness, readers: &[NodeId], tx: LatestTx<u64>) {
     let mut tick = ticks(tx);
     for frame in 0..120_u64 {
