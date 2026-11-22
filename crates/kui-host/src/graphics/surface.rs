@@ -429,13 +429,17 @@ impl WindowSurface {
     /// (macOS): an empty sentinel shares nothing with the frame, and Metal
     /// may end it while the frame still runs. The word is
     /// [`Self::sync_word`], a 4-byte storage and copy-destination buffer.
-    /// From the next frame on, every frame must write it last: a frame that
-    /// ends with a copy onto the drawable copies any 4 bytes into it right
-    /// after (`copy_buffer_to_buffer`); one that ends with a pass draws a
-    /// 1-pixel draw at the pass's end, in its own small pipeline whose
-    /// fragment stage stores any value to the word. A frame that skips it
-    /// is measured as with an empty sentinel. Without a Metal device
-    /// nothing changes and [`Self::sync_word`] is `None`.
+    /// From the next frame on, every frame must write its own value,
+    /// [`Self::sync_value`] of the frame id it presents with, to the word
+    /// last: a frame that ends with a copy onto the drawable copies the
+    /// value into it right after, in the same encoder
+    /// (`copy_buffer_to_buffer` from a buffer holding it); one that ends
+    /// with a pass draws a 1-pixel draw at the pass's end, in its own small
+    /// pipeline whose fragment stage stores the value to the word. A frame
+    /// that skips the write, or writes another value, gives no GPU sample
+    /// ([`Self::gpu_end_dropped`]): its sentinel's copy is real GPU work
+    /// that did not wait for the frame and may end before it. Without a
+    /// Metal device nothing changes and [`Self::sync_word`] is `None`.
     ///
     /// The copy costs the frame thread a blit encoder per frame: on a quiet
     /// machine the ring's part after the submit took 4.75 µs at the median
@@ -447,15 +451,32 @@ impl WindowSurface {
         self
     }
 
+    /// The value frame `frame_id` writes to the sync word
+    /// ([`Self::with_sync_word`]).
+    #[inline]
+    pub const fn sync_value(frame_id: u64) -> u32 {
+        GpuCompletion::sync_value(frame_id)
+    }
+
     /// Read each frame's GPU end from `source` ([`GpuEndSource`]; the
     /// default is [`GpuEndSource::Sentinel`]). [`GpuEndSource::FrameEnd`]
     /// needs a submit that runs on the frame thread, as the default and
     /// kui-app's do, and kui-host's `wgpu-frame-end` feature; without
-    /// either each frame gets a sentinel.
+    /// either no frame gets a GPU sample ([`Self::gpu_end_dropped`]).
     #[must_use]
     pub fn with_gpu_end(mut self, source: GpuEndSource) -> Self {
         self.gpu_completion.set_source(source);
         self
+    }
+
+    /// Frames whose GPU end was not read, so gave no GPU sample: frame-end
+    /// frames whose submit handed no command buffer over, and sync-word
+    /// sentinels that did not copy their frame's value.
+    pub const fn gpu_end_dropped(&self) -> (u64, u64) {
+        (
+            self.gpu_completion.frame_end_misses(),
+            self.gpu_completion.wrong_words(),
+        )
     }
 
     /// The word every frame's last pass writes ([`Self::with_sync_word`]);
@@ -1241,10 +1262,11 @@ mod tests {
 
         let mut copied = Vec::with_capacity(FRAMES as usize);
         for frame in 1..=FRAMES {
+            let value = WindowSurface::sync_value(u64::from(frame));
             queue.write_buffer(
                 &draw.value,
                 0,
-                &[frame, 0, 0, 0].map(u32::to_le_bytes).concat(),
+                &[value, 0, 0, 0].map(u32::to_le_bytes).concat(),
             );
             let call_at = (frame % 2 == 0).then(std::time::Instant::now);
             window
@@ -1269,11 +1291,14 @@ mod tests {
             copied.push(window.gpu_completion.copied_word());
             window.gpu_completion.clear_copied_word();
         }
-        let expected: Vec<Option<u32>> = (1..=FRAMES).map(Some).collect();
+        let expected: Vec<Option<u32>> = (1..=FRAMES)
+            .map(|frame| Some(WindowSurface::sync_value(u64::from(frame))))
+            .collect();
         assert_eq!(
             copied, expected,
             "each sentinel copies its own frame's word"
         );
+        assert_eq!(window.gpu_end_dropped(), (0, 0), "no sample dropped");
         drop(window);
         drop(layer);
     }
@@ -1347,11 +1372,17 @@ mod tests {
     }
 
     /// `source`'s sentinels through the surface's own present, for frames
-    /// that end with a drawable copy and write the sync word right after it
-    /// (F-249): each sentinel copies its own frame's value, also after the
-    /// surface takes three drawables (frame 4) and after the ring makes a
-    /// second word (frame 6), which a held sentinel encoded with the first
-    /// word would miss.
+    /// that end with a drawable copy and write their sync value right after
+    /// it (F-249), every other frame paced (its commit before the present
+    /// call, as a paced frame's is): each sentinel copies its own frame's
+    /// value, also after the surface takes three drawables (frame 4) and
+    /// after the ring makes a second word (frame 6), which a held sentinel
+    /// encoded with the first word would miss; every frame after the first
+    /// reports a fresh cost and none is dropped for a wrong word. With the
+    /// wgpu-core patch, the frame's own buffers are collected alongside
+    /// (armed in the frame's encode), and each sentinel ends no earlier
+    /// than the latest of them: the word's write in the drawable copy's
+    /// encoder orders the sentinel after the copy.
     #[cfg(target_os = "macos")]
     fn the_word_after_the_drawable_copy(source: GpuEndSource, test: &str) {
         const FRAMES: u32 = 8;
@@ -1374,6 +1405,9 @@ mod tests {
             .clone();
         let frame = CopyFrame::new(&device, window.format());
         let mut copied = Vec::with_capacity(FRAMES as usize);
+        let mut costs = Vec::with_capacity(FRAMES as usize);
+        #[cfg(feature = "wgpu-frame-end")]
+        let mut margins = Vec::with_capacity(FRAMES as usize);
         for index in 1..=FRAMES {
             if index == 4 {
                 window.set_drawables(3).expect("three drawables");
@@ -1384,12 +1418,24 @@ mod tests {
                     .sync_word(&device)
                     .expect("a second word");
             }
-            queue.write_buffer(&frame.value, 0, &index.to_le_bytes());
-            window
-                .present(Some(u64::from(index)), None, |target| {
+            queue.write_buffer(
+                &frame.value,
+                0,
+                &WindowSurface::sync_value(u64::from(index)).to_le_bytes(),
+            );
+            let call_at = (index % 2 == 0).then(Instant::now);
+            let presentation = window
+                .present(Some(u64::from(index)), call_at, |target| {
+                    #[cfg(feature = "wgpu-frame-end")]
+                    wgpu::wgc::kui::arm_frame_end();
                     frame.encode(target, Some(&word));
                 })
                 .expect("a present on the bare layer");
+            costs.push(presentation.gpu_cost);
+            #[cfg(feature = "wgpu-frame-end")]
+            let mut frame_buffers = Vec::new();
+            #[cfg(feature = "wgpu-frame-end")]
+            wgpu::wgc::kui::take_frame_ends(&mut frame_buffers);
             device
                 .poll(wgpu::PollType::Wait {
                     submission_index: None,
@@ -1405,12 +1451,56 @@ mod tests {
                 std::thread::yield_now();
             }
             copied.push(window.gpu_completion.copied_word());
+            #[cfg(feature = "wgpu-frame-end")]
+            {
+                use objc2_metal_03::MTLCommandBuffer as _;
+
+                let (frame_end, latest) = frame_buffers
+                    .iter()
+                    .map(|buffer| {
+                        (
+                            kui_frame::vsync::macos::host_time::secs_to_host_ns(
+                                buffer.GPUEndTime(),
+                            ),
+                            buffer.label().map(|label| label.to_string()),
+                        )
+                    })
+                    .max()
+                    .expect("the frame recorded a buffer");
+                let (_, sentinel_end) = window
+                    .gpu_completion
+                    .times_in_flight()
+                    .last()
+                    .copied()
+                    .flatten()
+                    .expect("the frame's sentinel completed");
+                margins.push((sentinel_end as i64 - frame_end as i64, latest));
+            }
             window.gpu_completion.clear_copied_word();
         }
-        let expected: Vec<Option<u32>> = (1..=FRAMES).map(Some).collect();
+        let expected: Vec<Option<u32>> = (1..=FRAMES)
+            .map(|index| Some(WindowSurface::sync_value(u64::from(index))))
+            .collect();
         assert_eq!(
             copied, expected,
             "{source:?}: each sentinel copies its own frame's word"
+        );
+        assert!(
+            costs[1..]
+                .iter()
+                .all(|cost| matches!(cost, GpuCostSample::Fresh(_))),
+            "{source:?}: each later frame reports a fresh cost: {costs:?}"
+        );
+        assert_eq!(
+            window.gpu_end_dropped().1,
+            0,
+            "{source:?}: no sentinel copied a wrong word"
+        );
+        #[cfg(feature = "wgpu-frame-end")]
+        assert!(
+            margins.iter().all(|(margin, _)| *margin >= 0),
+            "{source:?}: sentinel end − the frame's latest buffer end ns, and that buffer's \
+             label: {margins:?}"
         );
         drop(window);
         drop(layer);
@@ -1439,14 +1529,16 @@ mod tests {
         );
     }
 
-    /// Through the surface's own present and a real drawable (F-249): the
-    /// frame end KUI's wgpu-core patch hands over is the frame's own last
-    /// buffer, which holds the drawable copy and carries the frame
-    /// encoder's label, "kui-frame"; not wgpu-core's present barrier, the
-    /// submit's last buffer, which wgpu-hal relabels "(wgpu internal)
+    /// Through the surface's own present and a real drawable (F-249), every
+    /// other frame paced and a reconfigure at frame 4: the frame end KUI's
+    /// wgpu-core patch hands over is every buffer the frame recorded (its
+    /// [`SYNC_HEAVY_PASSES`] passes' and the drawable copy's, labelled with
+    /// the frame encoder's "kui-frame"), and none wgpu-core adds: not a
+    /// pass's "Pre Pass" buffer, nor at the submit the transit buffer or
+    /// the present barrier, which wgpu-hal relabels "(wgpu internal)
     /// Signal" and Metal stamps tens of µs after the frame. Every frame
-    /// after the first reports a fresh cost. Needs a Metal device, not a
-    /// window.
+    /// after the first reports a fresh cost, and none misses. Needs a Metal
+    /// device, not a window.
     #[cfg(all(target_os = "macos", feature = "wgpu-frame-end"))]
     #[test]
     fn a_frame_end_through_a_drawable_is_the_frames_own_buffer() {
@@ -1469,12 +1561,23 @@ mod tests {
         let mut labels = Vec::with_capacity(FRAMES as usize);
         let mut costs = Vec::with_capacity(FRAMES as usize);
         for index in 1..=FRAMES {
+            if index == 4 {
+                window.set_drawables(3).expect("three drawables");
+            }
+            let call_at = (index % 2 == 0).then(Instant::now);
             let presentation = window
-                .present(Some(u64::from(index)), None, |target| {
+                .present(Some(u64::from(index)), call_at, |target| {
                     frame.encode(target, None);
                 })
                 .expect("a present on the bare layer");
-            labels.push(window.gpu_completion.newest_label());
+            labels.push(
+                window
+                    .gpu_completion
+                    .newest_buffers()
+                    .into_iter()
+                    .map(|buffer| buffer.label.unwrap_or_default())
+                    .collect::<Vec<_>>(),
+            );
             costs.push(presentation.gpu_cost);
             device
                 .poll(wgpu::PollType::Wait {
@@ -1488,18 +1591,27 @@ mod tests {
                 std::thread::yield_now();
             }
         }
-        assert!(
-            labels
-                .iter()
-                .all(|label| label.as_deref() == Some("kui-frame")),
-            "each frame end is the frame's own buffer: {labels:?}"
-        );
+        for (index, labels) in labels.iter().enumerate() {
+            let count = |name: &str| labels.iter().filter(|label| *label == name).count();
+            assert_eq!(
+                (
+                    labels.len(),
+                    count("kui-frame"),
+                    count("copy_frame_heavy"),
+                    count("(wgpu internal) Pre Pass"),
+                ),
+                (SYNC_HEAVY_PASSES + 1, 1, SYNC_HEAVY_PASSES, 0),
+                "frame {}: every buffer the frame recorded and no other: {labels:?}",
+                index + 1
+            );
+        }
         assert!(
             costs[1..]
                 .iter()
                 .all(|cost| matches!(cost, GpuCostSample::Fresh(_))),
             "each later frame reports a fresh cost: {costs:?}"
         );
+        assert_eq!(window.gpu_end_dropped(), (0, 0), "no frame missed");
         drop(window);
         drop(layer);
     }

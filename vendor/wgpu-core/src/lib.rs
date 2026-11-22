@@ -80,7 +80,7 @@ pub mod identity;
 mod indirect_validation;
 mod init_tracker;
 pub mod instance;
-// KUI patch (KUI-PATCH.md): a submit's last recorded Metal command buffer.
+// KUI patch (KUI-PATCH.md): the Metal command buffers a submit recorded.
 #[cfg(all(metal, feature = "std"))]
 pub mod kui;
 pub mod limits;
