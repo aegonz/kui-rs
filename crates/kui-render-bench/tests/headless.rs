@@ -626,10 +626,13 @@ fn the_wake_arms_run_and_report_their_rows() {
     }
 }
 
-/// The bench links no window system of its own: no `winit`, no AppKit and
-/// not the framework, except through its `first-light` feature (the demo
-/// window's binary) and through kui-host, the window host, whose loop the
-/// timing check's `host/` workloads step with no window.
+/// The bench links no window system of its own: no `winit` and no AppKit,
+/// except through its `first-light` feature (the demo window's binary,
+/// whose dependencies are exactly `kui-frame`, `objc2-app-kit` and `winit`)
+/// and through kui-host, the window host, whose loop the timing check's
+/// `host/` workloads step with no window. Which KUI crates the bench may
+/// reach is kui-core's dependency gate's rule
+/// (`crates/kui-core/tests/dependency_gate.rs`).
 #[test]
 fn the_bench_reaches_no_window_crate() {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
@@ -712,9 +715,12 @@ fn the_bench_reaches_no_window_crate() {
         })
         .filter_map(|d| d["name"].as_str())
         .collect();
-    assert!(
-        first_light.contains("winit") && first_light.contains("objc2-app-kit"),
-        "{first_light:?}"
+    // The walk below does not follow these edges, so a new one is listed
+    // here only once it is checked to open no window outside the demo.
+    assert_eq!(
+        first_light,
+        BTreeSet::from(["kui-frame", "objc2-app-kit", "winit"]),
+        "first light's dependencies changed"
     );
     // The packages reached from the bench's other direct edges, less
     // `skip`. Walk by package id: two versions of one crate are two
@@ -738,12 +744,11 @@ fn the_bench_reaches_no_window_crate() {
         seen.contains("wgpu") && seen.contains("kui-host"),
         "the walk reached nothing: {seen:?}"
     );
-    assert!(!seen.contains("kui"), "kui-render-bench reaches kui");
     // kui-host links winit and AppKit for the window it hosts; the bench
     // opens none (`only_the_host_workloads_name_the_window_host`).
     let windowing: Vec<&str> = reach("kui-host")
         .into_iter()
-        .filter(|n| matches!(*n, "winit" | "kui" | "objc2-app-kit"))
+        .filter(|n| matches!(*n, "winit" | "objc2-app-kit"))
         .collect();
     assert!(
         windowing.is_empty(),

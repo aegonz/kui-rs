@@ -21,10 +21,10 @@
 //! ([`TextEngine::prewarm`]) before its first frame.
 //!
 //! It must never depend on a KUI crate but `kui-types` (not the core,
-//! kui-frame or the renderer), wgpu, winit or a window. The GPU glyph
-//! atlas, glyph uploads, text vertices and the text views stay in `kui`,
-//! which re-exports this crate's public API under `kui::text` and
-//! `kui::style`. Its plain values (`Size`, `Rect`, `Color`)
+//! kui-frame or the renderer), wgpu, winit or a window. The GPU side of
+//! text (the glyph atlas, glyph uploads and text vertices) is the
+//! renderer's, `kui-render`, which draws no glyphs yet, and no crate
+//! re-exports this crate's API. Its plain values (`Size`, `Rect`, `Color`)
 //! come from `kui-types`, and so does the thread class its font-scan
 //! counter reads. kui-core's `tests/dependency_gate.rs` checks the
 //! dependency rule and holds this crate's direct dependencies to a reviewed
