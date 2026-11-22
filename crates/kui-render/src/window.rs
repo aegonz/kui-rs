@@ -939,6 +939,22 @@ impl WindowRenderer {
         self.encoder.layers().to_vec()
     }
 
+    /// The bytes the damage scratch (the store's notes, the boxes, the
+    /// hits, the damage lists) holds room for: reserved at window creation,
+    /// so it stays the same whatever a frame damages. For tests.
+    #[cfg(feature = "testing")]
+    pub fn damage_capacity(&self) -> usize {
+        self.store.notes_capacity() + self.encoder.damage_capacity()
+    }
+
+    /// The submission the order ring's current region is tagged with (no
+    /// later write may go into it in place before that one is done), and
+    /// the window's last submission. For tests.
+    #[cfg(feature = "testing")]
+    pub fn order_region_tag(&self) -> (u64, u64) {
+        (self.encoder.ring_current_tag(), self.uploader.fence().last)
+    }
+
     /// The most instances a region of the order ring may grow to, in place
     /// of the device's binding limit (never below the region's size now):
     /// lists past it draw run by run. The next frame builds its lists
@@ -1059,6 +1075,8 @@ impl WindowRenderer {
             // Nothing to draw: the writes stay where they went (the next
             // frame's lists read them), the staged copies go out alone.
             let alone = uploader.end_unsubmitted(shared);
+            // A staged write of the full lists went out with the copies.
+            lists.ring_carried(uploader.fence().last);
             lists.count_identical(alone);
             store.drawn();
             rows.drawn();

@@ -330,6 +330,19 @@ impl PhaseReport {
     }
 }
 
+/// How a scene's frames are drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Drawn {
+    /// With `render_full`: everything.
+    Whole,
+    /// With `render`: only what changed since the last picture.
+    Damaged,
+    /// With `render`, and every frame in its damaged rects: a workload that
+    /// measures a frame drawn in rects checks, after its measured frames,
+    /// that it still does ([`SceneRun::partial_frames`]).
+    InRects,
+}
+
 /// One window drawing one grid scene.
 pub struct SceneRun {
     window: WindowRenderer,
@@ -421,6 +434,11 @@ impl SceneRun {
     /// last picture, or with `render_full` (`false`, the default).
     pub fn set_damaged(&mut self, damaged: bool) {
         self.damaged = damaged;
+    }
+
+    /// The frames `render` has drawn in their damaged rects only.
+    pub fn partial_frames(&self) -> u64 {
+        self.window.counters().damage.partial_frames
     }
 
     /// Keep at most `cap` damage rects a frame from the next frame on. A

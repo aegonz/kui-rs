@@ -14,16 +14,19 @@
 //!   - a container row without one (a pan, a zoom out, an opacity) whose
 //!     groups hold more than [`HULL_ENTRIES`] entries: each group's
 //!     footprints' union under the old and the new map, two boxes a group.
-//!     Not a zoom in: the footprints' pads are sized at the container's new
-//!     pixel, smaller in its units than the old one, so the hull under the
-//!     old map would fall short of the old picture's edge;
+//!     Not a zoom in (its smallest scale grew): the footprints' pads are
+//!     sized at the container's new pixel, smaller in its units than the
+//!     old one, so the hull under the old map would fall short of the old
+//!     picture's edge;
 //!   - any other: each of its runs (the row reverse index) under the old
 //!     and the new row. A row is skipped when viewport boxes hold its old
 //!     and its new clip box, or a hulled container above it carried it as
 //!     it was: no row between them (the container aside) had its local row
-//!     written, so the hull, in the container's units, holds its runs both
-//!     then and now. A row that moved into or within the container has its
-//!     runs damaged one by one.
+//!     written and no container between them zoomed in (a hull holds a
+//!     nested container's footprints, padded at that container's pixel),
+//!     so the hull, in the container's units, holds its runs both then and
+//!     now. A row that moved into or within the container, or under a
+//!     container that zoomed in, has its runs damaged one by one.
 //!
 //! **To device.** A box is mapped, grown by its pad and a 64th of a pixel,
 //! cut to its row's clip box grown by a pixel and a 64th (the shaders reach
@@ -39,8 +42,9 @@
 //! **Full damage** instead: more than [`MOST_BOXES`] boxes, rects covering
 //! more than half the target (known as soon as a box makes them so: their
 //! area only grows), a box that is not finite, or a list past its
-//! reservation (the notes, the frame's hits, a rect's buckets, the damage
-//! area), each counted.
+//! reservation (the notes, the viewport boxes, more than [`MOST_EPOCHS`]
+//! epochs, the frame's hits, a rect's buckets, the frame's
+//! [`MOST_ITEMS`] draws, the damage area), each counted.
 //!
 //! **The redraw.** Every rect's hits ([`Layering::hits`]: every run whose
 //! footprint meets it) are found first, at most [`MOST_HITS`] for the
@@ -73,10 +77,11 @@ use crate::upload::{Fence, Sink};
 pub(crate) type Rect = [u32; 4];
 
 /// The rects a frame keeps by default. Measured at 8, 16 and 32 by the
-/// bench's damage family (`acceptance --family=damage`): 8 redraws the
-/// 30-cell quote board whole every frame, 32 costs the scattered line
-/// tick about 140 µs of CPU a frame for no GPU time saved, and 16 keeps
-/// the board in rects at under half 8's GPU time within the CPU bar.
+/// bench's damage family (`acceptance --family=damage`, 2026-11-21): 8
+/// redraws the 30-cell quote board whole every frame; 32 draws it in
+/// rects at 0.48 ms of GPU time against 16's 0.79, but costs the
+/// scattered line tick about 180 µs more CPU a frame in `render` (0.33
+/// against 0.15 ms) for no GPU time saved, past the +20 µs bar.
 pub(crate) const DEFAULT_RECTS: usize = 16;
 /// The most rects a cap set by `Window::set_damage_rects` allows.
 pub(crate) const MOST_RECTS: usize = 64;
@@ -123,14 +128,16 @@ pub struct DamageStats {
     /// Frames redrawn whole.
     pub full_frames: u64,
     /// Of those, the frames whose damage passed a reservation: the store's
-    /// notes (1024 segments), 256 boxes, 64 viewport boxes, the frame's
-    /// hits (16 384 runs), a rect's buckets, the draws, the damage area.
+    /// notes (1024 segments), 256 boxes, 64 viewport boxes, 256 epochs,
+    /// the frame's hits (16 384 runs), a rect's buckets (4096), the
+    /// frame's draws (16 384), the damage area (64 Ki slots).
     pub overflows: u64,
     /// Of those, the frames whose rects covered more than half the target.
     pub large: u64,
 }
 
-/// The frame is full damage: a list ran out, or a box is not finite.
+/// The frame is full damage: a list ran out, the rects cover more than half
+/// the target, or a box is not finite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Full {
     /// Past a reservation (counted `overflows`).
@@ -223,7 +230,8 @@ pub(crate) struct Damage {
     /// lie inside them is skipped.
     views: Vec<Bounds>,
     /// Per row: a moved container (1), whose groups' entries are counted
-    /// in `entries`; one hulled (2).
+    /// in `entries`; one hulled (2); one zoomed in (3), which no hull
+    /// holds.
     marks: Vec<u8>,
     entries: Vec<u32>,
     marked: Vec<u32>,
@@ -411,6 +419,34 @@ impl Encoder {
         self.damage.room = slots.min(DAMAGE_SLOTS);
     }
 
+    /// The bytes the damage scratch holds room for. For tests that a
+    /// damaged frame grows none of it.
+    #[cfg(feature = "testing")]
+    pub(crate) fn damage_capacity(&self) -> usize {
+        fn bytes<T>(v: &Vec<T>) -> usize {
+            v.capacity() * size_of::<T>()
+        }
+        let d = &self.damage;
+        bytes(&d.rects.rects)
+            + bytes(&d.views)
+            + bytes(&d.marks)
+            + bytes(&d.entries)
+            + bytes(&d.marked)
+            + bytes(&d.hits)
+            + bytes(&d.rect_hits)
+            + bytes(&d.found)
+            + bytes(&d.stack)
+            + bytes(&d.painter)
+            + bytes(&d.layer)
+            + bytes(&d.max_layer)
+            + bytes(&d.distinct)
+            + bytes(&d.order)
+            + bytes(&d.items)
+            + bytes(&d.rect_items)
+            + bytes(&d.cursor)
+            + d.lists.capacity()
+    }
+
     /// The damaged rects [`Self::gather`] found.
     pub(crate) fn damage_rects(&self) -> &[Rect] {
         &self.damage.rects.rects
@@ -515,10 +551,15 @@ impl Encoder {
             for at in 0..damage.marked.len() {
                 let row = damage.marked[at];
                 // Not zoomed in: its footprints' pads, sized at its pixel
-                // now, reach as far as they did under the old map.
+                // now, reach as far as they did under the old map. Zoomed
+                // in, no hull holds its runs, not even one above it: a
+                // hull holds a nested container's footprints, at the
+                // nested container's pixel, through its entry box.
                 let kept = smallest_scale(&rows.now(row).affine)
                     <= smallest_scale(&rows.before(row).affine);
-                if damage.entries[row as usize] > HULL_ENTRIES && kept {
+                if !kept {
+                    damage.marks[row as usize] = 3;
+                } else if damage.entries[row as usize] > HULL_ENTRIES {
                     damage.marks[row as usize] = 2;
                 }
             }
@@ -553,14 +594,17 @@ impl Encoder {
     /// Whether moved row `row`'s runs are held by boxes already taken: a
     /// hulled container at or above it that carried it as it was (every
     /// row from it up to the container's, the container's own aside, kept
-    /// its local row since the last drawn frame, so the hull, in the
-    /// container's units, holds its runs then and now), or viewport boxes
-    /// holding its old and its new clip box.
+    /// its local row since the last drawn frame, and no container between
+    /// them zoomed in, so the hull, in the container's units, holds its
+    /// runs then and now), or viewport boxes holding its old and its new
+    /// clip box.
     fn held(damage: &Damage, rows: &Rows, row: u32) -> bool {
         let mut at = row;
         for _ in 0..MAX_DEPTH {
-            if damage.marks.get(at as usize) == Some(&2) {
-                return true;
+            match damage.marks.get(at as usize) {
+                Some(&2) => return true,
+                Some(&3) => break,
+                _ => {}
             }
             if rows.rewritten(at) {
                 break;
@@ -756,6 +800,9 @@ impl Encoder {
         timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
         open: u64,
     ) -> super::Recorded {
+        // The frame reads no full-list region, but a staged write into the
+        // current one goes out with it.
+        self.ring_carried(open);
         let base = self.damage_base(self.damage.area);
         let damage = &mut self.damage;
         if !damage.order.is_empty() {

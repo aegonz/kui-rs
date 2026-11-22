@@ -929,6 +929,32 @@ impl Lists {
         self.dirty.reserve(changes);
         self.chain.reserve(REACH);
     }
+
+    /// The bytes its scratch holds room for. For tests that nothing grows.
+    #[cfg(feature = "testing")]
+    pub(crate) fn capacity(&self) -> usize {
+        fn bytes<T>(v: &Vec<T>) -> usize {
+            v.capacity() * size_of::<T>()
+        }
+        bytes(&self.order)
+            + bytes(&self.items)
+            + bytes(&self.epoch_base)
+            + bytes(&self.units)
+            + bytes(&self.by_bucket)
+            + bytes(&self.sub_base)
+            + bytes(&self.unit_count)
+            + bytes(&self.passed)
+            + bytes(&self.counts)
+            + bytes(&self.offsets)
+            + bytes(&self.ends)
+            + bytes(&self.spans)
+            + bytes(&self.owner)
+            + bytes(&self.live)
+            + bytes(&self.sub_slot)
+            + bytes(&self.filled)
+            + bytes(&self.dirty)
+            + bytes(&self.chain)
+    }
 }
 
 /// Make `scratch` hold `len` items without growing.
