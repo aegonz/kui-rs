@@ -732,13 +732,22 @@ impl FrameDelta {
     /// the same id in this delta takes the key in place. An edit that can
     /// match nothing live is dropped: one of another generation than this
     /// delta's write, or of a generation this delta removes. It replaces a
-    /// rekey of the index, unless that rekey's generation is newer.
+    /// rekey of the index, unless that rekey's generation is newer, with a
+    /// write of the same id or without one.
     pub fn set_order_key(&mut self, id: SegmentId, key: u64) {
         let slot = self.index.segment(id.index());
         if slot.write != NONE {
             let write = &mut self.segments[slot.write as usize];
             if write.id == id {
                 write.order_key = key;
+                // The write moves the segment to `key`: a rekey left
+                // beside it would set a key the write then moves away
+                // from, and make a write back at the live key a move.
+                if slot.rekey != NONE
+                    && self.rekeys[slot.rekey as usize].id.generation() <= id.generation()
+                {
+                    self.drop_rekey(slot.rekey);
+                }
             }
             return;
         }
@@ -1007,11 +1016,23 @@ impl FrameDelta {
     /// Whether folding `newer`'s rekeys here fits the rekey list without
     /// growing it. The list holds one entry an index, so it never holds
     /// more than the larger of the two deltas' index bounds, however many
-    /// rekeys both carry.
+    /// rekeys both carry. When neither bound settles it (a scene with more
+    /// segments than the list's capacity), it counts `newer`'s rekeys of
+    /// indices this delta has no rekey of: the replay adds an entry only
+    /// for those.
     pub(crate) fn rekeys_fit(&self, newer: &Self) -> bool {
         let room = self.rekeys.capacity();
-        self.rekeys.len() + newer.rekeys.len() <= room
+        if self.rekeys.len() + newer.rekeys.len() <= room
             || self.index.segment_bound.max(newer.index.segment_bound) <= room
+        {
+            return true;
+        }
+        let added = newer
+            .rekeys
+            .iter()
+            .filter(|rekey| self.index.segment(rekey.id.index()).rekey == NONE)
+            .count();
+        self.rekeys.len() + added <= room
     }
 
     /// Whether `newer`'s slot assignments fit here without growing: it has
@@ -1726,6 +1747,37 @@ mod tests {
         assert!(delta.is_empty());
         delta.rekey_keeping_order(seg(5, 0), 1);
         assert_eq!(delta.rekeys(), [edit(5, 0, 1)], "the index forgot");
+    }
+
+    /// An order edit of a written segment moves the write and drops a
+    /// rekey kept beside it, whichever came first, unless the rekey is a
+    /// newer generation's.
+    #[test]
+    fn an_order_edit_of_a_write_drops_the_rekey_beside_it() {
+        let mut delta = FrameDelta::new();
+        delta.rekey_keeping_order(seg(1, 0), 15);
+        delta.begin_segment(header(1, 0, 15)).finish();
+        delta.begin_segment(header(2, 0, 3)).finish();
+        delta.rekey_keeping_order(seg(2, 0), 4);
+        delta.rekey_keeping_order(seg(3, 1), 2);
+        delta.begin_segment(header(3, 0, 1)).finish();
+        assert_eq!(delta.rekeys().len(), 3, "each kept beside its write");
+        delta.set_order_key(seg(1, 0), 20);
+        delta.set_order_key(seg(2, 0), 5);
+        delta.set_order_key(seg(3, 0), 6);
+        let mut written: Vec<_> = delta
+            .segments()
+            .iter()
+            .map(|w| (w.id.index(), w.order_key))
+            .collect();
+        written.sort_unstable();
+        assert_eq!(written, [(1, 20), (2, 5), (3, 6)]);
+        assert_eq!(
+            delta.rekeys(),
+            [edit(3, 1, 2)],
+            "the newer generation's stays"
+        );
+        assert!(delta.order_edits().is_empty(), "the writes took the keys");
     }
 
     #[test]

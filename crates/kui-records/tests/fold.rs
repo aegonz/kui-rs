@@ -456,6 +456,33 @@ fn fold_rules() {
             },
         ),
         (
+            "a newer order edit drops a rekey kept beside an older write",
+            &[Write(1, 0, 0, 0), Write(2, 0, 0, 0)],
+            (
+                none,
+                &[
+                    Rekey(1, 0, 5),
+                    Write(1, 0, 5, 2),
+                    Write(2, 0, 6, 3),
+                    Rekey(2, 0, 7),
+                ],
+            ),
+            (none, &[Order(1, 0, 0), Order(2, 0, 0)]),
+            |d| {
+                assert_eq!(written(d), [(1, 0, 0), (2, 0, 0)], "back to the live keys");
+                assert!(rekeyed(d).is_empty() && d.order_edits().is_empty());
+            },
+        ),
+        (
+            "a newer order edit keeps a newer generation's rekey beside an older write",
+            &[Write(1, 0, 0, 0)],
+            (none, &[Rekey(1, 1, 5), Write(1, 0, 3, 2)]),
+            (none, &[Order(1, 0, 9)]),
+            |d| {
+                assert_eq!((written(d), rekeyed(d)), (vec![(1, 0, 9)], vec![(1, 1, 5)]));
+            },
+        ),
+        (
             "a remove drops an older rekey",
             &[Write(1, 0, 0, 0)],
             (none, &[Rekey(1, 0, 5)]),
