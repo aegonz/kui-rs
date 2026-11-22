@@ -166,6 +166,12 @@ pub enum Rule {
     MarkToBase,
     /// A legacy `kern` format 1 state machine that classes this glyph.
     KernMachine(u16),
+    /// The required feature, tagged `frac`: the tabular `5` to the
+    /// alternate colon, in a lookup after `tnum`'s, so only `frac`'s stage
+    /// puts it after `tnum`.
+    RequiredFrac,
+    /// No `0` in the cmap: it takes another face.
+    MissingZero,
 }
 
 /// Face (a) plus `rule`.
@@ -216,6 +222,12 @@ pub fn with_rule(rule: Rule) -> Vec<u8> {
             gpos.feature(*b"mark", &[lookup]);
         }
         Rule::KernMachine(classed) => font.extra.push((*b"kern", kern1(classed))),
+        Rule::RequiredFrac => {
+            let lookup = gsub.lookup(1, 0, single_subst(&[(tabular(b'5'), COLON_ALT)]));
+            gsub.feature(*b"frac", &[lookup]);
+            gsub.required = Some(*b"frac");
+        }
+        Rule::MissingZero => font.cmap.retain(|(code, _)| *code != u16::from(b'0')),
     }
     font.gsub = Some(gsub);
     if !gpos.lookups.is_empty() {
