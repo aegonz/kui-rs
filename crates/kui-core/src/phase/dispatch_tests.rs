@@ -31,6 +31,9 @@ pub(super) struct Pad {
     pub(super) focuses: bool,
     /// It captures on a drag's start.
     pub(super) drags: bool,
+    /// When not empty, it takes the focus on the events whose log line
+    /// (after its name) starts with this.
+    pub(super) asks_on: &'static str,
     /// When not empty, it handles only the events whose log line (after
     /// its name) starts with this, and `handles` is passed over.
     pub(super) only: &'static str,
@@ -103,6 +106,9 @@ impl Body for Pad {
         self.log.lock().unwrap().push(line);
         if self.drags && matches!(event, Event::DragStart { .. }) {
             cx.capture();
+        }
+        if !self.asks_on.is_empty() && short(event).starts_with(self.asks_on) {
+            cx.focus();
         }
         if !self.only.is_empty() {
             return if short(event).starts_with(self.only) {
@@ -218,6 +224,7 @@ impl Win {
             releases: how.releases,
             focuses: false,
             drags: false,
+            asks_on: "",
             only: "",
             cursor: None,
             edge: None,

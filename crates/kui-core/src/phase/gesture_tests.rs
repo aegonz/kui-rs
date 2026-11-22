@@ -529,3 +529,28 @@ fn a_latch_outlives_a_leave_and_a_scroll_begun_over_nothing_drops() {
         ["inner wheel 0 at 50 50 Began"]
     );
 }
+
+/// The deadline and focus checks run only while armed: from a first down
+/// to the end of the dispatch that ends its press; for a press on nothing,
+/// that dispatch only; never for a move alone.
+#[test]
+fn only_a_press_or_a_focus_ask_arms_the_checks() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.add(root, "pad", [100.0, 100.0, 100.0, 100.0], HANDLES);
+    w.frame();
+    w.send(&[mv(150.0, 150.0)]);
+    assert!(!w.phases.armed(), "a move");
+    w.send(&[down(150.0, 150.0)]);
+    assert!(w.phases.armed(), "a press in progress");
+    w.send(&[mv(151.0, 150.0)]);
+    assert!(w.phases.armed(), "still pressed");
+    w.send(&[up(151.0, 150.0)]);
+    assert!(!w.phases.armed(), "its click ended it");
+    w.send(&[down(500.0, 500.0)]);
+    assert!(!w.phases.armed(), "a press on nothing");
+    w.send(&[up(500.0, 500.0), down(150.0, 150.0)]);
+    assert!(w.phases.armed());
+    w.send(&[Input::Cancel { stamp: stamp() }]);
+    assert!(!w.phases.armed(), "a cancel ended it");
+}

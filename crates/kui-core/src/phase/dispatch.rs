@@ -104,15 +104,18 @@
 //! **The cursor.** After each dispatch that delivered input and each hover
 //! re-test, while the pointer is in the window, the captor is asked for
 //! the cursor ([`super::Body::cursor`]), then the hover target and up the
-//! chain; the first answer wins, and with none it is the default.
+//! chain, each only with [`NodeFlags::CURSOR`]; the first answer wins, and
+//! with none it is the default.
 //! [`Phases::take_cursor`] gives it once each time it changes, for the
 //! host. The pointer leaving the window keeps it: the host shows the
 //! window's cursor only over the window.
 //!
 //! **Cost.** A frame with no input and no deadline due dispatches nothing.
-//! The cursor costs a call per node asked, at most the chain's depth, per
-//! dispatch and per re-test. Nothing here allocates once the chain, the
-//! scan's path, the focus and gesture paths and the index's stack have
+//! Input with no press and no focus asked passes over the deadline and the
+//! focus checks. The cursor costs a call per `CURSOR` node asked, at most
+//! the chain's depth, per dispatch and per re-test; with no captor and no
+//! `CURSOR` node on the chain, none. Nothing here allocates once the chain,
+//! the scan's path, the focus and gesture paths and the index's stack have
 //! held as many entries as they hold now; the chain and the paths hold 64
 //! from the start, and the stack 256.
 
@@ -234,6 +237,11 @@ pub(super) struct InputState {
     hover: Vec<Hop>,
     /// The chain a hit test found: the next hover chain.
     next: Vec<Hop>,
+    /// A `POINTER` node with `CURSOR` is on the hover chain, as of the hit
+    /// test that found it.
+    asks: bool,
+    /// The same for the next hover chain.
+    next_asks: bool,
     /// The scan's path.
     levels: Vec<Level>,
     /// The indexed levels' boxes still to test.
@@ -260,6 +268,11 @@ pub(super) struct InputState {
     /// The last `FOCUSABLE` node whose handler took the focus
     /// ([`EventCx::focus`]) during this input's delivery.
     asked: Option<NodeId>,
+    /// A first down, or a handler's focus ask, since the last dispatch's
+    /// end; it stays set while a press lasts. The long press's deadline and
+    /// the focus asked are checked only while it is set, so it is set
+    /// whenever either exists (see [`Phases::settled`]).
+    armed: bool,
     /// The press in progress, for its gestures.
     gesture: Option<Gesture>,
     last_click: Option<LastClick>,
@@ -284,6 +297,8 @@ impl InputState {
             pointer: None,
             hover: Vec::with_capacity(DEPTH),
             next: Vec::with_capacity(DEPTH),
+            asks: false,
+            next_asks: false,
             levels: Vec::with_capacity(DEPTH),
             stack: Vec::with_capacity(STACK),
             captor: None,
@@ -296,6 +311,7 @@ impl InputState {
             focus: None,
             focus_path: Vec::with_capacity(DEPTH),
             asked: None,
+            armed: false,
             gesture: None,
             last_click: None,
             long_by: None,
@@ -456,10 +472,37 @@ impl Phases {
             return;
         }
         pending.drain(|input, text| self.one(input, text, now));
-        self.input.asked = None;
-        self.fire_due(now, now);
-        self.take_asked(Stamp::at(now), now);
+        if self.input.armed {
+            self.fire_due(now, now);
+            self.take_asked(Stamp::at(now), now);
+            // No focus is asked now: only a press keeps it armed.
+            self.input.armed = self.input.gesture.is_some();
+        }
+        debug_assert!(
+            self.input.asked.is_none() && self.settled(),
+            "a focus ask or a press outlived the dispatch unarmed"
+        );
         self.ask_cursor();
+    }
+
+    /// What `armed` promises: no press (so no deadline) and no focus asked
+    /// without it. Every place that sets either sets `armed`, and only the
+    /// dispatch's end clears it, after taking the ask.
+    const fn settled(&self) -> bool {
+        self.input.armed || (self.input.asked.is_none() && self.input.gesture.is_none())
+    }
+
+    /// Whether the deadline and focus checks run for the next input.
+    #[cfg(test)]
+    pub(super) const fn armed(&self) -> bool {
+        self.input.armed
+    }
+
+    /// Whether the cursor query walks the hover chain: a `CURSOR` node is
+    /// on it.
+    #[cfg(test)]
+    pub(super) const fn asks(&self) -> bool {
+        self.input.asks
     }
 
     /// The cursor the window shows, when it changed since the last take
@@ -481,9 +524,10 @@ impl Phases {
 
     /// Keep the hover chain against the last frame: once per frame, when
     /// it moved, resized or restructured anything (a mount, an unmount, an
-    /// order-changing move, a `POINTER` or `OVERLAY` change), re-test the
-    /// chain at the pointer's last position, while it is in the window and
-    /// no captor holds it; `Leave` and `Enter` go out only if it changed. A
+    /// order-changing move, a `POINTER`, `OVERLAY` or `CURSOR` change),
+    /// re-test the chain at the pointer's last position, while it is in
+    /// the window and no captor holds it; `Leave` and `Enter` go out only
+    /// if it changed. A
     /// restructure between frames waits for the frame it asks for, on
     /// fresh rects; one that asks for none (a flags change) is re-tested at
     /// once. A press whose target unmounted is cancelled here too, and a
@@ -502,7 +546,7 @@ impl Phases {
             return;
         }
         let stamp = Stamp::at(now);
-        self.input.asked = None;
+        debug_assert!(self.settled(), "a focus ask or a press unarmed");
         self.check_live(stamp, now);
         if self.input.captor.is_none()
             && let Some(at) = self.input.pointer
@@ -543,13 +587,17 @@ impl Phases {
 
     /// One input, then the focus a handler took for its node.
     fn one(&mut self, input: &Input, text: &str, now: Instant) {
+        debug_assert!(self.settled(), "a focus ask or a press unarmed");
         self.visits.dispatch();
         let stamp = input.stamp();
-        self.input.asked = None;
         self.check_live(stamp, now);
-        self.fire_due(stamp.os, now);
+        if self.input.armed {
+            self.fire_due(stamp.os, now);
+        }
         self.deliver_input(input, text, stamp, now);
-        self.take_asked(stamp, now);
+        if self.input.armed {
+            self.take_asked(stamp, now);
+        }
     }
 
     /// Fire the long press when its deadline is at or before `at`: to its
@@ -901,6 +949,7 @@ impl Phases {
     /// press armed when a node on the hover chain has `GESTURES`.
     fn arm(&mut self, button: Button, at: Point, target: Option<NodeId>, stamp: Stamp) {
         (self.input.long_by, self.input.drag_by) = (None, None);
+        self.input.armed = true;
         if target.is_none() {
             // A press on nothing ends the click count.
             self.input.last_click = None;
@@ -1092,11 +1141,13 @@ impl Phases {
             self.deliver(hop, &Event::Enter, stamp, now, false);
         }
         std::mem::swap(&mut self.input.hover, &mut self.input.next);
+        self.input.asks = self.input.next_asks;
     }
 
     /// Ask for the cursor at the pointer, while it is in the window: the
-    /// captor first, then the hover chain deepest first, the first answer
-    /// winning, and the default with none; owe it when it changed.
+    /// captor first, then the hover chain deepest first, each only with
+    /// `CURSOR`, the first answer winning, and the default with none; owe
+    /// it when it changed.
     fn ask_cursor(&mut self) {
         let Some(at) = self.input.pointer else {
             return;
@@ -1105,20 +1156,25 @@ impl Phases {
             node,
             origin: self.origin_of(node),
         });
-        let icon = captor
-            .iter()
-            .chain(self.input.hover.iter().rev())
-            .find_map(|&hop| self.cursor_of(hop, at))
-            .unwrap_or_default();
+        let icon = if captor.is_none() && !self.input.asks {
+            CursorIcon::Default
+        } else {
+            captor
+                .iter()
+                .chain(self.input.hover.iter().rev())
+                .find_map(|&hop| self.cursor_of(hop, at))
+                .unwrap_or_default()
+        };
         if icon != self.input.cursor {
             self.input.cursor = icon;
             self.input.cursor_owed = true;
         }
     }
 
-    /// `hop`'s answer for the cursor at `at`, in its own coordinates.
+    /// `hop`'s answer for the cursor at `at`, in its own coordinates, if it
+    /// has `CURSOR`.
     fn cursor_of(&self, hop: Hop, at: Point) -> Option<CursorIcon> {
-        if !self.tree.table.contains(hop.node) {
+        if !has(&self.tree.table, hop.node, NodeFlags::CURSOR) {
             return None;
         }
         let index = hop.node.index() as usize;
@@ -1230,6 +1286,7 @@ impl Phases {
         self.keep_hits();
         self.visits.hit_test();
         self.input.next.clear();
+        self.input.next_asks = false;
         for overlay in [true, false] {
             let mut root = self.tree.table.roots().last();
             while let Some(node) = root {
@@ -1260,6 +1317,7 @@ impl Phases {
         let InputState {
             levels,
             next,
+            next_asks,
             stack,
             ..
         } = input;
@@ -1310,11 +1368,13 @@ impl Phases {
              under a nested OVERLAY node)"
         );
         for level in levels.iter() {
-            if has(table, level.node, NodeFlags::POINTER) {
+            let flags = table.node(level.node).map(|node| node.flags());
+            if let Some(flags) = flags.filter(|flags| flags.contains(NodeFlags::POINTER)) {
                 next.push(Hop {
                     node: level.node,
                     origin: level.origin,
                 });
+                *next_asks |= flags.contains(NodeFlags::CURSOR);
             }
         }
         true
@@ -1368,6 +1428,7 @@ impl Phases {
         let ask = cx.ask;
         if cx.focus && has(&self.tree.table, hop.node, NodeFlags::FOCUSABLE) {
             self.input.asked = Some(hop.node);
+            self.input.armed = true;
         }
         if self.tree.table.contains(hop.node) {
             self.tree.bodies[index] = Some(body);

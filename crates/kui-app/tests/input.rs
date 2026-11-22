@@ -680,11 +680,14 @@ fn the_cursor_reaches_the_host_once_per_change() {
     let mut core = Core::with_calls(None, Some(Arc::clone(&calls)));
     let root = core.core.root();
     let spec = MountSpec {
-        flags: NodeFlags::POINTER,
+        flags: NodeFlags::POINTER | NodeFlags::CURSOR,
         ..MountSpec::new(NodeKind::new(1))
     };
     {
         let mut lease = core.core.lease();
+        lease
+            .set_flags(root, POINTER_KEYS | NodeFlags::CURSOR)
+            .unwrap();
         lease.body_mut::<Board>(root).unwrap().cursor = Some(CursorIcon::Pointer);
         lease.mount(Some(root), At::End, spec, Tip).unwrap();
     }
@@ -730,16 +733,15 @@ fn a_steady_move_frame_allocates_nothing() {
 }
 
 /// Each frame's click, drag, key to the focused board and scroll allocate
-/// nothing either: the focus and gesture paths, the long press's arming
-/// and the wheel's hit test reuse what they hold.
+/// nothing either: the focus and gesture paths, the long press's arming,
+/// the wheel's hit test and the cursor query reuse what they hold.
 #[test]
 fn a_steady_gesture_and_key_frame_allocates_nothing() {
     let mut harness = Harness::new(Env::PANEL, Board::new());
     harness.edit(|lease| {
         setup(lease, None);
-        let flags = NodeFlags::FOCUSABLE.bits() | NodeFlags::GESTURES.bits();
-        let flags = NodeFlags::from_bits(POINTER_KEYS.bits() | flags);
-        lease.set_flags(lease.root(), flags).unwrap();
+        let flags = NodeFlags::FOCUSABLE | NodeFlags::GESTURES | NodeFlags::CURSOR;
+        lease.set_flags(lease.root(), POINTER_KEYS | flags).unwrap();
     });
     harness.steps(4);
     let mut x = 0.0;
