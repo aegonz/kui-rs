@@ -145,6 +145,14 @@ pub struct Args {
         value_parser = clap::value_parser!(i64).range(-8_000..=8_000)
     )]
     pub pace_fixed_e_us: Option<i64>,
+    /// A window arm, not the product (F-11 arm b): every frame ends with a
+    /// load-and-store pass on the drawable after its copy, timestamped on
+    /// the GPU at its start and end, and each frame's record gets the
+    /// pass's times (`trail_begin_ns`, `trail_end_ns`), resolved after the
+    /// run. Without the device's timestamp queries the run says so and
+    /// records none.
+    #[arg(long)]
+    pub trailing_pass: bool,
     /// How the first frame reaches the screen.
     #[arg(long, value_enum, default_value_t = FirstFrame::AsNow)]
     pub first_frame: FirstFrame,

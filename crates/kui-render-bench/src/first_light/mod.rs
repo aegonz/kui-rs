@@ -10,6 +10,8 @@
 //!   display it named (a run that did not is refused).
 //! - [`threads`]: the per-thread CPU table (the process's threads' CPU
 //!   between two censuses, by group, as a share of a core).
+//! - `trail` (feature `first-light`, macOS): the `--trailing-pass` arm's
+//!   timestamped pass after each frame's copy (F-11 arm b).
 //! - `window` (feature `first-light`, macOS): the demo window on kui-host.
 //!   winit's main thread feeds kui-host's event channel, and kui-host's
 //!   window loop (`WindowLoop`) drives the demo's UI core on the window's
@@ -21,6 +23,8 @@ pub mod placement;
 pub mod record;
 pub mod scene;
 pub mod threads;
+#[cfg(all(feature = "first-light", target_os = "macos"))]
+pub mod trail;
 #[cfg(all(feature = "first-light", target_os = "macos"))]
 pub mod window;
 
