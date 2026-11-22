@@ -460,8 +460,8 @@ fn the_host_wheels_reach_the_board() {
 }
 
 /// winit's wheel, through the host's translator as the runner sends it: a
-/// click of 40 points and a trackpad scroll's pan reach the board. (Off
-/// the main thread no AppKit phase is read: winit's phase decides.)
+/// click of 40 points and a trackpad scroll's pan reach the board. (A test
+/// has no current AppKit event, so winit's phase decides.)
 #[test]
 fn the_translated_wheels_reach_the_board() {
     let mut core = Core::new(None);
