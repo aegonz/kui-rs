@@ -8,8 +8,10 @@
 use std::sync::Arc;
 
 use cosmic_text::{CacheKey, CacheKeyFlags, SwashImage};
-use swash::scale::{Render, ScaleContext, Source, StrikeWith};
-use swash::zeno::{Angle, Format, Transform, Vector};
+use swash::scale::image::Content;
+use swash::scale::outline::Outline;
+use swash::scale::{Render, ScaleContext, Scaler, Source, StrikeWith};
+use swash::zeno::{self, Angle, Fill, Format, Transform, Vector};
 
 use crate::GlyphKey;
 
@@ -58,20 +60,33 @@ impl FaceKey {
 }
 
 /// A loaded face a raster thread can rasterize from: cheap to clone,
-/// `Send + Sync`.
+/// `Send + Sync`. Outside the crate it is only handed to the rasterizer:
+///
+/// ```compile_fail,E0624
+/// let _ = kui_text::RasterFont::as_swash;
+/// ```
 #[derive(Clone, Debug)]
 pub struct RasterFont(pub(crate) Arc<cosmic_text::Font>);
 
 impl RasterFont {
     /// The face as swash reads it.
     #[must_use]
-    pub fn as_swash(&self) -> swash::FontRef<'_> {
+    pub(crate) fn as_swash(&self) -> swash::FontRef<'_> {
         self.0.as_swash()
     }
 }
 
 /// The faces an engine has resolved, sorted by [`FaceKey`]: a snapshot the
-/// engine republishes only when it resolves a new face.
+/// engine republishes only when it resolves a new face. A face is found
+/// by glyph key, not by a cosmic-text one:
+///
+/// ```
+/// let _ = kui_text::RasterFonts::for_key;
+/// ```
+///
+/// ```compile_fail
+/// let _ = kui_text::RasterFonts::for_glyph;
+/// ```
 #[derive(Clone, Debug, Default)]
 pub struct RasterFonts(pub(crate) Arc<[(FaceKey, RasterFont)]>);
 
@@ -86,8 +101,9 @@ impl RasterFonts {
     }
 
     /// The face a glyph cache key names.
+    #[cfg(test)]
     #[must_use]
-    pub fn for_glyph(&self, key: &CacheKey) -> Option<&RasterFont> {
+    pub(crate) fn for_glyph(&self, key: &CacheKey) -> Option<&RasterFont> {
         self.get(FaceKey::of(key))
     }
 
@@ -116,14 +132,123 @@ impl RasterFonts {
     }
 }
 
-/// A rasterized glyph: swash's image, reused across calls so a warm
-/// rasterizer allocates nothing for its pixels.
-pub type RasterImage = SwashImage;
+/// A rasterized glyph: its pixels and where they sit, kept across calls
+/// so a warm rasterizer allocates nothing for its pixels.
+#[derive(Clone, Default)]
+pub struct RasterImage(pub(crate) SwashImage);
 
-/// Rasterizes glyphs with no `FontSystem`: one per raster thread.
+impl RasterImage {
+    /// An empty image.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Its width and height in pixels.
+    #[must_use]
+    pub const fn size(&self) -> [u32; 2] {
+        [self.0.placement.width, self.0.placement.height]
+    }
+
+    /// Its top-left corner from the glyph's whole-pixel position
+    /// ([`crate::GlyphRun::located`]): x right, y down from the baseline.
+    #[must_use]
+    pub const fn offset(&self) -> [i32; 2] {
+        [self.0.placement.left, -self.0.placement.top]
+    }
+
+    /// Whether the pixels are colour (four bytes each, RGBA) rather than
+    /// coverage (one byte each).
+    #[must_use]
+    pub fn is_color(&self) -> bool {
+        self.0.content == Content::Color
+    }
+
+    /// The pixels, row by row from the top.
+    #[must_use]
+    pub fn pixels(&self) -> &[u8] {
+        &self.0.data
+    }
+}
+
+impl std::fmt::Debug for RasterImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RasterImage")
+            .field("size", &self.size())
+            .field("offset", &self.offset())
+            .field("is_color", &self.is_color())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The box an image with `placement` covers from the glyph's whole-pixel
+/// position, x right and y down, max exclusive; `None` when it is empty.
+fn box_of(placement: swash::zeno::Placement) -> Option<[i32; 4]> {
+    let [width, height] = [placement.width, placement.height].map(|v| v as i32);
+    (width > 0 && height > 0).then(|| {
+        let top = -placement.top;
+        [placement.left, top, placement.left + width, top + height]
+    })
+}
+
+/// The scaler `key` rasters with: its size, its hinting and, for a
+/// variable face, its weight, as cosmic-text sets them.
+fn scaler_for<'a>(
+    context: &'a mut ScaleContext,
+    font: &'a RasterFont,
+    key: &CacheKey,
+) -> Scaler<'a> {
+    let face = font.as_swash();
+    let weight_axis = face
+        .variations()
+        .find_by_tag(swash::Tag::from_be_bytes(*b"wght"));
+    let mut builder = context
+        .builder(face)
+        .size(f32::from_bits(key.font_size_bits))
+        .hint(!key.flags.contains(CacheKeyFlags::DISABLE_HINTING));
+    if let Some(axis) = weight_axis {
+        builder = builder.normalized_coords(face.variations().normalized_coords([(
+            swash::Tag::from_be_bytes(*b"wght"),
+            f32::from(key.font_weight.0).clamp(axis.min_value(), axis.max_value()),
+        )]));
+    }
+    builder.build()
+}
+
+/// The subpixel offset `key` is drawn at: its bins, whole for a pixel font.
+fn offset_of(key: &CacheKey) -> Vector {
+    if key.flags.contains(CacheKeyFlags::PIXEL_FONT) {
+        Vector::new(key.x_bin.as_float().round(), key.y_bin.as_float().round())
+    } else {
+        Vector::new(key.x_bin.as_float(), key.y_bin.as_float())
+    }
+}
+
+/// The slant a synthesized italic draws with.
+fn skew_of(key: &CacheKey) -> Option<Transform> {
+    key.flags
+        .contains(CacheKeyFlags::FAKE_ITALIC)
+        .then(|| Transform::skew(Angle::from_degrees(14.0), Angle::from_degrees(0.0)))
+}
+
+/// Rasterizes glyphs with no `FontSystem`: one per raster thread. It
+/// takes glyph keys, not cosmic-text ones:
+///
+/// ```
+/// let _ = kui_text::GlyphRasterizer::rasterize_key;
+/// ```
+///
+/// ```compile_fail,E0624
+/// let _ = kui_text::GlyphRasterizer::rasterize;
+/// ```
 #[derive(Default)]
 pub struct GlyphRasterizer {
     context: ScaleContext,
+    /// The outline [`Self::ink_box`] measures, kept so a warm measure
+    /// allocates nothing.
+    outline: Outline,
+    /// The image [`Self::ink_box`] draws a colour glyph into.
+    image: RasterImage,
 }
 
 impl GlyphRasterizer {
@@ -138,54 +263,86 @@ impl GlyphRasterizer {
     /// `swash_image`, over a handed-over face). Returns `false`, leaving
     /// `out` cleared, when the glyph has no image (a space).
     ///
-    /// `font` must be the face `key` names ([`RasterFonts::for_glyph`]).
-    pub fn rasterize(&mut self, font: &RasterFont, key: CacheKey, out: &mut RasterImage) -> bool {
+    /// `font` must be the face `key` names.
+    pub(crate) fn rasterize(
+        &mut self,
+        font: &RasterFont,
+        key: CacheKey,
+        out: &mut RasterImage,
+    ) -> bool {
         debug_assert_eq!(font.0.id(), key.font_id, "the face the key names");
-        let face = font.as_swash();
-        let weight_axis = face
-            .variations()
-            .find_by_tag(swash::Tag::from_be_bytes(*b"wght"));
-        let mut builder = self
-            .context
-            .builder(face)
-            .size(f32::from_bits(key.font_size_bits))
-            .hint(!key.flags.contains(CacheKeyFlags::DISABLE_HINTING));
-        if let Some(axis) = weight_axis {
-            builder = builder.normalized_coords(face.variations().normalized_coords([(
-                swash::Tag::from_be_bytes(*b"wght"),
-                f32::from(key.font_weight.0).clamp(axis.min_value(), axis.max_value()),
-            )]));
-        }
-        let mut scaler = builder.build();
-        let offset = if key.flags.contains(CacheKeyFlags::PIXEL_FONT) {
-            Vector::new(key.x_bin.as_float().round(), key.y_bin.as_float().round())
-        } else {
-            Vector::new(key.x_bin.as_float(), key.y_bin.as_float())
-        };
+        let mut scaler = scaler_for(&mut self.context, font, &key);
         // `render_into` resizes the pixels without zeroing what an earlier
         // glyph left; a fresh image (`get_image_uncached`) starts at zero.
-        out.clear();
+        out.0.clear();
         Render::new(&[
             Source::ColorOutline(0),
             Source::ColorBitmap(StrikeWith::BestFit),
             Source::Outline,
         ])
         .format(Format::Alpha)
-        .offset(offset)
-        .transform(
-            key.flags
-                .contains(CacheKeyFlags::FAKE_ITALIC)
-                .then(|| Transform::skew(Angle::from_degrees(14.0), Angle::from_degrees(0.0))),
-        )
-        .render_into(&mut scaler, key.glyph_id, out)
+        .offset(offset_of(&key))
+        .transform(skew_of(&key))
+        .render_into(&mut scaler, key.glyph_id, &mut out.0)
     }
 
-    /// Rasterize the glyph `key` names from `font` into `out`: the same
-    /// pixels and placement as [`Self::rasterize`] of the cache key it
-    /// wraps. The placement is from the glyph's whole-pixel position
-    /// `(x, y)` ([`crate::GlyphRun::located`], y at the baseline):
-    /// the image's left edge is at `x + placement.left` and its top edge
-    /// at `y - placement.top`, y down.
+    /// The box the glyph `key` names rasters into from its whole-pixel
+    /// position (x right, y down from the baseline, max exclusive): the
+    /// placement [`Self::rasterize_key`] gives it, found from the hinted
+    /// outline without drawing it. A glyph of a face with colour glyphs
+    /// is drawn to measure it, as the outline may not be what it draws.
+    /// `None` when the glyph draws no pixel (a space).
+    ///
+    /// `font` must be the face `key` names. A warm rasterizer allocates
+    /// nothing for an outline glyph.
+    pub(crate) fn ink_box(&mut self, font: &RasterFont, key: GlyphKey) -> Option<[i32; 4]> {
+        let key = key.cache_key();
+        let mut scaler = scaler_for(&mut self.context, font, &key);
+        if scaler.has_color_outlines() || scaler.has_color_bitmaps() {
+            let mut image = std::mem::take(&mut self.image);
+            let drew = self.rasterize(font, key, &mut image);
+            let ink = if drew {
+                box_of(image.0.placement)
+            } else {
+                None
+            };
+            self.image = image;
+            return ink;
+        }
+        // What `rasterize` does for a face of outlines alone, short of
+        // drawing: the outline as scaled and slanted, its bounds moved by
+        // the subpixel offset and rounded out to whole pixels (y up).
+        if !scaler.has_outlines() || !scaler.scale_outline_into(key.glyph_id, &mut self.outline) {
+            return None;
+        }
+        if let Some(skew) = skew_of(&key) {
+            self.outline.transform(&skew);
+        }
+        let bounds = zeno::bounds(self.outline.path(), Fill::NonZero, None);
+        let offset = offset_of(&key);
+        let (left, bottom) = (
+            (bounds.min.x + offset.x).floor(),
+            (bounds.min.y + offset.y).floor(),
+        );
+        let (right, top) = (
+            (bounds.max.x + offset.x).ceil(),
+            (bounds.max.y + offset.y).ceil(),
+        );
+        let (width, height) = ((right - left) as u32, (top - bottom) as u32);
+        box_of(swash::zeno::Placement {
+            left: left as i32,
+            top: (bottom + height as f32) as i32,
+            width,
+            height,
+        })
+    }
+
+    /// Rasterize the glyph `key` names from `font` into `out`, as
+    /// cosmic-text's `SwashCache::get_image_uncached` does over a
+    /// handed-over face. Returns `false`, leaving `out` empty, when the
+    /// glyph has no image (a space). The image's top-left corner is at the
+    /// glyph's whole-pixel position ([`crate::GlyphRun::located`]) plus
+    /// [`RasterImage::offset`].
     ///
     /// `font` must be the face `key` names ([`RasterFonts::for_key`]).
     pub fn rasterize_key(
@@ -296,14 +453,14 @@ mod tests {
                 continue;
             };
             drawn += 1;
-            assert_eq!(out.content, theirs.content, "{key:?}");
-            let (a, b) = (out.placement, theirs.placement);
+            assert_eq!(out.0.content, theirs.content, "{key:?}");
+            let (a, b) = (out.0.placement, theirs.placement);
             assert_eq!(
                 (a.left, a.top, a.width, a.height),
                 (b.left, b.top, b.width, b.height),
                 "{key:?}"
             );
-            assert!(out.data == theirs.data, "{key:?}: pixels differ");
+            assert!(out.0.data == theirs.data, "{key:?}: pixels differ");
         }
         assert!(drawn > 150, "anchor: most keys draw ({drawn})");
     }
@@ -345,13 +502,13 @@ mod tests {
             let drew = ours.rasterize_key(font, glyph, &mut a);
             assert_eq!(drew, theirs.rasterize(font, key, &mut b), "{key:?}");
             drawn += usize::from(drew);
-            let (p, q) = (a.placement, b.placement);
+            let (p, q) = (a.0.placement, b.0.placement);
             assert_eq!(
-                (p.left, p.top, p.width, p.height, a.content),
-                (q.left, q.top, q.width, q.height, b.content),
+                (p.left, p.top, p.width, p.height, a.0.content),
+                (q.left, q.top, q.width, q.height, b.0.content),
                 "{key:?}"
             );
-            assert!(a.data == b.data, "{key:?}: pixels differ");
+            assert!(a.0.data == b.0.data, "{key:?}: pixels differ");
         }
         assert!(drawn > 150, "anchor: most keys draw ({drawn})");
     }
