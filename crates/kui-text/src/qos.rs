@@ -1,12 +1,15 @@
-//! The thread class of the `kui-fonts` thread: a window's first frame
-//! waits on it ([`PendingLibrary::wait`](crate::PendingLibrary::wait)), and
-//! work a frame waits on runs at user-initiated QoS.
+//! The thread classes of this crate's threads. A window's first frame
+//! waits on the `kui-fonts` thread
+//! ([`PendingLibrary::wait`](crate::PendingLibrary::wait)), and work a
+//! frame waits on runs at user-initiated QoS. No frame waits on the
+//! numeric proof's thread ([`crate::NUMERIC_THREAD`]), which runs at
+//! utility QoS.
 //!
 //! The workspace's QoS calls live in `kui_frame::qos`, but kui-text is a
 //! leaf crate and may not depend on kui-frame (kui-core's `dependency_gate`),
-//! so the one class this crate's thread needs is set here with the same
+//! so the two classes this crate's threads need are set here with the same
 //! platform call, `pthread_set_qos_class_self_np`. macOS applies it to the
-//! calling thread only. Elsewhere both calls do nothing.
+//! calling thread only. Elsewhere these calls do nothing.
 
 /// Run the calling thread at user-initiated QoS. Returns whether it was
 /// set.
