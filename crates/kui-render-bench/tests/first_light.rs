@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 use kui_render::regions::AllocRegion;
 use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, WindowRenderer};
 use kui_render_bench::counters::{self, Counting, Snapshot as AllocSnapshot};
-use kui_render_bench::first_light::args::{Args, FirstFrame, PacePlanArm};
+use kui_render_bench::first_light::args::{Args, FirstFrame, GpuEndArm, PacePlanArm};
 use kui_render_bench::first_light::record::{
     AnsweredInput, Coverage, FrameRecord, Glass, JOIN_WINDOW, Outcome, STRETCH_MIN_FRAMES, Startup,
     Summary, first_reachable_refresh, glass_stretch_mask, join_presented, percentile,
@@ -571,6 +571,7 @@ fn flags_default_to_one_run_on_the_main_display() {
     assert_eq!(args.load(), None);
     assert_eq!(args.pace_plan, PacePlanArm::GpuEnd);
     assert_eq!(args.pace_fixed_lead_ns(), None);
+    assert_eq!(args.gpu_end, GpuEndArm::Sentinel);
 }
 
 #[test]
@@ -677,8 +678,11 @@ fn every_flag_parses() {
         "--drawables",
         "2",
         "--keep-link",
+        "--gpu-end",
+        "frame-end",
     ])
     .unwrap();
+    assert_eq!(args.gpu_end, GpuEndArm::FrameEnd);
     assert_eq!((args.burst_ms, args.jitter_seed), (Some(2_000), Some(7)));
     assert_eq!((args.drawables, args.keep_link), (Some(2), true));
     assert_eq!(args.display, Some(3));
@@ -746,6 +750,10 @@ fn bad_flags_are_refused() {
         &["--pace-plan", "call", "--pace-fixed-m-us", "-1"],
         &["--pace-fixed-e-us", "-8001"],
         &["--pace-plan", "later"],
+        // The window arm offers the product's sentinel and the frame's own
+        // end only.
+        &["--gpu-end", "pre-encoded-sentinel"],
+        &["--gpu-end", "later"],
     ] {
         assert!(parse(bad).is_err(), "{bad:?} parsed");
     }
