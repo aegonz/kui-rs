@@ -51,13 +51,16 @@ pub const GPU_RISE_FRAMES: usize = 8;
 /// G-times known before there is a prediction.
 pub const GPU_KNOWN_MIN: usize = 8;
 
-/// G-times after a clear at which the one-sided plan takes its g_ref.
+/// Predictions after a clear whose median is the one-sided plan's g_ref.
 ///
 /// The plan ([`crate::PacePlan::OneSided`]) takes as its slow baseline the
-/// median of the newest [`GPU_TIMES`] G-times then (about 2 s at 120 Hz).
-/// The offline proof took the median of a run's first 256 predictions
-/// (f165-proof.md section 11); on a steady GPU the two agree, and this one
-/// keeps no second ring.
+/// median of the first 256 predictions, as the offline proof did
+/// (f165-proof.md section 11; about 2.2 s at 120 Hz). The median of the
+/// newest 64 G-times, which it took before (F-245), is not the same
+/// baseline: a prediction sits near the window's 0.9 quantile, above the
+/// median G-time, and the fallback added that gap to its frames' lead (a
+/// mean 217, 94 and 80 µs on the panel, the DELL and the LG in the F-165
+/// window, against the proof's 32, 7 and 46 µs).
 pub const GPU_REF_FRAMES: u32 = 256;
 
 /// The newest G-times of one window's frames, oldest overwritten first.
@@ -190,7 +193,7 @@ pub struct GpuPrediction {
 
 /// The `permille` quantile of `values` by the nearest rank,
 /// `round(q·(n − 1))`, as the offline proof reads it; reorders `values`.
-fn order_statistic(values: &mut [u64], permille: usize) -> u64 {
+pub(crate) fn order_statistic(values: &mut [u64], permille: usize) -> u64 {
     let Some(last) = values.len().checked_sub(1) else {
         return 0;
     };
