@@ -1316,7 +1316,7 @@ fn a_pre_encoded_ring_holds_one_unenqueued_sentinel_and_keeps_it_when_full() {
         }
     };
     let mut ring = GpuCompletion::new(&queue);
-    assert_eq!(ring.held_status(), None, "a sentinel ring holds none");
+    assert_eq!(ring.held_status(), None, "a new ring holds none");
     ring.set_source(GpuEndSource::PreEncodedSentinel);
     assert_eq!(
         ring.held_status(),

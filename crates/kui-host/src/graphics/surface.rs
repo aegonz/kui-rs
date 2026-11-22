@@ -22,13 +22,16 @@
 //! On macOS the surface sits on the window's own Metal layer
 //! (`super::metal_layer`), which reports each drawable's presented time
 //! into a ring: [`WindowSurface::drain_presented`] reads it. After each
-//! submit, a command buffer that ends the frame on the GPU's queue measures
-//! the GPU's time ([`GpuCompletion`], [`GpuEndSource`]): by default an empty
-//! sentinel. A paced frame commits it before the present call's hold, which
-//! would otherwise count as GPU time; any other frame after its present
-//! call, which the commit then does not delay. Every frame reads the
-//! earlier frames' finished buffers after its present call, off a paced
-//! frame's measured path (F-249).
+//! submit, the command buffers that end the frame on the GPU's queue
+//! measure the GPU's time ([`GpuCompletion`], [`GpuEndSource`]): by default
+//! ([`GpuEndSource::DEFAULT`], F-253) the frame's own, which KUI's wgpu-core
+//! patch hands over with kui-host's `wgpu-frame-end` feature (on by
+//! default), and an empty sentinel without it. A paced frame takes or
+//! commits them before the present call's hold, which would otherwise count
+//! as GPU time; any other frame after its present call, which the commit
+//! then does not delay. Every frame reads the earlier frames' finished
+//! buffers after its present call, off a paced frame's measured path
+//! (F-249).
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -438,8 +441,10 @@ impl WindowSurface {
     /// pipeline whose fragment stage stores the value to the word. A frame
     /// that skips the write, or writes another value, gives no GPU sample
     /// ([`Self::gpu_end_dropped`]): its sentinel's copy is real GPU work
-    /// that did not wait for the frame and may end before it. Without a
-    /// Metal device nothing changes and [`Self::sync_word`] is `None`.
+    /// that did not wait for the frame and may end before it. Only the
+    /// sentinel sources copy it ([`Self::with_gpu_end`]): the default
+    /// frame-end source commits no sentinel. Without a Metal device nothing
+    /// changes and [`Self::sync_word`] is `None`.
     ///
     /// The copy costs the frame thread a blit encoder per frame: on a quiet
     /// machine the ring's part after the submit took 4.75 µs at the median
@@ -459,18 +464,22 @@ impl WindowSurface {
     }
 
     /// Read each frame's GPU end from `source` ([`GpuEndSource`]; the
-    /// default is [`GpuEndSource::Sentinel`]). [`GpuEndSource::FrameEnd`]
-    /// needs a submit that runs on the frame thread, as the default and
-    /// kui-app's do, and kui-host's `wgpu-frame-end` feature; without
-    /// either no frame gets a GPU sample ([`Self::gpu_end_dropped`]).
+    /// default is [`GpuEndSource::DEFAULT`]: [`GpuEndSource::FrameEnd`] on
+    /// macOS with kui-host's `wgpu-frame-end` feature, else
+    /// [`GpuEndSource::Sentinel`]). [`GpuEndSource::FrameEnd`] needs a
+    /// submit that runs on the frame thread, as the default and kui-app's
+    /// do, and the feature; without either no frame gets a GPU sample
+    /// ([`Self::gpu_end_dropped`]). A sync word
+    /// ([`Self::with_sync_word`]) is copied only by the sentinel sources.
     #[must_use]
     pub fn with_gpu_end(mut self, source: GpuEndSource) -> Self {
         self.gpu_completion.set_source(source);
         self
     }
 
-    /// Where each frame's GPU end is read ([`Self::with_gpu_end`]; always
-    /// [`GpuEndSource::Sentinel`] off macOS).
+    /// Where each frame's GPU end is read ([`Self::with_gpu_end`]; off
+    /// macOS, where nothing is measured, always [`GpuEndSource::DEFAULT`],
+    /// the sentinel).
     pub const fn gpu_end(&self) -> GpuEndSource {
         self.gpu_completion.source()
     }
@@ -1260,7 +1269,7 @@ mod tests {
             layer,
             _root,
         } = bare;
-        let mut window = window.with_sync_word();
+        let mut window = window.with_sync_word().with_gpu_end(GpuEndSource::Sentinel);
         let word = window.sync_word().expect("a Metal device makes a word");
         assert_eq!(word.size(), super::super::gpu_completion::SYNC_WORD_SIZE);
         assert!(word.usage().contains(wgpu::BufferUsages::STORAGE));
@@ -1404,7 +1413,7 @@ mod tests {
             layer,
             _root,
         } = bare;
-        assert_eq!(window.gpu_end(), GpuEndSource::Sentinel, "the default");
+        assert_eq!(window.gpu_end(), GpuEndSource::DEFAULT, "the default");
         let mut window = window.with_sync_word().with_gpu_end(source);
         assert_eq!(window.gpu_end(), source, "the source the surface took");
         let mut word = window
@@ -1537,8 +1546,9 @@ mod tests {
         );
     }
 
-    /// Through the surface's own present and a real drawable (F-249), every
-    /// other frame paced and a reconfigure at frame 4: the frame end KUI's
+    /// Through the surface's own present and a real drawable (F-249), on
+    /// the surface's default source with the patch (F-253), every other
+    /// frame paced and a reconfigure at frame 4: the frame end KUI's
     /// wgpu-core patch hands over is every buffer the frame recorded (its
     /// [`SYNC_HEAVY_PASSES`] passes' and the drawable copy's, labelled with
     /// the frame encoder's "kui-frame"), and none wgpu-core adds: not a
@@ -1558,14 +1568,17 @@ mod tests {
             return;
         };
         let BareSurface {
-            window,
+            mut window,
             device,
             queue: _queue,
             layer,
             _root,
         } = bare;
-        let mut window = window.with_gpu_end(GpuEndSource::FrameEnd);
-        assert_eq!(window.gpu_end(), GpuEndSource::FrameEnd);
+        assert_eq!(
+            window.gpu_end(),
+            GpuEndSource::FrameEnd,
+            "the default with the patch"
+        );
         let frame = CopyFrame::new(&device, window.format());
         let mut labels = Vec::with_capacity(FRAMES as usize);
         let mut costs = Vec::with_capacity(FRAMES as usize);

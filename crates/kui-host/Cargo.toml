@@ -17,10 +17,12 @@ workspace = true
 default = ["wgpu-frame-end"]
 # A frame's GPU end read from the Metal command buffers its submit recorded
 # (`GpuEndSource::FrameEnd`, F-249), which only the vendored wgpu-core hands
-# over (`wgpu::wgc::kui`, vendor/wgpu-core/KUI-PATCH.md). A build rooted
-# outside KUI's workspace gets the registry wgpu-core, which has no such
-# module, and must turn this off; `FrameEnd` then measures nothing (no
-# sample, each frame counted as a miss).
+# over (`wgpu::wgc::kui`, vendor/wgpu-core/KUI-PATCH.md); with it on, that is
+# every ring's default source on macOS (`GpuEndSource::DEFAULT`, F-253). A
+# build rooted outside KUI's workspace gets the registry wgpu-core, which has
+# no such module, and must turn this off; the default is then the sentinel,
+# and a ring set to `FrameEnd` measures nothing (no sample, each frame
+# counted as a miss).
 wgpu-frame-end = []
 # Frame-timing records, input-latency histograms and input-stamp counts.
 metrics = []

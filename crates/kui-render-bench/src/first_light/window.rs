@@ -37,8 +37,8 @@
 //!   then the copy onto the drawable), each taking the device's maintain
 //!   lock, the copy's waits counted in relaxed atomics of the demo's own
 //!   (one load and store a submit while nothing waits); the full-drawable
-//!   copy on the GPU; kui-host's GPU end after each submit (a sentinel, or
-//!   with `--gpu-end frame-end` the frame's own command buffers) and a
+//!   copy on the GPU; kui-host's GPU end after each submit (the frame's own
+//!   command buffers, or with `--gpu-end sentinel` a sentinel) and a
 //!   compare of its two dropped-end counts; the loop's clock reads and its
 //!   cost join; the
 //!   counting allocator's thread-local count on every allocation and two
@@ -171,8 +171,8 @@ const LOOP_COSTS: &str = "per frame (frame thread, kui-host's paced window loop)
     newest link tick's two words; the scheduler's demand check; two submits (the scene's draw, then the copy onto the drawable), each taking the \
     device's maintain lock, the copy's waits counted in relaxed atomics of the demo's own (one load and \
     store a submit while nothing waits; only the frame thread writes them); one full-drawable texture copy; \
-    kui-host's GPU end after each submit, before the present call's hold (a sentinel's commit, or with \
-    --gpu-end frame-end the take of the frame's own command buffers), and a compare of its two \
+    kui-host's GPU end after each submit, before the present call's hold (the take of the frame's own \
+    command buffers, or with --gpu-end sentinel a sentinel's commit), and a compare of its two \
     dropped-end counts; the loop's clock reads and cost join; the counting allocator's per-thread \
     count; one push into a pre-reserved vector; the whole scene redrawn. Per wake: one take of \
     the wake slot; one drain of the presented ring (the host clock sampled again once a second) \
@@ -2889,7 +2889,8 @@ mod tests {
 
     /// `--gpu-end` (F-253): each value parses to the surface's source of
     /// the same name, which the meta and the scene record; the product's
-    /// sentinel is the default, and no other source is offered.
+    /// frame end is the default (kui-host's own), and no other source is
+    /// offered.
     #[test]
     fn the_gpu_end_arm_parses_to_the_source_of_its_name() {
         use clap::ValueEnum;
@@ -2900,7 +2901,7 @@ mod tests {
             )
         };
         for (flags, arm, source) in [
-            (&[][..], GpuEndArm::Sentinel, GpuEndSource::Sentinel),
+            (&[][..], GpuEndArm::FrameEnd, GpuEndSource::FrameEnd),
             (
                 &["--gpu-end", "sentinel"],
                 GpuEndArm::Sentinel,
@@ -2931,6 +2932,13 @@ mod tests {
                 "--gpu-end {bad} parsed"
             );
         }
+        // The demo runs the product: kui-host's default source.
+        assert_eq!(
+            parse(&[]).expect("no flags").gpu_end.source(),
+            GpuEndSource::DEFAULT,
+            "the default arm is kui-host's default source"
+        );
+        assert_eq!(GpuEndArm::default().source(), GpuEndSource::DEFAULT);
     }
 
     /// The `--gpu-end` arm's records (F-253): both files' meta name the

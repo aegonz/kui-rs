@@ -7,41 +7,47 @@
 //! `GPUEndTime` marks the frame's GPU end; g is that end minus the host time
 //! at which the frame's submit returned, both host media time (measured on
 //! the G-time spike, `2bc9e333`). Where the buffer comes from is the ring's
-//! [`GpuEndSource`]:
+//! [`GpuEndSource`]; every ring starts with [`GpuEndSource::DEFAULT`], the
+//! frame's own buffers on macOS with the `wgpu-frame-end` feature (on by
+//! default) and the sentinel without it:
 //!
-//! - [`GpuEndSource::Sentinel`] (the default): a sentinel the ring commits
-//!   on wgpu's own Metal queue right after the submit. An empty one shares
-//!   no resource with the frame, and Metal may overlap independent command
-//!   buffers in a queue (`wgpu-hal-30.0.0/src/metal/mod.rs:498-502`), so it
-//!   may end while the frame still runs. Headless it never did, and ended
-//!   57 to 138 µs after the frame: Metal stamps an empty buffer when it
-//!   retires it (`gpu_completion/tests/stand_in.rs`); that order is
-//!   observed, not promised. A ring with a sync word
-//!   ([`GpuCompletion::sync_word`]) closes the overlap: each sentinel
-//!   copies a 4-byte word that the frame writes last, so Metal's hazard
-//!   tracking starts the copy only after that write (F-11); the copy costs
-//!   the frame thread a blit encoder. The frame writes its own value and the
-//!   read checks it, so a frame that skips the write gives no sample
-//!   instead of an early one.
+//! - [`GpuEndSource::Sentinel`] (the default without the feature): a
+//!   sentinel the ring commits on wgpu's own Metal queue right after the
+//!   submit. An empty one shares no resource with the frame, and Metal may
+//!   overlap independent command buffers in a queue
+//!   (`wgpu-hal-30.0.0/src/metal/mod.rs:498-502`), so it may end while the
+//!   frame still runs. Headless it never did, and ended 57 to 138 µs after
+//!   the frame: Metal stamps an empty buffer when it retires it
+//!   (`gpu_completion/tests/stand_in.rs`); that order is observed, not
+//!   promised. A ring with a sync word ([`GpuCompletion::sync_word`])
+//!   closes the overlap: each sentinel copies a 4-byte word that the frame
+//!   writes last, so Metal's hazard tracking starts the copy only after
+//!   that write (F-11); the copy costs the frame thread a blit encoder. The
+//!   frame writes its own value and the read checks it, so a frame that
+//!   skips the write gives no sample instead of an early one.
 //! - [`GpuEndSource::PreEncodedSentinel`]: the same sentinel, encoded after
 //!   the present call and held, never enqueued, until the next frame's
 //!   submit, which only commits it. Metal runs a queue's buffers in the
 //!   order they are enqueued, which `commit` does, and resolves tracked
 //!   hazards in that order, whenever a buffer was made.
-//! - [`GpuEndSource::FrameEnd`]: the Metal command buffers the frame's
-//!   submit recorded (each pass's and each run of commands outside a pass),
-//!   which KUI's wgpu-core patch hands to the submitting thread (feature
-//!   `wgpu-frame-end`, `vendor/wgpu-core/KUI-PATCH.md`): no sentinel at
-//!   all, and the latest of their ends is the frame's GPU end, whatever
-//!   Metal overlaps. Not in it, each holding only work that a recorded
-//!   buffer touching the same resource waits for (Metal's hazard tracking),
-//!   and each stamped when Metal retires it, which for an empty one can be
-//!   hundreds of µs after the frame: a pass's "Pre Pass" buffer (zero-fills
-//!   of discarded textures, indirect-draw validation), the buffers wgpu-core
-//!   adds at the submit (its transit buffer of zero-fills; its empty
-//!   present barrier) and its pending writes (uploads). A frame that hands
-//!   none over gets no sample, never a sentinel
-//!   ([`GpuCompletion::frame_end_misses`]).
+//! - [`GpuEndSource::FrameEnd`] (the default with the feature): the Metal
+//!   command buffers the frame's submit recorded (each pass's and each run
+//!   of commands outside a pass), which KUI's wgpu-core patch hands to the
+//!   submitting thread (feature `wgpu-frame-end`,
+//!   `vendor/wgpu-core/KUI-PATCH.md`): no sentinel at all, and the latest
+//!   of their ends is the frame's GPU end, whatever Metal overlaps. Not in
+//!   it, each holding only work that a recorded buffer touching the same
+//!   resource waits for (Metal's hazard tracking), and each stamped when
+//!   Metal retires it, which for an empty one can be hundreds of µs after
+//!   the frame: a pass's "Pre Pass" buffer (zero-fills of discarded
+//!   textures, indirect-draw validation), the buffers wgpu-core adds at the
+//!   submit (its transit buffer of zero-fills; its empty present barrier)
+//!   and its pending writes (uploads). A frame that hands none over gets no
+//!   sample, never a sentinel ([`GpuCompletion::frame_end_misses`]). In a
+//!   paced window (F-253) it raised neither the misses, the acquire waits
+//!   nor the frames without a drawable, and it ended within 2 µs of the
+//!   frame's last GPU work on 99.6 % of frames or more, which an empty
+//!   sentinel ended a median 50 µs after: so it is the default.
 //!
 //! A sentinel that ends more than 0.5 ms (`FENCE_LEAD`) before the fence's
 //! wake falls outside the band of
@@ -102,12 +108,12 @@ const fn sync_value(frame_id: u64) -> u32 {
     (frame_id as u32).wrapping_add(1)
 }
 
-/// Where the ring reads each frame's GPU end (see the module docs).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Where the ring reads each frame's GPU end (see the module docs). Every
+/// ring and window surface starts with [`Self::DEFAULT`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuEndSource {
     /// A sentinel encoded and committed right after each submit: empty, or
     /// copying the sync word when the ring has one.
-    #[default]
     Sentinel,
     /// The same sentinel, encoded after the present call and held,
     /// unenqueued, until the next submit, which only commits it.
@@ -116,6 +122,35 @@ pub enum GpuEndSource {
     /// wgpu-core patch: the frame ends at the latest of their ends. A frame
     /// that hands none over gets no sample, never a sentinel.
     FrameEnd,
+}
+
+impl GpuEndSource {
+    /// The product's source, which every ring starts with (F-253):
+    /// [`Self::FrameEnd`] on macOS with kui-host's `wgpu-frame-end` feature
+    /// (on by default), [`Self::Sentinel`] otherwise. Without the feature
+    /// wgpu-core hands no buffer over, so a frame-end ring would measure
+    /// nothing; off macOS nothing is measured, and a ring reports the
+    /// sentinel.
+    pub const DEFAULT: Self = if cfg!(all(target_os = "macos", feature = "wgpu-frame-end")) {
+        Self::FrameEnd
+    } else {
+        Self::Sentinel
+    };
+}
+
+// The frame's own end only where wgpu-core hands it over: a frame-end
+// default anywhere else fails the build.
+const _: () = assert!(
+    cfg!(all(target_os = "macos", feature = "wgpu-frame-end"))
+        || !matches!(GpuEndSource::DEFAULT, GpuEndSource::FrameEnd),
+    "GpuEndSource::FrameEnd is the default only on macOS with kui-host's wgpu-frame-end feature"
+);
+
+impl Default for GpuEndSource {
+    /// [`Self::DEFAULT`].
+    fn default() -> Self {
+        Self::DEFAULT
+    }
 }
 
 /// What the sentinel ring knows about the GPU's time when a frame is
@@ -141,13 +176,14 @@ pub enum GpuCostSample {
     Fresh(Duration),
 }
 
-/// One frame's measured GPU cost, from its submit's return to its
-/// sentinel's end, tagged with the frame's id.
+/// One frame's measured GPU cost, from its submit's return to its GPU end
+/// ([`GpuEndSource`]), tagged with the frame's id.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FrameGpuCost {
-    /// The frame the sentinel followed.
+    /// The frame whose GPU end was read.
     pub frame_id: u64,
-    /// Its submit's return to its sentinel's `GPUEndTime`.
+    /// Its submit's return to its GPU end's `GPUEndTime` (its own buffers'
+    /// latest, or its sentinel's).
     pub cost: Duration,
 }
 
@@ -441,7 +477,7 @@ mod metal {
     unsafe impl Send for GpuCompletion {}
 
     impl GpuCompletion {
-        /// An empty ring on `queue` with [`GpuEndSource::Sentinel`]; its
+        /// An empty ring on `queue` with [`GpuEndSource::DEFAULT`]; its
         /// two allocations happen here.
         pub fn new(queue: &wgpu::Queue) -> Self {
             // SAFETY: `as_hal` asks that the raw queue is not destroyed. The
@@ -458,7 +494,7 @@ mod metal {
                 queue,
                 sync: None,
                 words: 0,
-                source: GpuEndSource::Sentinel,
+                source: GpuEndSource::DEFAULT,
                 held: None,
                 in_flight: VecDeque::with_capacity(IN_FLIGHT),
                 // At most `IN_FLIGHT` in flight, one in the capture's slot and
@@ -1175,10 +1211,14 @@ impl GpuCompletion {
         Self
     }
 
+    /// Nothing is read off macOS, whatever the source.
     pub const fn set_source(&mut self, _source: GpuEndSource) {}
 
+    /// [`GpuEndSource::DEFAULT`] whatever was set, which off macOS is the
+    /// sentinel: never the frame's own end, which only Metal hands over.
+    /// Nothing is measured here.
     pub const fn source(&self) -> GpuEndSource {
-        GpuEndSource::Sentinel
+        GpuEndSource::DEFAULT
     }
 
     #[inline]
@@ -1244,6 +1284,47 @@ mod tests {
     // one's device and polling do not land inside another's fence readings.
     #[cfg(target_os = "macos")]
     use crate::graphics::METAL_DEVICE;
+
+    /// The product's GPU-end source (F-253): with KUI's wgpu-core patch on
+    /// macOS, the frame's own command buffers, which a new ring reads.
+    #[cfg(all(target_os = "macos", feature = "wgpu-frame-end"))]
+    #[test]
+    fn with_the_patch_a_new_ring_reads_the_frames_own_end() {
+        assert_eq!(GpuEndSource::DEFAULT, GpuEndSource::FrameEnd);
+        assert_eq!(GpuEndSource::default(), GpuEndSource::FrameEnd);
+        assert_eq!(
+            GpuCompletion::without_queue().source(),
+            GpuEndSource::FrameEnd,
+            "a new ring's source"
+        );
+    }
+
+    /// Without the patch (feature `wgpu-frame-end` off) wgpu-core hands no
+    /// buffer over, and off macOS nothing is measured: the default is the
+    /// sentinel there, and a new ring reports it.
+    #[cfg(not(all(target_os = "macos", feature = "wgpu-frame-end")))]
+    #[test]
+    fn without_the_patch_a_new_ring_reads_a_sentinel() {
+        assert_eq!(GpuEndSource::DEFAULT, GpuEndSource::Sentinel);
+        assert_eq!(GpuEndSource::default(), GpuEndSource::Sentinel);
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            GpuCompletion::without_queue().source(),
+            GpuEndSource::Sentinel,
+            "a new ring's source"
+        );
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut ring = GpuCompletion;
+            assert_eq!(ring.source(), GpuEndSource::Sentinel, "a new ring's source");
+            ring.set_source(GpuEndSource::FrameEnd);
+            assert_eq!(
+                ring.source(),
+                GpuEndSource::Sentinel,
+                "off macOS no frame's own end is read, whatever was set"
+            );
+        }
+    }
 
     /// A poll keeps every frame it finds done, oldest first; past
     /// [`IN_FLIGHT`] (which no poll reads) the oldest is dropped, and the
@@ -1360,6 +1441,7 @@ mod tests {
         };
         let view = frame_target(&device);
         let mut ring = GpuCompletion::new(&queue);
+        ring.set_source(GpuEndSource::Sentinel);
         let mut costs = Vec::with_capacity(SENTINEL_FRAMES);
         let mut fence = Vec::with_capacity(SENTINEL_FRAMES);
         let mut settled = Vec::with_capacity(SENTINEL_FRAMES);
@@ -1617,6 +1699,7 @@ mod tests {
             }
         };
         let mut ring = GpuCompletion::new(&queue);
+        ring.set_source(GpuEndSource::Sentinel);
         let _ = ring.after_present(None, GpuCompletion::submit_returned());
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !ring.settled() {
@@ -1661,6 +1744,7 @@ mod tests {
             }
         };
         let mut ring = GpuCompletion::new(&queue);
+        ring.set_source(GpuEndSource::Sentinel);
         let hold = ring.hold_queue().expect("the queue is Metal");
         let mut reports = Vec::with_capacity(FRAMES);
         let mut in_flight = Vec::with_capacity(FRAMES);

@@ -158,9 +158,11 @@ the module line in `src/lib.rs` and the hunks above.
 - Change 2: only when both upstream PRs above have shipped (not in wgpu 31 as
   of 2026-11-21) and kui-host reads the last buffer through them. Until then,
   re-apply it at every wgpu bump, 31 included; kui-host's `wgpu-frame-end`
-  feature (on by default) is the only user, and without it a
-  `GpuEndSource::FrameEnd` ring measures nothing (no sample, each frame a
-  miss); the sentinel sources need no patch.
+  feature (on by default) is the only user. With it, `GpuEndSource::FrameEnd`
+  is every ring's default on macOS (F-253; `GpuEndSource::DEFAULT`); without
+  it the default is the sentinel, and a ring set to `FrameEnd` measures
+  nothing (no sample, each frame a miss); the sentinel sources need no
+  patch.
 
 Delete `vendor/wgpu-core` and the `[patch.crates-io]` entry (and the
 `exclude` line, if nothing else is vendored) only when neither change is
