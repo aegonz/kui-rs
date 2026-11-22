@@ -33,7 +33,9 @@
 //! The spin tail costs up to [`SPIN_TAIL`] of busy CPU per due instant:
 //! about 5% of a core at 120 Hz, with a grid tick and an L(k) per frame. A
 //! command a handle issues while the thread spins is applied when the spin
-//! ends, up to [`SPIN_TAIL`] late.
+//! ends, up to [`SPIN_TAIL`] late, except a deadline: one armed during the
+//! spin that is due before the spin's end ends the spin at it, so another
+//! window's earlier deadline fires on time.
 //!
 //! Commands are asynchronous: a [`LinkHandle`] records one and returns, and
 //! the thread applies it on its next pass. A disarm does not wake the thread
@@ -50,6 +52,7 @@
 //! thread aborts the process, as release builds (`panic = "abort"`) do
 //! anyway: every window depends on this thread, so it must not die silently.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -112,6 +115,31 @@ pub struct LinkThread {
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
+    /// The earliest deadline armed since the thread last started a spin, in
+    /// nanoseconds after `epoch` (`u64::MAX`: none). The thread resets it
+    /// under the registry lock just before it spins, and an arm lowers it
+    /// under the same lock, so the spin sees every deadline armed after the
+    /// pass that chose the spin's end, and none from before.
+    spin_armed: AtomicU64,
+    epoch: Instant,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
+            spin_armed: AtomicU64::new(u64::MAX),
+            epoch: Instant::now(),
+        }
+    }
+
+    /// `at` in nanoseconds after `epoch`: 0 for an instant before it, and
+    /// never `u64::MAX`.
+    fn nanos(&self, at: Instant) -> u64 {
+        u64::try_from(at.saturating_duration_since(self.epoch).as_nanos())
+            .map_or(u64::MAX - 1, |nanos| nanos.min(u64::MAX - 1))
+    }
 }
 
 #[derive(Default)]
@@ -146,10 +174,7 @@ impl LinkThread {
     /// source and ends the thread; the drop returns first and does not join
     /// the thread.
     pub fn spawn(name: &str) -> Self {
-        let shared = Arc::new(Shared {
-            state: Mutex::new(State::default()),
-            changed: Condvar::new(),
-        });
+        let shared = Arc::new(Shared::new());
         let thread_shared = Arc::clone(&shared);
         std::thread::Builder::new()
             .name(name.to_owned())
@@ -230,8 +255,17 @@ impl LinkControl for LinkHandle {
         self.update(|entry| entry.want_running = false);
     }
 
+    /// Also lowers the spin's earliest armed deadline, under the registry
+    /// lock (see `Shared::spin_armed`): a thread spinning toward a later
+    /// instant ends its spin at `at`.
     fn arm_deadline(&self, at: Instant) {
-        self.update(|entry| entry.deadline = Some(at));
+        let shared = &*self.shared;
+        self.update(|entry| {
+            entry.deadline = Some(at);
+            shared
+                .spin_armed
+                .fetch_min(shared.nanos(at), Ordering::Relaxed);
+        });
     }
 
     /// Takes the registry lock without waking the thread. The thread fires
@@ -350,7 +384,8 @@ fn service(state: &mut State, now: Instant) -> Option<Instant> {
 /// caller services and parks again for what remains. A wait of at least
 /// [`MIN_MEASURED_WAIT`] that times out updates `stretch` from its
 /// overshoot. Inside the spin tail, spin to `earliest` with the registry
-/// unlocked.
+/// unlocked, or to an earlier deadline armed during the spin
+/// ([`spin_to`]).
 fn park<'a>(
     shared: &'a Shared,
     state: MutexGuard<'a, State>,
@@ -378,11 +413,23 @@ fn park<'a>(
         }
         return state;
     }
+    // Under the lock: every deadline armed before this reached `service`,
+    // which chose `due`; every one armed after lowers `spin_armed`.
+    shared.spin_armed.store(u64::MAX, Ordering::Relaxed);
     drop(state);
-    while Instant::now() < due {
+    spin_to(shared, due);
+    lock(&shared.state)
+}
+
+/// Spin until `due`, or until a deadline armed during the spin
+/// (`Shared::spin_armed`) is due if that is sooner. A deadline disarmed
+/// after it lowered the mark only ends the spin early: the next pass finds
+/// nothing to fire and parks again.
+fn spin_to(shared: &Shared, due: Instant) {
+    let due = shared.nanos(due);
+    while shared.nanos(Instant::now()) < due.min(shared.spin_armed.load(Ordering::Relaxed)) {
         std::hint::spin_loop();
     }
-    lock(&shared.state)
 }
 
 fn earlier(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
@@ -788,6 +835,59 @@ mod tests {
     #[test]
     fn the_global_link_thread_is_one_thread() {
         assert!(std::ptr::eq(LinkThread::global(), LinkThread::global()));
+    }
+
+    /// Another window's deadline, armed while the thread spins toward a
+    /// later instant, ends the spin at it: it fires on time, not at the
+    /// spin's end. No link thread runs here; the test spins on a thread of
+    /// its own toward an end far off, so the arm lands mid-spin for certain.
+    #[test]
+    fn a_deadline_armed_mid_spin_ends_the_spin_at_it() {
+        let shared = Arc::new(Shared::new());
+        let thread = LinkThread {
+            shared: Arc::clone(&shared),
+        };
+        let log = Arc::new(Log::default());
+        let other = thread.register(idle_source(&log), log.clone());
+        // What `park` does before it spins.
+        shared.spin_armed.store(u64::MAX, Ordering::Relaxed);
+        let end = Instant::now() + Duration::from_secs(2);
+        let spinner = {
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || {
+                spin_to(&shared, end);
+                Instant::now()
+            })
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        let armed = Instant::now() + Duration::from_millis(5);
+        other.arm_deadline(armed);
+        let ended = spinner.join().expect("the spin");
+        assert!(
+            ended >= armed,
+            "the spin ended {:?} before the deadline armed during it",
+            armed - ended
+        );
+        assert!(
+            ended + Duration::from_secs(1) < end,
+            "the spin ran {:?} past the deadline armed during it, toward its own end",
+            ended - armed
+        );
+    }
+
+    /// `park` forgets the deadlines armed before the spin it starts: the
+    /// pass that chose the spin's end saw them, so an old mark must not end
+    /// the spin early.
+    #[test]
+    fn a_spin_is_not_cut_short_by_a_deadline_armed_before_it() {
+        let shared = Shared::new();
+        // A deadline armed, and long due, before this spin.
+        shared.spin_armed.store(0, Ordering::Relaxed);
+        let due = Instant::now() + SPIN_TAIL / 2;
+        let mut stretch = INITIAL_STRETCH;
+        let state = park(&shared, lock(&shared.state), Some(due), &mut stretch);
+        assert!(Instant::now() >= due, "the spin ended before its end");
+        drop(state);
     }
 
     #[test]
