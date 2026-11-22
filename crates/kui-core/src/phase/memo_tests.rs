@@ -793,3 +793,87 @@ fn the_recheck_stops_a_memo_kept_as_equal() {
     w.tx[0].store(1);
     w.frame();
 }
+
+/// A two-pass parent: asks its first child under a width of 4 (a dry
+/// run), then commits it tight to 20.
+#[derive(Default)]
+struct Asker {
+    measures: Cell<u32>,
+}
+
+impl Body for Asker {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        self.measures.set(self.measures.get() + 1);
+        if let Some(child) = cx.first_child() {
+            cx.size_of(child, Constraints::loose(Size::new(4.0, 4.0)));
+            cx.measure(child, Constraints::tight(Size::new(20.0, 20.0)));
+        }
+        cx.constraints().constrain(Size::new(30.0, 30.0))
+    }
+}
+
+/// Rule 2's walk from a memo reader a dry run measured waits for the
+/// memo to change: the child's dry run reads nothing (so the asker holds
+/// no edge to the memo) and its own run reads the memo. An equal
+/// recompute runs neither; a changed one runs the asker once, by the
+/// walk, though the child's size stays. With `build_reader`, a Build
+/// reader finds the change first, so the walk comes from its upgrade, not
+/// from the child's own pop.
+fn dry_reader_walks_up_on_a_change(build_reader: bool) {
+    let mut w = Window::new(config(), 0, 1, &[cell_over::<0, 10>]);
+    let st = w.st;
+    let root = w.phases.root();
+    let ask = w
+        .phases
+        .lease()
+        .mount(
+            Some(root),
+            At::End,
+            MountSpec::new(NodeKind::new(1)),
+            Asker::default(),
+        )
+        .unwrap();
+    w.frame();
+    let mut child = Reader::new(st).reading(MEASURE, &[Src::M(0)]);
+    child.narrow = true;
+    let child = w.mount_under(Some(ask), MountSpec::new(NodeKind::new(1)), child);
+    if build_reader {
+        w.reader(Reader::new(st).reading(BUILD, &[Src::M(0)]));
+    }
+    w.frame();
+    assert_eq!(
+        w.phases.reads(ask, MEASURE).count(),
+        0,
+        "the dry run read nothing"
+    );
+    let asks = |w: &Window| {
+        w.phases
+            .tree
+            .body::<Asker>(ask)
+            .expect("the asker")
+            .measures
+            .get()
+    };
+    for (equal, changed) in [(1..10, 10), (11..20, 20)] {
+        let (a, c) = (asks(&w), w.measures(child));
+        for value in equal {
+            w.tx[0].store(value);
+            w.frame();
+            assert_eq!((asks(&w), w.measures(child)), (a, c), "equal at {value}");
+        }
+        w.tx[0].store(changed);
+        w.frame();
+        assert_eq!(asks(&w), a + 1, "the asker ran once at {changed}");
+        assert!(w.measures(child) > c, "the child ran at {changed}");
+    }
+}
+
+#[test]
+fn a_dry_measured_memo_reader_walks_up_only_when_its_memo_changes() {
+    dry_reader_walks_up_on_a_change(false);
+}
+
+#[test]
+fn a_dry_measured_memo_reader_walks_up_when_a_build_reader_finds_the_change() {
+    dry_reader_walks_up_on_a_change(true);
+}

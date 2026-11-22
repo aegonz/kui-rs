@@ -551,8 +551,8 @@ fn walk_dry(table: &mut NodeTable, work: &mut Work, node: NodeId) {
 
 /// Set `lane`'s bit on `node` and list it, unless it is set, and make the
 /// lane definite (its check flag cleared); returns whether `node` is
-/// mounted. Always inline: a mark makes no call it did
-/// not make before the rule 2 walk.
+/// mounted. Always inline: a mark makes no call it did not make before
+/// the rule 2 walk.
 #[allow(clippy::inline_always)]
 #[inline(always)]
 fn mark(table: &mut NodeTable, work: &mut Work, node: NodeId, lane: u8) -> bool {
@@ -1297,6 +1297,9 @@ impl Phases {
                 while let Some(node) = work.pop(BUILD) {
                     if let Some(lanes) = table.lanes_mut(node) {
                         lanes.remove(LaneBits::from_bits(1 << BUILD));
+                        // Only definite requests are listed here; a pop
+                        // clears the flag all the same, as every pop does.
+                        work.clear_check(node, BUILD);
                         self.deferred.push((node, BUILD));
                     }
                 }
@@ -1563,14 +1566,12 @@ impl Phases {
             });
         }
         memos.walked(list);
-        if !tree.work.dry_walks.is_empty() {
-            let mut walks = std::mem::take(&mut tree.work.dry_walks);
-            for &node in &walks {
-                walk_dry(&mut tree.table, &mut tree.work, node);
-            }
-            walks.clear();
-            tree.work.dry_walks = walks;
+        let Tree { table, work, .. } = tree;
+        for at in 0..work.dry_walks.len() {
+            let node = work.dry_walks[at];
+            walk_dry(table, work, node);
         }
+        work.dry_walks.clear();
     }
 
     /// Apply lane `lane`'s queued writes and propagate them.
