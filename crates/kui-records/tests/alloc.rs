@@ -10,8 +10,9 @@ use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use kui_records::{
-    DeltaCapacity, DeltaFlags, FoldReport, FrameDelta, Layer, LineRec, Paint, PaletteEntry, PropId,
-    QuadRec, RowIndex, RowKind, RowLocal, SegmentHeader, SegmentId,
+    DeltaCapacity, DeltaFlags, FoldReport, FrameDelta, GLYPH_SLOTS, GlyphKeyBits, Layer, LineRec,
+    Paint, PaletteEntry, PropId, QuadRec, RowIndex, RowKind, RowLocal, SegmentHeader, SegmentId,
+    SlotRef,
 };
 
 struct Counting;
@@ -255,6 +256,59 @@ fn a_fold_that_would_grow_a_list_overflows_instead() {
         "the overflow is sticky"
     );
     assert!(accumulated.flags.contains(DeltaFlags::OVERFLOWED));
+}
+
+/// Assign every glyph slot at `generation`.
+fn assign_every_slot(delta: &mut FrameDelta, generation: u8) {
+    for index in 0..GLYPH_SLOTS {
+        let slot = SlotRef::new(index, generation).expect("24-bit index");
+        let key = GlyphKeyBits::from_words([index, u32::from(generation), 0, 0]);
+        delta.assign_slot(slot, key).expect("a glyph slot");
+    }
+}
+
+#[test]
+fn a_whole_slot_map_builds_and_folds_into_any_shell_without_allocating() {
+    // Every pooled shell holds an assignment of every glyph slot, however
+    // small its other capacities: an ordinary frame's, a reset's and a FULL
+    // delta's whole map fold into an accumulated delta that already holds
+    // a whole map, without growing a list or overflowing.
+    let tiny = DeltaCapacity {
+        arena_bytes: 0,
+        segments: 0,
+        runs: 0,
+        edits: 0,
+        ids: 0,
+    };
+    for capacity in [tiny, DeltaCapacity::STARTING] {
+        let mut accumulated = FrameDelta::with_capacity(capacity);
+        let mut ordinary = FrameDelta::with_capacity(capacity);
+        let mut reset = FrameDelta::with_capacity(capacity);
+        let mut full = FrameDelta::with_capacity(capacity);
+        let allocations = allocations_during(|| {
+            assign_every_slot(&mut accumulated, 1);
+            assign_every_slot(&mut ordinary, 2);
+            reset.reset_slots();
+            assign_every_slot(&mut reset, 3);
+            full.flags.insert(DeltaFlags::FULL);
+            assign_every_slot(&mut full, 4);
+            for (newer, generation) in [(&ordinary, 2), (&reset, 3), (&full, 4)] {
+                let report = accumulated.absorb_newer(newer);
+                assert!(!report.overflowed, "{capacity:?}: generation {generation}");
+                assert_eq!(report.entries, GLYPH_SLOTS as usize);
+                let assigned = accumulated.slot_assignments();
+                assert_eq!(assigned.len(), GLYPH_SLOTS as usize);
+                assert!(
+                    assigned.iter().all(|a| a.slot.generation() == generation),
+                    "the newer map replaced the older one"
+                );
+            }
+        });
+        assert_eq!(
+            allocations, 0,
+            "{capacity:?}: a slot list or its index grew"
+        );
+    }
 }
 
 #[test]

@@ -18,10 +18,10 @@ use crate::{f16, flags};
 /// | 16 | `radii` | four f16 corner radii: `[0]` = tl, tr; `[1]` = br, bl (low half first) |
 /// | 24 | `fill` | colour word 0 |
 /// | 28 | `border` | colour word 1 |
-/// | 32 | `border_w` | border width in local units, or device px under `PIXEL_FIXED`; 0 is no border |
-/// | 36 | `aux` | rect: 0. Shadow: sigma and spread as two f16 (sigma low) |
+/// | 32 | `border_w` | border width in local units, or device px under `PIXEL_FIXED`; 0 is no border. Inset shadow (variant 2, reserved): the offset x and y as two f16 (x low) |
+/// | 36 | `aux` | rect: 0, or under [`flags::QUAD_GRADIENT`] (reserved) the end colour word. Shadow and inset shadow: sigma and spread as two f16 (sigma low) |
 /// | 40 | `row` | resolved-row index |
-/// | 44 | `flags` | common bits; bits 8-9 the [`QuadVariant`] |
+/// | 44 | `flags` | common bits; bits 8-9 the [`QuadVariant`]; bit 10 [`flags::QUAD_AUX_LITERAL`] and bit 11 [`flags::QUAD_GRADIENT`] (reserved); bits 16-25 the gradient angle (reserved) |
 ///
 /// The colour words and the flags are private: they change only through
 /// the constructors and setters, which keep each `LITn` flag in step with
@@ -41,6 +41,25 @@ use crate::{f16, flags};
 ///   whole quarter turns; under any other turn the rect draws unsnapped.
 /// - A shadow's spread grows the rect and its non-zero radii; its sigma and
 ///   spread scale as the border does.
+///
+/// Reserved meanings (F-262 ruling 1), drawn by no renderer yet (R2a-n
+/// builds them) and set by no constructor here, so no record carries them
+/// today:
+/// - **Variant 2, the inset shadow:** the shadow cast inside the rounded
+///   rect, offset by `border_w`'s two f16 (x low), with sigma and spread in
+///   `aux` as the outer shadow has them. Sigma 0 draws the 1 px directional
+///   bevel catchlight.
+/// - **Variant 3, the arc:** the border ring masked to an angle range, for
+///   rings, gauges, hold-to-actuate and reticles. Its encoding is not
+///   chosen yet.
+/// - **The gradient, a flag on variant 0** ([`flags::QUAD_GRADIENT`]), so
+///   a square snapped gradient strip stays on the exact-run path. The fill
+///   word is the start colour and `aux` the end colour, a literal sRGB8
+///   colour under [`flags::QUAD_AUX_LITERAL`] and a palette word otherwise.
+///   The angle is flags bits 16-25 ([`flags::QUAD_GRADIENT_ANGLE_MASK`]):
+///   n in 0..1024 is n/1024 of a full turn, measured as CSS measures a
+///   linear gradient's angle (0 points up, clockwise), so 45°, 90° and
+///   135° are exact. Every gradient is dithered by 1 LSB.
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable)]
 pub struct QuadRec {
@@ -52,9 +71,12 @@ pub struct QuadRec {
     pub(crate) fill: Paint32,
     pub(crate) border: Paint32,
     /// The border width; 0 is no border. The border is inset, so it never
-    /// grows the quad's footprint.
+    /// grows the quad's footprint. An inset shadow (reserved) holds its
+    /// offset here instead, as two f16.
     pub border_w: f32,
-    /// Rect variant: 0. Shadow variant: sigma (low) and spread as f16.
+    /// Rect variant: 0, or a gradient's end colour word (reserved).
+    /// Shadow variant (and the reserved inset shadow): sigma (low) and
+    /// spread as f16.
     pub aux: u32,
     /// The resolved-row index.
     pub(crate) row: u32,
@@ -73,7 +95,11 @@ const _: () = {
     assert!(offset_of!(QuadRec, flags) == 44);
 };
 
-/// What a quad draws, in its flag bits 8-9. Values 2 and 3 are reserved.
+/// What a quad draws, in its flag bits 8-9.
+///
+/// Values 2 and 3 are reserved: 2 for the inset shadow and 3 for the arc,
+/// which [`QuadRec`]'s doc describes. [`QuadRec::variant`] reads both as
+/// `None` until a renderer draws them.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum QuadVariant {

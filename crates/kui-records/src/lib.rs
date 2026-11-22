@@ -11,9 +11,10 @@
 //!
 //! What crosses between the threads in one frame is a [`FrameDelta`]: the
 //! changed segments' runs of records copied into its pooled, 16-aligned
-//! byte arena, segment removals, order-key edits, local property rows and
-//! palette writes. Each run carries its row and footprint, so the drawing
-//! thread never scans records. A reused delta allocates nothing.
+//! byte arena, segment removals, order-key edits, local property rows,
+//! palette writes and glyph slot assignments. Each run carries its row and
+//! footprint, so the drawing thread never scans records. A reused delta
+//! allocates nothing.
 //!
 //! The crate reaches no KUI crate but `kui-types` and no GPU or window
 //! crate, so paint code can write records without pulling in wgpu.
@@ -40,6 +41,7 @@ mod quad;
 mod record;
 mod reserved;
 mod row;
+mod slots;
 pub mod wgsl;
 
 pub use arena::AlignedArena;
@@ -53,9 +55,10 @@ pub use delta::{
 pub use fold::{FoldBudget, FoldReport};
 pub use footprint::{AA_PAD_PX, Footprint, GivenBounds, SNAP_PAD_PX};
 pub use globals::FrameGlobals;
-pub use handles::{IndexTooLarge, PropId, RangeId, RowIndex, SegmentId, SlotRef};
+pub use handles::{GLYPH_SLOTS, IndexTooLarge, PropId, RangeId, RowIndex, SegmentId, SlotRef};
 pub use line::{LineCap, LineRec};
 pub use quad::{QuadRec, QuadVariant};
 pub use record::{KindId, Record};
 pub use reserved::{EffectRec, GlyphRec, ImageRec, SeriesDrawRec, SpriteRec};
 pub use row::{NO_PARENT, RowKind, RowLocal, RowResolved};
+pub use slots::{GlyphKeyBits, SlotAssign, SlotAssignError, SlotEntry, SlotFormat};

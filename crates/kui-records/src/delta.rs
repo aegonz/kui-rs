@@ -11,9 +11,10 @@
 use crate::arena::AlignedArena;
 use crate::color::PaletteEntry;
 use crate::footprint::{AA_PAD_PX, Footprint, GivenBounds, union};
-use crate::handles::{PropId, RowIndex, SegmentId};
+use crate::handles::{GLYPH_SLOTS, PropId, RowIndex, SegmentId, SlotRef};
 use crate::record::{KindId, Record};
 use crate::row::RowLocal;
+use crate::slots::{GlyphKeyBits, SlotAssign, SlotAssignError};
 
 /// The arena budget of one delta shell. A delta built past it grows (and
 /// [`FrameDelta::arena_over_budget`] reports it); the fold's default
@@ -40,9 +41,10 @@ impl DeltaFlags {
     /// No flag.
     pub const EMPTY: Self = Self(0);
     /// A full delta (the answer to a RESYNC or an overflow): the drawing
-    /// thread drops every segment and row it holds and rebuilds from this
-    /// delta alone. Every FULL delta writes the whole live palette, so
-    /// nothing from before it is needed.
+    /// thread drops every segment and row it holds, and its slot table,
+    /// and rebuilds from this delta alone. Every FULL delta writes the
+    /// whole live palette and assigns every live glyph slot, so nothing
+    /// from before it is needed.
     pub const FULL: Self = Self(1 << 0);
     /// The delta writes the palette.
     pub const PALETTE: Self = Self(1 << 1);
@@ -59,6 +61,12 @@ impl DeltaFlags {
     ///   [`DeltaFlags::FULL`] delta, which writes the whole palette like
     ///   every FULL delta. Absorbing it clears this flag.
     pub const OVERFLOWED: Self = Self(1 << 3);
+    /// The window's whole slot table is dropped before this delta's slot
+    /// assignments apply, so every slot draws nothing until it is assigned
+    /// again. [`FrameDelta::reset_slots`] sets it and drops the assignments
+    /// made before it. A FULL delta drops the table whether or not this is
+    /// set ([`DeltaFlags::resets_slots`]).
+    pub const SLOTS_RESET: Self = Self(1 << 4);
 
     /// Whether every flag of `other` is set.
     pub const fn contains(self, other: Self) -> bool {
@@ -78,6 +86,12 @@ impl DeltaFlags {
     /// The raw bits.
     pub const fn bits(self) -> u32 {
         self.0
+    }
+
+    /// Whether the drawing thread drops the slot table before the delta's
+    /// assignments: [`DeltaFlags::FULL`] or [`DeltaFlags::SLOTS_RESET`].
+    pub const fn resets_slots(self) -> bool {
+        self.0 & (Self::FULL.0 | Self::SLOTS_RESET.0) != 0
     }
 }
 
@@ -260,6 +274,12 @@ impl Riders {
 }
 
 /// The capacities a delta shell starts with.
+///
+/// The slot assignment list is not here: every shell
+/// [`FrameDelta::with_capacity`] makes holds [`GLYPH_SLOTS`] assignments,
+/// one per glyph slot, which is the most a delta can carry (each index at
+/// most once). So a FULL delta's whole map never grows a list or
+/// overflows a fold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DeltaCapacity {
     /// Arena bytes.
@@ -405,21 +425,90 @@ impl Index {
     }
 }
 
+/// The slot assignment list's lookup by slot index, so a later assignment
+/// of the same index replaces the earlier one in place. It has its own
+/// epoch, so a slot reset is O(1) and leaves the segment and row index
+/// alone. Once it is used it covers every glyph slot: 8 bytes each.
+#[derive(Debug)]
+struct SlotIndex {
+    epoch: u32,
+    positions: Vec<SlotPosition>,
+}
+
+/// Where a slot index's assignment is in the list, or `NONE`.
+#[derive(Debug, Clone, Copy)]
+struct SlotPosition {
+    epoch: u32,
+    at: u32,
+}
+
+/// Stamped with epoch 0, which a live slot index never has.
+const STALE_POSITION: SlotPosition = SlotPosition { epoch: 0, at: NONE };
+
+impl SlotIndex {
+    /// An index with room for every glyph slot if `reserve`, else none.
+    fn new(reserve: bool) -> Self {
+        let mut positions = Vec::new();
+        if reserve {
+            positions.resize(GLYPH_SLOTS as usize, STALE_POSITION);
+        }
+        Self {
+            epoch: 1,
+            positions,
+        }
+    }
+
+    fn get(&self, index: u32) -> u32 {
+        match self.positions.get(index as usize) {
+            Some(position) if position.epoch == self.epoch => position.at,
+            _ => NONE,
+        }
+    }
+
+    fn set(&mut self, index: u32, at: u32) {
+        if self.positions.len() < GLYPH_SLOTS as usize {
+            self.positions.resize(GLYPH_SLOTS as usize, STALE_POSITION);
+        }
+        self.positions[index as usize] = SlotPosition {
+            epoch: self.epoch,
+            at,
+        };
+    }
+
+    /// Whether every glyph slot can be entered without growth.
+    fn holds_every_slot(&self) -> bool {
+        self.positions.len() >= GLYPH_SLOTS as usize
+    }
+
+    fn reset(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            // Once every 2^32 resets: stale stamps could match again.
+            self.positions.fill(STALE_POSITION);
+            self.epoch = 1;
+        }
+    }
+}
+
 /// Everything that crosses from the app thread to the drawing thread in
 /// one frame, with its pooled byte arena.
 ///
 /// **Apply order.** The drawing thread applies a delta's parts in this
 /// order. If [`DeltaFlags::OVERFLOWED`] is set, it applies only the
 /// riders, requests a RESYNC and stops (the flag's doc has the protocol).
-/// If [`DeltaFlags::FULL`] is set, it first drops every segment and row
-/// (the delta writes the whole palette). Then:
+/// If [`DeltaFlags::FULL`] is set, it first drops every segment, every
+/// row and its slot table (the delta writes the whole palette and assigns
+/// every live glyph slot). Then:
 /// 1. removals: a removal of (index, g) removes whatever is live at that
 ///    index with a generation not newer than g;
 /// 2. segment writes: a write replaces whatever is live at its index;
 /// 3. order edits: each applies only if the live generation equals its
 ///    own;
 /// 4. local rows;
-/// 5. palette writes, in list order.
+/// 5. palette writes, in list order;
+/// 6. slot assignments: if [`DeltaFlags::SLOTS_RESET`] is set, the whole
+///    slot table is dropped first; then each assignment sets its slot
+///    (each index at most once).
 ///
 /// Building a delta by a sequence of calls means the same as applying
 /// those calls one by one in that order, and so does
@@ -448,7 +537,9 @@ pub struct FrameDelta {
     pub(crate) rows: Vec<RowWrite>,
     pub(crate) palette: Vec<PaletteWrite>,
     ranges: Vec<RangeWrite>,
+    pub(crate) slots: Vec<SlotAssign>,
     index: Index,
+    slot_index: SlotIndex,
 }
 
 impl Default for FrameDelta {
@@ -515,11 +606,14 @@ impl FrameDelta {
             rows: Vec::new(),
             palette: Vec::new(),
             ranges: Vec::new(),
+            slots: Vec::new(),
             index: Index::new(0),
+            slot_index: SlotIndex::new(false),
         }
     }
 
-    /// An empty delta with room for `capacity`.
+    /// An empty delta with room for `capacity`, and for an assignment of
+    /// every glyph slot ([`GLYPH_SLOTS`]).
     pub fn with_capacity(capacity: DeltaCapacity) -> Self {
         Self {
             bytes: AlignedArena::with_capacity(capacity.arena_bytes),
@@ -529,7 +623,9 @@ impl FrameDelta {
             order: Vec::with_capacity(capacity.edits),
             rows: Vec::with_capacity(capacity.edits),
             palette: Vec::with_capacity(capacity.edits),
+            slots: Vec::with_capacity(GLYPH_SLOTS as usize),
             index: Index::new(capacity.ids),
+            slot_index: SlotIndex::new(true),
             ..Self::new()
         }
     }
@@ -545,8 +641,8 @@ impl FrameDelta {
         self.bytes.clear();
     }
 
-    /// Drop every segment, run, removal, order edit, row and range write,
-    /// keeping the palette writes and the arena.
+    /// Drop every segment, run, removal, order edit, row, range write and
+    /// slot assignment, keeping the palette writes and the arena.
     pub(crate) fn clear_changes(&mut self) {
         self.segments.clear();
         self.runs.clear();
@@ -555,6 +651,13 @@ impl FrameDelta {
         self.rows.clear();
         self.ranges.clear();
         self.index.reset();
+        self.clear_slots();
+    }
+
+    /// Drop every slot assignment.
+    pub(crate) fn clear_slots(&mut self) {
+        self.slots.clear();
+        self.slot_index.reset();
     }
 
     /// Begin writing a segment's new contents. Push its runs on the
@@ -673,6 +776,43 @@ impl FrameDelta {
         }
     }
 
+    /// Assign glyph slot `slot` to the glyph `key`, replacing an earlier
+    /// assignment of the same index in this delta. Refused for an index
+    /// past [`GLYPH_SLOTS`] or the null generation 0.
+    pub fn assign_slot(&mut self, slot: SlotRef, key: GlyphKeyBits) -> Result<(), SlotAssignError> {
+        let index = slot.index();
+        if index >= GLYPH_SLOTS {
+            return Err(SlotAssignError::OutOfRange { index });
+        }
+        if slot.generation() == 0 {
+            return Err(SlotAssignError::NullGeneration { index });
+        }
+        self.put_slot(SlotAssign { slot, key });
+        Ok(())
+    }
+
+    /// Drop the window's whole slot table before this delta's assignments
+    /// ([`DeltaFlags::SLOTS_RESET`]), and the assignments made so far,
+    /// which the reset would drop.
+    pub fn reset_slots(&mut self) {
+        self.flags.insert(DeltaFlags::SLOTS_RESET);
+        self.clear_slots();
+    }
+
+    /// Enter an assignment already checked.
+    pub(crate) fn put_slot(&mut self, assign: SlotAssign) {
+        let index = assign.slot.index();
+        debug_assert!(index < GLYPH_SLOTS && assign.slot.generation() != 0);
+        let at = self.slot_index.get(index);
+        if at != NONE {
+            self.slots[at as usize] = assign;
+        } else {
+            let at = self.slots.len() as u32;
+            self.slots.push(assign);
+            self.slot_index.set(index, at);
+        }
+    }
+
     /// The segment writes, in no particular order (each index at most once).
     pub fn segments(&self) -> &[SegmentWrite] {
         &self.segments
@@ -732,6 +872,12 @@ impl FrameDelta {
         &self.ranges
     }
 
+    /// The glyph slot assignments, in no particular order (each index at
+    /// most once).
+    pub fn slot_assignments(&self) -> &[SlotAssign] {
+        &self.slots
+    }
+
     /// The arena.
     pub fn arena(&self) -> &AlignedArena {
         &self.bytes
@@ -749,6 +895,7 @@ impl FrameDelta {
             && self.order.is_empty()
             && self.rows.is_empty()
             && self.palette.is_empty()
+            && self.slots.is_empty()
             && self.flags == DeltaFlags::EMPTY
             && self.riders == Riders::default()
     }
@@ -757,6 +904,13 @@ impl FrameDelta {
     /// without growing.
     pub(crate) fn index_holds(&self, newer: &Self) -> bool {
         self.index.holds(&newer.index)
+    }
+
+    /// Whether `newer`'s slot assignments fit here without growing: none,
+    /// or this delta holds every glyph slot, as each index enters once.
+    pub(crate) fn slots_hold(&self, newer: &Self) -> bool {
+        newer.slots.is_empty()
+            || (self.slots.capacity() >= GLYPH_SLOTS as usize && self.slot_index.holds_every_slot())
     }
 
     /// Commit a segment write whose runs are already in place: it
@@ -1414,5 +1568,101 @@ mod tests {
         delta.set_order_key(seg(9, 1), 2);
         assert_eq!(delta.order_edits().len(), 1, "the old removal is forgotten");
         assert!(delta.arena().capacity() >= ARENA_BUDGET_BYTES);
+    }
+
+    fn slot(index: u32, generation: u8) -> SlotRef {
+        SlotRef::new(index, generation).expect("24-bit index")
+    }
+
+    fn key(word: u32) -> GlyphKeyBits {
+        GlyphKeyBits::from_words([word, 0, 0, 0])
+    }
+
+    #[test]
+    fn every_shell_holds_an_assignment_of_every_glyph_slot() {
+        // S7's condition: a FULL delta's whole map fits any pooled shell,
+        // however small its other capacities.
+        let tiny = DeltaCapacity {
+            arena_bytes: 0,
+            segments: 0,
+            runs: 0,
+            edits: 0,
+            ids: 0,
+        };
+        for capacity in [tiny, DeltaCapacity::STARTING] {
+            let delta = FrameDelta::with_capacity(capacity);
+            assert!(delta.slots.capacity() >= GLYPH_SLOTS as usize);
+            assert!(delta.slot_index.holds_every_slot());
+        }
+        let bare = FrameDelta::new();
+        assert_eq!(bare.slots.capacity(), 0, "a bare delta reserves nothing");
+    }
+
+    #[test]
+    fn the_latest_assignment_of_a_slot_wins_in_place() {
+        let mut delta = FrameDelta::new();
+        delta.assign_slot(slot(7, 1), key(1)).expect("a glyph slot");
+        delta.assign_slot(slot(8, 1), key(2)).expect("a glyph slot");
+        delta.assign_slot(slot(7, 2), key(3)).expect("a glyph slot");
+        assert_eq!(
+            delta.slot_assignments(),
+            [
+                SlotAssign {
+                    slot: slot(7, 2),
+                    key: key(3)
+                },
+                SlotAssign {
+                    slot: slot(8, 1),
+                    key: key(2)
+                },
+            ]
+        );
+        assert!(!delta.is_empty());
+        assert_eq!(delta.flags, DeltaFlags::EMPTY, "assigning sets no flag");
+    }
+
+    #[test]
+    fn assignments_outside_the_glyph_range_or_at_generation_0_are_refused() {
+        let mut delta = FrameDelta::new();
+        assert_eq!(
+            delta.assign_slot(slot(GLYPH_SLOTS, 1), key(1)),
+            Err(SlotAssignError::OutOfRange { index: GLYPH_SLOTS })
+        );
+        assert_eq!(
+            delta.assign_slot(slot(3, 0), key(1)),
+            Err(SlotAssignError::NullGeneration { index: 3 })
+        );
+        assert!(delta.is_empty());
+        delta
+            .assign_slot(slot(GLYPH_SLOTS - 1, 255), key(1))
+            .expect("the last glyph slot");
+    }
+
+    #[test]
+    fn a_slot_reset_drops_the_assignments_before_it_only() {
+        let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+        delta.assign_slot(slot(1, 1), key(1)).expect("a glyph slot");
+        delta.write_row(
+            PropId::new(2, 0).expect("24-bit index"),
+            RowLocal::new(None, RowKind::Scroll),
+        );
+        delta.reset_slots();
+        assert!(delta.flags.contains(DeltaFlags::SLOTS_RESET));
+        assert!(delta.flags.resets_slots());
+        assert!(delta.slot_assignments().is_empty());
+        assert_eq!(delta.rows().len(), 1, "a slot reset keeps the rows");
+        delta.assign_slot(slot(1, 2), key(4)).expect("a glyph slot");
+        assert_eq!(
+            delta.slot_assignments(),
+            [SlotAssign {
+                slot: slot(1, 2),
+                key: key(4)
+            }],
+            "the old assignment's position is forgotten"
+        );
+        delta.reset();
+        assert!(delta.is_empty() && delta.slot_assignments().is_empty());
+        assert!(DeltaFlags::FULL.resets_slots());
+        assert!(!(DeltaFlags::PALETTE | DeltaFlags::OVERFLOWED).resets_slots());
     }
 }

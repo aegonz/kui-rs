@@ -11,9 +11,9 @@
 //! The local property row has no declaration: no shader reads it. The
 //! frame globals are a uniform, declared at binding 0 with their struct.
 //!
-//! Glyph and series-draw records have no `vec4` first member, so their
-//! first member carries `@align(16)` to give the struct the alignment 16
-//! every record has.
+//! Glyph and series-draw records and the slot entry have no `vec4` first
+//! member, so their first member carries `@align(16)` to give the struct
+//! the alignment 16 every record has.
 
 macro_rules! flags_wgsl {
     () => {
@@ -24,6 +24,10 @@ const FLAG_LIT1: u32 = 0x8u;
 const FLAG_OPAQUE: u32 = 0x10u;
 const QUAD_VARIANT_SHIFT: u32 = 8u;
 const QUAD_VARIANT_MASK: u32 = 0x300u;
+const QUAD_AUX_LITERAL: u32 = 0x400u;
+const QUAD_GRADIENT: u32 = 0x800u;
+const QUAD_GRADIENT_ANGLE_SHIFT: u32 = 16u;
+const QUAD_GRADIENT_ANGLE_MASK: u32 = 0x3ff0000u;
 const LINE_CAP_SHIFT: u32 = 8u;
 const LINE_CAP_MASK: u32 = 0x300u;
 const LINE_DASH_SHIFT: u32 = 16u;
@@ -166,10 +170,29 @@ macro_rules! dash_entry_wgsl {
     };
 }
 
+macro_rules! slot_entry_wgsl {
+    () => {
+        "const SLOT_GENERATION_MASK: u32 = 0xffu;
+const SLOT_FORMAT_SHIFT: u32 = 8u;
+const SLOT_FORMAT_MASK: u32 = 0xff00u;
+const SLOT_FORMAT_COVERAGE: u32 = 0u;
+const SLOT_FORMAT_RGBA8: u32 = 1u;
+struct SlotEntry {
+    @align(16) location: u32,
+    size: u32,
+    aux: u32,
+    info: u32,
+}
+"
+    };
+}
+
 macro_rules! frame_globals_wgsl {
     () => {
         "struct FrameGlobals {
     viewport: vec4<f32>,
+    scale: vec2<f32>,
+    reserved: vec2<f32>,
 }
 "
     };
@@ -195,7 +218,9 @@ const BINDING_EFFECT_PARAMS: u32 = 13u;
 const BINDING_CLIPS: u32 = 14u;
 const BINDING_ORDER: u32 = 15u;
 const BINDING_IMAGES: u32 = 16u;
-const BINDING_FIRST_TEXTURE: u32 = 17u;
+const BINDING_SHADOWS: u32 = 17u;
+const BINDING_GLYPH_HEAP: u32 = 18u;
+const BINDING_FIRST_TEXTURE: u32 = 19u;
 @group(KUI_GROUP) @binding(BINDING_GLOBALS) var<uniform> kui_globals: FrameGlobals;
 @group(KUI_GROUP) @binding(BINDING_ROWS) var<storage, read> kui_rows: array<RowResolved>;
 @group(KUI_GROUP) @binding(BINDING_PALETTE) var<storage, read> kui_palette: array<PaletteEntry>;
@@ -204,9 +229,11 @@ const BINDING_FIRST_TEXTURE: u32 = 17u;
 @group(KUI_GROUP) @binding(BINDING_DASHES) var<storage, read> kui_dashes: array<DashEntry>;
 @group(KUI_GROUP) @binding(BINDING_GLYPHS) var<storage, read> kui_glyphs: array<GlyphRec>;
 @group(KUI_GROUP) @binding(BINDING_SPRITES) var<storage, read> kui_sprites: array<SpriteRec>;
+@group(KUI_GROUP) @binding(BINDING_SLOTS) var<storage, read> kui_slots: array<SlotEntry>;
 @group(KUI_GROUP) @binding(BINDING_SERIES_DRAWS) var<storage, read> kui_series_draws: array<SeriesDrawRec>;
 @group(KUI_GROUP) @binding(BINDING_ORDER) var<storage, read> kui_order: array<u32>;
 @group(KUI_GROUP) @binding(BINDING_IMAGES) var<storage, read> kui_images: array<ImageRec>;
+@group(KUI_GROUP) @binding(BINDING_GLYPH_HEAP) var<storage, read> kui_glyph_heap: array<u32>;
 "
     };
 }
@@ -233,6 +260,8 @@ pub const ROW_RESOLVED_WGSL: &str = row_resolved_wgsl!();
 pub const PALETTE_ENTRY_WGSL: &str = palette_entry_wgsl!();
 /// `struct DashEntry`.
 pub const DASH_ENTRY_WGSL: &str = dash_entry_wgsl!();
+/// `struct SlotEntry` and the constants of its `info` word.
+pub const SLOT_ENTRY_WGSL: &str = slot_entry_wgsl!();
 /// `struct FrameGlobals`.
 pub const FRAME_GLOBALS_WGSL: &str = frame_globals_wgsl!();
 
@@ -240,9 +269,10 @@ pub const FRAME_GLOBALS_WGSL: &str = frame_globals_wgsl!();
 ///
 /// The frame globals are declared as a `var<uniform>`, and a
 /// `var<storage, read>` for every binding whose element type exists: rows,
-/// palette, quads, lines, the dash table, glyphs, sprites, series draws, the
-/// order ring and images. The slot table, series data, effect parameters
-/// and clip table are declared by the PRs that define their element types.
+/// palette, quads, lines, the dash table, glyphs, sprites, the slot table,
+/// series draws, the order ring, images and the glyph heap. Series data,
+/// effect parameters, the clip table and the reserved shadow slab are
+/// declared by the PRs that define their element types.
 /// Needs [`RECORDS_WGSL`] before it.
 pub const BINDINGS_WGSL: &str = bindings_wgsl!();
 
@@ -259,6 +289,7 @@ pub const RECORDS_WGSL: &str = concat!(
     row_resolved_wgsl!(),
     palette_entry_wgsl!(),
     dash_entry_wgsl!(),
+    slot_entry_wgsl!(),
     frame_globals_wgsl!(),
 );
 
@@ -276,6 +307,7 @@ pub const PRELUDE_WGSL: &str = concat!(
     row_resolved_wgsl!(),
     palette_entry_wgsl!(),
     dash_entry_wgsl!(),
+    slot_entry_wgsl!(),
     frame_globals_wgsl!(),
     bindings_wgsl!(),
 );
