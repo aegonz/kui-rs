@@ -61,9 +61,9 @@ pub struct PresentedEntry {
 }
 
 impl PresentedEntry {
-    /// The presented time in seconds on the platform's presentation clock,
-    /// or `None` when the handler had no reading: a time of 0, or one that is not a positive finite
-    /// number, is never a time.
+    /// The presented time in seconds on the platform's presentation
+    /// clock, or `None` when the handler had no reading: a time of 0, or
+    /// one that is not a positive finite number, is never a time.
     pub fn reading_host_s(self) -> Option<f64> {
         (self.presented_host_s.is_finite() && self.presented_host_s > 0.0)
             .then_some(self.presented_host_s)
