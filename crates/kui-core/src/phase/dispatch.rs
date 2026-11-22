@@ -103,20 +103,24 @@
 //! through the momentum after its fingers lift, with no hit test, so an
 //! inner scroller that slides under the pointer does not take it, and on
 //! after the pointer leaves the window, at its last place. A sequence
-//! begun over nothing goes nowhere. The OS
+//! begun over nothing (its `Began`, or the `MomentumBegan` of momentum that
+//! opens a sequence of its own) goes nowhere. The OS
 //! taking the pointer ([`Input::Cancel`]) sends that target a `Cancelled`
 //! wheel and drops the rest of the sequence, and so does the target's
 //! unmount (with no event); the next sequence begins afresh. A wheel click
 //! (no phase) is hit-tested, and a captor takes every wheel.
 //!
 //! A sequence's end (`MomentumEnded` or `Cancelled`) leaves no latch,
-//! whoever took it, a captor too. An end with no latch goes to no node,
-//! since none holds its sequence: not to one the pointer has since come
-//! over. A captor holds a sequence it began: the rest goes to it after the
-//! capture ends. The host's glue ends a sequence left open, a lift with no
-//! momentum after it, with a `Cancelled` wheel when the next sequence
-//! starts (kui-app's `CoreWindow`, F-232), so the latch never takes the
-//! next sequence's momentum.
+//! whoever took it, a captor too. With no captor, an end with no latch
+//! goes to no node, since none holds its sequence: not to one the pointer
+//! has since come over. A captor holds a sequence it began, or one no node
+//! held when it reached the captor: the rest goes to it after the capture
+//! ends. A sequence another node holds goes back to that node after the
+//! capture, even when the captor lets go in that sequence's own wheel. The
+//! host's glue ends a sequence left open, a lift with no momentum after it,
+//! with a `Cancelled` wheel when the next sequence starts (kui-app's
+//! `CoreWindow`, F-232), so the latch never takes the next sequence's
+//! momentum.
 //!
 //! **The cursor.** After each dispatch that delivered input and each hover
 //! re-test, while the pointer is in the window, the captor is asked for
@@ -186,7 +190,9 @@ struct Gesture {
 /// Where a phased scroll goes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Latch {
-    /// No sequence: the next phased wheel is hit-tested and latches.
+    /// No sequence: the next phased wheel that does not end a sequence
+    /// latches the node it reaches (by a hit test, or the captor); an end
+    /// with no captor reaches no node.
     #[default]
     Open,
     /// The sequence keeps to this node.
@@ -972,12 +978,14 @@ impl Phases {
         self.input.wheel_at = at;
         let event = Event::Wheel { at, delta, phase };
         let latch = self.input.latch;
-        if latch == Latch::Open && phase.ends() && self.input.captor.is_none() {
+        // Whether a captor takes this wheel; it may let go while it does.
+        let captured = self.input.captor.is_some();
+        if latch == Latch::Open && phase.ends() && !captured {
             // An end with no latch: no node holds its sequence, so none
             // that comes under the pointer hears it.
             return;
         }
-        if self.input.captor.is_some()
+        if captured
             || phase == WheelPhase::None
             || phase == WheelPhase::Began
             || latch == Latch::Open
@@ -989,15 +997,21 @@ impl Phases {
                 // a captor too.
                 self.input.latch = Latch::Open;
             } else if phase != WheelPhase::None
-                && (self.input.captor.is_none() || phase == WheelPhase::Began)
+                && (!captured || phase == WheelPhase::Began || latch == Latch::Open)
             {
-                // A captor holds the sequence it began (the target is the
-                // captor): the rest goes to it after the capture ends.
+                // The node this wheel reached keeps its sequence. Under a
+                // captor that is the captor, for a sequence it began or one
+                // no node held (momentum that opened its own): the rest
+                // goes to it after the capture ends. A sequence another
+                // node holds stays with it, though the captor lets go here.
                 self.input.latch = match out.target {
                     Some(node) => Latch::To(node),
-                    // Begun over nothing: no node that slides under the
-                    // pointer takes the rest.
-                    None if phase == WheelPhase::Began => Latch::Dropped,
+                    // Begun over nothing, by the fingers or as momentum of
+                    // its own: no node that slides under the pointer takes
+                    // the rest.
+                    None if matches!(phase, WheelPhase::Began | WheelPhase::MomentumBegan) => {
+                        Latch::Dropped
+                    }
                     None => Latch::Open,
                 };
             }
