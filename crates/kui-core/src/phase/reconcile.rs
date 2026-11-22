@@ -808,6 +808,13 @@ impl<B: Body, P: PartialEq + Send + 'static> Body for Bound<B, P> {
     }
 
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        if cx.is_recheck() {
+            // A recheck changes nothing: the mask its reads set is dropped.
+            let mask = Cell::new(self.mask.get() & !(1 << lane::Paint::BIT));
+            let Self { body, props, .. } = self;
+            body.paint(&rd.with_props(props, &mask), cx);
+            return;
+        }
         self.enter::<lane::Paint>();
         let Self { body, props, mask } = self;
         body.paint(&rd.with_props(props, mask), cx);

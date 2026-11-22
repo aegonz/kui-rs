@@ -2609,6 +2609,19 @@ impl Reference {
                 }
             }
         }
+        // A scale change re-rounds every record's base, and an unmeasured
+        // node's size and offset change with no resize: each that holds
+        // records re-paints, as the live window's resized marks have it.
+        if self.rescale {
+            for (&key, &sum) in &self.painted {
+                let rect = self.rect(key);
+                if !self.layout.contains_key(&key)
+                    && strokes(sum, Size::new(rect[2], rect[3])).next().is_some()
+                {
+                    due.insert((key, PAINT));
+                }
+            }
+        }
         self.framed = self.screen;
         self.roots_marked = false;
         self.rescale = false;

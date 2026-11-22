@@ -98,7 +98,8 @@
 //! lane already run is validated at the boundary, and deferred only if a
 //! memo changed. See `memo`.
 //!
-//! Left to later stages: records and publish.
+//! Paint records into the painter, and the frame ends with its publish
+//! into the delta: see [`crate::paint`].
 
 mod action;
 mod cx;
@@ -1484,14 +1485,18 @@ impl Phases {
 
     /// Re-run the Paint of every painting node that waits for none
     /// (F-163), each into the scratch, and compare what it draws with what
-    /// the painter holds: returns the nodes that differ. The calls are
+    /// the painter holds: returns the nodes that differ, and those that
+    /// read a memo that was not clean (a mark missed them). The calls are
     /// told they are rechecks ([`PaintCx::is_recheck`]); their writes are
-    /// dropped, their reads not committed and no visit is counted. For
-    /// tests: a node that should have re-painted and did not shows here.
+    /// dropped, their reads not committed, no visit is counted, and the
+    /// memos they read are validated nothing (see `Memos::frozen_read`).
+    /// For tests: a node that should have re-painted and did not shows
+    /// here.
     pub fn recheck_paint(&mut self) -> Vec<NodeId> {
         let pending = LaneBits::from_bits(1 << PAINT);
         let mut differ = Vec::new();
         let mut queue = Queue::default();
+        self.memos.freeze();
         for index in 0..self.tree.table.slots() {
             let Some(node) = self.tree.table.id_at(index) else {
                 continue;
@@ -1527,36 +1532,50 @@ impl Phases {
                 &levels[0],
                 node,
             );
+            let unclean = memos.unclean_reads();
             paint_call(tree, &rd, &mut queue, node, &mut *body, layout.scale, true);
-            if !tree.paint.recheck(node) {
+            if !tree.paint.recheck(node) || memos.unclean_reads() != unclean {
                 differ.push(node);
             }
             self.tree.bodies[index as usize] = Some(body);
         }
+        self.memos.thaw();
         self.levels[0].reset();
         differ
     }
 
     /// Whether work waits that no wake will ask for: deferred lanes, a
-    /// lease's marks, lane bits, or every node's Semantics, owed when it
-    /// is on and the last frame ran without it or a node was mounted
-    /// while it was off.
+    /// lease's marks, lane bits, every node's Semantics (owed when it is
+    /// on and the last frame ran without it or a node was mounted while it
+    /// was off), or what a lease left to publish alone (a palette write, a
+    /// table root's unmount or move).
     pub fn wants_frame(&self) -> bool {
         self.semantics_owed()
             || !self.deferred.is_empty()
             || !self.marks.srcs().is_empty()
             || (0..LANES as u8).any(|lane| !self.tree.work.is_empty(lane))
+            || self.publish_waits()
+    }
+
+    /// Whether the painter or the labels hold work for publish that no
+    /// lane bit names: Paint-class work.
+    fn publish_waits(&self) -> bool {
+        self.tree.paint.has_pending() || self.tree.table.labels_pending()
     }
 
     /// The class of the work waiting: the pending sources' summaries, the
-    /// marks, the deferred lanes and the work lists. Loads the changed
-    /// bits without taking them; `None` at once when nothing waits.
+    /// marks, the deferred lanes, the work lists and what waits for
+    /// publish alone (Paint). Loads the changed bits without taking them;
+    /// `None` at once when nothing waits.
     pub fn pending_class(&self) -> DemandClass {
         let mut bits = 0;
         for lane in 0..LANES as u8 {
             if !self.tree.work.is_empty(lane) {
                 bits |= 1 << lane;
             }
+        }
+        if self.publish_waits() {
+            bits |= 1 << PAINT;
         }
         for &(_, lane) in &self.deferred {
             bits |= 1 << lane;
@@ -2383,6 +2402,7 @@ impl Phases {
             work,
             rects,
             entries,
+            paint,
             ..
         } = &mut self.tree;
         for start in touched.iter() {
@@ -2411,6 +2431,19 @@ impl Phases {
             dirty(table, work, node, PAINT);
             if let Some(parent) = parent {
                 dirty(table, work, parent, PLACE);
+            }
+        }
+        if all {
+            // An unmeasured node keeps its offset and no Place moves it, so
+            // no resize marks it, yet its records' base is rounded at the
+            // scale too. O(the nodes), on a scale change only.
+            for (index, entry) in entries.iter().enumerate() {
+                if entry.committed.is_none()
+                    && let Some(node) = table.id_at(index as u32)
+                    && paint.has_records(node)
+                {
+                    dirty(table, work, node, PAINT);
+                }
             }
         }
     }

@@ -272,7 +272,7 @@ impl BitOrAssign for NodeFlags {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct SegmentSpec {
     /// The segment draws in the overlay band ([`NodeFlags::OVERLAY`]). An
-    /// overlay node is a root.
+    /// overlay segment is a root; the nodes under it inherit the band.
     pub overlay: bool,
     /// The node is a segment root ([`NodeFlags::ORIGIN`]): it moves by one
     /// row write. Containers whose children move on their own (scroll

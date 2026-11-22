@@ -167,6 +167,19 @@ struct Dir {
     origin_value: [u32; 2],
     /// Its draw-order label.
     key: u64,
+    /// Its published segment's key waits for publish.
+    key_edit: KeyEdit,
+}
+
+/// How a published segment's new key goes out at publish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyEdit {
+    /// No new key.
+    None,
+    /// A rekey: it kept its place.
+    Kept,
+    /// An order edit: it moved this frame, whatever else relabelled it.
+    Placed,
 }
 
 impl Dir {
@@ -185,6 +198,7 @@ impl Dir {
         origin_written: false,
         origin_value: [0; 2],
         key: 0,
+        key_edit: KeyEdit::None,
     };
 }
 
@@ -349,8 +363,10 @@ pub(crate) struct Painter {
     queue: Vec<NodeId>,
     /// Published segments to remove.
     removed: Vec<SegmentId>,
-    /// Published segments' new keys: (node, key, kept its place).
-    keys: Vec<(NodeId, u64, bool)>,
+    /// Published segments whose key changed, each once a frame (its
+    /// entry's `key_edit` says how), so it holds at most the live
+    /// painting nodes.
+    keys: Vec<NodeId>,
     /// Origin rows to write, by node id. A root joins it at mount, so roots
     /// mounted and unmounted between two publishes leave entries behind:
     /// those are dropped before it grows.
@@ -508,7 +524,16 @@ impl Painter {
         };
         dir.key = key;
         if dir.published && !drop_edit {
-            self.keys.push((id, key, change == LabelChange::Kept));
+            let first = dir.key_edit == KeyEdit::None;
+            if dir.key_edit != KeyEdit::Placed {
+                dir.key_edit = match change {
+                    LabelChange::Placed => KeyEdit::Placed,
+                    LabelChange::Kept => KeyEdit::Kept,
+                };
+            }
+            if first {
+                self.keys.push(id);
+            }
         }
     }
 
@@ -640,14 +665,14 @@ impl Painter {
         first: u16,
         entries: &[PaletteEntry],
     ) -> Result<(), PaletteRangeError> {
-        let start = u32::from(first);
-        let end = start + entries.len() as u32;
-        if end > 1 << 16 {
+        if usize::from(first) + entries.len() > 1 << 16 {
             return Err(PaletteRangeError {
                 first,
                 count: entries.len(),
             });
         }
+        // Both below 2^17 now.
+        let (start, end) = (u32::from(first), u32::from(first) + entries.len() as u32);
         if entries.is_empty() {
             return Ok(());
         }
@@ -662,6 +687,22 @@ impl Painter {
         Ok(())
     }
 
+    /// Whether publish has something to send that no lane's work will
+    /// queue: a palette write, a removal, or a segment, key or origin row
+    /// queued. O(1).
+    pub(crate) fn has_pending(&self) -> bool {
+        self.palette_dirty.is_some()
+            || !self.removed.is_empty()
+            || !self.queue.is_empty()
+            || !self.keys.is_empty()
+            || !self.origins.is_empty()
+    }
+
+    /// Whether `id` holds records.
+    pub(crate) fn has_records(&self, id: NodeId) -> bool {
+        self.entry(id).is_some_and(|dir| dir.len > 0)
+    }
+
     /// Write what waits into `delta` (see the module doc); with `full`,
     /// everything the painter holds, and the delta is marked FULL.
     pub(crate) fn publish(
@@ -674,10 +715,16 @@ impl Painter {
     ) {
         if scale != self.scale {
             self.scale = scale;
-            let mut next = table.roots().first();
-            while let Some(root) = next {
-                next = table.node(root).and_then(|node| node.next_sibling());
-                self.queue_origin(root);
+            // Every segment root's translation is rounded at the scale, a
+            // root no Place moved included (one kept unmeasured where it
+            // was): each origin row is written again where its value
+            // changed.
+            for index in 0..self.dir.len() {
+                if self.dir[index].origin.is_some()
+                    && let Some(id) = table.id_at(index as u32)
+                {
+                    self.queue_origin(id);
+                }
             }
         }
         if full {
@@ -689,16 +736,23 @@ impl Painter {
             self.stats.removals += 1;
         }
         let mut keys = std::mem::take(&mut self.keys);
-        for &(id, key, kept) in &keys {
-            if !self.entry(id).is_some_and(|dir| dir.published) {
+        for &id in &keys {
+            let Some(dir) = self.entry_mut(id) else {
                 continue;
-            }
-            if kept {
-                delta.rekey_keeping_order(segment(id), key);
-                self.stats.rekeys += 1;
-            } else {
-                delta.set_order_key(segment(id), key);
-                self.stats.order_edits += 1;
+            };
+            let edit = std::mem::replace(&mut dir.key_edit, KeyEdit::None);
+            let (published, key) = (dir.published, dir.key);
+            match edit {
+                _ if !published => {}
+                KeyEdit::None => {}
+                KeyEdit::Kept => {
+                    delta.rekey_keeping_order(segment(id), key);
+                    self.stats.rekeys += 1;
+                }
+                KeyEdit::Placed => {
+                    delta.set_order_key(segment(id), key);
+                    self.stats.order_edits += 1;
+                }
             }
         }
         keys.clear();
@@ -759,6 +813,7 @@ impl Painter {
             let dir = &mut self.dir[index];
             dir.queued = false;
             dir.origin_queued = false;
+            dir.key_edit = KeyEdit::None;
             dir.published = dir.paints && dir.len > 0;
             if dir.published && id.is_some() {
                 self.stats.writes += 1;

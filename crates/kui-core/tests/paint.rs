@@ -4,17 +4,20 @@
 //! Paint recheck).
 
 use kui_core::cells::Local;
+use kui_core::layout::Size;
 use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind, RecordReserve, SegmentSpec};
 use kui_core::paint::PaintStats;
+#[cfg(feature = "mutants")]
+use kui_core::phase::EdgeMutant;
 use kui_core::phase::{
-    BUILD, Body, BuildCx, Config, Frame, Memo, PAINT, PLACE, PaintCx, Phases, PlaceCx, Rd, StateId,
-    lane,
+    BUILD, Body, BuildCx, Config, DemandClass, Frame, MEASURE, MeasureCx, Memo, PAINT, PLACE,
+    PROPS, PaintCx, Phases, PlaceCx, PropsCx, Rd, StateId, lane,
 };
 use kui_core::slots::At;
 use kui_records::PropId;
 use kui_records::{
     DeltaCapacity, DeltaFlags, FrameDelta, KindId, Layer, LineRec, Paint, PaletteEntry, QuadRec,
-    Record, RowIndex, RowKind, RowWrite, SegmentId, flags,
+    Record, RowIndex, RowKind, RowLocal, RowWrite, SegmentId, flags,
 };
 
 const CAP: DeltaCapacity = DeltaCapacity {
@@ -28,6 +31,8 @@ const SCALE: f32 = 2.0;
 const PAINT_LANE: LaneBits = LaneBits::from_bits(1 << PAINT);
 const PLACE_LANE: LaneBits = LaneBits::from_bits(1 << PLACE);
 const BUILD_LANE: LaneBits = LaneBits::from_bits(1 << BUILD);
+const MEASURE_LANE: LaneBits = LaneBits::from_bits(1 << MEASURE);
+const PROPS_LANE: LaneBits = LaneBits::from_bits(1 << PROPS);
 
 /// A node that fills `rects` with palette slot `slot` (a line too, when
 /// `line`), places its children at `at`, in order, and makes `moves`,
@@ -1259,4 +1264,369 @@ fn what_a_full_frame_writes_counts_as_published() {
         w.delta.removed(),
         [SegmentId::new(a.index(), a.generation()).unwrap()]
     );
+}
+
+/// A container that measures its children only while `show` (one it
+/// stops measuring keeps its rect), and places each at (1, 1).
+struct Hider {
+    show: bool,
+}
+
+impl Body for Hider {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        if self.show { cx.stack() } else { Size::ZERO }
+    }
+
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        let mut child = cx.first_child();
+        while let Some(at) = child {
+            cx.place(at, 1.0, 1.0);
+            child = cx.next_sibling(at);
+        }
+    }
+}
+
+/// A scale change re-rounds what no resize reaches: a segment root kept
+/// unmeasured where it was has its origin row written again, and a
+/// painting node under it re-records at its new base, as a FULL frame
+/// draws them.
+#[test]
+fn a_scale_change_re_rounds_an_unmeasured_root_and_its_records() {
+    let mut w = Window::new();
+    let root = w.root();
+    let hider = w
+        .phases
+        .lease()
+        .mount(Some(root), At::End, container(), Hider { show: true })
+        .expect("a mount");
+    let tile = Tile {
+        at: vec![[1.0, 1.0]],
+        ..Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 1)
+    };
+    let kept = w.mount(hider, root_leaf(), tile);
+    let under = w.mount(kept, leaf(), Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 2));
+    w.frame();
+    assert_eq!(w.quads(under)[0].rect, [1.0, 1.0, 2.0, 2.0]);
+    {
+        let mut lease = w.phases.lease();
+        lease.body_mut::<Hider>(hider).expect("a hider").show = false;
+        lease.dirty(hider, MEASURE_LANE);
+    }
+    w.frame();
+    // A point is 1.5 device pixels now, so each offset of 1 rounds to 2.
+    w.phases.set_viewport(400, 300, 1.5);
+    w.frame();
+    let at = 2.0 / 1.5;
+    let origin = w.phases.nodes().node(kept).unwrap().origin_row().unwrap();
+    let write = *w
+        .delta
+        .rows()
+        .iter()
+        .find(|write| write.id == origin)
+        .expect("the kept root's origin row is written again");
+    assert_eq!(write.row.affine[2], [at, at]);
+    assert_eq!(w.quads(under)[0].rect, [at, at, at + 1.0, at + 1.0]);
+    let mut replay = FrameDelta::with_capacity(CAP);
+    w.phases.replay(&mut replay);
+    let full = replay
+        .rows()
+        .iter()
+        .find(|write| write.id == origin)
+        .expect("a FULL frame writes it");
+    assert_eq!(write.row, full.row, "what a FULL frame writes");
+    assert_eq!(w.phases.recheck_paint(), [], "every store is fresh");
+}
+
+/// Work a lease leaves for publish alone asks for a frame, of the Paint
+/// class: a palette write (a theme switch draws), a table root's move and
+/// a table root's unmount. Once published, nothing waits.
+#[test]
+fn publish_work_a_lease_leaves_asks_for_a_paint_frame() {
+    let mut w = Window::new();
+    let root = w.root();
+    let other = w
+        .phases
+        .lease()
+        .mount(
+            None,
+            At::End,
+            root_leaf(),
+            Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 1),
+        )
+        .expect("a table root");
+    w.frame();
+    let waits = |w: &Window| (w.phases.wants_frame(), w.phases.pending_class());
+    assert_eq!(waits(&w), (false, DemandClass::None));
+    // A palette-only change.
+    w.phases
+        .lease()
+        .set_palette(3, &[PaletteEntry { rgba: [0.5; 4] }])
+        .expect("a slot");
+    assert_eq!(waits(&w), (true, DemandClass::Paint), "a palette write");
+    assert!(w.frame().shown, "a palette-only change produces a frame");
+    assert_eq!(w.delta.palette_writes().len(), 1);
+    assert!(w.delta.segments().is_empty());
+    assert_eq!(waits(&w), (false, DemandClass::None));
+    // A table root's move: its new key goes out.
+    w.phases
+        .lease()
+        .move_to(other, At::Before(root))
+        .expect("a move");
+    assert_eq!(waits(&w), (true, DemandClass::Paint), "a table root's move");
+    assert!(w.frame().shown);
+    assert!(
+        w.delta
+            .order_edits()
+            .iter()
+            .any(|edit| edit.id.index() == other.index()),
+        "{:?}",
+        w.delta.order_edits()
+    );
+    assert_eq!(waits(&w), (false, DemandClass::None));
+    // A table root's unmount: its removal goes out.
+    w.phases.lease().unmount(other).expect("an unmount");
+    assert_eq!(
+        waits(&w),
+        (true, DemandClass::Paint),
+        "a table root's unmount"
+    );
+    assert!(w.frame().shown);
+    assert_eq!(
+        w.delta.removed(),
+        [SegmentId::new(other.index(), other.generation()).unwrap()]
+    );
+    assert_eq!(waits(&w), (false, DemandClass::None));
+}
+
+/// A recheck validates no memo: a reader a dropped Paint edge left
+/// unmarked, whose memo is stale, is reported, and the memo is left as the
+/// frame left it, so the next change flags it again (a validation in the
+/// recheck left a change its upgrade walk never ran, and the next flag
+/// stopped a debug build).
+#[cfg(feature = "mutants")]
+#[test]
+fn a_recheck_reports_a_stale_memo_read_and_validates_nothing() {
+    let mut w = Window::new();
+    let root = w.root();
+    w.phases.plant_edges(EdgeMutant::DropPaintEdge);
+    let (st, reader) = {
+        let mut lease = w.phases.lease();
+        let st = lease.insert_state(|cx| Banded {
+            level: cx.local(1),
+            band: cx.memo(band_of),
+        });
+        let reader = lease
+            .mount(Some(root), At::End, leaf(), BandLeaf { st, paints: 0 })
+            .expect("a mount");
+        (st, reader)
+    };
+    w.frame();
+    assert_eq!(w.phases.recheck_paint(), []);
+    // The band changes, and no mark reaches the reader.
+    w.phases
+        .lease()
+        .update(st, |state, marks| state.level.set(marks, 15));
+    w.frame();
+    assert_eq!(w.phases.recheck_paint(), [reader], "a missed mark");
+    w.phases
+        .lease()
+        .update(st, |state, marks| state.level.set(marks, 25));
+    w.frame();
+    assert_eq!(w.phases.recheck_paint(), [reader]);
+    // A Paint marked by hand validates the memo: its value was set aside
+    // again, so it computes against it.
+    w.phases.lease().dirty(reader, PAINT_LANE);
+    w.frame();
+    assert_eq!(w.quads(reader)[0].rect, [0.0, 0.0, 3.0, 1.0], "band 2");
+    assert_eq!(w.phases.recheck_paint(), []);
+}
+
+/// A child a reconcile binds to a palette slot: its Paint reads the slot
+/// from its props, but a recheck draws the slot its last Paint read.
+struct Slotted {
+    slot: u16,
+}
+
+impl Body for Slotted {
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        if !cx.is_recheck() {
+            self.slot = *rd.props::<u16>();
+        }
+        cx.fill_rect([0.0, 0.0, 1.0, 1.0], Paint::slot(self.slot));
+    }
+}
+
+/// A node whose Build reconciles one [`Slotted`] child, bound to `slot`.
+struct OneChild {
+    slot: u16,
+    child: Option<NodeId>,
+}
+
+impl Body for OneChild {
+    fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let slot = self.slot;
+        self.child = cx.children(|kids| {
+            kids.child_with(0, leaf(), slot, || Slotted { slot: 0 })
+                .ok()
+        });
+    }
+}
+
+/// A recheck leaves a bound child's props mask as its Paint left it: a
+/// recheck that reads no props does not stop a rebind from re-running the
+/// Paint that does.
+#[test]
+fn a_recheck_keeps_the_props_mask() {
+    let mut w = Window::new();
+    let root = w.root();
+    let list = w
+        .phases
+        .lease()
+        .mount(
+            Some(root),
+            At::End,
+            container(),
+            OneChild {
+                slot: 1,
+                child: None,
+            },
+        )
+        .expect("a mount");
+    w.frame();
+    let child = w.phases.body::<OneChild>(list).unwrap().child.unwrap();
+    assert_eq!(w.phases.recheck_paint(), []);
+    {
+        let mut lease = w.phases.lease();
+        lease.body_mut::<OneChild>(list).expect("a list").slot = 2;
+        lease.dirty(list, BUILD_LANE);
+    }
+    w.frame();
+    assert_eq!(w.written(), [child.index()], "the rebind re-ran its Paint");
+    assert_eq!(w.phases.body::<Slotted>(child).unwrap().slot, 2);
+}
+
+/// A body that fills one rounded rect.
+struct Rounded;
+
+impl Body for Rounded {
+    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        cx.fill_rrect([1.0, 2.0, 5.0, 6.0], [1.0, 2.0, 3.0, 0.5], Paint::slot(4));
+    }
+}
+
+/// A rounded fill is offset by the node's base and carries its radii, and
+/// does not snap its edges (a plain fill does).
+#[test]
+fn a_rounded_fill_carries_its_radii_at_its_base() {
+    let mut w = Window::new();
+    let root = w.root();
+    let parent = w.mount(
+        root,
+        container(),
+        Tile {
+            at: vec![[3.0, 4.0]],
+            ..Tile::default()
+        },
+    );
+    let node = w
+        .phases
+        .lease()
+        .mount(Some(parent), At::End, leaf(), Rounded)
+        .expect("a mount");
+    w.frame();
+    let want = QuadRec::new([4.0, 6.0, 8.0, 10.0], Paint::slot(4), row(root, &w.phases))
+        .with_radii([1.0, 2.0, 3.0, 0.5]);
+    assert_eq!(w.quads(node), [want]);
+    assert_eq!(want.flags() & flags::SNAP, 0, "no snap");
+}
+
+/// A body whose Props sees its own row 0 and its origin row, and writes
+/// that row parented to the origin row.
+#[derive(Default)]
+struct Grouped {
+    seen: Option<(Option<PropId>, Option<PropId>)>,
+}
+
+impl Body for Grouped {
+    fn props(&mut self, _rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
+        self.seen = Some((cx.row(0), cx.origin_row()));
+        if let (Some(own), Some(origin)) = (cx.row(0), cx.origin_row()) {
+            let parent = RowIndex::new(origin.index()).unwrap();
+            let row = RowLocal::new(Some(parent), RowKind::Affine).with_translation(1.0, 0.0);
+            cx.delta().write_row(own, row);
+        }
+    }
+}
+
+/// Props sees a node's own rows and, on a segment root, its origin row,
+/// which a group row is parented to; a node that is no root has none.
+#[test]
+fn props_sees_its_rows_and_a_root_s_origin_row() {
+    let mut w = Window::new();
+    let root = w.root();
+    let mount = |w: &mut Window, spec: MountSpec| {
+        w.phases
+            .lease()
+            .mount(
+                Some(root),
+                At::End,
+                MountSpec { rows: 1, ..spec },
+                Grouped::default(),
+            )
+            .expect("a mount")
+    };
+    let a_root = mount(&mut w, root_leaf());
+    let not_root = mount(&mut w, leaf());
+    {
+        let mut lease = w.phases.lease();
+        lease.dirty(a_root, PROPS_LANE);
+        lease.dirty(not_root, PROPS_LANE);
+    }
+    w.frame();
+    let seen = |w: &Window, node| w.phases.body::<Grouped>(node).expect("a body").seen;
+    let rows = |w: &Window, node| w.phases.nodes().node(node).unwrap().rows().get(0);
+    let origin = w.phases.nodes().node(a_root).unwrap().origin_row();
+    assert!(origin.is_some());
+    assert_eq!(seen(&w, a_root), Some((rows(&w, a_root), origin)));
+    assert_eq!(seen(&w, not_root), Some((rows(&w, not_root), None)));
+    let own = rows(&w, a_root).unwrap();
+    let write = w
+        .delta
+        .rows()
+        .iter()
+        .find(|write| write.id == own)
+        .expect("the group row is written");
+    assert_eq!(
+        write.row.parent(),
+        RowIndex::new(origin.unwrap().index()).ok(),
+        "parented to the origin row"
+    );
+}
+
+/// The palette's range: slots past 2^16 are an error and set nothing; an
+/// empty write sets nothing; the last slot is in range.
+#[test]
+fn a_palette_write_past_its_range_errs_and_an_empty_one_sets_nothing() {
+    let mut w = Window::new();
+    let entry = PaletteEntry { rgba: [1.0; 4] };
+    let err = w
+        .phases
+        .lease()
+        .set_palette(u16::MAX, &[entry; 2])
+        .unwrap_err();
+    assert_eq!((err.first, err.count), (u16::MAX, 2));
+    assert!(!w.phases.wants_frame(), "the error set nothing");
+    w.phases
+        .lease()
+        .set_palette(7, &[])
+        .expect("an empty write");
+    assert!(!w.phases.wants_frame(), "the empty write set nothing");
+    assert!(!w.frame().shown);
+    w.phases
+        .lease()
+        .set_palette(u16::MAX, &[entry])
+        .expect("the last slot");
+    assert!(w.frame().shown);
+    let write = w.delta.palette_writes()[0];
+    assert_eq!((write.first, write.count), (u32::from(u16::MAX), 1));
 }
