@@ -7,7 +7,8 @@
 //! thread mark that says which half of a frame the calling thread runs and
 //! that the cold-path counters read. Layout policy and diagnostics stay in
 //! `kui`. It never depends on another KUI crate, the view tree, winit or
-//! wgpu; kui-core's `tests/dependency_gate.rs` checks that.
+//! wgpu; kui-core's `tests/dependency_gate.rs` checks that and holds its
+//! direct dependencies to a reviewed list.
 
 mod color;
 mod frame_path;
