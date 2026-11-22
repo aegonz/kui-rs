@@ -40,10 +40,12 @@
 //! its own frame, one to [`IN_FLIGHT`] frames after that frame was
 //! presented.
 //!
-//! A ring with a sync word ([`GpuCompletion::sync_word`]) closes the
-//! overlap: each sentinel copies a 4-byte word that the frame writes in a
-//! final 1-pixel draw, so Metal's hazard tracking starts the copy only
-//! after that draw's pass, and the sentinel's end is the frame's (F-11).
+//! A ring with a sync word
+//! ([`crate::graphics::WindowSurface::with_sync_word`]) closes the overlap:
+//! each sentinel copies a 4-byte word that the frame writes in a final
+//! 1-pixel draw, so Metal's hazard tracking starts the copy only after that
+//! draw's pass, and the sentinel ends 7 to 21 µs after it instead of 57 to
+//! 192 µs after the frame (F-11).
 
 use std::time::Duration;
 
@@ -274,8 +276,11 @@ mod metal {
         /// this buffer, and the default for wgpu-hal's) starts the copy only
         /// after the draw's pass: the sentinel ends after the frame's last
         /// pass, where an empty sentinel may end while the frame still runs.
-        /// A frame that does not write the word leaves its sentinel as
-        /// independent as an empty one.
+        /// A frame that does not write the word shares nothing with its
+        /// sentinel, whose copy is real GPU work: Metal may run it beside
+        /// the frame, and it then ends before the frame (the stand-in test's
+        /// unrelated-copy control: 39 of 40 frames, a median 0.6 ms early),
+        /// which an empty sentinel did not. So every frame must write it.
         ///
         /// Returns the word as a storage buffer for the frame to bind; the
         /// ring holds the Metal buffer, so dropping or destroying the
@@ -285,7 +290,7 @@ mod metal {
         ///
         /// The copy is outside wgpu: wgpu-hal inserts no barriers on Metal,
         /// so Metal alone orders the draw's write and the copy's read.
-        pub fn sync_word(&mut self, device: &wgpu::Device) -> Option<wgpu::Buffer> {
+        pub(crate) fn sync_word(&mut self, device: &wgpu::Device) -> Option<wgpu::Buffer> {
             self.queue.as_ref()?;
             // SAFETY: `as_hal` asks that the raw device is not destroyed;
             // it is only retained and asked for two buffers.
@@ -516,8 +521,9 @@ mod metal {
     /// An empty buffer records no resource, and wgpu-hal commits its own
     /// internal buffers on this queue the same way
     /// (`wgpu-hal-30.0.0/src/metal/mod.rs:625-627`). The copy records only
-    /// the ring's two buffers, which wgpu never writes; the buffer retains
-    /// them until it completes (Metal's default). As in wgpu-hal, the
+    /// the ring's two buffers: it reads the word, which the frame writes
+    /// through wgpu, and writes the copy, which only the ring touches; the
+    /// buffer retains them until it completes (Metal's default). As in wgpu-hal, the
     /// messages run inside an autorelease pool; the buffer returned is
     /// retained, so it outlives the pool.
     fn commit_sentinel(
@@ -593,7 +599,7 @@ impl GpuCompletion {
         &GpuDone::EMPTY
     }
 
-    pub const fn sync_word(&mut self, _device: &wgpu::Device) -> Option<wgpu::Buffer> {
+    pub(crate) const fn sync_word(&mut self, _device: &wgpu::Device) -> Option<wgpu::Buffer> {
         None
     }
 }

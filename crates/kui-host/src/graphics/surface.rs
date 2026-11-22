@@ -400,11 +400,11 @@ impl WindowSurface {
     fn configure(&mut self) -> Result<(), SurfaceError> {
         (self.access.configure)(&self.surface, &self.config);
         #[cfg(target_os = "macos")]
-        {
-            self.framebuffer_only = super::metal_layer::framebuffer_only(&self.surface);
-        }
-        #[cfg(target_os = "macos")]
-        let checked = vsynced(super::metal_layer::display_sync(&self.surface));
+        let checked = {
+            let flags = super::metal_layer::layer_flags(&self.surface);
+            self.framebuffer_only = flags.map(|flags| flags.framebuffer_only);
+            vsynced(flags.map(|flags| flags.display_sync))
+        };
         #[cfg(not(target_os = "macos"))]
         let checked = Ok(());
         if let Err(refusal) = &checked
@@ -428,9 +428,18 @@ impl WindowSurface {
     /// [`Self::sync_word`], a 4-byte storage buffer. From the next frame
     /// on, every frame's last pass must write it: a 1-pixel draw at the
     /// pass's end, in its own small pipeline whose fragment stage stores
-    /// any value to the word. A frame that skips it is measured as with
-    /// an empty sentinel. Without a Metal device nothing changes and
-    /// [`Self::sync_word`] is `None`.
+    /// any value to the word. A frame that skips it is measured worse
+    /// than with an empty sentinel: the copy, sharing nothing with that
+    /// frame, may run beside it and end before it. GPU work encoded after
+    /// the pass that writes the word (a copy onto the drawable after the
+    /// scene, say) is not covered either: the word must be the frame's
+    /// last write. Without a Metal device
+    /// nothing changes and [`Self::sync_word`] is `None`.
+    ///
+    /// The copy costs the frame thread a blit encoder per frame: on a quiet
+    /// machine the ring's part after the submit took 4.75 µs at the median
+    /// and 22.2 µs at the 99th percentile, against 0.83 and 3.0 µs with an
+    /// empty sentinel (headless, release build).
     #[must_use]
     pub fn with_sync_word(mut self) -> Self {
         self.sync_word = self.gpu_completion.sync_word(&self.device);
@@ -1013,11 +1022,14 @@ mod tests {
     }
 
     /// The sync word test's draw: [`SYNC_HEAVY_PASSES`] clear passes on a
-    /// 16 MiB target, then a 1-pixel draw on the drawable whose fragment
-    /// stores the frame's value (a uniform) to the sync word.
+    /// 16 MiB target, the copy of its corner onto the drawable (so the last
+    /// pass waits for the heavy ones, as a frame's scene and its drawable
+    /// copy do), then a 1-pixel draw on the drawable whose fragment stores
+    /// the frame's value (a uniform) to the sync word.
     #[cfg(target_os = "macos")]
     struct SyncWordDraw {
-        heavy: wgpu::TextureView,
+        heavy: wgpu::Texture,
+        heavy_view: wgpu::TextureView,
         value: wgpu::Buffer,
         pipeline: wgpu::RenderPipeline,
         bind_group: wgpu::BindGroup,
@@ -1047,22 +1059,21 @@ mod tests {
         ";
 
         fn new(device: &wgpu::Device, format: TextureFormat, word: &wgpu::Buffer) -> Self {
-            let heavy = device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some("sync_word_heavy"),
-                    size: wgpu::Extent3d {
-                        width: 2048,
-                        height: 2048,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: TextureFormat::Bgra8Unorm,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                    view_formats: &[],
-                })
-                .create_view(&wgpu::TextureViewDescriptor::default());
+            let heavy = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("sync_word_heavy"),
+                size: wgpu::Extent3d {
+                    width: 2048,
+                    height: 2048,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let heavy_view = heavy.create_view(&wgpu::TextureViewDescriptor::default());
             let value = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("sync_word_value"),
                 size: 16,
@@ -1110,6 +1121,7 @@ mod tests {
             });
             Self {
                 heavy,
+                heavy_view,
                 value,
                 pipeline,
                 bind_group,
@@ -1145,10 +1157,19 @@ mod tests {
             for _ in 0..SYNC_HEAVY_PASSES {
                 drop(Self::pass(
                     &mut target.encoder,
-                    &self.heavy,
+                    &self.heavy_view,
                     "sync_word_heavy",
                 ));
             }
+            target.encoder.copy_texture_to_texture(
+                self.heavy.as_image_copy(),
+                target.texture.as_image_copy(),
+                wgpu::Extent3d {
+                    width: target.texture.width(),
+                    height: target.texture.height(),
+                    depth_or_array_layers: 1,
+                },
+            );
             let drawable = target
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
@@ -1160,12 +1181,13 @@ mod tests {
         }
     }
 
-    /// The sync word's route, through the surface's own present (F-11 arm
-    /// (c)): a surface made `with_sync_word` hands out a 4-byte storage
-    /// word; each frame runs [`SYNC_HEAVY_PASSES`] clear passes, then writes
-    /// its own value to the word in a final 1-pixel draw on the drawable,
-    /// and the sentinel the present commits copies that value, every
-    /// frame. The sentinel is committed while the frame still runs, so a
+    /// The sync word's route, through the surface's own present: a surface
+    /// made `with_sync_word` hands out a 4-byte storage
+    /// word; each frame runs [`SYNC_HEAVY_PASSES`] clear passes and copies
+    /// their target's corner onto the drawable, then writes its own value
+    /// to the word in a final 1-pixel draw on the drawable, and the
+    /// sentinel the present commits copies that value, every frame, every
+    /// other one paced (its sentinel committed before the present call). The sentinel is committed while the frame still runs, so a
     /// copy that did not wait for the draw (one committed before the
     /// submit, or on a queue of its own) would carry the last frame's
     /// value, and a sentinel without the copy, or a copy of a buffer the
@@ -1182,7 +1204,7 @@ mod tests {
         let _device_lock = METAL_DEVICE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(bare) = bare_surface(wgpu::TextureUsages::empty(), TEST) else {
+        let Some(bare) = bare_surface(wgpu::TextureUsages::COPY_DST, TEST) else {
             return;
         };
         assert!(bare.window.sync_word().is_none(), "no word until asked for");
@@ -1206,8 +1228,11 @@ mod tests {
                 0,
                 &[frame, 0, 0, 0].map(u32::to_le_bytes).concat(),
             );
+            let call_at = (frame % 2 == 0).then(std::time::Instant::now);
             window
-                .present(Some(u64::from(frame)), None, |target| draw.encode(target))
+                .present(Some(u64::from(frame)), call_at, |target| {
+                    draw.encode(target);
+                })
                 .expect("a present on the bare layer");
             device
                 .poll(wgpu::PollType::Wait {

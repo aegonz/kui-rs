@@ -442,32 +442,31 @@ fn srgb_unit(color: Color) -> [f64; 4] {
     [color.r, color.g, color.b, color.a].map(|channel| f64::from(channel) / 255.0)
 }
 
-/// The layer's `displaySyncEnabled`, which wgpu-hal sets from the present
-/// mode when it configures; `None` when the surface is not Metal.
-///
-/// A read, under wgpu-hal's lock and with no transaction: every configure
-/// calls it, on the frame thread.
-pub(crate) fn display_sync(surface: &wgpu::Surface<'_>) -> Option<bool> {
-    // SAFETY: the hal surface is used only to lock its layer and read one
-    // property, which wgpu-hal itself writes under the same lock.
-    let hal = unsafe { surface.as_hal::<wgpu::hal::api::Metal>() }?;
-    let layer = hal.render_layer().lock();
-    Some(layer.displaySyncEnabled())
+/// The two layer properties a configure leaves for KUI to check, read
+/// back after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LayerFlags {
+    /// `displaySyncEnabled`, which wgpu-hal sets from the present mode.
+    pub(crate) display_sync: bool,
+    /// `framebufferOnly`, which wgpu-hal sets on every configure: on only
+    /// when the usage is exactly a render attachment, so a drawable a pass
+    /// may also sample, copy or store into turns it off.
+    pub(crate) framebuffer_only: bool,
 }
 
-/// The layer's `framebufferOnly`, which wgpu-hal sets on every configure:
-/// on only when the usage is exactly a render attachment, so a drawable a
-/// pass may also sample, copy or store into turns it off. `None` when the
-/// surface is not Metal.
+/// The layer's [`LayerFlags`]; `None` when the surface is not Metal.
 ///
-/// A read, under wgpu-hal's lock and with no transaction, like
-/// [`display_sync`]: every configure calls it, on the frame thread.
-pub(crate) fn framebuffer_only(surface: &wgpu::Surface<'_>) -> Option<bool> {
-    // SAFETY: the hal surface is used only to lock its layer and read one
-    // property, which wgpu-hal itself writes under the same lock.
+/// One read of both, under wgpu-hal's lock and with no transaction: every
+/// configure calls it, on the frame thread.
+pub(crate) fn layer_flags(surface: &wgpu::Surface<'_>) -> Option<LayerFlags> {
+    // SAFETY: the hal surface is used only to lock its layer and read two
+    // properties, which wgpu-hal itself writes under the same lock.
     let hal = unsafe { surface.as_hal::<wgpu::hal::api::Metal>() }?;
     let layer = hal.render_layer().lock();
-    Some(layer.framebufferOnly())
+    Some(LayerFlags {
+        display_sync: layer.displaySyncEnabled(),
+        framebuffer_only: layer.framebufferOnly(),
+    })
 }
 
 fn with_layer(surface: &wgpu::Surface<'_>, apply: impl FnOnce(&CAMetalLayer)) -> bool {
@@ -905,6 +904,7 @@ mod tests {
             desired_maximum_frame_latency: super::super::surface::FRAME_LATENCY,
         };
         surface.configure(&device, &config);
+        let display_sync = |surface| layer_flags(surface).map(|flags| flags.display_sync);
         assert_eq!(display_sync(&surface), Some(true));
         assert_eq!(layer.maximumDrawableCount(), 2, "two drawables");
         assert!(caps.present_modes.contains(&wgpu::PresentMode::Immediate));
