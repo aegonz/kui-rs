@@ -1088,8 +1088,9 @@ fn reached_lookups(
 
 /// The first feature-variation record whose conditions all hold at
 /// `coords`, as harfrust picks it (`feature_variation_index`): a record
-/// with no condition set always holds; a condition other than an axis
-/// range never does.
+/// with no condition set always holds, and one whose set does not read
+/// never does; a condition that does not read is skipped, and one other
+/// than an axis range never holds.
 fn variation_index(variations: &FeatureVariations, coords: &[F2Dot14]) -> Option<u32> {
     let data = variations.offset_data();
     for (index, record) in variations.feature_variation_records().iter().enumerate() {

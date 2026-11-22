@@ -8,6 +8,7 @@ use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
 use cosmic_text::CacheKeyFlags;
+use read_fonts::types::F2Dot14;
 
 use super::probe::{PROBE_STRINGS, for_each_string};
 use super::table::prove_with;
@@ -227,7 +228,17 @@ fn each_kind_of_rule_rejects_the_characters_it_can_change() {
     let plain_style = numeric_style(Face::A.family());
     // The rule, the characters the walk rejects, a string the rule acts
     // on, and whether the shaper then differs from face (a).
-    let rules: [(Rule, &[u8], &str, bool); 10] = [
+    let [close, dot] = [b')', b'.'].map(otf::glyph);
+    // A backtrack: the glyph `tnum` leaves for `5`. cosmic-text shapes
+    // each stretch between line-break opportunities alone (two ASCII
+    // punctuation marks stay together only when the pair alone shapes
+    // differently), so a rule sees `5` before `(`, where UAX #14 allows no
+    // break, but not `:` before `(`.
+    let five = otf::tabular(b'5');
+    // The alternate colon, which no character maps to: a rule that needs
+    // it cannot match.
+    let none = otf::COLON_ALT;
+    let rules: [(Rule, &[u8], &str, bool); 26] = [
         // A lookup that ignores base glyphs could match across any of them.
         (Rule::IgnoreBase, ALPHABET.as_slice(), "+", false),
         (Rule::RequiredLigature, b"12", "12", true),
@@ -241,6 +252,30 @@ fn each_kind_of_rule_rejects_the_characters_it_can_change() {
         (Rule::RequiredFrac, b"", "5", true),
         // Plex's `0` lends the probe no metrics.
         (Rule::MissingZero, b"0", "0", true),
+        // Context-free: the walk takes the first alternate, as harfrust
+        // does at feature value 1.
+        (Rule::Alternate, b"", "+", true),
+        // `rand` is off under the numeric style.
+        (Rule::RandomAlternate, b"", "+", false),
+        (Rule::Context1(close), b"()", "()", true),
+        (Rule::Context1(none), b"", "()", false),
+        (Rule::Context2(close), b"()", "()", true),
+        (Rule::Context2(none), b"", "()", false),
+        // A backtrack or lookahead is matched, not changed.
+        (Rule::Chained1(five, close), b"(", "5()", true),
+        (Rule::Chained1(five, none), b"", "5()", false),
+        (Rule::Chained1(none, close), b"", "5()", false),
+        (Rule::Chained2(five, close), b"(", "5()", true),
+        (Rule::Chained2(five, none), b"", "5()", false),
+        (Rule::Chained2(none, close), b"", "5()", false),
+        (Rule::MarkToLigature(dot), b",", ".,", true),
+        (Rule::MarkToLigature(none), b"", ".,", false),
+        // No change in the shaper: harfrust attaches a mark to a mark only
+        // after a GDEF mark, so the walk's rejection is conservative. The
+        // row cannot tell that from a lookup harfrust failed to read; the
+        // broken copy shows the walk reaches the rule.
+        (Rule::MarkToMark(dot), b",", ".,", false),
+        (Rule::MarkToMark(none), b"", ".,", false),
     ];
     for (rule, rejected, text, changes) in rules {
         let data = otf::with_rule(rule);
@@ -275,18 +310,130 @@ fn each_kind_of_rule_rejects_the_characters_it_can_change() {
 
 #[test]
 fn a_kerning_state_machine_over_the_alphabet_fails_closed() {
-    // `%` keeps its cmap glyph: a digit's is gone after `tnum`, before the
-    // machine runs.
-    let classed = otf::with_rule(otf::Rule::KernMachine(otf::glyph(b'%')));
-    let report = walk(&classed, 0, &[], &WalkFeatures::numeric());
-    assert_eq!(
-        (report.fail_closed, report.safe),
-        (Some(FailClosed::KerningStateMachine), 0)
+    use otf::Rule;
+    // Legacy `kern` format 1, `kerx` format 1 (kerning) and format 4
+    // (attachment). `%` keeps its cmap glyph: a digit's is gone after
+    // `tnum`, before the machine runs.
+    let machines: [fn(u16) -> Rule; 3] = [
+        Rule::KernMachine,
+        |glyph| Rule::KerxMachine(1, glyph),
+        |glyph| Rule::KerxMachine(4, glyph),
+    ];
+    for machine in machines {
+        let classed = otf::with_rule(machine(otf::glyph(b'%')));
+        let report = walk(&classed, 0, &[], &WalkFeatures::numeric());
+        assert_eq!(
+            (report.fail_closed, report.safe),
+            (Some(FailClosed::KerningStateMachine), 0),
+            "{:?}",
+            machine(otf::glyph(b'%'))
+        );
+        // Control: a machine that classes no alphabet glyph leaves the
+        // face open.
+        let elsewhere = otf::with_rule(machine(otf::COLON_ALT));
+        let report = walk(&elsewhere, 0, &[], &WalkFeatures::numeric());
+        assert_eq!((report.fail_closed, report.safe), (None, ALL));
+    }
+}
+
+#[test]
+fn a_random_alternate_is_rejected_where_rand_is_on() {
+    let random = otf::with_rule(otf::Rule::RandomAlternate);
+    let report = walk(&random, 0, &[], &WalkFeatures::advanced());
+    assert_eq!(report.safe, ALL & !bits(b"+"));
+    // Control: the same set under `ccmp` takes its first alternate.
+    let first = walk(
+        &otf::with_rule(otf::Rule::Alternate),
+        0,
+        &[],
+        &WalkFeatures::advanced(),
     );
-    // Control: a machine that classes no alphabet glyph leaves the face open.
-    let elsewhere = otf::with_rule(otf::Rule::KernMachine(otf::COLON_ALT));
-    let report = walk(&elsewhere, 0, &[], &WalkFeatures::numeric());
-    assert_eq!((report.fail_closed, report.safe), (None, ALL));
+    assert_eq!(
+        (first.safe, first.glyphs[index(b'+')]),
+        (ALL, otf::COLON_ALT)
+    );
+    // And `rand` is live in the shaper under the advanced style.
+    let library = bundled()
+        .font_data(random)
+        .default_family(otf::RULE_FAMILY)
+        .build();
+    let advanced = TextStyle::default()
+        .font_family(otf::RULE_FAMILY)
+        .font_size(13.0);
+    assert_ne!(
+        glyphs(&library, &advanced, "+")[0].0,
+        otf::glyph(b'+'),
+        "rand fired"
+    );
+}
+
+#[test]
+fn a_feature_variation_applies_off_the_default_instance() {
+    use otf::{Condition, Rule};
+    let swapped = ALL & !bits(b"+-");
+    let at = |condition, coords: &[f32]| {
+        let data = otf::with_rule(Rule::FeatureVariation(condition));
+        let coords: Vec<F2Dot14> = coords.iter().copied().map(F2Dot14::from_f32).collect();
+        walk(&data, 0, &coords, &WalkFeatures::numeric()).safe
+    };
+    // In the range (0.5 to 0.75, both ends in), `ccmp` reaches the `+ -`
+    // ligature; outside it, and at the default instance, it reaches
+    // nothing.
+    for coords in [&[0.5][..], &[0.6], &[0.75]] {
+        assert_eq!(at(Condition::Range, coords), swapped, "{coords:?}");
+    }
+    for coords in [&[0.25][..], &[0.9], &[0.0], &[]] {
+        assert_eq!(at(Condition::Range, coords), ALL, "{coords:?}");
+    }
+    // With no condition set, or one whose only condition does not read,
+    // the record holds at every instance but the default; a variable
+    // value condition, or a set that does not read, never holds. Of two
+    // records, the first that holds wins: at 0.25, the second.
+    assert_eq!(at(Condition::RangeThenAlways, &[0.6]), swapped);
+    for (condition, held) in [
+        (Condition::Always, swapped),
+        (Condition::Unknown, swapped),
+        (Condition::VariableValue, ALL),
+        (Condition::UnreadableSet, ALL),
+        (Condition::RangeThenAlways, ALL & !bits(b"()")),
+    ] {
+        let walked = (at(condition, &[0.25]), at(condition, &[0.0]));
+        assert_eq!(walked, (held, ALL), "{condition:?}");
+    }
+    // Control: cosmic-text sets `wght` from the style's weight. Bold is
+    // 0.6 normalized and regular the default instance; the shaper and the
+    // proof agree with the walk at both, for each condition.
+    for (condition, at_bold) in [
+        (Condition::Range, swapped),
+        (Condition::Always, swapped),
+        (Condition::Unknown, swapped),
+        (Condition::VariableValue, ALL),
+        (Condition::UnreadableSet, ALL),
+        (Condition::RangeThenAlways, swapped),
+    ] {
+        let library = bundled()
+            .font_data(otf::with_rule(Rule::FeatureVariation(condition)))
+            .font_data(PLEX)
+            .default_family(otf::RULE_FAMILY)
+            .build();
+        let regular = numeric_style(otf::RULE_FAMILY);
+        let bold = numeric_style(otf::RULE_FAMILY).weight(FontWeight::Bold);
+        let first = |style| glyphs(&library, style, "+-")[0].0;
+        assert_eq!(
+            (first(&regular), first(&bold) == otf::COLON_ALT),
+            (otf::glyph(b'+'), at_bold != ALL),
+            "{condition:?}"
+        );
+        for (style, accepted) in [(&regular, ALL), (&bold, at_bold)] {
+            let table = prove_face(&library, style);
+            assert_eq!(
+                (table.accepted, table.proof().walker_misses),
+                (accepted, 0),
+                "{condition:?} {:?}",
+                style.shape.weight
+            );
+        }
+    }
 }
 
 /// The locked harfrust's `src/hb/ot_shape.rs`, from the cargo registry.
