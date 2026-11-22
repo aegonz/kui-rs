@@ -469,6 +469,12 @@ impl WindowSurface {
         self
     }
 
+    /// Where each frame's GPU end is read ([`Self::with_gpu_end`]; always
+    /// [`GpuEndSource::Sentinel`] off macOS).
+    pub const fn gpu_end(&self) -> GpuEndSource {
+        self.gpu_completion.source()
+    }
+
     /// Frames whose GPU end was not read, so gave no GPU sample: frame-end
     /// frames whose submit handed no command buffer over, and sync-word
     /// sentinels that did not copy their frame's value.
@@ -1398,7 +1404,9 @@ mod tests {
             layer,
             _root,
         } = bare;
+        assert_eq!(window.gpu_end(), GpuEndSource::Sentinel, "the default");
         let mut window = window.with_sync_word().with_gpu_end(source);
+        assert_eq!(window.gpu_end(), source, "the source the surface took");
         let mut word = window
             .sync_word()
             .expect("a Metal device makes a word")
@@ -1557,6 +1565,7 @@ mod tests {
             _root,
         } = bare;
         let mut window = window.with_gpu_end(GpuEndSource::FrameEnd);
+        assert_eq!(window.gpu_end(), GpuEndSource::FrameEnd);
         let frame = CopyFrame::new(&device, window.format());
         let mut labels = Vec::with_capacity(FRAMES as usize);
         let mut costs = Vec::with_capacity(FRAMES as usize);

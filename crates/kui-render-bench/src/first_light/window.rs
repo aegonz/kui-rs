@@ -37,8 +37,10 @@
 //!   then the copy onto the drawable), each taking the device's maintain
 //!   lock, the copy's waits counted in relaxed atomics of the demo's own
 //!   (one load and store a submit while nothing waits); the full-drawable
-//!   copy on the GPU; kui-host's GPU-time sentinel
-//!   after each present; the loop's clock reads and its cost join; the
+//!   copy on the GPU; kui-host's GPU end after each submit (a sentinel, or
+//!   with `--gpu-end frame-end` the frame's own command buffers) and a
+//!   compare of its two dropped-end counts; the loop's clock reads and its
+//!   cost join; the
 //!   counting allocator's thread-local count on every allocation and two
 //!   reads of it; one push into a pre-reserved record vector. The whole
 //!   scene is redrawn every frame: the renderer has no partial path yet.
@@ -139,7 +141,7 @@ use winit::window::{Window, WindowId};
 
 use objc2_app_kit_03::{NSScreen, NSWindow};
 
-use super::args::{Args, FirstFrame, PacePlanArm};
+use super::args::{Args, FirstFrame, PacePlanArm, gpu_end_name};
 use super::placement::{
     self, DisplayCheck, Placement, RATE_TOLERANCE, RateCheck, Rect, WindowRead,
 };
@@ -168,8 +170,10 @@ const LOOP_COSTS: &str = "per frame (frame thread, kui-host's paced window loop)
     of spin); one read each of the thread's and the process's CPU time; one load each of the \
     newest link tick's two words; the scheduler's demand check; two submits (the scene's draw, then the copy onto the drawable), each taking the \
     device's maintain lock, the copy's waits counted in relaxed atomics of the demo's own (one load and \
-    store a submit while nothing waits; only the frame thread writes them); one full-drawable texture copy; kui-host's GPU-time sentinel after \
-    each submit, before the present call's hold; the loop's clock reads and cost join; the counting allocator's per-thread \
+    store a submit while nothing waits; only the frame thread writes them); one full-drawable texture copy; \
+    kui-host's GPU end after each submit, before the present call's hold (a sentinel's commit, or with \
+    --gpu-end frame-end the take of the frame's own command buffers), and a compare of its two \
+    dropped-end counts; the loop's clock reads and cost join; the counting allocator's per-thread \
     count; one push into a pre-reserved vector; the whole scene redrawn. Per wake: one take of \
     the wake slot; one drain of the presented ring (the host clock sampled again once a second) \
     and a join of each reading to its frame, and per reading the pacer's note (a scan of its \
@@ -237,6 +241,13 @@ struct Bridge {
     /// The run was aborted ([`App::abort`]): the core writes no files, so
     /// no window leaves files for a run that failed, and none is cut short.
     abort: AtomicBool,
+    /// The surface's frames that gave no G-time (kui-host's
+    /// `WindowSurface::gpu_end_dropped`): frame-end frames whose submit
+    /// handed no command buffer over, and sync-word sentinels that copied a
+    /// wrong word. Stored by the presenter when they change; the frame
+    /// thread writes and reads them both.
+    frame_end_misses: AtomicU64,
+    wrong_words: AtomicU64,
 }
 
 /// [`LockWaits`] in relaxed atomics, for the one thread that writes them
@@ -298,6 +309,15 @@ fn submit_copy(shared: &DeviceShared, waits: &CopyWaits, commands: wgpu::Command
     waits.add(&one);
 }
 
+impl Bridge {
+    /// The surface's dropped GPU ends as they stand now.
+    fn note_gpu_end_dropped(&self, (frame_end_misses, wrong_words): (u64, u64)) {
+        self.frame_end_misses
+            .store(frame_end_misses, Ordering::Relaxed);
+        self.wrong_words.store(wrong_words, Ordering::Relaxed);
+    }
+}
+
 /// The configures [`Bridge::drawable_configures`] keeps.
 const DRAWABLE_LOG: usize = 64;
 
@@ -347,7 +367,33 @@ struct ArmSurface {
     drawables: Option<u32>,
     /// The count the loop last configured (0: none yet).
     layer: u32,
+    /// The surface's dropped GPU ends last handed to the bridge.
+    dropped: (u64, u64),
     bridge: Arc<Bridge>,
+}
+
+impl ArmSurface {
+    /// The window's surface, with the run's `--drawables` arm.
+    fn new(surface: WindowSurface, drawables: Option<u32>, bridge: Arc<Bridge>) -> Self {
+        Self {
+            surface,
+            drawables,
+            layer: 0,
+            dropped: (0, 0),
+            bridge,
+        }
+    }
+
+    /// Hand the surface's dropped GPU ends to the run's files when they
+    /// changed: a steady frame compares two words and stores nothing.
+    #[inline]
+    fn note_gpu_end_dropped(&mut self) {
+        let dropped = self.surface.gpu_end_dropped();
+        if dropped != self.dropped {
+            self.dropped = dropped;
+            self.bridge.note_gpu_end_dropped(dropped);
+        }
+    }
 }
 
 impl Present for ArmSurface {
@@ -363,7 +409,9 @@ impl Present for ArmSurface {
         call_at: Option<Instant>,
         encode: impl FnOnce(&mut SurfaceFrame),
     ) -> Result<Presentation, SlotOutcome> {
-        Present::present(&mut self.surface, frame_id, call_at, encode)
+        let presentation = Present::present(&mut self.surface, frame_id, call_at, encode);
+        self.note_gpu_end_dropped();
+        presentation
     }
 
     fn drop_acquired(&mut self) {
@@ -456,6 +504,9 @@ struct Meta {
     drawables: u32,
     /// The window's vsync source, as kui-host chose it.
     link: String,
+    /// Where the surface reads each frame's GPU end, as it took the
+    /// `--gpu-end` arm (`sentinel`, `frame-end`).
+    gpu_end: &'static str,
     /// Read back from the layer after the configure.
     layer: LayerReadback,
     /// The surface is the window server's backing size: the layer's bounds
@@ -815,7 +866,9 @@ impl App {
         // when it is made.
         match_layer_scale(&window, scale)?;
         let bridge = Arc::new(Bridge::default());
-        let mut surface = self.surface(&window, &bridge)?;
+        let mut surface = self
+            .surface(&window, &bridge)?
+            .with_gpu_end(args.gpu_end.source());
         let display = Self::pace_display(&window, &monitor)?;
         // The pacer's drawables before the read-back (the loop configures
         // them again when it follows the display), or the arm's.
@@ -863,6 +916,7 @@ impl App {
             pace_period_ns: display.period_ns,
             drawables: surface.drawables(),
             link: link_kind,
+            gpu_end: gpu_end_name(surface.gpu_end()),
             ..self.meta.clone()
         };
         let core = FirstLight::new(
@@ -879,12 +933,7 @@ impl App {
         let (plan, fixed_lead) = pace_arms(args);
         let thread = WindowLoop::new(WindowLoopParts {
             core,
-            presenter: ArmSurface {
-                surface,
-                drawables: args.drawables,
-                layer: 0,
-                bridge: Arc::clone(&bridge),
-            },
+            presenter: ArmSurface::new(surface, args.drawables, Arc::clone(&bridge)),
             wake,
             events: events_rx,
             link: Box::new(link),
@@ -1479,6 +1528,7 @@ impl FirstLight {
         let link_starts = bridge.link_starts.load(Ordering::Relaxed);
         let link_ticks = bridge.link_ticks.load(Ordering::Relaxed);
         let pacer = self.pacer_json();
+        let gpu_end = self.gpu_end_json();
         let run_s = end_ns.saturating_sub(start_ns) as f64 / 1e9;
         let wakes = self.iterations.saturating_sub(self.built);
         let frame_thread_wakes = json!({
@@ -1507,8 +1557,8 @@ impl FirstLight {
         );
         let _ = writeln!(
             out,
-            "pacer: {pacer}; link ticks {link_ticks}; frame thread wakes {frame_thread_wakes}; \
-             frame thread CPU: {cpu}; process CPU: {process_cpu}"
+            "pacer: {pacer}; gpu end: {gpu_end}; link ticks {link_ticks}; frame thread wakes \
+             {frame_thread_wakes}; frame thread CPU: {cpu}; process CPU: {process_cpu}"
         );
         let _ = writeln!(
             out,
@@ -1524,14 +1574,7 @@ impl FirstLight {
         );
         drop(out);
         let check = self.display_check(summary.presented_per_s);
-        let backing = match (&check.refused, self.meta.surface_matches_backing) {
-            (Some(reason), _) => Err(format!("refused: {reason}")),
-            (None, Some(false)) => Err(format!(
-                "the surface {:?} is not the window server's backing size (layer {:?})",
-                self.meta.surface_px, self.meta.layer
-            )),
-            _ => Ok(()),
-        };
+        let backing = self.backing(&check);
         let Some(dir) = &self.args.frames_out else {
             return backing;
         };
@@ -1550,6 +1593,7 @@ impl FirstLight {
                 "frame_thread_wakes": frame_thread_wakes,
                 "scene": self.scene_json(),
                 "pacer": pacer,
+                "gpu_end": gpu_end,
                 "drawable_configures": self.drawable_configures(),
                 "frame_thread_cpu": cpu,
                 "process_cpu": process_cpu,
@@ -1578,6 +1622,7 @@ impl FirstLight {
                 "link_ticks": link_ticks,
                 "frame_thread_wakes": frame_thread_wakes,
                 "pacer": pacer,
+                "gpu_end": gpu_end,
                 "drawable_configures": self.drawable_configures(),
                 "frame_thread_cpu": cpu,
                 "process_cpu": process_cpu,
@@ -1589,6 +1634,19 @@ impl FirstLight {
             }),
         )?;
         backing
+    }
+
+    /// The run's verdict on its window: refused by the display check, or
+    /// its surface not the window server's backing size.
+    fn backing(&self, check: &DisplayCheck) -> Result<(), String> {
+        match (&check.refused, self.meta.surface_matches_backing) {
+            (Some(reason), _) => Err(format!("refused: {reason}")),
+            (None, Some(false)) => Err(format!(
+                "the surface {:?} is not the window server's backing size (layer {:?})",
+                self.meta.surface_px, self.meta.layer
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// When the bars change, and the window arms in force.
@@ -1608,6 +1666,17 @@ impl FirstLight {
             "pace_fixed_e_us_arm": args.pace_fixed_e_us,
             // Whether the passes were drawn: off without timestamp queries.
             "trailing_pass_arm": self.trail.is_some(),
+            "gpu_end_arm": gpu_end_name(args.gpu_end.source()),
+        })
+    }
+
+    /// The run's end record of its GPU ends: the source the surface took
+    /// (the meta's), and its frames that gave no G-time.
+    fn gpu_end_json(&self) -> serde_json::Value {
+        json!({
+            "source": self.meta.gpu_end,
+            "frame_end_misses": self.bridge.frame_end_misses.load(Ordering::Relaxed),
+            "wrong_words": self.bridge.wrong_words.load(Ordering::Relaxed),
         })
     }
 
@@ -2185,8 +2254,10 @@ const fn landing_name(landing: Landing) -> &'static str {
 #[cfg(test)]
 mod tests {
     use kui_frame::{FrameInfo, FrameKind, LatchPoint, Produce, SlotIndex};
+    use kui_host::graphics::GpuEndSource;
     use kui_host::input::EventTimestamp;
 
+    use super::super::args::GpuEndArm;
     use super::super::scene::CROSSHAIR;
     use super::super::trail::MARKER;
     use super::*;
@@ -2814,5 +2885,103 @@ mod tests {
             arms(&["--pace-plan", "one-sided"]),
             (PacePlan::OneSided, None)
         );
+    }
+
+    /// `--gpu-end` (F-253): each value parses to the surface's source of
+    /// the same name, which the meta and the scene record; the product's
+    /// sentinel is the default, and no other source is offered.
+    #[test]
+    fn the_gpu_end_arm_parses_to_the_source_of_its_name() {
+        use clap::ValueEnum;
+
+        let parse = |flags: &[&str]| {
+            Args::parse_from_checked(
+                std::iter::once("kui-first-light").chain(flags.iter().copied()),
+            )
+        };
+        for (flags, arm, source) in [
+            (&[][..], GpuEndArm::Sentinel, GpuEndSource::Sentinel),
+            (
+                &["--gpu-end", "sentinel"],
+                GpuEndArm::Sentinel,
+                GpuEndSource::Sentinel,
+            ),
+            (
+                &["--gpu-end", "frame-end"],
+                GpuEndArm::FrameEnd,
+                GpuEndSource::FrameEnd,
+            ),
+        ] {
+            let args = parse(flags).expect("the flags");
+            assert_eq!(
+                (args.gpu_end, args.gpu_end.source()),
+                (arm, source),
+                "{flags:?}"
+            );
+            let value = arm.to_possible_value().expect("a flag value");
+            assert_eq!(
+                gpu_end_name(source),
+                value.get_name(),
+                "{flags:?}: the files name the source by its flag value"
+            );
+        }
+        for bad in ["pre-encoded-sentinel", "frame", ""] {
+            assert!(
+                parse(&["--gpu-end", bad]).is_err(),
+                "--gpu-end {bad} parsed"
+            );
+        }
+    }
+
+    /// The `--gpu-end` arm's records (F-253): both files' meta name the
+    /// source the surface took and the scene the arm asked for, and both
+    /// files' end record carry it with the frames that gave no G-time, as
+    /// the presenter hands them to the bridge (a frame-end run's misses
+    /// apart from a sync-word run's wrong words).
+    #[test]
+    fn the_gpu_end_source_and_its_misses_reach_both_files() {
+        let shared = DeviceShared::new(&DeviceOptions::default())
+            .unwrap_or_else(|error| panic!("{error}: the GPU tests need a Metal adapter"));
+        let dir =
+            std::env::temp_dir().join(format!("kui-first-light-gpu-end-{}", std::process::id()));
+        let out = dir.to_str().expect("a UTF-8 temp dir").to_owned();
+        let read = |name: &str| -> serde_json::Value {
+            let path = dir.join(name);
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            serde_json::from_str(&text).expect("a JSON file")
+        };
+        // Each arm's flag value is its source's name in the files.
+        for (arm, dropped) in [("frame-end", (3, 0)), ("sentinel", (0, 2))] {
+            let bridge = Arc::new(Bridge::default());
+            let mut core = core_with(
+                &shared,
+                &bridge,
+                &["--gpu-end", arm, "--frames-out", &out, "--name", arm],
+            );
+            // As `open` records it: the source the surface took the arm as.
+            core.meta.gpu_end = gpu_end_name(core.args.gpu_end.source());
+            bridge.note_gpu_end_dropped(dropped);
+            assert!(core.build(&frame(1, Instant::now())));
+            // No window: the display check refuses the run, and the files
+            // are written all the same.
+            let _refused = core.write_run();
+            let end = serde_json::json!({
+                "source": arm,
+                "frame_end_misses": dropped.0,
+                "wrong_words": dropped.1,
+            });
+            for file in [format!("{arm}-frames.json"), format!("{arm}-summary.json")] {
+                let json = read(&file);
+                assert_eq!(json["meta"]["gpu_end"], arm, "{file}: the meta's source");
+                assert_eq!(json["gpu_end"], end, "{file}: the end record");
+            }
+            assert_eq!(
+                read(&format!("{arm}-frames.json"))["scene"]["gpu_end_arm"],
+                arm,
+                "the scene's arm"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

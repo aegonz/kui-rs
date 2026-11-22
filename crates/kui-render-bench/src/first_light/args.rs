@@ -12,6 +12,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
+use kui_host::graphics::GpuEndSource;
 
 /// How the first frame reaches the screen. In both, kui-host's window loop
 /// builds and presents it after the first not-occluded report.
@@ -36,6 +37,40 @@ pub enum PacePlanArm {
     Call,
     /// The one-sided fallback: m plus max(0, g_hat - g_ref).
     OneSided,
+}
+
+/// Where kui-host reads each frame's GPU end, a window arm (kui-host's
+/// `GpuEndSource`; F-253).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum GpuEndArm {
+    /// The product today: an empty sentinel committed on wgpu's Metal
+    /// queue right after each frame's submit.
+    #[default]
+    Sentinel,
+    /// The Metal command buffers the frame's submit recorded, which KUI's
+    /// wgpu-core patch hands over (kui-host's `wgpu-frame-end`): no
+    /// sentinel, and a frame that hands none over gets no G-time.
+    FrameEnd,
+}
+
+impl GpuEndArm {
+    /// The surface's source for this arm.
+    pub const fn source(self) -> GpuEndSource {
+        match self {
+            Self::Sentinel => GpuEndSource::Sentinel,
+            Self::FrameEnd => GpuEndSource::FrameEnd,
+        }
+    }
+}
+
+/// A GPU-end source's name in the run's files: the `--gpu-end` value that
+/// selects it.
+pub const fn gpu_end_name(source: GpuEndSource) -> &'static str {
+    match source {
+        GpuEndSource::Sentinel => "sentinel",
+        GpuEndSource::PreEncodedSentinel => "pre-encoded-sentinel",
+        GpuEndSource::FrameEnd => "frame-end",
+    }
 }
 
 /// A window's content size in logical points, `WxH`.
@@ -153,6 +188,13 @@ pub struct Args {
     /// records none.
     #[arg(long)]
     pub trailing_pass: bool,
+    /// A window arm (F-253): where each frame's GPU end is read, which the
+    /// GPU-end plan learns E from and each record's `gpu_cost_ns` carries
+    /// (`sentinel` is the product). The run's meta names the source the
+    /// surface took (`gpu_end`), and its end record (`gpu_end`) the frames
+    /// that gave no G-time.
+    #[arg(long, value_enum, default_value_t = GpuEndArm::Sentinel)]
+    pub gpu_end: GpuEndArm,
     /// How the first frame reaches the screen.
     #[arg(long, value_enum, default_value_t = FirstFrame::AsNow)]
     pub first_frame: FirstFrame,
