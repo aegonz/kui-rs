@@ -47,8 +47,8 @@ pub use color::{Paint, Paint32, PaletteEntry};
 pub use dash::DashEntry;
 pub use delta::{
     ARENA_BUDGET_BYTES, DeltaCapacity, DeltaFlags, FrameDelta, Layer, MixedRows, OrderEdit,
-    PaletteRangeError, PaletteWrite, PresentModeRequest, PresentTime, RangeWrite, Riders, RowWrite,
-    Run, SegmentHeader, SegmentRecorder, SegmentWrite, SurfaceGeometry,
+    PaletteRangeError, PaletteWrite, PresentTime, RangeWrite, Riders, RowWrite, Run, SegmentHeader,
+    SegmentRecorder, SegmentWrite, SurfaceGeometry,
 };
 pub use fold::{FoldBudget, FoldReport};
 pub use footprint::{AA_PAD_PX, Footprint, GivenBounds, SNAP_PAD_PX};
