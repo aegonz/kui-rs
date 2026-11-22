@@ -374,9 +374,10 @@ pub struct Frame {
 /// its parent too, a check-dirty one once a memo it read changes.
 ///
 /// A node unmounted while listed leaves a stale entry, which a pop skips.
-/// A full list drops its stale entries before it grows, so its length is
-/// bounded by the nodes listed in it, not by the mounts and unmounts
-/// between two frames (F-185).
+/// A full list drops its stale entries before it grows, if a node was
+/// unmounted since its last drop, so its length is bounded by the nodes
+/// listed in it, not by the mounts and unmounts between two frames
+/// (F-185).
 #[derive(Debug, Default)]
 struct Work {
     build: BinaryHeap<Reverse<(u16, NodeId)>>,
@@ -392,6 +393,9 @@ struct Work {
     /// The check-dirty Measure lanes an upgrade walk made definite on
     /// nodes a dry run measured: rule 2's walks they owe.
     dry_walks: Vec<NodeId>,
+    /// The lanes whose lists may hold stale entries, a bit per lane: an
+    /// unmount sets them all, a list's drop clears its own.
+    stale: u8,
 }
 
 impl Work {
@@ -402,41 +406,52 @@ impl Work {
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn push(&mut self, table: &NodeTable, lane: u8, depth: u16, node: NodeId) {
-        if self.full(lane) {
-            self.make_room(table, lane);
-        }
         match lane {
-            BUILD => self.build.push(Reverse((depth, node))),
-            MEASURE => self.measure.push((depth, node)),
-            PLACE => self.place.push(Reverse((depth, node))),
-            _ => self.flat[(lane - PAINT) as usize].push(node),
-        }
-    }
-
-    /// Whether `lane`'s list is at its capacity: a push would grow it.
-    #[allow(clippy::inline_always)]
-    #[inline(always)]
-    fn full(&self, lane: u8) -> bool {
-        match lane {
-            BUILD => self.build.len() == self.build.capacity(),
-            MEASURE => self.measure.len() == self.measure.capacity(),
-            PLACE => self.place.len() == self.place.capacity(),
+            BUILD => {
+                if self.build.len() == self.build.capacity() {
+                    self.make_room(table, lane);
+                }
+                self.build.push(Reverse((depth, node)));
+            }
+            MEASURE => {
+                if self.measure.len() == self.measure.capacity() {
+                    self.make_room(table, lane);
+                }
+                self.measure.push((depth, node));
+            }
+            PLACE => {
+                if self.place.len() == self.place.capacity() {
+                    self.make_room(table, lane);
+                }
+                self.place.push(Reverse((depth, node)));
+            }
             _ => {
-                let list = &self.flat[(lane - PAINT) as usize];
-                list.len() == list.capacity()
+                let list = &mut self.flat[(lane - PAINT) as usize];
+                if list.len() == list.capacity() {
+                    self.make_room(table, lane);
+                }
+                self.flat[(lane - PAINT) as usize].push(node);
             }
         }
     }
 
-    /// `lane`'s list is full: drop the entries of nodes no longer listed
-    /// there (unmounted since), and grow it only when more than half of it
-    /// is still listed, so the drops cost O(1) a push, amortized. A heap
-    /// pops in its keys' order, and the keys are distinct, so its order is
-    /// unchanged; a flat list keeps the order of what stays. Cold and out
-    /// of line: a list is full only when it would grow.
+    /// A node unmounted: every list may hold its entries.
+    const fn unmounted(&mut self) {
+        self.stale = u8::MAX;
+    }
+
+    /// `lane`'s list is full. If a node was unmounted since its last drop,
+    /// drop the entries of nodes no longer listed there; then grow it only
+    /// when more than half of it is still listed, so the drops cost O(1) a
+    /// push, amortized. A heap pops in its keys' order, and the keys are
+    /// distinct, so its order is unchanged; a flat list keeps the order of
+    /// what stays. Cold and out of line: a list is full only when it would
+    /// grow.
     #[cold]
     #[inline(never)]
     fn make_room(&mut self, table: &NodeTable, lane: u8) {
+        let stale = self.stale & (1 << lane) != 0;
+        self.stale &= !(1 << lane);
         let bit = LaneBits::from_bits(1 << lane);
         let listed = |id: NodeId| {
             table
@@ -445,20 +460,28 @@ impl Work {
         };
         let (len, capacity) = match lane {
             BUILD => {
-                self.build.retain(|&Reverse((_, id))| listed(id));
+                if stale {
+                    self.build.retain(|&Reverse((_, id))| listed(id));
+                }
                 (self.build.len(), self.build.capacity())
             }
             MEASURE => {
-                self.measure.retain(|&(_, id)| listed(id));
+                if stale {
+                    self.measure.retain(|&(_, id)| listed(id));
+                }
                 (self.measure.len(), self.measure.capacity())
             }
             PLACE => {
-                self.place.retain(|&Reverse((_, id))| listed(id));
+                if stale {
+                    self.place.retain(|&Reverse((_, id))| listed(id));
+                }
                 (self.place.len(), self.place.capacity())
             }
             _ => {
                 let list = &mut self.flat[(lane - PAINT) as usize];
-                list.retain(|&id| listed(id));
+                if stale {
+                    list.retain(|&id| listed(id));
+                }
                 (list.len(), list.capacity())
             }
         };
@@ -803,6 +826,7 @@ impl Tree {
             self.bodies[node.index() as usize] = None;
             self.hits.gone(node);
         }
+        self.work.unmounted();
         self.restructures += 1;
         self.mark_parent(parent, Change::Other);
         Ok(count)

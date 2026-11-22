@@ -327,14 +327,39 @@ impl Hits {
         let slot = self.slot_mut(parent);
         if slot.queued != Some(parent) {
             slot.queued = Some(parent);
+            if self.queue.len() == self.queue.capacity() {
+                self.make_room();
+            }
             self.queue.push(parent);
         }
     }
 
-    /// `node` unmounted: its index, if any, is freed.
+    /// The queue is full: drop the parents unmounted since they were
+    /// queued, and grow it only when more than half of it is still queued,
+    /// so its length follows the parents queued, not the mounts and
+    /// unmounts between two frames (F-185). It keeps its order.
+    #[cold]
+    #[inline(never)]
+    fn make_room(&mut self) {
+        let slots = &self.slots;
+        self.queue
+            .retain(|&parent| slots[parent.index() as usize].queued == Some(parent));
+        let capacity = self.queue.capacity();
+        if self.queue.len() > capacity / 2 {
+            self.queue.reserve(capacity);
+        }
+    }
+
+    /// `node` unmounted: its index, if any, is freed, and its place in the
+    /// queue, if any, is stale.
     pub(super) fn gone(&mut self, node: NodeId) {
         if let Some(own) = self.own(node) {
             self.drop_index(node, own);
+        }
+        if let Some(slot) = self.slots.get_mut(node.index() as usize)
+            && slot.queued == Some(node)
+        {
+            slot.queued = None;
         }
     }
 
@@ -748,5 +773,45 @@ impl Phases {
     #[cfg(feature = "mutants")]
     pub const fn plant_hits(&mut self, mutant: HitMutant) {
         self.tree.hits.mutant = Some(mutant);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node::{MountSpec, NodeKind};
+    use crate::slots::At;
+
+    /// A full queue drops the parents unmounted since they were queued,
+    /// though their slots now hold nodes no one queued, and keeps the
+    /// rest in order (F-185).
+    #[test]
+    fn a_full_queue_drops_the_parents_unmounted_since() {
+        let mut table = NodeTable::with_capacity(64, 0);
+        let spec = MountSpec::new(NodeKind::new(1));
+        let root = table.mount(None, At::End, spec).unwrap();
+        let mut hits = Hits::new(HitIndex::default());
+        let mut live = Vec::new();
+        for k in 0..40 {
+            let parent = table.mount(Some(root), At::End, spec).unwrap();
+            hits.restructure(parent, 40, Change::Other);
+            if k % 2 == 0 {
+                table.unmount(parent, |_| {}).unwrap();
+                hits.gone(parent);
+                // A node no one queues takes the slot.
+                table.mount(Some(root), At::End, spec).unwrap();
+            } else {
+                live.push(parent);
+            }
+        }
+        let len = hits.queue.len();
+        assert!((live.len()..40).contains(&len), "{len} queued");
+        let kept: Vec<_> = hits
+            .queue
+            .iter()
+            .copied()
+            .filter(|&parent| table.contains(parent))
+            .collect();
+        assert_eq!(kept, live);
     }
 }
