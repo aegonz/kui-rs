@@ -6,6 +6,16 @@
 //! Plex Sans `Ǻ` at 9 px, by about 3 px), and some faces' boxes are wrong
 //! outright (Helvetica Bold's `Ǻ` passes its `head` box by 0.2 em). So the
 //! box is measured per key, from the outline the rasterizer draws.
+//!
+//! What it costs, on the thread that shapes, measured in release
+//! (`tests::what_a_miss_costs`, on a busy machine): a held key, a hash
+//! lookup (about 20 ns a glyph) and no allocation; a new outline key,
+//! about 1.2 µs while its face and size are among the 8 swash keeps
+//! hinting set up for, and 8 to 20 µs with about one allocation when they
+//! are not (a shape's keys share a face and size, so a shape miss pays
+//! that about once); a new colour glyph, which is drawn to be measured,
+//! 13 to 23 µs at 13 to 24 px and 0.27 to 0.39 ms at 80 to 160 px. A shape
+//! hit measures nothing.
 
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
@@ -13,8 +23,9 @@ use crate::raster::{FaceKey, GlyphRasterizer, RasterFont};
 use crate::{GlyphKey, ShapedText};
 
 /// The glyph keys an engine's [`GlyphBounds`] holds before it starts
-/// again: at about 48 bytes a key, under half a megabyte.
-pub(crate) const GLYPH_BOUNDS_CAPACITY: usize = 8_192;
+/// again: the full load of 8,192 buckets of 45 bytes, about 370 KB,
+/// allocated with the engine.
+pub(crate) const GLYPH_BOUNDS_CAPACITY: usize = 7_168;
 
 /// An engine's raster boxes by glyph key ([`GlyphRasterizer::ink_box`]).
 ///
@@ -39,12 +50,14 @@ impl GlyphBounds {
         Self::with_capacity(GLYPH_BOUNDS_CAPACITY)
     }
 
-    /// An empty map of `capacity` keys at most. It allocates as it fills.
+    /// An empty map of `capacity` keys at most, allocated whole now so
+    /// that no miss pays for its growth.
     pub(crate) fn with_capacity(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
         Self {
             rasterizer: GlyphRasterizer::new(),
-            boxes: FxHashMap::with_hasher(FxBuildHasher),
-            capacity: capacity.max(1),
+            boxes: FxHashMap::with_capacity_and_hasher(capacity, FxBuildHasher),
+            capacity,
             measured: 0,
             clears: 0,
         }
@@ -126,6 +139,8 @@ mod tests {
     use crate::{FontLibrary, FontWeight, TextEngine, TextOverflow, TextStyle};
 
     /// Counts this thread's allocations, so a lookup can be held to none.
+    /// It is here rather than in `tests/alloc.rs` because [`GlyphBounds`]
+    /// is crate-private.
     struct Counting;
 
     thread_local! {
@@ -212,9 +227,11 @@ mod tests {
         keys: usize,
         inked: usize,
         unhinted: usize,
+        pixel: usize,
         slanted: usize,
         binned: usize,
         color: usize,
+        variable: usize,
     }
 
     /// Every key of `texts` shaped in `styles` at `sizes` and `scales`,
@@ -239,9 +256,10 @@ mod tests {
                         let fonts = engine.raster_fonts();
                         for run in shaped.glyph_runs() {
                             for (key, _) in run.located() {
-                                let mut unhinted = key.cache_key();
+                                let (mut unhinted, mut pixel) = (key.cache_key(), key.cache_key());
                                 unhinted.flags |= CacheKeyFlags::DISABLE_HINTING;
-                                for key in [key, GlyphKey::new(unhinted)] {
+                                pixel.flags |= CacheKeyFlags::PIXEL_FONT;
+                                for key in [key, GlyphKey::new(unhinted), GlyphKey::new(pixel)] {
                                     if !done.insert(key) {
                                         continue;
                                     }
@@ -254,11 +272,15 @@ mod tests {
                                     seen.inked += usize::from(ours.is_some());
                                     seen.unhinted +=
                                         usize::from(flags.contains(CacheKeyFlags::DISABLE_HINTING));
+                                    seen.pixel +=
+                                        usize::from(flags.contains(CacheKeyFlags::PIXEL_FONT));
                                     seen.slanted +=
                                         usize::from(flags.contains(CacheKeyFlags::FAKE_ITALIC));
                                     seen.binned +=
                                         usize::from(key.cache_key().x_bin.as_float() != 0.0);
                                     seen.color += usize::from(ours.is_some() && image.is_color());
+                                    seen.variable +=
+                                        usize::from(font.as_swash().variations().next().is_some());
                                 }
                             }
                         }
@@ -296,7 +318,11 @@ mod tests {
         );
         assert!(seen.keys > 10_000, "anchor: {} keys", seen.keys);
         assert!(seen.inked * 10 > seen.keys * 9, "anchor: most keys ink");
-        assert!(seen.unhinted * 2 == seen.keys, "half the keys unhinted");
+        assert!(
+            seen.unhinted * 3 == seen.keys,
+            "a third of the keys unhinted"
+        );
+        assert!(seen.pixel * 3 == seen.keys, "a third drawn as a pixel font");
         assert!(
             seen.slanted > 1_000,
             "anchor: synthesized italic ({})",
@@ -336,14 +362,17 @@ mod tests {
     }
 
     /// System faces: Helvetica Bold (whose `head` box its `Ǻ` passes by
-    /// 0.2 em, 16 px at 80 px), the system UI face, Menlo, and Apple Color
-    /// Emoji (bitmaps: the box is drawn).
+    /// 0.2 em, 16 px at 80 px), the system UI face (variable, instanced
+    /// bold), Menlo, and Apple Color Emoji (bitmaps: the box is drawn).
+    /// No face here has colour outlines (`COLR`), so that half of
+    /// [`GlyphRasterizer::ink_box`]'s colour test has no case.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_key_s_box_is_the_box_it_rasters_into_in_system_faces() {
         let library = FontLibrary::builder()
             .system_fonts(crate::SystemFonts::Curated)
             .app_family("Helvetica")
+            .app_family("System Font")
             .app_family("Menlo")
             .app_family("Apple Color Emoji")
             .build();
@@ -352,14 +381,17 @@ mod tests {
         let styles = [
             base.font_family("Helvetica"),
             base.font_family("Helvetica").weight(FontWeight::Bold),
+            base.font_family("System Font").weight(FontWeight::Bold),
             base.font_family("Menlo"),
             base.font_family("Apple Color Emoji"),
         ];
         for style in &styles {
-            let family = style.shape.family.expect("a family");
-            assert!(
-                engine.missing_families().all(|missing| missing != family),
-                "{family:?} is installed"
+            let id = engine.style(style);
+            assert_eq!(
+                engine.family_status(id),
+                crate::FamilyStatus::Installed,
+                "{:?}",
+                style.shape.family
             );
         }
         let mut texts = inky();
@@ -376,6 +408,11 @@ mod tests {
         assert!(seen.keys > 2_000, "anchor: {} keys", seen.keys);
         assert!(seen.color > 0, "anchor: colour glyphs ({})", seen.color);
         assert!(seen.color * 10 < seen.inked, "most glyphs are coverage");
+        assert!(
+            seen.variable > 0,
+            "anchor: a variable face ({})",
+            seen.variable
+        );
 
         // Helvetica Bold's `Ǻ` at 80 px rises far above its `A`.
         let bold = base
@@ -522,7 +559,6 @@ mod tests {
         let library = three_faces();
         let mut engine = TextEngine::new(&library);
         let style = TextStyle::default().font_size(13.0);
-        let fonts = engine.raster_fonts();
         let mut small = GlyphBounds::with_capacity(5);
         for text in ["abcdefghij", "klmnopqrst", "abcdefghij"] {
             let shaped = engine.shape_style(text, &style, None, 1.0).clone();
@@ -532,11 +568,36 @@ mod tests {
         }
         assert!(small.clears >= 5, "anchor: {} clears", small.clears);
         assert_eq!(small.measured, 30, "the third text is measured again");
-        drop(fonts);
     }
 
-    /// What a miss costs: measuring a key, against drawing it, and what
-    /// a held key costs. Timed, so ignored by default; run in release:
+    /// The median of `runs`.
+    fn median(mut runs: Vec<f64>) -> f64 {
+        runs.sort_by(f64::total_cmp);
+        runs[runs.len() / 2]
+    }
+
+    /// Nanoseconds a key to measure `keys` in order, the median of nine
+    /// passes, each with a fresh rasterizer.
+    fn measure_ns(keys: &[GlyphKey], fonts: &crate::RasterFonts) -> f64 {
+        use std::time::Instant;
+        median(
+            (0..9)
+                .map(|_| {
+                    let mut measure = GlyphRasterizer::new();
+                    let start = Instant::now();
+                    for &key in keys {
+                        std::hint::black_box(measure.ink_box(fonts.for_key(key).unwrap(), key));
+                    }
+                    start.elapsed().as_nanos() as f64 / keys.len() as f64
+                })
+                .collect(),
+        )
+    }
+
+    /// What a miss costs: measuring a key (grouped by face and size, and
+    /// taking each next key from another of 24 faces and sizes, past the
+    /// 8 swash keeps hinting set up for), drawing it, a held key, and on
+    /// macOS a colour glyph. Timed, so ignored by default; run in release:
     /// `cargo test --release -p kui-text --lib what_a_miss_costs -- --ignored --nocapture`.
     #[test]
     #[ignore = "timed"]
@@ -544,9 +605,11 @@ mod tests {
         use std::time::Instant;
         let library = three_faces();
         let mut engine = TextEngine::new(&library);
-        let mut keys = Vec::new();
+        let mut groups: Vec<Vec<GlyphKey>> = Vec::new();
         let mut made = Vec::new();
-        for size in [9.0, 13.0, 24.0, 80.0] {
+        for size in [
+            9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 16.0, 18.0, 21.0, 24.0, 40.0, 80.0,
+        ] {
             for style in [
                 TextStyle::default(),
                 TextStyle::default().font_family("IBM Plex Sans"),
@@ -554,51 +617,100 @@ mod tests {
                 let shaped = engine
                     .shape_style(&inky()[2], &style.font_size(size), None, 1.0)
                     .clone();
-                keys.extend(shaped.glyph_runs()[0].located().map(|(key, _)| key));
+                groups.push(
+                    shaped.glyph_runs()[0]
+                        .located()
+                        .map(|(key, _)| key)
+                        .collect(),
+                );
                 made.push(shaped);
             }
         }
         let fonts = engine.raster_fonts();
-        let per_key = |time: std::time::Duration| time.as_nanos() as f64 / keys.len() as f64;
-        let median = |mut runs: Vec<f64>| {
-            runs.sort_by(f64::total_cmp);
-            runs[runs.len() / 2]
-        };
-        let (mut measured, mut drawn, mut held) = (Vec::new(), Vec::new(), Vec::new());
-        for _ in 0..9 {
-            let mut measure = GlyphRasterizer::new();
-            let start = Instant::now();
-            for &key in &keys {
-                std::hint::black_box(measure.ink_box(fonts.for_key(key).unwrap(), key));
-            }
-            measured.push(per_key(start.elapsed()));
-            let mut draw = GlyphRasterizer::new();
-            let mut image = RasterImage::new();
-            let start = Instant::now();
-            for &key in &keys {
-                std::hint::black_box(draw.rasterize_key(
-                    fonts.for_key(key).unwrap(),
-                    key,
-                    &mut image,
-                ));
-            }
-            drawn.push(per_key(start.elapsed()));
-            let mut bounds = GlyphBounds::new();
-            for shaped in &made {
-                bounds.ink_of(shaped, &fonts.0);
-            }
-            let start = Instant::now();
-            for shaped in &made {
-                std::hint::black_box(bounds.ink_of(shaped, &fonts.0));
-            }
-            held.push(per_key(start.elapsed()));
+        let grouped: Vec<GlyphKey> = groups.concat();
+        let longest = groups.iter().map(Vec::len).max().unwrap();
+        let interleaved: Vec<GlyphKey> = (0..longest)
+            .flat_map(|at| {
+                groups
+                    .iter()
+                    .filter_map(move |group| group.get(at).copied())
+            })
+            .collect();
+        let before = allocations();
+        let mut warm = GlyphRasterizer::new();
+        for &key in &interleaved {
+            warm.ink_box(fonts.for_key(key).unwrap(), key);
         }
-        eprintln!(
-            "{} keys (9, 13, 24, 80 px; Tuffy, Plex; ASCII): measure {:.0} ns a key, draw {:.0} ns a key, held {:.1} ns a glyph",
-            keys.len(),
-            median(measured),
-            median(drawn),
-            median(held)
+        let interleaved_allocations = allocations() - before;
+        let drawn = median(
+            (0..9)
+                .map(|_| {
+                    let mut draw = GlyphRasterizer::new();
+                    let mut image = RasterImage::new();
+                    let start = Instant::now();
+                    for &key in &grouped {
+                        let font = fonts.for_key(key).unwrap();
+                        std::hint::black_box(draw.rasterize_key(font, key, &mut image));
+                    }
+                    start.elapsed().as_nanos() as f64 / grouped.len() as f64
+                })
+                .collect(),
         );
+        let held = median(
+            (0..9)
+                .map(|_| {
+                    let mut bounds = GlyphBounds::new();
+                    for shaped in &made {
+                        bounds.ink_of(shaped, &fonts.0);
+                    }
+                    let start = Instant::now();
+                    for shaped in &made {
+                        std::hint::black_box(bounds.ink_of(shaped, &fonts.0));
+                    }
+                    start.elapsed().as_nanos() as f64 / grouped.len() as f64
+                })
+                .collect(),
+        );
+        eprintln!(
+            "{} keys (Tuffy and Plex at 12 sizes, ASCII): measure {:.0} ns a key grouped, \
+             {:.0} ns interleaved ({interleaved_allocations} allocations); draw {:.0} ns; \
+             held {:.1} ns a glyph",
+            grouped.len(),
+            measure_ns(&grouped, &fonts),
+            measure_ns(&interleaved, &fonts),
+            drawn,
+            held
+        );
+        #[cfg(target_os = "macos")]
+        {
+            let library = FontLibrary::builder()
+                .system_fonts(crate::SystemFonts::Curated)
+                .app_family("Apple Color Emoji")
+                .build();
+            let mut engine = TextEngine::new(&library);
+            for (size, scale) in [
+                (13.0, 1.0),
+                (13.0, 2.0),
+                (24.0, 1.0),
+                (80.0, 1.0),
+                (80.0, 2.0),
+            ] {
+                let style = TextStyle::default()
+                    .font_family("Apple Color Emoji")
+                    .font_size(size);
+                let shaped = engine
+                    .shape_style("📈😀🔔🚀💹", &style, None, scale)
+                    .clone();
+                let keys: Vec<_> = shaped.glyph_runs()[0]
+                    .located()
+                    .map(|(key, _)| key)
+                    .collect();
+                let fonts = engine.raster_fonts();
+                eprintln!(
+                    "colour glyphs at {size} px x {scale}: {:.0} ns a key",
+                    measure_ns(&keys, &fonts)
+                );
+            }
+        }
     }
 }
