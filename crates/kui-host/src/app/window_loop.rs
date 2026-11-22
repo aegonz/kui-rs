@@ -72,8 +72,9 @@
 //! straight after its eighth present call). A full-screen window holds
 //! three on every display, with no drop (F-166). The pacer's work
 //! estimate is the p95 of each frame's start to its readiness for the
-//! present call (after the submit and the GPU sentinel,
-//! [`Presentation::ready`]); it includes the acquire's
+//! present call (after the submit and the GPU sentinel's commit,
+//! [`Presentation::ready`]; the sentinels' reads come after the present
+//! call); it includes the acquire's
 //! wait for a drawable, which starting earlier cannot shorten when a
 //! refresh frees the drawable. A sample above 4 times the window's median
 //! that arrives alone is left out (`WorkEstimate`). Cost per frame over
@@ -2418,9 +2419,9 @@ mod tests {
     }
 
     /// The pacer's work estimate is each frame's start to its readiness for
-    /// the present call: after the submit and the GPU sentinel, where the
-    /// hold starts. Here the frames take no time to the submit and the
-    /// sentinel 0.3 ms, so the estimate leaves its seed for 0.3 ms.
+    /// the present call: after the submit and the GPU sentinel's commit,
+    /// where the hold starts. Here the frames take no time to the submit
+    /// and the commit 0.3 ms, so the estimate leaves its seed for 0.3 ms.
     #[test]
     fn the_work_estimate_ends_where_the_hold_starts() {
         let mut rig = Rig::paced(DELL);

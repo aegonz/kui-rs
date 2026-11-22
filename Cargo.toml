@@ -140,8 +140,9 @@ clap = { version = "4", features = ["derive", "env"] }
 criterion = "0.8"
 
 # wgpu-core 30.0.2 with upstream's Device::maintain poll-race fix (gfx-rs/wgpu
-# PR 9958), which no 30.0.x release carries. vendor/wgpu-core/KUI-PATCH.md
-# says what changed and when to delete this entry and the copy.
+# PR 9958), which no 30.0.x release carries, and KUI's frame-end capture
+# (F-249, kui-host's `wgpu-frame-end`). vendor/wgpu-core/KUI-PATCH.md says
+# what changed and when to delete this entry and the copy.
 [patch.crates-io]
 wgpu-core = { path = "vendor/wgpu-core" }
 

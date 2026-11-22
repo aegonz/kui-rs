@@ -1,0 +1,1083 @@
+//! Each [`GpuEndSource`] against the stand-in frames' own GPU ends, and the
+//! probe that times them (F-249).
+//!
+//! The raw stand-in frame ([`super::stand_in`]: [`PASSES`] clear passes on
+//! a 16 MiB target, encoded by hand into wgpu's own command buffer) gives
+//! the truth: that buffer's `GPUEndTime`. The tests here check, headless and
+//! on the GPU's clock only, so that CPU load cannot break them:
+//!
+//! - a pre-encoded sentinel, encoded before its frame's buffer exists and
+//!   committed after its submit, still copies the word the frame wrote last
+//!   and never ends first, also when held for half a second; a pre-encoded
+//!   copy of a buffer the frame does not write runs while the frame does,
+//!   and one enqueued when it is encoded copies the word before the frame
+//!   writes it (the controls);
+//! - the frame end that KUI's wgpu-core patch hands over is the raw
+//!   frame's own buffer, and, for a frame drawn through the wgpu API that
+//!   ends with a copy (as a surface frame does), the buffer that copy was
+//!   recorded in: never a pass's, the submit's transit buffer, or an empty
+//!   command buffer submitted after it;
+//! - no source allocates on KUI's side in a steady frame.
+//!
+//! [`probe_gpu_end_arms`] times each source's part of a paced frame (an
+//! ignored test, run quiet; see its docs).
+
+use std::fmt::Write as _;
+use std::time::{Duration, Instant};
+
+use objc2_06::Message;
+use objc2_06::rc::autoreleasepool;
+use objc2_06::runtime::ProtocolObject;
+use objc2_metal_03::{
+    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
+    MTLCommandQueue, MTLDevice, MTLTexture,
+};
+
+use super::super::metal::LegacySplit;
+#[cfg(feature = "wgpu-frame-end")]
+use super::PASSES;
+use super::stand_in::{
+    CONTROL_EARLY, Mtl, SyncDraw, WAIT, encode_frame, shared_word, target, times, wait_completed,
+    write_word,
+};
+use super::{GpuCompletion, GpuEndSource, IN_FLIGHT, METAL_DEVICE, metal_device};
+
+/// Frames per arm in the tests.
+const FRAMES: usize = 40;
+
+/// One headless run's device, queue, their raw Metal parts, the stand-in's
+/// target, the ring and (with a sync word) the raw draw that writes it.
+struct Rig {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    raw_device: Mtl<dyn MTLDevice>,
+    raw_queue: Mtl<dyn MTLCommandQueue>,
+    _texture: wgpu::Texture,
+    raw_target: Mtl<dyn MTLTexture>,
+    ring: GpuCompletion,
+    /// The ring's word as wgpu sees it, for a wgpu-API frame to write.
+    #[cfg_attr(not(feature = "wgpu-frame-end"), allow(dead_code))]
+    word: Option<wgpu::Buffer>,
+    /// The raw frame's draw that writes the ring's word.
+    draw: Option<SyncDraw>,
+}
+
+impl Rig {
+    /// A ring reading `source`, with a sync word when `sync`; `None`
+    /// without a Metal device.
+    fn new(source: GpuEndSource, sync: bool) -> Option<Self> {
+        let (device, queue) = match metal_device() {
+            Ok(pair) => pair,
+            Err(reason) => {
+                eprintln!("gpu_completion F-249 test skipped: {reason}");
+                return None;
+            }
+        };
+        // SAFETY: the raw device, queue and texture are only retained and
+        // used to make buffers and a pipeline and to encode and commit
+        // work; none is destroyed.
+        let raw_device = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }
+            .map(|hal| hal.raw_device().clone())
+            .expect("a Metal device");
+        // SAFETY: as above.
+        let raw_queue = unsafe { queue.as_hal::<wgpu::hal::api::Metal>() }
+            .map(|hal| hal.as_raw().retain())
+            .expect("a Metal queue");
+        let texture = target(&device);
+        // SAFETY: as above.
+        let raw_target = unsafe { texture.as_hal::<wgpu::hal::api::Metal>() }
+            .map(|hal| hal.raw_handle().retain())
+            .expect("a Metal texture");
+        let mut ring = GpuCompletion::new(&queue);
+        let (word, draw) = if sync {
+            let word = ring
+                .sync_word(&device)
+                .expect("a Metal device makes a word");
+            let raw = ring.sync_word_raw().expect("the ring's word").retain();
+            (Some(word), Some(SyncDraw::new(&raw_device, raw)))
+        } else {
+            (None, None)
+        };
+        ring.set_source(source);
+        Some(Self {
+            device,
+            queue,
+            raw_device,
+            raw_queue,
+            _texture: texture,
+            raw_target,
+            ring,
+            word,
+            draw,
+        })
+    }
+
+    /// Zero the word and the ring's copy of it, with nothing in flight.
+    fn reset_word(&self) {
+        if let Some(draw) = &self.draw {
+            write_word(&draw.word, 0);
+        }
+        self.ring.clear_copied_word();
+    }
+
+    /// One raw stand-in frame in a wgpu encoder: its command buffer for the
+    /// submit, and the raw Metal buffer it encodes into. With a sync word
+    /// and `writes`, the last pass writes `value` to it.
+    fn frame(&self, value: u32, writes: bool) -> (wgpu::CommandBuffer, Mtl<dyn MTLCommandBuffer>) {
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("gpu_end_stand_in_frame"),
+            });
+        // SAFETY: the raw encoder only records render passes on the target
+        // this rig owns, and a draw writing the ring's word; nothing is
+        // destroyed, and nothing else encodes on this encoder.
+        let buffer = unsafe {
+            encoder.as_hal_mut::<wgpu::hal::api::Metal, _, _>(|hal| {
+                let buffer = hal
+                    .and_then(|hal| hal.raw_command_buffer())
+                    .expect("an open Metal encoder")
+                    .retain();
+                encode_frame(
+                    &buffer,
+                    &self.raw_target,
+                    self.draw
+                        .as_ref()
+                        .filter(|_| writes)
+                        .map(|draw| (draw, value)),
+                );
+                buffer
+            })
+        };
+        (encoder.finish(), buffer)
+    }
+
+    /// Wait until every buffer the ring holds in flight has finished.
+    fn settle(&self) {
+        let deadline = Instant::now() + WAIT;
+        while !self.ring.settled() {
+            assert!(Instant::now() < deadline, "the ring's buffers complete");
+            std::thread::yield_now();
+        }
+    }
+
+    /// The newest in-flight buffer's GPU start and end, once settled.
+    fn newest_times(&self) -> (u64, u64) {
+        self.ring
+            .times_in_flight()
+            .last()
+            .copied()
+            .flatten()
+            .expect("this frame's end is in flight and completed")
+    }
+
+    fn finish(&self) {
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(WAIT),
+            })
+            .expect("the frames complete");
+    }
+}
+
+/// Encode a 4-byte copy from `from` to `to` on `queue`, uncommitted; with
+/// `enqueue`, enqueued at once (the control that must fail).
+fn encode_copy(
+    queue: &ProtocolObject<dyn MTLCommandQueue>,
+    from: &ProtocolObject<dyn MTLBuffer>,
+    to: &ProtocolObject<dyn MTLBuffer>,
+    enqueue: bool,
+) -> Mtl<dyn MTLCommandBuffer> {
+    autoreleasepool(|_| {
+        let buffer = queue.commandBuffer().expect("a command buffer");
+        let blit = buffer.blitCommandEncoder().expect("a blit encoder");
+        // SAFETY: both buffers are 4 bytes and outlive the run.
+        unsafe {
+            blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(from, 0, to, 0, 4);
+        }
+        blit.endEncoding();
+        if enqueue {
+            buffer.enqueue();
+        }
+        buffer
+    })
+}
+
+fn read_word(buffer: &ProtocolObject<dyn MTLBuffer>) -> u32 {
+    // SAFETY: a shared 4-byte buffer, read after the GPU work that used it
+    // completed.
+    unsafe { buffer.contents().cast::<u32>().read_volatile() }
+}
+
+/// Gate 1's reading of one pre-encoded frame.
+#[derive(Clone, Copy, Debug)]
+struct PreEncoded {
+    /// The held sentinel's status just before the frame's submit.
+    held_before_submit: Option<MTLCommandBufferStatus>,
+    /// After the commit (taken from the slot) and after the present-call
+    /// half (the next one encoded).
+    held_after_commit: Option<MTLCommandBufferStatus>,
+    held_after_call: Option<MTLCommandBufferStatus>,
+    /// Buffers in flight after the present-call half.
+    in_flight_after_call: usize,
+    /// The frame's value and the one the sentinel copied.
+    word: (u32, u32),
+    /// Sentinel end minus frame end, and sentinel start minus frame end, ns.
+    margin_ns: i64,
+    start_after_ns: i64,
+    /// The commit, ns.
+    commit_ns: u64,
+}
+
+/// [`GpuEndSource::PreEncodedSentinel`] with the sync word over `frames`
+/// raw frames, each sentinel held at least `held_for` before its commit.
+fn pre_encoded_run(frames: usize, held_for: Duration) -> Option<Vec<PreEncoded>> {
+    let mut rig = Rig::new(GpuEndSource::PreEncodedSentinel, true)?;
+    let mut readings = Vec::with_capacity(frames);
+    for frame in 0..frames {
+        let value = u32::try_from(frame).expect("a few frames") + 1;
+        // The held sentinel was encoded at the last frame's present call (or
+        // when the source was set): before this frame's buffer and before
+        // the word is zeroed.
+        std::thread::sleep(held_for);
+        rig.reset_word();
+        let (commands, frame_buffer) = rig.frame(value, true);
+        let held_before_submit = rig.ring.held_status();
+        rig.queue.submit(std::iter::once(commands));
+        let submitted = GpuCompletion::submit_returned();
+        let commit_at = Instant::now();
+        rig.ring.commit_after_submit(Some(frame as u64), submitted);
+        let commit_ns = commit_at.elapsed().as_nanos() as u64;
+        let held_after_commit = rig.ring.held_status();
+        let _ = rig.ring.after_present_call();
+        let held_after_call = rig.ring.held_status();
+        let in_flight_after_call = rig.ring.in_flight();
+        wait_completed(&frame_buffer);
+        rig.settle();
+        let truth = times(&frame_buffer);
+        let sentinel = rig.newest_times();
+        readings.push(PreEncoded {
+            held_before_submit,
+            held_after_commit,
+            held_after_call,
+            in_flight_after_call,
+            word: (
+                value,
+                rig.ring.copied_word().expect("the ring copies its word"),
+            ),
+            margin_ns: sentinel.1 as i64 - truth.1 as i64,
+            start_after_ns: sentinel.0 as i64 - truth.1 as i64,
+            commit_ns,
+        });
+    }
+    rig.finish();
+    Some(readings)
+}
+
+/// Gate 1's controls, each a test-made copy encoded where the held
+/// sentinel is (before the frame's buffer exists) and committed after the
+/// frame's submit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Control {
+    /// A copy of a buffer the frame does not write: it must run while the
+    /// frame does.
+    UnrelatedCopy,
+    /// A copy of the word, enqueued when it is encoded: it then runs before
+    /// the frame and must carry the zeroed word.
+    EnqueuedEarly,
+}
+
+/// Per frame: whether the control ended before the frame, and (the frame's
+/// value, the word the control copied).
+fn control_run(control: Control) -> Option<Vec<(bool, (u32, u32))>> {
+    let rig = Rig::new(GpuEndSource::Sentinel, true)?;
+    let unrelated = shared_word(&rig.raw_device);
+    let to = shared_word(&rig.raw_device);
+    let word = rig.ring.sync_word_raw().expect("the ring's word").retain();
+    let (from, enqueue) = match control {
+        Control::UnrelatedCopy => (unrelated, false),
+        Control::EnqueuedEarly => (word, true),
+    };
+    let mut next = Some(encode_copy(&rig.raw_queue, &from, &to, enqueue));
+    let mut readings = Vec::with_capacity(FRAMES);
+    for frame in 0..FRAMES {
+        let value = u32::try_from(frame).expect("a few frames") + 1;
+        rig.reset_word();
+        write_word(&to, 0);
+        let (commands, frame_buffer) = rig.frame(value, true);
+        rig.queue.submit(std::iter::once(commands));
+        let copy = next.take().expect("built at the last frame's end");
+        autoreleasepool(|_| copy.commit());
+        wait_completed(&frame_buffer);
+        wait_completed(&copy);
+        readings.push((
+            times(&copy).1 < times(&frame_buffer).1,
+            (value, read_word(&to)),
+        ));
+        // The next frame's, built now; none after the last frame, so that no
+        // enqueued buffer is left uncommitted on the queue.
+        if frame + 1 < FRAMES {
+            next = Some(encode_copy(&rig.raw_queue, &from, &to, enqueue));
+        }
+    }
+    rig.finish();
+    Some(readings)
+}
+
+/// F-249 Gate 1, headless: a sync-word sentinel encoded before its frame's
+/// buffer exists and committed after the frame's submit, never enqueued
+/// first, still waits for the frame's write. Metal runs a queue's buffers
+/// in the order they are enqueued, which `commit` does, and resolves the
+/// word's tracked hazard in that order, whenever a buffer was made. On
+/// every frame the held sentinel is `NotEnqueued` up to the submit, the
+/// commit takes it from the slot, the present-call half encodes the next
+/// one, and the copy carries the frame's own value (the word is zeroed
+/// before each frame) and never ends before the frame; so also for a
+/// sentinel held half a second. Two controls show the check can fail: a
+/// pre-encoded copy of a buffer the frame does not write ends before the
+/// frame, and a pre-encoded copy of the word enqueued when it is encoded
+/// copies it before the frame writes it, on every frame.
+#[test]
+fn a_pre_encoded_sync_word_sentinel_waits_for_its_frames_last_pass() {
+    const HELD_FRAMES: usize = 5;
+    const HELD_FOR: Duration = Duration::from_millis(500);
+
+    let _device_lock = METAL_DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (Some(pre), Some(held), Some(unrelated), Some(enqueued)) = (
+        pre_encoded_run(FRAMES, Duration::ZERO),
+        pre_encoded_run(HELD_FRAMES, HELD_FOR),
+        control_run(Control::UnrelatedCopy),
+        control_run(Control::EnqueuedEarly),
+    ) else {
+        return;
+    };
+    for (name, run) in [("pre-encoded", &pre), ("held 500 ms", &held)] {
+        let mut starts: Vec<i64> = run.iter().map(|reading| reading.start_after_ns).collect();
+        starts.sort_unstable();
+        let mut commits: Vec<u64> = run.iter().map(|reading| reading.commit_ns).collect();
+        commits.sort_unstable();
+        eprintln!(
+            "gpu_completion F-249 gate 1 {name}: sentinel start − frame end ns min {} p50 {} \
+             max {}; commit ns p50 {} p95 {} max {}",
+            starts[0],
+            starts[starts.len() / 2],
+            starts[starts.len() - 1],
+            commits[commits.len() / 2],
+            commits[(commits.len() * 95).div_ceil(100) - 1],
+            commits[commits.len() - 1],
+        );
+        for (frame, reading) in run.iter().enumerate() {
+            assert_eq!(
+                reading.held_before_submit,
+                Some(MTLCommandBufferStatus::NotEnqueued),
+                "{name} frame {frame}: the held sentinel is never enqueued before the commit"
+            );
+            assert_eq!(
+                reading.held_after_commit, None,
+                "{name} frame {frame}: the commit takes the held sentinel"
+            );
+            assert_eq!(
+                reading.held_after_call,
+                Some(MTLCommandBufferStatus::NotEnqueued),
+                "{name} frame {frame}: the present-call half holds the next one, unenqueued"
+            );
+            assert_eq!(
+                reading.in_flight_after_call, 1,
+                "{name} frame {frame}: the last frame's sentinel was read, this frame's is in flight"
+            );
+        }
+        let words: Vec<(u32, u32)> = run.iter().map(|reading| reading.word).collect();
+        assert!(
+            words.iter().all(|(written, copied)| written == copied),
+            "{name}: each sentinel copies its own frame's word (written, copied): {words:?}"
+        );
+        let early: Vec<usize> = (0..run.len())
+            .filter(|&frame| run[frame].margin_ns < 0)
+            .collect();
+        assert!(
+            early.is_empty(),
+            "{name}: the sentinel ended before its frame on frames {early:?}: {run:?}"
+        );
+    }
+    let unrelated_early = unrelated.iter().filter(|(early, _)| *early).count();
+    eprintln!(
+        "gpu_completion F-249 gate 1 controls: unrelated copy early {unrelated_early}/{FRAMES}; \
+         enqueued-early words {:?}",
+        enqueued.iter().map(|(_, word)| *word).collect::<Vec<_>>()
+    );
+    assert!(
+        unrelated_early >= CONTROL_EARLY,
+        "the pre-encoded unrelated copy ended before its frame on only {unrelated_early} of \
+         {FRAMES} frames (it must on {CONTROL_EARLY}): the stand-in frame is too short to show \
+         an overlap"
+    );
+    let right = enqueued
+        .iter()
+        .filter(|(_, (written, copied))| written == copied)
+        .count();
+    assert_eq!(
+        right, 0,
+        "a copy enqueued when it is encoded must run before its frame and copy the zeroed word, \
+         on every frame; {right} of {FRAMES} carried the frame's word"
+    );
+}
+
+/// F-249, headless: the end KUI's wgpu-core patch hands over is the raw
+/// stand-in frame's own command buffer (the same object), so its end is
+/// the frame's by definition, on every frame; and the ring reports it as a
+/// fresh cost from the next frame on.
+#[cfg(feature = "wgpu-frame-end")]
+#[test]
+fn the_frame_end_is_the_raw_frames_own_command_buffer() {
+    use super::GpuCostSample;
+
+    let _device_lock = METAL_DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(mut rig) = Rig::new(GpuEndSource::FrameEnd, false) else {
+        return;
+    };
+    let mut same = Vec::with_capacity(FRAMES);
+    let mut margins = Vec::with_capacity(FRAMES);
+    let mut costs = Vec::with_capacity(FRAMES);
+    for frame in 0..FRAMES {
+        let (commands, frame_buffer) = rig.frame(0, false);
+        rig.ring.before_submit();
+        rig.queue.submit(std::iter::once(commands));
+        rig.ring
+            .commit_after_submit(Some(frame as u64), GpuCompletion::submit_returned());
+        costs.push(rig.ring.after_present_call());
+        same.push(rig.ring.newest_is(&frame_buffer));
+        wait_completed(&frame_buffer);
+        rig.settle();
+        margins.push(rig.newest_times().1 as i64 - times(&frame_buffer).1 as i64);
+    }
+    rig.finish();
+    let other: Vec<usize> = (0..FRAMES).filter(|&frame| !same[frame]).collect();
+    assert!(
+        other.is_empty(),
+        "the ring's end is not the frame's own command buffer on frames {other:?}"
+    );
+    assert!(
+        margins.iter().all(|margin| *margin == 0),
+        "end − frame end ns: {margins:?}"
+    );
+    assert_eq!(costs[0], GpuCostSample::Unmeasured);
+    assert!(
+        costs[1..]
+            .iter()
+            .all(|cost| matches!(cost, GpuCostSample::Fresh(_))),
+        "each later frame reports the last one's cost: {costs:?}"
+    );
+}
+
+/// Without the patched wgpu-core (feature `wgpu-frame-end` off), a
+/// [`GpuEndSource::FrameEnd`] ring commits a sentinel per frame instead.
+#[cfg(not(feature = "wgpu-frame-end"))]
+#[test]
+fn without_the_patch_a_frame_end_ring_commits_sentinels() {
+    let _device_lock = METAL_DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(mut rig) = Rig::new(GpuEndSource::FrameEnd, false) else {
+        return;
+    };
+    let (commands, frame_buffer) = rig.frame(0, false);
+    rig.ring.before_submit();
+    rig.queue.submit(std::iter::once(commands));
+    rig.ring
+        .commit_after_submit(Some(0), GpuCompletion::submit_returned());
+    assert_eq!(rig.ring.in_flight(), 1, "a sentinel");
+    assert!(!rig.ring.newest_is(&frame_buffer), "not the frame's buffer");
+    wait_completed(&frame_buffer);
+    rig.settle();
+    rig.finish();
+}
+
+/// A frame drawn through the wgpu API as a surface frame is: [`PASSES`]
+/// clear passes on a 16 MiB target, then, after the last pass, a copy onto
+/// a second texture (the drawable's stand-in) and right after it, in the
+/// same encoder, a 4-byte copy of the frame's value into the ring's word.
+#[cfg(feature = "wgpu-frame-end")]
+struct WgpuFrame {
+    heavy: wgpu::Texture,
+    heavy_view: wgpu::TextureView,
+    drawable: wgpu::Texture,
+    value: wgpu::Buffer,
+}
+
+#[cfg(feature = "wgpu-frame-end")]
+impl WgpuFrame {
+    /// The encoder's label: the buffer the copies are recorded in.
+    const LABEL: &str = "gpu_end_wgpu_frame";
+
+    fn new(device: &wgpu::Device) -> Self {
+        let texture = |label, usage| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: 2048,
+                    height: 2048,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Bgra8Unorm,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let heavy = texture(
+            "gpu_end_heavy",
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        let heavy_view = heavy.create_view(&wgpu::TextureViewDescriptor::default());
+        let drawable = texture("gpu_end_drawable", wgpu::TextureUsages::COPY_DST);
+        let value = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gpu_end_value"),
+            size: 4,
+            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            heavy,
+            heavy_view,
+            drawable,
+            value,
+        }
+    }
+
+    /// The frame writing `word`, and an empty command buffer submitted
+    /// after it (as wgpu-core adds an empty present barrier after a
+    /// drawable's frame).
+    fn encode(&self, device: &wgpu::Device, word: &wgpu::Buffer) -> [wgpu::CommandBuffer; 2] {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some(Self::LABEL),
+        });
+        for pass in 0..PASSES {
+            let shade = pass as f64 / PASSES as f64;
+            drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("gpu_end_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.heavy_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: shade,
+                            g: shade,
+                            b: shade,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            }));
+        }
+        encoder.copy_texture_to_texture(
+            self.heavy.as_image_copy(),
+            self.drawable.as_image_copy(),
+            self.heavy.size(),
+        );
+        encoder.copy_buffer_to_buffer(&self.value, 0, word, 0, 4);
+        let empty = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("gpu_end_empty"),
+        });
+        [encoder.finish(), empty.finish()]
+    }
+}
+
+/// F-249, headless: for a frame drawn through the wgpu API that ends with
+/// a copy, the end KUI's wgpu-core patch hands over is the buffer that copy
+/// was recorded in, labelled with the frame's encoder: not one of its
+/// passes' buffers, the submit's transit buffer, or the empty command
+/// buffer submitted after the frame (whose transit buffer is the submit's
+/// last, which wgpu-hal relabels "(wgpu internal) Signal"). A sync-word copy
+/// committed after the submit is the independent bound: it carries the
+/// value the frame copied into the word right after its drawable copy
+/// (Metal orders the word's write before the copy's read), and the frame
+/// end comes no later than that copy's end.
+#[cfg(feature = "wgpu-frame-end")]
+#[test]
+fn the_frame_end_is_the_last_buffer_a_wgpu_frame_recorded() {
+    let _device_lock = METAL_DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(mut rig) = Rig::new(GpuEndSource::FrameEnd, true) else {
+        return;
+    };
+    let frame = WgpuFrame::new(&rig.device);
+    let word = rig.word.clone().expect("the ring's word");
+    let raw_word = rig.ring.sync_word_raw().expect("the ring's word").retain();
+    let to = shared_word(&rig.raw_device);
+    let mut labels = Vec::with_capacity(FRAMES);
+    let mut words = Vec::with_capacity(FRAMES);
+    let mut after_copy = Vec::with_capacity(FRAMES);
+    for index in 0..FRAMES {
+        let value = u32::try_from(index).expect("a few frames") + 1;
+        rig.reset_word();
+        write_word(&to, 0);
+        rig.queue
+            .write_buffer(&frame.value, 0, &value.to_le_bytes());
+        let commands = frame.encode(&rig.device, &word);
+        rig.ring.before_submit();
+        rig.queue.submit(commands);
+        rig.ring
+            .commit_after_submit(Some(index as u64), GpuCompletion::submit_returned());
+        let copy = encode_copy(&rig.raw_queue, &raw_word, &to, false);
+        autoreleasepool(|_| copy.commit());
+        let _ = rig.ring.after_present_call();
+        labels.push(rig.ring.newest_label());
+        wait_completed(&copy);
+        rig.finish();
+        rig.settle();
+        words.push((value, read_word(&to)));
+        after_copy.push(times(&copy).1 as i64 - rig.newest_times().1 as i64);
+    }
+    eprintln!("gpu_completion F-249 wgpu frame: copy end − frame end ns {after_copy:?}");
+    let wrong: Vec<(usize, &Option<String>)> = labels
+        .iter()
+        .enumerate()
+        .filter(|(_, label)| label.as_deref() != Some(WgpuFrame::LABEL))
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "the frame end is not the buffer of the frame's last copy, labelled {:?}: {wrong:?}",
+        WgpuFrame::LABEL
+    );
+    assert!(
+        words.iter().all(|(written, copied)| written == copied),
+        "the sync-word copy carries each frame's value (written, copied): {words:?}"
+    );
+    let late: Vec<usize> = (0..FRAMES).filter(|&index| after_copy[index] < 0).collect();
+    assert!(
+        late.is_empty(),
+        "the frame end came after the dependent copy's end on frames {late:?}: {after_copy:?}"
+    );
+}
+
+/// F-249: no source allocates on KUI's side in a steady frame: the ring's
+/// calls around the submit (`before_submit`, `commit_after_submit`,
+/// `after_present_call`) leave the frame thread's allocation counts
+/// unchanged after the first frames. Metal's own allocations are not
+/// Rust's and are not counted. wgpu's own submit allocates; the count it
+/// makes with the frame end armed is printed beside the others.
+#[test]
+fn the_ring_allocates_nothing_per_frame_for_any_source() {
+    const WARM: usize = 8;
+    const MEASURED: usize = 16;
+
+    let _device_lock = METAL_DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut report = String::new();
+    for (source, sync) in [
+        (GpuEndSource::Sentinel, false),
+        (GpuEndSource::Sentinel, true),
+        (GpuEndSource::PreEncodedSentinel, true),
+        (GpuEndSource::FrameEnd, false),
+    ] {
+        let Some(mut rig) = Rig::new(source, sync) else {
+            return;
+        };
+        let mut submits = Vec::with_capacity(MEASURED);
+        for frame in 0..WARM + MEASURED {
+            let value = u32::try_from(frame).expect("a few frames") + 1;
+            rig.reset_word();
+            let (commands, frame_buffer) = rig.frame(value, true);
+            let before = crate::alloc_counter::thread_snapshot();
+            rig.ring.before_submit();
+            let armed = crate::alloc_counter::thread_snapshot();
+            rig.queue.submit(std::iter::once(commands));
+            let submitted = crate::alloc_counter::thread_snapshot();
+            rig.ring
+                .commit_after_submit(Some(frame as u64), GpuCompletion::submit_returned());
+            let _ = rig.ring.after_present_call();
+            let after = crate::alloc_counter::thread_snapshot();
+            if frame >= WARM {
+                let ring_allocs =
+                    armed.delta_since(before).allocs + after.delta_since(submitted).allocs;
+                let ring_frees =
+                    armed.delta_since(before).deallocs + after.delta_since(submitted).deallocs;
+                assert_eq!(
+                    (ring_allocs, ring_frees),
+                    (0, 0),
+                    "{source:?} (sync word {sync}) frame {frame}: the ring allocated or freed"
+                );
+                submits.push(submitted.delta_since(armed).allocs);
+            }
+            wait_completed(&frame_buffer);
+            rig.settle();
+        }
+        rig.finish();
+        submits.sort_unstable();
+        let _ = write!(
+            report,
+            " {source:?}{}: wgpu submit allocs median {} max {};",
+            if sync { "+word" } else { "" },
+            submits[MEASURED / 2],
+            submits[MEASURED - 1]
+        );
+    }
+    eprintln!("gpu_completion F-249 allocations:{report}");
+}
+
+/// A pre-encoded ring holds one sentinel, encoded and never enqueued: from
+/// the moment the source is set, after every frame, and while the ring is
+/// full (the GPU behind), when the frame commits nothing and the held
+/// sentinel waits. Another source holds none. Once the GPU catches up, the
+/// next frame reads the full ring, commits the held sentinel and holds the
+/// next.
+#[test]
+fn a_pre_encoded_ring_holds_one_unenqueued_sentinel_and_keeps_it_when_full() {
+    let _device_lock = METAL_DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_device, queue) = match metal_device() {
+        Ok(pair) => pair,
+        Err(reason) => {
+            eprintln!("gpu_completion Metal test skipped: {reason}");
+            return;
+        }
+    };
+    let mut ring = GpuCompletion::new(&queue);
+    assert_eq!(ring.held_status(), None, "a sentinel ring holds none");
+    ring.set_source(GpuEndSource::PreEncodedSentinel);
+    assert_eq!(
+        ring.held_status(),
+        Some(MTLCommandBufferStatus::NotEnqueued)
+    );
+    let hold = ring.hold_queue().expect("the queue is Metal");
+    for frame in 0..2 * IN_FLIGHT {
+        let _ = ring.after_present(Some(frame as u64), GpuCompletion::submit_returned());
+        assert_eq!(
+            ring.in_flight(),
+            (frame + 1).min(IN_FLIGHT),
+            "frame {frame}"
+        );
+        assert_eq!(
+            ring.held_status(),
+            Some(MTLCommandBufferStatus::NotEnqueued),
+            "frame {frame}: one held, never enqueued, also while the ring is full"
+        );
+    }
+    ring.set_source(GpuEndSource::Sentinel);
+    assert_eq!(ring.held_status(), None, "another source drops it");
+    ring.set_source(GpuEndSource::PreEncodedSentinel);
+    drop(hold);
+    let deadline = Instant::now() + WAIT;
+    while !ring.settled() {
+        assert!(Instant::now() < deadline, "the sentinels complete");
+        std::thread::yield_now();
+    }
+    ring.commit_after_submit(Some(99), GpuCompletion::submit_returned());
+    assert_eq!(ring.held_status(), None, "the held sentinel is committed");
+    assert_eq!(ring.in_flight(), 1, "the full ring was read first");
+    let _ = ring.after_present_call();
+    assert_eq!(
+        ring.held_status(),
+        Some(MTLCommandBufferStatus::NotEnqueued),
+        "and the next is held"
+    );
+}
+
+/// The probe's arms (F-249).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeArm {
+    /// Empty sentinel, encoded and committed after the submit.
+    E,
+    /// Sync-word sentinel, encoded and committed after the submit.
+    S,
+    /// Sync-word sentinel, pre-encoded after the present call, committed.
+    P,
+    /// The frame's own last command buffer (KUI's wgpu-core patch).
+    F,
+    /// Today's (pre-F-249) paced path, empty: read and release, then
+    /// encode and commit, all before the hold (Gate 0).
+    E0,
+    /// The same with the sync word (Gate 0).
+    S0,
+}
+
+impl ProbeArm {
+    const ALL: [Self; 6] = [Self::E, Self::S, Self::P, Self::F, Self::E0, Self::S0];
+
+    fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|arm| arm.name() == name)
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::E => "E",
+            Self::S => "S",
+            Self::P => "P",
+            Self::F => "F",
+            Self::E0 => "E0",
+            Self::S0 => "S0",
+        }
+    }
+
+    const fn source(self) -> GpuEndSource {
+        match self {
+            Self::P => GpuEndSource::PreEncodedSentinel,
+            Self::F => GpuEndSource::FrameEnd,
+            Self::E | Self::S | Self::E0 | Self::S0 => GpuEndSource::Sentinel,
+        }
+    }
+
+    const fn sync(self) -> bool {
+        matches!(self, Self::S | Self::P | Self::S0)
+    }
+
+    const fn legacy(self) -> bool {
+        matches!(self, Self::E0 | Self::S0)
+    }
+}
+
+/// One timed frame of the probe.
+#[derive(Clone, Copy, Debug, Default)]
+struct Timed {
+    /// The submit call (wgpu's; with F armed, the capture inside it).
+    submit_ns: u64,
+    /// The frame thread from the submit's return to where the hold would
+    /// start: what a paced frame's work estimate includes.
+    crit_ns: u64,
+    /// After the present call: the reads, releases and (P) the next
+    /// encode; 0 for the legacy arms, which do all of it on the path.
+    off_ns: u64,
+    /// The frame's own command buffer, GPU start and end (host ns).
+    truth: (u64, u64),
+    /// The arm's end buffer, GPU start and end (host ns).
+    end: (u64, u64),
+    /// The copied word matched (true where no word applies).
+    word_ok: bool,
+    /// The arm's end buffer is the frame's own (F).
+    same_buffer: bool,
+    /// The legacy arms' parts.
+    split: LegacySplit,
+}
+
+impl Timed {
+    const fn err_ns(&self) -> i64 {
+        self.end.1 as i64 - self.truth.1 as i64
+    }
+}
+
+/// `frames` timed frames of `arm` after `warmup` untimed ones.
+fn probe_run(arm: ProbeArm, frames: usize, warmup: usize) -> Option<Vec<Timed>> {
+    let mut rig = Rig::new(arm.source(), arm.sync())?;
+    let mut timed = Vec::with_capacity(frames);
+    for frame in 0..warmup + frames {
+        let value = u32::try_from(frame).expect("frames fit u32") + 1;
+        rig.reset_word();
+        let (commands, frame_buffer) = rig.frame(value, true);
+        rig.ring.before_submit();
+        let submit_at = Instant::now();
+        rig.queue.submit(std::iter::once(commands));
+        let returned = Instant::now();
+        let submitted_ns = GpuCompletion::submit_returned();
+        let split = if arm.legacy() {
+            rig.ring
+                .legacy_after_present_timed(Some(frame as u64), submitted_ns)
+        } else {
+            rig.ring
+                .commit_after_submit(Some(frame as u64), submitted_ns);
+            LegacySplit::default()
+        };
+        let ready = Instant::now();
+        let off = if arm.legacy() {
+            Duration::ZERO
+        } else {
+            let call_returned = Instant::now();
+            let _ = rig.ring.after_present_call();
+            call_returned.elapsed()
+        };
+        // Untimed from here.
+        let same_buffer = rig.ring.newest_is(&frame_buffer);
+        wait_completed(&frame_buffer);
+        rig.settle();
+        if frame >= warmup {
+            timed.push(Timed {
+                submit_ns: (returned - submit_at).as_nanos() as u64,
+                crit_ns: (ready - returned).as_nanos() as u64,
+                off_ns: off.as_nanos() as u64,
+                truth: times(&frame_buffer),
+                end: rig.newest_times(),
+                word_ok: !arm.sync() || rig.ring.copied_word() == Some(value),
+                same_buffer,
+                split,
+            });
+        }
+    }
+    rig.finish();
+    Some(timed)
+}
+
+/// The `q`-th quantile (0..=1) of sorted `values`, nearest rank.
+fn quantile<T: Copy>(sorted: &[T], q: f64) -> T {
+    let rank = ((sorted.len() as f64 * q).ceil() as usize).clamp(1, sorted.len());
+    sorted[rank - 1]
+}
+
+/// p50, p90, p99 and max of `values`, as `key_p50=.. key_p90=.. ..`.
+fn spread<T: Copy + Ord + std::fmt::Display>(key: &str, mut values: Vec<T>) -> String {
+    values.sort_unstable();
+    format!(
+        "{key}_p50={} {key}_p90={} {key}_p99={} {key}_max={} {key}_min={}",
+        quantile(&values, 0.50),
+        quantile(&values, 0.90),
+        quantile(&values, 0.99),
+        values[values.len() - 1],
+        values[0],
+    )
+}
+
+/// The probe's summary line for `frames`: one machine-readable line,
+/// `key=value` pairs.
+fn probe_line(label: &str, arm: ProbeArm, frames: &[Timed]) -> String {
+    let n = frames.len();
+    let early = frames.iter().filter(|frame| frame.err_ns() < 0).count();
+    let words_bad = frames.iter().filter(|frame| !frame.word_ok).count();
+    let same = frames.iter().filter(|frame| frame.same_buffer).count();
+    let mut line = format!(
+        "F249 {label} arm={} source={:?} sync_word={} n={n} early={early} words_bad={words_bad} \
+         same_buffer={same} {} {} {} {}",
+        arm.name(),
+        arm.source(),
+        arm.sync(),
+        spread(
+            "crit_ns",
+            frames.iter().map(|frame| frame.crit_ns).collect()
+        ),
+        spread("off_ns", frames.iter().map(|frame| frame.off_ns).collect()),
+        spread(
+            "submit_ns",
+            frames.iter().map(|frame| frame.submit_ns).collect()
+        ),
+        spread("err_ns", frames.iter().map(Timed::err_ns).collect()),
+    );
+    if arm.legacy() {
+        let ns = |pick: fn(&LegacySplit) -> Duration| {
+            frames
+                .iter()
+                .map(|frame| pick(&frame.split).as_nanos() as u64)
+                .collect::<Vec<_>>()
+        };
+        let _ = write!(
+            line,
+            " {} {} {} {}",
+            spread("legacy_total_ns", ns(|split| split.total)),
+            spread("legacy_reads_ns", ns(|split| split.reads)),
+            spread("legacy_releases_ns", ns(|split| split.releases)),
+            spread("legacy_commit_ns", ns(|split| split.commit)),
+        );
+    }
+    line
+}
+
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name).ok().map_or(default, |value| {
+        value.parse().unwrap_or_else(|_| panic!("{name}={value}"))
+    })
+}
+
+/// F-249's probe (ignored; run quiet): each arm's part of a paced frame on
+/// the frame thread, per raw stand-in frame, and its GPU end against the
+/// frame's own.
+///
+/// Per frame it times, with `Instant`, nothing printed inside the timed
+/// parts: `submit_ns`, the submit call; `crit_ns`, from the submit's return
+/// to where a paced frame's hold starts (the ring's commit; for the legacy
+/// arms E0 and S0, today's read, release and commit, split into
+/// `legacy_*_ns`); `off_ns`, the ring's half after the present call. On
+/// the GPU's clock, `err_ns` is the arm's end minus the frame's own end
+/// (negative: early). Each frame is waited on before the next, so each
+/// frame's reads find the last frame's buffer finished, as a paced frame's
+/// do.
+///
+/// Settings (environment): `KUI_F249_ARMS` (default `E,S,P,F,E0,S0`),
+/// `KUI_F249_FRAMES` timed frames per arm and round (default 200),
+/// `KUI_F249_WARMUP` untimed frames first (default 20), `KUI_F249_ROUNDS`
+/// (default 1; the arms interleave per round), `KUI_F249_RAW` a directory
+/// for per-frame CSV files (`f249-<arm>-r<round>.csv`). Prints one `F249
+/// round=<r>` line per arm and round and one `F249 pooled` line per arm.
+///
+/// `cargo test --locked -p kui-host --lib -- --ignored --exact --nocapture
+/// graphics::gpu_completion::tests::gpu_end::probe_gpu_end_arms`
+#[test]
+#[ignore = "probe: run quiet"]
+fn probe_gpu_end_arms() {
+    let arms: Vec<ProbeArm> = std::env::var("KUI_F249_ARMS")
+        .unwrap_or_else(|_| "E,S,P,F,E0,S0".to_owned())
+        .split(',')
+        .map(|name| ProbeArm::parse(name.trim()).unwrap_or_else(|| panic!("no arm {name}")))
+        .collect();
+    let frames = env_usize("KUI_F249_FRAMES", 200);
+    let warmup = env_usize("KUI_F249_WARMUP", 20);
+    let rounds = env_usize("KUI_F249_ROUNDS", 1);
+    let raw = std::env::var_os("KUI_F249_RAW").map(std::path::PathBuf::from);
+    if !cfg!(feature = "wgpu-frame-end") && arms.contains(&ProbeArm::F) {
+        eprintln!("F249 note: wgpu-frame-end is off, so arm F commits empty sentinels");
+    }
+    let _device_lock = METAL_DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut pooled: Vec<Vec<Timed>> = vec![Vec::new(); arms.len()];
+    for round in 1..=rounds {
+        for (index, &arm) in arms.iter().enumerate() {
+            let Some(timed) = probe_run(arm, frames, warmup) else {
+                return;
+            };
+            println!("{}", probe_line(&format!("round={round}"), arm, &timed));
+            if let Some(dir) = &raw {
+                write_raw(dir, arm, round, &timed);
+            }
+            pooled[index].extend(timed);
+        }
+    }
+    for (index, &arm) in arms.iter().enumerate() {
+        println!(
+            "{}",
+            probe_line(&format!("pooled rounds={rounds}"), arm, &pooled[index])
+        );
+    }
+}
+
+/// One arm and round's frames as CSV, written after the run.
+fn write_raw(dir: &std::path::Path, arm: ProbeArm, round: usize, frames: &[Timed]) {
+    let mut csv = String::from(
+        "frame,submit_ns,crit_ns,off_ns,truth_start,truth_end,end_start,end_end,err_ns,word_ok,\
+         same_buffer,legacy_total_ns,legacy_reads_ns,legacy_releases_ns,legacy_commit_ns\n",
+    );
+    for (frame, timed) in frames.iter().enumerate() {
+        let _ = writeln!(
+            csv,
+            "{frame},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            timed.submit_ns,
+            timed.crit_ns,
+            timed.off_ns,
+            timed.truth.0,
+            timed.truth.1,
+            timed.end.0,
+            timed.end.1,
+            timed.err_ns(),
+            u8::from(timed.word_ok),
+            u8::from(timed.same_buffer),
+            timed.split.total.as_nanos(),
+            timed.split.reads.as_nanos(),
+            timed.split.releases.as_nanos(),
+            timed.split.commit.as_nanos(),
+        );
+    }
+    std::fs::create_dir_all(dir).expect("the raw directory");
+    std::fs::write(dir.join(format!("f249-{}-r{round}.csv", arm.name())), csv)
+        .expect("the raw file");
+}

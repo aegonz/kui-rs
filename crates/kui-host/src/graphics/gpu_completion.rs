@@ -3,49 +3,67 @@
 //! The late latch subtracts a frame's expected stage costs from the next
 //! vsync, and its GPU cost g was the GPU budget (2.5 ms at 120 Hz), which
 //! samples the pointer earlier than the GPU needs. After each frame's
-//! present, the window loop commits an empty command buffer, a sentinel,
-//! on wgpu's own Metal queue. g is the sentinel's `GPUEndTime` minus the
-//! host time at which the frame's submit returned; both are host media time
-//! (measured on the G-time spike, `2bc9e333`).
+//! submit, the window loop hands the ring a Metal command buffer whose
+//! `GPUEndTime` marks the frame's GPU end; g is that end minus the host time
+//! at which the frame's submit returned, both host media time (measured on
+//! the G-time spike, `2bc9e333`). Where the buffer comes from is the ring's
+//! [`GpuEndSource`]:
 //!
-//! The sentinel's end is the frame's only if the GPU finishes the frame
-//! first, and Metal does not promise that: it may overlap independent
-//! command buffers in a queue (`wgpu-hal-30.0.0/src/metal/mod.rs:498-502`),
-//! and the empty sentinel shares no resource with the frame. Measured
-//! headless on an M4 Pro, the sentinel's end came a median 44 µs (28 to
-//! 49 µs after the first frame) before the CPU saw the frame's fence: about
-//! the completed handler's and the wake's latency, which is consistent with
-//! the sentinel ending after its frame; the frame's own GPU end is not
-//! measured. A sentinel that ends more than 0.5 ms (`FENCE_LEAD`) before
-//! that wake falls outside the band of
+//! - [`GpuEndSource::Sentinel`] (the default): a sentinel the ring commits
+//!   on wgpu's own Metal queue right after the submit. An empty one shares
+//!   no resource with the frame, and Metal may overlap independent command
+//!   buffers in a queue (`wgpu-hal-30.0.0/src/metal/mod.rs:498-502`), so it
+//!   may end while the frame still runs. Headless it never did, and ended
+//!   57 to 138 µs after the frame: Metal stamps an empty buffer when it
+//!   retires it (`gpu_completion/tests/stand_in.rs`). A ring with a sync
+//!   word ([`GpuCompletion::sync_word`]) closes the overlap: each sentinel
+//!   copies a 4-byte word that the frame writes last, so Metal's hazard
+//!   tracking starts the copy only after that write (F-11); the copy costs
+//!   the frame thread a blit encoder.
+//! - [`GpuEndSource::PreEncodedSentinel`]: the same sentinel, encoded after
+//!   the present call and held, never enqueued, until the next frame's
+//!   submit, which only commits it. Metal runs a queue's buffers in the
+//!   order they are enqueued, which `commit` does, and resolves tracked
+//!   hazards in that order, whenever a buffer was made.
+//! - [`GpuEndSource::FrameEnd`]: the frame's own last recorded Metal
+//!   command buffer, which KUI's wgpu-core patch hands to the submitting
+//!   thread (feature `wgpu-frame-end`, `vendor/wgpu-core/KUI-PATCH.md`): no
+//!   sentinel at all, and its end is exactly the frame's last recorded
+//!   work. A frame that hands none over gets a sentinel instead.
+//!
+//! A sentinel that ends more than 0.5 ms (`FENCE_LEAD`) before the fence's
+//! wake falls outside the band of
 //! `sentinels_agree_with_a_blocking_fence_wait_on_a_metal_queue`, which
-//! fails once at least 30 of its 39 measured sentinels do (a near-zero
-//! constant puts there every frame whose fence wait exceeds `FENCE_LEAD`,
-//! and the test's frame is heavy enough that those are at least 30). A
-//! shorter overlap, or one on fewer frames, goes unseen and reads g low by
-//! as much as it overlaps, which moves the latch too late.
+//! fails once at least 30 of its 39 measured sentinels do; the stand-in
+//! tests compare each source against the frame's own GPU end.
 //!
-//! At most [`IN_FLIGHT`] sentinels stay retained, and each frame polls them:
+//! A frame's part is split in two (F-249). Right after the submit,
+//! [`GpuCompletion::commit_after_submit`] only commits (or takes) the
+//! frame's buffer: for a paced frame it runs before the present call's
+//! hold, on the frame's measured path. After the present call,
+//! [`GpuCompletion::after_present_call`] reads the buffers of earlier frames
+//! that finished, releases them, and encodes the next pre-encoded sentinel.
+//!
+//! At most [`IN_FLIGHT`] buffers stay retained, and each frame reads them:
 //! one `status` read each, with no completed handler, no block, no lock,
 //! and no allocation of KUI's after the ring's first (Metal allocates each
 //! sentinel, as it does wgpu's own command buffers). The ring retains wgpu's
 //! raw Metal queue once, when it is built, so a frame reaches the queue
 //! without wgpu-core's registry lock (`wgpu::Queue::as_hal`). A frame's cost
-//! is reported by a later frame's poll. What the ring knows is a
+//! is reported by a later frame's read. What the ring knows is a
 //! [`GpuCostSample`]; the window loop turns it into the late latch's g.
 //!
-//! Each sentinel also carries the id of the frame it follows, so a poll
-//! names the newest frame whose sentinel it found completed
-//! ([`GpuCompletion::newest_tagged`]): the window loop joins that cost to
-//! its own frame, one to [`IN_FLIGHT`] frames after that frame was
-//! presented.
+//! Each buffer also carries the id of the frame it ends, so a read names
+//! the newest frame it found completed ([`GpuCompletion::newest_tagged`]):
+//! the window loop joins that cost to its own frame, one to [`IN_FLIGHT`]
+//! frames after that frame was presented.
 //!
 //! A ring with a sync word
 //! ([`crate::graphics::WindowSurface::with_sync_word`]) closes the overlap:
-//! each sentinel copies a 4-byte word that the frame writes in a final
-//! 1-pixel draw, so Metal's hazard tracking starts the copy only after that
-//! draw's pass: the sentinel then ends a median 8 µs (at most 21 µs) after
-//! that pass, ordered by Metal's hazard tracking, not by the order in which
+//! each sentinel copies a 4-byte word that the frame writes last, so
+//! Metal's hazard tracking starts the copy only after that write: the
+//! sentinel then ends a median 8 µs (at most 21 µs) after the frame's last
+//! pass, ordered by Metal's hazard tracking, not by the order in which
 //! Metal retires buffers, which it does not promise (F-11).
 
 use std::time::Duration;
@@ -61,6 +79,21 @@ pub const SYNC_WORD_SIZE: u64 = 4;
 /// Polls without a new sample after which the last one is no longer
 /// fresh (an estimate; see the carry-over plan's open questions).
 pub(crate) const STALE_AFTER_FRAMES: u32 = 4;
+
+/// Where the ring reads each frame's GPU end (see the module docs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GpuEndSource {
+    /// A sentinel encoded and committed right after each submit: empty, or
+    /// copying the sync word when the ring has one.
+    #[default]
+    Sentinel,
+    /// The same sentinel, encoded after the present call and held,
+    /// unenqueued, until the next submit, which only commits it.
+    PreEncodedSentinel,
+    /// The frame's own last recorded Metal command buffer, from KUI's
+    /// wgpu-core patch; a sentinel for a frame that hands none over.
+    FrameEnd,
+}
 
 /// What the sentinel ring knows about the GPU's time when a frame is
 /// presented (G-time).
@@ -197,25 +230,62 @@ mod metal {
         MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLResourceOptions,
     };
 
-    use super::{FrameGpuCost, GpuCostSample, GpuDone, IN_FLIGHT, SYNC_WORD_SIZE, SampleAge};
+    use super::{
+        FrameGpuCost, GpuCostSample, GpuDone, GpuEndSource, IN_FLIGHT, SYNC_WORD_SIZE, SampleAge,
+    };
 
-    /// A committed sentinel, the frame it follows (`None`: a present that
+    type CommandBuffer = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
+
+    /// A committed command buffer that ends a frame (a sentinel, or the
+    /// frame's own last buffer), the frame it ends (`None`: a present that
     /// named no frame) and the host time (ns) at which that frame's submit
     /// returned.
     struct Sentinel {
-        buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+        buffer: CommandBuffer,
         frame_id: Option<u64>,
         submitted_ns: u64,
     }
 
+    /// A finished buffer's reading: the frame it ends and its cost; `None`
+    /// for one that errored or read no end time.
+    type Finished = Option<(Option<u64>, Duration)>;
+
     /// The frame's sync word and the ring's copy of it
     /// ([`GpuCompletion::sync_word`]).
     struct SyncWord {
-        /// The word the frame's last pass writes: each sentinel's copy
-        /// source.
+        /// The word the frame writes last: each sentinel's copy source.
         word: Retained<ProtocolObject<dyn MTLBuffer>>,
         /// Where each sentinel copies the word to; only tests read it.
         copy: Retained<ProtocolObject<dyn MTLBuffer>>,
+    }
+
+    /// The frame-end capture of KUI's wgpu-core (`wgpu::wgc::kui`).
+    #[cfg(feature = "wgpu-frame-end")]
+    mod frame_end {
+        /// Keep this thread's next submit's last recorded buffer.
+        #[inline]
+        pub fn arm() {
+            wgpu::wgc::kui::arm_frame_end();
+        }
+
+        /// That buffer, if the submit recorded one; disarms.
+        #[inline]
+        pub fn take() -> Option<super::CommandBuffer> {
+            wgpu::wgc::kui::take_frame_end()
+        }
+    }
+
+    /// Without the patched wgpu-core nothing is captured, and a
+    /// [`GpuEndSource::FrameEnd`] ring commits sentinels.
+    #[cfg(not(feature = "wgpu-frame-end"))]
+    mod frame_end {
+        #[inline]
+        pub const fn arm() {}
+
+        #[inline]
+        pub const fn take() -> Option<super::CommandBuffer> {
+            None
+        }
     }
 
     /// One surface's sentinel ring.
@@ -225,24 +295,35 @@ mod metal {
         queue: Option<Retained<ProtocolObject<dyn MTLCommandQueue>>>,
         /// The sync word each sentinel copies; `None`: empty sentinels.
         sync: Option<SyncWord>,
+        /// Where each frame's end comes from.
+        source: GpuEndSource,
+        /// The next pre-encoded sentinel: encoded, never enqueued, never
+        /// committed, and never in `in_flight`
+        /// ([`GpuEndSource::PreEncodedSentinel`]).
+        held: Option<CommandBuffer>,
         in_flight: VecDeque<Sentinel>,
+        /// This frame's commit added the newest entry of `in_flight`, which
+        /// this frame's read leaves alone.
+        pushed: bool,
         age: SampleAge,
-        /// The newest cost the last poll read, tagged or not.
+        /// The newest cost this frame's reads found, tagged or not.
         newest: Option<Duration>,
-        /// Every frame-tagged cost the last poll read, oldest first.
+        /// Every frame-tagged cost this frame's reads found, oldest first.
         done: GpuDone,
     }
 
-    // SAFETY: the ring owns retained Metal command buffers and only reads
-    // `status` and `GPUEndTime` from them, then releases them. Metal command
-    // buffers may be queried and released on any thread; wgpu-hal asserts
-    // the same for its own (`wgpu-hal-30.0.0/src/metal/mod.rs:1381`,
-    // `unsafe impl Send for CommandBuffer`). The retained queue is `Send`
-    // and `Sync` already: objc2-metal declares `MTLCommandQueue: Send +
-    // Sync`, and so are the sync word's buffers (`MTLBuffer: Send + Sync`
-    // through `MTLResource`), as wgpu-hal asserts for its own
-    // (`unsafe impl Send for Buffer`). The ring belongs to one
-    // `WindowSurface`, which one render thread owns.
+    // SAFETY: the ring owns retained Metal command buffers: committed ones,
+    // whose `status` and `GPUEndTime` it reads before it releases them, and
+    // at most one encoded and uncommitted, which it only commits or
+    // releases. Metal command buffers may be committed, queried and
+    // released on any thread; wgpu-hal asserts the same for its own
+    // (`wgpu-hal-30.0.0/src/metal/mod.rs:1381`, `unsafe impl Send for
+    // CommandBuffer`; its `CommandEncoder`, which holds an uncommitted one,
+    // is `Send` too). The retained queue is `Send` and `Sync` already:
+    // objc2-metal declares `MTLCommandQueue: Send + Sync`, and so are the
+    // sync word's buffers (`MTLBuffer: Send + Sync` through `MTLResource`),
+    // as wgpu-hal asserts for its own (`unsafe impl Send for Buffer`). The
+    // ring belongs to one `WindowSurface`, which one render thread owns.
     // The allow: `Retained<ProtocolObject<dyn MTLCommandBuffer>>` is not
     // `Send`, so clippy's denied nursery lint fires on this impl, as it does
     // for the same shape on `SendLink`'s `Send` impl in
@@ -251,47 +332,66 @@ mod metal {
     unsafe impl Send for GpuCompletion {}
 
     impl GpuCompletion {
-        /// An empty ring on `queue`; its one allocation happens here.
+        /// An empty ring on `queue` with [`GpuEndSource::Sentinel`]; its
+        /// one allocation happens here.
         pub fn new(queue: &wgpu::Queue) -> Self {
             // SAFETY: `as_hal` asks that the raw queue is not destroyed. The
             // ring only retains it (one more reference, independent of the
-            // guard), never destroys it, and only creates and commits empty
-            // command buffers on it (see `commit_sentinel`).
+            // guard), never destroys it, and only creates and commits its
+            // own command buffers on it (see `encode_sentinel`).
             let queue =
                 unsafe { queue.as_hal::<wgpu::hal::api::Metal>() }.map(|hal| hal.as_raw().retain());
             Self {
                 queue,
                 sync: None,
+                source: GpuEndSource::Sentinel,
+                held: None,
                 in_flight: VecDeque::with_capacity(IN_FLIGHT),
+                pushed: false,
                 age: SampleAge::default(),
                 newest: None,
                 done: GpuDone::EMPTY,
             }
         }
 
+        /// Read each frame's end from `source` from the next frame on. A
+        /// pre-encoded ring encodes its first sentinel here, off the frame's
+        /// path; any other drops a held one uncommitted.
+        pub fn set_source(&mut self, source: GpuEndSource) {
+            self.source = source;
+            self.hold_next();
+        }
+
+        /// Where each frame's end comes from.
+        pub const fn source(&self) -> GpuEndSource {
+            self.source
+        }
+
         /// Make the frame's sync word, a zeroed 4-byte buffer on `device`,
-        /// and copy it in every sentinel from now on. The frame writes it in
-        /// its last pass: a 1-pixel draw whose fragment stage stores any
-        /// value to it, in its own small pipeline, every frame. The copy
-        /// reads what that draw wrote, and Metal's hazard tracking (on for
-        /// this buffer, and the default for wgpu-hal's) starts the copy only
-        /// after the draw's pass: the sentinel ends after the frame's last
-        /// pass, where an empty sentinel may end while the frame still runs.
-        /// A frame that does not write the word shares nothing with its
-        /// sentinel, whose copy is real GPU work: Metal may run it beside
-        /// the frame, and it then ends before the frame (the stand-in test's
-        /// unrelated-copy control: 39 of 40 frames, a median 0.6 ms early),
-        /// which an empty sentinel did not. So every frame must write it.
+        /// and copy it in every sentinel from now on. The frame writes it
+        /// last: after its last pass, in the encoder's last copy
+        /// (`copy_buffer_to_buffer` from a buffer holding any value), or in
+        /// that pass, as a 1-pixel draw whose fragment stage stores any
+        /// value to it. The copy reads what that write left, and Metal's
+        /// hazard tracking (on for this buffer, and the default for
+        /// wgpu-hal's) starts the copy only after the encoder that wrote it:
+        /// the sentinel ends after the frame's last write, where an empty
+        /// sentinel may end while the frame still runs. A frame that does
+        /// not write the word shares nothing with its sentinel, whose copy
+        /// is real GPU work: Metal may run it beside the frame, and it then
+        /// ends before the frame (the stand-in test's unrelated-copy
+        /// control: 39 of 40 frames, a median 0.6 ms early), which an empty
+        /// sentinel did not. So every frame must write it.
         ///
-        /// Returns the word as a storage buffer for the frame to bind; the
-        /// ring holds the Metal buffer, so dropping or destroying the
-        /// returned one does not free what the copy reads. `None`, and no
-        /// copy, when the device or the queue is not Metal. A second call
-        /// replaces the word.
+        /// Returns the word as a storage and copy-destination buffer for the
+        /// frame to write; the ring holds the Metal buffer, so dropping or
+        /// destroying the returned one does not free what the copy reads.
+        /// `None`, and no copy, when the device or the queue is not Metal. A
+        /// second call replaces the word (and a held sentinel).
         ///
         /// The copy is outside wgpu: wgpu-hal inserts no barriers on Metal,
-        /// so Metal alone orders the draw's write and the copy's read.
-        pub(crate) fn sync_word(&mut self, device: &wgpu::Device) -> Option<wgpu::Buffer> {
+        /// so Metal alone orders the frame's write and the copy's read.
+        pub fn sync_word(&mut self, device: &wgpu::Device) -> Option<wgpu::Buffer> {
             self.queue.as_ref()?;
             // SAFETY: `as_hal` asks that the raw device is not destroyed;
             // it is only retained and asked for two buffers.
@@ -304,19 +404,23 @@ mod metal {
             // initialised (zeroed above). The descriptor's usages need no
             // Metal option at creation: wgpu-hal makes such a buffer with
             // default hazard tracking, and in private storage only because
-            // it is not mapped, which this one never is.
+            // it is not mapped, which this one never is. (wgpu 31 drops
+            // `buffer_from_raw`'s size argument: F-251.)
             let buffer = unsafe {
                 device.create_buffer_from_hal::<wgpu::hal::api::Metal>(
                     wgpu::hal::metal::Device::buffer_from_raw(word.clone(), SYNC_WORD_SIZE),
                     &wgpu::BufferDescriptor {
                         label: Some("kui-sync-word"),
                         size: SYNC_WORD_SIZE,
-                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                        usage: wgpu::BufferUsages::STORAGE
+                            | wgpu::BufferUsages::COPY_SRC
+                            | wgpu::BufferUsages::COPY_DST,
                         mapped_at_creation: false,
                     },
                 )
             };
             self.sync = Some(SyncWord { word, copy });
+            self.hold_next();
             Some(buffer)
         }
 
@@ -326,78 +430,164 @@ mod metal {
             host_now_ns()
         }
 
-        /// After frame `frame_id`'s submit (a paced frame's, before its
-        /// present call's hold) or its present call (any other frame's):
-        /// read the sentinels that completed, then commit this frame's.
-        /// Returns what the ring knows of the GPU's time
-        /// ([`GpuCostSample`]); [`Self::newest_tagged`] names the newest
-        /// frame the read found. A present with no frame id still measures
-        /// the GPU's time and names no frame.
-        pub fn after_present(&mut self, frame_id: Option<u64>, submitted_ns: u64) -> GpuCostSample {
-            self.poll();
-            // Read before this frame's sentinel joins: only an older
-            // sentinel still waiting says the GPU is behind.
-            let waiting = !self.in_flight.is_empty();
-            let cost = self.age.observe(self.newest, waiting);
-            // A full ring, or Metal giving no buffer, commits no sentinel:
-            // this frame's cost will never arrive.
-            if let Some(queue) = &self.queue
-                && let Some(buffer) = (self.in_flight.len() < IN_FLIGHT)
-                    .then(|| commit_sentinel(queue, self.sync.as_ref()))
-                    .flatten()
-            {
+        /// Right before the frame's submit, on the thread that submits: a
+        /// [`GpuEndSource::FrameEnd`] ring asks wgpu-core to keep the
+        /// submit's last recorded buffer. Two thread-local writes.
+        #[inline]
+        pub fn before_submit(&self) {
+            if self.source == GpuEndSource::FrameEnd {
+                frame_end::arm();
+            }
+        }
+
+        /// Right after frame `frame_id`'s submit returned at
+        /// `submitted_ns`: take the frame's own last buffer
+        /// ([`GpuEndSource::FrameEnd`]), or commit the held sentinel
+        /// ([`GpuEndSource::PreEncodedSentinel`]), or encode and commit one,
+        /// and keep it in flight. Nothing is read here, unless the ring is
+        /// full: the GPU is then [`IN_FLIGHT`] frames behind, and the ring
+        /// reads first so that this frame still gets a buffer once one
+        /// finished. Still full, the frame gets none, and a held sentinel
+        /// stays held. A paced frame calls it before its present call's
+        /// hold; any other frame after its present call.
+        pub fn commit_after_submit(&mut self, frame_id: Option<u64>, submitted_ns: u64) {
+            self.newest = None;
+            self.done.clear();
+            self.pushed = false;
+            // Taken first, so the thread's slot never keeps it.
+            let frame_end = if self.source == GpuEndSource::FrameEnd {
+                frame_end::take()
+            } else {
+                None
+            };
+            if self.queue.is_none() {
+                return;
+            }
+            if self.in_flight.len() == IN_FLIGHT {
+                self.read_finished(IN_FLIGHT);
+                if self.in_flight.len() == IN_FLIGHT {
+                    return;
+                }
+            }
+            let buffer = frame_end.or_else(|| {
+                let queue = self.queue.as_ref()?;
+                let buffer = self
+                    .held
+                    .take()
+                    .or_else(|| encode_sentinel(queue, self.sync.as_ref()))?;
+                autoreleasepool(|_| buffer.commit());
+                Some(buffer)
+            });
+            if let Some(buffer) = buffer {
                 self.in_flight.push_back(Sentinel {
                     buffer,
                     frame_id,
                     submitted_ns,
                 });
+                self.pushed = true;
+            }
+        }
+
+        /// After the frame's present call: read the buffers of earlier
+        /// frames that finished, oldest first, and release them; then a
+        /// pre-encoded ring encodes the next frame's sentinel. Returns what
+        /// the ring knows of the GPU's time ([`GpuCostSample`]);
+        /// [`Self::newest_tagged`] names the newest frame the reads found.
+        /// This frame's own buffer is read by a later frame, so a frame's
+        /// cost arrives one to [`IN_FLIGHT`] frames later, as before the
+        /// split.
+        pub fn after_present_call(&mut self) -> GpuCostSample {
+            let earlier = self.in_flight.len() - usize::from(self.pushed);
+            self.read_finished(earlier);
+            // Only an earlier buffer still waiting says the GPU is behind.
+            let waiting = self.in_flight.len() > usize::from(self.pushed);
+            let cost = self.age.observe(self.newest, waiting);
+            if self.held.is_none() {
+                self.hold_next();
             }
             cost
         }
 
-        /// The newest frame-tagged cost the last [`Self::after_present`]
-        /// read.
+        /// [`Self::commit_after_submit`] then [`Self::after_present_call`]:
+        /// for a frame whose present call has returned.
+        pub fn after_present(&mut self, frame_id: Option<u64>, submitted_ns: u64) -> GpuCostSample {
+            self.commit_after_submit(frame_id, submitted_ns);
+            self.after_present_call()
+        }
+
+        /// The newest frame-tagged cost the last frame's reads found.
         #[inline]
         pub fn newest_tagged(&self) -> Option<FrameGpuCost> {
             self.done.newest()
         }
 
-        /// Every frame-tagged cost the last [`Self::after_present`] read,
-        /// oldest first.
+        /// Every frame-tagged cost the last frame's reads found, oldest
+        /// first.
         #[inline]
         pub const fn done(&self) -> &GpuDone {
             &self.done
         }
 
-        /// Pop every finished sentinel, oldest first, keeping the newest
-        /// cost. A sentinel that errored, or read no end time, is dropped
+        /// A pre-encoded ring's next sentinel, encoded now; any other ring
+        /// holds none. A held one is dropped uncommitted first.
+        fn hold_next(&mut self) {
+            self.held = None;
+            if self.source == GpuEndSource::PreEncodedSentinel
+                && let Some(queue) = &self.queue
+            {
+                self.held = encode_sentinel(queue, self.sync.as_ref());
+            }
+        }
+
+        /// Pop up to `limit` finished buffers, oldest first, keeping the
+        /// newest cost. One that errored, or read no end time, is dropped
         /// without a sample.
-        fn poll(&mut self) {
-            self.newest = None;
-            self.done.clear();
-            while let Some(sentinel) = self.in_flight.front() {
-                let status = sentinel.buffer.status();
-                if status == MTLCommandBufferStatus::Completed {
-                    // 0 means the completion has not reached the CPU yet;
-                    // `status` says it has, so a 0 is skipped, not waited on.
-                    let end_ns = secs_to_host_ns(sentinel.buffer.GPUEndTime());
-                    if end_ns != 0 {
-                        let cost =
-                            Duration::from_nanos(end_ns.saturating_sub(sentinel.submitted_ns));
-                        self.newest = Some(cost);
-                        if let Some(frame_id) = sentinel.frame_id {
-                            self.done.push(FrameGpuCost { frame_id, cost });
-                        }
-                    }
-                } else if status != MTLCommandBufferStatus::Error {
+        fn read_finished(&mut self, limit: usize) {
+            for _ in 0..limit {
+                let Some(finished) = self.read_front() else {
                     break;
-                }
+                };
+                self.note(finished);
                 self.in_flight.pop_front();
             }
         }
 
-        /// Whether every sentinel in flight has finished (tests).
-        #[cfg(test)]
+        /// The oldest buffer's reading once it has finished; `None` while
+        /// it runs or when none is in flight.
+        fn read_front(&self) -> Option<Finished> {
+            let sentinel = self.in_flight.front()?;
+            let status = sentinel.buffer.status();
+            if status == MTLCommandBufferStatus::Completed {
+                // 0 means the completion has not reached the CPU yet;
+                // `status` says it has, so a 0 is skipped, not waited on.
+                let end_ns = secs_to_host_ns(sentinel.buffer.GPUEndTime());
+                Some((end_ns != 0).then(|| {
+                    (
+                        sentinel.frame_id,
+                        Duration::from_nanos(end_ns.saturating_sub(sentinel.submitted_ns)),
+                    )
+                }))
+            } else if status == MTLCommandBufferStatus::Error {
+                Some(None)
+            } else {
+                None
+            }
+        }
+
+        fn note(&mut self, finished: Finished) {
+            if let Some((frame_id, cost)) = finished {
+                self.newest = Some(cost);
+                if let Some(frame_id) = frame_id {
+                    self.done.push(FrameGpuCost { frame_id, cost });
+                }
+            }
+        }
+    }
+
+    /// Test hooks.
+    #[cfg(test)]
+    impl GpuCompletion {
+        /// Whether every buffer in flight has finished.
         pub(crate) fn settled(&self) -> bool {
             self.in_flight.iter().all(|sentinel| {
                 let status = sentinel.buffer.status();
@@ -406,15 +596,13 @@ mod metal {
             })
         }
 
-        /// Sentinels in flight (tests).
-        #[cfg(test)]
+        /// Buffers in flight.
         pub(crate) fn in_flight(&self) -> usize {
             self.in_flight.len()
         }
 
         /// Enqueue a command buffer on the ring's queue without committing
-        /// it. `None` when the queue is not Metal (tests).
-        #[cfg(test)]
+        /// it. `None` when the queue is not Metal.
         pub(crate) fn hold_queue(&self) -> Option<QueueHold> {
             let queue = self.queue.as_ref()?;
             autoreleasepool(|_| {
@@ -424,22 +612,23 @@ mod metal {
             })
         }
 
-        /// A ring on a queue that is not Metal: it commits nothing (tests).
-        #[cfg(test)]
+        /// A ring on a queue that is not Metal: it commits nothing.
         pub(crate) fn without_queue() -> Self {
             Self {
                 queue: None,
                 sync: None,
+                source: GpuEndSource::Sentinel,
+                held: None,
                 in_flight: VecDeque::with_capacity(IN_FLIGHT),
+                pushed: false,
                 age: SampleAge::default(),
                 newest: None,
                 done: GpuDone::EMPTY,
             }
         }
 
-        /// The cost each sentinel in flight measured, oldest first; `None`
-        /// for one that has not completed (tests).
-        #[cfg(test)]
+        /// The cost each buffer in flight measured, oldest first; `None`
+        /// for one that has not completed.
         pub(crate) fn costs_in_flight(&self) -> Vec<Option<Duration>> {
             self.in_flight
                 .iter()
@@ -454,9 +643,8 @@ mod metal {
                 .collect()
         }
 
-        /// The GPU's start and end (host ns) of each sentinel in flight,
-        /// oldest first; `None` for one that has not completed (tests).
-        #[cfg(test)]
+        /// The GPU's start and end (host ns) of each buffer in flight,
+        /// oldest first; `None` for one that has not completed.
         pub(crate) fn times_in_flight(&self) -> Vec<Option<(u64, u64)>> {
             self.in_flight
                 .iter()
@@ -471,16 +659,33 @@ mod metal {
                 .collect()
         }
 
+        /// Whether the newest buffer in flight is `buffer` itself.
+        pub(crate) fn newest_is(&self, buffer: &ProtocolObject<dyn MTLCommandBuffer>) -> bool {
+            self.in_flight.back().is_some_and(|sentinel| {
+                Retained::as_ptr(&sentinel.buffer) == std::ptr::from_ref(buffer)
+            })
+        }
+
+        /// The newest buffer in flight's label.
+        #[cfg_attr(not(feature = "wgpu-frame-end"), allow(dead_code))]
+        pub(crate) fn newest_label(&self) -> Option<String> {
+            let sentinel = self.in_flight.back()?;
+            autoreleasepool(|_| sentinel.buffer.label().map(|label| label.to_string()))
+        }
+
+        /// The held sentinel's status; `None` when none is held.
+        pub(crate) fn held_status(&self) -> Option<MTLCommandBufferStatus> {
+            self.held.as_ref().map(|held| held.status())
+        }
+
         /// The sync word's Metal buffer, for a test's raw-Metal frame to
-        /// write (tests).
-        #[cfg(test)]
+        /// write.
         pub(crate) fn sync_word_raw(&self) -> Option<&ProtocolObject<dyn MTLBuffer>> {
             self.sync.as_ref().map(|sync| &*sync.word)
         }
 
         /// The word the newest finished copy left, or `None` without a
-        /// sync word (tests; read only once the sentinels have settled).
-        #[cfg(test)]
+        /// sync word (read only once the sentinels have settled).
         pub(crate) fn copied_word(&self) -> Option<u32> {
             // SAFETY: a shared 4-byte buffer; the caller waits for every
             // sentinel to finish, so no copy writes it during the read.
@@ -490,14 +695,78 @@ mod metal {
         }
 
         /// Zero the ring's copy of the word, so that a test can tell a fresh
-        /// copy from an old one (tests; with every sentinel settled).
-        #[cfg(test)]
+        /// copy from an old one (with every sentinel settled).
         pub(crate) fn clear_copied_word(&self) {
             if let Some(sync) = &self.sync {
                 // SAFETY: as `copied_word`.
                 unsafe { sync.copy.contents().cast::<u32>().write_volatile(0) };
             }
         }
+
+        /// The ring's part of a paced frame before F-249, timed in parts
+        /// (F-249's Gate 0): read every finished sentinel and release it,
+        /// then encode and commit this frame's, all before the hold. A
+        /// [`GpuEndSource::Sentinel`] ring only.
+        pub(crate) fn legacy_after_present_timed(
+            &mut self,
+            frame_id: Option<u64>,
+            submitted_ns: u64,
+        ) -> LegacySplit {
+            use std::time::Instant;
+
+            let start = Instant::now();
+            self.newest = None;
+            self.done.clear();
+            let (mut reads, mut releases) = (Duration::ZERO, Duration::ZERO);
+            loop {
+                let read_at = Instant::now();
+                let front = self.read_front();
+                reads += read_at.elapsed();
+                let Some(finished) = front else {
+                    break;
+                };
+                self.note(finished);
+                let release_at = Instant::now();
+                self.in_flight.pop_front();
+                releases += release_at.elapsed();
+            }
+            let waiting = !self.in_flight.is_empty();
+            let _ = self.age.observe(self.newest, waiting);
+            let commit_at = Instant::now();
+            if let Some(queue) = &self.queue
+                && let Some(buffer) = (self.in_flight.len() < IN_FLIGHT)
+                    .then(|| encode_sentinel(queue, self.sync.as_ref()))
+                    .flatten()
+            {
+                autoreleasepool(|_| buffer.commit());
+                self.in_flight.push_back(Sentinel {
+                    buffer,
+                    frame_id,
+                    submitted_ns,
+                });
+            }
+            let commit = commit_at.elapsed();
+            LegacySplit {
+                total: start.elapsed(),
+                reads,
+                releases,
+                commit,
+            }
+        }
+    }
+
+    /// The parts of the ring's pre-F-249 paced-frame work (tests).
+    #[cfg(test)]
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct LegacySplit {
+        /// All of it, as the frame's path paid it.
+        pub total: Duration,
+        /// The `status` (and `GPUEndTime`) reads.
+        pub reads: Duration,
+        /// Releasing the finished sentinels.
+        pub releases: Duration,
+        /// Encoding and committing the frame's sentinel.
+        pub commit: Duration,
     }
 
     /// A command buffer enqueued and not committed. Metal schedules a
@@ -505,7 +774,7 @@ mod metal {
     /// after it is scheduled until it is committed, which dropping it does
     /// (tests).
     #[cfg(test)]
-    pub(crate) struct QueueHold(Retained<ProtocolObject<dyn MTLCommandBuffer>>);
+    pub(crate) struct QueueHold(CommandBuffer);
 
     #[cfg(test)]
     impl Drop for QueueHold {
@@ -514,10 +783,11 @@ mod metal {
         }
     }
 
-    /// Commit one sentinel on wgpu's raw queue: empty, or with one 4-byte
-    /// blit copy of the sync word when the ring has one. `None` when Metal
-    /// gives no buffer or no blit encoder; an encoder-less buffer is then
-    /// dropped uncommitted.
+    /// Encode one sentinel on wgpu's raw queue, never enqueued or committed:
+    /// empty, or with one 4-byte blit copy of the sync word when the ring
+    /// has one. `None` when Metal gives no buffer or no blit encoder; an
+    /// encoder-less buffer is then dropped uncommitted, which Metal allows
+    /// (wgpu-hal's `discard_encoding` does the same).
     ///
     /// An empty buffer records no resource, and wgpu-hal commits its own
     /// internal buffers on this queue the same way
@@ -527,10 +797,10 @@ mod metal {
     /// buffer retains them until it completes (Metal's default). As in
     /// wgpu-hal, the messages run inside an autorelease pool; the buffer
     /// returned is retained, so it outlives the pool.
-    fn commit_sentinel(
+    fn encode_sentinel(
         queue: &ProtocolObject<dyn MTLCommandQueue>,
         sync: Option<&SyncWord>,
-    ) -> Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+    ) -> Option<CommandBuffer> {
         autoreleasepool(|_| {
             let buffer = queue.commandBuffer()?;
             if let Some(sync) = sync {
@@ -548,7 +818,6 @@ mod metal {
                 }
                 blit.endEncoding();
             }
-            buffer.commit();
             Some(buffer)
         })
     }
@@ -579,9 +848,24 @@ impl GpuCompletion {
         Self
     }
 
+    pub const fn set_source(&mut self, _source: GpuEndSource) {}
+
+    pub const fn source(&self) -> GpuEndSource {
+        GpuEndSource::Sentinel
+    }
+
     #[inline]
     pub const fn submit_returned() -> u64 {
         0
+    }
+
+    #[inline]
+    pub const fn before_submit(&self) {}
+
+    pub const fn commit_after_submit(&mut self, _frame_id: Option<u64>, _submitted_ns: u64) {}
+
+    pub const fn after_present_call(&mut self) -> GpuCostSample {
+        GpuCostSample::Unmeasured
     }
 
     pub const fn after_present(
@@ -617,6 +901,11 @@ mod tests {
     /// The sentinel against a raw-Metal stand-in frame's own GPU end (F-11).
     #[cfg(target_os = "macos")]
     mod stand_in;
+
+    /// Each [`GpuEndSource`] against the stand-in frames' own GPU ends, and
+    /// the probe that times them (F-249).
+    #[cfg(target_os = "macos")]
+    mod gpu_end;
 
     // The headless Metal tests run one at a time, and one at a time with
     // every other kui-host test that opens a Metal device (F-255), so that

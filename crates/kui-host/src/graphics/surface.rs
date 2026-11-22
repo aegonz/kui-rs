@@ -22,10 +22,13 @@
 //! On macOS the surface sits on the window's own Metal layer
 //! (`super::metal_layer`), which reports each drawable's presented time
 //! into a ring: [`WindowSurface::drain_presented`] reads it. After each
-//! submit, an empty sentinel command buffer on the GPU's queue measures
-//! the GPU's time ([`GpuCompletion`]). A paced frame commits it before the
-//! present call's hold, which would otherwise count as GPU time; any other
-//! frame after its present call, which the sentinel then does not delay.
+//! submit, a command buffer that ends the frame on the GPU's queue measures
+//! the GPU's time ([`GpuCompletion`], [`GpuEndSource`]): by default an empty
+//! sentinel. A paced frame commits it before the present call's hold, which
+//! would otherwise count as GPU time; any other frame after its present
+//! call, which the commit then does not delay. Every frame reads the
+//! earlier frames' finished buffers after its present call, off a paced
+//! frame's measured path (F-249).
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -39,7 +42,7 @@ use wgpu::{
 };
 use winit::window::Window;
 
-use super::gpu_completion::{FrameGpuCost, GpuCompletion, GpuCostSample};
+use super::gpu_completion::{FrameGpuCost, GpuCompletion, GpuCostSample, GpuEndSource};
 use crate::app::pace_wait::PaceWait;
 
 /// What a frame draws onto: the acquired drawable's texture and the
@@ -62,15 +65,15 @@ pub struct Presentation {
     /// The submit returned.
     pub submitted: Instant,
     /// The frame was ready for its present call: a paced frame's hold
-    /// started here, after its submit and its GPU sentinel; any other
-    /// frame's is `submitted`.
+    /// started here, after its submit and its GPU sentinel's commit; any
+    /// other frame's is `submitted`.
     pub ready: Instant,
     /// `Queue::present` returned.
     pub present_called: Instant,
     /// The drawable the frame was presented in, which its presented reading
     /// names (macOS); `None` elsewhere.
     pub drawable_id: Option<u64>,
-    /// The GPU's time as the sentinels knew it after this present.
+    /// The GPU's time as the ring knew it after this present call.
     pub gpu_cost: GpuCostSample,
     /// The newest frame whose GPU sentinel finished, with its GPU time.
     /// Every frame the present found finished is [`WindowSurface::gpu_done`].
@@ -422,18 +425,16 @@ impl WindowSurface {
     }
 
     /// Make the frame's sync word and copy it in every GPU sentinel from
-    /// now on, so that a frame's measured GPU time ends at its last pass
+    /// now on, so that a frame's measured GPU time ends at its last write
     /// (macOS): an empty sentinel shares nothing with the frame, and Metal
     /// may end it while the frame still runs. The word is
-    /// [`Self::sync_word`], a 4-byte storage buffer. From the next frame
-    /// on, every frame's last pass must write it: a 1-pixel draw at the
-    /// pass's end, in its own small pipeline whose fragment stage stores
-    /// any value to the word. A frame that skips it is measured worse
-    /// than with an empty sentinel: the copy, sharing nothing with that
-    /// frame, may run beside it and end before it. GPU work encoded after
-    /// the pass that writes the word (a copy onto the drawable after the
-    /// scene, say) is not covered either: the word must be the frame's
-    /// last write. Without a Metal device
+    /// [`Self::sync_word`], a 4-byte storage and copy-destination buffer.
+    /// From the next frame on, every frame must write it last: a frame that
+    /// ends with a copy onto the drawable copies any 4 bytes into it right
+    /// after (`copy_buffer_to_buffer`); one that ends with a pass draws a
+    /// 1-pixel draw at the pass's end, in its own small pipeline whose
+    /// fragment stage stores any value to the word. A frame that skips it
+    /// is measured as with an empty sentinel. Without a Metal device
     /// nothing changes and [`Self::sync_word`] is `None`.
     ///
     /// The copy costs the frame thread a blit encoder per frame: on a quiet
@@ -443,6 +444,17 @@ impl WindowSurface {
     #[must_use]
     pub fn with_sync_word(mut self) -> Self {
         self.sync_word = self.gpu_completion.sync_word(&self.device);
+        self
+    }
+
+    /// Read each frame's GPU end from `source` ([`GpuEndSource`]; the
+    /// default is [`GpuEndSource::Sentinel`]). [`GpuEndSource::FrameEnd`]
+    /// needs a submit that runs on the frame thread, as the default and
+    /// kui-app's do, and kui-host's `wgpu-frame-end` feature; without
+    /// either each frame gets a sentinel.
+    #[must_use]
+    pub fn with_gpu_end(mut self, source: GpuEndSource) -> Self {
+        self.gpu_completion.set_source(source);
         self
     }
 
@@ -576,9 +588,10 @@ impl WindowSurface {
     /// Draw the held drawable through `encode`, then finish and submit it,
     /// hold the present call until `call_at` (a paced frame's instant, by
     /// the frame thread's wait), and present it. `frame_id` tags the
-    /// frame's GPU sentinel: a paced frame commits it after the submit,
-    /// before the hold, so the hold is not counted as GPU time; any other
-    /// frame after the present call, as before pacing. Without a held
+    /// frame's GPU end: a paced frame commits it after the submit, before
+    /// the hold, so the hold is not counted as GPU time; any other frame
+    /// after the present call, as before pacing. Every frame reads the
+    /// earlier frames' finished ends after its present call. Without a held
     /// drawable it acquires one first; a failed acquire returns its outcome
     /// and draws nothing.
     ///
@@ -607,23 +620,27 @@ impl WindowSurface {
         encode(&mut target);
         let commands = target.encoder.finish();
         let encoded_at = Instant::now();
+        self.gpu_completion.before_submit();
         (self.access.submit)(commands);
         let submitted_at = Instant::now();
         let submitted_ns = GpuCompletion::submit_returned();
-        let (ready, present_called_at, gpu_cost) = match call_at {
+        let (ready, present_called_at) = match call_at {
             Some(at) => {
-                let gpu_cost = self.gpu_completion.after_present(frame_id, submitted_ns);
+                self.gpu_completion
+                    .commit_after_submit(frame_id, submitted_ns);
                 let ready = self.pace_wait.until(at).from;
                 self.queue.present(frame);
-                (ready, Instant::now(), gpu_cost)
+                (ready, Instant::now())
             }
             None => {
                 self.queue.present(frame);
                 let called = Instant::now();
-                let gpu_cost = self.gpu_completion.after_present(frame_id, submitted_ns);
-                (submitted_at, called, gpu_cost)
+                self.gpu_completion
+                    .commit_after_submit(frame_id, submitted_ns);
+                (submitted_at, called)
             }
         };
+        let gpu_cost = self.gpu_completion.after_present_call();
         #[cfg(target_os = "macos")]
         let drawable_id = self.drawable_book.presented();
         #[cfg(not(target_os = "macos"))]
@@ -639,8 +656,8 @@ impl WindowSurface {
         })
     }
 
-    /// Every frame whose GPU sentinel the last present found finished,
-    /// oldest first, with its GPU time (the newest is the presentation's
+    /// Every frame whose GPU end the last present found finished, oldest
+    /// first, with its GPU time (the newest is the presentation's
     /// `gpu_newest`). Read by reference: the loop takes it only when paced.
     #[inline]
     pub fn gpu_done(&self) -> &[FrameGpuCost] {
@@ -1256,6 +1273,232 @@ mod tests {
         assert_eq!(
             copied, expected,
             "each sentinel copies its own frame's word"
+        );
+        drop(window);
+        drop(layer);
+    }
+
+    /// A frame that ends as kui-app's does, with a copy onto the drawable
+    /// (F-249): [`SYNC_HEAVY_PASSES`] clear passes on a 16 MiB target, the
+    /// copy of its corner onto the drawable, and, with a word, the frame's
+    /// value (a 4-byte buffer) copied into it right after, in the same
+    /// encoder.
+    #[cfg(target_os = "macos")]
+    struct CopyFrame {
+        heavy: wgpu::Texture,
+        heavy_view: wgpu::TextureView,
+        value: wgpu::Buffer,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl CopyFrame {
+        fn new(device: &wgpu::Device, format: TextureFormat) -> Self {
+            let heavy = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("copy_frame_heavy"),
+                size: wgpu::Extent3d {
+                    width: 2048,
+                    height: 2048,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let heavy_view = heavy.create_view(&wgpu::TextureViewDescriptor::default());
+            let value = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("copy_frame_value"),
+                size: 4,
+                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            Self {
+                heavy,
+                heavy_view,
+                value,
+            }
+        }
+
+        fn encode(&self, target: &mut SurfaceFrame, word: Option<&wgpu::Buffer>) {
+            for _ in 0..SYNC_HEAVY_PASSES {
+                drop(SyncWordDraw::pass(
+                    &mut target.encoder,
+                    &self.heavy_view,
+                    "copy_frame_heavy",
+                ));
+            }
+            target.encoder.copy_texture_to_texture(
+                self.heavy.as_image_copy(),
+                target.texture.as_image_copy(),
+                wgpu::Extent3d {
+                    width: target.texture.width(),
+                    height: target.texture.height(),
+                    depth_or_array_layers: 1,
+                },
+            );
+            if let Some(word) = word {
+                target
+                    .encoder
+                    .copy_buffer_to_buffer(&self.value, 0, word, 0, 4);
+            }
+        }
+    }
+
+    /// `source`'s sentinels through the surface's own present, for frames
+    /// that end with a drawable copy and write the sync word right after it
+    /// (F-249): each sentinel copies its own frame's value, also after the
+    /// surface takes three drawables (frame 4) and after the ring makes a
+    /// second word (frame 6), which a held sentinel encoded with the first
+    /// word would miss.
+    #[cfg(target_os = "macos")]
+    fn the_word_after_the_drawable_copy(source: GpuEndSource, test: &str) {
+        const FRAMES: u32 = 8;
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+        let Some(bare) = bare_surface(wgpu::TextureUsages::COPY_DST, test) else {
+            return;
+        };
+        let BareSurface {
+            window,
+            device,
+            queue,
+            layer,
+            _root,
+        } = bare;
+        let mut window = window.with_sync_word().with_gpu_end(source);
+        let mut word = window
+            .sync_word()
+            .expect("a Metal device makes a word")
+            .clone();
+        let frame = CopyFrame::new(&device, window.format());
+        let mut copied = Vec::with_capacity(FRAMES as usize);
+        for index in 1..=FRAMES {
+            if index == 4 {
+                window.set_drawables(3).expect("three drawables");
+            }
+            if index == 6 {
+                word = window
+                    .gpu_completion
+                    .sync_word(&device)
+                    .expect("a second word");
+            }
+            queue.write_buffer(&frame.value, 0, &index.to_le_bytes());
+            window
+                .present(Some(u64::from(index)), None, |target| {
+                    frame.encode(target, Some(&word));
+                })
+                .expect("a present on the bare layer");
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(WAIT),
+                })
+                .expect("the frame completes");
+            let deadline = std::time::Instant::now() + WAIT;
+            while !window.gpu_completion.settled() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the sentinel completes"
+                );
+                std::thread::yield_now();
+            }
+            copied.push(window.gpu_completion.copied_word());
+            window.gpu_completion.clear_copied_word();
+        }
+        let expected: Vec<Option<u32>> = (1..=FRAMES).map(Some).collect();
+        assert_eq!(
+            copied, expected,
+            "{source:?}: each sentinel copies its own frame's word"
+        );
+        drop(window);
+        drop(layer);
+    }
+
+    /// See [`the_word_after_the_drawable_copy`]: a sentinel encoded and
+    /// committed after each submit. Needs a Metal device, not a window.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_sentinel_copies_the_word_written_after_the_drawable_copy() {
+        the_word_after_the_drawable_copy(
+            GpuEndSource::Sentinel,
+            "a_sentinel_copies_the_word_written_after_the_drawable_copy",
+        );
+    }
+
+    /// See [`the_word_after_the_drawable_copy`]: a sentinel encoded after
+    /// each present call and committed after the next submit. Needs a Metal
+    /// device, not a window.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_pre_encoded_sentinel_copies_the_word_written_after_the_drawable_copy() {
+        the_word_after_the_drawable_copy(
+            GpuEndSource::PreEncodedSentinel,
+            "a_pre_encoded_sentinel_copies_the_word_written_after_the_drawable_copy",
+        );
+    }
+
+    /// Through the surface's own present and a real drawable (F-249): the
+    /// frame end KUI's wgpu-core patch hands over is the frame's own last
+    /// buffer, which holds the drawable copy and carries the frame
+    /// encoder's label, "kui-frame"; not wgpu-core's present barrier, the
+    /// submit's last buffer, which wgpu-hal relabels "(wgpu internal)
+    /// Signal" and Metal stamps tens of µs after the frame. Every frame
+    /// after the first reports a fresh cost. Needs a Metal device, not a
+    /// window.
+    #[cfg(all(target_os = "macos", feature = "wgpu-frame-end"))]
+    #[test]
+    fn a_frame_end_through_a_drawable_is_the_frames_own_buffer() {
+        const TEST: &str = "a_frame_end_through_a_drawable_is_the_frames_own_buffer";
+        const FRAMES: u32 = 8;
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+        let Some(bare) = bare_surface(wgpu::TextureUsages::COPY_DST, TEST) else {
+            return;
+        };
+        let BareSurface {
+            window,
+            device,
+            queue: _queue,
+            layer,
+            _root,
+        } = bare;
+        let mut window = window.with_gpu_end(GpuEndSource::FrameEnd);
+        let frame = CopyFrame::new(&device, window.format());
+        let mut labels = Vec::with_capacity(FRAMES as usize);
+        let mut costs = Vec::with_capacity(FRAMES as usize);
+        for index in 1..=FRAMES {
+            let presentation = window
+                .present(Some(u64::from(index)), None, |target| {
+                    frame.encode(target, None);
+                })
+                .expect("a present on the bare layer");
+            labels.push(window.gpu_completion.newest_label());
+            costs.push(presentation.gpu_cost);
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(WAIT),
+                })
+                .expect("the frame completes");
+            let deadline = std::time::Instant::now() + WAIT;
+            while !window.gpu_completion.settled() {
+                assert!(std::time::Instant::now() < deadline, "the frame completes");
+                std::thread::yield_now();
+            }
+        }
+        assert!(
+            labels
+                .iter()
+                .all(|label| label.as_deref() == Some("kui-frame")),
+            "each frame end is the frame's own buffer: {labels:?}"
+        );
+        assert!(
+            costs[1..]
+                .iter()
+                .all(|cost| matches!(cost, GpuCostSample::Fresh(_))),
+            "each later frame reports a fresh cost: {costs:?}"
         );
         drop(window);
         drop(layer);
