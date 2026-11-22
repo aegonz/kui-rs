@@ -2,7 +2,7 @@
 //!
 //! A [`TextEngine`](crate::TextEngine) hands its resolved faces out as a
 //! [`RasterFonts`] snapshot; a raster thread keeps a [`GlyphRasterizer`] of
-//! its own and rasterizes any glyph cache key against them, with no
+//! its own and rasterizes any glyph key against them, with no
 //! `FontSystem` and no lock.
 
 use std::sync::Arc;
@@ -10,6 +10,8 @@ use std::sync::Arc;
 use cosmic_text::{CacheKey, CacheKeyFlags, SwashImage};
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::{Angle, Format, Transform, Vector};
+
+use crate::GlyphKey;
 
 /// A face as glyph cache keys name it: its font-database id and weight.
 /// Equal in every engine built from one
@@ -65,6 +67,12 @@ impl RasterFonts {
     #[must_use]
     pub fn for_glyph(&self, key: &CacheKey) -> Option<&RasterFont> {
         self.get(FaceKey::of(key))
+    }
+
+    /// The face a [`GlyphKey`] names.
+    #[must_use]
+    pub fn for_key(&self, key: GlyphKey) -> Option<&RasterFont> {
+        self.get(key.face())
     }
 
     /// The faces held.
@@ -149,6 +157,21 @@ impl GlyphRasterizer {
         )
         .render_into(&mut scaler, key.glyph_id, out)
     }
+
+    /// Rasterize the glyph `key` names from `font` into `out`: the same
+    /// pixels and placement as [`Self::rasterize`] of the cache key it
+    /// wraps. The placement is from the glyph's whole-pixel position
+    /// ([`crate::PositionedGlyph::locate`]).
+    ///
+    /// `font` must be the face `key` names ([`RasterFonts::for_key`]).
+    pub fn rasterize_key(
+        &mut self,
+        font: &RasterFont,
+        key: GlyphKey,
+        out: &mut RasterImage,
+    ) -> bool {
+        self.rasterize(font, key.cache_key(), out)
+    }
 }
 
 #[cfg(test)]
@@ -157,7 +180,18 @@ mod tests {
 
     use super::*;
     use crate::library::tests::{PLEX, PLEX_ITALIC, TUFFY, bundled};
-    use crate::{TextEngine, TextStyle};
+    use crate::{FontLibrary, TextEngine, TextOverflow, TextStyle};
+
+    /// Tuffy (the default, with no italic face), IBM Plex Sans and its
+    /// italic.
+    fn three_faces() -> FontLibrary {
+        bundled()
+            .font_data(TUFFY)
+            .font_data(PLEX)
+            .font_data(PLEX_ITALIC)
+            .default_family("Tuffy")
+            .build()
+    }
 
     #[test]
     fn handles_are_send_and_sync() {
@@ -206,12 +240,7 @@ mod tests {
 
     #[test]
     fn the_rasterizer_matches_cosmic() {
-        let library = bundled()
-            .font_data(TUFFY)
-            .font_data(PLEX)
-            .font_data(PLEX_ITALIC)
-            .default_family("Tuffy")
-            .build();
+        let library = three_faces();
         let mut engine = TextEngine::new(&library);
         let keys = cache_keys(&mut engine, 200);
         assert_eq!(keys.len(), 200);
@@ -253,5 +282,150 @@ mod tests {
             assert!(out.data == theirs.data, "{key:?}: pixels differ");
         }
         assert!(drawn > 150, "anchor: most keys draw ({drawn})");
+    }
+
+    #[test]
+    fn a_glyph_key_wraps_its_cache_key() {
+        let library = three_faces();
+        let mut engine = TextEngine::new(&library);
+        let keys = cache_keys(&mut engine, 200);
+        assert_eq!(keys.len(), 200);
+        let mut wrapped: Vec<GlyphKey> = Vec::new();
+        for key in &keys {
+            let glyph = GlyphKey::new(*key);
+            assert_eq!(glyph.cache_key(), *key);
+            assert_eq!(glyph.face(), FaceKey::of(key));
+            assert_eq!(glyph.glyph_id(), key.glyph_id);
+            assert_eq!(glyph.font_size().to_bits(), key.font_size_bits);
+            assert!(!wrapped.contains(&glyph), "distinct keys stay distinct");
+            wrapped.push(glyph);
+        }
+    }
+
+    #[test]
+    fn rasterize_key_draws_what_rasterize_draws() {
+        let library = three_faces();
+        let mut engine = TextEngine::new(&library);
+        let keys = cache_keys(&mut engine, 200);
+        let fonts = engine.raster_fonts();
+        let (mut ours, mut theirs) = (GlyphRasterizer::new(), GlyphRasterizer::new());
+        let (mut a, mut b) = (RasterImage::new(), RasterImage::new());
+        let mut drawn = 0;
+        for key in keys {
+            let glyph = GlyphKey::new(key);
+            let font = fonts.for_key(glyph).expect("the engine resolved the face");
+            assert_eq!(
+                font.as_swash().data.as_ptr(),
+                fonts.for_glyph(&key).unwrap().as_swash().data.as_ptr()
+            );
+            let drew = ours.rasterize_key(font, glyph, &mut a);
+            assert_eq!(drew, theirs.rasterize(font, key, &mut b), "{key:?}");
+            drawn += usize::from(drew);
+            let (p, q) = (a.placement, b.placement);
+            assert_eq!(
+                (p.left, p.top, p.width, p.height, a.content),
+                (q.left, q.top, q.width, q.height, b.content),
+                "{key:?}"
+            );
+            assert!(a.data == b.data, "{key:?}: pixels differ");
+        }
+        assert!(drawn > 150, "anchor: most keys draw ({drawn})");
+    }
+
+    #[test]
+    fn locate_is_the_line_origin_position_of_the_shape_alone() {
+        let library = three_faces();
+        let mut engine = TextEngine::new(&library);
+        let (mut glyphs, mut binned, mut flipped) = (0, 0, 0);
+        for scale in [1.0, 1.5, 2.0] {
+            for size in [9.0, 13.0, 17.5, 24.0] {
+                let base = TextStyle::default().font_size(size);
+                for style in [
+                    base,
+                    base.italic(),
+                    base.font_family("IBM Plex Sans").letter_spacing(0.27),
+                    base.font_family("IBM Plex Sans").italic(),
+                ] {
+                    let shaped = engine
+                        .shape_style("AAPL 123.45 Wg@&% one two", &style, Some(90.0), scale)
+                        .clone();
+                    for run in shaped.glyph_runs() {
+                        for glyph in run.glyphs() {
+                            let (key, [x, y]) = glyph.locate(run.line_y());
+                            let at = glyph.physical((0.0, run.line_y()));
+                            assert_eq!((key, [x, y]), (GlyphKey::new(at.cache_key), [at.x, at.y]));
+                            let bin = key.cache_key().x_bin.as_float();
+                            // Resolved at a whole-pixel origin instead, the
+                            // glyph is the same one within a subpixel bin
+                            // and a pixel down: the bin and the truncated y
+                            // may differ, by f32 rounding of the origin.
+                            for (dx, dy) in [(1, 0), (7, 3), (64, 40), (1000, 250)] {
+                                let moved = glyph.physical((dx as f32, run.line_y() + dy as f32));
+                                let mut same = moved.cache_key;
+                                same.x_bin = key.cache_key().x_bin;
+                                assert_eq!(GlyphKey::new(same), key, "moved by ({dx}, {dy})");
+                                assert!(
+                                    (moved.y - (y + dy)).abs() <= 1,
+                                    "y {} against {}",
+                                    moved.y,
+                                    y + dy
+                                );
+                                flipped += usize::from(moved.y != y + dy);
+                                let there = moved.x as f32 + moved.cache_key.x_bin.as_float();
+                                let here = (x + dx) as f32 + bin;
+                                assert!((there - here).abs() <= 0.25, "{there} against {here}");
+                                flipped +=
+                                    usize::from(moved.cache_key.x_bin != key.cache_key().x_bin);
+                            }
+                            glyphs += 1;
+                            binned += usize::from(bin != 0.0);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(glyphs > 1000, "anchor: {glyphs} glyphs");
+        assert!(
+            binned * 2 > glyphs,
+            "anchor: most glyphs sit between pixels ({binned} of {glyphs})"
+        );
+        eprintln!(
+            "{flipped} bin or row changes in {} resolutions at a moved origin",
+            glyphs * 4
+        );
+    }
+
+    #[test]
+    fn only_the_lines_up_to_max_lines_are_displayed() {
+        let library = three_faces();
+        let mut engine = TextEngine::new(&library);
+        let text = "one two three four five six seven eight";
+        let capped = TextStyle::default()
+            .font_size(16.0)
+            .max_lines(2)
+            .overflow(TextOverflow::Clip);
+        let shaped = engine.shape_style(text, &capped, Some(40.0), 1.0).clone();
+        assert!(
+            shaped.glyph_runs().len() > 2,
+            "anchor: it wraps past two lines"
+        );
+        let shown = shaped.displayed_runs();
+        assert_eq!(shown.len(), 2);
+        assert_eq!(Some(shown[1].line_y()), shaped.last_baseline());
+        let all = engine
+            .shape_style(text, &capped.max_lines(0), Some(40.0), 1.0)
+            .clone();
+        assert_eq!(
+            all.displayed_runs().len(),
+            all.glyph_runs().len(),
+            "control: uncapped"
+        );
+        let empty = engine.shape_style("", &capped, None, 1.0).clone();
+        assert!(
+            empty
+                .displayed_runs()
+                .iter()
+                .all(|run| run.glyphs().is_empty())
+        );
     }
 }

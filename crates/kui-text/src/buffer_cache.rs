@@ -4,6 +4,7 @@
 use cosmic_text::{CacheKey, LayoutGlyph};
 
 use crate::TextBuffer;
+use crate::glyph_key::GlyphKey;
 use crate::style::TextOverflow;
 use crate::style::TextStyle;
 use kui_types::Size;
@@ -78,6 +79,25 @@ impl PositionedGlyph {
     #[inline]
     pub(crate) const fn layout(&self) -> &LayoutGlyph {
         &self.glyph
+    }
+
+    /// The glyph's key and its whole-pixel position (x, then the baseline
+    /// y) relative to the text's top-left, for the run whose baseline is
+    /// `line_y` ([`GlyphRun::line_y`]), from the shape alone: the key and
+    /// position cosmic-text gives the glyph for a run origin of
+    /// `(0, line_y)`.
+    ///
+    /// Drawn at a whole-pixel origin, the glyph is at this position plus
+    /// the origin with the same key, so a label keeps its keys wherever it
+    /// is drawn. (Resolving the glyph at the final origin instead, as
+    /// the crate's `physical` does, adds the origin in `f32` before binning:
+    /// the bin can change with the origin, and the y truncation toward
+    /// zero differs above the origin.)
+    #[inline]
+    #[must_use]
+    pub fn locate(&self, line_y: f32) -> (GlyphKey, [i32; 2]) {
+        let physical = self.glyph.physical((0.0, line_y), 1.0);
+        (GlyphKey::new(physical.cache_key), [physical.x, physical.y])
     }
 
     /// Convert this shaped glyph into a physical glyph for a final run origin.
@@ -318,6 +338,23 @@ impl ShapedText {
     #[must_use]
     pub fn glyph_runs(&self) -> &[GlyphRun] {
         &self.glyph_runs
+    }
+
+    /// The glyph runs that are shown: those down to the last displayed
+    /// baseline ([`Self::last_baseline`], capped at the style's `max_lines`).
+    /// Text wrapped past `max_lines` keeps its other runs in
+    /// [`Self::glyph_runs`], outside the shape's size.
+    #[must_use]
+    pub fn displayed_runs(&self) -> &[GlyphRun] {
+        let Some(last) = self.last_baseline else {
+            return &[];
+        };
+        let shown = self
+            .glyph_runs
+            .iter()
+            .take_while(|run| run.line_y <= last)
+            .count();
+        &self.glyph_runs[..shown]
     }
 
     /// The laid-out size, letter spacing included.
