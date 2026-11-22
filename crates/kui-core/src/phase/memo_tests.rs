@@ -624,8 +624,8 @@ fn a_memo_read_in_semantics_survives_semantics_off() {
     let st = w.st;
     let memo = w.reader(Reader::new(st));
     let direct = w.reader(Reader::new(st));
-    // A mount marks Build to Props, so each reader's Semantics is marked
-    // here.
+    // Each reader mounted reading nothing in Semantics: the rereads give
+    // it its reads.
     w.reread(memo, SEMANTICS, &[Src::M(0)]);
     w.reread(direct, SEMANTICS, &[Src::C(0)]);
     w.frame();

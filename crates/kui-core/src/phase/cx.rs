@@ -543,8 +543,8 @@ impl BuildCx<'_> {
     }
 
     /// Mount a node with `body` under `parent` (a root when `None`) at
-    /// `at`. It runs Build to Props this frame, after this call, and the
-    /// parent's Measure and Place run too.
+    /// `at`. It runs Build to Props this frame, after this call, and
+    /// Semantics while it is on; the parent's Measure and Place run too.
     ///
     /// # Errors
     ///

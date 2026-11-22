@@ -595,6 +595,9 @@ pub(crate) struct Tree {
     hits: hit::Hits,
     /// The reconcile's keys and scratch index.
     keyed: reconcile::Keyed,
+    /// Semantics runs each frame ([`Phases::set_semantics`]), so a mount
+    /// marks it too.
+    semantics: bool,
     /// [`LayoutMutant::NoParentMark`] is planted.
     #[cfg(feature = "mutants")]
     no_parent_mark: bool,
@@ -721,7 +724,10 @@ impl Tree {
         self.deepest = self.deepest.max(depth);
         self.restructures += 1;
         self.work.reset_check(node);
-        self.dirty_all(node, LaneBits::from_bits(0b1_1111));
+        // Build to Props, and Semantics while it runs (F-230); while it is
+        // off its marks would drop, and turned on it runs every node's.
+        let lanes = 0b1_1111 | u8::from(self.semantics) << SEMANTICS;
+        self.dirty_all(node, LaneBits::from_bits(lanes));
         if !self.planted_no_parent_mark() {
             let last = self
                 .table
@@ -1008,7 +1014,6 @@ pub struct Phases {
     round: u8,
     visits: Visits,
     root: NodeId,
-    semantics: bool,
     /// Semantics was turned on: the next frame runs every node's.
     refresh_semantics: bool,
     input: dispatch::InputState,
@@ -1042,6 +1047,7 @@ impl Phases {
             },
             hits: hit::Hits::new(config.hit_index),
             keyed: reconcile::Keyed::default(),
+            semantics: false,
             #[cfg(feature = "mutants")]
             no_parent_mark: false,
             #[cfg(feature = "mutants")]
@@ -1078,7 +1084,6 @@ impl Phases {
             round: 1,
             visits: Visits::ZERO,
             root,
-            semantics: false,
             refresh_semantics: false,
             input: dispatch::InputState::new(),
             config,
@@ -1120,13 +1125,14 @@ impl Phases {
         Lease { phases: self }
     }
 
-    /// Run Semantics each frame (assistive technology is on). Turned on,
-    /// the next frame runs every node's Semantics: the marks dropped while
-    /// it was off are owed, a memo's check dirt among them (a memo left
-    /// flagged marks its readers no more until one validates it).
+    /// Run Semantics each frame (assistive technology is on), a mounted
+    /// node's in its first frame. Turned on, the next frame runs every
+    /// node's Semantics: the marks dropped while it was off are owed, a
+    /// memo's check dirt among them (a memo left flagged marks its readers
+    /// no more until one validates it).
     pub const fn set_semantics(&mut self, on: bool) {
-        self.refresh_semantics |= on && !self.semantics;
-        self.semantics = on;
+        self.refresh_semantics |= on && !self.tree.semantics;
+        self.tree.semantics = on;
     }
 
     /// Turn [`Config::recheck_memos`] on or off.
@@ -1319,7 +1325,7 @@ impl Phases {
         // The Place→Paint boundary: every placement is made, so `moved()`
         // names this frame's moves, each once, for Paint's records.
         let shown = full | self.lanes(PAINT..=PROPS, full, delta);
-        if self.semantics {
+        if self.tree.semantics {
             self.pass(SEMANTICS, full, delta);
             self.boundary(SEMANTICS);
         } else {
@@ -2141,7 +2147,8 @@ impl Lease<'_> {
         Some(write(state, &mut phases.marks))
     }
 
-    /// Mount a node with `body`; it runs Build to Props next frame.
+    /// Mount a node with `body`; it runs Build to Props next frame, and
+    /// Semantics while it is on ([`Phases::set_semantics`]).
     ///
     /// # Errors
     ///
