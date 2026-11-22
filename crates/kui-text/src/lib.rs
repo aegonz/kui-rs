@@ -72,7 +72,9 @@ pub use measurer::{TextMeasurer, TextMetrics};
 pub use numeric::{
     ALPHABET, FailClosed, GlyphPlace, NUMERIC_THREAD, NumericFace, ProofCost, ProofDigest,
 };
-pub use prewarm::{FontSpec, PrewarmReport, SHAPE_PLAN_CACHE_LIMIT, StylePrewarm};
+pub use prewarm::{
+    DeclaredStyles, FontSpec, PRINTABLE_ASCII, PrewarmReport, SHAPE_PLAN_CACHE_LIMIT, StylePrewarm,
+};
 pub use raster::{FaceKey, GlyphRasterizer, RasterFont, RasterFonts, RasterImage};
 pub use raster_cache::{GlyphRasterCache, RasterCacheStats, RasterizedGlyph};
 pub(crate) use shaped_text_cache::shape_cached;

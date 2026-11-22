@@ -23,10 +23,15 @@ mutants = []
 [dependencies]
 # Node-scoped rows are `PropId`s, and record reserves are sized by kind.
 kui-records.workspace = true
+# Each window's text engine (`Config::text`), built and prewarmed with the
+# window.
+kui-text.workspace = true
 
 [dev-dependencies]
 # The dependency gate reads `cargo metadata`.
 serde_json.workspace = true
+# The bundled face, for the text engine's tests (`tests/text.rs`).
+kui-text = { workspace = true, features = ["testing"] }
 # The allocation tests (`tests/allocations.rs`, and the node table's
 # steady-size test `tests/node_table_alloc.rs`) count with KUI's counting
 # allocator.

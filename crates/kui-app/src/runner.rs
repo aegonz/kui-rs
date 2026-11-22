@@ -153,8 +153,9 @@ impl std::error::Error for RunError {}
 /// `root` makes the root node's body, for the window's first viewport.
 /// `setup` runs once on the main thread, before the window's UI thread
 /// starts. It can add states and flags through [`CoreWindow::lease`], or
-/// make off-thread cells against [`CoreWindow::changes`]. The window's
-/// first frame writes everything.
+/// make off-thread cells against [`CoreWindow::changes`], and it may use
+/// the window's text engine, which is handed to the UI thread after it.
+/// The window's first frame writes everything.
 ///
 /// # Errors
 ///
@@ -407,9 +408,25 @@ impl App {
             HostWindowId::next(),
             Arc::new(CallsSink(self.proxy.clone())),
         ));
-        let core = make(first, &wake, options.config, drawing)
+        // The window's text engine is built and prewarmed here, on the main
+        // thread (`Phases::new`), and `make` runs the app's setup, which
+        // may use it.
+        let mut core = make(first, &wake, options.config.clone(), drawing)
             .with_occluded(occluded)
             .with_host_calls(Arc::clone(&calls));
+        if let Some(report) = core.phases().prewarm_report() {
+            tracing::info!(
+                styles = report.styles.len(),
+                total_us = report.total().as_micros(),
+                scan_us = report.scan().as_micros(),
+                face_build_us = report.face_build().as_micros(),
+                plan_us = report.plan().as_micros(),
+                "text engine prewarmed"
+            );
+        }
+        // The core moves to its UI thread next: the main thread is done with
+        // the text engine, and the UI thread's first use takes it over.
+        core.phases_mut().release_text();
         let proxy = self.proxy.clone();
         let died = self.proxy.clone();
         let thread = WindowLoop::new(WindowLoopParts {

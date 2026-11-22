@@ -19,11 +19,11 @@
 //!   rule and listed.
 //! - **The renderer** reaches no KUI crate but the plain data
 //!   ([`RENDERERS`]): `kui-render` only `kui-records` and `kui-types`; the
-//!   renderer bench also the crates the timing check steps (the core, the
-//!   host and its frame crate), the counters and the perf schema, and no
-//!   other KUI crate, through any feature. (The bench's own test,
-//!   `tests/headless.rs`, holds its window crates to kui-host and first
-//!   light.)
+//!   renderer bench also the crates the timing check steps (the core with
+//!   its text engine, the host and its frame crate), the counters and the
+//!   perf schema, and no other KUI crate, through any feature. (The
+//!   bench's own test, `tests/headless.rs`, holds its window crates to
+//!   kui-host and first light.)
 //! - **`kui-oracle`**, the pixel oracle the renderer is judged against,
 //!   reaches no KUI crate but `kui-records` and `kui-types` and no GPU or
 //!   window crate: it shares nothing with what it judges.
@@ -102,6 +102,7 @@ const RENDERERS: &[(&str, &[&str])] = &[
             "kui-perf-schema",
             "kui-records",
             "kui-render",
+            "kui-text",
             "kui-types",
         ],
     ),
