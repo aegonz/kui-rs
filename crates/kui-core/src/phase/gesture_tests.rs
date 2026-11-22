@@ -530,22 +530,34 @@ fn a_latch_outlives_a_leave_and_a_scroll_begun_over_nothing_drops() {
     );
 }
 
-/// An end with no latch goes nowhere: no node holds its sequence. Momentum
-/// begun over nothing latches nothing, and its cancel or end, with the
-/// pointer since come over a node, is not hit-tested to that node (as
-/// kui-app's cancel of a sequence kui-core never latched must not be).
-/// Control: a latched sequence's cancel reaches its node.
+/// An end with no latch goes nowhere: no node holds its sequence. With no
+/// wheel yet, or after a sequence that began while the pointer was out of
+/// the window, a cancel or an end with the pointer since come over a node
+/// is not hit-tested to it (as kui-app's cancel of a sequence kui-core
+/// never latched must not be). Control: a latched sequence's cancel
+/// reaches its node.
 #[test]
 fn an_end_with_no_latch_goes_nowhere() {
     let mut w = Win::new();
     let root = w.root();
     w.add(root, "inner", [100.0, 100.0, 100.0, 100.0], HANDLES);
     w.frame();
-    for end in [WheelPhase::Cancelled, WheelPhase::MomentumEnded] {
-        w.send(&[mv(700.0, 700.0)]);
-        assert!(w.send(&[scroll(1.0, WheelPhase::MomentumBegan)]).is_empty());
-        w.send(&[mv(150.0, 150.0)]);
-        assert!(w.send(&[scroll(0.0, end)]).is_empty(), "{end:?}");
+    w.send(&[mv(150.0, 150.0)]);
+    let ends = [WheelPhase::Cancelled, WheelPhase::MomentumEnded];
+    for end in ends {
+        assert!(
+            w.send(&[scroll(0.0, end)]).is_empty(),
+            "{end:?}, no wheel yet"
+        );
+    }
+    w.send(&[Input::Leave { stamp: stamp() }]);
+    assert!(w.send(&[scroll(0.0, WheelPhase::Began)]).is_empty());
+    w.send(&[mv(150.0, 150.0)]);
+    for end in ends {
+        assert!(
+            w.send(&[scroll(0.0, end)]).is_empty(),
+            "{end:?}, begun outside"
+        );
     }
     w.send(&[scroll(0.0, WheelPhase::Began)]);
     assert_eq!(
@@ -554,15 +566,41 @@ fn an_end_with_no_latch_goes_nowhere() {
     );
 }
 
-/// A list, a grip that captures on a down, and a pane, side by side.
-fn list_grip_pane() -> Win {
+/// Momentum that opens a sequence of its own over nothing goes nowhere, as
+/// a sequence the fingers begin over nothing does: a node that comes under
+/// the pointer takes none of its updates, and the next sequence begins
+/// afresh.
+#[test]
+fn momentum_begun_over_nothing_goes_nowhere() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.add(root, "inner", [100.0, 100.0, 100.0, 100.0], HANDLES);
+    w.frame();
+    w.send(&[mv(700.0, 700.0)]);
+    assert!(w.send(&[scroll(1.0, WheelPhase::MomentumBegan)]).is_empty());
+    w.send(&[mv(150.0, 150.0)]);
+    let rest = [
+        scroll(1.0, WheelPhase::Momentum),
+        scroll(0.0, WheelPhase::MomentumEnded),
+    ];
+    assert!(w.send(&rest).is_empty());
+    assert_eq!(
+        w.send(&[scroll(1.0, WheelPhase::MomentumBegan)]),
+        ["inner wheel 1 at 50 50 MomentumBegan"],
+        "the next sequence"
+    );
+}
+
+/// A list, a grip that captures on a down, and a pane, side by side; and
+/// the grip.
+fn list_grip_pane() -> (Win, NodeId) {
     let mut w = Win::new();
     let root = w.root();
     w.add(root, "list", [0.0, 0.0, 100.0, 100.0], HANDLES);
-    w.add(root, "grip", [300.0, 0.0, 100.0, 100.0], CAPTURES);
+    let grip = w.add(root, "grip", [300.0, 0.0, 100.0, 100.0], CAPTURES);
     w.add(root, "pane", [600.0, 0.0, 100.0, 100.0], HANDLES);
     w.frame();
-    w
+    (w, grip)
 }
 
 /// A sequence's end opens the latch even when a captor takes it: a
@@ -572,7 +610,7 @@ fn list_grip_pane() -> Win {
 /// the list.
 #[test]
 fn an_end_under_a_captor_opens_the_latch() {
-    let mut w = list_grip_pane();
+    let (mut w, _) = list_grip_pane();
     w.send(&[mv(50.0, 50.0)]);
     for phase in [WheelPhase::Began, WheelPhase::Ended] {
         w.send(&[scroll(1.0, phase)]);
@@ -597,7 +635,7 @@ fn an_end_under_a_captor_opens_the_latch() {
 /// its end too, stays on the grip though the pointer is over the pane.
 #[test]
 fn a_captor_holds_the_sequence_it_began() {
-    let mut w = list_grip_pane();
+    let (mut w, _) = list_grip_pane();
     w.send(&[mv(50.0, 50.0)]);
     for phase in [WheelPhase::Began, WheelPhase::Changed, WheelPhase::Ended] {
         w.send(&[scroll(1.0, phase)]);
@@ -625,6 +663,53 @@ fn a_captor_holds_the_sequence_it_began() {
             "grip wheel 1 at 350 50 Changed",
             "grip wheel 0 at 350 50 Ended",
             "grip wheel 0 at 350 50 Cancelled"
+        ]
+    );
+}
+
+/// A captor that lets go in a wheel of a sequence another node holds does
+/// not take that sequence: its next wheel goes back to the list it began
+/// over.
+#[test]
+fn a_captor_letting_go_in_a_wheel_leaves_the_latch() {
+    let (mut w, grip) = list_grip_pane();
+    w.send(&[mv(50.0, 50.0), scroll(1.0, WheelPhase::Began)]);
+    w.send(&[mv(350.0, 50.0), down(350.0, 50.0)]);
+    w.phases.lease().body_mut::<Pad>(grip).unwrap().releases_on = "wheel";
+    w.take();
+    assert_eq!(
+        w.send(&[scroll(1.0, WheelPhase::Changed)]),
+        ["grip wheel 1 at 50 50 Changed"]
+    );
+    assert_eq!(w.phases.captor(), None, "the grip let go");
+    assert_eq!(
+        w.send(&[scroll(1.0, WheelPhase::Changed)]),
+        ["list wheel 1 at 350 50 Changed"]
+    );
+}
+
+/// A captor holds a sequence no node held when it reached the captor:
+/// momentum that opens its own sequence under the grip, and after the
+/// capture its update and end stay on the grip, not the pane under the
+/// pointer.
+#[test]
+fn a_captor_holds_momentum_that_opens_under_it() {
+    let (mut w, _) = list_grip_pane();
+    w.send(&[mv(350.0, 50.0), down(350.0, 50.0)]);
+    w.take();
+    assert_eq!(
+        w.send(&[scroll(1.0, WheelPhase::MomentumBegan)]),
+        ["grip wheel 1 at 50 50 MomentumBegan"]
+    );
+    w.send(&[up(350.0, 50.0), mv(650.0, 50.0)]);
+    assert_eq!(
+        w.send(&[
+            scroll(1.0, WheelPhase::Momentum),
+            scroll(0.0, WheelPhase::MomentumEnded)
+        ]),
+        [
+            "grip wheel 1 at 350 50 Momentum",
+            "grip wheel 0 at 350 50 MomentumEnded"
         ]
     );
 }

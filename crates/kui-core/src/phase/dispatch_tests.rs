@@ -26,6 +26,9 @@ pub(super) struct Pad {
     captures: bool,
     /// It gives the pointer back on a move.
     releases: bool,
+    /// When not empty, it gives the pointer back on the events whose log
+    /// line (after its name) starts with this.
+    pub(super) releases_on: &'static str,
     /// It takes the focus on a key, on a long press and in a focus event's
     /// handler.
     pub(super) focuses: bool,
@@ -138,6 +141,9 @@ impl Body for Pad {
         if self.releases && matches!(event, Event::Move { .. }) {
             cx.release();
         }
+        if !self.releases_on.is_empty() && short(event).starts_with(self.releases_on) {
+            cx.release();
+        }
         if self.handles && !matches!(event, Event::Enter | Event::Leave) {
             Handled::Yes
         } else {
@@ -229,6 +235,7 @@ impl Win {
             handles: how.handles,
             captures: how.captures,
             releases: how.releases,
+            releases_on: "",
             focuses: false,
             drags: false,
             asks_on: "",
