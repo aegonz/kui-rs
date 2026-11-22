@@ -678,6 +678,21 @@ mod metal {
             self.held.as_ref().map(|held| held.status())
         }
 
+        /// Commit the held sentinel if something enqueued it, which the
+        /// ring never does: an enqueued buffer left uncommitted blocks its
+        /// queue, and wgpu's queue waits for idle when it drops, so a test
+        /// of a broken ring would hang instead of failing.
+        pub(crate) fn commit_enqueued_held(&mut self) {
+            if self
+                .held
+                .as_ref()
+                .is_some_and(|held| held.status() != MTLCommandBufferStatus::NotEnqueued)
+                && let Some(held) = self.held.take()
+            {
+                autoreleasepool(|_| held.commit());
+            }
+        }
+
         /// The sync word's Metal buffer, for a test's raw-Metal frame to
         /// write.
         pub(crate) fn sync_word_raw(&self) -> Option<&ProtocolObject<dyn MTLBuffer>> {

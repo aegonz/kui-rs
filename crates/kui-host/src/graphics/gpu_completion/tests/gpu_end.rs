@@ -271,6 +271,9 @@ fn pre_encoded_run(frames: usize, held_for: Duration) -> Option<Vec<PreEncoded>>
             commit_ns,
         });
     }
+    // A ring that enqueued its held sentinel would otherwise block the
+    // queue's teardown, and this test would hang instead of failing.
+    rig.ring.commit_enqueued_held();
     rig.finish();
     Some(readings)
 }
@@ -359,15 +362,20 @@ fn a_pre_encoded_sync_word_sentinel_waits_for_its_frames_last_pass() {
         starts.sort_unstable();
         let mut commits: Vec<u64> = run.iter().map(|reading| reading.commit_ns).collect();
         commits.sort_unstable();
+        let wrong_words = run
+            .iter()
+            .filter(|reading| reading.word.0 != reading.word.1)
+            .count();
         eprintln!(
             "gpu_completion F-249 gate 1 {name}: sentinel start − frame end ns min {} p50 {} \
-             max {}; commit ns p50 {} p95 {} max {}",
+             max {}; commit ns p50 {} p95 {} max {}; wrong words {wrong_words}/{}",
             starts[0],
             starts[starts.len() / 2],
             starts[starts.len() - 1],
             commits[commits.len() / 2],
             commits[(commits.len() * 95).div_ceil(100) - 1],
             commits[commits.len() - 1],
+            run.len(),
         );
         for (frame, reading) in run.iter().enumerate() {
             assert_eq!(
