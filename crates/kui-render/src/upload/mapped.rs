@@ -15,15 +15,30 @@
 //! is valid) and keeps it from being destroyed until the window closes.
 //! The window is write-only: write-combined memory is slow to read, and no
 //! Rust reference to it is ever made.
+//!
+//! Off Apple targets wgpu has no Metal hal (`wgpu::hal::api::Metal` exists
+//! only under wgpu-hal's `cfg(metal)`, which needs `target_vendor =
+//! "apple"`), so every Metal item here is gated to Apple targets and the
+//! `elsewhere` stub stands in: no device is Metal, no slab is ever made,
+//! and every window takes the queue-write route. Its types are
+//! uninhabited, so no slab, and no window into one, can exist there.
 #![allow(unsafe_code)]
 
+#[cfg(target_vendor = "apple")]
 use std::marker::PhantomData;
+#[cfg(target_vendor = "apple")]
 use std::ptr::NonNull;
 
+#[cfg(target_vendor = "apple")]
 use wgpu::hal::Device as _;
+#[cfg(target_vendor = "apple")]
 use wgpu::hal::api::Metal;
 
+#[cfg(not(target_vendor = "apple"))]
+pub(crate) use elsewhere::{MappedSlab, MappedWindow, is_metal};
+
 /// Whether `device` is a wgpu-core Metal device, so slabs can be mapped.
+#[cfg(target_vendor = "apple")]
 pub(crate) fn is_metal(device: &wgpu::Device) -> bool {
     // SAFETY: the hal device is only inspected for its presence; nothing is
     // destroyed or retained through it.
@@ -31,18 +46,21 @@ pub(crate) fn is_metal(device: &wgpu::Device) -> bool {
 }
 
 /// A shared-storage buffer and its CPU pointer.
+#[cfg(target_vendor = "apple")]
 pub(crate) struct MappedSlab {
     buffer: wgpu::Buffer,
     ptr: NonNull<u8>,
     len: u64,
 }
 
+#[cfg(target_vendor = "apple")]
 // SAFETY: the pointer is only written through inside `open`, which takes
 // `&mut self` and holds the buffer's hal guard, so one thread at a time
 // writes, whichever thread owns the slab. A `MTLBuffer`'s contents may be
 // written from any thread. The slab is not `Sync`.
 unsafe impl Send for MappedSlab {}
 
+#[cfg(target_vendor = "apple")]
 impl MappedSlab {
     /// A zeroed slab of `size` bytes with `usage | MAP_WRITE`, or `None`
     /// when the device is not Metal (the caller takes the queue-write
@@ -107,12 +125,14 @@ impl MappedSlab {
 }
 
 /// Write access to a mapped slab while its guard is held.
+#[cfg(target_vendor = "apple")]
 pub(crate) struct MappedWindow<'a> {
     ptr: NonNull<u8>,
     len: u64,
     _guard: PhantomData<&'a mut ()>,
 }
 
+#[cfg(target_vendor = "apple")]
 impl MappedWindow<'_> {
     /// Copy `bytes` to `offset`; `false` (nothing written) when the range
     /// passes the slab's end.
@@ -137,5 +157,53 @@ impl MappedWindow<'_> {
             }
         }
         fits
+    }
+}
+
+/// The stand-in off Apple targets, where wgpu has no Metal hal: the same
+/// names, with no slab ever made.
+#[cfg(not(target_vendor = "apple"))]
+mod elsewhere {
+    use std::convert::Infallible;
+    use std::marker::PhantomData;
+
+    /// No device is a Metal device here.
+    pub(crate) fn is_metal(_device: &wgpu::Device) -> bool {
+        false
+    }
+
+    /// Uninhabited: [`MappedSlab::new`] never makes one.
+    pub(crate) struct MappedSlab(Infallible);
+
+    impl MappedSlab {
+        /// Always `None`: the caller takes the queue-write route.
+        pub(crate) fn new(
+            _device: &wgpu::Device,
+            _label: &str,
+            _size: u64,
+            _usage: wgpu::BufferUsages,
+        ) -> Option<Self> {
+            None
+        }
+
+        pub(crate) fn buffer(&self) -> &wgpu::Buffer {
+            match self.0 {}
+        }
+
+        pub(crate) fn open<R>(
+            &mut self,
+            _write: impl FnOnce(&mut MappedWindow<'_>) -> R,
+        ) -> Option<R> {
+            match self.0 {}
+        }
+    }
+
+    /// Uninhabited, as no slab exists to open.
+    pub(crate) struct MappedWindow<'a>(Infallible, PhantomData<&'a mut ()>);
+
+    impl MappedWindow<'_> {
+        pub(crate) fn write(&mut self, _offset: u64, _bytes: &[u8]) -> bool {
+            match self.0 {}
+        }
     }
 }
