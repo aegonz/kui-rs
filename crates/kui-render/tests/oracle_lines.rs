@@ -314,6 +314,72 @@ fn line_turned_and_stretched() {
     );
 }
 
+#[test]
+fn line_snapped_caps_under_a_one_axis_stretch() {
+    // Snapped lines with every cap under rows stretched a quarter along and
+    // 4 across (and the other way): 8 px across, so half the snapped width
+    // reaches past what the footprint holds along the line (the local half
+    // width a quarter as long, plus a pixel). The cap is clamped to it and
+    // the frame squashed along, a round cap becoming an ellipse; dashes
+    // keep their device lengths. The shader and the oracle squash alike.
+    check(
+        "line_snapped_caps_under_a_one_axis_stretch",
+        OracleTolerance::LINE_ENDS,
+        &SCALES,
+        |scale| {
+            let mut scene = scene(240, 200, scale);
+            scene.rows.extend([
+                turned_row(0.25 * scale, 4.0 * scale, 0.0, 10.0 * scale, 10.0 * scale),
+                turned_row(4.0 * scale, 0.25 * scale, 0.0, 130.0 * scale, 10.0 * scale),
+            ]);
+            let mut items = Vec::new();
+            let (one, two) = (
+                RowIndex::new(1).expect("small"),
+                RowIndex::new(2).expect("small"),
+            );
+            for (k, cap) in [LineCap::Butt, LineCap::Square, LineCap::Round]
+                .into_iter()
+                .enumerate()
+            {
+                let snapped = |a, b, row, dash: u8| {
+                    LineRec::new(a, b, 2.0, Paint::slot(1), row)
+                        .with_cap(cap)
+                        .with_dash(dash)
+                        .with_common_flags(flags::SNAP)
+                };
+                let k = k as f32;
+                // Horizontal under row 1, vertical under row 2, then dashed.
+                items.push(Item::Line(snapped(
+                    [40.0, 3.0 + 6.0 * k],
+                    [300.0, 3.0 + 6.0 * k],
+                    one,
+                    0,
+                )));
+                items.push(Item::Line(snapped(
+                    [2.0 + 5.0 * k, 40.0],
+                    [2.0 + 5.0 * k, 600.0],
+                    two,
+                    0,
+                )));
+                items.push(Item::Line(snapped(
+                    [60.0, 22.0 + 6.0 * k],
+                    [500.0, 22.0 + 6.0 * k],
+                    one,
+                    1,
+                )));
+                items.push(Item::Line(snapped(
+                    [17.0 + 4.0 * k, 60.0],
+                    [17.0 + 4.0 * k, 700.0],
+                    two,
+                    3,
+                )));
+            }
+            scene.push(items);
+            scene
+        },
+    );
+}
+
 /// A loss of the slabs' contents takes the dash table with them: the FULL
 /// delta that rebuilds the window writes it again, so dashed lines draw as
 /// they did before the loss.

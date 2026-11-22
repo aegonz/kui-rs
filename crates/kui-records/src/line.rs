@@ -31,7 +31,13 @@ use crate::handles::RowIndex;
 ///   pixels wide.
 /// - `SNAP` on a line horizontal or vertical on the device rounds its width
 ///   to whole pixels (halves up, at least 1), puts its centre on a pixel
-///   centre (odd widths) or edge (even), and its ends on pixel edges.
+///   centre (odd widths) or edge (even), and its ends on pixel edges. Its
+///   width is the local width as the row stretches it across the line, so
+///   under a row that stretches one axis much more than the other a square
+///   or round cap could reach past the line's footprint: such a cap is
+///   clamped to what the footprint holds (the local cap as the row
+///   stretches it along the line, plus one pixel), and a round cap is then
+///   an ellipse. Dashes keep their lengths in snapped widths.
 /// - A line with `a == b` draws its cap's shape: nothing for a butt cap, a
 ///   square or a disc otherwise.
 /// - Dash lengths are in line widths; the pattern starts at `a`, and a dash

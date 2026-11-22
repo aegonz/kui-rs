@@ -13,7 +13,12 @@
 // - A snapped line that is horizontal or vertical on the device is
 //   stroked on the device too, with a whole-pixel width (halves up, at
 //   least 1), its centre on a pixel centre (odd widths) or edge (even),
-//   and its ends on pixel edges.
+//   and its ends on pixel edges. Its caps reach no further along the line
+//   than its footprint holds: the record's local reach as the row stretches
+//   it along, plus the pixel its ends' snap and the fringe leave. Where half
+//   the snapped width reaches further (a row stretched more across than
+//   along), the frame is squashed along by that ratio, so a round cap is an
+//   ellipse; dashes keep their device lengths.
 //
 // Coverage is the pixel's box filter (aa.wgsl), taken apart along and
 // across: the pixel square's projections come from each covector's two
@@ -28,9 +33,9 @@
 // misses: under a row that stretches one axis more than the other a
 // slanted stroke's frame is sheared on the device, and its corners' shares
 // reach pixels past them; a round cap's share, taken along its gradient,
-// does too. A pixel whose square misses the stroke's device box (its
-// square-capped box, or a round-capped stroke's own) covers nothing, so it
-// draws nothing; that keeps every drawn pixel inside the record's
+// does too. A pixel whose square misses the stroke's own device box (with
+// its caps; for round caps the box of its end ellipses) covers nothing, so
+// it draws nothing; that keeps every drawn pixel inside the record's
 // footprint.
 
 const LINE_BUTT: u32 = 0u;
@@ -40,6 +45,10 @@ const LINE_ROUND: u32 = 2u;
 // Two device coordinates closer than this are the same, for deciding
 // whether a snapped line is horizontal or vertical.
 const LINE_AXIS_EPSILON: f32 = 1.0e-3;
+
+// How far a square cap's corner reaches from the end, in half widths, at
+// any angle: the record's footprint grows its ends by this much.
+const LINE_SQUARE_REACH: f32 = 1.41421356;
 
 // The most dash periods a pixel sums, centred on the pixel's own.
 const LINE_MAX_PERIODS: i32 = 16;
@@ -57,7 +66,7 @@ struct LineOut {
     @location(4) @interpolate(flat) cap: u32,
     // The row whose clip box the strip crosses, or KUI_NO_CLIP.
     @location(5) @interpolate(flat) clip_row: u32,
-    // The stroke's device box: its centre, then its half extent.
+    // The stroke's device box: its least corner, then its greatest.
     @location(6) @interpolate(flat) stroke_box: vec4<f32>,
 }
 
@@ -123,13 +132,21 @@ fn line_vertex(vertex: u32, record: u32) -> LineOut {
     var v_axis: vec2<f32>;
     var len: f32;
     var width: f32;
+    // The frame's device length per unit along: below 1 where a snapped
+    // line's caps are squashed into its footprint.
+    var squash = 1.0;
     if snapped || fixed {
         width = line.width;
         if snapped {
             if !fixed {
-                // The local width as the row stretches it across the line.
+                // The local width as the row stretches it across the line,
+                // and the footprint's reach as it stretches it along.
                 let t = normalize(line.ab.zw - line.ab.xy);
-                width = line.width * abs(determinant(m)) / length(m * t);
+                let along = length(m * t);
+                width = line.width * abs(determinant(m)) / along;
+                let reach = line.width * 0.5 * select(1.0, LINE_SQUARE_REACH, cap == LINE_SQUARE);
+                let snapped_half = max(floor(width + 0.5), 1.0) * 0.5;
+                squash = min(1.0, (reach * along + 1.0) / snapped_half);
             }
             width = max(floor(width + 0.5), 1.0);
             if horizontal {
@@ -143,12 +160,12 @@ fn line_vertex(vertex: u32, record: u32) -> LineOut {
             }
         }
         let d = b - a;
-        len = length(d);
-        let t = select(vec2(1.0, 0.0), d / len, len > 0.0);
+        let t = select(vec2(1.0, 0.0), d / length(d), length(d) > 0.0);
+        len = length(d) / squash;
         origin = a;
-        u_cov = t;
+        u_cov = t / squash;
         v_cov = line_perp(t);
-        u_axis = u_cov;
+        u_axis = t * squash;
         v_axis = v_cov;
     } else {
         let det = determinant(m);
@@ -192,12 +209,14 @@ fn line_vertex(vertex: u32, record: u32) -> LineOut {
     out.color = kui_paint(line.color, (line.flags & FLAG_LIT0) != 0u) * row.opacity;
     out.frame = vec4(origin, u_cov);
     out.shape = vec4(v_cov, len, half);
-    // A round cap's box is the ends' ellipses': the frame's rows are the
-    // row map's, turned.
-    let box_centre = origin + u_axis * (len * 0.5);
+    // A round cap is the frame's image of a disc: an ellipse whose device
+    // box is the half width times the lengths of the frame map's rows. The
+    // corners come from the ends, so each edge is exact to its own
+    // coordinate's precision, however long the line.
+    let far = origin + u_axis * len;
     let rows = vec2(length(vec2(u_axis.x, v_axis.x)), length(vec2(u_axis.y, v_axis.y)));
     let box_ends = select(abs(u_axis) * ext + abs(v_axis) * half, rows * half, cap == LINE_ROUND);
-    out.stroke_box = vec4(box_centre, abs(u_axis) * (len * 0.5) + box_ends);
+    out.stroke_box = vec4(min(origin, far) - box_ends, max(origin, far) + box_ends);
     let dash = (line.flags & LINE_DASH_MASK) >> LINE_DASH_SHIFT;
     var dashes = vec4(0.0);
     if dash != 0u && len > 0.0 {
@@ -206,7 +225,7 @@ fn line_vertex(vertex: u32, record: u32) -> LineOut {
         // Negative or NaN lengths fail the first test, infinite ones the
         // second: such a pattern draws solid.
         if all(entry >= vec4(0.0)) && period > 0.0 && period < 1.0e30 {
-            dashes = entry * width;
+            dashes = entry * (width / squash);
         }
     }
     out.dashes = dashes;
@@ -245,7 +264,8 @@ fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
 // The line's premultiplied colour at the pixel, unclipped.
 fn line_shade(in: LineOut) -> vec4<f32> {
     // The pixel square misses the stroke's device box.
-    if any(abs(in.position.xy - in.stroke_box.xy) >= in.stroke_box.zw + 0.5) {
+    let p_box = in.position.xy;
+    if any(p_box <= in.stroke_box.xy - 0.5) || any(p_box >= in.stroke_box.zw + 0.5) {
         return vec4(0.0);
     }
     let u_cov = in.frame.zw;

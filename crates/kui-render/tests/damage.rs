@@ -6,6 +6,8 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use common::{Rng, differing};
 use kui_records::{
     DeltaFlags, EffectRec, FrameDelta, Layer, LineCap, LineRec, Paint, PaletteEntry, PropId,
@@ -59,8 +61,10 @@ fn row_index(index: u32) -> RowIndex {
 /// the scroll; 3 an opacity under 0; 4 a turned root; 5 a scroll under 4
 /// with a viewport; 6 an opacity inside 1; 7 the grid's container under 0;
 /// 8 the rover, a plain row inside 2 that changes its parent and kind,
-/// scaled more down than across (a container nested in the grid's, its
-/// smallest scale can grow as the grid's zooms on one axis only).
+/// scaled 4 times more down than across: a container nested in the
+/// grid's, its smallest scale can grow as the grid's zooms on one axis
+/// only, and its slanted lines are sheared on the device and its wide
+/// snapped horizontal lines' caps clamped to their footprints.
 fn rows() -> Vec<RowLocal> {
     let mut scroll = RowLocal::new(row(0), RowKind::Scroll).with_translation(0.0, -6.0);
     scroll.params = [10.0, 12.0, 110.0, 92.0];
@@ -74,7 +78,7 @@ fn rows() -> Vec<RowLocal> {
     in_scroll.opacity = 0.5;
     let grid = RowLocal::new(row(0), RowKind::Affine).with_translation(96.0, 64.0);
     let rover =
-        RowLocal::new(row(2), RowKind::Opacity).with_affine([[0.75, 0.0], [0.0, 1.25], [3.0, 1.0]]);
+        RowLocal::new(row(2), RowKind::Opacity).with_affine([[0.5, 0.0], [0.0, 2.0], [3.0, 1.0]]);
     vec![
         common::root_row(1.0, 0.0, 0.0),
         scroll,
@@ -156,17 +160,34 @@ fn quad(rng: &mut Rng, row: u32, place: Place) -> QuadRec {
     }
 }
 
-/// A short line from `place`.
+/// Snapped square- or round-capped lines made on the rover's row, by every
+/// test of this binary: under its stretch a wide one's caps are clamped to
+/// its footprint.
+static SNAPPED_CAPS_ON_ROVER: AtomicU64 = AtomicU64::new(0);
+
+/// A short line from `place`: one in three horizontal and one in three
+/// vertical, those snapped.
 fn line(rng: &mut Rng, row: u32, place: Place) -> LineRec {
     let a = place.point(rng);
-    let b = [
+    let axis = rng.below(3);
+    let mut b = [
         a[0] + rng.unit() * 30.0 - 15.0,
         a[1] + rng.unit() * 30.0 - 15.0,
     ];
+    if axis < 2 {
+        b[1 - axis as usize] = a[1 - axis as usize];
+    }
     let cap = [LineCap::Butt, LineCap::Square, LineCap::Round][rng.below(3) as usize];
-    LineRec::new(a, b, 0.5 + rng.unit() * 4.0, paint(rng), row_index(row))
+    let line = LineRec::new(a, b, 0.5 + rng.unit() * 4.0, paint(rng), row_index(row))
         .with_cap(cap)
-        .with_dash(rng.below(4) as u8)
+        .with_dash(rng.below(4) as u8);
+    if axis == 2 {
+        return line;
+    }
+    if row == ROVER as u32 && cap != LineCap::Butt {
+        SNAPPED_CAPS_ON_ROVER.fetch_add(1, Ordering::Relaxed);
+    }
+    line.with_common_flags(flags::SNAP)
 }
 
 /// A random row for a stretch: any but the grid's.
@@ -626,8 +647,10 @@ fn damage_equals_full_redraw_from(seed: u64, frames: u32) {
     let stats = counters.damage;
     eprintln!(
         "damage seed {seed:#x}: {frames} frames, {checks} checks, {tally:?}, {stats:?}, \
-         {} effect barriers, {} frames staged",
-        counters.encode.effect_barriers, counters.upload.frames_staged
+         {} effect barriers, {} frames staged, {} snapped capped lines made on the rover so far",
+        counters.encode.effect_barriers,
+        counters.upload.frames_staged,
+        SNAPPED_CAPS_ON_ROVER.load(Ordering::Relaxed)
     );
     assert_eq!(idle_identical, idle_frames, "an idle frame submits nothing");
     // The scene keeps the test on the damage path: at least 3 frames in 5
@@ -1189,64 +1212,118 @@ fn a_row_moved_inside_a_hulled_container_is_cleared_where_it_was() {
     pair.damaged_holding(&delta, [200, 60, 210, 70], "moved inside");
 }
 
-/// A slanted line under a row stretched more on one axis than the other
-/// draws nothing past its footprint. On the device its frame is sheared,
-/// and the shares the shader takes apart along and across reach pixels
-/// past its corners that the stroke misses; such a pixel must stay bare,
-/// or a frame that draws the line, or clears it, in its damage rects
-/// leaves it otherwise than a full redraw. Row 1 is a quarter across and
-/// 4 down, row 2 the other way; each holds lines at four angles, with
-/// every cap.
-#[test]
-fn a_slanted_line_under_a_stretched_row_draws_inside_its_footprint() {
-    let mut pair = Pair::new(config(CLEAR));
+/// Row 0 the root; 1 an Affine row a quarter across and 4 down; 2 one 4
+/// across and a quarter down: rows stretched more on one axis than the
+/// other, so a line's frame on the device is sheared or squashed.
+fn stretched_rows() -> [RowLocal; 3] {
     let stretched = |[sx, sy]: [f32; 2], [x, y]: [f32; 2]| {
         RowLocal::new(row(0), RowKind::Affine).with_affine([[sx, 0.0], [0.0, sy], [x, y]])
     };
+    [
+        common::root_row(1.0, 0.0, 0.0),
+        stretched([0.25, 4.0], [20.0, 10.0]),
+        stretched([4.0, 0.25], [100.0, 20.0]),
+    ]
+}
+
+/// Draws `lines`, one segment each, in one frame, then removes them in the
+/// next; each frame must be drawn in rects and equal a full redraw.
+fn draw_then_clear(pair: &mut Pair, lines: &[LineRec], what: &str) {
     let mut delta = FrameDelta::new();
-    write_rows(
-        &mut delta,
-        &[
-            common::root_row(1.0, 0.0, 0.0),
-            stretched([0.25, 4.0], [20.0, 10.0]),
-            stretched([4.0, 0.25], [100.0, 20.0]),
-        ],
-    );
-    write_quad(&mut delta, 0, [200.0, 150.0, 230.0, 170.0], RED);
-    pair.apply(&delta);
-    assert_eq!(pair.render().outcome, Outcome::Full);
-    let caps = [
-        LineCap::Square,
-        LineCap::Round,
-        LineCap::Butt,
-        LineCap::Square,
-    ];
-    let mut lines = Vec::new();
-    for (k, degrees) in [20.0f32, 45.0, 70.0, 110.0].into_iter().enumerate() {
-        let (sin, cos) = degrees.to_radians().sin_cos();
-        let line = |row: u32, a: [f32; 2], length: f32| {
-            let b = [a[0] + cos * length, a[1] + sin * length];
-            LineRec::new(a, b, 2.0, Paint::Literal(BLUE), row_index(row)).with_cap(caps[k])
-        };
-        lines.push(line(1, [40.0 * k as f32 + 15.0, 5.0], 25.0));
-        lines.push(line(2, [6.5 * k as f32 + 2.0, 100.0], 6.0));
-    }
-    delta.reset();
     for (index, line) in lines.iter().enumerate() {
         write_lines(&mut delta, 1 + index as u32, &[*line]);
     }
     pair.apply(&delta);
     let report = pair.render();
-    assert!(matches!(report.outcome, Outcome::Damaged(_)), "{report:?}");
-    assert_eq!(pair.differing(), 0, "drawn");
+    assert!(
+        matches!(report.outcome, Outcome::Damaged(_)),
+        "{what}: {report:?}"
+    );
+    assert_eq!(pair.differing(), 0, "{what}: drawn");
     delta.reset();
     for index in 0..lines.len() {
         delta.remove_segment(segment_id(1 + index as u32));
     }
     pair.apply(&delta);
     let report = pair.render();
-    assert!(matches!(report.outcome, Outcome::Damaged(_)), "{report:?}");
-    assert_eq!(pair.differing(), 0, "cleared");
+    assert!(
+        matches!(report.outcome, Outcome::Damaged(_)),
+        "{what}: {report:?}"
+    );
+    assert_eq!(pair.differing(), 0, "{what}: cleared");
+}
+
+/// A slanted line under a row stretched more on one axis than the other
+/// draws nothing past its footprint. On the device its frame is sheared,
+/// and the shares the shader takes apart along and across reach pixels
+/// past its corners that the stroke misses; such a pixel must stay bare,
+/// or a frame that draws the line, or clears it, in its damage rects
+/// leaves it otherwise than a full redraw. Under each of the two stretched
+/// rows, each cap is drawn at each of four angles (one cap a frame), and
+/// the round cap also dashed. The random test reaches this case rarely
+/// (its rover is stretched only under a one-axis zoom of the grid): this
+/// test is its guard.
+#[test]
+fn a_slanted_line_under_a_stretched_row_draws_inside_its_footprint() {
+    let mut pair = Pair::new(config(CLEAR));
+    let mut delta = FrameDelta::new();
+    write_rows(&mut delta, &stretched_rows());
+    write_quad(&mut delta, 0, [200.0, 150.0, 230.0, 170.0], RED);
+    pair.apply(&delta);
+    assert_eq!(pair.render().outcome, Outcome::Full);
+    for cap in [LineCap::Butt, LineCap::Square, LineCap::Round] {
+        let mut lines = Vec::new();
+        for (k, degrees) in [20.0f32, 45.0, 70.0, 110.0].into_iter().enumerate() {
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            let line = |row: u32, a: [f32; 2], length: f32| {
+                let b = [a[0] + cos * length, a[1] + sin * length];
+                LineRec::new(a, b, 2.0, Paint::Literal(BLUE), row_index(row)).with_cap(cap)
+            };
+            lines.push(line(1, [40.0 * k as f32 + 15.0, 5.0], 25.0));
+            lines.push(line(2, [6.5 * k as f32 + 2.0, 100.0], 6.0));
+            if cap == LineCap::Round && k == 1 {
+                lines.push(line(1, [180.0, 5.0], 25.0).with_dash(1));
+                lines.push(line(2, [6.0, 120.0], 6.0).with_dash(1));
+            }
+        }
+        draw_then_clear(&mut pair, &lines, &format!("{cap:?}"));
+    }
+}
+
+/// A snapped line with a square or round cap, horizontal or vertical on
+/// the device, under a row stretched more along it than across, draws
+/// nothing past its footprint: its cap reaches the local half width as the
+/// row stretches it along the line (what the footprint holds), not the
+/// snapped width across it.
+#[test]
+fn a_snapped_capped_line_under_a_stretched_row_draws_inside_its_footprint() {
+    let mut pair = Pair::new(config(CLEAR));
+    let mut delta = FrameDelta::new();
+    write_rows(&mut delta, &stretched_rows());
+    write_quad(&mut delta, 0, [200.0, 150.0, 230.0, 170.0], RED);
+    pair.apply(&delta);
+    assert_eq!(pair.render().outcome, Outcome::Full);
+    for cap in [LineCap::Butt, LineCap::Square, LineCap::Round] {
+        let line = |row: u32, a: [f32; 2], b: [f32; 2]| {
+            LineRec::new(a, b, 2.0, Paint::Literal(BLUE), row_index(row))
+                .with_cap(cap)
+                .with_common_flags(flags::SNAP)
+        };
+        let lines = [
+            // Row 1: horizontal lines are stretched a quarter along, vertical
+            // ones 4 times.
+            line(1, [20.0, 3.0], [100.0, 3.0]),
+            line(1, [180.0, 2.0], [180.0, 20.0]),
+            line(1, [300.0, 2.5], [300.0, 22.5]),
+            // Row 2: the other way.
+            line(2, [2.0, 100.0], [12.0, 100.0]),
+            line(2, [20.0, 40.0], [20.0, 300.0]),
+            line(2, [26.5, 60.0], [26.5, 420.0]),
+            // Dashed, 8 px across.
+            line(1, [0.0, 30.0], [400.0, 30.0]).with_dash(1),
+        ];
+        draw_then_clear(&mut pair, &lines, &format!("{cap:?}"));
+    }
 }
 
 /// A frame opens no pass past the last epoch it draws in: a quad repainted
