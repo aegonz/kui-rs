@@ -371,7 +371,7 @@ pub struct Frame {
 /// node is in its list. A listed lane with its check flag set is
 /// check-dirty: only memos it read were flagged. Beside them, each node's
 /// `dry_used` bit: a dry run measured it, so a Measure mark on it marks
-/// its parent too.
+/// its parent too, a check-dirty one once a memo it read changes.
 #[derive(Debug, Default)]
 struct Work {
     build: BinaryHeap<Reverse<(u16, NodeId)>>,
@@ -384,6 +384,9 @@ struct Work {
     no_dry_walk: bool,
     /// Each node's check flags, by index, a bit per lane.
     check: Vec<u8>,
+    /// The check-dirty Measure lanes an upgrade walk made definite on
+    /// nodes a dry run measured: rule 2's walks they owe.
+    dry_walks: Vec<NodeId>,
 }
 
 impl Work {
@@ -427,6 +430,20 @@ impl Work {
             self.check.resize(at + 1, 0);
         }
         self.check[at] |= 1 << lane;
+    }
+
+    /// A memo `node` read in `lane` changed: the lane is definite, and a
+    /// check-dirty Measure lane on a node a dry run measured owes rule 2's
+    /// walk, which its check mark put off ([`check_mark`]).
+    fn upgrade(&mut self, node: NodeId, lane: u8) {
+        if lane == MEASURE
+            && self.checked(node, MEASURE)
+            && self.dry_used.get(node.index() as usize) == Some(&true)
+            && !walks_no_further(self)
+        {
+            self.dry_walks.push(node);
+        }
+        self.clear_check(node, lane);
     }
 
     /// `node`'s `lane` is definite: it runs when popped.
@@ -559,9 +576,10 @@ const fn walks_no_further(_work: &Work) -> bool {
 }
 
 /// Make `node`'s `lane` check-dirty: set its bit, list it and set its
-/// check flag, unless the lane is listed already (definite or checked). A
-/// Measure mark walks up from a node a dry run measured as [`dirty`]'s
-/// does: the memo may change its answer.
+/// check flag, unless the lane is listed already (definite or checked). On
+/// a node a dry run measured, a check-dirty Measure lane walks up as
+/// [`dirty`]'s does only once a memo it read changes (the upgrade walk's,
+/// [`Work::upgrade`]): a memo that stays equal changes no answer.
 fn check_mark(table: &mut NodeTable, work: &mut Work, node: NodeId, lane: u8) {
     let Some(depth) = table.node(node).map(|node| node.depth()) else {
         return;
@@ -572,12 +590,6 @@ fn check_mark(table: &mut NodeTable, work: &mut Work, node: NodeId, lane: u8) {
         lanes.insert(bit);
         work.push(lane, depth, node);
         work.set_check(node, lane);
-    }
-    if lane == MEASURE
-        && work.dry_used.get(node.index() as usize) == Some(&true)
-        && !walks_no_further(work)
-    {
-        walk_dry(table, work, node);
     }
 }
 
@@ -1514,8 +1526,9 @@ impl Phases {
             .commit(&mut self.edges, &self.tree.table, &mut self.visits);
     }
 
-    /// Each memo that changed: its node readers' lanes become definite,
-    /// and its flagged memo readers Stale.
+    /// Each memo that changed: its node readers' lanes become definite
+    /// (a check-dirty Measure lane on a node a dry run measured walks up,
+    /// rule 2), and its flagged memo readers Stale.
     fn memo_upgrades(&mut self) {
         if !self.memos.has_upgrades() {
             return;
@@ -1536,13 +1549,21 @@ impl Phases {
             edges.readers(&tree.table, src, visits, |reader| match reader {
                 Reader::Node(node, lane) => {
                     if !skips {
-                        tree.work.clear_check(node, lane);
+                        tree.work.upgrade(node, lane);
                     }
                 }
                 Reader::Memo(reader) => memos.upgrade(reader),
             });
         }
         memos.walked(list);
+        if !tree.work.dry_walks.is_empty() {
+            let mut walks = std::mem::take(&mut tree.work.dry_walks);
+            for &node in &walks {
+                walk_dry(&mut tree.table, &mut tree.work, node);
+            }
+            walks.clear();
+            tree.work.dry_walks = walks;
+        }
     }
 
     /// Apply lane `lane`'s queued writes and propagate them.
