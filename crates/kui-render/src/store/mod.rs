@@ -642,6 +642,18 @@ impl Store {
         }
     }
 
+    /// Apply a delta's structure in its apply order: the rekeys that keep
+    /// the order, the removals, the segment writes (placed), the order
+    /// edits, and then the check of the rekeys once those moves are in.
+    pub(crate) fn apply_structure(&mut self, delta: &FrameDelta, frame: Frame) -> Placed {
+        let rekeyed = self.write_rekeys(delta);
+        self.apply_removals(delta, frame);
+        let placed = self.place(delta, frame);
+        self.apply_order(delta);
+        self.check_rekeys(delta, rekeyed);
+        placed
+    }
+
     /// Apply a delta's removals: each removes what is live at its index
     /// with a generation not newer than its own.
     pub(crate) fn apply_removals(&mut self, delta: &FrameDelta, frame: Frame) {

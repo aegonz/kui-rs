@@ -13,7 +13,7 @@ use kui_records::{
     DeltaCapacity, DeltaFlags, FrameDelta, Layer, LineRec, Paint, PaletteEntry, QuadRec, RowIndex,
     SegmentHeader, SegmentId,
 };
-use kui_render::{RetainedTarget, WindowConfig, WindowRenderer};
+use kui_render::{Outcome, RetainedTarget, WindowConfig, WindowRenderer};
 use kui_types::Color;
 
 const WIDTH: u32 = 96;
@@ -354,6 +354,24 @@ fn a_respread_frame_sorts_lays_out_and_builds_nothing() {
         0,
         "the window draws what a new one does"
     );
+
+    // Rendered with damage, a respread changes no pixel: the frame is the
+    // composite it was, and nothing is drawn or submitted. (The first
+    // damage frame after full ones draws whole, as it has no picture yet.)
+    assert_eq!(window.render(&target).outcome, Outcome::Full);
+    while !window.poll_completion() {
+        std::thread::yield_now();
+    }
+    let frames = window.counters().frames;
+    let mut delta = FrameDelta::new();
+    let rekeyed = scene.respread(&mut delta, 4, 8);
+    assert!(!rekeyed.is_empty());
+    window.apply(&delta);
+    let report = window.render(&target);
+    assert_eq!(report.outcome, Outcome::IdenticalComposite, "{report:?}");
+    assert_eq!((report.frame, report.draws), (0, 0));
+    assert_eq!(window.counters().frames, frames, "no frame submitted");
+    assert_eq!(differing(&target.read_pixels(&shared), &fresh(&scene)), 0);
 
     // A respread whose first segment is re-recorded in the same frame,
     // after its rekey and with the same runs: a rewrite in place, still
