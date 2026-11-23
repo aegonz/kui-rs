@@ -20,7 +20,7 @@
 //! Hinted and unhinted keys are two keys, each measured from the outline
 //! it rasters to. The engine's shapes are unhinted from 1.5x and past
 //! 24 px (F-305): their outlines set no hinting up, so the slow case above
-//! is a hinted key's, at 1x up to 24 px.
+//! is a hinted key's, below 1.5x up to 24 device px.
 
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
