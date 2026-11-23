@@ -74,8 +74,8 @@ impl RasterFaces {
         }
     }
 
-    /// The tag of the table these faces are, which the keys they raster
-    /// carry.
+    /// The tag of the table these faces are. They raster the keys of this
+    /// tag and of the tables it grew from ([`Self::font`]).
     #[must_use]
     pub const fn library_tag(&self) -> u32 {
         self.tag
@@ -167,7 +167,7 @@ mod tests {
     /// own tag, and a newer table's faces both its own and the older
     /// table's, at the same index.
     #[test]
-    fn raster_faces_raster_the_keys_of_their_own_table_only() {
+    fn raster_faces_raster_the_keys_of_their_table_and_its_ancestors_only() {
         let mut library = tuffy();
         let key = key_of(&library);
         assert_eq!(key.library_tag(), library.library_tag());
@@ -318,7 +318,7 @@ mod tests {
     /// whose index 1 are different faces (under one font-database id, as
     /// each clone's database hands out the same next id): each one's faces
     /// raster the keys of the table they shared, and refuse the other's
-    /// new keys.
+    /// new keys, at index 0 and at the loaded index 1.
     #[test]
     fn clones_that_load_apart_refuse_each_other_s_keys() {
         let mut first = tuffy();
@@ -339,6 +339,11 @@ mod tests {
         assert_ne!(name(&first, first_table), name(&second, second_table));
         let (first_key, second_key) = (key_of(&first), key_of(&second));
         assert_eq!(first_key.to_bits()[1..], second_key.to_bits()[1..]);
+        let loaded = |key: GlyphKey| {
+            let mut words = key.to_bits();
+            words[1] = 1 << 16 | words[1] & 0xffff;
+            GlyphKey::from_bits(words).expect("well-formed words")
+        };
         let (mut rasterizer, mut image) = (GlyphRasterizer::new(), RasterImage::new());
         for (mut faces, own, others) in [
             (first.raster_faces(), first_key, second_key),
@@ -352,6 +357,11 @@ mod tests {
             assert_eq!(
                 faces.rasterize(others, &mut rasterizer, &mut image),
                 Err(RasterError::OtherLibrary)
+            );
+            assert!(faces.font(loaded(own)).is_ok());
+            assert_eq!(
+                faces.font(loaded(others)).err(),
+                Some(RasterError::OtherLibrary)
             );
         }
     }
