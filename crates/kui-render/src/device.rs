@@ -41,8 +41,10 @@ const _: fn() = || {
 /// window's submit, poll or configure.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct LockWaits {
-    /// Times the lock was taken: once per submit, per poll and per
-    /// configure (a bounded wait polls, and so takes it, once per step).
+    /// Times the lock was taken: the maintain lock once per submit, per
+    /// poll and per configure (a bounded wait polls, and so takes it, once
+    /// per step); the atlas's once per apply that assigns or resets glyph
+    /// slots, and once when a window that holds references drops.
     pub taken: u64,
     /// Of those, the ones that found it held and waited.
     pub waited: u64,
@@ -535,6 +537,6 @@ impl DeviceShared {
         key: kui_records::GlyphKeyBits,
         raster: &atlas::GlyphRaster<'_>,
     ) -> Result<(), atlas::GlyphUnplaced> {
-        self.atlas.fill(&self.queue, self.is_lost(), key, raster)
+        self.atlas.fill(&self.queue, &self.lost, key, raster)
     }
 }

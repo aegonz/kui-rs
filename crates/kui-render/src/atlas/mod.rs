@@ -276,8 +276,10 @@ impl AtlasState {
     /// once) or the key is resident already, `Ok(Some((id, location)))`
     /// for a block to write, `Err` when it cannot be placed (counted once,
     /// its entry made unplaced) or, asked again, was not (the same `Err`).
-    /// The caller holds the writer lock, as every writer does from `begin`
-    /// to `finish`: an entry still being written was left by a writer that
+    /// `lost`: the device is lost, so a new entry takes no block and is
+    /// unplaced ([`GlyphUnplaced::Lost`]), whatever its size. The caller
+    /// holds the writer lock, as every writer does from `begin` to
+    /// `finish`: an entry still being written was left by a writer that
     /// panicked, and is made unplaced ([`GlyphUnplaced::Lost`]).
     #[cfg_attr(
         not(feature = "testing"),
@@ -290,6 +292,7 @@ impl AtlasState {
         &mut self,
         key: GlyphKeyBits,
         raster: &GlyphRaster<'_>,
+        lost: bool,
     ) -> Result<Option<(u32, u32)>, GlyphUnplaced> {
         if let Some(&id) = self.map.get(&MapKey(key)) {
             let entry = &mut self.entries[id as usize];
@@ -304,7 +307,10 @@ impl AtlasState {
             };
         }
         let bytes = u32::from(raster.size[0]) * u32::from(raster.size[1]);
-        let placed = if bytes == 0 {
+        let placed = if lost {
+            self.stats.lost += 1;
+            Err(GlyphUnplaced::Lost)
+        } else if bytes == 0 {
             Ok(None)
         } else if !self.alloc.could_hold(bytes) {
             self.stats.too_large += 1;
@@ -519,16 +525,18 @@ impl GlyphAtlas {
 
     /// Put `raster` in the heap for `key`, unless the key has an entry
     /// already (then nothing is written: `Ok`, or the entry's `Err` when
-    /// it was never placed). `lost`: the device is lost, so nothing is
-    /// written and a new entry is unplaced ([`GlyphUnplaced::Lost`]), on
-    /// either route. Under the writer lock, the block is taken under the
-    /// state lock, written outside it, fenced, and marked resident under
-    /// it again: when this returns `Ok`, the raster is resident.
+    /// it was never placed). `lost`: the device's loss flag, read under
+    /// the writer lock (so a writer that waited for another sees a loss
+    /// that came meanwhile); on a lost device nothing is written and a new
+    /// entry is unplaced ([`GlyphUnplaced::Lost`]), on either route. Under
+    /// the writer lock, the block is taken under the state lock, written
+    /// outside it, fenced, and marked resident under it again: when this
+    /// returns `Ok`, the raster is resident.
     #[cfg(feature = "testing")]
     pub(crate) fn fill(
         &self,
         queue: &wgpu::Queue,
-        lost: bool,
+        lost: &std::sync::atomic::AtomicBool,
         key: GlyphKeyBits,
         raster: &GlyphRaster<'_>,
     ) -> Result<(), GlyphUnplaced> {
@@ -541,10 +549,11 @@ impl GlyphAtlas {
             return Err(GlyphUnplaced::Malformed);
         }
         let mut writer = lock_counted(&self.writer, &mut waits);
-        let Some((id, location)) = self.lock(&mut waits).begin(key, raster)? else {
+        let gone = lost.load(Ordering::Acquire);
+        let Some((id, location)) = self.lock(&mut waits).begin(key, raster, gone)? else {
             return Ok(());
         };
-        let written = !lost && {
+        let written = !lost.load(Ordering::Acquire) && {
             let (writer, scratch) = &mut *writer;
             writer.write(queue, u64::from(location), raster.coverage, scratch)
         };
@@ -603,13 +612,17 @@ mod tests {
         let a = key([1, 0, 0, 0]);
         assert_eq!(state.lookup(a), Lookup::Pending, "no entry yet");
         let (id, location) = state
-            .begin(a, &raster([4, 4]))
+            .begin(a, &raster([4, 4]), false)
             .expect("room")
             .expect("a block to write");
         assert_eq!(location, 0);
         assert_eq!(state.lookup(a), Lookup::Pending, "being written");
         state.finish(id, 16, true).expect("written");
-        assert_eq!(state.begin(a, &raster([4, 4])), Ok(None), "known: no write");
+        assert_eq!(
+            state.begin(a, &raster([4, 4]), false),
+            Ok(None),
+            "known: no write"
+        );
         assert_eq!(
             state.lookup(a),
             Lookup::Resident {
@@ -637,14 +650,19 @@ mod tests {
         let mut state = state(32);
         let big = key([1, 0, 0, 0]);
         assert_eq!(
-            state.begin(big, &raster([8, 8])),
+            state.begin(big, &raster([8, 8]), false),
             Err(GlyphUnplaced::TooLarge)
         );
         let fits = key([2, 0, 0, 0]);
-        assert!(state.begin(fits, &raster([4, 6])).expect("room").is_some());
+        assert!(
+            state
+                .begin(fits, &raster([4, 6]), false)
+                .expect("room")
+                .is_some()
+        );
         let late = key([3, 0, 0, 0]);
         assert_eq!(
-            state.begin(late, &raster([4, 4])),
+            state.begin(late, &raster([4, 4]), false),
             Err(GlyphUnplaced::AtlasFull),
             "8 bytes left for a 16-byte block"
         );
@@ -653,11 +671,11 @@ mod tests {
         // Asking again changes nothing and counts nothing: each key
         // answers its own reason.
         assert_eq!(
-            state.begin(late, &raster([4, 4])),
+            state.begin(late, &raster([4, 4]), false),
             Err(GlyphUnplaced::AtlasFull)
         );
         assert_eq!(
-            state.begin(big, &raster([8, 8])),
+            state.begin(big, &raster([8, 8]), false),
             Err(GlyphUnplaced::TooLarge)
         );
         assert_eq!(
@@ -666,7 +684,7 @@ mod tests {
             "each counted once"
         );
         let space = key([4, 0, 0, 0]);
-        assert_eq!(state.begin(space, &raster([0, 12])), Ok(None));
+        assert_eq!(state.begin(space, &raster([0, 12]), false), Ok(None));
         assert!(
             matches!(state.lookup(space), Lookup::Resident { size: [0, 12], .. }),
             "an empty raster is resident at once and takes no block"
@@ -678,7 +696,7 @@ mod tests {
     fn references_count_the_slots_that_show_an_entry() {
         let mut state = state(64);
         let a = key([5, 0, 0, 0]);
-        let (id, _) = state.begin(a, &raster([2, 2])).unwrap().unwrap();
+        let (id, _) = state.begin(a, &raster([2, 2]), false).unwrap().unwrap();
         state.finish(id, 4, true).unwrap();
         state.retain(id);
         state.retain(id);
@@ -687,11 +705,14 @@ mod tests {
         state.release(id);
         assert_eq!((state.refs(id), state.stats.referenced), (0, 0));
         let failed = key([6, 0, 0, 0]);
-        let (id, _) = state.begin(failed, &raster([2, 2])).unwrap().unwrap();
+        let (id, _) = state
+            .begin(failed, &raster([2, 2]), false)
+            .unwrap()
+            .unwrap();
         assert_eq!(state.finish(id, 4, false), Err(GlyphUnplaced::Lost));
         assert_eq!(state.lookup(failed), Lookup::Unplaced);
         assert_eq!(
-            state.begin(failed, &raster([2, 2])),
+            state.begin(failed, &raster([2, 2]), false),
             Err(GlyphUnplaced::Lost),
             "asked again, the same reason"
         );
@@ -701,13 +722,54 @@ mod tests {
     fn an_entry_a_writer_left_half_written_is_lost() {
         let mut state = state(64);
         let a = key([9, 0, 0, 0]);
-        assert!(state.begin(a, &raster([2, 2])).unwrap().is_some());
+        assert!(state.begin(a, &raster([2, 2]), false).unwrap().is_some());
         // No finish: the writer panicked. The next writer of the key, under
         // the writer lock, finds it still being written.
-        assert_eq!(state.begin(a, &raster([2, 2])), Err(GlyphUnplaced::Lost));
+        assert_eq!(
+            state.begin(a, &raster([2, 2]), false),
+            Err(GlyphUnplaced::Lost)
+        );
         assert_eq!(state.lookup(a), Lookup::Unplaced);
-        assert_eq!(state.begin(a, &raster([2, 2])), Err(GlyphUnplaced::Lost));
+        assert_eq!(
+            state.begin(a, &raster([2, 2]), false),
+            Err(GlyphUnplaced::Lost)
+        );
         assert_eq!(state.stats.lost, 1, "counted once");
+    }
+
+    #[test]
+    fn on_a_lost_device_a_new_key_takes_no_block_whatever_its_size() {
+        let mut state = state(64);
+        let resident = key([10, 0, 0, 0]);
+        let (id, _) = state
+            .begin(resident, &raster([4, 4]), false)
+            .unwrap()
+            .unwrap();
+        state.finish(id, 16, true).unwrap();
+        assert_eq!(
+            state.begin(resident, &raster([4, 4]), true),
+            Ok(None),
+            "known"
+        );
+        for (n, size) in [[4, 4], [0, 12], [9, 9], [6, 6]].into_iter().enumerate() {
+            let fresh = key([11 + n as u32, 0, 0, 0]);
+            assert_eq!(
+                state.begin(fresh, &raster(size), true),
+                Err(GlyphUnplaced::Lost),
+                "{size:?}"
+            );
+            assert_eq!(state.lookup(fresh), Lookup::Unplaced);
+        }
+        let counted = state.stats;
+        assert_eq!(
+            (
+                counted.lost,
+                counted.too_large,
+                counted.atlas_full,
+                counted.heap_used
+            ),
+            (4, 0, 0, 16)
+        );
     }
 
     #[test]
