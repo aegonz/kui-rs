@@ -719,8 +719,8 @@ impl CoreWindow {
     /// One frame on the UI thread: the phases, then apply and render
     /// (only what changed is drawn again). Returns whether the loop
     /// acquires and presents it ([`Present::decide`]): the renderer drew
-    /// it (with no renderer: Paint or Props ran, or the frame was FULL), or
-    /// a repaint was owed, and the device is not lost. A target that took
+    /// it (with no renderer: its delta changed something, or the frame was
+    /// FULL), or a repaint was owed, and the device is not lost. A target that took
     /// a new size is drawn in this frame whatever the delta holds (F-170):
     /// a new target is all damage to the renderer, so the frame is drawn
     /// whole and presents; the resize's event owed that repaint too.
