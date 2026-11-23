@@ -18,7 +18,7 @@ use crate::{f16, flags};
 /// | 16 | `radii` | four f16 corner radii: `[0]` = tl, tr; `[1]` = br, bl (low half first) |
 /// | 24 | `fill` | colour word 0 |
 /// | 28 | `border` | colour word 1 |
-/// | 32 | `border_w` | border width in local units, or device px under `PIXEL_FIXED`; 0 is no border. Inset shadow (variant 2, reserved): the offset x and y as two f16 (x low) |
+/// | 32 | `border_w` | border width in local units, or device px under `PIXEL_FIXED`; 0 is no border. Inset shadow (variant 2, reserved): the offset x and y as two f16 (x low), once the word is retyped to `u32` bits; no writer packs into it yet |
 /// | 36 | `aux` | rect: 0, or under [`flags::QUAD_GRADIENT`] (reserved) the end colour word. Shadow and inset shadow: sigma and spread as two f16 (sigma low) |
 /// | 40 | `row` | resolved-row index |
 /// | 44 | `flags` | common bits; bits 8-9 the [`QuadVariant`]; bit 10 [`flags::QUAD_AUX_LITERAL`] and bit 11 [`flags::QUAD_GRADIENT`] (reserved); bits 16-25 the gradient angle (reserved) |
@@ -47,7 +47,9 @@ use crate::{f16, flags};
 /// - **Variant 2, the inset shadow:** the shadow cast inside the rounded
 ///   rect, offset by `border_w`'s two f16 (x low), with sigma and spread in
 ///   `aux` as the outer shadow has them. Sigma 0 draws the 1 px directional
-///   bevel catchlight.
+///   bevel catchlight. Building it retypes `border_w` to `u32` bits (the
+///   plain border then reads them as f32), as a packed f16 pair never goes
+///   in an `f32` field ([`crate::f16`]).
 /// - **Variant 3, the arc:** reserved for arcs (rings, gauges,
 ///   hold-to-actuate, reticles). Its encoding is not chosen yet.
 /// - **The gradient, a flag on variant 0** ([`flags::QUAD_GRADIENT`]), so
@@ -72,8 +74,9 @@ pub struct QuadRec {
     pub(crate) fill: Paint32,
     pub(crate) border: Paint32,
     /// The border width; 0 is no border. The border is inset, so it never
-    /// grows the quad's footprint. An inset shadow (reserved) holds its
-    /// offset here instead, as two f16.
+    /// grows the quad's footprint. The reserved inset shadow will hold its
+    /// offset here as two f16 once the word is retyped to `u32` bits; no
+    /// writer packs into it yet.
     pub border_w: f32,
     /// Rect variant: 0, or a gradient's end colour word (reserved).
     /// Shadow variant (and the reserved inset shadow): sigma (low) and

@@ -3,6 +3,11 @@
 //!
 //! WGSL reads them with `unpack2x16float`, which is core WGSL and needs no
 //! f16 feature: the first value is the low 16 bits.
+//!
+//! A packed pair goes only in a `u32` word, never in an `f32` field. When
+//! the high value is zero the word is an f32 subnormal, which a GPU may
+//! flush to zero; and some pairs are an f32 NaN, which never compares
+//! equal, so a record holding one would always look changed.
 
 /// The f16 bit pattern nearest to `value`, ties to even, the way the GPU
 /// would round it. Values past the f16 range become infinity; NaN stays

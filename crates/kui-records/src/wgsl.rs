@@ -172,11 +172,13 @@ macro_rules! dash_entry_wgsl {
 
 macro_rules! slot_entry_wgsl {
     () => {
-        "const SLOT_GENERATION_MASK: u32 = 0xffu;
-const SLOT_FORMAT_SHIFT: u32 = 8u;
-const SLOT_FORMAT_MASK: u32 = 0xff00u;
-const SLOT_FORMAT_COVERAGE: u32 = 0u;
-const SLOT_FORMAT_RGBA8: u32 = 1u;
+        "const SLOT_REF_INDEX_MASK: u32 = 0xffffffu;
+const SLOT_REF_GENERATION_SHIFT: u32 = 24u;
+const SLOT_ENTRY_GENERATION_MASK: u32 = 0xffu;
+const SLOT_ENTRY_FORMAT_SHIFT: u32 = 8u;
+const SLOT_ENTRY_FORMAT_MASK: u32 = 0xff00u;
+const SLOT_ENTRY_FORMAT_COVERAGE: u32 = 0u;
+const SLOT_ENTRY_FORMAT_RGBA8: u32 = 1u;
 struct SlotEntry {
     @align(16) location: u32,
     size: u32,
@@ -260,7 +262,8 @@ pub const ROW_RESOLVED_WGSL: &str = row_resolved_wgsl!();
 pub const PALETTE_ENTRY_WGSL: &str = palette_entry_wgsl!();
 /// `struct DashEntry`.
 pub const DASH_ENTRY_WGSL: &str = dash_entry_wgsl!();
-/// `struct SlotEntry` and the constants of its `info` word.
+/// `struct SlotEntry`, the constants of its `info` word, and those that
+/// unpack a record's `SlotRef` word.
 pub const SLOT_ENTRY_WGSL: &str = slot_entry_wgsl!();
 /// `struct FrameGlobals`.
 pub const FRAME_GLOBALS_WGSL: &str = frame_globals_wgsl!();

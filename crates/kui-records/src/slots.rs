@@ -244,8 +244,10 @@ mod tests {
         );
         let pending = SlotEntry::new(64, [8, 10], [1, -9], 0, SlotFormat::Coverage);
         assert!(!pending.draws_for(SlotRef::new(5, 0).unwrap()));
-        let empty = SlotEntry::new(64, [0, 10], [0, 0], 3, SlotFormat::Coverage);
-        assert!(!empty.draws_for(slot), "an empty raster draws nothing");
+        for size in [[0, 10], [10, 0]] {
+            let empty = SlotEntry::new(64, size, [0, 0], 3, SlotFormat::Coverage);
+            assert!(!empty.draws_for(slot), "an empty raster draws nothing");
+        }
         assert_eq!(SlotEntry::EMPTY, SlotEntry::zeroed());
     }
 

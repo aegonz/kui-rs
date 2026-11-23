@@ -58,8 +58,9 @@ impl DeltaFlags {
     ///   requests a RESYNC through its back-channel;
     /// - the app thread, told by every fold into the delta
     ///   ([`crate::FoldReport::overflowed`]), makes its next publication a
-    ///   [`DeltaFlags::FULL`] delta, which writes the whole palette like
-    ///   every FULL delta. Absorbing it clears this flag.
+    ///   [`DeltaFlags::FULL`] delta, which writes the whole palette and
+    ///   assigns every live glyph slot like every FULL delta. Absorbing it
+    ///   clears this flag.
     pub const OVERFLOWED: Self = Self(1 << 3);
     /// The window's whole slot table is dropped before this delta's slot
     /// assignments apply, so every slot draws nothing until it is assigned
@@ -525,7 +526,9 @@ pub struct FrameDelta {
     /// The refresh this frame is built for.
     pub target: PresentTime,
     /// Whole-delta flags. Writing the palette sets
-    /// [`DeltaFlags::PALETTE`].
+    /// [`DeltaFlags::PALETTE`], and [`FrameDelta::reset_slots`] sets
+    /// [`DeltaFlags::SLOTS_RESET`]; add flags with
+    /// [`DeltaFlags::insert`], as assigning the field drops those.
     pub flags: DeltaFlags,
     /// One-shot requests.
     pub riders: Riders,
@@ -906,11 +909,16 @@ impl FrameDelta {
         self.index.holds(&newer.index)
     }
 
-    /// Whether `newer`'s slot assignments fit here without growing: none,
-    /// or this delta holds every glyph slot, as each index enters once.
+    /// Whether `newer`'s slot assignments fit here without growing: it has
+    /// none, or this delta's index covers every glyph slot and its list
+    /// either holds every glyph slot (each index enters once) or has room
+    /// for all of `newer`'s.
     pub(crate) fn slots_hold(&self, newer: &Self) -> bool {
-        newer.slots.is_empty()
-            || (self.slots.capacity() >= GLYPH_SLOTS as usize && self.slot_index.holds_every_slot())
+        let more = newer.slots.len();
+        more == 0
+            || (self.slot_index.holds_every_slot()
+                && (self.slots.capacity() >= GLYPH_SLOTS as usize
+                    || self.slots.len() + more <= self.slots.capacity()))
     }
 
     /// Commit a segment write whose runs are already in place: it
@@ -1636,6 +1644,60 @@ mod tests {
         delta
             .assign_slot(slot(GLYPH_SLOTS - 1, 255), key(1))
             .expect("the last glyph slot");
+    }
+
+    #[test]
+    fn a_bare_shell_folds_assignments_while_its_list_has_room() {
+        // A shell made by `new` and warmed by a few assignments: its index
+        // covers every glyph slot, its list has a little room.
+        let mut accumulated = FrameDelta::new();
+        for index in 0..3 {
+            accumulated
+                .assign_slot(slot(index, 1), key(index))
+                .expect("a glyph slot");
+        }
+        let capacity = accumulated.slots.capacity();
+        let room = capacity - accumulated.slots.len();
+        assert!(room > 0 && capacity < GLYPH_SLOTS as usize);
+        let new_slots = |reset: bool, first: u32, count: usize| {
+            let mut delta = FrameDelta::new();
+            if reset {
+                delta.reset_slots();
+            }
+            for index in first..first + count as u32 {
+                delta
+                    .assign_slot(slot(index, 1), key(index))
+                    .expect("a glyph slot");
+            }
+            delta
+        };
+        // Exactly the room left: it folds in place.
+        assert!(
+            !accumulated
+                .absorb_newer(&new_slots(false, 100, room))
+                .overflowed
+        );
+        assert_eq!(accumulated.slots.len(), capacity);
+        // A reset frees the list before the room check: a whole list's
+        // worth of new slots folds.
+        assert!(
+            !accumulated
+                .absorb_newer(&new_slots(true, 200, capacity))
+                .overflowed
+        );
+        assert!(accumulated.flags.contains(DeltaFlags::SLOTS_RESET));
+        assert_eq!(accumulated.slots.len(), capacity);
+        // One slot past the room overflows instead of growing the list.
+        assert!(
+            accumulated
+                .absorb_newer(&new_slots(false, 900, 1))
+                .overflowed
+        );
+        assert_eq!(
+            accumulated.slots.capacity(),
+            capacity,
+            "no fold grew the list"
+        );
     }
 
     #[test]
