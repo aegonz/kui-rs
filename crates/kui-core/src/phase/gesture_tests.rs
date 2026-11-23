@@ -869,25 +869,29 @@ fn a_node_the_cancel_unmounts_takes_no_capture() {
 
 /// A captor that lets go in the wheel of its own sequence keeps that
 /// sequence: the rest goes to it by the latch, though the pointer is over
-/// the pane.
+/// the pane. So does one that lets go in the first move of a sequence it
+/// began with a still wheel.
 #[test]
 fn a_captor_letting_go_in_its_own_wheel_keeps_its_sequence() {
-    let (mut w, grip) = list_grip_pane();
-    w.send(&[mv(350.0, 50.0), down(350.0, 50.0)]);
-    w.send(&[scroll(1.0, WheelPhase::Began)]);
-    w.phases.lease().body_mut::<Pad>(grip).unwrap().releases_on = "wheel";
-    w.take();
-    assert_eq!(
-        w.send(&[scroll(1.0, WheelPhase::Changed)]),
-        ["grip wheel 1 at 50 50 Changed"]
-    );
-    assert_eq!(w.phases.captor(), None, "the grip let go");
-    w.send(&[mv(650.0, 50.0)]);
-    w.take();
-    assert_eq!(
-        w.send(&[scroll(1.0, WheelPhase::Changed)]),
-        ["grip wheel 1 at 350 50 Changed"]
-    );
+    for began in [1.0, 0.0] {
+        let (mut w, grip) = list_grip_pane();
+        w.send(&[mv(350.0, 50.0), down(350.0, 50.0)]);
+        w.send(&[scroll(began, WheelPhase::Began)]);
+        w.phases.lease().body_mut::<Pad>(grip).unwrap().releases_on = "wheel";
+        w.take();
+        assert_eq!(
+            w.send(&[scroll(1.0, WheelPhase::Changed)]),
+            ["grip wheel 1 at 50 50 Changed"]
+        );
+        assert_eq!(w.phases.captor(), None, "the grip let go: {began}");
+        w.send(&[mv(650.0, 50.0)]);
+        w.take();
+        assert_eq!(
+            w.send(&[scroll(1.0, WheelPhase::Changed)]),
+            ["grip wheel 1 at 350 50 Changed"],
+            "{began}"
+        );
+    }
 }
 
 /// An end with no latch reaches no captor either: no node holds its
@@ -1202,7 +1206,7 @@ fn the_first_moving_wheel_picks_by_its_dominant_axis() {
 
 /// A node that uses the wheel on purpose takes it as a scroller does: a
 /// chart's zoom over the page takes the whole gesture, its still start
-/// too, with no `SCROLLS`, and the page hears none of it.
+/// too, with no axis flag, and the page hears none of it.
 #[test]
 fn a_deliberate_wheel_consumer_keeps_the_sequence() {
     let (mut w, _, _) = page_over((DOWN_VIEW, DOWN), "chart", HANDLES, None);
@@ -1388,36 +1392,46 @@ fn momentum_of_its_own_picks_its_node_as_a_first_move_does() {
 
 /// Under a capture, a first move the captor passes on stays with it when
 /// it scrolls on that axis, after the capture too; a captor that does not
-/// scroll drops the sequence.
+/// scroll drops the sequence. So does a first move that comes after the
+/// capture ended, to the captor alone, of a sequence begun with a still
+/// wheel under it.
 #[test]
 fn a_captor_that_scrolls_keeps_a_first_move_it_passes_on() {
     for (how, kept) in [(DOWN_VIEW, true), (TAKES, false)] {
-        let mut w = Win::new();
-        let root = w.root();
-        let grip = w.add(root, "grip", [100.0, 100.0, 100.0, 100.0], how);
-        w.frame();
-        {
-            let mut lease = w.phases.lease();
-            let pad = lease.body_mut::<Pad>(grip).unwrap();
-            (pad.drags, pad.only) = (true, "drag");
+        for still in [false, true] {
+            let mut w = Win::new();
+            let root = w.root();
+            let grip = w.add(root, "grip", [100.0, 100.0, 100.0, 100.0], how);
+            w.frame();
+            grabs_at_drag(&mut w, grip);
+            w.send(&[mv(150.0, 150.0), down(150.0, 150.0), mv(180.0, 150.0)]);
+            assert_eq!(w.phases.captor(), Some(grip), "it took the pointer");
+            let dy = if still { 0.0 } else { 1.0 };
+            assert_eq!(
+                w.send(&[swipe(0.0, dy, WheelPhase::Began)]),
+                [format!("grip wheel {dy} at 80 50 Began")]
+            );
+            w.send(&[up(180.0, 150.0), mv(400.0, 400.0)]);
+            let changed = swipe(0.0, 1.0, WheelPhase::Changed);
+            if still {
+                // The first move comes after the capture, to the grip alone.
+                assert_eq!(
+                    w.send(&[changed]),
+                    ["grip wheel 1 at 300 300 Changed"],
+                    "the first move"
+                );
+            }
+            let want: &[&str] = if kept {
+                &["grip wheel 1 at 300 300 Changed"]
+            } else {
+                &[]
+            };
+            assert_eq!(
+                w.send(&[changed]),
+                want,
+                "scrolls: {kept}, a still Began: {still}"
+            );
         }
-        w.send(&[mv(150.0, 150.0), down(150.0, 150.0), mv(180.0, 150.0)]);
-        assert_eq!(w.phases.captor(), Some(grip), "it took the pointer");
-        assert_eq!(
-            w.send(&[swipe(0.0, 1.0, WheelPhase::Began)]),
-            ["grip wheel 1 at 80 50 Began"]
-        );
-        w.send(&[up(180.0, 150.0), mv(400.0, 400.0)]);
-        let want: &[&str] = if kept {
-            &["grip wheel 1 at 300 300 Changed"]
-        } else {
-            &[]
-        };
-        assert_eq!(
-            w.send(&[swipe(0.0, 1.0, WheelPhase::Changed)]),
-            want,
-            "scrolls: {kept}"
-        );
     }
 }
 
@@ -1434,7 +1448,8 @@ fn grabs_at_drag(w: &mut Win, node: NodeId) {
 /// after the capture ends reaches the knob alone, and the knob, which does
 /// not scroll, keeps nothing; the OS's cancel before the first move, and
 /// a capture handed on before it, reach the captor alone. The page around
-/// it, which can scroll, hears none of it.
+/// it, which can scroll, hears none of it, nor the rest of a sequence
+/// whose captor unmounted.
 #[test]
 fn a_sequence_begun_under_a_capture_keeps_to_the_captor_alone() {
     let began = swipe(0.0, 0.0, WheelPhase::Began);
@@ -1481,12 +1496,28 @@ fn a_sequence_begun_under_a_capture_keeps_to_the_captor_alone() {
         "a capture handed on"
     );
     assert_eq!(w.phases.captor(), Some(card));
+
+    let (mut w, _, knob) = page_over((DOWN_VIEW, DOWN), "knob", TAKES, None);
+    grabs_at_drag(&mut w, knob);
+    w.send(&[
+        down(150.0, 150.0),
+        mv(180.0, 150.0),
+        began,
+        up(180.0, 150.0),
+    ]);
+    w.phases.lease().unmount(knob).unwrap();
+    assert!(
+        send_each(&mut w, &[changed, changed]).is_empty(),
+        "the captor unmounted"
+    );
 }
 
 /// A begun node that unmounts before the first move was only the leaf
 /// under the pointer: the first move begins again by a hit test, and the
 /// page under the pointer takes it and keeps the rest. With the pointer
-/// out of the window, the rest goes nowhere.
+/// out of the window, the rest goes nowhere; so does an end, and so does
+/// the rest after a still wheel over nothing, though a pane comes under
+/// the pointer.
 #[test]
 fn a_begun_leaf_that_unmounts_lets_the_sequence_begin_again() {
     let [began, first, rest @ ..] = gesture(0.0, 1.0);
@@ -1506,6 +1537,87 @@ fn a_begun_leaf_that_unmounts_lets_the_sequence_begin_again() {
     w.send(&[began, Input::Leave { stamp: stamp() }]);
     w.phases.lease().unmount(row).unwrap();
     assert!(w.send(&[first]).is_empty(), "the pointer out of the window");
+    w.send(&[mv(150.0, 150.0)]);
+    assert!(send_each(&mut w, &rest).is_empty(), "the pointer back");
+    assert_eq!(
+        w.send(&[began]),
+        ["page wheel 0 at 150 150 Began"],
+        "the next gesture"
+    );
+
+    let (mut w, _, row) = page_over((DOWN_VIEW, DOWN), "row", TAKES, None);
+    w.send(&[began]);
+    w.phases.lease().unmount(row).unwrap();
+    assert!(
+        w.send(&[swipe(0.0, 0.0, WheelPhase::Cancelled)]).is_empty(),
+        "an end"
+    );
+
+    let (mut w, _, row) = page_over((DOWN_VIEW, DOWN), "row", TAKES, None);
+    assert_eq!(
+        send_each(&mut w, &[began, mv(700.0, 700.0)]),
+        [
+            "row wheel 0 at 50 50 Began",
+            "page wheel 0 at 150 150 Began",
+            "row leave",
+            "page leave"
+        ]
+    );
+    w.phases.lease().unmount(row).unwrap();
+    assert!(
+        w.send(&[swipe(0.0, 0.0, WheelPhase::Changed)]).is_empty(),
+        "a still wheel over nothing"
+    );
+    let root = w.root();
+    let pane = w.add(root, "pane", [600.0, 600.0, 200.0, 200.0], DOWN_VIEW);
+    w.frame();
+    w.phases.lease().body_mut::<Pad>(pane).unwrap().scrolls = Some(DOWN);
+    w.send(&[mv(700.0, 700.0)]);
+    assert!(
+        w.send(&[first]).is_empty(),
+        "a pane that came under the pointer"
+    );
+}
+
+/// A sequence that begins with the pointer out of the window goes
+/// nowhere, though the pointer comes in during it, over a page that can
+/// scroll; so does momentum that opens a sequence of its own; and a
+/// sequence that begins so ends one kept before it, which a host that
+/// ends each sequence does first. The next sequence begins afresh.
+#[test]
+fn a_sequence_that_begins_with_the_pointer_out_goes_nowhere() {
+    let [began, first, rest @ ..] = gesture(0.0, 1.0);
+    let leave = Input::Leave { stamp: stamp() };
+    let (mut w, _, _) = page_over((DOWN_VIEW, DOWN), "row", TAKES, None);
+    let log = w.send(&[leave, began]);
+    assert!(Win::only(&log, "wheel").is_empty(), "{log:?}");
+    w.send(&[mv(150.0, 150.0)]);
+    assert!(send_each(&mut w, &[first]).is_empty(), "the pointer in");
+    assert!(send_each(&mut w, &rest).is_empty(), "the rest");
+    assert_eq!(
+        w.send(&[began]),
+        [
+            "row wheel 0 at 50 50 Began",
+            "page wheel 0 at 150 150 Began"
+        ],
+        "the next gesture"
+    );
+
+    let (mut w, _, _) = page_over((DOWN_VIEW, DOWN), "row", TAKES, None);
+    send_each(&mut w, &[began, first]);
+    send_each(&mut w, &[leave, began, mv(150.0, 150.0)]);
+    assert!(
+        send_each(&mut w, &[first]).is_empty(),
+        "the page kept the sequence before"
+    );
+
+    let (mut w, _, _) = page_over((DOWN_VIEW, DOWN), "row", TAKES, None);
+    w.send(&[leave, swipe(0.0, 1.0, WheelPhase::MomentumBegan)]);
+    w.send(&[mv(150.0, 150.0)]);
+    assert!(
+        w.send(&[swipe(0.0, 1.0, WheelPhase::Momentum)]).is_empty(),
+        "momentum of its own"
+    );
 }
 
 /// The deadline and focus checks run only while armed: from a first down
