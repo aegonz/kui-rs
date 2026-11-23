@@ -66,9 +66,7 @@ use objc2_metal_03::{
     MTLStoreAction, MTLTexture,
 };
 
-use super::{
-    GpuCompletion, GpuEndSource, METAL_DEVICE, PASSES, metal_device, skip_without_metal,
-};
+use super::{GpuCompletion, GpuEndSource, METAL_DEVICE, PASSES, metal_device, skip_without_metal};
 
 /// Frames per arm.
 const FRAMES: usize = 40;
