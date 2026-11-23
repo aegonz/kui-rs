@@ -416,7 +416,9 @@ impl fmt::Display for Words {
             if at > 0 {
                 f.write_str(" ")?;
             }
-            f.write_str(WORDS[(seed.wrapping_add(at * 3) % 9) as usize])?;
+            // A stride coprime to the nine words, so a text cycles through
+            // all of them.
+            f.write_str(WORDS[(seed.wrapping_add(at * 4) % 9) as usize])?;
         }
         Ok(())
     }
@@ -457,17 +459,11 @@ impl ModelText {
         })
     }
 
-    /// Whether `text` in the style at `style` under `c` at `scale` takes
-    /// more than one line.
+    /// Whether `text` in the style at `style` under `c` at `scale` wraps:
+    /// it is higher than its unbounded shape (a hard newline breaks both).
     fn wraps(&self, text: &str, style: usize, c: Constraints, scale: f32) -> bool {
-        let id = oracle_text().1[style];
-        let height = self.size(text, style, c, scale).height * scale;
-        let line = self
-            .0
-            .borrow_mut()
-            .line_box(id, scale)
-            .expect("a declared style");
-        height > line.height
+        let free = Constraints::loose(Size::new(f32::INFINITY, f32::INFINITY));
+        self.size(text, style, c, scale).height > self.size(text, style, free, scale).height
     }
 }
 
@@ -2647,40 +2643,47 @@ impl Reference {
     }
 
     /// Whether the last frame laid out, with the sidebar 180 or 189 wide
-    /// (A5's), a wrapping label on more than one line whose width the
-    /// sidebar sets: under a flex child of a root with a sidebar child
-    /// (the row splits what the sidebar leaves), not under a sidebar, and
-    /// not tight in height, so its lines show in its rect.
+    /// (A5's), a wrapping label soft-wrapped at a width the sidebar sets:
+    /// under a flex child of a root with a sidebar child that keeps its
+    /// width (not a flex child: the row splits what the sidebar leaves),
+    /// not under a sidebar, and its height strictly inside its
+    /// constraints, so its lines show in its rect. A label whose Measure
+    /// waits for the next frame is left out: its rect is from older reads.
     fn wraps_beside_sidebar(&self) -> bool {
         if !matches!(self.values.sidebar, 180 | 189) {
             return false;
         }
         // A laid-out node's root's child above it (or itself), and whether
-        // a sidebar is above it.
+        // a sidebar is on the way up, the root's child included.
         let top = |key: Key| {
             let (mut at, mut sidebar) = (key, false);
-            while let Some(parent) = self.node(at).parent {
-                if self.node(parent).parent.is_none() {
-                    return (at, sidebar);
-                }
+            loop {
                 sidebar |= self.node(at).reads_sidebar();
-                at = parent;
+                match self.node(at).parent {
+                    Some(parent) if self.node(parent).parent.is_some() => at = parent,
+                    _ => return (at, sidebar),
+                }
             }
-            (at, sidebar)
         };
         let roots: BTreeSet<Key> = self
             .layout
             .keys()
             .filter(|&&key| {
                 let node = self.node(key);
-                node.reads_sidebar() && node.parent.is_some_and(|p| self.node(p).parent.is_none())
+                node.reads_sidebar()
+                    && rules::DATA[usize::from(node.data)].flex == 0
+                    && node.parent.is_some_and(|p| self.node(p).parent.is_none())
             })
             .filter_map(|&key| self.node(key).parent)
             .collect();
         let scale = self.screen.scale();
         self.layout.iter().any(|(&key, laid)| {
             let node = self.node(key);
-            if node.text() != Some(WRAP) || laid.c.min.height >= laid.c.max.height {
+            let height = laid.rect[3];
+            if node.text() != Some(WRAP)
+                || !(laid.c.min.height < height && height < laid.c.max.height)
+                || self.deferred.contains(&(key, MEASURE))
+            {
                 return false;
             }
             let (child, sidebar) = top(key);
@@ -2697,15 +2700,19 @@ impl Reference {
         })
     }
 
-    /// Whether the last frame laid out a cut leaf cut in a rect it could
-    /// show in: not tight in width, and its shape narrower than its
-    /// unbounded one.
+    /// Whether the last frame laid out a cut leaf cut in its rect: its
+    /// shape narrower than its unbounded one, and its rect as wide as the
+    /// cut shape and narrower than its max (no child and no clamp set
+    /// it). A leaf whose Measure waits for the next frame is left out.
     fn cuts_in_view(&self) -> bool {
         let scale = self.screen.scale();
         let free = Constraints::loose(Size::new(f32::INFINITY, f32::INFINITY));
         self.layout.iter().any(|(&key, laid)| {
             let node = self.node(key);
-            if node.text() != Some(CUT) || laid.c.min.width >= laid.c.max.width {
+            if node.text() != Some(CUT)
+                || laid.rect[2] >= laid.c.max.width
+                || self.deferred.contains(&(key, MEASURE))
+            {
                 return false;
             }
             let sum = sum(&node.reads[MEASURE as usize], &self.values, node.props);
@@ -2715,7 +2722,8 @@ impl Reference {
             }
             .to_string();
             let cut = self.text.size(&text, CUT, laid.c, scale).width;
-            cut < self.text.size(&text, CUT, free, scale).width
+            pixels(laid.rect[2], scale) == pixels(cut, scale)
+                && cut < self.text.size(&text, CUT, free, scale).width
         })
     }
 
@@ -3341,9 +3349,17 @@ struct Leaf {
     turn: std::cell::Cell<bool>,
     /// A virtual list's items, first among its children.
     items: Vec<NodeId>,
-    /// A text leaf's text width at its last Paint
-    /// (`PaintCx::text_width_px`), once it painted.
-    painted: Option<Option<u32>>,
+    /// A text leaf's text width at its last Paint.
+    painted: Painted,
+}
+
+/// A text leaf's text width at its last Paint (`PaintCx::text_width_px`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Painted {
+    /// Its Paint has not run.
+    Never,
+    /// Its last Paint's width: `None` when it was unmeasured.
+    At(Option<u32>),
 }
 
 impl Leaf {
@@ -3353,7 +3369,7 @@ impl Leaf {
             kind,
             root,
             items: Vec::new(),
-            painted: None,
+            painted: Painted::Never,
             reads: [const { Vec::new() }; LANES],
             write: None,
             spin: 0,
@@ -3504,7 +3520,7 @@ impl Body for Leaf {
             cx.update(self.world, phase_write(cell, sum.wrapping_add(1)));
         }
         if !self.root && rules::text(self.kind).is_some() {
-            self.painted = Some(cx.text_width_px());
+            self.painted = Painted::At(cx.text_width_px());
         }
     }
 
@@ -4406,15 +4422,18 @@ impl Live {
         (keys(phases.resized()), keys(phases.moved()))
     }
 
-    /// Each live node's rect, by key.
     /// Each text leaf's text width at its last Paint, once it painted.
     fn painted(&self) -> Vec<(Key, Option<u32>)> {
         let phases = self.phases();
         self.ids()
-            .filter_map(|(key, id)| Some((key, phases.body::<Leaf>(id)?.painted?)))
+            .filter_map(|(key, id)| match phases.body::<Leaf>(id)?.painted {
+                Painted::Never => None,
+                Painted::At(px) => Some((key, px)),
+            })
             .collect()
     }
 
+    /// Each live node's rect, by key.
     fn rects(&self) -> BTreeMap<Key, [f32; 4]> {
         let phases = self.phases();
         self.ids()
@@ -4604,13 +4623,13 @@ pub struct Summary {
     /// measured at a new width asked for.
     pub text_repaints: u64,
     /// Steps that ended with the sidebar 180 or 189 wide (A5's) and a
-    /// wrapping label beside it on more than one line: under a flex child
-    /// of a root that has a sidebar child, not under a sidebar, and not
-    /// tight in height; then those of them at scale 1.5 with 189 (283.5
-    /// device pixels).
+    /// wrapping label beside it soft-wrapped in its rect: under a flex
+    /// child of a root whose sidebar child keeps its width, not under a
+    /// sidebar, its height strictly inside its constraints; then those of
+    /// them at scale 1.5 with 189 (283.5 device pixels).
     pub wrapped_beside: [u64; 2],
-    /// Steps that ended with a cut leaf cut in a rect it could show in:
-    /// not tight in width, narrower than its unbounded shape.
+    /// Steps that ended with a cut leaf cut in its rect: as wide as its
+    /// cut shape, narrower than its max and than its unbounded shape.
     pub cut_seen: u64,
 }
 
@@ -4959,6 +4978,21 @@ fn order_fault(nodes: &NodeTable, built: bool) -> Option<String> {
     None
 }
 
+/// A text leaf whose last Paint saw another width than its commit's.
+/// A leaf draws at the width its last commit measured at: a new width runs
+/// its Paint, so its last Paint saw the width it has now.
+fn painted_off_width(reference: &Reference, live: &Live) -> Option<String> {
+    let scale = reference.screen.scale();
+    let (key, px) = live.painted().into_iter().find(|&(key, px)| {
+        let want = reference.layout.get(&key);
+        px != want.and_then(|laid| ModelText::px(laid.c.max.width, scale))
+    })?;
+    Some(format!(
+        "text leaf {key} painted at {px:?} px, under {:?}",
+        reference.layout.get(&key).map(|laid| laid.c)
+    ))
+}
+
 /// The checks every step makes on the window as it stands; `built`: the
 /// step built a frame.
 fn check_step(
@@ -5047,20 +5081,8 @@ fn check_step(
             format!("the window's root is {window:?}, the viewport {viewport:?}"),
         ));
     }
-    // A text leaf draws at the width its last commit measured at: a new
-    // width runs its Paint, so its last Paint saw the width it has now.
-    let scale = reference.screen.scale();
-    if let Some((key, px)) = live.painted().into_iter().find(|&(key, px)| {
-        let want = reference.layout.get(&key);
-        px != want.and_then(|laid| ModelText::px(laid.c.max.width, scale))
-    }) {
-        failures.push((
-            Check::Layout,
-            format!(
-                "text leaf {key} painted at {px:?} px, under {:?}",
-                reference.layout.get(&key).map(|laid| laid.c)
-            ),
-        ));
+    if let Some(failure) = painted_off_width(reference, live) {
+        failures.push((Check::Layout, failure));
     }
     if let Some((key, rect)) = live.rects().into_iter().find(|&(key, rect)| {
         reference

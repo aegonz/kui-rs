@@ -1284,9 +1284,8 @@ mod tests {
             assert_eq!(visits.lane(MEASURE), 2 + LABELS as u64, "frame {k}");
             // The jump to the widest width re-breaks the notes, so the
             // column resizes and paints too.
-            if k < 1_023 {
-                assert_eq!(visits.lane(PAINT), 1 + LABELS as u64, "frame {k}");
-            }
+            let column = u64::from(k == 1_023);
+            assert_eq!(visits.lane(PAINT), 1 + column + LABELS as u64, "frame {k}");
             assert_eq!(load.shapes(), (shapes + notes, 0), "frame {k}");
         }
     }
@@ -1325,12 +1324,18 @@ mod tests {
             load.frame(k);
         }
         let (shapes, evicted) = load.shapes();
+        // Each measured frame's Paints: the root and every label, and the
+        // column when a note's new lines resize it.
+        let mut paints = std::collections::BTreeMap::<u64, u32>::new();
         for k in 60..300 {
+            let before = load.phases().visits();
             load.frame(k);
+            let paint = load.phases().visits().since(before).lane(PAINT);
+            *paints.entry(paint).or_default() += 1;
         }
         let (now, gone) = load.shapes();
         println!(
-            "per measured step: {:.2} shapes, {:.2} evictions",
+            "per measured step: {:.2} shapes, {:.2} evictions; frames by Paints: {paints:?}",
             (now - shapes) as f64 / 240.0,
             (gone - evicted) as f64 / 240.0
         );
