@@ -1264,9 +1264,10 @@ impl PaintCx<'_> {
     /// its inner edge has radius `r + 2`; a ring flush inside a segment is
     /// the segment's own rect and radius.
     ///
-    /// A gap that is not a whole number of device pixels snaps to one
-    /// pixel more on some sides than on others (the 4 pt growth is whole
-    /// at every quarter-step scale). Record a ring outside a face before
+    /// A growth (gap plus width) that is not a whole number of device
+    /// pixels can snap to one pixel more on some sides than on others (the
+    /// 4 pt growth is whole at every quarter-step scale; a field's 3 pt
+    /// growth is not). Record a ring outside a face before
     /// the face, so the face covers any overlap, and a ring inside a
     /// segment after the segment's face. The renderer shades the ring's
     /// whole rect until it has a hollow early-out, so outline a control
@@ -1345,11 +1346,10 @@ impl PaintCx<'_> {
     /// so a width animated up from 0 appears at 1 px), its ends go to
     /// pixel edges, and its centre goes to the centre of the pixel that
     /// holds it (an odd width) or to the nearest pixel edge (an even one).
-    /// So a line at a node's bottom edge (`y` = its height) draws at least
-    /// its lower half below the node (an odd width half a pixel more); a
-    /// divider along that edge goes at `height - width / 2`, which keeps it
-    /// just inside whenever the edge is on a pixel edge. Other lines are
-    /// not moved.
+    /// So when a node's bottom edge is on a pixel edge, a line at `y` = its
+    /// height draws its lower half below the node (an odd width half a
+    /// pixel more), and a divider at `height - width / 2` sits flush
+    /// inside. Other lines are not moved.
     #[inline]
     pub fn draw_line(&mut self, a: [f32; 2], b: [f32; 2], width: f32, paint: Paint) {
         let line = self.line(a, b, width, paint).with_common_flags(flags::SNAP);
@@ -1359,10 +1359,10 @@ impl PaintCx<'_> {
     /// Draw a line from `a` to `b` (local points) one device pixel wide at
     /// every scale, for dividers and grid lines; it snaps as
     /// [`Self::draw_line`]'s lines do, so it covers the pixel row (or
-    /// column) that holds its coordinate: at `y` = a node's height it
-    /// draws the row below the node. A divider along that edge goes at
-    /// `height - 0.25`: when the edge is on a pixel edge, that is inside
-    /// the edge's last pixel row at every scale up to 4.
+    /// column) that holds its coordinate. When a node's bottom edge is on
+    /// a pixel edge, a hairline at `y` = its height draws the row below
+    /// the node, and a divider at `height - 0.25` draws the edge's last
+    /// pixel row at every scale up to 4.
     #[inline]
     pub fn draw_hairline(&mut self, a: [f32; 2], b: [f32; 2], paint: Paint) {
         let line = self

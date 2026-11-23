@@ -1999,7 +1999,7 @@ impl Body for Shaped {
         let radii = RADII.map(|r| r + 4.0);
         cx.stroke_rrect(ring, radii, self.ring);
         for width in [0.0, -1.0, f32::NAN] {
-            cx.stroke_rrect(ring, radii, Border { width, ..RING });
+            cx.stroke_rrect(ring, radii, Border { width, ..self.ring });
         }
         cx.draw_line([0.0, 21.5], [40.0, 21.5], 2.0, Paint::slot(6));
         cx.draw_hairline([0.0, 0.0], [0.0, 20.0], Paint::slot(6));
@@ -2235,14 +2235,16 @@ impl Body for Draws {
 }
 
 /// Each shaped verb alone pads its run as it snaps: an unsnapped shadow or
-/// soft fill by the fringe alone, a snapped ring or line by the fringe and
-/// the half pixel its edge can move, and a hairline, whose bounds are its
-/// ends, by those and its half device pixel of width.
+/// soft fill by the fringe alone, a snapped fill, bordered fill, ring or
+/// line by the fringe and the half pixel its edge can move, and a
+/// hairline, whose bounds are its ends, by those and its half device pixel
+/// of width. The root, a default [`Tile`], places no child, so each leaf's
+/// base is (0, 0).
 #[test]
 fn each_shaped_verb_alone_pads_its_run_as_it_snaps() {
     type Case = (fn(&mut PaintCx<'_>), KindId, [f32; 4], f32);
     let snapped = AA_PAD_PX + SNAP_PAD_PX;
-    let cases: [Case; 5] = [
+    let cases: [Case; 7] = [
         (
             |cx| cx.outer_shadow(FACE, RADII, DROP),
             KindId::Quad,
@@ -2254,6 +2256,18 @@ fn each_shaped_verb_alone_pads_its_run_as_it_snaps() {
             KindId::Quad,
             FACE,
             AA_PAD_PX,
+        ),
+        (
+            |cx| cx.fill_rrect(FACE, RADII, Paint::slot(4)),
+            KindId::Quad,
+            FACE,
+            snapped,
+        ),
+        (
+            |cx| cx.fill_rrect_bordered(FACE, RADII, Paint::slot(4), RIM),
+            KindId::Quad,
+            FACE,
+            snapped,
         ),
         (
             |cx| cx.stroke_rrect(FACE, RADII, RING),
