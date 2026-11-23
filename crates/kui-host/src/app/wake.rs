@@ -746,14 +746,17 @@ mod tests {
         assert!(wake.take().is_empty());
     }
 
-    /// With `metrics`, each `wait` that returns counts one wake: one
-    /// with a reason already pending, and one parked until a signal.
+    /// With `metrics`, each `wait` that returns counts one wake, however
+    /// many signals it answers: one with two reasons already pending, and
+    /// one parked until a signal.
     #[cfg(feature = "metrics")]
     #[test]
     fn each_wait_that_returns_counts_one_wake() {
         let wake = WakeSlot::new();
         assert_eq!(wake.wakes(), 0);
         wake.signal(WakeReason::PAINT);
+        wake.signal(WakeReason::REBUILD);
+        assert_eq!(wake.wakes(), 0, "a signal is not a wake");
         wake.wait();
         assert_eq!(wake.wakes(), 1);
         assert!(wake.take().contains(WakeReason::PAINT));

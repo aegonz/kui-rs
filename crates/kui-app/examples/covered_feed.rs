@@ -25,15 +25,22 @@
 //!   fills to half is ingested at once instead, so the burst seconds wake
 //!   more: they are printed and not judged. The bar: the median of the 60
 //!   covered seconds at most 8, and no second from the second on that
-//!   holds no burst, no spike and no timer period after either above 9 (a
-//!   fifth timer step can fall in one second).
-//! - **Restore: one frame.** Exactly one frame is built and presented in
+//!   holds no burst, no spike and no timer period after either above 9
+//!   (the timer's steps are at least 250 ms apart, so 4 a second at most;
+//!   the one more allows for the sampler's own lateness, which can stretch
+//!   a sampled second a little past 1 s).
+//! - **Restore: one frame.** Exactly one frame is handed to the present in
 //!   the 3 s after the restore, and it paints every trade and the last
-//!   snapshot of each chart that the feed sent.
+//!   snapshot of each chart that the feed sent. Builds that present
+//!   nothing (the focus the restore gives the window asks for one) are
+//!   printed and not judged.
 //!
-//! The run counts only when the window reported the cover (its first
-//! ingest step) within 10 s of the minimize, built no frame while covered,
-//! and the feed never found the inbox full.
+//! The run counts only when the window built a frame in the lead-in's last
+//! second (it was visible), reported the cover (its first ingest step)
+//! within 10 s of the minimize, built no frame while covered, and the feed
+//! never found the inbox full and kept its schedule within 50 ms. KUI does
+//! not opt out of App Nap, and neither does this proof: a minimized app may
+//! be napped, which would show as a late feed.
 //!
 //! Exit status: 0 when both bars pass, 1 when one fails, 2 when the run
 //! does not count or the window did not open.
@@ -94,6 +101,8 @@ mod proof {
     /// The bars: the median covered second's wakes, and a quiet second's.
     const MEDIAN_WAKES: u64 = 8;
     const QUIET_SECOND_WAKES: u64 = 9;
+    /// The most the covered feed may run behind its schedule.
+    const MAX_LATE: Duration = Duration::from_millis(50);
 
     /// Bars drawn per chart.
     const DRAWN: usize = 32;
@@ -456,6 +465,8 @@ mod proof {
         /// What the feed sent: its trades and the last snapshots.
         sent: u64,
         last: [Snapshot; 2],
+        /// The most a send or a second's sample ran behind its schedule.
+        late: Duration,
     }
 
     impl Driver {
@@ -519,19 +530,27 @@ mod proof {
             let mut next = 1_u32;
             for &(at, event) in schedule {
                 while S * next <= at {
-                    sleep_until(from + S * next);
+                    self.sleep_until(from + S * next);
                     second(self, next - 1);
                     next += 1;
                 }
-                sleep_until(from + at);
+                self.sleep_until(from + at);
                 self.send(event);
             }
             while S * next <= length {
-                sleep_until(from + S * next);
+                self.sleep_until(from + S * next);
                 self.flush();
                 second(self, next - 1);
                 next += 1;
             }
+        }
+
+        /// Sleep until `at`, noting how late the wake came.
+        fn sleep_until(&mut self, at: Instant) {
+            if let Some(left) = at.checked_duration_since(Instant::now()) {
+                thread::sleep(left);
+            }
+            self.late = self.late.max(Instant::now().saturating_duration_since(at));
         }
 
         /// The run; its exit status is stored before the window closes.
@@ -539,8 +558,8 @@ mod proof {
             println!(
                 "covered_feed: bars registered before the run: covered wakes, the median \
                  second at most {MEDIAN_WAKES} and no quiet second from the second on above \
-                 {QUIET_SECOND_WAKES}; restore, exactly 1 frame built and presented in {}s, \
-                 painting everything sent",
+                 {QUIET_SECOND_WAKES}; restore, exactly 1 frame to present in {}s, painting \
+                 everything sent",
                 RESTORED.as_secs()
             );
             let lead_in = schedule(LEAD_IN, steady_rate, &mut self.rng);
@@ -605,6 +624,7 @@ mod proof {
         /// with the feed stopped.
         fn covered(&mut self, covered: Instant) -> Outcome {
             let script = schedule(COVERED, p2_rate, &mut self.rng);
+            self.late = Duration::ZERO;
             let mut outcome = Outcome::default();
             let mut last = Reading::of(&self.counts);
             self.play(covered, COVERED, &script, |driver, second| {
@@ -623,6 +643,10 @@ mod proof {
                     step.wakes, step.ingests, step.builds
                 );
             });
+            println!(
+                "the feed ran at most {:.1} ms behind its schedule",
+                self.late.as_secs_f64() * 1e3
+            );
             let stopped = Reading::of(&self.counts);
             thread::sleep(QUIET);
             let tail = Reading::of(&self.counts).since(stopped);
@@ -647,7 +671,7 @@ mod proof {
             outcome.trades = self.shown.trades.load(Ordering::Relaxed);
             outcome.seqs = self.shown.seqs.load(Ordering::Relaxed);
             println!(
-                "restored: {} built, {} presented, {} painted; the paint shows {} of {} trades, \
+                "restored: {} built, {} to present, {} painted; the paint shows {} of {} trades, \
                  snapshots {:#x} (sent {:#x})",
                 outcome.restored.builds,
                 outcome.restored.frames,
@@ -664,6 +688,14 @@ mod proof {
             let mut valid = true;
             if outcome.built > 0 {
                 println!("INVALID: {} frames built while covered", outcome.built);
+                valid = false;
+            }
+            if self.late > MAX_LATE {
+                println!(
+                    "INVALID: the feed ran {:.1} ms behind its schedule (at most {} ms)",
+                    self.late.as_secs_f64() * 1e3,
+                    MAX_LATE.as_millis()
+                );
                 valid = false;
             }
             if self.refused > 0 {
@@ -691,14 +723,11 @@ mod proof {
                 verdict(wakes_pass)
             );
             let everything = outcome.trades == self.sent && outcome.seqs == seqs(&self.last);
-            let restore_pass = outcome.restored.builds == 1
-                && outcome.restored.frames == 1
-                && outcome.painted == 1
-                && everything;
+            let restore_pass = outcome.restored.frames == 1 && outcome.painted == 1 && everything;
             println!(
-                "bar restore: {} built, {} presented, {} painted, shows everything sent {}: {}",
-                outcome.restored.builds,
+                "bar restore: {} to present ({} built), {} painted, shows everything sent {}: {}",
                 outcome.restored.frames,
+                outcome.restored.builds,
                 outcome.painted,
                 everything,
                 verdict(restore_pass)
@@ -729,12 +758,6 @@ mod proof {
 
     const fn verdict(pass: bool) -> &'static str {
         if pass { "PASS" } else { "FAIL" }
-    }
-
-    fn sleep_until(at: Instant) {
-        if let Some(left) = at.checked_duration_since(Instant::now()) {
-            thread::sleep(left);
-        }
     }
 
     pub fn main() -> ExitCode {
@@ -788,6 +811,7 @@ mod proof {
                     refused: 0,
                     sent: 0,
                     last: [Snapshot::default(); 2],
+                    late: Duration::ZERO,
                 };
                 thread::Builder::new()
                     .name("covered-feed".to_owned())
