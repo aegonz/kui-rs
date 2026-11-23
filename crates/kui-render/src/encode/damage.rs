@@ -72,7 +72,7 @@ use super::layers::smallest_scale;
 use super::lists::{Item, Lists};
 use super::{Encoder, RING_REGIONS, RingWrite};
 use crate::bounds_tree::{self, Bounds};
-use crate::kinds::slot;
+use crate::kinds::{DRAWN, slot};
 use crate::store::{BARRIER, PRun, Rows, Store, map_box, viewport};
 use crate::upload::{Fence, Sink};
 
@@ -97,10 +97,10 @@ pub(crate) const DAMAGE_AREAS: usize = 3;
 /// Runs a frame's redraw finds, over all its rects, before the frame is
 /// full damage: it bounds what a frame that then runs out wastes.
 const MOST_HITS: usize = 1 << 14;
-/// Buckets (an epoch's dense layers times the kinds, summed over the
-/// epochs) a rect's lists are reserved for; past them the frame is full
-/// damage.
-const MOST_BUCKETS: usize = 1 << 12;
+/// Buckets (an epoch's dense layers times the drawn kinds, summed over
+/// the epochs) a rect's lists are reserved for: 2,048 layers of every
+/// drawn kind. Past them the frame is full damage.
+const MOST_BUCKETS: usize = 2048 * DRAWN.len();
 /// Epochs a frame drawn in rects may have; past them it is full damage.
 const MOST_EPOCHS: usize = 256;
 /// Draws the frame's rects' lists are reserved for.
@@ -132,8 +132,9 @@ pub struct DamageStats {
     pub full_frames: u64,
     /// Of those, the frames whose damage passed a reservation: the store's
     /// notes (1024 segments), 256 boxes, 64 viewport boxes, 256 epochs,
-    /// the frame's hits (16 384 runs), a rect's buckets (4096), the
-    /// frame's draws (16 384), the damage area (64 Ki slots).
+    /// the frame's hits (16 384 runs), a rect's buckets (2,048 layers of
+    /// each drawn kind), the frame's draws (16 384), the damage area (64 Ki
+    /// slots).
     pub overflows: u64,
     /// Of those, the frames whose rects covered more than half the target.
     pub large: u64,
@@ -803,7 +804,7 @@ impl Encoder {
         encoder: &mut wgpu::CommandEncoder,
         view: &wgpu::TextureView,
         kinds: &crate::kinds::Kinds,
-        group: &wgpu::BindGroup,
+        groups: &crate::kinds::Groups,
         timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
         open: u64,
     ) -> super::Recorded {
@@ -872,17 +873,21 @@ impl Encoder {
                     multiview_mask: None,
                 },
             );
-            let mut bound = None;
+            let mut bound = super::Bound::default();
             if index == 0 {
                 for (at, rect) in damage.rects.rects.iter().enumerate() {
                     pass.scissor(*rect);
                     if at == 0 {
-                        pass.bind(&kinds.fill, group);
+                        pass.bind(&kinds.fill, &groups.main);
                     }
                     pass.triangle();
                     recorded.draws += 1;
                 }
-                bound = Some(super::FILL_KEY);
+                bound.pipeline = Some(super::FILL_KEY);
+                #[cfg(any(test, feature = "testing"))]
+                {
+                    bound.groups = kinds.groups_of(&kinds.fill);
+                }
             }
             for (rect, &(_, end)) in damage.rect_items.iter().enumerate() {
                 let from = damage.cursor[rect] as usize;
@@ -900,14 +905,14 @@ impl Encoder {
                     &mut pass,
                     &damage.items[from..to],
                     kinds,
-                    group,
+                    groups,
                     base,
                     &mut bound,
                     &mut recorded,
                 );
             }
         }
-        self.stats.effect_barriers += u64::from(recorded.barriers);
+        recorded.count(&mut self.stats);
         recorded
     }
 }

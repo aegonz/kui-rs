@@ -321,7 +321,7 @@ impl DeviceShared {
     /// `TIMESTAMP_QUERY` when it offers them and its own limits.
     ///
     /// An adapter without storage buffers in vertex shaders, or with fewer
-    /// per stage than the window's bind group binds, is refused with
+    /// per stage than the window's bind groups bind, is refused with
     /// [`NoAdapter::Unsupported`] before a device is asked for: the
     /// renderer has no path without them.
     pub fn from_adapter(

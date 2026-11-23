@@ -1,7 +1,11 @@
-//! Record kinds: the window's one bind group layout and each kind's
+//! Record kinds: the window's bind group layouts and each kind's
 //! pipeline. Every kind reads its records by vertex pulling from its
 //! storage slab: no vertex buffers, no per-draw uniforms, no dynamic
-//! offsets.
+//! offsets. Every pipeline has the main group; a kind drawn through the
+//! slot table ([`SLOTTED`]) also has the slotted group, which a pass sets
+//! only when it draws such a kind. The other kinds have a second pair of
+//! pipelines over both groups, which a pass draws them with once it has
+//! set the slotted group.
 
 pub(crate) mod glyph;
 pub(crate) mod line;
@@ -33,6 +37,45 @@ pub(crate) const fn slot(kind: KindId) -> Option<usize> {
         slot += 1;
     }
     None
+}
+
+/// Some of the drawn kinds, by slot in [`DRAWN`]: the slotted ones
+/// ([`SLOTTED`]), or the kinds whose slabs a frame grew.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct KindSet(u8);
+
+const _: () = assert!(DRAWN.len() <= 8, "a KindSet holds 8 slots");
+
+impl KindSet {
+    /// No kind.
+    pub(crate) const EMPTY: Self = Self(0);
+
+    /// The kind in `slot` alone.
+    #[cfg(test)]
+    pub(crate) const fn one(slot: usize) -> Self {
+        Self(1 << slot)
+    }
+
+    pub(crate) const fn insert(&mut self, slot: usize) {
+        self.0 |= 1 << slot;
+    }
+
+    pub(crate) const fn contains(self, slot: usize) -> bool {
+        slot < 8 && self.0 & (1 << slot) != 0
+    }
+
+    pub(crate) const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    /// The kinds in it and not in `other`.
+    pub(crate) const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    pub(crate) const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
 }
 
 /// The shared shader source.
@@ -75,37 +118,66 @@ const fn entry(
     }
 }
 
-/// The window's bindings: globals, rows, palette, quads, lines, dashes,
-/// glyphs, the slot table, the order ring and the device's glyph heap.
-/// Later kinds add their bindings at the numbers `kui_records::bindings`
-/// fixes.
-const ENTRIES: [wgpu::BindGroupLayoutEntry; 10] = {
-    let storage = wgpu::BufferBindingType::Storage { read_only: true };
-    [
-        entry(
-            bindings::GLOBALS,
-            wgpu::BufferBindingType::Uniform,
-            size_of::<FrameGlobals>(),
-        ),
-        entry(bindings::ROWS, storage, size_of::<RowResolved>()),
-        entry(bindings::PALETTE, storage, size_of::<PaletteEntry>()),
-        entry(bindings::QUADS, storage, size_of::<QuadRec>()),
-        entry(bindings::LINES, storage, size_of::<LineRec>()),
-        entry(bindings::DASHES, storage, size_of::<DashEntry>()),
-        entry(bindings::GLYPHS, storage, size_of::<GlyphRec>()),
-        entry(bindings::SLOTS, storage, size_of::<SlotEntry>()),
-        entry(bindings::ORDER, storage, size_of::<u32>()),
-        entry(bindings::GLYPH_HEAP, storage, size_of::<u32>()),
-    ]
+const STORAGE: wgpu::BufferBindingType = wgpu::BufferBindingType::Storage { read_only: true };
+
+/// The window's main bindings, in [`bindings::GROUP`]: globals, rows,
+/// palette, quads, lines, dashes and the order ring. Later kinds add
+/// their bindings at the numbers `kui_records::bindings` fixes.
+const ENTRIES: [wgpu::BindGroupLayoutEntry; 7] = [
+    entry(
+        bindings::GLOBALS,
+        wgpu::BufferBindingType::Uniform,
+        size_of::<FrameGlobals>(),
+    ),
+    entry(bindings::ROWS, STORAGE, size_of::<RowResolved>()),
+    entry(bindings::PALETTE, STORAGE, size_of::<PaletteEntry>()),
+    entry(bindings::QUADS, STORAGE, size_of::<QuadRec>()),
+    entry(bindings::LINES, STORAGE, size_of::<LineRec>()),
+    entry(bindings::DASHES, STORAGE, size_of::<DashEntry>()),
+    entry(bindings::ORDER, STORAGE, size_of::<u32>()),
+];
+
+/// The slotted resources' bindings, in [`bindings::SLOTTED_GROUP`]: the
+/// glyph slab, the window's slot table and the device's glyph heap.
+const SLOTTED_ENTRIES: [wgpu::BindGroupLayoutEntry; 3] = [
+    entry(bindings::GLYPHS, STORAGE, size_of::<GlyphRec>()),
+    entry(bindings::SLOTS, STORAGE, size_of::<SlotEntry>()),
+    entry(bindings::GLYPH_HEAP, STORAGE, size_of::<u32>()),
+];
+
+/// Whether `kind` is drawn through the slot table: its pipelines read the
+/// slotted group.
+const fn slotted(kind: KindId) -> bool {
+    matches!(kind, KindId::Glyph | KindId::Sprite)
+}
+
+/// The drawn kinds whose pipelines have the slotted group: a pass sets
+/// it before its first draw of one, and a pass with none never does.
+pub(crate) const SLOTTED: KindSet = {
+    let mut kinds = KindSet::EMPTY;
+    let mut slot = 0;
+    while slot < DRAWN.len() {
+        if slotted(DRAWN[slot]) {
+            kinds.insert(slot);
+        }
+        slot += 1;
+    }
+    kinds
 };
 
-/// The buffers [`ENTRIES`] binds: all of them with `storage_only` false,
+/// The bind groups `kind`'s pipelines have: the main group, then the
+/// slotted one for a slotted kind.
+const fn groups(kind: KindId) -> usize {
+    if slotted(kind) { 2 } else { 1 }
+}
+
+/// The buffers `entries` binds: all of them with `storage_only` false,
 /// the storage buffers alone with it true.
-const fn buffers(storage_only: bool) -> u32 {
+const fn count_buffers(entries: &[wgpu::BindGroupLayoutEntry], storage_only: bool) -> u32 {
     let mut count = 0;
     let mut at = 0;
-    while at < ENTRIES.len() {
-        let counted = match ENTRIES[at].ty {
+    while at < entries.len() {
+        let counted = match entries[at].ty {
             wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Storage { .. },
                 ..
@@ -121,21 +193,17 @@ const fn buffers(storage_only: bool) -> u32 {
     count
 }
 
-/// The storage buffers [`ENTRIES`] binds, each visible to the vertex and
-/// the fragment stage.
-const STORAGE_BINDINGS: u32 = buffers(true);
+/// The storage buffers both groups bind (a slotted kind's pipeline has
+/// them all), each visible to the vertex and the fragment stage.
+const STORAGE_BINDINGS: u32 = count_buffers(&ENTRIES, true) + count_buffers(&SLOTTED_ENTRIES, true);
 
-/// Every buffer [`ENTRIES`] binds, the uniform and the storage buffers,
+/// Every buffer both groups bind, the uniform and the storage buffers,
 /// each visible to both stages.
-const BUFFER_BINDINGS: u32 = buffers(false);
+const BUFFER_BINDINGS: u32 =
+    count_buffers(&ENTRIES, false) + count_buffers(&SLOTTED_ENTRIES, false);
 
-/// The window's bind group layout, from [`ENTRIES`].
-pub(crate) fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("kui window"),
-        entries: &ENTRIES,
-    })
-}
+/// The bind groups a slotted kind's pipeline has.
+const BIND_GROUPS: u32 = bindings::SLOTTED_GROUP + 1;
 
 /// Why an adapter with `downlevel` flags and `limits` cannot run the
 /// renderer, or `None` when it can.
@@ -144,8 +212,9 @@ pub(crate) fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
 /// records from storage buffers in the vertex stage (no vertex buffers),
 /// and every binding is visible to both stages, so the adapter must allow
 /// storage buffers in vertex shaders, [`STORAGE_BINDINGS`] of them in one
-/// stage, and [`BUFFER_BINDINGS`] buffers of any kind in one stage (a
-/// limit wgpu-core checks beside the storage one). GLES and WebGL2
+/// stage, [`BUFFER_BINDINGS`] buffers of any kind in one stage (a limit
+/// wgpu-core checks beside the storage one), and [`BIND_GROUPS`] bind
+/// groups. GLES and WebGL2
 /// adapters, and some downlevel Vulkan ones, fail this. Without the check
 /// wgpu would refuse the layout or a pipeline at creation, a panic in its
 /// default error handler.
@@ -163,32 +232,46 @@ pub(crate) fn unmet_requirement(
     if offered < STORAGE_BINDINGS {
         return Some(format!(
             "it allows {offered} storage buffers in one shader stage, and the window's bind \
-             group binds {STORAGE_BINDINGS}"
+             groups bind {STORAGE_BINDINGS}"
         ));
     }
     let offered = limits.max_buffers_and_acceleration_structures_per_shader_stage;
-    (offered < BUFFER_BINDINGS).then(|| {
-        format!(
-            "it allows {offered} buffers in one shader stage, and the window's bind group \
-             binds {BUFFER_BINDINGS}"
-        )
+    if offered < BUFFER_BINDINGS {
+        return Some(format!(
+            "it allows {offered} buffers in one shader stage, and the window's bind groups \
+             bind {BUFFER_BINDINGS}"
+        ));
+    }
+    let offered = limits.max_bind_groups;
+    (offered < BIND_GROUPS).then(|| {
+        format!("it allows {offered} bind groups, and the glyph pipelines have {BIND_GROUPS}")
     })
 }
 
-/// A kind's two pipelines, direct and ordered.
+/// A kind's pipelines: direct and ordered, and for a kind outside
+/// [`SLOTTED`] the same two over both groups.
 pub(crate) struct KindPipelines {
     /// `vs_direct`: instance i draws record i.
     pub(crate) direct: wgpu::RenderPipeline,
     /// `vs_ordered`: instance i draws the record the order ring names at i.
     pub(crate) ordered: wgpu::RenderPipeline,
+    /// A kind outside [`SLOTTED`]: the same two over both groups, direct
+    /// then ordered, which a pass draws it with once it has set the
+    /// slotted group. A switch between pipelines over the same groups
+    /// keeps them bound. One from a pipeline without the slotted group to
+    /// one with it makes wgpu bind that group again: on Metal the lacking
+    /// pipeline's buffer sizes take the slot of the group's first buffer.
+    pub(crate) beside_slotted: Option<[wgpu::RenderPipeline; 2]>,
 }
 
-/// A kind's pipelines: its shader's `vs_direct` or `vs_ordered` and
-/// `fragment`, a 4-vertex strip per record, premultiplied blending into
-/// the sRGB target.
+/// A kind's pipelines over `layout`, and over `beside_slotted` too when
+/// the kind lacks the slotted group: its shader's `vs_direct` or
+/// `vs_ordered` and `fragment`, a 4-vertex strip per record,
+/// premultiplied blending into the sRGB target.
 pub(crate) fn pipelines(
     device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
+    layout: &wgpu::PipelineLayout,
+    beside_slotted: Option<&wgpu::PipelineLayout>,
     label: &str,
     kind_source: &str,
     fragment: &str,
@@ -197,16 +280,15 @@ pub(crate) fn pipelines(
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(shader_source(kind_source).into()),
     });
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some(label),
-        bind_group_layouts: &[Some(layout)],
-        immediate_size: 0,
-    });
-    let pipeline =
-        |entry: &str| pipeline(device, &module, &pipeline_layout, label, entry, fragment);
+    let over = |layout: &wgpu::PipelineLayout| {
+        [bindings::VS_DIRECT, bindings::VS_ORDERED]
+            .map(|entry| pipeline(device, &module, layout, label, entry, fragment))
+    };
+    let [direct, ordered] = over(layout);
     KindPipelines {
-        direct: pipeline(bindings::VS_DIRECT),
-        ordered: pipeline(bindings::VS_ORDERED),
+        direct,
+        ordered,
+        beside_slotted: beside_slotted.map(over),
     }
 }
 
@@ -254,7 +336,7 @@ const FILL_WGSL: &str = include_str!("../shaders/fill.wgsl");
 /// The fill: a triangle over the whole target in the frame globals' clear
 /// colour, written with no blending, so a damaged rect (its scissor) is
 /// left as a full redraw's clear leaves it.
-fn fill_pipeline(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> wgpu::RenderPipeline {
+fn fill_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout) -> wgpu::RenderPipeline {
     let mut source = String::with_capacity(wgsl::PRELUDE_WGSL.len() + FILL_WGSL.len());
     source.push_str(wgsl::PRELUDE_WGSL);
     source.push_str(FILL_WGSL);
@@ -262,14 +344,9 @@ fn fill_pipeline(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> wgpu:
         label: Some("kui fill"),
         source: wgpu::ShaderSource::Wgsl(source.into()),
     });
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("kui fill"),
-        bind_group_layouts: &[Some(layout)],
-        immediate_size: 0,
-    });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("kui fill"),
-        layout: Some(&pipeline_layout),
+        layout: Some(layout),
         vertex: wgpu::VertexState {
             module: &module,
             entry_point: Some("vs_fill"),
@@ -294,9 +371,23 @@ fn fill_pipeline(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> wgpu:
     })
 }
 
+/// A window's bind groups, one for each layout of [`Kinds`].
+pub(crate) struct Groups {
+    /// [`bindings::GROUP`]: a pass sets it with its first pipeline.
+    pub(crate) main: wgpu::BindGroup,
+    /// [`bindings::SLOTTED_GROUP`]: a pass sets it before its first draw of
+    /// a [`SLOTTED`] kind, once; a pass with none never sets it.
+    pub(crate) slotted: wgpu::BindGroup,
+}
+
 /// The pipelines every window draws with, built once per device.
 pub(crate) struct Kinds {
+    /// The main group's layout ([`bindings::GROUP`]): every pipeline has it.
     pub(crate) layout: wgpu::BindGroupLayout,
+    /// The slotted group's layout ([`bindings::SLOTTED_GROUP`]): the
+    /// [`SLOTTED`] kinds' pipelines have it, and the other kinds'
+    /// `beside_slotted` ones.
+    pub(crate) slotted: wgpu::BindGroupLayout,
     pub(crate) quad: KindPipelines,
     pub(crate) line: KindPipelines,
     pub(crate) glyph: KindPipelines,
@@ -306,13 +397,37 @@ pub(crate) struct Kinds {
 
 impl Kinds {
     pub(crate) fn new(device: &wgpu::Device) -> Self {
-        let layout = layout(device);
-        let quad = quad::pipelines(device, &layout);
-        let line = line::pipelines(device, &layout);
-        let glyph = glyph::pipelines(device, &layout);
-        let fill = fill_pipeline(device, &layout);
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("kui window"),
+            entries: &ENTRIES,
+        });
+        let slotted = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("kui slotted"),
+            entries: &SLOTTED_ENTRIES,
+        });
+        // One pipeline layout for each group set, which every pipeline over
+        // it shares: wgpu passes over a switch between two such pipelines
+        // without comparing their groups.
+        let both = [Some(&layout), Some(&slotted)];
+        let [main_only, with_slotted] =
+            [(1, "kui main"), (2, "kui main and slotted")].map(|(groups, label)| {
+                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some(label),
+                    bind_group_layouts: &both[..groups],
+                    immediate_size: 0,
+                })
+            });
+        let over = |kind: KindId| match groups(kind) {
+            1 => (&main_only, Some(&with_slotted)),
+            _ => (&with_slotted, None),
+        };
+        let quad = quad::pipelines(device, over(KindId::Quad));
+        let line = line::pipelines(device, over(KindId::Line));
+        let glyph = glyph::pipelines(device, over(KindId::Glyph));
+        let fill = fill_pipeline(device, &main_only);
         Self {
             layout,
+            slotted,
             quad,
             line,
             glyph,
@@ -332,33 +447,160 @@ impl Kinds {
     pub(crate) const SAMPLES_TEXTURES: bool = false;
 
     /// The pipeline that draws the kind in `slot` of [`DRAWN`], through the
-    /// order ring or directly.
-    pub(crate) fn pipeline(&self, slot: usize, ordered: bool) -> &wgpu::RenderPipeline {
+    /// order ring or directly, in a pass that has set the slotted group or
+    /// not (`slotted`).
+    pub(crate) fn pipeline(
+        &self,
+        slot: usize,
+        ordered: bool,
+        slotted: bool,
+    ) -> &wgpu::RenderPipeline {
         let kind = match DRAWN[slot] {
             KindId::Quad => &self.quad,
             KindId::Line => &self.line,
             KindId::Glyph => &self.glyph,
             kind => unreachable!("{kind:?} is not drawn"),
         };
-        if ordered { &kind.ordered } else { &kind.direct }
+        match &kind.beside_slotted {
+            Some(both) if slotted => &both[usize::from(ordered)],
+            _ if ordered => &kind.ordered,
+            _ => &kind.direct,
+        }
+    }
+
+    /// The bind groups `pipeline`, one of these, lays out: 2 when it has
+    /// the slotted group, else 1. Test builds only: the draw loop counts
+    /// a pass's switches between group sets with it
+    /// ([`crate::EncodeStats::group_switches`]).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn groups_of(&self, pipeline: &wgpu::RenderPipeline) -> usize {
+        let kinds = [
+            (KindId::Quad, &self.quad),
+            (KindId::Line, &self.line),
+            (KindId::Glyph, &self.glyph),
+        ];
+        for (kind, pipelines) in kinds {
+            if [&pipelines.direct, &pipelines.ordered]
+                .into_iter()
+                .any(|own| std::ptr::eq(own, pipeline))
+            {
+                return groups(kind);
+            }
+            if pipelines
+                .beside_slotted
+                .iter()
+                .flatten()
+                .any(|both| std::ptr::eq(both, pipeline))
+            {
+                return 2;
+            }
+        }
+        assert!(
+            std::ptr::eq(std::ptr::from_ref(&self.fill), pipeline),
+            "not a kinds pipeline"
+        );
+        1
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{BUFFER_BINDINGS, STORAGE_BINDINGS, unmet_requirement};
+    use kui_records::{GlyphRec, KindId, SlotEntry, bindings};
+
+    use super::{
+        BIND_GROUPS, BUFFER_BINDINGS, DRAWN, ENTRIES, KindSet, SLOTTED, SLOTTED_ENTRIES,
+        STORAGE_BINDINGS, groups, slot, unmet_requirement,
+    };
+    use crate::{DeviceOptions, DeviceShared};
 
     #[test]
-    fn the_bind_group_binds_nine_storage_buffers_and_ten_in_all() {
+    fn the_bind_groups_bind_nine_storage_buffers_and_ten_in_all() {
         assert_eq!(
             STORAGE_BINDINGS, 9,
-            "rows, palette, quads, lines, dashes, glyphs, the slot table, the order ring and \
+            "rows, palette, quads, lines, dashes, the order ring; glyphs, the slot table and \
              the glyph heap; the globals are a uniform"
         );
         assert_eq!(
             BUFFER_BINDINGS, 10,
             "the nine storage buffers and the globals"
         );
+        assert_eq!(BIND_GROUPS, 2);
+        let numbers = |entries: &[wgpu::BindGroupLayoutEntry]| -> Vec<u32> {
+            entries.iter().map(|entry| entry.binding).collect()
+        };
+        assert_eq!(
+            numbers(&SLOTTED_ENTRIES),
+            [bindings::GLYPHS, bindings::SLOTS, bindings::GLYPH_HEAP],
+            "the slotted group holds what the glyph kind reads through the slot table"
+        );
+        assert!(
+            numbers(&ENTRIES)
+                .iter()
+                .all(|number| !numbers(&SLOTTED_ENTRIES).contains(number)),
+            "no binding is in both groups"
+        );
+    }
+
+    #[test]
+    fn only_slotted_kinds_have_the_slotted_group() {
+        let glyph = slot(KindId::Glyph).expect("glyphs are drawn");
+        assert_eq!(SLOTTED, KindSet::one(glyph));
+        for &kind in &DRAWN {
+            let wanted = if kind == KindId::Glyph { 2 } else { 1 };
+            assert_eq!(groups(kind), wanted, "{kind:?}");
+        }
+        // The pipelines as built. A pipeline's group past its layout reads
+        // as an empty layout, which a group of the slotted bindings does
+        // not fit: wgpu refuses it.
+        let shared = DeviceShared::new(&DeviceOptions::default()).expect("a GPU adapter");
+        let device = shared.device();
+        let buffer = |size: usize| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: size as u64,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            })
+        };
+        let buffers = [
+            (bindings::GLYPHS, buffer(size_of::<GlyphRec>())),
+            (bindings::SLOTS, buffer(size_of::<SlotEntry>())),
+            (bindings::GLYPH_HEAP, buffer(size_of::<u32>())),
+        ];
+        let takes_slotted = |pipeline: &wgpu::RenderPipeline| {
+            let layout = pipeline.get_bind_group_layout(bindings::SLOTTED_GROUP);
+            let entries: Vec<_> = buffers
+                .iter()
+                .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                    binding: *binding,
+                    resource: buffer.as_entire_binding(),
+                })
+                .collect();
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            drop(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &layout,
+                entries: &entries,
+            }));
+            pollster::block_on(scope.pop()).is_none()
+        };
+        let kinds = &shared.kinds;
+        for (name, pipelines, slotted) in [
+            ("quad", &kinds.quad, false),
+            ("line", &kinds.line, false),
+            ("glyph", &kinds.glyph, true),
+        ] {
+            for pipeline in [&pipelines.direct, &pipelines.ordered] {
+                assert_eq!(takes_slotted(pipeline), slotted, "{name}");
+            }
+            // A kind without the slotted group has the same over both.
+            let beside = pipelines.beside_slotted.as_ref();
+            assert_eq!(beside.is_none(), slotted, "{name}");
+            for pipeline in beside.into_iter().flatten() {
+                assert!(takes_slotted(pipeline), "{name} beside slotted kinds");
+            }
+        }
+        assert!(!takes_slotted(&kinds.fill), "fill");
     }
 
     #[test]
@@ -375,7 +617,7 @@ mod tests {
         let short = unmet_requirement(all, &limits(STORAGE_BINDINGS - 1))
             .expect("one storage binding short is refused");
         assert!(
-            short.contains("allows 8 storage buffers") && short.contains("binds 9"),
+            short.contains("allows 8 storage buffers") && short.contains("bind 9"),
             "{short}"
         );
         let flat = unmet_requirement(
@@ -392,8 +634,19 @@ mod tests {
         let few = unmet_requirement(all, &buffers(BUFFER_BINDINGS - 1))
             .expect("one buffer short in all is refused");
         assert!(
-            few.contains("allows 9 buffers") && few.contains("binds 10"),
+            few.contains("allows 9 buffers") && few.contains("bind 10"),
             "{few}"
+        );
+        let groups = |offered| wgpu::Limits {
+            max_bind_groups: offered,
+            ..buffers(BUFFER_BINDINGS)
+        };
+        assert_eq!(unmet_requirement(all, &groups(BIND_GROUPS)), None);
+        let one = unmet_requirement(all, &groups(BIND_GROUPS - 1))
+            .expect("one bind group short is refused");
+        assert!(
+            one.contains("allows 1 bind groups") && one.contains("have 2"),
+            "{one}"
         );
     }
 }

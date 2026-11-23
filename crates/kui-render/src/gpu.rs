@@ -122,7 +122,7 @@ impl<'e> Pass<'e> {
         self.pass.as_mut().expect("a pass is live until dropped")
     }
 
-    /// Bind `pipeline` and the window's one bind group.
+    /// Bind `pipeline` and the window's main bind group.
     pub(crate) fn bind(&mut self, pipeline: &wgpu::RenderPipeline, group: &wgpu::BindGroup) {
         let _wgpu = AllocRegion::Wgpu.enter();
         let pass = self.pass();
@@ -144,7 +144,14 @@ impl<'e> Pass<'e> {
         pass.set_bind_group(index, group, &[]);
     }
 
-    /// Switch to `pipeline`, keeping the bind group: the next kind.
+    /// Set `group` at `index`, keeping the pipeline and the other groups:
+    /// a group only some of the pass's pipelines have.
+    pub(crate) fn set_group(&mut self, index: u32, group: &wgpu::BindGroup) {
+        let _wgpu = AllocRegion::Wgpu.enter();
+        self.pass().set_bind_group(index, group, &[]);
+    }
+
+    /// Switch to `pipeline`, keeping the bind groups: the next kind.
     pub(crate) fn switch(&mut self, pipeline: &wgpu::RenderPipeline) {
         let _wgpu = AllocRegion::Wgpu.enter();
         self.pass().set_pipeline(pipeline);

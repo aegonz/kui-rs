@@ -729,11 +729,15 @@ impl Store {
             let mut readdress = self.place_runs(index, runs, kept_runs, moved && was_live);
             for (slot, &need) in totals.iter().enumerate() {
                 readdress |= self.place_part(index, slot, need, frame);
-                let part = self.table.rows()[index].parts[slot];
+            }
+            // The parts as placed, read once: copying transient records
+            // moves no part.
+            let parts = self.table.rows()[index].parts;
+            for (slot, part) in parts.iter().enumerate() {
                 if let Place::Retained(_) = part.place {
-                    placed.records[slot] += need;
+                    placed.records[slot] += totals[slot];
                     if part.fresh_for != frame.fence.open() {
-                        placed.stale[slot] += need;
+                        placed.stale[slot] += totals[slot];
                     }
                 }
             }
@@ -744,9 +748,9 @@ impl Store {
                     self.addresses_all = true;
                 }
             }
-            for (slot, &need) in totals.iter().enumerate() {
-                if let Place::Transient { first } = self.table.rows()[index].parts[slot].place {
-                    self.copy_transient(delta, runs, slot, first, need);
+            for (slot, part) in parts.iter().enumerate() {
+                if let Place::Transient { first } = part.place {
+                    self.copy_transient(delta, runs, slot, first, totals[slot]);
                 }
             }
         }

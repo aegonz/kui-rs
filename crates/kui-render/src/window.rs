@@ -39,7 +39,7 @@ use crate::encode::{
     RING_REGIONS, RING_START, RingWrite,
 };
 use crate::gpu;
-use crate::kinds::{DRAWN, Kinds, TARGET_FORMAT};
+use crate::kinds::{DRAWN, Groups, KindSet, Kinds, SLOTTED, TARGET_FORMAT};
 use crate::regions::AllocRegion;
 use crate::store::{Filter, Frame, Grow, MAX_RECORDS, Rows, Store, StoreConfig, StoreStats};
 use crate::upload::{SlabId, SlabSpec, TextureWrite, UploadRoute, UploadStats, Uploader};
@@ -494,14 +494,28 @@ enum PassTiming<'a> {
     External(Option<wgpu::RenderPassTimestampWrites<'a>>),
 }
 
-/// The window's bind group over its slabs as they are now, and the
+/// The window's bind groups over its slabs as they are now, and the
 /// device's glyph heap.
-fn bind_group_for(shared: &DeviceShared, uploader: &Uploader) -> wgpu::BindGroup {
-    let _wgpu = AllocRegion::Wgpu.enter();
-    let entry = |binding, slab| wgpu::BindGroupEntry {
+fn groups_for(shared: &DeviceShared, uploader: &Uploader) -> Groups {
+    Groups {
+        main: main_group(shared, uploader),
+        slotted: slotted_group(shared, uploader),
+    }
+}
+
+/// A slab's whole buffer at `binding`.
+fn slab_entry(uploader: &Uploader, binding: u32, slab: SlabId) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry {
         binding,
         resource: uploader.buffer(slab).as_entire_binding(),
-    };
+    }
+}
+
+/// The main group ([`kui_records::bindings::GROUP`]) over the slabs as
+/// they are now.
+fn main_group(shared: &DeviceShared, uploader: &Uploader) -> wgpu::BindGroup {
+    let _wgpu = AllocRegion::Wgpu.enter();
+    let entry = |binding, slab| slab_entry(uploader, binding, slab);
     shared
         .device()
         .create_bind_group(&wgpu::BindGroupDescriptor {
@@ -514,9 +528,24 @@ fn bind_group_for(shared: &DeviceShared, uploader: &Uploader) -> wgpu::BindGroup
                 entry(kui_records::bindings::QUADS, SlabId::Quads),
                 entry(kui_records::bindings::LINES, SlabId::Lines),
                 entry(kui_records::bindings::DASHES, SlabId::Dashes),
+                entry(kui_records::bindings::ORDER, SlabId::Order),
+            ],
+        })
+}
+
+/// The slotted group ([`kui_records::bindings::SLOTTED_GROUP`]) over the
+/// glyph and slot slabs as they are now, and the device's glyph heap.
+fn slotted_group(shared: &DeviceShared, uploader: &Uploader) -> wgpu::BindGroup {
+    let _wgpu = AllocRegion::Wgpu.enter();
+    let entry = |binding, slab| slab_entry(uploader, binding, slab);
+    shared
+        .device()
+        .create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kui slotted"),
+            layout: &shared.kinds.slotted,
+            entries: &[
                 entry(kui_records::bindings::GLYPHS, SlabId::Glyphs),
                 entry(kui_records::bindings::SLOTS, SlabId::Slots),
-                entry(kui_records::bindings::ORDER, SlabId::Order),
                 wgpu::BindGroupEntry {
                     binding: kui_records::bindings::GLYPH_HEAP,
                     resource: shared.atlas.heap().as_entire_binding(),
@@ -527,17 +556,15 @@ fn bind_group_for(shared: &DeviceShared, uploader: &Uploader) -> wgpu::BindGroup
 
 /// Grow the kinds' slabs the frame's placement asked for, before any
 /// record is written: each larger slab takes the old one's retained
-/// records, and the bind group is made again to name them. Whether any
-/// grew.
+/// records, and the group that holds it is made again to name it. Whether
+/// any grew.
 fn grow_kind_slabs(
     shared: &DeviceShared,
     uploader: &mut Uploader,
-    bind_group: &mut wgpu::BindGroup,
+    groups: &mut Groups,
     grows: &[Option<Grow>],
 ) -> bool {
-    if grows.iter().all(Option::is_none) {
-        return false;
-    }
+    let mut kinds = KindSet::EMPTY;
     for (slot, grow) in grows.iter().enumerate() {
         if let Some(grow) = grow {
             uploader.grow(
@@ -546,9 +573,18 @@ fn grow_kind_slabs(
                 u64::from(grow.records) * RECORD_SIZES[slot],
                 u64::from(grow.keep) * RECORD_SIZES[slot],
             );
+            kinds.insert(slot);
         }
     }
-    *bind_group = bind_group_for(shared, uploader);
+    if kinds.is_empty() {
+        return false;
+    }
+    if !kinds.without(SLOTTED).is_empty() {
+        groups.main = main_group(shared, uploader);
+    }
+    if !kinds.intersection(SLOTTED).is_empty() {
+        groups.slotted = slotted_group(shared, uploader);
+    }
     true
 }
 
@@ -590,7 +626,7 @@ fn damage_outcome(
 fn prepare_lists(
     shared: &DeviceShared,
     uploader: &mut Uploader,
-    bind_group: &mut wgpu::BindGroup,
+    groups: &mut Groups,
     lists: &mut Encoder,
     store: &mut Store,
     rows: &Rows,
@@ -600,7 +636,7 @@ fn prepare_lists(
         let bytes = Encoder::ring_bytes(region);
         uploader.grow(shared, SlabId::Order, bytes, 0);
         if uploader.buffer(SlabId::Order).size() >= bytes {
-            *bind_group = bind_group_for(shared, uploader);
+            groups.main = main_group(shared, uploader);
             lists.ring_grown(region, store.painter());
         }
     }
@@ -631,7 +667,7 @@ pub struct WindowRenderer {
     store: Store,
     rows: Rows,
     encoder: Encoder,
-    bind_group: wgpu::BindGroup,
+    groups: Groups,
     /// The glyph slots' shadow and the writes it owes the slot table.
     slots: SlotTable,
     /// The window counts its glyph records' draws (`GlyphStats::stale`).
@@ -743,7 +779,7 @@ impl WindowRenderer {
         ];
         config.scale = valid_scale(config.scale);
         let uploader = Uploader::new(device, shared.route(), &specs, config.staging_region_bytes);
-        let bind_group = bind_group_for(shared, &uploader);
+        let groups = groups_for(shared, &uploader);
         let timer = (config.gpu_timing_frames > 0)
             .then_some(shared.timestamp_period())
             .flatten()
@@ -773,7 +809,7 @@ impl WindowRenderer {
                 config.max_rows.max(1),
                 config.max_runs,
             ),
-            bind_group,
+            groups,
             slots: SlotTable::new(),
             #[cfg(any(feature = "testing", feature = "metrics"))]
             count_glyphs: false,
@@ -872,7 +908,7 @@ impl WindowRenderer {
             uploader,
             store,
             rows,
-            bind_group,
+            groups,
             globals,
             dashes_written,
             ..
@@ -924,7 +960,7 @@ impl WindowRenderer {
         {
             report.structure_ns = start.elapsed().as_nanos() as u64;
         }
-        if grow_kind_slabs(shared, uploader, bind_group, &store.take_grows()) {
+        if grow_kind_slabs(shared, uploader, groups, &store.take_grows()) {
             report.in_place = true;
         }
         for (slot, &slab) in KIND_SLABS.iter().enumerate() {
@@ -1249,7 +1285,7 @@ impl WindowRenderer {
             store,
             rows,
             encoder: lists,
-            bind_group,
+            groups,
             timer,
             ..
         } = self;
@@ -1294,7 +1330,7 @@ impl WindowRenderer {
                 &mut encoder,
                 &target.view,
                 &shared.kinds,
-                bind_group,
+                groups,
                 writes,
                 uploader.fence().open(),
             )
@@ -1304,7 +1340,7 @@ impl WindowRenderer {
                 &target.view,
                 config.clear,
                 &shared.kinds,
-                bind_group,
+                groups,
                 writes,
                 uploader.fence().open(),
             )
@@ -1355,7 +1391,7 @@ impl WindowRenderer {
             store,
             rows,
             encoder: lists,
-            bind_group,
+            groups,
             globals,
             dashes_written,
             ..
@@ -1370,7 +1406,7 @@ impl WindowRenderer {
         let row_bytes = if rows.is_pending() { rows.resolve() } else { 0 };
         #[cfg(feature = "metrics")]
         let start = std::time::Instant::now();
-        let (prepared, ring) = prepare_lists(shared, uploader, bind_group, lists, store, rows);
+        let (prepared, ring) = prepare_lists(shared, uploader, groups, lists, store, rows);
         report.lists_built = prepared.rebuilt;
         report.lists_patched = prepared.patched;
         report.footprint_writes = prepared.layers.footprints;

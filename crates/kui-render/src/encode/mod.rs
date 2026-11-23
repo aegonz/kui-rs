@@ -49,7 +49,7 @@ use layers::{LayerInput, LayerReport, Layering};
 use lists::{Item, Lists, Patch};
 
 use crate::gpu::Pass;
-use crate::kinds::Kinds;
+use crate::kinds::{Groups, Kinds, SLOTTED};
 use crate::store::{BARRIER, PRun, Rows, Store, changes_capacity};
 use crate::upload::{Fence, Sink};
 
@@ -115,6 +115,17 @@ pub struct EncodeStats {
     /// Effect barriers encoded: each ends a pass and loads the target in
     /// the next.
     pub effect_barriers: u64,
+    /// Passes that set the slotted bind group: each drew a kind read
+    /// through the slot table (glyphs), and set the group once, before its
+    /// first such draw. A pass with none sets nothing.
+    pub slotted_sets: u64,
+    /// Test builds only (`testing`): pipeline switches inside a pass from
+    /// a pipeline over one bind-group set to one over another, each of
+    /// which makes wgpu bind a group again. A pass makes at most one, at
+    /// its first slotted draw after other kinds: from then on it draws
+    /// every kind with pipelines over both groups.
+    #[cfg(any(test, feature = "testing"))]
+    pub group_switches: u64,
 }
 
 /// How a window encodes its draws.
@@ -174,6 +185,11 @@ pub(crate) struct Recorded {
     pub(crate) draws: u32,
     pub(crate) instances: u32,
     pub(crate) barriers: u32,
+    /// Passes that set the slotted group.
+    pub(crate) slotted_sets: u32,
+    /// Switches between pipelines over different group sets (test builds).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) group_switches: u32,
 }
 
 /// A window's encode state: its layers, lists and order ring.
@@ -527,7 +543,7 @@ impl Encoder {
         view: &wgpu::TextureView,
         clear: wgpu::Color,
         kinds: &Kinds,
-        group: &wgpu::BindGroup,
+        groups: &Groups,
         timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
         open: u64,
     ) -> Recorded {
@@ -582,45 +598,75 @@ impl Encoder {
                     multiview_mask: None,
                 },
             );
-            let mut bound = None;
+            let mut bound = Bound::default();
             draw_items(
                 &mut pass,
                 chunk,
                 kinds,
-                group,
+                groups,
                 base,
                 &mut bound,
                 &mut recorded,
             );
         }
-        self.stats.effect_barriers += u64::from(recorded.barriers);
+        recorded.count(&mut self.stats);
         recorded
     }
 }
 
-/// The pipeline key of the fill: no kind's, and it binds the group.
+/// The pipeline key of the fill: no kind's, and it binds the main group.
 const FILL_KEY: (u8, bool) = (BARRIER, true);
 
-/// Encode draws of a pass; `bound` is the pipeline bound so far (none:
-/// nor the group).
+/// What a pass has bound so far.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Bound {
+    /// The pipeline's key; none: nor the main group.
+    pub(crate) pipeline: Option<(u8, bool)>,
+    /// The slotted group is set.
+    pub(crate) slotted: bool,
+    /// The bound pipeline's group count; 0: none bound (test builds).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) groups: usize,
+}
+
+/// Encode draws of a pass, `bound` what it has bound so far. A pipeline is
+/// bound when the kind or the list read changes; the main group with the
+/// pass's first, and the slotted group once, before the pass's first draw
+/// of a slotted kind. From then on the pass draws every kind with
+/// pipelines over both groups, so no switch makes wgpu bind one again.
 fn draw_items(
     pass: &mut Pass<'_>,
     items: &[Item],
     kinds: &Kinds,
-    group: &wgpu::BindGroup,
+    groups: &Groups,
     base: u32,
-    bound: &mut Option<(u8, bool)>,
+    bound: &mut Bound,
     recorded: &mut Recorded,
 ) {
     for item in items {
         let key = (item.slot, item.ordered);
-        let pipeline = kinds.pipeline(item.slot as usize, item.ordered);
-        match *bound {
-            None => pass.bind(pipeline, group),
-            Some(last) if last != key => pass.switch(pipeline),
-            Some(_) => {}
+        if bound.pipeline != Some(key) {
+            let pipeline = kinds.pipeline(item.slot as usize, item.ordered, bound.slotted);
+            #[cfg(any(test, feature = "testing"))]
+            {
+                let over = kinds.groups_of(pipeline);
+                if bound.groups != 0 && bound.groups != over {
+                    recorded.group_switches += 1;
+                }
+                bound.groups = over;
+            }
+            if bound.pipeline.is_none() {
+                pass.bind(pipeline, &groups.main);
+            } else {
+                pass.switch(pipeline);
+            }
+            if !bound.slotted && SLOTTED.contains(item.slot as usize) {
+                pass.set_group(kui_records::bindings::SLOTTED_GROUP, &groups.slotted);
+                bound.slotted = true;
+                recorded.slotted_sets += 1;
+            }
+            bound.pipeline = Some(key);
         }
-        *bound = Some(key);
         let first = if item.ordered {
             base + item.first
         } else {
@@ -629,5 +675,17 @@ fn draw_items(
         pass.draw_strips(first..first + item.count);
         recorded.draws += 1;
         recorded.instances += item.count;
+    }
+}
+
+impl Recorded {
+    /// Count what the passes recorded into `stats`.
+    fn count(&self, stats: &mut EncodeStats) {
+        stats.effect_barriers += u64::from(self.barriers);
+        stats.slotted_sets += u64::from(self.slotted_sets);
+        #[cfg(any(test, feature = "testing"))]
+        {
+            stats.group_switches += u64::from(self.group_switches);
+        }
     }
 }
