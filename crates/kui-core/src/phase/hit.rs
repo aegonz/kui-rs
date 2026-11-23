@@ -8,7 +8,7 @@
 //! `cap..cap + s`, where `cap` is a power of two and the padding is empty.
 //! Each inner box is the union of the two below it. Beside the tree are
 //! the leaves' ids and a column from each node to its leaf, both written at
-//! build time. A parent drops its index below [`HitIndex::below`] children,
+//! build time and by a move's shift. A parent drops its index below [`HitIndex::below`] children,
 //! so a parent at the edge does not build one every frame. The index costs
 //! 40 bytes a leaf of its capacity (the next power of two), so 40 to 80 a
 //! child, and once any index exists the node column costs about 20 bytes
@@ -24,8 +24,9 @@
 //! a few ulps of the point's and the level's (`SLACK`), so their
 //! arithmetic, which differs from the scan's, never prunes a hit.
 //!
-//! **Restructures.** A mount, an unmount and an order-changing move all
-//! reach `Tree::mark_parent`, in every phase and in a handler. It queues the
+//! **Restructures.** A mount, an unmount and a move the index cannot
+//! follow (below) all reach `Tree::mark_parent`, in every phase and in a
+//! handler. It queues the
 //! parent once, if the parent is indexed or has more than `above` children.
 //! Until its rebuild, an indexed parent answers by the scan. The exception
 //! is a parent changed only by appends (the tail rule): the children after
@@ -33,18 +34,19 @@
 //! which is exact. A leaf whose id is no longer mounted is skipped.
 //!
 //! **A move** of an indexed parent's child is followed in place instead,
-//! in O(d) for a move of d places (F-187): the leaves between its old and
+//! in O(d + log s) for a move of d places (F-187): the leaves between its old and
 //! new places shift by one, each with its box, their columns follow, and
 //! the unions over them are refilled. The boxes are those of the last
 //! layout, as the scan's rects are, so the index stays exact; the frame's
 //! layout then refits the leaves it moved. The index must be current or
 //! appended to, the moved child a leaf, and its new previous sibling a leaf
 //! or none, so a move into the appended children restructures. So does a
-//! move that would take the leaves shifted since the last upkeep past a
-//! quarter of the leaves, or past `SHIFT_FLOOR` (16) in a small parent, so a
-//! frame's shifts cost at most a quarter of the rebuild a later move may
-//! still need: the keyed reconcile, for one, moves a child down by moving
-//! it behind the unnamed ones and back, two long moves.
+//! move that would take the leaves shifted between two upkeeps (a frame's
+//! Build and the handlers since the last) past a quarter of the leaves, or
+//! past 16 (`SHIFT_FLOOR`), so those shifts cost at most a quarter of the
+//! rebuild a later move may still need, or 16 leaves. The keyed reconcile,
+//! for one, moves a child down by moving it behind the unnamed ones and
+//! back: two long moves, so most of a list's moves down still rebuild.
 //!
 //! **Upkeep** (`Phases::keep_hits`) runs once a frame. It runs after the
 //! frame's present, since the hover re-test runs it first. Otherwise it
@@ -239,8 +241,9 @@ impl Index {
 /// A node's columns.
 #[derive(Debug, Clone, Copy)]
 struct Slot {
-    /// The index and leaf this node's slot was given at a build: stale once
-    /// the slot holds another node, or the leaf another child.
+    /// The index and leaf this node's slot was given at a build or a
+    /// shift: stale once the slot holds another node, or the leaf another
+    /// child.
     index: u32,
     leaf: u32,
     /// The index this node owns as a parent.
@@ -329,8 +332,11 @@ impl Hits {
     }
 
     /// The frame numbers wrapped: no stamp may name a frame to come.
-    pub(super) const fn wrapped(&mut self) {
+    pub(super) fn wrapped(&mut self) {
         self.kept = 0;
+        for index in &mut self.indexes {
+            (index.shift_kept, index.shifted) = (0, 0);
+        }
     }
 
     /// The index `node` owns, if any.
@@ -731,6 +737,7 @@ impl Hits {
             .expect("a queued parent is mounted");
         index.cap = children.len().next_power_of_two().max(2);
         index.ids.clear();
+        index.shifted = 0;
         index.ids.reserve(index.cap);
         index.boxes.clear();
         index.boxes.resize(2 * index.cap, EMPTY);

@@ -1,13 +1,14 @@
-//! The incremental oracle: incremental equals fresh, and twenty-nine
-//! planted bugs (on the table, the edges, layout, the `Shared` store
+//! The incremental oracle: incremental equals fresh, and thirty planted
+//! bugs (on the table, the edges, layout, the `Shared` store
 //! compare, the hit index, the reconcile's rebind and the memos) and the
 //! alternating control are caught by the checks they break; the two edge
 //! bugs also by a behaviour check, with the edge check off, and a memo
 //! kept as equal when it is not also by the recheck. Each layout, store,
 //! reconcile and memo bug is hunted by the check named, the others it may
-//! trip first ignored. The hit index's two order bugs need overlapping
-//! siblings, which the oracle's rows and columns never have: kui-core's
-//! own tests catch them.
+//! trip first ignored. The hit index's three order bugs need overlapping
+//! siblings, which the oracle's rows and columns never have (a missing
+//! shift also breaks the next extension, which panics): kui-core's own
+//! tests catch them.
 
 use kui_app::testing::incremental::{self, Check, Failure, Run};
 use kui_core::cells::StoreMutant;
