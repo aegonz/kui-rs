@@ -46,7 +46,7 @@ use std::time::Duration;
 
 use cosmic_text::{CacheKey, CacheKeyFlags};
 
-use crate::glyph_key::GlyphKey;
+use crate::glyph_key::{GlyphKey, NO_FACE};
 use crate::raster::FaceKey;
 
 pub use table::NUMERIC_THREAD;
@@ -185,6 +185,11 @@ pub struct NumericFace {
     ascent: f32,
     descent: f32,
     flags: CacheKeyFlags,
+    /// The tag of its library's face table and the face's index there,
+    /// which its glyph keys carry: set on an engine's copy
+    /// ([`Self::placed`]); 0 and `NO_FACE` on the worker's.
+    tag: u32,
+    index: u16,
     proof: ProofDigest,
     cost: ProofCost,
 }
@@ -232,6 +237,8 @@ impl NumericFace {
             ascent: 0.0,
             descent: 0.0,
             flags: key.flags,
+            tag: 0,
+            index: NO_FACE,
             proof,
             cost: ProofCost {
                 face: Duration::ZERO,
@@ -246,6 +253,13 @@ impl NumericFace {
     /// serves its upright and its synthesized-italic styles.
     pub(crate) const fn with_flags(mut self, flags: CacheKeyFlags) -> Self {
         self.flags = flags;
+        self
+    }
+
+    /// This table with its face at `index` in the face table tagged `tag`.
+    pub(crate) const fn placed(mut self, tag: u32, index: u16) -> Self {
+        self.tag = tag;
+        self.index = index;
         self
     }
 
@@ -360,7 +374,7 @@ impl NumericFace {
             self.face.weight,
             self.flags,
         );
-        (GlyphKey::new(key), [x, y])
+        (GlyphKey::of(self.tag, self.index, &key), [x, y])
     }
 
     /// The baseline of a placed line from its top, for text at `size`

@@ -28,6 +28,8 @@ use cosmic_text::{CacheKeyFlags, FontSystem as CosmicFontSystem};
 
 use super::walk::{WalkFeatures, walk};
 use super::{NumericFace, ProofCost, ProofDigest, probe};
+use crate::face_table::FaceTable;
+use crate::glyph_key::NO_FACE;
 use crate::prewarm::FontSpec;
 use crate::qos;
 use crate::raster::FaceKey;
@@ -54,7 +56,7 @@ impl NumericKey {
     /// `override_fake_italic` (`cosmic-text-0.19.0/src/shape.rs`) sets
     /// synthesized italic for an italic style in a face that is neither
     /// italic nor oblique.
-    fn of(fonts: &CosmicFontSystem, face: FaceKey, style: FontStyle) -> Self {
+    pub(crate) fn of(fonts: &CosmicFontSystem, face: FaceKey, style: FontStyle) -> Self {
         let upright = fonts
             .db()
             .face(face.id)
@@ -257,17 +259,24 @@ pub(crate) struct NumericTables {
     tables: Vec<(NumericKey, NumericFace)>,
     /// The numeric specs this engine prewarmed, with their keys.
     declared: Vec<(FontSpec, NumericKey)>,
+    /// The library's face table and its tag, which a copy's glyph keys
+    /// name its face by.
+    faces: Arc<FaceTable>,
+    tag: u32,
 }
 
 impl NumericTables {
-    /// An engine's view of `store`, with nothing declared.
-    pub(crate) fn new(store: &Arc<NumericStore>) -> Self {
+    /// An engine's view of `store`, with nothing declared, for the library
+    /// whose face table is `faces`, tagged `tag`.
+    pub(crate) fn new(store: &Arc<NumericStore>, faces: &Arc<FaceTable>, tag: u32) -> Self {
         Self {
             store: Arc::clone(store),
             board: Arc::clone(&store.board),
             seen: 0,
             tables: Vec::new(),
             declared: Vec::new(),
+            faces: Arc::clone(faces),
+            tag,
         }
     }
 
@@ -327,7 +336,9 @@ impl NumericTables {
         for (face, table) in tables.iter() {
             for (_, key) in &self.declared {
                 if key.face == *face && !self.tables.iter().any(|(known, _)| known == key) {
-                    self.tables.push((*key, table.with_flags(key.flags)));
+                    let index = self.faces.index_of(face.id).unwrap_or(NO_FACE);
+                    let copy = table.with_flags(key.flags).placed(self.tag, index);
+                    self.tables.push((*key, copy));
                     landed = true;
                 }
             }

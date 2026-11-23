@@ -79,8 +79,15 @@ fn the_engine_api_names_no_lock() {
 /// numeric tables are published. At frame start the engine makes one
 /// atomic load there, and takes the board's lock only by `try_lock`, so
 /// no frame waits on it; declaring a numeric style at prewarm locks the
-/// board and may start the proof's thread.
-const ENGINE_FILES: &[&str] = &["engine.rs", "glyph_bounds.rs", "library.rs", "raster.rs"];
+/// board and may start the proof's thread. A raster thread's faces
+/// (`raster_faces.rs`) are held to the same words.
+const ENGINE_FILES: &[&str] = &[
+    "engine.rs",
+    "glyph_bounds.rs",
+    "library.rs",
+    "raster.rs",
+    "raster_faces.rs",
+];
 
 /// Lock, atomic and clock spellings, the old core's lock among them.
 const ENGINE_FORBIDDEN: &[&str] = &[
@@ -120,13 +127,16 @@ fn the_engine_holds_no_lock_atomic_or_clock() {
 
 /// The engine's start-up files, each with the words of
 /// [`ENGINE_FORBIDDEN`] it may use outside its tests: they read the clock
-/// to time start-up, and the library build hands its result over through a
-/// once-cell. Neither takes a lock or touches an atomic. `prewarm.rs`
-/// may read the clock anywhere in the file, so it holds start-up methods
-/// only: a frame-path method belongs in `engine.rs`.
+/// to time start-up, the library build hands its result over through a
+/// once-cell, and a library's face-table tag comes from a process-wide
+/// counter, taken when a library is built or loads a font. None takes a
+/// lock. `prewarm.rs` may read the clock anywhere in the file, so it
+/// holds start-up methods only: a frame-path method belongs in
+/// `engine.rs`.
 const START_UP_FILES: &[(&str, &[&str])] = &[
     ("prewarm.rs", &["Instant"]),
     ("builder.rs", &["Instant", "OnceLock"]),
+    ("face_table.rs", &["Atomic", "atomic::"]),
 ];
 
 /// The files that may hold `impl TextEngine`: the engine's own, held to
@@ -149,7 +159,7 @@ fn start_up_code_reads_the_clock_and_takes_no_lock() {
     }
     assert!(
         hits.is_empty(),
-        "start-up code takes no lock and touches no atomic:\n{}",
+        "start-up code takes no lock, and touches only its allowed words:\n{}",
         hits.join("\n")
     );
 }

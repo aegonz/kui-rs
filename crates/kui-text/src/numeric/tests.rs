@@ -84,7 +84,14 @@ fn prove_face(library: &FontLibrary, style: &TextStyle) -> NumericFace {
     let mut engine = TextEngine::new(library);
     engine.prewarm(&[FontSpec::of(style)]);
     let id = engine.style(style);
-    wait_for_table(&mut engine, id)
+    let table = wait_for_table(&mut engine, id);
+    // The engine's copy names its face as the engine's shapes do.
+    let (faces, tag) = library.face_table();
+    assert_eq!(
+        (table.tag, Some(table.index)),
+        (tag, faces.index_of(table.face.id))
+    );
+    table
 }
 
 /// The glyphs and advances of `text` shaped in `style`.
@@ -97,6 +104,37 @@ fn glyphs(library: &FontLibrary, style: &TextStyle, text: &str) -> Vec<(u16, f32
         .flat_map(|run| &run.glyphs)
         .map(|glyph| (glyph.layout().glyph_id, glyph.layout().w))
         .collect()
+}
+
+/// A numeric style's glyph prewarm gives the `tnum` figures its shapes
+/// draw, from its prewarm's sample, beside the cmap's proportional ones:
+/// the face's 19 mapped characters and its ten tabular digits, in four
+/// bins each.
+#[test]
+fn the_glyph_prewarm_gives_a_numeric_style_its_tabular_figures() {
+    let library = library_of(Face::A);
+    let mut declared = crate::DeclaredStyles::new();
+    let id = declared.declare(&numeric_style(Face::A.family()));
+    let (mut engine, _) = TextEngine::prepared(&library, &declared);
+    let mut keys = Vec::new();
+    engine.prewarm_glyphs(2.0, &mut keys);
+    let glyphs: Vec<u16> = keys.iter().map(|key| key.glyph_id()).collect();
+    for digit in b'0'..=b'9' {
+        assert!(glyphs.contains(&otf::tabular(digit)), "{}", digit as char);
+        assert!(glyphs.contains(&otf::glyph(digit)), "{}", digit as char);
+    }
+    assert_eq!(keys.len(), (ALPHABET_LEN + 10) * 4);
+    let shaped = engine
+        .shape("187.42 -0.05%", id, None, 2.0)
+        .expect("declared");
+    let mut drawn = 0;
+    for run in shaped.displayed_runs() {
+        for (key, _) in run.located() {
+            assert!(keys.contains(&key), "{key:?}");
+            drawn += 1;
+        }
+    }
+    assert_eq!(drawn, 13, "every glyph a prewarmed key");
 }
 
 #[test]
@@ -854,7 +892,11 @@ fn differs(
             ));
         }
         let ours = table.locate(ours, size, baseline);
-        let theirs = glyph.locate(run.line_y);
+        // A shape made outside an engine names no face: name it as the
+        // engine that copied the table would.
+        let mut named = glyph.clone();
+        named.set_face(table.index);
+        let theirs = named.locate(run.line_y, table.tag);
         if ours != theirs {
             return Some(format!(
                 "glyph {position}: located {ours:?} against {theirs:?}"

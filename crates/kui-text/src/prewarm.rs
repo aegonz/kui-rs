@@ -43,11 +43,72 @@ pub const SHAPE_PLAN_CACHE_LIMIT: usize = 6;
 /// a Latin word, and a word of figures and the price punctuation.
 pub(crate) const PREWARM_SAMPLE: &str = "Ag 0123456789.,%";
 
-/// The printable ASCII characters, U+0020 to U+007E, in order: the text
-/// [`TextEngine::prewarm_glyphs`] shapes in each declared style.
+/// The printable ASCII characters, U+0020 to U+007E, in order: with the
+/// ellipsis, the characters whose glyphs [`TextEngine::prewarm_glyphs`]
+/// gives in each declared style.
 pub const PRINTABLE_ASCII: &str = " !\"#$%&'()*+,-./0123456789:;<=>?@\
                                    ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`\
                                    abcdefghijklmnopqrstuvwxyz{|}~";
+
+/// The characters [`TextEngine::prewarm_glyphs`] takes each declared
+/// style's glyphs of: [`PRINTABLE_ASCII`], then the ellipsis.
+const TEMPLATE_CHARS: [&str; 2] = [PRINTABLE_ASCII, "\u{2026}"];
+
+/// How many characters [`TEMPLATE_CHARS`] holds.
+const TEMPLATE_LEN: usize = 96;
+
+/// What one declared style's template keys share: its face (by index,
+/// under the table's tag, and by id), the weight, the size in device
+/// pixels and the raster flags a shape in the style gives its glyphs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TemplateKey {
+    pub(crate) tag: u32,
+    pub(crate) face: u16,
+    pub(crate) id: fontdb::ID,
+    pub(crate) weight: fontdb::Weight,
+    pub(crate) size_bits: u32,
+    pub(crate) flags: cosmic_text::CacheKeyFlags,
+}
+
+impl TemplateKey {
+    /// The key of `glyph` in x subpixel bin `bin` (y bin 0, as a shaped
+    /// glyph's is).
+    fn key(&self, glyph: u16, bin: u32) -> GlyphKey {
+        let x_bin = match bin {
+            0 => cosmic_text::SubpixelBin::Zero,
+            1 => cosmic_text::SubpixelBin::One,
+            2 => cosmic_text::SubpixelBin::Two,
+            _ => cosmic_text::SubpixelBin::Three,
+        };
+        let key = cosmic_text::CacheKey {
+            font_id: self.id,
+            glyph_id: glyph,
+            font_size_bits: self.size_bits,
+            x_bin,
+            y_bin: cosmic_text::SubpixelBin::Zero,
+            font_weight: self.weight,
+            flags: self.flags,
+        };
+        GlyphKey::of(self.tag, self.face, &key)
+    }
+}
+
+/// Every character of [`TEMPLATE_CHARS`], in order.
+fn template_chars() -> impl Iterator<Item = char> {
+    TEMPLATE_CHARS.into_iter().flat_map(str::chars)
+}
+
+/// Fill `out` with a face's glyph of each template character
+/// ([`TEMPLATE_CHARS`]), as `glyph_of` (its cmap) gives it: each glyph
+/// once, in order, and none for a character the face lacks (glyph 0).
+pub(crate) fn template_glyphs_of(glyph_of: impl Fn(char) -> u16, out: &mut Vec<u16>) {
+    out.clear();
+    for glyph in template_chars().map(glyph_of) {
+        if glyph != 0 && !out.contains(&glyph) {
+            out.push(glyph);
+        }
+    }
+}
 
 /// The shape plans [`PREWARM_SAMPLE`] builds per face and shaping: one for
 /// the Latin word, one for the word with no script of its own (harfrust
@@ -121,7 +182,9 @@ pub struct StylePrewarm {
     /// Whether the engine scanned the font database for it: `false` when
     /// an earlier prewarm or shape had.
     pub scanned: bool,
-    /// Whether the face was new to the engine.
+    /// Whether the face was new to the engine. The engine holds a face
+    /// once, at any weight (a glyph key carries its weight), so another
+    /// weight of a face it holds is not new.
     pub face_new: bool,
     /// The font-match scan (`FontSystem::get_font_matches`).
     pub scan: Duration,
@@ -304,19 +367,25 @@ impl TextEngine {
     }
 
     /// Append to `out` the glyph keys of the printable ASCII characters
-    /// ([`PRINTABLE_ASCII`]) in each style [`Self::prepared`] declared, at
-    /// `scale`, each key once (with those `out` holds already): what a
-    /// glyph cache rasters before the first frame. An engine with no
-    /// declared style appends nothing.
+    /// ([`PRINTABLE_ASCII`]) and the ellipsis (U+2026, which every cut
+    /// label draws) in each style [`Self::prepared`] declared, at `scale`,
+    /// in each of the four x subpixel bins, each key once (with those
+    /// `out` holds already): what a glyph cache rasters before the first
+    /// frame. An engine with no declared style appends nothing.
     ///
-    /// The keys are those one shape of the whole string gives: each glyph
-    /// in the subpixel bin its pen position falls in, and a face's
-    /// ligatures or contextual forms over the string (a code font's `<=`)
-    /// replace the glyphs they join. The plain-key PR replaces this shape
-    /// with a per-face template of the characters' glyphs.
+    /// The keys come from a template, not a shape: each character's glyph
+    /// in the face the style's prewarm resolved (its cmap glyph; a
+    /// character the face lacks is left out), and the glyphs the
+    /// prewarm's sample shape drew in that face (so a numeric style's
+    /// `tnum` figures), at the size, weight and raster flags a shape in
+    /// the style gives its glyphs. So a face's ligatures or contextual
+    /// forms (a code font's `<=`) replace nothing, and the keys do not
+    /// depend on where a shape's pen fell; a ligature or a fallback face's
+    /// glyph takes its first use. Two styles of one face, weight, size and
+    /// flags give their keys once.
     ///
-    /// Start-up work, not frame work: a style's string is a shape miss the
-    /// first time, which allocates, and so does the set of keys seen.
+    /// Start-up work, not frame work: 96 cmap lookups a face and no shape.
+    /// The keys `out` held before are hashed once, and `out` grows.
     ///
     /// # Panics
     ///
@@ -328,18 +397,33 @@ impl TextEngine {
         if self.declared == 0 {
             return;
         }
-        let mut seen: FxHashSet<GlyphKey> = out.iter().copied().collect();
-        seen.reserve(self.declared as usize * PRINTABLE_ASCII.len());
+        let held: FxHashSet<GlyphKey> = out.iter().copied().collect();
+        // Each template once, with the specs of the styles that share it.
+        let mut templates: Vec<(TemplateKey, Vec<FontSpec>)> = Vec::new();
         for id in self.declared_ids() {
-            let shaped = self
-                .shape(PRINTABLE_ASCII, id, None, scale)
+            let style = *self
+                .text_style(id)
                 .expect("`prepared` registered every declared style");
-            for run in shaped.displayed_runs() {
-                out.extend(
-                    run.located()
-                        .map(|(key, _)| key)
-                        .filter(|&key| seen.insert(key)),
-                );
+            let Some(template) = self.template_key(&style, scale) else {
+                continue;
+            };
+            let spec = FontSpec::of(&style);
+            match templates.iter_mut().find(|(known, _)| *known == template) {
+                Some((_, specs)) if !specs.contains(&spec) => specs.push(spec),
+                Some(_) => {}
+                None => templates.push((template, vec![spec])),
+            }
+        }
+        let mut glyphs: Vec<u16> = Vec::with_capacity(TEMPLATE_LEN);
+        for (template, specs) in &templates {
+            self.template_glyphs(template, specs, &mut glyphs);
+            for &glyph in &glyphs {
+                for bin in 0..kui_types::SUBPIXEL_BINS {
+                    let key = template.key(glyph, bin);
+                    if held.is_empty() || !held.contains(&key) {
+                        out.push(key);
+                    }
+                }
             }
         }
     }
@@ -479,11 +563,10 @@ mod tests {
             report.styles.iter().filter(|style| style.scanned).count(),
             4
         );
-        let faces = engine.raster_fonts();
+        let faces = engine.held_faces().len();
         assert_eq!(
-            faces.len(),
-            4,
-            "Tuffy at two weights, Plex upright and italic"
+            faces, 3,
+            "Tuffy (one face at both weights), Plex upright and italic"
         );
 
         let ui = FramePath::Ui.enter();
@@ -494,8 +577,9 @@ mod tests {
             FontMatchScans::ZERO,
             "no scan inside the frame"
         );
-        assert!(
-            engine.raster_fonts().same_snapshot(&faces),
+        assert_eq!(
+            engine.held_faces().len(),
+            faces,
             "no face resolved inside the frame"
         );
         assert_eq!(engine.undeclared_scans(), 0);
@@ -526,8 +610,10 @@ mod tests {
         let mut engine = TextEngine::new(&library);
         let report = engine.prewarm(&declared());
         assert_eq!(report.styles.len(), 4);
-        for style in &report.styles {
-            assert!(style.scanned && style.face_new, "{style:?}");
+        for (index, style) in report.styles.iter().enumerate() {
+            assert!(style.scanned, "{style:?}");
+            // Tuffy bold is the face Tuffy regular opened.
+            assert_eq!(style.face_new, index != 1, "{style:?}");
             assert!(style.face.is_some(), "{style:?}");
             assert!(style.scan > Duration::ZERO, "{style:?}");
             assert!(style.face_build > Duration::ZERO, "{style:?}");
@@ -588,7 +674,7 @@ mod tests {
                 .all(|style| style.scanned && style.face.is_some()),
             "{report:?}"
         );
-        let faces = engine.raster_fonts();
+        let faces = engine.held_faces().len();
         let _ui = FramePath::Ui.enter();
         let before = FontMatchScans::this_thread();
         let shapes = engine.counters().shape_invocations;
@@ -614,8 +700,9 @@ mod tests {
             FontMatchScans::ZERO,
             "no scan inside the frame"
         );
-        assert!(
-            engine.raster_fonts().same_snapshot(&faces),
+        assert_eq!(
+            engine.held_faces().len(),
+            faces,
             "no face resolved inside the frame"
         );
         assert_eq!(engine.undeclared_scans(), 0);
@@ -812,9 +899,10 @@ mod tests {
         assert!(back.is_err(), "the preparing thread no longer owns it");
     }
 
-    /// The glyph prewarm gives each printable ASCII glyph of each declared
-    /// style at the scale once, and a second call or a second style's
-    /// shared glyphs add none; another scale gives other keys.
+    /// The glyph prewarm gives each declared style's template once: its
+    /// face's glyph of each template character in each of the four x bins,
+    /// at y bin 0, under the library's tag. A second call, or a style that
+    /// differs only in colour, adds none; another scale gives other keys.
     #[test]
     fn the_glyph_prewarm_keys_each_glyph_once() {
         let library = library();
@@ -827,34 +915,127 @@ mod tests {
         engine.prewarm_glyphs(2.0, &mut keys);
         let distinct: FxHashSet<GlyphKey> = keys.iter().copied().collect();
         assert_eq!(distinct.len(), keys.len(), "each key once");
-        let ascii = PRINTABLE_ASCII.chars().count();
-        assert_eq!(ascii, 95);
-        assert!(
-            keys.len() > ascii && keys.len() <= ascii * declared.styles().len(),
-            "{} keys",
-            keys.len()
-        );
+        assert_eq!(PRINTABLE_ASCII.chars().count(), 95);
+        assert_eq!(template_chars().count(), TEMPLATE_LEN);
+        // Tuffy at 13 and 21 px and bold, and Plex: four templates, and
+        // both faces map every template character to a glyph of its own.
+        let mut templates: Vec<TemplateKey> = Vec::new();
+        let mut glyphs = Vec::new();
+        for style in four_styles() {
+            let template = engine.template_key(&style, 2.0).expect("a face");
+            assert!(!templates.contains(&template), "{template:?}");
+            templates.push(template);
+            engine.template_glyphs(&template, &[FontSpec::of(&style)], &mut glyphs);
+            assert_eq!(glyphs.len(), TEMPLATE_LEN, "{template:?}");
+            for &glyph in &glyphs {
+                for bin in 0..kui_types::SUBPIXEL_BINS {
+                    assert!(distinct.contains(&template.key(glyph, bin)));
+                }
+            }
+        }
+        assert_eq!(keys.len(), 4 * TEMPLATE_LEN * 4, "nothing else");
+        for key in &keys {
+            assert_eq!(key.library_tag(), library.library_tag());
+            assert_eq!((key.y_bin(), key.variant()), (0, 0), "{key:?}");
+        }
         let held = keys.len();
         engine.prewarm_glyphs(2.0, &mut keys);
         assert_eq!(keys.len(), held, "a second call adds nothing");
         engine.prewarm_glyphs(1.0, &mut keys);
-        assert!(keys.len() > held, "another scale, other keys");
+        assert_eq!(keys.len(), 2 * held, "another scale, other keys");
         // A fifth style that differs only in colour is its own style with
-        // the first one's glyphs: it adds no key.
+        // the first one's template: it adds no key.
         let red = declared.declare(&four_styles()[0].color(Color::RED));
         assert_eq!(red.index(), 4);
         let (mut five, _) = TextEngine::prepared(&library, &declared);
         let mut shared = Vec::new();
         five.prewarm_glyphs(2.0, &mut shared);
-        assert_eq!(
-            shared.len(),
-            held,
-            "a second style's shared glyphs add none"
-        );
+        assert_eq!(shared, keys[..held], "the same keys, in the same order");
         let (mut bare, _) = TextEngine::prepared(&library, &DeclaredStyles::new());
         let mut none = Vec::new();
         bare.prewarm_glyphs(2.0, &mut none);
         assert!(none.is_empty(), "no style, no key");
+    }
+
+    /// For faces with no ligature over the template characters, every key
+    /// a shape of them gives is a template key, wherever its pen fell:
+    /// synthesized italic, bold, figures in a numeric style and a letter
+    /// spacing that moves the bins included.
+    #[test]
+    fn a_shape_s_keys_are_its_style_s_template_keys() {
+        let library = library();
+        let plex = Some(FontFamily::intern("IBM Plex Sans"));
+        let styles = [
+            TextStyle::default().font_size(13.0),
+            TextStyle::default().font_size(13.0).italic(),
+            TextStyle::default().font_size(17.5).bold(),
+            FontSpec {
+                shaping: TextShaping::Numeric,
+                ..FontSpec::new(plex, FontWeight::Normal)
+            }
+            .text_style()
+            .font_size(11.0),
+            TextStyle::default()
+                .font_size(15.0)
+                .font_family("IBM Plex Sans")
+                .letter_spacing(0.37),
+        ];
+        let mut declared = DeclaredStyles::new();
+        let ids = styles.map(|style| declared.declare(&style));
+        let (mut engine, _) = TextEngine::prepared(&library, &declared);
+        let text: String = template_chars().collect();
+        let (mut shaped_keys, mut binned) = (0, [0; 4]);
+        for scale in [1.0, 1.5, 2.0] {
+            let mut keys = Vec::new();
+            engine.prewarm_glyphs(scale, &mut keys);
+            let template: FxHashSet<GlyphKey> = keys.into_iter().collect();
+            for (index, id) in ids.iter().enumerate() {
+                // The numeric style draws prices; the others, every
+                // template character.
+                let sample = if index == 3 {
+                    "187.42 +1.3% -0.05"
+                } else {
+                    text.as_str()
+                };
+                let shaped = engine.shape(sample, *id, None, scale).expect("declared");
+                for run in shaped.displayed_runs() {
+                    for (key, _) in run.located() {
+                        assert!(template.contains(&key), "{key:?} at {scale}");
+                        shaped_keys += 1;
+                        binned[key.x_bin() as usize] += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            shaped_keys,
+            3 * (4 * TEMPLATE_LEN + 18),
+            "anchor: a glyph a character"
+        );
+        assert!(
+            binned.iter().all(|&n| n > 50),
+            "anchor: every bin, {binned:?}"
+        );
+    }
+
+    /// A character the face lacks gives no glyph, and two characters of
+    /// one glyph give it once.
+    #[test]
+    fn a_template_leaves_out_the_characters_a_face_lacks() {
+        let mut glyphs = vec![7];
+        let quote = u16::from(b'"');
+        template_glyphs_of(
+            |c| match c {
+                '~' => 0,
+                '\'' => quote,
+                c => c as u16,
+            },
+            &mut glyphs,
+        );
+        assert_eq!(glyphs.len(), TEMPLATE_LEN - 2);
+        assert!(!glyphs.contains(&0) && !glyphs.contains(&7));
+        assert_eq!(glyphs.iter().filter(|&&glyph| glyph == quote).count(), 1);
+        assert_eq!((glyphs[0], glyphs.last()), (u16::from(b' '), Some(&0x2026)));
     }
 
     /// At the limit, `declare` panics before it adds the style, so the

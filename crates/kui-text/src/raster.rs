@@ -1,9 +1,8 @@
-//! Glyph rasterization from handed-over font handles, with no engine.
+//! Glyph rasterization from a face and a glyph key, with no engine.
 //!
-//! A [`TextEngine`](crate::TextEngine) hands its resolved faces out as a
-//! [`RasterFonts`] snapshot; a raster thread keeps a [`GlyphRasterizer`] of
-//! its own and rasterizes any glyph key against them, with no
-//! `FontSystem` and no lock.
+//! A raster thread keeps a [`GlyphRasterizer`] of its own and the
+//! [`RasterFaces`](crate::RasterFaces) of a library, which find the face a
+//! key names; it rasterizes with no engine and no lock.
 
 use std::sync::Arc;
 
@@ -15,17 +14,18 @@ use swash::zeno::{self, Angle, Fill, Format, Transform, Vector};
 
 use crate::GlyphKey;
 
-/// A face as glyph keys name it: a face of the font library at the weight
-/// a variable face is instanced at. Equal in every engine built from one
-/// [`FontLibrary`](crate::FontLibrary).
+/// A face of the font library at the weight a variable face is instanced
+/// at, as a style resolves it ([`crate::StylePrewarm::face`]).
 ///
-/// Its fields are private: compare, hash and order it, and look its face
-/// up in [`RasterFonts`].
+/// Equal in every engine built from one
+/// [`FontLibrary`](crate::FontLibrary). A glyph key names its face by
+/// index instead ([`crate::GlyphKey::face_index`]).
+///
+/// Its fields are private: compare, hash and order it.
 ///
 /// ```
-/// fn same_face(a: kui_text::GlyphKey, b: kui_text::GlyphKey) -> bool {
-///     let face: kui_text::FaceKey = a.face();
-///     face == b.face()
+/// fn same_face(a: kui_text::FaceKey, b: kui_text::FaceKey) -> bool {
+///     a == b
 /// }
 /// ```
 ///
@@ -50,6 +50,7 @@ pub struct FaceKey {
 
 impl FaceKey {
     /// The face a glyph cache key names.
+    #[cfg(test)]
     #[must_use]
     pub(crate) const fn of(key: &CacheKey) -> Self {
         Self {
@@ -79,62 +80,6 @@ impl RasterFont {
     #[must_use]
     pub(crate) fn as_swash(&self) -> swash::FontRef<'_> {
         self.0.as_swash()
-    }
-}
-
-/// The faces an engine has resolved, sorted by [`FaceKey`]: a snapshot the
-/// engine republishes only when it resolves a new face. A face is found
-/// by glyph key, not by a cosmic-text one:
-///
-/// ```
-/// let _ = kui_text::RasterFonts::for_key;
-/// ```
-///
-/// ```compile_fail,E0599
-/// let _ = kui_text::RasterFonts::for_glyph;
-/// ```
-#[derive(Clone, Debug, Default)]
-pub struct RasterFonts(pub(crate) Arc<[(FaceKey, RasterFont)]>);
-
-impl RasterFonts {
-    /// The face `face`, if the engine had resolved it.
-    #[must_use]
-    pub fn get(&self, face: FaceKey) -> Option<&RasterFont> {
-        self.0
-            .binary_search_by_key(&face, |(key, _)| *key)
-            .ok()
-            .map(|index| &self.0[index].1)
-    }
-
-    /// The face a glyph cache key names.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn for_glyph(&self, key: &CacheKey) -> Option<&RasterFont> {
-        self.get(FaceKey::of(key))
-    }
-
-    /// The face a [`GlyphKey`] names.
-    #[must_use]
-    pub fn for_key(&self, key: GlyphKey) -> Option<&RasterFont> {
-        self.get(key.face())
-    }
-
-    /// The faces held.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    /// Whether no face is held.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// Whether `self` and `other` are one snapshot.
-    #[must_use]
-    pub fn same_snapshot(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
@@ -318,8 +263,7 @@ impl GlyphRasterizer {
     /// swash keeps hinting set up for; another sets one up (8 to 20 µs,
     /// allocating). A colour glyph costs a draw.
     pub(crate) fn ink_box(&mut self, font: &RasterFont, key: GlyphKey) -> Option<[i32; 4]> {
-        let key = key.cache_key();
-        debug_assert_eq!(font.0.id(), key.font_id, "the face the key names");
+        let key = key.cache_key(font.0.id());
         let mut scaler = scaler_for(&mut self.context, font, &key);
         if scaler.has_color_outlines() || scaler.has_color_bitmaps() {
             return if render(&mut scaler, &key, &mut self.image) {
@@ -365,14 +309,15 @@ impl GlyphRasterizer {
     /// glyph's whole-pixel position ([`crate::GlyphRun::located`]) plus
     /// [`RasterImage::offset`].
     ///
-    /// `font` must be the face `key` names ([`RasterFonts::for_key`]).
+    /// `font` must be the face `key` names ([`crate::RasterFaces::font`]),
+    /// or the pixels are another face's glyph.
     pub fn rasterize_key(
         &mut self,
         font: &RasterFont,
         key: GlyphKey,
         out: &mut RasterImage,
     ) -> bool {
-        self.rasterize(font, key.cache_key(), out)
+        self.rasterize(font, key.cache_key(font.0.id()), out)
     }
 }
 
@@ -400,8 +345,8 @@ mod tests {
         fn send_sync<T: Send + Sync>() {}
         fn send<T: Send>() {}
         send_sync::<RasterFont>();
-        send_sync::<RasterFonts>();
         send::<GlyphRasterizer>();
+        send::<crate::RasterFaces>();
     }
 
     /// Glyph cache keys from real shapes: three faces, sizes from 9 to 31
@@ -457,8 +402,13 @@ mod tests {
             "anchor: more than one face"
         );
 
-        let fonts = engine.raster_fonts();
-        let mut reference_system = FontSystem::new_with_locale_and_db("en-US".into(), library.db);
+        let mut faces = library.raster_faces();
+        let (table, tag) = library.face_table();
+        let glyph_key = |key: &CacheKey| {
+            GlyphKey::of(tag, table.index_of(key.font_id).expect("in the table"), key)
+        };
+        let mut reference_system =
+            FontSystem::new_with_locale_and_db("en-US".into(), library.db.clone());
         let mut reference = SwashCache::new();
         let mut rasterizer = GlyphRasterizer::new();
         // One image for every key, so a byte an earlier glyph left behind
@@ -466,7 +416,7 @@ mod tests {
         let mut out = RasterImage::new();
         let mut drawn = 0;
         for key in keys {
-            let font = fonts.for_glyph(&key).expect("the engine resolved the face");
+            let font = faces.font(glyph_key(&key)).expect("the face opens");
             let ours = rasterizer.rasterize(font, key, &mut out);
             let theirs = reference.get_image_uncached(&mut reference_system, key);
             assert_eq!(ours, theirs.is_some(), "{key:?}");
@@ -486,41 +436,48 @@ mod tests {
         assert!(drawn > 150, "anchor: most keys draw ({drawn})");
     }
 
+    /// A glyph key holds all of its cache key: the face by its table
+    /// index, which the table maps back to its id.
     #[test]
-    fn a_glyph_key_wraps_its_cache_key() {
+    fn a_glyph_key_holds_its_cache_key() {
         let library = three_faces();
         let mut engine = TextEngine::new(&library);
         let keys = cache_keys(&mut engine, 200);
         assert_eq!(keys.len(), 200);
-        let mut wrapped: Vec<GlyphKey> = Vec::new();
+        let (table, tag) = library.face_table();
+        let mut held: Vec<GlyphKey> = Vec::new();
         for key in &keys {
-            let glyph = GlyphKey::new(*key);
-            assert_eq!(glyph.cache_key(), *key);
-            assert_eq!(glyph.face(), FaceKey::of(key));
+            let index = table.index_of(key.font_id).expect("in the table");
+            let glyph = GlyphKey::of(tag, index, key);
+            assert_eq!(table.id_of(glyph.face_index()), Some(key.font_id));
+            assert_eq!(glyph.cache_key(key.font_id), *key);
+            assert_eq!(GlyphKey::from_bits(glyph.to_bits()), Some(glyph));
+            assert_eq!(glyph.library_tag(), library.library_tag());
             assert_eq!(glyph.glyph_id(), key.glyph_id);
             assert_eq!(glyph.font_size().to_bits(), key.font_size_bits);
-            assert!(!wrapped.contains(&glyph), "distinct keys stay distinct");
-            wrapped.push(glyph);
+            assert!(!held.contains(&glyph), "distinct keys stay distinct");
+            held.push(glyph);
         }
     }
 
+    /// The raster faces open each face a key names and draw what the
+    /// rasterizer draws from the cache key.
     #[test]
-    fn rasterize_key_draws_what_rasterize_draws() {
+    fn raster_faces_draw_what_rasterize_draws() {
         let library = three_faces();
         let mut engine = TextEngine::new(&library);
         let keys = cache_keys(&mut engine, 200);
-        let fonts = engine.raster_fonts();
+        let mut faces = library.raster_faces();
+        let (table, tag) = library.face_table();
         let (mut ours, mut theirs) = (GlyphRasterizer::new(), GlyphRasterizer::new());
         let (mut a, mut b) = (RasterImage::new(), RasterImage::new());
         let mut drawn = 0;
         for key in keys {
-            let glyph = GlyphKey::new(key);
-            let font = fonts.for_key(glyph).expect("the engine resolved the face");
-            assert_eq!(
-                font.as_swash().data.as_ptr(),
-                fonts.for_glyph(&key).unwrap().as_swash().data.as_ptr()
-            );
-            let drew = ours.rasterize_key(font, glyph, &mut a);
+            let glyph = GlyphKey::of(tag, table.index_of(key.font_id).unwrap(), &key);
+            let drew = faces
+                .rasterize(glyph, &mut ours, &mut a)
+                .expect("the face opens");
+            let font = faces.font(glyph).expect("the face is open");
             assert_eq!(drew, theirs.rasterize(font, key, &mut b), "{key:?}");
             drawn += usize::from(drew);
             let (p, q) = (a.0.placement, b.0.placement);
@@ -538,6 +495,7 @@ mod tests {
     fn locate_is_the_line_origin_position_of_the_shape_alone() {
         let library = three_faces();
         let mut engine = TextEngine::new(&library);
+        let tag = library.library_tag();
         let (mut glyphs, mut binned, mut flipped, mut above) = (0, 0, 0, 0);
         for scale in [1.0, 1.5, 2.0] {
             for size in [9.0, 13.0, 17.5, 24.0] {
@@ -558,10 +516,12 @@ mod tests {
                         .clone();
                     for run in shaped.glyph_runs() {
                         for glyph in run.glyphs() {
-                            let (key, [x, y]) = glyph.locate(run.line_y());
+                            let (key, [x, y]) = glyph.locate(run.line_y(), run.tag);
                             let at = glyph.physical((0.0, run.line_y()));
-                            assert_eq!((key, [x, y]), (GlyphKey::new(at.cache_key), [at.x, at.y]));
-                            let bin = key.cache_key().x_bin.as_float();
+                            let of = |cache: &CacheKey| GlyphKey::of(tag, glyph.face(), cache);
+                            assert_eq!((key, [x, y]), (of(&at.cache_key), [at.x, at.y]));
+                            let bin = at.cache_key.x_bin.as_float();
+                            assert_eq!(bin, key.x_bin() as f32 * 0.25);
                             // Paint draws the glyph at `locate`'s position
                             // plus a whole-pixel origin, with `locate`'s key.
                             // cosmic-text resolving it at that origin instead
@@ -572,8 +532,8 @@ mod tests {
                             for (dx, dy) in [(1, 0), (7, 3), (64, 40), (1000, 250), (-20, -40)] {
                                 let moved = glyph.physical((dx as f32, run.line_y() + dy as f32));
                                 let mut same = moved.cache_key;
-                                same.x_bin = key.cache_key().x_bin;
-                                assert_eq!(GlyphKey::new(same), key, "moved by ({dx}, {dy})");
+                                same.x_bin = at.cache_key.x_bin;
+                                assert_eq!(of(&same), key, "moved by ({dx}, {dy})");
                                 assert!(
                                     (moved.y - (y + dy)).abs() <= 1,
                                     "y {} against {}",
@@ -588,8 +548,7 @@ mod tests {
                                 let there = moved.x as f32 + moved.cache_key.x_bin.as_float();
                                 let here = (x + dx) as f32 + bin;
                                 assert!((there - here).abs() <= 0.25, "{there} against {here}");
-                                flipped +=
-                                    usize::from(moved.cache_key.x_bin != key.cache_key().x_bin);
+                                flipped += usize::from(moved.cache_key.x_bin != at.cache_key.x_bin);
                             }
                             glyphs += 1;
                             binned += usize::from(bin != 0.0);
@@ -630,7 +589,7 @@ mod tests {
             let each: Vec<_> = run
                 .glyphs()
                 .iter()
-                .map(|glyph| glyph.locate(run.line_y()))
+                .map(|glyph| glyph.locate(run.line_y(), run.tag))
                 .collect();
             assert_eq!(located, each, "at the run's baseline");
             let row = located.first().expect("a glyph on every line").1[1];
