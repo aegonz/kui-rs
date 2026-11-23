@@ -219,8 +219,11 @@ struct Queue<T> {
     /// The inbox's bit was set since the last drain.
     marked: bool,
     closed: bool,
-    /// The free slots' bound: the capacity while the inbox is open, 0 once
-    /// it is closed, so a push's one compare checks both.
+    /// The bound below which a push puts with no other check: one short of
+    /// half until the put that fills the buffer to half (the feed waker's
+    /// `Filling`), then the capacity, and 0 once the inbox is closed. So
+    /// one compare checks the close, a free slot and the half fill; each
+    /// drain sets it back to one short of half.
     room: usize,
     /// The wakers of async producers waiting for space
     /// ([`InboxTx::poll_space`]), woken by the next drain or the close.
@@ -280,17 +283,18 @@ impl<T: Send> Inbox<T> {
     pub fn new(changes: &Changes, capacity: usize, merge: Merge<T>) -> (Self, InboxTx<T>) {
         assert!(capacity > 0, "an inbox holds at least one event");
         let mark = changes.register();
+        let half = capacity.div_ceil(2);
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue {
                 fill: Buffer::new(capacity),
                 marked: false,
                 closed: false,
-                room: capacity,
+                room: half - 1,
                 wakers: Vec::with_capacity(WAITERS),
             }),
             space: Condvar::new(),
             capacity,
-            half: capacity.div_ceil(2),
+            half,
             merge,
             changes: changes.clone(),
             id: mark.id(),
@@ -381,6 +385,7 @@ impl<T: Send> Inbox<T> {
         let was_full = queue.fill.len == self.shared.capacity;
         std::mem::swap(&mut queue.fill, &mut self.taken);
         queue.marked = false;
+        queue.room = self.shared.half - 1;
         let wake = !queue.wakers.is_empty();
         if wake {
             std::mem::swap(&mut queue.wakers, &mut self.woken);
@@ -542,7 +547,7 @@ impl<T: Send> InboxTx<T> {
     fn send(&self, mut event: T, wait: bool) -> Result<Option<T>, TryPushError<T>> {
         let shared = &*self.shared;
         let mut queue = shared.lock();
-        let (displaced, half) = loop {
+        loop {
             // A merging inbox offers the event to its tail first (after a
             // wait the tail may be a newer event: offered again), once it
             // knows the inbox is open.
@@ -553,16 +558,24 @@ impl<T: Send> InboxTx<T> {
                 if let Some(tail) = queue.fill.len.checked_sub(1)
                     && fold(&mut queue.fill.slots[tail], &mut event)
                 {
-                    break (Some(event), false);
+                    return Ok(self.sent(queue, Some(event), false));
                 }
             }
-            // One compare: a free slot in an open inbox.
+            // One compare: a free slot in an open inbox, short of half.
             if queue.fill.len < queue.room {
                 let displaced = queue.fill.put(event);
-                break (displaced, queue.fill.len == shared.half);
+                return Ok(self.sent(queue, displaced, false));
             }
             if queue.closed {
                 return Err(TryPushError::Closed(event));
+            }
+            if queue.fill.len < shared.capacity {
+                // The put that fills the buffer to half; later puts take
+                // the compare above until the next drain.
+                let displaced = queue.fill.put(event);
+                let half = queue.fill.len == shared.half;
+                queue.room = shared.capacity;
+                return Ok(self.sent(queue, displaced, half));
             }
             if !wait {
                 return Err(TryPushError::Full(event));
@@ -571,7 +584,23 @@ impl<T: Send> InboxTx<T> {
                 .space
                 .wait(queue)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-        };
+        }
+    }
+
+    /// A push's end, past its put or fold: the first push since the last
+    /// drain marks the inbox, then the feed waker hears `Filling` for the
+    /// put that filled the buffer to half, else `Waiting` for the first
+    /// push. Returns `displaced`. Always inline: the plain put passes a
+    /// constant `half`, so its path keeps no branch for it.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn sent(
+        &self,
+        mut queue: MutexGuard<'_, Queue<T>>,
+        displaced: Option<T>,
+        half: bool,
+    ) -> Option<T> {
+        let shared = &*self.shared;
         let first = !std::mem::replace(&mut queue.marked, true);
         drop(queue);
         if first {
@@ -584,7 +613,7 @@ impl<T: Send> InboxTx<T> {
         } else if first {
             shared.changes.feed(Feed::Waiting);
         }
-        Ok(displaced)
+        displaced
     }
 }
 
@@ -876,6 +905,18 @@ mod tests {
         let (_one, one_tx) = Inbox::new(&changes, 1, Merge::Never);
         one_tx.try_push(1_u8).unwrap();
         assert_eq!(calls(), [Feed::Filling]);
+        // An inbox of four that never merges: its second push fills half,
+        // and again after a drain.
+        let (mut four, four_tx) = Inbox::new(&changes, 4, Merge::Never);
+        for k in 0..4_u8 {
+            four_tx.try_push(k).unwrap();
+        }
+        assert_eq!(calls(), [Feed::Waiting, Feed::Filling]);
+        four.drain(Budget::UNLIMITED, |_| {});
+        for k in 0..2_u8 {
+            four_tx.try_push(k).unwrap();
+        }
+        assert_eq!(calls(), [Feed::Waiting, Feed::Filling], "after a drain");
     }
 
     /// A budget spent before the drain takes the producers' buffer leaves
