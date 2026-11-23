@@ -199,9 +199,13 @@ fn a_price_s_keys_agree_across_shape_table_and_prewarm() {
     });
     let (mut engine, _) = TextEngine::prepared(&library, &declared);
     let price = "187.42 -0.05%";
+    // One table a face and slant, whatever the size and scale.
+    let mut faces: [Option<NumericFace>; 2] = [None; 2];
     for ((size, scale, italic, unhinted), id) in cases.into_iter().zip(ids) {
         let case = format!("{size} px at {scale}x, italic {italic}");
         let table = wait_for_table(&mut engine, id);
+        let first = *faces[usize::from(italic)].get_or_insert(table);
+        assert_eq!(table, first, "{case}: one table a face and slant");
         let slant = if italic {
             CacheKeyFlags::FAKE_ITALIC
         } else {
