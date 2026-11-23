@@ -32,19 +32,20 @@ const _: fn() = || {
 /// maintain lock, or the glyph atlas's ([`crate::GlyphStats::lock`]).
 ///
 /// A submit, poll or surface configure takes the maintain lock with
-/// `try_lock` (an apply that assigns or resets glyph slots takes the
-/// atlas's so): when it is free that is the lock's own one atomic
-/// operation and nothing is timed. Only a call that finds the lock held
-/// reads the clock, twice, around its wait. So with one window the
-/// accounting costs nothing, and the maintain lock's numbers are what the
-/// renderer plan calls `poll_blocked_us`: each window's waits for another
-/// window's submit, poll or configure.
+/// `try_lock` (every take of the atlas's is so): when it is free that is
+/// the lock's own one atomic operation and nothing is timed. Only a call
+/// that finds the lock held reads the clock, twice, around its wait. So
+/// with one window the accounting costs nothing, and the maintain lock's
+/// numbers are what the renderer plan calls `poll_blocked_us`: each
+/// window's waits for another window's submit, poll or configure.
+///
+/// A window's first-use waits ([`crate::GlyphStats::wait_times`], `metrics`
+/// only) have the same shape, and are timed whether or not they block.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct LockWaits {
     /// Times the lock was taken: the maintain lock once per submit, per
     /// poll and per configure (a bounded wait polls, and so takes it, once
-    /// per step); the atlas's once per apply that assigns or resets glyph
-    /// slots, and once when a window that holds references drops.
+    /// per step); the atlas's as [`crate::GlyphStats::lock`] counts it.
     pub taken: u64,
     /// Of those, the ones that found it held and waited.
     pub waited: u64,

@@ -45,8 +45,13 @@ pub(crate) struct GlyphWaiter {
 
 impl GlyphWaiter {
     pub(crate) fn new() -> Self {
+        let condvar = Condvar::new();
+        // std's condvar on macOS boxes its pthread condvar on first use: a
+        // notify here makes that box now, at the window's creation, and
+        // not in its first first-use wait, on a frame.
+        condvar.notify_one();
         Self {
-            condvar: Condvar::new(),
+            condvar,
             landed: AtomicBool::new(false),
             waker: OnceLock::new(),
         }
@@ -185,9 +190,21 @@ impl AtlasState {
         }
     }
 
-    /// Whether a raster worker serves the queues.
+    /// Whether a raster worker serves the queues and is not stopping.
     pub(crate) const fn has_worker(&self) -> bool {
-        self.worker
+        self.worker && !self.stop
+    }
+
+    /// End every window's first-use wait: the worker is stopping or gone.
+    pub(super) fn wake_waiting(&mut self) {
+        for window in &mut self.windows {
+            if window.waiting
+                && let Some(waiter) = &window.waiter
+            {
+                window.waiting = false;
+                waiter.condvar.notify_one();
+            }
+        }
     }
 
     /// The window at `window` is inside its first-use wait, or not.
@@ -207,10 +224,13 @@ impl AtlasState {
     }
 
     /// The window at `window` waits on rasters past its frame (its next
-    /// done entry owes it a waker call), or not.
+    /// done entry owes it a waker call), or not; either way it is owed no
+    /// call for what is done so far (its caller just collected that, or
+    /// waits on nothing).
     pub(crate) fn set_registered(&mut self, window: u32, registered: bool) {
         if let Some(slot) = self.windows.get_mut(window as usize) {
             slot.registered = registered;
+            slot.owed = false;
         }
     }
 

@@ -82,6 +82,15 @@ pub const DEFAULT_HEAP_BYTES: u64 = 4 << 20;
 /// new key a slot) make their entries without growing any of them.
 const ROOM: usize = 2 * GLYPH_SLOTS as usize;
 
+/// The most keys [`GlyphAtlas::prewarm`] queues under one take of the
+/// atlas lock: a frame's assignments wait for no more.
+const PREWARM_BATCH: usize = 256;
+
+/// The most prewarm keys the worker rasters between two looks at the
+/// first-use queue: a first use queued meanwhile waits for these at most
+/// (tens of microseconds, well inside a window's first-use wait).
+const PREWARM_CHUNK: usize = 4;
+
 /// Entries the key map holds room for when the device is made for a heap
 /// of `bytes`: one for every 512 heap bytes (8,192 for the default heap;
 /// a 13 px Latin glyph takes about 100 bytes at 1x and 400 at 2x), from
@@ -299,13 +308,14 @@ pub(crate) struct AtlasState {
 }
 
 impl AtlasState {
-    /// An empty map with room for `reserved` entries, over `alloc`.
+    /// An empty map with room for `reserved` entries and [`ROOM`] more,
+    /// over `alloc`: the room is free from the start.
     fn new(alloc: HeapAlloc, reserved: usize) -> Self {
         let mut map = HashMap::default();
-        map.reserve(reserved);
+        map.reserve(reserved + ROOM);
         Self {
             map,
-            entries: Vec::with_capacity(reserved),
+            entries: Vec::with_capacity(reserved + ROOM),
             stats: AtlasStats {
                 heap_bytes: u64::from(alloc.capacity()),
                 ..AtlasStats::default()
@@ -565,15 +575,27 @@ impl AtlasState {
         }
     }
 
-    /// Up to `most` keys for the worker into `out`: first uses first, then
-    /// prewarm, each once, skipping entries no longer queued.
+    /// Keys for the worker into `out`, each once, skipping entries no
+    /// longer queued: up to `most` first uses, or, with none queued, up to
+    /// [`PREWARM_CHUNK`] prewarm keys. A chunk of first uses is not filled
+    /// up with prewarm (its windows' wakers come after the chunk), and a
+    /// first use queued during a prewarm chunk waits for a few rasters at
+    /// most.
     fn next_chunk(&mut self, out: &mut Vec<GlyphKeyBits>, most: usize) {
         while out.len() < most {
-            let Some(id) = self
-                .first_use
-                .pop_front()
-                .or_else(|| self.prewarm.pop_front())
-            else {
+            let Some(id) = self.first_use.pop_front() else {
+                break;
+            };
+            let entry = &self.entries[id as usize];
+            if entry.state == State::Queued && !out.contains(&entry.key) {
+                out.push(entry.key);
+            }
+        }
+        if !out.is_empty() {
+            return;
+        }
+        while out.len() < most.min(PREWARM_CHUNK) {
+            let Some(id) = self.prewarm.pop_front() else {
                 break;
             };
             let entry = &self.entries[id as usize];
@@ -690,10 +712,15 @@ impl GlyphAtlas {
             Writer::Queued(buffer) => buffer.clone(),
         };
         let state = AtlasState::new(HeapAlloc::new(bytes as u32), reserved_entries(bytes));
+        let work = Condvar::new();
+        // std's condvar on macOS boxes its pthread condvar on first use: a
+        // notify here makes that box now, and not in a frame's first
+        // notify of the worker.
+        work.notify_all();
         Self {
             heap,
             state: Mutex::new(state),
-            work: Condvar::new(),
+            work,
             writer: Mutex::new((writer, Vec::new())),
         }
     }
@@ -781,12 +808,21 @@ impl GlyphAtlas {
     /// no entry yet): how many were queued. The room a frame's new keys
     /// take is restored after them, here, off the frame path.
     pub(crate) fn prewarm(&self, keys: impl IntoIterator<Item = GlyphKeyBits>) -> u32 {
-        let mut state = self.lock(&mut LockWaits::default());
-        let queued = keys.into_iter().filter(|&key| state.prewarm(key)).count() as u32;
-        state.keep_room();
-        drop(state);
-        if queued > 0 {
-            self.work.notify_one();
+        let mut keys = keys.into_iter().peekable();
+        let mut queued = 0;
+        while keys.peek().is_some() {
+            let mut state = self.lock(&mut LockWaits::default());
+            let batch = keys
+                .by_ref()
+                .take(PREWARM_BATCH)
+                .filter(|&key| state.prewarm(key))
+                .count() as u32;
+            state.keep_room();
+            drop(state);
+            if batch > 0 {
+                self.work.notify_one();
+            }
+            queued += batch;
         }
         queued
     }
@@ -849,11 +885,22 @@ impl GlyphAtlas {
         call_wakers(scratch);
     }
 
-    /// Ask the worker to return once its chunk is done.
+    /// The worker went without a stop (it never ran, or its run unwound):
+    /// windows stop waiting for first uses, and another worker can attach.
+    pub(crate) fn detach_worker(&self) {
+        let mut state = self.lock(&mut LockWaits::default());
+        state.worker = false;
+        state.stop = false;
+        state.wake_waiting();
+    }
+
+    /// Ask the worker to return once its chunk is done: from now on no
+    /// window waits for first uses, and those waiting stop.
     pub(crate) fn stop_worker(&self) {
         let mut state = self.lock(&mut LockWaits::default());
         if state.worker {
             state.stop = true;
+            state.wake_waiting();
         }
         drop(state);
         self.work.notify_all();
@@ -1094,6 +1141,34 @@ mod tests {
     }
 
     #[test]
+    fn the_room_is_free_from_the_start_and_restored_after_a_chunk() {
+        let mut state = state(1024);
+        let mut n = 0;
+        let mut request = |state: &mut AtlasState| {
+            n += 1;
+            state.request(key([n, 0, 0, 0]), 0);
+        };
+        for _ in 0..ROOM {
+            request(&mut state);
+        }
+        assert_eq!(state.stats.frame_grows, 0, "the room, made with the map");
+        // Past the room a frame grows the tables, counted.
+        for _ in 0..4 * ROOM {
+            if state.stats.frame_grows > 0 {
+                break;
+            }
+            request(&mut state);
+        }
+        assert!(state.stats.frame_grows > 0);
+        state.keep_room();
+        let grows = state.stats.frame_grows;
+        for _ in 0..ROOM {
+            request(&mut state);
+        }
+        assert_eq!(state.stats.frame_grows, grows, "the room, restored");
+    }
+
+    #[test]
     fn a_first_use_queues_its_key_once_ahead_of_prewarm() {
         let mut state = state(1024);
         let window = state.join(Arc::new(GlyphWaiter::new()));
@@ -1129,6 +1204,27 @@ mod tests {
         chunk.clear();
         state.next_chunk(&mut chunk, 8);
         assert!(chunk.is_empty(), "no longer queued");
+    }
+
+    #[test]
+    fn a_chunk_of_first_uses_takes_no_prewarm_and_prewarm_comes_a_few_keys_a_time() {
+        let mut state = state(1024);
+        let window = state.join(Arc::new(GlyphWaiter::new()));
+        let warm: Vec<_> = (0..6).map(|n| key([40 + n, 0, 0, 0])).collect();
+        for &key in &warm {
+            assert!(state.prewarm(key));
+        }
+        let first = key([50, 0, 0, 0]);
+        state.request(first, window);
+        let mut chunk = Vec::new();
+        state.next_chunk(&mut chunk, crate::RASTER_CHUNK);
+        assert_eq!(chunk, [first], "the first use alone: its waker comes first");
+        chunk.clear();
+        state.next_chunk(&mut chunk, crate::RASTER_CHUNK);
+        assert_eq!(chunk, warm[..PREWARM_CHUNK]);
+        chunk.clear();
+        state.next_chunk(&mut chunk, crate::RASTER_CHUNK);
+        assert_eq!(chunk, warm[PREWARM_CHUNK..]);
     }
 
     #[test]

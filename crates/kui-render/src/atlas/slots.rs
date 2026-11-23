@@ -361,16 +361,23 @@ impl SlotTable {
                     (Shown::Unplaced, NO_ENTRY, SlotEntry::EMPTY)
                 }
             };
+            // Assigned again at the generation an earlier apply gave it (a
+            // retry): that apply's records hold this slot and generation
+            // too, outside this delta's segments.
+            let held = old.shown != Shown::Empty
+                && old.generation == generation
+                && old.since != self.applies;
             let waits = shown == Shown::Pending;
             if waits {
-                self.fresh += 1;
+                self.fresh += u32::from(!held);
                 if !old.listed {
                     self.waiting.push(index as u32);
                 }
             }
             // The old generation's records, wherever they are, stop
-            // drawing the raster they showed.
-            self.whole |= old.gpu != SlotEntry::EMPTY && gpu != old.gpu;
+            // drawing the raster they showed; a held slot's start drawing
+            // the one it shows now.
+            self.whole |= (old.gpu != SlotEntry::EMPTY || held) && gpu != old.gpu;
             self.shadow[index] = Shadow {
                 gpu,
                 entry,
@@ -378,12 +385,22 @@ impl SlotTable {
                 shown,
                 dirty: old.dirty,
                 listed: old.listed || waits,
-                fresh: waits,
-                since: self.applies,
+                // A held slot's landing shows the earlier records too.
+                fresh: waits && !held,
+                since: if held { old.since } else { self.applies },
             };
             if gpu != old.gpu {
                 self.mark(index);
             }
+        }
+        if self.stats.pending == 0 {
+            // The reset or the reassignments left nothing waiting: no
+            // later raster owes this window a waker call or a landing.
+            state.set_registered(self.index, false);
+            self.waiter
+                .landed
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            self.stats.oldest_wait = 0;
         }
         drop(state);
         (self.dirty.len() as u32, queued)
@@ -785,6 +802,10 @@ mod tests {
         assert!(table.wants_landing());
         assert!(atlas.lock().unwrap().owed(table.index));
         assert_eq!(step(&mut table, &FrameDelta::new(), &atlas), 1);
+        assert!(
+            !atlas.lock().unwrap().owed(table.index),
+            "the collect landed it before the writer's chunk ended: no call"
+        );
         assert!(table.take_whole(), "a late landing");
         let counted = table.stats();
         assert_eq!(
@@ -831,6 +852,80 @@ mod tests {
             (counted.landed, counted.overflow, counted.late_frames),
             (1, 0, [0; 6])
         );
+    }
+
+    #[test]
+    fn a_window_left_waiting_on_nothing_is_owed_no_call() {
+        let atlas = Mutex::new(state(1024));
+        let mut table = SlotTable::new(&atlas);
+        step(
+            &mut table,
+            &delta(&[(2, 1, 5)], DeltaFlags::default()),
+            &atlas,
+        );
+        assert_eq!(table.stats().pending, 1, "registered for key 5");
+        // A reset abandons the wait before key 5 is done.
+        table.apply(&delta(&[], DeltaFlags::SLOTS_RESET), &atlas);
+        assert_eq!(table.stats().pending, 0);
+        fill(&atlas, 5);
+        assert!(!atlas.lock().unwrap().owed(table.index), "nothing to land");
+        assert!(!table.wants_landing());
+    }
+
+    #[test]
+    fn a_slot_assigned_again_at_its_generation_damages_whole() {
+        let atlas = Mutex::new(state(1024));
+        let mut table = SlotTable::new(&atlas);
+        // Slot 1 waits for key 8 past its apply; assigned again at its
+        // generation, it lands within that apply, and the first apply's
+        // records start drawing it too.
+        step(
+            &mut table,
+            &delta(&[(1, 1, 8)], DeltaFlags::default()),
+            &atlas,
+        );
+        table.apply(&delta(&[(1, 1, 8)], DeltaFlags::default()), &atlas);
+        fill(&atlas, 8);
+        assert_eq!(table.collect(&atlas, Duration::ZERO), 1);
+        assert!(table.take_whole(), "a held slot's landing");
+        assert_eq!(table.stats().late_frames, [1, 0, 0, 0, 0, 0]);
+        // An unplaced slot assigned again at its generation to a resident
+        // key.
+        step(
+            &mut table,
+            &delta(&[(4, 1, 9)], DeltaFlags::default()),
+            &atlas,
+        );
+        atlas
+            .lock()
+            .unwrap()
+            .fail(key(9), super::super::GlyphUnplaced::Color);
+        step(&mut table, &FrameDelta::new(), &atlas);
+        table.take_whole();
+        fill(&atlas, 10);
+        table.apply(&delta(&[(4, 1, 10)], DeltaFlags::default()), &atlas);
+        assert!(table.take_whole(), "a held slot now shows a raster");
+        table.write(&mut Writes::default());
+        // A pending slot whose raster landed before it was assigned again
+        // at its generation shows it at once.
+        step(
+            &mut table,
+            &delta(&[(3, 1, 12)], DeltaFlags::default()),
+            &atlas,
+        );
+        table.take_whole();
+        fill(&atlas, 12);
+        table.apply(&delta(&[(3, 1, 12)], DeltaFlags::default()), &atlas);
+        assert!(table.take_whole(), "a held slot shows its raster at last");
+        table.collect(&atlas, Duration::ZERO);
+        table.write(&mut Writes::default());
+        // The same slot at a new generation is new: its old records draw
+        // nothing.
+        table.apply(&delta(&[(6, 1, 11)], DeltaFlags::default()), &atlas);
+        table.apply(&delta(&[(6, 2, 11)], DeltaFlags::default()), &atlas);
+        fill(&atlas, 11);
+        assert_eq!(table.collect(&atlas, Duration::ZERO), 1);
+        assert!(!table.take_whole());
     }
 
     #[test]

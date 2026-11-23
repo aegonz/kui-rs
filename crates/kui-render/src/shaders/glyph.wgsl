@@ -78,15 +78,20 @@ fn glyph_nothing() -> GlyphOut {
     return out;
 }
 
-// Whether a row's columns `ex` and `ey` are `scale` times the identity's.
 // The whole pixel a coordinate's subpixel bin was taken from: kui-types'
 // `subpixel_split`, step for step. It rounds to the nearest quarter, ties
 // away from zero, so a fraction of 7/8 and above carries into the next
 // pixel, and a negative coordinate mirrors it (-0.125 is bin 3 of pixel
 // -1), then floors the quarters by four. Every step is exact, so no
 // contraction of float steps changes it; floor(v + 1/8) rounds in its
-// addition and takes -0.125 to pixel 0.
+// addition and takes -0.125 to pixel 0. From 2^23 up every float is
+// whole, and NaN and the infinities stay as they are (so a NaN origin
+// draws nothing, not a glyph at pixel 0): read from the exponent's bits,
+// which fast math cannot assume away, and keeping the quarters inside i32.
 fn glyph_whole(v: f32) -> f32 {
+    if ((bitcast<u32>(v) >> 23u) & 0xffu) >= 150u {
+        return v;
+    }
     let a = abs(v) * 4.0;
     let f = floor(a);
     var q = i32(f);
@@ -99,6 +104,7 @@ fn glyph_whole(v: f32) -> f32 {
     return f32(q >> 2u);
 }
 
+// Whether a row's columns `ex` and `ey` are `scale` times the identity's.
 fn glyph_on_scale(ex: vec2<f32>, ey: vec2<f32>, scale: vec2<f32>) -> bool {
     let tolerance = abs(scale) * GLYPH_SCALE_EPSILON;
     return abs(ex.x - scale.x) <= tolerance.x && abs(ex.y) <= tolerance.x

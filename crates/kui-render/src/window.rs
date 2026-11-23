@@ -865,8 +865,9 @@ impl WindowRenderer {
     /// after the apply that assigned them stopped waiting: once per wait
     /// past a frame, from the raster worker's thread, outside every lock.
     /// The window's owner asks for a frame there (kui-app: a Paint wake),
-    /// whose apply lands them. False when the window has a waker already
-    /// (it keeps that one).
+    /// whose apply lands them. The worker may call it once more after the
+    /// window is dropped (it holds the waker while it calls). False when
+    /// the window has a waker already (it keeps that one).
     pub fn set_glyph_waker(&mut self, waker: impl Fn() + Send + Sync + 'static) -> bool {
         self.slots.set_waker(Box::new(waker))
     }
@@ -931,8 +932,10 @@ impl WindowRenderer {
             return report;
         }
         let (rebuild, slot_writes) = self.apply_slots(delta, full);
-        // Each waiting slot may land at the apply's end.
-        let slot_bound = u64::from(slot_writes + self.slots.pending());
+        // Each waiting slot may land at the apply's end; a slot is written
+        // once however it changed.
+        let slot_bound =
+            u64::from((slot_writes + self.slots.pending()).min(kui_records::GLYPH_SLOTS));
         let Self {
             shared,
             uploader,

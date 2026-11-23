@@ -1561,8 +1561,9 @@ fn a_zoomed_glyph_moved_on_a_damaged_frame_leaves_nothing_behind() {
 #[test]
 fn an_unsnapped_glyph_sits_on_the_whole_pixel_of_its_subpixel_bin() {
     // A raster key's subpixel bin carries a quarter-pixel shift inside the
-    // raster, from the whole pixel floor(x + 1/8): a fraction of 7/8 or
-    // more is the next pixel's bin 0. An unsnapped glyph's raster starts
+    // raster, from the whole pixel kui-types' `subpixel_split` gives (the
+    // shader's `glyph_whole`): a fraction of 7/8 or more is the next
+    // pixel's bin 0. An unsnapped glyph's raster starts
     // at that whole pixel plus its bearing, texel for pixel, on both axes:
     // its box is whole, so no column or row is lost to the rasterizer's
     // subpixel grid either.
@@ -1645,6 +1646,43 @@ fn an_unsnapped_glyph_at_a_tie_sits_where_its_key_was_binned() {
             .map(|(x, y, _)| (i64::from(x), i64::from(y)))
             .collect();
         lit.sort_unstable();
+        assert_eq!(lit, want, "{scale}x");
+        let report = scene.oracle().compare(&image, OracleTolerance::EXACT);
+        assert!(report.passed, "{scale}x: {report}");
+    }
+}
+
+#[test]
+fn an_unsnapped_glyph_at_a_nan_origin_draws_nothing() {
+    // A NaN coordinate has no whole pixel: the glyph draws nothing (pixel 0
+    // would put it at its bearing, top left). The glyph at (30, 30) draws.
+    for scale in [1.0, 2.0] {
+        let mut scene = GlyphScene::new(48, 40, scale, common::root_row(scale, 0.0, 0.0));
+        let mut glyphs = Vec::new();
+        for device in [
+            [30.0, 30.0],
+            [f32::NAN, 10.0],
+            [10.0, f32::NAN],
+            [f32::NAN; 2],
+        ] {
+            let slot = scene.add(Raster::solid(4, 5, [2, 2], 255), 1);
+            glyphs.push(GlyphRec::new(
+                device.map(|v| v / scale),
+                slot,
+                Paint::slot(1),
+                row(0),
+            ));
+        }
+        scene.segments.push(Run::Glyphs(glyphs));
+        let image = scene.render_on(&common::shared());
+        let lit: Vec<(u32, u32)> = image
+            .enumerate_pixels()
+            .filter(|(_, _, p)| p.0[3] > 0)
+            .map(|(x, y, _)| (x, y))
+            .collect();
+        let want: Vec<(u32, u32)> = (32..37)
+            .flat_map(|y| (32..36).map(move |x| (x, y)))
+            .collect();
         assert_eq!(lit, want, "{scale}x");
         let report = scene.oracle().compare(&image, OracleTolerance::EXACT);
         assert!(report.passed, "{scale}x: {report}");
