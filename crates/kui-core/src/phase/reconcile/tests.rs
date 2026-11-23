@@ -1628,3 +1628,196 @@ fn a_nested_subtree_is_compared_whole_and_a_component_is_skipped_whole() {
     assert_eq!(w.item(ids[3]).seen.get(), 40);
     assert_eq!(w.item(grand).runs(), grand_runs, "5's child did not run");
 }
+
+/// A reconcile's child that takes the pointer and the focus. A down's
+/// handler logs the props it reads and captures the pointer; a move's
+/// takes the focus.
+#[derive(Default)]
+struct Tap {
+    /// Each down's props, read as a `u64` and as a `u32`.
+    seen: Vec<(Option<u64>, Option<u32>)>,
+}
+
+impl Body for Tap {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        cx.constraints().constrain(Size::new(100.0, 100.0))
+    }
+
+    fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        match event {
+            Event::Down { .. } => {
+                let props = cx.props::<u64>();
+                // The read outlives the context's borrow: a write follows it.
+                cx.capture();
+                self.seen.push((props.copied(), cx.props::<u32>().copied()));
+                Handled::Yes
+            }
+            Event::Move { .. } => {
+                cx.focus();
+                Handled::Yes
+            }
+            _ => Handled::No,
+        }
+    }
+}
+
+/// A root whose Build names the list's entries as [`Tap`]s, each 100
+/// points wide, side by side, taking the pointer and the focus.
+#[derive(Default)]
+struct Taps {
+    st: Option<StateId<Items>>,
+    ids: Vec<NodeId>,
+}
+
+impl Root for Taps {
+    fn attach(&mut self, st: StateId<Items>) {
+        self.st = Some(st);
+    }
+}
+
+impl Body for Taps {
+    fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let list = rd.local(&rd.state(self.st.expect("attached")).list);
+        let ids = &mut self.ids;
+        ids.clear();
+        let spec = MountSpec {
+            flags: NodeFlags::POINTER | NodeFlags::FOCUSABLE,
+            ..MountSpec::new(NodeKind::new(1))
+        };
+        cx.children(|kids| {
+            for &(key, props, _) in list {
+                ids.push(
+                    kids.child_with(key, spec, props, Tap::default)
+                        .expect("a mount"),
+                );
+            }
+        });
+    }
+
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        let mut child = cx.first_child();
+        let mut x = 0.0;
+        while let Some(at) = child {
+            cx.place(at, x, 0.0);
+            x += 100.0;
+            child = cx.next_sibling(at);
+        }
+    }
+}
+
+impl Window {
+    /// A [`Taps`] window, 1000 points square, past its first frame.
+    fn taps(list: Vec<Entry>) -> Self {
+        let mut w = Self::rooted(Taps::default(), list);
+        w.phases.set_viewport(1000, 1000, 1.0);
+        w.frame();
+        w
+    }
+
+    /// Dispatch `inputs` now.
+    fn send(&mut self, inputs: &[crate::input::Input]) {
+        let mut pending = crate::input::Pending::new();
+        for &input in inputs {
+            pending.push(input);
+        }
+        self.phases
+            .dispatch(&mut pending, std::time::Instant::now());
+    }
+
+    fn tap(&self, node: NodeId) -> &Tap {
+        self.phases.body::<Tap>(node).expect("a tap, seen through")
+    }
+}
+
+fn pointer(down: Option<bool>, x: f32, y: f32) -> crate::input::Input {
+    use crate::input::{Button, Input, Modifiers, Stamp};
+    let (at, stamp) = (Point::new(x, y), Stamp::at(std::time::Instant::now()));
+    let (button, modifiers) = (Button::Primary, Modifiers::NONE);
+    match down {
+        None => Input::Move { at, stamp },
+        Some(true) => Input::Down {
+            button,
+            at,
+            modifiers,
+            stamp,
+        },
+        Some(false) => Input::Up {
+            button,
+            at,
+            modifiers,
+            stamp,
+        },
+    }
+}
+
+/// A reconcile's child's handler reads the props it is bound to
+/// (`EventCx::props`), as of its input, and `None` for another type. The
+/// read is untracked: an unequal rebind re-runs no lane of a child whose
+/// lanes read nothing, and its next handler sees the new props.
+#[test]
+fn a_handler_reads_its_props_untracked() {
+    let mut w = Window::taps(vec![(0, 7, 0), (1, 9, 0)]);
+    let ids = w.root::<Taps>().ids.clone();
+    w.send(&[
+        pointer(Some(true), 50.0, 50.0),
+        pointer(Some(false), 50.0, 50.0),
+    ]);
+    w.send(&[
+        pointer(Some(true), 150.0, 50.0),
+        pointer(Some(false), 150.0, 50.0),
+    ]);
+    assert_eq!(w.tap(ids[0]).seen, [(Some(7), None)]);
+    assert_eq!(w.tap(ids[1]).seen, [(Some(9), None)]);
+    let visits = w.set_list(vec![(0, 8, 0), (1, 9, 0)]);
+    assert_eq!(w.root::<Taps>().ids, ids, "kept");
+    assert_eq!((visits.compares(), visits.skips()), (2, 1));
+    assert_eq!(
+        (1..6).map(|lane| visits.lane(lane)).collect::<Vec<_>>(),
+        [0; 5],
+        "the root's Build alone ran: no lane of the rebound child"
+    );
+    assert_eq!(visits.lane(BUILD), 1);
+    w.send(&[
+        pointer(Some(true), 50.0, 50.0),
+        pointer(Some(false), 50.0, 50.0),
+    ]);
+    assert_eq!(w.tap(ids[0]).seen, [(Some(7), None), (Some(8), None)]);
+}
+
+/// What a reconcile's child's handler asks comes back to the dispatch:
+/// a down's capture holds the pointer, and a move's focus moves the focus.
+#[test]
+fn a_reconciled_handlers_asks_come_back() {
+    let mut w = Window::taps(vec![(0, 7, 0), (1, 9, 0)]);
+    let ids = w.root::<Taps>().ids.clone();
+    w.send(&[pointer(Some(true), 50.0, 50.0)]);
+    assert_eq!(w.phases.captor(), Some(ids[0]), "the down captured");
+    assert_eq!(w.phases.focused(), Some(ids[0]), "the down focused it");
+    w.send(&[pointer(Some(false), 50.0, 50.0)]);
+    assert_eq!(w.phases.captor(), None);
+    w.send(&[pointer(None, 150.0, 50.0)]);
+    assert_eq!(
+        w.phases.focused(),
+        Some(ids[1]),
+        "the move's handler took it"
+    );
+}
+
+/// A plain node's handler reads no props.
+#[test]
+fn a_plain_nodes_handler_reads_no_props() {
+    let mut w = Window::taps(vec![]);
+    let root = w.phases.root();
+    let spec = MountSpec {
+        flags: NodeFlags::POINTER,
+        ..MountSpec::new(NodeKind::new(1))
+    };
+    let plain = w
+        .phases
+        .lease()
+        .mount(Some(root), At::End, spec, Tap::default())
+        .unwrap();
+    w.frame();
+    w.send(&[pointer(Some(true), 50.0, 50.0)]);
+    assert_eq!(w.tap(plain).seen, [(None, None)]);
+}

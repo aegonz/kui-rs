@@ -330,7 +330,8 @@ pub trait Body: Any + Send + 'static {
     /// the focus's path (or is the last root with `KEYS` while nothing has
     /// the focus). An unhandled event bubbles to the next ancestor that
     /// takes it; the writes are a lease's ([`EventCx::update`]), so they
-    /// show in this frame.
+    /// show in this frame. A reconcile's child reads its props with
+    /// [`EventCx::props`].
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
         Handled::No
     }

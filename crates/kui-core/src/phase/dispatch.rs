@@ -147,6 +147,7 @@
 //! held as many entries as they hold now; the chain and the paths hold 64
 //! from the start, and the stack 256.
 
+use std::any::Any;
 use std::time::{Duration, Instant};
 
 use super::hit::{Cursor, STACK};
@@ -377,9 +378,11 @@ impl InputState {
 }
 
 /// A handler's context ([`super::Body::event`]): the window, as a lease,
-/// and the pointer's verbs.
+/// the node's props, and the pointer's verbs.
 pub struct EventCx<'a> {
     lease: Lease<'a>,
+    /// A reconcile's child's props ([`Self::props`]).
+    props: Option<&'a dyn Any>,
     node: NodeId,
     origin: Point,
     size: Size,
@@ -416,6 +419,46 @@ impl<'a> EventCx<'a> {
     /// The dispatch's clock sample: the frame's.
     pub const fn now(&self) -> Instant {
         self.now
+    }
+
+    /// The node's props: what its parent's reconcile bound it to
+    /// ([`super::Kids::child`]), or `None` when a reconcile did not make
+    /// the node or its props are not a `P`. The read is untracked, since
+    /// input runs in no lane: a rebind re-runs nothing for it, and the
+    /// handler sees the props bound when its input is delivered. The
+    /// reference outlives the context's borrow, so a handler can read its
+    /// props and then write through [`Self::update`].
+    pub fn props<P: 'static>(&self) -> Option<&'a P> {
+        self.props?.downcast_ref()
+    }
+
+    /// Run `handler` with this context and `props`, a reconcile's child's
+    /// ([`Self::props`]); what it asks (the pointer, the focus) comes back
+    /// to this context.
+    pub(super) fn with_props<R>(
+        &mut self,
+        props: &dyn Any,
+        handler: impl FnOnce(&mut EventCx<'_>) -> R,
+    ) -> R {
+        let mut cx = EventCx {
+            lease: Lease {
+                phases: &mut *self.lease.phases,
+            },
+            props: Some(props),
+            node: self.node,
+            origin: self.origin,
+            size: self.size,
+            stamp: self.stamp,
+            now: self.now,
+            down: self.down,
+            ask: self.ask,
+            moving_focus: self.moving_focus,
+            focus: self.focus,
+        };
+        let out = handler(&mut cx);
+        self.ask = cx.ask;
+        self.focus = cx.focus;
+        out
     }
 
     /// Write state `id` now, as [`Lease::update`] does: its locals' edits
@@ -1524,6 +1567,7 @@ impl Phases {
         let event = event.relative_to(hop.origin);
         let mut cx = EventCx {
             lease: self.lease(),
+            props: None,
             node: hop.node,
             origin: hop.origin,
             size,
