@@ -91,8 +91,9 @@ fn a_configure_waits_out_another_threads_submits() {
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
     let (stop, submits) = (AtomicBool::new(false), AtomicU64::new(0));
     let mut waits = LockWaits::default();
-    thread::scope(|scope| {
-        scope.spawn(|| {
+    let submit_waits = thread::scope(|scope| {
+        let submitter = scope.spawn(|| {
+            let mut waits = LockWaits::default();
             while !stop.load(Ordering::Relaxed) {
                 let mut encoder = shared
                     .device()
@@ -113,25 +114,36 @@ fn a_configure_waits_out_another_threads_submits() {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 }));
-                shared.submit(encoder.finish());
+                shared.submit_counted(encoder.finish(), &mut waits);
                 submits.fetch_add(1, Ordering::Relaxed);
             }
+            waits
         });
-        // The submitter stops when the configures end, a failed one's panic
-        // included, so the scope can join it and report the panic.
-        let _stop = StopOnDrop(&stop);
-        // Each configure starts right after a submit returned, while the
-        // submitter goes on: its next submit lands in the configure's wait
-        // for the device to go idle unless the lock holds it back.
-        let mut last = 0;
-        for at in 0..CONFIGURES {
-            while submits.load(Ordering::Relaxed) == last {
-                thread::yield_now();
+        {
+            // The submitter stops when the configures end, a failed one's
+            // panic included, so the scope can join it and report the panic.
+            let _stop = StopOnDrop(&stop);
+            // Each configure starts right after a submit returned, while
+            // the submitter goes on: its next submit lands in the
+            // configure's wait for the device to go idle unless the lock
+            // holds it back. A submitter that stopped (a panic) ends the
+            // configures, so the join below reports it.
+            let mut last = 0;
+            'configures: for at in 0..CONFIGURES {
+                while submits.load(Ordering::Relaxed) == last {
+                    if submitter.is_finished() {
+                        break 'configures;
+                    }
+                    thread::yield_now();
+                }
+                config.width = 256 + 64 * (at % 2);
+                shared.configure_counted(&surface, &config, &mut waits);
+                last = submits.load(Ordering::Relaxed);
             }
-            config.width = 256 + 64 * (at % 2);
-            shared.configure_counted(&surface, &config, &mut waits);
-            last = submits.load(Ordering::Relaxed);
         }
+        submitter
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     });
     let submitted = submits.load(Ordering::Relaxed);
     drop(surface);
@@ -144,6 +156,12 @@ fn a_configure_waits_out_another_threads_submits() {
     assert!(
         submitted >= u64::from(CONFIGURES),
         "a submit came before each configure ({submitted} submits)"
+    );
+    // The race happened: a submit waited out a configure, or a configure
+    // a submit.
+    assert!(
+        waits.waited + submit_waits.waited > 0,
+        "the threads met at the lock (configures {waits:?}, submits {submit_waits:?})"
     );
 }
 
@@ -165,7 +183,10 @@ fn shared_device_windows_configure_under_the_lock() {
         .expect("the surface's code");
     let raw: Vec<&str> = code
         .lines()
-        .filter(|line| !line.trim_start().starts_with("//") && line.contains("surface.configure("))
+        .filter(|line| {
+            !line.trim_start().starts_with("//")
+                && (line.contains("surface.configure(") || line.contains("surface().configure("))
+        })
         .collect();
     assert_eq!(
         raw.len(),
