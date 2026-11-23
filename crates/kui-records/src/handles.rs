@@ -144,10 +144,12 @@ impl RowIndex {
 /// `0..GLYPH_SLOTS`.
 ///
 /// The one capacity both sides size from. kui-core's `LocalSlots` hands out
-/// at most this many glyph slots; a delta's slot assignment list holds this
-/// many without growing, so a FULL delta's whole map never overflows a
-/// fold; the window's slot table holds this glyph range; and sprite and
-/// image slots take the indices from `GLYPH_SLOTS` up.
+/// at most this many glyph slots; a pooled delta's slot assignment list
+/// holds this many without growing, so folding a FULL delta's whole map
+/// never grows a list under the mailbox lock and folding an ordinary or
+/// reset delta's never overflows; the window's slot table holds this glyph
+/// range; and sprite and image slots take the indices from `GLYPH_SLOTS`
+/// up.
 pub const GLYPH_SLOTS: u32 = 4096;
 
 /// A slot in a window's slot table (glyph slots `0..GLYPH_SLOTS`, sprite

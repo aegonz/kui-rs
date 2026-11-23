@@ -260,7 +260,12 @@ fn a_fold_that_would_grow_a_list_overflows_instead() {
 
 /// Assign every glyph slot at `generation`.
 fn assign_every_slot(delta: &mut FrameDelta, generation: u8) {
-    for index in 0..GLYPH_SLOTS {
+    assign_slots(delta, 0..GLYPH_SLOTS, generation);
+}
+
+/// Assign the glyph slots `indices` at `generation`.
+fn assign_slots(delta: &mut FrameDelta, indices: std::ops::Range<u32>, generation: u8) {
+    for index in indices {
         let slot = SlotRef::new(index, generation).expect("24-bit index");
         let key = GlyphKeyBits::from_words([index, u32::from(generation), 0, 0]);
         delta.assign_slot(slot, key).expect("a glyph slot");
@@ -270,9 +275,9 @@ fn assign_every_slot(delta: &mut FrameDelta, generation: u8) {
 #[test]
 fn a_whole_slot_map_builds_and_folds_into_any_shell_without_allocating() {
     // Every pooled shell holds an assignment of every glyph slot, however
-    // small its other capacities: an ordinary frame's, a reset's and a FULL
-    // delta's whole map fold into an accumulated delta that already holds
-    // a whole map, without growing a list or overflowing.
+    // small its other capacities. An ordinary frame assigning the other
+    // half of the slots, then a reset's and a FULL delta's whole maps, fold
+    // into an accumulated delta without growing a list or overflowing.
     let tiny = DeltaCapacity {
         arena_bytes: 0,
         segments: 0,
@@ -285,14 +290,26 @@ fn a_whole_slot_map_builds_and_folds_into_any_shell_without_allocating() {
         let mut ordinary = FrameDelta::with_capacity(capacity);
         let mut reset = FrameDelta::with_capacity(capacity);
         let mut full = FrameDelta::with_capacity(capacity);
+        let half = GLYPH_SLOTS / 2;
         let allocations = allocations_during(|| {
-            assign_every_slot(&mut accumulated, 1);
-            assign_every_slot(&mut ordinary, 2);
+            assign_slots(&mut accumulated, 0..half, 1);
+            assign_slots(&mut ordinary, half..GLYPH_SLOTS, 2);
             reset.reset_slots();
             assign_every_slot(&mut reset, 3);
             full.flags.insert(DeltaFlags::FULL);
             assign_every_slot(&mut full, 4);
-            for (newer, generation) in [(&ordinary, 2), (&reset, 3), (&full, 4)] {
+            let report = accumulated.absorb_newer(&ordinary);
+            assert!(!report.overflowed, "{capacity:?}: the other half");
+            assert_eq!(report.entries, half as usize);
+            let assigned = accumulated.slot_assignments();
+            assert_eq!(assigned.len(), GLYPH_SLOTS as usize, "both halves");
+            assert!(
+                assigned
+                    .iter()
+                    .all(|a| a.slot.generation() == 1 + u8::from(a.slot.index() >= half)),
+                "each half keeps its own assignment"
+            );
+            for (newer, generation) in [(&reset, 3), (&full, 4)] {
                 let report = accumulated.absorb_newer(newer);
                 assert!(!report.overflowed, "{capacity:?}: generation {generation}");
                 assert_eq!(report.entries, GLYPH_SLOTS as usize);

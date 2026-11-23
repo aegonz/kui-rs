@@ -792,7 +792,7 @@ fn passing_the_budget_overflows_until_a_full_delta() {
     let budget = 3 * frame_bytes;
     let mut accumulated = build(
         DeltaFlags::EMPTY,
-        &[Op::Write(2, 0, 1, 3), Op::Slot(1, 1, 7)],
+        &[Op::Write(2, 0, 1, 3), Op::ResetSlots, Op::Slot(1, 1, 7)],
     );
     accumulated.riders.geometry = Some(geometry(800.0));
     let mut overflowed = Vec::new();
@@ -809,9 +809,18 @@ fn passing_the_budget_overflows_until_a_full_delta() {
     assert!(accumulated.flags.contains(DeltaFlags::OVERFLOWED));
     assert!(accumulated.segments().is_empty() && accumulated.rows().is_empty());
     assert!(
-        accumulated.slot_assignments().is_empty(),
-        "an overflow drops the slot assignments too"
+        accumulated.slot_assignments().is_empty() && !accumulated.flags.resets_slots(),
+        "an overflow drops the slot assignments and the reset too"
     );
+    // An overflowed delta takes nothing from a newer one but its riders.
+    let reset_frame = build(DeltaFlags::EMPTY, &[Op::ResetSlots, Op::Slot(2, 1, 8)]);
+    assert!(
+        accumulated
+            .absorb_newer_within(&reset_frame, budget)
+            .overflowed
+    );
+    assert_eq!(accumulated.flags, DeltaFlags::OVERFLOWED);
+    assert!(accumulated.slot_assignments().is_empty());
     assert_eq!(accumulated.riders.geometry, Some(geometry(800.0)));
     let mut model = Model::default();
     apply(
@@ -824,12 +833,17 @@ fn passing_the_budget_overflows_until_a_full_delta() {
 
     let full = build(
         DeltaFlags::FULL,
-        &[Op::Write(1, 0, 1, 3), Op::Palette(0, 2, 1.0)],
+        &[
+            Op::Write(1, 0, 1, 3),
+            Op::Palette(0, 2, 1.0),
+            Op::Slot(3, 1, 9),
+        ],
     );
     let report = accumulated.absorb_newer_within(&full, budget);
     assert!(!report.overflowed);
     assert!(!accumulated.flags.contains(DeltaFlags::OVERFLOWED));
     assert!(accumulated.flags.contains(DeltaFlags::FULL));
+    assert_eq!(accumulated.slot_assignments().len(), 1, "the FULL's map");
     assert_equivalent(
         &before,
         &FrameDelta::new(),

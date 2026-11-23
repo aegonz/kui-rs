@@ -131,10 +131,9 @@ impl FrameDelta {
             };
         } else {
             if newer.flags.contains(DeltaFlags::SLOTS_RESET) {
-                // The reset drops the older assignments: the table is
-                // emptied before `newer`'s are applied. The room check
-                // never depends on it, as every pooled shell holds an
-                // assignment of every glyph slot.
+                // The reset drops the older assignments before `newer`'s
+                // apply, and before the room check: a list without room for
+                // every glyph slot then needs room for `newer`'s alone.
                 self.clear_slots();
             }
             if !self.holds_room_for(newer, budget_bytes) {
