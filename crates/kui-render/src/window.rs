@@ -13,6 +13,7 @@
 //! another target or size, a `render_full` frame (its `before` may draw
 //! into the target) or a per-run one in between, a loss or an early
 //! return, a FULL or overflowed delta, a resync request, a palette write,
+//! a slot-table write (a glyph slot assigned or reset), a scale change,
 //! an encode-mode switch, a texture write while a drawn kind samples
 //! textures (none does yet), and any list of the damage past its
 //! reservation (`encode::damage`).
@@ -26,9 +27,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use kui_records::{
-    DashEntry, DeltaFlags, FrameDelta, FrameGlobals, LineRec, PaletteEntry, QuadRec, RowResolved,
+    DashEntry, DeltaFlags, FrameDelta, FrameGlobals, GlyphRec, LineRec, PaletteEntry, QuadRec,
+    RowResolved,
 };
 
+use crate::atlas::{GlyphStats, SlotTable};
 use crate::composite;
 use crate::device::{DeviceShared, LockWaits};
 use crate::encode::{
@@ -42,10 +45,14 @@ use crate::store::{Filter, Frame, Grow, MAX_RECORDS, Rows, Store, StoreConfig, S
 use crate::upload::{SlabId, SlabSpec, TextureWrite, UploadRoute, UploadStats, Uploader};
 
 /// Each drawn kind's slab.
-const KIND_SLABS: [SlabId; DRAWN.len()] = [SlabId::Quads, SlabId::Lines];
+const KIND_SLABS: [SlabId; DRAWN.len()] = [SlabId::Quads, SlabId::Lines, SlabId::Glyphs];
 
 /// Each drawn kind's record size in bytes.
-const RECORD_SIZES: [u64; DRAWN.len()] = [size_of::<QuadRec>() as u64, size_of::<LineRec>() as u64];
+const RECORD_SIZES: [u64; DRAWN.len()] = [
+    size_of::<QuadRec>() as u64,
+    size_of::<LineRec>() as u64,
+    size_of::<GlyphRec>() as u64,
+];
 
 /// The longest a measurement readback waits for the GPU.
 const READBACK_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
@@ -66,6 +73,9 @@ pub struct WindowConfig {
     /// Line records the line slab retains at first (32 bytes each); it
     /// grows as the quad slab does.
     pub max_lines: u32,
+    /// Glyph records the glyph slab retains at first (32 bytes each); it
+    /// grows as the quad slab does.
+    pub max_glyphs: u32,
     /// Records of each kind that its transient region holds, above the
     /// retained ones: segments past the budget draw from there.
     pub transient_records: u32,
@@ -99,23 +109,29 @@ pub struct WindowConfig {
     /// Frames of pass timestamps kept for [`WindowRenderer::read_gpu_times`];
     /// 0 turns them off.
     pub gpu_timing_frames: u32,
+    /// Device pixels per root unit at first ([`WindowRenderer::set_scale`]):
+    /// a glyph run whose row maps by this scale and a translation draws its
+    /// rasters texel for pixel.
+    pub scale: f32,
 }
 
 impl Default for WindowConfig {
-    /// About 62 MB of slabs: 1 Mi retained quads (48 MB), 128 Ki retained
-    /// lines (4 MB) and 4,096 transient records of each, 4,096 rows, the
-    /// 1 MB palette, the 4 KB dash table, the order ring (3 MB at first:
-    /// 256 Ki instances a region, grown when a frame needs more) and three
-    /// 2 MB staging regions; the retained
-    /// blocks' budget is 52 MB, the whole retained space, inside the 64 MB
-    /// per-window store budget. The free queue holds 2^18 frees per kind
-    /// (4 MB of CPU memory each), as many as the segment indices reserved.
+    /// About 64 MB of slabs: 1 Mi retained quads (48 MB), 128 Ki retained
+    /// lines (4 MB), 64 Ki retained glyphs (2 MB) and 4,096 transient
+    /// records of each, 4,096 rows, the 1 MB palette, the 4 KB dash table,
+    /// the 64 KB slot table, the order ring (3 MB at first: 256 Ki
+    /// instances a region, grown when a frame needs more) and three 2 MB
+    /// staging regions; the retained blocks' budget is 54 MB, the whole
+    /// retained space, inside the 64 MB per-window store budget. The free
+    /// queue holds 2^18 frees per kind (4 MB of CPU memory each), as many
+    /// as the segment indices reserved. Scale 1.
     fn default() -> Self {
         Self {
             max_quads: 1 << 20,
             max_lines: 1 << 17,
+            max_glyphs: 1 << 16,
             transient_records: 4096,
-            budget_bytes: 52 << 20,
+            budget_bytes: 54 << 20,
             max_rows: 4096,
             max_segments: 1 << 18,
             max_runs: 1 << 18,
@@ -123,6 +139,7 @@ impl Default for WindowConfig {
             staging_region_bytes: 2 << 20,
             clear: wgpu::Color::TRANSPARENT,
             gpu_timing_frames: 0,
+            scale: 1.0,
         }
     }
 }
@@ -327,6 +344,8 @@ pub struct ApplyReport {
     pub palette_bytes: u64,
     /// Transient-region bytes written (the over-budget path).
     pub transient_bytes: u64,
+    /// Slot-table bytes written: 16 per glyph slot whose entry changed.
+    pub slot_bytes: u64,
     /// Segment writes and removals in the delta.
     pub changed_segments: u32,
     /// The app thread must publish a FULL delta: the delta overflowed
@@ -462,6 +481,8 @@ pub struct Counters {
     /// The window's waits for the device's maintain lock (its submits and
     /// polls); other windows count their own.
     pub lock: LockWaits,
+    /// The glyph slots: assignments, what they show, and the atlas lock.
+    pub glyphs: GlyphStats,
 }
 
 /// Whose timestamps a frame's pass writes.
@@ -472,26 +493,35 @@ enum PassTiming<'a> {
     External(Option<wgpu::RenderPassTimestampWrites<'a>>),
 }
 
-/// The window's bind group over its slabs as they are now.
-fn bind_group_for(device: &wgpu::Device, kinds: &Kinds, uploader: &Uploader) -> wgpu::BindGroup {
+/// The window's bind group over its slabs as they are now, and the
+/// device's glyph heap.
+fn bind_group_for(shared: &DeviceShared, uploader: &Uploader) -> wgpu::BindGroup {
     let _wgpu = AllocRegion::Wgpu.enter();
     let entry = |binding, slab| wgpu::BindGroupEntry {
         binding,
         resource: uploader.buffer(slab).as_entire_binding(),
     };
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("kui window"),
-        layout: &kinds.layout,
-        entries: &[
-            entry(kui_records::bindings::GLOBALS, SlabId::Globals),
-            entry(kui_records::bindings::ROWS, SlabId::Rows),
-            entry(kui_records::bindings::PALETTE, SlabId::Palette),
-            entry(kui_records::bindings::QUADS, SlabId::Quads),
-            entry(kui_records::bindings::LINES, SlabId::Lines),
-            entry(kui_records::bindings::DASHES, SlabId::Dashes),
-            entry(kui_records::bindings::ORDER, SlabId::Order),
-        ],
-    })
+    shared
+        .device()
+        .create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kui window"),
+            layout: &shared.kinds.layout,
+            entries: &[
+                entry(kui_records::bindings::GLOBALS, SlabId::Globals),
+                entry(kui_records::bindings::ROWS, SlabId::Rows),
+                entry(kui_records::bindings::PALETTE, SlabId::Palette),
+                entry(kui_records::bindings::QUADS, SlabId::Quads),
+                entry(kui_records::bindings::LINES, SlabId::Lines),
+                entry(kui_records::bindings::DASHES, SlabId::Dashes),
+                entry(kui_records::bindings::GLYPHS, SlabId::Glyphs),
+                entry(kui_records::bindings::SLOTS, SlabId::Slots),
+                entry(kui_records::bindings::ORDER, SlabId::Order),
+                wgpu::BindGroupEntry {
+                    binding: kui_records::bindings::GLYPH_HEAP,
+                    resource: shared.atlas.heap().as_entire_binding(),
+                },
+            ],
+        })
 }
 
 /// Grow the kinds' slabs the frame's placement asked for, before any
@@ -517,7 +547,7 @@ fn grow_kind_slabs(
             );
         }
     }
-    *bind_group = bind_group_for(shared.device(), &shared.kinds, uploader);
+    *bind_group = bind_group_for(shared, uploader);
     true
 }
 
@@ -569,7 +599,7 @@ fn prepare_lists(
         let bytes = Encoder::ring_bytes(region);
         uploader.grow(shared, SlabId::Order, bytes, 0);
         if uploader.buffer(SlabId::Order).size() >= bytes {
-            *bind_group = bind_group_for(shared.device(), &shared.kinds, uploader);
+            *bind_group = bind_group_for(shared, uploader);
             lists.ring_grown(region, store.painter());
         }
     }
@@ -601,6 +631,11 @@ pub struct WindowRenderer {
     rows: Rows,
     encoder: Encoder,
     bind_group: wgpu::BindGroup,
+    /// The glyph slots' shadow and the writes it owes the slot table.
+    slots: SlotTable,
+    /// The window counts its glyph records' draws (`GlyphStats::stale`).
+    #[cfg(any(feature = "testing", feature = "metrics"))]
+    count_glyphs: bool,
     globals: Option<FrameGlobals>,
     timer: Option<GpuTimer>,
     /// The next frame's number.
@@ -694,9 +729,20 @@ impl WindowRenderer {
                 size: Encoder::ring_bytes(ring_instances),
                 usage: storage,
             },
+            SlabSpec {
+                label: "kui glyphs",
+                size: u64::from(initial(config.max_glyphs, 2)) * RECORD_SIZES[2],
+                usage: kind_storage,
+            },
+            SlabSpec {
+                label: "kui slot table",
+                size: SlotTable::BYTES,
+                usage: storage,
+            },
         ];
+        config.scale = valid_scale(config.scale);
         let uploader = Uploader::new(device, shared.route(), specs, config.staging_region_bytes);
-        let bind_group = bind_group_for(device, &shared.kinds, &uploader);
+        let bind_group = bind_group_for(shared, &uploader);
         let timer = (config.gpu_timing_frames > 0)
             .then_some(shared.timestamp_period())
             .flatten()
@@ -706,7 +752,11 @@ impl WindowRenderer {
             config,
             uploader,
             store: Store::new(StoreConfig {
-                records: [config.max_quads.max(1), config.max_lines.max(1)],
+                records: [
+                    config.max_quads.max(1),
+                    config.max_lines.max(1),
+                    config.max_glyphs.max(1),
+                ],
                 transient,
                 segments: config.max_segments,
                 runs: config.max_runs,
@@ -723,6 +773,9 @@ impl WindowRenderer {
                 config.max_runs,
             ),
             bind_group,
+            slots: SlotTable::new(),
+            #[cfg(any(feature = "testing", feature = "metrics"))]
+            count_glyphs: false,
             globals: None,
             timer,
             frame: 1,
@@ -742,6 +795,25 @@ impl WindowRenderer {
     /// Whether pass timestamps are recorded.
     pub fn has_gpu_timing(&self) -> bool {
         self.timer.is_some()
+    }
+
+    /// Device pixels per root unit from the next frame on: a glyph run
+    /// whose row maps by this scale and a translation draws its rasters
+    /// texel for pixel, and any other takes the glyph kind's transformed
+    /// path. A change redraws everything. A scale that is not finite and
+    /// positive is taken as 1.
+    pub fn set_scale(&mut self, scale: f32) {
+        self.config.scale = valid_scale(scale);
+    }
+
+    /// Count the glyph records each apply carries that draw nothing for
+    /// their slot, and the glyph runs on the transformed path
+    /// ([`GlyphStats::stale`], [`GlyphStats::out_of_range`],
+    /// [`GlyphStats::transformed_runs`]): a scan of every delta's glyph
+    /// records, for tests and measurement.
+    #[cfg(any(feature = "testing", feature = "metrics"))]
+    pub fn set_count_glyphs(&mut self, count: bool) {
+        self.count_glyphs = count;
     }
 
     /// Start the frame: run the completion check once (later calls in the
@@ -790,20 +862,31 @@ impl WindowRenderer {
             self.whole_next = true;
             return report;
         }
+        let rebuild = full && self.store.resync.is_lost();
+        if rebuild {
+            // The loss took the slot table: this FULL delta's apply writes
+            // it whole.
+            self.slots.lose();
+        }
+        // On the CPU, under the atlas lock: only an apply that assigns or
+        // resets slots takes it.
+        let slot_writes = self.slots.apply(delta, self.shared.atlas.keys());
         // A FULL delta drops everything, and a palette write may change any
-        // run's colour: both damage the whole picture.
-        self.whole_next |= full || !delta.palette_writes().is_empty();
+        // run's colour, as a slot-table write may change any glyph run's
+        // pixels: each damages the whole picture.
+        self.whole_next |= full || !delta.palette_writes().is_empty() || slot_writes > 0;
         let Self {
             shared,
             uploader,
             store,
             rows,
             bind_group,
+            slots,
             globals,
             dashes_written,
             ..
         } = self;
-        if full && store.resync.is_lost() {
+        if rebuild {
             // The loss took every row: this FULL delta rewrites the table.
             rows.lose();
         }
@@ -815,6 +898,7 @@ impl WindowRenderer {
         let bound = u64::from(delta.arena().len())
             + rows.write_bound(delta, full)
             + palette
+            + u64::from(slot_writes) * size_of::<kui_records::SlotEntry>() as u64
             + store.transient_bound();
         // Noted only: the first staged batch takes it.
         uploader.reserve(bound);
@@ -900,6 +984,13 @@ impl WindowRenderer {
                 }
                 bytes
             });
+        }
+        if slot_writes > 0 {
+            report.slot_bytes = uploader.batch(shared, SlabId::Slots, |sink| slots.write(sink));
+        }
+        #[cfg(any(feature = "testing", feature = "metrics"))]
+        if self.count_glyphs {
+            slots.count_records(delta, self.config.scale, |row| rows.resolved(row).copied());
         }
         if uploader.take_resync() {
             report.resync_requested = store.resync.request();
@@ -1254,6 +1345,7 @@ impl WindowRenderer {
         let (width, height) = picture.1;
         let clear = config.clear;
         let wanted = FrameGlobals::for_target(width, height)
+            .with_scale(config.scale)
             .with_clear([clear.r, clear.g, clear.b, clear.a].map(|c| c as f32));
         // A window drawn before any apply still needs its identity rows;
         // resolved first, as the layering reads them.
@@ -1420,6 +1512,7 @@ impl WindowRenderer {
             row_errors: self.rows.out_of_range + self.rows.depth_exceeded,
             invalid_gpu_times: self.timer.as_ref().map_or(0, GpuTimer::invalid),
             lock: self.uploader.lock_waits(),
+            glyphs: self.slots.stats(),
         }
     }
 
@@ -1437,5 +1530,22 @@ impl WindowRenderer {
             self.uploader.settle(&self.shared);
             timer.read(&self.shared, self.frame, out);
         }
+    }
+}
+
+impl Drop for WindowRenderer {
+    /// Give back the window's references into the device's glyph atlas.
+    fn drop(&mut self) {
+        let _own = AllocRegion::Own.enter();
+        self.slots.release_all(self.shared.atlas.keys());
+    }
+}
+
+/// `scale` when it is finite and positive, else 1.
+fn valid_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
     }
 }

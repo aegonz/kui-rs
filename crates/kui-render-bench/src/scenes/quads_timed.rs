@@ -125,6 +125,7 @@ fn open_grid(
     };
     let mut window = WindowRenderer::new(&shared, config);
     let target = RetainedTarget::new(&shared, quads::TARGET.0, quads::TARGET.1);
+    grid.prepare(&shared);
     window.apply(&grid.full());
     window.render_full(&target);
     while !window.poll_completion() {

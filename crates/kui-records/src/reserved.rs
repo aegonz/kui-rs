@@ -48,6 +48,15 @@ impl GlyphRec {
         }
     }
 
+    /// The same glyph with the common `bits` added; only
+    /// [`flags::SETTABLE`] bits are taken. With [`flags::SNAP`] the glyph's
+    /// device origin snaps to the nearest pixel edge before its raster is
+    /// placed.
+    pub const fn with_common_flags(mut self, bits: u32) -> Self {
+        self.flags |= bits & flags::SETTABLE;
+        self
+    }
+
     /// The colour word.
     pub const fn color(&self) -> Paint32 {
         self.color
@@ -353,6 +362,13 @@ mod tests {
         let glyph = GlyphRec::new([1.0, 2.0], slot, Paint::slot(5), RowIndex::ZERO);
         assert_eq!(glyph.flags(), 0);
         assert_eq!(glyph.color().decode(false), Some(Paint::slot(5)));
+        let snapped =
+            GlyphRec::new([1.0, 2.0], slot, lit, RowIndex::ZERO).with_common_flags(u32::MAX);
+        assert_eq!(
+            snapped.flags(),
+            flags::LIT0 | flags::SETTABLE,
+            "only the settable bits join the literal flag"
+        );
         let effect = EffectRec::new([0.0; 4], 1, 0, RowIndex::ZERO).with_common_flags(u32::MAX);
         assert_eq!(effect.flags(), flags::SETTABLE);
     }

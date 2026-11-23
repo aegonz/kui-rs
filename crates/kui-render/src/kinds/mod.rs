@@ -3,13 +3,15 @@
 //! storage slab: no vertex buffers, no per-draw uniforms, no dynamic
 //! offsets.
 
+pub(crate) mod glyph;
 pub(crate) mod line;
 pub(crate) mod quad;
 
 use std::num::NonZeroU64;
 
 use kui_records::{
-    DashEntry, FrameGlobals, KindId, LineRec, PaletteEntry, QuadRec, RowResolved, bindings, wgsl,
+    DashEntry, FrameGlobals, GlyphRec, KindId, LineRec, PaletteEntry, QuadRec, RowResolved,
+    SlotEntry, bindings, wgsl,
 };
 
 /// The format of the retained target: sRGB storage, linear blending, in
@@ -19,7 +21,7 @@ pub(crate) const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8
 
 /// The kinds the store keeps and the window draws, each with its own slab;
 /// a kind's position here is its slot in the store's per-kind tables.
-pub(crate) const DRAWN: [KindId; 2] = [KindId::Quad, KindId::Line];
+pub(crate) const DRAWN: [KindId; 3] = [KindId::Quad, KindId::Line, KindId::Glyph];
 
 /// `kind`'s slot in [`DRAWN`], or `None` when it is not drawn yet.
 pub(crate) const fn slot(kind: KindId) -> Option<usize> {
@@ -73,10 +75,11 @@ const fn entry(
     }
 }
 
-/// The window's bindings: globals, rows, palette, quads, lines, dashes and
-/// the order ring. Later kinds add their bindings at the numbers
-/// `kui_records::bindings` fixes.
-const ENTRIES: [wgpu::BindGroupLayoutEntry; 7] = {
+/// The window's bindings: globals, rows, palette, quads, lines, dashes,
+/// glyphs, the slot table, the order ring and the device's glyph heap.
+/// Later kinds add their bindings at the numbers `kui_records::bindings`
+/// fixes.
+const ENTRIES: [wgpu::BindGroupLayoutEntry; 10] = {
     let storage = wgpu::BufferBindingType::Storage { read_only: true };
     [
         entry(
@@ -89,7 +92,10 @@ const ENTRIES: [wgpu::BindGroupLayoutEntry; 7] = {
         entry(bindings::QUADS, storage, size_of::<QuadRec>()),
         entry(bindings::LINES, storage, size_of::<LineRec>()),
         entry(bindings::DASHES, storage, size_of::<DashEntry>()),
+        entry(bindings::GLYPHS, storage, size_of::<GlyphRec>()),
+        entry(bindings::SLOTS, storage, size_of::<SlotEntry>()),
         entry(bindings::ORDER, storage, size_of::<u32>()),
+        entry(bindings::GLYPH_HEAP, storage, size_of::<u32>()),
     ]
 };
 
@@ -293,6 +299,7 @@ pub(crate) struct Kinds {
     pub(crate) layout: wgpu::BindGroupLayout,
     pub(crate) quad: KindPipelines,
     pub(crate) line: KindPipelines,
+    pub(crate) glyph: KindPipelines,
     /// The damaged rects' fill.
     pub(crate) fill: wgpu::RenderPipeline,
 }
@@ -302,11 +309,13 @@ impl Kinds {
         let layout = layout(device);
         let quad = quad::pipelines(device, &layout);
         let line = line::pipelines(device, &layout);
+        let glyph = glyph::pipelines(device, &layout);
         let fill = fill_pipeline(device, &layout);
         Self {
             layout,
             quad,
             line,
+            glyph,
             fill,
         }
     }
@@ -315,9 +324,11 @@ impl Kinds {
     /// write to one changes what that kind's runs draw. Lines read the
     /// dash table, which only the window writes (its first frame, and the
     /// first after a loss: both full redraws); no kind samples a texture
-    /// yet. A kind that comes to sample a texture or the dash table names
-    /// its runs' damage for such a write, or a texture write takes full
-    /// damage.
+    /// yet. Glyphs read the glyph heap through the slot table: a raster
+    /// goes into a block no entry names yet, so it changes no pixel, and a
+    /// window that writes its slot table damages everything. A kind that
+    /// comes to sample a texture or the dash table names its runs' damage
+    /// for such a write, or a texture write takes full damage.
     pub(crate) const SAMPLES_TEXTURES: bool = false;
 
     /// The pipeline that draws the kind in `slot` of [`DRAWN`], through the
@@ -326,6 +337,7 @@ impl Kinds {
         let kind = match DRAWN[slot] {
             KindId::Quad => &self.quad,
             KindId::Line => &self.line,
+            KindId::Glyph => &self.glyph,
             kind => unreachable!("{kind:?} is not drawn"),
         };
         if ordered { &kind.ordered } else { &kind.direct }
@@ -337,30 +349,33 @@ mod tests {
     use super::{BUFFER_BINDINGS, STORAGE_BINDINGS, unmet_requirement};
 
     #[test]
-    fn the_bind_group_binds_six_storage_buffers_and_seven_in_all() {
+    fn the_bind_group_binds_nine_storage_buffers_and_ten_in_all() {
         assert_eq!(
-            STORAGE_BINDINGS, 6,
-            "rows, palette, quads, lines, dashes and the order ring; the globals are a uniform"
+            STORAGE_BINDINGS, 9,
+            "rows, palette, quads, lines, dashes, glyphs, the slot table, the order ring and \
+             the glyph heap; the globals are a uniform"
         );
         assert_eq!(
-            BUFFER_BINDINGS, 7,
-            "the six storage buffers and the globals"
+            BUFFER_BINDINGS, 10,
+            "the nine storage buffers and the globals"
         );
     }
 
     #[test]
     fn an_adapter_is_refused_without_vertex_storage_or_enough_storage_bindings() {
         let all = wgpu::DownlevelFlags::all();
+        // The device asks for the adapter's own limits, not wgpu's
+        // defaults: the defaults' 8 storage buffers a stage are one short.
         let limits = |offered| wgpu::Limits {
             max_storage_buffers_per_shader_stage: offered,
             ..wgpu::Limits::default()
         };
         assert_eq!(unmet_requirement(all, &limits(STORAGE_BINDINGS)), None);
-        assert_eq!(unmet_requirement(all, &wgpu::Limits::default()), None);
+        assert!(unmet_requirement(all, &wgpu::Limits::default()).is_some());
         let short = unmet_requirement(all, &limits(STORAGE_BINDINGS - 1))
             .expect("one storage binding short is refused");
         assert!(
-            short.contains("allows 5 storage buffers") && short.contains("binds 6"),
+            short.contains("allows 8 storage buffers") && short.contains("binds 9"),
             "{short}"
         );
         let flat = unmet_requirement(
@@ -371,13 +386,13 @@ mod tests {
         assert!(flat.contains("vertex shaders"), "{flat}");
         let buffers = |offered| wgpu::Limits {
             max_buffers_and_acceleration_structures_per_shader_stage: offered,
-            ..wgpu::Limits::default()
+            ..limits(STORAGE_BINDINGS)
         };
         assert_eq!(unmet_requirement(all, &buffers(BUFFER_BINDINGS)), None);
         let few = unmet_requirement(all, &buffers(BUFFER_BINDINGS - 1))
             .expect("one buffer short in all is refused");
         assert!(
-            few.contains("allows 6 buffers") && few.contains("binds 7"),
+            few.contains("allows 9 buffers") && few.contains("binds 10"),
             "{few}"
         );
     }

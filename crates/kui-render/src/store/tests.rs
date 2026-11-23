@@ -351,7 +351,7 @@ fn a_full_kind_grows_and_keeps_its_blocks() {
 #[test]
 fn a_full_transient_region_grows_up_to_the_limit() {
     let mut store = Store::new(StoreConfig {
-        max_records: [200, 200],
+        max_records: [200; DRAWN.len()],
         ..config(64, 0)
     });
     let mut delta = FrameDelta::new();

@@ -8,8 +8,8 @@ use std::sync::{Arc, OnceLock};
 use image::RgbaImage;
 use kui_oracle::{Item, OracleFrame, OracleReport, OracleTolerance, Scene};
 use kui_records::{
-    DashEntry, DeltaFlags, FrameDelta, Layer, LineRec, PaletteEntry, PropId, QuadRec, RowIndex,
-    RowKind, RowLocal, RowResolved, SegmentHeader, SegmentId,
+    AA_PAD_PX, DashEntry, DeltaFlags, FrameDelta, Layer, LineRec, PaletteEntry, PropId, QuadRec,
+    RowIndex, RowKind, RowLocal, RowResolved, SegmentHeader, SegmentId,
 };
 use kui_render::{
     ApplyReport, DeviceOptions, DeviceShared, RetainedTarget, WindowConfig, WindowRenderer,
@@ -303,6 +303,21 @@ impl OracleScene {
                         quads.clear();
                     }
                     lines.push(*line);
+                }
+                Item::Glyph(glyph) => {
+                    // A glyph is its own run, its bounds the whole plane:
+                    // the scenes here know no raster's size.
+                    if !quads.is_empty() {
+                        segment.push(&quads);
+                        quads.clear();
+                    }
+                    if !lines.is_empty() {
+                        segment.push(&lines);
+                        lines.clear();
+                    }
+                    segment
+                        .push_with_bounds(&[*glyph], [-1.0e5, -1.0e5, 1.0e5, 1.0e5], AA_PAD_PX)
+                        .expect("one record");
                 }
             }
         }

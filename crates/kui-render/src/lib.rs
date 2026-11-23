@@ -19,6 +19,9 @@
 //!   different kind overlaps, and draws each (layer, kind) list through the
 //!   order ring with one `vs_ordered` draw: draws do not grow with segments
 //!   ([`EncodeStats`]).
+//! - **Glyphs** draw coverage rasters from one heap the device's windows
+//!   share, each window naming them through its own slot table, assigned
+//!   in its deltas ([`GlyphStats`], [`AtlasStats`]).
 //! - **Allocations** are split by [`regions`]: the renderer's own per steady
 //!   frame are zero; wgpu's are counted apart.
 //! - **`unsafe`** is denied crate-wide; only the mapped-upload module
@@ -30,6 +33,7 @@
 
 #![deny(unsafe_code)]
 
+mod atlas;
 mod bounds_tree;
 mod composite;
 mod device;
@@ -41,6 +45,10 @@ mod store;
 mod upload;
 mod window;
 
+pub use atlas::{
+    AtlasStats, DEFAULT_HEAP_BYTES as DEFAULT_GLYPH_HEAP_BYTES, GlyphRaster, GlyphStats,
+    GlyphUnplaced,
+};
 pub use device::{DeviceOptions, DeviceShared, LockWaits, NoAdapter, upload_from_env};
 pub use encode::{DIRECT_MIN, DamageStats, EncodeMode, EncodeStats};
 pub use store::StoreStats;

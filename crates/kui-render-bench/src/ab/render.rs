@@ -13,7 +13,9 @@
 //! changed since the last picture) where the others use `render_full`,
 //! and the list recolouring one row on screen a frame with `render`, whose
 //! every frame is drawn in its damaged rects (the grid ticks' mostly are
-//! not: their 100 scattered rewrites cover most of the target).
+//! not: their 100 scattered rewrites cover most of the target); then the
+//! 2,000 glyph labels ticking (200 labels rewritten a frame), on the root
+//! row and on a turned one.
 //!
 //! The grid workloads moved here from kui-ab with their names, frame counts
 //! and readings, so they outlive the old core. The host's and the state
@@ -27,6 +29,7 @@ use super::measure::{Mark, Tally};
 use super::{Tool, cells, host};
 use crate::acceptance::{Drawn, SceneRun};
 use crate::scenes::MakeGrid;
+use crate::scenes::glyphs::{GlyphLabels, GlyphStyle};
 use crate::scenes::lines::LineGrid;
 use crate::scenes::list::{ListScene, ListSize, ListStyle};
 use crate::scenes::quads::{GridSize, Phase, QuadGrid, QuadStyle};
@@ -38,7 +41,7 @@ const FRAMES: u64 = 240;
 
 /// The workloads: a name, its scene, the phase each frame runs, and how
 /// its frames are drawn (`render_full`, or `render`).
-const RUNS: [(&str, MakeGrid, Phase, Drawn); 11] = [
+const RUNS: [(&str, MakeGrid, Phase, Drawn); 13] = [
     (
         "render/rrect_tick",
         || Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded)),
@@ -104,6 +107,18 @@ const RUNS: [(&str, MakeGrid, Phase, Drawn); 11] = [
         || Box::new(ListScene::new(ListSize::Rows2k)),
         Phase::TickRow,
         Drawn::InRects,
+    ),
+    (
+        "render/glyphs_tick",
+        || Box::new(GlyphLabels::new(GlyphStyle::Glyphs)),
+        Phase::Tick,
+        Drawn::Whole,
+    ),
+    (
+        "render/glyphs_turned_tick",
+        || Box::new(GlyphLabels::new(GlyphStyle::TurnedGlyphs)),
+        Phase::Tick,
+        Drawn::Whole,
     ),
 ];
 
@@ -239,7 +254,9 @@ mod tests {
                 "render/list_flush_2k_resize",
                 "render/rrect_damaged_tick",
                 "render/lines_damaged_tick",
-                "render/list_2k_damaged_row"
+                "render/list_2k_damaged_row",
+                "render/glyphs_tick",
+                "render/glyphs_turned_tick"
             ]
         );
         assert!(TOOL.advisory.is_empty());
