@@ -755,7 +755,10 @@ fn a_capture_by_a_row_ends_the_scroll_its_list_took() {
     let log = w.send(&[down(50.0, 25.0)]);
     assert_eq!(
         Win::only(&log, "wheel"),
-        ["row wheel 0 at 50 25 Cancelled", "list wheel 0 at 50 25 Cancelled"]
+        [
+            "row wheel 0 at 50 25 Cancelled",
+            "list wheel 0 at 50 25 Cancelled"
+        ]
     );
     assert!(w.send(&[scroll(1.0, WheelPhase::Changed)]).is_empty());
 }
