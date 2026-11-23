@@ -40,8 +40,8 @@ impl TextCounters {
     }
 }
 
-/// Count one shape request on the calling thread. `TextBuffer::new` calls
-/// it; nothing else shapes.
+/// Count one shape request on the calling thread. `TextBuffer::with_flags`
+/// calls it (and `TextBuffer::new` through it); nothing else shapes.
 pub(crate) fn note_shape() {
     SHAPE_INVOCATIONS.with(|count| count.set(count.get() + 1));
 }
