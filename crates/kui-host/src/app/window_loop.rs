@@ -765,10 +765,6 @@ where
                 let timestamp = signal.timestamp();
                 self.input(timestamp.instant, timestamp.received, true);
             }
-            WindowEvent::PointerGesture(gesture) => {
-                let timestamp = gesture.timestamp();
-                self.input(timestamp.instant, timestamp.received, true);
-            }
             WindowEvent::WheelSequence(sequence) => {
                 let timestamp = sequence.timestamp();
                 self.input(timestamp.instant, timestamp.received, true);

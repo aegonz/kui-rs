@@ -461,7 +461,6 @@ pub const MOMENTUM_PHASE_HANDOFF_WINDOW: std::time::Duration = std::time::Durati
 /// | `RedrawRequested` | Window needs redraw | Low |
 /// | `Input` | Positional, button, keyboard, IME, and lifecycle input | High |
 /// | `PointerSignal` | Stateless wheel / precision-scroll sample | High |
-/// | `PointerGesture` | Stateful pan/zoom lifecycle | High |
 /// | `WheelSequence` | Ordered host wheel provenance and OS momentum | High |
 #[derive(Debug, Clone)]
 pub enum WindowEvent {
@@ -516,9 +515,6 @@ pub enum WindowEvent {
 
     /// Stateless pointer-signal sample (wheel / precision scroll).
     PointerSignal(PointerSignalEvent),
-
-    /// Stateful pointer-gesture event (trackpad pan/zoom lifecycle).
-    PointerGesture(PointerGestureEvent),
 
     /// Host-only direct-wheel/OS-momentum provenance envelope.
     ///
@@ -595,7 +591,6 @@ fn window_event_coalesce_key(event: &WindowEvent) -> Option<QueueCoalesceKey> {
         WindowEvent::FrameIntervalChanged { .. } => Some(QueueCoalesceKey::FrameInterval),
         WindowEvent::Input(_)
         | WindowEvent::PointerSignal(_)
-        | WindowEvent::PointerGesture(_)
         | WindowEvent::WheelSequence(_)
         | WindowEvent::Occluded { .. }
         | WindowEvent::DisplayChanged { .. }

@@ -210,7 +210,6 @@ fn panned(gesture: &PointerGestureEvent) -> Option<Input> {
 fn wheel(event: &WindowEvent) -> Option<Input> {
     let (signal, phase) = match event {
         WindowEvent::PointerSignal(signal) => (signal, WheelPhase::None),
-        WindowEvent::PointerGesture(gesture) => return panned(gesture),
         WindowEvent::WheelSequence(sequence) => match &sequence.kind {
             WheelSequenceKind::Direct(gesture) => return panned(gesture),
             WheelSequenceKind::Momentum(momentum) => {
@@ -569,9 +568,7 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
                     self.dispatch(now);
                 }
             }
-            WindowEvent::PointerSignal(_)
-            | WindowEvent::PointerGesture(_)
-            | WindowEvent::WheelSequence(_) => {
+            WindowEvent::PointerSignal(_) | WindowEvent::WheelSequence(_) => {
                 if let Some(input) = wheel(event) {
                     if let WindowEvent::WheelSequence(sequence) = event {
                         self.follow(sequence.id, input);
