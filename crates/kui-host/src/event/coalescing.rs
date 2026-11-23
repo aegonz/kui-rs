@@ -106,7 +106,6 @@ fn coalesce_key(event: &WindowEvent) -> Option<CoalesceKey> {
         WindowEvent::FrameIntervalChanged { .. } => Some(CoalesceKey::FrameInterval),
         WindowEvent::Input(_)
         | WindowEvent::PointerSignal(_)
-        | WindowEvent::PointerGesture(_)
         | WindowEvent::WheelSequence(_)
         | WindowEvent::Occluded { .. }
         | WindowEvent::DisplayChanged { .. }
