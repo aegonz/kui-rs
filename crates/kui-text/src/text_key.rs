@@ -407,9 +407,10 @@ mod tests {
             );
         }
         assert_ne!(key("hellp", &base, None), key("hello", &base, None));
-        // F-305: one device size and width at two scales. 20 px at 1x is
+        // F-305: one device size and width at four scales. 20 px at 1x is
         // hinted and 10 px at 2x is not, so they are two keys; 16 px at
-        // 1.25x is hinted too, so it is 20 px at 1x's key.
+        // 1.25x and 40 px at 0.5x are hinted too (the device size, not the
+        // style's, decides), so they are 20 px at 1x's key.
         let hinted = TextKey::scaled_px("hello", &base.font_size(20.0), Some(100), 1.0);
         let unhinted = TextKey::scaled_px("hello", &base.font_size(10.0), Some(100), 2.0);
         assert_ne!(unhinted, hinted);
@@ -420,6 +421,8 @@ mod tests {
         );
         let also_hinted = TextKey::scaled_px("hello", &base.font_size(16.0), Some(100), 1.25);
         assert_eq!(also_hinted, hinted);
+        let half = TextKey::scaled_px("hello", &base.font_size(40.0), Some(100), 0.5);
+        assert_eq!(half, hinted, "40 px at 0.5x is 20 device px, hinted");
         let painted = base
             .color(Color::RED)
             .underline()
