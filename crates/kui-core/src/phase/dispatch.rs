@@ -1072,6 +1072,7 @@ impl Phases {
                     repeat,
                     modifiers,
                     text,
+                    command: None,
                 };
                 let handled = self.key(&event, stamp, now);
                 let back = modifiers == Modifiers::SHIFT;

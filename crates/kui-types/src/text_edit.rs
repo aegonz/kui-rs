@@ -1,0 +1,130 @@
+//! Text editing's plain vocabulary.
+//!
+//! A key's editing command ([`TextCommand`]) and the ranges that the
+//! host's text system speaks in ([`Utf16Range`], [`MarkedClause`]). The
+//! core's key event carries the command, kui-text's edit buffer applies it,
+//! and later the host's text-input client sends it. That is why the types
+//! live here, where all three can name them.
+
+/// Which way a move or a delete goes.
+///
+/// `Backward` and `Forward` follow the text's order. `Left` and `Right`
+/// follow the screen: in right-to-left text, `Left` goes forward. AppKit's
+/// selectors name both kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EditDirection {
+    /// Toward the text's start.
+    Backward,
+    /// Toward the text's end.
+    Forward,
+    /// Toward the screen's left.
+    Left,
+    /// Toward the screen's right.
+    Right,
+}
+
+impl EditDirection {
+    /// Whether it goes toward the screen's left or right, not by the
+    /// text's order.
+    pub const fn is_visual(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+}
+
+/// How far a move or a delete goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EditUnit {
+    /// One user-perceived character: an extended grapheme cluster.
+    Grapheme,
+    /// To the next word's edge, skipping spaces and punctuation on the
+    /// way, as Option-Arrow does on macOS.
+    Word,
+    /// To the line's end.
+    Line,
+    /// To the paragraph's end.
+    Paragraph,
+    /// To the text's end.
+    Document,
+}
+
+/// What an editing key asks of a text field.
+///
+/// A move with `extend` moves the selection's head and keeps its anchor
+/// (Shift held). A delete removes the selection if there is one, else the
+/// text from the caret to the unit's edge. New commands may be added, so a
+/// match outside this crate needs a wildcard arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TextCommand {
+    /// Move the caret, or the selection's head.
+    Move {
+        /// Which way.
+        dir: EditDirection,
+        /// How far.
+        unit: EditUnit,
+        /// Keep the anchor and extend the selection.
+        extend: bool,
+    },
+    /// Delete the selection, or from the caret to the unit's edge.
+    Delete {
+        /// Which way.
+        dir: EditDirection,
+        /// How far.
+        unit: EditUnit,
+    },
+    /// Select the whole text.
+    SelectAll,
+}
+
+/// A range of UTF-16 code units, the unit AppKit's text system counts in.
+///
+/// `start` is at or before `end`. AppKit's "not found" is not a range: a
+/// field that may have none takes an `Option<Utf16Range>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Utf16Range {
+    /// The first unit.
+    pub start: u32,
+    /// One past the last unit.
+    pub end: u32,
+}
+
+impl Utf16Range {
+    /// The range from `start` to `end`, swapped when they come the other
+    /// way round.
+    pub const fn new(start: u32, end: u32) -> Self {
+        if start <= end {
+            Self { start, end }
+        } else {
+            Self {
+                start: end,
+                end: start,
+            }
+        }
+    }
+
+    /// The empty range at `at`.
+    pub const fn empty(at: u32) -> Self {
+        Self { start: at, end: at }
+    }
+
+    /// How many units it covers.
+    pub const fn len(self) -> u32 {
+        self.end - self.start
+    }
+
+    /// Whether it covers none.
+    pub const fn is_empty(self) -> bool {
+        self.start == self.end
+    }
+}
+
+/// One clause of marked text: its range within the marked string, and
+/// whether it is the clause the input method has selected, which is
+/// underlined thick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct MarkedClause {
+    /// Its units, counted from the marked string's start.
+    pub range: Utf16Range,
+    /// The input method's selected clause.
+    pub selected: bool,
+}

@@ -23,6 +23,7 @@
 mod buffer_cache;
 mod builder;
 mod counters;
+pub mod edit;
 mod engine;
 mod face_table;
 mod family;

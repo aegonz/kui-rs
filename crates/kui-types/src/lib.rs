@@ -5,18 +5,22 @@
 //! alignment) and `Color` with its colour-space arithmetic, all values
 //! with no behaviour beyond their own arithmetic, plus `FramePath`, the
 //! thread mark that says which half of a frame the calling thread runs and
-//! that the cold-path counters read, and the subpixel rule a glyph's raster
-//! key and its draw share ([`subpixel_split`]). Layout policy is the core's
-//! (`kui-core`), not this crate's. It never depends on another KUI crate,
-//! winit or wgpu; kui-core's `tests/dependency_gate.rs` checks that and
-//! holds its direct dependencies to a reviewed list.
+//! that the cold-path counters read, the subpixel rule a glyph's raster
+//! key and its draw share ([`subpixel_split`]), and text editing's
+//! vocabulary: an editing key's command and the UTF-16 ranges the host's
+//! text system counts in. Layout policy is the core's (`kui-core`), not
+//! this crate's. It never depends on another KUI crate, winit or wgpu;
+//! kui-core's `tests/dependency_gate.rs` checks that and holds its direct
+//! dependencies to a reviewed list.
 
 mod color;
 mod frame_path;
 mod geometry;
 mod subpixel;
+mod text_edit;
 
 pub use color::{Color, srgb_to_linear};
 pub use frame_path::{FramePath, FramePathScope};
 pub use geometry::{Align, Align2, CornerRadii, EdgeInsets, Point, Rect, Size};
 pub use subpixel::{SUBPIXEL_BINS, subpixel_split};
+pub use text_edit::{EditDirection, EditUnit, MarkedClause, TextCommand, Utf16Range};
