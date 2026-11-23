@@ -1181,6 +1181,7 @@ dependencies = [
 name = "kui-app"
 version = "0.32.1"
 dependencies = [
+ "block2 0.6.2",
  "image",
  "kui-app",
  "kui-core",
@@ -1192,6 +1193,9 @@ dependencies = [
  "kui-render",
  "kui-text",
  "kui-types",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "pollster",
  "tracing",
  "wgpu",

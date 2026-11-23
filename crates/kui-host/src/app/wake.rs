@@ -192,6 +192,10 @@ pub struct WakeSlot {
     link_quiet: AtomicBool,
     /// The last deadline to come due, as one offset from `origin`.
     deadline: SeqWords<1>,
+    /// The waits that returned: each one a wake of the window's loop
+    /// (`metrics`).
+    #[cfg(feature = "metrics")]
+    wakes: std::sync::atomic::AtomicU64,
     /// Signals that set a new bit (each unparks the waiter), for tests.
     #[cfg(test)]
     notifies: std::sync::atomic::AtomicUsize,
@@ -221,6 +225,8 @@ impl WakeSlot {
             link: SeqWords::new(),
             link_quiet: AtomicBool::new(false),
             deadline: SeqWords::new(),
+            #[cfg(feature = "metrics")]
+            wakes: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             notifies: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -254,8 +260,20 @@ impl WakeSlot {
     /// A park token left by a signal that found the thread running is
     /// absorbed: `wait` re-checks the bits after every unpark and returns
     /// only when a reason is pending, so the loop runs no empty iteration.
+    /// With `metrics`, each return is counted ([`Self::wakes`]): one
+    /// relaxed add on the UI thread.
     pub fn wait(&self) {
         self.reasons.wait();
+        #[cfg(feature = "metrics")]
+        self.wakes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The waits that have returned so far: the window loop's wakes, each
+    /// a round of its loop that a reason began (`metrics`). Readable from
+    /// any thread.
+    #[cfg(feature = "metrics")]
+    pub fn wakes(&self) -> u64 {
+        self.wakes.load(Ordering::Relaxed)
     }
 
     /// [`Self::wait`], giving up after `timeout`. Whether a reason is
@@ -726,6 +744,27 @@ mod tests {
         assert!(again.contains(WakeReason::SHUTDOWN), "SHUTDOWN stays set");
         assert!(!again.contains(WakeReason::EVENT), "EVENT was taken");
         assert!(wake.take().is_empty());
+    }
+
+    /// With `metrics`, each `wait` that returns counts one wake: one
+    /// with a reason already pending, and one parked until a signal.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn each_wait_that_returns_counts_one_wake() {
+        let wake = WakeSlot::new();
+        assert_eq!(wake.wakes(), 0);
+        wake.signal(WakeReason::PAINT);
+        wake.wait();
+        assert_eq!(wake.wakes(), 1);
+        assert!(wake.take().contains(WakeReason::PAINT));
+        let signaller = Arc::clone(&wake);
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            signaller.signal(WakeReason::LAYOUT);
+        });
+        wake.wait();
+        thread.join().expect("the signaller");
+        assert_eq!(wake.wakes(), 2);
     }
 
     #[test]
