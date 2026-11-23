@@ -738,9 +738,12 @@ fn a_re_break_at_an_unchanged_size_repaints_the_new_lines() {
         let seen = rig.seen(0);
         (seen.measures, seen.paints, seen.width)
     };
-    assert_eq!(counts, (2, 2, Some(wide)), "painted again at {wide}");
+    assert_eq!((counts.0, counts.1), (2, 2), "painted again at {wide}");
+    // What Paint draws: the shape at the width it was given, which is
+    // Measure's (a hit), with the new lines.
     let shapes = rig.shapes();
-    let (_, drawn) = lines(&mut rig, style, wide);
+    let paint = counts.2.expect("a measured label");
+    let (_, drawn) = lines(&mut rig, style, paint);
     assert_eq!(rig.shapes(), shapes, "paint's shape is Measure's");
     assert_eq!(drawn, after, "the new lines are drawn");
     assert_ne!(drawn, before);

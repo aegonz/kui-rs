@@ -65,7 +65,10 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          core/rows_1k_none\ncore/rows_1k_1pct\ncore/rows_1k_all\ncore/rows_4k_none\n\
          core/rows_4k_1pct\ncore/rows_4k_all\n\
          core/layout_leaf_1k\ncore/layout_resize_1k\ncore/layout_grid_auto_1k\n\
-         core/layout_text_1k\ncore/layout_text_resize_1k\n\
+         core/layout_text_1k\n\
+         core/layout_text_resize_1k (advisory: its ten shapes a frame are about 90 % of it, and \
+         allocate; core/layout_text_resize_seen_1k gates kui-core's share)\n\
+         core/layout_text_resize_seen_1k\n\
          core/pointer_1k\ncore/hit_100k\ncore/hit_100k_append\ncore/hit_10k_move\n\
          core/reconcile_10k_equal\ncore/reconcile_10k_one\ncore/reconcile_10k_move\n\
          core/reconcile_10k_move_down\n\

@@ -80,15 +80,17 @@
 //!   model nodes: the projection and the lists leave them out, the unmount
 //!   report counts them without keys, and the node count counts them. [`Op::Viewport`] resizes
 //!   the window and changes its scale;
-//! - text (F-211c): a node of kind 1, 2 or 3 mod 8 below a root is a text
-//!   leaf. Below its children it shows `Words` of its kind and its
-//!   Measure reads' sum (none, or 5 to 23 words), in one of three styles
-//!   by its kind: wrapping, one line cut by an ellipsis, or two lines
-//!   tracked tighter, which can break otherwise at an unchanged size. The
+//! - text (F-211c): a node of kind 1, 2, 3, 9, 10 or 11 below a root is a
+//!   text leaf. Below its children it shows `Words` of its kind and its
+//!   Measure reads' sum (none, or 5 to 23 words, a hard newline among them
+//!   at times), in one of three styles by its kind: wrapping, one line cut
+//!   by an ellipsis, or two lines tracked tighter, which can break
+//!   otherwise at an unchanged size. The
 //!   live leaf measures it through the window's engine
 //!   (`MeasureCx::text_args`), the model through an engine of its own
 //!   (`ModelText`), at the node's max width in whole device pixels, so the
-//!   `Layout` check holds every text leaf's rect, and the sidebar's A5
+//!   `Layout` check holds every text leaf's rect, and the width its last
+//!   Paint would draw at (`PaintCx::text_width_px`); the sidebar's A5
 //!   widths run with wrapping labels beside them.
 //!
 //! The model lays out by one set of rules in two ways. From scratch,
@@ -174,7 +176,10 @@
 //!
 //! No planted bug is held to trip `RowsDisjoint`, `Refused`, `Frames` or
 //! `Demand` yet. The table's largest reserve and its retired
-//! ids and rows are not compared.
+//! ids and rows are not compared. Text the oracle does not reach, which
+//! kui-core's `tests/text_measure.rs` holds: an engine rebuild
+//! (`Phases::relayout_all`), scale 1.75, a node unmeasured and committed
+//! again in one frame, and baselines (no row aligns them).
 //!
 //! **Growing it.** A new op kind is a variant of [`Op`], a draw function
 //! and a line in the draw table; the model applies it as a verb
@@ -195,7 +200,7 @@ use std::sync::{Arc, OnceLock};
 use kui_core::cells::{CellId, Changes, Latest, LatestTx, Local, Shared, SharedTx};
 use kui_core::inbox::{Budget, Inbox, InboxTx, Overflow};
 use kui_core::input::Point;
-use kui_core::layout::{Constraints, Cross, Fit, Main, Size, fit, snap, snap_size, text_px};
+use kui_core::layout::{Constraints, Cross, Fit, Main, Size, fit, snap, snap_size};
 use kui_core::node::{
     LaneBits, MountSpec, NodeFlags, NodeId, NodeKind, NodeTable, RecordReserve, ReserveTotals,
     Unmounted,
@@ -357,8 +362,11 @@ const SCREENS: [Screen; 5] = [
 /// (283.5 device pixels at scale 1.5, so 189.33 on the grid), and others.
 pub const SIDEBARS: [u16; 5] = [0, 120, 180, 189, 240];
 
-/// The text leaves' wrapping style, as an index into [`text_styles`].
+/// The text leaves' styles, as indexes into [`text_styles`]: wrapping,
+/// cut to one line, and two lines tracked tighter.
 const WRAP: usize = 0;
+const CUT: usize = 1;
+const TRACK: usize = 2;
 
 /// The text leaves' styles ([`rules::text`]), in their declared order:
 /// wrapping; one line cut by an ellipsis; at most two lines tracked
@@ -386,8 +394,9 @@ fn oracle_text() -> &'static (TextConfig, [StyleId; 3]) {
 }
 
 /// A text leaf's text, from its kind and its Measure reads' sum (a leaf
-/// with no reads still shows text): none, or 5 to 23 words, so it is
-/// sometimes empty, and at the oracle's widths it mostly wraps or is cut.
+/// with no reads still shows text): none, or 5 to 23 words, a hard
+/// newline among them at times, so it is sometimes empty, and at the
+/// oracle's widths it mostly wraps or is cut.
 struct Words {
     kind: u16,
     sum: u64,
@@ -395,8 +404,8 @@ struct Words {
 
 impl fmt::Display for Words {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        const WORDS: [&str; 8] = [
-            "fill", "spread", "ladder", "bid", "resting", "depth", "queue", "touch",
+        const WORDS: [&str; 9] = [
+            "fill", "spread", "ladder", "bid", "resting", "depth", "queue", "touch", "\n",
         ];
         let seed = self.sum.wrapping_add(u64::from(self.kind));
         let count = match seed % 8 {
@@ -407,7 +416,7 @@ impl fmt::Display for Words {
             if at > 0 {
                 f.write_str(" ")?;
             }
-            f.write_str(WORDS[(seed.wrapping_add(at * 3) % 8) as usize])?;
+            f.write_str(WORDS[(seed.wrapping_add(at * 3) % 9) as usize])?;
         }
         Ok(())
     }
@@ -421,9 +430,9 @@ struct ModelText(RefCell<TextEngine>);
 
 impl ModelText {
     /// `text` in the style at `style` ([`text_styles`]) under `c` at
-    /// `scale`: the shape at `c`'s max width in whole device pixels
-    /// ([`text_px`]), over the scale; empty text is one line of the style
-    /// high, and no width.
+    /// `scale`: the shape at `c`'s max width in whole device pixels (no
+    /// width when it is unbounded), over the scale; empty text is one line
+    /// of the style high, and no width.
     fn size(&self, text: &str, style: usize, c: Constraints, scale: f32) -> Size {
         let id = oracle_text().1[style];
         let mut engine = self.0.borrow_mut();
@@ -431,11 +440,21 @@ impl ModelText {
             let line = engine.line_box(id, scale).expect("a declared style");
             return Size::new(0.0, line.height / scale);
         }
-        let shape = engine
-            .shape(text, id, text_px(c.max.width, scale), scale)
-            .expect("a declared style");
+        let px = Self::px(c.max.width, scale);
+        let shape = engine.shape(text, id, px, scale).expect("a declared style");
         let size = shape.size();
         Size::new(size.width / scale, size.height / scale)
+    }
+
+    /// A max width's whole device pixels at `scale`, `None` when it is
+    /// unbounded. The model's widths are on the grid (its constraints are
+    /// snapped), so their pixels are whole: restated here, apart from
+    /// kui-core's `text_px`.
+    fn px(width: f32, scale: f32) -> Option<u32> {
+        width.is_finite().then(|| {
+            debug_assert_eq!(snap(width, scale), width, "a width on the grid");
+            pixels(width, scale) as u32
+        })
     }
 
     /// Whether `text` in the style at `style` under `c` at `scale` takes
@@ -642,14 +661,20 @@ mod rules {
     }
 
     /// The style a node of `kind` below a root shows its text in, as an
-    /// index into [`super::text_styles`], or none: kinds 1, 2 and 3 mod 8
-    /// show text, each style under two of [`inner`]'s constraints (kinds 1
-    /// and 11 cut, 2 and 9 tracked, 3 and 10 wrapping). The text is
-    /// [`super::Words`] of the kind and the Measure reads' sum, measured
-    /// under the node's constraints and stacked below its children.
+    /// index into [`super::text_styles`], or none: kinds 1, 2, 3, 9, 10
+    /// and 11 show text, each style where its effect reaches the rect.
+    /// Wrapping on 1 and 3, both flex children of a root (so the width a
+    /// sidebar leaves sets their lines), and 1 any height in a column; the
+    /// cut on 10, loose in a column (a narrower width shows the cut), and
+    /// 11; the tracked two lines on 2, loose in a column, and 9, any
+    /// height. The text is [`super::Words`] of the kind and the Measure
+    /// reads' sum, measured under the node's constraints and stacked below
+    /// its children.
     pub(super) const fn text(kind: u16) -> Option<usize> {
-        match kind % 8 {
-            1..=3 => Some(((kind / 8 + kind % 8) % 3) as usize),
+        match kind {
+            1 | 3 => Some(super::WRAP),
+            10 | 11 => Some(super::CUT),
+            2 | 9 => Some(super::TRACK),
             _ => None,
         }
     }
@@ -1737,7 +1762,8 @@ pub struct Reference {
     items_unmounted: usize,
     /// The text leaves' engine.
     text: ModelText,
-    /// Paint runs of text leaves at an unchanged size, over the run.
+    /// Paint runs of text leaves at an unchanged size that nothing else
+    /// asked for, over the run.
     text_repaints: u64,
 }
 
@@ -2338,8 +2364,8 @@ impl Reference {
                 if let Id::Node(key) = id
                     && now.is_some()
                     && runner.repaint.contains(&key)
+                    && due.insert((key, PAINT))
                 {
-                    due.insert((key, PAINT));
                     self.text_repaints += 1;
                 }
                 continue;
@@ -2621,16 +2647,22 @@ impl Reference {
     }
 
     /// Whether the last frame laid out, with the sidebar 180 or 189 wide
-    /// (A5's), a wrapping label on more than one line beside a sidebar: in
-    /// a root with a measured sidebar, and not under one.
+    /// (A5's), a wrapping label on more than one line whose width the
+    /// sidebar sets: under a flex child of a root with a sidebar child
+    /// (the row splits what the sidebar leaves), not under a sidebar, and
+    /// not tight in height, so its lines show in its rect.
     fn wraps_beside_sidebar(&self) -> bool {
         if !matches!(self.values.sidebar, 180 | 189) {
             return false;
         }
-        // Each laid-out node's root, and whether a sidebar is above it.
-        let under = |key: Key| {
+        // A laid-out node's root's child above it (or itself), and whether
+        // a sidebar is above it.
+        let top = |key: Key| {
             let (mut at, mut sidebar) = (key, false);
             while let Some(parent) = self.node(at).parent {
+                if self.node(parent).parent.is_none() {
+                    return (at, sidebar);
+                }
                 sidebar |= self.node(at).reads_sidebar();
                 at = parent;
             }
@@ -2639,23 +2671,51 @@ impl Reference {
         let roots: BTreeSet<Key> = self
             .layout
             .keys()
-            .filter(|&&key| self.node(key).reads_sidebar())
-            .map(|&key| under(key).0)
+            .filter(|&&key| {
+                let node = self.node(key);
+                node.reads_sidebar() && node.parent.is_some_and(|p| self.node(p).parent.is_none())
+            })
+            .filter_map(|&key| self.node(key).parent)
             .collect();
         let scale = self.screen.scale();
         self.layout.iter().any(|(&key, laid)| {
             let node = self.node(key);
-            if node.text() != Some(WRAP) {
+            if node.text() != Some(WRAP) || laid.c.min.height >= laid.c.max.height {
                 return false;
             }
-            let (root, sidebar) = under(key);
+            let (child, sidebar) = top(key);
+            let child = self.node(child);
+            let flex = rules::DATA[usize::from(child.data)].flex > 0;
             let sum = sum(&node.reads[MEASURE as usize], &self.values, node.props);
             let kind = node.spec.kind.get();
-            roots.contains(&root)
+            child.parent.is_some_and(|root| roots.contains(&root))
+                && flex
                 && !sidebar
                 && self
                     .text
                     .wraps(&Words { kind, sum }.to_string(), WRAP, laid.c, scale)
+        })
+    }
+
+    /// Whether the last frame laid out a cut leaf cut in a rect it could
+    /// show in: not tight in width, and its shape narrower than its
+    /// unbounded one.
+    fn cuts_in_view(&self) -> bool {
+        let scale = self.screen.scale();
+        let free = Constraints::loose(Size::new(f32::INFINITY, f32::INFINITY));
+        self.layout.iter().any(|(&key, laid)| {
+            let node = self.node(key);
+            if node.text() != Some(CUT) || laid.c.min.width >= laid.c.max.width {
+                return false;
+            }
+            let sum = sum(&node.reads[MEASURE as usize], &self.values, node.props);
+            let text = Words {
+                kind: node.spec.kind.get(),
+                sum,
+            }
+            .to_string();
+            let cut = self.text.size(&text, CUT, laid.c, scale).width;
+            cut < self.text.size(&text, CUT, free, scale).width
         })
     }
 
@@ -3281,6 +3341,9 @@ struct Leaf {
     turn: std::cell::Cell<bool>,
     /// A virtual list's items, first among its children.
     items: Vec<NodeId>,
+    /// A text leaf's text width at its last Paint
+    /// (`PaintCx::text_width_px`), once it painted.
+    painted: Option<Option<u32>>,
 }
 
 impl Leaf {
@@ -3290,6 +3353,7 @@ impl Leaf {
             kind,
             root,
             items: Vec::new(),
+            painted: None,
             reads: [const { Vec::new() }; LANES],
             write: None,
             spin: 0,
@@ -3433,10 +3497,14 @@ impl Body for Leaf {
         }
     }
 
+    /// A text leaf keeps the width it would draw its text at.
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
         let sum = self.run(rd);
         if let Some(cell) = self.writes(PAINT) {
             cx.update(self.world, phase_write(cell, sum.wrapping_add(1)));
+        }
+        if !self.root && rules::text(self.kind).is_some() {
+            self.painted = Some(cx.text_width_px());
         }
     }
 
@@ -4339,6 +4407,14 @@ impl Live {
     }
 
     /// Each live node's rect, by key.
+    /// Each text leaf's text width at its last Paint, once it painted.
+    fn painted(&self) -> Vec<(Key, Option<u32>)> {
+        let phases = self.phases();
+        self.ids()
+            .filter_map(|(key, id)| Some((key, phases.body::<Leaf>(id)?.painted?)))
+            .collect()
+    }
+
     fn rects(&self) -> BTreeMap<Key, [f32; 4]> {
         let phases = self.phases();
         self.ids()
@@ -4524,13 +4600,18 @@ pub struct Summary {
     /// Memo input changes that left every memo over the input as it was
     /// (each recomputes equal: a backdate), and those that changed one.
     pub memo_inputs: [u64; 2],
-    /// Paint runs of text leaves at an unchanged size: text measured at a
-    /// new width.
+    /// Paint runs of text leaves at an unchanged size that only text
+    /// measured at a new width asked for.
     pub text_repaints: u64,
     /// Steps that ended with the sidebar 180 or 189 wide (A5's) and a
-    /// wrapping label beside a sidebar, in the same root and not under it,
-    /// on more than one line.
-    pub wrapped_beside: u64,
+    /// wrapping label beside it on more than one line: under a flex child
+    /// of a root that has a sidebar child, not under a sidebar, and not
+    /// tight in height; then those of them at scale 1.5 with 189 (283.5
+    /// device pixels).
+    pub wrapped_beside: [u64; 2],
+    /// Steps that ended with a cut leaf cut in a rect it could show in:
+    /// not tight in width, narrower than its unbounded shape.
+    pub cut_seen: u64,
 }
 
 impl Summary {
@@ -4792,7 +4873,11 @@ fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Fa
         summary.deferred += u64::from(!reference.deferred.is_empty());
         summary.spilled += u64::from(reference.events.iter().any(|queue| !queue.is_empty()));
         summary.spun += u64::from(!reference.spun.is_empty());
-        summary.wrapped_beside += u64::from(reference.wraps_beside_sidebar());
+        let wrapped = reference.wraps_beside_sidebar();
+        summary.wrapped_beside[0] += u64::from(wrapped);
+        summary.wrapped_beside[1] +=
+            u64::from(wrapped && reference.values.sidebar == 189 && reference.screen.halves == 3);
+        summary.cut_seen += u64::from(reference.cuts_in_view());
         check_seen(&mut reference, &seen, &ran, &removed, woke, &mut failures);
         let writes = seen.step.visits.edge_writes();
         let rewritten = live.phases().edge_fingerprint() != fingerprint;
@@ -4960,6 +5045,21 @@ fn check_step(
         failures.push((
             Check::Layout,
             format!("the window's root is {window:?}, the viewport {viewport:?}"),
+        ));
+    }
+    // A text leaf draws at the width its last commit measured at: a new
+    // width runs its Paint, so its last Paint saw the width it has now.
+    let scale = reference.screen.scale();
+    if let Some((key, px)) = live.painted().into_iter().find(|&(key, px)| {
+        let want = reference.layout.get(&key);
+        px != want.and_then(|laid| ModelText::px(laid.c.max.width, scale))
+    }) {
+        failures.push((
+            Check::Layout,
+            format!(
+                "text leaf {key} painted at {px:?} px, under {:?}",
+                reference.layout.get(&key).map(|laid| laid.c)
+            ),
         ));
     }
     if let Some((key, rect)) = live.rects().into_iter().find(|&(key, rect)| {

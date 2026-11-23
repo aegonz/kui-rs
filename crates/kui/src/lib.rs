@@ -89,6 +89,7 @@
 //! };
 //! let _: (MountSpec, At, Option<NodeId>, Option<Constraints>, Option<LaneBits>) =
 //!     (spec, At::End, None, None, None);
+//! let _: TextSize = TextSize::NONE;
 //!
 //! // The macro at the crate's root, and the crates whole.
 //! kui::state! { struct Unit { n: kui::core::cells::Local<u8> } }
@@ -136,10 +137,11 @@ pub mod prelude {
 /// What a widget writer names: a body, its lane contexts, the input it
 /// handles and the mount of its node.
 pub mod body {
-    // A node's code and the context of each lane it runs in.
+    // A node's code and the context of each lane it runs in, and the size
+    // Measure's text verbs report.
     pub use kui_core::phase::{
         Body, BuildCx, CursorCx, EventCx, MeasureCx, PaintCx, PlaceCx, PropsCx, Rd, SemanticsCx,
-        lane,
+        TextSize, lane,
     };
     // What its event and cursor hooks take and give back.
     pub use kui_core::input::{CursorIcon, Event, FocusCause, Handled};
