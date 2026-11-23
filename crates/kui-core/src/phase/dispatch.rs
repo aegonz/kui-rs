@@ -424,10 +424,18 @@ impl<'a> EventCx<'a> {
     /// The node's props: what its parent's reconcile bound it to
     /// ([`super::Kids::child`]), or `None` when a reconcile did not make
     /// the node or its props are not a `P`. The read is untracked, since
-    /// input runs in no lane: a rebind re-runs nothing for it, and the
-    /// handler sees the props bound when its input is delivered. The
-    /// reference outlives the context's borrow, so a handler can read its
-    /// props and then write through [`Self::update`].
+    /// input runs in no lane: a rebind re-runs nothing for it.
+    ///
+    /// They are the props of the last Build. A dispatch delivers its whole
+    /// batch of inputs with no Build between them, so a later input in the
+    /// batch sees the props from before an earlier one's writes: a second
+    /// click in one batch still sees a button enabled that the first
+    /// click's write disabled. A one-shot action checks the state it
+    /// writes, not the props alone.
+    ///
+    /// The reference has the context's lifetime, not this call's, so a
+    /// handler can read its props and then write through
+    /// [`Self::update`].
     pub fn props<P: 'static>(&self) -> Option<&'a P> {
         self.props?.downcast_ref()
     }
@@ -456,8 +464,23 @@ impl<'a> EventCx<'a> {
             focus: self.focus,
         };
         let out = handler(&mut cx);
-        self.ask = cx.ask;
-        self.focus = cx.focus;
+        // Every field named: one a handler can change comes back, and a
+        // new field must say whether it does.
+        let EventCx {
+            lease: _,
+            props: _,
+            node: _,
+            origin: _,
+            size: _,
+            stamp: _,
+            now: _,
+            down: _,
+            ask,
+            moving_focus: _,
+            focus,
+        } = cx;
+        self.ask = ask;
+        self.focus = focus;
         out
     }
 
