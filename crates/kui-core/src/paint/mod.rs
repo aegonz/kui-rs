@@ -698,6 +698,12 @@ impl Painter {
             || !self.origins.is_empty()
     }
 
+    /// The segments whose key edit waits for publish.
+    #[cfg(test)]
+    pub(crate) const fn keyed(&self) -> usize {
+        self.keys.len()
+    }
+
     /// Whether `id` holds records.
     pub(crate) fn has_records(&self, id: NodeId) -> bool {
         self.entry(id).is_some_and(|dir| dir.len > 0)
