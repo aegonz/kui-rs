@@ -3394,8 +3394,9 @@ mod tests {
             };
             frames(&mut controller, LEAD_WINDOW, 1);
             // Two frames a refresh earlier: the second moves the phase.
-            frames(&mut controller, 2, if moved { 0 } else { 1 });
-            let refreshes = if moved { 1 } else { 2 };
+            let earlier = u64::from(!moved);
+            frames(&mut controller, 2, earlier);
+            let refreshes = earlier + 1;
             let plan = controller
                 .schedule(Some(prediction(1_400 * US)), false, None)
                 .expect("a key");
@@ -3462,8 +3463,9 @@ mod tests {
     /// anchor to 500 - 900 = -400 us and stays there, and no frame is held.
     /// A 1.2 ms prediction over the same 0.9 ms median moves the floor
     /// nothing (it is the median's); when the G-time rises to 1.2 ms the
-    /// floor follows it down; when it falls back, the floor rises over E
-    /// and E stays: a step down never raises it.
+    /// floor follows it down; when the median falls back, the floor rises
+    /// over E and E stays, though frames still count (their 1.2 ms
+    /// prediction keeps them off the minimum): a step down never raises it.
     #[test]
     fn e_never_steps_below_the_call_minimum_less_the_recent_g_time() {
         let mut controller = ReserveController::new();
@@ -3472,23 +3474,27 @@ mod tests {
             .schedule(Some(prediction(900 * US)), false, None)
             .expect("a plan");
         controller.observe(&gpu_frame(0, first, 0, Some(900 * US), 0), Some(0));
-        let mut k = clean_gpu_frames(&mut controller, 1, 40 * FAST, 900 * US);
+        let k = clean_gpu_frames(&mut controller, 1, 40 * FAST, 900 * US);
         assert_eq!(controller.reserve_ns(), Some(-signed(400 * US)));
         assert_eq!(
             counts(&controller).frames_held,
             1,
             "the cold first frame only"
         );
-        let tail = GpuPrediction {
-            predicted_ns: 1_200 * US,
-            recent_median_ns: 900 * US,
+        // A 1.2 ms prediction over a 0.9 ms median.
+        let tail = |controller: &mut ReserveController, k: u64, n: u64| {
+            let tail = GpuPrediction {
+                predicted_ns: 1_200 * US,
+                recent_median_ns: 900 * US,
+            };
+            for i in 0..n {
+                let plan = controller.schedule(Some(tail), false, None).expect("a key");
+                let frame = gpu_frame(k + i, plan, 1_200 * US, Some(1_200 * US), 0);
+                assert_eq!(controller.observe(&frame, Some(0)), Landing::Clean);
+            }
+            k + n
         };
-        for _ in 0..10 * FAST {
-            let plan = controller.schedule(Some(tail), false, None).expect("a key");
-            let frame = gpu_frame(k, plan, 1_200 * US, Some(1_200 * US), 0);
-            assert_eq!(controller.observe(&frame, Some(0)), Landing::Clean);
-            k += 1;
-        }
+        let k = tail(&mut controller, k, 10 * FAST);
         assert_eq!(
             controller.reserve_ns(),
             Some(-signed(400 * US)),
@@ -3496,7 +3502,9 @@ mod tests {
         );
         let k = clean_gpu_frames(&mut controller, k, 10 * FAST, 1_200 * US);
         assert_eq!(controller.reserve_ns(), Some(-signed(700 * US)));
-        clean_gpu_frames(&mut controller, k, 10 * FAST, 900 * US);
+        let held = counts(&controller).frames_held;
+        tail(&mut controller, k, 10 * FAST);
+        assert_eq!(counts(&controller).frames_held, held, "they count");
         assert_eq!(
             controller.reserve_ns(),
             Some(-signed(700 * US)),
