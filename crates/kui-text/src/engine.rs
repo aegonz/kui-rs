@@ -941,7 +941,9 @@ mod tests {
     }
 
     /// The cache counts the shapes it drops to make room, and a dropped
-    /// shape is made again.
+    /// shape is made again. A shape put under a key the map holds already
+    /// (a hash collision of two texts, which a test cannot stage) replaces
+    /// it and is not counted; that branch is untested.
     #[test]
     fn evicted_shapes_are_counted_and_shaped_again() {
         let mut engine = TextEngine::new(&tuffy());

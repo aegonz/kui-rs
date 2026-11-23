@@ -610,6 +610,10 @@ pub enum TextStep {
     /// `core/layout_text_resize_1k`: the viewport one device pixel wider
     /// each frame, from 800 to 1823 and round again.
     Resize,
+    /// `core/layout_text_resize_seen_1k`: the viewport one of eight
+    /// widths a device pixel apart (800 to 807), by turns, so after eight
+    /// frames every width's shapes are cached.
+    ResizeSeen,
 }
 
 /// `core/layout_text_*`'s window and frame (F-211c).
@@ -624,14 +628,18 @@ pub enum TextStep {
 /// column runs nothing; warm, every shape is a cache hit.
 /// [`TextStep::Resize`] widens the viewport by a device pixel: the column
 /// commits every label under its new width, the one-line labels hit their
-/// unbounded shape, and each note is shaped at the new width. Then the
-/// frame runs Build to Props.
+/// unbounded shape, each note is shaped at the new width, and every label
+/// runs its Paint (a new width, at an unchanged size for the one-line
+/// labels). [`TextStep::ResizeSeen`] does the same over eight widths seen
+/// before, so every note's shape is a hit too: kui-core's share of the
+/// frame alone. Then the frame runs Build to Props.
 pub struct TextLoad {
     phases: Phases,
     delta: FrameDelta,
     step: TextStep,
     tick: StateId<Tick>,
     note: NodeId,
+    name: NodeId,
 }
 
 impl TextLoad {
@@ -653,7 +661,7 @@ impl TextLoad {
         let mut phases = Phases::new(config, || {}, ());
         phases.set_viewport(800, 600, 1.0);
         let spec = MountSpec::new(NodeKind::new(1));
-        let (tick, note) = {
+        let (tick, note, name) = {
             let mut lease = phases.lease();
             let tick = lease.insert_state(|cx| Tick {
                 cents: cx.local(10_000),
@@ -662,7 +670,7 @@ impl TextLoad {
             let column = lease
                 .mount(Some(root), At::End, spec, Flex::column())
                 .expect("a mount");
-            let mut note = None;
+            let (mut note, mut name) = (None, None);
             for index in 0..LABELS {
                 let (shows, style) = if index % NOTE_EVERY == NOTE_AT {
                     (Shows::Note, wrap)
@@ -679,11 +687,13 @@ impl TextLoad {
                 let label = lease
                     .mount(Some(column), At::End, spec, label)
                     .expect("a mount");
-                if matches!(shows, Shows::Note) {
-                    note.get_or_insert(label);
-                }
+                match shows {
+                    Shows::Note => note.get_or_insert(label),
+                    Shows::Name => name.get_or_insert(label),
+                    Shows::Price(_) => &label,
+                };
             }
-            (tick, note.expect("a note"))
+            (tick, note.expect("a note"), name.expect("a name"))
         };
         let mut load = Self {
             phases,
@@ -697,6 +707,7 @@ impl TextLoad {
             step,
             tick,
             note,
+            name,
         };
         load.frame(0);
         load
@@ -716,6 +727,10 @@ impl TextLoad {
                 let width = 800 + (k % 1_024) as u32;
                 self.phases.set_viewport(width, 600, 1.0);
             }
+            TextStep::ResizeSeen => {
+                let width = 800 + (k % 8) as u32;
+                self.phases.set_viewport(width, 600, 1.0);
+            }
         }
         self.phases.frame(false, &mut self.delta);
         self.delta.reset();
@@ -726,6 +741,12 @@ impl TextLoad {
     #[must_use]
     pub const fn phases(&self) -> &Phases {
         &self.phases
+    }
+
+    /// The first name label's height: one line (tests).
+    #[must_use]
+    pub fn line(&self) -> u64 {
+        self.phases.rect(self.name).map_or(0, |rect| rect[3] as u64)
     }
 
     /// The shapes the window's engine has made, and those its cache has
@@ -1246,20 +1267,50 @@ mod tests {
     }
 
     /// A resize frame commits every label under the new width: the column
-    /// and every label run, the one-line labels hit, and each note is
-    /// shaped once at the new width.
+    /// and every label run Measure, the one-line labels hit, each note is
+    /// shaped once at the new width, and the window's root (resized) and
+    /// every label run Paint, the one-line labels at an unchanged size (the
+    /// width latch). The note wraps at the widest width too.
     #[test]
     fn a_text_resize_frame_shapes_each_note_at_the_new_width() {
         let mut load = TextLoad::new(TextStep::Resize, fonts());
         let notes = (LABELS / NOTE_EVERY) as u64;
-        for k in 1..=4 {
+        for k in [1, 2, 3, 4, 1_023] {
             let (shapes, _) = load.shapes();
             let before = load.phases().visits();
-            assert!(load.frame(k) > 13, "frame {k}: the note wraps");
+            let note = load.frame(k);
+            assert!(note > load.line(), "frame {k}: the note wraps");
             let visits = load.phases().visits().since(before);
             assert_eq!(visits.lane(MEASURE), 2 + LABELS as u64, "frame {k}");
+            // The jump to the widest width re-breaks the notes, so the
+            // column resizes and paints too.
+            if k < 1_023 {
+                assert_eq!(visits.lane(PAINT), 1 + LABELS as u64, "frame {k}");
+            }
             assert_eq!(load.shapes(), (shapes + notes, 0), "frame {k}");
         }
+    }
+
+    /// Over widths seen before, a resize frame runs the same Measures and
+    /// Paints and shapes nothing.
+    #[test]
+    fn a_seen_resize_frame_shapes_nothing() {
+        let mut load = TextLoad::new(TextStep::ResizeSeen, fonts());
+        for k in 1..=8 {
+            load.frame(k);
+        }
+        let shapes = load.shapes();
+        for k in 9..=16 {
+            let before = load.phases().visits();
+            load.frame(k);
+            let visits = load.phases().visits().since(before);
+            assert_eq!(
+                (visits.lane(MEASURE), visits.lane(PAINT)),
+                (2 + LABELS as u64, 1 + LABELS as u64),
+                "frame {k}"
+            );
+        }
+        assert_eq!(load.shapes(), shapes, "every shape a hit");
     }
 
     /// The resize variant's shapes and evictions over the timing check's

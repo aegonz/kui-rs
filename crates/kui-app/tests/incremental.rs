@@ -121,15 +121,20 @@ fn passes_and_covers(run: Run, plant: impl FnOnce(&mut Phases)) {
         summary.memo_inputs[0] > 0 && summary.memo_inputs[1] > 0,
         "no memo input whose memos stayed equal, or none that changed one: {summary:?}"
     );
-    // Text leaves: a new width repainted one at an unchanged size, and a
-    // wrapping label wrapped beside a sidebar at A5's widths.
+    // Text leaves: a new width repainted one at an unchanged size; a
+    // wrapping label wrapped beside a sidebar at A5's widths, and at 189
+    // at scale 1.5; a cut label was cut where its rect shows it.
     assert!(
         summary.text_repaints > 0,
         "no text Paint at an unchanged size: {summary:?}"
     );
     assert!(
-        summary.wrapped_beside > 0,
-        "no label wrapped beside a 180 or 189 sidebar: {summary:?}"
+        summary.wrapped_beside[0] > 0 && summary.wrapped_beside[1] > 0,
+        "no label wrapped beside a 180 or 189 sidebar, or none at 189 at 1.5: {summary:?}"
+    );
+    assert!(
+        summary.cut_seen > 0,
+        "no cut label cut in view: {summary:?}"
     );
     // Deferred runs put fresh comparisons off; a loop that deferred for
     // ever would starve them. At least half of those owed are made.
@@ -378,8 +383,10 @@ fn a_commit_that_never_hits_is_caught() {
     hunt_layout(LayoutMutant::NeverHits, Check::Lanes);
 }
 
-/// The long hunt's ops: the slowest planted dry bug shows at about step
-/// 4,080 (about 18,300 ops, since the text leaves), under half of this.
+/// The long hunt's ops: the slowest planted dry bug (`NoDryWalk`, seen by
+/// the layout) shows at about step 1,950 (about 8,640 ops, with the text
+/// leaves), under a quarter of this; its place moves with the generator's
+/// rules (it was at 18,300 ops before the styles' kinds changed).
 const LONG_HUNT: usize = 40_000;
 
 /// Design §8's example: a dry query under c1, a commit under c2, then a

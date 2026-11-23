@@ -12,12 +12,13 @@
 //!
 //! **Measure's text** ([`MeasureCx::text`](super::MeasureCx::text)) is
 //! the engine's shape at the node's max width in whole device pixels, its
-//! baselines the rows its glyphs are drawn on. Empty text, and a shape
-//! whose shown lines draw no glyph, take the style's line box instead of
-//! the half line height cosmic gives an empty line. A known limit: text
-//! whose first shown line is blank and whose later lines draw (`"\nfoo"`)
-//! keeps that half line as its first baseline, so it sits higher than a
-//! label of the same style that starts with text.
+//! baselines the rows its glyphs are drawn on. Empty text takes the
+//! style's line box (its height and baseline), and a shape whose shown
+//! lines draw no glyph keeps its size and takes the line box's baseline,
+//! instead of the half line height cosmic gives an empty line. A known
+//! limit: text whose first shown line is blank and whose later lines draw
+//! (`"\nfoo"`) keeps that half line as its first baseline, so it sits
+//! higher than a label of the same style that starts with text.
 
 use std::sync::Arc;
 
@@ -72,7 +73,9 @@ impl WindowText {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TextSize {
     /// The shape's size over the scale: whole device pixels, its advance
-    /// box (ink can pass it).
+    /// box (ink can pass it). It is kui-types' [`Size`], the one a body's
+    /// measure returns and kui-text's shapes report, so it is handed on
+    /// as it is.
     pub size: Size,
     /// The row its first line's glyphs are drawn on, from its top: the
     /// baseline a leaf declares ([`MeasureCx::set_baseline`]).

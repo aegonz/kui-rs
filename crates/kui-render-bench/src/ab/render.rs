@@ -127,7 +127,11 @@ pub const TOOL: Tool = Tool {
     name: "kui-render-bench ab",
     run_args: &["ab", "run"],
     names,
-    advisory: &[],
+    advisory: &[(
+        "core/layout_text_resize_1k",
+        "its ten shapes a frame are about 90 % of it, and allocate; \
+         core/layout_text_resize_seen_1k gates kui-core's share",
+    )],
     run,
 };
 
@@ -238,6 +242,7 @@ mod tests {
                 "core/layout_grid_auto_1k",
                 "core/layout_text_1k",
                 "core/layout_text_resize_1k",
+                "core/layout_text_resize_seen_1k",
                 "core/pointer_1k",
                 "core/hit_100k",
                 "core/hit_100k_append",
@@ -261,6 +266,19 @@ mod tests {
                 "render/glyphs_turned_tick"
             ]
         );
-        assert!(TOOL.advisory.is_empty());
+        // The shaping resize alone is advisory, and it is a workload.
+        assert_eq!(
+            TOOL.advisory
+                .iter()
+                .map(|(name, _)| *name)
+                .collect::<Vec<_>>(),
+            ["core/layout_text_resize_1k"]
+        );
+        assert!(TOOL.is_advisory("core/layout_text_resize_1k"));
+        assert!(
+            (TOOL.names)()
+                .iter()
+                .any(|name| name == "core/layout_text_resize_1k")
+        );
     }
 }

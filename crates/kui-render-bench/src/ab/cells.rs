@@ -31,7 +31,8 @@
 //!   notes, and names. Per frame the prices tick a cent (their Measure and
 //!   Paint run, and their shapes are cached), or the viewport widens by a
 //!   device pixel (every label runs, and each note is shaped at the new
-//!   width; 240 frames after 60, as each frame shapes); then Build to
+//!   width; 240 frames after 60, as each frame shapes; advisory), or over
+//!   eight widths seen before (`_seen_`: every shape a hit); then Build to
 //!   Props.
 //! - `core/pointer_1k`: a window of 1,000 tiles that take the pointer, in
 //!   rows of 32 under one root, which keeps a hit index over them. Per
@@ -104,9 +105,10 @@ const LAYOUT: [(&str, LayoutStep); 2] = [
 const GRID: &str = "core/layout_grid_auto_1k";
 
 /// The text layout workloads: name and step.
-const TEXT: [(&str, TextStep); 2] = [
+const TEXT: [(&str, TextStep); 3] = [
     ("core/layout_text_1k", TextStep::Tick),
     ("core/layout_text_resize_1k", TextStep::Resize),
+    ("core/layout_text_resize_seen_1k", TextStep::ResizeSeen),
 ];
 
 /// The hit-test workloads.
@@ -129,7 +131,7 @@ const RECONCILE: [&str; 4] = [
 const SIBLINGS: usize = 10_000;
 
 /// The workloads, in report order.
-pub const NAMES: [&str; 21] = [
+pub const NAMES: [&str; 22] = [
     "core/cell_store",
     "core/cell_store_equal",
     ROWS[0].0,
@@ -143,6 +145,7 @@ pub const NAMES: [&str; 21] = [
     GRID,
     TEXT[0].0,
     TEXT[1].0,
+    TEXT[2].0,
     HITS[0],
     HITS[1],
     HITS[2],
@@ -254,7 +257,7 @@ fn grid(name: &str, advisory: bool) -> WorkloadRun {
 fn text(name: &str, advisory: bool, step: TextStep) -> WorkloadRun {
     let mut load = TextLoad::new(step, Arc::new(kui_text::testing::plex_sans()));
     let (warmup, frames) = match step {
-        TextStep::Tick => (WARMUP, FRAMES),
+        TextStep::Tick | TextStep::ResizeSeen => (WARMUP, FRAMES),
         TextStep::Resize => (60, 240),
     };
     measure_for(name, advisory, warmup, frames, |k| {
