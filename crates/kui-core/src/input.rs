@@ -29,30 +29,10 @@
 use std::ops::{BitOr, BitOrAssign};
 use std::time::Instant;
 
-/// A position in logical points.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct Point {
-    /// Points right.
-    pub x: f32,
-    /// Points down.
-    pub y: f32,
-}
-
-impl Point {
-    /// The origin.
-    pub const ZERO: Self = Self { x: 0.0, y: 0.0 };
-
-    /// (`x`, `y`).
-    pub const fn new(x: f32, y: f32) -> Self {
-        Self { x, y }
-    }
-
-    /// This point from `origin`.
-    #[must_use]
-    pub fn relative_to(self, origin: Self) -> Self {
-        Self::new(self.x - origin.x, self.y - origin.y)
-    }
-}
+/// A position; in input, in logical points, right and down. It is
+/// kui-types' `Point`, the one the renderer and the host use too. A point
+/// from an origin is `point - origin`.
+pub use kui_types::Point;
 
 /// An input's two stamps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -456,16 +436,14 @@ impl Event<'_> {
     #[must_use]
     pub(crate) fn relative_to(self, origin: Point) -> Self {
         match self {
-            Self::Move { at } => Self::Move {
-                at: at.relative_to(origin),
-            },
+            Self::Move { at } => Self::Move { at: at - origin },
             Self::Down {
                 button,
                 at,
                 modifiers,
             } => Self::Down {
                 button,
-                at: at.relative_to(origin),
+                at: at - origin,
                 modifiers,
             },
             Self::Up {
@@ -474,11 +452,11 @@ impl Event<'_> {
                 modifiers,
             } => Self::Up {
                 button,
-                at: at.relative_to(origin),
+                at: at - origin,
                 modifiers,
             },
             Self::Wheel { at, delta, phase } => Self::Wheel {
-                at: at.relative_to(origin),
+                at: at - origin,
                 delta,
                 phase,
             },
@@ -489,18 +467,18 @@ impl Event<'_> {
                 modifiers,
             } => Self::Click {
                 button,
-                at: at.relative_to(origin),
+                at: at - origin,
                 count,
                 modifiers,
             },
             Self::DragStart { button, from, at } => Self::DragStart {
                 button,
-                from: from.relative_to(origin),
-                at: at.relative_to(origin),
+                from: from - origin,
+                at: at - origin,
             },
             Self::LongPress { button, at } => Self::LongPress {
                 button,
-                at: at.relative_to(origin),
+                at: at - origin,
             },
             other => other,
         }

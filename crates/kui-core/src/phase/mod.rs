@@ -134,7 +134,7 @@ pub use text::TextConfig;
 use crate::cells::{CellId, Changes, Rows};
 use crate::inbox::{Budget, Inbox};
 use crate::input::{CursorIcon, Event, Handled, Point};
-use crate::layout::{Constraints, ParentData, Size};
+use crate::layout::{Constraints, ParentData, Size, snap_size};
 use crate::node::{
     LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeKind, NodeRef, NodeTable, Unmounted,
 };
@@ -1253,7 +1253,10 @@ impl Phases {
             scale.is_finite() && scale > 0.0,
             "a viewport's scale must be finite and positive, not {scale}"
         );
-        let size = Size::new(width as f32 / scale, height as f32 / scale).snap(scale);
+        let size = snap_size(
+            Size::new(width as f32 / scale, height as f32 / scale),
+            scale,
+        );
         let root = Constraints::tight(size);
         let rescale = scale != self.layout.scale;
         if root == self.layout.root && !rescale {

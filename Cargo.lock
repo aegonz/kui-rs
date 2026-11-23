@@ -1193,6 +1193,7 @@ dependencies = [
  "kui-counters",
  "kui-records",
  "kui-text",
+ "kui-types",
  "loom",
  "serde_json",
 ]

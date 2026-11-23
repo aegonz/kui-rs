@@ -182,7 +182,7 @@ use std::fmt;
 use kui_core::cells::{CellId, Changes, Latest, LatestTx, Local, Shared, SharedTx};
 use kui_core::inbox::{Budget, Inbox, InboxTx, Overflow};
 use kui_core::input::Point;
-use kui_core::layout::{Constraints, Cross, Fit, Main, Size, fit, snap};
+use kui_core::layout::{Constraints, Cross, Fit, Main, Size, fit, snap, snap_size};
 use kui_core::node::{
     LaneBits, MountSpec, NodeFlags, NodeId, NodeKind, NodeTable, RecordReserve, ReserveTotals,
     Unmounted,
@@ -295,7 +295,7 @@ impl Screen {
     fn root(self) -> Constraints {
         let scale = self.scale();
         let size = Size::new(self.width as f32 / scale, self.height as f32 / scale);
-        Constraints::tight(size.snap(scale))
+        Constraints::tight(snap_size(size, scale))
     }
 
     const fn viewport(self) -> Viewport {
