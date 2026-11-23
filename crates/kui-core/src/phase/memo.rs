@@ -308,7 +308,10 @@ impl Memos {
     /// set aside again by [`Self::thaw`]), so its flag, inputs and value
     /// are as before. A memo never computed is counted and computed: no
     /// value exists to read, and only a reader whose last run did not read
-    /// it reads it here.
+    /// it reads it here. That computation is not undone: its run and its
+    /// read edges land in the next frame. As the read is counted, its
+    /// reader is reported, so a recheck that reports nothing changed
+    /// nothing.
     #[inline]
     pub(crate) fn frozen_read(&self, key: MemoKey) -> bool {
         if !self.frozen.get() {

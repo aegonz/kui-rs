@@ -1490,8 +1490,10 @@ impl Phases {
     /// told they are rechecks ([`PaintCx::is_recheck`]); their writes are
     /// dropped, their reads not committed, no visit is counted, and the
     /// memos they read are validated nothing (see `Memos::frozen_read`).
-    /// For tests: a node that should have re-painted and did not shows
-    /// here.
+    /// The one exception is a memo never computed, which has no value to
+    /// read: it is computed, and its reader is reported. So a recheck that
+    /// reports nothing changed nothing. For tests: a node that should have
+    /// re-painted and did not shows here.
     pub fn recheck_paint(&mut self) -> Vec<NodeId> {
         let pending = LaneBits::from_bits(1 << PAINT);
         let mut differ = Vec::new();

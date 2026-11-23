@@ -1565,8 +1565,9 @@ impl Body for Fill {
 }
 
 /// A published segment given several keys in one frame sends one key
-/// edit, with its last key, and the stats count one: a placement and then
-/// a respread's key give one order edit; two respreads' keys one rekey.
+/// edit, with its last key, and the stats count one: a placement and a
+/// respread's key, in either order, give one order edit; two respreads'
+/// keys one rekey.
 /// (Overlapping respreads relabel a node once per run that covers it.)
 #[test]
 fn a_segment_relabelled_twice_in_a_frame_sends_one_key_edit() {
@@ -1591,32 +1592,41 @@ fn a_segment_relabelled_twice_in_a_frame_sends_one_key_edit() {
         .segment(SegmentSpec::default())
     };
     let root = phases.root();
-    let (a, b) = {
+    let (a, b, c) = {
         let mut lease = phases.lease();
         let a = lease.mount(Some(root), At::End, spec(), Fill).unwrap();
         let b = lease.mount(Some(root), At::End, spec(), Fill).unwrap();
-        (a, b)
+        let c = lease.mount(Some(root), At::End, spec(), Fill).unwrap();
+        (a, b, c)
     };
     delta.reset();
     phases.frame(false, &mut delta);
-    assert_eq!(delta.segments().len(), 2, "both published");
+    assert_eq!(delta.segments().len(), 3, "all published");
     let before = phases.paint_stats();
     let painter = &mut phases.tree.paint;
     painter.relabel(a, 100, LabelChange::Placed);
     painter.relabel(a, 101, LabelChange::Kept);
     painter.relabel(b, 200, LabelChange::Kept);
     painter.relabel(b, 201, LabelChange::Kept);
-    assert_eq!(painter.keyed(), 2, "each segment is listed once");
+    painter.relabel(c, 300, LabelChange::Kept);
+    painter.relabel(c, 301, LabelChange::Placed);
+    assert_eq!(painter.keyed(), 3, "each segment is listed once");
     assert!(phases.wants_frame(), "the key edits wait for publish");
     delta.reset();
     phases.frame(false, &mut delta);
     let seg = |id: NodeId| SegmentId::new(id.index(), id.generation()).unwrap();
     assert_eq!(
         delta.order_edits(),
-        [OrderEdit {
-            id: seg(a),
-            key: 101
-        }]
+        [
+            OrderEdit {
+                id: seg(a),
+                key: 101
+            },
+            OrderEdit {
+                id: seg(c),
+                key: 301
+            }
+        ]
     );
     assert_eq!(
         delta.rekeys(),
@@ -1631,6 +1641,6 @@ fn a_segment_relabelled_twice_in_a_frame_sends_one_key_edit() {
             stats.order_edits - before.order_edits,
             stats.rekeys - before.rekeys
         ),
-        (1, 1)
+        (2, 1)
     );
 }
