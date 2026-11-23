@@ -46,8 +46,9 @@ pub struct GlyphStats {
     /// Assignments to a glyph that cannot be placed (the heap is full, or
     /// it is larger than the heap): drawn as nothing.
     pub unplaced: u64,
-    /// Assignments over a slot that was assigned: the records of its old
-    /// generation draw nothing from then on.
+    /// Assignments over a slot that was assigned at another generation:
+    /// the records of its old generation draw nothing from then on. A
+    /// pending slot assigned again at its generation is not counted.
     pub invalidated: u64,
     /// Slot-table resets: a delta with `SLOTS_RESET`, or FULL.
     pub resets: u64,
@@ -156,13 +157,24 @@ impl SlotTable {
 
     /// Apply `delta`'s reset and slot assignments against the atlas's key
     /// map (`keys`): the entries to write, each 16 bytes ([`Self::write`]).
-    /// A delta that neither assigns nor resets takes no lock and writes
-    /// nothing.
+    /// A delta that neither assigns nor resets takes no lock, and writes
+    /// nothing unless the table was lost.
     pub(crate) fn apply(&mut self, delta: &FrameDelta, keys: &Mutex<AtlasState>) -> u32 {
         let assignments = delta.slot_assignments();
         let reset = delta.flags.resets_slots();
         if assignments.is_empty() && !reset && !self.lost {
             return 0;
+        }
+        if std::mem::take(&mut self.lost) {
+            // Every entry, in order: a staged write is one copy.
+            self.dirty.clear();
+            for (index, slot) in self.shadow.iter_mut().enumerate() {
+                slot.dirty = true;
+                self.dirty.push(index as u32);
+            }
+        }
+        if assignments.is_empty() && !reset {
+            return self.dirty.len() as u32;
         }
         let mut state = lock_counted(keys, &mut self.stats.lock);
         if reset {
@@ -194,7 +206,7 @@ impl SlotTable {
             }
             self.stats.assigned += 1;
             let old = self.shadow[index];
-            if old.shown != Shown::Empty {
+            if old.shown != Shown::Empty && old.generation != generation {
                 self.stats.invalidated += 1;
             }
             if old.entry != NO_ENTRY {
@@ -237,18 +249,17 @@ impl SlotTable {
             }
         }
         drop(state);
-        if std::mem::take(&mut self.lost) {
-            for index in 0..self.shadow.len() {
-                self.mark(index);
-            }
-        }
         self.dirty.len() as u32
     }
 
     /// Write the entries [`Self::apply`] changed into the slab through
-    /// `sink`: the bytes written.
+    /// `sink`, in slot order (assignments come in any order; neighbours
+    /// written in order are one staged copy): the bytes written.
     pub(crate) fn write(&mut self, sink: &mut dyn Sink) -> u64 {
         let size = size_of::<SlotEntry>() as u64;
+        if !self.dirty.is_sorted() {
+            self.dirty.sort_unstable();
+        }
         for &index in &self.dirty {
             let slot = &mut self.shadow[index as usize];
             slot.dirty = false;
@@ -359,7 +370,7 @@ mod tests {
                 bearing: [0, -4],
                 coverage: &[],
             };
-            let (id, _) = state.begin(key(n), &raster).unwrap().unwrap();
+            let (id, _) = state.begin(key(n), &raster, false).unwrap().unwrap();
             state.finish(id, 16, true).unwrap();
             id
         })
@@ -410,6 +421,12 @@ mod tests {
         drop(state);
         assert_eq!(table.stats().invalidated, 1);
         table.write(&mut Writes::default());
+        // The pending slot assigned again at its generation: still
+        // pending, and no generation of it was invalidated.
+        let again = delta(&[(5, 1, 7)], DeltaFlags::default());
+        assert_eq!(table.apply(&again, &atlas), 0);
+        let counted = table.stats();
+        assert_eq!((counted.invalidated, counted.pending), (1, 1));
         // A reset empties every slot and gives every reference back.
         let reset = delta(&[], DeltaFlags::SLOTS_RESET);
         assert_eq!(table.apply(&reset, &atlas), 2, "the two shown slots");
@@ -418,6 +435,13 @@ mod tests {
         let mut writes = Writes::default();
         table.write(&mut writes);
         assert!(writes.0.iter().all(|(_, entry)| *entry == SlotEntry::EMPTY));
+        // Assignments in any order are written in slot order.
+        let unordered = delta(&[(12, 1, 1), (4, 1, 2), (10, 1, 1)], DeltaFlags::default());
+        assert_eq!(table.apply(&unordered, &atlas), 3);
+        let mut writes = Writes::default();
+        table.write(&mut writes);
+        let offsets: Vec<u64> = writes.0.iter().map(|(at, _)| *at).collect();
+        assert_eq!(offsets, [64, 160, 192]);
     }
 
     #[test]
@@ -428,11 +452,21 @@ mod tests {
         table.apply(&delta(&[(0, 1, 1)], DeltaFlags::default()), &atlas);
         table.write(&mut Writes::default());
         table.lose();
-        let full = delta(&[(0, 1, 1)], DeltaFlags::FULL);
+        let full = delta(&[(0, 1, 1), (7, 1, 2)], DeltaFlags::FULL);
         assert_eq!(table.apply(&full, &atlas), GLYPH_SLOTS);
         let mut writes = Writes::default();
         assert_eq!(table.write(&mut writes), SlotTable::BYTES);
         assert_eq!(writes.0[0].1.location(), table.entry(0).0.location());
+        assert!(
+            writes.0.iter().zip(0..).all(|((at, _), n)| *at == n * 16),
+            "every entry, in slot order"
+        );
+        // A loss with nothing assigned writes the table whole, unlocked.
+        let taken = table.stats().lock.taken;
+        table.lose();
+        assert_eq!(table.apply(&FrameDelta::new(), &atlas), GLYPH_SLOTS);
+        assert_eq!(table.write(&mut Writes::default()), SlotTable::BYTES);
+        assert_eq!(table.stats().lock.taken, taken, "no lock");
         table.release_all(&atlas);
         assert_eq!(atlas.lock().unwrap().refs(ids[0]), 0);
     }

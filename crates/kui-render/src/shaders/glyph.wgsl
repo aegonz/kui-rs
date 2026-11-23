@@ -45,6 +45,9 @@ const GLYPH_AXIS_EPSILON: f32 = 1.0e-4;
 // How far an unsnapped strip reaches past the raster's box, device pixels:
 // past half the coarsest subpixel step a rasterizer may use (1/16).
 const GLYPH_MARGIN: f32 = 0.125;
+// The largest a transformed part's terms and its inverse's may be; past
+// it the glyph draws nothing (a length's square stays finite).
+const GLYPH_FINITE: f32 = 1.0e18;
 
 struct GlyphOut {
     @builtin(position) position: vec4<f32>,
@@ -157,16 +160,22 @@ fn glyph_vertex(vertex: u32, record: u32) -> GlyphOut {
         let mx = ex / scale.x;
         let my = ey / scale.y;
         let det = mx.x * my.y - my.x * mx.y;
-        if !(abs(det) > 0.0) {
+        let inverse = vec4(my.y, -mx.y, -my.x, mx.x) / det;
+        // A singular part, a non-finite one, or one so near singular that
+        // its inverse passes GLYPH_FINITE draws nothing (NaN fails every
+        // test here).
+        let finite = vec4(GLYPH_FINITE);
+        if !(abs(det) > 0.0) || !all(abs(inverse) < finite) || !all(abs(vec4(mx, my)) < finite) {
             return glyph_nothing();
         }
         let corner = origin + mx * bearing.x + my * bearing.y;
         out.corner = corner;
         out.raster = vec4(entry.location, w, h, GLYPH_TRANSFORMED);
-        out.inverse = vec4(my.y, -mx.y, -my.x, mx.x) / det;
+        out.inverse = inverse;
         // GLYPH_MARGIN across each edge, in texels: the edges along `my`
-        // lie |det| / |my| device pixels apart per texel of x.
-        let grow = GLYPH_MARGIN / abs(det) * vec2(length(my), length(mx));
+        // lie |det| / |my| device pixels apart per texel of x, and
+        // |my| / |det| is the length of the inverse's first row.
+        let grow = GLYPH_MARGIN * vec2(length(inverse.xz), length(inverse.yw));
         let t = unit * (size + 2.0 * grow) - grow;
         p = corner + mx * t.x + my * t.y;
         let half = size * 0.5;
@@ -203,9 +212,10 @@ fn glyph_cover(in: GlyphOut) -> f32 {
     if in.raster.w == GLYPH_NORMAL {
         return glyph_texel(in.raster, vec2<i32>(floor(d)));
     }
-    // In texels from the raster's top-left corner: nothing outside its box.
+    // In texels from the raster's top-left corner: nothing outside its box
+    // (written so that NaN is outside).
     let q = in.inverse.xy * d.x + in.inverse.zw * d.y;
-    if any(q < vec2(0.0)) || q.x >= f32(in.raster.y) || q.y >= f32(in.raster.z) {
+    if !(all(q >= vec2(0.0)) && q.x < f32(in.raster.y) && q.y < f32(in.raster.z)) {
         return 0.0;
     }
     // From the first texel's centre.

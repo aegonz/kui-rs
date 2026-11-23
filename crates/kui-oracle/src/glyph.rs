@@ -45,6 +45,10 @@ pub struct Glyphs<'a> {
 /// relative to the scale: the shader's own test.
 const SCALE_EPSILON: f32 = 1.0e-5;
 
+/// The largest a transformed part's terms and its inverse's may be: the
+/// shader's `GLYPH_FINITE`.
+const FINITE: f32 = 1.0e18;
+
 /// A slot's raster, read texel by texel.
 struct Texels<'a> {
     width: i32,
@@ -154,7 +158,17 @@ fn transformed(
     let across = [ex[0] / scale, ex[1] / scale];
     let down = [ey[0] / scale, ey[1] / scale];
     let det = across[0] * down[1] - down[0] * across[1];
-    if det.abs() <= 0.0 || !det.is_finite() {
+    // The inverse of [across down], by columns.
+    let inverse = [
+        down[1] / det,
+        -across[1] / det,
+        -down[0] / det,
+        across[0] / det,
+    ];
+    // The shader's bound: a singular, non-finite or near-singular part
+    // draws nothing (a NaN determinant makes a NaN inverse).
+    let finite = |terms: [f32; 4]| terms.iter().all(|t| t.abs() < FINITE);
+    if det.abs() <= 0.0 || !finite(inverse) || !finite([across[0], across[1], down[0], down[1]]) {
         return None;
     }
     let map = |u: f32, v: f32| {
@@ -177,13 +191,6 @@ fn transformed(
         .iter()
         .fold([f32::MIN; 2], |m, p| [m[0].max(p[0]), m[1].max(p[1])]);
     let pixels = PixelRect::touched_by([low[0], low[1], high[0], high[1]]).intersect(area);
-    // The inverse of [across down], by columns.
-    let inverse = [
-        down[1] / det,
-        -across[1] / det,
-        -down[0] / det,
-        across[0] / det,
-    ];
     let mut cover = Coverage::zeroed(pixels);
     for y in pixels.top..pixels.bottom {
         for x in pixels.left..pixels.right {

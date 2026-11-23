@@ -363,6 +363,34 @@ mod tests {
     }
 
     #[test]
+    fn a_near_singular_glyph_draws_nothing() {
+        // x squashed to 1e-19 of a pixel: an inverse past the bound. Taken
+        // as it is, the column at x = 2.5 maps to q.x = 0, inside the box.
+        let palette = palette();
+        let rows = [RowResolved::new(
+            [[1.0e-19, 0.0], [0.0, 1.0], [2.5, 2.0]],
+            1.0,
+            RowResolved::IDENTITY.clip,
+            RowResolved::UNCLIPPED_BOX,
+        )];
+        let coverage = [255; 16];
+        let slots = [GlyphSlot {
+            generation: 1,
+            size: [4, 4],
+            bearing: [0, 0],
+            coverage: &coverage,
+        }];
+        let glyphs = Glyphs {
+            scale: 1.0,
+            slots: &slots,
+        };
+        let slot = kui_records::SlotRef::new(0, 1).unwrap();
+        let glyph = GlyphRec::new([0.0, 0.0], slot, Paint::slot(1), RowIndex::ZERO);
+        let frame = render_with_glyphs(&scene(&palette, &rows), &glyphs, &[glyph.into()]);
+        assert!(frame.image().pixels().all(|p| p.0 == [0; 4]));
+    }
+
+    #[test]
     fn a_quarter_turned_glyph_lands_where_the_turn_puts_its_texels() {
         // A quarter turn clockwise on the device (y down): the raster's x
         // axis runs down, its y axis to the left. A 3 x 1 raster lit only at
