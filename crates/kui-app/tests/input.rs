@@ -99,7 +99,12 @@ fn short(event: &Event<'_>) -> String {
         Event::Enter => "enter".to_owned(),
         Event::Leave => "leave".to_owned(),
         Event::Cancel => "cancel".to_owned(),
-        Event::FocusGained { by } => format!("gained {by:?}"),
+        Event::FocusGained { by, visible } => {
+            format!(
+                "gained {by:?} {}",
+                if visible { "visible" } else { "hidden" }
+            )
+        }
         Event::FocusLost => "lost".to_owned(),
         Event::Key { key, text, .. } => format!("key {key:?} {text:?}"),
     }
@@ -701,7 +706,9 @@ fn wheels(log: &Log) -> Vec<String> {
 /// A mouse wheel's clicks: a line each, with no phase. Slow ones, a frame
 /// apart, are each their own dispatch, hit-tested afresh where the pointer
 /// is: the chip hears one over it, the board alone one after the pointer
-/// moves off it, and the chip again once it is back. Fast ones, in one
+/// moves off it, and the chip again once it is back (each click carries
+/// `signal`'s fixed 10,10, which the core does not read: a wheel goes
+/// where the pointer's last move put it). Fast ones, in one
 /// span, are one dispatch of their sum, at 40 points a line. Controls: a
 /// queue that never coalesces gives each fast click a dispatch of its own,
 /// and one whose wheel replaces the sum keeps one click's 40 points.
@@ -893,7 +900,8 @@ fn the_host_events_reach_the_board() {
 }
 
 /// A lease's focus ask lands with no input, at the window's next build or
-/// wake: the board hears `FocusGained` and no input is dispatched.
+/// wake: the board hears `FocusGained` and no input is dispatched. With no
+/// focus before it and no input yet, the program's focus is not visible.
 #[test]
 fn a_lease_focus_lands_with_no_input() {
     let log = Log::default();
@@ -909,7 +917,7 @@ fn a_lease_focus_lands_with_no_input() {
     let root = harness.root();
     harness.edit(|lease| lease.focus(Some(root)));
     let step = harness.steps(2);
-    assert_eq!(*log.lock().unwrap(), ["board gained Program"]);
+    assert_eq!(*log.lock().unwrap(), ["board gained Program hidden"]);
     assert_eq!(harness.core().phases().focused(), Some(root));
     assert_eq!(step.visits.dispatches(), 0, "no input");
 }
