@@ -6,7 +6,7 @@
 use kui_core::cells::Local;
 use kui_core::layout::Size;
 use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind, RecordReserve, SegmentSpec};
-use kui_core::paint::PaintStats;
+use kui_core::paint::{Border, PaintStats, Shadow};
 #[cfg(feature = "mutants")]
 use kui_core::phase::EdgeMutant;
 use kui_core::phase::{
@@ -16,8 +16,9 @@ use kui_core::phase::{
 use kui_core::slots::At;
 use kui_records::PropId;
 use kui_records::{
-    DeltaCapacity, DeltaFlags, FrameDelta, KindId, Layer, LineRec, Paint, PaletteEntry, QuadRec,
-    Record, RowIndex, RowKind, RowLocal, RowWrite, SegmentId, flags,
+    AA_PAD_PX, DeltaCapacity, DeltaFlags, FrameDelta, KindId, Layer, LineRec, Paint, PaletteEntry,
+    QuadRec, QuadVariant, Record, RowIndex, RowKind, RowLocal, RowWrite, SNAP_PAD_PX, SegmentId,
+    flags,
 };
 
 const CAP: DeltaCapacity = DeltaCapacity {
@@ -202,6 +203,23 @@ impl Window {
             .runs_of(write)
             .iter()
             .filter_map(|run| self.delta.run_records::<QuadRec>(run))
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    /// The lines of the delta's write of `node`.
+    fn lines(&self, node: NodeId) -> Vec<LineRec> {
+        let write = self
+            .delta
+            .segments()
+            .iter()
+            .find(|write| write.id.index() == node.index())
+            .unwrap_or_else(|| panic!("{node:?} is written"));
+        self.delta
+            .runs_of(write)
+            .iter()
+            .filter_map(|run| self.delta.run_records::<LineRec>(run))
             .flatten()
             .copied()
             .collect()
@@ -1902,7 +1920,7 @@ impl Body for Rounded {
 }
 
 /// A rounded fill is offset by the node's base and carries its radii, and
-/// does not snap its edges (a plain fill does).
+/// snaps its edges as a plain fill does.
 #[test]
 fn a_rounded_fill_carries_its_radii_at_its_base() {
     let mut w = Window::new();
@@ -1922,9 +1940,169 @@ fn a_rounded_fill_carries_its_radii_at_its_base() {
         .expect("a mount");
     w.frame();
     let want = QuadRec::new([4.0, 6.0, 8.0, 10.0], Paint::slot(4), row(root, &w.phases))
-        .with_radii([1.0, 2.0, 3.0, 0.5]);
+        .with_radii([1.0, 2.0, 3.0, 0.5])
+        .with_common_flags(flags::SNAP);
     assert_eq!(w.quads(node), [want]);
-    assert_eq!(want.flags() & flags::SNAP, 0, "no snap");
+}
+
+/// What [`Shaped`] draws.
+const FACE: [f32; 4] = [1.0, 2.0, 41.0, 22.0];
+const RADII: [f32; 4] = [6.0, 6.0, 6.0, 6.0];
+const RIM: Border = Border {
+    paint: Paint::slot(7),
+    width: 1.0,
+};
+const DROP: Shadow = Shadow {
+    paint: Paint::slot(8),
+    offset: [4.0, 5.0],
+    sigma: 6.0,
+    spread: -1.0,
+};
+
+/// A focus ring: 2 pt, 2 pt outside [`FACE`] at radius 6 + 2.
+const RING: Border = Border {
+    paint: Paint::slot(9),
+    width: 2.0,
+};
+
+/// A body that draws with every shaped verb, in this order: a drop
+/// shadow, a bordered face, the face with a zero, a negative and a NaN
+/// border, a soft fill, a focus ring (and one of width 0, which records
+/// nothing), a line and a hairline.
+struct Shaped;
+
+impl Body for Shaped {
+    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        cx.outer_shadow(FACE, RADII, DROP);
+        cx.fill_rrect_bordered(FACE, RADII, Paint::slot(4), RIM);
+        for width in [0.0, -1.0, f32::NAN] {
+            let border = Border { width, ..RIM };
+            cx.fill_rrect_bordered(FACE, RADII, Paint::slot(4), border);
+        }
+        cx.fill_rrect_soft(FACE, RADII, Paint::slot(5));
+        let [x0, y0, x1, y1] = FACE;
+        let ring = [x0 - 2.0, y0 - 2.0, x1 + 2.0, y1 + 2.0];
+        cx.stroke_rrect(ring, RADII.map(|r| r + 2.0), RING);
+        cx.stroke_rrect(ring, RADII, Border { width: 0.0, ..RING });
+        cx.draw_line([0.0, 21.5], [40.0, 21.5], 2.0, Paint::slot(6));
+        cx.draw_hairline([0.0, 0.0], [0.0, 20.0], Paint::slot(6));
+    }
+}
+
+/// Each shaped verb's record, at the node's base (3, 4): the shadow is the
+/// face moved by its offset, with its sigma and spread and no snap; the
+/// bordered face snaps and carries its border, and a border not above 0
+/// (NaN too) leaves the plain rounded fill; the soft fill does not snap;
+/// the focus ring is one snapped record, a clear fill with only its
+/// border, and a ring of width 0 records nothing; lines snap, and the
+/// hairline is one device pixel at any scale.
+#[test]
+fn the_shaped_verbs_record_at_the_node_s_base() {
+    let mut w = Window::new();
+    let root = w.root();
+    let parent = w.mount(
+        root,
+        container(),
+        Tile {
+            at: vec![[3.0, 4.0]],
+            ..Tile::default()
+        },
+    );
+    let spec = MountSpec {
+        reserve: RecordReserve::NONE
+            .records(KindId::Quad, 7)
+            .records(KindId::Line, 2),
+        ..leaf()
+    };
+    let before = w.stats();
+    let node = w
+        .phases
+        .lease()
+        .mount(Some(parent), At::End, spec, Shaped)
+        .expect("a mount");
+    w.frame();
+    let row = row(root, &w.phases);
+    let face = [4.0, 6.0, 44.0, 26.0];
+    let plain = QuadRec::new(face, Paint::slot(4), row)
+        .with_radii(RADII)
+        .with_common_flags(flags::SNAP);
+    let shadow =
+        QuadRec::shadow([8.0, 11.0, 48.0, 31.0], Paint::slot(8), 6.0, -1.0, row).with_radii(RADII);
+    assert_eq!(shadow.variant(), Some(QuadVariant::Shadow));
+    let soft = QuadRec::new(face, Paint::slot(5), row).with_radii(RADII);
+    let clear = Paint::Palette { slot: 0, alpha: 0 };
+    let ring = QuadRec::new([2.0, 4.0, 46.0, 28.0], clear, row)
+        .with_radii([8.0; 4])
+        .with_common_flags(flags::SNAP)
+        .with_border(Paint::slot(9), 2.0);
+    let quads = w.quads(node);
+    assert_eq!(
+        quads,
+        [
+            shadow,
+            plain.with_border(Paint::slot(7), 1.0),
+            plain,
+            plain,
+            plain,
+            soft,
+            ring
+        ]
+    );
+    assert_eq!(
+        quads[6].fill_paint(),
+        Some(Paint::Palette { slot: 0, alpha: 0 }),
+        "the ring's fill is clear: it draws only its border"
+    );
+    let line = LineRec::new([3.0, 25.5], [43.0, 25.5], 2.0, Paint::slot(6), row)
+        .with_common_flags(flags::SNAP);
+    let hairline = LineRec::new([3.0, 4.0], [3.0, 24.0], 1.0, Paint::slot(6), row)
+        .with_common_flags(flags::SNAP | flags::PIXEL_FIXED);
+    assert_eq!(w.lines(node), [line, hairline]);
+    let after = w.stats();
+    assert_eq!(
+        (after.over_reserve, after.chunk_moves),
+        (before.over_reserve, before.chunk_moves),
+        "one record per call, within the reserve"
+    );
+    // The cutoff holds: an equal re-record shows nothing.
+    w.phases.lease().dirty(node, PAINT_LANE);
+    assert!(!w.frame().shown, "an equal re-record");
+    assert_eq!(w.stats().equal, after.equal + 1);
+}
+
+/// A shadow's footprint is its moved box grown by its spread and three
+/// sigma, with the unsnapped fringe; a bordered face's has the snapped
+/// pad.
+#[test]
+fn a_shadow_s_footprint_reaches_past_its_moved_box() {
+    let mut w = Window::new();
+    let root = w.root();
+    let node = w
+        .phases
+        .lease()
+        .mount(Some(root), At::End, leaf(), Shaped)
+        .expect("a mount");
+    w.frame();
+    let write = w
+        .delta
+        .segments()
+        .iter()
+        .find(|write| write.id.index() == node.index())
+        .copied()
+        .expect("written");
+    let runs = w.delta.runs_of(&write).to_vec();
+    // The shadow and the faces are one quad run. The shadow reaches
+    // 3 * 6 - 1 = 17 past the face moved by (4, 5), past every face.
+    let quads = runs
+        .iter()
+        .find(|run| run.kind == KindId::Quad)
+        .expect("a quad run");
+    let reach = 17.0;
+    assert_eq!(
+        quads.bounds,
+        [5.0 - reach, 7.0 - reach, 45.0 + reach, 27.0 + reach]
+    );
+    assert_eq!(quads.pad, AA_PAD_PX + SNAP_PAD_PX, "the snapped faces' pad");
 }
 
 /// A body whose Props sees its own row 0 and its origin row, and writes

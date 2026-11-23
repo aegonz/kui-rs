@@ -22,7 +22,7 @@ use crate::node::{
     LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeRef, NodeRows, NodeTable, RecordReserve,
     Unmounted,
 };
-use crate::paint::Scratch;
+use crate::paint::{Border, Scratch, Shadow};
 use crate::slots::At;
 use crate::visits::Visits;
 
@@ -1162,6 +1162,10 @@ pub struct PaintCx<'a> {
     pub(crate) scale: f32,
 }
 
+/// A clear fill: palette slot 0 at alpha 0, which every palette draws as
+/// nothing.
+const CLEAR: Paint = Paint::Palette { slot: 0, alpha: 0 };
+
 impl PaintCx<'_> {
     update!();
 
@@ -1205,9 +1209,83 @@ impl PaintCx<'_> {
     }
 
     /// Fill `rect` with `paint`, its corners rounded by `radii` (top left,
-    /// top right, bottom right, bottom left), in points.
+    /// top right, bottom right, bottom left), in points. Its edges snap to
+    /// device pixels as [`Self::fill_rect`]'s do, so a rim or a
+    /// neighbour's edge meets it on the pixel grid. A shape that moves or
+    /// scales smoothly (a thumb, a knob, a dot) draws with
+    /// [`Self::fill_rrect_soft`]: a snapped one steps in whole pixels, and
+    /// at a fractional scale its size can change by one as it moves.
+    #[inline]
     pub fn fill_rrect(&mut self, rect: [f32; 4], radii: [f32; 4], paint: Paint) {
+        let quad = QuadRec::new(self.at(rect), paint, self.row)
+            .with_radii(radii)
+            .with_common_flags(flags::SNAP);
+        self.scratch.push(&quad);
+    }
+
+    /// [`Self::fill_rrect`] unsnapped: its edges stay where they fall and
+    /// are anti-aliased, so it moves and scales by fractions of a pixel.
+    #[inline]
+    pub fn fill_rrect_soft(&mut self, rect: [f32; 4], radii: [f32; 4], paint: Paint) {
         let quad = QuadRec::new(self.at(rect), paint, self.row).with_radii(radii);
+        self.scratch.push(&quad);
+    }
+
+    /// [`Self::fill_rrect`] with `border` drawn inside its edge, in one
+    /// record: the edges snap, and the renderer rounds the border's width
+    /// to whole device pixels, at least 1. A border whose width is not
+    /// above 0 is left out, so the record is [`Self::fill_rrect`]'s.
+    #[inline]
+    pub fn fill_rrect_bordered(
+        &mut self,
+        rect: [f32; 4],
+        radii: [f32; 4],
+        fill: Paint,
+        border: Border,
+    ) {
+        let quad = QuadRec::new(self.at(rect), fill, self.row)
+            .with_radii(radii)
+            .with_common_flags(flags::SNAP);
+        let quad = if border.width > 0.0 {
+            quad.with_border(border.paint, border.width)
+        } else {
+            quad
+        };
+        self.scratch.push(&quad);
+    }
+
+    /// Draw only `border`, inside the edge of `rect` rounded by `radii`:
+    /// one record, a bordered fill whose fill is clear, snapped as
+    /// [`Self::fill_rrect_bordered`]'s. A hollow ring such as a focus
+    /// ring: for one 2 pt outside a control of radius `r`, the control's
+    /// rect grown by 2 with radius `r + 2`. A border whose width is not
+    /// above 0 draws nothing and records nothing.
+    #[inline]
+    pub fn stroke_rrect(&mut self, rect: [f32; 4], radii: [f32; 4], border: Border) {
+        if border.width > 0.0 {
+            self.fill_rrect_bordered(rect, radii, CLEAR, border);
+        }
+    }
+
+    /// Cast `shadow` from `rect`, rounded by `radii` (in points): the box
+    /// moved by its offset, grown by its spread and blurred by its sigma.
+    /// It draws where it is recorded, so a face records its shadows first.
+    /// It does not snap: a blur has no edge to put on the grid, and it can
+    /// sit up to half a pixel off a snapped face, which no blur of a
+    /// pixel or more shows. A ring is a bordered fill, not a hard shadow,
+    /// which would not snap.
+    #[inline]
+    pub fn outer_shadow(&mut self, rect: [f32; 4], radii: [f32; 4], shadow: Shadow) {
+        let [dx, dy] = shadow.offset;
+        let [x0, y0, x1, y1] = self.at(rect);
+        let quad = QuadRec::shadow(
+            [x0 + dx, y0 + dy, x1 + dx, y1 + dy],
+            shadow.paint,
+            shadow.sigma,
+            shadow.spread,
+            self.row,
+        )
+        .with_radii(radii);
         self.scratch.push(&quad);
     }
 
@@ -1243,16 +1321,39 @@ impl PaintCx<'_> {
     }
 
     /// Draw a line from `a` to `b` (local points), `width` points wide.
+    /// A line horizontal or vertical on the device snaps: its width rounds
+    /// to whole pixels (at least 1), its ends go to pixel edges, and an
+    /// odd-width line covers the pixel row (or column) that holds its
+    /// coordinate, from `floor(v)` to `floor(v) + 1` in device pixels. So a
+    /// line at a node's bottom edge (`y` = its height) draws just below
+    /// the node; a divider along that edge goes half a point inside, at
+    /// `height - 0.5`. Other lines are not moved.
+    #[inline]
     pub fn draw_line(&mut self, a: [f32; 2], b: [f32; 2], width: f32, paint: Paint) {
+        let line = self.line(a, b, width, paint).with_common_flags(flags::SNAP);
+        self.scratch.push(&line);
+    }
+
+    /// Draw a line from `a` to `b` (local points) one device pixel wide at
+    /// every scale, for dividers and grid lines; it snaps as
+    /// [`Self::draw_line`]'s lines do.
+    #[inline]
+    pub fn draw_hairline(&mut self, a: [f32; 2], b: [f32; 2], paint: Paint) {
+        let line = self
+            .line(a, b, 1.0, paint)
+            .with_common_flags(flags::SNAP | flags::PIXEL_FIXED);
+        self.scratch.push(&line);
+    }
+
+    fn line(&self, a: [f32; 2], b: [f32; 2], width: f32, paint: Paint) -> LineRec {
         let [x, y] = self.base;
-        let line = LineRec::new(
+        LineRec::new(
             [a[0] + x, a[1] + y],
             [b[0] + x, b[1] + y],
             width,
             paint,
             self.row,
-        );
-        self.scratch.push(&line);
+        )
     }
 
     /// Draw `f`'s records with `row`, one of the node's own rows, in that
