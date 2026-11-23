@@ -102,6 +102,9 @@ impl DemoScene {
         WindowConfig {
             max_quads: 4096,
             max_lines: 4096,
+            // The scene draws no glyph, so their room and the scale they
+            // are drawn at (only the glyph kind reads it) do not matter.
+            max_glyphs: 4096,
             transient_records: 256,
             budget_bytes: 1 << 20,
             max_rows: 16,
@@ -111,6 +114,7 @@ impl DemoScene {
             staging_region_bytes: 256 << 10,
             clear: clear(),
             gpu_timing_frames: 0,
+            scale: 1.0,
         }
     }
 

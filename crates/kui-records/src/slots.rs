@@ -115,7 +115,7 @@ impl SlotFormat {
 /// |---|---|---|
 /// | 0 | `location` | [`SlotFormat::Coverage`]: the byte offset in the glyph heap of a w × h block, rows top to bottom, w bytes each |
 /// | 4 | `size` | w (low 16 bits) and h (high 16), device px |
-/// | 8 | `aux` | the bearing: x (low) and y (high) as i16 device px, y down, from the glyph origin to the raster's top-left (`RasterImage::offset()`, which is `[left, -top]`) |
+/// | 8 | `aux` | the bearing: x (low) and y (high) as i16 device px, y down, from the glyph's whole device pixel to the raster's top-left (the rasterizer's placement, `[left, -top]`) |
 /// | 12 | `info` | the generation (bits 0-7) and the [`SlotFormat`] (bits 8-15); bits 16-31 are 0 |
 ///
 /// A record draws nothing from an entry whose generation differs from its
@@ -156,8 +156,9 @@ impl SlotEntry {
     pub const FORMAT_MASK: u32 = 0xff << Self::FORMAT_SHIFT;
 
     /// The entry for a resident raster: `size` is w and h, `bearing` the
-    /// offset from the glyph origin to the raster's top-left (y down), and
-    /// `generation` the slot's, which records must hold to draw it.
+    /// offset from the glyph's whole device pixel to the raster's top-left
+    /// (y down), and `generation` the slot's, which records must hold to
+    /// draw it.
     pub const fn new(
         location: u32,
         size: [u16; 2],
@@ -183,8 +184,8 @@ impl SlotEntry {
         [self.size as u16, (self.size >> 16) as u16]
     }
 
-    /// The offset from the glyph origin to the raster's top-left, x and y
-    /// (y down), device px.
+    /// The offset from the glyph's whole device pixel to the raster's
+    /// top-left, x and y (y down), device px.
     pub const fn bearing(self) -> [i16; 2] {
         [self.aux as u16 as i16, (self.aux >> 16) as u16 as i16]
     }

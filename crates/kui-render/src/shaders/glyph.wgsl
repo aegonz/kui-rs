@@ -1,0 +1,207 @@
+// Glyphs: each GlyphRec one glyph's coverage raster, read from the glyph
+// heap where its slot's entry says, tinted by its paint, under its row's
+// transform.
+//
+// A record draws nothing when its slot index is past the slot table, its
+// generation is not the entry's or is 0 (an assignment whose raster is not
+// resident), the entry is not coverage, the raster is empty, or its block
+// would pass the heap's end.
+//
+// Two paths, chosen per record by its row's linear part:
+// - Normal: the part is the window's scale times the identity (to a part
+//   in 10^5), the row of a glyph laid out at the scale it was rasterized
+//   at. The glyph's device origin, snapped to the nearest pixel edge with
+//   SNAP, plus the raster's bearing gives the raster's top-left corner;
+//   the strip is the raster, w × h device pixels, and each pixel reads the
+//   one texel it lies on: floor(pixel centre − corner), from the flat
+//   corner, so clamping the strip to a clip moves no texel.
+// - Transformed: any other part (a zoom, a turn). The raster maps through
+//   the part over the scale, so it stays inside its run's footprint; the
+//   strip is the raster grown by a texel each side, and each pixel maps
+//   back through the inverse and filters four texels bilinearly, texels
+//   past the raster reading 0. Its origin is not snapped.
+//
+// Coverage is one byte a pixel, four to a heap word, low byte first; the
+// colour is the paint, linear and premultiplied, times the row's opacity,
+// the coverage and the pixel's share inside the row's clip.
+
+const GLYPH_NORMAL: u32 = 0u;
+const GLYPH_TRANSFORMED: u32 = 1u;
+// How far a row's linear part may be from the scale times the identity,
+// relative to the scale, and still draw texel for pixel.
+const GLYPH_SCALE_EPSILON: f32 = 1.0e-5;
+// How far off a device axis an axis may be, relative to its length, and
+// still clamp to the clip.
+const GLYPH_AXIS_EPSILON: f32 = 1.0e-4;
+
+struct GlyphOut {
+    @builtin(position) position: vec4<f32>,
+    // Linear premultiplied, with the row's opacity.
+    @location(0) @interpolate(flat) color: vec4<f32>,
+    // The raster's top-left corner in device pixels.
+    @location(1) @interpolate(flat) corner: vec2<f32>,
+    // The raster's heap byte offset, w, h, and the path.
+    @location(2) @interpolate(flat) raster: vec4<u32>,
+    // The transformed path's map from device pixels to texels, by columns.
+    @location(3) @interpolate(flat) inverse: vec4<f32>,
+    // The row whose clip box the strip crosses, or KUI_NO_CLIP.
+    @location(4) @interpolate(flat) clip_row: u32,
+}
+
+// The glyph's pixels when it draws nothing: every corner on one point
+// outside the target.
+fn glyph_nothing() -> GlyphOut {
+    var out: GlyphOut;
+    out.position = vec4(2.0, 2.0, 0.0, 1.0);
+    return out;
+}
+
+// Whether a row's columns `ex` and `ey` are `scale` times the identity's.
+fn glyph_on_scale(ex: vec2<f32>, ey: vec2<f32>, scale: vec2<f32>) -> bool {
+    let tolerance = abs(scale) * GLYPH_SCALE_EPSILON;
+    return abs(ex.x - scale.x) <= tolerance.x && abs(ex.y) <= tolerance.x
+        && abs(ey.x) <= tolerance.y && abs(ey.y - scale.y) <= tolerance.y;
+}
+
+// Whether the axis `v` lies on a device axis.
+fn glyph_on_axes(v: vec2<f32>) -> bool {
+    return min(abs(v.x), abs(v.y)) <= GLYPH_AXIS_EPSILON * max(abs(v.x), abs(v.y));
+}
+
+@vertex
+fn vs_direct(
+    @builtin(vertex_index) vertex: u32,
+    @builtin(instance_index) instance: u32,
+) -> GlyphOut {
+    return glyph_vertex(vertex, instance);
+}
+
+@vertex
+fn vs_ordered(
+    @builtin(vertex_index) vertex: u32,
+    @builtin(instance_index) instance: u32,
+) -> GlyphOut {
+    let record = fetch_index(instance);
+    if kui_skipped(record) {
+        return glyph_nothing();
+    }
+    return glyph_vertex(vertex, record);
+}
+
+// Corner `vertex` of glyph `record`'s strip, clipped to its row's box.
+fn glyph_vertex(vertex: u32, record: u32) -> GlyphOut {
+    let glyph = kui_glyphs[record];
+    let index = glyph.slot & SLOT_REF_INDEX_MASK;
+    let generation = glyph.slot >> SLOT_REF_GENERATION_SHIFT;
+    if index >= arrayLength(&kui_slots) {
+        return glyph_nothing();
+    }
+    let entry = kui_slots[index];
+    let held = entry.info & SLOT_ENTRY_GENERATION_MASK;
+    let format = (entry.info & SLOT_ENTRY_FORMAT_MASK) >> SLOT_ENTRY_FORMAT_SHIFT;
+    let w = entry.size & 0xffffu;
+    let h = entry.size >> 16u;
+    if held == 0u || held != generation || format != SLOT_ENTRY_FORMAT_COVERAGE || w == 0u
+        || h == 0u {
+        return glyph_nothing();
+    }
+    // w × h fits in a u32 (both are 16 bits).
+    let heap = arrayLength(&kui_glyph_heap) * 4u;
+    let bytes = w * h;
+    if bytes > heap || entry.location > heap - bytes {
+        return glyph_nothing();
+    }
+    let row = kui_rows[glyph.row];
+    let ex = row.affine[0];
+    let ey = row.affine[1];
+    let scale = kui_globals.scale;
+    // The bearing's two i16 halves, sign-extended.
+    let bearing = vec2(
+        f32(bitcast<i32>(entry.aux << 16u) >> 16u),
+        f32(bitcast<i32>(entry.aux) >> 16u),
+    );
+    let size = vec2(f32(w), f32(h));
+    let unit = vec2(f32(vertex & 1u), f32(vertex >> 1u));
+    var origin = kui_to_device(row, glyph.origin);
+    var out: GlyphOut;
+    var p: vec2<f32>;
+    var centre: vec2<f32>;
+    var ext: vec2<f32>;
+    var on_axes = true;
+    if glyph_on_scale(ex, ey, scale) {
+        if (glyph.flags & FLAG_SNAP) != 0u {
+            origin = kui_snap(origin);
+        }
+        let corner = origin + bearing;
+        out.corner = corner;
+        out.raster = vec4(entry.location, w, h, GLYPH_NORMAL);
+        ext = size * 0.5;
+        centre = corner + ext;
+        p = corner + unit * size;
+    } else {
+        // Device pixels per texel along each texel axis.
+        let mx = ex / scale.x;
+        let my = ey / scale.y;
+        let det = mx.x * my.y - my.x * mx.y;
+        if !(abs(det) > 0.0) {
+            return glyph_nothing();
+        }
+        let corner = origin + mx * bearing.x + my * bearing.y;
+        out.corner = corner;
+        out.raster = vec4(entry.location, w, h, GLYPH_TRANSFORMED);
+        out.inverse = vec4(my.y, -mx.y, -my.x, mx.x) / det;
+        // The raster grown by a texel each side: the filter's reach.
+        let t = unit * (size + vec2(2.0)) - vec2(1.0);
+        p = corner + mx * t.x + my * t.y;
+        let half = size * 0.5 + vec2(1.0);
+        centre = corner + mx * (size.x * 0.5) + my * (size.y * 0.5);
+        ext = abs(mx) * half.x + abs(my) * half.y;
+        on_axes = glyph_on_axes(mx) && glyph_on_axes(my);
+    }
+    if kui_clip_misses(centre, ext, row.clip_box) {
+        return glyph_nothing();
+    }
+    if on_axes {
+        p = kui_clip_clamp(p, row.clip_box);
+    }
+    out.position = kui_to_clip(p);
+    out.clip_row = kui_clip_row(centre, ext, row.clip_box, glyph.row);
+    out.color = kui_paint(glyph.color, (glyph.flags & FLAG_LIT0) != 0u) * row.opacity;
+    return out;
+}
+
+// Texel `t`'s coverage in the raster at `raster.x`, `raster.y` × `raster.z`
+// texels: 0 outside it.
+fn glyph_texel(raster: vec4<u32>, t: vec2<i32>) -> f32 {
+    if any(t < vec2(0)) || t.x >= i32(raster.y) || t.y >= i32(raster.z) {
+        return 0.0;
+    }
+    let at = raster.x + u32(t.y) * raster.y + u32(t.x);
+    let word = kui_glyph_heap[at >> 2u];
+    return f32((word >> ((at & 3u) * 8u)) & 0xffu) / 255.0;
+}
+
+// The raster's coverage at the pixel.
+fn glyph_cover(in: GlyphOut) -> f32 {
+    let d = in.position.xy - in.corner;
+    if in.raster.w == GLYPH_NORMAL {
+        return glyph_texel(in.raster, vec2<i32>(floor(d)));
+    }
+    // In texels, from the first texel's centre.
+    let r = in.inverse.xy * d.x + in.inverse.zw * d.y - vec2(0.5);
+    let base = floor(r);
+    let f = r - base;
+    let t = vec2<i32>(base);
+    let top = mix(glyph_texel(in.raster, t), glyph_texel(in.raster, t + vec2(1, 0)), f.x);
+    let bottom = mix(
+        glyph_texel(in.raster, t + vec2(0, 1)),
+        glyph_texel(in.raster, t + vec2(1, 1)),
+        f.x,
+    );
+    return mix(top, bottom, f.y);
+}
+
+@fragment
+fn fs_glyph(in: GlyphOut) -> @location(0) vec4<f32> {
+    return in.color * glyph_cover(in) * kui_clip_share(in.position.xy, in.clip_row);
+}

@@ -179,9 +179,9 @@ fn noop_adapter(storage: u32) -> wgpu::Adapter {
 
 #[test]
 fn an_adapter_short_of_storage_bindings_is_refused_by_name() {
-    // The window's bind group binds six storage buffers to each stage.
-    let refused = DeviceShared::from_adapter(&noop_adapter(5), &DeviceOptions::default())
-        .expect_err("five storage buffers a stage is one short");
+    // The window's bind group binds nine storage buffers to each stage.
+    let refused = DeviceShared::from_adapter(&noop_adapter(8), &DeviceOptions::default())
+        .expect_err("eight storage buffers a stage is one short");
     assert!(
         matches!(refused, NoAdapter::Unsupported { .. }),
         "{refused:?}"
@@ -189,11 +189,11 @@ fn an_adapter_short_of_storage_bindings_is_refused_by_name() {
     let said = refused.to_string();
     assert!(
         said.contains("noop wgpu backend cannot run the renderer")
-            && said.contains("allows 5 storage buffers"),
+            && said.contains("allows 8 storage buffers"),
         "{said}"
     );
-    DeviceShared::from_adapter(&noop_adapter(6), &DeviceOptions::default())
-        .expect("six storage buffers a stage are enough");
+    DeviceShared::from_adapter(&noop_adapter(9), &DeviceOptions::default())
+        .expect("nine storage buffers a stage are enough");
 }
 
 #[test]

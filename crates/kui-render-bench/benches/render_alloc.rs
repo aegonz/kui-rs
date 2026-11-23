@@ -14,7 +14,9 @@
 //! `tick`, `move`, `move_flat`, `reshape`); and
 //! `render/list_flush_2k_<phase>/<backend>/{own,wgpu}`, the same list with
 //! flush rows at scale 2, for the phases that compute footprints
-//! and layers (`first`, `resize`, `reshape`).
+//! and layers (`first`, `resize`, `reshape`); and
+//! `render/glyphs_{static,tick}/<backend>/{own,wgpu}`, 2,000 labels of
+//! eight glyphs on the root row (tick: 200 labels rewritten a frame).
 //!
 //! Each row draws fenced frames (each after the last has completed, so
 //! every write is in place and the counts repeat exactly) and prints one
@@ -37,6 +39,7 @@ use kui_render::regions::AllocRegion;
 use kui_render::{DeviceOptions, DeviceShared, UploadRoute};
 use kui_render_bench::acceptance::{Drawn, SceneRun};
 use kui_render_bench::counters::{self, Counting, Snapshot as AllocSnapshot};
+use kui_render_bench::scenes::glyphs::{GlyphLabels, GlyphStyle};
 use kui_render_bench::scenes::lines::LineGrid;
 use kui_render_bench::scenes::list::{ListScene, ListSize, ListStyle};
 use kui_render_bench::scenes::quads::{GridSize, Phase, QuadGrid, QuadStyle};
@@ -203,6 +206,13 @@ fn render_alloc(c: &mut Criterion) {
             region,
             Drawn::InRects,
         );
+    }
+    let glyphs: MakeGrid = || Box::new(GlyphLabels::new(GlyphStyle::Glyphs));
+    for phase in [Phase::Static, Phase::Tick] {
+        for (region, name) in REGIONS {
+            let id = format!("glyphs_{}/{BACKEND}/{name}", phase.name());
+            row(&mut group, &id, glyphs, phase, region, Drawn::Whole);
+        }
     }
     group.finish();
 }

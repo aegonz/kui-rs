@@ -43,7 +43,10 @@ kui-core.workspace = true
 kui-host = { workspace = true, features = ["testing"] }
 kui-perf-schema.workspace = true
 kui-records.workspace = true
-kui-render.workspace = true
+# The glyph scenes put their synthetic rasters in the device's glyph heap
+# through the test-only fill path (`testing`): there is no raster worker
+# yet, and the bench cannot reach the text crate.
+kui-render = { workspace = true, features = ["testing"] }
 kui-types.workspace = true
 # getloadavg, recorded per run.
 libc = "0.2.186"

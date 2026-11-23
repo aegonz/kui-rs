@@ -6,12 +6,13 @@
 //! one line here; the harness does not change.
 
 use kui_records::FrameDelta;
-use kui_render::WindowConfig;
+use kui_render::{DeviceShared, WindowConfig};
 
 use crate::harness::SceneEntry;
 
 pub mod board;
 pub mod composite;
+pub mod glyphs;
 pub mod lines;
 pub mod list;
 pub mod quads;
@@ -25,7 +26,7 @@ pub type MakeGrid = fn() -> Box<dyn SceneGrid>;
 /// they stand, the window it needs and each frame's delta.
 pub trait SceneGrid {
     /// The scene's family in reports and bench IDs: `quads`, `rrect`,
-    /// `lines` or `ui/list`.
+    /// `lines`, `glyphs` or `ui/list`.
     fn family(&self) -> &'static str;
     /// Its size in reports: `1k`, `145k`, `50k`, `2k` or `200`.
     fn size_name(&self) -> &'static str;
@@ -39,6 +40,11 @@ pub trait SceneGrid {
     fn next(&mut self, phase: quads::Phase, delta: &mut FrameDelta);
     /// The phases the acceptance run measures on the scene.
     fn phases(&self) -> &'static [quads::Phase];
+    /// Put what the scene draws from on `shared` before its FULL frame (the
+    /// glyph scenes' rasters); most scenes need nothing.
+    fn prepare(&self, shared: &DeviceShared) {
+        let _ = shared;
+    }
 }
 
 /// Every registered scene.

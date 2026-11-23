@@ -1,11 +1,12 @@
 //! The device every window of a process draws with: its features and
 //! limits, the pipelines, and the upload route.
 //!
-//! **The split.** [`DeviceShared`] holds what every window shares and only
-//! reads once it is made: the device and its queue, the adapter's
-//! description, the upload route, the bind group layout and the pipelines,
-//! the device-lost flag, and the maintain lock. It is `Send + Sync`, shared
-//! by `Arc`. Each [`crate::WindowRenderer`] owns everything it writes: its
+//! **The split.** [`DeviceShared`] holds what every window shares: the
+//! device and its queue, the adapter's description, the upload route, the
+//! bind group layout and the pipelines, the device-lost flag, the maintain
+//! lock, and the glyph atlas (the one heap of glyph rasters and its key
+//! map, behind its own lock: `atlas`). It is `Send + Sync`, shared by
+//! `Arc`. Each [`crate::WindowRenderer`] owns everything it writes: its
 //! slabs and their mapped pointers, its store, rows, staging ring,
 //! completion check and bind group, and its counters, the lock waits it
 //! met included. A window is `Send`, so it can live on its own render
@@ -15,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
+use crate::atlas::{self, AtlasStats, GlyphAtlas};
 use crate::composite;
 use crate::kinds::{self, Kinds};
 use crate::upload::{UploadRoute, mapped};
@@ -48,6 +50,24 @@ pub struct LockWaits {
     /// The waits by length: bucket 0 holds those under 1 µs, bucket `b`
     /// those from 2^(b-1) to 2^b µs, and the last one everything longer.
     pub buckets: [u64; LockWaits::BUCKETS],
+}
+
+/// Take `lock`, counting the take in `waits`: a free lock costs its one
+/// `try_lock`; only a held one reads the clock, around the wait. A
+/// poisoned lock is taken as it is (no lock holder here panics while its
+/// data is half written).
+pub(crate) fn lock_counted<'a, T>(lock: &'a Mutex<T>, waits: &mut LockWaits) -> MutexGuard<'a, T> {
+    waits.taken += 1;
+    match lock.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            let start = Instant::now();
+            let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            waits.record(start.elapsed());
+            guard
+        }
+    }
 }
 
 impl LockWaits {
@@ -120,6 +140,10 @@ pub struct DeviceOptions {
     pub upload: Option<UploadRoute>,
     /// Act as if no adapter exists (the bench's loud-failure check).
     pub force_no_adapter: bool,
+    /// The glyph heap's bytes, made whole with the device
+    /// ([`crate::DEFAULT_GLYPH_HEAP_BYTES`] by default): rounded down to
+    /// 16-byte units, at most the device's largest storage binding.
+    pub glyph_heap_bytes: u64,
 }
 
 impl Default for DeviceOptions {
@@ -128,6 +152,7 @@ impl Default for DeviceOptions {
             power: wgpu::PowerPreference::HighPerformance,
             upload: None,
             force_no_adapter: false,
+            glyph_heap_bytes: atlas::DEFAULT_HEAP_BYTES,
         }
     }
 }
@@ -249,6 +274,7 @@ pub struct DeviceShared {
     maintain: Mutex<()>,
     pub(crate) kinds: Kinds,
     pub(crate) composite: composite::Pipelines,
+    pub(crate) atlas: GlyphAtlas,
 }
 
 impl std::fmt::Debug for DeviceShared {
@@ -343,6 +369,7 @@ impl DeviceShared {
             .then(|| queue.get_timestamp_period());
         let kinds = Kinds::new(&device);
         let composite = composite::Pipelines::new(&device);
+        let atlas = GlyphAtlas::new(&device, route, options.glyph_heap_bytes);
         let shared = Self {
             device,
             queue,
@@ -353,6 +380,7 @@ impl DeviceShared {
             maintain: Mutex::new(()),
             kinds,
             composite,
+            atlas,
         };
         // Any lazy set-up of the lock happens here, not on a frame.
         drop(shared.maintain(&mut LockWaits::default()));
@@ -360,17 +388,7 @@ impl DeviceShared {
     }
 
     fn maintain(&self, waits: &mut LockWaits) -> MutexGuard<'_, ()> {
-        waits.taken += 1;
-        match self.maintain.try_lock() {
-            Ok(guard) => guard,
-            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => {
-                let start = Instant::now();
-                let guard = self.maintain.lock().unwrap_or_else(PoisonError::into_inner);
-                waits.record(start.elapsed());
-                guard
-            }
-        }
+        lock_counted(&self.maintain, waits)
     }
 
     /// Submit `commands` to the queue, under the device's maintain lock.
@@ -490,5 +508,27 @@ impl DeviceShared {
     /// Whether the device was lost (or destroyed). Read once per frame.
     pub fn is_lost(&self) -> bool {
         self.lost.load(Ordering::Acquire)
+    }
+
+    /// The glyph atlas's counters and gauges: what its heap holds, and the
+    /// rasters it could not place. Takes the atlas lock: read it off the
+    /// frame path.
+    pub fn glyph_atlas_stats(&self) -> AtlasStats {
+        self.atlas.stats()
+    }
+
+    /// Put `raster`, the coverage of the glyph `key` names, in the glyph
+    /// heap, from any thread: a test's and the bench's stand-in for the
+    /// raster worker. A key that has an entry already is not written again
+    /// (`Ok`, or the entry's error when it was never placed). A slot
+    /// assigned to `key` from then on shows it; a slot assigned before
+    /// waits, at generation 0, until it is assigned again.
+    #[cfg(feature = "testing")]
+    pub fn fill_glyph(
+        &self,
+        key: kui_records::GlyphKeyBits,
+        raster: &atlas::GlyphRaster<'_>,
+    ) -> Result<(), atlas::GlyphUnplaced> {
+        self.atlas.fill(&self.queue, key, raster)
     }
 }

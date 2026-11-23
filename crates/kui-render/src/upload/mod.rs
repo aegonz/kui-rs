@@ -64,6 +64,9 @@ pub(crate) enum SlabId {
     Dashes = 5,
     /// The order ring (`encode`).
     Order = 6,
+    Glyphs = 7,
+    /// The slot table (`atlas`).
+    Slots = 8,
 }
 
 impl SlabId {
@@ -77,10 +80,12 @@ impl SlabId {
         Self::Lines,
         Self::Dashes,
         Self::Order,
+        Self::Glyphs,
+        Self::Slots,
     ];
 }
 
-const SLABS: usize = 7;
+const SLABS: usize = 9;
 
 /// A slab: mapped on the product route, plain on the degraded one.
 enum Slab {

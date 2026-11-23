@@ -11,22 +11,27 @@
 //! coverage then comes from tiny-skia's scan converter, a renderer the
 //! shaders share no code with. Only what this crate's tests and
 //! `kui-render`'s pixel tests draw is covered: quads (fill, radii, inset
-//! border, shadow) and lines (width, caps, dashes). Row clips are not
-//! applied.
+//! border, shadow), lines (width, caps, dashes) and glyphs (a coverage
+//! raster placed, filtered under a transformed row, and tinted:
+//! [`render_with_glyphs`]). Row clips are not applied.
 //!
 //! The crate depends on `kui-records`, `kui-types` and tiny-skia only:
 //! never on the framework or the renderer it judges.
 
 mod canvas;
 mod compare;
+mod glyph;
 mod line;
 mod quad;
 
 use image::RgbaImage;
-use kui_records::{DashEntry, LineRec, PaletteEntry, QuadRec, Record, RowResolved};
+use kui_records::{
+    DashEntry, GlyphRec, LineRec, PaletteEntry, QuadRec, Record, RowResolved, flags,
+};
 
 pub use canvas::{Canvas, Coverage, PixelRect, decode, encode, paint_linear, unorm};
 pub use compare::{OracleFailure, OracleReport, OracleTolerance, PixelClass, delta};
+pub use glyph::{GlyphSlot, Glyphs};
 
 use crate::quad::Edge;
 
@@ -56,6 +61,8 @@ pub enum Item {
     Quad(QuadRec),
     /// A line segment.
     Line(LineRec),
+    /// A glyph, drawn from its slot ([`render_with_glyphs`]).
+    Glyph(GlyphRec),
 }
 
 impl From<QuadRec> for Item {
@@ -67,6 +74,12 @@ impl From<QuadRec> for Item {
 impl From<LineRec> for Item {
     fn from(line: LineRec) -> Self {
         Self::Line(line)
+    }
+}
+
+impl From<GlyphRec> for Item {
+    fn from(glyph: GlyphRec) -> Self {
+        Self::Glyph(glyph)
     }
 }
 
@@ -104,8 +117,14 @@ impl OracleFrame {
     }
 }
 
-/// Draw `items` in order over `scene`'s clear colour.
+/// Draw `items` in order over `scene`'s clear colour; glyphs draw nothing
+/// (they have no slots: [`render_with_glyphs`]).
 pub fn render(scene: &Scene<'_>, items: &[Item]) -> OracleFrame {
+    render_with_glyphs(scene, &Glyphs::default(), items)
+}
+
+/// As [`render`], glyph records drawn from `glyphs`' slots at its scale.
+pub fn render_with_glyphs(scene: &Scene<'_>, glyphs: &Glyphs<'_>, items: &[Item]) -> OracleFrame {
     let frame = PixelRect::frame(scene.width, scene.height);
     let mut canvas = Canvas::new(frame);
     for y in 0..frame.bottom {
@@ -117,6 +136,7 @@ pub fn render(scene: &Scene<'_>, items: &[Item]) -> OracleFrame {
         match item {
             Item::Quad(quad) => draw_quad(&mut canvas, scene, quad),
             Item::Line(line) => draw_line(&mut canvas, scene, line),
+            Item::Glyph(glyph) => draw_glyph(&mut canvas, scene, glyphs, glyph),
         }
     }
     let image = canvas.to_image();
@@ -162,6 +182,18 @@ fn draw_quad(canvas: &mut Canvas, scene: &Scene<'_>, quad: &QuadRec) {
             canvas.blend_premultiplied(x, y, out);
         }
     }
+}
+
+fn draw_glyph(canvas: &mut Canvas, scene: &Scene<'_>, glyphs: &Glyphs<'_>, glyph: &GlyphRec) {
+    let Some(row) = scene.rows.get(glyph::row(glyph) as usize) else {
+        return;
+    };
+    let Some(coverage) = glyph::coverage(glyph, row, glyphs, canvas.area()) else {
+        return;
+    };
+    let literal = glyph.flags() & flags::LIT0 != 0;
+    let color = paint_linear(glyph.color().decode(literal), scene.palette).map(|c| c * row.opacity);
+    canvas.paint(&coverage, color);
 }
 
 fn draw_line(canvas: &mut Canvas, scene: &Scene<'_>, line: &LineRec) {
@@ -254,5 +286,77 @@ mod tests {
         let mut shifted = frame.image().clone();
         shifted.put_pixel(8, 9, image::Rgba([255, 0, 0, 255]));
         assert!(!frame.compare(&shifted, OracleTolerance::LINE_EDGES).passed);
+    }
+    #[test]
+    fn a_glyph_places_its_texels_from_its_snapped_origin_and_bearing() {
+        let palette = palette();
+        let rows = [RowResolved::IDENTITY];
+        // 3 × 2 texels: 255, 0, 128 / 0, 255, 0.
+        let coverage = [255, 0, 128, 0, 255, 0];
+        let slots = [GlyphSlot {
+            generation: 4,
+            size: [3, 2],
+            bearing: [1, -2],
+            coverage: &coverage,
+        }];
+        let glyphs = Glyphs {
+            scale: 1.0,
+            slots: &slots,
+        };
+        let slot = kui_records::SlotRef::new(0, 4).unwrap();
+        let glyph = GlyphRec::new([5.4, 6.6], slot, Paint::slot(1), RowIndex::ZERO)
+            .with_common_flags(flags::SNAP);
+        let frame = render_with_glyphs(&scene(&palette, &rows), &glyphs, &[glyph.into()]);
+        // The origin snaps to (5, 7); the raster's top-left is (6, 5).
+        assert_eq!(frame.image().get_pixel(6, 5).0, [255, 0, 0, 255]);
+        assert_eq!(frame.image().get_pixel(7, 5).0, [0; 4]);
+        assert_eq!(frame.image().get_pixel(8, 5).0[3], 128);
+        assert_eq!(frame.image().get_pixel(7, 6).0, [255, 0, 0, 255]);
+        assert_eq!(
+            frame.image().get_pixel(5, 5).0,
+            [0; 4],
+            "left of the raster"
+        );
+        let stale = GlyphRec::new([5.4, 6.6], slot.reused(), Paint::slot(1), RowIndex::ZERO);
+        let none = render_with_glyphs(&scene(&palette, &rows), &glyphs, &[stale.into()]);
+        assert!(
+            none.image().pixels().all(|p| p.0 == [0; 4]),
+            "a stale record"
+        );
+        let plain = render(&scene(&palette, &rows), &[glyph.into()]);
+        assert!(plain.image().pixels().all(|p| p.0 == [0; 4]), "no slots");
+    }
+
+    #[test]
+    fn a_zoomed_glyph_filters_its_texels_and_covers_its_mapped_box() {
+        let palette = palette();
+        // Twice the window's scale: each texel covers 2 × 2 pixels.
+        let rows = [RowResolved::new(
+            [[2.0, 0.0], [0.0, 2.0], [0.0, 0.0]],
+            1.0,
+            RowResolved::IDENTITY.clip,
+            RowResolved::UNCLIPPED_BOX,
+        )];
+        let coverage = [255; 16];
+        let slots = [GlyphSlot {
+            generation: 1,
+            size: [4, 4],
+            bearing: [0, 0],
+            coverage: &coverage,
+        }];
+        let glyphs = Glyphs {
+            scale: 1.0,
+            slots: &slots,
+        };
+        let slot = kui_records::SlotRef::new(0, 1).unwrap();
+        let glyph = GlyphRec::new([2.0, 2.0], slot, Paint::slot(1), RowIndex::ZERO);
+        let frame = render_with_glyphs(&scene(&palette, &rows), &glyphs, &[glyph.into()]);
+        // The raster maps to (4, 4)..(12, 12); inside, every tap is 1.
+        assert_eq!(frame.image().get_pixel(5, 5).0, [255, 0, 0, 255]);
+        assert_eq!(frame.image().get_pixel(10, 10).0, [255, 0, 0, 255]);
+        // At the edge the filter blends with the zero past the raster.
+        let edge = frame.image().get_pixel(4, 8).0[3];
+        assert!(edge > 0 && edge < 255, "{edge}");
+        assert_eq!(frame.image().get_pixel(2, 8).0, [0; 4]);
     }
 }

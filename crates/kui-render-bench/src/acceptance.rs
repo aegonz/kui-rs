@@ -19,6 +19,7 @@ use kui_render::{
 
 use crate::counters::Snapshot as AllocSnapshot;
 use crate::scenes::board::QuoteBoard;
+use crate::scenes::glyphs::{GlyphLabels, GlyphStyle};
 use crate::scenes::lines::LineGrid;
 use crate::scenes::list::{FLUSH_FAMILY, ListRows, ListScene, ListSize, ListStyle};
 use crate::scenes::quads::{self, GridSize, Phase, QuadGrid, QuadStyle};
@@ -382,6 +383,7 @@ impl SceneRun {
         };
         let mut window = WindowRenderer::new(shared, config);
         let target = RetainedTarget::new(shared, quads::TARGET.0, quads::TARGET.1);
+        grid.prepare(shared);
         let full = grid.full();
         let palette: u64 = full
             .palette_writes()
@@ -763,13 +765,15 @@ fn load_average() -> Option<f64> {
 /// It runs every scene and phase paced (sleeping, then spinning) and back
 /// to back, one line each on stdout. `--frames=N` sets the measured frames
 /// per phase (default 480); `--family=NAME` runs only that family's scenes
-/// (`quads`, `rrect`, `lines`, `ui/list` or `ui/list_flush`), or `damage`
-/// runs the damage family alone ([`damage_main`]). With the
+/// (`quads`, `rrect`, `lines`, `glyphs`, `ui/list` or `ui/list_flush`), or
+/// `damage` runs the damage family alone ([`damage_main`]). With the
 /// `metrics` feature the list scenes also run each phase paced (sleeping,
 /// then spinning) with the per-run reference renderer, and a summary
 /// follows (`list_summary`). The flush rows and their reference
 /// (`ui/list_flush`, 2,000 rows at scale 2 and at 1) run spinning only, and
-/// their summary follows (`flush_summary`).
+/// their summary follows (`flush_summary`). The glyph labels and their
+/// quad equivalents run spinning only, and their summary follows
+/// (`glyph_summary`).
 pub fn main(args: impl Iterator<Item = String>) -> i32 {
     let (mut frames, mut family) = (480, None);
     for arg in args {
@@ -803,11 +807,15 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
         damage_main(&shared, frames);
         return 0;
     }
-    let grids: [MakeGrid; 11] = [
+    let grids: [MakeGrid; 15] = [
         || Box::new(QuadGrid::new(GridSize::K1)),
         || Box::new(QuadGrid::new(GridSize::K145)),
         || Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded)),
         || Box::new(LineGrid::new()),
+        || Box::new(GlyphLabels::new(GlyphStyle::Glyphs)),
+        || Box::new(GlyphLabels::new(GlyphStyle::TurnedGlyphs)),
+        || Box::new(GlyphLabels::new(GlyphStyle::Quads)),
+        || Box::new(GlyphLabels::new(GlyphStyle::TurnedQuads)),
         || Box::new(ListScene::new(ListSize::Rows2k)),
         || Box::new(ListScene::new(ListSize::Rows200)),
         || Box::new(ListScene::new(ListSize::Rows20k)),
@@ -816,7 +824,7 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
         || Box::new(ListScene::with_style(ListSize::Rows2k, ListStyle::FLUSH[2])),
         || Box::new(ListScene::with_style(ListSize::Rows2k, ListStyle::FLUSH[3])),
     ];
-    let (mut lists, mut flush) = (Vec::new(), Vec::new());
+    let (mut lists, mut flush, mut glyphs) = (Vec::new(), Vec::new(), Vec::new());
     for grid in grids {
         let grid = grid();
         if family
@@ -827,6 +835,7 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
         }
         let list = grid.family() == LIST;
         let flushed = grid.family() == FLUSH_FAMILY;
+        let glyph = grid.family() == GLYPHS;
         let mut run = SceneRun::with_grid(&shared, grid, GPU_TIMING_FRAMES);
         let (written, uploaded) = run.setup_bytes;
         println!(
@@ -834,7 +843,7 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
             run.grid.family(),
             run.grid.size_name()
         );
-        let pacings: &[Pacing] = if flushed {
+        let pacings: &[Pacing] = if flushed || glyph {
             &[Pacing::PacedSpin]
         } else {
             &[Pacing::Paced, Pacing::PacedSpin, Pacing::BackToBack]
@@ -847,6 +856,8 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
                     lists.push(report);
                 } else if flushed {
                     flush.push(report);
+                } else if glyph {
+                    glyphs.push(report);
                 }
             }
         }
@@ -868,7 +879,51 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
     }
     list_summary(&lists);
     flush_summary(&flush);
+    glyph_summary(&glyphs);
     0
+}
+
+/// The glyph scenes' family.
+const GLYPHS: &str = "glyphs";
+
+/// The glyph scenes' summary: per phase, the GPU p50 of the labels drawn
+/// as glyphs and as their quads, on the root row (the normal path) and on
+/// the turned row (the transformed path), each glyph row's over its quads'
+/// (`gpu_ratio`), and the render call's CPU p50 of the two glyph rows.
+fn glyph_summary(reports: &[PhaseReport]) {
+    let find = |style: GlyphStyle, phase: Phase| {
+        reports
+            .iter()
+            .find(|report| report.scene == style.size_name() && report.phase == phase)
+    };
+    let gpu = |report: &PhaseReport| report.gpu_ms.map(|spread| spread.p50);
+    let text = |value: Option<f64>| value.map_or_else(|| "none".to_owned(), |v| format!("{v:.3}"));
+    let ratio = |glyphs: Option<f64>, quads: Option<f64>| match (glyphs, quads) {
+        (Some(glyphs), Some(quads)) if quads > 0.0 => format!("{:.2}", glyphs / quads),
+        _ => "none".to_owned(),
+    };
+    for phase in [Phase::Static, Phase::Tick] {
+        let rows = GlyphStyle::ALL.map(|style| find(style, phase));
+        let [Some(normal), Some(turned), Some(quads), Some(turned_quads)] = rows else {
+            continue;
+        };
+        let (normal_gpu, turned_gpu) = (gpu(normal), gpu(turned));
+        let (quads_gpu, turned_quads_gpu) = (gpu(quads), gpu(turned_quads));
+        println!(
+            "{GLYPHS} summary phase={} glyphs_gpu_ms={} quads_gpu_ms={} gpu_ratio={} \
+             turned_gpu_ms={} turned_quads_gpu_ms={} turned_gpu_ratio={} \
+             glyphs_render_us_p50={:.1} turned_render_us_p50={:.1}",
+            phase.name(),
+            text(normal_gpu),
+            text(quads_gpu),
+            ratio(normal_gpu, quads_gpu),
+            text(turned_gpu),
+            text(turned_quads_gpu),
+            ratio(turned_gpu, turned_quads_gpu),
+            normal.render_us.p50,
+            turned.render_us.p50,
+        );
+    }
 }
 
 /// The flush rows' summary: per phase and scale, the draws of the
