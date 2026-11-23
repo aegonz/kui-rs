@@ -37,11 +37,18 @@
 //!   the frame lays the new tile out, and the re-test after the present
 //!   extends the index by its leaf. It measures 240 frames after 60, since
 //!   each frame measures and places the column's 100,000 children again.
-//! - `core/reconcile_10k_{equal,one}`: a root that reconciles 10,000 keyed
-//!   children, each bound to a `u64` its Paint reads. Per frame the root's
-//!   Build re-runs and compares every child: all equal (each skipped), or
-//!   one unequal, whose Paint alone re-runs. What a parent's re-run costs
-//!   a child, compare included.
+//! - `core/hit_10k_move`: a column of 10,000 tiles, with one tile moved by
+//!   a lease each frame (8 places down, then back) before the pointer's
+//!   move: what a drag that reorders a list costs the hit index, which
+//!   follows the move, and the column's layout.
+//! - `core/reconcile_10k_{equal,one,move,move_down}`: a root that
+//!   reconciles 10,000 keyed children, each bound to a `u64` its Paint
+//!   reads. Per frame the root's Build re-runs and compares every child:
+//!   all equal (each skipped), one unequal, whose Paint alone re-runs, or
+//!   one moved 8 places up, which the reconcile does in one move, or 8
+//!   places down, which it does in two long ones (behind the unnamed
+//!   children, then back). What a parent's re-run costs a child, compare
+//!   included.
 //!
 //! The frames themselves are `kui_core::ab`'s: base's copy of this file is
 //! built against head's `kui-core`, so it names none of the cells' API, and
@@ -87,15 +94,26 @@ const LAYOUT: [(&str, LayoutStep); 2] = [
 const GRID: &str = "core/layout_grid_auto_1k";
 
 /// The hit-test workloads.
-const HITS: [&str; 3] = ["core/pointer_1k", "core/hit_100k", "core/hit_100k_append"];
+const HITS: [&str; 4] = [
+    "core/pointer_1k",
+    "core/hit_100k",
+    "core/hit_100k_append",
+    "core/hit_10k_move",
+];
 
-/// The reconcile workloads: all children equal, then one unequal.
-const RECONCILE: [&str; 2] = ["core/reconcile_10k_equal", "core/reconcile_10k_one"];
+/// The reconcile workloads: all children equal, one unequal, one moved
+/// up, one moved down.
+const RECONCILE: [&str; 4] = [
+    "core/reconcile_10k_equal",
+    "core/reconcile_10k_one",
+    "core/reconcile_10k_move",
+    "core/reconcile_10k_move_down",
+];
 /// The reconcile workloads' children.
 const SIBLINGS: usize = 10_000;
 
 /// The workloads, in report order.
-pub const NAMES: [&str; 16] = [
+pub const NAMES: [&str; 19] = [
     "core/cell_store",
     "core/cell_store_equal",
     ROWS[0].0,
@@ -110,8 +128,11 @@ pub const NAMES: [&str; 16] = [
     HITS[0],
     HITS[1],
     HITS[2],
+    HITS[3],
     RECONCILE[0],
     RECONCILE[1],
+    RECONCILE[2],
+    RECONCILE[3],
 ];
 
 /// Run the workload `name` (one of [`NAMES`]).
@@ -145,6 +166,18 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
         let mut load = ReconcileLoad::new(SIBLINGS);
         return measure(name, advisory, |k| {
             black_box(load.frame_one(k));
+        });
+    }
+    if name == RECONCILE[2] {
+        let mut load = ReconcileLoad::new(SIBLINGS);
+        return measure(name, advisory, |k| {
+            black_box(load.frame_move(k));
+        });
+    }
+    if name == RECONCILE[3] {
+        let mut load = ReconcileLoad::new(SIBLINGS);
+        return measure(name, advisory, |k| {
+            black_box(load.frame_move_down(k));
         });
     }
     let &(_, cells, stored) = ROWS
@@ -198,6 +231,7 @@ fn hits(name: &str, advisory: bool) -> WorkloadRun {
     let mut load = match name {
         "core/pointer_1k" => HitLoad::pointer_1k(),
         "core/hit_100k" => HitLoad::hit_100k(false),
+        "core/hit_10k_move" => HitLoad::hit_10k_move(),
         _ => HitLoad::hit_100k(true),
     };
     let (warmup, frames) = if name == HITS[2] {
