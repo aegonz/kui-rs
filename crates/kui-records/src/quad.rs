@@ -267,6 +267,16 @@ mod tests {
             "kind bits are not taken"
         );
         assert_eq!(quad.radii_f32(), [1.0, 2.0, 3.0, 4.0]);
+        let named = CornerRadii {
+            top_left: 1.0,
+            top_right: 2.0,
+            bottom_right: 3.0,
+            bottom_left: 4.0,
+        };
+        assert_eq!(
+            quad.with_corner_radii(named).radii_f32(),
+            [1.0, 2.0, 3.0, 4.0]
+        );
         assert_eq!(quad.variant(), Some(QuadVariant::Rect));
         assert_eq!(quad.row, 4);
         let refilled = quad.with_fill(Paint::Literal(Color::BLUE));

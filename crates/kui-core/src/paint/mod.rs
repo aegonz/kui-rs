@@ -49,6 +49,7 @@ use kui_records::{
 };
 
 use crate::node::{LabelChange, NodeFlags, NodeId, NodeTable, RecordReserve};
+pub use kui_types::CornerRadii;
 use store::{Block, Chunk, Store};
 pub use verbs::{Border, Shadow};
 

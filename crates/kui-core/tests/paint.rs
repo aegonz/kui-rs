@@ -6,7 +6,7 @@
 use kui_core::cells::Local;
 use kui_core::layout::Size;
 use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind, RecordReserve, SegmentSpec};
-use kui_core::paint::{Border, PaintStats, Shadow};
+use kui_core::paint::{Border, CornerRadii, PaintStats, Shadow};
 #[cfg(feature = "mutants")]
 use kui_core::phase::EdgeMutant;
 use kui_core::phase::{
@@ -20,7 +20,6 @@ use kui_records::{
     QuadRec, QuadVariant, Record, RowIndex, RowKind, RowLocal, RowWrite, SNAP_PAD_PX, SegmentId,
     flags,
 };
-use kui_types::CornerRadii;
 
 const CAP: DeltaCapacity = DeltaCapacity {
     arena_bytes: 64 << 10,
@@ -1954,9 +1953,10 @@ fn a_rounded_fill_carries_its_radii_at_its_base() {
 
 /// What [`Shaped`] draws.
 const FACE: [f32; 4] = [1.0, 2.0, 41.0, 22.0];
-const CORNERS: CornerRadii = CornerRadii::all(6.0);
+const RADIUS: f32 = 6.0;
+const CORNERS: CornerRadii = CornerRadii::all(RADIUS);
 /// [`CORNERS`] as a record carries them.
-const RADII: [f32; 4] = [6.0, 6.0, 6.0, 6.0];
+const RADII: [f32; 4] = [RADIUS; 4];
 const RIM: Border = Border {
     paint: Paint::slot(7),
     width: 1.0,
@@ -2005,7 +2005,7 @@ impl Body for Shaped {
         cx.fill_rrect_soft(FACE, CORNERS, Paint::slot(5));
         let [x0, y0, x1, y1] = FACE;
         let ring = [x0 - 4.0, y0 - 4.0, x1 + 4.0, y1 + 4.0];
-        let radii = CornerRadii::all(6.0 + 4.0);
+        let radii = CornerRadii::all(RADIUS + 4.0);
         cx.stroke_rrect(ring, radii, self.ring);
         for width in [0.0, -1.0, f32::NAN] {
             cx.stroke_rrect(ring, radii, Border { width, ..self.ring });
