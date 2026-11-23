@@ -578,7 +578,7 @@ impl Kids<'_> {
         {
             // `at` was removed, or comes later: it goes behind the
             // unnamed ones.
-            tree.move_to(at, At::End)
+            tree.move_to(at, At::End, self.visits)
                 .expect("a child moves among its siblings");
             self.claim(next);
             return Some(next);
@@ -593,7 +593,7 @@ impl Kids<'_> {
             .filter(|&node| keyed.unnamed(node, stamp))?;
         let after = self.after();
         self.tree
-            .move_to(found, after)
+            .move_to(found, after, self.visits)
             .expect("a child moves among its siblings");
         Some(found)
     }

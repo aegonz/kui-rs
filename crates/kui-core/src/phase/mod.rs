@@ -787,16 +787,23 @@ impl Tree {
         false
     }
 
-    /// Move `node` among its siblings; a new order marks the parent. The
-    /// order is unchanged exactly when the next sibling is.
-    fn move_to(&mut self, node: NodeId, at: At) -> Result<(), NodeError> {
+    /// Move `node` among its siblings; a new order marks the parent, and
+    /// its hit index shifts in place or is queued. The order is unchanged
+    /// exactly when the next sibling is.
+    fn move_to(&mut self, node: NodeId, at: At, visits: &mut Visits) -> Result<(), NodeError> {
         let before = self.table.node(node).map(NodeRef::next_sibling);
         self.table.move_to(node, at)?;
         let after = self.table.node(node).map(NodeRef::next_sibling);
         if before != after {
             self.restructures += 1;
             let parent = self.table.node(node).and_then(NodeRef::parent);
-            self.mark_parent(parent, Change::Other);
+            match parent {
+                Some(parent) if self.hits.shift(parent, node, &self.table, visits) => {
+                    dirty(&mut self.table, &mut self.work, parent, MEASURE);
+                    dirty(&mut self.table, &mut self.work, parent, PLACE);
+                }
+                _ => self.mark_parent(parent, Change::Other),
+            }
         }
         Ok(())
     }
@@ -2222,7 +2229,8 @@ impl Lease<'_> {
     ///
     /// As [`NodeTable::move_to`].
     pub fn move_to(&mut self, node: NodeId, at: At) -> Result<(), NodeError> {
-        self.phases.tree.move_to(node, at)
+        let phases = &mut *self.phases;
+        phases.tree.move_to(node, at, &mut phases.visits)
     }
 
     /// Unmount `node` and its subtree; returns the count removed.

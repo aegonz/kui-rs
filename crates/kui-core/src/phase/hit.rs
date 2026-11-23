@@ -32,6 +32,20 @@
 //! its last leaf are scanned first, then the index answers for the rest,
 //! which is exact. A leaf whose id is no longer mounted is skipped.
 //!
+//! **A move** of an indexed parent's child is followed in place instead,
+//! in O(d) for a move of d places (F-187): the leaves between its old and
+//! new places shift by one, each with its box, their columns follow, and
+//! the unions over them are refilled. The boxes are those of the last
+//! layout, as the scan's rects are, so the index stays exact; the frame's
+//! layout then refits the leaves it moved. The index must be current or
+//! appended to, the moved child a leaf, and its new previous sibling a leaf
+//! or none, so a move into the appended children restructures. So does a
+//! move that would take the leaves shifted since the last upkeep past a
+//! quarter of the leaves, or past `SHIFT_FLOOR` (16) in a small parent, so a
+//! frame's shifts cost at most a quarter of the rebuild a later move may
+//! still need: the keyed reconcile, for one, moves a child down by moving
+//! it behind the unnamed ones and back, two long moves.
+//!
 //! **Upkeep** (`Phases::keep_hits`) runs once a frame. It runs after the
 //! frame's present, since the hover re-test runs it first. Otherwise it
 //! runs at the head of the next dispatch, hit test or frame, before the
@@ -102,6 +116,11 @@ pub enum HitMutant {
     StaleLeaf,
     /// A restructured parent's index answers, with no tail scan.
     RestructuredAnswers,
+    /// A move shifts no leaf, though the index is kept as current.
+    NoShift,
+    /// A move shifts the leaves but not their slots, so the frame's
+    /// refits skip them and their boxes go stale.
+    ShiftKeepsSlots,
 }
 
 /// How a parent's children changed.
@@ -144,6 +163,9 @@ const SLACK: f32 = 1.0 / 1_048_576.0;
 const DONE: u32 = u32::MAX;
 /// Boxes the query's stack holds before it allocates.
 pub(super) const STACK: usize = 256;
+/// The leaves a parent's moves may always shift between two upkeeps,
+/// however few its leaves: a small parent's rebuild is as cheap.
+const SHIFT_FLOOR: usize = 16;
 
 /// A child's box, from its rect, padded by [`SLACK`] of its own size:
 /// empty when it has no area. The leaf still decides by the scan's test.
@@ -179,6 +201,9 @@ struct Index {
     state: State,
     /// Leaves refitted in this upkeep ([`DONE`]: refilled whole).
     refits: u32,
+    /// Leaves shifted by moves since upkeep `shift_kept`.
+    shifted: usize,
+    shift_kept: u32,
 }
 
 impl Index {
@@ -195,6 +220,18 @@ impl Index {
         while b >= 1 {
             self.boxes[b] = union(self.boxes[2 * b], self.boxes[2 * b + 1]);
             b /= 2;
+        }
+    }
+
+    /// The inner boxes above leaves `first..=last`, level by level: about
+    /// `last - first` unions plus two a level.
+    fn refill(&mut self, first: usize, last: usize) {
+        let (mut low, mut high) = ((self.cap + first) / 2, (self.cap + last) / 2);
+        while low >= 1 {
+            for b in low..=high {
+                self.boxes[b] = union(self.boxes[2 * b], self.boxes[2 * b + 1]);
+            }
+            (low, high) = (low / 2, high / 2);
         }
     }
 }
@@ -348,6 +385,73 @@ impl Hits {
         if self.queue.len() > capacity / 2 {
             self.queue.reserve(capacity);
         }
+    }
+
+    /// `node` moved among `parent`'s children: shift its leaf to its new
+    /// place, when the index can follow the move (see the module doc).
+    /// `false` when it cannot, and the move restructures the parent.
+    pub(super) fn shift(
+        &mut self,
+        parent: NodeId,
+        node: NodeId,
+        table: &NodeTable,
+        visits: &mut Visits,
+    ) -> bool {
+        let Some(own) = self.own(parent) else {
+            return false;
+        };
+        let no_shift = self.planted(Planted::NoShift);
+        let keep_slots = self.planted(Planted::ShiftKeepsSlots);
+        let (kept, slots) = (self.kept, &mut self.slots);
+        let index = &mut self.indexes[own as usize];
+        if index.state == State::Stale {
+            return false;
+        }
+        let leaf_of = |id: NodeId| {
+            let slot = slots.get(id.index() as usize)?;
+            let leaf = slot.leaf as usize;
+            (slot.index == own && index.ids.get(leaf) == Some(&id)).then_some(leaf)
+        };
+        let Some(from) = leaf_of(node) else {
+            return false;
+        };
+        let to = match table.node(node).and_then(NodeRef::prev_sibling) {
+            None => 0,
+            Some(prev) => match leaf_of(prev) {
+                // The leaves after the old place come one nearer.
+                Some(leaf) if leaf > from => leaf,
+                Some(leaf) => leaf + 1,
+                None => return false,
+            },
+        };
+        let (first, last) = (from.min(to), from.max(to));
+        if index.shift_kept != kept {
+            (index.shift_kept, index.shifted) = (kept, 0);
+        }
+        let span = last - first + 1;
+        if index.shifted + span > (index.ids.len() / 4).max(SHIFT_FLOOR) {
+            return false;
+        }
+        index.shifted += span;
+        if no_shift {
+            return true;
+        }
+        let boxes = index.cap + first..=index.cap + last;
+        if from < to {
+            index.ids[first..=last].rotate_left(1);
+            index.boxes[boxes].rotate_left(1);
+        } else {
+            index.ids[first..=last].rotate_right(1);
+            index.boxes[boxes].rotate_right(1);
+        }
+        for leaf in first..=last {
+            if !keep_slots {
+                slots[index.ids[leaf].index() as usize].leaf = leaf as u32;
+            }
+            visits.index_leaf();
+        }
+        index.refill(first, last);
+        true
     }
 
     /// `node` unmounted: its index, if any, is freed, and its place in the
@@ -683,6 +787,8 @@ impl Hits {
                 boxes: Vec::new(),
                 state: State::Stale,
                 refits: 0,
+                shifted: 0,
+                shift_kept: 0,
             });
             u32::try_from(self.indexes.len() - 1).expect("fewer than 2^32 indexes")
         };
@@ -731,6 +837,8 @@ enum Planted {
     Reversed,
     StaleLeaf,
     RestructuredAnswers,
+    NoShift,
+    ShiftKeepsSlots,
 }
 
 impl Phases {

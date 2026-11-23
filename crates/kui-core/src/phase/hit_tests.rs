@@ -320,6 +320,195 @@ fn appends_keep_the_index_by_the_tail_rule() {
     );
 }
 
+/// Move tile `from` of `win`'s column to place `to`, places in the order
+/// before the move, by a lease.
+fn move_tile(win: &mut Win, from: usize, to: usize) {
+    let tile = win.tiles.remove(from);
+    let at = match to {
+        0 => At::Start,
+        _ if to >= win.tiles.len() => At::End,
+        _ if to > from => At::After(win.tiles[to - 1]),
+        _ => At::Before(win.tiles[to]),
+    };
+    win.phases.lease().move_to(tile, at).unwrap();
+    win.tiles.insert(to, tile);
+}
+
+/// A move shifts the leaves between its two places, so the index answers
+/// within the bound before any frame, and the next frame's upkeep builds
+/// nothing: the leaves written are the shifts', one more than each move's
+/// distance.
+#[test]
+fn a_move_shifts_its_leaves_in_place() {
+    let tiles = 10_000;
+    let mut win = Win::new(Shape::Column, tiles, HitIndex::DEFAULT);
+    let before = win.phases.visits().index_leaves();
+    move_tile(&mut win, 5_000, 5_010);
+    move_tile(&mut win, 3_000, 2_980);
+    assert_eq!(
+        win.phases.visits().index_leaves() - before,
+        11 + 21,
+        "the shifts' leaves"
+    );
+    for _ in 0..2 {
+        // Before the frame (each tile still at its old place), and after.
+        for k in (2_975..2_985).chain(4_995..5_015) {
+            let (x, y) = win.centre(k);
+            let (hit, cost) = win.probe(x, y);
+            assert_eq!(hit, Some(win.tiles[k]), "tile {k}");
+            assert!(cost <= hit_bound(tiles), "tile {k}: a hit took {cost}");
+        }
+        let (hits, misses) = worst(&mut win);
+        assert!(hits <= hit_bound(tiles), "a hit took {hits}");
+        assert!(misses <= miss_bound(tiles), "a miss took {misses}");
+        win.frame();
+    }
+    assert_eq!(
+        win.phases.visits().index_leaves() - before,
+        11 + 21,
+        "no rebuild"
+    );
+}
+
+/// A move the index cannot follow in place restructures it, and the next
+/// frame rebuilds it: a short one into the appended tiles past its last
+/// leaf, one that would take the shifts since the last upkeep past a
+/// quarter of the leaves, and one longer than that alone.
+#[test]
+fn a_move_the_index_cannot_follow_rebuilds_it() {
+    let tiles = 1_000;
+    let mut win = Win::new(Shape::Column, tiles, HitIndex::DEFAULT);
+    for k in 0..2 {
+        let tile = win.mount(At::End, tiles + k);
+        win.tiles.push(tile);
+    }
+    let tiles = win.tiles.len();
+    let leaves = |win: &Win| win.phases.visits().index_leaves();
+    let before = leaves(&win);
+    // Five places, after the first appended tile: within the budget.
+    move_tile(&mut win, tiles - 7, tiles - 2);
+    assert_eq!(leaves(&win), before, "into the appended tiles: no shift");
+    win.frame();
+    assert_eq!(leaves(&win) - before, tiles as u64, "one rebuild");
+    let before = leaves(&win);
+    move_tile(&mut win, 0, 199);
+    assert_eq!(leaves(&win) - before, 200, "a shift");
+    move_tile(&mut win, 0, 99);
+    assert_eq!(leaves(&win) - before, 200, "past a quarter: no shift");
+    win.frame();
+    assert_eq!(leaves(&win) - before, 200 + tiles as u64, "one rebuild");
+    let before = leaves(&win);
+    move_tile(&mut win, 0, tiles - 1);
+    win.frame();
+    assert_eq!(
+        leaves(&win) - before,
+        tiles as u64,
+        "a long move: one rebuild"
+    );
+    let (hits, misses) = worst(&mut win);
+    assert!(hits <= hit_bound(tiles), "a hit took {hits}");
+    assert!(misses <= miss_bound(tiles), "a miss took {misses}");
+}
+
+/// A card moved in a stack takes the click by its new order, before the
+/// frame and after it: brought to the front, it takes it; sent back under
+/// another, it gives it up. The leaves keep the children's order, which
+/// decides between cards that overlap.
+#[test]
+fn a_card_moved_in_a_stack_takes_the_click_by_its_new_order() {
+    let mut win = Win::new(Shape::Stack, 40, HitIndex::DEFAULT);
+    let leaves = |win: &Win| win.phases.visits().index_leaves();
+    let before = leaves(&win);
+    move_tile(&mut win, 35, 39);
+    let card = win.tiles[39];
+    assert_eq!(win.probe(5.0, 5.0).0, Some(card), "to the front");
+    win.frame();
+    assert_eq!(win.probe(5.0, 5.0).0, Some(card), "after the frame");
+    move_tile(&mut win, 39, 34);
+    let top = win.tiles[39];
+    assert_ne!(top, card);
+    assert_eq!(win.probe(5.0, 5.0).0, Some(top), "sent back");
+    win.frame();
+    assert_eq!(win.probe(5.0, 5.0).0, Some(top), "after the frame");
+    assert_eq!(leaves(&win) - before, 5 + 6, "two shifts, no rebuild");
+}
+
+/// A small parent's moves shift up to 16 leaves between two upkeeps, more
+/// than its quarter: of 40 tiles, a move of 15 shifts, and one more of 2
+/// does not.
+#[test]
+fn a_small_parents_moves_shift_up_to_the_floor() {
+    let tiles = 40;
+    let mut win = Win::new(Shape::Column, tiles, HitIndex::DEFAULT);
+    let leaves = |win: &Win| win.phases.visits().index_leaves();
+    let before = leaves(&win);
+    move_tile(&mut win, 0, 14);
+    assert_eq!(leaves(&win) - before, 15, "a shift past the quarter");
+    move_tile(&mut win, 0, 1);
+    assert_eq!(leaves(&win) - before, 15, "past the floor: no shift");
+    win.frame();
+    assert_eq!(leaves(&win) - before, 15 + tiles as u64, "one rebuild");
+    let (hits, misses) = worst(&mut win);
+    assert!(hits <= hit_bound(tiles), "a hit took {hits}");
+    assert!(misses <= miss_bound(tiles), "a miss took {misses}");
+}
+
+/// Every point over a wrap answers as the scan does through moves of
+/// every kind, before each frame and after it: up and down, to the start
+/// and the end, past and into appended tiles, and many in one frame.
+#[test]
+fn moves_answer_as_the_scan_does() {
+    let tiles = 600;
+    let make = |index| Win::new(Shape::Wrap, tiles, index);
+    let (mut indexed, mut scanned) = (make(HitIndex::DEFAULT), make(HitIndex::OFF));
+    let mut seed = 11_u64;
+    for round in 0..40_u64 {
+        let moves = if round % 10 == 9 { 40 } else { 1 + round % 3 };
+        for n in 0..moves {
+            if round % 7 == 3 && n == 0 {
+                for win in [&mut indexed, &mut scanned] {
+                    let count = win.tiles.len();
+                    let tile = win.mount(At::End, count);
+                    win.tiles.push(tile);
+                }
+            }
+            let count = indexed.tiles.len();
+            let from = (mix(round, 2 * n) % count as u64) as usize;
+            let hash = mix(round, 2 * n + 1);
+            // Every other move is short (within 32 places), the rest
+            // anywhere.
+            let to = if n % 2 == 0 {
+                let places = 1 + (hash % 32) as usize;
+                if hash & 1 << 40 == 0 {
+                    (from + places).min(count - 1)
+                } else {
+                    from.saturating_sub(places)
+                }
+            } else {
+                (hash % count as u64) as usize
+            };
+            if from == to {
+                continue;
+            }
+            for win in [&mut indexed, &mut scanned] {
+                move_tile(win, from, to);
+            }
+        }
+        for _ in 0..2 {
+            for _ in 0..300 {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let x = (seed >> 40) as f32 / (1 << 24) as f32 * (LINE + 20.0);
+                let y = (seed >> 16 & 0xff_ffff) as f32 / (1 << 24) as f32 * 160.0;
+                let (a, b) = (indexed.probe(x, y).0, scanned.probe(x, y).0);
+                assert_eq!(a, b, "round {round}, at {x} {y}");
+            }
+            indexed.frame();
+            scanned.frame();
+        }
+    }
+    assert_eq!(indexed.phases.hit_indexes(), 1);
+}
+
 /// Below the threshold no index is built; past it one is, and it drops
 /// below the lower one.
 #[test]
@@ -822,13 +1011,29 @@ fn a_query_that_takes_the_earlier_half_first_is_caught() {
     assert_ne!(planted, right);
 }
 
-/// A card brought to the front between frames takes the next click: its
-/// parent scans until the rebuild.
+/// A card brought to the front between frames, past a card mounted since
+/// the last one, takes the next click: the index cannot follow that move,
+/// so its parent scans until the rebuild.
 #[test]
 #[cfg(feature = "mutants")]
 fn an_answer_from_a_restructured_index_is_caught() {
     let (planted, right) = planted(HitMutant::RestructuredAnswers, Shape::Stack, |win| {
+        win.mount(At::End, 0);
         let card = win.tiles[0];
+        win.phases.lease().move_to(card, At::End).unwrap();
+        (5.0, 5.0, card)
+    });
+    assert_ne!(planted, right);
+}
+
+/// A card near the top brought to the front between frames takes the next
+/// click: the move, of 5 places, within the budget, must shift the index's
+/// leaves.
+#[test]
+#[cfg(feature = "mutants")]
+fn a_missing_shift_is_caught() {
+    let (planted, right) = planted(HitMutant::NoShift, Shape::Stack, |win| {
+        let card = win.tiles[35];
         win.phases.lease().move_to(card, At::End).unwrap();
         (5.0, 5.0, card)
     });

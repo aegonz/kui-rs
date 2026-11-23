@@ -582,7 +582,7 @@ impl BuildCx<'_> {
     ///
     /// As [`NodeTable::move_to`].
     pub fn move_to(&mut self, node: NodeId, at: At) -> Result<(), NodeError> {
-        self.tree.move_to(node, at)
+        self.tree.move_to(node, at, self.visits)
     }
 
     /// Replace `node`'s flags.
