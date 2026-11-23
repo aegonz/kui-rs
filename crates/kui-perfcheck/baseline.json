@@ -21,6 +21,146 @@
     }
   },
   "benches": {
+    "render/glyphs_static/metal/own": {
+      "wall_ns_median": 92040,
+      "alloc": {
+        "measured": {
+          "iters": 64,
+          "allocs": 0,
+          "deallocs": 0,
+          "alloc_bytes": 0,
+          "dealloc_bytes": 0
+        }
+      },
+      "alloc_gate": "exact",
+      "identity": {
+        "own": {
+          "git_sha": "3a806845d752d017760858c29b6eca234c1544b0",
+          "git_dirty": false,
+          "rustc_release": "1.96.0",
+          "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
+          "target_triple": "aarch64-apple-darwin",
+          "os": "macos",
+          "arch": "aarch64",
+          "os_version": "27.2.0",
+          "cpu_brand": "Apple M4 Pro",
+          "logical_cores": 12,
+          "build_profile": "bench",
+          "calibration_id": {
+            "measured": "v2-r7-1-glyphs-seed-2026-11-23"
+          },
+          "captured_at_unix_s": 1795455785,
+          "gpu": {
+            "not_captured": "driver_lacks_measurement"
+          }
+        }
+      }
+    },
+    "render/glyphs_static/metal/wgpu": {
+      "wall_ns_median": 121987,
+      "alloc": {
+        "measured": {
+          "iters": 64,
+          "allocs": 2432,
+          "deallocs": 2432,
+          "alloc_bytes": 511488,
+          "dealloc_bytes": 511488
+        }
+      },
+      "alloc_gate": "exact",
+      "identity": {
+        "own": {
+          "git_sha": "3a806845d752d017760858c29b6eca234c1544b0",
+          "git_dirty": false,
+          "rustc_release": "1.96.0",
+          "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
+          "target_triple": "aarch64-apple-darwin",
+          "os": "macos",
+          "arch": "aarch64",
+          "os_version": "27.2.0",
+          "cpu_brand": "Apple M4 Pro",
+          "logical_cores": 12,
+          "build_profile": "bench",
+          "calibration_id": {
+            "measured": "v2-r7-1-glyphs-seed-2026-11-23"
+          },
+          "captured_at_unix_s": 1795455785,
+          "gpu": {
+            "not_captured": "driver_lacks_measurement"
+          }
+        }
+      }
+    },
+    "render/glyphs_tick/metal/own": {
+      "wall_ns_median": 239537,
+      "alloc": {
+        "measured": {
+          "iters": 64,
+          "allocs": 0,
+          "deallocs": 0,
+          "alloc_bytes": 0,
+          "dealloc_bytes": 0
+        }
+      },
+      "alloc_gate": "exact",
+      "identity": {
+        "own": {
+          "git_sha": "3a806845d752d017760858c29b6eca234c1544b0",
+          "git_dirty": false,
+          "rustc_release": "1.96.0",
+          "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
+          "target_triple": "aarch64-apple-darwin",
+          "os": "macos",
+          "arch": "aarch64",
+          "os_version": "27.2.0",
+          "cpu_brand": "Apple M4 Pro",
+          "logical_cores": 12,
+          "build_profile": "bench",
+          "calibration_id": {
+            "measured": "v2-r7-1-glyphs-seed-2026-11-23"
+          },
+          "captured_at_unix_s": 1795455785,
+          "gpu": {
+            "not_captured": "driver_lacks_measurement"
+          }
+        }
+      }
+    },
+    "render/glyphs_tick/metal/wgpu": {
+      "wall_ns_median": 254162,
+      "alloc": {
+        "measured": {
+          "iters": 64,
+          "allocs": 2432,
+          "deallocs": 2432,
+          "alloc_bytes": 511488,
+          "dealloc_bytes": 511488
+        }
+      },
+      "alloc_gate": "exact",
+      "identity": {
+        "own": {
+          "git_sha": "3a806845d752d017760858c29b6eca234c1544b0",
+          "git_dirty": false,
+          "rustc_release": "1.96.0",
+          "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
+          "target_triple": "aarch64-apple-darwin",
+          "os": "macos",
+          "arch": "aarch64",
+          "os_version": "27.2.0",
+          "cpu_brand": "Apple M4 Pro",
+          "logical_cores": 12,
+          "build_profile": "bench",
+          "calibration_id": {
+            "measured": "v2-r7-1-glyphs-seed-2026-11-23"
+          },
+          "captured_at_unix_s": 1795455785,
+          "gpu": {
+            "not_captured": "driver_lacks_measurement"
+          }
+        }
+      }
+    },
     "render/lines_grid/metal/own": {
       "wall_ns_median": 32235,
       "alloc": {
