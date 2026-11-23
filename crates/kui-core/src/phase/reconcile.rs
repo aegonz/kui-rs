@@ -682,6 +682,7 @@ impl Drop for Kids<'_> {
 /// A reconcile's child: its body, the props it is bound to, and the lanes
 /// whose last run read them. Each lane clears its own bit as it starts and
 /// [`Rd::props`] sets it, so the mask is exact for each lane's last run.
+/// Its handler reads them too ([`EventCx::props`]), untracked.
 pub(crate) struct Bound<B, P> {
     body: B,
     props: P,
@@ -733,7 +734,8 @@ impl<B: Body, P: PartialEq + Send + 'static> Body for Bound<B, P> {
     }
 
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
-        self.body.event(cx, event)
+        let Self { body, props, .. } = self;
+        cx.with_props(&*props, |cx| body.event(cx, event))
     }
 
     fn cursor(&self, size: Size, local: Point) -> Option<CursorIcon> {
