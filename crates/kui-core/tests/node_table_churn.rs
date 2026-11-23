@@ -394,6 +394,7 @@ fn full_check(t: &NodeTable, tree: &Tree, bounds: &Bounds, rng: &mut Rng) {
         totals.record_bytes += u64::from(model.spec.reserve.record_bytes());
         totals.runs += u64::from(model.spec.reserve.runs());
         totals.glyphs += u64::from(model.spec.reserve.glyphs());
+        totals.given_runs += u64::from(model.spec.reserve.given_runs());
     }
     assert_eq!(t.reserve_totals(), totals);
     for &root in &tree.roots {

@@ -3189,6 +3189,7 @@ impl Reference {
             totals.record_bytes += u64::from(reserve.record_bytes());
             totals.runs += u64::from(reserve.runs());
             totals.glyphs += u64::from(reserve.glyphs());
+            totals.given_runs += u64::from(reserve.given_runs());
         }
         totals
     }

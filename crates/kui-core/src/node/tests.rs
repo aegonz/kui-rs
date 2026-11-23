@@ -249,7 +249,7 @@ fn reserves_are_summed_over_live_nodes() {
         .unwrap();
     let totals = t.reserve_totals();
     assert_eq!(totals.record_bytes, 10 * 48 + 40 * 32);
-    assert_eq!((totals.runs, totals.glyphs), (2, 40));
+    assert_eq!((totals.runs, totals.glyphs, totals.given_runs), (2, 40, 1));
     let wider = RecordReserve::NONE.glyph_run(60);
     assert_eq!(t.set_reserve(cell, wider), Ok(text));
     assert_eq!(t.reserve_totals().glyphs, 60);

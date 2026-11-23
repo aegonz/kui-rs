@@ -137,6 +137,9 @@ pub struct ReserveTotals {
     pub runs: u64,
     /// Glyph records.
     pub glyphs: u64,
+    /// Runs whose extent paint gives (glyph and series runs, see
+    /// [`RecordReserve::given_runs`]): each takes one block more.
+    pub given_runs: u64,
 }
 
 impl ReserveTotals {
@@ -144,12 +147,14 @@ impl ReserveTotals {
         self.record_bytes += reserve.record_bytes as u64;
         self.runs += reserve.runs as u64;
         self.glyphs += reserve.glyphs as u64;
+        self.given_runs += u64::from(reserve.given);
     }
 
     pub(crate) fn sub(&mut self, reserve: RecordReserve) {
         self.record_bytes -= reserve.record_bytes as u64;
         self.runs -= reserve.runs as u64;
         self.glyphs -= reserve.glyphs as u64;
+        self.given_runs -= u64::from(reserve.given);
     }
 }
 
