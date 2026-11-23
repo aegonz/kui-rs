@@ -571,7 +571,8 @@ fn flags_default_to_one_run_on_the_main_display() {
     assert_eq!(args.load(), None);
     assert_eq!(args.pace_plan, PacePlanArm::GpuEnd);
     assert_eq!(args.pace_fixed_lead_ns(), None);
-    assert_eq!(args.pace_judge_rank, 1);
+    // F-281's defaults: no arm, so the display's rank holds.
+    assert_eq!(args.pace_judge_rank, None);
     assert_eq!(args.gpu_end, GpuEndArm::FrameEnd);
 }
 
@@ -649,11 +650,11 @@ fn the_pace_plan_arms_parse_with_their_own_fixed_lead() {
     let ranked = parse(&["--pace-judge-rank", "6"]).unwrap();
     assert_eq!(
         (ranked.pace_plan, ranked.pace_judge_rank),
-        (PacePlanArm::GpuEnd, 6)
+        (PacePlanArm::GpuEnd, Some(6))
     );
     let most = parse(&["--pace-judge-rank", "8"]).unwrap();
     // args::PACE_JUDGE_RANK_MAX, pinned to kui-frame's JUDGE_RANK_MAX in first_light::window.
-    assert_eq!(most.pace_judge_rank, 8);
+    assert_eq!(most.pace_judge_rank, Some(8));
 }
 
 #[test]
@@ -762,6 +763,9 @@ fn bad_flags_are_refused() {
         &["--pace-judge-rank", "0"],
         &["--pace-judge-rank", "9"],
         &["--pace-plan", "call", "--pace-judge-rank", "6"],
+        // Any rank, 1 too: the call plans have no judge (F-281's defaults).
+        &["--pace-plan", "call", "--pace-judge-rank", "1"],
+        &["--pace-plan", "one-sided", "--pace-judge-rank", "1"],
         &["--pace-plan", "later"],
         // The window arm offers the product's frame end and the sentinel
         // only.
