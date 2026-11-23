@@ -14,15 +14,16 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use kui_app::testing::{Env, Harness};
+use kui_app::{CoreWindow, Viewport};
 use kui_core::cells::{Latest, Local};
 use kui_core::inbox::{Inbox, InboxTx, Merge, TryPushError};
 use kui_core::latest_map::{LatestMap, LatestMapTx};
 use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeId, NodeKind};
 use kui_core::phase::lane::Paint;
-use kui_core::phase::{Body, PAINT, PaintCx, Rd, StateId};
+use kui_core::phase::{Body, Config, PAINT, PaintCx, Rd, StateId};
 use kui_core::slots::At;
 use kui_frame::COVERED_INGEST_PERIOD;
-use kui_host::app::wake::WakeReason;
+use kui_host::app::wake::{WakeReason, WakeSlot};
 use kui_host::event::WindowEvent;
 
 const S: Duration = Duration::from_secs(1);
@@ -341,8 +342,9 @@ fn drive(harness: &mut Harness, at: Instant, steps: &mut Steps) -> u32 {
 /// but at half capacity, and builds, publishes and presents nothing, its
 /// link stopped. Its two feeds arm the timer with one wake a step, not
 /// one each. When the feed stops, at most one wake follows its last
-/// push's. Exposure makes exactly one frame, which presents, and whose
-/// Paint reads the state a fresh drain of every event makes.
+/// push's over the next 5 s, and no deadline is left armed. Exposure makes
+/// exactly one frame, which presents, and whose Paint reads the state a
+/// fresh drain of every event makes.
 #[test]
 fn a_covered_window_ingests_its_feed_and_shows_it_in_one_frame_on_exposure() {
     let mut window = Window::new();
@@ -393,12 +395,13 @@ fn a_covered_window_ingests_its_feed_and_shows_it_in_one_frame_on_exposure() {
         }
     }
     // The feed stops: its last push's wake, then at most the one that
-    // ingests it.
+    // ingests it, over twenty periods, and the timer is off.
     let last = covered + script.last().expect("a script").0;
     drive(&mut window.harness, last, &mut steps);
-    let exposure = covered + 60 * S;
-    let tail = drive(&mut window.harness, exposure, &mut steps);
+    let quiet = covered + 65 * S;
+    let tail = drive(&mut window.harness, quiet, &mut steps);
     assert!(tail <= 1, "{tail} wakes after the feed stopped");
+    assert_eq!(window.harness.armed(), None, "the timer ran on");
     while let Some(trade) = backlog.pop_front() {
         window.trades.try_push(trade).expect("drained by now");
     }
@@ -555,7 +558,8 @@ impl Body for Clock {
 /// is in the cell already, so it waits for the exposure frame, and a
 /// covered window neither wakes nor ingests for it, whether it is written
 /// once a second (10 s) or a hundred times (2 s). Exposure shows the last
-/// write in one frame.
+/// write in one frame, and the next write wakes the visible window to
+/// paint it.
 #[test]
 fn a_covered_window_with_a_cell_timer_never_wakes_and_shows_its_last_write() {
     let mut harness = Harness::new(Env::PANEL, ());
@@ -605,8 +609,18 @@ fn a_covered_window_with_a_cell_timer_never_wakes_and_shows_its_last_write() {
         (1, 1),
         "one frame on exposure"
     );
-    let clock = harness.body::<Clock>(clock).expect("the clock");
-    assert_eq!(clock.shown, 210, "the exposure frame's Paint");
+    let shown = |harness: &Harness| harness.body::<Clock>(clock).expect("the clock").shown;
+    assert_eq!(shown(&harness), 210, "the exposure frame's Paint");
+    let presents = harness.presents();
+    assert!(timer.store(211));
+    let now = harness.now();
+    let reasons = harness.wake_once(now).expect("a visible window's wake");
+    assert!(reasons.contains(WakeReason::PAINT), "{reasons:?}");
+    assert!(!reasons.contains(WakeReason::FEED), "{reasons:?}");
+    assert!(!reasons.contains(WakeReason::INGEST), "{reasons:?}");
+    harness.steps(16);
+    assert_eq!(harness.presents(), presents + 1, "the write's frame");
+    assert_eq!(shown(&harness), 211, "the write's Paint");
 }
 
 /// Each feed wakes a covered window on its own: an inbox's first push, and
@@ -715,10 +729,25 @@ fn a_covered_window_with_nothing_owed_repaints_on_exposure() {
 
 /// A visible window's feeds wake it for no ingest: a burst that fills the
 /// inbox to half before the frame takes it raises a Paint request, and
-/// neither `FEED` nor `INGEST`.
+/// neither `FEED` nor `INGEST`. So again after a cover and an exposure.
 #[test]
 fn a_visible_windows_feeds_raise_no_ingest_wake() {
+    for cycled in [false, true] {
+        visible_feeds(cycled);
+    }
+}
+
+fn visible_feeds(cycled: bool) {
     let mut window = Window::new();
+    if cycled {
+        window.cover();
+        let covered = window.harness.now();
+        window.harness.run_until(covered + S);
+        window
+            .harness
+            .send(WindowEvent::Occluded { occluded: false });
+        assert_eq!(window.harness.steps(16).frames, 1, "the exposure frame");
+    }
     for bar in 0..CAPACITY as u32 / 2 {
         let trade = Trade {
             chart: 0,
@@ -733,14 +762,67 @@ fn a_visible_windows_feeds_raise_no_ingest_wake() {
     let presents = window.harness.presents();
     let now = window.harness.now();
     let reasons = window.harness.wake_once(now).expect("a wake");
-    assert!(reasons.contains(WakeReason::PAINT), "{reasons:?}");
-    assert!(!reasons.contains(WakeReason::FEED), "{reasons:?}");
-    assert!(!reasons.contains(WakeReason::INGEST), "{reasons:?}");
+    assert!(
+        reasons.contains(WakeReason::PAINT),
+        "{reasons:?} ({cycled})"
+    );
+    assert!(
+        !reasons.contains(WakeReason::FEED),
+        "{reasons:?} ({cycled})"
+    );
+    assert!(
+        !reasons.contains(WakeReason::INGEST),
+        "{reasons:?} ({cycled})"
+    );
     window.harness.steps(16);
     assert_eq!(
         window.harness.presents(),
         presents + 1,
-        "the frame takes it"
+        "the frame takes it ({cycled})"
     );
     assert_eq!(window.view().seen.bars[0].len(), CAPACITY / 2);
+}
+
+/// A root that shows nothing.
+struct Blank;
+
+impl Body for Blank {}
+
+/// A window made covered (`with_occluded(true)`: a runner makes every
+/// window so, before any event reports the cover) wakes for its feeds'
+/// data and not for its cells' writes; one made visible wakes to paint
+/// both.
+#[test]
+fn a_window_made_covered_wakes_for_its_feeds_only() {
+    for occluded in [true, false] {
+        let wake = WakeSlot::new();
+        let viewport = Viewport {
+            width: 200,
+            height: 100,
+            scale: 2.0,
+        };
+        let window = CoreWindow::new(viewport, &wake, Config::default(), Blank, None)
+            .with_occluded(occluded);
+        let made = wake.take();
+        let (_cell, mut timer) = Latest::new(window.changes(), 0_u64);
+        assert!(timer.store(1));
+        let written = wake.take();
+        let (_inbox, trades) = Inbox::new(window.changes(), CAPACITY, Merge::Tail(merge_trade));
+        trades.try_push(Trade::default()).expect("room");
+        let pushed = wake.take();
+        if occluded {
+            assert!(
+                written.is_empty(),
+                "a cell's write: {written:?} (made {made:?})"
+            );
+            assert!(pushed.contains(WakeReason::FEED), "{pushed:?}");
+            assert!(!pushed.contains(WakeReason::PAINT), "{pushed:?}");
+        } else {
+            assert!(
+                written.contains(WakeReason::PAINT),
+                "{written:?} (made {made:?})"
+            );
+            assert!(!pushed.contains(WakeReason::FEED), "{pushed:?}");
+        }
+    }
 }

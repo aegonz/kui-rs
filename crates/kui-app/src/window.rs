@@ -366,9 +366,10 @@ impl CoreWindow {
         // at once (`INGEST`). The loads are relaxed. A write that races the
         // cover may wake for nothing, or skip a `FEED` for data the cover's
         // ingest takes: that ingest follows the store and takes each
-        // feed's lock, so every write after it sees the cover. One that
-        // races exposure and still sees the cover set its bit before the
-        // exposure frame's drain, which takes it.
+        // feed's lock, so every write after it sees the cover. Exposure
+        // follows its store with `Changes::barrier`, so a write that races
+        // it and still sees the cover set the summary before the exposure
+        // frame's drain, which takes it (`set_occluded`).
         let mut phases = Phases::with_feed(
             config,
             move || {
@@ -427,17 +428,25 @@ impl CoreWindow {
     /// This window, made while covered (`occluded`) or not: the loop's
     /// starting occlusion, which no event reports. A runner passes its
     /// loop's (`WindowLoopParts::occluded`); otherwise a window made
-    /// covered keeps its keys waiting until it is uncovered.
+    /// covered keeps its keys waiting until it is uncovered. It also sets
+    /// the wakers' cover: a window made covered wakes for its feeds' data,
+    /// not for its cells' writes.
     #[must_use]
     pub fn with_occluded(mut self, occluded: bool) -> Self {
         self.set_occluded(occluded);
         self
     }
 
-    /// Covered or not, for the dispatch and for the wakers.
+    /// Covered or not, for the dispatch and for the wakers. Exposure
+    /// orders the store against the writers' first marks
+    /// ([`Changes::barrier`]): a write that still sees the cover set the
+    /// summary first, and the exposure frame's drain reads it.
     fn set_occluded(&mut self, occluded: bool) {
         self.occluded = occluded;
         self.cover.covered.store(occluded, Ordering::Relaxed);
+        if !occluded {
+            self.phases.changes().barrier();
+        }
     }
 
     /// The input waiting for the next produce point (a test pushes input
