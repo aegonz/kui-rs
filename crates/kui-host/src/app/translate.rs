@@ -80,13 +80,16 @@
 //!
 //! A dead key types nothing. On a US layout Option-e starts an accent:
 //! AppKit gives the press no characters, but winit still fills its text from
-//! the key without modifiers ("e"), so Option-e then e would type "eé". On
-//! macOS a press therefore keeps winit's text only when winit's
+//! the key with Option ignored ("e"), so Option-e then e would type "eé".
+//! On macOS a press therefore keeps winit's text only when winit's
 //! `text_with_all_modifiers`, which is AppKit's characters, has some
-//! (`composed`). The next press's text is then the composed "é". The text
-//! itself stays winit's: AppKit's characters for an arrow, Home, End or
-//! Fn-Delete are function-key code points (U+F700 to U+F8FF), which would
-//! type, while winit gives those keys no text.
+//! (`composed`). The next character key's text is then AppKit's: the
+//! composed "é", or the accent and the key ("´q") when they do not compose.
+//! Space after a dead key still types a space, not the accent, since winit
+//! gives Space its own text. The text itself stays winit's: AppKit's
+//! characters for an arrow, Home, End or Fn-Delete are function-key code
+//! points (U+F700 to U+F8FF), which would type, while winit gives those
+//! keys no text.
 //!
 //! On X11 and Windows, winit sends synthetic key presses for the keys held
 //! when a window gains focus, and synthetic releases for those held when it
@@ -901,9 +904,11 @@ mod tests {
 
     /// A dead key types nothing: AppKit gives Option-e no characters (winit's
     /// `text_with_all_modifiers` is None), so winit's "e" is dropped, and the
-    /// next press keeps its composed "é". A plain key keeps its text. An
-    /// arrow and Fn-Delete, whose characters are function-key code points,
-    /// get none: winit gave them no text, and AppKit's is never taken.
+    /// next press keeps its composed "é". A plain key keeps its text, and
+    /// so does Option-Space, whose characters (U+00A0) differ from its text:
+    /// the gate is their presence, not their equality. An arrow and
+    /// Fn-Delete, whose characters are function-key code points, get none:
+    /// winit gave them no text, and AppKit's is never taken.
     #[test]
     fn a_dead_key_types_nothing() {
         let e = KeyText::new("e");
@@ -915,6 +920,12 @@ mod tests {
             "then e"
         );
         assert_eq!(composed(Some(&e), Some("e")), Some(&e), "a plain e");
+        let space = KeyText::new(" ");
+        assert_eq!(
+            composed(Some(&space), Some("\u{a0}")),
+            Some(&space),
+            "Option-Space"
+        );
         for (key, characters) in [("an arrow", "\u{F702}"), ("Fn-Delete", "\u{F728}")] {
             assert_eq!(composed(None, Some(characters)), None, "{key}");
         }
