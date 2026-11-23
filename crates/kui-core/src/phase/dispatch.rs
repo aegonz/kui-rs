@@ -122,19 +122,18 @@
 //! whoever took it, a captor too. An end with no latch goes to no node, a
 //! captor neither, since none holds its sequence: not to one the pointer
 //! has since come over. A capture that begins ends the sequence in
-//! progress, whoever took it: its target hears `Cancelled`, bubbled as its
-//! wheels were, as when the OS takes the pointer, and the rest of that
+//! progress, whoever took it: its target hears `Cancelled`, which bubbles
+//! from it, as when the OS takes the pointer, and the rest of that
 //! sequence goes nowhere, during the capture and after it. The latch holds
 //! the hit target, and the node that scrolls is often an ancestor that
 //! hears the wheel by bubble, so a capture cannot tell whose scroll it
-//! interrupts. A captor that captures again, at a drag's start, begins
-//! nothing. A captor holds a sequence it began, or one no node held when
-//! it reached the captor: the rest goes to it after the capture ends. The
-//! host's glue ends a
-//! sequence left open, a lift with no momentum after it, with a
-//! `Cancelled` wheel when the next sequence starts (kui-app's
-//! `CoreWindow`, F-232), so the latch never takes the next sequence's
-//! momentum.
+//! interrupts. A captor that captures again, at a drag's start or a long
+//! press, begins nothing. A captor holds a sequence it began, or one no
+//! node held when it reached the captor: the rest goes to it after the
+//! capture ends. The host's glue ends a sequence left open, a lift with no
+//! momentum after it, with a `Cancelled` wheel when the next sequence
+//! starts (kui-app's `CoreWindow`), so the latch never takes the next
+//! sequence's momentum.
 //!
 //! **The cursor.** After each dispatch that delivered input and each hover
 //! re-test, while the pointer is in the window, the captor is asked for
@@ -1051,8 +1050,8 @@ impl Phases {
     }
 
     /// A wheel: to the captor, but for the rest of a sequence that lost
-    /// its node; else by a hit test when it has no phase or begins a
-    /// sequence, or else to its sequence's latch.
+    /// its node or an end with no latch; else by a hit test when it has no
+    /// phase or begins a sequence, or else to its sequence's latch.
     fn wheel(&mut self, delta: Point, phase: WheelPhase, stamp: Stamp, now: Instant) {
         // A latched sequence goes on after the pointer leaves, at the last
         // place it had: the OS sends it to the window it began in.
