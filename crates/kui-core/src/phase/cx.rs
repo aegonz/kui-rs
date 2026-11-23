@@ -1104,9 +1104,9 @@ pub struct PaintCx<'a> {
     pub(crate) delta: &'a mut FrameDelta,
     pub(crate) full: bool,
     pub(crate) rect: [f32; 4],
-    /// The maximum width of the node's committed constraints (`None`:
-    /// unmeasured).
-    pub(crate) measured: Option<f32>,
+    /// The node's committed constraints (`None`: unmeasured), read only
+    /// when its text asks.
+    pub(crate) committed: &'a Option<Constraints>,
     pub(crate) scale: f32,
 }
 
@@ -1132,15 +1132,21 @@ impl PaintCx<'_> {
     /// Whether the node is measured. An unmeasured node's size is 0, and
     /// it draws no text.
     pub const fn measured(&self) -> bool {
-        self.measured.is_some()
+        self.committed.is_some()
     }
 
     /// The width, in whole device pixels, the node's text was measured at
     /// ([`MeasureCx::text`]): shaped at it, its text is the shape Measure
     /// made, a hit. `None` for no width, or for a node not measured
     /// ([`Self::measured`]).
+    ///
+    /// It is the width of the node's last commit, so it is Measure's text
+    /// width only for a node whose last Measure run measured its text: a
+    /// body that draws text it did not measure has no Paint mark when its
+    /// width changes at an unchanged size.
     pub fn text_width_px(&self) -> Option<u32> {
-        self.measured.and_then(|width| text_px(width, self.scale))
+        self.committed
+            .and_then(|c| text_px(c.max.width, self.scale))
     }
 }
 

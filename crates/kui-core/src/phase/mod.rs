@@ -1893,7 +1893,6 @@ impl Phases {
             return;
         }
         let prev = edges.fwd(node, lane);
-        let measured = tree.entries[index].committed.map(|c| c.max.width);
         let rect = &mut tree.rects[index];
         match lane {
             PAINT => body.paint(
@@ -1904,7 +1903,7 @@ impl Phases {
                     delta,
                     full,
                     rect: *rect,
-                    measured,
+                    committed: &tree.entries[index].committed,
                     scale: layout.scale,
                 },
             ),
@@ -2120,7 +2119,7 @@ impl Phases {
             };
             let end = entries[index].committed.map(|_| rect_size(&rects[index]));
             if start.size == end && !(all && end.is_some()) {
-                if repaint {
+                if repaint && end.is_some() {
                     dirty(table, work, node, PAINT);
                 }
                 if start.baseline != entries[index].baseline
