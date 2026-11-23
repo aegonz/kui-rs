@@ -4,7 +4,7 @@
 //!   for `use kui::prelude::*`. It is curated, not a glob of the crates
 //!   below, so no two of its names clash.
 //! - [`body`]: what a widget writer names to write a [`body::Body`], its
-//!   node's mount and its lane contexts.
+//!   node's mount and its lane contexts, for `use kui::body::*`.
 //! - The crates it joins, whole: [`core`] (kui-core: the cells, the node
 //!   table and the phases), [`app`] (kui-app: the window on screen),
 //!   [`types`] (kui-types: geometry and colour), [`records`] (kui-records:
@@ -12,8 +12,84 @@
 //! - With the `testing` feature, `kui::testing`: kui-app's headless
 //!   harness, a window stepped one refresh at a time on a scripted clock.
 //!
+//! Glob the two modules, never `kui::*`: that would bring [`core`] into
+//! scope, and a path that starts `core::` would then mean kui-core rather
+//! than Rust's `core` crate.
+//!
 //! The crate adds no code of its own: every item is a re-export, so an
 //! app's frame costs what kui-core's and kui-app's do.
+//!
+//! A state, an action and its reducer, from the prelude alone (an app's
+//! lease comes from [`prelude::run`]'s setup; here the phases stand
+//! alone):
+//!
+//! ```
+//! use kui::prelude::*;
+//!
+//! state! {
+//!     /// A counter and a note no phase reads.
+//!     struct Counter { count: Local<u32>, note: Untracked<String> }
+//! }
+//!
+//! fn add(cx: &mut ActionCx<'_>, st: StateId<Counter>, by: u32, (): ()) {
+//!     cx.update(st, |counter, marks: &mut Marks| {
+//!         counter.count.edit(marks, |count| *count += by);
+//!     });
+//! }
+//!
+//! let mut phases = kui::core::phase::Phases::new(Config::default(), || {}, ());
+//! let mut lease: Lease<'_> = phases.lease();
+//! let st = lease.insert_state(|cx| Counter {
+//!     count: cx.local(0),
+//!     note: Untracked::new(String::new()),
+//! });
+//! lease.fire(&Action::new(st, 2, add), ());
+//! assert_eq!(*lease.state(st).expect("inserted").count.get(&lease), 2);
+//!
+//! // Every other name the prelude holds.
+//! fn _names(
+//!     _: (Latest<u64>, LatestTx<u64>, Shared<u64>, SharedTx<u64>, ByPtr<std::sync::Arc<str>>),
+//!     _: (Memo<u32>, TextConfig, FontLibrary, FontLibraryBuilder, DeclaredStyles),
+//!     _: (StyleId, TextStyle, SystemFonts, Paint, PaletteEntry, Color, Point, Size),
+//!     _: (WindowOptions, RunError, Viewport),
+//! ) {
+//! }
+//! fn _words<T: Words>() {}
+//! let _ = run::<(), fn(Viewport), fn(&mut kui::app::CoreWindow)>;
+//! ```
+//!
+//! A body with every hook, from `kui::body` alone:
+//!
+//! ```
+//! use kui::body::*;
+//!
+//! struct Every;
+//!
+//! impl Body for Every {
+//!     fn build(&mut self, _rd: &Rd<'_, lane::Build>, _cx: &mut BuildCx<'_>) {}
+//!     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+//!         cx.stack()
+//!     }
+//!     fn place(&mut self, _rd: &Rd<'_, lane::Place>, _cx: &mut PlaceCx<'_>) {}
+//!     fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, _cx: &mut PaintCx<'_>) {}
+//!     fn props(&mut self, _rd: &Rd<'_, lane::Props>, _cx: &mut PropsCx<'_>) {}
+//!     fn semantics(&mut self, _rd: &Rd<'_, lane::Semantics>, _cx: &mut SemanticsCx) {}
+//!     fn event(&mut self, _cx: &mut EventCx<'_>, _event: &Event<'_>) -> Handled {
+//!         Handled::No
+//!     }
+//!     fn cursor(&self, _size: Size, _local: Point) -> Option<CursorIcon> {
+//!         None
+//!     }
+//! }
+//!
+//! let spec = MountSpec {
+//!     flags: NodeFlags::NONE,
+//!     reserve: RecordReserve::NONE,
+//!     ..MountSpec::new(NodeKind::new(1))
+//! };
+//! let _: (MountSpec, At, Option<NodeId>, Option<Constraints>, Option<LaneBits>) =
+//!     (spec, At::End, None, None, None);
+//! ```
 
 pub use kui_app as app;
 pub use kui_core as core;
@@ -35,8 +111,11 @@ pub mod prelude {
     pub use kui_app::{RunError, Viewport, WindowOptions, run};
     // The cells an app's state is made of (kui-core).
     pub use kui_core::cells::{ByPtr, Latest, LatestTx, Local, Shared, SharedTx, Words};
-    // The phases' settings, the window's state and its updates (kui-core).
-    pub use kui_core::phase::{Action, Config, Lease, Marks, StateId, TextConfig};
+    // The phases' settings, the window's state, its fields that are not
+    // cells, and its updates (kui-core).
+    pub use kui_core::phase::{
+        Action, ActionCx, Config, Lease, Marks, Memo, StateId, TextConfig, Untracked,
+    };
     pub use kui_core::state;
     // Colour on the GPU's side: a record's paint and a palette slot
     // (kui-records).
@@ -58,8 +137,10 @@ pub mod body {
     };
     // What its event and cursor hooks take and give back.
     pub use kui_core::input::{CursorIcon, Event, Handled};
-    // What its parent's layout gives it.
+    // What its parent's layout gives it, and its size and points (the
+    // prelude's own, so the two globs do not clash).
     pub use kui_core::layout::Constraints;
+    pub use kui_types::{Point, Size};
     // Its node: the mount, and where among its siblings it goes.
     pub use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeId, NodeKind, RecordReserve};
     pub use kui_core::slots::At;
