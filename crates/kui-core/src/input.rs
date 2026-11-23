@@ -34,6 +34,14 @@ use std::time::Instant;
 /// from an origin is `point - origin`.
 pub use kui_types::Point;
 
+/// Text editing's vocabulary: what an editing key asks of a text field
+/// ([`Event::Key`]'s `command`).
+pub use kui_types::{EditDirection, EditUnit, TextCommand};
+
+pub use command::text_command;
+
+mod command;
+
 /// An input's two stamps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stamp {
@@ -487,6 +495,11 @@ pub enum Event<'a> {
         modifiers: Modifiers,
         /// What it typed.
         text: &'a str,
+        /// The editing command the host's text system picked for it.
+        /// None for now, until the host's text view lands (the IME work,
+        /// T2); a text field then prefers it, and falls back to
+        /// [`text_command`]'s table when it is None.
+        command: Option<TextCommand>,
     },
 }
 
