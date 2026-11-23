@@ -95,8 +95,9 @@ fn uncontended_write_costs() {
 /// F-272's paths: a push into an inbox that merges it (each push folds
 /// into the tail: a key compare and two ORs under the lock) and one whose
 /// merge refuses it (the fold called, then a slot), a latest map's `set`,
-/// and a map drain of 1,000 dirty keys (copied out under the lock, then
-/// applied).
+/// and a map drain of 1,000 dirty keys (the halves swapped under the lock,
+/// then applied), whole and cut to 16 keys by a count budget (the other
+/// 984 handed back under the lock).
 #[test]
 #[ignore = "a timing reading; run with --ignored in release"]
 fn merge_and_latest_map_costs() {
@@ -140,28 +141,36 @@ fn merge_and_latest_map_costs() {
         });
         spent
     });
-    let mut drains: Vec<f64> = (0..RUNS)
-        .map(|_| {
-            let mut total = Duration::ZERO;
-            for round in 0..50_u64 {
-                for key in 0..1_000 {
-                    map_tx.set(key, (0.0, round)).unwrap();
+    let mut drains = |budget: Budget| {
+        let mut runs: Vec<f64> = (0..RUNS)
+            .map(|_| {
+                let mut total = Duration::ZERO;
+                for round in 0..50_u64 {
+                    for key in 0..1_000 {
+                        map_tx.set(key, (0.0, round)).unwrap();
+                    }
+                    changes.take(|_| {});
+                    let start = Instant::now();
+                    map.drain(budget, |key, value| {
+                        black_box((key, value));
+                    });
+                    total += start.elapsed();
+                    map.drain(Budget::UNLIMITED, |key, value| {
+                        black_box((key, value));
+                    });
                 }
-                changes.take(|_| {});
-                let start = Instant::now();
-                map.drain(Budget::UNLIMITED, |key, value| {
-                    black_box((key, value));
-                });
-                total += start.elapsed();
-            }
-            total.as_secs_f64() * 1e6 / 50.0
-        })
-        .collect();
-    drains.sort_by(f64::total_cmp);
+                total.as_secs_f64() * 1e6 / 50.0
+            })
+            .collect();
+        runs.sort_by(f64::total_cmp);
+        runs[RUNS / 2]
+    };
+    let whole = drains(Budget::UNLIMITED);
+    let cut = drains(Budget::events(16));
     println!(
         "uncontended ns per op (median of {RUNS}): merging push {merged:.1}, refused-merge push \
-         {refused:.1}, latest map set {set:.1}; a map drain of 1,000 dirty keys {:.2} us",
-        drains[RUNS / 2]
+         {refused:.1}, latest map set {set:.1}; a map drain of 1,000 dirty keys {whole:.2} us, \
+         cut to 16 by its budget {cut:.2} us"
     );
 }
 

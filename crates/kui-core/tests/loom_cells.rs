@@ -687,10 +687,10 @@ fn the_drop_wakes_the_producer_a_full_try_push_left_waiting() {
     waker_model(true);
 }
 
-/// The latest map across threads. A writer sets key 0, key 1, then key 0
+/// The latest map across threads. A writer sets key 0, key 1, then key 1
 /// again while the UI thread takes the changed bits and, each time the
-/// map is reported, drains one key (so the rest is handed back to the
-/// writers' half while they write), twice. A key's applied values never
+/// map is reported, drains one key (so key 1 is handed back to the
+/// writers' half while they may be rewriting it), twice. A key's applied values never
 /// go back; once the writer is done, a value not yet applied has the
 /// map's bit and the summary set (the one wake per burst, and the map's
 /// own mark after a hand-back, were not lost), and a last drain ends on
@@ -704,7 +704,7 @@ fn a_latest_map_write_is_never_left_without_its_wake() {
         let writer = thread::spawn(move || {
             tx.set(0, 1).expect("open");
             tx.set(1, 2).expect("open");
-            tx.set(0, 3).expect("open");
+            tx.set(1, 3).expect("open");
         });
         let mut last = [0_u32; 2];
         let drain = |map: &mut LatestMap<u8, u32>, last: &mut [u32; 2], budget| {
@@ -721,14 +721,14 @@ fn a_latest_map_write_is_never_left_without_its_wake() {
             }
         }
         writer.join().expect("writer");
-        if last != [3, 2] {
+        if last != [1, 3] {
             assert!(changes.is_changed(), "a write waits with no wake");
             let mut reported = false;
             changes.take(|cell| reported |= cell == id);
             assert!(reported, "a write waits with no bit");
         }
         drain(&mut map, &mut last, Budget::UNLIMITED);
-        assert_eq!(last, [3, 2]);
+        assert_eq!(last, [1, 3], "a hand-back overwrote a newer write");
         assert!(wakes.load(Ordering::SeqCst) >= 1);
     });
 }

@@ -23,10 +23,11 @@
 //!   the lock.
 //! - **Ingest budget, and still latest-wins.** [`LatestMap::drain`] stops
 //!   at its [`Budget`]; the keys it did not reach are handed back to the
-//!   writers' half, dirty and first in line (O(those keys), under the
-//!   lock), unless a write made a key dirty there since, whose newer value
-//!   wins. So every value applied is the latest the swap saw, and no stale
-//!   copy waits. A budget spent before the drain begins swaps nothing.
+//!   writers' half, dirty and first in line, unless a write made a key
+//!   dirty there since: its newer value wins and keeps its place. The
+//!   hand-back takes the lock a second time and is O(the writers' dirty
+//!   keys); it runs only on a drain the budget cut short. So every value
+//!   applied is the latest the swap saw, and no stale copy waits. A budget spent before the drain begins swaps nothing.
 //!   Either way the map marks itself changed, so the next drain happens. A
 //!   [`LatestMapTx::set_all`] larger than the budget is applied across
 //!   frames.
@@ -203,7 +204,8 @@ impl<K: DenseKey, V: Copy + Send> LatestMap<K, V> {
     /// Apply the dirty keys' values, within `budget`: the writers' half
     /// swapped in under the lock, then each dirty key applied outside it
     /// in first-write order. `apply` gets each key and its value. Keys the
-    /// budget did not reach go back to the writers, first in line; a budget
+    /// budget did not reach go back to the writers, first in line (a key
+    /// written since keeps its newer value and its place); a count budget
     /// spent before the drain begins swaps nothing. Either way the map
     /// marks itself changed, so the next drain happens. `left` counts the
     /// dirty keys left.
@@ -242,8 +244,9 @@ impl<K: DenseKey, V: Copy + Send> LatestMap<K, V> {
 
     /// The budget ran out: hand the keys `taken.list[from..]` back to the
     /// writers' half, dirty and first in line, unless a write made a key
-    /// dirty there since (its newer value wins). Returns how many keys are
-    /// dirty there.
+    /// dirty there since (its newer value wins and keeps its place). O(the
+    /// writers' dirty keys) under the lock: the rotation moves the whole
+    /// list. Returns how many keys are dirty there.
     #[cold]
     fn give_back(&mut self, from: usize) -> usize {
         let mut table = self.shared.lock();
@@ -497,6 +500,27 @@ mod tests {
         want[23] = (39, 1_000);
         want.push((0, 2_000));
         assert_eq!(seen, want, "handed back first, newer values kept");
+    }
+
+    /// A write during the drain to a key the budget will not reach is newer
+    /// than the drain's copy: the hand-back keeps it, and the key keeps
+    /// its place behind the keys handed back.
+    #[test]
+    fn a_write_during_the_drain_wins_over_its_handed_back_copy() {
+        let (changes, _) = counted();
+        let (mut map, tx) = LatestMap::<u32, u64>::new(&changes, 4, 0);
+        let writer = tx.clone();
+        for key in 0..3 {
+            tx.set(key, 10 + u64::from(key)).unwrap();
+        }
+        let mut seen = Vec::new();
+        let drained = map.drain(Budget::events(1), |key, value| {
+            seen.push((key, value));
+            writer.set(2, 99).unwrap();
+        });
+        assert_eq!((seen.as_slice(), drained.left), ([(0, 10)].as_slice(), 2));
+        let (seen, _) = drain_all(&mut map, Budget::UNLIMITED);
+        assert_eq!(seen, [(1, 11), (2, 99)], "the newer write kept");
     }
 
     /// A `set_all` with a key past the map writes nothing and leaves the

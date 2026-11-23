@@ -232,7 +232,8 @@ fn merge_update(tail: &mut BarUpdate, new: &mut BarUpdate) -> bool {
 /// updates and a last), half through `push_with` and half through
 /// `try_push_with`, 256 latest-map writes and a four-key `set_all`, a
 /// full inbox's refused `try_push`, its `poll_space` and the drain that
-/// wakes it, then the window's take and the drains. `fresh`: the control,
+/// wakes it, then the window's take and the drains (the map's first cut
+/// to 16 keys by its budget, the rest handed back and drained next). `fresh`: the control,
 /// each update pushed with a new buffer.
 fn merged_burst(rounds: u64, fresh: bool) -> u64 {
     let changes = Changes::new(8, || {});
@@ -291,6 +292,10 @@ fn merged_burst(rounds: u64, fresh: bool) -> u64 {
             total += u64::from(update.hits.count_ones()) + update.values.len() as u64;
         });
         assert_eq!(drained.applied, 16, "eight runs of two events");
+        let cut = book.drain(Budget::events(16), |key, (_, round)| {
+            total += u64::from(key) + round
+        });
+        assert_eq!((cut.applied, cut.left), (16, 112), "the rest handed back");
         book.drain(Budget::UNLIMITED, |key, (_, round)| {
             total += u64::from(key) + round
         });
