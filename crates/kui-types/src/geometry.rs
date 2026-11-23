@@ -643,39 +643,47 @@ pub struct Align2 {
 }
 
 impl Align2 {
-    // All 9 alignment combinations
+    /// The top left corner.
     pub const LEFT_TOP: Self = Self {
         horizontal: Align::Min,
         vertical: Align::Min,
     };
+    /// The top edge's middle.
     pub const CENTER_TOP: Self = Self {
         horizontal: Align::Center,
         vertical: Align::Min,
     };
+    /// The top right corner.
     pub const RIGHT_TOP: Self = Self {
         horizontal: Align::Max,
         vertical: Align::Min,
     };
+    /// The left edge's middle.
     pub const LEFT_CENTER: Self = Self {
         horizontal: Align::Min,
         vertical: Align::Center,
     };
+    /// The middle.
     pub const CENTER_CENTER: Self = Self {
         horizontal: Align::Center,
         vertical: Align::Center,
     };
+    /// The right edge's middle.
     pub const RIGHT_CENTER: Self = Self {
         horizontal: Align::Max,
         vertical: Align::Center,
     };
+    /// The bottom left corner.
     pub const LEFT_BOTTOM: Self = Self {
         horizontal: Align::Min,
         vertical: Align::Max,
     };
+    /// The bottom edge's middle.
     pub const CENTER_BOTTOM: Self = Self {
         horizontal: Align::Center,
         vertical: Align::Max,
     };
+    /// The bottom right corner.
     pub const RIGHT_BOTTOM: Self = Self {
         horizontal: Align::Max,
         vertical: Align::Max,
