@@ -786,6 +786,34 @@ fn a_captor_that_captures_again_keeps_its_sequence() {
     );
 }
 
+/// A capture handed from one node to another ends the scroll the first
+/// took under its capture: the board captures at the card's down and
+/// begins a scroll, the card takes the pointer at its drag's start, and
+/// the board hears `Cancelled`; the rest of the sequence reaches neither.
+#[test]
+fn a_capture_handed_on_ends_the_first_captors_scroll() {
+    let mut w = Win::new();
+    let root = w.root();
+    let board = w.add(root, "board", [0.0, 0.0, 500.0, 500.0], CAPTURES);
+    let card = w.add(board, "card", [100.0, 100.0, 100.0, 100.0], TAKES);
+    w.frame();
+    w.phases.lease().body_mut::<Pad>(card).unwrap().drags = true;
+    w.phases.lease().body_mut::<Pad>(card).unwrap().only = "drag";
+    w.send(&[mv(150.0, 150.0), down(150.0, 150.0)]);
+    assert_eq!(w.phases.captor(), Some(board));
+    assert_eq!(
+        w.send(&[scroll(1.0, WheelPhase::Began)]),
+        ["board wheel 1 at 150 150 Began"]
+    );
+    let log = w.send(&[mv(180.0, 150.0)]);
+    assert_eq!(
+        Win::only(&log, "wheel"),
+        ["board wheel 0 at 180 150 Cancelled"]
+    );
+    assert_eq!(w.phases.captor(), Some(card));
+    assert!(w.send(&[scroll(1.0, WheelPhase::Changed)]).is_empty());
+}
+
 /// A capture at a drag's start ends the scroll in progress, as one at a
 /// down does: the pane, pressed with no capture, takes the pointer when
 /// the drag starts, and the list hears `Cancelled`.
