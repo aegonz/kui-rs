@@ -204,8 +204,10 @@ impl Keyed {
 
     /// Build the index at `depth` over the unnamed children, `first` and
     /// its next siblings; returns its stamp. The half of the range left
-    /// after [`Self::begin`] outlasts one outermost reconcile: it would
-    /// take 2^31 index builds, each over a list of children, in one Build.
+    /// after [`Self::begin`] outlasts one outermost reconcile: each
+    /// reconcile builds one index at most and nests once at most in each
+    /// child it names, all of them mounted at its end, so it and the ones
+    /// nested in it build at most 1 + [`NodeTable::MAX_NODES`].
     fn index(&mut self, table: &NodeTable, depth: usize, first: NodeId) -> u32 {
         self.builds += 1;
         self.stamp = self.stamp.wrapping_add(1);
@@ -298,7 +300,10 @@ impl BuildCx<'_> {
     /// otherwise ([`Self::mount`]) is never kept, so is unmounted. See the
     /// module (`reconcile`) for what each child costs.
     pub fn children<R>(&mut self, name: impl FnOnce(&mut Kids<'_>) -> R) -> R {
-        self.children_with(|_| {}, name)
+        let mut kids = self.kids();
+        let named = name(&mut kids);
+        kids.finish();
+        named
     }
 
     /// [`Self::children`] as a value, for a builder that keeps it: the
@@ -344,7 +349,7 @@ impl BuildCx<'_> {
     ) -> R {
         let mut kids = self.reconcile(parent, Some(&mut removed));
         let named = name(&mut kids);
-        drop(kids);
+        kids.finish();
         named
     }
 
@@ -363,6 +368,7 @@ impl BuildCx<'_> {
             building: self.node,
             parent,
             prev: None,
+            nested: false,
             stamp: 0,
             depth: 0,
             removed,
@@ -383,6 +389,8 @@ pub struct Kids<'k> {
     parent: NodeId,
     /// The last child named: the unnamed old children follow it.
     prev: Option<NodeId>,
+    /// A reconcile was nested in `prev` ([`Self::nest`]).
+    nested: bool,
     /// The stamp its index build took, which marks the children it named
     /// since (0: no index built).
     stamp: u32,
@@ -435,6 +443,7 @@ impl Kids<'_> {
             Some(node) => match self.rebind::<B, P>(node, props) {
                 Ok(()) => {
                     self.prev = Some(node);
+                    self.nested = false;
                     return Ok(node);
                 }
                 Err(props) => {
@@ -454,6 +463,7 @@ impl Kids<'_> {
         let node = tree.mount(Some(parent), at, spec, Box::new(bound))?;
         tree.keyed.set(node, key);
         self.prev = Some(node);
+        self.nested = false;
         Ok(node)
     }
 
@@ -467,24 +477,27 @@ impl Kids<'_> {
     /// is dropped, unmounting the children it did not name (reported as
     /// this reconcile's are). Those children belong to it: `child`'s own
     /// Build must not reconcile them too, or each reconcile unmounts what
-    /// the other named. Nesting in `child` again, once this one ends, is a
-    /// new reconcile of all its children: it unmounts what this one named
-    /// unless it names them again.
+    /// the other named.
     ///
     /// # Panics
     ///
-    /// When `child` is not the child this reconcile named last: so two
-    /// reconciles live at once are never over one node's children, and a
+    /// When `child` is not the child this reconcile named last, or a
+    /// reconcile was nested in it already (a second would unmount what the
+    /// first named): so two reconciles are never over one node's children
+    /// in one Build, at once or in turn, and a
     /// nested child is below this reconcile's parent, so a Build a rebind
     /// marks runs as [`BuildCx::children_of`] says for that parent's
     /// children (in this pass, below the building node).
     #[must_use = "a reconcile dropped at once names no child, so unmounts them all"]
     pub fn nest(&mut self, child: NodeId) -> Kids<'_> {
         assert!(
-            self.prev == Some(child),
-            "a reconcile nests only in the child it named last ({child:?}; last {:?})",
-            self.prev
+            self.prev == Some(child) && !self.nested,
+            "a reconcile nests only in the child it named last, once ({child:?}; last {:?}, \
+             nested: {})",
+            self.prev,
+            self.nested
         );
+        self.nested = true;
         Kids {
             tree: &mut *self.tree,
             edges: &mut *self.edges,
@@ -493,6 +506,7 @@ impl Kids<'_> {
             building: self.building,
             parent: child,
             prev: None,
+            nested: false,
             stamp: 0,
             depth: self.depth + 1,
             removed: self
@@ -629,19 +643,38 @@ impl Kids<'_> {
     }
 }
 
-impl Drop for Kids<'_> {
-    /// Unmount the children the reconcile did not name, and empty its
-    /// index; not while a panic unwinds (the Build stopped mid-way).
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            return;
-        }
+impl Kids<'_> {
+    /// End the reconcile: unmount the children it did not name, and empty
+    /// its index.
+    fn end(&mut self) {
         while let Some(node) = self.cursor() {
             self.unmount(node);
         }
         if self.stamp != 0 {
             self.tree.keyed.pool[self.depth].clear();
         }
+    }
+
+    /// [`Self::end`], on a return the caller knows is no unwind.
+    fn finish(mut self) {
+        self.end();
+        // It holds only borrows and copies: nothing is leaked.
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for Kids<'_> {
+    /// [`Kids::end`], unless a panic unwinds (the Build stopped mid-way).
+    /// A reconcile that named every old child and built no index has
+    /// nothing to end, so it does not ask (a global atomic load).
+    fn drop(&mut self) {
+        if self.stamp == 0 && self.cursor().is_none() {
+            return;
+        }
+        if std::thread::panicking() {
+            return;
+        }
+        self.end();
     }
 }
 

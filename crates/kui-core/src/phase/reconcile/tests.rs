@@ -1263,6 +1263,139 @@ fn nesting_in_another_child_panics() {
     phases.frame(false, &mut FrameDelta::with_capacity(DELTA));
 }
 
+/// A reconcile nests once in a child: a second would unmount what the
+/// first named.
+#[test]
+#[should_panic(expected = "nests only in the child it named last, once")]
+fn nesting_twice_in_one_child_panics() {
+    struct Twice;
+    impl Body for Twice {
+        fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+            cx.children(|kids| {
+                let child = kids.child(0, (), || Other).expect("a mount");
+                kids.nest(child).child(0, (), || Other).expect("a mount");
+                drop(kids.nest(child));
+            });
+        }
+    }
+    let mut phases = Phases::new(Config::default(), || {}, Twice);
+    phases.frame(false, &mut FrameDelta::with_capacity(DELTA));
+}
+
+/// A component: its Build names one child and, nested in it, the keys of
+/// its props, and with `.0` set it panics after the first key, which a
+/// reorder makes a lookup (an index build at depth 1).
+struct Panicky;
+
+impl Body for Panicky {
+    fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let (panics, keys) = *rd.props::<(bool, [u64; 3])>();
+        cx.children(|kids| {
+            let child = kids.child(0, (), || Other).expect("a mount");
+            let mut nested = kids.nest(child);
+            for (n, &key) in keys.iter().enumerate() {
+                nested.child(key, (), || Other).expect("a mount");
+                assert!(!(panics && n == 0), "a planted panic in a nested reconcile");
+            }
+        });
+    }
+}
+
+/// A component whose Build names one child and, nested in it, `keys`.
+struct Nester {
+    keys: Vec<u64>,
+    /// The nested children it named last.
+    ids: Vec<NodeId>,
+}
+
+impl Body for Nester {
+    fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let Self { keys, ids } = self;
+        ids.clear();
+        cx.children(|kids| {
+            let child = kids.child(0, (), || Other).expect("a mount");
+            let mut nested = kids.nest(child);
+            for &key in keys.iter() {
+                ids.push(nested.child(key, (), || Other).expect("a mount"));
+            }
+        });
+    }
+}
+
+/// The root of the unwind test: a [`Panicky`] (key 0, with `panicky` for
+/// props) and a [`Nester`] (key 1).
+struct Holder {
+    st: Option<StateId<Items>>,
+    panicky: (bool, [u64; 3]),
+}
+
+impl Root for Holder {
+    fn attach(&mut self, st: StateId<Items>) {
+        self.st = Some(st);
+    }
+}
+
+impl Body for Holder {
+    fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        rd.local(&rd.state(self.st.expect("attached")).tick);
+        let panicky = self.panicky;
+        cx.children(|kids| {
+            kids.child(0, panicky, || Panicky).expect("a mount");
+            let make = || Nester {
+                keys: vec![10, 11, 12],
+                ids: Vec::new(),
+            };
+            kids.child(1, (), make).expect("a mount");
+        });
+    }
+}
+
+/// A panic that unwinds through nested reconciles ends none of them: the
+/// children the nested one had not named yet stay mounted. The index it
+/// built stays in its depth's map, stale, and the next index build there,
+/// another component's over another node, clears it before any lookup:
+/// key 1, which the stale map holds for the panicked component's node, is
+/// a new child under the other node.
+#[test]
+fn an_unwinding_reconcile_unmounts_nothing_and_its_stale_index_is_cleared() {
+    let mut w = Window::rooted(
+        Holder {
+            st: None,
+            panicky: (false, [1, 2, 3]),
+        },
+        Vec::new(),
+    );
+    let root = w.phases.root();
+    let [panicky, nester] = w.children_of(root)[..] else {
+        panic!("two children")
+    };
+    let inner = w.children_of(panicky)[0];
+    let old = w.children_of(inner);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        w.rebuild(|holder: &mut Holder| holder.panicky = (true, [3, 1, 2]));
+    }));
+    assert!(caught.is_err(), "the planted panic");
+    assert_eq!(
+        w.children_of(inner),
+        [old[2], old[0], old[1]],
+        "3 moved by its lookup; 1 and 2, not named, stay"
+    );
+    assert!(!w.phases.tree.keyed.pool[1].is_empty(), "the stale index");
+    let mut lease = w.phases.lease();
+    let body = lease.body_mut::<Nester>(nester).expect("the nester");
+    let before = body.ids.clone();
+    body.keys = vec![12, 1, 10, 11];
+    lease.dirty(nester, LaneBits::from_bits(1 << BUILD));
+    w.frame();
+    let ids = &w.phases.body::<Nester>(nester).expect("the nester").ids;
+    assert_eq!([ids[0], ids[2], ids[3]], [before[2], before[0], before[1]]);
+    assert!(
+        !before.contains(&ids[1]) && !old.contains(&ids[1]),
+        "a new 1"
+    );
+    assert_eq!(w.children_of(inner), [old[2], old[0], old[1]], "untouched");
+}
+
 /// A nested reconcile unmounts the children it did not name when it ends,
 /// reported to the outermost reconcile's `removed`, children first: 13,
 /// then 11's subtree (111, then 11), which the walk moved behind.
