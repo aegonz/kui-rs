@@ -833,7 +833,7 @@ fn strokes(sum: u64, size: Size) -> impl Iterator<Item = Stroke> {
 }
 
 /// `strokes` as `PaintCx` records them at `base` (in the root's units)
-/// with `row`: rects as snapped quads, lines as lines.
+/// with `row`: rects as snapped quads, lines as snapped lines.
 fn records(strokes: &[Stroke], [x, y]: [f32; 2], row: RowIndex) -> Vec<Rec> {
     strokes
         .iter()
@@ -842,13 +842,16 @@ fn records(strokes: &[Stroke], [x, y]: [f32; 2], row: RowIndex) -> Vec<Rec> {
                 &QuadRec::new([x0 + x, y0 + y, x1 + x, y1 + y], paint, row)
                     .with_common_flags(flags::SNAP),
             ),
-            Stroke::Line(a, b, width, paint) => drawn::rec(&LineRec::new(
-                [a[0] + x, a[1] + y],
-                [b[0] + x, b[1] + y],
-                width,
-                paint,
-                row,
-            )),
+            Stroke::Line(a, b, width, paint) => drawn::rec(
+                &LineRec::new(
+                    [a[0] + x, a[1] + y],
+                    [b[0] + x, b[1] + y],
+                    width,
+                    paint,
+                    row,
+                )
+                .with_common_flags(flags::SNAP),
+            ),
         })
         .collect()
 }

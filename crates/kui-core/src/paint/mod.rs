@@ -40,6 +40,7 @@
 mod store;
 #[cfg(test)]
 mod tests;
+mod verbs;
 
 use kui_records::{
     AA_PAD_PX, DeltaFlags, Footprint, FrameDelta, GivenBounds, GlyphRec, KindId, Layer, LineRec,
@@ -49,6 +50,7 @@ use kui_records::{
 
 use crate::node::{LabelChange, NodeFlags, NodeId, NodeTable, RecordReserve};
 use store::{Block, Chunk, Store};
+pub use verbs::{Border, Shadow};
 
 /// A bug planted on one painter (`mutants`), so the incremental oracle's
 /// tests can show that its checks catch it (`Phases::plant_paint`).
