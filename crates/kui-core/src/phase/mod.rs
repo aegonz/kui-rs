@@ -135,7 +135,7 @@ pub use text::{TextConfig, TextSize};
 use crate::cells::{CellId, Changes, Rows};
 use crate::inbox::{Budget, Inbox};
 use crate::input::{CursorIcon, Event, Handled};
-use crate::latest_map::{Key, LatestMap};
+use crate::latest_map::{DenseKey, LatestMap};
 use crate::layout::{Constraints, ParentData, Size, snap_size};
 use crate::node::{
     LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeKind, NodeRef, NodeTable, Unmounted,
@@ -220,7 +220,8 @@ pub struct Config {
     pub nodes: usize,
     /// Property rows the table holds before it allocates.
     pub rows: usize,
-    /// The events one frame's ingest applies, all inboxes together. A
+    /// The events one frame's ingest applies, all inboxes and latest maps
+    /// together (a map's dirty key counts as one event). A
     /// timed budget ([`Budget::until`]) reads the clock every 16 events and
     /// so overruns its deadline by up to 16; snapshot-page inboxes use
     /// [`Budget::events`].
@@ -955,7 +956,9 @@ struct OwnedMap<K, V, S> {
     apply: fn(&mut S, &mut Marks, K, V),
 }
 
-impl<K: Key + 'static, V: Copy + Send + 'static, S: Send + 'static> Ingest for OwnedMap<K, V, S> {
+impl<K: DenseKey + 'static, V: Copy + Send + 'static, S: Send + 'static> Ingest
+    for OwnedMap<K, V, S>
+{
     fn drain(&mut self, budget: Budget, states: &mut States, marks: &mut Marks) -> usize {
         let apply = self.apply;
         match states.get_mut(self.state) {
@@ -2408,7 +2411,7 @@ impl Lease<'_> {
     /// # Panics
     ///
     /// If `map` is another window's, or `state` was removed.
-    pub fn own_latest_map<K: Key + 'static, V: Copy + Send + 'static, S: Send + 'static>(
+    pub fn own_latest_map<K: DenseKey + 'static, V: Copy + Send + 'static, S: Send + 'static>(
         &mut self,
         map: LatestMap<K, V>,
         state: StateId<S>,

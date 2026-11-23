@@ -77,9 +77,21 @@ pub enum Merge<T> {
     Tail(fn(tail: &mut T, new: &mut T) -> bool),
 }
 
-/// The inbox was dropped: the event comes back.
+/// Async producers that may wait at once before a registration allocates
+/// (under the inbox's lock): each waker list starts with this capacity.
+const WAITERS: usize = 4;
+
+/// The inbox (or the latest map) was dropped: the event comes back.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Closed<T>(pub T);
+
+impl<T> std::fmt::Display for Closed<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the window's end was dropped")
+    }
+}
+
+impl<T: std::fmt::Debug> std::error::Error for Closed<T> {}
 
 /// Why a [`InboxTx::try_push`] did not land: the event comes back.
 #[derive(Debug, PartialEq, Eq)]
@@ -90,6 +102,17 @@ pub enum TryPushError<T> {
     /// The inbox was dropped.
     Closed(T),
 }
+
+impl<T> std::fmt::Display for TryPushError<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Full(_) => "the inbox is full",
+            Self::Closed(_) => "the inbox was dropped",
+        })
+    }
+}
+
+impl<T: std::fmt::Debug> std::error::Error for TryPushError<T> {}
 
 /// How much one drain may apply.
 #[derive(Clone, Copy, Debug)]
@@ -147,9 +170,11 @@ impl Budget {
 /// What one drain did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Drained {
-    /// Events applied.
+    /// Events applied (a latest map's keys).
     pub applied: usize,
-    /// Events taken and left for the next drain by the budget.
+    /// Events the budget left for the next drain: taken and not applied,
+    /// or still in the producers' buffer when the budget was spent before
+    /// the drain took it (a latest map's dirty keys).
     pub left: usize,
 }
 
@@ -246,7 +271,7 @@ impl<T: Send> Inbox<T> {
                 fill: Buffer::new(capacity),
                 marked: false,
                 closed: false,
-                wakers: Vec::new(),
+                wakers: Vec::with_capacity(WAITERS),
             }),
             space: Condvar::new(),
             capacity,
@@ -262,7 +287,7 @@ impl<T: Send> Inbox<T> {
             shared,
             taken: Buffer::new(capacity),
             next: 0,
-            woken: Vec::new(),
+            woken: Vec::with_capacity(WAITERS),
             mark,
         };
         (inbox, tx)
@@ -284,6 +309,10 @@ impl<T: Send> Inbox<T> {
     /// `apply` gets each event in place; its payload stays in the inbox for
     /// reuse. When events are left, the inbox marks itself changed, so the
     /// next frame drains again.
+    ///
+    /// A budget spent before the producers' buffer is taken leaves it
+    /// with them: its tail still takes merges, and a full inbox still
+    /// holds its producers back (no wake for space nothing will apply).
     pub fn drain(&mut self, budget: Budget, mut apply: impl FnMut(&mut T)) -> Drained {
         let mut swapped = false;
         let mut applied = 0;
@@ -291,6 +320,16 @@ impl<T: Send> Inbox<T> {
             if self.next == self.taken.len {
                 if swapped {
                     break;
+                }
+                if budget.spent(applied) {
+                    let waiting = self.shared.lock().fill.len;
+                    if waiting > 0 {
+                        self.mark.set();
+                    }
+                    return Drained {
+                        applied,
+                        left: waiting,
+                    };
                 }
                 self.swap();
                 swapped = true;
@@ -392,10 +431,25 @@ impl<T: Send> InboxTx<T> {
     /// the call; another producer may take it first, so push with
     /// [`Self::try_push`] and poll again on `Full`.
     ///
+    /// Call it only after a `Full`: it looks at the space alone, so
+    /// `Pending` does not mean a push would fail (a merge may still take
+    /// the event into the tail). Push first, as `poll_ready`-style code
+    /// would not.
+    ///
+    /// The waker is woken on the UI thread, past the inbox's lock, during
+    /// the frame's drain: it must not block. A tokio waker called from
+    /// outside its runtime takes the runtime's injection lock and may
+    /// unpark a worker (a syscall); that cost falls on the frame after a
+    /// full inbox, and on no other.
+    ///
     /// A task polling twice before a drain registers once
-    /// ([`Waker::will_wake`]). A waker whose task has gone is woken at the
-    /// next drain, harmlessly. Registering may grow the waiting list (an
-    /// allocation) the first time that many producers wait at once.
+    /// ([`Waker::will_wake`], best effort: an executor that makes a new
+    /// waker each poll registers each time). The list empties at each
+    /// drain, so its length is bounded by the distinct wakers registered
+    /// between two drains, not by the producers. A waker whose task has
+    /// gone is woken at the next drain, harmlessly. Past four waiting at
+    /// once, a registration grows the list (an allocation, under the
+    /// lock).
     pub fn poll_space(&self, cx: &mut Context<'_>) -> Poll<Result<(), Closed<()>>> {
         let mut queue = self.shared.lock();
         if queue.closed {
@@ -411,7 +465,8 @@ impl<T: Send> InboxTx<T> {
     }
 
     /// Push an event filled in place: `fill` gets the payload an earlier
-    /// push got back (an applied event, buffers intact) or `T::default()`.
+    /// push got back (an applied event, or what a merge left in the new
+    /// event, buffers intact) or `T::default()`.
     /// A steady stream of pushes allocates nothing once payloads have
     /// reached their working size.
     pub fn push_with(&mut self, fill: impl FnOnce(&mut T)) -> Result<(), Closed<()>>
@@ -424,9 +479,11 @@ impl<T: Send> InboxTx<T> {
     /// [`Self::push_with`] without waiting. On [`TryPushError::Full`] (or
     /// `Closed`) the filled event stays the producer's spare, so the next
     /// `*_with` call's `fill` gets it as filled: `try_push_with(|_| {})`
-    /// pushes it again unchanged, and a fill that sets every field it uses
-    /// (as any fill must, since it is otherwise handed an applied event)
-    /// may simply run again.
+    /// pushes it again unchanged (`fill` is `FnOnce`, so the retry is a new
+    /// closure), and a fill that sets every field it uses (as any fill
+    /// must, since it is otherwise handed an applied event) may simply run
+    /// again. The producer still owes the refused event: a later call with
+    /// another fill overwrites it.
     pub fn try_push_with(&mut self, fill: impl FnOnce(&mut T)) -> Result<(), TryPushError<()>>
     where
         T: Default,
@@ -737,6 +794,40 @@ mod tests {
         assert_eq!(tx.try_push(refused), Err(TryPushError::Closed(refused)));
     }
 
+    /// A budget spent before the drain takes the producers' buffer leaves
+    /// it with them: a later update still merges into its tail, and a
+    /// producer waiting for space is not woken until a drain takes it.
+    #[test]
+    fn a_spent_budget_leaves_the_buffer_to_its_producers() {
+        let (changes, _) = counted();
+        let (mut inbox, tx) = Inbox::new(&changes, 2, Merge::Tail(merge_bar));
+        tx.push(Bar::update(7, 1.0, 0, 0)).unwrap();
+        tx.push(Bar::update(8, 1.0, 0b1, 0)).unwrap();
+        let (count, waker) = count_wakes();
+        let refused = Bar::update(9, 1.0, 0, 0);
+        assert_eq!(tx.try_push(refused), Err(TryPushError::Full(refused)));
+        assert!(tx.poll_space(&mut Context::from_waker(&waker)).is_pending());
+        changes.take(|_| {});
+        let (seen, drained) = drain_all(&mut inbox, Budget::events(0));
+        assert_eq!((seen.len(), drained.left), (0, 2));
+        assert!(changes.is_changed(), "told to run");
+        assert_eq!(count.0.load(Ordering::Relaxed), 0, "no space was made");
+        tx.try_push(Bar::update(8, 2.0, 0b10, 0))
+            .expect("the tail still merges");
+        let (seen, _) = drain_all(&mut inbox, Budget::UNLIMITED);
+        assert_eq!(
+            seen,
+            [
+                Bar::update(7, 1.0, 0, 0),
+                Bar {
+                    hits: 0b11,
+                    ..Bar::update(8, 2.0, 0, 0)
+                }
+            ]
+        );
+        assert_eq!(count.0.load(Ordering::Relaxed), 1);
+    }
+
     /// Two async producers waiting at once are both woken.
     #[test]
     fn a_drain_wakes_every_waiting_producer() {
@@ -785,6 +876,28 @@ mod tests {
         assert_eq!(seen, [vec![1, 2], vec![5, 6]]);
         drop(inbox);
         assert_eq!(tx.try_push_with(fill(9)), Err(TryPushError::Closed(())));
+        // With a merge: one that takes the event, then one that refuses
+        // it, which leaves it whole for the retry.
+        fn same_head(tail: &mut Vec<u32>, new: &mut Vec<u32>) -> bool {
+            if tail.first() != new.first() {
+                return false;
+            }
+            std::mem::swap(tail, new);
+            true
+        }
+        let (mut inbox, mut tx) = Inbox::new(&changes, 1, Merge::Tail(same_head));
+        tx.try_push_with(fill(1)).unwrap();
+        tx.try_push_with(|page| {
+            page.clear();
+            page.extend([1, 7]);
+        })
+        .expect("full, but merged");
+        assert_eq!(tx.try_push_with(fill(5)), Err(TryPushError::Full(())));
+        let mut seen = Vec::new();
+        inbox.drain(Budget::UNLIMITED, |page| seen.push(page.clone()));
+        tx.try_push_with(|_| {}).unwrap();
+        inbox.drain(Budget::UNLIMITED, |page| seen.push(page.clone()));
+        assert_eq!(seen, [vec![1, 7], vec![5, 6]]);
     }
 
     #[test]
@@ -842,8 +955,8 @@ mod tests {
         // drain.
         let (seen, _) = drain_all(&mut inbox, Budget::events(6));
         assert_eq!(seen, [4, 5, 6, 7, 8, 9]);
-        // The last leftover ran out exactly on the budget: the next drain
-        // still takes the producers' buffer, and is told to run.
+        // The last leftover ran out exactly on the budget: the producers'
+        // buffer stays with them, and the next drain is told to run.
         assert!(changes.is_changed());
         let (seen, drained) = drain_all(&mut inbox, Budget::UNLIMITED);
         assert_eq!((seen, drained.left), (vec![10], 0));

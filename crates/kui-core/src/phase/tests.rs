@@ -723,7 +723,7 @@ fn an_owned_inbox_is_ingested_within_the_budget() {
 
 /// A latest map a state owns is drained by the frame's ingest into the
 /// state, its dirty keys only and each with its latest value, within the
-/// window's budget, sharing it with the inboxes; removing the state
+/// window's budget, which it shares with the inboxes; removing the state
 /// closes it.
 #[test]
 fn an_owned_latest_map_is_ingested_within_the_budget() {
@@ -732,11 +732,11 @@ fn an_owned_latest_map_is_ingested_within_the_budget() {
             ingest: Budget::events(2),
             ..config()
         },
-        2,
+        3,
         0,
     );
     let st = w.st;
-    let (map, tx) = LatestMap::<u8, u64>::new(w.phases.changes(), 2, 0);
+    let (map, tx) = LatestMap::<u8, u64>::new(w.phases.changes(), 3, 0);
     w.phases
         .lease()
         .own_latest_map(map, st, |cells, marks, key, value| {
@@ -748,22 +748,45 @@ fn an_owned_latest_map_is_ingested_within_the_budget() {
         .own_inbox(inbox, st, |cells, marks, event: &mut u64| {
             cells.locals[0].set(marks, *event);
         });
-    let reader = w.probe(Probe::reading(st, PAINT, &[Src::L(0), Src::L(1)]));
-    let runs = w.runs(reader)[PAINT as usize];
+    let reader = w.probe(Probe::reading(
+        st,
+        PAINT,
+        &[Src::L(0), Src::L(1), Src::L(2)],
+    ));
+    assert_eq!(w.phases.pending_class(), DemandClass::None);
+    // Three keys under a budget of two: two this frame, the third (with
+    // the value written meanwhile) the next.
     tx.set(0, 5).unwrap();
     tx.set(1, 6).unwrap();
-    tx.set(0, 7).unwrap();
+    tx.set(2, 7).unwrap();
+    tx.set(0, 8).unwrap();
+    assert_eq!(w.phases.pending_class(), DemandClass::Structural);
     w.frame();
-    assert_eq!(w.body(reader).saw(PAINT), [7, 6], "latest wins, both keys");
-    assert_eq!(w.runs(reader)[PAINT as usize], runs + 1);
-    // The map and the inbox share the budget of 2.
-    tx.set(1, 8).unwrap();
-    inbox_tx.push(9).unwrap();
-    inbox_tx.push(10).unwrap();
+    assert_eq!(
+        w.body(reader).saw(PAINT),
+        [8, 6, 0],
+        "latest wins, two keys"
+    );
+    assert_eq!(
+        w.phases.pending_class(),
+        DemandClass::Paint,
+        "one key waits"
+    );
+    tx.set(2, 9).unwrap();
     w.frame();
+    assert_eq!(w.body(reader).saw(PAINT), [8, 6, 9], "its newer value");
+    assert_eq!(w.phases.pending_class(), DemandClass::None);
+    // The map and the inbox share the budget: the map's key and one event
+    // this frame, the other event the next.
+    tx.set(1, 10).unwrap();
+    inbox_tx.push(11).unwrap();
+    inbox_tx.push(12).unwrap();
     w.frame();
-    assert_eq!(w.body(reader).saw(PAINT), [10, 8]);
-    assert!(!w.phases.wants_frame());
+    assert_eq!(w.body(reader).saw(PAINT), [11, 10, 9]);
+    assert_eq!(w.phases.pending_class(), DemandClass::Paint);
+    w.frame();
+    assert_eq!(w.body(reader).saw(PAINT), [12, 10, 9]);
+    assert_eq!(w.phases.pending_class(), DemandClass::None);
     assert!(w.phases.lease().remove_state(st));
     assert_eq!(tx.set(0, 1), Err(Closed(1)), "closed with its state");
 }
@@ -934,6 +957,30 @@ fn an_inbox_for_a_removed_state_is_refused() {
     let gone = lease.insert_state(|_| ());
     assert!(lease.remove_state(gone));
     lease.own_inbox(inbox, gone, |(): &mut (), _, _| {});
+}
+
+/// A latest map given to a removed state, or another window's, is
+/// refused.
+#[test]
+#[should_panic(expected = "which was removed")]
+fn a_latest_map_for_a_removed_state_is_refused() {
+    let mut w = Window::new(config(), 0, 0);
+    let (map, _tx) = LatestMap::<u8, u64>::new(w.phases.changes(), 4, 0);
+    let mut lease = w.phases.lease();
+    let gone = lease.insert_state(|_| ());
+    assert!(lease.remove_state(gone));
+    lease.own_latest_map(map, gone, |(): &mut (), _, _, _| {});
+}
+
+#[test]
+#[should_panic(expected = "a window owns only its own latest maps")]
+fn another_windows_latest_map_is_refused() {
+    let mut w = Window::new(config(), 0, 0);
+    let other = Changes::new(8, || {});
+    let (map, _tx) = LatestMap::<u8, u64>::new(&other, 4, 0);
+    let mut lease = w.phases.lease();
+    let st = lease.insert_state(|_| ());
+    lease.own_latest_map(map, st, |(): &mut (), _, _, _| {});
 }
 
 /// Inboxes the budget cannot all serve take turns at going first (F-151).

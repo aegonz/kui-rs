@@ -522,6 +522,18 @@ fn a_push_racing_the_inbox_drop_frees_the_id_once() {
     });
 }
 
+/// `loom::model`, printing how many interleavings it explored (run with
+/// `--nocapture` to see it), so a model that passes is seen to explore.
+fn model_counted(name: &'static str, model: impl Fn() + Sync + Send + 'static) {
+    let runs = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&runs);
+    loom::model(move || {
+        counter.fetch_add(1, Ordering::Relaxed);
+        model();
+    });
+    eprintln!("{name}: {} interleavings", runs.load(Ordering::Relaxed));
+}
+
 /// Fold an event into the tail when both are of one key, summing.
 fn sum_same_key(tail: &mut (u8, u32), new: &mut (u8, u32)) -> bool {
     if tail.0 != new.0 {
@@ -553,7 +565,7 @@ fn folded(events: &[(u8, u32)]) -> Vec<(u8, u32)> {
 /// nothing reordered, nothing merged across keys.
 #[test]
 fn merging_pushes_drains_and_the_close_lose_and_reorder_nothing() {
-    loom::model(|| {
+    model_counted("merge, drain and close", || {
         const PUSHES: [(u8, u32); 4] = [(1, 1), (1, 2), (2, 4), (2, 8)];
         let (changes, _) = counted_changes();
         let (mut inbox, tx) = Inbox::new(&changes, 1, Merge::Tail(sum_same_key));
@@ -583,6 +595,32 @@ fn merging_pushes_drains_and_the_close_lose_and_reorder_nothing() {
     });
 }
 
+/// A push woken by a drain offers its event to the merge again, against
+/// the tail it finds then. The inbox of one holds an event of key 1; two
+/// producers push events of key 2 while the UI thread drains once. Both
+/// may be refused and wait (the tail is key 1), or one may push after the
+/// drain; either way the first to land takes the slot and the other,
+/// woken or not, folds into it. A push that offered only before waiting
+/// would wait again for a drain that never comes: loom reports the
+/// deadlock.
+#[test]
+fn a_push_woken_by_a_drain_merges_into_a_newer_tail() {
+    model_counted("re-offer after a wake", || {
+        let (changes, _) = counted_changes();
+        let (mut inbox, tx) = Inbox::new(&changes, 1, Merge::Tail(sum_same_key));
+        tx.push((1, 1)).expect("open");
+        let second = tx.clone();
+        let a = thread::spawn(move || tx.push((2, 2)).expect("open"));
+        let b = thread::spawn(move || second.push((2, 4)).expect("open"));
+        let mut seen = Vec::new();
+        inbox.drain(Budget::UNLIMITED, |event| seen.push(*event));
+        a.join().expect("producer a");
+        b.join().expect("producer b");
+        inbox.drain(Budget::UNLIMITED, |event| seen.push(*event));
+        assert_eq!(seen, [(1, 1), (2, 6)]);
+    });
+}
+
 /// Wakes a parked loom thread.
 struct Unpark(thread::Thread);
 
@@ -600,36 +638,43 @@ impl std::task::Wake for Unpark {
 /// the deadlock. After a drain the event lands; after a drop it comes
 /// back closed.
 fn waker_model(drop_it: bool) {
-    loom::model(move || {
-        let (changes, _) = counted_changes();
-        let (mut inbox, tx) = Inbox::new(&changes, 1, Merge::Never);
-        tx.push(1_u32).expect("open");
-        let producer = thread::spawn(move || {
-            let waker = std::task::Waker::from(std::sync::Arc::new(Unpark(thread::current())));
-            let mut cx = std::task::Context::from_waker(&waker);
-            let mut event = 2;
-            loop {
-                match tx.try_push(event) {
-                    Ok(()) => return Ok(()),
-                    Err(TryPushError::Closed(event)) => return Err(event),
-                    Err(TryPushError::Full(refused)) => event = refused,
-                }
-                while tx.poll_space(&mut cx).is_pending() {
-                    thread::park();
-                }
-            }
-        });
+    model_counted(
         if drop_it {
-            drop(inbox);
-            assert_eq!(producer.join().expect("producer"), Err(2));
+            "waker, drop"
         } else {
-            let mut seen = Vec::new();
-            inbox.drain(Budget::UNLIMITED, |event| seen.push(*event));
-            assert_eq!(producer.join().expect("producer"), Ok(()));
-            inbox.drain(Budget::UNLIMITED, |event| seen.push(*event));
-            assert_eq!(seen, [1, 2]);
-        }
-    });
+            "waker, drain"
+        },
+        move || {
+            let (changes, _) = counted_changes();
+            let (mut inbox, tx) = Inbox::new(&changes, 1, Merge::Never);
+            tx.push(1_u32).expect("open");
+            let producer = thread::spawn(move || {
+                let waker = std::task::Waker::from(std::sync::Arc::new(Unpark(thread::current())));
+                let mut cx = std::task::Context::from_waker(&waker);
+                let mut event = 2;
+                loop {
+                    match tx.try_push(event) {
+                        Ok(()) => return Ok(()),
+                        Err(TryPushError::Closed(event)) => return Err(event),
+                        Err(TryPushError::Full(refused)) => event = refused,
+                    }
+                    while tx.poll_space(&mut cx).is_pending() {
+                        thread::park();
+                    }
+                }
+            });
+            if drop_it {
+                drop(inbox);
+                assert_eq!(producer.join().expect("producer"), Err(2));
+            } else {
+                let mut seen = Vec::new();
+                inbox.drain(Budget::UNLIMITED, |event| seen.push(*event));
+                assert_eq!(producer.join().expect("producer"), Ok(()));
+                inbox.drain(Budget::UNLIMITED, |event| seen.push(*event));
+                assert_eq!(seen, [1, 2]);
+            }
+        },
+    );
 }
 
 #[test]
@@ -643,14 +688,16 @@ fn the_drop_wakes_the_producer_a_full_try_push_left_waiting() {
 }
 
 /// The latest map across threads. A writer sets key 0, key 1, then key 0
-/// again while the UI thread takes the changed bits and drains the map
-/// each time it is reported, twice. A key's applied values never go back;
-/// once the writer is done, a value not yet applied has the map's bit and
-/// the summary set (the one wake per burst was not lost), and a last
-/// drain ends on each key's last value.
+/// again while the UI thread takes the changed bits and, each time the
+/// map is reported, drains one key (so the rest is handed back to the
+/// writers' half while they write), twice. A key's applied values never
+/// go back; once the writer is done, a value not yet applied has the
+/// map's bit and the summary set (the one wake per burst, and the map's
+/// own mark after a hand-back, were not lost), and a last drain ends on
+/// each key's last value.
 #[test]
 fn a_latest_map_write_is_never_left_without_its_wake() {
-    loom::model(|| {
+    model_counted("latest map wake", || {
         let (changes, wakes) = counted_changes();
         let (mut map, tx) = LatestMap::<u8, u32>::new(&changes, 2, 0);
         let id = map.id();
@@ -660,8 +707,8 @@ fn a_latest_map_write_is_never_left_without_its_wake() {
             tx.set(0, 3).expect("open");
         });
         let mut last = [0_u32; 2];
-        let drain = |map: &mut LatestMap<u8, u32>, last: &mut [u32; 2]| {
-            map.drain(Budget::UNLIMITED, |key, value| {
+        let drain = |map: &mut LatestMap<u8, u32>, last: &mut [u32; 2], budget| {
+            map.drain(budget, |key, value| {
                 assert!(value > last[usize::from(key)], "key {key} went back");
                 last[usize::from(key)] = value;
             });
@@ -670,7 +717,7 @@ fn a_latest_map_write_is_never_left_without_its_wake() {
             let mut reported = false;
             changes.take(|cell| reported |= cell == id);
             if reported {
-                drain(&mut map, &mut last);
+                drain(&mut map, &mut last, Budget::events(1));
             }
         }
         writer.join().expect("writer");
@@ -680,9 +727,41 @@ fn a_latest_map_write_is_never_left_without_its_wake() {
             changes.take(|cell| reported |= cell == id);
             assert!(reported, "a write waits with no bit");
         }
-        drain(&mut map, &mut last);
+        drain(&mut map, &mut last, Budget::UNLIMITED);
         assert_eq!(last, [3, 2]);
         assert!(wakes.load(Ordering::SeqCst) >= 1);
+    });
+}
+
+/// A write racing the latest map's drop (a removed state's map): it lands
+/// before the close or gets its value back, the map stays closed, and its
+/// id is freed exactly once, while the writer still holds its end, and
+/// not again when it lets go.
+#[test]
+fn a_map_write_racing_the_drop_frees_the_id_once() {
+    model_counted("map close", || {
+        let (changes, _) = counted_changes();
+        let (map, tx) = LatestMap::<u8, u32>::new(&changes, 2, 0);
+        let id = map.id().index() as u32;
+        let writer = thread::spawn(move || {
+            let written = tx.set(0, 1);
+            (written, tx)
+        });
+        drop(map);
+        let (written, tx) = writer.join().expect("writer");
+        assert!(matches!(written, Ok(()) | Err(Closed(1))), "{written:?}");
+        assert_eq!(tx.set(1, 2), Err(Closed(2)), "closed for good");
+        let freed = |changes: &Changes| {
+            changes
+                .free_ids()
+                .0
+                .iter()
+                .filter(|&&free| free == id)
+                .count()
+        };
+        assert_eq!(freed(&changes), 1, "freed once, the writer holding on");
+        drop(tx);
+        assert_eq!(freed(&changes), 1, "and not again when it lets go");
     });
 }
 
