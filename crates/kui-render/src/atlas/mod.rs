@@ -136,13 +136,6 @@ pub struct AtlasStats {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     /// Its block is being written: slots assigned to it wait.
-    #[cfg_attr(
-        not(feature = "testing"),
-        expect(
-            dead_code,
-            reason = "only the test fill writes rasters until the raster worker"
-        )
-    )]
     Writing,
     /// Its raster is in the heap.
     Resident,
@@ -379,13 +372,6 @@ impl Writer {
     /// The most bytes one open of the mapped heap writes: the snatch lock
     /// it holds for reading is held no longer than a 64 KB copy, which
     /// every present waits out.
-    #[cfg_attr(
-        not(feature = "testing"),
-        expect(
-            dead_code,
-            reason = "only the test fill writes rasters until the raster worker"
-        )
-    )]
     const OPEN_BYTES: usize = 64 << 10;
 
     /// Write `bytes` at `offset` (a block's, 16-byte aligned): whether all
