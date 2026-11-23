@@ -3,15 +3,22 @@
 //!
 //! The device-space shape is derived as the renderer's vertex shader
 //! derives it (`kui-render/src/shaders/quad.wgsl`): the row's affine moves
-//! the rect's centre, its columns give the quad's axes and their lengths
-//! the scale; radii and borders scale by the smaller of the two, unless the
-//! record is pixel-fixed; a snapped record's corners go each to the nearest
-//! pixel edge (halves up), keeping at least the pixel its centre lies in on
-//! each axis it spans, and its border to whole pixels (halves up, at least
-//! one). Rows that shear are not covered: the frame's axes are taken as
-//! perpendicular, as paint makes them.
+//! the rect's centre, its columns give the quad's axes (perpendicular or
+//! not: under a row that shears the quad is a parallelogram) and their
+//! lengths the scale; radii and borders scale by the smaller of the two,
+//! unless the record is pixel-fixed, and are drawn along the axes. A
+//! shadow is the row's image of the shape blurred in the quad's frame,
+//! whose axes are the unit columns: across a side its blur is its sigma so
+//! scaled times the sine of the axes' angle. Under a row that shears, a
+//! shadow draws only inside the box its footprint holds, as the renderer
+//! cuts it. A snapped record under a row whose axes both lie on the
+//! device's axes has its corners go each to the nearest pixel edge (halves
+//! up), keeping at least the pixel its centre lies in on each axis it
+//! spans, and its border to whole pixels (halves up, at least one).
 
-use kui_records::{QuadRec, QuadVariant, RowResolved, f16, flags};
+use kui_records::{
+    AA_PAD_PX, Footprint, QuadRec, QuadVariant, RowResolved, SNAP_PAD_PX, f16, flags,
+};
 use resvg::tiny_skia::{FillRule, Mask, Path, PathBuilder, Transform};
 
 use crate::canvas::{Coverage, PixelRect};
@@ -40,6 +47,12 @@ pub(crate) struct QuadShape {
     pub(crate) axes: [[f32; 2]; 2],
     /// Half the width and height along those axes.
     pub(crate) half: [f32; 2],
+    /// The sine of the axes' angle: 1 unless the row shears.
+    pub(crate) sine: f32,
+    /// A shadow's device box under a row that shears, x0, y0, x1, y1: a
+    /// pixel whose square misses it draws nothing. It is the box the
+    /// record's footprint holds, less the footprint's anti-aliasing pad.
+    pub(crate) cut: Option<[f32; 4]>,
     /// Corner radii: top left, top right, bottom right, bottom left.
     pub(crate) radii: [f32; 4],
     /// The border's width; 0 is none.
@@ -64,6 +77,18 @@ pub(crate) fn shape(quad: &QuadRec, row: &RowResolved) -> Option<QuadShape> {
         [ex[0] / scale[0], ex[1] / scale[0]],
         [ey[0] / scale[1], ey[1] / scale[1]],
     ];
+    // As the renderer's: the cross product, exactly 1 for a cosine within
+    // its bound (which holds every pair of columns that snap).
+    let cosine = axes[0][0] * axes[1][0] + axes[0][1] * axes[1][1];
+    let sine = if cosine.abs() <= 2.5e-4 {
+        1.0
+    } else {
+        (axes[0][0] * axes[1][1] - axes[0][1] * axes[1][0]).abs()
+    };
+    // A NaN sine (from a NaN column) draws nothing too.
+    if sine.is_nan() || sine <= 0.0 {
+        return None;
+    }
     let s = scale[0].min(scale[1]);
     let fixed = quad.flags() & flags::PIXEL_FIXED != 0;
     let local = |v: f32| if fixed { v } else { v * s };
@@ -81,14 +106,45 @@ pub(crate) fn shape(quad: &QuadRec, row: &RowResolved) -> Option<QuadShape> {
     let mut radii = quad.radii_f32().map(|r| r.max(0.0) * s);
     let mut border = local(quad.border_w.max(0.0));
     let mut edge = Edge::Soft;
+    let mut cut = None;
     if variant == QuadVariant::Shadow {
         let (sigma, spread) = f16::unpack2(quad.aux);
+        if sine < 1.0 {
+            // The footprint's box: the record's local bounds mapped, then
+            // padded on the device by its pad less the fringe's.
+            let [x0, y0, x1, y1] = quad.local_bounds();
+            let fringe = if quad.flags() & flags::SNAP != 0 {
+                AA_PAD_PX + SNAP_PAD_PX
+            } else {
+                AA_PAD_PX
+            };
+            let pad = quad.device_pad() - fringe;
+            let (mid, span) = (
+                [(x0 + x1) * 0.5, (y0 + y1) * 0.5],
+                [(x1 - x0) * 0.5, (y1 - y0) * 0.5],
+            );
+            let at = [
+                ex[0] * mid[0] + ey[0] * mid[1] + t[0],
+                ex[1] * mid[0] + ey[1] * mid[1] + t[1],
+            ];
+            let ext = [
+                ex[0].abs() * span[0] + ey[0].abs() * span[1] + pad,
+                ex[1].abs() * span[0] + ey[1].abs() * span[1] + pad,
+            ];
+            cut = Some([
+                at[0] - ext[0],
+                at[1] - ext[1],
+                at[0] + ext[0],
+                at[1] + ext[1],
+            ]);
+        }
         let spread = local(spread);
         half = half.map(|h| (h + spread).max(0.0));
         radii = radii.map(|r| if r > 0.0 { (r + spread).max(0.0) } else { 0.0 });
         border = 0.0;
-        edge = Edge::Shadow(local(sigma.abs()));
-    } else if quad.flags() & flags::SNAP != 0 && on_axes(axes[0]) {
+        edge = Edge::Shadow(local(sigma.abs()) * sine);
+    } else if quad.flags() & flags::SNAP != 0 && sine == 1.0 && on_axes(axes[0]) && on_axes(axes[1])
+    {
         // Each corner's own device position, snapped, so quads that share
         // an edge share no pixel. The device box's half extents (a quarter
         // turn swaps the frame's axes) tell a hairline, and the snapped box
@@ -135,6 +191,8 @@ pub(crate) fn shape(quad: &QuadRec, row: &RowResolved) -> Option<QuadShape> {
         centre,
         axes,
         half,
+        sine,
+        cut,
         radii,
         border,
         edge,
@@ -149,7 +207,7 @@ impl QuadShape {
         Transform::from_row(ux[0], ux[1], uy[0], uy[1], self.centre[0], self.centre[1])
     }
 
-    /// The device box the quad's frame `[-reach - half, reach + half]`
+    /// The device box the quad's frame, grown by `reach` along its axes,
     /// covers.
     fn bounds(&self, reach: f32) -> [f32; 4] {
         let [ux, uy] = self.axes;
@@ -200,6 +258,32 @@ impl QuadShape {
     /// shape is drawn and blurred at `n` samples a pixel across, sigma
     /// spanning at least two, and each pixel takes the mean of its n × n.
     pub(crate) fn shadow(&self, sigma: f32, frame: PixelRect) -> Coverage {
+        let mut coverage = if self.sine < 1.0 && sigma >= 0.25 {
+            self.sheared_shadow(sigma, frame)
+        } else {
+            self.upright_shadow(sigma, frame)
+        };
+        if let Some([x0, y0, x1, y1]) = self.cut {
+            let area = coverage.area();
+            for y in area.top..area.bottom {
+                for x in area.left..area.right {
+                    // The pixel's square lies wholly past the box.
+                    let misses = x as f32 + 1.0 <= x0
+                        || x as f32 >= x1
+                        || y as f32 + 1.0 <= y0
+                        || y as f32 >= y1;
+                    if misses {
+                        coverage.set(x, y, 0.0);
+                    }
+                }
+            }
+        }
+        coverage
+    }
+
+    /// [`Self::shadow`] under a row that does not shear (or a sigma under a
+    /// quarter pixel, which draws the shape alone).
+    fn upright_shadow(&self, sigma: f32, frame: PixelRect) -> Coverage {
         let reach = (4.0 * sigma).ceil().max(1.0);
         let area = PixelRect::touched_by(self.bounds(reach)).outset(2);
         let n = if (0.25..2.0).contains(&sigma) {
@@ -232,6 +316,62 @@ impl QuadShape {
     }
 }
 
+impl QuadShape {
+    /// The shadow under a row that shears: the row's image of the shape
+    /// blurred in its own frame, whose axes are the row's unit columns
+    /// (`sigma`, a length across the sides, is `sigma / sine` there). The
+    /// shape is drawn and blurred in the frame at `n` samples a unit, sigma
+    /// spanning at least two, and each device pixel takes the mean of
+    /// 4 × 4 points of it, each read bilinearly.
+    fn sheared_shadow(&self, sigma: f32, frame: PixelRect) -> Coverage {
+        const POINTS: i32 = 4;
+        let blur_sigma = sigma / self.sine;
+        let reach = (4.0 * blur_sigma).ceil().max(1.0);
+        let n = (2.0 / blur_sigma).ceil().max(1.0);
+        let fine = PixelRect::touched_by([
+            -(self.half[0] + reach + 1.0) * n,
+            -(self.half[1] + reach + 1.0) * n,
+            (self.half[0] + reach + 1.0) * n,
+            (self.half[1] + reach + 1.0) * n,
+        ]);
+        let sharp = rounded_rect(self.half, self.radii).map_or_else(Coverage::empty, |p| {
+            fill(&p, Transform::from_scale(n, n), fine, fine, true)
+        });
+        let blurred = blur(&sharp, blur_sigma * n, fine);
+        let read = |u: f32, v: f32| {
+            let (left, top) = (u.floor(), v.floor());
+            let (wx, wy) = (u - left, v - top);
+            let (ix, iy) = (left as i32, top as i32);
+            (1.0 - wy) * ((1.0 - wx) * blurred.at(ix, iy) + wx * blurred.at(ix + 1, iy))
+                + wy * ((1.0 - wx) * blurred.at(ix, iy + 1) + wx * blurred.at(ix + 1, iy + 1))
+        };
+        let [ux, uy] = self.axes;
+        let det = ux[0] * uy[1] - ux[1] * uy[0];
+        let area = PixelRect::touched_by(self.bounds(reach))
+            .outset(2)
+            .intersect(frame);
+        let mut out = Coverage::zeroed(area);
+        let step = 1.0 / POINTS as f32;
+        for y in area.top..area.bottom {
+            for x in area.left..area.right {
+                let mut sum = 0.0;
+                for j in 0..POINTS {
+                    for i in 0..POINTS {
+                        let px = x as f32 + (i as f32 + 0.5) * step - self.centre[0];
+                        let py = y as f32 + (j as f32 + 0.5) * step - self.centre[1];
+                        // The point in the frame: the inverse of the axes.
+                        let fx = (px * uy[1] - py * uy[0]) / det;
+                        let fy = (ux[0] * py - ux[1] * px) / det;
+                        sum += read(fx * n - 0.5, fy * n - 0.5);
+                    }
+                }
+                out.set(x, y, sum / (POINTS * POINTS) as f32);
+            }
+        }
+        out
+    }
+}
+
 impl Coverage {
     fn clipped(&self, frame: PixelRect) -> Self {
         let area = self.area().intersect(frame);
@@ -245,9 +385,9 @@ impl Coverage {
     }
 }
 
-/// Whether a frame's x axis lies on a device axis: the row is a whole
-/// number of quarter turns, the only rows a quad snaps under (the
-/// renderer's rule, with its bound).
+/// Whether a frame's axis lies on a device axis: with both, and a sine of
+/// 1, the row is a whole number of quarter turns, the only rows a quad
+/// snaps under (the renderer's rule, with its bound).
 fn on_axes(ux: [f32; 2]) -> bool {
     ux[0].abs().min(ux[1].abs()) <= 1.0e-4
 }
@@ -453,6 +593,67 @@ mod tests {
             (shadow.half, shadow.radii),
             ([12.0, 6.0], [4.0, 0.0, 0.0, 0.0])
         );
+    }
+
+    /// Under a row that shears (x along the device's x, y at 45 degrees),
+    /// the axes are the columns, the blur shrinks by the sine across the
+    /// sides, and a snapped rect is not snapped: one of its axes is off
+    /// the device's.
+    #[test]
+    fn a_row_that_shears_gives_a_parallelogram() {
+        let sheared = RowResolved::new(
+            [[1.0, 0.0], [1.0, 1.0], [5.0, 5.0]],
+            1.0,
+            RowLocal::NO_CLIP,
+            RowResolved::UNCLIPPED_BOX,
+        );
+        let sine = std::f32::consts::FRAC_1_SQRT_2;
+        let quad = QuadRec::new([0.0, 0.0, 10.0, 4.0], Paint::slot(1), RowIndex::ZERO)
+            .with_common_flags(flags::SNAP);
+        let drawn = shape(&quad, &sheared).expect("drawn");
+        assert_eq!(drawn.centre, [12.0, 7.0]);
+        assert_eq!(drawn.axes[0], [1.0, 0.0]);
+        assert!(
+            (drawn.axes[1][0] - sine).abs() < 1.0e-6 && (drawn.axes[1][1] - sine).abs() < 1.0e-6
+        );
+        assert!((drawn.sine - sine).abs() < 1.0e-6, "{}", drawn.sine);
+        assert_eq!(drawn.edge, Edge::Soft, "not snapped");
+        let shadow = QuadRec::shadow(
+            [0.0, 0.0, 10.0, 4.0],
+            Paint::slot(1),
+            4.0,
+            0.0,
+            RowIndex::ZERO,
+        );
+        let drawn = shape(&shadow, &sheared).expect("drawn");
+        let Edge::Shadow(sigma) = drawn.edge else {
+            panic!("a shadow");
+        };
+        assert!((sigma - 4.0 * sine).abs() < 1.0e-5, "{sigma}");
+        // Its box: the footprint's local bounds, the rect grown by three
+        // sigma ([-12, -12, 22, 16]), mapped: half sizes (17 + 14, 14)
+        // about the centre.
+        let box_ = drawn.cut.expect("cut under shear");
+        let want = [-19.0, -7.0, 43.0, 21.0];
+        assert!(
+            box_.iter().zip(want).all(|(a, b)| (a - b).abs() < 1.0e-4),
+            "{box_:?}"
+        );
+        let upright = RowResolved::new(
+            [[1.0, 0.0], [0.0, 1.0], [5.0, 5.0]],
+            1.0,
+            RowLocal::NO_CLIP,
+            RowResolved::UNCLIPPED_BOX,
+        );
+        assert!(shape(&shadow, &upright).expect("drawn").cut.is_none());
+        // Parallel columns collapse the quad.
+        let flat = RowResolved::new(
+            [[1.0, 1.0], [2.0, 2.0], [0.0, 0.0]],
+            1.0,
+            RowLocal::NO_CLIP,
+            RowResolved::UNCLIPPED_BOX,
+        );
+        assert!(shape(&quad, &flat).is_none());
     }
 
     #[test]

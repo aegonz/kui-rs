@@ -6,7 +6,9 @@ mod common;
 
 use common::{OracleScene, quarter_turn_row, root_row, turned_row};
 use kui_oracle::{Item, OracleReport, OracleTolerance};
-use kui_records::{Footprint, LineCap, LineRec, Paint, PaletteEntry, QuadRec, RowIndex, flags};
+use kui_records::{
+    Footprint, LineCap, LineRec, Paint, PaletteEntry, QuadRec, RowIndex, RowKind, RowLocal, flags,
+};
 use kui_types::Color;
 
 const SCALES: [f32; 2] = [1.0, 2.0];
@@ -336,6 +338,313 @@ fn quad_turned_and_stretched() {
     );
 }
 
+/// A root row that turns by `degrees`, then stretches x by `sx` and y by
+/// `sy` (the stretch after the turn: its columns are not perpendicular),
+/// then translates.
+fn turned_then_stretched(sx: f32, sy: f32, degrees: f32, dx: f32, dy: f32) -> RowLocal {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    RowLocal::new(None, RowKind::Affine).with_affine([
+        [cos * sx, sin * sy],
+        [-sin * sx, cos * sy],
+        [dx, dy],
+    ])
+}
+
+/// The rows the sheared tests draw under: two turn and then stretch one
+/// axis, so their columns meet at about 32 and 63 degrees; the third is a
+/// pure shear, its x column on the device's x and its y column slanted (a
+/// snapped rect under it is not snapped: one of its axes is off).
+fn sheared_rows(scale: f32) -> [RowLocal; 3] {
+    [
+        turned_then_stretched(2.0 * scale, 0.5 * scale, 30.0, 110.0 * scale, 20.0 * scale),
+        turned_then_stretched(0.6 * scale, 1.8 * scale, -25.0, 200.0 * scale, 90.0 * scale),
+        RowLocal::new(None, RowKind::Affine).with_affine([
+            [scale, 0.0],
+            [0.5 * scale, scale],
+            [20.0 * scale, 150.0 * scale],
+        ]),
+    ]
+}
+
+/// A root row that shears hard, `slant` local x per local y (3: its
+/// columns meet at about 18 degrees), at `(dx, dy)` before the scale.
+fn heavy_shear(scale: f32, slant: f32, dx: f32, dy: f32) -> RowLocal {
+    RowLocal::new(None, RowKind::Affine).with_affine([
+        [scale, 0.0],
+        [slant * scale, scale],
+        [dx * scale, dy * scale],
+    ])
+}
+
+/// F-231: rects under rows that turn and then stretch one axis are
+/// sheared parallelograms on the device: plain, rounded, bordered (also
+/// pixel-fixed), under a pixel, and snapped (which draws soft: the rows'
+/// axes are off the device's). One more row mirrors as well, and its
+/// rect's four radii stay at their corners.
+#[test]
+fn quad_turned_then_stretched() {
+    check(
+        "quad_turned_then_stretched",
+        OracleTolerance::SDF_EDGES,
+        |scale| {
+            let mut scene = scene(300, 320, scale, 0.0, 0.0);
+            scene.rows.extend(sheared_rows(scale));
+            let mut items = Vec::new();
+            for index in 1..=3 {
+                let under = |rect, fill| QuadRec::new(rect, fill, row(index));
+                items.extend([
+                    under([0.0, 0.0, 40.0, 30.0], Paint::slot(1)),
+                    under([0.0, 40.0, 40.0, 70.0], Paint::slot(1))
+                        .with_radii([10.0, 2.0, 6.0, 0.0]),
+                    under([50.0, 0.0, 90.0, 30.0], Paint::slot(4))
+                        .with_radii([8.0; 4])
+                        .with_border(Paint::slot(3), 3.0),
+                    // Its rows start half a unit down: at 40, one pixel on
+                    // its steep left edge holds a sliver of 35 levels (by
+                    // a 48 x 48 sample) that tiny-skia's four rows a pixel
+                    // miss, where the renderer (38 levels of fill) draws the
+                    // border over the fill, so the two are 71 apart.
+                    under([50.0, 40.5, 90.0, 70.0], Paint::slot(2))
+                        .with_radii([4.0, 12.0, 0.0, 12.0])
+                        .with_border(Paint::slot(1), 2.0)
+                        .with_common_flags(flags::PIXEL_FIXED),
+                    under([42.2, 33.4, 43.1, 34.2], Paint::slot(2)).with_radii([0.3; 4]),
+                    under([5.3, 76.6, 80.8, 92.2], Paint::slot(3))
+                        .with_border(Paint::slot(1), 1.6)
+                        .with_common_flags(flags::SNAP),
+                ]);
+            }
+            scene.rows.push(turned_then_stretched(
+                scale,
+                -0.8 * scale,
+                20.0,
+                60.0 * scale,
+                300.0 * scale,
+            ));
+            items.push(
+                QuadRec::new([0.0, 0.0, 40.0, 30.0], Paint::slot(1), row(4))
+                    .with_radii([1.0, 4.0, 9.0, 14.0]),
+            );
+            scene.push(items.into_iter().map(Item::Quad));
+            scene
+        },
+    );
+}
+
+/// Shadows under the sheared rows: blurred, spread, rounded and
+/// pixel-fixed. The blur is isotropic in the frame of the row's unit
+/// columns, so across the sides it is the sigma times the sine of the
+/// columns' angle.
+#[test]
+fn quad_shadow_turned_then_stretched() {
+    check(
+        "quad_shadow_turned_then_stretched",
+        OracleTolerance::SHADOW,
+        |scale| {
+            let mut scene = scene(300, 300, scale, 0.0, 0.0);
+            scene.rows.extend(sheared_rows(scale));
+            let mut items = Vec::new();
+            for index in 1..=3 {
+                let under = |rect, sigma, spread| {
+                    QuadRec::shadow(rect, Paint::slot(1), sigma, spread, row(index))
+                };
+                items.extend([
+                    under([0.0, 0.0, 40.0, 25.0], 3.0, 0.0),
+                    under([50.3, 0.6, 89.8, 30.2], 6.0, 2.0).with_radii([8.0; 4]),
+                    under([0.0, 45.0, 40.0, 70.0], 1.5, 0.0).with_radii([4.0, 0.0, 8.0, 0.0]),
+                    under([50.0, 45.0, 90.0, 70.0], 4.0, 1.0)
+                        .with_radii([6.0; 4])
+                        .with_common_flags(flags::PIXEL_FIXED),
+                ]);
+            }
+            // A pixel-fixed shadow, mostly spread, under a heavy shear: its
+            // acute corners reach about a pixel past the box its footprint
+            // holds (its reach, the spread and three sigma, times the
+            // square root of 2 on each axis), which cuts them by tens of
+            // levels. Sigma 2 is 0.63 across: at 1 (0.32 across), the
+            // bands' pixel filter is 15 levels off at the sharp corners
+            // (quad.wgsl), a bound `quad_thin_shadow_under_a_heavy_shear`
+            // holds.
+            scene.rows.push(heavy_shear(scale, 3.0, 170.0, 250.0));
+            items.push(
+                QuadRec::shadow([0.0, 0.0, 20.0, 15.0], Paint::slot(1), 2.0, 18.0, row(4))
+                    .with_common_flags(flags::PIXEL_FIXED),
+            );
+            scene.push(items.into_iter().map(Item::Quad));
+            scene
+        },
+    );
+}
+
+/// The heavy shear's pixel-fixed shadow at sigma 1, 0.32 px across. The
+/// bands' pixel filter takes the two coordinates across as independent,
+/// which under a pixel of blur at the sharp corners is off by up to about
+/// 15 levels (quad.wgsl), past the shadows' tolerance: this holds that
+/// bound, so it cannot grow unseen.
+#[test]
+fn quad_thin_shadow_under_a_heavy_shear() {
+    check(
+        "quad_thin_shadow_under_a_heavy_shear",
+        OracleTolerance {
+            edge: 16,
+            ..OracleTolerance::SHADOW
+        },
+        |scale| {
+            let mut scene = scene(300, 260, scale, 0.0, 0.0);
+            scene.rows.push(heavy_shear(scale, 3.0, 170.0, 215.0));
+            scene.push([Item::Quad(
+                QuadRec::shadow([0.0, 0.0, 20.0, 15.0], Paint::slot(1), 1.0, 6.0, row(1))
+                    .with_common_flags(flags::PIXEL_FIXED),
+            )]);
+            scene
+        },
+    );
+}
+
+/// Shadows with no blur under the sheared rows: the spread shape alone,
+/// drawn as a soft quad is (so at its tolerance). Under a heavy shear a
+/// pixel-fixed one reaches past the box its footprint holds, which cuts
+/// its acute corners, and one that is not pixel-fixed is cut at its own
+/// device box; so are a blur under a quarter pixel across and a spread
+/// that shrinks the rect.
+#[test]
+fn quad_sharp_shadow_turned_then_stretched() {
+    check(
+        "quad_sharp_shadow_turned_then_stretched",
+        OracleTolerance::SDF_EDGES,
+        |scale| {
+            let mut scene = scene(300, 320, scale, 0.0, 0.0);
+            scene.rows.extend(sheared_rows(scale));
+            scene.rows.extend([
+                heavy_shear(scale, 3.0, 170.0, 215.0),
+                heavy_shear(scale, 3.0, 20.0, 255.0),
+                heavy_shear(scale, 3.0, 20.0, 290.0),
+                heavy_shear(scale, 3.0, 170.0, 290.0),
+            ]);
+            let mut items = Vec::new();
+            for index in 1..=3 {
+                let under =
+                    |rect, spread| QuadRec::shadow(rect, Paint::slot(1), 0.0, spread, row(index));
+                items.extend([
+                    under([0.0, 0.0, 40.0, 25.0], 4.0),
+                    under([50.0, 0.0, 90.0, 30.0], 3.0).with_common_flags(flags::PIXEL_FIXED),
+                ]);
+            }
+            items.extend([
+                QuadRec::shadow([0.0, 0.0, 20.0, 15.0], Paint::slot(1), 0.0, 6.0, row(4))
+                    .with_common_flags(flags::PIXEL_FIXED),
+                QuadRec::shadow([0.0, 0.0, 20.0, 15.0], Paint::slot(1), 0.0, 2.0, row(5)),
+                // 0.16 across.
+                QuadRec::shadow([0.0, 0.0, 20.0, 15.0], Paint::slot(1), 0.5, 0.0, row(6)),
+                QuadRec::shadow([0.0, 0.0, 24.0, 15.0], Paint::slot(1), 0.0, -2.0, row(7)),
+            ]);
+            scene.push(items.into_iter().map(Item::Quad));
+            scene
+        },
+    );
+}
+
+/// Under a row that shears, a soft quad and a shadow with no blur draw
+/// nothing at a pixel whose square misses the shape's device box: past an
+/// acute corner both of the shape's spans are positive, and the box cuts
+/// what they would draw. The box comes from the shape's corners, each
+/// grown along the unit columns by the spread, not from the renderer.
+#[test]
+fn a_sheared_quad_draws_nothing_past_its_device_box() {
+    // The last turns and then squashes nearly flat: its columns meet at
+    // under 3 degrees, so its strip is the cut box, which it also checks
+    // against the oracle.
+    let rows = [
+        heavy_shear(1.0, 3.0, 40.3, 30.7),
+        heavy_shear(1.0, -3.0, 140.3, 70.7),
+        turned_then_stretched(2.0, 0.5, 30.0, 100.3, 20.7),
+        turned_then_stretched(1.0, 0.02, 30.0, 60.3, 100.7),
+    ];
+    for (r, row_local) in rows.into_iter().enumerate() {
+        let [ex, ey, t] = row_local.affine;
+        let len = |v: [f32; 2]| v[0].hypot(v[1]);
+        let (sx, sy) = (len(ex), len(ey));
+        let rect = [0.0, 0.0, 20.0, 15.0];
+        let kinds = [
+            ("plain", QuadRec::new(rect, Paint::slot(1), row(1)), 0.0),
+            (
+                "rounded",
+                QuadRec::new(rect, Paint::slot(1), row(1)).with_radii([2.0; 4]),
+                0.0,
+            ),
+            (
+                "sharp shadow",
+                QuadRec::shadow(rect, Paint::slot(1), 0.0, 3.0, row(1)),
+                3.0 * sx.min(sy),
+            ),
+            (
+                "sharp pixel-fixed shadow",
+                QuadRec::shadow(rect, Paint::slot(1), 0.0, 3.0, row(1))
+                    .with_common_flags(flags::PIXEL_FIXED),
+                3.0,
+            ),
+        ];
+        for (name, quad, grow) in kinds {
+            let mut scene = scene(200, 120, 1.0, 0.0, 0.0);
+            scene.rows.push(row_local);
+            scene.push([Item::Quad(quad)]);
+            let image = scene.render();
+            // The corners, from the centre along the unit columns.
+            let centre = [
+                ex[0] * 10.0 + ey[0] * 7.5 + t[0],
+                ex[1] * 10.0 + ey[1] * 7.5 + t[1],
+            ];
+            let (hx, hy) = (10.0 * sx + grow, 7.5 * sy + grow);
+            let ext = [
+                (ex[0] / sx).abs() * hx + (ey[0] / sy).abs() * hy,
+                (ex[1] / sx).abs() * hx + (ey[1] / sy).abs() * hy,
+            ];
+            let [x0, y0] = [centre[0] - ext[0], centre[1] - ext[1]];
+            let [x1, y1] = [centre[0] + ext[0], centre[1] + ext[1]];
+            let mut drawn = 0;
+            for (x, y, pixel) in image.enumerate_pixels() {
+                let (x, y) = (x as f32, y as f32);
+                let misses = x + 1.0 <= x0 || x >= x1 || y + 1.0 <= y0 || y >= y1;
+                if pixel.0[3] > 0 {
+                    drawn += 1;
+                    assert!(
+                        !misses,
+                        "row {r}, {name}: ({x}, {y}) draws {:?} past the box \
+                         [{x0}, {y0}, {x1}, {y1}]",
+                        pixel.0
+                    );
+                }
+            }
+            assert!(drawn > 0, "row {r}, {name}: draws");
+            if r == 3 {
+                // A sliver under half a pixel tall: where it thins under a
+                // quarter pixel near its tips, tiny-skia's four rows a pixel
+                // miss it and leave pixels bare that the renderer covers by
+                // up to 21 levels, so those count as interior. A strip that
+                // missed part of the sliver would leave pixels of 60 levels
+                // and more bare.
+                let mut sliver = OracleTolerance {
+                    interior: 24,
+                    ..OracleTolerance::SDF_EDGES
+                };
+                // The pixel-fixed shadow's spread makes a sliver 1.1 px
+                // across one pair of sides and 0.6 px across the other,
+                // whose sides meet at 2.6 degrees. There the
+                // renderer's product of the two shares is off by up to a
+                // quarter pixel and the oracle's four rows by as much
+                // (measured 80 levels apart), so its edges are held only to
+                // 96; a strip that missed the sliver would leave about 190
+                // levels bare.
+                if name == "sharp pixel-fixed shadow" {
+                    sliver.edge = 96;
+                }
+                let report = scene.compare(&format!("squashed, {name}"), sliver);
+                assert!(report.passed, "squashed, {name}: {report}");
+            }
+        }
+    }
+}
+
 /// A snapped quad under a row turned by other than whole quarter turns
 /// draws as the same quad unsnapped: its device box is larger than the
 /// quad, and snapping that box would grow it. Renderer against renderer,
@@ -362,6 +671,22 @@ fn quad_snap_off_axes_draws_unsnapped() {
         assert!(
             snapped == draw(turned, false),
             "{degrees} degrees: the snapped quad differs from the unsnapped one"
+        );
+    }
+    // A row that shears, and one whose columns both lie on the device's x
+    // (all but collinear: the quad is 0.0015 px tall, and its snapped
+    // device box would be a whole pixel): the snapped quad draws as
+    // unsnapped.
+    for (y_column, draws) in [([0.5, 1.0], true), ([1.0, 5.0e-5], false)] {
+        let sheared =
+            RowLocal::new(None, RowKind::Affine).with_affine([[1.0, 0.0], y_column, [70.3, 20.6]]);
+        let snapped = draw(sheared, true);
+        if draws {
+            assert!(snapped.pixels().any(|p| p.0[3] > 0), "{y_column:?}: draws");
+        }
+        assert!(
+            snapped == draw(sheared, false),
+            "{y_column:?}: the snapped quad differs from the unsnapped one"
         );
     }
     // The positive control: under a quarter turn the same offsets snap.
