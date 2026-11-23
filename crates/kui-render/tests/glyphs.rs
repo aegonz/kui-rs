@@ -914,16 +914,16 @@ fn an_idle_frame_draws_nothing_and_takes_no_atlas_lock() {
 #[test]
 fn a_raster_written_on_another_thread_draws_on_the_window_thread() {
     // The writer thread puts a fresh raster in the mapped heap (a copy into
-    // write-combined memory, the fence, then resident under the lock), one
-    // raster ahead of the window's thread, into the block beside the one
-    // the window's submission reads. The window's thread learns a raster is
-    // resident only through the atlas lock, as the product does: it
-    // assigns the slot on every apply until the slot shows it, then draws
-    // and reads the picture back. Nothing else orders the writer's bytes
-    // before the GPU's read (the pacing counter is relaxed, and runs the
-    // other way). Any byte the GPU reads stale shows: the heap is zeroed,
-    // and no texel here is 0. The fence's x86-64 leg (the `mfence` that
-    // drains write-combining buffers) runs only on an Intel machine.
+    // write-combined memory, the fence, then resident under the lock) while
+    // the GPU runs the window's last frame, which reads the block beside
+    // it. The window's thread learns a raster is resident only through the
+    // atlas lock, as the product does: it assigns the slot on every apply
+    // until the slot shows it, then draws and reads the picture back.
+    // Nothing else orders the writer's bytes before the GPU's read (the
+    // pacing counter is relaxed, and runs the other way). Any byte the GPU
+    // reads stale shows: the heap is zeroed, and no texel here is 0. The
+    // fence's x86-64 leg (the `mfence` that drains write-combining buffers)
+    // runs only on an Intel machine.
     const ITERATIONS: u32 = 500;
     const W: u16 = 64;
     const H: u16 = 32;
@@ -935,15 +935,15 @@ fn a_raster_written_on_another_thread_draws_on_the_window_thread() {
     let rasters: Vec<Vec<u8>> = (0..ITERATIONS)
         .map(|i| (0..texels).map(|at| pattern(i, at)).collect())
         .collect();
-    // Rasters the window's thread has checked: the writer writes raster i
-    // once raster i - 2 is checked, while the window draws raster i - 1.
-    let checked = Arc::new(AtomicU32::new(0));
+    // Frames the window's thread has submitted: the writer writes raster i
+    // once frame i - 1 is submitted, while the GPU runs it.
+    let submitted = Arc::new(AtomicU32::new(0));
     let writer = {
         let shared = Arc::clone(&shared);
-        let checked = Arc::clone(&checked);
+        let submitted = Arc::clone(&submitted);
         std::thread::spawn(move || {
             for (i, coverage) in (0..ITERATIONS).zip(&rasters) {
-                while checked.load(Ordering::Relaxed) + 1 < i {
+                while submitted.load(Ordering::Relaxed) < i {
                     std::thread::yield_now();
                 }
                 let raster = GlyphRaster {
@@ -995,6 +995,7 @@ fn a_raster_written_on_another_thread_draws_on_the_window_thread() {
             std::thread::yield_now();
         }
         window.render_full(&target);
+        submitted.store(i + 1, Ordering::Relaxed);
         let pixels = target.read_pixels(&shared);
         for (at, pixel) in pixels.chunks(4).enumerate() {
             let want = expected[usize::from(pattern(i, at))];
@@ -1004,7 +1005,6 @@ fn a_raster_written_on_another_thread_draws_on_the_window_thread() {
                 pattern(i, at)
             );
         }
-        checked.store(i + 1, Ordering::Relaxed);
     }
     writer.join().expect("the writer finishes");
     let glyphs = window.counters().glyphs;
@@ -1065,19 +1065,20 @@ fn a_glyph_runs_stored_bounds_are_what_it_damages() {
 
 #[test]
 fn a_zoomed_glyph_moved_on_a_damaged_frame_leaves_nothing_behind() {
-    // Under a 4x zoom a texel spans 4 pixels: a filter that reached past
-    // the raster's box would shade pixels past the run's bounds (the
-    // rasters' boxes, padded by a pixel), and a damaged frame would leave
-    // them behind when the glyph moves.
+    // Under an 8x zoom a texel spans 8 pixels: a filter that reached half a
+    // texel past the raster's box would shade 4 pixels past the run's
+    // bounds (the rasters' boxes, padded by a pixel), and a damaged frame
+    // would leave them behind when the glyph moves. A turn leaves them past
+    // the bounds' box at its corners already at 4x.
     let shared = common::shared();
     for (root, name) in [
-        (common::root_row(4.0, 0.0, 0.0), "a 4x zoom"),
+        (common::root_row(8.0, 0.0, 0.0), "an 8x zoom"),
         (
             common::turned_row(4.0, 4.0, 20.0, 30.0, -10.0),
             "a 4x zoom turned 20 degrees",
         ),
     ] {
-        let mut scene = GlyphScene::new(128, 96, 1.0, root);
+        let mut scene = GlyphScene::new(192, 128, 1.0, root);
         let slot = scene.add(Raster::solid(5, 4, [0, -4], 255), 1);
         let at = |origin| Run::Glyphs(vec![GlyphRec::new(origin, slot, Paint::slot(1), row(0))]);
         scene.segments.push(at([4.0, 8.0]));
@@ -1089,7 +1090,7 @@ fn a_zoomed_glyph_moved_on_a_damaged_frame_leaves_nothing_behind() {
         window.apply(&full);
         whole.apply(&full);
         assert_eq!(window.render(&targets[0]).outcome, Outcome::Full, "{name}");
-        scene.segments[0] = at([16.0, 14.0]);
+        scene.segments[0] = at([12.0, 13.0]);
         let mut delta = FrameDelta::new();
         scene.write_segment(&mut delta, 0);
         window.apply(&delta);
