@@ -795,7 +795,7 @@ fn an_owned_latest_map_is_ingested_within_the_budget() {
 /// latest map drained whole, past the window's budget, and the readers of
 /// what changed marked, with no lane run; the next frame shows it all. An
 /// inbox the drain did not report (its producer's mark not yet landed) is
-/// drained too.
+/// drained too, and so is what a frame cut short by the budget left.
 #[test]
 fn a_covered_ingest_drains_every_inbox_and_map_whole_and_runs_no_lane() {
     let mut w = Window::new(
@@ -851,6 +851,18 @@ fn a_covered_ingest_drains_every_inbox_and_map_whole_and_runs_no_lane() {
     assert_eq!(w.phases.ingest(), 1);
     w.frame();
     assert_eq!(w.body(reader).saw(PAINT), [7, 8, 825, 9]);
+    // A frame the budget cut short leaves the rest at the inbox's UI end,
+    // and a newer push waits in its producers' buffer: the ingest applies
+    // both (a window covered after such a frame).
+    for event in 1..=10 {
+        inbox_tx.push(event).unwrap();
+    }
+    w.frame();
+    assert_eq!(w.body(reader).saw(PAINT), [7, 8, 828, 9], "two of ten");
+    inbox_tx.push(600).unwrap();
+    assert_eq!(w.phases.ingest(), 9, "the eight left and the newer push");
+    w.frame();
+    assert_eq!(w.body(reader).saw(PAINT), [7, 8, 1480, 9]);
 }
 
 /// Slot reuse through two windows' phases: a cell made for two windows, read in

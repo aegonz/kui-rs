@@ -7,9 +7,12 @@
 //! changed cell, and nothing at all when the summary is clear. A write
 //! sets its cell's bit. The first write after a [`Changes::take`] also
 //! sets the summary and calls the window's waker, once: a burst of writes
-//! costs one wake. An inbox whose producers' buffer fills to half its
-//! capacity calls the window's urgent waker ([`Changes::with_urgent`]) as
-//! well: a covered window, which ingests on a 4 Hz timer, ingests at once.
+//! costs one wake. A feed (an inbox or a latest map) also calls the
+//! window's feed waker ([`Changes::with_feed`]) on its first write since
+//! the UI thread last took it ([`Feed::Waiting`]), and an inbox on the push
+//! that fills its producers' buffer to half its capacity
+//! ([`Feed::Filling`]): a covered window wakes only for these, to ingest at
+//! most at 4 Hz, or at once when an inbox fills up.
 //!
 //! No wake is lost. A writer sets its cell's bit before the summary, and
 //! the drain clears the summary before it reads the cell bits, all with
@@ -54,6 +57,18 @@ impl InWindow {
     }
 }
 
+/// What a feed (an inbox or a latest map) tells its window's feed waker
+/// ([`Changes::with_feed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Feed {
+    /// The feed's first write since the UI thread last took it: data
+    /// waits.
+    Waiting,
+    /// An inbox's producers filled their buffer to half its capacity: take
+    /// it soon, or they wait for space.
+    Filling,
+}
+
 impl CellId {
     /// The id as an index (below [`Changes::capacity`]).
     pub const fn index(self) -> usize {
@@ -76,8 +91,8 @@ struct Inner {
     /// ([`Changes::retire`]).
     retiring: AtomicBool,
     wake: Box<dyn Fn() + Send + Sync>,
-    /// The window's urgent waker (`Changes::with_urgent`).
-    urgent: Box<dyn Fn() + Send + Sync>,
+    /// The window's feed waker (`Changes::with_feed`).
+    feed: Box<dyn Fn(Feed) + Send + Sync>,
     /// The setting that sizes the set, which a full set's panic names.
     setting: &'static str,
 }
@@ -125,23 +140,25 @@ impl Changes {
         setting: &'static str,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Self {
-        Self::with_urgent(capacity, setting, wake, || {})
+        Self::with_feed(capacity, setting, wake, |_| {})
     }
 
-    /// [`Self::sized_by`], with the window's `urgent` waker: called on the
-    /// producer's thread, past the inbox's lock, by the push that fills an
-    /// inbox's producers' buffer to half its capacity (once a buffer). A
-    /// covered window ingests at once on it instead of on its timer. It
-    /// must not block.
+    /// [`Self::sized_by`], with the window's `feed` waker, called on the
+    /// writer's thread past the feed's lock: with [`Feed::Waiting`] by a
+    /// feed's first write since the UI thread last took it, and with
+    /// [`Feed::Filling`] instead by the push that fills an inbox's
+    /// producers' buffer to half its capacity (once a buffer). `wake` is
+    /// called as well, as for any cell. A covered window ingests on these
+    /// alone. It must not block.
     ///
     /// # Panics
     ///
     /// If `capacity` is 0 or does not fit a `u32`.
-    pub fn with_urgent(
+    pub fn with_feed(
         capacity: usize,
         setting: &'static str,
         wake: impl Fn() + Send + Sync + 'static,
-        urgent: impl Fn() + Send + Sync + 'static,
+        feed: impl Fn(Feed) + Send + Sync + 'static,
     ) -> Self {
         assert!(
             capacity > 0 && u32::try_from(capacity).is_ok(),
@@ -160,7 +177,7 @@ impl Changes {
                 }),
                 retiring: AtomicBool::new(false),
                 wake: Box::new(wake),
-                urgent: Box::new(urgent),
+                feed: Box::new(feed),
                 setting,
             }),
         }
@@ -226,9 +243,9 @@ impl Changes {
         }
     }
 
-    /// Call the window's urgent waker (an inbox filling up).
-    pub(crate) fn urgent(&self) {
-        (self.inner.urgent)();
+    /// Call the window's feed waker.
+    pub(crate) fn feed(&self, feed: Feed) {
+        (self.inner.feed)(feed);
     }
 
     /// Hand an ended subscription's id to the drain, which releases its

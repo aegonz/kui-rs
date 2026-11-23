@@ -49,13 +49,16 @@
 //!   a refresh of content age.
 //! - A covered window (occluded or minimized) produces no frame and runs no
 //!   link, but keeps taking what its producers send, so they never wait on
-//!   it (ADR-054 D7). Content demand that comes while it is covered (a
-//!   producer's first mark after an ingest) asks for an ingest-only step,
-//!   [`Decision::Ingest`], at most every [`COVERED_INGEST_PERIOD`] (4 Hz)
-//!   from the last; an inbox filling up ([`SchedulerEvent::InboxFilling`])
-//!   asks for one at once. With no demand it asks for nothing: the timer
-//!   is armed by demand, never free-running. Exposure produces one frame
-//!   from the state as it is.
+//!   it (ADR-054 D7). Covering takes one ingest-only step,
+//!   [`Decision::Ingest`], at once. After it, a feed's data waiting
+//!   ([`SchedulerEvent::FeedWaiting`]: an inbox's or latest map's first
+//!   write since the last step) asks for one at most every
+//!   [`COVERED_INGEST_PERIOD`] (4 Hz) from the last, and an inbox filling
+//!   up ([`SchedulerEvent::InboxFilling`]) for one at once. Other content
+//!   demand (a cell's write, an edit) and registrations wait for the
+//!   exposure frame: their values are in place already. With no feed data
+//!   it asks for nothing: the timer is armed by a feed, never free-running.
+//!   Exposure produces one frame from the state as it is.
 
 use std::time::{Duration, Instant};
 
@@ -237,6 +240,11 @@ pub enum SchedulerEvent {
     Presented(Presented),
     /// The window's activity changed.
     Activity(ActivityState),
+    /// A feed (an inbox or a latest map) has data waiting: its first write
+    /// since the window last took it. A covered window ingests it on its
+    /// timer. A visible window's frames take it anyway, so it changes
+    /// nothing there.
+    FeedWaiting,
     /// An inbox's producers filled it to half its capacity: a covered
     /// window ingests at once instead of on its timer. A visible
     /// window's frames drain it anyway, so it changes nothing there.
@@ -342,7 +350,7 @@ pub enum Decision {
     Produce(Produce),
     /// Wait for an event or this instant, whichever comes first.
     WaitUntil(Instant),
-    /// Nothing is pending (for a covered window: nothing came since its
+    /// Nothing is pending (for a covered window: no feed data since its
     /// last ingest): wait for an event.
     Idle,
     /// The window is covered: take what its producers sent into its state,
@@ -353,12 +361,13 @@ pub enum Decision {
 /// A covered window's ingest-only steps.
 #[derive(Clone, Copy, Debug, Default)]
 struct CoveredIngest {
-    /// Content demand came while covered, since the last step.
+    /// A feed's data came while covered, since the last step, or the
+    /// window was just covered.
     wanted: bool,
     /// An inbox filled up since the last step: one at once.
     urgent: bool,
-    /// When the wanted step is due: the timer, armed by the first demand
-    /// after a step.
+    /// When the wanted step is due: the timer, armed by the first feed
+    /// data after a step.
     due: Option<Instant>,
     /// The last step.
     last: Option<Instant>,
@@ -563,9 +572,9 @@ impl FrameScheduler {
                 if !demand.is_empty() {
                     self.content = self.content.union(demand);
                     self.activate_link();
-                    self.covered.wanted |= self.activity.occluded;
                 }
             }
+            SchedulerEvent::FeedWaiting => self.covered.wanted |= self.activity.occluded,
             SchedulerEvent::InboxFilling => self.covered.urgent |= self.activity.occluded,
             SchedulerEvent::Input {
                 at: _,
@@ -641,8 +650,9 @@ impl FrameScheduler {
     }
 
     /// A covered window's step: an ingest at once after an inbox filled
-    /// up; else, once demand came, the timer, due a period after the last
-    /// ingest (at once when that is past); else nothing.
+    /// up; else, once a feed's data came (or the cover), the timer, due a
+    /// period after the last ingest (at once when that is past); else
+    /// nothing.
     fn covered_step(&mut self, now: Instant) -> Decision {
         let covered = &mut self.covered;
         if std::mem::take(&mut covered.wanted) && covered.due.is_none() {
@@ -863,8 +873,9 @@ impl FrameScheduler {
 
     /// What the `WaitUntil` that [`Self::step`] returned at `now` waits
     /// for, read before anything else changes the scheduler: L(k), the
-    /// next slot's start (a backup for its tick), or a registration's own
-    /// deadline. `None` when that step did not wait. It repeats the
+    /// next slot's start (a backup for its tick), a registration's own
+    /// deadline, or a covered window's ingest timer. `None` when that step
+    /// did not wait. It repeats the
     /// step's choice of slot; the host asks only to file its wakes, so
     /// the step's own path is unchanged.
     pub fn wait_cause(&mut self, now: Instant) -> Option<WaitCause> {
@@ -968,7 +979,8 @@ impl FrameScheduler {
 
     /// Under a pacer ([`crate::Pacer`]), which times every frame: when the
     /// pending demand wants one. `None` when nothing is pending or the
-    /// window is occluded (the host idles); `now` for the initial frame, a
+    /// window is occluded (the host steps it on [`Self::step`]: ingests,
+    /// no frame); `now` for the initial frame, a
     /// geometry change, input, content demand and a registration that
     /// continues; a registration's own deadline when that is all that is
     /// pending. The slot grid, L(k) and the input rule play no part: the
@@ -1120,10 +1132,12 @@ impl FrameScheduler {
     fn on_activity(&mut self, state: ActivityState) {
         let exposed = self.activity.occluded && !state.occluded;
         if state.occluded && !self.activity.occluded {
-            // Demand no frame took yet may be a producer's mark, whose
-            // inbox now waits for an ingest.
+            // One ingest at once: what waits at the cover (a push no frame
+            // took, the rest of a frame the budget cut short) sends no
+            // later feed wake, and the host's waker may have dropped a
+            // feed's wake that raced the cover.
             self.covered = CoveredIngest {
-                wanted: !self.content.is_empty(),
+                wanted: true,
                 ..CoveredIngest::default()
             };
         }
@@ -2123,14 +2137,15 @@ mod tests {
         panic!("no frame after four waits");
     }
 
-    /// A covered window (ADR-054 D7): content demand (a producer's mark)
-    /// asks for an ingest-only step, the first at once, then at most every
-    /// 250 ms from the last; an inbox filling up asks for one at once;
-    /// with no demand since the last step it asks for nothing (no
-    /// free-running timer), and a demand long after the last ingests at
-    /// once. No link, no frame. Exposure produces one frame.
+    /// A covered window (ADR-054 D7): covering takes one ingest-only step
+    /// at once; then a feed's data waiting asks for one at most every
+    /// 250 ms from the last, and an inbox filling up for one at once.
+    /// Content demand and registrations ask for none: they wait for the
+    /// exposure frame. With no feed data since the last step nothing is
+    /// asked (no free-running timer), and feed data long after the last
+    /// ingests at once. No link, no frame. Exposure produces one frame.
     #[test]
-    fn a_covered_window_ingests_on_demand_at_most_at_4_hz() {
+    fn a_covered_window_ingests_feed_data_at_most_at_4_hz() {
         let mut s = scheduler();
         let t0 = Instant::now();
         s.observe(tick(t0));
@@ -2138,42 +2153,45 @@ mod tests {
         s.observe(SchedulerEvent::Completed { published: Some(1) });
         s.observe(SchedulerEvent::Activity(COVERED));
         let ms = Duration::from_millis;
-        assert_eq!(s.step(t0 + ms(1)), Decision::Idle, "no demand, no step");
+        assert_eq!(s.step(t0 + ms(1)), Decision::Ingest, "the cover's");
+        assert_eq!(s.step(t0 + ms(1)), Decision::Idle, "then nothing");
         assert!(!s.wants_link());
         s.observe(paint());
-        assert_eq!(s.step(t0 + ms(2)), Decision::Ingest, "the first at once");
+        s.observe(SchedulerEvent::Registrations(ControlFlow::Continue));
         assert_eq!(
             s.step(t0 + ms(2)),
             Decision::Idle,
-            "nothing since: no timer"
+            "demand and registrations wait for the exposure"
         );
         assert_eq!(s.wait_cause(t0 + ms(2)), None);
-        s.observe(paint());
-        let due = t0 + ms(2) + COVERED_INGEST_PERIOD;
+        assert!(!s.wants_link());
+        s.observe(SchedulerEvent::Registrations(ControlFlow::Break));
+        s.observe(SchedulerEvent::FeedWaiting);
+        let due = t0 + ms(1) + COVERED_INGEST_PERIOD;
         assert_eq!(s.step(t0 + ms(3)), Decision::WaitUntil(due));
         assert_eq!(s.wait_cause(t0 + ms(3)), Some(WaitCause::Ingest));
-        s.observe(paint());
+        s.observe(SchedulerEvent::FeedWaiting);
         assert_eq!(
             s.step(t0 + ms(4)),
             Decision::WaitUntil(due),
             "the timer stays"
         );
         assert_eq!(s.step(due), Decision::Ingest);
-        assert_eq!(s.step(due), Decision::Idle);
+        assert_eq!(s.step(due), Decision::Idle, "nothing since: no timer");
         // An inbox filling up does not wait for the timer.
-        s.observe(paint());
+        s.observe(SchedulerEvent::FeedWaiting);
         assert!(matches!(s.step(due + ms(1)), Decision::WaitUntil(_)));
         s.observe(SchedulerEvent::InboxFilling);
         assert_eq!(s.step(due + ms(1)), Decision::Ingest);
         assert_eq!(
             s.step(due + ms(1)),
             Decision::Idle,
-            "its demand went with it"
+            "its feed data went with it"
         );
         s.observe(SchedulerEvent::InboxFilling);
         assert_eq!(s.step(due + ms(2)), Decision::Ingest, "filling up alone");
-        // Long after the last, a demand ingests at once.
-        s.observe(paint());
+        // Long after the last, feed data ingests at once.
+        s.observe(SchedulerEvent::FeedWaiting);
         assert_eq!(s.step(due + ms(5_000)), Decision::Ingest);
         assert!(!s.wants_link(), "no link while covered");
         assert_eq!(s.paced_due(due + ms(5_000)), None, "no paced frame");
@@ -2186,29 +2204,35 @@ mod tests {
             published: Some(frame.info.slot.0),
         });
         assert!(!s.has_pending());
-        // A visible window: filling up changes nothing, and asks for no
-        // ingest once it is covered again.
+        // A visible window: feed data and filling up change nothing, and
+        // ask for no ingest past the cover's once it is covered again.
+        s.observe(SchedulerEvent::FeedWaiting);
         s.observe(SchedulerEvent::InboxFilling);
         assert!(!s.has_pending());
         s.observe(SchedulerEvent::Activity(COVERED));
+        assert_eq!(s.step(at + ms(100)), Decision::Ingest, "the cover's");
         assert_eq!(s.step(at + ms(100)), Decision::Idle);
     }
 
-    /// Demand no frame took before the window was covered (a producer's
-    /// mark: its inbox's bit stays set, so no later push wakes the window)
-    /// is ingested at once.
+    /// Covering ingests once at once, with demand pending or not (what
+    /// waits at the cover sends no later feed wake), and the demand no
+    /// frame took stays for the exposure frame.
     #[test]
-    fn demand_no_frame_took_before_the_cover_is_ingested() {
-        let mut s = scheduler();
-        let t0 = Instant::now();
-        s.observe(tick(t0));
-        produce(s.step(t0));
-        s.observe(SchedulerEvent::Completed { published: Some(1) });
-        s.observe(paint());
-        s.observe(SchedulerEvent::Activity(COVERED));
-        assert_eq!(s.step(t0 + T / 2), Decision::Ingest);
-        assert_eq!(s.step(t0 + T / 2), Decision::Idle);
-        assert!(s.has_pending(), "the exposure frame still owes it");
+    fn covering_ingests_once_at_once() {
+        for pending in [false, true] {
+            let mut s = scheduler();
+            let t0 = Instant::now();
+            s.observe(tick(t0));
+            produce(s.step(t0));
+            s.observe(SchedulerEvent::Completed { published: Some(1) });
+            if pending {
+                s.observe(paint());
+            }
+            s.observe(SchedulerEvent::Activity(COVERED));
+            assert_eq!(s.step(t0 + T / 2), Decision::Ingest);
+            assert_eq!(s.step(t0 + T / 2), Decision::Idle);
+            assert_eq!(s.has_pending(), pending, "the exposure frame owes it");
+        }
     }
 
     #[test]
@@ -2219,6 +2243,7 @@ mod tests {
             occluded: true,
             ..ActivityState::ACTIVE
         }));
+        assert_eq!(s.step(t0), Decision::Ingest, "the cover's ingest");
         assert_eq!(s.step(t0), Decision::Idle);
         assert!(s.has_pending());
         assert!(!s.wants_link());

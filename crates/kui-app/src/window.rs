@@ -1,9 +1,10 @@
 //! The UI core of a kui-core window: [`CoreWindow`].
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use kui_core::cells::Changes;
+use kui_core::cells::{Changes, Feed};
 use kui_core::input::{self, Input, Pending, Point, Stamp, Text, WheelPhase};
 use kui_core::node::{NodeId, NodeTable};
 use kui_core::phase::{Body, Config, Lease, Phases};
@@ -77,6 +78,9 @@ pub struct CoreWindow {
     /// The window is covered: the loop builds no frame, so input is
     /// dispatched as it arrives.
     occluded: bool,
+    /// The cover as the wakers on the writers' threads see it
+    /// ([`Self::new`]).
+    cover: Arc<Cover>,
     /// The last build's clock sample: the hover re-test after its present
     /// runs at it.
     now: Instant,
@@ -326,12 +330,23 @@ fn translate(event: &InputEvent, pending: &mut Pending) -> bool {
     true
 }
 
+/// A window's cover, as its writers' wakers see it (`CoreWindow::new`).
+#[derive(Default)]
+struct Cover {
+    /// The window is covered.
+    covered: AtomicBool,
+    /// Covered: a feed's data has woken the window since its last ingest,
+    /// so no other feed's does.
+    fed: AtomicBool,
+}
+
 impl CoreWindow {
     /// A window of `viewport`'s size with `config`, whose root node shows
-    /// `root`, whose cell writes wake `wake` (the window loop's slot), and
-    /// whose inboxes filling up wake it to ingest at once while covered
-    /// ([`WakeReason::INGEST`]), drawing with `drawing` when it has one.
-    /// Its first frame writes everything.
+    /// `root`, whose cell writes wake `wake` (the window loop's slot) while
+    /// it is visible, and whose feeds wake it to ingest while it is covered:
+    /// an inbox's or latest map's data waiting ([`WakeReason::FEED`]) and
+    /// an inbox filling up ([`WakeReason::INGEST`]). It draws with
+    /// `drawing` when it has one. Its first frame writes everything.
     pub fn new(
         viewport: Viewport,
         wake: &Arc<WakeSlot>,
@@ -339,13 +354,41 @@ impl CoreWindow {
         root: impl Body,
         drawing: Option<Drawing>,
     ) -> Self {
-        let (wake, urgent) = (Arc::clone(wake), Arc::clone(wake));
-        // A cell write is new paint until the scheduler reads the demand
-        // class (`Phases::pending_class`).
-        let mut phases = Phases::with_urgent(
+        let cover = Arc::new(Cover::default());
+        let (paint_wake, feed_wake) = (Arc::clone(wake), Arc::clone(wake));
+        let (paint_cover, feed_cover) = (Arc::clone(&cover), Arc::clone(&cover));
+        // Visible, a cell write is new paint until the scheduler reads the
+        // demand class (`Phases::pending_class`), and a feed's wakes add
+        // nothing: the frames take it. Covered, the scheduler ingests feed
+        // data alone: a cell's write wakes nothing (the exposure frame
+        // reads its value), the first feed data since the last ingest, from
+        // any feed, wakes the window once (`FEED`), and an inbox filling up
+        // at once (`INGEST`). The loads are relaxed. A write that races the
+        // cover may wake for nothing, or skip a `FEED` for data the cover's
+        // ingest takes: that ingest follows the store and takes each
+        // feed's lock, so every write after it sees the cover. One that
+        // races exposure and still sees the cover set its bit before the
+        // exposure frame's drain, which takes it.
+        let mut phases = Phases::with_feed(
             config,
-            move || wake.signal(WakeReason::PAINT),
-            move || urgent.signal(WakeReason::INGEST),
+            move || {
+                if !paint_cover.covered.load(Ordering::Relaxed) {
+                    paint_wake.signal(WakeReason::PAINT);
+                }
+            },
+            move |data| {
+                if !feed_cover.covered.load(Ordering::Relaxed) {
+                    return;
+                }
+                match data {
+                    Feed::Waiting => {
+                        if !feed_cover.fed.swap(true, Ordering::AcqRel) {
+                            feed_wake.signal(WakeReason::FEED);
+                        }
+                    }
+                    Feed::Filling => feed_wake.signal(WakeReason::INGEST),
+                }
+            },
             root,
         );
         phases.set_viewport(viewport.width, viewport.height, viewport.scale);
@@ -361,6 +404,7 @@ impl CoreWindow {
             pending: Pending::new(),
             wheel_open: None,
             occluded: false,
+            cover,
             now: Instant::now(),
             builds: 0,
             clean: 0,
@@ -385,9 +429,15 @@ impl CoreWindow {
     /// loop's (`WindowLoopParts::occluded`); otherwise a window made
     /// covered keeps its keys waiting until it is uncovered.
     #[must_use]
-    pub const fn with_occluded(mut self, occluded: bool) -> Self {
-        self.occluded = occluded;
+    pub fn with_occluded(mut self, occluded: bool) -> Self {
+        self.set_occluded(occluded);
         self
+    }
+
+    /// Covered or not, for the dispatch and for the wakers.
+    fn set_occluded(&mut self, occluded: bool) {
+        self.occluded = occluded;
+        self.cover.covered.store(occluded, Ordering::Relaxed);
     }
 
     /// The input waiting for the next produce point (a test pushes input
@@ -613,14 +663,14 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
             WindowEvent::Occluded { occluded: true } => {
                 // No frame comes while covered: what waits is dispatched
                 // now, and a held press ends.
-                self.occluded = true;
+                self.set_occluded(true);
                 self.pending.push(Input::Cancel {
                     stamp: Stamp::at(now),
                 });
                 self.dispatch(now);
             }
             WindowEvent::Occluded { occluded: false } => {
-                self.occluded = false;
+                self.set_occluded(false);
                 self.repaint_owed = true;
             }
             WindowEvent::RedrawRequested => self.repaint_owed = true,
@@ -662,6 +712,9 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
     /// exposure shows it.
     fn ingest(&mut self, _now: Instant) {
         self.ingests += 1;
+        // Before the drain takes each feed's lock: data a feed holds after
+        // it wakes the window again; data before it, the drain takes.
+        self.cover.fed.swap(false, Ordering::AcqRel);
         self.ingested += self.phases.ingest() as u64;
     }
 
