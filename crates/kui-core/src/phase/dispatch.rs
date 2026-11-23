@@ -109,35 +109,49 @@
 //! A cancel also goes to the nodes that handled the long press and the
 //! drag's start, each node once.
 //!
-//! **The wheel latch.** A phased scroll ([`crate::input::WheelPhase`])
-//! keeps to the hit target its first event found, from its `Began`
-//! through the momentum after its fingers lift, with no hit test, so an
-//! inner scroller that slides under the pointer does not take it, and on
-//! after the pointer leaves the window, at its last place. A sequence
-//! begun over nothing (its `Began`, or the `MomentumBegan` of momentum that
-//! opens a sequence of its own) goes nowhere. The OS
-//! taking the pointer ([`Input::Cancel`]) sends that target a `Cancelled`
-//! wheel and drops the rest of the sequence, and so does the target's
-//! unmount (with no event); the next sequence begins afresh. A wheel click
-//! (no phase) is hit-tested, and a captor takes every wheel but the rest
-//! of a sequence that lost its node.
+//! **The wheel's target** (F-289). A phased scroll
+//! ([`crate::input::WheelPhase`]) is a sequence, from its `Began` through
+//! the momentum after its fingers lift. Its start is hit-tested (its
+//! `Began`, or the `MomentumBegan` of momentum that opens a sequence of
+//! its own), and its wheels go up from the node it began over until the
+//! first that moves: a trackpad's `Began` can carry no delta. That wheel
+//! is cut to its dominant axis (the larger, the vertical on a tie), so a
+//! strip that scrolls only across does not take a vertical gesture, and
+//! the node that takes it ([`Handled::Yes`]) keeps the rest of the
+//! sequence. A node that cannot scroll that way, at its edge or on that
+//! axis, or that does nothing with the wheel, passes it on; the carve-out
+//! is a node that uses the wheel on purpose (a chart's zoom, a rotary or
+//! zoom on a 3D surface), which takes it as a scroller does. Still wheels
+//! before it go up from the begun node the same way, and a scroll view
+//! passes them on. When no node takes it, the innermost
+//! [`NodeFlags::SCROLLS`] node it reached keeps the sequence, every
+//! scroller there being at its edge; with none, the rest goes nowhere.
+//! Only that wheel is cut: the rest come whole, to that node alone,
+//! with no hit test and no bubble: it keeps the sequence at its edge,
+//! momentum included, an inner scroller that slides under the pointer does
+//! not take it, and the sequence goes on after the pointer leaves the
+//! window, at its last place. A sequence begun over nothing goes nowhere.
+//! The OS taking the pointer ([`Input::Cancel`]) sends the sequence's node
+//! a `Cancelled` wheel (up from the node it began over, while it has none)
+//! and drops the rest of the sequence, and so does that node's unmount
+//! (with no event); the next sequence begins afresh. A wheel click (no
+//! phase) is hit-tested each time, and a captor takes every wheel but the
+//! rest of a sequence that lost its node.
 //!
 //! A sequence's end (`MomentumEnded` or `Cancelled`) leaves no latch,
 //! whoever took it, a captor too. An end with no latch goes to no node, a
 //! captor neither, since none holds its sequence: not to one the pointer
 //! has since come over. A capture that begins ends the sequence in
-//! progress, whoever took it: its target hears `Cancelled`, which bubbles
-//! from it, as when the OS takes the pointer, and the rest of that
-//! sequence goes nowhere, during the capture and after it. The latch holds
-//! the hit target, and the node that scrolls is often an ancestor that
-//! hears the wheel by bubble, so a capture cannot tell whose scroll it
-//! interrupts. A captor that captures again, at a drag's start or a long
-//! press, begins nothing. A captor holds a sequence it began, or one no
-//! node held when it reached the captor: the rest goes to it after the
-//! capture ends. The host's glue ends a sequence left open, a lift with no
-//! momentum after it, with a `Cancelled` wheel when the next sequence
-//! starts (kui-app's `CoreWindow`), so the latch never takes the next
-//! sequence's momentum.
+//! progress, whoever holds it, the capturing node too: its node hears
+//! `Cancelled`, as when the OS takes the pointer, and the rest of that
+//! sequence goes nowhere, during the capture and after it. A captor that
+//! captures again, at a drag's start or a long press, begins nothing. A
+//! captor holds a sequence it began, when it takes its first moving
+//! wheel, or one no node held when it reached the captor: the rest goes to
+//! it after the capture ends. The host's glue ends a sequence left open, a
+//! lift with no momentum after it, with a `Cancelled` wheel when the next
+//! sequence starts (kui-app's `CoreWindow`), so the latch never takes the
+//! next sequence's momentum.
 //!
 //! **The cursor.** After each dispatch that delivered input, each hover
 //! re-test, and the re-test after a frame that rebound a `CURSOR` node to
@@ -214,14 +228,18 @@ struct Gesture {
 /// Where a phased scroll goes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Latch {
-    /// No sequence: the next phased wheel that does not end a sequence
-    /// latches the node it reaches (by a hit test, or the captor); an end
-    /// reaches no node.
+    /// No sequence: the next phased wheel that does not end one begins
+    /// one, by a hit test or at the captor; an end reaches no node.
     #[default]
     Open,
-    /// The sequence keeps to this node.
+    /// A sequence began over this node, and none of its wheels has moved
+    /// yet: they go up from it until the first that moves picks the node.
+    Begun(NodeId),
+    /// The sequence keeps to this node, which took its first moving wheel
+    /// (or, with none that did, the innermost `SCROLLS` node it reached).
     To(NodeId),
-    /// The sequence lost its node: the rest of it goes nowhere.
+    /// The sequence lost its node, or no node took it: the rest of it goes
+    /// nowhere.
     Dropped,
 }
 
@@ -707,6 +725,16 @@ fn fill_path(tree: &Tree, node: NodeId, path: &mut Vec<Hop>) {
     }
 }
 
+/// A wheel's delta cut to its dominant axis: the larger, or the vertical
+/// on a tie.
+fn dominant(delta: Point) -> Point {
+    if delta.x.abs() > delta.y.abs() {
+        Point::new(delta.x, 0.0)
+    } else {
+        Point::new(0.0, delta.y)
+    }
+}
+
 fn has(table: &NodeTable, node: NodeId, flag: NodeFlags) -> bool {
     table
         .node(node)
@@ -1087,7 +1115,9 @@ impl Phases {
             // A capture that begins ends the scroll in progress, whoever
             // took it; a captor that captures again begins nothing.
             let mut live = true;
-            if self.input.captor != Some(node) && matches!(self.input.latch, Latch::To(_)) {
+            if self.input.captor != Some(node)
+                && matches!(self.input.latch, Latch::To(_) | Latch::Begun(_))
+            {
                 self.end_latch(stamp, now);
                 // The cancel's handlers may have unmounted the node.
                 live = self.tree.table.contains(node);
@@ -1179,17 +1209,18 @@ impl Phases {
         }
     }
 
-    /// A wheel: to the captor, but for the rest of a sequence that lost
-    /// its node or an end with no latch; else by a hit test when it has no
-    /// phase or begins a sequence, or else to its sequence's latch.
+    /// A wheel: a wheel click by a hit test (or to the captor); a
+    /// sequence's wheels to the node that took its first moving wheel, or
+    /// until then by a hit test at its start, from its begun node after,
+    /// or to the captor (see the module doc).
     fn wheel(&mut self, delta: Point, phase: WheelPhase, stamp: Stamp, now: Instant) {
-        // A latched sequence goes on after the pointer leaves, at the last
-        // place it had: the OS sends it to the window it began in.
-        let latched = matches!(self.input.latch, Latch::To(_))
+        // A sequence in progress goes on after the pointer leaves, at the
+        // last place it had: the OS sends it to the window it began in.
+        let held = matches!(self.input.latch, Latch::To(_) | Latch::Begun(_))
             && phase != WheelPhase::None
             && phase != WheelPhase::Began
             && self.input.captor.is_none();
-        let Some(at) = (self.input.pointer).or(latched.then_some(self.input.wheel_at)) else {
+        let Some(at) = (self.input.pointer).or(held.then_some(self.input.wheel_at)) else {
             if phase.ends() {
                 self.input.latch = Latch::Open;
             }
@@ -1197,70 +1228,165 @@ impl Phases {
         };
         self.input.wheel_at = at;
         let event = Event::Wheel { at, delta, phase };
-        let latch = self.input.latch;
+        if phase == WheelPhase::None {
+            // A wheel click: hit-tested each time, or the captor's.
+            let out = self.pointer_event(&event, at, stamp, now, false);
+            self.settle(out, stamp, now);
+            return;
+        }
+        let latch = if phase == WheelPhase::Began {
+            Latch::Open
+        } else {
+            self.input.latch
+        };
         if latch == Latch::Open && phase.ends() {
             // An end with no latch: no node holds its sequence, so none
             // hears it, a captor or one that comes under the pointer.
             return;
         }
-        // A captor takes every wheel but the rest of a sequence that lost
-        // its node: the one its capture ended, for one.
-        if (self.input.captor.is_some() && latch != Latch::Dropped)
-            || phase == WheelPhase::None
-            || phase == WheelPhase::Began
-            || latch == Latch::Open
-        {
-            let out = self.pointer_event(&event, at, stamp, now, false);
-            self.settle(out, stamp, now);
-            if phase.ends() {
-                // A sequence that ended has no latch, whoever took its end:
-                // a captor too.
-                self.input.latch = Latch::Open;
-            } else if phase != WheelPhase::None {
-                // The node this wheel reached keeps its sequence. Under a
-                // captor that is the captor, for a sequence it began or one
-                // no node held (momentum that opened its own): the rest goes
-                // to it after the capture ends. No other node holds a
-                // sequence while a captor holds the pointer: its capture
-                // ended that one.
-                self.input.latch = match out.target {
-                    Some(node) => Latch::To(node),
-                    // Begun over nothing, by the fingers or as momentum of
-                    // its own: no node that slides under the pointer takes
-                    // the rest.
-                    None if matches!(phase, WheelPhase::Began | WheelPhase::MomentumBegan) => {
-                        Latch::Dropped
-                    }
-                    None => Latch::Open,
-                };
-            }
-            return;
-        }
+        let captured = self.input.captor.is_some() && latch != Latch::Dropped;
         match latch {
+            Latch::To(node) if captured => {
+                // The captor's own sequence: to it, as every wheel under
+                // its capture, and it may let go in its handler.
+                debug_assert_eq!(self.input.captor, Some(node));
+                let out = self.pointer_event(&event, at, stamp, now, false);
+                self.settle(out, stamp, now);
+            }
             Latch::To(node) if self.tree.table.contains(node) => {
-                self.bubble(node, &event, stamp, now, false);
-                if phase.ends() {
-                    self.input.latch = Latch::Open;
+                // To that node alone: one at its edge does not hand the
+                // sequence on, and one that slides under the pointer does
+                // not take it.
+                let hop = Hop {
+                    node,
+                    origin: self.origin_of(node),
+                };
+                self.deliver(hop, &event, stamp, now, false);
+            }
+            Latch::To(_) | Latch::Dropped => {
+                if !phase.ends() {
+                    self.input.latch = Latch::Dropped;
                 }
             }
-            _ if phase.ends() => self.input.latch = Latch::Open,
-            _ => self.input.latch = Latch::Dropped,
+            Latch::Open | Latch::Begun(_) => {
+                self.choose(latch, delta, phase, stamp, now);
+                return;
+            }
+        }
+        if phase.ends() {
+            self.input.latch = Latch::Open;
         }
     }
 
-    /// The OS took the pointer, or a capture began: a latched scroll hears
-    /// `Cancelled`, and the rest of its sequence goes nowhere.
+    /// A wheel of a sequence that has no node yet, under `latch` (`Open`
+    /// or `Begun`). It goes to the captor, by a hit test (an open latch),
+    /// or up from the begun node; one that moves is cut to its dominant
+    /// axis, and the node that takes it keeps the rest of the sequence,
+    /// or else the innermost `SCROLLS` node it reached. One that does not
+    /// move begins the sequence over the node it reached.
+    fn choose(
+        &mut self,
+        latch: Latch,
+        delta: Point,
+        phase: WheelPhase,
+        stamp: Stamp,
+        now: Instant,
+    ) {
+        let (at, captured) = (self.input.wheel_at, self.input.captor.is_some());
+        let moves = delta != Point::ZERO;
+        let delta = if moves { dominant(delta) } else { delta };
+        let event = Event::Wheel { at, delta, phase };
+        let (out, scroller) = match latch {
+            Latch::Begun(node) if !captured => {
+                if !self.tree.table.contains(node) {
+                    // The begun node unmounted: the rest goes nowhere.
+                    self.input.latch = if phase.ends() {
+                        Latch::Open
+                    } else {
+                        Latch::Dropped
+                    };
+                    return;
+                }
+                let out = self.bubble(node, &event, stamp, now, false);
+                let scroller = self.input.path.iter().map(|hop| hop.node).find(|&hop| {
+                    has(
+                        &self.tree.table,
+                        hop,
+                        NodeFlags::POINTER | NodeFlags::SCROLLS,
+                    )
+                });
+                (out, scroller)
+            }
+            _ => {
+                let out = self.pointer_event(&event, at, stamp, now, false);
+                self.settle(out, stamp, now);
+                let scroller = if captured {
+                    out.target
+                        .filter(|&node| has(&self.tree.table, node, NodeFlags::SCROLLS))
+                } else {
+                    self.input
+                        .hover
+                        .iter()
+                        .rev()
+                        .map(|hop| hop.node)
+                        .find(|&hop| {
+                            has(
+                                &self.tree.table,
+                                hop,
+                                NodeFlags::POINTER | NodeFlags::SCROLLS,
+                            )
+                        })
+                };
+                (out, scroller)
+            }
+        };
+        self.input.latch = if phase.ends() {
+            Latch::Open
+        } else if moves {
+            match out.by.or(scroller) {
+                Some(node) => Latch::To(node),
+                // No node took it and none scrolls: the rest goes nowhere.
+                None => Latch::Dropped,
+            }
+        } else {
+            match out.target {
+                Some(node) => Latch::Begun(node),
+                // Begun over nothing, by the fingers or as momentum of its
+                // own: no node that slides under the pointer takes the rest.
+                None if matches!(phase, WheelPhase::Began | WheelPhase::MomentumBegan) => {
+                    Latch::Dropped
+                }
+                None => Latch::Open,
+            }
+        };
+    }
+
+    /// The OS took the pointer, or a capture began: a sequence in progress
+    /// hears `Cancelled`, its node alone, or up from the node it began
+    /// over while it has none, and the rest of it goes nowhere.
     fn end_latch(&mut self, stamp: Stamp, now: Instant) {
-        let Latch::To(node) = self.input.latch else {
+        let (Latch::To(node) | Latch::Begun(node)) = self.input.latch else {
             return;
         };
+        let begun = matches!(self.input.latch, Latch::Begun(_));
         self.input.latch = Latch::Dropped;
+        if !self.tree.table.contains(node) {
+            return;
+        }
         let event = Event::Wheel {
             at: self.input.pointer.unwrap_or(Point::ZERO),
             delta: Point::ZERO,
             phase: WheelPhase::Cancelled,
         };
-        self.bubble(node, &event, stamp, now, false);
+        if begun {
+            self.bubble(node, &event, stamp, now, false);
+        } else {
+            let hop = Hop {
+                node,
+                origin: self.origin_of(node),
+            };
+            self.deliver(hop, &event, stamp, now, false);
+        }
     }
 
     /// A press's first down on `target`: its click count, and its long

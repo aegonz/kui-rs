@@ -50,7 +50,21 @@ pub(super) struct Pad {
     pub(super) cursor: Option<CursorIcon>,
     /// Its cursor within 4 points of its right edge, when it has one.
     pub(super) edge: Option<CursorIcon>,
+    /// When set, the axes (`x`, `y`) it can scroll now: it handles a wheel
+    /// that moves on one of them and passes on any other, a still one too
+    /// (it has nothing to scroll). `[false, false]` is a scroller at its
+    /// edge both ways.
+    pub(super) scrolls: Option<[bool; 2]>,
     log: Log,
+}
+
+/// A wheel's delta in a log line: its `y`, or `x,y` when it moves across.
+fn wheel_delta(delta: Point) -> String {
+    if delta.x == 0.0 {
+        format!("{}", delta.y)
+    } else {
+        format!("{},{}", delta.x, delta.y)
+    }
 }
 
 fn short(event: &Event<'_>) -> String {
@@ -62,9 +76,14 @@ fn short(event: &Event<'_>) -> String {
             at,
             delta,
             phase: WheelPhase::None,
-        } => format!("wheel {} at {} {}", delta.y, at.x, at.y),
+        } => format!("wheel {} at {} {}", wheel_delta(delta), at.x, at.y),
         Event::Wheel { at, delta, phase } => {
-            format!("wheel {} at {} {} {phase:?}", delta.y, at.x, at.y)
+            format!(
+                "wheel {} at {} {} {phase:?}",
+                wheel_delta(delta),
+                at.x,
+                at.y
+            )
         }
         Event::Click { at, count, .. } => format!("click {} {} x{count}", at.x, at.y),
         Event::DragStart { from, at, .. } => {
@@ -140,6 +159,10 @@ impl Body for Pad {
             } else {
                 Handled::No
             };
+        }
+        if let (Some([x, y]), Event::Wheel { delta, .. }) = (self.scrolls, event) {
+            let takes = (x && delta.x != 0.0) || (y && delta.y != 0.0);
+            return if takes { Handled::Yes } else { Handled::No };
         }
         if self.focuses
             && matches!(
@@ -261,6 +284,7 @@ impl Win {
             only: "",
             cursor: None,
             edge: None,
+            scrolls: None,
             log: Arc::clone(log),
         }
     }

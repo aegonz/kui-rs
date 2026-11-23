@@ -191,6 +191,13 @@ impl NodeFlags {
     /// captor, the ones asked. Setting or clearing it costs one hit test,
     /// at the next hover re-test.
     pub const CURSOR: Self = Self(1 << 5);
+    /// The node is a scroll view. A phased scroll whose first moving wheel
+    /// no node on its path takes (every scroller there at its edge, or a
+    /// path with no scroller) stays with the innermost node with this flag,
+    /// which can show its edge; with none, the sequence goes nowhere
+    /// (`dispatch`'s module doc, the wheel's target). It counts only on a
+    /// `POINTER` node, the ones a wheel reaches.
+    pub const SCROLLS: Self = Self(1 << 6);
 
     /// The bits `bits`.
     pub const fn from_bits(bits: u32) -> Self {

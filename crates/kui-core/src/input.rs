@@ -185,7 +185,8 @@ pub enum NamedKey {
 ///
 /// A phased scroll is a sequence, from `Began` through its fingers'
 /// `Ended` and the momentum after it, to `MomentumEnded`, or to
-/// `Cancelled`; dispatch keeps it on the node it began over.
+/// `Cancelled`; dispatch keeps it on the node that took its first wheel
+/// that moved ([`Event::Wheel`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum WheelPhase {
     /// A wheel click, outside any gesture.
@@ -358,7 +359,22 @@ pub enum Event<'a> {
         modifiers: Modifiers,
     },
     /// The wheel or a trackpad scrolled over the node, or a phased scroll
-    /// that began over it scrolled on ([`WheelPhase`]).
+    /// the node keeps scrolled on ([`WheelPhase`]).
+    ///
+    /// A phased scroll's first wheel that moves, cut to its dominant axis
+    /// (the vertical on a tie), goes up from the node it began over. A
+    /// node that can scroll that way returns [`Handled::Yes`] and keeps
+    /// the rest of the sequence, which comes whole and only to it, momentum
+    /// included, though it reaches its edge. One that cannot, at its edge
+    /// or on that axis, or that does nothing with the wheel, returns
+    /// [`Handled::No`] and passes it on. The carve-out: a node that uses
+    /// the wheel on purpose (a chart's zoom, a rotary or zoom on a 3D
+    /// surface) returns [`Handled::Yes`] and keeps the sequence as a
+    /// scroller does. A still wheel (a trackpad's `Began` can carry no
+    /// delta) has nothing to scroll: a scroll view passes it on, and its
+    /// sequence starts at the first wheel it takes. A scroll view sets
+    /// [`crate::node::NodeFlags::SCROLLS`]: when no node takes the first
+    /// moving wheel, the innermost one keeps the sequence.
     Wheel {
         /// The pointer's position.
         at: Point,

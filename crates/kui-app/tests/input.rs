@@ -152,7 +152,8 @@ impl Body for Board {
     }
 }
 
-/// A child that takes the pointer and logs its events.
+/// A child that takes the pointer and logs its events. It takes the wheel
+/// too, as a scroller would, and nothing else.
 struct Chip {
     log: Log,
 }
@@ -167,7 +168,11 @@ impl Body for Chip {
             .lock()
             .unwrap()
             .push(format!("chip {}", short(event)));
-        Handled::No
+        if matches!(event, Event::Wheel { .. }) {
+            Handled::Yes
+        } else {
+            Handled::No
+        }
     }
 }
 
@@ -500,7 +505,6 @@ fn momentum_after_a_lift_with_no_momentum_is_hit_tested_afresh() {
                 "chip leave",
                 "board move 300 300",
                 "chip wheel 0 Cancelled",
-                "board wheel 0 Cancelled",
                 "board wheel 1 MomentumBegan",
                 "board wheel 1 Momentum",
                 "board wheel 0 MomentumEnded"
@@ -537,15 +541,11 @@ fn a_lift_a_move_and_new_momentum_in_one_frame() {
         *log.lock().unwrap(),
         [
             "chip wheel 0 Began",
-            "board wheel 0 Began",
             "chip wheel 3 Changed",
-            "board wheel 3 Changed",
             "chip leave",
             "board move 300 300",
             "chip wheel 0 Ended",
-            "board wheel 0 Ended",
             "chip wheel 0 Cancelled",
-            "board wheel 0 Cancelled",
             "board wheel 1 MomentumBegan",
             "board wheel 1 Momentum",
             "board wheel 0 MomentumEnded"
@@ -637,7 +637,7 @@ fn a_new_sequence_ends_the_last_one_only_while_it_is_open() {
 
 /// The host's wheel events reach the board as points: a wheel's lines at
 /// 40 points each, its pixels as they are, a trackpad's direct pan and its
-/// momentum, each sequence on the node it began over.
+/// momentum, each sequence on the node that took its first move.
 #[test]
 fn the_host_wheels_reach_the_board() {
     let mut core = Core::new(None);
@@ -705,8 +705,8 @@ fn wheels(log: &Log) -> Vec<String> {
 
 /// A mouse wheel's clicks: a line each, with no phase. Slow ones, a frame
 /// apart, are each their own dispatch, hit-tested afresh where the pointer
-/// is: the chip hears one over it, the board alone one after the pointer
-/// moves off it, and the chip again once it is back (each click carries
+/// is: the chip takes one over it, the board one after the pointer moves
+/// off it, and the chip again once it is back (each click carries
 /// `signal`'s fixed 10,10, which the core does not read: a wheel goes
 /// where the pointer's last move put it). Fast ones, in one
 /// span, are one dispatch of their sum, at 40 points a line. Controls: a
@@ -715,13 +715,13 @@ fn wheels(log: &Log) -> Vec<String> {
 #[test]
 fn slow_wheel_clicks_are_hit_tested_each_and_fast_ones_sum() {
     let click = |at| WindowEvent::PointerSignal(signal(ScrollDelta::Lines { x: 0.0, y: 1.0 }, at));
-    let both = ["chip wheel 40 None", "board wheel 40 None"];
+    let (chip, board) = (["chip wheel 40 None"], ["board wheel 40 None"]);
     let log = Log::default();
     let mut core = core_with_chip(&log);
     for (x, y, heard) in [
-        (10.0, 10.0, &both[..]),
-        (300.0, 300.0, &both[1..]),
-        (20.0, 20.0, &both[..]),
+        (10.0, 10.0, chip),
+        (300.0, 300.0, board),
+        (20.0, 20.0, chip),
     ] {
         core.event(&moved(x, y, core.now));
         core.event(&click(core.now));
@@ -754,15 +754,8 @@ fn slow_wheel_clicks_are_hit_tested_each_and_fast_ones_sum() {
         core.build();
         let heard = wheels(&log);
         assert_eq!(core.dispatches() - before, dispatches, "{planted:?}");
-        assert_eq!(heard.len(), 2 * dispatches as usize, "{planted:?}");
-        assert_eq!(
-            heard[..2],
-            [
-                format!("chip wheel {sum} None"),
-                format!("board wheel {sum} None")
-            ],
-            "{planted:?}"
-        );
+        assert_eq!(heard.len(), dispatches as usize, "{planted:?}");
+        assert_eq!(heard[0], format!("chip wheel {sum} None"), "{planted:?}");
     }
 }
 
