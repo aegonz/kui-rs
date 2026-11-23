@@ -203,9 +203,9 @@ pub enum WheelPhase {
     Momentum,
     /// Momentum ended.
     MomentumEnded,
-    /// The sequence was cancelled, by the OS or by a cancel of the
-    /// pointer, or it lifted with no momentum and the next one began:
-    /// discard its velocity and start no momentum.
+    /// The sequence was cancelled, by the OS, by a cancel of the pointer
+    /// or by a capture that began during it, or it lifted with no momentum
+    /// and the next one began: discard its velocity and start no momentum.
     Cancelled,
 }
 

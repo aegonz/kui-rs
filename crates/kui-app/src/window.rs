@@ -462,11 +462,11 @@ impl CoreWindow {
     /// at `input`'s stamps (F-232). A lift with no momentum after it is
     /// its sequence's last event, and kui-core's latch, which keeps a
     /// sequence on the node it began over, would otherwise take momentum
-    /// that opens a sequence of its own. With no captor, kui-core passes an
-    /// end with no latch to no node, so a sequence it never latched hears
-    /// nothing; a captor, which takes every wheel, hears it. A
-    /// pointer cancel does not clear the open sequence: it leaves kui-core's
-    /// latch dropped until an end, and this cancel is that end.
+    /// that opens a sequence of its own. kui-core passes an end with no
+    /// latch to no node, a captor neither, so a sequence it never latched
+    /// hears nothing. A pointer cancel or a capture does not clear the open
+    /// sequence: it leaves kui-core's latch dropped until an end, and this
+    /// cancel is that end.
     fn follow(&mut self, id: WheelSequenceId, input: Input) {
         let Input::Wheel { phase, stamp, .. } = input else {
             return;
