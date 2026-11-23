@@ -16,9 +16,21 @@
 //!   event into a slot and gets the slot's last, applied event back, whose
 //!   buffers [`InboxTx::push_with`] fills again. A steady burst allocates
 //!   nothing, and the UI thread never frees a payload.
-//! - **Overflow.** A full buffer holds `capacity` events. A push into it
-//!   first offers the event to the [`Overflow::Coalesce`] merge, if any, and
-//!   otherwise waits for the next drain. No event is ever dropped.
+//! - **Merged at every push** (ADR-054 D1, D6). With [`Merge::Tail`], every
+//!   push first offers its event to the merge fn with the newest event
+//!   waiting in the producers' buffer, full or not; the fn folds it in
+//!   (latest values win) or refuses, and the event takes a slot. Merges
+//!   fold into the tail only, so order is kept, and the policy (which
+//!   events merge) is the fn's: the inbox only offers. **The fn runs under
+//!   the inbox's lock**, which a drain's swap also takes, so it must be
+//!   O(1): a field copy and a flag OR, never an allocation, a loop over a
+//!   payload or a call that blocks.
+//! - **Full.** A full buffer holds `capacity` events. A push into it whose
+//!   event the merge refuses waits for the next drain ([`InboxTx::push`]),
+//!   or comes back at once with [`TryPushError::Full`]
+//!   ([`InboxTx::try_push`]); an async producer then waits without a
+//!   thread through [`InboxTx::poll_space`], whose waker the next drain
+//!   wakes. No event is ever dropped.
 //! - **Ingest budget.** [`Inbox::drain`] stops at its [`Budget`]; what is
 //!   left is applied first by the next drain, and the inbox marks itself
 //!   changed so that drain happens. A timed budget ([`Budget::until`])
@@ -31,35 +43,53 @@
 //!   in the last frame with two or more due. Removing the state drops its
 //!   inboxes.
 //! - **Closed by its drop.** Dropping the UI thread's end closes the
-//!   inbox: a later push gets its event back ([`Closed`]), and the inbox's
-//!   id is freed at once, whatever producers still hold. A push that was
-//!   already past the closed check may still mark the freed id: one
-//!   spurious change, which a [`CellId`] allows.
+//!   inbox: a later push gets its event back ([`Closed`]), a producer
+//!   waiting for space (on the lock's condvar or through its waker) is
+//!   woken, and the inbox's id is freed at once, whatever producers still
+//!   hold. A push that was already past the closed check may still mark
+//!   the freed id: one spurious change, which a [`CellId`] allows.
+//!
+//! Keys that interleave (an order book's levels, an option chain's
+//! strikes) never meet at the tail, so a tail merge never catches them:
+//! those go through a [`crate::latest_map::LatestMap`].
 
+use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
 use crate::cells::sync::{Arc, Condvar, Mutex, MutexGuard};
 use crate::cells::{CellId, Changes, Mark};
 
-/// What a push into a full inbox does.
-pub enum Overflow<T> {
-    /// It waits until the UI thread drains: a stated bound of `capacity`
-    /// events waiting, plus those the UI thread has taken and not applied.
-    /// The UI thread itself must never push into a full inbox (for example
-    /// from the `apply` of a drain): it would wait for a drain only it can
-    /// run.
-    Block,
-    /// It offers the event to `merge(tail, new)` first, which may fold
-    /// `new` into the newest waiting event and return true (a snapshot page
-    /// replacing the last one, latest-wins). Whatever `merge` leaves in
-    /// `new` goes back to the producer for reuse. When `merge` returns
-    /// false, the push waits as [`Overflow::Block`].
-    Coalesce(fn(tail: &mut T, new: &mut T) -> bool),
+/// How a push folds into the newest waiting event.
+pub enum Merge<T> {
+    /// Never: every event takes a slot of its own.
+    Never,
+    /// Every push first offers its event to `fold(tail, new)`, with `tail`
+    /// the newest event waiting in the producers' buffer (when one waits:
+    /// a drain takes them all). `fold` either folds `new` into `tail` and
+    /// returns true (an update replacing the last update of the same bar,
+    /// latest values winning and flags OR'd; a snapshot page replacing the
+    /// last page), or returns false and leaves both as they were, and the
+    /// event takes a slot. Whatever a fold leaves in `new` goes back to the
+    /// producer for reuse.
+    ///
+    /// `fold` runs under the inbox's lock, which the drain's swap takes
+    /// too: it must be O(1) (see the module doc).
+    Tail(fn(tail: &mut T, new: &mut T) -> bool),
 }
 
 /// The inbox was dropped: the event comes back.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Closed<T>(pub T);
+
+/// Why a [`InboxTx::try_push`] did not land: the event comes back.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TryPushError<T> {
+    /// The inbox is full and the merge refused the event: wait for space
+    /// ([`InboxTx::poll_space`]) and push again.
+    Full(T),
+    /// The inbox was dropped.
+    Closed(T),
+}
 
 /// How much one drain may apply.
 #[derive(Clone, Copy, Debug)]
@@ -104,7 +134,7 @@ impl Budget {
         }
     }
 
-    fn spent(&self, applied: usize) -> bool {
+    pub(crate) fn spent(&self, applied: usize) -> bool {
         applied >= self.events
             || self.until.is_some_and(|deadline| {
                 applied > 0
@@ -156,13 +186,16 @@ struct Queue<T> {
     /// The inbox's bit was set since the last drain.
     marked: bool,
     closed: bool,
+    /// The wakers of async producers waiting for space
+    /// ([`InboxTx::poll_space`]), woken by the next drain or the close.
+    wakers: Vec<Waker>,
 }
 
 struct Shared<T> {
     queue: Mutex<Queue<T>>,
     space: Condvar,
     capacity: usize,
-    overflow: Overflow<T>,
+    merge: Merge<T>,
     /// The window's change set and the inbox's id there, for the
     /// producers' marks. The id's lifetime is the UI end's [`Mark`].
     changes: Changes,
@@ -184,6 +217,9 @@ pub struct Inbox<T> {
     /// The buffer the last drain took; `taken.slots[next..taken.len]` wait.
     taken: Buffer<T>,
     next: usize,
+    /// The waiting producers' wakers a drain took, woken past the lock;
+    /// swapped with the queue's list so neither allocates once grown.
+    woken: Vec<Waker>,
     /// The inbox's bit, freed with this end.
     mark: Mark,
 }
@@ -202,7 +238,7 @@ impl<T: Send> Inbox<T> {
     /// # Panics
     ///
     /// If `capacity` is 0.
-    pub fn new(changes: &Changes, capacity: usize, overflow: Overflow<T>) -> (Self, InboxTx<T>) {
+    pub fn new(changes: &Changes, capacity: usize, merge: Merge<T>) -> (Self, InboxTx<T>) {
         assert!(capacity > 0, "an inbox holds at least one event");
         let mark = changes.register();
         let shared = Arc::new(Shared {
@@ -210,10 +246,11 @@ impl<T: Send> Inbox<T> {
                 fill: Buffer::new(capacity),
                 marked: false,
                 closed: false,
+                wakers: Vec::new(),
             }),
             space: Condvar::new(),
             capacity,
-            overflow,
+            merge,
             changes: changes.clone(),
             id: mark.id(),
         });
@@ -225,6 +262,7 @@ impl<T: Send> Inbox<T> {
             shared,
             taken: Buffer::new(capacity),
             next: 0,
+            woken: Vec::new(),
             mark,
         };
         (inbox, tx)
@@ -274,7 +312,13 @@ impl<T: Send> Inbox<T> {
         Drained { applied, left }
     }
 
-    /// Take the producers' buffer whole, giving them this one (applied).
+    /// Take the producers' buffer whole, giving them this one (applied),
+    /// and wake the producers waiting for space.
+    ///
+    /// The async producers add one check to it, under the lock it holds
+    /// anyway: whether a waker waits (a length load and a branch). Only
+    /// when one does (the buffer was full) does it swap the two waker
+    /// lists (six words) and, past the lock, wake each.
     fn swap(&mut self) {
         self.taken.len = 0;
         self.next = 0;
@@ -282,31 +326,88 @@ impl<T: Send> Inbox<T> {
         let was_full = queue.fill.len == self.shared.capacity;
         std::mem::swap(&mut queue.fill, &mut self.taken);
         queue.marked = false;
+        let wake = !queue.wakers.is_empty();
+        if wake {
+            std::mem::swap(&mut queue.wakers, &mut self.woken);
+        }
         drop(queue);
         if was_full {
             self.shared.space.notify_all();
+        }
+        if wake {
+            for waker in self.woken.drain(..) {
+                waker.wake();
+            }
         }
     }
 }
 
 impl<T> Drop for Inbox<T> {
-    /// Close the inbox, wake the producers waiting on it, then (with the
-    /// fields) free its id.
+    /// Close the inbox, wake the producers waiting on it (blocked or
+    /// async), then (with the fields) free its id.
     fn drop(&mut self) {
-        self.shared.lock().closed = true;
+        let wakers = {
+            let mut queue = self.shared.lock();
+            queue.closed = true;
+            std::mem::take(&mut queue.wakers)
+        };
         self.shared.space.notify_all();
+        for waker in wakers {
+            waker.wake();
+        }
     }
 }
 
 impl<T: Send> InboxTx<T> {
-    /// Push `event`. The payload it displaces from its slot (an event the
-    /// UI thread applied earlier) is dropped here, on this thread. Waits
-    /// while the inbox is full, unless the overflow merge folds the event in.
+    /// Push `event`, first offering it to the merge. The payload it
+    /// displaces from its slot (an event the UI thread applied earlier, or
+    /// what a merge left) is dropped here, on this thread. Waits while the
+    /// inbox is full, unless the merge folds the event in: a stated bound
+    /// of `capacity` events waiting, plus those the UI thread has taken and
+    /// not applied.
     ///
     /// Push from producer threads only: a push from the UI thread into a
-    /// full inbox waits for a drain only that thread can run, for ever.
+    /// full inbox waits for a drain only that thread can run, for ever. An
+    /// async producer uses [`Self::try_push`], which never waits.
     pub fn push(&self, event: T) -> Result<(), Closed<T>> {
-        self.send(event).map(drop)
+        match self.send(event, true) {
+            Ok(_) => Ok(()),
+            Err(TryPushError::Closed(event)) => Err(Closed(event)),
+            Err(TryPushError::Full(_)) => unreachable!("a push that waits is never refused"),
+        }
+    }
+
+    /// Push `event` without waiting: as [`Self::push`], but a full inbox
+    /// whose merge refuses the event gives it back at once
+    /// ([`TryPushError::Full`]). To wait for space without a thread, poll
+    /// [`Self::poll_space`] (in a task, `std::future::poll_fn(|cx|
+    /// tx.poll_space(cx)).await`) and push again.
+    pub fn try_push(&self, event: T) -> Result<(), TryPushError<T>> {
+        self.send(event, false).map(drop)
+    }
+
+    /// Whether a push would find space, registering `cx`'s waker when it
+    /// would not: the next drain wakes it (or the inbox's drop, after which
+    /// this returns `Ready(Err(Closed))`). Ready means a slot was free at
+    /// the call; another producer may take it first, so push with
+    /// [`Self::try_push`] and poll again on `Full`.
+    ///
+    /// A task polling twice before a drain registers once
+    /// ([`Waker::will_wake`]). A waker whose task has gone is woken at the
+    /// next drain, harmlessly. Registering may grow the waiting list (an
+    /// allocation) the first time that many producers wait at once.
+    pub fn poll_space(&self, cx: &mut Context<'_>) -> Poll<Result<(), Closed<()>>> {
+        let mut queue = self.shared.lock();
+        if queue.closed {
+            return Poll::Ready(Err(Closed(())));
+        }
+        if queue.fill.len < self.shared.capacity {
+            return Poll::Ready(Ok(()));
+        }
+        if !queue.wakers.iter().any(|waker| waker.will_wake(cx.waker())) {
+            queue.wakers.push(cx.waker().clone());
+        }
+        Poll::Pending
     }
 
     /// Push an event filled in place: `fill` gets the payload an earlier
@@ -317,36 +418,70 @@ impl<T: Send> InboxTx<T> {
     where
         T: Default,
     {
+        self.fill_and_send(fill, true).map_err(|_| Closed(()))
+    }
+
+    /// [`Self::push_with`] without waiting. On [`TryPushError::Full`] (or
+    /// `Closed`) the filled event stays the producer's spare, so the next
+    /// `*_with` call's `fill` gets it as filled: `try_push_with(|_| {})`
+    /// pushes it again unchanged, and a fill that sets every field it uses
+    /// (as any fill must, since it is otherwise handed an applied event)
+    /// may simply run again.
+    pub fn try_push_with(&mut self, fill: impl FnOnce(&mut T)) -> Result<(), TryPushError<()>>
+    where
+        T: Default,
+    {
+        self.fill_and_send(fill, false)
+    }
+
+    fn fill_and_send(
+        &mut self,
+        fill: impl FnOnce(&mut T),
+        wait: bool,
+    ) -> Result<(), TryPushError<()>>
+    where
+        T: Default,
+    {
         let mut event = self.spare.take().unwrap_or_default();
         fill(&mut event);
-        match self.send(event) {
+        match self.send(event, wait) {
             Ok(spare) => {
                 self.spare = spare;
                 Ok(())
             }
-            Err(Closed(event)) => {
+            Err(TryPushError::Full(event)) => {
                 self.spare = Some(event);
-                Err(Closed(()))
+                Err(TryPushError::Full(()))
+            }
+            Err(TryPushError::Closed(event)) => {
+                self.spare = Some(event);
+                Err(TryPushError::Closed(()))
             }
         }
     }
 
-    /// Push `event`; returns the payload it displaced.
-    fn send(&self, mut event: T) -> Result<Option<T>, Closed<T>> {
+    /// Push `event`, offering it to the merge first; returns the payload
+    /// it displaced. A full inbox waits for a drain when `wait`, and is
+    /// refused otherwise.
+    fn send(&self, mut event: T, wait: bool) -> Result<Option<T>, TryPushError<T>> {
         let shared = &*self.shared;
         let mut queue = shared.lock();
         let displaced = loop {
             if queue.closed {
-                return Err(Closed(event));
+                return Err(TryPushError::Closed(event));
+            }
+            // After a wait the tail may be a newer event: offered again.
+            if let Merge::Tail(fold) = shared.merge
+                && let Some(tail) = queue.fill.len.checked_sub(1)
+                && fold(&mut queue.fill.slots[tail], &mut event)
+            {
+                break Some(event);
             }
             if queue.fill.len < shared.capacity {
                 break queue.fill.put(event);
             }
-            if let Overflow::Coalesce(merge) = shared.overflow {
-                let tail = queue.fill.len - 1;
-                if merge(&mut queue.fill.slots[tail], &mut event) {
-                    break Some(event);
-                }
+            if !wait {
+                return Err(TryPushError::Full(event));
             }
             queue = shared
                 .space
@@ -417,10 +552,245 @@ mod tests {
         (seen, drained)
     }
 
+    /// A chart feed's event (ADR-054 D6), the shape the merge policy is
+    /// written for.
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    enum Kind {
+        #[default]
+        Update,
+        Final,
+        Revise,
+        Boundary,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    struct Bar {
+        kind: Kind,
+        /// The bar's key (its `open_ns`).
+        key: i64,
+        close: f64,
+        volume: f64,
+        hits: u64,
+        event_flags: u32,
+    }
+
+    impl Bar {
+        const fn update(key: i64, close: f64, hits: u64, event_flags: u32) -> Self {
+            Self {
+                kind: Kind::Update,
+                key,
+                close,
+                volume: close * 2.0,
+                hits,
+                event_flags,
+            }
+        }
+
+        const fn of(kind: Kind, key: i64) -> Self {
+            Self {
+                kind,
+                ..Self::update(key, 1.0, 0, 0)
+            }
+        }
+    }
+
+    /// The chart's policy: an update of bar k folds into a waiting update
+    /// of bar k, its values winning and `hits` and `event_flags` OR'd;
+    /// never across a `Final`, `Revise` or `Boundary`, nor another key.
+    /// O(1): a copy and two ORs.
+    fn merge_bar(tail: &mut Bar, new: &mut Bar) -> bool {
+        if tail.kind != Kind::Update || new.kind != Kind::Update || tail.key != new.key {
+            return false;
+        }
+        let (hits, event_flags) = (tail.hits | new.hits, tail.event_flags | new.event_flags);
+        std::mem::swap(tail, new);
+        tail.hits = hits;
+        tail.event_flags = event_flags;
+        true
+    }
+
+    /// Every push offers the merge, long before the inbox is full: two
+    /// updates of one bar arrive as one, latest values and OR'd flags.
+    /// Each refusal keeps both events, in order.
+    #[test]
+    fn every_push_merges_an_update_into_the_waiting_update_of_its_bar() {
+        let (changes, wakes) = counted();
+        let (mut inbox, tx) = Inbox::new(&changes, 64, Merge::Tail(merge_bar));
+        tx.push(Bar::update(7, 10.0, 0b01, 0b001)).unwrap();
+        tx.push(Bar::update(7, 11.0, 0b10, 0b100)).unwrap();
+        tx.push(Bar::update(7, 12.0, 0, 0b010)).unwrap();
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        let (seen, _) = drain_all(&mut inbox, Budget::UNLIMITED);
+        assert_eq!(
+            seen,
+            [Bar {
+                hits: 0b11,
+                event_flags: 0b111,
+                ..Bar::update(7, 12.0, 0, 0)
+            }],
+            "one event: the latest values, the flags OR'd"
+        );
+        // Refused: another key, and a Final, Revise or Boundary on either
+        // side, of the same key.
+        let mut refusals = vec![(Bar::update(7, 1.0, 1, 1), Bar::update(8, 2.0, 2, 2))];
+        for kind in [Kind::Final, Kind::Revise, Kind::Boundary] {
+            refusals.push((Bar::update(7, 1.0, 1, 1), Bar::of(kind, 7)));
+            refusals.push((Bar::of(kind, 7), Bar::update(7, 1.0, 1, 1)));
+        }
+        for (tail, new) in refusals {
+            tx.push(tail).unwrap();
+            tx.push(new).unwrap();
+            let (seen, _) = drain_all(&mut inbox, Budget::UNLIMITED);
+            assert_eq!(seen, [tail, new], "refused: both kept, in order");
+        }
+        // Never across: an update after a Final does not reach the update
+        // before it, and a merge folds into the tail only.
+        for kind in [Kind::Final, Kind::Revise, Kind::Boundary] {
+            let events = [
+                Bar::update(7, 1.0, 1, 0),
+                Bar::of(kind, 7),
+                Bar::update(7, 2.0, 2, 0),
+            ];
+            for event in events {
+                tx.push(event).unwrap();
+            }
+            let (seen, _) = drain_all(&mut inbox, Budget::UNLIMITED);
+            assert_eq!(seen, events, "nothing merges across a {kind:?}");
+        }
+        for event in [
+            Bar::update(1, 1.0, 0, 0),
+            Bar::update(2, 2.0, 0, 0),
+            Bar::update(2, 3.0, 0, 0),
+            Bar::update(1, 4.0, 0, 0),
+        ] {
+            tx.push(event).unwrap();
+        }
+        let (seen, _) = drain_all(&mut inbox, Budget::UNLIMITED);
+        assert_eq!(
+            seen,
+            [
+                Bar::update(1, 1.0, 0, 0),
+                Bar::update(2, 3.0, 0, 0),
+                Bar::update(1, 4.0, 0, 0)
+            ],
+            "the tail only: order is kept"
+        );
+        // A drain takes every waiting event: the next push has no tail.
+        tx.push(Bar::update(7, 1.0, 0, 0)).unwrap();
+        drain_all(&mut inbox, Budget::UNLIMITED);
+        tx.push(Bar::update(7, 2.0, 0, 0)).unwrap();
+        let (seen, _) = drain_all(&mut inbox, Budget::UNLIMITED);
+        assert_eq!(seen, [Bar::update(7, 2.0, 0, 0)]);
+    }
+
+    /// Counts its wakes.
+    #[derive(Default)]
+    struct CountWakes(AtomicUsize);
+
+    impl std::task::Wake for CountWakes {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn count_wakes() -> (std::sync::Arc<CountWakes>, Waker) {
+        let count = std::sync::Arc::new(CountWakes::default());
+        let waker = Waker::from(std::sync::Arc::clone(&count));
+        (count, waker)
+    }
+
+    /// A non-blocking push into a full inbox comes back `Full` (a merge
+    /// still takes what it can); the waiting producer's waker is woken by
+    /// the next drain, once, and by the inbox's drop.
+    #[test]
+    fn try_push_refuses_when_full_and_a_drain_wakes_the_waiting_producer() {
+        let (changes, _) = counted();
+        let (mut inbox, tx) = Inbox::new(&changes, 2, Merge::Tail(merge_bar));
+        tx.try_push(Bar::update(1, 1.0, 0, 0)).unwrap();
+        tx.try_push(Bar::update(2, 1.0, 0, 0)).unwrap();
+        let refused = Bar::update(3, 1.0, 0, 0);
+        assert_eq!(tx.try_push(refused), Err(TryPushError::Full(refused)));
+        tx.try_push(Bar::update(2, 2.0, 0, 0))
+            .expect("full, but the merge takes it");
+        let (count, waker) = count_wakes();
+        let mut cx = Context::from_waker(&waker);
+        assert_eq!(tx.poll_space(&mut cx), Poll::Pending);
+        assert_eq!(tx.poll_space(&mut cx), Poll::Pending, "registered once");
+        assert_eq!(count.0.load(Ordering::Relaxed), 0);
+        let (seen, _) = drain_all(&mut inbox, Budget::UNLIMITED);
+        assert_eq!(seen, [Bar::update(1, 1.0, 0, 0), Bar::update(2, 2.0, 0, 0)]);
+        assert_eq!(count.0.load(Ordering::Relaxed), 1, "the drain woke it once");
+        assert_eq!(tx.poll_space(&mut cx), Poll::Ready(Ok(())));
+        tx.try_push(refused).unwrap();
+        let (seen, _) = drain_all(&mut inbox, Budget::UNLIMITED);
+        assert_eq!(seen, [refused]);
+        // A drain with no producer waiting wakes nobody.
+        drain_all(&mut inbox, Budget::UNLIMITED);
+        assert_eq!(count.0.load(Ordering::Relaxed), 1);
+        // The drop wakes a waiting producer, which then sees it closed.
+        tx.try_push(Bar::update(1, 1.0, 0, 0)).unwrap();
+        tx.try_push(Bar::update(2, 1.0, 0, 0)).unwrap();
+        assert_eq!(tx.poll_space(&mut cx), Poll::Pending);
+        drop(inbox);
+        assert_eq!(count.0.load(Ordering::Relaxed), 2, "the drop woke it");
+        assert_eq!(tx.poll_space(&mut cx), Poll::Ready(Err(Closed(()))));
+        assert_eq!(tx.try_push(refused), Err(TryPushError::Closed(refused)));
+    }
+
+    /// Two async producers waiting at once are both woken.
+    #[test]
+    fn a_drain_wakes_every_waiting_producer() {
+        let (changes, _) = counted();
+        let (mut inbox, tx) = Inbox::new(&changes, 1, Merge::Never);
+        let second = tx.clone();
+        tx.try_push(1_u32).unwrap();
+        let (a, a_waker) = count_wakes();
+        let (b, b_waker) = count_wakes();
+        assert_eq!(tx.try_push(2), Err(TryPushError::Full(2)));
+        assert_eq!(second.try_push(3), Err(TryPushError::Full(3)));
+        assert!(
+            tx.poll_space(&mut Context::from_waker(&a_waker))
+                .is_pending()
+        );
+        assert!(
+            second
+                .poll_space(&mut Context::from_waker(&b_waker))
+                .is_pending()
+        );
+        drain_all(&mut inbox, Budget::UNLIMITED);
+        assert_eq!(
+            (a.0.load(Ordering::Relaxed), b.0.load(Ordering::Relaxed)),
+            (1, 1)
+        );
+    }
+
+    /// A refused `try_push_with` keeps the filled event as the spare: an
+    /// empty fill pushes it again unchanged.
+    #[test]
+    fn a_refused_try_push_with_keeps_its_event_for_the_retry() {
+        let (changes, _) = counted();
+        let (mut inbox, mut tx) = Inbox::new(&changes, 1, Merge::Never);
+        let fill = |k: u32| {
+            move |page: &mut Vec<u32>| {
+                page.clear();
+                page.extend([k, k + 1]);
+            }
+        };
+        tx.try_push_with(fill(1)).unwrap();
+        assert_eq!(tx.try_push_with(fill(5)), Err(TryPushError::Full(())));
+        let mut seen = Vec::new();
+        inbox.drain(Budget::UNLIMITED, |page| seen.push(page.clone()));
+        tx.try_push_with(|_| {}).unwrap();
+        inbox.drain(Budget::UNLIMITED, |page| seen.push(page.clone()));
+        assert_eq!(seen, [vec![1, 2], vec![5, 6]]);
+        drop(inbox);
+        assert_eq!(tx.try_push_with(fill(9)), Err(TryPushError::Closed(())));
+    }
+
     #[test]
     fn a_burst_wakes_once_and_drains_whole_in_order() {
         let (changes, wakes) = counted();
-        let (mut inbox, tx) = Inbox::new(&changes, 64, Overflow::Block);
+        let (mut inbox, tx) = Inbox::new(&changes, 64, Merge::Never);
         for k in 0..50 {
             tx.push(k).unwrap();
         }
@@ -447,7 +817,7 @@ mod tests {
     #[test]
     fn the_budget_leaves_the_rest_first_in_line_and_marks_again() {
         let (changes, _) = counted();
-        let (mut inbox, tx) = Inbox::new(&changes, 64, Overflow::Block);
+        let (mut inbox, tx) = Inbox::new(&changes, 64, Merge::Never);
         for k in 0..10 {
             tx.push(k).unwrap();
         }
@@ -496,7 +866,7 @@ mod tests {
     }
 
     #[test]
-    fn a_full_inbox_coalesces_when_the_merge_takes_the_event() {
+    fn pages_merge_and_a_refused_push_into_a_full_inbox_waits() {
         #[derive(Clone, Copy, Debug, PartialEq)]
         enum Feed {
             Tick(u32),
@@ -511,14 +881,15 @@ mod tests {
             _ => false,
         };
         let (changes, _) = counted();
-        let (mut inbox, tx) = Inbox::new(&changes, 2, Overflow::Coalesce(merge));
+        let (mut inbox, tx) = Inbox::new(&changes, 2, Merge::Tail(merge));
         tx.push(Feed::Tick(1)).unwrap();
         tx.push(Feed::Page(1)).unwrap();
         tx.push(Feed::Page(2)).unwrap();
         tx.push(Feed::Page(3)).unwrap();
         let (seen, _) = drain_all(&mut inbox, Budget::UNLIMITED);
         assert_eq!(seen, [Feed::Tick(1), Feed::Page(3)]);
-        // When the merge declines, the push waits for a drain.
+        // When the merge refuses and the inbox is full, the push waits for
+        // a drain.
         tx.push(Feed::Tick(4)).unwrap();
         tx.push(Feed::Tick(5)).unwrap();
         let producer = std::thread::spawn(move || tx.push(Feed::Page(6)));
@@ -532,13 +903,13 @@ mod tests {
         assert_eq!(producer.join().unwrap(), Ok(()));
     }
 
-    /// The overflow rule's proof: a producer far faster than the drains
+    /// The full rule's proof: a producer far faster than the drains
     /// loses nothing and reorders nothing; it waits.
     #[test]
     fn a_full_inbox_blocks_and_drops_nothing() {
         const EVENTS: u32 = 3 * 16;
         let (changes, _) = counted();
-        let (mut inbox, tx) = Inbox::new(&changes, 16, Overflow::Block);
+        let (mut inbox, tx) = Inbox::new(&changes, 16, Merge::Never);
         let producer =
             std::thread::spawn(move || (0..EVENTS).take_while(|&k| tx.push(k).is_ok()).count());
         // The producer fills the inbox and waits long before the first drain.
@@ -579,7 +950,7 @@ mod tests {
     fn two_producers_keep_their_own_order_and_lose_nothing() {
         const EACH: u32 = 2_000;
         let (changes, _) = counted();
-        let (mut inbox, tx) = Inbox::new(&changes, 8, Overflow::Block);
+        let (mut inbox, tx) = Inbox::new(&changes, 8, Merge::Never);
         let producers: Vec<_> = (0..2_u32)
             .map(|who| {
                 let tx = tx.clone();
@@ -605,7 +976,7 @@ mod tests {
     #[test]
     fn a_dropped_inbox_hands_the_event_back_and_frees_a_waiting_producer() {
         let (changes, _) = counted();
-        let (inbox, tx) = Inbox::new(&changes, 1, Overflow::Block);
+        let (inbox, tx) = Inbox::new(&changes, 1, Merge::Never);
         tx.push(1).unwrap();
         let waiting = std::thread::spawn(move || tx.push(2));
         std::thread::sleep(Duration::from_millis(20));
@@ -619,7 +990,7 @@ mod tests {
     #[test]
     fn a_dropped_inbox_frees_its_id_while_a_producer_holds_on() {
         let (changes, _) = counted();
-        let (inbox, tx) = Inbox::new(&changes, 4, Overflow::Block);
+        let (inbox, tx) = Inbox::new(&changes, 4, Merge::Never);
         let id = inbox.id();
         tx.push(1_u32).unwrap();
         drop(inbox);
@@ -628,14 +999,14 @@ mod tests {
         assert!(seen.is_empty(), "the freed id's mark is cleared");
         assert_eq!(tx.push(2), Err(Closed(2)));
         assert!(!changes.is_changed(), "a closed push marks nothing");
-        let (again, _again_tx) = Inbox::<u32>::new(&changes, 4, Overflow::Block);
+        let (again, _again_tx) = Inbox::<u32>::new(&changes, 4, Merge::Never);
         assert_eq!(again.id(), id, "the id is free at once");
     }
 
     #[test]
     fn push_with_refills_the_payloads_the_ui_thread_applied() {
         let (changes, _) = counted();
-        let (mut inbox, mut tx) = Inbox::new(&changes, 4, Overflow::Block);
+        let (mut inbox, mut tx) = Inbox::new(&changes, 4, Merge::Never);
         let mut buffers = std::collections::HashSet::new();
         for round in 0..20_u32 {
             for k in 0..4 {

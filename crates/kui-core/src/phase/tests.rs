@@ -5,7 +5,8 @@ use kui_records::DeltaCapacity;
 use super::lane::Lane;
 use super::*;
 use crate::cells::{Latest, LatestTx, Local};
-use crate::inbox::{Closed, InboxTx, Overflow};
+use crate::inbox::{Closed, InboxTx, Merge};
+use crate::latest_map::LatestMap;
 
 crate::state! {
     /// The cells the probes read: locals, and one-window `Latest`s.
@@ -488,7 +489,7 @@ fn a_cell_count_off_the_word_size_keeps_cells_and_locals_apart() {
             .all(|(cell, _)| cell.id().index() != local as usize)
     );
     assert!(local as usize >= changes.capacity());
-    let (inbox, _tx) = Inbox::<u64>::new(&changes, 8, Overflow::Block);
+    let (inbox, _tx) = Inbox::<u64>::new(&changes, 8, Merge::Never);
     phases.lease().own_inbox(inbox, st, |_, _, _| {});
 }
 
@@ -498,8 +499,8 @@ fn a_cell_count_off_the_word_size_keeps_cells_and_locals_apart() {
 fn an_inbox_class_gathers_its_ingests_and_a_repeated_mark() {
     let mut w = Window::new(config(), 2, 0);
     let st = w.st;
-    let (a, a_tx) = Inbox::new(w.phases.changes(), 8, Overflow::Block);
-    let (b, b_tx) = Inbox::new(w.phases.changes(), 8, Overflow::Block);
+    let (a, a_tx) = Inbox::new(w.phases.changes(), 8, Merge::Never);
+    let (b, b_tx) = Inbox::new(w.phases.changes(), 8, Merge::Never);
     let mut lease = w.phases.lease();
     lease.own_inbox(
         a,
@@ -548,7 +549,7 @@ fn a_burst_on_one_local_walks_its_readers_once() {
         0,
     );
     let st = w.st;
-    let (inbox, tx) = Inbox::new(w.phases.changes(), 256, Overflow::Block);
+    let (inbox, tx) = Inbox::new(w.phases.changes(), 256, Merge::Never);
     w.phases
         .lease()
         .own_inbox(inbox, st, |cells, marks, event: &mut (usize, u64)| {
@@ -588,7 +589,7 @@ fn a_starved_inbox_keeps_its_class() {
     let st = w.st;
     let mut txs = Vec::new();
     for k in 0..2 {
-        let (inbox, tx) = Inbox::new(w.phases.changes(), 8, Overflow::Block);
+        let (inbox, tx) = Inbox::new(w.phases.changes(), 8, Merge::Never);
         let apply: fn(&mut Cells, &mut Marks, &mut u64) = if k == 0 {
             |cells, marks, event| {
                 cells.locals[0].set(marks, *event);
@@ -695,7 +696,7 @@ fn an_owned_inbox_is_ingested_within_the_budget() {
         0,
     );
     let st = w.st;
-    let (inbox, tx) = Inbox::new(w.phases.changes(), 8, Overflow::Block);
+    let (inbox, tx) = Inbox::new(w.phases.changes(), 8, Merge::Never);
     w.phases
         .lease()
         .own_inbox(inbox, st, |cells, marks, event: &mut u64| {
@@ -718,6 +719,53 @@ fn an_owned_inbox_is_ingested_within_the_budget() {
     w.frame();
     assert_eq!(w.body(reader).saw(PAINT), [5]);
     assert_eq!(w.phases.pending_class(), DemandClass::None);
+}
+
+/// A latest map a state owns is drained by the frame's ingest into the
+/// state, its dirty keys only and each with its latest value, within the
+/// window's budget, sharing it with the inboxes; removing the state
+/// closes it.
+#[test]
+fn an_owned_latest_map_is_ingested_within_the_budget() {
+    let mut w = Window::new(
+        Config {
+            ingest: Budget::events(2),
+            ..config()
+        },
+        2,
+        0,
+    );
+    let st = w.st;
+    let (map, tx) = LatestMap::<u8, u64>::new(w.phases.changes(), 2, 0);
+    w.phases
+        .lease()
+        .own_latest_map(map, st, |cells, marks, key, value| {
+            cells.locals[usize::from(key)].set(marks, value);
+        });
+    let (inbox, inbox_tx) = Inbox::new(w.phases.changes(), 8, Merge::Never);
+    w.phases
+        .lease()
+        .own_inbox(inbox, st, |cells, marks, event: &mut u64| {
+            cells.locals[0].set(marks, *event);
+        });
+    let reader = w.probe(Probe::reading(st, PAINT, &[Src::L(0), Src::L(1)]));
+    let runs = w.runs(reader)[PAINT as usize];
+    tx.set(0, 5).unwrap();
+    tx.set(1, 6).unwrap();
+    tx.set(0, 7).unwrap();
+    w.frame();
+    assert_eq!(w.body(reader).saw(PAINT), [7, 6], "latest wins, both keys");
+    assert_eq!(w.runs(reader)[PAINT as usize], runs + 1);
+    // The map and the inbox share the budget of 2.
+    tx.set(1, 8).unwrap();
+    inbox_tx.push(9).unwrap();
+    inbox_tx.push(10).unwrap();
+    w.frame();
+    w.frame();
+    assert_eq!(w.body(reader).saw(PAINT), [10, 8]);
+    assert!(!w.phases.wants_frame());
+    assert!(w.phases.lease().remove_state(st));
+    assert_eq!(tx.set(0, 1), Err(Closed(1)), "closed with its state");
 }
 
 /// Slot reuse through two windows' phases: a cell made for two windows, read in
@@ -804,8 +852,8 @@ fn removing_a_state_closes_its_inboxes_and_frees_their_ids() {
     let mut w = Window::new(config(), 1, 0);
     let st = w.st;
     let changes = w.phases.changes().clone();
-    let (kept, kept_tx) = Inbox::new(&changes, 8, Overflow::Block);
-    let (owned, owned_tx) = Inbox::new(&changes, 8, Overflow::Block);
+    let (kept, kept_tx) = Inbox::new(&changes, 8, Merge::Never);
+    let (owned, owned_tx) = Inbox::new(&changes, 8, Merge::Never);
     let freed = owned.id();
     let mut lease = w.phases.lease();
     let gone = lease.insert_state(|cx| Cells {
@@ -834,7 +882,7 @@ fn removing_a_state_closes_its_inboxes_and_frees_their_ids() {
     assert_eq!(w.body(cell_reader).saw(PAINT), [5]);
     assert_eq!(w.body(reader).saw(PAINT), [7]);
     // A new inbox takes the empty slot.
-    let (again, again_tx) = Inbox::new(&changes, 8, Overflow::Block);
+    let (again, again_tx) = Inbox::new(&changes, 8, Merge::Never);
     w.phases.lease().own_inbox(again, st, set_event);
     again_tx.push((0, 9)).unwrap();
     w.frame();
@@ -864,7 +912,7 @@ impl Drop for Feeder {
 #[test]
 fn a_removed_states_inboxes_close_before_it_drops() {
     let mut w = Window::new(config(), 0, 0);
-    let (inbox, tx) = Inbox::new(w.phases.changes(), 8, Overflow::Block);
+    let (inbox, tx) = Inbox::new(w.phases.changes(), 8, Merge::Never);
     let pushed = std::sync::Arc::default();
     let mut lease = w.phases.lease();
     let feeder = lease.insert_state(|_| Feeder {
@@ -881,7 +929,7 @@ fn a_removed_states_inboxes_close_before_it_drops() {
 #[should_panic(expected = "which was removed")]
 fn an_inbox_for_a_removed_state_is_refused() {
     let mut w = Window::new(config(), 0, 0);
-    let (inbox, _tx) = Inbox::<u64>::new(w.phases.changes(), 8, Overflow::Block);
+    let (inbox, _tx) = Inbox::<u64>::new(w.phases.changes(), 8, Merge::Never);
     let mut lease = w.phases.lease();
     let gone = lease.insert_state(|_| ());
     assert!(lease.remove_state(gone));
@@ -906,7 +954,7 @@ fn inboxes_the_budget_cannot_all_serve_take_turns() {
     let changes = w.phases.changes().clone();
     let txs: Vec<InboxTx<(usize, u64)>> = (0..3)
         .map(|_| {
-            let (inbox, tx) = Inbox::new(&changes, 8, Overflow::Block);
+            let (inbox, tx) = Inbox::new(&changes, 8, Merge::Never);
             w.phases.lease().own_inbox(inbox, st, set_event);
             tx
         })
