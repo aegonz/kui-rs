@@ -91,26 +91,30 @@ fn a_window_built_on_one_thread_shapes_on_the_thread_of_its_frames() {
         let mut phases = window(styles);
         let mut keys = Vec::new();
         phases.prewarm_glyphs(2.0, &mut keys);
-        // The app's setup may register a style of its own, and a glyph
-        // cache may raster the prewarmed keys with the engine's faces.
+        // The app's setup may register a style of its own, and a raster
+        // thread rasters the prewarmed keys with the library's faces.
         let engine = phases.text_mut().unwrap();
         let _ = engine.style(&TextStyle::default().italic());
-        let fonts = engine.raster_fonts();
-        assert!(keys.iter().all(|&key| fonts.for_key(key).is_some()));
-        // The last style's `~`.
+        let mut faces = library().raster_faces();
+        assert!(keys.iter().all(|&key| faces.font(key).is_ok()));
+        // The last style's `…` in its last bin.
         let key = *keys.last().expect("keys");
         let mut image = RasterImage::new();
-        assert!(GlyphRasterizer::new().rasterize_key(
-            fonts.for_key(key).expect("the key's face"),
-            key,
-            &mut image
-        ));
+        let drew = faces.rasterize(key, &mut GlyphRasterizer::new(), &mut image);
+        assert_eq!(drew, Ok(true), "the key's face draws it");
         phases.release_text();
         (phases, keys)
     })
     .join()
     .expect("the window builds");
-    assert!(keys.len() > PRINTABLE_ASCII.len(), "{} keys", keys.len());
+    // Three styles of one face (two sizes, and bold): each printable ASCII
+    // character and the ellipsis, in four bins.
+    assert_eq!(
+        keys.len(),
+        3 * 4 * (PRINTABLE_ASCII.len() + 1),
+        "{} keys",
+        keys.len()
+    );
     let shaped = phases
         .text_mut()
         .unwrap()

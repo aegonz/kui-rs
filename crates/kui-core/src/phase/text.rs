@@ -167,10 +167,10 @@ impl Phases {
         self.text.as_ref().map(|text| &text.prewarm)
     }
 
-    /// Append to `out` the glyph keys of the printable ASCII characters in
-    /// each declared style at `scale`, each key once
-    /// ([`TextEngine::prewarm_glyphs`]): what a glyph cache rasters before
-    /// the first frame. Start-up work: on the thread that makes the window
+    /// Append to `out` the glyph keys of the printable ASCII characters
+    /// and the ellipsis in each declared style at `scale`, in each x
+    /// subpixel bin, each key once ([`TextEngine::prewarm_glyphs`]): what a
+    /// glyph cache rasters before the first frame. Start-up work: on the thread that makes the window
     /// before [`Self::release_text`], or on the thread that runs the
     /// frames off a frame. A window with no text, or no style declared,
     /// appends nothing.

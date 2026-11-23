@@ -4,7 +4,7 @@
 use cosmic_text::LayoutGlyph;
 
 use crate::TextBuffer;
-use crate::glyph_key::GlyphKey;
+use crate::glyph_key::{GlyphKey, NO_FACE};
 use crate::style::TextOverflow;
 use crate::style::TextStyle;
 use kui_types::Size;
@@ -56,7 +56,9 @@ pub(crate) fn cluster_count(glyphs: &[LayoutGlyph]) -> usize {
 /// Shaped glyph metadata whose physical placement is resolved at render time.
 #[derive(Debug, Clone)]
 pub struct PositionedGlyph {
-    /// Glyph metadata from text shaping.
+    /// Glyph metadata from text shaping. Its `metadata` word, which this
+    /// crate never sets on a span, holds the face's index in the library's
+    /// face table instead ([`Self::face`]): a glyph keeps its size.
     glyph: LayoutGlyph,
 }
 
@@ -69,10 +71,27 @@ impl PositionedGlyph {
     /// accumulates exactly across clusters; rounding happens only when
     /// [`Self::locate`] resolves the final pixel position + subpixel
     /// bin, identical to untracked glyphs.
+    /// Its face index is [`NO_FACE`] until the engine that shaped it sets
+    /// it ([`Self::set_face`]).
     pub(crate) fn from_layout_glyph_tracked(glyph: &LayoutGlyph, x_offset: f32) -> Self {
         let mut glyph = glyph.clone();
         glyph.x += x_offset;
+        glyph.metadata = usize::from(NO_FACE);
         Self { glyph }
+    }
+
+    /// The face's index in its library's face table: [`NO_FACE`] for a
+    /// glyph no engine shaped.
+    #[inline]
+    pub(crate) const fn face(&self) -> u16 {
+        // Only `set_face` and `from_layout_glyph_tracked` write it.
+        self.glyph.metadata as u16
+    }
+
+    /// Set the face's index in its library's face table.
+    #[inline]
+    pub(crate) const fn set_face(&mut self, face: u16) {
+        self.glyph.metadata = face as usize;
     }
 
     /// The glyph as cosmic-text laid it out, letter spacing applied.
@@ -84,14 +103,17 @@ impl PositionedGlyph {
     /// The glyph's key and its whole-pixel position (x, then the baseline
     /// y) relative to the text's top-left, for the run whose baseline is
     /// `line_y`, from the shape alone: the key and position cosmic-text
-    /// gives the glyph for a run origin of `(0, line_y)`.
-    /// [`GlyphRun::located`] is the public form: it pairs each glyph with
-    /// its own run's baseline.
+    /// gives the glyph for a run origin of `(0, line_y)`, its face named
+    /// by its index under `tag`. [`GlyphRun::located`] is the public form:
+    /// it pairs each glyph with its own run's baseline and tag.
     #[inline]
     #[must_use]
-    pub(crate) fn locate(&self, line_y: f32) -> (GlyphKey, [i32; 2]) {
+    pub(crate) fn locate(&self, line_y: f32, tag: u32) -> (GlyphKey, [i32; 2]) {
         let physical = self.glyph.physical((0.0, line_y), 1.0);
-        (GlyphKey::new(physical.cache_key), [physical.x, physical.y])
+        (
+            GlyphKey::of(tag, self.face(), &physical.cache_key),
+            [physical.x, physical.y],
+        )
     }
 
     /// Convert this shaped glyph into a physical glyph for a final run origin.
@@ -126,6 +148,9 @@ pub struct GlyphRun {
     pub(crate) glyphs: Vec<PositionedGlyph>,
     /// Line Y position (baseline offset from top).
     pub(crate) line_y: f32,
+    /// The tag of the library whose face table the glyphs' face indices
+    /// are in: 0 until the engine that shaped it sets it.
+    pub(crate) tag: u32,
 }
 
 impl GlyphRun {
@@ -144,7 +169,8 @@ impl GlyphRun {
 
     /// Each glyph's key and whole-pixel position (x, then the baseline y)
     /// relative to the text's top-left, in emission order, from the shape
-    /// alone.
+    /// alone. A key packs the shape's own fields with no lookup: the face
+    /// index and tag were set when the engine shaped it.
     ///
     /// Drawn at a whole-pixel origin, a glyph is at its position plus the
     /// origin with the same key, so a label keeps its keys wherever it is
@@ -168,7 +194,9 @@ impl GlyphRun {
     /// ```
     #[inline]
     pub fn located(&self) -> impl ExactSizeIterator<Item = (GlyphKey, [i32; 2])> + '_ {
-        self.glyphs.iter().map(|glyph| glyph.locate(self.line_y))
+        self.glyphs
+            .iter()
+            .map(|glyph| glyph.locate(self.line_y, self.tag))
     }
 }
 
@@ -272,6 +300,7 @@ impl ShapedText {
             glyph_runs.push(GlyphRun {
                 glyphs,
                 line_y: run.line_y,
+                tag: 0,
             });
         }
 
@@ -719,6 +748,7 @@ mod tests {
             glyph_runs: vec![GlyphRun {
                 glyphs: vec![],
                 line_y: 14.0,
+                tag: 0,
             }],
             size: Size::new(0.0, 20.0),
             first_baseline: None,
@@ -743,6 +773,7 @@ mod tests {
             glyph_runs: vec![GlyphRun {
                 glyphs: vec![PositionedGlyph::from_layout_glyph_tracked(glyph, 0.0)],
                 line_y: 14.0,
+                tag: 0,
             }],
             size: Size::new(10.0, 20.0),
             first_baseline: None,

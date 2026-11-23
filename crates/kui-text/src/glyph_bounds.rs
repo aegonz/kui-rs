@@ -19,7 +19,7 @@
 
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
-use crate::raster::{FaceKey, GlyphRasterizer, RasterFont};
+use crate::raster::{GlyphRasterizer, RasterFont};
 use crate::{GlyphKey, ShapedText};
 
 /// The glyph keys an engine's [`GlyphBounds`] holds before it starts
@@ -65,15 +65,15 @@ impl GlyphBounds {
 
     /// The ink box of `shaped`'s displayed glyphs ([`ShapedText::ink`]),
     /// measuring each key the map does not hold against its face in
-    /// `faces` (sorted by key, as the engine keeps them). A glyph whose
-    /// face is not there draws nothing: a raster thread finds no face for
-    /// it either.
+    /// `faces` (sorted by face index, as the engine keeps them). A glyph
+    /// whose face is not there draws nothing: a raster thread finds no face
+    /// for it either.
     ///
     /// Keys the map holds cost one hash lookup each and no allocation.
     pub(crate) fn ink_of(
         &mut self,
         shaped: &ShapedText,
-        faces: &[(FaceKey, RasterFont)],
+        faces: &[(u16, RasterFont)],
     ) -> Option<[i32; 4]> {
         let mut ink: Option<[i32; 4]> = None;
         for run in shaped.displayed_runs() {
@@ -100,9 +100,9 @@ impl GlyphBounds {
     /// Measure `key` and keep its box, clearing the map first when it is
     /// full.
     #[cold]
-    fn measure(&mut self, key: GlyphKey, faces: &[(FaceKey, RasterFont)]) -> Option<[i32; 4]> {
+    fn measure(&mut self, key: GlyphKey, faces: &[(u16, RasterFont)]) -> Option<[i32; 4]> {
         let measured = faces
-            .binary_search_by_key(&key.face(), |(face, _)| *face)
+            .binary_search_by_key(&key.face_index(), |(face, _)| *face)
             .ok()
             .and_then(|at| self.rasterizer.ink_box(&faces[at].1, key));
         if self.boxes.len() >= self.capacity {
@@ -142,6 +142,22 @@ mod tests {
     use crate::library::tests::{PLEX, PLEX_ITALIC, TUFFY, bundled};
     use crate::raster::RasterImage;
     use crate::{FontLibrary, FontWeight, TextEngine, TextOverflow, TextStyle};
+
+    /// The faces an engine holds, found by key as the engine finds them.
+    struct Fonts(Vec<(u16, RasterFont)>);
+
+    impl Fonts {
+        fn of(engine: &TextEngine) -> Self {
+            Self(engine.held_faces().to_vec())
+        }
+
+        fn for_key(&self, key: GlyphKey) -> Option<&RasterFont> {
+            self.0
+                .binary_search_by_key(&key.face_index(), |(face, _)| *face)
+                .ok()
+                .map(|at| &self.0[at].1)
+        }
+    }
 
     /// Counts this thread's allocations, so a lookup can be held to none.
     /// It is here rather than in `tests/alloc.rs` because [`GlyphBounds`]
@@ -258,21 +274,20 @@ mod tests {
                     let style = style.font_size(size);
                     for text in texts {
                         let shaped = engine.shape_style(text, &style, None, scale).clone();
-                        let fonts = engine.raster_fonts();
                         for run in shaped.glyph_runs() {
                             for (key, _) in run.located() {
-                                let (mut unhinted, mut pixel) = (key.cache_key(), key.cache_key());
-                                unhinted.flags |= CacheKeyFlags::DISABLE_HINTING;
-                                pixel.flags |= CacheKeyFlags::PIXEL_FONT;
-                                for key in [key, GlyphKey::new(unhinted), GlyphKey::new(pixel)] {
+                                let unhinted =
+                                    key.with_flags(key.flags() | CacheKeyFlags::DISABLE_HINTING);
+                                let pixel = key.with_flags(key.flags() | CacheKeyFlags::PIXEL_FONT);
+                                for key in [key, unhinted, pixel] {
                                     if !done.insert(key) {
                                         continue;
                                     }
-                                    let font = fonts.for_key(key).expect("a resolved face");
+                                    let font = engine.font_of(key).expect("a resolved face");
                                     let theirs = drawn(&mut draw, &mut image, font, key);
                                     let ours = measure.ink_box(font, key);
                                     assert_eq!(ours, theirs, "{key:?} at {size} px x {scale}");
-                                    let flags = key.cache_key().flags;
+                                    let flags = key.flags();
                                     seen.keys += 1;
                                     seen.inked += usize::from(ours.is_some());
                                     seen.unhinted +=
@@ -281,8 +296,7 @@ mod tests {
                                         usize::from(flags.contains(CacheKeyFlags::PIXEL_FONT));
                                     seen.slanted +=
                                         usize::from(flags.contains(CacheKeyFlags::FAKE_ITALIC));
-                                    seen.binned +=
-                                        usize::from(key.cache_key().x_bin.as_float() != 0.0);
+                                    seen.binned += usize::from(key.x_bin() != 0);
                                     seen.color += usize::from(ours.is_some() && image.is_color());
                                     seen.variable +=
                                         usize::from(font.as_swash().variations().next().is_some());
@@ -350,14 +364,12 @@ mod tests {
             .font_family("IBM Plex Sans")
             .font_size(9.0);
         let shaped = engine.shape_style("Ǻ", &style, None, 1.0).clone();
-        let fonts = engine.raster_fonts();
         let (key, _) = shaped.glyph_runs()[0].located().next().expect("a glyph");
-        let mut unhinted = key.cache_key();
-        unhinted.flags |= CacheKeyFlags::DISABLE_HINTING;
-        let font = fonts.for_key(key).expect("a resolved face");
+        let unhinted = key.with_flags(key.flags() | CacheKeyFlags::DISABLE_HINTING);
+        let font = engine.font_of(key).expect("a resolved face");
         let mut measure = GlyphRasterizer::new();
         let hinted = measure.ink_box(font, key).expect("ink");
-        let plain = measure.ink_box(font, GlyphKey::new(unhinted)).expect("ink");
+        let plain = measure.ink_box(font, unhinted).expect("ink");
         assert!(
             hinted[1] <= plain[1] - 2,
             "hinted top {} against unhinted {}",
@@ -425,7 +437,7 @@ mod tests {
             .weight(FontWeight::Bold)
             .font_size(80.0);
         let shaped = engine.shape_style("AǺ", &bold, None, 1.0).clone();
-        let fonts = engine.raster_fonts();
+        let fonts = Fonts::of(&engine);
         let mut measure = GlyphRasterizer::new();
         let boxes: Vec<_> = shaped.glyph_runs()[0]
             .located()
@@ -444,10 +456,7 @@ mod tests {
 
     /// The union of the boxes the glyphs of `runs` are drawn into, and
     /// every inked pixel, both from drawing them.
-    fn drawn_ink(
-        fonts: &crate::RasterFonts,
-        runs: &[crate::GlyphRun],
-    ) -> (Option<[i32; 4]>, Vec<[i32; 2]>) {
+    fn drawn_ink(fonts: &Fonts, runs: &[crate::GlyphRun]) -> (Option<[i32; 4]>, Vec<[i32; 2]>) {
         let mut draw = GlyphRasterizer::new();
         let mut image = RasterImage::new();
         let (mut ink, mut pixels) = (None, Vec::new());
@@ -496,7 +505,7 @@ mod tests {
                         for width in [None, Some(60.0_f32)] {
                             let width = width.map(|width| (width * scale) as u32);
                             let shaped = engine.shape_style(&text, &style, width, scale).clone();
-                            let fonts = engine.raster_fonts();
+                            let fonts = Fonts::of(&engine);
                             let (ink, pixels) = drawn_ink(&fonts, shaped.displayed_runs());
                             assert_eq!(shaped.ink(), ink, "{text:?} at {size} px x {scale}");
                             let ink = ink.expect("inked text");
@@ -527,7 +536,7 @@ mod tests {
             shaped.glyph_runs().len() > 2,
             "anchor: it wraps past two lines"
         );
-        let fonts = engine.raster_fonts();
+        let fonts = Fonts::of(&engine);
         let ink = shaped.ink().expect("ink");
         let (_, hidden) = drawn_ink(&fonts, &shaped.glyph_runs()[2..]);
         assert!(hidden.iter().all(|&pixel| !inside(ink, pixel)));
@@ -547,7 +556,7 @@ mod tests {
         let shaped = engine
             .shape_style("AAPL 123.45 Wg@&% ÅÉÎõü", &style, None, 1.0)
             .clone();
-        let fonts = engine.raster_fonts();
+        let fonts = Fonts::of(&engine);
         // The control: the counter sees this thread's allocations, and the
         // map is allocated whole at once.
         let before = allocations();
@@ -578,7 +587,7 @@ mod tests {
             .iter()
             .map(|text| engine.shape_style(text, &style, None, 1.0).clone())
             .collect();
-        let fonts = engine.raster_fonts();
+        let fonts = Fonts::of(&engine);
         let mut small = GlyphBounds::with_capacity(5);
         for (k, shaped) in shapes.iter().enumerate() {
             let (before, measured) = (allocations(), small.measured);
@@ -605,7 +614,7 @@ mod tests {
 
     /// Nanoseconds a key to measure `keys` in order, the median of nine
     /// passes, each with a fresh rasterizer.
-    fn measure_ns(keys: &[GlyphKey], fonts: &crate::RasterFonts) -> f64 {
+    fn measure_ns(keys: &[GlyphKey], fonts: &Fonts) -> f64 {
         use std::time::Instant;
         median(
             (0..9)
@@ -653,7 +662,7 @@ mod tests {
                 made.push(shaped);
             }
         }
-        let fonts = engine.raster_fonts();
+        let fonts = Fonts::of(&engine);
         let grouped: Vec<GlyphKey> = groups.concat();
         let longest = groups.iter().map(Vec::len).max().unwrap();
         let interleaved: Vec<GlyphKey> = (0..longest)
@@ -732,7 +741,7 @@ mod tests {
                     .located()
                     .map(|(key, _)| key)
                     .collect();
-                let fonts = engine.raster_fonts();
+                let fonts = Fonts::of(&engine);
                 eprintln!(
                     "colour glyphs at {size} px x {scale}: {:.0} ns a key",
                     measure_ns(&keys, &fonts)

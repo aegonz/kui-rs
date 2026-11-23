@@ -4,9 +4,10 @@
 //! cache. It is `Send` and not `Sync`, and every method that changes it
 //! takes `&mut self`, so it is never shared and needs no lock: a cache hit
 //! takes none, allocates nothing and touches no atomic. Engines are built
-//! from one [`FontLibrary`], so face ids agree between them, and a raster
-//! thread rasterizes from the faces an engine hands over
-//! ([`TextEngine::raster_fonts`]) with no engine at all.
+//! from one [`FontLibrary`], so face ids agree between them, and their
+//! shapes name each glyph's face by its index in the library's face table
+//! ([`crate::GlyphKey`]): a raster thread rasterizes the keys with the
+//! library's [`crate::RasterFaces`], with no engine at all.
 //!
 //! Shaping itself is the old core's: a miss builds the same `TextBuffer`
 //! (ellipsis search, separator guard, letter spacing) and the same
@@ -29,14 +30,16 @@ use cosmic_text::FontSystem as CosmicFontSystem;
 use cosmic_text::fallback::FontFallbackIter;
 use lru::LruCache;
 
+use crate::face_table::FaceTable;
 use crate::family::FontFamily;
 use crate::glyph_bounds::GlyphBounds;
+use crate::glyph_key::NO_FACE;
 use crate::library::{FamilyStatus, FontLibrary, family_status};
 use crate::match_ledger::FontMatchLedger;
 use crate::numeric::table::NumericTables;
 use crate::numeric::{NumericFace, NumericKey};
-use crate::prewarm::{FontSpec, PREWARM_SAMPLE};
-use crate::raster::{FaceKey, RasterFont, RasterFonts};
+use crate::prewarm::{FontSpec, PREWARM_SAMPLE, TemplateKey, template_glyphs_of};
+use crate::raster::{FaceKey, RasterFont};
 use crate::separators::guard_paragraph_separators;
 use crate::shaped_text_cache::{KeyHashBuilder, WidthKey};
 use crate::style::{TextShaping, TextStyle};
@@ -240,12 +243,17 @@ pub struct TextEngine {
     ledger: FontMatchLedger,
     /// Plain counts: only this engine's thread writes them.
     counters: TextCounters,
-    /// The faces shapes have used, sorted by key.
-    faces: Vec<(FaceKey, RasterFont)>,
-    /// The last snapshot of `faces` handed out, and whether a face has
-    /// been resolved since.
-    published: RasterFonts,
-    faces_changed: bool,
+    /// The library's face table and its tag, which a shape's glyphs name
+    /// their faces by.
+    table: Arc<FaceTable>,
+    tag: u32,
+    /// The faces shapes have used, sorted by face index: what ink boxes
+    /// are measured with.
+    faces: Vec<(u16, RasterFont)>,
+    /// Each declared spec's face, as prewarm resolved it, and the glyphs
+    /// its sample shape drew in that face: the ASCII template's face, and
+    /// glyphs it adds to the cmap's ([`Self::prewarm_glyphs`]).
+    primaries: Vec<(FontSpec, FaceKey, Vec<u16>)>,
     library_generation: u64,
     /// Whether [`Self::prewarm`] has run: from then on, a scan inside a
     /// shape is an undeclared style's.
@@ -274,7 +282,10 @@ impl TextEngine {
     /// library's.
     #[must_use]
     pub fn new(library: &FontLibrary) -> Self {
+        let (table, tag) = library.face_table();
         Self {
+            table: Arc::clone(table),
+            tag,
             fonts: library.font_system(),
             styles: Vec::new(),
             families: Vec::new(),
@@ -284,15 +295,14 @@ impl TextEngine {
             ledger: FontMatchLedger::default(),
             counters: TextCounters::default(),
             faces: Vec::new(),
-            published: RasterFonts::default(),
-            faces_changed: false,
+            primaries: Vec::new(),
             library_generation: library.generation(),
             prewarmed: false,
             declared: 0,
             undeclared_scans: 0,
             unknown_styles: Cell::new(0),
             wrapping_numeric_styles: 0,
-            numeric: NumericTables::new(library.numeric_store()),
+            numeric: NumericTables::new(library.numeric_store(), table, tag),
             bounds: GlyphBounds::new(),
             owner: DebugOwner::default(),
             not_sync: PhantomData,
@@ -505,7 +515,7 @@ impl TextEngine {
         let buffer = TextBuffer::new(&mut self.fonts, text, &scaled, max_width);
         self.counters.shape_invocations += 1;
         let mut shaped = ShapedText::from_buffer(&buffer);
-        self.note_faces(&shaped);
+        self.note_faces(&mut shaped);
         shaped.ink = self.bounds.ink_of(&shaped, &self.faces);
         if let Some(family) = scaled.shape.family {
             self.note_family(family, &shaped);
@@ -560,12 +570,32 @@ impl TextEngine {
         lap();
         self.counters.shape_invocations += 1;
         let face_new = face.is_some_and(|face| {
-            self.faces
-                .binary_search_by_key(&face, |(key, _)| *key)
-                .is_err()
+            self.table.index_of(face.id).is_none_or(|index| {
+                self.faces
+                    .binary_search_by_key(&index, |(held, _)| *held)
+                    .is_err()
+            })
         });
-        let shaped = ShapedText::from_buffer(&buffer);
-        self.note_faces(&shaped);
+        let mut shaped = ShapedText::from_buffer(&buffer);
+        self.note_faces(&mut shaped);
+        if let Some(face) = face
+            && !self.primaries.iter().any(|(known, ..)| known == spec)
+        {
+            // The glyphs the sample drew in the face, which a feature of
+            // the style (a numeric style's `tnum`) may have moved off the
+            // cmap's: the template takes them too.
+            let mut sample: Vec<u16> = Vec::new();
+            for glyph in shaped.glyph_runs.iter().flat_map(|run| &run.glyphs) {
+                let layout = glyph.layout();
+                if layout.font_id == face.id
+                    && layout.glyph_id != 0
+                    && !sample.contains(&layout.glyph_id)
+                {
+                    sample.push(layout.glyph_id);
+                }
+            }
+            self.primaries.push((*spec, face, sample));
+        }
         if let Some(family) = spec.family {
             self.note_family(family, &shaped);
         }
@@ -625,17 +655,6 @@ impl TextEngine {
                 )
             })
         });
-    }
-
-    /// The faces this engine has shaped with, for a raster thread: one
-    /// snapshot, republished only after a shape used a new face.
-    pub fn raster_fonts(&mut self) -> RasterFonts {
-        self.owner.check();
-        if self.faces_changed {
-            self.published = RasterFonts(self.faces.iter().cloned().collect());
-            self.faces_changed = false;
-        }
-        self.published.clone()
     }
 
     /// The families this engine's styles and shapes named that no face
@@ -699,24 +718,108 @@ impl TextEngine {
         self.library_generation
     }
 
-    /// Record the faces `shaped` drew with that the engine had not seen.
-    fn note_faces(&mut self, shaped: &ShapedText) {
-        let mut last = None;
-        for glyph in shaped.glyph_runs.iter().flat_map(|run| &run.glyphs) {
-            let glyph = glyph.layout();
-            let face = FaceKey {
-                id: glyph.font_id,
-                weight: glyph.font_weight,
-            };
-            if last == Some(face) {
-                continue;
+    /// What `style`'s ASCII template keys share at `scale`
+    /// ([`Self::prewarm_glyphs`]): the face its prewarm resolved, the
+    /// weight it asked for, the size a shape at `scale` gives (the same
+    /// product [`Self::scaled`] takes) and cosmic-text's synthesized
+    /// italic rule. `None` when prewarm resolved no face for it.
+    pub(crate) fn template_key(&self, style: &TextStyle, scale: f32) -> Option<TemplateKey> {
+        let spec = FontSpec::of(style);
+        let face = self.primaries.iter().find(|(known, ..)| *known == spec)?.1;
+        Some(TemplateKey {
+            tag: self.tag,
+            face: self.table.index_of(face.id)?,
+            id: face.id,
+            weight: face.weight,
+            size_bits: (style.font_size * scale).to_bits(),
+            flags: NumericKey::of(&self.fonts, face, spec.style).flags,
+        })
+    }
+
+    /// Fill `out` with the glyphs of the template characters in
+    /// `template`'s face ([`template_glyphs_of`] over its cmap), then the
+    /// glyphs the samples of `specs` drew in it that the cmap did not give
+    /// (a numeric style's tabular figures), each glyph once. Opens the
+    /// face if no shape had; `out` is left empty if it does not open.
+    pub(crate) fn template_glyphs(
+        &mut self,
+        template: &TemplateKey,
+        specs: &[FontSpec],
+        out: &mut Vec<u16>,
+    ) {
+        out.clear();
+        let at = match self
+            .faces
+            .binary_search_by_key(&template.face, |(held, _)| *held)
+        {
+            Ok(at) => at,
+            Err(at) => {
+                let Some(font) = self.fonts.get_font(template.id, template.weight) else {
+                    return;
+                };
+                self.faces.insert(at, (template.face, RasterFont(font)));
+                at
             }
-            last = Some(face);
-            if let Err(at) = self.faces.binary_search_by_key(&face, |(key, _)| *key)
-                && let Some(font) = self.fonts.get_font(face.id, face.weight)
-            {
-                self.faces.insert(at, (face, RasterFont(font)));
-                self.faces_changed = true;
+        };
+        let charmap = self.faces[at].1.as_swash().charmap();
+        template_glyphs_of(|c| charmap.map(c), out);
+        for (_, _, sample) in self
+            .primaries
+            .iter()
+            .filter(|(spec, face, _)| specs.contains(spec) && face.id == template.id)
+        {
+            for &glyph in sample {
+                if !out.contains(&glyph) {
+                    out.push(glyph);
+                }
+            }
+        }
+    }
+
+    /// The faces shapes have used, by face index.
+    #[cfg(test)]
+    pub(crate) fn held_faces(&self) -> &[(u16, RasterFont)] {
+        &self.faces
+    }
+
+    /// The face `key` names, if a shape has used it.
+    #[cfg(test)]
+    pub(crate) fn font_of(&self, key: crate::GlyphKey) -> Option<&RasterFont> {
+        self.faces
+            .binary_search_by_key(&key.face_index(), |(face, _)| *face)
+            .ok()
+            .map(|at| &self.faces[at].1)
+    }
+
+    /// Name each of `shaped`'s glyphs' faces by its index in the face
+    /// table, and its runs by the table's tag, so its keys need no lookup
+    /// when it is painted; and open the faces it drew with that the engine
+    /// had not seen, for ink boxes. A shape's work, once: one table lookup
+    /// per change of face along the glyphs.
+    fn note_faces(&mut self, shaped: &mut ShapedText) {
+        let mut last: Option<(fontdb::ID, u16)> = None;
+        for run in &mut shaped.glyph_runs {
+            run.tag = self.tag;
+            for glyph in &mut run.glyphs {
+                let (id, weight) = (glyph.layout().font_id, glyph.layout().font_weight);
+                let index = match last {
+                    Some((seen, index)) if seen == id => index,
+                    _ => {
+                        let index = self.table.index_of(id);
+                        debug_assert!(index.is_some(), "a face the library's table holds");
+                        let index = index.unwrap_or(NO_FACE);
+                        if index != NO_FACE
+                            && let Err(at) =
+                                self.faces.binary_search_by_key(&index, |(held, _)| *held)
+                            && let Some(font) = self.fonts.get_font(id, weight)
+                        {
+                            self.faces.insert(at, (index, RasterFont(font)));
+                        }
+                        last = Some((id, index));
+                        index
+                    }
+                };
+                glyph.set_face(index);
             }
         }
     }
@@ -1138,32 +1241,52 @@ mod tests {
         );
     }
 
+    /// A shape names each glyph's face by its table index under the
+    /// library's tag, whatever order the engine met the faces in (Plex,
+    /// the table's second face, first), and the engine opens each face
+    /// once, for ink boxes.
     #[test]
-    fn raster_fonts_republish_only_for_a_new_face() {
+    fn a_shape_names_its_faces_by_table_index() {
         let library = bundled()
             .font_data(TUFFY)
             .font_data(PLEX)
             .default_family("Tuffy")
             .build();
+        let (table, tag) = library.face_table();
         let mut engine = TextEngine::new(&library);
-        assert!(engine.raster_fonts().is_empty());
-        let _ = engine.shape_style("AAPL", &TextStyle::default(), None, 1.0);
-        let first = engine.raster_fonts();
-        assert_eq!(first.len(), 1);
-        let _ = engine.shape_style("AAPL", &TextStyle::default(), None, 1.0);
-        let _ = engine.shape_style("MSFT", &TextStyle::default(), None, 1.0);
-        assert!(engine.raster_fonts().same_snapshot(&first), "no new face");
+        assert!(engine.faces.is_empty());
         let plex = TextStyle::default().font_family("IBM Plex Sans");
-        let shaped = Arc::clone(engine.shape_style("MSFT", &plex, None, 1.0));
-        let second = engine.raster_fonts();
-        assert!(!second.same_snapshot(&first));
-        assert_eq!(second.len(), 2);
-        for glyph in physical_glyphs(&shaped) {
-            let font = second
-                .for_glyph(&glyph.cache_key)
-                .expect("a handed-over face");
-            assert!(font.as_swash().charmap().map('M') != 0);
+        let _ = engine.shape_style("AAPL", &plex, None, 1.0);
+        let _ = engine.shape_style("MSFT", &plex, None, 1.0);
+        assert_eq!(engine.faces.len(), 1, "one face");
+        let mut shapes = vec![Arc::clone(engine.shape_style("MSFT", &plex, None, 1.0))];
+        shapes.push(Arc::clone(engine.shape_style(
+            "AAPL",
+            &TextStyle::default(),
+            None,
+            1.0,
+        )));
+        assert_eq!(engine.faces.len(), 2, "a second face");
+        assert_eq!(
+            table.index_of(shapes[0].glyph_runs()[0].glyphs[0].layout().font_id),
+            Some(1),
+            "anchor: Plex is the table's second face"
+        );
+        let mut seen = Vec::new();
+        for shaped in shapes {
+            for run in shaped.displayed_runs() {
+                assert_eq!(run.tag, tag);
+                for (glyph, (key, _)) in run.glyphs.iter().zip(run.located()) {
+                    let id = glyph.layout().font_id;
+                    assert_eq!(table.id_of(key.face_index()), Some(id));
+                    assert_eq!(key.library_tag(), library.library_tag());
+                    if !seen.contains(&key.face_index()) {
+                        seen.push(key.face_index());
+                    }
+                }
+            }
         }
+        assert_eq!(seen.len(), 2, "two faces, two indices");
     }
 
     /// The cache hit path: a hit here looks the key up twice (a `peek` to
