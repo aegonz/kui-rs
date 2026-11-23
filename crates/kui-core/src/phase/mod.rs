@@ -774,6 +774,23 @@ impl Tree {
         self.entries[index] = Entry::NONE;
         self.dry[index] = Dry::default();
         self.work.dry_used[index] = false;
+        if self
+            .table
+            .node(node)
+            .is_some_and(|node| node.flags().contains(NodeFlags::PAINTS))
+        {
+            // It and its ancestors, up to the first one marked: their moves
+            // are listed for Paint.
+            let mut at = Some(node);
+            while let Some(id) = at {
+                let entry = &mut self.entries[id.index() as usize];
+                if entry.paints {
+                    break;
+                }
+                entry.paints = true;
+                at = self.table.node(id).and_then(NodeRef::parent);
+            }
+        }
         let depth = self.table.node(node).map_or(0, NodeRef::depth);
         self.deepest = self.deepest.max(depth);
         self.restructures += 1;
@@ -1678,13 +1695,16 @@ impl Phases {
     /// The Place→Paint boundary's moves: a moved segment root's origin row
     /// is queued; a moved non-root re-paints itself and its descendants
     /// down to the first roots below it, whose origin rows are queued. The
-    /// walk steps over the roots' subtrees, and a moved non-root under
-    /// another one that moved walks nothing: the walk above covers it.
+    /// walk steps over the roots' subtrees and over subtrees with no node
+    /// that paints, and a moved non-root under another one that moved
+    /// walks nothing: the walk above covers it. Only moves of nodes that
+    /// paint or hold one are listed ([`Entry::paints`]), so a frame that
+    /// moves only plain nodes walks nothing.
     fn paint_moves(&mut self) {
         let Self {
             tree, layout, walk, ..
         } = self;
-        for &moved in &layout.moved {
+        for &moved in &layout.paint_moved {
             let Some(node) = tree.table.node(moved) else {
                 continue;
             };
@@ -1700,6 +1720,11 @@ impl Phases {
                 continue;
             };
             while let Some(id) = nodes.next() {
+                if !tree.entries[id.index() as usize].paints {
+                    // Nothing below it paints.
+                    nodes.skip_children();
+                    continue;
+                }
                 walk.push(id);
                 let node = tree.table.node(id).expect("a preorder walks mounted nodes");
                 if node.flags().contains(NodeFlags::ORIGIN) {
@@ -1792,6 +1817,7 @@ impl Phases {
         self.layout.touched.clear();
         self.layout.resized.clear();
         self.layout.moved.clear();
+        self.layout.paint_moved.clear();
         let Tree { table, work, .. } = &mut self.tree;
         for (node, lane) in self.deferred.drain(..) {
             dirty(table, work, node, lane);
@@ -2189,6 +2215,7 @@ impl Phases {
                     rects,
                     entries,
                     moved: &mut layout.moved,
+                    paint_moved: &mut layout.paint_moved,
                     visits,
                     scale: layout.scale,
                     frame: layout.frame,

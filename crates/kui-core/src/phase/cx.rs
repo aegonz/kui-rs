@@ -1003,6 +1003,7 @@ pub struct PlaceCx<'a> {
     pub(crate) rects: &'a mut [[f32; 4]],
     pub(crate) entries: &'a mut [Entry],
     pub(crate) moved: &'a mut Vec<NodeId>,
+    pub(crate) paint_moved: &'a mut Vec<NodeId>,
     pub(crate) visits: &'a mut Visits,
     pub(crate) scale: f32,
     pub(crate) frame: u32,
@@ -1095,9 +1096,13 @@ impl PlaceCx<'_> {
         if rect[0] != x || rect[1] != y {
             rect[0] = x;
             rect[1] = y;
-            if self.entries[i].moved != self.frame {
-                self.entries[i].moved = self.frame;
+            let entry = &mut self.entries[i];
+            if entry.moved != self.frame {
+                entry.moved = self.frame;
                 self.moved.push(child);
+                if entry.paints {
+                    self.paint_moved.push(child);
+                }
             }
         }
     }
