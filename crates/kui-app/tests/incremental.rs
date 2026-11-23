@@ -384,9 +384,10 @@ fn a_commit_that_never_hits_is_caught() {
 }
 
 /// The long hunt's ops: the slowest planted dry bug (`NoDryWalk`, seen by
-/// the layout) shows at about step 1,950 (about 8,640 ops, with the text
-/// leaves), under a quarter of this; its place moves with the generator's
-/// rules (it was at 18,300 ops before the styles' kinds changed).
+/// the layout) shows at about step 4,080 (about 18,300 ops, with the text
+/// leaves), under half of this. Its place moves with the generator's rules
+/// and the leaves' text: it was at 5,700 ops before the text leaves, and
+/// at 8,600 with a word stride that left words out.
 const LONG_HUNT: usize = 40_000;
 
 /// Design §8's example: a dry query under c1, a commit under c2, then a
@@ -461,6 +462,12 @@ fn new_constraints_that_list_no_second_round_are_caught_by_the_lanes_that_run() 
 #[test]
 fn text_at_a_new_width_left_unpainted_is_caught_by_the_lanes_that_run() {
     hunt_layout(LayoutMutant::NoTextRepaint, Check::Lanes);
+}
+
+/// The same, seen by the width its last Paint drew at.
+#[test]
+fn text_at_a_new_width_left_unpainted_is_caught_by_the_layout() {
+    hunt_layout(LayoutMutant::NoTextRepaint, Check::Layout);
 }
 
 /// F-211c: Measure's text shaped with no width: the wrapping and cut
