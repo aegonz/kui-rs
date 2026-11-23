@@ -1,10 +1,12 @@
 //! The keyed reconcile: a Build names its children by key and props, and
-//! an equal child is skipped whole (design rule 4).
+//! an equal child is skipped whole (design rule 4), unless the same Build
+//! names its children too (**Nesting**).
 //!
 //! [`BuildCx::children`] runs a closure whose [`Kids::child`] calls name the
 //! node's children in order, each by a key and its props (`P: PartialEq`):
 //! - a key the node had, with the same body and props types, keeps its
-//!   child. Equal props are a skip: nothing at the child or below it runs.
+//!   child. Equal props are a skip: nothing at the child runs, nor below
+//!   it unless this Build names its children too (**Nesting**).
 //!   Unequal props replace the old ones and re-run the child's lanes whose
 //!   last run read them ([`Rd::props`] sets the lane's bit in the child's
 //!   props mask), and only those, at once: the child is deeper than its
@@ -20,11 +22,11 @@
 //!
 //! **Nesting.** A reconcile can name its last child's children in turn
 //! ([`Kids::nest`]), to any depth, so one Build names a subtree in one
-//! depth-first pass (kui-widgets' builder). The skip is then narrower: a
+//! depth-first pass (a declarative builder). The skip is then narrower: a
 //! nested child's children are named by the Build that names it, so they
 //! are compared every time that Build runs, equal or not. Only a child
-//! that names its own children in its own Build (a component, in
-//! kui-widgets' terms) skips its subtree when its props are equal.
+//! that names its own children in its own Build (a component) skips its
+//! subtree when its props are equal.
 //!
 //! **The walk.** The old children not yet named stay in sibling order
 //! after the last one named, so the next is at a cursor. A key there, or
@@ -201,12 +203,13 @@ impl Keyed {
     }
 
     /// Build the index at `depth` over the unnamed children, `first` and
-    /// its next siblings; returns its stamp. One outermost reconcile
-    /// cannot take the half of the range left after [`Self::begin`]: each
-    /// build is a reconcile of another node.
+    /// its next siblings; returns its stamp. The half of the range left
+    /// after [`Self::begin`] outlasts one outermost reconcile: it would
+    /// take 2^31 index builds, each over a list of children, in one Build.
     fn index(&mut self, table: &NodeTable, depth: usize, first: NodeId) -> u32 {
         self.builds += 1;
         self.stamp = self.stamp.wrapping_add(1);
+        debug_assert_ne!(self.stamp, 0, "the stamps wrapped in one reconcile");
         if self.pool.len() <= depth {
             self.pool.resize_with(depth + 1, Index::default);
         }
@@ -464,14 +467,17 @@ impl Kids<'_> {
     /// is dropped, unmounting the children it did not name (reported as
     /// this reconcile's are). Those children belong to it: `child`'s own
     /// Build must not reconcile them too, or each reconcile unmounts what
-    /// the other named.
+    /// the other named. Nesting in `child` again, once this one ends, is a
+    /// new reconcile of all its children: it unmounts what this one named
+    /// unless it names them again.
     ///
     /// # Panics
     ///
     /// When `child` is not the child this reconcile named last: so two
     /// reconciles live at once are never over one node's children, and a
-    /// nested child is below the parent, so its Build, if a rebind marked
-    /// it, still runs in this pass.
+    /// nested child is below this reconcile's parent, so a Build a rebind
+    /// marks runs as [`BuildCx::children_of`] says for that parent's
+    /// children (in this pass, below the building node).
     #[must_use = "a reconcile dropped at once names no child, so unmounts them all"]
     pub fn nest(&mut self, child: NodeId) -> Kids<'_> {
         assert!(
