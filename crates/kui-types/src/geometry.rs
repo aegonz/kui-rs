@@ -803,11 +803,22 @@ impl EdgeInsets {
 }
 
 /// Border radius for each corner of a rectangle.
+///
+/// The constructors name what they set: [`Self::all`], and [`Self::top`],
+/// [`Self::bottom`], [`Self::left`] and [`Self::right`] for the two corners
+/// on one side. Corners that differ take the struct literal, which names
+/// each one: `CornerRadii { top_left: 12.0, bottom_left: 12.0,
+/// ..CornerRadii::ZERO }` (a group's first segment). There is no
+/// four-argument constructor, whose order a caller could get wrong.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct CornerRadii {
+    /// The top left corner's radius.
     pub top_left: f32,
+    /// The top right corner's radius.
     pub top_right: f32,
+    /// The bottom right corner's radius.
     pub bottom_right: f32,
+    /// The bottom left corner's radius.
     pub bottom_left: f32,
 }
 
@@ -828,17 +839,6 @@ impl CornerRadii {
             top_right: radius,
             bottom_right: radius,
             bottom_left: radius,
-        }
-    }
-
-    /// Create corner radii with specific values.
-    #[inline]
-    pub const fn new(top_left: f32, top_right: f32, bottom_right: f32, bottom_left: f32) -> Self {
-        Self {
-            top_left,
-            top_right,
-            bottom_right,
-            bottom_left,
         }
     }
 
