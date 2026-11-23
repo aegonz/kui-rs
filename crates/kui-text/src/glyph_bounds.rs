@@ -23,7 +23,7 @@ use crate::raster::{GlyphRasterizer, RasterFont};
 use crate::{GlyphKey, ShapedText};
 
 /// The glyph keys an engine's [`GlyphBounds`] holds before it starts
-/// again: the full load of 8,192 buckets of 45 bytes, about 370 KB,
+/// again: the full load of 8,192 buckets of 37 bytes, about 303 KB,
 /// allocated with the engine.
 pub(crate) const GLYPH_BOUNDS_CAPACITY: usize = 7_168;
 

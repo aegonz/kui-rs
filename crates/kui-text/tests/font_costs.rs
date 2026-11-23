@@ -95,14 +95,14 @@ fn library_build_and_prewarm_by_part() {
             for style in &report.styles {
                 println!(
                     "{system:?} window {window}: {:?} {:?}: scan {:.3} ms, face {:.3} ms, \
-                     plan {:.3} ms (scanned {}, new face {})",
+                     plan {:.3} ms (scanned {}, face first seen {})",
                     style.spec.family.map(FontFamily::name),
                     style.spec.weight,
                     ms(style.scan),
                     ms(style.face_build),
                     ms(style.plan),
                     style.scanned,
-                    style.face_new,
+                    style.face_first_seen,
                 );
             }
             let named = engine.prewarm(&[menlo]);

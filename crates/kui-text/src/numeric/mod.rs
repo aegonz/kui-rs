@@ -172,7 +172,9 @@ pub struct GlyphPlace {
 /// and reading it allocates nothing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NumericFace {
-    /// The face, as glyph cache keys name it.
+    /// The face, by font-database id, and the weight it is shaped at. A
+    /// glyph key names the face by its index in the library's face table
+    /// instead ([`Self::locate`]).
     pub face: FaceKey,
     /// A bit per [`ALPHABET`] index: the characters proved safe.
     pub accepted: u32,
