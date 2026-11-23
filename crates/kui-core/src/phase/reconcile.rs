@@ -616,7 +616,7 @@ impl Kids<'_> {
         node: NodeId,
         reserve: RecordReserve,
     ) -> Result<RecordReserve, NodeError> {
-        self.tree.table.set_reserve(node, reserve)
+        self.tree.set_reserve(node, reserve)
     }
 
     /// The first unnamed old child.

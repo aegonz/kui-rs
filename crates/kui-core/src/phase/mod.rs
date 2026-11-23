@@ -147,8 +147,8 @@ use crate::input::{CursorIcon, Event, Handled};
 use crate::latest_map::{DenseKey, LatestMap};
 use crate::layout::{Constraints, ParentData, Size, snap_size};
 use crate::node::{
-    LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeKind, NodeRef, NodeTable, SegmentSpec,
-    Unmounted,
+    LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeKind, NodeRef, NodeTable, RecordReserve,
+    SegmentSpec, Unmounted,
 };
 use crate::paint::{PaintStats, Painter, StoredSegment};
 use crate::slots::At;
@@ -878,6 +878,19 @@ impl Tree {
         if hit_flags_changed(old, new) {
             self.restructures += 1;
         }
+        Ok(old)
+    }
+
+    /// Replace `node`'s record reserve, and grow its paint segment to the
+    /// new reserve now, off the frame path. Returns the old reserve.
+    fn set_reserve(
+        &mut self,
+        node: NodeId,
+        reserve: RecordReserve,
+    ) -> Result<RecordReserve, NodeError> {
+        let old = self.table.set_reserve(node, reserve)?;
+        let Self { table, paint, .. } = self;
+        paint.set_reserve(node, reserve, table);
         Ok(old)
     }
 

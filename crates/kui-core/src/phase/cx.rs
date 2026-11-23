@@ -611,10 +611,7 @@ impl BuildCx<'_> {
         node: NodeId,
         reserve: RecordReserve,
     ) -> Result<RecordReserve, NodeError> {
-        let old = self.tree.table.set_reserve(node, reserve)?;
-        let Tree { table, paint, .. } = &mut *self.tree;
-        paint.set_reserve(node, reserve, table);
-        Ok(old)
+        self.tree.set_reserve(node, reserve)
     }
 
     /// Give `node` a new block of `rows` rows; returns the old block. Its

@@ -23,10 +23,10 @@
 //! `OVERLAY` node below the root, or a node under one) draws above its
 //! later siblings but would be hit in sibling order, so it cannot take
 //! pointer input: the table refuses `POINTER` on one at mount and in
-//! `set_flags`, and an `OVERLAY` change that would leave one there
-//! ([`PointerInNestedOverlay`]); a debug build's hit check stays as a
-//! guard. An overlay root's subtree is the overlay band, so there sibling
-//! order is draw order.
+//! `set_flags` ([`PointerInNestedOverlay`]). `OVERLAY` is fixed at mount
+//! and inherited from the parent, so no later change can leave one there;
+//! a debug build's hit check stays as a guard. An overlay root's subtree
+//! is the overlay band, so there sibling order is draw order.
 //!
 //! [`PointerInNestedOverlay`]: crate::node::NodeError::PointerInNestedOverlay
 //!

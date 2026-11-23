@@ -928,6 +928,73 @@ fn a_new_reserve_keeps_the_stored_records() {
     }
 }
 
+/// A root whose Build names a container and, nested in it, a leaf that
+/// draws ten quads, and grows the leaf's reserve (from [`leaf`]'s four) to
+/// them through the nested reconcile when `grow`.
+struct Nester {
+    grow: bool,
+    leaf: Option<NodeId>,
+}
+
+impl Body for Nester {
+    fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let grow = self.grow;
+        self.leaf = cx.children(|kids| {
+            let item = kids
+                .child_with(0, container(), (), Tile::default)
+                .expect("a mount");
+            let mut nested = kids.nest(item);
+            let rects: Vec<[f32; 4]> = (0..10)
+                .map(|k| [k as f32, 0.0, k as f32 + 1.0, 1.0])
+                .collect();
+            let leaf = nested
+                .child_with(0, leaf(), (), || Tile::new(&rects, 1))
+                .expect("a mount");
+            if grow {
+                let reserve = RecordReserve::NONE.records(KindId::Quad, 10);
+                nested.set_reserve(leaf, reserve).expect("mounted");
+            }
+            Some(leaf)
+        });
+    }
+}
+
+/// A nested reconcile's new reserve reaches the painter before the Paint,
+/// as a Build's does: the ten quads are within it, and no chunk moves on
+/// the frame path. The control, the reserve left at four, is past it.
+#[test]
+fn a_nested_reserve_grows_the_chunk_before_the_paint() {
+    for grow in [true, false] {
+        let mut phases = Phases::new(Config::default(), || {}, Nester { grow, leaf: None });
+        phases.set_viewport(400, 300, SCALE);
+        let mut delta = FrameDelta::with_capacity(CAP);
+        phases.frame(true, &mut delta);
+        let leaf = phases
+            .body::<Nester>(phases.root())
+            .and_then(|nester| nester.leaf)
+            .expect("named");
+        let stats = phases.paint_stats();
+        let quads = delta
+            .segments()
+            .iter()
+            .find(|write| write.id.index() == leaf.index())
+            .map(|write| {
+                delta
+                    .runs_of(write)
+                    .iter()
+                    .map(|run| run.count)
+                    .sum::<u32>()
+            });
+        assert_eq!(quads, Some(10), "grow {grow}");
+        let past = u64::from(!grow);
+        assert_eq!(
+            (stats.over_reserve, stats.chunk_moves),
+            (past, past),
+            "grow {grow}: {stats:?}"
+        );
+    }
+}
+
 /// An unmounted node's chunk serves the next mount: churn makes no page.
 #[test]
 fn unmounted_chunks_are_reused() {
