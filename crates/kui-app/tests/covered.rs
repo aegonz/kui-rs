@@ -14,12 +14,12 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use kui_app::testing::{Env, Harness};
-use kui_core::cells::Local;
+use kui_core::cells::{Latest, Local};
 use kui_core::inbox::{Inbox, InboxTx, Merge, TryPushError};
 use kui_core::latest_map::{LatestMap, LatestMapTx};
-use kui_core::node::{MountSpec, NodeId, NodeKind};
+use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeId, NodeKind};
 use kui_core::phase::lane::Paint;
-use kui_core::phase::{Body, PaintCx, Rd, StateId};
+use kui_core::phase::{Body, PAINT, PaintCx, Rd, StateId};
 use kui_core::slots::At;
 use kui_frame::COVERED_INGEST_PERIOD;
 use kui_host::app::wake::WakeReason;
@@ -30,6 +30,11 @@ const MS: Duration = Duration::from_millis(1);
 
 /// P2's inbox capacity.
 const CAPACITY: usize = 128;
+
+/// A press held this long under a `GESTURES` node is a long press.
+const LONG_PRESS: Duration = Duration::from_millis(500);
+
+const PAINT_LANE: LaneBits = LaneBits::from_bits(1 << PAINT);
 
 /// One trade, or the trades of one bar merged at the inbox's tail.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -442,27 +447,153 @@ fn a_covered_window_ingests_its_feed_and_shows_it_in_one_frame_on_exposure() {
 }
 
 /// 10 s covered with no feed: the thread never wakes (no free-running
-/// timer). Exposure still makes the one frame that repaints the window.
+/// timer), though the window's widgets keep both of the core's own timers
+/// set: a press that arrived while covered (dispatched as it arrived) holds
+/// a long press's deadline, and a view's Paint left marked asks for every
+/// frame, as an animation would. Neither is data, so neither wakes a covered
+/// window, and no deadline is armed. Exposure still makes the one frame that
+/// repaints the window, and its dispatch fires the long press.
 #[test]
-fn a_covered_window_with_no_feed_never_wakes_and_repaints_on_exposure() {
+fn a_covered_window_with_widget_timers_and_no_feed_never_wakes() {
     let mut window = Window::new();
+    let root = window.harness.root();
+    window.harness.edit(|lease| {
+        lease
+            .set_flags(root, NodeFlags::POINTER | NodeFlags::GESTURES)
+            .expect("the root's flags");
+    });
+    window.harness.steps(16);
     let builds = window.harness.core().builds();
     let presents = window.harness.presents();
     window.cover();
-    let ingests = window.harness.core().ingests();
-    let covered = window.harness.now();
+    let press = window.harness.now() + S;
+    assert_eq!(window.harness.run_until(press), 0, "woke with nothing");
+    window.harness.pointer_button(true, 10.0, 10.0);
+    let view = window.view;
+    window
+        .harness
+        .edit_body::<View, _>(view, PAINT_LANE, |_| ());
     assert_eq!(
-        window.harness.run_until(covered + 10 * S),
+        window.harness.run_until(press),
+        1,
+        "the press and the edit, at once"
+    );
+    let phases = window.harness.core().phases();
+    assert_eq!(
+        phases.next_deadline(),
+        Some(press + LONG_PRESS),
+        "the long press's timer"
+    );
+    assert!(phases.wants_frame(), "the animation's timer");
+    assert_eq!(
+        window.harness.armed(),
+        None,
+        "a deadline armed while covered"
+    );
+    let ingests = window.harness.core().ingests();
+    assert_eq!(
+        window.harness.run_until(press + 10 * S),
         0,
         "woke with no data"
     );
     assert_eq!(window.harness.core().ingests(), ingests);
     assert_eq!(window.harness.core().builds(), builds);
+    assert_eq!(window.harness.presents(), presents);
     assert!(!window.harness.link_running());
     window
         .harness
         .send(WindowEvent::Occluded { occluded: false });
     let shown = window.harness.steps(16);
-    assert_eq!(shown.frames, 1, "the exposure frame presents");
+    assert_eq!(
+        (shown.builds, shown.frames),
+        (1, 1),
+        "the exposure frame presents"
+    );
     assert_eq!(window.harness.presents(), presents + 1);
+    assert_eq!(
+        window.harness.core().phases().next_deadline(),
+        None,
+        "fired"
+    );
+}
+
+/// A widget whose own timer thread writes the time into a `Latest` cell:
+/// what its Paint read.
+struct Clock {
+    time: Latest<u64>,
+    shown: u64,
+}
+
+impl Body for Clock {
+    fn paint(&mut self, rd: &Rd<'_, Paint>, _cx: &mut PaintCx<'_>) {
+        self.shown = rd.latest(&self.time);
+    }
+}
+
+/// An off-thread cell write is data, so it wakes a covered window, which
+/// ingests it (marks its readers) with no frame: once per write while the
+/// writes come a period or more apart (a clock once a second: 10 wakes in
+/// 10 s), and at most one ingest per period, each after one wake that
+/// armed its timer, when they come faster (100 writes a second: 2 wakes a
+/// period, 8 a second). Exposure shows the last write in one frame.
+#[test]
+fn a_covered_window_with_a_cell_timer_wakes_once_per_write_at_most_at_4_hz() {
+    let mut harness = Harness::new(Env::PANEL, ());
+    let (time, mut timer) = harness.latest(0_u64);
+    let root = harness.root();
+    let clock = harness.edit(|lease| {
+        lease
+            .mount(
+                Some(root),
+                At::End,
+                MountSpec::new(NodeKind::new(2)),
+                Clock { time, shown: 0 },
+            )
+            .expect("a mount")
+    });
+    harness.steps(16);
+    let builds = harness.core().builds();
+    let presents = harness.presents();
+    harness.send(WindowEvent::Occluded { occluded: true });
+    let covered = harness.now();
+    harness.run_until(covered);
+    let ingests = harness.core().ingests();
+    let mut wakes = 0;
+    for second in 1..=10 {
+        let at = covered + second * S;
+        wakes += harness.run_until(at);
+        assert!(timer.store(u64::from(second)));
+        wakes += harness.run_until(at);
+    }
+    assert_eq!(wakes, 10, "one wake a write");
+    assert_eq!(harness.core().ingests(), ingests + 10, "one ingest a write");
+    let fast = covered + 10 * S;
+    let ingests = harness.core().ingests();
+    let mut wakes = 0;
+    for write in 1..=200_u32 {
+        let at = fast + write * 10 * MS;
+        wakes += harness.run_until(at);
+        assert!(timer.store(u64::from(write) + 10));
+        wakes += harness.run_until(at);
+    }
+    wakes += harness.run_until(fast + 2 * S + COVERED_INGEST_PERIOD);
+    let steps = harness.core().ingests() - ingests;
+    println!("200 writes in 2 s covered: {wakes} wakes, {steps} ingest steps");
+    assert!(steps <= 2 * 4 + 1, "{steps} ingest steps in 2 s: past 4 Hz");
+    assert!(
+        u64::from(wakes) <= 2 * steps + 1,
+        "{wakes} wakes for {steps} ingest steps"
+    );
+    assert_eq!(harness.core().builds(), builds, "built while covered");
+    assert_eq!(harness.presents(), presents, "presented while covered");
+    assert!(!harness.link_running(), "the link ran while covered");
+    harness.send(WindowEvent::Occluded { occluded: false });
+    let shown = harness.steps(16);
+    assert_eq!(
+        (shown.builds, shown.frames),
+        (1, 1),
+        "one frame on exposure"
+    );
+    let clock = harness.body::<Clock>(clock).expect("the clock");
+    assert_eq!(clock.shown, 210, "the exposure frame's Paint");
 }
