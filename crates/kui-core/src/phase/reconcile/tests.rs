@@ -1632,9 +1632,13 @@ fn a_nested_subtree_is_compared_whole_and_a_component_is_skipped_whole() {
 }
 
 /// A reconcile's child that takes the pointer and the focus, and logs
-/// each event it gets with the props its handler reads.
+/// each event it gets with the props its handler reads. Its Paint reads
+/// its props when it does `1 << PAINT`.
 #[derive(Default)]
 struct Tap {
+    /// The state a down's handler writes its props to ([`Items::tick`]).
+    st: Option<StateId<Items>>,
+    does: u16,
     /// Each event: its kind and the props read as a `u64` ("-" for
     /// none), marked "u32!" if a `u32` read found any.
     log: Vec<String>,
@@ -1644,10 +1648,21 @@ struct Tap {
     passes: bool,
 }
 
+impl Tap {
+    /// It gives the pointer back on a move.
+    const RELEASES: u16 = 1 << 9;
+}
+
 impl Body for Tap {
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         cx.stack();
         cx.constraints().constrain(Size::new(100.0, 100.0))
+    }
+
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, _cx: &mut PaintCx<'_>) {
+        if self.does & 1 << PAINT != 0 {
+            rd.props::<u64>();
+        }
     }
 
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
@@ -1678,9 +1693,15 @@ impl Body for Tap {
                 cx.capture();
                 let at = (cx.node(), cx.origin(), cx.size(), cx.stamp(), cx.now());
                 self.downs.push(at);
+                let (st, value) = (self.st.expect("attached"), *props.expect("bound"));
+                cx.update(st, |items, marks| items.tick.set(marks, value));
             }
             Event::Move { .. } => {
-                cx.release();
+                // Only a down's handler captures.
+                cx.capture();
+                if self.does & Self::RELEASES != 0 {
+                    cx.release();
+                }
                 cx.focus();
             }
             // A focus event's handler cannot take the focus.
@@ -1710,7 +1731,8 @@ impl Root for Taps {
 
 impl Body for Taps {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
-        let list = rd.local(&rd.state(self.st.expect("attached")).list);
+        let st = self.st.expect("attached");
+        let list = rd.local(&rd.state(st).list);
         let ids = &mut self.ids;
         ids.clear();
         let spec = MountSpec {
@@ -1719,10 +1741,16 @@ impl Body for Taps {
         };
         cx.children(|kids| {
             for &(key, props, does) in list {
-                let id = kids.child_with(key, spec, props, Tap::default);
+                let make = || Tap {
+                    st: Some(st),
+                    does,
+                    ..Tap::default()
+                };
+                let id = kids.child_with(key, spec, props, make);
                 ids.push(id.expect("a mount"));
                 if does & Does::GRAND != 0 {
                     let passes = || Tap {
+                        st: Some(st),
                         passes: true,
                         ..Tap::default()
                     };
@@ -1747,12 +1775,20 @@ impl Body for Taps {
 }
 
 impl Window {
-    /// A [`Taps`] window, 1000 points square, past its first frame.
+    /// A [`Taps`] window, 1000 points square, with Semantics on, past
+    /// its first frame.
     fn taps(list: Vec<Entry>) -> Self {
         let mut w = Self::rooted(Taps::default(), list);
         w.phases.set_viewport(1000, 1000, 1.0);
+        w.phases.set_semantics(true);
         w.frame();
         w
+    }
+
+    /// [`Items::tick`], which a [`Tap`]'s down writes.
+    fn ticks(&mut self) -> u64 {
+        let lease = self.phases.lease();
+        *lease.state(self.st).expect("the items").tick.get(&lease)
     }
 
     /// Dispatch `inputs` at `now`.
@@ -1818,10 +1854,12 @@ fn press(x: f32, y: f32) -> [Input; 2] {
 /// (`EventCx::props`) in a pointer event, a gesture and a key, and `None`
 /// for another type. The read is untracked: an unequal rebind re-runs no
 /// lane of a child whose lanes read nothing, and its next handler sees
-/// the new props.
+/// the new props. The control: the other child's Paint reads its props,
+/// and its rebind re-runs that Paint, its handler's reads having left the
+/// lane's bit in place.
 #[test]
 fn a_handler_reads_its_props_untracked() {
-    let mut w = Window::taps(vec![(0, 7, 0), (1, 9, 0)]);
+    let mut w = Window::taps(vec![(0, 7, 0), (1, 9, 1 << PAINT)]);
     let ids = w.root::<Taps>().ids.clone();
     w.send(&press(50.0, 50.0));
     w.send(&press(150.0, 50.0));
@@ -1840,15 +1878,14 @@ fn a_handler_reads_its_props_untracked() {
         w.seen(ids[1], &kinds),
         ["down 9", "up 9", "click 9", "key 9"]
     );
-    let visits = w.set_list(vec![(0, 8, 0), (1, 9, 0)]);
+    let visits = w.set_list(vec![(0, 8, 0), (1, 10, 1 << PAINT)]);
     assert_eq!(w.root::<Taps>().ids, ids, "kept");
-    assert_eq!((visits.compares(), visits.skips()), (2, 1));
+    assert_eq!((visits.compares(), visits.skips()), (2, 0));
     assert_eq!(
-        (1..6).map(|lane| visits.lane(lane)).collect::<Vec<_>>(),
-        [0; 5],
-        "the root's Build alone ran: no lane of the rebound child"
+        (0..6).map(|lane| visits.lane(lane)).collect::<Vec<_>>(),
+        [1, 0, 0, 1, 0, 0],
+        "the root's Build, and the second child's Paint alone"
     );
-    assert_eq!(visits.lane(BUILD), 1);
     w.send(&press(50.0, 50.0));
     assert_eq!(w.seen(ids[0], &["down"]), ["down 7", "down 8"]);
     for id in ids {
@@ -1876,20 +1913,23 @@ fn a_reconciled_handlers_context_is_its_own() {
     );
 }
 
-/// What a reconcile's child's handler asks comes back to the dispatch: a
-/// down's capture holds the pointer, a captured move's release gives it
-/// back, and a move's focus moves the focus. A focus event's handler
-/// asks for it and does not get it.
+/// What a reconcile's child's handler does comes back to the dispatch: a
+/// down's capture holds the pointer, its state write lands (made while it
+/// holds its props), a captured move's release gives the pointer back, a
+/// move's capture does nothing, and a move's focus moves the focus. A
+/// focus event's handler asks for it and does not get it.
 #[test]
 fn a_reconciled_handlers_asks_come_back() {
-    let mut w = Window::taps(vec![(0, 7, 0), (1, 9, 0)]);
+    let mut w = Window::taps(vec![(0, 7, Tap::RELEASES), (1, 9, 0)]);
     let ids = w.root::<Taps>().ids.clone();
     w.send(&[pointer(Some(true), 50.0, 50.0)]);
     assert_eq!(w.phases.captor(), Some(ids[0]), "the down captured");
     assert_eq!(w.phases.focused(), Some(ids[0]), "the down focused it");
+    assert_eq!(w.ticks(), 7, "the down wrote its props");
     w.send(&[pointer(None, 60.0, 50.0)]);
     assert_eq!(w.phases.captor(), None, "the captured move released");
     w.send(&[pointer(None, 150.0, 50.0)]);
+    assert_eq!(w.phases.captor(), None, "a move's capture, button held");
     assert_eq!(
         w.phases.focused(),
         Some(ids[1]),
