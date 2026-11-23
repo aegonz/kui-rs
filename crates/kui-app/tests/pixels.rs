@@ -4,12 +4,13 @@
 
 use image::RgbaImage;
 use kui_app::RESYNC_ASKS;
-use kui_app::testing::{Env, Harness};
+use kui_app::testing::{Env, Harness, Step};
 use kui_core::cells::Local;
 use kui_core::input::{Event, Handled};
 use kui_core::node::{LaneBits, NodeFlags};
 use kui_core::phase::{self, Body, EventCx, PaintCx, Rd, StateId, lane};
 use kui_counters::alloc::Counting;
+use kui_host::event::WindowEvent;
 use kui_oracle::{Item, OracleTolerance, Scene};
 use kui_records::{
     DashEntry, DeltaFlags, FrameDelta, Layer, Paint, PropId, QuadRec, RowIndex, RowKind, RowLocal,
@@ -280,6 +281,71 @@ fn a_click_changes_the_frames_records_and_pixels() {
             assert_eq!(before, after);
         }
     }
+}
+
+/// The window's renderer.
+fn renderer(harness: &Harness) -> &kui_render::WindowRenderer {
+    harness
+        .core()
+        .drawing()
+        .expect("a drawing window")
+        .renderer()
+}
+
+/// Its frames submitted and the newest submission its fence numbered.
+fn submitted(harness: &Harness) -> (u64, u64) {
+    let renderer = renderer(harness);
+    (renderer.counters().frames, renderer.last_submission())
+}
+
+/// An idle window acquires nothing, and nor does a frame whose Paint ran
+/// but changed nothing: the renderer's identical composite draws and
+/// submits nothing, and the loop acquires no drawable. Control: a changed
+/// tile is drawn and presented.
+#[test]
+fn idle_acquires_nothing() {
+    let mut harness = Harness::new(Env::PANEL.with_pixels(), Tiles::new());
+    assert_eq!(harness.steps(30), Step::default(), "idle: nothing built");
+    let before = submitted(&harness);
+    edit(&mut harness, |_| {});
+    let step = harness.step();
+    assert_eq!(
+        (step.builds, step.clean, step.frames),
+        (1, 1, 0),
+        "Paint ran, nothing changed: no acquire {step:?}"
+    );
+    assert_eq!(submitted(&harness), before, "no retained pass, no submit");
+    edit(&mut harness, |tiles| tiles.colors[1] = Color::rgb(9, 9, 9));
+    let step = harness.step();
+    assert_eq!(
+        (step.builds, step.clean, step.frames),
+        (1, 0, 1),
+        "{step:?}"
+    );
+    assert_eq!(submitted(&harness).0, before.0 + 1, "one retained pass");
+    assert_matches_the_oracle(&harness);
+}
+
+/// An identical frame with a repaint owed (a redraw request) presents the
+/// retained target as it is: an acquire and the composite, with no
+/// retained pass, and the renderer's fence untouched.
+#[test]
+fn an_identical_frame_owing_a_repaint_presents_without_a_retained_pass() {
+    let mut harness = Harness::new(Env::PANEL.with_pixels(), Tiles::new());
+    harness.steps(4);
+    let before = submitted(&harness);
+    let pixels = harness.pixels();
+    edit(&mut harness, |_| {});
+    harness.send(WindowEvent::RedrawRequested);
+    let step = harness.step();
+    assert_eq!(
+        (step.builds, step.clean, step.frames),
+        (1, 1, 1),
+        "one present, nothing new drawn: {step:?}"
+    );
+    assert_eq!(submitted(&harness), before, "no retained pass, no submit");
+    assert_eq!(harness.pixels(), pixels, "the target as it was");
+    assert_eq!(harness.steps(30), Step::default(), "then nothing");
 }
 
 #[test]

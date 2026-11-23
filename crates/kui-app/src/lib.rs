@@ -8,8 +8,8 @@
 //! ingest, then Build to Props, laid out in the window's viewport, which a
 //! resize or a scale change sets), and applies and renders the records
 //! Paint and Props wrote, all on the window's one UI thread; the encode
-//! copies the retained target onto the drawable. It reads no clock. The
-//! cursor its bodies ask for goes to the host through kui-host's
+//! composites the retained target onto the drawable. It reads no clock.
+//! The cursor its bodies ask for goes to the host through kui-host's
 //! `HostCallCell`, once per change.
 //!
 //! [`run`] opens a `CoreWindow` on screen: winit on the main thread, which
@@ -28,8 +28,8 @@ mod drawing;
 mod runner;
 mod window;
 
+pub use drawing::{Drawable, Drawing};
 pub use runner::{RunError, WindowOptions, run};
-pub use drawing::{Blit, Drawing};
 pub use window::{CoreWindow, RESYNC_ASKS, Viewport};
 
 #[cfg(feature = "testing")]

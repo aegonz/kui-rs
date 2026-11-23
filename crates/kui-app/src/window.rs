@@ -21,7 +21,7 @@ use kui_host::input::{
 use kui_records::{DeltaCapacity, FrameDelta};
 use winit::window::CursorIcon;
 
-use crate::drawing::{Blit, Drawing};
+use crate::drawing::{Drawable, Drawing, Present};
 
 /// Frames in a row a window asks for while its renderer asks for FULL.
 ///
@@ -452,7 +452,8 @@ impl CoreWindow {
         self.builds
     }
 
-    /// Frames built that showed nothing new.
+    /// Frames built that showed nothing new: no retained pass, so at most
+    /// the composite of an owed repaint.
     pub const fn clean(&self) -> u64 {
         self.clean
     }
@@ -509,16 +510,20 @@ impl CoreWindow {
         }
     }
 
-    /// One frame on the UI thread: the phases, then apply and render.
-    /// Returns whether the loop presents it: Paint or Props ran (or the
-    /// frame was FULL), or a repaint was owed.
+    /// One frame on the UI thread: the phases, then apply and render
+    /// (only what changed is drawn again). Returns whether the loop
+    /// acquires and presents it ([`Present::decide`]): the renderer drew
+    /// it (with no renderer: Paint or Props ran, or the frame was FULL), or
+    /// a repaint was owed, and the device is not lost.
     fn frame(&mut self) -> bool {
         let shown = self.phases.frame(self.full, &mut self.delta).shown;
         let mut resync = false;
+        let mut rendered = None;
         if shown && let Some(drawing) = &mut self.drawing {
             let applied = drawing.renderer.apply(&self.delta);
-            let drawn = drawing.renderer.render_full(&drawing.target);
+            let drawn = drawing.renderer.render(&drawing.target);
             resync = applied.resync_requested || drawn.awaiting_resync;
+            rendered = Some(drawn);
         }
         // A shown frame answers the FULL duty, unless the renderer asked
         // for another; a clean one leaves it owed.
@@ -529,17 +534,21 @@ impl CoreWindow {
         self.resync = resync && self.resync_run <= RESYNC_ASKS;
         self.delta.reset();
         self.builds += 1;
-        if !shown {
+        // An owed repaint presents the target as it is; a new frame pays it
+        // too. A lost device presents nothing, and the repaint stays owed.
+        let lost = self.drawing.as_ref().is_some_and(Drawing::lost);
+        let present = Present::decide(shown, rendered.as_ref(), self.repaint_owed, lost);
+        if present != Present::Nothing {
+            self.repaint_owed = false;
+        }
+        if present != Present::RetainedAndComposite {
             self.clean += 1;
         }
-        // An owed repaint presents the target as it is: nothing to apply.
-        // A shown frame pays it too.
-        let owed = std::mem::take(&mut self.repaint_owed);
-        shown || owed
+        present != Present::Nothing
     }
 }
 
-impl<T: Blit> UiCore<T> for CoreWindow {
+impl<T: Drawable> UiCore<T> for CoreWindow {
     /// Pointer and key input waits in the window's [`Pending`], coalesced,
     /// for the next produce point; the scheduler times it itself. A
     /// trackpad sequence kui-core still holds open when another starts (a
@@ -641,9 +650,10 @@ impl<T: Blit> UiCore<T> for CoreWindow {
         self.repaint_owed = true;
     }
 
+    /// The retained target is composited onto the drawable.
     fn encode(&mut self, target: &mut T) {
         if let Some(drawing) = &self.drawing {
-            target.blit(&drawing.target);
+            target.composite(drawing);
         }
     }
 }

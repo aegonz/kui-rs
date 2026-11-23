@@ -194,6 +194,9 @@ pub struct EffectRec {
     /// The area the effect covers, in the local units of the record's row.
     pub rect: [f32; 4],
     /// The index of the effect's parameters in the effect-parameter buffer.
+    /// Each entry has one fixed size, whatever the effect (a blur's radius
+    /// and its source reach among them), written through an
+    /// effect-parameter stream of the frame delta.
     pub params: u32,
     /// Which effect (blur, backdrop); the values are assigned with the
     /// effects.

@@ -29,6 +29,7 @@ use kui_records::{
     DashEntry, DeltaFlags, FrameDelta, FrameGlobals, LineRec, PaletteEntry, QuadRec, RowResolved,
 };
 
+use crate::composite;
 use crate::device::{DeviceShared, LockWaits};
 use crate::encode::{
     DAMAGE_AREAS, DAMAGE_SLOTS, DamageStats, EncodeStats, Encoder, Gathered, GpuTimer, Prepared,
@@ -91,7 +92,9 @@ pub struct WindowConfig {
     /// the staged-copy list once, at one 32-byte entry per 16 bytes of a
     /// region (4 MB of CPU memory for the default 2 MB region).
     pub staging_region_bytes: u64,
-    /// The colour a full redraw clears to (linear, premultiplied).
+    /// The colour a full redraw clears to, a damaged rect is filled with
+    /// before its draws, and the composite shows past the retained target
+    /// (linear, premultiplied).
     pub clear: wgpu::Color,
     /// Frames of pass timestamps kept for [`WindowRenderer::read_gpu_times`];
     /// 0 turns them off.
@@ -132,6 +135,9 @@ static NEXT_TARGET: AtomicU64 = AtomicU64::new(1);
 pub struct RetainedTarget {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+    /// The composite's bind group over the view, made with the target, so
+    /// no frame makes one.
+    composite: wgpu::BindGroup,
     /// Its identity: a window damages only the picture it drew into it.
     id: u64,
 }
@@ -159,9 +165,63 @@ impl RetainedTarget {
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let composite = composite::group(shared.device(), &shared.composite, &view);
         Self {
             texture,
             view,
+            composite,
+            id: NEXT_TARGET.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+
+    /// A `width` × `height` target holding `pixels` (B, G, R, A:
+    /// sRGB-encoded, rows packed), as if a frame had drawn them: a test's
+    /// texels of known value. It can also be written by a copy.
+    ///
+    /// # Panics
+    ///
+    /// When `pixels` is not `width` × `height` × 4 bytes.
+    #[cfg(feature = "testing")]
+    pub fn from_pixels(shared: &DeviceShared, width: u32, height: u32, pixels: &[u8]) -> Self {
+        assert_eq!(
+            pixels.len(),
+            (width * height * 4) as usize,
+            "a whole target"
+        );
+        let size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let texture = shared.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("kui test target"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: TARGET_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        shared.queue().write_texture(
+            texture.as_image_copy(),
+            pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            size,
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let composite = composite::group(shared.device(), &shared.composite, &view);
+        Self {
+            texture,
+            view,
+            composite,
             id: NEXT_TARGET.fetch_add(1, Ordering::Relaxed),
         }
     }
@@ -1284,6 +1344,67 @@ impl WindowRenderer {
         {
             report.encode_ns = report.draw_list_ns + start.elapsed().as_nanos() as u64;
         }
+    }
+
+    /// Record the composite of `target`, as this window's frames left it,
+    /// onto `drawable` (a window's drawable, in [`RetainedTarget::FORMAT`])
+    /// into `encoder`, which the caller submits. The drawable is cleared to
+    /// the window's clear colour and takes the target's pixels where the
+    /// target covers it, from the top left. The window's own frame is
+    /// untouched: no frame number, no upload, no submission of its own, and
+    /// nothing made (the target carries its bind group). On a lost device
+    /// wgpu drops the calls without a panic (tested), so the caller need
+    /// not check.
+    ///
+    /// # Panics
+    ///
+    /// When `drawable` is not in [`RetainedTarget::FORMAT`].
+    pub fn composite(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &RetainedTarget,
+        drawable: &wgpu::Texture,
+    ) {
+        self.composite_timed(encoder, target, drawable, None);
+    }
+
+    /// As [`Self::composite`], its pass writing `timestamps` (the caller's
+    /// query set): for an external timer, the bench's harness.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::composite`].
+    pub fn composite_timed(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &RetainedTarget,
+        drawable: &wgpu::Texture,
+        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) {
+        let _own = AllocRegion::Own.enter();
+        let pipelines = &self.shared.composite;
+        // The layers, bottom first: the retained target alone until the
+        // float layer lands.
+        let layers = [composite::Layer {
+            group: &target.composite,
+            size: target.size(),
+        }];
+        composite::encode(
+            encoder,
+            pipelines,
+            &layers,
+            drawable,
+            self.config.clear,
+            timestamps,
+        );
+    }
+
+    /// The newest submission the window's fence has numbered (its own
+    /// frames' and staged copies'): a test's check that a frame submitted
+    /// nothing.
+    #[cfg(feature = "testing")]
+    pub fn last_submission(&self) -> u64 {
+        self.uploader.fence().last
     }
 
     /// Every counter so far.

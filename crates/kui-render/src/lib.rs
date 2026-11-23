@@ -31,6 +31,7 @@
 #![deny(unsafe_code)]
 
 mod bounds_tree;
+mod composite;
 mod device;
 mod encode;
 mod gpu;

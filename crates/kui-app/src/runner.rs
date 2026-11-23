@@ -21,7 +21,7 @@
 //!   [`WindowLoop`] paces every frame to the window's display. The
 //!   window's [`CoreWindow`] dispatches the waiting input at each frame's
 //!   produce point, runs the phases and draws into its retained target,
-//!   and the encode copies that target onto the drawable.
+//!   and the encode composites that target onto the drawable.
 //! - **Host calls.** The window writes a changed cursor into its
 //!   [`HostCallCell`], which wakes the main thread through the event
 //!   loop's proxy without waiting for it. The main thread makes the owed
@@ -71,6 +71,7 @@ use kui_host::graphics::{DeviceAccess, SurfaceOptions, WindowSurface};
 use kui_host::window::WindowId as HostWindowId;
 use kui_host::window::WindowPresentation;
 use kui_host::window::display_info::WindowDisplay;
+use kui_records::PaletteEntry;
 use kui_render::{
     DeviceOptions, DeviceShared, NoAdapter, RetainedTarget, UploadRoute, WindowConfig,
 };
@@ -97,10 +98,15 @@ pub struct WindowOptions {
     pub resizable: bool,
     /// The phases' settings.
     pub config: Config,
-    /// The renderer's capacities.
+    /// The renderer's capacities. Its `clear` is not read: the background
+    /// sets it.
     pub renderer: WindowConfig,
-    /// The colour the layer shows before the first frame, and beside the
-    /// last frame during a live resize.
+    /// The colour the layer shows before the first frame and beside the
+    /// last frame during a live resize, the renderer's clear colour, and
+    /// what the composite shows where the retained target does not reach:
+    /// one colour for all three when it is opaque. A translucent one is not
+    /// the same on the layer (straight alpha) and the opaque drawable (the
+    /// premultiplied colour): KUI's windows are opaque.
     pub background: Color,
 }
 
@@ -312,6 +318,34 @@ fn viewport(size: PhysicalSize<u32>, scale: f64) -> Viewport {
     }
 }
 
+/// The renderer's clear colour for a window of `background`: the colour
+/// as the palette holds one (linear, premultiplied), so the retained
+/// target's clear, a damaged rect's fill and the composite's clear all
+/// store the layer's colour. Only an opaque background looks the same on
+/// the layer and the drawable: the layer shows a translucent one with its
+/// alpha, the opaque drawable shows the premultiplied colour.
+fn clear_colour(background: Color) -> wgpu::Color {
+    let [r, g, b, a] = PaletteEntry::from_color(background).rgba.map(f64::from);
+    wgpu::Color { r, g, b, a }
+}
+
+/// The surface's options and the renderer's config for a window of
+/// `options`. The composite is a render pass, so the drawable asks no
+/// usage but `RENDER_ATTACHMENT` and the layer keeps `framebufferOnly`;
+/// the renderer clears to the background ([`clear_colour`]).
+fn drawing_options(options: &WindowOptions) -> (SurfaceOptions, WindowConfig) {
+    let surface = SurfaceOptions {
+        format: Some(RetainedTarget::FORMAT),
+        extra_usages: wgpu::TextureUsages::empty(),
+        background: options.background,
+    };
+    let renderer = WindowConfig {
+        clear: clear_colour(options.background),
+        ..options.renderer
+    };
+    (surface, renderer)
+}
+
 /// The geometry of a content `size` in device pixels at `scale`.
 fn geometry(size: PhysicalSize<u32>, scale: f64) -> WindowGeometry {
     WindowGeometry::new(
@@ -373,9 +407,10 @@ impl App {
         );
         let scale = window.scale_factor();
         // The renderer submits and polls through the device's maintain
-        // lock, so the copy onto the drawable is submitted the same way, and
-        // every configure runs under it: another window's submit during a
-        // configure's wait for the device to go idle fails the configure.
+        // lock, so the composite onto the drawable is submitted the same
+        // way, and every configure runs under it: another window's submit
+        // during a configure's wait for the device to go idle fails the
+        // configure.
         let (submit_on, configure_on) = (Arc::clone(&self.shared), Arc::clone(&self.shared));
         let access = DeviceAccess {
             submit: Box::new(move |commands| {
@@ -383,17 +418,14 @@ impl App {
             }),
             configure: Box::new(move |surface, config| configure_on.configure(surface, config)),
         };
+        let (surface_options, renderer) = drawing_options(options);
         let surface = WindowSurface::new(
             &self.instance,
             &self.adapter,
             self.shared.device(),
             self.shared.queue(),
             Arc::clone(&window),
-            SurfaceOptions {
-                format: Some(RetainedTarget::FORMAT),
-                extra_usages: wgpu::TextureUsages::COPY_DST,
-                background: options.background,
-            },
+            surface_options,
             access,
         )
         .map_err(|error| error.to_string())?;
@@ -407,7 +439,7 @@ impl App {
             window_vsync_source(&window, period, Arc::clone(&wake) as _, true);
         let link = LinkThread::global().register(source, Arc::clone(&wake) as _);
         let first = viewport(window.inner_size(), scale);
-        let drawing = Drawing::new(&self.shared, options.renderer, first);
+        let drawing = Drawing::new(&self.shared, renderer, first);
         // Covered until the window server reports it visible: the loop and
         // the core start alike, since no event reports the start.
         let occluded = true;
@@ -826,6 +858,55 @@ mod tests {
         ] {
             assert!(one(other).is_none());
         }
+    }
+
+    /// The renderer clears to the background as the palette holds it:
+    /// linear and premultiplied.
+    #[test]
+    fn the_clear_colour_is_the_background_linear_and_premultiplied() {
+        let clear = |color| {
+            let wgpu::Color { r, g, b, a } = clear_colour(color);
+            [r, g, b, a]
+        };
+        assert_eq!(clear(Color::rgb(0, 0, 0)), [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(clear(Color::rgb(255, 255, 255)), [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(clear(Color::rgba(255, 0, 0, 0)), [0.0; 4]);
+        let [r, g, b, a] = clear(Color::rgba(255, 128, 0, 128));
+        let half = 128.0 / 255.0;
+        assert!((a - half).abs() < 1e-6, "{a}");
+        assert!((r - half).abs() < 1e-6, "{r}");
+        // sRGB 128 is linear 0.2158; premultiplied by the alpha.
+        assert!((g - 0.215_861 * half).abs() < 1e-5, "{g}");
+        assert_eq!(b, 0.0);
+    }
+
+    /// The drawable asks no usage but `RENDER_ATTACHMENT`, in the retained
+    /// target's format, and the renderer clears to the background; the
+    /// renderer's capacities pass through.
+    #[test]
+    fn a_window_draws_through_a_framebuffer_only_drawable() {
+        let background = Color::rgb(30, 60, 90);
+        let options = WindowOptions {
+            background,
+            renderer: WindowConfig {
+                max_quads: 1_234,
+                ..WindowConfig::default()
+            },
+            ..WindowOptions::default()
+        };
+        let (surface, renderer) = drawing_options(&options);
+        assert_eq!(surface.extra_usages, wgpu::TextureUsages::empty());
+        assert_eq!(surface.format, Some(RetainedTarget::FORMAT));
+        assert_eq!(surface.background, background);
+        assert_eq!(renderer.clear, clear_colour(background));
+        assert_eq!(
+            WindowConfig {
+                clear: options.renderer.clear,
+                ..renderer
+            },
+            options.renderer,
+            "the capacities pass through"
+        );
     }
 
     /// The core's viewport is the content in device pixels, at the

@@ -241,6 +241,15 @@ const BINDING_FIRST_TEXTURE: u32 = 19u;
     };
 }
 
+macro_rules! composite_wgsl {
+    () => {
+        "const KUI_COMPOSITE_GROUP: u32 = 0u;
+const BINDING_COMPOSITE_SOURCE: u32 = 0u;
+@group(KUI_COMPOSITE_GROUP) @binding(BINDING_COMPOSITE_SOURCE) var kui_composite_source: texture_2d<f32>;
+"
+    };
+}
+
 /// The flag bits and colour-word fields as WGSL constants.
 pub const RECORD_FLAGS_WGSL: &str = flags_wgsl!();
 /// `struct QuadRec`.
@@ -279,6 +288,13 @@ pub const FRAME_GLOBALS_WGSL: &str = frame_globals_wgsl!();
 /// declared by the PRs that define their element types.
 /// Needs [`RECORDS_WGSL`] before it.
 pub const BINDINGS_WGSL: &str = bindings_wgsl!();
+
+/// The composite's binding numbers and its one binding.
+///
+/// The binding is the layer's texture it reads, the retained target
+/// ([`crate::bindings::composite`]). The composite's shader starts with
+/// it; it needs nothing before it.
+pub const COMPOSITE_WGSL: &str = composite_wgsl!();
 
 /// The flag constants and every struct, in one string.
 pub const RECORDS_WGSL: &str = concat!(

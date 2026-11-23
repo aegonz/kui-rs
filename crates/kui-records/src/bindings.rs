@@ -58,6 +58,19 @@ pub const GLYPH_HEAP: u32 = 18;
 /// The first texture or sampler binding (RGBA array, images, a sampler).
 pub const FIRST_TEXTURE: u32 = 19;
 
+/// The composite's bind group, apart from the window's.
+///
+/// The composite reads the retained target the window's group draws
+/// into, so it has its own layout. Its numbers, and their typed
+/// declarations, are in [`crate::wgsl::COMPOSITE_WGSL`].
+pub mod composite {
+    /// The composite's one bind group, bound once per layer.
+    pub const GROUP: u32 = 0;
+    /// The layer's texture (the retained target), a `texture_2d<f32>`
+    /// read by `textureLoad`.
+    pub const SOURCE: u32 = 0;
+}
+
 /// The vertex entry point that reads `slab[order[instance_index]]`.
 pub const VS_ORDERED: &str = "vs_ordered";
 /// The vertex entry point that reads `slab[instance_index]`, for big

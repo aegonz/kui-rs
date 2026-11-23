@@ -42,6 +42,12 @@ pub(crate) fn encoder(device: &wgpu::Device) -> wgpu::CommandEncoder {
     })
 }
 
+/// A default view of `texture`: a drawable's, each frame.
+pub(crate) fn view(texture: &wgpu::Texture) -> wgpu::TextureView {
+    let _wgpu = AllocRegion::Wgpu.enter();
+    texture.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
 /// One buffer-to-buffer copy.
 pub(crate) fn copy_buffer(
     encoder: &mut wgpu::CommandEncoder,
@@ -124,6 +130,20 @@ impl<'e> Pass<'e> {
         pass.set_bind_group(kui_records::bindings::GROUP, group, &[]);
     }
 
+    /// Bind `pipeline` and `group` at `index`: a pass of another layout,
+    /// such as the composite's.
+    pub(crate) fn bind_at(
+        &mut self,
+        pipeline: &wgpu::RenderPipeline,
+        index: u32,
+        group: &wgpu::BindGroup,
+    ) {
+        let _wgpu = AllocRegion::Wgpu.enter();
+        let pass = self.pass();
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(index, group, &[]);
+    }
+
     /// Switch to `pipeline`, keeping the bind group: the next kind.
     pub(crate) fn switch(&mut self, pipeline: &wgpu::RenderPipeline) {
         let _wgpu = AllocRegion::Wgpu.enter();
@@ -143,9 +163,10 @@ impl<'e> Pass<'e> {
         self.pass().set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
     }
 
-    /// Draw the fill pipeline's one triangle, bound with [`Self::bind`]:
-    /// the scissor's rect takes the clear colour.
-    pub(crate) fn fill(&mut self) {
+    /// Draw one triangle over the whole attachment, kept to the scissor's
+    /// rect: the fill pipeline's (bound with [`Self::bind`]: the rect takes
+    /// the clear colour) or the composite's (bound with [`Self::bind_at`]).
+    pub(crate) fn triangle(&mut self) {
         let _wgpu = AllocRegion::Wgpu.enter();
         self.pass().draw(0..3, 0..1);
     }
