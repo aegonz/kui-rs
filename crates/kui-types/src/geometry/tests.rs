@@ -438,6 +438,27 @@ mod edge_insets_tests {
     fn test_edge_insets_is_zero() {
         assert!(EdgeInsets::ZERO.is_zero());
         assert!(!EdgeInsets::all(1.0).is_zero());
+        // Each edge alone counts.
+        for one in [
+            EdgeInsets {
+                left: 1.0,
+                ..EdgeInsets::ZERO
+            },
+            EdgeInsets {
+                top: 1.0,
+                ..EdgeInsets::ZERO
+            },
+            EdgeInsets {
+                right: 1.0,
+                ..EdgeInsets::ZERO
+            },
+            EdgeInsets {
+                bottom: 1.0,
+                ..EdgeInsets::ZERO
+            },
+        ] {
+            assert!(!one.is_zero(), "{one:?}");
+        }
     }
 }
 

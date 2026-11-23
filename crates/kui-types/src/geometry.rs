@@ -707,9 +707,11 @@ impl Align2 {
 
 /// Padding/margin values for all four edges.
 ///
-/// The constructors name what they set: [`Self::all`], [`Self::symmetric`],
-/// [`Self::horizontal_only`] and [`Self::vertical_only`]. Edges that all
-/// differ take the struct literal, which names each one:
+/// The constructors name what they set: [`Self::all`],
+/// [`Self::horizontal_only`], [`Self::vertical_only`], and
+/// [`Self::symmetric`], whose across value comes first, as [`Size`]'s width
+/// and [`Point`]'s x do. Edges that all differ take the struct literal,
+/// which names each one:
 /// `EdgeInsets { left: 8.0, top: 4.0, right: 8.0, bottom: 6.0 }`, or
 /// `EdgeInsets { left: 8.0, ..EdgeInsets::ZERO }` for one edge.
 ///
