@@ -370,11 +370,24 @@ pub enum Event<'a> {
     /// [`Handled::No`] and passes it on. The carve-out: a node that uses
     /// the wheel on purpose (a chart's zoom, a rotary or zoom on a 3D
     /// surface) returns [`Handled::Yes`] and keeps the sequence as a
-    /// scroller does. A still wheel (a trackpad's `Began` can carry no
-    /// delta) has nothing to scroll: a scroll view passes it on, and its
-    /// sequence starts at the first wheel it takes. A scroll view sets
-    /// [`crate::node::NodeFlags::SCROLLS`]: when no node takes the first
-    /// moving wheel, the innermost one keeps the sequence.
+    /// scroller does. A scroll view sets
+    /// [`crate::node::NodeFlags::SCROLLS_X`] or
+    /// [`crate::node::NodeFlags::SCROLLS_Y`] for its axes: when no node
+    /// takes the first moving wheel, the innermost one on its axis keeps
+    /// the sequence, so it gets the rest after it returned `No`.
+    ///
+    /// What a node can rely on:
+    /// - A still wheel (a trackpad's `Began` can carry no delta) has
+    ///   nothing to scroll, and a scroll view passes it on. Still wheels
+    ///   before the first move, a still end among them, go up from the
+    ///   node the sequence began over, like any unkept wheel. So a node
+    ///   hears `Began`, and other still wheels, of sequences it never
+    ///   keeps, with no end after them: it opens no state at `Began` that
+    ///   only an end closes.
+    /// - The sequence a node keeps may start, for that node, at `Changed`,
+    ///   `MomentumBegan` or `Momentum`, with no `Began`.
+    /// - Only the sequence's end (`MomentumEnded` or `Cancelled`) is sure
+    ///   to reach the node that keeps it.
     Wheel {
         /// The pointer's position.
         at: Point,
