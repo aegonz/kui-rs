@@ -426,15 +426,16 @@ pub enum Event<'a> {
     ///   `Program`.
     ///
     /// `visible` is the core's advice on showing a focus ring, after CSS's
-    /// `:focus-visible` heuristic: true when `by` is `Keyboard`, false
-    /// when it is `Pointer`. For `Program` it is the `visible` of the
-    /// focus this one moved from; with none, whether the last input that
-    /// tells was a key press (a key press other than a modifier or lock
-    /// key alone says yes, a button press says no, and moves, wheels, key
-    /// ups and the rest say nothing), and false before any. A widget may
-    /// still show its ring whatever `visible` says, and a text field does:
-    /// CSS matches `:focus-visible` on a text input focused by the pointer
-    /// too.
+    /// `:focus-visible` heuristic as browsers apply it: true when `by` is
+    /// `Keyboard`, false when it is `Pointer`. For `Program` it is whether
+    /// the last input that tells was a key press (a key press other than a
+    /// modifier or lock key alone says yes, whatever else is held; a
+    /// button press says no; moves, wheels, key ups and the rest say
+    /// nothing), and false before any. So a click then arrow keys that
+    /// move the focus by a lease shows the ring, and a click that makes
+    /// the focus fall back hides it. A widget may still show its ring
+    /// whatever `visible` says, and a text field does: CSS matches
+    /// `:focus-visible` on a text input focused by the pointer too.
     FocusGained {
         /// What moved the focus.
         by: FocusCause,
@@ -521,8 +522,8 @@ pub enum FocusCause {
     /// not visible.
     Pointer,
     /// The program: a lease's ask, the fallback when the focused node
-    /// unmounts, or a cancel's handler. Its focus is as visible as the one
-    /// it moved from (see [`Event::FocusGained`]).
+    /// unmounts, or a cancel's handler. Its focus is visible when the last
+    /// input that tells was a key press (see [`Event::FocusGained`]).
     Program,
 }
 
