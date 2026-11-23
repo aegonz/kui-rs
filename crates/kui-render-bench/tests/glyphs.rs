@@ -38,8 +38,8 @@ fn steady_glyph_frames_allocate_nothing_and_take_no_atlas_lock() {
         );
         let taken = run.window().counters().glyphs.lock.taken;
         assert_eq!(
-            taken, 1,
-            "{style:?}: the FULL frame's assignments take it once"
+            taken, 2,
+            "{style:?}: joining the atlas, then the FULL frame's assignments"
         );
         for phase in [Phase::Static, Phase::Tick] {
             // Back to back: the staged route and its waits run too.
@@ -152,8 +152,8 @@ fn a_frame_that_reassigns_every_slot_allocates_nothing() {
     );
     let glyphs = window.counters().glyphs;
     assert_eq!(
-        glyphs.lock.taken, 201,
-        "once a frame that assigns: {glyphs:?}"
+        glyphs.lock.taken, 202,
+        "once to join, then once a frame that assigns: {glyphs:?}"
     );
     assert_eq!((glyphs.pending, glyphs.unplaced), (0, 0), "{glyphs:?}");
 }

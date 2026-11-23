@@ -21,7 +21,10 @@
 //!   ([`EncodeStats`]).
 //! - **Glyphs** draw coverage rasters from one heap the device's windows
 //!   share, each window naming them through its own slot table, assigned
-//!   in its deltas ([`GlyphStats`], [`AtlasStats`]).
+//!   in its deltas ([`GlyphStats`], [`AtlasStats`]). The device's raster
+//!   worker ([`RasterWorker`], on a thread its caller spawns) rasters the
+//!   keys a window's first use or prewarm queues, through a
+//!   [`RasterSource`] its caller builds over the fonts.
 //! - **Allocations** are split by [`regions`]: the renderer's own per steady
 //!   frame are zero; wgpu's are counted apart.
 //! - **`unsafe`** is denied crate-wide; only the mapped-upload module
@@ -40,6 +43,7 @@ mod device;
 mod encode;
 mod gpu;
 mod kinds;
+mod raster_worker;
 pub mod regions;
 mod store;
 mod upload;
@@ -51,6 +55,9 @@ pub use atlas::{
 };
 pub use device::{DeviceOptions, DeviceShared, LockWaits, NoAdapter, upload_from_env};
 pub use encode::{DIRECT_MIN, DamageStats, EncodeMode, EncodeStats};
+pub use raster_worker::{
+    CHUNK as RASTER_CHUNK, Raster, RasterOut, RasterSource, RasterStop, RasterWorker,
+};
 pub use store::StoreStats;
 pub use upload::{TextureWrite, UploadRoute, UploadStats};
 pub use window::{

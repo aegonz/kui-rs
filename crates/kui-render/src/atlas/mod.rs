@@ -1,6 +1,7 @@
 //! The glyph atlas: the device's one heap of coverage rasters, which every
-//! window draws from, the map from a glyph's key to its raster, and each
-//! window's slot table into it ([`SlotTable`]).
+//! window draws from, the map from a glyph's key to its raster, each
+//! window's slot table into it ([`SlotTable`]), and the queues the raster
+//! worker serves (`crate::raster_worker`).
 //!
 //! - **The heap** is one storage buffer of `u32` words at
 //!   `bindings::GLYPH_HEAP`, made whole with the device (4 MB by default,
@@ -11,38 +12,55 @@
 //!   most 64 KB a time under its guard; on the degraded route it is written
 //!   with `queue.write_buffer`.
 //! - **The key map**: one mutex over the map from a glyph's key
-//!   ([`GlyphKeyBits`]) to its entry: where its raster is, its size and
-//!   bearing, whether it is resident, and how many window slots show it.
-//!   A raster goes into a fresh block outside the lock, then a
+//!   ([`GlyphKeyBits`]) to its entry: its state (queued for the raster
+//!   worker, being written, resident, or never placed), where its raster
+//!   is, its size and bearing, how many window slots show or wait for it,
+//!   and which windows wait for it. A key carries its font library's tag,
+//!   so a library that loads a font (a new tag) is a new key space: its
+//!   glyphs are entries of their own. The map, the entries and the
+//!   first-use queue keep room for twice the glyph slots ([`ROOM`]), which
+//!   the worker restores after each chunk, so a frame's new keys grow none
+//!   of them (one that does is counted, [`AtlasStats::frame_grows`]).
+//! - **Requests.** A window slot assigned to a key with no entry makes
+//!   one, queued for the worker's first-use queue, under the lock the
+//!   window takes for its assignments ([`AtlasState::request`]). Prewarm
+//!   queues entries behind every first use; a prewarmed entry a window
+//!   waits on before the worker reached it joins the first-use queue too.
+//! - **Writers.** The raster worker, and the test fill
+//!   ([`crate::DeviceShared::fill_glyph`], `testing`). A writer holds the
+//!   writer lock from taking the block to marking it resident (the state
+//!   lock is taken inside it, never the other way), so a second writer of
+//!   the same key finds it resident or unplaced, never half written. A
+//!   raster goes into a fresh block outside the state lock, then a
 //!   `fence(SeqCst)` (on x86-64 an `mfence`, which drains the
 //!   write-combining buffers a mapped buffer's stores sit in), then it is
 //!   marked resident under the lock. A frame thread that finds the entry
 //!   resident takes the same lock after that, so the bytes are written
 //!   before it names them in its slot table, and before its submission
-//!   reads them. The map and the entries are reserved from the heap's
-//!   size ([`reserved_entries`]); a heap of smaller glyphs grows them on
-//!   a writer's thread, under the lock.
-//! - **Writers.** Only the test fill writes the heap yet
-//!   ([`crate::DeviceShared::fill_glyph`], `testing`). A writer holds the
-//!   writer lock from taking the block to marking it resident (the state
-//!   lock is taken inside it, never the other way), so a second writer of
-//!   the same key finds it resident or unplaced, never half written. No
-//!   frame thread writes the heap or takes the writer lock: a frame thread
-//!   only looks keys up and counts references, and only on a frame whose
-//!   delta assigns or resets slots.
+//!   reads them. No frame thread writes the heap or takes the writer lock.
+//! - **Waits** (`wait`). Each window that waits on rasters holds one bit
+//!   of an entry's waiters. When an entry is done (resident, or never
+//!   placed) its waiting windows are told under the lock: each one's
+//!   landed flag is set, one inside its first-use wait is woken once
+//!   nothing it waits on is left, and one registered for the rest is owed
+//!   one call of its waker, made after the writer's chunk, outside the
+//!   lock.
 //!
-//! A raster that cannot be placed (the heap is full, or it is larger than
-//! the heap) is counted once and its entry says so: every slot assigned to
-//! it draws nothing, with no retry.
+//! A raster that cannot be placed (the heap is full, it is larger than the
+//! heap, it is a colour glyph, its face is unknown) is counted once and
+//! its entry says so: every slot assigned to it draws nothing, with no
+//! retry.
 
 mod heap;
 mod slots;
+mod wait;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering, fence};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-use kui_records::GlyphKeyBits;
+use kui_records::{GLYPH_SLOTS, GlyphKeyBits};
 
 use crate::device::{LockWaits, lock_counted};
 use crate::upload::UploadRoute;
@@ -51,20 +69,28 @@ use heap::HeapAlloc;
 
 pub use slots::GlyphStats;
 pub(crate) use slots::SlotTable;
+pub(crate) use wait::GlyphWaiter;
+use wait::WindowWait;
 
 /// The glyph heap's size when [`crate::DeviceOptions`] names none: 4 MB.
-/// A 13 px ASCII set takes about 10 KB at 1x and 40 KB at 2x.
+/// A 13 px ASCII set takes about 10 KB at 1x and 40 KB at 2x; the prewarm
+/// of ten declared styles is about 3,800 rasters.
 pub const DEFAULT_HEAP_BYTES: u64 = 4 << 20;
+
+/// Free entries the key map, the entry list and the first-use queue keep
+/// room for: twice the glyph slots, so a frame's assignments (at most one
+/// new key a slot) make their entries without growing any of them.
+const ROOM: usize = 2 * GLYPH_SLOTS as usize;
 
 /// Entries the key map holds room for when the device is made for a heap
 /// of `bytes`: one for every 512 heap bytes (8,192 for the default heap;
 /// a 13 px Latin glyph takes about 100 bytes at 1x and 400 at 2x), from
-/// 1,024 to 65,536 (about 4 MB of map and entries). More grow the map, on
-/// a writer's thread only.
+/// [`ROOM`] to 65,536 (about 4 MB of map and entries). More grow the map,
+/// on the worker's thread.
 fn reserved_entries(bytes: u64) -> usize {
     usize::try_from(bytes / 512)
         .unwrap_or(usize::MAX)
-        .clamp(1024, 65_536)
+        .clamp(ROOM, 65_536)
 }
 
 /// A glyph's coverage raster, as a rasterizer gives it.
@@ -86,10 +112,16 @@ pub enum GlyphUnplaced {
     AtlasFull,
     /// It is larger than the whole heap.
     TooLarge,
-    /// Its coverage is not w × h bytes (no entry is made).
+    /// Its coverage is not w × h bytes.
     Malformed,
     /// The heap could not be written: the device is lost.
     Lost,
+    /// It is a colour glyph: colour rasters are not drawn yet.
+    Color,
+    /// The raster source knows no face for it, or its face did not open.
+    UnknownFace,
+    /// The raster source failed on it (it panicked).
+    RasterFailed,
 }
 
 impl std::fmt::Display for GlyphUnplaced {
@@ -99,6 +131,9 @@ impl std::fmt::Display for GlyphUnplaced {
             Self::TooLarge => "the glyph is larger than the glyph heap",
             Self::Malformed => "the coverage is not width x height bytes",
             Self::Lost => "the device is lost",
+            Self::Color => "colour glyphs are not drawn yet",
+            Self::UnknownFace => "the raster source knows no face for the glyph",
+            Self::RasterFailed => "the raster source failed on the glyph",
         })
     }
 }
@@ -108,16 +143,29 @@ impl std::error::Error for GlyphUnplaced {}
 /// The device's glyph atlas, cumulative counters and gauges.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct AtlasStats {
-    /// Gauge: glyphs with an entry, resident, being written or unplaced.
+    /// Gauge: glyphs with an entry, queued, being written, resident or
+    /// unplaced.
     pub entries: u32,
+    /// Gauge: of those, the ones queued for the raster worker.
+    pub queued: u32,
     /// Gauge: of those, the resident ones.
     pub resident: u32,
-    /// Gauge: entries at least one window's slot shows.
+    /// Gauge: entries at least one window's slot shows or waits for.
     pub referenced: u32,
     /// Gauge: heap bytes the blocks hold.
     pub heap_used: u64,
     /// The heap's size in bytes.
     pub heap_bytes: u64,
+    /// Entries a window's first use made: a slot assigned to a key with
+    /// none.
+    pub first_use: u64,
+    /// Entries prewarm made.
+    pub prewarmed: u64,
+    /// Rasters the worker asked its source for, empty and failed ones
+    /// included.
+    pub rastered: u64,
+    /// Nanoseconds the worker spent rastering and writing, in all.
+    pub raster_ns: u64,
     /// Rasters written into the heap.
     pub rasters: u64,
     /// Their coverage bytes.
@@ -130,11 +178,27 @@ pub struct AtlasStats {
     pub malformed: u64,
     /// Rasters whose heap write failed (a lost device).
     pub lost: u64,
+    /// Glyphs not placed because they are colour glyphs (drawn as
+    /// nothing).
+    pub color: u64,
+    /// Glyphs not placed because the raster source knew no face for them.
+    pub unknown_face: u64,
+    /// Glyphs not placed because the raster source panicked on them.
+    pub raster_failed: u64,
+    /// Times a frame thread grew the key map, the entry list or the
+    /// first-use queue (an allocation on a frame): more new keys between
+    /// two of the worker's chunks than the room they keep (twice the glyph
+    /// slots).
+    pub frame_grows: u64,
+    /// Times the raster worker's thread did not get its QoS class.
+    pub qos_failures: u64,
 }
 
 /// An entry's state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
+    /// Waiting for a writer: slots assigned to it wait.
+    Queued,
     /// Its block is being written: slots assigned to it wait.
     Writing,
     /// Its raster is in the heap.
@@ -146,13 +210,18 @@ enum State {
 /// One glyph's place in the atlas.
 #[derive(Debug, Clone, Copy)]
 struct Entry {
+    key: GlyphKeyBits,
     state: State,
     /// The raster's heap byte offset.
     location: u32,
     size: [u16; 2],
     bearing: [i16; 2],
-    /// Window slots that show it.
+    /// Window slots that show it or wait for it.
     refs: u32,
+    /// The windows waiting for it, one bit each (`wait`).
+    waiters: u64,
+    /// It is in the first-use queue (or was, and was taken).
+    urgent: bool,
 }
 
 /// What a slot assigned to a key shows, found under the atlas lock.
@@ -166,14 +235,14 @@ pub(crate) enum Lookup {
         size: [u16; 2],
         bearing: [i16; 2],
     },
-    /// Not in the heap yet.
-    Pending,
+    /// Entry `id`, not in the heap yet.
+    Pending { id: u32 },
     /// Never placed: drawn as nothing.
     Unplaced,
 }
 
-/// A glyph key's hash: the four words mixed once. The map's hasher only
-/// carries it.
+/// A glyph key's hash: the four words mixed once, as two `u64`s. The
+/// map's hasher only carries it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct MapKey(GlyphKeyBits);
 
@@ -215,17 +284,51 @@ pub(crate) struct AtlasState {
     entries: Vec<Entry>,
     alloc: HeapAlloc,
     stats: AtlasStats,
+    /// Entries a window waits on, oldest first, for the worker; each is
+    /// pushed once ([`Entry::urgent`]).
+    first_use: VecDeque<u32>,
+    /// Entries prewarm queued, for the worker after every first use.
+    prewarm: VecDeque<u32>,
+    /// The windows that wait on rasters, by wait index (`wait`).
+    windows: Vec<WindowWait>,
+    /// A raster worker serves the queues: a window waits for its first
+    /// uses only then.
+    worker: bool,
+    /// The worker is asked to return.
+    stop: bool,
 }
 
 impl AtlasState {
-    /// What a slot assigned to `key` shows now.
-    pub(crate) fn lookup(&self, key: GlyphKeyBits) -> Lookup {
-        let Some(&id) = self.map.get(&MapKey(key)) else {
-            return Lookup::Pending;
-        };
+    /// An empty map with room for `reserved` entries, over `alloc`.
+    fn new(alloc: HeapAlloc, reserved: usize) -> Self {
+        let mut map = HashMap::default();
+        map.reserve(reserved);
+        Self {
+            map,
+            entries: Vec::with_capacity(reserved),
+            stats: AtlasStats {
+                heap_bytes: u64::from(alloc.capacity()),
+                ..AtlasStats::default()
+            },
+            alloc,
+            first_use: VecDeque::with_capacity(ROOM),
+            prewarm: VecDeque::new(),
+            windows: Vec::new(),
+            worker: false,
+            stop: false,
+        }
+    }
+
+    /// The counters and gauges.
+    pub(crate) const fn stats(&self) -> AtlasStats {
+        self.stats
+    }
+
+    /// What a slot assigned to entry `id` shows now.
+    pub(crate) fn lookup(&self, id: u32) -> Lookup {
         let entry = &self.entries[id as usize];
         match entry.state {
-            State::Writing => Lookup::Pending,
+            State::Queued | State::Writing => Lookup::Pending { id },
             State::Unplaced(_) => Lookup::Unplaced,
             State::Resident => Lookup::Resident {
                 id,
@@ -236,7 +339,80 @@ impl AtlasState {
         }
     }
 
-    /// A window slot shows entry `id` from now on.
+    /// Whether entry `id` waits for a writer (queued or being written).
+    pub(crate) fn is_pending(&self, id: u32) -> bool {
+        matches!(
+            self.entries[id as usize].state,
+            State::Queued | State::Writing
+        )
+    }
+
+    /// What a slot of the window at wait index `window` assigned to `key`
+    /// shows now. A key with no entry gets one, queued as a first use; a
+    /// pending entry counts the window among its waiters, and joins the
+    /// first-use queue if it is not there yet. Also whether the entry was
+    /// pushed onto the first-use queue (the worker is owed a notify).
+    pub(crate) fn request(&mut self, key: GlyphKeyBits, window: u32) -> (Lookup, bool) {
+        let id = if let Some(&id) = self.map.get(&MapKey(key)) {
+            id
+        } else {
+            if self.map.len() >= self.map.capacity()
+                || self.entries.len() >= self.entries.capacity()
+            {
+                self.stats.frame_grows += 1;
+            }
+            self.stats.first_use += 1;
+            self.add(key)
+        };
+        let lookup = self.lookup(id);
+        let mut queued = false;
+        if matches!(lookup, Lookup::Pending { .. }) {
+            self.wait_on(id, window);
+            let entry = &mut self.entries[id as usize];
+            if entry.state == State::Queued && !entry.urgent {
+                entry.urgent = true;
+                if self.first_use.len() >= self.first_use.capacity() {
+                    self.stats.frame_grows += 1;
+                }
+                self.first_use.push_back(id);
+                queued = true;
+            }
+        }
+        (lookup, queued)
+    }
+
+    /// Queue `key` for the worker behind every first use, unless it has an
+    /// entry: whether it was queued.
+    fn prewarm(&mut self, key: GlyphKeyBits) -> bool {
+        if self.map.contains_key(&MapKey(key)) {
+            return false;
+        }
+        let id = self.add(key);
+        self.stats.prewarmed += 1;
+        self.prewarm.push_back(id);
+        true
+    }
+
+    /// A new entry for `key`, queued: its id.
+    fn add(&mut self, key: GlyphKeyBits) -> u32 {
+        let id = self.entries.len() as u32;
+        self.entries.push(Entry {
+            key,
+            state: State::Queued,
+            location: 0,
+            size: [0, 0],
+            bearing: [0, 0],
+            refs: 0,
+            waiters: 0,
+            urgent: false,
+        });
+        self.map.insert(MapKey(key), id);
+        self.stats.entries += 1;
+        self.stats.queued += 1;
+        id
+    }
+
+    /// A window slot shows or waits for entry `id` from now on.
     pub(crate) fn retain(&mut self, id: u32) {
         let entry = &mut self.entries[id as usize];
         entry.refs += 1;
@@ -245,7 +421,7 @@ impl AtlasState {
         }
     }
 
-    /// A window slot that showed entry `id` no longer does.
+    /// A window slot that showed or waited for entry `id` no longer does.
     pub(crate) fn release(&mut self, id: u32) {
         let entry = &mut self.entries[id as usize];
         debug_assert!(entry.refs > 0, "a release without a retain");
@@ -264,101 +440,156 @@ impl AtlasState {
         self.entries[id as usize].refs
     }
 
-    /// Take a block for `key`'s raster and make its entry, being written:
+    /// Entry `id` is resident: its waiters are told.
+    fn make_resident(&mut self, id: u32) {
+        let entry = &mut self.entries[id as usize];
+        if entry.state == State::Queued {
+            self.stats.queued -= 1;
+        }
+        entry.state = State::Resident;
+        let waiters = std::mem::take(&mut entry.waiters);
+        self.stats.resident += 1;
+        self.settle(waiters);
+    }
+
+    /// Entry `id` will never be placed, for `reason` (counted once): its
+    /// waiters are told.
+    fn unplace(&mut self, id: u32, reason: GlyphUnplaced) {
+        let entry = &mut self.entries[id as usize];
+        if entry.state == State::Queued {
+            self.stats.queued -= 1;
+        }
+        entry.state = State::Unplaced(reason);
+        let waiters = std::mem::take(&mut entry.waiters);
+        let count = match reason {
+            GlyphUnplaced::AtlasFull => &mut self.stats.atlas_full,
+            GlyphUnplaced::TooLarge => &mut self.stats.too_large,
+            GlyphUnplaced::Malformed => &mut self.stats.malformed,
+            GlyphUnplaced::Lost => &mut self.stats.lost,
+            GlyphUnplaced::Color => &mut self.stats.color,
+            GlyphUnplaced::UnknownFace => &mut self.stats.unknown_face,
+            GlyphUnplaced::RasterFailed => &mut self.stats.raster_failed,
+        };
+        *count += 1;
+        self.settle(waiters);
+    }
+
+    /// `key`'s raster will never be placed, for `reason`: a queued entry is
+    /// made unplaced (a key with none gets an unplaced one), and its
+    /// waiters are told. A key already written or unplaced is left.
+    fn fail(&mut self, key: GlyphKeyBits, reason: GlyphUnplaced) {
+        let id = match self.map.get(&MapKey(key)) {
+            Some(&id) => id,
+            None => self.add(key),
+        };
+        if self.entries[id as usize].state == State::Queued {
+            self.unplace(id, reason);
+        }
+    }
+
+    /// Take a block for `key`'s raster and mark its entry as being written:
     /// `Ok(None)` when it needs no write (an empty raster, resident at
     /// once) or the key is resident already, `Ok(Some((id, location)))`
     /// for a block to write, `Err` when it cannot be placed (counted once,
     /// its entry made unplaced) or, asked again, was not (the same `Err`).
+    /// A queued entry is the one written; a key with none gets one.
     /// `lost`: the device is lost, so a new entry takes no block and is
     /// unplaced ([`GlyphUnplaced::Lost`]), whatever its size. The caller
     /// holds the writer lock, as every writer does from `begin` to
     /// `finish`: an entry still being written was left by a writer that
     /// panicked, and is made unplaced ([`GlyphUnplaced::Lost`]).
-    #[cfg_attr(
-        not(feature = "testing"),
-        expect(
-            dead_code,
-            reason = "only the test fill writes rasters until the raster worker"
-        )
-    )]
     fn begin(
         &mut self,
         key: GlyphKeyBits,
         raster: &GlyphRaster<'_>,
         lost: bool,
     ) -> Result<Option<(u32, u32)>, GlyphUnplaced> {
-        if let Some(&id) = self.map.get(&MapKey(key)) {
-            let entry = &mut self.entries[id as usize];
-            return match entry.state {
-                State::Unplaced(reason) => Err(reason),
-                State::Resident => Ok(None),
+        let id = match self.map.get(&MapKey(key)) {
+            Some(&id) => match self.entries[id as usize].state {
+                State::Unplaced(reason) => return Err(reason),
+                State::Resident => return Ok(None),
                 State::Writing => {
-                    entry.state = State::Unplaced(GlyphUnplaced::Lost);
-                    self.stats.lost += 1;
-                    Err(GlyphUnplaced::Lost)
+                    self.unplace(id, GlyphUnplaced::Lost);
+                    return Err(GlyphUnplaced::Lost);
                 }
-            };
-        }
+                State::Queued => id,
+            },
+            None => self.add(key),
+        };
         let bytes = u32::from(raster.size[0]) * u32::from(raster.size[1]);
         let placed = if lost {
-            self.stats.lost += 1;
             Err(GlyphUnplaced::Lost)
         } else if bytes == 0 {
             Ok(None)
         } else if !self.alloc.could_hold(bytes) {
-            self.stats.too_large += 1;
             Err(GlyphUnplaced::TooLarge)
         } else {
-            self.alloc.alloc(bytes).map(Some).ok_or_else(|| {
-                self.stats.atlas_full += 1;
-                GlyphUnplaced::AtlasFull
-            })
+            self.alloc
+                .alloc(bytes)
+                .map(Some)
+                .ok_or(GlyphUnplaced::AtlasFull)
         };
-        let id = self.entries.len() as u32;
-        let (state, location) = match placed {
-            Ok(None) => (State::Resident, 0),
-            Ok(Some(location)) => (State::Writing, location),
-            Err(reason) => (State::Unplaced(reason), 0),
-        };
-        self.entries.push(Entry {
-            state,
-            location,
-            size: raster.size,
-            bearing: raster.bearing,
-            refs: 0,
-        });
-        self.map.insert(MapKey(key), id);
-        self.stats.entries += 1;
-        self.stats.heap_used = u64::from(self.alloc.used());
-        match state {
-            State::Resident => self.stats.resident += 1,
-            State::Writing | State::Unplaced(_) => {}
+        let entry = &mut self.entries[id as usize];
+        entry.size = raster.size;
+        entry.bearing = raster.bearing;
+        match placed {
+            Ok(None) => {
+                self.make_resident(id);
+                Ok(None)
+            }
+            Ok(Some(location)) => {
+                entry.state = State::Writing;
+                entry.location = location;
+                self.stats.queued -= 1;
+                self.stats.heap_used = u64::from(self.alloc.used());
+                Ok(Some((id, location)))
+            }
+            Err(reason) => {
+                self.unplace(id, reason);
+                Err(reason)
+            }
         }
-        placed.map(|block| block.map(|location| (id, location)))
     }
 
     /// Entry `id`'s block was written (`written`), or its write failed.
-    #[cfg_attr(
-        not(feature = "testing"),
-        expect(
-            dead_code,
-            reason = "only the test fill writes rasters until the raster worker"
-        )
-    )]
     fn finish(&mut self, id: u32, bytes: u64, written: bool) -> Result<(), GlyphUnplaced> {
-        let entry = &mut self.entries[id as usize];
-        debug_assert_eq!(entry.state, State::Writing);
+        debug_assert_eq!(self.entries[id as usize].state, State::Writing);
         if written {
-            entry.state = State::Resident;
-            self.stats.resident += 1;
             self.stats.rasters += 1;
             self.stats.raster_bytes += bytes;
+            self.make_resident(id);
             Ok(())
         } else {
-            entry.state = State::Unplaced(GlyphUnplaced::Lost);
-            self.stats.lost += 1;
+            self.unplace(id, GlyphUnplaced::Lost);
             Err(GlyphUnplaced::Lost)
         }
+    }
+
+    /// Up to `most` keys for the worker into `out`: first uses first, then
+    /// prewarm, each once, skipping entries no longer queued.
+    fn next_chunk(&mut self, out: &mut Vec<GlyphKeyBits>, most: usize) {
+        while out.len() < most {
+            let Some(id) = self
+                .first_use
+                .pop_front()
+                .or_else(|| self.prewarm.pop_front())
+            else {
+                break;
+            };
+            let entry = &self.entries[id as usize];
+            if entry.state == State::Queued && !out.contains(&entry.key) {
+                out.push(entry.key);
+            }
+        }
+    }
+
+    /// Restore the room a frame's new keys take ([`ROOM`]): on the
+    /// worker's thread, after a chunk. It allocates only when a frame used
+    /// the room up.
+    fn keep_room(&mut self) {
+        self.map.reserve(ROOM);
+        self.entries.reserve(ROOM);
+        self.first_use.reserve(ROOM);
     }
 }
 
@@ -377,13 +608,6 @@ impl Writer {
     /// Write `bytes` at `offset` (a block's, 16-byte aligned): whether all
     /// of them went in. The degraded route pads the tail to a word with
     /// zeros (`scratch`), as `write_buffer` needs.
-    #[cfg_attr(
-        not(feature = "testing"),
-        expect(
-            dead_code,
-            reason = "only the test fill writes rasters until the raster worker"
-        )
-    )]
     fn write(
         &mut self,
         queue: &wgpu::Queue,
@@ -421,15 +645,10 @@ pub(crate) struct GlyphAtlas {
     /// The heap, for every window's bind group.
     heap: wgpu::Buffer,
     state: Mutex<AtlasState>,
+    /// The worker waits here, with the state lock, for its queues.
+    work: Condvar,
     /// The heap's writer and the degraded route's scratch: only a writer
     /// takes it, never a frame thread.
-    #[cfg_attr(
-        not(feature = "testing"),
-        expect(
-            dead_code,
-            reason = "only the test fill writes rasters until the raster worker"
-        )
-    )]
     writer: Mutex<(Writer, Vec<u8>)>,
 }
 
@@ -470,22 +689,11 @@ impl GlyphAtlas {
             Writer::Mapped(slab) => slab.buffer().clone(),
             Writer::Queued(buffer) => buffer.clone(),
         };
-        let reserved = reserved_entries(bytes);
-        let mut map = HashMap::default();
-        map.reserve(reserved);
-        let alloc = HeapAlloc::new(bytes as u32);
-        let state = AtlasState {
-            map,
-            entries: Vec::with_capacity(reserved),
-            stats: AtlasStats {
-                heap_bytes: u64::from(alloc.capacity()),
-                ..AtlasStats::default()
-            },
-            alloc,
-        };
+        let state = AtlasState::new(HeapAlloc::new(bytes as u32), reserved_entries(bytes));
         Self {
             heap,
             state: Mutex::new(state),
+            work: Condvar::new(),
             writer: Mutex::new((writer, Vec::new())),
         }
     }
@@ -500,38 +708,48 @@ impl GlyphAtlas {
         &self.state
     }
 
+    /// The worker's condvar, paired with the key map's lock.
+    pub(crate) const fn work(&self) -> &Condvar {
+        &self.work
+    }
+
     fn lock(&self, waits: &mut LockWaits) -> MutexGuard<'_, AtlasState> {
         lock_counted(&self.state, waits)
     }
 
     /// The counters and gauges.
     pub(crate) fn stats(&self) -> AtlasStats {
-        self.lock(&mut LockWaits::default()).stats
+        self.lock(&mut LockWaits::default()).stats()
     }
 
-    /// Put `raster` in the heap for `key`, unless the key has an entry
-    /// already (then nothing is written: `Ok`, or the entry's `Err` when
-    /// it was never placed). `lost`: the device's loss flag, read under
-    /// the writer lock (so a writer that waited for another sees a loss
-    /// that came meanwhile); on a lost device nothing is written and a new
-    /// entry is unplaced ([`GlyphUnplaced::Lost`]), on either route. Under
-    /// the writer lock, the block is taken under the state lock, written
-    /// outside it, fenced, and marked resident under it again: when this
-    /// returns `Ok`, the raster is resident.
-    #[cfg(feature = "testing")]
+    /// Put `raster` in the heap for `key`, unless the key is resident or
+    /// unplaced already (then nothing is written: `Ok`, or the entry's
+    /// `Err`). A queued entry is the one written; a key with none gets one.
+    /// `lost`: the device's loss flag, read under the writer lock (so a
+    /// writer that waited for another sees a loss that came meanwhile); on
+    /// a lost device nothing is written and the entry is unplaced
+    /// ([`GlyphUnplaced::Lost`]), on either route. Under the writer lock,
+    /// the block is taken under the state lock, written outside it,
+    /// fenced, and marked resident under it again: when this returns `Ok`,
+    /// the raster is resident. The windows waiting for it are told; those
+    /// owed a waker call get it after the writer's chunk
+    /// ([`Self::chunk_done`]).
     pub(crate) fn fill(
         &self,
         queue: &wgpu::Queue,
-        lost: &std::sync::atomic::AtomicBool,
+        lost: &AtomicBool,
         key: GlyphKeyBits,
         raster: &GlyphRaster<'_>,
     ) -> Result<(), GlyphUnplaced> {
-        use std::sync::atomic::{Ordering, fence};
-
         let mut waits = LockWaits::default();
         let bytes = usize::from(raster.size[0]) * usize::from(raster.size[1]);
         if raster.coverage.len() != bytes {
-            self.lock(&mut waits).stats.malformed += 1;
+            let mut state = self.lock(&mut waits);
+            if state.map.contains_key(&MapKey(key)) {
+                state.fail(key, GlyphUnplaced::Malformed);
+            } else {
+                state.stats.malformed += 1;
+            }
             return Err(GlyphUnplaced::Malformed);
         }
         let mut writer = lock_counted(&self.writer, &mut waits);
@@ -552,6 +770,106 @@ impl GlyphAtlas {
         fence(Ordering::SeqCst);
         self.lock(&mut waits).finish(id, bytes as u64, written)
     }
+
+    /// `key`'s raster will never be placed, for `reason`: a queued entry is
+    /// made unplaced and its waiters are told.
+    pub(crate) fn fail(&self, key: GlyphKeyBits, reason: GlyphUnplaced) {
+        self.lock(&mut LockWaits::default()).fail(key, reason);
+    }
+
+    /// Queue `keys` for the worker behind every first use (each key with
+    /// no entry yet): how many were queued. The room a frame's new keys
+    /// take is restored after them, here, off the frame path.
+    pub(crate) fn prewarm(&self, keys: impl IntoIterator<Item = GlyphKeyBits>) -> u32 {
+        let mut state = self.lock(&mut LockWaits::default());
+        let queued = keys.into_iter().filter(|&key| state.prewarm(key)).count() as u32;
+        state.keep_room();
+        drop(state);
+        if queued > 0 {
+            self.work.notify_one();
+        }
+        queued
+    }
+
+    /// Call the waker of every window owed one, outside the lock: a
+    /// window that registered for rasters it waits on, one of which is
+    /// done since. `scratch` holds the windows between the lock and the
+    /// calls. The test fill path's; the worker's is [`Self::chunk_done`].
+    #[cfg(feature = "testing")]
+    pub(crate) fn wake_owed(&self, scratch: &mut Vec<Arc<GlyphWaiter>>) {
+        self.lock(&mut LockWaits::default()).take_owed(scratch);
+        call_wakers(scratch);
+    }
+
+    /// Attach the device's raster worker: false when one is attached
+    /// already. From then on a window waits for its first uses.
+    pub(crate) fn attach_worker(&self) -> bool {
+        let mut state = self.lock(&mut LockWaits::default());
+        if state.worker {
+            return false;
+        }
+        state.worker = true;
+        state.stop = false;
+        true
+    }
+
+    /// The worker's next keys, up to `most` into `out` (first uses first):
+    /// it waits on the queues while both are empty. False when the worker
+    /// is asked to return ([`Self::stop_worker`]); it is detached then.
+    pub(crate) fn next_chunk(&self, out: &mut Vec<GlyphKeyBits>, most: usize) -> bool {
+        let mut state = self.lock(&mut LockWaits::default());
+        loop {
+            if state.stop {
+                state.stop = false;
+                state.worker = false;
+                return false;
+            }
+            state.next_chunk(out, most);
+            if !out.is_empty() {
+                return true;
+            }
+            state = self
+                .work
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// The worker asked its source for `rastered` rasters and placed them
+    /// in `ns`: counted, the room a frame's new keys take restored, and
+    /// the waker of every window owed one called, outside the lock
+    /// (`scratch` holds the windows between the two).
+    pub(crate) fn chunk_done(&self, rastered: u64, ns: u64, scratch: &mut Vec<Arc<GlyphWaiter>>) {
+        let mut state = self.lock(&mut LockWaits::default());
+        state.stats.rastered += rastered;
+        state.stats.raster_ns = state.stats.raster_ns.saturating_add(ns);
+        state.keep_room();
+        state.take_owed(scratch);
+        drop(state);
+        call_wakers(scratch);
+    }
+
+    /// Ask the worker to return once its chunk is done.
+    pub(crate) fn stop_worker(&self) {
+        let mut state = self.lock(&mut LockWaits::default());
+        if state.worker {
+            state.stop = true;
+        }
+        drop(state);
+        self.work.notify_all();
+    }
+
+    /// The worker's thread did not get its QoS class.
+    pub(crate) fn count_qos_failure(&self) {
+        self.lock(&mut LockWaits::default()).stats.qos_failures += 1;
+    }
+}
+
+/// Call each waker in `waiters`, emptying it: outside every lock.
+fn call_wakers(waiters: &mut Vec<Arc<GlyphWaiter>>) {
+    for waiter in waiters.drain(..) {
+        waiter.wake();
+    }
 }
 
 #[cfg(test)]
@@ -565,12 +883,13 @@ mod tests {
     }
 
     pub(super) fn state(bytes: u32) -> AtlasState {
-        AtlasState {
-            map: HashMap::default(),
-            entries: Vec::new(),
-            alloc: HeapAlloc::new(bytes),
-            stats: AtlasStats::default(),
-        }
+        AtlasState::new(HeapAlloc::new(bytes), 0)
+    }
+
+    /// What a slot assigned to `key` would show, without asking for it:
+    /// `None` for a key with no entry.
+    pub(super) fn look(state: &AtlasState, key: GlyphKeyBits) -> Option<Lookup> {
+        state.map.get(&MapKey(key)).map(|&id| state.lookup(id))
     }
 
     fn raster(size: [u16; 2]) -> GlyphRaster<'static> {
@@ -596,13 +915,18 @@ mod tests {
     fn a_placed_key_is_pending_until_written_then_resident() {
         let mut state = state(64);
         let a = key([1, 0, 0, 0]);
-        assert_eq!(state.lookup(a), Lookup::Pending, "no entry yet");
+        assert_eq!(look(&state, a), None, "no entry yet");
         let (id, location) = state
             .begin(a, &raster([4, 4]), false)
             .expect("room")
             .expect("a block to write");
         assert_eq!(location, 0);
-        assert_eq!(state.lookup(a), Lookup::Pending, "being written");
+        assert_eq!(
+            look(&state, a),
+            Some(Lookup::Pending { id }),
+            "being written"
+        );
+        assert_eq!(state.stats.queued, 0, "being written is not queued");
         state.finish(id, 16, true).expect("written");
         assert_eq!(
             state.begin(a, &raster([4, 4]), false),
@@ -610,13 +934,13 @@ mod tests {
             "known: no write"
         );
         assert_eq!(
-            state.lookup(a),
-            Lookup::Resident {
+            look(&state, a),
+            Some(Lookup::Resident {
                 id,
                 location: 0,
                 size: [4, 4],
                 bearing: [1, -9],
-            }
+            })
         );
         let counted = state.stats;
         assert_eq!(
@@ -652,8 +976,8 @@ mod tests {
             Err(GlyphUnplaced::AtlasFull),
             "8 bytes left for a 16-byte block"
         );
-        assert_eq!(state.lookup(big), Lookup::Unplaced);
-        assert_eq!(state.lookup(late), Lookup::Unplaced);
+        assert_eq!(look(&state, big), Some(Lookup::Unplaced));
+        assert_eq!(look(&state, late), Some(Lookup::Unplaced));
         // Asking again changes nothing and counts nothing: each key
         // answers its own reason.
         assert_eq!(
@@ -672,7 +996,10 @@ mod tests {
         let space = key([4, 0, 0, 0]);
         assert_eq!(state.begin(space, &raster([0, 12]), false), Ok(None));
         assert!(
-            matches!(state.lookup(space), Lookup::Resident { size: [0, 12], .. }),
+            matches!(
+                look(&state, space),
+                Some(Lookup::Resident { size: [0, 12], .. })
+            ),
             "an empty raster is resident at once and takes no block"
         );
         assert_eq!(state.stats.heap_used, 32);
@@ -696,7 +1023,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(state.finish(id, 4, false), Err(GlyphUnplaced::Lost));
-        assert_eq!(state.lookup(failed), Lookup::Unplaced);
+        assert_eq!(look(&state, failed), Some(Lookup::Unplaced));
         assert_eq!(
             state.begin(failed, &raster([2, 2]), false),
             Err(GlyphUnplaced::Lost),
@@ -715,7 +1042,7 @@ mod tests {
             state.begin(a, &raster([2, 2]), false),
             Err(GlyphUnplaced::Lost)
         );
-        assert_eq!(state.lookup(a), Lookup::Unplaced);
+        assert_eq!(look(&state, a), Some(Lookup::Unplaced));
         assert_eq!(
             state.begin(a, &raster([2, 2]), false),
             Err(GlyphUnplaced::Lost)
@@ -744,7 +1071,7 @@ mod tests {
                 Err(GlyphUnplaced::Lost),
                 "{size:?}"
             );
-            assert_eq!(state.lookup(fresh), Lookup::Unplaced);
+            assert_eq!(look(&state, fresh), Some(Lookup::Unplaced));
         }
         let counted = state.stats;
         assert_eq!(
@@ -760,8 +1087,82 @@ mod tests {
 
     #[test]
     fn the_map_is_reserved_from_the_heap() {
-        assert_eq!(reserved_entries(4 << 20), 8192);
-        assert_eq!(reserved_entries(64 << 10), 1024, "at least 1,024");
+        assert_eq!(reserved_entries(4 << 20), ROOM);
+        assert_eq!(reserved_entries(8 << 20), 16_384);
+        assert_eq!(reserved_entries(64 << 10), ROOM, "at least the room");
         assert_eq!(reserved_entries(1 << 30), 65_536, "at most 65,536");
+    }
+
+    #[test]
+    fn a_first_use_queues_its_key_once_ahead_of_prewarm() {
+        let mut state = state(1024);
+        let window = state.join(Arc::new(GlyphWaiter::new()));
+        let [a, b, c] = [20, 21, 22].map(|n| key([n, 0, 0, 0]));
+        assert!(state.prewarm(a) && state.prewarm(b));
+        assert!(!state.prewarm(a), "a key with an entry is not queued again");
+        let (lookup, queued) = state.request(c, window);
+        assert!(matches!(lookup, Lookup::Pending { .. }) && queued);
+        let (_, again) = state.request(c, window);
+        assert!(!again, "queued once");
+        // A prewarmed key a window waits on joins the first-use queue.
+        let (_, promoted) = state.request(b, window);
+        assert!(promoted);
+        assert_eq!(
+            (
+                state.stats.first_use,
+                state.stats.prewarmed,
+                state.stats.queued
+            ),
+            (1, 2, 3)
+        );
+        let mut chunk = Vec::new();
+        state.next_chunk(&mut chunk, 2);
+        assert_eq!(chunk, [c, b], "first uses first");
+        chunk.clear();
+        state.next_chunk(&mut chunk, 8);
+        assert_eq!(chunk, [a, b], "then prewarm, still queued");
+        // An entry written meanwhile is skipped.
+        let (id, _) = state.begin(a, &raster([2, 2]), false).unwrap().unwrap();
+        state.finish(id, 4, true).unwrap();
+        assert!(state.prewarm.is_empty() && state.first_use.is_empty());
+        state.prewarm.push_back(id);
+        chunk.clear();
+        state.next_chunk(&mut chunk, 8);
+        assert!(chunk.is_empty(), "no longer queued");
+    }
+
+    #[test]
+    fn a_terminal_failure_unplaces_a_queued_key_and_counts_its_reason() {
+        let mut state = state(1024);
+        let window = state.join(Arc::new(GlyphWaiter::new()));
+        for (n, reason) in [
+            GlyphUnplaced::Color,
+            GlyphUnplaced::UnknownFace,
+            GlyphUnplaced::RasterFailed,
+            GlyphUnplaced::Malformed,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let k = key([30 + n as u32, 0, 0, 0]);
+            state.request(k, window);
+            state.fail(k, reason);
+            assert_eq!(look(&state, k), Some(Lookup::Unplaced), "{reason}");
+            state.fail(k, GlyphUnplaced::Lost);
+        }
+        let counted = state.stats;
+        assert_eq!(
+            (
+                counted.color,
+                counted.unknown_face,
+                counted.raster_failed,
+                counted.malformed,
+                counted.lost,
+                counted.queued
+            ),
+            (1, 1, 1, 1, 0, 0),
+            "each once; a second failure changes nothing"
+        );
+        assert_eq!(state.windows[window as usize].outstanding, 0);
     }
 }
