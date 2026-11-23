@@ -6,12 +6,14 @@
 //! window's configure waits out another window's submit instead.
 //!
 //! Needs a Metal adapter, not a window: the surface is on a bare
-//! `CAMetalLayer`.
+//! `CAMetalLayer`. A source gate keeps the shared device's windows on the
+//! lock.
 #![cfg(target_os = "macos")]
 // The layer's `+new` and the surface on its pointer, each with its safety
 // argument.
 #![allow(unsafe_code)]
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 
@@ -140,7 +142,61 @@ fn a_configure_waits_out_another_threads_submits() {
         "every configure took the lock"
     );
     assert!(
-        submitted > u64::from(CONFIGURES),
+        submitted >= u64::from(CONFIGURES),
         "a submit came before each configure ({submitted} submits)"
     );
+}
+
+/// Every configure on the shared device takes its lock: kui-host's surface
+/// configures only through its [`DeviceAccess`], whose one raw configure is
+/// `DeviceAccess::direct`'s, and the windows of kui-app and first light,
+/// which share one device, configure through `DeviceShared`, never the
+/// direct access.
+///
+/// [`DeviceAccess`]: kui_host::graphics::DeviceAccess
+#[test]
+fn shared_device_windows_configure_under_the_lock() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let read = |path: &str| std::fs::read_to_string(crates.join(path)).expect(path);
+    let surface = read("kui-host/src/graphics/surface.rs");
+    let code = surface
+        .split("\n#[cfg(test)]")
+        .next()
+        .expect("the surface's code");
+    let raw: Vec<&str> = code
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//") && line.contains("surface.configure("))
+        .collect();
+    assert_eq!(
+        raw.len(),
+        1,
+        "kui-host's surface configures through its access only: {raw:?}"
+    );
+    assert!(
+        raw[0].contains(
+            "configure: Box::new(move |surface, config| surface.configure(&device, config))"
+        ),
+        "the one raw configure is DeviceAccess::direct's: {}",
+        raw[0]
+    );
+    for (path, through) in [
+        (
+            "kui-app/src/runner.rs",
+            "configure_on.configure(surface, config)",
+        ),
+        (
+            "kui-render-bench/src/first_light/window.rs",
+            "configure_on.configure_counted(surface, config",
+        ),
+    ] {
+        let text = read(path);
+        assert!(
+            !text.contains("DeviceAccess::direct"),
+            "{path}: a window on the shared device takes the direct access"
+        );
+        assert!(
+            text.contains(through),
+            "{path}: its windows configure through DeviceShared"
+        );
+    }
 }

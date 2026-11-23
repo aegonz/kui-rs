@@ -116,7 +116,8 @@ pub struct DeviceAccess {
 
 impl DeviceAccess {
     /// Submit on `queue` and configure on `device`, with no lock: for a
-    /// device no other thread submits to or polls.
+    /// device no other thread submits to, polls or configures a surface
+    /// on.
     pub fn direct(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let (device, queue) = (device.clone(), queue.clone());
         Self {
@@ -219,8 +220,8 @@ pub struct WindowSurface {
     config: SurfaceConfiguration,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    submit: Submit,
-    configure: Configure,
+    /// The frames' submits and the configures.
+    access: DeviceAccess,
     gpu_completion: GpuCompletion,
     /// Why presents are refused: the layer did not read display sync on
     /// after the last configure.
@@ -244,7 +245,9 @@ impl WindowSurface {
     /// ([`SurfaceError::NotVsynced`]).
     ///
     /// Every submit and configure goes through `access`, the first
-    /// configure here included.
+    /// configure here included; `access` must act on `device` and `queue`.
+    /// The frame's encoder and its present use `device` and `queue`
+    /// directly ([`Self::present`]).
     ///
     /// Call it on the main thread, which owns the window's view; the
     /// surface can then move to the window's frame thread.
@@ -355,8 +358,7 @@ impl WindowSurface {
             config,
             device: device.clone(),
             queue: queue.clone(),
-            submit: access.submit,
-            configure: access.configure,
+            access,
             gpu_completion: GpuCompletion::new(queue),
             refused: None,
             pace_wait: PaceWait::new(),
@@ -385,7 +387,7 @@ impl WindowSurface {
     /// [`DeviceAccess::configure`]: creation, a resize, a lost or outdated
     /// surface, a new drawable count.
     fn configure(&mut self) -> Result<(), SurfaceError> {
-        (self.configure)(&self.surface, &self.config);
+        (self.access.configure)(&self.surface, &self.config);
         #[cfg(target_os = "macos")]
         let checked = vsynced(super::metal_layer::display_sync(&self.surface));
         #[cfg(not(target_os = "macos"))]
@@ -522,6 +524,12 @@ impl WindowSurface {
     /// frame after the present call, as before pacing. Without a held
     /// drawable it acquires one first; a failed acquire returns its outcome
     /// and draws nothing.
+    ///
+    /// `encode` must write the drawable. wgpu's present submits nothing
+    /// for a drawable the frame's commands wrote; for one they did not, it
+    /// submits the drawable's move to the present state itself, past
+    /// [`DeviceAccess::submit`], and so outside a renderer's device lock,
+    /// where it can fail another window's configure.
     pub fn present(
         &mut self,
         frame_id: Option<u64>,
@@ -542,7 +550,7 @@ impl WindowSurface {
         encode(&mut target);
         let commands = target.encoder.finish();
         let encoded_at = Instant::now();
-        (self.submit)(commands);
+        (self.access.submit)(commands);
         let submitted_at = Instant::now();
         let submitted_ns = GpuCompletion::submit_returned();
         let (ready, present_called_at, gpu_cost) = match call_at {

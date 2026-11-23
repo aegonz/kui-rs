@@ -27,16 +27,16 @@ const _: fn() = || {
 
 /// How long one window waited for the device's maintain lock.
 ///
-/// A submit or poll takes the lock with `try_lock`: when it is free that
-/// is the lock's own one atomic operation and nothing is timed. Only a
-/// call that finds the lock held reads the clock, twice, around its wait.
-/// So with one window the accounting costs nothing, and the numbers are
-/// what the renderer plan calls `poll_blocked_us`: each window's waits for
-/// another window's submit or poll.
+/// A submit, poll or surface configure takes the lock with `try_lock`:
+/// when it is free that is the lock's own one atomic operation and nothing
+/// is timed. Only a call that finds the lock held reads the clock, twice,
+/// around its wait. So with one window the accounting costs nothing, and
+/// the numbers are what the renderer plan calls `poll_blocked_us`: each
+/// window's waits for another window's submit, poll or configure.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct LockWaits {
-    /// Times the lock was taken: once per submit and per poll (a bounded
-    /// wait polls, and so takes it, once per step).
+    /// Times the lock was taken: once per submit, per poll and per
+    /// configure (a bounded wait polls, and so takes it, once per step).
     pub taken: u64,
     /// Of those, the ones that found it held and waited.
     pub waited: u64,
@@ -217,20 +217,27 @@ const WAIT_STEP: Duration = Duration::from_micros(50);
 /// threads, a window's poll or submit can wait out another window's submit
 /// (the whole `queue.submit`, wgpu's own maintain included) or zero-timeout
 /// poll; wgpu's `command_indices` lock already made a poll wait out another
-/// window's submit. Each window counts its own waits ([`LockWaits`]). The
-/// lock is never held while blocked: [`Self::wait`] polls with a zero
-/// timeout and sleeps between polls without it.
+/// window's submit. Each window counts its own waits ([`LockWaits`]). A
+/// submit or poll never holds the lock while blocked: [`Self::wait`] polls
+/// with a zero timeout and sleeps between polls without it.
 ///
 /// A configure holds the lock until the GPU has drained: with several
 /// windows, another window's submit or poll waits that long, and counts the
 /// wait in its own [`LockWaits`]. Configures are rare (a window's opening,
 /// a resize, a display move, a rest's drop and rise, full screen).
 ///
+/// A present submits nothing as long as the frame's own submitted commands
+/// wrote the drawable; one that did not makes wgpu-core submit the
+/// drawable's move to the present state itself, outside this lock (kui-host's
+/// `WindowSurface::present` says so).
+///
 /// Callbacks handed to wgpu (`map_async`, the device-lost callback) run
 /// inside a poll, a submit or a configure, so under this lock: they must
 /// not submit, poll or configure, since the lock is not re-entrant. A
-/// source gate keeps every `submit`, `poll` and `configure` call in this
-/// file.
+/// source gate keeps every `submit`, `poll` and `configure` call of this
+/// crate in this file; another keeps kui-host's surface and the windows of
+/// kui-app and first light on the lock (kui-render-bench's
+/// `tests/configure_race.rs`).
 pub struct DeviceShared {
     device: wgpu::Device,
     queue: wgpu::Queue,

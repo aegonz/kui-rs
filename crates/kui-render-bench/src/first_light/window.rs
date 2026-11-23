@@ -228,7 +228,9 @@ struct Bridge {
     copy_waits: CopyWaits,
     /// The surface configures' waits for the device's maintain lock, over
     /// the window's whole life: taken by each configure (the main thread's
-    /// at the window's making, the frame thread's later), which are rare.
+    /// at the window's making, the frame thread's later), which are rare,
+    /// and held across it. Its one reader is the core at the files'
+    /// writing, on the frame thread, when no configure of the window runs.
     configure_waits: Mutex<LockWaits>,
     /// The run was aborted ([`App::abort`]): the core writes no files, so
     /// no window leaves files for a run that failed, and none is cut short.
