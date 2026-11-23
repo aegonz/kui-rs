@@ -973,6 +973,32 @@ fn pointer_in_a_nested_overlay_is_refused_under_a_plain_root() {
     assert!(w.try_add(band, "band item", at, TAKES).is_ok());
 }
 
+/// An overlay segment ([`SegmentSpec::overlay`]) is an `OVERLAY` node: one
+/// that would take `POINTER` is refused under a plain root, as a nested
+/// overlay, and taken under an overlay root.
+#[test]
+fn a_pointer_overlay_segment_is_refused_under_a_plain_root() {
+    let mut w = Win::new();
+    let root = w.root();
+    let menu = w.add_root("menu", OVERLAY);
+    let spec = MountSpec {
+        flags: NodeFlags::POINTER,
+        ..MountSpec::new(NodeKind::new(1))
+    }
+    .segment(SegmentSpec {
+        overlay: true,
+        root: false,
+    });
+    let mount = |w: &mut Win, parent| {
+        let pad = Win::pad(&w.log, "popup", 100.0, 100.0, TAKES);
+        w.phases.lease().mount(Some(parent), At::End, spec, pad)
+    };
+    assert_eq!(mount(&mut w, root), Err(NodeError::PointerInNestedOverlay));
+    let popup = mount(&mut w, menu).expect("taken in an overlay root");
+    let flags = w.phases.tree.table.node(popup).map(NodeRef::flags);
+    assert!(flags.is_some_and(|flags| flags.contains(NodeFlags::OVERLAY | NodeFlags::POINTER)));
+}
+
 /// A hit inside an overlay root reaches a node under an `OVERLAY` node
 /// there: in an overlay root sibling order is draw order, so the debug hit
 /// check lets it through.
@@ -1011,8 +1037,15 @@ fn an_overlay_change_keeps_the_overlay_fixed_at_mount() {
     let crosshair = w.add(root, "crosshair", at, PLAIN);
     let group = w.add(crosshair, "group", at, PLAIN);
     let dot = w.add(group, "dot", at, TAKES);
-    assert_eq!(set(&mut w, crosshair, NodeFlags::OVERLAY), Ok(NodeFlags::NONE));
-    assert_eq!(overlay(&w, crosshair), Some(false), "OVERLAY is fixed at mount");
+    assert_eq!(
+        set(&mut w, crosshair, NodeFlags::OVERLAY),
+        Ok(NodeFlags::NONE)
+    );
+    assert_eq!(
+        overlay(&w, crosshair),
+        Some(false),
+        "OVERLAY is fixed at mount"
+    );
     assert_eq!(overlay(&w, dot), Some(false));
 
     // An overlay root asked to lose OVERLAY over a POINTER node under a
