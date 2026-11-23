@@ -578,7 +578,7 @@ mod proof {
             println!(
                 "covered_feed: bars registered before the run: covered wakes, the median \
                  second at most {MEDIAN_WAKES} and no quiet second from the second on above \
-                 {QUIET_SECOND_WAKES}; restore, exactly 1 frame to present in {}s, painting \
+                 {QUIET_SECOND_WAKES}; restore, exactly 1 frame presented in {}s, painting \
                  everything sent",
                 RESTORED.as_secs()
             );
@@ -691,7 +691,7 @@ mod proof {
             outcome.trades = self.shown.trades.load(Ordering::Relaxed);
             outcome.seqs = self.shown.seqs.load(Ordering::Relaxed);
             println!(
-                "restored: {} built, {} to present, {} painted; the paint shows {} of {} trades, \
+                "restored: {} built, {} presented, {} painted; the paint shows {} of {} trades, \
                  snapshots {:#x} (sent {:#x})",
                 outcome.restored.builds,
                 outcome.restored.frames,
@@ -745,7 +745,7 @@ mod proof {
             let everything = outcome.trades == self.sent && outcome.seqs == seqs(&self.last);
             let restore_pass = outcome.restored.frames == 1 && outcome.painted == 1 && everything;
             println!(
-                "bar restore: {} to present ({} built), {} painted, shows everything sent {}: {}",
+                "bar restore: {} presented ({} built), {} painted, shows everything sent {}: {}",
                 outcome.restored.frames,
                 outcome.restored.builds,
                 outcome.painted,
