@@ -79,8 +79,11 @@ pub struct LineBox {
     /// The line's height, rounded up: a one-line shape's
     /// [`ShapedText::size`] height.
     pub height: f32,
-    /// The baseline from the line's top: a one-line shape's
-    /// [`ShapedText::first_baseline`] in the style's face.
+    /// The baseline from the line's top: the
+    /// [`ShapedText::first_baseline`] of a one-line shape of the prewarm
+    /// sample (`"Ag 0123456789.,%"`) in the style. A face that lacks one of
+    /// its characters brings a fallback face into that line, whose ascent
+    /// can move the baseline off the one the style's own text draws on.
     pub baseline: f32,
 }
 
@@ -373,6 +376,9 @@ impl TextEngine {
         max_width_px: Option<u32>,
         scale: f32,
     ) -> Option<&Arc<ShapedText>> {
+        // First, so a second thread asserts in debug builds whether or not
+        // the id is in the table.
+        self.owner.check();
         let style = self.resolved(id)?.style;
         Some(self.shape_style(text, &style, max_width_px, scale))
     }
@@ -413,9 +419,11 @@ impl TextEngine {
     /// shape in that style lays them out. `None` for an id past the table
     /// (counted).
     ///
-    /// Made once per style and scale from a shape of a short sample
-    /// (`"Ag 0123456789.,%"`, the prewarm's) outside the shape cache, then
-    /// read from the style table: no hash, no probe, no allocation.
+    /// Made from a shape of a short sample (`"Ag 0123456789.,%"`, the
+    /// prewarm's) outside the shape cache and kept on the style for the
+    /// last scale asked, so later calls at that scale read the style
+    /// table: no hash, no probe, no allocation. Another scale replaces it
+    /// (one engine serves one window's scale).
     pub fn line_box(&mut self, id: StyleId, scale: f32) -> Option<LineBox> {
         self.owner.check();
         let resolved = self.resolved(id)?;
@@ -767,6 +775,8 @@ mod tests {
     #[test]
     fn a_second_thread_trips_the_owner_check() {
         let library = tuffy();
+        let mut other = TextEngine::new(&library);
+        let past = other.style(&TextStyle::default());
         // Built here and first used on another thread: that thread owns it.
         let mut engine = TextEngine::new(&library);
         let mut engine = std::thread::spawn(move || {
@@ -775,16 +785,25 @@ mod tests {
         })
         .join()
         .expect("the first user may be any thread");
-        let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let trips = |engine: &mut TextEngine, use_it: &dyn Fn(&mut TextEngine)| {
+            let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| use_it(engine)));
+            let payload = second.expect_err("a second thread asserts");
+            let message = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or_default()
+                .to_owned();
+            assert!(message.contains("second thread"), "{message}");
+        };
+        trips(&mut engine, &|engine| {
             let _ = engine.shape_style("second", &TextStyle::default(), None, 1.0);
-        }));
-        let payload = second.expect_err("a second thread asserts");
-        let message = payload
-            .downcast_ref::<&str>()
-            .copied()
-            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-            .unwrap_or_default();
-        assert!(message.contains("second thread"), "{message}");
+        });
+        // An id past this engine's table asserts too, before it is looked up.
+        trips(&mut engine, &|engine| {
+            let _ = engine.shape("second", past, None, 1.0);
+        });
+        assert_eq!(engine.unknown_styles(), 0, "the check comes first");
     }
 
     #[test]
@@ -1214,11 +1233,27 @@ mod tests {
         ("12.5% 3.14159 12.5% 3.14159", 20.0, 1.0),
     ];
 
+    /// `style` as the engine shapes it at `scale`.
+    fn at_scale(style: &TextStyle, scale: f32) -> TextStyle {
+        let mut scaled = *style;
+        scaled.font_size *= scale;
+        scaled.shape.letter_spacing *= scale;
+        scaled
+    }
+
     #[test]
     fn a_wrapping_shape_keeps_its_lines_at_its_own_width() {
         let library = plex();
         let mut engine = TextEngine::new(&library);
+        // Shapes made outside every cache, at a width, for the served
+        // shapes to be compared with.
+        let mut fonts = library.font_system();
+        let mut fresh_at = |text: &str, style: &TextStyle, scale: f32, width: f32| {
+            let scaled = at_scale(style, scale);
+            ShapedText::from_buffer(&TextBuffer::new(&mut fonts, text, &scaled, Some(width)))
+        };
         for (text, size, scale) in PAST_THE_EDGE {
+            let case = format!("{text:?} at {size} px x{scale}");
             let style = TextStyle::default().font_size(size);
             let unbounded = Arc::clone(engine.shape_style(text, &style, None, scale));
             let edge = unbounded.glyph_runs[0]
@@ -1227,18 +1262,22 @@ mod tests {
                 .map(|glyph| glyph.layout().x + glyph.layout().w)
                 .fold(0.0_f32, f32::max);
             assert!(
-                unbounded.fit.untracked_width > edge.ceil(),
-                "{text:?} at {size} px x{scale}: the case no longer lands past its edge's \
-                 pixel ({} against {edge}); search for a new one",
-                unbounded.fit.untracked_width
+                fresh_at(text, &style, scale, edge.ceil()).glyph_runs.len() > 1,
+                "{case}: no longer wraps at its glyph edge's pixel ({edge}); search for a \
+                 new case"
             );
             let own = unbounded.size.width as u32;
-            let at_own = engine.shape_style(text, &style, Some(own), scale);
-            assert_eq!(
-                at_own.glyph_runs.len(),
-                unbounded.glyph_runs.len(),
-                "{text:?} at {size} px x{scale}, {own} px wide: its line width is past its edge"
+            let at_own = Arc::clone(engine.shape_style(text, &style, Some(own), scale));
+            assert_eq!(at_own.glyph_runs.len(), 1, "{case}, {own} px wide");
+            assert_same_layout(
+                &at_own,
+                &fresh_at(text, &style, scale, own as f32),
+                &format!("{case}, {own} px wide: as cosmic-text lays it out there"),
             );
+            // Single-line text keeps the glyph edge: the width a numeric
+            // table places (`NumericFace::place`).
+            let single = engine.shape_style(text, &style.max_lines(1), None, scale);
+            assert_eq!(single.size.width, edge.ceil(), "{case}: single-line");
         }
         let mut checked = 0;
         for text in digit_words() {
@@ -1255,12 +1294,15 @@ mod tests {
                             "{text:?} at {size} px x{scale}: one line, no negative tracking"
                         );
                         let own = unbounded.size.width as u32;
-                        let at_own = engine.shape_style(&text, &style, Some(own), scale);
-                        assert_eq!(
-                            at_own.glyph_runs.len(),
-                            unbounded.glyph_runs.len(),
-                            "{text:?} at {size} px x{scale}, {own} px wide: a parent that \
-                             commits it at its own width gets its lines"
+                        let at_own =
+                            Arc::clone(engine.shape_style(&text, &style, Some(own), scale));
+                        assert_same_layout(
+                            &at_own,
+                            &fresh_at(&text, &style, scale, own as f32),
+                            &format!(
+                                "{text:?} at {size} px x{scale}, {own} px wide: a parent that \
+                                 commits it at its own width gets its lines"
+                            ),
                         );
                         checked += 1;
                     }
@@ -1373,19 +1415,25 @@ mod tests {
         let two = TextStyle::default()
             .max_lines(2)
             .overflow(TextOverflow::Ellipsis);
-        for text in [
-            "one\ntwo\nthree",
-            "one\r\ntwo\r\nthree",
-            "one\rtwo\rthree",
-            "one\u{2029}two\u{2029}three",
-            "one\ntwo\n",
+        for (text, kept) in [
+            ("one\ntwo\nthree", "one\ntwo..."),
+            ("one\r\ntwo\r\nthree", "one\r\ntwo..."),
+            ("one\rtwo\rthree", "one\rtwo..."),
+            ("one\n\rtwo\n\rthree", "one\n\rtwo..."),
+            ("one\u{2029}two\u{2029}three", "one\ntwo..."),
+            ("one\ntwo\n", "one\ntwo..."),
+            ("\n\n", "\n..."),
         ] {
-            let shaped = engine.shape_style(text, &two, None, 1.0);
+            let shaped = Arc::clone(engine.shape_style(text, &two, None, 1.0));
             assert!(shaped.fit.truncated, "{text:?}");
-            assert_eq!(shaped.glyph_runs.len(), 2, "{text:?}");
-            assert_eq!(shaped.displayed_runs().len(), 2, "{text:?}");
-            let last = shaped.glyph_runs[1].glyphs.len();
-            assert!(last >= 3, "{text:?}: the last line ends in the ellipsis");
+            let what = format!("{text:?} keeps {kept:?}");
+            assert_same_layout(&shaped, &fresh(&library, kept, &two, None), &what);
+            // A cut shape is never shared across widths: a width shapes it
+            // again, to the same lines.
+            let wide = engine.shape_style(text, &two, Some(400), 1.0);
+            assert!(!Arc::ptr_eq(wide, &shaped), "{what}: not shared");
+            assert!(wide.fit.truncated, "{what} at 400 px");
+            assert_same_layout(wide, &shaped, &format!("{what} at 400 px"));
         }
         for text in ["one\ntwo", "one", ""] {
             let shaped = engine.shape_style(text, &two, None, 1.0);
@@ -1442,6 +1490,13 @@ mod tests {
                 assert_eq!(shapes(&engine), before, "kept: no shape the second time");
             }
         }
+        // Kept for the last scale asked: going back to another shapes once.
+        let id = engine.style(&TextStyle::default());
+        let before = shapes(&engine);
+        let again = engine.line_box(id, 1.0);
+        assert_eq!(shapes(&engine), before + 1, "replaced by the last scale");
+        assert_eq!(engine.line_box(id, 1.0), again);
+        assert_eq!(shapes(&engine), before + 1, "kept again");
     }
 
     #[test]
@@ -1493,5 +1548,21 @@ mod tests {
         assert_eq!(key(&style, Some(max)), WidthKey::Px(max));
         assert_eq!(key(&style, Some(max + 1)), WidthKey::Unbounded);
         assert_eq!(key(&style, None), WidthKey::Unbounded);
+        let library = tuffy();
+        let mut engine = TextEngine::new(&library);
+        let text = "AAPL 187.42";
+        for style in [style, label] {
+            let unbounded = Arc::clone(engine.shape_style(text, &style, None, 1.0));
+            let before = shapes(&engine);
+            let past = engine.shape_style(text, &style, Some(max + 1), 1.0);
+            assert!(Arc::ptr_eq(past, &unbounded), "{style:?}: no width");
+            assert_eq!(shapes(&engine), before, "{style:?}: no shape");
+            let zero = engine.shape_style(text, &style, Some(0), 1.0);
+            assert!(
+                !Arc::ptr_eq(zero, &unbounded),
+                "{style:?}: nothing fits 0 px"
+            );
+            assert_same_layout(zero, &fresh(&library, text, &style, Some(0.0)), "0 px");
+        }
     }
 }

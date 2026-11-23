@@ -715,6 +715,46 @@ fn place_takes_only_accepted_characters() {
     assert_eq!(table.glyph(b'2'), Some(otf::tabular(b'2')));
 }
 
+/// The table against the shape on strings longer than the judge's, with
+/// spaces: those whose cosmic-text line width lands past the next whole
+/// pixel of their glyph edge in Plex (the engine tests' `PAST_THE_EDGE`),
+/// at the device sizes they were found at. Single-line text keeps the edge
+/// (`measure_buffer`), so the widths still agree.
+#[test]
+fn the_table_places_long_strings_at_the_shapes_width() {
+    let library = bundled().font_data(PLEX).build();
+    let style = numeric_style("IBM Plex Sans");
+    let table = prove_face(&library, &style);
+    let mut fonts = library.font_system();
+    let mut out = [GlyphPlace::default(); 32];
+    for (text, size) in [
+        ("12.5% 100% 12.5% 100%", 10.9375),
+        ("12.5% 187.42 12.5% 187.42", 20.0),
+        ("12.5% 187.42 12.5% 187.42", 28.0),
+        ("12.5% 3.14159 12.5% 3.14159", 20.0),
+    ] {
+        let mut scaled = style;
+        scaled.font_size = size;
+        let right = table
+            .place(text.as_bytes(), size, &mut out)
+            .unwrap_or_else(|| panic!("{text:?}: the table places every byte"));
+        let shaped = ShapedText::from_buffer(&TextBuffer::new(&mut fonts, text, &scaled, None));
+        let line_height = size * scaled.shape.line_height;
+        assert_eq!(
+            differs(
+                &table,
+                &shaped,
+                &out[..text.len()],
+                right,
+                size,
+                line_height
+            ),
+            None,
+            "{text:?} at {size} px"
+        );
+    }
+}
+
 /// What [`judge`] found.
 struct Judged {
     compared: u64,
