@@ -652,11 +652,11 @@ fn a_mount_an_unmount_and_a_move_mark_the_parent() {
     lay.phases.lease().unmount(c).unwrap();
     lay.frame();
     assert_eq!(runs(&lay), (measures + 2, places + 2), "an unmount");
-    lay.phases.tree.move_to(b, At::Start).unwrap();
+    lay.phases.lease().move_to(b, At::Start).unwrap();
     lay.frame();
     assert_eq!(runs(&lay), (measures + 3, places + 3), "a move");
     assert_eq!(lay.rect(a), [0.0, 20.0, 10.0, 10.0]);
-    lay.phases.tree.move_to(b, At::Before(a)).unwrap();
+    lay.phases.lease().move_to(b, At::Before(a)).unwrap();
     assert!(!lay.phases.wants_frame(), "the order is unchanged");
     lay.frame();
     assert_eq!(runs(&lay), (measures + 3, places + 3));

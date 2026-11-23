@@ -492,6 +492,15 @@ fn a_refit_of_a_stale_leaf_is_caught_by_the_probes() {
     hunt_hits(HitMutant::StaleLeaf);
 }
 
+/// A shift that leaves the slots as they were: the frame's refits skip
+/// the moved leaves. (`NoShift` leaves the leaves out of the children's
+/// order, and the next extension panics on that before a probe looks;
+/// kui-core's stack test catches it.)
+#[test]
+fn a_shift_that_keeps_the_slots_is_caught_by_the_probes() {
+    hunt_hits(HitMutant::ShiftKeepsSlots);
+}
+
 /// A run with `mutant` planted on the live reconcile, `ignore` not
 /// checked: it must fail `check`.
 fn hunt_reconcile(mutant: ReconcileMutant, ignore: &'static [Check], check: Check) {
