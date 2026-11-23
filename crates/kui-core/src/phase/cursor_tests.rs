@@ -1,8 +1,8 @@
 //! The cursor: the hover target's answer at the pointer, in its own
 //! coordinates, then its ancestors' up the chain, only `CURSOR` nodes
-//! asked; the captor's first; given
-//! once per change, kept when the pointer leaves, and asked again at the
-//! hover re-test.
+//! asked; the captor's first; given once per change, kept when the pointer
+//! leaves, and asked again at the hover re-test; a reconcile's child's
+//! answer from its props, asked again after a rebind to unequal props.
 
 use super::dispatch_tests::{CAPTURES, Pad, TAKES, Win, down, mv, stamp, up};
 use super::*;
@@ -173,4 +173,71 @@ fn a_leave_keeps_the_cursor_and_the_re_test_asks_again() {
     assert_eq!(w.phases.take_cursor(), None, "not before the re-test");
     w.phases.rehover(w.now);
     assert_eq!(w.phases.take_cursor(), Some(CursorIcon::Default));
+}
+
+/// A reconcile's child that answers the cursor from its props, 100 points
+/// square.
+struct Shows;
+
+impl Body for Shows {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
+        Size::new(100.0, 100.0)
+    }
+
+    fn cursor(&self, cx: &CursorCx<'_>) -> Option<CursorIcon> {
+        cx.props::<CursorIcon>().copied()
+    }
+}
+
+/// A parent that binds its one `POINTER` and `CURSOR` child to `icon`.
+struct Binds {
+    icon: CursorIcon,
+}
+
+impl Body for Binds {
+    fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let spec = MountSpec {
+            flags: NodeFlags::POINTER | NodeFlags::CURSOR,
+            ..MountSpec::new(NodeKind::new(1))
+        };
+        let icon = self.icon;
+        cx.children(|kids| kids.child_with(0, spec, icon, || Shows).ok());
+    }
+}
+
+/// A reconcile's child answers from its props. A rebind to unequal props
+/// asks for the cursor again at the hover re-test after its frame, though
+/// nothing moved, with no hit test; an equal rebind asks for nothing new.
+#[test]
+fn a_rebind_to_unequal_props_asks_for_the_cursor_again() {
+    let mut w = Win::new();
+    let root = w.root();
+    let spec = MountSpec::new(NodeKind::new(1));
+    let binds = Binds {
+        icon: CursorIcon::Text,
+    };
+    let binds = w.phases.lease().mount(Some(root), At::End, spec, binds);
+    let binds = binds.unwrap();
+    w.frame();
+    w.phases.rehover(w.now);
+    w.send(&[mv(50.0, 50.0)]);
+    assert_eq!(w.phases.take_cursor(), Some(CursorIcon::Text));
+    let rebind = |w: &mut Win, icon| {
+        let mut lease = w.phases.lease();
+        lease.body_mut::<Binds>(binds).unwrap().icon = icon;
+        lease.dirty(binds, LaneBits::from_bits(1 << BUILD));
+        w.frame();
+    };
+    rebind(&mut w, CursorIcon::ColResize);
+    let tests = w.phases.visits().hit_tests();
+    w.phases.rehover(w.now);
+    assert_eq!(
+        w.phases.take_cursor(),
+        Some(CursorIcon::ColResize),
+        "asked again"
+    );
+    assert_eq!(w.phases.visits().hit_tests(), tests, "with no hit test");
+    rebind(&mut w, CursorIcon::ColResize);
+    w.phases.rehover(w.now);
+    assert_eq!(w.phases.take_cursor(), None, "an equal rebind");
 }

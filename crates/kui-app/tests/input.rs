@@ -16,7 +16,7 @@ use kui_core::layout::Size;
 use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind};
 use kui_core::phase::lane::{self, Paint};
 use kui_core::phase::{
-    Body, Config, EventCx, MeasureCx, PAINT, PLACE, PaintCx, PlaceCx, Rd, StateId,
+    Body, Config, CursorCx, EventCx, MeasureCx, PAINT, PLACE, PaintCx, PlaceCx, Rd, StateId,
 };
 use kui_core::slots::At;
 use kui_counters::alloc::Counting;
@@ -99,7 +99,7 @@ fn short(event: &Event<'_>) -> String {
         Event::Enter => "enter".to_owned(),
         Event::Leave => "leave".to_owned(),
         Event::Cancel => "cancel".to_owned(),
-        Event::FocusGained => "gained".to_owned(),
+        Event::FocusGained { by } => format!("gained {by:?}"),
         Event::FocusLost => "lost".to_owned(),
         Event::Key { key, text, .. } => format!("key {key:?} {text:?}"),
     }
@@ -142,7 +142,7 @@ impl Body for Board {
         Handled::Yes
     }
 
-    fn cursor(&self, _size: Size, _local: Point) -> Option<CursorIcon> {
+    fn cursor(&self, _cx: &CursorCx<'_>) -> Option<CursorIcon> {
         self.cursor
     }
 }
@@ -909,7 +909,7 @@ fn a_lease_focus_lands_with_no_input() {
     let root = harness.root();
     harness.edit(|lease| lease.focus(Some(root)));
     let step = harness.steps(2);
-    assert_eq!(*log.lock().unwrap(), ["board gained"]);
+    assert_eq!(*log.lock().unwrap(), ["board gained Program"]);
     assert_eq!(harness.core().phases().focused(), Some(root));
     assert_eq!(step.visits.dispatches(), 0, "no input");
 }
@@ -1041,7 +1041,7 @@ impl Body for Tip {
         Size::new(50.0, 50.0)
     }
 
-    fn cursor(&self, _size: Size, _local: Point) -> Option<CursorIcon> {
+    fn cursor(&self, _cx: &CursorCx<'_>) -> Option<CursorIcon> {
         Some(CursorIcon::Text)
     }
 }

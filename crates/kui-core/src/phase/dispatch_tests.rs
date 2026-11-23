@@ -74,7 +74,7 @@ fn short(event: &Event<'_>) -> String {
         Event::Enter => "enter".to_owned(),
         Event::Leave => "leave".to_owned(),
         Event::Cancel => "cancel".to_owned(),
-        Event::FocusGained => "gained".to_owned(),
+        Event::FocusGained { by } => format!("gained {by:?}"),
         Event::FocusLost => "lost".to_owned(),
         Event::Key { key, text, .. } => format!("key {key:?} {text:?}"),
     }
@@ -106,7 +106,7 @@ impl Body for Pad {
 
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
         let line = match event {
-            Event::Key { .. } | Event::FocusGained | Event::FocusLost => {
+            Event::Key { .. } | Event::FocusGained { .. } | Event::FocusLost => {
                 let at = cx.origin();
                 format!("{} {} @{} {}", self.name, short(event), at.x, at.y)
             }
@@ -139,7 +139,10 @@ impl Body for Pad {
         if self.focuses
             && matches!(
                 event,
-                Event::Key { .. } | Event::FocusGained | Event::FocusLost | Event::LongPress { .. }
+                Event::Key { .. }
+                    | Event::FocusGained { .. }
+                    | Event::FocusLost
+                    | Event::LongPress { .. }
             )
         {
             cx.focus();
@@ -160,8 +163,8 @@ impl Body for Pad {
         }
     }
 
-    fn cursor(&self, size: Size, local: Point) -> Option<CursorIcon> {
-        if local.x >= size.width - 4.0 {
+    fn cursor(&self, cx: &CursorCx<'_>) -> Option<CursorIcon> {
+        if cx.local().x >= cx.size().width - 4.0 {
             self.edge.or(self.cursor)
         } else {
             self.cursor

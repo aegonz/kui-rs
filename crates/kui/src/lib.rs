@@ -77,7 +77,7 @@
 //!     fn event(&mut self, _cx: &mut EventCx<'_>, _event: &Event<'_>) -> Handled {
 //!         Handled::No
 //!     }
-//!     fn cursor(&self, _size: Size, _local: Point) -> Option<CursorIcon> {
+//!     fn cursor(&self, _cx: &CursorCx<'_>) -> Option<CursorIcon> {
 //!         None
 //!     }
 //! }
@@ -138,10 +138,11 @@ pub mod prelude {
 pub mod body {
     // A node's code and the context of each lane it runs in.
     pub use kui_core::phase::{
-        Body, BuildCx, EventCx, MeasureCx, PaintCx, PlaceCx, PropsCx, Rd, SemanticsCx, lane,
+        Body, BuildCx, CursorCx, EventCx, MeasureCx, PaintCx, PlaceCx, PropsCx, Rd, SemanticsCx,
+        lane,
     };
     // What its event and cursor hooks take and give back.
-    pub use kui_core::input::{CursorIcon, Event, Handled};
+    pub use kui_core::input::{CursorIcon, Event, FocusCause, Handled};
     // What its parent's layout gives it, and its size and points (the
     // prelude's own, so the two globs do not clash).
     pub use kui_core::layout::Constraints;

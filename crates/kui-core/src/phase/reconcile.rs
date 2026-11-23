@@ -56,8 +56,10 @@ use std::hash::{BuildHasherDefault, Hasher};
 use super::cx::{BuildCx, Rd};
 use super::edges::Edges;
 use super::lane::{self, Lane};
-use super::{Body, EventCx, MeasureCx, PaintCx, Phases, PlaceCx, PropsCx, SemanticsCx, Tree, seal};
-use crate::input::{CursorIcon, Event, Handled, Point};
+use super::{
+    Body, CursorCx, EventCx, MeasureCx, PaintCx, Phases, PlaceCx, PropsCx, SemanticsCx, Tree, seal,
+};
+use crate::input::{CursorIcon, Event, Handled};
 use crate::layout::{ParentData, Size};
 use crate::node::{
     LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeKind, NodeRef, NodeTable, RecordReserve,
@@ -627,6 +629,13 @@ impl Kids<'_> {
         }
         bound.props = props;
         tree.dirty_all(node, LaneBits::from_bits(mask));
+        if tree
+            .table
+            .node(node)
+            .is_some_and(|node| node.flags().contains(NodeFlags::CURSOR))
+        {
+            tree.cursor_rebound = true;
+        }
         Ok(())
     }
 
@@ -738,8 +747,8 @@ impl<B: Body, P: PartialEq + Send + 'static> Body for Bound<B, P> {
         cx.with_props(&*props, |cx| body.event(cx, event))
     }
 
-    fn cursor(&self, size: Size, local: Point) -> Option<CursorIcon> {
-        self.body.cursor(size, local)
+    fn cursor(&self, cx: &CursorCx<'_>) -> Option<CursorIcon> {
+        self.body.cursor(&cx.with_props(&self.props))
     }
 
     fn bound_body(&self, _: seal::Hidden) -> Option<&dyn Any> {

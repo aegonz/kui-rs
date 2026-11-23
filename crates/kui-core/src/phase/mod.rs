@@ -112,7 +112,7 @@ use kui_records::FrameDelta;
 
 pub use action::{Action, ActionCx, Reducer};
 pub use cx::{BuildCx, Marks, MeasureCx, PaintCx, PlaceCx, PropsCx, Rd, SemanticsCx};
-pub use dispatch::EventCx;
+pub use dispatch::{CursorCx, EventCx};
 #[cfg(feature = "mutants")]
 pub use edges::EdgeMutant;
 pub use hit::HitIndex;
@@ -133,7 +133,7 @@ pub use text::{TextConfig, TextSize};
 
 use crate::cells::{CellId, Changes, Rows};
 use crate::inbox::{Budget, Inbox};
-use crate::input::{CursorIcon, Event, Handled, Point};
+use crate::input::{CursorIcon, Event, Handled};
 use crate::layout::{Constraints, ParentData, Size, snap_size};
 use crate::node::{
     LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeKind, NodeRef, NodeTable, Unmounted,
@@ -335,17 +335,19 @@ pub trait Body: Any + Send + 'static {
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
         Handled::No
     }
-    /// The cursor over the node, `size` big, at `local` in its own
-    /// coordinates; `None` leaves it to the next ancestor on the hover
-    /// chain. Only a node with [`NodeFlags::CURSOR`] is asked, so a body
-    /// that answers sets it: the captor, then the hover chain's `POINTER`
-    /// nodes from the target up, after each dispatch that delivered input
-    /// and each hover re-test, while the pointer is in the window, with
+    /// The cursor over the node, from what `cx` gives: its size, the
+    /// pointer in its own coordinates and its props; `None` leaves it to
+    /// the next ancestor on the hover chain. Only a node with
+    /// [`NodeFlags::CURSOR`] is asked, so a body that answers sets it: the
+    /// captor, then the hover chain's `POINTER` nodes from the target up,
+    /// after each dispatch that delivered input, each hover re-test, and
+    /// the re-test after a frame that rebound a `CURSOR` node to unequal
+    /// props, while the pointer is in the window, with
     /// [`CursorIcon::Default`] when none answers. An answer that changes
-    /// with no input or re-test waits for the next one, and so does a
-    /// node's own answer when its handler sets `CURSOR` on it (the flag's
-    /// change re-tests the chain at the next hover re-test).
-    fn cursor(&self, size: Size, local: Point) -> Option<CursorIcon> {
+    /// with no input, re-test or rebind waits for the next one, and so
+    /// does a node's own answer when its handler sets `CURSOR` on it (the
+    /// flag's change re-tests the chain at the next hover re-test).
+    fn cursor(&self, cx: &CursorCx<'_>) -> Option<CursorIcon> {
         None
     }
     /// A reconcile's child's own body, which `body` and `body_mut` see
@@ -598,6 +600,9 @@ pub(crate) struct Tree {
     /// Mounts, unmounts, order-changing moves and `POINTER`, `OVERLAY` or
     /// `CURSOR` changes so far: the hover chain is re-tested after a change.
     restructures: u64,
+    /// A `CURSOR` node was rebound to unequal props since the last hover
+    /// re-test, which asks for the cursor again.
+    cursor_rebound: bool,
     work: Work,
     /// The hit indexes, kept from the rects and the restructures.
     hits: hit::Hits,
@@ -1080,6 +1085,7 @@ impl Phases {
             dry: Vec::with_capacity(config.nodes),
             deepest: 0,
             restructures: 0,
+            cursor_rebound: false,
             work: Work {
                 dry_used: Vec::with_capacity(config.nodes),
                 ..Work::default()
@@ -2284,7 +2290,9 @@ impl Lease<'_> {
     /// arrived before the ask included. The last ask before it lands wins.
     /// A node that is not [`NodeFlags::FOCUSABLE`] or not mounted by then
     /// changes nothing, and a focus event's handler cannot ask. It asks for
-    /// no frame: the focus handlers' writes do.
+    /// no frame: the focus handlers' writes do. The focus it moves is the
+    /// program's ([`crate::input::FocusCause::Program`]), from a handler or
+    /// outside one.
     pub fn focus(&mut self, to: Option<NodeId>) {
         self.phases.ask_focus(to);
     }
