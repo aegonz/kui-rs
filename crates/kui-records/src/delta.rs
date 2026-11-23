@@ -1955,11 +1955,13 @@ mod tests {
             PropId::new(2, 0).expect("24-bit index"),
             RowLocal::new(None, RowKind::Scroll),
         );
+        delta.rekey_keeping_order(SegmentId::new(5, 0).expect("24-bit index"), 9);
         delta.reset_slots();
         assert!(delta.flags.contains(DeltaFlags::SLOTS_RESET));
         assert!(delta.flags.resets_slots());
         assert!(delta.slot_assignments().is_empty());
         assert_eq!(delta.rows().len(), 1, "a slot reset keeps the rows");
+        assert_eq!(delta.rekeys().len(), 1, "and the rekeys");
         delta.assign_slot(slot(1, 2), key(4)).expect("a glyph slot");
         assert_eq!(
             delta.slot_assignments(),

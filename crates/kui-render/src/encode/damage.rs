@@ -1,8 +1,10 @@
 //! Damage: what changed since the last drawn frame, as at most a few
 //! device-pixel rects, and the draws that redraw only those.
 //!
-//! **Sources.** Only explicit notes damage anything (a changed order key
-//! notes its runs gone; a key set to its own value notes nothing):
+//! **Sources.** Only explicit notes damage anything (an order key changed
+//! by an order edit, or by a rekey that falls back to one, notes its runs
+//! gone; a key set to its own value, or a rekey that keeps the order,
+//! notes nothing):
 //! - the drawn runs the store noted gone (removed, replaced by runs of
 //!   another shape, moved in painter's order): each at its old box, its
 //!   bounds under its row as the last drawn frame read it (the old map and

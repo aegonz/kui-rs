@@ -379,6 +379,18 @@ fn a_respread_frame_sorts_lays_out_and_builds_nothing() {
     assert_eq!((report.frame, report.draws), (0, 0));
     assert_eq!(window.counters().frames, frames, "no frame submitted");
     assert_eq!(differing(&target.read_pixels(&shared), &fresh(&scene)), 0);
+    // The positive control, with damage: one segment moved past the next
+    // by an order edit draws.
+    let order = scene.sorted();
+    let (moved, next) = (order[2], order[3]);
+    scene.keys[moved] = scene.keys[next] + 1;
+    let mut delta = FrameDelta::new();
+    delta.set_order_key(scene.id(moved), scene.keys[moved]);
+    window.apply(&delta);
+    let report = window.render(&target);
+    assert_ne!(report.outcome, Outcome::IdenticalComposite, "{report:?}");
+    assert!(report.draws > 0 && window.counters().frames == frames + 1);
+    assert_eq!(differing(&target.read_pixels(&shared), &fresh(&scene)), 0);
 
     // A respread whose first segment is re-recorded in the same frame,
     // after its rekey and with the same runs: a rewrite in place, still

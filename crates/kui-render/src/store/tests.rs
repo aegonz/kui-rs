@@ -55,11 +55,7 @@ fn apply(store: &mut Store, delta: &FrameDelta, frame: Frame) -> Recorder {
     if delta.flags.contains(DeltaFlags::FULL) {
         store.reset(frame);
     }
-    let rekeyed = store.write_rekeys(delta);
-    store.apply_removals(delta, frame);
-    store.place(delta, frame);
-    store.apply_order(delta);
-    store.check_rekeys(delta, rekeyed);
+    store.apply_structure(delta, frame);
     let mut sink = Recorder::default();
     store.write_records(delta, 0, Filter::All, frame, &mut sink);
     sink

@@ -275,8 +275,9 @@ pub struct ApplyReport {
     /// the slabs' contents were lost and this delta is not FULL (nothing of
     /// it was applied).
     pub resync_requested: bool,
-    /// Nanoseconds in the store's structural passes (removals, placement
-    /// and order edits; the record copies are left out, and the draw list
+    /// Nanoseconds in the store's structural passes (rekeys, removals,
+    /// placement, order edits and the rekeys' check; the record copies are
+    /// left out, and the draw list
     /// is timed in [`FrameReport::draw_list_ns`]). Only with the `metrics`
     /// feature; 0 without.
     pub structure_ns: u64,

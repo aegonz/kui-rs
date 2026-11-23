@@ -659,7 +659,7 @@ impl Store {
 
     /// Apply a delta's removals: each removes what is live at its index
     /// with a generation not newer than its own.
-    pub(crate) fn apply_removals(&mut self, delta: &FrameDelta, frame: Frame) {
+    fn apply_removals(&mut self, delta: &FrameDelta, frame: Frame) {
         for id in delta.removed() {
             let index = id.index() as usize;
             let Some(segment) = self.table.get_mut(index) else {
@@ -690,7 +690,7 @@ impl Store {
     /// transient span) per kind. Transient records are copied here; retained
     /// ones by [`Self::write_records`]. Returns the records the writes
     /// placed in retained blocks.
-    pub(crate) fn place(&mut self, delta: &FrameDelta, frame: Frame) -> Placed {
+    fn place(&mut self, delta: &FrameDelta, frame: Frame) -> Placed {
         let mut placed = Placed::default();
         for write in delta.segments() {
             let runs = delta.runs_of(write);
@@ -1056,7 +1056,7 @@ impl Store {
 
     /// Apply a delta's order-key edits: each applies only to the live
     /// segment of its generation.
-    pub(crate) fn apply_order(&mut self, delta: &FrameDelta) {
+    fn apply_order(&mut self, delta: &FrameDelta) {
         for edit in delta.order_edits() {
             if let Some(segment) = self.table.get_mut(edit.id.index() as usize)
                 && segment.live
@@ -1100,7 +1100,7 @@ impl Store {
     /// rekeyed and then re-recorded with that key is then a rewrite in
     /// place. How many keys changed: [`Self::check_rekeys`] takes it once
     /// the delta's removals, writes and order edits are in.
-    pub(crate) fn write_rekeys(&mut self, delta: &FrameDelta) -> u64 {
+    fn write_rekeys(&mut self, delta: &FrameDelta) -> u64 {
         if self.table.live() == 0 {
             // Nothing to rekey: the store is empty, or a FULL delta just
             // emptied it.
@@ -1155,7 +1155,7 @@ impl Store {
     /// edit (marked, laid out again, and sorted with the next refresh): an
     /// inversion has a rekeyed segment in it, though not always one of the
     /// pair found.
-    pub(crate) fn check_rekeys(&mut self, delta: &FrameDelta, written: u64) {
+    fn check_rekeys(&mut self, delta: &FrameDelta, written: u64) {
         if written == 0 {
             return;
         }
