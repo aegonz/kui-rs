@@ -922,13 +922,14 @@ mod tests {
         assert_eq!(surface.format, Some(RetainedTarget::FORMAT));
         assert_eq!(surface.background, background);
         assert_eq!(renderer.clear, clear_colour(background));
+        assert_eq!(renderer.max_quads, 1_234, "the capacities pass through");
         assert_eq!(
             WindowConfig {
                 clear: options.renderer.clear,
                 ..renderer
             },
-            options.renderer,
-            "the capacities pass through"
+            super::renderer(&options),
+            "raised to hold the window's phases (renderer_config)"
         );
     }
 

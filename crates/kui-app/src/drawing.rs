@@ -49,8 +49,8 @@ pub(crate) enum Present {
 
 impl Present {
     /// The frame decision: what a build asks of the loop, from whether its
-    /// phases showed anything (`shown`: Paint or Props ran, or it was
-    /// FULL), what the renderer did with its records (`rendered`: `None`
+    /// phases showed anything (`shown`: its delta changed something, or it
+    /// was FULL), what the renderer did with its records (`rendered`: `None`
     /// when it was not called, on a clean build or with no renderer),
     /// whether a repaint is owed (a redraw, resize, un-occlusion or failed
     /// acquire since the last present), and whether the device is `lost`.
@@ -62,7 +62,9 @@ impl Present {
     /// (a clean build; an identical composite, which drew and submitted
     /// nothing; a resync awaited after a content loss, which drew nothing)
     /// leaves the target holding the last frame's picture, and is
-    /// presented only for an owed repaint.
+    /// presented only for an owed repaint. After a resize the target is new
+    /// ([`Drawing::fit`]): if that frame's draw awaits a resync, the owed
+    /// repaint presents the new target before anything is drawn into it.
     pub(crate) const fn decide(
         shown: bool,
         rendered: Option<&FrameReport>,
@@ -132,7 +134,8 @@ impl Drawing {
 
     /// Give the target `viewport`'s size (F-170): a new target when the
     /// size changed. Returns whether it did; the new target holds nothing
-    /// until a frame renders into it, and the renderer draws it whole.
+    /// until a frame renders into it, and the renderer draws it whole
+    /// (another target is all damage to `WindowRenderer::render`).
     pub(crate) fn fit(&mut self, viewport: Viewport) -> bool {
         if self.target.size() == (viewport.width, viewport.height) {
             return false;
