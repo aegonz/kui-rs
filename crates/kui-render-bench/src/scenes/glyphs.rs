@@ -5,7 +5,7 @@
 //! one label per segment; the quads are the quad kind's equivalent, which
 //! the glyph kind's GPU time is read against.
 //!
-//! The bench cannot reach the text crate, so the glyphs are synthetic: 64
+//! There is no raster worker yet, so the glyphs are synthetic: 64
 //! coverage rasters of glyph-like sizes (10 to 14 by 16 to 22 device
 //! pixels, about half their texels ink), put in the device's glyph heap
 //! through kui-render's test-only fill path ([`SceneGrid::prepare`]), one
