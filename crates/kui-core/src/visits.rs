@@ -16,7 +16,7 @@
 //! layout rounds past the first (`rounds`) and frames that reached the cap
 //! (`round_caps`); input's: the inputs dispatched (`dispatches`), the hit
 //! tests run (`hit_tests`), the nodes and index boxes they tested
-//! (`hit_nodes`) and the leaves the hit indexes' upkeep wrote
+//! (`hit_nodes`) and the leaves the hit indexes' upkeep and moves wrote
 //! (`index_leaves`); a keyed reconcile's: the props it compared
 //! (`compares`) and the rebinds it found equal and skipped (`skips`); and
 //! the check-dirty lanes whose memos stayed equal, popped and skipped
@@ -198,7 +198,7 @@ impl Visits {
         self.hit_nodes += 1;
     }
 
-    /// One leaf a hit index's build or extension wrote.
+    /// One leaf a hit index's build, extension or shift wrote.
     #[inline]
     pub const fn index_leaf(&mut self) {
         self.index_leaves += 1;
@@ -254,7 +254,7 @@ impl Visits {
         self.hit_nodes
     }
 
-    /// Leaves the hit indexes' builds and extensions wrote (not in
+    /// Leaves the hit indexes' builds, extensions and shifts wrote (not in
     /// [`Self::total`]).
     pub const fn index_leaves(&self) -> u64 {
         self.index_leaves

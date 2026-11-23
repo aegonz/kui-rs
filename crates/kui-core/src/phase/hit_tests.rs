@@ -15,6 +15,8 @@ const PITCH: f32 = 12.0;
 const LINE: f32 = 1200.0;
 /// The wrap's tile widths, in turn.
 const WIDTHS: [f32; 5] = [8.0, 10.0, 14.0, 20.0, 6.0];
+/// The shingles' step: a third of a tile's width and more.
+const SHINGLE: f32 = 4.0;
 
 const DELTA: DeltaCapacity = DeltaCapacity {
     arena_bytes: 4 << 10,
@@ -49,6 +51,9 @@ enum Shape {
     Wrap,
     /// Every child at the origin, the later on top.
     Stack,
+    /// Each child [`SHINGLE`] points right of the last, so each point is
+    /// under two or three, the later on top.
+    Shingle,
 }
 
 /// The root: its children laid out in `shape`, `shift` points right.
@@ -90,6 +95,7 @@ impl Body for Board {
                     place
                 }
                 Shape::Stack => [0.0, 0.0],
+                Shape::Shingle => [k as f32 * SHINGLE, 0.0],
             };
             cx.place(at, px + self.shift, py);
             k += 1;
@@ -109,7 +115,7 @@ impl Win {
     fn new(shape: Shape, tiles: usize, index: HitIndex) -> Self {
         let config = Config {
             cells: 64,
-            nodes: tiles + 8,
+            nodes: tiles + 16,
             rows: 64,
             hit_index: index,
             ..Config::default()
@@ -337,7 +343,7 @@ fn move_tile(win: &mut Win, from: usize, to: usize) {
 /// A move shifts the leaves between its two places, so the index answers
 /// within the bound before any frame, and the next frame's upkeep builds
 /// nothing: the leaves written are the shifts', one more than each move's
-/// distance.
+/// distance. Three moves: down, up, and up to the start.
 #[test]
 fn a_move_shifts_its_leaves_in_place() {
     let tiles = 10_000;
@@ -345,14 +351,15 @@ fn a_move_shifts_its_leaves_in_place() {
     let before = win.phases.visits().index_leaves();
     move_tile(&mut win, 5_000, 5_010);
     move_tile(&mut win, 3_000, 2_980);
+    move_tile(&mut win, 10, 0);
     assert_eq!(
         win.phases.visits().index_leaves() - before,
-        11 + 21,
+        11 + 21 + 11,
         "the shifts' leaves"
     );
     for _ in 0..2 {
         // Before the frame (each tile still at its old place), and after.
-        for k in (2_975..2_985).chain(4_995..5_015) {
+        for k in (0..15).chain(2_975..2_985).chain(4_995..5_015) {
             let (x, y) = win.centre(k);
             let (hit, cost) = win.probe(x, y);
             assert_eq!(hit, Some(win.tiles[k]), "tile {k}");
@@ -365,15 +372,17 @@ fn a_move_shifts_its_leaves_in_place() {
     }
     assert_eq!(
         win.phases.visits().index_leaves() - before,
-        11 + 21,
+        11 + 21 + 11,
         "no rebuild"
     );
 }
 
 /// A move the index cannot follow in place restructures it, and the next
 /// frame rebuilds it: a short one into the appended tiles past its last
-/// leaf, one that would take the shifts since the last upkeep past a
-/// quarter of the leaves, and one longer than that alone.
+/// leaf; an appended tile moved among the leaves, and a short move after
+/// it, which the restructured index no longer follows; one that would take
+/// the shifts since the last upkeep past a quarter of the leaves, and a
+/// short one after it; and one longer than a quarter alone.
 #[test]
 fn a_move_the_index_cannot_follow_rebuilds_it() {
     let tiles = 1_000;
@@ -390,11 +399,23 @@ fn a_move_the_index_cannot_follow_rebuilds_it() {
     assert_eq!(leaves(&win), before, "into the appended tiles: no shift");
     win.frame();
     assert_eq!(leaves(&win) - before, tiles as u64, "one rebuild");
+    let tile = win.mount(At::End, tiles);
+    win.tiles.push(tile);
+    let tiles = win.tiles.len();
+    let before = leaves(&win);
+    move_tile(&mut win, tiles - 1, 5);
+    assert_eq!(leaves(&win), before, "an appended tile: no shift");
+    move_tile(&mut win, 0, 1);
+    assert_eq!(leaves(&win), before, "a short move after: no shift");
+    win.frame();
+    assert_eq!(leaves(&win) - before, tiles as u64, "one rebuild");
     let before = leaves(&win);
     move_tile(&mut win, 0, 199);
     assert_eq!(leaves(&win) - before, 200, "a shift");
     move_tile(&mut win, 0, 99);
     assert_eq!(leaves(&win) - before, 200, "past a quarter: no shift");
+    move_tile(&mut win, 0, 1);
+    assert_eq!(leaves(&win) - before, 200, "a short move after: no shift");
     win.frame();
     assert_eq!(leaves(&win) - before, 200 + tiles as u64, "one rebuild");
     let before = leaves(&win);
@@ -455,11 +476,25 @@ fn a_small_parents_moves_shift_up_to_the_floor() {
 
 /// Every point over a wrap answers as the scan does through moves of
 /// every kind, before each frame and after it: up and down, to the start
-/// and the end, past and into appended tiles, and many in one frame.
+/// and the end, past and into appended tiles, many in one frame, and moves
+/// followed by an unmount and a mount among the tiles in the same frame.
 #[test]
 fn moves_answer_as_the_scan_does() {
+    moves_answer_as_the_scan_does_over(Shape::Wrap, [LINE + 20.0, 160.0]);
+}
+
+/// The same over shingled tiles, where each point is under two or three
+/// and the later is on top: the leaves' order decides every answer.
+#[test]
+fn moves_over_shingles_answer_as_the_scan_does() {
+    moves_answer_as_the_scan_does_over(Shape::Shingle, [SHINGLE * 610.0 + 20.0, 14.0]);
+}
+
+/// Random moves, appends, unmounts and mounts on twin windows, one
+/// indexed and one scanned, probed at random over `area`.
+fn moves_answer_as_the_scan_does_over(shape: Shape, area: [f32; 2]) {
     let tiles = 600;
-    let make = |index| Win::new(Shape::Wrap, tiles, index);
+    let make = |index| Win::new(shape, tiles, index);
     let (mut indexed, mut scanned) = (make(HitIndex::DEFAULT), make(HitIndex::OFF));
     let mut seed = 11_u64;
     for round in 0..40_u64 {
@@ -494,11 +529,26 @@ fn moves_answer_as_the_scan_does() {
                 move_tile(win, from, to);
             }
         }
+        if round % 11 == 5 {
+            // After the moves, in the same frame: one tile unmounted and
+            // one mounted among the others.
+            let count = indexed.tiles.len();
+            let (gone, at) = (
+                (mix(round, 1_000) % count as u64) as usize,
+                (mix(round, 1_001) % (count - 1) as u64) as usize,
+            );
+            for win in [&mut indexed, &mut scanned] {
+                let tile = win.tiles.remove(gone);
+                win.phases.lease().unmount(tile).unwrap();
+                let tile = win.mount(At::Before(win.tiles[at]), count);
+                win.tiles.insert(at, tile);
+            }
+        }
         for _ in 0..2 {
             for _ in 0..300 {
                 seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-                let x = (seed >> 40) as f32 / (1 << 24) as f32 * (LINE + 20.0);
-                let y = (seed >> 16 & 0xff_ffff) as f32 / (1 << 24) as f32 * 160.0;
+                let x = (seed >> 40) as f32 / (1 << 24) as f32 * area[0];
+                let y = (seed >> 16 & 0xff_ffff) as f32 / (1 << 24) as f32 * area[1];
                 let (a, b) = (indexed.probe(x, y).0, scanned.probe(x, y).0);
                 assert_eq!(a, b, "round {round}, at {x} {y}");
             }
@@ -507,6 +557,38 @@ fn moves_answer_as_the_scan_does() {
         }
     }
     assert_eq!(indexed.phases.hit_indexes(), 1);
+}
+
+/// A shift in an index appended to keeps the tail rule and the extension
+/// right. With two tiles appended, the last leaf goes back 5 places and
+/// another leaf goes to after the new last leaf: every leaf answers at its
+/// old place before the frame (the appended tiles have no place yet), the
+/// frame extends the index by the two appended leaves, with no rebuild,
+/// and then every sampled tile answers, the appended ones too.
+#[test]
+fn a_shift_in_an_appended_index_keeps_the_tail() {
+    let tiles = 40;
+    let mut win = Win::new(Shape::Column, tiles, HitIndex::DEFAULT);
+    for k in 0..2 {
+        let tile = win.mount(At::End, tiles + k);
+        win.tiles.push(tile);
+    }
+    let leaves = |win: &Win| win.phases.visits().index_leaves();
+    let before = leaves(&win);
+    move_tile(&mut win, tiles - 1, tiles - 6);
+    move_tile(&mut win, tiles - 10, tiles - 1);
+    assert_eq!(leaves(&win) - before, 6 + 10, "two shifts");
+    for k in 0..tiles {
+        let (x, y) = win.centre(k);
+        assert_eq!(win.probe(x, y).0, Some(win.tiles[k]), "tile {k}");
+    }
+    win.frame();
+    assert_eq!(
+        leaves(&win) - before,
+        6 + 10 + 2,
+        "an extension, no rebuild"
+    );
+    worst(&mut win);
 }
 
 /// Below the threshold no index is built; past it one is, and it drops
@@ -1036,6 +1118,28 @@ fn a_missing_shift_is_caught() {
         let card = win.tiles[35];
         win.phases.lease().move_to(card, At::End).unwrap();
         (5.0, 5.0, card)
+    });
+    assert_ne!(planted, right);
+}
+
+/// A tile moved 5 places down and widened in one frame takes a click in
+/// the width it gained: the shift must move the slots, or the frame's
+/// refit skips its leaf, whose box and unions keep the old width. (A move
+/// alone hides it: a leaf is decided by its own rect, and the unions over
+/// the stale boxes still cover the column.)
+#[test]
+#[cfg(feature = "mutants")]
+fn a_shift_that_keeps_the_slots_is_caught() {
+    let (planted, right) = planted(HitMutant::ShiftKeepsSlots, Shape::Column, |win| {
+        move_tile(win, 10, 15);
+        let tile = win.tiles[15];
+        win.phases.lease().body_mut::<Tile>(tile).unwrap().size = Size::new(20.0, 10.0);
+        win.phases
+            .lease()
+            .dirty(tile, LaneBits::from_bits(1 << MEASURE));
+        win.frame();
+        let (_, y) = win.centre(15);
+        (15.0, y, tile)
     });
     assert_ne!(planted, right);
 }
