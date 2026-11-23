@@ -603,24 +603,28 @@ fn list_grip_pane() -> (Win, NodeId) {
     (w, grip)
 }
 
-/// A sequence's end opens the latch even when a captor takes it: a
-/// sequence begun over the list latched it; a grip captures and takes the
-/// sequence's end; after the capture, momentum that opens a sequence of
-/// its own is hit-tested, so it reaches the pane under the pointer, not
-/// the list.
+/// A capture that begins during another node's scroll ends that scroll:
+/// the list, latched by a sequence its momentum still runs, hears
+/// `Cancelled` when the grip captures, and the sequence's end reaches no
+/// node, the grip included. After the capture, momentum that opens a
+/// sequence of its own is hit-tested, so it reaches the pane under the
+/// pointer, not the list.
 #[test]
-fn an_end_under_a_captor_opens_the_latch() {
+fn a_capture_ends_the_scroll_it_interrupts() {
     let (mut w, _) = list_grip_pane();
     w.send(&[mv(50.0, 50.0)]);
     for phase in [WheelPhase::Began, WheelPhase::Ended] {
         w.send(&[scroll(1.0, phase)]);
     }
     w.send(&[scroll(1.0, WheelPhase::MomentumBegan)]);
-    w.send(&[mv(350.0, 50.0), down(350.0, 50.0)]);
-    w.take();
+    let log = w.send(&[mv(350.0, 50.0), down(350.0, 50.0)]);
     assert_eq!(
-        w.send(&[scroll(0.0, WheelPhase::MomentumEnded)]),
-        ["grip wheel 0 at 50 50 MomentumEnded"]
+        Win::only(&log, "wheel"),
+        ["list wheel 0 at 350 50 Cancelled"]
+    );
+    assert!(
+        w.send(&[scroll(0.0, WheelPhase::MomentumEnded)]).is_empty(),
+        "the end of the sequence the capture ended"
     );
     w.send(&[up(350.0, 50.0), mv(650.0, 50.0)]);
     assert_eq!(
@@ -629,10 +633,12 @@ fn an_end_under_a_captor_opens_the_latch() {
     );
 }
 
-/// A captor holds the sequence it began: the cancel that ends the last
-/// sequence (lifted over the list with no momentum) and the next one's
-/// start go to the grip, and after the capture the rest of that sequence,
-/// its end too, stays on the grip though the pointer is over the pane.
+/// A captor holds the sequence it began: the capture ends the last
+/// sequence (lifted over the list with no momentum) for the list; the
+/// cancel that ends it for the host then reaches no node, and the next
+/// sequence's start goes to the grip. After the capture the rest of that
+/// sequence, its end too, stays on the grip though the pointer is over
+/// the pane.
 #[test]
 fn a_captor_holds_the_sequence_it_began() {
     let (mut w, _) = list_grip_pane();
@@ -640,17 +646,17 @@ fn a_captor_holds_the_sequence_it_began() {
     for phase in [WheelPhase::Began, WheelPhase::Changed, WheelPhase::Ended] {
         w.send(&[scroll(1.0, phase)]);
     }
-    w.send(&[mv(350.0, 50.0), down(350.0, 50.0)]);
-    w.take();
+    let log = w.send(&[mv(350.0, 50.0), down(350.0, 50.0)]);
+    assert_eq!(
+        Win::only(&log, "wheel"),
+        ["list wheel 0 at 350 50 Cancelled"]
+    );
     assert_eq!(
         w.send(&[
             scroll(0.0, WheelPhase::Cancelled),
             scroll(0.0, WheelPhase::Began)
         ]),
-        [
-            "grip wheel 0 at 50 50 Cancelled",
-            "grip wheel 0 at 50 50 Began"
-        ]
+        ["grip wheel 0 at 50 50 Began"]
     );
     w.send(&[up(350.0, 50.0), mv(650.0, 50.0)]);
     assert_eq!(
@@ -667,24 +673,69 @@ fn a_captor_holds_the_sequence_it_began() {
     );
 }
 
-/// A captor that lets go in a wheel of a sequence another node holds does
-/// not take that sequence: its next wheel goes back to the list it began
-/// over.
+/// The rest of a sequence the capture ended reaches no node: not the
+/// grip during the capture, though a captor takes every other wheel, and
+/// not the list after it. Its end opens the latch: the next sequence
+/// begins afresh over the pane.
 #[test]
-fn a_captor_letting_go_in_a_wheel_leaves_the_latch() {
-    let (mut w, grip) = list_grip_pane();
+fn a_sequence_the_capture_ended_reaches_no_node() {
+    let (mut w, _) = list_grip_pane();
     w.send(&[mv(50.0, 50.0), scroll(1.0, WheelPhase::Began)]);
     w.send(&[mv(350.0, 50.0), down(350.0, 50.0)]);
-    w.phases.lease().body_mut::<Pad>(grip).unwrap().releases_on = "wheel";
     w.take();
+    assert!(
+        w.send(&[scroll(1.0, WheelPhase::Changed)]).is_empty(),
+        "during the capture"
+    );
+    w.send(&[up(350.0, 50.0), mv(50.0, 50.0)]);
+    w.take();
+    assert!(
+        w.send(&[
+            scroll(1.0, WheelPhase::Changed),
+            scroll(1.0, WheelPhase::Ended),
+            scroll(1.0, WheelPhase::MomentumBegan),
+            scroll(0.0, WheelPhase::MomentumEnded)
+        ])
+        .is_empty(),
+        "after it, over the list"
+    );
+    w.send(&[mv(650.0, 50.0)]);
+    assert_eq!(
+        w.send(&[scroll(1.0, WheelPhase::Began)]),
+        ["pane wheel 1 at 50 50 Began"]
+    );
+}
+
+/// A capture keeps the captor's own scroll: a sequence begun over the
+/// grip, then a down on the grip, hears no cancel, and its rest goes to
+/// the grip.
+#[test]
+fn a_capture_keeps_the_captors_own_scroll() {
+    let (mut w, _) = list_grip_pane();
+    w.send(&[mv(350.0, 50.0), scroll(1.0, WheelPhase::Began)]);
+    let log = w.send(&[down(350.0, 50.0)]);
+    assert!(Win::only(&log, "wheel").is_empty(), "{log:?}");
     assert_eq!(
         w.send(&[scroll(1.0, WheelPhase::Changed)]),
         ["grip wheel 1 at 50 50 Changed"]
     );
-    assert_eq!(w.phases.captor(), None, "the grip let go");
+}
+
+/// An end with no latch reaches no captor either: no node holds its
+/// sequence (N2 of F-232's review). Control: the end of a sequence the
+/// grip began under its capture reaches it.
+#[test]
+fn an_end_with_no_latch_reaches_no_captor() {
+    let (mut w, _) = list_grip_pane();
+    w.send(&[mv(350.0, 50.0), down(350.0, 50.0)]);
+    w.take();
+    for end in [WheelPhase::Cancelled, WheelPhase::MomentumEnded] {
+        assert!(w.send(&[scroll(0.0, end)]).is_empty(), "{end:?}");
+    }
+    w.send(&[scroll(0.0, WheelPhase::Began)]);
     assert_eq!(
-        w.send(&[scroll(1.0, WheelPhase::Changed)]),
-        ["list wheel 1 at 350 50 Changed"]
+        w.send(&[scroll(0.0, WheelPhase::Cancelled)]),
+        ["grip wheel 0 at 50 50 Cancelled"]
     );
 }
 
