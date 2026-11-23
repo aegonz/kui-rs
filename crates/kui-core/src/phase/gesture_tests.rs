@@ -733,9 +733,9 @@ fn a_capture_ends_even_the_captors_own_scroll() {
     assert!(w.send(&[scroll(1.0, WheelPhase::Changed)]).is_empty());
 }
 
-/// A capture by a row ends the scroll its list took: the latch holds the
-/// row the pointer was over, the list hears the wheels by bubble, and the
-/// row's capture sends `Cancelled` the same way, so the list hears it.
+/// A capture by a row ends the scroll its list took: the list took the
+/// first moving wheel from the row the pointer was over, so it keeps the
+/// sequence, and the row's capture sends `Cancelled` to it alone.
 #[test]
 fn a_capture_by_a_row_ends_the_scroll_its_list_took() {
     let mut w = Win::new();
@@ -755,10 +755,7 @@ fn a_capture_by_a_row_ends_the_scroll_its_list_took() {
     let log = w.send(&[down(50.0, 25.0)]);
     assert_eq!(
         Win::only(&log, "wheel"),
-        [
-            "row wheel 0 at 50 25 Cancelled",
-            "list wheel 0 at 50 25 Cancelled"
-        ]
+        ["list wheel 0 at 50 25 Cancelled"]
     );
     assert!(w.send(&[scroll(1.0, WheelPhase::Changed)]).is_empty());
 }
@@ -933,6 +930,331 @@ fn a_captor_holds_momentum_that_opens_under_it() {
             "grip wheel 1 at 350 50 Momentum",
             "grip wheel 0 at 350 50 MomentumEnded"
         ]
+    );
+}
+
+/// A scroll view ([`NodeFlags::SCROLLS`]); its [`Pad::scrolls`] says the
+/// ways it can scroll now.
+const SCROLLER: As = As {
+    flags: NodeFlags::from_bits(NodeFlags::POINTER.bits() | NodeFlags::SCROLLS.bits()),
+    ..TAKES
+};
+/// Ways a scroller can scroll now: down only, across only, neither.
+const DOWN: [bool; 2] = [false, true];
+const ACROSS: [bool; 2] = [true, false];
+const EDGE: [bool; 2] = [false, false];
+
+fn swipe(dx: f32, dy: f32, phase: WheelPhase) -> Input {
+    Input::Wheel {
+        delta: Point::new(dx, dy),
+        phase,
+        stamp: stamp(),
+    }
+}
+
+/// A trackpad gesture of `dx`, `dy` a wheel: a still `Began` (as a
+/// trackpad's can be), two moves, the lift, and its momentum to the end.
+fn gesture(dx: f32, dy: f32) -> [Input; 7] {
+    [
+        swipe(0.0, 0.0, WheelPhase::Began),
+        swipe(dx, dy, WheelPhase::Changed),
+        swipe(dx, dy, WheelPhase::Changed),
+        swipe(0.0, 0.0, WheelPhase::Ended),
+        swipe(dx, dy, WheelPhase::MomentumBegan),
+        swipe(dx, dy, WheelPhase::Momentum),
+        swipe(0.0, 0.0, WheelPhase::MomentumEnded),
+    ]
+}
+
+/// `inputs`, one dispatch each, so that no two wheels merge.
+fn send_each(w: &mut Win, inputs: &[Input]) -> Vec<String> {
+    inputs.iter().flat_map(|&input| w.send(&[input])).collect()
+}
+
+/// The log lines of `gesture(dx, dy)`'s wheels from its second move on,
+/// all to `name` at `x`, `y`.
+fn rest_to(name: &str, dx: f32, dy: f32, x: f32, y: f32) -> Vec<String> {
+    let delta = if dx == 0.0 {
+        format!("{dy}")
+    } else {
+        format!("{dx},{dy}")
+    };
+    [
+        (delta.as_str(), "Changed"),
+        ("0", "Ended"),
+        (delta.as_str(), "MomentumBegan"),
+        (delta.as_str(), "Momentum"),
+        ("0", "MomentumEnded"),
+    ]
+    .map(|(delta, phase)| format!("{name} wheel {delta} at {x} {y} {phase}"))
+    .to_vec()
+}
+
+/// A page [0, 0, 500, 500] that can scroll `page`, with `name` mounted
+/// `how` at [100, 100, 100, 100] in it, which can scroll `axes` when
+/// given, and the pointer over that node; and the page and the node.
+fn page_over(
+    page: [bool; 2],
+    name: &'static str,
+    how: As,
+    axes: Option<[bool; 2]>,
+) -> (Win, NodeId, NodeId) {
+    let mut w = Win::new();
+    let root = w.root();
+    let outer = w.add(root, "page", [0.0, 0.0, 500.0, 500.0], SCROLLER);
+    let inner = w.add(outer, name, [100.0, 100.0, 100.0, 100.0], how);
+    w.frame();
+    w.phases.lease().body_mut::<Pad>(outer).unwrap().scrolls = Some(page);
+    w.phases.lease().body_mut::<Pad>(inner).unwrap().scrolls = axes;
+    w.send(&[mv(150.0, 150.0)]);
+    (w, outer, inner)
+}
+
+/// A widget that does nothing with the wheel passes it on (F-289): a
+/// gesture begun over a label goes up from it until its first moving
+/// wheel, which the page takes, and the page alone hears the rest,
+/// momentum included, and the OS's cancel of the next gesture. A cancel
+/// before any wheel moved goes up from the label, as the still wheels do.
+#[test]
+fn a_widget_that_ignores_the_wheel_passes_it_on() {
+    let (mut w, _, _) = page_over(DOWN, "label", TAKES, None);
+    let [began, first, rest @ ..] = gesture(0.0, 1.0);
+    assert_eq!(
+        w.send(&[began, first]),
+        [
+            "label wheel 0 at 50 50 Began",
+            "page wheel 0 at 150 150 Began",
+            "label wheel 1 at 50 50 Changed",
+            "page wheel 1 at 150 150 Changed"
+        ]
+    );
+    assert_eq!(w.send(&rest), rest_to("page", 0.0, 1.0, 150.0, 150.0));
+    w.send(&[began, first]);
+    let cancel = Input::Cancel { stamp: stamp() };
+    assert_eq!(w.send(&[cancel]), ["page wheel 0 at 150 150 Cancelled"]);
+    w.send(&[swipe(0.0, 0.0, WheelPhase::Cancelled), began]);
+    assert_eq!(
+        w.send(&[cancel]),
+        [
+            "label wheel 0 at 50 50 Cancelled",
+            "page wheel 0 at 150 150 Cancelled"
+        ],
+        "before a wheel moved"
+    );
+}
+
+/// An inner scroller at its edge when the first wheel moves passes the
+/// sequence on: the page keeps it to its end, momentum included, though
+/// the list can scroll that way again after the first wheel. Control: the
+/// next gesture, with the list able to scroll, stays on the list.
+#[test]
+fn a_scroller_at_its_edge_at_the_first_move_passes_the_sequence_on() {
+    let (mut w, _, list) = page_over(DOWN, "list", SCROLLER, Some(EDGE));
+    let [began, first, rest @ ..] = gesture(0.0, -1.0);
+    assert_eq!(
+        w.send(&[began, first]),
+        [
+            "list wheel 0 at 50 50 Began",
+            "page wheel 0 at 150 150 Began",
+            "list wheel -1 at 50 50 Changed",
+            "page wheel -1 at 150 150 Changed"
+        ]
+    );
+    w.phases.lease().body_mut::<Pad>(list).unwrap().scrolls = Some(DOWN);
+    assert_eq!(w.send(&rest), rest_to("page", 0.0, -1.0, 150.0, 150.0));
+    let log = send_each(&mut w, &gesture(0.0, 1.0));
+    assert_eq!(
+        Win::only(&log, "page"),
+        ["page wheel 0 at 150 150 Began"],
+        "{log:?}"
+    );
+}
+
+/// A scroller that took the sequence keeps it at its edge, momentum
+/// included: it passes the rest on, and the page under it hears none,
+/// nor the OS's cancel of the next one.
+#[test]
+fn a_scroller_keeps_its_sequence_past_its_edge() {
+    let (mut w, _, list) = page_over(DOWN, "list", SCROLLER, Some(DOWN));
+    let [began, first, rest @ ..] = gesture(0.0, 1.0);
+    assert_eq!(
+        w.send(&[began, first]),
+        [
+            "list wheel 0 at 50 50 Began",
+            "page wheel 0 at 150 150 Began",
+            "list wheel 1 at 50 50 Changed"
+        ]
+    );
+    w.phases.lease().body_mut::<Pad>(list).unwrap().scrolls = Some(EDGE);
+    assert_eq!(w.send(&rest), rest_to("list", 0.0, 1.0, 50.0, 50.0));
+    w.phases.lease().body_mut::<Pad>(list).unwrap().scrolls = Some(DOWN);
+    w.send(&[began, first]);
+    w.phases.lease().body_mut::<Pad>(list).unwrap().scrolls = Some(EDGE);
+    assert_eq!(
+        w.send(&[Input::Cancel { stamp: stamp() }]),
+        ["list wheel 0 at 50 50 Cancelled"],
+        "the OS's cancel"
+    );
+}
+
+/// A scroller that comes under the pointer during a sequence takes none
+/// of it: begun over the page, with the pointer over the list from before
+/// the first move, the page keeps it to its end.
+#[test]
+fn a_scroller_that_comes_under_the_pointer_takes_no_sequence() {
+    let (mut w, _, _) = page_over(DOWN, "list", SCROLLER, Some(DOWN));
+    w.send(&[mv(10.0, 10.0)]);
+    let [began, first, rest @ ..] = gesture(0.0, 1.0);
+    assert_eq!(w.send(&[began]), ["page wheel 0 at 10 10 Began"]);
+    w.send(&[mv(150.0, 150.0)]);
+    assert_eq!(w.send(&[first]), ["page wheel 1 at 150 150 Changed"]);
+    assert_eq!(w.send(&rest), rest_to("page", 0.0, 1.0, 150.0, 150.0));
+}
+
+/// A wheel on an axis a node cannot scroll passes it on: a gesture across
+/// a list that scrolls only down goes to the board that scrolls across;
+/// one down stays on the list.
+#[test]
+fn a_wheel_across_passes_a_list_that_scrolls_down() {
+    let (mut w, _, _) = page_over(ACROSS, "list", SCROLLER, Some(DOWN));
+    let log = send_each(&mut w, &gesture(2.0, 0.0));
+    assert_eq!(
+        Win::only(&log, "list"),
+        [
+            "list wheel 0 at 50 50 Began",
+            "list wheel 2,0 at 50 50 Changed"
+        ]
+    );
+    let page = Win::only(&log, "page");
+    assert_eq!(
+        page[..2],
+        [
+            "page wheel 0 at 150 150 Began",
+            "page wheel 2,0 at 150 150 Changed"
+        ]
+    );
+    assert_eq!(page[2..], rest_to("page", 2.0, 0.0, 150.0, 150.0));
+    let log = send_each(&mut w, &gesture(0.0, 2.0));
+    assert_eq!(
+        Win::only(&log, "page"),
+        ["page wheel 0 at 150 150 Began"],
+        "down: {log:?}"
+    );
+}
+
+/// The first moving wheel is cut to its dominant axis, the vertical on a
+/// tie; the node that takes it so keeps the sequence and hears the rest
+/// whole. Over a strip that scrolls only across (an expiry bar), a mostly
+/// vertical gesture goes to the page, and a mostly horizontal one stays on
+/// the strip.
+#[test]
+fn the_first_moving_wheel_picks_by_its_dominant_axis() {
+    let (mut w, _, _) = page_over(DOWN, "strip", SCROLLER, Some(ACROSS));
+    let changed = |dx: f32, dy: f32| swipe(dx, dy, WheelPhase::Changed);
+    let began = swipe(0.0, 0.0, WheelPhase::Began);
+    let end = swipe(0.0, 0.0, WheelPhase::Cancelled);
+    assert_eq!(
+        send_each(&mut w, &[began, changed(1.0, 3.0), changed(1.0, 3.0), end]),
+        [
+            "strip wheel 0 at 50 50 Began",
+            "page wheel 0 at 150 150 Began",
+            "strip wheel 3 at 50 50 Changed",
+            "page wheel 3 at 150 150 Changed",
+            "page wheel 1,3 at 150 150 Changed",
+            "page wheel 0 at 150 150 Cancelled"
+        ],
+        "mostly down"
+    );
+    assert_eq!(
+        send_each(&mut w, &[began, changed(3.0, 1.0), changed(3.0, 1.0), end]),
+        [
+            "strip wheel 0 at 50 50 Began",
+            "page wheel 0 at 150 150 Began",
+            "strip wheel 3,0 at 50 50 Changed",
+            "strip wheel 3,1 at 50 50 Changed",
+            "strip wheel 0 at 50 50 Cancelled"
+        ],
+        "mostly across"
+    );
+    let log = send_each(&mut w, &[began, changed(-2.0, 2.0), end]);
+    assert_eq!(
+        Win::only(&log, "Changed"),
+        [
+            "strip wheel 2 at 50 50 Changed",
+            "page wheel 2 at 150 150 Changed"
+        ],
+        "a tie"
+    );
+}
+
+/// A node that uses the wheel on purpose takes it as a scroller does: a
+/// chart's zoom over the page takes the whole gesture, its still start
+/// too, with no `SCROLLS`, and the page hears none of it.
+#[test]
+fn a_deliberate_wheel_consumer_keeps_the_sequence() {
+    let (mut w, _, _) = page_over(DOWN, "chart", HANDLES, None);
+    let [began, first, rest @ ..] = gesture(0.0, 1.0);
+    assert_eq!(
+        w.send(&[began, first]),
+        [
+            "chart wheel 0 at 50 50 Began",
+            "chart wheel 1 at 50 50 Changed"
+        ]
+    );
+    assert_eq!(w.send(&rest), rest_to("chart", 0.0, 1.0, 50.0, 50.0));
+}
+
+/// When no node takes the first moving wheel, the innermost scroller it
+/// reached keeps the sequence, every scroller there being at its edge,
+/// so it can show the edge: the list, over a page at its edge, though the
+/// page can scroll again later; over a label, the page. With no scroller
+/// on the way, the rest goes nowhere, and the next gesture begins afresh.
+#[test]
+fn with_every_scroller_at_its_edge_the_innermost_keeps_the_sequence() {
+    let (mut w, page, _) = page_over(EDGE, "list", SCROLLER, Some(EDGE));
+    let [began, first, rest @ ..] = gesture(0.0, 1.0);
+    w.send(&[began, first]);
+    w.phases.lease().body_mut::<Pad>(page).unwrap().scrolls = Some(DOWN);
+    assert_eq!(w.send(&rest), rest_to("list", 0.0, 1.0, 50.0, 50.0));
+
+    let (mut w, _, _) = page_over(EDGE, "label", TAKES, None);
+    let log = send_each(&mut w, &gesture(0.0, 1.0));
+    assert_eq!(
+        Win::only(&log, "label"),
+        [
+            "label wheel 0 at 50 50 Began",
+            "label wheel 1 at 50 50 Changed"
+        ]
+    );
+    assert_eq!(
+        Win::only(&log, "page")[2..],
+        rest_to("page", 0.0, 1.0, 150.0, 150.0),
+        "over a label: {log:?}"
+    );
+
+    let mut w = Win::new();
+    let root = w.root();
+    let pane = w.add(root, "pane", [0.0, 0.0, 500.0, 500.0], TAKES);
+    w.add(pane, "label", [100.0, 100.0, 100.0, 100.0], TAKES);
+    w.frame();
+    w.send(&[mv(150.0, 150.0)]);
+    assert_eq!(
+        w.send(&[began, first]),
+        [
+            "label wheel 0 at 50 50 Began",
+            "pane wheel 0 at 150 150 Began",
+            "label wheel 1 at 50 50 Changed",
+            "pane wheel 1 at 150 150 Changed"
+        ]
+    );
+    assert!(w.send(&rest).is_empty(), "no scroller");
+    assert_eq!(
+        w.send(&[began]),
+        [
+            "label wheel 0 at 50 50 Began",
+            "pane wheel 0 at 150 150 Began"
+        ],
+        "the next gesture"
     );
 }
 
