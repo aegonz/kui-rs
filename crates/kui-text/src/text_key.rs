@@ -2,9 +2,10 @@
 //!
 //! [`TextKey`] holds every input that changes a shape: the content's hash,
 //! the exact font size at the shaping scale, every [`ShapeAttrs`] field
-//! (the family as its interned id, letter spacing at the shaping scale)
-//! and a [`WidthKey`]. An engine's cache (`engine.rs`) keeps the content
-//! beside each shape and compares it on every hit.
+//! (the family as its interned id, letter spacing at the shaping scale),
+//! whether the engine's shape is hinted (F-305, which follows the scale as
+//! well as the size) and a [`WidthKey`]. An engine's cache (`engine.rs`)
+//! keeps the content beside each shape and compares it on every hit.
 //!
 //! Width canonicalization: a shape that does not depend on the width is
 //! stored once, under [`WidthKey::Unbounded`]. A bounded request takes
@@ -406,6 +407,19 @@ mod tests {
             );
         }
         assert_ne!(key("hellp", &base, None), key("hello", &base, None));
+        // F-305: one device size and width at two scales. 20 px at 1x is
+        // hinted and 10 px at 2x is not, so they are two keys; 16 px at
+        // 1.25x is hinted too, so it is 20 px at 1x's key.
+        let hinted = TextKey::scaled_px("hello", &base.font_size(20.0), Some(100), 1.0);
+        let unhinted = TextKey::scaled_px("hello", &base.font_size(10.0), Some(100), 2.0);
+        assert_ne!(unhinted, hinted);
+        assert_ne!(
+            word(unhinted),
+            word(hinted),
+            "the hinting reaches the hashed word"
+        );
+        let also_hinted = TextKey::scaled_px("hello", &base.font_size(16.0), Some(100), 1.25);
+        assert_eq!(also_hinted, hinted);
         let painted = base
             .color(Color::RED)
             .underline()
