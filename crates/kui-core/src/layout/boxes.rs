@@ -73,7 +73,9 @@ pub enum StackFit {
 /// Children on top of one another (the default rule,
 /// [`MeasureCx::stack`], with alignment): as large as the largest child
 /// (its constraints' min with none), each child placed in that by
-/// [`Align2`], on whole device pixels; [`Align::Center`] puts the odd
+/// [`Align2`].
+///
+/// Children sit on whole device pixels; [`Align::Center`] puts the odd
 /// pixel before the child.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Stack {
@@ -105,14 +107,14 @@ impl Body for Stack {
     }
 }
 
-/// Its children placed by [`Align2`] in all the space it may take, on
-/// whole device pixels, [`Align::Center`] putting the odd pixel before
-/// the child (Flutter's `Align`; named after its job, as [`SizedBox`] is,
-/// since [`Align`] is the one-axis alignment).
+/// Its children placed by [`Align2`] in all the space it may take
+/// (Flutter's `Align`; named after its job, as [`SizedBox`] is, since
+/// [`Align`] is the one-axis alignment).
 ///
 /// Each child is committed under the loosened constraints, and the node is
 /// its constraints' max on each bounded side, the largest child's on an
-/// unbounded one.
+/// unbounded one. Children sit on whole device pixels; [`Align::Center`]
+/// puts the odd pixel before the child.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct AlignBox {
     /// Where each child sits.
@@ -141,10 +143,11 @@ fn inset_pixels(insets: EdgeInsets, scale: f32) -> [u64; 4] {
     [insets.left, insets.top, insets.right, insets.bottom].map(|inset| pixels(inset, scale))
 }
 
-/// Its children inside [`EdgeInsets`], in logical units and not negative
-/// (Flutter's `Padding`).
+/// Its children inside [`EdgeInsets`], in logical units (Flutter's
+/// `Padding`).
 ///
-/// Each inset is rounded to whole device pixels first. Each child is
+/// Each inset is rounded to whole device pixels first, and a negative one
+/// counts as 0. Each child is
 /// committed under the node's constraints less the insets (never below 0),
 /// the node is as large as the largest child plus the insets, and each
 /// child sits at the top left inset, so a child that fills its constraints

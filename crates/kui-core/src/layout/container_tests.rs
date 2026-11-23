@@ -626,6 +626,17 @@ fn padding_insets_its_child() {
         lay.phases.constraints(child),
         Some(Constraints::loose(Size::new(88.0, 66.0)))
     );
+    // A negative inset counts as 0.
+    lay.phases
+        .lease()
+        .body_mut::<Padding>(padding)
+        .expect("a padding")
+        .insets
+        .left = -5.0;
+    let lanes = crate::node::LaneBits::from_bits(1 << MEASURE | 1 << PLACE);
+    lay.phases.lease().dirty(padding, lanes);
+    lay.frame();
+    assert_eq!(lay.rect(child), [0.0, 6.0, 93.0, 10.0]);
 }
 
 /// Insets that are not whole device pixels are rounded first, so a child

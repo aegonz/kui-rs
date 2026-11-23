@@ -24,6 +24,12 @@
 //! adjacent children share an edge exactly. A child tells its container
 //! its flex factor through its [`ParentData`]
 //! (`BuildCx::set_parent_data`).
+//!
+//! Alignments and insets are kui-types' [`Align`], [`Align2`] and
+//! [`EdgeInsets`], whose own helpers work in unrounded `f32`; the
+//! containers apply them on the device grid instead: an aligned child
+//! starts on a whole device pixel ([`Align::Center`] puts the odd pixel
+//! before it), and each inset is rounded to whole pixels first.
 
 #![forbid(unsafe_code)]
 
@@ -259,7 +265,7 @@ mod tests {
     /// only if the two names are one type, so a value crosses to the
     /// renderer and the host as it is.
     #[test]
-    fn sizes_and_points_are_kui_types_own() {
+    fn the_geometry_is_kui_types_own() {
         let _: kui_types::Align2 = Align2::new(Align::Center, Align::Max);
         let _: EdgeInsets = kui_types::EdgeInsets::all(2.0);
         let size: kui_types::Size = Size::new(10.5, f32::INFINITY);
