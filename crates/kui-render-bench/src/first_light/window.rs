@@ -73,12 +73,15 @@
 //! ends when the measured run ends, is placed and checked the same way, and
 //! writes its own files (`<name>-load-*`). Each window's files carry
 //! `device_lock`: its waits for the device's maintain lock from its first
-//! frame, the renderer's submits and polls and the drawable copy's submit.
-//! The windows also share the Metal queue, the GPU, the link thread and
-//! the window server, which `device_lock` does not see. Both windows,
-//! their surfaces and loops are made before either draws: a surface's
-//! configure waits for the device to go idle, and wgpu-core 30 fails it (a
-//! wgpu error, which panics) if another thread submits meanwhile. With a
+//! frame, the renderer's submits and polls and the drawable copy's submit,
+//! and its surface configures' over its whole life. A configure runs under
+//! the lock (it waits for the device to go idle, and wgpu-core 30 fails it
+//! if another thread submits meanwhile), so the other window's submits
+//! wait out its GPU drain. The windows also share the Metal queue, the GPU,
+//! the link thread and the window server, which `device_lock` does not see.
+//! Both windows, their surfaces and loops are made before either draws, so
+//! the measured window's opening configures fall before the load's first
+//! frame. With a
 //! load, the measured window's startup stamps include the load's opening,
 //! and its spans to its show (`created_to_shown`, `surface_ready_to_shown`)
 //! include the lead. A window that ends before its run's end, a close
@@ -116,7 +119,7 @@ use kui_host::event::{
     QueueWaker, WindowEvent as HostEvent, WindowEventTx, WindowGeometry, create_window_channel,
 };
 use kui_host::graphics::{
-    DrawablePresented, Presentation, SurfaceFrame, SurfaceOptions, WindowSurface,
+    DeviceAccess, DrawablePresented, Presentation, SurfaceFrame, SurfaceOptions, WindowSurface,
 };
 use kui_host::input::InputEvent;
 use kui_host::window::WindowPresentation;
@@ -223,6 +226,10 @@ struct Bridge {
     /// thread's copy submit, read by its core at the first frame and at the
     /// run's end.
     copy_waits: CopyWaits,
+    /// The surface configures' waits for the device's maintain lock, over
+    /// the window's whole life: taken by each configure (the main thread's
+    /// at the window's making, the frame thread's later), which are rare.
+    configure_waits: Mutex<LockWaits>,
     /// The run was aborted ([`App::abort`]): the core writes no files, so
     /// no window leaves files for a run that failed, and none is cut short.
     abort: AtomicBool,
@@ -911,7 +918,21 @@ impl App {
     /// maintain lock, and its waits for that lock are counted in `bridge`
     /// (the renderer counts its own submits and polls).
     fn surface(&self, window: &Arc<Window>, bridge: &Arc<Bridge>) -> Result<WindowSurface, String> {
-        let surface = WindowSurface::new(
+        let (submit_on, configure_on) = (Arc::clone(&self.shared), Arc::clone(&self.shared));
+        let (copy_bridge, configure_bridge) = (Arc::clone(bridge), Arc::clone(bridge));
+        let access = DeviceAccess {
+            submit: Box::new(move |commands| {
+                submit_copy(&submit_on, &copy_bridge.copy_waits, commands);
+            }),
+            configure: Box::new(move |surface, config| {
+                let mut waits = configure_bridge
+                    .configure_waits
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                configure_on.configure_counted(surface, config, &mut waits);
+            }),
+        };
+        WindowSurface::new(
             &self.instance,
             &self.adapter,
             self.shared.device(),
@@ -922,13 +943,9 @@ impl App {
                 extra_usages: wgpu::TextureUsages::COPY_DST,
                 background: BACKGROUND,
             },
+            access,
         )
-        .map_err(|error| error.to_string())?;
-        let submit_on = Arc::clone(&self.shared);
-        let copy_waits = Arc::clone(bridge);
-        Ok(surface.with_submit(Box::new(move |commands| {
-            submit_copy(&submit_on, &copy_waits.copy_waits, commands);
-        })))
+        .map_err(|error| error.to_string())
     }
 
     /// Record the window's number with the window server when it first
@@ -1347,13 +1364,21 @@ impl FirstLight {
                 "buckets": waits.buckets,
             })
         };
+        let configure = *self
+            .bridge
+            .configure_waits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         json!({
             "renderer": one(&renderer),
             "drawable_copy": one(&copy),
             "both": one(&both),
-            "note": "counted from the window's first frame to the files' writing (the settle's \
-                polls included); max_ns is the longest wait of the window's whole life; buckets: \
-                0 under 1 us, b from 2^(b-1) to 2^b us, the last everything longer",
+            "surface_configure": one(&configure),
+            "note": "renderer, drawable_copy and both are counted from the window's first frame \
+                to the files' writing (the settle's polls included); surface_configure over the \
+                window's whole life, its making included; max_ns is the longest wait of the \
+                window's whole life; buckets: 0 under 1 us, b from 2^(b-1) to 2^b us, the last \
+                everything longer",
         })
     }
 
@@ -2251,6 +2276,8 @@ mod tests {
             (&both["max_ns"], &both["buckets"][1], &both["buckets"][2]),
             (&json!(3_000), &json!(1), &json!(1))
         );
+        // A configure's waits are its own entry (a core has no surface).
+        assert_eq!(device_lock["surface_configure"]["taken"], 0);
     }
 
     #[test]

@@ -1,13 +1,15 @@
 //! Source gates: `unsafe` lives only in the mapped-upload module, each use
 //! with its safety argument; no shader names a binding number by hand (they
-//! come from `kui-records`' typed declarations); and every queue submit and
-//! device poll goes through `DeviceShared`, under its maintain lock.
+//! come from `kui-records`' typed declarations); and every queue submit,
+//! device poll and surface configure goes through `DeviceShared`, under its
+//! maintain lock.
 
 use std::path::{Path, PathBuf};
 
 /// The one module allowed `unsafe`.
 const MAPPED: &str = "src/upload/mapped.rs";
-/// The one module that submits to the queue and polls the device itself.
+/// The one module that submits to the queue, polls the device and
+/// configures a surface itself.
 const DEVICE: &str = "src/device.rs";
 
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -161,23 +163,26 @@ fn shaders_name_no_binding_numbers() {
     );
 }
 
-/// The calls on a raw queue or device in `code`: `.submit(` or `.poll(`
-/// right after `queue`, `queue()`, `device` or `device()`.
+/// The calls on a raw queue, device or surface in `code`: `.submit(` or
+/// `.poll(` right after `queue`, `queue()`, `device` or `device()`, and
+/// `.configure(` right after `surface`.
 fn raw_calls(code: &str) -> usize {
-    [".submit(", ".poll("]
-        .iter()
-        .flat_map(|call| code.match_indices(call))
-        .filter(|&(at, _)| {
-            let before = &code[..at];
-            ["queue", "queue()", "device", "device()"]
-                .iter()
-                .any(|receiver| before.ends_with(receiver))
-        })
-        .count()
+    let on = |call: &str, receivers: &[&str]| {
+        code.match_indices(call)
+            .filter(|&(at, _)| {
+                let before = &code[..at];
+                receivers.iter().any(|receiver| before.ends_with(receiver))
+            })
+            .count()
+    };
+    let queue_or_device = ["queue", "queue()", "device", "device()"];
+    on(".submit(", &queue_or_device)
+        + on(".poll(", &queue_or_device)
+        + on(".configure(", &["surface"])
 }
 
 #[test]
-fn submits_and_polls_go_through_device_shared() {
+fn submits_polls_and_configures_go_through_device_shared() {
     let mut offenders = Vec::new();
     let mut in_device = 0;
     for (path, text) in files().iter().filter(|(path, _)| has_extension(path, "rs")) {
@@ -195,11 +200,11 @@ fn submits_and_polls_go_through_device_shared() {
     }
     assert!(
         offenders.is_empty(),
-        "submit and poll through DeviceShared (its maintain lock):\n{}",
+        "submit, poll and configure through DeviceShared (its maintain lock):\n{}",
         offenders.join("\n")
     );
     assert!(
-        in_device >= 2,
-        "the gate saw {DEVICE}'s own submit and poll ({in_device})"
+        in_device >= 3,
+        "the gate saw {DEVICE}'s own submit, poll and configure ({in_device})"
     );
 }
