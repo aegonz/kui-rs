@@ -66,8 +66,8 @@
 //! after the run: none on the frame path.
 //!
 //! **The load window** (`--load-display`): a second window on another
-//! display, opened and shown [`LOAD_LEAD`] before the measured one (so it
-//! is drawing when the measured run starts), runs the same scene
+//! display, shown [`LOAD_LEAD`] before the measured one (so it is drawing
+//! when the measured run starts), runs the same scene
 //! with a bar change on every refresh on its own frame thread, through the
 //! same device (so the same maintain lock) and the same link thread. It
 //! ends when the measured run ends, is placed and checked the same way, and
@@ -75,8 +75,15 @@
 //! `device_lock`: its waits for the device's maintain lock from its first
 //! frame, the renderer's submits and polls and the drawable copy's submit.
 //! The windows also share the Metal queue, the GPU, the link thread and
-//! the window server, which `device_lock` does not see. With a load, the
-//! measured window's startup stamps include the load's opening and lead.
+//! the window server, which `device_lock` does not see. Both windows,
+//! their surfaces and loops are made before either draws: a surface's
+//! configure waits for the device to go idle, and wgpu-core 30 fails it (a
+//! wgpu error, which panics) if another thread submits meanwhile. With a
+//! load, the measured window's startup stamps include the load's opening,
+//! and its spans to its show (`created_to_shown`, `surface_ready_to_shown`)
+//! include the lead. A window that ends before its run's end, a close
+//! during the lead or a failed open aborts the run: no window writes files,
+//! and it exits 1.
 // The NSView cast that turns the open animation off, the NSScreen cast that
 // places the window, the window-server reads and the hal-layer read-back,
 // each with its safety argument.
@@ -119,7 +126,7 @@ use kui_types::Size;
 use serde_json::json;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
-use winit::event::WindowEvent;
+use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow as WinitFlow, EventLoop, EventLoopProxy};
 use winit::monitor::MonitorHandle;
 use winit::platform::macos::MonitorHandleExtMacOS;
@@ -145,7 +152,7 @@ use crate::preflight;
 /// How long the run's end waits for its last presented readings before
 /// the frame thread is asked to stop.
 const SETTLE: Duration = Duration::from_millis(300);
-/// How long the load window draws before the measured window opens: the
+/// How long the load window draws before the measured window shows: the
 /// load is shown and reports itself visible in that time, so the measured
 /// run is drawn under load from its first frame.
 const LOAD_LEAD: Duration = Duration::from_secs(1);
@@ -216,8 +223,8 @@ struct Bridge {
     /// thread's copy submit, read by its core at the first frame and at the
     /// run's end.
     copy_waits: CopyWaits,
-    /// The run failed before the measured window opened: the core writes
-    /// no files, so a load leaves none behind and none is cut short.
+    /// The run was aborted ([`App::abort`]): the core writes no files, so
+    /// no window leaves files for a run that failed, and none is cut short.
     abort: AtomicBool,
 }
 
@@ -545,7 +552,8 @@ pub fn main() -> ExitCode {
     app.exit
 }
 
-/// A window's frame thread ended (its files are written), or unwound.
+/// A window's frame thread ended (its files written, unless the run was
+/// aborted), or unwound.
 #[derive(Debug)]
 struct Done(WindowId);
 
@@ -564,7 +572,7 @@ struct App {
     /// The open windows: the load window first when there is one, then the
     /// measured one. A window leaves once its frame thread ended.
     windows: Vec<Open>,
-    /// When the measured window opens, while the load leads it.
+    /// When the measured window shows, while the load leads it.
     measured_at: Option<Instant>,
     exit: ExitCode,
 }
@@ -579,6 +587,8 @@ struct Open {
     bridge: Arc<Bridge>,
     /// The run's name, for its messages.
     name: String,
+    /// The run's own window; the other is the load.
+    measured: bool,
     /// The window's scale, as winit last reported it.
     scale: f64,
     /// A CoreVideo link's display follower; the view link needs none.
@@ -588,7 +598,8 @@ struct Open {
     /// The presentation the frame thread's loop was last given.
     presentation: WindowPresentation,
     /// When the run ends: `--seconds` after the measured window's show.
-    /// `None` for the load window, which ends with the measured one.
+    /// `None` for the load window, which ends with the measured one, and
+    /// for the measured window until it shows.
     end: Option<Instant>,
     /// When the frame thread is asked to stop: [`SETTLE`] after the end.
     stop_at: Option<Instant>,
@@ -604,9 +615,9 @@ impl App {
         // and kept for good. The load writes no files: they would belong
         // to no measured run, and the wait could cut one short.
         self.measured_at = None;
+        Self::abort(&self.windows);
         for mut open in std::mem::take(&mut self.windows) {
             if let Some(thread) = open.thread.take() {
-                open.bridge.abort.store(true, Ordering::Release);
                 thread.request_shutdown();
                 if thread.join_within(UI_THREAD_EXIT_TIMEOUT) == UiThreadExit::Detached {
                     open.window.set_visible(false);
@@ -718,38 +729,60 @@ impl App {
             })
     }
 
-    /// Open the run's windows: the load window first, when there is one,
-    /// so the measured run is drawn under load from its first frame.
+    /// Open the run's windows. With a load, both windows, their surfaces
+    /// and loops are made here, before either draws (each configure waits
+    /// for the device to go idle, which another thread's submit fails);
+    /// the load shows now and the measured window [`LOAD_LEAD`] later, so
+    /// the measured run is drawn under load from its first frame.
     fn open_all(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
-        if let Some(load) = self.args.load() {
-            let measured = Self::monitor(event_loop, self.args.display)?.native_id();
-            if Self::monitor(event_loop, load.display)?.native_id() == measured {
-                return Err(format!(
-                    "--load-display {measured} is the measured window's display"
-                ));
-            }
-            let open = self.open(event_loop, &load, false)?;
-            self.windows.push(open);
-            // The load's first frames wait for the window server's report
-            // that it is visible, which comes after this call returns.
-            self.measured_at = Some(Instant::now() + LOAD_LEAD);
-            return Ok(());
-        }
-        self.open_measured(event_loop)
-    }
-
-    /// Open the measured window.
-    fn open_measured(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
         let args = self.args.clone();
+        let Some(load) = args.load() else {
+            let mut open = self.open(event_loop, &args, true)?;
+            Self::show(&mut open, args.duration());
+            self.windows.push(open);
+            return Ok(());
+        };
+        let measured = Self::monitor(event_loop, args.display)?.native_id();
+        if Self::monitor(event_loop, load.display)?.native_id() == measured {
+            return Err(format!(
+                "--load-display {measured} is the measured window's display"
+            ));
+        }
+        let open = self.open(event_loop, &load, false)?;
+        self.windows.push(open);
+        // A failure here goes to `fail`, which stops the load's parked loop.
         let open = self.open(event_loop, &args, true)?;
         self.windows.push(open);
+        Self::show(&mut self.windows[0], load.duration());
+        // The load's first frames wait for the window server's report that
+        // it is visible, which comes after this call returns.
+        self.measured_at = Some(Instant::now() + LOAD_LEAD);
         Ok(())
     }
 
-    /// Make a window, its surface, channel and link, start the frame
-    /// thread's window loop, and show the window. `measured` is the run's
-    /// own window, whose show starts the run's clock; the other is the
-    /// load.
+    /// Show the window. The measured window's show starts the run's
+    /// clock: its run ends `duration` later.
+    fn show(open: &mut Open, duration: Duration) {
+        open.window.set_visible(true);
+        let shown = Instant::now();
+        open.bridge
+            .shown_ns
+            .store(stamp_ns(shown), Ordering::Release);
+        open.window.focus_window();
+        open.end = open.measured.then(|| shown + duration);
+    }
+
+    /// Abort the run: no window writes files ([`Bridge::abort`]).
+    fn abort(windows: &[Open]) {
+        for open in windows {
+            open.bridge.abort.store(true, Ordering::Release);
+        }
+    }
+
+    /// Make a window, its surface, channel and link, and start the frame
+    /// thread's window loop, parked until the window shows
+    /// ([`Self::show`]). `measured` is the run's own window, whose show
+    /// starts the run's clock; the other is the load.
     fn open(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -857,21 +890,18 @@ impl App {
             on_death: None,
         })
         .map_err(|error| format!("no frame thread: {error}"))?;
-        window.set_visible(true);
-        let shown = Instant::now();
-        bridge.shown_ns.store(stamp_ns(shown), Ordering::Release);
-        window.focus_window();
         Ok(Open {
             window,
             events,
             thread: Some(thread),
             bridge,
             name: args.name.clone(),
+            measured,
             scale,
             _follower: follower,
             display,
             presentation: WindowPresentation::Windowed,
-            end: measured.then(|| shown + args.duration()),
+            end: None,
             stop_at: None,
         })
     }
@@ -911,22 +941,25 @@ impl App {
         open.bridge.window_number.store(number, Ordering::Release);
     }
 
-    /// End the window's run now: its core builds nothing more, and its
-    /// frame thread is asked to stop once the last readings had time to
-    /// arrive.
+    /// End every running window's run now: its core builds nothing more,
+    /// and its frame thread is asked to stop once the last readings had
+    /// time to arrive.
     fn end_runs(windows: &mut [Open], now: Instant) {
-        // Every end is stamped before any census runs, so no window keeps
-        // building while another's census is taken.
+        if windows.iter().all(|open| open.stop_at.is_some()) {
+            return;
+        }
+        // Every end is stamped before the census, so no window keeps
+        // building while it is taken; one census serves every window.
         for open in windows.iter().filter(|open| open.stop_at.is_none()) {
             open.bridge.end_ns.store(stamp_ns(now), Ordering::Release);
         }
+        let census = threads::census(stamp_ns(Instant::now()));
         for open in windows.iter_mut().filter(|open| open.stop_at.is_none()) {
             *open
                 .bridge
                 .threads_last
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner) =
-                threads::census(stamp_ns(Instant::now()));
+                .unwrap_or_else(PoisonError::into_inner) = census.clone();
             open.stop_at = Some(now + SETTLE);
         }
     }
@@ -972,7 +1005,11 @@ impl ApplicationHandler<Done> for App {
 
     fn window_event(&mut self, _: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         if matches!(event, WindowEvent::CloseRequested) {
-            self.measured_at = None;
+            // A close during the lead ends a run that never started.
+            if self.measured_at.take().is_some() {
+                self.exit = ExitCode::from(1);
+                Self::abort(&self.windows);
+            }
             Self::end_runs(&mut self.windows, Instant::now());
             return;
         }
@@ -1034,15 +1071,21 @@ impl ApplicationHandler<Done> for App {
         }
     }
 
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let now = Instant::now();
-        if self.measured_at.is_some_and(|at| now >= at) {
+    fn new_events(&mut self, _: &ActiveEventLoop, _: StartCause) {
+        // The measured window shows at the start of a turn (the wake
+        // `about_to_wait` asked for): what AppKit queues while a handler
+        // runs is then handled in the same turn, not after the next wake.
+        if self.measured_at.is_some_and(|at| Instant::now() >= at) {
             self.measured_at = None;
-            if let Err(error) = self.open_measured(event_loop) {
-                self.fail(event_loop, error);
-                return;
+            let duration = self.args.duration();
+            if let Some(open) = self.windows.iter_mut().find(|open| open.measured) {
+                Self::show(open, duration);
             }
         }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
         // The measured window's end ends every window's run.
         let ended = self
             .windows
@@ -1108,10 +1151,15 @@ impl ApplicationHandler<Done> for App {
                     self.exit = ExitCode::from(1);
                 }
             }
-            // The measured window ending, early or not, ends the others'
-            // runs (they have no end of their own); a window ending before
-            // its run's end ends the run, which then exits with status 1.
-            if open.end.is_some() || open.stop_at.is_none() {
+            // A window ending before its run's end aborts the run: the
+            // others write no files, and it exits 1. The measured window
+            // ending, early or not, ends the others' runs (they have no end
+            // of their own).
+            if open.stop_at.is_none() {
+                self.exit = ExitCode::from(1);
+                Self::abort(&self.windows);
+            }
+            if open.measured || open.stop_at.is_none() {
                 self.measured_at = None;
                 Self::end_runs(&mut self.windows, Instant::now());
             }
@@ -2166,20 +2214,24 @@ mod tests {
         submit_copy(&shared, &bridge.copy_waits, empty());
         assert!(core.build(&frame(1, t0)));
         let _ = encode(&mut core, &shared);
-        // Two copy submits in the run, through the copy's own path, and a
-        // third take that found the lock held (made up: nothing contends in
-        // a test).
+        // Two copy submits in the run, through the copy's own path, and two
+        // more takes that found the lock held, the shorter one last (made
+        // up: nothing contends in a test).
         submit_copy(&shared, &bridge.copy_waits, empty());
         submit_copy(&shared, &bridge.copy_waits, empty());
-        let mut held = LockWaits {
-            taken: 1,
-            waited: 1,
-            wait_ns: 3_000,
-            max_ns: 3_000,
-            ..LockWaits::default()
+        let held = |wait_ns: u64, bucket: usize| {
+            let mut held = LockWaits {
+                taken: 1,
+                waited: 1,
+                wait_ns,
+                max_ns: wait_ns,
+                ..LockWaits::default()
+            };
+            held.buckets[bucket] = 1;
+            held
         };
-        held.buckets[2] = 1;
-        bridge.copy_waits.add(&held);
+        bridge.copy_waits.add(&held(3_000, 2));
+        bridge.copy_waits.add(&held(1_000, 1));
         let device_lock = core.lock_json();
         let (renderer, copy, both) = (
             &device_lock["renderer"],
@@ -2189,16 +2241,49 @@ mod tests {
         let taken = renderer["taken"].as_u64().expect("the renderer's takes");
         assert!(taken > 0, "the frame's submit and polls took the lock");
         assert_eq!(renderer["waited"], 0, "one window waits for no one");
-        assert_eq!((&copy["taken"], &copy["waited"]), (&json!(3), &json!(1)));
-        assert_eq!(both["taken"], taken + 3);
+        assert_eq!((&copy["taken"], &copy["waited"]), (&json!(4), &json!(2)));
+        assert_eq!(both["taken"], taken + 4);
         assert_eq!(
             (&both["waited"], &both["wait_ns"]),
-            (&json!(1), &json!(3_000))
+            (&json!(2), &json!(4_000))
         );
         assert_eq!(
-            (&both["max_ns"], &both["buckets"][2]),
-            (&json!(3_000), &json!(1))
+            (&both["max_ns"], &both["buckets"][1], &both["buckets"][2]),
+            (&json!(3_000), &json!(1), &json!(1))
         );
+    }
+
+    #[test]
+    fn an_aborted_run_writes_no_files() {
+        let shared = DeviceShared::new(&DeviceOptions::default())
+            .unwrap_or_else(|error| panic!("{error}: the GPU tests need a Metal adapter"));
+        let dir = std::env::temp_dir().join(format!("kui-f198-abort-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a temporary directory");
+        let flags = ["--frames-out", dir.to_str().expect("a UTF-8 path")];
+        let files = |dir: &Path| std::fs::read_dir(dir).expect("the directory").count();
+        let aborted = Arc::new(Bridge::default());
+        aborted.abort.store(true, Ordering::Release);
+        core_with(&shared, &aborted, &flags).finish();
+        let outcome = aborted
+            .outcome
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let after_abort = files(&dir);
+        // The same core, not aborted, writes its files and its outcome.
+        let bridge = Arc::new(Bridge::default());
+        core_with(&shared, &bridge, &flags).finish();
+        let written = bridge
+            .outcome
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
+        let after_run = files(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(outcome.is_none(), "an aborted core leaves no outcome");
+        assert_eq!(after_abort, 0, "an aborted core writes no files");
+        assert!(written, "a core that is not aborted leaves its outcome");
+        assert!(after_run > 0, "a core that is not aborted writes its files");
     }
 
     #[test]
@@ -2215,18 +2300,29 @@ mod tests {
             waits
         };
         let first = (waits(4, 1, 500, 500, 1), waits(3, 2, 900, 600, 1));
-        let now = (waits(10, 3, 2_500, 1_200, 1), waits(8, 2, 900, 600, 1));
+        // The copy waited once more in the run, longer than any renderer
+        // wait.
+        let mut copy_now = waits(8, 3, 3_900, 3_000, 1);
+        copy_now.buckets = [0; LockWaits::BUCKETS];
+        (copy_now.buckets[1], copy_now.buckets[2]) = (2, 1);
+        let now = (waits(10, 3, 2_500, 1_200, 1), copy_now);
         let [renderer, copy, both] = lock_run(&now, &first);
         assert_eq!(
             (renderer.taken, renderer.waited, renderer.wait_ns),
             (6, 2, 2_000)
         );
-        assert_eq!((copy.taken, copy.waited, copy.wait_ns), (5, 0, 0));
+        assert_eq!(
+            (copy.taken, copy.waited, copy.wait_ns, copy.buckets[2]),
+            (5, 1, 3_000, 1)
+        );
         assert_eq!(
             (both.taken, both.waited, both.wait_ns, both.max_ns),
-            (11, 2, 2_000, 1_200)
+            (11, 3, 5_000, 3_000)
         );
-        assert_eq!((renderer.buckets[1], both.buckets[1]), (2, 2));
+        assert_eq!(
+            (renderer.buckets[1], both.buckets[1], both.buckets[2]),
+            (2, 2, 1)
+        );
     }
 
     #[test]
