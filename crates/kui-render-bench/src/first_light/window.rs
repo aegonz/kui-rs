@@ -10,14 +10,14 @@
 //!   display's drawables in full screen, and drops them after a rest only
 //!   in a window); stamps the window's show and its first
 //!   not-occluded report. It ends the run `--seconds` after the show: the
-//!   core builds nothing from then on, and [`SETTLE`] later the frame
+//!   core builds nothing from then on, and `SETTLE` later the frame
 //!   thread is asked to stop.
 //! - **Frame thread** (kui-host's [`WindowLoop`], user-interactive QoS):
 //!   the frame scheduler decides whether a frame is wanted (a pointer move,
 //!   a bar tick, a visibility or size change) and when the link runs, and
 //!   the loop's pacer, following the window's display, decides
 //!   when each frame starts, which refresh it targets and when its present
-//!   call goes. For each frame the demo's core ([`FirstLight`]) takes the
+//!   call goes. For each frame the demo's core (`FirstLight`) takes the
 //!   newest pointer position and the bars, draws through `WindowRenderer`
 //!   into the retained target, and copies the target onto the drawable the
 //!   loop acquired, which the loop then submits, holds to the pacer's call
@@ -66,7 +66,7 @@
 //! after the run: none on the frame path.
 //!
 //! **The load window** (`--load-display`): a second window on another
-//! display, shown [`LOAD_LEAD`] before the measured one (so it is drawing
+//! display, shown `LOAD_LEAD` before the measured one (so it is drawing
 //! when the measured run starts), runs the same scene
 //! with a bar change on every refresh on its own frame thread, through the
 //! same device (so the same maintain lock) and the same link thread. It

@@ -14,19 +14,19 @@
 //!   the wake and the frame's start, so the first kernel entry after the
 //!   wake is theirs, not the frame's: compare arms with `--counters` on
 //!   all of them;
-//! - E3 `--time-constraint` ([`time_constraint`]);
+//! - E3 `--time-constraint` (`time_constraint`, macOS only);
 //! - E4 `--spin-before-us N`: spin the last N µs before each slot, to learn
 //!   the clock's ramp time; the row reports the spin each wait did (none
 //!   when the sleep woke after the slot); NOT FOR PRODUCT USE
 //!   ([`crate::measure::pace::Pacer::spin_before`]);
 //! - E5: start lateness (now minus the slot), in every arm;
-//! - E6 `--work-interval` ([`work_interval`]; it implies E3);
+//! - E6 `--work-interval` (`work_interval`, macOS only; it implies E3);
 //! - E7 `--side-work CLASS` ([`side`]).
 //!
 //! The run thread's policy is put back after each run and the report says
 //! whether it read back as before. Its class does not come back after E3
 //! or E6: the kernel refuses a class on a thread that took the
-//! time-constraint policy ([`time_constraint`]); the report gives the
+//! time-constraint policy (`time_constraint`); the report gives the
 //! class before, during and after. An arm that did not do what it names
 //! (a refused class, a failed interval, a side thread at another class) is
 //! an arm error.
