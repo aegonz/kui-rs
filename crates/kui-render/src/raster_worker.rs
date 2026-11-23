@@ -2,15 +2,18 @@
 //! coverage rasters and puts them in the glyph atlas's heap
 //! (`crate::atlas`).
 //!
-//! kui-render reaches no text crate (renderer-spine ruling 1), so the
-//! worker rasters through a [`RasterSource`] its caller builds over the
-//! fonts (kui-app's, over kui-text). The caller also spawns the thread
-//! (named `kui-raster`), sets its QoS class (user-interactive: a frame
-//! thread may wait on it) and runs [`RasterWorker::run`] on it.
+//! kui-render reaches no text crate, so the worker rasters through a
+//! [`RasterSource`] its caller builds over the fonts (kui-app's, over
+//! kui-text). The caller also spawns the thread (named `kui-raster`), sets
+//! its QoS class (user-interactive: a frame thread may wait on it) and runs
+//! [`RasterWorker::run`] on it. A worker dropped before it is stopped (it
+//! never ran, or `run` unwound) detaches: windows stop waiting for first
+//! uses, and another worker can be attached.
 //!
 //! - **Two queues.** First uses (a window's slot assigned to a key with
 //!   no raster) come before prewarm ([`DeviceShared::prewarm_glyphs`]).
-//!   The worker takes at most [`CHUNK`] keys a time, first uses first.
+//!   The worker takes up to [`CHUNK`] first uses a time, or, with none
+//!   queued, a few prewarm keys, so a first use waits for few rasters.
 //! - **A raster** goes from the source into the worker's own scratch,
 //!   gains one empty texel on every side (so a turned or zoomed glyph's
 //!   filtered edge falls to 0 inside its box), then into a fresh heap
@@ -28,7 +31,8 @@
 //!   first use, once, bounded by the window's
 //!   [`WindowConfig::first_use_wait`](crate::WindowConfig::first_use_wait).
 //!   The worker allocates (the source's rasterizer, the scratch's growth,
-//!   the key map's room), and reads the clock once a chunk.
+//!   the key map's room), and reads the clock twice a chunk (its start and
+//!   its length).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -89,6 +93,16 @@ pub trait RasterSource: Send {
 #[derive(Debug)]
 pub struct RasterWorker {
     shared: Arc<DeviceShared>,
+    /// [`Self::run`] returned on a stop, which detached it already.
+    stopped: bool,
+}
+
+impl Drop for RasterWorker {
+    fn drop(&mut self) {
+        if !self.stopped {
+            self.shared.atlas.detach_worker();
+        }
+    }
 }
 
 /// Asks a device's raster worker to return ([`RasterWorker::stopper`]).
@@ -113,6 +127,7 @@ impl DeviceShared {
     pub fn raster_worker(self: &Arc<Self>) -> Option<RasterWorker> {
         self.atlas.attach_worker().then(|| RasterWorker {
             shared: Arc::clone(self),
+            stopped: false,
         })
     }
 
@@ -120,7 +135,8 @@ impl DeviceShared {
     /// glyphs a window will likely draw (its declared styles' printable
     /// ASCII), rastered before they are asked for. A key with an entry
     /// already is left. How many were queued. Off the frame path: it takes
-    /// the atlas lock once, and grows the key map as it needs.
+    /// the atlas lock once per 256 keys (a frame's assignments wait for no
+    /// more), and grows the key map as it needs.
     pub fn prewarm_glyphs(&self, keys: impl IntoIterator<Item = GlyphKeyBits>) -> u32 {
         self.atlas.prewarm(keys)
     }
@@ -142,7 +158,7 @@ impl RasterWorker {
 
     /// Raster and place queued keys with `source` until stopped
     /// ([`RasterStop::stop`]), waiting while both queues are empty.
-    pub fn run<S: RasterSource>(self, mut source: S) {
+    pub fn run<S: RasterSource>(mut self, mut source: S) {
         let atlas = &self.shared.atlas;
         let mut chunk = Vec::with_capacity(CHUNK);
         let mut out = RasterOut::default();
@@ -158,6 +174,7 @@ impl RasterWorker {
             let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
             atlas.chunk_done(rastered, ns, &mut owed);
         }
+        self.stopped = true;
     }
 
     /// Raster `key` with `source` and put it in the heap, or leave it

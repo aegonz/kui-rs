@@ -56,8 +56,13 @@ const FINITE: f32 = 1.0e18;
 /// `glyph_whole`, step for step. `v` rounds to the nearest quarter, ties
 /// away from zero (a fraction of 7/8 and above carries into the next
 /// pixel; -0.125 is bin 3 of pixel -1), and the quarters floor by four.
-/// Every step is exact.
+/// Every step is exact. From 2^23 up every float is whole, and NaN and the
+/// infinities stay as they are (a NaN origin draws nothing), as the shader
+/// reads them from the exponent's bits.
 fn whole_pixel(v: f32) -> f32 {
+    if (v.to_bits() >> 23) & 0xff >= 150 {
+        return v;
+    }
     let quarters = v.abs() * 4.0;
     let floor = quarters.floor();
     let mut q = floor as i32 + i32::from(quarters - floor >= 0.5);
@@ -260,9 +265,18 @@ mod tests {
             ((-0.125_f32).next_up(), 0.0),
             ((-0.875_f32).next_up(), -1.0),
             (1_048_576.0 + 0.875, 1_048_577.0),
+            (4_194_303.5, 4_194_303.0),
+            (-8_388_607.5, -8_388_608.0),
+            (8_388_608.0, 8_388_608.0),
+            (-8_388_609.0, -8_388_609.0),
+            (1.0e9, 1.0e9),
+            (-1.0e9, -1.0e9),
+            (f32::INFINITY, f32::INFINITY),
+            (f32::NEG_INFINITY, f32::NEG_INFINITY),
         ];
         for (v, want) in cases {
             assert_eq!(whole_pixel(v), want, "{v}");
         }
+        assert!(whole_pixel(f32::NAN).is_nan(), "NaN draws nothing");
     }
 }

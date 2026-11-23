@@ -1,10 +1,12 @@
 //! The raster worker, each test on a device of its own with a gated fake
-//! source: a first use lands within the apply that assigned it; what the
-//! wait leaves lands one frame late, the window's waker called once;
-//! prewarm runs behind first uses; terminal failures draw nothing and are
-//! counted by reason, and the worker outlives a source that panics; every
-//! raster gains an empty texel on each side; a stopped worker returns and
-//! no window waits for it. Needs the Metal adapter; never skipped.
+//! source: a first use lands within the apply that assigned it; a waiting
+//! window is woken by its last raster; what the wait leaves lands one
+//! frame late, the window's waker called once; prewarm runs behind first
+//! uses; terminal failures draw nothing and are counted by reason, and the
+//! worker outlives a source that panics; every raster gains an empty texel
+//! on each side; a stop ends a window's wait, a stopped worker returns and
+//! no window waits for it, nor for a worker dropped unstopped. Needs the
+//! Metal adapter; never skipped.
 
 mod common;
 
@@ -299,6 +301,86 @@ fn a_first_use_lands_within_the_apply_that_assigned_it() {
     let glyphs = window.counters().glyphs;
     assert_eq!((glyphs.waited, glyphs.pending), (waited, 1), "{glyphs:?}");
     assert_eq!(rig.shared.glyph_atlas_stats().queued, 1, "it stays queued");
+    assert!(
+        rig.shared.raster_worker().is_some(),
+        "a stopped worker's device takes another"
+    );
+}
+
+#[test]
+fn a_stop_ends_a_window_s_wait_and_no_window_waits_after_it() {
+    // The worker is held inside its chunk while the window waits; the
+    // stop wakes the window long before its 5 s, and the next first use
+    // does not wait for the stopping worker.
+    let mut rig = Rig::new(&DeviceOptions::default(), false);
+    let mut window = rig.window(Duration::from_secs(5));
+    let gate = Arc::clone(&rig.gate);
+    let stop = rig.stop.clone();
+    let stopper = std::thread::spawn(move || {
+        eventually("the worker holds the first key", || gate.held() == 1);
+        // The apply reaches its wait meanwhile.
+        std::thread::sleep(Duration::from_millis(200));
+        stop.stop();
+    });
+    let start = Instant::now();
+    window.apply(&draw(&[(0, key(COVERAGE, 0), [10.0, 20.0])], true));
+    let took = start.elapsed();
+    stopper.join().expect("the stop is asked for");
+    assert!(took < Duration::from_secs(2), "woken by the stop: {took:?}");
+    let glyphs = window.counters().glyphs;
+    assert_eq!(
+        (glyphs.waited, glyphs.timed_out, glyphs.overflow),
+        (1, 0, 1),
+        "{glyphs:?}"
+    );
+    // The worker is still inside its chunk.
+    let start = Instant::now();
+    window.apply(&draw(&[(1, key(COVERAGE, 1), [30.0, 20.0])], false));
+    assert!(start.elapsed() < Duration::from_secs(2), "no wait");
+    assert_eq!(window.counters().glyphs.waited, 1);
+    rig.stop();
+}
+
+#[test]
+fn a_waiting_window_is_woken_when_its_last_raster_lands() {
+    // The worker is held until the window is inside its wait; then both
+    // rasters land within it, and the wait ends long before its 5 s.
+    let rig = Rig::new(&DeviceOptions::default(), false);
+    let mut window = rig.window(Duration::from_secs(5));
+    let gate = Arc::clone(&rig.gate);
+    let opener = std::thread::spawn(move || {
+        eventually("the worker holds the first key", || gate.held() == 1);
+        // The apply reaches its wait meanwhile.
+        std::thread::sleep(Duration::from_millis(200));
+        gate.set(true);
+    });
+    let start = Instant::now();
+    let applied = window.apply(&draw(
+        &[
+            (0, key(COVERAGE, 0), [10.0, 20.0]),
+            (1, key(COVERAGE, 1), [30.0, 20.0]),
+        ],
+        true,
+    ));
+    let took = start.elapsed();
+    opener.join().expect("the gate opens");
+    assert_eq!(applied.slot_bytes, 32, "both landed in this apply");
+    assert!(
+        took < Duration::from_secs(2),
+        "woken, not timed out: {took:?}"
+    );
+    let glyphs = window.counters().glyphs;
+    assert_eq!(
+        (
+            glyphs.waited,
+            glyphs.timed_out,
+            glyphs.landed,
+            glyphs.overflow,
+            glyphs.pending
+        ),
+        (1, 0, 2, 0, 0),
+        "{glyphs:?}"
+    );
 }
 
 #[test]
@@ -458,4 +540,29 @@ fn terminal_failures_draw_nothing_and_are_counted_by_reason() {
     window.render(&target);
     let pixels = target.read_pixels(&rig.shared);
     assert_eq!(lit(&pixels, 160, [0, 0, 160, 64]), covered([10, 20]));
+}
+
+#[test]
+fn a_worker_dropped_without_a_stop_detaches() {
+    let shared = common::device(&DeviceOptions::default());
+    let worker = shared.raster_worker().expect("the device's first worker");
+    assert!(shared.raster_worker().is_none(), "one worker a device");
+    // Its thread never ran it, as when the spawn fails.
+    drop(worker);
+    let mut window = WindowRenderer::new(
+        &shared,
+        WindowConfig {
+            first_use_wait: Duration::from_secs(5),
+            ..common::small_config()
+        },
+    );
+    let start = Instant::now();
+    window.apply(&draw(&[(0, key(COVERAGE, 0), [10.0, 20.0])], true));
+    assert!(start.elapsed() < Duration::from_secs(1), "no wait");
+    let glyphs = window.counters().glyphs;
+    assert_eq!((glyphs.waited, glyphs.pending), (0, 1), "{glyphs:?}");
+    assert!(
+        shared.raster_worker().is_some(),
+        "another worker can attach"
+    );
 }

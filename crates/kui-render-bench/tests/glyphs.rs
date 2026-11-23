@@ -1,13 +1,17 @@
 //! The glyph scenes' acceptance checks: a steady glyph frame allocates
 //! nothing in the renderer's region and takes no atlas lock, on either
-//! path, and a frame that reassigns every slot allocates nothing either.
-//! Needs the Metal adapter; never skipped.
+//! path; a frame that reassigns every slot allocates nothing either, nor
+//! does one whose new keys wait for a raster worker. Needs the Metal
+//! adapter; never skipped.
 
 use std::sync::{Arc, OnceLock};
 
-use kui_records::FrameDelta;
+use kui_records::{FrameDelta, GlyphKeyBits, SlotRef};
 use kui_render::regions::AllocRegion;
-use kui_render::{DeviceOptions, DeviceShared, Outcome, RetainedTarget, WindowRenderer};
+use kui_render::{
+    DeviceOptions, DeviceShared, Outcome, Raster, RasterOut, RasterSource, RetainedTarget,
+    WindowRenderer,
+};
 use kui_render_bench::acceptance::{Pacing, SceneRun, WARMUP};
 use kui_render_bench::counters::{self, Counting, Snapshot};
 use kui_render_bench::scenes::SceneGrid;
@@ -156,4 +160,87 @@ fn a_frame_that_reassigns_every_slot_allocates_nothing() {
         "once to join, then once a frame that assigns: {glyphs:?}"
     );
     assert_eq!((glyphs.pending, glyphs.unplaced), (0, 0), "{glyphs:?}");
+}
+
+/// Rasters every key as an 8 × 10 block.
+struct Blocks;
+
+impl RasterSource for Blocks {
+    fn rasterize(&mut self, _key: GlyphKeyBits, out: &mut RasterOut) -> Raster {
+        out.coverage.resize(80, 255);
+        Raster::Coverage {
+            size: [8, 10],
+            bearing: [0, -10],
+        }
+    }
+}
+
+#[test]
+fn first_use_frames_allocate_nothing_with_or_without_a_raster_worker() {
+    // A device of its own: its worker serves no other test's windows.
+    let shared = DeviceShared::new(&DeviceOptions::default())
+        .unwrap_or_else(|error| panic!("{error}: the GPU tests need a Metal adapter"));
+    let grid = GlyphLabels::new(GlyphStyle::Glyphs);
+    grid.prepare(&shared);
+    let mut window = WindowRenderer::new(&shared, grid.config());
+    let target = RetainedTarget::new(&shared, TARGET.0, TARGET.1);
+    window.apply(&grid.full());
+    window.render(&target);
+    let mut delta = FrameDelta::new();
+    let mut own = 0;
+    // Resident reassignments, which grow wgpu's and the renderer's pools;
+    // then first uses with no worker (the frames notify the worker's
+    // condvar, which no one waits on yet); then first uses the worker
+    // rasters, which the window waits for.
+    const WARM: usize = 10;
+    const BARE: usize = 20;
+    const FRAMES: usize = 60;
+    let mut worker = None;
+    for frame in 0..FRAMES {
+        if frame == BARE {
+            let raster = shared.raster_worker().expect("the device's first worker");
+            let stop = raster.stopper();
+            let thread = std::thread::Builder::new()
+                .name("kui-raster".into())
+                .spawn(move || raster.run(Blocks))
+                .expect("the worker's thread");
+            worker = Some((stop, thread));
+        }
+        delta.reset();
+        if frame < WARM {
+            GlyphLabels::reassign(&mut delta, 1 + frame % 2);
+        } else {
+            // Every slot, at a generation of its own, to a key never seen.
+            let generation = 2 + (frame % 2) as u8;
+            for n in 0..RASTERS {
+                let slot = SlotRef::new(n as u32, generation).expect("a small index");
+                let key = GlyphKeyBits::from_words([0x6669_7273, frame as u32, n as u32, 0]);
+                delta.assign_slot(slot, key).expect("a glyph slot");
+            }
+        }
+        let before = Snapshot::now();
+        window.apply(&delta);
+        window.render(&target);
+        let allocs = Snapshot::now().since(before);
+        if frame >= WARM {
+            own += allocs.region(AllocRegion::Own).allocs;
+        }
+    }
+    let (stop, thread) = worker.expect("the worker ran");
+    stop.stop();
+    thread.join().expect("the worker returns");
+    let glyphs = window.counters().glyphs;
+    let first_uses = ((FRAMES - WARM) * RASTERS) as u64;
+    assert_eq!(glyphs.requested, first_uses, "{glyphs:?}");
+    // A frame whose rasters the worker finished before its collect does
+    // not wait; the window's first wait is on a counted frame.
+    assert!(
+        glyphs.waited > 0 && glyphs.waited <= (FRAMES - BARE) as u64,
+        "{glyphs:?}"
+    );
+    assert_eq!(
+        own, 0,
+        "the renderer's region allocated on first-use frames: {glyphs:?}"
+    );
+    assert_eq!(shared.glyph_atlas_stats().frame_grows, 0);
 }
