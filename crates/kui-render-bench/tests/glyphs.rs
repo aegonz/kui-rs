@@ -8,11 +8,11 @@ use std::sync::{Arc, OnceLock};
 use kui_records::FrameDelta;
 use kui_render::regions::AllocRegion;
 use kui_render::{DeviceOptions, DeviceShared, Outcome, RetainedTarget, WindowRenderer};
-use kui_render_bench::acceptance::{Pacing, SceneRun};
+use kui_render_bench::acceptance::{Pacing, SceneRun, WARMUP};
 use kui_render_bench::counters::{self, Counting, Snapshot};
 use kui_render_bench::scenes::SceneGrid;
 use kui_render_bench::scenes::glyphs::{
-    GLYPHS, GlyphLabels, GlyphStyle, LABELS, RASTERS, TICK_LABELS,
+    GLYPHS, GlyphLabels, GlyphStyle, LABELS, MixedLabels, RASTERS, TICK_LABELS,
 };
 use kui_render_bench::scenes::quads::{Phase, TARGET};
 
@@ -81,6 +81,41 @@ fn steady_glyph_frames_allocate_nothing_and_take_no_atlas_lock() {
             (glyphs.resident, glyphs.pending, glyphs.unplaced),
             (64, 0, 0),
             "{style:?}: {glyphs:?}"
+        );
+    }
+}
+
+/// The mixed labels: each glyph over a quad that also covers the glyph
+/// before it, so every label is 16 layers, quad and glyph in turn, and a
+/// whole frame draws them in 16 draws in one pass, which sets the slotted
+/// group once and switches group sets once (its first glyph's: the quads
+/// after it draw over both groups). A steady frame allocates nothing.
+#[test]
+fn mixed_labels_stack_the_two_kinds_in_turn() {
+    let grid = Box::new(MixedLabels::new());
+    let mut run = SceneRun::with_grid(&shared(), grid, 0);
+    for phase in [Phase::Static, Phase::Tick] {
+        let before = run.window().counters().encode;
+        let report = run.phase(phase, Pacing::BackToBack, 200);
+        eprintln!("{}", report.line());
+        assert_eq!(report.own_allocs, 0, "{}", report.line());
+        assert_eq!(report.draws, 16, "a draw a layer: {}", report.line());
+        assert_eq!(
+            report.instances,
+            (2 * LABELS * GLYPHS) as u32,
+            "{}",
+            report.line()
+        );
+        let encode = run.window().counters().encode;
+        assert_eq!(
+            encode.slotted_sets - before.slotted_sets,
+            u64::from(WARMUP + report.frames),
+            "one set a frame, the warmup's included"
+        );
+        assert_eq!(
+            encode.group_switches - before.group_switches,
+            u64::from(WARMUP + report.frames),
+            "one switch of group sets a frame, at its first glyph"
         );
     }
 }

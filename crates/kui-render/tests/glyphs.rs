@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use common::{Rng, differing, read_image, to_rgba};
 use kui_oracle::{GlyphSlot, Glyphs, Item, OracleTolerance, Scene};
 use kui_records::{
-    DashEntry, DeltaFlags, FrameDelta, GLYPH_SLOTS, GlyphKeyBits, GlyphRec, Layer, Paint,
-    PaletteEntry, PropId, QuadRec, RowIndex, RowKind, RowLocal, RowResolved, SegmentHeader,
+    DashEntry, DeltaFlags, EffectRec, FrameDelta, GLYPH_SLOTS, GlyphKeyBits, GlyphRec, Layer,
+    Paint, PaletteEntry, PropId, QuadRec, RowIndex, RowKind, RowLocal, RowResolved, SegmentHeader,
     SegmentId, SlotRef, flags,
 };
 use kui_render::{
@@ -863,6 +863,243 @@ fn a_slot_write_takes_full_damage_and_a_quad_change_does_not() {
     let [a, b] = targets.each_ref().map(|t| t.read_pixels(&shared));
     assert_eq!(differing(&a, &b), 0);
     assert!(a.chunks(4).any(|p| p[3] > 0));
+}
+
+/// Quads and glyphs stacked over one spot take a layer each, so one pass
+/// draws quad, glyph, quad, glyph...: it sets the slotted group once,
+/// before its first glyph draw, and the quads after it draw with the quad
+/// pipelines over both groups, so it stays bound and the pass switches
+/// group sets once. The picture is the oracle's, and wgpu (whose errors
+/// panic) accepts it. A damaged frame's pass over two rects, each with
+/// both kinds, sets it once and draws what a whole redraw does; a frame
+/// with no glyph sets none.
+#[test]
+fn a_pass_sets_the_slotted_group_once_before_its_first_glyph() {
+    let shared = common::shared();
+    let mut scene = GlyphScene::new(96, 64, 1.0, common::root_row(1.0, 0.0, 0.0));
+    let solid = scene.add(Raster::solid(10, 10, [0, -10], 200), 1);
+    // Two stacks apart: four pairs from x = 16, two from x = 64.
+    for x in [16.0, 22.0, 28.0, 34.0, 64.0, 70.0] {
+        scene.segments.push(Run::Quads(vec![QuadRec::new(
+            [x, 20.0, x + 12.0, 34.0],
+            Paint::slot(2),
+            row(0),
+        )]));
+        scene.segments.push(Run::Glyphs(vec![GlyphRec::new(
+            [x + 3.0, 32.0],
+            solid,
+            Paint::slot(3),
+            row(0),
+        )]));
+    }
+    let report = scene.compare("interleaved", OracleTolerance::EXACT);
+    assert!(report.passed, "interleaved: {report}");
+    scene.fill(&shared);
+    let mut window = WindowRenderer::new(&shared, scene.config());
+    let mut whole = WindowRenderer::new(&shared, scene.config());
+    let target = RetainedTarget::new(&shared, scene.width, scene.height);
+    let fresh = RetainedTarget::new(&shared, scene.width, scene.height);
+    window.apply(&scene.full());
+    whole.apply(&scene.full());
+    let drawn = window.render(&target);
+    assert_eq!(drawn.outcome, Outcome::Full);
+    assert_eq!(drawn.draws, 8, "a draw a layer: quad, glyph, quad, ...");
+    let encode = window.counters().encode;
+    assert_eq!(encode.slotted_sets, 1, "one pass, one set");
+    assert_eq!(encode.group_switches, 1, "one pass, one switch");
+    // Each stack's first quad moved over its glyphs: the damaged pass
+    // draws both kinds in both rects.
+    let mut delta = FrameDelta::new();
+    for (index, x) in [(0, 17.0), (8, 65.0)] {
+        scene.segments[index] = Run::Quads(vec![QuadRec::new(
+            [x, 20.0, x + 12.0, 34.0],
+            Paint::slot(2),
+            row(0),
+        )]);
+        scene.write_segment(&mut delta, index);
+    }
+    window.apply(&delta);
+    whole.apply(&delta);
+    let drawn = window.render(&target);
+    assert_eq!(drawn.outcome, Outcome::Damaged(2));
+    assert!(drawn.draws >= 6, "two fills and both kinds: {drawn:?}");
+    let encode = window.counters().encode;
+    assert_eq!(encode.slotted_sets, 2, "the damaged pass, once");
+    assert_eq!(encode.group_switches, 2, "the damaged pass, once");
+    whole.render_full(&fresh);
+    let [a, b] = [&target, &fresh].map(|t| t.read_pixels(&shared));
+    assert_eq!(
+        differing(&a, &b),
+        0,
+        "the damaged pass draws what a whole one does"
+    );
+    // Quads alone: no pass sets the group.
+    let mut quads = WindowRenderer::new(&shared, scene.config());
+    let mut full = FrameDelta::new();
+    full.flags.insert(DeltaFlags::FULL);
+    scene.write_segment(&mut full, 0);
+    scene.write_segment(&mut full, 2);
+    full.write_row(PropId::new(0, 0).expect("small"), scene.rows[0]);
+    full.write_palette(0, &scene.palette).expect("fits");
+    quads.apply(&full);
+    assert!(quads.render_full(&target).draws > 0);
+    let encode = quads.counters().encode;
+    assert_eq!(encode.slotted_sets, 0, "no glyph, no set");
+    assert_eq!(encode.group_switches, 0, "no glyph, no switch");
+}
+
+/// Two effect barriers split a frame into three passes: quad then glyph,
+/// glyph then quad, quads alone. Each pass that draws a glyph sets the
+/// slotted group once (the second right after its first pipeline), the
+/// last sets none, and the picture is the oracle's (effects draw nothing).
+/// Only the first pass switches group sets: the second starts with the
+/// glyph's. A damaged frame over the first two passes' stacks does the
+/// same in its passes, and draws what a whole redraw does.
+#[test]
+fn each_pass_with_a_glyph_sets_the_slotted_group() {
+    let shared = common::shared();
+    let mut scene = GlyphScene::new(96, 64, 1.0, common::root_row(1.0, 0.0, 0.0));
+    let solid = scene.add(Raster::solid(10, 10, [0, -10], 200), 1);
+    let quad = |x: f32| {
+        Run::Quads(vec![QuadRec::new(
+            [x, 20.0, x + 12.0, 34.0],
+            Paint::slot(2),
+            row(0),
+        )])
+    };
+    let glyph = |x: f32| {
+        Run::Glyphs(vec![GlyphRec::new(
+            [x + 3.0, 32.0],
+            solid,
+            Paint::slot(3),
+            row(0),
+        )])
+    };
+    // Segments 2 and 5 are the barriers, written below; their runs here
+    // stand empty for the oracle.
+    scene.segments = vec![
+        quad(10.0),
+        glyph(10.0),
+        Run::Quads(Vec::new()),
+        glyph(40.0),
+        quad(40.0),
+        Run::Quads(Vec::new()),
+        quad(70.0),
+    ];
+    let report = scene.compare("barriers", OracleTolerance::EXACT);
+    assert!(report.passed, "barriers: {report}");
+    scene.fill(&shared);
+    let mut delta = FrameDelta::new();
+    delta.flags.insert(DeltaFlags::FULL);
+    for index in 0..scene.segments.len() {
+        if index == 2 || index == 5 {
+            let mut segment = delta.begin_segment(header(index));
+            segment.push(&[EffectRec::new([0.0, 0.0, 8.0, 8.0], 0, 0, row(0))]);
+            segment.finish();
+        } else {
+            scene.write_segment(&mut delta, index);
+        }
+    }
+    for (index, local) in scene.rows.iter().enumerate() {
+        delta.write_row(PropId::new(index as u32, 0).expect("small"), *local);
+    }
+    delta.write_palette(0, &scene.palette).expect("fits");
+    scene.assign(&mut delta);
+    let mut window = WindowRenderer::new(&shared, scene.config());
+    let mut whole = WindowRenderer::new(&shared, scene.config());
+    let target = RetainedTarget::new(&shared, scene.width, scene.height);
+    let fresh = RetainedTarget::new(&shared, scene.width, scene.height);
+    window.apply(&delta);
+    whole.apply(&delta);
+    let drawn = window.render(&target);
+    assert_eq!(drawn.outcome, Outcome::Full);
+    assert_eq!(drawn.effect_barriers, 2, "three passes");
+    assert_eq!(drawn.draws, 5);
+    let encode = window.counters().encode;
+    assert_eq!(
+        encode.slotted_sets, 2,
+        "the two passes that draw a glyph, once each"
+    );
+    assert_eq!(encode.group_switches, 1, "the first pass's glyph");
+    let report = scene
+        .oracle()
+        .compare(&read_image(&shared, &target), OracleTolerance::EXACT);
+    assert!(report.passed, "barriers, drawn in passes: {report}");
+    // The first two passes' quads moved over their glyphs: two rects, one
+    // in each of those passes.
+    let mut delta = FrameDelta::new();
+    for (index, x) in [(0, 11.0), (4, 41.0)] {
+        scene.segments[index] = quad(x);
+        scene.write_segment(&mut delta, index);
+    }
+    window.apply(&delta);
+    whole.apply(&delta);
+    let drawn = window.render(&target);
+    assert_eq!(drawn.outcome, Outcome::Damaged(2));
+    let encode = window.counters().encode;
+    assert_eq!(
+        encode.slotted_sets, 4,
+        "each damaged pass with a glyph, once"
+    );
+    assert_eq!(encode.group_switches, 2, "the first damaged pass's glyph");
+    whole.render_full(&fresh);
+    let [a, b] = [&target, &fresh].map(|t| t.read_pixels(&shared));
+    assert_eq!(
+        differing(&a, &b),
+        0,
+        "the damaged passes draw what a whole redraw does"
+    );
+}
+
+/// Twelve glyphs on a window whose glyph slab retains 4 at first: the slab
+/// grows, the slotted group binds the grown buffer, and every glyph draws
+/// as on a window whose slab held them from the start.
+#[test]
+fn a_glyph_slab_that_grows_draws_from_the_grown_buffer() {
+    let shared = common::shared();
+    let mut scene = GlyphScene::new(96, 64, 1.0, common::root_row(1.0, 0.0, 0.0));
+    let solid = scene.add(Raster::solid(6, 6, [0, -6], 220), 1);
+    let glyphs: Vec<GlyphRec> = (0..12)
+        .map(|at| {
+            let at_x = 8.0 + 7.0 * (at % 6) as f32;
+            let at_y = 20.0 + 10.0 * (at / 6) as f32;
+            GlyphRec::new([at_x, at_y], solid, Paint::slot(1), row(0))
+        })
+        .collect();
+    scene.segments.push(Run::Quads(vec![QuadRec::new(
+        [2.0, 2.0, 90.0, 50.0],
+        Paint::slot(2),
+        row(0),
+    )]));
+    scene.segments.push(Run::Glyphs(glyphs));
+    scene.fill(&shared);
+    let drawn = |max_glyphs| {
+        let config = WindowConfig {
+            max_glyphs,
+            transient_records: 4,
+            ..scene.config()
+        };
+        let mut window = WindowRenderer::new(&shared, config);
+        let target = RetainedTarget::new(&shared, scene.width, scene.height);
+        window.apply(&scene.full());
+        window.render_full(&target);
+        (target.read_pixels(&shared), window.counters().store)
+    };
+    let (grown, grown_store) = drawn(4);
+    let (fits, fits_store) = drawn(64);
+    assert_eq!(
+        (grown_store.slab_grows, grown_store.not_drawn),
+        (1, 0),
+        "{grown_store:?}"
+    );
+    assert_eq!((fits_store.slab_grows, fits_store.not_drawn), (0, 0));
+    assert_eq!(
+        differing(&grown, &fits),
+        0,
+        "the grown slab draws every glyph"
+    );
+    let report = scene.compare("grown", OracleTolerance::EXACT);
+    assert!(report.passed, "grown: {report}");
 }
 
 #[test]

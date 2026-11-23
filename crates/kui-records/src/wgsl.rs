@@ -204,6 +204,7 @@ macro_rules! frame_globals_wgsl {
 macro_rules! bindings_wgsl {
     () => {
         "const KUI_GROUP: u32 = 0u;
+const KUI_SLOTTED_GROUP: u32 = 1u;
 const BINDING_GLOBALS: u32 = 0u;
 const BINDING_ROWS: u32 = 1u;
 const BINDING_PALETTE: u32 = 2u;
@@ -230,13 +231,13 @@ const BINDING_FIRST_TEXTURE: u32 = 19u;
 @group(KUI_GROUP) @binding(BINDING_QUADS) var<storage, read> kui_quads: array<QuadRec>;
 @group(KUI_GROUP) @binding(BINDING_LINES) var<storage, read> kui_lines: array<LineRec>;
 @group(KUI_GROUP) @binding(BINDING_DASHES) var<storage, read> kui_dashes: array<DashEntry>;
-@group(KUI_GROUP) @binding(BINDING_GLYPHS) var<storage, read> kui_glyphs: array<GlyphRec>;
-@group(KUI_GROUP) @binding(BINDING_SPRITES) var<storage, read> kui_sprites: array<SpriteRec>;
-@group(KUI_GROUP) @binding(BINDING_SLOTS) var<storage, read> kui_slots: array<SlotEntry>;
+@group(KUI_SLOTTED_GROUP) @binding(BINDING_GLYPHS) var<storage, read> kui_glyphs: array<GlyphRec>;
+@group(KUI_SLOTTED_GROUP) @binding(BINDING_SPRITES) var<storage, read> kui_sprites: array<SpriteRec>;
+@group(KUI_SLOTTED_GROUP) @binding(BINDING_SLOTS) var<storage, read> kui_slots: array<SlotEntry>;
 @group(KUI_GROUP) @binding(BINDING_SERIES_DRAWS) var<storage, read> kui_series_draws: array<SeriesDrawRec>;
 @group(KUI_GROUP) @binding(BINDING_ORDER) var<storage, read> kui_order: array<u32>;
 @group(KUI_GROUP) @binding(BINDING_IMAGES) var<storage, read> kui_images: array<ImageRec>;
-@group(KUI_GROUP) @binding(BINDING_GLYPH_HEAP) var<storage, read> kui_glyph_heap: array<u32>;
+@group(KUI_SLOTTED_GROUP) @binding(BINDING_GLYPH_HEAP) var<storage, read> kui_glyph_heap: array<u32>;
 "
     };
 }

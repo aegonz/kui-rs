@@ -1842,28 +1842,29 @@ fn layered(delta: &mut FrameDelta, first: u32, runs: u32, color: Color) {
     }
 }
 
-/// More buckets than 4096 (an epoch's dense layers times the three kinds)
-/// in one rect is a full redraw, counted: 1400 runs over one square, each
-/// on its own layer, take 4200; 1350 take 4050 and are drawn in rects.
+/// More buckets than 6144 (an epoch's dense layers times the three kinds:
+/// 2048 layers) in one rect is a full redraw, counted: 2098 runs over one
+/// square, each on its own layer, take 6294; 2048 take 6144 and are drawn
+/// in rects.
 #[test]
 fn buckets_past_their_reservation_redraw_whole() {
     let mut pair = Pair::new(roomy());
     let mut delta = FrameDelta::new();
     delta.write_row(common::root_prop(), common::root_row(1.0, 0.0, 0.0));
     let faint = Color::rgba(40, 20, 10, 8);
-    layered(&mut delta, 0, 1350, faint);
+    layered(&mut delta, 0, 2048, faint);
     pair.apply(&delta);
     assert_eq!(pair.render().outcome, Outcome::Full);
     let layers = pair.damaged.layers();
     let distinct: std::collections::BTreeSet<_> = layers.iter().collect();
-    assert_eq!(distinct.len(), 1350, "a layer a run");
+    assert_eq!(distinct.len(), 2048, "a layer a run");
     delta.reset();
     layered(&mut delta, 0, 50, Color::rgba(10, 40, 20, 8));
-    pair.damaged_holding(&delta, [20, 20, 30, 30], "4050 buckets");
+    pair.damaged_holding(&delta, [20, 20, 30, 30], "6144 buckets");
     delta.reset();
-    layered(&mut delta, 27, 50, faint);
+    layered(&mut delta, 41, 50, faint);
     layered(&mut delta, 0, 50, faint);
-    expect_full(&mut pair, &delta, true, "4200 buckets");
+    expect_full(&mut pair, &delta, true, "6294 buckets");
 }
 
 /// More draws than 16 384 in a frame's rects is a full redraw, counted:

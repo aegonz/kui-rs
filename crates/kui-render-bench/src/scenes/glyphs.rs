@@ -21,6 +21,15 @@
 //! degrees about the target's centre (the transformed path's four-tap
 //! filter), and each glyph's raster box as one flat quad on either row
 //! (snapped on the root row).
+//!
+//! [`MixedLabels`], outside the acceptance run, stacks the two kinds: the
+//! same labels on the root row, each glyph over a quad that also covers
+//! the glyph before it, so a label is 16 layers, quad and glyph in turn,
+//! and a frame's one pass switches from quads to glyphs 8 times. It is a
+//! type of its own so that the glyph styles' writer, whose code their rows
+//! measure, stays as it was (F-297: a mixed branch in it, even dispatched
+//! to a function kept out of line, cost each of their label writes about
+//! 120 instructions).
 
 use kui_records::{
     AA_PAD_PX, DeltaFlags, FrameDelta, GlyphKeyBits, GlyphRec, Layer, Paint, PaletteEntry, PropId,
@@ -134,6 +143,10 @@ impl Raster {
         ]
     }
 }
+
+/// Every raster's box about a glyph's origin, in points: the widest
+/// (14 pixels) and the tallest (22, its top 19 above the baseline).
+const RASTERS_BOX: [f32; 4] = [0.5, -9.5, 7.5, 1.5];
 
 /// Raster `n`'s key.
 fn key(n: usize) -> GlyphKeyBits {
@@ -341,5 +354,141 @@ impl SceneGrid for GlyphLabels {
                 .fill_glyph(key(n), &raster)
                 .expect("the glyph heap holds the scene's rasters");
         }
+    }
+}
+
+/// The glyph labels on the root row, each glyph over a flat quad.
+///
+/// A quad spans the glyph before's pen position to its own glyph's
+/// advance: quad, glyph, quad, glyph in each label's segment, each quad
+/// over the glyph before it, so the labels' 16 layers alternate the two
+/// kinds (16,000 quads and 16,000 glyphs). The phases and the rewritten
+/// labels are [`GlyphLabels`]'s.
+#[derive(Debug, Clone)]
+pub struct MixedLabels {
+    /// The labels, in [`GlyphStyle::Glyphs`].
+    labels: GlyphLabels,
+}
+
+impl Default for MixedLabels {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MixedLabels {
+    /// The 2,000 labels, each glyph over a quad.
+    pub fn new() -> Self {
+        Self {
+            labels: GlyphLabels::new(GlyphStyle::Glyphs),
+        }
+    }
+
+    /// Whether `outer` holds `inner`.
+    fn holds(outer: [f32; 4], inner: [f32; 4]) -> bool {
+        outer[0] <= inner[0] && outer[1] <= inner[1] && inner[2] <= outer[2] && inner[3] <= outer[3]
+    }
+
+    /// Write label `index` as its own segment: each glyph's quad spans its
+    /// pen position and the one before (the first's, its own), within
+    /// every raster's height, in the next palette colour. Each glyph's
+    /// bounds are every raster's box at its origin, so a tick's new glyphs
+    /// move no footprint: the frame relayers nothing, and its cost is
+    /// mostly the writes and the draws. The quads end 0.5 points inside
+    /// the rasters' box, so rows of quads sit 2.275 points apart; the
+    /// 16-draw assert in `mixed_labels_stack_the_two_kinds_in_turn` holds
+    /// the layers.
+    fn write(&self, delta: &mut FrameDelta, index: usize) {
+        let labels = &self.labels;
+        let header = SegmentHeader {
+            id: SegmentId::new(index as u32, 0).expect("a label index fits"),
+            layer: Layer::Base,
+            root_row: RowIndex::ZERO,
+            order_key: index as u64 * 16,
+            clip_group: 0,
+        };
+        let (row, snap) = (RowIndex::ZERO, flags::SNAP);
+        let paint = Paint::slot((index % PALETTE) as u16);
+        let behind = Paint::slot(((index + 1) % PALETTE) as u16);
+        let mut segment = delta.begin_segment(header);
+        let mut pen = GlyphLabels::origin(index, 0)[0];
+        for k in 0..GLYPHS {
+            let n = usize::from(labels.labels[index][k]);
+            let origin = GlyphLabels::origin(index, k);
+            let [x, y] = origin;
+            let quad = [pen, y - 9.0, x + ADVANCE, y + 1.0];
+            pen = x;
+            segment.push(&[QuadRec::new(quad, behind, row).with_common_flags(snap)]);
+            let glyph = GlyphRec::new(origin, slot(n), paint, row).with_common_flags(snap);
+            let every = [
+                x + RASTERS_BOX[0],
+                y + RASTERS_BOX[1],
+                x + RASTERS_BOX[2],
+                y + RASTERS_BOX[3],
+            ];
+            debug_assert!(Self::holds(every, labels.rasters[n].rect(origin)));
+            segment
+                .push_with_bounds(&[glyph], every, AA_PAD_PX)
+                .expect("one row");
+        }
+        segment.finish();
+    }
+}
+
+impl SceneGrid for MixedLabels {
+    fn family(&self) -> &'static str {
+        "glyphs"
+    }
+
+    fn size_name(&self) -> &'static str {
+        "2k_mixed"
+    }
+
+    fn records(&self) -> usize {
+        2 * LABELS * GLYPHS
+    }
+
+    fn config(&self) -> WindowConfig {
+        let config = self.labels.config();
+        WindowConfig {
+            max_quads: config.max_glyphs,
+            ..config
+        }
+    }
+
+    fn full(&self) -> FrameDelta {
+        let mut delta = FrameDelta::new();
+        delta.flags.insert(DeltaFlags::FULL);
+        for index in 0..LABELS {
+            self.write(&mut delta, index);
+        }
+        quads::write_root_and_palette(&mut delta, &self.labels.palette);
+        for n in 0..RASTERS {
+            delta.assign_slot(slot(n), key(n)).expect("a glyph slot");
+        }
+        delta
+    }
+
+    /// Only the tick phase writes anything; every other is static.
+    fn next(&mut self, phase: Phase, delta: &mut FrameDelta) {
+        delta.reset();
+        if phase == Phase::Tick {
+            for _ in 0..TICK_LABELS {
+                let labels = &mut self.labels;
+                let index = (quads::step(&mut labels.rng) % LABELS as u64) as usize;
+                for k in 0..GLYPHS {
+                    labels.labels[index][k] = (quads::step(&mut labels.rng) % RASTERS as u64) as u8;
+                }
+                self.write(delta, index);
+            }
+        }
+    }
+
+    fn phases(&self) -> &'static [Phase] {
+        self.labels.phases()
+    }
+
+    fn prepare(&self, shared: &DeviceShared) {
+        self.labels.prepare(shared);
     }
 }

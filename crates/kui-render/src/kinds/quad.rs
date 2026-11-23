@@ -6,7 +6,14 @@ const QUAD_WGSL: &str = include_str!("../shaders/quad.wgsl");
 /// The quad pipelines.
 pub(crate) fn pipelines(
     device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
+    (layout, beside_slotted): (&wgpu::PipelineLayout, Option<&wgpu::PipelineLayout>),
 ) -> super::KindPipelines {
-    super::pipelines(device, layout, "kui quad", QUAD_WGSL, "fs_quad")
+    super::pipelines(
+        device,
+        layout,
+        beside_slotted,
+        "kui quad",
+        QUAD_WGSL,
+        "fs_quad",
+    )
 }

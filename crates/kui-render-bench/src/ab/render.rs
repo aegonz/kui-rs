@@ -15,10 +15,12 @@
 //! every frame is drawn in its damaged rects (the grid ticks' mostly are
 //! not: their 100 scattered rewrites cover most of the target); then the
 //! 2,000 glyph labels ticking (200 labels rewritten a frame), on the root
-//! row and on a turned one; then the two floors (F-320): an empty scene
-//! drawn whole, a frame's fixed cost, and the composite alone onto a
-//! drawable, nothing drawn into the target. Both are mostly wgpu's, so a
-//! wgpu or vendored-patch bump shows its cost on their rows.
+//! row and on a turned one, and the same labels with a quad under each
+//! glyph, the kinds stacked in turn (a pass that switches between them);
+//! then the two floors (F-320): an empty scene drawn whole, a frame's
+//! fixed cost, and the composite alone onto a drawable, nothing drawn
+//! into the target. Both are mostly wgpu's, so a wgpu or vendored-patch
+//! bump shows its cost on their rows.
 //!
 //! The grid workloads moved here from kui-ab with their names, frame counts
 //! and readings, so they outlive the old core. The host's and the state
@@ -35,7 +37,7 @@ use crate::acceptance::{Drawn, SceneRun};
 use crate::scenes::MakeGrid;
 use crate::scenes::composite::CompositeOnly;
 use crate::scenes::empty::EmptyScene;
-use crate::scenes::glyphs::{GlyphLabels, GlyphStyle};
+use crate::scenes::glyphs::{GlyphLabels, GlyphStyle, MixedLabels};
 use crate::scenes::lines::LineGrid;
 use crate::scenes::list::{ListScene, ListSize, ListStyle};
 use crate::scenes::quads::{GridSize, Phase, QuadGrid, QuadStyle};
@@ -47,7 +49,7 @@ const FRAMES: u64 = 240;
 
 /// The workloads: a name, its scene, the phase each frame runs, and how
 /// its frames are drawn (`render_full`, or `render`).
-const RUNS: [(&str, MakeGrid, Phase, Drawn); 14] = [
+const RUNS: [(&str, MakeGrid, Phase, Drawn); 15] = [
     (
         "render/rrect_tick",
         || Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded)),
@@ -123,6 +125,12 @@ const RUNS: [(&str, MakeGrid, Phase, Drawn); 14] = [
     (
         "render/glyphs_turned_tick",
         || Box::new(GlyphLabels::new(GlyphStyle::TurnedGlyphs)),
+        Phase::Tick,
+        Drawn::Whole,
+    ),
+    (
+        "render/mixed_quads_glyphs_tick",
+        || Box::new(MixedLabels::new()),
         Phase::Tick,
         Drawn::Whole,
     ),
@@ -350,6 +358,7 @@ mod tests {
                 "render/list_2k_damaged_row",
                 "render/glyphs_tick",
                 "render/glyphs_turned_tick",
+                "render/mixed_quads_glyphs_tick",
                 "render/empty_full",
                 "render/composite_only"
             ]

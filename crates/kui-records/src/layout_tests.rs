@@ -411,6 +411,7 @@ fn wgsl_constants_match_rust() {
         ("SLOT_ENTRY_FORMAT_COVERAGE", SlotFormat::Coverage as u32),
         ("SLOT_ENTRY_FORMAT_RGBA8", SlotFormat::Rgba8 as u32),
         ("KUI_GROUP", bindings::GROUP),
+        ("KUI_SLOTTED_GROUP", bindings::SLOTTED_GROUP),
         ("BINDING_GLOBALS", bindings::GLOBALS),
         ("BINDING_ROWS", bindings::ROWS),
         ("BINDING_PALETTE", bindings::PALETTE),
@@ -449,20 +450,27 @@ fn wgsl_constants_match_rust() {
 
 #[test]
 fn bindings_match_rust() {
-    let expected: &[(&str, u32, &str)] = &[
-        ("kui_rows", bindings::ROWS, "RowResolved"),
-        ("kui_palette", bindings::PALETTE, "PaletteEntry"),
-        ("kui_quads", bindings::QUADS, "QuadRec"),
-        ("kui_lines", bindings::LINES, "LineRec"),
-        ("kui_dashes", bindings::DASHES, "DashEntry"),
-        ("kui_glyphs", bindings::GLYPHS, "GlyphRec"),
-        ("kui_sprites", bindings::SPRITES, "SpriteRec"),
-        ("kui_slots", bindings::SLOTS, "SlotEntry"),
-        ("kui_series_draws", bindings::SERIES_DRAWS, "SeriesDrawRec"),
-        ("kui_order", bindings::ORDER, "u32"),
-        ("kui_images", bindings::IMAGES, "ImageRec"),
-        ("kui_glyph_heap", bindings::GLYPH_HEAP, "u32"),
+    let (main, slotted) = (bindings::GROUP, bindings::SLOTTED_GROUP);
+    let expected: &[(&str, u32, u32, &str)] = &[
+        ("kui_rows", main, bindings::ROWS, "RowResolved"),
+        ("kui_palette", main, bindings::PALETTE, "PaletteEntry"),
+        ("kui_quads", main, bindings::QUADS, "QuadRec"),
+        ("kui_lines", main, bindings::LINES, "LineRec"),
+        ("kui_dashes", main, bindings::DASHES, "DashEntry"),
+        ("kui_glyphs", slotted, bindings::GLYPHS, "GlyphRec"),
+        ("kui_sprites", slotted, bindings::SPRITES, "SpriteRec"),
+        ("kui_slots", slotted, bindings::SLOTS, "SlotEntry"),
+        (
+            "kui_series_draws",
+            main,
+            bindings::SERIES_DRAWS,
+            "SeriesDrawRec",
+        ),
+        ("kui_order", main, bindings::ORDER, "u32"),
+        ("kui_images", main, bindings::IMAGES, "ImageRec"),
+        ("kui_glyph_heap", slotted, bindings::GLYPH_HEAP, "u32"),
     ];
+    assert_ne!(main, slotted);
     let uniforms = 1;
     let module = parse(PRELUDE_WGSL);
     let mut seen = 0;
@@ -504,7 +512,7 @@ fn bindings_match_rust() {
         };
         let rust = expected.iter().find(|(n, ..)| *n == name);
         assert_eq!(
-            rust.map(|&(_, b, e)| (bindings::GROUP, b, e)),
+            rust.map(|&(_, g, b, e)| (g, b, e)),
             Some((binding.group, binding.binding, element.as_str())),
             "WGSL binding {name}"
         );

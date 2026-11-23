@@ -1,7 +1,10 @@
-//! The window's one bind group: every binding number.
+//! The window's bind groups: every binding number, and its group.
 //!
 //! The numbers are fixed now so that a later kind adds a binding rather
-//! than moving one. Shaders and the renderer both read them from here.
+//! than moving one, and no two bindings share one, whatever their group.
+//! Shaders and the renderer both read them from here. Most are in
+//! [`GROUP`], which every kind's pipeline has; those of the resources a
+//! kind reaches through the slot table are in [`SLOTTED_GROUP`].
 //! Every storage binding is declared with `min_binding_size` equal to its
 //! element's size, and each holds one element type. The same numbers, and
 //! the typed declarations of the bindings whose element types exist, are
@@ -9,6 +12,13 @@
 
 /// The bind group every kind's pipeline uses.
 pub const GROUP: u32 = 0;
+/// The slotted resources' bind group.
+///
+/// It holds what a kind drawn through the slot table reads ([`GLYPHS`],
+/// [`SLOTS`], [`GLYPH_HEAP`]); sprites join it ([`SPRITES`]). Only such a
+/// kind's pipelines have it, and a pass sets it only when it draws one, so
+/// a frame with none of them binds none of its buffers.
+pub const SLOTTED_GROUP: u32 = 1;
 /// Frame globals (a uniform of at most 256 bytes).
 pub const GLOBALS: u32 = 0;
 /// Resolved rows ([`crate::RowResolved`]).
@@ -21,12 +31,13 @@ pub const QUADS: u32 = 3;
 pub const LINES: u32 = 4;
 /// The dash table ([`crate::DashEntry`], one per dash id).
 pub const DASHES: u32 = 5;
-/// The glyph slab ([`crate::GlyphRec`]).
+/// The glyph slab ([`crate::GlyphRec`]), in [`SLOTTED_GROUP`].
 pub const GLYPHS: u32 = 6;
-/// The sprite slab ([`crate::SpriteRec`]).
+/// The sprite slab ([`crate::SpriteRec`]), in [`SLOTTED_GROUP`].
 pub const SPRITES: u32 = 7;
-/// The window's slot table ([`crate::SlotEntry`]): glyph slots
-/// `0..GLYPH_SLOTS` ([`crate::GLYPH_SLOTS`]), sprite and image slots above.
+/// The window's slot table ([`crate::SlotEntry`]), in [`SLOTTED_GROUP`]:
+/// glyph slots `0..GLYPH_SLOTS` ([`crate::GLYPH_SLOTS`]), sprite and image
+/// slots above.
 pub const SLOTS: u32 = 8;
 /// Series-draw descriptors ([`crate::SeriesDrawRec`]).
 pub const SERIES_DRAWS: u32 = 9;
@@ -49,7 +60,7 @@ pub const ORDER: u32 = 15;
 pub const IMAGES: u32 = 16;
 /// Reserved for the shadow slab (kind 7). Nothing declares it yet.
 pub const SHADOWS: u32 = 17;
-/// The device's glyph coverage heap (`u32` words).
+/// The device's glyph coverage heap (`u32` words), in [`SLOTTED_GROUP`].
 ///
 /// Each word holds four bytes of one-byte coverage, low byte first. A
 /// [`crate::SlotEntry`] of format [`crate::SlotFormat::Coverage`] gives a
