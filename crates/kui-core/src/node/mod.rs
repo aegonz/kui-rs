@@ -191,13 +191,21 @@ impl NodeFlags {
     /// captor, the ones asked. Setting or clearing it costs one hit test,
     /// at the next hover re-test.
     pub const CURSOR: Self = Self(1 << 5);
-    /// The node is a scroll view. A phased scroll whose first moving wheel
-    /// no node on its path takes (every scroller there at its edge, or a
-    /// path with no scroller) stays with the innermost node with this flag,
-    /// which can show its edge; with none, the sequence goes nowhere
-    /// (`dispatch`'s module doc, the wheel's target). It counts only on a
-    /// `POINTER` node, the ones a wheel reaches.
-    pub const SCROLLS: Self = Self(1 << 6);
+    /// The node is a scroll view that scrolls across (`x`). A phased
+    /// scroll's first moving wheel, cut to its dominant axis, that no node
+    /// on its path takes (every scroller there at its edge or on another
+    /// axis, or none there) stays with the innermost node with this flag
+    /// when the wheel is across, or with [`Self::SCROLLS_Y`] when it is
+    /// down, which can then show its edge: such a node gets the rest of the
+    /// sequence though it returned [`crate::input::Handled::No`]. With
+    /// none, the sequence goes nowhere ([`crate::input::Event::Wheel`]). A
+    /// view that scrolls both ways sets both. It counts only on a `POINTER`
+    /// node, the ones a wheel reaches, or the captor.
+    pub const SCROLLS_X: Self = Self(1 << 6);
+    /// The node is a scroll view that scrolls down (`y`): as
+    /// [`Self::SCROLLS_X`], for a wheel whose dominant axis is the
+    /// vertical.
+    pub const SCROLLS_Y: Self = Self(1 << 7);
 
     /// The bits `bits`.
     pub const fn from_bits(bits: u32) -> Self {

@@ -152,8 +152,9 @@ impl Body for Board {
     }
 }
 
-/// A child that takes the pointer and logs its events. It takes the wheel
-/// too, as a scroller would, and nothing else.
+/// A child that takes the pointer and logs its events. It takes every
+/// wheel, still ones too, as a deliberate wheel consumer (a chart's zoom)
+/// would, and nothing else.
 struct Chip {
     log: Log,
 }
