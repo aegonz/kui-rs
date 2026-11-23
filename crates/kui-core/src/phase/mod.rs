@@ -58,6 +58,12 @@
 //! committing it ([`MeasureCx::size_of`], a dry query; see `measure`).
 //! The containers are bodies in [`crate::layout`].
 //!
+//! **Covered** ([`Phases::ingest`]): a window that produces no frames
+//! (occluded or minimized) still takes what its producers send, so they
+//! never wait on it: the drain, every owned inbox and latest map drained
+//! whole into its state, and the propagation of steps 1 to 3, with no
+//! lane run. The work it marks waits for the next frame.
+//!
 //! **Outside the frame** a [`Lease`] edits the window: states, nodes,
 //! queued-ingest inboxes and latest maps, and untracked reads (`get`). No
 //! writer context holds one, so phase code cannot read a cell untracked.
@@ -1107,7 +1113,23 @@ impl Phases {
     ///
     /// If `config.cells` is 0 or past `u32::MAX`.
     pub fn new(config: Config, wake: impl Fn() + Send + Sync + 'static, root: impl Body) -> Self {
-        let changes = Changes::sized_by(config.cells, "Config::cells", wake);
+        Self::with_urgent(config, wake, || {}, root)
+    }
+
+    /// [`Self::new`], with the window's `urgent` waker, which an inbox
+    /// filling up calls ([`Changes::with_urgent`]): a covered window then
+    /// ingests at once ([`Self::ingest`]).
+    ///
+    /// # Panics
+    ///
+    /// If `config.cells` is 0 or past `u32::MAX`.
+    pub fn with_urgent(
+        config: Config,
+        wake: impl Fn() + Send + Sync + 'static,
+        urgent: impl Fn() + Send + Sync + 'static,
+        root: impl Body,
+    ) -> Self {
+        let changes = Changes::with_urgent(config.cells, "Config::cells", wake, urgent);
         // The set rounds its capacity up: cell ids run to it, and the
         // locals' ids start past it.
         let capacity = changes.capacity();
@@ -1429,6 +1451,19 @@ impl Phases {
         DemandClass::of(bits)
     }
 
+    /// A covered window's step (the module doc's **Covered**): the drain,
+    /// then every owned inbox and latest map drained whole into its state,
+    /// whatever [`Config::ingest`] allows (no frame waits on it), and the
+    /// readers of what changed marked. It runs no lane and writes no
+    /// delta: the work it marks waits for the next frame, and
+    /// [`Self::wants_frame`] reports it. Returns the events and dirty keys
+    /// applied.
+    pub fn ingest(&mut self) -> usize {
+        let applied = self.take_with(Budget::UNLIMITED, true);
+        self.propagate(None);
+        applied
+    }
+
     /// One frame. See the module doc. `full`: every node paints and
     /// writes its props (a FULL delta).
     pub fn frame(&mut self, full: bool, delta: &mut FrameDelta) -> Frame {
@@ -1572,6 +1607,14 @@ impl Phases {
 
     /// The drain and the ingest.
     fn take(&mut self) {
+        self.take_with(self.config.ingest, false);
+    }
+
+    /// The drain, then the ingest within `budget`: of the inboxes and maps
+    /// the drain reported, or of every one (`all`, a covered window's
+    /// ingest, which leaves the frames' turn as it was). Returns the
+    /// events and keys applied.
+    fn take_with(&mut self, mut budget: Budget, all: bool) -> usize {
         let Self {
             rows,
             changed,
@@ -1580,7 +1623,6 @@ impl Phases {
             marks,
             states,
             edges,
-            config,
             ..
         } = self;
         changed.clear();
@@ -1594,8 +1636,16 @@ impl Phases {
                 None => marks.push(id.index() as u32),
             }
         }
-        inboxes.order_due();
-        let mut budget = config.ingest;
+        if all {
+            // Every slot, a reported one or not: the push that filled an
+            // inbox to half may call the urgent waker before the first
+            // push's mark lands.
+            inboxes.due.clear();
+            inboxes.due.extend(0..inboxes.owned.len() as u32);
+        } else {
+            inboxes.order_due();
+        }
+        let mut total = 0;
         for &inbox in &inboxes.due {
             let Some(owned) = inboxes.owned[inbox as usize].as_mut() else {
                 continue;
@@ -1603,6 +1653,7 @@ impl Phases {
             let from = marks.begin();
             let applied = owned.drain(budget, states, marks);
             budget = budget.after(applied);
+            total += applied;
             // The class predicts the next ingest's work, so it gathers
             // every ingest's lanes; one that marked nothing (no budget
             // left, or equal values) leaves it as it was.
@@ -1615,6 +1666,7 @@ impl Phases {
             }
         }
         inboxes.due.clear();
+        total
     }
 
     /// Mark the readers of every marked source: a node's lane dirty, a

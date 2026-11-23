@@ -18,6 +18,7 @@ use crate::event::WindowEvent;
 pub struct StubCore {
     events: u64,
     built: u64,
+    ingests: u64,
     encoded: u64,
     presented_calls: u64,
     skipped: u64,
@@ -43,6 +44,7 @@ impl StubCore {
         Self {
             events: 0,
             built: 0,
+            ingests: 0,
             encoded: 0,
             presented_calls: 0,
             skipped: 0,
@@ -77,6 +79,11 @@ impl StubCore {
     /// Frames built.
     pub const fn built(&self) -> u64 {
         self.built
+    }
+
+    /// Ingest-only steps while covered.
+    pub const fn ingests(&self) -> u64 {
+        self.ingests
     }
 
     /// Frames encoded onto a drawable.
@@ -142,6 +149,10 @@ impl<T> UiCore<T> for StubCore {
         self.built += 1;
         self.last_pace = frame.pace;
         !self.clean
+    }
+
+    fn ingest(&mut self, _now: Instant) {
+        self.ingests += 1;
     }
 
     fn encode(&mut self, _target: &mut T) {

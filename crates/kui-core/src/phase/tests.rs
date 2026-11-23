@@ -791,6 +791,68 @@ fn an_owned_latest_map_is_ingested_within_the_budget() {
     assert_eq!(tx.set(0, 1), Err(Closed(1)), "closed with its state");
 }
 
+/// A covered window's ingest ([`Phases::ingest`]): every owned inbox and
+/// latest map drained whole, past the window's budget, and the readers of
+/// what changed marked, with no lane run; the next frame shows it all. An
+/// inbox the drain did not report (its producer's mark not yet landed) is
+/// drained too.
+#[test]
+fn a_covered_ingest_drains_every_inbox_and_map_whole_and_runs_no_lane() {
+    let mut w = Window::new(
+        Config {
+            ingest: Budget::events(2),
+            ..config()
+        },
+        3,
+        1,
+    );
+    let st = w.st;
+    let (map, map_tx) = LatestMap::<u8, u64>::new(w.phases.changes(), 2, 0);
+    w.phases
+        .lease()
+        .own_latest_map(map, st, |cells, marks, key, value| {
+            cells.locals[usize::from(key)].set(marks, value);
+        });
+    let (inbox, inbox_tx) = Inbox::new(w.phases.changes(), 64, Merge::Never);
+    w.phases
+        .lease()
+        .own_inbox(inbox, st, |cells, marks, event: &mut u64| {
+            cells.locals[2].edit(marks, |sum| *sum += *event);
+        });
+    let reader = w.probe(Probe::reading(
+        st,
+        PAINT,
+        &[Src::L(0), Src::L(1), Src::L(2), Src::C(0)],
+    ));
+    let before = w.runs(reader);
+    for event in 1..=40 {
+        inbox_tx.push(event).unwrap();
+    }
+    map_tx.set(0, 7).unwrap();
+    map_tx.set(1, 8).unwrap();
+    w.tx[0].store(9);
+    assert_eq!(
+        w.phases.ingest(),
+        42,
+        "40 events and 2 keys, past a budget of 2"
+    );
+    assert_eq!(w.runs(reader), before, "no lane ran");
+    assert!(w.phases.wants_frame(), "the reader is owed");
+    assert!(!w.phases.changes().is_changed(), "everything taken");
+    w.frame();
+    assert_eq!(w.body(reader).saw(PAINT), [7, 8, 820, 9]);
+    assert!(!w.phases.wants_frame());
+    // Nothing waiting: nothing applied, nothing owed.
+    assert_eq!(w.phases.ingest(), 0);
+    assert!(!w.phases.wants_frame());
+    // An inbox whose bit the drain does not see is drained all the same.
+    inbox_tx.push(5).unwrap();
+    w.phases.changes().take(|_| {});
+    assert_eq!(w.phases.ingest(), 1);
+    w.frame();
+    assert_eq!(w.body(reader).saw(PAINT), [7, 8, 825, 9]);
+}
+
 /// Slot reuse through two windows' phases: a cell made for two windows, read in
 /// each through its own handle; the second window's subscription ends
 /// with its state, its drain releases the slot, and it subscribes again.

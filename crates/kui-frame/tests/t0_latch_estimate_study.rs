@@ -598,6 +598,7 @@ impl Host {
                     assert!(!self.sched.has_pending(), "no demand park");
                     None
                 }
+                Decision::Ingest => unreachable!("the study never covers its window"),
             };
             self.now = [
                 deadline,
@@ -1055,6 +1056,7 @@ fn admission_trace(
                 Some(at)
             }
             Decision::Idle => None,
+            Decision::Ingest => unreachable!("the study never covers its window"),
         };
         now = [
             Some(next_tick),

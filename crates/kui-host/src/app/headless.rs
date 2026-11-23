@@ -55,7 +55,7 @@ use kui_frame::{Clock, LinkSink, LinkTick, ManualClock, SlotOutcome};
 use parking_lot::Mutex;
 
 use super::stub_core::StubCore;
-use super::wake::WakeSlot;
+use super::wake::{WakeReason, WakeSlot};
 use super::window_loop::{Iteration, Present, UiCore, WindowLoop, WindowLoopParts};
 use crate::event::{QueueWaker, WindowEvent, WindowEventTx, create_window_channel};
 use crate::graphics::GpuCostSample;
@@ -277,6 +277,66 @@ where
             self.window_loop.wake().deadline(at);
             self.settle();
         }
+    }
+
+    /// The next wake of the window's parked thread by `at`, on a clock with
+    /// no refresh ticks (a covered window's link is stopped): at once when
+    /// a wake bit is pending (a producer's mark, an inbox filling up, a
+    /// sent event), else when the armed deadline comes due by `at` (the
+    /// clock moves to it and the link thread fires it). The loop iterates
+    /// until it parks. Returns the reasons pending at the wake, or `None`,
+    /// with the clock moved to `at`, when nothing wakes it by then. A
+    /// test's feed pushes between two calls, at the instants it scripts.
+    /// The refreshes after it go on from the last vsync at or before the
+    /// clock.
+    ///
+    /// # Panics
+    ///
+    /// When the loop ends or does not park.
+    pub fn wake_once(&mut self, at: Instant) -> Option<WakeReason> {
+        if self.window_loop.wake().pending().is_empty() {
+            let due = {
+                let mut link = self.link.lock();
+                let due = link.armed.filter(|due| *due <= at);
+                if due.is_some() {
+                    link.armed = None;
+                }
+                due
+            };
+            let Some(due) = due else {
+                self.clock.set(at.max(self.clock.now()));
+                self.follow_clock();
+                return None;
+            };
+            self.clock.set(due.max(self.clock.now()));
+            self.window_loop.wake().deadline(due);
+        }
+        let reasons = self.window_loop.wake().pending();
+        self.settle();
+        self.follow_clock();
+        Some(reasons)
+    }
+
+    /// Move the vsync up to the clock: the last one at or before it.
+    fn follow_clock(&mut self) {
+        let behind = self.clock.now().saturating_duration_since(self.vsync);
+        let refreshes = behind.as_nanos() / self.period.as_nanos().max(1);
+        self.vsync += self.period * u32::try_from(refreshes).unwrap_or(u32::MAX);
+    }
+
+    /// [`Self::wake_once`] until nothing wakes the thread by `at`. Returns
+    /// the wakes.
+    ///
+    /// # Panics
+    ///
+    /// When the loop ends, does not park, or wakes a million times.
+    pub fn run_until(&mut self, at: Instant) -> u32 {
+        let mut wakes = 0;
+        while self.wake_once(at).is_some() {
+            wakes += 1;
+            assert!(wakes < 1_000_000, "the window loop woke without end");
+        }
+        wakes
     }
 
     /// The armed deadline, when it comes due before `next`; the link

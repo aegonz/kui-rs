@@ -74,6 +74,7 @@ fn r1_speed_up_receipt_rides_the_current_animation_slot() {
                     continue;
                 }
                 Decision::Idle => panic!("pending receipt parked"),
+                Decision::Ingest => unreachable!("never covered"),
             };
             assert!(matches!(s.step(at), Decision::Produce(_)));
             s.observe(SchedulerEvent::Completed {

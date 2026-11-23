@@ -19,9 +19,14 @@
 //! 5. post the re-produce a transient present failure owes, once due (H-3);
 //! 6. read the core's own next wake ([`UiCore::next_wake`]);
 //! 7. step the scheduler: produce a frame now, or arm the deadline it waits
-//!    for, or go idle; start or stop the link as the scheduler wants;
-//! 8. after a frame, iterate again at once ([`Iteration::Again`]); else
-//!    park on the wake slot.
+//!    for, or go idle; start or stop the link as the scheduler wants. A
+//!    covered window produces nothing: when the scheduler asks, the core
+//!    ingests what its producers sent ([`UiCore::ingest`]) with no frame,
+//!    at once after an inbox filled up ([`WakeReason::INGEST`]) and else
+//!    at most at 4 Hz while data comes, and its first frame after
+//!    exposure shows it;
+//! 8. after a frame or an ingest, iterate again at once
+//!    ([`Iteration::Again`]); else park on the wake slot.
 //!
 //! One frame per iteration: a frame that outlasts its slot (Fifo's acquire
 //! blocks) is followed by a full iteration, so the next frame carries the
@@ -115,6 +120,14 @@ pub trait UiCore<T = SurfaceFrame>: Send + 'static {
     /// Build the frame the scheduler asked for. Returns `false` when it
     /// shows nothing new: the loop then presents nothing.
     fn build(&mut self, frame: &FrameContext) -> bool;
+
+    /// The window is covered and builds no frame: take what the core's
+    /// producers sent into its state at the loop's clock sample `now`,
+    /// with no build, layout, paint or publication. The work it marks is
+    /// owed by the frame after exposure. By default it takes nothing.
+    fn ingest(&mut self, now: Instant) {
+        let _ = now;
+    }
 
     /// Draw the frame just built onto the drawable.
     fn encode(&mut self, target: &mut T);
@@ -502,7 +515,8 @@ where
         }
         let flow = self.core.next_wake(now);
         self.scheduler.observe(SchedulerEvent::Registrations(flow));
-        let next = if self.paced() {
+        // A covered window's steps are the scheduler's alone: no pacer.
+        let next = if self.paced() && !self.scheduler.activity().occluded {
             self.paced_step(now)
         } else {
             self.slot_step(now)
@@ -525,6 +539,10 @@ where
             Decision::Idle => {
                 self.wait(None);
                 Iteration::Park
+            }
+            Decision::Ingest => {
+                self.core.ingest(now);
+                Iteration::Again
             }
         }
     }
@@ -832,6 +850,9 @@ where
         let lanes = reasons.lanes();
         if !lanes.is_empty() {
             self.scheduler.observe(SchedulerEvent::Demand(lanes));
+        }
+        if reasons.contains(WakeReason::INGEST) {
+            self.scheduler.observe(SchedulerEvent::InboxFilling);
         }
     }
 
@@ -1518,7 +1539,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use kui_frame::link_thread::LinkControl;
-    use kui_frame::{Clock, LinkSink, LinkTick, ManualClock, RefreshKind, SlotOutcome};
+    use kui_frame::{
+        COVERED_INGEST_PERIOD, Clock, LinkSink, LinkTick, ManualClock, RefreshKind, SlotOutcome,
+    };
     use parking_lot::Mutex;
 
     use super::*;
@@ -2313,6 +2336,55 @@ mod tests {
         let pace = rig.paced_frame(1.0);
         assert_eq!(pace.period_ns, DELL.period_ns);
         assert_eq!(rig.window_loop.presenter.calls[1], Some(at(pace.call_ns)));
+    }
+
+    /// A covered window (ADR-054 D7): a producer's mark (a Paint request)
+    /// runs the core's ingest with no frame, the first at once; the next
+    /// waits for the 4 Hz timer the loop arms, unless an inbox fills up
+    /// (`INGEST`), which ingests at once; with nothing more it arms
+    /// nothing. The link stays stopped. Exposure presents one frame.
+    #[test]
+    fn a_covered_window_ingests_with_no_frame_until_it_is_exposed() {
+        let mut rig = Rig::new(false);
+        rig.settle();
+        rig.events
+            .send(WindowEvent::Occluded { occluded: true })
+            .expect("queued");
+        rig.settle();
+        let presented = rig.presented().len();
+        let ingests = rig.window_loop.core().ingests();
+        rig.clock.advance(Duration::from_millis(300));
+        rig.wake.signal(WakeReason::PAINT);
+        rig.settle();
+        assert_eq!(rig.window_loop.core().ingests(), ingests + 1, "at once");
+        assert_eq!(rig.link.lock().armed, None, "nothing more to wait for");
+        rig.clock.advance(Duration::from_millis(10));
+        rig.wake.signal(WakeReason::PAINT);
+        rig.settle();
+        let due = rig.link.lock().armed.expect("the 4 Hz timer");
+        assert_eq!(
+            due,
+            rig.clock.now() - Duration::from_millis(10) + COVERED_INGEST_PERIOD
+        );
+        assert_eq!(rig.window_loop.core().ingests(), ingests + 1);
+        rig.wake.signal(WakeReason::INGEST);
+        rig.settle();
+        assert_eq!(rig.window_loop.core().ingests(), ingests + 2, "filling up");
+        assert_eq!(rig.link.lock().armed, None, "its timer went with it");
+        rig.wake.signal(WakeReason::PAINT);
+        rig.settle();
+        rig.fire_armed();
+        rig.settle();
+        assert_eq!(rig.window_loop.core().ingests(), ingests + 3, "the timer");
+        assert_eq!(rig.link.lock().armed, None);
+        assert!(!rig.link.lock().running, "no link while covered");
+        assert_eq!(rig.presented().len(), presented, "no frame while covered");
+        assert_eq!(rig.window_loop.core().built(), 1, "nor a build");
+        rig.events
+            .send(WindowEvent::Occluded { occluded: false })
+            .expect("queued");
+        rig.settle();
+        assert_eq!(rig.presented().len(), presented + 1, "one frame");
     }
 
     /// A covered window builds nothing until it is reported visible; the

@@ -286,6 +286,34 @@ impl Harness {
         }
     }
 
+    /// The next wake of the window's parked thread by `at`, on a clock
+    /// with no refresh ticks (a covered window: its link is stopped), and
+    /// the loop's iterations until it parks: the reasons pending at it, or
+    /// `None` with the clock at `at` ([`HeadlessLoop::wake_once`]).
+    ///
+    /// # Panics
+    ///
+    /// When the loop ends or does not park.
+    pub fn wake_once(&mut self, at: Instant) -> Option<WakeReason> {
+        self.driver.wake_once(at)
+    }
+
+    /// [`Self::wake_once`] until nothing wakes the thread by `at`. Returns
+    /// the wakes.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::wake_once`], or after a million wakes.
+    pub fn run_until(&mut self, at: Instant) -> u32 {
+        self.driver.run_until(at)
+    }
+
+    /// Frames presented so far. The fake surface acquires a drawable only
+    /// to present it, so this is its acquires too.
+    pub const fn presents(&self) -> u64 {
+        self.driver.presents()
+    }
+
     /// `refreshes` steps, added up.
     pub fn steps(&mut self, refreshes: u32) -> Step {
         let mut sum = Step::default();
