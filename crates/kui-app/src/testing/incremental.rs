@@ -198,7 +198,7 @@ use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 use kui_core::cells::{CellId, Changes, Latest, LatestTx, Local, Shared, SharedTx};
-use kui_core::inbox::{Budget, Inbox, InboxTx, Merge};
+use kui_core::inbox::{Budget, Inbox, InboxTx, Never};
 use kui_core::input::Point;
 use kui_core::layout::{Constraints, Cross, Fit, Main, Size, fit, snap, snap_size};
 use kui_core::node::{
@@ -4119,7 +4119,7 @@ impl Live {
             cells[SEVERAL_SHARED as usize].clone(),
         ];
         let (inboxes, txs_in): (Vec<_>, Vec<_>) = (0..INBOXES)
-            .map(|_| Inbox::new(&changes, INBOX, Merge::Never))
+            .map(|_| Inbox::new(&changes, INBOX, Never))
             .unzip();
         let world = harness.edit(|lease| {
             let extra = lease.insert_state(|cx| Extra::make(cx, values.extra));

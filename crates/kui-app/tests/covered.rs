@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use kui_app::testing::{Env, Harness};
 use kui_app::{CoreWindow, Viewport};
 use kui_core::cells::{Latest, Local};
-use kui_core::inbox::{Inbox, InboxTx, Merge, TryPushError};
+use kui_core::inbox::{Inbox, InboxTx, Tail, TryPushError};
 use kui_core::latest_map::{LatestMap, LatestMapTx};
 use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeId, NodeKind};
 use kui_core::phase::lane::Paint;
@@ -225,15 +225,14 @@ struct Window {
     harness: Harness,
     st: StateId<Feed>,
     view: NodeId,
-    trades: InboxTx<Trade>,
+    trades: InboxTx<Trade, Tail<Trade>>,
     snapshots: LatestMapTx<u8, Snapshot>,
 }
 
 impl Window {
     fn new() -> Self {
         let mut harness = Harness::new(Env::PANEL, ());
-        let (inbox, trades) =
-            Inbox::new(harness.core().changes(), CAPACITY, Merge::Tail(merge_trade));
+        let (inbox, trades) = Inbox::new(harness.core().changes(), CAPACITY, Tail(merge_trade));
         let (map, snapshots) = LatestMap::new(harness.core().changes(), 2, Snapshot::default());
         let root = harness.root();
         let (st, view) = harness.edit(|lease| {
@@ -807,7 +806,7 @@ fn a_window_made_covered_wakes_for_its_feeds_only() {
         let (_cell, mut timer) = Latest::new(window.changes(), 0_u64);
         assert!(timer.store(1));
         let written = wake.take();
-        let (_inbox, trades) = Inbox::new(window.changes(), CAPACITY, Merge::Tail(merge_trade));
+        let (_inbox, trades) = Inbox::new(window.changes(), CAPACITY, Tail(merge_trade));
         trades.try_push(Trade::default()).expect("room");
         let pushed = wake.take();
         if occluded {

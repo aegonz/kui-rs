@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use kui_core::cells::{Changes, Latest, Rows, Shared};
-use kui_core::inbox::{Budget, Inbox, Merge};
+use kui_core::inbox::{Budget, Inbox, Never, Tail};
 use kui_core::latest_map::LatestMap;
 
 /// Writes per timed batch; the inbox is drained between batches, outside
@@ -37,7 +37,7 @@ fn per_write(mut batch: impl FnMut(u64) -> Duration) -> f64 {
 #[ignore = "a timing reading; run with --ignored in release"]
 fn uncontended_write_costs() {
     let changes = Changes::new(64, || {});
-    let (mut inbox, tx) = Inbox::new(&changes, BATCH as usize, Merge::Never);
+    let (mut inbox, tx) = Inbox::new(&changes, BATCH as usize, Never);
     let push = per_write(|round| {
         let start = Instant::now();
         for k in 0..BATCH {
@@ -109,7 +109,7 @@ fn merge_and_latest_map_costs() {
         true
     }
     let changes = Changes::new(64, || {});
-    let (mut inbox, tx) = Inbox::new(&changes, BATCH as usize, Merge::Tail(fold));
+    let (mut inbox, tx) = Inbox::new(&changes, BATCH as usize, Tail(fold));
     let mut timed = |key: fn(u64) -> u64| {
         per_write(|round| {
             let start = Instant::now();

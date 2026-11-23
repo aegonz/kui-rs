@@ -10,7 +10,7 @@
 
 use kui_core::ab::{CellStore, CellStoreEqual, LayoutLoad, LayoutStep};
 use kui_core::cells::{Changes, Latest, Rows, Shared, writer_waits};
-use kui_core::inbox::{Budget, Inbox, Merge, TryPushError};
+use kui_core::inbox::{Budget, Inbox, Never, Tail, TryPushError};
 use kui_core::latest_map::LatestMap;
 use kui_core::layout::{Constraints, Size};
 use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind};
@@ -168,8 +168,8 @@ fn the_layout_frames_allocate_nothing() {
 #[test]
 fn a_steady_inbox_burst_allocates_nothing() {
     let changes = Changes::new(8, || {});
-    let (mut ticks, tick_tx) = Inbox::new(&changes, 256, Merge::Never);
-    let (mut pages, mut page_tx) = Inbox::new(&changes, 8, Merge::Never);
+    let (mut ticks, tick_tx) = Inbox::new(&changes, 256, Never);
+    let (mut pages, mut page_tx) = Inbox::new(&changes, 8, Never);
     let mut total = 0_u64;
     let mut burst = |round: u64| {
         for k in 0..200 {
@@ -237,9 +237,9 @@ fn merge_update(tail: &mut BarUpdate, new: &mut BarUpdate) -> bool {
 /// each update pushed with a new buffer.
 fn merged_burst(rounds: u64, fresh: bool) -> u64 {
     let changes = Changes::new(8, || {});
-    let (mut bars, mut bar_tx) = Inbox::new(&changes, 64, Merge::Tail(merge_update));
+    let (mut bars, mut bar_tx) = Inbox::new(&changes, 64, Tail(merge_update));
     let (mut book, book_tx) = LatestMap::<u32, (f64, u64)>::new(&changes, 128, (0.0, 0));
-    let (mut waits, wait_tx) = Inbox::new(&changes, 2, Merge::Never);
+    let (mut waits, wait_tx) = Inbox::new(&changes, 2, Never);
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     let mut total = 0_u64;
     let mut burst = |round: u64| {

@@ -56,7 +56,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use cells::Changes;
 use cells::latest::Latest;
 use cells::shared::Shared;
-use inbox::{Budget, Closed, Inbox, Merge, TryPushError};
+use inbox::{Budget, Closed, Inbox, Never, Tail, TryPushError};
 use latest_map::LatestMap;
 use loom::sync::atomic::AtomicBool;
 use loom::thread;
@@ -460,7 +460,7 @@ fn exposure_never_leaves_a_mark_without_a_wake_ui_first() {
 fn a_full_inbox_waits_and_loses_nothing() {
     loom::model(|| {
         let (changes, _) = counted_changes();
-        let (mut inbox, tx) = Inbox::new(&changes, 1, Merge::Never);
+        let (mut inbox, tx) = Inbox::new(&changes, 1, Never);
         let done = loom::sync::Arc::new(AtomicBool::new(false));
         let producer = {
             let done = loom::sync::Arc::clone(&done);
@@ -494,7 +494,7 @@ fn a_full_inbox_waits_and_loses_nothing() {
 fn inbox_mark_model(producers: usize) {
     loom::model(move || {
         let (changes, wakes) = counted_changes();
-        let (mut inbox, tx) = Inbox::new(&changes, 4, Merge::Never);
+        let (mut inbox, tx) = Inbox::new(&changes, 4, Never);
         let id = inbox.id();
         let handles = if producers == 1 {
             vec![thread::spawn(move || {
@@ -555,7 +555,7 @@ fn an_inbox_is_marked_until_its_events_are_drained_two_producers() {
 fn a_push_racing_the_inbox_drop_frees_the_id_once() {
     loom::model(|| {
         let (changes, _) = counted_changes();
-        let (inbox, tx) = Inbox::new(&changes, 4, Merge::Never);
+        let (inbox, tx) = Inbox::new(&changes, 4, Never);
         let id = inbox.id().index() as u32;
         let producer = thread::spawn(move || {
             let pushed = tx.push(1_u32);
@@ -625,7 +625,7 @@ fn merging_pushes_drains_and_the_close_lose_and_reorder_nothing() {
     model_counted("merge, drain and close", || {
         const PUSHES: [(u8, u32); 4] = [(1, 1), (1, 2), (2, 4), (2, 8)];
         let (changes, _) = counted_changes();
-        let (mut inbox, tx) = Inbox::new(&changes, 1, Merge::Tail(sum_same_key));
+        let (mut inbox, tx) = Inbox::new(&changes, 1, Tail(sum_same_key));
         let producer = thread::spawn(move || {
             PUSHES
                 .iter()
@@ -664,7 +664,7 @@ fn merging_pushes_drains_and_the_close_lose_and_reorder_nothing() {
 fn a_push_woken_by_a_drain_merges_into_a_newer_tail() {
     model_counted("re-offer after a wake", || {
         let (changes, _) = counted_changes();
-        let (mut inbox, tx) = Inbox::new(&changes, 1, Merge::Tail(sum_same_key));
+        let (mut inbox, tx) = Inbox::new(&changes, 1, Tail(sum_same_key));
         tx.push((1, 1)).expect("open");
         let second = tx.clone();
         let a = thread::spawn(move || tx.push((2, 2)).expect("open"));
@@ -703,7 +703,7 @@ fn waker_model(drop_it: bool) {
         },
         move || {
             let (changes, _) = counted_changes();
-            let (mut inbox, tx) = Inbox::new(&changes, 1, Merge::Never);
+            let (mut inbox, tx) = Inbox::new(&changes, 1, Never);
             tx.push(1_u32).expect("open");
             let producer = thread::spawn(move || {
                 let waker = std::task::Waker::from(std::sync::Arc::new(Unpark(thread::current())));
