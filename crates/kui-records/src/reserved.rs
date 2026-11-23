@@ -53,8 +53,9 @@ impl GlyphRec {
     /// device origin snaps to the nearest pixel edge before its raster is
     /// placed. A glyph run's footprint is the bounds and pad paint gives
     /// ([`crate::SegmentRecorder::push_with_bounds`]), with no pad of the
-    /// record's own, so the pad of a run of snapped glyphs includes
-    /// [`crate::SNAP_PAD_PX`].
+    /// record's own. That pad is the whole pad, floored at
+    /// [`crate::AA_PAD_PX`], not added to it, so a run of snapped glyphs
+    /// passes at least `AA_PAD_PX + SNAP_PAD_PX` ([`crate::SNAP_PAD_PX`]).
     pub const fn with_common_flags(mut self, bits: u32) -> Self {
         self.flags |= bits & flags::SETTABLE;
         self

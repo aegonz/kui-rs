@@ -7,7 +7,7 @@
 
 use kui_records::{
     AA_PAD_PX, DeltaCapacity, FrameDelta, GlyphRec, KindId, Paint, RowIndex, Run, SNAP_PAD_PX,
-    SeriesDrawRec, SlotRef,
+    SegmentId, SeriesDrawRec, SlotRef,
 };
 
 use super::Scratch;
@@ -151,6 +151,11 @@ impl Window {
 
     /// [`Self::mount`], the node owning `rows` rows.
     fn mount_rows(&mut self, reserve: RecordReserve, rows: u8, items: Vec<Item>) -> NodeId {
+        self.mount_at(At::End, reserve, rows, items)
+    }
+
+    /// [`Self::mount_rows`], at `at` among the root's children.
+    fn mount_at(&mut self, at: At, reserve: RecordReserve, rows: u8, items: Vec<Item>) -> NodeId {
         let root = self.phases.root();
         let spec = MountSpec {
             reserve,
@@ -166,7 +171,7 @@ impl Window {
             .lease()
             .mount(
                 Some(root),
-                At::End,
+                at,
                 spec,
                 Given {
                     items,
@@ -394,6 +399,7 @@ fn an_equal_given_run_is_cut_off_and_a_bounds_change_alone_writes() {
         Window::runs_in(&w.delta, node).is_none(),
         "a pad below the fringe is the fringe: nothing to write"
     );
+    assert_eq!(w.phases.paint_stats().equal, after.equal + 1, "anchor");
     let mut wider = items.clone();
     wider[1] = glyph(8.0, 2, [8.0, 0.0, 20.0, 14.0], 0.0);
     w.edit(node, wider.clone());
@@ -633,6 +639,115 @@ fn a_chunk_move_and_a_new_reserve_keep_a_given_run() {
         "the copied chunk equals a re-record"
     );
     assert_eq!(w.phases.paint_stats().equal, moved.equal + 1);
+}
+
+/// A glyph from 0 to `width`, padded by 2.
+fn wide(width: f32) -> Item {
+    glyph(0.0, 1, [0.0, 0.0, width, 12.0], 2.0)
+}
+
+/// Mount a node drawing `wide(8)` ([`wide`]) at the start of the root,
+/// a frame each, until a respread gives published segments new labels.
+/// With `edit`, every node mounted before draws `wide(9 + k)` in loop
+/// frame `k`. Returns the nodes, the last one new.
+fn respread(w: &mut Window, edit: bool) -> Vec<NodeId> {
+    let reserve = RecordReserve::NONE.glyph_run(1);
+    let mut nodes = vec![w.mount(reserve, vec![wide(8.0)])];
+    for k in 0..200 {
+        if edit {
+            for &node in &nodes {
+                w.edit(node, vec![wide(9.0 + k as f32)]);
+            }
+        }
+        nodes.push(w.mount_at(At::Start, reserve, 0, vec![wide(8.0)]));
+        if !w.delta.rekeys().is_empty() {
+            return nodes;
+        }
+    }
+    panic!("no respread in 200 frames");
+}
+
+/// The node a rekey names.
+fn rekeyed(nodes: &[NodeId], id: SegmentId) -> NodeId {
+    let node = *nodes
+        .iter()
+        .find(|node| node.index() == id.index())
+        .unwrap_or_else(|| panic!("{id:?} names a published node"));
+    assert_eq!(id.generation(), node.generation());
+    node
+}
+
+#[test]
+fn a_respread_keeps_a_given_run_s_bounds_and_pad() {
+    let mut w = Window::new();
+    let nodes = respread(&mut w, false);
+    let new = *nodes.last().expect("a node");
+    let written: Vec<u32> = w.delta.segments().iter().map(|s| s.id.index()).collect();
+    assert_eq!(written, [new.index()], "only the new node records");
+    let ids: Vec<SegmentId> = w.delta.rekeys().iter().map(|rekey| rekey.id).collect();
+    let literal = [(KindId::Glyph, 1, [0.0, 0.0, 8.0, 12.0], 2.0)];
+    for id in ids {
+        let node = rekeyed(&nodes, id);
+        let stored = w.phases.stored_segment(node).expect("stored");
+        assert_eq!(stored.bounds, [([0.0, 0.0, 8.0, 12.0], 2.0)], "{node:?}");
+        assert_eq!(strip(&replayed(&mut w, node)), literal, "{node:?}");
+    }
+}
+
+#[test]
+fn a_rekeyed_given_run_re_recorded_in_its_frame_writes_its_new_bounds() {
+    let mut w = Window::new();
+    let nodes = respread(&mut w, true);
+    let width = 9.0 + (nodes.len() - 2) as f32;
+    let rekeys: Vec<(SegmentId, u64)> = w
+        .delta
+        .rekeys()
+        .iter()
+        .map(|rekey| (rekey.id, rekey.key))
+        .collect();
+    for (id, key) in rekeys {
+        let node = rekeyed(&nodes, id);
+        let label = w.phases.nodes().node(node).and_then(|node| node.label());
+        assert_eq!(Some(key), label, "{node:?}: the new label");
+        let write = w
+            .delta
+            .segments()
+            .iter()
+            .find(|write| write.id.index() == node.index())
+            .expect("re-recorded in the rekey's frame");
+        assert_eq!(write.order_key, key, "{node:?}: the write carries it");
+        let run = w.runs(node)[0];
+        assert_eq!((run.bounds, run.pad), ([0.0, 0.0, width, 12.0], 2.0));
+    }
+}
+
+/// A new reserve set in Build sizes the chunk for a given run's extra
+/// block before the Paint: four glyphs and two quads in two runs are 17
+/// blocks, one past the 16-block class a reserve without it would take.
+#[test]
+fn a_new_reserve_holds_a_given_run_s_extra_block_at_the_class_edge() {
+    let mut w = Window::new();
+    let node = w.mount(
+        RecordReserve::NONE.glyph_run(1),
+        vec![glyph(0.0, 1, LEFT, 0.0)],
+    );
+    let mut items: Vec<Item> = (0..4).map(|k| glyph(k as f32, k, LEFT, 0.0)).collect();
+    items.extend([Item::Quad([0.0; 4]), Item::Quad([1.0; 4])]);
+    let before = w.phases.paint_stats();
+    w.set_reserve(
+        node,
+        RecordReserve::NONE.glyph_run(4).records(KindId::Quad, 2),
+    );
+    w.edit(node, items);
+    w.frame(false);
+    let after = w.phases.paint_stats();
+    assert_eq!(after.paints, before.paints + 1, "anchor: it painted");
+    assert_eq!(
+        (after.over_reserve, after.chunk_moves),
+        (before.over_reserve, before.chunk_moves),
+        "within the new reserve, and no move in the Paint"
+    );
+    assert_eq!(w.runs(node).len(), 2);
 }
 
 /// The panic message of `w`'s frame after `node` is edited to draw
