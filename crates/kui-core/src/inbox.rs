@@ -573,9 +573,9 @@ impl<T: Send> InboxTx<T> {
                 // The put that fills the buffer to half; later puts take
                 // the compare above until the next drain.
                 let displaced = queue.fill.put(event);
-                let half = queue.fill.len == shared.half;
+                debug_assert_eq!(queue.fill.len, shared.half, "only the half put gets here");
                 queue.room = shared.capacity;
-                return Ok(self.sent(queue, displaced, half));
+                return Ok(self.sent(queue, displaced, true));
             }
             if !wait {
                 return Err(TryPushError::Full(event));
