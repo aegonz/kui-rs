@@ -314,8 +314,10 @@ fn the_facade_depends_on_exactly_the_crates_it_joins() {
 }
 
 /// kui-reference's KUI dependencies by kind, read from the manifests (the
-/// graph follows normal edges only), and every other crate that names
-/// `kui`. The control: the normal and the dev row must each find `kui`.
+/// graph follows normal edges only), and every other workspace crate that
+/// names `kui`. Only members are read: a registry package's manifest may
+/// name a registry crate called `kui`. The control: the normal and the dev
+/// row must each find `kui`.
 #[test]
 fn the_reference_app_depends_on_kui_alone_and_nothing_else_on_kui() {
     let graph = graph();
@@ -323,6 +325,10 @@ fn the_reference_app_depends_on_kui_alone_and_nothing_else_on_kui() {
     let mut others = Vec::new();
     for package in metadata()["packages"].as_array().expect("packages") {
         let name = package["name"].as_str().expect("name");
+        let id = package["id"].as_str().expect("id");
+        if graph.members.get(name).map(String::as_str) != Some(id) {
+            continue;
+        }
         for dep in package["dependencies"].as_array().expect("dependencies") {
             let dep_name = dep["name"].as_str().expect("dependency name");
             let kind = dep["kind"].as_str().unwrap_or("normal");
