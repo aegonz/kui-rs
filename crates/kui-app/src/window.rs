@@ -344,8 +344,8 @@ impl CoreWindow {
     /// A window of `viewport`'s size with `config`, whose root node shows
     /// `root`, whose cell writes wake `wake` (the window loop's slot) while
     /// it is visible, and whose feeds wake it to ingest while it is covered:
-    /// an inbox's or latest map's data waiting ([`WakeReason::FEED`]) and
-    /// an inbox filling up ([`WakeReason::INGEST`]). It draws with
+    /// an inbox's or latest map's data waiting ([`WakeReason::WAITING`]) and
+    /// an inbox filling up ([`WakeReason::FILLING`]). It draws with
     /// `drawing` when it has one. Its first frame writes everything.
     pub fn new(
         viewport: Viewport,
@@ -362,9 +362,9 @@ impl CoreWindow {
         // nothing: the frames take it. Covered, the scheduler ingests feed
         // data alone: a cell's write wakes nothing (the exposure frame
         // reads its value), the first feed data since the last ingest, from
-        // any feed, wakes the window once (`FEED`), and an inbox filling up
-        // at once (`INGEST`). The loads are relaxed. A write that races the
-        // cover may wake for nothing, or skip a `FEED` for data the cover's
+        // any feed, wakes the window once (`WAITING`), and an inbox filling up
+        // at once (`FILLING`). The loads are relaxed. A write that races the
+        // cover may wake for nothing, or skip a `WAITING` for data the cover's
         // ingest takes: that ingest follows the store and takes each
         // feed's lock, so every write after it sees the cover. Exposure
         // clears the flag through `Changes::uncover`, so a write that races
@@ -384,10 +384,10 @@ impl CoreWindow {
                 match data {
                     Feed::Waiting => {
                         if !feed_cover.fed.swap(true, Ordering::AcqRel) {
-                            feed_wake.signal(WakeReason::FEED);
+                            feed_wake.signal(WakeReason::WAITING);
                         }
                     }
-                    Feed::Filling => feed_wake.signal(WakeReason::INGEST),
+                    Feed::Filling => feed_wake.signal(WakeReason::FILLING),
                 }
             },
             root,

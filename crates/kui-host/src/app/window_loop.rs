@@ -23,8 +23,8 @@
 //!    covered window produces nothing: when the scheduler asks, the core
 //!    ingests what its producers sent ([`UiCore::ingest`]) with no frame,
 //!    once at the cover, at once after an inbox filled up
-//!    ([`WakeReason::INGEST`]) and else at most at 4 Hz while a feed has
-//!    data ([`WakeReason::FEED`]), and its first frame after exposure
+//!    ([`WakeReason::FILLING`]) and else at most at 4 Hz while a feed has
+//!    data ([`WakeReason::WAITING`]), and its first frame after exposure
 //!    shows it;
 //! 8. after a frame or an ingest, iterate again at once
 //!    ([`Iteration::Again`]); else park on the wake slot.
@@ -899,10 +899,10 @@ where
         if !lanes.is_empty() {
             self.scheduler.observe(SchedulerEvent::Demand(lanes));
         }
-        if reasons.contains(WakeReason::FEED) {
+        if reasons.contains(WakeReason::WAITING) {
             self.scheduler.observe(SchedulerEvent::FeedWaiting);
         }
-        if reasons.contains(WakeReason::INGEST) {
+        if reasons.contains(WakeReason::FILLING) {
             self.scheduler.observe(SchedulerEvent::InboxFilling);
         }
     }
@@ -2602,9 +2602,9 @@ mod tests {
     /// A covered window (ADR-054 D7), paced or not: covering runs the
     /// core's ingest once, at once, with no frame. A Paint request (a
     /// cell's mark), a redraw request or a focus change is no feed data: it
-    /// runs nothing and arms nothing. A feed's data (`FEED`) a period after the last
+    /// runs nothing and arms nothing. A feed's data (`WAITING`) a period after the last
     /// ingest runs one at once; the next waits for the 4 Hz timer the loop
-    /// arms, unless an inbox fills up (`INGEST`), which ingests at once;
+    /// arms, unless an inbox fills up (`FILLING`), which ingests at once;
     /// with nothing more it arms nothing. The link stays stopped. Exposure
     /// presents one frame.
     #[test]
@@ -2649,12 +2649,12 @@ mod tests {
             assert_eq!(ingested(&rig), 1, "no feed data, no ingest");
             assert_eq!(rig.link.lock().armed, None, "nor a timer");
             rig.clock.advance(Duration::from_millis(300));
-            rig.wake.signal(WakeReason::FEED);
+            rig.wake.signal(WakeReason::WAITING);
             rig.settle();
             assert_eq!(ingested(&rig), 2, "at once");
             assert_eq!(rig.link.lock().armed, None, "nothing more to wait for");
             rig.clock.advance(Duration::from_millis(10));
-            rig.wake.signal(WakeReason::FEED);
+            rig.wake.signal(WakeReason::WAITING);
             rig.settle();
             let due = rig.link.lock().armed.expect("the 4 Hz timer");
             assert_eq!(
@@ -2662,11 +2662,11 @@ mod tests {
                 rig.clock.now() - Duration::from_millis(10) + COVERED_INGEST_PERIOD
             );
             assert_eq!(ingested(&rig), 2);
-            rig.wake.signal(WakeReason::INGEST);
+            rig.wake.signal(WakeReason::FILLING);
             rig.settle();
             assert_eq!(ingested(&rig), 3, "filling up");
             assert_eq!(rig.link.lock().armed, None, "its timer went with it");
-            rig.wake.signal(WakeReason::FEED);
+            rig.wake.signal(WakeReason::WAITING);
             rig.settle();
             rig.fire_armed();
             rig.settle();
