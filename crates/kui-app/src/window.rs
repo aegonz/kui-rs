@@ -82,6 +82,10 @@ pub struct CoreWindow {
     now: Instant,
     builds: u64,
     clean: u64,
+    /// Ingest-only steps while covered, and the events and keys they
+    /// applied.
+    ingests: u64,
+    ingested: u64,
     /// Where the cursor goes to the host, when it has one.
     host_calls: Option<Arc<HostCallCell>>,
 }
@@ -324,9 +328,10 @@ fn translate(event: &InputEvent, pending: &mut Pending) -> bool {
 
 impl CoreWindow {
     /// A window of `viewport`'s size with `config`, whose root node shows
-    /// `root`, whose cell writes wake `wake` (the window loop's slot),
-    /// drawing with `drawing` when it has one. Its first frame writes
-    /// everything.
+    /// `root`, whose cell writes wake `wake` (the window loop's slot), and
+    /// whose inboxes filling up wake it to ingest at once while covered
+    /// ([`WakeReason::INGEST`]), drawing with `drawing` when it has one.
+    /// Its first frame writes everything.
     pub fn new(
         viewport: Viewport,
         wake: &Arc<WakeSlot>,
@@ -334,10 +339,15 @@ impl CoreWindow {
         root: impl Body,
         drawing: Option<Drawing>,
     ) -> Self {
-        let wake = Arc::clone(wake);
+        let (wake, urgent) = (Arc::clone(wake), Arc::clone(wake));
         // A cell write is new paint until the scheduler reads the demand
         // class (`Phases::pending_class`).
-        let mut phases = Phases::new(config, move || wake.signal(WakeReason::PAINT), root);
+        let mut phases = Phases::with_urgent(
+            config,
+            move || wake.signal(WakeReason::PAINT),
+            move || urgent.signal(WakeReason::INGEST),
+            root,
+        );
         phases.set_viewport(viewport.width, viewport.height, viewport.scale);
         Self {
             phases,
@@ -354,6 +364,8 @@ impl CoreWindow {
             now: Instant::now(),
             builds: 0,
             clean: 0,
+            ingests: 0,
+            ingested: 0,
             host_calls: None,
         }
     }
@@ -455,6 +467,16 @@ impl CoreWindow {
     /// the composite of an owed repaint.
     pub const fn clean(&self) -> u64 {
         self.clean
+    }
+
+    /// Ingest-only steps the loop ran while the window was covered.
+    pub const fn ingests(&self) -> u64 {
+        self.ingests
+    }
+
+    /// The events and latest-map keys those steps applied.
+    pub const fn ingested(&self) -> u64 {
+        self.ingested
     }
 
     /// Before `input`, a wheel of trackpad sequence `id`: when kui-core
@@ -633,6 +655,14 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
         self.now = frame.produce.info.now;
         self.dispatch(self.now);
         self.frame()
+    }
+
+    /// Covered: every owned inbox and latest map is drained whole into its
+    /// state and its readers are marked, with no lane run; the frame after
+    /// exposure shows it.
+    fn ingest(&mut self, _now: Instant) {
+        self.ingests += 1;
+        self.ingested += self.phases.ingest() as u64;
     }
 
     /// The hover chain is kept against the frame just presented, outside

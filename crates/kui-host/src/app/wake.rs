@@ -3,6 +3,7 @@
 //! Everything that needs the window loop to run sets a [`WakeReason`] bit and
 //! unparks the window's UI thread:
 //! - a lane request (a lane bit);
+//! - an inbox filling up (`INGEST`), which a covered window ingests at once;
 //! - the link thread, on every link tick ([`LinkSink::tick`]) and armed
 //!   deadline ([`LinkSink::deadline`], which keeps the deadline's instant);
 //! - the window's event channel, on every admitted event and when its last
@@ -66,6 +67,9 @@ impl WakeReason {
     pub const LAYOUT: Self = Self(1 << 5);
     /// A Rebuild-lane frame request.
     pub const REBUILD: Self = Self(1 << 6);
+    /// An inbox's producers filled it to half its capacity (kui-core's
+    /// urgent waker): a covered window ingests at once.
+    pub const INGEST: Self = Self(1 << 7);
     /// The window's event channel admitted an event, or its last sender
     /// dropped (the window closed). The loop takes it with
     /// [`WakeSlot::take_channels`] before it drains the channel.

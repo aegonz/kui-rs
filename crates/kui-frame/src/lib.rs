@@ -3,7 +3,8 @@
 //! - [`FrameScheduler`]: a pure state machine. The host feeds it
 //!   [`SchedulerEvent`]s and steps it once per loop iteration with one
 //!   `Instant`; it answers [`Decision::Produce`], [`Decision::WaitUntil`] or
-//!   [`Decision::Idle`] (ADR-047 rules 1 and 3).
+//!   [`Decision::Idle`] (ADR-047 rules 1 and 3), and for a covered window
+//!   [`Decision::Ingest`], an ingest-only step (ADR-054 D7).
 //! - The demand vocabulary of S03: [`Lane`], [`Activity`], [`FrameDemand`],
 //!   [`ControlFlow`] and [`FrameInfo`], free of KUI types so `on_frame`
 //!   keeps its shape through V2's FrameStep and V3's `Widget::mount`.
@@ -117,8 +118,8 @@ pub use reserve::{
     ReserveEntry, ReserveKey, ReserveReport, UNMEASURED_RESERVE_FLOOR, reserve_floor,
 };
 pub use scheduler::{
-    Decision, FrameScheduler, InputRule, LatchPoint, PacedFrame, Presented, Produce,
-    SchedulerConfig, SchedulerEvent, WaitCause,
+    COVERED_INGEST_PERIOD, Decision, FrameScheduler, InputRule, LatchPoint, PacedFrame, Presented,
+    Produce, SchedulerConfig, SchedulerEvent, WaitCause,
 };
 pub use vsync::{DeadlineGrid, LinkSink, LinkTick, TickArrival, VsyncKind, VsyncSource};
 #[cfg(feature = "testing")]

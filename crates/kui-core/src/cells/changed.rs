@@ -7,7 +7,9 @@
 //! changed cell, and nothing at all when the summary is clear. A write
 //! sets its cell's bit. The first write after a [`Changes::take`] also
 //! sets the summary and calls the window's waker, once: a burst of writes
-//! costs one wake.
+//! costs one wake. An inbox whose producers' buffer fills to half its
+//! capacity calls the window's urgent waker ([`Changes::with_urgent`]) as
+//! well: a covered window, which ingests on a 4 Hz timer, ingests at once.
 //!
 //! No wake is lost. A writer sets its cell's bit before the summary, and
 //! the drain clears the summary before it reads the cell bits, all with
@@ -74,6 +76,8 @@ struct Inner {
     /// ([`Changes::retire`]).
     retiring: AtomicBool,
     wake: Box<dyn Fn() + Send + Sync>,
+    /// The window's urgent waker (`Changes::with_urgent`).
+    urgent: Box<dyn Fn() + Send + Sync>,
     /// The setting that sizes the set, which a full set's panic names.
     setting: &'static str,
 }
@@ -121,6 +125,24 @@ impl Changes {
         setting: &'static str,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Self {
+        Self::with_urgent(capacity, setting, wake, || {})
+    }
+
+    /// [`Self::sized_by`], with the window's `urgent` waker: called on the
+    /// producer's thread, past the inbox's lock, by the push that fills an
+    /// inbox's producers' buffer to half its capacity (once a buffer). A
+    /// covered window ingests at once on it instead of on its timer. It
+    /// must not block.
+    ///
+    /// # Panics
+    ///
+    /// If `capacity` is 0 or does not fit a `u32`.
+    pub fn with_urgent(
+        capacity: usize,
+        setting: &'static str,
+        wake: impl Fn() + Send + Sync + 'static,
+        urgent: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
         assert!(
             capacity > 0 && u32::try_from(capacity).is_ok(),
             "a change set holds 1 to u32::MAX cells"
@@ -138,6 +160,7 @@ impl Changes {
                 }),
                 retiring: AtomicBool::new(false),
                 wake: Box::new(wake),
+                urgent: Box::new(urgent),
                 setting,
             }),
         }
@@ -201,6 +224,11 @@ impl Changes {
         if previous & bit == 0 && !inner.summary.swap(true, Ordering::AcqRel) {
             (inner.wake)();
         }
+    }
+
+    /// Call the window's urgent waker (an inbox filling up).
+    pub(crate) fn urgent(&self) {
+        (self.inner.urgent)();
     }
 
     /// Hand an ended subscription's id to the drain, which releases its

@@ -31,6 +31,13 @@
 //!   ([`InboxTx::try_push`]); an async producer then waits without a
 //!   thread through [`InboxTx::poll_space`], whose waker the next drain
 //!   wakes. No event is ever dropped.
+//! - **Filling up.** The push that fills the producers' buffer to half its
+//!   capacity (rounded up) calls the window's urgent waker
+//!   ([`Changes::with_urgent`]) past the lock. A merge adds no event, and
+//!   a full buffer has passed half, so that is once a buffer. A covered
+//!   window, which ingests on a 4 Hz timer, then ingests at once, so its
+//!   producers do not wait; a visible window's frames drain anyway, and
+//!   for it the wake is spurious.
 //! - **Ingest budget.** [`Inbox::drain`] stops at its [`Budget`]; what is
 //!   left is applied first by the next drain, and the inbox marks itself
 //!   changed so that drain happens. A timed budget ([`Budget::until`])
@@ -223,6 +230,8 @@ struct Shared<T> {
     queue: Mutex<Queue<T>>,
     space: Condvar,
     capacity: usize,
+    /// Half the capacity, rounded up: the fill that calls the urgent waker.
+    half: usize,
     merge: Merge<T>,
     /// The window's change set and the inbox's id there, for the
     /// producers' marks. The id's lifetime is the UI end's [`Mark`].
@@ -279,6 +288,7 @@ impl<T: Send> Inbox<T> {
             }),
             space: Condvar::new(),
             capacity,
+            half: capacity.div_ceil(2),
             merge,
             changes: changes.clone(),
             id: mark.id(),
@@ -524,11 +534,12 @@ impl<T: Send> InboxTx<T> {
 
     /// Push `event`, offering it to the merge first; returns the payload
     /// it displaced. A full inbox waits for a drain when `wait`, and is
-    /// refused otherwise.
+    /// refused otherwise. The push that fills the buffer to half calls the
+    /// urgent waker past the lock.
     fn send(&self, mut event: T, wait: bool) -> Result<Option<T>, TryPushError<T>> {
         let shared = &*self.shared;
         let mut queue = shared.lock();
-        let displaced = loop {
+        let (displaced, half) = loop {
             // A merging inbox offers the event to its tail first (after a
             // wait the tail may be a newer event: offered again), once it
             // knows the inbox is open.
@@ -539,12 +550,13 @@ impl<T: Send> InboxTx<T> {
                 if let Some(tail) = queue.fill.len.checked_sub(1)
                     && fold(&mut queue.fill.slots[tail], &mut event)
                 {
-                    break Some(event);
+                    break (Some(event), false);
                 }
             }
             // One compare: a free slot in an open inbox.
             if queue.fill.len < queue.room {
-                break queue.fill.put(event);
+                let displaced = queue.fill.put(event);
+                break (displaced, queue.fill.len == shared.half);
             }
             if queue.closed {
                 return Err(TryPushError::Closed(event));
@@ -563,6 +575,9 @@ impl<T: Send> InboxTx<T> {
             // Past the lock, the UI end may have closed the inbox and
             // freed the id: a spurious change at most.
             shared.changes.mark(shared.id);
+        }
+        if half {
+            shared.changes.urgent();
         }
         Ok(displaced)
     }
@@ -804,6 +819,58 @@ mod tests {
         assert_eq!(count.0.load(Ordering::Relaxed), 2, "the drop woke it");
         assert_eq!(tx.poll_space(&mut cx), Poll::Ready(Err(Closed(()))));
         assert_eq!(tx.try_push(refused), Err(TryPushError::Closed(refused)));
+    }
+
+    /// The urgent waker: the push that fills the producers' buffer to half
+    /// its capacity (rounded up) calls it, past the lock, once a buffer.
+    /// Merges add no event and call nothing, the pushes past half and a
+    /// refused push into the full buffer call nothing more, nor does a
+    /// spent budget's drain, which leaves the buffer with its producers.
+    /// The buffer a drain takes fills from empty and calls it again.
+    #[test]
+    fn the_push_that_fills_half_the_buffer_calls_the_urgent_waker() {
+        let urgent = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&urgent);
+        let changes = Changes::with_urgent(
+            8,
+            "a test's cells",
+            || {},
+            move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        let calls = || urgent.load(Ordering::Relaxed);
+        let (mut inbox, tx) = Inbox::new(&changes, 5, Merge::Tail(merge_bar));
+        tx.try_push(Bar::update(1, 1.0, 0, 0)).unwrap();
+        tx.try_push(Bar::update(1, 2.0, 0, 0)).unwrap();
+        tx.try_push(Bar::update(1, 3.0, 0, 0)).unwrap();
+        tx.try_push(Bar::update(2, 1.0, 0, 0)).unwrap();
+        assert_eq!(calls(), 0, "two events of five, the merges add none");
+        tx.try_push(Bar::update(3, 1.0, 0, 0)).unwrap();
+        assert_eq!(calls(), 1, "three of five");
+        tx.try_push(Bar::update(4, 1.0, 0, 0)).unwrap();
+        tx.try_push(Bar::update(5, 1.0, 0, 0)).unwrap();
+        let refused = Bar::update(6, 1.0, 0, 0);
+        assert_eq!(tx.try_push(refused), Err(TryPushError::Full(refused)));
+        inbox.drain(Budget::events(0), |_| {});
+        assert_eq!(tx.try_push(refused), Err(TryPushError::Full(refused)));
+        assert_eq!(calls(), 1, "once a buffer");
+        let (seen, _) = drain_all(&mut inbox, Budget::UNLIMITED);
+        assert_eq!(seen.len(), 5);
+        for key in 6..9 {
+            tx.try_push(Bar::update(key, 1.0, 0, 0)).unwrap();
+        }
+        assert_eq!(calls(), 2, "the next buffer");
+        // A blocking push calls it the same way.
+        drain_all(&mut inbox, Budget::UNLIMITED);
+        for key in 9..12 {
+            tx.push(Bar::update(key, 1.0, 0, 0)).unwrap();
+        }
+        assert_eq!(calls(), 3);
+        // An inbox of one: its first push.
+        let (_one, one_tx) = Inbox::new(&changes, 1, Merge::Never);
+        one_tx.try_push(1_u8).unwrap();
+        assert_eq!(calls(), 4);
     }
 
     /// A budget spent before the drain takes the producers' buffer leaves

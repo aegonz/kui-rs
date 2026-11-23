@@ -122,6 +122,8 @@ pub struct Sim {
     pub frames: Vec<Frame>,
     /// `Idle` returned while work was pending in a visible window.
     pub parks: u64,
+    /// Ingest-only steps (`Decision::Ingest`) while covered.
+    pub ingests: u64,
     /// Loop iterations that ended in a wait.
     pub waits: u64,
     next_frame_id: u64,
@@ -148,6 +150,7 @@ impl Sim {
             on_frame: Box::new(|_| (true, ControlFlow::Break)),
             frames: Vec::new(),
             parks: 0,
+            ingests: 0,
             waits: 0,
             next_frame_id: 0,
         }
@@ -354,6 +357,11 @@ impl Sim {
                         self.parks += 1;
                     }
                     None
+                }
+                // A covered window's ingest-only step: no frame.
+                Decision::Ingest => {
+                    self.ingests += 1;
+                    continue;
                 }
             };
             self.waits += 1;
