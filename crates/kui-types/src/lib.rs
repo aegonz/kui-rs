@@ -1,5 +1,5 @@
-//! KUI's plain value types, shared by the records, the renderer and its
-//! pixel oracle, the text engine, the host and the app.
+//! KUI's plain value types, shared by the core, the records, the renderer
+//! and its pixel oracle, the text engine, the host and the app.
 //!
 //! The crate holds geometry (`Point`, `Size`, `Rect`, insets, radii and
 //! alignment) and `Color` with its colour-space arithmetic, all values

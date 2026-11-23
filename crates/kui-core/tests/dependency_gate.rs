@@ -7,8 +7,10 @@
 //! - **The core and the host** (Fable counsel 2026-11-20, item 1; HC-3's
 //!   gate half): `kui-core` reaches no window, GPU or AppKit crate,
 //!   `kui-host` reaches no core crate, and neither reaches `kui-app`, the
-//!   crate that joins them. Only a dev-dependency turns on `kui-core`'s
-//!   `mutants` feature, so no build that ships can carry a planted bug.
+//!   crate that joins them. Among KUI crates the core reaches only the
+//!   plain data and the text engine ([`CORE_ALLOWED`]). Only a
+//!   dev-dependency turns on `kui-core`'s `mutants` feature, so no build
+//!   that ships can carry a planted bug.
 //! - **The leaf crates** (ADR-049 decision 1): `kui-types`, `kui-records`
 //!   and `kui-text` are shared by the core, the renderer and the host, so
 //!   none reaches a GPU, window or objc2 crate ([`gpu_or_window`]), and each
@@ -55,6 +57,11 @@ const CORE_FORBIDDEN: &[&str] = &[
     "objc2-metal",
     "kui-app",
 ];
+
+/// The KUI crates `kui-core`'s closure may reach: the plain data and the
+/// text engine, each window's (`Config::text`), itself a leaf. A new one
+/// is a review of the core line.
+const CORE_ALLOWED: &[&str] = &["kui-records", "kui-text", "kui-types"];
 
 /// Crates the host must never reach: the core.
 const HOST_FORBIDDEN: &[&str] = &["kui-core", "kui-app"];
@@ -252,6 +259,17 @@ fn assert_reaches_none(graph: &Graph, root: &str, forbidden: &[&str]) {
 #[test]
 fn the_core_reaches_no_window_gpu_or_host_crate() {
     assert_reaches_none(graph(), "kui-core", CORE_FORBIDDEN);
+}
+
+/// The control: the core does reach kui-types, so a walk that found
+/// nothing would fail here rather than pass.
+#[test]
+fn the_core_reaches_only_its_listed_kui_crates() {
+    let graph = graph();
+    let names = reached(graph, "kui-core");
+    assert!(names.contains("kui-types"), "{names:?}");
+    let offenders = kui_outside(graph, &names, CORE_ALLOWED);
+    assert!(offenders.is_empty(), "kui-core reaches {offenders:?}");
 }
 
 #[test]

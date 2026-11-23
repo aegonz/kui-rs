@@ -249,21 +249,29 @@ mod tests {
         assert!(c.is_valid() && !Constraints::tight(Size::new(f32::INFINITY, 1.0)).is_valid());
     }
 
-    /// Layout's `Size` and input's `Point` are kui-types' own (W ruling
-    /// 12): each binding below compiles only if the two names are one
-    /// type, so a size or a point crosses to the renderer and the host as
-    /// it is.
+    /// Layout's `Size` and input's `Point` are kui-types' own (w-design
+    /// ruling 12): each binding below compiles only if the two names are
+    /// one type, so a size or a point crosses to the renderer and the host
+    /// as it is.
     #[test]
     fn sizes_and_points_are_kui_types_own() {
         let size: kui_types::Size = Size::new(10.5, f32::INFINITY);
         let point: kui_types::Point = crate::input::Point::new(15.0, 22.0);
         let origin: crate::input::Point = kui_types::Point::new(10.0, 20.0);
         assert_eq!(point - origin, kui_types::Point::new(5.0, 2.0));
-        // A size snaps side by side, as `snap` rounds one value.
-        assert_eq!(
-            snap_size(size, 1.5),
-            Size::new(snap(10.5, 1.5), f32::INFINITY)
-        );
+        // A size snaps side by side, as `snap` rounds one value, and an
+        // infinite side stays on either axis.
         assert_eq!(snap(10.5, 1.5), 32.0 / 3.0, "15.75 px rounds to 16");
+        assert_eq!(snap_size(size, 1.5), Size::new(32.0 / 3.0, f32::INFINITY));
+        assert_eq!(
+            snap_size(Size::new(f32::INFINITY, 10.5), 1.5),
+            Size::new(f32::INFINITY, 32.0 / 3.0)
+        );
+        assert_eq!(
+            snap_size(Size::new(10.5, 1.0), 1.5),
+            Size::new(32.0 / 3.0, 4.0 / 3.0)
+        );
+        // kui-core's own `is_finite` was a `const fn`; kui-types' is too.
+        assert!(const { Size::new(1.0, 2.0).is_finite() } && !size.is_finite());
     }
 }
