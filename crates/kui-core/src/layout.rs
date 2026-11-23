@@ -46,7 +46,8 @@ pub use flex::{Axis, Cross, Flex, Main, MainSize};
 pub use grid::{Grid, Track};
 // Alignment on one axis and on both, and the space inside each edge, are
 // kui-types' own, as `Size` is (w-design ruling 12's rule: one type a
-// concept), so the core, the renderer and the host share one of each.
+// concept), so the core, the text engine, the renderer and the host share
+// one of each.
 pub use kui_types::{Align, Align2, EdgeInsets};
 
 /// How a flex child takes its share of the free space.

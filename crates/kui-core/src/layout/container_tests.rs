@@ -548,6 +548,50 @@ fn an_align_places_its_child_in_all_the_space() {
     assert_eq!(lay.rect(child), [0.0, 41.0, 11.0, 10.0]);
 }
 
+/// An align places its child on whole device pixels at a fractional and
+/// at a whole scale: in the middle with the odd pixel before, and at the
+/// far edge on a `Max` side.
+#[test]
+fn aligned_children_lie_on_the_device_grid() {
+    // (scale, the viewport in pixels, the child's side in pixels, its
+    // centred origin in pixels, its right-aligned x in pixels)
+    for (scale, [width, height], side, [x, y], right) in [
+        (1.5_f32, [100, 50], 15.0_f32, [43.0_f32, 18.0], 85.0_f32),
+        (2.0, [101, 51], 20.0, [41.0, 16.0], 81.0),
+    ] {
+        let mut lay = Lay::new(width, height, scale);
+        let align = lay.mount(
+            None,
+            AlignBox {
+                align: Align2::CENTER_CENTER,
+            },
+        );
+        let child = lay.leaf(align, 0);
+        let logical = side / scale;
+        lay.want(0, logical, logical);
+        lay.frame();
+        assert_eq!(
+            lay.rect(child),
+            [x / scale, y / scale, logical, logical],
+            "centred at {scale}"
+        );
+        lay.phases
+            .lease()
+            .body_mut::<AlignBox>(align)
+            .expect("an align")
+            .align = Align2::RIGHT_TOP;
+        lay.phases
+            .lease()
+            .dirty(align, crate::node::LaneBits::from_bits(1 << PLACE));
+        lay.frame();
+        assert_eq!(
+            lay.rect(child),
+            [right / scale, 0.0, logical, logical],
+            "right at {scale}"
+        );
+    }
+}
+
 /// Padding commits its child inside the insets and is the child plus the
 /// insets; the child sits at the top left inset.
 #[test]
