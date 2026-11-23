@@ -238,6 +238,8 @@ impl Changes {
         let inner = &*self.inner;
         let bit = 1 << (id.0 % 64);
         let previous = inner.words[id.index() / 64].fetch_or(bit, Ordering::AcqRel);
+        // The swap's acquire half reads `uncover`'s release: a waker that
+        // reads a cover flag then sees it cleared.
         if previous & bit == 0 && !inner.summary.swap(true, Ordering::AcqRel) {
             (inner.wake)();
         }
@@ -321,17 +323,18 @@ impl Changes {
         self.inner.words.len() * 64
     }
 
-    /// Order a flag the window stored before this call against every
-    /// writer's first mark: a read-modify-write of the summary that changes
-    /// nothing. A first mark after it in the summary's order sees the flag
-    /// in its waker; one before it set the summary, which the window's
-    /// next drain then reads even through its one-load check
-    /// ([`Self::is_changed`]). Without it the drain's load and the
+    /// Clear `cover`, the flag a waker reads to stay quiet while its
+    /// window is covered, and order the clear against every writer's first
+    /// mark with a read-modify-write of the summary that changes nothing.
+    /// A first mark after it in the summary's order acquires it and sees
+    /// the flag clear in its waker; one before it set the summary, which
+    /// the window's next drain then reads even through its one-load check
+    /// ([`Self::is_changed`]). With a plain store the drain's load and the
     /// waker's load may both miss the other side's store, and the summary
     /// stays set with no wake. kui-app calls it when a covered window is
-    /// exposed, after clearing the flag its waker reads; not a frame-path
-    /// call.
-    pub fn barrier(&self) {
+    /// exposed; not a frame-path call.
+    pub fn uncover(&self, cover: &AtomicBool) {
+        cover.store(false, Ordering::Relaxed);
         self.inner.summary.fetch_or(false, Ordering::AcqRel);
     }
 

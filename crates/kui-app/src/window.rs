@@ -367,7 +367,7 @@ impl CoreWindow {
         // cover may wake for nothing, or skip a `FEED` for data the cover's
         // ingest takes: that ingest follows the store and takes each
         // feed's lock, so every write after it sees the cover. Exposure
-        // follows its store with `Changes::barrier`, so a write that races
+        // clears the flag through `Changes::uncover`, so a write that races
         // it and still sees the cover set the summary before the exposure
         // frame's drain, which takes it (`set_occluded`).
         let mut phases = Phases::with_feed(
@@ -438,14 +438,17 @@ impl CoreWindow {
     }
 
     /// Covered or not, for the dispatch and for the wakers. Exposure
-    /// orders the store against the writers' first marks
-    /// ([`Changes::barrier`]): a write that still sees the cover set the
-    /// summary first, and the exposure frame's drain reads it.
+    /// clears the wakers' flag ordered against the writers' first marks
+    /// ([`Changes::uncover`], loom's exposure model): a write that still
+    /// sees the cover set the summary first, and the exposure frame's
+    /// drain reads it. Covering needs no order: a write that misses it
+    /// wakes the window once for nothing.
     fn set_occluded(&mut self, occluded: bool) {
         self.occluded = occluded;
-        self.cover.covered.store(occluded, Ordering::Relaxed);
-        if !occluded {
-            self.phases.changes().barrier();
+        if occluded {
+            self.cover.covered.store(true, Ordering::Relaxed);
+        } else {
+            self.phases.changes().uncover(&self.cover.covered);
         }
     }
 

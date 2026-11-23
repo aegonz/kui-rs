@@ -1,8 +1,8 @@
 //! loom models of the hand-offs between a writer thread and the UI thread:
 //! the sequence lock of [`Latest`], the claims and recycled slots of
 //! [`Shared`] and its store's compare, the drain's capture into a window's
-//! cell rows, the window's changed bits ([`Changes`]) and their exposure
-//! barrier against a waker's cover flag, the inbox (its
+//! cell rows, the window's changed bits ([`Changes`]) and the exposure
+//! that clears a waker's cover flag (`Changes::uncover`), the inbox (its
 //! merge at every push, and the waker a full non-blocking push leaves),
 //! the latest map, and a later window's subscription
 //! to a cell made for several (the pairing per cell shape, and the
@@ -398,8 +398,8 @@ fn changes_never_lose_a_mark_or_its_wake_ui_first() {
 
 /// A covered window exposed while a writer's first mark lands. The
 /// window's waker reads a cover flag (kui-app's) and wakes only when it
-/// is clear. The UI thread clears the flag, orders it with
-/// `Changes::barrier`, then drains as its frame does: the one-load check
+/// is clear. The UI thread clears the flag through `Changes::uncover`,
+/// as kui-app's exposure does, then drains as its frame does: the one-load check
 /// first (`Rows::take`). The drain takes the mark, or the writer's waker
 /// saw the window visible and woke it; never neither, which would leave
 /// the summary set with no wake and every later write silent. Run from
@@ -420,8 +420,7 @@ fn exposure_model(writer_first: bool) {
         let expose = {
             let changes = changes.clone();
             move || {
-                covered.store(false, loom::sync::atomic::Ordering::Relaxed);
-                changes.barrier();
+                changes.uncover(&covered);
                 changes.is_changed() && changes.take(|_| {})
             }
         };
