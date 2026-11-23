@@ -11,6 +11,11 @@
 //!   plain data and the text engine ([`CORE_ALLOWED`]). Only a
 //!   dev-dependency turns on `kui-core`'s `mutants` feature, so no build
 //!   that ships can carry a planted bug.
+//! - **The facade** (F-212): `kui` depends on exactly the KUI crates it
+//!   joins and on nothing else ([`FACADE_DIRECT`]); `kui-reference`'s one
+//!   KUI dependency, normal and dev alike, is `kui`, and no other crate
+//!   depends on `kui` (M1 exit 1). Neither the core nor the host reaches
+//!   either.
 //! - **The leaf crates** (ADR-049 decision 1): `kui-types`, `kui-records`
 //!   and `kui-text` are shared by the core, the renderer and the host, so
 //!   none reaches a GPU, window or objc2 crate ([`gpu_or_window`]), and each
@@ -43,7 +48,8 @@ use std::sync::OnceLock;
 
 use serde_json::Value;
 
-/// Crates the core must never reach: the window, the GPU, AppKit and the host.
+/// Crates the core must never reach: the window, the GPU, AppKit, the host
+/// and the crates above the core.
 const CORE_FORBIDDEN: &[&str] = &[
     "kui-host",
     "kui-render",
@@ -56,6 +62,8 @@ const CORE_FORBIDDEN: &[&str] = &[
     "objc2-quartz-core",
     "objc2-metal",
     "kui-app",
+    "kui",
+    "kui-reference",
 ];
 
 /// The KUI crates `kui-core`'s closure may reach: the plain data and the
@@ -63,8 +71,18 @@ const CORE_FORBIDDEN: &[&str] = &[
 /// is a review of the core line.
 const CORE_ALLOWED: &[&str] = &["kui-records", "kui-text", "kui-types"];
 
-/// Crates the host must never reach: the core.
-const HOST_FORBIDDEN: &[&str] = &["kui-core", "kui-app"];
+/// Crates the host must never reach: the core and the crates above it.
+const HOST_FORBIDDEN: &[&str] = &["kui-core", "kui-app", "kui", "kui-reference"];
+
+/// The facade's direct normal dependencies: exactly these, all KUI crates,
+/// since it only re-exports them. kui-widgets joins with W1a.
+const FACADE_DIRECT: &[&str] = &[
+    "kui-app",
+    "kui-core",
+    "kui-records",
+    "kui-text",
+    "kui-types",
+];
 
 /// Each leaf crate and the KUI crates its closure may reach.
 const LEAVES: &[(&str, &[&str])] = &[
@@ -275,6 +293,61 @@ fn the_core_reaches_only_its_listed_kui_crates() {
 #[test]
 fn the_host_reaches_no_core_crate() {
     assert_reaches_none(graph(), "kui-host", HOST_FORBIDDEN);
+}
+
+/// The control: the facade reaches the host and the renderer through
+/// kui-app, as kui-app does, so a walk that stopped short fails here.
+#[test]
+fn the_facade_depends_on_exactly_the_crates_it_joins() {
+    let graph = graph();
+    let listed: BTreeSet<String> = FACADE_DIRECT.iter().map(|&n| n.to_owned()).collect();
+    assert_eq!(
+        direct(graph, "kui"),
+        listed,
+        "kui's normal dependencies changed; the facade only re-exports the crates it joins"
+    );
+    let names = reached(graph, "kui");
+    assert!(
+        names.contains("kui-host") && names.contains("kui-render"),
+        "{names:?}"
+    );
+}
+
+/// kui-reference's KUI dependencies by kind, read from the manifests (the
+/// graph follows normal edges only), and every other crate that names
+/// `kui`. The control: the normal and the dev row must each find `kui`.
+#[test]
+fn the_reference_app_depends_on_kui_alone_and_nothing_else_on_kui() {
+    let graph = graph();
+    let mut reference: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut others = Vec::new();
+    for package in metadata()["packages"].as_array().expect("packages") {
+        let name = package["name"].as_str().expect("name");
+        for dep in package["dependencies"].as_array().expect("dependencies") {
+            let dep_name = dep["name"].as_str().expect("dependency name");
+            let kind = dep["kind"].as_str().unwrap_or("normal");
+            if name == "kui-reference" {
+                if graph.members.contains_key(dep_name) {
+                    reference
+                        .entry(kind.to_owned())
+                        .or_default()
+                        .insert(dep_name.to_owned());
+                }
+            } else if dep_name == "kui" {
+                others.push(format!("{name} ({kind})"));
+            }
+        }
+    }
+    let kui = BTreeSet::from(["kui".to_owned()]);
+    let alone = BTreeMap::from([("dev".to_owned(), kui.clone()), ("normal".to_owned(), kui)]);
+    assert_eq!(
+        reference, alone,
+        "kui-reference's KUI dependencies by kind: `kui` alone, normal and dev (M1 exit 1)"
+    );
+    assert!(
+        others.is_empty(),
+        "only kui-reference depends on the facade: {others:?}"
+    );
 }
 
 /// The gate's own control: the host does reach winit, so a walk that found

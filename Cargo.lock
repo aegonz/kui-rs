@@ -1166,6 +1166,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
+name = "kui"
+version = "0.32.1"
+dependencies = [
+ "kui-app",
+ "kui-core",
+ "kui-records",
+ "kui-text",
+ "kui-types",
+]
+
+[[package]]
 name = "kui-app"
 version = "0.32.1"
 dependencies = [
@@ -1277,6 +1288,13 @@ dependencies = [
  "bytemuck",
  "kui-types",
  "naga",
+]
+
+[[package]]
+name = "kui-reference"
+version = "0.32.1"
+dependencies = [
+ "kui",
 ]
 
 [[package]]
