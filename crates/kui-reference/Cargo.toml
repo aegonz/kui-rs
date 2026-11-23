@@ -1,0 +1,23 @@
+[package]
+name = "kui-reference"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "KUI's reference app: what an app built on the `kui` crate alone looks like"
+license.workspace = true
+repository.workspace = true
+keywords = ["gui", "kui"]
+categories = ["gui"]
+publish = false
+
+[lints]
+workspace = true
+
+# `kui` is its one KUI dependency, normal and dev (M1 exit 1, kui-core's
+# `tests/dependency_gate.rs`).
+[dependencies]
+kui.workspace = true
+
+[dev-dependencies]
+# The tests run kui-app's harness through `kui::testing`.
+kui = { workspace = true, features = ["testing"] }

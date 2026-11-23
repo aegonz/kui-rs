@@ -1,0 +1,27 @@
+[package]
+name = "kui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "KUI for apps: one crate to import, with a curated prelude, the body-authoring surface and the crates it joins"
+license.workspace = true
+repository.workspace = true
+keywords = ["gui", "kui"]
+categories = ["gui"]
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# kui-app's headless harness, as `kui::testing`.
+testing = ["kui-app/testing"]
+
+# Exactly these KUI crates (kui-core's `tests/dependency_gate.rs`); the
+# widgets join with W1a.
+[dependencies]
+kui-app.workspace = true
+kui-core.workspace = true
+kui-records.workspace = true
+kui-text.workspace = true
+kui-types.workspace = true
