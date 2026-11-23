@@ -171,7 +171,9 @@ fn render(scaler: &mut Scaler<'_>, key: &CacheKey, out: &mut RasterImage) -> boo
 /// weight axis is given no coordinates, where cosmic-text leaves those
 /// the context's last face had (swash keeps them for a builder that
 /// sets none): a static face's hinting cache key stays the same, and a
-/// variable face's other axes take no stale weight.
+/// variable face's other axes take no stale weight. No test shows the
+/// difference in pixels: that needs a variable face with no weight axis,
+/// which neither the bundled faces nor the host's curated ones are.
 fn scaler_for<'a>(
     context: &'a mut ScaleContext,
     font: &'a RasterFont,

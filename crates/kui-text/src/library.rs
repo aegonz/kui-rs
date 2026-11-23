@@ -178,6 +178,11 @@ impl FontLibrary {
     /// It clones the database and builds a font system, which takes
     /// milliseconds for a full host library: build it on the thread that
     /// rasters, never on a frame thread.
+    ///
+    /// Faces built after a [`Self::load_font`] also raster the keys of
+    /// the tags before it, whose faces keep their indices, so a raster
+    /// thread may swap to them before every engine is rebuilt; faces built
+    /// before raster their own tag's keys only.
     #[must_use]
     pub fn raster_faces(&self) -> RasterFaces {
         RasterFaces::new(self.font_system(), Arc::clone(&self.faces), self.tag)
