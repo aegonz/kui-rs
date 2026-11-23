@@ -412,8 +412,26 @@ pub enum Event<'a> {
     /// without its up: the OS took the pointer, the window lost key focus,
     /// or the press's target unmounted. The up that follows is swallowed.
     Cancel,
-    /// The node took key focus: keys come to it first.
-    FocusGained,
+    /// The node took key focus: keys come to it first. `by` is what moved
+    /// it there:
+    /// - Tab moves it by [`FocusCause::Keyboard`], and a down (on the node
+    ///   or below it) by [`FocusCause::Pointer`];
+    /// - a handler's [`crate::phase::EventCx::focus`] takes the cause of
+    ///   the input it is handling: a key's is `Keyboard`, a pointer event's
+    ///   (a move, a button, a wheel, a click, a drag's start, a long press,
+    ///   an enter or a leave) is `Pointer`, and a cancel's is
+    ///   [`FocusCause::Program`];
+    /// - a lease's ask ([`crate::phase::Lease::focus`], from a handler or
+    ///   outside one) and the fallback when the focused node unmounts are
+    ///   `Program`.
+    ///
+    /// The rule matches CSS's `:focus-visible`: a focus ring for
+    /// `Keyboard`, none for `Pointer`, and for `Program` CSS's own rule (a
+    /// ring when the last input was a key).
+    FocusGained {
+        /// What moved the focus.
+        by: FocusCause,
+    },
     /// The node lost key focus.
     FocusLost,
     /// A key went down or up.
@@ -481,6 +499,38 @@ impl Event<'_> {
                 at: at - origin,
             },
             other => other,
+        }
+    }
+}
+
+/// What moved the key focus ([`Event::FocusGained`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FocusCause {
+    /// A key: Tab, or a key's handler.
+    Keyboard,
+    /// The pointer: a down, or a pointer event's handler.
+    Pointer,
+    /// The program: a lease's ask, the fallback when the focused node
+    /// unmounts, or a cancel's handler.
+    Program,
+}
+
+impl Event<'_> {
+    /// The cause a handler of this event gives the focus it takes
+    /// ([`crate::phase::EventCx::focus`]).
+    pub(crate) const fn cause(&self) -> FocusCause {
+        match self {
+            Self::Key { .. } => FocusCause::Keyboard,
+            Self::Move { .. }
+            | Self::Down { .. }
+            | Self::Up { .. }
+            | Self::Wheel { .. }
+            | Self::Click { .. }
+            | Self::DragStart { .. }
+            | Self::LongPress { .. }
+            | Self::Enter
+            | Self::Leave => FocusCause::Pointer,
+            Self::Cancel | Self::FocusGained { .. } | Self::FocusLost => FocusCause::Program,
         }
     }
 }

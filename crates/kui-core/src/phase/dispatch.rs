@@ -160,8 +160,8 @@ use super::hit::{Cursor, STACK};
 use super::measure::rect_size;
 use super::{Lease, Marks, Phases, StateId, Tree};
 use crate::input::{
-    Button, CursorIcon, Event, Handled, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp,
-    WheelPhase,
+    Button, CursorIcon, Event, FocusCause, Handled, Input, Key, Modifiers, NamedKey, Pending,
+    Point, Stamp, WheelPhase,
 };
 use crate::layout::Size;
 use crate::node::{NodeFlags, NodeId, NodeTable};
@@ -270,8 +270,9 @@ struct Outcome {
 enum Asked {
     /// None waits.
     No,
-    /// The focus to this node, if it is `FOCUSABLE` when the ask lands.
-    To(NodeId),
+    /// The focus to this node, if it is `FOCUSABLE` when the ask lands,
+    /// by this cause.
+    To(NodeId, FocusCause),
     /// No node focused.
     Clear,
 }
@@ -535,11 +536,80 @@ impl<'a> EventCx<'a> {
     /// [`Event::FocusGained`] to this one. Only a
     /// [`NodeFlags::FOCUSABLE`] node takes it, and a focus event's handler
     /// cannot, nor through its lease (so two nodes cannot pass it back and
-    /// forth). It wins over a [`Lease::focus`] in the same handler.
+    /// forth). It wins over a [`Lease::focus`] in the same handler. The
+    /// focus takes this input's cause ([`Event::FocusGained`]).
     pub const fn focus(&mut self) {
         if !self.moving_focus {
             self.focus = true;
         }
+    }
+}
+
+/// What the cursor query reads ([`super::Body::cursor`]): the node's size,
+/// the pointer in its own coordinates, and its props.
+#[derive(Clone, Copy)]
+pub struct CursorCx<'a> {
+    size: Size,
+    local: Point,
+    props: Option<&'a dyn Any>,
+}
+
+impl<'a> CursorCx<'a> {
+    /// A query of a node `size` big, at `local`, with no props.
+    pub(crate) const fn new(size: Size, local: Point) -> Self {
+        Self {
+            size,
+            local,
+            props: None,
+        }
+    }
+
+    /// This query with a keyed child's props.
+    pub(crate) fn with_props<'b>(&self, props: &'b dyn Any) -> CursorCx<'b> {
+        CursorCx {
+            size: self.size,
+            local: self.local,
+            props: Some(props),
+        }
+    }
+
+    /// The node's size, as last laid out.
+    pub const fn size(&self) -> Size {
+        self.size
+    }
+
+    /// The pointer, in the node's own coordinates.
+    pub const fn local(&self) -> Point {
+        self.local
+    }
+
+    /// The node's props: what its parent's reconcile bound it to
+    /// ([`super::Kids::child`]); `None` for a node a reconcile did not
+    /// make. The read records nothing: a rebind of a `CURSOR` node to
+    /// unequal props asks for the cursor again at the next hover re-test,
+    /// whatever the query read.
+    ///
+    /// # Panics
+    ///
+    /// When the props are not a `P`.
+    pub fn props<P: 'static>(&self) -> Option<&'a P> {
+        let props = self.props?;
+        Some(props.downcast_ref().unwrap_or_else(|| {
+            panic!(
+                "the cursor query read the props as {}, which they are not",
+                std::any::type_name::<P>()
+            )
+        }))
+    }
+}
+
+impl std::fmt::Debug for CursorCx<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CursorCx")
+            .field("size", &self.size)
+            .field("local", &self.local)
+            .field("props", &self.props.is_some())
+            .finish()
     }
 }
 
@@ -695,7 +765,12 @@ impl Phases {
         }
         self.input.kept = self.number;
         self.input.restructures = self.tree.restructures;
+        let rebound = std::mem::take(&mut self.tree.cursor_rebound);
         if !restructured && self.layout.moved.is_empty() && self.layout.resized.is_empty() {
+            if rebound {
+                // The chain stands: only its answers may have changed.
+                self.ask_cursor();
+            }
             return;
         }
         let stamp = Stamp::at(now);
@@ -776,18 +851,19 @@ impl Phases {
     /// `FOCUSABLE` (else nothing changes), or to none.
     fn take_asked(&mut self, stamp: Stamp, now: Instant) {
         match std::mem::replace(&mut self.input.asked, Asked::No) {
-            Asked::To(node) if has(&self.tree.table, node, NodeFlags::FOCUSABLE) => {
-                self.set_focus(Some(node), stamp, now);
+            Asked::To(node, by) if has(&self.tree.table, node, NodeFlags::FOCUSABLE) => {
+                self.set_focus(Some(node), by, stamp, now);
             }
-            Asked::Clear => self.set_focus(None, stamp, now),
+            Asked::Clear => self.set_focus(None, FocusCause::Program, stamp, now),
             _ => {}
         }
     }
 
-    /// Ask for the focus to move to `to`, or to none ([`super::Lease::focus`]).
+    /// Ask for the focus to move to `to`, or to none ([`super::Lease::focus`]):
+    /// the program's ask, from a handler or outside one.
     pub(super) const fn ask_focus(&mut self, to: Option<NodeId>) {
         self.input.asked = match to {
-            Some(node) => Asked::To(node),
+            Some(node) => Asked::To(node, FocusCause::Program),
             None => Asked::Clear,
         };
         self.input.armed = true;
@@ -1040,7 +1116,7 @@ impl Phases {
                 .skip(1)
                 .map(|hop| hop.node)
                 .find(|&node| has(table, node, NodeFlags::FOCUSABLE));
-            self.set_focus(to, stamp, now);
+            self.set_focus(to, FocusCause::Program, stamp, now);
         }
     }
 
@@ -1052,7 +1128,7 @@ impl Phases {
             .ancestors(target)
             .find(|&node| has(table, node, NodeFlags::FOCUSABLE));
         if to.is_some() {
-            self.set_focus(to, stamp, now);
+            self.set_focus(to, FocusCause::Pointer, stamp, now);
         }
     }
 
@@ -1286,8 +1362,8 @@ impl Phases {
     }
 
     /// Move the focus to `to`: `FocusLost` to the node that had it, then
-    /// `FocusGained` to `to`.
-    fn set_focus(&mut self, to: Option<NodeId>, stamp: Stamp, now: Instant) {
+    /// `FocusGained` to `to`, moved `by`.
+    fn set_focus(&mut self, to: Option<NodeId>, by: FocusCause, stamp: Stamp, now: Instant) {
         let from = self.input.focus;
         if from == to {
             return;
@@ -1308,7 +1384,7 @@ impl Phases {
             // path, and the fallback at the next check.
             self.fill_focus_path(node);
             if let Some(&hop) = self.input.focus_path.first() {
-                self.deliver(hop, &Event::FocusGained, stamp, now, false);
+                self.deliver(hop, &Event::FocusGained { by }, stamp, now, false);
             }
         }
         self.input.asked = asked;
@@ -1377,7 +1453,8 @@ impl Phases {
         }
         let index = hop.node.index() as usize;
         let body = self.tree.bodies[index].as_ref()?;
-        body.cursor(rect_size(&self.tree.rects[index]), at - hop.origin)
+        let cx = CursorCx::new(rect_size(&self.tree.rects[index]), at - hop.origin);
+        body.cursor(&cx)
     }
 
     /// `Leave` to the whole chain, deepest first, and empty it.
@@ -1471,7 +1548,7 @@ impl Phases {
             after.or(first)
         };
         if to.is_some() {
-            self.set_focus(to, stamp, now);
+            self.set_focus(to, FocusCause::Keyboard, stamp, now);
         }
     }
 
@@ -1621,13 +1698,13 @@ impl Phases {
             now,
             down,
             ask: Ask::Nothing,
-            moving_focus: matches!(event, Event::FocusGained | Event::FocusLost),
+            moving_focus: matches!(event, Event::FocusGained { .. } | Event::FocusLost),
             focus: false,
         };
         let handled = body.event(&mut cx, &event);
         let ask = cx.ask;
         if cx.focus && has(&self.tree.table, hop.node, NodeFlags::FOCUSABLE) {
-            self.input.asked = Asked::To(hop.node);
+            self.input.asked = Asked::To(hop.node, event.cause());
             self.input.armed = true;
         }
         if self.tree.table.contains(hop.node) {

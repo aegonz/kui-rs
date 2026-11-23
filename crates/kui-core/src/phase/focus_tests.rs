@@ -1,11 +1,11 @@
 //! Focus and keys: a down's focus, the focus events' order, keys up the
 //! focus path and past a tooltip root, Tab's one lap within a root, the
-//! fallback when the focused node unmounts, and a handler's
-//! [`EventCx::focus`].
+//! fallback when the focused node unmounts, a handler's
+//! [`EventCx::focus`], and the cause each `FocusGained` names.
 
 use super::dispatch_tests::{As, HANDLES, PLAIN, Pad, TAKES, Win, down, mv, stamp, up};
 use super::*;
-use crate::input::{Input, Key, Modifiers, NamedKey, Text};
+use crate::input::{Input, Key, Modifiers, NamedKey, Point, Text, WheelPhase};
 
 const FOCUSABLE: NodeFlags = NodeFlags::FOCUSABLE;
 const KEYS: NodeFlags = NodeFlags::KEYS;
@@ -76,7 +76,7 @@ fn a_down_focuses_the_deepest_focusable_ancestor_first() {
         [
             "field enter",
             "label enter",
-            "field gained @200 110",
+            "field gained Pointer @200 110",
             "label down 5 5",
             "field down 10 10"
         ]
@@ -90,7 +90,7 @@ fn a_down_focuses_the_deepest_focusable_ancestor_first() {
             "field leave",
             "button enter",
             "field lost @200 110",
-            "card gained @100 100",
+            "card gained Pointer @100 100",
             "button down 10 10"
         ]
     );
@@ -176,7 +176,7 @@ fn tab_makes_one_lap_in_tree_order_within_the_focus_root() {
         [
             r#"d key Named(Tab) "" @500 0"#,
             "d lost @500 0",
-            "a gained @0 0"
+            "a gained Keyboard @0 0"
         ],
         "it wraps"
     );
@@ -220,14 +220,23 @@ fn with_no_focus_tab_starts_in_the_last_root_with_keys() {
     w.add(modal, "m1", [0.0, 600.0, 50.0, 50.0], field());
     w.add_root("tip", PLAIN);
     w.frame();
-    assert_eq!(press(&mut w, TAB, Modifiers::NONE), ["a gained @0 0"]);
+    assert_eq!(
+        press(&mut w, TAB, Modifiers::NONE),
+        ["a gained Keyboard @0 0"]
+    );
     w.phases.lease().unmount(a).unwrap();
-    assert_eq!(press(&mut w, TAB, Modifiers::SHIFT), ["b gained @100 0"]);
+    assert_eq!(
+        press(&mut w, TAB, Modifiers::SHIFT),
+        ["b gained Keyboard @100 0"]
+    );
     w.phases.lease().set_flags(modal, KEYS).unwrap();
     w.phases.lease().unmount(b).unwrap();
     assert_eq!(
         press(&mut w, TAB, Modifiers::NONE),
-        [r#"modal key Named(Tab) "" @0 0"#, "m1 gained @0 600"]
+        [
+            r#"modal key Named(Tab) "" @0 0"#,
+            "m1 gained Keyboard @0 600"
+        ]
     );
 }
 
@@ -263,7 +272,7 @@ fn an_unmounted_focus_falls_to_the_deepest_live_focusable_on_its_path() {
     assert!(w.take().is_empty(), "it waits for the frame");
     w.frame();
     w.phases.rehover(w.now);
-    assert_eq!(w.take(), ["card gained @100 100"]);
+    assert_eq!(w.take(), ["card gained Program @100 100"]);
     assert_eq!(w.phases.focused(), Some(card));
     w.phases.lease().unmount(outer).unwrap();
     assert!(press(&mut w, Key::Character('x'), Modifiers::NONE).is_empty());
@@ -304,21 +313,22 @@ fn a_handler_takes_the_focus_for_its_focusable_node() {
             r#"list key Character('x') "x" @0 0"#,
             r#"root key Character('x') "x" @0 0"#,
             "item lost @0 0",
-            "list gained @0 0"
+            "list gained Keyboard @0 0"
         ]
     );
     assert_eq!(w.phases.focused(), Some(list));
     let log = w.send(&[down(10.0, 10.0)]);
     assert_eq!(
         [Win::only(&log, "lost"), Win::only(&log, "gained")].concat(),
-        ["list lost @0 0", "item gained @0 0"]
+        ["list lost @0 0", "item gained Pointer @0 0"]
     );
     assert_eq!(w.phases.focused(), Some(item));
 }
 
 /// A focus asked in an `Enter` handler, on a move with no press, is taken
-/// at that input's end; so is one asked in a `Cancel` handler when the
-/// next input finds the press's target gone.
+/// at that input's end, by the pointer; so is one asked in a `Cancel`
+/// handler when the next input finds the press's target gone, by the
+/// program.
 #[test]
 fn a_focus_asked_on_enter_or_on_cancel_is_taken() {
     let mut w = Win::new();
@@ -328,8 +338,9 @@ fn a_focus_asked_on_enter_or_on_cancel_is_taken() {
     let row = w.add(list, "row", [0.0, 0.0, 300.0, 50.0], TAKES);
     w.frame();
     w.phases.lease().body_mut::<Pad>(entry).unwrap().asks_on = "enter";
-    w.send(&[mv(10.0, 10.0)]);
+    let log = w.send(&[mv(10.0, 10.0)]);
     assert_eq!(w.phases.focused(), Some(entry), "asked on its enter");
+    assert_eq!(Win::only(&log, "gained"), ["entry gained Pointer @0 0"]);
     // The list handles the press on its row, nothing focusable under it.
     w.send(&[down(210.0, 10.0)]);
     assert_eq!(w.phases.focused(), Some(entry));
@@ -342,6 +353,7 @@ fn a_focus_asked_on_enter_or_on_cancel_is_taken() {
     let log = w.send(&[mv(220.0, 20.0)]);
     assert!(log.contains(&"list cancel".to_owned()), "{log:?}");
     assert_eq!(w.phases.focused(), Some(list), "asked on its cancel");
+    assert_eq!(Win::only(&log, "gained"), ["list gained Program @200 0"]);
 }
 
 /// A lease moves the focus outside any handler: at the next hover re-test,
@@ -367,7 +379,7 @@ fn a_lease_moves_the_focus_and_clears_it() {
         Some(fb),
         "at a re-test with nothing new"
     );
-    assert_eq!(w.take(), ["fa lost @0 0", "fb gained @0 40"]);
+    assert_eq!(w.take(), ["fa lost @0 0", "fb gained Program @0 40"]);
     w.phases.lease().focus(None);
     assert_eq!(
         w.send(&[]),
@@ -415,8 +427,36 @@ fn a_lease_focus_gives_a_modal_root_the_keys() {
     w.phases.rehover(w.now);
     w.phases.lease().body_mut::<Pad>(root).unwrap().leases_focus = ("key", Some(search));
     w.take();
-    press(&mut w, x, Modifiers::NONE);
+    let log = press(&mut w, x, Modifiers::NONE);
     assert_eq!(w.phases.focused(), Some(search), "the root's hotkey");
+    assert_eq!(
+        Win::only(&log, "gained"),
+        ["search gained Program @0 0"],
+        "a lease's ask is the program's, in a key's handler too"
+    );
+}
+
+/// A wheel's handler takes the focus by the pointer, as an `Enter`'s does
+/// (a key's handler takes it by the keyboard: see
+/// `a_handler_takes_the_focus_for_its_focusable_node`).
+#[test]
+fn a_wheels_handler_takes_the_focus_by_the_pointer() {
+    let mut w = Win::new();
+    let root = w.root();
+    let pane = w.add(root, "pane", [0.0, 0.0, 100.0, 100.0], field());
+    w.frame();
+    w.phases.lease().body_mut::<Pad>(pane).unwrap().asks_on = "wheel";
+    w.send(&[mv(10.0, 10.0)]);
+    let wheel = Input::Wheel {
+        delta: Point::new(0.0, 40.0),
+        phase: WheelPhase::None,
+        stamp: stamp(),
+    };
+    assert_eq!(
+        Win::only(&w.send(&[wheel]), "gained"),
+        ["pane gained Pointer @0 0"]
+    );
+    assert_eq!(w.phases.focused(), Some(pane));
 }
 
 /// A focus event's handler cannot move the focus through its lease either,
@@ -490,7 +530,7 @@ fn a_lease_ask_for_a_gone_node_and_one_from_a_stale_focus() {
     assert_eq!(w.phases.focused(), Some(fa));
     w.phases.lease().unmount(fa).unwrap();
     w.phases.lease().focus(Some(fc));
-    assert_eq!(w.send(&[]), ["fc gained @0 80"]);
+    assert_eq!(w.send(&[]), ["fc gained Program @0 80"]);
     assert_eq!(w.phases.focused(), Some(fc));
 }
 

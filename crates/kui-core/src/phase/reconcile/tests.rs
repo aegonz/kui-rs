@@ -10,7 +10,7 @@ use super::super::lane::Lane;
 use super::super::*;
 use super::AlwaysRebuild;
 use crate::cells::Local;
-use crate::input::{Button, Input, Key, Modifiers, NamedKey, Pending, Stamp, Text};
+use crate::input::{Button, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp, Text};
 use crate::node::RecordReserve;
 
 /// A child of the list: key, props, and what it does ([`Does`]).
@@ -763,26 +763,28 @@ fn bodies_are_seen_through() {
 }
 
 /// A reconcile's child answers the cursor query with its own body's
-/// answer, at the same size and point.
+/// answer, at the same size and point, and with its props; a plain
+/// node's query has none.
 #[test]
 fn the_cursor_is_seen_through() {
     struct Edge;
     impl Body for Edge {
-        fn cursor(&self, size: Size, local: Point) -> Option<CursorIcon> {
-            (local.x >= size.width - 4.0).then_some(CursorIcon::ColResize)
+        fn cursor(&self, cx: &CursorCx<'_>) -> Option<CursorIcon> {
+            let near = cx.local().x >= cx.size().width - 4.0;
+            near.then(|| cx.props::<CursorIcon>().copied())?
         }
     }
     let bound = super::Bound {
         body: Edge,
-        props: 0_u64,
+        props: CursorIcon::ColResize,
         mask: Cell::new(0),
     };
     let size = Size::new(100.0, 20.0);
-    assert_eq!(
-        bound.cursor(size, Point::new(98.0, 5.0)),
-        Some(CursorIcon::ColResize)
-    );
-    assert_eq!(bound.cursor(size, Point::new(10.0, 5.0)), None);
+    let at = |x| CursorCx::new(size, Point::new(x, 5.0));
+    assert_eq!(bound.cursor(&at(98.0)), Some(CursorIcon::ColResize));
+    assert_eq!(bound.cursor(&at(10.0)), None);
+    assert_eq!(Edge.cursor(&at(98.0)), None, "a plain node has no props");
+    assert_eq!(bound.mask.get(), 0, "the read joins no lane");
 }
 
 /// A key named twice mounts a new child the second time, before an index
@@ -1640,7 +1642,8 @@ struct Tap {
     st: Option<StateId<Items>>,
     does: u16,
     /// Each event: its kind and the props read as a `u64` ("-" for
-    /// none), marked "u32!" if a `u32` read found any.
+    /// none), marked "u32!" if a `u32` read found any, and a gained
+    /// focus's cause.
     log: Vec<String>,
     /// Each down's context: node, origin, size, stamps and clock sample.
     downs: Vec<(NodeId, Point, Size, Stamp, Instant)>,
@@ -1673,7 +1676,7 @@ impl Body for Tap {
             Event::Move { .. } => "move",
             Event::Click { .. } => "click",
             Event::Key { .. } => "key",
-            Event::FocusGained => "gained",
+            Event::FocusGained { .. } => "gained",
             Event::FocusLost => "lost",
             _ => "other",
         };
@@ -1683,7 +1686,11 @@ impl Body for Tap {
             ""
         };
         let shown = props.map_or_else(|| "-".to_owned(), u64::to_string);
-        self.log.push(format!("{kind} {shown}{wrong}"));
+        let cause = match event {
+            Event::FocusGained { by, .. } => format!(" by {by:?}"),
+            _ => String::new(),
+        };
+        self.log.push(format!("{kind} {shown}{wrong}{cause}"));
         if self.passes {
             return Handled::No;
         }
@@ -1705,7 +1712,7 @@ impl Body for Tap {
                 cx.focus();
             }
             // A focus event's handler cannot take the focus.
-            Event::FocusGained | Event::FocusLost => cx.focus(),
+            Event::FocusGained { .. } | Event::FocusLost => cx.focus(),
             _ => {}
         }
         assert!(props.is_some(), "a reconcile made it");
@@ -1936,7 +1943,7 @@ fn a_reconciled_handlers_asks_come_back() {
         "the move's handler took it"
     );
     assert_eq!(w.seen(ids[0], &["lost"]), ["lost 7"]);
-    assert_eq!(w.seen(ids[1], &["gained"]), ["gained 9"]);
+    assert_eq!(w.seen(ids[1], &["gained"]), ["gained 9 by Pointer"]);
 }
 
 /// An event a reconcile's grandchild leaves bubbles to its bound parent,
