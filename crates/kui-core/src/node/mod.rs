@@ -493,6 +493,7 @@ impl NodeTable {
                 record_bytes: 0,
                 runs: 0,
                 glyphs: 0,
+                given_runs: 0,
             },
             largest: RecordReserve::NONE,
             #[cfg(feature = "mutants")]
