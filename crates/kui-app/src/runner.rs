@@ -67,7 +67,7 @@ use kui_host::event::{
     QueueWaker, TrySendError, WindowEvent as HostEvent, WindowEventTx, WindowGeometry,
     create_window_channel,
 };
-use kui_host::graphics::{SurfaceOptions, WindowSurface};
+use kui_host::graphics::{DeviceAccess, SurfaceOptions, WindowSurface};
 use kui_host::window::WindowId as HostWindowId;
 use kui_host::window::WindowPresentation;
 use kui_host::window::display_info::WindowDisplay;
@@ -371,6 +371,17 @@ impl App {
                 .map_err(|error| format!("no window: {error}"))?,
         );
         let scale = window.scale_factor();
+        // The renderer submits and polls through the device's maintain
+        // lock, so the copy onto the drawable is submitted the same way, and
+        // every configure runs under it: another window's submit during a
+        // configure's wait for the device to go idle fails the configure.
+        let (submit_on, configure_on) = (Arc::clone(&self.shared), Arc::clone(&self.shared));
+        let access = DeviceAccess {
+            submit: Box::new(move |commands| {
+                submit_on.submit(commands);
+            }),
+            configure: Box::new(move |surface, config| configure_on.configure(surface, config)),
+        };
         let surface = WindowSurface::new(
             &self.instance,
             &self.adapter,
@@ -382,14 +393,9 @@ impl App {
                 extra_usages: wgpu::TextureUsages::COPY_DST,
                 background: options.background,
             },
+            access,
         )
         .map_err(|error| error.to_string())?;
-        // The renderer submits through the device's maintain lock, so the
-        // copy onto the drawable is submitted the same way.
-        let submit_on = Arc::clone(&self.shared);
-        let surface = surface.with_submit(Box::new(move |commands| {
-            submit_on.submit(commands);
-        }));
         let display = pace_display(&window);
         let wake = WakeSlot::new();
         let (events, events_rx) = create_window_channel(Arc::clone(&wake) as Arc<dyn QueueWaker>);

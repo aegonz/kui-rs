@@ -197,7 +197,9 @@ const WAIT_STEP: Duration = Duration::from_micros(50);
 ///
 /// Every submit and poll on the device goes through [`Self::submit`],
 /// [`Self::poll`] or [`Self::wait`], which hold one device-wide lock (the
-/// maintain lock) across the wgpu call.
+/// maintain lock) across the wgpu call. So does every surface configure
+/// ([`Self::configure`]): a configure waits for the device to go idle, a
+/// poll of its own.
 ///
 /// Why: in wgpu-core 30.0.2, `Device::maintain` (run by every poll and
 /// every submit) reads the fence value before it takes the queue's
@@ -219,10 +221,16 @@ const WAIT_STEP: Duration = Duration::from_micros(50);
 /// lock is never held while blocked: [`Self::wait`] polls with a zero
 /// timeout and sleeps between polls without it.
 ///
+/// A configure holds the lock until the GPU has drained: with several
+/// windows, another window's submit or poll waits that long, and counts the
+/// wait in its own [`LockWaits`]. Configures are rare (a window's opening,
+/// a resize, a display move, a rest's drop and rise, full screen).
+///
 /// Callbacks handed to wgpu (`map_async`, the device-lost callback) run
-/// inside a poll or a submit, so under this lock: they must not submit or
-/// poll, since the lock is not re-entrant. A source gate keeps every
-/// `submit` and `poll` call in this file.
+/// inside a poll, a submit or a configure, so under this lock: they must
+/// not submit, poll or configure, since the lock is not re-entrant. A
+/// source gate keeps every `submit`, `poll` and `configure` call in this
+/// file.
 pub struct DeviceShared {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -384,6 +392,28 @@ impl DeviceShared {
     ) -> Result<wgpu::PollStatus, wgpu::PollError> {
         let _maintain = self.maintain(waits);
         self.device.poll(poll)
+    }
+
+    /// Configure `surface` with `config` on the device, under the device's
+    /// maintain lock. A configure waits for the device to go idle, and
+    /// wgpu-core 30.0.2 fails it (`GpuWaitTimeout`, a wgpu error, which
+    /// panics unless the device has an error handler) when another thread
+    /// submits while it waits (`device/resource.rs`, the surface configure's
+    /// `WaitSucceeded` arm). Under the lock no window submits or polls until
+    /// it returns.
+    pub fn configure(&self, surface: &wgpu::Surface<'_>, config: &wgpu::SurfaceConfiguration) {
+        self.configure_counted(surface, config, &mut LockWaits::default());
+    }
+
+    /// As [`Self::configure`], counting a wait for the lock in `waits`.
+    pub fn configure_counted(
+        &self,
+        surface: &wgpu::Surface<'_>,
+        config: &wgpu::SurfaceConfiguration,
+        waits: &mut LockWaits,
+    ) {
+        let _maintain = self.maintain(waits);
+        surface.configure(&self.device, config);
     }
 
     /// Block until submission `index` is done, at most `bound`: zero-timeout

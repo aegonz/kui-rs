@@ -88,10 +88,51 @@ pub struct DrawablePresented {
     pub discarded: bool,
 }
 
-/// Submits a frame's command buffer. The default submits on the surface's
-/// queue; a renderer that serializes its submits with its own device work
-/// passes its own ([`WindowSurface::with_submit`]).
+/// Submits a frame's command buffer ([`DeviceAccess`]).
 pub type Submit = Box<dyn Fn(wgpu::CommandBuffer) + Send>;
+
+/// Configures the swapchain ([`DeviceAccess`]).
+///
+/// It calls `surface.configure(device, config)`. A configure waits for the
+/// device to go idle, and wgpu-core 30 fails it (`GpuWaitTimeout`, a wgpu
+/// error, which panics by default) when another thread submits to the
+/// device while it waits.
+pub type Configure = Box<dyn Fn(&Surface<'_>, &SurfaceConfiguration) + Send>;
+
+/// How the surface reaches the device: its frames' submits and its
+/// configures.
+///
+/// A renderer whose device other threads submit to and poll
+/// runs both under its device-wide lock (kui-render's `DeviceShared`, whose
+/// lock makes a configure wait out another window's submit, and holds that
+/// submit back until the configure's GPU drain is over).
+pub struct DeviceAccess {
+    /// Submits a frame's command buffer.
+    pub submit: Submit,
+    /// Configures the swapchain: at the surface's making, on a resize, a
+    /// lost or outdated surface and a new drawable count.
+    pub configure: Configure,
+}
+
+impl DeviceAccess {
+    /// Submit on `queue` and configure on `device`, with no lock: for a
+    /// device no other thread submits to or polls.
+    pub fn direct(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let (device, queue) = (device.clone(), queue.clone());
+        Self {
+            submit: Box::new(move |commands| {
+                queue.submit(std::iter::once(commands));
+            }),
+            configure: Box::new(move |surface, config| surface.configure(&device, config)),
+        }
+    }
+}
+
+impl std::fmt::Debug for DeviceAccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceAccess").finish_non_exhaustive()
+    }
+}
 
 /// The swapchain's frame latency when it is made: the layer holds two
 /// drawables. The window's pacer may ask for three
@@ -179,6 +220,7 @@ pub struct WindowSurface {
     device: wgpu::Device,
     queue: wgpu::Queue,
     submit: Submit,
+    configure: Configure,
     gpu_completion: GpuCompletion,
     /// Why presents are refused: the layer did not read display sync on
     /// after the last configure.
@@ -201,6 +243,9 @@ impl WindowSurface {
     /// not read display sync on afterwards is refused
     /// ([`SurfaceError::NotVsynced`]).
     ///
+    /// Every submit and configure goes through `access`, the first
+    /// configure here included.
+    ///
     /// Call it on the main thread, which owns the window's view; the
     /// surface can then move to the window's frame thread.
     pub fn new(
@@ -210,6 +255,7 @@ impl WindowSurface {
         queue: &wgpu::Queue,
         window: Arc<Window>,
         options: SurfaceOptions,
+        access: DeviceAccess,
     ) -> Result<Self, SurfaceError> {
         let size = window.inner_size();
         #[cfg(target_os = "macos")]
@@ -232,6 +278,7 @@ impl WindowSurface {
             queue,
             options,
             (size.width, size.height),
+            access,
             #[cfg(target_os = "macos")]
             (drawable_tap, Some(window)),
         )
@@ -240,6 +287,13 @@ impl WindowSurface {
     /// Configure `surface` (a window's, or a test's bare layer's) and make
     /// the window surface around it. On macOS it takes the layer's drawable
     /// tap and the window it keeps alive (none for a bare layer).
+    #[cfg_attr(
+        target_os = "macos",
+        expect(
+            clippy::too_many_arguments,
+            reason = "the layer's tap and window come only on macOS"
+        )
+    )]
     fn on_surface(
         surface: Surface<'static>,
         adapter: &wgpu::Adapter,
@@ -247,6 +301,7 @@ impl WindowSurface {
         queue: &wgpu::Queue,
         options: SurfaceOptions,
         (width, height): (u32, u32),
+        access: DeviceAccess,
         #[cfg(target_os = "macos")] (drawable_tap, window): (
             Arc<super::metal_layer::DrawableTap>,
             Option<Arc<Window>>,
@@ -284,7 +339,6 @@ impl WindowSurface {
             view_formats: vec![],
             desired_maximum_frame_latency: FRAME_LATENCY,
         };
-        let submit_queue = queue.clone();
         let mut this = Self {
             surface,
             acquired: None,
@@ -301,9 +355,8 @@ impl WindowSurface {
             config,
             device: device.clone(),
             queue: queue.clone(),
-            submit: Box::new(move |commands| {
-                submit_queue.submit(std::iter::once(commands));
-            }),
+            submit: access.submit,
+            configure: access.configure,
             gpu_completion: GpuCompletion::new(queue),
             refused: None,
             pace_wait: PaceWait::new(),
@@ -328,10 +381,11 @@ impl WindowSurface {
     /// present mode, and the read is the window server's own word that
     /// presents wait for the vsync). A layer that does not read it on
     /// refuses every present until a configure that does. Every
-    /// configure goes through here: creation, a resize, a lost or outdated
+    /// configure goes through here, and through the surface's
+    /// [`DeviceAccess::configure`]: creation, a resize, a lost or outdated
     /// surface, a new drawable count.
     fn configure(&mut self) -> Result<(), SurfaceError> {
-        self.surface.configure(&self.device, &self.config);
+        (self.configure)(&self.surface, &self.config);
         #[cfg(target_os = "macos")]
         let checked = vsynced(super::metal_layer::display_sync(&self.surface));
         #[cfg(not(target_os = "macos"))]
@@ -348,13 +402,6 @@ impl WindowSurface {
     /// The refusal the last configure left, if any.
     fn vsync_state(&self) -> Result<(), SurfaceError> {
         self.refused.clone().map_or(Ok(()), Err)
-    }
-
-    /// Submit through `submit` instead of the queue directly.
-    #[must_use]
-    pub fn with_submit(mut self, submit: Submit) -> Self {
-        self.submit = submit;
-        self
     }
 
     /// Resize the swapchain to `width` by `height` device pixels. A zero
@@ -666,6 +713,16 @@ mod tests {
             extra_usages: wgpu::TextureUsages::empty(),
             background: Color::rgb(0, 0, 0),
         };
+        // Every configure goes through the access's configure.
+        let configures = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mut access = DeviceAccess::direct(&device, &queue);
+        let direct = access.configure;
+        let counted = Arc::clone(&configures);
+        access.configure = Box::new(move |surface, config| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            direct(surface, config);
+        });
+        let count = || configures.load(std::sync::atomic::Ordering::Relaxed);
         let mut window = WindowSurface::on_surface(
             surface,
             &adapter,
@@ -673,9 +730,11 @@ mod tests {
             &queue,
             options,
             (64, 64),
+            access,
             (tap, None),
         )
         .expect("a vsync'd surface");
+        assert_eq!(count(), 1, "the making configures through the access");
         assert_eq!(window.config.alpha_mode, CompositeAlphaMode::Opaque);
         assert!(layer.isOpaque(), "an Opaque surface makes the layer opaque");
         assert_eq!(window.drawables(), 2);
@@ -683,6 +742,7 @@ mod tests {
         // The pacer's three drawables, on a configure that reads sync on.
         assert_eq!(window.set_drawables(3), Ok(()));
         assert_eq!((window.drawables(), layer.maximumDrawableCount()), (3, 3));
+        assert_eq!(count(), 2, "a new drawable count too");
         assert_eq!(window.acquire(), Ok(()));
 
         // A resize whose configure leaves display sync off.
@@ -691,6 +751,7 @@ mod tests {
             window.resize(96, 48),
             Err(SurfaceError::NotVsynced(Some(false)))
         );
+        assert_eq!(count(), 3, "a resize too");
         assert_eq!(window.acquire(), Err(SlotOutcome::NotVsynced));
         assert!(matches!(
             window.present(Some(1), None, |_| {}),
@@ -732,10 +793,12 @@ mod tests {
         assert_eq!(window.acquire(), Err(SlotOutcome::NotVsynced));
         // And a lost or outdated surface's.
         window.config.present_mode = PresentMode::Fifo;
+        let before = count();
         assert_eq!(
             window.reconfigure(SlotOutcome::SurfaceLost),
             SlotOutcome::SurfaceLost
         );
+        assert_eq!(count(), before + 1, "a lost surface too");
         assert_eq!(window.acquire(), Ok(()));
         window.drop_acquired();
         window.config.present_mode = PresentMode::Immediate;

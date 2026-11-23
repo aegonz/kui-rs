@@ -10,6 +10,6 @@ pub mod surface;
 
 pub use gpu_completion::GpuCostSample;
 pub use surface::{
-    DrawablePresented, FRAME_LATENCY, Presentation, Submit, SurfaceError, SurfaceFrame,
-    SurfaceOptions, WindowSurface,
+    Configure, DeviceAccess, DrawablePresented, FRAME_LATENCY, Presentation, Submit, SurfaceError,
+    SurfaceFrame, SurfaceOptions, WindowSurface,
 };
