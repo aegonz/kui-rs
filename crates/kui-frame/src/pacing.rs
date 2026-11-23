@@ -202,6 +202,30 @@ pub const FAST_FIXED_HZ: u64 = 150;
 /// that fast.
 const FAST_FIXED_PERIOD_NS: u64 = 1_000_000_000_u64.div_ceil(FAST_FIXED_HZ);
 
+/// The highest rate, in Hz rounded to the nearest whole Hz, at which an
+/// adaptive-rate display's GPU-end judge takes rank 1
+/// ([`PaceDisplay::judge_rank`]): the 120 Hz ProMotion panel was measured
+/// there.
+pub const LEAST_RANK_ADAPTIVE_MAX_HZ: u64 = 120;
+
+/// The highest rate, in Hz rounded to the nearest whole Hz, at which a
+/// fixed-rate display's GPU-end judge takes rank 1
+/// ([`PaceDisplay::judge_rank`]): the 75 Hz LG was measured there.
+pub const LEAST_RANK_FIXED_MAX_HZ: u64 = 75;
+
+/// The GPU-end judge's rank on every display faster than those
+/// ([`PaceDisplay::judge_rank`]): measured on the 165 Hz DELL, and the
+/// fallback for the rates no window has measured.
+pub const FAST_JUDGE_RANK: u8 = 6;
+
+/// The shortest period of a display at `hz` or less, its rate rounded to
+/// the nearest whole Hz (one read at 120.4 Hz is a 120 Hz display, one at
+/// 120.5 Hz a 121 Hz one): the first whole nanosecond above
+/// 1 s / (`hz` + 0.5).
+const fn least_rank_period_ns(hz: u64) -> u64 {
+    2_000_000_000 / (2 * hz + 1) + 1
+}
+
 /// Presented frames tracked at once; a newer one gives up the oldest
 /// (counted in [`PaceCounts::given_up`]).
 pub const UNREAD_SLOTS: usize = 8;
@@ -329,6 +353,48 @@ impl PaceDisplay {
     /// 99.3 % or more with two, and a third is one more queued refresh.
     pub const fn drawables(&self) -> u32 {
         if self.fast_fixed() { 3 } else { 2 }
+    }
+
+    /// The GPU-end judge's rank on this display (F-281, the manager's
+    /// ruling of 2026-11-23): 1, the least clean lead, on an adaptive-rate
+    /// display at up to [`LEAST_RANK_ADAPTIVE_MAX_HZ`] and a fixed-rate one
+    /// at up to [`LEAST_RANK_FIXED_MAX_HZ`]; [`FAST_JUDGE_RANK`] on every
+    /// faster one, and on one whose period is unknown. Read from the
+    /// display's kind and period only, never its id: a window that moves,
+    /// or a display whose mode changes, takes the rank of what it is on
+    /// ([`Pacer::follow`]).
+    ///
+    /// Measured (re-run B, reader v2, 2026-11-23), against the v2 pacer:
+    /// - the 120 Hz panel at rank 1: 0.33 x the v2 pacer's misses and
+    ///   190 µs less call-to-glass. Rank 6 saved 1.2 misses per 1,000
+    ///   frames there for 176 µs more;
+    /// - the 75 Hz LG at rank 1: 0 and 0.5 misses per 1,000;
+    /// - the 165 Hz DELL at rank 6, with three drawables: 0.81 x the v2
+    ///   pacer's misses and 36 µs less call-to-glass, where rank 1 had
+    ///   2.8 x and 65 µs more. Its floor guard never cleared: re-run B read
+    ///   it RE-RUN, and the top-up was UNJUDGEABLE when the v2 pacer, the
+    ///   reference, ran a refresh deep (F-303). The DELL takes rank 6 as
+    ///   every fast fixed display does.
+    ///
+    /// Never measured:
+    /// - the slower rates other than the anchors (60 Hz either kind, 90 Hz
+    ///   adaptive): rank 1, a longer period than a measured rank-1 display;
+    /// - fixed rates from 76 to 164 Hz (120, 144 Hz) and above 165 Hz
+    ///   (240 Hz), and adaptive rates above 120 Hz (variable-rate
+    ///   externals): rank 6, the rank with fewer misses wherever both were
+    ///   measured, at the cost of up to about 0.18 ms of later glass where
+    ///   rank 1 would have held. The fixed rates under [`FAST_FIXED_HZ`]
+    ///   run rank 6 with two drawables, a pair no window has run.
+    pub const fn judge_rank(&self) -> u8 {
+        let least_rank_min_period_ns = match self.kind {
+            RefreshKind::Adaptive => least_rank_period_ns(LEAST_RANK_ADAPTIVE_MAX_HZ),
+            RefreshKind::Fixed => least_rank_period_ns(LEAST_RANK_FIXED_MAX_HZ),
+        };
+        if self.period_ns >= least_rank_min_period_ns {
+            1
+        } else {
+            FAST_JUDGE_RANK
+        }
     }
 }
 
@@ -739,6 +805,10 @@ pub struct Pacer {
     /// A measurement arm, not the product: the plan's learned quantity held
     /// at this value (m on the call-lead plans, E on the GPU-end plan).
     fixed_lead_ns: Option<i64>,
+    /// A measurement arm, not the product: the GPU-end judge's rank held at
+    /// this value on every display ([`Pacer::set_judge_rank`]); `None`, the
+    /// product, takes each display's ([`PaceDisplay::judge_rank`]).
+    judge_rank_arm: Option<u8>,
     counts: PaceCounts,
 }
 
@@ -785,6 +855,7 @@ impl Pacer {
             gpu_ref_from: Box::new([0; GPU_REF_FRAMES as usize]),
             gpu_ref_len: 0,
             fixed_lead_ns: None,
+            judge_rank_arm: None,
             counts: PaceCounts::default(),
         }
     }
@@ -799,11 +870,13 @@ impl Pacer {
         }
     }
 
-    /// A measurement arm (F-281): the GPU-end plan's judge compares a late
-    /// frame with the `rank`-th least clean GPU end lead of the lead window
-    /// ([`crate::ReserveController::set_judge_rank`]); 1, the least, is the
-    /// default.
+    /// A measurement arm (F-281), not the product: the GPU-end plan's judge
+    /// compares a late frame with the `rank`-th least clean GPU end lead of
+    /// the lead window ([`crate::ReserveController::set_judge_rank`]) on
+    /// every display, in place of each display's
+    /// ([`PaceDisplay::judge_rank`]). Kept across display moves.
     pub fn set_judge_rank(&mut self, rank: u8) {
+        self.judge_rank_arm = Some(rank);
         self.reserve.set_judge_rank(rank);
     }
 
@@ -928,9 +1001,10 @@ impl Pacer {
 
     /// The window is on `display`. A new display, or a new rate or kind on
     /// the same one, resets the grid, the floor, the skip state, the unread
-    /// frames and the G-times, and follows the display's reserve key (its
-    /// lead is kept per display). Returns the drawables the host gives the
-    /// layer.
+    /// frames and the G-times, sets the GPU-end judge's rank for it
+    /// ([`PaceDisplay::judge_rank`], unless an arm holds it), and follows
+    /// the display's reserve key (its lead is kept per display). Returns
+    /// the drawables the host gives the layer.
     pub fn follow(&mut self, display: PaceDisplay) -> u32 {
         if self.display != Some(display) {
             self.display = Some(display);
@@ -954,6 +1028,11 @@ impl Pacer {
             self.confirm_at = None;
             self.confirm_due = false;
             self.clear_gpu();
+            let rank = match self.judge_rank_arm {
+                Some(rank) => rank,
+                None => display.judge_rank(),
+            };
+            self.reserve.set_judge_rank(rank);
             self.follow_key();
         }
         display.drawables()
@@ -2933,6 +3012,123 @@ mod tests {
             let start = PACED_RESERVE_START.as_nanos() as i64;
             let ceiling = (period_ns * 3 / 4) as i64;
             assert_eq!(pacer.reserve().reserve_ns(), Some(start.min(ceiling)));
+        }
+    }
+
+    /// The GPU-end judge's rank comes from the display's kind and rate,
+    /// never its id (F-281, the manager's ruling of 2026-11-23): 1 up to
+    /// 120 Hz adaptive and 75 Hz fixed (each rounded to the nearest Hz),
+    /// 6 above them and on an unknown period.
+    #[test]
+    fn the_judge_rank_follows_the_kind_and_rate_not_the_id() {
+        use RefreshKind::{Adaptive, Fixed};
+        let fast = FAST_JUDGE_RANK;
+        assert_eq!(fast, 6);
+        for (period_ns, kind, expected) in [
+            // Measured: the panel, the LG, the DELL.
+            (PANEL.period_ns, Adaptive, 1),
+            (LG.period_ns, Fixed, 1),
+            (DELL.period_ns, Fixed, fast),
+            // Slower than measured: 60 Hz, either kind.
+            (16_666_667, Fixed, 1),
+            (16_666_667, Adaptive, 1),
+            // The fixed bound: 75 Hz, just under 75.5 Hz, just over it
+            // (75.5000006 Hz, a 76 Hz display), 76 Hz.
+            (13_333_333, Fixed, 1),
+            (13_245_034, Fixed, 1),
+            (13_245_033, Fixed, fast),
+            (13_157_895, Fixed, fast),
+            // Unmeasured fixed rates: 120, 144 and 240 Hz.
+            (8_333_333, Fixed, fast),
+            (6_944_444, Fixed, fast),
+            (4_166_667, Fixed, fast),
+            // The adaptive bound: just under 120.5 Hz, just over it
+            // (120.5000027 Hz); 144 and 240 Hz.
+            (8_298_756, Adaptive, 1),
+            (8_298_755, Adaptive, fast),
+            (6_944_444, Adaptive, fast),
+            (4_166_667, Adaptive, fast),
+            // An unknown period.
+            (0, Fixed, fast),
+            (0, Adaptive, fast),
+        ] {
+            for id in [PANEL.id, DELL.id, LG.id, 9] {
+                let display = PaceDisplay {
+                    id,
+                    period_ns,
+                    kind,
+                };
+                assert_eq!(display.judge_rank(), expected, "{display:?}");
+            }
+        }
+    }
+
+    /// The pacer takes the judge rank of the display it follows (F-281): the
+    /// panel, the DELL, the LG and the panel again give 1, 6, 1, 1, and a
+    /// mode change on one display (its period only) changes it too. An
+    /// arm's rank holds on every display, whether it is set before the
+    /// first follow or after one. Reads the controller's rank, which
+    /// `set_judge_rank` copies to every end-lead key (reserve's
+    /// `a_new_judge_rank_starts_the_lead_window_over`).
+    #[test]
+    fn the_pacer_takes_the_judge_rank_of_the_display_it_follows() {
+        let rank_on = |pacer: &mut Pacer, display| {
+            pacer.follow(display);
+            pacer.reserve().judge_rank()
+        };
+        let mut pacer = Pacer::new();
+        let ranks = [PANEL, DELL, LG, PANEL].map(|display| rank_on(&mut pacer, display));
+        assert_eq!(ranks, [1, 6, 1, 1]);
+        // The DELL's mode set to 60 Hz and back: the same id.
+        let dell_60 = PaceDisplay {
+            period_ns: 16_666_667,
+            ..DELL
+        };
+        let ranks = [DELL, dell_60, DELL].map(|display| rank_on(&mut pacer, display));
+        assert_eq!(ranks, [6, 1, 6]);
+        // On the GPU-end plan (the default), whose keys the rank serves.
+        assert_eq!(pacer.plan(), PacePlan::GpuEnd);
+        // Moved while on a call plan, then back on the GPU-end plan, then
+        // full screen: the rank stays the display's.
+        let mut planned = Pacer::new();
+        planned.set_plan(PacePlan::Call);
+        assert_eq!(rank_on(&mut planned, PANEL), 1);
+        assert_eq!(rank_on(&mut planned, DELL), 6);
+        planned.set_plan(PacePlan::GpuEnd);
+        assert_eq!(planned.reserve().judge_rank(), 6);
+        planned.set_path(PacePath {
+            full_screen: true,
+            ..PacePath::WINDOWED
+        });
+        assert_eq!(planned.reserve().judge_rank(), 6);
+        assert_eq!(rank_on(&mut planned, LG), 1);
+        for (arm, displays) in [
+            (1, [DELL, PANEL, LG, dell_60]),
+            (6, [PANEL, LG, dell_60, DELL]),
+        ] {
+            let mut pacer = Pacer::new();
+            pacer.set_judge_rank(arm);
+            for display in displays {
+                assert_eq!(
+                    rank_on(&mut pacer, display),
+                    arm,
+                    "arm {arm} on {display:?}"
+                );
+            }
+            // Set after a follow, on a display whose own rank differs, then
+            // moved: the arm holds from the set on.
+            let mut pacer = Pacer::new();
+            let first = if arm == 1 { DELL } else { PANEL };
+            assert_ne!(rank_on(&mut pacer, first), arm);
+            pacer.set_judge_rank(arm);
+            assert_eq!(pacer.reserve().judge_rank(), arm);
+            for display in displays {
+                assert_eq!(
+                    rank_on(&mut pacer, display),
+                    arm,
+                    "arm {arm} set after a follow, on {display:?}"
+                );
+            }
         }
     }
 

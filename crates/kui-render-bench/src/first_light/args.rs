@@ -186,17 +186,17 @@ pub struct Args {
         value_parser = clap::value_parser!(i64).range(-8_000..=8_000)
     )]
     pub pace_fixed_e_us: Option<i64>,
-    /// A window arm (F-281): on the `gpu-end` plan the judge compares a
-    /// late frame with the clean GPU end lead of this rank, counted from
-    /// the least, over the last 600 frames (1, the least, is the default;
-    /// up to [`PACE_JUDGE_RANK_MAX`]).
+    /// A window arm (F-281), not the product: on the `gpu-end` plan the
+    /// judge compares a late frame with the clean GPU end lead of this
+    /// rank, counted from the least, over the last 600 frames, 1 to 8.
+    /// Without it the display's rank holds: 1 up to 120 Hz adaptive or
+    /// 75 Hz fixed, 6 above.
     #[arg(
         long,
         value_name = "RANK",
-        default_value_t = 1,
         value_parser = clap::value_parser!(u8).range(1..=i64::from(PACE_JUDGE_RANK_MAX))
     )]
-    pub pace_judge_rank: u8,
+    pub pace_judge_rank: Option<u8>,
     /// A window arm, not the product: every frame ends with a
     /// load-and-store pass on the drawable after its copy, timestamped on
     /// the GPU at its start and end, and each frame's record gets the
@@ -280,7 +280,7 @@ impl Args {
         if self.pace_fixed_e_us.is_some() && self.pace_plan != PacePlanArm::GpuEnd {
             return Err("--pace-fixed-e-us needs --pace-plan gpu-end".to_owned());
         }
-        if self.pace_judge_rank != 1 && self.pace_plan != PacePlanArm::GpuEnd {
+        if self.pace_judge_rank.is_some() && self.pace_plan != PacePlanArm::GpuEnd {
             return Err("--pace-judge-rank needs --pace-plan gpu-end".to_owned());
         }
         if self.name.is_empty() || self.name.contains(['/', '\\']) {

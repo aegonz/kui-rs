@@ -514,6 +514,9 @@ struct Meta {
     refresh_kind: String,
     pace_period_ns: u64,
     drawables: u32,
+    /// The GPU-end judge's rank the pacer starts with: `--pace-judge-rank`'s,
+    /// or else the display's (F-281, `PaceDisplay::judge_rank`).
+    pace_judge_rank: u8,
     /// The window's vsync source, as kui-host chose it.
     link: String,
     /// Where the surface reads each frame's GPU end, as it took the
@@ -927,6 +930,7 @@ impl App {
             refresh_kind: format!("{:?}", display.kind),
             pace_period_ns: display.period_ns,
             drawables: surface.drawables(),
+            pace_judge_rank: start_judge_rank(args, &display),
             link: link_kind,
             gpu_end: gpu_end_name(surface.gpu_end()),
             ..self.meta.clone()
@@ -942,8 +946,7 @@ impl App {
         );
         let proxy = self.proxy.clone();
         let id = window.id();
-        let (plan, fixed_lead) = pace_arms(args);
-        let thread = WindowLoop::new(WindowLoopParts {
+        let window_loop = WindowLoop::new(WindowLoopParts {
             core,
             presenter: ArmSurface::new(surface, args.drawables, Arc::clone(&bridge)),
             wake,
@@ -953,23 +956,22 @@ impl App {
             // Until the window server reports it visible.
             occluded: true,
             display: Some(display),
-        })
-        .with_pace_arms(plan, fixed_lead)
-        .with_pace_judge_rank(args.pace_judge_rank)
-        .spawn(UiThread {
-            name: if measured {
-                "kui-first-light-frame".to_owned()
-            } else {
-                "kui-first-light-load-frame".to_owned()
-            },
-            // Sent on return and on unwind (no death notice is set), after
-            // the loop and its core dropped.
-            on_exit: Some(Box::new(move || {
-                let _ = proxy.send_event(Done(id));
-            })),
-            on_death: None,
-        })
-        .map_err(|error| format!("no frame thread: {error}"))?;
+        });
+        let thread = with_arms(window_loop, args)
+            .spawn(UiThread {
+                name: if measured {
+                    "kui-first-light-frame".to_owned()
+                } else {
+                    "kui-first-light-load-frame".to_owned()
+                },
+                // Sent on return and on unwind (no death notice is set), after
+                // the loop and its core dropped.
+                on_exit: Some(Box::new(move || {
+                    let _ = proxy.send_event(Done(id));
+                })),
+                on_death: None,
+            })
+            .map_err(|error| format!("no frame thread: {error}"))?;
         Ok(Open {
             window,
             events,
@@ -2244,6 +2246,30 @@ fn write_json(path: &Path, value: &serde_json::Value) -> Result<(), String> {
         .map_err(|error| format!("{}: {error}", path.display()))
 }
 
+/// The GPU-end judge's rank a run starts with (F-281): the arm's, or else
+/// the display's.
+fn start_judge_rank(args: &Args, display: &PaceDisplay) -> u8 {
+    match args.pace_judge_rank {
+        Some(rank) => rank,
+        None => display.judge_rank(),
+    }
+}
+
+/// The run's `--pace-*` arms on its window loop: the plan, the fixed lead,
+/// and a judge rank that holds on every display. Without one the display's
+/// rank holds (F-281).
+fn with_arms(
+    window_loop: WindowLoop<FirstLight, ArmSurface>,
+    args: &Args,
+) -> WindowLoop<FirstLight, ArmSurface> {
+    let (plan, fixed_lead) = pace_arms(args);
+    let window_loop = window_loop.with_pace_arms(plan, fixed_lead);
+    match args.pace_judge_rank {
+        Some(rank) => window_loop.with_pace_judge_rank(rank),
+        None => window_loop,
+    }
+}
+
 /// The pacer's plan and fixed lead for the run's `--pace-*` arms.
 fn pace_arms(args: &Args) -> (PacePlan, Option<i64>) {
     let plan = match args.pace_plan {
@@ -3022,16 +3048,40 @@ mod tests {
     }
 
     /// The scene records the judge rank the run was given (F-281), which
-    /// the reader checks against the arm's name: 1 by default.
+    /// the reader checks against the arm's name: none by default.
     #[test]
     fn the_scene_records_the_judge_rank() {
         let shared = DeviceShared::new(&DeviceOptions::default())
             .unwrap_or_else(|error| panic!("{error}: the GPU tests need a Metal adapter"));
         let bridge = Arc::new(Bridge::default());
-        let cases: [(&[&str], u8); 2] = [(&[], 1), (&["--pace-judge-rank", "6"], 6)];
+        let cases: [(&[&str], serde_json::Value); 2] =
+            [(&[], json!(null)), (&["--pace-judge-rank", "6"], json!(6))];
         for (flags, rank) in cases {
             let core = core_with(&shared, &bridge, flags);
             assert_eq!(core.scene_json()["pace_judge_rank_arm"], rank, "{flags:?}");
+        }
+    }
+
+    /// A run starts at its display's judge rank, or at the arm's (F-281):
+    /// the meta records which.
+    #[test]
+    fn a_run_starts_at_its_displays_judge_rank_or_the_arms() {
+        use kui_frame::RefreshKind::{Adaptive, Fixed};
+        let display = |period_ns, kind| PaceDisplay {
+            id: 1,
+            period_ns,
+            kind,
+        };
+        let (panel, dell) = (display(8_333_333, Adaptive), display(6_057_708, Fixed));
+        for (flags, on, rank) in [
+            (&[][..], panel, 1),
+            (&[][..], dell, 6),
+            (&["--pace-judge-rank", "1"][..], dell, 1),
+            (&["--pace-judge-rank", "6"][..], panel, 6),
+        ] {
+            let command = std::iter::once("kui-first-light").chain(flags.iter().copied());
+            let args = Args::parse_from_checked(command).expect("the flags");
+            assert_eq!(start_judge_rank(&args, &on), rank, "{flags:?} on {on:?}");
         }
     }
 }

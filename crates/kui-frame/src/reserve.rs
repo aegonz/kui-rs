@@ -200,7 +200,9 @@
 //!   ([`ReserveController::set_judge_rank`], F-281): on a display whose
 //!   misses rise slowly with the lead, the least is one of a few deep
 //!   clean frames, and the misses beside it read as the compositor's while
-//!   E winds down to them.
+//!   E winds down to them. The pacer sets k from the display's kind and
+//!   rate ([`crate::PaceDisplay::judge_rank`]): 1 up to 120 Hz adaptive or
+//!   75 Hz fixed, 6 above.
 //! - **The GPU miss** ([`Landing::GpuMiss`]): a frame a refresh late whose
 //!   G-time ran more than [`GPU_MISS_EXCESS`] past its prediction, or whose
 //!   G-time was not known when it was read (the GPU was then still on it a

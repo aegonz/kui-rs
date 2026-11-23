@@ -481,10 +481,12 @@ where
         self
     }
 
-    /// A measurement arm (F-281): the GPU-end plan's judge compares a late
-    /// frame with the `rank`-th least clean GPU end lead of the lead window
-    /// (kui-frame's [`Pacer::set_judge_rank`]); 1, the least, is the
-    /// default.
+    /// A measurement arm (F-281), not the product: the GPU-end plan's judge
+    /// compares a late frame with the `rank`-th least clean GPU end lead of
+    /// the lead window on every display (kui-frame's
+    /// [`Pacer::set_judge_rank`]). Without it each display's rank holds
+    /// (kui-frame's `PaceDisplay::judge_rank`: 1 up to 120 Hz adaptive or
+    /// 75 Hz fixed, 6 above).
     #[must_use]
     pub fn with_pace_judge_rank(mut self, rank: u8) -> Self {
         self.pacer.set_judge_rank(rank);
@@ -2339,7 +2341,9 @@ mod tests {
     /// with m held at 1.2 ms calls every paced frame 1.2 ms before its
     /// target and plans no E. The default, the GPU-end plan with no G-time
     /// known, holds its frames (the positive control). The judge rank
-    /// reaches the reserve, 1 by default.
+    /// reaches the reserve: the DELL's 6 by default, the LG's 1 after a
+    /// move and 6 after its mode is set to 120 Hz, an arm's over the
+    /// display's through both.
     #[test]
     fn the_pace_arms_reach_the_pacer() {
         let mut rig = Rig::with(false, Some(DELL), |window_loop| {
@@ -2360,13 +2364,53 @@ mod tests {
         let pace = control.paced_frame(1.0);
         assert_eq!(control.window_loop.pacer.plan(), PacePlan::GpuEnd);
         assert!(pace.lead_held && pace.reserve_ns != 1_200_000, "{pace:?}");
+        // F-281: the DELL, a fixed 165 Hz display, takes rank 6; moved to
+        // the 75 Hz LG, it takes the LG's 1.
+        assert_eq!(control.window_loop.pacer.reserve().judge_rank(), 6);
+        control
+            .events
+            .send(WindowEvent::DisplayChanged { display: LG })
+            .expect("queued");
+        control.settle();
+        assert_eq!(control.window_loop.pacer.display(), Some(LG));
         assert_eq!(control.window_loop.pacer.reserve().judge_rank(), 1);
+        // The LG's mode set to 120 Hz, still fixed: rank 6.
+        let fixed_120 = Duration::from_nanos(8_333_333);
+        control
+            .events
+            .send(WindowEvent::FrameIntervalChanged {
+                interval: fixed_120,
+            })
+            .expect("queued");
+        control.settle();
+        assert_eq!(control.window_loop.pacer.reserve().judge_rank(), 6);
 
-        // F-281's judge rank reaches the reserve.
-        let ranked = Rig::with(false, Some(DELL), |window_loop| {
-            window_loop.with_pace_judge_rank(6)
+        // F-281's arm reaches the reserve and holds over the display's rank,
+        // across a move and a mode change (the LG at 120 Hz would be 6).
+        let mut ranked = Rig::with(false, Some(DELL), |window_loop| {
+            window_loop.with_pace_judge_rank(1)
         });
-        assert_eq!(ranked.window_loop.pacer.reserve().judge_rank(), 6);
+        assert_eq!(ranked.window_loop.pacer.reserve().judge_rank(), 1);
+        ranked
+            .events
+            .send(WindowEvent::DisplayChanged { display: LG })
+            .expect("queued");
+        ranked
+            .events
+            .send(WindowEvent::FrameIntervalChanged {
+                interval: fixed_120,
+            })
+            .expect("queued");
+        ranked.settle();
+        assert_eq!(
+            ranked
+                .window_loop
+                .pacer
+                .display()
+                .map(|display| display.period_ns),
+            Some(8_333_333)
+        );
+        assert_eq!(ranked.window_loop.pacer.reserve().judge_rank(), 1);
     }
 
     /// A full-screen window on the DELL keeps its three (F-166: on the
