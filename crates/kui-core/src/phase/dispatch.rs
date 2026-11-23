@@ -1288,10 +1288,7 @@ impl Phases {
         }
         let index = hop.node.index() as usize;
         let body = self.tree.bodies[index].as_ref()?;
-        body.cursor(
-            rect_size(&self.tree.rects[index]),
-            at.relative_to(hop.origin),
-        )
+        body.cursor(rect_size(&self.tree.rects[index]), at - hop.origin)
     }
 
     /// `Leave` to the whole chain, deepest first, and empty it.

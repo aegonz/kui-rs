@@ -16,7 +16,9 @@ use smallvec::SmallVec;
 /// A point in 2D space.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Point {
+    /// Across, growing rightward.
     pub x: f32,
+    /// Down, growing downward.
     pub y: f32,
 }
 
@@ -110,7 +112,9 @@ impl From<Point> for (f32, f32) {
 /// A 2D size with width and height.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Size {
+    /// Across.
     pub width: f32,
+    /// Down.
     pub height: f32,
 }
 

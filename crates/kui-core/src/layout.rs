@@ -95,35 +95,10 @@ impl ParentData {
     }
 }
 
-/// A width and a height, in logical units.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct Size {
-    /// Across.
-    pub width: f32,
-    /// Down.
-    pub height: f32,
-}
-
-impl Size {
-    /// Nothing across or down.
-    pub const ZERO: Self = Self::new(0.0, 0.0);
-
-    /// `width` by `height`.
-    pub const fn new(width: f32, height: f32) -> Self {
-        Self { width, height }
-    }
-
-    /// Whether both sides are finite.
-    pub const fn is_finite(self) -> bool {
-        self.width.is_finite() && self.height.is_finite()
-    }
-
-    /// Each side rounded to the device grid of `scale` ([`snap`]).
-    #[must_use]
-    pub fn snap(self, scale: f32) -> Self {
-        Self::new(snap(self.width, scale), snap(self.height, scale))
-    }
-}
+/// A width and a height; in layout, in logical units. It is kui-types'
+/// `Size`, the one the renderer and the host use too, so a size crosses
+/// from the core to them with no conversion.
+pub use kui_types::Size;
 
 /// The sizes a parent allows a child: from `min` to `max` on each side.
 /// `max` may be infinite (unbounded); `min` is finite and at most `max`.
@@ -186,8 +161,8 @@ impl Constraints {
     #[must_use]
     pub fn snap(self, scale: f32) -> Self {
         Self {
-            min: self.min.snap(scale),
-            max: self.max.snap(scale),
+            min: snap_size(self.min, scale),
+            max: snap_size(self.max, scale),
         }
     }
 }
@@ -201,6 +176,12 @@ pub fn snap(value: f32, scale: f32) -> f32 {
     } else {
         value
     }
+}
+
+/// `size` with each side rounded to the device grid of `scale` ([`snap`]).
+#[must_use]
+pub fn snap_size(size: Size, scale: f32) -> Size {
+    Size::new(snap(size.width, scale), snap(size.height, scale))
 }
 
 /// The size a measure that returned `raw` under `c` commits on the grid
@@ -266,5 +247,23 @@ mod tests {
         assert!(Constraints::tight(Size::new(5.0, 5.0)).is_tight());
         assert!(!c.loosen().is_tight() && c.loosen().min == Size::ZERO);
         assert!(c.is_valid() && !Constraints::tight(Size::new(f32::INFINITY, 1.0)).is_valid());
+    }
+
+    /// Layout's `Size` and input's `Point` are kui-types' own (W ruling
+    /// 12): each binding below compiles only if the two names are one
+    /// type, so a size or a point crosses to the renderer and the host as
+    /// it is.
+    #[test]
+    fn sizes_and_points_are_kui_types_own() {
+        let size: kui_types::Size = Size::new(10.5, f32::INFINITY);
+        let point: kui_types::Point = crate::input::Point::new(15.0, 22.0);
+        let origin: crate::input::Point = kui_types::Point::new(10.0, 20.0);
+        assert_eq!(point - origin, kui_types::Point::new(5.0, 2.0));
+        // A size snaps side by side, as `snap` rounds one value.
+        assert_eq!(
+            snap_size(size, 1.5),
+            Size::new(snap(10.5, 1.5), f32::INFINITY)
+        );
+        assert_eq!(snap(10.5, 1.5), 32.0 / 3.0, "15.75 px rounds to 16");
     }
 }
