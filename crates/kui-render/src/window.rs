@@ -394,7 +394,8 @@ pub struct FrameReport {
     /// slots included (`spare_slots`); on a frame drawn in rects, the
     /// damage lists' (which keep none).
     pub instances: u32,
-    /// Frame-globals bytes written (when the target size changed).
+    /// Frame-globals bytes written (when the target size or the scale
+    /// changed, or lost slab contents were rebuilt).
     pub globals_bytes: u64,
     /// Dash-table bytes written: the window's first frame, and the first
     /// after a FULL delta rebuilt lost slab contents.
@@ -741,7 +742,7 @@ impl WindowRenderer {
             },
         ];
         config.scale = valid_scale(config.scale);
-        let uploader = Uploader::new(device, shared.route(), specs, config.staging_region_bytes);
+        let uploader = Uploader::new(device, shared.route(), &specs, config.staging_region_bytes);
         let bind_group = bind_group_for(shared, &uploader);
         let timer = (config.gpu_timing_frames > 0)
             .then_some(shared.timestamp_period())
@@ -844,10 +845,13 @@ impl WindowRenderer {
         self.uploader.poll_completion(&self.shared)
     }
 
-    /// Apply `delta`: rekeys that keep the order, removals, segment
-    /// writes, order edits, local rows, palette writes, in that order. A
-    /// FULL delta first drops everything; an overflowed one only requests
-    /// a resync, and so does any other while the slabs' contents are lost.
+    /// Apply `delta`: its slot reset and assignments (resolved against the
+    /// device's glyph atlas, under its lock), rekeys that keep the order,
+    /// removals, segment writes, order edits, local rows, palette writes,
+    /// then the slot-table entries that changed, in that order. A FULL
+    /// delta first drops everything, slots included; an overflowed one only
+    /// requests a resync, and so does any other while the slabs' contents
+    /// are lost.
     pub fn apply(&mut self, delta: &FrameDelta) -> ApplyReport {
         let _own = AllocRegion::Own.enter();
         let in_place = self.begin();
@@ -862,26 +866,13 @@ impl WindowRenderer {
             self.whole_next = true;
             return report;
         }
-        let rebuild = full && self.store.resync.is_lost();
-        if rebuild {
-            // The loss took the slot table: this FULL delta's apply writes
-            // it whole.
-            self.slots.lose();
-        }
-        // On the CPU, under the atlas lock: only an apply that assigns or
-        // resets slots takes it.
-        let slot_writes = self.slots.apply(delta, self.shared.atlas.keys());
-        // A FULL delta drops everything, and a palette write may change any
-        // run's colour, as a slot-table write may change any glyph run's
-        // pixels: each damages the whole picture.
-        self.whole_next |= full || !delta.palette_writes().is_empty() || slot_writes > 0;
+        let (rebuild, slot_writes) = self.apply_slots(delta, full);
         let Self {
             shared,
             uploader,
             store,
             rows,
             bind_group,
-            slots,
             globals,
             dashes_written,
             ..
@@ -975,28 +966,55 @@ impl WindowRenderer {
             report.row_bytes = uploader.batch(shared, SlabId::Rows, |sink| rows.write(sink));
         }
         if palette > 0 {
-            report.palette_bytes = uploader.batch(shared, SlabId::Palette, |sink| {
-                let mut bytes = 0;
-                for write in delta.palette_writes() {
-                    let entries: &[u8] = bytemuck::cast_slice(delta.palette_entries(write));
-                    sink.write(u64::from(write.first) * 16, entries);
-                    bytes += entries.len() as u64;
-                }
-                bytes
-            });
-        }
-        if slot_writes > 0 {
-            report.slot_bytes = uploader.batch(shared, SlabId::Slots, |sink| slots.write(sink));
+            report.palette_bytes =
+                uploader.batch(shared, SlabId::Palette, |sink| write_palette(delta, sink));
         }
         #[cfg(any(feature = "testing", feature = "metrics"))]
         if self.count_glyphs {
-            slots.count_records(delta, self.config.scale, |row| rows.resolved(row).copied());
+            let scale = self.config.scale;
+            self.slots
+                .count_records(delta, scale, |row| rows.resolved(row).copied());
         }
-        if uploader.take_resync() {
-            report.resync_requested = store.resync.request();
+        report.slot_bytes = self.write_slots(slot_writes);
+        if self.uploader.take_resync() {
+            report.resync_requested = self.store.resync.request();
             self.whole_next = true;
         }
         report
+    }
+
+    /// [`Self::apply`]'s slot step, before its uploads: `delta`'s reset and
+    /// slot assignments resolved against the atlas, on the CPU, under the
+    /// atlas lock (only an apply that assigns or resets slots takes it).
+    /// Whether this FULL delta rebuilds lost slab contents (the loss took
+    /// the slot table, so the apply writes it whole), and the entries to
+    /// write. A FULL delta drops everything, and a palette write may change
+    /// any run's colour, as a slot-table write may change any glyph run's
+    /// pixels: each damages the whole picture.
+    fn apply_slots(&mut self, delta: &FrameDelta, full: bool) -> (bool, u32) {
+        let rebuild = full && self.store.resync.is_lost();
+        if rebuild {
+            self.slots.lose();
+        }
+        let writes = self.slots.apply(delta, self.shared.atlas.keys());
+        self.whole_next |= full || !delta.palette_writes().is_empty() || writes > 0;
+        (rebuild, writes)
+    }
+
+    /// [`Self::apply`]'s slot step, after its other uploads: the `writes`
+    /// entries [`Self::apply_slots`] changed, into the slot table. The
+    /// bytes written.
+    fn write_slots(&mut self, writes: u32) -> u64 {
+        if writes == 0 {
+            return 0;
+        }
+        let Self {
+            shared,
+            uploader,
+            slots,
+            ..
+        } = self;
+        uploader.batch(shared, SlabId::Slots, |sink| slots.write(sink))
     }
 
     /// Stage a texture write: its rows take the staging ring whatever the
@@ -1539,6 +1557,18 @@ impl Drop for WindowRenderer {
         let _own = AllocRegion::Own.enter();
         self.slots.release_all(self.shared.atlas.keys());
     }
+}
+
+/// `delta`'s palette writes into the palette slab through `sink`: the
+/// bytes written.
+fn write_palette(delta: &FrameDelta, sink: &mut dyn crate::upload::Sink) -> u64 {
+    let mut bytes = 0;
+    for write in delta.palette_writes() {
+        let entries: &[u8] = bytemuck::cast_slice(delta.palette_entries(write));
+        sink.write(u64::from(write.first) * 16, entries);
+        bytes += entries.len() as u64;
+    }
+    bytes
 }
 
 /// `scale` when it is finite and positive, else 1.

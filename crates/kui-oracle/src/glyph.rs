@@ -7,9 +7,9 @@
 //! row whose linear part is the scale times the identity, each pixel reads
 //! the one texel its centre lies on, from the snapped (with SNAP) device
 //! origin plus the bearing. Under any other row the raster maps through the
-//! part over the scale, and each pixel's centre maps back and reads four
-//! texels bilinearly, those past the raster reading 0. Row clips are not
-//! applied.
+//! part over the scale, and each pixel whose centre maps back inside the
+//! raster's box reads four texels bilinearly, those past the raster reading
+//! 0. Row clips are not applied.
 
 use kui_records::{GlyphRec, Record, RowResolved, flags};
 
@@ -45,6 +45,37 @@ pub struct Glyphs<'a> {
 /// relative to the scale: the shader's own test.
 const SCALE_EPSILON: f32 = 1.0e-5;
 
+/// A slot's raster, read texel by texel.
+struct Texels<'a> {
+    width: i32,
+    height: i32,
+    coverage: &'a [u8],
+}
+
+impl Texels<'_> {
+    /// Texel (`x`, `y`)'s coverage, 0 outside the raster.
+    fn at(&self, x: i32, y: i32) -> f32 {
+        if x < 0 || y < 0 || x >= self.width || y >= self.height {
+            0.0
+        } else {
+            f32::from(self.coverage[(y * self.width + x) as usize]) / 255.0
+        }
+    }
+
+    /// The bilinear coverage at `point`, in texels from the raster's
+    /// top-left corner: the four texels about it, those outside reading 0.
+    fn filtered(&self, point: [f32; 2]) -> f32 {
+        // From the first texel's centre.
+        let [u, v] = [point[0] - 0.5, point[1] - 0.5];
+        let [left, top] = [u.floor(), v.floor()];
+        let [across, down] = [u - left, v - top];
+        let (x, y) = (left as i32, top as i32);
+        let upper = self.at(x, y) * (1.0 - across) + self.at(x + 1, y) * across;
+        let lower = self.at(x, y + 1) * (1.0 - across) + self.at(x + 1, y + 1) * across;
+        upper * (1.0 - down) + lower * down
+    }
+}
+
 /// The glyph's coverage over the canvas `area`, or `None` when it draws
 /// nothing.
 pub(crate) fn coverage(
@@ -54,32 +85,27 @@ pub(crate) fn coverage(
     area: PixelRect,
 ) -> Option<Coverage> {
     let slot = glyphs.slots.get(glyph.slot.index() as usize)?;
-    let [w, h] = slot.size;
+    let [width, height] = slot.size;
     if slot.generation == 0
         || slot.generation != glyph.slot.generation()
-        || w == 0
-        || h == 0
-        || slot.coverage.len() != usize::from(w) * usize::from(h)
+        || width == 0
+        || height == 0
+        || slot.coverage.len() != usize::from(width) * usize::from(height)
     {
         return None;
     }
-    let [ex, ey, t] = row.affine;
-    let device = |p: [f32; 2]| {
-        [
-            ex[0] * p[0] + ey[0] * p[1] + t[0],
-            ex[1] * p[0] + ey[1] * p[1] + t[1],
-        ]
+    let texels = Texels {
+        width: i32::from(width),
+        height: i32::from(height),
+        coverage: slot.coverage,
     };
-    let mut origin = device(glyph.origin);
+    let size = [f32::from(width), f32::from(height)];
+    let [ex, ey, shift] = row.affine;
+    let mut origin = [
+        ex[0] * glyph.origin[0] + ey[0] * glyph.origin[1] + shift[0],
+        ex[1] * glyph.origin[0] + ey[1] * glyph.origin[1] + shift[1],
+    ];
     let bearing = slot.bearing.map(f32::from);
-    let (w, h) = (i32::from(w), i32::from(h));
-    let texel = |x: i32, y: i32| {
-        if x < 0 || y < 0 || x >= w || y >= h {
-            0.0
-        } else {
-            f32::from(slot.coverage[(y * w + x) as usize]) / 255.0
-        }
-    };
     let scale = glyphs.scale;
     let tolerance = scale.abs() * SCALE_EPSILON;
     let normal = (ex[0] - scale).abs() <= tolerance
@@ -94,64 +120,82 @@ pub(crate) fn coverage(
         let pixels = PixelRect::touched_by([
             corner[0],
             corner[1],
-            corner[0] + w as f32,
-            corner[1] + h as f32,
+            corner[0] + size[0],
+            corner[1] + size[1],
         ])
         .intersect(area);
         let mut cover = Coverage::zeroed(pixels);
         for y in pixels.top..pixels.bottom {
             for x in pixels.left..pixels.right {
-                let d = [x as f32 + 0.5 - corner[0], y as f32 + 0.5 - corner[1]];
-                cover.set(x, y, texel(d[0].floor() as i32, d[1].floor() as i32));
+                let along = [x as f32 + 0.5 - corner[0], y as f32 + 0.5 - corner[1]];
+                let texel = texels.at(along[0].floor() as i32, along[1].floor() as i32);
+                cover.set(x, y, texel);
             }
         }
         return Some(cover);
     }
-    let mx = [ex[0] / scale, ex[1] / scale];
-    let my = [ey[0] / scale, ey[1] / scale];
-    let det = mx[0] * my[1] - my[0] * mx[1];
+    transformed(&texels, size, origin, bearing, [ex, ey], scale, area)
+}
+
+/// The transformed path: the raster mapped through the row's linear part
+/// over the scale from the unsnapped origin plus the mapped bearing. Each
+/// pixel whose centre maps back inside the raster's box reads it filtered;
+/// no other pixel is covered.
+fn transformed(
+    texels: &Texels<'_>,
+    size: [f32; 2],
+    origin: [f32; 2],
+    bearing: [f32; 2],
+    [ex, ey]: [[f32; 2]; 2],
+    scale: f32,
+    area: PixelRect,
+) -> Option<Coverage> {
+    // Device pixels per texel along each texel axis.
+    let across = [ex[0] / scale, ex[1] / scale];
+    let down = [ey[0] / scale, ey[1] / scale];
+    let det = across[0] * down[1] - down[0] * across[1];
     if det.abs() <= 0.0 || !det.is_finite() {
         return None;
     }
-    let corner = [
-        origin[0] + mx[0] * bearing[0] + my[0] * bearing[1],
-        origin[1] + mx[1] * bearing[0] + my[1] * bearing[1],
-    ];
-    let at = |u: f32, v: f32| {
+    let map = |u: f32, v: f32| {
         [
-            corner[0] + mx[0] * u + my[0] * v,
-            corner[1] + mx[1] * u + my[1] * v,
+            origin[0] + across[0] * u + down[0] * v,
+            origin[1] + across[1] * u + down[1] * v,
         ]
     };
-    // The raster grown by a texel each side, as the strip is.
+    let corner = map(bearing[0], bearing[1]);
     let ends = [
-        at(-1.0, -1.0),
-        at(w as f32 + 1.0, -1.0),
-        at(-1.0, h as f32 + 1.0),
-        at(w as f32 + 1.0, h as f32 + 1.0),
+        map(bearing[0], bearing[1]),
+        map(bearing[0] + size[0], bearing[1]),
+        map(bearing[0], bearing[1] + size[1]),
+        map(bearing[0] + size[0], bearing[1] + size[1]),
     ];
-    let lo = ends
+    let low = ends
         .iter()
         .fold([f32::MAX; 2], |m, p| [m[0].min(p[0]), m[1].min(p[1])]);
-    let hi = ends
+    let high = ends
         .iter()
         .fold([f32::MIN; 2], |m, p| [m[0].max(p[0]), m[1].max(p[1])]);
-    let pixels = PixelRect::touched_by([lo[0], lo[1], hi[0], hi[1]]).intersect(area);
-    let inverse = [my[1] / det, -mx[1] / det, -my[0] / det, mx[0] / det];
+    let pixels = PixelRect::touched_by([low[0], low[1], high[0], high[1]]).intersect(area);
+    // The inverse of [across down], by columns.
+    let inverse = [
+        down[1] / det,
+        -across[1] / det,
+        -down[0] / det,
+        across[0] / det,
+    ];
     let mut cover = Coverage::zeroed(pixels);
     for y in pixels.top..pixels.bottom {
         for x in pixels.left..pixels.right {
-            let d = [x as f32 + 0.5 - corner[0], y as f32 + 0.5 - corner[1]];
-            let r = [
-                inverse[0] * d[0] + inverse[2] * d[1] - 0.5,
-                inverse[1] * d[0] + inverse[3] * d[1] - 0.5,
+            let offset = [x as f32 + 0.5 - corner[0], y as f32 + 0.5 - corner[1]];
+            let point = [
+                inverse[0] * offset[0] + inverse[2] * offset[1],
+                inverse[1] * offset[0] + inverse[3] * offset[1],
             ];
-            let base = [r[0].floor(), r[1].floor()];
-            let f = [r[0] - base[0], r[1] - base[1]];
-            let (tx, ty) = (base[0] as i32, base[1] as i32);
-            let top = texel(tx, ty) * (1.0 - f[0]) + texel(tx + 1, ty) * f[0];
-            let bottom = texel(tx, ty + 1) * (1.0 - f[0]) + texel(tx + 1, ty + 1) * f[0];
-            cover.set(x, y, top * (1.0 - f[1]) + bottom * f[1]);
+            let inside = (0.0..size[0]).contains(&point[0]) && (0.0..size[1]).contains(&point[1]);
+            if inside {
+                cover.set(x, y, texels.filtered(point));
+            }
         }
     }
     Some(cover)

@@ -16,10 +16,19 @@
 //   one texel it lies on: floor(pixel centre − corner), from the flat
 //   corner, so clamping the strip to a clip moves no texel.
 // - Transformed: any other part (a zoom, a turn). The raster maps through
-//   the part over the scale, so it stays inside its run's footprint; the
-//   strip is the raster grown by a texel each side, and each pixel maps
-//   back through the inverse and filters four texels bilinearly, texels
-//   past the raster reading 0. Its origin is not snapped.
+//   the part over the scale. Only the pixels whose centres map back inside
+//   the raster's box are drawn, so a glyph stays inside its run's
+//   footprint at any zoom (the bounds paint gives are the rasters' boxes);
+//   each filters four texels bilinearly, texels past the raster reading 0.
+//   Its origin is not snapped.
+//
+// The rasterizer snaps a strip's corners to its subpixel grid, which can
+// move an edge that lies a hair past a pixel centre back onto it, and so
+// drop a column or a row the raster's box holds. An unsnapped strip
+// (a normal one without SNAP, or a transformed one) therefore reaches
+// GLYPH_MARGIN past the raster's box across each edge; the texel test
+// (normal) and the box test (transformed) leave those pixels empty. A
+// snapped strip's corners are whole pixels, which the grid holds exactly.
 //
 // Coverage is one byte a pixel, four to a heap word, low byte first; the
 // colour is the paint, linear and premultiplied, times the row's opacity,
@@ -33,6 +42,9 @@ const GLYPH_SCALE_EPSILON: f32 = 1.0e-5;
 // How far off a device axis an axis may be, relative to its length, and
 // still clamp to the clip.
 const GLYPH_AXIS_EPSILON: f32 = 1.0e-4;
+// How far an unsnapped strip reaches past the raster's box, device pixels:
+// past half the coarsest subpixel step a rasterizer may use (1/16).
+const GLYPH_MARGIN: f32 = 0.125;
 
 struct GlyphOut {
     @builtin(position) position: vec4<f32>,
@@ -129,15 +141,17 @@ fn glyph_vertex(vertex: u32, record: u32) -> GlyphOut {
     var ext: vec2<f32>;
     var on_axes = true;
     if glyph_on_scale(ex, ey, scale) {
+        var margin = GLYPH_MARGIN;
         if (glyph.flags & FLAG_SNAP) != 0u {
             origin = kui_snap(origin);
+            margin = 0.0;
         }
         let corner = origin + bearing;
         out.corner = corner;
         out.raster = vec4(entry.location, w, h, GLYPH_NORMAL);
         ext = size * 0.5;
         centre = corner + ext;
-        p = corner + unit * size;
+        p = corner - vec2(margin) + unit * (size + vec2(2.0 * margin));
     } else {
         // Device pixels per texel along each texel axis.
         let mx = ex / scale.x;
@@ -150,11 +164,13 @@ fn glyph_vertex(vertex: u32, record: u32) -> GlyphOut {
         out.corner = corner;
         out.raster = vec4(entry.location, w, h, GLYPH_TRANSFORMED);
         out.inverse = vec4(my.y, -mx.y, -my.x, mx.x) / det;
-        // The raster grown by a texel each side: the filter's reach.
-        let t = unit * (size + vec2(2.0)) - vec2(1.0);
+        // GLYPH_MARGIN across each edge, in texels: the edges along `my`
+        // lie |det| / |my| device pixels apart per texel of x.
+        let grow = GLYPH_MARGIN / abs(det) * vec2(length(my), length(mx));
+        let t = unit * (size + 2.0 * grow) - grow;
         p = corner + mx * t.x + my * t.y;
-        let half = size * 0.5 + vec2(1.0);
-        centre = corner + mx * (size.x * 0.5) + my * (size.y * 0.5);
+        let half = size * 0.5;
+        centre = corner + mx * half.x + my * half.y;
         ext = abs(mx) * half.x + abs(my) * half.y;
         on_axes = glyph_on_axes(mx) && glyph_on_axes(my);
     }
@@ -187,8 +203,13 @@ fn glyph_cover(in: GlyphOut) -> f32 {
     if in.raster.w == GLYPH_NORMAL {
         return glyph_texel(in.raster, vec2<i32>(floor(d)));
     }
-    // In texels, from the first texel's centre.
-    let r = in.inverse.xy * d.x + in.inverse.zw * d.y - vec2(0.5);
+    // In texels from the raster's top-left corner: nothing outside its box.
+    let q = in.inverse.xy * d.x + in.inverse.zw * d.y;
+    if any(q < vec2(0.0)) || q.x >= f32(in.raster.y) || q.y >= f32(in.raster.z) {
+        return 0.0;
+    }
+    // From the first texel's centre.
+    let r = q - vec2(0.5);
     let base = floor(r);
     let f = r - base;
     let t = vec2<i32>(base);

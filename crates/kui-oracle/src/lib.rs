@@ -354,9 +354,51 @@ mod tests {
         // The raster maps to (4, 4)..(12, 12); inside, every tap is 1.
         assert_eq!(frame.image().get_pixel(5, 5).0, [255, 0, 0, 255]);
         assert_eq!(frame.image().get_pixel(10, 10).0, [255, 0, 0, 255]);
-        // At the edge the filter blends with the zero past the raster.
+        // At the edge the filter blends with the zero past the raster; a
+        // pixel whose centre maps outside the raster's box is not covered.
         let edge = frame.image().get_pixel(4, 8).0[3];
         assert!(edge > 0 && edge < 255, "{edge}");
+        assert_eq!(frame.image().get_pixel(3, 8).0, [0; 4]);
         assert_eq!(frame.image().get_pixel(2, 8).0, [0; 4]);
+    }
+
+    #[test]
+    fn a_quarter_turned_glyph_lands_where_the_turn_puts_its_texels() {
+        // A quarter turn clockwise on the device (y down): the raster's x
+        // axis runs down, its y axis to the left. A 3 x 1 raster lit only at
+        // its first texel, at device (10, 10): its box is x 9..10, y
+        // 10..13, and only the pixel at (9, 10) reads the lit texel, at its
+        // centre (the taps (0, 0) with weight 1). A transposed or mirrored
+        // inverse lights another pixel or none.
+        let palette = palette();
+        let rows = [RowResolved::new(
+            [[0.0, 1.0], [-1.0, 0.0], [10.0, 10.0]],
+            1.0,
+            RowResolved::IDENTITY.clip,
+            RowResolved::UNCLIPPED_BOX,
+        )];
+        let coverage = [255, 0, 0];
+        let slots = [GlyphSlot {
+            generation: 1,
+            size: [3, 1],
+            bearing: [0, 0],
+            coverage: &coverage,
+        }];
+        let glyphs = Glyphs {
+            scale: 1.0,
+            slots: &slots,
+        };
+        let slot = kui_records::SlotRef::new(0, 1).unwrap();
+        let glyph = GlyphRec::new([0.0, 0.0], slot, Paint::slot(1), RowIndex::ZERO);
+        let frame = render_with_glyphs(&scene(&palette, &rows), &glyphs, &[glyph.into()]);
+        let image = frame.image();
+        assert_eq!(image.get_pixel(9, 10).0, [255, 0, 0, 255]);
+        for (x, y) in (0..image.width()).flat_map(|x| (0..image.height()).map(move |y| (x, y))) {
+            if (x, y) != (9, 10) && (x, y) != (9, 11) {
+                assert_eq!(image.get_pixel(x, y).0, [0; 4], "({x}, {y})");
+            }
+        }
+        // (9, 11) reads texel 1 at its centre: 0.
+        assert_eq!(image.get_pixel(9, 11).0[3], 0);
     }
 }
