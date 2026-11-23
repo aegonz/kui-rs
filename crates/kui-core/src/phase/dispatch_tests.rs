@@ -973,30 +973,55 @@ fn pointer_in_a_nested_overlay_is_refused_under_a_plain_root() {
     assert!(w.try_add(band, "band item", at, TAKES).is_ok());
 }
 
-/// An overlay segment ([`SegmentSpec::overlay`]) is an `OVERLAY` node: one
-/// that would take `POINTER` is refused under a plain root, as a nested
-/// overlay, and taken under an overlay root.
+/// An overlay segment ([`SegmentSpec::overlay`]) is an `OVERLAY` node,
+/// though its spec's flags do not say so. Under a plain root, one that
+/// would take `POINTER` is refused, at mount and in `set_flags`, and so is
+/// a `POINTER` node under it. A table root with that segment is an overlay
+/// root: there both are taken.
 #[test]
 fn a_pointer_overlay_segment_is_refused_under_a_plain_root() {
     let mut w = Win::new();
     let root = w.root();
-    let menu = w.add_root("menu", OVERLAY);
-    let spec = MountSpec {
-        flags: NodeFlags::POINTER,
-        ..MountSpec::new(NodeKind::new(1))
-    }
-    .segment(SegmentSpec {
-        overlay: true,
-        root: false,
-    });
-    let mount = |w: &mut Win, parent| {
-        let pad = Win::pad(&w.log, "popup", 100.0, 100.0, TAKES);
-        w.phases.lease().mount(Some(parent), At::End, spec, pad)
+    let segment = |flags| {
+        MountSpec {
+            flags,
+            ..MountSpec::new(NodeKind::new(1))
+        }
+        .segment(SegmentSpec {
+            overlay: true,
+            root: false,
+        })
     };
-    assert_eq!(mount(&mut w, root), Err(NodeError::PointerInNestedOverlay));
-    let popup = mount(&mut w, menu).expect("taken in an overlay root");
-    let flags = w.phases.tree.table.node(popup).map(NodeRef::flags);
-    assert!(flags.is_some_and(|flags| flags.contains(NodeFlags::OVERLAY | NodeFlags::POINTER)));
+    let mount = |w: &mut Win, parent, spec| {
+        let pad = Win::pad(&w.log, "popup", 100.0, 100.0, TAKES);
+        w.phases.lease().mount(parent, At::End, spec, pad)
+    };
+    let refused = NodeError::PointerInNestedOverlay;
+    let at = [0.0, 0.0, 100.0, 100.0];
+    assert_eq!(
+        mount(&mut w, Some(root), segment(NodeFlags::POINTER)),
+        Err(refused)
+    );
+    let popup = mount(&mut w, Some(root), segment(NodeFlags::NONE)).expect("no POINTER");
+    assert_eq!(w.try_add(popup, "item", at, TAKES), Err(refused));
+    assert_eq!(
+        w.phases.lease().set_flags(popup, NodeFlags::POINTER),
+        Err(refused)
+    );
+    let flags = |w: &Win, node| w.phases.tree.table.node(node).map(NodeRef::flags);
+    assert_eq!(
+        flags(&w, popup).map(|flags| flags.contains(NodeFlags::POINTER)),
+        Some(false),
+        "a refused change keeps the flags"
+    );
+
+    // In an overlay root.
+    let menu = mount(&mut w, None, segment(NodeFlags::NONE)).expect("a root");
+    let both = NodeFlags::OVERLAY | NodeFlags::POINTER;
+    let popup = mount(&mut w, Some(menu), segment(NodeFlags::POINTER)).expect("taken");
+    assert!(flags(&w, popup).is_some_and(|flags| flags.contains(both)));
+    let item = w.add(menu, "item", at, TAKES);
+    assert!(flags(&w, item).is_some_and(|flags| flags.contains(both)));
 }
 
 /// A hit inside an overlay root reaches a node under an `OVERLAY` node

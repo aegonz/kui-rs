@@ -961,7 +961,8 @@ impl Body for Nester {
 
 /// A nested reconcile's new reserve reaches the painter before the Paint,
 /// as a Build's does: the ten quads are within it, and no chunk moves on
-/// the frame path. The control, the reserve left at four, is past it.
+/// the frame path. The control, the reserve left at four, is past it. In
+/// both, an equal re-record is cut off.
 #[test]
 fn a_nested_reserve_grows_the_chunk_before_the_paint() {
     for grow in [true, false] {
@@ -992,6 +993,11 @@ fn a_nested_reserve_grows_the_chunk_before_the_paint() {
             (past, past),
             "grow {grow}: {stats:?}"
         );
+        // An equal re-record is still cut off.
+        phases.lease().dirty(leaf, PAINT_LANE);
+        delta.reset();
+        assert!(!phases.frame(false, &mut delta).shown, "grow {grow}");
+        assert_eq!(phases.paint_stats().equal, stats.equal + 1, "grow {grow}");
     }
 }
 
