@@ -689,6 +689,76 @@ fn the_host_wheels_reach_the_board() {
     assert_eq!(*lease.state(st).unwrap().wheel.get(&lease), 47.5);
 }
 
+/// The wheel lines of the log since the last call.
+fn wheels(log: &Log) -> Vec<String> {
+    let mut log = log.lock().unwrap();
+    let wheels = log.iter().filter(|line| line.contains("wheel")).cloned();
+    let wheels = wheels.collect();
+    log.clear();
+    wheels
+}
+
+/// A mouse wheel's clicks: a line each, with no phase. Slow ones, a frame
+/// apart, are each their own dispatch, hit-tested afresh where the pointer
+/// is: the chip hears one over it, the board alone one after the pointer
+/// moves off it, and the chip again once it is back. Fast ones, in one
+/// span, are one dispatch of their sum, at 40 points a line. Controls: a
+/// queue that never coalesces gives each fast click a dispatch of its own,
+/// and one whose wheel replaces the sum keeps one click's 40 points.
+#[test]
+fn slow_wheel_clicks_are_hit_tested_each_and_fast_ones_sum() {
+    let click = |at| WindowEvent::PointerSignal(signal(ScrollDelta::Lines { x: 0.0, y: 1.0 }, at));
+    let both = ["chip wheel 40 None", "board wheel 40 None"];
+    let log = Log::default();
+    let mut core = core_with_chip(&log);
+    for (x, y, heard) in [
+        (10.0, 10.0, &both[..]),
+        (300.0, 300.0, &both[1..]),
+        (20.0, 20.0, &both[..]),
+    ] {
+        core.event(&moved(x, y, core.now));
+        core.event(&click(core.now));
+        let before = core.dispatches();
+        core.build();
+        assert_eq!(core.dispatches() - before, 2, "the move, then the click");
+        assert_eq!(wheels(&log), heard, "at {x} {y}");
+        core.event(&click(core.now));
+        core.build();
+        assert_eq!(core.dispatches() - before, 3, "the next one, alone");
+        assert_eq!(wheels(&log), heard, "again at {x} {y}");
+    }
+    for (planted, dispatches, sum) in [
+        (None, 1, 200),
+        (Some(PendingMutant::NeverCoalesce), 5, 40),
+        (Some(PendingMutant::WheelReplaces), 1, 40),
+    ] {
+        let log = Log::default();
+        let mut core = core_with_chip(&log);
+        if let Some(mutant) = planted {
+            core.core.pending_mut().plant(mutant);
+        }
+        core.event(&moved(10.0, 10.0, core.now));
+        core.build();
+        wheels(&log);
+        for _ in 0..5 {
+            core.event(&click(core.now));
+        }
+        let before = core.dispatches();
+        core.build();
+        let heard = wheels(&log);
+        assert_eq!(core.dispatches() - before, dispatches, "{planted:?}");
+        assert_eq!(heard.len(), 2 * dispatches as usize, "{planted:?}");
+        assert_eq!(
+            heard[..2],
+            [
+                format!("chip wheel {sum} None"),
+                format!("board wheel {sum} None")
+            ],
+            "{planted:?}"
+        );
+    }
+}
+
 /// winit's wheel, through the host's translator as the runner sends it: a
 /// click of 40 points and a trackpad scroll's pan reach the board. (A test
 /// has no current AppKit event, so winit's phase decides.)
