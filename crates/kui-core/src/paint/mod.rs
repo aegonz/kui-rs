@@ -719,6 +719,10 @@ impl Painter {
         rects: &[[f32; 4]],
         scale: f32,
     ) {
+        if !full && scale == self.scale && !self.has_pending() {
+            // Most frames: nothing waits.
+            return;
+        }
         if scale != self.scale {
             self.scale = scale;
             // Every segment root's translation is rounded at the scale, a

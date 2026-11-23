@@ -136,6 +136,13 @@ pub(crate) struct Entry {
     /// before: its shape's lines can change at an unchanged size, so its
     /// Paint runs (taken at the frame's end of Measure).
     pub(crate) repaint: bool,
+    /// It or a node below it declared a segment
+    /// ([`crate::node::NodeFlags::PAINTS`]), so a move of it re-records or
+    /// re-places something: only then is the move listed for Paint
+    /// ([`Layout::paint_moved`]). Set at mount up the ancestors and never
+    /// cleared: an unmount leaves it, which costs only a walk that finds
+    /// nothing.
+    pub(crate) paints: bool,
     /// The commit before last ([`LayoutMutant::CommitHitsPrevious`]).
     #[cfg(feature = "mutants")]
     pub(crate) previous: Option<(Constraints, Size)>,
@@ -152,6 +159,7 @@ impl Entry {
         baseline: None,
         reads_constraints: false,
         repaint: false,
+        paints: false,
         #[cfg(feature = "mutants")]
         previous: None,
     };
@@ -228,6 +236,9 @@ pub(crate) struct Layout {
     pub(crate) resized: Vec<NodeId>,
     /// This frame's nodes whose offset changed ([`super::Phases::moved`]).
     pub(crate) moved: Vec<NodeId>,
+    /// The ones of them that paint or hold a node that paints
+    /// ([`Entry::paints`]): the moves Paint walks.
+    pub(crate) paint_moved: Vec<NodeId>,
     /// Read lists the current outermost run's nested runs left.
     pub(crate) commits: Vec<Deferred>,
     /// Their tails, back to back.
@@ -267,6 +278,7 @@ impl Layout {
             touched: Vec::new(),
             resized: Vec::new(),
             moved: Vec::new(),
+            paint_moved: Vec::new(),
             commits: Vec::new(),
             tails: Vec::new(),
             requests: Vec::new(),
