@@ -321,6 +321,20 @@ impl Changes {
         self.inner.words.len() * 64
     }
 
+    /// Order a flag the window stored before this call against every
+    /// writer's first mark: a read-modify-write of the summary that changes
+    /// nothing. A first mark after it in the summary's order sees the flag
+    /// in its waker; one before it set the summary, which the window's
+    /// next drain then reads even through its one-load check
+    /// ([`Self::is_changed`]). Without it the drain's load and the
+    /// waker's load may both miss the other side's store, and the summary
+    /// stays set with no wake. kui-app calls it when a covered window is
+    /// exposed, after clearing the flag its waker reads; not a frame-path
+    /// call.
+    pub fn barrier(&self) {
+        self.inner.summary.fetch_or(false, Ordering::AcqRel);
+    }
+
     /// Whether a cell changed since the last [`Self::take`].
     pub fn is_changed(&self) -> bool {
         self.inner.summary.load(Ordering::Acquire)

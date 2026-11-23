@@ -1,7 +1,8 @@
 //! loom models of the hand-offs between a writer thread and the UI thread:
 //! the sequence lock of [`Latest`], the claims and recycled slots of
 //! [`Shared`] and its store's compare, the drain's capture into a window's
-//! cell rows, the window's changed bits ([`Changes`]), the inbox (its
+//! cell rows, the window's changed bits ([`Changes`]) and their exposure
+//! barrier against a waker's cover flag, the inbox (its
 //! merge at every push, and the waker a full non-blocking push leaves),
 //! the latest map, and a later window's subscription
 //! to a cell made for several (the pairing per cell shape, and the
@@ -393,6 +394,63 @@ fn changes_never_lose_a_mark_or_its_wake_writer_first() {
 #[test]
 fn changes_never_lose_a_mark_or_its_wake_ui_first() {
     changes_model(false);
+}
+
+/// A covered window exposed while a writer's first mark lands. The
+/// window's waker reads a cover flag (kui-app's) and wakes only when it
+/// is clear. The UI thread clears the flag, orders it with
+/// `Changes::barrier`, then drains as its frame does: the one-load check
+/// first (`Rows::take`). The drain takes the mark, or the writer's waker
+/// saw the window visible and woke it; never neither, which would leave
+/// the summary set with no wake and every later write silent. Run from
+/// both ends.
+fn exposure_model(writer_first: bool) {
+    loom::model(move || {
+        let covered = loom::sync::Arc::new(AtomicBool::new(true));
+        let wakes = std::sync::Arc::new(AtomicUsize::new(0));
+        let changes = {
+            let (covered, wakes) = (loom::sync::Arc::clone(&covered), wakes.clone());
+            Changes::new(64, move || {
+                if !covered.load(loom::sync::atomic::Ordering::Relaxed) {
+                    wakes.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        };
+        let cell = changes.register();
+        let expose = {
+            let changes = changes.clone();
+            move || {
+                covered.store(false, loom::sync::atomic::Ordering::Relaxed);
+                changes.barrier();
+                changes.is_changed() && changes.take(|_| {})
+            }
+        };
+        let (took, cell) = if writer_first {
+            let ui = thread::spawn(expose);
+            cell.set();
+            (ui.join().expect("ui thread"), cell)
+        } else {
+            let writer = thread::spawn(move || {
+                cell.set();
+                cell
+            });
+            let took = expose();
+            (took, writer.join().expect("writer"))
+        };
+        let woke = wakes.load(Ordering::SeqCst) == 1;
+        assert!(took || woke, "the mark was neither taken nor woken");
+        drop(cell);
+    });
+}
+
+#[test]
+fn exposure_never_leaves_a_mark_without_a_wake_writer_first() {
+    exposure_model(true);
+}
+
+#[test]
+fn exposure_never_leaves_a_mark_without_a_wake_ui_first() {
+    exposure_model(false);
 }
 
 /// A producer pushes three events into an inbox of one; the UI thread
