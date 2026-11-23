@@ -301,7 +301,9 @@ impl Args {
 
     /// The load window's run, when there is one: on `--load-display` at
     /// `--load-size`, a bar change on every refresh, the product's
-    /// drawables and link, and the run's name with `-load` after it.
+    /// drawables, link, pace plan, judge rank and GPU end, no trailing
+    /// pass, and the run's name with `-load` after it. The load stays the
+    /// same work across a run's arms.
     pub fn load(&self) -> Option<Self> {
         let display = self.load_display?;
         Some(Self {
@@ -315,6 +317,12 @@ impl Args {
             jitter_seed: None,
             drawables: None,
             keep_link: false,
+            pace_plan: PacePlanArm::GpuEnd,
+            pace_fixed_m_us: None,
+            pace_fixed_e_us: None,
+            pace_judge_rank: None,
+            trailing_pass: false,
+            gpu_end: GpuEndArm::FrameEnd,
             reach_ms: 0.0,
             size: self.load_size,
             load_display: None,
