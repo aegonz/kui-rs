@@ -58,10 +58,13 @@ pub const DEFAULT_HEAP_BYTES: u64 = 4 << 20;
 
 /// Entries the key map holds room for when the device is made for a heap
 /// of `bytes`: one for every 512 heap bytes (8,192 for the default heap;
-/// a 13 px Latin glyph takes about 100 bytes at 1x and 400 at 2x), at
-/// least 1,024. More grow the map, on a writer's thread only.
+/// a 13 px Latin glyph takes about 100 bytes at 1x and 400 at 2x), from
+/// 1,024 to 65,536 (about 4 MB of map and entries). More grow the map, on
+/// a writer's thread only.
 fn reserved_entries(bytes: u64) -> usize {
-    usize::try_from(bytes / 512).unwrap_or(usize::MAX).max(1024)
+    usize::try_from(bytes / 512)
+        .unwrap_or(usize::MAX)
+        .clamp(1024, 65_536)
 }
 
 /// A glyph's coverage raster, as a rasterizer gives it.
@@ -270,9 +273,12 @@ impl AtlasState {
 
     /// Take a block for `key`'s raster and make its entry, being written:
     /// `Ok(None)` when it needs no write (an empty raster, resident at
-    /// once) or the key has an entry already, `Ok(Some((id, location)))`
+    /// once) or the key is resident already, `Ok(Some((id, location)))`
     /// for a block to write, `Err` when it cannot be placed (counted once,
     /// its entry made unplaced) or, asked again, was not (the same `Err`).
+    /// The caller holds the writer lock, as every writer does from `begin`
+    /// to `finish`: an entry still being written was left by a writer that
+    /// panicked, and is made unplaced ([`GlyphUnplaced::Lost`]).
     #[cfg_attr(
         not(feature = "testing"),
         expect(
@@ -286,9 +292,15 @@ impl AtlasState {
         raster: &GlyphRaster<'_>,
     ) -> Result<Option<(u32, u32)>, GlyphUnplaced> {
         if let Some(&id) = self.map.get(&MapKey(key)) {
-            return match self.entries[id as usize].state {
+            let entry = &mut self.entries[id as usize];
+            return match entry.state {
                 State::Unplaced(reason) => Err(reason),
-                State::Writing | State::Resident => Ok(None),
+                State::Resident => Ok(None),
+                State::Writing => {
+                    entry.state = State::Unplaced(GlyphUnplaced::Lost);
+                    self.stats.lost += 1;
+                    Err(GlyphUnplaced::Lost)
+                }
             };
         }
         let bytes = u32::from(raster.size[0]) * u32::from(raster.size[1]);
@@ -596,8 +608,8 @@ mod tests {
             .expect("a block to write");
         assert_eq!(location, 0);
         assert_eq!(state.lookup(a), Lookup::Pending, "being written");
-        assert_eq!(state.begin(a, &raster([4, 4])), Ok(None), "known: no write");
         state.finish(id, 16, true).expect("written");
+        assert_eq!(state.begin(a, &raster([4, 4])), Ok(None), "known: no write");
         assert_eq!(
             state.lookup(a),
             Lookup::Resident {
@@ -686,8 +698,22 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_a_writer_left_half_written_is_lost() {
+        let mut state = state(64);
+        let a = key([9, 0, 0, 0]);
+        assert!(state.begin(a, &raster([2, 2])).unwrap().is_some());
+        // No finish: the writer panicked. The next writer of the key, under
+        // the writer lock, finds it still being written.
+        assert_eq!(state.begin(a, &raster([2, 2])), Err(GlyphUnplaced::Lost));
+        assert_eq!(state.lookup(a), Lookup::Unplaced);
+        assert_eq!(state.begin(a, &raster([2, 2])), Err(GlyphUnplaced::Lost));
+        assert_eq!(state.stats.lost, 1, "counted once");
+    }
+
+    #[test]
     fn the_map_is_reserved_from_the_heap() {
         assert_eq!(reserved_entries(4 << 20), 8192);
         assert_eq!(reserved_entries(64 << 10), 1024, "at least 1,024");
+        assert_eq!(reserved_entries(1 << 30), 65_536, "at most 65,536");
     }
 }
