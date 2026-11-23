@@ -353,7 +353,8 @@ pub struct PaceStart {
     pub gpu_predicted_ns: Option<u64>,
     /// The GPU-end plan held its lead at a bound, at the start (a cold
     /// frame) or at the ceiling (the phase not yet learned): its landing
-    /// moves nothing.
+    /// moves nothing, except that a reserve miss of a lead held at the call
+    /// minimum steps E up ([`crate::Scheduled::held_at_minimum`]).
     pub lead_held: bool,
 }
 
@@ -558,8 +559,12 @@ struct Lead {
     margin_ns: Option<i64>,
     /// The G-time it was planned with.
     gpu_predicted_ns: Option<u64>,
-    /// Held at a bound, cold, or before the phase (GPU-end plan).
+    /// Held at a bound, cold, or before the phase (GPU-end plan), or
+    /// planned on a key the pacer has since left.
     held: bool,
+    /// Held at the call minimum on the key it was planned on
+    /// ([`Scheduled::held_at_minimum`]); cleared when that key is left.
+    held_at_minimum: bool,
 }
 
 /// The next frame's plan.
@@ -744,7 +749,8 @@ impl Default for Pacer {
 }
 
 impl Pacer {
-    /// No display yet. Allocates the reserve and the G-time ring, once.
+    /// No display yet. Allocates the reserve, the G-time ring and the
+    /// one-sided plan's first predictions, once.
     pub fn new() -> Self {
         Self {
             display: None,
@@ -822,16 +828,19 @@ impl Pacer {
 
     /// The frames planned on the key being left (the next plan, the started
     /// frame and those waiting for their readings) are held: their landings
-    /// move nothing on the key followed next.
+    /// move nothing on the key followed next, not even a miss of a lead
+    /// held at the old key's call minimum.
     fn hold_in_flight(&mut self) {
-        for frame in self.unread.iter_mut().flatten() {
-            frame.lead.held = true;
-        }
-        if let Some(pending) = self.pending.as_mut() {
-            pending.lead.held = true;
-        }
-        if let Some(plan) = self.plan.as_mut() {
-            plan.lead.held = true;
+        let leads = self
+            .unread
+            .iter_mut()
+            .flatten()
+            .map(|frame| &mut frame.lead)
+            .chain(self.pending.as_mut().map(|pending| &mut pending.lead))
+            .chain(self.plan.as_mut().map(|plan| &mut plan.lead));
+        for lead in leads {
+            lead.held = true;
+            lead.held_at_minimum = false;
         }
     }
 
@@ -1077,6 +1086,7 @@ impl Pacer {
             lead_ns,
             margin_ns,
             held,
+            held_at_minimum,
         }) = self
             .reserve
             .schedule(self.gpu_predicted, cold, self.fixed_lead_ns)
@@ -1088,6 +1098,7 @@ impl Pacer {
             margin_ns,
             gpu_predicted_ns: predicted,
             held,
+            held_at_minimum,
         };
         if self.plan_kind != PacePlan::OneSided {
             return (lead_ns, lead);
@@ -1248,6 +1259,7 @@ impl Pacer {
             let gpu_end = GpuEndOutcome {
                 margin_ns: frame.lead.margin_ns.unwrap_or(0),
                 held: frame.lead.held || frame.lead.margin_ns.is_none(),
+                held_at_minimum: frame.lead.held_at_minimum && frame.lead.margin_ns.is_some(),
                 predicted_ns: frame.lead.gpu_predicted_ns.unwrap_or(0),
                 measured: frame
                     .gpu_ns
@@ -3571,7 +3583,8 @@ mod tests {
 
     /// A path change, or a plan change, holds the frames planned on the key
     /// it leaves (the started frame and those waiting for their readings):
-    /// their landings move nothing on the new key. The G-times of frames called before it
+    /// their landings move nothing on the new key, not even a miss of one
+    /// held at the old key's call minimum. The G-times of frames called before it
     /// join neither the new path's prediction nor its count of eight, though
     /// a frame waiting for its reading still takes its own; the next frame's
     /// G-time joins (the positive control).
@@ -3592,13 +3605,32 @@ mod tests {
             !before.is_empty() && before.iter().all(|&(_, held)| !held),
             "{before:?}"
         );
+        // As if their leads were held at the windowed key's minimum.
+        for frame in sim.pacer.unread.iter_mut().flatten() {
+            frame.lead.held_at_minimum = true;
+        }
+        if let Some(pending) = sim.pacer.pending.as_mut() {
+            pending.lead.held_at_minimum = true;
+        }
         sim.pacer.set_path(PacePath {
             full_screen: true,
             ..PacePath::WINDOWED
         });
         let after = in_flight(&sim.pacer);
         assert!(after.iter().all(|&(_, held)| held), "{after:?}");
-        assert!(sim.pacer.pending.is_some_and(|pending| pending.lead.held));
+        assert!(
+            sim.pacer
+                .unread
+                .iter()
+                .flatten()
+                .all(|frame| !frame.lead.held_at_minimum),
+            "no longer this key's minimum"
+        );
+        assert!(
+            sim.pacer
+                .pending
+                .is_some_and(|pending| pending.lead.held && !pending.lead.held_at_minimum)
+        );
         let newest = sim.frames - 1;
         sim.pacer.on_gpu_time(newest, 9 * MS);
         assert_eq!(sim.pacer.gpu.pushed(), 0, "the old path's G-time");
@@ -3656,26 +3688,47 @@ mod tests {
     }
 
     /// F-245: the one-sided plan's g_ref is the median of the first 256
-    /// predictions, as the offline proof took it, not the median G-time. On
-    /// G-times of 1.0, 1.0, 1.0 and 1.4 ms in turn, every prediction is
-    /// 1.4 ms (the 0.9 quantile, under the cap) and so is g_ref, where the
-    /// median G-time, the baseline before, is 1.0 ms: the fallback then
-    /// called every frame 0.4 ms early. A clear starts it over.
+    /// predictions, as the offline proof took it, not the median G-time.
+    /// G-times of 1.0, then 1.5, then 2.0 ms give predictions whose median
+    /// (1.5 ms) is none of the first, the last, the largest or the 0.9
+    /// quantile. A clear starts it over, and the next 256 predictions set
+    /// it again.
     #[test]
     fn g_ref_is_the_median_of_the_first_256_predictions() {
         let mut pacer = Pacer::new();
-        let gpu = |id: u64| if id % 4 == 3 { 1_400 * US } else { MS };
-        // The 8th G-time gives the first prediction, the 263rd the 256th.
-        for id in 0..262 {
-            pacer.on_gpu_time(id, gpu(id));
-        }
-        assert_eq!(pacer.gpu_prediction(), Some(1_400 * US));
-        assert_eq!(pacer.gpu.median_ns(), Some(MS));
-        assert_eq!(pacer.gpu_ref, None, "255 predictions");
-        pacer.on_gpu_time(262, gpu(262));
-        assert_eq!(pacer.gpu_ref, Some(1_400 * US));
+        let gpu = |id: u64| match id {
+            0..107 => MS,
+            107..200 => 1_500 * US,
+            _ => 2 * MS,
+        };
+        let feed = |pacer: &mut Pacer, from: u64| {
+            let mut predictions = Vec::new();
+            // The 8th G-time gives the first prediction, the 263rd the
+            // 256th.
+            for id in from..from + 262 {
+                pacer.on_gpu_time(id, gpu(id - from));
+                predictions.extend(pacer.gpu_prediction());
+                assert_eq!(pacer.gpu_ref, None, "{} predictions", predictions.len());
+            }
+            pacer.on_gpu_time(from + 262, gpu(262));
+            predictions.extend(pacer.gpu_prediction());
+            predictions
+        };
+        let mut predictions = feed(&mut pacer, 0);
+        assert_eq!(predictions.len(), 256);
+        let (first, last) = (predictions[0], predictions[255]);
+        predictions.sort_unstable();
+        let median = predictions[128];
+        assert_eq!(median, 1_500 * US);
+        assert!(median != first && median != last && median != predictions[255]);
+        assert!(median != predictions[230], "the 0.9 quantile");
+        assert_eq!(pacer.gpu_ref, Some(median));
+        assert_eq!(pacer.gpu.median_ns(), Some(2 * MS), "not the median G-time");
         pacer.clear_gpu();
         assert_eq!((pacer.gpu_ref, pacer.gpu_ref_len), (None, 0));
+        let from = pacer.gpu_from_id;
+        assert_eq!(feed(&mut pacer, from).len(), 256);
+        assert_eq!(pacer.gpu_ref, Some(median), "set again after the clear");
     }
 
     /// The fallback, m' = m + max(0, g_hat − g_ref): g_ref is the median

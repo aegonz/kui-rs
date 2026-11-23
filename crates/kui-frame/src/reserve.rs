@@ -165,6 +165,10 @@
 //!   remembered, and its miss does not end the fast descent. A frame held
 //!   at the minimum was called earlier than E asked, so its reserve miss is
 //!   E's, as an unheld frame's is: E steps up and the miss is remembered.
+//!   That is known from the plan ([`Scheduled::held_at_minimum`]), not the
+//!   call lead: a frame planned on another key and read on this one (in
+//!   flight across a path or plan change) is held and moves nothing,
+//!   whatever its lead.
 //!   A frame whose G-time was not known at its reading moves nothing: on
 //!   time it is held, late it is the GPU's (below), so E never steps down
 //!   on frames whose GPU end it cannot see. Skipping held frames alone does
@@ -177,8 +181,11 @@
 //!   down never plans the median frame under the minimum. That floor is
 //!   read when a step is due, and steps fall in G-time bursts (the frames
 //!   that count are the ones with a high g_hat), so E can still sit below
-//!   the minimum once the G-time falls back; the misses of the frames then
-//!   held at the minimum lift it. E itself stays within [−T, 3/4 T].
+//!   the minimum once the G-time falls back, and a step never raises it. A
+//!   reserve miss of a frame then held at the minimum steps E up, but such
+//!   a frame's GPU end lead is no lower than E would have given it, so the
+//!   judge reads most of those misses as the compositor's and E can stay
+//!   there. E itself stays within [−T, 3/4 T].
 //! - **The step up** is [`PACED_MARGIN_STEP_UP`], added: 1.25 m has no
 //!   meaning for a negative E (the panel's was about −0.7 ms in the proof).
 //! - **The judge** compares GPU end leads, target − (submit + G-time): a
@@ -413,9 +420,13 @@ pub struct GpuEndOutcome {
     /// The margin E it was planned with (0 when it was planned with none).
     pub margin_ns: i64,
     /// Its call lead was held at a bound, or it was planned cold or with no
-    /// E: it moves nothing, unless it was held at the call minimum and is a
-    /// reserve miss (see the module docs).
+    /// E, or on another key: it moves nothing, unless `held_at_minimum` and
+    /// it is a reserve miss (see the module docs).
     pub held: bool,
+    /// Its lead, E + g_hat on this key, was raised to the call minimum
+    /// ([`Scheduled::held_at_minimum`]); `held` is then `true`. A frame
+    /// planned on another key never is, whatever its call lead.
+    pub held_at_minimum: bool,
     /// The G-time it was planned with, ns (0 for none).
     pub predicted_ns: u64,
     /// Its measured GPU end (its submit's return plus its G-time, on the
@@ -436,6 +447,10 @@ pub struct Scheduled {
     /// cold: it moves nothing, unless it was held at the call minimum and
     /// misses (see the module docs). Always `false` on a call-lead key.
     pub held: bool,
+    /// An end-lead key's E + g_hat fell under the call minimum and was
+    /// raised to it (`held` is then `true`): a reserve miss of the frame is
+    /// E's. Always `false` on a cold plan and on a call-lead key.
+    pub held_at_minimum: bool,
 }
 
 /// One frame joined with its drawable's presented reading. Stamps are
@@ -496,8 +511,9 @@ pub struct ReserveCounts {
     pub steps_down: u64,
     /// Reserve misses, the ones that moved nothing included.
     pub reserve_misses: u64,
-    /// Paced keys: reserve misses read while the lead window was young,
-    /// which stepped up but were not remembered (see the module docs).
+    /// Paced keys: reserve misses read while the lead window was young and
+    /// not answered already by an earlier step up; each stepped up (unless
+    /// at the ceiling) but was not remembered (see the module docs).
     pub young_misses: u64,
     /// Cost misses.
     pub cost_misses: u64,
@@ -572,8 +588,8 @@ pub struct ReserveEntry {
     /// [`LEAD_WINDOW_FRAMES`]: fewer, and it is young (see the module docs).
     window_frames: u32,
     /// An end-lead key's median of the newest eight G-times at its latest
-    /// warm plan, its step down's floor's (see the module docs); `None`
-    /// before one.
+    /// warm plan: E does not step down below the call minimum less this
+    /// (see the module docs). `None` before one.
     recent_gpu_ns: Option<i64>,
     counts: ReserveCounts,
 }
@@ -808,14 +824,18 @@ impl ReserveEntry {
     fn reserve_miss(&mut self, frame_reserve_ns: i64, presented_ns: u64) {
         self.counts.reserve_misses += 1;
         self.clean_run = 0;
+        // Planned before an earlier miss stepped up: answered already. It
+        // neither ends the fast descent nor counts as young, so a frame in
+        // flight across the lead window's 600th frame cannot turn a young
+        // miss into a remembered one.
+        if frame_reserve_ns.saturating_add(SAME_RESERVE_NS) < self.reserve_ns {
+            return;
+        }
         let young = self.paced && self.window_frames < LEAD_WINDOW_FRAMES;
         if young {
             self.counts.young_misses += 1;
         } else {
             self.missed = true;
-        }
-        if frame_reserve_ns.saturating_add(SAME_RESERVE_NS) < self.reserve_ns {
-            return;
         }
         let m = self.reserve_ns;
         if !young {
@@ -865,7 +885,7 @@ impl ReserveEntry {
         if self.end_lead {
             // A GPU event holds frames at the ceiling: their misses say
             // nothing of the phase.
-            let landing = self.late_end_lead(outcome, frame_reserve_ns, lead);
+            let landing = self.late_end_lead(outcome, lead);
             if at_ceiling && landing != Landing::GpuMiss {
                 self.forget_phase();
             }
@@ -883,15 +903,9 @@ impl ReserveEntry {
     }
 
     /// An end-lead key's frame one refresh late, its call in time: the
-    /// GPU's, the compositor's, or E's (see the module docs). `call_lead_ns`
-    /// is the call lead it was planned with; `lead` is its GPU end lead,
-    /// `None` when its G-time was not known at its reading.
-    fn late_end_lead(
-        &mut self,
-        outcome: &PresentedOutcome,
-        call_lead_ns: i64,
-        lead: Option<i64>,
-    ) -> Landing {
+    /// GPU's, the compositor's, or E's (see the module docs). `lead` is its
+    /// GPU end lead, `None` when its G-time was not known at its reading.
+    fn late_end_lead(&mut self, outcome: &PresentedOutcome, lead: Option<i64>) -> Landing {
         let gpu = outcome.gpu_end.unwrap_or_default();
         let overran = gpu
             .measured
@@ -905,10 +919,10 @@ impl ReserveEntry {
             return Landing::CompositorMiss;
         }
         // Held at the minimum, the frame was called earlier than E asked
-        // and still missed: E's miss, and E is too low. Held at the ceiling
-        // or planned cold, its lead was not E's: counted, E stays.
-        let at_minimum = call_lead_ns <= self.min_ns.saturating_add(SAME_RESERVE_NS);
-        if gpu.held && !at_minimum {
+        // and still missed: E's miss, and E is too low. Held at the ceiling,
+        // planned cold or planned on another key, its lead was not E's:
+        // counted, E stays.
+        if gpu.held && !gpu.held_at_minimum {
             self.counts.reserve_misses += 1;
             self.clean_run = 0;
             return Landing::ReserveMiss;
@@ -944,8 +958,8 @@ impl ReserveEntry {
     }
 
     /// A display or present-mode change: the clean count, the recent steps
-    /// up, the phase and the recent leads start over; m and the remembered
-    /// miss, which belong to the display, stay.
+    /// up, the phase, the recent leads and the stored G-time median start
+    /// over; m and the remembered miss, which belong to the display, stay.
     const fn restart_learning(&mut self) {
         self.clean_run = 0;
         self.recent_steps_up = [0; OSCILLATION_STEPS_UP];
@@ -954,6 +968,7 @@ impl ReserveEntry {
         self.leads = [i64::MAX; LEAD_BLOCKS];
         self.lead_frames = 0;
         self.window_frames = 0;
+        self.recent_gpu_ns = None;
     }
 
     /// The key.
@@ -1119,7 +1134,9 @@ impl ReserveController {
     ///   E being `fixed` (a measurement arm's) or the key's own, which its
     ///   first such frame anchors at [`PACED_RESERVE_START`] less the
     ///   prediction's recent median. The ceiling and the start are held
-    ///   (they move nothing), as is a lead a bound held.
+    ///   (they move nothing), as is a lead a bound held, except that a
+    ///   reserve miss of a lead raised to the call minimum is E's
+    ///   ([`Scheduled::held_at_minimum`]).
     pub fn schedule(
         &mut self,
         gpu: Option<GpuPrediction>,
@@ -1137,6 +1154,7 @@ impl ReserveController {
                 lead_ns,
                 margin_ns: None,
                 held: false,
+                held_at_minimum: false,
             });
         }
         let start = signed_nanos(PACED_RESERVE_START);
@@ -1155,6 +1173,7 @@ impl ReserveController {
                 lead_ns,
                 margin_ns: fixed.or(entry.anchored.then_some(entry.reserve_ns)),
                 held: true,
+                held_at_minimum: false,
             });
         };
         if !entry.anchored {
@@ -1163,11 +1182,13 @@ impl ReserveController {
         }
         entry.recent_gpu_ns = Some(signed(recent_median_ns));
         let margin = fixed.unwrap_or(entry.reserve_ns);
-        let (lead_ns, held) = entry.within_call_bounds(margin.saturating_add(signed(g)));
+        let want = margin.saturating_add(signed(g));
+        let (lead_ns, held) = entry.within_call_bounds(want);
         Some(Scheduled {
             lead_ns,
             margin_ns: Some(margin),
             held,
+            held_at_minimum: lead_ns > want,
         })
     }
 
@@ -2805,6 +2826,7 @@ mod tests {
             gpu_end: Some(GpuEndOutcome {
                 margin_ns: plan.margin_ns.unwrap_or(0),
                 held: plan.held || plan.margin_ns.is_none(),
+                held_at_minimum: plan.held_at_minimum && plan.margin_ns.is_some(),
                 predicted_ns: predicted,
                 measured: gpu.map(|gpu| (submitted + gpu, gpu)),
             }),
@@ -2825,6 +2847,7 @@ mod tests {
                 lead_ns: ceiling,
                 margin_ns: None,
                 held: true,
+                held_at_minimum: false,
             }),
             "the ceiling until the phase is learned"
         );
@@ -2839,6 +2862,7 @@ mod tests {
                 lead_ns: signed(1_500 * US),
                 margin_ns: Some(signed(100 * US)),
                 held: false,
+                held_at_minimum: false,
             })
         );
         (controller, 1)
@@ -2874,6 +2898,7 @@ mod tests {
             lead_ns: start,
             margin_ns: None,
             held: true,
+            held_at_minimum: false,
         };
         assert_eq!(controller.schedule(None, false, None), Some(cold));
         assert_eq!(
@@ -2961,14 +2986,14 @@ mod tests {
     /// below. Its reserve miss is E's (it was called earlier than E asked):
     /// E steps up, here in a young window, so the miss is not remembered.
     #[test]
-    fn a_lead_held_at_the_minimum_counts_only_its_miss() {
+    fn a_lead_held_at_the_minimum_is_es_only_when_it_misses() {
         let (mut controller, mut k) = end_lead_panel();
         // A 0.2 ms GPU time puts E + g_hat under the 0.5 ms minimum.
         for _ in 0..2 * FAST {
             let plan = controller
                 .schedule(Some(prediction(200 * US)), false, None)
                 .expect("a key");
-            assert!(plan.held);
+            assert!(plan.held && plan.held_at_minimum);
             let frame = gpu_frame(k, plan, 200 * US, Some(200 * US), 0);
             assert_eq!(controller.observe(&frame, Some(0)), Landing::Clean);
             k += 1;
@@ -3031,6 +3056,7 @@ mod tests {
             lead_ns: lead_us * 1_000,
             margin_ns: Some(margin_us * 1_000),
             held: false,
+            held_at_minimum: false,
         };
         let later_call = |k| gpu_frame(k, at(1_000, 100), 900 * US, Some(900 * US), 1);
         let longer_gpu = |k| gpu_frame(k, at(1_500, 100), 1_400 * US, Some(1_700 * US), 1);
@@ -3142,16 +3168,23 @@ mod tests {
     /// Which held frame's miss is E's: one held at the minimum was called
     /// earlier than E asked and still missed, so E steps up, the miss is
     /// remembered and the fast descent is over, as for an unheld frame's
-    /// miss (the positive control). One held at the ceiling was called
-    /// later than E asked: it moves nothing (it forgets the phase, as any
-    /// miss at the ceiling does), and E steps down again after 120 clean
-    /// frames.
+    /// miss (the positive control). The judge comes first: the same frame
+    /// whose GPU end leads as much as a recent clean frame's is the
+    /// compositor's. One held at the ceiling was called later than E asked,
+    /// one planned cold was not planned with E, and one held at another
+    /// key's minimum (in flight across a path change: held, not at this
+    /// key's minimum) was not this E's: each moves nothing (the ceiling's
+    /// forgets the phase, as any miss there does), and E steps down again
+    /// after 120 clean frames.
     #[test]
     fn a_miss_held_at_the_minimum_is_es_and_one_at_the_ceiling_is_not() {
-        #[derive(Clone, Copy, PartialEq, Eq)]
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
         enum Held {
             Minimum,
+            MinimumCompositor,
             Ceiling,
+            Cold,
+            OtherKey,
             No,
         }
         let after = |held: Held| {
@@ -3163,35 +3196,64 @@ mod tests {
             // 0.4 ms prediction holds the call at the 0.5 ms minimum (E +
             // 0.4 ms is under it), a 6.5 ms one at the 6.25 ms ceiling; each
             // frame's GPU end, 0.3 ms past its prediction, leads by under
-            // -50 us.
+            // -50 us. The compositor's frame's GPU runs as predicted: its
+            // end, held at the minimum, leads by 200 us.
             let predicted = match held {
-                Held::Minimum => 400 * US,
+                Held::Minimum | Held::MinimumCompositor | Held::OtherKey => 400 * US,
                 Held::Ceiling => 6_500 * US,
-                Held::No => 1_400 * US,
+                Held::Cold | Held::No => 1_400 * US,
             };
-            let plan = controller
-                .schedule(Some(prediction(predicted)), false, None)
+            let mut plan = controller
+                .schedule(Some(prediction(predicted)), held == Held::Cold, None)
                 .expect("a key");
-            assert_eq!(plan.held, held != Held::No);
-            let late = gpu_frame(k, plan, predicted, Some(predicted + 300 * US), 1);
-            assert_eq!(controller.observe(&late, Some(0)), Landing::ReserveMiss);
+            assert_eq!(plan.held, held != Held::No, "{held:?}");
+            if held == Held::OtherKey {
+                // What `Pacer::hold_in_flight` makes of it.
+                plan.held_at_minimum = false;
+            }
+            let gpu = match held {
+                Held::MinimumCompositor => predicted,
+                _ => predicted + 300 * US,
+            };
+            let late = gpu_frame(k, plan, predicted, Some(gpu), 1);
+            let landing = controller.observe(&late, Some(0));
             let e = controller.reserve_ns();
             let remembered = memory(&controller).0.is_some();
+            let steps_up = counts(&controller).steps_up;
             clean_gpu_frames(&mut controller, k + 1, FAST, 1_400 * US);
-            (e, remembered, controller.reserve_ns())
+            (landing, e, remembered, steps_up, controller.reserve_ns())
         };
-        let (e, remembered, after_e) = after(Held::Minimum);
-        assert_eq!(e, Some(-signed(50 * US)), "the miss at the minimum steps E up");
-        assert!(remembered, "and is remembered");
-        assert_eq!(after_e, e, "the fast descent is over");
-        let (e, remembered, after_e) = after(Held::No);
-        assert_eq!(e, Some(-signed(50 * US)), "an unheld miss steps E up");
-        assert!(remembered);
-        assert_eq!(after_e, e, "no step in 120 frames after it");
-        let (e, remembered, after_e) = after(Held::Ceiling);
-        assert_eq!(e, Some(-signed(150 * US)), "the miss at the ceiling moved nothing");
-        assert!(!remembered);
-        assert_eq!(after_e, Some(-signed(200 * US)), "a step after 120 clean frames");
+        for held in [Held::Minimum, Held::No] {
+            let (landing, e, remembered, steps_up, after_e) = after(held);
+            assert_eq!(landing, Landing::ReserveMiss, "{held:?}");
+            assert_eq!(e, Some(-signed(50 * US)), "{held:?}: the miss steps E up");
+            assert!(remembered, "{held:?}: and is remembered");
+            assert_eq!(steps_up, 1, "{held:?}");
+            assert_eq!(after_e, e, "{held:?}: the fast descent is over");
+        }
+        let (landing, e, remembered, steps_up, after_e) = after(Held::MinimumCompositor);
+        assert_eq!(landing, Landing::CompositorMiss, "the judge first");
+        assert_eq!(
+            (e, remembered, steps_up),
+            (Some(-signed(150 * US)), false, 0)
+        );
+        assert_eq!(after_e, Some(-signed(200 * US)));
+        for held in [Held::Ceiling, Held::Cold, Held::OtherKey] {
+            let (landing, e, remembered, steps_up, after_e) = after(held);
+            assert_eq!(landing, Landing::ReserveMiss, "{held:?}");
+            assert_eq!(
+                e,
+                Some(-signed(150 * US)),
+                "{held:?}: the miss moved nothing"
+            );
+            assert!(!remembered, "{held:?}");
+            assert_eq!(steps_up, 0, "{held:?}");
+            assert_eq!(
+                after_e,
+                Some(-signed(200 * US)),
+                "{held:?}: a step after 120 frames"
+            );
+        }
     }
 
     /// The current key's remembered miss, and its young misses (F-244).
@@ -3262,6 +3324,91 @@ mod tests {
         assert_eq!(after, Some(-signed(100 * US)), "the fast descent goes on");
     }
 
+    /// The lead window is young up to its 600th frame read: a miss on the
+    /// 599th steps E up and is not remembered, and a frame in flight
+    /// planned with the old E that misses on the 600th is answered already:
+    /// it ends neither the fast descent nor counts as young. A miss on the
+    /// 600th frame of a full window is remembered (the positive control).
+    #[test]
+    fn the_lead_window_is_young_to_its_600th_frame() {
+        let run = |clean: u64, in_flight: bool| {
+            // end_lead_panel reads one frame: `clean` more make the window
+            // 1 + clean frames old at the miss.
+            let (mut controller, k) = end_lead_panel();
+            let k = clean_gpu_frames(&mut controller, k, clean, 1_400 * US);
+            let plan = controller
+                .schedule(Some(prediction(1_400 * US)), false, None)
+                .expect("a key");
+            let late = |k| gpu_frame(k, plan, 1_400 * US, Some(1_600 * US), 1);
+            assert_eq!(controller.observe(&late(k), Some(0)), Landing::ReserveMiss);
+            let mut k = k + 1;
+            if in_flight {
+                assert_eq!(controller.observe(&late(k), Some(0)), Landing::ReserveMiss);
+                k += 1;
+            }
+            let up = controller.reserve_ns();
+            let remembered = memory(&controller);
+            let steps_up = counts(&controller).steps_up;
+            clean_gpu_frames(&mut controller, k, FAST, 1_400 * US);
+            (up, remembered, steps_up, controller.reserve_ns())
+        };
+        let young = LEAD_WINDOW - 2;
+        // 598 clean frames: four steps down, E from 100 to -100 us.
+        let (up, remembered, steps_up, after) = run(young, true);
+        assert_eq!(up, Some(0), "one step up for both misses");
+        assert_eq!((remembered, steps_up), ((None, 1), 1), "young, once");
+        assert_eq!(after, Some(-signed(50 * US)), "the fast descent goes on");
+        let (up, remembered, _, after) = run(young + 1, false);
+        assert_eq!(up, Some(0));
+        assert_eq!(remembered.1, 0, "the 600th frame is not young");
+        assert!(remembered.0.is_some());
+        assert_eq!(after, up, "the descent is over");
+    }
+
+    /// A phase learned on late frames is moved by two frames landing a
+    /// refresh before it (see `lateness`), and the lead window starts over
+    /// with it: a miss after a full window is then young. Without the move,
+    /// the same miss is remembered (the positive control).
+    #[test]
+    fn a_phase_moved_early_starts_the_lead_window_over() {
+        let run = |moved: bool| {
+            let mut controller = ReserveController::new();
+            controller.follow_end_lead(PANEL_END, Duration::from_nanos(T120));
+            // The first frame lands a refresh late; read with a depth of 1,
+            // it starts the phase there.
+            let first = controller
+                .schedule(Some(prediction(1_400 * US)), false, None)
+                .expect("a plan");
+            let landing = controller.observe(&gpu_frame(0, first, 0, Some(1_400 * US), 1), Some(1));
+            assert_eq!(landing, Landing::Clean);
+            let mut k = 1;
+            let mut frames = |controller: &mut ReserveController, n: u64, refreshes: u64| {
+                for _ in 0..n {
+                    let plan = controller
+                        .schedule(Some(prediction(1_400 * US)), false, None)
+                        .expect("a key");
+                    let frame = gpu_frame(k, plan, 1_400 * US, Some(1_400 * US), refreshes);
+                    assert_eq!(controller.observe(&frame, Some(1)), Landing::Clean);
+                    k += 1;
+                }
+            };
+            frames(&mut controller, LEAD_WINDOW, 1);
+            // Two frames a refresh earlier: the second moves the phase.
+            frames(&mut controller, 2, if moved { 0 } else { 1 });
+            let refreshes = if moved { 1 } else { 2 };
+            let plan = controller
+                .schedule(Some(prediction(1_400 * US)), false, None)
+                .expect("a key");
+            let late = gpu_frame(k, plan, 1_400 * US, Some(1_700 * US), refreshes);
+            assert_eq!(controller.observe(&late, Some(1)), Landing::ReserveMiss);
+            memory(&controller)
+        };
+        assert_eq!(run(true), (None, 1), "young after the move");
+        let control = run(false);
+        assert_eq!(control.1, 0);
+        assert!(control.0.is_some(), "remembered");
+    }
+
     /// The same guard on a call-lead paced key: a miss in the first frames
     /// steps m up by the paced step and is not remembered, and m keeps
     /// descending at the fast rate; after a full window it is remembered.
@@ -3312,8 +3459,11 @@ mod tests {
     /// call minimum less the median of the newest eight G-times at the
     /// latest plan, so the median frame is never planned under the minimum
     /// by a step down. With a 0.9 ms G-time, E descends from its 0.6 ms
-    /// anchor to 500 - 900 = -400 us and stays there, and no frame is held;
-    /// when the G-time rises to 1.2 ms the floor follows it down.
+    /// anchor to 500 - 900 = -400 us and stays there, and no frame is held.
+    /// A 1.2 ms prediction over the same 0.9 ms median moves the floor
+    /// nothing (it is the median's); when the G-time rises to 1.2 ms the
+    /// floor follows it down; when it falls back, the floor rises over E
+    /// and E stays: a step down never raises it.
     #[test]
     fn e_never_steps_below_the_call_minimum_less_the_recent_g_time() {
         let mut controller = ReserveController::new();
@@ -3322,11 +3472,67 @@ mod tests {
             .schedule(Some(prediction(900 * US)), false, None)
             .expect("a plan");
         controller.observe(&gpu_frame(0, first, 0, Some(900 * US), 0), Some(0));
-        let k = clean_gpu_frames(&mut controller, 1, 40 * FAST, 900 * US);
+        let mut k = clean_gpu_frames(&mut controller, 1, 40 * FAST, 900 * US);
         assert_eq!(controller.reserve_ns(), Some(-signed(400 * US)));
-        assert_eq!(counts(&controller).frames_held, 1, "the cold first frame only");
-        clean_gpu_frames(&mut controller, k, 10 * FAST, 1_200 * US);
+        assert_eq!(
+            counts(&controller).frames_held,
+            1,
+            "the cold first frame only"
+        );
+        let tail = GpuPrediction {
+            predicted_ns: 1_200 * US,
+            recent_median_ns: 900 * US,
+        };
+        for _ in 0..10 * FAST {
+            let plan = controller.schedule(Some(tail), false, None).expect("a key");
+            let frame = gpu_frame(k, plan, 1_200 * US, Some(1_200 * US), 0);
+            assert_eq!(controller.observe(&frame, Some(0)), Landing::Clean);
+            k += 1;
+        }
+        assert_eq!(
+            controller.reserve_ns(),
+            Some(-signed(400 * US)),
+            "the median's floor"
+        );
+        let k = clean_gpu_frames(&mut controller, k, 10 * FAST, 1_200 * US);
         assert_eq!(controller.reserve_ns(), Some(-signed(700 * US)));
+        clean_gpu_frames(&mut controller, k, 10 * FAST, 900 * US);
+        assert_eq!(
+            controller.reserve_ns(),
+            Some(-signed(700 * US)),
+            "never raised"
+        );
+        assert_eq!(counts(&controller).steps_up, 0);
+    }
+
+    /// A restart (the key followed again) forgets the stored G-time median
+    /// with the rest of the key's learning: frames read before the next
+    /// warm plan step E down with no anti-windup floor, not with the old
+    /// one. Through the pacer no such frame counts (every frame before the
+    /// first warm plan is held), so this is the controller's own contract.
+    #[test]
+    fn a_restart_forgets_the_stored_g_time_median() {
+        let mut controller = ReserveController::new();
+        controller.follow_end_lead(PANEL_END, Duration::from_nanos(T120));
+        let first = controller
+            .schedule(Some(prediction(900 * US)), false, None)
+            .expect("a plan");
+        controller.observe(&gpu_frame(0, first, 0, Some(900 * US), 0), Some(0));
+        let k = clean_gpu_frames(&mut controller, 1, 40 * FAST, 900 * US);
+        let e = controller.reserve_ns().expect("a key");
+        assert_eq!(e, -signed(400 * US), "at the floor");
+        assert!(controller.follow_end_lead(PANEL_END, Duration::from_nanos(T120)));
+        let plan = Scheduled {
+            lead_ns: e + signed(900 * US),
+            margin_ns: Some(e),
+            held: false,
+            held_at_minimum: false,
+        };
+        for i in 0..2 * FAST {
+            let frame = gpu_frame(k + i, plan, 900 * US, Some(900 * US), 0);
+            assert_eq!(controller.observe(&frame, Some(0)), Landing::Clean);
+        }
+        assert!(controller.reserve_ns().expect("a key") < e, "no floor");
     }
 
     /// A GPU miss of a frame called at the ceiling (a GPU event holds frames
@@ -3343,6 +3549,7 @@ mod tests {
                 lead_ns: signed(T120 * 3 / 4),
                 margin_ns: Some(signed(100 * US)),
                 held: false,
+                held_at_minimum: false,
             };
             let late = gpu_frame(k, held, 1_400 * US, gpu, 1);
             let landing = controller.observe(&late, Some(0));
