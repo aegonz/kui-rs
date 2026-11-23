@@ -383,11 +383,12 @@ fn a_commit_that_never_hits_is_caught() {
     hunt_layout(LayoutMutant::NeverHits, Check::Lanes);
 }
 
-/// The long hunt's ops: the slowest planted dry bug (`NoDryWalk`, seen by
-/// the layout) shows at about step 4,080 (about 18,300 ops, with the text
-/// leaves), under half of this. Its place moves with the generator's rules
-/// and the leaves' text: it was at 5,700 ops before the text leaves, and
-/// at 8,600 with a word stride that left words out.
+/// The long hunt's ops: the slowest planted dry bugs (`CommitHitsSpare`
+/// and `NoDryWalk`, seen by the layout) show at about step 343 (about
+/// 1,560 ops). Their place moves with the generator's rules and the text
+/// leaves' words: `NoDryWalk` showed at 5,700 ops before the text leaves
+/// and at 8,600 to 18,300 as their words changed, so the cap keeps a wide
+/// margin.
 const LONG_HUNT: usize = 40_000;
 
 /// Design §8's example: a dry query under c1, a commit under c2, then a

@@ -82,8 +82,8 @@
 //!   the window and changes its scale;
 //! - text (F-211c): a node of kind 1, 2, 3, 9, 10 or 11 below a root is a
 //!   text leaf. Below its children it shows `Words` of its kind and its
-//!   Measure reads' sum (none, or 5 to 23 words, a hard newline among them
-//!   at times), in one of three styles by its kind: wrapping, one line cut
+//!   Measure reads' sum (none, or 5 to 23 words, a quarter of them broken
+//!   by a hard newline), in one of three styles by its kind: wrapping, one line cut
 //!   by an ellipsis, or two lines tracked tighter, which can break
 //!   otherwise at an unchanged size. The
 //!   live leaf measures it through the window's engine
@@ -394,9 +394,9 @@ fn oracle_text() -> &'static (TextConfig, [StyleId; 3]) {
 }
 
 /// A text leaf's text, from its kind and its Measure reads' sum (a leaf
-/// with no reads still shows text): none, or 5 to 23 words, a hard
-/// newline among them at times, so it is sometimes empty, and at the
-/// oracle's widths it mostly wraps or is cut.
+/// with no reads still shows text): none, or 5 to 23 words, a quarter of
+/// them broken in the middle by a hard newline, so it is sometimes empty,
+/// and at the oracle's widths it mostly wraps or is cut.
 struct Words {
     kind: u16,
     sum: u64,
@@ -404,21 +404,28 @@ struct Words {
 
 impl fmt::Display for Words {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        const WORDS: [&str; 9] = [
-            "fill", "spread", "ladder", "bid", "resting", "depth", "queue", "touch", "\n",
+        const WORDS: [&str; 8] = [
+            "fill", "spread", "ladder", "bid", "resting", "depth", "queue", "touch",
         ];
         let seed = self.sum.wrapping_add(u64::from(self.kind));
         let count = match seed % 8 {
             0 => 0,
             n => 3 * n + 2,
         };
+        // A quarter of the texts (by other bits than the count's) take a
+        // hard newline for their middle word.
+        let newline = (seed / 8).is_multiple_of(4);
         for at in 0..count {
             if at > 0 {
                 f.write_str(" ")?;
             }
-            // A stride coprime to the nine words, so a text cycles through
-            // all of them.
-            f.write_str(WORDS[(seed.wrapping_add(at * 4) % 9) as usize])?;
+            if newline && at == count / 2 {
+                f.write_str("\n")?;
+            } else {
+                // A stride coprime to the eight words: a text cycles
+                // through all of them.
+                f.write_str(WORDS[(seed.wrapping_add(at * 3) % 8) as usize])?;
+            }
         }
         Ok(())
     }
@@ -662,7 +669,8 @@ mod rules {
     /// Wrapping on 1 and 3, both flex children of a root (so the width a
     /// sidebar leaves sets their lines), and 1 any height in a column; the
     /// cut on 10, loose in a column (a narrower width shows the cut), and
-    /// 11; the tracked two lines on 2, loose in a column, and 9, any
+    /// 11 once `Op::Data` makes it a loose flex child of a root; the
+    /// tracked two lines on 2, loose in a column, and 9, any
     /// height. The text is [`super::Words`] of the kind and the Measure
     /// reads' sum, measured under the node's constraints and stacked below
     /// its children.
@@ -2646,7 +2654,8 @@ impl Reference {
     /// (A5's), a wrapping label soft-wrapped at a width the sidebar sets:
     /// under a flex child of a root with a sidebar child that keeps its
     /// width (not a flex child: the row splits what the sidebar leaves),
-    /// not under a sidebar, and its height strictly inside its
+    /// with some width left to it, not under a sidebar, and its height
+    /// strictly inside its
     /// constraints, so its lines show in its rect. A label whose Measure
     /// waits for the next frame is left out: its rect is from older reads.
     fn wraps_beside_sidebar(&self) -> bool {
@@ -2681,6 +2690,7 @@ impl Reference {
             let node = self.node(key);
             let height = laid.rect[3];
             if node.text() != Some(WRAP)
+                || laid.c.max.width <= 0.0
                 || !(laid.c.min.height < height && height < laid.c.max.height)
                 || self.deferred.contains(&(key, MEASURE))
             {
@@ -4983,9 +4993,14 @@ fn order_fault(nodes: &NodeTable, built: bool) -> Option<String> {
 /// its Paint, so its last Paint saw the width it has now.
 fn painted_off_width(reference: &Reference, live: &Live) -> Option<String> {
     let scale = reference.screen.scale();
+    // A node the model does not hold is the Structure check's.
     let (key, px) = live.painted().into_iter().find(|&(key, px)| {
         let want = reference.layout.get(&key);
-        px != want.and_then(|laid| ModelText::px(laid.c.max.width, scale))
+        reference
+            .nodes
+            .get(key as usize)
+            .is_some_and(Option::is_some)
+            && px != want.and_then(|laid| ModelText::px(laid.c.max.width, scale))
     })?;
     Some(format!(
         "text leaf {key} painted at {px:?} px, under {:?}",
