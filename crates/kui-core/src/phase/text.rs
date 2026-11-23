@@ -90,8 +90,9 @@ impl TextSize {
 /// `line_box` check it).
 ///
 /// Empty text shapes nothing: it is one line of the style with no width,
-/// and so is the baseline of a shape that drew no glyph (ellipsis text cut
-/// to nothing, a newline alone), in place of the half line height cosmic
+/// and so is the baseline of a shape whose shown lines draw no glyph
+/// (ellipsis text cut to nothing, a newline alone, a blank first line with
+/// the rest past `max_lines`), in place of the half line height cosmic
 /// gives an empty line, so a label that turns empty keeps its row.
 pub(super) fn measure(
     engine: &mut TextEngine,
@@ -111,14 +112,20 @@ pub(super) fn measure(
             shape.first_baseline(),
             shape.last_baseline(),
         );
-        if shape.is_empty() {
+        // Lines past `max_lines` are not drawn: only the shown ones count.
+        let glyphless = shape
+            .displayed_runs()
+            .iter()
+            .all(|run| run.located().next().is_none());
+        if glyphless {
             let line = engine.line_box(style, scale)?;
-            let shift = first.map_or(0.0, |first| line.baseline - first);
-            (
-                size,
-                Some(line.baseline),
-                Some(last.map_or(line.baseline, |last| last + shift)),
-            )
+            // One line is the line box's exactly (no round trip through
+            // the shift); more keep their distance below the first.
+            let last = match (first, last) {
+                (Some(first), Some(last)) if last != first => last + (line.baseline - first),
+                _ => line.baseline,
+            };
+            (size, Some(line.baseline), Some(last))
         } else {
             (size, first, last)
         }

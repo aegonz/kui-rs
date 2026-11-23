@@ -1339,7 +1339,7 @@ impl Phases {
 
     /// The nodes whose size changed in the last frame, each once: a new
     /// size, a first commit, an unmeasure, or any measure after a scale
-    /// change.
+    /// change or [`Self::relayout_all`].
     pub fn resized(&self) -> &[NodeId] {
         &self.layout.resized
     }
@@ -2112,11 +2112,13 @@ impl Phases {
         } = &mut self.tree;
         for start in touched.iter() {
             let (node, index) = (start.node, start.node.index() as usize);
-            let repaint = std::mem::take(&mut entries[index].repaint);
-            // A later round's Build unmounted it: no list names it.
+            // A later round's Build unmounted it: no list names it. Its
+            // slot's flag is left to a node mounted there (a mount resets
+            // the entry), which has its own place in the list.
             let Some(parent) = table.node(node).map(NodeRef::parent) else {
                 continue;
             };
+            let repaint = std::mem::take(&mut entries[index].repaint);
             let end = entries[index].committed.map(|_| rect_size(&rects[index]));
             if start.size == end && !(all && end.is_some()) {
                 if repaint && end.is_some() {
