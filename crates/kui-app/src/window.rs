@@ -92,6 +92,47 @@ pub struct CoreWindow {
     ingested: u64,
     /// Where the cursor goes to the host, when it has one.
     host_calls: Option<Arc<HostCallCell>>,
+    /// The counts other threads read (`metrics`).
+    #[cfg(feature = "metrics")]
+    counts: Arc<WindowCounts>,
+}
+
+/// A window's counts, read from any thread while it runs (`metrics`).
+///
+/// Its loop's wakes, its frames and its ingest steps, for a probe or an
+/// example that watches a window on screen. Each is a relaxed add on the
+/// UI thread, with `metrics` only.
+#[cfg(feature = "metrics")]
+#[derive(Debug)]
+pub struct WindowCounts {
+    wake: Arc<WakeSlot>,
+    builds: std::sync::atomic::AtomicU64,
+    frames: std::sync::atomic::AtomicU64,
+    ingests: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(feature = "metrics")]
+impl WindowCounts {
+    /// The window loop's wakes so far ([`WakeSlot::wakes`]).
+    pub fn wakes(&self) -> u64 {
+        self.wake.wakes()
+    }
+
+    /// Frames built so far ([`CoreWindow::builds`]).
+    pub fn builds(&self) -> u64 {
+        self.builds.load(Ordering::Relaxed)
+    }
+
+    /// Built frames the loop went on to present: a new frame, or an owed
+    /// repaint of the retained target.
+    pub fn frames(&self) -> u64 {
+        self.frames.load(Ordering::Relaxed)
+    }
+
+    /// Ingest-only steps while covered ([`CoreWindow::ingests`]).
+    pub fn ingests(&self) -> u64 {
+        self.ingests.load(Ordering::Relaxed)
+    }
 }
 
 /// kui-core's cursor in winit's names.
@@ -412,7 +453,20 @@ impl CoreWindow {
             ingests: 0,
             ingested: 0,
             host_calls: None,
+            #[cfg(feature = "metrics")]
+            counts: Arc::new(WindowCounts {
+                wake: Arc::clone(wake),
+                builds: std::sync::atomic::AtomicU64::new(0),
+                frames: std::sync::atomic::AtomicU64::new(0),
+                ingests: std::sync::atomic::AtomicU64::new(0),
+            }),
         }
+    }
+
+    /// The window's counts, to read from another thread (`metrics`).
+    #[cfg(feature = "metrics")]
+    pub fn counts(&self) -> Arc<WindowCounts> {
+        Arc::clone(&self.counts)
     }
 
     /// This window, sending its cursor to the host through `calls`, once
@@ -627,6 +681,13 @@ impl CoreWindow {
         if present != Present::RetainedAndComposite {
             self.clean += 1;
         }
+        #[cfg(feature = "metrics")]
+        {
+            self.counts.builds.fetch_add(1, Ordering::Relaxed);
+            if present != Present::Nothing {
+                self.counts.frames.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         present != Present::Nothing
     }
 }
@@ -724,6 +785,8 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
     /// exposure shows it.
     fn ingest(&mut self, _now: Instant) {
         self.ingests += 1;
+        #[cfg(feature = "metrics")]
+        self.counts.ingests.fetch_add(1, Ordering::Relaxed);
         // Before the drain takes each feed's lock: data a feed holds after
         // it wakes the window again; data before it, the drain takes.
         self.cover.fed.swap(false, Ordering::AcqRel);

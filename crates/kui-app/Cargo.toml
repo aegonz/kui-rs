@@ -19,7 +19,8 @@ workspace = true
 # incremental oracle and the bundled font.
 testing = ["kui-host/testing", "dep:kui-counters", "dep:kui-text", "kui-text/testing"]
 # Frame-timing records in the harness's own timings hub (kui-host's
-# `metrics`).
+# `metrics`), and a window's counts for other threads (`WindowCounts`: its
+# loop's wakes, frames and ingest steps).
 metrics = ["kui-host/metrics"]
 
 [dependencies]
@@ -55,3 +56,16 @@ kui-oracle.workspace = true
 # fence alone.
 kui-render = { workspace = true, features = ["testing"] }
 image.workspace = true
+
+# The covered-window proof minimizes and restores its own window through
+# AppKit on the main thread. Every package is already in Cargo.lock.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+block2-06.workspace = true
+objc2-06.workspace = true
+objc2-app-kit-03.workspace = true
+objc2-foundation-03.workspace = true
+
+# A self-driving window proof: it reads the window's counts.
+[[example]]
+name = "covered_feed"
+required-features = ["metrics"]

@@ -21,6 +21,10 @@
 //! production scale, with a deterministic font: the floors and the
 //! incremental oracle run on it.
 //!
+//! With the `metrics` feature, `WindowCounts` reads a window's loop wakes,
+//! frames and ingest steps from another thread while it runs on screen
+//! (the `covered_feed` example).
+//!
 //! kui-core and kui-host name no part of this crate
 //! (kui-core's `tests/dependency_gate.rs`).
 
@@ -30,6 +34,8 @@ mod window;
 
 pub use drawing::{Drawable, Drawing};
 pub use runner::{RunError, WindowOptions, run};
+#[cfg(feature = "metrics")]
+pub use window::WindowCounts;
 pub use window::{CoreWindow, RESYNC_ASKS, Viewport};
 
 #[cfg(feature = "testing")]

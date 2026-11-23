@@ -825,3 +825,41 @@ fn a_window_made_covered_wakes_for_its_feeds_only() {
         }
     }
 }
+
+/// The window's counts (`metrics`) follow its own: its builds, the frames
+/// it hands to the present and its ingest steps, through a cover and an
+/// exposure. The headless loop parks on no slot, so it counts no wake.
+#[cfg(feature = "metrics")]
+#[test]
+fn the_window_counts_follow_its_builds_frames_and_ingests() {
+    let mut window = Window::new();
+    let counts = window.harness.core().counts();
+    let check = |window: &Window, when: &str| {
+        let core = window.harness.core();
+        assert_eq!(counts.builds(), core.builds(), "builds {when}");
+        assert_eq!(counts.ingests(), core.ingests(), "ingests {when}");
+        assert_eq!(counts.frames(), window.harness.presents(), "frames {when}");
+    };
+    check(&window, "settled");
+    window.cover();
+    for bar in 0..3 {
+        let trade = Trade {
+            chart: 0,
+            bar,
+            close: 1,
+            volume: 1,
+            trades: 1,
+        };
+        window.trades.try_push(trade).expect("room");
+        let at = window.harness.now() + 2 * COVERED_INGEST_PERIOD;
+        window.harness.run_until(at);
+    }
+    assert!(counts.ingests() >= 3, "{} ingests", counts.ingests());
+    check(&window, "covered");
+    window
+        .harness
+        .send(WindowEvent::Occluded { occluded: false });
+    window.harness.steps(16);
+    check(&window, "exposed");
+    assert_eq!(counts.wakes(), 0, "the headless loop parks on no slot");
+}
