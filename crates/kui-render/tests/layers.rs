@@ -1323,6 +1323,75 @@ fn a_clip_never_splits_a_draw() {
     assert!(inside > 0 && outside > 0);
 }
 
+/// A quad under a row that shears, crossing its viewport's right edge:
+/// every pixel outside the viewport draws nothing of it, and every pixel
+/// inside draws as it does with no viewport. The first's strip reaches
+/// 1 / sine further along its unit columns than across, so a clip test
+/// from the unit columns' box alone would call it inside and skip the
+/// clip. The second's columns meet at under 3 degrees, so its strip is the
+/// cut box (quad.wgsl's `boxed`), clamped to the clip.
+#[test]
+fn a_sheared_quad_crossing_its_viewport_is_clipped() {
+    let view = [40.0, 30.0, 140.0, 90.0];
+    let mut scroll = RowLocal::new(row(0), RowKind::Scroll);
+    scroll.params = view;
+    let (sin, cos) = 30.0f32.to_radians().sin_cos();
+    let sheared = [
+        // x + 3 y: the rect spans 95.3 to 145.3 across.
+        (
+            [[1.0, 0.0], [3.0, 1.0], [95.3, 55.6]],
+            [0.0, 0.0, 20.0, 10.0],
+        ),
+        // Turned 30 degrees and squashed to 0.02 down: a sliver under half
+        // a pixel tall from about 128 to 153 across.
+        (
+            [[cos, 0.02 * sin], [-sin, 0.02 * cos], [135.4, 59.6]],
+            [0.0, 0.0, 20.0, 15.0],
+        ),
+    ];
+    for (affine, rect) in sheared {
+        let under = RowLocal::new(row(1), RowKind::Affine).with_affine(affine);
+        let rows = vec![common::root_row(1.0, 0.0, 0.0), scroll, under];
+        let mut rng = Rng(11);
+        let mut scene = Scene::new(rows, 1, &mut rng);
+        let fill = Paint::Literal(Color::rgb(40, 90, 200));
+        let quads =
+            vec![QuadRec::new(rect, fill, RowIndex::new(2).expect("small")).with_radii([2.0; 4])];
+        scene.segments[0] = vec![Stretch::Quads(quads)];
+        scene.live[0] = true;
+        let (clipped, _) = drawn(&scene.full(), config(), EncodeMode::Layered);
+        scene.rows[1].params = [0.0; 4];
+        let (open, _) = drawn(&scene.full(), config(), EncodeMode::Layered);
+        let [x0, y0, x1, y1] = view;
+        let mut outside_open = 0;
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let at = ((y * WIDTH + x) * 4) as usize;
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                if px > x0 && px < x1 && py > y0 && py < y1 {
+                    assert_eq!(
+                        clipped[at..at + 4],
+                        open[at..at + 4],
+                        "{affine:?}: inside at {x}, {y}"
+                    );
+                } else {
+                    assert_eq!(
+                        clipped[at..at + 4],
+                        [0; 4],
+                        "{affine:?}: outside at {x}, {y}"
+                    );
+                    outside_open += usize::from(open[at + 3] > 0);
+                }
+            }
+        }
+        // The positive control: unclipped, it draws past the viewport.
+        assert!(
+            outside_open > 0,
+            "{affine:?}: the quad crosses the viewport"
+        );
+    }
+}
+
 /// An effect between two overlapping quads ends the pass: the second pass
 /// loads the first's pixels, and the frame draws what the per-run
 /// reference does. Without the effect, the two quads are one draw.

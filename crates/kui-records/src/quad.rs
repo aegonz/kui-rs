@@ -28,9 +28,12 @@ use crate::{f16, flags};
 /// its word and never set a reserved bit.
 ///
 /// How the renderer reads it:
-/// - The row's columns are taken as perpendicular (paint never makes a row
-///   that shears). Radii scale by the row's smaller axis scale, and so does
-///   the border unless the record is `PIXEL_FIXED`.
+/// - The rect maps through the row: under a row that shears it is a
+///   parallelogram along the row's columns. Radii scale by the row's
+///   smaller column length, and so does the border unless the record is
+///   `PIXEL_FIXED`; both are lengths along the columns, so across a side a
+///   row that shears shortens them by the sine of its columns' angle (a
+///   pixel-fixed border of 1 is then under a pixel across).
 /// - Each radius clamps to half the rect's shorter side; the border is an
 ///   inset ring whose inner radii are the outer ones less its width.
 /// - `SNAP` moves the rect's device edges to whole pixels (halves up) and
@@ -40,7 +43,13 @@ use crate::{f16, flags};
 ///   pixel its centre lies in. `SNAP` applies only under a row of
 ///   whole quarter turns; under any other turn the rect draws unsnapped.
 /// - A shadow's spread grows the rect and its non-zero radii; its sigma and
-///   spread scale as the border does.
+///   spread scale as the border does and are lengths along the columns
+///   too. Under a row that shears it is the row's image of the shape
+///   blurred in the frame of the row's unit columns, and it draws only
+///   inside the box its footprint holds: a `PIXEL_FIXED` one's footprint
+///   pads by its reach times the square root of 2, which holds any turn,
+///   so under shear its acute corners, which reach up to twice as far, are
+///   cut.
 ///
 /// Reserved meanings, drawn by no renderer yet and set by no constructor
 /// here, so no record carries them today:

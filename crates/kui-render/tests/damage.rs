@@ -67,7 +67,10 @@ fn row_index(index: u32) -> RowIndex {
 /// scaled 4 times more down than across: a container nested in the
 /// grid's, its smallest scale can grow as the grid's zooms on one axis
 /// only, and its slanted lines are sheared on the device and its wide
-/// snapped horizontal lines' caps clamped to their footprints.
+/// snapped horizontal lines' caps clamped to their footprints. Each change
+/// of its parent also turns it 25 degrees or back, where moves left it
+/// (F-231): turned, under the grid's one-axis zoom it turns and then
+/// stretches, so its quads shear.
 fn rows() -> Vec<RowLocal> {
     let mut scroll = RowLocal::new(row(0), RowKind::Scroll).with_translation(0.0, -6.0);
     scroll.params = [10.0, 12.0, 110.0, 92.0];
@@ -80,8 +83,7 @@ fn rows() -> Vec<RowLocal> {
     let mut in_scroll = RowLocal::new(row(1), RowKind::Opacity);
     in_scroll.opacity = 0.5;
     let grid = RowLocal::new(row(0), RowKind::Affine).with_translation(96.0, 64.0);
-    let rover =
-        RowLocal::new(row(2), RowKind::Opacity).with_affine([[0.5, 0.0], [0.0, 2.0], [3.0, 1.0]]);
+    let rover = RowLocal::new(row(2), RowKind::Opacity).with_affine(rover_affine(false));
     vec![
         common::root_row(1.0, 0.0, 0.0),
         scroll,
@@ -179,9 +181,19 @@ fn quad(rng: &mut Rng, row: u32, place: Place) -> QuadRec {
     }
 }
 
+/// The rover's transform: scaled 4 times more down than across, then,
+/// when `turned`, turned 25 degrees.
+fn rover_affine(turned: bool) -> [[f32; 2]; 3] {
+    if !turned {
+        return [[0.5, 0.0], [0.0, 2.0], [3.0, 1.0]];
+    }
+    let (sin, cos) = 25.0f32.to_radians().sin_cos();
+    [[0.5 * cos, 0.5 * sin], [-2.0 * sin, 2.0 * cos], [3.0, 1.0]]
+}
+
 /// Snapped square- or round-capped lines made on the rover's row, by every
-/// test of this binary: under its stretch a wide one's caps are clamped to
-/// its footprint.
+/// test of this binary: under its stretch, while it is not turned, a wide
+/// one's caps are clamped to its footprint.
 static SNAPPED_CAPS_ON_ROVER: AtomicU64 = AtomicU64::new(0);
 
 /// A short line from `place`: one in three horizontal and one in three
@@ -464,7 +476,11 @@ impl Scene {
                 let rover = &mut self.rows[ROVER];
                 let parent = [0, 2, GRID_ROW][rng.below(3) as usize];
                 let kind = [RowKind::Opacity, RowKind::Affine][rng.below(2) as usize];
-                let mut moved = RowLocal::new(row(parent), kind).with_affine(rover.affine);
+                // Turned or back, where the moves left it.
+                let turned = rover.affine[..2] == rover_affine(false)[..2];
+                let mut affine = rover_affine(turned);
+                affine[2] = rover.affine[2];
+                let mut moved = RowLocal::new(row(parent), kind).with_affine(affine);
                 moved.opacity = rover.opacity;
                 *rover = moved;
                 self.write_row(delta, ROVER);
@@ -1395,6 +1411,100 @@ fn a_pixel_fixed_shadow_under_a_turned_row_draws_inside_its_footprint() {
     let report = pair.render();
     assert!(matches!(report.outcome, Outcome::Damaged(_)), "{report:?}");
     assert_eq!(pair.differing(), 0, "cleared");
+}
+
+/// Quads under rows that shear draw nothing past their footprints (F-231).
+/// The spans across the two pairs of sides are both positive past an
+/// acute corner, and a shadow's bands reach along its slanted sides: such
+/// a pixel must stay bare, or a frame that draws the quad, or clears it,
+/// in its damage rects leaves it otherwise than a full redraw. Under two
+/// rows that turn and then stretch one axis (columns at about 32 and 63
+/// degrees), a pure shear (x on the device's x) and a hard one (columns
+/// at about 18 degrees), each kind is drawn alone and then cleared at five
+/// sub-pixel offsets: plain, rounded and bordered rects, a snapped one,
+/// and shadows blurred, spread and pixel-fixed.
+#[test]
+fn a_quad_under_a_shearing_row_draws_inside_its_footprint() {
+    let mut pair = Pair::new(config(CLEAR));
+    let sheared = |sx: f32, sy: f32, degrees: f32, at: [f32; 2]| {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        RowLocal::new(row(0), RowKind::Affine).with_affine([
+            [cos * sx, sin * sy],
+            [-sin * sx, cos * sy],
+            at,
+        ])
+    };
+    let shear = |slant: f32, at: [f32; 2]| {
+        RowLocal::new(row(0), RowKind::Affine).with_affine([[1.0, 0.0], [slant, 1.0], at])
+    };
+    let mut delta = FrameDelta::new();
+    write_rows(
+        &mut delta,
+        &[
+            common::root_row(1.0, 0.0, 0.0),
+            sheared(2.0, 0.5, 30.0, [100.0, 20.0]),
+            sheared(0.6, 1.8, -25.0, [60.0, 40.0]),
+            shear(0.5, [120.0, 100.0]),
+            shear(3.0, [40.0, 120.0]),
+        ],
+    );
+    write_quad(&mut delta, 0, [200.0, 150.0, 230.0, 170.0], RED);
+    pair.apply(&delta);
+    assert_eq!(pair.render().outcome, Outcome::Full);
+    for row_at in 1..=4 {
+        for step in 0..5 {
+            // The rect's corner at a fifth of a pixel and more, on each axis.
+            let (x, y) = (0.1 + 0.2 * step as f32, 0.9 - 0.2 * step as f32);
+            let rect = [x, y, x + 20.0, y + 15.0];
+            let small = [x + 5.0, y + 5.0, x + 15.0, y + 10.0];
+            let under =
+                |rect: [f32; 4]| QuadRec::new(rect, Paint::Literal(BLUE), row_index(row_at));
+            let shadow = |sigma: f32, spread: f32| {
+                QuadRec::shadow(
+                    small,
+                    Paint::Literal(BLUE),
+                    sigma,
+                    spread,
+                    row_index(row_at),
+                )
+            };
+            let quads = [
+                under(rect),
+                under(rect).with_radii([5.0, 1.0, 3.0, 0.0]),
+                under(rect)
+                    .with_radii([4.0; 4])
+                    .with_border(Paint::Literal(RED), 1.5),
+                under(rect).with_common_flags(flags::SNAP),
+                shadow(3.0, 0.0),
+                shadow(0.0, 4.0),
+                shadow(2.0, 2.0)
+                    .with_radii([3.0; 4])
+                    .with_common_flags(flags::PIXEL_FIXED),
+                shadow(0.0, 6.0).with_common_flags(flags::PIXEL_FIXED),
+            ];
+            for (kind, quad) in quads.iter().enumerate() {
+                let what = format!("row {row_at}, step {step}, kind {kind}");
+                delta.reset();
+                write_quads(&mut delta, 1, &[*quad]);
+                pair.apply(&delta);
+                let report = pair.render();
+                assert!(
+                    matches!(report.outcome, Outcome::Damaged(_)),
+                    "{what}: {report:?}"
+                );
+                assert_eq!(pair.differing(), 0, "{what}: drawn");
+                delta.reset();
+                delta.remove_segment(segment_id(1));
+                pair.apply(&delta);
+                let report = pair.render();
+                assert!(
+                    matches!(report.outcome, Outcome::Damaged(_)),
+                    "{what}: {report:?}"
+                );
+                assert_eq!(pair.differing(), 0, "{what}: cleared");
+            }
+        }
+    }
 }
 
 /// A frame opens no pass past the last epoch it draws in: a quad repainted

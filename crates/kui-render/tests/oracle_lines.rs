@@ -7,7 +7,7 @@ mod common;
 
 use common::{OracleScene, root_row, turned_row};
 use kui_oracle::{Item, OracleReport, OracleTolerance};
-use kui_records::{LineCap, LineRec, Paint, PaletteEntry, RowIndex, flags};
+use kui_records::{LineCap, LineRec, Paint, PaletteEntry, RowIndex, RowKind, RowLocal, flags};
 use kui_types::Color;
 
 const SCALES: [f32; 2] = [1.0, 2.0];
@@ -288,6 +288,65 @@ fn line_turned_and_stretched() {
             ]);
             let mut items = Vec::new();
             for index in 1..=2 {
+                let row = RowIndex::new(index).expect("a small index");
+                let under = |a, b, width, cap| {
+                    Item::Line(LineRec::new(a, b, width, Paint::slot(1), row).with_cap(cap))
+                };
+                items.extend([
+                    under([2.3, 3.1], [55.7, 20.4], 2.0, LineCap::Butt),
+                    under([4.0, 25.2], [40.3, 37.9], 1.5, LineCap::Square),
+                    under([45.1, 5.3], [58.2, 34.6], 3.0, LineCap::Round),
+                ]);
+                let dashed = LineRec::new([3.3, 14.0], [57.0, 14.0], 1.5, Paint::slot(3), row);
+                items.push(Item::Line(dashed.with_dash(1)));
+                for (a, b, width) in [
+                    ([6.0, 30.0], [30.0, 30.0], 1.5),
+                    ([50.0, 22.0], [50.0, 39.0], 2.0),
+                ] {
+                    let snapped = LineRec::new(a, b, width, Paint::slot(2), row)
+                        .with_common_flags(flags::SNAP);
+                    items.push(Item::Line(snapped));
+                }
+            }
+            scene.push(items);
+            scene
+        },
+    );
+}
+
+/// F-231: the same lines under rows that turn and then stretch one axis,
+/// whose columns are not perpendicular (at about 32 and 63 degrees), and
+/// under a pure shear (x on the device's x, y slanted): the stroke is still
+/// the local stroke mapped by the row. Snapped lines draw unsnapped under
+/// the first two, the rows' axes being off the device's; under the shear a
+/// line along local x lies on the device's x and snaps.
+#[test]
+fn line_turned_then_stretched() {
+    let sheared = |sx: f32, sy: f32, degrees: f32, dx: f32, dy: f32| {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        RowLocal::new(None, RowKind::Affine).with_affine([
+            [cos * sx, sin * sy],
+            [-sin * sx, cos * sy],
+            [dx, dy],
+        ])
+    };
+    check(
+        "line_turned_then_stretched",
+        OracleTolerance::LINE_ENDS,
+        &SCALES,
+        |scale| {
+            let mut scene = scene(260, 150, scale);
+            scene.rows.extend([
+                sheared(2.0 * scale, 0.5 * scale, 30.0, 40.0 * scale, 10.0 * scale),
+                sheared(0.6 * scale, 1.8 * scale, -25.0, 180.0 * scale, 50.0 * scale),
+                RowLocal::new(None, RowKind::Affine).with_affine([
+                    [scale, 0.0],
+                    [0.5 * scale, scale],
+                    [20.0 * scale, 90.0 * scale],
+                ]),
+            ]);
+            let mut items = Vec::new();
+            for index in 1..=3 {
                 let row = RowIndex::new(index).expect("a small index");
                 let under = |a, b, width, cap| {
                     Item::Line(LineRec::new(a, b, width, Paint::slot(1), row).with_cap(cap))
