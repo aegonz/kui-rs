@@ -239,6 +239,20 @@ fn a_glyph_run_reaches_the_delta_with_the_union_of_its_bounds_and_the_largest_pa
         vec![glyph(0.0, 1, LEFT, 0.0)],
     );
     assert_eq!(w.runs(small)[0].pad, AA_PAD_PX, "at least the fringe");
+    // Each side's extreme, whichever record holds it, and the larger pad
+    // first as well as second.
+    let crossed = w.mount(
+        RecordReserve::NONE.glyph_run(2),
+        vec![
+            glyph(0.0, 1, [4.0, 2.0, 16.0, 14.0], 3.0),
+            glyph(8.0, 2, [0.0, -1.0, 10.0, 12.0], 1.5),
+        ],
+    );
+    let run = w.runs(crossed)[0];
+    assert_eq!(
+        (run.count, run.bounds, run.pad),
+        (2, [0.0, -1.0, 16.0, 14.0], 3.0)
+    );
 }
 
 #[test]
@@ -382,14 +396,19 @@ fn an_equal_given_run_is_cut_off_and_a_bounds_change_alone_writes() {
     );
     let mut wider = items.clone();
     wider[1] = glyph(8.0, 2, [8.0, 0.0, 20.0, 14.0], 0.0);
-    w.edit(node, wider);
+    w.edit(node, wider.clone());
     w.frame(false);
     assert_eq!(w.runs(node)[0].bounds, [0.0, 0.0, 20.0, 14.0]);
-    let mut padded = items;
+    let mut padded = wider;
     padded[0] = glyph(0.0, 1, LEFT, 2.0);
     w.edit(node, padded);
     w.frame(false);
-    assert_eq!(w.runs(node)[0].pad, 2.0, "a pad change alone writes");
+    let run = w.runs(node)[0];
+    assert_eq!(
+        (run.bounds, run.pad),
+        ([0.0, 0.0, 20.0, 14.0], 2.0),
+        "a pad change alone writes"
+    );
 }
 
 #[test]
@@ -415,6 +434,37 @@ fn a_series_draw_takes_the_given_bounds_path() {
         .run_records::<SeriesDrawRec>(&runs[0])
         .expect("a series run");
     assert_eq!(draws[0].range, 9);
+}
+
+#[test]
+fn series_draws_in_one_row_join_one_run() {
+    let mut w = Window::new();
+    let node = w.mount(
+        RecordReserve::NONE.records(KindId::SeriesDraw, 2),
+        vec![
+            Item::Series {
+                range: 9,
+                bounds: [10.0, 5.0, 300.0, 120.0],
+                pad: 2.5,
+            },
+            Item::Series {
+                range: 10,
+                bounds: [0.0, 0.0, 200.0, 140.0],
+                pad: 1.0,
+            },
+        ],
+    );
+    let runs = w.runs(node);
+    assert_eq!(
+        strip(&runs),
+        [(KindId::SeriesDraw, 2, [0.0, 0.0, 300.0, 140.0], 2.5)]
+    );
+    let draws = w
+        .delta
+        .run_records::<SeriesDrawRec>(&runs[0])
+        .expect("a series run");
+    let ranges: Vec<u32> = draws.iter().map(|draw| draw.range).collect();
+    assert_eq!(ranges, [9, 10]);
 }
 
 /// Each run's kind, count, bounds and pad.
@@ -523,10 +573,16 @@ fn the_scratch_counts_each_time_a_given_push_outgrows_it() {
     scratch.reserve(7);
     let base = scratch.grows;
     // A new run is a header, a bounds block and a glyph's two blocks. In
-    // 7 blocks the first fits; a second, in another row, needs 8; a glyph
-    // joining it needs 2 of the 14 the scratch then holds.
+    // 7 blocks the first fits; a second, in another row, needs 8; each
+    // glyph joining it needs 2 more: of the 14 the scratch then holds,
+    // three joins fill it (10, 12, 14) and the fourth outgrows it.
     let mut grew = 0;
-    for (record, counted) in [(glyph(row), 0), (glyph(other), 1), (glyph(other), 1)] {
+    let joins = [(glyph(other), 1), (glyph(other), 1), (glyph(other), 1)];
+    let pushes = [(glyph(row), 0), (glyph(other), 1)]
+        .into_iter()
+        .chain(joins)
+        .chain([(glyph(other), 2)]);
+    for (record, counted) in pushes {
         let capacity = scratch.blocks.capacity();
         scratch.push_given(&record, LEFT, 0.0);
         grew += u64::from(scratch.blocks.capacity() != capacity);
