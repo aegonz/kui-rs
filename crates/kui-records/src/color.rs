@@ -77,6 +77,10 @@ pub enum Paint {
 }
 
 impl Paint {
+    /// Nothing: palette slot 0 at alpha 0, which every palette draws as
+    /// clear. A border-only quad's fill.
+    pub const CLEAR: Self = Self::Palette { slot: 0, alpha: 0 };
+
     /// Palette `slot` at full alpha.
     pub const fn slot(slot: u16) -> Self {
         Self::Palette { slot, alpha: 255 }

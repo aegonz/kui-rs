@@ -2030,8 +2030,7 @@ fn the_shaped_verbs_record_at_the_node_s_base() {
         QuadRec::shadow([8.0, 11.0, 48.0, 31.0], Paint::slot(8), 6.0, -1.0, row).with_radii(RADII);
     assert_eq!(shadow.variant(), Some(QuadVariant::Shadow));
     let soft = QuadRec::new(face, Paint::slot(5), row).with_radii(RADII);
-    let clear = Paint::Palette { slot: 0, alpha: 0 };
-    let ring = QuadRec::new([2.0, 4.0, 46.0, 28.0], clear, row)
+    let ring = QuadRec::new([2.0, 4.0, 46.0, 28.0], Paint::CLEAR, row)
         .with_radii([8.0; 4])
         .with_common_flags(flags::SNAP)
         .with_border(Paint::slot(9), 2.0);
@@ -2053,6 +2052,7 @@ fn the_shaped_verbs_record_at_the_node_s_base() {
         Some(Paint::Palette { slot: 0, alpha: 0 }),
         "the ring's fill is clear: it draws only its border"
     );
+
     let line = LineRec::new([3.0, 25.5], [43.0, 25.5], 2.0, Paint::slot(6), row)
         .with_common_flags(flags::SNAP);
     let hairline = LineRec::new([3.0, 4.0], [3.0, 24.0], 1.0, Paint::slot(6), row)
@@ -2070,9 +2070,60 @@ fn the_shaped_verbs_record_at_the_node_s_base() {
     assert_eq!(w.stats().equal, after.equal + 1);
 }
 
+/// A Smoked key's mold at its largest (Soft Rubber §3): ten quads, every
+/// state's records, then a rounded fill with zero radii and a plain fill
+/// of the same rect.
+struct Mold;
+
+impl Body for Mold {
+    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        for offset in [[4.0, 5.0], [-2.0, -2.0], [0.0, 0.0]] {
+            cx.outer_shadow(FACE, RADII, Shadow { offset, ..DROP });
+        }
+        cx.fill_rrect_bordered(FACE, RADII, Paint::slot(4), RIM);
+        for slot in 1..=3 {
+            cx.fill_rrect(FACE, RADII, Paint::slot(slot));
+        }
+        for slot in 1..=2 {
+            cx.fill_rrect_soft(FACE, RADII, Paint::slot(slot));
+        }
+        cx.stroke_rrect(FACE, RADII, RING);
+        cx.fill_rrect(FACE, [0.0; 4], Paint::slot(4));
+        cx.fill_rect(FACE, Paint::slot(4));
+    }
+}
+
+/// A mold that reserves its ten quads (and the two after them) draws them
+/// within its reserve, moving no chunk; with zero radii, `fill_rrect`'s
+/// record is `fill_rect`'s, so a square face keeps the exact path.
+#[test]
+fn a_mold_s_ten_quads_fit_its_reserve() {
+    let mut w = Window::new();
+    let root = w.root();
+    let spec = MountSpec {
+        reserve: RecordReserve::NONE.records(KindId::Quad, 12),
+        ..leaf()
+    };
+    let before = w.stats();
+    let node = w
+        .phases
+        .lease()
+        .mount(Some(root), At::End, spec, Mold)
+        .expect("a mount");
+    w.frame();
+    let after = w.stats();
+    let quads = w.quads(node);
+    assert_eq!(quads.len(), 12);
+    assert_eq!(
+        (after.over_reserve, after.chunk_moves),
+        (before.over_reserve, before.chunk_moves)
+    );
+    assert_eq!(quads[10], quads[11], "zero radii: fill_rect's record");
+}
+
 /// A shadow's footprint is its moved box grown by its spread and three
-/// sigma, with the unsnapped fringe; a bordered face's has the snapped
-/// pad.
+/// sigma: the quad run's bounds are that box, which holds every face. The
+/// run's pad is the largest of its records', the snapped faces'.
 #[test]
 fn a_shadow_s_footprint_reaches_past_its_moved_box() {
     let mut w = Window::new();
