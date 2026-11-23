@@ -868,6 +868,34 @@ mod tests {
         }
     }
 
+    /// A merge whose `FOLDS` is false, with a fold that would take every
+    /// event.
+    #[derive(Clone, Copy)]
+    struct Unoffered;
+
+    impl Merge<Bar> for Unoffered {
+        const FOLDS: bool = false;
+
+        fn fold(self, _tail: &mut Bar, _new: &mut Bar) -> bool {
+            panic!("a merge that does not fold was offered an event")
+        }
+    }
+
+    /// A push never offers its event to a merge whose `FOLDS` is false:
+    /// every event takes a slot.
+    #[test]
+    fn a_merge_that_does_not_fold_is_never_offered_an_event() {
+        let (changes, _) = counted();
+        let (mut inbox, tx) = Inbox::new(&changes, 4, Unoffered);
+        tx.push(Bar::update(7, 10.0, 0, 0)).unwrap();
+        tx.push(Bar::update(7, 11.0, 0, 0)).unwrap();
+        let (seen, _) = drain_all(&mut inbox, Budget::UNLIMITED);
+        assert_eq!(
+            seen,
+            [Bar::update(7, 10.0, 0, 0), Bar::update(7, 11.0, 0, 0)]
+        );
+    }
+
     /// A merge of the caller's own type folds as a `Tail` fn does, through
     /// every clone of its producer; the default merge, `Never`, keeps every
     /// event.

@@ -92,6 +92,9 @@ pub struct CoreWindow {
     ingested: u64,
     /// Where the cursor goes to the host, when it has one.
     host_calls: Option<Arc<HostCallCell>>,
+    /// Present calls made (`metrics`).
+    #[cfg(feature = "metrics")]
+    presents: u64,
     /// The counts other threads read (`metrics`).
     #[cfg(feature = "metrics")]
     counts: Arc<WindowCounts>,
@@ -100,8 +103,9 @@ pub struct CoreWindow {
 /// A window's counts, read from any thread while it runs (`metrics`).
 ///
 /// Its loop's wakes, its frames and its ingest steps, for a probe or an
-/// example that watches a window on screen. Each is a relaxed add on the
-/// UI thread, with `metrics` only.
+/// example that watches a window on screen, with `metrics` only. The
+/// builds, frames and ingests are relaxed stores of the UI thread's own
+/// counts (it is their one writer); the wakes, a relaxed add.
 #[cfg(feature = "metrics")]
 #[derive(Debug)]
 pub struct WindowCounts {
@@ -123,9 +127,9 @@ impl WindowCounts {
         self.builds.load(Ordering::Relaxed)
     }
 
-    /// Built frames handed to the present: a new frame, or an owed repaint
-    /// of the retained target. A drawable acquire that then fails still
-    /// counts.
+    /// Frames presented: present calls the loop made, after a drawable was
+    /// acquired. A build that presents nothing (a clean one) or whose
+    /// acquire or present failed is not one.
     pub fn frames(&self) -> u64 {
         self.frames.load(Ordering::Relaxed)
     }
@@ -455,6 +459,8 @@ impl CoreWindow {
             ingested: 0,
             host_calls: None,
             #[cfg(feature = "metrics")]
+            presents: 0,
+            #[cfg(feature = "metrics")]
             counts: Arc::new(WindowCounts {
                 wake: Arc::clone(wake),
                 builds: std::sync::atomic::AtomicU64::new(0),
@@ -683,12 +689,7 @@ impl CoreWindow {
             self.clean += 1;
         }
         #[cfg(feature = "metrics")]
-        {
-            self.counts.builds.fetch_add(1, Ordering::Relaxed);
-            if present != Present::Nothing {
-                self.counts.frames.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+        self.counts.builds.store(self.builds, Ordering::Relaxed);
         present != Present::Nothing
     }
 }
@@ -786,17 +787,23 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
     /// exposure shows it.
     fn ingest(&mut self, _now: Instant) {
         self.ingests += 1;
-        #[cfg(feature = "metrics")]
-        self.counts.ingests.fetch_add(1, Ordering::Relaxed);
         // Before the drain takes each feed's lock: data a feed holds after
         // it wakes the window again; data before it, the drain takes.
         self.cover.fed.swap(false, Ordering::AcqRel);
         self.ingested += self.phases.ingest() as u64;
+        // Published once the step is done.
+        #[cfg(feature = "metrics")]
+        self.counts.ingests.store(self.ingests, Ordering::Relaxed);
     }
 
     /// The hover chain is kept against the frame just presented, outside
     /// the frame's work.
     fn presented_call(&mut self, _record: &FrameTimings) {
+        #[cfg(feature = "metrics")]
+        {
+            self.presents += 1;
+            self.counts.frames.store(self.presents, Ordering::Relaxed);
+        }
         self.rehover(self.now);
     }
 
