@@ -78,6 +78,16 @@
 //! is winit's own [`KeyText`], taken without a copy: a press allocates
 //! nothing.
 //!
+//! A dead key types nothing. On a US layout Option-e starts an accent:
+//! AppKit gives the press no characters, but winit still fills its text from
+//! the key without modifiers ("e"), so Option-e then e would type "eé". On
+//! macOS a press therefore keeps winit's text only when winit's
+//! `text_with_all_modifiers`, which is AppKit's characters, has some
+//! (`composed`). The next press's text is then the composed "é". The text
+//! itself stays winit's: AppKit's characters for an arrow, Home, End or
+//! Fn-Delete are function-key code points (U+F700 to U+F8FF), which would
+//! type, while winit gives those keys no text.
+//!
 //! On X11 and Windows, winit sends synthetic key presses for the keys held
 //! when a window gains focus, and synthetic releases for those held when it
 //! loses it. The presses are dropped, since the user typed nothing in this
@@ -253,7 +263,7 @@ impl InputTranslator {
             }),
             WindowEvent::KeyboardInput {
                 event:
-                    KeyEvent {
+                    event @ KeyEvent {
                         logical_key,
                         physical_key,
                         text,
@@ -273,12 +283,22 @@ impl InputTranslator {
                 if !delivers_key(pressed, *is_synthetic) {
                     return None;
                 }
+                #[cfg(target_os = "macos")]
+                let text = {
+                    use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+                    composed(text.as_ref(), event.text_with_all_modifiers())
+                };
+                #[cfg(not(target_os = "macos"))]
+                let text = {
+                    let _ = event;
+                    text.as_ref()
+                };
                 Some(self.key(
                     Key::from(logical_key.clone()),
                     PhysicalKey::from(*physical_key),
                     pressed,
                     *repeat,
-                    text.as_ref(),
+                    text,
                     clock.stamp(OsInputKind::Key),
                 ))
             }
@@ -633,6 +653,16 @@ const fn delivers_key(pressed: bool, is_synthetic: bool) -> bool {
     !(pressed && is_synthetic)
 }
 
+/// A press's text on macOS (module doc): winit's `text`, unless AppKit gave
+/// the press no characters (`all_modifiers`, winit's
+/// `text_with_all_modifiers`, is None), which is a dead key. It never takes
+/// `all_modifiers` as the text: that holds function-key code points for the
+/// arrows and the other named keys.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn composed<'a>(text: Option<&'a KeyText>, all_modifiers: Option<&str>) -> Option<&'a KeyText> {
+    text.filter(|_| all_modifiers.is_some())
+}
+
 /// Whether a press's winit text is text it typed (module doc): not with
 /// Control or Command held, and not a control character.
 fn typed(text: &str, modifiers: Modifiers) -> bool {
@@ -867,6 +897,27 @@ mod tests {
         assert_eq!(text_of("A", ModifiersState::SHIFT).as_deref(), Some("A"));
         assert_eq!(text_of("ø", ModifiersState::ALT).as_deref(), Some("ø"));
         assert_eq!(text_of(" ", ModifiersState::empty()).as_deref(), Some(" "));
+    }
+
+    /// A dead key types nothing: AppKit gives Option-e no characters (winit's
+    /// `text_with_all_modifiers` is None), so winit's "e" is dropped, and the
+    /// next press keeps its composed "é". A plain key keeps its text. An
+    /// arrow and Fn-Delete, whose characters are function-key code points,
+    /// get none: winit gave them no text, and AppKit's is never taken.
+    #[test]
+    fn a_dead_key_types_nothing() {
+        let e = KeyText::new("e");
+        let accented = KeyText::new("é");
+        assert_eq!(composed(Some(&e), None), None, "Option-e, a dead key");
+        assert_eq!(
+            composed(Some(&accented), Some("é")),
+            Some(&accented),
+            "then e"
+        );
+        assert_eq!(composed(Some(&e), Some("e")), Some(&e), "a plain e");
+        for (key, characters) in [("an arrow", "\u{F702}"), ("Fn-Delete", "\u{F728}")] {
+            assert_eq!(composed(None, Some(characters)), None, "{key}");
+        }
     }
 
     /// winit's synthetic presses on focus are dropped; its synthetic
