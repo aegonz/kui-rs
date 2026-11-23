@@ -829,8 +829,8 @@ fn a_window_made_covered_wakes_for_its_feeds_only() {
 }
 
 /// The window's counts (`metrics`) follow its own: its builds, the frames
-/// it hands to the present and its ingest steps, through a cover and an
-/// exposure. The headless loop parks on no slot, so it counts no wake.
+/// it presents and its ingest steps, through a cover and an exposure. The
+/// headless loop parks on no slot, so it counts no wake.
 #[cfg(feature = "metrics")]
 #[test]
 fn the_window_counts_follow_its_builds_frames_and_ingests() {
