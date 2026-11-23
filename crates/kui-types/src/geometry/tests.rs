@@ -484,6 +484,22 @@ mod corner_radii_tests {
     }
 
     #[test]
+    fn test_corner_radii_one_side() {
+        // Each side's constructor rounds exactly its two corners.
+        let corners = |r: CornerRadii| [r.top_left, r.top_right, r.bottom_right, r.bottom_left];
+        assert_eq!(corners(CornerRadii::bottom(8.0)), [0.0, 0.0, 8.0, 8.0]);
+        assert_eq!(corners(CornerRadii::left(8.0)), [8.0, 0.0, 0.0, 8.0]);
+        assert_eq!(corners(CornerRadii::right(8.0)), [0.0, 8.0, 8.0, 0.0]);
+        // The struct literal names each corner it sets.
+        let first = CornerRadii {
+            top_left: 12.0,
+            bottom_left: 12.0,
+            ..CornerRadii::ZERO
+        };
+        assert_eq!(first, CornerRadii::left(12.0));
+    }
+
+    #[test]
     fn test_corner_radii_is_uniform() {
         assert!(CornerRadii::all(8.0).is_uniform());
         assert!(!CornerRadii::top(8.0).is_uniform());
