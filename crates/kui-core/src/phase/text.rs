@@ -116,7 +116,7 @@ pub(super) fn measure(
         let glyphless = shape
             .displayed_runs()
             .iter()
-            .all(|run| run.located().next().is_none());
+            .all(|run| run.located().len() == 0);
         if glyphless {
             let line = engine.line_box(style, scale)?;
             // One line is the line box's exactly (no round trip through

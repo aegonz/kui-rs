@@ -419,10 +419,91 @@ fn new_pixels_repaint_a_label_whose_size_did_not_change() {
     assert_eq!(rig.seen(0).paints, 2, "the same pixels: nothing to paint");
 }
 
-/// Empty text, a newline alone, and ellipsis text cut to nothing are one
-/// line of the style with its baseline, and empty text shapes nothing: a
-/// label that turns empty keeps its row. A newline's last line is one line
-/// below its first, as two lines of text are.
+/// Measures its child under its own constraints, except under a width it
+/// is told to skip (0: none); always the same size.
+struct Gate(Arc<AtomicU32>);
+
+impl Body for Gate {
+    fn measure(&self, _: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let c = cx.constraints();
+        let skip = c.max.width == f32::from_bits(self.0.load(Ordering::Relaxed));
+        if let Some(child) = cx.first_child()
+            && !skip
+        {
+            cx.measure(child, c);
+        }
+        Size::new(100.0, 40.0)
+    }
+}
+
+/// A root, a gate under it skipping `skip`, and an `"ab"` label under the
+/// gate, laid out at `width`; the label's `Seen` and the gate's node.
+fn gated(width: f32, skip: &Arc<AtomicU32>) -> (Rig, Arc<Mutex<Seen>>, NodeId) {
+    let mut rig = Rig::new(1.0, width, 0.0, &[]);
+    let seen: Arc<Mutex<Seen>> = Arc::default();
+    let mut lease = rig.phases.lease();
+    let root = lease.root();
+    let spec = || MountSpec::new(NodeKind::new(1));
+    let gate = lease
+        .mount(Some(root), At::End, spec(), Gate(Arc::clone(skip)))
+        .expect("a mount");
+    let body = Label {
+        text: Arc::new(Mutex::new("ab".to_owned())),
+        style: declared().1[WRAP],
+        seen: Arc::clone(&seen),
+    };
+    lease
+        .mount(Some(gate), At::End, spec(), body)
+        .expect("a mount");
+    (rig, seen, gate)
+}
+
+/// A label unmeasured and measured again in one frame, at new pixels and
+/// its old size, repaints: its first commit of the frame has no commit
+/// before it to compare with. One measured and then unmeasured in one
+/// frame does not: it ends with nothing to draw.
+#[test]
+fn a_label_unmeasured_and_measured_again_in_one_frame_repaints() {
+    let counts = |seen: &Mutex<Seen>| {
+        let seen = lock(seen);
+        (seen.measures, seen.paints, seen.width)
+    };
+    // The list runs deepest first: the dirty gate runs in place under its
+    // old width, then the root commits it under the new one.
+    let step = |rig: &mut Rig, gate: NodeId, skip: &AtomicU32, skip_at: f32, to: f32| {
+        skip.store(skip_at.to_bits(), Ordering::Relaxed);
+        rig.phases
+            .lease()
+            .dirty(gate, LaneBits::from_bits(1 << MEASURE));
+        rig.set_width(to);
+        rig.frame();
+    };
+    // Unmeasured at 200 in place, measured again at 190 by the root.
+    let skip = Arc::new(AtomicU32::new(0));
+    let (mut rig, seen, gate) = gated(200.0, &skip);
+    rig.frame();
+    assert_eq!(counts(&seen), (1, 1, Some(200)));
+    step(&mut rig, gate, &skip, 200.0, 190.0);
+    assert_eq!(
+        counts(&seen),
+        (2, 2, Some(190)),
+        "painted at its new pixels"
+    );
+    // Unmeasured from the start; measured at 190 in place, then skipped
+    // at 200 by the root.
+    let skip = Arc::new(AtomicU32::new(190.0_f32.to_bits()));
+    let (mut rig, seen, gate) = gated(190.0, &skip);
+    rig.frame();
+    assert_eq!(counts(&seen), (0, 1, None), "unmeasured, painted once");
+    step(&mut rig, gate, &skip, 200.0, 200.0);
+    assert_eq!(counts(&seen), (1, 1, None), "measured, then not: no paint");
+}
+
+/// Empty text, ellipsis text cut to nothing, and a blank shown line with
+/// the rest past `max_lines` are one line of the style with its baseline,
+/// and empty text shapes nothing: a label that turns empty keeps its row.
+/// A newline alone keeps that first baseline, with its last line one line
+/// below, as two lines of text have.
 #[test]
 fn empty_text_keeps_the_rows_baseline() {
     for scale in [1.0, 1.5] {
@@ -476,6 +557,7 @@ fn empty_text_keeps_the_rows_baseline() {
         // Ellipsis text cut to nothing keeps the style's row.
         let mut rig = Rig::new(scale, 0.0, 0.0, &[(LONG, CUT), ("Ag", LINE)]);
         rig.frame();
+        assert_eq!(rig.paint_shape(0).2, 0, "cut to nothing: no glyph");
         assert_eq!(size(&rig, 0).first_baseline, size(&rig, 1).first_baseline);
     }
 }
@@ -503,26 +585,29 @@ fn baselines_are_the_rows_glyphs_are_drawn_on() {
 }
 
 /// A dry query of a text leaf sizes it as a commit at the asked width
-/// does and writes nothing: paint still shapes at the committed width, a
+/// does and writes nothing: after it, the leaf's commit is a hit, it is
+/// not painted again, and paint still shapes at the committed width, a
 /// hit.
 #[test]
 fn a_dry_query_sizes_text_as_a_commit_does() {
     for scale in [1.0, 1.5] {
         let mut rig = Rig::new(scale, 200.0, 0.0, &[(LONG, WRAP)]);
+        rig.frame();
+        let committed = rig.rect(0);
         rig.ask.store(80.0_f32.to_bits(), Ordering::Relaxed);
+        rig.set_width(200.0);
         rig.frame();
         let dry = lock(&rig.asked).expect("asked");
         let mut at_80 = Rig::new(scale, 80.0, 0.0, &[(LONG, WRAP)]);
         at_80.frame();
         let rect = at_80.rect(0);
         assert_eq!(dry, Size::new(rect[2], rect[3]), "the commit's size at 80");
-        let mut at_200 = Rig::new(scale, 200.0, 0.0, &[(LONG, WRAP)]);
-        at_200.frame();
-        assert_eq!(
-            rig.rect(0),
-            at_200.rect(0),
-            "committed at 200, as without the query"
-        );
+        let counts = {
+            let seen = rig.seen(0);
+            (seen.measures, seen.paints)
+        };
+        assert_eq!(counts, (2, 1), "the query ran; the commit hit; no paint");
+        assert_eq!(rig.rect(0), committed, "the rect is the commit's");
         assert_eq!(rig.seen(0).width, text_px(200.0, scale));
         assert_eq!(rig.paint_shape(0).3, 0, "paint's shape is the commit's");
     }
