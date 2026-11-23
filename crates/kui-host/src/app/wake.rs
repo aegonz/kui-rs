@@ -260,8 +260,8 @@ impl WakeSlot {
     /// A park token left by a signal that found the thread running is
     /// absorbed: `wait` re-checks the bits after every unpark and returns
     /// only when a reason is pending, so the loop runs no empty iteration.
-    /// With `metrics`, each return is counted ([`Self::wakes`]): one
-    /// relaxed add on the UI thread.
+    /// With `metrics`, each return is counted (`Self::wakes`): one
+    /// relaxed add on the waiting thread.
     pub fn wait(&self) {
         self.reasons.wait();
         #[cfg(feature = "metrics")]

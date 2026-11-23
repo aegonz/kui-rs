@@ -81,6 +81,9 @@ mod proof {
     use objc2_app_kit_03::{NSApplication, NSWindow};
     use objc2_foundation_03::NSOperationQueue;
 
+    /// The window's title, by which the proof finds its own window.
+    const TITLE: &str = "kui: covered feed (drives itself)";
+
     const S: Duration = Duration::from_secs(1);
     const MS: Duration = Duration::from_millis(1);
 
@@ -271,7 +274,8 @@ mod proof {
             self.shown
                 .seqs
                 .store(seqs(&charts.snapshots), Ordering::Relaxed);
-            self.shown.paints.fetch_add(1, Ordering::Relaxed);
+            // Release: a reader that sees this paint sees what it showed.
+            self.shown.paints.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -383,14 +387,17 @@ mod proof {
         sorted.get(sorted.len() / 2).copied().unwrap_or(0)
     }
 
-    /// Run `work` on every window of the app, on the main thread, soon.
+    /// Run `work` on the proof's window (the app's window titled
+    /// [`TITLE`]; AppKit may hold others), on the main thread, soon.
     fn on_main(work: fn(&NSWindow)) {
         let block = RcBlock::new(move || {
             let Some(mtm) = MainThreadMarker::new() else {
                 return;
             };
             for window in NSApplication::sharedApplication(mtm).windows().iter() {
-                work(&window);
+                if window.title().to_string() == TITLE {
+                    work(&window);
+                }
             }
         });
         // SAFETY: the block holds only a fn pointer, which is `Send`.
@@ -535,6 +542,12 @@ mod proof {
                     next += 1;
                 }
                 self.sleep_until(from + at);
+                // A wake that came past a second's end samples that second
+                // before the send, so the send counts in its own second.
+                while S * next <= length && Instant::now() >= from + S * next {
+                    second(self, next - 1);
+                    next += 1;
+                }
                 self.send(event);
             }
             while S * next <= length {
@@ -545,10 +558,17 @@ mod proof {
             }
         }
 
-        /// Sleep until `at`, noting how late the wake came.
+        /// Sleep until `at`, noting how late the wake came. macOS may
+        /// stretch a timed sleep by up to half its length (timer
+        /// coalescing), so it sleeps half of what is left until 2 ms are.
         fn sleep_until(&mut self, at: Instant) {
-            if let Some(left) = at.checked_duration_since(Instant::now()) {
-                thread::sleep(left);
+            while let Some(left) = at.checked_duration_since(Instant::now()) {
+                if left > 2 * MS {
+                    thread::sleep(left / 2);
+                } else {
+                    thread::sleep(left);
+                    break;
+                }
             }
             self.late = self.late.max(Instant::now().saturating_duration_since(at));
         }
@@ -667,7 +687,7 @@ mod proof {
             on_main(|window| window.deminiaturize(None));
             thread::sleep(RESTORED);
             outcome.restored = Reading::of(&self.counts).since(restoring);
-            outcome.painted = self.shown.paints.load(Ordering::Relaxed) - paints;
+            outcome.painted = self.shown.paints.load(Ordering::Acquire) - paints;
             outcome.trades = self.shown.trades.load(Ordering::Relaxed);
             outcome.seqs = self.shown.seqs.load(Ordering::Relaxed);
             println!(
@@ -764,7 +784,7 @@ mod proof {
         let shown = Arc::new(Shown::default());
         let status = Arc::new(AtomicU8::new(INVALID));
         let options = WindowOptions {
-            title: "kui: covered feed (drives itself)".to_owned(),
+            title: TITLE.to_owned(),
             size: Size::new(620.0, 540.0),
             background: Color::rgb(24, 24, 28),
             ..WindowOptions::default()
