@@ -76,7 +76,7 @@ fn a_down_focuses_the_deepest_focusable_ancestor_first() {
         [
             "field enter",
             "label enter",
-            "field gained Pointer @200 110",
+            "field gained Pointer hidden @200 110",
             "label down 5 5",
             "field down 10 10"
         ]
@@ -90,7 +90,7 @@ fn a_down_focuses_the_deepest_focusable_ancestor_first() {
             "field leave",
             "button enter",
             "field lost @200 110",
-            "card gained Pointer @100 100",
+            "card gained Pointer hidden @100 100",
             "button down 10 10"
         ]
     );
@@ -176,7 +176,7 @@ fn tab_makes_one_lap_in_tree_order_within_the_focus_root() {
         [
             r#"d key Named(Tab) "" @500 0"#,
             "d lost @500 0",
-            "a gained Keyboard @0 0"
+            "a gained Keyboard visible @0 0"
         ],
         "it wraps"
     );
@@ -222,12 +222,12 @@ fn with_no_focus_tab_starts_in_the_last_root_with_keys() {
     w.frame();
     assert_eq!(
         press(&mut w, TAB, Modifiers::NONE),
-        ["a gained Keyboard @0 0"]
+        ["a gained Keyboard visible @0 0"]
     );
     w.phases.lease().unmount(a).unwrap();
     assert_eq!(
         press(&mut w, TAB, Modifiers::SHIFT),
-        ["b gained Keyboard @100 0"]
+        ["b gained Keyboard visible @100 0"]
     );
     w.phases.lease().set_flags(modal, KEYS).unwrap();
     w.phases.lease().unmount(b).unwrap();
@@ -235,7 +235,7 @@ fn with_no_focus_tab_starts_in_the_last_root_with_keys() {
         press(&mut w, TAB, Modifiers::NONE),
         [
             r#"modal key Named(Tab) "" @0 0"#,
-            "m1 gained Keyboard @0 600"
+            "m1 gained Keyboard visible @0 600"
         ]
     );
 }
@@ -272,7 +272,7 @@ fn an_unmounted_focus_falls_to_the_deepest_live_focusable_on_its_path() {
     assert!(w.take().is_empty(), "it waits for the frame");
     w.frame();
     w.phases.rehover(w.now);
-    assert_eq!(w.take(), ["card gained Program @100 100"]);
+    assert_eq!(w.take(), ["card gained Program hidden @100 100"]);
     assert_eq!(w.phases.focused(), Some(card));
     w.phases.lease().unmount(outer).unwrap();
     assert!(press(&mut w, Key::Character('x'), Modifiers::NONE).is_empty());
@@ -313,14 +313,14 @@ fn a_handler_takes_the_focus_for_its_focusable_node() {
             r#"list key Character('x') "x" @0 0"#,
             r#"root key Character('x') "x" @0 0"#,
             "item lost @0 0",
-            "list gained Keyboard @0 0"
+            "list gained Keyboard visible @0 0"
         ]
     );
     assert_eq!(w.phases.focused(), Some(list));
     let log = w.send(&[down(10.0, 10.0)]);
     assert_eq!(
         [Win::only(&log, "lost"), Win::only(&log, "gained")].concat(),
-        ["list lost @0 0", "item gained Pointer @0 0"]
+        ["list lost @0 0", "item gained Pointer hidden @0 0"]
     );
     assert_eq!(w.phases.focused(), Some(item));
 }
@@ -340,7 +340,10 @@ fn a_focus_asked_on_enter_or_on_cancel_is_taken() {
     w.phases.lease().body_mut::<Pad>(entry).unwrap().asks_on = "enter";
     let log = w.send(&[mv(10.0, 10.0)]);
     assert_eq!(w.phases.focused(), Some(entry), "asked on its enter");
-    assert_eq!(Win::only(&log, "gained"), ["entry gained Pointer @0 0"]);
+    assert_eq!(
+        Win::only(&log, "gained"),
+        ["entry gained Pointer hidden @0 0"]
+    );
     // The list handles the press on its row, nothing focusable under it.
     w.send(&[down(210.0, 10.0)]);
     assert_eq!(w.phases.focused(), Some(entry));
@@ -353,7 +356,10 @@ fn a_focus_asked_on_enter_or_on_cancel_is_taken() {
     let log = w.send(&[mv(220.0, 20.0)]);
     assert!(log.contains(&"list cancel".to_owned()), "{log:?}");
     assert_eq!(w.phases.focused(), Some(list), "asked on its cancel");
-    assert_eq!(Win::only(&log, "gained"), ["list gained Program @200 0"]);
+    assert_eq!(
+        Win::only(&log, "gained"),
+        ["list gained Program hidden @200 0"]
+    );
 }
 
 /// A lease moves the focus outside any handler: at the next hover re-test,
@@ -379,7 +385,7 @@ fn a_lease_moves_the_focus_and_clears_it() {
         Some(fb),
         "at a re-test with nothing new"
     );
-    assert_eq!(w.take(), ["fa lost @0 0", "fb gained Program @0 40"]);
+    assert_eq!(w.take(), ["fa lost @0 0", "fb gained Program hidden @0 40"]);
     w.phases.lease().focus(None);
     assert_eq!(
         w.send(&[]),
@@ -431,7 +437,7 @@ fn a_lease_focus_gives_a_modal_root_the_keys() {
     assert_eq!(w.phases.focused(), Some(search), "the root's hotkey");
     assert_eq!(
         Win::only(&log, "gained"),
-        ["search gained Program @0 0"],
+        ["search gained Program visible @0 0"],
         "a lease's ask is the program's, in a key's handler too"
     );
 }
@@ -454,7 +460,7 @@ fn a_wheels_handler_takes_the_focus_by_the_pointer() {
     };
     assert_eq!(
         Win::only(&w.send(&[wheel]), "gained"),
-        ["pane gained Pointer @0 0"]
+        ["pane gained Pointer hidden @0 0"]
     );
     assert_eq!(w.phases.focused(), Some(pane));
 }
@@ -530,7 +536,7 @@ fn a_lease_ask_for_a_gone_node_and_one_from_a_stale_focus() {
     assert_eq!(w.phases.focused(), Some(fa));
     w.phases.lease().unmount(fa).unwrap();
     w.phases.lease().focus(Some(fc));
-    assert_eq!(w.send(&[]), ["fc gained Program @0 80"]);
+    assert_eq!(w.send(&[]), ["fc gained Program hidden @0 80"]);
     assert_eq!(w.phases.focused(), Some(fc));
 }
 
@@ -568,4 +574,120 @@ fn tab_stops_at_a_node_not_laid_out_yet() {
     w.phases.lease().focus(None);
     press(&mut w, TAB, Modifiers::NONE);
     assert_eq!(w.phases.focused(), Some(ok));
+}
+
+/// A program's move keeps the visibility of the focus it moves from, not
+/// the last input's: after Tab, a list's arrow key that moves the focus
+/// through its lease shows the ring, and so does a later move after a
+/// click on nothing focusable; after a click, a move shows none, a key
+/// press in between or not.
+#[test]
+fn a_programs_move_keeps_the_visibility_it_moves_from() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.phases.lease().set_flags(root, KEYS).unwrap();
+    let list = w.add(root, "list", [0.0, 0.0, 300.0, 300.0], how(KEYS, false));
+    let fa = w.add(list, "a", [0.0, 0.0, 100.0, 20.0], field());
+    let fb = w.add(list, "b", [0.0, 40.0, 100.0, 20.0], field());
+    w.add(root, "plain", [500.0, 500.0, 50.0, 50.0], TAKES);
+    w.frame();
+    w.phases.lease().body_mut::<Pad>(list).unwrap().leases_focus =
+        ("key Named(ArrowDown)", Some(fb));
+    let log = press(&mut w, TAB, Modifiers::NONE);
+    assert_eq!(
+        Win::only(&log, "gained"),
+        ["a gained Keyboard visible @0 0"]
+    );
+    let log = press(&mut w, Key::Named(NamedKey::ArrowDown), Modifiers::NONE);
+    assert_eq!(
+        Win::only(&log, "gained"),
+        ["b gained Program visible @0 40"],
+        "the arrow's move, from a keyboard focus"
+    );
+    // A click on nothing focusable keeps the focus, and is the last input.
+    click(&mut w, 510.0, 510.0);
+    assert_eq!(w.phases.focused(), Some(fb));
+    w.phases.lease().focus(Some(fa));
+    assert_eq!(
+        Win::only(&w.send(&[]), "gained"),
+        ["a gained Program visible @0 0"],
+        "from b's visible focus, though a click came last"
+    );
+    click(&mut w, 10.0, 50.0);
+    press(&mut w, Key::Character('x'), Modifiers::NONE);
+    assert_eq!(w.phases.focused(), Some(fb));
+    w.phases.lease().focus(Some(fa));
+    assert_eq!(
+        Win::only(&w.send(&[]), "gained"),
+        ["a gained Program hidden @0 0"],
+        "from b's pointer focus, though a key came last"
+    );
+}
+
+/// The fallback keeps the visibility of the focus that unmounted: a field
+/// in a popup, focused by Tab, whose Esc handler unmounts the popup, gives
+/// the focus to the card around it with the ring.
+#[test]
+fn the_fallback_after_esc_keeps_a_keyboard_focus_visible() {
+    let mut w = Win::new();
+    let root = w.root();
+    let card = w.add(
+        root,
+        "card",
+        [100.0, 100.0, 500.0, 500.0],
+        how(FOCUSABLE, false),
+    );
+    let popup = w.add(card, "popup", [10.0, 10.0, 300.0, 300.0], PLAIN);
+    let fd = w.add(popup, "field", [10.0, 10.0, 100.0, 30.0], field());
+    w.frame();
+    w.phases.lease().body_mut::<Pad>(fd).unwrap().unmounts_on = ("key Named(Escape)", Some(popup));
+    press(&mut w, TAB, Modifiers::NONE);
+    press(&mut w, TAB, Modifiers::NONE);
+    assert_eq!(w.phases.focused(), Some(fd));
+    press(&mut w, Key::Named(NamedKey::Escape), Modifiers::NONE);
+    w.frame();
+    w.phases.rehover(w.now);
+    assert_eq!(w.take(), ["card gained Program visible @100 100"]);
+    assert_eq!(w.phases.focused(), Some(card));
+}
+
+/// With no focus to move from, a program's move shows the ring when the
+/// last input that tells was a key press: none before any input, one after
+/// a key, none after a click, and a modifier pressed alone tells nothing.
+#[test]
+fn with_no_focus_a_programs_move_follows_the_last_key_or_click() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.phases.lease().set_flags(root, KEYS).unwrap();
+    let fa = w.add(root, "a", [0.0, 0.0, 100.0, 20.0], field());
+    w.add(root, "plain", [500.0, 500.0, 50.0, 50.0], TAKES);
+    w.frame();
+    let moved = |w: &mut Win| {
+        w.phases.lease().focus(Some(fa));
+        let gained = Win::only(&w.send(&[]), "gained");
+        w.phases.lease().focus(None);
+        w.send(&[]);
+        gained
+    };
+    assert_eq!(moved(&mut w), ["a gained Program hidden @0 0"], "no input");
+    press(&mut w, Key::Character('x'), Modifiers::NONE);
+    assert_eq!(moved(&mut w), ["a gained Program visible @0 0"], "a key");
+    click(&mut w, 510.0, 510.0);
+    assert_eq!(moved(&mut w), ["a gained Program hidden @0 0"], "a click");
+    for modifier in [NamedKey::Shift, NamedKey::Super, NamedKey::CapsLock] {
+        press(&mut w, Key::Named(modifier), Modifiers::NONE);
+        assert_eq!(
+            moved(&mut w),
+            ["a gained Program hidden @0 0"],
+            "{modifier:?} alone"
+        );
+    }
+    w.send(&[mv(20.0, 10.0)]);
+    press(&mut w, Key::Named(NamedKey::ArrowDown), Modifiers::NONE);
+    w.send(&[mv(30.0, 10.0)]);
+    assert_eq!(
+        moved(&mut w),
+        ["a gained Program visible @0 0"],
+        "a move tells nothing"
+    );
 }

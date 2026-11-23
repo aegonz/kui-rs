@@ -73,6 +73,10 @@
 //! from outside one before the next input (at the next dispatch or hover
 //! re-test). So a modal root takes the keys from a focused field below it
 //! by clearing the focus, and a root's hotkey can focus a search field.
+//! Each [`Event::FocusGained`] says what moved the focus and whether to
+//! show a ring, by CSS's `:focus-visible` heuristic; the window keeps two
+//! flags for it, the focus's own and whether the last input that tells
+//! was a key press, set as each input is dispatched.
 //!
 //! **Keys.** A key goes to the focused node, then up its ancestors to
 //! each node with [`NodeFlags::KEYS`], until one handles it. With no
@@ -135,8 +139,11 @@
 //! starts (kui-app's `CoreWindow`), so the latch never takes the next
 //! sequence's momentum.
 //!
-//! **The cursor.** After each dispatch that delivered input and each hover
-//! re-test, while the pointer is in the window, the captor is asked for
+//! **The cursor.** After each dispatch that delivered input, each hover
+//! re-test, and the re-test after a frame that rebound a `CURSOR` node to
+//! unequal props (on the standing chain, with no hit test, when nothing
+//! moved or restructured), while the pointer is in the window, the captor
+//! is asked for
 //! the cursor ([`super::Body::cursor`]), then the hover target and up the
 //! chain, each only with [`NodeFlags::CURSOR`]; the first answer wins, and
 //! with none it is the default.
@@ -147,8 +154,11 @@
 //! **Cost.** A frame with no input and no deadline due dispatches nothing.
 //! Input with no press and no focus asked passes over the deadline and the
 //! focus checks. The cursor costs a call per `CURSOR` node asked, at most
-//! the chain's depth, per dispatch and per re-test; with no captor and no
-//! `CURSOR` node on the chain, none. Nothing here allocates once the chain,
+//! the chain's depth, per dispatch and per re-test, and once more per
+//! frame that rebound any `CURSOR` node to unequal props, hovered or not
+//! (a rebind costs a flags read until one sets the flag); with no captor
+//! and no `CURSOR` node on the chain, none. A key or button press stores
+//! one flag for the ring's advice. Nothing here allocates once the chain,
 //! the scan's path, the focus and gesture paths and the index's stack have
 //! held as many entries as they hold now; the chain and the paths hold 64
 //! from the start, and the stack 256.
@@ -348,6 +358,11 @@ pub(super) struct InputState {
     cursor: CursorIcon,
     /// It changed since the last take.
     cursor_owed: bool,
+    /// The last input that tells the modality was a key press (not a
+    /// modifier or lock key alone); a button press clears it.
+    key_modality: bool,
+    /// The focus's `visible`, as its `FocusGained` gave it.
+    focus_visible: bool,
 }
 
 impl InputState {
@@ -380,6 +395,8 @@ impl InputState {
             wheel_at: Point::ZERO,
             cursor: CursorIcon::Default,
             cursor_owed: false,
+            key_modality: false,
+            focus_visible: false,
         }
     }
 }
@@ -555,8 +572,11 @@ pub struct CursorCx<'a> {
 }
 
 impl<'a> CursorCx<'a> {
-    /// A query of a node `size` big, at `local`, with no props.
-    pub(crate) const fn new(size: Size, local: Point) -> Self {
+    /// A query of a node `size` big, with the pointer at `local` in its
+    /// own coordinates, and no props: what the core passes a node no
+    /// reconcile made. Public so a widget's tests can call its
+    /// [`super::Body::cursor`] directly.
+    pub const fn new(size: Size, local: Point) -> Self {
         Self {
             size,
             local,
@@ -564,8 +584,10 @@ impl<'a> CursorCx<'a> {
         }
     }
 
-    /// This query with a keyed child's props.
-    pub(crate) fn with_props<'b>(&self, props: &'b dyn Any) -> CursorCx<'b> {
+    /// This query with `props`, as the core passes a reconcile's child
+    /// the props it is bound to ([`super::Kids::child`]). Public so a
+    /// widget's tests can call its [`super::Body::cursor`] directly.
+    pub fn with_props<'b>(&self, props: &'b dyn Any) -> CursorCx<'b> {
         CursorCx {
             size: self.size,
             local: self.local,
@@ -621,6 +643,23 @@ impl std::fmt::Debug for EventCx<'_> {
             .field("size", &self.size)
             .finish_non_exhaustive()
     }
+}
+
+/// Whether `key` is a modifier or lock key: pressed alone, it tells
+/// nothing of the modality ([`Event::FocusGained`]'s `visible`).
+const fn is_modifier(key: Key) -> bool {
+    matches!(
+        key,
+        Key::Named(
+            NamedKey::Shift
+                | NamedKey::Control
+                | NamedKey::Alt
+                | NamedKey::Super
+                | NamedKey::CapsLock
+                | NamedKey::NumLock
+                | NamedKey::ScrollLock
+        )
+    )
 }
 
 /// Whether a rect was laid out with both sides above zero.
@@ -749,9 +788,12 @@ impl Phases {
     /// asks for, on fresh rects; one that asks for none (a flags change)
     /// is re-tested at once. A press whose target unmounted is cancelled
     /// here too, and a focus that unmounted falls back (see the module
-    /// doc). A lease's focus ask lands first, whatever else is new. Call
-    /// it after the frame's present, or before the next dispatch when it
-    /// had none; a second call with nothing new does nothing.
+    /// doc). A lease's focus ask lands first, whatever else is new. A frame
+    /// that rebound a `CURSOR` node to unequal props and moved, resized and
+    /// restructured nothing asks for the cursor again on the standing
+    /// chain, with no hit test. Call it after the frame's present, or
+    /// before the next dispatch when it had none; a second call with
+    /// nothing new does nothing.
     pub fn rehover(&mut self, now: Instant) {
         if self.input.asked.waits() {
             // A lease's ask: before the next dispatch, and for a window
@@ -821,6 +863,13 @@ impl Phases {
         self.check_live(stamp, now);
         if self.input.armed {
             self.fire_due(stamp.os, now);
+        }
+        match *input {
+            Input::Key {
+                key, pressed: true, ..
+            } if !is_modifier(key) => self.input.key_modality = true,
+            Input::Down { .. } => self.input.key_modality = false,
+            _ => {}
         }
         self.deliver_input(input, text, stamp, now);
         if self.input.armed {
@@ -1362,15 +1411,24 @@ impl Phases {
     }
 
     /// Move the focus to `to`: `FocusLost` to the node that had it, then
-    /// `FocusGained` to `to`, moved `by`.
+    /// `FocusGained` to `to`, moved `by`, visible by its rule (see
+    /// [`Event::FocusGained`]).
     fn set_focus(&mut self, to: Option<NodeId>, by: FocusCause, stamp: Stamp, now: Instant) {
         let from = self.input.focus;
         if from == to {
             return;
         }
+        let visible = match by {
+            FocusCause::Keyboard => true,
+            FocusCause::Pointer => false,
+            // The focus it moves from, a stale one too (the fallback).
+            FocusCause::Program if from.is_some() => self.input.focus_visible,
+            FocusCause::Program => self.input.key_modality,
+        };
         // A focus event's handler cannot ask, through its lease either.
         let asked = self.input.asked;
         self.input.focus = to;
+        self.input.focus_visible = to.is_some() && visible;
         self.input.focus_path.clear();
         if let Some(node) = from {
             let hop = Hop {
@@ -1384,7 +1442,8 @@ impl Phases {
             // path, and the fallback at the next check.
             self.fill_focus_path(node);
             if let Some(&hop) = self.input.focus_path.first() {
-                self.deliver(hop, &Event::FocusGained { by }, stamp, now, false);
+                let gained = Event::FocusGained { by, visible };
+                self.deliver(hop, &gained, stamp, now, false);
             }
         }
         self.input.asked = asked;

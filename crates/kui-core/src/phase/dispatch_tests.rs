@@ -41,7 +41,7 @@ pub(super) struct Pad {
     /// asks its lease to move the focus to `.1` ([`Lease::focus`]).
     pub(super) leases_focus: (&'static str, Option<NodeId>),
     /// On the events whose log line (after its name) starts with `.0`, it
-    /// unmounts `.1` through its lease.
+    /// unmounts `.1` through its lease (an Esc that closes a popup).
     pub(super) unmounts_on: (&'static str, Option<NodeId>),
     /// When not empty, it handles only the events whose log line (after
     /// its name) starts with this, and `handles` is passed over.
@@ -74,7 +74,12 @@ fn short(event: &Event<'_>) -> String {
         Event::Enter => "enter".to_owned(),
         Event::Leave => "leave".to_owned(),
         Event::Cancel => "cancel".to_owned(),
-        Event::FocusGained { by } => format!("gained {by:?}"),
+        Event::FocusGained { by, visible } => {
+            format!(
+                "gained {by:?} {}",
+                if visible { "visible" } else { "hidden" }
+            )
+        }
         Event::FocusLost => "lost".to_owned(),
         Event::Key { key, text, .. } => format!("key {key:?} {text:?}"),
     }

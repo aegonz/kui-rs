@@ -4,6 +4,9 @@
 //! leaves, and asked again at the hover re-test; a reconcile's child's
 //! answer from its props, asked again after a rebind to unequal props.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use super::dispatch_tests::{CAPTURES, Pad, TAKES, Win, down, mv, stamp, up};
 use super::*;
 use crate::input::{CursorIcon, Input};
@@ -176,22 +179,36 @@ fn a_leave_keeps_the_cursor_and_the_re_test_asks_again() {
 }
 
 /// A reconcile's child that answers the cursor from its props, 100 points
-/// square.
-struct Shows;
+/// square, counting the queries; it captures the pointer on a down.
+struct Shows {
+    asks: Arc<AtomicUsize>,
+}
 
 impl Body for Shows {
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
         Size::new(100.0, 100.0)
     }
 
+    fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        if matches!(event, Event::Down { .. }) {
+            cx.capture();
+        }
+        Handled::Yes
+    }
+
     fn cursor(&self, cx: &CursorCx<'_>) -> Option<CursorIcon> {
+        self.asks.fetch_add(1, Ordering::Relaxed);
         cx.props::<CursorIcon>().copied()
     }
 }
 
-/// A parent that binds its one `POINTER` and `CURSOR` child to `icon`.
+/// A parent that binds its `POINTER` and `CURSOR` child to `icon`, at
+/// `at`, and a second, plain child (no flags) to `other`.
 struct Binds {
     icon: CursorIcon,
+    at: [f32; 2],
+    other: u64,
+    asks: Arc<AtomicUsize>,
 }
 
 impl Body for Binds {
@@ -200,44 +217,157 @@ impl Body for Binds {
             flags: NodeFlags::POINTER | NodeFlags::CURSOR,
             ..MountSpec::new(NodeKind::new(1))
         };
-        let icon = self.icon;
-        cx.children(|kids| kids.child_with(0, spec, icon, || Shows).ok());
+        let (icon, other, asks) = (self.icon, self.other, &self.asks);
+        cx.children(|kids| {
+            let make = || Shows {
+                asks: Arc::clone(asks),
+            };
+            kids.child_with(0, spec, icon, make).unwrap();
+            kids.child(1, other, || ()).unwrap();
+        });
+    }
+
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        if let Some(child) = cx.first_child() {
+            cx.place(child, self.at[0], self.at[1]);
+        }
+    }
+}
+
+/// A window with a [`Binds`] showing the I-beam, past its first frame and
+/// re-test, the pointer not in it yet.
+struct Rig {
+    w: Win,
+    binds: NodeId,
+    asks: Arc<AtomicUsize>,
+}
+
+impl Rig {
+    fn new() -> Self {
+        let mut w = Win::new();
+        let root = w.root();
+        let asks = Arc::new(AtomicUsize::new(0));
+        let binds = Binds {
+            icon: CursorIcon::Text,
+            at: [0.0; 2],
+            other: 0,
+            asks: Arc::clone(&asks),
+        };
+        let spec = MountSpec::new(NodeKind::new(1));
+        let binds = w.phases.lease().mount(Some(root), At::End, spec, binds);
+        let binds = binds.unwrap();
+        w.frame();
+        w.phases.rehover(w.now);
+        Self { w, binds, asks }
+    }
+
+    /// The child's queries so far.
+    fn asks(&self) -> usize {
+        self.asks.load(Ordering::Relaxed)
+    }
+
+    /// Bind the child to `icon` (at `at`, when given), run the frame and
+    /// the re-test after it.
+    fn rebind(&mut self, icon: CursorIcon, at: Option<[f32; 2]>) {
+        let mut lease = self.w.phases.lease();
+        let binds = lease.body_mut::<Binds>(self.binds).unwrap();
+        binds.icon = icon;
+        let mut lanes = 1 << BUILD;
+        if let Some(at) = at {
+            binds.at = at;
+            lanes |= 1 << PLACE;
+        }
+        lease.dirty(self.binds, LaneBits::from_bits(lanes));
+        self.frame();
+    }
+
+    /// Bind the plain child to `other`, run the frame and the re-test
+    /// after it.
+    fn rebind_other(&mut self, other: u64) {
+        let mut lease = self.w.phases.lease();
+        lease.body_mut::<Binds>(self.binds).unwrap().other = other;
+        lease.dirty(self.binds, LaneBits::from_bits(1 << BUILD));
+        self.frame();
+    }
+
+    /// A frame and the re-test after it.
+    fn frame(&mut self) {
+        self.w.frame();
+        self.w.phases.rehover(self.w.now);
     }
 }
 
 /// A reconcile's child answers from its props. A rebind to unequal props
-/// asks for the cursor again at the hover re-test after its frame, though
-/// nothing moved, with no hit test; an equal rebind asks for nothing new.
+/// asks it once again at the re-test after its frame, though nothing
+/// moved, with no hit test; an equal rebind asks nothing, nor does a
+/// later frame, nor an unequal rebind of a node without `CURSOR`.
 #[test]
 fn a_rebind_to_unequal_props_asks_for_the_cursor_again() {
-    let mut w = Win::new();
-    let root = w.root();
-    let spec = MountSpec::new(NodeKind::new(1));
-    let binds = Binds {
-        icon: CursorIcon::Text,
-    };
-    let binds = w.phases.lease().mount(Some(root), At::End, spec, binds);
-    let binds = binds.unwrap();
-    w.frame();
-    w.phases.rehover(w.now);
-    w.send(&[mv(50.0, 50.0)]);
-    assert_eq!(w.phases.take_cursor(), Some(CursorIcon::Text));
-    let rebind = |w: &mut Win, icon| {
-        let mut lease = w.phases.lease();
-        lease.body_mut::<Binds>(binds).unwrap().icon = icon;
-        lease.dirty(binds, LaneBits::from_bits(1 << BUILD));
-        w.frame();
-    };
-    rebind(&mut w, CursorIcon::ColResize);
-    let tests = w.phases.visits().hit_tests();
-    w.phases.rehover(w.now);
+    let mut b = Rig::new();
+    b.w.send(&[mv(50.0, 50.0)]);
+    assert_eq!(b.w.phases.take_cursor(), Some(CursorIcon::Text));
+    assert_eq!(b.asks(), 1);
+    let tests = b.w.phases.visits().hit_tests();
+    b.rebind(CursorIcon::ColResize, None);
     assert_eq!(
-        w.phases.take_cursor(),
+        b.w.phases.take_cursor(),
         Some(CursorIcon::ColResize),
         "asked again"
     );
-    assert_eq!(w.phases.visits().hit_tests(), tests, "with no hit test");
-    rebind(&mut w, CursorIcon::ColResize);
-    w.phases.rehover(w.now);
-    assert_eq!(w.phases.take_cursor(), None, "an equal rebind");
+    assert_eq!(b.asks(), 2, "once");
+    assert_eq!(b.w.phases.visits().hit_tests(), tests, "with no hit test");
+    b.rebind(CursorIcon::ColResize, None);
+    assert_eq!(b.asks(), 2, "an equal rebind asks nothing");
+    b.frame();
+    assert_eq!(b.asks(), 2, "nor does a later frame");
+    b.rebind_other(7);
+    assert_eq!(b.asks(), 2, "nor a plain node's unequal rebind");
+}
+
+/// The captor is asked again after its rebind while it holds the pointer,
+/// with the pointer off it.
+#[test]
+fn a_captors_rebind_asks_for_the_cursor_again() {
+    let mut b = Rig::new();
+    b.w.send(&[mv(50.0, 50.0), down(50.0, 50.0), mv(500.0, 500.0)]);
+    let child = b.w.phases.captor().expect("the child holds the pointer");
+    assert_eq!(b.w.phases.take_cursor(), Some(CursorIcon::Text));
+    let asks = b.asks();
+    b.rebind(CursorIcon::Grabbing, None);
+    assert_eq!(b.w.phases.captor(), Some(child));
+    assert_eq!(b.w.phases.take_cursor(), Some(CursorIcon::Grabbing));
+    assert_eq!(b.asks(), asks + 1);
+}
+
+/// With the pointer out of the window a rebind asks nothing and leaves
+/// nothing owed: a later frame asks nothing, and the pointer's return asks
+/// once, as any move does.
+#[test]
+fn a_rebind_with_the_pointer_out_asks_nothing() {
+    let mut b = Rig::new();
+    b.w.send(&[mv(50.0, 50.0)]);
+    assert_eq!(b.w.phases.take_cursor(), Some(CursorIcon::Text));
+    b.w.send(&[Input::Leave { stamp: stamp() }]);
+    let asks = b.asks();
+    b.rebind(CursorIcon::ColResize, None);
+    assert_eq!((b.asks(), b.w.phases.take_cursor()), (asks, None));
+    b.frame();
+    assert_eq!(b.asks(), asks, "nothing owed");
+    b.w.send(&[mv(50.0, 50.0)]);
+    assert_eq!(b.asks(), asks + 1);
+    assert_eq!(b.w.phases.take_cursor(), Some(CursorIcon::ColResize));
+}
+
+/// A rebind in a frame that also moves the node is asked once, at that
+/// frame's re-test, and not again at the next frame's.
+#[test]
+fn a_rebind_with_a_move_is_asked_once() {
+    let mut b = Rig::new();
+    b.w.send(&[mv(50.0, 50.0)]);
+    let asks = b.asks();
+    b.rebind(CursorIcon::ColResize, Some([10.0, 0.0]));
+    assert_eq!(b.w.phases.take_cursor(), Some(CursorIcon::ColResize));
+    assert_eq!(b.asks(), asks + 1, "once, after the re-test");
+    b.frame();
+    assert_eq!(b.asks(), asks + 1, "not again");
 }

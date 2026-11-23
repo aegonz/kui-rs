@@ -787,6 +787,25 @@ fn the_cursor_is_seen_through() {
     assert_eq!(bound.mask.get(), 0, "the read joins no lane");
 }
 
+/// Props read as another type in the cursor query panic, naming it.
+#[test]
+#[should_panic(expected = "as u32, which they are not")]
+fn cursor_props_of_another_type_panic() {
+    struct Reads32;
+    impl Body for Reads32 {
+        fn cursor(&self, cx: &CursorCx<'_>) -> Option<CursorIcon> {
+            let _ = cx.props::<u32>();
+            None
+        }
+    }
+    let bound = super::Bound {
+        body: Reads32,
+        props: 3_u64,
+        mask: Cell::new(0),
+    };
+    bound.cursor(&CursorCx::new(Size::new(1.0, 1.0), Point::new(0.0, 0.0)));
+}
+
 /// A key named twice mounts a new child the second time, before an index
 /// build or after one, and the next reconcile keeps both, in order.
 #[test]

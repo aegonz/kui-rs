@@ -629,10 +629,13 @@ impl Kids<'_> {
         }
         bound.props = props;
         tree.dirty_all(node, LaneBits::from_bits(mask));
-        if tree
-            .table
-            .node(node)
-            .is_some_and(|node| node.flags().contains(NodeFlags::CURSOR))
+        // Once one rebind set the flag, the rest of the frame's skip the
+        // lookup.
+        if !tree.cursor_rebound
+            && tree
+                .table
+                .node(node)
+                .is_some_and(|node| node.flags().contains(NodeFlags::CURSOR))
         {
             tree.cursor_rebound = true;
         }
