@@ -1240,9 +1240,9 @@ fn the_stamps_start_again_with_no_reconcile_live() {
     keyed.stamp = u32::MAX - 1;
     keyed.slots[four.index() as usize].named = 1;
     let (old, now) = named_again_after_a_nested_build(&mut w);
-    assert_eq!(w.phases.tree.keyed.stamp, 2, "the root's 1, then 1's 2");
     assert_eq!(now[..6], [old[6], old[0], old[3], old[1], old[2], old[4]]);
     assert!(!old.contains(&now[6]), "a new child");
+    assert_eq!(w.phases.tree.keyed.stamp, 2, "the root's 1, then 1's 2");
 }
 
 /// A reconcile nests only in the child it named last.
