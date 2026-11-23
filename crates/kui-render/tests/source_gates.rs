@@ -165,7 +165,7 @@ fn shaders_name_no_binding_numbers() {
 
 /// The calls on a raw queue, device or surface in `code`: `.submit(` or
 /// `.poll(` right after `queue`, `queue()`, `device` or `device()`, and
-/// `.configure(` right after `surface`.
+/// `.configure(` right after `surface` or `surface()`.
 fn raw_calls(code: &str) -> usize {
     let on = |call: &str, receivers: &[&str]| {
         code.match_indices(call)
@@ -178,7 +178,7 @@ fn raw_calls(code: &str) -> usize {
     let queue_or_device = ["queue", "queue()", "device", "device()"];
     on(".submit(", &queue_or_device)
         + on(".poll(", &queue_or_device)
-        + on(".configure(", &["surface"])
+        + on(".configure(", &["surface", "surface()"])
 }
 
 #[test]

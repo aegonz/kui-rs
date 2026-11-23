@@ -105,7 +105,9 @@ pub type Configure = Box<dyn Fn(&Surface<'_>, &SurfaceConfiguration) + Send>;
 /// A renderer whose device other threads submit to and poll
 /// runs both under its device-wide lock (kui-render's `DeviceShared`, whose
 /// lock makes a configure wait out another window's submit, and holds that
-/// submit back until the configure's GPU drain is over).
+/// submit back until the configure's GPU drain is over). Its submit carries
+/// all of a frame's work as long as the frame writes the drawable
+/// ([`WindowSurface::present`]).
 pub struct DeviceAccess {
     /// Submits a frame's command buffer.
     pub submit: Submit,

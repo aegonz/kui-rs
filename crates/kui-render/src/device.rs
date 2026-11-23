@@ -457,7 +457,8 @@ impl DeviceShared {
         }
     }
 
-    /// The device. Poll it through [`Self::poll`] or [`Self::wait`].
+    /// The device. Poll it through [`Self::poll`] or [`Self::wait`], and
+    /// configure a surface on it through [`Self::configure`].
     pub fn device(&self) -> &wgpu::Device {
         &self.device
     }

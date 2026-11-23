@@ -739,8 +739,9 @@ impl App {
     }
 
     /// Open the run's windows. With a load, both windows, their surfaces
-    /// and loops are made here, before either draws (each configure waits
-    /// for the device to go idle, which another thread's submit fails);
+    /// and loops are made here, before either draws, so the measured
+    /// window's opening configures (each under the device's maintain lock,
+    /// waiting for the GPU to drain) fall before the load's first frame;
     /// the load shows now and the measured window [`LOAD_LEAD`] later, so
     /// the measured run is drawn under load from its first frame.
     fn open_all(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
@@ -916,9 +917,10 @@ impl App {
     }
 
     /// The window's surface on the shared device. The copy onto the
-    /// drawable is submitted as the scene's draw is, under the device's
-    /// maintain lock, and its waits for that lock are counted in `bridge`
-    /// (the renderer counts its own submits and polls).
+    /// drawable is submitted as the scene's draw is, and the surface is
+    /// configured, under the device's maintain lock; the copy's and the
+    /// configures' waits for that lock are counted in `bridge` (the
+    /// renderer counts its own submits and polls).
     fn surface(&self, window: &Arc<Window>, bridge: &Arc<Bridge>) -> Result<WindowSurface, String> {
         let (submit_on, configure_on) = (Arc::clone(&self.shared), Arc::clone(&self.shared));
         let (copy_bridge, configure_bridge) = (Arc::clone(bridge), Arc::clone(bridge));
@@ -1353,7 +1355,8 @@ impl FirstLight {
     }
 
     /// The run's maintain-lock waits, from the first frame's start: the
-    /// renderer's (its submits and polls), the drawable copy's, and both.
+    /// renderer's (its submits and polls), the drawable copy's, and both;
+    /// and the surface configures', over the window's whole life.
     fn lock_json(&self) -> serde_json::Value {
         let [renderer, copy, both] = lock_run(&self.lock_waits(), &self.lock_first);
         let one = |waits: &LockWaits| {
@@ -2259,6 +2262,12 @@ mod tests {
         };
         bridge.copy_waits.add(&held(3_000, 2));
         bridge.copy_waits.add(&held(1_000, 1));
+        // A configure's waits, made up too, are their own entry, not in
+        // `both`.
+        *bridge
+            .configure_waits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = held(5_000, 3);
         let device_lock = core.lock_json();
         let (renderer, copy, both) = (
             &device_lock["renderer"],
@@ -2278,8 +2287,19 @@ mod tests {
             (&both["max_ns"], &both["buckets"][1], &both["buckets"][2]),
             (&json!(3_000), &json!(1), &json!(1))
         );
-        // A configure's waits are its own entry (a core has no surface).
-        assert_eq!(device_lock["surface_configure"]["taken"], 0);
+        let configure = &device_lock["surface_configure"];
+        assert_eq!(
+            (
+                &configure["taken"],
+                &configure["waited"],
+                &configure["wait_ns"]
+            ),
+            (&json!(1), &json!(1), &json!(5_000))
+        );
+        assert_eq!(
+            (&configure["max_ns"], &configure["buckets"][3]),
+            (&json!(5_000), &json!(1))
+        );
     }
 
     #[test]

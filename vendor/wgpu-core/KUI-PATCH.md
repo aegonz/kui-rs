@@ -39,7 +39,11 @@ retired the work. `crates/kui-render/tests/wgpu_poll_race.rs` reproduces it.
 kui-render's device-wide maintain lock (`DeviceShared`), the workaround KUI
 used before this patch, is still in place; removing it is a later, measured
 change, and it is safe only for builds that get this copy (or a wgpu release
-with the fix): see the note on `[patch]` above.
+with the fix): see the note on `[patch]` above. This fix does not retire the
+lock's other job (F-284): a surface configure waits for the device to go idle
+and fails (`GpuWaitTimeout`) when another thread submits meanwhile
+(`configure_surface` in `src/device/resource.rs`), so configures must still be
+kept apart from submits, by this lock or a narrower one.
 
 The plain copy and the fix are separate commits, so `git show` of the second
 one is exactly upstream's change. To check the tree against the registry:
