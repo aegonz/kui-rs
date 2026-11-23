@@ -26,10 +26,10 @@
 //! (`BuildCx::set_parent_data`).
 //!
 //! Alignments and insets are kui-types' [`Align`], [`Align2`] and
-//! [`EdgeInsets`], whose own helpers work in unrounded `f32`; the
-//! containers apply them on the device grid instead: an aligned child
-//! starts on a whole device pixel ([`Align::Center`] puts the odd pixel
-//! before it), and each inset is rounded to whole pixels first.
+//! [`EdgeInsets`], plain values in logical units; the containers apply
+//! them on the device grid: an aligned child starts on a whole device
+//! pixel ([`Align::Center`] puts the odd pixel before it), and each inset
+//! is rounded to whole pixels first.
 
 #![forbid(unsafe_code)]
 

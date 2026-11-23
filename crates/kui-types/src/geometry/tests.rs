@@ -146,15 +146,6 @@ mod rect_tests {
     }
 
     #[test]
-    fn test_rect_from_center() {
-        let r = Rect::from_center(Point::new(50.0, 50.0), Size::new(40.0, 20.0));
-        assert_eq!(r.left(), 30.0);
-        assert_eq!(r.top(), 40.0);
-        assert_eq!(r.right(), 70.0);
-        assert_eq!(r.bottom(), 60.0);
-    }
-
-    #[test]
     fn test_rect_corners() {
         let r = Rect::from_xywh(10.0, 20.0, 100.0, 50.0);
         assert_eq!(r.top_left(), Point::new(10.0, 20.0));
@@ -274,21 +265,6 @@ mod rect_tests {
     }
 
     #[test]
-    fn test_rect_align_size() {
-        let container = Rect::from_xywh(0.0, 0.0, 100.0, 100.0);
-        let size = Size::new(20.0, 20.0);
-
-        let aligned = container.align_size(size, Align2::CENTER_CENTER);
-        assert_eq!(aligned, Rect::from_xywh(40.0, 40.0, 20.0, 20.0));
-
-        let top_left = container.align_size(size, Align2::LEFT_TOP);
-        assert_eq!(top_left, Rect::from_xywh(0.0, 0.0, 20.0, 20.0));
-
-        let bottom_right = container.align_size(size, Align2::RIGHT_BOTTOM);
-        assert_eq!(bottom_right, Rect::from_xywh(80.0, 80.0, 20.0, 20.0));
-    }
-
-    #[test]
     fn test_rect_subtract_non_overlapping_returns_self() {
         let r = Rect::from_xywh(0.0, 0.0, 10.0, 10.0);
         let other = Rect::from_xywh(100.0, 100.0, 10.0, 10.0);
@@ -389,14 +365,6 @@ mod align_tests {
         assert_eq!(Align::Center.flip(), Align::Center);
         assert_eq!(Align::Max.flip(), Align::Min);
     }
-
-    #[test]
-    fn test_align_in_range() {
-        // Size 20 in range 0..100
-        assert_eq!(Align::Min.align_in_range(20.0, 0.0, 100.0), 0.0);
-        assert_eq!(Align::Center.align_in_range(20.0, 0.0, 100.0), 40.0);
-        assert_eq!(Align::Max.align_in_range(20.0, 0.0, 100.0), 80.0);
-    }
 }
 
 mod align2_tests {
@@ -416,24 +384,6 @@ mod align2_tests {
     fn test_align2_flip() {
         assert_eq!(Align2::LEFT_TOP.flip(), Align2::RIGHT_BOTTOM);
         assert_eq!(Align2::CENTER_CENTER.flip(), Align2::CENTER_CENTER);
-    }
-
-    #[test]
-    fn test_align2_anchor_rect() {
-        let pos = Point::new(100.0, 100.0);
-        let size = Size::new(40.0, 20.0);
-
-        // LEFT_TOP: rect's top-left at position
-        let r1 = Align2::LEFT_TOP.anchor_rect(pos, size);
-        assert_eq!(r1.top_left(), pos);
-
-        // CENTER_CENTER: rect's center at position
-        let r2 = Align2::CENTER_CENTER.anchor_rect(pos, size);
-        assert_eq!(r2.center(), pos);
-
-        // RIGHT_BOTTOM: rect's bottom-right at position
-        let r3 = Align2::RIGHT_BOTTOM.anchor_rect(pos, size);
-        assert_eq!(r3.bottom_right(), pos);
     }
 }
 
@@ -459,8 +409,27 @@ mod edge_insets_tests {
     }
 
     #[test]
+    fn test_edge_insets_one_axis() {
+        let across = EdgeInsets::horizontal_only(6.0);
+        assert_eq!(
+            [across.left, across.top, across.right, across.bottom],
+            [6.0, 0.0, 6.0, 0.0]
+        );
+        let down = EdgeInsets::vertical_only(3.0);
+        assert_eq!(
+            [down.left, down.top, down.right, down.bottom],
+            [0.0, 3.0, 0.0, 3.0]
+        );
+    }
+
+    #[test]
     fn test_edge_insets_horizontal_vertical() {
-        let insets = EdgeInsets::new(10.0, 20.0, 30.0, 40.0);
+        let insets = EdgeInsets {
+            left: 40.0,
+            top: 10.0,
+            right: 20.0,
+            bottom: 30.0,
+        };
         assert_eq!(insets.horizontal(), 60.0);
         assert_eq!(insets.vertical(), 40.0);
     }

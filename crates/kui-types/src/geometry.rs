@@ -281,15 +281,6 @@ impl Rect {
         }
     }
 
-    /// Create from center point and size.
-    #[inline]
-    pub fn from_center(center: Point, size: Size) -> Self {
-        Self {
-            origin: Point::new(center.x - size.width / 2.0, center.y - size.height / 2.0),
-            size,
-        }
-    }
-
     /// Left edge x-coordinate.
     #[inline]
     pub fn left(&self) -> f32 {
@@ -350,7 +341,9 @@ impl Rect {
         Point::new(self.right(), self.bottom())
     }
 
-    /// Center point of the rectangle.
+    /// Center point of the rectangle, in logical units and unrounded: a
+    /// point, not an origin to place a child at (layout places children on
+    /// whole device pixels).
     #[inline]
     pub fn center(&self) -> Point {
         Point::new(
@@ -532,7 +525,8 @@ impl Rect {
         }
     }
 
-    /// Get a point within the rectangle based on alignment.
+    /// Get a point within the rectangle based on alignment; its middle is
+    /// [`Self::center`]'s, unrounded.
     #[inline]
     pub fn point_at(&self, align: Align2) -> Point {
         Point::new(
@@ -547,22 +541,6 @@ impl Rect {
                 Align::Max => self.bottom(),
             },
         )
-    }
-
-    /// Align a size within this rectangle, returning the positioned rect.
-    #[inline]
-    pub fn align_size(&self, size: Size, align: Align2) -> Rect {
-        let x = match align.horizontal() {
-            Align::Min => self.left(),
-            Align::Center => self.center().x - size.width / 2.0,
-            Align::Max => self.right() - size.width,
-        };
-        let y = match align.vertical() {
-            Align::Min => self.top(),
-            Align::Center => self.center().y - size.height / 2.0,
-            Align::Max => self.bottom() - size.height,
-        };
-        Rect::new(Point::new(x, y), size)
     }
 }
 
@@ -615,17 +593,6 @@ impl Align {
             Self::Min => Self::Max,
             Self::Center => Self::Center,
             Self::Max => Self::Min,
-        }
-    }
-
-    /// Align a size within a range, returning the start position.
-    #[inline]
-    pub fn align_in_range(self, size: f32, range_start: f32, range_end: f32) -> f32 {
-        let range_size = range_end - range_start;
-        match self {
-            Self::Min => range_start,
-            Self::Center => range_start + (range_size - size) / 2.0,
-            Self::Max => range_end - size,
         }
     }
 }
@@ -736,28 +703,18 @@ impl Align2 {
             vertical: self.vertical.flip(),
         }
     }
-
-    /// Anchor a rectangle at a position.
-    ///
-    /// The alignment determines which point of the rectangle is placed at the position.
-    /// For example, `RIGHT_TOP` means the right-top corner of the rect will be at `pos`.
-    #[inline]
-    pub fn anchor_rect(self, pos: Point, size: Size) -> Rect {
-        let x = match self.horizontal {
-            Align::Min => pos.x,
-            Align::Center => pos.x - size.width / 2.0,
-            Align::Max => pos.x - size.width,
-        };
-        let y = match self.vertical {
-            Align::Min => pos.y,
-            Align::Center => pos.y - size.height / 2.0,
-            Align::Max => pos.y - size.height,
-        };
-        Rect::new(Point::new(x, y), size)
-    }
 }
 
 /// Padding/margin values for all four edges.
+///
+/// The constructors name what they set: [`Self::all`], [`Self::symmetric`],
+/// [`Self::horizontal_only`] and [`Self::vertical_only`]. Edges that all
+/// differ take the struct literal, which names each one:
+/// `EdgeInsets { left: 8.0, top: 4.0, right: 8.0, bottom: 6.0 }`, or
+/// `EdgeInsets { left: 8.0, ..EdgeInsets::ZERO }` for one edge.
+///
+/// Placement with these (layout's containers) is on whole device pixels;
+/// the type itself holds logical units and rounds nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct EdgeInsets {
     /// Inside the top edge.
@@ -790,7 +747,8 @@ impl EdgeInsets {
         }
     }
 
-    /// Create symmetric insets (horizontal and vertical).
+    /// `horizontal` inside the left and right edges, `vertical` inside the
+    /// top and bottom.
     #[inline]
     pub const fn symmetric(horizontal: f32, vertical: f32) -> Self {
         Self {
@@ -801,18 +759,7 @@ impl EdgeInsets {
         }
     }
 
-    /// Create insets with specific values for each edge.
-    #[inline]
-    pub const fn new(top: f32, right: f32, bottom: f32, left: f32) -> Self {
-        Self {
-            top,
-            right,
-            bottom,
-            left,
-        }
-    }
-
-    /// Create horizontal-only insets.
+    /// `value` inside the left and right edges, none at the top or bottom.
     #[inline]
     pub const fn horizontal_only(value: f32) -> Self {
         Self {
@@ -823,7 +770,7 @@ impl EdgeInsets {
         }
     }
 
-    /// Create vertical-only insets.
+    /// `value` inside the top and bottom edges, none at the left or right.
     #[inline]
     pub const fn vertical_only(value: f32) -> Self {
         Self {
