@@ -22,6 +22,7 @@ fn library() -> Arc<FontLibrary> {
 
 /// The declared styles, by index.
 const WRAP: usize = 0;
+/// One line, clipped.
 const LINE: usize = 1;
 const CUT: usize = 2;
 const BIG: usize = 3;
@@ -33,7 +34,7 @@ fn declared() -> (DeclaredStyles, Vec<StyleId>) {
     let mut declared = DeclaredStyles::new();
     let ids = [
         base,
-        base.single_line(),
+        base.max_lines(1),
         base.single_line().overflow(TextOverflow::Ellipsis),
         TextStyle::default().font_size(21.0),
         base.letter_spacing(-0.6),
@@ -41,7 +42,8 @@ fn declared() -> (DeclaredStyles, Vec<StyleId>) {
     ]
     .iter()
     .map(|style| declared.declare(style))
-    .collect();
+    .collect::<Vec<_>>();
+    assert_eq!(declared.styles().len(), ids.len(), "distinct styles");
     (declared, ids)
 }
 
@@ -284,8 +286,9 @@ const LONG: &str = "Fast prices drawn in a few short lines";
 /// Single-line clip text ignores its width: that case is a control.
 #[test]
 fn measure_then_paint_shapes_a_new_string_once() {
-    let cases: [(&str, usize, f32, f32); 7] = [
+    let cases: [(&str, usize, f32, f32); 8] = [
         (LONG, WRAP, 60.0, 0.0),
+        (LONG, WRAP, f32::INFINITY, 0.0),
         (LONG, LINE, 60.0, 0.0),
         (LONG, CUT, 60.0, 0.0),
         (LONG, WRAP, 120.0, 119.0),
@@ -301,6 +304,9 @@ fn measure_then_paint_shapes_a_new_string_once() {
             let (size, _, _, shaped) = rig.paint_shape(0);
             let case = format!("{text:?} in style {style} at {width} ({scale})");
             assert_eq!(shaped, 0, "{case}: paint's shape is Measure's");
+            // The limit's pixels once the runner snaps it to the grid.
+            let limit = text_px(snap(width, scale), scale);
+            assert_eq!(rig.seen(0).width, limit, "{case}");
             assert_eq!(rig.shapes() - before, 1, "{case}: one shape");
             let measured = rig.seen(0).size.expect("measured").size;
             assert_eq!(
@@ -420,7 +426,13 @@ fn new_pixels_repaint_a_label_whose_size_did_not_change() {
 #[test]
 fn empty_text_keeps_the_rows_baseline() {
     for scale in [1.0, 1.5] {
-        let labels = [("Ag", WRAP), ("", WRAP), ("\n", WRAP), ("Ag\nAg", WRAP)];
+        let labels = [
+            ("Ag", WRAP),
+            ("", WRAP),
+            ("\n", WRAP),
+            ("Ag\nAg", WRAP),
+            ("\nAg", LINE),
+        ];
         let mut rig = Rig::new(scale, 300.0, 0.0, &labels);
         rig.frame();
         let size = |rig: &Rig, label| rig.seen(label).size.expect("measured");
@@ -437,6 +449,15 @@ fn empty_text_keeps_the_rows_baseline() {
             "the row's baseline"
         );
         assert_eq!(newline.first_baseline, ag.first_baseline);
+        let hidden = size(&rig, 4);
+        assert_eq!(
+            hidden.first_baseline, ag.first_baseline,
+            "its shown line is blank"
+        );
+        assert_eq!(
+            hidden.last_baseline, hidden.first_baseline,
+            "one shown line"
+        );
         let gap = |size: TextSize| size.last_baseline.unwrap() - size.first_baseline.unwrap();
         assert!(gap(two) > 0.0);
         assert_eq!(gap(newline), gap(two), "its last line one line down");
@@ -459,9 +480,9 @@ fn empty_text_keeps_the_rows_baseline() {
     }
 }
 
-/// A label's baseline is the row its glyphs are drawn on, a whole pixel,
-/// for two sizes and four scales, and its last baseline is its last shown
-/// line's row.
+/// A label's baseline is the whole-pixel row its glyphs are drawn on, in
+/// units, for two sizes and four scales, and its last baseline is its last
+/// shown line's row.
 #[test]
 fn baselines_are_the_rows_glyphs_are_drawn_on() {
     for scale in [1.0, 1.5, 1.75, 2.0] {
@@ -472,9 +493,8 @@ fn baselines_are_the_rows_glyphs_are_drawn_on() {
             let size = rig.seen(label).size.expect("measured");
             let (first, last) = rig.drawn_rows(label);
             for (baseline, row) in [(size.first_baseline, first), (size.last_baseline, last)] {
-                let pixels = baseline.expect("a baseline") * scale;
-                assert_eq!(pixels, pixels.round(), "on the grid at {scale}");
-                assert_eq!(Some(pixels as i32), row, "the drawn row at {scale}");
+                let row = row.map(|row| row as f32 / scale);
+                assert_eq!(baseline, row, "the drawn row at {scale}");
             }
         }
         let wrapped = rig.seen(2).size.expect("measured");
@@ -506,6 +526,38 @@ fn a_dry_query_sizes_text_as_a_commit_does() {
         assert_eq!(rig.seen(0).width, text_px(200.0, scale));
         assert_eq!(rig.paint_shape(0).3, 0, "paint's shape is the commit's");
     }
+}
+
+/// A label its parent does not measure paints unmeasured, with no text
+/// width.
+#[test]
+fn an_unmeasured_label_has_no_text_width() {
+    struct Hide;
+    impl Body for Hide {
+        fn measure(&self, _: &Rd<'_, lane::Measure>, _: &mut MeasureCx<'_>) -> Size {
+            Size::ZERO
+        }
+    }
+    let mut rig = Rig::new(1.0, 300.0, 0.0, &[]);
+    let seen: Arc<Mutex<Seen>> = Arc::default();
+    let mut lease = rig.phases.lease();
+    let root = lease.root();
+    let spec = || MountSpec::new(NodeKind::new(1));
+    let hide = lease
+        .mount(Some(root), At::End, spec(), Hide)
+        .expect("a mount");
+    let body = Label {
+        text: Arc::new(Mutex::new("text".to_owned())),
+        style: declared().1[WRAP],
+        seen: Arc::clone(&seen),
+    };
+    lease
+        .mount(Some(hide), At::End, spec(), body)
+        .expect("a mount");
+    rig.frame();
+    let seen = lock(&seen);
+    assert_eq!((seen.measures, seen.measured, seen.width), (0, false, None));
+    assert!(seen.paints > 0, "painted");
 }
 
 /// `text_args` measures what it formats, as `text` does, through the
