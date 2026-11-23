@@ -301,9 +301,10 @@ impl GlyphRasterizer {
     /// `None` when the glyph draws no pixel (a space).
     ///
     /// `font` must be the face `key` names. A warm rasterizer allocates
-    /// nothing for an outline glyph whose face and size are among the 8
-    /// swash keeps hinting set up for; another sets one up (8 to 20 µs,
-    /// allocating). A colour glyph costs a draw.
+    /// nothing for an unhinted outline glyph, or a hinted one whose face
+    /// and size are among the 8 swash keeps hinting set up for; another
+    /// hinted one sets one up (8 to 20 µs, allocating). A colour glyph
+    /// costs a draw.
     pub(crate) fn ink_box(&mut self, font: &RasterFont, key: GlyphKey) -> Option<[i32; 4]> {
         let key = key.cache_key(font.0.id());
         let mut scaler = scaler_for(&mut self.context, font, &key);
