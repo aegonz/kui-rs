@@ -11,11 +11,15 @@
 use kui_core::ab::{CellStore, CellStoreEqual, LayoutLoad, LayoutStep};
 use kui_core::cells::{Changes, Latest, Rows, Shared, writer_waits};
 use kui_core::inbox::{Budget, Inbox, Overflow};
+use kui_core::layout::{Constraints, Size};
 use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind};
-use kui_core::phase::{BUILD, Body, BuildCx, Config, Phases, Rd, lane};
+use kui_core::phase::{
+    BUILD, Body, BuildCx, Config, MEASURE, MeasureCx, Phases, Rd, TextConfig, lane,
+};
 use kui_core::slots::At;
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::FrameDelta;
+use kui_text::{DeclaredStyles, StyleId, TextStyle};
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
@@ -375,4 +379,114 @@ fn a_first_nested_index_build_allocates() {
     let (mut phases, mut delta) = nested_window();
     let first = allocations(|| reverse_nested(&mut phases, &mut delta));
     assert!(first > 0, "{first}");
+}
+
+/// A label for the text floors: its number formatted into the window's
+/// bytes and measured ([`MeasureCx::text_args`]), wrapping at its width.
+struct Numbered(u32, StyleId);
+
+impl Body for Numbered {
+    fn measure(&self, _: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let size = cx.text_args(
+            format_args!("Label number {} of the column", self.0),
+            self.1,
+        );
+        if let Some(y) = size.first_baseline {
+            cx.set_baseline(y);
+        }
+        size.size
+    }
+}
+
+/// The text floors' root: its children in a column under a width it reads
+/// from its own field, which a test sets between frames.
+struct TextColumn(std::sync::Arc<std::sync::atomic::AtomicU32>);
+
+impl Body for TextColumn {
+    fn measure(&self, _: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let width = f32::from_bits(self.0.load(std::sync::atomic::Ordering::Relaxed));
+        let c = Constraints {
+            min: Size::ZERO,
+            max: Size::new(width, f32::INFINITY),
+        };
+        let mut child = cx.first_child();
+        while let Some(at) = child {
+            cx.measure(at, c);
+            child = cx.next_sibling(at);
+        }
+        cx.constraints().max
+    }
+}
+
+/// 300 labels at 1.5 under a column `width` wide, warmed.
+fn text_window(
+    width: &std::sync::Arc<std::sync::atomic::AtomicU32>,
+) -> (Phases, FrameDelta, Vec<kui_core::node::NodeId>) {
+    let mut styles = DeclaredStyles::new();
+    let style = styles.declare(&TextStyle::default().font_size(14.0));
+    let fonts = std::sync::Arc::new(kui_text::testing::plex_sans());
+    let config = Config::default().with_text(TextConfig::new(fonts, styles));
+    let mut phases = Phases::new(config, || {}, TextColumn(std::sync::Arc::clone(width)));
+    phases.set_viewport(1600, 1200, 1.5);
+    let mut lease = phases.lease();
+    let root = lease.root();
+    let labels = (0..300)
+        .map(|k| {
+            let spec = MountSpec::new(NodeKind::new(1));
+            lease
+                .mount(Some(root), At::End, spec, Numbered(k, style))
+                .expect("a mount")
+        })
+        .collect();
+    let mut delta = FrameDelta::new();
+    phases.frame(false, &mut delta);
+    delta.reset();
+    (phases, delta, labels)
+}
+
+/// F-211a: a warm frame that measures 300 labels again at the same
+/// constraints allocates nothing (each is a shape hit).
+#[test]
+fn re_measuring_warm_labels_allocates_nothing() {
+    let width = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(200.0_f32.to_bits()));
+    let (mut phases, mut delta, labels) = text_window(&width);
+    let again = |phases: &mut Phases, delta: &mut FrameDelta| {
+        let mut lease = phases.lease();
+        for &label in &labels {
+            lease.dirty(label, LaneBits::from_bits(1 << MEASURE));
+        }
+        phases.frame(false, delta);
+        delta.reset();
+    };
+    again(&mut phases, &mut delta);
+    let shapes = phases.text().expect("text").counters().shape_invocations;
+    assert_eq!(allocations(|| again(&mut phases, &mut delta)), 0);
+    assert_eq!(
+        phases.text().expect("text").counters().shape_invocations,
+        shapes
+    );
+}
+
+/// F-211a: resize steps over widths already seen allocate nothing; the
+/// first step to a width not seen shapes the wrapped labels again and
+/// allocates (the positive control).
+#[test]
+fn resizing_over_widths_already_seen_allocates_nothing() {
+    let width = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(200.0_f32.to_bits()));
+    let (mut phases, mut delta, _) = text_window(&width);
+    let step = |phases: &mut Phases, delta: &mut FrameDelta, to: f32| {
+        width.store(to.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        let mut lease = phases.lease();
+        let root = lease.root();
+        lease.dirty(root, LaneBits::from_bits(1 << MEASURE));
+        phases.frame(false, delta);
+        delta.reset();
+    };
+    let unseen = allocations(|| step(&mut phases, &mut delta, 120.0));
+    assert!(unseen > 0, "a width not seen shapes: {unseen}");
+    step(&mut phases, &mut delta, 200.0);
+    step(&mut phases, &mut delta, 120.0);
+    let seen =
+        [200.0, 120.0, 200.0, 120.0].map(|to| allocations(|| step(&mut phases, &mut delta, to)));
+    assert_eq!(seen, [0; 4]);
 }

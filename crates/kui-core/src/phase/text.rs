@@ -12,9 +12,10 @@
 
 use std::sync::Arc;
 
-use kui_text::{DeclaredStyles, FontLibrary, GlyphKey, PrewarmReport, TextEngine};
+use kui_text::{DeclaredStyles, FontLibrary, GlyphKey, PrewarmReport, StyleId, TextEngine};
 
 use super::{Config, Phases};
+use crate::layout::Size;
 
 /// The text a window shapes ([`Config::text`]): the fonts, and the styles
 /// the app declares.
@@ -49,9 +50,97 @@ impl WindowText {
         let (engine, prewarm) = TextEngine::prepared(&config.fonts, &config.styles);
         Self { engine, prewarm }
     }
+
+    /// The engine, for Measure's text verbs.
+    pub(super) const fn engine_mut(&mut self) -> &mut TextEngine {
+        &mut self.engine
+    }
+}
+
+/// A text's size and baselines as Measure's text verbs report them
+/// ([`MeasureCx::text`](super::MeasureCx::text)), in logical units on the
+/// device grid.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextSize {
+    /// The shape's size over the scale: whole device pixels, its advance
+    /// box (ink can pass it).
+    pub size: Size,
+    /// The row its first line's glyphs are drawn on, from its top: the
+    /// baseline a leaf declares ([`MeasureCx::set_baseline`]).
+    ///
+    /// [`MeasureCx::set_baseline`]: super::MeasureCx::set_baseline
+    pub first_baseline: Option<f32>,
+    /// The row its last shown line's glyphs are drawn on.
+    pub last_baseline: Option<f32>,
+}
+
+impl TextSize {
+    /// No size and no baseline: text in an unknown style, or in a window
+    /// with no text engine.
+    pub const NONE: Self = Self {
+        size: Size::ZERO,
+        first_baseline: None,
+        last_baseline: None,
+    };
+}
+
+/// `text` in the style registered as `style`, at `max_px` device pixels
+/// (`None`: no width) and `scale`, as [`TextSize`]; `None` for a style
+/// past the engine's table, which the engine counts (`shape` and
+/// `line_box` check it).
+///
+/// Empty text shapes nothing: it is one line of the style with no width,
+/// and so is the baseline of a shape that drew no glyph (ellipsis text cut
+/// to nothing, a newline alone), in place of the half line height cosmic
+/// gives an empty line, so a label that turns empty keeps its row.
+pub(super) fn measure(
+    engine: &mut TextEngine,
+    text: &str,
+    style: StyleId,
+    max_px: Option<u32>,
+    scale: f32,
+) -> Option<TextSize> {
+    let ((width, height), first, last) = if text.is_empty() {
+        let line = engine.line_box(style, scale)?;
+        ((0.0, line.height), Some(line.baseline), Some(line.baseline))
+    } else {
+        let shape = engine.shape(text, style, max_px, scale)?;
+        let size = shape.size();
+        let (size, first, last) = (
+            (size.width, size.height),
+            shape.first_baseline(),
+            shape.last_baseline(),
+        );
+        if shape.is_empty() {
+            let line = engine.line_box(style, scale)?;
+            let shift = first.map_or(0.0, |first| line.baseline - first);
+            (
+                size,
+                Some(line.baseline),
+                Some(last.map_or(line.baseline, |last| last + shift)),
+            )
+        } else {
+            (size, first, last)
+        }
+    };
+    // Glyphs are drawn on the baseline's whole pixel, truncated.
+    let row = |y: f32| y.trunc() / scale;
+    Some(TextSize {
+        size: Size::new(width / scale, height / scale),
+        first_baseline: first.map(row),
+        last_baseline: last.map(row),
+    })
 }
 
 impl Phases {
+    /// Text verb calls that measured nothing because the window has no
+    /// text engine ([`Config::text`]); a debug build stops at the first.
+    /// Unknown styles are the engine's count
+    /// ([`TextEngine::unknown_styles`]).
+    pub const fn textless_measures(&self) -> u64 {
+        self.layout.textless
+    }
+
     /// The window's text engine, when its [`Config::text`] is set.
     ///
     /// Use it on the thread that makes the window until

@@ -195,6 +195,47 @@ pub fn snap_size(size: Size, scale: f32) -> Size {
     Size::new(snap(size.width, scale), snap(size.height, scale))
 }
 
+/// The widest text width, in device pixels, [`text_px`] hands the text
+/// engine: past it a width is no width.
+pub const MAX_TEXT_PX: u32 = 1 << 20;
+
+/// A maximum width of `width` logical units at `scale`, in the whole
+/// device pixels text is shaped at.
+///
+/// Measure's text verbs and the paint that draws their shape
+/// ([`crate::phase::PaintCx::text_width_px`]) ask the engine at the same
+/// pixels, so they share one shape.
+///
+/// - `None` (no width) for a width that is not finite, and for one past
+///   [`MAX_TEXT_PX`] device pixels;
+/// - 0 for zero or below;
+/// - a width on the grid ([`snap`]) gives its own pixel count;
+/// - any other is floored, so a maximum never grows.
+///
+/// Multiplying back by the scale is not exact: at 1.75, 31 px is
+/// `17.714285` units, whose product is `30.999998`, so a label that fits
+/// would be cut.
+pub fn text_px(width: f32, scale: f32) -> Option<u32> {
+    if !width.is_finite() {
+        return None;
+    }
+    if width <= 0.0 {
+        return Some(0);
+    }
+    let pixels = width * scale;
+    if pixels > MAX_TEXT_PX as f32 {
+        return None;
+    }
+    let whole = pixels.round();
+    let pixels = if whole / scale == width {
+        whole
+    } else {
+        pixels.floor()
+    };
+    // At most MAX_TEXT_PX and not negative: exact in u32.
+    Some(pixels as u32)
+}
+
 /// The size a measure that returned `raw` under `c` commits on the grid
 /// of `scale`: clamped to `c` and rounded.
 ///
@@ -239,6 +280,28 @@ mod tests {
         // A whole logical unit is not a whole device pixel at 1.5.
         assert_eq!(snap(1.0, 1.5), 4.0 / 3.0);
         assert_eq!(snap(-0.2, 1.0), 0.0, "-0.0 equals 0.0");
+    }
+
+    /// Every grid width up to `MAX_TEXT_PX` gives its own pixel count at
+    /// every test scale, the fractional ones included; a limit off the
+    /// grid floors; non-finite and huge widths are no width.
+    #[test]
+    fn text_widths_are_whole_pixels_that_never_grow() {
+        for scale in [1.0_f32, 1.1, 1.2, 1.25, 1.4, 1.5, 1.75, 2.0, 2.25, 3.0] {
+            for px in (0..=MAX_TEXT_PX).step_by(7).chain([1, 31, 57, MAX_TEXT_PX]) {
+                let width = snap(px as f32 / scale, scale);
+                assert_eq!(text_px(width, scale), Some(px), "{px} px at {scale}");
+            }
+        }
+        assert_eq!(text_px(30.6, 1.0), Some(30), "floored, not rounded up");
+        assert_eq!(text_px(30.995, 1.0), Some(30));
+        assert_eq!(text_px(17.0, 1.8), Some(30), "30.6 px at 1.8");
+        assert_eq!(text_px(f32::INFINITY, 2.0), None);
+        assert_eq!(text_px(f32::NEG_INFINITY, 2.0), None);
+        assert_eq!(text_px(f32::NAN, 2.0), None);
+        assert_eq!(text_px(-3.0, 2.0), Some(0));
+        assert_eq!(text_px(0.0, 2.0), Some(0));
+        assert_eq!(text_px((MAX_TEXT_PX + 2) as f32, 1.0), None);
     }
 
     #[test]

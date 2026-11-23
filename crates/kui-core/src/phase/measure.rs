@@ -36,7 +36,9 @@ use super::memo::Memos;
 use super::state::States;
 use super::{Body, MEASURE};
 use crate::cells::Rows;
-use crate::layout::{Constraints, ParentData, Size, fit, snap};
+use kui_text::TextEngine;
+
+use crate::layout::{Constraints, ParentData, Size, fit, snap, text_px};
 use crate::node::{LaneBits, NodeId, NodeTable};
 use crate::visits::Visits;
 
@@ -125,6 +127,10 @@ pub(crate) struct Entry {
     /// Its Build read its constraints since it last built
     /// ([`super::BuildCx::constraints`]): new ones list its Build (F-132).
     pub(crate) reads_constraints: bool,
+    /// Its last run measured text at another pixel width than the commit
+    /// before: its shape's lines can change at an unchanged size, so its
+    /// Paint runs (taken at the frame's end of Measure).
+    pub(crate) repaint: bool,
     /// The commit before last ([`LayoutMutant::CommitHitsPrevious`]).
     #[cfg(feature = "mutants")]
     pub(crate) previous: Option<(Constraints, Size)>,
@@ -140,6 +146,7 @@ impl Entry {
         data: ParentData::NONE,
         baseline: None,
         reads_constraints: false,
+        repaint: false,
         #[cfg(feature = "mutants")]
         previous: None,
     };
@@ -232,6 +239,12 @@ pub(crate) struct Layout {
     /// size may be stale, so a late run may answer otherwise than its entry
     /// did.
     pub(crate) deferred_measure: bool,
+    /// The bytes [`MeasureCx::text_args`] formats into: kept, so a label
+    /// grows it once.
+    pub(crate) scratch: String,
+    /// Text verb calls in a window with no text engine
+    /// ([`super::Phases::textless_measures`]).
+    pub(crate) textless: u64,
     #[cfg(feature = "mutants")]
     pub(crate) mutant: Option<LayoutMutant>,
 }
@@ -254,6 +267,8 @@ impl Layout {
             requests: Vec::new(),
             asked: 0,
             deferred_measure: false,
+            scratch: String::new(),
+            textless: 0,
             #[cfg(feature = "mutants")]
             mutant: None,
         }
@@ -311,6 +326,9 @@ pub(crate) struct Nest<'a> {
     pub(crate) dry_used: &'a mut [bool],
     pub(crate) layout: &'a mut Layout,
     pub(crate) visits: &'a mut Visits,
+    /// The window's text engine, for the text verbs (`None`: no
+    /// [`super::Config::text`]).
+    pub(crate) text: Option<&'a mut TextEngine>,
     pub(crate) level: usize,
 }
 
@@ -332,6 +350,7 @@ impl Nest<'_> {
             dry_used: self.dry_used,
             layout: self.layout,
             visits: self.visits,
+            text: self.text.as_deref_mut(),
             level: self.level + 1,
         }
     }
@@ -633,10 +652,10 @@ pub(crate) fn run(nest: &mut Nest<'_>, queue: &mut Queue, node: NodeId, c: Const
     let prev = edges.fwd(node, MEASURE);
     let body = bodies[i].as_deref().expect("a mounted node has its body");
     nest.visits.node(MEASURE);
-    let (raw, baseline) = {
+    let (raw, baseline, shaped) = {
         let mut cx = MeasureCx::new(node, c, queue, nest.deeper(), None);
         let raw = body.measure(&Rd::new(rows, states, memos, prev, log, node), &mut cx);
-        (raw, cx.declared())
+        (raw, cx.declared(), cx.shaped())
     };
     unmeasure_unvisited(nest, queue, node);
     debug_assert!(
@@ -654,6 +673,14 @@ pub(crate) fn run(nest: &mut Nest<'_>, queue: &mut Queue, node: NodeId, c: Const
     {
         entry.reads_constraints = false;
         nest.layout.requests.push(node);
+    }
+    // Text shaped at other pixels can break its lines otherwise at the same
+    // size: its Paint runs. A first commit is painted as resized.
+    if shaped
+        && let Some(before) = entry.committed
+        && text_px(before.max.width, scale) != text_px(c.max.width, scale)
+    {
+        entry.repaint = true;
     }
     entry.committed = Some(c);
     entry.baseline = on_grid(baseline, scale);
