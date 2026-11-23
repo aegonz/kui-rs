@@ -16,6 +16,10 @@ workspace = true
 [features]
 # The store's per-change structure times in the acceptance and churn rows.
 metrics = ["kui-render/metrics"]
+# A planted regression in the timing check's render workloads, for the
+# gate's own validation (`src/ab/plant.rs`, `KUI_AB_PLANT`). The gate never
+# builds it.
+ab-plant = []
 # The first-light demo (`kui-first-light`, macOS): a winit window drawn
 # through kui-render, its frames run by kui-host's window loop
 # (`WindowLoop`) on kui-frame's link and scheduler. The only feature that

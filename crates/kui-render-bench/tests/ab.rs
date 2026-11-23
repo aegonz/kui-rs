@@ -25,6 +25,16 @@ fn check(runs: &[WorkloadRun], names: &[&str]) {
         // wgpu allocates on every frame (38 times today): a count of zero
         // would mean the process counter is not counting.
         assert!(run.thread_instructions > 0 && run.allocs > 0, "{run:?}");
+        // F-192 Part C: a render run carries its span, which holds every
+        // measured frame (and the waits between them) on the frame thread,
+        // and the process's other threads besides (the host and core runs,
+        // which carry none, are checked in their own tests).
+        assert!(run.workload.starts_with("render/"), "{run:?}");
+        assert!(
+            run.span_thread_instructions >= run.thread_instructions
+                && run.span_process_instructions >= run.span_thread_instructions,
+            "{run:?}"
+        );
     }
 }
 
@@ -141,6 +151,12 @@ fn the_hit_workloads_allocate_nothing_once_warm() {
         assert_eq!((run.frames, run.published), (frames, frames), "{run:?}");
         assert!(!run.advisory && run.thread_instructions > 0, "{run:?}");
         assert_eq!((run.allocs, run.alloc_bytes), (0, 0), "{run:?}");
+        // Only a render run reads a span (F-192 Part C).
+        assert_eq!(
+            (run.span_process_instructions, run.span_thread_instructions),
+            (0, 0),
+            "{run:?}"
+        );
     }
 }
 
@@ -174,6 +190,12 @@ fn the_host_workloads_allocate_nothing_once_warm() {
         assert_eq!(run.published, published, "{run:?}");
         assert!(!run.advisory && run.thread_instructions > 0, "{run:?}");
         assert_eq!((run.allocs, run.alloc_bytes), (0, 0), "{run:?}");
+        // Only a render run reads a span (F-192 Part C).
+        assert_eq!(
+            (run.span_process_instructions, run.span_thread_instructions),
+            (0, 0),
+            "{run:?}"
+        );
         // Instructions per frame, for the record (no bar yet).
         eprintln!(
             "{}: {} frame-thread instructions per frame",

@@ -7,7 +7,12 @@
 //! published frames, over its measured frames. `compare` runs two builds of
 //! `run` (base and head) as child processes, interleaved round by round,
 //! and judges head against base ([`compare`]); a failure is run a second
-//! time and stands only when the same workload fails again.
+//! time and stands only when the same workload breaks the same rule again.
+//! The renderer's rows are judged by their floor too: a row comparison 1
+//! flags on instructions is judged in comparison 2 by its floor over both
+//! comparisons' rounds, with rounds added while the floor does not
+//! replicate. `replay` judges recorded comparisons again with this build's
+//! rules.
 //! `scripts/v2-ab-check.sh` builds the two commits and calls `compare` once
 //! per tool; docs/perf/v2-ab-check.md says what the numbers mean.
 //!
@@ -26,13 +31,16 @@
 //!
 //! Exit status of `compare`: 0 pass, 1 a regression seen in both
 //! comparisons, 2 the measurement failed (a child crashed, a counter read
-//! zero), 3 the workloads differ between the sides (frame or published
-//! counts, the workload set), so a person decides.
+//! zero) or could not decide (a floor did not replicate within the most
+//! rounds: rerun when the machine is quiet), 3 the workloads differ between
+//! the sides (frame or published counts, the workload set), so a person
+//! decides.
 
 pub mod cells;
 pub mod compare;
 pub mod host;
 pub mod measure;
+mod plant;
 pub mod render;
 
 use std::ffi::OsString;
@@ -44,7 +52,7 @@ use std::process::Command as Process;
 use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
-use compare::{Limits, Round, WorkloadRun};
+use compare::{Limits, Round, Rule, Stage, WorkloadRun, describe, judged_by_floor, select};
 
 /// The instruction limit, in percent of base's frame-thread instructions per
 /// frame: above the A/A noise with a margin (docs/perf/v2-ab-check.md,
@@ -55,8 +63,18 @@ const LIMIT_PCT: f64 = 1.0;
 const ALLOCS_PER_FRAME: f64 = 0.5;
 /// Bytes per frame head may add (docs/perf/v2-ab-check.md, "Limits").
 const BYTES_PER_FRAME: f64 = 64.0;
-/// Rounds: even, so each side runs first equally often.
-const ROUNDS: usize = 6;
+/// The floor limit for the renderer's rows, in percent: a floor change above
+/// it flags a row in comparison 1 and fails it over the pooled rounds
+/// (docs/perf/v2-ab-check.md, "The floor").
+const FLOOR_PCT: f64 = 0.75;
+/// How close, in percent of the lower, each side's two lowest readings must
+/// be for its floor to be trusted.
+const REPLICATE_PCT: f64 = 0.3;
+/// The absolute part of a render row's off-thread bar, in instructions per
+/// frame: the A/A battery's 99th percentile of the paired off-thread growth
+/// (F-192 validation 2). Zero until the battery reports, so the bar is the
+/// instruction limit's share of base's frame thread.
+const OFF_THREAD_AA_P99: f64 = 0.0;
 
 /// The limits every comparison uses. They are fixed in the tool, not taken
 /// from the command line: the script runs base's copy of the tool, so a PR
@@ -65,6 +83,34 @@ const LIMITS: Limits = Limits {
     instructions: LIMIT_PCT / 100.0,
     allocs_per_frame: ALLOCS_PER_FRAME,
     bytes_per_frame: BYTES_PER_FRAME,
+    floor: FLOOR_PCT / 100.0,
+    replicate: REPLICATE_PCT / 100.0,
+    off_thread_floor: OFF_THREAD_AA_P99,
+};
+
+/// How many rounds each step of a comparison runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Plan {
+    /// Comparison 1. Even, so each side runs first equally often.
+    first: usize,
+    /// Comparison 2 when no render row's instruction rule is in question.
+    second: usize,
+    /// Comparison 2 when one is: its floor is then judged over these and
+    /// comparison 1's rounds together.
+    floor_second: usize,
+    /// Rounds added at a time while a floor does not replicate.
+    extend: usize,
+    /// The most rounds pooled; a floor that still does not replicate cannot
+    /// be measured.
+    max_pooled: usize,
+}
+
+const PLAN: Plan = Plan {
+    first: 6,
+    second: 6,
+    floor_second: 12,
+    extend: 6,
+    max_pooled: 30,
 };
 
 /// One measuring tool: its workloads, and how a child of its binary is
@@ -112,6 +158,9 @@ enum Command {
     },
     /// Run two builds interleaved and compare them.
     Compare(CompareArgs),
+    /// Judge recorded comparisons again with this build's rules, running
+    /// nothing and writing nothing: one line per directory.
+    Replay(ReplayArgs),
 }
 
 #[derive(clap::Args, Clone)]
@@ -138,6 +187,25 @@ struct CompareArgs {
     head_label: String,
 }
 
+#[derive(clap::Args, Clone)]
+struct ReplayArgs {
+    /// Comparison directories, each with a rounds-1.json (and the
+    /// rounds-2.json and rounds-added.json of the steps it ran).
+    #[arg(required = true)]
+    dirs: Vec<PathBuf>,
+    /// Plant a regression: add this many percent to head's frame-thread
+    /// instructions (and the same count to its process total and span) in
+    /// every recorded round of the workloads `--inject-workload` names.
+    #[arg(long, default_value_t = 0.0)]
+    inject_pct: f64,
+    /// Workload name prefixes the planted regression applies to.
+    #[arg(long = "inject-workload")]
+    inject_workloads: Vec<String>,
+    /// Print each comparison's whole text after its line.
+    #[arg(long)]
+    verbose: bool,
+}
+
 /// How `compare` ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Status {
@@ -145,6 +213,9 @@ enum Status {
     Regression,
     Error,
     NeedsAPerson,
+    /// A floor that decides the verdict did not replicate within the most
+    /// rounds: the machine was too busy to measure it (never a pass).
+    CouldNotMeasure,
 }
 
 impl Status {
@@ -152,8 +223,18 @@ impl Status {
         match self {
             Self::Pass => 0,
             Self::Regression => 1,
-            Self::Error => 2,
+            Self::Error | Self::CouldNotMeasure => 2,
             Self::NeedsAPerson => 3,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Regression => "regression",
+            Self::Error => "error",
+            Self::NeedsAPerson => "needs-a-person",
+            Self::CouldNotMeasure => "could-not-measure",
         }
     }
 }
@@ -169,7 +250,7 @@ enum Side {
 }
 
 /// The command line `args` (without the binary's name) of `tool`: `list`,
-/// `run` or `compare`. Returns the exit status.
+/// `run`, `compare` or `replay`. Returns the exit status.
 pub fn main<I, T>(tool: &Tool, args: I) -> u8
 where
     I: IntoIterator<Item = T>,
@@ -223,10 +304,22 @@ fn try_main(tool: &Tool, command: Command) -> Result<u8> {
                 Side::Base => run_child(&base, tool.run_args, workloads),
                 Side::Head => run_child(&head, tool.run_args, workloads),
             };
-            let (status, text) = compare_command(tool.name, &args, ROUNDS, &mut child);
+            let record = Record {
+                out_dir: args.out_dir.as_deref(),
+                log: Some(&args.log),
+                base_label: &args.base_label,
+                head_label: &args.head_label,
+            };
+            let mut source = Children {
+                name: tool.name,
+                child: &mut child,
+            };
+            let (status, text) =
+                compare_command(tool.name, &record, PLAN, &args.workloads, &mut source);
             print!("{text}");
             Ok(status.code())
         }
+        Command::Replay(args) => replay(tool.name, &args, &mut std::io::stdout().lock()),
     }
 }
 
@@ -251,113 +344,557 @@ pub fn measure_workloads(tool: &Tool, selectors: &[String]) -> Result<Vec<Worklo
     Ok(runs)
 }
 
-/// Run the comparison, and a second one over the workloads the first
-/// failed; a regression stands only for a workload that failed in both.
-/// Returns the status and everything to print, its lines from the tool
-/// `name`. Rounds, reports and the history go to `args.out_dir` and
-/// `args.log` as they are made.
-fn compare_command(
-    name: &str,
-    args: &CompareArgs,
-    rounds: usize,
-    child: &mut ChildRun<'_>,
-) -> (Status, String) {
-    let mut text = String::new();
-    let first = match attempt(name, args, 1, rounds, &args.workloads, child, &mut text) {
-        Ok(failing) => failing,
-        Err(status) => return (status, text),
-    };
-    if first.is_empty() {
-        return (Status::Pass, text);
-    }
-    let _ = writeln!(
-        text,
-        "{name}: {} failed the first comparison; running a second over them",
-        first.join(", ")
-    );
-    let second = match attempt(name, args, 2, rounds, &first, child, &mut text) {
-        Ok(failing) => failing,
-        Err(status) => return (status, text),
-    };
-    let both: Vec<&String> = first.iter().filter(|name| second.contains(name)).collect();
-    if both.is_empty() {
-        let _ = writeln!(
-            text,
-            "{name}: result: pass (the first comparison's failures did not repeat)"
-        );
-        (Status::Pass, text)
-    } else {
-        let failing: Vec<&str> = both.iter().map(|workload| workload.as_str()).collect();
-        let _ = writeln!(
-            text,
-            "{name}: result: FAIL in both comparisons: {}",
-            failing.join(", ")
-        );
-        (Status::Regression, text)
+/// Where a comparison's evidence goes: its rounds and reports, and the
+/// history. A replay records nothing.
+struct Record<'a> {
+    out_dir: Option<&'a Path>,
+    log: Option<&'a Path>,
+    base_label: &'a str,
+    head_label: &'a str,
+}
+
+/// A step of a comparison that measures rounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// Comparison 1, over the selected workloads.
+    First,
+    /// Comparison 2, over the workloads comparison 1 flagged.
+    Second,
+    /// Rounds added to the pool while a floor does not replicate.
+    Added,
+}
+
+impl Step {
+    /// The rounds file's name, without `.json`.
+    const fn file(self) -> &'static str {
+        match self {
+            Self::First => "rounds-1",
+            Self::Second => "rounds-2",
+            Self::Added => "rounds-added",
+        }
     }
 }
 
-/// One comparison: run, judge, report, log. `Ok` carries the failing
-/// gating workloads.
-fn attempt(
+/// Where a comparison's rounds come from: the measuring children, or a
+/// recorded comparison.
+trait Source {
+    /// `count` rounds of `step` over `workloads`; `done` sees this call's
+    /// rounds so far after each one.
+    fn rounds(
+        &mut self,
+        step: Step,
+        count: usize,
+        workloads: &[String],
+        done: &mut dyn FnMut(&[Round]),
+    ) -> Result<Vec<Round>>;
+}
+
+/// The measuring children (`compare`).
+struct Children<'a, 'b> {
+    name: &'a str,
+    child: &'a mut ChildRun<'b>,
+}
+
+impl Source for Children<'_, '_> {
+    fn rounds(
+        &mut self,
+        _step: Step,
+        count: usize,
+        workloads: &[String],
+        done: &mut dyn FnMut(&[Round]),
+    ) -> Result<Vec<Round>> {
+        run_rounds(self.name, count, workloads, &mut *self.child, |rounds| {
+            done(rounds);
+        })
+    }
+}
+
+/// A recorded comparison (`replay`): each step returns what was recorded
+/// for it, whatever count it asks, and fails when that is missing.
+struct Recorded {
+    first: Vec<Round>,
+    second: Option<Vec<Round>>,
+    added: Vec<Round>,
+    /// Added rounds already returned.
+    used: usize,
+    /// Steps that returned fewer rounds than the plan asked (an archive from
+    /// an older plan): `comparison 2: 6 of 12 rounds`.
+    short: Vec<String>,
+}
+
+impl Source for Recorded {
+    fn rounds(
+        &mut self,
+        step: Step,
+        count: usize,
+        workloads: &[String],
+        done: &mut dyn FnMut(&[Round]),
+    ) -> Result<Vec<Round>> {
+        let rounds = match step {
+            // Comparison 1 as it ran, over its own selection.
+            Step::First => {
+                done(&self.first);
+                return Ok(self.first.clone());
+            }
+            Step::Second => select(
+                self.second
+                    .as_deref()
+                    .context("comparison 2 was not recorded")?,
+                workloads,
+            ),
+            Step::Added => {
+                let rest = &self.added[self.used.min(self.added.len())..];
+                let take = rest[..count.min(rest.len())].to_vec();
+                if take.is_empty() {
+                    bail!("{} was not recorded", Step::Added.file());
+                }
+                self.used += take.len();
+                select(&take, workloads)
+            }
+        };
+        if rounds.len() < count {
+            let what = match step {
+                Step::Second => "comparison 2",
+                _ => "added rounds",
+            };
+            self.short
+                .push(format!("{what}: {} of {count} rounds", rounds.len()));
+        }
+        for workload in workloads {
+            let on = |side: &[WorkloadRun]| side.iter().any(|run| &run.workload == workload);
+            if rounds.is_empty()
+                || !rounds
+                    .iter()
+                    .all(|round| on(&round.base) && on(&round.head))
+            {
+                bail!("{} of {workload} was not recorded", step.file());
+            }
+        }
+        done(&rounds);
+        Ok(rounds)
+    }
+}
+
+/// Run the comparison: comparison 1, then a second over the workloads it
+/// flagged. A regression stands only for a workload that broke the same rule
+/// in both. A render row flagged on instructions is judged in comparison 2
+/// by its floor over comparison 1's rounds and comparison 2's together, with
+/// rounds added while the floor does not replicate (up to `plan.max_pooled`;
+/// past it the comparison could not measure). Returns the status and
+/// everything to print, its lines from the tool `name`. Rounds, reports and
+/// the history go where `record` says, as they are made.
+fn compare_command(
     name: &str,
-    args: &CompareArgs,
-    number: u32,
-    rounds: usize,
+    record: &Record<'_>,
+    plan: Plan,
     workloads: &[String],
-    child: &mut ChildRun<'_>,
+    source: &mut dyn Source,
+) -> (Status, String) {
+    let mut text = String::new();
+    let status = comparison(name, record, plan, workloads, source, &mut text)
+        .unwrap_or_else(|status| status);
+    (status, text)
+}
+
+fn comparison(
+    name: &str,
+    record: &Record<'_>,
+    plan: Plan,
+    workloads: &[String],
+    source: &mut dyn Source,
     text: &mut String,
-) -> Result<Vec<String>, Status> {
-    let _ = writeln!(text, "== comparison {number}");
-    let rounds_path = args
-        .out_dir
-        .as_ref()
-        .map(|dir| dir.join(format!("rounds-{number}.json")));
-    let measured = run_rounds(name, rounds, workloads, child, |done| {
-        // Written after every round, so a crash keeps the rounds before it.
-        if let Some(path) = &rounds_path {
-            let _ = write_file(
-                path,
-                &serde_json::to_string_pretty(done).unwrap_or_default(),
+) -> Result<Status, Status> {
+    let _ = writeln!(text, "== comparison 1");
+    let rounds_1 = take(
+        name,
+        record,
+        source,
+        Step::First,
+        plan.first,
+        workloads,
+        &[],
+        text,
+    )?;
+    let rows_1 = judge(name, record, &rounds_1, Stage::First, "1", text)?;
+    let first = compare::failing(&rows_1);
+    if first.is_empty() {
+        return Ok(Status::Pass);
+    }
+    let mut flagged: Vec<String> = Vec::new();
+    for (workload, _) in &first {
+        if !flagged.contains(workload) {
+            flagged.push(workload.clone());
+        }
+    }
+    let by_floor: Vec<String> = flagged
+        .iter()
+        .filter(|w| judged_by_floor(w) && first.contains(&((*w).clone(), Rule::Instructions)))
+        .cloned()
+        .collect();
+    let count = if by_floor.is_empty() {
+        plan.second
+    } else {
+        plan.floor_second
+    };
+    let _ = writeln!(
+        text,
+        "{name}: {} failed the first comparison; running a second over them ({count} rounds)",
+        describe(&first)
+    );
+    let _ = writeln!(text, "== comparison 2");
+    let rounds_2 = take(
+        name,
+        record,
+        source,
+        Step::Second,
+        count,
+        &flagged,
+        &[],
+        text,
+    )?;
+    let rows_2 = judge(name, record, &rounds_2, Stage::Second, "2", text)?;
+    let mut second = compare::failing(&rows_2);
+    let unmeasured = if by_floor.is_empty() {
+        Vec::new()
+    } else {
+        let pooled = pool(
+            name,
+            record,
+            plan,
+            source,
+            [&rounds_1, &rounds_2],
+            &by_floor,
+            text,
+        )?;
+        second.extend(pooled.failing);
+        pooled.unmeasured
+    };
+    let both: Vec<(String, Rule)> = first
+        .iter()
+        .filter(|pair| second.contains(pair))
+        .cloned()
+        .collect();
+    if !both.is_empty() {
+        if !unmeasured.is_empty() {
+            let _ = writeln!(
+                text,
+                "{name}: the floor of {} did not replicate within {} rounds",
+                unmeasured.join(", "),
+                plan.max_pooled
             );
         }
-    });
-    let measured = match measured {
-        Ok(measured) => measured,
-        Err(error) => {
+        let _ = writeln!(
+            text,
+            "{name}: result: FAIL in both comparisons: {}",
+            describe(&both)
+        );
+        return Ok(Status::Regression);
+    }
+    if !unmeasured.is_empty() {
+        let _ = writeln!(
+            text,
+            "{name}: result: could not measure: the floor of {} did not replicate within {} \
+             rounds (each side's two lowest readings must agree within {REPLICATE_PCT:.2} %); \
+             rerun when the machine is quiet",
+            unmeasured.join(", "),
+            plan.max_pooled
+        );
+        return Ok(Status::CouldNotMeasure);
+    }
+    let _ = writeln!(
+        text,
+        "{name}: result: pass (the first comparison's failures did not repeat)"
+    );
+    Ok(Status::Pass)
+}
+
+/// What the pooled rounds found: the rules the trusted floors broke, and the
+/// workloads whose floor did not replicate.
+struct Pooled {
+    failing: Vec<(String, Rule)>,
+    unmeasured: Vec<String>,
+}
+
+/// Judge the `by_floor` workloads by their floor over `rounds` (comparison
+/// 1's and 2's) pooled, adding `plan.extend` rounds at a time while a floor
+/// does not replicate, up to `plan.max_pooled`.
+fn pool(
+    name: &str,
+    record: &Record<'_>,
+    plan: Plan,
+    source: &mut dyn Source,
+    rounds: [&[Round]; 2],
+    by_floor: &[String],
+    text: &mut String,
+) -> Result<Pooled, Status> {
+    let mut pool: Vec<Round> = rounds.iter().flat_map(|r| select(r, by_floor)).collect();
+    let mut added: Vec<Round> = Vec::new();
+    loop {
+        let rows = compare::compare(&pool, LIMITS, Stage::Pooled)
+            .map_err(|mismatch| cannot_compare(name, &mismatch, text))?;
+        let loose: Vec<&str> = rows
+            .iter()
+            .filter(|row| !row.replicated)
+            .map(|row| row.workload.as_str())
+            .collect();
+        if loose.is_empty() || pool.len() >= plan.max_pooled {
+            break;
+        }
+        let more = plan.extend.min(plan.max_pooled - pool.len());
+        let _ = writeln!(
+            text,
+            "{name}: the floor of {} does not replicate over {} rounds (each side's two \
+             lowest readings must agree within {REPLICATE_PCT:.2} %); adding {more}",
+            loose.join(", "),
+            pool.len(),
+        );
+        let extra = take(
+            name,
+            record,
+            source,
+            Step::Added,
+            more,
+            by_floor,
+            &added,
+            text,
+        )?;
+        added.extend(extra.iter().cloned());
+        pool.extend(extra);
+    }
+    let _ = writeln!(
+        text,
+        "== pooled: {} rounds of {}",
+        pool.len(),
+        by_floor.join(", ")
+    );
+    let rows = judge(name, record, &pool, Stage::Pooled, "pooled", text)?;
+    // An unreplicated floor is not judged (compare.rs): it neither fails
+    // nor passes.
+    let unmeasured: Vec<String> = rows
+        .iter()
+        .filter(|row| row.unmeasured)
+        .map(|row| row.workload.clone())
+        .collect();
+    Ok(Pooled {
+        failing: compare::failing(&rows),
+        unmeasured,
+    })
+}
+
+/// Take `count` rounds of `step` from `source`; the step's rounds file
+/// (after the rounds `before` it, for added rounds) is rewritten after
+/// every round, so a crash keeps the rounds before it.
+#[allow(clippy::too_many_arguments)]
+fn take(
+    name: &str,
+    record: &Record<'_>,
+    source: &mut dyn Source,
+    step: Step,
+    count: usize,
+    workloads: &[String],
+    before: &[Round],
+    text: &mut String,
+) -> Result<Vec<Round>, Status> {
+    let path = record
+        .out_dir
+        .map(|dir| dir.join(format!("{}.json", step.file())));
+    let mut done = |rounds: &[Round]| {
+        if let Some(path) = &path {
+            let all: Vec<&Round> = before.iter().chain(rounds).collect();
+            let _ = write_file(
+                path,
+                &serde_json::to_string_pretty(&all).unwrap_or_default(),
+            );
+        }
+    };
+    source
+        .rounds(step, count, workloads, &mut done)
+        .map_err(|error| {
+            let _ = writeln!(text, "{name}: {error:#}");
+            Status::Error
+        })
+}
+
+/// Judge `rounds` as `stage` reads the rules, then report and log the rows
+/// as comparison `number` (`1`, `2` or `pooled`).
+fn judge(
+    name: &str,
+    record: &Record<'_>,
+    rounds: &[Round],
+    stage: Stage,
+    number: &str,
+    text: &mut String,
+) -> Result<Vec<compare::Row>, Status> {
+    let rows = compare::compare(rounds, LIMITS, stage)
+        .map_err(|mismatch| cannot_compare(name, &mismatch, text))?;
+    let report = compare::report(&rows, LIMITS, rounds.len(), stage);
+    text.push_str(&report);
+    if let Some(dir) = record.out_dir {
+        let _ = write_file(&dir.join(format!("report-{number}.txt")), &report);
+    }
+    if let Some(log) = record.log {
+        let context = format!(
+            "unix_s={} base={} head={} comparison={number}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs()),
+            record.base_label,
+            record.head_label,
+        );
+        if let Err(error) = append(log, &compare::log_lines(&rows, &context)) {
             let _ = writeln!(text, "{name}: {error:#}");
             return Err(Status::Error);
         }
-    };
-    let rows = match compare::compare(&measured, LIMITS) {
-        Ok(rows) => rows,
-        Err(mismatch) => {
-            let _ = writeln!(text, "{name}: cannot compare: {mismatch}");
-            return Err(if mismatch.needs_a_person() {
-                Status::NeedsAPerson
-            } else {
-                Status::Error
-            });
+    }
+    Ok(rows)
+}
+
+fn cannot_compare(name: &str, mismatch: &compare::Mismatch, text: &mut String) -> Status {
+    let _ = writeln!(text, "{name}: cannot compare: {mismatch}");
+    if mismatch.needs_a_person() {
+        Status::NeedsAPerson
+    } else {
+        Status::Error
+    }
+}
+
+/// A planted regression for `replay`.
+struct Inject {
+    pct: f64,
+    workloads: Vec<String>,
+}
+
+impl Inject {
+    /// Add the planted share to head's runs of the named workloads.
+    fn apply(&self, rounds: &mut [Round]) {
+        if self.pct == 0.0 {
+            return;
         }
+        let share = |count: u64| (count as f64 * self.pct / 100.0).round() as u64;
+        for round in rounds {
+            for run in &mut round.head {
+                if !self.workloads.iter().any(|w| run.workload.starts_with(w)) {
+                    continue;
+                }
+                let added = share(run.thread_instructions);
+                run.thread_instructions += added;
+                run.process_instructions += added;
+                if run.span_process_instructions > 0 {
+                    run.span_thread_instructions += added;
+                    run.span_process_instructions += added;
+                }
+            }
+        }
+    }
+}
+
+/// Judge the comparison recorded in `dir` again, with `inject` planted.
+fn replay_dir(name: &str, dir: &Path, inject: &Inject) -> Result<(Status, String)> {
+    let read = |file: &str| -> Result<Option<Vec<Round>>> {
+        let path = dir.join(file);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        serde_json::from_str(&text)
+            .map(Some)
+            .with_context(|| format!("parsing {}", path.display()))
     };
-    let report = compare::report(&rows, LIMITS, rounds);
-    text.push_str(&report);
-    if let Some(dir) = &args.out_dir {
-        let _ = write_file(&dir.join(format!("report-{number}.txt")), &report);
+    let mut first = read("rounds-1.json")?
+        .with_context(|| format!("{} holds no rounds-1.json", dir.display()))?;
+    let mut second = read("rounds-2.json")?;
+    let mut added = read("rounds-added.json")?.unwrap_or_default();
+    inject.apply(&mut first);
+    if let Some(second) = &mut second {
+        inject.apply(second);
     }
-    let context = format!(
-        "unix_s={} base={} head={} comparison={number}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| since.as_secs()),
-        args.base_label,
-        args.head_label,
-    );
-    if let Err(error) = append(&args.log, &compare::log_lines(&rows, &context)) {
-        let _ = writeln!(text, "{name}: {error:#}");
-        return Err(Status::Error);
+    inject.apply(&mut added);
+    let record = Record {
+        out_dir: None,
+        log: None,
+        base_label: "",
+        head_label: "",
+    };
+    let mut source = Recorded {
+        first,
+        second,
+        added,
+        used: 0,
+        short: Vec::new(),
+    };
+    let (status, mut text) = compare_command(name, &record, PLAN, &[], &mut source);
+    if !source.short.is_empty() {
+        let _ = writeln!(
+            text,
+            "{name}: replay: a short pool ({}): the archive holds fewer rounds than the plan asks",
+            source.short.join(", ")
+        );
     }
-    Ok(compare::failing(&rows))
+    Ok((status, text))
+}
+
+/// Replay every directory `args` names, a line each (and its whole text
+/// with `--verbose`) to `out`. A directory that cannot be read (its rounds
+/// deleted, say) gets `status=error` and the rest still replay; the exit
+/// status is then [`Status::Error`]'s.
+fn replay(name: &str, args: &ReplayArgs, out: &mut dyn std::io::Write) -> Result<u8> {
+    // A plant that silently does nothing would read as rules that miss it.
+    if !(args.inject_pct.is_finite() && args.inject_pct >= 0.0) {
+        bail!(
+            "--inject-pct {}: a finite percent, 0 or more",
+            args.inject_pct
+        );
+    }
+    if args.inject_pct > 0.0 && args.inject_workloads.is_empty() {
+        bail!("--inject-pct needs --inject-workload: the workloads it applies to");
+    }
+    let inject = Inject {
+        pct: args.inject_pct,
+        workloads: args.inject_workloads.clone(),
+    };
+    let mut status = Status::Pass;
+    for dir in &args.dirs {
+        match replay_dir(name, dir, &inject) {
+            Ok((judged, text)) => {
+                writeln!(out, "{}", replay_line(dir, judged, &text))?;
+                if args.verbose {
+                    write!(out, "{text}")?;
+                }
+            }
+            Err(error) => {
+                status = Status::Error;
+                writeln!(out, "{}\tstatus=error\t{error:#}", dir.display())?;
+            }
+        }
+    }
+    Ok(status.code())
+}
+
+/// `dir`, the status (`not-recorded` when a step the rules ask for was not
+/// recorded), and the comparison's last result line.
+fn replay_line(dir: &Path, status: Status, text: &str) -> String {
+    let result = text
+        .lines()
+        .rev()
+        .find(|line| {
+            line.contains("result: ")
+                || line.contains("was not recorded")
+                || line.contains(": cannot compare: ")
+        })
+        .unwrap_or("no result line");
+    let status = if text.contains("was not recorded") {
+        "not-recorded"
+    } else {
+        status.name()
+    };
+    // A pool shorter than the plan's is said after the result, in brackets.
+    let short = text
+        .lines()
+        .find_map(|line| line.split_once("replay: a short pool (")?.1.split_once(')'))
+        .map(|(steps, _)| format!(" [short pool: {steps}]"))
+        .unwrap_or_default();
+    format!("{}\tstatus={status}\t{result}{short}", dir.display())
 }
 
 fn write_file(path: &Path, contents: &str) -> Result<()> {
@@ -449,16 +986,20 @@ mod tests {
         dir
     }
 
-    fn args(dir: &Path) -> CompareArgs {
-        CompareArgs {
-            base: PathBuf::from("base"),
-            head: PathBuf::from("head"),
-            workloads: Vec::new(),
-            out_dir: Some(dir.to_owned()),
-            log: dir.join("history.log"),
-            base_label: "b".to_owned(),
-            head_label: "h".to_owned(),
-        }
+    /// The comparison over `child`, recorded in `dir`.
+    fn compare_in(dir: &Path, child: &mut ChildRun<'_>) -> (Status, String) {
+        let log = dir.join("history.log");
+        let record = Record {
+            out_dir: Some(dir),
+            log: Some(&log),
+            base_label: "b",
+            head_label: "h",
+        };
+        let mut source = Children {
+            name: "kui-ab",
+            child,
+        };
+        compare_command("kui-ab", &record, PLAN, &[], &mut source)
     }
 
     /// A fake child: `w0` and `w1`, with head's `w1` costing `head_w1` per
@@ -493,21 +1034,59 @@ mod tests {
     }
 
     fn compare_with(fake: &mut Fake, dir: &Path) -> (Status, String) {
-        compare_command("kui-ab", &args(dir), 6, &mut |side, workloads| {
-            Ok(fake.child(side, workloads))
-        })
+        compare_in(dir, &mut |side, workloads| Ok(fake.child(side, workloads)))
+    }
+
+    /// A fake child over `workloads` whose runs `make` returns, from the
+    /// side, that side's call number (from 0) and the workload.
+    struct Scripted<F> {
+        calls: Vec<(Side, Vec<String>)>,
+        workloads: &'static [&'static str],
+        make: F,
+    }
+
+    impl<F: FnMut(Side, usize, &str) -> WorkloadRun> Scripted<F> {
+        fn new(workloads: &'static [&'static str], make: F) -> Self {
+            Self {
+                calls: Vec::new(),
+                workloads,
+                make,
+            }
+        }
+
+        fn child(&mut self, side: Side, selected: &[String]) -> Vec<WorkloadRun> {
+            let call = self.calls.iter().filter(|(s, _)| *s == side).count();
+            self.calls.push((side, selected.to_vec()));
+            let mut runs = Vec::new();
+            for workload in self.workloads {
+                if selected.is_empty() || selected.iter().any(|s| workload.starts_with(s.as_str()))
+                {
+                    runs.push((self.make)(side, call, workload));
+                }
+            }
+            runs
+        }
+
+        fn compare_in(&mut self, dir: &Path) -> (Status, String) {
+            compare_in(dir, &mut |side, workloads| Ok(self.child(side, workloads)))
+        }
+    }
+
+    fn read_rounds(path: &Path) -> Vec<Round> {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
     }
 
     #[test]
-    fn the_exit_codes_are_distinct() {
+    fn the_exit_codes() {
         let codes = [
             Status::Pass,
             Status::Regression,
             Status::Error,
             Status::NeedsAPerson,
+            Status::CouldNotMeasure,
         ]
         .map(Status::code);
-        assert_eq!(codes, [0, 1, 2, 3]);
+        assert_eq!(codes, [0, 1, 2, 3, 2]);
     }
 
     #[test]
@@ -571,7 +1150,7 @@ mod tests {
     #[test]
     fn a_workload_that_differs_needs_a_person() {
         let dir = scratch_dir("frames");
-        let (status, text) = compare_command("kui-ab", &args(&dir), 6, &mut |side, _| {
+        let (status, text) = compare_in(&dir, &mut |side, _| {
             let mut w = run("w0", 1_000_000, 50);
             if side == Side::Head {
                 w.frames = 99;
@@ -586,7 +1165,7 @@ mod tests {
     fn a_failing_child_is_an_error_and_keeps_the_rounds_before_it() {
         let dir = scratch_dir("crash");
         let mut calls = 0;
-        let (status, text) = compare_command("t", &args(&dir), 6, &mut |_, _| {
+        let (status, text) = compare_in(&dir, &mut |_, _| {
             calls += 1;
             if calls == 5 {
                 bail!("child crashed");
@@ -646,6 +1225,13 @@ mod tests {
         // error.
         assert_eq!(main(&tool, ["list"]), 0);
         assert_eq!(main(&tool, ["bogus"]), Status::Error.code());
+        // `replay` needs a directory, and one with rounds in it.
+        assert_eq!(main(&tool, ["replay"]), Status::Error.code());
+        let empty = scratch_dir("replay-empty");
+        assert_eq!(
+            main(&tool, ["replay", empty.to_str().unwrap()]),
+            Status::Error.code()
+        );
         // This test binary installs no counting allocator, so `run`
         // refuses before it measures anything.
         assert_eq!(main(&tool, ["run"]), Status::Error.code());
@@ -653,5 +1239,341 @@ mod tests {
         assert!(error.contains("global allocator"), "{error}");
         // The refusal leaves process counting off: it never reads zeros.
         assert!(kui_counters::alloc::process().is_none());
+    }
+
+    #[test]
+    fn a_render_floor_regression_fails_over_the_pooled_rounds() {
+        let dir = scratch_dir("floor-fail");
+        let mut fake = Scripted::new(&["w0", "render/a"], |side, _, w| match (side, w) {
+            (Side::Head, "render/a") => run(w, 1_020_000, 50),
+            _ => run(w, 1_000_000, 50),
+        });
+        let (status, text) = fake.compare_in(&dir);
+        assert_eq!(status, Status::Regression, "{text}");
+        assert!(
+            text.contains("kui-ab: result: FAIL in both comparisons: render/a (instructions)"),
+            "{text}"
+        );
+        // Six rounds of both, then twelve of render/a, whose floor
+        // replicates at once: 18 pooled.
+        assert_eq!(fake.calls.len(), 12 + 24, "{text}");
+        assert!(
+            fake.calls[12..]
+                .iter()
+                .all(|(_, w)| w == &vec!["render/a".to_owned()])
+        );
+        assert_eq!(read_rounds(&dir.join("rounds-2.json")).len(), 12);
+        assert!(text.contains("== pooled: 18 rounds of render/a"), "{text}");
+        assert!(dir.join("report-pooled.txt").exists());
+        assert!(!dir.join("rounds-added.json").exists());
+        let log = std::fs::read_to_string(dir.join("history.log")).unwrap();
+        assert_eq!(
+            log.lines().count(),
+            4,
+            "two rows, one, then the pool's: {log}"
+        );
+        assert!(
+            log.contains("comparison=pooled workload=render/a") && log.contains("rounds=18"),
+            "{log}"
+        );
+    }
+
+    #[test]
+    fn a_floor_that_does_not_replicate_adds_rounds_and_then_cannot_measure() {
+        let dir = scratch_dir("floor-loose");
+        let mut fake = Scripted::new(&["render/a"], |side, call, w| match side {
+            Side::Base => run(w, 1_000_000, 50),
+            // Each head reading 1 % above the last: its two lowest never agree.
+            Side::Head => run(w, 1_020_000 + 10_000 * call as u64, 50),
+        });
+        let (status, text) = fake.compare_in(&dir);
+        assert_eq!(status, Status::CouldNotMeasure, "{text}");
+        assert_eq!(status.code(), 2);
+        assert_eq!(
+            fake.calls.len(),
+            2 * 30,
+            "6, 12, then 6 and 6 added: {text}"
+        );
+        assert_eq!(text.matches("; adding 6").count(), 2, "{text}");
+        assert!(
+            text.contains("kui-ab: result: could not measure: the floor of render/a"),
+            "{text}"
+        );
+        assert!(text.contains("rerun when the machine is quiet"), "{text}");
+        assert_eq!(read_rounds(&dir.join("rounds-added.json")).len(), 12);
+        // The pooled report and the history say "not measured", never FAIL,
+        // for the floor the gate did not judge.
+        let pooled = std::fs::read_to_string(dir.join("report-pooled.txt")).unwrap();
+        assert!(
+            pooled.contains("not measured (the floor did not replicate): render/a"),
+            "{pooled}"
+        );
+        assert!(
+            pooled.contains("result: not measured (1 of 1 workloads)"),
+            "{pooled}"
+        );
+        assert!(!pooled.contains("FAIL"), "{pooled}");
+        let history = std::fs::read_to_string(dir.join("history.log")).unwrap();
+        let line = history
+            .lines()
+            .find(|line| line.contains("comparison=pooled"))
+            .unwrap();
+        assert!(line.ends_with("verdict=not-measured"), "{line}");
+    }
+
+    #[test]
+    fn a_floor_that_replicates_after_added_rounds_is_judged() {
+        let dir = scratch_dir("floor-late");
+        let mut fake = Scripted::new(&["render/a"], |side, call, w| match side {
+            Side::Base => run(w, 1_000_000, 50),
+            // Loose over the first 18 rounds; then head's floor repeats.
+            Side::Head if call < 18 => run(w, 1_020_000 + 10_000 * call as u64, 50),
+            Side::Head => run(w, 1_020_000, 50),
+        });
+        let (status, text) = fake.compare_in(&dir);
+        assert_eq!(status, Status::Regression, "{text}");
+        assert_eq!(fake.calls.len(), 2 * 24, "{text}");
+        assert_eq!(text.matches("; adding 6").count(), 1, "{text}");
+        assert!(text.contains("== pooled: 24 rounds of render/a"), "{text}");
+    }
+
+    #[test]
+    fn a_standing_regression_wins_over_a_floor_that_does_not_replicate() {
+        let dir = scratch_dir("floor-and-regression");
+        let mut fake = Scripted::new(&["w1", "render/a"], |side, call, w| match (side, w) {
+            (Side::Base, _) => run(w, 1_000_000, 50),
+            (Side::Head, "w1") => run(w, 1_050_000, 50),
+            (Side::Head, _) => run(w, 1_020_000 + 10_000 * call as u64, 50),
+        });
+        let (status, text) = fake.compare_in(&dir);
+        assert_eq!(status, Status::Regression, "{text}");
+        assert!(
+            text.contains("kui-ab: the floor of render/a did not replicate within 30 rounds"),
+            "{text}"
+        );
+        assert!(
+            text.contains("kui-ab: result: FAIL in both comparisons: w1 (instructions)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_unreplicated_floor_under_the_limit_cannot_measure_and_never_passes() {
+        let dir = scratch_dir("floor-under");
+        // Head's lowest reading equals base's (the floor change is 0), the
+        // rest 3 % and more above it: flagged by the median, and its two
+        // lowest never agree.
+        let mut fake = Scripted::new(&["render/a"], |side, call, w| match side {
+            Side::Base => run(w, 1_000_000, 50),
+            Side::Head if call == 0 => run(w, 1_000_000, 50),
+            Side::Head => run(w, 1_030_000 + 10_000 * call as u64, 50),
+        });
+        let (status, text) = fake.compare_in(&dir);
+        assert_eq!(status, Status::CouldNotMeasure, "{text}");
+        assert_eq!(fake.calls.len(), 2 * 30, "{text}");
+        let pooled = std::fs::read_to_string(dir.join("report-pooled.txt")).unwrap();
+        assert!(
+            pooled.contains("result: not measured (1 of 1 workloads)") && !pooled.contains("pass"),
+            "{pooled}"
+        );
+    }
+
+    #[test]
+    fn an_off_thread_flag_on_a_render_row_takes_six_rounds_and_no_pool() {
+        let dir = scratch_dir("render-off-thread");
+        // Head's frame thread is base's; 5 % of it moved off the thread.
+        let mut fake = Scripted::new(&["render/a"], |side, _, w| {
+            let mut r = run(w, 1_000_000, 50);
+            if side == Side::Head {
+                r.process_instructions += 50_000;
+            }
+            r
+        });
+        let (status, text) = fake.compare_in(&dir);
+        assert_eq!(status, Status::Regression, "{text}");
+        assert!(
+            text.contains("kui-ab: result: FAIL in both comparisons: render/a (off-thread)"),
+            "{text}"
+        );
+        assert_eq!(fake.calls.len(), 12 + 12, "{text}");
+        assert!(!text.contains("== pooled"), "{text}");
+        assert!(!dir.join("report-pooled.txt").exists());
+    }
+
+    #[test]
+    fn a_render_floor_flag_that_does_not_repeat_passes() {
+        let dir = scratch_dir("floor-transient");
+        // Head's floor is +1 % in comparison 1 only.
+        let mut fake = Scripted::new(&["render/a"], |side, call, w| match side {
+            Side::Head if call < 6 => run(w, 1_010_000, 50),
+            _ => run(w, 1_000_000, 50),
+        });
+        let (status, text) = fake.compare_in(&dir);
+        assert_eq!(status, Status::Pass, "{text}");
+        assert!(text.contains("did not repeat"), "{text}");
+    }
+
+    #[test]
+    fn the_same_rule_must_break_in_both_comparisons() {
+        let dir = scratch_dir("same-rule");
+        // w1 breaks the instruction rule in comparison 1, and only the
+        // allocation rule in comparison 2: no rule broke in both.
+        let mut fake = Scripted::new(&["w1"], |side, call, w| match side {
+            Side::Base => run(w, 1_000_000, 50),
+            Side::Head if call < 6 => run(w, 1_050_000, 50),
+            Side::Head => run(w, 1_000_000, 500),
+        });
+        let (status, text) = fake.compare_in(&dir);
+        assert_eq!(status, Status::Pass, "{text}");
+        assert!(
+            text.contains("kui-ab: w1 (instructions) failed the first comparison"),
+            "{text}"
+        );
+        assert!(text.contains("FAIL allocations"), "{text}");
+        assert!(text.contains("did not repeat"), "{text}");
+    }
+
+    #[test]
+    fn a_replay_judges_the_recorded_rounds_the_same_way() {
+        let dir = scratch_dir("replay");
+        let mut fake = Scripted::new(&["w0", "render/a"], |side, _, w| match (side, w) {
+            (Side::Head, "render/a") => run(w, 1_020_000, 50),
+            _ => run(w, 1_000_000, 50),
+        });
+        let (measured, _) = fake.compare_in(&dir);
+        let none = Inject {
+            pct: 0.0,
+            workloads: Vec::new(),
+        };
+        let (status, text) = replay_dir("kui-ab", &dir, &none).unwrap();
+        assert_eq!(
+            (measured, status),
+            (Status::Regression, Status::Regression),
+            "{text}"
+        );
+        let line = replay_line(&dir, status, &text);
+        assert!(
+            line.ends_with("\tstatus=regression\tkui-ab: result: FAIL in both comparisons: render/a (instructions)"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_replay_refuses_a_plant_that_would_do_nothing() {
+        for (pct, workloads) in [
+            (1.0, Vec::new()),
+            (-1.0, vec!["render/".to_owned()]),
+            (f64::NAN, vec!["render/".to_owned()]),
+            (f64::INFINITY, vec!["render/".to_owned()]),
+        ] {
+            let args = ReplayArgs {
+                dirs: vec![PathBuf::from("/nonexistent")],
+                inject_pct: pct,
+                inject_workloads: workloads,
+                verbose: false,
+            };
+            let mut out = Vec::new();
+            assert!(replay("kui-ab", &args, &mut out).is_err(), "{pct}");
+            assert!(out.is_empty(), "{pct}");
+        }
+    }
+
+    #[test]
+    fn a_replay_line_shows_a_comparison_that_cannot_be_made() {
+        let text = "kui-ab: comparison 1\nkui-ab: cannot compare: base ran w0, head ran w1\n";
+        let line = replay_line(Path::new("d"), Status::NeedsAPerson, text);
+        assert!(
+            line.ends_with("\tkui-ab: cannot compare: base ran w0, head ran w1"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_replay_goes_past_a_directory_it_cannot_read() {
+        let dir = scratch_dir("replay-past");
+        let mut fake = Scripted::new(&["w0"], |_, _, w| run(w, 1_000_000, 50));
+        assert_eq!(fake.compare_in(&dir).0, Status::Pass);
+        let empty = scratch_dir("replay-past-empty");
+        let args = ReplayArgs {
+            dirs: vec![empty.clone(), dir.clone()],
+            inject_pct: 0.0,
+            inject_workloads: Vec::new(),
+            verbose: false,
+        };
+        let mut out = Vec::new();
+        assert_eq!(
+            replay("kui-ab", &args, &mut out).unwrap(),
+            Status::Error.code()
+        );
+        let out = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2, "{out}");
+        assert!(
+            lines[0].starts_with(&format!("{}\tstatus=error\t", empty.display()))
+                && lines[0].ends_with("holds no rounds-1.json"),
+            "{out}"
+        );
+        assert!(
+            lines[1].starts_with(&format!("{}\tstatus=pass\t", dir.display())),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_replay_plants_a_regression_and_says_what_was_not_recorded() {
+        let dir = scratch_dir("replay-plant");
+        let mut fake = Scripted::new(&["w0", "render/a"], |_, _, w| run(w, 1_000_000, 50));
+        assert_eq!(fake.compare_in(&dir).0, Status::Pass);
+        std::fs::remove_file(dir.join("history.log")).unwrap();
+        let before: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        let plant = Inject {
+            pct: 2.0,
+            workloads: vec!["render/".to_owned()],
+        };
+        let (status, text) = replay_dir("kui-ab", &dir, &plant).unwrap();
+        assert_eq!(status, Status::Error, "{text}");
+        assert!(
+            text.contains("render/a (instructions) failed the first comparison"),
+            "{text}"
+        );
+        let line = replay_line(&dir, status, &text);
+        assert!(line.contains("\tstatus=not-recorded\t"), "{line}");
+        assert!(line.ends_with("comparison 2 was not recorded"), "{line}");
+        // An archive whose comparison 2 holds fewer rounds than the plan
+        // asks is judged on what it holds, and the line says so.
+        let mut second = read_rounds(&dir.join("rounds-1.json"));
+        second.truncate(4);
+        std::fs::write(
+            dir.join("rounds-2.json"),
+            serde_json::to_string(&second).unwrap(),
+        )
+        .unwrap();
+        let (status, text) = replay_dir("kui-ab", &dir, &plant).unwrap();
+        let line = replay_line(&dir, status, &text);
+        assert!(
+            line.ends_with(" [short pool: comparison 2: 4 of 12 rounds]"),
+            "{line}"
+        );
+        std::fs::remove_file(dir.join("rounds-2.json")).unwrap();
+        // A replay writes nothing.
+        let after: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(before, after);
+        // The plant adds to head's frame thread and process alike.
+        let mut rounds = read_rounds(&dir.join("rounds-1.json"));
+        plant.apply(&mut rounds);
+        let planted = &rounds[0].head[1];
+        assert_eq!(planted.workload, "render/a");
+        assert_eq!(
+            (planted.thread_instructions, planted.process_instructions),
+            (1_020_000, 1_020_000)
+        );
+        assert_eq!(rounds[0].head[0].thread_instructions, 1_000_000);
+        assert_eq!(rounds[0].base[1].thread_instructions, 1_000_000);
     }
 }

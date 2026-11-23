@@ -60,6 +60,8 @@ pub struct Tally {
     allocs: u64,
     alloc_bytes: u64,
     wall_ns: u64,
+    /// The whole measured span's counts (zero unless [`Self::span`] set them).
+    span: CpuReading,
 }
 
 impl Tally {
@@ -73,6 +75,13 @@ impl Tally {
         self.allocs += alloc.allocs;
         self.alloc_bytes += alloc.alloc_bytes;
         self.wall_ns += after.at.duration_since(before.at).as_nanos() as u64;
+    }
+
+    /// Record the whole measured span, `before` read before its first frame
+    /// and `after` once its last has completed: every frame and every wait
+    /// between them, on every thread (F-192 Part C).
+    pub fn span(&mut self, before: CpuReading, after: CpuReading) {
+        self.span = after.since(before);
     }
 
     /// The workload's run.
@@ -89,6 +98,8 @@ impl Tally {
             allocs: self.allocs,
             alloc_bytes: self.alloc_bytes,
             wall_ns: self.wall_ns,
+            span_process_instructions: self.span.process_instructions,
+            span_thread_instructions: self.span.thread_instructions,
         }
     }
 }

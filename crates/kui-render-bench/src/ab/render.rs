@@ -22,11 +22,12 @@
 //! model's workloads ([`cells`]) run first, in a process that has not
 //! opened the GPU yet, so no Metal thread runs beside them.
 
+use kui_counters::cpu::CpuReading;
 use kui_render::{DeviceOptions, DeviceShared};
 
 use super::compare::WorkloadRun;
 use super::measure::{Mark, Tally};
-use super::{Tool, cells, host};
+use super::{Tool, cells, host, plant};
 use crate::acceptance::{Drawn, SceneRun};
 use crate::scenes::MakeGrid;
 use crate::scenes::glyphs::{GlyphLabels, GlyphStyle};
@@ -174,9 +175,13 @@ fn run(selectors: &[String]) -> Vec<WorkloadRun> {
 /// completion check, apply, encode and submit, all on this thread. Each
 /// frame starts once the last has completed, and that wait (a spin on the
 /// completion check, whose length depends on the GPU) is outside the
-/// measured interval: every write is in place and the counts repeat.
-/// Metal's own threads (command-buffer completion) run beside it, so the
-/// off-thread count is the driver's as well as the renderer's.
+/// frame's measured interval: every write is in place and the counts
+/// repeat. Metal's own threads (command-buffer completion) run beside it,
+/// mostly during those waits, so one more reading spans every measured
+/// frame and every wait, from before the first frame to the last frame's
+/// completion: the process's count over it less the frame thread's is the
+/// off-thread work, the driver's as well as the renderer's (F-192 Part C,
+/// F-103).
 ///
 /// # Panics
 ///
@@ -188,22 +193,40 @@ fn run_one(name: &str, grid: MakeGrid, phase: Phase, drawn: Drawn) -> WorkloadRu
         .unwrap_or_else(|error| panic!("{error}: {name} needs a GPU adapter"));
     let mut run = SceneRun::with_grid(&shared, grid(), 0);
     run.set_damaged(drawn != Drawn::Whole);
+    // A planted regression reads the warm-up's frames (`ab-plant` only;
+    // otherwise these calls are empty).
+    let mut warmup = plant::Warmup::default();
     for _ in 0..WARMUP {
         run.wait();
+        let mark = warmup.start();
         run.frame(phase);
+        warmup.add(mark);
     }
     let partial = run.partial_frames();
     let mut tally = Tally::default();
-    for _ in 0..FRAMES {
-        run.wait();
+    // The warm-up's last frame completes before the span opens, and before
+    // the plant measures its hand-off (the frame's completion work would read
+    // as hand-off cost).
+    run.wait();
+    let plant = warmup.plant(FRAMES);
+    let span = CpuReading::start();
+    for frame in 0..FRAMES {
+        if frame > 0 {
+            run.wait();
+        }
         let before = Mark::start();
         run.frame(phase);
+        plant.frame();
         let after = Mark::end();
+        plant.helper();
         // Every frame publishes one frame; a damaged one with nothing to
         // draw submits none, and still counts as published.
         tally.add(before, after, 1, 1);
     }
     run.wait();
+    tally.span(span, CpuReading::end());
+    // A helper thread stops here, outside the span.
+    plant.finish();
     if drawn == Drawn::InRects {
         assert_eq!(
             run.partial_frames() - partial,
