@@ -8,6 +8,7 @@ use std::marker::PhantomData;
 
 use kui_records::{FrameDelta, GivenBounds, LineRec, Paint, PropId, QuadRec, RowIndex, flags};
 use kui_text::StyleId;
+use kui_types::CornerRadii;
 
 use super::edges::Fwd;
 use super::lane::{self, Lane};
@@ -1204,17 +1205,17 @@ impl PaintCx<'_> {
         self.scratch.push(&quad);
     }
 
-    /// Fill `rect` with `paint`, its corners rounded by `radii` (top left,
-    /// top right, bottom right, bottom left), in points. Its edges snap to
-    /// device pixels as [`Self::fill_rect`]'s do, so a rim or a
-    /// neighbour's edge meets it on the pixel grid. A shape that moves or
+    /// Fill `rect` with `paint`, its corners rounded by `radii`, in points
+    /// ([`CornerRadii::all`] for one radius). Its edges snap to device
+    /// pixels as [`Self::fill_rect`]'s do, so a rim or a neighbour's edge
+    /// meets it on the pixel grid. A shape that moves or
     /// scales smoothly (a thumb, a knob, a dot) draws with
     /// [`Self::fill_rrect_soft`]: a snapped one steps in whole pixels, and
     /// at a fractional scale its size can change by one as it moves.
     #[inline]
-    pub fn fill_rrect(&mut self, rect: [f32; 4], radii: [f32; 4], paint: Paint) {
+    pub fn fill_rrect(&mut self, rect: [f32; 4], radii: CornerRadii, paint: Paint) {
         let quad = QuadRec::new(self.at(rect), paint, self.row)
-            .with_radii(radii)
+            .with_corner_radii(radii)
             .with_common_flags(flags::SNAP);
         self.scratch.push(&quad);
     }
@@ -1222,8 +1223,8 @@ impl PaintCx<'_> {
     /// [`Self::fill_rrect`] unsnapped: its edges stay where they fall and
     /// are anti-aliased, so it moves and scales by fractions of a pixel.
     #[inline]
-    pub fn fill_rrect_soft(&mut self, rect: [f32; 4], radii: [f32; 4], paint: Paint) {
-        let quad = QuadRec::new(self.at(rect), paint, self.row).with_radii(radii);
+    pub fn fill_rrect_soft(&mut self, rect: [f32; 4], radii: CornerRadii, paint: Paint) {
+        let quad = QuadRec::new(self.at(rect), paint, self.row).with_corner_radii(radii);
         self.scratch.push(&quad);
     }
 
@@ -1237,12 +1238,12 @@ impl PaintCx<'_> {
     pub fn fill_rrect_bordered(
         &mut self,
         rect: [f32; 4],
-        radii: [f32; 4],
+        radii: CornerRadii,
         fill: Paint,
         border: Border,
     ) {
         let quad = QuadRec::new(self.at(rect), fill, self.row)
-            .with_radii(radii)
+            .with_corner_radii(radii)
             .with_common_flags(flags::SNAP);
         let quad = if border.width > 0.0 {
             quad.with_border(border.paint, border.width)
@@ -1273,7 +1274,7 @@ impl PaintCx<'_> {
     /// whole rect until it has a hollow early-out, so outline a control
     /// with it, not a large panel.
     #[inline]
-    pub fn stroke_rrect(&mut self, rect: [f32; 4], radii: [f32; 4], border: Border) {
+    pub fn stroke_rrect(&mut self, rect: [f32; 4], radii: CornerRadii, border: Border) {
         if border.width > 0.0 {
             self.fill_rrect_bordered(rect, radii, Paint::CLEAR, border);
         }
@@ -1288,7 +1289,7 @@ impl PaintCx<'_> {
     /// pixel or more shows. A ring is a bordered fill, not a hard shadow,
     /// which would not snap.
     #[inline]
-    pub fn outer_shadow(&mut self, rect: [f32; 4], radii: [f32; 4], shadow: Shadow) {
+    pub fn outer_shadow(&mut self, rect: [f32; 4], radii: CornerRadii, shadow: Shadow) {
         let [dx, dy] = shadow.offset;
         let [x0, y0, x1, y1] = self.at(rect);
         // A select, not `max`: -0 and NaN record +0's bits too, so the
@@ -1305,7 +1306,7 @@ impl PaintCx<'_> {
             shadow.spread,
             self.row,
         )
-        .with_radii(radii);
+        .with_corner_radii(radii);
         self.scratch.push(&quad);
     }
 
