@@ -9,6 +9,7 @@ use super::super::lane::Lane;
 use super::super::*;
 use super::AlwaysRebuild;
 use crate::cells::Local;
+use crate::node::RecordReserve;
 
 /// A child of the list: key, props, and what it does ([`Does`]).
 type Entry = (u64, u64, u16);
@@ -831,9 +832,10 @@ fn a_stale_entry_in_a_reused_slot_is_not_given_out() {
     assert_eq!(w.children(), now);
 }
 
-/// Past `u32::MAX` index builds the stamps start again, cleared: a child
-/// named that many builds ago is not taken for one named now. Its control
-/// is the stamp itself: without the clear, the old stamp equals the new.
+/// Past half the stamps' range, an outermost reconcile starts them again,
+/// cleared: a child named that many builds ago is not taken for one named
+/// now. Its control is the stamp itself: without the clear, the old stamp
+/// equals the new.
 #[test]
 fn the_stamps_start_again_cleared() {
     let mut w = Window::new(entries(&[0, 1, 2, 3]));
@@ -1007,4 +1009,447 @@ fn a_build_naming_itself_panics() {
     }
     let mut phases = Phases::new(Config::default(), || {}, Lists);
     phases.frame(false, &mut FrameDelta::with_capacity(DELTA));
+}
+
+/// A node a [`Nests`] root names, and the children it names nested in it.
+#[derive(Clone)]
+struct Spec {
+    key: u64,
+    /// Its props: an [`Item`]'s, read in the lanes `does` names.
+    props: u64,
+    does: u16,
+    kids: Vec<Self>,
+}
+
+/// Key `key` (props equal to it, read by no lane) with `kids` nested.
+fn spec(key: u64, kids: Vec<Spec>) -> Spec {
+    Spec {
+        key,
+        props: key,
+        does: 0,
+        kids,
+    }
+}
+
+/// Childless specs keyed `keys`.
+fn leaves(keys: &[u64]) -> Vec<Spec> {
+    keys.iter().map(|&key| spec(key, Vec::new())).collect()
+}
+
+/// A root whose Build names a whole subtree in one depth-first pass: each
+/// node, then its children in a reconcile nested in its parent's
+/// ([`Kids::nest`]), as kui-widgets' builder does. A node that does
+/// [`Does::GRAND`] is a component: its own Build names its children, so
+/// none is nested in it.
+#[derive(Default)]
+struct Nests {
+    st: Option<StateId<Items>>,
+    spec: Vec<Spec>,
+    /// The nodes the last Build named, depth first.
+    ids: Vec<NodeId>,
+    /// What its reconciles unmounted, in order.
+    removed: Vec<NodeId>,
+}
+
+impl Nests {
+    fn new(spec: Vec<Spec>) -> Self {
+        Self {
+            spec,
+            ..Self::default()
+        }
+    }
+}
+
+impl Root for Nests {
+    fn attach(&mut self, st: StateId<Items>) {
+        self.st = Some(st);
+    }
+}
+
+/// Name `specs` and, nested, each one's children; push each id.
+fn name_nested(kids: &mut Kids<'_>, st: StateId<Items>, specs: &[Spec], ids: &mut Vec<NodeId>) {
+    for spec in specs {
+        let does = spec.does;
+        let id = kids
+            .child(spec.key, spec.props, || Item::new(st, does))
+            .expect("a mount");
+        ids.push(id);
+        if does & Does::GRAND == 0 {
+            name_nested(&mut kids.nest(id), st, &spec.kids, ids);
+        }
+    }
+}
+
+impl Body for Nests {
+    fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let st = self.st.expect("attached");
+        rd.local(&rd.state(st).tick);
+        let Self {
+            spec, ids, removed, ..
+        } = self;
+        ids.clear();
+        cx.children_with(
+            |gone| removed.push(gone.id),
+            |kids| name_nested(kids, st, spec, ids),
+        );
+    }
+}
+
+impl Window {
+    /// Change the root's body with `change`, re-run its Build, and run a
+    /// frame.
+    fn rebuild<R: Root>(&mut self, change: impl FnOnce(&mut R)) -> Visits {
+        let mut lease = self.phases.lease();
+        let root = lease.root();
+        change(lease.body_mut::<R>(root).expect("the root"));
+        lease.dirty(root, LaneBits::from_bits(1 << BUILD));
+        self.frame()
+    }
+
+    fn nests(&self) -> &Nests {
+        self.root()
+    }
+
+    /// Give a [`Nests`] root `spec`, and run a frame.
+    fn set_spec(&mut self, spec: Vec<Spec>) -> Visits {
+        self.rebuild(|nests: &mut Nests| nests.spec = spec)
+    }
+
+    /// `node`'s children, in table order.
+    fn children_of(&self, node: NodeId) -> Vec<NodeId> {
+        let children = self.phases.nodes().children(node).expect("mounted");
+        children.iter().collect()
+    }
+}
+
+/// Two levels index in one Build. The root's reconcile builds its index
+/// (4 is a lookup), a child's nested reconcile builds its own (13), and
+/// the root's then looks 5 up in its index again: every node at both
+/// levels is kept, and a second child's nested reconcile reuses its
+/// depth's index. A map shared by the depths would have lost the root's
+/// entries to the child's build, and mounted a new 5.
+#[test]
+fn nested_reconciles_index_at_once_and_keep_every_node() {
+    let mut w = Window::rooted(
+        Nests::new(vec![
+            spec(1, leaves(&[11, 12, 13])),
+            spec(2, leaves(&[21, 22, 23])),
+            spec(3, Vec::new()),
+            spec(4, Vec::new()),
+            spec(5, Vec::new()),
+        ]),
+        Vec::new(),
+    );
+    let old = w.nests().ids.clone();
+    let by_key = |keys: &[u64]| -> Vec<NodeId> {
+        let order = [1, 11, 12, 13, 2, 21, 22, 23, 3, 4, 5];
+        keys.iter()
+            .map(|key| old[order.iter().position(|k| k == key).expect("a key")])
+            .collect()
+    };
+    let builds = w.phases.index_builds();
+    w.set_spec(vec![
+        spec(4, Vec::new()),
+        spec(1, leaves(&[13, 11, 12])),
+        spec(5, Vec::new()),
+        spec(2, leaves(&[23, 21, 22])),
+        spec(3, Vec::new()),
+    ]);
+    assert_eq!(
+        w.phases.index_builds(),
+        builds + 3,
+        "the root's, then 1's and 2's"
+    );
+    assert_eq!(
+        w.nests().ids,
+        by_key(&[4, 1, 13, 11, 12, 5, 2, 23, 21, 22, 3]),
+        "every node kept"
+    );
+    assert!(w.nests().removed.is_empty());
+    let root = w.phases.root();
+    assert_eq!(w.children_of(root), by_key(&[4, 1, 5, 2, 3]));
+    assert_eq!(w.children_of(by_key(&[1])[0]), by_key(&[13, 11, 12]));
+    assert_eq!(w.children_of(by_key(&[2])[0]), by_key(&[23, 21, 22]));
+}
+
+/// The scenario of the stamp tests: 4 is looked up (the root's index
+/// build), 1 is named at the cursor (stamped), 1's nested reconcile builds
+/// its own index, and 1 is named again after 2. Returns the old ids and
+/// the new.
+fn named_again_after_a_nested_build(w: &mut Window) -> (Vec<NodeId>, Vec<NodeId>) {
+    let old = w.nests().ids.clone();
+    w.set_spec(vec![
+        spec(4, Vec::new()),
+        spec(1, leaves(&[13, 11, 12])),
+        spec(2, Vec::new()),
+        spec(1, Vec::new()),
+    ]);
+    (old, w.nests().ids.clone())
+}
+
+/// The window of [`named_again_after_a_nested_build`]: 1 (with 11, 12
+/// and 13), 2, 3 and 4.
+fn stamps_window() -> Window {
+    Window::rooted(
+        Nests::new(vec![
+            spec(1, leaves(&[11, 12, 13])),
+            spec(2, Vec::new()),
+            spec(3, Vec::new()),
+            spec(4, Vec::new()),
+        ]),
+        Vec::new(),
+    )
+}
+
+/// Each live reconcile has its own stamp: 1's nested index build does not
+/// un-name 1, which the root's reconcile named, so the second 1 mounts a
+/// new child, as a key named twice does.
+#[test]
+fn a_nested_index_build_keeps_the_outer_names() {
+    let mut w = stamps_window();
+    let (old, now) = named_again_after_a_nested_build(&mut w);
+    // Old, depth first: 1, 11, 12, 13, 2, 3, 4.
+    assert_eq!(now[..6], [old[6], old[0], old[3], old[1], old[2], old[4]]);
+    assert!(!old.contains(&now[6]), "a new child");
+    assert_eq!(w.nests().removed, [old[5]], "3 went");
+}
+
+/// The planted shared stamp (`ReconcileMutant::SharedStamp`): 1's nested
+/// index build moves the stamp 1 was named with, so the root's index gives
+/// 1 out again, and the second 1 takes the first's node.
+#[cfg(feature = "mutants")]
+#[test]
+fn a_shared_stamp_gives_a_named_child_out_again() {
+    let mut w = stamps_window();
+    w.phases.plant_reconcile(ReconcileMutant::SharedStamp);
+    let (old, now) = named_again_after_a_nested_build(&mut w);
+    assert_eq!(now[1], old[0]);
+    assert_eq!(now[6], old[0], "1 given out twice");
+}
+
+/// The stamps start again only when an outermost reconcile starts, never
+/// while one is live: with the counter at its last but one, the root's
+/// reconcile starts it again (cleared, so 4's old mark of 1 is not taken
+/// for the root's 1), and 1's nested index build, past what was the end,
+/// leaves the root's names alone.
+#[test]
+fn the_stamps_start_again_with_no_reconcile_live() {
+    let mut w = stamps_window();
+    let four = w.nests().ids[6];
+    let keyed = &mut w.phases.tree.keyed;
+    keyed.stamp = u32::MAX - 1;
+    keyed.slots[four.index() as usize].named = 1;
+    let (old, now) = named_again_after_a_nested_build(&mut w);
+    assert_eq!(w.phases.tree.keyed.stamp, 2, "the root's 1, then 1's 2");
+    assert_eq!(now[..6], [old[6], old[0], old[3], old[1], old[2], old[4]]);
+    assert!(!old.contains(&now[6]), "a new child");
+}
+
+/// A reconcile nests only in the child it named last.
+#[test]
+#[should_panic(expected = "nests only in the child it named last")]
+fn nesting_in_another_child_panics() {
+    struct Wrong;
+    impl Body for Wrong {
+        fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+            cx.children(|kids| {
+                let first = kids.child(0, (), || Other).expect("a mount");
+                kids.child(1, (), || Other).expect("a mount");
+                drop(kids.nest(first));
+            });
+        }
+    }
+    let mut phases = Phases::new(Config::default(), || {}, Wrong);
+    phases.frame(false, &mut FrameDelta::with_capacity(DELTA));
+}
+
+/// A nested reconcile unmounts the children it did not name when it ends,
+/// reported to the outermost reconcile's `removed`, children first: 13,
+/// then 11's subtree (111, then 11), which the walk moved behind.
+#[test]
+fn a_nested_reconcile_unmounts_and_reports_what_it_did_not_name() {
+    let mut w = Window::rooted(
+        Nests::new(vec![spec(
+            1,
+            vec![
+                spec(11, leaves(&[111])),
+                spec(12, Vec::new()),
+                spec(13, Vec::new()),
+            ],
+        )]),
+        Vec::new(),
+    );
+    let old = w.nests().ids.clone();
+    // Depth first: 1, 11, 111, 12, 13.
+    w.set_spec(vec![spec(1, leaves(&[12]))]);
+    assert_eq!(w.nests().ids, [old[0], old[3]]);
+    assert_eq!(w.nests().removed, [old[4], old[2], old[1]]);
+    for gone in [old[1], old[2], old[4]] {
+        assert!(!w.phases.nodes().contains(gone));
+    }
+    assert_eq!(w.children_of(old[0]), [old[3]]);
+}
+
+/// A root that keeps its reconcile as a value ([`BuildCx::kids`]) and
+/// names keys 0 to `n - 1`.
+struct Owns {
+    st: Option<StateId<Items>>,
+    n: u64,
+}
+
+impl Root for Owns {
+    fn attach(&mut self, st: StateId<Items>) {
+        self.st = Some(st);
+    }
+}
+
+impl Body for Owns {
+    fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let mut kids = cx.kids();
+        for key in 0..self.n {
+            kids.child(key, (), || Other).expect("a mount");
+        }
+    }
+}
+
+/// A reconcile kept as a value ends when it is dropped: the children it
+/// did not name are unmounted.
+#[test]
+fn a_reconcile_kept_as_a_value_unmounts_the_rest_when_dropped() {
+    let mut w = Window::rooted(Owns { st: None, n: 3 }, Vec::new());
+    let root = w.phases.root();
+    let old = w.children_of(root);
+    assert_eq!(old.len(), 3);
+    w.rebuild(|owns: &mut Owns| owns.n = 1);
+    assert_eq!(w.children_of(root), [old[0]]);
+    assert!(!w.phases.nodes().contains(old[1]) && !w.phases.nodes().contains(old[2]));
+}
+
+/// A root that names an [`Item`] and, nested in it, a child whose parent
+/// data and flags follow the root's fields, and whose reserve follows its
+/// props (`glyphs`), applied by the reconcile after each rebind.
+struct Verbs {
+    st: Option<StateId<Items>>,
+    data: ParentData,
+    flags: NodeFlags,
+    glyphs: u32,
+    /// The item and its child.
+    ids: Option<(NodeId, NodeId)>,
+}
+
+impl Root for Verbs {
+    fn attach(&mut self, st: StateId<Items>) {
+        self.st = Some(st);
+    }
+}
+
+impl Body for Verbs {
+    fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let st = self.st.expect("attached");
+        rd.local(&rd.state(st).tick);
+        let (data, flags, glyphs) = (self.data, self.flags, self.glyphs);
+        self.ids = cx.children(|kids| {
+            let item = kids.child(0, 0_u64, || Item::new(st, 0)).expect("a mount");
+            let mut nested = kids.nest(item);
+            let child = nested.child(0, glyphs, || Other).expect("a mount");
+            nested.set_parent_data(child, data).expect("mounted");
+            nested.set_flags(child, flags).expect("mounted");
+            let reserve = RecordReserve::NONE.glyph_run(glyphs);
+            nested.set_reserve(child, reserve).expect("mounted");
+            Some((item, child))
+        });
+    }
+}
+
+/// The verbs a nested reconcile offers for the child it named: new parent
+/// data runs the parent's Measure and Place, and equal data runs nothing;
+/// a hit flag that comes or goes is a restructure, equal flags are not;
+/// the reserve follows the child's props, re-applied after an unequal
+/// rebind.
+#[test]
+fn a_nested_reconcile_sets_data_flags_and_reserve() {
+    let mut w = Window::rooted(
+        Verbs {
+            st: None,
+            data: ParentData::NONE,
+            flags: NodeFlags::NONE,
+            glyphs: 4,
+            ids: None,
+        },
+        Vec::new(),
+    );
+    let (item, child) = w.root::<Verbs>().ids.expect("named");
+    let reserve = |w: &Window| w.phases.nodes().node(child).expect("mounted").reserve();
+    let flags = |w: &Window| w.phases.nodes().node(child).expect("mounted").flags();
+    assert_eq!(reserve(&w), RecordReserve::NONE.glyph_run(4));
+    // Data.
+    let runs = w.item(item).runs();
+    w.rebuild(|verbs: &mut Verbs| verbs.data = ParentData::flex(2));
+    assert_eq!(
+        w.phases.tree.entries[child.index() as usize].data,
+        ParentData::flex(2)
+    );
+    assert_eq!(ran(w.item(item).runs(), runs), [MEASURE, PLACE]);
+    let runs = w.item(item).runs();
+    w.tick();
+    assert_eq!(w.item(item).runs(), runs, "equal data runs nothing");
+    // Flags.
+    let restructures = w.phases.tree.restructures;
+    w.rebuild(|verbs: &mut Verbs| verbs.flags = NodeFlags::POINTER);
+    assert_eq!(flags(&w), NodeFlags::POINTER);
+    assert_eq!(w.phases.tree.restructures, restructures + 1);
+    w.tick();
+    assert_eq!(w.phases.tree.restructures, restructures + 1, "equal flags");
+    w.rebuild(|verbs: &mut Verbs| verbs.flags = NodeFlags::NONE);
+    assert_eq!(w.phases.tree.restructures, restructures + 2);
+    // Reserve: an unequal rebind, re-applied.
+    w.rebuild(|verbs: &mut Verbs| verbs.glyphs = 9);
+    assert_eq!(w.root::<Verbs>().ids, Some((item, child)), "kept");
+    assert_eq!(reserve(&w), RecordReserve::NONE.glyph_run(9));
+}
+
+/// The narrower skip: a re-run of a Build that names a subtree nested
+/// compares every node in it, equal or not (and skips each), but a child
+/// whose own Build names its children (5, a component) is skipped whole,
+/// its child not compared. The positive control: new props on the nested
+/// 4 re-run its Paint, which reads them, and nothing else.
+#[test]
+fn a_nested_subtree_is_compared_whole_and_a_component_is_skipped_whole() {
+    let mut four = spec(4, Vec::new());
+    four.does = 1 << PAINT;
+    let mut five = spec(5, Vec::new());
+    five.does = Does::GRAND;
+    let tree = |four: &Spec| {
+        vec![
+            spec(1, vec![spec(2, Vec::new()), spec(3, vec![four.clone()])]),
+            five.clone(),
+        ]
+    };
+    let mut w = Window::rooted(Nests::new(tree(&four)), Vec::new());
+    let ids = w.nests().ids.clone();
+    let grand = w.item(ids[4]).grand.expect("5's own child");
+    let grand_runs = w.item(grand).runs();
+    let step = w.tick();
+    assert_eq!(
+        (
+            step.lane(BUILD),
+            step.total(),
+            step.compares(),
+            step.skips()
+        ),
+        (1, 1, 5, 5),
+        "the root's Build: 1 to 5 compared and skipped, 5's child not"
+    );
+    four.props = 40;
+    let runs = w.item(ids[3]).runs();
+    let step = w.set_spec(tree(&four));
+    assert_eq!(
+        (step.lane(BUILD), step.lane(PAINT), step.total()),
+        (1, 1, 2),
+        "the root's Build and 4's Paint"
+    );
+    assert_eq!((step.compares(), step.skips()), (5, 4));
+    assert_eq!(ran(w.item(ids[3]).runs(), runs), [PAINT]);
+    assert_eq!(w.item(ids[3]).seen.get(), 40);
+    assert_eq!(w.item(grand).runs(), grand_runs, "5's child did not run");
 }

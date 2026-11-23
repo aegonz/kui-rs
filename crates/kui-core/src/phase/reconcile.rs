@@ -58,8 +58,8 @@ use super::{Body, EventCx, MeasureCx, PaintCx, Phases, PlaceCx, PropsCx, Semanti
 use crate::input::{CursorIcon, Event, Handled, Point};
 use crate::layout::{ParentData, Size};
 use crate::node::{
-    LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeKind, NodeRef, NodeTable,
-    RecordReserve, Unmounted,
+    LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeKind, NodeRef, NodeTable, RecordReserve,
+    Unmounted,
 };
 use crate::slots::At;
 use crate::visits::Visits;
@@ -407,7 +407,8 @@ impl Kids<'_> {
     }
 
     /// [`Self::child`], mounting a new child with `spec`. A child that is
-    /// kept keeps its spec: change it through the node's `BuildCx`.
+    /// kept keeps its spec: change its flags and reserve through
+    /// [`Self::set_flags`] and [`Self::set_reserve`].
     ///
     /// # Errors
     ///

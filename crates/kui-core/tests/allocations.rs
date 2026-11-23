@@ -11,8 +11,8 @@
 use kui_core::ab::{CellStore, CellStoreEqual, LayoutLoad, LayoutStep};
 use kui_core::cells::{Changes, Latest, Rows, Shared, writer_waits};
 use kui_core::inbox::{Budget, Inbox, Overflow};
-use kui_core::node::{MountSpec, NodeFlags, NodeKind};
-use kui_core::phase::{Body, Config, Phases};
+use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind};
+use kui_core::phase::{BUILD, Body, BuildCx, Config, Phases, Rd, lane};
 use kui_core::slots::At;
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::FrameDelta;
@@ -295,4 +295,84 @@ fn mount_churn_counts_a_planted_allocation() {
         mount_churn(&[400, 4_000], false, || Boxed(7)),
         [mounts(400), mounts(4_000)]
     );
+}
+
+/// A root whose Build names `outer` and, nested in each, `inner`: keys
+/// it reverses in place before each frame, so every reconcile, at both
+/// depths, builds its index.
+struct Nested {
+    outer: Vec<u64>,
+    inner: Vec<u64>,
+}
+
+impl Body for Nested {
+    fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let (outer, inner) = (&self.outer, &self.inner);
+        cx.children(|kids| {
+            for &key in outer {
+                let child = kids.child(key, (), || ()).expect("a mount");
+                let mut nested = kids.nest(child);
+                for &key in inner {
+                    nested.child(key, (), || ()).expect("a mount");
+                }
+            }
+        });
+    }
+}
+
+/// A window whose root is a [`Nested`] of 8 by 8, past its first frame
+/// (whose reconciles mount, so build no index).
+fn nested_window() -> (Phases, FrameDelta) {
+    let root = Nested {
+        outer: (0..8).collect(),
+        inner: (0..8).collect(),
+    };
+    let mut phases = Phases::new(Config::default(), || {}, root);
+    phases.set_viewport(800, 600, 1.0);
+    let mut delta = FrameDelta::new();
+    phases.frame(false, &mut delta);
+    delta.reset();
+    (phases, delta)
+}
+
+/// Reverse the keys at both depths, and run a frame: 9 index builds.
+fn reverse_nested(phases: &mut Phases, delta: &mut FrameDelta) {
+    let builds = phases.index_builds();
+    let mut lease = phases.lease();
+    let root = lease.root();
+    let nested = lease.body_mut::<Nested>(root).expect("the root");
+    nested.outer.reverse();
+    nested.inner.reverse();
+    lease.dirty(root, LaneBits::from_bits(1 << BUILD));
+    phases.frame(false, delta);
+    delta.reset();
+    assert_eq!(
+        phases.index_builds(),
+        builds + 9,
+        "the root's and each child's"
+    );
+}
+
+/// A warm Build that names a subtree in nested reconciles, each building
+/// its index (one map a depth, reused), allocates nothing.
+#[test]
+fn a_warm_nested_reconcile_allocates_nothing() {
+    let (mut phases, mut delta) = nested_window();
+    for _ in 0..4 {
+        reverse_nested(&mut phases, &mut delta);
+    }
+    let measured = allocations(|| {
+        for _ in 0..100 {
+            reverse_nested(&mut phases, &mut delta);
+        }
+    });
+    assert_eq!(measured, 0);
+}
+
+/// The control: the first index builds, a depth and its map new, allocate.
+#[test]
+fn a_first_nested_index_build_allocates() {
+    let (mut phases, mut delta) = nested_window();
+    let first = allocations(|| reverse_nested(&mut phases, &mut delta));
+    assert!(first > 0, "{first}");
 }
