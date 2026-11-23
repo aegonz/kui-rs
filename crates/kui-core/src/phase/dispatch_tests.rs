@@ -977,7 +977,7 @@ fn pointer_in_a_nested_overlay_is_refused_under_a_plain_root() {
 /// though its spec's flags do not say so. Under a plain root, one that
 /// would take `POINTER` is refused, at mount and in `set_flags`, and so is
 /// a `POINTER` node under it. A table root with that segment is an overlay
-/// root: there both are taken.
+/// root: there all three are taken.
 #[test]
 fn a_pointer_overlay_segment_is_refused_under_a_plain_root() {
     let mut w = Win::new();
@@ -1022,6 +1022,12 @@ fn a_pointer_overlay_segment_is_refused_under_a_plain_root() {
     assert!(flags(&w, popup).is_some_and(|flags| flags.contains(both)));
     let item = w.add(menu, "item", at, TAKES);
     assert!(flags(&w, item).is_some_and(|flags| flags.contains(both)));
+    let plain = mount(&mut w, Some(menu), segment(NodeFlags::NONE)).expect("taken");
+    assert_eq!(
+        w.phases.lease().set_flags(plain, NodeFlags::POINTER),
+        Ok(NodeFlags::OVERLAY | NodeFlags::PAINTS | NodeFlags::ORIGIN)
+    );
+    assert!(flags(&w, plain).is_some_and(|flags| flags.contains(both)));
 }
 
 /// A hit inside an overlay root reaches a node under an `OVERLAY` node
