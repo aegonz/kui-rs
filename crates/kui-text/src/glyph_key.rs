@@ -15,6 +15,10 @@ use cosmic_text::{CacheKey, CacheKeyFlags, SubpixelBin};
 /// library's table reaches it.
 pub(crate) const NO_FACE: u16 = u16::MAX;
 
+// `GlyphKey::of` shifts the flags unmasked: a flag past bit 7 would land
+// in the variant.
+const _: () = assert!(CacheKeyFlags::all().bits() <= 0xff);
+
 /// Word 3's fields.
 const X_BIN_SHIFT: u32 = 0;
 const Y_BIN_SHIFT: u32 = 2;
@@ -63,16 +67,18 @@ impl GlyphKey {
         self.0
     }
 
-    /// The key `words` hold, or `None` for words no key has: tag 0, a
-    /// raster flag cosmic-text does not define, or a size that is not a
-    /// positive finite number. The face index is checked where a face
-    /// table is ([`crate::RasterFaces::rasterize`]).
+    /// The key `words` hold, or `None` for words no key has: tag 0, the
+    /// face index no table reaches, a raster flag cosmic-text does not
+    /// define, or a size that is not a positive finite number. Whether
+    /// the face index is in its table is checked where a face table is
+    /// ([`crate::RasterFaces::rasterize`]).
     #[must_use]
     pub fn from_bits(words: [u32; 4]) -> Option<Self> {
         let size = f32::from_bits(words[2]);
         let flags = (words[3] & FLAGS_MASK) >> FLAGS_SHIFT;
         let known = CacheKeyFlags::all().bits();
-        (words[0] != 0 && flags & !known == 0 && size.is_finite() && size > 0.0)
+        let face = (words[1] >> 16) as u16;
+        (words[0] != 0 && face != NO_FACE && flags & !known == 0 && size.is_finite() && size > 0.0)
             .then_some(Self(words))
     }
 
@@ -217,13 +223,15 @@ mod tests {
         assert_eq!(GlyphKey::from_bits(marked.to_bits()), Some(marked));
     }
 
-    /// Words no key has are refused: tag 0, an undefined flag, a size that
-    /// is not a positive finite number.
+    /// Words no key has are refused: tag 0, the face index no table
+    /// reaches, an undefined flag, a size that is not a positive finite
+    /// number.
     #[test]
     fn words_no_key_has_are_refused() {
         let good = GlyphKey::of(7, 3, &cosmic(fontdb::ID::dummy())).to_bits();
         let mut bad = Vec::new();
         bad.push([0, good[1], good[2], good[3]]);
+        bad.push([good[0], u32::from(NO_FACE) << 16 | 5, good[2], good[3]]);
         bad.push([good[0], good[1], good[2], good[3] | 0x8 << 4]);
         for size in [0.0, -1.0, f32::NAN, f32::INFINITY, -0.0] {
             bad.push([good[0], good[1], f32::to_bits(size), good[3]]);

@@ -22,7 +22,7 @@ pub const SUBPIXEL_BINS: u32 = 4;
 /// q = i32(floor(a))
 /// if a - floor(a) >= 0.5 { q += 1 }     // exact: ties away from zero
 /// if x < 0.0 { q = -q }
-/// whole = q >> 2                        // an arithmetic shift: floor(q / 4)
+/// whole = q >> 2u                       // an arithmetic shift: floor(q / 4)
 /// bin = q & 3
 /// ```
 ///
@@ -30,7 +30,14 @@ pub const SUBPIXEL_BINS: u32 = 4;
 /// in bin 1) and which moves -0.125 to bin 0; and not WGSL's `round`,
 /// which takes ties to even. Every step is exact, so it agrees with
 /// cosmic-text for every `|x|` below 2^29, far past any device
-/// coordinate; `-0.0` and NaN are pixel 0, bin 0.
+/// coordinate, and a compiler that fuses or contracts float steps cannot
+/// change it. `-0.0` is pixel 0, bin 0; so is NaN here, where cosmic-text
+/// gives pixel 1 or -1 (by the NaN's sign), bin 0.
+///
+/// A shader agrees with a glyph's key only when its `x` is the very float
+/// the key was binned from: cosmic-text computes a glyph's position with
+/// a fused multiply-add, so mirroring this rule on a recomputed
+/// coordinate does not make it safe; carry the position the shape gave.
 #[inline]
 #[must_use]
 pub fn subpixel_split(x: f32) -> (i32, u32) {

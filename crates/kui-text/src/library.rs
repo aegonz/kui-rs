@@ -106,7 +106,7 @@ impl FontLibrary {
         if ids.is_empty() {
             return 0;
         }
-        let Some(faces) = self.faces.with(&ids) else {
+        let Some(faces) = self.faces.with(self.tag, &ids) else {
             tracing::warn!(
                 loaded = ids.len(),
                 held = self.faces.len(),
@@ -297,5 +297,24 @@ pub(crate) mod tests {
             before.len(),
             "the clone keeps its own"
         );
+    }
+
+    /// A load that would pass the table's bound loads nothing: its faces
+    /// leave the database, and the tag, table and generation stay.
+    #[test]
+    fn a_load_past_the_face_bound_is_rolled_back() {
+        let mut library = tuffy();
+        let tuffy = library.face_table().0.id_of(0).expect("Tuffy");
+        library.faces = Arc::new(FaceTable::of(std::iter::repeat_n(tuffy, MAX_FACES)));
+        let (table, tag) = (Arc::clone(&library.faces), library.library_tag());
+        let held = library.db.len();
+        assert_eq!(library.load_font(PLEX), 0);
+        assert_eq!(library.db.len(), held, "the loaded face is removed");
+        assert_eq!(
+            library.status("IBM Plex Sans".into()),
+            FamilyStatus::Missing
+        );
+        assert!(Arc::ptr_eq(library.face_table().0, &table));
+        assert_eq!((library.library_tag(), library.generation()), (tag, 0));
     }
 }

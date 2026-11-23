@@ -19,6 +19,9 @@ pub(crate) const MAX_FACES: usize = NO_FACE as usize;
 pub(crate) struct FaceTable {
     ids: Vec<fontdb::ID>,
     index: FxHashMap<fontdb::ID, u16>,
+    /// The tags of the tables this one grew from, oldest first, with how
+    /// many faces each holds: a prefix of this one's, at the same indices.
+    ancestors: Vec<(u32, usize)>,
 }
 
 impl FaceTable {
@@ -33,14 +36,25 @@ impl FaceTable {
         table
     }
 
-    /// This table with `ids` after its own faces, or `None` when the table
-    /// would pass [`MAX_FACES`] faces.
-    pub(crate) fn with(&self, ids: &[fontdb::ID]) -> Option<Self> {
+    /// This table, tagged `tag`, with `ids` after its own faces, or `None`
+    /// when the table would pass [`MAX_FACES`] faces. The new table grew
+    /// from this one and its ancestors ([`Self::grew_from`]).
+    pub(crate) fn with(&self, tag: u32, ids: &[fontdb::ID]) -> Option<Self> {
         (self.ids.len() + ids.len() <= MAX_FACES).then(|| {
             let mut table = self.clone();
             table.extend(ids.iter().copied());
+            table.ancestors.push((tag, self.ids.len()));
             table
         })
+    }
+
+    /// How many faces the table tagged `tag` holds, when this table grew
+    /// from it ([`Self::with`]): a key of that tag whose index is below it
+    /// names the same face here.
+    pub(crate) fn grew_from(&self, tag: u32) -> Option<usize> {
+        self.ancestors
+            .iter()
+            .find_map(|&(known, held)| (known == tag).then_some(held))
     }
 
     fn extend(&mut self, ids: impl IntoIterator<Item = fontdb::ID>) {
@@ -99,7 +113,15 @@ mod tests {
         db.load_font_data(crate::library::tests::PLEX.to_vec());
         let ids: Vec<_> = db.faces().map(|face| face.id).collect();
         let first = FaceTable::of([ids[0]]);
-        let both = first.with(&ids[1..]).expect("room");
+        let both = first.with(7, &ids[1..]).expect("room");
+        let third = both.with(9, &[]).expect("room");
+        assert_eq!((both.grew_from(7), both.grew_from(9)), (Some(1), None));
+        assert_eq!(first.grew_from(7), None);
+        assert_eq!(
+            (third.grew_from(7), third.grew_from(9)),
+            (Some(1), Some(ids.len())),
+            "every ancestor, with its faces"
+        );
         assert_eq!(first.len(), 1);
         assert_eq!(both.index_of(ids[0]), Some(0));
         assert_eq!(both.index_of(ids[1]), Some(1));
@@ -108,10 +130,10 @@ mod tests {
         assert_eq!(first.index_of(ids[1]), None, "the old table is unchanged");
         let full = FaceTable {
             ids: vec![ids[0]; MAX_FACES],
-            index: FxHashMap::default(),
+            ..FaceTable::default()
         };
-        assert!(full.with(&[ids[1]]).is_none());
-        assert!(full.with(&[]).is_some());
+        assert!(full.with(1, &[ids[1]]).is_none());
+        assert!(full.with(1, &[]).is_some());
     }
 
     #[test]

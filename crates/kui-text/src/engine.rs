@@ -94,7 +94,7 @@ pub struct LineBox {
     pub height: f32,
     /// The baseline from the line's top: the
     /// [`ShapedText::first_baseline`] of a one-line shape of the prewarm
-    /// sample (`"Ag 0123456789.,%"`) in the style. A face that lacks one of
+    /// sample (`"Ag 0123456789.,-+%:()"`) in the style. A face that lacks one of
     /// its characters brings a fallback face into that line, whose ascent
     /// can move the baseline off the one the style's own text draws on.
     pub baseline: f32,
@@ -457,7 +457,7 @@ impl TextEngine {
     /// shape in that style lays them out. `None` for an id past the table
     /// (counted).
     ///
-    /// Made from a shape of a short sample (`"Ag 0123456789.,%"`, the
+    /// Made from a shape of a short sample (`"Ag 0123456789.,-+%:()"`, the
     /// prewarm's) outside the shape cache and kept on the style for the
     /// last scale asked, so later calls at that scale read the style
     /// table: no hash, no probe, no allocation. Another scale replaces it
@@ -526,7 +526,7 @@ impl TextEngine {
     /// Prewarm one declared style ([`Self::prewarm`], in `prewarm.rs`,
     /// which reads the clock: this file reads none). `lap` is called before
     /// the scan and after each part (scan, face, plan). Returns the face,
-    /// whether the engine scanned, and whether the face was new to it.
+    /// whether the engine scanned, and whether it met the face here first.
     pub(crate) fn prewarm_style(
         &mut self,
         spec: &FontSpec,
@@ -569,7 +569,7 @@ impl TextEngine {
         let buffer = TextBuffer::new(&mut self.fonts, PREWARM_SAMPLE, &style, None);
         lap();
         self.counters.shape_invocations += 1;
-        let face_new = face.is_some_and(|face| {
+        let face_first_seen = face.is_some_and(|face| {
             self.table.index_of(face.id).is_none_or(|index| {
                 self.faces
                     .binary_search_by_key(&index, |(held, _)| *held)
@@ -599,7 +599,7 @@ impl TextEngine {
         if let Some(family) = spec.family {
             self.note_family(family, &shaped);
         }
-        (face, scanned, face_new)
+        (face, scanned, face_first_seen)
     }
 
     /// From now on, a scan inside a shape is an undeclared style's.
@@ -722,8 +722,14 @@ impl TextEngine {
     /// ([`Self::prewarm_glyphs`]): the face its prewarm resolved, the
     /// weight it asked for, the size a shape at `scale` gives (the same
     /// product [`Self::scaled`] takes) and cosmic-text's synthesized
-    /// italic rule. `None` when prewarm resolved no face for it.
+    /// italic rule. `None` when prewarm resolved no face for it, or the
+    /// size is not a positive finite number (no key has it:
+    /// [`crate::GlyphKey::from_bits`]).
     pub(crate) fn template_key(&self, style: &TextStyle, scale: f32) -> Option<TemplateKey> {
+        let size = style.font_size * scale;
+        if !(size.is_finite() && size > 0.0) {
+            return None;
+        }
         let spec = FontSpec::of(style);
         let face = self.primaries.iter().find(|(known, ..)| *known == spec)?.1;
         Some(TemplateKey {
@@ -731,7 +737,7 @@ impl TextEngine {
             face: self.table.index_of(face.id)?,
             id: face.id,
             weight: face.weight,
-            size_bits: (style.font_size * scale).to_bits(),
+            size_bits: size.to_bits(),
             flags: NumericKey::of(&self.fonts, face, spec.style).flags,
         })
     }

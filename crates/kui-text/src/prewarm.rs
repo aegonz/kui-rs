@@ -40,8 +40,10 @@ use crate::style::{FontStyle, FontWeight, TextShaping, TextStyle};
 pub const SHAPE_PLAN_CACHE_LIMIT: usize = 6;
 
 /// The text prewarm shapes per declared style to build its shape plans:
-/// a Latin word, and a word of figures and the price punctuation.
-pub(crate) const PREWARM_SAMPLE: &str = "Ag 0123456789.,%";
+/// a Latin word, and a word of a numeric style's whole alphabet (figures
+/// and the price punctuation), so the glyph prewarm sees every glyph a
+/// numeric style's features put in place of a cmap glyph.
+pub(crate) const PREWARM_SAMPLE: &str = "Ag 0123456789.,-+%:()";
 
 /// The printable ASCII characters, U+0020 to U+007E, in order: with the
 /// ellipsis, the characters whose glyphs [`TextEngine::prewarm_glyphs`]
@@ -182,10 +184,11 @@ pub struct StylePrewarm {
     /// Whether the engine scanned the font database for it: `false` when
     /// an earlier prewarm or shape had.
     pub scanned: bool,
-    /// Whether the face was new to the engine. The engine holds a face
-    /// once, at any weight (a glyph key carries its weight), so another
-    /// weight of a face it holds is not new.
-    pub face_new: bool,
+    /// Whether the engine met the face here first. The engine indexes a
+    /// face once, at any weight (a glyph key carries its weight), so
+    /// another weight of a face it has met is not first seen, though
+    /// cosmic-text still builds that weight's font ([`Self::face_build`]).
+    pub face_first_seen: bool,
     /// The font-match scan (`FontSystem::get_font_matches`).
     pub scan: Duration,
     /// Resolving and building the face (`Font::new` and its shaper data).
@@ -367,22 +370,26 @@ impl TextEngine {
     }
 
     /// Append to `out` the glyph keys of the printable ASCII characters
-    /// ([`PRINTABLE_ASCII`]) and the ellipsis (U+2026, which every cut
-    /// label draws) in each style [`Self::prepared`] declared, at `scale`,
+    /// ([`PRINTABLE_ASCII`]) and the ellipsis character (U+2026, which
+    /// label text often holds; a cut label's three periods are ASCII) in
+    /// each style [`Self::prepared`] declared, at `scale`,
     /// in each of the four x subpixel bins, each key once (with those
     /// `out` holds already): what a glyph cache rasters before the first
-    /// frame. An engine with no declared style appends nothing.
+    /// frame. An engine with no declared style appends nothing, nor does a
+    /// `scale` that gives a style no positive finite size.
     ///
     /// The keys come from a template, not a shape: each character's glyph
     /// in the face the style's prewarm resolved (its cmap glyph; a
     /// character the face lacks is left out), and the glyphs the
     /// prewarm's sample shape drew in that face (so a numeric style's
-    /// `tnum` figures), at the size, weight and raster flags a shape in
-    /// the style gives its glyphs. So a face's ligatures or contextual
-    /// forms (a code font's `<=`) replace nothing, and the keys do not
-    /// depend on where a shape's pen fell; a ligature or a fallback face's
-    /// glyph takes its first use. Two styles of one face, weight, size and
-    /// flags give their keys once.
+    /// `tnum` glyphs, the sample holding its whole alphabet), at the size,
+    /// weight and raster flags a shape in the style gives its glyphs. So a
+    /// face's ligatures or contextual forms (a code font's `<=`) replace
+    /// nothing, and the keys do not depend on where a shape's pen fell; a
+    /// ligature, a contextual or weight-dependent substitution (`calt`, a
+    /// variable face's `rvrn`) or a fallback face's glyph takes its first
+    /// use. Two styles of one face, weight, size and flags give their keys
+    /// once.
     ///
     /// Start-up work, not frame work: 96 cmap lookups a face and no shape.
     /// The keys `out` held before are hashed once, and `out` grows.
@@ -459,7 +466,7 @@ impl TextEngine {
         for spec in specs {
             let mut laps = [None; 4];
             let mut next = laps.iter_mut();
-            let (face, scanned, face_new) = self.prewarm_style(spec, || {
+            let (face, scanned, face_first_seen) = self.prewarm_style(spec, || {
                 if let Some(lap) = next.next() {
                     *lap = Some(Instant::now());
                 }
@@ -477,7 +484,7 @@ impl TextEngine {
                 spec: *spec,
                 face,
                 scanned,
-                face_new,
+                face_first_seen,
                 scan: scanned_at - started,
                 face_build: built_at - scanned_at,
                 plan: planned_at - built_at,
@@ -613,7 +620,7 @@ mod tests {
         for (index, style) in report.styles.iter().enumerate() {
             assert!(style.scanned, "{style:?}");
             // Tuffy bold is the face Tuffy regular opened.
-            assert_eq!(style.face_new, index != 1, "{style:?}");
+            assert_eq!(style.face_first_seen, index != 1, "{style:?}");
             assert!(style.face.is_some(), "{style:?}");
             assert!(style.scan > Duration::ZERO, "{style:?}");
             assert!(style.face_build > Duration::ZERO, "{style:?}");
@@ -636,7 +643,7 @@ mod tests {
         // Again: every cold part is paid.
         let again = engine.prewarm(&declared());
         for style in &again.styles {
-            assert!(!style.scanned && !style.face_new, "{style:?}");
+            assert!(!style.scanned && !style.face_first_seen, "{style:?}");
         }
         assert_eq!(
             again
@@ -955,6 +962,10 @@ mod tests {
         let mut none = Vec::new();
         bare.prewarm_glyphs(2.0, &mut none);
         assert!(none.is_empty(), "no style, no key");
+        for scale in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            engine.prewarm_glyphs(scale, &mut none);
+            assert!(none.is_empty(), "no size, no key: {scale}");
+        }
     }
 
     /// For faces with no ligature over the template characters, every key
@@ -968,6 +979,10 @@ mod tests {
         let styles = [
             TextStyle::default().font_size(13.0),
             TextStyle::default().font_size(13.0).italic(),
+            TextStyle::default()
+                .font_size(12.0)
+                .font_family("IBM Plex Sans")
+                .italic(),
             TextStyle::default().font_size(17.5).bold(),
             FontSpec {
                 shaping: TextShaping::Numeric,
@@ -992,7 +1007,7 @@ mod tests {
             for (index, id) in ids.iter().enumerate() {
                 // The numeric style draws prices; the others, every
                 // template character.
-                let sample = if index == 3 {
+                let sample = if index == 4 {
                     "187.42 +1.3% -0.05"
                 } else {
                     text.as_str()
@@ -1001,6 +1016,8 @@ mod tests {
                 for run in shaped.displayed_runs() {
                     for (key, _) in run.located() {
                         assert!(template.contains(&key), "{key:?} at {scale}");
+                        // Plex has a real italic: nothing synthesized.
+                        assert!(index != 2 || key.flags().is_empty(), "{key:?} at {scale}");
                         shaped_keys += 1;
                         binned[key.x_bin() as usize] += 1;
                     }
@@ -1009,13 +1026,22 @@ mod tests {
         }
         assert_eq!(
             shaped_keys,
-            3 * (4 * TEMPLATE_LEN + 18),
+            3 * (5 * TEMPLATE_LEN + 18),
             "anchor: a glyph a character"
         );
         assert!(
             binned.iter().all(|&n| n > 50),
             "anchor: every bin, {binned:?}"
         );
+    }
+
+    /// The sample holds a numeric style's whole alphabet, so the glyph
+    /// prewarm sees every glyph its features put in a cmap glyph's place.
+    #[test]
+    fn the_sample_holds_the_numeric_alphabet() {
+        for byte in crate::numeric::ALPHABET {
+            assert!(PREWARM_SAMPLE.contains(char::from(byte)), "{byte}");
+        }
     }
 
     /// A character the face lacks gives no glyph, and two characters of

@@ -37,7 +37,7 @@ use crate::GlyphKey;
 ///
 /// Nor is one made from a cosmic-text key outside the crate:
 ///
-/// ```compile_fail,E0624
+/// ```compile_fail,E0599
 /// let _ = kui_text::FaceKey::of;
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -167,7 +167,11 @@ fn render(scaler: &mut Scaler<'_>, key: &CacheKey, out: &mut RasterImage) -> boo
 }
 
 /// The scaler `key` rasters with: its size, its hinting and, for a
-/// variable face, its weight, as cosmic-text sets them.
+/// variable face, its weight, as cosmic-text sets them. A face with no
+/// weight axis is given no coordinates, where cosmic-text leaves those
+/// the context's last face had (swash keeps them for a builder that
+/// sets none): a static face's hinting cache key stays the same, and a
+/// variable face's other axes take no stale weight.
 fn scaler_for<'a>(
     context: &'a mut ScaleContext,
     font: &'a RasterFont,
@@ -181,12 +185,13 @@ fn scaler_for<'a>(
         .builder(face)
         .size(f32::from_bits(key.font_size_bits))
         .hint(!key.flags.contains(CacheKeyFlags::DISABLE_HINTING));
-    if let Some(axis) = weight_axis {
-        builder = builder.normalized_coords(face.variations().normalized_coords([(
+    builder = match weight_axis {
+        Some(axis) => builder.normalized_coords(face.variations().normalized_coords([(
             swash::Tag::from_be_bytes(*b"wght"),
             f32::from(key.font_weight.0).clamp(axis.min_value(), axis.max_value()),
-        )]));
-    }
+        )])),
+        None => builder.normalized_coords(std::iter::empty::<i16>()),
+    };
     builder.build()
 }
 
@@ -206,10 +211,13 @@ fn skew_of(key: &CacheKey) -> Option<Transform> {
         .then(|| Transform::skew(Angle::from_degrees(14.0), Angle::from_degrees(0.0)))
 }
 
-/// Rasterizes glyphs with no `FontSystem`: one per raster thread. It
-/// takes glyph keys, not cosmic-text ones:
+/// Rasterizes glyphs with no `FontSystem`: one per raster thread.
 ///
-/// ```
+/// It is handed to [`crate::RasterFaces::rasterize`] with each glyph key.
+/// Outside this crate it takes no cosmic-text key, and no face beside a
+/// key, so a key is never drawn from a face it does not name:
+///
+/// ```compile_fail,E0624
 /// let _ = kui_text::GlyphRasterizer::rasterize_key;
 /// ```
 ///
@@ -311,7 +319,7 @@ impl GlyphRasterizer {
     ///
     /// `font` must be the face `key` names ([`crate::RasterFaces::font`]),
     /// or the pixels are another face's glyph.
-    pub fn rasterize_key(
+    pub(crate) fn rasterize_key(
         &mut self,
         font: &RasterFont,
         key: GlyphKey,

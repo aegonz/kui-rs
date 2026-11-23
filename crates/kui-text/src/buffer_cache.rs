@@ -76,6 +76,10 @@ impl PositionedGlyph {
     pub(crate) fn from_layout_glyph_tracked(glyph: &LayoutGlyph, x_offset: f32) -> Self {
         let mut glyph = glyph.clone();
         glyph.x += x_offset;
+        debug_assert_eq!(
+            glyph.metadata, 0,
+            "span metadata is taken by the face index"
+        );
         glyph.metadata = usize::from(NO_FACE);
         Self { glyph }
     }
@@ -170,7 +174,10 @@ impl GlyphRun {
     /// Each glyph's key and whole-pixel position (x, then the baseline y)
     /// relative to the text's top-left, in emission order, from the shape
     /// alone. A key packs the shape's own fields with no lookup: the face
-    /// index and tag were set when the engine shaped it.
+    /// index and tag were set when the engine shaped it. (A shape made
+    /// outside an engine, by the legacy `TextSystem`, gives keys of tag 0
+    /// and face [`u16::MAX`], which no raster thread takes and
+    /// [`GlyphKey::from_bits`] refuses.)
     ///
     /// Drawn at a whole-pixel origin, a glyph is at its position plus the
     /// origin with the same key, so a label keeps its keys wherever it is

@@ -137,6 +137,68 @@ fn the_glyph_prewarm_gives_a_numeric_style_its_tabular_figures() {
     assert_eq!(drawn, 13, "every glyph a prewarmed key");
 }
 
+/// A numeric style's glyph prewarm gives a sign its features moved off
+/// the cmap's glyph: face (a) whose `ccmp` takes `+` to the alternate
+/// colon with no context, as a face's `tnum` may move its signs.
+#[test]
+fn the_glyph_prewarm_gives_a_numeric_style_its_moved_signs() {
+    let library = bundled()
+        .font_data(otf::with_rule(otf::Rule::Alternate))
+        .default_family(otf::RULE_FAMILY)
+        .build();
+    let mut declared = crate::DeclaredStyles::new();
+    let id = declared.declare(&numeric_style(otf::RULE_FAMILY));
+    let (mut engine, _) = TextEngine::prepared(&library, &declared);
+    let mut keys = Vec::new();
+    engine.prewarm_glyphs(2.0, &mut keys);
+    assert!(
+        keys.iter().any(|key| key.glyph_id() == otf::COLON_ALT),
+        "the moved `+`"
+    );
+    let shaped = engine.shape("+187.42", id, None, 2.0).expect("declared");
+    let mut drawn = 0;
+    for run in shaped.displayed_runs() {
+        for (key, _) in run.located() {
+            assert!(keys.contains(&key), "{key:?}");
+            drawn += 1;
+        }
+    }
+    assert_eq!(drawn, 7, "every glyph a prewarmed key");
+}
+
+/// For one price, an engine's shape, its table's placement and its glyph
+/// prewarm give the same keys: the engine stamps the face index and tag
+/// its table copied, and the prewarm holds them.
+#[test]
+fn a_price_s_keys_agree_across_shape_table_and_prewarm() {
+    let library = library_of(Face::A);
+    let style = numeric_style(Face::A.family());
+    let mut declared = crate::DeclaredStyles::new();
+    let id = declared.declare(&style);
+    let (mut engine, _) = TextEngine::prepared(&library, &declared);
+    let table = wait_for_table(&mut engine, id);
+    let scale = 2.0;
+    let mut prewarmed = Vec::new();
+    engine.prewarm_glyphs(scale, &mut prewarmed);
+    let price = "187.42 -0.05%";
+    let size = style.font_size * scale;
+    let mut placed = [GlyphPlace::default(); 16];
+    table
+        .place(price.as_bytes(), size, &mut placed)
+        .expect("every byte accepted");
+    let shaped = engine.shape(price, id, None, scale).expect("declared");
+    let run = shaped.displayed_runs().first().expect("one line");
+    let theirs: Vec<_> = run.located().collect();
+    let ours: Vec<_> = placed[..price.len()]
+        .iter()
+        .map(|glyph| table.locate(glyph, size, run.line_y()))
+        .collect();
+    assert_eq!(ours, theirs);
+    for (key, _) in &ours {
+        assert!(prewarmed.contains(key), "{key:?}");
+    }
+}
+
 #[test]
 fn a_context_free_tnum_substitution_keeps_digits() {
     let report = walked(Face::A, &WalkFeatures::numeric());
