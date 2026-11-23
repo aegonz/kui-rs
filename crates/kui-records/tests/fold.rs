@@ -589,14 +589,24 @@ fn fold_rules() {
             },
         ),
         (
-            "a slot reset keeps the segments and rows",
-            &[Write(1, 0, 0, 0)],
-            (none, &[Write(1, 0, 4, 3), Row(2, 0, 1), Slot(1, 1, 1)]),
-            (none, &[ResetSlots]),
+            "a slot reset keeps the segments, rows and rekeys",
+            &[Write(1, 0, 0, 0), Write(3, 0, 1, 0)],
+            (
+                none,
+                &[
+                    Write(1, 0, 4, 3),
+                    Row(2, 0, 1),
+                    Slot(1, 1, 1),
+                    Rekey(3, 0, 9),
+                ],
+            ),
+            (none, &[ResetSlots, Rekey(3, 0, 10), Slot(2, 1, 2)]),
             |d| {
                 assert_eq!(written(d), [(1, 0, 4)]);
                 assert_eq!(d.rows().len(), 1);
-                assert!(d.slot_assignments().is_empty());
+                assert_eq!(rekeyed(d), [(3, 0, 10)]);
+                assert_eq!(assigned(d), [(2, 1, 2)]);
+                assert!(d.flags.contains(DeltaFlags::SLOTS_RESET));
             },
         ),
         (
