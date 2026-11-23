@@ -303,7 +303,7 @@ fn a_column_lays_out_down() {
 #[test]
 fn a_flex_is_as_long_as_its_main_size_says() {
     let mut lay = Lay::new(200, 60, 1.0);
-    let align = lay.mount(None, Align::default());
+    let align = lay.mount(None, AlignBox::default());
     let min = lay.mount(Some(align), Flex::row().main_size(MainSize::Min).gap(4.0));
     lay.leaf(min, 0);
     lay.leaf(min, 0);
@@ -311,7 +311,7 @@ fn a_flex_is_as_long_as_its_main_size_says() {
     lay.frame();
     assert_eq!(lay.rect(min), [0.0, 0.0, 24.0, 7.0]);
     let mut lay = Lay::new(200, 60, 1.0);
-    let align = lay.mount(None, Align::default());
+    let align = lay.mount(None, AlignBox::default());
     let max = lay.mount(Some(align), Flex::row());
     lay.leaf(max, 0);
     lay.want(0, 10.0, 7.0);
@@ -489,11 +489,11 @@ fn a_sidebar_toggle_with_a_commit_that_hits_the_commit_before_last_is_wrong() {
 #[test]
 fn a_stack_aligns_its_children_in_the_largest() {
     let mut lay = Lay::new(300, 200, 1.0);
-    let align = lay.mount(None, Align::default());
+    let align = lay.mount(None, AlignBox::default());
     let stack = lay.mount(
         Some(align),
         Stack {
-            align: Alignment::CENTER,
+            align: Align2::CENTER_CENTER,
             fit: StackFit::Loose,
         },
     );
@@ -509,7 +509,7 @@ fn a_stack_aligns_its_children_in_the_largest() {
     let stack = lay.mount(
         None,
         Stack {
-            align: Alignment::BOTTOM_RIGHT,
+            align: Align2::RIGHT_BOTTOM,
             fit: StackFit::Expand,
         },
     );
@@ -526,8 +526,8 @@ fn an_align_places_its_child_in_all_the_space() {
     let mut lay = Lay::new(100, 51, 1.0);
     let align = lay.mount(
         None,
-        Align {
-            align: Alignment::CENTER,
+        AlignBox {
+            align: Align2::CENTER_CENTER,
         },
     );
     let child = lay.leaf(align, 0);
@@ -535,10 +535,10 @@ fn an_align_places_its_child_in_all_the_space() {
     lay.frame();
     assert_eq!(lay.rect(align), [0.0, 0.0, 100.0, 51.0]);
     assert_eq!(lay.rect(child), [45.0, 21.0, 11.0, 10.0]);
-    let bottom = Alignment::BOTTOM_LEFT;
+    let bottom = Align2::LEFT_BOTTOM;
     lay.phases
         .lease()
-        .body_mut::<Align>(align)
+        .body_mut::<AlignBox>(align)
         .expect("an align")
         .align = bottom;
     lay.phases
@@ -553,11 +553,16 @@ fn an_align_places_its_child_in_all_the_space() {
 #[test]
 fn padding_insets_its_child() {
     let mut lay = Lay::new(100, 80, 1.0);
-    let align = lay.mount(None, Align::default());
+    let align = lay.mount(None, AlignBox::default());
     let padding = lay.mount(
         Some(align),
         Padding {
-            insets: Insets::new(5.0, 6.0, 7.0, 8.0),
+            insets: EdgeInsets {
+                left: 5.0,
+                top: 6.0,
+                right: 7.0,
+                bottom: 8.0,
+            },
         },
     );
     let child = lay.mount(
@@ -589,7 +594,12 @@ fn padding_insets_lie_on_the_device_grid() {
         let padding = lay.mount(
             None,
             Padding {
-                insets: Insets::new(inset, inset, inset, 0.0),
+                insets: EdgeInsets {
+                    left: inset,
+                    top: inset,
+                    right: inset,
+                    bottom: 0.0,
+                },
             },
         );
         let child = lay.mount(
@@ -658,7 +668,7 @@ fn a_sized_box_constrains_within_its_parent() {
     ];
     for (sized, want) in cases {
         let mut lay = Lay::new(100, 80, 1.0);
-        let align = lay.mount(None, Align::default());
+        let align = lay.mount(None, AlignBox::default());
         let node = lay.mount(Some(align), sized);
         let child = lay.leaf(node, 0);
         lay.want(0, 20.0, 12.0);
@@ -667,7 +677,7 @@ fn a_sized_box_constrains_within_its_parent() {
         assert_eq!(lay.rect(child)[2..], want, "{sized:?}: the child too");
     }
     let mut lay = Lay::new(100, 80, 1.0);
-    let align = lay.mount(None, Align::default());
+    let align = lay.mount(None, AlignBox::default());
     let empty = lay.mount(Some(align), SizedBox::fixed(Size::new(40.0, 30.0)));
     lay.frame();
     assert_eq!(lay.rect(empty)[2..], [40.0, 30.0], "no child: its min");

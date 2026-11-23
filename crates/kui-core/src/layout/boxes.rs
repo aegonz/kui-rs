@@ -1,85 +1,45 @@
-//! The single-box containers: [`Stack`], [`Align`], [`Padding`] and
+//! The single-box containers: [`Stack`], [`AlignBox`], [`Padding`] and
 //! [`SizedBox`]. Each commits every child once a run, under the same
 //! constraints, and is as large as its largest child unless it says
 //! otherwise.
+//!
+//! Their alignment and insets are kui-types' [`Align2`] and
+//! [`EdgeInsets`]; the device-pixel rules for them are layout's, here.
+
+use kui_types::{Align, Align2, EdgeInsets};
 
 use super::split::pixels;
 use super::{Constraints, Size};
 use crate::phase::{Body, MeasureCx, PlaceCx, Rd, lane};
 
-/// Where a child sits along one axis of the space it leaves free.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum Anchor {
-    /// At the start (left, top).
-    #[default]
-    Start,
-    /// In the middle, the odd device pixel before.
-    Center,
-    /// At the end (right, bottom).
-    End,
-}
-
-impl Anchor {
-    /// The device pixels before a child, in `free` of them.
-    const fn lead(self, free: u64) -> u64 {
-        match self {
-            Self::Start => 0,
-            Self::Center => free - free / 2,
-            Self::End => free,
-        }
-    }
-}
-
-/// Where a child sits in its container: an [`Anchor`] across and one down.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct Alignment {
-    /// Across.
-    pub x: Anchor,
-    /// Down.
-    pub y: Anchor,
-}
-
-impl Alignment {
-    /// The top left corner.
-    pub const TOP_LEFT: Self = Self::new(Anchor::Start, Anchor::Start);
-    /// The top edge's middle.
-    pub const TOP: Self = Self::new(Anchor::Center, Anchor::Start);
-    /// The top right corner.
-    pub const TOP_RIGHT: Self = Self::new(Anchor::End, Anchor::Start);
-    /// The left edge's middle.
-    pub const LEFT: Self = Self::new(Anchor::Start, Anchor::Center);
-    /// The middle.
-    pub const CENTER: Self = Self::new(Anchor::Center, Anchor::Center);
-    /// The right edge's middle.
-    pub const RIGHT: Self = Self::new(Anchor::End, Anchor::Center);
-    /// The bottom left corner.
-    pub const BOTTOM_LEFT: Self = Self::new(Anchor::Start, Anchor::End);
-    /// The bottom edge's middle.
-    pub const BOTTOM: Self = Self::new(Anchor::Center, Anchor::End);
-    /// The bottom right corner.
-    pub const BOTTOM_RIGHT: Self = Self::new(Anchor::End, Anchor::End);
-
-    /// `x` across and `y` down.
-    pub const fn new(x: Anchor, y: Anchor) -> Self {
-        Self { x, y }
+/// The device pixels before a child aligned by `align` on one axis, in
+/// `free` of them: none at the start, all at the end, and in the middle
+/// the odd pixel before.
+const fn lead(align: Align, free: u64) -> u64 {
+    match align {
+        Align::Min => 0,
+        Align::Center => free - free / 2,
+        Align::Max => free,
     }
 }
 
 /// Each child placed by `alignment` in the node's size, in whole device
 /// pixels.
-fn place_aligned(cx: &mut PlaceCx<'_>, alignment: Alignment) {
+fn place_aligned(cx: &mut PlaceCx<'_>, alignment: Align2) {
     let (size, scale) = (cx.size(), cx.scale());
     let (width, height) = (pixels(size.width, scale), pixels(size.height, scale));
     let mut next = cx.first_child();
     while let Some(child) = next {
         next = cx.next_sibling(child);
         let child_size = cx.child_size(child);
-        let x = alignment
-            .x
-            .lead(width.saturating_sub(pixels(child_size.width, scale)));
-        let y = alignment
-            .y
-            .lead(height.saturating_sub(pixels(child_size.height, scale)));
+        let x = lead(
+            alignment.horizontal,
+            width.saturating_sub(pixels(child_size.width, scale)),
+        );
+        let y = lead(
+            alignment.vertical,
+            height.saturating_sub(pixels(child_size.height, scale)),
+        );
         cx.place(child, x as f32 / scale, y as f32 / scale);
     }
 }
@@ -113,11 +73,11 @@ pub enum StackFit {
 /// Children on top of one another (the default rule,
 /// [`MeasureCx::stack`], with alignment): as large as the largest child
 /// (its constraints' min with none), each child placed in that by
-/// [`Alignment`].
+/// [`Align2`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Stack {
     /// Where each child sits.
-    pub align: Alignment,
+    pub align: Align2,
     /// How its children are constrained.
     pub fit: StackFit,
 }
@@ -144,19 +104,20 @@ impl Body for Stack {
     }
 }
 
-/// Its children placed by [`Alignment`] in all the space it may take
-/// (Flutter's `Align`).
+/// Its children placed by [`Align2`] in all the space it may take
+/// (Flutter's `Align`; named after its job, as [`SizedBox`] is, since
+/// [`Align`] is the one-axis alignment).
 ///
 /// Each child is committed under the loosened constraints, and the node is
 /// its constraints' max on each bounded side, the largest child's on an
 /// unbounded one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct Align {
+pub struct AlignBox {
     /// Where each child sits.
-    pub align: Alignment,
+    pub align: Align2,
 }
 
-impl Body for Align {
+impl Body for AlignBox {
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let c = cx.constraints();
         let children = largest(cx, c.loosen());
@@ -172,43 +133,14 @@ impl Body for Align {
     }
 }
 
-/// Space inside each edge, in logical units (not negative).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct Insets {
-    /// Inside the left edge.
-    pub left: f32,
-    /// Inside the top edge.
-    pub top: f32,
-    /// Inside the right edge.
-    pub right: f32,
-    /// Inside the bottom edge.
-    pub bottom: f32,
+/// Each of `insets` (left, top, right, bottom) in whole device pixels at
+/// `scale`.
+fn inset_pixels(insets: EdgeInsets, scale: f32) -> [u64; 4] {
+    [insets.left, insets.top, insets.right, insets.bottom].map(|inset| pixels(inset, scale))
 }
 
-impl Insets {
-    /// `value` inside every edge.
-    pub const fn all(value: f32) -> Self {
-        Self::new(value, value, value, value)
-    }
-
-    /// `left`, `top`, `right` and `bottom`.
-    pub const fn new(left: f32, top: f32, right: f32, bottom: f32) -> Self {
-        Self {
-            left,
-            top,
-            right,
-            bottom,
-        }
-    }
-
-    /// Each inset (left, top, right, bottom) in whole device pixels at
-    /// `scale`.
-    fn pixels(self, scale: f32) -> [u64; 4] {
-        [self.left, self.top, self.right, self.bottom].map(|inset| pixels(inset, scale))
-    }
-}
-
-/// Its children inside [`Insets`] (Flutter's `Padding`).
+/// Its children inside [`EdgeInsets`], in logical units and not negative
+/// (Flutter's `Padding`).
 ///
 /// Each inset is rounded to whole device pixels first. Each child is
 /// committed under the node's constraints less the insets (never below 0),
@@ -218,13 +150,13 @@ impl Insets {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Padding {
     /// The space inside each edge.
-    pub insets: Insets,
+    pub insets: EdgeInsets,
 }
 
 impl Body for Padding {
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let (c, scale) = (cx.constraints(), cx.scale());
-        let [left, top, right, bottom] = self.insets.pixels(scale);
+        let [left, top, right, bottom] = inset_pixels(self.insets, scale);
         let (across, down) = (left + right, top + bottom);
         let less = |value: f32, inset: u64| {
             if value.is_finite() {
@@ -244,7 +176,7 @@ impl Body for Padding {
 
     fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
         let scale = cx.scale();
-        let [left, top, ..] = self.insets.pixels(scale);
+        let [left, top, ..] = inset_pixels(self.insets, scale);
         let (x, y) = (left as f32 / scale, top as f32 / scale);
         let mut next = cx.first_child();
         while let Some(child) = next {

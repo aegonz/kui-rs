@@ -16,7 +16,7 @@
 //! [`Flex`] (a row or a column, with flex factors, main and cross
 //! alignment, baselines among them, and a gap), [`Grid`] (fixed, fraction
 //! and auto columns, the auto ones sized by dry queries), [`Stack`],
-//! [`Padding`], [`SizedBox`] and [`Align`].
+//! [`Padding`], [`SizedBox`] and [`AlignBox`].
 //! Each commits every child once a run, and places from its own size and
 //! its children's committed sizes, never from what its measure kept.
 //! Space they split (flex shares, the free space of an alignment) is split
@@ -39,11 +39,15 @@ mod grid;
 mod split;
 
 #[cfg(not(all(test, loom)))]
-pub use boxes::{Align, Alignment, Anchor, Insets, Padding, SizedBox, Stack, StackFit};
+pub use boxes::{AlignBox, Padding, SizedBox, Stack, StackFit};
 #[cfg(not(all(test, loom)))]
 pub use flex::{Axis, Cross, Flex, Main, MainSize};
 #[cfg(not(all(test, loom)))]
 pub use grid::{Grid, Track};
+// Alignment on one axis and on both, and the space inside each edge, are
+// kui-types' own, as `Size` is (w-design ruling 12's rule: one type a
+// concept), so the core, the renderer and the host share one of each.
+pub use kui_types::{Align, Align2, EdgeInsets};
 
 /// How a flex child takes its share of the free space.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -249,12 +253,14 @@ mod tests {
         assert!(c.is_valid() && !Constraints::tight(Size::new(f32::INFINITY, 1.0)).is_valid());
     }
 
-    /// Layout's `Size` and input's `Point` are kui-types' own (w-design
-    /// ruling 12): each binding below compiles only if the two names are
-    /// one type, so a size or a point crosses to the renderer and the host
-    /// as it is.
+    /// Layout's `Size`, alignments and insets and input's `Point` are
+    /// kui-types' own (w-design ruling 12): each binding below compiles
+    /// only if the two names are one type, so a value crosses to the
+    /// renderer and the host as it is.
     #[test]
     fn sizes_and_points_are_kui_types_own() {
+        let _: kui_types::Align2 = Align2::new(Align::Center, Align::Max);
+        let _: EdgeInsets = kui_types::EdgeInsets::all(2.0);
         let size: kui_types::Size = Size::new(10.5, f32::INFINITY);
         let point: kui_types::Point = crate::input::Point::new(15.0, 22.0);
         let origin: crate::input::Point = kui_types::Point::new(10.0, 20.0);
