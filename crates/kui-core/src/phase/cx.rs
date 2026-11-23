@@ -1214,8 +1214,10 @@ impl PaintCx<'_> {
     /// Append `record`, a kind whose extent paint gives (a glyph, a series
     /// draw), drawing within `bounds` in its row's units, grown by `pad`
     /// device pixels. The caller builds the record with the row and in the
-    /// units it draws in. A snapped record's pad includes the half pixel
-    /// snapping can move it ([`kui_records::SNAP_PAD_PX`]).
+    /// units it draws in. `pad` is the whole pad, floored at
+    /// [`kui_records::AA_PAD_PX`] (the fringe), not added to it: a run of
+    /// snapped records passes at least `AA_PAD_PX + SNAP_PAD_PX`, the half
+    /// pixel snapping can move it included ([`kui_records::SNAP_PAD_PX`]).
     ///
     /// # Panics
     ///
