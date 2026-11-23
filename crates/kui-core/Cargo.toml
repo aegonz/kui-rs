@@ -26,9 +26,9 @@ kui-records.workspace = true
 # Each window's text engine (`Config::text`), built and prewarmed with the
 # window.
 kui-text.workspace = true
-# Layout's `Size` and input's `Point` are kui-types' (W ruling 12), the
-# geometry the renderer and the host use too. kui-records already reaches
-# it, so the graph gains no package.
+# Layout's `Size` and input's `Point` are kui-types' (w-design ruling
+# 12), the geometry the renderer and the host use too. kui-records
+# already reaches it, so the graph gains no package.
 kui-types.workspace = true
 
 [dev-dependencies]

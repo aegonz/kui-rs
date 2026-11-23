@@ -154,7 +154,7 @@ impl Size {
 
     /// Check if the size is finite (not infinite or NaN).
     #[inline]
-    pub fn is_finite(self) -> bool {
+    pub const fn is_finite(self) -> bool {
         self.width.is_finite() && self.height.is_finite()
     }
 
