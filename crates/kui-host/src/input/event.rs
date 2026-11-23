@@ -372,24 +372,24 @@ impl PointerSignalEvent {
 /// [`WheelSequenceKind::Direct`](crate::event::WheelSequenceKind::Direct),
 /// inside a [`WindowEvent::WheelSequence`](crate::event::WindowEvent::WheelSequence),
 /// so every gesture carries its sequence id; no window event carries it
-/// alone.
+/// alone. kui-app maps it to a phased wheel: [`Self::PanZoomStart`] begins
+/// the sequence, [`Self::PanZoomEnd`] lifts the fingers but leaves the
+/// sequence open for momentum under the same id, and
+/// [`Self::PanZoomCancel`] ends it.
 ///
 /// Modeled on Flutter's `PointerPanZoom*` events. Unlike
 /// [`PointerSignalEvent`] (which delivers discrete scroll samples), a
-/// gesture latches to its initial target at [`Self::PanZoomStart`]:
-/// kui-app maps it to a phased wheel, and kui-core's dispatcher hit-tests
-/// the start once, sends every [`Self::PanZoomUpdate`] to that node
-/// regardless of the cursor's current position, and ends the latch on
-/// [`Self::PanZoomEnd`] or [`Self::PanZoomCancel`]. A two-finger swipe that
+/// gesture keeps the target its start reached: kui-core hit-tests its own
+/// pointer position at the start and bubbles the rest of the sequence from
+/// that node, whatever the cursor does after. A two-finger swipe that
 /// begins on the chart keeps delivering updates to the chart even if the
 /// cursor crosses into a sibling widget mid-gesture. See ADR-015.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum PointerGestureEvent {
-    /// Gesture began at the given cursor position. kui-core's dispatcher
-    /// hit-tests this position once; later `PanZoomUpdate`s and the
-    /// terminal `PanZoomEnd` or `PanZoomCancel` go to that node without
-    /// consulting the cursor position again.
+    /// Gesture began, with the host's cursor position at the start. kui-app
+    /// does not pass the position on: kui-core hit-tests its own pointer
+    /// position, and the rest of the sequence goes from the node it reached.
     PanZoomStart {
         /// Window-space cursor x at gesture start.
         x: f32,
@@ -399,10 +399,9 @@ pub enum PointerGestureEvent {
         timestamp: EventTimestamp,
     },
 
-    /// Incremental pan and/or zoom delta. Routed to the latched gesture
-    /// target — `x`/`y` reflect the OS's reported cursor position at
-    /// the time of the update, but the dispatcher does NOT re-hit-test
-    /// against them.
+    /// Incremental pan and/or zoom delta, for the sequence's target —
+    /// `x`/`y` reflect the OS's reported cursor position at the time of the
+    /// update, but nothing re-hit-tests against them.
     PanZoomUpdate {
         /// Pan delta in logical pixels (positive = right, down).
         pan_delta: (f32, f32),
@@ -423,9 +422,9 @@ pub enum PointerGestureEvent {
         timestamp: EventTimestamp,
     },
 
-    /// Gesture finished. The dispatcher routes one final event to the
-    /// latched gesture target and then clears the latch so a subsequent
-    /// gesture re-hit-tests at its own start position.
+    /// The fingers lifted. The sequence stays open for momentum under the
+    /// same id; when the next sequence starts with none, kui-app ends this
+    /// one with a cancel.
     PanZoomEnd {
         /// Window-space cursor x at gesture end.
         x: f32,
@@ -435,10 +434,10 @@ pub enum PointerGestureEvent {
         timestamp: EventTimestamp,
     },
 
-    /// Gesture was aborted by the platform or framework. The dispatcher
-    /// routes one final cancellation to the latched gesture target and then
-    /// clears the latch. Unlike [`Self::PanZoomEnd`], consumers must discard
-    /// accumulated velocity and must not launch momentum.
+    /// Gesture was aborted by the platform or framework. It ends the
+    /// sequence for the node that holds it. Unlike [`Self::PanZoomEnd`],
+    /// consumers must discard accumulated velocity and must not launch
+    /// momentum.
     PanZoomCancel {
         /// Last known window-space cursor x.
         x: f32,
