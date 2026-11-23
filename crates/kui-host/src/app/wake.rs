@@ -3,7 +3,9 @@
 //! Everything that needs the window loop to run sets a [`WakeReason`] bit and
 //! unparks the window's UI thread:
 //! - a lane request (a lane bit);
-//! - an inbox filling up (`INGEST`), which a covered window ingests at once;
+//! - a feed's data waiting (`FEED`), which a covered window ingests on its
+//!   4 Hz timer, and an inbox filling up (`INGEST`), which it ingests at
+//!   once;
 //! - the link thread, on every link tick ([`LinkSink::tick`]) and armed
 //!   deadline ([`LinkSink::deadline`], which keeps the deadline's instant);
 //! - the window's event channel, on every admitted event and when its last

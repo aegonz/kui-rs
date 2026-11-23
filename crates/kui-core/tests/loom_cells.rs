@@ -39,7 +39,7 @@ mod cells {
     pub(crate) mod shared;
     pub(crate) mod sync;
 
-    pub(crate) use changed::{CellId, Changes, Mark};
+    pub(crate) use changed::{CellId, Changes, Feed, Mark};
 }
 
 #[allow(dead_code)]

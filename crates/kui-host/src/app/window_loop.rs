@@ -2345,8 +2345,8 @@ mod tests {
 
     /// A covered window (ADR-054 D7), paced or not: covering runs the
     /// core's ingest once, at once, with no frame. A Paint request (a
-    /// cell's mark) or a redraw request is no feed data: it runs nothing
-    /// and arms nothing. A feed's data (`FEED`) a period after the last
+    /// cell's mark), a redraw request or a focus change is no feed data: it
+    /// runs nothing and arms nothing. A feed's data (`FEED`) a period after the last
     /// ingest runs one at once; the next waits for the 4 Hz timer the loop
     /// arms, unless an inbox fills up (`INGEST`), which ingests at once;
     /// with nothing more it arms nothing. The link stays stopped. Exposure
@@ -2382,6 +2382,12 @@ mod tests {
             rig.wake.signal(WakeReason::PAINT);
             rig.events
                 .send(WindowEvent::RedrawRequested)
+                .expect("queued");
+            let now = rig.clock.now();
+            rig.events
+                .send(WindowEvent::Input(InputEvent::WindowFocusLost {
+                    timestamp: EventTimestamp::new(now, now, 0),
+                }))
                 .expect("queued");
             rig.settle();
             assert_eq!(ingested(&rig), 1, "no feed data, no ingest");
