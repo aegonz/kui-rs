@@ -643,8 +643,8 @@ impl Body for Sibling {
     }
 }
 
-/// `core/pointer_1k`'s, `core/hit_100k`'s and `core/hit_100k_append`'s
-/// window and frame.
+/// `core/pointer_1k`'s, `core/hit_100k`'s, `core/hit_100k_append`'s and
+/// `core/hit_10k_move`'s window and frame.
 ///
 /// A window whose root lays out `tiles` tiles that take the pointer, in
 /// rows of `columns`, so its root keeps a hit index over them. Per frame:
@@ -654,7 +654,9 @@ impl Body for Sibling {
 /// one tile last by a lease, as a tape does, and the pointer stays over
 /// the oldest tile: the hit tests the new tile alone (the tail rule), then
 /// asks the index, and the re-test after the present extends the index by
-/// the new leaf.
+/// the new leaf. With `order`, each frame first moves a tile by a lease, as
+/// a drag that reorders a list does: 8 places down on an even frame, and
+/// back on the odd one after.
 pub struct HitLoad {
     phases: Phases,
     pending: Pending,
@@ -662,6 +664,9 @@ pub struct HitLoad {
     tiles: usize,
     columns: usize,
     append: bool,
+    /// The tiles in their first order, when the frames move them; empty
+    /// otherwise.
+    order: Vec<NodeId>,
     /// The one clock sample every dispatch takes.
     now: Instant,
 }
@@ -680,6 +685,22 @@ impl HitLoad {
     #[must_use]
     pub fn hit_100k(append: bool) -> Self {
         Self::new(100_000, 1, append)
+    }
+
+    /// `core/hit_10k_move`: a column of 10,000 tiles, one moved 8 places
+    /// down and back on alternate frames, the pointer moving to another
+    /// tile each frame.
+    ///
+    /// # Panics
+    ///
+    /// Never: the root has the tiles.
+    #[must_use]
+    pub fn hit_10k_move() -> Self {
+        let mut load = Self::new(10_000, 1, false);
+        let root = load.phases.root();
+        let children = load.phases.nodes().children(root);
+        load.order = children.expect("the root is mounted").iter().collect();
+        load
     }
 
     /// The window, laid out once and its index kept.
@@ -709,6 +730,7 @@ impl HitLoad {
             tiles,
             columns,
             append,
+            order: Vec::new(),
             now: Instant::now(),
         };
         for _ in 0..tiles {
@@ -741,6 +763,9 @@ impl HitLoad {
         if self.append {
             self.mount();
         }
+        if !self.order.is_empty() {
+            self.move_tile(k);
+        }
         let tile = if self.append {
             0
         } else {
@@ -761,6 +786,24 @@ impl HitLoad {
         self.delta.reset();
         self.phases.rehover(self.now);
         u64::from(shown) + self.phases.hovered().count() as u64
+    }
+
+    /// Frame `k`'s move: on an even frame, the tile at a spread place `a`
+    /// goes 8 places down; on the odd one after, back before the tile
+    /// after `a`, which restores the first order.
+    fn move_tile(&mut self, k: u64) {
+        const PLACES: usize = 8;
+        let a = ((k / 2) as usize).wrapping_mul(7_919) % (self.order.len() - PLACES - 1);
+        let tile = self.order[a];
+        let at = if k.is_multiple_of(2) {
+            At::After(self.order[a + PLACES])
+        } else {
+            At::Before(self.order[a + 1])
+        };
+        self.phases
+            .lease()
+            .move_to(tile, at)
+            .expect("a tile moves among its siblings");
     }
 }
 
@@ -872,6 +915,39 @@ impl ReconcileLoad {
     #[inline]
     pub fn frame_one(&mut self, k: u64) -> u64 {
         self.bump(k % self.children as u64);
+        fold(self.frame())
+    }
+
+    /// `core/reconcile_10k_move`'s frame `k`: the child 8 places after a
+    /// spread place moved up to it, which the reconcile does in one move.
+    /// Returns what it visited, folded.
+    ///
+    /// # Panics
+    ///
+    /// When the load has 8 children or fewer.
+    #[inline]
+    pub fn frame_move(&mut self, k: u64) -> u64 {
+        const PLACES: usize = 8;
+        assert!(self.children > PLACES, "a move load has the room");
+        let a = (k as usize).wrapping_mul(7_919) % (self.children - PLACES);
+        self.move_child(a + PLACES, a);
+        fold(self.frame())
+    }
+
+    /// `core/reconcile_10k_move_down`'s frame `k`: the child at a spread
+    /// place moved 8 places down, which the reconcile does in two moves,
+    /// behind the unnamed children and then back. Returns what it visited,
+    /// folded.
+    ///
+    /// # Panics
+    ///
+    /// When the load has 8 children or fewer.
+    #[inline]
+    pub fn frame_move_down(&mut self, k: u64) -> u64 {
+        const PLACES: usize = 8;
+        assert!(self.children > PLACES, "a move load has the room");
+        let a = (k as usize).wrapping_mul(7_919) % (self.children - PLACES);
+        self.move_child(a, a + PLACES);
         fold(self.frame())
     }
 
@@ -1054,6 +1130,19 @@ mod tests {
         }
     }
 
+    /// The move load moves a tile down and back: each frame hovers one
+    /// tile, and the tiles are in their first order after each odd frame.
+    #[test]
+    fn the_move_load_moves_a_tile_down_and_back() {
+        let mut load = HitLoad::hit_10k_move();
+        let root = load.phases.root();
+        for k in 0..6 {
+            assert_eq!(load.frame(k), 1, "frame {k}");
+            let order: Vec<_> = load.phases.nodes().children(root).unwrap().iter().collect();
+            assert_eq!(order == load.order, k % 2 == 1, "frame {k}");
+        }
+    }
+
     /// An equal frame re-runs the root alone and compares every child,
     /// all equal; a bump re-runs the root and the one child's Paint, which
     /// sees the new props.
@@ -1082,6 +1171,12 @@ mod tests {
         load.move_child(6, 1);
         load.frame();
         assert_eq!(load.keys(), [0, 6, 1, 2, 3, 4, 5, 7]);
+        let mut load = ReconcileLoad::new(10);
+        load.frame_move(0);
+        assert_eq!(load.keys(), [8, 0, 1, 2, 3, 4, 5, 6, 7, 9]);
+        let mut load = ReconcileLoad::new(10);
+        load.frame_move_down(0);
+        assert_eq!(load.keys(), [1, 2, 3, 4, 5, 6, 7, 8, 0, 9]);
         load.set_own(40);
         let step = load.frame();
         assert_eq!((step.total(), step.compares()), (1, 0));
