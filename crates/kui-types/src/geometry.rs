@@ -636,7 +636,9 @@ impl Align {
 /// Used for positioning text, anchoring overlays, and aligning content within containers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Align2 {
+    /// Across.
     pub horizontal: Align,
+    /// Down.
     pub vertical: Align,
 }
 
@@ -750,9 +752,13 @@ impl Align2 {
 /// Padding/margin values for all four edges.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct EdgeInsets {
+    /// Inside the top edge.
     pub top: f32,
+    /// Inside the right edge.
     pub right: f32,
+    /// Inside the bottom edge.
     pub bottom: f32,
+    /// Inside the left edge.
     pub left: f32,
 }
 
