@@ -1,0 +1,296 @@
+//! The raster worker: the one thread per device that turns glyph keys into
+//! coverage rasters and puts them in the glyph atlas's heap
+//! (`crate::atlas`).
+//!
+//! kui-render reaches no text crate (renderer-spine ruling 1), so the
+//! worker rasters through a [`RasterSource`] its caller builds over the
+//! fonts (kui-app's, over kui-text). The caller also spawns the thread
+//! (named `kui-raster`), sets its QoS class (user-interactive: a frame
+//! thread may wait on it) and runs [`RasterWorker::run`] on it.
+//!
+//! - **Two queues.** First uses (a window's slot assigned to a key with
+//!   no raster) come before prewarm ([`DeviceShared::prewarm_glyphs`]).
+//!   The worker takes at most [`CHUNK`] keys a time, first uses first.
+//! - **A raster** goes from the source into the worker's own scratch,
+//!   gains one empty texel on every side (so a turned or zoomed glyph's
+//!   filtered edge falls to 0 inside its box), then into a fresh heap
+//!   block under the atlas's writer lock, fenced, and is marked resident.
+//!   An empty raster (a space) is resident at once. A colour glyph, an
+//!   unknown face, malformed coverage or a source that panics (where
+//!   panics unwind: the workspace's release profile aborts) leave the key
+//!   unplaced for good, counted by reason: its slots draw nothing.
+//! - **Windows** waiting on a raster are told as it is done
+//!   (`crate::atlas`'s waits). After each chunk the worker calls the
+//!   waker of every window that registered for a raster the chunk
+//!   finished, once, outside every lock: the window's next frame lands
+//!   it.
+//! - **Off the frame path.** No frame waits for the worker except on a
+//!   first use, once, bounded by the window's
+//!   [`WindowConfig::first_use_wait`](crate::WindowConfig::first_use_wait).
+//!   The worker allocates (the source's rasterizer, the scratch's growth,
+//!   the key map's room), and reads the clock once a chunk.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::time::Instant;
+
+use kui_records::GlyphKeyBits;
+
+use crate::DeviceShared;
+use crate::atlas::{GlyphRaster, GlyphUnplaced, GlyphWaiter};
+
+/// The most keys the worker rasters between two looks at its queues, and
+/// between two rounds of waker calls.
+pub const CHUNK: usize = 32;
+
+/// What a [`RasterSource`] made of a glyph key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Raster {
+    /// w × h coverage bytes in [`RasterOut::coverage`], rows top to
+    /// bottom, whose top-left is `bearing` from the glyph's whole device
+    /// pixel (y down), as [`GlyphRaster`]'s.
+    Coverage {
+        /// w and h, device pixels.
+        size: [u16; 2],
+        /// The offset from the glyph's whole device pixel to the raster's
+        /// top-left, x and y, y down.
+        bearing: [i16; 2],
+    },
+    /// The glyph draws nothing (a space, or a face with no image for it).
+    Empty,
+    /// A colour glyph: not drawn yet, counted.
+    Color,
+    /// The key names a face the source does not know, or whose font did
+    /// not open.
+    UnknownFace,
+    /// The raster is past what a raster holds: w or h past `u16`, or a
+    /// bearing past `i16`.
+    TooLarge,
+}
+
+/// The worker's scratch for one raster: the source writes the coverage
+/// here. It keeps its capacity from glyph to glyph.
+#[derive(Debug, Default)]
+pub struct RasterOut {
+    /// Coverage bytes, as [`Raster::Coverage`] describes them.
+    pub coverage: Vec<u8>,
+}
+
+/// Turns a glyph key back into its coverage: the fonts, on the worker's
+/// thread. kui-app's is kui-text's raster faces and rasterizer.
+pub trait RasterSource: Send {
+    /// Raster the glyph `key` names into `out.coverage` (empty when it is
+    /// called).
+    fn rasterize(&mut self, key: GlyphKeyBits, out: &mut RasterOut) -> Raster;
+}
+
+/// A device's raster worker, to run on a thread of its own
+/// ([`DeviceShared::raster_worker`]).
+#[derive(Debug)]
+pub struct RasterWorker {
+    shared: Arc<DeviceShared>,
+}
+
+/// Asks a device's raster worker to return ([`RasterWorker::stopper`]).
+#[derive(Debug, Clone)]
+pub struct RasterStop {
+    shared: Arc<DeviceShared>,
+}
+
+impl RasterStop {
+    /// The worker returns from [`RasterWorker::run`] once its chunk is
+    /// done; windows stop waiting for first uses. Queued keys stay queued
+    /// for a worker attached later.
+    pub fn stop(&self) {
+        self.shared.atlas.stop_worker();
+    }
+}
+
+impl DeviceShared {
+    /// The device's raster worker, to run on a thread of its own; `None`
+    /// when the device has one already. From now on a window waits, once
+    /// per first use, for the rasters its new glyphs need.
+    pub fn raster_worker(self: &Arc<Self>) -> Option<RasterWorker> {
+        self.atlas.attach_worker().then(|| RasterWorker {
+            shared: Arc::clone(self),
+        })
+    }
+
+    /// Queue `keys` for the raster worker behind every first use: the
+    /// glyphs a window will likely draw (its declared styles' printable
+    /// ASCII), rastered before they are asked for. A key with an entry
+    /// already is left. How many were queued. Off the frame path: it takes
+    /// the atlas lock once, and grows the key map as it needs.
+    pub fn prewarm_glyphs(&self, keys: impl IntoIterator<Item = GlyphKeyBits>) -> u32 {
+        self.atlas.prewarm(keys)
+    }
+}
+
+impl RasterWorker {
+    /// What stops this worker, from any thread.
+    pub fn stopper(&self) -> RasterStop {
+        RasterStop {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    /// The worker's thread did not get its QoS class: counted in
+    /// [`crate::AtlasStats::qos_failures`].
+    pub fn count_qos_failure(&self) {
+        self.shared.atlas.count_qos_failure();
+    }
+
+    /// Raster and place queued keys with `source` until stopped
+    /// ([`RasterStop::stop`]), waiting while both queues are empty.
+    pub fn run<S: RasterSource>(self, mut source: S) {
+        let atlas = &self.shared.atlas;
+        let mut chunk = Vec::with_capacity(CHUNK);
+        let mut out = RasterOut::default();
+        let mut padded = Vec::new();
+        let mut owed: Vec<Arc<GlyphWaiter>> = Vec::new();
+        while atlas.next_chunk(&mut chunk, CHUNK) {
+            let start = Instant::now();
+            let rastered = chunk.len() as u64;
+            for &key in &chunk {
+                self.place(&mut source, key, &mut out, &mut padded);
+            }
+            chunk.clear();
+            let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            atlas.chunk_done(rastered, ns, &mut owed);
+        }
+    }
+
+    /// Raster `key` with `source` and put it in the heap, or leave it
+    /// unplaced: counted either way.
+    fn place<S: RasterSource>(
+        &self,
+        source: &mut S,
+        key: GlyphKeyBits,
+        out: &mut RasterOut,
+        padded: &mut Vec<u8>,
+    ) {
+        out.coverage.clear();
+        let Ok(raster) = catch_unwind(AssertUnwindSafe(|| source.rasterize(key, out))) else {
+            self.shared.atlas.fail(key, GlyphUnplaced::RasterFailed);
+            return;
+        };
+        let placed = match raster {
+            Raster::Empty => self.fill(
+                key,
+                &GlyphRaster {
+                    size: [0, 0],
+                    bearing: [0, 0],
+                    coverage: &[],
+                },
+            ),
+            Raster::Color => Err(GlyphUnplaced::Color),
+            Raster::UnknownFace => Err(GlyphUnplaced::UnknownFace),
+            Raster::TooLarge => Err(GlyphUnplaced::TooLarge),
+            Raster::Coverage { size, bearing } => {
+                pad(size, bearing, &out.coverage, padded).and_then(|raster| self.fill(key, &raster))
+            }
+        };
+        // `fill` counts its own refusals; a refusal before it is counted
+        // here (a key `fill` unplaced is left as it is).
+        if let Err(reason) = placed {
+            self.shared.atlas.fail(key, reason);
+        }
+    }
+
+    /// Put `raster` in the heap for `key` (`crate::atlas`'s `fill`).
+    fn fill(&self, key: GlyphKeyBits, raster: &GlyphRaster<'_>) -> Result<(), GlyphUnplaced> {
+        let shared = &*self.shared;
+        shared.atlas.fill(shared.queue(), &shared.lost, key, raster)
+    }
+}
+
+/// `coverage`, w × h bytes at `bearing`, with one empty texel on every
+/// side, in `padded`: (w + 2) × (h + 2) bytes at `bearing` less one each
+/// way. An empty raster (w or h 0) stays as it is, with no bytes.
+fn pad<'a>(
+    size: [u16; 2],
+    bearing: [i16; 2],
+    coverage: &[u8],
+    padded: &'a mut Vec<u8>,
+) -> Result<GlyphRaster<'a>, GlyphUnplaced> {
+    let [w, h] = size.map(usize::from);
+    if coverage.len() != w * h {
+        return Err(GlyphUnplaced::Malformed);
+    }
+    if w == 0 || h == 0 {
+        return Ok(GlyphRaster {
+            size,
+            bearing,
+            coverage: &[],
+        });
+    }
+    let (Some(width), Some(height), Some(left), Some(top)) = (
+        size[0].checked_add(2),
+        size[1].checked_add(2),
+        bearing[0].checked_sub(1),
+        bearing[1].checked_sub(1),
+    ) else {
+        return Err(GlyphUnplaced::TooLarge);
+    };
+    let stride = w + 2;
+    padded.clear();
+    padded.resize(stride * (h + 2), 0);
+    for (row, line) in coverage.chunks_exact(w).enumerate() {
+        let at = (row + 1) * stride + 1;
+        padded[at..at + w].copy_from_slice(line);
+    }
+    Ok(GlyphRaster {
+        size: [width, height],
+        bearing: [left, top],
+        coverage: padded,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_raster_gains_one_empty_texel_on_every_side() {
+        let mut padded = Vec::new();
+        let raster = pad([3, 2], [4, -9], &[1, 2, 3, 4, 5, 6], &mut padded).unwrap();
+        assert_eq!(raster.size, [5, 4]);
+        assert_eq!(raster.bearing, [3, -10], "its texels keep their pixels");
+        #[rustfmt::skip]
+        let expected = [
+            0, 0, 0, 0, 0,
+            0, 1, 2, 3, 0,
+            0, 4, 5, 6, 0,
+            0, 0, 0, 0, 0,
+        ];
+        assert_eq!(raster.coverage, expected);
+    }
+
+    #[test]
+    fn an_empty_or_malformed_or_huge_raster_gains_nothing() {
+        let mut padded = vec![9; 4];
+        let empty = pad([0, 12], [1, 2], &[], &mut padded).unwrap();
+        assert_eq!(
+            (empty.size, empty.bearing, empty.coverage),
+            ([0, 12], [1, 2], &[][..])
+        );
+        assert_eq!(
+            pad([2, 2], [0, 0], &[1, 2, 3], &mut padded),
+            Err(GlyphUnplaced::Malformed)
+        );
+        assert_eq!(
+            pad(
+                [u16::MAX, 1],
+                [0, 0],
+                &vec![0; usize::from(u16::MAX)],
+                &mut padded
+            ),
+            Err(GlyphUnplaced::TooLarge)
+        );
+        assert_eq!(
+            pad([1, 1], [i16::MIN, 0], &[7], &mut padded),
+            Err(GlyphUnplaced::TooLarge),
+            "a bearing past i16"
+        );
+    }
+}

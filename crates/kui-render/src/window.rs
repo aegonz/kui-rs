@@ -13,7 +13,9 @@
 //! another target or size, a `render_full` frame (its `before` may draw
 //! into the target) or a per-run one in between, a loss or an early
 //! return, a FULL or overflowed delta, a resync request, a palette write,
-//! a slot-table write (a glyph slot assigned or reset), a scale change,
+//! a slot-table write that changes pixels outside its delta's segments
+//! (an overwrite or a reset of a slot that showed a raster, a raster that
+//! lands after the apply that assigned its slot), a scale change,
 //! an encode-mode switch, a texture write while a drawn kind samples
 //! textures (none does yet), and any list of the damage past its
 //! reservation (`encode::damage`).
@@ -113,6 +115,12 @@ pub struct WindowConfig {
     /// a glyph run whose row maps by this scale and a translation draws its
     /// rasters texel for pixel.
     pub scale: f32,
+    /// The longest an apply that assigns glyph slots to rasters not in the
+    /// heap yet waits for the device's raster worker, once, at its end
+    /// (first use within r). What has not landed by then lands one frame
+    /// late ([`WindowRenderer::wants_glyph_landing`]). 0 never waits:
+    /// every new glyph is one frame late. No raster worker: no wait.
+    pub first_use_wait: std::time::Duration,
 }
 
 impl Default for WindowConfig {
@@ -124,7 +132,8 @@ impl Default for WindowConfig {
     /// staging regions; the retained blocks' budget is 54 MB, the whole
     /// retained space, inside the 64 MB per-window store budget. The free
     /// queue holds 2^18 frees per kind (4 MB of CPU memory each), as many
-    /// as the segment indices reserved. Scale 1.
+    /// as the segment indices reserved. Scale 1; a first-use wait of
+    /// 250 µs, half of r.
     fn default() -> Self {
         Self {
             max_quads: 1 << 20,
@@ -140,6 +149,7 @@ impl Default for WindowConfig {
             clear: wgpu::Color::TRANSPARENT,
             gpu_timing_frames: 0,
             scale: 1.0,
+            first_use_wait: std::time::Duration::from_micros(250),
         }
     }
 }
@@ -810,7 +820,7 @@ impl WindowRenderer {
                 config.max_runs,
             ),
             groups,
-            slots: SlotTable::new(),
+            slots: SlotTable::new(shared.atlas.keys()),
             #[cfg(any(feature = "testing", feature = "metrics"))]
             count_glyphs: false,
             globals: None,
@@ -841,6 +851,24 @@ impl WindowRenderer {
     /// positive is taken as 1.
     pub fn set_scale(&mut self, scale: f32) {
         self.config.scale = valid_scale(scale);
+    }
+
+    /// Whether glyph rasters this window's slots wait for landed since its
+    /// last apply: the next [`Self::apply`], even of an empty delta, shows
+    /// them, and its [`Self::render`] draws them (a landing frame). No
+    /// slot waiting: a field read, no atomic.
+    pub fn wants_glyph_landing(&self) -> bool {
+        self.slots.wants_landing()
+    }
+
+    /// Call `waker` when glyph rasters this window's slots wait for land
+    /// after the apply that assigned them stopped waiting: once per wait
+    /// past a frame, from the raster worker's thread, outside every lock.
+    /// The window's owner asks for a frame there (kui-app: a Paint wake),
+    /// whose apply lands them. False when the window has a waker already
+    /// (it keeps that one).
+    pub fn set_glyph_waker(&mut self, waker: impl Fn() + Send + Sync + 'static) -> bool {
+        self.slots.set_waker(Box::new(waker))
     }
 
     /// Count the glyph records each apply carries that draw nothing for
@@ -903,6 +931,8 @@ impl WindowRenderer {
             return report;
         }
         let (rebuild, slot_writes) = self.apply_slots(delta, full);
+        // Each waiting slot may land at the apply's end.
+        let slot_bound = u64::from(slot_writes + self.slots.pending());
         let Self {
             shared,
             uploader,
@@ -925,7 +955,7 @@ impl WindowRenderer {
         let bound = u64::from(delta.arena().len())
             + rows.write_bound(delta, full)
             + palette
-            + u64::from(slot_writes) * size_of::<kui_records::SlotEntry>() as u64
+            + slot_bound * size_of::<kui_records::SlotEntry>() as u64
             + store.transient_bound();
         // Noted only: the first staged batch takes it.
         uploader.reserve(bound);
@@ -1011,7 +1041,7 @@ impl WindowRenderer {
             self.slots
                 .count_records(delta, scale, |row| rows.resolved(row).copied());
         }
-        report.slot_bytes = self.write_slots(slot_writes);
+        report.slot_bytes = self.write_slots();
         if self.uploader.take_resync() {
             report.resync_requested = self.store.resync.request();
             self.whole_next = true;
@@ -1025,25 +1055,38 @@ impl WindowRenderer {
     /// Whether this FULL delta rebuilds lost slab contents (the loss took
     /// the slot table, so the apply writes it whole), and the entries to
     /// write. A FULL delta drops everything, and a palette write may change
-    /// any run's colour, as a slot-table write may change any glyph run's
-    /// pixels: each damages the whole picture.
+    /// any run's colour: each damages the whole picture, as does a slot
+    /// write that changes pixels outside the delta's segments
+    /// ([`SlotTable::take_whole`], also read after the collect). A key
+    /// queued for the raster worker notifies it, after the lock.
     fn apply_slots(&mut self, delta: &FrameDelta, full: bool) -> (bool, u32) {
         let rebuild = full && self.store.resync.is_lost();
         if rebuild {
             self.slots.lose();
         }
-        let writes = self.slots.apply(delta, self.shared.atlas.keys());
-        self.whole_next |= full || !delta.palette_writes().is_empty() || writes > 0;
+        let atlas = &self.shared.atlas;
+        let (writes, queued) = self.slots.apply(delta, atlas.keys());
+        if queued {
+            atlas.work().notify_one();
+        }
+        self.whole_next |= full || !delta.palette_writes().is_empty() || self.slots.take_whole();
         (rebuild, writes)
     }
 
-    /// [`Self::apply`]'s slot step, after its other uploads: the `writes`
-    /// entries [`Self::apply_slots`] changed, into the slot table. The
-    /// bytes written.
-    fn write_slots(&mut self, writes: u32) -> u64 {
-        if writes == 0 {
+    /// [`Self::apply`]'s slot step, after its other uploads. First use
+    /// within r: the rasters this apply's new glyphs need had the uploads'
+    /// time to land, and what still waits is waited for once
+    /// ([`SlotTable::collect`]). Then the entries [`Self::apply_slots`] and
+    /// the collect changed go into the slot table. The bytes written.
+    fn write_slots(&mut self) -> u64 {
+        if self
+            .slots
+            .collect(self.shared.atlas.keys(), self.config.first_use_wait)
+            == 0
+        {
             return 0;
         }
+        self.whole_next |= self.slots.take_whole();
         let Self {
             shared,
             uploader,

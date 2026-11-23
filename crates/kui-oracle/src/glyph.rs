@@ -5,11 +5,13 @@
 //! rasterizer to judge here, only the placement, the texel each pixel
 //! reads, the filter of a transformed row, the tint and the blend. Under a
 //! row whose linear part is the scale times the identity, each pixel reads
-//! the one texel its centre lies on, from the snapped (with SNAP) device
-//! origin plus the bearing. Under any other row the raster maps through the
-//! part over the scale, and each pixel whose centre maps back inside the
-//! raster's box reads four texels bilinearly, those past the raster reading
-//! 0. Row clips are not applied.
+//! the one texel its centre lies on, from the glyph's whole device pixel
+//! (on each axis the pixel its raster key's subpixel bin was taken from,
+//! `whole_pixel`; with SNAP the nearest pixel edge) plus the bearing.
+//! Under any other row the raster maps through the part over the scale,
+//! and each pixel whose centre maps back inside the raster's box reads four
+//! texels bilinearly, those past the raster reading 0. Row clips are not
+//! applied.
 
 use kui_records::{GlyphRec, Record, RowResolved, flags};
 
@@ -48,6 +50,22 @@ const SCALE_EPSILON: f32 = 1.0e-5;
 /// The largest a transformed part's terms and its inverse's may be: the
 /// shader's `GLYPH_FINITE`.
 const FINITE: f32 = 1.0e18;
+
+/// The whole pixel a coordinate's subpixel bin was taken from: kui-types'
+/// `subpixel_split` (cosmic-text's `SubpixelBin::new`) and the shader's
+/// `glyph_whole`, step for step. `v` rounds to the nearest quarter, ties
+/// away from zero (a fraction of 7/8 and above carries into the next
+/// pixel; -0.125 is bin 3 of pixel -1), and the quarters floor by four.
+/// Every step is exact.
+fn whole_pixel(v: f32) -> f32 {
+    let quarters = v.abs() * 4.0;
+    let floor = quarters.floor();
+    let mut q = floor as i32 + i32::from(quarters - floor >= 0.5);
+    if v < 0.0 {
+        q = -q;
+    }
+    (q >> 2) as f32
+}
 
 /// A slot's raster, read texel by texel.
 struct Texels<'a> {
@@ -117,9 +135,11 @@ pub(crate) fn coverage(
         && ey[0].abs() <= tolerance
         && (ey[1] - scale).abs() <= tolerance;
     if normal {
-        if glyph.flags() & flags::SNAP != 0 {
-            origin = origin.map(|v| (v + 0.5).floor());
-        }
+        origin = if glyph.flags() & flags::SNAP != 0 {
+            origin.map(|v| (v + 0.5).floor())
+        } else {
+            origin.map(whole_pixel)
+        };
         let corner = [origin[0] + bearing[0], origin[1] + bearing[1]];
         let pixels = PixelRect::touched_by([
             corner[0],
@@ -211,4 +231,38 @@ fn transformed(
 /// The record's row index.
 pub(crate) fn row(glyph: &GlyphRec) -> u32 {
     Record::row(glyph)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::whole_pixel;
+
+    /// kui-types' `subpixel_split` table, its whole pixels: each quarter's
+    /// middle is its edge, ties go away from zero, and a hair either side
+    /// of an edge stays on its side.
+    #[test]
+    fn the_whole_pixel_is_the_one_the_subpixel_bin_was_taken_from() {
+        let cases = [
+            (0.0, 0.0),
+            (-0.0, 0.0),
+            (0.124, 0.0),
+            (0.125, 0.0),
+            (0.874, 0.0),
+            (0.875, 1.0),
+            (1.3, 1.0),
+            (-0.124, 0.0),
+            (-0.125, -1.0),
+            (-0.375, -1.0),
+            (-0.875, -1.0),
+            (-1.3, -2.0),
+            (-47.125, -48.0),
+            (0.875_f32.next_down(), 0.0),
+            ((-0.125_f32).next_up(), 0.0),
+            ((-0.875_f32).next_up(), -1.0),
+            (1_048_576.0 + 0.875, 1_048_577.0),
+        ];
+        for (v, want) in cases {
+            assert_eq!(whole_pixel(v), want, "{v}");
+        }
+    }
 }

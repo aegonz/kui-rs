@@ -79,7 +79,7 @@ impl LockWaits {
     /// How many length buckets there are.
     pub const BUCKETS: usize = 16;
 
-    fn record(&mut self, wait: Duration) {
+    pub(crate) fn record(&mut self, wait: Duration) {
         let ns = u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX);
         self.waited += 1;
         self.wait_ns = self.wait_ns.saturating_add(ns);
@@ -275,7 +275,7 @@ pub struct DeviceShared {
     info: wgpu::AdapterInfo,
     route: UploadRoute,
     timestamp_period: Option<f32>,
-    lost: Arc<AtomicBool>,
+    pub(crate) lost: Arc<AtomicBool>,
     maintain: Mutex<()>,
     pub(crate) kinds: Kinds,
     pub(crate) composite: composite::Pipelines,
@@ -524,19 +524,23 @@ impl DeviceShared {
 
     /// Put `raster`, the coverage of the glyph `key` names, in the glyph
     /// heap, from any thread: a test's and the bench's stand-in for the
-    /// raster worker. A key that has an entry already is not written again
-    /// (`Ok`, or the entry's error when it was never placed); a second
-    /// thread filling the same key waits for the first. On a lost device
-    /// nothing is written ([`atlas::GlyphUnplaced::Lost`]). When this
-    /// returns `Ok` the raster is resident: a slot assigned to `key` from
-    /// then on shows it; a slot assigned before waits, at generation 0,
-    /// until it is assigned again.
+    /// raster worker, written as the worker writes (with no texel border
+    /// added). A key that is resident or unplaced already is not written
+    /// again (`Ok`, or the entry's error); a queued key (a window's first
+    /// use, or prewarm) is the one written; a second thread filling the
+    /// same key waits for the first. On a lost device nothing is written
+    /// ([`atlas::GlyphUnplaced::Lost`]). When this returns `Ok` the raster
+    /// is resident: a slot assigned to `key` from then on shows it, and a
+    /// slot that waited for it lands at its window's next apply (the
+    /// window's waker is called first, when it registered).
     #[cfg(feature = "testing")]
     pub fn fill_glyph(
         &self,
         key: kui_records::GlyphKeyBits,
         raster: &atlas::GlyphRaster<'_>,
     ) -> Result<(), atlas::GlyphUnplaced> {
-        self.atlas.fill(&self.queue, &self.lost, key, raster)
+        let placed = self.atlas.fill(&self.queue, &self.lost, key, raster);
+        self.atlas.wake_owed(&mut Vec::new());
+        placed
     }
 }

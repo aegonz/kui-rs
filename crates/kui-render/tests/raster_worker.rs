@@ -1,0 +1,461 @@
+//! The raster worker, each test on a device of its own with a gated fake
+//! source: a first use lands within the apply that assigned it; what the
+//! wait leaves lands one frame late, the window's waker called once;
+//! prewarm runs behind first uses; terminal failures draw nothing and are
+//! counted by reason, and the worker outlives a source that panics; every
+//! raster gains an empty texel on each side; a stopped worker returns and
+//! no window waits for it. Needs the Metal adapter; never skipped.
+
+mod common;
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use kui_records::{
+    DeltaFlags, FrameDelta, GlyphKeyBits, GlyphRec, Layer, Paint, RowIndex, SegmentHeader,
+    SegmentId, SlotRef,
+};
+use kui_render::{
+    DeviceOptions, DeviceShared, Outcome, Raster, RasterOut, RasterSource, RasterStop,
+    RetainedTarget, WindowConfig, WindowRenderer,
+};
+use kui_types::Color;
+
+/// What the fake source makes of a key, by its first word.
+const COVERAGE: u32 = 0;
+const EMPTY: u32 = 1;
+const COLOR: u32 = 2;
+const UNKNOWN: u32 = 3;
+const PANICS: u32 = 4;
+const MALFORMED: u32 = 5;
+const HUGE: u32 = 6;
+
+/// The fake source's coverage raster: 4 × 5 texels of 255, its top-left
+/// 5 pixels above the glyph's whole pixel.
+const SIZE: [u16; 2] = [4, 5];
+const BEARING: [i16; 2] = [0, -5];
+
+fn key(kind: u32, n: u32) -> GlyphKeyBits {
+    GlyphKeyBits::from_words([kind, n, 0x7273_7472, 0])
+}
+
+/// Holds the worker inside its source while closed.
+#[derive(Default)]
+struct Gate {
+    /// Open, and how many rasters it holds.
+    state: Mutex<(bool, u32)>,
+    changed: Condvar,
+}
+
+impl Gate {
+    fn set(&self, open: bool) {
+        self.state.lock().unwrap().0 = open;
+        self.changed.notify_all();
+    }
+
+    fn pass(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.1 += 1;
+        while !state.0 {
+            state = self.changed.wait(state).unwrap();
+        }
+        state.1 -= 1;
+    }
+
+    fn held(&self) -> u32 {
+        self.state.lock().unwrap().1
+    }
+}
+
+/// Rasters by the key's kind, once its gate is open, and logs each key.
+struct Fake {
+    gate: Arc<Gate>,
+    log: Arc<Mutex<Vec<GlyphKeyBits>>>,
+}
+
+impl RasterSource for Fake {
+    fn rasterize(&mut self, key: GlyphKeyBits, out: &mut RasterOut) -> Raster {
+        self.gate.pass();
+        self.log.lock().unwrap().push(key);
+        let coverage = |out: &mut RasterOut, [w, h]: [u16; 2]| {
+            out.coverage.resize(usize::from(w) * usize::from(h), 255);
+        };
+        match key.words()[0] {
+            COVERAGE => {
+                coverage(out, SIZE);
+                Raster::Coverage {
+                    size: SIZE,
+                    bearing: BEARING,
+                }
+            }
+            EMPTY => Raster::Empty,
+            COLOR => Raster::Color,
+            UNKNOWN => Raster::UnknownFace,
+            PANICS => panic!("the fake source fails on purpose"),
+            MALFORMED => {
+                coverage(out, [3, 3]);
+                Raster::Coverage {
+                    size: SIZE,
+                    bearing: BEARING,
+                }
+            }
+            HUGE => {
+                coverage(out, [40, 40]);
+                Raster::Coverage {
+                    size: [40, 40],
+                    bearing: [0, -40],
+                }
+            }
+            kind => unreachable!("kind {kind}"),
+        }
+    }
+}
+
+/// A device with its worker running on a thread of its own, behind a gate
+/// that starts `open`.
+struct Rig {
+    shared: Arc<DeviceShared>,
+    gate: Arc<Gate>,
+    log: Arc<Mutex<Vec<GlyphKeyBits>>>,
+    stop: RasterStop,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Rig {
+    fn new(options: &DeviceOptions, open: bool) -> Self {
+        let shared = common::device(options);
+        let worker = shared.raster_worker().expect("the device's first worker");
+        assert!(shared.raster_worker().is_none(), "one worker a device");
+        let gate = Arc::new(Gate::default());
+        gate.set(open);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let stop = worker.stopper();
+        let source = Fake {
+            gate: Arc::clone(&gate),
+            log: Arc::clone(&log),
+        };
+        let thread = std::thread::Builder::new()
+            .name("kui-raster".into())
+            .spawn(move || worker.run(source))
+            .expect("the worker's thread");
+        Self {
+            shared,
+            gate,
+            log,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn window(&self, first_use_wait: Duration) -> WindowRenderer {
+        WindowRenderer::new(
+            &self.shared,
+            WindowConfig {
+                first_use_wait,
+                ..common::small_config()
+            },
+        )
+    }
+
+    /// Stop the worker and wait for its thread.
+    fn stop(&mut self) {
+        self.gate.set(true);
+        self.stop.stop();
+        if let Some(thread) = self.thread.take() {
+            thread.join().expect("the worker returns");
+        }
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn header(index: usize) -> SegmentHeader {
+    SegmentHeader {
+        id: SegmentId::new(index as u32, 0).expect("small index"),
+        layer: Layer::Base,
+        root_row: RowIndex::ZERO,
+        order_key: index as u64,
+        clip_group: 0,
+    }
+}
+
+/// A delta drawing each glyph of `glyphs` (its slot's index, its key, its
+/// whole origin) white, as a segment of its own at the slot's index, and
+/// assigning its slot at generation 1; FULL with the root row when `full`.
+fn draw(glyphs: &[(u32, GlyphKeyBits, [f32; 2])], full: bool) -> FrameDelta {
+    let mut delta = FrameDelta::new();
+    if full {
+        delta.flags.insert(DeltaFlags::FULL);
+        delta.write_row(common::root_prop(), common::root_row(1.0, 0.0, 0.0));
+    }
+    let white = Paint::Literal(Color::rgb(255, 255, 255));
+    for &(index, key, origin) in glyphs {
+        let slot = SlotRef::new(index, 1).expect("small index");
+        let [x, y] = origin;
+        let mut segment = delta.begin_segment(header(index as usize));
+        segment
+            .push_with_bounds(
+                &[GlyphRec::new(origin, slot, white, RowIndex::ZERO)],
+                [x - 2.0, y - 8.0, x + 8.0, y + 2.0],
+                1.0,
+            )
+            .expect("one row");
+        segment.finish();
+        delta.assign_slot(slot, key).expect("a glyph slot");
+    }
+    delta
+}
+
+/// The lit pixels of `pixels` (`width` wide) in `x0..x1` × `y0..y1`.
+fn lit(pixels: &[u8], width: usize, [x0, y0, x1, y1]: [usize; 4]) -> Vec<(usize, usize)> {
+    (y0..y1)
+        .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+        .filter(|&(x, y)| pixels[(y * width + x) * 4 + 3] > 0)
+        .collect()
+}
+
+/// The pixels the fake raster covers drawn at whole `origin`.
+fn covered([x, y]: [usize; 2]) -> Vec<(usize, usize)> {
+    (y - 5..y)
+        .flat_map(|py| (x..x + 4).map(move |px| (px, py)))
+        .collect()
+}
+
+/// Wait up to 10 s for `done`.
+fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn a_first_use_lands_within_the_apply_that_assigned_it() {
+    let mut rig = Rig::new(&DeviceOptions::default(), true);
+    // A wait far past the worker's raster: it ends when the raster lands.
+    let mut window = rig.window(Duration::from_secs(5));
+    let target = RetainedTarget::new(&rig.shared, 48, 32);
+    let applied = window.apply(&draw(&[(0, key(COVERAGE, 0), [10.0, 20.0])], true));
+    assert_eq!(applied.slot_bytes, 16, "it landed in this apply");
+    assert_eq!(window.render(&target).outcome, Outcome::Full);
+    // The worker may be done before the apply's end: then nothing is
+    // waited for.
+    let glyphs = window.counters().glyphs;
+    assert_eq!(
+        (
+            glyphs.requested,
+            glyphs.timed_out,
+            glyphs.overflow,
+            glyphs.landed,
+            glyphs.pending
+        ),
+        (1, 0, 0, 1, 0),
+        "{glyphs:?}"
+    );
+    assert!(glyphs.waited <= 1, "{glyphs:?}");
+    let pixels = target.read_pixels(&rig.shared);
+    assert_eq!(
+        lit(&pixels, 48, [0, 0, 48, 32]),
+        covered([10, 20]),
+        "the raster, texel for pixel; its border draws nothing"
+    );
+    // The raster gained a texel on each side: 6 × 7 bytes.
+    let stats = rig.shared.glyph_atlas_stats();
+    assert_eq!(
+        (
+            stats.first_use,
+            stats.rastered,
+            stats.rasters,
+            stats.raster_bytes
+        ),
+        (1, 1, 1, 42),
+        "{stats:?}"
+    );
+    assert!(window.set_glyph_waker(|| {}));
+    assert!(!window.set_glyph_waker(|| {}), "one waker a window");
+    // A new glyph whose raster lands within its apply damages its run
+    // alone.
+    let applied = window.apply(&draw(&[(1, key(COVERAGE, 1), [30.0, 20.0])], false));
+    assert_eq!(applied.slot_bytes, 16);
+    assert!(
+        matches!(window.render(&target).outcome, Outcome::Damaged(_)),
+        "a landing within the apply"
+    );
+    let pixels = target.read_pixels(&rig.shared);
+    assert_eq!(lit(&pixels, 48, [24, 0, 48, 32]), covered([30, 20]));
+    // A stopped worker returns, and no window waits for its first uses.
+    rig.stop();
+    let waited = window.counters().glyphs.waited;
+    let start = Instant::now();
+    window.apply(&draw(&[(2, key(COVERAGE, 2), [10.0, 30.0])], false));
+    assert!(start.elapsed() < Duration::from_secs(1), "no wait");
+    let glyphs = window.counters().glyphs;
+    assert_eq!((glyphs.waited, glyphs.pending), (waited, 1), "{glyphs:?}");
+    assert_eq!(rig.shared.glyph_atlas_stats().queued, 1, "it stays queued");
+}
+
+#[test]
+fn what_the_wait_leaves_lands_one_frame_late_and_wakes_the_window_once() {
+    let rig = Rig::new(&DeviceOptions::default(), false);
+    let mut window = rig.window(Duration::from_millis(2));
+    let woken = Arc::new(AtomicU32::new(0));
+    let count = Arc::clone(&woken);
+    assert!(window.set_glyph_waker(move || {
+        count.fetch_add(1, Ordering::Relaxed);
+    }));
+    let target = RetainedTarget::new(&rig.shared, 64, 32);
+    let glyphs: Vec<_> = (0..3)
+        .map(|n| (n, key(COVERAGE, n), [4.0 + 20.0 * n as f32, 20.0]))
+        .collect();
+    // The worker is held: the wait times out, and every slot overflows.
+    let applied = window.apply(&draw(&glyphs, true));
+    assert_eq!(applied.slot_bytes, 0);
+    window.render(&target);
+    let counted = window.counters().glyphs;
+    assert_eq!(
+        (
+            counted.waited,
+            counted.timed_out,
+            counted.overflow,
+            counted.pending
+        ),
+        (1, 1, 3, 3),
+        "{counted:?}"
+    );
+    assert!(!window.wants_glyph_landing());
+    assert!(lit(&target.read_pixels(&rig.shared), 64, [0, 0, 64, 32]).is_empty());
+    rig.gate.set(true);
+    eventually("the waker is called", || woken.load(Ordering::Relaxed) > 0);
+    eventually("every raster is done", || {
+        rig.shared.glyph_atlas_stats().resident == 3
+    });
+    assert!(window.wants_glyph_landing());
+    // The landing frame: an empty delta shows all three, whole.
+    let applied = window.apply(&FrameDelta::new());
+    assert_eq!(applied.slot_bytes, 48);
+    assert_eq!(window.render(&target).outcome, Outcome::Full);
+    let pixels = target.read_pixels(&rig.shared);
+    let mut want: Vec<_> = (0..3).flat_map(|n| covered([4 + 20 * n, 20])).collect();
+    want.sort_unstable();
+    let mut drawn = lit(&pixels, 64, [0, 0, 64, 32]);
+    drawn.sort_unstable();
+    assert_eq!(drawn, want);
+    let counted = window.counters().glyphs;
+    assert_eq!(
+        (counted.landed, counted.late_frames, counted.pending),
+        (3, [3, 0, 0, 0, 0, 0], 0),
+        "{counted:?}"
+    );
+    assert!(!window.wants_glyph_landing());
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(woken.load(Ordering::Relaxed), 1, "one call a registration");
+}
+
+#[test]
+fn prewarm_runs_behind_first_uses_and_a_wanted_key_jumps_it() {
+    // The worker is held before its first raster, with every key queued:
+    // the window's two (a new key, and one prewarm queued last) come
+    // first, then prewarm's in its order.
+    let rig = Rig::new(&DeviceOptions::default(), false);
+    let mut window = rig.window(Duration::ZERO);
+    let warm: Vec<GlyphKeyBits> = (0..40).map(|n| key(COVERAGE, 100 + n)).collect();
+    // The worker takes the first key prewarm queues and waits at the gate
+    // with it; the rest wait in the queues.
+    assert_eq!(rig.shared.prewarm_glyphs([warm[0]]), 1);
+    eventually("the worker holds the first key", || rig.gate.held() == 1);
+    assert_eq!(rig.shared.prewarm_glyphs(warm[1..].iter().copied()), 39);
+    assert_eq!(
+        rig.shared.prewarm_glyphs(warm.iter().copied()),
+        0,
+        "a key with an entry is left"
+    );
+    let first = key(COVERAGE, 7);
+    window.apply(&draw(
+        &[(0, first, [4.0, 20.0]), (1, warm[39], [24.0, 20.0])],
+        true,
+    ));
+    let glyphs = window.counters().glyphs;
+    assert_eq!(
+        (glyphs.requested, glyphs.waited, glyphs.pending),
+        (2, 0, 2),
+        "no wait: {glyphs:?}"
+    );
+    rig.gate.set(true);
+    eventually("every raster is done", || {
+        rig.shared.glyph_atlas_stats().resident == 41
+    });
+    let log = rig.log.lock().unwrap().clone();
+    let mut want = vec![warm[0], first, warm[39]];
+    want.extend_from_slice(&warm[1..39]);
+    assert_eq!(log, want);
+    let stats = rig.shared.glyph_atlas_stats();
+    assert_eq!(
+        (
+            stats.prewarmed,
+            stats.first_use,
+            stats.rastered,
+            stats.queued
+        ),
+        (40, 1, 41, 0),
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn terminal_failures_draw_nothing_and_are_counted_by_reason() {
+    let rig = Rig::new(
+        &DeviceOptions {
+            glyph_heap_bytes: 1024,
+            ..DeviceOptions::default()
+        },
+        true,
+    );
+    let mut window = rig.window(Duration::from_secs(5));
+    let target = RetainedTarget::new(&rig.shared, 160, 64);
+    let kinds = [EMPTY, COLOR, UNKNOWN, PANICS, MALFORMED, HUGE];
+    let glyphs: Vec<_> = kinds
+        .iter()
+        .enumerate()
+        .map(|(n, &kind)| (n as u32, key(kind, 0), [4.0 + 20.0 * n as f32, 50.0]))
+        .collect();
+    window.apply(&draw(&glyphs, true));
+    window.render(&target);
+    let counted = window.counters().glyphs;
+    assert_eq!(
+        (
+            counted.pending,
+            counted.landed,
+            counted.unplaced,
+            counted.timed_out
+        ),
+        (0, 1, 5, 0),
+        "the empty raster lands; the rest leave the wait: {counted:?}"
+    );
+    let stats = rig.shared.glyph_atlas_stats();
+    assert_eq!(
+        (
+            stats.color,
+            stats.unknown_face,
+            stats.raster_failed,
+            stats.malformed,
+            stats.too_large
+        ),
+        (1, 1, 1, 1, 1),
+        "{stats:?}"
+    );
+    assert_eq!((stats.resident, stats.heap_used), (1, 0), "{stats:?}");
+    assert!(lit(&target.read_pixels(&rig.shared), 160, [0, 0, 160, 64]).is_empty());
+    // The worker outlived the source's panic.
+    let applied = window.apply(&draw(&[(9, key(COVERAGE, 0), [10.0, 20.0])], false));
+    assert_eq!(applied.slot_bytes, 16);
+    window.render(&target);
+    let pixels = target.read_pixels(&rig.shared);
+    assert_eq!(lit(&pixels, 160, [0, 0, 160, 64]), covered([10, 20]));
+}

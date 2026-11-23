@@ -10,11 +10,18 @@
 // Two paths, chosen per record by its row's linear part:
 // - Normal: the part is the window's scale times the identity (to a part
 //   in 10^5), the row of a glyph laid out at the scale it was rasterized
-//   at. The glyph's device origin, snapped to the nearest pixel edge with
-//   SNAP, plus the raster's bearing gives the raster's top-left corner;
-//   the strip is the raster, w × h device pixels, and each pixel reads the
-//   one texel it lies on: floor(pixel centre − corner), from the flat
-//   corner, so clamping the strip to a clip moves no texel.
+//   at. The glyph's whole device pixel plus the raster's bearing gives the
+//   raster's top-left corner. The whole pixel is the one the raster key's
+//   subpixel bin was taken from, on each axis (glyph_whole: cosmic-text's
+//   rule, kui-types' `subpixel_split`; the quarter-pixel shift is in the
+//   raster), or with SNAP the nearest pixel edge. The
+//   corner is whole, so the strip is the raster, w × h device pixels, and
+//   each pixel reads the one texel it lies on: floor(pixel centre −
+//   corner), from the flat corner, so clamping the strip to a clip moves
+//   no texel. The origin is computed again here through the row, so an
+//   origin within a rounding error of a bin's far edge (k + 7/8) can fall
+//   to the other whole pixel than its key's; one at a bin's centre is 1/8
+//   from every edge.
 // - Transformed: any other part (a zoom, a turn). The raster maps through
 //   the part over the scale. Only the pixels whose centres map back inside
 //   the raster's box are drawn, so a glyph stays inside its run's
@@ -24,11 +31,10 @@
 //
 // The rasterizer snaps a strip's corners to its subpixel grid, which can
 // move an edge that lies a hair past a pixel centre back onto it, and so
-// drop a column or a row the raster's box holds. An unsnapped strip
-// (a normal one without SNAP, or a transformed one) therefore reaches
-// GLYPH_MARGIN past the raster's box across each edge; the texel test
-// (normal) and the box test (transformed) leave those pixels empty. A
-// snapped strip's corners are whole pixels, which the grid holds exactly.
+// drop a column or a row the raster's box holds. A transformed strip
+// therefore reaches GLYPH_MARGIN past the raster's box across each edge;
+// the box test leaves those pixels empty. A normal strip's corners are
+// whole pixels, which the grid holds exactly.
 //
 // Coverage is one byte a pixel, four to a heap word, low byte first; the
 // colour is the paint, linear and premultiplied, times the row's opacity,
@@ -42,8 +48,9 @@ const GLYPH_SCALE_EPSILON: f32 = 1.0e-5;
 // How far off a device axis an axis may be, relative to its length, and
 // still clamp to the clip.
 const GLYPH_AXIS_EPSILON: f32 = 1.0e-4;
-// How far an unsnapped strip reaches past the raster's box, device pixels:
-// past half the coarsest subpixel step a rasterizer may use (1/16).
+// How far a transformed strip reaches past the raster's box, device
+// pixels: past half the coarsest subpixel step a rasterizer may use
+// (1/16).
 const GLYPH_MARGIN: f32 = 0.125;
 // The largest a transformed part's terms and its inverse's may be; past
 // it the glyph draws nothing (a length's square stays finite).
@@ -72,6 +79,26 @@ fn glyph_nothing() -> GlyphOut {
 }
 
 // Whether a row's columns `ex` and `ey` are `scale` times the identity's.
+// The whole pixel a coordinate's subpixel bin was taken from: kui-types'
+// `subpixel_split`, step for step. It rounds to the nearest quarter, ties
+// away from zero, so a fraction of 7/8 and above carries into the next
+// pixel, and a negative coordinate mirrors it (-0.125 is bin 3 of pixel
+// -1), then floors the quarters by four. Every step is exact, so no
+// contraction of float steps changes it; floor(v + 1/8) rounds in its
+// addition and takes -0.125 to pixel 0.
+fn glyph_whole(v: f32) -> f32 {
+    let a = abs(v) * 4.0;
+    let f = floor(a);
+    var q = i32(f);
+    if a - f >= 0.5 {
+        q += 1;
+    }
+    if v < 0.0 {
+        q = -q;
+    }
+    return f32(q >> 2u);
+}
+
 fn glyph_on_scale(ex: vec2<f32>, ey: vec2<f32>, scale: vec2<f32>) -> bool {
     let tolerance = abs(scale) * GLYPH_SCALE_EPSILON;
     return abs(ex.x - scale.x) <= tolerance.x && abs(ex.y) <= tolerance.x
@@ -144,17 +171,17 @@ fn glyph_vertex(vertex: u32, record: u32) -> GlyphOut {
     var ext: vec2<f32>;
     var on_axes = true;
     if glyph_on_scale(ex, ey, scale) {
-        var margin = GLYPH_MARGIN;
         if (glyph.flags & FLAG_SNAP) != 0u {
             origin = kui_snap(origin);
-            margin = 0.0;
+        } else {
+            origin = vec2(glyph_whole(origin.x), glyph_whole(origin.y));
         }
         let corner = origin + bearing;
         out.corner = corner;
         out.raster = vec4(entry.location, w, h, GLYPH_NORMAL);
         ext = size * 0.5;
         centre = corner + ext;
-        p = corner - vec2(margin) + unit * (size + vec2(2.0 * margin));
+        p = corner + unit * size;
     } else {
         // Device pixels per texel along each texel axis.
         let mx = ex / scale.x;
