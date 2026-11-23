@@ -631,13 +631,8 @@ impl Kids<'_> {
         tree.dirty_all(node, LaneBits::from_bits(mask));
         // Once one rebind set the flag, the rest of the frame's skip the
         // lookup.
-        if !tree.cursor_rebound
-            && tree
-                .table
-                .node(node)
-                .is_some_and(|node| node.flags().contains(NodeFlags::CURSOR))
-        {
-            tree.cursor_rebound = true;
+        if !tree.cursor_rebound {
+            note_cursor_rebind(tree, node);
         }
         Ok(())
     }
@@ -706,6 +701,19 @@ impl<B, P> Bound<B, P> {
     fn enter<L: Lane>(&self) {
         self.mask.set(self.mask.get() & !(1 << L::BIT));
     }
+}
+
+/// After an unequal rebind: when `node` has `CURSOR`, the next hover re-test
+/// asks for the cursor again ([`Tree`]'s `cursor_rebound`). Out of line and
+/// not generic, so each `rebind` stays small enough to inline into the
+/// reconcile loop: inlined, this lookup cost every child about 25
+/// instructions a frame, equal ones too (`core/reconcile_10k_equal`).
+#[inline(never)]
+fn note_cursor_rebind(tree: &mut Tree, node: NodeId) {
+    tree.cursor_rebound = tree
+        .table
+        .node(node)
+        .is_some_and(|node| node.flags().contains(NodeFlags::CURSOR));
 }
 
 impl<B: Body, P: PartialEq + Send + 'static> Body for Bound<B, P> {
