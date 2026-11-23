@@ -76,7 +76,7 @@
 //! Command held, or whose text holds a control character, carries none.
 //! Option types on macOS, so a press with Option keeps its text. The text
 //! is winit's own [`KeyText`], taken without a copy: a press allocates
-//! nothing.
+//! nothing (the one text built here, Space's below, is stored inline).
 //!
 //! A dead key types nothing. On a US layout Option-e starts an accent:
 //! AppKit gives the press no characters, but winit still fills its text from
@@ -85,11 +85,18 @@
 //! `text_with_all_modifiers`, which is AppKit's characters, has some
 //! (`composed`). The next character key's text is then AppKit's: the
 //! composed "é", or the accent and the key ("´q") when they do not compose.
-//! Space after a dead key still types a space, not the accent, since winit
-//! gives Space its own text. The text itself stays winit's: AppKit's
-//! characters for an arrow, Home, End or Fn-Delete are function-key code
-//! points (U+F700 to U+F8FF), which would type, while winit gives those
-//! keys no text.
+//! The text otherwise stays winit's: AppKit's characters for an arrow, Home,
+//! End or Fn-Delete are function-key code points (U+F700 to U+F8FF), which
+//! would type, while winit gives those keys no text. Space is the one
+//! exception: winit gives it " " whatever AppKit says, so when AppKit's
+//! characters differ from that, they are the text. A dead key then Space
+//! types the accent alone (on US International, ' then Space types an
+//! apostrophe), and Option-Space types a no-break space, as in AppKit's own
+//! text fields. Space is the only named key whose text can type (Return's,
+//! Tab's, Backspace's and Escape's are control characters), so the
+//! function-key code points cannot reach the text. Once a text field takes
+//! its input through the input method, this path serves only the widgets
+//! with the input method off.
 //!
 //! On X11 and Windows, winit sends synthetic key presses for the keys held
 //! when a window gains focus, and synthetic releases for those held when it
@@ -97,6 +104,8 @@
 //! window; the releases are kept. On macOS winit sends neither: keys held at
 //! a focus loss get no release. The core sees `WindowFocusLost`, preceded,
 //! when a modifier was held, by a `ModifiersChanged` with nothing held.
+
+use std::borrow::Cow;
 
 use winit::event::{ElementState, KeyEvent, MouseScrollDelta, TouchPhase, WindowEvent};
 
@@ -278,8 +287,8 @@ impl InputTranslator {
                 ..
             } => {
                 // No test reaches this arm: winit's `KeyEvent` has private
-                // fields. The `key` helper and `delivers_key` it calls are
-                // tested; the arm itself is checked by reading.
+                // fields. The `key`, `delivers_key` and `composed` helpers it
+                // calls are tested; the arm itself is checked by reading.
                 let pressed = *state == ElementState::Pressed;
                 // A dropped synthetic press is not stamped, so the clock's
                 // counts see only input that reaches the window.
@@ -294,14 +303,14 @@ impl InputTranslator {
                 #[cfg(not(target_os = "macos"))]
                 let text = {
                     let _ = event;
-                    text.as_ref()
+                    text.as_ref().map(Cow::Borrowed)
                 };
                 Some(self.key(
                     Key::from(logical_key.clone()),
                     PhysicalKey::from(*physical_key),
                     pressed,
                     *repeat,
-                    text,
+                    text.as_deref(),
                     clock.stamp(OsInputKind::Key),
                 ))
             }
@@ -658,12 +667,22 @@ const fn delivers_key(pressed: bool, is_synthetic: bool) -> bool {
 
 /// A press's text on macOS (module doc): winit's `text`, unless AppKit gave
 /// the press no characters (`all_modifiers`, winit's
-/// `text_with_all_modifiers`, is None), which is a dead key. It never takes
-/// `all_modifiers` as the text: that holds function-key code points for the
-/// arrows and the other named keys.
+/// `text_with_all_modifiers`, is None), which is a dead key. It takes
+/// `all_modifiers` as the text only for Space, when they differ from its
+/// " ": for the arrows and the other named keys they hold function-key code
+/// points.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn composed<'a>(text: Option<&'a KeyText>, all_modifiers: Option<&str>) -> Option<&'a KeyText> {
-    text.filter(|_| all_modifiers.is_some())
+fn composed<'a>(
+    text: Option<&'a KeyText>,
+    all_modifiers: Option<&str>,
+) -> Option<Cow<'a, KeyText>> {
+    let characters = all_modifiers?;
+    let text = text?;
+    Some(if text.as_str() == " " && characters != " " {
+        Cow::Owned(KeyText::new(characters))
+    } else {
+        Cow::Borrowed(text)
+    })
 }
 
 /// Whether a press's winit text is text it typed (module doc): not with
@@ -904,30 +923,80 @@ mod tests {
 
     /// A dead key types nothing: AppKit gives Option-e no characters (winit's
     /// `text_with_all_modifiers` is None), so winit's "e" is dropped, and the
-    /// next press keeps its composed "é". A plain key keeps its text, and
-    /// so does Option-Space, whose characters (U+00A0) differ from its text:
-    /// the gate is their presence, not their equality. An arrow and
-    /// Fn-Delete, whose characters are function-key code points, get none:
-    /// winit gave them no text, and AppKit's is never taken.
+    /// next press keeps its composed "é". A plain key keeps its text, and so
+    /// does Control-a, whose characters (U+0001) differ from its text: the
+    /// gate is their presence, not their equality (`typed` drops it later).
+    /// An arrow and Fn-Delete, whose characters are function-key code
+    /// points, get none: winit gave them no text, and AppKit's is not taken.
     #[test]
     fn a_dead_key_types_nothing() {
+        fn kept<'a>(text: &'a KeyText, characters: &str) -> Option<Cow<'a, KeyText>> {
+            composed(Some(text), Some(characters))
+        }
         let e = KeyText::new("e");
+        let a = KeyText::new("a");
         let accented = KeyText::new("é");
         assert_eq!(composed(Some(&e), None), None, "Option-e, a dead key");
-        assert_eq!(
-            composed(Some(&accented), Some("é")),
-            Some(&accented),
-            "then e"
-        );
-        assert_eq!(composed(Some(&e), Some("e")), Some(&e), "a plain e");
-        let space = KeyText::new(" ");
-        assert_eq!(
-            composed(Some(&space), Some("\u{a0}")),
-            Some(&space),
-            "Option-Space"
-        );
+        assert_eq!(kept(&accented, "é").as_deref(), Some(&accented), "then e");
+        assert_eq!(kept(&e, "e").as_deref(), Some(&e), "a plain e");
+        assert_eq!(kept(&a, "\u{1}").as_deref(), Some(&a), "Control-a");
+        assert_eq!(composed(None, None), None, "a dead key with no modifier");
         for (key, characters) in [("an arrow", "\u{F702}"), ("Fn-Delete", "\u{F728}")] {
             assert_eq!(composed(None, Some(characters)), None, "{key}");
+        }
+    }
+
+    /// Space types AppKit's characters when they differ from winit's " ",
+    /// whatever they are: a dead key then Space types the dead key's
+    /// character alone (an apostrophe on US International, the accent on
+    /// US), and Option-Space a no-break space. A plain Space types " ", and
+    /// Control-Space types nothing, as `typed` drops it.
+    #[test]
+    fn space_types_appkits_characters() {
+        let typed_space = |characters: &str, modifiers: ModifiersState| {
+            let mut translator = InputTranslator::new(1.0);
+            translator.modifiers_changed(modifiers.into(), EventTimestamp::now());
+            let space = KeyText::new(" ");
+            let text = composed(Some(&space), Some(characters));
+            match translator.key(
+                Key::from(winit::keyboard::Key::Named(WinitNamed::Space)),
+                PhysicalKey::Code(KeyCode::Space),
+                true,
+                false,
+                text.as_deref(),
+                EventTimestamp::now(),
+            ) {
+                InputEvent::Keyboard {
+                    event: KeyboardEvent::Pressed { text, .. },
+                    ..
+                } => text,
+                other => panic!("a key press, not {other:?}"),
+            }
+        };
+        let none = ModifiersState::empty();
+        for characters in ["'", "\u{b4}", "~", "\u{2c6}"] {
+            assert_eq!(
+                typed_space(characters, none).as_deref(),
+                Some(characters),
+                "a dead key then Space"
+            );
+        }
+        assert_eq!(
+            typed_space("\u{a0}", ModifiersState::ALT).as_deref(),
+            Some("\u{a0}"),
+            "Option-Space"
+        );
+        assert_eq!(
+            typed_space(" ", none).as_deref(),
+            Some(" "),
+            "a plain Space"
+        );
+        for characters in [" ", "\0"] {
+            assert_eq!(
+                typed_space(characters, ModifiersState::CONTROL),
+                None,
+                "Control-Space"
+            );
         }
     }
 
