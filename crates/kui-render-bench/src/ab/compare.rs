@@ -7,7 +7,7 @@
 //! median ratio minus one, and the spread is the range of the ratios across
 //! rounds. Nothing is stored between comparisons.
 //!
-//! A gating workload fails on any of four rules (`Limits`):
+//! A gating workload fails on any of four rules (`Limits`, [`Rule`]):
 //! - instructions: the change is above the limit;
 //! - off-thread work: head's process count minus its frame-thread count
 //!   grew, per frame, by more than the limit times base's frame-thread
@@ -16,10 +16,38 @@
 //!   absolute number (the counts repeat exactly);
 //! - bytes: head allocates more bytes per frame than base by more than an
 //!   absolute number.
+//!
+//! The renderer's rows (`render/`, [`judged_by_floor`]) are read two more
+//! ways (F-192 Parts B and C; docs/perf/v2-ab-check.md, "The floor"):
+//! - their instruction rule also reads the floor: each side's lowest
+//!   frame-thread instructions per frame over the rounds. Noise on a loaded
+//!   machine only adds instructions, so the lowest reading is the one
+//!   nearest the work, and head's floor over base's, minus one, is the floor
+//!   change. A floor is trusted only when the side's two lowest readings
+//!   agree within `Limits::replicate`. Which test the rule applies depends
+//!   on the comparison ([`Stage`]).
+//! - their off-thread rule reads each process over its whole measured span,
+//!   every frame and the waits for the GPU between them (where Metal's
+//!   threads do their work), less the frame thread over the same span, and
+//!   pairs the sides by round: the growth is the median over rounds of head
+//!   minus base. Its bar is the larger of the instruction limit times base's
+//!   frame thread and `Limits::off_thread_floor`.
+//!
+//! The host's and the core's rows are judged as before in every stage.
 
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
+
+/// The prefix of the workloads judged by the floor and read over the whole
+/// span: the renderer's.
+pub const FLOOR_PREFIX: &str = "render/";
+
+/// Whether `workload` is judged by its floor (and its off-thread work over
+/// the whole span, paired by round).
+pub fn judged_by_floor(workload: &str) -> bool {
+    workload.starts_with(FLOOR_PREFIX)
+}
 
 /// One workload's totals over its measured frames, from one process.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +71,14 @@ pub struct WorkloadRun {
     pub allocs: u64,
     pub alloc_bytes: u64,
     pub wall_ns: u64,
+    /// The process's and the frame thread's instructions over the whole
+    /// measured span: every measured frame and the waits between them.
+    /// Read by the renderer's workloads only; 0 where not read (the other
+    /// workloads, and rounds recorded before F-192 Part C).
+    #[serde(default)]
+    pub span_process_instructions: u64,
+    #[serde(default)]
+    pub span_thread_instructions: u64,
 }
 
 impl WorkloadRun {
@@ -61,6 +97,17 @@ impl WorkloadRun {
         (self.process_instructions as f64 - self.thread_instructions as f64)
             / self.frames.max(1) as f64
     }
+
+    /// Whether the run read its whole span.
+    const fn has_span(&self) -> bool {
+        self.span_process_instructions > 0
+    }
+
+    /// The same over the whole span.
+    fn span_off_thread_per_frame(&self) -> f64 {
+        (self.span_process_instructions as f64 - self.span_thread_instructions as f64)
+            / self.frames.max(1) as f64
+    }
 }
 
 /// The gate's limits.
@@ -73,6 +120,15 @@ pub struct Limits {
     pub allocs_per_frame: f64,
     /// Bytes allocated per frame head may add.
     pub bytes_per_frame: f64,
+    /// The floor change (a fraction) above which a render row's instruction
+    /// rule flags it (comparison 1) or fails it (the pooled rounds).
+    pub floor: f64,
+    /// A side's floor is trusted only when its two lowest readings agree
+    /// within this fraction of the lower.
+    pub replicate: f64,
+    /// Instructions per frame: the absolute part of a render row's
+    /// off-thread bar.
+    pub off_thread_floor: f64,
 }
 
 /// One round: every workload once on each side.
@@ -80,6 +136,61 @@ pub struct Limits {
 pub struct Round {
     pub base: Vec<WorkloadRun>,
     pub head: Vec<WorkloadRun>,
+}
+
+/// The rounds' runs of `workloads` only, in each round's order.
+pub fn select(rounds: &[Round], workloads: &[String]) -> Vec<Round> {
+    let keep = |side: &[WorkloadRun]| {
+        side.iter()
+            .filter(|run| workloads.contains(&run.workload))
+            .cloned()
+            .collect()
+    };
+    rounds
+        .iter()
+        .map(|round| Round {
+            base: keep(&round.base),
+            head: keep(&round.head),
+        })
+        .collect()
+}
+
+/// Which comparison a judgement is for. It sets how a render row's
+/// instruction rule reads; the host's and the core's rows read the same in
+/// every stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// Comparison 1: a render row's instruction rule breaks when the change
+    /// is above the instruction limit or the floor change above the floor
+    /// limit (so it goes to comparison 2).
+    First,
+    /// Comparison 2's own rounds: every rule but a render row's
+    /// instructions, which the pooled rounds judge.
+    Second,
+    /// The pooled rounds (comparison 1's and comparison 2's, and any added
+    /// while a floor does not replicate): the instruction rule alone, for a
+    /// render row the floor change above the floor limit.
+    Pooled,
+}
+
+/// A rule a workload can break.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Rule {
+    Instructions,
+    OffThread,
+    Allocations,
+    Bytes,
+}
+
+impl Rule {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Instructions => "instructions",
+            Self::OffThread => "off-thread",
+            Self::Allocations => "allocations",
+            Self::Bytes => "bytes",
+        }
+    }
 }
 
 /// Which rules a workload broke.
@@ -96,19 +207,23 @@ impl Verdict {
         self.instructions || self.off_thread || self.allocations || self.bytes
     }
 
+    /// The broken rules, in report order.
+    pub fn rules(self) -> impl Iterator<Item = Rule> {
+        [
+            (self.instructions, Rule::Instructions),
+            (self.off_thread, Rule::OffThread),
+            (self.allocations, Rule::Allocations),
+            (self.bytes, Rule::Bytes),
+        ]
+        .into_iter()
+        .filter_map(|(broken, rule)| broken.then_some(rule))
+    }
+
     pub fn label(self) -> String {
         if !self.fails() {
             return "ok".to_owned();
         }
-        let rules: Vec<&str> = [
-            (self.instructions, "instructions"),
-            (self.off_thread, "off-thread"),
-            (self.allocations, "allocations"),
-            (self.bytes, "bytes"),
-        ]
-        .into_iter()
-        .filter_map(|(broken, name)| broken.then_some(name))
-        .collect();
+        let rules: Vec<&str> = self.rules().map(Rule::name).collect();
         format!("FAIL {}", rules.join("+"))
     }
 }
@@ -118,6 +233,8 @@ impl Verdict {
 pub struct Row {
     pub workload: String,
     pub frames: u64,
+    /// Rounds the row was judged over.
+    pub rounds: usize,
     /// Median frame-thread instructions per frame over the rounds.
     pub base_instructions: f64,
     pub head_instructions: f64,
@@ -127,11 +244,30 @@ pub struct Row {
     pub change: f64,
     /// Largest ratio minus smallest.
     pub spread: f64,
-    /// Median off-thread instructions per frame.
+    /// Each side's floor: its lowest frame-thread instructions per frame
+    /// over the rounds.
+    pub base_floor: f64,
+    pub head_floor: f64,
+    /// Head's floor over base's, minus one.
+    pub floor_change: f64,
+    /// Whether each side's two lowest readings agree within
+    /// `Limits::replicate` (one round never does): only then is the floor
+    /// change trusted.
+    pub replicated: bool,
+    /// A render row over the pooled rounds whose floor did not replicate:
+    /// its instructions are not judged ("not measured"), neither pass nor
+    /// fail.
+    pub unmeasured: bool,
+    /// Whether the floor judges the row, and its off-thread work is read
+    /// over the whole span and paired by round (a render row).
+    pub by_floor: bool,
+    /// Median off-thread instructions per frame (over the whole span when
+    /// both sides read it, for a render row).
     pub base_off_thread: f64,
     pub head_off_thread: f64,
     /// Head's off-thread growth per frame, as a fraction of base's
-    /// frame-thread instructions per frame.
+    /// frame-thread instructions per frame: the difference of the medians,
+    /// or for a render row the median of the rounds' differences.
     pub off_thread_change: f64,
     pub base_allocs: f64,
     pub head_allocs: f64,
@@ -239,8 +375,8 @@ impl std::fmt::Display for Mismatch {
 }
 
 /// Compare every workload over `rounds`, in the order base's first round
-/// lists them.
-pub fn compare(rounds: &[Round], limits: Limits) -> Result<Vec<Row>, Mismatch> {
+/// lists them, as `stage` reads the rules.
+pub fn compare(rounds: &[Round], limits: Limits, stage: Stage) -> Result<Vec<Row>, Mismatch> {
     let first = rounds.first().ok_or(Mismatch::NoRounds)?;
     // A workload only head runs is new in head: nothing to compare it with.
     for (index, round) in rounds.iter().enumerate() {
@@ -290,12 +426,24 @@ pub fn compare(rounds: &[Round], limits: Limits) -> Result<Vec<Row>, Mismatch> {
             }
             pairs.push((base, head));
         }
-        rows.push(row(name, &pairs, limits));
+        rows.push(row(name, &pairs, limits, stage));
     }
     Ok(rows)
 }
 
-fn row(name: &str, pairs: &[(WorkloadRun, WorkloadRun)], limits: Limits) -> Row {
+/// The lowest of `values`, and whether the two lowest agree within `within`
+/// of the lower (never with fewer than two).
+fn floor(values: &[f64], within: f64) -> (f64, bool) {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    match sorted.as_slice() {
+        [] => (f64::NAN, false),
+        [only] => (*only, false),
+        [low, next, ..] => (*low, next - low <= within * low),
+    }
+}
+
+fn row(name: &str, pairs: &[(WorkloadRun, WorkloadRun)], limits: Limits, stage: Stage) -> Row {
     let ratios: Vec<f64> = pairs
         .iter()
         .map(|(base, head)| head.thread_per_frame() / base.thread_per_frame())
@@ -324,31 +472,62 @@ fn row(name: &str, pairs: &[(WorkloadRun, WorkloadRun)], limits: Limits) -> Row 
     let spread = ratios.iter().copied().fold(f64::NEG_INFINITY, f64::max)
         - ratios.iter().copied().fold(f64::INFINITY, f64::min);
     let base_instructions = base_median(&WorkloadRun::thread_per_frame);
-    let base_off_thread = base_median(&WorkloadRun::off_thread_per_frame);
-    let head_off_thread = head_median(&WorkloadRun::off_thread_per_frame);
-    let off_thread_change = (head_off_thread - base_off_thread) / base_instructions;
+    let by_floor = judged_by_floor(name);
+    let side_floor = |side: fn(&(WorkloadRun, WorkloadRun)) -> &WorkloadRun| {
+        floor(
+            &pairs
+                .iter()
+                .map(|pair| side(pair).thread_per_frame())
+                .collect::<Vec<_>>(),
+            limits.replicate,
+        )
+    };
+    let (base_floor, base_replicated) = side_floor(|(base, _)| base);
+    let (head_floor, head_replicated) = side_floor(|(_, head)| head);
+    let floor_change = head_floor / base_floor - 1.0;
+    let off = off_thread(by_floor, pairs, limits, base_instructions);
     let base_allocs = base_median(&allocs);
     let head_allocs = head_median(&allocs);
     let base_alloc_bytes = base_median(&bytes);
     let head_alloc_bytes = head_median(&bytes);
-    let verdict = Verdict {
-        instructions: change > limits.instructions,
-        off_thread: off_thread_change > limits.instructions,
-        allocations: head_allocs - base_allocs > limits.allocs_per_frame,
-        bytes: head_alloc_bytes - base_alloc_bytes > limits.bytes_per_frame,
+    let instructions = match (by_floor, stage) {
+        (false, _) => change > limits.instructions,
+        (true, Stage::First) => change > limits.instructions || floor_change > limits.floor,
+        (true, Stage::Second) => false,
+        (true, Stage::Pooled) => floor_change > limits.floor && base_replicated && head_replicated,
+    };
+    let verdict = if stage == Stage::Pooled {
+        Verdict {
+            instructions,
+            ..Verdict::default()
+        }
+    } else {
+        Verdict {
+            instructions,
+            off_thread: off.change > off.bar,
+            allocations: head_allocs - base_allocs > limits.allocs_per_frame,
+            bytes: head_alloc_bytes - base_alloc_bytes > limits.bytes_per_frame,
+        }
     };
     let min = |values: Vec<f64>| values.into_iter().fold(f64::INFINITY, f64::min);
     Row {
         workload: name.to_owned(),
         frames: pairs[0].0.frames,
+        rounds: pairs.len(),
         base_instructions,
         head_instructions: head_median(&WorkloadRun::thread_per_frame),
         ratios,
         change,
         spread,
-        base_off_thread,
-        head_off_thread,
-        off_thread_change,
+        base_floor,
+        head_floor,
+        floor_change,
+        replicated: base_replicated && head_replicated,
+        unmeasured: by_floor && stage == Stage::Pooled && !(base_replicated && head_replicated),
+        by_floor,
+        base_off_thread: off.base,
+        head_off_thread: off.head,
+        off_thread_change: off.change,
         base_allocs,
         head_allocs,
         base_alloc_bytes,
@@ -361,6 +540,62 @@ fn row(name: &str, pairs: &[(WorkloadRun, WorkloadRun)], limits: Limits) -> Row 
         gates: !pairs
             .iter()
             .any(|(base, head)| base.advisory || head.advisory),
+    }
+}
+
+/// A row's off-thread reading: each side's median per frame, head's growth
+/// as a fraction of base's frame thread, and the bar that growth must not
+/// pass.
+struct OffThread {
+    base: f64,
+    head: f64,
+    change: f64,
+    bar: f64,
+}
+
+/// For a render row (`by_floor`), over the whole span when both sides of a
+/// round read it, and paired by round: the growth is the median of the
+/// rounds' differences, and the bar is at least `off_thread_floor`. For any
+/// other row, from the frames' own brackets: the difference of the sides'
+/// medians, against the instruction limit.
+fn off_thread(
+    by_floor: bool,
+    pairs: &[(WorkloadRun, WorkloadRun)],
+    limits: Limits,
+    base_instructions: f64,
+) -> OffThread {
+    let readings: Vec<(f64, f64)> = pairs
+        .iter()
+        .map(|(base, head)| {
+            if by_floor && base.has_span() && head.has_span() {
+                (
+                    base.span_off_thread_per_frame(),
+                    head.span_off_thread_per_frame(),
+                )
+            } else {
+                (base.off_thread_per_frame(), head.off_thread_per_frame())
+            }
+        })
+        .collect();
+    let base = median(&readings.iter().map(|(b, _)| *b).collect::<Vec<_>>());
+    let head = median(&readings.iter().map(|(_, h)| *h).collect::<Vec<_>>());
+    if by_floor {
+        let growth = median(&readings.iter().map(|(b, h)| h - b).collect::<Vec<_>>());
+        OffThread {
+            base,
+            head,
+            change: growth / base_instructions,
+            bar: limits
+                .instructions
+                .max(limits.off_thread_floor / base_instructions),
+        }
+    } else {
+        OffThread {
+            base,
+            head,
+            change: (head - base) / base_instructions,
+            bar: limits.instructions,
+        }
     }
 }
 
@@ -377,28 +612,62 @@ pub fn median(values: &[f64]) -> f64 {
 }
 
 fn verdict_cell(row: &Row) -> String {
-    if row.gates {
+    if row.unmeasured {
+        "not measured".to_owned()
+    } else if row.gates {
         row.verdict.label()
     } else {
         format!("advisory ({})", row.verdict.label())
     }
 }
 
+/// The floor cell: the floor change, and `?` when it does not replicate.
+fn floor_cell(row: &Row) -> String {
+    format!(
+        "{:+.3}%{}",
+        row.floor_change * 100.0,
+        if row.replicated { " " } else { "?" }
+    )
+}
+
+/// What `stage` judges, for the report's header.
+const fn stage_note(stage: Stage) -> &'static str {
+    match stage {
+        Stage::First => {
+            "render rows: the instruction rule also breaks on a floor change above the floor limit"
+        }
+        Stage::Second => {
+            "render rows: every rule but instructions (the pooled rounds judge it by the floor)"
+        }
+        Stage::Pooled => {
+            "the pooled rounds: the instruction rule alone, by the floor change (? = the floor \
+             does not replicate)"
+        }
+    }
+}
+
 /// The report: one line per workload, then the failing workloads by name.
-pub fn report(rows: &[Row], limits: Limits, rounds: usize) -> String {
+pub fn report(rows: &[Row], limits: Limits, rounds: usize, stage: Stage) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
         "kui-ab: {rounds} rounds; limits: frame-thread instructions +{:.2} %, off-thread \
-         growth +{:.2} % of base's frame thread, allocations +{} per frame, bytes +{} per frame",
+         growth +{:.2} % of base's frame thread, allocations +{} per frame, bytes +{} per \
+         frame; render rows: floor +{:.2} % (trusted when each side's two lowest readings \
+         agree within {:.2} %), off-thread over the whole span, paired by round, bar at least \
+         {:.0} instructions per frame",
         limits.instructions * 100.0,
         limits.instructions * 100.0,
         limits.allocs_per_frame,
         limits.bytes_per_frame,
+        limits.floor * 100.0,
+        limits.replicate * 100.0,
+        limits.off_thread_floor,
     );
+    let _ = writeln!(out, "kui-ab: {}", stage_note(stage));
     let _ = writeln!(
         out,
-        "{:<22} {:>6} {:>11} {:>14} {:>14} {:>9} {:>8} {:>9} {:>19} {:>23} {:>19}  verdict",
+        "{:<22} {:>6} {:>11} {:>14} {:>14} {:>9} {:>8} {:>10} {:>9} {:>19} {:>23} {:>19}  verdict",
         "workload",
         "frames",
         "pub b>h",
@@ -406,6 +675,7 @@ pub fn report(rows: &[Row], limits: Limits, rounds: usize) -> String {
         "head instr/f",
         "change",
         "spread",
+        "floor",
         "off-thr",
         "allocs/f base>head",
         "bytes/f base>head",
@@ -414,8 +684,8 @@ pub fn report(rows: &[Row], limits: Limits, rounds: usize) -> String {
     for row in rows {
         let _ = writeln!(
             out,
-            "{:<22} {:>6} {:>11} {:>14.0} {:>14.0} {:>+8.3}% {:>7.3}% {:>+8.3}% {:>19} {:>23} \
-             {:>19}  {}",
+            "{:<22} {:>6} {:>11} {:>14.0} {:>14.0} {:>+8.3}% {:>7.3}% {:>10} {:>+8.3}% {:>19} \
+             {:>23} {:>19}  {}",
             row.workload,
             row.frames,
             format!("{}>{}", row.base_published, row.head_published),
@@ -423,6 +693,7 @@ pub fn report(rows: &[Row], limits: Limits, rounds: usize) -> String {
             row.head_instructions,
             row.change * 100.0,
             row.spread * 100.0,
+            floor_cell(row),
             row.off_thread_change * 100.0,
             format!("{:.1}>{:.1}", row.base_allocs, row.head_allocs),
             format!("{:.0}>{:.0}", row.base_alloc_bytes, row.head_alloc_bytes),
@@ -434,27 +705,84 @@ pub fn report(rows: &[Row], limits: Limits, rounds: usize) -> String {
             verdict_cell(row),
         );
     }
+    if stage == Stage::Pooled {
+        // The pooled rounds judge a render row by its floor alone (F-192): a
+        // median change above the limit is shown, not judged.
+        for row in rows.iter().filter(|row| {
+            row.by_floor && !row.unmeasured && !row.fails() && row.change > limits.instructions
+        }) {
+            let _ = writeln!(
+                out,
+                "note: {}'s median change over the pooled rounds is {:+.3} %, above the \
+                 {:.2} % limit; its floor ({:+.3} %) is what the pooled rounds judge, and it passes",
+                row.workload,
+                row.change * 100.0,
+                limits.instructions * 100.0,
+                row.floor_change * 100.0,
+            );
+        }
+    }
+    let unmeasured: Vec<&str> = rows
+        .iter()
+        .filter(|row| row.unmeasured)
+        .map(|row| row.workload.as_str())
+        .collect();
+    if !unmeasured.is_empty() {
+        let _ = writeln!(
+            out,
+            "not measured (the floor did not replicate): {}",
+            unmeasured.join(", ")
+        );
+    }
     let failing = failing(rows);
-    if failing.is_empty() {
+    if failing.is_empty() && !unmeasured.is_empty() {
+        let _ = writeln!(
+            out,
+            "result: not measured ({} of {} workloads)",
+            unmeasured.len(),
+            rows.len()
+        );
+    } else if failing.is_empty() {
         let _ = writeln!(out, "result: pass ({} workloads)", rows.len());
     } else {
+        let names: Vec<&str> = rows
+            .iter()
+            .filter(|row| row.fails())
+            .map(|row| row.workload.as_str())
+            .collect();
         let _ = writeln!(
             out,
             "result: FAIL ({} of {} workloads): {}",
-            failing.len(),
+            names.len(),
             rows.len(),
-            failing.join(", ")
+            describe(&failing)
         );
     }
     out
 }
 
-/// The gating workloads that fail, in report order.
-pub fn failing(rows: &[Row]) -> Vec<String> {
+/// The failing gating workloads with the rules each broke, in report order.
+pub fn failing(rows: &[Row]) -> Vec<(String, Rule)> {
     rows.iter()
         .filter(|row| row.fails())
-        .map(|row| row.workload.clone())
+        .flat_map(|row| row.verdict.rules().map(|rule| (row.workload.clone(), rule)))
         .collect()
+}
+
+/// `w (rule+rule), v (rule)`: workloads with their rules, in the order given.
+pub fn describe(pairs: &[(String, Rule)]) -> String {
+    let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+    for (workload, rule) in pairs {
+        match groups.iter_mut().find(|(name, _)| name == workload) {
+            Some((_, rules)) => rules.push(rule.name()),
+            None => groups.push((workload, vec![rule.name()])),
+        }
+    }
+    groups
+        .iter()
+        .map(|(name, rules)| format!("{name} ({})", rules.join("+")))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// One history line per workload: `context` (when, which commits, which
@@ -466,7 +794,8 @@ pub fn log_lines(rows: &[Row], context: &str) -> String {
             out,
             "{context} workload={} frames={} published={}>{} base_instr={:.0} head_instr={:.0} \
              change={:+.3}% spread={:.3}% off_thread={:+.3}% allocs={:.2}>{:.2} \
-             bytes={:.0}>{:.0} gates={} verdict={}",
+             bytes={:.0}>{:.0} rounds={} floor={:+.3}% floors={:.0}>{:.0} replicated={} \
+             by_floor={} gates={} verdict={}",
             row.workload,
             row.frames,
             row.base_published,
@@ -480,8 +809,18 @@ pub fn log_lines(rows: &[Row], context: &str) -> String {
             row.head_allocs,
             row.base_alloc_bytes,
             row.head_alloc_bytes,
+            row.rounds,
+            row.floor_change * 100.0,
+            row.base_floor,
+            row.head_floor,
+            row.replicated,
+            row.by_floor,
             row.gates,
-            row.verdict.label().replace(' ', "-"),
+            if row.unmeasured {
+                "not-measured".to_owned()
+            } else {
+                row.verdict.label().replace(' ', "-")
+            },
         );
     }
     out
@@ -495,6 +834,9 @@ pub mod tests {
         instructions: 0.01,
         allocs_per_frame: 0.5,
         bytes_per_frame: 64.0,
+        floor: 0.0075,
+        replicate: 0.003,
+        off_thread_floor: 0.0,
     };
 
     /// A run of 100 frames: `instructions` on the frame thread, as many
@@ -512,6 +854,8 @@ pub mod tests {
             allocs,
             alloc_bytes: allocs * 16,
             wall_ns: 1_000_000,
+            span_process_instructions: 0,
+            span_thread_instructions: 0,
         }
     }
 
@@ -538,7 +882,7 @@ pub mod tests {
     #[test]
     fn equal_sides_pass_with_no_change() {
         let rounds = vec![round(&[(1_000_000, 50)], &[(1_000_000, 50)]); 3];
-        let rows = compare(&rounds, LIMITS).unwrap();
+        let rows = compare(&rounds, LIMITS, Stage::First).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].change, 0.0);
         assert_eq!(rows[0].spread, 0.0);
@@ -556,7 +900,7 @@ pub mod tests {
             round(&[(1_100_000, 50)], &[(1_100_000, 50)]),
             round(&[(1_000_000, 50)], &[(1_050_000, 50)]),
         ];
-        let rows = compare(&rounds, LIMITS).unwrap();
+        let rows = compare(&rounds, LIMITS, Stage::First).unwrap();
         assert!((rows[0].change - 0.02).abs() < 1e-12, "{rows:?}");
         assert!((rows[0].spread - 0.05).abs() < 1e-12);
         assert!(rows[0].verdict.instructions && rows[0].fails());
@@ -570,15 +914,19 @@ pub mod tests {
             ..LIMITS
         };
         let at = vec![round(&[(1_000_000, 50)], &[(1_012_500, 50)]); 3];
-        assert!(!compare(&at, limits).unwrap()[0].fails());
+        assert!(!compare(&at, limits, Stage::First).unwrap()[0].fails());
         let above = vec![round(&[(1_000_000, 50)], &[(1_012_600, 50)]); 3];
-        assert!(compare(&above, limits).unwrap()[0].verdict.instructions);
+        assert!(
+            compare(&above, limits, Stage::First).unwrap()[0]
+                .verdict
+                .instructions
+        );
     }
 
     #[test]
     fn a_faster_head_passes() {
         let rounds = vec![round(&[(1_000_000, 50)], &[(500_000, 20)]); 3];
-        let rows = compare(&rounds, LIMITS).unwrap();
+        let rows = compare(&rounds, LIMITS, Stage::First).unwrap();
         assert!((rows[0].change + 0.5).abs() < 1e-12);
         assert!(!rows[0].fails());
     }
@@ -589,7 +937,7 @@ pub mod tests {
         // thread: the process total is unchanged.
         let mut r = round(&[(1_000_000, 50)], &[(1_000_000, 50)]);
         r.head[0].thread_instructions = 500_000;
-        let rows = compare(&vec![r.clone(); 3], LIMITS).unwrap();
+        let rows = compare(&vec![r.clone(); 3], LIMITS, Stage::First).unwrap();
         assert!(rows[0].change < 0.0, "the frame thread reads faster");
         assert!((rows[0].off_thread_change - 0.5).abs() < 1e-12);
         assert_eq!(
@@ -606,18 +954,18 @@ pub mod tests {
         both.base[0].process_instructions = 1_500_000;
         both.head[0].process_instructions = 1_005_000;
         both.head[0].thread_instructions = 1_000_000;
-        assert!(!compare(&vec![both; 3], LIMITS).unwrap()[0].fails());
+        assert!(!compare(&vec![both; 3], LIMITS, Stage::First).unwrap()[0].fails());
     }
 
     #[test]
     fn the_allocation_limit_is_absolute_per_frame() {
         // 100 frames: 50 more allocations is +0.5 per frame, on the limit.
         let on = vec![round(&[(1_000_000, 100_000)], &[(1_000_000, 100_050)]); 3];
-        let rows = compare(&on, LIMITS).unwrap();
+        let rows = compare(&on, LIMITS, Stage::First).unwrap();
         assert!(!rows[0].verdict.allocations, "{rows:?}");
         // One more is above it, however large the per-frame count: 0.05 %.
         let above = vec![round(&[(1_000_000, 100_000)], &[(1_000_000, 100_051)]); 3];
-        let rows = compare(&above, LIMITS).unwrap();
+        let rows = compare(&above, LIMITS, Stage::First).unwrap();
         assert!(rows[0].verdict.allocations && rows[0].fails());
     }
 
@@ -625,9 +973,9 @@ pub mod tests {
     fn the_byte_limit_is_absolute_per_frame() {
         let mut r = round(&[(1_000_000, 50)], &[(1_000_000, 50)]);
         r.head[0].alloc_bytes += 6_400;
-        assert!(!compare(&vec![r.clone(); 3], LIMITS).unwrap()[0].fails());
+        assert!(!compare(&vec![r.clone(); 3], LIMITS, Stage::First).unwrap()[0].fails());
         r.head[0].alloc_bytes += 1;
-        let rows = compare(&vec![r; 3], LIMITS).unwrap();
+        let rows = compare(&vec![r; 3], LIMITS, Stage::First).unwrap();
         assert_eq!(rows[0].verdict.label(), "FAIL bytes");
     }
 
@@ -635,7 +983,7 @@ pub mod tests {
     fn the_label_names_every_broken_rule() {
         // +9.5 allocations and +152 bytes per frame.
         let both = vec![round(&[(1_000_000, 50)], &[(2_000_000, 1_000)]); 3];
-        let rows = compare(&both, LIMITS).unwrap();
+        let rows = compare(&both, LIMITS, Stage::First).unwrap();
         assert_eq!(
             rows[0].verdict.label(),
             "FAIL instructions+allocations+bytes"
@@ -644,10 +992,10 @@ pub mod tests {
 
     #[test]
     fn workloads_that_differ_between_the_sides_need_a_person() {
-        assert_eq!(compare(&[], LIMITS), Err(Mismatch::NoRounds));
+        assert_eq!(compare(&[], LIMITS, Stage::First), Err(Mismatch::NoRounds));
         let mut frames = round(&[(1, 1)], &[(1, 1)]);
         frames.head[0].frames = 99;
-        let error = compare(&[frames], LIMITS).unwrap_err();
+        let error = compare(&[frames], LIMITS, Stage::First).unwrap_err();
         assert!(matches!(
             error,
             Mismatch::Frames {
@@ -659,15 +1007,15 @@ pub mod tests {
         assert!(error.needs_a_person());
         let missing = round(&[(1, 1), (1, 1)], &[(1, 1)]);
         assert!(matches!(
-            compare(&[missing], LIMITS),
+            compare(&[missing], LIMITS, Stage::First),
             Err(Mismatch::Missing { workload, .. }) if workload == "w1"
         ));
         let extra = round(&[(1, 1)], &[(1, 1), (1, 1)]);
-        let error = compare(&[extra], LIMITS).unwrap_err();
+        let error = compare(&[extra], LIMITS, Stage::First).unwrap_err();
         assert!(matches!(&error, Mismatch::Missing { workload, .. } if workload == "w1"));
         assert!(error.needs_a_person());
         let zero = round(&[(0, 1)], &[(1, 1)]);
-        let error = compare(&[zero], LIMITS).unwrap_err();
+        let error = compare(&[zero], LIMITS, Stage::First).unwrap_err();
         assert!(matches!(error, Mismatch::Zero { .. }));
         assert!(!error.needs_a_person());
     }
@@ -676,7 +1024,7 @@ pub mod tests {
     fn a_published_frame_count_that_differs_needs_a_person_unless_advisory() {
         let mut r = round(&[(1_000, 1)], &[(1_000, 1)]);
         r.head[0].published = 99;
-        let error = compare(&[r.clone()], LIMITS).unwrap_err();
+        let error = compare(&[r.clone()], LIMITS, Stage::First).unwrap_err();
         assert!(matches!(
             error,
             Mismatch::Published {
@@ -687,7 +1035,7 @@ pub mod tests {
         ));
         assert!(error.needs_a_person());
         r.head[0].advisory = true;
-        let rows = compare(&[r], LIMITS).unwrap();
+        let rows = compare(&[r], LIMITS, Stage::First).unwrap();
         assert_eq!((rows[0].base_published, rows[0].head_published), (100, 99));
     }
 
@@ -695,10 +1043,10 @@ pub mod tests {
     fn an_advisory_workload_is_reported_and_never_fails() {
         let mut r = round(&[(1_000_000, 50)], &[(2_000_000, 1_000)]);
         r.head[0].advisory = true;
-        let rows = compare(&vec![r; 3], LIMITS).unwrap();
+        let rows = compare(&vec![r; 3], LIMITS, Stage::First).unwrap();
         assert!(rows[0].verdict.fails());
         assert!(!rows[0].gates && !rows[0].fails());
-        let text = report(&rows, LIMITS, 3);
+        let text = report(&rows, LIMITS, 3, Stage::First);
         assert!(
             text.contains("advisory (FAIL instructions+allocations+bytes)"),
             "{text}"
@@ -715,18 +1063,18 @@ pub mod tests {
             );
             3
         ];
-        let rows = compare(&rounds, LIMITS).unwrap();
-        let text = report(&rows, LIMITS, 3);
+        let rows = compare(&rounds, LIMITS, Stage::First).unwrap();
+        let text = report(&rows, LIMITS, 3, Stage::First);
         assert!(
-            text.contains("result: FAIL (1 of 2 workloads): w1"),
+            text.contains("result: FAIL (1 of 2 workloads): w1 (instructions)"),
             "{text}"
         );
         assert!(text.contains("+10.000%"), "{text}");
         assert!(text.contains("100>100"), "published per side: {text}");
-        assert_eq!(failing(&rows), vec!["w1".to_owned()]);
-        let pass = report(&rows[..1], LIMITS, 3);
+        assert_eq!(failing(&rows), vec![("w1".to_owned(), Rule::Instructions)]);
+        let pass = report(&rows[..1], LIMITS, 3, Stage::First);
         assert!(pass.contains("result: pass (1 workloads)"), "{pass}");
-        assert!(pass.lines().nth(2).unwrap().starts_with("w0 "), "{pass}");
+        assert!(pass.lines().nth(3).unwrap().starts_with("w0 "), "{pass}");
     }
 
     #[test]
@@ -738,7 +1086,7 @@ pub mod tests {
             );
             2
         ];
-        let rows = compare(&rounds, LIMITS).unwrap();
+        let rows = compare(&rounds, LIMITS, Stage::First).unwrap();
         let log = log_lines(&rows, "t=1 base=aa head=bb attempt=1");
         let lines: Vec<&str> = log.lines().collect();
         assert_eq!(lines.len(), 2);
@@ -749,5 +1097,217 @@ pub mod tests {
             lines[1]
         );
         assert!(lines[1].contains("change=+10.000%"), "{}", lines[1]);
+    }
+
+    /// Rounds of one workload `name`: frame-thread totals per round for each
+    /// side (100 frames, so 1_000_000 is 10_000 per frame).
+    fn rounds_of(name: &str, base: &[u64], head: &[u64]) -> Vec<Round> {
+        base.iter()
+            .zip(head)
+            .map(|(&b, &h)| Round {
+                base: vec![run(name, b, 50)],
+                head: vec![run(name, h, 50)],
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_render_rows_are_judged_by_the_floor() {
+        assert!(judged_by_floor("render/rrect_tick"));
+        assert!(!judged_by_floor("host/idle_tick") && !judged_by_floor("core/cell_store"));
+        assert!(!judged_by_floor("w0"));
+    }
+
+    #[test]
+    fn a_floor_is_trusted_when_its_two_lowest_readings_agree() {
+        assert_eq!(floor(&[105.0, 100.0, 100.25], 0.003), (100.0, true));
+        assert_eq!(floor(&[100.0, 100.5], 0.003), (100.0, false));
+        assert!(!floor(&[100.0], 0.003).1, "one reading never replicates");
+        assert!(floor(&[], 0.003).0.is_nan());
+    }
+
+    #[test]
+    fn the_floor_flags_a_render_row_the_median_lets_pass() {
+        // Ratios 1.009, 0.999 and 1.0: the median change is 0. Base's
+        // floor is 10_000 per frame and head's 10_090: +0.9 %.
+        let base = [1_000_000, 1_010_000, 1_010_000];
+        let head = [1_009_000, 1_009_000, 1_010_000];
+        let rows = compare(&rounds_of("render/x", &base, &head), LIMITS, Stage::First).unwrap();
+        let row = &rows[0];
+        assert!(row.change.abs() < 1e-12, "{row:?}");
+        assert!((row.floor_change - 0.009).abs() < 1e-12, "{row:?}");
+        assert_eq!((row.base_floor, row.head_floor), (10_000.0, 10_090.0));
+        assert!(row.by_floor && row.verdict.instructions && row.fails());
+        // Base's two lowest (10_000 and 10_100) are 1 % apart.
+        assert!(!row.replicated);
+        // A host or core row with the same readings is judged by the median.
+        let rows = compare(&rounds_of("core/x", &base, &head), LIMITS, Stage::First).unwrap();
+        assert!(!rows[0].by_floor && !rows[0].fails(), "{rows:?}");
+    }
+
+    #[test]
+    fn each_stage_reads_a_render_rows_instruction_rule_its_own_way() {
+        // Every ratio 1.02 and the floor +2 %, plus a whole allocation per
+        // frame (16 bytes: within the byte limit).
+        let rounds: Vec<Round> = (0..3)
+            .map(|_| Round {
+                base: vec![run("render/x", 1_000_000, 50)],
+                head: vec![run("render/x", 1_020_000, 150)],
+            })
+            .collect();
+        let first = &compare(&rounds, LIMITS, Stage::First).unwrap()[0];
+        assert_eq!(first.verdict.label(), "FAIL instructions+allocations");
+        // Comparison 2's own rounds leave instructions to the pool.
+        let second = &compare(&rounds, LIMITS, Stage::Second).unwrap()[0];
+        assert_eq!(second.verdict.label(), "FAIL allocations");
+        // The pool judges instructions alone, by the floor.
+        let pooled = &compare(&rounds, LIMITS, Stage::Pooled).unwrap()[0];
+        assert_eq!(pooled.verdict.label(), "FAIL instructions");
+        assert!(pooled.replicated);
+        // A floor change on the limit passes in the pool (1.25 %, as the
+        // median's test reads it), and one above it fails.
+        let limits = Limits {
+            floor: 0.0125,
+            ..LIMITS
+        };
+        let on = rounds_of("render/x", &[1_000_000; 3], &[1_012_500; 3]);
+        assert!(!compare(&on, limits, Stage::Pooled).unwrap()[0].fails());
+        let above = rounds_of("render/x", &[1_000_000; 3], &[1_012_600; 3]);
+        assert!(compare(&above, limits, Stage::Pooled).unwrap()[0].fails());
+        // A host row reads the median in every stage.
+        let host = rounds_of("host/x", &[1_000_000; 3], &[1_020_000; 3]);
+        for stage in [Stage::First, Stage::Second, Stage::Pooled] {
+            assert!(
+                compare(&host, LIMITS, stage).unwrap()[0]
+                    .verdict
+                    .instructions
+            );
+        }
+    }
+
+    #[test]
+    fn the_pooled_report_notes_a_passing_floor_under_a_median_over_the_limit() {
+        // Ratios 1.005, 1.006 and three of 1.02: the median change is +2 %;
+        // head's floor is 10_050 per frame (+0.5 %, under the 0.75 % limit),
+        // and both sides' two lowest readings agree.
+        let base = [1_000_000; 5];
+        let head = [1_005_000, 1_006_000, 1_020_000, 1_020_000, 1_020_000];
+        let rounds = rounds_of("render/x", &base, &head);
+        let rows = compare(&rounds, LIMITS, Stage::Pooled).unwrap();
+        let row = &rows[0];
+        assert!(row.replicated && !row.unmeasured && !row.fails(), "{row:?}");
+        assert!((row.change - 0.02).abs() < 1e-12, "{row:?}");
+        let text = report(&rows, LIMITS, rounds.len(), Stage::Pooled);
+        assert!(
+            text.contains(
+                "note: render/x's median change over the pooled rounds is +2.000 %, above the \
+                 1.00 % limit; its floor (+0.500 %) is what the pooled rounds judge, and it passes"
+            ),
+            "{text}"
+        );
+        // Only the pool's report carries it, and only for a row that passes.
+        let first = compare(&rounds, LIMITS, Stage::First).unwrap();
+        assert!(!report(&first, LIMITS, rounds.len(), Stage::First).contains("note:"));
+        let over = rounds_of("render/x", &base, &[1_020_000; 5]);
+        let failing = compare(&over, LIMITS, Stage::Pooled).unwrap();
+        assert!(failing[0].fails());
+        assert!(!report(&failing, LIMITS, over.len(), Stage::Pooled).contains("note:"));
+    }
+
+    #[test]
+    fn render_off_thread_reads_the_whole_span_paired_by_round() {
+        // The brackets see nothing off the frame thread; the span sees
+        // 2_000 more per frame on head: 20 % of base's frame thread.
+        let span = |thread: u64, off: u64| {
+            let mut r = run("render/x", 1_000_000, 50);
+            r.span_thread_instructions = thread;
+            r.span_process_instructions = thread + off;
+            r
+        };
+        let rounds = vec![
+            Round {
+                base: vec![span(3_000_000, 100_000)],
+                head: vec![span(3_000_000, 300_000)],
+            };
+            3
+        ];
+        let row = &compare(&rounds, LIMITS, Stage::First).unwrap()[0];
+        assert!((row.off_thread_change - 0.2).abs() < 1e-12, "{row:?}");
+        assert_eq!(row.verdict.label(), "FAIL off-thread");
+        // A host row reads the brackets only.
+        let mut host = rounds.clone();
+        for round in &mut host {
+            round.base[0].workload = "host/x".to_owned();
+            round.head[0].workload = "host/x".to_owned();
+        }
+        assert!(!compare(&host, LIMITS, Stage::First).unwrap()[0].fails());
+        // The bar is at least `off_thread_floor` per frame: 3_000 is 30 %.
+        let high = Limits {
+            off_thread_floor: 3_000.0,
+            ..LIMITS
+        };
+        assert!(!compare(&rounds, high, Stage::First).unwrap()[0].fails());
+        // Paired by round: round 3's off-thread work is high on both sides,
+        // round 2's only on head. The rounds' differences are 100, 9_100
+        // and 100 per frame (median 100, 1 %: on the limit), where the
+        // medians of the sides would differ by 9_100.
+        let off = |base_off: u64, head_off: u64| Round {
+            base: vec![span(1_000_000, base_off * 100)],
+            head: vec![span(1_000_000, head_off * 100)],
+        };
+        let paired = vec![off(0, 100), off(0, 9_100), off(9_000, 9_100)];
+        let row = &compare(&paired, LIMITS, Stage::First).unwrap()[0];
+        assert!((row.off_thread_change - 0.01).abs() < 1e-12, "{row:?}");
+        assert!(!row.fails(), "{row:?}");
+        // Without the span (rounds from before it was read) the brackets
+        // stand in, still paired.
+        let mut old = paired;
+        for round in &mut old {
+            for side in [&mut round.base, &mut round.head] {
+                side[0].process_instructions = side[0].span_process_instructions
+                    - side[0].span_thread_instructions
+                    + side[0].thread_instructions;
+                side[0].span_process_instructions = 0;
+                side[0].span_thread_instructions = 0;
+            }
+        }
+        let row = &compare(&old, LIMITS, Stage::First).unwrap()[0];
+        assert!((row.off_thread_change - 0.01).abs() < 1e-12, "{row:?}");
+    }
+
+    #[test]
+    fn rounds_recorded_before_the_span_still_load() {
+        let json = r#"{"workload":"render/x","frames":1,"process_instructions":5,"thread_instructions":4,"process_cycles":1,"thread_cycles":1,"allocs":0,"alloc_bytes":0,"wall_ns":1}"#;
+        let run: WorkloadRun = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            (run.span_process_instructions, run.span_thread_instructions),
+            (0, 0)
+        );
+        assert!(!run.has_span());
+    }
+
+    #[test]
+    fn select_keeps_the_named_workloads_in_order() {
+        let rounds = vec![round(&[(1, 1), (2, 2), (3, 3)], &[(1, 1), (2, 2), (3, 3)]); 2];
+        let kept = select(&rounds, &["w2".to_owned(), "w0".to_owned()]);
+        let names: Vec<&str> = kept[1].head.iter().map(|r| r.workload.as_str()).collect();
+        assert_eq!(names, ["w0", "w2"]);
+        assert_eq!(kept.len(), 2);
+    }
+
+    #[test]
+    fn failing_lists_each_broken_rule_and_describe_groups_them() {
+        let both = vec![round(&[(1_000_000, 50), (1, 1)], &[(2_000_000, 1_000), (1, 1)]); 3];
+        let rows = compare(&both, LIMITS, Stage::First).unwrap();
+        let pairs = failing(&rows);
+        assert_eq!(
+            pairs,
+            [
+                ("w0".to_owned(), Rule::Instructions),
+                ("w0".to_owned(), Rule::Allocations),
+                ("w0".to_owned(), Rule::Bytes)
+            ]
+        );
+        assert_eq!(describe(&pairs), "w0 (instructions+allocations+bytes)");
     }
 }
