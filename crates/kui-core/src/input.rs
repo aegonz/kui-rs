@@ -362,7 +362,8 @@ pub enum Event<'a> {
     /// the node keeps scrolled on ([`WheelPhase`]).
     ///
     /// A phased scroll's first wheel that moves, cut to its dominant axis
-    /// (the vertical on a tie), goes up from the node it began over. A
+    /// (the vertical on a tie), goes up from the node it began over (under
+    /// a capture, to the captor alone). A
     /// node that can scroll that way returns [`Handled::Yes`] and keeps
     /// the rest of the sequence, which comes whole and only to it, momentum
     /// included, though it reaches its edge. One that cannot, at its edge
@@ -387,7 +388,8 @@ pub enum Event<'a> {
     /// - The sequence a node keeps may start, for that node, at `Changed`,
     ///   `MomentumBegan` or `Momentum`, with no `Began`.
     /// - Only the sequence's end (`MomentumEnded` or `Cancelled`) is sure
-    ///   to reach the node that keeps it.
+    ///   to reach the node that keeps it, but for a captor while the
+    ///   pointer is out of the window.
     Wheel {
         /// The pointer's position.
         at: Point,

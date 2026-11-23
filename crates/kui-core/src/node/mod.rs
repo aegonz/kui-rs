@@ -194,7 +194,7 @@ impl NodeFlags {
     /// The node is a scroll view that scrolls across (`x`). A phased
     /// scroll's first moving wheel, cut to its dominant axis, that no node
     /// on its path takes (every scroller there at its edge or on another
-    /// axis, or none there) stays with the innermost node with this flag
+    /// axis) stays with the innermost node with this flag
     /// when the wheel is across, or with [`Self::SCROLLS_Y`] when it is
     /// down, which can then show its edge: such a node gets the rest of the
     /// sequence though it returned [`crate::input::Handled::No`]. With

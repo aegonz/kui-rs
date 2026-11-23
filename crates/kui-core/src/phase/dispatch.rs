@@ -133,8 +133,10 @@
 //! not take it, and the sequence goes on after the pointer leaves the
 //! window, at its last place. A begun node that unmounts before the first
 //! move was only the leaf under the pointer: the next wheel begins again
-//! by a hit test (or goes nowhere, the pointer out of the window). A
-//! sequence begun over nothing goes nowhere. The OS taking the pointer
+//! by a hit test (or goes nowhere, the pointer out of the window, and an
+//! end goes nowhere too); a captor that unmounts drops the sequence begun
+//! under its capture. A sequence begun over nothing, or with the pointer
+//! out of the window, goes nowhere. The OS taking the pointer
 //! ([`Input::Cancel`]) sends the sequence's node a `Cancelled` wheel (up
 //! from the node it began over, while it has none) and drops the rest of
 //! the sequence, and so does the keeping node's unmount (with no event);
@@ -1250,6 +1252,13 @@ impl Phases {
         let Some(at) = (self.input.pointer).or(held.then_some(self.input.wheel_at)) else {
             if phase.ends() {
                 self.input.latch = Latch::Open;
+            } else if phase == WheelPhase::Began
+                || (phase == WheelPhase::MomentumBegan && self.input.latch == Latch::Open)
+            {
+                // A sequence that begins with the pointer out goes
+                // nowhere, though the pointer comes in during it. (Momentum
+                // under a latch goes on with its sequence.)
+                self.input.latch = Latch::Dropped;
             }
             return;
         };
@@ -1329,10 +1338,11 @@ impl Phases {
         let reach = match latch {
             Latch::Begun { node, alone } if !captured => {
                 let live = self.tree.table.contains(node);
-                if !live && (alone || self.input.pointer.is_none()) {
+                if !live && (alone || self.input.pointer.is_none() || phase.ends()) {
                     // The captor it began under unmounted, or the node it
                     // began over did and the pointer left: the rest goes
-                    // nowhere.
+                    // nowhere. An end goes nowhere either, not to a node
+                    // the pointer has since come over.
                     self.input.latch = if phase.ends() {
                         Latch::Open
                     } else {
@@ -1406,8 +1416,12 @@ impl Phases {
             match out.target {
                 Some(node) => Latch::Begun { node, alone },
                 // Begun over nothing, by the fingers or as momentum of its
-                // own: no node that slides under the pointer takes the rest.
-                None if matches!(phase, WheelPhase::Began | WheelPhase::MomentumBegan) => {
+                // own, or over a leaf that unmounted with nothing under the
+                // pointer now: no node that slides under the pointer takes
+                // the rest.
+                None if matches!(latch, Latch::Begun { .. })
+                    || matches!(phase, WheelPhase::Began | WheelPhase::MomentumBegan) =>
+                {
                     Latch::Dropped
                 }
                 None => Latch::Open,
