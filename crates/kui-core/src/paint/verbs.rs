@@ -11,10 +11,10 @@ use kui_records::Paint;
 pub struct Border {
     /// Its colour.
     pub paint: Paint,
-    /// Its width in points. The renderer rounds any positive width to
-    /// whole device pixels, at least 1, so a 1 pt rim is 1 px at 1x and
-    /// 1.25x and 2 px at 2x. A width that is not above 0 (NaN included)
-    /// draws no border.
+    /// Its width in points. Under a row of whole quarter turns the
+    /// renderer rounds any positive width to whole device pixels, at least
+    /// 1, so a 1 pt rim is 1 px at 1x and 1.25x and 2 px at 2x. A width
+    /// that is not above 0 (NaN included) draws no border.
     pub width: f32,
 }
 

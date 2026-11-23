@@ -1162,10 +1162,6 @@ pub struct PaintCx<'a> {
     pub(crate) scale: f32,
 }
 
-/// A clear fill: palette slot 0 at alpha 0, which every palette draws as
-/// nothing.
-const CLEAR: Paint = Paint::Palette { slot: 0, alpha: 0 };
-
 impl PaintCx<'_> {
     update!();
 
@@ -1232,9 +1228,11 @@ impl PaintCx<'_> {
     }
 
     /// [`Self::fill_rrect`] with `border` drawn inside its edge, in one
-    /// record: the edges snap, and the renderer rounds the border's width
-    /// to whole device pixels, at least 1. A border whose width is not
-    /// above 0 is left out, so the record is [`Self::fill_rrect`]'s.
+    /// record: the edges snap, and under a row of whole quarter turns the
+    /// renderer rounds the border's width to whole device pixels, at least
+    /// 1 (so a width animated up from 0 appears at 1 px). A translucent
+    /// border shows the fill under it. A border whose width is not above 0
+    /// is left out, so the record is [`Self::fill_rrect`]'s.
     #[inline]
     pub fn fill_rrect_bordered(
         &mut self,
@@ -1255,15 +1253,22 @@ impl PaintCx<'_> {
     }
 
     /// Draw only `border`, inside the edge of `rect` rounded by `radii`:
-    /// one record, a bordered fill whose fill is clear, snapped as
-    /// [`Self::fill_rrect_bordered`]'s. A hollow ring such as a focus
+    /// one record, a bordered fill whose fill is [`Paint::CLEAR`], snapped
+    /// as [`Self::fill_rrect_bordered`]'s. A hollow ring such as a focus
     /// ring: for one 2 pt outside a control of radius `r`, the control's
     /// rect grown by 2 with radius `r + 2`. A border whose width is not
     /// above 0 draws nothing and records nothing.
+    ///
+    /// At a fractional scale the ring's and the face's snapped edges can
+    /// meet with an overlap of 0 or 1 px, not the same on each side, and
+    /// never a gap: record a ring outside a face before the face, and a
+    /// ring inside one (in a group) after it. The renderer shades the
+    /// ring's whole rect until it has a hollow early-out, so outline a
+    /// control with it, not a large panel.
     #[inline]
     pub fn stroke_rrect(&mut self, rect: [f32; 4], radii: [f32; 4], border: Border) {
         if border.width > 0.0 {
-            self.fill_rrect_bordered(rect, radii, CLEAR, border);
+            self.fill_rrect_bordered(rect, radii, Paint::CLEAR, border);
         }
     }
 
@@ -1321,13 +1326,14 @@ impl PaintCx<'_> {
     }
 
     /// Draw a line from `a` to `b` (local points), `width` points wide.
-    /// A line horizontal or vertical on the device snaps: its width rounds
-    /// to whole pixels (at least 1), its ends go to pixel edges, and an
-    /// odd-width line covers the pixel row (or column) that holds its
-    /// coordinate, from `floor(v)` to `floor(v) + 1` in device pixels. So a
-    /// line at a node's bottom edge (`y` = its height) draws just below
-    /// the node; a divider along that edge goes half a point inside, at
-    /// `height - 0.5`. Other lines are not moved.
+    /// Under a row of whole quarter turns, a line horizontal or vertical
+    /// on the device snaps: its width rounds to whole pixels (at least 1,
+    /// so a width animated up from 0 appears at 1 px), its ends go to
+    /// pixel edges, and its centre goes to the centre of the pixel that
+    /// holds it (an odd width) or to the nearest pixel edge (an even one).
+    /// So a line at a node's bottom edge (`y` = its height) draws its
+    /// lower half below the node; a divider along that edge goes at
+    /// `height - width / 2`. Other lines are not moved.
     #[inline]
     pub fn draw_line(&mut self, a: [f32; 2], b: [f32; 2], width: f32, paint: Paint) {
         let line = self.line(a, b, width, paint).with_common_flags(flags::SNAP);
@@ -1336,7 +1342,10 @@ impl PaintCx<'_> {
 
     /// Draw a line from `a` to `b` (local points) one device pixel wide at
     /// every scale, for dividers and grid lines; it snaps as
-    /// [`Self::draw_line`]'s lines do.
+    /// [`Self::draw_line`]'s lines do, so it covers the pixel row (or
+    /// column) that holds its coordinate. A divider along a node's bottom
+    /// edge goes just inside it, at `height - 0.25`, which is inside the
+    /// edge's last pixel row at every scale up to 4.
     #[inline]
     pub fn draw_hairline(&mut self, a: [f32; 2], b: [f32; 2], paint: Paint) {
         let line = self
