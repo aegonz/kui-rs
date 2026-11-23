@@ -219,18 +219,11 @@ impl DebugOwner {
         }
     }
 
-    /// Whether a thread has used the engine (always `false` in a release
-    /// build, which keeps no owner).
-    #[cfg(test)]
+    /// Whether a thread has used the engine. Only a debug build keeps an
+    /// owner, so only a debug test asks.
+    #[cfg(all(test, debug_assertions))]
     const fn owned(&self) -> bool {
-        #[cfg(debug_assertions)]
-        {
-            self.thread.is_some()
-        }
-        #[cfg(not(debug_assertions))]
-        {
-            false
-        }
+        self.thread.is_some()
     }
 }
 
@@ -631,8 +624,8 @@ impl TextEngine {
     }
 
     /// Whether a thread has used the engine since it was built or last
-    /// released (debug builds; `false` in release).
-    #[cfg(test)]
+    /// released (debug test builds only: a release build keeps no owner).
+    #[cfg(all(test, debug_assertions))]
     pub(crate) const fn owned(&self) -> bool {
         self.owner.owned()
     }
