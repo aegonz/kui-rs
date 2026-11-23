@@ -16,10 +16,10 @@
 //! makes the window's host calls, and the window loop on the window's own
 //! UI thread.
 //!
-//! With `testing`, [`testing`] steps a `CoreWindow` headless through
-//! kui-host's real window loop on a scripted clock, at production scale,
-//! with a deterministic font: the floors and the incremental oracle run on
-//! it.
+//! With the `testing` feature, the `testing` module steps a `CoreWindow`
+//! headless through kui-host's real window loop on a scripted clock, at
+//! production scale, with a deterministic font: the floors and the
+//! incremental oracle run on it.
 //!
 //! kui-core and kui-host name no part of this crate
 //! (kui-core's `tests/dependency_gate.rs`).

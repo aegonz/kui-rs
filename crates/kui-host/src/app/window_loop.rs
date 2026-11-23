@@ -67,7 +67,7 @@
 //! [`Presentation::ready`]); it includes the acquire's
 //! wait for a drawable, which starting earlier cannot shorten when a
 //! refresh frees the drawable. A sample above 4 times the window's median
-//! that arrives alone is left out ([`WorkEstimate`]). Cost per frame over
+//! that arrives alone is left out (`WorkEstimate`). Cost per frame over
 //! the slot path: one decide, one reading (a scan of eight slots), one p95
 //! update of a 64-sample window (two sorts of at most 64 integers on the
 //! stack), the rest check (an instant compare and a count); no lock, no

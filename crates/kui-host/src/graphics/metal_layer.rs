@@ -1,10 +1,10 @@
 //! The window surface's `CAMetalLayer` (macOS).
 //!
-//! KUI makes the window's Metal layer itself, a [`WindowLayer`], and gives
+//! KUI makes the window's Metal layer itself, a `WindowLayer`, and gives
 //! it to wgpu when it creates the window's surface
-//! ([`create_window_surface`]). wgpu-hal then keeps it behind a lock
+//! (`create_window_surface`). wgpu-hal then keeps it behind a lock
 //! (`wgpu_hal::metal::Surface::render_layer`) and calls its `nextDrawable`
-//! for every drawable it acquires; [`configure_layer`] reaches it through
+//! for every drawable it acquires; `configure_layer` reaches it through
 //! `wgpu::Surface::as_hal`, which finds no layer when the surface is not a
 //! Metal surface. The layer sits where raw-window-metal put the one wgpu
 //! made before: a sublayer of the view's own layer that follows its bounds
