@@ -59,9 +59,10 @@
 //! The containers are bodies in [`crate::layout`].
 //!
 //! **Outside the frame** a [`Lease`] edits the window: states, nodes,
-//! queued-ingest inboxes, and untracked reads (`get`). No writer context
-//! holds one, so phase code cannot read a cell untracked. Removing a state
-//! drops the inboxes it owns: each is closed and its id freed.
+//! queued-ingest inboxes and latest maps, and untracked reads (`get`). No
+//! writer context holds one, so phase code cannot read a cell untracked.
+//! Removing a state drops the inboxes and maps it owns: each is closed and
+//! its id freed.
 //!
 //! **Demand** ([`Phases::pending_class`]): the class of the work waiting,
 //! from the pending sources' lane summaries, for the scheduler's latch
@@ -134,6 +135,7 @@ pub use text::{TextConfig, TextSize};
 use crate::cells::{CellId, Changes, Rows};
 use crate::inbox::{Budget, Inbox};
 use crate::input::{CursorIcon, Event, Handled};
+use crate::latest_map::{Key, LatestMap};
 use crate::layout::{Constraints, ParentData, Size, snap_size};
 use crate::node::{
     LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeKind, NodeRef, NodeTable, Unmounted,
@@ -942,6 +944,37 @@ impl<E: Send + 'static, S: Send + 'static> Ingest for Owned<E, S> {
 
     fn id(&self) -> CellId {
         self.inbox.id()
+    }
+}
+
+/// A latest map a state owns: drained by the frame's ingest into the
+/// state, as an inbox is.
+struct OwnedMap<K, V, S> {
+    map: LatestMap<K, V>,
+    state: StateId<S>,
+    apply: fn(&mut S, &mut Marks, K, V),
+}
+
+impl<K: Key + 'static, V: Copy + Send + 'static, S: Send + 'static> Ingest for OwnedMap<K, V, S> {
+    fn drain(&mut self, budget: Budget, states: &mut States, marks: &mut Marks) -> usize {
+        let apply = self.apply;
+        match states.get_mut(self.state) {
+            Some(state) => {
+                self.map
+                    .drain(budget, |key, value| apply(state, marks, key, value))
+                    .applied
+            }
+            // Not reached, as for an inbox.
+            None => self.map.drain(budget, |_, _| {}).applied,
+        }
+    }
+
+    fn owner(&self) -> StateKey {
+        self.state.key()
+    }
+
+    fn id(&self) -> CellId {
+        self.map.id()
     }
 }
 
@@ -2365,6 +2398,33 @@ impl Lease<'_> {
             state,
             apply,
         }));
+    }
+
+    /// Give state `state` the latest map `map`: each frame's ingest drains
+    /// its dirty keys into the state through `apply`, within the window's
+    /// budget, as an owned inbox's events. Removing the state drops the
+    /// map.
+    ///
+    /// # Panics
+    ///
+    /// If `map` is another window's, or `state` was removed.
+    pub fn own_latest_map<K: Key + 'static, V: Copy + Send + 'static, S: Send + 'static>(
+        &mut self,
+        map: LatestMap<K, V>,
+        state: StateId<S>,
+        apply: fn(&mut S, &mut Marks, K, V),
+    ) {
+        assert!(
+            map.is_in(self.phases.changes()),
+            "a window owns only its own latest maps"
+        );
+        assert!(
+            self.phases.states.get(state).is_some(),
+            "own_latest_map for {state:?}, which was removed"
+        );
+        self.phases
+            .inboxes
+            .insert(Box::new(OwnedMap { map, state, apply }));
     }
 }
 

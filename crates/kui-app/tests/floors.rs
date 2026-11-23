@@ -4,7 +4,7 @@ use std::cell::Cell;
 
 use kui_app::testing::{Env, Harness};
 use kui_core::cells::{Latest, LatestTx, Local};
-use kui_core::inbox::{Inbox, Overflow};
+use kui_core::inbox::{Inbox, Merge};
 use kui_core::layout::{Constraints, Flex, ParentData, Size};
 use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind};
 use kui_core::phase::lane::{self, Paint};
@@ -287,7 +287,7 @@ fn wide() -> (Harness, Latest<u64>, impl FnMut(&mut Harness)) {
         ..Config::default()
     };
     let (mut harness, count, tx) = ticker_with(4, 4, config);
-    let (inbox, feed) = Inbox::new(harness.core().changes(), 8, Overflow::Block);
+    let (inbox, feed) = Inbox::new(harness.core().changes(), 8, Merge::Never);
     let root = harness.root();
     harness.edit(|lease| {
         let st = lease.insert_state(|cx| Wide {

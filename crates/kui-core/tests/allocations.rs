@@ -10,7 +10,8 @@
 
 use kui_core::ab::{CellStore, CellStoreEqual, LayoutLoad, LayoutStep};
 use kui_core::cells::{Changes, Latest, Rows, Shared, writer_waits};
-use kui_core::inbox::{Budget, Inbox, Overflow};
+use kui_core::inbox::{Budget, Inbox, Merge};
+use kui_core::latest_map::LatestMap;
 use kui_core::layout::{Constraints, Size};
 use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind};
 use kui_core::phase::{
@@ -167,8 +168,8 @@ fn the_layout_frames_allocate_nothing() {
 #[test]
 fn a_steady_inbox_burst_allocates_nothing() {
     let changes = Changes::new(8, || {});
-    let (mut ticks, tick_tx) = Inbox::new(&changes, 256, Overflow::Block);
-    let (mut pages, mut page_tx) = Inbox::new(&changes, 8, Overflow::Block);
+    let (mut ticks, tick_tx) = Inbox::new(&changes, 256, Merge::Never);
+    let (mut pages, mut page_tx) = Inbox::new(&changes, 8, Merge::Never);
     let mut total = 0_u64;
     let mut burst = |round: u64| {
         for k in 0..200 {
@@ -198,6 +199,113 @@ fn a_steady_inbox_burst_allocates_nothing() {
     });
     assert_eq!(measured, 0);
     assert!(total > 0);
+}
+
+/// A chart feed's bar update (ADR-054 D6, amended): its indicator values
+/// in a pooled buffer.
+#[derive(Debug, Default)]
+struct BarUpdate {
+    key: u64,
+    close: f64,
+    values: Vec<f64>,
+    hits: u64,
+    event_flags: u32,
+    last: bool,
+}
+
+/// An update folds into a waiting update of its bar, never across the
+/// bar's last event: the two swap (so the buffers move, and the new one
+/// goes back to the producer) and the flags OR.
+fn merge_update(tail: &mut BarUpdate, new: &mut BarUpdate) -> bool {
+    if tail.last || new.last || tail.key != new.key {
+        return false;
+    }
+    let (hits, event_flags) = (tail.hits | new.hits, tail.event_flags | new.event_flags);
+    std::mem::swap(tail, new);
+    tail.hits = hits;
+    tail.event_flags = event_flags;
+    true
+}
+
+/// F-272: the allocations of `rounds` bursts after a warm-up of three, a
+/// burst being 256 bar updates in eight runs of one bar (31 merging
+/// updates and a last), half through `push_with` and half through
+/// `try_push_with`, 256 latest-map writes and a four-key `set_all`, then
+/// the window's take and both drains. `fresh`: the control, each update
+/// pushed with a new buffer.
+fn merged_burst(rounds: u64, fresh: bool) -> u64 {
+    let changes = Changes::new(8, || {});
+    let (mut bars, mut bar_tx) = Inbox::new(&changes, 64, Merge::Tail(merge_update));
+    let (mut book, book_tx) = LatestMap::<u32, (f64, u64)>::new(&changes, 128, (0.0, 0));
+    let mut total = 0_u64;
+    let mut burst = |round: u64| {
+        for k in 0..256_u64 {
+            let fill = |update: &mut BarUpdate| {
+                update.key = round * 8 + k / 32;
+                update.close = k as f64;
+                update.values.clear();
+                update.values.extend((0..8).map(|v| (k + v) as f64));
+                update.hits = 1 << (k % 64);
+                update.event_flags = 1 << (k % 8);
+                update.last = k % 32 == 31;
+            };
+            if fresh {
+                let mut update = BarUpdate {
+                    values: Vec::with_capacity(8),
+                    ..BarUpdate::default()
+                };
+                fill(&mut update);
+                bar_tx.push(update).unwrap();
+            } else if k % 2 == 0 {
+                bar_tx.push_with(fill).unwrap();
+            } else {
+                bar_tx.try_push_with(fill).unwrap();
+            }
+            book_tx.set((k % 128) as u32, (k as f64, round)).unwrap();
+        }
+        book_tx
+            .set_all(&[
+                (1, (1.0, round)),
+                (2, (2.0, round)),
+                (3, (3.0, round)),
+                (4, (4.0, round)),
+            ])
+            .unwrap();
+        changes.take(|_| {});
+        let drained = bars.drain(Budget::UNLIMITED, |update| {
+            total += u64::from(update.hits.count_ones()) + update.values.len() as u64;
+        });
+        assert_eq!(drained.applied, 16, "eight runs of two events");
+        book.drain(Budget::UNLIMITED, |key, (_, round)| {
+            total += u64::from(key) + round
+        });
+    };
+    for round in 0..3 {
+        burst(round);
+    }
+    let measured = allocations(|| {
+        for round in 3..3 + rounds {
+            burst(round);
+        }
+    });
+    assert!(total > 0);
+    measured
+}
+
+/// F-272: a steady burst merging at every push, through the blocking and
+/// the non-blocking push, and a latest map's writes and drains, allocate
+/// nothing on either side: a merge swaps the pooled buffers, and the map's
+/// lists are sized to its keys.
+#[test]
+fn a_steady_merged_burst_and_latest_map_allocate_nothing() {
+    assert_eq!(merged_burst(200, false), 0);
+}
+
+/// The control: the same burst with a new buffer for each update counts
+/// one allocation an update, so the floor's zero is a reading.
+#[test]
+fn a_merged_burst_of_fresh_buffers_counts_them() {
+    assert!(merged_burst(20, true) >= 20 * 256);
 }
 
 /// A body whose box allocates: the mount churn floor's control.

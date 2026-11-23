@@ -14,7 +14,7 @@ use kui_records::{DeltaCapacity, FrameDelta};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 
 use crate::cells::{Changes, Latest, LatestTx, Local, Rows, Shared, SharedTx};
-use crate::inbox::{Budget, Inbox, InboxTx, Overflow};
+use crate::inbox::{Budget, Inbox, InboxTx, Merge};
 use crate::input::{Input, Pending, Point, Stamp};
 use crate::layout::{Constraints, Flex, Grid, ParentData, Size, Track};
 use crate::node::{MountSpec, NodeFlags, NodeId, NodeKind};
@@ -58,7 +58,7 @@ impl CellStore {
         let local = Local::tracked([0_u64; 4], 64);
         let (latest, latest_tx) = Latest::new(&changes, (0.0_f64, 0_u64));
         let (shared, shared_tx) = Shared::new(&changes, vec![0_u64; 64]);
-        let (inbox, inbox_tx) = Inbox::new(&changes, 256, Overflow::Block);
+        let (inbox, inbox_tx) = Inbox::new(&changes, 256, Merge::Never);
         Self {
             rows: Rows::new(&changes),
             marks: Marks::new(),

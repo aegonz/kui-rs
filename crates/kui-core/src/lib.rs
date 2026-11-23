@@ -6,7 +6,8 @@
 //! core crate; `tests/dependency_gate.rs` holds both lines.
 //!
 //! Its modules land in the state-model stage, one PR each:
-//! - [`cells`] and [`inbox`]: the write primitives (S1, S2);
+//! - [`cells`] and [`inbox`]: the write primitives (S1, S2), and
+//!   [`latest_map`], the inbox's keyed latest-wins sibling (F-272);
 //! - [`node`], [`handle`] and [`slots`]: the node table, handles and child
 //!   slots (S3);
 //! - [`visits`]: the visit counts the headless harness holds a frame's
@@ -27,6 +28,7 @@ pub mod cells;
 pub mod handle;
 pub mod inbox;
 pub mod input;
+pub mod latest_map;
 pub mod layout;
 pub mod node;
 #[cfg(not(all(test, loom)))]

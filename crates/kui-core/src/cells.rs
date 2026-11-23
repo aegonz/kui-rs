@@ -1,7 +1,8 @@
 //! The state cells the app writes: `Local`, `Latest` and `Shared`.
 //!
 //! Three of the four write primitives (ADR-048 §2; the fourth is the
-//! [`crate::inbox`]), chosen by the shape of the data:
+//! [`crate::inbox`], with its keyed sibling [`crate::latest_map`]), chosen
+//! by the shape of the data:
 //! - [`Local<T>`]: owned by the UI thread inside a state, and mutated in
 //!   place during ingest or a phase's queued write; no lock, no atomic, no
 //!   copy. Its edits mark its readers through the window's `Marks`.
