@@ -47,7 +47,9 @@
 //! used). Without them (another platform, or that check failing) winit's
 //! phase alone decides: `Started` begins a direct sequence, `Moved` goes on
 //! with the open sequence or is a signal with none open, and `Ended` and
-//! `Cancelled` end the open one; momentum is then not told apart.
+//! `Cancelled` end the open one; momentum is then not told apart. On
+//! Wayland a smooth wheel sends no end at all, so its sequence would never
+//! end: an idle end is owed when Linux work starts (F-263).
 //!
 //! A touch, or the fingers' begin or change over a running momentum,
 //! first ends the open sequence with a cancel (a touch during momentum:

@@ -15,7 +15,7 @@
 //! winit queues a handler for later when the handler is already running (a
 //! re-entrant dispatch); the current event can then be a newer one of the
 //! same type. The age bound and the order bound keep such a stamp within
-//! [`MAX_OS_EVENT_AGE`] before its receipt and never before the previous
+//! `MAX_OS_EVENT_AGE` before its receipt and never before the previous
 //! stamp. Focus changes and file drops have no OS event time: AppKit
 //! delivers them as notifications or drag callbacks. A focus change is
 //! stamped with its receipt ([`EventClock::receipt`]), which is not counted
