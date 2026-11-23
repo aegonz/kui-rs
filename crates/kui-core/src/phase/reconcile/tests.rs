@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::marker::PhantomData;
+use std::time::Instant;
 
 use kui_records::{DeltaCapacity, FrameDelta};
 
@@ -9,6 +10,7 @@ use super::super::lane::Lane;
 use super::super::*;
 use super::AlwaysRebuild;
 use crate::cells::Local;
+use crate::input::{Button, Input, Key, Modifiers, NamedKey, Pending, Stamp, Text};
 use crate::node::RecordReserve;
 
 /// A child of the list: key, props, and what it does ([`Does`]).
@@ -1629,40 +1631,71 @@ fn a_nested_subtree_is_compared_whole_and_a_component_is_skipped_whole() {
     assert_eq!(w.item(grand).runs(), grand_runs, "5's child did not run");
 }
 
-/// A reconcile's child that takes the pointer and the focus. A down's
-/// handler logs the props it reads and captures the pointer; a move's
-/// takes the focus.
+/// A reconcile's child that takes the pointer and the focus, and logs
+/// each event it gets with the props its handler reads.
 #[derive(Default)]
 struct Tap {
-    /// Each down's props, read as a `u64` and as a `u32`.
-    seen: Vec<(Option<u64>, Option<u32>)>,
+    /// Each event: its kind and the props read as a `u64` ("-" for
+    /// none), marked "u32!" if a `u32` read found any.
+    log: Vec<String>,
+    /// Each down's context: node, origin, size, stamps and clock sample.
+    downs: Vec<(NodeId, Point, Size, Stamp, Instant)>,
+    /// It handles nothing, so its pointer events bubble to its parent.
+    passes: bool,
 }
 
 impl Body for Tap {
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        cx.stack();
         cx.constraints().constrain(Size::new(100.0, 100.0))
     }
 
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        let props = cx.props::<u64>();
+        let kind = match event {
+            Event::Down { .. } => "down",
+            Event::Up { .. } => "up",
+            Event::Move { .. } => "move",
+            Event::Click { .. } => "click",
+            Event::Key { .. } => "key",
+            Event::FocusGained => "gained",
+            Event::FocusLost => "lost",
+            _ => "other",
+        };
+        let wrong = if cx.props::<u32>().is_some() {
+            " u32!"
+        } else {
+            ""
+        };
+        let shown = props.map_or_else(|| "-".to_owned(), u64::to_string);
+        self.log.push(format!("{kind} {shown}{wrong}"));
+        if self.passes {
+            return Handled::No;
+        }
+        // `props` is still held: the context's verbs follow the read.
         match event {
             Event::Down { .. } => {
-                let props = cx.props::<u64>();
-                // The read outlives the context's borrow: a write follows it.
                 cx.capture();
-                self.seen.push((props.copied(), cx.props::<u32>().copied()));
-                Handled::Yes
+                let at = (cx.node(), cx.origin(), cx.size(), cx.stamp(), cx.now());
+                self.downs.push(at);
             }
             Event::Move { .. } => {
+                cx.release();
                 cx.focus();
-                Handled::Yes
             }
-            _ => Handled::No,
+            // A focus event's handler cannot take the focus.
+            Event::FocusGained | Event::FocusLost => cx.focus(),
+            _ => {}
         }
+        assert!(props.is_some(), "a reconcile made it");
+        Handled::Yes
     }
 }
 
 /// A root whose Build names the list's entries as [`Tap`]s, each 100
-/// points wide, side by side, taking the pointer and the focus.
+/// points wide, side by side, taking the pointer and the focus. An entry
+/// that does [`Does::GRAND`] nests a passing `Tap` in its own, bound to
+/// its props plus 100.
 #[derive(Default)]
 struct Taps {
     st: Option<StateId<Items>>,
@@ -1685,11 +1718,19 @@ impl Body for Taps {
             ..MountSpec::new(NodeKind::new(1))
         };
         cx.children(|kids| {
-            for &(key, props, _) in list {
-                ids.push(
-                    kids.child_with(key, spec, props, Tap::default)
-                        .expect("a mount"),
-                );
+            for &(key, props, does) in list {
+                let id = kids.child_with(key, spec, props, Tap::default);
+                ids.push(id.expect("a mount"));
+                if does & Does::GRAND != 0 {
+                    let passes = || Tap {
+                        passes: true,
+                        ..Tap::default()
+                    };
+                    let mut inner = kids.nest(ids[ids.len() - 1]);
+                    inner
+                        .child_with(0, spec, props + 100, passes)
+                        .expect("a mount");
+                }
             }
         });
     }
@@ -1714,60 +1755,91 @@ impl Window {
         w
     }
 
-    /// Dispatch `inputs` now.
-    fn send(&mut self, inputs: &[crate::input::Input]) {
-        let mut pending = crate::input::Pending::new();
+    /// Dispatch `inputs` at `now`.
+    fn send_at(&mut self, inputs: &[Input], now: Instant) {
+        let mut pending = Pending::new();
         for &input in inputs {
             pending.push(input);
         }
-        self.phases
-            .dispatch(&mut pending, std::time::Instant::now());
+        self.phases.dispatch(&mut pending, now);
+    }
+
+    /// Dispatch `inputs` now.
+    fn send(&mut self, inputs: &[Input]) {
+        self.send_at(inputs, Instant::now());
     }
 
     fn tap(&self, node: NodeId) -> &Tap {
         self.phases.body::<Tap>(node).expect("a tap, seen through")
     }
+
+    /// `node`'s log lines of the kinds in `kinds`.
+    fn seen(&self, node: NodeId, kinds: &[&str]) -> Vec<String> {
+        let log = &self.tap(node).log;
+        let kind = |line: &String| line.split(' ').next().unwrap_or_default().to_owned();
+        log.iter()
+            .filter(|line| kinds.contains(&kind(line).as_str()))
+            .cloned()
+            .collect()
+    }
 }
 
-fn pointer(down: Option<bool>, x: f32, y: f32) -> crate::input::Input {
-    use crate::input::{Button, Input, Modifiers, Stamp};
-    let (at, stamp) = (Point::new(x, y), Stamp::at(std::time::Instant::now()));
+/// A move (`down` `None`), a down or an up at `(x, y)`, stamped `at`.
+fn pointer_at(down: Option<bool>, x: f32, y: f32, at: Instant) -> Input {
+    let (point, stamp) = (Point::new(x, y), Stamp::at(at));
     let (button, modifiers) = (Button::Primary, Modifiers::NONE);
     match down {
-        None => Input::Move { at, stamp },
+        None => Input::Move { at: point, stamp },
         Some(true) => Input::Down {
             button,
-            at,
+            at: point,
             modifiers,
             stamp,
         },
         Some(false) => Input::Up {
             button,
-            at,
+            at: point,
             modifiers,
             stamp,
         },
     }
 }
 
+fn pointer(down: Option<bool>, x: f32, y: f32) -> Input {
+    pointer_at(down, x, y, Instant::now())
+}
+
+/// A press and release at `(x, y)`: a down, an up and a click.
+fn press(x: f32, y: f32) -> [Input; 2] {
+    [pointer(Some(true), x, y), pointer(Some(false), x, y)]
+}
+
 /// A reconcile's child's handler reads the props it is bound to
-/// (`EventCx::props`), as of its input, and `None` for another type. The
-/// read is untracked: an unequal rebind re-runs no lane of a child whose
-/// lanes read nothing, and its next handler sees the new props.
+/// (`EventCx::props`) in a pointer event, a gesture and a key, and `None`
+/// for another type. The read is untracked: an unequal rebind re-runs no
+/// lane of a child whose lanes read nothing, and its next handler sees
+/// the new props.
 #[test]
 fn a_handler_reads_its_props_untracked() {
     let mut w = Window::taps(vec![(0, 7, 0), (1, 9, 0)]);
     let ids = w.root::<Taps>().ids.clone();
-    w.send(&[
-        pointer(Some(true), 50.0, 50.0),
-        pointer(Some(false), 50.0, 50.0),
-    ]);
-    w.send(&[
-        pointer(Some(true), 150.0, 50.0),
-        pointer(Some(false), 150.0, 50.0),
-    ]);
-    assert_eq!(w.tap(ids[0]).seen, [(Some(7), None)]);
-    assert_eq!(w.tap(ids[1]).seen, [(Some(9), None)]);
+    w.send(&press(50.0, 50.0));
+    w.send(&press(150.0, 50.0));
+    let key = Input::Key {
+        key: Key::Named(NamedKey::Enter),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+        text: Text::EMPTY,
+        stamp: Stamp::at(Instant::now()),
+    };
+    w.send(&[key]);
+    let kinds = ["down", "up", "click", "key"];
+    assert_eq!(w.seen(ids[0], &kinds), ["down 7", "up 7", "click 7"]);
+    assert_eq!(
+        w.seen(ids[1], &kinds),
+        ["down 9", "up 9", "click 9", "key 9"]
+    );
     let visits = w.set_list(vec![(0, 8, 0), (1, 9, 0)]);
     assert_eq!(w.root::<Taps>().ids, ids, "kept");
     assert_eq!((visits.compares(), visits.skips()), (2, 1));
@@ -1777,15 +1849,37 @@ fn a_handler_reads_its_props_untracked() {
         "the root's Build alone ran: no lane of the rebound child"
     );
     assert_eq!(visits.lane(BUILD), 1);
-    w.send(&[
-        pointer(Some(true), 50.0, 50.0),
-        pointer(Some(false), 50.0, 50.0),
-    ]);
-    assert_eq!(w.tap(ids[0]).seen, [(Some(7), None), (Some(8), None)]);
+    w.send(&press(50.0, 50.0));
+    assert_eq!(w.seen(ids[0], &["down"]), ["down 7", "down 8"]);
+    for id in ids {
+        assert!(!w.tap(id).log.iter().any(|line| line.contains("u32!")));
+    }
 }
 
-/// What a reconcile's child's handler asks comes back to the dispatch:
-/// a down's capture holds the pointer, and a move's focus moves the focus.
+/// A reconcile's child's handler sees its own node, origin and size, and
+/// the input's stamps and the dispatch's clock sample.
+#[test]
+fn a_reconciled_handlers_context_is_its_own() {
+    let mut w = Window::taps(vec![(0, 7, 0), (1, 9, 0)]);
+    let ids = w.root::<Taps>().ids.clone();
+    let (at, now) = (Instant::now(), Instant::now());
+    w.send_at(&[pointer_at(Some(true), 150.0, 50.0, at)], now);
+    assert_eq!(
+        w.tap(ids[1]).downs,
+        [(
+            ids[1],
+            Point::new(100.0, 0.0),
+            Size::new(100.0, 100.0),
+            Stamp::at(at),
+            now
+        )]
+    );
+}
+
+/// What a reconcile's child's handler asks comes back to the dispatch: a
+/// down's capture holds the pointer, a captured move's release gives it
+/// back, and a move's focus moves the focus. A focus event's handler
+/// asks for it and does not get it.
 #[test]
 fn a_reconciled_handlers_asks_come_back() {
     let mut w = Window::taps(vec![(0, 7, 0), (1, 9, 0)]);
@@ -1793,14 +1887,30 @@ fn a_reconciled_handlers_asks_come_back() {
     w.send(&[pointer(Some(true), 50.0, 50.0)]);
     assert_eq!(w.phases.captor(), Some(ids[0]), "the down captured");
     assert_eq!(w.phases.focused(), Some(ids[0]), "the down focused it");
-    w.send(&[pointer(Some(false), 50.0, 50.0)]);
-    assert_eq!(w.phases.captor(), None);
+    w.send(&[pointer(None, 60.0, 50.0)]);
+    assert_eq!(w.phases.captor(), None, "the captured move released");
     w.send(&[pointer(None, 150.0, 50.0)]);
     assert_eq!(
         w.phases.focused(),
         Some(ids[1]),
         "the move's handler took it"
     );
+    assert_eq!(w.seen(ids[0], &["lost"]), ["lost 7"]);
+    assert_eq!(w.seen(ids[1], &["gained"]), ["gained 9"]);
+}
+
+/// An event a reconcile's grandchild leaves bubbles to its bound parent,
+/// whose handler reads its own props, not the grandchild's.
+#[test]
+fn a_bubbled_event_reads_each_nodes_own_props() {
+    let mut w = Window::taps(vec![(0, 7, Does::GRAND), (1, 9, 0)]);
+    let ids = w.root::<Taps>().ids.clone();
+    let inner = w.phases.nodes().children(ids[0]).expect("a tap").first();
+    let inner = inner.expect("the nested tap");
+    w.send(&[pointer(Some(true), 50.0, 50.0)]);
+    assert_eq!(w.seen(inner, &["down"]), ["down 107"]);
+    assert_eq!(w.seen(ids[0], &["down"]), ["down 7"]);
+    assert_eq!(w.phases.captor(), Some(ids[0]), "the parent handled it");
 }
 
 /// A plain node's handler reads no props.
@@ -1812,12 +1922,16 @@ fn a_plain_nodes_handler_reads_no_props() {
         flags: NodeFlags::POINTER,
         ..MountSpec::new(NodeKind::new(1))
     };
+    let tap = Tap {
+        passes: true,
+        ..Tap::default()
+    };
     let plain = w
         .phases
         .lease()
-        .mount(Some(root), At::End, spec, Tap::default())
+        .mount(Some(root), At::End, spec, tap)
         .unwrap();
     w.frame();
     w.send(&[pointer(Some(true), 50.0, 50.0)]);
-    assert_eq!(w.tap(plain).seen, [(None, None)]);
+    assert_eq!(w.seen(plain, &["down"]), ["down -"]);
 }
