@@ -20,7 +20,7 @@
 //! submit, by the frame thread's wait ([`PaceWait`]).
 //!
 //! On macOS the surface sits on the window's own Metal layer
-//! ([`super::metal_layer`]), which reports each drawable's presented time
+//! (`super::metal_layer`), which reports each drawable's presented time
 //! into a ring: [`WindowSurface::drain_presented`] reads it. After each
 //! submit, an empty sentinel command buffer on the GPU's queue measures
 //! the GPU's time ([`GpuCompletion`]). A paced frame commits it before the

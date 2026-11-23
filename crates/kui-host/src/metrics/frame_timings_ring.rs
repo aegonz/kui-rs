@@ -57,7 +57,7 @@ impl FrameTimingsRing {
     }
 
     /// Apply a drawable's presented `reading` to the newest record with
-    /// `frame_id`, searching at most `AMEND_SCAN` records back.
+    /// `frame_id`, searching at most 32 records back (`AMEND_SCAN`).
     /// Returns a copy of the amended record, or `None` when no record
     /// matched.
     ///
