@@ -96,12 +96,15 @@ pub(crate) struct Gone {
 
 /// For damage, since the last drawn frame ([`Store::drawn`]): the drawn
 /// runs removed, replaced by runs of another shape, or moved in painter's
-/// order (their old boxes), and the segments written (their runs' new
-/// boxes). Only these notes damage anything: an edit that notes nothing
-/// (an order key set to the value it has, or one for a stale generation)
-/// leaves the picture as it is; a key that changes notes its runs gone,
-/// whether or not painter's order moves. Reserved at [`DAMAGE_NOTES`]; past either, `overflow`, and the
-/// frame is full damage. Taken only while `on` ([`Store::set_noting`]).
+/// order by an order edit or by a rekey that fell back to one (their old
+/// boxes), and the segments written (their runs' new boxes). Only these
+/// notes damage anything: an edit that notes nothing (an order key set to
+/// the value it has, or one for a stale generation) leaves the picture as
+/// it is. A key changed by an order edit, or by a rekey that fell back to
+/// one, notes its runs gone, whether or not painter's order moves; a
+/// rekey that keeps the order notes nothing. Reserved at
+/// [`DAMAGE_NOTES`]; past either, `overflow`, and the frame is full
+/// damage. Taken only while `on` ([`Store::set_noting`]).
 #[derive(Debug)]
 struct Notes {
     gone: Vec<Gone>,

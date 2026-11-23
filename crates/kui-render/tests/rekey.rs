@@ -363,11 +363,18 @@ fn a_respread_frame_sorts_lays_out_and_builds_nothing() {
         std::thread::yield_now();
     }
     let frames = window.counters().frames;
+    let before = window.counters().store;
     let mut delta = FrameDelta::new();
     let rekeyed = scene.respread(&mut delta, 4, 8);
     assert!(!rekeyed.is_empty());
     window.apply(&delta);
     let report = window.render(&target);
+    let store = window.counters().store;
+    assert_eq!(
+        (store.rekeys - before.rekeys, store.rekey_fallbacks),
+        (rekeyed.len() as u64, before.rekey_fallbacks),
+        "the store wrote every key, with no fallback"
+    );
     assert_eq!(report.outcome, Outcome::IdenticalComposite, "{report:?}");
     assert_eq!((report.frame, report.draws), (0, 0));
     assert_eq!(window.counters().frames, frames, "no frame submitted");
@@ -442,9 +449,15 @@ fn rekeys_that_break_the_order_draw_as_moves() {
     }
     let (mut window, target) = new_window();
     window.apply(&scene.full());
-    window.render_full(&target);
+    assert_eq!(window.render(&target).outcome, Outcome::Full);
+    // Drawn with damage: a fallback's moves note where their runs drew.
     let check = |window: &mut WindowRenderer, scene: &Scene, what: &str| {
-        window.render_full(&target);
+        let report = window.render(&target);
+        assert_ne!(
+            report.outcome,
+            Outcome::IdenticalComposite,
+            "{what}: {report:?}"
+        );
         assert_eq!(
             differing(&target.read_pixels(&shared), &fresh(scene)),
             0,
@@ -676,6 +689,7 @@ fn random_rekeys_draw_what_a_new_window_draws() {
     let mut newer = FrameDelta::with_capacity(DeltaCapacity::STARTING);
     let mut full;
     let (mut folds, mut fulls, mut rekeyed_frames, mut unrendered) = (0u32, 0u32, 0u32, 0u32);
+    let (mut damaged, mut identical) = (0u32, 0u32);
     for frame in 1..=FRAMES {
         let delta = if rng.below(100) == 0 {
             fulls += 1;
@@ -700,7 +714,13 @@ fn random_rekeys_draw_what_a_new_window_draws() {
             unrendered += 1;
             continue;
         }
-        window.render_full(&target);
+        // The window under test draws with damage; the reference, a new
+        // window's whole picture.
+        match window.render(&target).outcome {
+            Outcome::Damaged(_) => damaged += 1,
+            Outcome::IdenticalComposite => identical += 1,
+            _ => {}
+        }
         reference.apply(&scene.full());
         reference.render_full(&reference_target);
         let differ = differing(
@@ -712,9 +732,11 @@ fn random_rekeys_draw_what_a_new_window_draws() {
     let store = window.counters().store;
     eprintln!(
         "rekeys: {FRAMES} frames, {rekeyed_frames} with rekeys, {} keys written, {} fallbacks, \
-         {folds} folds, {fulls} FULL, {unrendered} not rendered, {} sorts",
+         {folds} folds, {fulls} FULL, {unrendered} not rendered, {} sorts, {damaged} damaged, \
+         {identical} identical",
         store.rekeys, store.rekey_fallbacks, store.sorts
     );
+    assert!(damaged > 100, "frames drawn as damage ran");
     assert!(folds > 500 && fulls > 5, "the folds and FULL deltas ran");
     assert!(unrendered > 500, "applies with no sort between them ran");
     assert!(store.rekey_fallbacks > 50, "the fallback ran");
