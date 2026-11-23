@@ -609,6 +609,13 @@ impl Kids<'_> {
 
     /// Bind `node` to `props`: equal, a skip; unequal, its masked lanes
     /// dirty. `Err(props)` when it is not a `B` bound to a `P`.
+    ///
+    /// Always inlined into its one caller, `child_with`: it runs once per
+    /// named child per re-run, and a call costs each child about 23
+    /// instructions (`core/reconcile_10k_equal`, +16 % when the cursor
+    /// lookup tipped it out of line).
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn rebind<B: Body, P: PartialEq + Send + 'static>(
         &mut self,
         node: NodeId,
@@ -705,9 +712,7 @@ impl<B, P> Bound<B, P> {
 
 /// After an unequal rebind: when `node` has `CURSOR`, the next hover re-test
 /// asks for the cursor again ([`Tree`]'s `cursor_rebound`). Out of line and
-/// not generic, so each `rebind` stays small enough to inline into the
-/// reconcile loop: inlined, this lookup cost every child about 25
-/// instructions a frame, equal ones too (`core/reconcile_10k_equal`).
+/// not generic, so the inlined `rebind` stays small.
 #[inline(never)]
 fn note_cursor_rebind(tree: &mut Tree, node: NodeId) {
     tree.cursor_rebound = tree
