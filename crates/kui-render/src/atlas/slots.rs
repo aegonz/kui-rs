@@ -54,8 +54,10 @@ pub struct GlyphStats {
     /// Slot-table entries written.
     pub entries_written: u64,
     /// Glyph records applied whose slot's generation is not the one
-    /// assigned to it (a pending slot's records excluded): they draw
-    /// nothing. Counted only while the window counts its glyph records
+    /// assigned to it, or is 0: they draw nothing. The records of a slot
+    /// assigned at their generation that shows nothing (pending or
+    /// unplaced) are not counted here: [`Self::pending`] and
+    /// [`Self::unplaced`] count their slots. Counted only while the window counts its glyph records
     /// (`testing` or `metrics`): the count scans the delta's records.
     pub stale: u64,
     /// Glyph records applied whose slot index is past the glyph slots:
@@ -394,8 +396,11 @@ mod tests {
         assert_eq!(offsets, [48, 144]);
         assert_eq!(writes.0[0].1.generation(), 1);
         assert_eq!(table.entry(9).1, ids[1]);
-        let stats = table.stats();
-        assert_eq!((stats.assigned, stats.resident, stats.pending), (3, 2, 1));
+        let counted = table.stats();
+        assert_eq!(
+            (counted.assigned, counted.resident, counted.pending),
+            (3, 2, 1)
+        );
         assert_eq!(atlas.lock().unwrap().refs(ids[0]), 1);
         // Slot 3 moves to key 2: key 1 loses its reference, key 2 has two.
         let moved = delta(&[(3, 2, 2)], DeltaFlags::default());

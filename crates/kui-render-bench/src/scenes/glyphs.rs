@@ -1,7 +1,9 @@
-//! The glyph scenes: 2,000 labels of eight glyphs (16,000 `GlyphRec`s) over
-//! the retained target at scale 2, one label per segment, and the same
-//! labels drawn as quads, the quad kind's equivalent the glyph kind's GPU
-//! time is read against.
+//! The glyph scenes: 2,000 labels of eight glyphs, and the same labels as
+//! quads.
+//!
+//! The labels are 16,000 `GlyphRec`s over the retained target at scale 2,
+//! one label per segment; the quads are the quad kind's equivalent, which
+//! the glyph kind's GPU time is read against.
 //!
 //! The bench cannot reach the text crate, so the glyphs are synthetic: 64
 //! coverage rasters of glyph-like sizes (10 to 14 by 16 to 22 device
@@ -120,19 +122,6 @@ impl Raster {
         }
     }
 
-    /// Its box about a glyph's origin, in points, grown by a device pixel
-    /// each side (the transformed path's reach).
-    fn bounds(&self, origin: [f32; 2]) -> [f32; 4] {
-        let [bx, by] = self.bearing.map(f32::from);
-        let [w, h] = self.size.map(f32::from);
-        [
-            origin[0] + (bx - 1.0) / SCALE,
-            origin[1] + (by - 1.0) / SCALE,
-            origin[0] + (bx + w + 1.0) / SCALE,
-            origin[1] + (by + h + 1.0) / SCALE,
-        ]
-    }
-
     /// Its box about a glyph's origin, in points.
     fn rect(&self, origin: [f32; 2]) -> [f32; 4] {
         let [bx, by] = self.bearing.map(f32::from);
@@ -186,6 +175,17 @@ impl GlyphLabels {
         }
     }
 
+    /// Assign every raster slot `n` the raster `shift` places on (modulo
+    /// the rasters): a frame that changes every slot's entry, as a theme's
+    /// new font would.
+    pub fn reassign(delta: &mut FrameDelta, shift: usize) {
+        for n in 0..RASTERS {
+            delta
+                .assign_slot(slot(n), key((n + shift) % RASTERS))
+                .expect("a glyph slot");
+        }
+    }
+
     /// The row the labels sit on.
     fn row(&self) -> RowIndex {
         if self.style.turned() {
@@ -222,7 +222,7 @@ impl GlyphLabels {
             let mut bounds = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
             let glyphs: [GlyphRec; GLYPHS] = std::array::from_fn(|k| {
                 let (n, origin) = (usize::from(self.labels[index][k]), Self::origin(index, k));
-                let b = self.rasters[n].bounds(origin);
+                let b = self.rasters[n].rect(origin);
                 bounds = [
                     bounds[0].min(b[0]),
                     bounds[1].min(b[1]),

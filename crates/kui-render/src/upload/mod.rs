@@ -374,13 +374,13 @@ impl Uploader {
     pub(crate) fn new(
         device: &wgpu::Device,
         route: UploadRoute,
-        specs: [SlabSpec; SLABS],
+        specs: &[SlabSpec; SLABS],
         staging_region_bytes: u64,
     ) -> Self {
         let mapped = (route == UploadRoute::Mapped)
             .then(|| {
                 let mut slabs = Vec::with_capacity(SLABS);
-                for spec in &specs {
+                for spec in specs {
                     // COPY_DST: a staged frame's copies land in the slab.
                     let usage = spec.usage | wgpu::BufferUsages::COPY_DST;
                     slabs.push(Slab::Mapped(MappedSlab::new(
@@ -410,7 +410,7 @@ impl Uploader {
         Self {
             route,
             slabs,
-            specs,
+            specs: *specs,
             staging,
             completion: Completion::default(),
             mode: Mode::Undecided,

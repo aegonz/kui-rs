@@ -355,8 +355,8 @@ pub struct SceneRun {
     /// Frames are drawn with `render`, else `render_full`.
     damaged: bool,
     /// The FULL frame's bytes: what its delta and the renderer's derived
-    /// streams (resolved rows, globals, the dash table, the order ring)
-    /// carried, and what was uploaded. The record and palette bytes come
+    /// streams (resolved rows, the slot table, globals, the dash table, the
+    /// order ring) carried, and what was uploaded. The record and palette bytes come
     /// from the delta; the derived streams from the renderer's own reports,
     /// so only the first two are checked independently.
     pub setup_bytes: (u64, u64),
@@ -392,8 +392,11 @@ impl SceneRun {
             .sum();
         let applied = window.apply(&full);
         let frame = window.render_full(&target);
-        let derived =
-            applied.row_bytes + frame.globals_bytes + frame.dash_bytes + frame.order_bytes;
+        let derived = applied.row_bytes
+            + applied.slot_bytes
+            + frame.globals_bytes
+            + frame.dash_bytes
+            + frame.order_bytes;
         let written = quads::run_bytes(&full) + palette + derived;
         let mut run = Self {
             window,
@@ -500,6 +503,7 @@ impl SceneRun {
                 + applied.transient_bytes
                 + applied.row_bytes
                 + applied.palette_bytes
+                + applied.slot_bytes
                 + report.globals_bytes
                 + report.dash_bytes,
             poll: t1 - t0,
@@ -766,7 +770,7 @@ fn load_average() -> Option<f64> {
 /// to back, one line each on stdout. `--frames=N` sets the measured frames
 /// per phase (default 480); `--family=NAME` runs only that family's scenes
 /// (`quads`, `rrect`, `lines`, `glyphs`, `ui/list` or `ui/list_flush`), or
-/// `damage` runs the damage family alone ([`damage_main`]). With the
+/// `damage` runs the damage family alone (`damage_main`). With the
 /// `metrics` feature the list scenes also run each phase paced (sleeping,
 /// then spinning) with the per-run reference renderer, and a summary
 /// follows (`list_summary`). The flush rows and their reference

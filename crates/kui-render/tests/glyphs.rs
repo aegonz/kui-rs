@@ -1,8 +1,10 @@
 //! The glyph kind: coverage rasters from the device's glyph heap, placed
 //! by each window's slot table, judged against the oracle at 1x and 2x and
 //! on transformed rows; generations, a full heap, the SKIP contract, two
-//! windows on one atlas, clips, opacity, damage, the device grid, idle
-//! frames, and a raster written on another thread while a window draws.
+//! windows on one atlas, clips, opacity, damage (a slot write, a run's
+//! stored bounds, a zoomed move), the device grid, the rasterizer's snap,
+//! idle frames, a lost slot table, a slots reset, a scale change, a lost
+//! device, and a raster written on another thread while a window draws.
 //! Needs the Metal adapter; never skipped.
 
 mod common;
@@ -159,8 +161,8 @@ impl GlyphScene {
         }
     }
 
-    /// A run's local bounds: each glyph's raster box at the scale, grown
-    /// by a texel (the transformed path's reach).
+    /// A run's local bounds as kui-records asks paint for them: the union
+    /// of each glyph's raster box at the scale, placed at its origin.
     fn bounds(&self, glyphs: &[GlyphRec]) -> [f32; 4] {
         let mut bounds = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
         for glyph in glyphs {
@@ -172,10 +174,10 @@ impl GlyphScene {
             let [bx, by] = raster.bearing.map(f32::from);
             let [w, h] = raster.size.map(f32::from);
             let s = self.scale;
-            bounds[0] = bounds[0].min(glyph.origin[0] + (bx - 1.0) / s);
-            bounds[1] = bounds[1].min(glyph.origin[1] + (by - 1.0) / s);
-            bounds[2] = bounds[2].max(glyph.origin[0] + (bx + w + 1.0) / s);
-            bounds[3] = bounds[3].max(glyph.origin[1] + (by + h + 1.0) / s);
+            bounds[0] = bounds[0].min(glyph.origin[0] + bx / s);
+            bounds[1] = bounds[1].min(glyph.origin[1] + by / s);
+            bounds[2] = bounds[2].max(glyph.origin[0] + (bx + w) / s);
+            bounds[3] = bounds[3].max(glyph.origin[1] + (by + h) / s);
         }
         if bounds[0] > bounds[2] {
             return [0.0; 4];
@@ -392,6 +394,11 @@ fn transformed_glyphs_match_the_oracle() {
             common::turned_row(2.0, 2.0, -30.0, 10.0, 60.0),
             "a -30 degree turn at 2x",
         ),
+        (
+            1.0,
+            common::quarter_turn_row(1, 1.0, 150.0, -20.0),
+            "a quarter turn",
+        ),
     ];
     for (scale, root, name) in cases {
         let scene = scattered(0x5eed_0002, scale, root, 30);
@@ -493,6 +500,11 @@ fn a_full_heap_draws_nothing_for_what_did_not_fit_and_counts_it() {
         fill(1),
         Err(GlyphUnplaced::AtlasFull),
         "asked again: no retry"
+    );
+    assert_eq!(
+        fill(2),
+        Err(GlyphUnplaced::TooLarge),
+        "asked again: its own reason"
     );
     let stats = shared.glyph_atlas_stats();
     assert_eq!((stats.atlas_full, stats.too_large), (1, 1), "{stats:?}");
@@ -671,22 +683,30 @@ fn two_windows_draw_one_atlas_entry() {
 
 #[test]
 fn a_clipped_glyph_draws_only_its_inside_half_with_no_texel_moved() {
+    // At 1x and 2x on the normal path, and zoomed twice past a 1x window on
+    // the transformed path, whose strip is clamped to the clip too.
     let shared = common::shared();
     let mut rng = Rng(0x11);
-    for scale in [1.0, 2.0] {
+    for (scale, zoom, name) in [
+        (1.0, 1.0, "1x"),
+        (2.0, 1.0, "2x"),
+        (1.0, 2.0, "a 2x zoom at 1x"),
+    ] {
+        // Root units to device pixels.
+        let units = scale * zoom;
         // The glyph on a plain row under the root, then on a scroll row
-        // whose viewport cuts the raster at device x = 20, half way across.
-        let mut scene = GlyphScene::new(64, 48, scale, common::root_row(scale, 0.0, 0.0));
+        // whose viewport cuts the raster at device x = 20.
+        let mut scene = GlyphScene::new(64, 48, scale, common::root_row(units, 0.0, 0.0));
         scene
             .rows
             .push(RowLocal::new(Some(row(0)), RowKind::Opacity));
         let slot = scene.add(Raster::random(&mut rng, 20, 16, [0, -16]), 5);
-        let glyph = GlyphRec::new([10.0 / scale, 30.0 / scale], slot, Paint::slot(1), row(1))
+        let glyph = GlyphRec::new([10.0 / units, 40.0 / units], slot, Paint::slot(1), row(1))
             .with_common_flags(flags::SNAP);
         scene.segments.push(Run::Glyphs(vec![glyph]));
         let open = scene.render_on(&shared);
         let mut scroll = RowLocal::new(Some(row(0)), RowKind::Scroll);
-        scroll.params = [0.0, 0.0, 20.0 / scale, 48.0 / scale];
+        scroll.params = [0.0, 0.0, 20.0 / units, 48.0 / units];
         scene.rows[1] = scroll;
         let cut = scene.render_on(&shared);
         let mut inside = 0;
@@ -694,17 +714,17 @@ fn a_clipped_glyph_draws_only_its_inside_half_with_no_texel_moved() {
             for x in 0..scene.width {
                 let (a, b) = (open.get_pixel(x, y).0, cut.get_pixel(x, y).0);
                 if x < 20 {
-                    assert_eq!(a, b, "{scale}x: ({x}, {y}) inside the clip moved");
+                    assert_eq!(a, b, "{name}: ({x}, {y}) inside the clip moved");
                     inside += u32::from(a[3] > 0);
                 } else {
-                    assert_eq!(b[3], 0, "{scale}x: ({x}, {y}) outside the clip drew");
+                    assert_eq!(b[3], 0, "{name}: ({x}, {y}) outside the clip drew");
                 }
             }
         }
-        assert!(inside > 20, "{scale}x: the inside half draws");
+        assert!(inside > 20, "{name}: the inside part draws");
         assert!(
             (20..scene.width).any(|x| (0..scene.height).any(|y| open.get_pixel(x, y).0[3] > 0)),
-            "{scale}x: the open glyph reaches past the cut"
+            "{name}: the open glyph reaches past the cut"
         );
     }
 }
@@ -793,6 +813,8 @@ fn a_slot_write_takes_full_damage_and_a_quad_change_does_not() {
         Paint::slot(1),
         row(0),
     )]);
+    // The slot shows raster 1 now: the run's bounds are its box.
+    scene.slots[0] = (first.reused().generation(), 1);
     let mut moved = FrameDelta::new();
     scene.write_segment(&mut moved, 0);
     window.apply(&delta);
@@ -891,11 +913,17 @@ fn an_idle_frame_draws_nothing_and_takes_no_atlas_lock() {
 
 #[test]
 fn a_raster_written_on_another_thread_draws_on_the_window_thread() {
-    // The writer thread puts a fresh raster in the mapped heap: a copy into
-    // write-combined memory, the fence, then resident under the lock. The
-    // window's thread assigns a slot to it, draws, and reads the picture
-    // back, while the writer goes on to the next raster beside it. Any
-    // byte the GPU reads stale (the heap is zeroed) shows.
+    // The writer thread puts a fresh raster in the mapped heap (a copy into
+    // write-combined memory, the fence, then resident under the lock), one
+    // raster ahead of the window's thread, into the block beside the one
+    // the window's submission reads. The window's thread learns a raster is
+    // resident only through the atlas lock, as the product does: it
+    // assigns the slot on every apply until the slot shows it, then draws
+    // and reads the picture back. Nothing else orders the writer's bytes
+    // before the GPU's read (the pacing counter is relaxed, and runs the
+    // other way). Any byte the GPU reads stale shows: the heap is zeroed,
+    // and no texel here is 0. The fence's x86-64 leg (the `mfence` that
+    // drains write-combining buffers) runs only on an Intel machine.
     const ITERATIONS: u32 = 500;
     const W: u16 = 64;
     const H: u16 = 32;
@@ -903,41 +931,44 @@ fn a_raster_written_on_another_thread_draws_on_the_window_thread() {
     assert_eq!(shared.route(), UploadRoute::Mapped, "the mapped heap");
     let tag = tag();
     let pattern = |i: u32, at: usize| 1 + ((i as usize * 7 + at * 13) % 254) as u8;
-    let (sender, receiver) = std::sync::mpsc::channel::<u32>();
+    let texels = usize::from(W) * usize::from(H);
+    let rasters: Vec<Vec<u8>> = (0..ITERATIONS)
+        .map(|i| (0..texels).map(|at| pattern(i, at)).collect())
+        .collect();
+    // Rasters the window's thread has checked: the writer writes raster i
+    // once raster i - 2 is checked, while the window draws raster i - 1.
+    let checked = Arc::new(AtomicU32::new(0));
     let writer = {
         let shared = Arc::clone(&shared);
+        let checked = Arc::clone(&checked);
         std::thread::spawn(move || {
-            for i in 0..ITERATIONS {
-                let coverage: Vec<u8> = (0..usize::from(W) * usize::from(H))
-                    .map(|at| pattern(i, at))
-                    .collect();
+            for (i, coverage) in (0..ITERATIONS).zip(&rasters) {
+                while checked.load(Ordering::Relaxed) + 1 < i {
+                    std::thread::yield_now();
+                }
                 let raster = GlyphRaster {
                     size: [W, H],
                     bearing: [0, 0],
-                    coverage: &coverage,
+                    coverage,
                 };
                 shared.fill_glyph(key(tag, i), &raster).expect("room");
-                sender.send(i).expect("the window thread listens");
             }
         })
     };
     let white = Paint::Literal(Color::rgb(255, 255, 255));
     let mut window = WindowRenderer::new(&shared, common::small_config());
     let target = RetainedTarget::new(&shared, u32::from(W), u32::from(H));
-    let mut first = FrameDelta::new();
-    first.flags.insert(DeltaFlags::FULL);
-    first.write_row(common::root_prop(), common::root_row(1.0, 0.0, 0.0));
     let mut delta = FrameDelta::new();
+    delta.flags.insert(DeltaFlags::FULL);
+    delta.write_row(common::root_prop(), common::root_row(1.0, 0.0, 0.0));
     let expected: Vec<u8> = (0..=255u8)
         .map(|c| kui_oracle::encode(f32::from(c) / 255.0))
         .collect();
+    let mut waited = 0u64;
     for i in 0..ITERATIONS {
-        let i_got = receiver.recv().expect("the writer sends");
-        assert_eq!(i_got, i);
         let generation = 1 + (i % 250) as u8;
         let slot = SlotRef::new(i % 64, generation).unwrap();
-        let applied = if i == 0 { &mut first } else { &mut delta };
-        let mut segment = applied.begin_segment(header(0));
+        let mut segment = delta.begin_segment(header(0));
         segment
             .push_with_bounds(
                 &[GlyphRec::new([0.0, 0.0], slot, white, row(0))],
@@ -946,9 +977,23 @@ fn a_raster_written_on_another_thread_draws_on_the_window_thread() {
             )
             .unwrap();
         segment.finish();
-        applied.assign_slot(slot, key(tag, i)).unwrap();
-        window.apply(applied);
-        delta.reset();
+        // A slot assigned before its raster is resident waits until it is
+        // assigned again.
+        let start = std::time::Instant::now();
+        loop {
+            delta.assign_slot(slot, key(tag, i)).unwrap();
+            window.apply(&delta);
+            delta.reset();
+            if window.counters().glyphs.pending == 0 {
+                break;
+            }
+            waited += 1;
+            assert!(
+                start.elapsed().as_secs() < 10,
+                "iteration {i}: the raster never became resident"
+            );
+            std::thread::yield_now();
+        }
         window.render_full(&target);
         let pixels = target.read_pixels(&shared);
         for (at, pixel) in pixels.chunks(4).enumerate() {
@@ -959,7 +1004,272 @@ fn a_raster_written_on_another_thread_draws_on_the_window_thread() {
                 pattern(i, at)
             );
         }
+        checked.store(i + 1, Ordering::Relaxed);
     }
     writer.join().expect("the writer finishes");
-    assert_eq!(window.counters().glyphs.resident, u64::from(ITERATIONS));
+    let glyphs = window.counters().glyphs;
+    assert_eq!(glyphs.resident, u64::from(ITERATIONS), "{glyphs:?}");
+    println!("cross-thread: {waited} applies found a raster not yet resident");
+}
+
+#[test]
+fn a_glyph_runs_stored_bounds_are_what_it_damages() {
+    // A glyph record does not carry its raster's box (the slot table does),
+    // so a glyph run is damaged by the bounds stored with it. Moving only
+    // the bounds, the record unchanged, damages the old and the new box and
+    // nothing else; moving the glyph with its bounds clears the old place.
+    let shared = common::shared();
+    let mut scene = GlyphScene::new(96, 64, 1.0, common::root_row(1.0, 0.0, 0.0));
+    let slot = scene.add(Raster::solid(10, 10, [0, -10], 255), 1);
+    let glyph = |origin| GlyphRec::new(origin, slot, Paint::slot(1), row(0));
+    scene.segments.push(Run::Glyphs(vec![glyph([20.0, 30.0])]));
+    scene.fill(&shared);
+    let mut window = WindowRenderer::new(&shared, scene.config());
+    let mut whole = WindowRenderer::new(&shared, scene.config());
+    let targets = [0, 1].map(|_| RetainedTarget::new(&shared, scene.width, scene.height));
+    let full = scene.full();
+    window.apply(&full);
+    whole.apply(&full);
+    assert_eq!(window.render(&targets[0]).outcome, Outcome::Full);
+    let mut step = |origin: [f32; 2], bounds: [f32; 4]| {
+        let mut delta = FrameDelta::new();
+        let mut segment = delta.begin_segment(header(0));
+        segment
+            .push_with_bounds(&[glyph(origin)], bounds, 1.0)
+            .expect("one row");
+        segment.finish();
+        window.apply(&delta);
+        whole.apply(&delta);
+        let outcome = window.render(&targets[0]).outcome;
+        let mut rects = window.damage_rects().to_vec();
+        rects.sort_unstable();
+        whole.render_full(&targets[1]);
+        let [a, b] = targets.each_ref().map(|t| t.read_pixels(&shared));
+        assert!(b.chunks(4).any(|p| p[3] > 0), "the glyph draws");
+        (outcome, rects, differing(&a, &b))
+    };
+    // The bounds grow from the raster's box, [20, 20, 30, 30], to [20, 20,
+    // 70, 40]; no record says where 70 is. Each box is grown by its pad (a
+    // pixel) and a 64th and snapped outward; the two overlap: one rect.
+    let (outcome, rects, differ) = step([20.0, 30.0], [20.0, 20.0, 70.0, 40.0]);
+    assert_eq!(outcome, Outcome::Damaged(1));
+    assert_eq!(rects, [[18, 18, 72, 42]], "the new bounds' box");
+    assert_eq!(differ, 0);
+    // The glyph and its bounds move to [70, 45, 80, 55]: the old bounds'
+    // box and the new one, apart.
+    let (outcome, rects, differ) = step([70.0, 55.0], [70.0, 45.0, 80.0, 55.0]);
+    assert_eq!(outcome, Outcome::Damaged(2));
+    assert_eq!(rects, [[18, 18, 72, 42], [68, 43, 82, 57]]);
+    assert_eq!(differ, 0, "the old place is cleared");
+}
+
+#[test]
+fn a_zoomed_glyph_moved_on_a_damaged_frame_leaves_nothing_behind() {
+    // Under a 4x zoom a texel spans 4 pixels: a filter that reached past
+    // the raster's box would shade pixels past the run's bounds (the
+    // rasters' boxes, padded by a pixel), and a damaged frame would leave
+    // them behind when the glyph moves.
+    let shared = common::shared();
+    for (root, name) in [
+        (common::root_row(4.0, 0.0, 0.0), "a 4x zoom"),
+        (
+            common::turned_row(4.0, 4.0, 20.0, 30.0, -10.0),
+            "a 4x zoom turned 20 degrees",
+        ),
+    ] {
+        let mut scene = GlyphScene::new(128, 96, 1.0, root);
+        let slot = scene.add(Raster::solid(5, 4, [0, -4], 255), 1);
+        let at = |origin| Run::Glyphs(vec![GlyphRec::new(origin, slot, Paint::slot(1), row(0))]);
+        scene.segments.push(at([4.0, 8.0]));
+        scene.fill(&shared);
+        let mut window = WindowRenderer::new(&shared, scene.config());
+        let mut whole = WindowRenderer::new(&shared, scene.config());
+        let targets = [0, 1].map(|_| RetainedTarget::new(&shared, scene.width, scene.height));
+        let full = scene.full();
+        window.apply(&full);
+        whole.apply(&full);
+        assert_eq!(window.render(&targets[0]).outcome, Outcome::Full, "{name}");
+        scene.segments[0] = at([16.0, 14.0]);
+        let mut delta = FrameDelta::new();
+        scene.write_segment(&mut delta, 0);
+        window.apply(&delta);
+        whole.apply(&delta);
+        let report = window.render(&targets[0]);
+        assert!(
+            matches!(report.outcome, Outcome::Damaged(_)),
+            "{name}: {report:?}"
+        );
+        whole.render_full(&targets[1]);
+        let [a, b] = targets.each_ref().map(|t| t.read_pixels(&shared));
+        assert!(b.chunks(4).any(|p| p[3] > 0), "{name}: the glyph draws");
+        assert_eq!(
+            differing(&a, &b),
+            0,
+            "{name}: the damaged frame draws what the whole one does (rects {:?})",
+            window.damage_rects()
+        );
+    }
+}
+
+#[test]
+fn an_unsnapped_glyph_just_past_a_half_pixel_keeps_its_last_column_and_row() {
+    // The rasterizer snaps a strip's vertices to its subpixel grid: an
+    // unsnapped raster whose right or bottom edge lies a hair past a pixel
+    // centre (its corner's fraction just over a half) loses that column or
+    // row unless its strip reaches past the raster. The oracle keeps them.
+    for scale in [1.0, 2.0] {
+        let mut scene = GlyphScene::new(112, 40, scale, common::root_row(scale, 0.0, 0.0));
+        let mut glyphs = Vec::new();
+        for (k, fraction) in [0.5005f32, 0.501, 0.5015, 0.5019, 0.499, 0.25]
+            .into_iter()
+            .enumerate()
+        {
+            let slot = scene.add(Raster::solid(4, 5, [0, -5], 255), 1);
+            let device = [4.0 + 16.0 * k as f32 + fraction, 20.0 + fraction];
+            glyphs.push(GlyphRec::new(
+                device.map(|v| v / scale),
+                slot,
+                Paint::slot(1),
+                row(0),
+            ));
+        }
+        scene.segments.push(Run::Glyphs(glyphs));
+        let report = scene.compare(&format!("unsnapped at {scale}x"), OracleTolerance::EXACT);
+        assert!(report.passed, "{scale}x: {report}");
+    }
+}
+
+#[test]
+fn a_full_delta_after_a_content_loss_rewrites_every_slot() {
+    let shared = common::shared();
+    let scene = scattered(0x1055, 1.0, common::root_row(1.0, 0.0, 0.0), 20);
+    scene.fill(&shared);
+    let mut window = WindowRenderer::new(&shared, scene.config());
+    let target = RetainedTarget::new(&shared, scene.width, scene.height);
+    let full = scene.full();
+    window.apply(&full);
+    assert_eq!(window.render(&target).outcome, Outcome::Full);
+    let before = target.read_pixels(&shared);
+    assert!(before.chunks(4).any(|p| p[3] > 0), "the scene draws");
+    window.simulate_content_loss();
+    let report = window.apply(&full);
+    assert_eq!(
+        report.slot_bytes,
+        u64::from(GLYPH_SLOTS) * 16,
+        "the loss took the slot table: every entry is written again"
+    );
+    assert_eq!(window.render(&target).outcome, Outcome::Full);
+    assert_eq!(differing(&before, &target.read_pixels(&shared)), 0);
+}
+
+#[test]
+fn a_slots_reset_draws_no_glyph_and_redraws_whole() {
+    let shared = common::shared();
+    let mut scene = GlyphScene::new(64, 32, 1.0, common::root_row(1.0, 0.0, 0.0));
+    let mut glyphs = Vec::new();
+    for k in 0..3u8 {
+        let slot = scene.add(Raster::solid(6, 8, [0, -8], 255), 1 + k);
+        glyphs.push(GlyphRec::new(
+            [4.0 + 10.0 * f32::from(k), 12.0],
+            slot,
+            Paint::slot(1),
+            row(0),
+        ));
+    }
+    scene.segments.push(Run::Glyphs(glyphs));
+    scene.segments.push(Run::Quads(vec![QuadRec::new(
+        [40.0, 20.0, 60.0, 30.0],
+        Paint::slot(2),
+        row(0),
+    )]));
+    scene.fill(&shared);
+    let mut window = WindowRenderer::new(&shared, scene.config());
+    let target = RetainedTarget::new(&shared, scene.width, scene.height);
+    window.apply(&scene.full());
+    assert_eq!(window.render(&target).outcome, Outcome::Full);
+    let glyph_drawn =
+        |image: &image::RgbaImage| (4..30).any(|x| (4..12).any(|y| image.get_pixel(x, y).0[3] > 0));
+    assert!(
+        glyph_drawn(&read_image(&shared, &target)),
+        "the glyphs draw"
+    );
+    let mut delta = FrameDelta::new();
+    delta.flags.insert(DeltaFlags::SLOTS_RESET);
+    let report = window.apply(&delta);
+    assert_eq!(report.slot_bytes, 3 * 16, "the three shown slots emptied");
+    assert_eq!(window.render(&target).outcome, Outcome::Full);
+    let image = read_image(&shared, &target);
+    assert!(!glyph_drawn(&image), "no glyph draws after the reset");
+    assert!(image.get_pixel(50, 25).0[3] > 0, "the quad still draws");
+    let glyphs = window.counters().glyphs;
+    assert_eq!((glyphs.resets, glyphs.pending), (2, 0), "{glyphs:?}");
+}
+
+#[test]
+fn a_scale_change_redraws_whole_at_the_new_scale() {
+    let shared = common::shared();
+    let scene = scattered(0x5ca1e, 2.0, common::root_row(2.0, 0.0, 0.0), 30);
+    scene.fill(&shared);
+    let mut window = WindowRenderer::new(
+        &shared,
+        WindowConfig {
+            scale: 1.0,
+            ..scene.config()
+        },
+    );
+    let target = RetainedTarget::new(&shared, scene.width, scene.height);
+    window.apply(&scene.full());
+    assert_eq!(window.render(&target).outcome, Outcome::Full);
+    // At scale 1 the rows' 2x is a zoom: the transformed path. (Read back
+    // in the oracle's byte order, as `render_on` reads.)
+    let zoomed = to_rgba(target.read_pixels(&shared));
+    window.set_scale(2.0);
+    assert_eq!(
+        window.render(&target).outcome,
+        Outcome::Full,
+        "a scale change redraws whole"
+    );
+    let now = to_rgba(target.read_pixels(&shared));
+    let fresh = scene.render_on(&shared);
+    assert_eq!(differing(&now, fresh.as_raw()), 0, "as a window made at 2x");
+    assert_ne!(differing(&now, &zoomed), 0, "the two paths differ here");
+    window.set_scale(f32::NAN);
+    assert_eq!(window.render(&target).outcome, Outcome::Full);
+    assert_eq!(
+        differing(&to_rgba(target.read_pixels(&shared)), &zoomed),
+        0,
+        "a scale that is not finite and positive is 1"
+    );
+}
+
+#[test]
+fn a_lost_device_places_no_raster_on_either_route() {
+    for route in [UploadRoute::Mapped, UploadRoute::QueueWrite] {
+        // Its own device: destroying the shared one would end the other
+        // tests.
+        let shared = common::device(&DeviceOptions {
+            upload: Some(route),
+            ..DeviceOptions::default()
+        });
+        assert_eq!(shared.route(), route);
+        let tag = tag();
+        let raster = Raster::solid(4, 4, [0, -4], 255);
+        assert_eq!(shared.fill_glyph(key(tag, 0), &raster.raster()), Ok(()));
+        shared.device().destroy();
+        let _ = shared.poll(wgpu::PollType::wait_indefinitely());
+        assert!(shared.is_lost(), "destroying the device reports its loss");
+        for asked in ["first", "again"] {
+            assert_eq!(
+                shared.fill_glyph(key(tag, 1), &raster.raster()),
+                Err(GlyphUnplaced::Lost),
+                "{route:?}, asked {asked}"
+            );
+        }
+        let stats = shared.glyph_atlas_stats();
+        assert_eq!(
+            (stats.resident, stats.rasters, stats.lost),
+            (1, 1, 1),
+            "{route:?}: {stats:?}"
+        );
+    }
 }

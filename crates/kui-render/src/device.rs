@@ -28,14 +28,17 @@ const _: fn() = || {
     owned::<crate::WindowRenderer>();
 };
 
-/// How long one window waited for the device's maintain lock.
+/// How long one window waited for a lock the device's windows share: the
+/// maintain lock, or the glyph atlas's ([`crate::GlyphStats::lock`]).
 ///
-/// A submit, poll or surface configure takes the lock with `try_lock`:
-/// when it is free that is the lock's own one atomic operation and nothing
-/// is timed. Only a call that finds the lock held reads the clock, twice,
-/// around its wait. So with one window the accounting costs nothing, and
-/// the numbers are what the renderer plan calls `poll_blocked_us`: each
-/// window's waits for another window's submit, poll or configure.
+/// A submit, poll or surface configure takes the maintain lock with
+/// `try_lock` (an apply that assigns or resets glyph slots takes the
+/// atlas's so): when it is free that is the lock's own one atomic
+/// operation and nothing is timed. Only a call that finds the lock held
+/// reads the clock, twice, around its wait. So with one window the
+/// accounting costs nothing, and the maintain lock's numbers are what the
+/// renderer plan calls `poll_blocked_us`: each window's waits for another
+/// window's submit, poll or configure.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct LockWaits {
     /// Times the lock was taken: once per submit, per poll and per
@@ -520,15 +523,18 @@ impl DeviceShared {
     /// Put `raster`, the coverage of the glyph `key` names, in the glyph
     /// heap, from any thread: a test's and the bench's stand-in for the
     /// raster worker. A key that has an entry already is not written again
-    /// (`Ok`, or the entry's error when it was never placed). A slot
-    /// assigned to `key` from then on shows it; a slot assigned before
-    /// waits, at generation 0, until it is assigned again.
+    /// (`Ok`, or the entry's error when it was never placed); a second
+    /// thread filling the same key waits for the first. On a lost device
+    /// nothing is written ([`atlas::GlyphUnplaced::Lost`]). When this
+    /// returns `Ok` the raster is resident: a slot assigned to `key` from
+    /// then on shows it; a slot assigned before waits, at generation 0,
+    /// until it is assigned again.
     #[cfg(feature = "testing")]
     pub fn fill_glyph(
         &self,
         key: kui_records::GlyphKeyBits,
         raster: &atlas::GlyphRaster<'_>,
     ) -> Result<(), atlas::GlyphUnplaced> {
-        self.atlas.fill(&self.queue, key, raster)
+        self.atlas.fill(&self.queue, self.is_lost(), key, raster)
     }
 }
