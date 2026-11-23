@@ -510,6 +510,13 @@ impl<'a> EventCx<'a> {
     /// coordinates, until the last button is up, [`Self::release`], or the
     /// node unmounts. Only the handler of a down, a drag's start or a long
     /// press takes it; elsewhere it does nothing.
+    ///
+    /// Taking it ends a phased scroll in progress, this node's own too:
+    /// the node that scroll reached hears a zero-delta
+    /// [`WheelPhase::Cancelled`](crate::input::WheelPhase::Cancelled), and
+    /// the rest of that sequence reaches no node. A captor that captures
+    /// again ends nothing. If the cancel's handlers unmount this node, it
+    /// takes nothing.
     pub const fn capture(&mut self) {
         if self.down {
             self.ask = Ask::Capture;
