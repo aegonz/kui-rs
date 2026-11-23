@@ -359,10 +359,9 @@ pub(super) struct InputState {
     /// It changed since the last take.
     cursor_owed: bool,
     /// The last input that tells the modality was a key press (not a
-    /// modifier or lock key alone); a button press clears it.
+    /// modifier or lock key alone); a button press clears it. A `Program`
+    /// focus is visible by it.
     key_modality: bool,
-    /// The focus's `visible`, as its `FocusGained` gave it.
-    focus_visible: bool,
 }
 
 impl InputState {
@@ -396,7 +395,6 @@ impl InputState {
             cursor: CursorIcon::Default,
             cursor_owed: false,
             key_modality: false,
-            focus_visible: false,
         }
     }
 }
@@ -1421,14 +1419,11 @@ impl Phases {
         let visible = match by {
             FocusCause::Keyboard => true,
             FocusCause::Pointer => false,
-            // The focus it moves from, a stale one too (the fallback).
-            FocusCause::Program if from.is_some() => self.input.focus_visible,
             FocusCause::Program => self.input.key_modality,
         };
         // A focus event's handler cannot ask, through its lease either.
         let asked = self.input.asked;
         self.input.focus = to;
-        self.input.focus_visible = to.is_some() && visible;
         self.input.focus_path.clear();
         if let Some(node) = from {
             let hop = Hop {

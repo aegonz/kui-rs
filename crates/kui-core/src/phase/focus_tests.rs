@@ -576,13 +576,13 @@ fn tab_stops_at_a_node_not_laid_out_yet() {
     assert_eq!(w.phases.focused(), Some(ok));
 }
 
-/// A program's move keeps the visibility of the focus it moves from, not
-/// the last input's: after Tab, a list's arrow key that moves the focus
-/// through its lease shows the ring, and so does a later move after a
-/// click on nothing focusable; after a click, a move shows none, a key
-/// press in between or not.
+/// A program's move follows the last input that tells, not the focus it
+/// moves from: after Tab, a list's arrow key that moves the focus through
+/// its lease shows the ring; after a click on nothing focusable, a move
+/// from that visible focus shows none; after a click on a row, a key
+/// press then a move shows it, and so does the list's arrow.
 #[test]
-fn a_programs_move_keeps_the_visibility_it_moves_from() {
+fn a_programs_move_follows_the_last_key_or_click() {
     let mut w = Win::new();
     let root = w.root();
     w.phases.lease().set_flags(root, KEYS).unwrap();
@@ -602,7 +602,7 @@ fn a_programs_move_keeps_the_visibility_it_moves_from() {
     assert_eq!(
         Win::only(&log, "gained"),
         ["b gained Program visible @0 40"],
-        "the arrow's move, from a keyboard focus"
+        "the arrow's move, after Tab"
     );
     // A click on nothing focusable keeps the focus, and is the last input.
     click(&mut w, 510.0, 510.0);
@@ -610,8 +610,8 @@ fn a_programs_move_keeps_the_visibility_it_moves_from() {
     w.phases.lease().focus(Some(fa));
     assert_eq!(
         Win::only(&w.send(&[]), "gained"),
-        ["a gained Program visible @0 0"],
-        "from b's visible focus, though a click came last"
+        ["a gained Program hidden @0 0"],
+        "a click came last, though b's focus was visible"
     );
     click(&mut w, 10.0, 50.0);
     press(&mut w, Key::Character('x'), Modifiers::NONE);
@@ -619,14 +619,23 @@ fn a_programs_move_keeps_the_visibility_it_moves_from() {
     w.phases.lease().focus(Some(fa));
     assert_eq!(
         Win::only(&w.send(&[]), "gained"),
-        ["a gained Program hidden @0 0"],
-        "from b's pointer focus, though a key came last"
+        ["a gained Program visible @0 0"],
+        "a key came last, though b's focus was a click's"
+    );
+    w.phases.lease().body_mut::<Pad>(list).unwrap().leases_focus = ("key Named(ArrowUp)", Some(fa));
+    let log = click(&mut w, 10.0, 50.0);
+    assert_eq!(Win::only(&log, "gained"), ["b gained Pointer hidden @0 40"]);
+    let log = press(&mut w, Key::Named(NamedKey::ArrowUp), Modifiers::NONE);
+    assert_eq!(
+        Win::only(&log, "gained"),
+        ["a gained Program visible @0 0"],
+        "a click on a row, then the list's arrow"
     );
 }
 
-/// The fallback keeps the visibility of the focus that unmounted: a field
-/// in a popup, focused by Tab, whose Esc handler unmounts the popup, gives
-/// the focus to the card around it with the ring.
+/// The fallback after a key is visible: a field in a popup, focused by Tab,
+/// whose Esc handler unmounts the popup, gives the focus to the card around
+/// it with the ring.
 #[test]
 fn the_fallback_after_esc_keeps_a_keyboard_focus_visible() {
     let mut w = Win::new();
@@ -653,7 +662,8 @@ fn the_fallback_after_esc_keeps_a_keyboard_focus_visible() {
 
 /// With no focus to move from, a program's move shows the ring when the
 /// last input that tells was a key press: none before any input, one after
-/// a key, none after a click, and a modifier pressed alone tells nothing.
+/// a key, none after a click; a key's release and a modifier pressed alone
+/// tell nothing.
 #[test]
 fn with_no_focus_a_programs_move_follows_the_last_key_or_click() {
     let mut w = Win::new();
@@ -674,6 +684,19 @@ fn with_no_focus_a_programs_move_follows_the_last_key_or_click() {
     assert_eq!(moved(&mut w), ["a gained Program visible @0 0"], "a key");
     click(&mut w, 510.0, 510.0);
     assert_eq!(moved(&mut w), ["a gained Program hidden @0 0"], "a click");
+    w.send(&[Input::Key {
+        key: Key::Character('x'),
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+        text: Text::EMPTY,
+        stamp: stamp(),
+    }]);
+    assert_eq!(
+        moved(&mut w),
+        ["a gained Program hidden @0 0"],
+        "a key's release"
+    );
     for modifier in [NamedKey::Shift, NamedKey::Super, NamedKey::CapsLock] {
         press(&mut w, Key::Named(modifier), Modifiers::NONE);
         assert_eq!(
