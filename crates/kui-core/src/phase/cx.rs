@@ -3,18 +3,21 @@
 use std::any::{Any, TypeId};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::fmt;
 use std::marker::PhantomData;
 
 use kui_records::FrameDelta;
+use kui_text::StyleId;
 
 use super::edges::Fwd;
 use super::lane::{self, Lane};
 use super::measure::{self, Charge, Entry, Nest};
 use super::memo::{Env, Memo, Memos};
 use super::state::{State, States};
+use super::text::{self, TextSize};
 use super::{Body, MEASURE, StateId, Tree};
 use crate::cells::{Latest, Local, Rows, Shared, Words};
-use crate::layout::{Constraints, ParentData, Size, snap};
+use crate::layout::{Constraints, ParentData, Size, snap, text_px};
 use crate::node::{
     LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeRef, NodeRows, NodeTable, RecordReserve,
     Unmounted,
@@ -701,6 +704,8 @@ pub struct MeasureCx<'a> {
     baseline: Option<f32>,
     /// The child last asked about, and its baseline then.
     last: Option<(NodeId, Option<f32>)>,
+    /// The run measured text ([`Self::text`]).
+    shaped: bool,
 }
 
 impl<'a> MeasureCx<'a> {
@@ -719,12 +724,18 @@ impl<'a> MeasureCx<'a> {
             charge,
             baseline: None,
             last: None,
+            shaped: false,
         }
     }
 
     /// The baseline the run declared.
     pub(crate) const fn declared(&self) -> Option<f32> {
         self.baseline
+    }
+
+    /// Whether the run measured text.
+    pub(crate) const fn shaped(&self) -> bool {
+        self.shaped
     }
 }
 
@@ -756,8 +767,9 @@ impl MeasureCx<'_> {
         self.constraints
     }
 
-    /// Device pixels per logical unit: a leaf that must not clip (text)
-    /// rounds its size up to the grid itself.
+    /// Device pixels per logical unit. Text is measured on the grid by
+    /// [`Self::text`]; another leaf that must not clip rounds its size up
+    /// to the grid itself.
     pub fn scale(&self) -> f32 {
         self.nest.layout.scale
     }
@@ -878,6 +890,72 @@ impl MeasureCx<'_> {
         });
         let (size, baseline) = measure::query(&mut self.nest, self.queue, charge, child, c);
         self.last = Some((child, baseline));
+        size
+    }
+
+    /// `text` in the style `style`, shaped by the window's engine at the
+    /// device scale and at the node's maximum width in whole device pixels
+    /// ([`text_px`]): its size and baselines in logical units on the grid.
+    /// Paint shapes at the same pixels
+    /// ([`PaintCx::text_width_px`]), so the shape Measure made is the one it
+    /// draws. The style decides what the width does: wrapping text breaks
+    /// at it, ellipsis text is cut to it, other single-line text ignores
+    /// it.
+    ///
+    /// Empty text is one line high with the style's baseline, so a label
+    /// that turns empty keeps its row. The verb declares no baseline: a
+    /// one-string leaf writes
+    /// `if let Some(y) = size.first_baseline { cx.set_baseline(y) }`.
+    ///
+    /// A hit allocates nothing; a new string, or a width not seen, shapes
+    /// once (in dry mode too: a shape does not depend on what the cache
+    /// holds). When the node's pixel width changes, its Paint runs even at
+    /// an unchanged size, since its lines may break otherwise.
+    ///
+    /// An unknown style, or a window with no text engine, measures
+    /// [`TextSize::NONE`] and is counted
+    /// ([`TextEngine::unknown_styles`](kui_text::TextEngine::unknown_styles),
+    /// [`Phases::textless_measures`](super::Phases::textless_measures)); a
+    /// debug build stops at it.
+    pub fn text(&mut self, text: &str, style: StyleId) -> TextSize {
+        self.shaped = true;
+        let scale = self.nest.layout.scale;
+        let width = text_px(self.constraints.max.width, scale);
+        debug_assert!(
+            self.nest.text.is_some(),
+            "{:?} measured text in a window with no text engine (Config::text)",
+            self.node
+        );
+        let Some(engine) = self.nest.text.as_deref_mut() else {
+            self.nest.layout.textless += 1;
+            return TextSize::NONE;
+        };
+        let size = text::measure(engine, text, style, width, scale);
+        debug_assert!(
+            size.is_some(),
+            "{:?} measured text in {style:?}, which the window's engine does not know",
+            self.node
+        );
+        size.unwrap_or(TextSize::NONE)
+    }
+
+    /// [`Self::text`] of `args` formatted, into bytes the window keeps: a
+    /// label grows them once. Formatted on every run, as paint formats it
+    /// again.
+    ///
+    /// # Panics
+    ///
+    /// When a `Display` it formats returns an error, as `format!` does.
+    pub fn text_args(&mut self, args: fmt::Arguments<'_>, style: StyleId) -> TextSize {
+        if let Some(text) = args.as_str() {
+            return self.text(text, style);
+        }
+        let mut scratch = std::mem::take(&mut self.nest.layout.scratch);
+        scratch.clear();
+        fmt::Write::write_fmt(&mut scratch, args)
+            .expect("a Display implementation returned an error");
+        let size = self.text(&scratch, style);
+        self.nest.layout.scratch = scratch;
         size
     }
 
@@ -1026,6 +1104,10 @@ pub struct PaintCx<'a> {
     pub(crate) delta: &'a mut FrameDelta,
     pub(crate) full: bool,
     pub(crate) rect: [f32; 4],
+    /// The maximum width of the node's committed constraints (`None`:
+    /// unmeasured).
+    pub(crate) measured: Option<f32>,
+    pub(crate) scale: f32,
 }
 
 impl PaintCx<'_> {
@@ -1045,6 +1127,20 @@ impl PaintCx<'_> {
     /// The node's rect.
     pub const fn rect(&self) -> [f32; 4] {
         self.rect
+    }
+
+    /// Whether the node is measured. An unmeasured node's size is 0, and
+    /// it draws no text.
+    pub const fn measured(&self) -> bool {
+        self.measured.is_some()
+    }
+
+    /// The width, in whole device pixels, the node's text was measured at
+    /// ([`MeasureCx::text`]): shaped at it, its text is the shape Measure
+    /// made, a hit. `None` for no width, or for a node not measured
+    /// ([`Self::measured`]).
+    pub fn text_width_px(&self) -> Option<u32> {
+        self.measured.and_then(|width| text_px(width, self.scale))
     }
 }
 

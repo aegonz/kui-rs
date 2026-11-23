@@ -129,7 +129,7 @@ pub use reconcile::{AlwaysRebuild, Kids};
 #[doc(hidden)]
 pub use state::__state;
 pub use state::{State, StateCx, StateId, Tracked, Untracked};
-pub use text::TextConfig;
+pub use text::{TextConfig, TextSize};
 
 use crate::cells::{CellId, Changes, Rows};
 use crate::inbox::{Budget, Inbox};
@@ -1273,6 +1273,21 @@ impl Phases {
         self.layout.root = root;
         self.layout.scale = scale;
         self.layout.rescale |= rescale;
+        self.mark_roots();
+    }
+
+    /// Lay every node out again next frame, as a scale change does: each
+    /// root's Measure runs and misses every commit below it, and every node
+    /// measured is resized, so its Place and Paint run. For a change to
+    /// every text's shape at an unchanged scale: the text engine rebuilt
+    /// after a font load.
+    pub fn relayout_all(&mut self) {
+        self.layout.rescale = true;
+        self.mark_roots();
+    }
+
+    /// Mark every root's Measure.
+    fn mark_roots(&mut self) {
         let Tree { table, work, .. } = &mut self.tree;
         let mut next = table.roots().first();
         while let Some(root) = next {
@@ -1878,6 +1893,7 @@ impl Phases {
             return;
         }
         let prev = edges.fwd(node, lane);
+        let measured = tree.entries[index].committed.map(|c| c.max.width);
         let rect = &mut tree.rects[index];
         match lane {
             PAINT => body.paint(
@@ -1888,6 +1904,8 @@ impl Phases {
                     delta,
                     full,
                     rect: *rect,
+                    measured,
+                    scale: layout.scale,
                 },
             ),
             PROPS => body.props(
@@ -2022,6 +2040,7 @@ impl Phases {
             tree,
             queue,
             visits,
+            text,
             ..
         } = self;
         let Tree {
@@ -2047,6 +2066,7 @@ impl Phases {
             dry_used: &mut work.dry_used,
             layout,
             visits,
+            text: text.as_deref_mut().map(text::WindowText::engine_mut),
             level: 0,
         };
         measure::run(&mut nest, queue, node, c)
@@ -2074,7 +2094,8 @@ impl Phases {
     /// mounted whose size changed (a first commit and an unmeasure count,
     /// and on a scale change every node measured) is resized: its Place and
     /// Paint run, and its parent's Place. A new baseline alone runs the
-    /// parent's Place.
+    /// parent's Place; text measured at a new pixel width alone runs the
+    /// node's Paint.
     fn mark_resized(&mut self) {
         let Layout {
             touched,
@@ -2092,12 +2113,16 @@ impl Phases {
         } = &mut self.tree;
         for start in touched.iter() {
             let (node, index) = (start.node, start.node.index() as usize);
+            let repaint = std::mem::take(&mut entries[index].repaint);
             // A later round's Build unmounted it: no list names it.
             let Some(parent) = table.node(node).map(NodeRef::parent) else {
                 continue;
             };
             let end = entries[index].committed.map(|_| rect_size(&rects[index]));
             if start.size == end && !(all && end.is_some()) {
+                if repaint {
+                    dirty(table, work, node, PAINT);
+                }
                 if start.baseline != entries[index].baseline
                     && let Some(parent) = parent
                 {
