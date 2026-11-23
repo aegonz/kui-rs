@@ -7,9 +7,11 @@
 //! layout changes the bodies here, and the check measures it as a product
 //! change.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use kui_records::{DeltaCapacity, FrameDelta};
+use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 
 use crate::cells::{Changes, Latest, LatestTx, Local, Rows, Shared, SharedTx};
 use crate::inbox::{Budget, Inbox, InboxTx, Overflow};
@@ -17,7 +19,8 @@ use crate::input::{Input, Pending, Point, Stamp};
 use crate::layout::{Constraints, Flex, Grid, ParentData, Size, Track};
 use crate::node::{MountSpec, NodeFlags, NodeId, NodeKind};
 use crate::phase::{
-    Body, BuildCx, Config, Marks, MeasureCx, PaintCx, Phases, PlaceCx, Rd, StateId, lane,
+    Body, BuildCx, Config, Marks, MeasureCx, PaintCx, Phases, PlaceCx, Rd, StateId, TextConfig,
+    lane,
 };
 use crate::slots::At;
 use crate::visits::Visits;
@@ -530,6 +533,213 @@ impl Default for GridLoad {
     }
 }
 
+/// `core/layout_text_*`'s labels, in one column.
+const LABELS: usize = 1_000;
+/// Every tenth label shows a price, which ticks (10 % of the labels).
+const TICK_EVERY: usize = 10;
+/// Every hundredth label, from the 55th, shows a long note that wraps (10
+/// labels, none of them a price's).
+const NOTE_EVERY: usize = 100;
+/// The first note's index.
+const NOTE_AT: usize = 55;
+/// The prices a tick frame cycles through, a cent apart, so warm frames
+/// find every price's shape cached.
+const PRICES: u64 = 64;
+/// A note's text after its number: wider than the widest viewport the
+/// resize variant reaches, so every note wraps at every step.
+const NOTE: &str = "Fills arrive in bursts at the open, and the book thins out by \
+    midday: the spread widens, the depth on each side falls away, and a \
+    resting order that sat comfortably inside the touch now finds itself \
+    alone at the top of the queue. The ladder keeps every level on its own \
+    row, so a price that moves a cent moves one label and nothing else, \
+    while this note wraps across lines that move only when the window does.";
+
+crate::state! {
+    /// The ticking labels' price, in cents.
+    struct Tick {
+        cents: Local<u64>,
+    }
+}
+
+/// What a [`TextLabel`] shows.
+#[derive(Debug, Clone, Copy)]
+enum Shows {
+    /// Its price: the tick's cents plus its index, read in Measure and
+    /// Paint.
+    Price(StateId<Tick>),
+    /// A numbered note that wraps.
+    Note,
+    /// Its name and number, one line.
+    Name,
+}
+
+/// One of `core/layout_text_*`'s labels: its text's size, measured
+/// through the window's engine at the column's width.
+struct TextLabel {
+    index: u32,
+    style: StyleId,
+    shows: Shows,
+}
+
+impl Body for TextLabel {
+    fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let (index, style) = (self.index, self.style);
+        let size = match self.shows {
+            Shows::Price(tick) => {
+                let cents = *rd.local(&rd.state(tick).cents) + u64::from(index);
+                cx.text_args(format_args!("{}.{:02}", cents / 100, cents % 100), style)
+            }
+            Shows::Note => cx.text_args(format_args!("Note {index}: {NOTE}"), style),
+            Shows::Name => cx.text_args(format_args!("Label {index}"), style),
+        };
+        size.size
+    }
+
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, _cx: &mut PaintCx<'_>) {
+        if let Shows::Price(tick) = self.shows {
+            let _ = rd.local(&rd.state(tick).cents);
+        }
+    }
+}
+
+/// Which `core/layout_text_*` workload a [`TextLoad`] runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextStep {
+    /// `core/layout_text_1k`: the prices tick a cent.
+    Tick,
+    /// `core/layout_text_resize_1k`: the viewport one device pixel wider
+    /// each frame, from 800 to 1823 and round again.
+    Resize,
+}
+
+/// `core/layout_text_*`'s window and frame (F-211c).
+///
+/// A window of 1,002 nodes at scale 1: its root, a `Flex` column, and
+/// 1,000 labels in it, measured through the window's text engine (IBM
+/// Plex Sans 13). A hundred show a price, a cent apart by label, ten a
+/// numbered note that wraps, and the rest their name, on one line.
+/// [`TextStep::Tick`] moves the price a cent each frame, through 64 prices:
+/// the hundred price labels run Measure and Paint, at the same width and
+/// size (the digits are tabular), so the climb stops at each label and the
+/// column runs nothing; warm, every shape is a cache hit.
+/// [`TextStep::Resize`] widens the viewport by a device pixel: the column
+/// commits every label under its new width, the one-line labels hit their
+/// unbounded shape, and each note is shaped at the new width. Then the
+/// frame runs Build to Props.
+pub struct TextLoad {
+    phases: Phases,
+    delta: FrameDelta,
+    step: TextStep,
+    tick: StateId<Tick>,
+    note: NodeId,
+}
+
+impl TextLoad {
+    /// The window, with text in `fonts`, after its first frame.
+    ///
+    /// # Panics
+    ///
+    /// Never: the table holds its nodes.
+    #[must_use]
+    pub fn new(step: TextStep, fonts: Arc<FontLibrary>) -> Self {
+        let mut styles = DeclaredStyles::new();
+        let base = TextStyle::default().font_size(13.0);
+        let (line, wrap) = (styles.declare(&base.max_lines(1)), styles.declare(&base));
+        let config = Config {
+            nodes: 2 + LABELS,
+            ..Config::default()
+        }
+        .with_text(TextConfig::new(fonts, styles));
+        let mut phases = Phases::new(config, || {}, ());
+        phases.set_viewport(800, 600, 1.0);
+        let spec = MountSpec::new(NodeKind::new(1));
+        let (tick, note) = {
+            let mut lease = phases.lease();
+            let tick = lease.insert_state(|cx| Tick {
+                cents: cx.local(10_000),
+            });
+            let root = lease.root();
+            let column = lease
+                .mount(Some(root), At::End, spec, Flex::column())
+                .expect("a mount");
+            let mut note = None;
+            for index in 0..LABELS {
+                let (shows, style) = if index % NOTE_EVERY == NOTE_AT {
+                    (Shows::Note, wrap)
+                } else if index.is_multiple_of(TICK_EVERY) {
+                    (Shows::Price(tick), line)
+                } else {
+                    (Shows::Name, line)
+                };
+                let label = TextLabel {
+                    index: index as u32,
+                    style,
+                    shows,
+                };
+                let label = lease
+                    .mount(Some(column), At::End, spec, label)
+                    .expect("a mount");
+                if matches!(shows, Shows::Note) {
+                    note.get_or_insert(label);
+                }
+            }
+            (tick, note.expect("a note"))
+        };
+        let mut load = Self {
+            phases,
+            delta: FrameDelta::with_capacity(DeltaCapacity {
+                arena_bytes: 4 << 10,
+                segments: 8,
+                runs: 8,
+                edits: 8,
+                ids: 8,
+            }),
+            step,
+            tick,
+            note,
+        };
+        load.frame(0);
+        load
+    }
+
+    /// Frame `k`; returns the first note's height.
+    #[inline]
+    pub fn frame(&mut self, k: u64) -> u64 {
+        match self.step {
+            TextStep::Tick => {
+                let cents = 10_000 + k % PRICES;
+                self.phases
+                    .lease()
+                    .update(self.tick, |state, marks| state.cents.set(marks, cents));
+            }
+            TextStep::Resize => {
+                let width = 800 + (k % 1_024) as u32;
+                self.phases.set_viewport(width, 600, 1.0);
+            }
+        }
+        self.phases.frame(false, &mut self.delta);
+        self.delta.reset();
+        self.phases.rect(self.note).map_or(0, |rect| rect[3] as u64)
+    }
+
+    /// The window (tests).
+    #[must_use]
+    pub const fn phases(&self) -> &Phases {
+        &self.phases
+    }
+
+    /// The shapes the window's engine has made, and those its cache has
+    /// evicted to make room (tests and the timing check's notes).
+    ///
+    /// # Panics
+    ///
+    /// Never: the window has text.
+    pub fn shapes(&mut self) -> (u64, u64) {
+        let engine = self.phases.text_mut().expect("a window with text");
+        (engine.counters().shape_invocations, engine.evictions())
+    }
+}
+
 /// [`HitLoad`]'s tiles' pitch: 10 points and a 2-point gap.
 const PITCH: f32 = 12.0;
 
@@ -992,11 +1202,99 @@ fn fold(visits: Visits) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, OnceLock};
+
+    use kui_text::FontLibrary;
+
     use super::{
         BURST, CellStore, CellStoreEqual, EQUAL, GRID_COLUMNS, GRID_ROWS, GridLoad, HitLoad,
-        LayoutLoad, LayoutStep, ReconcileLoad, RowsLoad,
+        LABELS, LayoutLoad, LayoutStep, NOTE_EVERY, PRICES, ReconcileLoad, RowsLoad, TICK_EVERY,
+        TextLoad, TextStep,
     };
-    use crate::phase::{MEASURE, PLACE};
+    use crate::phase::{MEASURE, PAINT, PLACE};
+
+    fn fonts() -> Arc<FontLibrary> {
+        static FONTS: OnceLock<Arc<FontLibrary>> = OnceLock::new();
+        Arc::clone(FONTS.get_or_init(|| Arc::new(kui_text::testing::plex_sans())))
+    }
+
+    /// A tick frame, warm, runs the hundred price labels' Measure and
+    /// Paint and nothing else, and shapes nothing: every price's shape is
+    /// cached, and each label keeps its size (tabular digits), so the
+    /// column does not run.
+    #[test]
+    fn a_text_tick_frame_measures_and_paints_the_prices_alone() {
+        let mut load = TextLoad::new(TextStep::Tick, fonts());
+        let height = load.frame(1);
+        for k in 2..=PRICES {
+            load.frame(k);
+        }
+        let prices = (LABELS / TICK_EVERY) as u64;
+        let (shapes, evicted) = load.shapes();
+        for k in 1..=6 {
+            let before = load.phases().visits();
+            assert_eq!(load.frame(k), height, "frame {k}: the note's height");
+            let visits = load.phases().visits().since(before);
+            assert_eq!(
+                (visits.lane(MEASURE), visits.lane(PLACE), visits.lane(PAINT)),
+                (prices, 0, prices),
+                "frame {k}: {visits:?}"
+            );
+        }
+        assert_eq!(load.shapes(), (shapes, evicted), "warm: no shape");
+        assert_eq!(evicted, 0);
+    }
+
+    /// A resize frame commits every label under the new width: the column
+    /// and every label run, the one-line labels hit, and each note is
+    /// shaped once at the new width.
+    #[test]
+    fn a_text_resize_frame_shapes_each_note_at_the_new_width() {
+        let mut load = TextLoad::new(TextStep::Resize, fonts());
+        let notes = (LABELS / NOTE_EVERY) as u64;
+        for k in 1..=4 {
+            let (shapes, _) = load.shapes();
+            let before = load.phases().visits();
+            assert!(load.frame(k) > 13, "frame {k}: the note wraps");
+            let visits = load.phases().visits().since(before);
+            assert_eq!(visits.lane(MEASURE), 2 + LABELS as u64, "frame {k}");
+            assert_eq!(load.shapes(), (shapes + notes, 0), "frame {k}");
+        }
+    }
+
+    /// The resize variant's shapes and evictions over the timing check's
+    /// frames (60 unmeasured, 240 measured), per step, and then over ten
+    /// times as many, for its row in `docs/perf/v2-ab-check.md`: run in
+    /// release with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "a report: 3,000 frames of shaping"]
+    fn text_resize_shapes_and_evictions_per_step() {
+        let mut load = TextLoad::new(TextStep::Resize, fonts());
+        for k in 0..60 {
+            load.frame(k);
+        }
+        let (shapes, evicted) = load.shapes();
+        for k in 60..300 {
+            load.frame(k);
+        }
+        let (now, gone) = load.shapes();
+        println!(
+            "per measured step: {:.2} shapes, {:.2} evictions",
+            (now - shapes) as f64 / 240.0,
+            (gone - evicted) as f64 / 240.0
+        );
+        let (shapes, evicted) = (now, gone);
+        for k in 300..3_000 {
+            load.frame(k);
+        }
+        let (now, gone) = load.shapes();
+        let steps = 2_700.0;
+        println!(
+            "per step after: {:.2} shapes, {:.2} evictions",
+            (now - shapes) as f64 / steps,
+            (gone - evicted) as f64 / steps
+        );
+    }
 
     /// Each frame reads `k` from each of the three value cells, takes the
     /// three cells it wrote (ids 0, 1 and 2, made in that order) and drains

@@ -9,6 +9,15 @@
 //! [`Phases::release_text`] hands it on as the window moves to the thread
 //! that runs its frames. That thread owns it from its first use, and a
 //! debug build stops at a use from any other.
+//!
+//! **Measure's text** ([`MeasureCx::text`](super::MeasureCx::text)) is
+//! the engine's shape at the node's max width in whole device pixels, its
+//! baselines the rows its glyphs are drawn on. Empty text, and a shape
+//! whose shown lines draw no glyph, take the style's line box instead of
+//! the half line height cosmic gives an empty line. A known limit: text
+//! whose first shown line is blank and whose later lines draw (`"\nfoo"`)
+//! keeps that half line as its first baseline, so it sits higher than a
+//! label of the same style that starts with text.
 
 use std::sync::Arc;
 

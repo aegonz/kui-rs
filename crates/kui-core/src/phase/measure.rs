@@ -101,6 +101,11 @@ pub enum LayoutMutant {
     SpareOutlivesRun,
     /// New constraints of a node whose Build read them list no Build.
     NoSecondRound,
+    /// Text measured at another pixel width runs no Paint at an unchanged
+    /// size (F-211c).
+    NoTextRepaint,
+    /// Measure's text is shaped with no width (F-211c).
+    TextIgnoresWidth,
 }
 
 /// A node's layout entry.
@@ -684,6 +689,7 @@ pub(crate) fn run(nest: &mut Nest<'_>, queue: &mut Queue, node: NodeId, c: Const
         && entry
             .committed
             .is_none_or(|before| before.max.width != c.max.width)
+        && !planted!(nest.layout, NoTextRepaint)
     {
         entry.repaint = true;
     }

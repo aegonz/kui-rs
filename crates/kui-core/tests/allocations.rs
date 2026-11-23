@@ -469,7 +469,8 @@ fn re_measuring_warm_labels_allocates_nothing() {
 
 /// F-211a: resize steps over widths already seen allocate nothing; the
 /// first step to a width not seen shapes the wrapped labels again and
-/// allocates (the positive control).
+/// allocates (the positive control). Beside the floor, the evictions: none,
+/// since both widths' shapes fit the cache (F-211c).
 #[test]
 fn resizing_over_widths_already_seen_allocates_nothing() {
     let width = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(200.0_f32.to_bits()));
@@ -489,4 +490,7 @@ fn resizing_over_widths_already_seen_allocates_nothing() {
     let seen =
         [200.0, 120.0, 200.0, 120.0].map(|to| allocations(|| step(&mut phases, &mut delta, to)));
     assert_eq!(seen, [0; 4]);
+    // Beside the floor: the two widths' shapes all stay in the cache.
+    let engine = phases.text_mut().expect("a window with text");
+    assert_eq!(engine.evictions(), 0, "no shape evicted");
 }

@@ -921,6 +921,13 @@ impl MeasureCx<'_> {
         self.shaped = true;
         let scale = self.nest.layout.scale;
         let width = text_px(self.constraints.max.width, scale);
+        #[cfg(feature = "mutants")]
+        let width = width.filter(|_| {
+            !self
+                .nest
+                .layout
+                .planted(super::LayoutMutant::TextIgnoresWidth)
+        });
         debug_assert!(
             self.nest.text.is_some(),
             "{:?} measured text in a window with no text engine (Config::text)",

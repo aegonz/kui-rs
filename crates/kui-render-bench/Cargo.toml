@@ -45,8 +45,11 @@ kui-perf-schema.workspace = true
 kui-records.workspace = true
 # The glyph scenes put their synthetic rasters in the device's glyph heap
 # through the test-only fill path (`testing`): there is no raster worker
-# yet, and the bench cannot reach the text crate.
+# yet.
 kui-render = { workspace = true, features = ["testing"] }
+# The `core/layout_text_*` workloads' font: IBM Plex Sans alone, so they
+# shape the same on every machine.
+kui-text = { workspace = true, features = ["testing"] }
 kui-types.workspace = true
 # getloadavg, recorded per run.
 libc = "0.2.186"

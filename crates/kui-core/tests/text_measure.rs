@@ -1,15 +1,18 @@
-//! Measure's text verbs (F-211a): a label's size and baselines from the
-//! window's engine at the device scale, shaped once and drawn from the
-//! same shape, at whole-pixel widths, and laid out again when its pixels
-//! or the engine change.
+//! Measure's text verbs (F-211a and F-211c): a label's size and baselines
+//! from the window's engine at the device scale, shaped once and drawn
+//! from the same shape, at whole-pixel widths, and laid out again when its
+//! pixels or the engine change; a re-break at an unchanged size, the climb
+//! to a tight ancestor, and a memo's backdating with text.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+use kui_core::cells::Local;
 use kui_core::layout::{Constraints, Size, snap, text_px};
 use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind};
 use kui_core::phase::{
-    Body, Config, MEASURE, MeasureCx, PaintCx, Phases, Rd, TextConfig, TextSize, lane,
+    Body, Config, MEASURE, MeasureCx, Memo, PaintCx, Phases, Rd, StateId, TextConfig, TextSize,
+    lane,
 };
 use kui_core::slots::At;
 use kui_records::FrameDelta;
@@ -28,6 +31,8 @@ const CUT: usize = 2;
 const BIG: usize = 3;
 const TRACK: usize = 4;
 const TWO: usize = 5;
+/// Two lines, negatively tracked.
+const TRACK2: usize = 6;
 
 fn declared() -> (DeclaredStyles, Vec<StyleId>) {
     let base = TextStyle::default().font_size(14.0);
@@ -39,6 +44,7 @@ fn declared() -> (DeclaredStyles, Vec<StyleId>) {
         TextStyle::default().font_size(21.0),
         base.letter_spacing(-0.6),
         base.max_lines(2),
+        base.letter_spacing(-0.6).max_lines(2),
     ]
     .iter()
     .map(|style| declared.declare(style))
@@ -685,6 +691,200 @@ fn a_text_change_at_the_same_size_stops_at_the_label() {
         runs,
         "its parent did not run"
     );
+}
+
+/// The shown lines' glyph counts and the size of `LONG`'s shape in `style`
+/// at `px` device pixels, scale 1.
+fn lines(rig: &mut Rig, style: StyleId, px: u32) -> (Size, Vec<usize>) {
+    let shape = rig
+        .engine()
+        .shape(LONG, style, Some(px), 1.0)
+        .expect("a known style");
+    let runs = shape.displayed_runs();
+    let size = Size::new(shape.size().width, shape.size().height);
+    (size, runs.iter().map(|run| run.located().len()).collect())
+}
+
+/// A negatively tracked two-line label whose new width re-breaks its lines
+/// at an unchanged size re-runs its Paint, which draws the new lines (note
+/// §4). cosmic breaks lines by the untracked advances and the size is the
+/// tracked one, so a wider limit can take a word onto the first line while
+/// every line stays inside the old limit; a min width of the old limit
+/// keeps the label's size.
+#[test]
+fn a_re_break_at_an_unchanged_size_repaints_the_new_lines() {
+    let mut search = Rig::new(1.0, 300.0, 0.0, &[]);
+    let style = declared().1[TRACK2];
+    let mut pair = None;
+    'search: for narrow in 60..200 {
+        let (at_narrow, before) = lines(&mut search, style, narrow);
+        for wide in narrow + 1..narrow + 60 {
+            let (at_wide, after) = lines(&mut search, style, wide);
+            let fits = at_narrow.width.max(at_wide.width) <= narrow as f32;
+            if fits && at_narrow.height == at_wide.height && before != after {
+                pair = Some((narrow, wide, before, after));
+                break 'search;
+            }
+        }
+    }
+    let (narrow, wide, before, after) = pair.expect("a re-break at an unchanged size");
+    let mut rig = Rig::new(1.0, narrow as f32, narrow as f32, &[(LONG, TRACK2)]);
+    rig.frame();
+    let size = rig.rect(0);
+    rig.set_width(wide as f32);
+    rig.frame();
+    assert_eq!(rig.rect(0), size, "{narrow} to {wide}: the same size");
+    let counts = {
+        let seen = rig.seen(0);
+        (seen.measures, seen.paints, seen.width)
+    };
+    assert_eq!(counts, (2, 2, Some(wide)), "painted again at {wide}");
+    let shapes = rig.shapes();
+    let (_, drawn) = lines(&mut rig, style, wide);
+    assert_eq!(rig.shapes(), shapes, "paint's shape is Measure's");
+    assert_eq!(drawn, after, "the new lines are drawn");
+    assert_ne!(drawn, before);
+}
+
+/// Measures its one child, counting its runs: tight to `tight`, or under
+/// its own constraints loosened; as big as the child.
+struct Wrap {
+    tight: Option<Size>,
+    runs: Arc<AtomicU32>,
+}
+
+impl Body for Wrap {
+    fn measure(&self, _: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        self.runs.fetch_add(1, Ordering::Relaxed);
+        let inner = self
+            .tight
+            .map_or_else(|| cx.constraints().loosen(), Constraints::tight);
+        cx.first_child()
+            .map_or(Size::ZERO, |child| cx.measure(child, inner))
+    }
+}
+
+/// A label's new size climbs through a loose parent to the first ancestor
+/// under tight constraints, which runs and stops the climb (note §4).
+#[test]
+fn a_width_change_climbs_to_the_first_tight_ancestor() {
+    let mut rig = Rig::new(1.0, 300.0, 0.0, &[]);
+    let runs: [Arc<AtomicU32>; 3] = Default::default();
+    let (text, seen) = (Arc::new(Mutex::new("ab".to_owned())), Arc::default());
+    let mut lease = rig.phases.lease();
+    let spec = MountSpec::new(NodeKind::new(1));
+    // The root's column, then: tight to 150 by 60 below `outer`, loose
+    // below `middle` and `inner`.
+    let mut parent = lease.root();
+    for (runs, tight) in runs.iter().zip([Some(Size::new(150.0, 60.0)), None, None]) {
+        let runs = Arc::clone(runs);
+        parent = lease
+            .mount(Some(parent), At::End, spec, Wrap { tight, runs })
+            .expect("a mount");
+    }
+    let body = Label {
+        text: Arc::clone(&text),
+        style: declared().1[LINE],
+        seen: Arc::clone(&seen),
+    };
+    let label = lease
+        .mount(Some(parent), At::End, spec, body)
+        .expect("a mount");
+    rig.frame();
+    let counts = |rig: &Rig| {
+        let [outer, middle, inner] = runs.each_ref().map(|runs| runs.load(Ordering::Relaxed));
+        let column = rig.runs.load(Ordering::Relaxed);
+        (column, outer, middle, inner, lock(&seen).measures)
+    };
+    assert_eq!(counts(&rig), (1, 1, 1, 1, 1));
+    let width = rig.phases.rect(label).expect("mounted")[2];
+    "ab, and more".clone_into(&mut lock(&text));
+    rig.phases
+        .lease()
+        .dirty(label, LaneBits::from_bits(1 << MEASURE));
+    rig.frame();
+    assert!(rig.phases.rect(label).expect("mounted")[2] > width, "wider");
+    assert_eq!(
+        counts(&rig),
+        (1, 1, 2, 2, 2),
+        "the label, its loose parent and the tight one ran; the climb stopped"
+    );
+}
+
+kui_core::state! {
+    /// A price, and the tens it shows.
+    struct Price {
+        value: Local<u64>,
+        shown: Memo<u64>,
+    }
+}
+
+/// [`Price::shown`]: the price's tens.
+fn shown(rd: &Rd<'_, lane::Memo>, price: StateId<Price>) -> u64 {
+    *rd.local(&rd.state(price).value) / 10
+}
+
+/// A label of a price's shown tens, read in Measure and Paint.
+struct Quote {
+    price: StateId<Price>,
+    style: StyleId,
+    seen: Arc<Mutex<Seen>>,
+}
+
+impl Body for Quote {
+    fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let shown = *rd.memo(&rd.state(self.price).shown);
+        let size = cx.text_args(format_args!("{shown}0 or so"), self.style);
+        lock(&self.seen).measures += 1;
+        size.size
+    }
+
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, _: &mut PaintCx<'_>) {
+        let _ = rd.memo(&rd.state(self.price).shown);
+        lock(&self.seen).paints += 1;
+    }
+}
+
+/// A price change its label does not show backdates the label's memo:
+/// neither its Measure nor its Paint runs, and nothing is shaped. One it
+/// shows runs both (note §4).
+#[test]
+fn a_backdated_memo_runs_neither_measure_nor_paint() {
+    let mut rig = Rig::new(1.0, 300.0, 0.0, &[]);
+    let seen: Arc<Mutex<Seen>> = Arc::default();
+    let mut lease = rig.phases.lease();
+    let price = lease.insert_state(|cx| Price {
+        value: cx.local(41),
+        shown: cx.memo(shown),
+    });
+    let root = lease.root();
+    let body = Quote {
+        price,
+        style: declared().1[LINE],
+        seen: Arc::clone(&seen),
+    };
+    lease
+        .mount(Some(root), At::End, MountSpec::new(NodeKind::new(1)), body)
+        .expect("a mount");
+    rig.frame();
+    let counts = || {
+        let seen = lock(&seen);
+        (seen.measures, seen.paints)
+    };
+    assert_eq!(counts(), (1, 1));
+    let set = |rig: &mut Rig, value: u64| {
+        rig.phases
+            .lease()
+            .update(price, |state, marks| state.value.set(marks, value));
+        rig.frame();
+    };
+    let shapes = rig.shapes();
+    set(&mut rig, 45);
+    assert_eq!(counts(), (1, 1), "41 to 45 shows 40 still: backdated");
+    assert_eq!(rig.shapes(), shapes, "nothing shaped");
+    set(&mut rig, 52);
+    assert_eq!(counts(), (2, 2), "52 shows 50");
+    assert_eq!(rig.shapes(), shapes + 1, "the new string shaped once");
 }
 
 /// A full relayout (an engine rebuilt after a font load), and a scale
