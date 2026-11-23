@@ -664,9 +664,10 @@ impl Kids<'_> {
 }
 
 impl Drop for Kids<'_> {
-    /// [`Kids::end`], unless a panic unwinds (the Build stopped mid-way).
-    /// A reconcile that named every old child and built no index has
-    /// nothing to end, so it does not ask (a global atomic load).
+    /// End the reconcile (unmount the children it did not name, empty its
+    /// index), unless a panic unwinds (the Build stopped mid-way). A
+    /// reconcile that named every old child and built no index has nothing
+    /// to end, so it does not ask (a global atomic load).
     fn drop(&mut self) {
         if self.stamp == 0 && self.cursor().is_none() {
             return;
