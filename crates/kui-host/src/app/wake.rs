@@ -3,8 +3,8 @@
 //! Everything that needs the window loop to run sets a [`WakeReason`] bit and
 //! unparks the window's UI thread:
 //! - a lane request (a lane bit);
-//! - a feed's data waiting (`FEED`), which a covered window ingests on its
-//!   4 Hz timer, and an inbox filling up (`INGEST`), which it ingests at
+//! - a feed's data waiting (`WAITING`), which a covered window ingests on its
+//!   4 Hz timer, and an inbox filling up (`FILLING`), which it ingests at
 //!   once;
 //! - the link thread, on every link tick ([`LinkSink::tick`]) and armed
 //!   deadline ([`LinkSink::deadline`], which keeps the deadline's instant);
@@ -71,11 +71,11 @@ impl WakeReason {
     pub const REBUILD: Self = Self(1 << 6);
     /// An inbox's producers filled it to half its capacity (kui-core's
     /// feed waker, `Feed::Filling`): a covered window ingests at once.
-    pub const INGEST: Self = Self(1 << 7);
+    pub const FILLING: Self = Self(1 << 7);
     /// A feed (an inbox or a latest map) has data waiting since the window
     /// last took it (kui-core's feed waker, `Feed::Waiting`): a covered
     /// window ingests it on its 4 Hz timer.
-    pub const FEED: Self = Self(1 << 8);
+    pub const WAITING: Self = Self(1 << 8);
     /// The window's event channel admitted an event, or its last sender
     /// dropped (the window closed). The loop takes it with
     /// [`WakeSlot::take_channels`] before it drains the channel.
@@ -736,8 +736,8 @@ mod tests {
             WakeReason::PAINT,
             WakeReason::LAYOUT,
             WakeReason::REBUILD,
-            WakeReason::INGEST,
-            WakeReason::FEED,
+            WakeReason::FILLING,
+            WakeReason::WAITING,
             WakeReason::EVENT,
             WakeReason::SHUTDOWN,
         ];
@@ -748,8 +748,8 @@ mod tests {
             }
         }
         for bit in [
-            WakeReason::INGEST,
-            WakeReason::FEED,
+            WakeReason::FILLING,
+            WakeReason::WAITING,
             WakeReason::EVENT,
             WakeReason::SHUTDOWN,
         ] {

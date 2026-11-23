@@ -295,7 +295,7 @@ impl Window {
 /// The covered window's ingest steps, by what woke them.
 #[derive(Debug, Default)]
 struct Steps {
-    /// An inbox filled to half (`WakeReason::INGEST`).
+    /// An inbox filled to half (`WakeReason::FILLING`).
     half: u64,
     /// The 4 Hz timer (its deadline).
     timer: u64,
@@ -322,7 +322,7 @@ fn drive(harness: &mut Harness, at: Instant, steps: &mut Steps) -> u32 {
             steps.arming += 1;
             continue;
         }
-        let half = reasons.contains(WakeReason::INGEST);
+        let half = reasons.contains(WakeReason::FILLING);
         if half {
             steps.half += ran;
         } else if reasons.contains(WakeReason::DEADLINE) {
@@ -615,8 +615,8 @@ fn a_covered_window_with_a_cell_timer_never_wakes_and_shows_its_last_write() {
     let now = harness.now();
     let reasons = harness.wake_once(now).expect("a visible window's wake");
     assert!(reasons.contains(WakeReason::PAINT), "{reasons:?}");
-    assert!(!reasons.contains(WakeReason::FEED), "{reasons:?}");
-    assert!(!reasons.contains(WakeReason::INGEST), "{reasons:?}");
+    assert!(!reasons.contains(WakeReason::WAITING), "{reasons:?}");
+    assert!(!reasons.contains(WakeReason::FILLING), "{reasons:?}");
     harness.steps(16);
     assert_eq!(harness.presents(), presents + 1, "the write's frame");
     assert_eq!(shown(&harness), 211, "the write's Paint");
@@ -728,7 +728,7 @@ fn a_covered_window_with_nothing_owed_repaints_on_exposure() {
 
 /// A visible window's feeds wake it for no ingest: a burst that fills the
 /// inbox to half before the frame takes it raises a Paint request, and
-/// neither `FEED` nor `INGEST`. So again after a cover and an exposure.
+/// neither `WAITING` nor `FILLING`. So again after a cover and an exposure.
 #[test]
 fn a_visible_windows_feeds_raise_no_ingest_wake() {
     for cycled in [false, true] {
@@ -766,11 +766,11 @@ fn visible_feeds(cycled: bool) {
         "{reasons:?} ({cycled})"
     );
     assert!(
-        !reasons.contains(WakeReason::FEED),
+        !reasons.contains(WakeReason::WAITING),
         "{reasons:?} ({cycled})"
     );
     assert!(
-        !reasons.contains(WakeReason::INGEST),
+        !reasons.contains(WakeReason::FILLING),
         "{reasons:?} ({cycled})"
     );
     window.harness.steps(16);
@@ -814,14 +814,14 @@ fn a_window_made_covered_wakes_for_its_feeds_only() {
                 written.is_empty(),
                 "a cell's write: {written:?} (made {made:?})"
             );
-            assert!(pushed.contains(WakeReason::FEED), "{pushed:?}");
+            assert!(pushed.contains(WakeReason::WAITING), "{pushed:?}");
             assert!(!pushed.contains(WakeReason::PAINT), "{pushed:?}");
         } else {
             assert!(
                 written.contains(WakeReason::PAINT),
                 "{written:?} (made {made:?})"
             );
-            assert!(!pushed.contains(WakeReason::FEED), "{pushed:?}");
+            assert!(!pushed.contains(WakeReason::WAITING), "{pushed:?}");
         }
     }
 }
