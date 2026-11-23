@@ -556,8 +556,9 @@ pub struct ReserveEntry {
     period_ns: u64,
     clean_run: u32,
     /// Whether the key has had a reserve miss of its own (one that is m's
-    /// or E's to answer, not a young window's, nor a frame's held at the
-    /// ceiling or planned cold): its fast descent is over.
+    /// or E's to answer, not a young window's, nor one answered already,
+    /// nor a frame's held at the ceiling, planned cold or planned on
+    /// another key): its fast descent is over.
     missed: bool,
     /// The reserve of the last reserve miss that stepped m up, and that
     /// frame's presented time; `None` for none, or once [`MISS_MEMORY`]
@@ -825,9 +826,8 @@ impl ReserveEntry {
         self.counts.reserve_misses += 1;
         self.clean_run = 0;
         // Planned before an earlier miss stepped up: answered already. It
-        // neither ends the fast descent nor counts as young, so a frame in
-        // flight across the lead window's 600th frame cannot turn a young
-        // miss into a remembered one.
+        // neither counts as young nor ends the fast descent, even when it
+        // is read after the lead window's 600th frame.
         if frame_reserve_ns.saturating_add(SAME_RESERVE_NS) < self.reserve_ns {
             return;
         }

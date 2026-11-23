@@ -828,8 +828,9 @@ impl Pacer {
 
     /// The frames planned on the key being left (the next plan, the started
     /// frame and those waiting for their readings) are held: their landings
-    /// move nothing on the key followed next, not even a miss of a lead
-    /// held at the old key's call minimum.
+    /// move nothing on an end-lead key followed next, not even a miss of a
+    /// lead held at the old key's call minimum. A call-lead key reads them
+    /// as its own.
     fn hold_in_flight(&mut self) {
         let leads = self
             .unread
@@ -3654,6 +3655,55 @@ mod tests {
             !after.is_empty() && after.iter().all(|&(_, held)| held),
             "{after:?}"
         );
+    }
+
+    /// A lead held at the call minimum carries its mark from the plan to
+    /// the judge. With E learned at -250 us on a 1.4 ms GPU, the G-time
+    /// falls to 0.2 ms: E + g_hat is under the 500 us minimum, and each
+    /// frame is called at the minimum. One frame's GPU then takes 0.65 ms
+    /// (under the GPU-miss excess) and ends after its target, below every
+    /// clean lead: E's miss, and E steps up 100 us. The same frame, held by
+    /// a path change and back while it is in flight, is no longer the
+    /// key's minimum: E stays.
+    #[test]
+    fn a_miss_held_at_the_minimum_steps_e_through_the_pacer() {
+        let held_miss = |away: bool| {
+            let mut sim = Sim::gpu_end(PANEL, 1, -signed_us(300), MS, 1_400 * US);
+            sim.run(1_500);
+            assert_eq!(sim.pacer.reserve().reserve_ns(), Some(-signed_us(250)));
+            sim.gpu.push((1_500, 200 * US));
+            sim.run(30);
+            // From here a GPU end after its target is late.
+            sim.deadline = sim.period;
+            sim.run(720);
+            let last = *sim.starts.last().expect("a frame");
+            assert_eq!(
+                (last.reserve_ns, last.lead_held, last.margin_ns),
+                (signed_us(500), true, Some(-signed_us(250))),
+                "called at the minimum"
+            );
+            let late = sim.starts.len();
+            sim.gpu.push((late, 650 * US));
+            sim.gpu.push((late + 1, 200 * US));
+            let readings = sim.readings.len();
+            sim.run(1);
+            if away {
+                sim.pacer.set_path(PacePath {
+                    full_screen: true,
+                    ..PacePath::WINDOWED
+                });
+                sim.pacer.set_path(PacePath::WINDOWED);
+            }
+            sim.run(20);
+            assert!(gpu_late(&sim, late, late + 1) == [late], "it ends late");
+            let misses = sim.readings[readings..]
+                .iter()
+                .filter(|reading| reading.landing == Landing::ReserveMiss)
+                .count();
+            (misses, sim.pacer.reserve().reserve_ns())
+        };
+        assert_eq!(held_miss(false), (1, Some(-signed_us(150))), "E's miss");
+        assert_eq!(held_miss(true).1, Some(-signed_us(250)), "held away");
     }
 
     /// A GPU event (three frames of 9 ms) is the GPU's: the judge reads
