@@ -1038,7 +1038,7 @@ fn leaves(keys: &[u64]) -> Vec<Spec> {
 
 /// A root whose Build names a whole subtree in one depth-first pass: each
 /// node, then its children in a reconcile nested in its parent's
-/// ([`Kids::nest`]), as kui-widgets' builder does. A node that does
+/// ([`Kids::nest`]), as a declarative builder does. A node that does
 /// [`Does::GRAND`] is a component: its own Build names its children, so
 /// none is nested in it.
 #[derive(Default)]
@@ -1291,10 +1291,11 @@ fn a_nested_reconcile_unmounts_and_reports_what_it_did_not_name() {
 }
 
 /// A root that keeps its reconcile as a value ([`BuildCx::kids`]) and
-/// names keys 0 to `n - 1`.
+/// names keys 0 to `n - 1`, and `inner`'s keys nested in key 0.
 struct Owns {
     st: Option<StateId<Items>>,
     n: u64,
+    inner: Vec<u64>,
 }
 
 impl Root for Owns {
@@ -1307,22 +1308,63 @@ impl Body for Owns {
     fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
         let mut kids = cx.kids();
         for key in 0..self.n {
-            kids.child(key, (), || Other).expect("a mount");
+            let child = kids.child(key, (), || Other).expect("a mount");
+            if key == 0 {
+                let mut nested = kids.nest(child);
+                for &key in &self.inner {
+                    nested.child(key, (), || Other).expect("a mount");
+                }
+            }
         }
     }
 }
 
 /// A reconcile kept as a value ends when it is dropped: the children it
-/// did not name are unmounted.
+/// did not name are unmounted. One nested in it keeps its children by key
+/// (an index build) and unmounts its rest too.
 #[test]
 fn a_reconcile_kept_as_a_value_unmounts_the_rest_when_dropped() {
-    let mut w = Window::rooted(Owns { st: None, n: 3 }, Vec::new());
+    let mut w = Window::rooted(
+        Owns {
+            st: None,
+            n: 3,
+            inner: vec![1, 2, 3],
+        },
+        Vec::new(),
+    );
     let root = w.phases.root();
     let old = w.children_of(root);
-    assert_eq!(old.len(), 3);
-    w.rebuild(|owns: &mut Owns| owns.n = 1);
+    let inner = w.children_of(old[0]);
+    assert_eq!((old.len(), inner.len()), (3, 3));
+    let builds = w.phases.index_builds();
+    w.rebuild(|owns: &mut Owns| owns.inner = vec![3, 1, 2]);
+    assert_eq!(w.phases.index_builds(), builds + 1);
+    assert_eq!(w.children_of(old[0]), [inner[2], inner[0], inner[1]]);
+    w.rebuild(|owns: &mut Owns| {
+        owns.n = 1;
+        owns.inner = vec![3];
+    });
     assert_eq!(w.children_of(root), [old[0]]);
-    assert!(!w.phases.nodes().contains(old[1]) && !w.phases.nodes().contains(old[2]));
+    assert_eq!(w.children_of(old[0]), [inner[2]]);
+    for gone in [old[1], old[2], inner[0], inner[1]] {
+        assert!(!w.phases.nodes().contains(gone));
+    }
+}
+
+/// A third depth indexes as the first two do: its map, the pool's first
+/// (the window's first index build is there), is made on the way, and the
+/// nodes are kept.
+#[test]
+fn a_third_depth_indexes_too() {
+    let deep = |keys: &[u64]| vec![spec(1, vec![spec(11, leaves(keys))])];
+    let mut w = Window::rooted(Nests::new(deep(&[111, 112, 113])), Vec::new());
+    let old = w.nests().ids.clone();
+    assert!(w.phases.tree.keyed.pool.is_empty(), "no index built yet");
+    w.set_spec(deep(&[113, 111, 112]));
+    assert_eq!(w.phases.tree.keyed.pool.len(), 3);
+    assert_eq!(w.phases.index_builds(), 1);
+    assert_eq!(w.nests().ids, [old[0], old[1], old[4], old[2], old[3]]);
+    assert!(w.nests().removed.is_empty());
 }
 
 /// A root that names an [`Item`] and, nested in it, a child whose parent
