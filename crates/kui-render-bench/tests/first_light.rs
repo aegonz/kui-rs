@@ -563,6 +563,70 @@ fn flags_default_to_one_run_on_the_main_display() {
     assert!(!args.allow_locked);
     assert_eq!((args.burst_ms, args.jitter_seed), (None, None));
     assert_eq!((args.drawables, args.keep_link), (None, false));
+    assert_eq!(args.load_display, None);
+    assert_eq!(
+        (args.load_size.width, args.load_size.height),
+        (2560.0, 1440.0)
+    );
+    assert_eq!(args.load(), None);
+}
+
+#[test]
+fn the_load_window_runs_a_bar_change_every_refresh_on_its_own_display() {
+    let args = parse(&[
+        "--display",
+        "2",
+        "--load-display",
+        "3",
+        "--load-size",
+        "1920x1080",
+        "--name",
+        "pair-dell-r1",
+        "--idle-burst-ms",
+        "2000",
+        "--burst-ms",
+        "2000",
+        "--jitter-seed",
+        "7",
+        "--drawables",
+        "2",
+        "--keep-link",
+        "--seconds",
+        "45",
+        "--reach-ms",
+        "2",
+        "--burst-frames",
+        "5",
+        "--frames-out",
+        "out/dir",
+        "--first-frame",
+        "animation-off",
+    ])
+    .unwrap();
+    let load = args.load().expect("a load window");
+    assert_eq!(
+        (load.display, load.place_on, load.load_display),
+        (Some(3), None, None)
+    );
+    assert_eq!(load.name, "pair-dell-r1-load");
+    assert_eq!((load.size.width, load.size.height), (1920.0, 1080.0));
+    assert_eq!(
+        (load.bars_ms, load.idle_burst_ms, load.burst_frames),
+        (1, None, 1)
+    );
+    assert_eq!((load.burst_ms, load.jitter_seed), (None, None));
+    assert_eq!((load.drawables, load.keep_link), (None, false));
+    assert_eq!(
+        load.reach_ms, 0.0,
+        "the product's pacer, whatever the arm's"
+    );
+    // The run's length and the rest are the measured run's.
+    assert_eq!(load.duration(), args.duration());
+    assert_eq!(load.first_frame, args.first_frame);
+    assert_eq!(
+        load.frames_out, args.frames_out,
+        "beside the run's own files"
+    );
 }
 
 #[test]
@@ -650,6 +714,12 @@ fn bad_flags_are_refused() {
         &["--idle-burst-ms", "2000", "--burst-ms", "0"],
         &["--drawables", "1"],
         &["--drawables", "4"],
+        // The load window goes on another display, and not with the
+        // refusal proof.
+        &["--display", "2", "--load-display", "2"],
+        &["--load-display", "3", "--place-on", "1"],
+        &["--load-display", "main"],
+        &["--load-size", "800"],
     ] {
         assert!(parse(bad).is_err(), "{bad:?} parsed");
     }

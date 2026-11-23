@@ -35,7 +35,9 @@
 //!   the thread's CPU time; the scheduler's demand check; two submits (the
 //!   scene's draw, because `WindowRenderer` submits its own command buffer,
 //!   then the copy onto the drawable), each taking the device's maintain
-//!   lock; the full-drawable copy on the GPU; kui-host's GPU-time sentinel
+//!   lock, the copy's waits counted in relaxed atomics of the demo's own
+//!   (one load and store a submit while nothing waits); the full-drawable
+//!   copy on the GPU; kui-host's GPU-time sentinel
 //!   after each present; the loop's clock reads and its cost join; the
 //!   counting allocator's thread-local count on every allocation and two
 //!   reads of it; one push into a pre-reserved record vector. The whole
@@ -62,14 +64,28 @@
 //! that display and the display link the window's view runs on ticks within
 //! 5 % of that display's refresh ([`super::placement`]). The reads happen
 //! after the run: none on the frame path.
+//!
+//! **The load window** (`--load-display`): a second window on another
+//! display, opened and shown [`LOAD_LEAD`] before the measured one (so it
+//! is drawing when the measured run starts), runs the same scene
+//! with a bar change on every refresh on its own frame thread, through the
+//! same device (so the same maintain lock) and the same link thread. It
+//! ends when the measured run ends, is placed and checked the same way, and
+//! writes its own files (`<name>-load-*`). Each window's files carry
+//! `device_lock`: its waits for the device's maintain lock from its first
+//! frame, the renderer's submits and polls and the drawable copy's submit.
+//! The windows also share the Metal queue, the GPU, the link thread and
+//! the window server, which `device_lock` does not see. With a load, the
+//! measured window's startup stamps include the load's opening and lead.
 // The NSView cast that turns the open animation off, the NSScreen cast that
 // places the window, the window-server reads and the hal-layer read-back,
 // each with its safety argument.
 #![allow(unsafe_code)]
 
+use std::io::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -98,7 +114,7 @@ use kui_host::graphics::{
 use kui_host::input::InputEvent;
 use kui_host::window::WindowPresentation;
 use kui_host::window::display_info::WindowDisplay;
-use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, WindowRenderer};
+use kui_render::{DeviceOptions, DeviceShared, LockWaits, RetainedTarget, WindowRenderer};
 use kui_types::Size;
 use serde_json::json;
 use winit::application::ApplicationHandler;
@@ -129,13 +145,18 @@ use crate::preflight;
 /// How long the run's end waits for its last presented readings before
 /// the frame thread is asked to stop.
 const SETTLE: Duration = Duration::from_millis(300);
+/// How long the load window draws before the measured window opens: the
+/// load is shown and reports itself visible in that time, so the measured
+/// run is drawn under load from its first frame.
+const LOAD_LEAD: Duration = Duration::from_secs(1);
 /// The module doc's cost list, for the summary file.
 const LOOP_COSTS: &str = "per frame (frame thread, kui-host's paced window loop): the pacer's \
     decide and its reading; the start's wait (a link-thread deadline: a stretch-aware park, then \
     up to 0.2 ms of spin there) and the present call's hold (mach_wait_until, then up to 0.25 ms \
     of spin); one read each of the thread's and the process's CPU time; one load each of the \
     newest link tick's two words; the scheduler's demand check; two submits (the scene's draw, then the copy onto the drawable), each taking the \
-    device's maintain lock; one full-drawable texture copy; kui-host's GPU-time sentinel after \
+    device's maintain lock, the copy's waits counted in relaxed atomics of the demo's own (one load and \
+    store a submit while nothing waits; only the frame thread writes them); one full-drawable texture copy; kui-host's GPU-time sentinel after \
     each submit, before the present call's hold; the loop's clock reads and cost join; the counting allocator's per-thread \
     count; one push into a pre-reserved vector; the whole scene redrawn. Per wake: one take of \
     the wake slot; one drain of the presented ring (the host clock sampled again once a second) \
@@ -151,7 +172,8 @@ const LOOP_COSTS: &str = "per frame (frame thread, kui-host's paced window loop)
     64, one push under a lock; see drawable_configures. Per main-thread wake while the window \
     is full screen, and per resize: one read of winit's full-screen state. Twice per run (no frame's path): a census of the \
     process's threads, after the first frame's present call (frame thread) and at the run's end \
-    (main thread), for the per-thread CPU table.";
+    (main thread), for the per-thread CPU table. With --load-display, a second window (the load) runs all of \
+    this on its own frame thread, through the same device and link thread.";
 /// Where the display check reads its bounds, for the run's files.
 const BOUNDS_SOURCE: &str = "the window server: kCGWindowBounds from CGWindowListCopyWindowInfo \
     for the window's number, against CGDisplayBounds, both in the window server's global \
@@ -183,12 +205,79 @@ struct Bridge {
     /// failed or was refused. `None` when the frame thread never got there.
     outcome: Mutex<Option<Result<(), String>>>,
     /// The main thread's census of the process's threads at the run's end,
-    /// taken before it stamps `end_ns`.
+    /// taken after it stamps every window's `end_ns`.
     threads_last: Mutex<Option<Census>>,
     /// The first [`DRAWABLE_LOG`] configures of the layer's drawables the
     /// loop made (its display, a rest's drop and rise, full screen): the
     /// count, the configure's start (a stamp) and its ns.
     drawable_configures: Mutex<Vec<[u64; 3]>>,
+    /// The drawable copy's waits for the device's maintain lock (the
+    /// renderer counts its own submits and polls): written by the frame
+    /// thread's copy submit, read by its core at the first frame and at the
+    /// run's end.
+    copy_waits: CopyWaits,
+    /// The run failed before the measured window opened: the core writes
+    /// no files, so a load leaves none behind and none is cut short.
+    abort: AtomicBool,
+}
+
+/// [`LockWaits`] in relaxed atomics, for the one thread that writes them
+/// (the frame thread's copy submit) and reads them (its core): a submit
+/// that waited for nothing is one load and one store.
+#[derive(Default)]
+struct CopyWaits {
+    taken: AtomicU64,
+    waited: AtomicU64,
+    wait_ns: AtomicU64,
+    max_ns: AtomicU64,
+    buckets: [AtomicU64; LockWaits::BUCKETS],
+}
+
+impl CopyWaits {
+    /// Add one submit's waits. One writer: a load and a store, no
+    /// read-modify-write.
+    fn add(&self, one: &LockWaits) {
+        let bump = |cell: &AtomicU64, by: u64| {
+            cell.store(
+                cell.load(Ordering::Relaxed).saturating_add(by),
+                Ordering::Relaxed,
+            );
+        };
+        bump(&self.taken, one.taken);
+        if one.waited == 0 {
+            return;
+        }
+        bump(&self.waited, one.waited);
+        bump(&self.wait_ns, one.wait_ns);
+        self.max_ns.store(
+            self.max_ns.load(Ordering::Relaxed).max(one.max_ns),
+            Ordering::Relaxed,
+        );
+        for (cell, by) in self.buckets.iter().zip(one.buckets) {
+            if by > 0 {
+                bump(cell, by);
+            }
+        }
+    }
+
+    /// The waits so far.
+    fn get(&self) -> LockWaits {
+        LockWaits {
+            taken: self.taken.load(Ordering::Relaxed),
+            waited: self.waited.load(Ordering::Relaxed),
+            wait_ns: self.wait_ns.load(Ordering::Relaxed),
+            max_ns: self.max_ns.load(Ordering::Relaxed),
+            buckets: std::array::from_fn(|at| self.buckets[at].load(Ordering::Relaxed)),
+        }
+    }
+}
+
+/// Submit the copy onto the drawable as the scene's draw is submitted,
+/// under the device's maintain lock, counting its waits in `waits`.
+fn submit_copy(shared: &DeviceShared, waits: &CopyWaits, commands: wgpu::CommandBuffer) {
+    let mut one = LockWaits::default();
+    shared.submit_counted(commands, &mut one);
+    waits.add(&one);
 }
 
 /// The configures [`Bridge::drawable_configures`] keeps.
@@ -320,6 +409,8 @@ impl LinkSink for CountedSink {
 /// The run's fixed facts, written into both files.
 #[derive(Clone, Debug, Default, serde::Serialize)]
 struct Meta {
+    /// `measured`, or `load` for the `--load-display` window.
+    window_role: &'static str,
     argv: Vec<String>,
     adapter: String,
     display_id: u32,
@@ -441,10 +532,10 @@ pub fn main() -> ExitCode {
         instance,
         adapter,
         shared,
-        bridge: Arc::new(Bridge::default()),
         clock: EventClock::new(),
-        scale: 1.0,
-        open: None,
+        opened: false,
+        windows: Vec::new(),
+        measured_at: None,
         exit: ExitCode::SUCCESS,
     };
     if let Err(error) = event_loop.run_app(&mut app) {
@@ -454,40 +545,51 @@ pub fn main() -> ExitCode {
     app.exit
 }
 
-/// The frame thread ended (its files are written), or unwound.
+/// A window's frame thread ended (its files are written), or unwound.
 #[derive(Debug)]
-struct Done;
+struct Done(WindowId);
 
 struct App {
     proxy: EventLoopProxy<Done>,
+    /// The measured window's run; the load window's is [`Args::load`].
     args: Args,
     meta: Meta,
     startup: Startup,
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     shared: Arc<DeviceShared>,
-    bridge: Arc<Bridge>,
     clock: EventClock,
-    scale: f64,
-    open: Option<Open>,
+    /// The windows were made (or their making failed).
+    opened: bool,
+    /// The open windows: the load window first when there is one, then the
+    /// measured one. A window leaves once its frame thread ended.
+    windows: Vec<Open>,
+    /// When the measured window opens, while the load leads it.
+    measured_at: Option<Instant>,
     exit: ExitCode,
 }
 
-/// The open window and its run.
+/// An open window and its run.
 struct Open {
     /// Kept on the main thread until the frame thread ended, so the last
     /// reference drops here (D4).
     window: Arc<Window>,
     events: WindowEventTx,
     thread: Option<UiThreadHandle>,
+    bridge: Arc<Bridge>,
+    /// The run's name, for its messages.
+    name: String,
+    /// The window's scale, as winit last reported it.
+    scale: f64,
     /// A CoreVideo link's display follower; the view link needs none.
     _follower: Option<DisplayFollower>,
     /// The display the frame thread's pacer was last given.
     display: PaceDisplay,
     /// The presentation the frame thread's loop was last given.
     presentation: WindowPresentation,
-    /// When the run ends: `--seconds` after the show.
-    end: Instant,
+    /// When the run ends: `--seconds` after the measured window's show.
+    /// `None` for the load window, which ends with the measured one.
+    end: Option<Instant>,
     /// When the frame thread is asked to stop: [`SETTLE`] after the end.
     stop_at: Option<Instant>,
 }
@@ -496,6 +598,22 @@ impl App {
     fn fail(&mut self, event_loop: &ActiveEventLoop, error: String) {
         eprintln!("kui-first-light: {error}");
         self.exit = ExitCode::from(1);
+        // A window whose frame thread runs (the load's, when the measured
+        // window failed) is stopped and joined first, so its last
+        // reference drops here (D4); one that outlives the wait is hidden
+        // and kept for good. The load writes no files: they would belong
+        // to no measured run, and the wait could cut one short.
+        self.measured_at = None;
+        for mut open in std::mem::take(&mut self.windows) {
+            if let Some(thread) = open.thread.take() {
+                open.bridge.abort.store(true, Ordering::Release);
+                thread.request_shutdown();
+                if thread.join_within(UI_THREAD_EXIT_TIMEOUT) == UiThreadExit::Detached {
+                    open.window.set_visible(false);
+                    std::mem::forget(open.window);
+                }
+            }
+        }
         event_loop.exit();
     }
 
@@ -518,18 +636,19 @@ impl App {
             })
     }
 
-    /// Make the hidden window and move it onto `--display` (for the refusal
-    /// proof, `--place-on`) before anything reads its scale or size:
-    /// winit's creation position alone left it on the main display, its
-    /// title bar above the named display's top.
+    /// Make the hidden window and move it onto `args.display` (for the
+    /// refusal proof, `--place-on`) before anything reads its scale or
+    /// size: winit's creation position alone left it on the main display,
+    /// its title bar above the named display's top.
     /// Returns the window, the display the run is checked against, and the
     /// placement.
     fn create_window(
-        &mut self,
         event_loop: &ActiveEventLoop,
+        args: &Args,
+        startup: &mut Startup,
     ) -> Result<(Arc<Window>, MonitorHandle, Placement), String> {
-        let monitor = Self::monitor(event_loop, self.args.display)?;
-        let place = match self.args.place_on {
+        let monitor = Self::monitor(event_loop, args.display)?;
+        let place = match args.place_on {
             Some(id) => Self::monitor(event_loop, Some(id))?,
             None => monitor.clone(),
         };
@@ -537,22 +656,20 @@ impl App {
             .with_title("kui first light")
             .with_visible(false)
             .with_resizable(false)
-            .with_inner_size(LogicalSize::new(
-                self.args.size.width,
-                self.args.size.height,
-            ));
+            .with_inner_size(LogicalSize::new(args.size.width, args.size.height));
         let window = Arc::new(
             event_loop
                 .create_window(attributes)
                 .map_err(|error| format!("no window: {error}"))?,
         );
-        self.startup.window_created_ns = stamp_ns(Instant::now());
-        let asked = (self.args.size.width, self.args.size.height);
+        startup.window_created_ns = stamp_ns(Instant::now());
+        let asked = (args.size.width, args.size.height);
         let placed = place_on(&window, &place, asked)?;
         if placed.content != asked {
             eprintln!(
-                "kui-first-light: warning: the content is cut to {}x{} pt to fit display {}: \
+                "kui-first-light: warning: {}'s content is cut to {}x{} pt to fit display {}: \
                  not comparable with an uncut run",
+                args.name,
                 placed.content.0,
                 placed.content.1,
                 place.native_id()
@@ -564,14 +681,15 @@ impl App {
     /// The window's link on the process's link thread, counting its starts
     /// and its ticks, the source's kind, and the window's display follower.
     fn link(
-        &self,
         window: &Window,
         period: Duration,
         wake: &Arc<WakeSlot>,
+        bridge: &Arc<Bridge>,
+        keep: bool,
     ) -> (CountedLink, String, Option<DisplayFollower>) {
         let sink = Arc::new(CountedSink {
             wake: Arc::clone(wake),
-            bridge: Arc::clone(&self.bridge),
+            bridge: Arc::clone(bridge),
         }) as Arc<dyn LinkSink>;
         // The window shows after the loop starts, before its first frame:
         // it gets the view's display link, not the grid of a hidden window.
@@ -580,8 +698,8 @@ impl App {
         let kind = format!("{:?}", source.kind());
         let link = CountedLink {
             link: LinkThread::global().register(source, sink),
-            bridge: Arc::clone(&self.bridge),
-            keep: self.args.keep_link,
+            bridge: Arc::clone(bridge),
+            keep,
         };
         (link, kind, follower)
     }
@@ -600,41 +718,60 @@ impl App {
             })
     }
 
-    /// Make the window, its surface, channel and link, start the frame
-    /// thread's window loop, and show the window.
-    fn open(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
-        let (window, monitor, placed) = self.create_window(event_loop)?;
-        self.scale = window.scale_factor();
-        if self.args.first_frame == FirstFrame::AnimationOff {
+    /// Open the run's windows: the load window first, when there is one,
+    /// so the measured run is drawn under load from its first frame.
+    fn open_all(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        if let Some(load) = self.args.load() {
+            let measured = Self::monitor(event_loop, self.args.display)?.native_id();
+            if Self::monitor(event_loop, load.display)?.native_id() == measured {
+                return Err(format!(
+                    "--load-display {measured} is the measured window's display"
+                ));
+            }
+            let open = self.open(event_loop, &load, false)?;
+            self.windows.push(open);
+            // The load's first frames wait for the window server's report
+            // that it is visible, which comes after this call returns.
+            self.measured_at = Some(Instant::now() + LOAD_LEAD);
+            return Ok(());
+        }
+        self.open_measured(event_loop)
+    }
+
+    /// Open the measured window.
+    fn open_measured(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        let args = self.args.clone();
+        let open = self.open(event_loop, &args, true)?;
+        self.windows.push(open);
+        Ok(())
+    }
+
+    /// Make a window, its surface, channel and link, start the frame
+    /// thread's window loop, and show the window. `measured` is the run's
+    /// own window, whose show starts the run's clock; the other is the
+    /// load.
+    fn open(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        args: &Args,
+        measured: bool,
+    ) -> Result<Open, String> {
+        let mut startup = self.startup;
+        let (window, monitor, placed) = Self::create_window(event_loop, args, &mut startup)?;
+        let scale = window.scale_factor();
+        if args.first_frame == FirstFrame::AnimationOff {
             animation_off(&window)?;
         }
         // Before the surface: kui-host's layer takes the view layer's scale
         // when it is made.
-        match_layer_scale(&window, self.scale)?;
-        let surface = WindowSurface::new(
-            &self.instance,
-            &self.adapter,
-            self.shared.device(),
-            self.shared.queue(),
-            Arc::clone(&window),
-            SurfaceOptions {
-                format: Some(RetainedTarget::FORMAT),
-                extra_usages: wgpu::TextureUsages::COPY_DST,
-                background: BACKGROUND,
-            },
-        )
-        .map_err(|error| error.to_string())?;
-        // The copy onto the drawable is submitted as the scene's draw is,
-        // under the device's maintain lock.
-        let submit_on = Arc::clone(&self.shared);
-        let mut surface = surface.with_submit(Box::new(move |commands| {
-            submit_on.submit(commands);
-        }));
+        match_layer_scale(&window, scale)?;
+        let bridge = Arc::new(Bridge::default());
+        let mut surface = self.surface(&window, &bridge)?;
         let display = Self::pace_display(&window, &monitor)?;
         // The pacer's drawables before the read-back (the loop configures
         // them again when it follows the display), or the arm's.
         surface
-            .set_drawables(self.args.drawables.unwrap_or(display.drawables()))
+            .set_drawables(args.drawables.unwrap_or(display.drawables()))
             .map_err(|error| error.to_string())?;
         let inner = window.inner_size();
         let layer = layer_readback(surface.surface());
@@ -645,7 +782,7 @@ impl App {
                  the backing size is unchecked"
             );
         }
-        self.startup.surface_ready_ns = stamp_ns(Instant::now());
+        startup.surface_ready_ns = stamp_ns(Instant::now());
         let wake = WakeSlot::new();
         let (events, events_rx) = create_window_channel(Arc::clone(&wake) as Arc<dyn QueueWaker>);
         let period = monitor
@@ -654,8 +791,10 @@ impl App {
             .map_or(kui_frame::vsync::DEFAULT_PERIOD, |millihertz| {
                 Duration::from_secs_f64(1_000.0 / f64::from(millihertz))
             });
-        let (link, link_kind, follower) = self.link(&window, period, &wake);
+        let (link, link_kind, follower) =
+            Self::link(&window, period, &wake, &bridge, args.keep_link);
         let meta = Meta {
+            window_role: if measured { "measured" } else { "load" },
             layer,
             surface_matches_backing: layer
                 .backing_px
@@ -665,7 +804,7 @@ impl App {
             display_name: monitor.name(),
             display_refresh_millihertz: monitor.refresh_rate_millihertz(),
             placement: Some(placed),
-            scale: self.scale,
+            scale,
             window_inner_px: (inner.width, inner.height),
             surface_px,
             surface_format: format!("{:?}", surface.format()),
@@ -678,22 +817,23 @@ impl App {
             ..self.meta.clone()
         };
         let core = FirstLight::new(
-            self.args.clone(),
+            args.clone(),
             meta,
-            self.startup,
+            startup,
             &self.shared,
-            Arc::clone(&self.bridge),
+            Arc::clone(&bridge),
             surface_px,
-            self.scale as f32,
+            scale as f32,
         );
         let proxy = self.proxy.clone();
+        let id = window.id();
         let thread = WindowLoop::new(WindowLoopParts {
             core,
             presenter: ArmSurface {
                 surface,
-                drawables: self.args.drawables,
+                drawables: args.drawables,
                 layer: 0,
-                bridge: Arc::clone(&self.bridge),
+                bridge: Arc::clone(&bridge),
             },
             wake,
             events: events_rx,
@@ -704,55 +844,89 @@ impl App {
             display: Some(display),
         })
         .spawn(UiThread {
-            name: "kui-first-light-frame".to_owned(),
+            name: if measured {
+                "kui-first-light-frame".to_owned()
+            } else {
+                "kui-first-light-load-frame".to_owned()
+            },
             // Sent on return and on unwind (no death notice is set), after
             // the loop and its core dropped.
             on_exit: Some(Box::new(move || {
-                let _ = proxy.send_event(Done);
+                let _ = proxy.send_event(Done(id));
             })),
             on_death: None,
         })
         .map_err(|error| format!("no frame thread: {error}"))?;
         window.set_visible(true);
         let shown = Instant::now();
-        self.bridge
-            .shown_ns
-            .store(stamp_ns(shown), Ordering::Release);
+        bridge.shown_ns.store(stamp_ns(shown), Ordering::Release);
         window.focus_window();
-        self.open = Some(Open {
+        Ok(Open {
             window,
             events,
             thread: Some(thread),
+            bridge,
+            name: args.name.clone(),
+            scale,
             _follower: follower,
             display,
             presentation: WindowPresentation::Windowed,
-            end: shown + self.args.duration(),
+            end: measured.then(|| shown + args.duration()),
             stop_at: None,
-        });
-        Ok(())
+        })
+    }
+
+    /// The window's surface on the shared device. The copy onto the
+    /// drawable is submitted as the scene's draw is, under the device's
+    /// maintain lock, and its waits for that lock are counted in `bridge`
+    /// (the renderer counts its own submits and polls).
+    fn surface(&self, window: &Arc<Window>, bridge: &Arc<Bridge>) -> Result<WindowSurface, String> {
+        let surface = WindowSurface::new(
+            &self.instance,
+            &self.adapter,
+            self.shared.device(),
+            self.shared.queue(),
+            Arc::clone(window),
+            SurfaceOptions {
+                format: Some(RetainedTarget::FORMAT),
+                extra_usages: wgpu::TextureUsages::COPY_DST,
+                background: BACKGROUND,
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        let submit_on = Arc::clone(&self.shared);
+        let copy_waits = Arc::clone(bridge);
+        Ok(surface.with_submit(Box::new(move |commands| {
+            submit_copy(&submit_on, &copy_waits.copy_waits, commands);
+        })))
     }
 
     /// Record the window's number with the window server when it first
     /// shows (an AppKit property read).
-    fn note_window_number(&self, window: &Window) {
-        let number = ns_window(window)
+    fn note_window_number(open: &Open) {
+        let number = ns_window(&open.window)
             .ok()
             .and_then(|ns_window| u32::try_from(ns_window.windowNumber()).ok())
             .unwrap_or(0);
-        self.bridge.window_number.store(number, Ordering::Release);
+        open.bridge.window_number.store(number, Ordering::Release);
     }
 
-    /// End the run now: the core builds nothing more, and the frame thread
-    /// is asked to stop once the last readings had time to arrive.
-    fn end_run(&self, open: &mut Open, now: Instant) {
-        if open.stop_at.is_none() {
-            *self
+    /// End the window's run now: its core builds nothing more, and its
+    /// frame thread is asked to stop once the last readings had time to
+    /// arrive.
+    fn end_runs(windows: &mut [Open], now: Instant) {
+        // Every end is stamped before any census runs, so no window keeps
+        // building while another's census is taken.
+        for open in windows.iter().filter(|open| open.stop_at.is_none()) {
+            open.bridge.end_ns.store(stamp_ns(now), Ordering::Release);
+        }
+        for open in windows.iter_mut().filter(|open| open.stop_at.is_none()) {
+            *open
                 .bridge
                 .threads_last
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) =
                 threads::census(stamp_ns(Instant::now()));
-            self.bridge.end_ns.store(stamp_ns(now), Ordering::Release);
             open.stop_at = Some(now + SETTLE);
         }
     }
@@ -789,15 +963,20 @@ impl App {
 
 impl ApplicationHandler<Done> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.open.is_none()
-            && let Err(error) = self.open(event_loop)
+        if !std::mem::replace(&mut self.opened, true)
+            && let Err(error) = self.open_all(event_loop)
         {
             self.fail(event_loop, error);
         }
     }
 
-    fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
-        let Some(mut open) = self.open.take() else {
+    fn window_event(&mut self, _: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if matches!(event, WindowEvent::CloseRequested) {
+            self.measured_at = None;
+            Self::end_runs(&mut self.windows, Instant::now());
+            return;
+        }
+        let Some(open) = self.windows.iter_mut().find(|open| open.window.id() == id) else {
             return;
         };
         // A full channel only refuses a discrete event behind a full queue
@@ -806,14 +985,14 @@ impl ApplicationHandler<Done> for App {
         let event = match event {
             WindowEvent::CursorMoved { position, .. } => {
                 Some(HostEvent::Input(InputEvent::MouseMoved {
-                    x: (position.x / self.scale) as f32,
-                    y: (position.y / self.scale) as f32,
+                    x: (position.x / open.scale) as f32,
+                    y: (position.y / open.scale) as f32,
                     timestamp: self.clock.stamp(OsInputKind::Pointer),
                 }))
             }
             WindowEvent::Occluded(occluded) => {
                 if !occluded
-                    && self
+                    && open
                         .bridge
                         .visible_ns
                         .compare_exchange(
@@ -824,19 +1003,19 @@ impl ApplicationHandler<Done> for App {
                         )
                         .is_ok()
                 {
-                    self.note_window_number(&open.window);
+                    Self::note_window_number(open);
                 }
                 Some(HostEvent::Occluded { occluded })
             }
             WindowEvent::Resized(size) => {
                 // A move into full screen reaches the loop before its sizes.
-                Self::follow_presentation(&mut open);
+                Self::follow_presentation(open);
                 Some(HostEvent::Resized {
-                    geometry: Self::geometry(size, self.scale),
+                    geometry: Self::geometry(size, open.scale),
                 })
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                self.scale = scale_factor;
+                open.scale = scale_factor;
                 Some(HostEvent::ScaleFactorChanged {
                     geometry: Self::geometry(open.window.inner_size(), scale_factor),
                 })
@@ -848,52 +1027,67 @@ impl ApplicationHandler<Done> for App {
                     open.display = display;
                     HostEvent::DisplayChanged { display }
                 }),
-            WindowEvent::CloseRequested => {
-                self.end_run(&mut open, Instant::now());
-                None
-            }
             _ => None,
         };
         if let Some(event) = event {
             let _ = open.events.send(event);
         }
-        self.open = Some(open);
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(mut open) = self.open.take() else {
-            return;
-        };
-        // The move out of full screen ends after its last resize: read
-        // winit's state on each wake while the window is full screen.
-        if open.presentation == WindowPresentation::Fullscreen {
-            Self::follow_presentation(&mut open);
-        }
         let now = Instant::now();
-        if now >= open.end {
-            self.end_run(&mut open, now);
-        }
-        let next = match open.stop_at {
-            Some(stop_at) if now >= stop_at => {
-                if let Some(thread) = &open.thread {
-                    thread.request_shutdown();
-                }
-                None
+        if self.measured_at.is_some_and(|at| now >= at) {
+            self.measured_at = None;
+            if let Err(error) = self.open_measured(event_loop) {
+                self.fail(event_loop, error);
+                return;
             }
-            Some(stop_at) => Some(stop_at),
-            None => Some(open.end),
+        }
+        // The measured window's end ends every window's run.
+        let ended = self
+            .windows
+            .iter()
+            .any(|open| open.end.is_some_and(|end| now >= end));
+        if ended {
+            Self::end_runs(&mut self.windows, now);
+        }
+        let mut next: Option<Instant> = None;
+        for open in &mut self.windows {
+            // The move out of full screen ends after its last resize: read
+            // winit's state on each wake while the window is full screen.
+            if open.presentation == WindowPresentation::Fullscreen {
+                Self::follow_presentation(open);
+            }
+            let wake = match open.stop_at {
+                Some(stop_at) if now >= stop_at => {
+                    if let Some(thread) = &open.thread {
+                        thread.request_shutdown();
+                    }
+                    None
+                }
+                Some(stop_at) => Some(stop_at),
+                None => open.end,
+            };
+            next = match (next, wake) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
+        let next = match (next, self.measured_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         };
         event_loop.set_control_flow(next.map_or(WinitFlow::Wait, WinitFlow::WaitUntil));
-        self.open = Some(open);
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, _: Done) {
-        if let Some(mut open) = self.open.take() {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, Done(id): Done) {
+        if let Some(at) = self.windows.iter().position(|open| open.window.id() == id) {
+            let mut open = self.windows.remove(at);
             let ended = open
                 .thread
                 .take()
                 .map(|thread| thread.join_within(UI_THREAD_EXIT_TIMEOUT));
-            let outcome = self
+            let outcome = open
                 .bridge
                 .outcome
                 .lock()
@@ -902,20 +1096,50 @@ impl ApplicationHandler<Done> for App {
             match (ended, outcome) {
                 (Some(UiThreadExit::Returned), Some(Ok(()))) => {}
                 (_, Some(Err(error))) => {
-                    eprintln!("kui-first-light: {error}");
+                    eprintln!("kui-first-light {}: {error}", open.name);
                     self.exit = ExitCode::from(1);
                 }
                 (ended, _) => {
                     eprintln!(
-                        "kui-first-light: the frame thread ended ({ended:?}) without writing \
-                         its files"
+                        "kui-first-light {}: the frame thread ended ({ended:?}) without writing \
+                         its files",
+                        open.name
                     );
                     self.exit = ExitCode::from(1);
                 }
             }
+            // The measured window ending, early or not, ends the others'
+            // runs (they have no end of their own); a window ending before
+            // its run's end ends the run, which then exits with status 1.
+            if open.end.is_some() || open.stop_at.is_none() {
+                self.measured_at = None;
+                Self::end_runs(&mut self.windows, Instant::now());
+            }
+            if ended == Some(UiThreadExit::Detached) {
+                open.window.set_visible(false);
+                std::mem::forget(open.window);
+            }
         }
-        event_loop.exit();
+        if self.windows.is_empty() {
+            event_loop.exit();
+        }
     }
+}
+
+/// The renderer's and the drawable copy's maintain-lock waits since
+/// `first` (both read at the first frame), and their sum.
+fn lock_run(now: &(LockWaits, LockWaits), first: &(LockWaits, LockWaits)) -> [LockWaits; 3] {
+    let renderer = now.0.since(&first.0);
+    let copy = now.1.since(&first.1);
+    let mut both = renderer;
+    both.taken += copy.taken;
+    both.waited += copy.waited;
+    both.wait_ns += copy.wait_ns;
+    both.max_ns = both.max_ns.max(copy.max_ns);
+    for (sum, add) in both.buckets.iter_mut().zip(copy.buckets) {
+        *sum += add;
+    }
+    [renderer, copy, both]
 }
 
 /// The demo's UI core: the bars and the crosshair, drawn into a retained
@@ -967,6 +1191,9 @@ struct FirstLight {
     /// call (the per-thread CPU table's start), taken or tried once.
     threads_first: Option<Census>,
     threads_tried: bool,
+    /// The renderer's and the drawable copy's maintain-lock waits at the
+    /// first frame's start: the run's waits are counted from there.
+    lock_first: (LockWaits, LockWaits),
 }
 
 impl FirstLight {
@@ -1009,6 +1236,7 @@ impl FirstLight {
             process_last: None,
             threads_first: None,
             threads_tried: false,
+            lock_first: (LockWaits::default(), LockWaits::default()),
             shared: Arc::clone(shared),
             args,
             meta,
@@ -1052,8 +1280,37 @@ impl FirstLight {
         true
     }
 
-    /// Write the files and print the summary.
-    fn write_run(&self) -> Result<(), String> {
+    /// The renderer's maintain-lock waits and the drawable copy's, so far.
+    fn lock_waits(&self) -> (LockWaits, LockWaits) {
+        (self.window.counters().lock, self.bridge.copy_waits.get())
+    }
+
+    /// The run's maintain-lock waits, from the first frame's start: the
+    /// renderer's (its submits and polls), the drawable copy's, and both.
+    fn lock_json(&self) -> serde_json::Value {
+        let [renderer, copy, both] = lock_run(&self.lock_waits(), &self.lock_first);
+        let one = |waits: &LockWaits| {
+            json!({
+                "taken": waits.taken,
+                "waited": waits.waited,
+                "wait_ns": waits.wait_ns,
+                "max_ns": waits.max_ns,
+                "p99_upper_us": waits.p99_upper_us(),
+                "buckets": waits.buckets,
+            })
+        };
+        json!({
+            "renderer": one(&renderer),
+            "drawable_copy": one(&copy),
+            "both": one(&both),
+            "note": "counted from the window's first frame to the files' writing (the settle's \
+                polls included); max_ns is the longest wait of the window's whole life; buckets: \
+                0 under 1 us, b from 2^(b-1) to 2^b us, the last everything longer",
+        })
+    }
+
+    /// The startup stamps, completed from the bridge and the first frames.
+    fn startup_record(&self) -> Startup {
         let bridge = &self.bridge;
         let mut startup = self.startup;
         startup.shown_ns = bridge.shown_ns.load(Ordering::Acquire);
@@ -1072,6 +1329,13 @@ impl FirstLight {
             startup.first_presented_ns = first.presented_ns.unwrap_or(0);
             startup.first_glass = Some(first.glass);
         }
+        startup
+    }
+
+    /// Write the files and print the summary.
+    fn write_run(&self) -> Result<(), String> {
+        let bridge = &self.bridge;
+        let startup = self.startup_record();
         let start_ns = self.first_ns;
         let end_ns = match bridge.end_ns.load(Ordering::Acquire) {
             0 => stamp_ns(Instant::now()),
@@ -1093,21 +1357,39 @@ impl FirstLight {
         let cpu = self.cpu_json(self.cpu_first, self.cpu_last.map(|(cpu, _)| cpu));
         let process_cpu = self.cpu_json(self.process_first, self.process_last);
         let thread_cpu = self.thread_cpu();
-        println!("kui-first-light {}: {}", self.args.name, summary.line());
-        println!(
+        let device_lock = self.lock_json();
+        // One block under one lock of stdout: the other window's frame
+        // thread writes its own at the same time.
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(
+            out,
+            "kui-first-light {}: {}",
+            self.args.name,
+            summary.line()
+        );
+        let _ = writeln!(
+            out,
+            "kui-first-light {}: device maintain lock: {}",
+            self.args.name, device_lock["both"]
+        );
+        let _ = writeln!(
+            out,
             "pacer: {pacer}; link ticks {link_ticks}; frame thread wakes {frame_thread_wakes}; \
              frame thread CPU: {cpu}; process CPU: {process_cpu}"
         );
-        println!(
+        let _ = writeln!(
+            out,
             "thread CPU (% of a core): {}",
             thread_cpu
                 .as_ref()
                 .map_or_else(|| "none".to_owned(), CpuTable::line)
         );
-        println!(
+        let _ = writeln!(
+            out,
             "startup (ms): {}",
             serde_json::to_string(&spans).unwrap_or_default()
         );
+        drop(out);
         let check = self.display_check(summary.presented_per_s);
         let backing = match (&check.refused, self.meta.surface_matches_backing) {
             (Some(reason), _) => Err(format!("refused: {reason}")),
@@ -1139,6 +1421,7 @@ impl FirstLight {
                 "frame_thread_cpu": cpu,
                 "process_cpu": process_cpu,
                 "thread_cpu": thread_cpu,
+                "device_lock": device_lock,
                 "refused": check.refused,
                 "display_check": check,
                 "meta": self.meta,
@@ -1166,6 +1449,7 @@ impl FirstLight {
                 "frame_thread_cpu": cpu,
                 "process_cpu": process_cpu,
                 "thread_cpu": thread_cpu,
+                "device_lock": device_lock,
                 "gpu_util_after_pct": preflight::gpu_util(),
                 "windowserver_cpu_after_pct": windowserver_cpu_now(),
                 "loop_costs": LOOP_COSTS,
@@ -1352,6 +1636,7 @@ impl UiCore<SurfaceFrame> for FirstLight {
             self.first_ns = start_ns;
             self.cpu_first = thread_cpu_time();
             self.process_first = process_cpu_time();
+            self.lock_first = self.lock_waits();
             self.bars.start(start_ns);
         }
         if let Some(pace) = frame.pace {
@@ -1484,6 +1769,9 @@ impl UiCore<SurfaceFrame> for FirstLight {
     }
 
     fn finish(&mut self) {
+        if self.bridge.abort.load(Ordering::Acquire) {
+            return;
+        }
         let outcome = self.write_run();
         *self
             .bridge
@@ -1859,6 +2147,86 @@ mod tests {
             (x - 2..=x + 2).any(|x| cross(x, 10)),
             (y - 2..=y + 2).any(|y| cross(10, y)),
         )
+    }
+
+    #[test]
+    fn the_device_lock_waits_count_from_the_first_frame_and_add_the_copy() {
+        let shared = DeviceShared::new(&DeviceOptions::default())
+            .unwrap_or_else(|error| panic!("{error}: the GPU tests need a Metal adapter"));
+        let bridge = Arc::new(Bridge::default());
+        let mut core = core(&shared, &bridge);
+        let t0 = Instant::now();
+        let empty = || {
+            shared
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor::default())
+                .finish()
+        };
+        // A copy submit before the run's first frame is not the run's.
+        submit_copy(&shared, &bridge.copy_waits, empty());
+        assert!(core.build(&frame(1, t0)));
+        let _ = encode(&mut core, &shared);
+        // Two copy submits in the run, through the copy's own path, and a
+        // third take that found the lock held (made up: nothing contends in
+        // a test).
+        submit_copy(&shared, &bridge.copy_waits, empty());
+        submit_copy(&shared, &bridge.copy_waits, empty());
+        let mut held = LockWaits {
+            taken: 1,
+            waited: 1,
+            wait_ns: 3_000,
+            max_ns: 3_000,
+            ..LockWaits::default()
+        };
+        held.buckets[2] = 1;
+        bridge.copy_waits.add(&held);
+        let device_lock = core.lock_json();
+        let (renderer, copy, both) = (
+            &device_lock["renderer"],
+            &device_lock["drawable_copy"],
+            &device_lock["both"],
+        );
+        let taken = renderer["taken"].as_u64().expect("the renderer's takes");
+        assert!(taken > 0, "the frame's submit and polls took the lock");
+        assert_eq!(renderer["waited"], 0, "one window waits for no one");
+        assert_eq!((&copy["taken"], &copy["waited"]), (&json!(3), &json!(1)));
+        assert_eq!(both["taken"], taken + 3);
+        assert_eq!(
+            (&both["waited"], &both["wait_ns"]),
+            (&json!(1), &json!(3_000))
+        );
+        assert_eq!(
+            (&both["max_ns"], &both["buckets"][2]),
+            (&json!(3_000), &json!(1))
+        );
+    }
+
+    #[test]
+    fn the_run_subtracts_both_first_readings_and_sums_the_two() {
+        let waits = |taken, waited, wait_ns, max_ns, bucket: usize| {
+            let mut waits = LockWaits {
+                taken,
+                waited,
+                wait_ns,
+                max_ns,
+                ..LockWaits::default()
+            };
+            waits.buckets[bucket] = waited;
+            waits
+        };
+        let first = (waits(4, 1, 500, 500, 1), waits(3, 2, 900, 600, 1));
+        let now = (waits(10, 3, 2_500, 1_200, 1), waits(8, 2, 900, 600, 1));
+        let [renderer, copy, both] = lock_run(&now, &first);
+        assert_eq!(
+            (renderer.taken, renderer.waited, renderer.wait_ns),
+            (6, 2, 2_000)
+        );
+        assert_eq!((copy.taken, copy.waited, copy.wait_ns), (5, 0, 0));
+        assert_eq!(
+            (both.taken, both.waited, both.wait_ns, both.max_ns),
+            (11, 2, 2_000, 1_200)
+        );
+        assert_eq!((renderer.buckets[1], both.buckets[1]), (2, 2));
     }
 
     #[test]

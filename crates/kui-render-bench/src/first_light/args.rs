@@ -127,6 +127,18 @@ pub struct Args {
     /// window never shows then, so the run is refused at its end.
     #[arg(long)]
     pub allow_locked: bool,
+    /// A second window, the load, on this display (by its system id): the
+    /// same scene with its bars changing on every refresh, so it presents
+    /// a whole redraw at that display's rate. It opens and shows before the
+    /// measured window and ends with it. Both draw through the one device,
+    /// so each window's submits and polls can wait out the other's under
+    /// the device's maintain lock; both windows' files count those waits.
+    /// Its files are the run's with `-load` after the name.
+    #[arg(long)]
+    pub load_display: Option<u32>,
+    /// The load window's content size in points, cut to its display.
+    #[arg(long, default_value = "2560x1440")]
+    pub load_size: Size,
 }
 
 impl Args {
@@ -165,7 +177,40 @@ impl Args {
         if self.name.is_empty() || self.name.contains(['/', '\\']) {
             return Err(format!("--name `{}` must be a plain file stem", self.name));
         }
+        if let Some(load) = self.load_display {
+            if self.display == Some(load) {
+                return Err(format!(
+                    "--load-display {load} is the measured window's display"
+                ));
+            }
+            if self.place_on.is_some() {
+                return Err("--load-display does not go with the refusal proof".to_owned());
+            }
+        }
         Ok(())
+    }
+
+    /// The load window's run, when there is one: on `--load-display` at
+    /// `--load-size`, a bar change on every refresh, the product's
+    /// drawables and link, and the run's name with `-load` after it.
+    pub fn load(&self) -> Option<Self> {
+        let display = self.load_display?;
+        Some(Self {
+            display: Some(display),
+            place_on: None,
+            name: format!("{}-load", self.name),
+            bars_ms: 1,
+            idle_burst_ms: None,
+            burst_frames: 1,
+            burst_ms: None,
+            jitter_seed: None,
+            drawables: None,
+            keep_link: false,
+            reach_ms: 0.0,
+            size: self.load_size,
+            load_display: None,
+            ..self.clone()
+        })
     }
 
     /// The run's length.
