@@ -28,7 +28,7 @@ pub struct Shadow {
     /// How far it falls from the caster: x and y.
     pub offset: [f32; 2],
     /// The blur's standard deviation: half a CSS `box-shadow` blur radius.
-    /// 0 is a hard edge.
+    /// A sigma not above 0 (NaN included) is a hard edge.
     pub sigma: f32,
     /// How far the box grows before the blur, its non-zero radii with it; a
     /// negative spread shrinks it.
