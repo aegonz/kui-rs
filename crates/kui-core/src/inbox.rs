@@ -211,6 +211,9 @@ struct Queue<T> {
     /// The inbox's bit was set since the last drain.
     marked: bool,
     closed: bool,
+    /// The free slots' bound: the capacity while the inbox is open, 0 once
+    /// it is closed, so a push's one compare checks both.
+    room: usize,
     /// The wakers of async producers waiting for space
     /// ([`InboxTx::poll_space`]), woken by the next drain or the close.
     wakers: Vec<Waker>,
@@ -271,6 +274,7 @@ impl<T: Send> Inbox<T> {
                 fill: Buffer::new(capacity),
                 marked: false,
                 closed: false,
+                room: capacity,
                 wakers: Vec::with_capacity(WAITERS),
             }),
             space: Condvar::new(),
@@ -388,6 +392,7 @@ impl<T> Drop for Inbox<T> {
         let wakers = {
             let mut queue = self.shared.lock();
             queue.closed = true;
+            queue.room = 0;
             std::mem::take(&mut queue.wakers)
         };
         self.shared.space.notify_all();
@@ -524,18 +529,25 @@ impl<T: Send> InboxTx<T> {
         let shared = &*self.shared;
         let mut queue = shared.lock();
         let displaced = loop {
+            // A merging inbox offers the event to its tail first (after a
+            // wait the tail may be a newer event: offered again), once it
+            // knows the inbox is open.
+            if let Merge::Tail(fold) = shared.merge {
+                if queue.closed {
+                    return Err(TryPushError::Closed(event));
+                }
+                if let Some(tail) = queue.fill.len.checked_sub(1)
+                    && fold(&mut queue.fill.slots[tail], &mut event)
+                {
+                    break Some(event);
+                }
+            }
+            // One compare: a free slot in an open inbox.
+            if queue.fill.len < queue.room {
+                break queue.fill.put(event);
+            }
             if queue.closed {
                 return Err(TryPushError::Closed(event));
-            }
-            // After a wait the tail may be a newer event: offered again.
-            if let Merge::Tail(fold) = shared.merge
-                && let Some(tail) = queue.fill.len.checked_sub(1)
-                && fold(&mut queue.fill.slots[tail], &mut event)
-            {
-                break Some(event);
-            }
-            if queue.fill.len < shared.capacity {
-                break queue.fill.put(event);
             }
             if !wait {
                 return Err(TryPushError::Full(event));
@@ -1114,6 +1126,21 @@ mod tests {
         assert!(!changes.is_changed(), "a closed push marks nothing");
         let (again, _again_tx) = Inbox::<u32>::new(&changes, 4, Merge::Never);
         assert_eq!(again.id(), id, "the id is free at once");
+    }
+
+    /// A closed inbox takes no event: not into a free slot, and not into
+    /// its tail through a merge that would fold it in.
+    #[test]
+    fn a_closed_inbox_takes_no_event_into_a_slot_or_its_tail() {
+        let (changes, _) = counted();
+        let (inbox, tx) = Inbox::new(&changes, 4, Merge::Tail(merge_bar));
+        tx.push(Bar::update(7, 10.0, 0, 0)).unwrap();
+        drop(inbox);
+        let folds = Bar::update(7, 11.0, 0, 0);
+        assert_eq!(tx.push(folds), Err(Closed(folds)));
+        assert_eq!(tx.try_push(folds), Err(TryPushError::Closed(folds)));
+        let other = Bar::update(8, 12.0, 0, 0);
+        assert_eq!(tx.try_push(other), Err(TryPushError::Closed(other)));
     }
 
     #[test]
