@@ -359,8 +359,10 @@ impl NumericFace {
     /// is `line_y` ([`Self::baseline`]): what the engine's shape at `scale`
     /// gives the same glyph (`PositionedGlyph::locate`). `size` is in
     /// device pixels, the style's size times `scale`; with it, `scale`
-    /// picks the key's hinting flag as the shape's (F-305: none at 1x up to
-    /// 24 px, unhinted at 1.5x and above or past 24 px).
+    /// picks the key's hinting flag as the shape's (F-305: hinted below
+    /// 1.5x up to 24 device px, unhinted from 1.5x or past 24 px). Pass the
+    /// size the shape is made at, the one [`Self::place`] took: a size
+    /// formed another way can fall on the other side of the 24 px edge.
     ///
     /// cosmic-text's arithmetic, repeated (`cosmic-text-0.19.0/src/layout.rs`,
     /// `LayoutGlyph::physical`) at scale 1 and origin `(0, line_y)`, for a

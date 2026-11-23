@@ -1466,9 +1466,10 @@ mod tests {
     }
 
     /// A shape's keys carry the hinting flag of its scale and size
-    /// (F-305): hinted at 1x up to 24 px, unhinted from 1.5x or past 24 px.
-    /// One size in device pixels at two scales is two shapes: 10 px at 2x
-    /// is unhinted where 20 px at 1x, shaped first, is hinted.
+    /// (F-305): hinted below 1.5x up to 24 device px, unhinted from 1.5x
+    /// or past 24 px; 20 px at 1.25x is 25 device px, so unhinted. One size
+    /// in device pixels at two scales is two shapes: 10 px at 2x is
+    /// unhinted where 20 px at 1x, shaped first, is hinted.
     #[test]
     fn a_shape_s_keys_carry_the_hinting_of_its_scale_and_size() {
         let library = plex();
@@ -1480,6 +1481,8 @@ mod tests {
             (32.0, 1.0, true),
             (20.0, 1.0, false),
             (10.0, 2.0, true),
+            (20.0, 1.25, true),
+            (19.0, 1.25, false),
         ] {
             let style = TextStyle::default().font_size(size);
             let shaped = engine.shape_style(text, &style, None, scale);

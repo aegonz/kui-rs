@@ -169,21 +169,24 @@ fn the_glyph_prewarm_gives_a_numeric_style_its_moved_signs() {
 /// For one price, an engine's shape, its table's placement and its glyph
 /// prewarm give the same keys: the engine stamps the face index and tag
 /// its table copied, and the prewarm holds them. All three carry one
-/// hinting flag (F-305): hinted at 1x up to 24 px, unhinted from 1.5x or
-/// past 24 px.
+/// hinting flag (F-305): hinted below 1.5x up to 24 device px, unhinted
+/// from 1.5x or past 24 px.
 #[test]
 fn a_price_s_keys_agree_across_shape_table_and_prewarm() {
     let library = library_of(Face::A);
     let style = numeric_style(Face::A.family());
     // (style size, scale, unhinted): 13 px at 1x and at 2x (26 px), 32 px
     // at 1x; 11 px at 2x (22 px: the scale alone unhints it) and 24 px at
-    // 1x (the last hinted size).
+    // 1x (the last hinted size); 20 px at 1.25x (25 device px: the device
+    // size, not the style's, unhints it) and 19 px at 1.25x (23.75 px).
     let cases = [
         (13.0, 1.0, false),
         (13.0, 2.0, true),
         (32.0, 1.0, true),
         (11.0, 2.0, true),
         (24.0, 1.0, false),
+        (20.0, 1.25, true),
+        (19.0, 1.25, false),
     ];
     let mut declared = crate::DeclaredStyles::new();
     let ids = cases.map(|(size, ..)| declared.declare(&style.font_size(size)));

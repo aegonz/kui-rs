@@ -182,9 +182,10 @@ pub(crate) const HINTED_UP_TO_PX: f32 = 24.0;
 /// flag changes only the raster: shaping ignores it, so a glyph's advance
 /// and position are the same either way.
 ///
-/// Every path that makes a key carries it: a shape (its attrs), a numeric
-/// table's placement ([`crate::NumericFace::locate`]) and a style's
-/// template keys. An unhinted key also skips swash's hinting instance
+/// Every key the engine makes carries it: a shape's (through its attrs),
+/// a numeric table's placement ([`crate::NumericFace::locate`]) and a
+/// style's template keys. The legacy `TextBuffer::new` hints every key.
+/// An unhinted key also skips swash's hinting instance
 /// for its face and size when it is rastered or measured.
 #[inline]
 #[must_use]
@@ -389,8 +390,9 @@ mod tests {
         send::<crate::RasterFaces>();
     }
 
-    /// F-305's rule at its cases and on both edges: hinted at 1x up to
-    /// 24 px, unhinted from 1.5x at any size and past 24 px at any scale.
+    /// F-305's rule at its cases and on both edges: hinted below 1.5x up
+    /// to 24 device px, unhinted from 1.5x at any size and past 24 px at
+    /// any scale.
     #[test]
     fn hinting_follows_the_scale_and_the_device_size() {
         let (hinted, unhinted) = (CacheKeyFlags::empty(), CacheKeyFlags::DISABLE_HINTING);
