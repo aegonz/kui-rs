@@ -282,9 +282,10 @@ mod tests {
         assert_eq!(snap(-0.2, 1.0), 0.0, "-0.0 equals 0.0");
     }
 
-    /// Every grid width up to `MAX_TEXT_PX` gives its own pixel count at
-    /// every test scale, the fractional ones included; a limit off the
-    /// grid floors; non-finite and huge widths are no width.
+    /// Every seventh grid width up to `MAX_TEXT_PX`, and the widths the f32
+    /// round trip gets wrong at 1.75, give their own pixel count at every
+    /// test scale; a limit off the grid floors; non-finite and huge widths
+    /// are no width.
     #[test]
     fn text_widths_are_whole_pixels_that_never_grow() {
         for scale in [1.0_f32, 1.1, 1.2, 1.25, 1.4, 1.5, 1.75, 2.0, 2.25, 3.0] {

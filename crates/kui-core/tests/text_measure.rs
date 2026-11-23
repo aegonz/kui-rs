@@ -86,10 +86,14 @@ impl Body for Label {
     }
 }
 
-/// The root: its children in a column, each under a width it is told.
+/// The root: its children in a column, each under a width it is told and
+/// a min width; with an ask, it first asks its first child's size, dry,
+/// at that width.
 struct Column {
     width: Arc<AtomicU32>,
-    tight: bool,
+    min: f32,
+    ask: Arc<AtomicU32>,
+    asked: Arc<Mutex<Option<Size>>>,
     runs: Arc<AtomicU32>,
 }
 
@@ -98,9 +102,17 @@ impl Body for Column {
         self.runs.fetch_add(1, Ordering::Relaxed);
         let width = f32::from_bits(self.width.load(Ordering::Relaxed));
         let max = Size::new(width, f32::INFINITY);
-        let min = Size::new(if self.tight { width } else { 0.0 }, 0.0);
+        let min = Size::new(self.min, 0.0);
+        let ask = f32::from_bits(self.ask.load(Ordering::Relaxed));
         let mut child = cx.first_child();
         while let Some(at) = child {
+            if ask > 0.0 && Some(at) == cx.first_child() {
+                let c = Constraints {
+                    min: Size::ZERO,
+                    max: Size::new(ask, f32::INFINITY),
+                };
+                *lock(&self.asked) = Some(cx.size_of(at, c));
+            }
             cx.measure(at, Constraints { min, max });
             child = cx.next_sibling(at);
         }
@@ -121,18 +133,23 @@ struct Rig {
     delta: FrameDelta,
     labels: Vec<Probe>,
     width: Arc<AtomicU32>,
+    ask: Arc<AtomicU32>,
+    asked: Arc<Mutex<Option<Size>>>,
     runs: Arc<AtomicU32>,
     scale: f32,
 }
 
 impl Rig {
-    fn new(scale: f32, width: f32, tight: bool, labels: &[(&str, usize)]) -> Self {
+    fn new(scale: f32, width: f32, min: f32, labels: &[(&str, usize)]) -> Self {
         let (styles, ids) = declared();
         let config = Config::default().with_text(TextConfig::new(library(), styles));
         let (width, runs) = (Arc::new(AtomicU32::new(width.to_bits())), Arc::default());
+        let (ask, asked): (Arc<AtomicU32>, Arc<Mutex<Option<Size>>>) = Default::default();
         let root = Column {
             width: Arc::clone(&width),
-            tight,
+            min,
+            ask: Arc::clone(&ask),
+            asked: Arc::clone(&asked),
             runs: Arc::clone(&runs),
         };
         let mut phases = Phases::new(config, || {}, root);
@@ -165,6 +182,8 @@ impl Rig {
             delta: FrameDelta::new(),
             labels,
             width,
+            ask,
+            asked,
             runs,
             scale,
         }
@@ -230,6 +249,26 @@ impl Rig {
         (size, row, glyphs, self.shapes() - before)
     }
 
+    /// The rows paint's shape draws `label`'s first and last shown lines on.
+    fn drawn_rows(&mut self, label: usize) -> (Option<i32>, Option<i32>) {
+        let width = self.seen(label).width;
+        let (text, style, scale) = (
+            lock(&self.labels[label].text).clone(),
+            self.labels[label].style,
+            self.scale,
+        );
+        let shape = self
+            .engine()
+            .shape(&text, style, width, scale)
+            .expect("a known style");
+        let row = |run: Option<&kui_text::GlyphRun>| {
+            run.and_then(|run| run.located().next())
+                .map(|(_, at)| at[1])
+        };
+        let runs = shape.displayed_runs();
+        (row(runs.first()), row(runs.last()))
+    }
+
     fn rect(&self, label: usize) -> [f32; 4] {
         self.phases.rect(self.labels[label].node).expect("mounted")
     }
@@ -239,22 +278,24 @@ const SCALES: [f32; 4] = [1.0, 1.5, 1.75, 2.0];
 const LONG: &str = "Fast prices drawn in a few short lines";
 
 /// Measure then Paint of a new string shapes once, for every kind of
-/// style, at fractional scales, with a min width wider than the text, and
-/// with lines hidden or right to left: paint asks at Measure's pixels.
+/// style, at fractional scales, with a min width that makes the rect
+/// wider than the text but narrower than its limit, and with lines hidden
+/// or right to left: paint asks at Measure's pixels, not the rect's.
+/// Single-line clip text ignores its width: that case is a control.
 #[test]
 fn measure_then_paint_shapes_a_new_string_once() {
-    let cases: [(&str, usize, f32, bool); 7] = [
-        (LONG, WRAP, 60.0, false),
-        (LONG, LINE, 60.0, false),
-        (LONG, CUT, 60.0, false),
-        ("short", WRAP, 300.0, true),
-        (LONG, TRACK, 60.0, false),
-        (LONG, TWO, 50.0, false),
-        ("שלום עולם", WRAP, 40.0, false),
+    let cases: [(&str, usize, f32, f32); 7] = [
+        (LONG, WRAP, 60.0, 0.0),
+        (LONG, LINE, 60.0, 0.0),
+        (LONG, CUT, 60.0, 0.0),
+        (LONG, WRAP, 120.0, 119.0),
+        (LONG, TRACK, 60.0, 0.0),
+        (LONG, TWO, 50.0, 0.0),
+        ("שלום עולם", WRAP, 40.0, 0.0),
     ];
     for scale in SCALES {
-        for (text, style, width, tight) in cases {
-            let mut rig = Rig::new(scale, width, tight, &[(text, style)]);
+        for (text, style, width, min) in cases {
+            let mut rig = Rig::new(scale, width, min, &[(text, style)]);
             let before = rig.shapes();
             rig.frame();
             let (size, _, _, shaped) = rig.paint_shape(0);
@@ -268,11 +309,10 @@ fn measure_then_paint_shapes_a_new_string_once() {
                 "{case}: the shape's size, whole pixels"
             );
             let rect = rig.rect(0);
-            let tight_width = if tight { width } else { 0.0 };
-            assert_eq!(
-                rect[2],
-                snap(measured.width.max(tight_width).min(width), scale)
-            );
+            assert_eq!(rect[2], snap(measured.width.max(min).min(width), scale));
+            if min > 0.0 {
+                assert!(rect[2] < width, "{case}: the rect is not the limit");
+            }
             // A new string: one shape more.
             rig.set_text(0, "Another string");
             rig.frame();
@@ -296,7 +336,7 @@ fn measure_then_paint_shapes_a_new_string_once() {
 #[test]
 fn a_label_as_wide_as_its_limit_at_a_fractional_scale_is_not_cut() {
     let scale = 1.75;
-    let mut rig = Rig::new(scale, 400.0, false, &[("", CUT)]);
+    let mut rig = Rig::new(scale, 400.0, 0.0, &[("", CUT)]);
     let style = rig.labels[0].style;
     // A label whose width in pixels comes back short through the units.
     let words = ["a", "e", "i", "m", "x", "0", "items "];
@@ -331,7 +371,7 @@ fn a_label_as_wide_as_its_limit_at_a_fractional_scale_is_not_cut() {
 #[test]
 fn a_too_wide_ellipsis_label_is_cut_once() {
     for scale in SCALES {
-        let mut rig = Rig::new(scale, 60.0, false, &[(LONG, CUT)]);
+        let mut rig = Rig::new(scale, 60.0, 0.0, &[(LONG, CUT)]);
         let style = rig.labels[0].style;
         let whole = rig.engine().shape(LONG, style, None, scale).expect("known");
         let glyphs = whole.displayed_runs()[0].located().len();
@@ -347,10 +387,11 @@ fn a_too_wide_ellipsis_label_is_cut_once() {
 }
 
 /// Text measured at new pixels repaints at an unchanged size (its lines
-/// may break otherwise); a width that rounds to the same pixels does not.
+/// may break otherwise); measured again at the same width, or at a width
+/// on the same pixels (a commit hit), it does not.
 #[test]
 fn new_pixels_repaint_a_label_whose_size_did_not_change() {
-    let mut rig = Rig::new(1.0, 200.0, false, &[("ab", WRAP)]);
+    let mut rig = Rig::new(1.0, 200.0, 0.0, &[("ab", WRAP)]);
     rig.frame();
     let size = rig.rect(0);
     assert_eq!(rig.seen(0).paints, 1);
@@ -363,26 +404,28 @@ fn new_pixels_repaint_a_label_whose_size_did_not_change() {
     };
     assert_eq!(counts(&rig), (2, 2), "painted again");
     assert_eq!(rig.seen(0).width, Some(190));
+    // Measured again at the same width: no paint.
+    rig.set_text(0, "ab");
+    rig.frame();
+    assert_eq!(counts(&rig), (3, 2), "the same width: nothing to paint");
     rig.set_width(190.2);
     rig.frame();
     assert_eq!(rig.seen(0).paints, 2, "the same pixels: nothing to paint");
 }
 
-/// Empty text, and a newline alone, are one line of the style with its
-/// baseline: a label that turns empty keeps its row.
+/// Empty text, a newline alone, and ellipsis text cut to nothing are one
+/// line of the style with its baseline, and empty text shapes nothing: a
+/// label that turns empty keeps its row. A newline's last line is one line
+/// below its first, as two lines of text are.
 #[test]
 fn empty_text_keeps_the_rows_baseline() {
     for scale in [1.0, 1.5] {
-        let mut rig = Rig::new(
-            scale,
-            300.0,
-            false,
-            &[("Ag", WRAP), ("", WRAP), ("\n", WRAP)],
-        );
+        let labels = [("Ag", WRAP), ("", WRAP), ("\n", WRAP), ("Ag\nAg", WRAP)];
+        let mut rig = Rig::new(scale, 300.0, 0.0, &labels);
         rig.frame();
-        let ag = rig.seen(0).size.expect("measured");
-        let empty = rig.seen(1).size.expect("measured");
-        let newline = rig.seen(2).size.expect("measured");
+        let size = |rig: &Rig, label| rig.seen(label).size.expect("measured");
+        let (ag, empty, newline, two) =
+            (size(&rig, 0), size(&rig, 1), size(&rig, 2), size(&rig, 3));
         assert_eq!(
             empty.size,
             Size::new(0.0, ag.size.height),
@@ -394,60 +437,98 @@ fn empty_text_keeps_the_rows_baseline() {
             "the row's baseline"
         );
         assert_eq!(newline.first_baseline, ag.first_baseline);
-        // The label turns empty: its baseline stays, and nothing is shaped.
-        let shapes = rig.shapes();
+        let gap = |size: TextSize| size.last_baseline.unwrap() - size.first_baseline.unwrap();
+        assert!(gap(two) > 0.0);
+        assert_eq!(gap(newline), gap(two), "its last line one line down");
+        // The label turns empty: its baseline stays.
         rig.set_text(0, "");
         rig.frame();
-        assert_eq!(rig.seen(0).size.expect("measured"), empty);
+        assert_eq!(size(&rig, 0), empty);
+        // A window with only an empty label shapes nothing once the style's
+        // line is known.
+        let mut rig = Rig::new(scale, 300.0, 0.0, &[("", WRAP)]);
+        let style = rig.labels[0].style;
+        rig.engine().line_box(style, scale).expect("a known style");
+        let shapes = rig.shapes();
+        rig.frame();
         assert_eq!(rig.shapes(), shapes, "empty text shapes nothing");
+        // Ellipsis text cut to nothing keeps the style's row.
+        let mut rig = Rig::new(scale, 0.0, 0.0, &[(LONG, CUT), ("Ag", LINE)]);
+        rig.frame();
+        assert_eq!(size(&rig, 0).first_baseline, size(&rig, 1).first_baseline);
     }
 }
 
-/// A label's baseline is the row its glyphs are drawn on, a whole pixel:
-/// labels of two sizes aligned on it share one drawn row.
+/// A label's baseline is the row its glyphs are drawn on, a whole pixel,
+/// for two sizes and four scales, and its last baseline is its last shown
+/// line's row.
 #[test]
 fn baselines_are_the_rows_glyphs_are_drawn_on() {
     for scale in [1.0, 1.5, 1.75, 2.0] {
-        let mut rig = Rig::new(scale, 300.0, false, &[("Ag", WRAP), ("Ag", BIG)]);
+        let labels = [("Ag", WRAP), ("Ag", BIG), (LONG, WRAP)];
+        let mut rig = Rig::new(scale, 60.0, 0.0, &labels);
         rig.frame();
-        for label in 0..2 {
-            let baseline = rig
-                .seen(label)
-                .size
-                .expect("measured")
-                .first_baseline
-                .unwrap();
-            let pixels = baseline * scale;
-            let (_, row, _, _) = rig.paint_shape(label);
-            assert_eq!(pixels, pixels.round(), "on the grid at {scale}");
-            assert_eq!(Some(pixels as i32), row, "the drawn row at {scale}");
+        for label in 0..3 {
+            let size = rig.seen(label).size.expect("measured");
+            let (first, last) = rig.drawn_rows(label);
+            for (baseline, row) in [(size.first_baseline, first), (size.last_baseline, last)] {
+                let pixels = baseline.expect("a baseline") * scale;
+                assert_eq!(pixels, pixels.round(), "on the grid at {scale}");
+                assert_eq!(Some(pixels as i32), row, "the drawn row at {scale}");
+            }
         }
+        let wrapped = rig.seen(2).size.expect("measured");
+        assert!(wrapped.last_baseline > wrapped.first_baseline, "it wraps");
     }
 }
 
-/// `text_args` measures what it formats, as `text` does.
+/// A dry query of a text leaf sizes it as a commit at the asked width
+/// does and writes nothing: paint still shapes at the committed width, a
+/// hit.
+#[test]
+fn a_dry_query_sizes_text_as_a_commit_does() {
+    for scale in [1.0, 1.5] {
+        let mut rig = Rig::new(scale, 200.0, 0.0, &[(LONG, WRAP)]);
+        rig.ask.store(80.0_f32.to_bits(), Ordering::Relaxed);
+        rig.frame();
+        let dry = lock(&rig.asked).expect("asked");
+        let mut at_80 = Rig::new(scale, 80.0, 0.0, &[(LONG, WRAP)]);
+        at_80.frame();
+        let rect = at_80.rect(0);
+        assert_eq!(dry, Size::new(rect[2], rect[3]), "the commit's size at 80");
+        let mut at_200 = Rig::new(scale, 200.0, 0.0, &[(LONG, WRAP)]);
+        at_200.frame();
+        assert_eq!(
+            rig.rect(0),
+            at_200.rect(0),
+            "committed at 200, as without the query"
+        );
+        assert_eq!(rig.seen(0).width, text_px(200.0, scale));
+        assert_eq!(rig.paint_shape(0).3, 0, "paint's shape is the commit's");
+    }
+}
+
+/// `text_args` measures what it formats, as `text` does, through the
+/// window's bytes (its arguments are read at run time).
 #[test]
 fn formatted_text_measures_as_its_string() {
-    struct Args(StyleId, Arc<Mutex<Option<TextSize>>>);
+    struct Args(StyleId, [u32; 2], Arc<Mutex<Option<TextSize>>>);
     impl Body for Args {
         fn measure(&self, _: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
-            let size = cx.text_args(format_args!("{}.{}%", 12, 5), self.0);
-            *lock(&self.1) = Some(size);
+            let [whole, tenth] = self.1;
+            let size = cx.text_args(format_args!("{whole}.{tenth}%"), self.0);
+            *lock(&self.2) = Some(size);
             size.size
         }
     }
-    let mut rig = Rig::new(1.5, 300.0, false, &[("12.5%", WRAP)]);
+    let mut rig = Rig::new(1.5, 300.0, 0.0, &[("12.5%", WRAP)]);
     let got = Arc::default();
     let style = rig.labels[0].style;
     let mut lease = rig.phases.lease();
     let root = lease.root();
+    let body = Args(style, std::hint::black_box([12, 5]), Arc::clone(&got));
     lease
-        .mount(
-            Some(root),
-            At::End,
-            MountSpec::new(NodeKind::new(1)),
-            Args(style, Arc::clone(&got)),
-        )
+        .mount(Some(root), At::End, MountSpec::new(NodeKind::new(1)), body)
         .expect("a mount");
     rig.frame();
     assert_eq!(*lock(&got), rig.seen(0).size);
@@ -456,7 +537,7 @@ fn formatted_text_measures_as_its_string() {
 /// A text change that keeps a tight label's size runs its Measure only.
 #[test]
 fn a_text_change_at_the_same_size_stops_at_the_label() {
-    let mut rig = Rig::new(1.0, 200.0, true, &[("abc", LINE)]);
+    let mut rig = Rig::new(1.0, 200.0, 200.0, &[("abc", LINE)]);
     rig.frame();
     let runs = rig.runs.load(Ordering::Relaxed);
     rig.set_text(0, "abd");
@@ -473,12 +554,7 @@ fn a_text_change_at_the_same_size_stops_at_the_label() {
 /// change, measure every label once more and paint it.
 #[test]
 fn a_full_relayout_measures_every_label_once() {
-    let mut rig = Rig::new(
-        1.0,
-        300.0,
-        false,
-        &[("one", WRAP), ("two", BIG), ("", LINE)],
-    );
+    let mut rig = Rig::new(1.0, 300.0, 0.0, &[("one", WRAP), ("two", BIG), ("", LINE)]);
     rig.frame();
     rig.phases.relayout_all();
     rig.frame();
@@ -496,8 +572,9 @@ fn a_full_relayout_measures_every_label_once() {
     }
 }
 
-/// A style the window's engine does not know measures nothing and is
-/// counted; a debug build stops at it.
+/// A style the window's engine does not know measures nothing, for text
+/// and for empty text, and each is counted. A debug build stops at the
+/// first, so the counts are checked in release builds only.
 #[test]
 #[cfg_attr(debug_assertions, should_panic(expected = "does not know"))]
 fn an_unknown_style_measures_nothing() {
@@ -506,26 +583,31 @@ fn an_unknown_style_measures_nothing() {
         .map(|size| other.style(&TextStyle::default().font_size(8.0 + size as f32)))
         .last()
         .expect("styles");
-    let mut rig = Rig::new(1.0, 300.0, false, &[("text", WRAP)]);
-    let seen = Arc::default();
+    let mut rig = Rig::new(1.0, 300.0, 0.0, &[("text", WRAP)]);
+    let seen: [Arc<Mutex<Seen>>; 2] = Default::default();
     let mut lease = rig.phases.lease();
     let root = lease.root();
-    let body = Label {
-        text: Arc::new(Mutex::new("text".to_owned())),
-        style: unknown,
-        seen: Arc::clone(&seen),
-    };
-    lease
-        .mount(Some(root), At::End, MountSpec::new(NodeKind::new(1)), body)
-        .expect("a mount");
+    for (text, seen) in ["text", ""].into_iter().zip(&seen) {
+        let body = Label {
+            text: Arc::new(Mutex::new(text.to_owned())),
+            style: unknown,
+            seen: Arc::clone(seen),
+        };
+        lease
+            .mount(Some(root), At::End, MountSpec::new(NodeKind::new(1)), body)
+            .expect("a mount");
+    }
     let unknowns = rig.engine().unknown_styles();
     rig.frame();
-    assert_eq!(lock(&seen).size, Some(TextSize::NONE));
-    assert_eq!(rig.engine().unknown_styles(), unknowns + 1);
+    for seen in &seen {
+        assert_eq!(lock(seen).size, Some(TextSize::NONE));
+    }
+    assert_eq!(rig.engine().unknown_styles(), unknowns + 2);
 }
 
-/// A window with no text engine measures nothing for text and counts it;
-/// a debug build stops at it.
+/// A window with no text engine measures nothing for text and counts it.
+/// A debug build stops at it, so the count is checked in release builds
+/// only.
 #[test]
 #[cfg_attr(debug_assertions, should_panic(expected = "no text engine"))]
 fn a_window_without_text_measures_nothing() {
@@ -533,7 +615,9 @@ fn a_window_without_text_measures_nothing() {
     let seen = Arc::default();
     let root = Column {
         width: Arc::new(AtomicU32::new(300.0_f32.to_bits())),
-        tight: false,
+        min: 0.0,
+        ask: Arc::default(),
+        asked: Arc::default(),
         runs: Arc::default(),
     };
     let mut phases = Phases::new(Config::default(), || {}, root);

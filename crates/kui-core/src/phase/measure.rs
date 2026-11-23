@@ -38,7 +38,7 @@ use super::{Body, MEASURE};
 use crate::cells::Rows;
 use kui_text::TextEngine;
 
-use crate::layout::{Constraints, ParentData, Size, fit, snap, text_px};
+use crate::layout::{Constraints, ParentData, Size, fit, snap};
 use crate::node::{LaneBits, NodeId, NodeTable};
 use crate::visits::Visits;
 
@@ -674,11 +674,16 @@ pub(crate) fn run(nest: &mut Nest<'_>, queue: &mut Queue, node: NodeId, c: Const
         entry.reads_constraints = false;
         nest.layout.requests.push(node);
     }
-    // Text shaped at other pixels can break its lines otherwise at the same
-    // size: its Paint runs. A first commit is painted as resized.
+    // Text shaped at another width can break its lines otherwise at the
+    // same size: its Paint runs. With no commit before (a first commit, or
+    // one unmeasured earlier this frame) it is flagged too: a true first
+    // commit is resized anyway. Committed widths are on the grid, so they
+    // differ exactly when their pixels do (a scale change repaints
+    // everything).
     if shaped
-        && let Some(before) = entry.committed
-        && text_px(before.max.width, scale) != text_px(c.max.width, scale)
+        && entry
+            .committed
+            .is_none_or(|before| before.max.width != c.max.width)
     {
         entry.repaint = true;
     }
