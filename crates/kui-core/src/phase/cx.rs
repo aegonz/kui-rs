@@ -1254,17 +1254,23 @@ impl PaintCx<'_> {
 
     /// Draw only `border`, inside the edge of `rect` rounded by `radii`:
     /// one record, a bordered fill whose fill is [`Paint::CLEAR`], snapped
-    /// as [`Self::fill_rrect_bordered`]'s. A hollow ring such as a focus
-    /// ring: for one 2 pt outside a control of radius `r`, the control's
-    /// rect grown by 2 with radius `r + 2`. A border whose width is not
-    /// above 0 draws nothing and records nothing.
+    /// as [`Self::fill_rrect_bordered`]'s. A border whose width is not
+    /// above 0 (NaN included) draws nothing and records nothing.
     ///
-    /// At a fractional scale the ring's and the face's snapped edges can
-    /// meet with an overlap of 0 or 1 px, not the same on each side, and
-    /// never a gap: record a ring outside a face before the face, and a
-    /// ring inside one (in a group) after it. The renderer shades the
-    /// ring's whole rect until it has a hollow early-out, so outline a
-    /// control with it, not a large panel.
+    /// A hollow ring such as a focus ring takes its gap and its width from
+    /// `rect`, since the border grows inward. Soft Rubber's standalone
+    /// ring, 2 pt wide and 2 pt outside a control of radius `r`, is the
+    /// control's rect grown by 4 (gap plus width) with radius `r + 4`, so
+    /// its inner edge has radius `r + 2`; a ring flush inside a segment is
+    /// the segment's own rect and radius.
+    ///
+    /// A gap that is not a whole number of device pixels snaps to one
+    /// pixel more on some sides than on others (the 4 pt growth is whole
+    /// at every quarter-step scale). Record a ring outside a face before
+    /// the face, so the face covers any overlap, and a ring inside a
+    /// segment after the segment's face. The renderer shades the ring's
+    /// whole rect until it has a hollow early-out, so outline a control
+    /// with it, not a large panel.
     #[inline]
     pub fn stroke_rrect(&mut self, rect: [f32; 4], radii: [f32; 4], border: Border) {
         if border.width > 0.0 {
@@ -1273,8 +1279,9 @@ impl PaintCx<'_> {
     }
 
     /// Cast `shadow` from `rect`, rounded by `radii` (in points): the box
-    /// moved by its offset, grown by its spread and blurred by its sigma.
-    /// It draws where it is recorded, so a face records its shadows first.
+    /// moved by its offset, grown by its spread and blurred by its sigma
+    /// (one not above 0, NaN included, records 0: a hard edge). It draws
+    /// where it is recorded, so a face records its shadows first.
     /// It does not snap: a blur has no edge to put on the grid, and it can
     /// sit up to half a pixel off a snapped face, which no blur of a
     /// pixel or more shows. A ring is a bordered fill, not a hard shadow,
@@ -1283,10 +1290,17 @@ impl PaintCx<'_> {
     pub fn outer_shadow(&mut self, rect: [f32; 4], radii: [f32; 4], shadow: Shadow) {
         let [dx, dy] = shadow.offset;
         let [x0, y0, x1, y1] = self.at(rect);
+        // A select, not `max`: -0 and NaN record +0's bits too, so the
+        // cutoff sees one hard edge.
+        let sigma = if shadow.sigma > 0.0 {
+            shadow.sigma
+        } else {
+            0.0
+        };
         let quad = QuadRec::shadow(
             [x0 + dx, y0 + dy, x1 + dx, y1 + dy],
             shadow.paint,
-            shadow.sigma,
+            sigma,
             shadow.spread,
             self.row,
         )
@@ -1331,9 +1345,11 @@ impl PaintCx<'_> {
     /// so a width animated up from 0 appears at 1 px), its ends go to
     /// pixel edges, and its centre goes to the centre of the pixel that
     /// holds it (an odd width) or to the nearest pixel edge (an even one).
-    /// So a line at a node's bottom edge (`y` = its height) draws its
-    /// lower half below the node; a divider along that edge goes at
-    /// `height - width / 2`. Other lines are not moved.
+    /// So a line at a node's bottom edge (`y` = its height) draws at least
+    /// its lower half below the node (an odd width half a pixel more); a
+    /// divider along that edge goes at `height - width / 2`, which keeps it
+    /// just inside whenever the edge is on a pixel edge. Other lines are
+    /// not moved.
     #[inline]
     pub fn draw_line(&mut self, a: [f32; 2], b: [f32; 2], width: f32, paint: Paint) {
         let line = self.line(a, b, width, paint).with_common_flags(flags::SNAP);
@@ -1343,9 +1359,10 @@ impl PaintCx<'_> {
     /// Draw a line from `a` to `b` (local points) one device pixel wide at
     /// every scale, for dividers and grid lines; it snaps as
     /// [`Self::draw_line`]'s lines do, so it covers the pixel row (or
-    /// column) that holds its coordinate. A divider along a node's bottom
-    /// edge goes just inside it, at `height - 0.25`, which is inside the
-    /// edge's last pixel row at every scale up to 4.
+    /// column) that holds its coordinate: at `y` = a node's height it
+    /// draws the row below the node. A divider along that edge goes at
+    /// `height - 0.25`: when the edge is on a pixel edge, that is inside
+    /// the edge's last pixel row at every scale up to 4.
     #[inline]
     pub fn draw_hairline(&mut self, a: [f32; 2], b: [f32; 2], paint: Paint) {
         let line = self

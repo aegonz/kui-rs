@@ -1959,21 +1959,35 @@ const DROP: Shadow = Shadow {
     spread: -1.0,
 };
 
-/// A focus ring: 2 pt, 2 pt outside [`FACE`] at radius 6 + 2.
+/// A focus ring, 2 pt wide. Soft Rubber's standalone ring sits 2 pt
+/// outside its control: [`FACE`] grown by 4 (gap plus width) at radius
+/// 6 + 4, its inner edge at radius 6 + 2.
 const RING: Border = Border {
     paint: Paint::slot(9),
     width: 2.0,
 };
 
-/// A body that draws with every shaped verb, in this order: a drop
+/// A body that draws with every shaped verb, in this order: its drop
 /// shadow, a bordered face, the face with a zero, a negative and a NaN
-/// border, a soft fill, a focus ring (and one of width 0, which records
-/// nothing), a line and a hairline.
-struct Shaped;
+/// border, a soft fill, its focus ring (and rings of width 0, -1 and NaN,
+/// which record nothing), a line and a hairline.
+struct Shaped {
+    drop: Shadow,
+    ring: Border,
+}
+
+impl Shaped {
+    const fn new() -> Self {
+        Self {
+            drop: DROP,
+            ring: RING,
+        }
+    }
+}
 
 impl Body for Shaped {
     fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
-        cx.outer_shadow(FACE, RADII, DROP);
+        cx.outer_shadow(FACE, RADII, self.drop);
         cx.fill_rrect_bordered(FACE, RADII, Paint::slot(4), RIM);
         for width in [0.0, -1.0, f32::NAN] {
             let border = Border { width, ..RIM };
@@ -1981,9 +1995,12 @@ impl Body for Shaped {
         }
         cx.fill_rrect_soft(FACE, RADII, Paint::slot(5));
         let [x0, y0, x1, y1] = FACE;
-        let ring = [x0 - 2.0, y0 - 2.0, x1 + 2.0, y1 + 2.0];
-        cx.stroke_rrect(ring, RADII.map(|r| r + 2.0), RING);
-        cx.stroke_rrect(ring, RADII, Border { width: 0.0, ..RING });
+        let ring = [x0 - 4.0, y0 - 4.0, x1 + 4.0, y1 + 4.0];
+        let radii = RADII.map(|r| r + 4.0);
+        cx.stroke_rrect(ring, radii, self.ring);
+        for width in [0.0, -1.0, f32::NAN] {
+            cx.stroke_rrect(ring, radii, Border { width, ..RING });
+        }
         cx.draw_line([0.0, 21.5], [40.0, 21.5], 2.0, Paint::slot(6));
         cx.draw_hairline([0.0, 0.0], [0.0, 20.0], Paint::slot(6));
     }
@@ -1994,8 +2011,9 @@ impl Body for Shaped {
 /// bordered face snaps and carries its border, and a border not above 0
 /// (NaN too) leaves the plain rounded fill; the soft fill does not snap;
 /// the focus ring is one snapped record, a clear fill with only its
-/// border, and a ring of width 0 records nothing; lines snap, and the
-/// hairline is one device pixel at any scale.
+/// border, and a ring not above 0 (NaN too) records nothing; lines snap,
+/// and the hairline is one device pixel at any scale. An equal re-record
+/// shows nothing, and a changed shadow or ring shows.
 #[test]
 fn the_shaped_verbs_record_at_the_node_s_base() {
     let mut w = Window::new();
@@ -2018,7 +2036,7 @@ fn the_shaped_verbs_record_at_the_node_s_base() {
     let node = w
         .phases
         .lease()
-        .mount(Some(parent), At::End, spec, Shaped)
+        .mount(Some(parent), At::End, spec, Shaped::new())
         .expect("a mount");
     w.frame();
     let row = row(root, &w.phases);
@@ -2030,8 +2048,8 @@ fn the_shaped_verbs_record_at_the_node_s_base() {
         QuadRec::shadow([8.0, 11.0, 48.0, 31.0], Paint::slot(8), 6.0, -1.0, row).with_radii(RADII);
     assert_eq!(shadow.variant(), Some(QuadVariant::Shadow));
     let soft = QuadRec::new(face, Paint::slot(5), row).with_radii(RADII);
-    let ring = QuadRec::new([2.0, 4.0, 46.0, 28.0], Paint::CLEAR, row)
-        .with_radii([8.0; 4])
+    let ring = QuadRec::new([0.0, 2.0, 48.0, 30.0], Paint::CLEAR, row)
+        .with_radii([10.0; 4])
         .with_common_flags(flags::SNAP)
         .with_border(Paint::slot(9), 2.0);
     let quads = w.quads(node);
@@ -2068,6 +2086,57 @@ fn the_shaped_verbs_record_at_the_node_s_base() {
     w.phases.lease().dirty(node, PAINT_LANE);
     assert!(!w.frame().shown, "an equal re-record");
     assert_eq!(w.stats().equal, after.equal + 1);
+    // And it passes a change: a softer shadow, then a wider ring.
+    {
+        let mut lease = w.phases.lease();
+        lease.body_mut::<Shaped>(node).expect("shaped").drop.sigma = 5.0;
+        lease.dirty(node, PAINT_LANE);
+    }
+    assert!(w.frame().shown, "a changed shadow");
+    let softer =
+        QuadRec::shadow([8.0, 11.0, 48.0, 31.0], Paint::slot(8), 5.0, -1.0, row).with_radii(RADII);
+    assert_eq!(w.quads(node)[0], softer);
+    {
+        let mut lease = w.phases.lease();
+        lease.body_mut::<Shaped>(node).expect("shaped").ring.width = 3.0;
+        lease.dirty(node, PAINT_LANE);
+    }
+    assert!(w.frame().shown, "a changed ring");
+    assert_eq!(w.quads(node)[6], ring.with_border(Paint::slot(9), 3.0));
+}
+
+/// A sigma not above 0, NaN included, records 0: a hard edge, not the
+/// blur a negative sigma's magnitude would give in the renderer. Each
+/// such sigma records the same bits, so after the first the cutoff shows
+/// nothing.
+#[test]
+fn a_shadow_s_sigma_not_above_zero_records_a_hard_edge() {
+    let mut w = Window::new();
+    let root = w.root();
+    let node = w
+        .phases
+        .lease()
+        .mount(Some(root), At::End, leaf(), Shaped::new())
+        .expect("a mount");
+    w.frame();
+    let row = row(root, &w.phases);
+    let hard =
+        QuadRec::shadow([5.0, 7.0, 45.0, 27.0], Paint::slot(8), 0.0, -1.0, row).with_radii(RADII);
+    for (n, sigma) in [-2.0, -0.0, f32::NAN, 0.0].into_iter().enumerate() {
+        let equal = w.stats().equal;
+        {
+            let mut lease = w.phases.lease();
+            lease.body_mut::<Shaped>(node).expect("shaped").drop.sigma = sigma;
+            lease.dirty(node, PAINT_LANE);
+        }
+        if n == 0 {
+            assert!(w.frame().shown, "sigma {sigma}");
+            assert_eq!(w.quads(node)[0], hard, "sigma {sigma}");
+        } else {
+            assert!(!w.frame().shown, "sigma {sigma} records the same hard edge");
+            assert_eq!(w.stats().equal, equal + 1, "sigma {sigma}");
+        }
+    }
 }
 
 /// A Smoked key's mold at its largest (Soft Rubber §3): ten quads, every
@@ -2131,7 +2200,7 @@ fn a_shadow_s_footprint_reaches_past_its_moved_box() {
     let node = w
         .phases
         .lease()
-        .mount(Some(root), At::End, leaf(), Shaped)
+        .mount(Some(root), At::End, leaf(), Shaped::new())
         .expect("a mount");
     w.frame();
     let write = w
@@ -2154,6 +2223,85 @@ fn a_shadow_s_footprint_reaches_past_its_moved_box() {
         [5.0 - reach, 7.0 - reach, 45.0 + reach, 27.0 + reach]
     );
     assert_eq!(quads.pad, AA_PAD_PX + SNAP_PAD_PX, "the snapped faces' pad");
+}
+
+/// A body that draws with its one function.
+struct Draws(fn(&mut PaintCx<'_>));
+
+impl Body for Draws {
+    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        (self.0)(cx);
+    }
+}
+
+/// Each shaped verb alone pads its run as it snaps: an unsnapped shadow or
+/// soft fill by the fringe alone, a snapped ring or line by the fringe and
+/// the half pixel its edge can move, and a hairline, whose bounds are its
+/// ends, by those and its half device pixel of width.
+#[test]
+fn each_shaped_verb_alone_pads_its_run_as_it_snaps() {
+    type Case = (fn(&mut PaintCx<'_>), KindId, [f32; 4], f32);
+    let snapped = AA_PAD_PX + SNAP_PAD_PX;
+    let cases: [Case; 5] = [
+        (
+            |cx| cx.outer_shadow(FACE, RADII, DROP),
+            KindId::Quad,
+            [-12.0, -10.0, 62.0, 44.0],
+            AA_PAD_PX,
+        ),
+        (
+            |cx| cx.fill_rrect_soft(FACE, RADII, Paint::slot(5)),
+            KindId::Quad,
+            FACE,
+            AA_PAD_PX,
+        ),
+        (
+            |cx| cx.stroke_rrect(FACE, RADII, RING),
+            KindId::Quad,
+            FACE,
+            snapped,
+        ),
+        (
+            |cx| cx.draw_line([0.0, 21.5], [40.0, 21.5], 2.0, Paint::slot(6)),
+            KindId::Line,
+            [-1.0, 20.5, 41.0, 22.5],
+            snapped,
+        ),
+        (
+            |cx| cx.draw_hairline([0.0, 0.0], [0.0, 20.0], Paint::slot(6)),
+            KindId::Line,
+            [0.0, 0.0, 0.0, 20.0],
+            snapped + 0.5,
+        ),
+    ];
+    let mut w = Window::new();
+    let root = w.root();
+    let nodes: Vec<NodeId> = cases
+        .iter()
+        .map(|&(draw, ..)| {
+            w.phases
+                .lease()
+                .mount(Some(root), At::End, leaf(), Draws(draw))
+                .expect("a mount")
+        })
+        .collect();
+    w.frame();
+    for (node, (_, kind, bounds, pad)) in nodes.into_iter().zip(cases) {
+        let write = w
+            .delta
+            .segments()
+            .iter()
+            .find(|write| write.id.index() == node.index())
+            .copied()
+            .expect("written");
+        let runs: Vec<_> = w
+            .delta
+            .runs_of(&write)
+            .iter()
+            .map(|run| (run.kind, run.bounds, run.pad))
+            .collect();
+        assert_eq!(runs, [(kind, bounds, pad)], "{kind:?} at {bounds:?}");
+    }
 }
 
 /// A body whose Props sees its own row 0 and its origin row, and writes
