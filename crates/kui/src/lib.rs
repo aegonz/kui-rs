@@ -89,6 +89,11 @@
 //! };
 //! let _: (MountSpec, At, Option<NodeId>, Option<Constraints>, Option<LaneBits>) =
 //!     (spec, At::End, None, None, None);
+//!
+//! // The macro at the crate's root, and the crates whole.
+//! kui::state! { struct Unit { n: kui::core::cells::Local<u8> } }
+//! let _ = (kui::types::Color::rgb(0, 0, 0), kui::records::AA_PAD_PX, kui::text::MAX_EXACT_PX);
+//! let _: Option<kui::app::Viewport> = None;
 //! ```
 
 pub use kui_app as app;

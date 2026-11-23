@@ -6,8 +6,7 @@
 //! body paints nothing. `cargo run -p kui-reference --release` opens it.
 
 use kui::body::Body;
-use kui::prelude::{Color, Size, WindowOptions};
-use kui::types::srgb_to_linear;
+use kui::prelude::{Color, PaletteEntry, Size, WindowOptions};
 
 /// The deck: the window's ground, under every widget (w-design §6's
 /// elevation 0).
@@ -28,8 +27,8 @@ impl Body for Reference {}
 /// A full frame clears the window's target to the renderer's clear and
 /// covers the layer with it, so the deck must be the clear too, not only
 /// the background (which shows before the first frame and beside the last
-/// during a live resize). The target is sRGB, so the clear is linear; the
-/// deck is opaque, so premultiplying changes nothing.
+/// during a live resize). The target is sRGB, so the clear is linear and
+/// premultiplied, as a palette entry is.
 pub fn options() -> WindowOptions {
     let mut options = WindowOptions {
         title: "KUI reference".to_owned(),
@@ -37,11 +36,8 @@ pub fn options() -> WindowOptions {
         background: DECK,
         ..WindowOptions::default()
     };
-    let [r, g, b, a] = DECK.to_f32();
     let clear = &mut options.renderer.clear;
-    clear.r = f64::from(srgb_to_linear(r));
-    clear.g = f64::from(srgb_to_linear(g));
-    clear.b = f64::from(srgb_to_linear(b));
-    clear.a = f64::from(a);
+    (clear.r, clear.g, clear.b, clear.a) =
+        PaletteEntry::from_color(DECK).rgba.map(f64::from).into();
     options
 }
