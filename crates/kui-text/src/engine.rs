@@ -1484,21 +1484,26 @@ mod tests {
             (20.0, 1.25, true),
             (19.0, 1.25, false),
         ] {
+            // cosmic-text's basic shaper copies the attrs' flags as its
+            // advanced one does.
             let style = TextStyle::default().font_size(size);
-            let shaped = engine.shape_style(text, &style, None, scale);
-            let mut keys = 0;
-            for run in shaped.displayed_runs() {
-                for (key, _) in run.located() {
-                    assert_eq!(
-                        key.flags()
-                            .contains(cosmic_text::CacheKeyFlags::DISABLE_HINTING),
-                        unhinted,
-                        "{size} px at {scale}x: {key:?}"
-                    );
-                    keys += 1;
+            for style in [style, style.shaping(TextShaping::Basic)] {
+                let case = format!("{size} px at {scale}x, {:?}", style.shape.shaping);
+                let shaped = engine.shape_style(text, &style, None, scale);
+                let mut keys = 0;
+                for run in shaped.displayed_runs() {
+                    for (key, _) in run.located() {
+                        assert_eq!(
+                            key.flags()
+                                .contains(cosmic_text::CacheKeyFlags::DISABLE_HINTING),
+                            unhinted,
+                            "{case}: {key:?}"
+                        );
+                        keys += 1;
+                    }
                 }
+                assert_eq!(keys, text.len(), "{case}: a glyph a byte");
             }
-            assert_eq!(keys, text.len(), "{size} px at {scale}x: a glyph a byte");
         }
     }
 

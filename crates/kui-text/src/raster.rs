@@ -294,8 +294,8 @@ impl GlyphRasterizer {
     /// The box the glyph `key` names rasters into from its whole-pixel
     /// position, as `[left, top, right, bottom]` (x right, y down from the
     /// baseline, max exclusive; `left` and `top` may be negative): the
-    /// placement [`Self::rasterize_key`] gives it, found from the hinted
-    /// outline without drawing it. A glyph of a face with colour glyphs
+    /// placement [`Self::rasterize_key`] gives it, found from the outline
+    /// it rasters (hinted unless its flag says not) without drawing it. A glyph of a face with colour glyphs
     /// is drawn to measure it, as the outline may not be what it draws.
     /// `None` when the glyph draws no pixel (a space).
     ///
