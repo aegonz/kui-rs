@@ -10,7 +10,7 @@
 
 use kui_core::ab::{CellStore, CellStoreEqual, LayoutLoad, LayoutStep};
 use kui_core::cells::{Changes, Latest, Rows, Shared, writer_waits};
-use kui_core::inbox::{Budget, Inbox, Merge};
+use kui_core::inbox::{Budget, Inbox, Merge, TryPushError};
 use kui_core::latest_map::LatestMap;
 use kui_core::layout::{Constraints, Size};
 use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind};
@@ -230,13 +230,16 @@ fn merge_update(tail: &mut BarUpdate, new: &mut BarUpdate) -> bool {
 /// F-272: the allocations of `rounds` bursts after a warm-up of three, a
 /// burst being 256 bar updates in eight runs of one bar (31 merging
 /// updates and a last), half through `push_with` and half through
-/// `try_push_with`, 256 latest-map writes and a four-key `set_all`, then
-/// the window's take and both drains. `fresh`: the control, each update
-/// pushed with a new buffer.
+/// `try_push_with`, 256 latest-map writes and a four-key `set_all`, a
+/// full inbox's refused `try_push`, its `poll_space` and the drain that
+/// wakes it, then the window's take and the drains. `fresh`: the control,
+/// each update pushed with a new buffer.
 fn merged_burst(rounds: u64, fresh: bool) -> u64 {
     let changes = Changes::new(8, || {});
     let (mut bars, mut bar_tx) = Inbox::new(&changes, 64, Merge::Tail(merge_update));
     let (mut book, book_tx) = LatestMap::<u32, (f64, u64)>::new(&changes, 128, (0.0, 0));
+    let (mut waits, wait_tx) = Inbox::new(&changes, 2, Merge::Never);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     let mut total = 0_u64;
     let mut burst = |round: u64| {
         for k in 0..256_u64 {
@@ -271,7 +274,19 @@ fn merged_burst(rounds: u64, fresh: bool) -> u64 {
                 (4, (4.0, round)),
             ])
             .unwrap();
+        wait_tx.try_push(round).unwrap();
+        wait_tx.try_push(round + 1).unwrap();
+        assert_eq!(
+            wait_tx.try_push(round + 2),
+            Err(TryPushError::Full(round + 2))
+        );
+        assert!(wait_tx.poll_space(&mut cx).is_pending());
         changes.take(|_| {});
+        waits.drain(Budget::UNLIMITED, |k| total += *k);
+        assert!(
+            wait_tx.poll_space(&mut cx).is_ready(),
+            "the drain made space"
+        );
         let drained = bars.drain(Budget::UNLIMITED, |update| {
             total += u64::from(update.hits.count_ones()) + update.values.len() as u64;
         });

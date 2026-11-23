@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use kui_core::cells::{Changes, Latest, Rows, Shared};
 use kui_core::inbox::{Budget, Inbox, Merge};
+use kui_core::latest_map::LatestMap;
 
 /// Writes per timed batch; the inbox is drained between batches, outside
 /// the timing.
@@ -88,6 +89,79 @@ fn uncontended_write_costs() {
     println!(
         "uncontended ns per op (median of {RUNS}): inbox push {push:.1}, latest store {store:.1}, \
          latest row read {read:.1}, shared store {publish:.1}, shared row read {claim:.1}"
+    );
+}
+
+/// F-272's paths: a push into an inbox that merges it (each push folds
+/// into the tail: a key compare and two ORs under the lock) and one whose
+/// merge refuses it (the fold called, then a slot), a latest map's `set`,
+/// and a map drain of 1,000 dirty keys (copied out under the lock, then
+/// applied).
+#[test]
+#[ignore = "a timing reading; run with --ignored in release"]
+fn merge_and_latest_map_costs() {
+    fn fold(tail: &mut (u64, u64), new: &mut (u64, u64)) -> bool {
+        if tail.0 != new.0 {
+            return false;
+        }
+        tail.1 |= new.1;
+        true
+    }
+    let changes = Changes::new(64, || {});
+    let (mut inbox, tx) = Inbox::new(&changes, BATCH as usize, Merge::Tail(fold));
+    let mut timed = |key: fn(u64) -> u64| {
+        per_write(|round| {
+            let start = Instant::now();
+            for k in 0..BATCH {
+                tx.push(black_box((key(k), round ^ k))).unwrap();
+            }
+            let spent = start.elapsed();
+            changes.take(|_| {});
+            inbox.drain(Budget::UNLIMITED, |event| {
+                black_box(event);
+            });
+            spent
+        })
+    };
+    let merged = timed(|_| 7);
+    let refused = timed(|k| k);
+    let (mut map, map_tx) = LatestMap::<u32, (f64, u64)>::new(&changes, 1_000, (0.0, 0));
+    let set = per_write(|round| {
+        let start = Instant::now();
+        for k in 0..BATCH {
+            map_tx
+                .set(black_box((k % 1_000) as u32), (k as f64, round))
+                .unwrap();
+        }
+        let spent = start.elapsed();
+        changes.take(|_| {});
+        map.drain(Budget::UNLIMITED, |key, value| {
+            black_box((key, value));
+        });
+        spent
+    });
+    let mut drains: Vec<f64> = (0..RUNS)
+        .map(|_| {
+            let mut total = Duration::ZERO;
+            for round in 0..50_u64 {
+                for key in 0..1_000 {
+                    map_tx.set(key, (0.0, round)).unwrap();
+                }
+                changes.take(|_| {});
+                let start = Instant::now();
+                map.drain(Budget::UNLIMITED, |key, value| {
+                    black_box((key, value));
+                });
+                total += start.elapsed();
+            }
+            total.as_secs_f64() * 1e6 / 50.0
+        })
+        .collect();
+    drains.sort_by(f64::total_cmp);
+    println!(
+        "uncontended ns per op (median of {RUNS}): merging push {merged:.1}, refused-merge push \
+         {refused:.1}, latest map set {set:.1}; a map drain of 1,000 dirty keys {:.2} us",
+        drains[RUNS / 2]
     );
 }
 

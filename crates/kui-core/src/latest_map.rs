@@ -6,20 +6,30 @@
 //! never catches them. A [`LatestMap`] keeps one value per key instead:
 //!
 //! - **Dense keys, fixed at construction.** Keys are `0..keys`
-//!   ([`Key::index`]); the values, a dirty bit per key and the list of
-//!   dirty keys are allocated once, so writes and drains allocate nothing.
+//!   ([`DenseKey::index`]); the values, a dirty bit per key and the list
+//!   of dirty keys are allocated once, so writes and drains allocate
+//!   nothing.
 //! - **Latest wins.** A write overwrites its key's value; a key written
 //!   twice between drains is applied once, with the second value.
 //! - **One wake per burst,** as the inbox: the first write after a drain
 //!   sets the map's bit in the window's [`Changes`]; later writes touch no
 //!   atomic.
-//! - **Dirty keys only.** The drain copies the dirty keys' values out under
-//!   the lock (O(dirty keys), `V: Copy`, in first-write order) and applies
-//!   them outside it, so a writer never waits on the UI thread's work.
-//! - **Ingest budget.** [`LatestMap::drain`] stops at its [`Budget`] as an
-//!   inbox drain does: the copies left are applied first by the next
-//!   drain (before any newer value of their keys), and the map marks
-//!   itself changed so that drain happens.
+//! - **Dirty keys only, swapped whole.** The writers fill one half (a
+//!   value per key, the dirty bits and the list of dirty keys in
+//!   first-write order) and the UI thread holds the other, as the inbox's
+//!   two buffers. The drain swaps them under the lock (O(1)), then applies
+//!   the dirty keys outside it, so a writer never waits on the UI thread's
+//!   work. Clearing the applied half's bits is O(its dirty keys), before
+//!   the lock.
+//! - **Ingest budget, and still latest-wins.** [`LatestMap::drain`] stops
+//!   at its [`Budget`]; the keys it did not reach are handed back to the
+//!   writers' half, dirty and first in line (O(those keys), under the
+//!   lock), unless a write made a key dirty there since, whose newer value
+//!   wins. So every value applied is the latest the swap saw, and no stale
+//!   copy waits. A budget spent before the drain begins swaps nothing.
+//!   Either way the map marks itself changed, so the next drain happens. A
+//!   [`LatestMapTx::set_all`] larger than the budget is applied across
+//!   frames.
 //! - **Owned by a state,** as an inbox: a window's frame drains each map a
 //!   state owns (`phase::Lease::own_latest_map`) in its ingest, within the
 //!   window's `Config::ingest`.
@@ -34,7 +44,7 @@ use crate::cells::{CellId, Changes, Mark};
 use crate::inbox::{Budget, Closed, Drained};
 
 /// A dense key: an index below the map's key count.
-pub trait Key: Copy {
+pub trait DenseKey: Copy {
     /// The key's index.
     fn index(self) -> usize;
     /// The key at `index` (below the map's key count).
@@ -43,7 +53,7 @@ pub trait Key: Copy {
 
 macro_rules! key {
     ($($int:ty),*) => {$(
-        impl Key for $int {
+        impl DenseKey for $int {
             fn index(self) -> usize {
                 self as usize
             }
@@ -58,13 +68,51 @@ macro_rules! key {
 
 key!(u8, u16, u32, usize);
 
-/// The writers' side, under the lock.
-struct Table<V> {
+/// One half: a value per key, read only for the keys `list` names.
+struct Half<V> {
     values: Box<[V]>,
-    /// A bit per key: written since the last drain.
+    /// A bit per key: written since the half was swapped in.
     dirty: Box<[u64]>,
     /// The dirty keys, in first-write order (capacity: every key).
     list: Vec<u32>,
+}
+
+impl<V: Copy> Half<V> {
+    fn new(keys: usize, initial: V) -> Self {
+        Self {
+            values: vec![initial; keys].into_boxed_slice(),
+            dirty: vec![0; keys.div_ceil(64)].into_boxed_slice(),
+            list: Vec::with_capacity(keys),
+        }
+    }
+
+    fn is_dirty(&self, index: usize) -> bool {
+        self.dirty[index / 64] & (1 << (index % 64)) != 0
+    }
+
+    /// Store `value` at `index`, listing the key if it is newly dirty.
+    fn write(&mut self, index: usize, value: V) {
+        self.values[index] = value;
+        if !self.is_dirty(index) {
+            self.dirty[index / 64] |= 1 << (index % 64);
+            // Below every key's capacity: never grows.
+            self.list.push(index as u32);
+        }
+    }
+
+    /// Clean: each listed key's dirty word zeroed (every set bit is a
+    /// listed key's), the list emptied. O(listed keys).
+    fn clear(&mut self) {
+        for &index in &self.list {
+            self.dirty[index as usize / 64] = 0;
+        }
+        self.list.clear();
+    }
+}
+
+/// The writers' side, under the lock.
+struct Table<V> {
+    half: Half<V>,
     /// The map's bit was set since the last drain.
     marked: bool,
     closed: bool,
@@ -91,9 +139,8 @@ impl<V> Shared<V> {
 /// its id.
 pub struct LatestMap<K, V> {
     shared: Arc<Shared<V>>,
-    /// The copies the last drain took; `taken[next..]` wait.
-    taken: Vec<(u32, V)>,
-    next: usize,
+    /// The half the last drain took, cleared by the next.
+    taken: Half<V>,
     /// The map's bit, freed with this end.
     mark: Mark,
     key: PhantomData<fn() -> K>,
@@ -105,9 +152,10 @@ pub struct LatestMapTx<K, V> {
     key: PhantomData<fn(K)>,
 }
 
-impl<K: Key, V: Copy + Send> LatestMap<K, V> {
+impl<K: DenseKey, V: Copy + Send> LatestMap<K, V> {
     /// A map of `keys` keys, each holding `initial` (not dirty), with its
-    /// bit in `changes`, and its first writer.
+    /// bit in `changes`, and its first writer. Every key must be a `K`:
+    /// a `u8` map of 1,000 keys reaches only 256 of them.
     ///
     /// # Panics
     ///
@@ -120,9 +168,7 @@ impl<K: Key, V: Copy + Send> LatestMap<K, V> {
         let mark = changes.register();
         let shared = Arc::new(Shared {
             table: Mutex::new(Table {
-                values: vec![initial; keys].into_boxed_slice(),
-                dirty: vec![0; keys.div_ceil(64)].into_boxed_slice(),
-                list: Vec::with_capacity(keys),
+                half: Half::new(keys, initial),
                 marked: false,
                 closed: false,
             }),
@@ -136,8 +182,7 @@ impl<K: Key, V: Copy + Send> LatestMap<K, V> {
         };
         let map = Self {
             shared,
-            taken: Vec::with_capacity(keys),
-            next: 0,
+            taken: Half::new(keys, initial),
             mark,
             key: PhantomData,
         };
@@ -155,58 +200,66 @@ impl<K: Key, V: Copy + Send> LatestMap<K, V> {
         self.mark.is_in(changes)
     }
 
-    /// Apply the dirty keys' values, within `budget`: first the copies an
-    /// earlier drain left, then the keys written since, copied out under
-    /// the lock once. `apply` gets each key and its value. When copies are
-    /// left, the map marks itself changed, so the next frame drains again.
+    /// Apply the dirty keys' values, within `budget`: the writers' half
+    /// swapped in under the lock, then each dirty key applied outside it
+    /// in first-write order. `apply` gets each key and its value. Keys the
+    /// budget did not reach go back to the writers, first in line; a budget
+    /// spent before the drain begins swaps nothing. Either way the map
+    /// marks itself changed, so the next drain happens. `left` counts the
+    /// dirty keys left.
     pub fn drain(&mut self, budget: Budget, mut apply: impl FnMut(K, V)) -> Drained {
-        let mut took = false;
-        let mut applied = 0;
-        loop {
-            if self.next == self.taken.len() {
-                if took {
-                    break;
-                }
-                self.take();
-                took = true;
-                if self.taken.is_empty() {
-                    break;
-                }
+        if budget.spent(0) {
+            let left = self.shared.lock().half.list.len();
+            if left > 0 {
+                self.mark.set();
             }
+            return Drained { applied: 0, left };
+        }
+        self.taken.clear();
+        {
+            let mut table = self.shared.lock();
+            std::mem::swap(&mut table.half, &mut self.taken);
+            table.marked = false;
+        }
+        let mut applied = 0;
+        while let Some(&index) = self.taken.list.get(applied) {
             if budget.spent(applied) {
                 break;
             }
-            let (index, value) = self.taken[self.next];
-            apply(K::from_index(index as usize), value);
-            self.next += 1;
+            apply(
+                K::from_index(index as usize),
+                self.taken.values[index as usize],
+            );
             applied += 1;
         }
-        let left = self.taken.len() - self.next;
-        if left > 0 {
+        let mut left = 0;
+        if applied < self.taken.list.len() {
+            left = self.give_back(applied);
             self.mark.set();
         }
         Drained { applied, left }
     }
 
-    /// Copy the dirty keys' values out and clear them. O(dirty keys) under
-    /// the lock; `taken` holds every key, so it never grows.
-    fn take(&mut self) {
-        self.taken.clear();
-        self.next = 0;
+    /// The budget ran out: hand the keys `taken.list[from..]` back to the
+    /// writers' half, dirty and first in line, unless a write made a key
+    /// dirty there since (its newer value wins). Returns how many keys are
+    /// dirty there.
+    #[cold]
+    fn give_back(&mut self, from: usize) -> usize {
         let mut table = self.shared.lock();
-        let Table {
-            values,
-            dirty,
-            list,
-            marked,
-            ..
-        } = &mut *table;
-        for &index in list.iter() {
-            self.taken.push((index, values[index as usize]));
-            dirty[index as usize / 64] &= !(1 << (index % 64));
+        let Table { half, marked, .. } = &mut *table;
+        let before = half.list.len();
+        for &index in &self.taken.list[from..] {
+            if !half.is_dirty(index as usize) {
+                half.write(index as usize, self.taken.values[index as usize]);
+            }
         }
-        list.clear();
-        *marked = false;
+        let returned = half.list.len() - before;
+        half.list.rotate_right(returned);
+        // The UI end marks (`drain`): until the next drain, a write sends
+        // no mark of its own.
+        *marked = true;
+        half.list.len()
     }
 }
 
@@ -217,7 +270,7 @@ impl<K, V> Drop for LatestMap<K, V> {
     }
 }
 
-impl<K: Key, V: Copy + Send> LatestMapTx<K, V> {
+impl<K: DenseKey, V: Copy + Send> LatestMapTx<K, V> {
     /// Write `value` at `key`.
     ///
     /// # Errors
@@ -233,13 +286,15 @@ impl<K: Key, V: Copy + Send> LatestMapTx<K, V> {
         if table.closed {
             return Err(Closed(value));
         }
-        let first = Self::write(&mut table, index, value);
+        table.half.write(index, value);
+        let first = !std::mem::replace(&mut table.marked, true);
         drop(table);
         self.marked(first);
         Ok(())
     }
 
-    /// Write each pair, under one lock (a book update's levels together).
+    /// Write each pair, under one lock (a book update's levels together;
+    /// a drain whose budget runs out may still apply them across frames).
     ///
     /// # Errors
     ///
@@ -247,20 +302,24 @@ impl<K: Key, V: Copy + Send> LatestMapTx<K, V> {
     ///
     /// # Panics
     ///
-    /// If a key is not below the map's key count; the pairs before it are
-    /// written.
+    /// If a key is not below the map's key count: nothing is written.
     pub fn set_all(&self, pairs: &[(K, V)]) -> Result<(), Closed<()>> {
-        if pairs.is_empty() {
-            return Ok(());
+        // Checked before the lock: a panic under it would leave the map
+        // marked with no mark sent, and never drained again.
+        for &(key, _) in pairs {
+            self.index(key);
         }
         let mut table = self.shared.lock();
         if table.closed {
             return Err(Closed(()));
         }
-        let mut first = false;
-        for &(key, value) in pairs {
-            first |= Self::write(&mut table, self.index(key), value);
+        if pairs.is_empty() {
+            return Ok(());
         }
+        for &(key, value) in pairs {
+            table.half.write(key.index(), value);
+        }
+        let first = !std::mem::replace(&mut table.marked, true);
         drop(table);
         self.marked(first);
         Ok(())
@@ -274,20 +333,6 @@ impl<K: Key, V: Copy + Send> LatestMapTx<K, V> {
             self.shared.keys
         );
         index
-    }
-
-    /// Store `value`, list its key if it is newly dirty; returns whether
-    /// this is the first write since the last drain.
-    fn write(table: &mut Table<V>, index: usize, value: V) -> bool {
-        table.values[index] = value;
-        let bit = 1 << (index % 64);
-        let word = &mut table.dirty[index / 64];
-        if *word & bit == 0 {
-            *word |= bit;
-            // Below every key's capacity: never grows.
-            table.list.push(index as u32);
-        }
-        !std::mem::replace(&mut table.marked, true)
     }
 
     /// Past the lock, the first write since a drain marks the map's bit.
@@ -314,7 +359,6 @@ impl<K, V> std::fmt::Debug for LatestMap<K, V> {
         f.debug_struct("LatestMap")
             .field("id", &self.mark.id())
             .field("keys", &self.shared.keys)
-            .field("left", &(self.taken.len() - self.next))
             .finish()
     }
 }
@@ -404,11 +448,12 @@ mod tests {
         assert_eq!(seen, [(5, 4)], "dirty again");
     }
 
-    /// The budget leaves the rest first in line, ahead of a newer value of
-    /// its keys, and marks the map again.
+    /// The budget leaves the rest dirty and first in line, so a newer
+    /// value of its keys wins, and marks the map again; a write meanwhile
+    /// sends no mark of its own.
     #[test]
-    fn the_budget_leaves_the_rest_first_in_line_and_marks_again() {
-        let (changes, _) = counted();
+    fn the_budget_leaves_the_rest_dirty_first_in_line_and_marks_again() {
+        let (changes, wakes) = counted();
         let (mut map, tx) = LatestMap::<u32, u64>::new(&changes, 16, 0);
         for key in 0..6 {
             tx.set(key, u64::from(key) + 10).unwrap();
@@ -419,31 +464,85 @@ mod tests {
         assert_eq!(drained.left, 2);
         assert!(changes.take(|id| assert_eq!(id, map.id())), "marked again");
         tx.set(5, 99).unwrap();
+        tx.set(9, 19).unwrap();
+        assert_eq!(wakes.load(Ordering::Relaxed), 2, "the map's own mark only");
         let (seen, _) = drain_all(&mut map, Budget::UNLIMITED);
-        assert_eq!(
-            seen,
-            [(4, 14), (5, 15), (5, 99)],
-            "old copy first, then new"
-        );
+        assert_eq!(seen, [(4, 14), (5, 99), (9, 19)], "latest wins, in order");
+        // A spent budget copies nothing and keeps the map marked.
+        tx.set(1, 1).unwrap();
+        changes.take(|_| {});
+        let (seen, drained) = drain_all(&mut map, Budget::events(0));
+        assert_eq!((seen.len(), drained.left), (0, 1));
+        assert!(changes.is_changed());
+        // A timed budget that runs out hands its copies back, first in
+        // line; a key written since keeps its newer value.
+        for key in 0..16 {
+            tx.set(key, 100 + u64::from(key)).unwrap();
+        }
+        let (seen, drained) = drain_all(&mut map, Budget::until(std::time::Instant::now()));
+        assert_eq!((seen.len(), drained.left), (Budget::CLOCK_EVERY, 0));
+        let (changes2, _) = counted();
+        let (mut timed, timed_tx) = LatestMap::<u32, u64>::new(&changes2, 40, 0);
+        for key in 0..40 {
+            timed_tx.set(key, u64::from(key)).unwrap();
+        }
+        let (seen, drained) = drain_all(&mut timed, Budget::until(std::time::Instant::now()));
+        assert_eq!(seen.len(), Budget::CLOCK_EVERY);
+        assert_eq!(drained.left, 40 - Budget::CLOCK_EVERY);
+        assert!(changes2.is_changed(), "marked again");
+        timed_tx.set(39, 1_000).unwrap();
+        timed_tx.set(0, 2_000).unwrap();
+        let (seen, _) = drain_all(&mut timed, Budget::UNLIMITED);
+        let mut want: Vec<(u32, u64)> = (16..40).map(|key| (key, u64::from(key))).collect();
+        want[23] = (39, 1_000);
+        want.push((0, 2_000));
+        assert_eq!(seen, want, "handed back first, newer values kept");
     }
 
-    /// The drop closes the map: a write gets its value back, and the id is
-    /// free at once.
+    /// A `set_all` with a key past the map writes nothing and leaves the
+    /// map working: the next write wakes, and the drain brings it alone.
     #[test]
-    fn a_dropped_map_hands_the_value_back_and_frees_its_id() {
+    fn a_set_all_past_the_map_writes_nothing_and_loses_no_wake() {
+        let (changes, wakes) = counted();
+        let (mut map, tx) = LatestMap::<u32, u64>::new(&changes, 4, 0);
+        let bad = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = tx.set_all(&[(0, 1), (99, 1)]);
+        }));
+        assert!(bad.is_err());
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+        tx.set(1, 2).unwrap();
+        assert_eq!(wakes.load(Ordering::Relaxed), 1, "the next write wakes");
+        let (seen, _) = drain_all(&mut map, Budget::UNLIMITED);
+        assert_eq!(seen, [(1, 2)], "nothing of the refused set_all");
+    }
+
+    /// Cloned writers on two threads write into one map; an empty
+    /// `set_all` on a dropped map says so.
+    #[test]
+    fn cloned_writers_share_the_map() {
         let (changes, _) = counted();
-        let (map, tx) = LatestMap::<u8, u64>::new(&changes, 4, 0);
-        let id = map.id();
-        tx.set(1, 1).unwrap();
+        let (mut map, tx) = LatestMap::<u32, u64>::new(&changes, 8, 0);
+        let writers: Vec<_> = (0..2_u32)
+            .map(|who| {
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    for k in 1..=1_000 {
+                        tx.set(who * 4 + k % 4, u64::from(k)).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        let (mut seen, _) = drain_all(&mut map, Budget::UNLIMITED);
+        seen.sort_unstable();
+        let want: Vec<(u32, u64)> = (0..8)
+            .map(|key| (key, 1_000 - (4 - u64::from(key) % 4) % 4))
+            .collect();
+        assert_eq!(seen, want);
         drop(map);
-        let mut seen = Vec::new();
-        changes.take(|id| seen.push(id));
-        assert!(seen.is_empty(), "the freed id's mark is cleared");
-        assert_eq!(tx.set(1, 2), Err(Closed(2)));
-        assert_eq!(tx.set_all(&[(1, 2)]), Err(Closed(())));
-        assert!(!changes.is_changed(), "a closed write marks nothing");
-        let (again, _tx) = LatestMap::<u8, u64>::new(&changes, 4, 0);
-        assert_eq!(again.id(), id);
+        assert_eq!(tx.set_all(&[]), Err(Closed(())));
     }
 
     #[test]
