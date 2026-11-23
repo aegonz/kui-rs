@@ -46,9 +46,10 @@ impl RecordReserve {
     ///
     /// A run is the records a node draws one after another in one kind. A
     /// kind whose extent paint gives (glyphs, series draws) also starts a
-    /// new run at each row change, so every group it draws in is one more
-    /// run: a label drawn in the node's row and again in a group's row is
-    /// two runs. A run that reopens after another kind is one more too.
+    /// new run at each row change, entering a group and leaving it: a
+    /// label drawn in the node's row, again in a group's row and again in
+    /// the node's row is three runs. A run that reopens after another kind
+    /// is one more too.
     #[must_use]
     pub const fn records(self, kind: KindId, count: u32) -> Self {
         if count == 0 {
@@ -181,5 +182,6 @@ mod tests {
         let quads = RecordReserve::NONE.records(KindId::Line, 5);
         assert_eq!(quads.given_runs(), 0);
         assert_eq!(quads.max(r).given_runs(), 2);
+        assert_eq!(r.max(quads).given_runs(), 2);
     }
 }
