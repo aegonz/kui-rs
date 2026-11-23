@@ -960,8 +960,8 @@ fn pointer_in_a_nested_overlay_is_refused_under_a_plain_root() {
     let flags = |w: &Win, node| w.phases.tree.table.node(node).map(NodeRef::flags);
     assert_eq!(
         flags(&w, deep),
-        Some(NodeFlags::NONE),
-        "a refused change keeps the flags"
+        Some(NodeFlags::OVERLAY),
+        "mounted under an OVERLAY node it is one; a refused change keeps the flags"
     );
     assert_eq!(flags(&w, crosshair), Some(NodeFlags::OVERLAY));
 
@@ -987,59 +987,41 @@ fn a_hit_under_an_overlay_node_in_an_overlay_root_reaches_it() {
     assert_eq!(Win::only(&log, "down"), ["item down 10 10"]);
 }
 
-/// An `OVERLAY` change that would leave a `POINTER` node in a nested
-/// overlay is refused, and the flags stay: a node below a plain root that
-/// gains `OVERLAY` over one, and an overlay root that loses `OVERLAY` over
-/// one at or under a nested `OVERLAY` node. The same changes pass with no
-/// `POINTER` node in reach, inside an overlay root, and for a root whose
-/// `POINTER` nodes are all outside its nested `OVERLAY` nodes.
+/// `OVERLAY` is fixed at mount, so `set_flags` keeps it and no flags change
+/// can nest a `POINTER` node. A node below a plain root asked to gain
+/// `OVERLAY` over one keeps its flags, and so does an overlay root asked to
+/// lose it over one under a nested `OVERLAY` node. Only a `POINTER` change
+/// is checked, as `pointer_in_a_nested_overlay_is_refused_under_a_plain_root`
+/// shows.
 #[test]
-fn an_overlay_change_that_would_nest_a_pointer_node_is_refused() {
+fn an_overlay_change_keeps_the_overlay_fixed_at_mount() {
     let mut w = Win::new();
     let root = w.root();
     let at = [0.0, 0.0, 100.0, 100.0];
-    let refused = Err(NodeError::PointerInNestedOverlay);
-    let flags = |w: &Win, node| w.phases.tree.table.node(node).map(NodeRef::flags);
+    let overlay = |w: &Win, node| {
+        w.phases
+            .tree
+            .table
+            .node(node)
+            .map(|node| node.flags().contains(NodeFlags::OVERLAY))
+    };
     let set = |w: &mut Win, node, to| w.phases.lease().set_flags(node, to);
 
-    // Below a plain root: OVERLAY over a POINTER grandchild.
+    // Below a plain root: OVERLAY asked for over a POINTER grandchild.
     let crosshair = w.add(root, "crosshair", at, PLAIN);
     let group = w.add(crosshair, "group", at, PLAIN);
-    w.add(group, "dot", at, TAKES);
-    assert_eq!(set(&mut w, crosshair, NodeFlags::OVERLAY), refused);
-    assert_eq!(flags(&w, crosshair), Some(NodeFlags::NONE));
-    let empty = w.add(root, "empty", at, PLAIN);
-    w.add(empty, "plain", at, PLAIN);
-    assert_eq!(set(&mut w, empty, NodeFlags::OVERLAY), Ok(NodeFlags::NONE));
+    let dot = w.add(group, "dot", at, TAKES);
+    assert_eq!(set(&mut w, crosshair, NodeFlags::OVERLAY), Ok(NodeFlags::NONE));
+    assert_eq!(overlay(&w, crosshair), Some(false), "OVERLAY is fixed at mount");
+    assert_eq!(overlay(&w, dot), Some(false));
 
-    // An overlay root losing OVERLAY over a POINTER node at, then under, a
+    // An overlay root asked to lose OVERLAY over a POINTER node under a
     // nested OVERLAY node.
-    let popup = w.add_root("popup", OVERLAY);
-    let pointer_overlay = As {
-        flags: NodeFlags::OVERLAY | NodeFlags::POINTER,
-        ..PLAIN
-    };
-    w.add(popup, "pointer overlay", at, pointer_overlay);
-    assert_eq!(set(&mut w, popup, NodeFlags::NONE), refused);
-    assert_eq!(flags(&w, popup), Some(NodeFlags::OVERLAY));
     let menu = w.add_root("menu", OVERLAY);
-    w.add(menu, "item", at, TAKES);
     let band = w.add(menu, "band", at, OVERLAY);
     let inner = w.add(band, "inner", at, PLAIN);
     w.add(inner, "band item", at, TAKES);
-    assert_eq!(set(&mut w, menu, NodeFlags::NONE), refused);
-    assert_eq!(flags(&w, menu), Some(NodeFlags::OVERLAY));
-    // Inside an overlay root a node may gain OVERLAY over a POINTER node.
-    let panel = w.add(menu, "panel", at, PLAIN);
-    w.add(panel, "button", at, TAKES);
-    assert_eq!(set(&mut w, panel, NodeFlags::OVERLAY), Ok(NodeFlags::NONE));
-
-    // A root whose POINTER nodes come after its nested OVERLAY node, outside
-    // it.
-    let sheet = w.add_root("sheet", OVERLAY);
-    let shade = w.add(sheet, "shade", at, OVERLAY);
-    w.add(shade, "label", at, PLAIN);
-    let row = w.add(sheet, "row", at, TAKES);
-    w.add(row, "cell", at, TAKES);
-    assert_eq!(set(&mut w, sheet, NodeFlags::NONE), Ok(NodeFlags::OVERLAY));
+    let old = set(&mut w, menu, NodeFlags::NONE).expect("kept, not refused");
+    assert!(old.contains(NodeFlags::OVERLAY));
+    assert_eq!(overlay(&w, menu), Some(true), "OVERLAY is fixed at mount");
 }

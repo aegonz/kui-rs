@@ -781,7 +781,7 @@ mod tests {
     #[test]
     fn a_window_s_renderer_holds_its_phases() {
         let options = WindowOptions::default();
-        let config = options.config;
+        let config = options.config.clone();
         let renderer = renderer(&options);
         assert!(renderer.max_segments as usize >= config.nodes);
         assert!(renderer.max_rows as usize >= config.rows + config.nodes);
