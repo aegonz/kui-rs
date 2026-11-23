@@ -881,8 +881,8 @@ impl Tree {
         Ok(old)
     }
 
-    /// Replace `node`'s record reserve, and grow its paint segment to the
-    /// new reserve now, off the frame path. Returns the old reserve.
+    /// Replace `node`'s record reserve, and size its paint chunk to the new
+    /// reserve now, in Build, before its Paint. Returns the old reserve.
     fn set_reserve(
         &mut self,
         node: NodeId,

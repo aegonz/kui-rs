@@ -18,8 +18,8 @@
 //! **Cost.** Mount and every read or write of one node's header are O(1),
 //! but for the nested-overlay check: mounting an `OVERLAY` node with
 //! `POINTER` below a root, or setting `POINTER` on one, walks to its root
-//! (O(depth)). `OVERLAY` is fixed at mount, so no flags change walks a
-//! subtree. A child move is O(1) plus clearing the moved subtree's
+//! (O(depth)); every node in an overlay root is an `OVERLAY` node.
+//! `OVERLAY` is fixed at mount, so no flags change walks a subtree. A child move is O(1) plus clearing the moved subtree's
 //! draw-order labels. Unmount is O(the subtree it removes). None of them
 //! allocates once the table has held as many nodes as it holds now: a
 //! reused slot is written in place, and unmount walks the subtree through
@@ -522,7 +522,8 @@ impl NodeTable {
 
     /// Mount a node under `parent` (a root when `None`), at `at` among its
     /// siblings. O(1), or O(depth) for an `OVERLAY` node with `POINTER`
-    /// below a root (the nested-overlay check). It is unlabelled until the
+    /// below a root (the nested-overlay check; every node in an overlay
+    /// root is one). It is unlabelled until the
     /// next [`NodeTable::label_pending`].
     ///
     /// Its fixed flags ([`NodeFlags::AT_MOUNT`]) are set here: a segment
@@ -772,8 +773,9 @@ impl NodeTable {
     /// returns the old ones. Changing a fixed flag is an unmount and a
     /// mount. Refused, with the flags kept, when the change would leave a
     /// `POINTER` node in a nested overlay, as at mount: O(depth) for an
-    /// `OVERLAY` node, O(1) otherwise. The same flags again change nothing
-    /// and check nothing: they were checked when they were set.
+    /// `OVERLAY` node (every node in an overlay root is one), O(1)
+    /// otherwise. The same flags again change nothing and check nothing:
+    /// they were checked when they were set.
     pub fn set_flags(&mut self, id: NodeId, flags: NodeFlags) -> Result<NodeFlags, NodeError> {
         let index = self.index_of(id).ok_or(NodeError::Stale)? as usize;
         let old = self.flags[index];
