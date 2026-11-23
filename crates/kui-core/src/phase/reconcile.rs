@@ -429,7 +429,14 @@ impl Kids<'_> {
         props: P,
         make: impl FnOnce() -> B,
     ) -> Result<NodeId, NodeError> {
-        self.child_with(key, MountSpec::new(NodeKind::new(0)), props, make)
+        let mut named = Named::Kept;
+        self.name(
+            key,
+            || MountSpec::new(NodeKind::new(0)),
+            props,
+            make,
+            &mut named,
+        )
     }
 
     /// [`Self::child`], mounting a new child with `spec`. A child that is
@@ -451,7 +458,7 @@ impl Kids<'_> {
         make: impl FnOnce() -> B,
     ) -> Result<NodeId, NodeError> {
         let mut named = Named::Kept;
-        self.name(key, spec, props, make, &mut named)
+        self.name(key, move || spec, props, make, &mut named)
     }
 
     /// [`Self::child_with`], also saying how the child was named: mounted
@@ -475,26 +482,30 @@ impl Kids<'_> {
         make: impl FnOnce() -> B,
     ) -> Result<(NodeId, Named), NodeError> {
         let mut named = Named::Kept;
-        let node = self.name(key, spec, props, make, &mut named)?;
+        let node = self.name(key, move || spec, props, make, &mut named)?;
         Ok((node, named))
     }
 
-    /// Name a child for [`Self::child_with`] and [`Self::child_named`],
-    /// writing how into `named` (left as it is for an equal child).
+    /// Name a child for [`Self::child`], [`Self::child_with`] and
+    /// [`Self::child_named`], writing how into `named` (left as it is for
+    /// an equal child). The spec is made only on a mount: a kept child, a
+    /// reconcile's usual case, makes none (a [`MountSpec`] is 20 bytes,
+    /// past what a call passes in registers).
     ///
-    /// Always inlined into both, and `named` is an out-parameter, so
-    /// [`Self::child_with`], whose `named` is a local it drops, keeps the
-    /// return types it had before `Named` existed, and measures the same
-    /// on `core/reconcile_10k_equal` (+0.01 %, inside the spread). There, a
-    /// field storing the `Named` cost each child about 2 instructions
-    /// (+1.45 %), and returning it in the `Result` about 3 (+2.2 %; its
-    /// spare values likely carry the `Result`'s tag, so it is never dead).
+    /// Always inlined into all three, and `named` is an out-parameter, so
+    /// [`Self::child`] and [`Self::child_with`], whose `named` is a local
+    /// they drop, keep the return types they had before `Named` existed,
+    /// and measure the same on `core/reconcile_10k_equal` (+0.01 %, inside
+    /// the spread). There, a field storing the `Named` cost each child
+    /// about 2 instructions (+1.45 %), and returning it in the `Result`
+    /// about 3 (+2.2 %; its spare values likely carry the `Result`'s tag,
+    /// so it is never dead).
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn name<B: Body, P: PartialEq + Send + 'static>(
         &mut self,
         key: u64,
-        spec: MountSpec,
+        spec: impl FnOnce() -> MountSpec,
         props: P,
         make: impl FnOnce() -> B,
         named: &mut Named,
@@ -524,7 +535,7 @@ impl Kids<'_> {
             props,
             mask: Cell::new(0),
         };
-        let node = tree.mount(Some(parent), at, spec, Box::new(bound))?;
+        let node = tree.mount(Some(parent), at, spec(), Box::new(bound))?;
         tree.keyed.set(node, key);
         self.prev = Some(node);
         self.nested = false;
