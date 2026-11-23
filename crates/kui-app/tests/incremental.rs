@@ -1,5 +1,5 @@
-//! The incremental oracle: incremental equals fresh, and thirty planted
-//! bugs (on the table, the edges, layout, the `Shared` store
+//! The incremental oracle: incremental equals fresh, and thirty-two
+//! planted bugs (on the table, the edges, layout and text, the `Shared` store
 //! compare, the hit index, the reconcile's rebind and the memos) and the
 //! alternating control are caught by the checks they break; the two edge
 //! bugs also by a behaviour check, with the edge check off, and a memo
@@ -120,6 +120,16 @@ fn passes_and_covers(run: Run, plant: impl FnOnce(&mut Phases)) {
     assert!(
         summary.memo_inputs[0] > 0 && summary.memo_inputs[1] > 0,
         "no memo input whose memos stayed equal, or none that changed one: {summary:?}"
+    );
+    // Text leaves: a new width repainted one at an unchanged size, and a
+    // wrapping label wrapped beside a sidebar at A5's widths.
+    assert!(
+        summary.text_repaints > 0,
+        "no text Paint at an unchanged size: {summary:?}"
+    );
+    assert!(
+        summary.wrapped_beside > 0,
+        "no label wrapped beside a 180 or 189 sidebar: {summary:?}"
     );
     // Deferred runs put fresh comparisons off; a loop that deferred for
     // ever would starve them. At least half of those owed are made.
@@ -369,8 +379,8 @@ fn a_commit_that_never_hits_is_caught() {
 }
 
 /// The long hunt's ops: the slowest planted dry bug shows at about step
-/// 1,250 (about 5,700 ops), under half of this.
-const LONG_HUNT: usize = 12_000;
+/// 4,080 (about 18,300 ops, since the text leaves), under half of this.
+const LONG_HUNT: usize = 40_000;
 
 /// Design §8's example: a dry query under c1, a commit under c2, then a
 /// commit under c1 answered by the spare, its subtree still laid out under
@@ -437,6 +447,20 @@ fn new_constraints_that_list_no_second_round_are_caught() {
 #[test]
 fn new_constraints_that_list_no_second_round_are_caught_by_the_lanes_that_run() {
     hunt_layout(LayoutMutant::NoSecondRound, Check::Lanes);
+}
+
+/// F-211c: a text leaf measured at a new width keeps its size, and its
+/// Paint does not run, though its lines may break otherwise.
+#[test]
+fn text_at_a_new_width_left_unpainted_is_caught_by_the_lanes_that_run() {
+    hunt_layout(LayoutMutant::NoTextRepaint, Check::Lanes);
+}
+
+/// F-211c: Measure's text shaped with no width: the wrapping and cut
+/// leaves take their unbounded size.
+#[test]
+fn text_shaped_with_no_width_is_caught() {
+    hunt_layout(LayoutMutant::TextIgnoresWidth, Check::Layout);
 }
 
 /// A run with `mutant` planted on the live `Shared` writers, `ignore` not

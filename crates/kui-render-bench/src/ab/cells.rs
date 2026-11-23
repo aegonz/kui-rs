@@ -25,6 +25,14 @@
 //!   auto columns of 128 bars. Per frame, one bar's width changes its
 //!   column's: the grid asks each bar its width in dry mode (1,024 dry
 //!   runs) and commits the column's 128 bars; then Build to Props.
+//! - `core/layout_text_1k` and `core/layout_text_resize_1k`: a window of
+//!   1,002 nodes, a `Flex` column of 1,000 labels measured through the
+//!   window's text engine (IBM Plex Sans): a hundred prices, ten wrapping
+//!   notes, and names. Per frame the prices tick a cent (their Measure and
+//!   Paint run, and their shapes are cached), or the viewport widens by a
+//!   device pixel (every label runs, and each note is shaped at the new
+//!   width; 240 frames after 60, as each frame shapes); then Build to
+//!   Props.
 //! - `core/pointer_1k`: a window of 1,000 tiles that take the pointer, in
 //!   rows of 32 under one root, which keeps a hit index over them. Per
 //!   frame, one pointer move into another tile, its dispatch (the hit
@@ -60,9 +68,11 @@
 //! own system calls would be a large share of a per-frame interval.
 
 use std::hint::black_box;
+use std::sync::Arc;
 
 use kui_core::ab::{
     CellStore, CellStoreEqual, GridLoad, HitLoad, LayoutLoad, LayoutStep, ReconcileLoad, RowsLoad,
+    TextLoad, TextStep,
 };
 
 use super::compare::WorkloadRun;
@@ -93,6 +103,12 @@ const LAYOUT: [(&str, LayoutStep); 2] = [
 /// The auto-sized grid's workload.
 const GRID: &str = "core/layout_grid_auto_1k";
 
+/// The text layout workloads: name and step.
+const TEXT: [(&str, TextStep); 2] = [
+    ("core/layout_text_1k", TextStep::Tick),
+    ("core/layout_text_resize_1k", TextStep::Resize),
+];
+
 /// The hit-test workloads.
 const HITS: [&str; 4] = [
     "core/pointer_1k",
@@ -113,7 +129,7 @@ const RECONCILE: [&str; 4] = [
 const SIBLINGS: usize = 10_000;
 
 /// The workloads, in report order.
-pub const NAMES: [&str; 19] = [
+pub const NAMES: [&str; 21] = [
     "core/cell_store",
     "core/cell_store_equal",
     ROWS[0].0,
@@ -125,6 +141,8 @@ pub const NAMES: [&str; 19] = [
     LAYOUT[0].0,
     LAYOUT[1].0,
     GRID,
+    TEXT[0].0,
+    TEXT[1].0,
     HITS[0],
     HITS[1],
     HITS[2],
@@ -152,6 +170,9 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     }
     if name == GRID {
         return grid(name, advisory);
+    }
+    if let Some(&(_, step)) = TEXT.iter().find(|workload| workload.0 == name) {
+        return text(name, advisory, step);
     }
     if HITS.contains(&name) {
         return hits(name, advisory);
@@ -222,6 +243,21 @@ fn layout(name: &str, advisory: bool, step: LayoutStep) -> WorkloadRun {
 fn grid(name: &str, advisory: bool) -> WorkloadRun {
     let mut load = GridLoad::new();
     measure(name, advisory, |k| {
+        black_box(load.frame(k));
+    })
+}
+
+/// A `core/layout_text_*` workload: `step` each frame, with IBM Plex Sans
+/// alone (no host font), so it shapes the same on every machine. The
+/// resize variant measures 240 frames after 60, since each frame shapes
+/// its ten notes.
+fn text(name: &str, advisory: bool, step: TextStep) -> WorkloadRun {
+    let mut load = TextLoad::new(step, Arc::new(kui_text::testing::plex_sans()));
+    let (warmup, frames) = match step {
+        TextStep::Tick => (WARMUP, FRAMES),
+        TextStep::Resize => (60, 240),
+    };
+    measure_for(name, advisory, warmup, frames, |k| {
         black_box(load.frame(k));
     })
 }

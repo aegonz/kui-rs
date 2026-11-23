@@ -126,12 +126,16 @@ struct CacheEntry {
 /// mark it used) hash nothing.
 struct ShapeCache {
     map: LruCache<TextKey, CacheEntry, KeyHashBuilder>,
+    /// Shapes the map dropped, least recently used, to make room
+    /// ([`TextEngine::evictions`]).
+    evictions: u64,
 }
 
 impl ShapeCache {
     fn new(capacity: NonZeroUsize) -> Self {
         Self {
             map: LruCache::with_hasher(capacity, KeyHashBuilder::default()),
+            evictions: 0,
         }
     }
 
@@ -176,13 +180,17 @@ impl ShapeCache {
             }
             _ => key,
         };
-        self.map.put(
-            target,
-            CacheEntry {
-                content: Box::from(content),
-                shaped,
-            },
-        );
+        let entry = CacheEntry {
+            content: Box::from(content),
+            shaped,
+        };
+        // `push` hands back what left: the entry it replaced under
+        // `target`, or the least recently used one, evicted.
+        if let Some((left, _)) = self.map.push(target, entry)
+            && left != target
+        {
+            self.evictions += 1;
+        }
         target
     }
 }
@@ -683,6 +691,14 @@ impl TextEngine {
         self.counters
     }
 
+    /// Shapes the cache evicted to make room for others: a label whose
+    /// shape was evicted shapes again on its next measure or paint, in a
+    /// frame that may change no text (a resize drag's new widths).
+    #[must_use]
+    pub const fn evictions(&self) -> u64 {
+        self.cache.evictions
+    }
+
     /// Font-match scans shapes made after [`Self::prewarm`]: styles no
     /// declaration named, each of which paid a scan inside a shape. The
     /// first is warned about. cosmic-text's match cache clears itself at
@@ -921,6 +937,32 @@ mod tests {
             physical_glyphs(served),
             physical_glyphs(fresh),
             "{what}: glyphs"
+        );
+    }
+
+    /// The cache counts the shapes it drops to make room, and a dropped
+    /// shape is made again.
+    #[test]
+    fn evicted_shapes_are_counted_and_shaped_again() {
+        let mut engine = TextEngine::new(&tuffy());
+        engine.cache = ShapeCache::new(NonZeroUsize::new(2).expect("nonzero"));
+        let style = engine.style(&TextStyle::default());
+        for text in ["one", "two", "three"] {
+            engine.shape(text, style, None, 1.0).expect("a known style");
+        }
+        assert_eq!(engine.evictions(), 1, "\"one\" made room");
+        let made = shapes(&engine);
+        engine
+            .shape("three", style, None, 1.0)
+            .expect("a known style");
+        assert_eq!((shapes(&engine), engine.evictions()), (made, 1), "a hit");
+        engine
+            .shape("one", style, None, 1.0)
+            .expect("a known style");
+        assert_eq!(
+            (shapes(&engine), engine.evictions()),
+            (made + 1, 2),
+            "shaped again, and \"two\" out"
         );
     }
 
