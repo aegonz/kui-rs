@@ -612,7 +612,8 @@ fn a_covered_window_with_a_cell_timer_never_wakes_and_shows_its_last_write() {
 /// Each feed wakes a covered window on its own: an inbox's first push, and
 /// a latest map's first write, a period or more after the last ingest,
 /// each wake one ingest at once, with no frame; the state holds the data
-/// before exposure. Nothing more wakes it.
+/// before exposure. Nothing more wakes it. A timer armed when the window
+/// is exposed leaves nothing stale for the next cover.
 #[test]
 fn a_covered_window_wakes_for_each_feeds_first_write() {
     let mut window = Window::new();
@@ -650,6 +651,66 @@ fn a_covered_window_wakes_for_each_feeds_first_write() {
         "then nothing"
     );
     assert_eq!(window.harness.presents(), presents, "no frame");
+    // Feed data within a period of the last ingest wakes the window once
+    // and arms its timer. Exposed before the timer, the window shows it;
+    // covered again, it ingests once and the next feed data wakes it as
+    // before.
+    let late = Trade { bar: 4, ..trade };
+    window.trades.try_push(late).expect("room");
+    assert_eq!(window.harness.run_until(covered + 12 * S), 1, "at once");
+    let early = Trade { bar: 5, ..trade };
+    window
+        .harness
+        .run_until(covered + 12 * S + COVERED_INGEST_PERIOD / 2);
+    window.trades.try_push(early).expect("room");
+    let at = window.harness.now();
+    assert_eq!(window.harness.run_until(at), 1, "the timer armed");
+    assert!(window.harness.armed().is_some());
+    truth.trade(&late);
+    truth.trade(&early);
+    window
+        .harness
+        .send(WindowEvent::Occluded { occluded: false });
+    assert_eq!(window.harness.steps(16).frames, 1, "the exposure frame");
+    assert_eq!(window.view().seen, truth);
+    let ingests = window.harness.core().ingests();
+    window.cover();
+    assert_eq!(window.harness.core().ingests(), ingests + 1, "the cover's");
+    let again = window.harness.now() + S;
+    window.harness.run_until(again);
+    let next = Trade { bar: 6, ..trade };
+    window.trades.try_push(next).expect("room");
+    assert_eq!(window.harness.run_until(again), 1, "the next feed data");
+    assert_eq!(window.harness.core().ingests(), ingests + 2);
+    truth.trade(&next);
+    assert_eq!(window.charts(), truth, "ingested while covered");
+}
+
+/// A covered window with nothing owed at exposure (no data, no edit)
+/// still gets the one frame that repaints it.
+#[test]
+fn a_covered_window_with_nothing_owed_repaints_on_exposure() {
+    let mut window = Window::new();
+    let builds = window.harness.core().builds();
+    let presents = window.harness.presents();
+    window.cover();
+    let covered = window.harness.now();
+    assert_eq!(
+        window.harness.run_until(covered + 10 * S),
+        0,
+        "woke with nothing"
+    );
+    assert!(
+        !window.harness.core().phases().wants_frame(),
+        "nothing owed"
+    );
+    window
+        .harness
+        .send(WindowEvent::Occluded { occluded: false });
+    let shown = window.harness.steps(16);
+    assert_eq!((shown.builds, shown.frames), (1, 1), "the exposure frame");
+    assert_eq!(window.harness.core().builds(), builds + 1);
+    assert_eq!(window.harness.presents(), presents + 1);
 }
 
 /// A visible window's feeds wake it for no ingest: a burst that fills the

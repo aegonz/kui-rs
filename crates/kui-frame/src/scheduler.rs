@@ -1141,9 +1141,6 @@ impl FrameScheduler {
                 ..CoveredIngest::default()
             };
         }
-        if exposed {
-            self.covered = CoveredIngest::default();
-        }
         self.activity = state;
         if state.occluded {
             // The host stops an occluded window's link (`wants_link`): until
