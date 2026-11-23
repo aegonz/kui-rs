@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
+use crate::composite;
 use crate::kinds::{self, Kinds};
 use crate::upload::{UploadRoute, mapped};
 
@@ -247,6 +248,7 @@ pub struct DeviceShared {
     lost: Arc<AtomicBool>,
     maintain: Mutex<()>,
     pub(crate) kinds: Kinds,
+    pub(crate) composite: composite::Pipelines,
 }
 
 impl std::fmt::Debug for DeviceShared {
@@ -340,6 +342,7 @@ impl DeviceShared {
             .contains(wgpu::Features::TIMESTAMP_QUERY)
             .then(|| queue.get_timestamp_period());
         let kinds = Kinds::new(&device);
+        let composite = composite::Pipelines::new(&device);
         let shared = Self {
             device,
             queue,
@@ -349,6 +352,7 @@ impl DeviceShared {
             lost,
             maintain: Mutex::new(()),
             kinds,
+            composite,
         };
         // Any lazy set-up of the lock happens here, not on a frame.
         drop(shared.maintain(&mut LockWaits::default()));

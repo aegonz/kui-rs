@@ -11,7 +11,7 @@ use naga::{ArraySize, Expression, Literal, Module, ScalarKind, TypeInner, proc::
 
 use crate::bindings;
 use crate::flags::*;
-use crate::wgsl::{PRELUDE_WGSL, RECORDS_WGSL};
+use crate::wgsl::{COMPOSITE_WGSL, PRELUDE_WGSL, RECORDS_WGSL};
 use crate::{
     DashEntry, EffectRec, FrameGlobals, GlyphRec, ImageRec, LineRec, Paint32, PaletteEntry,
     QuadRec, RowResolved, SeriesDrawRec, SlotEntry, SlotFormat, SlotRef, SpriteRec,
@@ -540,4 +540,61 @@ fn bindings_match_rust() {
     numbers.sort_unstable();
     assert_eq!(numbers.to_vec(), (0..=18).collect::<Vec<_>>());
     assert_eq!(bindings::FIRST_TEXTURE, 19, "textures follow the buffers");
+}
+
+#[test]
+fn composite_bindings_match_rust() {
+    use bindings::composite;
+    let module = parse(COMPOSITE_WGSL);
+    let constants: Vec<(String, u32)> = module
+        .constants
+        .iter()
+        .map(|(_, constant)| {
+            let Expression::Literal(Literal::U32(value)) = module.global_expressions[constant.init]
+            else {
+                panic!("WGSL constant {:?} is not a u32 literal", constant.name);
+            };
+            (constant.name.clone().unwrap_or_default(), value)
+        })
+        .collect();
+    assert_eq!(
+        constants,
+        [
+            ("KUI_COMPOSITE_GROUP".to_owned(), composite::GROUP),
+            ("BINDING_COMPOSITE_SOURCE".to_owned(), composite::SOURCE),
+        ]
+    );
+    let mut seen = Vec::new();
+    for (_, global) in module.global_variables.iter() {
+        let name = global.name.as_deref().unwrap_or("<unnamed>");
+        let binding = global.binding.as_ref().expect("every global is bound");
+        assert_eq!(binding.group, composite::GROUP, "{name}");
+        let inner = &module.types[global.ty].inner;
+        match name {
+            "kui_composite_source" => {
+                assert_eq!(binding.binding, composite::SOURCE);
+                assert!(
+                    matches!(
+                        inner,
+                        TypeInner::Image {
+                            dim: naga::ImageDimension::D2,
+                            arrayed: false,
+                            class: naga::ImageClass::Sampled {
+                                kind: ScalarKind::Float,
+                                multi: false
+                            },
+                        }
+                    ),
+                    "{name}: {inner:?}"
+                );
+            }
+            other => panic!("an unchecked composite binding {other}"),
+        }
+        seen.push(name.to_owned());
+    }
+    assert_eq!(
+        seen,
+        ["kui_composite_source"],
+        "the one binding is declared"
+    );
 }

@@ -11,6 +11,7 @@ use kui_render::WindowConfig;
 use crate::harness::SceneEntry;
 
 pub mod board;
+pub mod composite;
 pub mod lines;
 pub mod list;
 pub mod quads;
@@ -42,7 +43,10 @@ pub trait SceneGrid {
 
 /// Every registered scene.
 pub fn all() -> impl Iterator<Item = &'static SceneEntry> {
-    synthetic::SCENES.iter().chain(quads_timed::SCENES)
+    synthetic::SCENES
+        .iter()
+        .chain(quads_timed::SCENES)
+        .chain(composite::SCENES)
 }
 
 /// The scene called `name`.

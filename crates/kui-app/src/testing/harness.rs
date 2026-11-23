@@ -71,7 +71,8 @@ pub struct Step {
     pub frames: u64,
     /// Frames the window built.
     pub builds: u64,
-    /// Builds that showed nothing new, and so presented nothing.
+    /// Builds with no retained pass: nothing new was drawn. One presents
+    /// only for an owed repaint ([`CoreWindow::clean`]).
     pub clean: u64,
     /// The work the builds counted.
     pub visits: Visits,

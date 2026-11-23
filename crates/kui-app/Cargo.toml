@@ -51,4 +51,7 @@ kui-app = { path = ".", features = ["testing"] }
 kui-core = { workspace = true, features = ["mutants"] }
 # The pixel oracle the harness's frames are judged against.
 kui-oracle.workspace = true
+# The renderer's test-only reads: a frame that submits nothing leaves the
+# fence alone.
+kui-render = { workspace = true, features = ["testing"] }
 image.workspace = true

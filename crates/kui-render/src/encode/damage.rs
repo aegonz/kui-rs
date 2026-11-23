@@ -879,7 +879,7 @@ impl Encoder {
                     if at == 0 {
                         pass.bind(&kinds.fill, group);
                     }
-                    pass.fill();
+                    pass.triangle();
                     recorded.draws += 1;
                 }
                 bound = Some(super::FILL_KEY);
