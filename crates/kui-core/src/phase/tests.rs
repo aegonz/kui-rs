@@ -1549,3 +1549,88 @@ fn turning_semantics_on_asks_for_a_frame_and_off_again_owes_nothing() {
     w.frame();
     assert_eq!(w.runs(gap)[SEMANTICS as usize], 1, "once");
 }
+
+/// A root that paints nothing.
+struct Bare;
+
+impl Body for Bare {}
+
+/// A leaf that fills one rect.
+struct Fill;
+
+impl Body for Fill {
+    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        cx.fill_rect([0.0, 0.0, 1.0, 1.0], kui_records::Paint::slot(1));
+    }
+}
+
+/// A published segment given several keys in one frame sends one key
+/// edit, with its last key, and the stats count one: a placement and then
+/// a respread's key give one order edit; two respreads' keys one rekey.
+/// (Overlapping respreads relabel a node once per run that covers it.)
+#[test]
+fn a_segment_relabelled_twice_in_a_frame_sends_one_key_edit() {
+    use crate::node::{LabelChange, RecordReserve};
+    use kui_records::{FrameDelta, KindId, OrderEdit, SegmentId};
+
+    let mut phases = Phases::new(config(), || {}, Bare);
+    phases.set_viewport(100, 100, 2.0);
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity {
+        arena_bytes: 64 << 10,
+        segments: 64,
+        runs: 64,
+        edits: 64,
+        ids: 256,
+    });
+    phases.frame(true, &mut delta);
+    let spec = || {
+        MountSpec {
+            reserve: RecordReserve::NONE.records(KindId::Quad, 4),
+            ..MountSpec::new(NodeKind::new(1))
+        }
+        .segment(SegmentSpec::default())
+    };
+    let root = phases.root();
+    let (a, b) = {
+        let mut lease = phases.lease();
+        let a = lease.mount(Some(root), At::End, spec(), Fill).unwrap();
+        let b = lease.mount(Some(root), At::End, spec(), Fill).unwrap();
+        (a, b)
+    };
+    delta.reset();
+    phases.frame(false, &mut delta);
+    assert_eq!(delta.segments().len(), 2, "both published");
+    let before = phases.paint_stats();
+    let painter = &mut phases.tree.paint;
+    painter.relabel(a, 100, LabelChange::Placed);
+    painter.relabel(a, 101, LabelChange::Kept);
+    painter.relabel(b, 200, LabelChange::Kept);
+    painter.relabel(b, 201, LabelChange::Kept);
+    assert_eq!(painter.keyed(), 2, "each segment is listed once");
+    assert!(phases.wants_frame(), "the key edits wait for publish");
+    delta.reset();
+    phases.frame(false, &mut delta);
+    let seg = |id: NodeId| SegmentId::new(id.index(), id.generation()).unwrap();
+    assert_eq!(
+        delta.order_edits(),
+        [OrderEdit {
+            id: seg(a),
+            key: 101
+        }]
+    );
+    assert_eq!(
+        delta.rekeys(),
+        [OrderEdit {
+            id: seg(b),
+            key: 201
+        }]
+    );
+    let stats = phases.paint_stats();
+    assert_eq!(
+        (
+            stats.order_edits - before.order_edits,
+            stats.rekeys - before.rekeys
+        ),
+        (1, 1)
+    );
+}
