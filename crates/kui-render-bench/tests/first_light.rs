@@ -606,6 +606,13 @@ fn the_load_window_runs_a_bar_change_every_refresh_on_its_own_display() {
         "out/dir",
         "--first-frame",
         "animation-off",
+        "--pace-fixed-e-us",
+        "900",
+        "--pace-judge-rank",
+        "6",
+        "--trailing-pass",
+        "--gpu-end",
+        "sentinel",
     ])
     .unwrap();
     let load = args.load().expect("a load window");
@@ -624,6 +631,37 @@ fn the_load_window_runs_a_bar_change_every_refresh_on_its_own_display() {
     assert_eq!(
         load.reach_ms, 0.0,
         "the product's pacer, whatever the arm's"
+    );
+    // The product's plan, judge rank, GPU end and passes: the load is the
+    // same work whatever the measured window's arms.
+    assert_eq!(
+        (load.pace_plan, load.pace_fixed_e_us, load.pace_judge_rank),
+        (PacePlanArm::GpuEnd, None, None)
+    );
+    assert_eq!(
+        (load.trailing_pass, load.gpu_end),
+        (false, GpuEndArm::FrameEnd)
+    );
+    let call = parse(&[
+        "--display",
+        "2",
+        "--load-display",
+        "3",
+        "--pace-plan",
+        "call",
+        "--pace-fixed-m-us",
+        "1100",
+    ])
+    .unwrap()
+    .load()
+    .expect("a load window");
+    assert_eq!(
+        (
+            call.pace_plan,
+            call.pace_fixed_m_us,
+            call.pace_fixed_lead_ns()
+        ),
+        (PacePlanArm::GpuEnd, None, None)
     );
     // The run's length and the rest are the measured run's.
     assert_eq!(load.duration(), args.duration());
