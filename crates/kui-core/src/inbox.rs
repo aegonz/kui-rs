@@ -108,6 +108,9 @@ impl<T> Merge<T> for Never {
     }
 }
 
+// The default merge compiles its push's offer out.
+const _: () = assert!(!<Never as Merge<()>>::FOLDS);
+
 /// Merge through a fn: `Tail(fold)` folds as [`Merge::fold`] says, through
 /// one indirect call a push.
 pub struct Tail<T>(pub fn(tail: &mut T, new: &mut T) -> bool);
