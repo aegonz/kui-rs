@@ -5,7 +5,7 @@ use kui_records::DeltaCapacity;
 use super::lane::Lane;
 use super::*;
 use crate::cells::{Latest, LatestTx, Local};
-use crate::inbox::{Closed, InboxTx, Merge};
+use crate::inbox::{Closed, InboxTx, Never};
 use crate::latest_map::LatestMap;
 
 crate::state! {
@@ -489,7 +489,7 @@ fn a_cell_count_off_the_word_size_keeps_cells_and_locals_apart() {
             .all(|(cell, _)| cell.id().index() != local as usize)
     );
     assert!(local as usize >= changes.capacity());
-    let (inbox, _tx) = Inbox::<u64>::new(&changes, 8, Merge::Never);
+    let (inbox, _tx) = Inbox::<u64>::new(&changes, 8, Never);
     phases.lease().own_inbox(inbox, st, |_, _, _| {});
 }
 
@@ -499,8 +499,8 @@ fn a_cell_count_off_the_word_size_keeps_cells_and_locals_apart() {
 fn an_inbox_class_gathers_its_ingests_and_a_repeated_mark() {
     let mut w = Window::new(config(), 2, 0);
     let st = w.st;
-    let (a, a_tx) = Inbox::new(w.phases.changes(), 8, Merge::Never);
-    let (b, b_tx) = Inbox::new(w.phases.changes(), 8, Merge::Never);
+    let (a, a_tx) = Inbox::new(w.phases.changes(), 8, Never);
+    let (b, b_tx) = Inbox::new(w.phases.changes(), 8, Never);
     let mut lease = w.phases.lease();
     lease.own_inbox(
         a,
@@ -549,7 +549,7 @@ fn a_burst_on_one_local_walks_its_readers_once() {
         0,
     );
     let st = w.st;
-    let (inbox, tx) = Inbox::new(w.phases.changes(), 256, Merge::Never);
+    let (inbox, tx) = Inbox::new(w.phases.changes(), 256, Never);
     w.phases
         .lease()
         .own_inbox(inbox, st, |cells, marks, event: &mut (usize, u64)| {
@@ -589,7 +589,7 @@ fn a_starved_inbox_keeps_its_class() {
     let st = w.st;
     let mut txs = Vec::new();
     for k in 0..2 {
-        let (inbox, tx) = Inbox::new(w.phases.changes(), 8, Merge::Never);
+        let (inbox, tx) = Inbox::new(w.phases.changes(), 8, Never);
         let apply: fn(&mut Cells, &mut Marks, &mut u64) = if k == 0 {
             |cells, marks, event| {
                 cells.locals[0].set(marks, *event);
@@ -696,7 +696,7 @@ fn an_owned_inbox_is_ingested_within_the_budget() {
         0,
     );
     let st = w.st;
-    let (inbox, tx) = Inbox::new(w.phases.changes(), 8, Merge::Never);
+    let (inbox, tx) = Inbox::new(w.phases.changes(), 8, Never);
     w.phases
         .lease()
         .own_inbox(inbox, st, |cells, marks, event: &mut u64| {
@@ -742,7 +742,7 @@ fn an_owned_latest_map_is_ingested_within_the_budget() {
         .own_latest_map(map, st, |cells, marks, key, value| {
             cells.locals[usize::from(key)].set(marks, value);
         });
-    let (inbox, inbox_tx) = Inbox::new(w.phases.changes(), 8, Merge::Never);
+    let (inbox, inbox_tx) = Inbox::new(w.phases.changes(), 8, Never);
     w.phases
         .lease()
         .own_inbox(inbox, st, |cells, marks, event: &mut u64| {
@@ -813,7 +813,7 @@ fn a_covered_ingest_drains_every_inbox_and_map_whole_and_runs_no_lane() {
         .own_latest_map(map, st, |cells, marks, key, value| {
             cells.locals[usize::from(key)].set(marks, value);
         });
-    let (inbox, inbox_tx) = Inbox::new(w.phases.changes(), 64, Merge::Never);
+    let (inbox, inbox_tx) = Inbox::new(w.phases.changes(), 64, Never);
     w.phases
         .lease()
         .own_inbox(inbox, st, |cells, marks, event: &mut u64| {
@@ -949,8 +949,8 @@ fn removing_a_state_closes_its_inboxes_and_frees_their_ids() {
     let mut w = Window::new(config(), 1, 0);
     let st = w.st;
     let changes = w.phases.changes().clone();
-    let (kept, kept_tx) = Inbox::new(&changes, 8, Merge::Never);
-    let (owned, owned_tx) = Inbox::new(&changes, 8, Merge::Never);
+    let (kept, kept_tx) = Inbox::new(&changes, 8, Never);
+    let (owned, owned_tx) = Inbox::new(&changes, 8, Never);
     let freed = owned.id();
     let mut lease = w.phases.lease();
     let gone = lease.insert_state(|cx| Cells {
@@ -979,7 +979,7 @@ fn removing_a_state_closes_its_inboxes_and_frees_their_ids() {
     assert_eq!(w.body(cell_reader).saw(PAINT), [5]);
     assert_eq!(w.body(reader).saw(PAINT), [7]);
     // A new inbox takes the empty slot.
-    let (again, again_tx) = Inbox::new(&changes, 8, Merge::Never);
+    let (again, again_tx) = Inbox::new(&changes, 8, Never);
     w.phases.lease().own_inbox(again, st, set_event);
     again_tx.push((0, 9)).unwrap();
     w.frame();
@@ -1009,7 +1009,7 @@ impl Drop for Feeder {
 #[test]
 fn a_removed_states_inboxes_close_before_it_drops() {
     let mut w = Window::new(config(), 0, 0);
-    let (inbox, tx) = Inbox::new(w.phases.changes(), 8, Merge::Never);
+    let (inbox, tx) = Inbox::new(w.phases.changes(), 8, Never);
     let pushed = std::sync::Arc::default();
     let mut lease = w.phases.lease();
     let feeder = lease.insert_state(|_| Feeder {
@@ -1026,7 +1026,7 @@ fn a_removed_states_inboxes_close_before_it_drops() {
 #[should_panic(expected = "which was removed")]
 fn an_inbox_for_a_removed_state_is_refused() {
     let mut w = Window::new(config(), 0, 0);
-    let (inbox, _tx) = Inbox::<u64>::new(w.phases.changes(), 8, Merge::Never);
+    let (inbox, _tx) = Inbox::<u64>::new(w.phases.changes(), 8, Never);
     let mut lease = w.phases.lease();
     let gone = lease.insert_state(|_| ());
     assert!(lease.remove_state(gone));
@@ -1075,7 +1075,7 @@ fn inboxes_the_budget_cannot_all_serve_take_turns() {
     let changes = w.phases.changes().clone();
     let txs: Vec<InboxTx<(usize, u64)>> = (0..3)
         .map(|_| {
-            let (inbox, tx) = Inbox::new(&changes, 8, Merge::Never);
+            let (inbox, tx) = Inbox::new(&changes, 8, Never);
             w.phases.lease().own_inbox(inbox, st, set_event);
             tx
         })
