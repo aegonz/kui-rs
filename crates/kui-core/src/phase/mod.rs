@@ -138,7 +138,7 @@ pub use state::__state;
 pub use state::{State, StateCx, StateId, Tracked, Untracked};
 pub use text::{TextConfig, TextSize};
 
-use crate::cells::{CellId, Changes, Rows};
+use crate::cells::{CellId, Changes, Feed, Rows};
 use crate::inbox::{Budget, Inbox};
 use crate::input::{CursorIcon, Event, Handled};
 use crate::latest_map::{DenseKey, LatestMap};
@@ -1113,23 +1113,24 @@ impl Phases {
     ///
     /// If `config.cells` is 0 or past `u32::MAX`.
     pub fn new(config: Config, wake: impl Fn() + Send + Sync + 'static, root: impl Body) -> Self {
-        Self::with_urgent(config, wake, || {}, root)
+        Self::with_feed(config, wake, |_| {}, root)
     }
 
-    /// [`Self::new`], with the window's `urgent` waker, which an inbox
-    /// filling up calls ([`Changes::with_urgent`]): a covered window then
-    /// ingests at once ([`Self::ingest`]).
+    /// [`Self::new`], with the window's `feed` waker, which its inboxes
+    /// and latest maps call when data waits and when an inbox fills up
+    /// ([`Changes::with_feed`]): a covered window ingests on it
+    /// ([`Self::ingest`]).
     ///
     /// # Panics
     ///
     /// If `config.cells` is 0 or past `u32::MAX`.
-    pub fn with_urgent(
+    pub fn with_feed(
         config: Config,
         wake: impl Fn() + Send + Sync + 'static,
-        urgent: impl Fn() + Send + Sync + 'static,
+        feed: impl Fn(Feed) + Send + Sync + 'static,
         root: impl Body,
     ) -> Self {
-        let changes = Changes::with_urgent(config.cells, "Config::cells", wake, urgent);
+        let changes = Changes::with_feed(config.cells, "Config::cells", wake, feed);
         // The set rounds its capacity up: cell ids run to it, and the
         // locals' ids start past it.
         let capacity = changes.capacity();
@@ -1637,9 +1638,9 @@ impl Phases {
             }
         }
         if all {
-            // Every slot, a reported one or not: the push that filled an
-            // inbox to half may call the urgent waker before the first
-            // push's mark lands.
+            // Every slot, a reported one or not: a covered window's marks
+            // wake nothing, and the push that filled an inbox to half may
+            // call the feed waker before the first push's mark lands.
             inboxes.due.clear();
             inboxes.due.extend(0..inboxes.owned.len() as u32);
         } else {

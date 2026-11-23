@@ -281,7 +281,7 @@ where
 
     /// The next wake of the window's parked thread by `at`, on a clock with
     /// no refresh ticks (a covered window's link is stopped): at once when
-    /// a wake bit is pending (a producer's mark, an inbox filling up, a
+    /// a wake bit is pending (a feed's data, an inbox filling up, a
     /// sent event), else when the armed deadline comes due by `at` (the
     /// clock moves to it and the link thread fires it). The loop iterates
     /// until it parks. Returns the reasons pending at the wake, or `None`,

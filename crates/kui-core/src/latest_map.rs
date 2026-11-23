@@ -12,8 +12,9 @@
 //! - **Latest wins.** A write overwrites its key's value; a key written
 //!   twice between drains is applied once, with the second value.
 //! - **One wake per burst,** as the inbox: the first write after a drain
-//!   sets the map's bit in the window's [`Changes`]; later writes touch no
-//!   atomic.
+//!   sets the map's bit in the window's [`Changes`] and, past the lock,
+//!   calls its feed waker with [`Feed::Waiting`] (a covered window ingests
+//!   on it, at most at 4 Hz); later writes touch no atomic.
 //! - **Dirty keys only, swapped whole.** The writers fill one half (a
 //!   value per key, the dirty bits and the list of dirty keys in
 //!   first-write order) and the UI thread holds the other, as the inbox's
@@ -41,7 +42,7 @@
 use std::marker::PhantomData;
 
 use crate::cells::sync::{Arc, Mutex, MutexGuard};
-use crate::cells::{CellId, Changes, Mark};
+use crate::cells::{CellId, Changes, Feed, Mark};
 use crate::inbox::{Budget, Closed, Drained};
 
 /// A dense key: an index below the map's key count.
@@ -338,12 +339,14 @@ impl<K: DenseKey, V: Copy + Send> LatestMapTx<K, V> {
         index
     }
 
-    /// Past the lock, the first write since a drain marks the map's bit.
+    /// Past the lock, the first write since a drain marks the map's bit
+    /// and tells the feed waker that data waits.
     fn marked(&self, first: bool) {
         if first {
             // Past the lock, the UI end may have closed the map and freed
             // the id: a spurious change at most.
             self.shared.changes.mark(self.shared.id);
+            self.shared.changes.feed(Feed::Waiting);
         }
     }
 }
@@ -400,6 +403,29 @@ mod tests {
         let mut seen = Vec::new();
         let drained = map.drain(budget, |key, value| seen.push((key, value)));
         (seen, drained)
+    }
+
+    /// The feed waker hears `Waiting` once a drain: from the first write
+    /// (a `set` or a `set_all`) since the last.
+    #[test]
+    fn the_first_write_since_a_drain_tells_the_feed_waker() {
+        let fed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&fed);
+        let changes = Changes::with_feed(
+            8,
+            "a test's cells",
+            || {},
+            move |feed| log.lock().unwrap().push(feed),
+        );
+        let calls = || std::mem::take(&mut *fed.lock().unwrap());
+        let (mut map, tx) = LatestMap::<u32, u64>::new(&changes, 100, 0);
+        tx.set(3, 1).unwrap();
+        tx.set(4, 1).unwrap();
+        assert_eq!(calls(), [Feed::Waiting]);
+        drain_all(&mut map, Budget::UNLIMITED);
+        tx.set_all(&[(5, 1), (6, 1)]).unwrap();
+        tx.set(3, 2).unwrap();
+        assert_eq!(calls(), [Feed::Waiting], "the next drain's");
     }
 
     /// A burst wakes once: the first write after a drain marks the map's

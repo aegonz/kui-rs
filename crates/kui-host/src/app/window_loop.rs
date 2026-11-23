@@ -22,9 +22,10 @@
 //!    for, or go idle; start or stop the link as the scheduler wants. A
 //!    covered window produces nothing: when the scheduler asks, the core
 //!    ingests what its producers sent ([`UiCore::ingest`]) with no frame,
-//!    at once after an inbox filled up ([`WakeReason::INGEST`]) and else
-//!    at most at 4 Hz while data comes, and its first frame after
-//!    exposure shows it;
+//!    once at the cover, at once after an inbox filled up
+//!    ([`WakeReason::INGEST`]) and else at most at 4 Hz while a feed has
+//!    data ([`WakeReason::FEED`]), and its first frame after exposure
+//!    shows it;
 //! 8. after a frame or an ingest, iterate again at once
 //!    ([`Iteration::Again`]); else park on the wake slot.
 //!
@@ -340,7 +341,8 @@ pub const MAX_EVENTS_PER_FRAME: usize = 64;
 pub enum Iteration {
     /// Nothing is due: park on the wake slot.
     Park,
-    /// A frame was produced: iterate again at once, without parking.
+    /// A frame was produced, or a covered window ingested: iterate again
+    /// at once, without parking.
     Again,
     /// The window closed or the host shut the loop down.
     End,
@@ -850,6 +852,9 @@ where
         let lanes = reasons.lanes();
         if !lanes.is_empty() {
             self.scheduler.observe(SchedulerEvent::Demand(lanes));
+        }
+        if reasons.contains(WakeReason::FEED) {
+            self.scheduler.observe(SchedulerEvent::FeedWaiting);
         }
         if reasons.contains(WakeReason::INGEST) {
             self.scheduler.observe(SchedulerEvent::InboxFilling);
@@ -2338,53 +2343,89 @@ mod tests {
         assert_eq!(rig.window_loop.presenter.calls[1], Some(at(pace.call_ns)));
     }
 
-    /// A covered window (ADR-054 D7): a producer's mark (a Paint request)
-    /// runs the core's ingest with no frame, the first at once; the next
-    /// waits for the 4 Hz timer the loop arms, unless an inbox fills up
-    /// (`INGEST`), which ingests at once; with nothing more it arms
-    /// nothing. The link stays stopped. Exposure presents one frame.
+    /// A covered window (ADR-054 D7), paced or not: covering runs the
+    /// core's ingest once, at once, with no frame. A Paint request (a
+    /// cell's mark) or a redraw request is no feed data: it runs nothing
+    /// and arms nothing. A feed's data (`FEED`) a period after the last
+    /// ingest runs one at once; the next waits for the 4 Hz timer the loop
+    /// arms, unless an inbox fills up (`INGEST`), which ingests at once;
+    /// with nothing more it arms nothing. The link stays stopped. Exposure
+    /// presents one frame.
     #[test]
     fn a_covered_window_ingests_with_no_frame_until_it_is_exposed() {
-        let mut rig = Rig::new(false);
-        rig.settle();
-        rig.events
-            .send(WindowEvent::Occluded { occluded: true })
-            .expect("queued");
-        rig.settle();
-        let presented = rig.presented().len();
-        let ingests = rig.window_loop.core().ingests();
-        rig.clock.advance(Duration::from_millis(300));
-        rig.wake.signal(WakeReason::PAINT);
-        rig.settle();
-        assert_eq!(rig.window_loop.core().ingests(), ingests + 1, "at once");
-        assert_eq!(rig.link.lock().armed, None, "nothing more to wait for");
-        rig.clock.advance(Duration::from_millis(10));
-        rig.wake.signal(WakeReason::PAINT);
-        rig.settle();
-        let due = rig.link.lock().armed.expect("the 4 Hz timer");
-        assert_eq!(
-            due,
-            rig.clock.now() - Duration::from_millis(10) + COVERED_INGEST_PERIOD
-        );
-        assert_eq!(rig.window_loop.core().ingests(), ingests + 1);
-        rig.wake.signal(WakeReason::INGEST);
-        rig.settle();
-        assert_eq!(rig.window_loop.core().ingests(), ingests + 2, "filling up");
-        assert_eq!(rig.link.lock().armed, None, "its timer went with it");
-        rig.wake.signal(WakeReason::PAINT);
-        rig.settle();
-        rig.fire_armed();
-        rig.settle();
-        assert_eq!(rig.window_loop.core().ingests(), ingests + 3, "the timer");
-        assert_eq!(rig.link.lock().armed, None);
-        assert!(!rig.link.lock().running, "no link while covered");
-        assert_eq!(rig.presented().len(), presented, "no frame while covered");
-        assert_eq!(rig.window_loop.core().built(), 1, "nor a build");
-        rig.events
-            .send(WindowEvent::Occluded { occluded: false })
-            .expect("queued");
-        rig.settle();
-        assert_eq!(rig.presented().len(), presented + 1, "one frame");
+        for paced in [false, true] {
+            let mut rig = if paced {
+                Rig::paced(DELL)
+            } else {
+                Rig::new(false)
+            };
+            rig.settle();
+            // The first frame's timed read; then the link stops through
+            // idle.
+            for _ in 0..4 {
+                if rig.link.lock().armed.is_none() {
+                    break;
+                }
+                rig.fire_armed();
+                rig.settle();
+            }
+            assert_eq!(rig.link.lock().armed, None, "paced {paced}");
+            let ingests = rig.window_loop.core().ingests();
+            let ingested = |rig: &Rig| rig.window_loop.core().ingests() - ingests;
+            rig.events
+                .send(WindowEvent::Occluded { occluded: true })
+                .expect("queued");
+            rig.settle();
+            assert_eq!(ingested(&rig), 1, "the cover's, at once");
+            assert_eq!(rig.link.lock().armed, None);
+            let presented = rig.presented().len();
+            rig.wake.signal(WakeReason::PAINT);
+            rig.events
+                .send(WindowEvent::RedrawRequested)
+                .expect("queued");
+            rig.settle();
+            assert_eq!(ingested(&rig), 1, "no feed data, no ingest");
+            assert_eq!(rig.link.lock().armed, None, "nor a timer");
+            rig.clock.advance(Duration::from_millis(300));
+            rig.wake.signal(WakeReason::FEED);
+            rig.settle();
+            assert_eq!(ingested(&rig), 2, "at once");
+            assert_eq!(rig.link.lock().armed, None, "nothing more to wait for");
+            rig.clock.advance(Duration::from_millis(10));
+            rig.wake.signal(WakeReason::FEED);
+            rig.settle();
+            let due = rig.link.lock().armed.expect("the 4 Hz timer");
+            assert_eq!(
+                due,
+                rig.clock.now() - Duration::from_millis(10) + COVERED_INGEST_PERIOD
+            );
+            assert_eq!(ingested(&rig), 2);
+            rig.wake.signal(WakeReason::INGEST);
+            rig.settle();
+            assert_eq!(ingested(&rig), 3, "filling up");
+            assert_eq!(rig.link.lock().armed, None, "its timer went with it");
+            rig.wake.signal(WakeReason::FEED);
+            rig.settle();
+            rig.fire_armed();
+            rig.settle();
+            assert_eq!(ingested(&rig), 4, "the timer");
+            assert_eq!(rig.link.lock().armed, None);
+            assert!(!rig.link.lock().running, "no link while covered");
+            assert_eq!(rig.presented().len(), presented, "no frame while covered");
+            assert_eq!(rig.window_loop.core().built(), 1, "nor a build");
+            rig.events
+                .send(WindowEvent::Occluded { occluded: false })
+                .expect("queued");
+            rig.settle();
+            for _ in 0..4 {
+                if rig.presented().len() > presented || rig.link.lock().armed.is_none() {
+                    break;
+                }
+                rig.fire_armed();
+                rig.settle();
+            }
+            assert_eq!(rig.presented().len(), presented + 1, "one frame");
+        }
     }
 
     /// A covered window builds nothing until it is reported visible; the

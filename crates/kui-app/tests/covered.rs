@@ -299,22 +299,24 @@ struct Steps {
     half: u64,
     /// The 4 Hz timer (its deadline).
     timer: u64,
-    /// A mark a period or more after the last step: at once.
+    /// A feed's data a period or more after the last step: at once.
     demand: u64,
-    /// Wakes that ingested nothing (a mark that armed the timer).
+    /// Wakes that ingested nothing (a feed's data that armed the timer).
     arming: u64,
     /// Each step's clock sample and whether an inbox filling up woke it.
     at: Vec<(Instant, bool)>,
 }
 
 /// Wake the window's thread for everything due by `at`, counting its
-/// ingest steps.
-fn drive(harness: &mut Harness, at: Instant, steps: &mut Steps) {
+/// ingest steps. Returns the wakes.
+fn drive(harness: &mut Harness, at: Instant, steps: &mut Steps) -> u32 {
+    let mut wakes = 0;
     loop {
         let before = harness.core().ingests();
         let Some(reasons) = harness.wake_once(at) else {
-            return;
+            return wakes;
         };
+        wakes += 1;
         let ran = harness.core().ingests() - before;
         if ran == 0 {
             steps.arming += 1;
@@ -337,8 +339,10 @@ fn drive(harness: &mut Harness, at: Instant, steps: &mut Steps) {
 /// would wait in its backlog, as a blocking push would). The window
 /// ingests at half capacity and on its timer, never twice within a period
 /// but at half capacity, and builds, publishes and presents nothing, its
-/// link stopped. Exposure makes exactly one frame, which presents, and
-/// whose Paint reads the state a fresh drain of every event makes.
+/// link stopped. Its two feeds arm the timer with one wake a step, not
+/// one each. When the feed stops, at most one wake follows its last
+/// push's. Exposure makes exactly one frame, which presents, and whose
+/// Paint reads the state a fresh drain of every event makes.
 #[test]
 fn a_covered_window_ingests_its_feed_and_shows_it_in_one_frame_on_exposure() {
     let mut window = Window::new();
@@ -388,14 +392,19 @@ fn a_covered_window_ingests_its_feed_and_shows_it_in_one_frame_on_exposure() {
             }
         }
     }
+    // The feed stops: its last push's wake, then at most the one that
+    // ingests it.
+    let last = covered + script.last().expect("a script").0;
+    drive(&mut window.harness, last, &mut steps);
     let exposure = covered + 60 * S;
-    drive(&mut window.harness, exposure, &mut steps);
+    let tail = drive(&mut window.harness, exposure, &mut steps);
+    assert!(tail <= 1, "{tail} wakes after the feed stopped");
     while let Some(trade) = backlog.pop_front() {
         window.trades.try_push(trade).expect("drained by now");
     }
     println!(
         "{pushed} trades and {} snapshots in 60 s covered: ingest steps {} at half capacity, \
-         {} on the timer, {} at once on a mark, {} wakes that armed the timer; {refused} \
+         {} on the timer, {} at once on feed data, {} wakes that armed the timer; {refused} \
          refused pushes; {} events and keys ingested",
         script.len() as u64 - pushed,
         steps.half,
@@ -407,6 +416,12 @@ fn a_covered_window_ingests_its_feed_and_shows_it_in_one_frame_on_exposure() {
     assert_eq!(refused, 0, "the feed waited on a full inbox");
     assert!(steps.half > 0, "no ingest at half capacity");
     assert!(steps.timer > 0, "no ingest on the timer");
+    let ingested = steps.half + steps.timer + steps.demand;
+    assert!(
+        steps.arming <= ingested + 1,
+        "{} wakes armed the timer for {ingested} ingest steps",
+        steps.arming
+    );
     let timed = steps.timer + steps.demand;
     assert!(
         timed <= 4 * 60 + 1,
@@ -465,7 +480,9 @@ fn a_covered_window_with_widget_timers_and_no_feed_never_wakes() {
     window.harness.steps(16);
     let builds = window.harness.core().builds();
     let presents = window.harness.presents();
+    let ingests = window.harness.core().ingests();
     window.cover();
+    assert_eq!(window.harness.core().ingests(), ingests + 1, "the cover's");
     let press = window.harness.now() + S;
     assert_eq!(window.harness.run_until(press), 0, "woke with nothing");
     window.harness.pointer_button(true, 10.0, 10.0);
@@ -477,6 +494,11 @@ fn a_covered_window_with_widget_timers_and_no_feed_never_wakes() {
         window.harness.run_until(press),
         1,
         "the press and the edit, at once"
+    );
+    assert_eq!(
+        window.harness.core().ingests(),
+        ingests + 1,
+        "an edit is no feed data"
     );
     let phases = window.harness.core().phases();
     assert_eq!(
@@ -490,13 +512,12 @@ fn a_covered_window_with_widget_timers_and_no_feed_never_wakes() {
         None,
         "a deadline armed while covered"
     );
-    let ingests = window.harness.core().ingests();
     assert_eq!(
         window.harness.run_until(press + 10 * S),
         0,
         "woke with no data"
     );
-    assert_eq!(window.harness.core().ingests(), ingests);
+    assert_eq!(window.harness.core().ingests(), ingests + 1);
     assert_eq!(window.harness.core().builds(), builds);
     assert_eq!(window.harness.presents(), presents);
     assert!(!window.harness.link_running());
@@ -530,14 +551,13 @@ impl Body for Clock {
     }
 }
 
-/// An off-thread cell write is data, so it wakes a covered window, which
-/// ingests it (marks its readers) with no frame: once per write while the
-/// writes come a period or more apart (a clock once a second: 10 wakes in
-/// 10 s), and at most one ingest per period, each after one wake that
-/// armed its timer, when they come faster (100 writes a second: 2 wakes a
-/// period, 8 a second). Exposure shows the last write in one frame.
+/// A cell written off-thread by a widget's own timer is no feed: its value
+/// is in the cell already, so it waits for the exposure frame, and a
+/// covered window neither wakes nor ingests for it, whether it is written
+/// once a second (10 s) or a hundred times (2 s). Exposure shows the last
+/// write in one frame.
 #[test]
-fn a_covered_window_with_a_cell_timer_wakes_once_per_write_at_most_at_4_hz() {
+fn a_covered_window_with_a_cell_timer_never_wakes_and_shows_its_last_write() {
     let mut harness = Harness::new(Env::PANEL, ());
     let (time, mut timer) = harness.latest(0_u64);
     let root = harness.root();
@@ -565,25 +585,16 @@ fn a_covered_window_with_a_cell_timer_wakes_once_per_write_at_most_at_4_hz() {
         assert!(timer.store(u64::from(second)));
         wakes += harness.run_until(at);
     }
-    assert_eq!(wakes, 10, "one wake a write");
-    assert_eq!(harness.core().ingests(), ingests + 10, "one ingest a write");
     let fast = covered + 10 * S;
-    let ingests = harness.core().ingests();
-    let mut wakes = 0;
     for write in 1..=200_u32 {
         let at = fast + write * 10 * MS;
         wakes += harness.run_until(at);
         assert!(timer.store(u64::from(write) + 10));
         wakes += harness.run_until(at);
     }
-    wakes += harness.run_until(fast + 2 * S + COVERED_INGEST_PERIOD);
-    let steps = harness.core().ingests() - ingests;
-    println!("200 writes in 2 s covered: {wakes} wakes, {steps} ingest steps");
-    assert!(steps <= 2 * 4 + 1, "{steps} ingest steps in 2 s: past 4 Hz");
-    assert!(
-        u64::from(wakes) <= 2 * steps + 1,
-        "{wakes} wakes for {steps} ingest steps"
-    );
+    wakes += harness.run_until(fast + 3 * S);
+    assert_eq!(wakes, 0, "woke for a cell's write");
+    assert_eq!(harness.core().ingests(), ingests, "ingested a cell's write");
     assert_eq!(harness.core().builds(), builds, "built while covered");
     assert_eq!(harness.presents(), presents, "presented while covered");
     assert!(!harness.link_running(), "the link ran while covered");
@@ -596,4 +607,79 @@ fn a_covered_window_with_a_cell_timer_wakes_once_per_write_at_most_at_4_hz() {
     );
     let clock = harness.body::<Clock>(clock).expect("the clock");
     assert_eq!(clock.shown, 210, "the exposure frame's Paint");
+}
+
+/// Each feed wakes a covered window on its own: an inbox's first push, and
+/// a latest map's first write, a period or more after the last ingest,
+/// each wake one ingest at once, with no frame; the state holds the data
+/// before exposure. Nothing more wakes it.
+#[test]
+fn a_covered_window_wakes_for_each_feeds_first_write() {
+    let mut window = Window::new();
+    let presents = window.harness.presents();
+    window.cover();
+    let covered = window.harness.now();
+    let ingests = window.harness.core().ingests();
+    let trade = Trade {
+        chart: 1,
+        bar: 3,
+        close: 10_050,
+        volume: 7,
+        trades: 1,
+    };
+    window.harness.run_until(covered + S);
+    window.trades.try_push(trade).expect("room");
+    assert_eq!(window.harness.run_until(covered + S), 1, "the inbox's");
+    assert_eq!(window.harness.core().ingests(), ingests + 1);
+    let mut truth = Charts::default();
+    truth.trade(&trade);
+    assert_eq!(window.charts(), truth, "ingested while covered");
+    let snapshot = Snapshot {
+        seq: 1,
+        price: 10_100,
+    };
+    window.harness.run_until(covered + 2 * S);
+    window.snapshots.set(0, snapshot).expect("open");
+    assert_eq!(window.harness.run_until(covered + 2 * S), 1, "the map's");
+    assert_eq!(window.harness.core().ingests(), ingests + 2);
+    truth.snapshots[0] = snapshot;
+    assert_eq!(window.charts(), truth, "ingested while covered");
+    assert_eq!(
+        window.harness.run_until(covered + 12 * S),
+        0,
+        "then nothing"
+    );
+    assert_eq!(window.harness.presents(), presents, "no frame");
+}
+
+/// A visible window's feeds wake it for no ingest: a burst that fills the
+/// inbox to half before the frame takes it raises a Paint request, and
+/// neither `FEED` nor `INGEST`.
+#[test]
+fn a_visible_windows_feeds_raise_no_ingest_wake() {
+    let mut window = Window::new();
+    for bar in 0..CAPACITY as u32 / 2 {
+        let trade = Trade {
+            chart: 0,
+            bar,
+            close: 10_000,
+            volume: 1,
+            trades: 1,
+        };
+        window.trades.try_push(trade).expect("room");
+    }
+    window.snapshots.set(1, Snapshot::default()).expect("open");
+    let presents = window.harness.presents();
+    let now = window.harness.now();
+    let reasons = window.harness.wake_once(now).expect("a wake");
+    assert!(reasons.contains(WakeReason::PAINT), "{reasons:?}");
+    assert!(!reasons.contains(WakeReason::FEED), "{reasons:?}");
+    assert!(!reasons.contains(WakeReason::INGEST), "{reasons:?}");
+    window.harness.steps(16);
+    assert_eq!(
+        window.harness.presents(),
+        presents + 1,
+        "the frame takes it"
+    );
+    assert_eq!(window.view().seen.bars[0].len(), CAPACITY / 2);
 }

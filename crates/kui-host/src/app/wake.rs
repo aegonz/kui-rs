@@ -68,8 +68,12 @@ impl WakeReason {
     /// A Rebuild-lane frame request.
     pub const REBUILD: Self = Self(1 << 6);
     /// An inbox's producers filled it to half its capacity (kui-core's
-    /// urgent waker): a covered window ingests at once.
+    /// feed waker, `Feed::Filling`): a covered window ingests at once.
     pub const INGEST: Self = Self(1 << 7);
+    /// A feed (an inbox or a latest map) has data waiting since the window
+    /// last took it (kui-core's feed waker, `Feed::Waiting`): a covered
+    /// window ingests it on its 4 Hz timer.
+    pub const FEED: Self = Self(1 << 8);
     /// The window's event channel admitted an event, or its last sender
     /// dropped (the window closed). The loop takes it with
     /// [`WakeSlot::take_channels`] before it drains the channel.
@@ -730,6 +734,8 @@ mod tests {
             WakeReason::PAINT,
             WakeReason::LAYOUT,
             WakeReason::REBUILD,
+            WakeReason::INGEST,
+            WakeReason::FEED,
             WakeReason::EVENT,
             WakeReason::SHUTDOWN,
         ];
@@ -739,7 +745,12 @@ mod tests {
                 assert!(!a.contains(*b) && !b.contains(*a), "{a:?} overlaps {b:?}");
             }
         }
-        for bit in [WakeReason::EVENT, WakeReason::SHUTDOWN] {
+        for bit in [
+            WakeReason::INGEST,
+            WakeReason::FEED,
+            WakeReason::EVENT,
+            WakeReason::SHUTDOWN,
+        ] {
             assert!(bit.lanes().is_empty(), "{bit:?} requests no lane");
         }
     }

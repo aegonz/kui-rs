@@ -31,13 +31,14 @@
 //!   ([`InboxTx::try_push`]); an async producer then waits without a
 //!   thread through [`InboxTx::poll_space`], whose waker the next drain
 //!   wakes. No event is ever dropped.
-//! - **Filling up.** The push that fills the producers' buffer to half its
-//!   capacity (rounded up) calls the window's urgent waker
-//!   ([`Changes::with_urgent`]) past the lock. A merge adds no event, and
-//!   a full buffer has passed half, so that is once a buffer. A covered
-//!   window, which ingests on a 4 Hz timer, then ingests at once, so its
-//!   producers do not wait; a visible window's frames drain anyway, and
-//!   for it the wake is spurious.
+//! - **Feed wakes.** Past the lock, the first push since the last drain
+//!   calls the window's feed waker ([`Changes::with_feed`]) with
+//!   [`Feed::Waiting`], and the push that fills the producers' buffer to
+//!   half its capacity (rounded up) with [`Feed::Filling`] instead. A merge
+//!   adds no event, and a full buffer has passed half, so that is once a
+//!   buffer. A covered window ingests on the first at most at 4 Hz, and on
+//!   the second at once, so its producers do not wait; a visible window's
+//!   frames drain anyway, and its waker ignores both.
 //! - **Ingest budget.** [`Inbox::drain`] stops at its [`Budget`]; what is
 //!   left is applied first by the next drain, and the inbox marks itself
 //!   changed so that drain happens. A timed budget ([`Budget::until`])
@@ -64,7 +65,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
 use crate::cells::sync::{Arc, Condvar, Mutex, MutexGuard};
-use crate::cells::{CellId, Changes, Mark};
+use crate::cells::{CellId, Changes, Feed, Mark};
 
 /// How a push folds into the newest waiting event.
 pub enum Merge<T> {
@@ -230,7 +231,8 @@ struct Shared<T> {
     queue: Mutex<Queue<T>>,
     space: Condvar,
     capacity: usize,
-    /// Half the capacity, rounded up: the fill that calls the urgent waker.
+    /// Half the capacity, rounded up: the fill that calls the feed waker
+    /// with `Filling`.
     half: usize,
     merge: Merge<T>,
     /// The window's change set and the inbox's id there, for the
@@ -534,8 +536,9 @@ impl<T: Send> InboxTx<T> {
 
     /// Push `event`, offering it to the merge first; returns the payload
     /// it displaced. A full inbox waits for a drain when `wait`, and is
-    /// refused otherwise. The push that fills the buffer to half calls the
-    /// urgent waker past the lock.
+    /// refused otherwise. Past the lock, the first push since the last
+    /// drain calls the feed waker with `Waiting`, and the push that fills
+    /// the buffer to half with `Filling` instead.
     fn send(&self, mut event: T, wait: bool) -> Result<Option<T>, TryPushError<T>> {
         let shared = &*self.shared;
         let mut queue = shared.lock();
@@ -577,7 +580,9 @@ impl<T: Send> InboxTx<T> {
             shared.changes.mark(shared.id);
         }
         if half {
-            shared.changes.urgent();
+            shared.changes.feed(Feed::Filling);
+        } else if first {
+            shared.changes.feed(Feed::Waiting);
         }
         Ok(displaced)
     }
@@ -821,56 +826,56 @@ mod tests {
         assert_eq!(tx.try_push(refused), Err(TryPushError::Closed(refused)));
     }
 
-    /// The urgent waker: the push that fills the producers' buffer to half
-    /// its capacity (rounded up) calls it, past the lock, once a buffer.
-    /// Merges add no event and call nothing, the pushes past half and a
-    /// refused push into the full buffer call nothing more, nor does a
-    /// spent budget's drain, which leaves the buffer with its producers.
-    /// The buffer a drain takes fills from empty and calls it again.
+    /// The feed waker: the first push since a drain calls it with
+    /// `Waiting`, and the push that fills the producers' buffer to half its
+    /// capacity (rounded up) with `Filling` instead, once a buffer. Merges
+    /// add no event and call nothing, the pushes past half and a refused
+    /// push into the full buffer call nothing more, nor does a spent
+    /// budget's drain, which leaves the buffer with its producers. The
+    /// buffer a drain takes fills from empty and calls it again.
     #[test]
-    fn the_push_that_fills_half_the_buffer_calls_the_urgent_waker() {
-        let urgent = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&urgent);
-        let changes = Changes::with_urgent(
+    fn a_push_tells_the_feed_waker_that_data_waits_and_when_half_is_filled() {
+        let fed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&fed);
+        let changes = Changes::with_feed(
             8,
             "a test's cells",
             || {},
-            move || {
-                counter.fetch_add(1, Ordering::Relaxed);
-            },
+            move |feed| log.lock().unwrap().push(feed),
         );
-        let calls = || urgent.load(Ordering::Relaxed);
+        let calls = || std::mem::take(&mut *fed.lock().unwrap());
         let (mut inbox, tx) = Inbox::new(&changes, 5, Merge::Tail(merge_bar));
         tx.try_push(Bar::update(1, 1.0, 0, 0)).unwrap();
+        assert_eq!(calls(), [Feed::Waiting], "the first push");
         tx.try_push(Bar::update(1, 2.0, 0, 0)).unwrap();
         tx.try_push(Bar::update(1, 3.0, 0, 0)).unwrap();
         tx.try_push(Bar::update(2, 1.0, 0, 0)).unwrap();
-        assert_eq!(calls(), 0, "two events of five, the merges add none");
+        assert_eq!(calls(), [], "two events of five, the merges add none");
         tx.try_push(Bar::update(3, 1.0, 0, 0)).unwrap();
-        assert_eq!(calls(), 1, "three of five");
+        assert_eq!(calls(), [Feed::Filling], "three of five");
         tx.try_push(Bar::update(4, 1.0, 0, 0)).unwrap();
         tx.try_push(Bar::update(5, 1.0, 0, 0)).unwrap();
         let refused = Bar::update(6, 1.0, 0, 0);
         assert_eq!(tx.try_push(refused), Err(TryPushError::Full(refused)));
         inbox.drain(Budget::events(0), |_| {});
         assert_eq!(tx.try_push(refused), Err(TryPushError::Full(refused)));
-        assert_eq!(calls(), 1, "once a buffer");
+        assert_eq!(calls(), [], "once a buffer");
         let (seen, _) = drain_all(&mut inbox, Budget::UNLIMITED);
         assert_eq!(seen.len(), 5);
         for key in 6..9 {
             tx.try_push(Bar::update(key, 1.0, 0, 0)).unwrap();
         }
-        assert_eq!(calls(), 2, "the next buffer");
+        assert_eq!(calls(), [Feed::Waiting, Feed::Filling], "the next buffer");
         // A blocking push calls it the same way.
         drain_all(&mut inbox, Budget::UNLIMITED);
         for key in 9..12 {
             tx.push(Bar::update(key, 1.0, 0, 0)).unwrap();
         }
-        assert_eq!(calls(), 3);
-        // An inbox of one: its first push.
+        assert_eq!(calls(), [Feed::Waiting, Feed::Filling]);
+        // An inbox of one: its first push fills half.
         let (_one, one_tx) = Inbox::new(&changes, 1, Merge::Never);
         one_tx.try_push(1_u8).unwrap();
-        assert_eq!(calls(), 4);
+        assert_eq!(calls(), [Feed::Filling]);
     }
 
     /// A budget spent before the drain takes the producers' buffer leaves

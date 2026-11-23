@@ -49,7 +49,7 @@ pub(crate) mod sync;
 
 pub use by_ptr::ByPtr;
 pub(crate) use changed::Mark;
-pub use changed::{CellId, Changes};
+pub use changed::{CellId, Changes, Feed};
 pub use latest::{Latest, LatestTx, Word, Words};
 pub use local::Local;
 pub use marks::{MAX_WINDOWS, SubscribeError};
