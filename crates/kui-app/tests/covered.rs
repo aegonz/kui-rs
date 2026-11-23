@@ -25,6 +25,8 @@ use kui_core::slots::At;
 use kui_frame::COVERED_INGEST_PERIOD;
 use kui_host::app::wake::{WakeReason, WakeSlot};
 use kui_host::event::WindowEvent;
+#[cfg(feature = "metrics")]
+use kui_host::input::{EventTimestamp, InputEvent};
 
 const S: Duration = Duration::from_secs(1);
 const MS: Duration = Duration::from_millis(1);
@@ -861,5 +863,18 @@ fn the_window_counts_follow_its_builds_frames_and_ingests() {
         .send(WindowEvent::Occluded { occluded: false });
     window.harness.steps(16);
     check(&window, "exposed");
+    // A focus change asks for a frame that shows nothing new: a build the
+    // loop does not present.
+    let (builds, frames) = (counts.builds(), counts.frames());
+    let now = window.harness.now();
+    window
+        .harness
+        .send(WindowEvent::Input(InputEvent::WindowFocusGained {
+            timestamp: EventTimestamp::new(now, now, 0),
+        }));
+    window.harness.steps(16);
+    check(&window, "after a clean build");
+    assert!(counts.builds() > builds, "the focus change built no frame");
+    assert_eq!(counts.frames(), frames, "a clean build counted as a frame");
     assert_eq!(counts.wakes(), 0, "the headless loop parks on no slot");
 }

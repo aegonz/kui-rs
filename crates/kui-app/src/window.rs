@@ -123,8 +123,9 @@ impl WindowCounts {
         self.builds.load(Ordering::Relaxed)
     }
 
-    /// Built frames the loop went on to present: a new frame, or an owed
-    /// repaint of the retained target.
+    /// Built frames handed to the present: a new frame, or an owed repaint
+    /// of the retained target. A drawable acquire that then fails still
+    /// counts.
     pub fn frames(&self) -> u64 {
         self.frames.load(Ordering::Relaxed)
     }
