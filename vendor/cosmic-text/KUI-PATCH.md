@@ -19,6 +19,14 @@
   build rooted in another workspace that depends on KUI's crates gets the
   registry cosmic-text, whose `FontSystem` lacks the two methods below, so
   kui-text does not compile there unless that workspace repeats the entry.
+- A cosmic-text bump the copy does not follow makes cargo skip the `[patch]`
+  entry with only a warning. kui-text's `tests/vendored_cosmic_text.rs` fails
+  then: Cargo.lock's cosmic-text must come from no registry and carry this
+  copy's version, the one named above.
+- **Upstream:** https://github.com/pop-os/cosmic-text/issues/556 (filed
+  2026-11-23; no earlier request about the plan cache's size was found).
+  0.19.0 is the newest release, and main still keeps 6 plans with no way to
+  size or count them, so no upgrade replaces this patch yet.
 
 ## The change (F-321)
 
@@ -44,10 +52,12 @@ Two files differ from the published package:
   earliest plan is dropped) and `shape_plans_built(&self) -> u64`.
 
 Nothing else changes: an unpatched caller keeps 6 plans as before, plans are
-built and matched exactly as before, and the lookup still scans the plans
-held, which are only the ones built. kui-text sets the limit to
-`SHAPE_PLAN_CACHE_LIMIT` on every font system it shapes with
-(`FontLibrary::font_system`).
+built, matched and evicted (first in, first out) exactly as before, and the
+lookup still scans the plans held, which are only the ones built. kui-text
+sets the limit to `SHAPE_PLAN_CACHE_LIMIT` (64) on every font system it shapes
+with (`FontLibrary::font_system`), one per text engine. A kept plan holds
+about 0.8-1 KB (kui-text's `tests/shape_plan_memory.rs`), so 64 cost about
+50-60 KiB per engine.
 
 The plain copy and the patch are separate commits, so `git show` of the
 second one is exactly KUI's change. To check the tree against the registry:
@@ -58,9 +68,12 @@ files above.
 ## When to remove it
 
 Delete `vendor/cosmic-text` and its `[patch.crates-io]` entry when a
-cosmic-text release lets the font system's owner size the plan cache (or keeps
-enough plans) and counts the plans it builds. The upstream request is drafted
-in `docs/v2/upstream/cosmic-text-shape-plan-limit.md`. Then point kui-text's
-`FontLibrary::font_system` and `TextEngine::shape_plans_built` at the
-released API and run `a_four_face_frame_builds_no_shape_plan`, which must
-still pass.
+cosmic-text release ships an equivalent: the font system's owner can size the
+plan cache (or it keeps enough plans) and count the plans it builds (issue
+556; the request as filed is in
+`docs/v2/upstream/cosmic-text-shape-plan-limit.md`). Then:
+1. `cargo update -p cosmic-text` to that release;
+2. point kui-text's `FontLibrary::font_system`, `TextEngine::shape_plans_built`
+   and `tests/shape_plan_memory.rs` at the released API, and delete
+   `tests/vendored_cosmic_text.rs`;
+3. run `a_four_face_frame_builds_no_shape_plan`, which must still pass.
