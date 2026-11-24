@@ -15,7 +15,8 @@ pub mod text_view;
 #[cfg(not(target_os = "macos"))]
 pub mod text_view {
     use crate::app::host_calls::ImeMode;
-    use crate::input::{KeyNotes, TextFrom, TextInputEvent};
+    use crate::app::ime_slot::ImeSlot;
+    use crate::input::{KeyNotes, TextEntry, TextFrom, TextInputEvent};
 
     /// No text view: none can be made.
     pub enum TextView {}
@@ -27,8 +28,9 @@ pub mod text_view {
     pub trait TextHost {
         /// Make the window's owed host calls.
         fn make_calls(&self, view: &TextView);
-        /// Send `input` down the window's channel.
-        fn send(&self, input: TextInputEvent, from: TextFrom);
+        /// Number `input`, send it down the window's channel, and return
+        /// its number.
+        fn send(&self, input: TextInputEvent, from: TextFrom) -> TextEntry;
     }
 
     impl TextView {
@@ -37,8 +39,14 @@ pub mod text_view {
             _window: &winit::window::Window,
             _notes: KeyNotes,
             _host: Box<dyn TextHost>,
+            _slot: ImeSlot,
         ) -> Option<TextViewRef> {
             None
+        }
+
+        /// Unreachable: no text view exists.
+        pub fn sync(&self) {
+            match *self {}
         }
 
         /// Unreachable: no text view exists.

@@ -4,7 +4,8 @@
 //! thread, the wake slot, the frame thread's wait for the pacer's present
 //! call ([`pace_wait`]), the drawables after a rest ([`rest_drawables`]),
 //! host calls, the clipboard, the event clock, the input translator
-//! ([`translate`]), the text client's snapshot slot ([`ime_slot`]) and
+//! ([`translate`]), the text client's snapshot slot ([`ime_slot`]) and its
+//! answers on the main thread ([`ime_overlay`]), and
 //! vsync-source selection.
 //! With `testing`, the stub core and a driver that steps the loop with no
 //! window (`headless`).
@@ -15,6 +16,7 @@ pub mod event_clock;
 #[cfg(any(test, feature = "testing"))]
 pub mod headless;
 pub mod host_calls;
+pub mod ime_overlay;
 pub mod ime_slot;
 pub mod pace_wait;
 pub mod rest_drawables;

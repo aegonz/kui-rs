@@ -132,6 +132,12 @@ impl<T: Copy + Send> ImeSlot<T> {
             unsafe { *value }
         })
     }
+
+    /// The latest store when one came since the last load or take, else
+    /// `None` for one atomic load.
+    pub fn take(&self) -> Option<T> {
+        (self.inner.back.load(Ordering::Relaxed) & FRESH != 0).then(|| self.load())
+    }
 }
 
 impl<T: Copy + Send> ImeSlotTx<T> {
@@ -198,6 +204,10 @@ mod tests {
         tx.store([9; 4]);
         assert_eq!(rx.load(), [9; 4], "latest wins");
         assert_eq!(rx.load(), [9; 4], "and stays");
+        assert_eq!(rx.take(), None, "nothing new");
+        tx.store([10; 4]);
+        assert_eq!(rx.take(), Some([10; 4]));
+        assert_eq!(rx.take(), None);
     }
 
     /// Each buffer has one owner after every store and load, and a load
