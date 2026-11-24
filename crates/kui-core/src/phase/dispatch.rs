@@ -141,8 +141,9 @@
 //! from the node it began over, while it has none) and drops the rest of
 //! the sequence, and so does the keeping node's unmount (with no event);
 //! the next sequence begins afresh. A wheel click (no phase) is
-//! hit-tested each time, and a captor takes every wheel but the rest of a
-//! sequence that lost its node or that no node kept.
+//! hit-tested each time and goes up to the first node that takes it, and
+//! a captor takes every wheel but the rest of a sequence that lost its
+//! node or that no node kept.
 //!
 //! A sequence's end (`MomentumEnded` or `Cancelled`) leaves no latch,
 //! whoever took it, a captor too. An end with no latch goes to no node, a

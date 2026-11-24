@@ -515,8 +515,8 @@ fn the_rect_rule_bounds_hits() {
     assert_eq!(w.phases.hit(Point::new(100.0, 50.0)), None, "half open");
 }
 
-/// An unhandled event bubbles up the chain until a node handles it; a
-/// handled one stops.
+/// An unhandled event (a down, a wheel click) bubbles up the chain until a
+/// node handles it; a handled one stops.
 #[test]
 fn an_unhandled_event_bubbles_up_the_chain() {
     let mut w = Win::new();
@@ -534,8 +534,14 @@ fn an_unhandled_event_bubbles_up_the_chain() {
         ]
     );
     w.send(&[up(115.0, 115.0)]);
+    assert_eq!(
+        w.send(&[wheel(1.0)]),
+        ["label wheel 1 at 5 5", "card wheel 1 at 15 15"],
+        "a wheel click bubbles as a down does"
+    );
     w.phases.lease().body_mut::<Pad>(label).unwrap().handles = true;
     assert_eq!(w.send(&[down(115.0, 115.0)]), ["label down 5 5"]);
+    assert_eq!(w.send(&[wheel(1.0)]), ["label wheel 1 at 5 5"]);
 }
 
 /// Hover: the nodes leaving the chain get Leave deepest first, those
