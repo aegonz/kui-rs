@@ -9,6 +9,8 @@
 
 use std::fmt;
 
+use kui_records::{PaletteEntry, PaletteRangeError};
+
 use super::{Lease, Marks, Phases, StateId};
 
 /// A reducer of state `S` with message `M`, called with an argument `A`
@@ -118,6 +120,22 @@ impl ActionCx<'_> {
         let state = phases.states.get_mut(id)?;
         Some(write(state, &mut phases.marks))
     }
+
+    /// Set palette slots from `first`, as [`Lease::set_palette`] does: the
+    /// next frame publishes them and asks for no lane, so a reducer can
+    /// switch a theme's scheme or palette (a button's click) with no
+    /// record written again.
+    ///
+    /// # Errors
+    ///
+    /// When the slots run past the palette's 2^16; nothing is written.
+    pub fn set_palette(
+        &mut self,
+        first: u16,
+        entries: &[PaletteEntry],
+    ) -> Result<(), PaletteRangeError> {
+        self.phases.tree.paint.set_palette(first, entries)
+    }
 }
 
 impl Lease<'_> {
@@ -133,6 +151,8 @@ impl Lease<'_> {
 
 #[cfg(all(test, not(loom)))]
 mod tests {
+    use kui_records::FrameDelta;
+
     use super::*;
     use crate::cells::Local;
     use crate::phase::Config;
@@ -164,6 +184,50 @@ mod tests {
     }
 
     fn other(_: &mut ActionCx<'_>, _: StateId<Count>, _: (u64, StateId<Log>), _: u64) {}
+
+    /// Writes its message, two entries, into the palette from slot
+    /// `first` (the argument), and counts the writes made.
+    fn paint_slots(
+        cx: &mut ActionCx<'_>,
+        st: StateId<Count>,
+        entries: [PaletteEntry; 2],
+        first: u16,
+    ) {
+        if cx.set_palette(first, &entries).is_ok() {
+            cx.update(st, |count, marks| count.n.edit(marks, |n| *n += 1));
+        }
+    }
+
+    #[test]
+    fn a_reducer_writes_the_palette_for_the_next_frame() {
+        let mut phases = Phases::new(Config::default(), || {}, ());
+        let mut delta = FrameDelta::new();
+        phases.frame(false, &mut delta);
+        let st = phases.lease().insert_state(|cx| Count { n: cx.local(0) });
+        phases.frame(false, &mut delta);
+        delta.reset();
+        assert!(!phases.wants_frame(), "the control: nothing waits");
+        let entry = PaletteEntry {
+            rgba: [0.25, 0.5, 0.75, 1.0],
+        };
+        let other = PaletteEntry {
+            rgba: [0.0, 0.0, 0.0, 0.5],
+        };
+        let action = Action::new(st, [entry, other], paint_slots);
+        phases.lease().fire(&action, 3);
+        assert!(phases.wants_frame(), "a palette write asks for a frame");
+        phases.frame(false, &mut delta);
+        let writes = delta.palette_writes();
+        assert_eq!(writes.len(), 1);
+        assert_eq!((writes[0].first, writes[0].count), (3, 2));
+        assert_eq!(delta.palette_entries(&writes[0]), [entry, other]);
+        delta.reset();
+        // Past the last slot: refused, nothing written or asked for.
+        let mut lease = phases.lease();
+        lease.fire(&action, u16::MAX);
+        assert_eq!(*lease.state(st).unwrap().n.get(&lease), 1, "one write made");
+        assert!(!phases.wants_frame(), "a refused write asks for nothing");
+    }
 
     #[test]
     fn firing_runs_the_reducer_on_its_states() {
