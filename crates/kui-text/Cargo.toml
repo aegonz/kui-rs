@@ -31,7 +31,7 @@ swash = "0.2.10"
 # and AAT tables (`numeric/walk.rs`). The version harfrust and skrifa
 # already pull in, with no feature of its own.
 read-fonts = { version = "0.37", default-features = false }
-lru.workspace = true
+hashbrown.workspace = true
 parking_lot.workspace = true
 rustc-hash.workspace = true
 tracing.workspace = true
