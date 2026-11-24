@@ -74,7 +74,8 @@ fn the_binary_lists_and_measures_the_render_workloads() {
     assert!(list.status.success(), "{list:?}");
     assert_eq!(
         String::from_utf8_lossy(&list.stdout),
-        "host/idle_tick\nhost/pointer_frame\ncore/cell_store\ncore/cell_store_equal\n\
+        "host/idle_tick\nhost/pointer_frame\nhost/paced_idle\nhost/paced_frame\n\
+         core/cell_store\ncore/cell_store_equal\n\
          core/rows_1k_none\ncore/rows_1k_1pct\ncore/rows_1k_all\ncore/rows_4k_none\n\
          core/rows_4k_1pct\ncore/rows_4k_all\n\
          core/layout_leaf_1k\ncore/layout_resize_1k\ncore/layout_grid_auto_1k\n\
@@ -167,8 +168,8 @@ fn the_hit_workloads_allocate_nothing_once_warm() {
 
 /// The host's workloads, measured as the gate measures them (a child of the
 /// binary, its process-wide allocations counted by `kui-counters`):
-/// warm, an idle tick and a pointer frame allocate nothing; every pointer
-/// move is one frame and an idle tick is none.
+/// warm, an idle tick and a pointer frame allocate nothing, paced or not;
+/// every pointer move is one frame and an idle tick is none.
 #[test]
 fn the_host_workloads_allocate_nothing_once_warm() {
     let exe = env!("CARGO_BIN_EXE_kui-render-bench");
@@ -183,11 +184,19 @@ fn the_host_workloads_allocate_nothing_once_warm() {
     );
     let runs: Vec<WorkloadRun> = serde_json::from_slice(&output.stdout).unwrap();
     let measured: Vec<&str> = runs.iter().map(|run| run.workload.as_str()).collect();
-    assert_eq!(measured, ["host/idle_tick", "host/pointer_frame"]);
+    assert_eq!(
+        measured,
+        [
+            "host/idle_tick",
+            "host/pointer_frame",
+            "host/paced_idle",
+            "host/paced_frame"
+        ]
+    );
     for run in &runs {
         let frames = run.frames;
         assert_eq!(frames, 2_400, "{run:?}");
-        let published = if run.workload == "host/idle_tick" {
+        let published = if matches!(run.workload.as_str(), "host/idle_tick" | "host/paced_idle") {
             0
         } else {
             frames
