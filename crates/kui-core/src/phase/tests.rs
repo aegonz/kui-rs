@@ -1312,7 +1312,10 @@ fn a_recheck_reports_a_kept_base_no_climb_finds() {
     let leaf = w.mount(painting(1), Cutter::new(st));
     assert_eq!(w.phases.recheck_paint(), [], "a kept base, fresh");
     let scale = w.phases.layout.scale;
-    w.phases.tree.paint.keep_base_for_test(leaf, [5.0, 0.0], scale);
+    w.phases
+        .tree
+        .paint
+        .keep_base_for_test(leaf, [5.0, 0.0], scale);
     assert_eq!(w.phases.recheck_paint(), [leaf], "a stale kept base");
     w.phases
         .lease()
