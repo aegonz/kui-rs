@@ -326,7 +326,13 @@ impl Args {
             reach_ms: 0.0,
             size: self.load_size,
             load_display: None,
-            ..self.clone()
+            // The measured run's, named one by one: a new field fails to
+            // build here until its load policy is chosen.
+            seconds: self.seconds,
+            frames_out: self.frames_out.clone(),
+            first_frame: self.first_frame,
+            allow_locked: self.allow_locked,
+            load_size: self.load_size,
         })
     }
 
