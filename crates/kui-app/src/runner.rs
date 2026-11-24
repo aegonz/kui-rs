@@ -100,8 +100,8 @@ pub struct WindowOptions {
     pub config: Config,
     /// The renderer's capacities, raised to hold `config`'s window: a
     /// segment a node, and a row each of its rows and origin rows
-    /// ([`crate::renderer_config`]). Its `clear` is not read: the
-    /// background sets it.
+    /// ([`crate::renderer_config`]). Its `clear` and `scale` are not read:
+    /// the background and the window's scale set them.
     pub renderer: WindowConfig,
     /// The colour the layer shows before the first frame and beside the
     /// last frame during a live resize, the renderer's clear colour, and
@@ -445,7 +445,7 @@ impl App {
         let link = LinkThread::global().register(source, Arc::clone(&wake) as _);
         let first = viewport(window.inner_size(), scale);
         let mut drawing = Drawing::new(&self.shared, renderer, first);
-        glyphs::wire(&mut drawing, &wake, first.scale);
+        glyphs::wire(&mut drawing, &wake);
         let glyphs = (options.config.text.as_ref())
             .and_then(|text| GlyphWorker::start(&self.shared, &text.fonts));
         // Covered until the window server reports it visible: the loop and

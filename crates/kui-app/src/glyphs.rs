@@ -9,15 +9,19 @@
 //!   raster holds are refused as kui-render's [`Raster`] names them.
 //! - **The worker** ([`GlyphWorker::start`]): one `kui-raster` thread per
 //!   device, at user-interactive QoS (a frame may wait on it), started as
-//!   the window opens and stopped as it closes. No frame rasters.
+//!   the window opens, and stopped and joined as it closes (off the frame
+//!   path, for one chunk at most). No frame rasters.
 //! - **Prewarm**: the engine's prewarm keys at the window's first scale go
 //!   to the worker's low queue as the window opens, before its UI thread
 //!   starts ([`prewarm`]).
-//! - **The window** ([`wire`]): the renderer's scale, and its glyph waker:
-//!   a Paint wake, whose frame lands the rasters that came after their
-//!   frame stopped waiting (the landing branch of `CoreWindow`'s frame).
+//! - **The window** ([`wire`]): the renderer's glyph waker, a Paint wake,
+//!   whose frame lands the rasters that came after their frame stopped
+//!   waiting (the landing branch of `CoreWindow`'s frame). The renderer
+//!   draws at the window's scale ([`Drawing::new`], `CoreWindow::resize`).
 
 use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use kui_core::phase::Phases;
 use kui_host::app::wake::{WakeReason, WakeSlot};
@@ -81,29 +85,44 @@ impl RasterSource for TextSource {
     }
 }
 
+/// How long a dropped [`GlyphWorker`] waits for its thread to return
+/// (its chunk to end) before leaving it to end on its own.
+const JOIN_WAIT: Duration = Duration::from_millis(100);
+
 /// The device's running raster worker: dropped, it asks the worker to
-/// return once its chunk is done, and its thread ends on its own (it is
-/// not waited for).
-pub(crate) struct GlyphWorker(RasterStop);
+/// return once its chunk is done and waits for its thread, for
+/// [`JOIN_WAIT`] at most (a raster that hangs is left to end on its own).
+/// Then the device has no worker: another may start.
+pub(crate) struct GlyphWorker {
+    stop: RasterStop,
+    thread: Option<JoinHandle<()>>,
+}
 
 impl GlyphWorker {
     /// Start `shared`'s raster worker over `fonts` on a `kui-raster`
-    /// thread. `None` when the device has a worker already or the thread
-    /// could not start (windows then show no glyph that is not resident).
-    pub(crate) fn start(shared: &Arc<DeviceShared>, fonts: &FontLibrary) -> Option<Self> {
+    /// thread, which builds its source first (that takes milliseconds for
+    /// a full host library). `None` when the device has a worker already or
+    /// the thread could not start (windows then show no glyph that is not
+    /// resident).
+    pub(crate) fn start(shared: &Arc<DeviceShared>, fonts: &Arc<FontLibrary>) -> Option<Self> {
         let worker = shared.raster_worker()?;
         let stop = worker.stopper();
-        let source = TextSource::new(fonts);
+        let fonts = Arc::clone(fonts);
         let thread = std::thread::Builder::new()
             .name("kui-raster".into())
             .spawn(move || {
                 if kui_frame::qos::set_current_thread_user_interactive().is_err() {
                     worker.count_qos_failure();
                 }
+                let source = TextSource::new(&fonts);
+                drop(fonts);
                 worker.run(source);
             });
         match thread {
-            Ok(_) => Some(Self(stop)),
+            Ok(thread) => Some(Self {
+                stop,
+                thread: Some(thread),
+            }),
             Err(error) => {
                 tracing::warn!(%error, "no raster worker thread: new glyphs draw nothing");
                 None
@@ -114,7 +133,19 @@ impl GlyphWorker {
 
 impl Drop for GlyphWorker {
     fn drop(&mut self) {
-        self.0.stop();
+        self.stop.stop();
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        let deadline = Instant::now() + JOIN_WAIT;
+        while !thread.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if !thread.is_finished() {
+            tracing::warn!("the raster worker did not return in time: left to end on its own");
+        } else if thread.join().is_err() {
+            tracing::warn!("the raster worker's thread panicked");
+        }
     }
 }
 
@@ -130,13 +161,77 @@ pub(crate) fn prewarm(shared: &DeviceShared, phases: &mut Phases, scale: f32) ->
     )
 }
 
-/// Draw `drawing`'s glyph runs at `scale` device pixels per point, and
-/// wake the window's UI thread with a Paint wake when rasters land after
+/// Wake the window's UI thread with a Paint wake when rasters land after
 /// their frame stopped waiting.
-pub(crate) fn wire(drawing: &mut Drawing, wake: &Arc<WakeSlot>, scale: f32) {
-    drawing.renderer.set_scale(scale);
+pub(crate) fn wire(drawing: &mut Drawing, wake: &Arc<WakeSlot>) {
     let wake = Arc::clone(wake);
     drawing
         .renderer
         .set_glyph_waker(move || wake.signal(WakeReason::PAINT));
+}
+
+#[cfg(all(test, feature = "testing"))]
+mod tests {
+    use kui_render::{Raster, RasterOut, RasterSource};
+    use kui_text::testing::{PLEX_SANS_FAMILY, plex_sans};
+    use kui_text::{FontLibrary, GlyphKey, GlyphRasterizer, RasterImage, TextEngine, TextStyle};
+
+    use super::TextSource;
+    use kui_records::GlyphKeyBits;
+
+    /// The keys of `text` in `fonts`, at 24 points and scale 2.
+    fn keys(fonts: &FontLibrary, text: &str) -> Vec<GlyphKey> {
+        let mut engine = TextEngine::new(fonts);
+        let style = TextStyle::default()
+            .font_family(PLEX_SANS_FAMILY)
+            .font_size(24.0);
+        let shaped = engine.shape_style(text, &style, None, 2.0);
+        (shaped.glyph_runs().iter())
+            .flat_map(|run| run.located())
+            .map(|(key, _)| key)
+            .collect()
+    }
+
+    fn bits(key: GlyphKey) -> GlyphKeyBits {
+        GlyphKeyBits::from_words(key.to_bits())
+    }
+
+    /// A letter's coverage is kui-text's raster, its size and bearing
+    /// (top-left, y down) kui-text's; a space is empty; words no key has,
+    /// and a key of another library, are refused as an unknown face.
+    #[test]
+    fn the_source_rasters_a_letter_as_kui_text_does_and_refuses_what_it_cannot() {
+        let fonts = plex_sans();
+        let [letter, space] = keys(&fonts, "g ")[..] else {
+            panic!("two glyphs");
+        };
+        let mut source = TextSource::new(&fonts);
+        let mut out = RasterOut::default();
+        let (mut rasterizer, mut image) = (GlyphRasterizer::new(), RasterImage::new());
+        assert_eq!(
+            fonts
+                .raster_faces()
+                .rasterize(letter, &mut rasterizer, &mut image),
+            Ok(true)
+        );
+        let ([w, h], [x, y]) = (image.size(), image.offset());
+        assert_eq!(
+            source.rasterize(bits(letter), &mut out),
+            Raster::Coverage {
+                size: [w as u16, h as u16],
+                bearing: [x as i16, y as i16],
+            }
+        );
+        assert!(y < 0 && h > 0, "a descender's top is above the baseline");
+        assert_eq!(out.coverage, image.pixels());
+        out.coverage.clear();
+        assert_eq!(source.rasterize(bits(space), &mut out), Raster::Empty);
+        assert!(out.coverage.is_empty());
+        assert_eq!(
+            source.rasterize(GlyphKeyBits::from_words([0; 4]), &mut out),
+            Raster::UnknownFace
+        );
+        let other = keys(&plex_sans(), "g")[0];
+        assert_eq!(source.rasterize(bits(other), &mut out), Raster::UnknownFace);
+    }
 }
