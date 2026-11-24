@@ -2,11 +2,10 @@
 //! the UI thread: the main thread numbers its text inputs, holds them in
 //! its overlay ([`ImeOverlay`]) and sends them down a bounded channel, with
 //! an outbox behind it when the channel is full (a model of kui-app's
-//! runner: a text input the full channel refuses waits, and every event
-//! after it queues behind it; a key the full channel refuses with nothing
-//! waiting is dropped; the outbox's cap is not modelled); the UI thread
-//! applies each
-//! by the fate rule and stores a snapshot after each step in the slot
+//! runner: a text input or a key the full channel refuses waits, and every
+//! event after it queues behind it; the runner drops only pointer moves,
+//! which the model does not send, and the outbox's cap is not modelled);
+//! the UI thread applies each by the fate rule and stores a snapshot after each step in the slot
 //! (`src/app/ime_slot.rs`, included by path against loom's atomics). The
 //! UI side here is a model of kui-core's: it applies the same rules with
 //! the same shared code ([`TextEntry::ended_by`], [`ImePrediction::apply`],
@@ -17,8 +16,7 @@
 //! bound, then both sides finish, and the run is checked:
 //! - every input reaches the UI thread, in the order it was numbered, so
 //!   none is dropped and none overtakes another (the outbox included);
-//! - every Tab the channel took or the outbox queued reaches it, in its
-//!   place among the inputs;
+//! - every Tab reaches it, in its place among the inputs;
 //! - no fresh input is dropped as dead;
 //! - no continuation lands in another field than its composition's start;
 //! - each input the main thread folded away (its composition ended by a
@@ -70,8 +68,8 @@ enum Step {
     Unmark,
     /// A command the text system raised with no key.
     Command,
-    /// Tab to the field at this index: a key down the same channel,
-    /// dropped when the channel is full and nothing waits.
+    /// Tab to the field at this index: a key down the same channel, which
+    /// waits in the outbox as a text input does.
     Tab(usize),
     /// A turn: take the latest snapshot.
     Sync,
@@ -147,8 +145,7 @@ struct Main {
     inflight: VecDeque<TextEntry>,
     /// The inputs a snapshot's barrier folded away.
     folded: Vec<u64>,
-    /// Each Tab the channel took or the outbox queued: the last input
-    /// numbered before it.
+    /// Each Tab: the last input numbered before it.
     tabs: Vec<u64>,
 }
 
@@ -220,21 +217,16 @@ impl Main {
     }
 
     /// The runner's send: behind anything waiting, else down the channel;
-    /// when the channel is full, a text input waits and a key is dropped.
-    /// Whether it was sent or queued.
-    fn post(&mut self, msg: Msg) -> bool {
+    /// when the channel is full, the message waits.
+    fn post(&mut self, msg: Msg) {
         if self.outbox.is_empty() {
             let mut ring = self.ring.lock().unwrap();
             if ring.len() < self.capacity {
                 ring.push_back(msg);
-                return true;
-            }
-            if matches!(msg, Msg::Tab(_)) {
-                return false;
+                return;
             }
         }
         self.outbox.push_back(msg);
-        true
     }
 
     /// Number `input` as the view and the runner do, hold it, and send it
@@ -291,9 +283,8 @@ impl Main {
                 extend: false,
             })),
             Step::Tab(to) => {
-                if self.post(Msg::Tab(to)) {
-                    self.tabs.push(self.last);
-                }
+                self.post(Msg::Tab(to));
+                self.tabs.push(self.last);
             }
             Step::Sync => {}
             Step::Query => {
@@ -529,10 +520,7 @@ fn check(scenario: &Scenario, main: &Main, core: &Core) {
         (1..=main.last).collect::<Vec<_>>(),
         "in order, none lost"
     );
-    assert_eq!(
-        core.tabs, main.tabs,
-        "every Tab sent or queued, in its place"
-    );
+    assert_eq!(core.tabs, main.tabs, "every Tab, in its place");
     let fate = |seq| {
         core.fates
             .iter()
@@ -731,10 +719,9 @@ fn a_partial_drain() {
     });
 }
 
-/// A full channel: the inputs wait in the outbox, in order, and a Tab
-/// behind a waiting input waits too; one the full channel refuses with
-/// nothing waiting is dropped, so the fields' lengths depend on the
-/// interleaving.
+/// A full channel: the inputs and the Tab wait in the outbox, in order,
+/// whether one waits before the Tab or the full channel refuses the Tab
+/// itself, so in every interleaving "c" lands in the second field.
 #[test]
 fn a_full_ring_keeps_the_order() {
     run(&Scenario {
@@ -747,7 +734,7 @@ fn a_full_ring_keeps_the_order() {
             Step::Insert("c"),
         ],
         ui: &[Ui::Dispatch, Ui::Dispatch],
-        lengths: None,
+        lengths: Some(&[2, 1]),
     });
 }
 

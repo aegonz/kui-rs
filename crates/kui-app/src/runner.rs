@@ -34,10 +34,12 @@
 //!   channel from its callbacks, stamped by the same clock as the
 //!   translator's input; a key it turned into commands reaches the
 //!   translator through winit with the view's note.
-//! - **A full channel.** A text input is never dropped: one the channel
-//!   refuses waits in the window's [`Outbox`], every later event queues
-//!   behind it so none overtakes it, and the main thread sends them on at
-//!   each turn, waking again after [`OUTBOX_RETRY`] until none is left.
+//! - **A full channel.** Only a pointer move, which the next one
+//!   supersedes, is ever dropped: any other event the channel refuses (a
+//!   text input, a key, a button, a Tab) waits in the window's [`Outbox`],
+//!   every later event queues behind it so none overtakes it, and the main
+//!   thread sends them on at each turn, waking again after [`OUTBOX_RETRY`]
+//!   until none is left.
 //! - **Close.** The close button asks the loop to end and hides the
 //!   window. The main thread waits for the UI thread to end, for at most
 //!   [`UI_THREAD_EXIT_TIMEOUT`] after the close, then drops the window and
@@ -574,20 +576,22 @@ impl TextNumbers {
 /// holds events.
 const OUTBOX_RETRY: Duration = Duration::from_millis(2);
 
-/// The most events other than text inputs the outbox holds; past it, they
-/// are dropped (a UI thread that stopped draining), and text inputs are
-/// still kept.
+/// How many events the outbox holds before it drops pointer moves (a UI
+/// thread that stopped draining); every other event is still kept.
 const OUTBOX_MAX: usize = 1024;
 
 /// A window's events on their way to its UI thread: the channel, and the
-/// events waiting for room in it. A text input the channel refuses waits
-/// here, since a dropped one would leave the text system's composition and
-/// the field apart; while any waits, every event sent queues behind it, so
-/// none overtakes it. Another event the channel refuses, with nothing
-/// waiting, is dropped, as a bounded channel drops it.
+/// events waiting for room in it. An event the channel refuses waits here,
+/// unless it is a pointer move, which the next one supersedes: a dropped
+/// key-up would leave a key held, a dropped Tab would send the typing after
+/// it to another field, and a dropped text input would leave the text
+/// system's composition and the field apart. While any waits, every event
+/// sent queues behind it, so none overtakes it; past [`OUTBOX_MAX`] waiting,
+/// pointer moves are dropped.
 struct Outbox {
     events: WindowEventTx,
-    /// The events waiting, oldest first; the first is a text input.
+    /// The events waiting, oldest first. The first to wait was not a pointer
+    /// move; after a flush the channel took only part of, any may be first.
     waiting: RefCell<VecDeque<HostEvent>>,
     /// The channel refused the last event sent: the warning for this run of
     /// refusals is logged.
@@ -604,13 +608,13 @@ impl Outbox {
     }
 
     /// Send `event` down the channel, or behind the events waiting;
-    /// whether it reaches the loop, sent or waiting (a refusal with nothing
-    /// waiting drops it). A closed channel means the loop has ended.
+    /// whether it reaches the loop, sent or waiting (a dropped pointer move
+    /// does not). A closed channel means the loop has ended.
     fn send(&self, event: HostEvent) -> bool {
-        let text = matches!(event, HostEvent::Input(InputEvent::Text { .. }));
+        let kept = !matches!(event, HostEvent::Input(InputEvent::MouseMoved { .. }));
         let mut waiting = self.waiting.borrow_mut();
         if !waiting.is_empty() {
-            if text || waiting.len() < OUTBOX_MAX {
+            if kept || waiting.len() < OUTBOX_MAX {
                 waiting.push_back(event);
                 return true;
             }
@@ -624,10 +628,10 @@ impl Outbox {
             }
             Err(TrySendError::Full(event)) => {
                 self.refused();
-                if text {
+                if kept {
                     waiting.push_back(event);
                 }
-                text
+                kept
             }
             Err(TrySendError::Closed(_)) => false,
         }
@@ -655,12 +659,11 @@ impl Outbox {
         !self.waiting.borrow().is_empty()
     }
 
-    /// The first refusal of a run is logged: a refused button or key up
-    /// leaves a press held.
+    /// The first refusal of a run is logged.
     fn refused(&self) {
         if !self.refusing.replace(true) {
             tracing::warn!(
-                "the window's event channel is full: text input waits, and other events are \
+                "the window's event channel is full: events wait, and pointer moves are \
                  dropped, until the UI thread drains it"
             );
         }
@@ -1316,7 +1319,8 @@ mod tests {
     use std::sync::mpsc;
     use std::thread::{self, ThreadId};
 
-    use kui_host::input::EventTimestamp;
+    use kui_host::event::WindowEventRx;
+    use kui_host::input::{EventTimestamp, Key, KeyboardEvent, Modifiers, NamedKey, PhysicalKey};
     use kui_types::TextCommand;
 
     use super::*;
@@ -1451,55 +1455,86 @@ mod tests {
         );
     }
 
-    /// A text input the full channel refuses waits in the outbox, and
-    /// every event sent after it queues behind it; each flush sends them on
-    /// in order as room comes. With nothing waiting, another event the full
-    /// channel refuses is dropped.
-    #[test]
-    fn a_refused_text_input_waits_and_nothing_overtakes_it() {
-        let (events, mut rx) = create_window_channel(WakeSlot::new() as Arc<dyn QueueWaker>);
+    /// A channel full of fillers, and the number it took.
+    fn full_channel() -> (WindowEventTx, WindowEventRx, usize) {
+        let (events, rx) = create_window_channel(WakeSlot::new() as Arc<dyn QueueWaker>);
         let mut room = 0;
         while events.send(HostEvent::Occluded { occluded: false }).is_ok() {
             room += 1;
         }
-        let outbox = Outbox::new(events);
-        assert!(
-            !outbox.send(HostEvent::Occluded { occluded: true }),
-            "a refusal with nothing waiting does not reach the loop"
-        );
-        assert!(!outbox.waits(), "dropped");
-        assert!(outbox.send(text(1)), "a refused text input waits");
-        assert!(
-            outbox.send(HostEvent::Occluded { occluded: true }),
-            "an event behind it waits too"
-        );
-        assert!(outbox.send(text(2)));
-        assert!(outbox.flush(), "still full");
-        rx.try_recv().expect("a filler");
-        assert!(outbox.flush(), "room for the first alone");
+        (events, rx, room)
+    }
+
+    /// What the UI thread receives after the fillers, once the outbox has
+    /// sent everything, one filler taken at a time to make room.
+    fn received(outbox: &Outbox, rx: &mut WindowEventRx, room: usize) -> Vec<String> {
         let mut got = Vec::new();
+        while outbox.flush() {
+            got.push(rx.try_recv().expect("a filler or a sent event"));
+        }
         while let Ok(event) = rx.try_recv() {
             got.push(event);
         }
-        assert!(!outbox.flush(), "all sent");
-        while let Ok(event) = rx.try_recv() {
-            got.push(event);
+        got.split_off(room).iter().map(kind).collect()
+    }
+
+    fn kind(event: &HostEvent) -> String {
+        match event {
+            HostEvent::Input(InputEvent::Text { entry, .. }) => format!("text {}", entry.seq),
+            HostEvent::Input(InputEvent::Keyboard {
+                event: KeyboardEvent::Pressed { key, .. },
+                ..
+            }) => format!("press {key:?}"),
+            HostEvent::Input(InputEvent::Keyboard {
+                event: KeyboardEvent::Released { key, .. },
+                ..
+            }) => format!("release {key:?}"),
+            HostEvent::Input(InputEvent::MouseMoved { x, .. }) => format!("move {x}"),
+            HostEvent::Occluded { occluded } => format!("occluded {occluded}"),
+            _ => "other".to_owned(),
         }
-        let kinds: Vec<_> = got
-            .iter()
-            .map(|event| match event {
-                HostEvent::Input(InputEvent::Text { entry, .. }) => format!("text {}", entry.seq),
-                HostEvent::Occluded { occluded } => format!("occluded {occluded}"),
-                _ => "other".to_owned(),
-            })
-            .collect();
-        assert_eq!(kinds.len(), room + 2, "the fillers left, and three");
-        assert_eq!(kinds[room - 1..], ["text 1", "occluded true", "text 2"]);
+    }
+
+    fn now() -> EventTimestamp {
+        let at = Instant::now();
+        EventTimestamp::new(at, at, 0)
+    }
+
+    fn pointer_move(x: f32) -> HostEvent {
+        HostEvent::Input(InputEvent::MouseMoved {
+            x,
+            y: 0.0,
+            timestamp: now(),
+        })
+    }
+
+    fn press(key: Key) -> HostEvent {
+        HostEvent::Input(InputEvent::Keyboard {
+            event: KeyboardEvent::Pressed {
+                key,
+                physical_key: PhysicalKey::Unidentified,
+                modifiers: Modifiers::empty(),
+                repeat: false,
+                text: None,
+                command: None,
+            },
+            timestamp: now(),
+        })
+    }
+
+    fn release(key: Key) -> HostEvent {
+        HostEvent::Input(InputEvent::Keyboard {
+            event: KeyboardEvent::Released {
+                key,
+                physical_key: PhysicalKey::Unidentified,
+                modifiers: Modifiers::empty(),
+            },
+            timestamp: now(),
+        })
     }
 
     /// A fresh insert of "a", numbered `seq`.
     fn text(seq: u64) -> HostEvent {
-        let at = Instant::now();
         HostEvent::Input(InputEvent::Text {
             input: TextInputEvent::Insert {
                 text: "a".into(),
@@ -1510,16 +1545,68 @@ mod tests {
                 comp_start: seq,
             },
             typed: None,
-            timestamp: EventTimestamp::new(at, at, 0),
+            timestamp: now(),
         })
     }
 
-    /// Past its cap the outbox keeps only text inputs, and a closed
-    /// channel empties it.
+    /// A key-up the full channel refuses waits for room and arrives, so no
+    /// key is left held.
     #[test]
-    fn a_full_outbox_keeps_only_text_and_a_closed_channel_empties_it() {
-        let (events, rx) = create_window_channel(WakeSlot::new() as Arc<dyn QueueWaker>);
-        while events.send(HostEvent::Occluded { occluded: false }).is_ok() {}
+    fn a_key_up_the_full_channel_refuses_arrives() {
+        let (events, mut rx, room) = full_channel();
+        let outbox = Outbox::new(events);
+        outbox.send(release(Key::Character('a')));
+        assert!(outbox.waits(), "kept");
+        assert_eq!(received(&outbox, &mut rx, room), ["release Character('a')"]);
+    }
+
+    /// A Tab the full channel refuses waits for room, and the typing after
+    /// it queues behind it even when the channel has room by then, so it
+    /// goes to the field the Tab moved to.
+    #[test]
+    fn a_tab_the_full_channel_refuses_arrives_before_the_typing_after_it() {
+        let (events, mut rx, room) = full_channel();
+        let outbox = Outbox::new(events);
+        outbox.send(press(Key::Named(NamedKey::Tab)));
+        assert!(outbox.waits(), "kept");
+        rx.try_recv().expect("a filler");
+        outbox.send(text(1));
+        assert_eq!(
+            received(&outbox, &mut rx, room - 1),
+            ["press Named(Tab)", "text 1"]
+        );
+    }
+
+    /// With nothing waiting, a pointer move the full channel refuses is
+    /// dropped; any other event waits, and every event sent after it,
+    /// pointer moves included, queues behind it in order. (In the channel,
+    /// a refused event other than a move may still take a queued move's
+    /// place.)
+    #[test]
+    fn only_a_pointer_move_is_dropped_and_nothing_overtakes_a_waiting_event() {
+        let (events, mut rx, room) = full_channel();
+        let outbox = Outbox::new(events);
+        assert!(
+            !outbox.send(pointer_move(1.0)),
+            "a dropped move does not reach the loop"
+        );
+        assert!(!outbox.waits(), "dropped");
+        assert!(outbox.send(text(1)), "a refused text input waits");
+        outbox.send(pointer_move(2.0));
+        outbox.send(HostEvent::Occluded { occluded: true });
+        outbox.send(text(2));
+        let waiting: Vec<_> = outbox.waiting.borrow().iter().map(kind).collect();
+        assert_eq!(waiting, ["text 1", "move 2", "occluded true", "text 2"]);
+        let mut got = received(&outbox, &mut rx, room);
+        got.retain(|kind| !kind.starts_with("move"));
+        assert_eq!(got, ["text 1", "occluded true", "text 2"]);
+    }
+
+    /// Past its cap the outbox drops pointer moves and keeps every other
+    /// event, and a closed channel empties it.
+    #[test]
+    fn a_full_outbox_drops_only_pointer_moves_and_a_closed_channel_empties_it() {
+        let (events, rx, _) = full_channel();
         let outbox = Outbox::new(events);
         assert!(outbox.send(text(1)), "a refused text input waits");
         for _ in 1..OUTBOX_MAX {
@@ -1527,20 +1614,21 @@ mod tests {
         }
         assert_eq!(outbox.waiting.borrow().len(), OUTBOX_MAX);
         assert!(
-            !outbox.send(HostEvent::Occluded { occluded: true }),
-            "past the cap, a discrete event is dropped"
+            !outbox.send(pointer_move(1.0)),
+            "past the cap, a pointer move is dropped"
+        );
+        assert!(
+            outbox.send(release(Key::Character('a'))),
+            "past the cap, a key-up waits"
         );
         assert!(outbox.send(text(2)), "past the cap, a text input waits");
         let waiting = outbox.waiting.borrow();
+        let tail: Vec<_> = waiting.range(OUTBOX_MAX..).map(kind).collect();
         assert_eq!(
-            waiting.len(),
-            OUTBOX_MAX + 1,
-            "past the cap, the text input alone"
+            tail,
+            ["release Character('a')", "text 2"],
+            "the move dropped"
         );
-        assert!(matches!(
-            waiting.back(),
-            Some(HostEvent::Input(InputEvent::Text { entry, .. })) if entry.seq == 2
-        ));
         drop(waiting);
         drop(rx);
         assert!(!outbox.flush(), "a closed channel");
