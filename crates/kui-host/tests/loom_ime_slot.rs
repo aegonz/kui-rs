@@ -1,8 +1,8 @@
-//! loom model of the text client's snapshot slot (`src/app/ime_slot.rs`):
+//! loom models of the text client's snapshot slot (`src/app/ime_slot.rs`):
 //! the UI thread stores while the main thread loads. loom runs each model
 //! under every interleaving up to the preemption bound, and reports a
 //! write to a `loom::cell::UnsafeCell` that overlaps a live read with no
-//! happens-before edge, so a slot recycled while it is still read fails a
+//! happens-before edge, so a buffer written while it is read fails a
 //! model. Its limits (loom's README): `SeqCst` is treated as `AcqRel`, and
 //! load buffering is not explored. The slot uses no `SeqCst` and no fence.
 //!
@@ -24,19 +24,21 @@
 mod ime_slot;
 
 use ime_slot::ime_slot;
+use loom::sync::Arc;
+use loom::sync::atomic::{AtomicBool, Ordering};
 use loom::thread;
 
-/// The UI thread stores 1, 2 and 3 (the third recycles a slot) while the
-/// main thread loads twice. Each load is one whole store, never older than
-/// the last; every store finds a free slot (none waits); loom fails the
-/// model if a store writes a slot while a load's claim on it is live. Once
-/// quiet, a load gives the last store. Run from both ends.
+/// The UI thread stores 1, 2 and 3 (the third reuses the buffer the
+/// first load handed back) while the main thread loads three times. Each
+/// load is one whole store, never older than the last; loom fails the
+/// model if a store writes a buffer a load is reading. Once quiet, a load
+/// gives the last store. Run from both ends.
 fn model(writer_first: bool) {
     loom::model(move || {
         let (rx, mut tx) = ime_slot([0_u64; 2]);
         let read = move || {
             let mut last = 0;
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let value = rx.load();
                 assert_eq!(value[0], value[1], "torn store: {value:?}");
                 assert!(value[0] >= last, "loaded {} after {last}", value[0]);
@@ -46,7 +48,6 @@ fn model(writer_first: bool) {
         };
         let mut write = move || {
             for k in 1..=3 {
-                assert!(tx.free().is_some(), "store {k} would wait");
                 tx.store([k; 2]);
             }
         };
@@ -65,11 +66,34 @@ fn model(writer_first: bool) {
 }
 
 #[test]
-fn a_load_is_one_whole_store_and_no_store_waits_writer_first() {
+fn a_load_is_one_whole_store_never_older_writer_first() {
     model(true);
 }
 
 #[test]
-fn a_load_is_one_whole_store_and_no_store_waits_reader_first() {
+fn a_load_is_one_whole_store_never_older_reader_first() {
     model(false);
+}
+
+/// A load that happens after a store sees it: the UI thread stores 1 and
+/// 2, then raises a flag (the main thread's wake); a load after the flag
+/// is seen gives 2, though the fresh bit is read `Relaxed`.
+#[test]
+fn a_load_after_the_wake_sees_the_store() {
+    loom::model(|| {
+        let (rx, mut tx) = ime_slot([0_u64; 2]);
+        let woken = Arc::new(AtomicBool::new(false));
+        let wake = Arc::clone(&woken);
+        let writer = thread::spawn(move || {
+            tx.store([1; 2]);
+            tx.store([2; 2]);
+            wake.store(true, Ordering::Release);
+        });
+        let before = rx.load();
+        assert!(before[0] <= 2 && before[0] == before[1], "{before:?}");
+        if woken.load(Ordering::Acquire) {
+            assert_eq!(rx.load(), [2; 2], "a load after the wake");
+        }
+        writer.join().expect("writer");
+    });
 }
