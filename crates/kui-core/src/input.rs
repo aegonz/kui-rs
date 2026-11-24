@@ -495,10 +495,9 @@ pub enum Event<'a> {
         modifiers: Modifiers,
         /// What it typed.
         text: &'a str,
-        /// The editing command the host's text system picked for it, when
-        /// it picked one. The host does not pick any yet, so it is None.
-        /// A text field prefers it, and falls back to [`text_command`]'s
-        /// table when it is None.
+        /// The editing command the host's text system picked for it, or
+        /// None when it picked none. A text field prefers it, and falls
+        /// back to [`text_command`]'s table when it is None.
         command: Option<TextCommand>,
     },
 }

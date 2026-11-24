@@ -3,7 +3,7 @@ use std::ops::Range;
 use kui_types::{EditDirection, EditUnit, MarkedClause, TextCommand, Utf16Range};
 
 use super::{
-    Applied, CaretMap, Composition, Edit, EditBehavior, EditBuffer, PlainLine, Selection, is_break,
+    Applied, CaretMap, Composition, Edit, EditBehavior, EditBuffer, PlainLine, Selection,
     is_grapheme_boundary,
 };
 
@@ -225,14 +225,18 @@ fn an_insert_replaces_the_selection_and_snaps_past_a_joined_mark() {
 /// space; a multi-line one keeps them.
 #[test]
 fn a_single_line_turns_breaks_into_spaces() {
-    let typed = "a\r\nb\nc\u{2028}d\u{2029}e\rf";
+    let typed = "a\r\nb\nc\u{2028}d\u{2029}e\rf\u{85}g\u{B}h\u{C}i\u{1C}j\u{1E}k";
     let mut buffer = EditBuffer::new(true);
     let _ = apply(&mut buffer, insert(typed));
-    assert_eq!(buffer.text(), "a b c d e f");
+    assert_eq!(buffer.text(), "a b c d e f g h i j k");
     let _ = apply(&mut buffer, Edit::SetText(typed));
-    assert_eq!(buffer.text(), "a b c d e f", "a program's text too");
+    assert_eq!(
+        buffer.text(),
+        "a b c d e f g h i j k",
+        "a program's text too"
+    );
     let _ = apply(&mut buffer, marked("x\ny", 3));
-    assert_eq!(buffer.text(), "a b c d e fx y", "marked text too");
+    assert_eq!(buffer.text(), "a b c d e f g h i j kx y", "marked text too");
     let mut buffer = EditBuffer::new(false);
     let _ = apply(&mut buffer, insert(typed));
     assert_eq!(buffer.text(), typed);
@@ -649,6 +653,49 @@ fn an_unchanged_composition_reports_no_change() {
     };
     let applied = apply(&mut buffer, moved_caret);
     assert!(applied.selection && !applied.marked && !applied.text);
+    let unselected = [MarkedClause {
+        selected: false,
+        ..clauses[0]
+    }];
+    let narrower = [MarkedClause {
+        range: Utf16Range::new(0, 1),
+        selected: false,
+    }];
+    for clauses in [&unselected, &narrower] {
+        let step = Edit::SetMarked {
+            text: "ni",
+            selected: Utf16Range::empty(1),
+            clauses,
+            replace: None,
+        };
+        let applied = apply(&mut buffer, step);
+        assert!(
+            applied.marked && !applied.text && !applied.selection,
+            "{clauses:?}"
+        );
+        assert_eq!(buffer.clauses(), clauses);
+    }
+}
+
+/// An empty insert in place of the whole marked text deletes it, as an
+/// empty composition step does: a cancel. One that leaves some of it is a
+/// commit.
+#[test]
+fn an_empty_insert_over_the_mark_cancels_it() {
+    let mut buffer = EditBuffer::with_text("ab", true);
+    let _ = apply(&mut buffer, marked("xy", 2));
+    let applied = apply(&mut buffer, insert(""));
+    assert_eq!((buffer.text(), buffer.marked()), ("ab", None));
+    assert_eq!(applied.composition, Composition::Cancelled);
+    assert!(applied.marked && applied.text);
+    let _ = apply(&mut buffer, marked("xy", 2));
+    let part = Edit::Insert {
+        text: "",
+        replace: Some(Utf16Range::new(2, 3)),
+    };
+    let applied = apply(&mut buffer, part);
+    assert_eq!((buffer.text(), buffer.marked()), ("aby", None));
+    assert_eq!(applied.composition, Composition::Committed);
 }
 
 /// A two-line map whose second line holds a right-to-left run, inside a
@@ -736,13 +783,22 @@ fn a_map_past_the_text_is_clamped() {
     assert_eq!(buffer.selection(), Selection::caret(6));
     let _ = buffer.apply(moved(Left, Line, false), &Wide);
     assert_eq!(buffer.selection(), Selection::caret(6), "7 is past the end");
+    let _ = buffer.apply(Edit::SetSelection { anchor: 0, head: 0 }, &Wide);
+    let _ = buffer.apply(moved(Left, Line, false), &Wide);
+    assert_eq!(buffer.selection(), Selection::caret(0), "never forward");
+    let delete = Edit::Delete {
+        dir: Backward,
+        unit: Line,
+    };
+    assert_eq!(buffer.apply(delete, &Wide), Applied::default());
+    assert_eq!(buffer.text(), "a\u{1F600}b", "nothing ahead deleted");
 }
 
 /// Paragraph moves stop at each break, a CRLF whole; with the plain map a
 /// multi-line buffer's line is the whole text.
 #[test]
 fn paragraph_moves_stop_at_breaks() {
-    let text = "ab\r\ncd\nef\u{2029}gh";
+    let text = "ab\r\ncd\nef\u{2029}gh\u{85}ij\u{1E}kl";
     let mut buffer = EditBuffer::with_text(text, false);
     let mut at = |from: usize, dir: EditDirection, unit: EditUnit| {
         let _ = apply(
@@ -760,6 +816,10 @@ fn paragraph_moves_stop_at_breaks() {
     assert_eq!(at(0, Forward, EditUnit::Paragraph), 2, "before the CRLF");
     assert_eq!(at(8, Forward, EditUnit::Paragraph), 9);
     assert_eq!(at(13, Backward, EditUnit::Paragraph), 12, "after U+2029");
+    assert_eq!(at(13, Forward, EditUnit::Paragraph), 14, "before U+0085");
+    assert_eq!(at(17, Backward, EditUnit::Paragraph), 16, "after U+0085");
+    assert_eq!(at(16, Forward, EditUnit::Paragraph), 18, "before U+001E");
+    assert_eq!(at(20, Backward, EditUnit::Paragraph), 19, "after U+001E");
     assert_eq!(at(5, Backward, Line), 0, "the plain map's one line");
 }
 
@@ -828,6 +888,206 @@ fn word_moves_never_split_a_grapheme() {
     }
 }
 
+/// On the Mac an extending word move stops at the anchor rather than
+/// crossing it: back a word then forward returns to the caret, either way
+/// round. Elsewhere it crosses.
+#[test]
+fn a_word_extension_stops_at_the_anchor_on_the_mac() {
+    assert_eq!(
+        EditBehavior::NATIVE.extend_by_word_across_caret,
+        !cfg!(target_os = "macos")
+    );
+    let with = |across: bool| {
+        let mut buffer = caret_at("hello world foo", 9);
+        buffer.set_behavior(EditBehavior::NATIVE.with_extend_by_word_across_caret(across));
+        buffer
+    };
+    let mut buffer = with(false);
+    let _ = apply(&mut buffer, moved(Left, Word, true));
+    assert_eq!(buffer.selection(), Selection { anchor: 9, head: 6 });
+    let _ = apply(&mut buffer, moved(Right, Word, true));
+    assert_eq!(buffer.selection(), Selection::caret(9), "back to the caret");
+    let _ = apply(&mut buffer, moved(Right, Word, true));
+    assert_eq!(
+        buffer.selection(),
+        Selection {
+            anchor: 9,
+            head: 11
+        }
+    );
+    let _ = apply(&mut buffer, moved(Left, Word, true));
+    assert_eq!(buffer.selection(), Selection::caret(9), "and from ahead");
+
+    let mut buffer = with(true);
+    let _ = apply(&mut buffer, moved(Left, Word, true));
+    let _ = apply(&mut buffer, moved(Right, Word, true));
+    assert_eq!(
+        buffer.selection(),
+        Selection {
+            anchor: 9,
+            head: 11
+        }
+    );
+}
+
+/// A growing move to a paragraph's edge starts from the selection's near
+/// end, over several paragraphs, and keeps the far end as the anchor;
+/// a head-only one moves the head from where it is.
+#[test]
+fn a_paragraph_extension_grows_from_the_near_end() {
+    let text = "ab\ncdef\ngh";
+    let extend = |behavior: fn(EditBuffer) -> EditBuffer, anchor, head, dir| {
+        let mut buffer = behavior(EditBuffer::with_text(text, false));
+        let _ = apply(&mut buffer, Edit::SetSelection { anchor, head });
+        let _ = apply(&mut buffer, moved(dir, EditUnit::Paragraph, true));
+        buffer.selection()
+    };
+    assert_eq!(
+        extend(growing, 1, 8, Backward),
+        Selection { anchor: 8, head: 0 }
+    );
+    assert_eq!(
+        extend(growing, 8, 4, Forward),
+        Selection {
+            anchor: 4,
+            head: 10
+        }
+    );
+    assert_eq!(
+        extend(head_only, 1, 8, Backward),
+        Selection { anchor: 1, head: 8 },
+        "at a paragraph's start already"
+    );
+    assert_eq!(
+        extend(head_only, 8, 4, Forward),
+        Selection { anchor: 8, head: 7 }
+    );
+}
+
+/// A host's range next to marked text grows to graphemes but stops at the
+/// mark: the marked text survives, even inside a grapheme it joins, and a
+/// range ending on the mark's end keeps what follows.
+#[test]
+fn a_range_next_to_the_mark_never_takes_it() {
+    let range = |start, end| Some(Utf16Range::new(start, end));
+    // Committed e and U+0308, then marked U+0301: one grapheme.
+    let mut buffer = EditBuffer::with_text("e\u{308}", true);
+    let _ = apply(&mut buffer, marked("\u{301}", 1));
+    let mut insert_x = buffer.clone();
+    let _ = apply(
+        &mut insert_x,
+        Edit::Insert {
+            text: "X",
+            replace: range(0, 1),
+        },
+    );
+    assert_eq!(insert_x.text(), "X\u{301}", "the base only");
+    let cancel = Edit::SetMarked {
+        text: "",
+        selected: Utf16Range::empty(0),
+        clauses: &[],
+        replace: range(0, 1),
+    };
+    let applied = apply(&mut buffer, cancel);
+    assert_eq!(buffer.text(), "\u{301}");
+    assert_eq!(applied.composition, Composition::Committed);
+
+    // Marked a, then committed accents and b: one grapheme and a letter.
+    let mut buffer = EditBuffer::with_text("\u{301}\u{301}b", true);
+    let _ = apply(&mut buffer, Edit::SetSelection { anchor: 0, head: 0 });
+    let _ = apply(&mut buffer, marked("a", 1));
+    let mut over = buffer.clone();
+    let _ = apply(
+        &mut over,
+        Edit::Insert {
+            text: "X",
+            replace: range(2, 3),
+        },
+    );
+    assert_eq!(over.text(), "aXb", "grown back to the mark's end");
+    let mut at = buffer.clone();
+    let _ = apply(
+        &mut at,
+        Edit::Insert {
+            text: "X",
+            replace: range(2, 2),
+        },
+    );
+    assert_eq!(at.text(), "aX\u{301}\u{301}b", "an empty range too");
+    let step = Edit::SetMarked {
+        text: "c",
+        selected: Utf16Range::empty(1),
+        clauses: &[],
+        replace: range(0, 1),
+    };
+    let _ = apply(&mut buffer, step);
+    assert_eq!(buffer.text(), "c\u{301}\u{301}b", "the mark's own end");
+
+    // Marked conjoining jamo before a committed vowel and final.
+    let mut buffer = EditBuffer::with_text("\u{1161}\u{11A8}", true);
+    let _ = apply(&mut buffer, Edit::SetSelection { anchor: 0, head: 0 });
+    let _ = apply(&mut buffer, marked("\u{1100}", 1));
+    let _ = apply(
+        &mut buffer,
+        Edit::Insert {
+            text: "X",
+            replace: range(2, 3),
+        },
+    );
+    assert_eq!(buffer.text(), "\u{1100}X");
+}
+
+/// One right-to-left line holding a left-to-right run.
+struct RightToLeft;
+
+impl CaretMap for RightToLeft {
+    fn line(&self, text: &str, _at: usize) -> Range<usize> {
+        0..text.len()
+    }
+
+    fn left_is_backward(&self, _text: &str, _at: usize) -> bool {
+        true
+    }
+
+    fn line_left_is_backward(&self, _text: &str, _at: usize) -> bool {
+        false
+    }
+}
+
+/// In a right-to-left paragraph a move to a line's, a paragraph's or the
+/// text's edge takes the paragraph's direction, not the run's: Cmd-Left
+/// goes to the end, with Shift too.
+#[test]
+fn a_right_to_left_paragraph_turns_boundary_moves() {
+    let text = "hello world";
+    for unit in [Line, EditUnit::Paragraph, Document] {
+        let mut buffer = growing(EditBuffer::with_text(text, false));
+        let _ = buffer.apply(Edit::SetSelection { anchor: 3, head: 3 }, &RightToLeft);
+        let _ = buffer.apply(moved(Left, unit, false), &RightToLeft);
+        assert_eq!(buffer.selection(), Selection::caret(11), "{unit:?}");
+        let _ = buffer.apply(moved(Right, unit, false), &RightToLeft);
+        assert_eq!(buffer.selection(), Selection::caret(0), "{unit:?}");
+        let _ = buffer.apply(Edit::SetSelection { anchor: 3, head: 5 }, &RightToLeft);
+        let _ = buffer.apply(moved(Left, unit, true), &RightToLeft);
+        assert_eq!(
+            buffer.selection(),
+            Selection {
+                anchor: 3,
+                head: 11
+            },
+            "{unit:?}"
+        );
+    }
+    let mut buffer = EditBuffer::with_text(text, false);
+    let _ = buffer.apply(Edit::SetSelection { anchor: 3, head: 3 }, &RightToLeft);
+    let _ = buffer.apply(moved(Left, Grapheme, false), &RightToLeft);
+    assert_eq!(
+        buffer.selection(),
+        Selection::caret(2),
+        "the run's direction"
+    );
+}
+
 /// A seeded generator: the property runs below need no new dependency.
 struct Rng(u64);
 
@@ -872,6 +1132,9 @@ const PIECES: &[&str] = &[
     "\r",
     "\n",
     "\u{2029}",
+    "\u{85}",
+    "\u{B}",
+    "\u{1C}",
     "word",
     "x\u{308}",
     "\u{1F600}",
@@ -941,7 +1204,7 @@ fn check(buffer: &EditBuffer, rng: &mut Rng, context: &str) {
         }
     }
     if buffer.is_single_line() {
-        assert!(!text.contains(is_break), "{context}");
+        assert!(!text.contains(BREAKS), "{context}");
     }
     check_conversions(buffer, rng, context);
 }
@@ -982,13 +1245,58 @@ fn check_conversions(buffer: &EditBuffer, rng: &mut Rng, context: &str) {
     }
 }
 
+/// The mandatory line breaks (UAX #14's BK, CR, LF and NL) and the bidi
+/// paragraph separators U+001C..=U+001E: none may stay in a single line.
+const BREAKS: &[char] = &[
+    '\n', '\r', '\u{B}', '\u{C}', '\u{1C}', '\u{1D}', '\u{1E}', '\u{85}', '\u{2028}', '\u{2029}',
+];
+
 /// `text` as a buffer of this kind takes it.
 fn typed(text: &str, single: bool) -> String {
     if single {
-        text.replace("\r\n", " ").replace(is_break, " ")
+        text.replace("\r\n", " ").replace(BREAKS, " ")
     } else {
         text.to_owned()
     }
+}
+
+/// The bytes an edit with `replace` replaces, by brute force: the host's
+/// range clamped and taken the right way round; an end inside the marked
+/// text (its ends included) on its scalar; any other grown outward to a
+/// grapheme boundary but never across the mark; with no range, the marked
+/// text, else the selection.
+fn target_of(before: &EditBuffer, replace: Option<Utf16Range>) -> Range<usize> {
+    let text = before.text();
+    let marked = before.marked();
+    let Some(range) = replace else {
+        return marked.unwrap_or_else(|| before.selection().range());
+    };
+    let len = before.utf16_len();
+    let (a, b) = (range.start.min(range.end), range.start.max(range.end));
+    let inside = |at: usize| {
+        marked
+            .as_ref()
+            .is_some_and(|m| (m.start..=m.end).contains(&at))
+    };
+    let bound = |at: usize| text.is_char_boundary(at) && is_grapheme_boundary(text, at);
+    let floor = |at: usize| (0..=at).rev().find(|&at| bound(at));
+    let ceil = |at: usize| (at..=text.len()).find(|&at| bound(at));
+    let start = byte_of(text, (a as usize).min(len), false);
+    let start = match &marked {
+        _ if inside(start) => start,
+        Some(m) if m.end < start => floor(start).unwrap_or(0).max(m.end),
+        _ => floor(start).unwrap_or(0),
+    };
+    if a == b {
+        return start..start;
+    }
+    let end = byte_of(text, (b as usize).min(len), true);
+    let end = match &marked {
+        _ if inside(end) => end,
+        Some(m) if end < m.start => ceil(end).unwrap_or(text.len()).min(m.start),
+        _ => ceil(end).unwrap_or(text.len()),
+    };
+    start..end.max(start)
 }
 
 /// What an edit's flags and its composition edge say, against the
@@ -1012,28 +1320,44 @@ fn check_applied(
     );
     let marked = after.marked() != before.marked() || after.clauses() != before.clauses();
     assert_eq!(applied.marked, marked, "{context}: {edit:?} on {before:?}");
-    let edges: &[Composition] = match (before.marked().is_some(), after.marked().is_some()) {
-        (false, false) => &[Composition::None],
-        (false, true) => &[Composition::Started],
-        (true, false) => &[Composition::Committed, Composition::Cancelled],
-        (true, true) => &[Composition::None, Composition::Restarted],
+    // Whether the edit's target covers the whole old composition.
+    let covered = |replace| {
+        before.marked().is_some_and(|m| {
+            let target = target_of(before, replace);
+            target.start <= m.start && m.end <= target.end
+        })
     };
-    assert!(
-        edges.contains(&applied.composition),
-        "{context}: {edit:?} on {before:?}: {applied:?}"
+    let edge = match (before.marked().is_some(), after.marked().is_some(), edit) {
+        (false, false, _) => Composition::None,
+        (false, true, _) => Composition::Started,
+        (
+            true,
+            false,
+            Edit::SetMarked {
+                text: "", replace, ..
+            }
+            | Edit::Insert { text: "", replace },
+        ) if covered(replace) => Composition::Cancelled,
+        (true, false, _) => Composition::Committed,
+        (true, true, Edit::SetMarked { replace, .. }) if covered(replace) => Composition::None,
+        (true, true, _) => Composition::Restarted,
+    };
+    assert_eq!(
+        applied.composition, edge,
+        "{context}: {edit:?} on {before:?}"
     );
 }
 
-/// What an edit did to the text, against the buffer before it: an insert
-/// or a marked step replaces exactly its target; an end of the target
-/// inside marked text sits on the scalar the host named; a delete removes
-/// the selection, or one run next to the caret.
+/// What an edit did, against the buffer before it: an insert or a marked
+/// step replaces exactly the target [`target_of`] gives; a delete removes
+/// the selection, or one run next to the caret; an extending move keeps
+/// to the behaviour's rules.
 fn check_text(before: &EditBuffer, after: &EditBuffer, edit: Edit<'_>, context: &str) {
     let single = before.is_single_line();
     let (old, new) = (before.text(), after.text());
     match edit {
         Edit::Insert { text, replace } | Edit::SetMarked { text, replace, .. } => {
-            let target = before.target(replace);
+            let target = target_of(before, replace);
             let want = format!(
                 "{}{}{}",
                 &old[..target.start],
@@ -1041,13 +1365,6 @@ fn check_text(before: &EditBuffer, after: &EditBuffer, edit: Edit<'_>, context: 
                 &old[target.end..]
             );
             assert_eq!(new, want, "{context}: {edit:?} on {before:?}");
-            if let (Some(range), Some(marked)) = (replace, before.marked()) {
-                let len = before.utf16_len();
-                let start = byte_of(old, (range.start as usize).min(len), false);
-                if marked.contains(&start) {
-                    assert_eq!(target.start, start, "{context}: {edit:?} on {before:?}");
-                }
-            }
         }
         Edit::Delete { .. } if before.marked().is_none() => {
             let selection = before.selection();
@@ -1074,6 +1391,7 @@ fn check_text(before: &EditBuffer, after: &EditBuffer, edit: Edit<'_>, context: 
         }
         _ => {}
     }
+    check_extend(before, after, edit, context);
     if let Edit::SetMarked { text, .. } = edit
         && !text.is_empty()
     {
@@ -1081,6 +1399,39 @@ fn check_text(before: &EditBuffer, after: &EditBuffer, edit: Edit<'_>, context: 
         assert_eq!(
             &new[marked],
             typed(text, single),
+            "{context}: {edit:?} on {before:?}"
+        );
+    }
+}
+
+/// An extending move's rules, on unmarked text: a word move keeps the
+/// anchor and, unless the behaviour lets it, never crosses it; a move to a
+/// boundary that grows never shrinks the selection.
+fn check_extend(before: &EditBuffer, after: &EditBuffer, edit: Edit<'_>, context: &str) {
+    let Edit::Move {
+        unit, extend: true, ..
+    } = edit
+    else {
+        return;
+    };
+    if before.marked().is_some() {
+        return;
+    }
+    let (was, now) = (before.selection(), after.selection());
+    let behavior = before.behavior();
+    if unit == Word && !behavior.extend_by_word_across_caret {
+        let side = |head: usize| head.cmp(&was.anchor);
+        assert_eq!(now.anchor, was.anchor, "{context}: {edit:?} on {before:?}");
+        assert!(
+            was.is_caret() || now.is_caret() || side(now.head) == side(was.head),
+            "{context}: {edit:?} on {before:?}"
+        );
+    }
+    if matches!(unit, Line | EditUnit::Paragraph | Document) && behavior.grow_selection_to_boundary
+    {
+        let (was, now) = (was.range(), now.range());
+        assert!(
+            now.start <= was.start && was.end <= now.end,
             "{context}: {edit:?} on {before:?}"
         );
     }
@@ -1136,16 +1487,21 @@ fn random_edits_keep_every_invariant() {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let start = random_text(&mut rng, 6);
         let mut buffer = EditBuffer::with_text(&start, seed % 2 == 0);
-        buffer.set_behavior(EditBehavior::NATIVE.with_grow_selection_to_boundary(seed % 3 == 0));
+        buffer.set_behavior(
+            EditBehavior::NATIVE
+                .with_grow_selection_to_boundary(seed % 3 == 0)
+                .with_extend_by_word_across_caret(seed / 2 % 2 == 0),
+        );
         check(&buffer, &mut rng, &format!("seed {seed} start"));
         for step in 0..60 {
             let before = buffer.clone();
             let piece = random_text(&mut rng, 3);
-            let clauses = [MarkedClause {
+            let clauses = [(); 2].map(|()| MarkedClause {
                 range: random_range(&mut rng, &buffer),
-                selected: true,
-            }];
-            let edit = random_edit(&mut rng, &buffer, &piece, &clauses);
+                selected: rng.below(2) == 0,
+            });
+            let clauses = &clauses[..rng.below(3)];
+            let edit = random_edit(&mut rng, &buffer, &piece, clauses);
             let applied = apply(&mut buffer, edit);
             // Cheap: a failure names the seed and the step, which replay it.
             let context = format!("seed {seed} step {step}");
