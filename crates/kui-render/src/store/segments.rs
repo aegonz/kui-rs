@@ -132,6 +132,9 @@ pub(crate) struct Segment {
     pub(crate) clip_group: u32,
     pub(crate) runs: RunSpan,
     pub(crate) parts: [Part; DRAWN.len()],
+    /// The kinds whose parts hold a place: bit `slot` is set while
+    /// `parts[slot]` is not [`Place::None`].
+    pub(crate) kinds: u8,
     /// The segment's first entry in the store's painter list.
     pub(crate) painter: u32,
     /// Its place in the store's sorted order as the last sort left it, or
