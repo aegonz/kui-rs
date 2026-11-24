@@ -31,12 +31,13 @@
 //! - **The renderer** reaches no KUI crate but the plain data
 //!   ([`RENDERERS`]): `kui-render` only `kui-records` and `kui-types`; the
 //!   renderer bench also the crates the timing check steps (the core with
-//!   its text engine, the host and its frame crate), the counters and the
-//!   perf schema, and no other KUI crate, through any feature, but
-//!   `kui-app` behind `first-light-glyphs` alone (the glyph read's raster
-//!   source): the bench's default build and its plain `first-light` build
-//!   do not link it. (The bench's own test, `tests/headless.rs`, holds its
-//!   window crates to kui-host and first light.)
+//!   its text engine, the host and its frame crate, the widgets whose theme
+//!   switches it measures), the counters and the perf schema, and no other
+//!   KUI crate, through any feature, but `kui-app` behind
+//!   `first-light-glyphs` alone (the glyph read's raster source): the bench's
+//!   default build and its plain `first-light` build do not link it. (The
+//!   bench's own test, `tests/headless.rs`, holds its window crates to
+//!   kui-host and first light.)
 //! - **`kui-oracle`**, the pixel oracle the renderer is judged against,
 //!   reaches no KUI crate but `kui-records` and `kui-types` and no GPU or
 //!   window crate: it shares nothing with what it judges.
@@ -148,6 +149,10 @@ const RENDERERS: &[(&str, &[&str])] = &[
             // `testing` accessor
             // (`the_renderer_bench_links_kui_app_only_for_the_glyph_read`).
             "kui-app",
+            // The `widgets/` workloads' frames and the feel switch's render
+            // scene (ADR-055, theme-design.md §5): the bench measures the
+            // widgets, which no renderer crate depends on.
+            "kui-widgets",
         ],
     ),
 ];

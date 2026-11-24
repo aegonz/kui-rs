@@ -61,6 +61,9 @@ kui-render = { workspace = true, features = ["testing"] }
 # shape the same on every machine.
 kui-text = { workspace = true, features = ["testing"] }
 kui-types.workspace = true
+# The timing check's `widgets/` workloads and the feel switch's render scene:
+# the theme's switches and the builder, stepped headless.
+kui-widgets.workspace = true
 # getloadavg, recorded per run.
 libc = "0.2.186"
 # Used by the noop-device test today, and by the bench harness that is
