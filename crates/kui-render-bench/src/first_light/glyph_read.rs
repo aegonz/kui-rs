@@ -18,15 +18,22 @@
 //!   [`super::record::Summary`]'s paced rule): the unpaced rule takes the
 //!   target from the present call, which forgives a frame its build. A
 //!   miss event is the first late frame of a run of late frames, counted
-//!   in that frame's class; a late frame makes the ones behind it late.
-//!   The opening ([`OPENING_FRAMES`]) and FULL frames are left out.
+//!   in that frame's class; a late frame makes the ones behind it late,
+//!   the opening's ([`OPENING_FRAMES`]) and FULL ones too, which are left
+//!   out themselves. A frame the pacer never read ends a run.
+//! - **Compared frames**: presented, after the opening, not FULL. The
+//!   classes, the spreads and the check that some frame waited count
+//!   those; the cross-check against the renderer's waits counts every
+//!   frame, as the renderer does.
 //! - **The timeout path**: for timed-out frames, the wait (`wait_ns`), its
 //!   overrun past the configured wait (timer slack, the wake and the lock's
 //!   re-take after the condvar, together), and the atlas lock's waits
 //!   before it (`lock_wait_ns`). The frame pays `lock_wait_ns + wait_ns`.
 //! - **The echo's glass**: an ASCII echo's frame, or a fresh one's frame
-//!   when its raster landed inside the wait; else the first later frame
-//!   that landed late rasters (one echo is in flight at a time).
+//!   when its raster landed in that apply; when it overflowed, the first
+//!   later frame that landed late rasters, up to the next echo's frame (one
+//!   echo is in flight at a time). A raster never placed shows nothing: a
+//!   run with one is void (it drew less than it asked for).
 
 use kui_render::{GlyphStats, LockWaits};
 use serde::Serialize;
@@ -87,6 +94,7 @@ pub struct GlyphFrame {
     pub waited: u64,
     pub timed_out: u64,
     pub overflow: u64,
+    pub unplaced: u64,
     pub landed: u64,
     /// Landings of slots an earlier apply assigned (`late_frames`, summed).
     pub late_landed: u64,
@@ -110,6 +118,7 @@ impl GlyphFrame {
             waited: after.waited - before.waited,
             timed_out: after.timed_out - before.timed_out,
             overflow: after.overflow - before.overflow,
+            unplaced: after.unplaced - before.unplaced,
             landed: after.landed - before.landed,
             late_landed: (after.late_frames.iter())
                 .zip(&before.late_frames)
@@ -197,9 +206,10 @@ pub struct EchoRead {
     pub fresh_landed_late: u64,
     /// Echoes with no exact presented time for their glass.
     pub no_glass: u64,
-    /// ASCII echoes whose frame waited (each must not), and fresh ones
+    /// ASCII echoes whose frame waited or assigned a key that was not
+    /// resident (each must assign only resident keys), and fresh ones
     /// whose frame made no first use (each must).
-    pub ascii_waited: u64,
+    pub ascii_not_resident: u64,
     pub fresh_without_first_use: u64,
 }
 
@@ -212,6 +222,7 @@ pub struct GlyphSummary {
     pub waited: u64,
     pub timed_out: u64,
     pub overflow: u64,
+    pub unplaced: u64,
     pub late_landed: u64,
     /// Per class, in [`Class::ALL`]'s order.
     pub classes: Vec<ClassMisses>,
@@ -243,6 +254,7 @@ impl GlyphSummary {
             summary.waited += g.waited;
             summary.timed_out += g.timed_out;
             summary.overflow += g.overflow;
+            summary.unplaced += g.unplaced;
             summary.late_landed += g.late_landed;
             if g.waited > 1 || g.wait_taken != g.waited {
                 summary.refused.push(format!(
@@ -260,27 +272,36 @@ impl GlyphSummary {
                 summary.waited, run_waits.buckets, run_waits.taken
             ));
         }
-        if first_use_wait_ns > 0 && summary.waited == 0 {
-            summary
-                .refused
-                .push("no frame waited for a first use".to_owned());
+        if summary.unplaced > 0 {
+            summary.refused.push(format!(
+                "{} slots never placed (heap full, too large, colour, unknown face): \
+                 the frames drew less than they asked for",
+                summary.unplaced
+            ));
         }
         summary.classes = Self::misses(frames);
-        let compared: u64 = (summary.classes.iter())
+        let read = |class: Class| summary.classes[class as usize].frames;
+        if first_use_wait_ns > 0 && read(Class::TimedOut) + read(Class::Woken) == 0 {
+            summary
+                .refused
+                .push("no compared frame waited for a first use".to_owned());
+        }
+        let (compared, unread) = (summary.classes.iter())
             .filter(|c| c.class != Some(Class::Rest))
-            .map(|c| c.frames + c.unread)
-            .sum();
-        let unread: u64 = summary.classes.iter().map(|c| c.unread).sum();
+            .fold((0, 0), |(all, unread), c| {
+                (all + c.frames + c.unread, unread + c.unread)
+            });
         if unread * 100 > compared {
             summary.refused.push(format!(
                 "{unread} of {compared} compared frames have no pacer reading"
             ));
         }
+        let compared: Vec<GlyphFrame> = Self::compared(frames).map(|(_, g)| g).collect();
         let of = |class: Class, span: fn(&GlyphFrame, u64) -> i128| {
             Spread::of(
-                (glyph.iter())
-                    .filter(|(_, _, g)| g.class() == class)
-                    .map(|(_, _, g)| span(g, first_use_wait_ns)),
+                (compared.iter())
+                    .filter(|g| g.class() == class)
+                    .map(|g| span(g, first_use_wait_ns)),
             )
         };
         summary.timed_out_wait = of(Class::TimedOut, |g, _| i128::from(g.wait_ns));
@@ -291,15 +312,23 @@ impl GlyphSummary {
         summary.woken_wait = of(Class::Woken, |g, _| i128::from(g.wait_ns));
         if glyph.iter().any(|(_, _, g)| g.echo.is_some()) {
             let echo = Self::echo(frames, &glyph);
-            if echo.ascii_waited > 0 || echo.fresh_without_first_use > 0 {
+            if echo.ascii_not_resident > 0 || echo.fresh_without_first_use > 0 {
                 summary.refused.push(format!(
-                    "{} ASCII echoes waited and {} fresh ones made no first use",
-                    echo.ascii_waited, echo.fresh_without_first_use
+                    "{} ASCII echoes were not resident and {} fresh ones made no first use",
+                    echo.ascii_not_resident, echo.fresh_without_first_use
                 ));
             }
             summary.echo = Some(echo);
         }
         summary
+    }
+
+    /// The compared frames ([module doc](self)), with their glyph work.
+    fn compared(frames: &[FrameRecord]) -> impl Iterator<Item = (&FrameRecord, GlyphFrame)> {
+        (frames.iter())
+            .filter(|f| f.presented())
+            .skip(OPENING_FRAMES)
+            .filter_map(|f| Some((f, f.glyph.filter(|g| !g.full)?)))
     }
 
     /// Miss events by class ([module doc](self)).
@@ -311,21 +340,23 @@ impl GlyphSummary {
             })
             .collect();
         let mut behind_late = false;
-        for f in frames.iter().filter(|f| f.presented()).skip(OPENING_FRAMES) {
-            let Some(g) = f.glyph.filter(|g| !g.full) else {
-                behind_late = false;
-                continue;
-            };
-            let at = Class::ALL.iter().position(|c| *c == g.class()).unwrap_or(0);
-            let Some((late, floor)) = f.pace_late.zip(f.pace_floor) else {
-                classes[at].unread += 1;
-                behind_late = false;
-                continue;
-            };
-            let missed = late > floor;
-            classes[at].frames += 1;
-            classes[at].miss_events += u64::from(missed && !behind_late);
-            behind_late = missed;
+        for (n, f) in frames.iter().filter(|f| f.presented()).enumerate() {
+            let missed = f
+                .pace_late
+                .zip(f.pace_floor)
+                .map(|(late, floor)| late > floor);
+            let counted = f.glyph.filter(|g| n >= OPENING_FRAMES && !g.full);
+            if let Some(g) = counted {
+                let class = &mut classes[g.class() as usize];
+                match missed {
+                    Some(missed) => {
+                        class.frames += 1;
+                        class.miss_events += u64::from(missed && !behind_late);
+                    }
+                    None => class.unread += 1,
+                }
+            }
+            behind_late = missed.unwrap_or(false);
         }
         for class in &mut classes {
             class.per_1000 =
@@ -342,19 +373,19 @@ impl GlyphSummary {
             let Some(echo) = g.echo else { continue };
             let glass = match echo.kind {
                 EchoKind::Ascii => {
-                    read.ascii_waited += u64::from(g.waited > 0);
+                    read.ascii_not_resident +=
+                        u64::from(g.waited > 0 || g.assigned == 0 || g.assigned != g.resident);
                     f.presented_ns
                 }
                 EchoKind::Fresh => {
                     read.fresh_without_first_use += u64::from(g.requested == 0 && g.waited == 0);
-                    if g.overflow == 0 {
+                    if g.overflow > 0 {
+                        read.fresh_landed_late += 1;
+                        Self::late_glass(&frames[at + 1..])
+                    } else if g.unplaced == 0 && g.landed > g.late_landed {
                         f.presented_ns
                     } else {
-                        read.fresh_landed_late += 1;
-                        frames[at + 1..]
-                            .iter()
-                            .find(|later| later.glyph.is_some_and(|l| l.late_landed > 0))
-                            .and_then(|later| later.presented_ns)
+                        None
                     }
                 }
             };
@@ -371,6 +402,21 @@ impl GlyphSummary {
         read.ascii_ms = Dist::of(ascii);
         read.fresh_ms = Dist::of(fresh);
         read
+    }
+
+    /// The presented time of the first of `later` frames that landed late
+    /// rasters, up to the next echo's frame, inclusive.
+    fn late_glass(later: &[FrameRecord]) -> Option<u64> {
+        for f in later {
+            let Some(g) = f.glyph else { continue };
+            if g.late_landed > 0 {
+                return f.presented_ns;
+            }
+            if g.echo.is_some() {
+                return None;
+            }
+        }
+        None
     }
 
     /// One line for the terminal.

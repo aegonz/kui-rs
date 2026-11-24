@@ -650,8 +650,9 @@ fn feature_deps<'a>(bench: &'a Value, feature: &str) -> BTreeSet<&'a str> {
 /// except through its `first-light` feature (the demo window's binary,
 /// whose dependencies are exactly `kui-frame`, `objc2-app-kit` and `winit`),
 /// its `first-light-glyphs` feature (the glyph scenes' raster worker, in
-/// kui-app, which links winit for its own windows) and through kui-host, the window host, whose loop the timing check's
-/// `host/` workloads step with no window. Which KUI crates the bench may
+/// kui-app, which links winit for its own windows) and through kui-host,
+/// the window host, whose loop the timing check's `host/` workloads step
+/// with no window. Which KUI crates the bench may
 /// reach is kui-core's dependency gate's rule
 /// (`crates/kui-core/tests/dependency_gate.rs`).
 #[test]

@@ -544,11 +544,12 @@ fn renderer_crates_reach_only_their_kui_crates() {
     );
 }
 
-/// The bench links kui-app for first-light's glyph read only: its
-/// default build and its plain `first-light` build (every first-light arm
-/// that is not a glyph read) resolve without it, so their binaries stay
-/// what they were. The controls: both walks reach wgpu (a walk that
-/// stopped short fails), and `first-light-glyphs` does reach kui-app.
+/// The bench links kui-app, and turns on the renderer's `metrics`, for
+/// first-light's glyph read only: its default build and its plain
+/// `first-light` build (every first-light arm that is not a glyph read)
+/// resolve without either, so their binaries stay what they were. The
+/// controls: both walks reach wgpu (a walk that stopped short fails), and
+/// `first-light-glyphs` does reach kui-app and `metrics`.
 #[test]
 fn the_renderer_bench_links_kui_app_only_for_the_glyph_read() {
     for (build, features) in [
@@ -558,19 +559,37 @@ fn the_renderer_bench_links_kui_app_only_for_the_glyph_read() {
             &["--features", "kui-render-bench/first-light"][..],
         ),
     ] {
-        let graph = build_graph(&read_metadata(features));
-        let names = reached(&graph, "kui-render-bench");
+        let metadata = read_metadata(features);
+        let names = reached(&build_graph(&metadata), "kui-render-bench");
         assert!(names.contains("wgpu"), "{build}: {names:?}");
         assert!(
             !names.contains("kui-app"),
             "the bench's {build} build links kui-app"
         );
+        assert!(
+            !features_of(&metadata, "kui-render").contains("metrics"),
+            "the bench's {build} build turns on the renderer's metrics"
+        );
     }
-    let glyphs = build_graph(&read_metadata(&[
-        "--features",
-        "kui-render-bench/first-light-glyphs",
-    ]));
-    assert!(reached(&glyphs, "kui-render-bench").contains("kui-app"));
+    let metadata = read_metadata(&["--features", "kui-render-bench/first-light-glyphs"]);
+    assert!(reached(&build_graph(&metadata), "kui-render-bench").contains("kui-app"));
+    assert!(features_of(&metadata, "kui-render").contains("metrics"));
+}
+
+/// The resolved features of the workspace's `name` in `metadata`.
+fn features_of<'a>(metadata: &'a Value, name: &str) -> BTreeSet<&'a str> {
+    let id = (metadata["packages"].as_array().expect("packages").iter())
+        .find(|p| p["name"] == name && p["source"].is_null())
+        .and_then(|p| p["id"].as_str())
+        .expect("a workspace package");
+    let node = (metadata["resolve"]["nodes"].as_array())
+        .expect("resolve graph")
+        .iter()
+        .find(|n| n["id"] == id)
+        .expect("a resolved node");
+    (node["features"].as_array().expect("features").iter())
+        .filter_map(Value::as_str)
+        .collect()
 }
 
 #[test]
