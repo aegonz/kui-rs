@@ -1096,14 +1096,25 @@ impl PlaceCx<'_> {
         if rect[0] != x || rect[1] != y {
             rect[0] = x;
             rect[1] = y;
-            let entry = &mut self.entries[i];
-            if entry.moved != self.frame {
-                entry.moved = self.frame;
-                self.moved.push(child);
-                if entry.paints {
-                    list_paint_move(self.paint_moved, child);
-                }
-            }
+            self.list_move(child);
+        }
+    }
+
+    /// List `child`'s move, once a frame: in the frame's moves, and for
+    /// Paint when it paints or holds a node that does. Out of line: an
+    /// unmoved child, a layout's common case, keeps none of it live, so
+    /// `place` saves fewer registers.
+    #[inline(never)]
+    fn list_move(&mut self, child: NodeId) {
+        let entry = &mut self.entries[child.index() as usize];
+        if entry.moved == self.frame {
+            return;
+        }
+        entry.moved = self.frame;
+        let paints = entry.paints;
+        self.moved.push(child);
+        if paints {
+            self.paint_moved.push(child);
         }
     }
 
@@ -1117,16 +1128,12 @@ impl PlaceCx<'_> {
     }
 }
 
-/// List a move of a node that paints, or holds one, for Paint. Out of
-/// line: [`PlaceCx::place`] stays small enough to inline into a layout's
-/// loop over its children (`Grid` did not, with this push in it).
-#[inline(never)]
-fn list_paint_move(list: &mut Vec<NodeId>, child: NodeId) {
-    list.push(child);
-}
-
 /// Paint's writer: the frame's records, and queued writes (cells only
-/// Props reads). Only a node that declared a segment is painted.
+/// Props reads). Only a node that declared a segment
+/// ([`crate::node::MountSpec::segment`]) is painted. A node mounted
+/// without one never runs its `paint`: it records nothing, reads nothing
+/// and queues nothing, and no message says so. A body that draws declares
+/// a segment.
 pub struct PaintCx<'a> {
     pub(crate) node: NodeId,
     pub(crate) queue: &'a mut Queue,
