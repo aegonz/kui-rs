@@ -150,7 +150,7 @@ use super::record::{
     join_presented,
 };
 use super::scene::{BACKGROUND, BarSchedule, DemoScene};
-use super::threads::{self, Census, CpuTable, Priority};
+use super::threads::{self, Census, CpuTable, Priorities, Priority};
 use super::trail::TrailingPass;
 use crate::counters::{Region, Snapshot};
 use crate::noadapter::{EXIT_NO_ADAPTER, EXIT_PREFLIGHT_REFUSED};
@@ -1548,14 +1548,7 @@ impl FirstLight {
         let link_ticks = bridge.link_ticks.load(Ordering::Relaxed);
         let pacer = self.pacer_json();
         let gpu_end = self.gpu_end_json();
-        let run_s = end_ns.saturating_sub(start_ns) as f64 / 1e9;
-        let wakes = self.iterations.saturating_sub(self.built);
-        let frame_thread_wakes = json!({
-            "iterations": self.iterations,
-            "frames": self.built,
-            "wakes": wakes,
-            "per_s": if run_s > 0.0 { wakes as f64 / run_s } else { 0.0 },
-        });
+        let frame_thread_wakes = self.wakes_json(end_ns.saturating_sub(start_ns));
         let cpu = self.cpu_json(self.cpu_first, self.cpu_last.map(|(cpu, _)| cpu));
         let process_cpu = self.cpu_json(self.process_first, self.process_last);
         let thread_cpu = self.thread_cpu();
@@ -1589,6 +1582,7 @@ impl FirstLight {
             "startup (ms): {}",
             serde_json::to_string(&spans).unwrap_or_default()
         );
+        let _ = writeln!(out, "thread priority: {}", self.priority_json());
         drop(out);
         let check = self.display_check(summary.presented_per_s);
         let backing = self.backing(&check);
@@ -1617,6 +1611,7 @@ impl FirstLight {
                 "thread_cpu": thread_cpu,
                 "priority": priority,
                 "device_lock": device_lock,
+                "thread_priority": self.priority_json(),
                 "refused": check.refused,
                 "display_check": check,
                 "meta": self.meta,
@@ -1647,6 +1642,7 @@ impl FirstLight {
                 "thread_cpu": thread_cpu,
                 "priority": priority,
                 "device_lock": device_lock,
+                "thread_priority": self.priority_json(),
                 "gpu_util_after_pct": preflight::gpu_util(),
                 "windowserver_cpu_after_pct": windowserver_cpu_now(),
                 "loop_costs": LOOP_COSTS,
@@ -1666,6 +1662,40 @@ impl FirstLight {
             )),
             _ => Ok(()),
         }
+    }
+
+    /// The window loop's iterations, frames and wakes over a run of
+    /// `run_ns`.
+    fn wakes_json(&self, run_ns: u64) -> serde_json::Value {
+        let seconds = run_ns as f64 / 1e9;
+        let wakes = self.iterations.saturating_sub(self.built);
+        json!({
+            "iterations": self.iterations,
+            "frames": self.built,
+            "wakes": wakes,
+            "per_s": if seconds > 0.0 { wakes as f64 / seconds } else { 0.0 },
+        })
+    }
+
+    /// The frame thread's and the raster worker's priorities at both
+    /// censuses ([`Priorities`]).
+    fn priority_json(&self) -> serde_json::Value {
+        let Some(first) = &self.threads_first else {
+            return serde_json::Value::Null;
+        };
+        let last = self
+            .bridge
+            .threads_last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        json!({
+            "first_census": Priorities::of(first, first.taker),
+            "last_census": last.as_ref().map(|last| Priorities::of(last, first.taker)),
+            "note": "[base, current] (thread_extended_info's pth_priority, pth_curpri) of the \
+                frame thread (the first census's taker) and of each kui-raster thread. A process \
+                launched under some hosts (Claude.app) runs at 31 whatever its QoS asks, the \
+                owner's launch at 47 (F-337): a read at 31 is pessimistic",
+        })
     }
 
     /// When the bars change, and the window arms in force.

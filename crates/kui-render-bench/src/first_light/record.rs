@@ -39,6 +39,8 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
+use super::glyph_read::GlyphFrame;
+
 /// Consecutive late frames that make a stretch.
 pub const STRETCH_MIN_FRAMES: usize = 100;
 /// Refreshes late that a stretch frame is, at least.
@@ -209,6 +211,11 @@ pub struct FrameRecord {
     pub trail_begin_ns: Option<u64>,
     /// See `trail_begin_ns`.
     pub trail_end_ns: Option<u64>,
+    /// A glyph scene's frame: its glyph work
+    /// ([`super::glyph_read::GlyphFrame`]). Absent from other scenes'
+    /// files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub glyph: Option<GlyphFrame>,
 }
 
 impl FrameRecord {
@@ -252,6 +259,7 @@ impl FrameRecord {
             gpu_cost_ns: None,
             trail_begin_ns: None,
             trail_end_ns: None,
+            glyph: None,
         }
     }
 

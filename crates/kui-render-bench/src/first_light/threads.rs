@@ -63,6 +63,43 @@ pub struct ThreadTimes {
     pub cpu_ns: u64,
     /// Its base scheduling priority (`thread_extended_info.pth_priority`).
     pub base_priority: i32,
+    /// Its current scheduling priority (`thread_extended_info.pth_curpri`).
+    pub cur_priority: i32,
+}
+
+/// The frame thread's and the raster worker's priorities at one census.
+///
+/// A process launched under some hosts (Claude.app) runs its threads at
+/// base 31 whatever their QoS class asks for, where the owner's launch
+/// gives 47; a run at 31 reads late wakes the owner never sees (F-337).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Priorities {
+    /// `[base, current]` of the thread with the frame thread's id.
+    pub frame: Option<[i32; 2]>,
+    /// `[base, current]` of each `kui-raster` thread (the glyph worker a
+    /// frame may wait on).
+    pub raster: Vec<[i32; 2]>,
+}
+
+impl Priorities {
+    /// The priorities in `census` of the thread `frame` and of every
+    /// `kui-raster` thread.
+    pub fn of(census: &Census, frame: u64) -> Self {
+        let pair = |thread: &ThreadTimes| [thread.base_priority, thread.cur_priority];
+        Self {
+            frame: census
+                .threads
+                .iter()
+                .find(|thread| thread.id == frame)
+                .map(pair),
+            raster: census
+                .threads
+                .iter()
+                .filter(|thread| thread.name == "kui-raster")
+                .map(pair)
+                .collect(),
+        }
+    }
 }
 
 /// The process's threads at one instant.
@@ -455,6 +492,7 @@ mod mach {
             name,
             cpu_ns: u64::try_from(cpu.as_nanos()).unwrap_or(u64::MAX),
             base_priority: extended.pth_priority,
+            cur_priority: extended.pth_curpri,
         })
     }
 
@@ -546,6 +584,13 @@ mod mach {
                 "{priority:?}"
             );
             eprintln!("two censuses' priority: {}", priority.line());
+            // The kernel's priorities: a user thread's are in 1..=127.
+            let own = super::super::Priorities::of(&first, first.taker);
+            let [base, current] = own.frame.expect("the taker's priorities");
+            assert!(
+                (1..=127).contains(&base) && (1..=127).contains(&current),
+                "{own:?}"
+            );
             let table = CpuTable::of(&first, &last).expect("a table");
             let row = table
                 .threads
@@ -593,7 +638,7 @@ mod mach {
 
 #[cfg(test)]
 mod tests {
-    use super::{BaseCount, Census, CpuTable, Group, Priority, ThreadTimes};
+    use super::{BaseCount, Census, CpuTable, Group, Priorities, Priority, ThreadTimes};
 
     fn thread(id: u64, name: &str, cpu_ns: u64) -> ThreadTimes {
         ThreadTimes {
@@ -601,7 +646,35 @@ mod tests {
             name: name.to_owned(),
             cpu_ns,
             base_priority: 31,
+            cur_priority: 31,
         }
+    }
+
+    #[test]
+    fn the_priorities_are_the_frame_threads_and_each_raster_threads() {
+        let mut threads = vec![
+            thread(1, "", 0),
+            thread(7, "kui-first-light-frame", 0),
+            thread(9, "kui-raster", 0),
+        ];
+        threads[1].base_priority = 47;
+        threads[1].cur_priority = 46;
+        threads[2].cur_priority = 37;
+        let census = Census {
+            at_ns: 1,
+            taker: 7,
+            process_ns: 0,
+            role: None,
+            threads,
+        };
+        assert_eq!(
+            Priorities::of(&census, 7),
+            Priorities {
+                frame: Some([47, 46]),
+                raster: vec![[31, 37]],
+            }
+        );
+        assert_eq!(Priorities::of(&census, 8).frame, None);
     }
 
     #[test]

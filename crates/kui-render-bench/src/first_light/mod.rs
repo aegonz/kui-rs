@@ -5,6 +5,8 @@
 //! - [`args`]: the flags, one measured arm per run.
 //! - [`record`]: the per-frame records and the summary math (target,
 //!   lateness, stretches, coverage), headless.
+//! - [`glyph_read`]: a glyph scene's per-frame glyph work and its summary
+//!   (the first-use waits, misses by class, the echo), headless.
 //! - [`scene`]: the bars and the crosshair, and when the bars change.
 //! - [`placement`]: where the window goes, and whether a run stayed on the
 //!   display it named (a run that did not is refused).
@@ -19,6 +21,7 @@
 //!   exists, the demo stands in for it as the loop's user.
 
 pub mod args;
+pub mod glyph_read;
 pub mod placement;
 pub mod record;
 pub mod scene;

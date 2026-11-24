@@ -39,6 +39,35 @@ pub mod incremental;
 pub use floors::ALLOC_WARM_UP;
 pub use harness::{Env, Harness, Step};
 
+/// Start `device`'s raster worker over `fonts`, as a window of this crate
+/// starts it.
+///
+/// It runs on a `kui-raster` thread at user-interactive QoS, which builds
+/// the product's raster source first. For a measurement that drives its
+/// own renderer and must raster with that source (first-light's glyph
+/// scenes). Dropped, the guard stops the worker and waits for its thread,
+/// for 100 ms at most. `None` when the device has a worker already or the
+/// thread could not start.
+pub fn start_glyph_worker(
+    device: &Arc<DeviceShared>,
+    fonts: &Arc<FontLibrary>,
+) -> Option<GlyphWorkerGuard> {
+    crate::glyphs::GlyphWorker::start(device, fonts)
+        .map(|worker| GlyphWorkerGuard { _worker: worker })
+}
+
+/// A raster worker [`start_glyph_worker`] started: dropping it stops the
+/// worker.
+pub struct GlyphWorkerGuard {
+    _worker: crate::glyphs::GlyphWorker,
+}
+
+impl std::fmt::Debug for GlyphWorkerGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GlyphWorkerGuard").finish_non_exhaustive()
+    }
+}
+
 /// The process's font library: the bundled IBM Plex Sans alone
 /// ([`kui_text::testing::plex_sans`]), built once.
 pub fn font_library() -> &'static FontLibrary {
