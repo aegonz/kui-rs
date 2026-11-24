@@ -1,0 +1,31 @@
+[package]
+name = "kui-widgets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "KUI's component layer: the view builder and its containers, then widgets, the theme and the elevation molds"
+license.workspace = true
+repository.workspace = true
+keywords = ["gui", "widgets", "kui"]
+categories = ["gui"]
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Count the node table's refusals (`kui_widgets::metrics`), which a
+# release build otherwise goes on past unseen; a build without it keeps no
+# atomic. `kui/metrics` turns it on.
+metrics = []
+
+[dependencies]
+# Components and widgets are kui-core bodies, bound by its keyed
+# reconcile; the containers are its layout bodies.
+kui-core.workspace = true
+
+[dev-dependencies]
+# Driving a window's phases headless needs a frame delta.
+kui-records.workspace = true
+# The warm-Build allocation test (`tests/allocations.rs`).
+kui-counters.workspace = true

@@ -16,6 +16,10 @@
 //!   KUI dependency, normal and dev alike, is `kui`, and no other crate
 //!   depends on `kui` (M1 exit 1). Neither the core nor the host reaches
 //!   either.
+//! - **The widgets** (w-design §2): `kui-widgets`' closure reaches no
+//!   crate the core must not, and among KUI crates only the core and what
+//!   the core may reach ([`WIDGETS_ALLOWED`]). Neither the core nor the
+//!   host reaches it.
 //! - **The leaf crates** (ADR-049 decision 1): `kui-types`, `kui-records`
 //!   and `kui-text` are shared by the core, the renderer and the host, so
 //!   none reaches a GPU, window or objc2 crate ([`gpu_or_window`]), and each
@@ -64,6 +68,7 @@ const CORE_FORBIDDEN: &[&str] = &[
     "kui-app",
     "kui",
     "kui-reference",
+    "kui-widgets",
 ];
 
 /// The KUI crates `kui-core`'s closure may reach: the plain data and the
@@ -72,17 +77,22 @@ const CORE_FORBIDDEN: &[&str] = &[
 const CORE_ALLOWED: &[&str] = &["kui-records", "kui-text", "kui-types"];
 
 /// Crates the host must never reach: the core and the crates above it.
-const HOST_FORBIDDEN: &[&str] = &["kui-core", "kui-app", "kui", "kui-reference"];
+const HOST_FORBIDDEN: &[&str] = &["kui-core", "kui-app", "kui", "kui-reference", "kui-widgets"];
 
 /// The facade's direct normal dependencies: exactly these, all KUI crates,
-/// since it only re-exports them. kui-widgets joins with W1a.
+/// since it only re-exports them.
 const FACADE_DIRECT: &[&str] = &[
     "kui-app",
     "kui-core",
     "kui-records",
     "kui-text",
     "kui-types",
+    "kui-widgets",
 ];
+
+/// The KUI crates `kui-widgets`' closure may reach: the core and the
+/// crates the core may reach.
+const WIDGETS_ALLOWED: &[&str] = &["kui-core", "kui-records", "kui-text", "kui-types"];
 
 /// Each leaf crate and the KUI crates its closure may reach.
 const LEAVES: &[(&str, &[&str])] = &[
@@ -288,6 +298,19 @@ fn the_core_reaches_only_its_listed_kui_crates() {
     assert!(names.contains("kui-types"), "{names:?}");
     let offenders = kui_outside(graph, &names, CORE_ALLOWED);
     assert!(offenders.is_empty(), "kui-core reaches {offenders:?}");
+}
+
+/// The widgets reach no window, GPU or host crate (the core's forbidden
+/// list, which names `kui-widgets` itself: the walk leaves the root out),
+/// and no KUI crate the core may not. The control: they do reach the core.
+#[test]
+fn the_widgets_reach_the_core_and_nothing_the_core_may_not() {
+    let graph = graph();
+    assert_reaches_none(graph, "kui-widgets", CORE_FORBIDDEN);
+    let names = reached(graph, "kui-widgets");
+    assert!(names.contains("kui-core"), "{names:?}");
+    let offenders = kui_outside(graph, &names, WIDGETS_ALLOWED);
+    assert!(offenders.is_empty(), "kui-widgets reaches {offenders:?}");
 }
 
 #[test]

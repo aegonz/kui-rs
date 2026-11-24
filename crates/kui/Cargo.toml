@@ -16,12 +16,15 @@ workspace = true
 [features]
 # kui-app's headless harness, as `kui::testing`.
 testing = ["kui-app/testing"]
+# kui-widgets' count of the node table's refusals, as
+# `kui::widgets::metrics`.
+metrics = ["kui-widgets/metrics"]
 
-# Exactly these KUI crates (kui-core's `tests/dependency_gate.rs`); the
-# widgets join with W1a.
+# Exactly these KUI crates (kui-core's `tests/dependency_gate.rs`).
 [dependencies]
 kui-app.workspace = true
 kui-core.workspace = true
 kui-records.workspace = true
 kui-text.workspace = true
 kui-types.workspace = true
+kui-widgets.workspace = true
