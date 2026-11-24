@@ -40,6 +40,7 @@ mod qos;
 mod raster;
 mod raster_faces;
 mod separators;
+mod shape_cache;
 mod style;
 #[cfg(feature = "testing")]
 pub mod testing;

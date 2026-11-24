@@ -361,12 +361,11 @@ fn a_miss_reuses_the_engines_buffer() {
 
 /// What a shape hit costs, per width lane, through an engine: the fastest
 /// of 7 repeats of 400 rounds over 256 texts, in nanoseconds per hit. Each
-/// lane runs in a fresh engine whose first entry is another text, so no
-/// timed hit moves the least recently used entry, and that holds the
-/// texts' unbounded entries only where the lane says. Lanes: no width; a
-/// width the text fits, served from the unbounded entry; a width it wraps
-/// at, its own entry after a look at the unbounded one, and with no
-/// unbounded entry to look at; an ellipsis label that fits, served from
+/// lane runs in a fresh engine whose first entry is another text, and that
+/// holds the texts' unbounded entries only where the lane says. Lanes: no
+/// width; a width the text fits, served from the unbounded entry; a width
+/// it wraps at, its own entry after a look at the unbounded one, and with
+/// no unbounded entry to look at; an ellipsis label that fits, served from
 /// the unbounded entry; one the ellipsis cuts, its own entry after a look
 /// at the label's unbounded one. Every timed lookup hits and allocates
 /// nothing. Timing, so ignored: run it in release with `--ignored
@@ -479,9 +478,9 @@ fn spread(times: &mut [u32]) -> [u32; 4] {
 /// do. Lanes: no width, one entry per text; a width the texts fit,
 /// served from their unbounded entries; widths the texts wrap at and the
 /// label is cut at, each text with its unbounded entry and its own (5,000
-/// texts). Every timed lookup hits, moves its entry to the newest end and
-/// allocates nothing. Timing, so ignored: run it in release with
-/// `--ignored --nocapture`.
+/// texts). Every timed lookup hits, marks its entry used (a write the
+/// first time only) and allocates nothing. Timing, so ignored: run it in
+/// release with `--ignored --nocapture`.
 #[test]
 #[ignore = "timing: run in release with --ignored --nocapture"]
 fn full_cache_hit_costs() {
@@ -573,14 +572,14 @@ fn full_cache_hit_costs() {
 }
 
 /// What a miss costs with the engine's cache full, so each miss also
-/// evicts the least recently used shape: the median, 99th and 99.9th
+/// drops a shape the clock hand finds unused: the median, 99th and 99.9th
 /// percentile and the largest of 300,000 misses one by one, and the
 /// misses over 20 and 50 µs. A miss is the shaping, the entry's text and
-/// the table's insert. The engine's table does not rehash within these
-/// misses: `engine::tests::a_full_cache_rehashes_rarely` counts and times
-/// its rehashes. A table crowded toward room for only its capacity would,
-/// about every 218,000 misses. Timing, so ignored: run it in release with `--ignored
-/// --nocapture`.
+/// the table's insert. The engine's table never rehashes:
+/// `shape_cache::tests::a_full_cache_never_rehashes` times its inserts
+/// against the hashbrown table it replaced, which, with room for only the
+/// capacity, rehashed about every 218,000 misses. Timing, so ignored: run
+/// it in release with `--ignored --nocapture`.
 #[test]
 #[ignore = "timing: run in release with --ignored --nocapture"]
 fn full_cache_miss_costs() {
