@@ -2,6 +2,9 @@
 //!
 //! The tests share the GPU, so each takes [`GPU`] first. Without an adapter
 //! they fail, unless `KUI_RENDER_NO_GPU_OK=1` says the machine has none.
+//! A control that needs the GPU still busy, which a loaded CPU can take
+//! away, makes its test inconclusive rather than failed, unless
+//! `KUI_GPU_CONTROLS=strict` ([`vouched`], F-356).
 
 use std::hint::black_box;
 use std::io::Write;
@@ -82,6 +85,66 @@ fn degenerate(run: &RunResult) -> (u64, usize, usize) {
     (bad, timed, rendered)
 }
 
+/// Runs of [`resolve_after_completion_is_valid`]'s arms and control before
+/// the test is inconclusive (F-356). The control reads stale ends only
+/// while the GPU is still busy when the same-submit resolve runs; a loaded
+/// CPU can let the GPU finish first (14 of 200 at a load of 42, the floor
+/// of 2026-11-24). The arms' own assertions hold on every run.
+const ATTEMPTS: usize = 5;
+
+/// Set to `strict`, a test none of whose runs its control vouched for
+/// fails instead of passing as inconclusive. Quiet slots and A/A batteries
+/// set it, so that on a quiet machine the control must show the failure it
+/// guards. Unset or empty, the test is lenient; any other value fails it.
+/// kui-host's GPU controls read the same variable (F-11).
+const CONTROLS_ENV: &str = "KUI_GPU_CONTROLS";
+
+/// Whether [`CONTROLS_ENV`] asks for strict controls. A value other than
+/// `strict` or empty is a mistake (a typo would quietly be lenient), and
+/// fails the test.
+fn strict_controls() -> bool {
+    match std::env::var(CONTROLS_ENV) {
+        Ok(value) if value == "strict" => true,
+        Ok(value) if value.is_empty() => false,
+        Err(std::env::VarError::NotPresent) => false,
+        other => panic!("{CONTROLS_ENV}={other:?}: only `strict` is known"),
+    }
+}
+
+/// Run `attempt` until its control vouches for it, at most [`ATTEMPTS`]
+/// times. Each attempt checks the arms' own assertions (a failed one fails
+/// the test, whatever the control showed) and returns `Err(why)` when its
+/// control could not vouch. When no run vouched, the test passes with one
+/// line on the process's stderr, written past the test harness's capture
+/// so that the floor's log records it:
+/// `INCONCLUSIVE: <test> (kui-render-bench harness_gpu): no run of <n> could vouch: <why>`;
+/// with [`CONTROLS_ENV`] set to `strict` it fails instead.
+fn vouched(test: &str, mut attempt: impl FnMut() -> Result<(), String>) {
+    let strict = strict_controls();
+    let mut reason = String::new();
+    for run in 1..=ATTEMPTS {
+        match attempt() {
+            Ok(()) => return,
+            Err(why) => {
+                eprintln!("{test}: run {run} of {ATTEMPTS} not kept: {why}");
+                reason = why;
+            }
+        }
+    }
+    let line = format!(
+        "{test} (kui-render-bench harness_gpu): no run of {ATTEMPTS} could vouch: {reason}"
+    );
+    assert!(!strict, "{line} ({CONTROLS_ENV}=strict)");
+    // Past the capture: libtest captures `eprintln!`, not the handle.
+    let _ = writeln!(std::io::stderr().lock(), "INCONCLUSIVE: {line}");
+}
+
+/// A resolve after the frame completed reads every frame's passes, fresh,
+/// in both modes. The control, run after the arms on each attempt: a
+/// resolve in the frame's own submission (the measured failure) reads a
+/// stale end on most frames, which shows that the arms ran while the GPU
+/// was still busy, so their clean reading means something. Without that,
+/// the attempt is not kept ([`vouched`]).
 #[test]
 fn resolve_after_completion_is_valid() {
     let _gpu = GPU
@@ -90,27 +153,31 @@ fn resolve_after_completion_is_valid() {
     let Some(mut scene) = open("synthetic/fill") else {
         return;
     };
-    for mode in [Mode::Wait, Mode::Free] {
+    vouched("resolve_after_completion_is_valid", || {
+        for mode in [Mode::Wait, Mode::Free] {
+            let run = harness::run(
+                scene.as_mut(),
+                &spec(Pace::BackToBack, mode, 600, Placement::AfterCompletion),
+                None,
+            );
+            let (bad, timed, rendered) = degenerate(&run);
+            assert_eq!((bad, timed, rendered), (0, 600, 600), "{mode:?}");
+        }
         let run = harness::run(
             scene.as_mut(),
-            &spec(Pace::BackToBack, mode, 600, Placement::AfterCompletion),
+            &spec(Pace::BackToBack, Mode::Wait, 200, Placement::SameSubmit),
             None,
         );
-        let (bad, timed, rendered) = degenerate(&run);
-        assert_eq!((bad, timed, rendered), (0, 600, 600), "{mode:?}");
-    }
-    // The measured failure: a resolve in the frame's own submission reads a
-    // stale end value.
-    let run = harness::run(
-        scene.as_mut(),
-        &spec(Pace::BackToBack, Mode::Wait, 200, Placement::SameSubmit),
-        None,
-    );
-    let (bad, _, rendered) = degenerate(&run);
-    assert!(
-        bad as usize * 2 > rendered,
-        "a same-submit resolve should read stale ends on most frames: {bad} of {rendered}"
-    );
+        let (bad, _, rendered) = degenerate(&run);
+        if bad as usize * 2 > rendered {
+            Ok(())
+        } else {
+            Err(format!(
+                "a same-submit resolve read stale ends on only {bad} of {rendered} frames (it \
+                 must on most): the GPU was done before the resolve ran"
+            ))
+        }
+    });
 }
 
 /// The 1-minute load above which `pacing_detects_overrun` skips its light
