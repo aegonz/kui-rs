@@ -521,7 +521,7 @@ fn strict_controls() -> bool {
 /// that every floor step records it, in the form
 /// `INCONCLUSIVE(kui-host <tag>): <test>: no run of <n> could vouch: <why>`;
 /// with [`CONTROLS_ENV`] set to `strict` the test fails instead.
-fn vouched<T>(
+pub(super) fn vouched<T>(
     tag: &str,
     test: &str,
     mut attempt: impl FnMut() -> Option<Result<T, String>>,
