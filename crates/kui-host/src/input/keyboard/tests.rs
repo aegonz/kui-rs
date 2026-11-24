@@ -340,6 +340,9 @@ fn a_physical_keys_scancode_is_the_virtual_key_code() {
     assert_eq!(code(PhysicalKeyCode::KeyQ), Some(12));
     assert_eq!(code(PhysicalKeyCode::Digit1), Some(18));
     assert_eq!(code(PhysicalKeyCode::Numpad1), Some(83));
+    // The ISO section key (0x0a) also comes as `Backquote`: one code for both.
+    assert_eq!(code(PhysicalKeyCode::Backquote), Some(0x32));
+    assert_eq!(code(PhysicalKeyCode::CapsLock), None);
     assert_eq!(PhysicalKey::Unidentified.scancode(), None);
 }
 

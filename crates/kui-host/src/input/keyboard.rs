@@ -58,10 +58,13 @@ pub enum PhysicalKey {
 }
 
 impl PhysicalKey {
-    /// The platform's own code for the key (on macOS, the virtual key
-    /// code), the same for its press, repeats and release whatever the
-    /// layout or the modifiers held. `None` for an unidentified key, and
-    /// on a platform winit gives no code for.
+    /// The platform's code for the key (on macOS, the virtual key code),
+    /// the same for its press, repeats and release whatever the layout or
+    /// the modifiers held. It is winit's code for this [`PhysicalKeyCode`],
+    /// so keys winit names alike share one: on macOS the ISO section key
+    /// and the grave key are both `Backquote`, code 0x32. `None` for an
+    /// unidentified key, for a key winit has no code for (macOS's Caps
+    /// Lock), and on a platform winit gives no codes on.
     #[inline]
     pub fn scancode(self) -> Option<u32> {
         match self {
