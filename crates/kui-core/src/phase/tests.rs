@@ -788,11 +788,13 @@ fn a_reader_left_on_a_removed_state_is_not_woken_by_its_reused_id() {
     w.phases.check_edges().unwrap();
 }
 
-/// Reads a removed state's locals among a kept state's local, in Paint:
-/// `gone`'s 0, `kept`'s 0, `gone`'s 1, while `reads_gone` holds.
+/// Reads a removed state's locals around a kept state's local, in Paint:
+/// `gone`'s `around.0`, `kept`'s 0, `gone`'s `around.1`, while
+/// `reads_gone` holds.
 struct Between {
     gone: StateId<Cells>,
     kept: StateId<Cells>,
+    around: (usize, usize),
     reads_gone: bool,
     paints: u32,
 }
@@ -803,22 +805,21 @@ impl Body for Between {
         let kept = &rd.state(self.kept).locals[0];
         if self.reads_gone {
             let gone = rd.state(self.gone);
-            rd.local(&gone.locals[0]);
+            rd.local(&gone.locals[self.around.0]);
             rd.local(kept);
-            rd.local(&gone.locals[1]);
+            rd.local(&gone.locals[self.around.1]);
         } else {
             rd.local(kept);
         }
     }
 }
 
-/// Freeing a source closes up each live reader's list over the entry it
-/// named (F-370): a reader whose Paint read a removed state's two locals
-/// around a kept one keeps that one read alone, its reverse entry's back
-/// pointer moved with it, so the kept local's change still wakes it (the
-/// positive control), and the removed ids, taken again, do not.
-#[test]
-fn a_freed_source_closes_up_its_readers_lists() {
+/// A reader whose Paint read a removed state's locals `around` a kept
+/// local (see [`Between`]) keeps that one read alone after the removal,
+/// its reverse entry's back pointer moved with it, so the kept local's
+/// change still wakes it (the positive control), and the removed ids,
+/// taken again, do not.
+fn closes_up(around: (usize, usize)) {
     let mut w = Window::new(config(), 1, 0);
     let gone = w.phases.lease().insert_state(|cx| Cells {
         locals: Box::new([cx.local(1), cx.local(2)]),
@@ -828,6 +829,7 @@ fn a_freed_source_closes_up_its_readers_lists() {
     let body = Between {
         gone,
         kept,
+        around,
         reads_gone: true,
         paints: 0,
     };
@@ -859,6 +861,21 @@ fn a_freed_source_closes_up_its_readers_lists() {
     w.frame();
     assert_eq!(paints(&mut w), before + 1, "the freed ids do not");
     w.phases.check_edges().unwrap();
+}
+
+/// Freeing a source closes up each live reader's list over the entry it
+/// named (F-370): two freed sources around a kept read.
+#[test]
+fn a_freed_source_closes_up_its_readers_lists() {
+    closes_up((0, 1));
+}
+
+/// One freed source read twice around a kept read: closing the list up
+/// over the first entry moves the second, whose reverse entry, later in
+/// the same source's list, is read afresh at its new place.
+#[test]
+fn a_freed_source_read_twice_closes_up_both_entries() {
+    closes_up((0, 0));
 }
 
 /// An inbox a state owns is drained by the frame's ingest into the state,

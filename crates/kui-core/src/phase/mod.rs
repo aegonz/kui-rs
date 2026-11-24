@@ -2863,11 +2863,11 @@ impl Lease<'_> {
     /// them (F-370): a reader still mounted keeps its other reads, so a
     /// later state that takes the ids wakes none of the old readers, and a
     /// first write there is classed by its own readers alone. Returns
-    /// whether it existed. The inboxes go first (each closed, its id freed), so a
-    /// state whose drop joins its feed thread finds that thread's pushes
-    /// refused, not waiting on a full inbox. The state is dropped, not
-    /// handed back, so no local whose id was freed can move into another
-    /// state.
+    /// whether it existed. The inboxes go first (each closed, its id
+    /// freed), so a state whose drop joins its feed thread finds that
+    /// thread's pushes refused, not waiting on a full inbox. The state is
+    /// dropped, not handed back, so no local whose id was freed can move
+    /// into another state.
     #[must_use = "false: the state was removed already"]
     pub fn remove_state<S: Send + 'static>(&mut self, id: StateId<S>) -> bool {
         let phases = &mut *self.phases;
@@ -2888,7 +2888,11 @@ impl Lease<'_> {
                 edges.remove_memo(&tree.table, memo, visits);
                 memos.remove(memo);
             }
-            Freed::Source(src) => edges.free_source(&tree.table, src, visits),
+            Freed::Source(src) => {
+                edges.free_source(&tree.table, src, visits, |reader| {
+                    memos.drop_dead_inputs(reader);
+                });
+            }
         })
     }
 
