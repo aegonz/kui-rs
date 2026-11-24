@@ -38,7 +38,8 @@ pub use kui_types::Point;
 /// Text editing's vocabulary: what an editing key asks of a text field
 /// ([`Event::Key`]'s `command`).
 pub use kui_types::{
-    EditDirection, EditUnit, ImeSnapshot, ImeSnapshotLocal, TextCommand, TextEntry, Utf16Range,
+    EditDirection, EditUnit, ImeReplace, ImeSnapshot, ImeSnapshotLocal, TextCommand, TextEntry,
+    Utf16Range,
 };
 
 pub use command::text_command;
@@ -396,6 +397,8 @@ pub enum TextInput {
         /// A key typed it, with these modifiers held: at a focus that
         /// takes no text, it goes as that key.
         typed: Option<Modifiers>,
+        /// The range it replaces, as the host read it.
+        replace: Option<ImeReplace>,
     },
     /// The composition's text is now `text`, with `selected` selected in
     /// it; empty text cancels the composition.
@@ -405,6 +408,8 @@ pub enum TextInput {
         /// The selection within `text`, in UTF-16 units, as the host gave
         /// it (unclamped).
         selected: Utf16Range,
+        /// The range it replaces, as the host read it.
+        replace: Option<ImeReplace>,
     },
     /// Keep the composition's text as typed and end the composition.
     Unmark,
@@ -418,18 +423,27 @@ pub enum TextInput {
 /// ([`Event::Text`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextEvent<'a> {
-    /// Insert the text, replacing the composition if there is one, else
-    /// the selection. It ends any composition.
-    Insert(&'a str),
-    /// Replace the composition, or else the selection, with `text`, marked
-    /// as the composition, with `selected` selected in it; empty text
-    /// cancels the composition.
+    /// Insert the text in place of `replace`, else of the composition if
+    /// there is one, else of the selection. It ends any composition.
+    Insert {
+        /// The text.
+        text: &'a str,
+        /// The range it replaces, in UTF-16 units, unclamped: clamp it to
+        /// the text. Only a range read against the field's current text
+        /// comes (the press-and-hold accent menu's letter, a reconversion).
+        replace: Option<Utf16Range>,
+    },
+    /// Replace `replace`, else the composition, or else the selection,
+    /// with `text`, marked as the composition, with `selected` selected in
+    /// it; empty text cancels the composition.
     Mark {
         /// The composition's text.
         text: &'a str,
         /// The selection within `text`, in UTF-16 units, as the host gave
         /// it: clamp it to `text`.
         selected: Utf16Range,
+        /// The range it replaces, as for [`TextEvent::Insert`].
+        replace: Option<Utf16Range>,
     },
     /// Keep the composition's text as typed and end the composition.
     Unmark,

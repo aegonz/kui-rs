@@ -15,6 +15,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+pub use kui_types::ImeReplace;
 pub use kui_types::TextEntry;
 use kui_types::{TextCommand, Utf16Range};
 
@@ -37,7 +38,12 @@ pub struct TextFrom {
 #[non_exhaustive]
 pub enum TextInputEvent {
     /// Insert the text: committed text, which ends any composition.
-    Insert(KeyText),
+    Insert {
+        /// The text.
+        text: KeyText,
+        /// The range it replaces, when AppKit gave one.
+        replace: Option<ImeReplace>,
+    },
     /// The composition's text is now `text`, with `selected` selected in
     /// it, in UTF-16 units as AppKit gave it; empty text cancels the
     /// composition.
@@ -46,6 +52,8 @@ pub enum TextInputEvent {
         text: KeyText,
         /// The selection within `text`, unclamped.
         selected: Utf16Range,
+        /// The range it replaces, when AppKit gave one.
+        replace: Option<ImeReplace>,
     },
     /// Keep the composition's text as typed and end the composition.
     Unmark,

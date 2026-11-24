@@ -10,8 +10,8 @@ use kui_types::{ImeSnapshot, Rect};
 use super::dispatch_tests::{As, PLAIN, Pad, Win, down, mv, stamp, up};
 use super::*;
 use crate::input::{
-    EditDirection, EditUnit, Input, Key, Modifiers, NamedKey, Point, Text, TextCommand, TextEntry,
-    TextEvent, TextInput, Utf16Range,
+    EditDirection, EditUnit, ImeReplace, Input, Key, Modifiers, NamedKey, Point, Text, TextCommand,
+    TextEntry, TextEvent, TextInput, Utf16Range,
 };
 use crate::slots::At;
 
@@ -61,7 +61,7 @@ impl Body for Field {
             .push(format!("{} {line}", self.name));
         let doubled;
         let edit = match *event {
-            Event::Text(TextEvent::Insert(text)) => {
+            Event::Text(TextEvent::Insert { text, replace }) => {
                 doubled = if self.doubles {
                     text.repeat(2)
                 } else {
@@ -69,14 +69,18 @@ impl Body for Field {
                 };
                 Some(Edit::Insert {
                     text: &doubled,
-                    replace: None,
+                    replace,
                 })
             }
-            Event::Text(TextEvent::Mark { text, selected }) => Some(Edit::SetMarked {
+            Event::Text(TextEvent::Mark {
+                text,
+                selected,
+                replace,
+            }) => Some(Edit::SetMarked {
                 text,
                 selected,
                 clauses: &[],
-                replace: None,
+                replace,
             }),
             Event::Text(TextEvent::Unmark) => Some(Edit::Unmark),
             Event::Text(TextEvent::Command(command)) => Edit::from_command(command),
@@ -94,9 +98,9 @@ impl Body for Field {
         // insert, and one for any other change to its text.
         let sent = matches!(
             *event,
-            Event::Text(TextEvent::Insert(_) | TextEvent::Mark { .. })
+            Event::Text(TextEvent::Insert { .. } | TextEvent::Mark { .. })
         );
-        let changed = self.doubles && matches!(*event, Event::Text(TextEvent::Insert(_)));
+        let changed = self.doubles && matches!(*event, Event::Text(TextEvent::Insert { .. }));
         let applied = self.buffer.apply(edit, &PlainLine);
         let edits = if sent {
             1 + u32::from(changed)
@@ -296,11 +300,16 @@ fn typed(text: Text) -> TextInput {
     TextInput::Insert {
         text,
         typed: Some(Modifiers::NONE),
+        replace: None,
     }
 }
 
 fn insert(text: Text) -> TextInput {
-    TextInput::Insert { text, typed: None }
+    TextInput::Insert {
+        text,
+        typed: None,
+        replace: None,
+    }
 }
 
 /// A composition's caret as an input method sends it: past its end.
@@ -311,12 +320,13 @@ fn mark(text: Text) -> TextInput {
     TextInput::Mark {
         text,
         selected: AT_END,
+        replace: None,
     }
 }
 
 /// The log line of `name`'s mark of `text`.
 fn marked(name: &str, text: &str) -> String {
-    format!("{name} text Mark {{ text: {text:?}, selected: {AT_END:?} }}")
+    format!("{name} text Mark {{ text: {text:?}, selected: {AT_END:?}, replace: None }}")
 }
 
 fn key(key: Key) -> Input {
@@ -470,6 +480,7 @@ fn a_typed_key_is_pressed_then_released_unless_the_press_unmounts_it() {
         |text| TextInput::Insert {
             text,
             typed: Some(Modifiers::SHIFT),
+            replace: None,
         },
         "A",
     );
@@ -562,6 +573,57 @@ fn a_programs_edit_of_the_same_length_is_foreign() {
         (4, Utf16Range::empty(4), None)
     );
     assert_eq!(after.foreign, before.foreign + 1, "the same length");
+}
+
+/// An insert with a range read against the core's `foreign` replaces the
+/// range: press-and-hold's accent over the letter just typed, sent before
+/// the letter's snapshot came back. One read before a change the host did
+/// not see (a program's edit, whose ask is settled first) goes where an
+/// insert with no range goes, the caret. Both predict their answers, so
+/// neither raises `foreign`.
+#[test]
+fn a_replacement_range_counts_against_the_current_foreign() {
+    let mut t = Ime::new();
+    let foreign = t.first.foreign;
+    let replace = |start, end| {
+        Some(ImeReplace {
+            range: Utf16Range::new(start, end),
+            foreign,
+        })
+    };
+    let letter = t.typed("ae");
+    let accent = t.fresh(
+        |text| TextInput::Insert {
+            text,
+            typed: None,
+            replace: replace(1, 2),
+        },
+        "é",
+    );
+    t.w.send(&[letter, accent]);
+    assert_eq!(t.text(t.a), "aé");
+    assert_eq!(t.publish().unwrap().foreign, foreign, "predicted");
+    {
+        let mut lease = t.w.phases.lease();
+        let field = lease.body_mut::<Field>(t.a).unwrap();
+        let _ = field.buffer.apply(Edit::SetText("xyz"), &PlainLine);
+        field.revision = field.revision.wrapping_add(1);
+    }
+    let stale = t.fresh(
+        |text| TextInput::Insert {
+            text,
+            typed: None,
+            replace: replace(0, 1),
+        },
+        "Q",
+    );
+    t.w.send(&[stale]);
+    assert_eq!(t.text(t.a), "xyzQ", "at the caret, not over the x");
+    assert_eq!(
+        t.publish().unwrap().foreign,
+        foreign + 1,
+        "the program's edit"
+    );
 }
 
 /// The barrier rises when the field unmarks itself: the core asks it

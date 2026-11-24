@@ -173,7 +173,7 @@ impl Body for Board {
                 });
             }
             Event::Down { .. } if self.captures => cx.capture(),
-            Event::Key { text, .. } | Event::Text(TextEvent::Insert(text)) => {
+            Event::Key { text, .. } | Event::Text(TextEvent::Insert { text, .. }) => {
                 self.typed += text.len();
                 self.edits += u32::from(!text.is_empty());
             }
@@ -1318,14 +1318,26 @@ fn the_text_clients_slot_follows_the_frames_and_the_cover() {
         (0, None),
         "the board answers nothing"
     );
-    let typed = text_input(TextInputEvent::Insert("a".into()), core.now);
+    let typed = text_input(
+        TextInputEvent::Insert {
+            text: "a".into(),
+            replace: None,
+        },
+        core.now,
+    );
     core.event(&typed);
     assert_eq!(slot.load(), first, "nothing before the frame");
     core.build();
     let read = slot.load();
     assert_eq!((read.seq, read.geometry_ok), (seq_of(&typed), true));
     core.event(&WindowEvent::Occluded { occluded: true });
-    let typed = text_input(TextInputEvent::Insert("b".into()), core.now);
+    let typed = text_input(
+        TextInputEvent::Insert {
+            text: "b".into(),
+            replace: None,
+        },
+        core.now,
+    );
     core.event(&typed);
     let read = slot.load();
     assert_eq!(
@@ -1440,7 +1452,10 @@ fn the_ime_mode_wakes_the_host_after_the_slot_is_stored() {
         lease.dirty(root, LaneBits::from_bits(1 << PAINT));
     }
     assert!(matches!(core.next_wake(), ControlFlow::Continue));
-    assert!(seen().is_empty(), "a frame waits: the mode waits for its store");
+    assert!(
+        seen().is_empty(),
+        "a frame waits: the mode waits for its store"
+    );
     core.build();
     assert_eq!(seen(), [(ImeMode::Text, owner)]);
 }
@@ -1466,10 +1481,14 @@ fn text_input_and_the_ime_mode_go_through_the_window() {
     log.lock().unwrap().clear();
     let selected = Utf16Range::new(1, 1);
     for input in [
-        TextInputEvent::Insert("é".into()),
+        TextInputEvent::Insert {
+            text: "é".into(),
+            replace: None,
+        },
         TextInputEvent::Mark {
             text: "か".into(),
             selected,
+            replace: None,
         },
         TextInputEvent::Unmark,
         TextInputEvent::Command(TextCommand::SelectAll),
@@ -1498,8 +1517,8 @@ fn text_input_and_the_ime_mode_go_through_the_window() {
     assert_eq!(
         texts,
         [
-            "board text Insert(\"é\")".to_owned(),
-            format!("board text Mark {{ text: \"か\", selected: {selected:?} }}"),
+            "board text Insert { text: \"é\", replace: None }".to_owned(),
+            format!("board text Mark {{ text: \"か\", selected: {selected:?}, replace: None }}"),
             "board text Unmark".to_owned(),
             "board text Command(SelectAll)".to_owned(),
             "board key Named(Home) \"\" SelectAll".to_owned(),
@@ -1520,7 +1539,13 @@ fn text_input_and_the_ime_mode_go_through_the_window() {
     // A key the host routed as text before it heard the mode change
     // reaches the focus as that key, pressed and released.
     log.lock().unwrap().clear();
-    let mut typed = text_input(TextInputEvent::Insert("A".into()), core.now);
+    let mut typed = text_input(
+        TextInputEvent::Insert {
+            text: "A".into(),
+            replace: None,
+        },
+        core.now,
+    );
     if let WindowEvent::Input(InputEvent::Text { typed: by_key, .. }) = &mut typed {
         *by_key = Some(Modifiers::default());
     }
@@ -1586,7 +1611,10 @@ fn a_text_input_frame_allocates_nothing() {
         harness.pointer_move(x, 7.0);
         for text in &texts {
             harness.send(text_input(
-                TextInputEvent::Insert(KeyText::clone(text)),
+                TextInputEvent::Insert {
+                    text: KeyText::clone(text),
+                    replace: None,
+                },
                 now,
             ));
         }

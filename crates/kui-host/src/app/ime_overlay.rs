@@ -42,7 +42,7 @@ struct Held {
     edit: ImeEdit,
     /// Its text, for substrings.
     text: KeyText,
-    /// The `foreign` it was sent with.
+    /// The `foreign` its replacement range was read against.
     foreign: u32,
 }
 
@@ -97,23 +97,29 @@ impl ImeOverlay {
     /// main thread's composition.
     pub fn sent(&mut self, entry: TextEntry, input: &TextInputEvent) {
         let units = |text: &str| u32::try_from(text.encode_utf16().count()).unwrap_or(u32::MAX);
-        let (edit, text) = match input {
-            TextInputEvent::Insert(text) => (
+        let (edit, text, replace) = match input {
+            TextInputEvent::Insert { text, replace } => (
                 ImeEdit::Insert {
                     units: units(text),
-                    replace: None,
+                    replace: replace.map(|replace| replace.range),
                 },
                 text.clone(),
+                *replace,
             ),
-            TextInputEvent::Mark { text, selected } => (
+            TextInputEvent::Mark {
+                text,
+                selected,
+                replace,
+            } => (
                 ImeEdit::Mark {
                     units: units(text),
                     selected: *selected,
-                    replace: None,
+                    replace: replace.map(|replace| replace.range),
                 },
                 text.clone(),
+                *replace,
             ),
-            TextInputEvent::Unmark => (ImeEdit::Unmark, KeyText::default()),
+            TextInputEvent::Unmark => (ImeEdit::Unmark, KeyText::default(), None),
             TextInputEvent::Command(_) => return,
         };
         // A mark names its composition's first input; an insert, an unmark
@@ -126,7 +132,7 @@ impl ImeOverlay {
             entry,
             edit,
             text,
-            foreign: self.answered,
+            foreign: replace.map_or(self.answered, |replace| replace.foreign),
         });
     }
 
@@ -324,7 +330,7 @@ mod tests {
     use kui_types::{ImeSnapshotLocal, Point, Rect, Size, TextEntry, Utf16Range};
 
     use super::{ImeOverlay, ImeSnapshot, Took};
-    use crate::input::{KeyText, TextInputEvent};
+    use crate::input::{ImeReplace, KeyText, TextInputEvent};
 
     /// A field showing `text` whole, each unit 7 points wide, its caret at
     /// `caret`; the snapshot includes the inputs to `seq`.
@@ -356,11 +362,59 @@ mod tests {
         TextInputEvent::Mark {
             text: KeyText::new(text),
             selected: Utf16Range::empty(at),
+            replace: None,
         }
     }
 
     fn insert(text: &str) -> TextInputEvent {
-        TextInputEvent::Insert(KeyText::new(text))
+        TextInputEvent::Insert {
+            text: KeyText::new(text),
+            replace: None,
+        }
+    }
+
+    /// Press-and-hold: a held key's letter is inserted, the accent menu
+    /// reads it back (the selection after it, the letter itself) while the
+    /// insert is in flight, and the accent replaces it by range. A range
+    /// read against an older `foreign` goes at the caret instead, as the
+    /// UI thread will apply it.
+    #[test]
+    fn press_and_hold_replaces_the_letter_in_flight() {
+        let mut overlay = ImeOverlay::new();
+        overlay.take(field("ab", 2, 0));
+        overlay.sent(TextEntry::fresh(1), &insert("e"));
+        assert_eq!(overlay.selected_range(), Some(Utf16Range::empty(3)));
+        let (units, range) = overlay.substring(Utf16Range::new(2, 3)).unwrap();
+        assert_eq!(
+            (String::from_utf16(units).unwrap(), range),
+            ("e".to_owned(), Utf16Range::new(2, 3))
+        );
+        let accent = TextInputEvent::Insert {
+            text: KeyText::new("é"),
+            replace: Some(ImeReplace {
+                range: Utf16Range::new(2, 3),
+                foreign: overlay.answered(),
+            }),
+        };
+        overlay.sent(TextEntry::fresh(2), &accent);
+        let prediction = overlay.prediction().unwrap();
+        assert_eq!(
+            (prediction.len, prediction.selected),
+            (3, Utf16Range::empty(3))
+        );
+        let (units, _) = overlay.substring(Utf16Range::new(0, 3)).unwrap();
+        assert_eq!(String::from_utf16(units).unwrap(), "abé");
+        // A click moved the text before the snapshot came: the range is
+        // stale, and the accent goes at the caret.
+        overlay.take(ImeSnapshot {
+            foreign: 1,
+            ..field("abe", 3, 1)
+        });
+        let prediction = overlay.prediction().unwrap();
+        assert_eq!(
+            (prediction.len, prediction.selected),
+            (4, Utf16Range::empty(4))
+        );
     }
 
     /// The answers are the snapshot's with the inputs in flight applied,

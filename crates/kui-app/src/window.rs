@@ -511,13 +511,19 @@ fn translate(event: &InputEvent, pending: &mut Pending) -> bool {
             timestamp,
         } => Input::Text {
             input: match input {
-                TextInputEvent::Insert(text) => TextInput::Insert {
+                TextInputEvent::Insert { text, replace } => TextInput::Insert {
                     text: pending.text(text),
                     typed: typed.map(modifiers),
+                    replace: *replace,
                 },
-                TextInputEvent::Mark { text, selected } => TextInput::Mark {
+                TextInputEvent::Mark {
+                    text,
+                    selected,
+                    replace,
+                } => TextInput::Mark {
                     text: pending.text(text),
                     selected: *selected,
+                    replace: *replace,
                 },
                 TextInputEvent::Unmark => TextInput::Unmark,
                 TextInputEvent::Command(command) => TextInput::Command(*command),
