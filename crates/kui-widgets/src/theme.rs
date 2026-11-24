@@ -874,6 +874,13 @@ mod tests {
         let press = accent[Token::PrimaryRimPress as usize - CHROME_TOKENS].rgba[3];
         assert!((0.27..0.33).contains(&hover), "{hover}");
         assert!((0.52..0.60).contains(&press), "{press}");
+        // The catch-light over the idle face (0.26; over the background it
+        // would be 0.15), and the pressed inset over the pressed face
+        // (0.71; over the background 0.53).
+        let light = accent[Token::PrimaryLight as usize - CHROME_TOKENS].rgba[3];
+        let inset = accent[Token::PrimaryInset as usize - CHROME_TOKENS].rgba[3];
+        assert!((0.24..0.28).contains(&light), "{light}");
+        assert!((0.68..0.73).contains(&inset), "{inset}");
     }
 
     #[test]

@@ -240,13 +240,61 @@ fn a_cancel_or_a_focus_loss_lets_space_go() {
     );
 }
 
-/// A disabled key takes its primary press, so a clickable ancestor gets
-/// none of it: the down, a drag's start, a long press, the up and the
-/// click, each handled with no press, capture or activation. Another
-/// button's down still goes on up. The control: an enabled key's click
-/// goes on up.
+/// The keys the key leaves to the app, event by event: Cmd+Enter,
+/// Shift+Enter, Ctrl+Space (down and up) and a Space repeat that finds it
+/// unarmed are not handled, so they go on to a `KEYS` ancestor. The
+/// control: a bare Enter, and a repeat of a held Space, are handled.
 #[test]
-fn a_disabled_key_keeps_its_press_from_its_ancestors() {
+fn a_modified_key_or_an_unarmed_repeat_goes_on_up() {
+    let size = Size::new(10.0, 10.0);
+    let stroke = |named, pressed, repeat, modifiers| Event::Key {
+        key: Key::Named(named),
+        pressed,
+        repeat,
+        modifiers,
+        text: "",
+        command: None,
+    };
+    let left = [
+        stroke(NamedKey::Enter, true, false, Modifiers::SUPER),
+        stroke(NamedKey::Enter, true, false, Modifiers::SHIFT),
+        stroke(NamedKey::Space, true, false, Modifiers::CONTROL),
+        stroke(NamedKey::Space, false, false, Modifiers::CONTROL),
+        stroke(NamedKey::Space, true, true, Modifiers::NONE),
+    ];
+    let mut i = Interaction::default();
+    for event in &left {
+        let out = i.event(event, true, size);
+        assert_eq!(out.handled, Handled::No, "{event:?}");
+        assert!(!out.activate && !out.changed, "{event:?}");
+        assert_eq!(i.state(true), State::Idle, "{event:?}");
+    }
+    let enter = stroke(NamedKey::Enter, true, false, Modifiers::NONE);
+    let out = i.event(&enter, true, size);
+    assert!(
+        out.handled == Handled::Yes && out.activate,
+        "the control: {out:?}"
+    );
+    let _ = i.event(
+        &stroke(NamedKey::Space, true, false, Modifiers::NONE),
+        true,
+        size,
+    );
+    let repeat = stroke(NamedKey::Space, true, true, Modifiers::NONE);
+    assert_eq!(
+        i.event(&repeat, true, size).handled,
+        Handled::Yes,
+        "the control: a held Space's repeat"
+    );
+}
+
+/// A key takes its primary press, so a clickable ancestor gets none of
+/// it. Disabled: the down, a drag's start, a long press, the up and the
+/// click, each handled with no press, capture or activation. Enabled: the
+/// click, a drag's start and a long press, none of which activates (the
+/// up does). The control: another button goes on up, enabled or not.
+#[test]
+fn a_key_keeps_its_press_from_its_ancestors() {
     let size = Size::new(10.0, 10.0);
     let at = Point::new(5.0, 5.0);
     let (primary, modifiers) = (Pointer::Primary, Modifiers::NONE);
@@ -290,11 +338,66 @@ fn a_disabled_key_keeps_its_press_from_its_ancestors() {
         at,
         modifiers,
     };
-    assert_eq!(i.event(&secondary, false, size).handled, Handled::No);
+    let mut on = Interaction::default();
+    for event in [&press[1], &press[2], &click] {
+        let out = on.event(event, true, size);
+        assert_eq!(out.handled, Handled::Yes, "enabled: {event:?}");
+        assert!(!out.capture && !out.activate, "enabled: {event:?}");
+        assert_eq!(on.state(true), State::Idle, "enabled: {event:?}");
+    }
+    let other = Event::Click {
+        button: Pointer::Secondary,
+        at,
+        count: 1,
+        modifiers,
+    };
+    for enabled in [true, false] {
+        let mut i = Interaction::default();
+        assert_eq!(i.event(&secondary, enabled, size).handled, Handled::No);
+        assert_eq!(
+            i.event(&other, enabled, size).handled,
+            Handled::No,
+            "the control: another button's click goes on up ({enabled})"
+        );
+    }
+}
+
+/// A disabled key takes only the up that ends a down it took: an up with
+/// no down, or after the pointer left or a cancel, goes on up to whoever
+/// took its down. Enabled again before the up, it still takes that up and
+/// activates nothing.
+#[test]
+fn a_disabled_key_takes_only_the_up_of_its_own_down() {
+    let size = Size::new(10.0, 10.0);
+    let at = Point::new(5.0, 5.0);
+    let modifiers = Modifiers::NONE;
+    let down = Event::Down {
+        button: Pointer::Primary,
+        at,
+        modifiers,
+    };
+    let up = Event::Up {
+        button: Pointer::Primary,
+        at,
+        modifiers,
+    };
+    let mut i = Interaction::default();
+    assert_eq!(i.event(&up, false, size).handled, Handled::No, "no down");
+    for between in [Event::Leave, Event::Cancel] {
+        let _ = i.event(&down, false, size);
+        let _ = i.event(&between, false, size);
+        let out = i.event(&up, false, size);
+        assert_eq!(out.handled, Handled::No, "{between:?}");
+    }
+    let _ = i.event(&down, false, size);
+    let out = i.event(&up, true, size);
+    assert_eq!(out.handled, Handled::Yes, "enabled before its up");
+    assert!(!out.activate, "enabled before its up");
+    let _ = i.event(&down, false, size);
     assert_eq!(
-        Interaction::default().event(&click, true, size).handled,
-        Handled::No,
-        "the control: an enabled key's click goes on up"
+        i.event(&up, false, size).handled,
+        Handled::Yes,
+        "the control: the up of its own down"
     );
 }
 
