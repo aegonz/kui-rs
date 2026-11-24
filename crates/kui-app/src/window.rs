@@ -179,6 +179,8 @@ pub struct CoreWindow {
     /// Whether the last store had a text focus, and its barrier: what the
     /// next store's wake is judged by.
     ime_was: (bool, u64),
+    /// A store's wake is owed to the host ([`Self::wake_ime`]).
+    ime_wake_owed: bool,
     /// Present calls made (`metrics`).
     #[cfg(feature = "metrics")]
     presents: u64,
@@ -974,6 +976,7 @@ impl CoreWindow {
             ime: None,
             ime_unmeasured: false,
             ime_was: (false, 0),
+            ime_wake_owed: false,
             #[cfg(feature = "metrics")]
             presents: 0,
             #[cfg(feature = "metrics")]
@@ -1415,6 +1418,7 @@ impl CoreWindow {
         // store; the cursor goes now.
         if self.occluded {
             self.publish_ime();
+            self.wake_ime();
         }
         self.send_host_calls(self.occluded);
     }
@@ -1424,7 +1428,8 @@ impl CoreWindow {
     /// rects nothing measured. The host acts on a store with a text focus
     /// (rects the input method shows its windows by) and on one that ends
     /// a text focus or raises the barrier (a composition to discard), so
-    /// those wake it; a store with neither waits for its next turn.
+    /// those owe it a wake ([`Self::wake_ime`]); a store with neither waits
+    /// for its next turn.
     fn publish_ime(&mut self) {
         if let Some(mut snapshot) = self.phases.take_ime() {
             snapshot.geometry_ok = !self.occluded;
@@ -1433,11 +1438,20 @@ impl CoreWindow {
                 let was = std::mem::replace(&mut self.ime_was, (text, snapshot.barrier));
                 let wake = text || was.0 || snapshot.barrier != was.1;
                 slot.store(snapshot);
-                if wake {
-                    slot.wake();
-                }
+                self.ime_wake_owed |= wake;
                 self.ime_unmeasured = self.occluded;
             }
+        }
+    }
+
+    /// Wake the host for the stores that owe it one. After a frame that
+    /// presents, the wake waits for the present call to return, so its
+    /// signal stays off the path to the glass.
+    fn wake_ime(&mut self) {
+        if std::mem::take(&mut self.ime_wake_owed)
+            && let Some(slot) = &self.ime
+        {
+            slot.wake();
         }
     }
 
@@ -1453,6 +1467,7 @@ impl CoreWindow {
         if store {
             self.publish_ime();
         }
+        self.wake_ime();
         self.send_host_calls(store);
     }
 
@@ -1883,6 +1898,9 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
         let built = self.frame(target, target_ns);
         self.publish_ime();
         self.send_host_calls(true);
+        if !built.present {
+            self.wake_ime();
+        }
         #[cfg(feature = "metrics")]
         if let Some(mut p) = probe {
             let visits = self.phases.visits();
@@ -1906,14 +1924,15 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
         self.counts.ingests.store(self.ingests, Ordering::Relaxed);
     }
 
-    /// The hover chain is kept against the frame just presented, outside
-    /// the frame's work.
+    /// The text client's owed wake goes now, and the hover chain is kept
+    /// against the frame just presented, outside the frame's work.
     fn presented_call(&mut self, record: &FrameTimings) {
         #[cfg(feature = "metrics")]
         {
             self.presents += 1;
             self.counts.frames.store(self.presents, Ordering::Relaxed);
         }
+        self.wake_ime();
         self.rehover(self.now);
         #[cfg(feature = "metrics")]
         if let Some(p) = &mut self.probe
@@ -1935,9 +1954,11 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
     }
 
     /// The frame was drawn into the retained target but never reached the
-    /// glass: the loop's retry frame must present it.
+    /// glass: the loop's retry frame must present it. The text client's
+    /// owed wake goes now.
     fn skipped(&mut self, _frame_id: u64, _outcome: SlotOutcome) {
         self.repaint_owed = true;
+        self.wake_ime();
     }
 
     /// The retained target, and the overlay band over it, are composited
