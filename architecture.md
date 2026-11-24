@@ -1,60 +1,56 @@
 # KUI Architecture
 
-KUI applications flow from app state to `View`, then to long-lived `Element`
-instances, and finally to render `Primitive`s.
+A map of the workspace's crates. Each crate's `lib.rs` doc says what it
+holds; the design, its decisions and the plan are in the wiki (below).
+Where the two disagree, the code is right.
 
-## Mental Model
+## Crates
 
-`View` values are cheap declarations. `Element` values are the retained backing
-objects that own layout caches, focus behavior, interaction state, and render
-behavior. Reconciliation compares a fresh view tree with the retained element
-tree and rebuilds only the parts that are dirty or structurally changed.
+From the bottom up. "Uses" names the KUI crates each one depends on.
 
-## Module Map
+| Crate | What it holds | Uses |
+|---|---|---|
+| `kui-types` | Plain values: geometry, colour and the frame-path thread mark. | nothing |
+| `kui-records` | The data between the app thread and the drawing thread: draw records in the GPU's byte layout, colour words, handles, property rows and the frame delta. | types |
+| `kui-text` | The text engine: the font library, shaping and line layout through cosmic-text, a per-thread engine with its shape cache, and glyph rasterization. | types |
+| `kui-frame` | When a window makes a frame: the frame scheduler, the demand vocabulary, the activity policy and the vsync sources. | nothing |
+| `kui-host` | The window host, which names nothing of a UI core: input vocabulary, OS services, the Metal layer, GPU completion and frame-timing records. | frame, types |
+| `kui-render` | The renderer: records drawn by vertex pulling from persistently mapped GPU slabs into a retained target. | records |
+| `kui-core` | The UI core: state cells, the inbox, the node table and handles, with each frame's work in proportion to what changed. | records, text, types |
+| `kui-app` | The core in a window: the window's phases on the host's loop, the runner that opens it on screen, and the headless harness (feature `testing`). | core, frame, host, records, render, text, types, counters |
+| `kui` | The one crate an app imports: a curated prelude and the surface a body is written in. | app, core, records, text, types |
+| `kui-reference` | The reference app: what an app built on `kui` alone looks like. | kui |
 
-Use `component` for views, elements, modifiers, layout containers, and primitive
-controls. Use `state` and `reactive` for local bindings, app-shared observables,
-and dirty tracking. Use `view_host` for the root `ViewContainer`, plugin widget
-registry, and message bus. Use `overlay` for modal, popup, tooltip, context menu,
-and toast trees owned outside the main view tree.
+Measurement and checks:
 
-## Events
+| Crate | What it holds |
+|---|---|
+| `kui-counters` | Instructions retired, and allocations by thread, region and process. Uses nothing. |
+| `kui-oracle` | The pixel oracle: draw records rasterized on the CPU by tiny-skia, to judge the renderer's frames against. |
+| `kui-render-bench` | Fixed headless scenes, with timing and allocation counts, for the renderer. |
+| `kui-perf-schema` | The versioned documents of the timing check: its committed baseline and the allocation totals the benches print. |
+| `kui-perfcheck` | `cargo perfcheck`, the local performance regression gate. |
 
-The view host receives `InputEvent`s, updates window/focus/capture state, routes
-blocking overlays before the main tree, then dispatches through capture, target,
-and bubble phases. Gesture recognition classifies pointer input into tap, press,
-and drag gestures before interested elements receive `Element::on_gesture`.
+`vendor/` holds patched third-party packages. They are not workspace
+members.
 
-## Reconciliation
+## Where the design is written
 
-Dirty state starts in `Observable`, `Signal`, or `Binding` mutation and is
-recorded in `DirtyRegistry`. `ViewContainer::rebuild` drains that registry and
-supplies all reactive roots, including overlay roots, to the reconciler. Elements
-with clean dirty flags skip rebuild through the cached descendant-dirty bit.
+In the project's private design wiki:
 
-## Focus And Interaction
+- `kui-v2-charter.md`: the target architecture and its principles.
+- `adr/adr-048-kui-v2-core-work-proportional-to-change.md`: the core's
+  design.
+- `adr/adr-049-kui-core-rewrite-new-crates-plan-of-record.md`: why the core
+  is these crates, and the plan of record.
+- `adr/adr-047-120hz-frame-contract.md` and `kui-120hz-frame-budget.md`: the
+  native-rate frame contract and its budget.
+- ADR-050 to ADR-055 in `adr/`: the frame planned from the GPU's end, the
+  platform floor, rendering reservations, the live-chart data path and the
+  theme.
+- `v2-app-live-data-pattern.md` and `v2-chart-rendering-and-effects.md`: how
+  an app on this core handles live data and charts.
 
-`interaction` tracks window focus, element focus, hover, cursor, and pointer
-capture. `FocusManager` owns focus paths and tab traversal. Gesture recognizers
-only classify input; they do not own focus or capture.
-
-Element focus lives in each window's `ViewContainer`; there is no
-process-wide focus snapshot.
-
-## Rendering
-
-The GPU renderer emits one ordered vertex/index stream and splits draw calls only
-when the scissor rect changes. The unified atlas is RGBA: solid geometry samples
-a white pixel, monochrome glyphs store white texels with alpha coverage, and
-color emoji keep source RGBA pixels.
-
-Damage tracking currently stores a single repaint rect per window. Resize,
-layout, and tree changes mark the full window; otherwise the damage rect is
-intersected with renderer scissor batches before drawing.
-
-## Runtime Robustness
-
-App, command, and per-window event queues use bounded non-blocking channels with
-coalescing for replaceable high-frequency events. AccessKit adapters are owned
-per window; tree updates are sent from the window task back to the winit thread,
-and AccessKit actions re-enter the normal view-host event path.
+Most other pages there describe the old core (`View`, `Element`,
+`ViewContainer`, `DirtyRegistry`), deleted on 2026-11-19. Read them as
+history: the tag `old-core-last` keeps the last tree that held it.
