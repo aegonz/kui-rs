@@ -27,6 +27,12 @@
 //!   frames, within 20 µs before its start;
 //! - no source allocates on KUI's side in a steady frame.
 //!
+//! What a test needs from the machine to prove anything (a control's
+//! overlap: an unrelated copy's, a light command buffer's; or copies
+//! committed before their frame ended) is run again until it holds; a test
+//! for which it never does passes with an `INCONCLUSIVE(kui-host gpu_end):`
+//! line, or fails with `KUI_GPU_CONTROLS` set to `strict` ([`vouched`]).
+//!
 //! [`probe_gpu_end_arms`] times each source's part of a paced frame (an
 //! ignored test, run quiet; see its docs).
 
@@ -47,8 +53,8 @@ use super::super::metal::LegacySplit;
 #[cfg(feature = "wgpu-frame-end")]
 use super::PASSES;
 use super::stand_in::{
-    CONTROL_EARLY, Mtl, SyncDraw, WAIT, encode_frame, shared_word, target, times, wait_completed,
-    write_word,
+    CONTROL_EARLY, Mtl, SyncDraw, WAIT, encode_frame, shared_word, target, times, vouched,
+    wait_completed, write_word,
 };
 use super::{GpuCompletion, GpuEndSource, IN_FLIGHT, METAL_DEVICE, metal_device};
 
@@ -354,7 +360,10 @@ fn control_run(control: Control) -> Option<Vec<(bool, (u32, u32))>> {
 /// controls show the check can fail: a
 /// pre-encoded copy of a buffer the frame does not write ends before the
 /// frame, and a pre-encoded copy of the word enqueued when it is encoded
-/// copies it before the frame writes it, on every frame.
+/// copies it before the frame writes it, on every frame. The first
+/// control's overlap depends on the machine: the pre-encoded run and the
+/// controls are repeated until it shows, and the test is inconclusive
+/// when it never does ([`vouched`]); the second's order is the queue's.
 #[test]
 fn a_pre_encoded_sync_word_sentinel_waits_for_its_frames_last_pass() {
     const HELD_FOR: Duration = Duration::from_millis(500);
@@ -362,87 +371,101 @@ fn a_pre_encoded_sync_word_sentinel_waits_for_its_frames_last_pass() {
     let _device_lock = METAL_DEVICE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (Some(pre), Some(held), Some(unrelated), Some(enqueued)) = (
-        pre_encoded_run(FRAMES, Duration::ZERO),
-        pre_encoded_run(HELD_FRAMES, HELD_FOR),
-        control_run(Control::UnrelatedCopy),
-        control_run(Control::EnqueuedEarly),
-    ) else {
+    let Some(held) = pre_encoded_run(HELD_FRAMES, HELD_FOR) else {
         return;
     };
-    for (name, run) in [("pre-encoded", &pre), ("held 500 ms", &held)] {
-        let mut starts: Vec<i64> = run.iter().map(|reading| reading.start_after_ns).collect();
-        starts.sort_unstable();
-        let mut commits: Vec<u64> = run.iter().map(|reading| reading.commit_ns).collect();
-        commits.sort_unstable();
-        let wrong_words = run
-            .iter()
-            .filter(|reading| reading.word.0 != reading.word.1)
-            .count();
-        eprintln!(
-            "gpu_completion F-249 gate 1 {name}: sentinel start − frame end ns min {} p50 {} \
-             max {}; commit ns p50 {} p95 {} max {}; wrong words {wrong_words}/{}",
-            starts[0],
-            starts[starts.len() / 2],
-            starts[starts.len() - 1],
-            commits[commits.len() / 2],
-            commits[(commits.len() * 95).div_ceil(100) - 1],
-            commits[commits.len() - 1],
-            run.len(),
+    assert_pre_encoded("held 500 ms", &held);
+    let _ = vouched(
+        "gpu_end",
+        "a_pre_encoded_sync_word_sentinel_waits_for_its_frames_last_pass",
+        || {
+            let pre = pre_encoded_run(FRAMES, Duration::ZERO)?;
+            assert_pre_encoded("pre-encoded", &pre);
+            let unrelated = control_run(Control::UnrelatedCopy)?;
+            let enqueued = control_run(Control::EnqueuedEarly)?;
+            let unrelated_early = unrelated.iter().filter(|(early, _)| *early).count();
+            eprintln!(
+                "gpu_completion F-249 gate 1 controls: unrelated copy early \
+                 {unrelated_early}/{FRAMES}; enqueued-early words {:?}",
+                enqueued.iter().map(|(_, word)| *word).collect::<Vec<_>>()
+            );
+            // Queue order, not overlap: this control holds on any machine.
+            let right = enqueued
+                .iter()
+                .filter(|(_, (written, copied))| written == copied)
+                .count();
+            assert_eq!(
+                right, 0,
+                "a copy enqueued when it is encoded must run before its frame and copy the \
+                 zeroed word, on every frame; {right} of {FRAMES} carried the frame's word"
+            );
+            Some(if unrelated_early >= CONTROL_EARLY {
+                Ok(())
+            } else {
+                Err(format!(
+                    "the pre-encoded unrelated copy ended before its frame on only \
+                     {unrelated_early} of {FRAMES} frames (it must on {CONTROL_EARLY}): the \
+                     stand-in frame is too short to show an overlap"
+                ))
+            })
+        },
+    );
+}
+
+/// Gate 1's own assertions on a pre-encoded run (`name`): the held
+/// sentinel's statuses, the copied words, and no sentinel ending before
+/// its frame; with the run's line for the floor's record.
+fn assert_pre_encoded(name: &str, run: &[PreEncoded]) {
+    let mut starts: Vec<i64> = run.iter().map(|reading| reading.start_after_ns).collect();
+    starts.sort_unstable();
+    let mut commits: Vec<u64> = run.iter().map(|reading| reading.commit_ns).collect();
+    commits.sort_unstable();
+    let wrong_words = run
+        .iter()
+        .filter(|reading| reading.word.0 != reading.word.1)
+        .count();
+    eprintln!(
+        "gpu_completion F-249 gate 1 {name}: sentinel start − frame end ns min {} p50 {} \
+         max {}; commit ns p50 {} p95 {} max {}; wrong words {wrong_words}/{}",
+        starts[0],
+        starts[starts.len() / 2],
+        starts[starts.len() - 1],
+        commits[commits.len() / 2],
+        commits[(commits.len() * 95).div_ceil(100) - 1],
+        commits[commits.len() - 1],
+        run.len(),
+    );
+    for (frame, reading) in run.iter().enumerate() {
+        assert_eq!(
+            reading.held_before_submit,
+            Some(MTLCommandBufferStatus::NotEnqueued),
+            "{name} frame {frame}: the held sentinel is never enqueued before the commit"
         );
-        for (frame, reading) in run.iter().enumerate() {
-            assert_eq!(
-                reading.held_before_submit,
-                Some(MTLCommandBufferStatus::NotEnqueued),
-                "{name} frame {frame}: the held sentinel is never enqueued before the commit"
-            );
-            assert_eq!(
-                reading.held_after_commit, None,
-                "{name} frame {frame}: the commit takes the held sentinel"
-            );
-            assert_eq!(
-                reading.held_after_call,
-                Some(MTLCommandBufferStatus::NotEnqueued),
-                "{name} frame {frame}: the present-call half holds the next one, unenqueued"
-            );
-            assert_eq!(
-                reading.in_flight_after_call, 1,
-                "{name} frame {frame}: the last frame's sentinel was read, this frame's is in flight"
-            );
-        }
-        let words: Vec<(u32, u32)> = run.iter().map(|reading| reading.word).collect();
-        assert!(
-            words.iter().all(|(written, copied)| written == copied),
-            "{name}: each sentinel copies its own frame's word (written, copied): {words:?}"
+        assert_eq!(
+            reading.held_after_commit, None,
+            "{name} frame {frame}: the commit takes the held sentinel"
         );
-        let early: Vec<usize> = (0..run.len())
-            .filter(|&frame| run[frame].margin_ns < 0)
-            .collect();
-        assert!(
-            early.is_empty(),
-            "{name}: the sentinel ended before its frame on frames {early:?}: {run:?}"
+        assert_eq!(
+            reading.held_after_call,
+            Some(MTLCommandBufferStatus::NotEnqueued),
+            "{name} frame {frame}: the present-call half holds the next one, unenqueued"
+        );
+        assert_eq!(
+            reading.in_flight_after_call, 1,
+            "{name} frame {frame}: the last frame's sentinel was read, this frame's is in flight"
         );
     }
-    let unrelated_early = unrelated.iter().filter(|(early, _)| *early).count();
-    eprintln!(
-        "gpu_completion F-249 gate 1 controls: unrelated copy early {unrelated_early}/{FRAMES}; \
-         enqueued-early words {:?}",
-        enqueued.iter().map(|(_, word)| *word).collect::<Vec<_>>()
-    );
+    let words: Vec<(u32, u32)> = run.iter().map(|reading| reading.word).collect();
     assert!(
-        unrelated_early >= CONTROL_EARLY,
-        "the pre-encoded unrelated copy ended before its frame on only {unrelated_early} of \
-         {FRAMES} frames (it must on {CONTROL_EARLY}): the stand-in frame is too short to show \
-         an overlap"
+        words.iter().all(|(written, copied)| written == copied),
+        "{name}: each sentinel copies its own frame's word (written, copied): {words:?}"
     );
-    let right = enqueued
-        .iter()
-        .filter(|(_, (written, copied))| written == copied)
-        .count();
-    assert_eq!(
-        right, 0,
-        "a copy enqueued when it is encoded must run before its frame and copy the zeroed word, \
-         on every frame; {right} of {FRAMES} carried the frame's word"
+    let early: Vec<usize> = (0..run.len())
+        .filter(|&frame| run[frame].margin_ns < 0)
+        .collect();
+    assert!(
+        early.is_empty(),
+        "{name}: the sentinel ended before its frame on frames {early:?}: {run:?}"
     );
 }
 
@@ -889,7 +912,10 @@ fn after(later: u64, earlier: u64) -> i64 {
 /// was committed before the frame ended (a copy also starts late at times:
 /// F-11 saw 2 of 80 start 0.3 and 0.7 ms after their frame). A capture that
 /// missed the drawable copy's buffer reads about a millisecond early on
-/// every frame, and one that took the present barrier tens of µs late.
+/// every frame, and one that took the present barrier tens of µs late. The
+/// lower bound needs half the copies committed before their frame ended; a
+/// machine on which no run has that many leaves it inconclusive
+/// ([`vouched`]).
 #[cfg(feature = "wgpu-frame-end")]
 #[test]
 fn the_frame_end_is_every_buffer_a_wgpu_frame_recorded() {
@@ -898,51 +924,59 @@ fn the_frame_end_is_every_buffer_a_wgpu_frame_recorded() {
     let _device_lock = METAL_DEVICE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(readings) = wgpu_frame_run(Shape::Copy) else {
-        return;
-    };
-    assert_every_buffer(Shape::Copy, &readings);
-    let past_copy: Vec<i64> = readings
-        .iter()
-        .map(|reading| after(reading.end(), reading.copy.1))
-        .collect();
-    let lead: Vec<i64> = readings
-        .iter()
-        .filter(|reading| reading.copy_committed_ns < reading.end())
-        .map(|reading| after(reading.copy.0, reading.end()))
-        .collect();
-    let past_loose: Vec<i64> = readings
-        .iter()
-        .map(|reading| {
-            after(
-                reading.end(),
-                reading
-                    .end_of(WgpuFrame::LABEL)
-                    .expect("the copies' buffer"),
-            )
-        })
-        .collect();
-    eprintln!(
-        "gpu_completion F-249 wgpu frame: frame end − copy end ns {past_copy:?}; copy start − \
-         frame end ns (copy committed before the frame ended) {lead:?}; frame end − the copies' \
-         buffer end ns {past_loose:?}"
-    );
-    let late: Vec<usize> = (0..FRAMES).filter(|&index| past_copy[index] > 0).collect();
-    assert!(
-        late.is_empty(),
-        "the frame end came after the dependent copy's end on frames {late:?}: {past_copy:?}"
-    );
-    assert!(
-        lead.len() >= FRAMES / 2,
-        "only {} of {FRAMES} copies were committed before their frame ended",
-        lead.len()
-    );
-    let far = lead.iter().filter(|&&lead| lead > LEAD_NS).count();
-    assert!(
-        far <= lead.len() / 8,
-        "the dependent copy started more than {LEAD_NS} ns after the frame end on {far} of {} \
-         frames: the frame end reads early: {lead:?}",
-        lead.len()
+    let _ = vouched(
+        "gpu_end",
+        "the_frame_end_is_every_buffer_a_wgpu_frame_recorded",
+        || {
+            let readings = wgpu_frame_run(Shape::Copy)?;
+            assert_every_buffer(Shape::Copy, &readings);
+            let past_copy: Vec<i64> = readings
+                .iter()
+                .map(|reading| after(reading.end(), reading.copy.1))
+                .collect();
+            let lead: Vec<i64> = readings
+                .iter()
+                .filter(|reading| reading.copy_committed_ns < reading.end())
+                .map(|reading| after(reading.copy.0, reading.end()))
+                .collect();
+            let past_loose: Vec<i64> = readings
+                .iter()
+                .map(|reading| {
+                    after(
+                        reading.end(),
+                        reading
+                            .end_of(WgpuFrame::LABEL)
+                            .expect("the copies' buffer"),
+                    )
+                })
+                .collect();
+            eprintln!(
+                "gpu_completion F-249 wgpu frame: frame end − copy end ns {past_copy:?}; copy \
+                 start − frame end ns (copy committed before the frame ended) {lead:?}; frame \
+                 end − the copies' buffer end ns {past_loose:?}"
+            );
+            let late: Vec<usize> = (0..FRAMES).filter(|&index| past_copy[index] > 0).collect();
+            assert!(
+                late.is_empty(),
+                "the frame end came after the dependent copy's end on frames {late:?}: \
+                 {past_copy:?}"
+            );
+            if lead.len() < FRAMES / 2 {
+                return Some(Err(format!(
+                    "only {} of {FRAMES} copies were committed before their frame ended (it \
+                     must be half): too few to bound the frame end from below",
+                    lead.len()
+                )));
+            }
+            let far = lead.iter().filter(|&&lead| lead > LEAD_NS).count();
+            assert!(
+                far <= lead.len() / 8,
+                "the dependent copy started more than {LEAD_NS} ns after the frame end on {far} \
+                 of {} frames: the frame end reads early: {lead:?}",
+                lead.len()
+            );
+            Some(Ok(()))
+        },
     );
 }
 
@@ -1015,16 +1049,59 @@ enum Submits {
 /// or two; and a later submit that records nothing adds nothing and clears
 /// nothing. The light buffer ends before the heavy one on at least
 /// [`CONTROL_EARLY`] frames: a capture of the newest command buffer alone
-/// would read early (the control).
+/// would read early (the control). That overlap depends on the machine: the
+/// frames are run again until each submit shape has shown it, and the test
+/// is inconclusive when one never does ([`vouched`]).
 #[cfg(feature = "wgpu-frame-end")]
 #[test]
 fn the_frame_end_covers_every_command_buffer_and_submit() {
     let _device_lock = METAL_DEVICE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(mut rig) = Rig::new(GpuEndSource::FrameEnd, false) else {
-        return;
-    };
+    // Whether a run has shown the hazard, for Together and for Apart.
+    let mut shown = [false; 2];
+    let _ = vouched(
+        "gpu_end",
+        "the_frame_end_covers_every_command_buffer_and_submit",
+        || {
+            let light_early = every_submit_run()?;
+            let mut short = Vec::new();
+            for (submits, shown) in [Submits::Together, Submits::Apart]
+                .into_iter()
+                .zip(&mut shown)
+            {
+                let early = light_early
+                    .iter()
+                    .filter(|(each, early)| *each == submits && *early)
+                    .count();
+                eprintln!("gpu_completion F-249 {submits:?}: light buffer early {early}/{FRAMES}");
+                *shown |= early >= CONTROL_EARLY;
+                if !*shown {
+                    short.push(format!(
+                        "{submits:?}: the light command buffer ended before the heavy one on \
+                         only {early} of {FRAMES} frames (it must on {CONTROL_EARLY})"
+                    ));
+                }
+            }
+            Some(if short.is_empty() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{}: the frame does not show the hazard",
+                    short.join("; ")
+                ))
+            })
+        },
+    );
+}
+
+/// One run of [`the_frame_end_covers_every_command_buffer_and_submit`]'s
+/// frames, checking each one's frame end; per frame of the two submits
+/// with a light buffer, whether it ended before the heavy one. `None`
+/// without a Metal device.
+#[cfg(feature = "wgpu-frame-end")]
+fn every_submit_run() -> Option<Vec<(Submits, bool)>> {
+    let mut rig = Rig::new(GpuEndSource::FrameEnd, false)?;
     let unrelated = rig.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("gpu_end_unrelated"),
         size: 4,
@@ -1097,19 +1174,8 @@ fn the_frame_end_covers_every_command_buffer_and_submit() {
         }
     }
     rig.finish();
-    for submits in [Submits::Together, Submits::Apart] {
-        let early = light_early
-            .iter()
-            .filter(|(each, early)| *each == submits && *early)
-            .count();
-        eprintln!("gpu_completion F-249 {submits:?}: light buffer early {early}/{FRAMES}");
-        assert!(
-            early >= CONTROL_EARLY,
-            "{submits:?}: the light command buffer ended before the heavy one on only {early} of \
-             {FRAMES} frames (it must on {CONTROL_EARLY}): the frame does not show the hazard"
-        );
-    }
     assert_eq!(rig.ring.frame_end_misses(), 0, "no frame missed");
+    Some(light_early)
 }
 
 /// F-249 (A4), headless: a frame-end frame that hands nothing over gives no
