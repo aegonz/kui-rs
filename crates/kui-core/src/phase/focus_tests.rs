@@ -152,6 +152,219 @@ fn a_key_goes_to_the_focus_then_up_its_keys_ancestors() {
     );
 }
 
+/// `key` going down (a repeat when `repeat`) or up, with no text.
+fn key_at(key: Key, pressed: bool, repeat: bool) -> Input {
+    Input::Key {
+        key,
+        pressed,
+        repeat,
+        modifiers: Modifiers::NONE,
+        text: Text::EMPTY,
+        command: None,
+        stamp: stamp(),
+    }
+}
+
+/// The window losing key focus cancels each key whose press a node
+/// handled and whose release has not come: `Cancel` to that node, once for
+/// all its keys and its pointer press, and each key's repeats and release
+/// are swallowed until it is pressed afresh. A key released before the
+/// blur, or whose press no node handled, holds nothing.
+#[test]
+fn the_window_losing_key_focus_cancels_the_keys_held() {
+    let mut w = Win::new();
+    let root = w.root();
+    let button = w.add(
+        root,
+        "button",
+        [0.0, 0.0, 100.0, 100.0],
+        how(FOCUSABLE | POINTER, true),
+    );
+    w.frame();
+    click(&mut w, 10.0, 10.0);
+    assert_eq!(w.phases.focused(), Some(button));
+    let (space, enter) = (Key::Named(NamedKey::Space), Key::Named(NamedKey::Enter));
+    let blur = Input::Blur { stamp: stamp() };
+    let line = r#"button key Named(Space) "" @0 0"#;
+    w.send(&[key_at(space, true, false), key_at(space, false, false)]);
+    assert!(w.send(&[blur]).is_empty(), "released before the blur");
+    w.send(&[key_at(space, true, false), key_at(enter, true, false)]);
+    assert_eq!(w.send(&[blur]), ["button cancel"], "once for two keys");
+    let rest = [key_at(space, true, true), key_at(enter, false, false)];
+    assert!(w.send(&rest).is_empty(), "a repeat and a release swallowed");
+    let fresh = [key_at(space, true, false), key_at(space, false, false)];
+    assert_eq!(w.send(&fresh), [line, line], "a fresh press ends it");
+    w.send(&[key_at(space, true, false), down(10.0, 10.0)]);
+    assert_eq!(w.send(&[blur]), ["button cancel"], "once with the pointer");
+    let rest = [up(10.0, 10.0), key_at(space, false, false)];
+    assert!(w.send(&rest).is_empty(), "the up and the release swallowed");
+    w.phases.lease().body_mut::<Pad>(button).unwrap().handles = false;
+    assert_eq!(w.send(&[key_at(space, true, false)]), [line]);
+    assert!(w.send(&[blur]).is_empty(), "a press no node handled");
+}
+
+/// A key's hold stays with the node that handled its first down: a repeat
+/// another node handles (the focus moved while the key was held) moves
+/// nothing, so the blur cancels the first node. A fresh press no node
+/// handles ends an earlier hold whose release never came.
+#[test]
+fn a_repeat_moves_no_hold_and_an_unhandled_press_ends_one() {
+    let mut w = Win::new();
+    let root = w.root();
+    let button = w.add(
+        root,
+        "button",
+        [0.0, 0.0, 100.0, 100.0],
+        how(FOCUSABLE | POINTER, true),
+    );
+    let other = w.add(
+        root,
+        "other",
+        [200.0, 0.0, 100.0, 100.0],
+        how(FOCUSABLE | POINTER | KEYS, true),
+    );
+    w.frame();
+    click(&mut w, 10.0, 10.0);
+    assert_eq!(w.phases.focused(), Some(button));
+    let space = Key::Named(NamedKey::Space);
+    let blur = Input::Blur { stamp: stamp() };
+    w.send(&[key_at(space, true, false)]);
+    click(&mut w, 210.0, 10.0);
+    assert_eq!(w.phases.focused(), Some(other));
+    let repeat = w.send(&[key_at(space, true, true)]);
+    assert_eq!(repeat, [r#"other key Named(Space) "" @200 0"#]);
+    assert_eq!(w.send(&[blur]), ["button cancel"], "the first down's node");
+    w.send(&[key_at(space, false, false)]);
+    w.send(&[key_at(space, true, false)]);
+    assert_eq!(w.phases.keys_held().0, 1, "other holds it");
+    w.phases.lease().body_mut::<Pad>(other).unwrap().handles = false;
+    w.send(&[key_at(space, true, false)]);
+    assert_eq!(w.phases.keys_held().0, 0, "a fresh press no node handled");
+    assert!(w.send(&[blur]).is_empty());
+}
+
+/// A swallowed repeat is no keyboard use: after a click, a program's
+/// focus move shows no ring, though a repeat of a key the blur cancelled
+/// came last.
+#[test]
+fn a_swallowed_repeat_is_no_keyboard_use() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.add(
+        root,
+        "button",
+        [0.0, 0.0, 100.0, 100.0],
+        how(FOCUSABLE | POINTER, true),
+    );
+    let other = w.add(
+        root,
+        "other",
+        [200.0, 0.0, 100.0, 100.0],
+        how(FOCUSABLE | POINTER, true),
+    );
+    w.frame();
+    click(&mut w, 10.0, 10.0);
+    let space = Key::Named(NamedKey::Space);
+    w.send(&[key_at(space, true, false), Input::Blur { stamp: stamp() }]);
+    click(&mut w, 10.0, 10.0);
+    assert!(w.send(&[key_at(space, true, true)]).is_empty(), "swallowed");
+    w.phases.lease().focus(Some(other));
+    assert_eq!(
+        Win::only(&w.send(&[]), "gained"),
+        ["other gained Program hidden @200 0"]
+    );
+}
+
+/// The keys held never outgrow their list: past eight, the oldest goes,
+/// so its release after the blur is not swallowed while the others' are.
+/// A fresh press of a key still held (its release was lost) makes it the
+/// newest, and the blurred go first.
+#[test]
+fn the_keys_held_keep_to_their_list() {
+    let mut w = Win::new();
+    let root = w.root();
+    let button = w.add(
+        root,
+        "button",
+        [0.0, 0.0, 100.0, 100.0],
+        how(FOCUSABLE | POINTER, true),
+    );
+    w.frame();
+    click(&mut w, 10.0, 10.0);
+    assert_eq!(w.phases.focused(), Some(button));
+    let keys = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'].map(Key::Character);
+    let capacity = w.phases.keys_held().1;
+    for key in &keys[..8] {
+        w.send(&[key_at(*key, true, false)]);
+    }
+    w.send(&[key_at(keys[0], true, false), key_at(keys[8], true, false)]);
+    assert_eq!(w.phases.keys_held(), (8, capacity), "no growth");
+    assert_eq!(w.send(&[Input::Blur { stamp: stamp() }]), ["button cancel"]);
+    let b = w.send(&[key_at(keys[1], false, false)]);
+    assert_eq!(
+        b,
+        [r#"button key Character('b') "" @0 0"#],
+        "the oldest went"
+    );
+    let a = w.send(&[key_at(keys[0], false, false)]);
+    assert!(a.is_empty(), "the one pressed again stayed: {a:?}");
+    for key in ['j', 'k', 'l'].map(Key::Character) {
+        w.send(&[key_at(key, true, false)]);
+    }
+    assert_eq!(w.phases.keys_held(), (8, capacity), "no growth");
+    let c = w.send(&[key_at(keys[2], false, false)]);
+    assert_eq!(
+        c,
+        [r#"button key Character('c') "" @0 0"#],
+        "blurred go first"
+    );
+    assert!(w.send(&[key_at(keys[4], false, false)]).is_empty());
+}
+
+/// The blur cancels each node holding a key, once: two nodes holding a key
+/// each both hear it, and so does the second while the pointer's cancel
+/// reached the first. The rest of each press is swallowed.
+#[test]
+fn the_blur_cancels_each_node_holding_a_key() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.add(
+        root,
+        "button",
+        [0.0, 0.0, 100.0, 100.0],
+        how(FOCUSABLE | POINTER, true),
+    );
+    let other = w.add(
+        root,
+        "other",
+        [200.0, 0.0, 100.0, 100.0],
+        how(FOCUSABLE | POINTER | KEYS, true),
+    );
+    w.frame();
+    let (space, enter) = (Key::Named(NamedKey::Space), Key::Named(NamedKey::Enter));
+    for pointer in [false, true] {
+        click(&mut w, 10.0, 10.0);
+        w.send(&[key_at(space, true, false)]);
+        click(&mut w, 210.0, 10.0);
+        assert_eq!(w.phases.focused(), Some(other));
+        w.send(&[key_at(enter, true, false)]);
+        if pointer {
+            w.send(&[down(10.0, 10.0)]);
+        }
+        let blur = w.send(&[Input::Blur { stamp: stamp() }]);
+        assert_eq!(
+            blur,
+            ["button cancel", "other cancel"],
+            "pointer: {pointer}"
+        );
+        let mut rest = vec![key_at(space, false, false), key_at(enter, false, false)];
+        if pointer {
+            rest.push(up(10.0, 10.0));
+        }
+        assert!(w.send(&rest).is_empty(), "pointer: {pointer}");
+    }
+}
+
 /// An unhandled Tab moves the focus to the next `FOCUSABLE` node in tree
 /// order within the focused node's root, wrapping once; Shift-Tab to the
 /// previous one. Another modifier, a handled Tab, or a lone focusable node

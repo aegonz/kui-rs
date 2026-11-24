@@ -34,6 +34,9 @@ pub(super) struct Pad {
     pub(super) focuses: bool,
     /// It captures on a drag's start.
     pub(super) drags: bool,
+    /// When not empty, it captures on the events whose log line (after
+    /// its name) starts with this.
+    pub(super) captures_on: &'static str,
     /// When not empty, it takes the focus on the events whose log line
     /// (after its name) starts with this.
     pub(super) asks_on: &'static str,
@@ -46,6 +49,9 @@ pub(super) struct Pad {
     /// When not empty, it handles only the events whose log line (after
     /// its name) starts with this, and `handles` is passed over.
     pub(super) only: &'static str,
+    /// When not empty, it handles none of the events whose log line (after
+    /// its name) starts with this.
+    pub(super) passes: &'static str,
     /// Its cursor.
     pub(super) cursor: Option<CursorIcon>,
     /// Its cursor within 4 points of its right edge, when it has one.
@@ -152,6 +158,9 @@ impl Body for Pad {
         if self.drags && matches!(event, Event::DragStart { .. }) {
             cx.capture();
         }
+        if !self.captures_on.is_empty() && short(event).starts_with(self.captures_on) {
+            cx.capture();
+        }
         if !self.asks_on.is_empty() && short(event).starts_with(self.asks_on) {
             cx.focus();
         }
@@ -195,6 +204,9 @@ impl Body for Pad {
         }
         if !self.releases_on.is_empty() && short(event).starts_with(self.releases_on) {
             cx.release();
+        }
+        if !self.passes.is_empty() && short(event).starts_with(self.passes) {
+            return Handled::No;
         }
         if self.handles && !matches!(event, Event::Enter | Event::Leave) {
             Handled::Yes
@@ -294,6 +306,8 @@ impl Win {
             leases_focus: ("", None),
             unmounts_on: ("", None),
             only: "",
+            passes: "",
+            captures_on: "",
             cursor: None,
             edge: None,
             scrolls: None,

@@ -366,6 +366,217 @@ fn a_long_press_handler_can_take_the_focus() {
     }
 }
 
+/// A captor another node takes the pointer from hears `Cancel` then, since
+/// its up goes to the new captor: the key captures at its down and handles
+/// the long press, the board takes the pointer at the drag's start, and
+/// the key hears the cancel before the move goes to the board. A later
+/// cancel of the press reaches the board alone. Control: a captor that
+/// captures again hears none.
+#[test]
+fn a_captor_the_pointer_is_taken_from_hears_a_cancel() {
+    let mut w = Win::new();
+    let root = w.root();
+    let flags = NodeFlags::POINTER | NodeFlags::GESTURES;
+    let board = w.add(
+        root,
+        "board",
+        [0.0, 0.0, 500.0, 500.0],
+        As { flags, ..HANDLES },
+    );
+    let key = w.add(board, "key", [100.0, 100.0, 100.0, 100.0], CAPTURES);
+    w.phases.lease().body_mut::<Pad>(board).unwrap().drags = true;
+    w.phases.lease().body_mut::<Pad>(key).unwrap().passes = "drag";
+    w.frame();
+    let base = Instant::now();
+    let primary = Button::Primary;
+    send_at(&mut w, base, &[press(primary, true, 150.0, 150.0, base)]);
+    assert_eq!(w.phases.captor(), Some(key));
+    assert_eq!(send_at(&mut w, ms(base, 600), &[]), ["key long 50 50"]);
+    let log = send_at(
+        &mut w,
+        ms(base, 700),
+        &[move_at(180.0, 150.0, ms(base, 700))],
+    );
+    assert_eq!(
+        log,
+        [
+            "key drag 50 50 to 80 50",
+            "board drag 150 150 to 180 150",
+            "key cancel",
+            "board move 180 150"
+        ]
+    );
+    assert_eq!(w.phases.captor(), Some(board));
+    let cancel = [Input::Cancel { stamp: stamp() }];
+    assert_eq!(send_at(&mut w, ms(base, 800), &cancel), ["board cancel"]);
+    {
+        let mut lease = w.phases.lease();
+        let pad = lease.body_mut::<Pad>(key).unwrap();
+        (pad.passes, pad.drags) = ("", true);
+    }
+    let up = press(primary, false, 180.0, 150.0, ms(base, 900));
+    let down = press(primary, true, 150.0, 150.0, ms(base, 1000));
+    send_at(&mut w, ms(base, 1000), &[up, down]);
+    let log = send_at(
+        &mut w,
+        ms(base, 1100),
+        &[move_at(180.0, 150.0, ms(base, 1100))],
+    );
+    assert_eq!(log, ["key drag 50 50 to 80 50", "key move 80 50"]);
+    assert_eq!(w.phases.captor(), Some(key));
+}
+
+/// A captor the pointer is taken from at a long press hears nothing more
+/// of the press: the drag that follows starts at the new captor, and a
+/// later cancel reaches the new captor alone.
+#[test]
+fn a_drag_after_the_pointer_was_taken_starts_at_the_new_captor() {
+    let mut w = Win::new();
+    let root = w.root();
+    let flags = NodeFlags::POINTER | NodeFlags::GESTURES;
+    let board = w.add(
+        root,
+        "board",
+        [0.0, 0.0, 500.0, 500.0],
+        As { flags, ..HANDLES },
+    );
+    let key = w.add(board, "key", [100.0, 100.0, 100.0, 100.0], CAPTURES);
+    w.phases.lease().body_mut::<Pad>(board).unwrap().captures_on = "long";
+    w.phases.lease().body_mut::<Pad>(key).unwrap().passes = "long";
+    w.frame();
+    let base = Instant::now();
+    send_at(
+        &mut w,
+        base,
+        &[press(Button::Primary, true, 150.0, 150.0, base)],
+    );
+    let log = send_at(&mut w, ms(base, 600), &[]);
+    assert_eq!(log, ["key long 50 50", "board long 150 150", "key cancel"]);
+    assert_eq!(w.phases.captor(), Some(board));
+    let log = send_at(
+        &mut w,
+        ms(base, 700),
+        &[move_at(180.0, 150.0, ms(base, 700))],
+    );
+    assert_eq!(log, ["board drag 150 150 to 180 150", "board move 180 150"]);
+    let cancel = [Input::Cancel { stamp: stamp() }];
+    assert_eq!(send_at(&mut w, ms(base, 800), &cancel), ["board cancel"]);
+}
+
+/// A new captor that the old captor's cancel unmounts holds nothing: the
+/// press is over, at a drag's start or a long press, and the rest of it is
+/// swallowed, so the node behind hears no up.
+#[test]
+fn a_captor_the_old_captors_cancel_unmounts_holds_nothing() {
+    for long in [false, true] {
+        let mut w = Win::new();
+        let root = w.root();
+        let flags = NodeFlags::POINTER | NodeFlags::GESTURES;
+        w.add(root, "back", [0.0, 0.0, 500.0, 500.0], HANDLES);
+        let board = w.add(
+            root,
+            "board",
+            [0.0, 0.0, 500.0, 500.0],
+            As { flags, ..HANDLES },
+        );
+        let key = w.add(board, "key", [100.0, 100.0, 100.0, 100.0], CAPTURES);
+        {
+            let mut lease = w.phases.lease();
+            let pad = lease.body_mut::<Pad>(board).unwrap();
+            (pad.drags, pad.captures_on) = (!long, if long { "long" } else { "" });
+            let pad = lease.body_mut::<Pad>(key).unwrap();
+            pad.passes = if long { "long" } else { "drag" };
+            pad.unmounts_on = ("cancel", Some(board));
+        }
+        w.frame();
+        let base = Instant::now();
+        let primary = Button::Primary;
+        send_at(&mut w, base, &[press(primary, true, 150.0, 150.0, base)]);
+        let log = if long {
+            send_at(
+                &mut w,
+                ms(base, 600),
+                &[press(primary, false, 150.0, 150.0, ms(base, 600))],
+            )
+        } else {
+            let log = send_at(
+                &mut w,
+                ms(base, 100),
+                &[move_at(180.0, 150.0, ms(base, 100))],
+            );
+            let up = press(primary, false, 180.0, 150.0, ms(base, 200));
+            [log, send_at(&mut w, ms(base, 200), &[up])].concat()
+        };
+        let taken = if long {
+            ["key long 50 50", "board long 150 150", "key cancel"]
+        } else {
+            [
+                "key drag 50 50 to 80 50",
+                "board drag 150 150 to 180 150",
+                "key cancel",
+            ]
+        };
+        // The capture ends, so the chain follows the pointer to the node
+        // behind: the drag's move goes there as a hover, and the up is
+        // swallowed.
+        let after: &[&str] = if long {
+            &["back enter"]
+        } else {
+            &["back enter", "back move 180 150"]
+        };
+        assert_eq!(log, [&taken[..], after].concat(), "long: {long}");
+        assert_eq!(w.phases.captor(), None);
+    }
+}
+
+/// Once another node takes the pointer, the press is the new captor's: the
+/// old captor unmounting itself at its cancel cancels nothing, and the new
+/// captor hears the moves and the up.
+#[test]
+fn the_old_captors_unmount_leaves_the_new_captors_press() {
+    let mut w = Win::new();
+    let root = w.root();
+    let flags = NodeFlags::POINTER | NodeFlags::GESTURES;
+    let board = w.add(
+        root,
+        "board",
+        [0.0, 0.0, 500.0, 500.0],
+        As { flags, ..HANDLES },
+    );
+    let key = w.add(board, "key", [100.0, 100.0, 100.0, 100.0], CAPTURES);
+    w.phases.lease().body_mut::<Pad>(board).unwrap().drags = true;
+    {
+        let mut lease = w.phases.lease();
+        let pad = lease.body_mut::<Pad>(key).unwrap();
+        (pad.passes, pad.unmounts_on) = ("drag", ("cancel", Some(key)));
+    }
+    w.frame();
+    let base = Instant::now();
+    let primary = Button::Primary;
+    send_at(&mut w, base, &[press(primary, true, 150.0, 150.0, base)]);
+    let log = send_at(
+        &mut w,
+        ms(base, 100),
+        &[move_at(180.0, 150.0, ms(base, 100))],
+    );
+    assert_eq!(
+        log,
+        [
+            "key drag 50 50 to 80 50",
+            "board drag 150 150 to 180 150",
+            "key cancel",
+            "board move 180 150"
+        ]
+    );
+    let rest = [
+        move_at(200.0, 150.0, ms(base, 200)),
+        press(primary, false, 200.0, 150.0, ms(base, 300)),
+    ];
+    let log = send_at(&mut w, ms(base, 300), &rest);
+    assert_eq!(log, ["board move 200 150", "board up 200 150"]);
+    assert_eq!(w.phases.captor(), None);
+}
+
 /// A cancel reaches the long press's handler and the drag's, each once,
 /// when they are different nodes.
 #[test]

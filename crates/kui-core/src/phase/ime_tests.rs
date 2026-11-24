@@ -472,6 +472,7 @@ fn a_typed_key_is_pressed_then_released_unless_the_press_unmounts_it() {
         ["close press Named(Space) \" \" shift false"],
         "no release to a node the press unmounted"
     );
+    assert_eq!(t.w.phases.keys_held().0, 0, "a typed key holds nothing");
     let n = t.typed("n");
     t.w.send(&[n]);
     assert_eq!(t.w.phases.focused(), Some(dialog), "the focus fell back");
