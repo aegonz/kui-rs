@@ -416,6 +416,51 @@ fn a_move_walks_down_to_the_roots_below_once() {
     );
 }
 
+/// Only a node that paints, or holds one that does, lists its move for
+/// Paint. A container of plain nodes moves and walks, re-records and shows
+/// nothing; a container that holds a leaf two levels down walks to it,
+/// past a plain branch's subtree, and re-records it alone.
+#[test]
+fn a_move_walks_only_where_something_paints() {
+    let mut w = Window::new();
+    let root = w.root();
+    let plain = w.mount(root, container(), Tile::default());
+    for _ in 0..50 {
+        let mid = w.mount(plain, container(), Tile::default());
+        w.mount(mid, container(), Tile::default());
+    }
+    let holder = w.mount(root, container(), Tile::default());
+    let side = w.mount(holder, container(), Tile::default());
+    for _ in 0..50 {
+        w.mount(side, container(), Tile::default());
+    }
+    let mid = w.mount(holder, container(), Tile::default());
+    let painter = w.mount(mid, leaf(), Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 1));
+    w.frame();
+    // The plain container moves.
+    w.edit(root, PLACE_LANE, |tile| tile.at = vec![[3.0, 0.0]]);
+    let before = w.stats();
+    assert!(!w.frame().shown, "a plain move draws nothing");
+    assert_eq!(w.phases.moved(), [plain]);
+    assert_eq!(
+        w.stats().move_walked,
+        before.move_walked,
+        "and walks nothing"
+    );
+    assert_eq!(w.stats().move_rerecords, before.move_rerecords);
+    // The holder moves: it, the container under it and the leaf, not the
+    // plain branch beside them.
+    w.edit(root, PLACE_LANE, |tile| {
+        tile.at = vec![[3.0, 0.0], [2.0, 0.0]]
+    });
+    let before = w.stats();
+    assert!(w.frame().shown);
+    assert_eq!(w.phases.moved(), [holder]);
+    assert_eq!(w.stats().move_walked - before.move_walked, 3);
+    assert_eq!(w.stats().move_rerecords - before.move_rerecords, 1);
+    assert_eq!(w.written(), [painter.index()]);
+}
+
 /// A child's records add the offsets of the nodes up to its root, each
 /// rounded to whole device pixels and divided by the scale once.
 #[test]
