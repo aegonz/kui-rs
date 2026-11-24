@@ -582,7 +582,9 @@ impl Painter {
         }
     }
 
-    /// Where `id`'s records go.
+    /// Where `id`'s records go. A node that declared no segment keeps no
+    /// records ([`Self::finish`] drops them), so it climbs nothing: its
+    /// base is its own origin.
     pub(crate) fn spot(
         &self,
         id: NodeId,
@@ -590,9 +592,9 @@ impl Painter {
         rects: &[[f32; 4]],
         scale: f32,
     ) -> Spot {
-        let dir = self.entry(id).copied().unwrap_or(Dir::EMPTY);
+        let dir = self.entry(id).unwrap_or(&Dir::EMPTY);
         let root = dir.origin.is_some();
-        let base = if root {
+        let base = if root || !dir.paints {
             [0.0; 2]
         } else {
             let (sum, _) = climb(table, rects, scale, id);
