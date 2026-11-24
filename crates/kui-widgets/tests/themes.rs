@@ -15,7 +15,7 @@ use kui_core::node::NodeId;
 use kui_core::paint::CornerRadii;
 use kui_core::phase::{BUILD, Config, Lease, MEASURE, PAINT, Phases, Rd, StateId, lane};
 use kui_core::visits::Visits;
-use kui_records::{FrameDelta, PaletteEntry, QuadRec};
+use kui_records::{FrameDelta, Paint, PaletteEntry, QuadRec};
 use kui_widgets::feel::{Fill, Layer, Layout, STATES, StateLook};
 use kui_widgets::theme::{ACCENT_TOKENS, ALL, APP_SLOTS, CHROME_TOKENS, Srgb};
 use kui_widgets::{
@@ -45,6 +45,20 @@ static ROUND_KEY: Recipe = Recipe {
 static ROUND: Feel = Feel::RUBBER
     .derive("round")
     .with(Part::Key, Finish::Neutral, &ROUND_KEY);
+
+/// Rubber's key room, another static of the same values.
+static SAME_ROOM: Layout = *Feel::RUBBER.recipe(Part::Key, Finish::Neutral).layout;
+/// SQUARE's neutral key in that room.
+static SAME_ROOM_KEY: Recipe = Recipe {
+    layout: &SAME_ROOM,
+    radius: CornerRadii::all(4.0),
+    ..*Feel::RUBBER.recipe(Part::Key, Finish::Neutral)
+};
+/// SQUARE with its key room at another address.
+static SAME_ROOM_FEEL: Feel =
+    Feel::RUBBER
+        .derive("same room")
+        .with(Part::Key, Finish::Neutral, &SAME_ROOM_KEY);
 
 /// A larger room for the key.
 static WIDE_LAYOUT: Layout = Layout {
@@ -131,11 +145,42 @@ fn slots(write: &(u32, Vec<PaletteEntry>), from: u16, len: usize) -> &[PaletteEn
     &write.1[at..at + len]
 }
 
+/// The palette slots `node`'s quads paint, fill and border, clear aside.
+fn painted_slots(w: &Window, node: NodeId) -> Vec<u16> {
+    w.quads(node)
+        .iter()
+        .flat_map(|quad| [quad.fill_paint(), quad.border_paint()])
+        .filter_map(|paint| match paint? {
+            Paint::Palette { slot, .. } if slot != 0 => Some(slot),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether every slot is in chrome block `chrome` or accent block
+/// `accent`, and one is in the chrome block: a key's chrome and accent
+/// tokens resolve in its look's blocks.
+fn in_blocks(slots: &[u16], chrome: ChromeBlock, accent: AccentBlock) -> bool {
+    let chrome = chrome.base()..chrome.base() + CHROME_TOKENS as u16;
+    let accent = accent.base()..accent.base() + ACCENT_TOKENS as u16;
+    slots
+        .iter()
+        .all(|slot| chrome.contains(slot) || accent.contains(slot))
+        && slots.iter().any(|slot| chrome.contains(slot))
+}
+
 /// An id the window has not registered: one another window registered.
 fn foreign_palette() -> PaletteId {
     let mut other = Window::new(&THEME, &[], &[], 1.0);
     let themes = other.themes();
     themes.add_palette(&mut other.phases.lease(), TEAL)
+}
+
+/// A scheme id the window has not registered.
+fn foreign_scheme() -> SchemeId {
+    let mut other = Window::new(&THEME, &[], &[], 1.0);
+    let themes = other.themes();
+    themes.add_scheme(&mut other.phases.lease(), SLATE)
 }
 
 /// A feel id a window that registered SQUARE alone has not: the third
@@ -203,6 +248,22 @@ fn a_layout_change_measures_its_readers() {
     let square = themes.add_feel(&mut w.phases.lease(), &SQUARE);
     assert!(themes.set_feel(&mut w.phases.lease(), square));
     assert_eq!(lanes(&w.frame()), [0, 5, 5], "back to Rubber's layout");
+}
+
+/// A feel whose key room is another static of the same values measures
+/// nothing: the layout cell compares by value past the address. The
+/// neutral keys repaint, in SQUARE's corners.
+#[test]
+fn the_same_room_elsewhere_measures_nothing() {
+    let mut w = Window::new(&THEME, &keys(), &[], 1.0);
+    let themes = w.themes();
+    let same = themes.add_feel(&mut w.phases.lease(), &SAME_ROOM_FEEL);
+    let room: &Layout = &SAME_ROOM;
+    let rubber = Feel::RUBBER.recipe(Part::Key, Finish::Neutral).layout;
+    assert!(!std::ptr::eq(room, rubber), "the control: another address");
+    assert!(themes.set_feel(&mut w.phases.lease(), same));
+    assert_eq!(lanes(&w.frame()), [0, 0, 3], "no key measures");
+    assert_eq!(corner(&w, w.keys()[0]), 4.0);
 }
 
 /// A scope holds a feel of its own, which a switch of the window's feel
@@ -278,6 +339,51 @@ fn a_look_ends_with_its_closure() {
     let k = w.keys();
     assert_eq!(k.len(), 2);
     assert_eq!((corner(&w, k[0]), corner(&w, k[1])), (4.0, 13.0));
+}
+
+/// A look takes another look's scope and keeps its own blocks: a key
+/// under it draws the scope's feel in the look's chrome block.
+#[test]
+fn a_look_takes_another_looks_scope() {
+    let mut w = Window::new(&THEME, &keys(), &[], 1.0);
+    let themes = w.themes();
+    let (scope, chrome) = {
+        let mut lease = w.phases.lease();
+        let round = themes.add_feel(&mut lease, &ROUND);
+        let scope = themes.add_scope(&mut lease, Some(round));
+        let chrome = themes.fixed_chrome(&mut lease, SchemeId::INSTALLED);
+        (scope, chrome.expect("room"))
+    };
+    let look = themes.look().with_chrome(chrome).with_scope_of(scope);
+    assert_eq!(look.scope(), scope.scope());
+    assert_eq!(
+        (look.chrome(), look.accent()),
+        (chrome, AccentBlock::AMBIENT)
+    );
+    w.set_scoped(Some(look), &[Spec::new(10)]);
+    let k = w.keys();
+    assert_eq!(corner(&w, k[5]), 8.0, "the scope's feel");
+    let slots = painted_slots(&w, k[5]);
+    assert!(in_blocks(&slots, chrome, AccentBlock::AMBIENT), "{slots:?}");
+}
+
+/// Keys moved to another scope keep their nodes, are rebound and draw
+/// the other scope's feel; moved back, the records they had.
+#[test]
+fn keys_moved_to_another_scope_draw_its_feel() {
+    let (mut w, themes, scope, _) = scoped_window();
+    let square = themes.add_feel(&mut w.phases.lease(), &SQUARE);
+    let other = themes.add_scope(&mut w.phases.lease(), Some(square));
+    let k = w.keys();
+    let before = quads(&w, &k[5..]);
+    let corners = |w: &Window| (corner(w, k[5]), corner(w, k[6]));
+    assert_eq!(corners(&w), (8.0, 8.0));
+    let both = [Spec::new(10), Spec::new(11)];
+    w.set_scoped(Some(other), &both);
+    assert_eq!(w.keys(), k, "the same nodes");
+    assert_eq!(corners(&w), (4.0, 4.0));
+    w.set_scoped(Some(scope), &both);
+    assert_eq!(quads(&w, &k[5..]), before);
 }
 
 /// A scheme switch writes the ambient chrome and accent blocks, one
@@ -378,6 +484,13 @@ fn fixed_blocks_keep_their_colours() {
         "the control: the window's dome resolves in the ambient block"
     );
     assert_ne!(root.paint(Token::AccentHi), look.paint(Token::AccentHi));
+    let scoped = painted_slots(&w, k[5]);
+    assert!(in_blocks(&scoped, chrome, accent), "{scoped:?}");
+    let window = painted_slots(&w, k[3]);
+    assert!(
+        in_blocks(&window, ChromeBlock::AMBIENT, AccentBlock::AMBIENT),
+        "the control: the window's dome in the ambient blocks, {window:?}"
+    );
     assert!(themes.set_scheme(&mut w.phases.lease(), slate));
     let (_, writes) = w.frame_palette();
     assert_eq!(writes.len(), 1);
@@ -629,6 +742,58 @@ fn a_scope_of_a_feel_not_registered_is_refused() {
     themes.add_scope(&mut lease, Some(foreign));
 }
 
+/// A scheme or feel id not registered is refused by each switch and
+/// fixed block, which change nothing; registered, it is taken.
+#[test]
+fn ids_not_registered_change_nothing() {
+    let (scheme, feel) = (foreign_scheme(), foreign_feel());
+    let mut w = Window::new(&THEME, &[], &[], 1.0);
+    let themes = w.themes();
+    let mut lease = w.phases.lease();
+    assert!(!themes.set_scheme(&mut lease, scheme));
+    assert_eq!(themes.fixed_chrome(&mut lease, scheme), None);
+    assert_eq!(themes.fixed_accent(&mut lease, None, Some(scheme)), None);
+    assert!(!themes.set_feel(&mut lease, feel));
+    assert_eq!(
+        (themes.scheme(&lease), themes.feel(&lease)),
+        (SchemeId::INSTALLED, FeelId::INSTALLED)
+    );
+    assert_eq!(themes.add_scheme(&mut lease, SLATE), scheme);
+    themes.add_feel(&mut lease, &SQUARE);
+    assert_eq!(themes.add_feel(&mut lease, &ROUND), feel);
+    assert!(themes.set_scheme(&mut lease, scheme), "the control");
+    assert!(themes.fixed_chrome(&mut lease, scheme).is_some());
+    assert!(themes.set_feel(&mut lease, feel));
+}
+
+/// With the window's themes removed, each switch and fixed block changes
+/// nothing and says so, as a fired switch does.
+#[test]
+fn switches_on_removed_themes_change_nothing() {
+    let mut w = Window::new(&THEME, &keys(), &[], 1.0);
+    let themes = w.themes();
+    let (square, slate, teal, scope) = {
+        let mut lease = w.phases.lease();
+        let (square, slate, teal) = register(&mut lease, themes);
+        (square, slate, teal, themes.add_scope(&mut lease, None))
+    };
+    w.frame();
+    {
+        let mut lease = w.phases.lease();
+        assert!(lease.remove_state(themes.state()));
+        assert!(!themes.set_scheme(&mut lease, slate));
+        assert!(!themes.set_palette(&mut lease, teal));
+        assert!(!themes.set_feel(&mut lease, square));
+        assert!(!themes.set_scope_feel(&mut lease, scope, Some(square)));
+        assert!(!themes.remove_scope(&mut lease, scope));
+        assert_eq!(themes.fixed_chrome(&mut lease, slate), None);
+        assert_eq!(themes.fixed_accent(&mut lease, Some(teal), None), None);
+        lease.fire(&themes.feel_action(square), ());
+    }
+    let (visits, writes) = w.frame_palette();
+    assert_eq!((visits.nodes_visited(), writes.len()), (0, 0), "nothing");
+}
+
 /// A window with two keys under a scope holding ROUND, and that scope.
 fn scoped_window() -> (Window, Themes, Look, FeelId) {
     let mut w = Window::new(&THEME, &keys(), &[], 1.0);
@@ -731,6 +896,13 @@ fn a_variant_changes_the_token_it_names() {
     assert!(refusal(palette(Token::Bg, black)).contains("accent family's own tokens"));
     assert!(refusal(palette(Token::AccentPressLo, black)).contains("accent family's own tokens"));
     assert!(refusal(palette(Token::Accent, half)).contains("opacity class"));
+    let over = Srgb::rgba(0, 0, 0, 2.0);
+    let under = Srgb::rgba(0, 0, 0, -0.5);
+    assert!(refusal(scheme(Token::Bg, over)).contains("opacity class"));
+    assert!(refusal(scheme(Token::ShadowDrop, under)).contains("opacity class"));
+    assert!(refusal(palette(Token::Accent, over)).contains("opacity class"));
+    let nan = Srgb::rgba(0, 0, 0, f32::NAN);
+    assert!(refusal(palette(Token::AccentSoft, nan)).contains("opacity class"));
 }
 
 /// What [`Unwinds`]'s view saw: the look outside, and the look after a
