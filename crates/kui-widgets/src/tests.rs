@@ -8,7 +8,7 @@ use kui_core::cells::Local;
 use kui_core::layout::{
     Align2, EdgeInsets, Flex, MainSize, Padding, ParentData, Size, SizedBox, Stack,
 };
-use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, RecordReserve};
+use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, RecordReserve, SegmentSpec};
 use kui_core::phase::{
     BUILD, Body, Config, MEASURE, MeasureCx, PAINT, PLACE, PaintCx, Phases, Rd, StateId, lane,
 };
@@ -61,13 +61,19 @@ fn counted() -> (std::sync::MutexGuard<'static, ()>, u64) {
     (one, crate::metrics::refusals())
 }
 
+/// `flags` without the ones fixed at mount (the leaf's segment).
+fn free(flags: NodeFlags) -> NodeFlags {
+    NodeFlags::from_bits(flags.bits() & !NodeFlags::AT_MOUNT.bits())
+}
+
 /// The views run since the last call.
 fn views() -> Vec<u64> {
     VIEWS.with_borrow_mut(std::mem::take)
 }
 
 /// A leaf: 10 points square, or as wide as its flex share. Its flags and
-/// reserve follow its props; its Paint reads them.
+/// reserve follow its props (`OVERLAY` only at mount, where it is fixed);
+/// its Paint reads them, so it declares a segment.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct Leaf {
     id: u64,
@@ -98,6 +104,16 @@ const NESTED: Leaf = Leaf {
     glyphs: 12,
 };
 
+/// A leaf mounted with `OVERLAY` and no `POINTER`: a nested overlay the
+/// node table takes. `OVERLAY` is fixed at mount, so a rebind to
+/// [`NESTED`] asks only for `POINTER` in it.
+const OVERLAID: Leaf = Leaf {
+    id: 1,
+    pointer: false,
+    overlay: true,
+    glyphs: 0,
+};
+
 struct LeafBody;
 
 impl Body for LeafBody {
@@ -126,7 +142,7 @@ impl Widget for Leaf {
         MountSpec {
             flags,
             reserve: RecordReserve::NONE.glyph_run(self.glyphs),
-            ..MountSpec::new(NodeKind::new(1))
+            ..MountSpec::new(NodeKind::new(1)).segment(SegmentSpec::default())
         }
     }
 
@@ -595,9 +611,10 @@ fn a_component_reading_a_change_rebuilds_alone() {
 }
 
 /// A container reads its configuration as props: a new gap re-runs that
-/// column's Measure and Place, and nothing else of the view (the leaves
-/// keep their sizes; the column keeps its size). The control: an equal
-/// gap after a re-run of the screen runs neither.
+/// column's Measure and Place, and of the view only the Paint of the
+/// leaves it moves, which draw at their new offset (the leaves keep their
+/// sizes; the column keeps its size). The control: an equal gap after a
+/// re-run of the screen runs none of them.
 #[test]
 fn a_gap_change_reruns_that_containers_measure_and_place_only() {
     let mut w = Window::new(Shape::List, vec![5]);
@@ -606,8 +623,9 @@ fn a_gap_change_reruns_that_containers_measure_and_place_only() {
     let visits = w.edit(|model, marks| model.gap.set(marks, 8.0));
     assert_eq!(
         lanes(visits),
-        [1, 1, 1, 0],
-        "the screen's Build, the column's Measure and Place"
+        [1, 1, 1, 2],
+        "the screen's Build, the column's Measure and Place, and the Paint of the two leaves \
+         it moved, which draw at their new offset"
     );
     let column = w.top();
     let rows: Vec<f32> = w
@@ -645,7 +663,7 @@ fn a_rebind_reapplies_the_flags_and_reserve() {
     let leaf = w.top();
     let at = |w: &Window| {
         let node = w.phases.nodes().node(leaf).expect("mounted");
-        (node.flags(), node.reserve())
+        (free(node.flags()), node.reserve())
     };
     assert_eq!(at(&w), (NodeFlags::NONE, RecordReserve::NONE.glyph_run(0)));
     let wide = Leaf {
@@ -784,7 +802,7 @@ fn a_type_change_under_one_key_replaces_the_node() {
     let column = w.top();
     let at = |w: &Window, node| {
         let node = w.phases.nodes().node(node).expect("mounted");
-        (node.flags(), node.reserve())
+        (free(node.flags()), node.reserve())
     };
     let height = |w: &Window, node| w.phases.rect(node).expect("laid out")[3];
     let [frame, leaf] = w.children(column)[..] else {
@@ -876,48 +894,54 @@ fn the_containers_lay_out_as_named() {
     assert_eq!(w.phases.nodes().len(), count, "nothing mounted");
 }
 
-/// A rebind whose new flags the node table refuses (the leaf asks for
-/// `POINTER` and `OVERLAY` below a plain root) stops a debug build.
+/// A rebind whose new flags the node table refuses (the leaf, mounted as
+/// a nested overlay below a plain root, asks for `POINTER` in it) stops a
+/// debug build.
 #[test]
 #[cfg(debug_assertions)]
 #[should_panic(expected = "the node table refused the node named at")]
 fn a_refused_flags_change_stops_a_debug_build() {
-    let mut w = Window::new(Shape::Flexed, Vec::new());
+    let mut w = Window::new(Shape::Mounted, Vec::new());
+    w.edit(|model, marks| {
+        model.leaf.set(marks, OVERLAID);
+        model.banner.set(marks, true);
+    });
     w.edit(|model, marks| model.leaf.set(marks, NESTED));
 }
 
-/// In a release build, a refused flags change leaves the node named (the
-/// call gives it back): it keeps its old flags and takes its new props,
-/// reserve and parent data. With the `metrics` feature, the refusal is
-/// counted once.
+/// In a release build, a refused flags change leaves the node named: it
+/// keeps its old flags and takes its new props and reserve. With the
+/// `metrics` feature, the refusal is counted once.
 #[test]
 #[cfg(not(debug_assertions))]
 fn a_refused_flags_change_keeps_the_node_in_release() {
     #[cfg(feature = "metrics")]
     let (_one, before) = counted();
-    let mut w = Window::new(Shape::Flexed, Vec::new());
-    let row = w.children(w.top())[0];
-    let [first, second] = w.children(row)[..] else {
+    let mut w = Window::new(Shape::Mounted, Vec::new());
+    w.edit(|model, marks| {
+        model.leaf.set(marks, OVERLAID);
+        model.banner.set(marks, true);
+    });
+    let column = w.top();
+    let [leaf, second] = w.children(column)[..] else {
         panic!("two leaves");
     };
-    FIRST.set(None);
-    w.edit(|model, marks| {
-        model.leaf.set(marks, NESTED);
-        model.flex.set(marks, Some(1));
-    });
-    assert_eq!(FIRST.get(), Some(first), "named");
+    w.edit(|model, marks| model.leaf.set(marks, NESTED));
     #[cfg(feature = "metrics")]
     assert_eq!(crate::metrics::refusals() - before, 1, "counted");
     w.tick();
     #[cfg(feature = "metrics")]
     assert_eq!(crate::metrics::refusals() - before, 1, "once");
-    assert_eq!(w.children(row), [first, second], "kept");
-    let node = w.phases.nodes().node(first).expect("mounted");
+    assert_eq!(w.children(column), [leaf, second], "kept");
+    let node = w.phases.nodes().node(leaf).expect("mounted");
     assert_eq!(
-        (node.flags(), node.reserve()),
-        (NodeFlags::NONE, RecordReserve::NONE.glyph_run(12))
+        (
+            node.flags().contains(NodeFlags::OVERLAY),
+            free(node.flags()),
+            node.reserve()
+        ),
+        (true, NodeFlags::NONE, RecordReserve::NONE.glyph_run(12))
     );
-    assert_eq!(w.width(first), 90.0, "its flex factor");
 }
 
 /// A scope whose closure unwinds gives its builder the outer seed back

@@ -250,8 +250,9 @@ impl<'k> Ui<'k> {
 
     /// Name the node of `key`, a `B` bound to `props`, with parent data
     /// `data`: a mount takes `spec`; a rebind re-applies its reserve and
-    /// flags, which follow the props; a kept node keeps them. `None` when
-    /// the node table refused the mount.
+    /// flags, which follow the props, but for the flags fixed at mount,
+    /// which the node keeps; a kept node keeps them. `None` when the node
+    /// table refused the mount.
     ///
     /// Out of line: the naming calls are inlined into the view for their
     /// keys, and one call here per node keeps the view's code small.

@@ -22,10 +22,14 @@ pub trait Widget: PartialEq + Send + 'static {
     /// The node's body.
     type Body: Body;
 
-    /// What the node is mounted with. Its kind and rows are read at mount
-    /// only; its flags and reserve are re-applied whenever new props are
-    /// bound, so they may follow the props (a disabled button leaves the
-    /// Tab order; a longer label reserves more glyphs).
+    /// What the node is mounted with. Its kind, rows and segment, and the
+    /// flags fixed at mount (`NodeFlags::AT_MOUNT`: `OVERLAY`), are read
+    /// at mount only: a change of one takes a remount, so a widget keys
+    /// itself by it. Its other flags and its reserve are re-applied
+    /// whenever new props are bound, so they may follow the props (a
+    /// disabled button leaves the Tab order; a longer label reserves more
+    /// glyphs). A widget whose body draws declares a segment
+    /// ([`MountSpec::segment`]): Paint runs only on a node that did.
     ///
     /// It is called at every call that names the node, kept or not, so
     /// it must be cheap, and it must read only what `eq` compares: a field
