@@ -1,6 +1,6 @@
-//! A composite allocates nothing of kui-render's own: a frame's only
-//! allocations on the composite are wgpu's (the drawable's view and the
-//! pass). Needs the Metal adapter; never skipped.
+//! A composite allocates and frees nothing of kui-render's own: a frame's
+//! only allocations and frees on the composite are wgpu's (the drawable's
+//! view and the pass). Needs the Metal adapter; never skipped.
 
 use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, WindowConfig, WindowRenderer};
 use kui_render_bench::counters::{self, Counting, Region, Snapshot};
@@ -9,8 +9,9 @@ use kui_render_bench::counters::{self, Counting, Region, Snapshot};
 static ALLOC: Counting = counters::counting();
 
 /// Composites of one target onto a drawable larger than it, after a few
-/// of warm-up: none allocates in the renderer's own region, and wgpu's
-/// region sees each frame (the counter reads the composite).
+/// of warm-up: none allocates or frees in the renderer's own region (the
+/// drawable's view, made and dropped in wgpu's: F-333), and wgpu's region
+/// sees each frame (the counter reads the composite).
 #[test]
 fn a_composite_allocates_nothing_of_its_own() {
     // A device of its own, so no other test's resources reach its pools.
@@ -59,9 +60,14 @@ fn a_composite_allocates_nothing_of_its_own() {
         (0, 0),
         "the composite's own allocations over {frames} frames"
     );
+    assert_eq!(
+        (own.deallocs, own.dealloc_bytes),
+        (0, 0),
+        "the composite's own frees over {frames} frames"
+    );
+    let wgpu = counted.region(Region::Wgpu);
     assert!(
-        counted.region(Region::Wgpu).allocs >= frames,
-        "wgpu's region saw every composite: {:?}",
-        counted.region(Region::Wgpu)
+        wgpu.allocs >= frames && wgpu.deallocs >= frames,
+        "wgpu's region saw every composite, the view's free included: {wgpu:?}"
     );
 }

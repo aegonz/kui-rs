@@ -273,7 +273,10 @@ fn run_one(name: &str, grid: MakeGrid, phase: Phase, drawn: Drawn) -> WorkloadRu
 ///
 /// # Panics
 ///
-/// Without a GPU adapter, or when a frame does not complete.
+/// Without a GPU adapter, or when a frame does not complete. When the run
+/// was hollow: a frame not seen done, or the device lost (a composite on a
+/// lost device drops its calls without a panic, so the run would read as
+/// an improvement).
 fn run_composite(name: &str) -> WorkloadRun {
     let shared = DeviceShared::new(&DeviceOptions::from_env())
         .unwrap_or_else(|error| panic!("{error}: {name} needs a GPU adapter"));
@@ -305,6 +308,13 @@ fn run_composite(name: &str) -> WorkloadRun {
     run.wait();
     tally.span(span, CpuReading::end());
     plant.finish();
+    assert!(
+        run.completed() == WARMUP + FRAMES && !shared.is_lost(),
+        "{name}: {} of {} frames seen done, the device {}: a hollow run",
+        run.completed(),
+        WARMUP + FRAMES,
+        if shared.is_lost() { "lost" } else { "live" }
+    );
     tally.into_run(name.to_owned(), TOOL.is_advisory(name))
 }
 
