@@ -29,6 +29,7 @@
 //! (kui-core's `tests/dependency_gate.rs`).
 
 mod drawing;
+mod glyphs;
 mod runner;
 mod window;
 

@@ -17,7 +17,7 @@ workspace = true
 # The headless harness (`kui_app::testing`): a window stepped one refresh at
 # a time through kui-host's window loop on a scripted clock, its floors, the
 # incremental oracle and the bundled font.
-testing = ["kui-host/testing", "dep:kui-counters", "dep:kui-text", "kui-text/testing", "dep:bytemuck"]
+testing = ["kui-host/testing", "dep:kui-counters", "kui-text/testing", "dep:bytemuck"]
 # Frame-timing records in the harness's own timings hub (kui-host's
 # `metrics`), and a window's counts for other threads (`WindowCounts`: its
 # loop's wakes, frames and ingest steps).
@@ -41,8 +41,9 @@ winit.workspace = true
 tracing.workspace = true
 # The floors' allocation counts (`testing`).
 kui-counters = { workspace = true, optional = true }
-# The bundled face (`testing`).
-kui-text = { workspace = true, optional = true }
+# The raster worker's source over the window's fonts (`glyphs`), and the
+# bundled face (`testing`).
+kui-text.workspace = true
 # The oracle's drawing side compares records as bytes (`testing`).
 bytemuck = { workspace = true, optional = true }
 

@@ -636,6 +636,9 @@ impl CoreWindow {
         self.viewport = viewport;
         self.phases
             .set_viewport(viewport.width, viewport.height, viewport.scale);
+        if let Some(drawing) = &mut self.drawing {
+            drawing.renderer.set_scale(viewport.scale);
+        }
     }
 
     /// The renderer and its target, when the window draws.
@@ -717,13 +720,16 @@ impl CoreWindow {
     }
 
     /// One frame on the UI thread: the phases, then apply and render
-    /// (only what changed is drawn again). Returns whether the loop
-    /// acquires and presents it ([`Present::decide`]): the renderer drew
-    /// it (with no renderer: its delta changed something, or the frame was
-    /// FULL), or a repaint was owed, and the device is not lost. A target that took
-    /// a new size is drawn in this frame whatever the delta holds (F-170):
-    /// a new target is all damage to the renderer, so the frame is drawn
-    /// whole and presents; the resize's event owed that repaint too.
+    /// (only what changed is drawn again). A frame that shows nothing
+    /// still applies and renders its empty delta when glyph rasters its
+    /// slots wait for have landed (the glyph waker's Paint wake asks for
+    /// it). Returns whether the loop acquires and presents it
+    /// ([`Present::decide`]): the renderer drew it (with no renderer: its
+    /// delta changed something, or the frame was FULL), or a repaint was
+    /// owed, and the device is not lost. A target that took a new size is
+    /// drawn in this frame whatever the delta holds (F-170): a new target
+    /// is all damage to the renderer, so the frame is drawn whole and
+    /// presents; the resize's event owed that repaint too.
     fn frame(&mut self) -> bool {
         let shown = self.phases.frame(self.full, &mut self.delta).shown;
         #[cfg(feature = "testing")]
@@ -739,18 +745,25 @@ impl CoreWindow {
         let mut rendered = None;
         if let Some(drawing) = &mut self.drawing {
             let refit = drawing.fit(self.viewport);
-            if shown {
+            // Rasters this window's slots wait for have landed: its empty
+            // delta is applied so they show.
+            let landing = drawing.renderer.wants_glyph_landing();
+            debug_assert!(
+                shown || self.delta.is_empty(),
+                "a frame not shown wrote nothing: a landing applies an empty delta"
+            );
+            if shown || landing {
                 resync = drawing.renderer.apply(&self.delta).resync_requested;
             }
-            if shown || refit {
+            if shown || landing || refit {
                 let drawn = drawing.renderer.render(&drawing.target);
                 resync |= drawn.awaiting_resync;
                 rendered = Some(drawn);
             }
         }
         // A shown frame answers the FULL duty, unless the renderer asked
-        // for another; a clean one leaves it owed, and a refit one's render
-        // may ask for it.
+        // for another; a clean one leaves it owed, and a refit or landing
+        // one's renderer may ask for it.
         if shown {
             self.full = resync;
         } else {

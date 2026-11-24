@@ -83,6 +83,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow as WinitFlow, EventLoop, Ev
 use winit::window::{Window, WindowId};
 
 use crate::drawing::Drawing;
+use crate::glyphs::{self, GlyphWorker};
 use crate::window::{CoreWindow, Viewport, renderer_config};
 
 /// What [`run`] opens.
@@ -308,6 +309,9 @@ struct Open {
     refusing: bool,
     /// The host calls the window writes (its cursor).
     calls: Arc<HostCallCell>,
+    /// The device's raster worker, for a window with text: stopped as the
+    /// window closes, after its UI thread.
+    _glyphs: Option<GlyphWorker>,
 }
 
 /// The viewport of a content `size` in device pixels at `scale`.
@@ -440,7 +444,10 @@ impl App {
             window_vsync_source(&window, period, Arc::clone(&wake) as _, true);
         let link = LinkThread::global().register(source, Arc::clone(&wake) as _);
         let first = viewport(window.inner_size(), scale);
-        let drawing = Drawing::new(&self.shared, renderer, first);
+        let mut drawing = Drawing::new(&self.shared, renderer, first);
+        glyphs::wire(&mut drawing, &wake, first.scale);
+        let glyphs = (options.config.text.as_ref())
+            .and_then(|text| GlyphWorker::start(&self.shared, &text.fonts));
         // Covered until the window server reports it visible: the loop and
         // the core start alike, since no event reports the start.
         let occluded = true;
@@ -463,6 +470,10 @@ impl App {
                 plan_us = report.plan().as_micros(),
                 "text engine prewarmed"
             );
+        }
+        if glyphs.is_some() {
+            let queued = glyphs::prewarm(&self.shared, core.phases_mut(), first.scale);
+            tracing::info!(queued, "glyphs queued for the raster worker");
         }
         // The core moves to its UI thread next: the main thread is done with
         // the text engine, and the UI thread's first use takes it over.
@@ -503,6 +514,7 @@ impl App {
             closing: None,
             refusing: false,
             calls,
+            _glyphs: glyphs,
         })
     }
 
