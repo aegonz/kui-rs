@@ -1172,8 +1172,8 @@ impl ApplicationHandler<Done> for App {
         };
         // A full channel refuses a discrete event only behind a full queue
         // with no pointer move in it, and sizes coalesce to one: this
-        // demo's only discrete events are occlusion changes, too few to
-        // fill it.
+        // demo's discrete events (occlusion, display and presentation
+        // changes) are too few to fill it.
         let event = match event {
             WindowEvent::CursorMoved { position, .. } => {
                 Some(HostEvent::Input(InputEvent::MouseMoved {

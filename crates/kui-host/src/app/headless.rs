@@ -371,7 +371,8 @@ where
     ///
     /// # Panics
     ///
-    /// When the window's channel refuses it: the loop ended.
+    /// When the window's channel refuses it: the loop ended, or its queue
+    /// is full.
     #[inline(never)]
     pub fn pointer_move(&self, x: f32, y: f32) {
         let now = self.clock.now();
@@ -388,7 +389,8 @@ where
     ///
     /// # Panics
     ///
-    /// When the window's channel refuses it: the loop ended.
+    /// When the window's channel refuses it: the loop ended, or its queue
+    /// is full.
     pub fn send(&self, event: WindowEvent) {
         assert!(
             self.events.send(event).is_ok(),
