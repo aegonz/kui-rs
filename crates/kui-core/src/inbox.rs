@@ -1233,6 +1233,19 @@ mod tests {
         );
     }
 
+    /// Push `event` from a thread of its own and wait at most 2 s for it to
+    /// land, so a push that should merge or find room, and blocks instead,
+    /// fails its test rather than hanging it.
+    fn push_within<T: Send + 'static, M: Merge<T> + 'static>(tx: &InboxTx<T, M>, event: T) {
+        let tx = tx.clone();
+        let (landed, waiting) = std::sync::mpsc::channel();
+        std::thread::spawn(move || landed.send(tx.push(event).is_ok()));
+        let open = waiting
+            .recv_timeout(Duration::from_secs(2))
+            .expect("a push that should merge or find room waited 2 s");
+        assert!(open, "the push found the inbox closed");
+    }
+
     #[test]
     fn pages_merge_and_a_refused_push_into_a_full_inbox_waits() {
         #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1250,16 +1263,18 @@ mod tests {
         };
         let (changes, _) = counted();
         let (mut inbox, tx) = Inbox::new(&changes, 2, Tail(merge));
-        tx.push(Feed::Tick(1)).unwrap();
-        tx.push(Feed::Page(1)).unwrap();
-        tx.push(Feed::Page(2)).unwrap();
-        tx.push(Feed::Page(3)).unwrap();
+        // The inbox is full after the first page: the later pages land
+        // only by merging.
+        push_within(&tx, Feed::Tick(1));
+        push_within(&tx, Feed::Page(1));
+        push_within(&tx, Feed::Page(2));
+        push_within(&tx, Feed::Page(3));
         let (seen, _) = drain_all(&mut inbox, Budget::UNLIMITED);
         assert_eq!(seen, [Feed::Tick(1), Feed::Page(3)]);
         // When the merge refuses and the inbox is full, the push waits for
         // a drain.
-        tx.push(Feed::Tick(4)).unwrap();
-        tx.push(Feed::Tick(5)).unwrap();
+        push_within(&tx, Feed::Tick(4));
+        push_within(&tx, Feed::Tick(5));
         let producer = std::thread::spawn(move || tx.push(Feed::Page(6)));
         std::thread::sleep(Duration::from_millis(30));
         assert!(!producer.is_finished(), "a declined merge blocks");
