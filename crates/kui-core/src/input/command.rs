@@ -1,16 +1,15 @@
 //! The editing command a key asks for, by AppKit's default bindings.
 //!
 //! [`text_command`] copies the bindings of macOS's standard key-binding
-//! table for the keys a single-line Latin field needs (M1's text field):
-//! Left and Right, alone, with Option (a word) or Command (the line), and
-//! with Shift to extend; Home and End; Backspace and Fn-Delete, alone and
-//! with Option, and Backspace with Command. Command-A selects all: it is a
-//! menu's key on macOS, and a KUI window has no menu.
+//! table for the keys a single-line Latin field needs: Left and Right,
+//! alone, with Option (a word) or Command (the line), and with Shift to
+//! extend; Home and End; Backspace and Fn-Delete, alone and with Option,
+//! and Backspace with Command. Command-A selects all: it is a menu's key
+//! on macOS, and a KUI window has no menu.
 //!
-//! When the host's text view lands (the IME work, T2), a key's
-//! [`super::Event::Key`] carries the command AppKit picked, which honours
-//! the user's own bindings. This table stays as the fallback for a key that
-//! carries none.
+//! Once the host's text view picks a key's command from AppKit, which
+//! honours the user's own bindings, [`super::Event::Key`] carries it. This
+//! table is the fallback for a key that carries none.
 
 use kui_types::{EditDirection, EditUnit, TextCommand};
 
@@ -20,10 +19,12 @@ use super::{Key, Modifiers, NamedKey};
 /// it asks for none and the key goes on as it is.
 ///
 /// Up, Down, Return, Escape and Tab ask for none: a single-line field lets
-/// them bubble. Neither does a key with Control held (macOS gives Control
-/// with an arrow to the system), nor Option and Command together, which the
-/// standard table leaves unbound. Shift extends a move and does nothing to
-/// a delete, as on macOS.
+/// them bubble. Neither does Option and Command together, which the
+/// standard table leaves unbound, nor a key with Control held: the
+/// standard table's Control rows (Control-Left and -Right to a line's
+/// ends, Control-Backspace deleting by decomposing) are not copied, and
+/// Mission Control takes Control-Left and -Right by default. Shift extends
+/// a move and does nothing to a delete, as on macOS.
 pub fn text_command(key: Key, modifiers: Modifiers) -> Option<TextCommand> {
     if modifiers.contains(Modifiers::CONTROL) {
         return None;
@@ -162,6 +163,8 @@ mod tests {
             ),
             (NamedKey::Delete, NONE, Some(deletes(Forward, Grapheme))),
             (NamedKey::Delete, ALT, Some(deletes(Forward, Word))),
+            (NamedKey::Delete, SHIFT, Some(deletes(Forward, Grapheme))),
+            (NamedKey::Delete, ALT | SHIFT, Some(deletes(Forward, Word))),
             (NamedKey::Delete, CMD, None),
         ];
         for (key, modifiers, want) in rows {

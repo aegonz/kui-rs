@@ -1,12 +1,11 @@
 //! The edit buffer: one text field's text, selection and marked text, and
 //! the edits that change them.
 //!
-//! This is the one editing model that the Latin-only field (W3a) uses now
-//! and that IME (T2) drives later; the design is the IME note's §2
-//! (F-213). The buffer is headless. It applies [`Edit`]s and nothing
+//! The buffer is the whole editing model of a text field, with or without
+//! an input method, and it is headless. It applies [`Edit`]s and nothing
 //! else. A key's [`TextCommand`] becomes an edit through
-//! [`Edit::from_command`]; T2 adds the input method's edits, and the buffer
-//! does not change for them.
+//! [`Edit::from_command`]; an input method's text arrives as
+//! [`Edit::SetMarked`], [`Edit::Insert`] and [`Edit::Unmark`].
 //!
 //! **Positions.** The text is UTF-8, and every position is a byte offset.
 //! - The selection (an anchor and a head) sits on extended grapheme
@@ -16,15 +15,16 @@
 //!   instead. Otherwise a combining mark marked after a committed base
 //!   letter would pull the letter into the mark, and a cancel would delete
 //!   it.
-//! - AppKit counts in UTF-16 units ([`Utf16Range`]). The buffer keeps the
-//!   text's UTF-16 length and a few (byte, unit) bookmarks, at the anchor,
-//!   the head and the marked ends, so a conversion walks from the nearest
-//!   bookmark, never the whole text.
+//! - The host's text system counts in UTF-16 units ([`Utf16Range`]). The
+//!   buffer keeps the text's UTF-16 length and a few (byte, unit)
+//!   bookmarks, at the anchor, the head and the marked ends, so a
+//!   conversion walks from the nearest bookmark, never the whole text.
 //!
 //! **What the string alone cannot say** comes from a [`CaretMap`]: which
 //! way the screen's left goes, and where a wrapped line starts and ends.
-//! The text engine's shaped run will answer those. For one left-to-right
-//! line, [`PlainLine`] does.
+//! The text engine's shaped run answers those. For one left-to-right line,
+//! [`PlainLine`] does. **Where platforms differ**, an [`EditBehavior`]
+//! says which way the buffer goes.
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -70,8 +70,11 @@ impl Selection {
 /// Ranges from the host's text system are UTF-16 and absolute. A non-empty
 /// range that splits a surrogate pair or a grapheme grows outward; an empty
 /// range snaps back to a grapheme boundary and stays empty, so an
-/// insertion never becomes a deletion.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// insertion never becomes a deletion. An end inside marked text rounds to
+/// a scalar only, so it never pulls committed text into the mark. More
+/// edits may be added, so a match outside this crate needs a wildcard arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Edit<'a> {
     /// Insert `text` in place of `replace`, else of the marked text, else
     /// of the selection, and leave the caret after it. It always clears
@@ -79,12 +82,16 @@ pub enum Edit<'a> {
     Insert {
         /// What to insert.
         text: &'a str,
-        /// AppKit's replacement range, when it gave one.
+        /// The host's replacement range, when it gave one.
         replace: Option<Utf16Range>,
     },
     /// Put marked text, an input method's composition, in place of
     /// `replace`, else of the marked text, else of the selection. An empty
     /// `text` deletes the marked text and clears the mark: a cancel.
+    ///
+    /// `selected` and `clauses` count units of `text` as given. A
+    /// single-line buffer turns a CRLF in it into one space, which shifts
+    /// the units after it by one; input methods send no line breaks.
     SetMarked {
         /// The composition as it stands.
         text: &'a str,
@@ -93,7 +100,7 @@ pub enum Edit<'a> {
         selected: Utf16Range,
         /// Its clauses, counted from its start.
         clauses: &'a [MarkedClause],
-        /// AppKit's replacement range, when it gave one.
+        /// The host's replacement range, when it gave one.
         replace: Option<Utf16Range>,
     },
     /// Keep the marked text as typed, and clear the mark: a commit.
@@ -142,8 +149,10 @@ impl Edit<'static> {
     }
 }
 
-/// What an edit changed.
+/// What an edit changed. Each flag is exact: it is set when, and only
+/// when, that part differs after the edit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 #[must_use]
 pub struct Applied {
     /// The text changed.
@@ -158,6 +167,7 @@ pub struct Applied {
 
 /// A composition's edge, as an edit crossed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Composition {
     /// None began or ended.
     #[default]
@@ -165,22 +175,36 @@ pub enum Composition {
     /// Marked text appeared where there was none.
     Started,
     /// The marked text was kept as typed: an insert in its place, an
-    /// unmark, or another edit that unmarked it first.
+    /// unmark, an edit that unmarked it first, or a cancel elsewhere.
     Committed,
     /// The marked text was deleted.
     Cancelled,
+    /// The marked text was kept as typed and new marked text began
+    /// elsewhere: a commit and a start in one edit.
+    Restarted,
 }
 
 /// How the shaped text lays the buffer out: what the string alone cannot
 /// say. The text engine's shaped run answers for wrapped and mixed-direction
 /// text; [`PlainLine`] answers for one left-to-right line.
+///
+/// The buffer clamps every answer to the text and snaps it onto a grapheme
+/// boundary, so a map that answers outside them moves the caret no
+/// further than the text's ends.
 pub trait CaretMap {
-    /// The bytes of the visual line that holds `at`.
+    /// The bytes of the visual line that holds `at`, without the break
+    /// that ends it: from the line's logical start to its logical end.
     fn line(&self, text: &str, at: usize) -> Range<usize>;
 
-    /// Whether the screen's left is the text's backward at `at`: true in
+    /// Whether the screen's left is the text's backward for a character
+    /// move at `at`: the direction of the run that holds it, true in
     /// left-to-right text.
     fn left_is_backward(&self, text: &str, at: usize) -> bool;
+
+    /// Whether the screen's left is the text's backward for a move to a
+    /// line's end at `at`: the direction of the line's paragraph, which a
+    /// run of the other direction inside it does not change.
+    fn line_left_is_backward(&self, text: &str, at: usize) -> bool;
 }
 
 /// One left-to-right line, the whole text: the map of a single-line Latin
@@ -196,6 +220,47 @@ impl CaretMap for PlainLine {
     fn left_is_backward(&self, _text: &str, _at: usize) -> bool {
         true
     }
+
+    fn line_left_is_backward(&self, _text: &str, _at: usize) -> bool {
+        true
+    }
+}
+
+/// How editing goes where platforms differ. The default is this
+/// platform's own ([`EditBehavior::NATIVE`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EditBehavior {
+    /// An extending move to a line's, a paragraph's or the text's end
+    /// grows the selection to that end and keeps its far end as the
+    /// anchor, rather than moving the head alone. So Shift-Cmd-Left then
+    /// Shift-Cmd-Right selects the whole line. Moves by a character or a
+    /// word move the head alone either way. It is the Mac's behaviour,
+    /// WebKit's `EditingBehavior::shouldAlwaysGrowSelectionWhenExtendingToBoundary`,
+    /// which WebKit turns on for the Mac only.
+    pub grow_selection_to_boundary: bool,
+}
+
+impl EditBehavior {
+    /// This platform's behaviour: the selection grows to a boundary on
+    /// macOS only.
+    pub const NATIVE: Self = Self {
+        grow_selection_to_boundary: cfg!(target_os = "macos"),
+    };
+
+    /// This behaviour with [`Self::grow_selection_to_boundary`] set to
+    /// `grow`.
+    pub const fn with_grow_selection_to_boundary(self, grow: bool) -> Self {
+        Self {
+            grow_selection_to_boundary: grow,
+        }
+    }
+}
+
+impl Default for EditBehavior {
+    fn default() -> Self {
+        Self::NATIVE
+    }
 }
 
 /// A known position: its byte offset and its UTF-16 offset.
@@ -205,7 +270,7 @@ struct Mark {
     utf16: usize,
 }
 
-/// One text field's text, selection and marked text (the IME note §2).
+/// One text field's text, selection and marked text.
 #[derive(Debug, Clone, Default)]
 pub struct EditBuffer {
     text: String,
@@ -218,11 +283,12 @@ pub struct EditBuffer {
     /// edit, and kept valid through a splice.
     marks: [Mark; 4],
     single_line: bool,
+    behavior: EditBehavior,
 }
 
 impl EditBuffer {
-    /// An empty buffer. A single-line one turns line and paragraph breaks
-    /// into spaces as they come in.
+    /// An empty buffer, with this platform's behaviour. A single-line one
+    /// turns line and paragraph breaks into spaces as they come in.
     pub fn new(single_line: bool) -> Self {
         Self {
             single_line,
@@ -280,6 +346,16 @@ impl EditBuffer {
         self.single_line
     }
 
+    /// How it edits where platforms differ.
+    pub const fn behavior(&self) -> EditBehavior {
+        self.behavior
+    }
+
+    /// Edit the way `behavior` says from now on.
+    pub const fn set_behavior(&mut self, behavior: EditBehavior) {
+        self.behavior = behavior;
+    }
+
     /// The UTF-16 offset of the byte offset `byte`, clamped to the text
     /// and rounded down to a scalar boundary.
     pub fn utf16_offset(&self, byte: usize) -> usize {
@@ -301,19 +377,13 @@ impl EditBuffer {
 
     /// A UTF-16 range in bytes: clamped to the text; grown outward to
     /// grapheme boundaries when not empty; snapped back to one boundary
-    /// when empty.
+    /// when empty. Reversed ends are taken the right way round.
     pub fn byte_range(&self, range: Utf16Range) -> Range<usize> {
-        if range.is_empty() {
-            let at = snap_back(&self.text, self.byte_at(range.start as usize, false));
-            return at..at;
-        }
-        let start = snap_back(&self.text, self.byte_at(range.start as usize, false));
-        let end = snap_forward(&self.text, self.byte_at(range.end as usize, true));
-        start..end.max(start)
+        self.range_in(range, None)
     }
 
     /// Apply `edit`, with `map` for what the string alone cannot say.
-    pub fn apply(&mut self, edit: Edit<'_>, map: &impl CaretMap) -> Applied {
+    pub fn apply(&mut self, edit: Edit<'_>, map: &(impl CaretMap + ?Sized)) -> Applied {
         let before = self.selection;
         let mut applied = match edit {
             Edit::Insert { text, replace } => self.insert(text, replace),
@@ -341,7 +411,7 @@ impl EditBuffer {
             }
             Edit::SetText(text) => self.set_text(text),
         };
-        applied.selection |= self.selection != before;
+        applied.selection = self.selection != before;
         self.refresh_marks();
         applied
     }
@@ -375,42 +445,59 @@ impl EditBuffer {
     ) -> Applied {
         let text = self.normalized(text);
         let target = self.target(replace);
-        let had = self.marked.take().is_some();
+        let old = self.marked.take();
+        let had = old.is_some();
+        // Whether the edit replaces the whole old composition, or leaves
+        // some of it behind as committed text.
+        let covered = old
+            .as_ref()
+            .is_some_and(|old| target.start <= old.start && old.end <= target.end);
         let changed = self.splice(target.clone(), &text);
-        self.clauses.clear();
         let start = target.start;
+        let units = utf16_len(&text);
+        let clamp = |clause: &MarkedClause| MarkedClause {
+            range: Utf16Range::new(
+                clause.range.start.min(to_u32(units)),
+                clause.range.end.min(to_u32(units)),
+            ),
+            selected: clause.selected,
+        };
+        let clauses_changed = if text.is_empty() {
+            !self.clauses.is_empty()
+        } else {
+            self.clauses.len() != clauses.len()
+                || self
+                    .clauses
+                    .iter()
+                    .zip(clauses)
+                    .any(|(&a, b)| a != clamp(b))
+        };
+        self.clauses.clear();
         let composition = if text.is_empty() {
             self.selection = Selection::caret(snap_forward(&self.text, start));
-            if had {
-                Composition::Cancelled
-            } else {
-                Composition::None
+            match (had, covered) {
+                (false, _) => Composition::None,
+                (true, true) => Composition::Cancelled,
+                (true, false) => Composition::Committed,
             }
         } else {
-            let units = utf16_len(&text);
             self.marked = Some(start..start + text.len());
-            self.clauses
-                .extend(clauses.iter().map(|clause| MarkedClause {
-                    range: Utf16Range::new(
-                        clause.range.start.min(to_u32(units)),
-                        clause.range.end.min(to_u32(units)),
-                    ),
-                    selected: clause.selected,
-                }));
-            let at = |unit: u32| start + byte_in(&text, (unit as usize).min(units));
+            self.clauses.extend(clauses.iter().map(clamp));
+            let selected = Utf16Range::new(selected.start, selected.end);
+            let at = |unit: u32, up: bool| start + byte_in(&text, unit as usize, up);
             self.selection = Selection {
-                anchor: at(selected.start),
-                head: at(selected.end),
+                anchor: at(selected.start, false),
+                head: at(selected.end, !selected.is_empty()),
             };
-            if had {
-                Composition::None
-            } else {
-                Composition::Started
+            match (had, covered) {
+                (false, _) => Composition::Started,
+                (true, true) => Composition::None,
+                (true, false) => Composition::Restarted,
             }
         };
         Applied {
             text: changed,
-            marked: had || self.marked.is_some(),
+            marked: self.marked != old || clauses_changed,
             composition,
             ..Applied::default()
         }
@@ -431,11 +518,17 @@ impl EditBuffer {
         }
     }
 
-    fn delete(&mut self, dir: EditDirection, unit: EditUnit, map: &impl CaretMap) -> Applied {
+    fn delete(
+        &mut self,
+        dir: EditDirection,
+        unit: EditUnit,
+        map: &(impl CaretMap + ?Sized),
+    ) -> Applied {
         let mut applied = self.unmark();
         let range = if self.selection.is_caret() {
             let at = self.selection.head;
-            let to = self.edge(at, dir, unit, map);
+            let backward = self.backward(at, dir, unit, map);
+            let to = self.edge(at, backward, unit, map);
             at.min(to)..at.max(to)
         } else {
             self.selection.range()
@@ -453,16 +546,35 @@ impl EditBuffer {
         dir: EditDirection,
         unit: EditUnit,
         extend: bool,
-        map: &impl CaretMap,
+        map: &(impl CaretMap + ?Sized),
     ) -> Applied {
         let applied = self.unmark();
         let selection = self.selection;
-        if extend {
-            self.selection.head = self.edge(selection.head, dir, unit, map);
+        let range = selection.range();
+        // The direction is read once, at the head, and kept: a selection
+        // that crosses into a run of the other direction does not turn the
+        // move around at its far end.
+        let backward = self.backward(selection.head, dir, unit, map);
+        let to_boundary = matches!(
+            unit,
+            EditUnit::Line | EditUnit::Paragraph | EditUnit::Document
+        );
+        if extend && to_boundary && self.behavior.grow_selection_to_boundary {
+            let (anchor, from) = if backward {
+                (range.end, range.start)
+            } else {
+                (range.start, range.end)
+            };
+            self.selection = Selection {
+                anchor,
+                head: self.edge(from, backward, unit, map),
+            };
             return applied;
         }
-        let backward = self.backward(selection.head, dir, map);
-        let range = selection.range();
+        if extend {
+            self.selection.head = self.edge(selection.head, backward, unit, map);
+            return applied;
+        }
         let from = match (selection.is_caret(), backward) {
             (true, _) => selection.head,
             (false, true) => range.start,
@@ -472,7 +584,7 @@ impl EditBuffer {
         let to = if !selection.is_caret() && unit == EditUnit::Grapheme {
             from
         } else {
-            self.edge(from, dir, unit, map)
+            self.edge(from, backward, unit, map)
         };
         self.selection = Selection::caret(to);
         applied
@@ -486,37 +598,93 @@ impl EditBuffer {
         applied
     }
 
-    /// Where an edit with no range of its own goes: AppKit's replacement
+    /// Where an edit with no range of its own goes: the host's replacement
     /// range, else the marked text, else the selection.
     fn target(&self, replace: Option<Utf16Range>) -> Range<usize> {
         match (replace, &self.marked) {
-            (Some(range), _) => self.byte_range(range),
+            (Some(range), marked) => self.range_in(range, marked.clone()),
             (None, Some(marked)) => marked.clone(),
             (None, None) => self.selection.range(),
         }
     }
 
-    /// Whether `dir` goes toward the text's start at `at`.
-    fn backward(&self, at: usize, dir: EditDirection, map: &impl CaretMap) -> bool {
+    /// `range` in bytes, clamped to the text: an end inside `marked`
+    /// rounds to a scalar, any other grows outward to a grapheme boundary
+    /// (an empty range snaps back to one and stays empty).
+    fn range_in(&self, range: Utf16Range, marked: Option<Range<usize>>) -> Range<usize> {
+        let range = Utf16Range::new(range.start, range.end);
+        let inside = |at: usize| {
+            marked
+                .as_ref()
+                .is_some_and(|m| m.start <= at && at <= m.end)
+        };
+        let start = self.byte_at(range.start as usize, false);
+        let start = if inside(start) {
+            start
+        } else {
+            snap_back(&self.text, start)
+        };
+        if range.is_empty() {
+            return start..start;
+        }
+        let end = self.byte_at(range.end as usize, true);
+        let end = if inside(end) {
+            end
+        } else {
+            snap_forward(&self.text, end)
+        };
+        start..end.max(start)
+    }
+
+    /// Whether `dir` goes toward the text's start at `at`, for a move by
+    /// `unit`.
+    fn backward(
+        &self,
+        at: usize,
+        dir: EditDirection,
+        unit: EditUnit,
+        map: &(impl CaretMap + ?Sized),
+    ) -> bool {
+        let left_is_backward = || {
+            if unit == EditUnit::Line {
+                map.line_left_is_backward(&self.text, at)
+            } else {
+                map.left_is_backward(&self.text, at)
+            }
+        };
         match dir {
             EditDirection::Backward => true,
             EditDirection::Forward => false,
-            EditDirection::Left => map.left_is_backward(&self.text, at),
-            EditDirection::Right => !map.left_is_backward(&self.text, at),
+            EditDirection::Left => left_is_backward(),
+            EditDirection::Right => !left_is_backward(),
         }
     }
 
-    /// The edge one `unit` from `at` toward `dir`.
-    fn edge(&self, at: usize, dir: EditDirection, unit: EditUnit, map: &impl CaretMap) -> usize {
+    /// The edge one `unit` from `at`, toward the text's start when
+    /// `backward`, on a grapheme boundary.
+    fn edge(
+        &self,
+        at: usize,
+        backward: bool,
+        unit: EditUnit,
+        map: &(impl CaretMap + ?Sized),
+    ) -> usize {
         let text = self.text.as_str();
-        let backward = self.backward(at, dir, map);
         match (unit, backward) {
             (EditUnit::Grapheme, true) => prev_grapheme(text, at).unwrap_or(at),
             (EditUnit::Grapheme, false) => next_grapheme(text, at).unwrap_or(at),
-            (EditUnit::Word, true) => word_start_before(text, at),
-            (EditUnit::Word, false) => word_end_after(text, at),
-            (EditUnit::Line, true) => map.line(text, at).start,
-            (EditUnit::Line, false) => map.line(text, at).end,
+            // A word bound can fall inside a grapheme (a spacing mark, a
+            // prepended mark), so it is snapped outward.
+            (EditUnit::Word, true) => snap_back(text, word_start_before(text, at)),
+            (EditUnit::Word, false) => snap_forward(text, word_end_after(text, at)),
+            (EditUnit::Line, true) => {
+                let line = map.line(text, at);
+                snap_back(text, line.start.min(line.end))
+            }
+            (EditUnit::Line, false) => {
+                let line = map.line(text, at);
+                snap_forward(text, line.start.max(line.end))
+            }
             (EditUnit::Paragraph, true) => paragraph(text, at).start,
             (EditUnit::Paragraph, false) => paragraph(text, at).end,
             (EditUnit::Document, true) => 0,
@@ -673,12 +841,15 @@ fn to_u32(units: usize) -> u32 {
     u32::try_from(units).unwrap_or(u32::MAX)
 }
 
-/// The byte offset of `units` UTF-16 units into `text`; one inside a
-/// surrogate pair rounds down.
-fn byte_in(text: &str, units: usize) -> usize {
+/// The byte offset of `units` UTF-16 units into `text`, clamped to it; one
+/// inside a surrogate pair rounds up when `up`, else down.
+fn byte_in(text: &str, units: usize, up: bool) -> usize {
     let mut seen = 0;
     for (byte, c) in text.char_indices() {
-        if seen + c.len_utf16() > units {
+        if seen >= units {
+            return byte;
+        }
+        if seen + c.len_utf16() > units && !up {
             return byte;
         }
         seen += c.len_utf16();
@@ -691,6 +862,15 @@ fn floor_char(text: &str, at: usize) -> usize {
     let mut at = at.min(text.len());
     while !text.is_char_boundary(at) {
         at -= 1;
+    }
+    at
+}
+
+/// `at` clamped to `text` and rounded up to a scalar boundary.
+fn ceil_char(text: &str, at: usize) -> usize {
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at += 1;
     }
     at
 }
@@ -715,7 +895,7 @@ fn next_grapheme(text: &str, at: usize) -> Option<usize> {
         .flatten()
 }
 
-/// `at` moved back onto a grapheme boundary.
+/// `at` clamped to `text` and moved back onto a grapheme boundary.
 fn snap_back(text: &str, at: usize) -> usize {
     let at = floor_char(text, at);
     if is_grapheme_boundary(text, at) {
@@ -725,9 +905,9 @@ fn snap_back(text: &str, at: usize) -> usize {
     }
 }
 
-/// `at` moved forward onto a grapheme boundary.
+/// `at` clamped to `text` and moved forward onto a grapheme boundary.
 fn snap_forward(text: &str, at: usize) -> usize {
-    let at = floor_char(text, at);
+    let at = ceil_char(text, at);
     if is_grapheme_boundary(text, at) {
         at
     } else {

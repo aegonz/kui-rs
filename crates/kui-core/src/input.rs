@@ -495,10 +495,10 @@ pub enum Event<'a> {
         modifiers: Modifiers,
         /// What it typed.
         text: &'a str,
-        /// The editing command the host's text system picked for it.
-        /// None for now, until the host's text view lands (the IME work,
-        /// T2); a text field then prefers it, and falls back to
-        /// [`text_command`]'s table when it is None.
+        /// The editing command the host's text system picked for it, when
+        /// it picked one. The host does not pick any yet, so it is None.
+        /// A text field prefers it, and falls back to [`text_command`]'s
+        /// table when it is None.
         command: Option<TextCommand>,
     },
 }
