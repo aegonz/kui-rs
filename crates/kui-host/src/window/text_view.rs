@@ -267,13 +267,28 @@ impl KeyRun {
 /// The keys whose presses the text system used, by virtual key code (the
 /// 128 a Mac keyboard has; a code past them is never held): their key-ups
 /// are dropped (module doc).
+///
+/// Two 64-bit words, not a `u128`: the view's ivars must stay 8-byte
+/// aligned ([`TextViewIvars`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct KeySet(u128);
+pub struct KeySet([u64; 2]);
 
 impl KeySet {
+    /// `code`'s word and bit, when it is one of the 128.
+    const fn bit(code: u16) -> Option<(usize, u64)> {
+        if code < 128 {
+            Some(((code / 64) as usize, 1 << (code % 64)))
+        } else {
+            None
+        }
+    }
+
     /// Whether `code` is held.
     pub const fn contains(&self, code: u16) -> bool {
-        code < 128 && self.0 & (1 << code) != 0
+        match Self::bit(code) {
+            Some((word, bit)) => self.0[word] & bit != 0,
+            None => false,
+        }
     }
 
     /// The text system used a key-down of `code`: a first press becomes
@@ -292,24 +307,26 @@ impl KeySet {
 
     /// Add `code`.
     pub const fn insert(&mut self, code: u16) {
-        if code < 128 {
-            self.0 |= 1 << code;
+        if let Some((word, bit)) = Self::bit(code) {
+            self.0[word] |= bit;
         }
     }
 
     /// Remove `code`; whether it was held.
     pub const fn remove(&mut self, code: u16) -> bool {
-        if code >= 128 {
+        let Some((word, bit)) = Self::bit(code) else {
             return false;
-        }
-        let held = self.0 & (1 << code) != 0;
-        self.0 &= !(1 << code);
+        };
+        let held = self.0[word] & bit != 0;
+        self.0[word] &= !bit;
         held
     }
 }
 
 /// The text view's state: `Cell`s only, so no borrow can be held across a
-/// call into AppKit or winit (module doc).
+/// call into AppKit or winit (module doc). It must stay 8-byte aligned:
+/// objc2 0.6 registers no ivars aligned past 8 and panics at the class's
+/// first use, which is a window's install.
 #[doc(hidden)]
 pub struct TextViewIvars {
     /// winit's view, under this one.
@@ -336,6 +353,11 @@ pub struct TextViewIvars {
     /// An accessibility query is being forwarded (guards re-entry).
     asking: Cell<bool>,
 }
+
+const _: () = assert!(
+    align_of::<TextViewIvars>() <= 8,
+    "objc2 0.6 registers no ivars aligned past 8 bytes"
+);
 
 /// Forward `$event` to winit's view's `$sel`.
 macro_rules! forward {
@@ -1222,13 +1244,35 @@ mod tests {
     fn a_stopped_key_is_held_until_its_release() {
         let mut set = KeySet::default();
         set.insert(0);
+        set.insert(63);
+        set.insert(64);
         set.insert(127);
         set.insert(128);
+        assert!(set.contains(63) && set.contains(64), "both words");
+        let mut high = KeySet::default();
+        high.insert(64);
+        assert!(
+            !high.contains(0),
+            "a key in one word leaves the other alone"
+        );
+        assert!(set.remove(63) && set.remove(64));
+        assert!(!set.contains(63) && !set.contains(64));
         assert!(set.remove(127));
         assert!(!set.remove(127), "removed once");
         assert!(!set.remove(128), "past the codes");
         assert!(set.remove(0));
         assert_eq!(set, KeySet::default());
+    }
+
+    /// The view's class registers with no window: objc2 checks its ivars'
+    /// layout there, and an ivar aligned past 8 bytes panics at a window's
+    /// first install.
+    #[test]
+    fn the_view_class_registers_with_its_ivars() {
+        use objc2_06::ClassType;
+        let class = TextView::class();
+        assert_eq!(class.name().to_str(), Ok("KuiTextView"));
+        assert!(class.instance_size() >= size_of::<TextViewIvars>());
     }
 
     /// A press stays with the side that took its first key-down: one the

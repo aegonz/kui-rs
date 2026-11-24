@@ -174,6 +174,11 @@ pub(crate) struct WindowLayerIvars {
     tap: Option<(Arc<DrawableTap>, PresentedHandler)>,
 }
 
+const _: () = assert!(
+    align_of::<WindowLayerIvars>() <= 8,
+    "objc2 0.6 registers no ivars aligned past 8 bytes"
+);
+
 define_class!(
     /// The window's Metal layer: a `CAMetalLayer` that follows its view's
     /// layer, and taps the drawables it hands out.
