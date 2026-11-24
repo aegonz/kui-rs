@@ -40,8 +40,13 @@ fn the_accessor_starts_the_product_worker_once_a_device() {
             .map(|key| GlyphKeyBits::from_words(key.to_bits())),
     );
     assert_eq!(queued as usize, keys.len());
+    // `queued` drops when a raster is placed, `rastered` rises when its
+    // chunk ends: wait for both.
     let start = Instant::now();
-    while device.glyph_atlas_stats().queued > 0 {
+    while {
+        let stats = device.glyph_atlas_stats();
+        stats.queued > 0 || stats.rastered < keys.len() as u64
+    } {
         assert!(
             start.elapsed() < Duration::from_secs(10),
             "the worker rasters the prewarm: {:?}",
