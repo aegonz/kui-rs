@@ -3,8 +3,8 @@
 //! A key's editing command ([`TextCommand`]) and the ranges that the
 //! host's text system speaks in ([`Utf16Range`], [`MarkedClause`]). The
 //! core's key event carries the command, kui-text's edit buffer applies it,
-//! and later the host's text-input client sends it. That is why the types
-//! live here, where all three can name them.
+//! and the host's text-input client sends it. That is why the types live
+//! here, where all three can name them.
 
 /// Which way a move or a delete goes.
 ///
@@ -23,14 +23,6 @@ pub enum EditDirection {
     Right,
 }
 
-impl EditDirection {
-    /// Whether it goes toward the screen's left or right, not by the
-    /// text's order.
-    pub const fn is_visual(self) -> bool {
-        matches!(self, Self::Left | Self::Right)
-    }
-}
-
 /// How far a move or a delete goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EditUnit {
@@ -39,11 +31,12 @@ pub enum EditUnit {
     /// To the next word's edge, skipping spaces and punctuation on the
     /// way, as Option-Arrow does on macOS.
     Word,
-    /// To the line's end.
+    /// To the line's edge: its start going backward, its end going
+    /// forward.
     Line,
-    /// To the paragraph's end.
+    /// To the paragraph's edge.
     Paragraph,
-    /// To the text's end.
+    /// To the text's edge.
     Document,
 }
 
@@ -78,8 +71,12 @@ pub enum TextCommand {
 
 /// A range of UTF-16 code units, the unit AppKit's text system counts in.
 ///
-/// `start` is at or before `end`. AppKit's "not found" is not a range: a
-/// field that may have none takes an `Option<Utf16Range>`.
+/// `start` is at or before `end`: [`Utf16Range::new`] swaps them when they
+/// come the other way round. A range built by its fields the wrong way
+/// round has no length; kui-text's edit buffer takes its ends the right
+/// way round.
+/// AppKit's "not found" is not a range: a field that may have none takes
+/// an `Option<Utf16Range>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Utf16Range {
     /// The first unit.
@@ -109,12 +106,12 @@ impl Utf16Range {
 
     /// How many units it covers.
     pub const fn len(self) -> u32 {
-        self.end - self.start
+        self.end.saturating_sub(self.start)
     }
 
     /// Whether it covers none.
     pub const fn is_empty(self) -> bool {
-        self.start == self.end
+        self.end <= self.start
     }
 }
 
@@ -127,4 +124,20 @@ pub struct MarkedClause {
     pub range: Utf16Range,
     /// The input method's selected clause.
     pub selected: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Utf16Range;
+
+    /// A range taken either way round is the same; one built the wrong way
+    /// round by its fields is empty, never a huge length.
+    #[test]
+    fn a_range_keeps_its_ends_in_order() {
+        assert_eq!(Utf16Range::new(5, 2), Utf16Range::new(2, 5));
+        assert_eq!(Utf16Range::new(5, 2).len(), 3);
+        assert!(Utf16Range::empty(4).is_empty());
+        let reversed = Utf16Range { start: 5, end: 2 };
+        assert_eq!((reversed.len(), reversed.is_empty()), (0, true));
+    }
 }
