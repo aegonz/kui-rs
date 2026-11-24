@@ -1361,9 +1361,10 @@ impl Queue {
         let submit_index = submission.index;
 
         // KUI patch (KUI-PATCH.md): every Metal buffer the command buffers
-        // recorded, for the submitting thread.
+        // recorded, for the submitting thread: the first one's notes box,
+        // which the others' notes join.
         #[cfg(all(metal, feature = "std"))]
-        let mut kui_notes = crate::kui::Notes::new();
+        let mut kui_notes: Option<crate::kui::NotesBox> = None;
 
         let res = 'error: {
             let mut used_surface_textures = track::TextureUsageScope::default();
@@ -1457,11 +1458,13 @@ impl Queue {
                         // the transit and present buffers join, which the
                         // encoder then does not note.
                         #[cfg(all(metal, feature = "std"))]
-                        if let Some(notes) = baked.encoder.kui_notes.take() {
-                            if kui_notes.is_empty() {
-                                kui_notes = notes;
-                            } else {
-                                kui_notes.extend(notes);
+                        if let Some(mut notes) = baked.encoder.kui_notes.take() {
+                            match &mut kui_notes {
+                                None => kui_notes = Some(notes),
+                                Some(all) => {
+                                    all.extend(notes.drain(..));
+                                    crate::kui::spare(notes);
+                                }
                             }
                         }
 
@@ -1553,7 +1556,10 @@ impl Queue {
                 Err(e) => break 'error Err(e.into()),
             };
             #[cfg(all(metal, feature = "std"))]
-            crate::kui::record(&mut kui_notes);
+            if let Some(mut notes) = kui_notes.take() {
+                crate::kui::record(&mut notes);
+                crate::kui::spare(notes);
+            }
 
             profiling::scope!("cleanup");
 

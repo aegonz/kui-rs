@@ -97,10 +97,16 @@ one) still reads late, tens of µs, never early.
 Cost: every Metal encoder pays it, armed or not (there is no runtime
 switch, which would cost a check on every close instead): per noted buffer
 one downcast, one retain and a push into a `SmallVec` held inline up to four
-per command buffer (an allocation past that), and one release when the set
-or the dropped notes go; per submit, the notes' moves and two thread-local
-reads. The caller hands back the previous `Vec` on `take_frame_ends`, so a
-steady frame allocates nothing on either side.
+per command buffer (its room grows past that, and is kept), and one release
+when the set or the dropped notes go; per encoder, a thread-local read for
+its notes box; per submit, the notes' moves and a few thread-local reads.
+The encoder holds the notes boxed: inline, they grew every structure an
+encoder moves through (six copies a frame) by 48 bytes, 288 bytes a frame
+on KUI's render rows, where the box costs 8 a copy. The box comes from the
+creating thread's spares and goes back to the submitting thread's (at most
+eight kept), and the caller hands back the previous `Vec` on
+`take_frame_ends`, so a steady frame that creates and submits its encoders
+on one thread allocates nothing on either side.
 
 **Why.** KUI reads each frame's GPU end from Metal's `GPUEndTime`
 (`crates/kui-host/src/graphics/gpu_completion.rs`). A sentinel committed
