@@ -23,14 +23,16 @@
 //!   on its 4 Hz timer (4 wakes a second) and wakes once after each ingest
 //!   at the feed's next data, which arms the timer (4 more). An inbox that
 //!   fills to half is ingested at once instead, so the burst seconds wake
-//!   more: they are printed and not judged. The bar: the median of the 60
-//!   covered seconds at most 8, and no second from the second on that
-//!   holds no burst, no spike and no timer period after either above 9
-//!   (the timer's steps are at least 250 ms apart, so 4 a second at most;
-//!   the one more allows for the sampler's own lateness, which can stretch
-//!   a sampled second a little past 1 s).
-//! - **Restore: one frame.** Exactly one frame is handed to the present in
-//!   the 3 s after the restore, and it paints every trade and the last
+//!   more. The bar: the median of the 60 covered seconds at most 8; no
+//!   second from the second on that holds no burst, no spike and no timer
+//!   period after either above 9 (the timer's steps are at least 250 ms
+//!   apart, so 4 a second at most; the one more allows for the sampler's
+//!   own lateness, which can stretch a sampled second a little past 1 s);
+//!   and no other second from the second on above 40, a loose ceiling that
+//!   a wake per push (hundreds a second in a burst) breaks. The cover's
+//!   own second is printed and not judged.
+//! - **Restore: one frame.** Exactly one frame is presented in the 3 s
+//!   after the restore, and it paints every trade and the last
 //!   snapshot of each chart that the feed sent. Builds that present
 //!   nothing (the focus the restore gives the window asks for one) are
 //!   printed and not judged.
@@ -101,9 +103,11 @@ mod proof {
     /// P2's inbox capacity.
     const CAPACITY: usize = 128;
 
-    /// The bars: the median covered second's wakes, and a quiet second's.
+    /// The bars: the median covered second's wakes, a quiet second's, and
+    /// a busy second's (a burst, the spike or the timer period after).
     const MEDIAN_WAKES: u64 = 8;
     const QUIET_SECOND_WAKES: u64 = 9;
+    const BUSY_SECOND_WAKES: u64 = 40;
     /// The most the covered feed may run behind its schedule.
     const MAX_LATE: Duration = Duration::from_millis(50);
 
@@ -577,9 +581,9 @@ mod proof {
         fn run(mut self) -> ! {
             println!(
                 "covered_feed: bars registered before the run: covered wakes, the median \
-                 second at most {MEDIAN_WAKES} and no quiet second from the second on above \
-                 {QUIET_SECOND_WAKES}; restore, exactly 1 frame presented in {}s, painting \
-                 everything sent",
+                 second at most {MEDIAN_WAKES}, no quiet second from the second on above \
+                 {QUIET_SECOND_WAKES} and no busy one above {BUSY_SECOND_WAKES}; restore, \
+                 exactly 1 frame presented in {}s, painting everything sent",
                 RESTORED.as_secs()
             );
             let lead_in = schedule(LEAD_IN, steady_rate, &mut self.rng);
@@ -653,10 +657,12 @@ mod proof {
                 last = now;
                 outcome.built += step.builds;
                 outcome.wakes.push(step.wakes);
-                let note = if second >= 1 && quiet_second(second) {
+                let note = if second == 0 {
+                    " (the cover: not judged alone)"
+                } else if quiet_second(second) {
                     ""
                 } else {
-                    " (a burst, the spike or the cover: not judged alone)"
+                    " (a burst or the spike: a busy second)"
                 };
                 println!(
                     "covered {second:2}s: {:3} wakes, {:2} ingests, {} built{note}",
@@ -735,11 +741,22 @@ mod proof {
                 .map(|(&count, _)| count)
                 .max()
                 .unwrap_or(0);
-            let busiest = outcome.wakes.iter().copied().max().unwrap_or(0);
-            let wakes_pass = middle <= MEDIAN_WAKES && quiet_max <= QUIET_SECOND_WAKES;
+            let busy_max = outcome
+                .wakes
+                .iter()
+                .zip(0_u32..)
+                .skip(1)
+                .filter(|&(_, second)| !quiet_second(second))
+                .map(|(&count, _)| count)
+                .max()
+                .unwrap_or(0);
+            let wakes_pass = middle <= MEDIAN_WAKES
+                && quiet_max <= QUIET_SECOND_WAKES
+                && busy_max <= BUSY_SECOND_WAKES;
             println!(
                 "bar covered wakes: median {middle}/s (at most {MEDIAN_WAKES}), quiet seconds' \
-                 max {quiet_max}/s (at most {QUIET_SECOND_WAKES}), busiest second {busiest}: {}",
+                 max {quiet_max}/s (at most {QUIET_SECOND_WAKES}), busy seconds' max \
+                 {busy_max}/s (at most {BUSY_SECOND_WAKES}): {}",
                 verdict(wakes_pass)
             );
             let everything = outcome.trades == self.sent && outcome.seqs == seqs(&self.last);
