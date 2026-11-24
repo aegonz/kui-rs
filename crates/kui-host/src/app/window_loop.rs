@@ -1328,7 +1328,13 @@ const READING_WAIT_REFRESHES: u32 = 4;
 struct PresentedTimes {
     join: kui_frame::PresentedJoin,
     depth: kui_frame::DisplayDepth,
-    reserve: kui_frame::ReserveController,
+    /// Boxed, as the pacer's is: the controller's 2.5 KB or so stay out of
+    /// the window loop's own struct, so that the fields after it stay
+    /// closer to its start, where the loop builds fewer field addresses
+    /// (measured on the timing check: host/idle_tick +1.6 % with it inline,
+    /// +0.1 % boxed). Read only once armed, so a paced loop, which never
+    /// arms it, never follows the pointer. One allocation, in [`Self::new`].
+    reserve: Box<kui_frame::ReserveController>,
     key: kui_frame::ReserveKey,
     reserve_armed: bool,
     depth_estimate: Option<i64>,
@@ -1347,11 +1353,11 @@ struct PresentedTimes {
 }
 
 impl PresentedTimes {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             join: kui_frame::PresentedJoin::new(),
             depth: kui_frame::DisplayDepth::new(),
-            reserve: kui_frame::ReserveController::new(),
+            reserve: Box::new(kui_frame::ReserveController::new()),
             key: kui_frame::ReserveKey {
                 display: 0,
                 frame_latency: 0,
@@ -1481,10 +1487,12 @@ impl PresentedTimes {
         if self.join.is_empty() || self.reading_due.is_some_and(|due| due <= now) {
             self.reading_due = None;
         }
-        let m = self
-            .reserve
-            .reserve_to_schedule()
-            .filter(|_| self.reserve_armed)?;
+        // The armed test first: a paced loop never arms the slot path's
+        // reserve, and then never reads through its box.
+        if !self.reserve_armed {
+            return None;
+        }
+        let m = self.reserve.reserve_to_schedule()?;
         (self.published_reserve != Some(m)).then(|| {
             self.published_reserve = Some(m);
             m
@@ -1998,6 +2006,12 @@ mod tests {
         assert!(
             !rig.window_loop.presented.reserve_armed,
             "the slot path's reserve is not fed under the pacer"
+        );
+        assert_eq!(rig.window_loop.presented.published_reserve, None);
+        assert_eq!(
+            rig.window_loop.scheduler.config().latch_reserve,
+            LATCH_RESERVE,
+            "nor published"
         );
         let core = rig.window_loop.finish();
         assert_eq!(
@@ -2911,6 +2925,47 @@ mod tests {
         rig.paced_frame(10.0);
         assert_eq!(rig.presented().len(), 3);
         assert_eq!(rig.window_loop.presented.key.display, DELL.id);
+    }
+
+    /// The slot path's learned reserve reaches the scheduler only while it
+    /// is armed: before the first exact reading the scheduler keeps
+    /// [`LATCH_RESERVE`]; that reading arms it and the key's m reaches the
+    /// scheduler, once; a display change disarms it, and the old key's m,
+    /// which the controller still holds, is not published again.
+    #[test]
+    fn the_slot_reserve_reaches_the_scheduler_only_while_armed() {
+        let latch = |rig: &Rig| rig.window_loop.scheduler.config().latch_reserve;
+        let mut rig = Rig::new(false);
+        rig.settle();
+        assert_eq!(rig.window_loop.presented.published_reserve, None);
+        assert_eq!(latch(&rig), LATCH_RESERVE);
+
+        let at = rig.clock.now() + PERIOD;
+        rig.reading(1, at);
+        rig.settle();
+        let m = rig
+            .window_loop
+            .presented
+            .reserve
+            .reserve_to_schedule()
+            .expect("the key's m");
+        assert_ne!(m, LATCH_RESERVE, "the key's ceiling, not the default");
+        assert_eq!(rig.window_loop.presented.published_reserve, Some(m));
+        assert_eq!(latch(&rig), m);
+        let now = rig.clock.now();
+        assert_eq!(rig.window_loop.presented.settle(now), None, "once");
+
+        rig.events
+            .send(WindowEvent::FrameIntervalChanged {
+                interval: PERIOD * 2,
+            })
+            .expect("queued");
+        rig.settle();
+        let presented = &mut rig.window_loop.presented;
+        assert!(!presented.reserve_armed);
+        assert_eq!(presented.reserve.reserve_to_schedule(), Some(m));
+        presented.published_reserve = None;
+        assert_eq!(presented.settle(now), None, "disarmed, not deduplicated");
     }
 
     /// With `metrics`, each frame's record carries its scheduler slot.
