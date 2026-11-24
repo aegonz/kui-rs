@@ -4,7 +4,8 @@
 //! they fail, unless `KUI_RENDER_NO_GPU_OK=1` says the machine has none.
 //! A control that needs the GPU still busy, which a loaded CPU can take
 //! away, makes its test inconclusive rather than failed, unless
-//! `KUI_GPU_CONTROLS=strict` ([`vouched`], F-356).
+//! `KUI_GPU_CONTROLS=strict` ([`vouched`], F-356). So does a clock probe
+//! that a loaded CPU preempted ([`inversion`], F-376).
 
 use std::hint::black_box;
 use std::io::Write;
@@ -19,7 +20,7 @@ use kui_render_bench::measure::clock::{ClockLabel, Probe};
 use kui_render_bench::measure::pace::Pace;
 use kui_render_bench::measure::timing::{FrameGpu, PassTimer, Placement, ReadRoute};
 use kui_render_bench::noadapter::{NO_GPU_OK, env_flag};
-use kui_render_bench::report::{self, Targets};
+use kui_render_bench::report::{self, ClockRows, Targets};
 use kui_render_bench::scenes;
 use kui_render_bench::wake::WakeSpec;
 
@@ -133,9 +134,17 @@ fn vouched(test: &str, mut attempt: impl FnMut() -> Result<(), String>) {
             }
         }
     }
-    let line = format!(
-        "{test} (kui-render-bench harness_gpu): no run of {ATTEMPTS} could vouch: {reason}"
+    inconclusive(
+        strict,
+        &format!(
+            "{test} (kui-render-bench harness_gpu): no run of {ATTEMPTS} could vouch: {reason}"
+        ),
     );
+}
+
+/// Pass as inconclusive with `INCONCLUSIVE: <line>` on the process's
+/// stderr, or fail with `line` when `strict` ([`CONTROLS_ENV`]).
+fn inconclusive(strict: bool, line: &str) {
     assert!(!strict, "{line} ({CONTROLS_ENV}=strict)");
     // Past the capture: libtest captures `eprintln!`, not the handle.
     let _ = writeln!(std::io::stderr().lock(), "INCONCLUSIVE: {line}");
@@ -269,20 +278,141 @@ fn clock_label_flips_with_load_mode() {
             assert!(probe.is_some_and(|p| p > 0.0), "{:?}", r.clock);
         }
     }
-    let (paced, b2b) = (reports[0].clock.label, reports[1].clock.label);
+    let strict = strict_controls();
+    let (paced, b2b) = (&reports[0].clock, &reports[1].clock);
     eprintln!(
-        "clock labels on this machine: paced {paced}, back to back {b2b} ({:?}, {:?})",
-        reports[0].clock, reports[1].clock
+        "clock labels on this machine: paced {}, back to back {} ({paced:?}, {b2b:?})",
+        paced.label, b2b.label
     );
     // Inconclusive, mixed or same-state readings are allowed and reported:
     // on this machine the probe after a fast back-to-back run has read the
     // slow clock (23 us against a 13.9 us reference), so a back-to-back
-    // `low` is a reading, not a bug. An inverted pair is a bug; the label
+    // `low` is a reading, not a bug. An inverted pair on sane probes is a
+    // bug. On a probe a loaded CPU preempted it is no reading, and passes
+    // as inconclusive unless KUI_GPU_CONTROLS=strict (F-376). The label
     // rule itself is held by the clock module's unit tests.
-    assert!(
-        !(paced == ClockLabel::High.as_str() && b2b == ClockLabel::Low.as_str()),
-        "inverted: the paced light phase read high and back to back low"
+    match inversion(paced, b2b) {
+        Inversion::NotInverted => {}
+        Inversion::Inverted => {
+            panic!("inverted: the paced light phase read high and back to back low")
+        }
+        Inversion::Preempted(probes) => inconclusive(
+            strict,
+            &format!(
+                "clock_label_flips_with_load_mode (kui-render-bench harness_gpu): inverted (paced \
+                 high, back to back low) on a preempted probe, {probes}, at a 1-minute load of {:.1}",
+                harness::load_average()
+            ),
+        ),
+    }
+}
+
+/// A clock probe reading above this many times the session's reference
+/// was preempted, not slowed by the GPU clock: its CPU thread lost the core
+/// between the probe's two reads. F-329's floor read 253.5 and 290.5 us
+/// against a 7.584 us reference at a load near 20; the slow clock reads
+/// under 2 times it (23 us against 13.9 us).
+const PREEMPTED_RATIO: f64 = 5.0;
+
+/// What [`clock_label_flips_with_load_mode`]'s two labels show (F-376).
+#[derive(Debug, PartialEq)]
+enum Inversion {
+    /// Not inverted.
+    NotInverted,
+    /// Paced `high` and back to back `low` with every probe sane: a bug.
+    Inverted,
+    /// Inverted, with these probes above [`PREEMPTED_RATIO`] times their
+    /// reference: no reading.
+    Preempted(String),
+}
+
+/// Whether the paced and back-to-back rows read inverted, and whether a
+/// preempted probe can explain it.
+fn inversion(paced: &ClockRows, b2b: &ClockRows) -> Inversion {
+    if !(paced.label == ClockLabel::High.as_str() && b2b.label == ClockLabel::Low.as_str()) {
+        return Inversion::NotInverted;
+    }
+    let mut preempted = Vec::new();
+    for (row, rows) in [("paced", paced), ("back to back", b2b)] {
+        let Some(reference) = rows.probe_ref_us.filter(|r| *r > 0.0) else {
+            continue;
+        };
+        for (when, probe) in [
+            ("before", rows.probe_before_us),
+            ("after", rows.probe_after_us),
+        ] {
+            if let Some(us) = probe.filter(|us| *us > PREEMPTED_RATIO * reference) {
+                preempted.push(format!(
+                    "{row} {when} {us} us against a {reference} us reference"
+                ));
+            }
+        }
+    }
+    if preempted.is_empty() {
+        Inversion::Inverted
+    } else {
+        Inversion::Preempted(preempted.join(", "))
+    }
+}
+
+fn clock_rows(label: ClockLabel, before: f64, after: f64, reference: f64) -> ClockRows {
+    ClockRows {
+        label: label.as_str(),
+        probe_before_us: Some(before),
+        probe_after_us: Some(after),
+        probe_ref_us: Some(reference),
+        ratio_to_back_to_back: Some(1.0),
+    }
+}
+
+/// F-329's floor: the back-to-back probes preempted, so its inverted pair
+/// is no reading.
+#[test]
+fn an_inversion_on_a_preempted_probe_is_no_reading() {
+    let paced = clock_rows(ClockLabel::High, 7.584, 7.917, 7.584);
+    let b2b = clock_rows(ClockLabel::Low, 253.5, 290.5, 7.584);
+    assert_eq!(
+        inversion(&paced, &b2b),
+        Inversion::Preempted(
+            "back to back before 253.5 us against a 7.584 us reference, \
+             back to back after 290.5 us against a 7.584 us reference"
+                .to_owned()
+        )
     );
+    // One probe is enough, in either row.
+    let paced = clock_rows(ClockLabel::High, 7.6, 40.0, 7.584);
+    let b2b = clock_rows(ClockLabel::Low, 14.0, 14.5, 7.584);
+    assert!(matches!(inversion(&paced, &b2b), Inversion::Preempted(_)));
+}
+
+/// The broken copy (F-376): a label rule that inverts the pair with sane
+/// probes, the slow clock's 2 times included, is still a failure.
+#[test]
+fn an_inversion_on_sane_probes_is_a_bug() {
+    let paced = clock_rows(ClockLabel::High, 7.6, 7.9, 7.584);
+    let b2b = clock_rows(ClockLabel::Low, 14.0, 15.0, 7.584);
+    assert_eq!(inversion(&paced, &b2b), Inversion::Inverted);
+    // Exactly the ratio is still sane.
+    let b2b = clock_rows(ClockLabel::Low, 5.0 * 7.584, 14.0, 7.584);
+    assert_eq!(inversion(&paced, &b2b), Inversion::Inverted);
+}
+
+#[test]
+fn only_paced_high_and_back_to_back_low_is_inverted() {
+    let at = |label| clock_rows(label, 300.0, 300.0, 7.584);
+    for (paced, b2b) in [
+        (ClockLabel::Low, ClockLabel::High),
+        (ClockLabel::High, ClockLabel::High),
+        (ClockLabel::Low, ClockLabel::Low),
+        (ClockLabel::Mixed, ClockLabel::Low),
+        (ClockLabel::High, ClockLabel::Inconclusive),
+    ] {
+        assert_eq!(
+            inversion(&at(paced), &at(b2b)),
+            Inversion::NotInverted,
+            "{paced:?} {b2b:?}"
+        );
+    }
 }
 
 #[test]
