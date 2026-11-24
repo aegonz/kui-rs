@@ -3,7 +3,7 @@ name = "kui-text"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "KUI's text engine: font system, shaping and layout through cosmic-text, the shaped-text cache and text measurement"
+description = "KUI's text engine: font library, shaping and layout through cosmic-text, the shape cache and glyph rasterization"
 license.workspace = true
 repository.workspace = true
 keywords = ["text", "shaping", "fonts", "kui"]
@@ -14,15 +14,6 @@ publish.workspace = true
 workspace = true
 
 [features]
-# Sum shape requests, text-lock acquisitions and shaped-text cache hits and
-# misses into the per-frame counters kui's global `MetricsCollector`
-# reports. `kui/metrics` turns it on.
-metrics = []
-# The incremental-against-fresh oracle's switches for the shaped-text cache
-# (bypass, recompute on hit) and its checked-shape counter. kui's
-# `incremental_oracle` module reads and writes them; `kui/incremental-oracle`
-# turns it on.
-incremental-oracle = []
 # The bundled IBM Plex Sans face and a library of it alone with no host
 # font (`kui_text::testing`), for other crates' deterministic text: the new
 # core's headless harness (kui-app's `testing`).

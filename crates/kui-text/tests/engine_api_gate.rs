@@ -1,10 +1,10 @@
-//! kui-text's public API names no lock, apart from the old core's, and
-//! the owned engine's code holds none.
+//! kui-text's public API names no lock, and the owned engine's code holds
+//! none.
 //!
 //! The owned engine is lock-free by construction: no `Mutex`, `RwLock` or
 //! `Arc<Mutex<..>>` crosses its API. This gate reads every `.rs` file under
-//! `src/`, drops comments, `pub mod internal` and `#[cfg(test)]` modules,
-//! and fails when one of these names a lock: a `pub` item, field, method or
+//! `src/`, drops comments and `#[cfg(test)]` modules, and fails when one
+//! of these names a lock: a `pub` item, field, method or
 //! re-export (its signature, not its body); an `impl` header; the items of
 //! a `pub trait`, a `pub enum` or a trait `impl` (their bodies dropped);
 //! a type alias of any visibility; a `use` that renames a lock. It reads
@@ -12,22 +12,10 @@
 //! spellings its own test lists, and a new spelling belongs there. A `//`
 //! or an unbalanced brace inside a string or char literal confuses it, and
 //! so does `TextEngine` under another name (`use .. as`) or an `impl`
-//! header wrapped before `TextEngine`.
-//!
-//! The old core's shared-lock items are allowlisted by name. Deleting the
-//! old core deletes this allowlist; an entry that no longer matches fails
-//! the gate, so the list only shrinks.
+//! header wrapped before `TextEngine`. Nothing is allowlisted.
 
 use std::fs;
 use std::path::{Path, PathBuf};
-
-/// The old core's public items that name its lock, as `file: item`.
-/// Deleting the old core deletes them and this list.
-const LEGACY_ALLOWLIST: &[&str] = &[
-    "counters.rs: lock_text_system",
-    "measurer.rs: from_shared",
-    "measurer.rs: shared",
-];
 
 const LOCKS: &[&str] = &["Mutex", "RwLock"];
 
@@ -47,27 +35,14 @@ fn the_engine_api_names_no_lock() {
             .replace('\\', "/");
         let body = fs::read_to_string(file).unwrap_or_else(|error| panic!("{name}: {error}"));
         for (item, signature) in items_naming_a_lock(&body) {
-            found.push((format!("{name}: {item}"), signature));
+            found.push(format!("{name}: {item}: {signature}"));
         }
     }
-    let new: Vec<_> = found
-        .iter()
-        .filter(|(item, _)| !LEGACY_ALLOWLIST.contains(&item.as_str()))
-        .map(|(item, signature)| format!("{item}: {signature}"))
-        .collect();
     assert!(
-        new.is_empty(),
+        found.is_empty(),
         "{} public item(s) name a lock; the engine's API must not:\n{}",
-        new.len(),
-        new.join("\n")
-    );
-    let stale: Vec<_> = LEGACY_ALLOWLIST
-        .iter()
-        .filter(|entry| !found.iter().any(|(item, _)| item == *entry))
-        .collect();
-    assert!(
-        stale.is_empty(),
-        "allowlist entries that no longer name a lock; delete them: {stale:?}"
+        found.len(),
+        found.join("\n")
     );
 }
 
@@ -89,15 +64,13 @@ const ENGINE_FILES: &[&str] = &[
     "raster_faces.rs",
 ];
 
-/// Lock, atomic and clock spellings, the old core's lock among them.
+/// Lock, atomic and clock spellings.
 const ENGINE_FORBIDDEN: &[&str] = &[
     "Mutex",
     "RwLock",
     "Condvar",
     "OnceLock",
     "LazyLock",
-    "lock_text_system",
-    "SharedTextSystem",
     ".lock()",
     "Atomic",
     "atomic::",
@@ -226,9 +199,7 @@ struct ShapeCache {
 }
 fn tick() { let now = std::time::Instant::now(); }
 static HITS: std::sync::atomic::AtomicU64 = AtomicU64::new(0);
-let system = lock_text_system(&shared);
 let guard = shared.lock();
-fn measure(system: &SharedTextSystem) {}
 static ONCE: OnceLock<u8> = OnceLock::new();
 static LAZY: LazyLock<u8> = LazyLock::new(|| 0);
 use std::time::Instant as Clock;
@@ -239,7 +210,7 @@ mod tests {
     fn helper(system: &Mutex<u8>) {}
 }
 ";
-    assert_eq!(forbidden_lines(source).len(), 10);
+    assert_eq!(forbidden_lines(source).len(), 8);
 }
 
 #[test]
@@ -354,6 +325,7 @@ mod tests {
             "use parking_lot::{Once, RwLock as Shared}",
             "Tuple",
             "seam",
+            "seam",
         ]
     );
 }
@@ -430,8 +402,7 @@ fn items_naming_a_lock(source: &str) -> Vec<(String, String)> {
     hits
 }
 
-/// `source` without comments, `pub mod internal` and `#[cfg(test)]`
-/// modules. Top-level modules end at a line holding only `}`, as rustfmt
+/// `source` without comments and `#[cfg(test)]` modules. Top-level modules end at a line holding only `}`, as rustfmt
 /// writes them.
 fn public_code(source: &str) -> String {
     let mut code = String::new();
@@ -452,7 +423,7 @@ fn public_code(source: &str) -> String {
         }
         let module =
             line.starts_with("mod ") || (line.starts_with("pub") && line.contains(" mod "));
-        if module && line.ends_with('{') && (cfg_test || line == "pub mod internal {") {
+        if module && line.ends_with('{') && cfg_test {
             skipping = true;
             cfg_test = false;
             continue;

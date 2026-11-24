@@ -10,9 +10,10 @@
 
 use cosmic_text::{CacheKey, CacheKeyFlags, SubpixelBin};
 
-/// The face index no face has: the glyphs of a shape made outside a
-/// [`crate::TextEngine`] (the legacy `TextSystem`) carry it, and no
-/// library's table reaches it.
+/// The face index no face has: an engine's glyphs carry it until the
+/// engine names their face, the glyphs of a shape made outside a
+/// [`crate::TextEngine`] (only tests make one) keep it, and no library's
+/// table reaches it.
 pub(crate) const NO_FACE: u16 = u16::MAX;
 
 // `GlyphKey::of` shifts the flags unmasked: a flag past bit 7 would land
