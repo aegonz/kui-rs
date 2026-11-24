@@ -265,15 +265,17 @@ impl PrewarmReport {
     /// per distinct face and shaping, among the styles shaped with plans
     /// (basic shaping uses none). cosmic-text shapes word by word and keys
     /// a plan by face, script and features, not weight
-    /// (`cosmic-text-0.19.0/src/shape.rs`). A word of letters is Latin; a
+    /// (`vendor/cosmic-text/src/shape.rs`). A word of letters is Latin; a
     /// word of only figures and punctuation (`187.42`, `+1.3%`) has no
     /// script and takes a second plan. Weights of one face share its plans
     /// unless the face's feature variations change with weight, so for a
     /// variable face this is a floor. Past [`SHAPE_PLAN_CACHE_LIMIT`], the
     /// earliest plans are gone again before the first frame.
     ///
-    /// An engine counts the plans its font system builds, so a test sees
-    /// that a declared style builds none inside a frame.
+    /// This is a count from the declaration, not from cosmic-text: KUI's
+    /// copy of cosmic-text counts the plans a font system builds, which
+    /// kui-text's own tests read to see that a declared style builds none
+    /// inside a frame.
     #[must_use]
     pub fn shape_plans(&self) -> usize {
         let mut faces: Vec<(fontdb::ID, bool)> = self
@@ -798,11 +800,46 @@ mod tests {
         assert!(!report.past_plan_cache());
         let report = engine.prewarm(&three);
         assert_eq!(report.shape_plans(), 12);
-        // The decision `prewarm` warns on; the warning itself is not
-        // observed (no test subscriber).
         assert!(!report.past_plan_cache());
         let shapes = engine.shape_invocations();
         assert_eq!(shapes, 16, "one sample shape per declared style");
+    }
+
+    /// The decision `prewarm` warns on, at its bound: declared styles
+    /// needing exactly an engine's plans are not past its cache, one face
+    /// more is. The warning itself is not observed (no test subscriber).
+    #[test]
+    fn past_plan_cache_starts_past_the_limit() {
+        let faces = SHAPE_PLAN_CACHE_LIMIT / PLANS_PER_FACE + 1;
+        let mut db = fontdb::Database::new();
+        for _ in 0..faces {
+            db.load_font_data(TUFFY.to_vec());
+        }
+        let ids: Vec<_> = db.faces().map(|face| face.id).collect();
+        assert_eq!(ids.len(), faces, "one id per load");
+        let report = |count: usize| PrewarmReport {
+            styles: ids[..count]
+                .iter()
+                .map(|&id| StylePrewarm {
+                    spec: FontSpec::new(None, FontWeight::Normal),
+                    face: Some(FaceKey {
+                        id,
+                        weight: fontdb::Weight::NORMAL,
+                    }),
+                    scanned: false,
+                    face_first_seen: false,
+                    scan: Duration::ZERO,
+                    face_build: Duration::ZERO,
+                    plan: Duration::ZERO,
+                })
+                .collect(),
+        };
+        let at = report(faces - 1);
+        assert_eq!(at.shape_plans(), SHAPE_PLAN_CACHE_LIMIT);
+        assert!(!at.past_plan_cache(), "exactly the limit");
+        let past = report(faces);
+        assert_eq!(past.shape_plans(), SHAPE_PLAN_CACHE_LIMIT + PLANS_PER_FACE);
+        assert!(past.past_plan_cache(), "one face more");
     }
 
     /// The styles of [`prepared_engines_agree_on_declared_ids`]: Tuffy at
