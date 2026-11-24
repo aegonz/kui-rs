@@ -249,8 +249,13 @@ enum Kept {
     Barrier,
 }
 
+/// The kinds of a write of several runs that keeps any: it is not read
+/// for them, so it takes the path over every kind in [`Store::place`].
+const EVERY_KIND: u8 = u8::MAX;
+
 /// Whether the store keeps `run`: drawn kinds and effect barriers with
-/// records and a row in the table.
+/// records and a row in the table. [`Store::tally`] and the loop in
+/// [`Store::place`] hold the same rule.
 fn kept(run: &Run, max_rows: u32) -> Option<Kept> {
     if run.count == 0 || run.row >= max_rows {
         return None;
@@ -446,7 +451,8 @@ pub(crate) struct Store {
     /// addresses may have. Reserved, and past it `addresses_all`.
     touched: Vec<u32>,
     /// Writes placed by the one-kind path and by the several-kinds one; a
-    /// write of no kinds onto a segment of none takes neither.
+    /// write of no kinds onto a segment of none takes neither, unless it
+    /// has several runs and keeps one (an effect barrier).
     #[cfg(test)]
     paths: (u32, u32),
     /// Footprints that runs no longer have, as (container, footprint) from
@@ -713,22 +719,44 @@ impl Store {
         for write in delta.segments() {
             let runs = delta.runs_of(write);
             let mut totals = [0u32; DRAWN.len()];
-            let mut kinds = 0u8;
-            let mut kept_runs = 0;
-            for run in runs {
-                if slot(run.kind).is_none() {
-                    self.stats.unsupported_records += u64::from(run.count);
-                } else if run.row >= self.max_rows {
-                    self.stats.row_out_of_range += 1;
+            // The kinds the write keeps, and its kept runs. A write of
+            // several runs is not read for its kinds: per run or per write,
+            // reading them cost more on writes of two kinds than the path
+            // over every kind they take anyway.
+            let (kinds, kept_runs) = if let [run] = runs {
+                // One run, the most common write: its kind is the write's.
+                match self.tally(run) {
+                    Some(Kept::Draw(slot)) => {
+                        totals[slot] = run.count;
+                        (1u8 << slot, 1)
+                    }
+                    Some(Kept::Barrier) => (0, 1),
+                    None => (0, 0),
                 }
-                if let Some(kind) = kept(run, self.max_rows) {
-                    kept_runs += 1;
-                    if let Kept::Draw(slot) = kind {
+            } else {
+                let mut kept_runs = 0;
+                // Each run classified once, as [`Self::tally`] does, and
+                // inline: a call per run costs more on writes of many runs.
+                for run in runs {
+                    let drawn = slot(run.kind);
+                    if drawn.is_none() {
+                        self.stats.unsupported_records += u64::from(run.count);
+                    } else if run.row >= self.max_rows {
+                        self.stats.row_out_of_range += 1;
+                    }
+                    if run.count == 0 || run.row >= self.max_rows {
+                        continue;
+                    }
+                    if let Some(slot) = drawn {
+                        kept_runs += 1;
                         totals[slot] += run.count;
-                        kinds |= 1 << slot;
+                    } else if run.kind == KindId::Effect {
+                        kept_runs += 1;
                     }
                 }
-            }
+                let kinds = if kept_runs == 0 { 0 } else { EVERY_KIND };
+                (kinds, kept_runs)
+            };
             let index = write.id.index() as usize;
             self.notes.written(index as u32);
             let segment = self.table.row(index);
@@ -747,11 +775,13 @@ impl Store {
             // A rewrite in place with the same kinds and counts keeps its
             // entries' addresses: the encode reads nothing again for it.
             let mut readdress = self.place_runs(index, runs, kept_runs, moved && was_live);
-            // The kinds the segment holds before or after the write. One
-            // kind (a segment of quads, or of glyphs) is placed with a
-            // constant slot, so the write's cost does not grow with the
-            // drawn kinds; a kind it neither holds nor writes has nothing to
-            // place, count or copy.
+            // The kinds the segment holds before or after the write. A
+            // segment of one kind (quads, or glyphs) written by one run or
+            // none is placed with a constant slot, so the write's cost does
+            // not grow with the drawn kinds; a kind it neither holds nor
+            // writes has nothing to place, count or copy. A segment of
+            // several kinds, or a write of several runs that keeps any,
+            // takes the path over every kind.
             let kinds = self.table.rows()[index].kinds | kinds;
             readdress |= match kinds {
                 0 => false,
@@ -779,8 +809,29 @@ impl Store {
         placed
     }
 
-    /// [`Self::place`]'s parts for a segment that holds or writes only the
-    /// kind in `S`: its part placed, counted and, when transient, filled.
+    /// Whether the store keeps `run`, as [`kept`] decides, with the
+    /// records of a kind it does not draw, or a row past the table,
+    /// counted. Each run is classified once.
+    #[inline]
+    fn tally(&mut self, run: &Run) -> Option<Kept> {
+        let drawn = slot(run.kind);
+        if drawn.is_none() {
+            self.stats.unsupported_records += u64::from(run.count);
+        } else if run.row >= self.max_rows {
+            self.stats.row_out_of_range += 1;
+        }
+        if run.count == 0 || run.row >= self.max_rows {
+            return None;
+        }
+        match drawn {
+            Some(slot) => Some(Kept::Draw(slot)),
+            None => (run.kind == KindId::Effect).then_some(Kept::Barrier),
+        }
+    }
+
+    /// [`Self::place`]'s parts for a segment of the kind in `S` or none,
+    /// written by one run of that kind or keeping no drawn run: its part
+    /// placed, counted and, when transient, filled.
     /// Whether the part's place changed.
     #[inline]
     fn place_one<const S: usize>(
@@ -812,8 +863,10 @@ impl Store {
     }
 
     /// [`Self::place`]'s parts for a segment of several kinds, before or
-    /// after the write: each kind's part placed, then counted, then the
-    /// transient ones filled. Whether any part's place changed.
+    /// after the write, or a write of several runs that keeps any: each
+    /// kind's part
+    /// placed, then counted, then the transient ones filled. Whether any
+    /// part's place changed.
     fn place_all(
         &mut self,
         delta: &FrameDelta,
@@ -878,9 +931,11 @@ impl Store {
         // order while it keeps its runs and its place.
         let first_entry = self.table.rows()[index].painter;
         let slots = self.table.runs_of_mut(index);
+        // A write that keeps every run checks none of them again.
+        let every = kept_runs == runs.len();
         let mut at = 0;
         for run in runs {
-            if kept(run, max_rows).is_none() {
+            if !every && kept(run, max_rows).is_none() {
                 continue;
             }
             let new = RunInfo {
@@ -920,6 +975,9 @@ impl Store {
             }
             at += 1;
         }
+        // `kept`, [`Self::tally`] and [`Self::place`]'s loop each hold the
+        // rule; a drift between them would leave a stored run stale.
+        debug_assert_eq!(at, kept_runs, "the runs stored are the runs kept");
         if reshaped {
             if self.reshaped.len() < self.reshaped.capacity() {
                 self.reshaped.push((first_entry, first_entry + at as u32));
