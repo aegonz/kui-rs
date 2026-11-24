@@ -212,13 +212,17 @@ impl ShapeCache {
     /// Where the shape for `key` is held, if it is: first the `Unbounded`
     /// entry, when it is exactly the shape `key`'s width would produce
     /// ([`ShapedText::fits`]), then `key` itself.
+    ///
+    /// The fit is checked before the text: a request whose width the
+    /// unbounded shape does not fit reads both lanes, and the fit reads a
+    /// few of the shape's numbers where the text compare reads the string.
     fn find(&self, key: TextKey, content: &str, style: &TextStyle) -> Option<Slot> {
         let width = key.width();
         if width != WidthKey::Unbounded
             && let Some(slot) = self.slot_of(key.with_width(WidthKey::Unbounded))
         {
             let entry = &self.entries[slot as usize];
-            if &*entry.content == content && entry.shaped.fits(style, width.shaping_width()) {
+            if entry.shaped.fits(style, width.shaping_width()) && &*entry.content == content {
                 return Some(Slot(slot));
             }
         }
@@ -1391,6 +1395,51 @@ mod tests {
         assert_eq!(cache.find(unbounded, "alpha", &style), None);
         assert_eq!(cache.find(unbounded, "omega", &style), Some(slot));
         assert!(Arc::ptr_eq(cache.get(slot), &omega));
+    }
+
+    /// A bounded request is served from the `Unbounded` entry only when
+    /// that shape fits its width and holds its text: a wide request is, a
+    /// request at half the text's width is not and finds its own entry, and
+    /// other text is never served, fitting or not.
+    #[test]
+    fn a_bounded_hit_reads_the_unbounded_entry_only_when_it_fits() {
+        let library = tuffy();
+        let mut cache = ShapeCache::new(NonZeroU32::new(4).expect("nonzero"));
+        let style = TextStyle::default();
+        let text = "alpha beta gamma";
+        let key = |px| TextKey::scaled_px(text, &style, px, 1.0);
+        let whole = fresh(&library, text, &style, 1.0, None);
+        let width = whole.size().width;
+        let slot = cache.insert(key(None), text, &style, Arc::new(whole));
+        let wide = key(Some(width.ceil() as u32 + 50));
+        let narrow_px = (width / 2.0) as u32;
+        let narrow = key(Some(narrow_px));
+        assert_eq!(
+            cache.find(wide, text, &style),
+            Some(slot),
+            "it fits: served from the unbounded entry"
+        );
+        assert_eq!(
+            cache.find(narrow, text, &style),
+            None,
+            "it wraps at half its width: not served from the unbounded entry"
+        );
+        let wrapped = fresh(&library, text, &style, 1.0, Some(narrow_px as f32));
+        assert!(
+            wrapped.size().height > cache.shaped(slot).size().height,
+            "anchor: it wraps"
+        );
+        let own = cache.insert(narrow, text, &style, Arc::new(wrapped));
+        assert_ne!(own, slot, "anchor: the wrapped shape has its own entry");
+        assert_eq!(cache.find(narrow, text, &style), Some(own));
+        assert_eq!(cache.find(wide, text, &style), Some(slot));
+        for request in [wide, narrow] {
+            assert_eq!(
+                cache.find(request, "other text", &style),
+                None,
+                "other text under the same key is never served"
+            );
+        }
     }
 
     /// A hit marks its shape used, so the next one out is the least
