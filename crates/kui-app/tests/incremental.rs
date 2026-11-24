@@ -407,9 +407,10 @@ fn a_commit_that_never_hits_is_caught() {
     hunt_layout(LayoutMutant::NeverHits, Check::Lanes);
 }
 
-/// The long hunt's ops: the slowest planted dry bugs (`CommitHitsSpare`
-/// and `NoDryWalk`, seen by the layout) show at about step 343 (about
-/// 1,560 ops). Their place moves with the generator's rules and the text
+/// The long hunt's ops: with the text leaves and the painting leaves, the
+/// slowest planted dry bug (`NoDryWalk`, seen by the layout) shows at step
+/// 2,711 (about 12,440 ops), and `CommitHitsSpare` at step 1,784 (about
+/// 8,150). Their place moves with the generator's rules and the text
 /// leaves' words: `NoDryWalk` showed at 5,700 ops before the text leaves
 /// and at 8,600 to 18,300 as their words changed, so the cap keeps a wide
 /// margin.
