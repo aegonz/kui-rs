@@ -2094,7 +2094,7 @@ fn the_shaped_verbs_record_at_the_node_s_base() {
     // The cutoff holds: an equal re-record shows nothing.
     w.phases.lease().dirty(node, PAINT_LANE);
     assert!(!w.frame().shown, "an equal re-record");
-    assert_eq!(w.stats().equal, after.equal + 1);
+    assert_eq!(w.stats().writes, after.writes, "cut off: no write");
     // And it passes a change: a softer shadow, then a wider ring.
     {
         let mut lease = w.phases.lease();
@@ -2132,7 +2132,7 @@ fn a_shadow_s_sigma_not_above_zero_records_a_hard_edge() {
     let hard =
         QuadRec::shadow([5.0, 7.0, 45.0, 27.0], Paint::slot(8), 0.0, -1.0, row).with_radii(RADII);
     for (n, sigma) in [-2.0, -0.0, f32::NAN, 0.0].into_iter().enumerate() {
-        let equal = w.stats().equal;
+        let writes = w.stats().writes;
         {
             let mut lease = w.phases.lease();
             lease.body_mut::<Shaped>(node).expect("shaped").drop.sigma = sigma;
@@ -2143,7 +2143,7 @@ fn a_shadow_s_sigma_not_above_zero_records_a_hard_edge() {
             assert_eq!(w.quads(node)[0], hard, "sigma {sigma}");
         } else {
             assert!(!w.frame().shown, "sigma {sigma} records the same hard edge");
-            assert_eq!(w.stats().equal, equal + 1, "sigma {sigma}");
+            assert_eq!(w.stats().writes, writes, "sigma {sigma}: cut off");
         }
     }
 }
