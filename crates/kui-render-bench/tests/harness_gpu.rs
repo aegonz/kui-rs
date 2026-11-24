@@ -13,6 +13,9 @@ use std::sync::Mutex;
 
 use kui_render_bench::counters::{self, Counting, Region, Snapshot};
 use kui_render_bench::gpu::OpenError;
+// `KUI_GPU_CONTROLS=strict` fails a test none of whose runs its control
+// vouched for: one parser in the crate (F-386).
+use kui_render_bench::gpu_wait::{CONTROLS_ENV, strict_controls};
 use kui_render_bench::harness::{
     self, Mode, OpenCx, RunResult, RunSpec, Scene, TargetSpec, ThreadClass,
 };
@@ -94,25 +97,6 @@ fn degenerate(run: &RunResult) -> (u64, usize, usize) {
 /// kui-host's five: an attempt is 1,400 frames of `synthetic/fill`, and
 /// five that are not kept took 31 s at a load near 20.
 const ATTEMPTS: usize = 3;
-
-/// Set to `strict`, a test none of whose runs its control vouched for
-/// fails instead of passing as inconclusive. Quiet slots and A/A batteries
-/// set it, so that on a quiet machine the control must show the failure it
-/// guards. Unset or empty, the test is lenient; any other value fails it.
-/// kui-host's GPU controls read the same variable (F-11).
-const CONTROLS_ENV: &str = "KUI_GPU_CONTROLS";
-
-/// Whether [`CONTROLS_ENV`] asks for strict controls. A value other than
-/// `strict` or empty is a mistake (a typo would quietly be lenient), and
-/// fails the test.
-fn strict_controls() -> bool {
-    match std::env::var(CONTROLS_ENV) {
-        Ok(value) if value == "strict" => true,
-        Ok(value) if value.is_empty() => false,
-        Err(std::env::VarError::NotPresent) => false,
-        other => panic!("{CONTROLS_ENV}={other:?}: only `strict` is known"),
-    }
-}
 
 /// Run `attempt` until its control vouches for it, at most [`ATTEMPTS`]
 /// times. Each attempt checks the arms' own assertions (a failed one fails

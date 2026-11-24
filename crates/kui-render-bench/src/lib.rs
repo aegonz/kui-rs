@@ -14,6 +14,8 @@
 //! - [`harness`], [`measure`], [`report`], [`cli`]: the timing harness, its
 //!   pacing, GPU timing and clock labels, its reports and its command line.
 //! - [`wake`]: the wake-cost study's arms on the harness's paced run.
+//! - [`gpu_wait`]: the GPU tests' waits for their own submissions, and the
+//!   `KUI_GPU_CONTROLS` variable they and the harness's GPU controls read.
 #![deny(unsafe_code)]
 
 pub mod ab;
@@ -22,6 +24,7 @@ pub mod cli;
 pub mod counters;
 pub mod first_light;
 pub mod gpu;
+pub mod gpu_wait;
 // `getloadavg` and the user-interactive QoS call, each with its safety
 // argument.
 #[allow(unsafe_code)]

@@ -2565,9 +2565,7 @@ mod tests {
         let index = shared.submit(frame.encoder.finish());
         let slice = buffer.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
-        shared
-            .wait(&index, Duration::from_secs(5))
-            .expect("the copy completes");
+        crate::gpu_wait::submission(shared, &index, "the copy completes");
         slice
             .get_mapped_range()
             .expect("a mapped readback")
