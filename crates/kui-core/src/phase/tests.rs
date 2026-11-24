@@ -1323,6 +1323,98 @@ fn a_recheck_reports_a_kept_base_no_climb_finds() {
     assert_eq!(w.phases.recheck_paint(), [leaf], "waiting for its Paint");
 }
 
+/// A node that reads local 1 in Paint and fills a square at its origin
+/// whose height follows it, so each change writes its records.
+struct Square {
+    st: StateId<Cells>,
+}
+
+impl Body for Square {
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let value = *rd.local(&rd.state(self.st).locals[1]);
+        cx.fill_rect(
+            [0.0, 0.0, 4.0, 4.0 + value as f32],
+            kui_records::Paint::slot(1),
+        );
+    }
+}
+
+/// A Paint whose entry keeps its spot reads the entry once and climbs
+/// nothing (`Painter::paint_kept`, F-335): a segment root's every Paint,
+/// and a non-root's while it keeps its base at the frame's scale. A
+/// non-root whose base was forgotten, or is kept at another scale, climbs
+/// and keeps what it found, and its next Paint is kept again. Every Paint
+/// writes, and the recheck finds the stored records and bases a climb
+/// finds.
+#[test]
+fn a_kept_spot_is_read_once_and_a_lost_one_climbs() {
+    let mut w = Window::new(config(), 2, 0);
+    let st = w.st;
+    let quad = RecordReserve::NONE.records(kui_records::KindId::Quad, 1);
+    let leaf = w.mount(
+        MountSpec {
+            reserve: quad,
+            ..painting(1)
+        },
+        Square { st },
+    );
+    let root = w.mount(
+        MountSpec {
+            reserve: quad,
+            ..MountSpec::new(NodeKind::new(2)).segment(SegmentSpec {
+                overlay: false,
+                root: true,
+            })
+        },
+        Square { st },
+    );
+    let counts = |w: &Window| {
+        let stats = w.phases.paint_stats();
+        (stats.paints, stats.kept, stats.writes)
+    };
+    let (paints, kept, writes) = counts(&w);
+    let frame = |w: &mut Window, value: u64| {
+        w.set(1, value);
+        w.frame();
+        assert_eq!(w.phases.recheck_paint(), [], "frame {value}");
+    };
+    frame(&mut w, 1);
+    assert_eq!(
+        counts(&w),
+        (paints + 2, kept + 2, writes + 2),
+        "both keep their spots"
+    );
+    w.phases.tree.paint.forget_base(leaf);
+    frame(&mut w, 2);
+    assert_eq!(
+        counts(&w),
+        (paints + 4, kept + 3, writes + 4),
+        "the leaf climbs; the root keeps its spot"
+    );
+    frame(&mut w, 3);
+    assert_eq!(
+        counts(&w),
+        (paints + 6, kept + 5, writes + 6),
+        "the leaf keeps the base it climbed"
+    );
+    // The same logical size at twice the scale: no node is resized.
+    let (size, scale) = (w.phases.viewport(), 2.0 * w.phases.scale());
+    w.phases.set_viewport(
+        (size.width * scale) as u32,
+        (size.height * scale) as u32,
+        scale,
+    );
+    frame(&mut w, 4);
+    // The window's root paints too: a scale change resizes every measured
+    // node. Kept, as a segment root is, and equal, as it draws nothing.
+    assert_eq!(
+        counts(&w),
+        (paints + 9, kept + 7, writes + 8),
+        "a base kept at another scale climbs"
+    );
+    assert!(w.phases.stored_segment(root).is_some());
+}
+
 /// A Build that unmounts a sibling that built this frame and one still to
 /// build: neither runs again, and neither leaves an edge or work; the
 /// cutter itself paints on.

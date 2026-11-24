@@ -119,6 +119,12 @@ pub struct PaintStats {
     /// `paints` is.
     #[cfg(test)]
     pub equal: u64,
+    /// Paints whose entry kept their spot (a segment root, or a base kept
+    /// at the frame's scale), so it was read once and nothing climbed
+    /// ([`Painter::paint_kept`]). Counted only in this crate's tests, as
+    /// `paints` is.
+    #[cfg(test)]
+    pub kept: u64,
     /// Segment writes published.
     pub writes: u64,
     /// Segment removals published.
@@ -822,6 +828,47 @@ impl Painter {
         })
     }
 
+    /// The Paint of `id` when its entry keeps everything its spot needs: a
+    /// segment root, or a node whose base is kept at `scale`. `paint`
+    /// records into the scratch at that spot, and the records are cut off
+    /// against the store ([`Self::finish`]'s work) with the entry read
+    /// once, before the call, its place kept across it. Returns `false`,
+    /// with nothing called, when `id` has no painting entry or keeps no
+    /// base at `scale`: the caller climbs ([`Self::spot`]) and finishes.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn paint_kept(
+        &mut self,
+        id: NodeId,
+        scale: f32,
+        paint: impl FnOnce(Spot, &mut Scratch),
+    ) -> bool {
+        let Some(dir) = self.dir.get(id.index() as usize).filter(|dir| {
+            dir.generation == id.generation()
+                && dir.generation != 0
+                && dir.paints
+                && (dir.origin.is_some() || dir.base_scale == scale)
+        }) else {
+            return false;
+        };
+        #[cfg(test)]
+        {
+            self.stats.kept += 1;
+        }
+        let root = dir.origin.is_some();
+        paint(
+            Spot {
+                base: if root { [0.0; 2] } else { dir.base },
+                row: dir.root_row,
+                root,
+            },
+            &mut self.scratch,
+        );
+        let (stored, stored_len, reserve) = (dir.chunk, dir.len, dir.reserve_blocks);
+        self.cut_off(id, stored, stored_len, reserve);
+        true
+    }
+
     /// `id`'s Paint returned: cut its records off against the store, and
     /// queue its segment when they differ. Only a node that declared a
     /// segment is painted, and only a live one (its Paint pass looked it
@@ -829,8 +876,7 @@ impl Painter {
     /// generation check: a debug build checks. A build without debug
     /// assertions drops the records if the entry ever does not paint.
     pub(crate) fn finish(&mut self, id: NodeId) {
-        let index = id.index() as usize;
-        let Some(dir) = self.dir.get(index).filter(|dir| dir.paints) else {
+        let Some(dir) = self.dir.get(id.index() as usize).filter(|dir| dir.paints) else {
             self.scratch.clear();
             return;
         };
@@ -840,6 +886,15 @@ impl Painter {
             "{id:?} is finished on another node's entry"
         );
         let (stored, stored_len, reserve) = (dir.chunk, dir.len, dir.reserve_blocks);
+        self.cut_off(id, stored, stored_len, reserve);
+    }
+
+    /// The scratch's records for `id`, whose entry stores `stored_len`
+    /// blocks in `stored` and reserves `reserve`: nothing when they equal
+    /// what is stored, else stored and its segment queued.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn cut_off(&mut self, id: NodeId, stored: Chunk, stored_len: u32, reserve: u32) {
         #[cfg(test)]
         {
             self.stats.paints += 1;
@@ -858,6 +913,7 @@ impl Painter {
             self.scratch.clear();
             return;
         }
+        let index = id.index() as usize;
         if len == 0 {
             let keep = planted!(self, EmptyKeepsSegment);
             let dir = &mut self.dir[index];

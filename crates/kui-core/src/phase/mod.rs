@@ -2599,6 +2599,12 @@ fn drop_unmounted(body: Box<dyn Body>) {
 /// A frame's Paint of `node`: its call, then its records cut off against
 /// the store. Out of line: the pass that runs it runs every lane's
 /// nodes, and the painter's work would crowd Measure's and Place's there.
+///
+/// Most Paints are of a node whose entry keeps its spot (a segment root,
+/// or a base kept at the scale): those read the entry once, and only the
+/// node's painter, its entry and its id live across the body's call, so
+/// the frame saves three register pairs, not seven (F-335). The rest
+/// climb, in [`paint_climbed`].
 #[inline(never)]
 fn paint_node(
     tree: &mut Tree,
@@ -2608,23 +2614,69 @@ fn paint_node(
     body: &mut dyn Body,
     scale: f32,
 ) {
-    let paints = |tree: &Tree| {
-        tree.table
-            .node(node)
-            .is_some_and(|node| node.flags().contains(NodeFlags::PAINTS))
-    };
     // Only a planted table lists a node with no segment: a slot that keeps
     // its generation (`Mutant::GenerationStays`) passes a stale id on to
     // the plain node now in it. Its Paint is skipped, so the oracle's
     // checks report the stale id.
     #[cfg(feature = "mutants")]
-    if tree.table.planted() && !paints(tree) {
+    if tree.table.planted() && !node_paints(tree, node) {
         return;
     }
     debug_assert!(
-        paints(tree),
+        node_paints(tree, node),
         "{node:?} is listed for Paint but declared no segment"
     );
+    let Tree {
+        table,
+        rects,
+        paint,
+        entries,
+        ..
+    } = &mut *tree;
+    let index = node.index() as usize;
+    let kept = paint.paint_kept(node, scale, |spot, scratch| {
+        let rect = rects[index];
+        body.paint(
+            rd,
+            &mut PaintCx {
+                node,
+                queue,
+                scratch,
+                size: Size::new(rect[2], rect[3]),
+                base: spot.base,
+                row: spot.row,
+                root: spot.root,
+                table,
+                recheck: false,
+                committed: &entries[index].committed,
+                scale,
+            },
+        );
+    });
+    if !kept {
+        paint_climbed(tree, rd, queue, node, body, scale);
+    }
+}
+
+/// Whether `node` is mounted and declared a segment.
+fn node_paints(tree: &Tree, node: NodeId) -> bool {
+    tree.table
+        .node(node)
+        .is_some_and(|node| node.flags().contains(NodeFlags::PAINTS))
+}
+
+/// A frame's Paint of `node` when its entry keeps no spot: its base is
+/// climbed (and kept), or a planted table's stale id has no entry. Out of
+/// line, so the kept Paint's frame does not hold what the climb needs.
+#[inline(never)]
+fn paint_climbed(
+    tree: &mut Tree,
+    rd: &Rd<'_, lane::Paint>,
+    queue: &mut Queue,
+    node: NodeId,
+    body: &mut dyn Body,
+    scale: f32,
+) {
     paint_call(tree, rd, queue, node, body, scale, false);
     tree.paint.finish(node);
 }
