@@ -239,10 +239,9 @@ impl ImeOverlay {
 
     /// The units of `range` that the window around the selection holds,
     /// the held inputs applied, and the range they cover; `None` when the
-    /// range does not meet the window (a range answer).
+    /// range does not meet the window. A substring given is a range answer.
     pub fn substring(&mut self, range: Utf16Range) -> Option<(&[u16], Utf16Range)> {
         let text = self.snapshot.text.as_ref()?;
-        self.answered = self.snapshot.foreign;
         self.window.clear();
         self.window.extend_from_slice(text.window());
         let mut start = text.window_start;
@@ -273,6 +272,7 @@ impl ImeOverlay {
         if misses(range, start, end) {
             return None;
         }
+        self.answered = self.snapshot.foreign;
         let (from, to) = (range.start.max(start), range.end.min(end));
         let units = &self.window[(from - start) as usize..(to.max(from) - start) as usize];
         Some((units, Utf16Range::new(from, to.max(from))))
@@ -309,10 +309,10 @@ impl ImeOverlay {
 
     /// The index of the character under `at`, in window coordinates: one
     /// in the window's shaped text, inside the field's visible part; `None`
-    /// elsewhere, and while inputs are in flight (an index answer).
+    /// elsewhere, and while inputs are in flight. An index given is an
+    /// answer a replacement range may be read against.
     pub fn character_index(&mut self, at: Point) -> Option<u32> {
         let text = self.snapshot.text.as_ref()?;
-        self.answered = self.snapshot.foreign;
         if !self.held.is_empty() || !self.snapshot.geometry_ok || !text.visible.contains(at) {
             return None;
         }
@@ -320,7 +320,9 @@ impl ImeOverlay {
         let i = advances
             .windows(2)
             .position(|pair| pair[0].min(pair[1]) <= at.x && at.x < pair[0].max(pair[1]))?;
-        Some(text.window_start.saturating_add(u32::try_from(i).ok()?))
+        let index = text.window_start.saturating_add(u32::try_from(i).ok()?);
+        self.answered = self.snapshot.foreign;
+        Some(index)
     }
 }
 
@@ -523,10 +525,10 @@ mod tests {
         assert_eq!(overlay.marked_range(), Some(Utf16Range::new(1, 2)));
     }
 
-    /// The substring follows inputs in flight before the window (it
-    /// moves) and across its start (it grows back to them).
+    /// The substring follows an input in flight before the window: the
+    /// window moves.
     #[test]
-    fn the_substring_follows_inputs_before_and_across_the_window() {
+    fn the_substring_follows_an_input_before_the_window() {
         let mut overlay = ImeOverlay::new();
         let mut snapshot = field("cdef", 0, 0);
         let text = snapshot.text.as_mut().unwrap();
@@ -607,6 +609,7 @@ mod tests {
     fn a_range_beside_the_window_misses_it() {
         let mut overlay = ImeOverlay::new();
         let mut snapshot = field("cdef", 0, 0);
+        snapshot.foreign = 5;
         let text = snapshot.text.as_mut().unwrap();
         (text.utf16_len, text.window_start, text.selected) = (12, 4, Utf16Range::empty(6));
         text.selection_start = Rect::new(Point::new(14.0, 0.0), Size::new(0.0, 10.0));
@@ -616,6 +619,7 @@ mod tests {
             (Utf16Range::new(2, 4), "before"),
         ] {
             assert_eq!(overlay.substring(range), None, "{at}");
+            assert_eq!(overlay.answered(), 0, "no substring, no answer");
             let (rect, covered) = overlay.first_rect(range).unwrap();
             assert_eq!(
                 (rect.origin.x, covered),
@@ -627,6 +631,7 @@ mod tests {
             let (units, covered) = overlay.substring(Utf16Range::empty(at)).unwrap();
             assert_eq!((units.len(), covered), (0, Utf16Range::empty(at)));
         }
+        assert_eq!(overlay.answered(), 5, "a substring given");
     }
 
     /// Right to left, a range's rect has a positive width, and the
@@ -644,6 +649,8 @@ mod tests {
         }
         overlay.take(snapshot);
         assert_eq!(overlay.answered(), 0, "nothing answered yet");
+        assert_eq!(overlay.character_index(Point::new(15.0, 50.0)), None);
+        assert_eq!(overlay.answered(), 0, "no index, no answer");
         let (rect, covered) = overlay.first_rect(Utf16Range::new(0, 1)).unwrap();
         assert_eq!(
             (rect.origin.x, rect.size.width, covered),
