@@ -104,11 +104,14 @@ pub enum EchoArm {
     Input,
 }
 
-/// The echo's edits are this many ms apart (and a jitter of up to one
-/// refresh period with `--jitter-seed`).
+/// The echo's edits are this many ms apart, plus a jitter of up to one
+/// refresh period (seeded by `--jitter-seed`, or [`ECHO_JITTER_SEED`]).
 pub const ECHO_MS: u64 = 250;
 /// The product's first-use wait (`WindowConfig::default`), µs.
 pub const PRODUCT_FIRST_USE_WAIT_US: u64 = 250;
+/// The echo's jitter seed when `--jitter-seed` gives none: the echo always
+/// jitters its edits, so they do not all fall at one phase of the refresh.
+pub const ECHO_JITTER_SEED: u64 = 1;
 
 /// A window's content size in logical points, `WxH`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -185,7 +188,8 @@ pub struct Args {
     /// the window's display, drawn from a generator with this seed, so the
     /// change falls at every phase of the refresh grid (without it each
     /// idle counts from the last burst's start, which the pacer put on the
-    /// grid: the same phase every time).
+    /// grid: the same phase every time). The glyph echo's edits always
+    /// jitter: with this seed, or [`ECHO_JITTER_SEED`].
     #[arg(long)]
     pub jitter_seed: Option<u64>,
     /// A window arm, not the product: the layer gets this many drawables
@@ -310,19 +314,7 @@ impl Args {
         if self.idle_burst_ms == Some(0) {
             return Err("--idle-burst-ms must be above 0".to_owned());
         }
-        if self.scene != Scene::Bars && !cfg!(feature = "first-light-glyphs") {
-            return Err(
-                "the glyph scenes need the `first-light-glyphs` build (the raster worker and the \
-                 renderer's `metrics`)"
-                    .to_owned(),
-            );
-        }
-        if self.first_use_wait_us > 100_000 {
-            return Err(format!(
-                "--first-use-wait-us {} is over 100 ms",
-                self.first_use_wait_us
-            ));
-        }
+        self.check_glyphs()?;
         if self.idle_burst_ms.is_none() {
             let echo = self.scene == Scene::GlyphsEcho;
             for (given, flag) in [
@@ -425,5 +417,36 @@ impl Args {
     /// A glyph scene's first-use wait.
     pub const fn first_use_wait(&self) -> Duration {
         Duration::from_micros(self.first_use_wait_us)
+    }
+
+    /// The echo's jitter seed: `--jitter-seed`, or [`ECHO_JITTER_SEED`].
+    pub fn echo_jitter_seed(&self) -> u64 {
+        self.jitter_seed.unwrap_or(ECHO_JITTER_SEED)
+    }
+
+    /// The glyph scenes' flags: a glyph scene needs its build, and takes
+    /// none of the bars' idle-burst flags; the input arm is the echo's.
+    fn check_glyphs(&self) -> Result<(), String> {
+        if self.scene != Scene::Bars && !cfg!(feature = "first-light-glyphs") {
+            return Err(
+                "the glyph scenes need the `first-light-glyphs` build (the raster worker and the \
+                 renderer's `metrics`)"
+                    .to_owned(),
+            );
+        }
+        if self.first_use_wait_us > 100_000 {
+            return Err(format!(
+                "--first-use-wait-us {} is over 100 ms",
+                self.first_use_wait_us
+            ));
+        }
+        let bursts = self.idle_burst_ms.is_some() || self.burst_ms.is_some();
+        if self.scene != Scene::Bars && (bursts || self.burst_frames != 1) {
+            return Err("the idle-burst flags shape the bars only".to_owned());
+        }
+        if self.echo_arm == EchoArm::Input && self.scene != Scene::GlyphsEcho {
+            return Err("--echo-arm input needs --scene glyphs-echo".to_owned());
+        }
+        Ok(())
     }
 }

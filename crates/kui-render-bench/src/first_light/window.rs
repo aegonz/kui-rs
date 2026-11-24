@@ -1041,10 +1041,10 @@ impl App {
         let keys = device.keys(&self.shared, core.scene.scale())?;
         if args.scene == Scene::GlyphsEcho && args.echo_arm == super::args::EchoArm::Input {
             let (poster, posts) = (events.clone(), Arc::clone(bridge));
-            let (seed, period) = (args.jitter_seed, core.meta.pace_period_ns);
+            let schedule = glyph_core::echo_schedule(args, core.meta.pace_period_ns);
             std::thread::Builder::new()
                 .name("kui-echo-keys".to_owned())
-                .spawn(move || glyph_core::post_keys(poster, posts, seed, period))
+                .spawn(move || glyph_core::post_keys(poster, posts, schedule))
                 .map_err(|error| format!("no key poster: {error}"))?;
         }
         Ok(core.with_glyphs(keys, wake))
@@ -1351,8 +1351,19 @@ fn lock_run(now: &(LockWaits, LockWaits), first: &(LockWaits, LockWaits)) -> [Lo
 struct GlyphRead {
     /// The summary's terminal line, after a line break.
     line: Option<String>,
+    /// Why the read is void, as the files' `refused` says it.
     refused: Option<String>,
     files: Option<serde_json::Value>,
+}
+
+/// The files' top-level `refused`: the display check's refusal, then the
+/// glyph read's, so a reader that keys on it takes neither void run as
+/// good.
+fn run_refused(display: Option<&str>, glyphs: Option<&str>) -> Option<String> {
+    match (display, glyphs) {
+        (Some(display), Some(glyphs)) => Some(format!("{display}; {glyphs}")),
+        (display, glyphs) => display.or(glyphs).map(str::to_owned),
+    }
 }
 
 /// The demo's UI core: the bars and the crosshair, drawn into a retained
@@ -1531,17 +1542,17 @@ impl FirstLight {
     /// the next frame. The loop resizes the surface.
     fn resize(&mut self, geometry: WindowGeometry) -> bool {
         let (width, height) = geometry.physical_size();
-        if (width, height) == self.target.size() {
-            return false;
-        }
-        self.target = RetainedTarget::new(&self.shared, width, height);
         let scale = geometry.scale_factor as f32;
-        self.scene = DemoScene::new(width as f32 / scale, height as f32 / scale, scale);
-        self.full = true;
         #[cfg(feature = "first-light-glyphs")]
         if let Some(glyphs) = self.glyphs.as_mut() {
             glyphs.rescale(scale, &mut self.window);
         }
+        if (width, height) == self.target.size() {
+            return false;
+        }
+        self.target = RetainedTarget::new(&self.shared, width, height);
+        self.scene = DemoScene::new(width as f32 / scale, height as f32 / scale, scale);
+        self.full = true;
         true
     }
 
@@ -1689,9 +1700,13 @@ impl FirstLight {
         let _ = writeln!(out, "thread priority: {}{glyph_line}", self.priority_json());
         drop(out);
         let check = self.display_check(summary.presented_per_s);
-        // The display check's refusal first, then the glyph read's.
-        let backing =
-            (self.backing(&check)).and_then(|()| glyphs.refused.clone().map_or(Ok(()), Err));
+        let refused = run_refused(check.refused.as_deref(), glyphs.refused.as_deref());
+        let backing = (self.backing(&check)).and_then(|()| {
+            glyphs
+                .refused
+                .as_ref()
+                .map_or(Ok(()), |r| Err(format!("refused: {r}")))
+        });
         let Some(dir) = &self.args.frames_out else {
             return backing;
         };
@@ -1719,7 +1734,7 @@ impl FirstLight {
                 "device_lock": device_lock,
                 "thread_priority": self.priority_json(),
                 "glyphs": glyphs.files,
-                "refused": check.refused,
+                "refused": refused,
                 "display_check": check,
                 "meta": self.meta,
                 "startup": startup,
@@ -1731,7 +1746,7 @@ impl FirstLight {
             &json!({
                 "version": 1,
                 "tool": "kui-first-light",
-                "refused": check.refused,
+                "refused": refused,
                 "display_check": check,
                 "meta": self.meta,
                 "startup": startup,
@@ -1798,7 +1813,7 @@ impl FirstLight {
                     summary.line()
                 )),
                 refused: (!summary.refused.is_empty())
-                    .then(|| format!("refused: glyph read: {}", summary.refused.join("; "))),
+                    .then(|| format!("glyph read: {}", summary.refused.join("; "))),
                 files: Some(files),
             };
         }
@@ -2012,7 +2027,10 @@ impl UiCore<SurfaceFrame> for FirstLight {
                 self.resize(*geometry)
             }
             #[cfg(feature = "first-light-glyphs")]
-            HostEvent::Input(InputEvent::Keyboard { timestamp, .. }) => self
+            HostEvent::Input(InputEvent::Keyboard {
+                event: kui_host::input::KeyboardEvent::Pressed { repeat: false, .. },
+                timestamp,
+            }) => self
                 .glyphs
                 .as_mut()
                 .is_some_and(|glyphs| glyphs.key_press(stamp_ns(timestamp.instant))),
@@ -3491,14 +3509,18 @@ mod tests {
     }
 
     /// The glyph read's scroll through the product's raster worker,
-    /// headless: every run is drawn texel for pixel (none transformed),
-    /// the slow scroll's control rows assign only resident keys and never
-    /// wait, its new rows and the fling's are first uses, and the frames'
-    /// waits, differenced per frame, are the renderer's own timing of them.
+    /// headless, through every phase: every run is drawn texel for pixel
+    /// (none transformed), the slow scroll's control rows assign only
+    /// resident keys and never wait, its new rows, the fling's and the
+    /// flood's are first uses, the rest's end starts the flood, and the
+    /// frames' waits, differenced per frame, are the renderer's own timing
+    /// of them.
     #[cfg(feature = "first-light-glyphs")]
     #[test]
     fn the_glyph_scroll_draws_through_the_product_worker() {
-        use super::super::glyph_scene::{FLING, FLING_ROWS, ROW, SLOW, SLOW_EVERY};
+        use super::super::glyph_scene::{
+            FLING, FLING_ROWS, FLOOD, REST, ROW, SHOWN, SLOW, SLOW_EVERY,
+        };
         let options = DeviceOptions {
             glyph_heap_bytes: 128 << 20,
             ..DeviceOptions::default()
@@ -3508,9 +3530,15 @@ mod tests {
         let device = glyph_core::GlyphDevice::start(&shared).expect("the device's worker");
         let mut core = glyph_core(&shared, &device, &["--scene", "glyphs-scroll"]);
         let t0 = Instant::now();
-        for id in 1..=u64::from(FLING + SLOW) {
-            assert!(core.build(&frame(id, t0 + PERIOD * id as u32)));
-        }
+        let mut build = |id: u64| assert!(core.build(&frame(id, t0 + PERIOD * id as u32)));
+        let rest = u64::from(FLING + SLOW) + 1;
+        (1..=rest).for_each(&mut build);
+        // The rest asks for no frame (one then only lands rasters) until
+        // its end, which starts the flood; then the fling again.
+        let ended = Instant::now() + REST + MS;
+        assert_eq!(core.next_wake(ended), ControlFlow::Continue);
+        let mut build = |id: u64| assert!(core.build(&frame(id, t0 + PERIOD * id as u32)));
+        (rest + 1..=rest + u64::from(FLOOD) + 1).for_each(&mut build);
         let glyphs = core.window.counters().glyphs;
         assert_eq!(
             (glyphs.transformed_runs, glyphs.stale, glyphs.out_of_range),
@@ -3544,6 +3572,19 @@ mod tests {
             }
         }
         assert_eq!(control, SLOW - SLOW / SLOW_EVERY);
+        let rest = (FLING + SLOW) as usize;
+        assert_eq!((frame_of(rest).assigned, frame_of(rest).requested), (0, 0));
+        for at in rest + 1..=rest + FLOOD as usize {
+            let g = frame_of(at);
+            assert_eq!(
+                g.requested,
+                u64::from(SHOWN * ROW),
+                "flood frame {at}: {g:?}"
+            );
+            assert_eq!(g.wait_taken, g.waited, "flood frame {at}: {g:?}");
+        }
+        let again = frame_of(rest + FLOOD as usize + 1);
+        assert_eq!(again.requested, u64::from(FLING_ROWS * ROW), "{again:?}");
         let read = core.glyphs.as_ref().expect("a glyph read");
         let (summary, files) = read.files(&core.frames, &core.window, &core.shared);
         assert!(summary.waited > 0, "{summary:?}");
@@ -3553,11 +3594,19 @@ mod tests {
             summary.refused
         );
         assert_eq!(files["atlas"]["qos_failures"], 0);
+        // The flood, the heaviest delta, draws in full.
+        let errors = (
+            files["resync_requests"].as_u64(),
+            files["row_errors"].as_u64(),
+        );
+        assert_eq!(errors, (Some(0), Some(0)));
     }
 
     /// The echo through the product's raster worker, from injected key
     /// presses: an ASCII edit assigns one resident key and never waits; a
-    /// fresh one makes a first use and waits for it.
+    /// fresh one makes a first use and waits for it. A key's release and
+    /// its repeats are not presses. A scale change at the same pixel size,
+    /// and a frame that drew less than its delta, void the read.
     #[cfg(feature = "first-light-glyphs")]
     #[test]
     fn the_glyph_echo_answers_key_presses_through_the_product_worker() {
@@ -3573,22 +3622,27 @@ mod tests {
         let flags = ["--scene", "glyphs-echo", "--echo-arm", "input"];
         let mut core = glyph_core(&shared, &device, &flags);
         let t0 = Instant::now();
+        let press = |at: Instant, repeat: bool| {
+            HostEvent::Input(InputEvent::Keyboard {
+                event: KeyboardEvent::Pressed {
+                    key: Key::Character('e'),
+                    physical_key: PhysicalKey::Unidentified,
+                    modifiers: Modifiers::default(),
+                    repeat,
+                    text: None,
+                },
+                timestamp: EventTimestamp::new(at, at, 0),
+            })
+        };
         // The first frame is FULL: no echo.
         assert!(core.build(&frame(1, t0)));
         assert_eq!(core.next_wake(t0), ControlFlow::Break, "no key, no frame");
         for id in 2..=9 {
             let at = t0 + PERIOD * id;
-            let press = HostEvent::Input(InputEvent::Keyboard {
-                event: KeyboardEvent::Pressed {
-                    key: Key::Character('e'),
-                    physical_key: PhysicalKey::Unidentified,
-                    modifiers: Modifiers::default(),
-                    repeat: false,
-                    text: None,
-                },
-                timestamp: EventTimestamp::new(at, at, 0),
-            });
-            assert!(core.event(&press, at), "the echo takes the press");
+            assert!(
+                core.event(&press(at, false), at),
+                "the echo takes the press"
+            );
             assert!(core.build(&frame(u64::from(id), at)));
             let g = core
                 .frames
@@ -3613,5 +3667,115 @@ mod tests {
                 assert!(g.waited == 1 || g.landed == 1, "frame {id}: {g:?}");
             }
         }
+        // A key's release and its repeats are not the echo's presses: the
+        // next frame has no echo.
+        let at = t0 + PERIOD * 10;
+        let release = HostEvent::Input(InputEvent::Keyboard {
+            event: KeyboardEvent::Released {
+                key: Key::Character('e'),
+                physical_key: PhysicalKey::Unidentified,
+                modifiers: Modifiers::default(),
+            },
+            timestamp: EventTimestamp::new(at, at, 0),
+        });
+        assert!(!core.event(&release, at), "a release is no press");
+        assert!(!core.event(&press(at, true), at), "a repeat is no press");
+        assert!(core.build(&frame(10, at)));
+        let g = core
+            .frames
+            .last()
+            .and_then(|f| f.glyph)
+            .expect("a glyph frame");
+        assert!(g.echo.is_none(), "{g:?}");
+        let read = |core: &FirstLight| {
+            let glyphs = core.glyphs.as_ref().expect("a glyph read");
+            let (summary, files) = glyphs.files(&core.frames, &core.window, &core.shared);
+            let errors = (
+                files["resync_requests"].as_u64(),
+                files["row_errors"].as_u64(),
+            );
+            (summary.refused, errors)
+        };
+        let voids = |refused: &[String]| {
+            let scale = refused.iter().any(|r| r.contains("scale changed"));
+            let resync = refused.iter().any(|r| r.contains("1 resyncs"));
+            (scale, resync)
+        };
+        let (refused, errors) = read(&core);
+        assert_eq!(
+            (voids(&refused), errors),
+            ((false, false), (Some(0), Some(0)))
+        );
+        // The window moves to a display of scale 1 at the same pixel size:
+        // no new target, but the keys are scale 2's.
+        let (width, height) = core.target.size();
+        let moved = WindowGeometry::from_logical_pixels(width, height, 1.0);
+        assert!(!core.resize(moved), "the same pixel size");
+        // An overflowed delta: the renderer keeps its picture and asks for
+        // a resync.
+        let mut overflowed = super::super::glyph_scene::delta();
+        overflowed.flags.insert(kui_records::DeltaFlags::OVERFLOWED);
+        core.window.apply(&overflowed);
+        let (refused, errors) = read(&core);
+        assert_eq!(voids(&refused), (true, true), "{refused:?}");
+        assert_eq!(errors, (Some(1), Some(0)));
+    }
+
+    /// The echo jitters its edits without `--jitter-seed`, in both arms:
+    /// each idle is [`ECHO_MS`] and 0 to one period, not always the same.
+    #[cfg(feature = "first-light-glyphs")]
+    #[test]
+    fn the_echo_jitters_its_edits_by_default() {
+        use super::super::args::ECHO_MS;
+        let period = PERIOD.as_nanos() as u64;
+        for flags in [
+            &["--scene", "glyphs-echo"][..],
+            &["--scene", "glyphs-echo", "--echo-arm", "input"],
+        ] {
+            let command = std::iter::once("kui-first-light").chain(flags.iter().copied());
+            let args = Args::parse_from_checked(command).expect("the flags");
+            let mut schedule = glyph_core::echo_schedule(&args, period);
+            schedule.start(0);
+            let (mut at, mut jitters) = (0, Vec::new());
+            for _ in 0..16 {
+                let due = schedule.next_due_ns().expect("an edit due");
+                jitters.push(due - at - ECHO_MS * 1_000_000);
+                schedule.took(due);
+                at = due;
+            }
+            assert!(
+                jitters.iter().all(|j| *j < period),
+                "{flags:?}: {jitters:?}"
+            );
+            assert!(
+                jitters.iter().any(|j| *j != jitters[0]),
+                "{flags:?}: {jitters:?}"
+            );
+        }
+    }
+
+    /// A glyph scene with an empty key set is refused when its window
+    /// opens, before a frame indexes the set.
+    #[cfg(feature = "first-light-glyphs")]
+    #[test]
+    fn an_empty_key_set_is_refused_at_the_open() {
+        let full =
+            super::super::glyph_scene::GlyphKeys::shape(&kui_text::testing::plex_sans(), 2.0);
+        assert_eq!(glyph_core::key_sets(&full, 2.0), Ok(()));
+        for set in 0..3 {
+            let mut keys = full.clone();
+            [&mut keys.scroll, &mut keys.echo_ascii, &mut keys.echo_pool][set].clear();
+            assert!(glyph_core::key_sets(&keys, 2.0).is_err(), "set {set}");
+        }
+    }
+
+    /// The files' top-level refusal names the display check's and the
+    /// glyph read's, so neither void run reads as good.
+    #[test]
+    fn the_files_refusal_names_the_display_check_and_the_glyph_read() {
+        assert_eq!(run_refused(None, None), None);
+        assert_eq!(run_refused(Some("d"), None).as_deref(), Some("d"));
+        assert_eq!(run_refused(None, Some("g")).as_deref(), Some("g"));
+        assert_eq!(run_refused(Some("d"), Some("g")).as_deref(), Some("d; g"));
     }
 }

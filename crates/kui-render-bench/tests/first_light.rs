@@ -10,7 +10,8 @@ use kui_render::regions::AllocRegion;
 use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, WindowRenderer};
 use kui_render_bench::counters::{self, Counting, Snapshot as AllocSnapshot};
 use kui_render_bench::first_light::args::{
-    Args, ECHO_MS, EchoArm, FirstFrame, GpuEndArm, PRODUCT_FIRST_USE_WAIT_US, PacePlanArm, Scene,
+    Args, ECHO_JITTER_SEED, ECHO_MS, EchoArm, FirstFrame, GpuEndArm, PRODUCT_FIRST_USE_WAIT_US,
+    PacePlanArm, Scene,
 };
 use kui_render_bench::first_light::record::{
     AnsweredInput, Coverage, FrameRecord, Glass, JOIN_WINDOW, Outcome, STRETCH_MIN_FRAMES, Startup,
@@ -819,6 +820,12 @@ fn bad_flags_are_refused() {
         &["--glyph-heap-mb", "4097"],
         // The echo's jitter needs no idle bursts; the scroll's does.
         &["--scene", "glyphs-scroll", "--jitter-seed", "1"],
+        // The idle-burst flags shape the bars only; the input arm is the
+        // echo's.
+        &["--scene", "glyphs-scroll", "--idle-burst-ms", "2000"],
+        &["--scene", "glyphs-echo", "--burst-frames", "3"],
+        &["--echo-arm", "input"],
+        &["--scene", "glyphs-scroll", "--echo-arm", "input"],
     ] {
         assert!(parse(bad).is_err(), "{bad:?} parsed");
     }
@@ -834,6 +841,11 @@ fn the_glyph_scenes_parse_in_the_glyph_build_only() {
     assert_eq!(bars.first_use_wait_us, PRODUCT_FIRST_USE_WAIT_US);
     assert_eq!(bars.first_use_wait(), std::time::Duration::from_micros(250));
     assert_eq!(bars.glyph_heap_mb, 128);
+    assert_eq!(
+        bars.echo_jitter_seed(),
+        ECHO_JITTER_SEED,
+        "the echo always jitters"
+    );
     assert_eq!(ECHO_MS, 250);
     let echo = parse(&[
         "--scene",
@@ -857,6 +869,7 @@ fn the_glyph_scenes_parse_in_the_glyph_build_only() {
         );
         assert_eq!(echo.first_use_wait(), std::time::Duration::ZERO);
         assert_eq!((echo.glyph_heap_mb, echo.jitter_seed), (64, Some(7)));
+        assert_eq!(echo.echo_jitter_seed(), 7);
         let load = echo.load().expect("a load window");
         assert_eq!(load.scene, Scene::Bars, "the load always draws the bars");
         assert!(parse(&["--scene", "glyphs-scroll", "--first-use-wait-us", "100000"]).is_ok());
