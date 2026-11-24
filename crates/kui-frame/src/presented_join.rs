@@ -42,6 +42,9 @@ pub struct PresentedJoin {
     entries: [Option<PendingPresent>; PRESENTED_JOIN_CAPACITY],
     /// Where the next frame goes: the oldest entry, or an empty one.
     next: usize,
+    /// Entries held: [`Self::is_empty`] reads it rather than the table
+    /// (F-340), and a take with none held scans nothing.
+    held: usize,
 }
 
 impl PresentedJoin {
@@ -50,6 +53,7 @@ impl PresentedJoin {
         Self {
             entries: [None; PRESENTED_JOIN_CAPACITY],
             next: 0,
+            held: 0,
         }
     }
 
@@ -59,21 +63,30 @@ impl PresentedJoin {
     pub const fn note(&mut self, pending: PendingPresent) -> Option<PendingPresent> {
         let given_up = self.entries[self.next].replace(pending);
         self.next = (self.next + 1) % PRESENTED_JOIN_CAPACITY;
+        if given_up.is_none() {
+            self.held += 1;
+        }
         given_up
     }
 
     /// The frame presented in `drawable_id`, removed from the table, or
     /// `None` for a drawable no remembered frame was presented in.
     pub fn take(&mut self, drawable_id: u64) -> Option<PendingPresent> {
-        self.entries
+        if self.held == 0 {
+            return None;
+        }
+        let taken = self
+            .entries
             .iter_mut()
             .find(|entry| entry.is_some_and(|pending| pending.drawable_id == drawable_id))
-            .and_then(Option::take)
+            .and_then(Option::take);
+        self.held -= usize::from(taken.is_some());
+        taken
     }
 
     /// Whether no presented frame is waiting for its reading.
-    pub fn is_empty(&self) -> bool {
-        self.entries.iter().all(Option::is_none)
+    pub const fn is_empty(&self) -> bool {
+        self.held == 0
     }
 }
 
@@ -216,6 +229,44 @@ mod tests {
             deadline_ns: 1_000_000_000 + frame_id * T - 1_500_000,
             present_returned_ns: 1_000_000_000 + frame_id * T - 3_000_000,
         }
+    }
+
+    /// The held count agrees with the table after every note and take
+    /// (F-340): notes into empty and given-up slots, takes of held, taken
+    /// and never-noted drawables.
+    #[test]
+    fn the_held_count_follows_the_table() {
+        let mut join = PresentedJoin::new();
+        let mut x: u64 = 0x5851_f42d_4c95_7f2d;
+        let mut next = move |bound: u64| {
+            x = x
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (x >> 33) % bound
+        };
+        let mut frame_id = 0;
+        let (mut given_up, mut found, mut missed, mut empty) = (0, 0, 0, 0);
+        for step in 0..20_000 {
+            if next(3) == 0 {
+                frame_id += 1;
+                given_up += usize::from(join.note(pending(frame_id)).is_some());
+            } else {
+                let drawable = 100 + frame_id.saturating_sub(next(24));
+                if join.take(drawable).is_some() {
+                    found += 1;
+                } else {
+                    missed += 1;
+                }
+            }
+            let held = join.entries.iter().filter(|entry| entry.is_some()).count();
+            assert_eq!(join.held, held, "step {step}");
+            assert_eq!(join.is_empty(), held == 0, "step {step}");
+            empty += usize::from(held == 0);
+        }
+        assert!(
+            given_up > 0 && found > 0 && missed > 0 && empty > 0,
+            "{given_up} {found} {missed} {empty}"
+        );
     }
 
     #[test]
