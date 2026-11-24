@@ -72,9 +72,10 @@ const FLOOR_PCT: f64 = 0.75;
 const REPLICATE_PCT: f64 = 0.3;
 /// The absolute part of a render row's off-thread bar, in instructions per
 /// frame: the A/A battery's 99th percentile of the paired off-thread growth
-/// (F-192 validation 2). Zero until the battery reports, so the bar is the
-/// instruction limit's share of base's frame thread.
-const OFF_THREAD_AA_P99: f64 = 0.0;
+/// (F-192 validation 2, 2026-11-23: 30 comparisons of one build against
+/// itself, 330 readings over the render rows, signed p99 3,032 rounded up;
+/// docs/perf/v2-ab-check.md, "The floor").
+const OFF_THREAD_AA_P99: f64 = 3_032.0;
 
 /// The limits every comparison uses. They are fixed in the tool, not taken
 /// from the command line: the script runs base's copy of the tool, so a PR
@@ -1381,11 +1382,13 @@ mod tests {
     #[test]
     fn an_off_thread_flag_on_a_render_row_takes_six_rounds_and_no_pool() {
         let dir = scratch_dir("render-off-thread");
-        // Head's frame thread is base's; 5 % of it moved off the thread.
+        // Head's frame thread is base's, 200,000 instructions a frame (a
+        // render row's size); 5 % of it moved off the thread: 10,000 a
+        // frame, over the bar (the A/A p99, 3,032 a frame).
         let mut fake = Scripted::new(&["render/a"], |side, _, w| {
-            let mut r = run(w, 1_000_000, 50);
+            let mut r = run(w, 20_000_000, 50);
             if side == Side::Head {
-                r.process_instructions += 50_000;
+                r.process_instructions += 1_000_000;
             }
             r
         });
