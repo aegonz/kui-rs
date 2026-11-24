@@ -13,7 +13,10 @@
 //! `kui-render`'s pixel tests draw is covered: quads (fill, radii, inset
 //! border, shadow), lines (width, caps, dashes) and glyphs (a coverage
 //! raster placed, filtered under a transformed row, and tinted:
-//! [`render_with_glyphs`]). Row clips are not applied.
+//! [`render_with_glyphs`]). Each record is clipped to its row's device box
+//! ([`RowResolved::clip_box`]) as the shaders clip it: what it adds to a
+//! pixel is multiplied by the pixel's share inside the box
+//! ([`clip_share`]), the exact area of the pixel inside it.
 //!
 //! The crate depends on `kui-records`, `kui-types` and tiny-skia only:
 //! never on the framework or the renderer it judges.
@@ -29,7 +32,7 @@ use kui_records::{
     DashEntry, GlyphRec, LineRec, PaletteEntry, QuadRec, Record, RowResolved, flags,
 };
 
-pub use canvas::{Canvas, Coverage, PixelRect, decode, encode, paint_linear, unorm};
+pub use canvas::{Canvas, Coverage, PixelRect, clip_share, decode, encode, paint_linear, unorm};
 pub use compare::{OracleFailure, OracleReport, OracleTolerance, PixelClass, delta};
 pub use glyph::{GlyphSlot, Glyphs};
 
@@ -154,7 +157,8 @@ fn draw_quad(canvas: &mut Canvas, scene: &Scene<'_>, quad: &QuadRec) {
     let opacity = row.opacity;
     let fill = paint_linear(quad.fill_paint(), scene.palette);
     if let Edge::Shadow(sigma) = shape.edge {
-        let coverage = shape.shadow(sigma, canvas.area());
+        let mut coverage = shape.shadow(sigma, canvas.area());
+        coverage.clip(row.clip_box);
         canvas.paint(&coverage, fill.map(|c| c * opacity));
         return;
     }
@@ -173,11 +177,15 @@ fn draw_quad(canvas: &mut Canvas, scene: &Scene<'_>, quad: &QuadRec) {
             if cover <= 0.0 {
                 continue;
             }
+            let inside = clip_share(x, y, row.clip_box);
+            if inside <= 0.0 {
+                continue;
+            }
             let ring = (cover - inner.at(x, y)).max(0.0);
             let over = 1.0 - border[3] * ring;
             let mut out = [0.0; 4];
             for ((value, b), f) in out.iter_mut().zip(border).zip(fill) {
-                *value = (b * ring + f * cover * over) * opacity;
+                *value = (b * ring + f * cover * over) * opacity * inside;
             }
             canvas.blend_premultiplied(x, y, out);
         }
@@ -188,9 +196,10 @@ fn draw_glyph(canvas: &mut Canvas, scene: &Scene<'_>, glyphs: &Glyphs<'_>, glyph
     let Some(row) = scene.rows.get(glyph::row(glyph) as usize) else {
         return;
     };
-    let Some(coverage) = glyph::coverage(glyph, row, glyphs, canvas.area()) else {
+    let Some(mut coverage) = glyph::coverage(glyph, row, glyphs, canvas.area()) else {
         return;
     };
+    coverage.clip(row.clip_box);
     let literal = glyph.flags() & flags::LIT0 != 0;
     let color = paint_linear(glyph.color().decode(literal), scene.palette).map(|c| c * row.opacity);
     canvas.paint(&coverage, color);
@@ -204,7 +213,9 @@ fn draw_line(canvas: &mut Canvas, scene: &Scene<'_>, line: &LineRec) {
         return;
     };
     let color = paint_linear(line.color_paint(), scene.palette).map(|c| c * row.opacity);
-    canvas.paint(&shape.coverage(canvas.area()), color);
+    let mut coverage = shape.coverage(canvas.area());
+    coverage.clip(row.clip_box);
+    canvas.paint(&coverage, color);
 }
 
 #[cfg(test)]
@@ -325,6 +336,78 @@ mod tests {
         );
         let plain = render(&scene(&palette, &rows), &[glyph.into()]);
         assert!(plain.image().pixels().all(|p| p.0 == [0; 4]), "no slots");
+    }
+
+    #[test]
+    fn a_row_clip_scales_what_each_kind_adds_by_each_pixels_share() {
+        // Each kind alone over a clear frame, on an open row and on a row
+        // of the same affine clipped to a box that ends a quarter, a half
+        // and three quarters into pixels: each clipped texel is the open
+        // one times the pixel's share of the box (to the byte), and the
+        // box crosses every kind's pixels.
+        let palette = palette();
+        let clip = [3.25, 2.0, 9.5, 12.75];
+        let rows = [
+            RowResolved::IDENTITY,
+            RowResolved::new(RowResolved::IDENTITY.affine, 1.0, 0, clip),
+        ];
+        let coverage = [255, 200, 120, 60, 255, 0, 30, 255, 90];
+        let slots = [GlyphSlot {
+            generation: 1,
+            size: [3, 3],
+            bearing: [0, 0],
+            coverage: &coverage,
+        }];
+        let glyphs = Glyphs {
+            scale: 1.0,
+            slots: &slots,
+        };
+        let slot = kui_records::SlotRef::new(0, 1).unwrap();
+        let items = |row: RowIndex| -> [Item; 5] {
+            [
+                QuadRec::new([1.0, 1.0, 15.0, 15.0], Paint::slot(1), row)
+                    .with_radii([3.0; 4])
+                    .into(),
+                QuadRec::new([1.6, 0.4, 14.2, 15.3], Paint::slot(1), row)
+                    .with_border(Paint::slot(2), 3.0)
+                    .into(),
+                QuadRec::shadow([4.0, 4.0, 12.0, 12.0], Paint::slot(2), 2.0, 1.0, row).into(),
+                LineRec::new([0.5, 3.0], [15.0, 13.5], 2.5, Paint::slot(2), row).into(),
+                GlyphRec::new([8.0, 11.0], slot, Paint::slot(1), row).into(),
+            ]
+        };
+        let cut_row = RowIndex::new(1).unwrap();
+        for (open, cut) in items(RowIndex::ZERO).into_iter().zip(items(cut_row)) {
+            let draw = |item: Item| render_with_glyphs(&scene(&palette, &rows), &glyphs, &[item]);
+            let (open_frame, cut_frame) = (draw(open), draw(cut));
+            let mut crossed = 0;
+            for (x, y, texel) in cut_frame.image().enumerate_pixels() {
+                let share = clip_share(x as i32, y as i32, clip);
+                let [r, g, b, a] = open_frame.image().get_pixel(x, y).0;
+                let want = [
+                    encode(decode(r) * share),
+                    encode(decode(g) * share),
+                    encode(decode(b) * share),
+                    unorm(f32::from(a) / 255.0 * share),
+                ];
+                for (got, want) in texel.0.into_iter().zip(want) {
+                    assert!(
+                        got.abs_diff(want) <= 1,
+                        "{open:?} at ({x}, {y}): {:?} for {want:?}",
+                        texel.0
+                    );
+                }
+                crossed += u32::from(share > 0.0 && share < 1.0 && a > 0);
+            }
+            assert!(
+                crossed > 0,
+                "{open:?}: the box's edge crosses no drawn pixel"
+            );
+        }
+        assert_eq!(clip_share(3, 5, clip), 0.75);
+        assert_eq!(clip_share(9, 12, clip), 0.5 * 0.75);
+        assert_eq!(clip_share(2, 5, clip), 0.0);
+        assert_eq!(clip_share(5, 5, RowResolved::UNCLIPPED_BOX), 1.0);
     }
 
     #[test]

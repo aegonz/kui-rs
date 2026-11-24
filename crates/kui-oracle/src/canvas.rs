@@ -141,6 +141,32 @@ impl Coverage {
             self.values[index] = value;
         }
     }
+
+    /// Each pixel's coverage times its share inside `clip` ([`clip_share`]).
+    pub fn clip(&mut self, clip: [f32; 4]) {
+        let area = self.area;
+        let mut values = self.values.iter_mut();
+        for y in area.top..area.bottom {
+            for x in area.left..area.right {
+                if let Some(value) = values.next() {
+                    *value *= clip_share(x, y, clip);
+                }
+            }
+        }
+    }
+}
+
+/// The share of pixel `(x, y)` inside `clip`, a device box x0, y0, x1, y1.
+///
+/// It is the area of the pixel's unit square inside the box, so 1 for a
+/// pixel wholly inside and 0 for one wholly outside, worked out in f64 from
+/// the box alone, with nothing of the shaders' edge functions.
+pub fn clip_share(x: i32, y: i32, clip: [f32; 4]) -> f32 {
+    let span = |lo: f32, hi: f32, at: i32| {
+        let (left, right) = (f64::from(at), f64::from(at) + 1.0);
+        (f64::from(hi).min(right) - f64::from(lo).max(left)).max(0.0)
+    };
+    (span(clip[0], clip[2], x) * span(clip[1], clip[3], y)) as f32
 }
 
 /// Texels over a [`PixelRect`], stored as the retained target stores them.
