@@ -759,6 +759,24 @@ fn paint_without_a_segment_stops_a_debug_build() {
     w.frame();
 }
 
+/// A release build drops the records of a Paint on a node with no
+/// segment and counts it, and the next node's Paint starts empty: a
+/// painting leaf between two such nodes draws its one quad, whichever
+/// order the three paint in.
+#[cfg(not(debug_assertions))]
+#[test]
+fn paint_without_a_segment_is_dropped_and_counted() {
+    let mut w = Window::new();
+    let root = w.root();
+    let before = w.stats();
+    w.mount(root, container(), Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 1));
+    let leaf = w.mount(root, leaf(), Tile::new(&[[0.0, 0.0, 2.0, 2.0]], 1));
+    w.mount(root, container(), Tile::new(&[[0.0, 0.0, 3.0, 3.0]], 1));
+    w.frame();
+    assert_eq!(w.stats().undeclared - before.undeclared, 2);
+    assert_eq!(w.quads(leaf).len(), 1, "the leaf's Paint started empty");
+}
+
 /// Offsets add in whole device pixels: at scale 1.75 three offsets of 31
 /// device pixels give 93, where adding them unrounded would drift by an
 /// ulp (the control below shows it does).
@@ -1721,6 +1739,48 @@ fn props_sees_its_rows_and_a_root_s_origin_row() {
         RowIndex::new(origin.unwrap().index()).ok(),
         "parented to the origin row"
     );
+}
+
+/// A frame in which only Props ran, with nothing waiting to publish, is
+/// shown when Props wrote a row and not when it wrote nothing.
+#[test]
+fn a_props_only_frame_is_shown_when_it_writes() {
+    let mut w = Window::new();
+    let root = w.root();
+    let mount = |w: &mut Window, spec: MountSpec| {
+        w.phases
+            .lease()
+            .mount(
+                Some(root),
+                At::End,
+                MountSpec { rows: 1, ..spec },
+                Grouped::default(),
+            )
+            .expect("a mount")
+    };
+    let writes = mount(&mut w, root_leaf());
+    let silent = mount(&mut w, leaf());
+    w.frame();
+    let props = |w: &mut Window, node| {
+        let mut lease = w.phases.lease();
+        lease.body_mut::<Grouped>(node).expect("a body").seen = None;
+        lease.dirty(node, PROPS_LANE);
+    };
+    let ran = |w: &Window, node| {
+        w.phases
+            .body::<Grouped>(node)
+            .expect("a body")
+            .seen
+            .is_some()
+    };
+    props(&mut w, silent);
+    assert!(!w.frame().shown, "Props wrote nothing");
+    assert!(ran(&w, silent));
+    props(&mut w, writes);
+    assert!(w.frame().shown, "Props wrote a row");
+    assert!(ran(&w, writes));
+    assert_eq!(w.delta.rows().len(), 1);
+    assert!(w.delta.segments().is_empty(), "nothing was published");
 }
 
 /// The palette's range: slots past 2^16 are an error and set nothing; an
