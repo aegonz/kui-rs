@@ -216,28 +216,43 @@ fn miss_costs() {
     let wrapping = TextStyle::default()
         .max_lines(2)
         .overflow(TextOverflow::Ellipsis);
-    // Name, style, width, whether the ellipsis cuts, lines laid out.
+    // Name, style, width, whether the ellipsis cuts, lines laid out, and
+    // whether the texts are headlines (52 bytes) rather than quotes (17).
     let kinds = [
-        ("plain, no width", plain, None, false, 1),
-        ("label that fits (400 px)", label, Some(400), false, 1),
+        ("plain, no width", plain, None, false, 1, false),
+        (
+            "label that fits (400 px)",
+            label,
+            Some(400),
+            false,
+            1,
+            false,
+        ),
         (
             "2-line label that fits (80 px)",
             wrapping,
             Some(80),
             false,
             2,
+            false,
         ),
-        ("label cut (60 px)", label, Some(60), true, 1),
+        ("label cut (60 px)", label, Some(60), true, 1, false),
+        ("headline cut (200 px)", label, Some(200), true, 1, true),
     ];
     let mut tick = 0_u32;
-    for (name, style, width, cut, lines) in kinds {
+    for (name, style, width, cut, lines, headline) in kinds {
         let mut fastest = Duration::MAX;
         let mut per_miss = Vec::new();
         for _ in 0..ROUNDS {
             let texts: Vec<String> = (0..MISSES)
                 .map(|_| {
                     tick += 1;
-                    format!("AAPL {}.{:02} +1.3%", 100 + tick / 100, tick % 100)
+                    let price = format!("{}.{:02}", 100 + tick / 100, tick % 100);
+                    if headline {
+                        format!("Apple shares close at {price} after the earnings call")
+                    } else {
+                        format!("AAPL {price} +1.3%")
+                    }
                 })
                 .collect();
             let mut engine = TextEngine::new(&library);
