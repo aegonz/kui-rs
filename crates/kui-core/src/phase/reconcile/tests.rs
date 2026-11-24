@@ -1606,6 +1606,75 @@ fn a_nested_reconcile_sets_data_flags_and_reserve() {
     assert_eq!(reserve(&w), RecordReserve::NONE.glyph_run(9));
 }
 
+/// A root that names the list's children through [`Kids::child_named`],
+/// then nests one child in the last, and keeps each answer.
+#[derive(Default)]
+struct Names {
+    st: Option<StateId<Items>>,
+    /// The outer reconcile's answers, in order.
+    outer: Vec<Named>,
+    /// The nested one's.
+    nested: Vec<Named>,
+}
+
+impl Root for Names {
+    fn attach(&mut self, st: StateId<Items>) {
+        self.st = Some(st);
+    }
+}
+
+impl Body for Names {
+    fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let st = self.st.expect("attached");
+        let items = rd.state(st);
+        rd.local(&items.tick);
+        let list = rd.local(&items.list);
+        let Self { outer, nested, .. } = self;
+        outer.clear();
+        nested.clear();
+        let spec = MountSpec::new(NodeKind::new(0));
+        cx.children(|kids| {
+            let mut newest = None;
+            for &(key, props, does) in list {
+                let named = if does & Does::OTHER != 0 {
+                    kids.child_named(key, spec, props, || Other)
+                } else {
+                    kids.child_named(key, spec, props, || Item::new(st, does))
+                };
+                let (id, named) = named.expect("a mount");
+                newest = Some(id);
+                outer.push(named);
+            }
+            if let Some(newest) = newest {
+                let mut inner = kids.nest(newest);
+                let (_, named) = inner.child_named(0, spec, (), || Other).expect("a mount");
+                nested.push(named);
+            }
+        });
+    }
+}
+
+/// `Kids::child_named`, for a builder whose flags follow its props: a new
+/// key is mounted, equal props keep the child, unequal props rebind it,
+/// and another body type mounts a new one; a nested reconcile answers for
+/// its own children.
+#[test]
+fn named_says_how_each_child_was_named() {
+    use Named::{Kept, Mounted, Rebound};
+    let mut w = Window::rooted(Names::default(), entries(&[1, 2]));
+    let names = |w: &Window| {
+        let names = w.root::<Names>();
+        (names.outer.clone(), names.nested.clone())
+    };
+    assert_eq!(names(&w), (vec![Mounted, Mounted], vec![Mounted]));
+    w.tick();
+    assert_eq!(names(&w), (vec![Kept, Kept], vec![Kept]));
+    w.set_list(vec![(1, 1, 1 << PAINT), (2, 7, 1 << PAINT)]);
+    assert_eq!(names(&w), (vec![Kept, Rebound], vec![Kept]));
+    w.set_list(vec![(1, 1, Does::OTHER), (2, 7, 1 << PAINT)]);
+    assert_eq!(names(&w), (vec![Mounted, Kept], vec![Kept]));
+}
+
 /// The narrower skip: a re-run of a Build that names a subtree nested
 /// compares every node in it, equal or not (and skips each), but a child
 /// whose own Build names its children (5, a component) is skipped whole,
@@ -1661,8 +1730,8 @@ struct Tap {
     st: Option<StateId<Items>>,
     does: u16,
     /// Each event: its kind and the props read as a `u64` ("-" for
-    /// none), marked "u32!" if a `u32` read found any, and a gained
-    /// focus's cause.
+    /// none), marked "u32!" if a `u32` read found any (release builds
+    /// only: a debug one panics on that read), and a gained focus's cause.
     log: Vec<String>,
     /// Each down's context: node, origin, size, stamps and clock sample.
     downs: Vec<(NodeId, Point, Size, Stamp, Instant)>,
@@ -1673,6 +1742,8 @@ struct Tap {
 impl Tap {
     /// It gives the pointer back on a move.
     const RELEASES: u16 = 1 << 9;
+    /// Its handler reads its `u64` props as a `u32`.
+    const WRONG: u16 = 1 << 10;
 }
 
 impl Body for Tap {
@@ -1699,7 +1770,12 @@ impl Body for Tap {
             Event::FocusLost => "lost",
             _ => "other",
         };
-        let wrong = if cx.props::<u32>().is_some() {
+        if self.does & Self::WRONG != 0 {
+            cx.props::<u32>();
+        }
+        // Another type reads `None` in a release build; a debug one stops
+        // (`a_handler_reading_another_props_type_panics`).
+        let wrong = if !cfg!(debug_assertions) && cx.props::<u32>().is_some() {
             " u32!"
         } else {
             ""
@@ -1877,8 +1953,8 @@ fn press(x: f32, y: f32) -> [Input; 2] {
 }
 
 /// A reconcile's child's handler reads the props it is bound to
-/// (`EventCx::props`) in a pointer event, a gesture and a key, and `None`
-/// for another type. The read is untracked: an unequal rebind re-runs no
+/// (`EventCx::props`) in a pointer event, a gesture and a key, and, in a
+/// release build, `None` for another type. The read is untracked: an unequal rebind re-runs no
 /// lane of a child whose lanes read nothing, and its next handler sees
 /// the new props. The control: the other child's Paint reads its props,
 /// and its rebind re-runs that Paint, its handler's reads having left the
@@ -1917,6 +1993,16 @@ fn a_handler_reads_its_props_untracked() {
     for id in ids {
         assert!(!w.tap(id).log.iter().any(|line| line.contains("u32!")));
     }
+}
+
+/// A handler that reads its props as another type stops a debug build, as
+/// `Rd::props` does, rather than reading `None` and never firing.
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "read its props as u32, which they are not")]
+fn a_handler_reading_another_props_type_panics() {
+    let mut w = Window::taps(vec![(0, 7, Tap::WRONG)]);
+    w.send(&press(50.0, 50.0));
 }
 
 /// A reconcile's child's handler sees its own node, origin and size, and

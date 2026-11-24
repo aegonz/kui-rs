@@ -493,8 +493,8 @@ impl<'a> EventCx<'a> {
 
     /// The node's props: what its parent's reconcile bound it to
     /// ([`super::Kids::child`]), or `None` when a reconcile did not make
-    /// the node or its props are not a `P`. The read is untracked, since
-    /// input runs in no lane: a rebind re-runs nothing for it.
+    /// the node. The read is untracked, since input runs in no lane: a
+    /// rebind re-runs nothing for it.
     ///
     /// They are the props of the last Build. A dispatch delivers its whole
     /// batch of inputs with no Build between them, so a later input in the
@@ -506,8 +506,22 @@ impl<'a> EventCx<'a> {
     /// The reference has the context's lifetime, not this call's, so a
     /// handler can read its props and then write through
     /// [`Self::update`].
+    ///
+    /// # Panics
+    ///
+    /// In a debug build, when the node has props and they are not a `P`
+    /// (a release build returns `None`), as [`super::Rd::props`] panics:
+    /// a handler that names the wrong type would otherwise never fire.
     pub fn props<P: 'static>(&self) -> Option<&'a P> {
-        self.props?.downcast_ref()
+        let props = self.props?;
+        let typed = props.downcast_ref();
+        debug_assert!(
+            typed.is_some(),
+            "the handler of {:?} read its props as {}, which they are not",
+            self.node,
+            std::any::type_name::<P>()
+        );
+        typed
     }
 
     /// Run `handler` with this context and `props`, a reconcile's child's
