@@ -1,0 +1,1148 @@
+//! The window's text view (macOS): a KUI-owned view over winit's view that
+//! routes keys through AppKit's text system while the focus takes text.
+//!
+//! winit 0.30's own text client is stubs, and turning its IME on would
+//! make it report keys twice once KUI read the text system's output, so
+//! KUI keeps winit's IME off and puts its own view on top (F-213 §1).
+//!
+//! **The view.** [`TextView`] is a subview of winit's view, of its size and
+//! resizing with it. It draws nothing (`wantsUpdateLayer` with an empty
+//! `updateLayer`), and is installed before the window's Metal layer is
+//! added, so that layer stays the last sublayer of winit's view's layer
+//! ([`TextView::layers_in_order`] checks). It answers as winit's view
+//! does: it accepts first responder and the first mouse, is flipped, wants
+//! Ctrl-Tab's key-down (`_wantsKeyDownForEvent:`) and has no touch bar.
+//! It is not an accessibility element: hit tests and the focused element
+//! are winit's view's.
+//!
+//! **Pointer events** hit this view, which covers winit's, so it forwards
+//! each one to winit's view: the button downs, ups and drags, moves (AppKit
+//! sends them to the first responder), the wheel, magnify, smart magnify,
+//! rotate and pressure. Entered, exited and the cursor rect go to winit's
+//! view directly, as the owner of its tracking area and cursor rect.
+//! While text is marked, a mouse down goes to the input context first: a
+//! press it takes (a click on a clause) is consumed with its drags and its
+//! release.
+//!
+//! **First responder.** The view takes it at install, so a click never
+//! moves it. winit still gives it to its own view (its initial first
+//! responder, and after every style-mask change, a full-screen exit by the
+//! green button among them), and a style-mask change can leave it with the
+//! window. The view takes it back on the next main-loop turn, never inside
+//! the change, whenever it finds winit's view or the window holding it:
+//! - after its own `resignFirstResponder`, which AppKit sends whenever
+//!   `makeFirstResponder:` moves first responder off it, to winit's view,
+//!   to another view, or to nil (the window);
+//! - after it moves to a window (`viewDidMoveToWindow`), which a frame
+//!   view rebuild that re-parents the content view causes;
+//! - when the window becomes key ([`TextView::focus_changed`]).
+//!
+//! That covers what key-value observing the window's `firstResponder`
+//! would. The one change only that observer would see is first responder
+//! moving to winit's view from a third responder that took it from this
+//! view first; no KUI window has a third responder, and the next key
+//! focus takes it back.
+//!
+//! **A key-down.**
+//! 1. The window's owed host calls are made first ([`TextHost::make_calls`],
+//!    one atomic load when none is owed), so the view routes by the latest
+//!    [`ImeMode`].
+//! 2. With the mode `Disabled` (no text focus), the key goes to winit's
+//!    `keyDown:` whole, with its text: the path a key takes without the view.
+//! 3. Otherwise the view hands it to the input context (`handleEvent:`),
+//!    which calls back `insertText:`, `setMarkedText:`, `unmarkText` or
+//!    `doCommandBySelector:`. The text callbacks go down the window's
+//!    channel at once as [`TextInputEvent`]s. `doCommandBySelector:` only
+//!    records the selector, and its command if it maps one
+//!    ([`selector_command`]); it never sends the action itself, so
+//!    `insertTab:` or `cancelOperation:` cannot reach winit's view and
+//!    report the key twice.
+//! 4. Then ([`KeyRun::route`]): a key that raised a selector goes to winit's
+//!    `keyDown:` with a [`KeyNote`]: the translator drops its text and gives
+//!    it the mapped commands. A key the context did not take and that raised
+//!    nothing goes whole. Any other key stops here: the text system used it
+//!    (typed text, a composition, a candidate window's arrows, a
+//!    press-and-hold repeat).
+//!
+//! **Key-ups and modifiers.** A key the view stopped has its key-up dropped
+//! too; a later forwarded press of it forwards its key-up again. The set of
+//! stopped keys is cleared when the window resigns key and when the mode
+//! goes `Disabled`, so a key held across either keeps its release.
+//! `flagsChanged:` always goes to winit.
+//!
+//! **Cmd-period** (`cancelOperation:`, which AppKit sends to the first
+//! responder) cancels a composition: the view discards the marked text,
+//! sends an empty composition (discarding calls nothing back), and drops
+//! the key's key-up. With no composition it goes to winit, which reports
+//! the key.
+//!
+//! **The input context** is the view's one `NSTextInputContext`, answered
+//! from `inputContext` only while the mode is `Text`, so the Character
+//! Viewer and dictation do not target a chart or a button. The view
+//! activates it when the mode turns on in a key window, and when the mode
+//! goes `Disabled` it discards any marked text and deactivates it.
+//!
+//! **Answers.** Until the UI thread publishes the field's text, the view
+//! answers AppKit's queries as winit does: the marked range from the
+//! marked text it last saw, no selected range, no substring, no character
+//! index, and the view's top-left corner for every character's rect.
+//!
+//! **Stamps.** A text input raised inside the view's own `keyDown:` gets
+//! the key's OS time; one raised outside (the Character Viewer,
+//! dictation, Cmd-period) its receipt ([`TextHost::send`]).
+//!
+//! **Costs**, on the main thread, none on the frame path:
+//! - per pointer event: the forward, one message send, and a weak load of
+//!   winit's view;
+//! - per key with no text focus: one atomic load (the host calls), the mode
+//!   check and the forward;
+//! - per key with text focus: one `handleEvent:` (a round trip to the input
+//!   method's process with an input method on), and per text callback one
+//!   channel send; a forwarded key adds one note.
+//!
+//! **Invariant.** The view holds no borrow across a call into AppKit or
+//! winit: its state is in `Cell`s, the key notes and the host's clock are
+//! borrowed only inside their own calls, and a forward can re-enter the
+//! host's handler.
+
+use std::cell::{Cell, OnceCell};
+
+use objc2_06::rc::{Retained, Weak};
+use objc2_06::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
+use objc2_06::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2_app_kit_03::{
+    NSAutoresizingMaskOptions, NSEvent, NSResponder, NSTextInputClient, NSTextInputContext, NSView,
+};
+use objc2_foundation_03::{
+    NSArray, NSAttributedString, NSAttributedStringKey, NSNotFound, NSPoint, NSRange, NSRect,
+    NSSize, NSString, NSUInteger,
+};
+
+use kui_types::{EditDirection, EditUnit, TextCommand, Utf16Range};
+
+use crate::app::host_calls::ImeMode;
+use crate::input::{KeyNote, KeyNotes, KeyText, TextInputEvent};
+
+/// An installed text view, held by the app that owns its window.
+pub type TextViewRef = Retained<TextView>;
+
+/// What the text view needs from the app that owns its window. Main thread
+/// only.
+pub trait TextHost {
+    /// Make the window's owed host calls, the view's mode among them, as
+    /// the host does at each turn.
+    fn make_calls(&self, view: &TextView);
+    /// Send `input` down the window's channel: stamped with the key's OS
+    /// time when it was raised inside the view's own `keyDown:`
+    /// (`in_key`), else with its receipt.
+    fn send(&self, input: TextInputEvent, in_key: bool);
+}
+
+/// The editing command AppKit's action `selector` stands for.
+///
+/// The table holds the standard key-binding actions of `NSResponder.h`
+/// that edit one line or paragraph. An action with no command here
+/// (`insertNewline:`, `insertTab:`, `cancelOperation:`, `moveUp:`, `noop:`,
+/// the page and scroll moves, the case changes, transposes and yanks, and
+/// `deleteBackwardByDecomposingPreviousCharacter:`) gives none: its key
+/// goes on with no text, and a widget reads the key itself.
+///
+/// A single-line field takes the document as its line, so Home and End
+/// (`scrollToBeginningOfDocument:`, `scrollToEndOfDocument:`) move to its
+/// ends, as `kui_core::input::text_command`'s table does.
+pub fn selector_command(selector: &[u8]) -> Option<TextCommand> {
+    use EditDirection::{Backward, Forward, Left, Right};
+    use EditUnit::{Document, Grapheme, Line, Paragraph, Word};
+    let moves = |dir, unit, extend| Some(TextCommand::Move { dir, unit, extend });
+    let deletes = |dir, unit| Some(TextCommand::Delete { dir, unit });
+    let (action, extend) = match selector.strip_suffix(b"AndModifySelection:") {
+        Some(action) => (action, true),
+        None => (selector.strip_suffix(b":")?, false),
+    };
+    match action {
+        b"moveLeft" => moves(Left, Grapheme, extend),
+        b"moveRight" => moves(Right, Grapheme, extend),
+        b"moveBackward" => moves(Backward, Grapheme, extend),
+        b"moveForward" => moves(Forward, Grapheme, extend),
+        b"moveWordLeft" => moves(Left, Word, extend),
+        b"moveWordRight" => moves(Right, Word, extend),
+        b"moveWordBackward" => moves(Backward, Word, extend),
+        b"moveWordForward" => moves(Forward, Word, extend),
+        b"moveToLeftEndOfLine" => moves(Left, Line, extend),
+        b"moveToRightEndOfLine" => moves(Right, Line, extend),
+        b"moveToBeginningOfLine" => moves(Backward, Line, extend),
+        b"moveToEndOfLine" => moves(Forward, Line, extend),
+        b"moveToBeginningOfParagraph" => moves(Backward, Paragraph, extend),
+        b"moveToEndOfParagraph" => moves(Forward, Paragraph, extend),
+        b"moveParagraphBackward" if extend => moves(Backward, Paragraph, true),
+        b"moveParagraphForward" if extend => moves(Forward, Paragraph, true),
+        b"moveToBeginningOfDocument" => moves(Backward, Document, extend),
+        b"moveToEndOfDocument" => moves(Forward, Document, extend),
+        b"scrollToBeginningOfDocument" if !extend => moves(Backward, Document, false),
+        b"scrollToEndOfDocument" if !extend => moves(Forward, Document, false),
+        _ if extend => None,
+        b"deleteBackward" => deletes(Backward, Grapheme),
+        b"deleteForward" => deletes(Forward, Grapheme),
+        b"deleteWordBackward" => deletes(Backward, Word),
+        b"deleteWordForward" => deletes(Forward, Word),
+        b"deleteToBeginningOfLine" => deletes(Backward, Line),
+        b"deleteToEndOfLine" => deletes(Forward, Line),
+        b"deleteToBeginningOfParagraph" => deletes(Backward, Paragraph),
+        b"deleteToEndOfParagraph" => deletes(Forward, Paragraph),
+        b"selectAll" => Some(TextCommand::SelectAll),
+        _ => None,
+    }
+}
+
+/// What the text system did with one key-down while the view handed it
+/// over: the callbacks it made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyRun {
+    /// A text callback ran: an insert, a composition, an unmark.
+    texts: bool,
+    /// A selector was recorded, mapped or not.
+    selected: bool,
+    /// The key's note: its mapped commands, in order.
+    note: KeyNote,
+}
+
+/// Where a key-down goes after the text system had it ([`KeyRun::route`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// To winit with this note: no text, these commands.
+    Noted(KeyNote),
+    /// To winit whole, with its text.
+    Whole,
+    /// Nowhere: the text system used it.
+    Stop,
+}
+
+impl KeyRun {
+    /// The run for key `code`, before any callback.
+    pub const fn new(code: u16) -> Self {
+        Self {
+            texts: false,
+            selected: false,
+            note: KeyNote::new(code as u32),
+        }
+    }
+
+    /// A text callback ran.
+    pub const fn text(&mut self) {
+        self.texts = true;
+    }
+
+    /// A selector was recorded, with the command it maps to; false when the
+    /// note was full and the command was not kept.
+    pub fn selector(&mut self, command: Option<TextCommand>) -> bool {
+        self.selected = true;
+        command.is_none_or(|command| self.note.push(command))
+    }
+
+    /// Where the key goes: on with its note when it raised a selector,
+    /// whole when the context did not take it and nothing was called back,
+    /// and nowhere otherwise.
+    pub const fn route(self, taken: bool) -> Route {
+        if self.selected {
+            Route::Noted(self.note)
+        } else if !taken && !self.texts {
+            Route::Whole
+        } else {
+            Route::Stop
+        }
+    }
+}
+
+/// A set of virtual key codes (the 128 a Mac keyboard has; a code past
+/// them is never held).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeySet(u128);
+
+impl KeySet {
+    /// Add `code`.
+    pub const fn insert(&mut self, code: u16) {
+        if code < 128 {
+            self.0 |= 1 << code;
+        }
+    }
+
+    /// Remove `code`; whether it was held.
+    pub const fn remove(&mut self, code: u16) -> bool {
+        if code >= 128 {
+            return false;
+        }
+        let held = self.0 & (1 << code) != 0;
+        self.0 &= !(1 << code);
+        held
+    }
+}
+
+/// The text view's state: `Cell`s only, so no borrow can be held across a
+/// call into AppKit or winit (module doc).
+#[doc(hidden)]
+pub struct TextViewIvars {
+    /// winit's view, under this one.
+    winit: Weak<NSView>,
+    /// The one input context, made at install.
+    context: OnceCell<Retained<NSTextInputContext>>,
+    /// The app's side, set at install.
+    host: OnceCell<Box<dyn TextHost>>,
+    /// The translator's notes.
+    notes: KeyNotes,
+    /// The mode the host last set.
+    mode: Cell<ImeMode>,
+    /// The marked text's length in UTF-16 units, as AppKit last set it; 0
+    /// with none.
+    marked: Cell<usize>,
+    /// The key-down the text system has now, while it has it.
+    run: Cell<Option<KeyRun>>,
+    /// The keys whose key-ups are dropped.
+    stopped: Cell<KeySet>,
+    /// The mouse buttons whose press the input context took, by number.
+    taken: Cell<u32>,
+    /// A take-back of first responder is scheduled.
+    reclaiming: Cell<bool>,
+    /// An accessibility query is being forwarded (guards re-entry).
+    asking: Cell<bool>,
+}
+
+/// Forward `$event` to winit's view's `$sel`.
+macro_rules! forward {
+    ($view:expr, $sel:ident : $event:expr) => {
+        if let Some(winit) = $view.ivars().winit.load() {
+            // SAFETY: winit's view implements this responder method, which
+            // takes one object and returns nothing.
+            let () = unsafe { msg_send![&*winit, $sel: $event] };
+        }
+    };
+}
+
+/// A mouse down: offered to the input context first while text is marked.
+macro_rules! mouse_down {
+    ($view:expr, $sel:ident : $event:expr) => {
+        if !$view.context_took($event) {
+            forward!($view, $sel: $event);
+        }
+    };
+}
+
+/// A drag or a release: dropped when the context took its press.
+macro_rules! mouse_after {
+    ($view:expr, $sel:ident : $event:expr, $up:expr) => {
+        if !$view.taken_press($event, $up) {
+            forward!($view, $sel: $event);
+        }
+    };
+}
+
+define_class!(
+    /// The window's text view (module doc).
+    //
+    // SAFETY:
+    // - NSView has no subclassing requirement this breaks: the overrides
+    //   call super where they keep its behaviour (`resignFirstResponder`,
+    //   `viewDidMoveToWindow`) and answer the rest themselves.
+    // - The NSTextInputClient methods have the protocol's signatures.
+    #[unsafe(super(NSView, NSResponder, objc2_foundation_03::NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "KuiTextView"]
+    #[ivars = TextViewIvars]
+    pub struct TextView;
+
+    impl TextView {
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_first_responder(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, event: Option<&NSEvent>) -> bool {
+            self.ivars().winit.load().is_none_or(|winit| {
+                // SAFETY: NSView's method, with its signature.
+                unsafe { msg_send![&*winit, acceptsFirstMouse: event] }
+            })
+        }
+
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(wantsUpdateLayer))]
+        fn wants_update_layer(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(updateLayer))]
+        fn update_layer(&self) {}
+
+        #[unsafe(method(_wantsKeyDownForEvent:))]
+        fn wants_key_down_for_event(&self, _event: &NSEvent) -> bool {
+            true
+        }
+
+        #[unsafe(method_id(touchBar))]
+        fn touch_bar(&self) -> Option<Retained<AnyObject>> {
+            None
+        }
+
+        #[unsafe(method(isAccessibilityElement))]
+        fn is_accessibility_element(&self) -> bool {
+            false
+        }
+
+        #[unsafe(method_id(accessibilityHitTest:))]
+        fn accessibility_hit_test(&self, point: NSPoint) -> Option<Retained<AnyObject>> {
+            self.ask_winit(|winit| {
+                // SAFETY: NSAccessibility's method, with its signature.
+                unsafe { msg_send![winit, accessibilityHitTest: point] }
+            })
+        }
+
+        #[unsafe(method_id(accessibilityFocusedUIElement))]
+        fn accessibility_focused_ui_element(&self) -> Option<Retained<AnyObject>> {
+            self.ask_winit(|winit| {
+                // SAFETY: NSAccessibility's method, with its signature.
+                unsafe { msg_send![winit, accessibilityFocusedUIElement] }
+            })
+        }
+
+        #[unsafe(method_id(inputContext))]
+        fn input_context(&self) -> Option<Retained<NSTextInputContext>> {
+            self.text_context().cloned()
+        }
+
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first_responder(&self) -> bool {
+            // SAFETY: NSResponder's method, with its signature.
+            let resigned: bool = unsafe { msg_send![super(self), resignFirstResponder] };
+            if resigned {
+                self.reclaim_later();
+            }
+            resigned
+        }
+
+        #[unsafe(method(viewDidMoveToWindow))]
+        fn view_did_move_to_window(&self) {
+            // SAFETY: NSView's method, with its signature.
+            let () = unsafe { msg_send![super(self), viewDidMoveToWindow] };
+            self.reclaim_later();
+        }
+
+        #[unsafe(method(kuiTakeFirstResponder:))]
+        fn take_first_responder(&self, _sender: Option<&AnyObject>) {
+            self.ivars().reclaiming.set(false);
+            self.reclaim();
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            if let Some(host) = self.ivars().host.get() {
+                host.make_calls(self);
+            }
+            let code = event.keyCode();
+            let Some(context) = self.text_context().cloned() else {
+                self.forward_key_down(code, event);
+                return;
+            };
+            self.ivars().run.set(Some(KeyRun::new(code)));
+            let taken = context.handleEvent(event);
+            let run = self.ivars().run.take().unwrap_or(KeyRun::new(code));
+            match run.route(taken) {
+                Route::Noted(note) => {
+                    self.ivars().notes.push(note);
+                    self.forward_key_down(code, event);
+                }
+                Route::Whole => self.forward_key_down(code, event),
+                Route::Stop => self.stop(code),
+            }
+        }
+
+        #[unsafe(method(keyUp:))]
+        fn key_up(&self, event: &NSEvent) {
+            let mut stopped = self.ivars().stopped.get();
+            if stopped.remove(event.keyCode()) {
+                self.ivars().stopped.set(stopped);
+            } else {
+                forward!(self, keyUp: event);
+            }
+        }
+
+        #[unsafe(method(flagsChanged:))]
+        fn flags_changed(&self, event: &NSEvent) {
+            forward!(self, flagsChanged: event);
+        }
+
+        #[unsafe(method(cancelOperation:))]
+        fn cancel_operation(&self, sender: Option<&AnyObject>) {
+            match self.text_context() {
+                Some(context) if self.ivars().marked.get() > 0 => {
+                    context.discardMarkedText();
+                    self.ivars().marked.set(0);
+                    self.send(
+                        TextInputEvent::Mark {
+                            text: KeyText::default(),
+                            selected: Utf16Range::new(0, 0),
+                        },
+                        false,
+                    );
+                    let mtm = MainThreadMarker::from(self);
+                    let app = objc2_app_kit_03::NSApplication::sharedApplication(mtm);
+                    if let Some(event) = app.currentEvent() {
+                        self.stop(event.keyCode());
+                    }
+                }
+                _ => forward!(self, cancelOperation: sender),
+            }
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            mouse_down!(self, mouseDown: event);
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, event: &NSEvent) {
+            mouse_after!(self, mouseUp: event, true);
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            mouse_after!(self, mouseDragged: event, false);
+        }
+
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, event: &NSEvent) {
+            mouse_down!(self, rightMouseDown: event);
+        }
+
+        #[unsafe(method(rightMouseUp:))]
+        fn right_mouse_up(&self, event: &NSEvent) {
+            mouse_after!(self, rightMouseUp: event, true);
+        }
+
+        #[unsafe(method(rightMouseDragged:))]
+        fn right_mouse_dragged(&self, event: &NSEvent) {
+            mouse_after!(self, rightMouseDragged: event, false);
+        }
+
+        #[unsafe(method(otherMouseDown:))]
+        fn other_mouse_down(&self, event: &NSEvent) {
+            mouse_down!(self, otherMouseDown: event);
+        }
+
+        #[unsafe(method(otherMouseUp:))]
+        fn other_mouse_up(&self, event: &NSEvent) {
+            mouse_after!(self, otherMouseUp: event, true);
+        }
+
+        #[unsafe(method(otherMouseDragged:))]
+        fn other_mouse_dragged(&self, event: &NSEvent) {
+            mouse_after!(self, otherMouseDragged: event, false);
+        }
+
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, event: &NSEvent) {
+            forward!(self, mouseMoved: event);
+        }
+
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, event: &NSEvent) {
+            forward!(self, scrollWheel: event);
+        }
+
+        #[unsafe(method(magnifyWithEvent:))]
+        fn magnify_with_event(&self, event: &NSEvent) {
+            forward!(self, magnifyWithEvent: event);
+        }
+
+        #[unsafe(method(smartMagnifyWithEvent:))]
+        fn smart_magnify_with_event(&self, event: &NSEvent) {
+            forward!(self, smartMagnifyWithEvent: event);
+        }
+
+        #[unsafe(method(rotateWithEvent:))]
+        fn rotate_with_event(&self, event: &NSEvent) {
+            forward!(self, rotateWithEvent: event);
+        }
+
+        #[unsafe(method(pressureChangeWithEvent:))]
+        fn pressure_change_with_event(&self, event: &NSEvent) {
+            forward!(self, pressureChangeWithEvent: event);
+        }
+    }
+
+    unsafe impl NSObjectProtocol for TextView {}
+
+    unsafe impl NSTextInputClient for TextView {
+        #[unsafe(method(insertText:replacementRange:))]
+        fn insert_text(&self, string: &AnyObject, _replacement: NSRange) {
+            let (text, _) = string_of(string);
+            self.ivars().marked.set(0);
+            self.text_callback(TextInputEvent::Insert(text));
+        }
+
+        #[unsafe(method(doCommandBySelector:))]
+        fn do_command_by_selector(&self, selector: Sel) {
+            let command = selector_command(selector.name().to_bytes());
+            match self.ivars().run.get() {
+                Some(mut run) => {
+                    if !run.selector(command) {
+                        tracing::debug!(?selector, "a key's fourth command is dropped");
+                    }
+                    self.ivars().run.set(Some(run));
+                }
+                None => {
+                    if let Some(command) = command {
+                        self.send(TextInputEvent::Command(command), false);
+                    }
+                }
+            }
+        }
+
+        #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
+        fn set_marked_text(&self, string: &AnyObject, selected: NSRange, _replacement: NSRange) {
+            let (text, len) = string_of(string);
+            self.ivars().marked.set(len);
+            self.text_callback(TextInputEvent::Mark {
+                text,
+                selected: utf16_range(selected),
+            });
+        }
+
+        #[unsafe(method(unmarkText))]
+        fn unmark_text(&self) {
+            self.ivars().marked.set(0);
+            self.text_callback(TextInputEvent::Unmark);
+        }
+
+        #[unsafe(method(selectedRange))]
+        fn selected_range(&self) -> NSRange {
+            NSRange::new(not_found(), 0)
+        }
+
+        #[unsafe(method(markedRange))]
+        fn marked_range(&self) -> NSRange {
+            match self.ivars().marked.get() {
+                0 => NSRange::new(not_found(), 0),
+                len => NSRange::new(0, len),
+            }
+        }
+
+        #[unsafe(method(hasMarkedText))]
+        fn has_marked_text(&self) -> bool {
+            self.ivars().marked.get() > 0
+        }
+
+        #[unsafe(method_id(attributedSubstringForProposedRange:actualRange:))]
+        fn attributed_substring(
+            &self,
+            _range: NSRange,
+            _actual: *mut NSRange,
+        ) -> Option<Retained<NSAttributedString>> {
+            None
+        }
+
+        #[unsafe(method_id(validAttributesForMarkedText))]
+        fn valid_attributes_for_marked_text(&self) -> Retained<NSArray<NSAttributedStringKey>> {
+            NSArray::new()
+        }
+
+        #[unsafe(method(firstRectForCharacterRange:actualRange:))]
+        fn first_rect_for_character_range(&self, _range: NSRange, _actual: *mut NSRange) -> NSRect {
+            let corner = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0));
+            self.window().map_or(corner, |window| {
+                window.convertRectToScreen(self.convertRect_toView(corner, None))
+            })
+        }
+
+        #[unsafe(method(characterIndexForPoint:))]
+        fn character_index_for_point(&self, _point: NSPoint) -> NSUInteger {
+            not_found()
+        }
+    }
+);
+
+impl TextView {
+    /// Install a text view over `window`'s view, of its size and resizing
+    /// with it, and make it first responder (module doc). Install it before
+    /// the window's surface, whose Metal layer must stay on top. None when
+    /// the window is not an AppKit window or this is not the main thread.
+    pub fn install(
+        window: &winit::window::Window,
+        notes: KeyNotes,
+        host: Box<dyn TextHost>,
+    ) -> Option<TextViewRef> {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let mtm = MainThreadMarker::new()?;
+        let handle = window.window_handle().ok()?;
+        let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+            return None;
+        };
+        // SAFETY: the borrowed handle keeps `ns_view` a live NSView for this
+        // call.
+        let winit: &NSView = unsafe { appkit.ns_view.cast().as_ref() };
+        let this = Self::alloc(mtm).set_ivars(TextViewIvars {
+            winit: Weak::new(winit),
+            context: OnceCell::new(),
+            host: OnceCell::new(),
+            notes,
+            mode: Cell::new(ImeMode::Disabled),
+            marked: Cell::new(0),
+            run: Cell::new(None),
+            stopped: Cell::new(KeySet::default()),
+            taken: Cell::new(0),
+            reclaiming: Cell::new(false),
+            asking: Cell::new(false),
+        });
+        // SAFETY: NSView's initializer on a fresh allocation.
+        let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: winit.bounds()] };
+        this.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        let context = NSTextInputContext::initWithClient(
+            NSTextInputContext::alloc(mtm),
+            ProtocolObject::from_ref(&*this),
+        );
+        let _ = this.ivars().context.set(context);
+        let _ = this.ivars().host.set(host);
+        winit.addSubview(&this);
+        this.reclaim();
+        Some(this)
+    }
+
+    /// Route keys by `mode` ([`ImeMode`], module doc).
+    pub fn set_mode(&self, mode: ImeMode) {
+        let was = self.ivars().mode.replace(mode);
+        let Some(context) = self.ivars().context.get() else {
+            return;
+        };
+        if was == mode {
+            return;
+        }
+        if mode == ImeMode::Disabled {
+            self.ivars().stopped.set(KeySet::default());
+            if self.ivars().marked.replace(0) > 0 {
+                context.discardMarkedText();
+            }
+            context.deactivate();
+        } else if was == ImeMode::Disabled
+            && self.window().is_some_and(|window| window.isKeyWindow())
+        {
+            context.activate();
+        }
+    }
+
+    /// The mode the host last set.
+    pub fn mode(&self) -> ImeMode {
+        self.ivars().mode.get()
+    }
+
+    /// The window became key, or resigned key: a key or a press held
+    /// across a resign keeps its release, and a key window takes first
+    /// responder back if winit's view or the window holds it.
+    pub fn focus_changed(&self, focused: bool) {
+        if focused {
+            self.reclaim();
+        } else {
+            self.ivars().stopped.set(KeySet::default());
+            self.ivars().taken.set(0);
+        }
+    }
+
+    /// Whether the window's Metal layer is the last sublayer of winit's
+    /// view's layer, above this view's (module doc). Check it once the
+    /// surface is made.
+    pub fn layers_in_order(&self) -> bool {
+        let Some(root) = self.ivars().winit.load().and_then(|winit| winit.layer()) else {
+            return false;
+        };
+        crate::graphics::metal_layer::window_layer_on_top(&root)
+    }
+
+    /// The input context, while the mode is not `Disabled`.
+    fn text_context(&self) -> Option<&Retained<NSTextInputContext>> {
+        (self.ivars().mode.get() != ImeMode::Disabled)
+            .then(|| self.ivars().context.get())
+            .flatten()
+    }
+
+    /// Forward a key-down to winit, which reports it: its key-up goes too.
+    fn forward_key_down(&self, code: u16, event: &NSEvent) {
+        let mut stopped = self.ivars().stopped.get();
+        stopped.remove(code);
+        self.ivars().stopped.set(stopped);
+        forward!(self, keyDown: event);
+    }
+
+    /// Drop key `code`'s key-up.
+    fn stop(&self, code: u16) {
+        let mut stopped = self.ivars().stopped.get();
+        stopped.insert(code);
+        self.ivars().stopped.set(stopped);
+    }
+
+    /// A text callback: recorded on the key-down that raised it, if any,
+    /// and sent.
+    fn text_callback(&self, input: TextInputEvent) {
+        let run = self.ivars().run.get();
+        if let Some(mut run) = run {
+            run.text();
+            self.ivars().run.set(Some(run));
+        }
+        self.send(input, run.is_some());
+    }
+
+    /// Send `input`, unless the mode is `Disabled`: AppKit has no input
+    /// context to raise it from then, so it is a stray.
+    fn send(&self, input: TextInputEvent, in_key: bool) {
+        if self.ivars().mode.get() == ImeMode::Disabled {
+            tracing::debug!(?input, "a text input with the text system off is dropped");
+            return;
+        }
+        if let Some(host) = self.ivars().host.get() {
+            host.send(input, in_key);
+        }
+    }
+
+    /// While text is marked, offer a mouse down to the input context; true
+    /// when it took the press, whose drags and release are then dropped.
+    fn context_took(&self, event: &NSEvent) -> bool {
+        if self.ivars().marked.get() == 0 {
+            return false;
+        }
+        let Some(context) = self.text_context().cloned() else {
+            return false;
+        };
+        let took = context.handleEvent(event);
+        if took {
+            let bit = button_bit(event.buttonNumber());
+            self.ivars().taken.set(self.ivars().taken.get() | bit);
+        }
+        took
+    }
+
+    /// Whether `event`, a drag or (`up`) a release, belongs to a press the
+    /// input context took; a release ends it.
+    fn taken_press(&self, event: &NSEvent, up: bool) -> bool {
+        let bit = button_bit(event.buttonNumber());
+        let taken = self.ivars().taken.get();
+        if taken & bit == 0 {
+            return false;
+        }
+        if up {
+            self.ivars().taken.set(taken & !bit);
+        }
+        true
+    }
+
+    /// Forward an accessibility query to winit's view. Asked again inside
+    /// it (winit's view asking its subviews, this one among them), the
+    /// answer is winit's view.
+    fn ask_winit(
+        &self,
+        ask: impl FnOnce(&NSView) -> Option<Retained<AnyObject>>,
+    ) -> Option<Retained<AnyObject>> {
+        let winit = self.ivars().winit.load()?;
+        if self.ivars().asking.replace(true) {
+            return Some(Retained::into_super(Retained::into_super(
+                Retained::into_super(winit),
+            )));
+        }
+        let answer = ask(&winit);
+        self.ivars().asking.set(false);
+        answer
+    }
+
+    /// Take first responder on the next main-loop turn, once.
+    fn reclaim_later(&self) {
+        if self.ivars().reclaiming.replace(true) {
+            return;
+        }
+        // SAFETY: NSObject's method from NSRunLoop.h, with its signature;
+        // the selector is this class's own, which takes one object.
+        let () = unsafe {
+            msg_send![
+                self,
+                performSelector: sel!(kuiTakeFirstResponder:),
+                withObject: None::<&AnyObject>,
+                afterDelay: 0.0_f64,
+            ]
+        };
+    }
+
+    /// Take first responder now if winit's view or the window holds it.
+    fn reclaim(&self) {
+        let Some(window) = self.window() else {
+            return;
+        };
+        let address = |object: &AnyObject| std::ptr::from_ref(object);
+        let holder = window.firstResponder();
+        let holder = holder.as_deref().map(|holder| address(holder.as_ref()));
+        let winit = self.ivars().winit.load();
+        let winit = winit.as_deref().map(|view| address(view.as_ref()));
+        let lost = holder
+            .is_none_or(|holder| Some(holder) == winit || holder == address((*window).as_ref()));
+        if lost {
+            tracing::debug!("the text view takes first responder back");
+            window.makeFirstResponder(Some(self.as_ref()));
+        }
+    }
+}
+
+/// A button number's bit, for the first 32 buttons; 0 past them, which
+/// the input context never takes.
+const fn button_bit(number: isize) -> u32 {
+    if 0 <= number && number < 32 {
+        1 << number
+    } else {
+        0
+    }
+}
+
+/// NSNotFound, as an index.
+#[allow(
+    clippy::cast_sign_loss,
+    reason = "NSNotFound is NSIntegerMax, which an NSUInteger holds"
+)]
+const fn not_found() -> NSUInteger {
+    NSNotFound as NSUInteger
+}
+
+/// An NSRange as a UTF-16 range, saturated at `u32::MAX` (an NSNotFound
+/// location then lies past any text, and the buffer clamps it).
+fn utf16_range(range: NSRange) -> Utf16Range {
+    let start = u32::try_from(range.location).unwrap_or(u32::MAX);
+    let end = u32::try_from(range.end()).unwrap_or(u32::MAX);
+    Utf16Range::new(start, end.max(start))
+}
+
+/// The text AppKit gave, an NSString or an NSAttributedString, and its
+/// length in UTF-16 units.
+fn string_of(string: &AnyObject) -> (KeyText, usize) {
+    if let Some(attributed) = string.downcast_ref::<NSAttributedString>() {
+        let string = attributed.string();
+        (KeyText::new(string.to_string()), string.length())
+    } else if let Some(string) = string.downcast_ref::<NSString>() {
+        (KeyText::new(string.to_string()), string.length())
+    } else {
+        (KeyText::default(), 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use EditDirection::{Backward, Forward, Left, Right};
+    use EditUnit::{Document, Grapheme, Line, Paragraph, Word};
+
+    const fn moves(dir: EditDirection, unit: EditUnit, extend: bool) -> TextCommand {
+        TextCommand::Move { dir, unit, extend }
+    }
+
+    const fn deletes(dir: EditDirection, unit: EditUnit) -> TextCommand {
+        TextCommand::Delete { dir, unit }
+    }
+
+    /// Every action the table maps, in both forms where AppKit has both.
+    #[test]
+    fn each_mapped_selector_gives_its_command() {
+        let pairs: [(&str, EditDirection, EditUnit); 14] = [
+            ("moveLeft", Left, Grapheme),
+            ("moveRight", Right, Grapheme),
+            ("moveBackward", Backward, Grapheme),
+            ("moveForward", Forward, Grapheme),
+            ("moveWordLeft", Left, Word),
+            ("moveWordRight", Right, Word),
+            ("moveWordBackward", Backward, Word),
+            ("moveWordForward", Forward, Word),
+            ("moveToLeftEndOfLine", Left, Line),
+            ("moveToRightEndOfLine", Right, Line),
+            ("moveToBeginningOfLine", Backward, Line),
+            ("moveToEndOfLine", Forward, Line),
+            ("moveToBeginningOfParagraph", Backward, Paragraph),
+            ("moveToEndOfParagraph", Forward, Paragraph),
+        ];
+        let documents = [
+            ("moveToBeginningOfDocument", Backward, Document),
+            ("moveToEndOfDocument", Forward, Document),
+        ];
+        for (action, dir, unit) in pairs.into_iter().chain(documents) {
+            let plain = format!("{action}:");
+            let extended = format!("{action}AndModifySelection:");
+            assert_eq!(
+                selector_command(plain.as_bytes()),
+                Some(moves(dir, unit, false)),
+                "{plain}"
+            );
+            assert_eq!(
+                selector_command(extended.as_bytes()),
+                Some(moves(dir, unit, true)),
+                "{extended}"
+            );
+        }
+        let extended_only = [
+            ("moveParagraphBackwardAndModifySelection:", Backward),
+            ("moveParagraphForwardAndModifySelection:", Forward),
+        ];
+        for (selector, dir) in extended_only {
+            assert_eq!(
+                selector_command(selector.as_bytes()),
+                Some(moves(dir, Paragraph, true))
+            );
+        }
+        assert_eq!(
+            selector_command(b"scrollToBeginningOfDocument:"),
+            Some(moves(Backward, Document, false)),
+            "Home"
+        );
+        assert_eq!(
+            selector_command(b"scrollToEndOfDocument:"),
+            Some(moves(Forward, Document, false)),
+            "End"
+        );
+        let removals = [
+            ("deleteBackward:", Backward, Grapheme),
+            ("deleteForward:", Forward, Grapheme),
+            ("deleteWordBackward:", Backward, Word),
+            ("deleteWordForward:", Forward, Word),
+            ("deleteToBeginningOfLine:", Backward, Line),
+            ("deleteToEndOfLine:", Forward, Line),
+            ("deleteToBeginningOfParagraph:", Backward, Paragraph),
+            ("deleteToEndOfParagraph:", Forward, Paragraph),
+        ];
+        for (selector, dir, unit) in removals {
+            assert_eq!(
+                selector_command(selector.as_bytes()),
+                Some(deletes(dir, unit)),
+                "{selector}"
+            );
+        }
+        assert_eq!(
+            selector_command(b"selectAll:"),
+            Some(TextCommand::SelectAll)
+        );
+    }
+
+    /// The actions a widget reads as keys, and forms AppKit does not send,
+    /// map to nothing.
+    #[test]
+    fn other_selectors_map_to_nothing() {
+        for selector in [
+            "insertNewline:",
+            "insertTab:",
+            "insertBacktab:",
+            "cancelOperation:",
+            "moveUp:",
+            "moveDown:",
+            "moveUpAndModifySelection:",
+            "pageUp:",
+            "scrollPageDown:",
+            "noop:",
+            "complete:",
+            "transpose:",
+            "yank:",
+            "capitalizeWord:",
+            "deleteBackwardByDecomposingPreviousCharacter:",
+            "deleteBackwardAndModifySelection:",
+            "selectAllAndModifySelection:",
+            "scrollToBeginningOfDocumentAndModifySelection:",
+            "moveParagraphBackward:",
+            "moveLeft",
+            "",
+        ] {
+            assert_eq!(selector_command(selector.as_bytes()), None, "{selector:?}");
+        }
+    }
+
+    /// A key that raised a selector goes on noted, mapped or not and with
+    /// text or not; one the context left alone goes whole; any other
+    /// stops.
+    #[test]
+    fn a_key_goes_where_its_callbacks_say() {
+        let run = KeyRun::new(36);
+        assert_eq!(run.route(false), Route::Whole, "nothing happened");
+        assert_eq!(run.route(true), Route::Stop, "taken with no callback");
+        let mut typed = run;
+        typed.text();
+        assert_eq!(typed.route(true), Route::Stop, "typed text");
+        assert_eq!(typed.route(false), Route::Stop, "text, though not taken");
+        let mut unmapped = run;
+        assert!(unmapped.selector(None));
+        assert_eq!(
+            unmapped.route(true),
+            Route::Noted(KeyNote::new(36)),
+            "insertNewline:"
+        );
+        let mut mixed = typed;
+        let select_all = Some(TextCommand::SelectAll);
+        assert!(mixed.selector(select_all));
+        let mut note = KeyNote::new(36);
+        assert!(note.push(TextCommand::SelectAll));
+        assert_eq!(
+            mixed.route(true),
+            Route::Noted(note),
+            "a commit then a command"
+        );
+    }
+
+    /// A key's mapped commands stay in order, past an unmapped one, and a
+    /// fourth is refused.
+    #[test]
+    fn a_key_keeps_three_mapped_commands() {
+        let mut run = KeyRun::new(0);
+        let commands = [
+            Some(moves(Left, Word, false)),
+            None,
+            Some(deletes(Backward, Line)),
+            Some(moves(Right, Line, true)),
+        ];
+        for command in commands {
+            assert!(run.selector(command));
+        }
+        assert!(!run.selector(Some(TextCommand::SelectAll)), "a fourth");
+        let Route::Noted(note) = run.route(true) else {
+            panic!("noted");
+        };
+        assert_eq!(
+            note.commands,
+            [
+                Some(moves(Left, Word, false)),
+                Some(deletes(Backward, Line)),
+                Some(moves(Right, Line, true))
+            ]
+        );
+    }
+
+    /// The stopped keys: a code is held until removed, and codes past 127
+    /// are never held.
+    #[test]
+    fn a_stopped_key_is_held_until_its_release() {
+        let mut set = KeySet::default();
+        set.insert(0);
+        set.insert(127);
+        set.insert(128);
+        assert!(set.remove(127));
+        assert!(!set.remove(127), "removed once");
+        assert!(!set.remove(128), "past the codes");
+        assert!(set.remove(0));
+        assert_eq!(set, KeySet::default());
+    }
+
+    /// AppKit's ranges as UTF-16 ranges: NSNotFound saturates, and an end
+    /// is never before its start.
+    #[test]
+    fn appkit_ranges_become_utf16_ranges() {
+        assert_eq!(utf16_range(NSRange::new(1, 2)), Utf16Range::new(1, 3));
+        assert_eq!(
+            utf16_range(NSRange::new(not_found(), 0)),
+            Utf16Range::new(u32::MAX, u32::MAX)
+        );
+        assert_eq!(button_bit(0), 1);
+        assert_eq!(button_bit(31), 1 << 31);
+        assert_eq!(button_bit(32), 0);
+        assert_eq!(button_bit(-1), 0);
+    }
+}

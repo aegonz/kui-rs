@@ -152,6 +152,7 @@ fn key(named: NamedKey, pressed: bool) -> Input {
         repeat: false,
         modifiers: Modifiers::NONE,
         text: InputText::EMPTY,
+        command: None,
         stamp: Stamp::at(Instant::now()),
     }
 }

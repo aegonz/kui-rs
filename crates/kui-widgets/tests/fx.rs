@@ -898,6 +898,7 @@ fn all_anchor_modes_and_keyboard_pointer_fallback() {
             repeat: false,
             modifiers: Modifiers::NONE,
             text: InputText::EMPTY,
+            command: None,
             stamp: Stamp::at(t1),
         }],
     );

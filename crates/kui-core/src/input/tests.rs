@@ -112,6 +112,7 @@ fn a_drain_empties_the_queue_and_keeps_key_text() {
         repeat: false,
         modifiers: Modifiers::SHIFT,
         text,
+        command: None,
         stamp: stamp(),
     });
     pending.push(wheel(1.0, WheelPhase::None));
@@ -123,6 +124,62 @@ fn a_drain_empties_the_queue_and_keeps_key_text() {
     assert_eq!(pending.len(), 0);
     pending.drain(|_, _| panic!("an empty queue hands out nothing"));
     assert_eq!(pending.growths(), 0);
+}
+
+/// Text input keeps its text in the arena, as a key does, and closes the
+/// open span: the move before it goes first.
+#[test]
+fn text_input_keeps_its_text_and_is_a_barrier() {
+    let mut pending = Pending::new();
+    pending.push(mv(1.0));
+    let text = pending.text("é");
+    pending.push(Input::Text {
+        input: TextInput::Insert { text },
+        stamp: stamp(),
+    });
+    pending.push(mv(2.0));
+    let text = pending.text("かな");
+    let selected = Utf16Range::new(1, 2);
+    pending.push(Input::Text {
+        input: TextInput::Mark { text, selected },
+        stamp: stamp(),
+    });
+    for input in [
+        TextInput::Unmark,
+        TextInput::Command(TextCommand::SelectAll),
+    ] {
+        pending.push(Input::Text {
+            input,
+            stamp: stamp(),
+        });
+    }
+    let mut seen = Vec::new();
+    let mut active = Vec::new();
+    pending.drain(|input, text| {
+        let what = match *input {
+            Input::Move { at, .. } => format!("move {}", at.x),
+            Input::Text { input, .. } => format!("{input:?}").chars().take(4).collect(),
+            _ => "other".to_owned(),
+        };
+        seen.push(format!("{what} {text:?}"));
+        active.push(input.is_user_activity());
+    });
+    assert_eq!(
+        seen,
+        [
+            "move 1 \"\"",
+            "Inse \"é\"",
+            "move 2 \"\"",
+            "Mark \"かな\"",
+            "Unma \"\"",
+            "Comm \"\""
+        ]
+    );
+    assert_eq!(
+        active,
+        [true, true, true, true, false, true],
+        "the text system's input is the user's, but for an unmark"
+    );
 }
 
 #[test]

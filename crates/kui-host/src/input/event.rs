@@ -7,7 +7,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use super::{KeyboardEvent, MouseButton, ScrollDelta};
+use super::{KeyboardEvent, MouseButton, ScrollDelta, TextInputEvent};
 
 /// Event timestamp with two monotonic times and a serializable tick counter.
 ///
@@ -226,40 +226,15 @@ pub enum InputEvent {
         timestamp: EventTimestamp,
     },
 
-    /// IME preedit/composition text changed.
-    ///
-    /// `cursor` is the optional byte range reported by the platform inside the
-    /// preedit string. Empty `preedit` clears the active composition.
-    ImeComposition {
-        preedit: String,
-        cursor: Option<(usize, usize)>,
+    /// The host's text system produced text, a composition, or an
+    /// editing command for the focused text input (macOS: the text view).
+    Text {
+        /// What it produced.
+        input: TextInputEvent,
+        /// Event timestamp: the key's OS time when a key raised it, else
+        /// its receipt.
         timestamp: EventTimestamp,
     },
-
-    /// IME committed text.
-    ///
-    /// Text controls should insert this into their editable value and clear any
-    /// active composition.
-    ImeCommit {
-        text: String,
-        timestamp: EventTimestamp,
-    },
-
-    /// IME composition is now available for the focused control.
-    ///
-    /// Most controls don't need to react — the platform fires this when the
-    /// IME becomes ready to compose for the focused window. Composition then
-    /// arrives via [`InputEvent::ImeComposition`] /
-    /// [`InputEvent::ImeCommit`].
-    ImeEnabled { timestamp: EventTimestamp },
-
-    /// IME composition was disabled or torn down (input method change,
-    /// window blur, language switch).
-    ///
-    /// Text controls must clear any pending preedit state — the OS will not
-    /// send a follow-up composition or commit, so a stale preedit overlay
-    /// would otherwise persist indefinitely.
-    ImeDisabled { timestamp: EventTimestamp },
 
     /// OS window gained focus.
     WindowFocusGained { timestamp: EventTimestamp },
@@ -311,10 +286,7 @@ impl InputEvent {
             | Self::MouseLeft { timestamp }
             | Self::PointerCaptureLost { timestamp }
             | Self::Keyboard { timestamp, .. }
-            | Self::ImeComposition { timestamp, .. }
-            | Self::ImeCommit { timestamp, .. }
-            | Self::ImeEnabled { timestamp }
-            | Self::ImeDisabled { timestamp }
+            | Self::Text { timestamp, .. }
             | Self::WindowFocusGained { timestamp }
             | Self::WindowFocusLost { timestamp }
             | Self::FileDropped { timestamp, .. } => *timestamp,
@@ -490,13 +462,8 @@ mod tests {
         let _ = InputEvent::MouseLeft {
             timestamp: EventTimestamp::now(),
         };
-        let _ = InputEvent::ImeComposition {
-            preedit: "a".to_string(),
-            cursor: Some((1, 1)),
-            timestamp: EventTimestamp::now(),
-        };
-        let _ = InputEvent::ImeCommit {
-            text: "a".to_string(),
+        let _ = InputEvent::Text {
+            input: TextInputEvent::Unmark,
             timestamp: EventTimestamp::now(),
         };
         let _ = InputEvent::WindowFocusGained {

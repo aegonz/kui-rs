@@ -142,6 +142,7 @@ fn tab(t: Instant) -> [Input; 2] {
             repeat: false,
             modifiers: Modifiers::NONE,
             text: InputText::EMPTY,
+            command: None,
             stamp: Stamp::at(t),
         },
         Input::Key {
@@ -150,6 +151,7 @@ fn tab(t: Instant) -> [Input; 2] {
             repeat: false,
             modifiers: Modifiers::NONE,
             text: InputText::EMPTY,
+            command: None,
             stamp: Stamp::at(t),
         },
     ]

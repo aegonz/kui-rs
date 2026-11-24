@@ -36,6 +36,8 @@
 
 use std::fmt;
 
+use kui_types::TextCommand;
+
 pub use winit::keyboard::KeyCode as PhysicalKeyCode;
 /// A key press's text: up to 23 bytes inline, and a longer one shared, so
 /// taking or cloning one never allocates (winit's `SmolStr`, the type of
@@ -435,8 +437,13 @@ pub enum KeyboardEvent {
         ///
         /// This is `None` for non-text keys (arrows, function keys, etc.)
         /// and `Some` for keys that produce text input. A key's text is a
-        /// few bytes, kept inline ([`KeyText`]).
+        /// few bytes, kept inline ([`KeyText`]). It is `None` too for a
+        /// key the text system turned into a command: its text is not
+        /// typed.
         text: Option<KeyText>,
+        /// The editing command the host's text system picked for the key,
+        /// when the focus takes text and it picked one it maps.
+        command: Option<TextCommand>,
     },
 
     /// A key was released.

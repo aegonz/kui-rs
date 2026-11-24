@@ -22,11 +22,18 @@
 //!   window's [`CoreWindow`] dispatches the waiting input at each frame's
 //!   produce point, runs the phases and draws into its retained target,
 //!   and the encode composites that target onto the drawable.
-//! - **Host calls.** The window writes a changed cursor into its
-//!   [`HostCallCell`], which wakes the main thread through the event
-//!   loop's proxy without waiting for it. The main thread makes the owed
-//!   calls on its window at the start of each turn, before each window
-//!   event, and at the wake.
+//! - **Host calls.** The window writes a changed cursor, and whether its
+//!   focus takes text (the IME mode), into its [`HostCallCell`], which
+//!   wakes the main thread through the event loop's proxy without waiting
+//!   for it. The main thread makes the owed calls on its window at the
+//!   start of each turn, before each window event, at the wake, and before
+//!   each key-down the text view routes.
+//! - **Text** (macOS). kui-host's [`TextView`] covers winit's view and,
+//!   while the focus takes text, routes each key through AppKit's text
+//!   system. The text, compositions and commands it produces go down the
+//!   channel from its callbacks, stamped by the same clock as the
+//!   translator's input; a key it turned into commands reaches the
+//!   translator through winit with the view's note.
 //! - **Close.** The close button asks the loop to end and hides the
 //!   window. The main thread waits for the UI thread to end, for at most
 //!   [`UI_THREAD_EXIT_TIMEOUT`] after the close, then drops the window and
@@ -48,15 +55,22 @@
 //! - per main-thread wake while the window is full screen, and per resize,
 //!   one read of winit's full-screen state;
 //! - per turn and per window event, one atomic load for the host calls,
-//!   and per changed cursor, a lock and the call itself.
+//!   and per changed cursor or IME mode, a lock and the call itself;
+//! - the text view's costs (kui-host's `window::text_view`): per pointer
+//!   event one forward, and per key with the focus on text one
+//!   `handleEvent:` and a send per text callback.
 
-use std::sync::Arc;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use kui_core::phase::{Body, Config};
 use kui_frame::link_thread::LinkThread;
-use kui_host::app::event_clock::EventClock;
-use kui_host::app::host_calls::{HostCallCell, HostCallSink, HostCallTarget, make_owed_host_calls};
+use kui_host::app::event_clock::{EventClock, OsInputKind};
+use kui_host::app::host_calls::{
+    HostCallCell, HostCallSink, HostCallTarget, WindowCalls, make_owed_host_calls,
+};
 use kui_host::app::translate::InputTranslator;
 use kui_host::app::ui_thread::{UI_THREAD_EXIT_TIMEOUT, UiThread, UiThreadExit, UiThreadHandle};
 use kui_host::app::vsync_select::window_vsync_source;
@@ -67,8 +81,10 @@ use kui_host::event::{
     create_window_channel,
 };
 use kui_host::graphics::{DeviceAccess, SurfaceOptions, WindowSurface};
+use kui_host::input::{InputEvent, TextInputEvent};
 use kui_host::window::WindowId as HostWindowId;
 use kui_host::window::display_info::{DisplayInfo, DisplayTarget, WindowDisplay};
+use kui_host::window::text_view::{TextHost, TextView, TextViewRef};
 use kui_host::window::{
     SystemAppearance, SystemColorScheme, SystemPreferencesObserver, WindowPresentation,
     system_low_power, system_reduce_motion,
@@ -391,7 +407,7 @@ where
         instance,
         adapter,
         shared,
-        clock: EventClock::new(),
+        clock: Rc::new(RefCell::new(EventClock::new())),
         open: None,
         result: Ok(()),
     };
@@ -439,8 +455,9 @@ struct App {
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     shared: Arc<DeviceShared>,
-    /// Stamps every window's input: one per host.
-    clock: EventClock,
+    /// Stamps every window's input: one per host, shared with the text
+    /// view, and borrowed only while it stamps.
+    clock: Rc<RefCell<EventClock>>,
     open: Option<Open>,
     result: Result<(), RunError>,
 }
@@ -473,11 +490,64 @@ struct Open {
     /// The channel refused the last event sent: the warning for this run of
     /// refusals is logged.
     refusing: bool,
-    /// The host calls the window writes (its cursor).
+    /// The host calls the window writes (its cursor and IME mode).
     calls: Arc<HostCallCell>,
     /// The device's raster worker, for a window with text: stopped as the
     /// window closes, after its UI thread.
     _glyphs: Option<GlyphWorker>,
+    /// The view over winit's that routes keys through the text system.
+    text: Option<TextViewRef>,
+}
+
+/// The app's side of the text view: the window's host calls, its channel
+/// and the host's clock.
+struct MainText {
+    /// The window, which the view does not keep alive.
+    window: Weak<Window>,
+    calls: Arc<HostCallCell>,
+    events: WindowEventTx,
+    clock: Rc<RefCell<EventClock>>,
+    /// The channel refused the last text input sent.
+    refusing: Cell<bool>,
+}
+
+impl TextHost for MainText {
+    fn make_calls(&self, view: &TextView) {
+        if let Some(window) = self.window.upgrade() {
+            let target = WindowCalls {
+                window: &window,
+                text: Some(view),
+            };
+            make_owed_host_calls([(&*self.calls, &target)]);
+        }
+    }
+
+    fn send(&self, input: TextInputEvent, in_key: bool) {
+        // The borrow ends before the send, and nothing here calls AppKit.
+        let timestamp = {
+            let mut clock = self.clock.borrow_mut();
+            if in_key {
+                clock.stamp(OsInputKind::Ime)
+            } else {
+                clock.receipt()
+            }
+        };
+        match self
+            .events
+            .send(HostEvent::Input(InputEvent::Text { input, timestamp }))
+        {
+            Ok(()) => self.refusing.set(false),
+            Err(TrySendError::Full(_)) => {
+                if !self.refusing.replace(true) {
+                    tracing::warn!(
+                        "the window's event channel is full: text input is dropped until the \
+                         UI thread drains it"
+                    );
+                }
+            }
+            Err(TrySendError::Closed(_)) => {}
+        }
+    }
 }
 
 /// The viewport of a content `size` in device pixels at `scale`.
@@ -566,6 +636,10 @@ fn device_access(shared: &Arc<DeviceShared>) -> DeviceAccess {
 impl App {
     /// Make the window, its surface, channel and link, start its UI thread,
     /// and show it.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one ordered bring-up: the text view goes over winit's view before the surface's layer"
+    )]
     fn open(&self, event_loop: &ActiveEventLoop, make: MakeCore) -> Result<Open, OpenError> {
         let options = &self.options;
         let attributes = Window::default_attributes()
@@ -583,6 +657,26 @@ impl App {
         );
         let scale = window.scale_factor();
         let appearance = SystemAppearance::for_window(&window);
+        let wake = WakeSlot::new();
+        let (events, events_rx) = create_window_channel(Arc::clone(&wake) as Arc<dyn QueueWaker>);
+        let calls = Arc::new(HostCallCell::new(
+            HostWindowId::next(),
+            Arc::new(CallsSink(self.proxy.clone())),
+        ));
+        let translator = InputTranslator::new(scale);
+        // The text view goes over winit's view before the surface adds its
+        // Metal layer, which so stays on top.
+        let text = TextView::install(
+            &window,
+            translator.key_notes(),
+            Box::new(MainText {
+                window: Arc::downgrade(&window),
+                calls: Arc::clone(&calls),
+                events: events.clone(),
+                clock: Rc::clone(&self.clock),
+                refusing: Cell::new(false),
+            }),
+        );
         // The renderer submits and polls through the device's maintain
         // lock, so the composite onto the drawable is submitted the same
         // way, and every configure runs under it: another window's submit
@@ -600,11 +694,12 @@ impl App {
             access,
         )
         .map_err(|error| OpenError::Surface(Box::new(error)))?;
+        if text.as_ref().is_some_and(|text| !text.layers_in_order()) {
+            tracing::warn!("the window's Metal layer is not its view's top layer");
+        }
         let display_target = display_target(&window);
         let max_drawable_px = screen_max_drawable_px(&window, display_target);
         let display = display_target.map(|target| target.display);
-        let wake = WakeSlot::new();
-        let (events, events_rx) = create_window_channel(Arc::clone(&wake) as Arc<dyn QueueWaker>);
         let period = period(&window);
         // The window shows after the loop starts, before its first frame:
         // it gets the view's display link, not a hidden window's grid.
@@ -618,10 +713,6 @@ impl App {
         // Covered until the window server reports it visible: the loop and
         // the core start alike, since no event reports the start.
         let occluded = true;
-        let calls = Arc::new(HostCallCell::new(
-            HostWindowId::next(),
-            Arc::new(CallsSink(self.proxy.clone())),
-        ));
         // The window's text engine is built and prewarmed here, on the main
         // thread (`Phases::new`), and `make` runs the app's setup, which
         // may use it.
@@ -634,7 +725,11 @@ impl App {
         // the window shows, so it never shows its options' colour first.
         if let Some(color) = core.take_setup_background() {
             let _ = surface.set_background(color);
-            HostCallTarget::set_background(&*window, color);
+            let target = WindowCalls {
+                window: &window,
+                text: text.as_deref(),
+            };
+            HostCallTarget::set_background(&target, color);
         }
         if let Some(report) = core.phases().prewarm_report() {
             tracing::info!(
@@ -685,7 +780,7 @@ impl App {
         window.set_visible(true);
         window.focus_window();
         let mut open = Open {
-            translator: InputTranslator::new(scale),
+            translator,
             window,
             events,
             thread,
@@ -699,6 +794,7 @@ impl App {
             refusing: false,
             calls,
             _glyphs: glyphs,
+            text,
         };
         // A change between the read above and the observer's registration
         // posted no notification the observer saw: read the flags once more
@@ -787,7 +883,11 @@ fn host_event(
 impl Open {
     /// Make the host calls the window owes, if any.
     fn make_calls(&self) {
-        make_owed_host_calls([(&*self.calls, &*self.window)]);
+        let target = WindowCalls {
+            window: &self.window,
+            text: self.text.as_deref(),
+        };
+        make_owed_host_calls([(&*self.calls, &target)]);
     }
 
     /// Send the host events a winit event that is not input stands for.
@@ -932,8 +1032,12 @@ impl ApplicationHandler<Notice> for App {
         open.make_calls();
         // The translator first, while the OS event is current: it stamps
         // the input and keeps the modifiers, the cursor and the scale.
-        for input in open.translator.translate(&event, clock) {
+        let translated = open.translator.translate(&event, &mut clock.borrow_mut());
+        for input in translated {
             open.send(input);
+        }
+        if let (WindowEvent::Focused(focused), Some(text)) = (&event, &open.text) {
+            text.focus_changed(*focused);
         }
         open.forward(&event);
         if matches!(event, WindowEvent::CloseRequested) && open.closing.is_none() {

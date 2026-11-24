@@ -1,8 +1,8 @@
-//! Fire-and-forget host calls: cursor, cursor visibility, pointer grab, IME.
+//! Fire-and-forget host calls: cursor, cursor visibility, pointer grab, and
+//! the text view's IME mode.
 //!
-//! winit 0.30 runs a window's `set_cursor`, `set_cursor_visible`,
-//! `set_cursor_grab`, `set_ime_allowed` and `set_ime_cursor_area`
-//! synchronously on the main thread when another thread calls them
+//! winit 0.30 runs a window's `set_cursor`, `set_cursor_visible` and
+//! `set_cursor_grab` synchronously on the main thread when another thread calls them
 //! (`MainThreadBound::get_on_main`; on macOS even `maybe_queue_on_main`
 //! waits), so a UI thread that called them waited for a main thread that
 //! could be busy. A frame step instead writes the newest value of each
@@ -25,11 +25,11 @@ use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::Mutex;
-use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::window::{CursorGrabMode, CursorIcon, Window};
 
 use crate::window::WindowId;
-use kui_types::{Color, Rect};
+use crate::window::text_view::TextView;
+use kui_types::Color;
 
 /// The host calls a window has written and the host has not taken yet.
 /// Each field is the newest value of one call, `None` when it has not
@@ -43,10 +43,9 @@ pub struct HostCalls {
     /// `Window::set_cursor_grab`. Never set on macOS, where KUI does not
     /// grab the pointer.
     pub grab: Option<CursorGrabMode>,
-    /// `Window::set_ime_allowed`: whether the focused element takes text.
-    pub ime_allowed: Option<bool>,
-    /// `Window::set_ime_cursor_area`: the focused text input's caret.
-    pub ime_area: Option<ImeArea>,
+    /// The text view's mode: whether the focused node takes text. Sent
+    /// when that changes.
+    pub ime: Option<ImeMode>,
     /// Native window background colour (`F-219`, `NSWindow` / content layer).
     pub background: Option<Color>,
 }
@@ -63,36 +62,23 @@ impl HostCalls {
         self.background = Some(color);
     }
 
-    /// Fold `newer` in: each call it carries replaces this one's. A newer
-    /// IME switch drops the area held before it, which belongs to the field
-    /// that had focus then; only an area written with or after the switch
-    /// is kept.
+    /// Fold `newer` in: each call it carries replaces this one's.
     pub fn merge(&mut self, newer: Self) {
         self.cursor = newer.cursor.or(self.cursor);
         self.cursor_visible = newer.cursor_visible.or(self.cursor_visible);
         self.grab = newer.grab.or(self.grab);
-        self.ime_allowed = newer.ime_allowed.or(self.ime_allowed);
-        self.ime_area = if newer.ime_allowed.is_some() {
-            newer.ime_area
-        } else {
-            newer.ime_area.or(self.ime_area)
-        };
+        self.ime = newer.ime.or(self.ime);
         self.background = newer.background.or(self.background);
     }
 
-    /// The calls carried, in the order the host makes them: cursor,
-    /// visibility, grab, IME allowed, IME area, background. IME is allowed
-    /// before its area is set, so a field focused since the last take gets
-    /// both, in that order. An area written before IME was switched off is not
-    /// made: it belongs to a field that lost focus.
+    /// The calls carried, in the order the host makes them: the cursor's
+    /// three, the IME mode, then the background.
     pub fn in_order(self) -> impl Iterator<Item = HostCall> {
-        let ime_area = self.ime_area.filter(|_| self.ime_allowed != Some(false));
         [
             self.cursor.map(HostCall::Cursor),
             self.cursor_visible.map(HostCall::CursorVisible),
             self.grab.map(HostCall::Grab),
-            self.ime_allowed.map(HostCall::ImeAllowed),
-            ime_area.map(HostCall::ImeArea),
+            self.ime.map(HostCall::Ime),
             self.background.map(HostCall::Background),
         ]
         .into_iter()
@@ -100,40 +86,20 @@ impl HostCalls {
     }
 }
 
-/// Where the OS input method places its candidate window: the focused text
-/// input's caret, in window logical coordinates, in whole pixels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ImeArea {
-    /// Left edge.
-    pub x: i32,
-    /// Top edge.
-    pub y: i32,
-    /// Width, at least 1.
-    pub width: u32,
-    /// Height, at least 1.
-    pub height: u32,
-}
-
-impl ImeArea {
-    /// The area for a caret `rect` in window logical coordinates: its
-    /// origin and size each rounded to whole pixels, the size at least 1
-    /// by 1. A caret that moves by less than half a pixel keeps its area,
-    /// so it is not sent again.
-    #[must_use]
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "window logical coordinates are far inside i32, and the size is clamped to at \
-                  least 1 before the cast"
-    )]
-    pub fn from_rect(rect: Rect) -> Self {
-        Self {
-            x: rect.left().round() as i32,
-            y: rect.top().round() as i32,
-            width: rect.width().round().max(1.0) as u32,
-            height: rect.height().round().max(1.0) as u32,
-        }
-    }
+/// How the host routes the window's keys (macOS: the text view's mode).
+/// The window sends it when the focus starts or stops taking text
+/// (`kui_core::node::NodeFlags::TEXT_INPUT`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ImeMode {
+    /// The focus takes no text: each key goes to the window whole, with
+    /// its text, and the text system is off, so the Character Viewer and
+    /// dictation do not target the window.
+    #[default]
+    Disabled,
+    /// The focus edits text: each key goes through the text system first,
+    /// which turns it into text, a composition, or an editing command.
+    Text,
 }
 
 /// One call the host makes on a window ([`HostCalls::in_order`]).
@@ -145,10 +111,8 @@ pub enum HostCall {
     CursorVisible(bool),
     /// `Window::set_cursor_grab`.
     Grab(CursorGrabMode),
-    /// `Window::set_ime_allowed`.
-    ImeAllowed(bool),
-    /// `Window::set_ime_cursor_area`.
-    ImeArea(ImeArea),
+    /// The text view's mode.
+    Ime(ImeMode),
     /// Native window background colour (`F-219`).
     Background(Color),
 }
@@ -252,8 +216,8 @@ impl HostCallSink for CountingSink {
     }
 }
 
-/// The window a host makes its calls on: the winit window, or a test's
-/// recorder. Main thread only.
+/// The window a host makes its calls on: the winit window and its text
+/// view ([`WindowCalls`]), or a test's recorder. Main thread only.
 pub trait HostCallTarget {
     /// `Window::set_cursor`.
     fn set_cursor(&self, icon: CursorIcon);
@@ -261,49 +225,51 @@ pub trait HostCallTarget {
     fn set_cursor_visible(&self, visible: bool);
     /// `Window::set_cursor_grab`.
     fn set_cursor_grab(&self, mode: CursorGrabMode) -> Result<(), winit::error::ExternalError>;
-    /// `Window::set_ime_allowed`.
-    fn set_ime_allowed(&self, allowed: bool);
-    /// `Window::set_ime_cursor_area`, in window logical coordinates.
-    fn set_ime_cursor_area(&self, area: ImeArea);
+    /// Route the window's keys by `mode`.
+    fn set_ime_mode(&self, mode: ImeMode);
     /// Native window background colour (`F-219`, `NSWindow` and view layer).
     fn set_background(&self, color: Color) {
         let _ = color;
     }
 }
 
-impl HostCallTarget for Window {
+/// A window as the host calls' target.
+///
+/// The cursor calls go to the winit window, and the IME mode to its text
+/// view. A window with no text view
+/// (one that is not AppKit's) ignores the mode, and keeps winit's default
+/// key path with its IME off.
+#[derive(Clone, Copy)]
+pub struct WindowCalls<'a> {
+    /// The window.
+    pub window: &'a Window,
+    /// Its text view, installed over winit's view (macOS).
+    pub text: Option<&'a TextView>,
+}
+
+impl HostCallTarget for WindowCalls<'_> {
     fn set_cursor(&self, icon: CursorIcon) {
-        Self::set_cursor(self, icon);
+        self.window.set_cursor(icon);
     }
 
     fn set_cursor_visible(&self, visible: bool) {
-        Self::set_cursor_visible(self, visible);
+        self.window.set_cursor_visible(visible);
     }
 
     fn set_cursor_grab(&self, mode: CursorGrabMode) -> Result<(), winit::error::ExternalError> {
-        Self::set_cursor_grab(self, mode)
+        self.window.set_cursor_grab(mode)
     }
 
-    fn set_ime_allowed(&self, allowed: bool) {
-        Self::set_ime_allowed(self, allowed);
-    }
-
-    // On macOS this reaches winit's `inputContext().expect("input context")`
-    // (`platform_impl/macos/view.rs`) on the main thread: a view with no
-    // input context panics there, as it did when the UI thread's call ran
-    // on the main thread through winit's synchronous dispatch.
-    fn set_ime_cursor_area(&self, area: ImeArea) {
-        Self::set_ime_cursor_area(
-            self,
-            LogicalPosition::new(area.x, area.y),
-            LogicalSize::new(area.width, area.height),
-        );
+    fn set_ime_mode(&self, mode: ImeMode) {
+        if let Some(text) = self.text {
+            text.set_mode(mode);
+        }
     }
 
     fn set_background(&self, color: Color) {
         #[cfg(target_os = "macos")]
         {
-            let _ = crate::graphics::metal_layer::set_window_background(self, color);
+            let _ = crate::graphics::metal_layer::set_window_background(self.window, color);
         }
         #[cfg(not(target_os = "macos"))]
         let _ = color;
@@ -328,8 +294,7 @@ pub fn make_host_calls(calls: HostCalls, target: &impl HostCallTarget, id: Windo
                     );
                 }
             }
-            HostCall::ImeAllowed(allowed) => target.set_ime_allowed(allowed),
-            HostCall::ImeArea(area) => target.set_ime_cursor_area(area),
+            HostCall::Ime(mode) => target.set_ime_mode(mode),
             HostCall::Background(color) => target.set_background(color),
         }
     }
@@ -402,12 +367,8 @@ mod tests {
             Err(winit::error::ExternalError::Ignored)
         }
 
-        fn set_ime_allowed(&self, allowed: bool) {
-            self.0.lock().push(HostCall::ImeAllowed(allowed));
-        }
-
-        fn set_ime_cursor_area(&self, area: ImeArea) {
-            self.0.lock().push(HostCall::ImeArea(area));
+        fn set_ime_mode(&self, mode: ImeMode) {
+            self.0.lock().push(HostCall::Ime(mode));
         }
 
         fn set_background(&self, color: Color) {
@@ -421,13 +382,6 @@ mod tests {
             ..HostCalls::default()
         }
     }
-
-    const AREA: ImeArea = ImeArea {
-        x: 10,
-        y: 20,
-        width: 1,
-        height: 17,
-    };
 
     #[test]
     fn a_write_wakes_the_host_once_until_it_takes() {
@@ -460,7 +414,7 @@ mod tests {
         let (cell, sink) = HostCallCell::counting(WindowId::next());
         cell.write(HostCalls {
             cursor: Some(CursorIcon::Pointer),
-            ime_allowed: Some(true),
+            ime: Some(ImeMode::Text),
             ..HostCalls::default()
         });
         cell.write(cursor(CursorIcon::Text));
@@ -472,7 +426,7 @@ mod tests {
             *recorder.0.lock(),
             [
                 HostCall::Cursor(CursorIcon::Grab),
-                HostCall::ImeAllowed(true)
+                HostCall::Ime(ImeMode::Text)
             ],
             "the newest cursor is made once, and a call no newer write \
              carries stays"
@@ -494,8 +448,7 @@ mod tests {
             cursor: Some(CursorIcon::Text),
             cursor_visible: Some(true),
             grab: Some(CursorGrabMode::Confined),
-            ime_allowed: Some(true),
-            ime_area: Some(AREA),
+            ime: Some(ImeMode::Text),
             background: Some(bg),
         };
         let recorder = Recorder::default();
@@ -506,20 +459,19 @@ mod tests {
                 HostCall::Cursor(CursorIcon::Text),
                 HostCall::CursorVisible(true),
                 HostCall::Grab(CursorGrabMode::Confined),
-                HostCall::ImeAllowed(true),
-                HostCall::ImeArea(AREA),
+                HostCall::Ime(ImeMode::Text),
                 HostCall::Background(bg),
             ],
-            "IME is allowed before its area is set, background follows, and a failed grab stops \
+            "background follows the IME mode, and a failed grab stops \
              nothing after it"
         );
-        let only_area = HostCalls {
-            ime_area: Some(AREA),
+        let only_mode = HostCalls {
+            ime: Some(ImeMode::Disabled),
             ..HostCalls::default()
         };
         assert_eq!(
-            only_area.in_order().collect::<Vec<_>>(),
-            [HostCall::ImeArea(AREA)],
+            only_mode.in_order().collect::<Vec<_>>(),
+            [HostCall::Ime(ImeMode::Disabled)],
             "only the calls carried are made"
         );
     }
@@ -551,61 +503,26 @@ mod tests {
         assert!(cell.take().is_empty());
     }
 
+    /// The mode switched off and on again within one drain (focus moved
+    /// from one field to another through a button): the newest mode is
+    /// made, once.
     #[test]
-    fn an_area_written_before_ime_was_switched_off_is_not_made() {
+    fn the_newest_mode_wins_within_one_drain() {
         let (cell, _sink) = HostCallCell::counting(WindowId::next());
-        cell.write(HostCalls {
-            ime_area: Some(AREA),
-            ..HostCalls::default()
-        });
-        cell.write(HostCalls {
-            ime_allowed: Some(false),
-            ..HostCalls::default()
-        });
+        for mode in [ImeMode::Text, ImeMode::Disabled] {
+            cell.write(HostCalls {
+                ime: Some(mode),
+                ..HostCalls::default()
+            });
+        }
+        cell.write(cursor(CursorIcon::Pointer));
         assert_eq!(
             cell.take().in_order().collect::<Vec<_>>(),
-            [HostCall::ImeAllowed(false)]
-        );
-    }
-
-    /// IME switched off and on again within one drain (focus moved from one
-    /// field to another through a non-text element): the host gets IME on
-    /// and no area until the new field's caret is written, never the old
-    /// field's.
-    #[test]
-    fn an_area_written_before_ime_went_off_and_on_again_is_not_made() {
-        let (cell, _sink) = HostCallCell::counting(WindowId::next());
-        cell.write(HostCalls {
-            ime_area: Some(AREA),
-            ..HostCalls::default()
-        });
-        cell.write(HostCalls {
-            ime_allowed: Some(false),
-            ..HostCalls::default()
-        });
-        cell.write(HostCalls {
-            ime_allowed: Some(true),
-            ..HostCalls::default()
-        });
-        assert_eq!(
-            cell.take().in_order().collect::<Vec<_>>(),
-            [HostCall::ImeAllowed(true)],
-            "the old field's area is gone"
-        );
-        let new_area = ImeArea { x: 300, ..AREA };
-        cell.write(HostCalls {
-            ime_area: Some(AREA),
-            ..HostCalls::default()
-        });
-        cell.write(HostCalls {
-            ime_allowed: Some(true),
-            ime_area: Some(new_area),
-            ..HostCalls::default()
-        });
-        assert_eq!(
-            cell.take().in_order().collect::<Vec<_>>(),
-            [HostCall::ImeAllowed(true), HostCall::ImeArea(new_area)],
-            "an area written with the switch is kept"
+            [
+                HostCall::Cursor(CursorIcon::Pointer),
+                HostCall::Ime(ImeMode::Disabled)
+            ],
+            "a newer write that carries no mode keeps it"
         );
     }
 
@@ -636,12 +553,12 @@ mod tests {
         let (cell, sink) = HostCallCell::counting(WindowId::next());
         assert_eq!(cell.take_if_queued(), None, "a clean cell owes nothing");
         cell.write(HostCalls {
-            ime_allowed: Some(true),
+            ime: Some(ImeMode::Text),
             ..HostCalls::default()
         });
         assert_eq!(
-            cell.take_if_queued().and_then(|calls| calls.ime_allowed),
-            Some(true)
+            cell.take_if_queued().and_then(|calls| calls.ime),
+            Some(ImeMode::Text)
         );
         assert!(cell.take().is_empty(), "the wake finds the cell empty");
         cell.write(cursor(CursorIcon::Text));
@@ -656,7 +573,7 @@ mod tests {
         let (clean, _clean_sink) = HostCallCell::counting(WindowId::next());
         let (answered, _answered_sink) = HostCallCell::counting(WindowId::next());
         owing.write(HostCalls {
-            ime_allowed: Some(true),
+            ime: Some(ImeMode::Text),
             ..HostCalls::default()
         });
         answered.write(cursor(CursorIcon::Text));
@@ -671,7 +588,7 @@ mod tests {
             (&*clean, &targets[1]),
             (&*answered, &targets[2]),
         ]);
-        assert_eq!(*targets[0].0.lock(), [HostCall::ImeAllowed(true)]);
+        assert_eq!(*targets[0].0.lock(), [HostCall::Ime(ImeMode::Text)]);
         assert!(
             targets[1].0.lock().is_empty(),
             "a clean window gets nothing"
@@ -698,57 +615,28 @@ mod tests {
         let host = {
             let cell = Arc::clone(&cell);
             std::thread::spawn(move || {
+                // Only the last write carries `Grab`.
                 let mut last = None;
-                while last != Some(WRITES - 1) {
+                while last != Some(CursorIcon::Grab) {
                     woken
                         .recv_timeout(Duration::from_secs(5))
                         .expect("a write was left in the cell without a wake");
-                    if let Some(area) = cell.take().ime_area {
-                        last = Some(area.x);
+                    if let Some(icon) = cell.take().cursor {
+                        last = Some(icon);
                     }
                 }
             })
         };
         for x in 0..WRITES {
-            cell.write(HostCalls {
-                ime_area: Some(ImeArea {
-                    x,
-                    y: 0,
-                    width: 1,
-                    height: 1,
-                }),
-                ..HostCalls::default()
-            });
+            let icon = if x == WRITES - 1 {
+                CursorIcon::Grab
+            } else if x % 2 == 0 {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Text
+            };
+            cell.write(cursor(icon));
         }
         host.join().expect("the host took the last write");
-    }
-
-    #[test]
-    fn an_ime_area_is_the_caret_in_whole_logical_pixels() {
-        assert_eq!(
-            ImeArea::from_rect(Rect::from_xywh(10.3, 20.6, 1.0, 17.2)),
-            ImeArea {
-                x: 10,
-                y: 21,
-                width: 1,
-                height: 17,
-            }
-        );
-        assert_eq!(
-            ImeArea::from_rect(Rect::from_xywh(10.4, 20.6, 1.0, 17.2)),
-            ImeArea::from_rect(Rect::from_xywh(10.3, 20.6, 1.0, 17.2)),
-            "a sub-pixel move keeps the area"
-        );
-        assert_eq!(
-            ImeArea::from_rect(Rect::from_xywh(-3.6, 0.0, 0.2, 0.0)),
-            ImeArea {
-                x: -4,
-                y: 0,
-                width: 1,
-                height: 1,
-            },
-            "a caret scrolled past the left edge, or a degenerate one, still \
-             gives an area of at least one pixel"
-        );
     }
 }

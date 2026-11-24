@@ -228,6 +228,13 @@ impl NodeFlags {
     pub const PAINTS: Self = Self(1 << 9);
     /// The flags fixed at mount: [`NodeTable::set_flags`] keeps them.
     pub const AT_MOUNT: Self = Self(Self::OVERLAY.0 | Self::ORIGIN.0 | Self::PAINTS.0);
+    /// The node edits text. While it has the focus, the host routes keys
+    /// through its text system, and the text and editing commands the
+    /// system produces come to it as [`crate::input::Event::Text`]. A
+    /// focused node without it gets keys only, and no text event. Setting
+    /// or clearing it on the focused node tells the host at the next
+    /// dispatch or frame ([`crate::phase::Phases::take_text_focus`]).
+    pub const TEXT_INPUT: Self = Self(1 << 10);
 
     /// The bits `bits`.
     #[must_use]

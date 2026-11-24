@@ -19,9 +19,11 @@
 //! - `Focused` → `WindowFocusGained` or `WindowFocusLost`;
 //! - `MouseWheel` → `PointerSignal` or `WheelSequence` (below).
 //!
-//! Each of those is one `WindowEvent::Input`, except the wheel's.
-//! `ScaleFactorChanged` updates the scale and yields nothing. A pinch,
-//! the other trackpad gestures and IME yield nothing yet. Nor does a file
+//! Each of those is one `WindowEvent::Input`, except the wheel's and a
+//! noted key's (below). `ScaleFactorChanged` updates the scale and yields
+//! nothing. A pinch, the other trackpad gestures and winit's IME events
+//! yield nothing: winit's IME stays off, and the text system's input comes
+//! from kui-host's text view instead. Nor does a file
 //! drop: winit gives no position with it, and AppKit sends no moves during
 //! a drag, so the last cursor position is not where it landed. Any other
 //! event yields nothing.
@@ -102,6 +104,14 @@
 //! its input through the input method, this path serves only the widgets
 //! with the input method off.
 //!
+//! **A noted key.** While the focus takes text, the text view routes each
+//! key through the text system, and a key the system turned into commands
+//! goes on to winit with a [`KeyNote`] (`crate::input::text`). The
+//! translator takes the note with the key's press: the press carries no
+//! text, since the system typed none, and carries the note's first
+//! command; the others follow it as `Text` `Command` events, stamped as
+//! the key. So a key is at most three host events.
+//!
 //! On X11 and Windows, winit sends synthetic key presses for the keys held
 //! when a window gains focus, and synthetic releases for those held when it
 //! loses it. The presses are dropped, since the user typed nothing in this
@@ -119,8 +129,8 @@ use crate::event::{
     WheelSequenceKind, WindowEvent as HostEvent,
 };
 use crate::input::{
-    EventTimestamp, InputEvent, Key, KeyText, KeyboardEvent, Modifiers, PhysicalKey,
-    PointerGestureEvent, PointerSignalEvent, ScrollDelta,
+    EventTimestamp, InputEvent, Key, KeyNote, KeyNotes, KeyText, KeyboardEvent, Modifiers,
+    PhysicalKey, PointerGestureEvent, PointerSignalEvent, ScrollDelta, TextInputEvent,
 };
 
 /// The host events one winit event stands for, in order (module doc):
@@ -147,6 +157,19 @@ impl Iterator for Translated {
         let event = self.events.get_mut(self.next)?.take()?;
         self.next += 1;
         Some(event)
+    }
+}
+
+/// `input` into `out`, then the commands after the first of its key's
+/// `note`, if any, stamped as the key (module doc).
+fn noted_input(input: InputEvent, note: Option<KeyNote>, out: &mut Translated) {
+    let timestamp = input.timestamp();
+    out.push(HostEvent::Input(input));
+    for &command in note.iter().flat_map(|note| &note.commands[1..]).flatten() {
+        out.push(HostEvent::Input(InputEvent::Text {
+            input: TextInputEvent::Command(command),
+            timestamp,
+        }));
     }
 }
 
@@ -221,6 +244,8 @@ pub struct InputTranslator {
     open: Open,
     /// The last sequence id given.
     sequence: u64,
+    /// The text view's notes for the keys it forwards (module doc).
+    notes: KeyNotes,
 }
 
 impl InputTranslator {
@@ -233,7 +258,14 @@ impl InputTranslator {
             cursor: (0.0, 0.0),
             open: Open::None,
             sequence: 0,
+            notes: KeyNotes::new(),
         }
+    }
+
+    /// The notes this translator takes, for the window's text view to
+    /// leave (module doc).
+    pub fn key_notes(&self) -> KeyNotes {
+        self.notes.clone()
     }
 
     /// The window's scale changed (winit's `ScaleFactorChanged`).
@@ -254,15 +286,20 @@ impl InputTranslator {
         if let WindowEvent::MouseWheel { delta, phase, .. } = event {
             let timestamp = clock.stamp(OsInputKind::Wheel);
             self.wheel(*delta, *phase, appkit_phases(), timestamp, &mut out);
-        } else if let Some(input) = self.input(event, clock) {
-            out.push(HostEvent::Input(input));
+        } else if let Some((input, note)) = self.input(event, clock) {
+            noted_input(input, note, &mut out);
         }
         out
     }
 
-    /// The input event `event` is, if any; the wheel's are [`Self::wheel`]'s.
-    fn input(&mut self, event: &WindowEvent, clock: &mut EventClock) -> Option<InputEvent> {
-        match event {
+    /// The input event `event` is, if any, with a pressed key's note; the
+    /// wheel's are [`Self::wheel`]'s.
+    fn input(
+        &mut self,
+        event: &WindowEvent,
+        clock: &mut EventClock,
+    ) -> Option<(InputEvent, Option<KeyNote>)> {
+        let input = match event {
             WindowEvent::CursorMoved { position, .. } => {
                 Some(self.moved(position.x, position.y, clock.stamp(OsInputKind::Pointer)))
             }
@@ -309,14 +346,13 @@ impl InputTranslator {
                     let _ = event;
                     text.as_ref().map(Cow::Borrowed)
                 };
-                Some(self.key(
-                    Key::from(logical_key.clone()),
-                    PhysicalKey::from(*physical_key),
-                    pressed,
-                    *repeat,
-                    text.as_deref(),
-                    clock.stamp(OsInputKind::Key),
-                ))
+                let note = self.noted(*physical_key, pressed);
+                let timestamp = clock.stamp(OsInputKind::Key);
+                let key = Key::from(logical_key.clone());
+                let physical_key = PhysicalKey::from(*physical_key);
+                let text = text.as_deref();
+                let event = self.key(key, physical_key, pressed, *repeat, text, note, timestamp);
+                return Some((event, note));
             }
             WindowEvent::ModifiersChanged(modifiers) => Some(self.modifiers_changed(
                 modifiers.state().into(),
@@ -335,6 +371,25 @@ impl InputTranslator {
                 None
             }
             _ => None,
+        };
+        input.map(|input| (input, None))
+    }
+
+    /// The text view's note for the key `physical_key`, when it is pressed
+    /// and noted (module doc).
+    fn noted(&self, physical_key: winit::keyboard::PhysicalKey, pressed: bool) -> Option<KeyNote> {
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::scancode::PhysicalKeyExtScancode;
+            pressed
+                .then(|| physical_key.to_scancode())
+                .flatten()
+                .and_then(|code| self.notes.take(code))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (physical_key, pressed);
+            None
         }
     }
 
@@ -370,6 +425,11 @@ impl InputTranslator {
     }
 
     /// A key went down (with its repeat flag and the text it typed) or up.
+    /// A noted press types nothing and carries its note's first command.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one key's fields, as winit gives them, and its note"
+    )]
     fn key(
         &self,
         key: Key,
@@ -377,6 +437,7 @@ impl InputTranslator {
         pressed: bool,
         repeat: bool,
         text: Option<&KeyText>,
+        note: Option<KeyNote>,
         timestamp: EventTimestamp,
     ) -> InputEvent {
         let modifiers = self.modifiers;
@@ -386,7 +447,10 @@ impl InputTranslator {
                 physical_key,
                 modifiers,
                 repeat,
-                text: text.filter(|text| typed(text, modifiers)).cloned(),
+                text: text
+                    .filter(|text| note.is_none() && typed(text, modifiers))
+                    .cloned(),
+                command: note.and_then(|note| note.commands[0]),
             }
         } else {
             KeyboardEvent::Released {
@@ -701,6 +765,8 @@ mod tests {
     use winit::event::{DeviceId, MouseButton as WinitButton};
     use winit::keyboard::{KeyCode, ModifiersState, NamedKey as WinitNamed};
 
+    use kui_types::{EditDirection, TextCommand};
+
     use super::*;
     use crate::input::{MouseButton, NamedKey};
 
@@ -730,15 +796,19 @@ mod tests {
     fn a_press_lands_at_the_last_move_with_the_held_modifiers() {
         let mut clock = EventClock::new();
         let mut translator = InputTranslator::new(2.0);
-        let moved = translator.input(&moved_to(30.0, 50.0), &mut clock);
+        let moved = translator
+            .input(&moved_to(30.0, 50.0), &mut clock)
+            .map(|(input, _)| input);
         assert!(
             matches!(moved, Some(InputEvent::MouseMoved { x, y, .. }) if (x, y) == (15.0, 25.0)),
             "{moved:?}"
         );
-        let held = translator.input(
-            &WindowEvent::ModifiersChanged(ModifiersState::SHIFT.into()),
-            &mut clock,
-        );
+        let held = translator
+            .input(
+                &WindowEvent::ModifiersChanged(ModifiersState::SHIFT.into()),
+                &mut clock,
+            )
+            .map(|(input, _)| input);
         assert!(matches!(
             held,
             Some(InputEvent::Keyboard {
@@ -747,8 +817,9 @@ mod tests {
             }) if modifiers.shift && !modifiers.control
         ));
         assert!(translator.modifiers().shift);
-        let pressed =
-            translator.input(&mouse(ElementState::Pressed, WinitButton::Left), &mut clock);
+        let pressed = translator
+            .input(&mouse(ElementState::Pressed, WinitButton::Left), &mut clock)
+            .map(|(input, _)| input);
         match pressed {
             Some(InputEvent::MouseButton {
                 button,
@@ -765,10 +836,12 @@ mod tests {
             }
             other => panic!("a button press, not {other:?}"),
         }
-        let released = translator.input(
-            &mouse(ElementState::Released, WinitButton::Right),
-            &mut clock,
-        );
+        let released = translator
+            .input(
+                &mouse(ElementState::Released, WinitButton::Right),
+                &mut clock,
+            )
+            .map(|(input, _)| input);
         assert!(
             matches!(
                 released,
@@ -791,7 +864,9 @@ mod tests {
         let mut clock = EventClock::new();
         let mut translator = InputTranslator::new(1.0);
         translator.set_scale_factor(4.0);
-        let moved = translator.input(&moved_to(40.0, 8.0), &mut clock);
+        let moved = translator
+            .input(&moved_to(40.0, 8.0), &mut clock)
+            .map(|(input, _)| input);
         assert!(
             matches!(moved, Some(InputEvent::MouseMoved { x, y, .. }) if (x, y) == (10.0, 2.0)),
             "{moved:?}"
@@ -811,21 +886,23 @@ mod tests {
             device_id: device(),
         };
         assert!(matches!(
-            translator.input(&entered, &mut clock),
+            translator
+                .input(&entered, &mut clock)
+                .map(|(input, _)| input),
             Some(InputEvent::WindowPointerEntered { .. })
         ));
         assert!(matches!(
-            translator.input(&left, &mut clock),
+            translator.input(&left, &mut clock).map(|(input, _)| input),
             Some(InputEvent::MouseLeft { .. })
         ));
         // A focus change is stamped with its receipt.
         assert!(matches!(
-            translator.input(&WindowEvent::Focused(true), &mut clock),
+            translator.input(&WindowEvent::Focused(true), &mut clock).map(|(input, _)| input),
             Some(InputEvent::WindowFocusGained { timestamp })
                 if timestamp.instant == timestamp.received
         ));
         assert!(matches!(
-            translator.input(&WindowEvent::Focused(false), &mut clock),
+            translator.input(&WindowEvent::Focused(false), &mut clock).map(|(input, _)| input),
             Some(InputEvent::WindowFocusLost { timestamp })
                 if timestamp.instant == timestamp.received
         ));
@@ -843,6 +920,7 @@ mod tests {
             true,
             true,
             Some(&KeyText::new_inline("a")),
+            None,
             EventTimestamp::now(),
         );
         match pressed {
@@ -854,9 +932,11 @@ mod tests {
                         modifiers,
                         repeat,
                         text,
+                        command,
                     },
                 ..
             } => {
+                assert_eq!(command, None, "no note, no command");
                 assert_eq!(key, Key::Character('a'));
                 assert_eq!(physical_key, PhysicalKey::Code(KeyCode::KeyA));
                 assert!(modifiers.alt && !modifiers.control);
@@ -870,6 +950,7 @@ mod tests {
             PhysicalKey::Code(KeyCode::Enter),
             false,
             false,
+            None,
             None,
             EventTimestamp::now(),
         );
@@ -885,6 +966,133 @@ mod tests {
         ));
     }
 
+    /// A noted press types nothing, whatever winit's text, and carries its
+    /// note's first command; its release carries neither.
+    #[test]
+    fn a_noted_press_types_nothing_and_carries_its_first_command() {
+        let translator = InputTranslator::new(1.0);
+        let mut note = KeyNote::new(0);
+        assert!(note.push(TextCommand::SelectAll));
+        let pressed = translator.key(
+            Key::Character('a'),
+            PhysicalKey::Code(KeyCode::KeyA),
+            true,
+            false,
+            Some(&KeyText::new_inline("a")),
+            Some(note),
+            EventTimestamp::now(),
+        );
+        assert!(
+            matches!(
+                pressed,
+                InputEvent::Keyboard {
+                    event: KeyboardEvent::Pressed {
+                        text: None,
+                        command: Some(TextCommand::SelectAll),
+                        ..
+                    },
+                    ..
+                }
+            ),
+            "{pressed:?}"
+        );
+        let unmapped = translator.key(
+            Key::Named(NamedKey::Enter),
+            PhysicalKey::Code(KeyCode::Enter),
+            true,
+            false,
+            Some(&KeyText::new_inline("\r")),
+            Some(KeyNote::new(36)),
+            EventTimestamp::now(),
+        );
+        assert!(
+            matches!(
+                unmapped,
+                InputEvent::Keyboard {
+                    event: KeyboardEvent::Pressed {
+                        text: None,
+                        command: None,
+                        ..
+                    },
+                    ..
+                }
+            ),
+            "a note with no mapped command still drops the text: {unmapped:?}"
+        );
+    }
+
+    /// The translator takes the view's note for a pressed key by its
+    /// scancode, and leaves it for a release or another key.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_pressed_key_takes_its_note() {
+        use winit::keyboard::PhysicalKey as WinitPhysical;
+        use winit::platform::scancode::PhysicalKeyExtScancode;
+        let translator = InputTranslator::new(1.0);
+        let a = WinitPhysical::Code(KeyCode::KeyA);
+        let b = WinitPhysical::Code(KeyCode::KeyB);
+        let note = KeyNote::new(a.to_scancode().expect("a macOS key code"));
+        translator.key_notes().push(note);
+        assert_eq!(translator.noted(a, false), None, "a release takes none");
+        assert_eq!(translator.noted(b, true), None, "another key takes none");
+        assert_eq!(translator.noted(a, true), Some(note));
+        assert_eq!(translator.noted(a, true), None, "taken once");
+    }
+
+    /// A noted key's commands after the first follow the key as command
+    /// events, stamped as the key: at most three host events.
+    #[test]
+    fn a_noted_key_s_other_commands_follow_it() {
+        let timestamp = EventTimestamp::now();
+        let key = InputEvent::Keyboard {
+            event: KeyboardEvent::Released {
+                key: Key::Character('a'),
+                physical_key: PhysicalKey::Code(KeyCode::KeyA),
+                modifiers: Modifiers::default(),
+            },
+            timestamp,
+        };
+        let mut note = KeyNote::new(0);
+        let words = |dir| TextCommand::Move {
+            dir,
+            unit: kui_types::EditUnit::Word,
+            extend: false,
+        };
+        for dir in [
+            EditDirection::Left,
+            EditDirection::Right,
+            EditDirection::Forward,
+        ] {
+            assert!(note.push(words(dir)));
+        }
+        let mut out = Translated::default();
+        noted_input(key.clone(), Some(note), &mut out);
+        let events: Vec<_> = out.collect();
+        assert_eq!(events.len(), 3);
+        assert!(matches!(
+            &events[0],
+            HostEvent::Input(InputEvent::Keyboard { .. })
+        ));
+        for (event, dir) in events[1..]
+            .iter()
+            .zip([EditDirection::Right, EditDirection::Forward])
+        {
+            match event {
+                HostEvent::Input(InputEvent::Text {
+                    input: TextInputEvent::Command(command),
+                    timestamp: at,
+                }) => {
+                    assert_eq!(*command, words(dir));
+                    assert_eq!(at.instant, timestamp.instant, "stamped as the key");
+                }
+                other => panic!("a command, not {other:?}"),
+            }
+        }
+        let mut out = Translated::default();
+        noted_input(key, None, &mut out);
+        assert_eq!(out.count(), 1, "a key with no note is one event");
+    }
+
     /// A shortcut and a control character type nothing; Shift and Option
     /// type.
     #[test]
@@ -898,6 +1106,7 @@ mod tests {
                 true,
                 false,
                 Some(&KeyText::new(text)),
+                None,
                 EventTimestamp::now(),
             ) {
                 InputEvent::Keyboard {
@@ -968,6 +1177,7 @@ mod tests {
                 true,
                 false,
                 text.as_deref(),
+                None,
                 EventTimestamp::now(),
             ) {
                 InputEvent::Keyboard {
@@ -1025,7 +1235,13 @@ mod tests {
             WindowEvent::ThemeChanged(winit::window::Theme::Dark),
             WindowEvent::DroppedFile("/tmp/dropped.txt".into()),
         ] {
-            assert!(translator.input(&event, &mut clock).is_none(), "{event:?}");
+            assert!(
+                translator
+                    .input(&event, &mut clock)
+                    .map(|(input, _)| input)
+                    .is_none(),
+                "{event:?}"
+            );
         }
     }
 
@@ -1048,6 +1264,7 @@ mod tests {
                 true,
                 false,
                 Some(text),
+                None,
                 timestamp,
             );
             let InputEvent::Keyboard {
@@ -1139,7 +1356,9 @@ mod tests {
     fn a_click_and_a_phaseless_scroll_are_signals() {
         let mut clock = EventClock::new();
         let mut translator = InputTranslator::new(2.0);
-        translator.input(&moved_to(30.0, 50.0), &mut clock);
+        translator
+            .input(&moved_to(30.0, 50.0), &mut clock)
+            .map(|(input, _)| input);
         let wheel = |delta| WindowEvent::MouseWheel {
             device_id: device(),
             delta,

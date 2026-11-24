@@ -2161,6 +2161,7 @@ fn a_handler_reads_its_props_untracked() {
         repeat: false,
         modifiers: Modifiers::NONE,
         text: Text::EMPTY,
+        command: None,
         stamp: Stamp::at(Instant::now()),
     };
     w.send(&[key]);

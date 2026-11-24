@@ -164,6 +164,7 @@ fn named_key(named: NamedKey, modifiers: Modifiers, pressed: bool, repeat: bool)
         repeat,
         modifiers,
         text: InputText::EMPTY,
+        command: None,
         stamp: Stamp::at(Instant::now()),
     }
 }
@@ -187,6 +188,7 @@ fn char_key(pending: &mut Pending, ch: char, modifiers: Modifiers, text: &str) -
         repeat: false,
         modifiers,
         text: arena,
+        command: None,
         stamp: Stamp::at(Instant::now()),
     }
 }
@@ -207,6 +209,7 @@ fn type_str(phases: &mut Phases, pending: &mut Pending, delta: &mut FrameDelta, 
             repeat: false,
             modifiers: Modifiers::NONE,
             text,
+            command: None,
             stamp: Stamp::at(Instant::now()),
         });
         pending.push(Input::Key {
@@ -215,6 +218,7 @@ fn type_str(phases: &mut Phases, pending: &mut Pending, delta: &mut FrameDelta, 
             repeat: false,
             modifiers: Modifiers::NONE,
             text: InputText::EMPTY,
+            command: None,
             stamp: Stamp::at(Instant::now()),
         });
     }
@@ -1237,6 +1241,7 @@ fn size_boundary_typing_200_chars_triggers_zero_measure_and_place_and_disabled_i
             repeat: false,
             modifiers: Modifiers::NONE,
             text: InputText::EMPTY,
+            command: None,
             stamp: Stamp::at(Instant::now()),
         };
         let (v, shown) = send_inputs(&mut phases, &mut pending, &mut delta, &[down_ev, up_ev]);

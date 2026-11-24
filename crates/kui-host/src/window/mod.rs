@@ -1,11 +1,62 @@
 //! Window identity, its display, its presentation, the system's chrome over
-//! a full-screen window and the OS color scheme.
+//! a full-screen window, the OS color scheme, and (macOS) the text view
+//! that routes the window's keys through the text system.
 
 pub mod color_scheme;
 pub mod display_info;
 pub mod full_screen_chrome;
 pub mod id;
 pub mod presentation;
+#[cfg(target_os = "macos")]
+pub mod text_view;
+
+/// The text view is macOS's: elsewhere a window has none, and its keys
+/// take winit's own path.
+#[cfg(not(target_os = "macos"))]
+pub mod text_view {
+    use crate::app::host_calls::ImeMode;
+    use crate::input::{KeyNotes, TextInputEvent};
+
+    /// No text view: none can be made.
+    pub enum TextView {}
+
+    /// An installed text view.
+    pub type TextViewRef = Box<TextView>;
+
+    /// What a text view needs from the app that owns its window.
+    pub trait TextHost {
+        /// Make the window's owed host calls.
+        fn make_calls(&self, view: &TextView);
+        /// Send `input` down the window's channel.
+        fn send(&self, input: TextInputEvent, in_key: bool);
+    }
+
+    impl TextView {
+        /// None: no text view here.
+        pub fn install(
+            _window: &winit::window::Window,
+            _notes: KeyNotes,
+            _host: Box<dyn TextHost>,
+        ) -> Option<TextViewRef> {
+            None
+        }
+
+        /// Unreachable: no text view exists.
+        pub fn set_mode(&self, _mode: ImeMode) {
+            match *self {}
+        }
+
+        /// Unreachable: no text view exists.
+        pub fn focus_changed(&self, _focused: bool) {
+            match *self {}
+        }
+
+        /// Unreachable: no text view exists.
+        pub fn layers_in_order(&self) -> bool {
+            match *self {}
+        }
+    }
+}
 
 pub use color_scheme::{
     SystemAppearance, SystemColorScheme, SystemPreferencesObserver, system_low_power,

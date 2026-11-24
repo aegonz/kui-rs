@@ -640,6 +640,7 @@ mod tests {
                 modifiers: Modifiers::empty(),
                 repeat: false,
                 text: Some(key.to_string().into()),
+                command: None,
             },
             timestamp: EventTimestamp::now(),
         })
