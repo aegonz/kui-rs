@@ -1,9 +1,10 @@
 //! A wake for the main thread (macOS).
 //!
-//! An atomic latch and a `CFRunLoopSource` on the main run loop. Any
-//! thread signals it ([`ImeWake::wake`]); the main run loop then runs the
-//! source's callback once, however many signals came before it ran, in
-//! every common run-loop mode (a live resize and a menu's tracking
+//! An atomic latch ([`WakeLatch`]) and a `CFRunLoopSource` on the run loop
+//! of the thread that makes it, in its common modes: the main thread's, for
+//! the text view. Any thread signals it ([`ImeWake::wake`]); that run loop
+//! then runs the source's callback once, however many signals came before
+//! it ran, in every common mode (a live resize and a menu's tracking
 //! included).
 //!
 //! The UI thread signals the text view's wake after it stores a snapshot
@@ -12,66 +13,42 @@
 //! a signal allocates nothing, and one that finds the latch set costs one
 //! atomic swap.
 //!
-//! **Order.** The signal arms the latch ([`WakeLatch`]) after the store it
-//! announces; the callback clears it before it reads, so a store made
-//! after the read signals again, and one made before is seen.
+//! **Order.** The signal arms the latch after the store it announces; the
+//! callback clears it before it reads, so a store made after the read
+//! signals again, and one made before is seen.
+//!
+//! **Threads.** The callback runs on the thread that made the source, and
+//! [`MainWakeSource`], which owns the callback, is neither `Send` nor
+//! `Sync`: the callback, which need not be `Send`, stays on that thread,
+//! and the source leaves the run loop on it. Only [`MainWake`] crosses.
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
-use std::ptr::NonNull;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::rc::Rc;
 use std::sync::Arc;
+
+use objc2_core_foundation_03::{
+    CFRetained, CFRunLoop, CFRunLoopSource, CFRunLoopSourceContext, kCFRunLoopCommonModes,
+};
 
 use crate::app::ime_slot::{ImeWake, WakeLatch};
 
-#[repr(C)]
-struct CFRunLoopSourceContext {
-    version: isize,
-    info: *mut c_void,
-    retain: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
-    release: Option<unsafe extern "C" fn(*const c_void)>,
-    copy_description: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
-    equal: Option<unsafe extern "C" fn(*const c_void, *const c_void) -> u8>,
-    hash: Option<unsafe extern "C" fn(*const c_void) -> usize>,
-    schedule: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void)>,
-    cancel: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void)>,
-    perform: Option<unsafe extern "C" fn(*mut c_void)>,
-}
-
-#[link(name = "CoreFoundation", kind = "framework")]
-unsafe extern "C" {
-    #[allow(non_upper_case_globals)]
-    static kCFRunLoopCommonModes: *const c_void;
-    fn CFRunLoopGetMain() -> *mut c_void;
-    fn CFRunLoopSourceCreate(
-        allocator: *const c_void,
-        order: isize,
-        context: *mut CFRunLoopSourceContext,
-    ) -> *mut c_void;
-    fn CFRunLoopAddSource(run_loop: *mut c_void, source: *mut c_void, mode: *const c_void);
-    fn CFRunLoopSourceInvalidate(source: *mut c_void);
-    fn CFRunLoopSourceSignal(source: *mut c_void);
-    fn CFRunLoopWakeUp(run_loop: *mut c_void);
-    fn CFRelease(object: *const c_void);
-    #[cfg(test)]
-    fn CFRunLoopContainsSource(
-        run_loop: *mut c_void,
-        source: *mut c_void,
-        mode: *const c_void,
-    ) -> u8;
-}
-
 /// The signalling side: shared with any thread.
 pub struct MainWake {
-    latch: WakeLatch,
-    /// The source, retained until this drops.
-    source: *mut c_void,
-    /// The main run loop, which lives for the process.
-    run_loop: *mut c_void,
+    latch: Arc<WakeLatch>,
+    source: CFRetained<CFRunLoopSource>,
+    /// The run loop the source is on, retained.
+    run_loop: CFRetained<CFRunLoop>,
 }
 
 // SAFETY: CFRunLoopSourceSignal and CFRunLoopWakeUp may be called from any
-// thread, and the source stays retained until this drops; the latch is
+// thread, and CoreFoundation's retain counts are atomic; the latch is
 // atomic.
+#[allow(
+    clippy::non_send_fields_in_send_ty,
+    reason = "the binding marks neither CF type Send; the two calls made through them are thread-safe"
+)]
 unsafe impl Send for MainWake {}
 // SAFETY: as above.
 unsafe impl Sync for MainWake {}
@@ -88,36 +65,26 @@ impl ImeWake for MainWake {
     /// Signal the source, unless a signal is already pending.
     fn wake(&self) {
         if self.latch.arm() {
-            // SAFETY: a retained source on the main run loop, which lives
-            // for the process; both calls are thread-safe.
-            unsafe {
-                CFRunLoopSourceSignal(self.source);
-                CFRunLoopWakeUp(self.run_loop);
-            }
+            self.source.signal();
+            self.run_loop.wake_up();
         }
-    }
-}
-
-impl Drop for MainWake {
-    fn drop(&mut self) {
-        // SAFETY: the +1 from CFRunLoopSourceCreate, released once.
-        unsafe { CFRelease(self.source.cast_const()) };
     }
 }
 
 /// What the source's callback reaches through its `info`.
 struct Callout {
-    wake: Arc<MainWake>,
+    latch: Arc<WakeLatch>,
     run: Box<dyn Fn()>,
 }
 
-/// The main thread's side: owns the callback. Dropping it takes the source
-/// off the run loop; a signal after that does nothing.
+/// The making thread's side: owns the callback. Dropping it takes the
+/// source off the run loop; a signal after that does nothing.
 pub struct MainWakeSource {
-    /// The callout the source's `info` points at: made by `Box::leak`, read
-    /// through this pointer alone, and freed after the source is
-    /// invalidated.
-    callout: NonNull<Callout>,
+    /// The callout the source's `info` points at, held for that pointer
+    /// and never read here. The callback holds a count of its own while it
+    /// runs, so the callback may drop this.
+    _callout: Rc<Callout>,
+    wake: Arc<MainWake>,
 }
 
 impl std::fmt::Debug for MainWakeSource {
@@ -127,107 +94,159 @@ impl std::fmt::Debug for MainWakeSource {
 }
 
 impl MainWakeSource {
-    /// A source on the main run loop, in its common modes, that runs `run`
-    /// once per batch of signals. Make it on the main thread.
+    /// A source on this thread's run loop, in its common modes, that runs
+    /// `run` on this thread once per batch of signals. The text view makes
+    /// it on the main thread.
     pub fn new(run: impl Fn() + 'static) -> Self {
-        // SAFETY: CFRunLoopGetMain has no preconditions; the main run loop
-        // lives for the process.
-        let run_loop = unsafe { CFRunLoopGetMain() };
-        let mut callout = NonNull::from(Box::leak(Box::new(Callout {
-            wake: Arc::new(MainWake {
-                latch: WakeLatch::default(),
-                source: std::ptr::null_mut(),
-                run_loop,
-            }),
+        let run_loop = CFRunLoop::current().expect("every thread has a run loop");
+        let latch = Arc::new(WakeLatch::default());
+        let callout = Rc::new(Callout {
+            latch: Arc::clone(&latch),
             run: Box::new(run),
-        })));
+        });
         let mut context = CFRunLoopSourceContext {
             version: 0,
-            info: callout.as_ptr().cast(),
+            info: Rc::as_ptr(&callout).cast_mut().cast(),
             retain: None,
             release: None,
-            copy_description: None,
+            copyDescription: None,
             equal: None,
             hash: None,
             schedule: None,
             cancel: None,
             perform: Some(perform),
         };
-        // SAFETY: `context` is valid for the call (CF copies it), and
-        // `info` points at the leaked callout, which outlives the source's
-        // place on the run loop (`Drop` invalidates it first).
-        let source = unsafe { CFRunLoopSourceCreate(std::ptr::null(), 0, &raw mut context) };
-        assert!(!source.is_null(), "CFRunLoopSourceCreate failed");
-        // SAFETY: the callout was just made and nothing reads it yet: the
-        // source is on no run loop, so `perform` cannot run.
-        let wake = &mut unsafe { callout.as_mut() }.wake;
-        Arc::get_mut(wake)
-            .expect("the wake is not shared yet")
-            .source = source;
-        // SAFETY: a valid run loop and source, and a valid mode.
-        unsafe { CFRunLoopAddSource(run_loop, source, kCFRunLoopCommonModes) };
-        Self { callout }
+        // SAFETY: `context` is valid for the call (CoreFoundation copies
+        // it), with the default allocator; `info` stays valid while the
+        // source is on a run loop, since `Drop` invalidates the source
+        // before it gives up its count of the callout.
+        let source = unsafe { CFRunLoopSource::new(None, 0, &raw mut context) }
+            .expect("CFRunLoopSourceCreate failed");
+        // SAFETY: CoreFoundation's constant, set before any code runs.
+        run_loop.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
+        Self {
+            _callout: callout,
+            wake: Arc::new(MainWake {
+                latch,
+                source,
+                run_loop,
+            }),
+        }
     }
 
     /// The signalling side, for another thread.
     pub fn wake(&self) -> Arc<MainWake> {
-        // SAFETY: the callout lives until this drops, and is only read.
-        Arc::clone(&unsafe { self.callout.as_ref() }.wake)
+        Arc::clone(&self.wake)
     }
 }
 
 impl Drop for MainWakeSource {
+    /// Take the source off the run loop; the callout goes with the last
+    /// count, after a callback still running on this thread returns.
     fn drop(&mut self) {
-        // SAFETY: invalidating the retained source takes it off every run
-        // loop, so `perform` never runs again; then the callout, leaked
-        // from its box in `new`, is freed once.
-        unsafe {
-            CFRunLoopSourceInvalidate(self.callout.as_ref().wake.source);
-            drop(Box::from_raw(self.callout.as_ptr()));
-        }
+        self.wake.source.invalidate();
     }
 }
 
-unsafe extern "C" fn perform(info: *mut c_void) {
-    // SAFETY: `info` is the callout `MainWakeSource::new` installed, alive
-    // while the source is on the run loop, and only read.
-    let callout = unsafe { &*info.cast::<Callout>() };
-    let run = std::panic::AssertUnwindSafe(|| (callout.run)());
+unsafe extern "C-unwind" fn perform(info: *mut c_void) {
+    let info = info.cast_const().cast::<Callout>();
+    // SAFETY: `info` is the callout `MainWakeSource::new` installed, from
+    // `Rc::as_ptr`, alive while the source is on the run loop, which runs
+    // this on the thread that owns the `Rc`. The count taken here keeps it
+    // alive if the callback drops its source.
+    let callout = unsafe {
+        Rc::increment_strong_count(info);
+        Rc::from_raw(info)
+    };
+    let run = AssertUnwindSafe(|| (callout.run)());
     // A panic must not unwind into CoreFoundation.
-    if callout
-        .wake
-        .latch
-        .woken(|| std::panic::catch_unwind(run))
-        .is_err()
-    {
+    if callout.latch.woken(|| catch_unwind(run)).is_err() {
         std::process::abort();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        CFRunLoopContainsSource, CFRunLoopGetMain, ImeWake, MainWakeSource, kCFRunLoopCommonModes,
-    };
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
 
-    /// The source sits on the main run loop in its common modes, and
-    /// dropping its owner takes it off. Nothing runs the main run loop in a
-    /// test binary, so the callback never runs here.
+    use objc2_core_foundation_03::{CFRunLoop, kCFRunLoopCommonModes, kCFRunLoopDefaultMode};
+
+    use super::{ImeWake, MainWakeSource};
+
+    /// Run this thread's run loop once, handling what is signalled.
+    fn turn() {
+        // SAFETY: CoreFoundation's constant, set before any code runs.
+        CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, 0.0, true);
+    }
+
+    /// The source sits on this thread's run loop in its common modes, and
+    /// dropping its owner takes it off.
     #[test]
-    fn the_source_sits_on_the_main_run_loop_until_dropped() {
+    fn the_source_sits_on_the_run_loop_until_dropped() {
         let source = MainWakeSource::new(|| {});
         let wake = source.wake();
-        wake.wake();
-        let held = || {
-            // SAFETY: the main run loop and a source the wake retains, and
-            // a valid mode.
-            unsafe {
-                CFRunLoopContainsSource(CFRunLoopGetMain(), wake.source, kCFRunLoopCommonModes)
-            }
-        };
-        assert_ne!(held(), 0);
+        let run_loop = CFRunLoop::current().expect("a run loop");
+        // SAFETY: CoreFoundation's constant, set before any code runs.
+        let held =
+            || run_loop.contains_source(Some(&wake.source), unsafe { kCFRunLoopCommonModes });
+        assert!(held());
         drop(source);
-        assert_eq!(held(), 0, "invalidated");
+        assert!(!held(), "invalidated");
         wake.wake();
+    }
+
+    /// Signals before the run loop turns run the callback once, on the
+    /// making thread, whichever thread signals; a signal after the source
+    /// is dropped runs nothing.
+    #[test]
+    fn signals_run_the_callback_once_per_turn() {
+        let runs = Rc::new(Cell::new(0));
+        let count = Rc::clone(&runs);
+        let source = MainWakeSource::new(move || count.set(count.get() + 1));
+        let wake = source.wake();
+        wake.wake();
+        wake.wake();
+        turn();
+        assert_eq!(runs.get(), 1, "coalesced");
+        turn();
+        assert_eq!(runs.get(), 1, "nothing signalled");
+        let other = source.wake();
+        std::thread::spawn(move || other.wake())
+            .join()
+            .expect("signalled");
+        turn();
+        assert_eq!(runs.get(), 2, "from another thread");
+        drop(source);
+        wake.wake();
+        turn();
+        assert_eq!(runs.get(), 2, "dropped");
+    }
+
+    /// The callback may drop its own source: the callout, and what the
+    /// callback holds, outlive the call.
+    #[test]
+    fn the_callback_may_drop_its_source() {
+        /// Sets its flag when dropped.
+        struct Guard(Rc<Cell<bool>>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+        let gone = Rc::new(Cell::new(false));
+        let slot: Rc<RefCell<Option<MainWakeSource>>> = Rc::default();
+        let (guard, held, seen) = (Guard(Rc::clone(&gone)), Rc::clone(&slot), Rc::clone(&gone));
+        let source = MainWakeSource::new(move || {
+            drop(held.borrow_mut().take());
+            assert!(!seen.get(), "the callout was freed while it ran");
+            let _ = &guard;
+        });
+        let wake = source.wake();
+        *slot.borrow_mut() = Some(source);
+        wake.wake();
+        turn();
+        assert!(slot.borrow().is_none(), "dropped by the callback");
+        assert!(gone.get(), "and freed after it");
     }
 }

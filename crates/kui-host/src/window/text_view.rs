@@ -753,9 +753,14 @@ define_class!(
             }
         }
 
+        /// Whether `markedRange` names a range: from the same answer,
+        /// without counting as a range answer.
         #[unsafe(method(hasMarkedText))]
         fn has_marked_text(&self) -> bool {
-            self.ivars().marked.get() > 0
+            let prediction = self.ivars().overlay.borrow().prediction();
+            prediction.map_or(self.ivars().marked.get() > 0, |prediction| {
+                prediction.marked.is_some()
+            })
         }
 
         #[unsafe(method_id(attributedSubstringForProposedRange:actualRange:))]
@@ -797,7 +802,7 @@ define_class!(
             let at = self.convertPoint_fromView(window.convertPointFromScreen(point), None);
             #[allow(clippy::cast_possible_truncation, reason = "a point in a window fits an f32")]
             let at = Point::new(at.x as f32, at.y as f32);
-            let index = self.ivars().overlay.borrow().character_index(at);
+            let index = self.ivars().overlay.borrow_mut().character_index(at);
             index.map_or(not_found(), |index| index as NSUInteger)
         }
     }
@@ -890,6 +895,10 @@ impl TextView {
                 window.isKeyWindow() && first_responder(&window) == Some(address((**self).as_ref()))
             })
         {
+            // The UI thread stored the new owner's snapshot before it set
+            // the mode: take it, so queries the activation makes answer
+            // from it.
+            self.sync();
             context.activate();
         }
     }
@@ -1139,6 +1148,7 @@ impl TextView {
         if let Some(context) = self.text_context()
             && window.isKeyWindow()
         {
+            self.sync();
             context.activate();
         }
         true
@@ -1167,7 +1177,13 @@ impl TextView {
         let string = NSString::from_str(&String::from_utf16_lossy(units));
         set_actual(actual, covered);
         drop(overlay);
-        let font = NSFont::systemFontOfSize(f64::from(font_size.max(1.0)));
+        // 0 asks for the system's default size, for a field that gave none.
+        let size = if font_size.is_finite() && font_size > 0.0 {
+            f64::from(font_size)
+        } else {
+            0.0
+        };
+        let font = NSFont::systemFontOfSize(size);
         // SAFETY: AppKit's constant, a static string.
         let key = unsafe { NSFontAttributeName };
         let attributes =
@@ -1217,10 +1233,11 @@ fn ns_range(range: Utf16Range) -> NSRange {
 
 /// Write `covered` to AppKit's out-parameter, when it gave one.
 fn set_actual(actual: *mut NSRange, covered: Utf16Range) {
-    // SAFETY: AppKit passes null or a valid pointer to an NSRange for the
-    // call's length.
-    if let Some(actual) = unsafe { actual.as_mut() } {
-        *actual = ns_range(covered);
+    if !actual.is_null() {
+        // SAFETY: AppKit passes null or a valid, aligned pointer to an
+        // NSRange for the call's length, which may be uninitialised: it is
+        // written, never read or borrowed.
+        unsafe { actual.write(ns_range(covered)) };
     }
 }
 

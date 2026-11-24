@@ -26,7 +26,7 @@ use kui_core::phase::{
 use kui_core::slots::At;
 use kui_counters::alloc::Counting;
 use kui_frame::timings::FrameTimings;
-use kui_frame::{ControlFlow, FrameInfo, FrameKind, LatchPoint, Produce, SlotIndex};
+use kui_frame::{ControlFlow, FrameInfo, FrameKind, LatchPoint, Produce, SlotIndex, SlotOutcome};
 use kui_host::app::event_clock::EventClock;
 use kui_host::app::host_calls::{HostCallCell, HostCallSink, ImeMode};
 use kui_host::app::ime_slot::{ImeSlot, ImeSlotTx, ImeWake, ime_slot};
@@ -1472,6 +1472,27 @@ fn the_text_client_is_woken_for_a_store_it_acts_on() {
     assert_eq!(wakes.take(), 0, "the wake waits for the present call");
     UiCore::<()>::presented_call(&mut core.core, &FrameTimings::new(core.frames));
     assert_eq!(wakes.take(), 1, "then goes");
+    let typed = text_input(
+        TextInputEvent::Insert {
+            text: "c".into(),
+            replace: None,
+        },
+        core.now,
+    );
+    core.event(&typed);
+    {
+        let mut lease = core.core.lease();
+        lease.body_mut::<Board>(root).unwrap().kid = [20.0, 20.0];
+        lease.dirty(root, LaneBits::from_bits(1 << PLACE | 1 << PAINT));
+    }
+    assert!(core.build(), "the frame presents");
+    assert_eq!(wakes.take(), 0, "the wake waits");
+    UiCore::<()>::skipped(&mut core.core, core.frames, SlotOutcome::SurfaceLost);
+    assert_eq!(
+        wakes.take(),
+        1,
+        "and goes when the frame never reaches the glass"
+    );
     core.core
         .lease()
         .set_flags(root, POINTER_KEYS | NodeFlags::FOCUSABLE)
