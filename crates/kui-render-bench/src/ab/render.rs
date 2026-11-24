@@ -258,7 +258,10 @@ fn run_one(name: &str, grid: MakeGrid, phase: Phase, drawn: Drawn) -> WorkloadRu
 /// Run [`COMPOSITE_ONLY`] as [`run_one`] runs a scene: [`WARMUP`] and
 /// [`FRAMES`] frames, each started once the last has completed (that wait
 /// outside the measured interval), each the encoder, the composite,
-/// `finish` and the submit on this thread.
+/// `finish` and the submit on this thread. As in [`run_one`], one more
+/// reading spans every measured frame and every wait, to the last frame's
+/// completion (F-192 Part C), and a planted regression (`ab-plant` only)
+/// reads the warm-up's frames.
 ///
 /// # Panics
 ///
@@ -267,19 +270,33 @@ fn run_composite(name: &str) -> WorkloadRun {
     let shared = DeviceShared::new(&DeviceOptions::from_env())
         .unwrap_or_else(|error| panic!("{error}: {name} needs a GPU adapter"));
     let mut run = CompositeOnly::new(&shared);
+    let mut warmup = plant::Warmup::default();
     for _ in 0..WARMUP {
         run.wait();
+        let mark = warmup.start();
         run.frame();
+        warmup.add(mark);
     }
     let mut tally = Tally::default();
-    for _ in 0..FRAMES {
-        run.wait();
+    // The warm-up's last frame completes before the span opens and before
+    // the plant measures its hand-off, as in `run_one`.
+    run.wait();
+    let plant = warmup.plant(FRAMES);
+    let span = CpuReading::start();
+    for frame in 0..FRAMES {
+        if frame > 0 {
+            run.wait();
+        }
         let before = Mark::start();
         run.frame();
+        plant.frame();
         let after = Mark::end();
+        plant.helper();
         tally.add(before, after, 1, 1);
     }
     run.wait();
+    tally.span(span, CpuReading::end());
+    plant.finish();
     tally.into_run(name.to_owned(), TOOL.is_advisory(name))
 }
 
