@@ -522,39 +522,52 @@ fn fixed_blocks_keep_their_colours() {
 }
 
 /// An always-dark strip: a fixed chrome block, and the window's palette
-/// solved under the strip's scheme. A switch of the window's scheme
-/// writes neither (the strip's accent is solved against the chrome it
-/// draws on, not the window's); a switch of the window's palette writes
-/// the strip's accent in the new palette, still under the strip's
-/// scheme. A pinned pair follows neither.
+/// solved under the strip's scheme. Each block is solved as its pair
+/// names when made, under the window's slate: the strip's accent under
+/// the strip's scheme, a pinned pair as pinned. A switch of the window's
+/// palette writes the strip's accent in the new palette, still under the
+/// strip's scheme; a switch of the window's scheme writes neither (the
+/// strip's accent is solved against the chrome it draws on, not the
+/// window's). The pinned pair follows neither.
 #[test]
 fn an_accent_under_a_fixed_chrome_is_solved_against_it() {
     let mut w = Window::new(&THEME, &keys(), &[], 1.0);
     let themes = w.themes();
-    let (slate, teal, chrome, ink, pinned) = {
+    let (slate, teal) = {
         let mut lease = w.phases.lease();
         let slate = themes.add_scheme(&mut lease, SLATE);
-        let teal = themes.add_palette(&mut lease, TEAL);
-        let dark = SchemeId::INSTALLED;
+        (slate, themes.add_palette(&mut lease, TEAL))
+    };
+    assert!(themes.set_scheme(&mut w.phases.lease(), slate));
+    w.frame_palette();
+    let dark = SchemeId::INSTALLED;
+    let (chrome, ink, pinned) = {
+        let mut lease = w.phases.lease();
         let chrome = themes.fixed_chrome(&mut lease, dark).expect("room");
         let ink = themes.fixed_accent(&mut lease, None, Some(dark));
-        let pinned = themes.fixed_accent(&mut lease, Some(PaletteId::INSTALLED), Some(dark));
-        (
-            slate,
-            teal,
-            chrome,
-            ink.expect("room"),
-            pinned.expect("room"),
-        )
+        let pinned = themes.fixed_accent(&mut lease, Some(teal), Some(dark));
+        (chrome, ink.expect("room"), pinned.expect("room"))
     };
-    w.frame_palette();
-    assert!(themes.set_scheme(&mut w.phases.lease(), slate));
+    assert!(chrome.base() < ink.base() && ink.base() < pinned.base());
+    let titanium = &Scheme::DARK_TITANIUM;
+    let persimmon = Palette::PERSIMMON;
     let (_, writes) = w.frame_palette();
-    assert_eq!(writes.len(), 1);
+    assert_eq!(writes.len(), 1, "the three blocks, one range");
     assert_eq!(
-        (writes[0].0, writes[0].1.len()),
-        (1, CHROME_TOKENS + ACCENT_TOKENS),
-        "the ambient blocks alone: the strip's chrome and accent are left"
+        slots(&writes[0], chrome.base(), CHROME_TOKENS),
+        titanium.entries()
+    );
+    assert_ne!(persimmon.entries(titanium), persimmon.entries(&SLATE));
+    assert_eq!(
+        slots(&writes[0], ink.base(), ACCENT_TOKENS),
+        persimmon.entries(titanium),
+        "made: the strip's accent, under the strip's scheme"
+    );
+    assert_ne!(TEAL.entries(titanium), persimmon.entries(&SLATE));
+    assert_eq!(
+        slots(&writes[0], pinned.base(), ACCENT_TOKENS),
+        TEAL.entries(titanium),
+        "made: the pinned pair, as pinned"
     );
     assert!(themes.set_palette(&mut w.phases.lease(), teal));
     let (_, writes) = w.frame_palette();
@@ -568,8 +581,7 @@ fn an_accent_under_a_fixed_chrome_is_solved_against_it() {
         ),
         "the ambient accent to the strip's accent: the pinned pair is left"
     );
-    assert!(chrome.base() < ink.base() && ink.base() < pinned.base());
-    assert_ne!(TEAL.entries(&SLATE), TEAL.entries(&Scheme::DARK_TITANIUM));
+    assert_ne!(TEAL.entries(&SLATE), TEAL.entries(titanium));
     assert_eq!(
         slots(&writes[0], AccentBlock::AMBIENT.base(), ACCENT_TOKENS),
         TEAL.entries(&SLATE),
@@ -577,8 +589,16 @@ fn an_accent_under_a_fixed_chrome_is_solved_against_it() {
     );
     assert_eq!(
         slots(&writes[0], ink.base(), ACCENT_TOKENS),
-        TEAL.entries(&Scheme::DARK_TITANIUM),
+        TEAL.entries(titanium),
         "the strip's accent, under the strip's scheme"
+    );
+    assert!(themes.set_scheme(&mut w.phases.lease(), dark));
+    let (_, writes) = w.frame_palette();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(
+        (writes[0].0, writes[0].1.len()),
+        (1, CHROME_TOKENS + ACCENT_TOKENS),
+        "the ambient blocks alone: the strip's chrome and accent are left"
     );
 }
 
@@ -985,16 +1005,18 @@ fn register(lease: &mut Lease<'_>, themes: Themes) -> (FeelId, SchemeId, Palette
     (square, slate, themes.add_palette(lease, TEAL))
 }
 
-/// Step 4's scope: holding Rubber, its look taking a fixed chrome block,
-/// naming one key.
+/// Step 4's scope: holding Rubber, its look taking a fixed chrome block
+/// and the window's palette solved under that chrome's scheme, naming a
+/// key and a Primary key, which draws accent tokens.
 fn scope_step(lease: &mut Lease<'_>, themes: Themes, st: StateId<Model>) -> Look {
     let scope = themes.add_scope(lease, Some(FeelId::INSTALLED));
-    let chrome = themes
-        .fixed_chrome(lease, SchemeId::INSTALLED)
-        .expect("room");
-    let look = scope.with_chrome(chrome);
+    let dark = SchemeId::INSTALLED;
+    let chrome = themes.fixed_chrome(lease, dark).expect("room");
+    let accent = themes.fixed_accent(lease, None, Some(dark)).expect("room");
+    let look = scope.with_chrome(chrome).with_accent(accent);
+    let keys = vec![Spec::new(10), Spec::new(11).finish(Finish::Primary)];
     lease.update(st, |model, marks| {
-        model.scoped.set(marks, (Some(look), vec![Spec::new(10)]));
+        model.scoped.set(marks, (Some(look), keys));
     });
     scope
 }
