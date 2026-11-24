@@ -158,9 +158,14 @@ unsafe extern "C-unwind" fn perform(info: *mut c_void) {
         Rc::increment_strong_count(info);
         Rc::from_raw(info)
     };
-    let run = AssertUnwindSafe(|| (callout.run)());
-    // A panic must not unwind into CoreFoundation.
-    if callout.latch.woken(|| catch_unwind(run)).is_err() {
+    // A panic must not unwind into CoreFoundation: the callback, and the
+    // callout's last drop when the callback dropped its source, run inside
+    // the barrier.
+    let run = AssertUnwindSafe(move || {
+        callout.latch.woken(|| (callout.run)());
+        drop(callout);
+    });
+    if catch_unwind(run).is_err() {
         std::process::abort();
     }
 }

@@ -363,7 +363,7 @@ pub struct TextViewIvars {
     /// inside its own calls.
     overlay: RefCell<ImeOverlay>,
     /// The UI thread's wake, set at install: it takes the slot's latest
-    /// snapshot ([`TextView::woken`]).
+    /// snapshot ([`TextView::sync`]).
     wake: OnceCell<MainWakeSource>,
     /// The mode the host last set.
     mode: Cell<ImeMode>,
@@ -862,7 +862,7 @@ impl TextView {
         let view = Weak::from_retained(&this);
         let _ = this.ivars().wake.set(MainWakeSource::new(move || {
             if let Some(view) = view.load() {
-                view.woken();
+                view.sync();
             }
         }));
         winit.addSubview(&this);
@@ -1005,40 +1005,38 @@ impl TextView {
         }
     }
 
-    /// The UI thread's wake: take its snapshot now, unless the input
-    /// context has an event; [`TextView::handle`] takes it on the return.
-    fn woken(&self) {
-        if !self.ivars().handling.get() {
-            self.sync();
-        }
-    }
-
     /// Hand `event` to the input context, with `run` as the key the text
     /// system has meanwhile; whether it took the event, and the run as it
-    /// came back. A wake that comes while it has the event (the input
-    /// method's round trip can run the run loop) waits, and the snapshot is
-    /// taken on the return, once the run is over, outside the text
-    /// callbacks.
+    /// came back. A turn of the run loop while it has the event (the input
+    /// method's round trip can run one) takes no snapshot, and the
+    /// outermost call takes it on the return, once the run is over, outside
+    /// the text callbacks. A nested call restores the outer one's run.
     fn handle(
         &self,
         context: &NSTextInputContext,
         event: &NSEvent,
         run: Option<KeyRun>,
     ) -> (bool, Option<KeyRun>) {
-        self.ivars().run.set(run);
-        self.ivars().handling.set(true);
+        let outer_run = self.ivars().run.replace(run);
+        let outer = self.ivars().handling.replace(true);
         let took = context.handleEvent(event);
-        self.ivars().handling.set(false);
-        let run = self.ivars().run.take();
-        self.sync();
+        self.ivars().handling.set(outer);
+        let run = self.ivars().run.replace(outer_run);
+        if !outer {
+            self.sync();
+        }
         (took, run)
     }
 
     /// Take the UI thread's latest snapshot: a composition its barrier
     /// ended is discarded, and a changed one asks the input method to ask
-    /// for the characters' rects again. Call it outside AppKit's text
-    /// callbacks; with nothing new it costs one atomic load.
+    /// for the characters' rects again. With nothing new it costs one
+    /// atomic load. While the input context has an event it takes nothing:
+    /// [`TextView::handle`] takes it on the return.
     pub fn sync(&self) {
+        if self.ivars().handling.get() {
+            return;
+        }
         let Some(snapshot) = self.ivars().slot.take() else {
             return;
         };

@@ -139,9 +139,6 @@ objc2-metal-03 = { package = "objc2-metal", version = "0.3.2", default-features 
     "MTLDrawable",
     "block2",
 ] }
-# K7a (S-05): `CGDisplayIsBuiltin`, a safe binding in this version. The
-# package is already in Cargo.lock (wgpu-hal, arboard); the `libc` feature
-# adds a lock edge to the existing libc package and no new package.
 # The text view's wake: a run-loop source (kui-host `window/main_wake.rs`).
 # The package is already in Cargo.lock; this adds an edge to it.
 objc2-core-foundation-03 = { package = "objc2-core-foundation", version = "0.3.2", default-features = false, features = [
@@ -150,6 +147,9 @@ objc2-core-foundation-03 = { package = "objc2-core-foundation", version = "0.3.2
     # `CFRunLoopRunInMode` takes a `CFTimeInterval` (the wake's tests).
     "CFDate",
 ] }
+# K7a (S-05): `CGDisplayIsBuiltin`, a safe binding in this version. The
+# package is already in Cargo.lock (wgpu-hal, arboard); the `libc` feature
+# adds a lock edge to the existing libc package and no new package.
 objc2-core-graphics-03 = { package = "objc2-core-graphics", version = "0.3.2", default-features = false, features = [
     "std",
     "CGDirectDisplay",
