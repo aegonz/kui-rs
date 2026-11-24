@@ -1,0 +1,447 @@
+//! [`Ui`]: the scoped builder a component's view is written with.
+
+use std::panic::Location;
+
+use kui_core::layout::{
+    Align2, AlignBox, Axis, EdgeInsets, Flex, Padding, ParentData, SizedBox, Stack,
+};
+use kui_core::node::{MountSpec, NodeError, NodeId, NodeKind};
+use kui_core::phase::{Body, Kids, Named};
+
+use crate::container::{Container, Laid};
+use crate::key;
+use crate::widget::Widget;
+
+/// The builder a view names its nodes with.
+///
+/// Each call names one node under the current parent, in order, and a
+/// container's call takes a closure that names that container's
+/// children, nested. So a view is one depth-first pass over Rust's own
+/// `if`, `match` and `for`; see the crate doc for what each call costs.
+///
+/// **Keys.** A node's key is its call site (file, line and column) mixed
+/// into its scope's seed, so an `if` that adds a node moves no other node.
+/// A call site reached twice under one parent (a loop, a helper called
+/// twice, two calls in one macro invocation) needs its own key:
+/// [`Self::key`] for one node (a list item's id), [`Self::keyed`] for the
+/// nodes of a closure, or [`Self::scope`] for a helper's nodes, seeded by
+/// the scope's own call site. A debug build stops at a site reached twice;
+/// a release build matches such nodes by position.
+///
+/// A helper that names nodes takes `&mut Ui<'_>` and is called through
+/// [`Self::scope`] when it is called more than once under one parent. It
+/// is not `#[track_caller]`: that would give each of its calls its
+/// caller's site, the same one.
+pub struct Ui<'k> {
+    kids: Kids<'k>,
+    seed: u64,
+    /// The key last named and its call site, for the key-stability test
+    /// (`last_key`, `last_site`): two words written for each node named.
+    last: (u64, Option<&'static Location<'static>>),
+    /// The builder's depth among the live ones (`key::seen`).
+    #[cfg(debug_assertions)]
+    depth: usize,
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "a naming call is inlined into the view so its site is a constant there and its key folds \
+              (key.rs); the node's binding stays out of line"
+)]
+impl<'k> Ui<'k> {
+    /// A builder over the reconcile `kids`: a body's Build makes one over
+    /// [`kui_core::phase::BuildCx::kids`] to name its children as a view.
+    /// It ends when it is dropped, unmounting the children it did not name.
+    #[inline]
+    pub fn new(kids: Kids<'k>) -> Self {
+        Self {
+            kids,
+            seed: 0,
+            last: (0, None),
+            #[cfg(debug_assertions)]
+            depth: key::seen::enter(),
+        }
+    }
+
+    /// Name a widget or a component: one node, `widget` its props. Equal
+    /// props keep it and run nothing at it; a component, whose own Build
+    /// names its children, is then skipped whole. `None` when the node
+    /// table refused the mount (a debug build stops there).
+    #[inline(always)]
+    #[track_caller]
+    pub fn add<W: Widget>(&mut self, widget: W) -> Option<NodeId> {
+        self.next().add(widget)
+    }
+
+    /// Name a container (`container` its configuration) and, nested,
+    /// its children: `children` names them. `None` when the node table
+    /// refused the mount (a debug build stops there; a release build then
+    /// skips `children`).
+    #[inline(always)]
+    #[track_caller]
+    pub fn container<C: Container>(
+        &mut self,
+        container: C,
+        children: impl FnOnce(&mut Ui<'_>),
+    ) -> Option<NodeId> {
+        self.next().container(container, children)
+    }
+
+    /// A [`Flex`] column of the children `children` names: `flex` with its
+    /// axis set to [`Axis::Column`].
+    #[inline(always)]
+    #[track_caller]
+    pub fn column(&mut self, flex: Flex, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
+        self.next().column(flex, children)
+    }
+
+    /// A [`Flex`] row of the children `children` names: `flex` with its
+    /// axis set to [`Axis::Row`].
+    #[inline(always)]
+    #[track_caller]
+    pub fn row(&mut self, flex: Flex, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
+        self.next().row(flex, children)
+    }
+
+    /// A [`Stack`] of the children `children` names.
+    #[inline(always)]
+    #[track_caller]
+    pub fn stack(&mut self, stack: Stack, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
+        self.next().stack(stack, children)
+    }
+
+    /// The children `children` names, inside `insets` ([`Padding`]).
+    #[inline(always)]
+    #[track_caller]
+    pub fn padding(
+        &mut self,
+        insets: EdgeInsets,
+        children: impl FnOnce(&mut Ui<'_>),
+    ) -> Option<NodeId> {
+        self.next().padding(insets, children)
+    }
+
+    /// The children `children` names, within `sized`'s bounds.
+    #[inline(always)]
+    #[track_caller]
+    pub fn sized(&mut self, sized: SizedBox, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
+        self.next().sized(sized, children)
+    }
+
+    /// The children `children` names, placed by `align` in all the space
+    /// the node may take ([`AlignBox`]).
+    #[inline(always)]
+    #[track_caller]
+    pub fn align(&mut self, align: Align2, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
+        self.next().align(align, children)
+    }
+
+    /// The next node with explicit key `key` (mixed with the call's site,
+    /// so two loops under one parent may use the same ids): for a list
+    /// item, keyed by its id so it keeps its node when the list reorders.
+    #[inline]
+    pub const fn key(&mut self, key: u64) -> Next<'_, 'k> {
+        Next {
+            ui: self,
+            key: Some(key),
+            data: ParentData::NONE,
+        }
+    }
+
+    /// The next node with flex factor `flex` in its [`Flex`] parent
+    /// ([`ParentData::flex`]). A node named without one has none: the
+    /// factor is the call's, not a setting that stays.
+    #[inline]
+    pub const fn flex(&mut self, flex: u16) -> Next<'_, 'k> {
+        self.data(ParentData::flex(flex))
+    }
+
+    /// The next node with parent data `data`.
+    #[inline]
+    pub const fn data(&mut self, data: ParentData) -> Next<'_, 'k> {
+        Next {
+            ui: self,
+            key: None,
+            data,
+        }
+    }
+
+    /// Run `scope` with a seed of its own, from this call's site: the
+    /// nodes a helper names keep apart from another call's of the same
+    /// helper under the same parent.
+    #[inline(always)]
+    #[track_caller]
+    pub fn scope<R>(&mut self, scope: impl FnOnce(&mut Self) -> R) -> R {
+        let seed = key::site(self.seed, Location::caller());
+        self.seeded(seed, scope)
+    }
+
+    /// Run `scope` with a seed of its own, from `key` (and this call's
+    /// site): for a list item that names several nodes.
+    #[inline(always)]
+    #[track_caller]
+    pub fn keyed<R>(&mut self, key: u64, scope: impl FnOnce(&mut Self) -> R) -> R {
+        let seed = key::explicit(self.seed, Location::caller(), key);
+        self.seeded(seed, scope)
+    }
+
+    /// The key of the node last named, for the key-stability test. Not
+    /// for apps.
+    #[doc(hidden)]
+    pub const fn last_key(&self) -> u64 {
+        self.last.0
+    }
+
+    /// The call site of the node last named, for the key-stability test.
+    /// Not for apps.
+    #[doc(hidden)]
+    pub const fn last_site(&self) -> Option<&'static Location<'static>> {
+        self.last.1
+    }
+
+    /// The seed of this builder's scope, for the key-stability test. Not
+    /// for apps.
+    #[doc(hidden)]
+    pub const fn seed(&self) -> u64 {
+        self.seed
+    }
+
+    #[inline]
+    const fn next(&mut self) -> Next<'_, 'k> {
+        self.data(ParentData::NONE)
+    }
+
+    /// Run `scope` with this builder seeded `seed`, then give the outer
+    /// seed back, on an unwind too.
+    fn seeded<R>(&mut self, seed: u64, scope: impl FnOnce(&mut Self) -> R) -> R {
+        /// The builder in a scope, and the seed it had outside.
+        struct Scoped<'u, 'k>(&'u mut Ui<'k>, u64);
+
+        impl Drop for Scoped<'_, '_> {
+            fn drop(&mut self) {
+                self.0.seed = self.1;
+            }
+        }
+
+        let outer = std::mem::replace(&mut self.seed, seed);
+        let scoped = Scoped(self, outer);
+        scope(&mut *scoped.0)
+    }
+
+    /// A debug build stops when this builder named `key` already: the
+    /// call at `at`, with explicit key `explicit` if it gave one.
+    #[cfg(debug_assertions)]
+    fn first(&self, key: u64, at: &Location<'_>, explicit: Option<u64>) {
+        let first = key::seen::first(self.depth, key);
+        match explicit {
+            None => assert!(
+                first,
+                "the builder call at {at} was reached twice under one parent: give each call \
+                 its own key (`Ui::key`, `Ui::keyed`), or call the helper that names it through \
+                 `Ui::scope`"
+            ),
+            Some(id) => assert!(
+                first,
+                "the key {id} was given twice at {at} under one parent: the ids a list is keyed \
+                 by must differ"
+            ),
+        }
+    }
+
+    /// Name the node of `key`, a `B` bound to `props`, with parent data
+    /// `data`: a mount takes `spec`; a rebind re-applies its reserve and
+    /// flags, which follow the props; a kept node keeps them. `None` when
+    /// the node table refused the mount.
+    ///
+    /// Out of line: the naming calls are inlined into the view for their
+    /// keys, and one call here per node keeps the view's code small.
+    #[inline(never)]
+    fn bind<B: Body, P: PartialEq + Send + 'static>(
+        &mut self,
+        key: u64,
+        at: &'static Location<'static>,
+        spec: MountSpec,
+        props: P,
+        make: impl FnOnce() -> B,
+        data: ParentData,
+    ) -> Option<NodeId> {
+        self.last = (key, Some(at));
+        let (node, named) = match self.kids.child_named(key, spec, props, make) {
+            Ok(named) => named,
+            Err(error) => {
+                refused(at, error);
+                return None;
+            }
+        };
+        self.kids
+            .set_parent_data(node, data)
+            .expect("a node just named is mounted");
+        if named == Named::Rebound {
+            self.kids
+                .set_reserve(node, spec.reserve)
+                .expect("a node just named is mounted");
+            // Refused, the node keeps its old flags until its props next
+            // change; it is named all the same, with its new props, reserve
+            // and parent data.
+            if let Err(error) = self.kids.set_flags(node, spec.flags) {
+                refused(at, error);
+            }
+        }
+        Some(node)
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for Ui<'_> {
+    fn drop(&mut self) {
+        key::seen::leave(self.depth);
+    }
+}
+
+/// The node table refused the node named at `at`, or its new flags: a
+/// debug build stops. A release build goes on, and with the `metrics`
+/// feature counts it (`metrics::refusals`): a refused mount names
+/// nothing, and is tried again at each Build that names it; refused flags
+/// leave the node its old ones until its props next change.
+#[cold]
+fn refused(at: &Location<'_>, error: NodeError) {
+    #[cfg(feature = "metrics")]
+    crate::metrics::note_refusal();
+    debug_assert!(
+        false,
+        "the node table refused the node named at {at}: {error:?}"
+    );
+}
+
+/// The next node's key and parent data ([`Ui::key`], [`Ui::flex`]),
+/// then its call: [`Self::add`] or a container's, as [`Ui`] has them.
+#[must_use = "it names no node until a call names one"]
+pub struct Next<'u, 'k> {
+    ui: &'u mut Ui<'k>,
+    key: Option<u64>,
+    data: ParentData,
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "as `Ui`'s: the site's key folds in the view; the binding stays out of line"
+)]
+impl Next<'_, '_> {
+    /// With explicit key `key` ([`Ui::key`]).
+    #[inline]
+    pub const fn key(mut self, key: u64) -> Self {
+        self.key = Some(key);
+        self
+    }
+
+    /// With flex factor `flex` ([`Ui::flex`]): it replaces the whole
+    /// parent data, so `.data(ParentData::loose(2)).flex(1)` drops the
+    /// loose fit.
+    #[inline]
+    pub const fn flex(mut self, flex: u16) -> Self {
+        self.data = ParentData::flex(flex);
+        self
+    }
+
+    /// With parent data `data` ([`Ui::data`]).
+    #[inline]
+    pub const fn data(mut self, data: ParentData) -> Self {
+        self.data = data;
+        self
+    }
+
+    /// [`Ui::add`].
+    #[inline(always)]
+    #[track_caller]
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "`ui.key(id).add(widget)` names a node; nothing here adds numbers"
+    )]
+    pub fn add<W: Widget>(self, widget: W) -> Option<NodeId> {
+        let at = Location::caller();
+        let key = self.key_at(at);
+        let spec = widget.spec();
+        self.ui.bind(key, at, spec, widget, W::make, self.data)
+    }
+
+    /// [`Ui::container`].
+    #[inline(always)]
+    #[track_caller]
+    pub fn container<C: Container>(
+        self,
+        container: C,
+        children: impl FnOnce(&mut Ui<'_>),
+    ) -> Option<NodeId> {
+        let at = Location::caller();
+        let key = self.key_at(at);
+        let spec = MountSpec::new(NodeKind::new(0));
+        let ui = self.ui;
+        let node = ui.bind(key, at, spec, container, Laid::<C>::new, self.data)?;
+        let mut nested = Ui::new(ui.kids.nest(node));
+        children(&mut nested);
+        Some(node)
+    }
+
+    /// [`Ui::column`].
+    #[inline(always)]
+    #[track_caller]
+    pub fn column(self, flex: Flex, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
+        let flex = Flex {
+            axis: Axis::Column,
+            ..flex
+        };
+        self.container(flex, children)
+    }
+
+    /// [`Ui::row`].
+    #[inline(always)]
+    #[track_caller]
+    pub fn row(self, flex: Flex, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
+        let flex = Flex {
+            axis: Axis::Row,
+            ..flex
+        };
+        self.container(flex, children)
+    }
+
+    /// [`Ui::stack`].
+    #[inline(always)]
+    #[track_caller]
+    pub fn stack(self, stack: Stack, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
+        self.container(stack, children)
+    }
+
+    /// [`Ui::padding`].
+    #[inline(always)]
+    #[track_caller]
+    pub fn padding(self, insets: EdgeInsets, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
+        self.container(Padding { insets }, children)
+    }
+
+    /// [`Ui::sized`].
+    #[inline(always)]
+    #[track_caller]
+    pub fn sized(self, sized: SizedBox, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
+        self.container(sized, children)
+    }
+
+    /// [`Ui::align`].
+    #[inline(always)]
+    #[track_caller]
+    pub fn align(self, align: Align2, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
+        self.container(AlignBox { align }, children)
+    }
+
+    /// The key of the call at `at`; a debug build stops when the builder
+    /// named it already.
+    #[inline(always)]
+    fn key_at(&self, at: &Location<'_>) -> u64 {
+        let key = match self.key {
+            None => key::site(self.ui.seed, at),
+            Some(key) => key::explicit(self.ui.seed, at, key),
+        };
+        #[cfg(debug_assertions)]
+        self.ui.first(key, at, self.key);
+        key
+    }
+}

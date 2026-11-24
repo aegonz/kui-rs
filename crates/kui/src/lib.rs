@@ -8,9 +8,15 @@
 //! - The crates it joins, whole: [`core`] (kui-core: the cells, the node
 //!   table and the phases), [`app`] (kui-app: the window on screen),
 //!   [`types`] (kui-types: geometry and colour), [`records`] (kui-records:
-//!   what a frame draws) and [`text`] (kui-text: fonts and shaping).
+//!   what a frame draws), [`text`] (kui-text: fonts and shaping) and
+//!   [`widgets`] (kui-widgets: the view builder, components and the
+//!   containers).
 //! - With the `testing` feature, `kui::testing`: kui-app's headless
 //!   harness, a window stepped one refresh at a time on a scripted clock.
+//! - With the `metrics` feature, `kui::widgets::metrics`: the count of the
+//!   node table's refusals of the builder, which a release build goes on
+//!   past. It turns on nothing else (kui-app's and kui-text's own
+//!   `metrics` stay off).
 //!
 //! Glob the two modules, never `kui::*`: that would bring [`core`] into
 //! scope, and a path that starts `core::` would then mean kui-core rather
@@ -58,6 +64,89 @@
 //! let _ = run::<(), fn(Viewport), fn(&mut kui::app::CoreWindow)>;
 //! ```
 //!
+//! A view, from the prelude alone: a component names its nodes with the
+//! builder, and a window's root shows it.
+//!
+//! ```
+//! use kui::prelude::*;
+//!
+//! /// A title bar: its own component, so an equal one is skipped whole.
+//! #[derive(PartialEq)]
+//! struct Bar;
+//!
+//! impl Component for Bar {
+//!     fn view(&self, _rd: &Rd<'_, lane::Build>, _ui: &mut Ui<'_>) {}
+//! }
+//!
+//! #[derive(PartialEq)]
+//! struct Screen {
+//!     rows: Vec<u64>,
+//! }
+//!
+//! impl Component for Screen {
+//!     fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+//!         ui.padding(EdgeInsets::all(8.0), |ui| {
+//!             let column = Flex::column().main(Main::Center).cross(Cross::Stretch);
+//!             ui.column(column.main_size(MainSize::Max), |ui| {
+//!                 ui.add(Bar);
+//!                 let fit = Stack { fit: StackFit::Expand, ..Stack::default() };
+//!                 ui.flex(1).stack(fit, |ui| {
+//!                     for &id in &self.rows {
+//!                         ui.keyed(id, |ui| {
+//!                             ui.sized(SizedBox::height(20.0), |_| {});
+//!                         });
+//!                     }
+//!                 });
+//!                 let top = Align2::new(Align::Center, Align::Min);
+//!                 ui.data(ParentData::NONE).align(top, |_| {});
+//!             });
+//!         });
+//!     }
+//! }
+//!
+//! let root = Root(Screen { rows: vec![1, 2] });
+//! let _ = kui::core::phase::Phases::new(Config::default(), || {}, root);
+//! ```
+//!
+//! A widget and a component in one file, with both globs: no name clashes
+//! between them.
+//!
+//! ```
+//! use kui::body::*;
+//! use kui::prelude::*;
+//!
+//! /// A dot at `.0`: a widget, its body measured 4 points square.
+//! #[derive(PartialEq)]
+//! struct Dot(Point);
+//!
+//! struct DotBody;
+//!
+//! impl Body for DotBody {
+//!     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+//!         cx.constraints().constrain(Size::new(4.0, 4.0))
+//!     }
+//! }
+//!
+//! impl Widget for Dot {
+//!     type Body = DotBody;
+//!
+//!     fn make() -> DotBody {
+//!         DotBody
+//!     }
+//! }
+//!
+//! #[derive(PartialEq)]
+//! struct Dots;
+//!
+//! impl Component for Dots {
+//!     fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+//!         ui.add(Dot(Point::new(1.0, 2.0)));
+//!     }
+//! }
+//!
+//! let _ = kui::core::phase::Phases::new(Config::default(), || {}, Root(Dots));
+//! ```
+//!
 //! A body with every hook, from `kui::body` alone:
 //!
 //! ```
@@ -102,6 +191,7 @@ pub use kui_core as core;
 pub use kui_records as records;
 pub use kui_text as text;
 pub use kui_types as types;
+pub use kui_widgets as widgets;
 
 /// Declare a state whose every field is a cell (kui-core's `state!`).
 pub use kui_core::state;
@@ -132,6 +222,18 @@ pub mod prelude {
     };
     // Geometry and colour (kui-types), the window's size among them.
     pub use kui_types::{Color, Point, Size};
+    // A view: a component, the builder it names its nodes with, the
+    // window root that shows one (kui-widgets), and what its view reads
+    // through (kui-core's, as `kui::body` names them).
+    pub use kui_core::phase::{Rd, lane};
+    pub use kui_widgets::{Component, Root, Ui};
+    // The containers a view lays its nodes out in, how they align and fit
+    // their children, and a child's place in its parent's layout
+    // (kui-core).
+    pub use kui_core::layout::{
+        Align, Align2, Cross, EdgeInsets, Flex, Main, MainSize, ParentData, SizedBox, Stack,
+        StackFit,
+    };
 }
 
 /// What a widget writer names: a body, its lane contexts, the input it
@@ -157,4 +259,6 @@ pub mod body {
     // Its node: the mount, and where among its siblings it goes.
     pub use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeId, NodeKind, RecordReserve};
     pub use kui_core::slots::At;
+    // A node a view names with a body of its own (kui-widgets).
+    pub use kui_widgets::Widget;
 }

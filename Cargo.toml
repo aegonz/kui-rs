@@ -26,6 +26,7 @@ kui-records = { path = "crates/kui-records" }
 kui-render = { path = "crates/kui-render" }
 kui-text = { path = "crates/kui-text" }
 kui-types = { path = "crates/kui-types" }
+kui-widgets = { path = "crates/kui-widgets" }
 kui-perf-schema = { path = "crates/kui-perf-schema" }
 winit = "0.30"
 image = { version = "0.25", default-features = false, features = ["png"] }
