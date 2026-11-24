@@ -2151,13 +2151,15 @@ impl Phases {
 
     /// Run every node listed in `lane`; returns whether any ran. Most of a
     /// frame's passes find nothing listed: this check is inlined, so they
-    /// return before [`Self::pass_listed`]'s prologue. Measure always runs
-    /// its pass, which keeps its scale flags whether or not a node is
-    /// listed.
+    /// return before [`Self::pass_listed`]'s prologue. An empty Measure
+    /// pass still runs after a scale change, which it takes into its
+    /// miss-every-commit flags in the frame it was made in (a scale change
+    /// lists every root's Measure, so only a window with no root has it
+    /// empty).
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn pass(&mut self, lane: u8, full: bool, delta: &mut FrameDelta) -> bool {
-        if lane != MEASURE && self.tree.work.is_empty(lane) {
+        if self.tree.work.is_empty(lane) && (lane != MEASURE || !self.layout.rescale) {
             return false;
         }
         self.pass_listed(lane, full, delta)
