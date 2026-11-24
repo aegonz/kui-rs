@@ -21,7 +21,6 @@
 //! then, so their first shape in a frame pays none.
 
 use std::cell::Cell;
-use std::hash::BuildHasher;
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -45,7 +44,7 @@ use crate::style::{TextShaping, TextStyle};
 use crate::text_buffer::{
     PLACEHOLDER_METRICS, caret_x_in_line, push_caret_stops, text_style_to_attrs,
 };
-use crate::text_key::{KeyHashBuilder, WidthKey};
+use crate::text_key::WidthKey;
 use crate::{PositionedGlyph, ShapedText, TextBuffer, TextKey};
 
 /// Entries a shape cache holds, until the cache is bounded by bytes.
@@ -153,7 +152,7 @@ struct CacheEntry {
 /// the table once per lane it reads: once with no width, twice at most
 /// with one (the `Unbounded` lane, then the key's own). A key is hashed
 /// once, when it is made, and the table takes that word as the hash
-/// ([`KeyHashBuilder`]), so a probe hashes nothing. A full cache
+/// ([`TextKey::lane_hash`]), so a probe hashes nothing. A full cache
 /// overwrites its oldest entry in place, so an insert allocates nothing
 /// but the entry's text.
 ///
@@ -177,11 +176,6 @@ struct ShapeCache {
     /// Shapes the cache dropped, least recently used, to make room
     /// ([`TextEngine::evictions`]).
     evictions: u64,
-}
-
-/// The word `key` hashes as ([`KeyHashBuilder`] passes it through).
-fn hash_of(key: &TextKey) -> u64 {
-    KeyHashBuilder::default().hash_one(key)
 }
 
 /// The table's room, in keys per entry of capacity ([`ShapeCache`]).
@@ -211,7 +205,7 @@ impl ShapeCache {
     fn slot_of(&self, key: TextKey) -> Option<u32> {
         let entries = &self.entries;
         self.table
-            .find(hash_of(&key), |&slot| entries[slot as usize].key == key)
+            .find(key.lane_hash(), |&slot| entries[slot as usize].key == key)
             .copied()
     }
 
@@ -290,7 +284,7 @@ impl ShapeCache {
             let slot = self.oldest;
             let left = self.entries[slot as usize].key;
             self.table
-                .find_entry(hash_of(&left), |&held| held == slot)
+                .find_entry(left.lane_hash(), |&held| held == slot)
                 .expect("every entry is in the table")
                 .remove();
             self.unlink(slot);
@@ -303,8 +297,8 @@ impl ShapeCache {
         };
         self.link_newest(slot);
         let entries = &self.entries;
-        self.table.insert_unique(hash_of(&target), slot, |&held| {
-            hash_of(&entries[held as usize].key)
+        self.table.insert_unique(target.lane_hash(), slot, |&held| {
+            entries[held as usize].key.lane_hash()
         });
         Slot(slot)
     }
