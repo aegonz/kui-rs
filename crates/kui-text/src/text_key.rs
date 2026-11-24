@@ -337,8 +337,9 @@ mod tests {
             word(unbounded)
         );
         // Spread well enough for a table that takes the word as the hash:
-        // no two of 20,000 prices share a word, and hashbrown's 7-bit tag
-        // (the top bits) takes every value.
+        // no two of 20,000 prices share a word, and its low 10 bits, a
+        // home in 1,024 buckets as the shape cache's table takes it, take
+        // every value.
         let words: Vec<u64> = (0..20_000)
             .map(|index| word(key(&format!("{index}.25"), &style, None)))
             .collect();
@@ -346,10 +347,10 @@ mod tests {
         distinct.sort_unstable();
         distinct.dedup();
         assert_eq!(distinct.len(), words.len());
-        let mut tags: Vec<u64> = words.iter().map(|word| word >> 57).collect();
-        tags.sort_unstable();
-        tags.dedup();
-        assert_eq!(tags.len(), 128);
+        let mut homes: Vec<u64> = words.iter().map(|word| word & 1_023).collect();
+        homes.sort_unstable();
+        homes.dedup();
+        assert_eq!(homes.len(), 1_024);
     }
 
     /// Scale multiplies the font size and letter spacing in the key; the

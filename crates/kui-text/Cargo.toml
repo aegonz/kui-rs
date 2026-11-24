@@ -31,7 +31,6 @@ swash = "0.2.10"
 # and AAT tables (`numeric/walk.rs`). The version harfrust and skrifa
 # already pull in, with no feature of its own.
 read-fonts = { version = "0.37", default-features = false }
-hashbrown.workspace = true
 parking_lot.workspace = true
 rustc-hash.workspace = true
 tracing.workspace = true
@@ -47,6 +46,9 @@ libc = "0.2.186"
 # holds `CURATED_FALLBACK_FAMILIES` to cosmic's own list. The version
 # cosmic-text already pulls in.
 unicode-script = "0.5.8"
+# The table the shape cache had before its own (F-353): the control its
+# no-rehash timing must see rehash.
+hashbrown.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 # Instructions retired per frame for the shape-plan cost test
