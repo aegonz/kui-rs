@@ -92,6 +92,12 @@ const PREWARM_BATCH: usize = 256;
 /// (a few rasters, well inside a window's first-use wait).
 const PREWARM_CHUNK: usize = 4;
 
+/// The most queued ids the worker looks at under one take of the atlas
+/// lock, those it skips or puts behind prewarm included: a frame's
+/// assignments wait for no more (a fling can leave thousands of first
+/// uses no slot wants).
+const SWEEP: usize = 256;
+
 /// Entries the key map holds room for when the device is made for a heap
 /// of `bytes`: one for every 512 heap bytes (8,192 for the default heap;
 /// a 13 px Latin glyph takes about 100 bytes at 1x and 400 at 2x), from
@@ -590,12 +596,19 @@ impl AtlasState {
     /// most. A first use no slot wants any more (its slots were reassigned
     /// or reset first) goes behind prewarm instead, and no window waits on
     /// it from then on ([`Self::forget`]): the worker rasters the glyphs
-    /// windows still wait for first.
-    fn next_chunk(&mut self, out: &mut Vec<GlyphKeyBits>, most: usize) {
+    /// windows still wait for first. It looks at [`SWEEP`] ids at most:
+    /// true when it stopped there with nothing taken (the caller takes the
+    /// lock again to go on, rather than waiting for work).
+    fn next_chunk(&mut self, out: &mut Vec<GlyphKeyBits>, most: usize) -> bool {
+        let mut looked = 0;
         while out.len() < most {
+            if looked == SWEEP {
+                return out.is_empty();
+            }
             let Some(id) = self.first_use.pop_front() else {
                 break;
             };
+            looked += 1;
             let entry = &mut self.entries[id as usize];
             if entry.state != State::Queued || out.contains(&entry.key) {
                 continue;
@@ -611,17 +624,22 @@ impl AtlasState {
             out.push(entry.key);
         }
         if !out.is_empty() {
-            return;
+            return false;
         }
         while out.len() < most.min(PREWARM_CHUNK) {
+            if looked == SWEEP {
+                return out.is_empty();
+            }
             let Some(id) = self.prewarm.pop_front() else {
                 break;
             };
+            looked += 1;
             let entry = &self.entries[id as usize];
             if entry.state == State::Queued && !out.contains(&entry.key) {
                 out.push(entry.key);
             }
         }
+        false
     }
 
     /// Worker `id` went without a stop: it is detached, and windows stop
@@ -655,6 +673,8 @@ impl AtlasState {
         self.map.reserve(ROOM);
         self.entries.reserve(ROOM);
         self.first_use.reserve(ROOM);
+        // What one sweep puts behind prewarm.
+        self.prewarm.reserve(SWEEP);
     }
 }
 
@@ -905,9 +925,16 @@ impl GlyphAtlas {
                 state.worker = None;
                 return false;
             }
-            state.next_chunk(out, most);
+            let more = state.next_chunk(out, most);
             if !out.is_empty() {
                 return true;
+            }
+            if more {
+                // A frame waiting for the lock takes it first.
+                drop(state);
+                std::thread::yield_now();
+                state = self.lock(&mut LockWaits::default());
+                continue;
             }
             state = self
                 .work
@@ -1389,6 +1416,69 @@ mod tests {
         chunk.clear();
         state.next_chunk(&mut chunk, crate::RASTER_CHUNK);
         assert_eq!(chunk, [gone]);
+    }
+
+    #[test]
+    fn a_sweep_looks_at_a_bounded_number_of_ids_under_one_lock_take() {
+        let mut state = state(1 << 20);
+        let window = state.join(Arc::new(GlyphWaiter::new()));
+        // More first uses than one sweep looks at, none wanted any more,
+        // then one wanted.
+        let gone = SWEEP as u32 + 10;
+        for n in 0..gone {
+            state.request(key([70, n, 0, 0]), window);
+        }
+        let wanted = key([71, 0, 0, 0]);
+        want(&mut state, wanted, window);
+        let mut chunk = Vec::new();
+        assert!(
+            state.next_chunk(&mut chunk, crate::RASTER_CHUNK),
+            "more to look at"
+        );
+        assert!(chunk.is_empty());
+        assert_eq!(state.stats.abandoned, SWEEP as u64);
+        assert!(!state.next_chunk(&mut chunk, crate::RASTER_CHUNK));
+        assert_eq!(chunk, [wanted]);
+        assert_eq!(state.stats.abandoned, u64::from(gone));
+        // Then prewarm: the abandoned, still queued.
+        chunk.clear();
+        assert!(!state.next_chunk(&mut chunk, crate::RASTER_CHUNK));
+        assert_eq!(chunk.len(), PREWARM_CHUNK);
+    }
+
+    #[test]
+    fn a_first_use_another_window_still_wants_is_not_abandoned() {
+        let mut state = state(1024);
+        let [a, b] = [(); 2].map(|()| state.join(Arc::new(GlyphWaiter::new())));
+        let shared = key([80, 0, 0, 0]);
+        let (Lookup::Pending { id }, _) = want(&mut state, shared, a) else {
+            panic!("a first use");
+        };
+        want(&mut state, shared, b);
+        // `a`'s slot is reassigned; `b`'s still wants the key.
+        state.release(id);
+        let mut chunk = Vec::new();
+        state.next_chunk(&mut chunk, crate::RASTER_CHUNK);
+        assert_eq!(chunk, [shared]);
+        assert_eq!(state.stats.abandoned, 0);
+    }
+
+    #[test]
+    fn a_window_at_the_shared_bit_counts_nothing_and_waits_on_for_a_landing() {
+        let mut state = state(1024);
+        let windows: Vec<u32> = (0..=wait::SHARED)
+            .map(|_| state.join(Arc::new(GlyphWaiter::new())))
+            .collect();
+        let last = windows[wait::SHARED];
+        let gone = key([81, 0, 0, 0]);
+        state.request(gone, last);
+        state.set_waiting(last, true);
+        let mut chunk = Vec::new();
+        state.next_chunk(&mut chunk, crate::RASTER_CHUNK);
+        assert_eq!(chunk, [gone], "behind prewarm, which has nothing else");
+        assert_eq!(state.stats.abandoned, 1);
+        assert_eq!(state.windows[last as usize].outstanding, 0);
+        assert!(state.is_waiting(last), "any landing wakes it");
     }
 
     #[test]
