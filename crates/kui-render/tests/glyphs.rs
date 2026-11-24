@@ -746,13 +746,16 @@ fn a_clipped_glyph_draws_only_its_inside_half_with_no_texel_moved() {
 /// the clip share alone cutting it), across each edge, at a corner, wholly
 /// inside and wholly outside.
 ///
-/// The slivers: solid 2 x 2 texel rasters on the viewport's row at each
-/// edge of the case's device box. Two snapped ones cross the edge by a
+/// The slivers: solid 2 x 2 texel rasters at each edge of the case's
+/// device box. Two snapped ones on the viewport's row cross the edge by a
 /// fraction of a pixel, one ending just past it and one starting on the
-/// pixel edge just outside it; one unsnapped one sits on the pixel the
-/// edge crosses, where only the vertex stage's drop or inside margin
-/// decides whether that pixel is cut. A strip the stage drops, or does not
-/// cut, there shows.
+/// pixel edge just outside it. One more sits on the pixel the edge
+/// crosses, where only the vertex stage's drop or inside margin decides
+/// whether that pixel is cut; a strip the stage drops, or does not cut,
+/// there shows. It is on a row zoomed 1.375x under the viewport's (the
+/// transformed path, whose raster box keeps its fraction): on the normal
+/// path a raster's corner is a whole pixel, snapped or not, and every
+/// pixel it draws lies wholly on one side of a margin's test.
 fn clip_matrix(scale: f32, clip: Clip, slivers: bool) -> GlyphScene {
     let mut scene = GlyphScene::new(
         (100.0 * scale) as u32,
@@ -778,28 +781,42 @@ fn clip_matrix(scale: f32, clip: Clip, slivers: bool) -> GlyphScene {
         let [[s, _], _, [tx, ty]] = resolved.affine;
         let [x0, y0, x1, y1] = resolved.clip_box;
         let slot = scene.add(Raster::solid(2, 2, [0, -2], 255), 9);
-        // A raster whose top-left corner is at device (x, y).
-        let free = |x: f32, y: f32| {
-            let origin = [(x - tx) / s, (y + 2.0 - ty) / s];
-            GlyphRec::new(origin, slot, Paint::slot(1), plain)
+        // A raster whose top-left corner is at device (x, y), on the
+        // viewport's row (snapped) or on a row `zoom` times it.
+        let on = |row: RowIndex, zoom: f32, x: f32, y: f32| {
+            let origin = [(x - tx) / (s * zoom), (y + 2.0 * zoom - ty) / (s * zoom)];
+            GlyphRec::new(origin, slot, Paint::slot(1), row)
         };
-        let at = |x: f32, y: f32| snap(free(x, y));
+        let at = |x: f32, y: f32| snap(on(plain, 1.0, x, y));
+        // The zoomed raster's box is 2.75 device pixels a side: no pixel
+        // centre on its edges, where a box crossing a pixel by a fraction
+        // keeps that fraction.
+        const ZOOM: f32 = 1.375;
+        let margin_row = row(scene.rows.len() as u32);
+        scene
+            .rows
+            .push(RowLocal::new(Some(plain), RowKind::Affine).with_affine([
+                [ZOOM, 0.0],
+                [0.0, ZOOM],
+                [0.0, 0.0],
+            ]));
+        let free = |x: f32, y: f32| on(margin_row, ZOOM, x, y);
         let (low_x, low_y) = (x0.floor(), y0.floor());
         let (high_x, high_y) = (x1.ceil(), y1.ceil());
         let across = |t: f32| (x0 + (x1 - x0) * t).floor();
         let down = |t: f32| (y0 + (y1 - y0) * t).floor();
-        // Unsnapped, along one axis: the start of a raster on the pixel
+        // Zoomed, along one axis: the start of a raster on the pixel
         // `edge` crosses, halfway between the edge and that pixel's centre.
-        // The normal path shows a texel where a pixel's centre lies on the
-        // raster, so the pixel shows it exactly when the raster reaches its
-        // centre. Where the edge is past the centre the raster ends there,
+        // The transformed path draws a pixel whose centre lies in the
+        // raster's box, so the pixel draws exactly when the box reaches its
+        // centre. Where the edge is past the centre the box ends there,
         // and the drop margin alone keeps it; where the edge is before the
-        // centre the raster starts there, and the inside margin alone cuts
+        // centre the box starts there, and the inside margin alone cuts
         // it.
         let near = |edge: f32| {
             let middle = (edge + edge.floor() + 0.5) * 0.5;
             if edge.fract() > 0.5 {
-                middle - 2.0
+                middle - 2.0 * ZOOM
             } else {
                 middle
             }
@@ -813,6 +830,9 @@ fn clip_matrix(scale: f32, clip: Clip, slivers: bool) -> GlyphScene {
             at(across(0.6), low_y),
             at(across(0.3), high_y - 1.0),
             at(across(0.6), high_y - 2.0),
+        ]));
+        // A run is on one row: the zoomed ones are a run of their own.
+        scene.segments.push(Run::Glyphs(vec![
             free(near(x0), down(0.45)),
             free(near(x1), down(0.45)),
             free(across(0.45), near(y0)),
