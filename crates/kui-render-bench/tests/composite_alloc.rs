@@ -4,6 +4,7 @@
 
 use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, WindowConfig, WindowRenderer};
 use kui_render_bench::counters::{self, Counting, Region, Snapshot};
+use kui_render_bench::gpu_wait;
 
 #[global_allocator]
 static ALLOC: Counting = counters::counting();
@@ -42,9 +43,7 @@ fn a_composite_allocates_nothing_of_its_own() {
         window.composite(&mut encoder, &target, &drawable);
         counted.add(Snapshot::now().since(before));
         let index = shared.submit(encoder.finish());
-        shared
-            .wait(&index, std::time::Duration::from_secs(10))
-            .expect("the composite completes");
+        gpu_wait::submission(&shared, &index, "the composite completes");
     };
     let mut warm = Snapshot::default();
     for _ in 0..8 {
