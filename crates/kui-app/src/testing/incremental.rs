@@ -5325,6 +5325,21 @@ fn next_batch(
     (woke, quiet, structure)
 }
 
+/// Count one step in `summary`, and the model's state after its frame
+/// that the summary tallies: deferred work, spilled events, spins, text
+/// wrapping beside the sidebar and cuts in view.
+fn count_step(reference: &Reference, summary: &mut Summary) {
+    summary.steps += 1;
+    summary.deferred += u64::from(!reference.deferred.is_empty());
+    summary.spilled += u64::from(reference.events.iter().any(|queue| !queue.is_empty()));
+    summary.spun += u64::from(!reference.spun.is_empty());
+    let wrapped = reference.wraps_beside_sidebar();
+    summary.wrapped_beside[0] += u64::from(wrapped);
+    summary.wrapped_beside[1] +=
+        u64::from(wrapped && reference.values.sidebar == 189 && reference.screen.halves == 3);
+    summary.cut_seen += u64::from(reference.cuts_in_view());
+}
+
 /// Run `run`, with `plant` applied to the live side before the first op.
 fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Failure> {
     let mut rng = Rng(run.seed);
@@ -5374,15 +5389,7 @@ fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Fa
             &mut summary,
             &mut failures,
         );
-        summary.steps += 1;
-        summary.deferred += u64::from(!reference.deferred.is_empty());
-        summary.spilled += u64::from(reference.events.iter().any(|queue| !queue.is_empty()));
-        summary.spun += u64::from(!reference.spun.is_empty());
-        let wrapped = reference.wraps_beside_sidebar();
-        summary.wrapped_beside[0] += u64::from(wrapped);
-        summary.wrapped_beside[1] +=
-            u64::from(wrapped && reference.values.sidebar == 189 && reference.screen.halves == 3);
-        summary.cut_seen += u64::from(reference.cuts_in_view());
+        count_step(&reference, &mut summary);
         let want_drawn = wanted(&reference.expected(), &live);
         check_frames(
             &mut reference,
