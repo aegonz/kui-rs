@@ -693,6 +693,46 @@ fn removing_a_state_frees_its_memos() {
     assert_eq!(w.saw(reader, PAINT), [1]);
 }
 
+/// A reader left mounted on a removed state's memo loses that edge with
+/// the removal (F-370): a later state's locals that take the memo's and
+/// its input's ids wake it no more, so it does not run to read the
+/// removed memo.
+#[test]
+fn a_reader_left_on_a_removed_memo_is_not_woken_by_its_reused_id() {
+    let mut w = Window::new(config(), 0, 0, &[]);
+    let (other, memo, reader) = held(&mut w);
+    let input = w.phases.lease().state(other).unwrap().locals[0].src();
+    let paints = w.paints(reader);
+    assert!(w.phases.lease().remove_state(other));
+    assert_eq!(w.phases.reads(reader, PAINT).count(), 0, "its edge went");
+    w.phases.check_edges().unwrap();
+    let again = w.phases.lease().insert_state(|cx| Inputs {
+        locals: Box::new([cx.local(2), cx.local(3)]),
+        latest: Box::new([]),
+        memos: Box::new([]),
+    });
+    let mut taken: Vec<u32> = w
+        .phases
+        .lease()
+        .state(again)
+        .unwrap()
+        .locals
+        .iter()
+        .map(Local::src)
+        .collect();
+    taken.sort_unstable();
+    let mut freed = vec![input, memo.src()];
+    freed.sort_unstable();
+    assert_eq!(taken, freed, "both ids are reused");
+    w.phases.lease().update(again, |inputs, marks| {
+        inputs.locals[0].set(marks, 4);
+        inputs.locals[1].set(marks, 5);
+    });
+    w.frame();
+    assert_eq!(w.paints(reader), paints, "not woken");
+    w.phases.check_edges().unwrap();
+}
+
 #[test]
 #[should_panic(expected = "a memo was read after its state was removed")]
 fn a_memo_of_a_removed_state_panics_when_read() {

@@ -518,10 +518,10 @@ impl Themes {
     /// change that unmounts the nodes reading it, or later: the next
     /// frame's Build unmounts them before a Measure or Paint reads the
     /// scope. A reader left mounted keeps its records and stops the next
-    /// time it runs, which can be far from the removal: a props change, a
-    /// hover, or a write to a later state that took the scope's cell ids,
-    /// which its edges still name. Returns whether it was one of these
-    /// themes' scopes; the root's is never removed.
+    /// time it runs, which can be far from the removal: a props change or
+    /// a hover (a later state that takes the scope's cell ids wakes it no
+    /// more: the removal took its edges there). Returns whether it was one
+    /// of these themes' scopes; the root's is never removed.
     pub fn remove_scope(self, lease: &mut Lease<'_>, scope: Look) -> bool {
         let Some(id) = scope.scope_id().filter(|&id| id != self.root) else {
             return false;

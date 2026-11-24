@@ -29,9 +29,14 @@
 //! Paint and Props in bits of their own. A summary may hold a stale lane
 //! until the next walk rewrites it; it never lacks one.
 //!
-//! A source id freed and given again keeps its reverse list: the old
-//! readers re-run once on the new source's first change (a spurious run,
-//! as a reused `CellId` gives).
+//! **Freed sources.** A removed state's locals' and memos' ids are freed
+//! with their edges ([`Edges::free_source`], F-370): the reverse list goes,
+//! each live reader's forward list closes up over the entry it names, and
+//! the summary is cleared, so an id given again starts with no reader and
+//! no stale lane. A reader still mounted keeps its other reads, and runs
+//! no more on the old source's account. A `CellId` is freed by its last
+//! handle's drop, on any thread, so its reverse list stays: its old
+//! readers re-run once on the new cell's first change (a spurious run).
 //!
 //! **Memos** (see `memo`) are a reader kind: a memo's reads are one
 //! forward span of its own, and their reverse entries carry the lane
@@ -633,6 +638,73 @@ impl Edges {
         let src = self.memos[at].src;
         self.memos[at].key = None;
         self.memo_of[src as usize] = NONE;
+    }
+
+    /// Source `src` was freed with its state (a local's or a memo's id,
+    /// after the state's memos were removed): remove its reverse entries
+    /// and the forward entries of the live readers they name, and clear
+    /// its summary, so the id given again starts with no reader (F-370).
+    /// Counts each entry removed. It runs at a state's removal, in a lease,
+    /// never in a frame.
+    pub(crate) fn free_source(&mut self, table: &NodeTable, src: u32, visits: &mut Visits) {
+        let Some(&span) = self.revs.get(src as usize) else {
+            return;
+        };
+        for at in 0..span.len {
+            // Read afresh: closing a reader's list up rewrites the back
+            // pointers of its later entries, which may be this list's.
+            let rev = self.rev.slice(span)[at as usize];
+            if self.live(table, rev) {
+                self.remove_fwd(rev, src);
+            }
+            visits.edge_write();
+        }
+        self.rev.release(&mut self.revs[src as usize]);
+        self.summary[src as usize] = 0;
+    }
+
+    /// Remove the forward entry that reverse entry `rev` (of source `src`)
+    /// names from its live reader's span, closing the gap: each later
+    /// entry moves down one, and the reverse entry naming it follows.
+    /// Every rewrite checks that its back pointer is in bounds and names
+    /// this reader, as a removal does.
+    fn remove_fwd(&mut self, rev: Rev, src: u32) {
+        let (owner, lane) = if rev.lane == MEMO {
+            match self.memo_span(rev.node.cast()) {
+                Some(at) => (at, None),
+                None => return,
+            }
+        } else {
+            match self.head(rev.node) {
+                Some(head) => (head, Some(rev.lane as usize)),
+                None => return,
+            }
+        };
+        let span = match lane {
+            None => self.memos[owner].fwd,
+            Some(lane) => self.heads[owner][lane],
+        };
+        if rev.back >= span.len || self.fwd.slice(span)[rev.back as usize].src != src {
+            return;
+        }
+        for n in rev.back + 1..span.len {
+            let moved = *self.fwd.at(span, n);
+            *self.fwd.at(span, n - 1) = moved;
+            let Some(&list) = self.revs.get(moved.src as usize) else {
+                continue;
+            };
+            if moved.back < list.len {
+                let back = self.rev.at(list, moved.back);
+                if back.node == rev.node && back.lane == rev.lane && back.back == n {
+                    back.back = n - 1;
+                }
+            }
+        }
+        let span = match lane {
+            None => &mut self.memos[owner].fwd,
+            Some(lane) => &mut self.heads[owner][lane],
+        };
+        span.len -= 1;
     }
 
     /// `node` was unmounted: remove its reverse entries through its
