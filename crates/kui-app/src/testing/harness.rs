@@ -155,6 +155,9 @@ impl Harness {
             let mut drawing = drawing;
             if let Some(drawing) = &mut drawing {
                 glyphs::wire(drawing, wake);
+                // Its glyph runs drawn off the scale's path, and stale
+                // records, counted (`GlyphStats`).
+                drawing.renderer.set_count_glyphs(true);
             }
             let mut core = CoreWindow::new(env.viewport, wake, config, root, drawing);
             if let Some(tap) = tap {
