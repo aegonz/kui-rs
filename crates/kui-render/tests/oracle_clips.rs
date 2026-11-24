@@ -11,16 +11,26 @@
 //! each of its texels is the open frame's (the same scene with no
 //! viewport) times the pixel's share of the box: the clip changes no pixel
 //! wholly inside the box, scales each pixel it crosses by the area inside
-//! (to the byte), and leaves every pixel outside clear. Needs the Metal
-//! adapter; never skipped.
+//! (to the byte), and leaves every pixel outside clear.
+//!
+//! Clip edges on the damage path: a window that drew a case takes a delta
+//! of rows alone (its viewports' edges moved by fractions, and a scrolled
+//! viewport's content; the turned row moved under still viewports; the
+//! viewports moved and the turned row taken out from under them), draws it
+//! in damaged rects, and its frame equals a fresh window's of the new
+//! state, byte for byte. Needs the Metal adapter; never skipped.
 
 mod common;
 
 use common::{
-    CLIPS, Clip, OracleScene, assert_cut, clip_rows, clip_targets, resolve_rows, root_row,
+    CLIPS, Clip, OracleScene, assert_cut, clip_rows, clip_targets, differing, read_image,
+    resolve_rows, root_row,
 };
 use kui_oracle::{Item, OracleReport, OracleTolerance};
-use kui_records::{LineCap, LineRec, Paint, PaletteEntry, QuadRec, RowIndex, flags};
+use kui_records::{
+    FrameDelta, LineCap, LineRec, Paint, PaletteEntry, QuadRec, RowIndex, RowKind, RowLocal, flags,
+};
+use kui_render::Outcome;
 use kui_types::Color;
 
 const SCALES: [f32; 2] = [1.0, 2.0];
@@ -38,12 +48,7 @@ fn palette() -> Vec<PaletteEntry> {
 
 /// A 100 x 64 point scene at `scale` on [`clip_rows`]: `items` takes the
 /// rows [`clip_targets`] names.
-fn scene(
-    scale: f32,
-    clip: Clip,
-    cut: bool,
-    items: &dyn Fn([RowIndex; 2]) -> Vec<Item>,
-) -> OracleScene {
+fn scene(scale: f32, clip: Clip, cut: bool, items: &Items) -> OracleScene {
     let mut scene = OracleScene::new(
         (100.0 * scale) as u32,
         (64.0 * scale) as u32,
@@ -57,7 +62,7 @@ fn scene(
 
 /// `items` at each scale and clip: the clipped frame against the oracle's
 /// under `tolerance` and against the open frame cut by the box.
-fn clipped(name: &str, tolerance: OracleTolerance, items: &dyn Fn([RowIndex; 2]) -> Vec<Item>) {
+fn clipped(name: &str, tolerance: OracleTolerance, items: &Items) {
     let mut all = OracleReport {
         passed: true,
         ..OracleReport::default()
@@ -85,64 +90,198 @@ fn clipped(name: &str, tolerance: OracleTolerance, items: &dyn Fn([RowIndex; 2])
     assert!(all.passed, "{name}: {all}");
 }
 
+/// Quads on a clip case's rows: across the left, top and bottom edges;
+/// wholly inside; wholly outside; turned across the right edge.
+fn quads([plain, turned]: [RowIndex; 2]) -> Vec<Item> {
+    let quad = |rect, fill, row| QuadRec::new(rect, Paint::slot(fill), row);
+    [
+        quad([4.0, 14.0, 30.0, 30.0], 1, plain).with_radii([4.0; 4]),
+        quad([36.0, 4.0, 60.0, 20.0], 2, plain)
+            .with_radii([3.0; 4])
+            .with_border(Paint::slot(1), 2.5),
+        quad([40.0, 44.0, 64.0, 58.0], 3, plain).with_common_flags(flags::SNAP),
+        quad([20.0, 36.0, 30.0, 46.0], 2, plain),
+        quad([92.0, 55.0, 98.0, 62.0], 1, plain),
+        quad([-12.0, -8.0, 8.0, 8.0], 1, turned).with_radii([2.0; 4]),
+    ]
+    .map(Item::Quad)
+    .to_vec()
+}
+
+/// Shadows on a clip case's rows, across its edges.
+fn shadows([plain, turned]: [RowIndex; 2]) -> Vec<Item> {
+    let shadow = |rect, sigma, row| QuadRec::shadow(rect, Paint::slot(1), sigma, 0.0, row);
+    [
+        shadow([2.0, 16.0, 26.0, 32.0], 3.0, plain),
+        shadow([44.0, 2.0, 70.0, 18.0], 2.0, plain).with_radii([4.0; 4]),
+        shadow([36.0, 47.0, 58.0, 60.0], 1.5, plain),
+        shadow([-8.0, -6.0, 10.0, 6.0], 2.5, turned),
+    ]
+    .map(Item::Quad)
+    .to_vec()
+}
+
+/// Lines on a clip case's rows, across its edges: each cap, a dash.
+fn lines([plain, turned]: [RowIndex; 2]) -> Vec<Item> {
+    let line = |a, b, width, cap, row| LineRec::new(a, b, width, Paint::slot(1), row).with_cap(cap);
+    [
+        line([2.0, 50.0], [30.0, 20.0], 2.0, LineCap::Round, plain),
+        line([62.0, 44.0], [96.0, 44.0], 3.0, LineCap::Square, plain),
+        line([50.0, 2.0], [50.0, 24.0], 1.5, LineCap::Butt, plain),
+        line([20.0, 47.0], [70.0, 61.0], 2.0, LineCap::Butt, plain).with_dash(1),
+        line([-10.0, 0.0], [10.0, 0.0], 2.5, LineCap::Round, turned),
+    ]
+    .map(Item::Line)
+    .to_vec()
+}
+
 #[test]
 fn quads_are_cut_to_their_rows_clip() {
-    clipped("clipped quads", OracleTolerance::SDF_EDGES, &|[
-        plain,
-        turned,
-    ]| {
-        let quad = |rect, fill, row| QuadRec::new(rect, Paint::slot(fill), row);
-        [
-            // Across the left, top and bottom edges; wholly inside; wholly
-            // outside; turned across the right edge.
-            quad([4.0, 14.0, 30.0, 30.0], 1, plain).with_radii([4.0; 4]),
-            quad([36.0, 4.0, 60.0, 20.0], 2, plain)
-                .with_radii([3.0; 4])
-                .with_border(Paint::slot(1), 2.5),
-            quad([40.0, 44.0, 64.0, 58.0], 3, plain).with_common_flags(flags::SNAP),
-            quad([20.0, 36.0, 30.0, 46.0], 2, plain),
-            quad([92.0, 55.0, 98.0, 62.0], 1, plain),
-            quad([-12.0, -8.0, 8.0, 8.0], 1, turned).with_radii([2.0; 4]),
-        ]
-        .map(Item::Quad)
-        .to_vec()
-    });
+    clipped("clipped quads", OracleTolerance::SDF_EDGES, &quads);
 }
 
 #[test]
 fn shadows_are_cut_to_their_rows_clip() {
-    clipped("clipped shadows", OracleTolerance::SHADOW, &|[
-        plain,
-        turned,
-    ]| {
-        let shadow = |rect, sigma, row| QuadRec::shadow(rect, Paint::slot(1), sigma, 0.0, row);
-        [
-            shadow([2.0, 16.0, 26.0, 32.0], 3.0, plain),
-            shadow([44.0, 2.0, 70.0, 18.0], 2.0, plain).with_radii([4.0; 4]),
-            shadow([36.0, 47.0, 58.0, 60.0], 1.5, plain),
-            shadow([-8.0, -6.0, 10.0, 6.0], 2.5, turned),
-        ]
-        .map(Item::Quad)
-        .to_vec()
-    });
+    clipped("clipped shadows", OracleTolerance::SHADOW, &shadows);
 }
 
 #[test]
 fn lines_are_cut_to_their_rows_clip() {
-    clipped("clipped lines", OracleTolerance::LINE_ENDS, &|[
-        plain,
-        turned,
-    ]| {
-        let line =
-            |a, b, width, cap, row| LineRec::new(a, b, width, Paint::slot(1), row).with_cap(cap);
-        [
-            line([2.0, 50.0], [30.0, 20.0], 2.0, LineCap::Round, plain),
-            line([62.0, 44.0], [96.0, 44.0], 3.0, LineCap::Square, plain),
-            line([50.0, 2.0], [50.0, 24.0], 1.5, LineCap::Butt, plain),
-            line([20.0, 47.0], [70.0, 61.0], 2.0, LineCap::Butt, plain).with_dash(1),
-            line([-10.0, 0.0], [10.0, 0.0], 2.5, LineCap::Round, turned),
-        ]
-        .map(Item::Line)
-        .to_vec()
-    });
+    clipped("clipped lines", OracleTolerance::LINE_ENDS, &lines);
+}
+
+/// [`clip_rows`] cut, with each viewport's edges moved by fractions of a
+/// point (the left and right ones in, the top and bottom ones out), and a
+/// scrolled viewport's content moved by fractions too.
+fn moved_rows(clip: Clip) -> [RowLocal; 3] {
+    let mut rows = clip_rows(clip, true);
+    for row in &mut rows {
+        let [x0, y0, x1, y1] = row.params;
+        if row.row_kind() == Some(RowKind::Scroll) && x0 < x1 && y0 < y1 {
+            row.params = [x0 + 1.35, y0 - 0.6, x1 - 2.2, y1 + 0.85];
+        }
+    }
+    if clip == Clip::Scrolled {
+        let [x, y] = rows[0].affine[2];
+        rows[0].affine[2] = [x + 0.4, y - 1.3];
+    }
+    rows
+}
+
+/// [`clip_rows`] cut, with the turned row (row 3) moved by fractions of a
+/// point under its still viewports: its runs at the box's edges are
+/// damaged alone, cut to the box.
+fn shifted_rows(clip: Clip) -> [RowLocal; 3] {
+    let mut rows = clip_rows(clip, true);
+    let [x, y] = rows[2].affine[2];
+    rows[2].affine[2] = [x + 0.6, y - 0.85];
+    rows
+}
+
+/// [`moved_rows`], with the turned row (row 3) taken out from under the
+/// viewports to the root: its old box is in the moved viewports' boxes,
+/// its new one (no clip) is not.
+fn taken_out_rows(clip: Clip) -> [RowLocal; 3] {
+    let mut rows = moved_rows(clip);
+    rows[2] = RowLocal::new(Some(RowIndex::ZERO), RowKind::Affine).with_affine(rows[2].affine);
+    rows
+}
+
+/// The scene of [`scene`] on a frame twice as wide and tall, so that a
+/// viewport's old and new boxes together cover well under half of it and
+/// a frame that moves them is drawn in damaged rects.
+fn roomy(scale: f32, clip: Clip, rows: [RowLocal; 3], items: &Items) -> OracleScene {
+    let mut scene = OracleScene::new(
+        (200.0 * scale) as u32,
+        (128.0 * scale) as u32,
+        root_row(scale, 0.0, 0.0),
+        palette(),
+    );
+    scene.rows.extend(rows);
+    scene.push(items(clip_targets(clip)));
+    scene
+}
+
+type Items = dyn Fn([RowIndex; 2]) -> Vec<Item>;
+
+/// `items` at each scale and clip, in four states of its rows: cut
+/// ([`clip_rows`]), its viewports moved ([`moved_rows`]), its turned row
+/// moved ([`shifted_rows`]), and its viewports moved with the turned row
+/// taken out ([`taken_out_rows`]). A window that drew one state takes
+/// another as a delta of rows alone (cut to moved and back, cut to
+/// shifted and back, cut to taken out) and draws it in damaged rects (or,
+/// when the two frames are the same, submits nothing), and its frame is,
+/// byte for byte, the frame a fresh window draws of that state. The cut
+/// and moved states' frames differ wherever the case draws.
+fn incremental(name: &str, items: &Items) {
+    let shared = common::shared();
+    for scale in SCALES {
+        for clip in CLIPS {
+            let states = [
+                clip_rows(clip, true),
+                moved_rows(clip),
+                shifted_rows(clip),
+                taken_out_rows(clip),
+            ];
+            let fresh = states.map(|rows| roomy(scale, clip, rows, items).render());
+            assert_eq!(
+                fresh[0] != fresh[1],
+                clip.draws(),
+                "{name}, {clip:?} at {scale}x: the two states' frames differ where the case draws"
+            );
+            for (from, to) in [(0, 1), (1, 0), (0, 2), (2, 0), (0, 3)] {
+                let label = format!("{name}, {clip:?} at {scale}x, state {from} to {to}");
+                let start = roomy(scale, clip, states[from], items);
+                let (mut window, target) = common::window(&shared, start.width, start.height);
+                window.apply(&start.full());
+                assert_eq!(
+                    window.render(&target).outcome,
+                    Outcome::Full,
+                    "{label}: the first frame"
+                );
+                let end = roomy(scale, clip, states[to], items);
+                let mut delta = FrameDelta::new();
+                for index in 1..4 {
+                    end.write_row(&mut delta, index);
+                }
+                window.apply(&delta);
+                // A delta that changes no pixel (a box away from every
+                // record, a row moved where its box shows none of it) may
+                // submit nothing; any other is drawn in damaged rects.
+                let outcome = window.render(&target).outcome;
+                let same = fresh[from] == fresh[to];
+                assert!(
+                    matches!(outcome, Outcome::Damaged(_))
+                        || (same && outcome == Outcome::IdenticalComposite),
+                    "{label}: drawn {outcome:?}, not in damaged rects"
+                );
+                let frame = read_image(&shared, &target);
+                let differ = differing(frame.as_raw(), fresh[to].as_raw());
+                let first = frame
+                    .enumerate_pixels()
+                    .find(|&(x, y, texel)| texel != fresh[to].get_pixel(x, y))
+                    .map(|(x, y, texel)| (x, y, texel.0, fresh[to].get_pixel(x, y).0));
+                assert_eq!(
+                    differ, 0,
+                    "{label}: the damaged frame differs from a fresh one in {differ} pixels, \
+                     the first (x, y, damaged, fresh) {first:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn quads_under_moved_clip_edges_draw_as_a_fresh_frame() {
+    incremental("quads", &quads);
+}
+
+#[test]
+fn shadows_under_moved_clip_edges_draw_as_a_fresh_frame() {
+    incremental("shadows", &shadows);
+}
+
+#[test]
+fn lines_under_moved_clip_edges_draw_as_a_fresh_frame() {
+    incremental("lines", &lines);
 }

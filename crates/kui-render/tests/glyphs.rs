@@ -942,6 +942,308 @@ fn glyphs_are_cut_to_their_rows_clip_as_the_oracle_cuts_them() {
     assert!(all.passed, "clipped glyphs: {all}");
 }
 
+/// The seeds of the clip fuzz every run takes. `KUI_CLIP_FUZZ_CASES` sets
+/// how many cases each runs (16 by default; raise it for a longer run),
+/// and `KUI_CLIP_FUZZ_SEED` runs the one case of that seed alone: a failing
+/// case prints its seed.
+const CLIP_FUZZ_SEEDS: [u64; 3] = [0xf385_c11d_0001, 0xf385_c11d_0002, 0xf385_c11d_0003];
+
+/// The zoom of the clip fuzz's transformed slivers' row: a raster box 2.75
+/// device pixels a side, so no pixel centre lies on its edges.
+const FUZZ_ZOOM: f32 = 1.375;
+
+/// One clip fuzz case from `seed`, its viewports cut (`cut`) or open (their
+/// boxes empty, so they clip nothing; every row keeps its affine).
+///
+/// On a 116 x 80 point frame at 1x or 2x: a viewport whose edges fall at
+/// random fractions of a point, scrolled by a random fraction half the
+/// time (F-310 draws it by whole device pixels), with a second viewport
+/// inside it a third of the time (the two boxes always overlap). At each
+/// edge of the innermost device box, at random places along it: two
+/// snapped 2 x 2 rasters crossing it (one ending a fraction past it, one
+/// starting on the pixel edge just outside it); a raster on a row zoomed
+/// [`FUZZ_ZOOM`] times (the transformed path, whose box keeps its fraction)
+/// on the pixel the edge crosses, where the vertex stage's drop or inside
+/// margin alone decides that pixel; a snapped hard quad crossing it by a
+/// random number of whole pixels; and a snapped hard quad and a snapped
+/// raster 14 pixels across it, coming in from outside by 1 to 3 whole
+/// pixels, whose centres lie outside the box (the drop test reads their
+/// whole extent).
+///
+/// Its rows are on the axes at positive scales. Turned rows, lines,
+/// viewports that share no point and faded ancestors are F-311's clip
+/// tests' (oracle_clips.rs and `clip_matrix` here).
+fn clip_fuzz_case(seed: u64, cut: bool) -> (GlyphScene, String) {
+    let mut pick = Rng(seed | 1);
+    // A fraction of a point, any of 10,000.
+    let fraction = |pick: &mut Rng| pick.below(10_000) as f32 / 10_000.0;
+    let scale = [1.0f32, 2.0][(seed % 2) as usize];
+    let outer = [
+        18.0 + pick.below(26) as f32 + fraction(&mut pick),
+        18.0 + pick.below(8) as f32 + fraction(&mut pick),
+        68.0 + pick.below(26) as f32 + fraction(&mut pick),
+        50.0 + pick.below(8) as f32 + fraction(&mut pick),
+    ];
+    let offset = if pick.below(2) == 0 {
+        [0.0, 0.0]
+    } else {
+        [
+            3.0 * fraction(&mut pick) - 1.5,
+            3.0 * fraction(&mut pick) - 1.5,
+        ]
+    };
+    let nested = pick.below(3) == 0;
+    let inner_box = [
+        outer[0] + 10.0 * fraction(&mut pick) - 4.0,
+        outer[1] + 10.0 * fraction(&mut pick) - 4.0,
+        outer[2] - 10.0 * fraction(&mut pick) + 4.0,
+        outer[3] - 10.0 * fraction(&mut pick) + 4.0,
+    ];
+    let name = format!(
+        "clip fuzz case {seed:#x} ({scale}x, box {outer:?}, offset {offset:?}, nested {})",
+        if nested {
+            format!("{inner_box:?}")
+        } else {
+            "no".to_owned()
+        }
+    );
+    let mut scene = GlyphScene::new(
+        (116.0 * scale) as u32,
+        (80.0 * scale) as u32,
+        scale,
+        common::root_row(scale, 0.0, 0.0),
+    );
+    let view = |params: [f32; 4]| if cut { params } else { [0.0; 4] };
+    let mut viewport =
+        RowLocal::new(Some(row(0)), RowKind::Scroll).with_translation(offset[0], offset[1]);
+    viewport.params = view(outer);
+    scene.rows.push(viewport);
+    let inner = if nested {
+        let mut second = RowLocal::new(Some(row(1)), RowKind::Scroll);
+        second.params = view(inner_box);
+        scene.rows.push(second);
+        row(2)
+    } else {
+        row(1)
+    };
+    let zoomed = row(scene.rows.len() as u32);
+    scene
+        .rows
+        .push(RowLocal::new(Some(inner), RowKind::Affine).with_affine([
+            [FUZZ_ZOOM, 0.0],
+            [0.0, FUZZ_ZOOM],
+            [0.0, 0.0],
+        ]));
+    // Where the records go: the innermost row's device box, cut.
+    let mut cut_rows = scene.rows.clone();
+    cut_rows[1].params = outer;
+    if nested {
+        cut_rows[2].params = inner_box;
+    }
+    let resolved = common::resolve_rows(&cut_rows)[inner.get() as usize];
+    clip_fuzz_edges(
+        &mut scene,
+        &mut pick,
+        [inner, zoomed],
+        resolved.affine,
+        resolved.clip_box,
+    );
+    (scene, name)
+}
+
+/// The clip fuzz's records at each edge of `clip_box` ([`clip_fuzz_case`]
+/// says which), on `inner` (whose world affine is `affine`) and on
+/// `zoomed`, its child [`FUZZ_ZOOM`] times it.
+fn clip_fuzz_edges(
+    scene: &mut GlyphScene,
+    pick: &mut Rng,
+    [inner, zoomed]: [RowIndex; 2],
+    affine: [[f32; 2]; 3],
+    clip_box: [f32; 4],
+) {
+    let [[unit, _], _, [tx, ty]] = affine;
+    let [x0, y0, x1, y1] = clip_box;
+    let slot = scene.add(Raster::solid(2, 2, [0, -2], 255), 5);
+    let wide = scene.add(Raster::solid(14, 2, [0, -2], 255), 5);
+    let tall = scene.add(Raster::solid(2, 14, [0, -14], 255), 5);
+    // The origin of a raster `height` pixels tall whose top-left corner is
+    // at device (x, y) on a row `zoom` times the innermost one.
+    let origin = |zoom: f32, height: f32, x: f32, y: f32| {
+        [
+            (x - tx) / (unit * zoom),
+            (y + height * zoom - ty) / (unit * zoom),
+        ]
+    };
+    let snapped = |x: f32, y: f32| {
+        GlyphRec::new(origin(1.0, 2.0, x, y), slot, Paint::slot(1), inner)
+            .with_common_flags(flags::SNAP)
+    };
+    let free =
+        |x: f32, y: f32| GlyphRec::new(origin(FUZZ_ZOOM, 2.0, x, y), slot, Paint::slot(1), zoomed);
+    // The 14 x 2 raster (`across` an x edge) or the 2 x 14 one, snapped.
+    let long = |across: bool, x: f32, y: f32| {
+        let (raster, height) = if across { (wide, 2.0) } else { (tall, 14.0) };
+        GlyphRec::new(origin(1.0, height, x, y), raster, Paint::slot(1), inner)
+            .with_common_flags(flags::SNAP)
+    };
+    let (low_x, low_y, high_x, high_y) = (x0.floor(), y0.floor(), x1.ceil(), y1.ceil());
+    let mut snaps = Vec::new();
+    let mut frees = Vec::new();
+    let mut quads = Vec::new();
+    let quad = |device: [f32; 4], fill: u16| {
+        let [left, top, right, bottom] = device;
+        let rect = [
+            (left - tx) / unit,
+            (top - ty) / unit,
+            (right - tx) / unit,
+            (bottom - ty) / unit,
+        ];
+        QuadRec::new(rect, Paint::slot(fill), inner).with_common_flags(flags::SNAP)
+    };
+    let reach = |n: u64| 1.0 + n as f32;
+    for side in 0..4 {
+        let (a, b, c) = (
+            fuzz_along(pick, y0, y1),
+            fuzz_along(pick, x0, x1),
+            pick.below(3),
+        );
+        // How far the 14-pixel quad and raster come in.
+        let (quad_in, glyph_in) = (reach(pick.below(3)), reach(pick.below(3)));
+        match side {
+            0 => {
+                snaps.extend([snapped(low_x - 1.0, a), snapped(low_x, a + 3.0)]);
+                snaps.push(long(true, low_x + glyph_in - 14.0, a + 15.0));
+                frees.push(free(fuzz_near(x0), a + 6.0));
+                quads.push(quad([low_x - reach(c), a + 9.0, low_x + 2.0, a + 11.0], 2));
+                quads.push(quad(
+                    [low_x + quad_in - 14.0, a + 12.0, low_x + quad_in, a + 14.0],
+                    3,
+                ));
+            }
+            1 => {
+                snaps.extend([snapped(high_x - 1.0, a), snapped(high_x - 2.0, a + 3.0)]);
+                snaps.push(long(true, high_x - glyph_in, a + 15.0));
+                frees.push(free(fuzz_near(x1), a + 6.0));
+                quads.push(quad(
+                    [high_x - 2.0, a + 9.0, high_x + reach(c), a + 11.0],
+                    3,
+                ));
+                quads.push(quad(
+                    [
+                        high_x - quad_in,
+                        a + 12.0,
+                        high_x - quad_in + 14.0,
+                        a + 14.0,
+                    ],
+                    2,
+                ));
+            }
+            2 => {
+                snaps.extend([snapped(b, low_y - 1.0), snapped(b + 3.0, low_y)]);
+                snaps.push(long(false, b + 15.0, low_y + glyph_in - 14.0));
+                frees.push(free(b + 6.0, fuzz_near(y0)));
+                quads.push(quad([b + 9.0, low_y - reach(c), b + 11.0, low_y + 2.0], 2));
+                quads.push(quad(
+                    [b + 12.0, low_y + quad_in - 14.0, b + 14.0, low_y + quad_in],
+                    3,
+                ));
+            }
+            _ => {
+                snaps.extend([snapped(b, high_y - 1.0), snapped(b + 3.0, high_y - 2.0)]);
+                snaps.push(long(false, b + 15.0, high_y - glyph_in));
+                frees.push(free(b + 6.0, fuzz_near(y1)));
+                quads.push(quad(
+                    [b + 9.0, high_y - 2.0, b + 11.0, high_y + reach(c)],
+                    3,
+                ));
+                quads.push(quad(
+                    [
+                        b + 12.0,
+                        high_y - quad_in,
+                        b + 14.0,
+                        high_y - quad_in + 14.0,
+                    ],
+                    2,
+                ));
+            }
+        }
+    }
+    scene.segments.push(Run::Quads(quads));
+    scene.segments.push(Run::Glyphs(snaps));
+    scene.segments.push(Run::Glyphs(frees));
+}
+
+/// A whole place along an edge from `low` to `high` where a column of the
+/// clip fuzz's slivers, 18 pixels long, fits a pixel in from each end (or
+/// at the start, on a box too short for it).
+fn fuzz_along(pick: &mut Rng, low: f32, high: f32) -> f32 {
+    let span = (high.ceil() - low.floor() - 21.0).max(1.0);
+    low.floor() + 1.0 + (span * pick.unit()).floor()
+}
+
+/// As `clip_matrix`'s: where a box [`FUZZ_ZOOM`] times 2 pixels a side
+/// starts on the pixel `edge` crosses, so that it starts or ends halfway
+/// between the edge and that pixel's centre.
+fn fuzz_near(edge: f32) -> f32 {
+    let middle = (edge + edge.floor() + 0.5) * 0.5;
+    if edge.fract() > 0.5 {
+        middle - 2.0 * FUZZ_ZOOM
+    } else {
+        middle
+    }
+}
+
+/// Each seed of the clip fuzz: the case's frame matches the oracle's
+/// exactly, and each of its texels is the open frame's times the pixel's
+/// share of the innermost box (the box's edge crosses drawn pixels).
+fn clip_fuzz_one(shared: &Arc<DeviceShared>, seed: u64) {
+    let (cut, name) = clip_fuzz_case(seed, true);
+    let (open, _) = clip_fuzz_case(seed, false);
+    let frame = cut.render_on(shared);
+    let report = cut.oracle().compare(&frame, OracleTolerance::EXACT);
+    assert!(
+        report.passed,
+        "{name}: {report} (run this case alone: KUI_CLIP_FUZZ_SEED={seed:#x})"
+    );
+    let inner = cut.rows.len() - 2;
+    let clip_box = common::resolve_rows(&cut.rows)[inner].clip_box;
+    let open = open.render_on(shared);
+    assert_cut(
+        &format!("{name} (run this case alone: KUI_CLIP_FUZZ_SEED={seed:#x})"),
+        &open,
+        &frame,
+        clip_box,
+        true,
+    );
+}
+
+#[test]
+fn a_seeded_fuzz_of_clip_boxes_cuts_as_the_oracle_does() {
+    let shared = common::shared();
+    let parse = |text: &str| match text.strip_prefix("0x") {
+        Some(hex) => u64::from_str_radix(hex, 16).ok(),
+        None => text.parse().ok(),
+    };
+    if let Some(seed) = std::env::var("KUI_CLIP_FUZZ_SEED")
+        .ok()
+        .and_then(|text| parse(&text))
+    {
+        clip_fuzz_one(&shared, seed);
+        return;
+    }
+    let cases: u64 = std::env::var("KUI_CLIP_FUZZ_CASES")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(16);
+    for base in CLIP_FUZZ_SEEDS {
+        let mut seeds = Rng(base);
+        for _ in 0..cases {
+            clip_fuzz_one(&shared, seeds.next());
+        }
+    }
+    println!("clip fuzz: {} cases", cases * CLIP_FUZZ_SEEDS.len() as u64);
+}
+
 #[test]
 fn row_opacity_multiplies_coverage() {
     let mut scene = GlyphScene::new(48, 24, 1.0, common::root_row(1.0, 0.0, 0.0));
