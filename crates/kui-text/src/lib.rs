@@ -1,34 +1,24 @@
 //! KUI's text engine.
 //!
-//! It owns font loading and the font system, shaping and line layout
-//! through cosmic-text, the shaped-text cache that layout, damage and the
-//! renderer look text up in, text measurement, the CPU glyph raster cache,
-//! and the text style those take.
-//!
-//! The old core's path is `TextSystem`, `ShapedTextCache` (shaped text
-//! that layout, damage and render look up by `TextKey`), and
-//! `GlyphRasterCache` (per-glyph bitmap cache, queried before swash
-//! rasterization), shared behind a lock.
-//!
-//! The new core's path is an owned [`TextEngine`] per thread, built from
-//! one [`FontLibrary`], with no lock in its API: it shapes and caches with
-//! the same keys and rules. Its glyph keys are plain words
-//! ([`GlyphKey`]), and a raster thread rasterizes them with a
-//! [`RasterFaces`] of the library and a [`GlyphRasterizer`] of its own. The `engine_api_gate` test fails when a public item outside
-//! `internal` names a lock, apart from the old core's allowlisted ones.
-//! The library is built on its own thread ([`FontLibraryBuilder::spawn`]),
-//! and each engine prewarms the styles the app declares
-//! ([`TextEngine::prewarm`]) before its first frame.
+//! An owned [`TextEngine`] per thread, built from one [`FontLibrary`],
+//! shapes with no lock in its API: font matching, shaping and line layout
+//! through cosmic-text, a shape cache keyed by [`TextKey`], caret stops and
+//! each shape's ink box. Its glyph keys are plain words ([`GlyphKey`]), and
+//! a raster thread rasterizes them with a [`RasterFaces`] of the library
+//! and a [`GlyphRasterizer`] of its own. The `engine_api_gate` test fails
+//! when a public item names a lock. The library is built on its own thread
+//! ([`FontLibraryBuilder::spawn`]), and each engine prewarms the styles the
+//! app declares ([`TextEngine::prewarm`]) before its first frame.
 //!
 //! It must never depend on a KUI crate but `kui-types` (not the core,
 //! kui-frame or the renderer), wgpu, winit or a window. The GPU side of
 //! text (the glyph atlas, glyph uploads and text vertices) is the
-//! renderer's, `kui-render`, which draws no glyphs yet, and no crate
-//! re-exports this crate's API. Its plain values (`Size`, `Rect`, `Color`)
-//! come from `kui-types`, and so does the thread class its font-scan
-//! counter reads. kui-core's `tests/dependency_gate.rs` checks the
-//! dependency rule and holds this crate's direct dependencies to a reviewed
-//! list: a new one is added there too.
+//! renderer's, `kui-render`. The `kui` crate re-exports this crate whole as
+//! `kui::text`. Its plain values (`Size`, `Rect`, `Color`) come from
+//! `kui-types`, and so does the thread class its font-scan counter reads.
+//! kui-core's `tests/dependency_gate.rs` checks the dependency rule and
+//! holds this crate's direct dependencies to a reviewed list: a new one is
+//! added there too.
 
 mod buffer_cache;
 mod builder;
@@ -41,14 +31,10 @@ mod glyph_bounds;
 mod glyph_key;
 mod library;
 mod match_ledger;
-mod measurer;
 mod numeric;
-#[cfg(feature = "incremental-oracle")]
-mod oracle;
 mod prewarm;
 mod qos;
 mod raster;
-mod raster_cache;
 mod raster_faces;
 mod separators;
 mod shaped_text_cache;
@@ -70,7 +56,6 @@ pub use family::FontFamily;
 pub use font_match_scans::FontMatchScans;
 pub use glyph_key::GlyphKey;
 pub use library::{FamilyStatus, FontLibrary};
-pub use measurer::{TextMeasurer, TextMetrics};
 pub use numeric::{
     ALPHABET, FailClosed, GlyphPlace, NUMERIC_THREAD, NumericFace, ProofCost, ProofDigest,
 };
@@ -78,86 +63,9 @@ pub use prewarm::{
     DeclaredStyles, FontSpec, PRINTABLE_ASCII, PrewarmReport, SHAPE_PLAN_CACHE_LIMIT, StylePrewarm,
 };
 pub use raster::{FaceKey, GlyphRasterizer, RasterFont, RasterImage};
-pub use raster_cache::{GlyphRasterCache, RasterCacheStats, RasterizedGlyph};
 pub use raster_faces::{RasterError, RasterFaces};
-pub(crate) use shaped_text_cache::shape_cached;
-pub use shaped_text_cache::{MAX_EXACT_PX, ShapedTextCache, TextKey, WidthKey};
+pub use shaped_text_cache::{MAX_EXACT_PX, TextKey, WidthKey};
 pub use style::{
     FontStyle, FontWeight, ShapeAttrs, TextDecoration, TextOverflow, TextShaping, TextStyle,
 };
-pub use system::{FontId, TextBuffer, TextSystem};
-
-/// Default font family for the application.
-///
-/// This is stored in the Environment and used by TextElement when
-/// no explicit font family is set on the TextStyle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DefaultFontFamily(pub FontFamily);
-
-impl DefaultFontFamily {
-    /// Create a new default font family.
-    pub fn new(family: impl Into<FontFamily>) -> Self {
-        Self(family.into())
-    }
-
-    /// The font family.
-    pub const fn family(&self) -> FontFamily {
-        self.0
-    }
-
-    /// Get the font family name.
-    pub fn name(&self) -> &'static str {
-        self.0.name()
-    }
-}
-
-/// What the deleted `kui` crate reached across the crate boundary. No
-/// crate in the v2 workspace names this module, and nothing checks who
-/// does: the `internal_seam_gate` test went with `kui`. Not part of the
-/// stable API: its items may change or go without notice.
-#[doc(hidden)]
-pub mod internal {
-    pub use crate::counters::lock_text_system;
-    #[cfg(feature = "metrics")]
-    pub use crate::counters::{FRAME_TEXT_COUNTERS, FrameTextCounters};
-    pub use crate::separators::is_unsplit_paragraph_separator;
-
-    /// The incremental oracle's switches for the shaped-text cache.
-    #[cfg(feature = "incremental-oracle")]
-    pub mod oracle {
-        pub use crate::oracle::*;
-    }
-
-    /// The get-or-shape path of layout, damage, atlas preparation and
-    /// tessellation, through `measurer`'s system and that system's own
-    /// shaped-text cache, so the two cannot be mismatched.
-    #[inline]
-    pub fn shape_cached(
-        measurer: &crate::TextMeasurer,
-        content: &str,
-        style: &crate::TextStyle,
-        max_width: Option<f32>,
-        scale: f32,
-    ) -> std::sync::Arc<crate::ShapedText> {
-        measurer.shape(content, style, max_width, scale)
-    }
-
-    /// The same get-or-shape path on a one-entry cache of its own: the
-    /// text is shaped afresh on every call and nothing is kept.
-    pub fn shape_once(
-        system: &std::sync::Mutex<crate::TextSystem>,
-        content: &str,
-        style: &crate::TextStyle,
-        max_width: Option<f32>,
-        scale: f32,
-    ) -> std::sync::Arc<crate::ShapedText> {
-        crate::shape_cached(
-            system,
-            &crate::ShapedTextCache::with_capacity(1),
-            content,
-            style,
-            max_width,
-            scale,
-        )
-    }
-}
+pub(crate) use system::TextBuffer;

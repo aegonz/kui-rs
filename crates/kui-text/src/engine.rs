@@ -9,13 +9,12 @@
 //! ([`crate::GlyphKey`]): a raster thread rasterizes the keys with the
 //! library's [`crate::RasterFaces`], with no engine at all.
 //!
-//! Shaping itself is the old core's: a miss builds the same `TextBuffer`
-//! (ellipsis search, separator guard, letter spacing) and the same
-//! `ShapedText`. Widths come in whole device pixels ([`TextEngine::shape`]),
-//! keyed in one lane ([`WidthKey::Px`]), and a fitting shape is shared
-//! across widths under `Unbounded` by `ShapedTextCache`'s rule. There is no
-//! laid-out alias: a caller paints at the width it measured at, so it asks
-//! for the same key twice.
+//! A miss builds a `TextBuffer` (ellipsis search, separator guard, letter
+//! spacing) and keeps the `ShapedText` made from it. Widths come in whole
+//! device pixels ([`TextEngine::shape`]), keyed in one lane
+//! ([`WidthKey::Px`]), and a fitting shape is shared across widths under
+//! `Unbounded` ([`ShapedText::fits`]). There is no laid-out alias: a caller
+//! paints at the width it measured at, so it asks for the same key twice.
 //!
 //! Before its first frame, an engine prewarms the styles the app declares
 //! ([`TextEngine::prewarm`]): their scans, faces and shape plans are paid
@@ -119,11 +118,10 @@ struct CacheEntry {
     shaped: Arc<ShapedText>,
 }
 
-/// The engine's shaped-text cache: `ShapedTextCache`'s keys and width
-/// rules with no lock and no atomic, since only its engine reaches it. A
-/// key is hashed once, when it is made, and the map takes that hash as it
-/// is ([`KeyHashBuilder`]), so a hit's two lookups (find the slot, then
-/// mark it used) hash nothing.
+/// The engine's shaped-text cache, under [`TextKey`]s, with no lock and no
+/// atomic, since only its engine reaches it. A key is hashed once, when it
+/// is made, and the map takes that hash as it is ([`KeyHashBuilder`]), so
+/// a hit's two lookups (find the slot, then mark it used) hash nothing.
 struct ShapeCache {
     map: LruCache<TextKey, CacheEntry, KeyHashBuilder>,
     /// Shapes the map dropped, least recently used, to make room
@@ -684,8 +682,7 @@ impl TextEngine {
             .and_then(|state| state.fallback.as_deref())
     }
 
-    /// Shapes made (one per miss; an ellipsis search is one) and text
-    /// locks taken, which is none: no lock exists.
+    /// Shapes made: one per miss, and an ellipsis search is one.
     #[must_use]
     pub const fn counters(&self) -> TextCounters {
         self.counters
@@ -896,7 +893,6 @@ impl TextEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::TextMeasurer;
     use crate::buffer_cache::PhysicalPositionedGlyph;
     use crate::library::tests::{PLEX, PLEX_ITALIC, TUFFY, bundled, tuffy};
     use crate::style::TextOverflow;
@@ -1034,20 +1030,7 @@ mod tests {
             );
         }
         let work = TextCounters::this_thread().since(before);
-        assert_eq!(work.text_lock_acquisitions, 0, "1,000 shapes and hits");
         assert_eq!(work.shape_invocations, 500, "the thread counter is live");
-        assert_eq!(engine.counters().text_lock_acquisitions, 0);
-        // Control: the old core's measurer takes the counted lock here.
-        let measurer =
-            TextMeasurer::from_system(crate::TextSystem::with_bundled_fonts([TUFFY], "Tuffy"));
-        let before = TextCounters::this_thread();
-        let _ = measurer.measure("a legacy miss", &TextStyle::default(), None);
-        assert_eq!(
-            TextCounters::this_thread()
-                .since(before)
-                .text_lock_acquisitions,
-            1
-        );
     }
 
     #[test]
@@ -1102,6 +1085,80 @@ mod tests {
         let other = engine.shape_style("label 8", &style, Some(400), 1.0);
         assert!(!Arc::ptr_eq(other, &first));
         assert_eq!(shapes(&engine), 2);
+    }
+
+    /// A hit compares the text, not only its key: the same key with other
+    /// text stands for a hash collision, which no two real texts can be
+    /// made to stage. The key's own slot and the `Unbounded` slot a
+    /// fitting bounded request is served from both compare it.
+    #[test]
+    fn a_hit_compares_content() {
+        let library = tuffy();
+        let mut cache = ShapeCache::new(NonZeroUsize::new(4).expect("nonzero"));
+        let style = TextStyle::default();
+        let unbounded = TextKey::scaled_px("alpha", &style, None, 1.0);
+        let bounded = TextKey::scaled_px("alpha", &style, Some(400), 1.0);
+        let shaped = Arc::new(fresh(&library, "alpha", &style, None));
+        assert_eq!(cache.insert(unbounded, "alpha", &style, shaped), unbounded);
+        assert_eq!(cache.find(unbounded, "alpha", &style), Some(unbounded));
+        assert_eq!(
+            cache.find(bounded, "alpha", &style),
+            Some(unbounded),
+            "anchor: alpha fits at 400, so the unbounded slot serves it"
+        );
+        assert_eq!(cache.find(unbounded, "omega", &style), None);
+        assert_eq!(cache.find(bounded, "omega", &style), None);
+    }
+
+    /// Every line of these fits the width and none wraps, so only the
+    /// ellipsis search's own test, a positive width and at most `max_lines`
+    /// lines, tells the unbounded shape from the shape at the width: the
+    /// search cuts three source lines to two, and an empty line to nothing
+    /// at zero width. The unbounded shape of the three lines is cut too (it
+    /// keeps its two-line budget with no width), and a cut shape is never
+    /// shared: the width's own search decides.
+    #[test]
+    fn a_multi_line_ellipsis_label_the_search_would_cut_is_not_shared() {
+        let library = tuffy();
+        let style = TextStyle::default()
+            .max_lines(2)
+            .overflow(TextOverflow::Ellipsis);
+        for (text, width, cut) in [("one\ntwo\nthree", 400, true), ("\n", 0, false)] {
+            let mut engine = TextEngine::new(&library);
+            let unbounded = Arc::clone(engine.shape_style(text, &style, None, 1.0));
+            assert!(
+                !unbounded.fit.wrapped
+                    && unbounded.fit.truncated == cut
+                    && unbounded.fit.untracked_width <= width as f32,
+                "anchor: {text:?} fits {width} unwrapped: {:?}",
+                unbounded.fit
+            );
+            let reference = fresh(&library, text, &style, Some(width as f32));
+            assert!(
+                reference.fit.truncated,
+                "anchor: the search cuts {text:?} at {width}"
+            );
+            let made = shapes(&engine);
+            let served = Arc::clone(engine.shape_style(text, &style, Some(width), 1.0));
+            assert_same_layout(&served, &reference, &format!("{text:?} at {width}"));
+            assert_eq!(shapes(&engine), made + 1, "{text:?} at {width}");
+        }
+    }
+
+    /// Right-to-left lines are anchored at the width, so a right-to-left
+    /// shape is never shared with another width, even one it fits.
+    #[test]
+    fn right_to_left_text_is_never_shared_across_widths() {
+        const HEBREW: &str = "\u{05E9}\u{05DC}\u{05D5}\u{05DD}";
+        let library = tuffy();
+        let mut engine = TextEngine::new(&library);
+        let style = TextStyle::default();
+        let wide = Arc::clone(engine.shape_style(HEBREW, &style, Some(400), 1.0));
+        assert!(wide.fit.rtl, "anchor: the text is right-to-left");
+        let served = Arc::clone(engine.shape_style(HEBREW, &style, Some(300), 1.0));
+        assert_eq!(shapes(&engine), 2, "shaped again at 300");
+        let reference = fresh(&library, HEBREW, &style, Some(300.0));
+        assert_same_layout(&served, &reference, "rtl at 300");
     }
 
     #[test]
@@ -1246,8 +1303,8 @@ mod tests {
                 TextCounters::this_thread().since(before.1),
                 TextCounters::default()
             );
-            let legacy = TextBuffer::new(&mut fonts, text, &style, None).caret_offsets(text);
-            assert_eq!(stops, legacy, "{text:?}: the old core's stops");
+            let buffer = TextBuffer::new(&mut fonts, text, &style, None).caret_offsets(text);
+            assert_eq!(stops, buffer, "{text:?}: the buffer's own stops");
         }
         // Tracked text: a stop sits at the end of the glyph before it, so
         // stop `i` moves by the `i - 1` gaps before that glyph.
@@ -1279,16 +1336,6 @@ mod tests {
         assert_eq!(stops.len(), 4);
         assert_eq!(stops[1], stops[0], "byte 1 takes the first cluster's edge");
         assert!(stops[2] > stops[1]);
-        // Control: the old core's measurer shapes on every caret query.
-        let measurer =
-            TextMeasurer::from_system(crate::TextSystem::with_bundled_fonts([TUFFY], "Tuffy"));
-        let before = TextCounters::this_thread();
-        let _ = measurer.caret_offsets("caret", &TextStyle::default(), None);
-        let _ = measurer.caret_offsets("caret", &TextStyle::default(), None);
-        assert_eq!(
-            TextCounters::this_thread().since(before).shape_invocations,
-            2
-        );
     }
 
     /// A shape names each glyph's face by its table index under the
@@ -1337,88 +1384,6 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), 2, "two faces, two indices");
-    }
-
-    /// The cache hit path: a hit here looks the key up twice (a `peek` to
-    /// find the slot, a `get` to mark it used) where the old cache looks it
-    /// up once, under its lock. This times both hit paths, per width lane,
-    /// on one thread. Timed, so ignored by default; run it on a quiet
-    /// machine with the bench profile:
-    /// `cargo test --profile bench -p kui-text --lib -- --ignored --nocapture the_hit_path`.
-    /// With `KUI_TEXT_HIT_RATIO_MAX` set (say `1.0`), it fails when a
-    /// lane's engine/old ratio is over that bound; unset, it only prints.
-    #[test]
-    #[ignore = "timed: run on a quiet machine with the bench profile"]
-    fn the_hit_path_against_the_old_cache() {
-        use crate::shaped_text_cache::shape_cached;
-        use std::hint::black_box;
-        use std::time::Instant;
-        const ROUNDS: usize = 400;
-        const REPEATS: usize = 7;
-        let library = tuffy();
-        let mut engine = TextEngine::new(&library);
-        let system = std::sync::Mutex::new(crate::TextSystem::with_bundled_fonts([TUFFY], "Tuffy"));
-        let old = crate::ShapedTextCache::new();
-        let style = TextStyle::default();
-        let bound: Option<f64> = std::env::var("KUI_TEXT_HIT_RATIO_MAX")
-            .ok()
-            .map(|max| max.parse().expect("KUI_TEXT_HIT_RATIO_MAX is a number"));
-        let texts: Vec<String> = (0..256)
-            .map(|index| format!("PX {:.2}", 100.0 + index as f64 * 0.37))
-            .collect();
-        // Unbounded; a width the text fits (shares the unbounded entry); a
-        // width it wraps at (its own entry, after a miss on the unbounded).
-        for (lane, width) in [
-            ("unbounded", None),
-            ("fits", Some(1_000)),
-            ("wraps", Some(30)),
-        ] {
-            for text in &texts {
-                let _ = engine.shape_style(text, &style, width, 1.0);
-                let _ = shape_cached(&system, &old, text, &style, width.map(|px| px as f32), 1.0);
-            }
-            let shapes = (
-                engine.counters().shape_invocations,
-                TextCounters::this_thread(),
-            );
-            let ns = |hit: &mut dyn FnMut(&str) -> f32| {
-                let mut best = f64::MAX;
-                for _ in 0..REPEATS {
-                    let started = Instant::now();
-                    for _ in 0..ROUNDS {
-                        for text in &texts {
-                            black_box(hit(black_box(text)));
-                        }
-                    }
-                    let per_hit =
-                        started.elapsed().as_nanos() as f64 / (ROUNDS * texts.len()) as f64;
-                    best = best.min(per_hit);
-                }
-                best
-            };
-            let new = ns(&mut |text| engine.shape_style(text, &style, width, 1.0).width());
-            let legacy = ns(&mut |text| {
-                shape_cached(&system, &old, text, &style, width.map(|px| px as f32), 1.0).width()
-            });
-            assert_eq!(
-                engine.counters().shape_invocations,
-                shapes.0,
-                "{lane}: all hits"
-            );
-            assert_eq!(
-                TextCounters::this_thread()
-                    .since(shapes.1)
-                    .shape_invocations,
-                0
-            );
-            let ratio = new / legacy;
-            println!(
-                "hit {lane:>9}: engine {new:6.1} ns, old cache {legacy:6.1} ns, engine/old {ratio:.2}"
-            );
-            if let Some(max) = bound {
-                assert!(ratio <= max, "{lane}: engine/old {ratio:.2} is over {max}");
-            }
-        }
     }
 
     /// Plex Sans alone: its digits share one advance, so digit words sum

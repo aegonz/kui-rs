@@ -177,8 +177,7 @@ pub struct FontLibraryBuilder {
 
 impl FontLibraryBuilder {
     /// Which host fonts to load (default: [`SystemFonts::Curated`]), with
-    /// cosmic-text's default generic families and the host's locale: the
-    /// font setup of `TextSystem::new`.
+    /// cosmic-text's default generic families and the host's locale.
     #[must_use]
     pub fn system_fonts(mut self, fonts: SystemFonts) -> Self {
         self.system = fonts;

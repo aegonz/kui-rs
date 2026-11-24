@@ -175,8 +175,8 @@ impl GlyphRun {
     /// relative to the text's top-left, in emission order, from the shape
     /// alone. A key packs the shape's own fields with no lookup: the face
     /// index and tag were set when the engine shaped it. (A shape made
-    /// outside an engine, by the legacy `TextSystem`, gives keys of tag 0
-    /// and face [`u16::MAX`], which no raster thread takes and
+    /// outside an engine, which only tests make, gives keys of tag 0 and
+    /// face [`u16::MAX`], which no raster thread takes and
     /// [`GlyphKey::from_bits`] refuses.)
     ///
     /// Drawn at a whole-pixel origin, a glyph is at its position plus the
@@ -224,9 +224,9 @@ pub struct ShapedText {
     /// How many of `glyph_runs` are displayed: at most `max_lines`.
     pub(crate) displayed: u32,
     /// The box the displayed glyphs raster into ([`Self::ink`]); set by
-    /// the engine that made the shape, `None` from the locked system.
+    /// the engine that made the shape, `None` from a shape made outside one.
     pub(crate) ink: Option<[i32; 4]>,
-    /// What the shaped-text cache needs to share this shape across widths.
+    /// What an engine's shape cache needs to share this shape across widths.
     pub(crate) fit: FitInfo,
 }
 
@@ -335,15 +335,10 @@ impl ShapedText {
         }
     }
 
-    /// Size and baselines, as `TextMeasurer` reports them.
-    pub fn metrics(&self) -> crate::TextMetrics {
-        crate::TextMetrics::new(self.size, self.first_baseline, self.last_baseline)
-    }
-
     /// Whether this shape, made without a width, is exactly what shaping
     /// the same text in `style` at `width` would produce. `width` is the
-    /// width cosmic-text would get (`WidthKey::shaping_width`): whole
-    /// pixels for wrapping text, exact for ellipsis text.
+    /// width cosmic-text would get (`WidthKey::shaping_width`), in whole
+    /// device pixels.
     ///
     /// - Single-line text shapes unbounded at every width; only the
     ///   ellipsis search reads the width, and it keeps the text when its
@@ -379,36 +374,6 @@ impl ShapedText {
         (style.shape.max_lines == 1 || !self.fit.wrapped) && self.fits(style, width)
     }
 
-    /// The laid-out width, when this shape (made at `shaping_width`, the
-    /// shape not equal to the unbounded one) is also the shape for it.
-    ///
-    /// Layout keys on its constraint, but `draw_text_in_rect` hands render
-    /// and damage the laid-out width, `min(constraint, size.width)`. For
-    /// wrapped and truncated text `size.width` is narrower than the
-    /// constraint, so without this second key every changed wrapping or
-    /// truncated string would be shaped twice (layout, then damage).
-    ///
-    /// - Wrapping text: cosmic-text's greedy wrap breaks the same lines at
-    ///   every width from the widest line (`untracked_width`) up to the
-    ///   shaping width, so the shape at `size.width` is this one when
-    ///   `untracked_width <= size.width`. Right-to-left lines are anchored
-    ///   at the width, so they never alias.
-    /// - Ellipsis text: at `size.width` the search keeps the same prefix
-    ///   (it still fits, and every longer candidate failed at the wider
-    ///   width), given the monotone prefix widths its binary search
-    ///   already relies on. Single-line ellipsis text is shaped unbounded,
-    ///   so its direction does not matter.
-    pub(crate) fn laid_out_alias(&self, style: &TextStyle, shaping_width: f32) -> Option<f32> {
-        let laid_out = self.size.width;
-        if laid_out <= 0.0 || laid_out >= shaping_width {
-            return None;
-        }
-        if style.shape.max_lines == 1 {
-            return crate::shaped_text_cache::ellipsis_truncates(style).then_some(laid_out);
-        }
-        (!self.fit.rtl && self.fit.untracked_width <= laid_out).then_some(laid_out)
-    }
-
     /// The glyph runs, one per laid-out line.
     #[must_use]
     pub fn glyph_runs(&self) -> &[GlyphRun] {
@@ -433,10 +398,8 @@ impl ShapedText {
     /// box plus the origin. `None` when no displayed glyph draws a pixel
     /// (empty text, blanks).
     ///
-    /// Only a [`TextEngine`](crate::TextEngine) measures it: a shape from
-    /// the locked [`TextSystem`](crate::TextSystem) path (the shaped-text
-    /// cache behind [`TextMeasurer`](crate::TextMeasurer)) has `None`.
-    /// Reading it is a field read: no glyph is measured here.
+    /// The [`TextEngine`](crate::TextEngine) that made the shape measured
+    /// it. Reading it is a field read: no glyph is measured here.
     #[must_use]
     pub const fn ink(&self) -> Option<[i32; 4]> {
         self.ink
@@ -479,7 +442,7 @@ impl ShapedText {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{TextMetrics, TextSystem};
+    use cosmic_text::FontSystem as CosmicFontSystem;
 
     /// Collect `(x, start)` for every glyph of every run in shaped text.
     fn glyph_x_and_cluster_starts(shaped: &ShapedText) -> Vec<(f32, usize)> {
@@ -493,15 +456,16 @@ mod tests {
 
     #[test]
     fn from_buffer_advances_each_cluster_by_letter_spacing() {
-        let mut system = TextSystem::new();
+        let mut fonts = CosmicFontSystem::new();
         let spacing = 2.0_f32;
         let untracked_style = TextStyle::default();
         let tracked_style = TextStyle::default().letter_spacing(spacing);
         let text = "AVAX";
 
         let untracked =
-            ShapedText::from_buffer(&system.create_buffer(text, &untracked_style, None));
-        let tracked = ShapedText::from_buffer(&system.create_buffer(text, &tracked_style, None));
+            ShapedText::from_buffer(&TextBuffer::new(&mut fonts, text, &untracked_style, None));
+        let tracked =
+            ShapedText::from_buffer(&TextBuffer::new(&mut fonts, text, &tracked_style, None));
 
         let base = glyph_x_and_cluster_starts(&untracked);
         let spaced = glyph_x_and_cluster_starts(&tracked);
@@ -529,7 +493,7 @@ mod tests {
 
     #[test]
     fn from_buffer_does_not_split_combining_mark_clusters() {
-        let mut system = TextSystem::new();
+        let mut fonts = CosmicFontSystem::new();
         let spacing = 3.0_f32;
         let tracked_style = TextStyle::default().letter_spacing(spacing);
         let untracked_style = TextStyle::default();
@@ -537,8 +501,9 @@ mod tests {
         let text = "e\u{301}b";
 
         let untracked =
-            ShapedText::from_buffer(&system.create_buffer(text, &untracked_style, None));
-        let tracked = ShapedText::from_buffer(&system.create_buffer(text, &tracked_style, None));
+            ShapedText::from_buffer(&TextBuffer::new(&mut fonts, text, &untracked_style, None));
+        let tracked =
+            ShapedText::from_buffer(&TextBuffer::new(&mut fonts, text, &tracked_style, None));
 
         let base = glyph_x_and_cluster_starts(&untracked);
         let spaced = glyph_x_and_cluster_starts(&tracked);
@@ -563,9 +528,9 @@ mod tests {
 
     #[test]
     fn from_buffer_matches_buffer_size() {
-        let mut system = TextSystem::new();
+        let mut fonts = CosmicFontSystem::new();
         let style = TextStyle::default().letter_spacing(1.5);
-        let buffer = system.create_buffer("Tracked Width", &style, None);
+        let buffer = TextBuffer::new(&mut fonts, "Tracked Width", &style, None);
         let shaped = ShapedText::from_buffer(&buffer);
         assert_eq!(shaped.size, buffer.size());
     }
@@ -605,15 +570,15 @@ mod tests {
     /// scrambling RTL text.
     #[test]
     fn from_buffer_tracks_rtl_clusters_in_their_visual_direction() {
-        let mut system = TextSystem::new();
+        let mut fonts = CosmicFontSystem::new();
         let spacing = 2.0_f32;
         let untracked_style = TextStyle::default();
         let tracked_style = TextStyle::default().letter_spacing(spacing);
         // Hebrew "shalom" — pure RTL, four single-glyph letter clusters.
         let text = "\u{5e9}\u{5dc}\u{5d5}\u{5dd}";
 
-        let untracked_buffer = system.create_buffer(text, &untracked_style, None);
-        let tracked_buffer = system.create_buffer(text, &tracked_style, None);
+        let untracked_buffer = TextBuffer::new(&mut fonts, text, &untracked_style, None);
+        let tracked_buffer = TextBuffer::new(&mut fonts, text, &tracked_style, None);
         let untracked = ShapedText::from_buffer(&untracked_buffer);
         let tracked = ShapedText::from_buffer(&tracked_buffer);
 
@@ -681,7 +646,7 @@ mod tests {
     /// extent matches the measured width.
     #[test]
     fn from_buffer_tracks_mixed_bidi_segments_outward() {
-        let mut system = TextSystem::new();
+        let mut fonts = CosmicFontSystem::new();
         let spacing = 3.0_f32;
         let untracked_style = TextStyle::default();
         let tracked_style = TextStyle::default().letter_spacing(spacing);
@@ -689,8 +654,8 @@ mod tests {
         // direction is RTL; "abc" forms an embedded LTR island.
         let text = "\u{5d0}\u{5d1}\u{5d2} abc";
 
-        let untracked_buffer = system.create_buffer(text, &untracked_style, None);
-        let tracked_buffer = system.create_buffer(text, &tracked_style, None);
+        let untracked_buffer = TextBuffer::new(&mut fonts, text, &untracked_style, None);
+        let tracked_buffer = TextBuffer::new(&mut fonts, text, &tracked_style, None);
 
         // Sanity: one line carrying BOTH directions.
         let runs: Vec<_> = untracked_buffer.buffer().layout_runs().collect();
@@ -766,9 +731,9 @@ mod tests {
         };
         assert!(empty_runs.is_empty());
 
-        let mut system = TextSystem::new();
+        let mut fonts = CosmicFontSystem::new();
         let style = TextStyle::default();
-        let buffer = system.create_buffer("A", &style, None);
+        let buffer = TextBuffer::new(&mut fonts, "A", &style, None);
         let run = buffer
             .buffer()
             .layout_runs()
@@ -794,9 +759,9 @@ mod tests {
 
     #[test]
     fn positioned_glyph_cache_key_uses_final_physical_base_position() {
-        let mut system = TextSystem::new();
+        let mut fonts = CosmicFontSystem::new();
         let style = TextStyle::default();
-        let buffer = system.create_buffer("A", &style, None);
+        let buffer = TextBuffer::new(&mut fonts, "A", &style, None);
         let run = buffer
             .buffer()
             .layout_runs()
@@ -815,16 +780,18 @@ mod tests {
 
     #[test]
     fn fit_facts_record_width_wrap_direction_lines_and_truncation() {
-        let mut system = TextSystem::new();
+        let mut fonts = CosmicFontSystem::new();
         let style = TextStyle::default();
 
-        let plain = ShapedText::from_buffer(&system.create_buffer("fits here", &style, None));
+        let plain =
+            ShapedText::from_buffer(&TextBuffer::new(&mut fonts, "fits here", &style, None));
         assert!(!plain.fit.wrapped && !plain.fit.rtl && !plain.fit.truncated);
         assert_eq!(plain.fit.line_count, 1);
         assert!(plain.fit.untracked_width > 0.0);
         assert!(plain.fit.untracked_width <= plain.size.width);
 
-        let wrapped = ShapedText::from_buffer(&system.create_buffer(
+        let wrapped = ShapedText::from_buffer(&TextBuffer::new(
+            &mut fonts,
             "the quick brown fox jumps",
             &style,
             Some(40.0),
@@ -832,18 +799,20 @@ mod tests {
         assert!(wrapped.fit.wrapped);
         assert!(wrapped.fit.line_count > 1);
 
-        let two_lines = ShapedText::from_buffer(&system.create_buffer("a\nb", &style, None));
+        let two_lines = ShapedText::from_buffer(&TextBuffer::new(&mut fonts, "a\nb", &style, None));
         assert!(!two_lines.fit.wrapped, "a source line break is not a wrap");
         assert_eq!(two_lines.fit.line_count, 2);
 
-        let rtl = ShapedText::from_buffer(&system.create_buffer(
+        let rtl = ShapedText::from_buffer(&TextBuffer::new(
+            &mut fonts,
             "\u{05E9}\u{05DC}\u{05D5}\u{05DD}",
             &style,
             None,
         ));
         assert!(rtl.fit.rtl);
 
-        let truncated = ShapedText::from_buffer(&system.create_buffer(
+        let truncated = ShapedText::from_buffer(&TextBuffer::new(
+            &mut fonts,
             "a label far too long for thirty pixels",
             &TextStyle::default().single_line(),
             Some(30.0),
@@ -852,23 +821,15 @@ mod tests {
     }
 
     #[test]
-    fn shaped_text_carries_the_buffers_baselines_and_metrics() {
-        let mut system = TextSystem::new();
+    fn shaped_text_carries_the_buffers_size_and_baselines() {
+        let mut fonts = CosmicFontSystem::new();
         let style = TextStyle::default();
         for text in ["one", "one\ntwo", "a long line that wraps at sixty pixels"] {
-            let buffer = system.create_buffer(text, &style, Some(60.0));
+            let buffer = TextBuffer::new(&mut fonts, text, &style, Some(60.0));
             let shaped = ShapedText::from_buffer(&buffer);
             assert_eq!(shaped.first_baseline, buffer.first_baseline(), "{text}");
             assert_eq!(shaped.last_baseline, buffer.last_baseline(), "{text}");
-            assert_eq!(
-                shaped.metrics(),
-                TextMetrics::new(
-                    buffer.size(),
-                    buffer.first_baseline(),
-                    buffer.last_baseline()
-                ),
-                "{text}"
-            );
+            assert_eq!(shaped.size(), buffer.size(), "{text}");
         }
     }
 }

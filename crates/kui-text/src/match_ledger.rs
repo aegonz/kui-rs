@@ -9,8 +9,9 @@
 //! KUI keeps this ledger beside each `FontSystem` and counts a scan when it
 //! shapes in a style the ledger has not seen.
 //!
-//! Every buffer KUI shapes goes through `TextSystem::create_buffer`, and
-//! cosmic looks up one key for it: the `TextStyle`'s family (or
+//! An engine notes a style in its ledger before every buffer it shapes in
+//! that style (`TextEngine::scaled`, then `shape_miss`, and its prewarm),
+//! and cosmic looks up one key for the buffer: the `TextStyle`'s family (or
 //! sans-serif), weight and style (KUI never sets stretch;
 //! `text_style_to_attrs`). KUI builds the buffer with `Buffer::new_empty`,
 //! so cosmic shapes no empty line in `Attrs::new()` first
@@ -32,9 +33,9 @@
 //! same weight and style (`shape.rs:503-522`). That entry can hide a scan,
 //! fill cosmic's cache before this ledger fills, or match a sans-serif
 //! style this ledger later counts as a scan. A cosmic-text fork that counts
-//! inside `get_font_matches` replaces this file. A font loaded through
-//! `TextSystem::cosmic_font_system_mut` bypasses `TextSystem::load_font`
-//! and so does not clear the ledger; no caller does that.
+//! inside `get_font_matches` replaces this file. No font is loaded into an
+//! engine's font system: a library load moves the library's generation,
+//! and the engine is rebuilt with a new font system and a new ledger.
 
 use std::hash::BuildHasher;
 
@@ -56,13 +57,6 @@ pub(super) struct FontMatchLedger {
 }
 
 impl FontMatchLedger {
-    /// Note that a buffer in `style` is about to be created: cosmic matches
-    /// `style`'s key. Counts the scan cosmic will make on the calling
-    /// thread, if any.
-    pub(super) fn observe_buffer(&mut self, style: &TextStyle) {
-        self.observe(style);
-    }
-
     /// Note one lookup of `style`'s key. Returns whether cosmic will scan
     /// the database for it, and counts that scan on the calling thread.
     pub(super) fn observe(&mut self, style: &TextStyle) -> bool {
@@ -85,11 +79,6 @@ impl FontMatchLedger {
         }
         scans
     }
-
-    /// cosmic cleared its cache: a font load went through `db_mut()`.
-    pub(super) fn clear(&mut self) {
-        self.seen.clear();
-    }
 }
 
 #[cfg(test)]
@@ -102,7 +91,7 @@ mod tests {
     }
 
     #[test]
-    fn a_style_scans_once_until_the_ledger_clears() {
+    fn a_style_scans_once() {
         let mut ledger = FontMatchLedger::default();
         let before = FontMatchScans::this_thread();
         assert!(ledger.observe(&TextStyle::default()));
@@ -110,14 +99,9 @@ mod tests {
         assert!(ledger.observe(&TextStyle::default().bold()));
         assert!(ledger.observe(&TextStyle::default().italic()));
         assert!(ledger.observe(&family(0)), "a named family is its own key");
-        ledger.clear();
-        assert!(
-            ledger.observe(&TextStyle::default()),
-            "a cleared ledger scans again"
-        );
         let scans = FontMatchScans::this_thread().since(before);
-        assert_eq!(scans.total(), 5);
-        assert_eq!(scans.worker, 5, "a test thread is a worker");
+        assert_eq!(scans.total(), 4);
+        assert_eq!(scans.worker, 4, "a test thread is a worker");
     }
 
     #[test]
