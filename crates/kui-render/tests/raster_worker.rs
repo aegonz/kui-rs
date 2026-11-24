@@ -2,7 +2,8 @@
 //! source: a first use lands within the apply that assigned it; a waiting
 //! window is woken by its last raster; what the wait leaves lands one
 //! frame late, the window's waker called once; prewarm runs behind first
-//! uses; terminal failures draw nothing and are counted by reason, and the
+//! uses, and a first use no slot wants any more behind the wanted ones;
+//! terminal failures draw nothing and are counted by reason, and the
 //! worker outlives a source that panics; every raster gains an empty texel
 //! on each side; a stop ends a window's wait, a stopped worker returns and
 //! no window waits for it, nor for a worker dropped unstopped, and a
@@ -486,6 +487,80 @@ fn prewarm_runs_behind_first_uses_and_a_wanted_key_jumps_it() {
         (40, 1, 41, 0),
         "{stats:?}"
     );
+}
+
+/// Slot 0's glyph drawn white at generation `generation`, and slots 0..
+/// assigned `keys` at it; FULL with the root row when `full`.
+fn assign(keys: &[GlyphKeyBits], generation: u8, full: bool) -> FrameDelta {
+    let mut delta = FrameDelta::new();
+    if full {
+        delta.flags.insert(DeltaFlags::FULL);
+        delta.write_row(common::root_prop(), common::root_row(1.0, 0.0, 0.0));
+    }
+    let white = Paint::Literal(Color::rgb(255, 255, 255));
+    let first = SlotRef::new(0, generation).expect("small index");
+    let mut segment = delta.begin_segment(header(0));
+    segment
+        .push_with_bounds(
+            &[GlyphRec::new([4.0, 20.0], first, white, RowIndex::ZERO)],
+            [2.0, 12.0, 12.0, 22.0],
+            1.0,
+        )
+        .expect("one row");
+    segment.finish();
+    for (index, &key) in keys.iter().enumerate() {
+        let slot = SlotRef::new(index as u32, generation).expect("a glyph slot");
+        delta.assign_slot(slot, key).expect("a glyph slot");
+    }
+    delta
+}
+
+#[test]
+fn first_uses_no_slot_wants_go_behind_the_wanted_ones_and_no_window_waits_on_them() {
+    // The worker is held on a prewarm key while 300 slots are assigned
+    // new keys, and then, before the worker reaches them, all one other
+    // key: more abandoned first uses than one look under the lock takes.
+    let rig = Rig::new(&DeviceOptions::default(), false);
+    let mut window = rig.window(Duration::from_millis(50));
+    let held = key(COVERAGE, 200);
+    let gone: Vec<_> = (0..300).map(|n| key(COVERAGE, 300 + n)).collect();
+    let wanted = key(COVERAGE, 201);
+    assert_eq!(rig.shared.prewarm_glyphs([held]), 1);
+    eventually("the worker holds the prewarm key", || rig.gate.held() == 1);
+    window.apply(&assign(&gone, 1, true));
+    let counted = window.counters().glyphs;
+    assert_eq!(
+        (counted.timed_out, counted.pending),
+        (1, 300),
+        "{counted:?}"
+    );
+    // The slots are reassigned; the gate opens once the window waits again.
+    let gate = Arc::clone(&rig.gate);
+    let shared = Arc::clone(&rig.shared);
+    let opener = std::thread::spawn(move || {
+        eventually("the window waits", || shared.glyph_windows_waiting() == 1);
+        gate.set(true);
+    });
+    window.apply(&assign(&[wanted; 300], 2, false));
+    opener.join().expect("the gate opens");
+    let counted = window.counters().glyphs;
+    assert_eq!(
+        (
+            counted.waited,
+            counted.timed_out,
+            counted.landed,
+            counted.pending
+        ),
+        (2, 1, 300, 0),
+        "woken by the wanted key, within this apply: {counted:?}"
+    );
+    eventually("every raster is done", || {
+        rig.shared.glyph_atlas_stats().resident == 302
+    });
+    let log = rig.log.lock().unwrap().clone();
+    assert_eq!(log[..2], [held, wanted], "the wanted key first");
+    assert_eq!(log[2..], gone, "the abandoned ones last, as prewarm");
+    assert_eq!(rig.shared.glyph_atlas_stats().abandoned, 300);
 }
 
 #[test]

@@ -11,8 +11,9 @@
 //! frames for [`SLOW`] frames, well within the budget; then the scroll
 //! rests for [`REST`] frames. Frames are paced at 120 Hz; each one's
 //! first-use wait is the window's default. Each phase prints its window
-//! counters, the worker's rasters and the first uses it put behind
-//! prewarm (no slot wanted them any more).
+//! counters, the worker's rasters, the first uses it put behind prewarm
+//! (no slot wanted them any more), and the frame thread's waits for the
+//! atlas lock (how many, and the longest so far).
 
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -108,7 +109,8 @@ fn line(
         .collect();
     format!(
         "{phase:<5} requested {:>4} waited {:>3} timed_out {:>3} overflow {:>4} landed {:>4} \
-         late(1,2,3-4,5-8,9-16,17+) {late:?} pending_at_end {:>4} rastered {:>4} abandoned {:>4}",
+         late(1,2,3-4,5-8,9-16,17+) {late:?} pending_at_end {:>4} rastered {:>4} abandoned {:>4} \
+         lock_waits {:>3} lock_max_us {:>6.1}",
         after.requested - before.requested,
         after.waited - before.waited,
         after.timed_out - before.timed_out,
@@ -117,6 +119,8 @@ fn line(
         after.pending,
         now.rastered - atlas.rastered,
         now.abandoned - atlas.abandoned,
+        after.lock.waited - before.lock.waited,
+        after.lock.max_ns as f64 / 1_000.0,
     )
 }
 
