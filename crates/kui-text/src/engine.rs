@@ -2656,6 +2656,63 @@ mod tests {
         assert_eq!(built, [8; 4], "six plans: each frame rebuilds all eight");
     }
 
+    /// An engine keeps exactly its limit of plans; a font system nobody
+    /// sized keeps cosmic-text's 6; and a limit of 0 keeps the latest plan.
+    #[test]
+    fn the_plan_limit_is_kept_exactly() {
+        const LIMIT: usize = crate::SHAPE_PLAN_CACHE_LIMIT;
+        let (library, specs) = four_faces();
+        // Full, with the scene's 8 plans first: a frame builds none. Two
+        // plans more drop the two earliest (the first style's), and the
+        // rotation then rebuilds all 8.
+        let mut engine = TextEngine::new(&library);
+        let _ = engine.prewarm(&specs);
+        fill_plans(&mut engine, 0, LIMIT - 8);
+        assert_eq!(scene_frame(&mut engine, &specs, 0), 0, "64 plans kept");
+        fill_plans(&mut engine, LIMIT, 2);
+        assert_eq!(
+            scene_frame(&mut engine, &specs, 1),
+            8,
+            "two more drop the earliest"
+        );
+
+        // Unsized (`None`): the 6 plans of three styles fit, the 8 of four
+        // do not.
+        let mut unsized_engine = TextEngine::new(&library);
+        unsized_engine.fonts =
+            CosmicFontSystem::new_with_locale_and_db("en-US".into(), library.db.clone());
+        let _ = unsized_engine.prewarm(&specs[..3]);
+        assert_eq!(
+            scene_frame(&mut unsized_engine, &specs[..3], 0),
+            0,
+            "six plans fit"
+        );
+        let _ = unsized_engine.prewarm(&specs);
+        assert_eq!(
+            scene_frame(&mut unsized_engine, &specs, 1),
+            8,
+            "eight do not"
+        );
+
+        // A limit of 0 is 1: the latest plan stays, the earlier goes. A line
+        // of figures takes one plan, as cosmic-text's ellipsis (shaped
+        // with every line) has no script either.
+        let mut one = TextEngine::new(&library);
+        assert_eq!(shape_raw(&mut one, "Tuffy", None, "187.42"), 1);
+        assert_eq!(shape_raw(&mut one, "IBM Plex Sans", None, "187.42"), 1);
+        one.fonts.set_shape_plan_limit(0);
+        assert_eq!(
+            shape_raw(&mut one, "IBM Plex Sans", None, "187.42"),
+            0,
+            "the latest plan kept"
+        );
+        assert_eq!(
+            shape_raw(&mut one, "Tuffy", None, "187.42"),
+            1,
+            "the earlier dropped"
+        );
+    }
+
     /// Scenes in host fonts: the default family (a variable `.SF NS` on the
     /// owner's Mac, whose weights shared their plans when measured) and
     /// Menlo, each at normal and bold, which fit cosmic-text's 6 plans;
@@ -2705,29 +2762,51 @@ mod tests {
         }
     }
 
-    /// The calling thread's instructions retired so far (macOS; 0
-    /// elsewhere).
-    fn thread_instructions() -> u64 {
+    /// The instructions the calling thread retires running `work` (macOS;
+    /// 0 elsewhere). The readings' process-wide calls fall outside it.
+    fn thread_instructions_over(work: impl FnOnce()) -> u64 {
         #[cfg(target_os = "macos")]
         {
-            kui_counters::cpu::CpuReading::end().thread_instructions
+            use kui_counters::cpu::CpuReading;
+            let start = CpuReading::start();
+            work();
+            CpuReading::end().since(start).thread_instructions
         }
         #[cfg(not(target_os = "macos"))]
         {
+            work();
             0
         }
     }
 
+    /// Shape `text` in `family` with `features` on `engine`'s font system
+    /// directly, past the engine's cache. Returns the plans it built.
+    fn shape_raw(
+        engine: &mut TextEngine,
+        family: &str,
+        features: Option<cosmic_text::FontFeatures>,
+        text: &str,
+    ) -> u64 {
+        use cosmic_text::{Attrs, Buffer, Family, Metrics, Shaping};
+        let before = engine.shape_plans_built();
+        let mut attrs = Attrs::new().family(Family::Name(family));
+        if let Some(features) = features {
+            attrs = attrs.font_features(features);
+        }
+        let mut buffer = Buffer::new_empty(Metrics::new(26.0, 32.0));
+        buffer.set_text(text, &attrs, Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut engine.fonts, false);
+        engine.shape_plans_built() - before
+    }
+
     /// Build `count` (even) shape plans no scene uses in `engine`: a line of
     /// letters and figures in Tuffy and Plex by turns, each with its own
-    /// feature tag, so each line takes two plans of its own. They share
-    /// faces with the scenes' styles, so a lookup past them compares keys.
-    fn fill_plans(engine: &mut TextEngine, count: usize) {
-        use cosmic_text::{
-            Attrs, Buffer, Family, Feature, FeatureTag, FontFeatures, Metrics, Shaping,
-        };
-        let before = engine.shape_plans_built();
-        for index in 0..count / 2 {
+    /// feature tag (numbered from `first`), so each line takes two plans of
+    /// its own. They share faces with the scenes' styles, so a lookup past
+    /// them compares keys.
+    fn fill_plans(engine: &mut TextEngine, first: usize, count: usize) {
+        use cosmic_text::{Feature, FeatureTag, FontFeatures};
+        for index in first..first + count / 2 {
             let tag = format!("s{index:03}");
             let tag: [u8; 4] = tag.as_bytes().try_into().expect("a four-letter tag");
             let features = FontFeatures {
@@ -2741,18 +2820,12 @@ mod tests {
             } else {
                 "IBM Plex Sans"
             };
-            let attrs = Attrs::new()
-                .family(Family::Name(family))
-                .font_features(features);
-            let mut buffer = Buffer::new_empty(Metrics::new(26.0, 32.0));
-            buffer.set_text("AAPL 187.42", &attrs, Shaping::Advanced, None);
-            buffer.shape_until_scroll(&mut engine.fonts, false);
+            assert_eq!(
+                shape_raw(engine, family, Some(features), "AAPL 187.42"),
+                2,
+                "two plans a line"
+            );
         }
-        assert_eq!(
-            engine.shape_plans_built() - before,
-            count as u64,
-            "two plans a line"
-        );
     }
 
     /// `scene_frame_costs` for one scene: each arm is a plan limit and how
@@ -2774,17 +2847,17 @@ mod tests {
             for (index, &(limit, fill)) in arms.iter().enumerate() {
                 let mut engine = TextEngine::new(library);
                 engine.fonts.set_shape_plan_limit(limit);
-                fill_plans(&mut engine, fill);
+                fill_plans(&mut engine, 0, fill);
                 let _ = engine.prewarm(specs);
                 planned[index] = engine.shape_plans_built() - fill as u64;
                 let before = engine.shape_plans_built();
-                let counted = thread_instructions();
                 let started = Instant::now();
-                for frame in 0..FRAMES {
-                    let _ = scene_frame(&mut engine, specs, frame);
-                }
+                let instructions = thread_instructions_over(|| {
+                    for frame in 0..FRAMES {
+                        let _ = scene_frame(&mut engine, specs, frame);
+                    }
+                });
                 let elapsed = started.elapsed();
-                let instructions = thread_instructions() - counted;
                 fewest[index] = fewest[index].min(instructions / FRAMES as u64);
                 fastest[index] = fastest[index].min(elapsed / FRAMES as u32);
                 built[index] = engine.shape_plans_built() - before;

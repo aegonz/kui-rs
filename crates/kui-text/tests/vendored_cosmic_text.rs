@@ -9,17 +9,16 @@
 
 use std::path::Path;
 
-/// The value of the first `version = "..."` line after `[package]`.
+/// The value of the `version = "..."` line in the `[package]` table.
 fn package_version(manifest: &str) -> &str {
-    let package = manifest
-        .split("\n[package]\n")
-        .nth(1)
-        .expect("the manifest has a [package] table");
-    package
+    manifest
         .lines()
+        .skip_while(|line| line.trim() != "[package]")
+        .skip(1)
+        .take_while(|line| !line.trim_start().starts_with('['))
         .find_map(|line| line.strip_prefix("version = \""))
         .and_then(|rest| rest.strip_suffix('"'))
-        .expect("the package has a version")
+        .expect("the [package] table has a version")
 }
 
 #[test]

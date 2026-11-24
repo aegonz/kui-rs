@@ -78,7 +78,10 @@ plan cache (or it keeps enough plans) and count the plans it builds (issue
 556; the request as filed is in
 `docs/v2/upstream/cosmic-text-shape-plan-limit.md`). Then:
 1. `cargo update -p cosmic-text` to that release;
-2. point kui-text's `FontLibrary::font_system`, `TextEngine::shape_plans_built`
-   and `tests/shape_plan_memory.rs` at the released API, and delete
+2. point kui-text's `FontLibrary::font_system`, `TextEngine::shape_plans_built`,
+   the tests in `src/engine.rs` that set a limit (`set_shape_plan_limit`) and
+   `tests/shape_plan_memory.rs` at the released API, and delete
    `tests/vendored_cosmic_text.rs`;
-3. run `a_four_face_frame_builds_no_shape_plan`, which must still pass.
+3. run `a_four_face_frame_builds_no_shape_plan` and
+   `the_plan_limit_is_kept_exactly`, which must still pass (the second's
+   unsized case holds only while the release's default stays 6).
