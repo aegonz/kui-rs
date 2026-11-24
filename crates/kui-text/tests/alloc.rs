@@ -216,19 +216,21 @@ fn miss_costs() {
     let wrapping = TextStyle::default()
         .max_lines(2)
         .overflow(TextOverflow::Ellipsis);
+    // Name, style, width, whether the ellipsis cuts, lines laid out.
     let kinds = [
-        ("plain, no width", plain, None, false),
-        ("label that fits (400 px)", label, Some(400), false),
+        ("plain, no width", plain, None, false, 1),
+        ("label that fits (400 px)", label, Some(400), false, 1),
         (
-            "2-line label that fits (120 px)",
+            "2-line label that fits (80 px)",
             wrapping,
-            Some(120),
+            Some(80),
             false,
+            2,
         ),
-        ("label cut (60 px)", label, Some(60), true),
+        ("label cut (60 px)", label, Some(60), true, 1),
     ];
     let mut tick = 0_u32;
-    for (name, style, width, cut) in kinds {
+    for (name, style, width, cut, lines) in kinds {
         let mut fastest = Duration::MAX;
         let mut per_miss = Vec::new();
         for _ in 0..ROUNDS {
@@ -250,7 +252,7 @@ fn miss_costs() {
                 black_box(engine.shape(text, id, width, 1.0).expect("a known id"));
             }
             let elapsed = started.elapsed();
-            per_miss.push((allocations() - before) / MISSES as u64);
+            per_miss.push((allocations() - before) as f64 / MISSES as f64);
             fastest = fastest.min(elapsed);
             assert_eq!(
                 engine.shape_invocations() - shapes,
@@ -265,13 +267,70 @@ fn miss_costs() {
             let uncut = style.overflow(TextOverflow::Clip);
             let whole = engine.shape_style(&texts[0], &uncut, width, 1.0).size();
             assert_eq!(size != whole, cut, "{name}: cut as the kind says");
+            let line = engine.shape_style("A", &plain, None, 1.0).height();
+            assert_eq!(
+                size.height,
+                lines as f32 * line,
+                "{name}: laid out in {lines} lines"
+            );
         }
-        per_miss.sort_unstable();
+        per_miss.sort_unstable_by(f64::total_cmp);
         println!(
             "{name}: {:.2} us per miss (fastest of {ROUNDS} rounds of {MISSES}), \
-             {} allocations per miss (median)",
+             {:.1} allocations per miss (median)",
             fastest.as_secs_f64() * 1e6 / MISSES as f64,
             per_miss[ROUNDS / 2],
         );
     }
+}
+
+/// A shape miss reuses its engine's buffer, and an ellipsis label that
+/// fits keeps its search's first shape: the label's misses allocate what
+/// the same texts with no ellipsis do, and a plain miss stays under what a
+/// new buffer per miss cost (31 allocations a miss on these texts; 15 with
+/// the buffer reused).
+#[test]
+fn a_miss_reuses_the_engines_buffer() {
+    use kui_text::TextOverflow;
+
+    const MISSES: u64 = 50;
+    let library = FontLibrary::builder()
+        .system_fonts(SystemFonts::None)
+        .font_data(TUFFY)
+        .default_family("Tuffy")
+        .build();
+    let label = TextStyle::default().single_line();
+    let mut round = 0;
+    // Allocations over `MISSES` never-seen texts of one length, in a fresh
+    // engine after one warm miss.
+    let mut misses = |style: &TextStyle, width: Option<u32>| {
+        round += 1;
+        let texts: Vec<String> = (0..MISSES)
+            .map(|tick| format!("AAPL {round}{tick:03}.42 +1.3%"))
+            .collect();
+        let mut engine = TextEngine::new(&library);
+        black_box(engine.shape_style("AAPL 9999.42 +1.3%", style, width, 1.0));
+        let shapes = engine.shape_invocations();
+        let before = allocations();
+        for text in &texts {
+            black_box(engine.shape_style(text, style, width, 1.0));
+        }
+        let allocated = allocations() - before;
+        assert_eq!(
+            engine.shape_invocations() - shapes,
+            MISSES,
+            "every request misses"
+        );
+        allocated
+    };
+    let fitting = misses(&label, Some(400));
+    let unlabelled = misses(&label.overflow(TextOverflow::Clip), Some(400));
+    assert!(fitting > 0, "anchor: the counter sees the misses");
+    assert_eq!(fitting, unlabelled, "a fitting label shapes once");
+    let plain = misses(&TextStyle::default(), None);
+    assert!(
+        plain <= 20 * MISSES,
+        "{:.1} allocations per plain miss",
+        plain as f64 / MISSES as f64
+    );
 }
