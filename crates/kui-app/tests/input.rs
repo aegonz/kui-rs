@@ -29,7 +29,7 @@ use kui_frame::timings::FrameTimings;
 use kui_frame::{ControlFlow, FrameInfo, FrameKind, LatchPoint, Produce, SlotIndex};
 use kui_host::app::event_clock::EventClock;
 use kui_host::app::host_calls::{HostCallCell, HostCallSink, ImeMode};
-use kui_host::app::ime_slot::{ImeSlot, ImeSlotTx, ime_slot};
+use kui_host::app::ime_slot::{ImeSlot, ImeSlotTx, ImeWake, ime_slot};
 use kui_host::app::translate::InputTranslator;
 use kui_host::app::wake::WakeSlot;
 use kui_host::app::window_loop::{FrameContext, UiCore};
@@ -1383,6 +1383,79 @@ fn the_text_clients_slot_follows_the_frames_and_the_cover() {
         (true, true),
         "uncovered: stored with measured rects"
     );
+}
+
+/// Counts the wakes the UI side sends the text client.
+#[derive(Default)]
+struct Wakes(AtomicU64);
+
+impl ImeWake for Wakes {
+    fn wake(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Wakes {
+    fn take(&self) -> u64 {
+        self.0.swap(0, Ordering::Relaxed)
+    }
+}
+
+/// The text client is woken after a store it acts on: one with a text
+/// focus, and the one that ends it. A store with no text focus before or
+/// after it, and the same barrier, wakes nothing.
+#[test]
+fn the_text_client_is_woken_for_a_store_it_acts_on() {
+    let (slot, tx) = ime_slot(ImeSnapshot::NONE);
+    let wakes = Arc::new(Wakes::default());
+    let tx = tx.with_wake(Arc::clone(&wakes) as Arc<dyn ImeWake>);
+    let mut core = Core::with_calls(None, None).with_ime_slot(tx);
+    let root = core.core.root();
+    {
+        let mut lease = core.core.lease();
+        lease
+            .set_flags(root, POINTER_KEYS | NodeFlags::FOCUSABLE)
+            .unwrap();
+        lease.focus(Some(root));
+    }
+    core.event(&moved(1.0, 1.0, core.now));
+    core.build();
+    let _ = slot.take();
+    let dropped = text_input(
+        TextInputEvent::Insert {
+            text: "a".into(),
+            replace: None,
+        },
+        core.now,
+    );
+    core.event(&dropped);
+    core.build();
+    let read = slot.take().expect("the input's number");
+    assert_eq!((read.seq, read.text), (seq_of(&dropped), None));
+    assert_eq!(wakes.take(), 0, "no text focus, the same barrier");
+    let flags = POINTER_KEYS | NodeFlags::FOCUSABLE | NodeFlags::TEXT_INPUT;
+    core.core.lease().set_flags(root, flags).unwrap();
+    core.next_wake();
+    assert_ne!(slot.take().expect("text focus").owner, 0);
+    assert_eq!(wakes.take(), 1, "a text focus");
+    let typed = text_input(
+        TextInputEvent::Insert {
+            text: "a".into(),
+            replace: None,
+        },
+        core.now,
+    );
+    core.event(&typed);
+    core.build();
+    assert_eq!(slot.take().expect("typed").seq, seq_of(&typed));
+    assert_eq!(wakes.take(), 1, "an input applied");
+    core.core
+        .lease()
+        .set_flags(root, POINTER_KEYS | NodeFlags::FOCUSABLE)
+        .unwrap();
+    core.next_wake();
+    assert_eq!(slot.take().expect("ended").owner, 0);
+    assert_eq!(wakes.take(), 1, "the text focus ended");
 }
 
 /// The host's side of the IME mode: on each wake it takes the window's

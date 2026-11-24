@@ -1,4 +1,4 @@
-//! What the main thread's text client answers from (F-213 §3).
+//! What the main thread's text client answers from.
 //!
 //! The snapshot the UI thread last published ([`ImeSnapshot`]), with the
 //! text inputs the main thread sent since that the snapshot does not

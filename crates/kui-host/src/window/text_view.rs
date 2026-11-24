@@ -99,11 +99,12 @@
 //! while inputs are in flight), and the character under a point. With no
 //! field answered yet, the marked range is the marked text as AppKit set
 //! it, and the rest is empty. The view takes a newer snapshot
-//! ([`TextView::sync`]) at each main-loop turn and before a key-down, a
-//! mouse down it offers the input context, and Cmd-period, never inside a
-//! text callback: a snapshot whose barrier ended the view's composition
-//! discards the marked text, and any newer one invalidates the
-//! characters' rects.
+//! ([`TextView::sync`]) at each main-loop turn, when the UI thread wakes
+//! it ([`TextView::ime_wake`]), and before a key-down, a mouse down it
+//! offers the input context, and Cmd-period, never inside a text callback
+//! or while the text system has a key: a snapshot whose barrier ended the
+//! view's composition discards the marked text, and any newer one
+//! invalidates the characters' rects.
 //!
 //! **Stamps.** A text input raised inside the view's own `keyDown:` gets
 //! the key's OS time; one raised outside (the Character Viewer,
@@ -125,6 +126,7 @@
 //! and a forward can re-enter the host's handler.
 
 use std::cell::{Cell, OnceCell, RefCell};
+use std::sync::Arc;
 
 use objc2_06::rc::{Retained, Weak, autoreleasepool};
 use objc2_06::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
@@ -144,8 +146,9 @@ use kui_types::{EditDirection, EditUnit, Point, Rect, TextCommand, TextEntry, Ut
 
 use crate::app::host_calls::ImeMode;
 use crate::app::ime_overlay::ImeOverlay;
-use crate::app::ime_slot::ImeSlot;
+use crate::app::ime_slot::{ImeSlot, ImeWake};
 use crate::input::{ImeReplace, KeyNote, KeyNotes, KeyText, Modifiers, TextFrom, TextInputEvent};
+use crate::window::main_wake::MainWakeSource;
 
 /// An installed text view, held by the app that owns its window.
 pub type TextViewRef = Retained<TextView>;
@@ -358,6 +361,9 @@ pub struct TextViewIvars {
     /// The answers: that snapshot with the inputs in flight. Borrowed only
     /// inside its own calls.
     overlay: RefCell<ImeOverlay>,
+    /// The UI thread's wake, set at install: it takes the slot's latest
+    /// snapshot ([`TextView::woken`]).
+    wake: OnceCell<MainWakeSource>,
     /// The mode the host last set.
     mode: Cell<ImeMode>,
     /// The marked text's length in UTF-16 units, as AppKit last set it; 0
@@ -821,6 +827,7 @@ impl TextView {
             notes,
             slot,
             overlay: RefCell::new(ImeOverlay::new()),
+            wake: OnceCell::new(),
             mode: Cell::new(ImeMode::Disabled),
             marked: Cell::new(0),
             run: Cell::new(None),
@@ -841,6 +848,12 @@ impl TextView {
         );
         let _ = this.ivars().context.set(context);
         let _ = this.ivars().host.set(host);
+        let view = Weak::from_retained(&this);
+        let _ = this.ivars().wake.set(MainWakeSource::new(move || {
+            if let Some(view) = view.load() {
+                view.woken();
+            }
+        }));
         winit.addSubview(&this);
         if let Some(window) = this.window() {
             // winit set its own view, which would take first responder
@@ -958,6 +971,30 @@ impl TextView {
                 "the UI thread read past the text inputs sent"
             );
             overlay.sent(entry, &held);
+        }
+    }
+
+    /// What the UI thread signals after a store this view must act on
+    /// before its next turn ([`crate::app::ime_slot::ImeSlotTx::wake`]).
+    pub fn ime_wake(&self) -> Arc<dyn ImeWake> {
+        let source = self.ivars().wake.get();
+        source.expect("set at install").wake()
+    }
+
+    /// The window moved, or its scale changed: the characters' rects moved
+    /// on the screen with no new snapshot, so the input method asks for
+    /// them again.
+    pub fn window_moved(&self) {
+        if let Some(context) = self.text_context() {
+            context.invalidateCharacterCoordinates();
+        }
+    }
+
+    /// The UI thread's wake: take its snapshot now, unless the text system
+    /// has a key, whose own turn takes it after.
+    fn woken(&self) {
+        if self.ivars().run.get().is_none() {
+            self.sync();
         }
     }
 
