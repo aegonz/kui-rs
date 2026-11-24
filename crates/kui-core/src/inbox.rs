@@ -28,6 +28,15 @@
 //!   blocks. The merge is a type parameter of the producers' end
 //!   ([`InboxTx<T, M>`]), so an inbox that never merges ([`Never`], the
 //!   default) has no offer in its push at all.
+//! - **Push pages, not tight loops of events** (F-128). A producer that
+//!   pushes as fast as it can (a backfill or a replay decoded flat out)
+//!   holds the lock most of the time. When the scheduler takes it off its
+//!   CPU inside the lock, the drain waits for it: up to 20 ms measured, with
+//!   the UI thread above the producer's priority. Producers paced by their
+//!   feed never stalled it (six at 2,000 pushes a second each, under load:
+//!   3 µs at most). Send bulk data as one event holding a pooled buffer
+//!   (ADR-054 D6: snapshots, revises, pages; see "Pooled payloads"), and
+//!   keyed state through a [`crate::latest_map::LatestMap`].
 //! - **Full.** A full buffer holds `capacity` events. A push into it whose
 //!   event the merge refuses waits for the next drain ([`InboxTx::push`]),
 //!   or comes back at once with [`TryPushError::Full`]
