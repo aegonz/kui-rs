@@ -3,10 +3,14 @@
 //! kui-host's window loop (`WindowLoop`) on the stub core, stepped one
 //! 120 Hz refresh at a time by kui-host's headless driver
 //! ([`HeadlessLoop`]): a manual clock, a fake link and a fake surface, no
-//! window and no GPU. The driver gives the loop no display, so the loop
-//! stays on the scheduler's slots: both workloads run the unpaced loop,
-//! and neither runs the pacer. The paced path is judged in a window, by
-//! the frame thread's wakes per second in first light.
+//! window and no GPU. The first two workloads give the loop no display,
+//! so it stays on the scheduler's slots and never runs the pacer. The
+//! `paced_` two give it an adaptive-rate display (the built-in panel's
+//! kind), so the pacer times every frame, and a fake surface whose frames
+//! each take 1 ms on the GPU ([`HeadlessLoop::paced`]): each present's call
+//! is held to the pacer's instant, and finds the frame before it done.
+//! What they cannot see, the frame thread's real sleeps and wakes, is
+//! judged in a window, by first light.
 //!
 //! - `host/idle_tick`: a link tick reaches a loop with nothing to draw. The
 //!   loop stopped its link during the warm-up, so this is the stray tick a
@@ -22,15 +26,27 @@
 //!   surface; the frame's stage costs; and the previous frame's presented
 //!   reading, joined to its frame and fed to the display depth and the
 //!   learned latch reserve.
+//! - `host/paced_idle`: `host/idle_tick` on the paced loop. Its pacer has
+//!   no frame to time, so it arms nothing, and the tick wakes nothing.
+//! - `host/paced_frame`: `host/pointer_frame` on the paced loop. The
+//!   move's send wakes the loop (the tick does not); its drain demands a
+//!   frame, the pacer decides its start and arms it, and the driver
+//!   delivers that deadline before the next vsync, as the link thread
+//!   would. Then the frame as above, and the pacer's own work: its present call held to the pacer's
+//!   instant, the G-time of the frame before it, and the previous frame's
+//!   reading, read by the pacer (the floor, the lead, the reserve). The
+//!   pacer's startup probes run in the warm-up: each measured move is one
+//!   frame.
 //!
 //! A refresh runs on this thread from the send to the park: in a window
 //! the send is the main thread's. One measured interval covers every
-//! measured refresh: an idle tick costs about 770 instructions and a
-//! pointer frame about 6,380 (release, 2026-11-20, after F-117; an idle
-//! tick read 1,199 while it still woke the loop), so the counters' own
-//! system calls would be a large share of a per-refresh interval. The
-//! driver's clock starts on a whole second, so the counts do not follow
-//! when in its second a run started.
+//! measured refresh: an idle tick costs about 760 instructions, a pointer
+//! frame about 6,720, a paced idle tick about 760 and a paced frame about
+//! 20,030 (release, 2026-11-24; an idle tick read 1,199 while it still
+//! woke the loop, before F-117), so the counters' own system calls would
+//! be a large share of a per-refresh interval. The driver's clock starts
+//! on a whole second, so the counts do not follow when in its second a run
+//! started.
 
 use std::time::Duration;
 
@@ -41,13 +57,20 @@ use super::measure::{Mark, Tally};
 
 /// 120 Hz.
 const PERIOD: Duration = Duration::from_nanos(8_333_333);
+/// Each frame's GPU time on the paced workloads.
+const GPU: Duration = Duration::from_millis(1);
 /// Unmeasured refreshes before the measured ones.
 const WARMUP: u64 = 600;
 /// Measured refreshes.
 const FRAMES: u64 = 2_400;
 
 /// The workloads, in report order.
-pub const NAMES: [&str; 2] = ["host/idle_tick", "host/pointer_frame"];
+pub const NAMES: [&str; 4] = [
+    "host/idle_tick",
+    "host/pointer_frame",
+    "host/paced_idle",
+    "host/paced_frame",
+];
 
 /// Run the workload `name` (one of [`NAMES`]).
 ///
@@ -55,12 +78,18 @@ pub const NAMES: [&str; 2] = ["host/idle_tick", "host/pointer_frame"];
 ///
 /// For a name not in [`NAMES`].
 pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
-    let pointer = match name {
-        "host/idle_tick" => false,
-        "host/pointer_frame" => true,
+    let (pointer, paced) = match name {
+        "host/idle_tick" => (false, false),
+        "host/pointer_frame" => (true, false),
+        "host/paced_idle" => (false, true),
+        "host/paced_frame" => (true, true),
         _ => panic!("no host workload is named {name}"),
     };
-    let mut headless = HeadlessLoop::new(PERIOD);
+    let mut headless = if paced {
+        HeadlessLoop::paced(PERIOD, GPU)
+    } else {
+        HeadlessLoop::new(PERIOD)
+    };
     let mut x = 0_u16;
     let mut refresh = |headless: &mut HeadlessLoop| {
         headless.next_refresh();

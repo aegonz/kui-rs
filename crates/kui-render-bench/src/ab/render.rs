@@ -332,6 +332,8 @@ mod tests {
             [
                 "host/idle_tick",
                 "host/pointer_frame",
+                "host/paced_idle",
+                "host/paced_frame",
                 "core/cell_store",
                 "core/cell_store_equal",
                 "core/rows_1k_none",
