@@ -308,10 +308,15 @@ fn clock_label_flips_with_load_mode() {
 }
 
 /// A clock probe reading above this many times the session's reference
-/// was preempted, not slowed by the GPU clock: its CPU thread lost the core
-/// between the probe's two reads. F-329's floor read 253.5 and 290.5 us
-/// against a 7.584 us reference at a load near 20; the slow clock reads
-/// under 2 times it (23 us against 13.9 us).
+/// was disturbed ("preempted"), not slowed by the GPU clock: the slow clock
+/// reads under 2 times it (23 us against 13.9 us). F-329's floor read 253.5
+/// and 290.5 us against a 7.584 us reference at a load near 20. The cause
+/// is *(inferred)*: a reading is the median of `PROBE_ITERATIONS` (16)
+/// timed passes, each waited for, and both readings sat at 33 and 38 times
+/// the reference, so at least half of each reading's passes were slowed:
+/// whatever slowed them (other work on the GPU, such as the floor's other
+/// GPU tests, or a CPU that left the passes waiting) lasted through the
+/// reading, not one pass.
 const PREEMPTED_RATIO: f64 = 5.0;
 
 /// What [`clock_label_flips_with_load_mode`]'s two labels show (F-376).
@@ -327,7 +332,13 @@ enum Inversion {
 }
 
 /// Whether the paced and back-to-back rows read inverted, and whether a
-/// preempted probe can explain it.
+/// preempted probe can explain it. A row with no reference, or a zero or
+/// NaN one, excuses nothing: with nothing else, the pair is a bug.
+///
+/// Both rows are checked, though the clock module's rule cannot label a
+/// paced row `high` with a probe that far above the reference today (a
+/// `high` row's probes sit within its low ratio of it): a change to that
+/// rule must not let a paced row's preempted probe go unread.
 fn inversion(paced: &ClockRows, b2b: &ClockRows) -> Inversion {
     if !(paced.label == ClockLabel::High.as_str() && b2b.label == ClockLabel::Low.as_str()) {
         return Inversion::NotInverted;
@@ -379,7 +390,8 @@ fn an_inversion_on_a_preempted_probe_is_no_reading() {
                 .to_owned()
         )
     );
-    // One probe is enough, in either row.
+    // One probe is enough, in either row (the paced row's readings here are
+    // ones today's label rule would call unknown: see `inversion`).
     let paced = clock_rows(ClockLabel::High, 7.6, 40.0, 7.584);
     let b2b = clock_rows(ClockLabel::Low, 14.0, 14.5, 7.584);
     assert!(matches!(inversion(&paced, &b2b), Inversion::Preempted(_)));
@@ -395,6 +407,21 @@ fn an_inversion_on_sane_probes_is_a_bug() {
     // Exactly the ratio is still sane.
     let b2b = clock_rows(ClockLabel::Low, 5.0 * 7.584, 14.0, 7.584);
     assert_eq!(inversion(&paced, &b2b), Inversion::Inverted);
+}
+
+/// A row with no usable reference excuses nothing, however high its probes.
+#[test]
+fn a_row_without_a_reference_cannot_excuse_an_inversion() {
+    let paced = clock_rows(ClockLabel::High, 7.6, 7.9, 7.584);
+    for reference in [None, Some(0.0), Some(f64::NAN)] {
+        let mut b2b = clock_rows(ClockLabel::Low, 253.5, 290.5, 7.584);
+        b2b.probe_ref_us = reference;
+        assert_eq!(
+            inversion(&paced, &b2b),
+            Inversion::Inverted,
+            "{reference:?}"
+        );
+    }
 }
 
 #[test]
