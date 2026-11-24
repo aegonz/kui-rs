@@ -89,8 +89,10 @@ fn degenerate(run: &RunResult) -> (u64, usize, usize) {
 /// the test is inconclusive (F-356). The control reads stale ends only
 /// while the GPU is still busy when the same-submit resolve runs; a loaded
 /// CPU can let the GPU finish first (14 of 200 at a load of 42, the floor
-/// of 2026-11-24). The arms' own assertions hold on every run.
-const ATTEMPTS: usize = 5;
+/// of 2026-11-24). The arms' own assertions hold on every run. Three, not
+/// kui-host's five: an attempt is 1,400 frames of `synthetic/fill`, and
+/// five that are not kept took 31 s at a load near 20.
+const ATTEMPTS: usize = 3;
 
 /// Set to `strict`, a test none of whose runs its control vouched for
 /// fails instead of passing as inconclusive. Quiet slots and A/A batteries
@@ -168,13 +170,15 @@ fn resolve_after_completion_is_valid() {
             &spec(Pace::BackToBack, Mode::Wait, 200, Placement::SameSubmit),
             None,
         );
-        let (bad, _, rendered) = degenerate(&run);
+        let (bad, timed, rendered) = degenerate(&run);
         if bad as usize * 2 > rendered {
             Ok(())
         } else {
             Err(format!(
                 "a same-submit resolve read stale ends on only {bad} of {rendered} frames (it \
-                 must on most): the GPU was done before the resolve ran"
+                 must on most; {timed} were timed): likely the GPU was done before the resolve \
+                 ran; 1-minute load {:.1}",
+                harness::load_average()
             ))
         }
     });
