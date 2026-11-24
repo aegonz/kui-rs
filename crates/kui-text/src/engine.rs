@@ -22,7 +22,7 @@
 
 use std::cell::Cell;
 use std::marker::PhantomData;
-use std::num::NonZeroU32;
+use std::num::NonZeroU16;
 use std::sync::Arc;
 
 use cosmic_text::fallback::FontFallbackIter;
@@ -48,7 +48,7 @@ use crate::text_key::WidthKey;
 use crate::{PositionedGlyph, ShapedText, TextBuffer, TextKey};
 
 /// Entries a shape cache holds, until the cache is bounded by bytes.
-const SHAPE_CACHE_CAPACITY: NonZeroU32 = NonZeroU32::new(10_000).expect("a nonzero capacity");
+const SHAPE_CACHE_CAPACITY: NonZeroU16 = NonZeroU16::new(10_000).expect("a nonzero capacity");
 
 /// Lines a scratch buffer may hold and still be kept for the next shape
 /// ([`TextEngine::keep_scratch`]): a buffer with room for more is dropped,
@@ -143,14 +143,70 @@ struct CacheEntry {
     older: u32,
 }
 
+/// A [`ShapeCache`] table bucket: an entry's index, and for an
+/// `Unbounded` entry the narrowest whole width its shape fits
+/// ([`ShapedText::min_fit_px`]), so a request at a width the shape does
+/// not fit passes the entry by without reading it. Four bytes, as the
+/// bare `u32` index was, so the table's memory is the same.
+#[derive(Clone, Copy, Debug)]
+struct Bucket {
+    /// The entry's index: the capacity is a `u16`, so every index fits.
+    slot: u16,
+    /// The narrowest whole width, in device pixels, the entry's shape
+    /// serves; [`Self::FIT_NONE`] for a keyed width's entry or a shape
+    /// that fits no width, [`Self::FIT_ASK`] for one too wide to hold.
+    fit: u16,
+}
+
+impl Bucket {
+    /// Serves no width.
+    const FIT_NONE: u16 = u16::MAX;
+    /// Fits from 65,534 px or wider, past what a bucket holds exactly:
+    /// a request from 65,534 px asks the shape ([`ShapedText::fits`]).
+    const FIT_ASK: u16 = u16::MAX - 1;
+
+    /// The bucket for `shaped`, stored under `key` (in its shaping style:
+    /// the fit reads only `max_lines` and `overflow`, which the scale
+    /// leaves alone, so a request in the unscaled style reads the same).
+    fn new(slot: u32, key: TextKey, shaped: &ShapedText, style: &TextStyle) -> Self {
+        debug_assert!(slot < u32::from(u16::MAX), "the capacity is a u16");
+        let fit = if key.width() == WidthKey::Unbounded {
+            Self::fit_of(shaped.min_fit_px(style))
+        } else {
+            Self::FIT_NONE
+        };
+        Self {
+            slot: slot as u16,
+            fit,
+        }
+    }
+
+    /// The fit a bucket holds for a shape that fits from `min_fit_px`.
+    fn fit_of(min_fit_px: Option<u32>) -> u16 {
+        min_fit_px.map_or(Self::FIT_NONE, |px| px.min(u32::from(Self::FIT_ASK)) as u16)
+    }
+
+    /// Whether the shape may serve a request `px` wide: certainly, from a
+    /// fit below [`Self::FIT_ASK`]; the shape decides from `FIT_ASK` on;
+    /// [`Self::FIT_NONE`] serves none. One compare per bucket, since
+    /// `px.min(FIT_ASK)` is the same for every bucket a probe reads.
+    fn may_serve(self, px: u32) -> bool {
+        u32::from(self.fit) <= px.min(u32::from(Self::FIT_ASK))
+    }
+}
+
+const _: () = assert!(size_of::<Bucket>() == 4, "a bucket is as small as a u32");
+
 /// The engine's shaped-text cache, under [`TextKey`]s, least recently used
 /// out first, with no lock and no atomic, since only its engine reaches it.
 ///
 /// The entries sit in one `Vec`, linked newest to oldest by index, and a
-/// hash table maps each key to its entry's index. A lookup returns that
-/// index ([`Slot`]) and marking the entry used follows it, so a hit probes
-/// the table once per lane it reads: once with no width, twice at most
-/// with one (the `Unbounded` lane, then the key's own). A key is hashed
+/// hash table maps each key to its entry's index ([`Bucket`]). A lookup
+/// returns that index ([`Slot`]) and marking the entry used follows it, so
+/// a hit probes the table once per lane it reads: once with no width,
+/// twice at most with one (the `Unbounded` lane, then the key's own). The
+/// `Unbounded` probe passes by an entry whose shape does not fit the
+/// request's width on the bucket's fit alone. A key is hashed
 /// once, when it is made, and the table takes that word as the hash
 /// ([`TextKey::lane_hash`]), so a probe hashes nothing. A full cache
 /// overwrites its oldest entry in place, so an insert allocates nothing
@@ -165,8 +221,8 @@ struct CacheEntry {
 /// misses or so; with room for four times the capacity it rehashed once
 /// in 6,000,000, at miss 3,479,260.
 struct ShapeCache {
-    /// Each held key's entry index, hashed by the key.
-    table: HashTable<u32>,
+    /// Each held key's entry index and fit, hashed by the key.
+    table: HashTable<Bucket>,
     entries: Vec<CacheEntry>,
     /// Entries held at most: `entries` never grows past it.
     capacity: usize,
@@ -183,14 +239,15 @@ struct ShapeCache {
 const TABLE_ROOM: usize = 4;
 
 impl ShapeCache {
-    /// A `u32` capacity keeps every index below [`NO_SLOT`].
-    fn new(capacity: NonZeroU32) -> Self {
+    /// A `u16` capacity keeps every index in a [`Bucket`] and below
+    /// [`NO_SLOT`].
+    fn new(capacity: NonZeroU16) -> Self {
         Self::with_table(capacity, capacity.get() as usize * TABLE_ROOM)
     }
 
     /// A cache of `capacity` entries whose table starts with room for
     /// `table` keys. Tests start it small, so it grows and rehashes.
-    fn with_table(capacity: NonZeroU32, table: usize) -> Self {
+    fn with_table(capacity: NonZeroU16, table: usize) -> Self {
         let capacity = capacity.get() as usize;
         Self {
             table: HashTable::with_capacity(table),
@@ -202,29 +259,43 @@ impl ShapeCache {
         }
     }
 
-    /// The entry under `key`, by key alone.
+    /// The entry under `key`, by key alone. Kept out of line: inlined
+    /// into [`TextEngine::shape_style`] beside the `Unbounded` probe, it
+    /// grew the hit path's frame and a hit with no width measured 1.3 ns
+    /// slower (`hit_costs`' no-width row, 13.8 against 12.5 ns).
+    #[inline(never)]
     fn slot_of(&self, key: TextKey) -> Option<u32> {
         let entries = &self.entries;
         self.table
-            .find(key.lane_hash(), |&slot| entries[slot as usize].key == key)
-            .copied()
+            .find(key.lane_hash(), |bucket| {
+                entries[usize::from(bucket.slot)].key == key
+            })
+            .map(|bucket| u32::from(bucket.slot))
     }
 
     /// Where the shape for `key` is held, if it is: first the `Unbounded`
     /// entry, when it is exactly the shape `key`'s width would produce
     /// ([`ShapedText::fits`]), then `key` itself.
     ///
-    /// The fit is checked before the text: a request whose width the
-    /// unbounded shape does not fit reads both lanes, and the fit reads a
-    /// few of the shape's numbers where the text compare reads the string.
+    /// The fit is checked in the table, on the bucket's width, before the
+    /// entry is read: a request whose width the unbounded shape does not
+    /// fit reads the entry's lane in the next probe. Only a shape too wide
+    /// for the bucket to hold its fit is asked at each request.
     fn find(&self, key: TextKey, content: &str, style: &TextStyle) -> Option<Slot> {
-        let width = key.width();
-        if width != WidthKey::Unbounded
-            && let Some(slot) = self.slot_of(key.with_width(WidthKey::Unbounded))
-        {
-            let entry = &self.entries[slot as usize];
-            if entry.shaped.fits(style, width.shaping_width()) && &*entry.content == content {
-                return Some(Slot(slot));
+        let WidthKey::Px(px) = key.width() else {
+            let slot = self.slot_of(key)?;
+            return (&*self.entries[slot as usize].content == content).then_some(Slot(slot));
+        };
+        let unbounded = key.with_width(WidthKey::Unbounded);
+        let entries = &self.entries;
+        if let Some(&bucket) = self.table.find(unbounded.lane_hash(), |bucket| {
+            bucket.may_serve(px) && entries[usize::from(bucket.slot)].key == unbounded
+        }) {
+            let entry = &entries[usize::from(bucket.slot)];
+            if (bucket.fit != Bucket::FIT_ASK || entry.shaped.fits(style, Some(px as f32)))
+                && &*entry.content == content
+            {
+                return Some(Slot(u32::from(bucket.slot)));
             }
         }
         let slot = self.slot_of(key)?;
@@ -261,8 +332,14 @@ impl ShapeCache {
         };
         let content = Box::from(content);
         // A held key (another text whose key hashed the same) is replaced
-        // in place: nothing left to make room, so nothing is counted.
-        if let Some(slot) = self.slot_of(target) {
+        // in place, its fit with it: nothing left to make room, so nothing
+        // is counted.
+        let entries = &self.entries;
+        if let Some(bucket) = self.table.find_mut(target.lane_hash(), |bucket| {
+            entries[usize::from(bucket.slot)].key == target
+        }) {
+            let slot = u32::from(bucket.slot);
+            *bucket = Bucket::new(slot, target, &shaped, style);
             let entry = &mut self.entries[slot as usize];
             entry.content = content;
             entry.shaped = shaped;
@@ -289,7 +366,7 @@ impl ShapeCache {
             let slot = self.oldest;
             let left = self.entries[slot as usize].key;
             self.table
-                .find_entry(left.lane_hash(), |&held| held == slot)
+                .find_entry(left.lane_hash(), |bucket| u32::from(bucket.slot) == slot)
                 .expect("every entry is in the table")
                 .remove();
             self.unlink(slot);
@@ -301,10 +378,12 @@ impl ShapeCache {
             slot
         };
         self.link_newest(slot);
+        let bucket = Bucket::new(slot, target, &self.entries[slot as usize].shaped, style);
         let entries = &self.entries;
-        self.table.insert_unique(target.lane_hash(), slot, |&held| {
-            entries[held as usize].key.lane_hash()
-        });
+        self.table
+            .insert_unique(target.lane_hash(), bucket, |bucket| {
+                entries[usize::from(bucket.slot)].key.lane_hash()
+            });
         Slot(slot)
     }
 
@@ -1186,7 +1265,7 @@ mod tests {
     #[test]
     fn evicted_shapes_are_counted_and_shaped_again() {
         let mut engine = TextEngine::new(&tuffy());
-        engine.cache = ShapeCache::new(NonZeroU32::new(2).expect("nonzero"));
+        engine.cache = ShapeCache::new(NonZeroU16::new(2).expect("nonzero"));
         let style = engine.style(&TextStyle::default());
         for text in ["one", "two", "three"] {
             engine.shape(text, style, None, 1.0).expect("a known style");
@@ -1359,7 +1438,7 @@ mod tests {
     #[test]
     fn a_hit_compares_content() {
         let library = tuffy();
-        let mut cache = ShapeCache::new(NonZeroU32::new(2).expect("nonzero"));
+        let mut cache = ShapeCache::new(NonZeroU16::new(2).expect("nonzero"));
         let style = TextStyle::default();
         let unbounded = TextKey::scaled_px("alpha", &style, None, 1.0);
         let bounded = TextKey::scaled_px("alpha", &style, Some(400), 1.0);
@@ -1405,7 +1484,7 @@ mod tests {
     #[test]
     fn a_bounded_hit_reads_the_unbounded_entry_only_when_it_fits() {
         let library = tuffy();
-        let mut cache = ShapeCache::new(NonZeroU32::new(4).expect("nonzero"));
+        let mut cache = ShapeCache::new(NonZeroU16::new(4).expect("nonzero"));
         let style = TextStyle::default();
         let text = "alpha beta gamma";
         let key = |px| TextKey::scaled_px(text, &style, px, 1.0);
@@ -1443,12 +1522,173 @@ mod tests {
         }
     }
 
+    /// The bucket's fit is the shape's own: a request is served from the
+    /// `Unbounded` entry from the shape's narrowest fitting width up, and
+    /// not one pixel narrower, where the shape does not fit either.
+    #[test]
+    fn the_unbounded_entry_serves_from_its_fit() {
+        let library = tuffy();
+        let mut cache = ShapeCache::new(NonZeroU16::new(2).expect("nonzero"));
+        let style = TextStyle::default();
+        let text = "alpha beta gamma";
+        let key = |px| TextKey::scaled_px(text, &style, Some(px), 1.0);
+        let whole = fresh(&library, text, &style, 1.0, None);
+        let fit = whole.min_fit_px(&style).expect("it fits from its width");
+        assert!(
+            fit as f32 >= whole.size().width && fit > 1,
+            "anchor: {fit} px"
+        );
+        assert!(
+            !whole.fits(&style, Some((fit - 1) as f32)),
+            "anchor: one pixel short"
+        );
+        let slot = cache.insert(
+            TextKey::scaled_px(text, &style, None, 1.0),
+            text,
+            &style,
+            Arc::new(whole),
+        );
+        assert_eq!(
+            cache.find(key(fit), text, &style),
+            Some(slot),
+            "served at its fit"
+        );
+        assert_eq!(
+            cache.find(key(fit - 1), text, &style),
+            None,
+            "not one pixel short"
+        );
+    }
+
+    /// A shape too wide for a bucket to hold its fit is asked at each
+    /// request: served where it fits, not where it does not.
+    #[test]
+    fn a_shape_too_wide_for_its_bucket_is_asked() {
+        let library = tuffy();
+        let mut cache = ShapeCache::new(NonZeroU16::new(2).expect("nonzero"));
+        let style = TextStyle::default();
+        let text = "W".repeat(8_000);
+        let key = |px| TextKey::scaled_px(&text, &style, px, 1.0);
+        let whole = fresh(&library, &text, &style, 1.0, None);
+        let fit = whole.min_fit_px(&style).expect("it fits from its width");
+        assert!(
+            fit > u32::from(Bucket::FIT_ASK),
+            "anchor: {fit} px is past a bucket"
+        );
+        let slot = cache.insert(key(None), &text, &style, Arc::new(whole));
+        let unbounded = key(None);
+        let entries = &cache.entries;
+        let bucket = cache
+            .table
+            .find(unbounded.lane_hash(), |bucket| {
+                entries[usize::from(bucket.slot)].key == unbounded
+            })
+            .expect("held");
+        assert_eq!(bucket.fit, Bucket::FIT_ASK, "anchor: the shape is asked");
+        assert_eq!(
+            cache.find(key(Some(fit)), &text, &style),
+            Some(slot),
+            "it fits"
+        );
+        assert_eq!(
+            cache.find(key(Some(fit + 50_000)), &text, &style),
+            Some(slot),
+            "it fits"
+        );
+        assert_eq!(
+            cache.find(key(Some(fit - 1)), &text, &style),
+            None,
+            "it does not"
+        );
+        assert_eq!(
+            cache.find(key(Some(400)), &text, &style),
+            None,
+            "it does not"
+        );
+        let past_a_bucket = u32::midpoint(fit, u32::from(Bucket::FIT_ASK));
+        assert_eq!(
+            cache.find(key(Some(past_a_bucket)), &text, &style),
+            None,
+            "it does not, at a width past what a bucket holds"
+        );
+    }
+
+    /// A bucket holds a fit up to 65,533 px as it is and asks the shape
+    /// from 65,534 px; a shape that fits no width is served at none, not
+    /// even at a width past what a bucket holds.
+    #[test]
+    fn a_bucket_holds_its_fit_to_65_533_px() {
+        let cases = [
+            (None, Bucket::FIT_NONE),
+            (Some(0), 0),
+            (Some(65_533), 65_533),
+            (Some(65_534), Bucket::FIT_ASK),
+            (Some(65_535), Bucket::FIT_ASK),
+            (Some(65_536), Bucket::FIT_ASK),
+            (Some(u32::MAX), Bucket::FIT_ASK),
+        ];
+        for (min_fit_px, fit) in cases {
+            assert_eq!(Bucket::fit_of(min_fit_px), fit, "{min_fit_px:?}");
+        }
+        let bucket = |fit| Bucket { slot: 0, fit };
+        assert!(!bucket(65_533).may_serve(65_532));
+        assert!(bucket(65_533).may_serve(65_533));
+        assert!(!bucket(Bucket::FIT_ASK).may_serve(65_533));
+        assert!(bucket(Bucket::FIT_ASK).may_serve(65_534));
+        assert!(bucket(Bucket::FIT_ASK).may_serve(u32::MAX));
+        for px in [0, 65_534, 65_535, 65_536, u32::MAX] {
+            assert!(!bucket(Bucket::FIT_NONE).may_serve(px), "{px}");
+        }
+
+        // Right-to-left text fits no width but its own, anchored at it.
+        let library = tuffy();
+        let mut cache = ShapeCache::new(NonZeroU16::new(2).expect("nonzero"));
+        let style = TextStyle::default();
+        let text = "\u{5e9}\u{5dc}\u{5d5}\u{5dd} 42";
+        let key = |px| TextKey::scaled_px(text, &style, px, 1.0);
+        let whole = fresh(&library, text, &style, 1.0, None);
+        assert_eq!(whole.min_fit_px(&style), None, "anchor: it fits no width");
+        cache.insert(key(None), text, &style, Arc::new(whole));
+        for px in [400, 70_000, crate::MAX_EXACT_PX] {
+            assert_eq!(cache.find(key(Some(px)), text, &style), None, "{px} px");
+        }
+    }
+
+    /// A shape stored under a held key takes over the bucket's fit too: a
+    /// wider shape is not served at the narrower shape's width.
+    #[test]
+    fn a_replaced_entry_takes_its_shapes_fit() {
+        let library = tuffy();
+        let mut cache = ShapeCache::new(NonZeroU16::new(2).expect("nonzero"));
+        let style = TextStyle::default();
+        let unbounded = TextKey::scaled_px("alpha", &style, None, 1.0);
+        let at = |px| TextKey::scaled_px("alpha", &style, Some(px), 1.0);
+        let narrow = fresh(&library, "alpha", &style, 1.0, None);
+        let narrow_fit = narrow.min_fit_px(&style).expect("it fits");
+        let slot = cache.insert(unbounded, "alpha", &style, Arc::new(narrow));
+        // Other text under alpha's key stands for a hash collision.
+        let text = "alpha beta gamma delta";
+        let wide = fresh(&library, text, &style, 1.0, None);
+        let wide_fit = wide.min_fit_px(&style).expect("it fits");
+        assert!(
+            wide_fit > narrow_fit + 10,
+            "anchor: {wide_fit} vs {narrow_fit} px"
+        );
+        assert_eq!(cache.insert(unbounded, text, &style, Arc::new(wide)), slot);
+        assert_eq!(
+            cache.find(at(narrow_fit + 5), text, &style),
+            None,
+            "the wider shape does not fit at the narrower one's width"
+        );
+        assert_eq!(cache.find(at(wide_fit), text, &style), Some(slot));
+    }
+
     /// A hit marks its shape used, so the next one out is the least
     /// recently used, not the oldest made.
     #[test]
     fn a_hit_keeps_its_shape_in_the_cache() {
         let mut engine = TextEngine::new(&tuffy());
-        engine.cache = ShapeCache::new(NonZeroU32::new(2).expect("nonzero"));
+        engine.cache = ShapeCache::new(NonZeroU16::new(2).expect("nonzero"));
         let style = engine.style(&TextStyle::default());
         let mut made = Vec::new();
         for text in ["one", "two", "one", "three", "one", "two"] {
@@ -1482,7 +1722,7 @@ mod tests {
             (100, 0, 300, 6_000),
         ] {
             let texts: Vec<String> = (0..count).map(|index| format!("t{index}")).collect();
-            let capacity = NonZeroU32::new(room as u32).expect("nonzero");
+            let capacity = NonZeroU16::new(room as u16).expect("nonzero");
             let mut cache = ShapeCache::with_table(capacity, table);
             let mut list: std::collections::VecDeque<&str> = std::collections::VecDeque::new();
             let (mut evictions, mut hits) = (0_u64, 0_u32);
