@@ -141,7 +141,7 @@ use winit::window::{Window, WindowId};
 
 use objc2_app_kit_03::{NSScreen, NSWindow};
 
-use super::args::{Args, FirstFrame, PacePlanArm, gpu_end_name};
+use super::args::{Args, FirstFrame, PacePlanArm, Scene, gpu_end_name};
 use super::placement::{
     self, DisplayCheck, Placement, RATE_TOLERANCE, RateCheck, Rect, WindowRead,
 };
@@ -155,6 +155,9 @@ use super::trail::TrailingPass;
 use crate::counters::{Region, Snapshot};
 use crate::noadapter::{EXIT_NO_ADAPTER, EXIT_PREFLIGHT_REFUSED};
 use crate::preflight;
+
+#[cfg(feature = "first-light-glyphs")]
+mod glyph_core;
 
 /// How long the run's end waits for its last presented readings before
 /// the frame thread is asked to stop.
@@ -533,6 +536,10 @@ struct Meta {
     gpu_util_before_pct: Option<u32>,
     /// A quiet machine has WindowServer under 10 % before a timed run.
     windowserver_cpu_before_pct: Option<f64>,
+    /// The bench's features this binary was built with that change a
+    /// frame's work (`metrics`: the renderer's clock reads; a glyph run is
+    /// comparable only with runs built the same).
+    build_features: Vec<&'static str>,
 }
 
 /// The layer's own view of the surface.
@@ -572,6 +579,13 @@ pub fn main() -> ExitCode {
         screen_locked: preflight::screen_locked(),
         gpu_util_before_pct: preflight::gpu_util(),
         windowserver_cpu_before_pct: windowserver_cpu_now(),
+        build_features: [
+            ("metrics", cfg!(feature = "metrics")),
+            ("first-light-glyphs", cfg!(feature = "first-light-glyphs")),
+        ]
+        .into_iter()
+        .filter_map(|(name, on)| on.then_some(name))
+        .collect(),
         ..Meta::default()
     };
     if meta.screen_locked == Some(true) && !args.allow_locked {
@@ -592,7 +606,16 @@ pub fn main() -> ExitCode {
             return ExitCode::from(EXIT_NO_ADAPTER);
         }
     };
-    let shared = match DeviceShared::from_adapter(&adapter, &DeviceOptions::default()) {
+    // A glyph scene's heap: its scroll outgrows the product's in seconds.
+    let options = DeviceOptions {
+        glyph_heap_bytes: if args.scene == Scene::Bars {
+            DeviceOptions::default().glyph_heap_bytes
+        } else {
+            args.glyph_heap_mb << 20
+        },
+        ..DeviceOptions::default()
+    };
+    let shared = match DeviceShared::from_adapter(&adapter, &options) {
         Ok(shared) => shared,
         Err(error) => {
             eprintln!("{error}");
@@ -625,6 +648,8 @@ pub fn main() -> ExitCode {
         windows: Vec::new(),
         measured_at: None,
         exit: ExitCode::SUCCESS,
+        #[cfg(feature = "first-light-glyphs")]
+        glyphs: None,
     };
     if let Err(error) = event_loop.run_app(&mut app) {
         eprintln!("kui-first-light: the event loop failed: {error}");
@@ -656,6 +681,10 @@ struct App {
     /// When the measured window shows, while the load leads it.
     measured_at: Option<Instant>,
     exit: ExitCode,
+    /// A glyph scene's raster worker and fonts, kept until the process
+    /// ends (after every file is written).
+    #[cfg(feature = "first-light-glyphs")]
+    glyphs: Option<glyph_core::GlyphDevice>,
 }
 
 /// An open window and its run.
@@ -944,6 +973,12 @@ impl App {
             surface_px,
             scale as f32,
         );
+        #[cfg(feature = "first-light-glyphs")]
+        let core = if measured && args.scene != Scene::Bars {
+            self.glyph_scene(core, args, (&events, &bridge, &wake))?
+        } else {
+            core
+        };
         let proxy = self.proxy.clone();
         let id = window.id();
         let window_loop = WindowLoop::new(WindowLoopParts {
@@ -986,6 +1021,33 @@ impl App {
             end: None,
             stop_at: None,
         })
+    }
+
+    /// Turn the measured window's `core` to `args`' glyph scene: the
+    /// device's raster worker started (once), the keys at the window's
+    /// scale prewarmed and landed, and for the injected echo the key
+    /// poster on the window's event channel.
+    #[cfg(feature = "first-light-glyphs")]
+    fn glyph_scene(
+        &mut self,
+        core: FirstLight,
+        args: &Args,
+        (events, bridge, wake): (&WindowEventTx, &Arc<Bridge>, &Arc<WakeSlot>),
+    ) -> Result<FirstLight, String> {
+        if self.glyphs.is_none() {
+            self.glyphs = Some(glyph_core::GlyphDevice::start(&self.shared)?);
+        }
+        let device = self.glyphs.as_ref().expect("started above");
+        let keys = device.keys(&self.shared, core.meta.scale as f32)?;
+        if args.scene == Scene::GlyphsEcho && args.echo_arm == super::args::EchoArm::Input {
+            let (poster, posts) = (events.clone(), Arc::clone(bridge));
+            let (seed, period) = (args.jitter_seed, core.meta.pace_period_ns);
+            std::thread::Builder::new()
+                .name("kui-echo-keys".to_owned())
+                .spawn(move || glyph_core::post_keys(poster, posts, seed, period))
+                .map_err(|error| format!("no key poster: {error}"))?;
+        }
+        Ok(core.with_glyphs(keys, wake))
     }
 
     /// The window's surface on the shared device. The copy onto the
@@ -1283,6 +1345,16 @@ fn lock_run(now: &(LockWaits, LockWaits), first: &(LockWaits, LockWaits)) -> [Lo
     [renderer, copy, both]
 }
 
+/// A glyph scene's summary line, refusal and files' part
+/// ([`FirstLight::glyph_read`]).
+#[derive(Default)]
+struct GlyphRead {
+    /// The summary's terminal line, after a line break.
+    line: Option<String>,
+    refused: Option<String>,
+    files: Option<serde_json::Value>,
+}
+
 /// The demo's UI core: the bars and the crosshair, drawn into a retained
 /// target and copied onto each drawable, with a record per frame.
 struct FirstLight {
@@ -1340,6 +1412,9 @@ struct FirstLight {
     lock_first: (LockWaits, LockWaits),
     /// The `--trailing-pass` arm's passes.
     trail: Option<TrailingPass>,
+    /// A glyph scene's read: it draws instead of the bars.
+    #[cfg(feature = "first-light-glyphs")]
+    glyphs: Option<glyph_core::GlyphCore>,
 }
 
 impl FirstLight {
@@ -1400,12 +1475,35 @@ impl FirstLight {
             threads_tried: false,
             lock_first: (LockWaits::default(), LockWaits::default()),
             trail: trail.flatten(),
+            #[cfg(feature = "first-light-glyphs")]
+            glyphs: None,
             shared: Arc::clone(shared),
             args,
             meta,
             startup,
             bridge,
         }
+    }
+
+    /// Draw the glyph read's scene instead of the bars: a renderer with
+    /// the scene's scale and first-use wait, whose glyph waker wakes the
+    /// frame thread through `wake`, drawing `keys`.
+    #[cfg(feature = "first-light-glyphs")]
+    fn with_glyphs(
+        mut self,
+        keys: (super::glyph_scene::GlyphKeys, serde_json::Value),
+        wake: &Arc<WakeSlot>,
+    ) -> Self {
+        let scale = self.meta.scale as f32;
+        let config = super::glyph_scene::config(scale, self.args.first_use_wait());
+        self.window = WindowRenderer::new(&self.shared, config);
+        self.delta = super::glyph_scene::delta();
+        self.bars = BarSchedule::new(0, None, 1);
+        let period_ns = self.meta.pace_period_ns;
+        let core =
+            glyph_core::GlyphCore::new(&self.args, keys, scale, period_ns, &mut self.window, wake);
+        self.glyphs = Some(core);
+        self
     }
 
     /// The main thread ended the run.
@@ -1440,6 +1538,10 @@ impl FirstLight {
         let scale = geometry.scale_factor as f32;
         self.scene = DemoScene::new(width as f32 / scale, height as f32 / scale, scale);
         self.full = true;
+        #[cfg(feature = "first-light-glyphs")]
+        if let Some(glyphs) = self.glyphs.as_mut() {
+            glyphs.rescale(scale, &mut self.window);
+        }
         true
     }
 
@@ -1554,6 +1656,7 @@ impl FirstLight {
         let thread_cpu = self.thread_cpu();
         let priority = self.priority();
         let device_lock = self.lock_json();
+        let glyphs = self.glyph_read();
         // One block under one lock of stdout: the other window's frame
         // thread writes its own at the same time.
         let mut out = std::io::stdout().lock();
@@ -1582,10 +1685,13 @@ impl FirstLight {
             "startup (ms): {}",
             serde_json::to_string(&spans).unwrap_or_default()
         );
-        let _ = writeln!(out, "thread priority: {}", self.priority_json());
+        let glyph_line = glyphs.line.as_deref().unwrap_or_default();
+        let _ = writeln!(out, "thread priority: {}{glyph_line}", self.priority_json());
         drop(out);
         let check = self.display_check(summary.presented_per_s);
-        let backing = self.backing(&check);
+        // The display check's refusal first, then the glyph read's.
+        let backing = (self.backing(&check))
+            .and_then(|()| glyphs.refused.clone().map_or(Ok(()), Err));
         let Some(dir) = &self.args.frames_out else {
             return backing;
         };
@@ -1612,6 +1718,7 @@ impl FirstLight {
                 "priority": priority,
                 "device_lock": device_lock,
                 "thread_priority": self.priority_json(),
+                "glyphs": glyphs.files,
                 "refused": check.refused,
                 "display_check": check,
                 "meta": self.meta,
@@ -1643,6 +1750,7 @@ impl FirstLight {
                 "priority": priority,
                 "device_lock": device_lock,
                 "thread_priority": self.priority_json(),
+                "glyphs": glyphs.files,
                 "gpu_util_after_pct": preflight::gpu_util(),
                 "windowserver_cpu_after_pct": windowserver_cpu_now(),
                 "loop_costs": LOOP_COSTS,
@@ -1677,6 +1785,26 @@ impl FirstLight {
         })
     }
 
+    /// A glyph scene's summary line, refusal and files' part; nothing for
+    /// the bars.
+    fn glyph_read(&self) -> GlyphRead {
+        #[cfg(feature = "first-light-glyphs")]
+        if let Some(glyphs) = &self.glyphs {
+            let (summary, files) = glyphs.files(&self.frames, &self.window, &self.shared);
+            return GlyphRead {
+                line: Some(format!(
+                    "\nkui-first-light {}: {}",
+                    self.args.name,
+                    summary.line()
+                )),
+                refused: (!summary.refused.is_empty())
+                    .then(|| format!("refused: glyph read: {}", summary.refused.join("; "))),
+                files: Some(files),
+            };
+        }
+        GlyphRead::default()
+    }
+
     /// The frame thread's and the raster worker's priorities at both
     /// censuses ([`Priorities`]).
     fn priority_json(&self) -> serde_json::Value {
@@ -1702,6 +1830,7 @@ impl FirstLight {
     fn scene_json(&self) -> serde_json::Value {
         let args = &self.args;
         json!({
+            "scene": format!("{:?}", args.scene),
             "bars_ms": args.bars_ms,
             "idle_burst_ms": args.idle_burst_ms,
             "burst_frames": args.burst_frames,
@@ -1882,6 +2011,11 @@ impl UiCore<SurfaceFrame> for FirstLight {
             HostEvent::Resized { geometry } | HostEvent::ScaleFactorChanged { geometry } => {
                 self.resize(*geometry)
             }
+            #[cfg(feature = "first-light-glyphs")]
+            HostEvent::Input(InputEvent::Keyboard { timestamp, .. }) => self
+                .glyphs
+                .as_mut()
+                .is_some_and(|glyphs| glyphs.key_press(stamp_ns(timestamp.instant))),
             _ => false,
         }
     }
@@ -1892,6 +2026,10 @@ impl UiCore<SurfaceFrame> for FirstLight {
         }
         self.iterations += 1;
         let now_ns = stamp_ns(now);
+        #[cfg(feature = "first-light-glyphs")]
+        if let Some(glyphs) = self.glyphs.as_mut() {
+            return glyphs.next_wake(now_ns, self.window.wants_glyph_landing());
+        }
         if self.bars.due(now_ns) {
             if self.wake_ns.is_none() && self.bars.next_due_ns().is_some() {
                 self.wake_ns = Some(now_ns);
@@ -1917,6 +2055,10 @@ impl UiCore<SurfaceFrame> for FirstLight {
             self.process_first = process_cpu_time();
             self.lock_first = self.lock_waits();
             self.bars.start(start_ns);
+            #[cfg(feature = "first-light-glyphs")]
+            if let Some(glyphs) = self.glyphs.as_mut() {
+                glyphs.start(start_ns, &self.shared);
+            }
         }
         if let Some(pace) = frame.pace {
             record.pace_target_ns = Some(pace.target_ns);
@@ -1926,23 +2068,37 @@ impl UiCore<SurfaceFrame> for FirstLight {
             record.pace_gpu_predicted_ns = pace.gpu_predicted_ns;
             record.pace_lead_held = Some(pace.lead_held);
         }
-        if let Some(input) = self.input.take() {
-            self.scene.move_pointer(self.pointer, &mut self.delta);
-            record.input = Some(input);
+        #[cfg(feature = "first-light-glyphs")]
+        let drawn = match self.glyphs.as_mut() {
+            Some(glyphs) => {
+                let full = std::mem::take(&mut self.full);
+                let (window, delta) = (&mut self.window, &mut self.delta);
+                glyphs.frame(&mut record, (start_ns, full), window, delta);
+                true
+            }
+            None => false,
+        };
+        #[cfg(not(feature = "first-light-glyphs"))]
+        let drawn = false;
+        if !drawn {
+            if let Some(input) = self.input.take() {
+                self.scene.move_pointer(self.pointer, &mut self.delta);
+                record.input = Some(input);
+            }
+            if self.bars.due(start_ns) {
+                self.scene.tick_bars(&mut self.delta);
+                let took = self.bars.took(start_ns);
+                record.bars = true;
+                record.demand_ns = took.demand_ns;
+                record.wake_ns = took.demand_ns.and(self.wake_ns.take());
+                record.burst_frame = took.burst_frame;
+            }
+            if self.full {
+                self.scene.full(self.pointer, &mut self.delta);
+                self.full = false;
+            }
+            self.window.apply(&self.delta);
         }
-        if self.bars.due(start_ns) {
-            self.scene.tick_bars(&mut self.delta);
-            let took = self.bars.took(start_ns);
-            record.bars = true;
-            record.demand_ns = took.demand_ns;
-            record.wake_ns = took.demand_ns.and(self.wake_ns.take());
-            record.burst_frame = took.burst_frame;
-        }
-        if self.full {
-            self.scene.full(self.pointer, &mut self.delta);
-            self.full = false;
-        }
-        self.window.apply(&self.delta);
         self.window.render_full(&self.target);
         self.delta.reset();
         record.rendered_ns = Some(stamp_ns(Instant::now()));

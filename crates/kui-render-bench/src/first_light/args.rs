@@ -79,6 +79,37 @@ pub const fn gpu_end_name(source: GpuEndSource) -> &'static str {
     }
 }
 
+/// What the window draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Scene {
+    /// The bars and the crosshair.
+    Bars,
+    /// The glyph read's scroll through text the atlas has never seen
+    /// (`first_light::glyph_scene`; feature `first-light-glyphs`).
+    GlyphsScroll,
+    /// The glyph read's key echo: an ASCII glyph, then one never shown
+    /// before, appended every [`ECHO_MS`] (feature `first-light-glyphs`).
+    GlyphsEcho,
+}
+
+/// What makes the echo's edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum EchoArm {
+    /// The core edits at its own due times (a timer wake): the stamp is
+    /// the due time. It gives the fresh-minus-ASCII difference.
+    Scripted,
+    /// A thread posts a key press through the window's own event channel
+    /// at each due time, stamped at the post: the product's input, wake and
+    /// scheduling path, all but the OS's delivery to winit.
+    Input,
+}
+
+/// The echo's edits are this many ms apart (and a jitter of up to one
+/// refresh period with `--jitter-seed`).
+pub const ECHO_MS: u64 = 250;
+/// The product's first-use wait (`WindowConfig::default`), µs.
+pub const PRODUCT_FIRST_USE_WAIT_US: u64 = 250;
+
 /// A window's content size in logical points, `WxH`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Size {
@@ -239,6 +270,21 @@ pub struct Args {
     /// The load window's content size in points, cut to its display.
     #[arg(long, default_value = "2560x1440")]
     pub load_size: Size,
+    /// What the measured window draws (the load always draws the bars).
+    #[arg(long, value_enum, default_value_t = Scene::Bars)]
+    pub scene: Scene,
+    /// A glyph scene's first-use wait, µs (0 never waits: every new glyph
+    /// is one frame late).
+    #[arg(long, default_value_t = PRODUCT_FIRST_USE_WAIT_US)]
+    pub first_use_wait_us: u64,
+    /// What makes the echo's edits.
+    #[arg(long, value_enum, default_value_t = EchoArm::Scripted)]
+    pub echo_arm: EchoArm,
+    /// A glyph scene's atlas heap, MB, cut to what the device can bind:
+    /// the scroll's new glyphs outgrow the product's 4 MB in seconds, and
+    /// the atlas has no eviction yet.
+    #[arg(long, default_value_t = 128, value_parser = clap::value_parser!(u64).range(1..=4096))]
+    pub glyph_heap_mb: u64,
 }
 
 impl Args {
@@ -264,10 +310,24 @@ impl Args {
         if self.idle_burst_ms == Some(0) {
             return Err("--idle-burst-ms must be above 0".to_owned());
         }
+        if self.scene != Scene::Bars && !cfg!(feature = "first-light-glyphs") {
+            return Err(
+                "the glyph scenes need the `first-light-glyphs` build (the raster worker and the \
+                 renderer's `metrics`)"
+                    .to_owned(),
+            );
+        }
+        if self.first_use_wait_us > 100_000 {
+            return Err(format!(
+                "--first-use-wait-us {} is over 100 ms",
+                self.first_use_wait_us
+            ));
+        }
         if self.idle_burst_ms.is_none() {
+            let echo = self.scene == Scene::GlyphsEcho;
             for (given, flag) in [
                 (self.burst_ms.is_some(), "--burst-ms"),
-                (self.jitter_seed.is_some(), "--jitter-seed"),
+                (self.jitter_seed.is_some() && !echo, "--jitter-seed"),
             ] {
                 if given {
                     return Err(format!("{flag} needs --idle-burst-ms"));
@@ -326,6 +386,8 @@ impl Args {
             reach_ms: 0.0,
             size: self.load_size,
             load_display: None,
+            // The load always draws the bars.
+            scene: Scene::Bars,
             // The measured run's, named one by one: a new field fails to
             // build here until its load policy is chosen.
             seconds: self.seconds,
@@ -333,6 +395,9 @@ impl Args {
             first_frame: self.first_frame,
             allow_locked: self.allow_locked,
             load_size: self.load_size,
+            first_use_wait_us: self.first_use_wait_us,
+            echo_arm: self.echo_arm,
+            glyph_heap_mb: self.glyph_heap_mb,
         })
     }
 
@@ -355,5 +420,10 @@ impl Args {
     /// The reach, in ns.
     pub fn reach_ns(&self) -> u64 {
         (self.reach_ms * 1e6).round() as u64
+    }
+
+    /// A glyph scene's first-use wait.
+    pub const fn first_use_wait(&self) -> Duration {
+        Duration::from_micros(self.first_use_wait_us)
     }
 }
