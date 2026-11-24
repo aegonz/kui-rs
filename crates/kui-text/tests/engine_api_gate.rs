@@ -47,8 +47,8 @@ fn the_engine_api_names_no_lock() {
 }
 
 /// The owned engine's own files, and the files its hits and misses run
-/// (the key, the fit rule, the buffer, the ledger, the shape counter, the
-/// separator guard, the glyph keys): none may hold a lock, an atomic or a
+/// (the shape cache, the key, the fit rule, the buffer, the ledger, the
+/// shape counter, the separator guard, the glyph keys): none may hold a lock, an atomic or a
 /// clock read anywhere outside its tests. The scan is per file: a lock
 /// reached through a call into another module is not seen.
 ///
@@ -69,6 +69,7 @@ const ENGINE_FILES: &[&str] = &[
     "raster.rs",
     "raster_faces.rs",
     "separators.rs",
+    "shape_cache.rs",
     "text_buffer.rs",
     "text_key.rs",
 ];

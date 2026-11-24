@@ -4,8 +4,9 @@
 //! the exact font size at the shaping scale, every [`ShapeAttrs`] field
 //! (the family as its interned id, letter spacing at the shaping scale),
 //! whether the engine's shape is hinted (F-305, which follows the scale as
-//! well as the size) and a [`WidthKey`]. An engine's cache (`engine.rs`)
-//! keeps the content beside each shape and compares it on every hit.
+//! well as the size) and a [`WidthKey`]. An engine's cache
+//! (`shape_cache.rs`) keeps the content beside each shape and compares it
+//! on every hit.
 //!
 //! Width canonicalization: a shape that does not depend on the width is
 //! stored once, under [`WidthKey::Unbounded`]. A bounded request takes
@@ -82,8 +83,8 @@ impl WidthKey {
 /// field but the width go into `base_hash`, and the key's hash
 /// ([`Self::lane_hash`]) is that hash mixed with the width lane, one word.
 /// So a lookup, and a second lookup in another lane, hash no field again:
-/// the owned engine's cache takes the word as its table's hash, and
-/// hashing the key ([`Hash`]) writes it.
+/// the owned engine's cache takes the word's low half as a bucket's tag,
+/// and hashing the key ([`Hash`]) writes the word.
 ///
 /// The fields are held packed, as the words they were hashed as: equality
 /// compares five words and the width, whatever the fields are, so a shape
@@ -250,8 +251,8 @@ impl TextKey {
     }
 
     /// The word this key hashes as: the fields' hash, made once, mixed
-    /// with the width lane. The engine's shape cache takes it as its
-    /// table's hash.
+    /// with the width lane (two multiplies; no field is read again). The
+    /// engine's shape cache takes its low half as a bucket's tag.
     #[inline]
     pub(crate) const fn lane_hash(&self) -> u64 {
         let lane = match self.width {

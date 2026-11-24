@@ -931,7 +931,8 @@ pub(crate) mod tests {
 
     /// The cache counts the shapes it drops to make room, and a dropped
     /// shape is made again. A shape put under a key the cache holds already
-    /// replaces it and is not counted ([`a_hit_compares_content`]).
+    /// replaces it and is not counted
+    /// (`shape_cache::tests::a_hit_compares_content`).
     #[test]
     fn evicted_shapes_are_counted_and_shaped_again() {
         let mut engine = TextEngine::new(&tuffy());
