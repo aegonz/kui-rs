@@ -2134,8 +2134,24 @@ impl Phases {
         self.propagate(Some(lane));
     }
 
-    /// Run every node listed in `lane`; returns whether any ran.
+    /// Run every node listed in `lane`; returns whether any ran. Most of a
+    /// frame's passes find nothing listed: this check is inlined, so they
+    /// return before [`Self::pass_listed`]'s prologue. Measure always runs
+    /// its pass, which keeps its scale flags whether or not a node is
+    /// listed.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn pass(&mut self, lane: u8, full: bool, delta: &mut FrameDelta) -> bool {
+        if lane != MEASURE && self.tree.work.is_empty(lane) {
+            return false;
+        }
+        self.pass_listed(lane, full, delta)
+    }
+
+    /// [`Self::pass`] when it has work: out of line, so the frame keeps
+    /// none of it.
+    #[inline(never)]
+    fn pass_listed(&mut self, lane: u8, full: bool, delta: &mut FrameDelta) -> bool {
         if lane == MEASURE {
             return self.measure_pass();
         }
