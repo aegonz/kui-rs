@@ -124,12 +124,13 @@ use std::collections::BinaryHeap;
 use std::time::{Duration, Instant};
 
 use kui_records::{EmitterRec, FrameDelta, PaletteEntry, PaletteRangeError, SegmentId};
+use kui_types::ImeSnapshotLocal;
 
 #[cfg(feature = "mutants")]
 pub use crate::paint::PaintMutant;
 pub use action::{Action, ActionCx, Reducer};
 pub use cx::{BuildCx, Marks, MeasureCx, PaintCx, PlaceCx, PropsCx, Rd, SemanticsCx};
-pub use dispatch::{CursorCx, EventCx};
+pub use dispatch::{CursorCx, EventCx, TextInputCx};
 #[cfg(feature = "mutants")]
 pub use edges::EdgeMutant;
 pub use hit::HitIndex;
@@ -385,6 +386,24 @@ pub trait Body: Any + Send + 'static {
     /// does a node's own answer when its handler sets `CURSOR` on it (the
     /// flag's change re-tests the chain at the next hover re-test).
     fn cursor(&self, cx: &CursorCx<'_>) -> Option<CursorIcon> {
+        None
+    }
+    /// The node's text, selection and composition for the host's text
+    /// system, in its own coordinates, while it has the key focus and
+    /// [`NodeFlags::TEXT_INPUT`]: the host's text client answers the
+    /// input method from it. `None` gives the host no text to answer
+    /// from. It is asked when an input reached the node, after a frame in
+    /// which a pass other than Semantics ran it or it or an ancestor
+    /// moved, when it gains the text focus, and, while it has marked text,
+    /// before each text input; never on a frame that touched none of it.
+    /// An answer that changes with none of those waits for the next one.
+    /// The core compares each answer with what the host's own text inputs
+    /// predict, so a change they did not make (a command, a click, a
+    /// program's edit) tells the host its ranges are stale. A field
+    /// applies a text input in its event handler, so the next answer shows
+    /// it; one applied later, in a pass, counts as a change the host did
+    /// not make.
+    fn text_input(&self, cx: &TextInputCx<'_>) -> Option<ImeSnapshotLocal> {
         None
     }
     /// A reconcile's child's own body, which `body` and `body_mut` see
@@ -2387,6 +2406,7 @@ impl Phases {
             }
         }
         self.tree.semantics_stale = !self.tree.semantics;
+        self.text_after_frame();
         Frame {
             shown,
             deferred: self.deferred.len(),
@@ -3186,6 +3206,9 @@ impl Phases {
             };
             self.visits.node(lane);
             ran = true;
+            if lane != SEMANTICS {
+                self.text_ran(node);
+            }
             self.levels[0].reset();
             self.run(lane, node, &mut *body);
             let computed = self.memos.computed();
@@ -3239,6 +3262,7 @@ impl Phases {
             };
             self.visits.node(PROPS);
             ran = true;
+            self.text_ran(node);
             self.levels[0].reset();
             let repaint;
             {
@@ -4373,6 +4397,8 @@ mod focus_tests;
 mod gesture_tests;
 #[cfg(all(test, not(loom)))]
 mod hit_tests;
+#[cfg(all(test, not(loom)))]
+mod ime_tests;
 #[cfg(all(test, not(loom)))]
 mod layout_tests;
 #[cfg(all(test, not(loom)))]

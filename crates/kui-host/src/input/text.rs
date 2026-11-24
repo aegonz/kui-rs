@@ -15,9 +15,21 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+pub use kui_types::TextEntry;
 use kui_types::{TextCommand, Utf16Range};
 
-use super::KeyText;
+use super::{KeyText, Modifiers};
+
+/// What the view knows of a text input it sends ([`crate::window::TextHost`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TextFrom {
+    /// Raised inside a key-down, with these modifiers held: its stamp is
+    /// the key's OS time, and at a focus that takes no text an insert goes
+    /// as that key.
+    pub key: Option<Modifiers>,
+    /// It continues the composition the view held marked before it.
+    pub continues: bool,
+}
 
 /// What the host's text system produced for the focused text input.
 #[derive(Debug, Clone, PartialEq, Eq)]

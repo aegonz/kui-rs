@@ -16,4 +16,4 @@ pub use keyboard::{
     Key, KeyText, KeyboardEvent, Modifiers, NamedKey, PhysicalKey, PhysicalKeyCode,
 };
 pub use mouse::{MouseButton, ScrollDelta, TouchPhase};
-pub use text::{KeyNote, KeyNotes, TextInputEvent};
+pub use text::{KeyNote, KeyNotes, TextEntry, TextFrom, TextInputEvent};

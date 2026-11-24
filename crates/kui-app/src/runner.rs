@@ -71,6 +71,7 @@ use kui_host::app::event_clock::{EventClock, OsInputKind};
 use kui_host::app::host_calls::{
     HostCallCell, HostCallSink, HostCallTarget, ImeMode, WindowCalls, make_owed_host_calls,
 };
+use kui_host::app::ime_slot::{ImeSlot, ime_slot};
 use kui_host::app::translate::InputTranslator;
 use kui_host::app::ui_thread::{UI_THREAD_EXIT_TIMEOUT, UiThread, UiThreadExit, UiThreadHandle};
 use kui_host::app::vsync_select::window_vsync_source;
@@ -81,7 +82,7 @@ use kui_host::event::{
     create_window_channel,
 };
 use kui_host::graphics::{DeviceAccess, SurfaceOptions, WindowSurface};
-use kui_host::input::{InputEvent, TextInputEvent};
+use kui_host::input::{InputEvent, TextEntry, TextFrom, TextInputEvent};
 use kui_host::window::WindowId as HostWindowId;
 use kui_host::window::display_info::{DisplayInfo, DisplayTarget, WindowDisplay};
 use kui_host::window::text_view::{TextHost, TextView, TextViewRef};
@@ -92,12 +93,12 @@ use kui_host::window::{
 use kui_render::{
     DeviceOptions, DeviceShared, NoAdapter, RetainedTarget, UploadRoute, WindowConfig,
 };
-use kui_types::{Color, Size};
+use kui_types::{Color, ImeSnapshot, Size};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow as WinitFlow, EventLoop, EventLoopProxy};
-use winit::window::{Window, WindowId};
+use winit::window::{Window, WindowAttributes, WindowId};
 
 use crate::drawing::{Drawing, clear_colour};
 use crate::glyphs::{self, GlyphWorker};
@@ -146,6 +147,20 @@ impl Default for WindowOptions {
             background: Color::rgb(0, 0, 0),
             clear_slot: None,
         }
+    }
+}
+
+impl WindowOptions {
+    /// winit's attributes for the window: hidden until its loop starts.
+    fn attributes(&self) -> WindowAttributes {
+        Window::default_attributes()
+            .with_title(self.title.clone())
+            .with_visible(false)
+            .with_resizable(self.resizable)
+            .with_inner_size(LogicalSize::new(
+                f64::from(self.size.width),
+                f64::from(self.size.height),
+            ))
     }
 }
 
@@ -497,6 +512,58 @@ struct Open {
     _glyphs: Option<GlyphWorker>,
     /// The view over winit's that routes keys through the text system.
     text: Option<TextViewRef>,
+    /// Numbers the window's text inputs, shared with the text view's host.
+    numbers: Rc<TextNumbers>,
+}
+
+/// Numbers a window's text inputs as the main thread sends them, from 1,
+/// in the channel's order (`kui_core::input::TextEntry`): the text view's
+/// and the translator's alike, both sent on the main thread.
+///
+/// A refused send leaves a gap, which the UI thread never needs filled.
+#[derive(Debug, Default)]
+struct TextNumbers {
+    /// The last number given.
+    last: Cell<u64>,
+    /// The number of the input that started the view's composition.
+    comp_start: Cell<u64>,
+}
+
+impl TextNumbers {
+    /// The next input's place: in the view's composition when it
+    /// `continues` one, else starting its own.
+    fn next(&self, continues: bool) -> TextEntry {
+        let seq = self.last.get() + 1;
+        self.last.set(seq);
+        let comp_start = if continues && self.comp_start.get() != 0 {
+            self.comp_start.get()
+        } else {
+            self.comp_start.set(seq);
+            seq
+        };
+        TextEntry { seq, comp_start }
+    }
+
+    /// `input`'s place: a command is part of no composition, and any other
+    /// input continues the view's when it `continues` one.
+    fn entry(&self, input: &TextInputEvent, continues: bool) -> TextEntry {
+        if matches!(input, TextInputEvent::Command(_)) {
+            self.next_alone()
+        } else {
+            self.next(continues)
+        }
+    }
+
+    /// The next input's place, as part of no composition: the view's
+    /// composition, if any, goes on past it.
+    fn next_alone(&self) -> TextEntry {
+        let seq = self.last.get() + 1;
+        self.last.set(seq);
+        TextEntry {
+            seq,
+            comp_start: seq,
+        }
+    }
 }
 
 /// The app's side of the text view: the window's host calls, its channel
@@ -507,6 +574,9 @@ struct MainText {
     calls: Arc<HostCallCell>,
     events: WindowEventTx,
     clock: Rc<RefCell<EventClock>>,
+    numbers: Rc<TextNumbers>,
+    /// What the UI thread last published for the text client.
+    ime: ImeSlot,
     /// The channel refused the last text input sent.
     refusing: Cell<bool>,
 }
@@ -522,22 +592,29 @@ impl TextHost for MainText {
         }
     }
 
-    fn send(&self, input: TextInputEvent, in_key: bool) {
+    fn send(&self, input: TextInputEvent, from: TextFrom) {
         // The borrow ends before the send. The stamp reads the current
         // event, a property read that cannot call back into the view or
         // winit.
         let timestamp = {
             let mut clock = self.clock.borrow_mut();
-            if in_key {
+            if from.key.is_some() {
                 clock.stamp(OsInputKind::Ime)
             } else {
                 clock.receipt()
             }
         };
-        match self
-            .events
-            .send(HostEvent::Input(InputEvent::Text { input, timestamp }))
-        {
+        let entry = self.numbers.entry(&input, from.continues);
+        debug_assert!(
+            self.ime.load().seq < entry.seq,
+            "the UI thread read past the text inputs sent"
+        );
+        match self.events.send(HostEvent::Input(InputEvent::Text {
+            input,
+            entry,
+            typed: from.key,
+            timestamp,
+        })) {
             Ok(()) => self.refusing.set(false),
             Err(TrySendError::Full(_)) => {
                 if !self.refusing.replace(true) {
@@ -644,17 +721,9 @@ impl App {
     )]
     fn open(&self, event_loop: &ActiveEventLoop, make: MakeCore) -> Result<Open, OpenError> {
         let options = &self.options;
-        let attributes = Window::default_attributes()
-            .with_title(options.title.clone())
-            .with_visible(false)
-            .with_resizable(options.resizable)
-            .with_inner_size(LogicalSize::new(
-                f64::from(options.size.width),
-                f64::from(options.size.height),
-            ));
         let window = Arc::new(
             event_loop
-                .create_window(attributes)
+                .create_window(options.attributes())
                 .map_err(|error| OpenError::Window(Box::new(error)))?,
         );
         let scale = window.scale_factor();
@@ -666,6 +735,8 @@ impl App {
             Arc::new(CallsSink(self.proxy.clone())),
         ));
         let translator = InputTranslator::new(scale);
+        let numbers = Rc::new(TextNumbers::default());
+        let (ime, ime_tx) = ime_slot(ImeSnapshot::NONE);
         // The text view goes over winit's view before the surface adds its
         // Metal layer, which so stays on top.
         let text = TextView::install(
@@ -676,6 +747,8 @@ impl App {
                 calls: Arc::clone(&calls),
                 events: events.clone(),
                 clock: Rc::clone(&self.clock),
+                numbers: Rc::clone(&numbers),
+                ime,
                 refusing: Cell::new(false),
             }),
         );
@@ -722,7 +795,8 @@ impl App {
             .with_occluded(occluded)
             .with_max_drawable_px(max_drawable_px)
             .with_background(options.background)
-            .with_host_calls(Arc::clone(&calls));
+            .with_host_calls(Arc::clone(&calls))
+            .with_ime_slot(ime_tx);
         // A background setup chose (the OS scheme's, say) is painted before
         // the window shows, so it never shows its options' colour first.
         if let Some(color) = core.take_setup_background() {
@@ -797,6 +871,7 @@ impl App {
             calls,
             _glyphs: glyphs,
             text,
+            numbers,
         };
         // A change between the read above and the observer's registration
         // posted no notification the observer saw: read the flags once more
@@ -962,8 +1037,13 @@ impl Open {
     /// (the loop drains 64 per iteration), which a UI thread that stopped
     /// draining leaves: a refused button or key up leaves a press held, so
     /// the first refusal of a run is logged. A closed channel means the
-    /// loop has ended.
-    fn send(&mut self, event: HostEvent) -> bool {
+    /// loop has ended. A text input the translator made is numbered here.
+    fn send(&mut self, mut event: HostEvent) -> bool {
+        if let HostEvent::Input(InputEvent::Text { entry, .. }) = &mut event
+            && *entry == TextEntry::UNNUMBERED
+        {
+            *entry = self.numbers.next_alone();
+        }
         match self.events.send(event) {
             Ok(()) => {
                 self.refusing = false;
@@ -1140,6 +1220,8 @@ mod tests {
     use std::sync::mpsc;
     use std::thread::{self, ThreadId};
 
+    use kui_types::TextCommand;
+
     use super::*;
 
     /// Stands in for the window: reports the thread it dropped on.
@@ -1242,6 +1324,34 @@ mod tests {
                 "{run}"
             );
         }
+    }
+
+    /// The view's inputs continue its composition from the input that
+    /// started it; the translator's, part of none, leave it going; a fresh
+    /// one starts the next.
+    #[test]
+    fn text_numbers_follow_the_views_composition() {
+        let numbers = TextNumbers::default();
+        let entry = |seq, comp_start| TextEntry { seq, comp_start };
+        assert_eq!(numbers.next(true), entry(1, 1), "nothing to continue");
+        assert_eq!(numbers.next(false), entry(2, 2));
+        assert_eq!(numbers.next(true), entry(3, 2));
+        assert_eq!(numbers.next_alone(), entry(4, 4));
+        assert_eq!(numbers.next(true), entry(5, 2));
+        assert_eq!(numbers.next(false), entry(6, 6));
+        assert_eq!(numbers.next(true), entry(7, 6));
+        let command = TextInputEvent::Command(TextCommand::SelectAll);
+        assert_eq!(
+            numbers.entry(&command, false),
+            entry(8, 8),
+            "a command outside a key"
+        );
+        let unmark = TextInputEvent::Unmark;
+        assert_eq!(
+            numbers.entry(&unmark, true),
+            entry(9, 6),
+            "the composition goes on"
+        );
     }
 
     /// D4: a UI thread that ended in time has dropped its reference, so

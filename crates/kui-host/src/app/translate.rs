@@ -130,7 +130,7 @@ use crate::event::{
 };
 use crate::input::{
     EventTimestamp, InputEvent, Key, KeyNote, KeyNotes, KeyText, KeyboardEvent, Modifiers,
-    PhysicalKey, PointerGestureEvent, PointerSignalEvent, ScrollDelta, TextInputEvent,
+    PhysicalKey, PointerGestureEvent, PointerSignalEvent, ScrollDelta, TextEntry, TextInputEvent,
 };
 
 /// The host events one winit event stands for, in order (module doc):
@@ -168,6 +168,8 @@ fn noted_input(input: InputEvent, note: Option<KeyNote>, out: &mut Translated) {
     for &command in note.iter().flat_map(|note| &note.commands[1..]).flatten() {
         out.push(HostEvent::Input(InputEvent::Text {
             input: TextInputEvent::Command(command),
+            entry: TextEntry::UNNUMBERED,
+            typed: None,
             timestamp,
         }));
     }
@@ -1098,6 +1100,8 @@ mod tests {
             match event {
                 HostEvent::Input(InputEvent::Text {
                     input: TextInputEvent::Command(command),
+                    entry: TextEntry::UNNUMBERED,
+                    typed: None,
                     timestamp: at,
                 }) => {
                     assert_eq!(*command, words(dir));

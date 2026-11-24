@@ -15,7 +15,7 @@ pub mod text_view;
 #[cfg(not(target_os = "macos"))]
 pub mod text_view {
     use crate::app::host_calls::ImeMode;
-    use crate::input::{KeyNotes, TextInputEvent};
+    use crate::input::{KeyNotes, TextFrom, TextInputEvent};
 
     /// No text view: none can be made.
     pub enum TextView {}
@@ -28,7 +28,7 @@ pub mod text_view {
         /// Make the window's owed host calls.
         fn make_calls(&self, view: &TextView);
         /// Send `input` down the window's channel.
-        fn send(&self, input: TextInputEvent, in_key: bool);
+        fn send(&self, input: TextInputEvent, from: TextFrom);
     }
 
     impl TextView {

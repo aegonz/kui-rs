@@ -5,6 +5,7 @@
 //! translator, and the allocation floors of steady move, gesture and
 //! typed-key frames.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,14 +13,15 @@ use kui_app::testing::{Env, Harness};
 use kui_app::{CoreWindow, Viewport};
 use kui_core::cells::Local;
 use kui_core::input::{
-    CursorIcon, Event, Handled, Input, PendingMutant, Point, Stamp, TextCommand, TextEvent,
-    Utf16Range, WheelPhase,
+    CursorIcon, Event, Handled, ImeSnapshot, ImeSnapshotLocal, Input, PendingMutant, Point, Stamp,
+    TextCommand, TextEvent, Utf16Range, WheelPhase,
 };
 use kui_core::layout::Size;
 use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind};
 use kui_core::phase::lane::{self, Paint};
 use kui_core::phase::{
     Body, Config, CursorCx, EventCx, MeasureCx, PAINT, PLACE, PaintCx, PlaceCx, Rd, StateId,
+    TextInputCx,
 };
 use kui_core::slots::At;
 use kui_counters::alloc::Counting;
@@ -27,6 +29,7 @@ use kui_frame::timings::FrameTimings;
 use kui_frame::{ControlFlow, FrameInfo, FrameKind, LatchPoint, Produce, SlotIndex};
 use kui_host::app::event_clock::EventClock;
 use kui_host::app::host_calls::{HostCallCell, ImeMode};
+use kui_host::app::ime_slot::{ImeSlotTx, ime_slot};
 use kui_host::app::translate::InputTranslator;
 use kui_host::app::wake::WakeSlot;
 use kui_host::app::window_loop::{FrameContext, UiCore};
@@ -36,10 +39,11 @@ use kui_host::event::{
 };
 use kui_host::input::{
     EventTimestamp, InputEvent, Key, KeyText, KeyboardEvent, Modifiers, MouseButton, NamedKey,
-    PhysicalKey, PointerGestureEvent, PointerSignalEvent, ScrollDelta, TextInputEvent,
+    PhysicalKey, PointerGestureEvent, PointerSignalEvent, ScrollDelta, TextEntry, TextInputEvent,
 };
 use kui_host::window::WindowId;
 use kui_records::Paint as Fill;
+use kui_types::Rect;
 use winit::dpi::PhysicalPosition;
 use winit::event::{DeviceId, MouseScrollDelta, TouchPhase, WindowEvent as WinitEvent};
 use winit::window::CursorIcon as Icon;
@@ -74,6 +78,8 @@ struct Board {
     painted: (f32, f32),
     cursor: Option<CursorIcon>,
     typed: usize,
+    /// It answers the text query with its typed length.
+    answers: bool,
 }
 
 impl Board {
@@ -87,6 +93,7 @@ impl Board {
             painted: (0.0, 0.0),
             cursor: None,
             typed: 0,
+            answers: false,
         }
     }
 }
@@ -168,6 +175,16 @@ impl Body for Board {
             _ => {}
         }
         Handled::Yes
+    }
+
+    fn text_input(&self, cx: &TextInputCx<'_>) -> Option<ImeSnapshotLocal> {
+        let at = u32::try_from(self.typed).unwrap();
+        let caret = Rect::new(Point::new(0.0, 0.0), Size::new(1.0, cx.size().height));
+        self.answers.then_some(ImeSnapshotLocal {
+            utf16_len: at,
+            selected: Utf16Range::empty(at),
+            ..ImeSnapshotLocal::empty(caret)
+        })
     }
 
     fn cursor(&self, _cx: &CursorCx<'_>) -> Option<CursorIcon> {
@@ -293,6 +310,13 @@ impl Core {
         };
         core.build();
         core
+    }
+
+    fn with_ime_slot(self, slot: ImeSlotTx) -> Self {
+        Self {
+            core: self.core.with_ime_slot(slot),
+            ..self
+        }
     }
 
     fn event(&mut self, event: &WindowEvent) {
@@ -1237,11 +1261,109 @@ fn a_typed_key_frame_allocates_nothing() {
     );
 }
 
+/// A text input from the host, numbered as the runner numbers them: in
+/// the order sent, each one part of no composition.
 fn text_input(input: TextInputEvent, at: Instant) -> WindowEvent {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed) + 1;
     WindowEvent::Input(InputEvent::Text {
         input,
+        entry: TextEntry {
+            seq,
+            comp_start: seq,
+        },
+        typed: None,
         timestamp: timestamp(at),
     })
+}
+
+/// `event`'s number, when it is a text input.
+fn seq_of(event: &WindowEvent) -> u64 {
+    match event {
+        WindowEvent::Input(InputEvent::Text { entry, .. }) => entry.seq,
+        _ => 0,
+    }
+}
+
+/// The text client's slot gets what the core read of the focused text:
+/// after a frame that dispatched a text input or changed it, and at once
+/// for a text input dispatched while the window is covered, with its rects
+/// marked unmeasured, which the exposure frame stores again measured. A
+/// covered window does no other work: a lease's change waits for the
+/// uncover.
+#[test]
+fn the_text_clients_slot_follows_the_frames_and_the_cover() {
+    let (slot, tx) = ime_slot(ImeSnapshot::NONE);
+    let mut core = Core::with_calls(None, None).with_ime_slot(tx);
+    let root = core.core.root();
+    {
+        let mut lease = core.core.lease();
+        let flags = POINTER_KEYS | NodeFlags::FOCUSABLE | NodeFlags::TEXT_INPUT;
+        lease.set_flags(root, flags).unwrap();
+        lease.focus(Some(root));
+    }
+    core.event(&moved(1.0, 1.0, core.now));
+    core.build();
+    let first = slot.load();
+    assert_ne!(first.owner, 0, "the focus takes text");
+    assert_eq!(
+        (first.seq, first.text),
+        (0, None),
+        "the board answers nothing"
+    );
+    let typed = text_input(TextInputEvent::Insert("a".into()), core.now);
+    core.event(&typed);
+    assert_eq!(slot.load(), first, "nothing before the frame");
+    core.build();
+    let read = slot.load();
+    assert_eq!((read.seq, read.geometry_ok), (seq_of(&typed), true));
+    core.event(&WindowEvent::Occluded { occluded: true });
+    let typed = text_input(TextInputEvent::Insert("b".into()), core.now);
+    core.event(&typed);
+    let read = slot.load();
+    assert_eq!(
+        (read.seq, read.geometry_ok),
+        (seq_of(&typed), false),
+        "covered: stored at the dispatch, with no measured rects"
+    );
+    core.event(&WindowEvent::Occluded { occluded: false });
+    core.next_wake();
+    let read = slot.load();
+    assert_eq!(
+        (read.seq, read.geometry_ok),
+        (seq_of(&typed), true),
+        "uncovered with no work waiting: the last frame's rects are current, stored at the wake"
+    );
+    core.build();
+    assert_eq!(slot.load(), read, "the exposure frame has nothing new");
+    core.core
+        .lease()
+        .set_flags(root, POINTER_KEYS | NodeFlags::FOCUSABLE)
+        .unwrap();
+    core.next_wake();
+    let read = slot.load();
+    assert_eq!(
+        (read.owner, read.barrier),
+        (0, seq_of(&typed)),
+        "a flag cleared with no input and no frame: stored at the loop's next wake"
+    );
+    core.event(&WindowEvent::Occluded { occluded: true });
+    let flags = POINTER_KEYS | NodeFlags::FOCUSABLE | NodeFlags::TEXT_INPUT;
+    core.core.lease().set_flags(root, flags).unwrap();
+    assert!(
+        matches!(core.next_wake(), ControlFlow::Break),
+        "a covered window does no work"
+    );
+    assert_eq!(slot.load().owner, 0, "covered: the lease's change waits");
+    core.event(&WindowEvent::Occluded { occluded: false });
+    core.next_wake();
+    core.build();
+    let read = slot.load();
+    assert_eq!(
+        (read.owner != 0, read.geometry_ok),
+        (true, true),
+        "uncovered: stored with measured rects"
+    );
 }
 
 /// The host's text input reaches a focused board that takes text, as text
@@ -1316,6 +1438,29 @@ fn text_input_and_the_ime_mode_go_through_the_window() {
         (2, Some(ImeMode::Disabled)),
         "the flag cleared on the focus"
     );
+    // A key the host routed as text before it heard the mode change
+    // reaches the focus as that key, pressed and released.
+    log.lock().unwrap().clear();
+    let mut typed = text_input(TextInputEvent::Insert("A".into()), core.now);
+    if let WindowEvent::Input(InputEvent::Text { typed: by_key, .. }) = &mut typed {
+        *by_key = Some(Modifiers::default());
+    }
+    core.event(&typed);
+    core.build();
+    let keys: Vec<String> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| line.contains("key"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "board key Character('A') \"A\"",
+            "board key Character('A') \"\""
+        ]
+    );
     core.core.lease().set_flags(root, text_flags).unwrap();
     core.next_wake();
     assert_eq!(
@@ -1327,12 +1472,21 @@ fn text_input_and_the_ime_mode_go_through_the_window() {
 
 /// A frame of inserted text to the focused board allocates nothing: the
 /// host's text rides inline, or shared when it is long, into the core's
-/// arena, as a key's does. The test keeps its texts, so it does not see
-/// the free of a long text whose last reference the frame drops (a text
-/// past 23 bytes, made on the main thread).
+/// arena, as a key's does, and the board's answer, predicted, moved to
+/// window coordinates and stored in the text client's slot, is copied.
+/// The test keeps its texts, so it does not see the free of a long text
+/// whose last reference the frame drops (a text past 23 bytes, made on the
+/// main thread).
 #[test]
 fn a_text_input_frame_allocates_nothing() {
-    let mut harness = Harness::new(Env::PANEL, Board::new());
+    let (slot, tx) = ime_slot(ImeSnapshot::NONE);
+    let board = Board {
+        answers: true,
+        ..Board::new()
+    };
+    let mut harness = Harness::with_attached(Env::PANEL, Config::default(), board, |core| {
+        core.with_ime_slot(tx)
+    });
     harness.edit(|lease| {
         setup(lease, None);
         let root = lease.root();
@@ -1364,6 +1518,8 @@ fn a_text_input_frame_allocates_nothing() {
         typed >= 64 * per_tick && typed.is_multiple_of(per_tick),
         "every frame's text reached the board: {typed}"
     );
+    let stored = slot.load().text.expect("the board's answer");
+    assert_eq!(stored.utf16_len as usize, typed, "the last frame's answer");
 }
 
 /// Control: a handler that allocates fails the floor.

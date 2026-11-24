@@ -240,6 +240,22 @@ impl Harness {
         Self::make(env, config, move |_| root, None)
     }
 
+    /// [`Self::with_config`], with the window passed through `attach`
+    /// before its first frame (a host's slot or cell, as a runner attaches
+    /// them).
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::new`].
+    pub fn with_attached(
+        env: Env,
+        config: Config,
+        root: impl Body,
+        attach: impl FnOnce(CoreWindow) -> CoreWindow,
+    ) -> Self {
+        Self::make_attached(env, config, move |_| root, None, attach)
+    }
+
     /// [`Self::with_config`], building the root body through `root` with a
     /// [`SetupCx`] before the window's first frame settles (as [`crate::run`]
     /// runs its root closure).
@@ -334,6 +350,16 @@ impl Harness {
         root: impl FnOnce(&mut SetupCx<'_>) -> B,
         tap: Option<Box<Tap>>,
     ) -> Self {
+        Self::make_attached(env, config, root, tap, |core| core)
+    }
+
+    fn make_attached<B: Body>(
+        env: Env,
+        config: Config,
+        root: impl FnOnce(&mut SetupCx<'_>) -> B,
+        tap: Option<Box<Tap>>,
+        attach: impl FnOnce(CoreWindow) -> CoreWindow,
+    ) -> Self {
         let drawing = env.pixels.then(|| {
             let mut renderer = crate::renderer_config(&config, super::window_config());
             if let Some(bg) = env.background {
@@ -381,7 +407,7 @@ impl Harness {
             {
                 attached_timings = core.take_timings();
             }
-            core
+            attach(core)
         })
         .with_max_drawable_px(env.max_drawable_px)
         .with_activity_flags(env.appearance.reduce_motion, env.appearance.low_power);

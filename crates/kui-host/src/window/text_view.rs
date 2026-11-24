@@ -121,8 +121,8 @@ use objc2_06::rc::{Retained, Weak, autoreleasepool};
 use objc2_06::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2_06::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit_03::{
-    NSAutoresizingMaskOptions, NSEvent, NSEventType, NSResponder, NSTextInputClient,
-    NSTextInputContext, NSView, NSWindow,
+    NSAutoresizingMaskOptions, NSEvent, NSEventModifierFlags, NSEventType, NSResponder,
+    NSTextInputClient, NSTextInputContext, NSView, NSWindow,
 };
 use objc2_foundation_03::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSNotFound, NSPoint, NSRange, NSRect,
@@ -132,7 +132,7 @@ use objc2_foundation_03::{
 use kui_types::{EditDirection, EditUnit, TextCommand, Utf16Range};
 
 use crate::app::host_calls::ImeMode;
-use crate::input::{KeyNote, KeyNotes, KeyText, TextInputEvent};
+use crate::input::{KeyNote, KeyNotes, KeyText, Modifiers, TextFrom, TextInputEvent};
 
 /// An installed text view, held by the app that owns its window.
 pub type TextViewRef = Retained<TextView>;
@@ -143,10 +143,10 @@ pub trait TextHost {
     /// Make the window's owed host calls, the view's mode among them, as
     /// the host does at each turn.
     fn make_calls(&self, view: &TextView);
-    /// Send `input` down the window's channel: stamped with the key's OS
-    /// time when it was raised inside the view's own `keyDown:`
-    /// (`in_key`), else with its receipt.
-    fn send(&self, input: TextInputEvent, in_key: bool);
+    /// Number `input` and send it down the window's channel: stamped with
+    /// the key's OS time when it was raised inside the view's own
+    /// `keyDown:` (`from.key`), else with its receipt.
+    fn send(&self, input: TextInputEvent, from: TextFrom);
 }
 
 /// The editing command AppKit's action `selector` stands for.
@@ -215,6 +215,8 @@ pub struct KeyRun {
     selected: bool,
     /// The key's note: its mapped commands, in order.
     note: KeyNote,
+    /// The modifiers held.
+    modifiers: Modifiers,
 }
 
 /// Where a key-down goes after the text system had it ([`KeyRun::route`]).
@@ -229,12 +231,13 @@ pub enum Route {
 }
 
 impl KeyRun {
-    /// The run for key `code`, before any callback.
-    pub const fn new(code: u16) -> Self {
+    /// The run for key `code`, with `modifiers` held, before any callback.
+    pub const fn new(code: u16, modifiers: Modifiers) -> Self {
         Self {
             texts: false,
             selected: false,
             note: KeyNote::new(code as u32),
+            modifiers,
         }
     }
 
@@ -503,9 +506,10 @@ define_class!(
                 }
                 return;
             };
-            self.ivars().run.set(Some(KeyRun::new(code)));
+            let fresh = KeyRun::new(code, modifiers_of(event));
+            self.ivars().run.set(Some(fresh));
             let taken = context.handleEvent(event);
-            let run = self.ivars().run.take().unwrap_or(KeyRun::new(code));
+            let run = self.ivars().run.take().unwrap_or(fresh);
             match run.route(taken) {
                 Route::Noted(note) => {
                     self.ivars().notes.push(note);
@@ -550,7 +554,10 @@ define_class!(
                             text: KeyText::default(),
                             selected: Utf16Range::new(0, 0),
                         },
-                        false,
+                        TextFrom {
+                            key: None,
+                            continues: true,
+                        },
                     );
                     if let Some(key) = key {
                         self.stop(key.keyCode(), key.isARepeat());
@@ -652,8 +659,8 @@ define_class!(
         #[unsafe(method(insertText:replacementRange:))]
         fn insert_text(&self, string: &AnyObject, _replacement: NSRange) {
             let (text, _) = string_of(string);
-            self.ivars().marked.set(0);
-            self.text_callback(TextInputEvent::Insert(text));
+            let continues = self.ivars().marked.replace(0) > 0;
+            self.text_callback(TextInputEvent::Insert(text), continues);
         }
 
         #[unsafe(method(doCommandBySelector:))]
@@ -668,7 +675,7 @@ define_class!(
                 }
                 None => {
                     if let Some(command) = command {
-                        self.send(TextInputEvent::Command(command), false);
+                        self.send(TextInputEvent::Command(command), TextFrom::default());
                     }
                 }
             }
@@ -677,17 +684,20 @@ define_class!(
         #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
         fn set_marked_text(&self, string: &AnyObject, selected: NSRange, _replacement: NSRange) {
             let (text, len) = string_of(string);
-            self.ivars().marked.set(len);
-            self.text_callback(TextInputEvent::Mark {
-                text,
-                selected: utf16_range(selected),
-            });
+            let continues = self.ivars().marked.replace(len) > 0;
+            self.text_callback(
+                TextInputEvent::Mark {
+                    text,
+                    selected: utf16_range(selected),
+                },
+                continues,
+            );
         }
 
         #[unsafe(method(unmarkText))]
         fn unmark_text(&self) {
-            self.ivars().marked.set(0);
-            self.text_callback(TextInputEvent::Unmark);
+            let continues = self.ivars().marked.replace(0) > 0;
+            self.text_callback(TextInputEvent::Unmark, continues);
         }
 
         #[unsafe(method(selectedRange))]
@@ -867,25 +877,30 @@ impl TextView {
     }
 
     /// A text callback: recorded on the key-down that raised it, if any,
-    /// and sent.
-    fn text_callback(&self, input: TextInputEvent) {
+    /// and sent, with that key's modifiers and whether it `continues` the
+    /// composition the view held before it.
+    fn text_callback(&self, input: TextInputEvent, continues: bool) {
         let run = self.ivars().run.get();
         if let Some(mut run) = run {
             run.text();
             self.ivars().run.set(Some(run));
         }
-        self.send(input, run.is_some());
+        let key = run.map(|run| run.modifiers);
+        self.send(input, TextFrom { key, continues });
     }
 
     /// Send `input`, unless the mode is `Disabled`: AppKit has no input
     /// context to raise it from then, so it is a stray.
-    fn send(&self, input: TextInputEvent, in_key: bool) {
+    fn send(&self, input: TextInputEvent, from: TextFrom) {
         if self.ivars().mode.get() == ImeMode::Disabled {
             tracing::debug!(?input, "a text input with the text system off is dropped");
+            // No composition goes on with the text system off: the next
+            // input after it comes back starts its own.
+            self.ivars().marked.set(0);
             return;
         }
         if let Some(host) = self.ivars().host.get() {
-            host.send(input, in_key);
+            host.send(input, from);
         }
     }
 
@@ -1006,6 +1021,17 @@ const fn button_bit(number: isize) -> u32 {
 )]
 const fn not_found() -> NSUInteger {
     NSNotFound as NSUInteger
+}
+
+/// The modifiers `event` was raised with.
+fn modifiers_of(event: &NSEvent) -> Modifiers {
+    let flags = event.modifierFlags();
+    Modifiers {
+        shift: flags.contains(NSEventModifierFlags::Shift),
+        control: flags.contains(NSEventModifierFlags::Control),
+        alt: flags.contains(NSEventModifierFlags::Option),
+        super_key: flags.contains(NSEventModifierFlags::Command),
+    }
 }
 
 /// An NSRange as a UTF-16 range, saturated at `u32::MAX` (an NSNotFound
@@ -1184,7 +1210,7 @@ mod tests {
     /// stops.
     #[test]
     fn a_key_goes_where_its_callbacks_say() {
-        let run = KeyRun::new(36);
+        let run = KeyRun::new(36, Modifiers::default());
         assert_eq!(run.route(false), Route::Whole, "nothing happened");
         assert_eq!(run.route(true), Route::Stop, "taken with no callback");
         let mut typed = run;
@@ -1214,7 +1240,7 @@ mod tests {
     /// fourth is refused.
     #[test]
     fn a_key_keeps_three_mapped_commands() {
-        let mut run = KeyRun::new(0);
+        let mut run = KeyRun::new(0, Modifiers::default());
         let commands = [
             Some(moves(Left, Word, false)),
             None,
