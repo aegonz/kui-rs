@@ -394,12 +394,15 @@ pub trait Body: Any + Send + 'static {
     /// input method from it. `None` gives the host no text to answer
     /// from. It is asked when an input reached the node, after a frame in
     /// which a pass other than Semantics ran it or it or an ancestor
-    /// moved, when it gains the text focus, and, while it has marked text,
-    /// before each text input; never on a frame that touched none of it.
+    /// moved, after a lease took its body to change ([`Lease::body_mut`]),
+    /// when it gains the text focus, and, while it has marked text, before
+    /// each text input; never on a frame that touched none of it.
     /// An answer that changes with none of those waits for the next one.
     /// The core compares each answer with what the host's own text inputs
     /// predict, so a change they did not make (a command, a click, a
-    /// program's edit) tells the host its ranges are stale. A field
+    /// program's edit) tells the host its ranges are stale; the answer's
+    /// edit count ([`ImeSnapshotLocal::revision`]) catches one that keeps
+    /// the length and the selection. A field
     /// applies a text input in its event handler, so the next answer shows
     /// it; one applied later, in a pass, counts as a change the host did
     /// not make.
@@ -4323,8 +4326,11 @@ impl Lease<'_> {
     }
 
     /// `node`'s body, to change outside a frame (mark what it changed with
-    /// [`Self::dirty`]).
+    /// [`Self::dirty`]). When it is the text owner's, the owner is asked
+    /// for its text answer at the next take, so a program's edit reaches
+    /// the host's text client with no frame.
     pub fn body_mut<B: Body>(&mut self, node: NodeId) -> Option<&mut B> {
+        self.phases.text_ran(node);
         self.phases.tree.body_mut(node)
     }
 
