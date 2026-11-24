@@ -442,6 +442,7 @@ fn a_move_walks_only_where_something_paints() {
     let before = w.stats();
     assert!(!w.frame().shown, "a plain move draws nothing");
     assert_eq!(w.phases.moved(), [plain]);
+    assert_eq!(w.stats().moves_listed, before.moves_listed, "is not listed");
     assert_eq!(
         w.stats().move_walked,
         before.move_walked,
@@ -456,6 +457,7 @@ fn a_move_walks_only_where_something_paints() {
     let before = w.stats();
     assert!(w.frame().shown);
     assert_eq!(w.phases.moved(), [holder]);
+    assert_eq!(w.stats().moves_listed - before.moves_listed, 1);
     assert_eq!(w.stats().move_walked - before.move_walked, 3);
     assert_eq!(w.stats().move_rerecords - before.move_rerecords, 1);
     assert_eq!(w.written(), [painter.index()]);

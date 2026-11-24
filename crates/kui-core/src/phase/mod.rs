@@ -1705,6 +1705,7 @@ impl Phases {
             tree, layout, walk, ..
         } = self;
         for &moved in &layout.paint_moved {
+            tree.paint.count_move_listed();
             let Some(node) = tree.table.node(moved) else {
                 continue;
             };
