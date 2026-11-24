@@ -1,16 +1,18 @@
 //! The glyph scenes' acceptance checks: a steady glyph frame allocates
 //! nothing in the renderer's region and takes no atlas lock, on either
 //! path; a frame that reassigns every slot allocates nothing either, nor
-//! does one whose new keys wait for a raster worker. Needs the Metal
-//! adapter; never skipped.
+//! does one whose new keys wait for a raster worker; and the scene's
+//! heap holds, and its labels draw, what a raster worker would put there.
+//! Needs the Metal adapter; never skipped.
 
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use kui_records::{FrameDelta, GlyphKeyBits, SlotRef};
 use kui_render::regions::AllocRegion;
 use kui_render::{
-    DeviceOptions, DeviceShared, Outcome, Raster, RasterOut, RasterSource, RetainedTarget,
-    WindowRenderer,
+    AtlasStats, DeviceOptions, DeviceShared, Outcome, Raster, RasterOut, RasterSource,
+    RetainedTarget, WindowConfig, WindowRenderer,
 };
 use kui_render_bench::acceptance::{Pacing, SceneRun, WARMUP};
 use kui_render_bench::counters::{self, Counting, Snapshot};
@@ -243,4 +245,74 @@ fn first_use_frames_allocate_nothing_with_or_without_a_raster_worker() {
         "the renderer's region allocated on first-use frames: {glyphs:?}"
     );
     assert_eq!(shared.glyph_atlas_stats().frame_grows, 0);
+}
+
+/// The labels drawn in `style` on `shared` in one FULL frame, every first
+/// use waited for: the atlas's stats and the target's pixels.
+fn drawn(shared: &Arc<DeviceShared>, style: GlyphStyle) -> (AtlasStats, Vec<u8>) {
+    let grid = GlyphLabels::new(style);
+    let mut window = WindowRenderer::new(
+        shared,
+        WindowConfig {
+            first_use_wait: Duration::from_secs(5),
+            ..grid.config()
+        },
+    );
+    let target = RetainedTarget::new(shared, TARGET.0, TARGET.1);
+    window.apply(&grid.full());
+    // First uses past the apply's wait land at a later one.
+    let start = Instant::now();
+    while window.counters().glyphs.pending > 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{style:?}: the rasters land"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+        window.apply(&FrameDelta::new());
+    }
+    window.render(&target);
+    (shared.glyph_atlas_stats(), target.read_pixels(shared))
+}
+
+#[test]
+fn the_scene_draws_what_a_raster_worker_puts_in_the_heap() {
+    // The bench's way: the test-only fill path.
+    let fill_device = DeviceShared::new(&DeviceOptions::default())
+        .unwrap_or_else(|error| panic!("{error}: the GPU tests need a Metal adapter"));
+    GlyphLabels::new(GlyphStyle::Glyphs).prepare(&fill_device);
+    // The product's way: a raster worker on the scene's source, run on the
+    // labels' first uses.
+    let worker_device = DeviceShared::new(&DeviceOptions::default())
+        .unwrap_or_else(|error| panic!("{error}: the GPU tests need a Metal adapter"));
+    let raster = worker_device
+        .raster_worker()
+        .expect("the device's first worker");
+    let stop = raster.stopper();
+    let source = GlyphLabels::new(GlyphStyle::Glyphs).source();
+    let thread = std::thread::Builder::new()
+        .name("kui-raster".into())
+        .spawn(move || raster.run(source))
+        .expect("the worker's thread");
+    for style in [GlyphStyle::Glyphs, GlyphStyle::TurnedGlyphs] {
+        let (filled, filled_pixels) = drawn(&fill_device, style);
+        let (rastered, rastered_pixels) = drawn(&worker_device, style);
+        assert_eq!(
+            (filled.rasters, filled.raster_bytes, filled.heap_used),
+            (rastered.rasters, rastered.raster_bytes, rastered.heap_used),
+            "{style:?}: the same rasters in the heap\nfilled {filled:?}\nrastered {rastered:?}"
+        );
+        assert_eq!(filled.rasters, RASTERS as u64, "{style:?}: {filled:?}");
+        let differ = filled_pixels
+            .iter()
+            .zip(&rastered_pixels)
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(differ, 0, "{style:?}: bytes that differ from the worker's");
+        assert!(
+            filled_pixels.chunks_exact(4).filter(|p| p[3] > 0).count() > LABELS * GLYPHS,
+            "{style:?}: the labels are drawn"
+        );
+    }
+    stop.stop();
+    thread.join().expect("the worker returns");
 }

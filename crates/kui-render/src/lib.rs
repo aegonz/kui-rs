@@ -55,6 +55,8 @@ pub use atlas::{
 };
 pub use device::{DeviceOptions, DeviceShared, LockWaits, NoAdapter, upload_from_env};
 pub use encode::{DIRECT_MIN, DamageStats, EncodeMode, EncodeStats};
+#[cfg(feature = "testing")]
+pub use raster_worker::pad_raster;
 pub use raster_worker::{
     CHUNK as RASTER_CHUNK, Raster, RasterOut, RasterSource, RasterStop, RasterWorker,
 };

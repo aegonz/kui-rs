@@ -230,6 +230,19 @@ impl RasterWorker {
     }
 }
 
+/// `raster` as the raster worker puts it in the heap, in `padded`.
+///
+/// It gets one empty texel on every side; an empty raster stays as it is.
+/// The bench's stand-in rasters go through it, so they cost the GPU what
+/// the worker's do.
+#[cfg(feature = "testing")]
+pub fn pad_raster<'a>(
+    raster: &GlyphRaster<'_>,
+    padded: &'a mut Vec<u8>,
+) -> Result<GlyphRaster<'a>, GlyphUnplaced> {
+    pad(raster.size, raster.bearing, raster.coverage, padded)
+}
+
 /// `coverage`, w × h bytes at `bearing`, with one empty texel on every
 /// side, in `padded`: (w + 2) × (h + 2) bytes at `bearing` less one each
 /// way. An empty raster (w or h 0) stays as it is, with no bytes.
