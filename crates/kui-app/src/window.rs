@@ -1019,10 +1019,11 @@ impl CoreWindow {
         self.probe = Some(probe);
     }
 
-    /// This window, sending its cursor to the host through `calls`, once
-    /// each time it changes: after a dispatch and after a hover re-test.
-    /// A runner passes its window's cell; without one the cursor stays
-    /// with the phases ([`Phases::take_cursor`]).
+    /// This window, sending its cursor and its IME mode (whether the focus
+    /// takes text) to the host through `calls`, once each time one
+    /// changes: after a dispatch and after a hover re-test. A runner passes
+    /// its window's cell; without one both stay with the phases
+    /// ([`Phases::take_cursor`], [`Phases::take_text_focus`]).
     #[must_use]
     pub fn with_host_calls(mut self, calls: Arc<HostCallCell>) -> Self {
         self.host_calls = Some(calls);

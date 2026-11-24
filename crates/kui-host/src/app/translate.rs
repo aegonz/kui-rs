@@ -134,7 +134,7 @@ use crate::input::{
 };
 
 /// The host events one winit event stands for, in order (module doc):
-/// none, one, or for a wheel event up to three.
+/// none, one, or for a wheel event or a noted key up to three.
 #[derive(Debug, Default)]
 pub struct Translated {
     events: [Option<HostEvent>; 3],

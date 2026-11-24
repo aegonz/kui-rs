@@ -823,6 +823,21 @@ mod tests {
         assert_eq!(layer.bounds().size, CGSize::new(300.0, 200.0));
     }
 
+    /// The window layer is on top while it is the view layer's last
+    /// sublayer: not with no sublayer or a plain one, and no more once a
+    /// layer goes over it.
+    #[test]
+    fn the_window_layer_is_on_top_until_a_layer_goes_over_it() {
+        let root = CALayer::new();
+        assert!(!window_layer_on_top(&root), "no sublayer");
+        root.addSublayer(&CALayer::new());
+        assert!(!window_layer_on_top(&root), "a plain layer");
+        let _layer = WindowLayer::new(&root, None);
+        assert!(window_layer_on_top(&root), "added last");
+        root.addSublayer(&CALayer::new());
+        assert!(!window_layer_on_top(&root), "a layer over it");
+    }
+
     /// Either layer can go first: the window layer stops observing a view
     /// layer that outlives it, and outlives one that does not.
     #[test]
