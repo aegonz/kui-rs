@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use kui_core::cells::Local;
 use kui_core::layout::{Constraints, Size, snap, text_px};
-use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind};
+use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind, SegmentSpec};
 use kui_core::phase::{
     Body, Config, MEASURE, MeasureCx, Memo, PaintCx, Phases, Rd, StateId, TextConfig, TextSize,
     lane,
@@ -17,6 +17,12 @@ use kui_core::phase::{
 use kui_core::slots::At;
 use kui_records::FrameDelta;
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextEngine, TextOverflow, TextStyle};
+
+/// A label's spec: it draws its text, so it declares a segment (Paint
+/// runs only on a node with one).
+fn label() -> MountSpec {
+    MountSpec::new(NodeKind::new(1)).segment(SegmentSpec::default())
+}
 
 fn library() -> Arc<FontLibrary> {
     static LIBRARY: OnceLock<Arc<FontLibrary>> = OnceLock::new();
@@ -173,9 +179,8 @@ impl Rig {
                     style: ids[style],
                     seen: Arc::clone(&seen),
                 };
-                let spec = MountSpec::new(NodeKind::new(1));
                 let node = lease
-                    .mount(Some(parent), At::End, spec, body)
+                    .mount(Some(parent), At::End, label(), body)
                     .expect("a mount");
                 Probe {
                     node,
@@ -459,7 +464,7 @@ fn gated(width: f32, skip: &Arc<AtomicU32>) -> (Rig, Arc<Mutex<Seen>>, NodeId) {
         seen: Arc::clone(&seen),
     };
     lease
-        .mount(Some(gate), At::End, spec(), body)
+        .mount(Some(gate), At::End, label(), body)
         .expect("a mount");
     (rig, seen, gate)
 }
@@ -643,7 +648,7 @@ fn an_unmeasured_label_has_no_text_width() {
         seen: Arc::clone(&seen),
     };
     lease
-        .mount(Some(hide), At::End, spec(), body)
+        .mount(Some(hide), At::End, label(), body)
         .expect("a mount");
     rig.frame();
     let seen = lock(&seen);
@@ -791,7 +796,7 @@ fn a_width_change_climbs_to_the_first_tight_ancestor() {
         seen: Arc::clone(&seen),
     };
     let label = lease
-        .mount(Some(parent), At::End, spec, body)
+        .mount(Some(parent), At::End, label(), body)
         .expect("a mount");
     rig.frame();
     let counts = |rig: &Rig| {
@@ -867,7 +872,7 @@ fn a_backdated_memo_runs_neither_measure_nor_paint() {
         seen: Arc::clone(&seen),
     };
     lease
-        .mount(Some(root), At::End, MountSpec::new(NodeKind::new(1)), body)
+        .mount(Some(root), At::End, label(), body)
         .expect("a mount");
     rig.frame();
     let counts = || {
@@ -934,7 +939,7 @@ fn an_unknown_style_measures_nothing() {
             seen: Arc::clone(seen),
         };
         lease
-            .mount(Some(root), At::End, MountSpec::new(NodeKind::new(1)), body)
+            .mount(Some(root), At::End, label(), body)
             .expect("a mount");
     }
     let unknowns = rig.engine().unknown_styles();
@@ -970,12 +975,7 @@ fn a_window_without_text_measures_nothing() {
         seen: Arc::clone(&seen),
     };
     lease
-        .mount(
-            Some(parent),
-            At::End,
-            MountSpec::new(NodeKind::new(1)),
-            body,
-        )
+        .mount(Some(parent), At::End, label(), body)
         .expect("a mount");
     phases.frame(false, &mut FrameDelta::new());
     assert_eq!(lock(&seen).size, Some(TextSize::NONE));

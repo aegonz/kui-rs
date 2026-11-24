@@ -332,7 +332,10 @@ pub trait Body: Any + Send + 'static {
             child = cx.next_sibling(at);
         }
     }
-    /// Paint: its records.
+    /// Paint: its records. It runs only on a node that declared a segment
+    /// ([`crate::node::MountSpec::segment`]): one with none draws nothing,
+    /// so its Paint never runs. Paint keeps no other effect a body relies
+    /// on: what it must know of its layout it learns in Measure or Place.
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {}
     /// Props: its property rows.
     fn props(&mut self, rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {}
@@ -699,14 +702,19 @@ fn walk_dry(table: &mut NodeTable, work: &mut Work, node: NodeId) {
 
 /// Set `lane`'s bit on `node` and list it, unless it is set, and make the
 /// lane definite (its check flag cleared); returns whether `node` is
-/// mounted. Always inline: a mark makes no call it did not make before
-/// the rule 2 walk.
+/// mounted. A Paint mark of a node that declared no segment sets nothing
+/// ([`paints_lane`]). Always inline: a mark makes no call it did not make
+/// before the rule 2 walk.
 #[allow(clippy::inline_always)]
 #[inline(always)]
 fn mark(table: &mut NodeTable, work: &mut Work, node: NodeId, lane: u8) -> bool {
-    let Some(depth) = table.node(node).map(|node| node.depth()) else {
+    let Some(node_ref) = table.node(node) else {
         return false;
     };
+    if !paints_lane(node_ref.flags(), lane) {
+        return true;
+    }
+    let depth = node_ref.depth();
     let bit = LaneBits::from_bits(1 << lane);
     let lanes = table.lanes_mut(node).expect("a mounted node");
     if lanes.contains(bit) {
@@ -730,15 +738,35 @@ const fn walks_no_further(_work: &Work) -> bool {
     false
 }
 
+/// Whether a node with `flags` runs `lane`: every lane but Paint, and
+/// Paint only on a node that declared a segment
+/// ([`NodeFlags::PAINTS`]). A node with no segment draws nothing, so its
+/// Paint has nothing to do, and Paint has no other effect: a mark of it is
+/// dropped, and the node never paints.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+const fn paints_lane(flags: NodeFlags, lane: u8) -> bool {
+    lane != PAINT || flags.contains(NodeFlags::PAINTS)
+}
+
 /// Make `node`'s `lane` check-dirty: set its bit, list it and set its
 /// check flag, unless the lane is listed already (definite or checked). On
 /// a node a dry run measured, a check-dirty Measure lane walks up as
 /// [`dirty`]'s does only once a memo it read changes (the upgrade walk's,
 /// [`Work::upgrade`]): a memo that stays equal changes no answer.
+///
+/// It comes only from a read edge, and a node with no segment never runs
+/// Paint, so it records no Paint edge: no filter ([`paints_lane`]) is
+/// needed here.
 fn check_mark(table: &mut NodeTable, work: &mut Work, node: NodeId, lane: u8) {
-    let Some(depth) = table.node(node).map(|node| node.depth()) else {
+    let Some(node_ref) = table.node(node) else {
         return;
     };
+    debug_assert!(
+        paints_lane(node_ref.flags(), lane),
+        "{node:?} has a Paint read edge but declared no segment"
+    );
+    let depth = node_ref.depth();
     let bit = LaneBits::from_bits(1 << lane);
     let lanes = table.lanes_mut(node).expect("a mounted node");
     if !lanes.contains(bit) {
@@ -2531,16 +2559,18 @@ fn paint_node(
     body: &mut dyn Body,
     scale: f32,
 ) {
-    if paint_call(tree, rd, queue, node, body, scale, false) {
-        tree.paint.finish(node);
-    } else {
-        tree.paint.undeclared(node);
-    }
+    debug_assert!(
+        tree.table
+            .node(node)
+            .is_some_and(|node| node.flags().contains(NodeFlags::PAINTS)),
+        "{node:?} is listed for Paint but declared no segment"
+    );
+    paint_call(tree, rd, queue, node, body, scale, false);
+    tree.paint.finish(node);
 }
 
 /// One Paint call of `node`'s `body`, recorded into the painter's
-/// scratch at the node's spot; `recheck`: a test's re-check. Returns
-/// whether the node declared a segment, which keeps its records.
+/// scratch at the node's spot; `recheck`: a test's re-check.
 #[inline(always)]
 fn paint_call(
     tree: &mut Tree,
@@ -2550,7 +2580,7 @@ fn paint_call(
     body: &mut dyn Body,
     scale: f32,
     recheck: bool,
-) -> bool {
+) {
     let Tree {
         table,
         rects,
@@ -2577,7 +2607,6 @@ fn paint_call(
             scale,
         },
     );
-    spot.paints
 }
 
 impl std::fmt::Debug for Phases {

@@ -173,8 +173,10 @@ impl Window {
         node
     }
 
+    /// Mount `probe` under the root with a segment: it runs every lane,
+    /// Paint included, and only a node with a segment is painted.
     fn probe(&mut self, probe: Probe) -> NodeId {
-        self.mount(MountSpec::new(NodeKind::new(1)), probe)
+        self.mount(painting(1), probe)
     }
 
     fn body(&mut self, node: NodeId) -> &Probe {
@@ -195,6 +197,11 @@ impl Window {
     fn edge_writes(&self) -> u64 {
         self.phases.visits().edge_writes()
     }
+}
+
+/// A node of `kind` with a segment: Paint runs only on such a node.
+fn painting(kind: u16) -> MountSpec {
+    MountSpec::new(NodeKind::new(kind)).segment(SegmentSpec::default())
 }
 
 fn config() -> Config {
@@ -397,7 +404,7 @@ fn each_demand_class_is_named_by_its_lowest_reader() {
     let st = w.st;
     let overlay = MountSpec {
         flags: NodeFlags::OVERLAY,
-        ..MountSpec::new(NodeKind::new(2))
+        ..painting(2)
     };
     w.probe(Probe::reading(st, BUILD, &[Src::C(0)]));
     w.probe(Probe::reading(st, PAINT, &[Src::C(1)]));
@@ -458,7 +465,7 @@ fn a_cleared_overlay_flag_is_kept_with_its_reads_class() {
     let st = w.st;
     let overlay = MountSpec {
         flags: NodeFlags::OVERLAY,
-        ..MountSpec::new(NodeKind::new(2))
+        ..painting(2)
     };
     let node = w.mount(overlay, Probe::reading(st, PAINT, &[Src::C(0)]));
     w.tx[0].store(1);
@@ -489,7 +496,7 @@ fn a_node_under_an_overlay_segment_reads_in_the_overlay_class() {
         .mount(
             Some(parent),
             At::End,
-            MountSpec::new(NodeKind::new(1)),
+            painting(1),
             Probe::reading(st, PAINT, &[Src::C(0)]),
         )
         .unwrap();
@@ -927,14 +934,14 @@ fn a_second_window_subscribes_reads_and_subscribes_again() {
     let held_a = a.phases.lease().insert_state(|_| Held { price });
     let held_b = b.phases.lease().insert_state(|_| Held { price: in_b });
     let reader_a = a.mount(
-        MountSpec::new(NodeKind::new(1)),
+        painting(1),
         Reader {
             st: held_a,
             seen: 0,
         },
     );
     let reader_b = b.mount(
-        MountSpec::new(NodeKind::new(1)),
+        painting(1),
         Reader {
             st: held_b,
             seen: 0,
@@ -953,7 +960,7 @@ fn a_second_window_subscribes_reads_and_subscribes_again() {
     let again = held.subscribe(b.phases.changes()).unwrap();
     let held_b = b.phases.lease().insert_state(|_| Held { price: again });
     let reader_b = b.mount(
-        MountSpec::new(NodeKind::new(1)),
+        painting(1),
         Reader {
             st: held_b,
             seen: 0,
@@ -1343,7 +1350,7 @@ fn the_planted_edge_bugs_fail_the_edge_check() {
 #[test]
 fn a_full_work_list_drops_only_stale_entries_and_keeps_its_order() {
     let mut table = NodeTable::with_capacity(64, 0);
-    let spec = MountSpec::new(NodeKind::new(1));
+    let spec = painting(1);
     let root = table.mount(None, At::End, spec).unwrap();
     let mut work = Work::default();
     let lanes = [BUILD, MEASURE, PLACE, PAINT, PROPS, SEMANTICS];
@@ -1398,7 +1405,7 @@ fn a_full_work_list_drops_only_stale_entries_and_keeps_its_order() {
 #[test]
 fn a_full_work_list_with_no_unmount_grows_without_a_drop() {
     let mut table = NodeTable::with_capacity(64, 0);
-    let spec = MountSpec::new(NodeKind::new(1));
+    let spec = painting(1);
     let root = table.mount(None, At::End, spec).unwrap();
     let mut work = Work::default();
     let mut nodes = Vec::new();

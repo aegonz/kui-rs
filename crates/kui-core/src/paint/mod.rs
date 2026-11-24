@@ -4,9 +4,9 @@
 //!
 //! - **Segments.** A node paints when it declares a segment at mount
 //!   ([`crate::node::MountSpec::segment`]); its segment id is its node id.
-//!   A segment that records nothing is removed. Paint on a node with no
-//!   segment is dropped: a debug build stops there, a release build counts
-//!   it ([`PaintStats::undeclared`]).
+//!   A segment that records nothing is removed. Only such a node is
+//!   painted: one with no segment draws nothing, so Paint has nothing to do
+//!   there and never runs on it (a Paint mark of it is dropped).
 //! - **The store** (`store`) is the only CPU copy of the records. Each
 //!   painting node owns one chunk, taken at mount from its reserve and
 //!   re-sized when it draws past it. A chunk holds kind runs in recording
@@ -127,9 +127,6 @@ pub struct PaintStats {
     /// does not own (a debug build stops there): their records were drawn
     /// with the node's other records.
     pub bad_groups: u64,
-    /// Paints that drew on a node with no segment; their records were
-    /// dropped.
-    pub undeclared: u64,
     /// Times the scratch grew past what it held.
     pub scratch_grows: u64,
     /// Store pages made.
@@ -328,9 +325,6 @@ pub(crate) struct Spot {
     pub(crate) base: [f32; 2],
     pub(crate) row: RowIndex,
     pub(crate) root: bool,
-    /// It declared a segment: its records are kept ([`Painter::finish`]),
-    /// or dropped ([`Painter::undeclared`]).
-    pub(crate) paints: bool,
 }
 
 /// The sum, in whole device pixels, of the offsets of `from` and its
@@ -585,9 +579,8 @@ impl Painter {
         }
     }
 
-    /// Where `id`'s records go. A node that declared no segment keeps no
-    /// records ([`Self::finish`] drops them), so it climbs nothing: its
-    /// base is its own origin.
+    /// Where `id`'s records go. Only a node that declared a segment is
+    /// painted, so `id` has one.
     pub(crate) fn spot(
         &self,
         id: NodeId,
@@ -597,7 +590,7 @@ impl Painter {
     ) -> Spot {
         let dir = self.entry(id).unwrap_or(&Dir::EMPTY);
         let root = dir.origin.is_some();
-        let base = if root || !dir.paints {
+        let base = if root {
             [0.0; 2]
         } else {
             let (sum, _) = climb(table, rects, scale, id);
@@ -607,20 +600,20 @@ impl Painter {
             base,
             row: dir.root_row,
             root,
-            paints: dir.paints,
         }
     }
 
     /// `id`'s Paint returned: cut its records off against the store, and
-    /// queue its segment when they differ. Records on a node with no
-    /// segment are dropped and counted.
+    /// queue its segment when they differ. Only a node that declared a
+    /// segment is painted; records of any other (a planted table's) are
+    /// dropped.
     pub(crate) fn finish(&mut self, id: NodeId) {
         let Some(&dir) = self.entry(id) else {
             self.scratch.clear();
             return;
         };
         if !dir.paints {
-            self.undeclared(id);
+            self.scratch.clear();
             return;
         }
         self.stats.paints += 1;
@@ -662,21 +655,6 @@ impl Painter {
         if !dir.queued {
             dir.queued = true;
             self.queue.push(id);
-        }
-    }
-
-    /// `id`, which declared no segment, returned from its Paint: its
-    /// records are dropped, and counted when there were any.
-    pub(crate) fn undeclared(&mut self, id: NodeId) {
-        let drew = !self.scratch.is_empty();
-        self.scratch.clear();
-        if drew {
-            self.stats.undeclared += 1;
-            debug_assert!(
-                false,
-                "{id:?} painted but declared no segment: mount it with \
-                 `MountSpec::segment`"
-            );
         }
     }
 
@@ -1006,7 +984,8 @@ impl Painter {
     }
 
     /// Whether the scratch holds what `id`'s chunk holds (nothing, for a
-    /// node with no segment); the scratch is cleared.
+    /// node with no segment, which the recheck skips); the scratch is
+    /// cleared.
     pub(crate) fn recheck(&mut self, id: NodeId) -> bool {
         let equal = match self.entry(id) {
             Some(dir) if dir.paints => {

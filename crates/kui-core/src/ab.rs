@@ -822,6 +822,14 @@ crate::state! {
     }
 }
 
+/// A sibling's spec: [`crate::phase::Kids::child`]'s plain node, with a
+/// segment. Its Paint reads its props, and Paint runs only on a node with
+/// a segment.
+const SIBLING: MountSpec = MountSpec::new(NodeKind::new(0)).segment(SegmentSpec {
+    overlay: false,
+    root: false,
+});
+
 /// [`ReconcileLoad`]'s root: its Build names one child a key, in order,
 /// bound to the key's props.
 struct SiblingList {
@@ -839,7 +847,7 @@ impl Body for SiblingList {
         let order = rd.local(&siblings.order);
         cx.children(|kids| {
             for &key in order {
-                kids.child(key, props[key as usize], || Sibling::new(st, key))
+                kids.child_with(key, SIBLING, props[key as usize], || Sibling::new(st, key))
                     .expect("the table holds every sibling");
             }
         });
@@ -865,7 +873,7 @@ impl Body for Sibling {
         if self.key == 0 {
             let st = self.st;
             cx.children(|kids| {
-                kids.child(0, 0_u64, || Sibling::new(st, u64::MAX))
+                kids.child_with(0, SIBLING, 0_u64, || Sibling::new(st, u64::MAX))
                     .expect("the table holds the grandchild");
             });
         }
@@ -1597,9 +1605,9 @@ mod tests {
     }
 
     /// A tick frame, warm, runs the hundred price labels' Measure and
-    /// Paint and nothing else, and shapes nothing: every price's shape is
-    /// cached, and each label keeps its size (tabular digits), so the
-    /// column does not run.
+    /// nothing else, and shapes nothing: every price's shape is cached, and
+    /// each label keeps its size (tabular digits), so the column does not
+    /// run. The labels declare no segment, so their Paint never runs.
     #[test]
     fn a_text_tick_frame_measures_and_paints_the_prices_alone() {
         let mut load = TextLoad::new(TextStep::Tick, fonts());
@@ -1615,7 +1623,8 @@ mod tests {
             let visits = load.phases().visits().since(before);
             assert_eq!(
                 (visits.lane(MEASURE), visits.lane(PLACE), visits.lane(PAINT)),
-                (prices, 0, prices),
+                // No Paint: the labels declare no segment (was `prices`).
+                (prices, 0, 0),
                 "frame {k}: {visits:?}"
             );
         }
@@ -1624,10 +1633,10 @@ mod tests {
     }
 
     /// A resize frame commits every label under the new width: the column
-    /// and every label run Measure, the one-line labels hit, each note is
-    /// shaped once at the new width, and the window's root (resized) and
-    /// every label run Paint, the one-line labels at an unchanged size (the
-    /// width latch). The note wraps at the widest width too.
+    /// and every label run Measure, the one-line labels hit, and each note
+    /// is shaped once at the new width. Only the window's root (resized)
+    /// runs Paint: it declares a segment, and the column and the labels do
+    /// not. The note wraps at the widest width too.
     #[test]
     fn a_text_resize_frame_shapes_each_note_at_the_new_width() {
         let mut load = TextLoad::new(TextStep::Resize, fonts());
@@ -1639,16 +1648,17 @@ mod tests {
             assert!(note > load.line(), "frame {k}: the note wraps");
             let visits = load.phases().visits().since(before);
             assert_eq!(visits.lane(MEASURE), 2 + LABELS as u64, "frame {k}");
-            // The jump to the widest width re-breaks the notes, so the
-            // column resizes and paints too.
-            let column = u64::from(k == 1_023);
-            assert_eq!(visits.lane(PAINT), 1 + column + LABELS as u64, "frame {k}");
+            // The root's Paint alone: the labels, and the column the jump
+            // to the widest width resizes, declare no segment (was
+            // `1 + column + LABELS`).
+            assert_eq!(visits.lane(PAINT), 1, "frame {k}");
             assert_eq!(load.shapes(), (shapes + notes, 0), "frame {k}");
         }
     }
 
     /// Over widths seen before, a resize frame runs the same Measures and
-    /// Paints and shapes nothing.
+    /// Paint (the root's: the labels declare no segment) and shapes
+    /// nothing.
     #[test]
     fn a_seen_resize_frame_shapes_nothing() {
         let mut load = TextLoad::new(TextStep::ResizeSeen, fonts());
@@ -1662,7 +1672,9 @@ mod tests {
             let visits = load.phases().visits().since(before);
             assert_eq!(
                 (visits.lane(MEASURE), visits.lane(PAINT)),
-                (2 + LABELS as u64, 1 + LABELS as u64),
+                // The root's Paint alone: the labels declare no segment
+                // (was `1 + LABELS`).
+                (2 + LABELS as u64, 1),
                 "frame {k}"
             );
         }
@@ -1681,8 +1693,8 @@ mod tests {
             load.frame(k);
         }
         let (shapes, evicted) = load.shapes();
-        // Each measured frame's Paints: the root and every label, and the
-        // column when a note's new lines resize it.
+        // Each measured frame's Paints: the root's alone (the column and
+        // the labels declare no segment).
         let mut paints = std::collections::BTreeMap::<u64, u32>::new();
         for k in 60..300 {
             let before = load.phases().visits();

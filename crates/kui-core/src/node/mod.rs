@@ -217,7 +217,8 @@ impl NodeFlags {
     /// mount ([`SegmentSpec::root`]).
     pub const ORIGIN: Self = Self(1 << 8);
     /// The node declared a segment at mount ([`MountSpec::segment`]): it
-    /// paints. Fixed at mount.
+    /// paints. Fixed at mount. Paint runs only on such a node: a Paint mark
+    /// of any other is dropped.
     pub const PAINTS: Self = Self(1 << 9);
     /// The flags fixed at mount: [`NodeTable::set_flags`] keeps them.
     pub const AT_MOUNT: Self = Self(Self::OVERLAY.0 | Self::ORIGIN.0 | Self::PAINTS.0);
