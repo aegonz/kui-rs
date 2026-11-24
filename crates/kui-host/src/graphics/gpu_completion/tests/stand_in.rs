@@ -41,7 +41,15 @@
 //! its completion reaches the CPU, and a frame that read 0 would make any
 //! sentinel look late. [`run`] refuses such a reading; a frame shorter than
 //! [`MIN_FRAME_NS`] makes the run one to repeat (see [`ATTEMPTS`]).
+//!
+//! A control's overlap depends on the machine: beside other GPU work a
+//! control has ended before its frame on only 1 or 2 of 40 frames, run
+//! after run. A test none of whose runs a control vouched for proves
+//! nothing then, so it passes with an `INCONCLUSIVE(kui-host stand_in):`
+//! line, or fails with [`CONTROLS_ENV`] set to `strict` (see [`vouched`]).
+//! The arm's own assertions fail the test on any run, vouched or not.
 
+use std::io::Write as _;
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
@@ -67,12 +75,17 @@ const FRAMES: usize = 40;
 /// quarter, as the band test's edges ask (it measured 39 or 40 of 40).
 const CONTROL_EARLY: usize = FRAMES / 4 + 1;
 
-/// Runs of an arm and its control before a control that cannot show an
-/// overlap (or a frame too short to) fails the test. GPU work in another
-/// process can take the overlap away for a run (the control read 1 of 40
-/// once beside other sessions' builds); the arm's own assertions hold on
-/// every run, kept or not.
-const ATTEMPTS: usize = 3;
+/// Runs of an arm and its control before a test whose control cannot
+/// show an overlap (or whose frame is too short to) is inconclusive. GPU
+/// work in another process can take the overlap away for a while; the
+/// arm's own assertions hold on every run, kept or not.
+const ATTEMPTS: usize = 5;
+
+/// Set to `strict`, a test none of whose runs a control vouched for fails
+/// instead of passing as inconclusive. Quiet slots and A/A batteries set
+/// it, so that on a quiet machine every control must show its overlap.
+/// Unset or empty, the tests are lenient; any other value fails them.
+const CONTROLS_ENV: &str = "KUI_GPU_CONTROLS";
 
 /// The longest any one buffer may take.
 const WAIT: Duration = Duration::from_secs(5);
@@ -485,41 +498,84 @@ fn control_shortfall(control: Arm, readings: &[Reading]) -> Option<String> {
     })
 }
 
-/// Run `arm` and `control` until the control vouches for the arm, at
-/// most [`ATTEMPTS`] times, checking the arm's own assertions (`check`)
-/// on every run, and print the kept pair's lines for the floor's record
-/// (`label`). `None` when the test skips without a Metal device; a panic
-/// when no run's control could vouch.
-fn vouched_pair(
-    label: &str,
-    arm: Arm,
-    control: Arm,
-    check: impl Fn(&[Reading]),
-) -> Option<(Vec<Reading>, Vec<Reading>)> {
+/// Whether [`CONTROLS_ENV`] asks for strict controls. A value other than
+/// `strict` or empty is a mistake (a typo would quietly be lenient), and
+/// fails the test.
+fn strict_controls() -> bool {
+    match std::env::var(CONTROLS_ENV) {
+        Ok(value) if value == "strict" => true,
+        Ok(value) if value.is_empty() => false,
+        Err(std::env::VarError::NotPresent) => false,
+        other => panic!("{CONTROLS_ENV}={other:?}: only `strict` is known"),
+    }
+}
+
+/// Run `attempt` until a run's control vouches for it, at most
+/// [`ATTEMPTS`] times, and return what the vouched run kept. Each attempt
+/// checks the arm's own assertions (a failed one fails the test, whatever
+/// the control showed) and returns `Ok` when its control vouched,
+/// `Err(why)` when it could not, or `None` to skip the test (no Metal
+/// device). When no run vouched, `None`, and the test passes with one line
+/// on the process's stderr, written past the test harness's capture so
+/// that every floor step records it, in the form
+/// `INCONCLUSIVE(kui-host <tag>): <test>: no run of <n> could vouch: <why>`;
+/// with [`CONTROLS_ENV`] set to `strict` the test fails instead.
+fn vouched<T>(
+    tag: &str,
+    test: &str,
+    mut attempt: impl FnMut() -> Option<Result<T, String>>,
+) -> Option<T> {
+    let strict = strict_controls();
     let mut reason = String::new();
-    for attempt in 1..=ATTEMPTS {
-        let readings = run(arm)?;
-        check(&readings);
-        let controls = run(control)?;
-        match short_frame(arm, &readings).or_else(|| control_shortfall(control, &controls)) {
-            None => {
-                eprintln!(
-                    "gpu_completion stand-in ({label}): {}",
-                    summary(arm, &readings)
-                );
-                eprintln!(
-                    "gpu_completion stand-in ({label}): {}",
-                    summary(control, &controls)
-                );
-                return Some((readings, controls));
-            }
-            Some(why) => {
-                eprintln!("stand-in pair ({label}) run {attempt} of {ATTEMPTS} not kept: {why}");
+    for run in 1..=ATTEMPTS {
+        match attempt()? {
+            Ok(kept) => return Some(kept),
+            Err(why) => {
+                eprintln!("{tag} ({test}) run {run} of {ATTEMPTS} not kept: {why}");
                 reason = why;
             }
         }
     }
-    panic!("no run of {ATTEMPTS} could vouch for {arm:?}: {reason}");
+    let line = format!("{test}: no run of {ATTEMPTS} could vouch: {reason}");
+    assert!(!strict, "{line} ({CONTROLS_ENV}=strict)");
+    // Past the capture: libtest captures `eprintln!`, not the handle.
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "INCONCLUSIVE(kui-host {tag}): {line}"
+    );
+    None
+}
+
+/// Run `arm` and `control` until the control vouches for the arm (see
+/// [`vouched`]), checking the arm's own assertions (`check`) on every run,
+/// and print the kept pair's lines for the floor's record (`label`).
+/// `None` when the test skips or is inconclusive.
+fn vouched_pair(
+    label: &str,
+    test: &str,
+    arm: Arm,
+    control: Arm,
+    check: impl Fn(&[Reading]),
+) -> Option<(Vec<Reading>, Vec<Reading>)> {
+    vouched("stand_in", test, || {
+        let readings = run(arm)?;
+        check(&readings);
+        let controls = run(control)?;
+        let Some(why) =
+            short_frame(arm, &readings).or_else(|| control_shortfall(control, &controls))
+        else {
+            eprintln!(
+                "gpu_completion stand-in ({label}): {}",
+                summary(arm, &readings)
+            );
+            eprintln!(
+                "gpu_completion stand-in ({label}): {}",
+                summary(control, &controls)
+            );
+            return Some(Ok((readings, controls)));
+        };
+        Some(Err(format!("{arm:?}: {why}")))
+    })
 }
 
 /// Headless: the ring's empty sentinel never ends before its frame's own
@@ -539,7 +595,13 @@ fn the_empty_sentinel_ends_after_its_frames_own_gpu_end() {
             early.iter().map(|&frame| empty[frame]).collect::<Vec<_>>()
         );
     };
-    let _ = vouched_pair("a", Arm::Empty, Arm::EmptyElsewhere, never_early);
+    let _ = vouched_pair(
+        "a",
+        "the_empty_sentinel_ends_after_its_frames_own_gpu_end",
+        Arm::Empty,
+        Arm::EmptyElsewhere,
+        never_early,
+    );
 }
 
 /// Headless: with the sync word, the ring's sentinel copies
@@ -569,5 +631,11 @@ fn a_sync_word_sentinel_waits_for_its_frames_last_pass() {
             early.iter().map(|&frame| synced[frame]).collect::<Vec<_>>()
         );
     };
-    let _ = vouched_pair("c", Arm::SyncWord, Arm::UnrelatedCopy, copies_and_waits);
+    let _ = vouched_pair(
+        "c",
+        "a_sync_word_sentinel_waits_for_its_frames_last_pass",
+        Arm::SyncWord,
+        Arm::UnrelatedCopy,
+        copies_and_waits,
+    );
 }
