@@ -22,21 +22,21 @@
   },
   "benches": {
     "render/composite_only/metal/own": {
-      "wall_ns_median": 304307,
+      "wall_ns_median": 94885,
       "alloc": {
         "measured": {
           "iters": 64,
           "allocs": 0,
-          "deallocs": 64,
+          "deallocs": 0,
           "alloc_bytes": 0,
-          "dealloc_bytes": 2048
+          "dealloc_bytes": 0
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "d5279a0a9aa6b7f12fcff2dae3509fd3e413fc32",
-          "git_dirty": true,
+          "git_sha": "c6f664c93acd4025f77e66b12916b8607b8c2ae3",
+          "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
           "target_triple": "aarch64-apple-darwin",
@@ -47,9 +47,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "v2-g-f320-seed-2026-11-23"
+            "measured": "v2-g-f333-seed-2026-11-24"
           },
-          "captured_at_unix_s": 1795484906,
+          "captured_at_unix_s": 1795506200,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -57,21 +57,21 @@
       }
     },
     "render/composite_only/metal/wgpu": {
-      "wall_ns_median": 281550,
+      "wall_ns_median": 86344,
       "alloc": {
         "measured": {
           "iters": 64,
           "allocs": 2624,
-          "deallocs": 2560,
+          "deallocs": 2624,
           "alloc_bytes": 520064,
-          "dealloc_bytes": 518016
+          "dealloc_bytes": 520064
         }
       },
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "d5279a0a9aa6b7f12fcff2dae3509fd3e413fc32",
-          "git_dirty": true,
+          "git_sha": "c6f664c93acd4025f77e66b12916b8607b8c2ae3",
+          "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
           "target_triple": "aarch64-apple-darwin",
@@ -82,9 +82,9 @@
           "logical_cores": 12,
           "build_profile": "bench",
           "calibration_id": {
-            "measured": "v2-g-f320-seed-2026-11-23"
+            "measured": "v2-g-f333-seed-2026-11-24"
           },
-          "captured_at_unix_s": 1795484906,
+          "captured_at_unix_s": 1795506200,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
