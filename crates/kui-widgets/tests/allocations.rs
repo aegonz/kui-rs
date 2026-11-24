@@ -12,6 +12,7 @@
 //!
 //! A warm theme switch allocates nothing either: each axis's switch and
 //! back, and a scope's own feel and back, with the frame after each.
+//! Nor do the timing check's `widgets/` frames.
 
 mod common;
 
@@ -22,6 +23,7 @@ use kui_core::phase::{BUILD, Body, Config, MeasureCx, PAINT, Phases, Rd, StateId
 use kui_core::visits::Visits;
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta};
+use kui_widgets::ab::{BuilderLoad, KEYS, ThemeLoad, ThemeStep};
 use kui_widgets::feel::Recipe;
 use kui_widgets::theme::Srgb;
 use kui_widgets::{
@@ -263,4 +265,46 @@ fn a_warm_theme_switch_allocates_nothing() {
         "the window's feel and back (five loose keys and the scope's, each way), the scope's \
          own (its key, each way)"
     );
+}
+
+/// The timing check's `widgets/` frames (`kui_widgets::ab`) allocate
+/// nothing once warm: each switch frame, and the builder's equal re-run of
+/// 10,000 leaves. Each frame asserts its own visit counts, segment writes
+/// and palette range (the rows' positive controls), so a frame that did
+/// less would stop here too.
+#[test]
+fn the_widgets_rows_allocate_nothing() {
+    for step in [ThemeStep::Feel, ThemeStep::Override, ThemeStep::Scheme] {
+        let mut load = ThemeLoad::new(step);
+        for _ in 0..8 {
+            load.frame();
+        }
+        let (allocs, folded) = allocations(|| (0..8).map(|_| load.frame()).sum::<u64>());
+        assert_eq!(allocs, 0, "{step:?}");
+        assert!(folded > 0 || step == ThemeStep::Scheme, "{step:?} visited");
+    }
+    let mut load = BuilderLoad::new();
+    for _ in 0..8 {
+        load.frame();
+    }
+    let (allocs, folded) = allocations(|| (0..8).map(|_| load.frame()).sum::<u64>());
+    assert_eq!(allocs, 0, "the builder's equal re-run");
+    assert!(folded > 0);
+}
+
+/// The feel switch's render scene records into the renderer's delta what
+/// the board's own frames do: every key, in segment writes.
+#[test]
+fn a_switch_recorded_for_a_renderer_writes_every_key() {
+    let mut load = ThemeLoad::with_viewport(ThemeStep::Feel, 3024, 1964, 2.0);
+    let mut full = FrameDelta::new();
+    load.replay(&mut full);
+    assert!(full.segments().len() >= KEYS, "the replay holds every key");
+    let mut delta = FrameDelta::new();
+    for _ in 0..4 {
+        // A delta not reset keeps one write per segment: each frame's own.
+        delta.reset();
+        load.frame_into(&mut delta);
+        assert_eq!(delta.segments().len(), KEYS);
+    }
 }

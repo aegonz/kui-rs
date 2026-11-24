@@ -1,7 +1,8 @@
 //! The timing-check workloads (`kui-render-bench ab`): the renderer's on
 //! this machine's GPU, in process and through the binary the gate script
 //! runs (never skipped: the gate needs the adapter), and the host's window
-//! loop on the stub core, through the binary.
+//! loop on the stub core and the theme's and builder's frames, through the
+//! binary.
 
 use std::process::Command;
 use std::sync::Mutex;
@@ -68,6 +69,7 @@ fn a_render_run_reports_what_the_names_list() {
             "render/glyphs_tick",
             "render/glyphs_turned_tick",
             "render/mixed_quads_glyphs_tick",
+            "render/feel_switch_1k",
             "render/empty_full",
             "render/rows_1k_scroll_1",
             "render/rows_1k_scroll_subpx",
@@ -102,11 +104,13 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          core/reconcile_10k_equal\ncore/reconcile_10k_one\ncore/reconcile_10k_move\n\
          core/reconcile_10k_move_down\n\
          core/paint_tick\ncore/paint_equal\ncore/paint_full\n\
+         widgets/feel_switch_1k\nwidgets/feel_override_1k\nwidgets/scheme_switch_1k\n\
+         widgets/reconcile_10k_equal\n\
          render/rrect_tick\nrender/lines_tick\nrender/quads_145k_churn\nrender/list_2k_scroll\n\
          render/list_2k_resize\nrender/list_2k_move\nrender/list_2k_reshape\n\
          render/list_flush_2k_resize\nrender/rrect_damaged_tick\nrender/lines_damaged_tick\n\
          render/list_2k_damaged_row\nrender/glyphs_tick\nrender/glyphs_turned_tick\n\
-         render/mixed_quads_glyphs_tick\n\
+         render/mixed_quads_glyphs_tick\nrender/feel_switch_1k\n\
          render/empty_full\n\
          render/rows_1k_scroll_1\nrender/rows_1k_scroll_subpx\nrender/rows_1k_pan_pane\n\
          render/rows_1k_whole\nrender/rows_4k_scroll_1\nrender/rows_4k_scroll_subpx\n\
@@ -177,6 +181,46 @@ fn the_hit_workloads_allocate_nothing_once_warm() {
         assert!(!run.advisory && run.thread_instructions > 0, "{run:?}");
         assert_eq!((run.allocs, run.alloc_bytes), (0, 0), "{run:?}");
         // Only a render run reads a span (F-192 Part C).
+        assert_eq!(
+            (run.span_process_instructions, run.span_thread_instructions),
+            (0, 0),
+            "{run:?}"
+        );
+    }
+}
+
+/// The theme's and the builder's workloads, measured through the binary as
+/// the gate does: warm, a feel or scheme switch and its frame, and the
+/// builder's re-run over 10,000 equal leaves, allocate nothing. Each frame
+/// asserts its own visits, so a run that completes did each frame's work.
+#[test]
+fn the_widgets_workloads_allocate_nothing_once_warm() {
+    let exe = env!("CARGO_BIN_EXE_kui-render-bench");
+    let output = Command::new(exe)
+        .args(["ab", "run", "--workload", "widgets/"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let runs: Vec<WorkloadRun> = serde_json::from_slice(&output.stdout).unwrap();
+    let measured: Vec<&str> = runs.iter().map(|run| run.workload.as_str()).collect();
+    assert_eq!(
+        measured,
+        [
+            "widgets/feel_switch_1k",
+            "widgets/feel_override_1k",
+            "widgets/scheme_switch_1k",
+            "widgets/reconcile_10k_equal"
+        ]
+    );
+    for run in &runs {
+        assert_eq!((run.frames, run.published), (2_400, 2_400), "{run:?}");
+        assert!(!run.advisory && run.thread_instructions > 0, "{run:?}");
+        assert_eq!((run.allocs, run.alloc_bytes), (0, 0), "{run:?}");
+        // Only a render run reads a span.
         assert_eq!(
             (run.span_process_instructions, run.span_thread_instructions),
             (0, 0),

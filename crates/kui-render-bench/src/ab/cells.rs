@@ -311,8 +311,9 @@ fn hits(name: &str, advisory: bool) -> WorkloadRun {
     })
 }
 
-/// Warm up, then count [`FRAMES`] frames over one interval.
-fn measure(name: &str, advisory: bool, frame: impl FnMut(u64)) -> WorkloadRun {
+/// Warm up, then count [`FRAMES`] frames over one interval (the
+/// `widgets/` workloads' too).
+pub(super) fn measure(name: &str, advisory: bool, frame: impl FnMut(u64)) -> WorkloadRun {
     measure_for(name, advisory, WARMUP, FRAMES, frame)
 }
 
