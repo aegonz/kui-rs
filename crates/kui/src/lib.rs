@@ -104,7 +104,7 @@
 //!     }
 //! }
 //!
-//! let root = Root(Screen { rows: vec![1, 2] });
+//! let root = Root::new(Screen { rows: vec![1, 2] });
 //! let _ = kui::core::phase::Phases::new(Config::default(), || {}, root);
 //! ```
 //!
@@ -144,7 +144,7 @@
 //!     }
 //! }
 //!
-//! let _ = kui::core::phase::Phases::new(Config::default(), || {}, Root(Dots));
+//! let _ = kui::core::phase::Phases::new(Config::default(), || {}, Root::new(Dots));
 //! ```
 //!
 //! A body with every hook, from `kui::body` alone:
@@ -227,6 +227,8 @@ pub mod prelude {
     // through (kui-core's, as `kui::body` names them).
     pub use kui_core::phase::{Rd, lane};
     pub use kui_widgets::{Component, Root, Ui};
+    // The theme a window installs and the key button (kui-widgets).
+    pub use kui_widgets::{Button, Feel, Finish, Palette, Scheme, Theme};
     // The containers a view lays its nodes out in, how they align and fit
     // their children, and a child's place in its parent's layout
     // (kui-core).
@@ -259,6 +261,7 @@ pub mod body {
     // Its node: the mount, and where among its siblings it goes.
     pub use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeId, NodeKind, RecordReserve};
     pub use kui_core::slots::At;
-    // A node a view names with a body of its own (kui-widgets).
-    pub use kui_widgets::Widget;
+    // A node a view names with a body of its own, and how its body and
+    // handlers read the props it was named with (kui-widgets).
+    pub use kui_widgets::{Themed, Widget, WidgetInput, WidgetProps};
 }

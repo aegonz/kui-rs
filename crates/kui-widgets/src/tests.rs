@@ -15,7 +15,7 @@ use kui_core::phase::{
 use kui_core::visits::Visits;
 use kui_records::{DeltaCapacity, FrameDelta};
 
-use crate::{Component, Container, Root, Ui, Widget};
+use crate::{Component, Container, Root, Ui, Widget, WidgetProps};
 
 kui_core::state! {
     /// What the test screens show.
@@ -124,7 +124,7 @@ impl Body for LeafBody {
     }
 
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, _cx: &mut PaintCx<'_>) {
-        rd.props::<Leaf>();
+        rd.widget::<Leaf>();
     }
 }
 
@@ -456,7 +456,7 @@ impl Window {
             rows: 64,
             ..Config::default()
         };
-        let screen = Root(Screen { st: None, shape });
+        let screen = Root::new(Screen { st: None, shape });
         let mut phases = Phases::new(config, || {}, screen);
         phases.set_viewport(400, 400, 1.0);
         let mut lease = phases.lease();
@@ -471,7 +471,11 @@ impl Window {
             inner: cx.local(0),
         });
         let root = lease.root();
-        lease.body_mut::<Root<Screen>>(root).expect("the root").0.st = Some(st);
+        lease
+            .body_mut::<Root<Screen>>(root)
+            .expect("the root")
+            .component
+            .st = Some(st);
         let mut window = Self {
             phases,
             delta: FrameDelta::with_capacity(DELTA),

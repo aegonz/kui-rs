@@ -10,6 +10,7 @@ use kui_core::phase::{Body, Kids, Named};
 
 use crate::container::{Container, Laid};
 use crate::key;
+use crate::look::{Look, Themed};
 use crate::widget::Widget;
 
 /// The builder a view names its nodes with.
@@ -32,8 +33,14 @@ use crate::widget::Widget;
 /// [`Self::scope`] when it is called more than once under one parent. It
 /// is not `#[track_caller]`: that would give each of its calls its
 /// caller's site, the same one.
+///
+/// **The look.** A builder carries a [`Look`], and every widget or
+/// component it names is bound to it with its props ([`Themed`]): a
+/// container's builder passes its own on, and a component's Build starts
+/// from the look it was named under.
 pub struct Ui<'k> {
     kids: Kids<'k>,
+    look: Look,
     seed: u64,
     /// The key last named and its call site, for the key-stability test
     /// (`last_key`, `last_site`): two words written for each node named.
@@ -49,13 +56,16 @@ pub struct Ui<'k> {
               (key.rs); the node's binding stays out of line"
 )]
 impl<'k> Ui<'k> {
-    /// A builder over the reconcile `kids`: a body's Build makes one over
-    /// [`kui_core::phase::BuildCx::kids`] to name its children as a view.
-    /// It ends when it is dropped, unmounting the children it did not name.
+    /// A builder over the reconcile `kids` that names its widgets with
+    /// `look`: a body's Build makes one over
+    /// [`kui_core::phase::BuildCx::kids`] to name its children as a view
+    /// ([`Look::BARE`] for a view with no themed widget). It ends when it
+    /// is dropped, unmounting the children it did not name.
     #[inline]
-    pub fn new(kids: Kids<'k>) -> Self {
+    pub fn new(kids: Kids<'k>, look: Look) -> Self {
         Self {
             kids,
+            look,
             seed: 0,
             last: (0, None),
             #[cfg(debug_assertions)]
@@ -206,6 +216,12 @@ impl<'k> Ui<'k> {
         self.seed
     }
 
+    /// The look the widgets it names are bound to.
+    #[inline]
+    pub const fn look(&self) -> Look {
+        self.look
+    }
+
     #[inline]
     const fn next(&mut self) -> Next<'_, 'k> {
         self.data(ParentData::NONE)
@@ -351,7 +367,8 @@ impl Next<'_, '_> {
         self
     }
 
-    /// [`Ui::add`].
+    /// [`Ui::add`]: the widget is bound with the builder's look
+    /// ([`Themed`]).
     #[inline(always)]
     #[track_caller]
     #[expect(
@@ -362,7 +379,9 @@ impl Next<'_, '_> {
         let at = Location::caller();
         let key = self.key_at(at);
         let spec = widget.spec();
-        self.ui.bind(key, at, spec, widget, W::make, self.data)
+        let look = self.ui.look;
+        self.ui
+            .bind(key, at, spec, Themed { widget, look }, W::make, self.data)
     }
 
     /// [`Ui::container`].
@@ -378,7 +397,7 @@ impl Next<'_, '_> {
         let spec = MountSpec::new(NodeKind::new(0));
         let ui = self.ui;
         let node = ui.bind(key, at, spec, container, Laid::<C>::new, self.data)?;
-        let mut nested = Ui::new(ui.kids.nest(node));
+        let mut nested = Ui::new(ui.kids.nest(node), ui.look);
         children(&mut nested);
         Some(node)
     }

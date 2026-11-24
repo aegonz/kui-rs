@@ -111,7 +111,7 @@ fn a_warm_build_allocates_nothing() {
         rows: 64,
         ..Config::default()
     };
-    let mut phases = Phases::new(config, || {}, Root(Screen(None)));
+    let mut phases = Phases::new(config, || {}, Root::new(Screen(None)));
     phases.set_viewport(800, 800, 2.0);
     let mut lease = phases.lease();
     let st = lease.insert_state(|cx| Model {
@@ -119,7 +119,11 @@ fn a_warm_build_allocates_nothing() {
         ids: cx.local((0..64).map(|id| id * 10).collect()),
     });
     let root = lease.root();
-    lease.body_mut::<Root<Screen>>(root).expect("the root").0.0 = Some(st);
+    lease
+        .body_mut::<Root<Screen>>(root)
+        .expect("the root")
+        .component
+        .0 = Some(st);
     let mut delta = FrameDelta::with_capacity(DELTA);
     let mut frame = |phases: &mut Phases| -> (u64, Visits) {
         let before = phases.visits();

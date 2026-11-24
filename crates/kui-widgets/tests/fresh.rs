@@ -26,7 +26,7 @@ use kui_core::layout::{EdgeInsets, Flex, Padding, ParentData, Size};
 use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, RecordReserve, ReserveTotals};
 use kui_core::phase::{Body, Config, MeasureCx, Phases, Rd, StateId, lane};
 use kui_records::{DeltaCapacity, FrameDelta};
-use kui_widgets::{Component, Container, Next, Root, Ui, Widget};
+use kui_widgets::{Component, Container, Next, Root, Ui, Widget, WidgetProps};
 
 /// splitmix64: the run's draws.
 struct Rng(u64);
@@ -104,7 +104,7 @@ struct LeafBody;
 
 impl Body for LeafBody {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
-        let width = f32::from(rd.props::<Leaf>().width);
+        let width = f32::from(rd.widget::<Leaf>().width);
         cx.constraints().constrain(Size::new(width, 10.0))
     }
 }
@@ -235,14 +235,18 @@ impl Window {
             rows: 64,
             ..Config::default()
         };
-        let mut phases = Phases::new(config, || {}, Root(Screen(None)));
+        let mut phases = Phases::new(config, || {}, Root::new(Screen(None)));
         phases.set_viewport(1200, 1200, 2.0);
         let mut lease = phases.lease();
         let st = lease.insert_state(|cx| Model {
             spec: cx.local(spec),
         });
         let root = lease.root();
-        lease.body_mut::<Root<Screen>>(root).expect("the root").0.0 = Some(st);
+        lease
+            .body_mut::<Root<Screen>>(root)
+            .expect("the root")
+            .component
+            .0 = Some(st);
         let mut window = Self {
             phases,
             delta: FrameDelta::with_capacity(DELTA),

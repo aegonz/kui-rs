@@ -3,17 +3,20 @@
 use std::marker::PhantomData;
 
 use kui_core::layout::Size;
-use kui_core::node::{MountSpec, NodeKind};
-use kui_core::phase::{Body, BuildCx, MeasureCx, Rd, lane};
+use kui_core::node::{LaneBits, MountSpec, NodeKind};
+use kui_core::phase::{BUILD, Body, BuildCx, Lease, MeasureCx, Rd, lane};
 
 use crate::Ui;
+use crate::look::{Look, WidgetProps};
 
 /// A node the builder names, with this value its props.
 ///
-/// Its body is made once, at mount, and reads them through
-/// [`Rd::props`] (and its handler through `EventCx::props`). Equal props
-/// keep the node and run nothing at it; unequal ones re-run the lanes
-/// whose last run read them.
+/// The builder binds it with its look, as a [`crate::Themed`]: its body
+/// is made once, at mount, and reads it through
+/// [`crate::WidgetProps::widget`] (its handler and cursor query through
+/// [`crate::WidgetInput::widget`]). Equal props (and look) keep the node
+/// and run nothing at it; unequal ones re-run the lanes whose last run
+/// read them.
 ///
 /// A widget's props hold only `Copy` values and shared payloads
 /// (`ByPtr`), so a compare is cheap; its body holds only transient
@@ -104,8 +107,10 @@ pub struct View<C>(PhantomData<fn() -> C>);
 
 impl<C: Component> Body for View<C> {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
-        let component = rd.props::<C>();
-        component.view(rd, &mut Ui::new(cx.kids()));
+        let component = rd.widget::<C>();
+        component
+            .widget
+            .view(rd, &mut Ui::new(cx.kids(), component.look));
     }
 
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
@@ -127,13 +132,49 @@ impl<C: Component> Body for View<C> {
 /// A window's root that shows `C`.
 ///
 /// The root is not named by a reconcile, so it holds its component, whose
-/// view its Build runs. What changes it is a cell its view reads. Its
+/// view its Build runs, and the look its view starts from. What changes
+/// it is a cell its view reads, or a new look ([`Self::set_look`]). Its
 /// children are laid out loose in the window (the default rule), so a top
 /// node may be smaller than it.
-pub struct Root<C>(pub C);
+pub struct Root<C> {
+    /// The component it shows.
+    pub component: C,
+    look: Look,
+}
+
+impl<C: Component> Root<C> {
+    /// A root that shows `component`, with no theme yet
+    /// ([`Look::BARE`]).
+    pub const fn new(component: C) -> Self {
+        Self {
+            component,
+            look: Look::BARE,
+        }
+    }
+
+    /// The look its view starts from.
+    pub const fn look(&self) -> Look {
+        self.look
+    }
+
+    /// Give the window's root, a `Root<C>`, the look `look` (from
+    /// [`crate::Theme::install`]): its view is built again next frame.
+    /// Returns whether the root is a `Root<C>`.
+    pub fn set_look(lease: &mut Lease<'_>, look: Look) -> bool {
+        let root = lease.root();
+        let Some(body) = lease.body_mut::<Self>(root) else {
+            return false;
+        };
+        if body.look != look {
+            body.look = look;
+            lease.dirty(root, LaneBits::from_bits(1 << BUILD));
+        }
+        true
+    }
+}
 
 impl<C: Component> Body for Root<C> {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
-        self.0.view(rd, &mut Ui::new(cx.kids()));
+        self.component.view(rd, &mut Ui::new(cx.kids(), self.look));
     }
 }

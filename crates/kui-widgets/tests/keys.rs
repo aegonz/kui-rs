@@ -24,7 +24,7 @@ use kui_core::layout::{Flex, Size};
 use kui_core::node::{LaneBits, NodeId};
 use kui_core::phase::{BUILD, Body, BuildCx, Config, MeasureCx, Phases, Rd, lane};
 use kui_records::{DeltaCapacity, FrameDelta};
-use kui_widgets::{Ui, Widget, key_at};
+use kui_widgets::{Look, Ui, Widget, key_at};
 
 /// A leaf, 10 points square.
 #[derive(PartialEq)]
@@ -156,7 +156,7 @@ impl Body for Probes {
         } = self;
         seen.clear();
         nodes.clear();
-        let mut ui = Ui::new(cx.kids());
+        let mut ui = Ui::new(cx.kids(), Look::BARE);
         let column = Flex::column();
         let mut node = |node: Option<NodeId>| nodes.push(node.expect("a mount"));
         node(ui.key(0).column(column, |ui| seen.push(one::inlined(ui))));

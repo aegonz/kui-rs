@@ -1,0 +1,341 @@
+//! The key button, and the interaction rules every control shares.
+
+use std::marker::PhantomData;
+
+use kui_core::input::{Button as PointerButton, CursorIcon, Event, Handled, Key, NamedKey, Point};
+use kui_core::layout::Size;
+use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind, RecordReserve, SegmentSpec};
+use kui_core::phase::{
+    Action, Body, CursorCx, EventCx, Lease, MeasureCx, PAINT, PaintCx, Rd, lane,
+};
+use kui_records::KindId;
+
+use crate::feel::{Finish, Part, State, paint_part};
+use crate::look::{WidgetInput, WidgetProps};
+use crate::widget::Widget;
+
+/// What a control does when it is activated: an [`Action`] (with no
+/// argument), or nothing (`()`). Data, so the props still compare.
+pub trait Click: Copy + PartialEq + Send + 'static {
+    /// Run it, through the window's lease, in the input's frame.
+    fn click(&self, lease: &mut Lease<'_>);
+}
+
+impl Click for () {
+    fn click(&self, _lease: &mut Lease<'_>) {}
+}
+
+impl<S: 'static, M: Copy + PartialEq + Send + 'static> Click for Action<S, M> {
+    fn click(&self, lease: &mut Lease<'_>) {
+        lease.fire(self, ());
+    }
+}
+
+/// What [`Interaction::event`] made of an event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[must_use = "a changed look must mark Paint, and an activation must fire"]
+pub struct Response {
+    /// The look changed: the node's Paint must run.
+    pub changed: bool,
+    /// The control was activated: its action fires.
+    pub activate: bool,
+    /// The pointer must be captured (a press began).
+    pub capture: bool,
+    /// The event was the control's.
+    pub handled: Handled,
+}
+
+/// A control's transient interaction state, and the rules each control
+/// would otherwise get wrong (w-design §4):
+///
+/// - a pointer down clears focus-visible, even on the node already
+///   focused (the core does not refocus it);
+/// - a primary down captures the pointer and presses; an up inside while
+///   pressed activates; a move outside (drag-out) and `Cancel` release
+///   the press without activating;
+/// - Enter activates on its down (not on a repeat), Space presses on its
+///   down and activates on its up;
+/// - a disabled control is never pressed, never hovered as it draws, and
+///   never activates: every event it takes while disabled clears the
+///   press, so a press that began enabled cannot fire after a disable;
+/// - the focus ring follows `FocusGained`'s `visible` (the core's
+///   `:focus-visible` advice), never the cause.
+///
+/// It reads no scale and no clock: positions are in the node's points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Interaction {
+    over: bool,
+    pressed: bool,
+    space: bool,
+    focused: bool,
+    ring: bool,
+}
+
+impl Interaction {
+    /// The state a recipe draws for it, `enabled` from the props.
+    pub const fn state(&self, enabled: bool) -> State {
+        if !enabled {
+            State::Disabled
+        } else if self.pressed || self.space {
+            State::Pressed
+        } else if self.over {
+            State::Hover
+        } else {
+            State::Idle
+        }
+    }
+
+    /// Whether the focus ring shows: focused by the keyboard, and enabled.
+    pub const fn ring(&self, enabled: bool) -> bool {
+        enabled && self.focused && self.ring
+    }
+
+    /// Take `event` for a control of `size`, `enabled` from its props.
+    pub fn event(&mut self, event: &Event<'_>, enabled: bool, size: Size) -> Response {
+        let before = *self;
+        let mut out = Response::default();
+        if !enabled {
+            self.pressed = false;
+            self.space = false;
+        }
+        match *event {
+            Event::Enter => self.over = true,
+            Event::Leave => self.over = false,
+            Event::Move { at } => {
+                let inside = inside(at, size);
+                self.over = inside;
+                if !inside {
+                    // Drag-out: the press is let go and will not fire.
+                    self.pressed = false;
+                }
+            }
+            Event::Down { button, at, .. } => {
+                self.ring = false;
+                self.over = inside(at, size);
+                if enabled && button == PointerButton::Primary {
+                    self.pressed = true;
+                    out.capture = true;
+                    out.handled = Handled::Yes;
+                }
+            }
+            Event::Up { button, at, .. } => {
+                if button == PointerButton::Primary && self.pressed {
+                    self.pressed = false;
+                    out.activate = enabled && inside(at, size);
+                    out.handled = Handled::Yes;
+                }
+                self.over = inside(at, size);
+            }
+            Event::Cancel => {
+                self.pressed = false;
+                self.space = false;
+            }
+            Event::FocusGained { visible, .. } => {
+                self.focused = true;
+                self.ring = visible;
+            }
+            Event::FocusLost => {
+                self.focused = false;
+                self.ring = false;
+                self.space = false;
+            }
+            Event::Key {
+                key: Key::Named(key),
+                pressed,
+                repeat,
+                ..
+            } if enabled => match (key, pressed) {
+                (NamedKey::Enter, true) => {
+                    out.activate = !repeat;
+                    out.handled = Handled::Yes;
+                }
+                (NamedKey::Space, true) => {
+                    self.space = true;
+                    out.handled = Handled::Yes;
+                }
+                (NamedKey::Space, false) if self.space => {
+                    self.space = false;
+                    out.activate = true;
+                    out.handled = Handled::Yes;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        out.changed = self.state(enabled) != before.state(enabled)
+            || self.ring(enabled) != before.ring(enabled);
+        out
+    }
+}
+
+/// Whether `at` is in a box of `size` at the origin.
+fn inside(at: Point, size: Size) -> bool {
+    at.x >= 0.0 && at.y >= 0.0 && at.x < size.width && at.y < size.height
+}
+
+/// Paint's lane bit, to mark.
+const PAINT_LANE: LaneBits = LaneBits::from_bits(1 << PAINT);
+
+/// The key button's node kind.
+const KIND: NodeKind = NodeKind::new(1);
+
+/// What a key reserves: its part's cap and the focus ring's, as quads.
+/// The label's glyph run joins it with W1a-3's labels.
+const RESERVE: RecordReserve =
+    RecordReserve::NONE.records(KindId::Quad, Part::Key.cap() + Part::FocusRing.cap());
+
+/// The key button: a [`Part::Key`] in its finish, which runs `on_click`
+/// when activated (a click, Enter, Space).
+///
+/// It draws only its chassis until W1a-3 gives it a label. A disabled
+/// key leaves the Tab order and shows `not-allowed`; it still takes the
+/// pointer, so it can say so.
+///
+/// ```
+/// use kui_widgets::{Button, Finish};
+///
+/// let submit = Button::new(()).primary();
+/// assert_eq!(submit.finish, Finish::Primary);
+/// assert!(!Button::new(()).enabled(false).enabled);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Button<C = ()> {
+    /// What activating it does.
+    pub on_click: C,
+    /// Its finish.
+    pub finish: Finish,
+    /// Whether it takes input.
+    pub enabled: bool,
+}
+
+impl<C: Click> Button<C> {
+    /// A neutral, enabled key that runs `on_click`.
+    pub const fn new(on_click: C) -> Self {
+        Self {
+            on_click,
+            finish: Finish::Neutral,
+            enabled: true,
+        }
+    }
+
+    /// With finish `finish`.
+    #[must_use]
+    pub const fn finish(mut self, finish: Finish) -> Self {
+        self.finish = finish;
+        self
+    }
+
+    /// With the Primary finish: a form's submit.
+    #[must_use]
+    pub const fn primary(self) -> Self {
+        self.finish(Finish::Primary)
+    }
+
+    /// Enabled or not.
+    #[must_use]
+    pub const fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+}
+
+impl<C: Click> Widget for Button<C> {
+    type Body = ButtonBody<C>;
+
+    fn spec(&self) -> MountSpec {
+        let mut flags = NodeFlags::POINTER | NodeFlags::CURSOR;
+        if self.enabled {
+            flags = flags | NodeFlags::FOCUSABLE;
+        }
+        MountSpec {
+            flags,
+            reserve: RESERVE,
+            ..MountSpec::new(KIND).segment(SegmentSpec {
+                overlay: false,
+                root: false,
+            })
+        }
+    }
+
+    fn make() -> ButtonBody<C> {
+        ButtonBody {
+            interaction: Interaction::default(),
+            click: PhantomData,
+        }
+    }
+}
+
+/// A key button's body: its interaction state, nothing else.
+pub struct ButtonBody<C> {
+    interaction: Interaction,
+    click: PhantomData<fn() -> C>,
+}
+
+impl<C> ButtonBody<C> {
+    /// Its interaction state.
+    pub const fn interaction(&self) -> Interaction {
+        self.interaction
+    }
+}
+
+impl<C: Click> Body for ButtonBody<C> {
+    fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let button = rd.widget::<Button<C>>();
+        let layout = button.look.read(rd).layout(rd, Part::Key);
+        let insets = layout.insets;
+        let content = Size::new(insets.left + insets.right, insets.top + insets.bottom);
+        cx.constraints().constrain(Size::new(
+            content.width.max(layout.min.width),
+            content.height.max(layout.min.height),
+        ))
+    }
+
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let button = rd.widget::<Button<C>>();
+        let look = button.look;
+        let scope = look.read(rd);
+        let recipe = scope.recipe(rd, Part::Key, button.finish);
+        let ring = self
+            .interaction
+            .ring(button.enabled)
+            .then(|| scope.recipe(rd, Part::FocusRing, button.finish));
+        let size = cx.size();
+        let state = self.interaction.state(button.enabled);
+        let _ink = paint_part(
+            cx,
+            look,
+            recipe,
+            state,
+            [0.0, 0.0, size.width, size.height],
+            ring,
+        );
+    }
+
+    fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        let Some(button) = cx.widget::<Button<C>>() else {
+            return Handled::No;
+        };
+        let (enabled, on_click) = (button.enabled, button.on_click);
+        let out = self.interaction.event(event, enabled, cx.size());
+        if out.capture {
+            cx.capture();
+        }
+        if out.changed {
+            let node = cx.node();
+            cx.lease().dirty(node, PAINT_LANE);
+        }
+        if out.activate {
+            on_click.click(cx.lease());
+        }
+        out.handled
+    }
+
+    fn cursor(&self, cx: &CursorCx<'_>) -> Option<CursorIcon> {
+        let button = cx.widget::<Button<C>>()?;
+        Some(if button.enabled {
+            CursorIcon::Pointer
+        } else {
+            CursorIcon::NotAllowed
+        })
+    }
+}

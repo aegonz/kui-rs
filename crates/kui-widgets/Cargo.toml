@@ -23,9 +23,13 @@ metrics = []
 # Components and widgets are kui-core bodies, bound by its keyed
 # reconcile; the containers are its layout bodies.
 kui-core.workspace = true
+# The theme's palette entries and paints, and a widget's record reserve.
+kui-records.workspace = true
+# The theme's background colour.
+kui-types.workspace = true
 
 [dev-dependencies]
-# Driving a window's phases headless needs a frame delta.
-kui-records.workspace = true
 # The warm-Build allocation test (`tests/allocations.rs`).
 kui-counters.workspace = true
+# The key button's pixels, rasterized on the CPU (`tests/button.rs`).
+kui-oracle.workspace = true
