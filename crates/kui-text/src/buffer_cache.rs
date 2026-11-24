@@ -366,6 +366,37 @@ impl ShapedText {
             || (width > 0.0 && self.fit.line_count <= style.shape.max_lines)
     }
 
+    /// The narrowest whole width, in device pixels, at which this shape
+    /// [`Self::fits`] in `style`, every wider whole width fitting too, or
+    /// `None` when it fits at none: [`Self::fits`] at a whole width `px`
+    /// up to [`MAX_EXACT_PX`](crate::MAX_EXACT_PX), the widest a key
+    /// holds, is `px >=` it. A shape wider than that, or a width that is
+    /// not a number, fits no such width. A shape cache keeps it beside the
+    /// entry, to turn away a request this shape does not fit without
+    /// reading the shape.
+    pub(crate) fn min_fit_px(&self, style: &TextStyle) -> Option<u32> {
+        // A width is at most a whole `px` exactly when its ceiling is.
+        let from = |width: f32| (width <= crate::MAX_EXACT_PX as f32).then(|| width.ceil() as u32);
+        if self.fit.truncated {
+            return None;
+        }
+        if style.shape.max_lines == 1 {
+            return Some(if style.shape.overflow == TextOverflow::Ellipsis {
+                from(self.size.width)?.max(1)
+            } else {
+                0
+            });
+        }
+        if self.fit.rtl {
+            return None;
+        }
+        let widest = from(self.fit.untracked_width)?;
+        if !crate::text_key::ellipsis_truncates(style) {
+            return Some(widest);
+        }
+        (self.fit.line_count <= style.shape.max_lines).then_some(widest.max(1))
+    }
+
     /// Whether this shape, made at `width`, is the unbounded shape: the
     /// cache then stores it once, under `WidthKey::Unbounded`. Implies
     /// [`Self::fits`] at `width`, so the request that stored it finds it.
@@ -442,6 +473,90 @@ impl ShapedText {
 mod tests {
     use super::*;
     use cosmic_text::FontSystem as CosmicFontSystem;
+
+    /// A shape wider than [`crate::MAX_EXACT_PX`] fits no width a key
+    /// holds, as [`ShapedText::fits`] says at that widest one. A width that
+    /// is not a number (no shape has one) is served at none.
+    #[test]
+    fn a_shape_wider_than_a_key_fits_no_keyed_width() {
+        let mut fonts = crate::library::tests::tuffy().font_system();
+        let widest = crate::MAX_EXACT_PX as f32;
+        for style in [
+            TextStyle::default(),
+            TextStyle::default()
+                .max_lines(1)
+                .overflow(TextOverflow::Ellipsis),
+        ] {
+            let shaped =
+                ShapedText::from_buffer(&TextBuffer::new(&mut fonts, "wide", &style, None));
+            for width in [widest + 2.0, 2.0e7, f32::INFINITY, f32::NAN] {
+                let mut wide = shaped.clone();
+                wide.size.width = width;
+                wide.fit.untracked_width = width;
+                assert!(
+                    width.is_nan() || !wide.fits(&style, Some(widest)),
+                    "anchor: {width} in {style:?}"
+                );
+                assert_eq!(wide.min_fit_px(&style), None, "{width} in {style:?}");
+            }
+        }
+    }
+
+    /// [`ShapedText::min_fit_px`] is where [`ShapedText::fits`] turns true
+    /// and stays true, at every whole width from 0 to past the shape's
+    /// widths, for unbounded shapes of one line and several, clipped and
+    /// cut, wrapping and not, tracked, right-to-left and empty.
+    #[test]
+    fn a_shape_fits_from_its_min_fit_px() {
+        let mut fonts = crate::library::tests::tuffy().font_system();
+        let styles = [
+            TextStyle::default(),
+            TextStyle::default().single_line(),
+            TextStyle::default().max_lines(1),
+            TextStyle::default()
+                .max_lines(2)
+                .overflow(TextOverflow::Ellipsis),
+            TextStyle::default().max_lines(2),
+            TextStyle::default().overflow(TextOverflow::Ellipsis),
+            TextStyle::default()
+                .letter_spacing(1.5)
+                .max_lines(2)
+                .overflow(TextOverflow::Ellipsis),
+            TextStyle::default().letter_spacing(-0.5).single_line(),
+        ];
+        let texts = [
+            "AAPL 187.42 +1.3%",
+            "one\ntwo\nthree",
+            "short\nlines",
+            "\u{5e9}\u{5dc}\u{5d5}\u{5dd} 42",
+            "",
+        ];
+        let (mut never, mut from_zero, mut from_width) = (0, 0, 0);
+        for style in &styles {
+            for text in texts {
+                let shaped =
+                    ShapedText::from_buffer(&TextBuffer::new(&mut fonts, text, style, None));
+                let min = shaped.min_fit_px(style);
+                let past = shaped.size.width.max(shaped.fit.untracked_width).ceil() as u32 + 3;
+                for px in 0..=past {
+                    assert_eq!(
+                        shaped.fits(style, Some(px as f32)),
+                        min.is_some_and(|min| px >= min),
+                        "{text:?} in {style:?} at {px} px (min fit {min:?})"
+                    );
+                }
+                match min {
+                    None => never += 1,
+                    Some(0) => from_zero += 1,
+                    Some(_) => from_width += 1,
+                }
+            }
+        }
+        assert!(
+            never > 0 && from_zero > 0 && from_width > 10,
+            "anchor: every kind ({never} never, {from_zero} from 0 px, {from_width} from a width)"
+        );
+    }
 
     /// Collect `(x, start)` for every glyph of every run in shaped text.
     fn glyph_x_and_cluster_starts(shaped: &ShapedText) -> Vec<(f32, usize)> {
