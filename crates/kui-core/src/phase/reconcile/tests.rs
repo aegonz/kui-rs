@@ -498,6 +498,52 @@ fn another_props_type_is_a_new_child() {
     assert_eq!(w.children(), [keeps.ids[2]]);
 }
 
+/// A remount at a key changes the child's segment as a mount does: a
+/// painting child in a plain one's place (another body type) paints the
+/// frame it mounts, and a plain child in a painting one's place never
+/// paints, its predecessor gone with its edges.
+#[test]
+fn a_remount_at_a_key_takes_the_new_child_s_segment() {
+    #[derive(Default)]
+    struct Swaps {
+        st: Option<StateId<Items>>,
+        ids: Vec<NodeId>,
+    }
+    impl Root for Swaps {
+        fn attach(&mut self, st: StateId<Items>) {
+            self.st = Some(st);
+        }
+    }
+    impl Body for Swaps {
+        fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+            let st = self.st.expect("attached");
+            let paints = *rd.local(&rd.state(st).tick) % 2 == 1;
+            let id = cx.children(|kids| {
+                if paints {
+                    kids.child_with(0, painted(), 1_u64, || Item::new(st, 1 << PAINT))
+                } else {
+                    kids.child(0, 1_u64, || Other)
+                }
+            });
+            self.ids.push(id.expect("a mount"));
+        }
+    }
+    let mut w = Window::rooted(Swaps::default(), Vec::new());
+    w.tick();
+    let ids = w.root::<Swaps>().ids.clone();
+    let (plain, item) = (ids[0], ids[1]);
+    assert_ne!(plain, item, "another body type: remounted");
+    assert!(!w.phases.nodes().contains(plain));
+    assert_eq!(w.item(item).runs()[PAINT as usize], 1, "painted at mount");
+    assert_eq!(w.item(item).seen.get(), 1, "its Paint read the props");
+    assert!(w.phases.stored_segment(item).is_some(), "a segment");
+    w.tick();
+    let again = *w.root::<Swaps>().ids.last().expect("a child");
+    assert!(!w.phases.nodes().contains(item));
+    assert!(w.phases.stored_segment(again).is_none(), "no segment");
+    assert_eq!(w.phases.check_edges(), Ok(()));
+}
+
 /// A removed child's subtree is reported children first.
 #[test]
 fn a_removed_subtree_is_reported_children_first() {

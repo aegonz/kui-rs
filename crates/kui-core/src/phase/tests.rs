@@ -1228,12 +1228,14 @@ fn a_strict_window_stops_a_debug_build_at_a_second_build() {
     builds_once_a_frame(true);
 }
 
-/// A Build that cuts nodes: it reads local 0 in Build, local 1 in Paint,
-/// and in Build unmounts the nodes in `cut`.
+/// A Build that cuts nodes: it reads local 0 in Build, local 1 in Paint
+/// (mounted with a segment, so its Paint runs), and in Build unmounts the
+/// nodes in `cut`.
 struct Cutter {
     st: StateId<Cells>,
     cut: Vec<NodeId>,
     builds: u32,
+    paints: u32,
 }
 
 impl Cutter {
@@ -1242,6 +1244,7 @@ impl Cutter {
             st,
             cut: Vec::new(),
             builds: 0,
+            paints: 0,
         }
     }
 }
@@ -1255,6 +1258,7 @@ impl Body for Cutter {
         }
     }
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, _cx: &mut PaintCx<'_>) {
+        self.paints += 1;
         rd.local(&rd.state(self.st).locals[1]);
     }
 }
@@ -1266,7 +1270,7 @@ fn a_build_that_unmounts_its_parent_leaves_nothing() {
     let mut w = Window::new(config(), 2, 0);
     let st = w.st;
     let root = w.phases.root();
-    let spec = MountSpec::new(NodeKind::new(1));
+    let spec = painting(1);
     let mut lease = w.phases.lease();
     let parent = lease
         .mount(Some(root), At::End, spec, Cutter::new(st))
@@ -1275,11 +1279,15 @@ fn a_build_that_unmounts_its_parent_leaves_nothing() {
         .mount(Some(parent), At::End, spec, Cutter::new(st))
         .unwrap();
     w.frame();
-    assert_eq!(
-        w.phases.reads(child, BUILD).count(),
-        1,
-        "the child has edges"
-    );
+    for (lane, what) in [(BUILD, "Build"), (PAINT, "Paint")] {
+        for node in [parent, child] {
+            assert_eq!(
+                w.phases.reads(node, lane).count(),
+                1,
+                "{node:?} has a {what} edge"
+            );
+        }
+    }
     w.phases.lease().body_mut::<Cutter>(child).unwrap().cut = vec![parent];
     // Both re-run in Build: the parent first, then the child cuts it.
     w.set(0, 1);
@@ -1319,20 +1327,30 @@ fn a_recheck_reports_a_kept_base_no_climb_finds() {
 fn a_build_that_unmounts_its_siblings_leaves_nothing() {
     let mut w = Window::new(config(), 2, 0);
     let st = w.st;
-    let spec = MountSpec::new(NodeKind::new(1));
+    let spec = painting(1);
     let built = w.mount(spec, Cutter::new(st));
     let cutter = w.mount(spec, Cutter::new(st));
     let waiting = w.mount(spec, Cutter::new(st));
     // Siblings build in id order: `built` before the cutter, `waiting`
     // after it.
     assert!(built < cutter && cutter < waiting);
+    w.frame();
+    for node in [built, cutter, waiting] {
+        assert_eq!(w.phases.reads(node, PAINT).count(), 1, "{node:?} paints");
+    }
     w.phases.lease().body_mut::<Cutter>(cutter).unwrap().cut = vec![built, waiting];
+    let paints = w.phases.body::<Cutter>(cutter).unwrap().paints;
     w.set(0, 1);
     w.set(1, 1);
     w.frame();
     let nodes = w.phases.nodes();
     assert!(!nodes.contains(built) && !nodes.contains(waiting));
     assert!(nodes.contains(cutter));
+    assert_eq!(
+        w.phases.body::<Cutter>(cutter).unwrap().paints,
+        paints + 1,
+        "the cutter paints on"
+    );
     assert_eq!(w.phases.check_edges(), Ok(()));
     assert!(!w.phases.wants_frame());
     let builds = w.phases.body::<Cutter>(cutter).unwrap().builds;
