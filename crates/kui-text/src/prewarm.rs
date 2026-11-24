@@ -455,10 +455,8 @@ impl TextEngine {
     /// ([`FontMatchScans`](crate::FontMatchScans)), so the UI-thread count
     /// (ADR-047 rule 5) holds only scans made inside frames: those of styles
     /// no declaration named ([`Self::undeclared_scans`]). A prewarm on a
-    /// thread already marked, such as an engine rebuilt after
-    /// [`FontLibrary::load_font`](crate::FontLibrary::load_font) or a
-    /// window whose thread was marked first, counts its scans as UI-thread
-    /// scans.
+    /// thread already marked, such as a window's whose thread was marked
+    /// first, counts its scans as UI-thread scans.
     pub fn prewarm(&mut self, specs: &[FontSpec]) -> PrewarmReport {
         let mut report = PrewarmReport {
             styles: Vec::with_capacity(specs.len()),

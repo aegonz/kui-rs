@@ -890,7 +890,7 @@ fn a_backdated_memo_runs_neither_measure_nor_paint() {
     assert_eq!(rig.shapes(), shapes + 1, "the new string shaped once");
 }
 
-/// A full relayout (an engine rebuilt after a font load), and a scale
+/// A full relayout (an engine rebuilt over a new font library), and a scale
 /// change, measure every label once more and paint it.
 #[test]
 fn a_full_relayout_measures_every_label_once() {

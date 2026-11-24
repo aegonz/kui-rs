@@ -253,7 +253,6 @@ pub struct TextEngine {
     /// its sample shape drew in that face: the ASCII template's face, and
     /// glyphs it adds to the cmap's ([`Self::prewarm_glyphs`]).
     primaries: Vec<(FontSpec, FaceKey, Vec<u16>)>,
-    library_generation: u64,
     /// Whether [`Self::prewarm`] has run: from then on, a scan inside a
     /// shape is an undeclared style's.
     prewarmed: bool,
@@ -295,7 +294,6 @@ impl TextEngine {
             counters: TextCounters::default(),
             faces: Vec::new(),
             primaries: Vec::new(),
-            library_generation: library.generation(),
             prewarmed: false,
             declared: 0,
             undeclared_scans: 0,
@@ -715,14 +713,6 @@ impl TextEngine {
     #[must_use]
     pub const fn wrapping_numeric_styles(&self) -> u32 {
         self.wrapping_numeric_styles
-    }
-
-    /// The library generation this engine was built at
-    /// ([`FontLibrary::generation`]): older than the library's after a font
-    /// load, and the engine is then rebuilt.
-    #[must_use]
-    pub const fn library_generation(&self) -> u64 {
-        self.library_generation
     }
 
     /// What `style`'s ASCII template keys share at `scale`
