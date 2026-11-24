@@ -90,6 +90,13 @@ pub struct ShapeBuffer {
     /// will remove the one that was least recently added (not least recently used).
     shape_plan_cache: VecDeque<(fontdb::ID, harfrust::ShapePlan)>,
 
+    /// KUI patch: the plans `shape_plan_cache` keeps, when the font system's owner set it
+    /// (`FontSystem::set_shape_plan_limit`); [`NUM_SHAPE_PLANS`] when not.
+    pub(crate) shape_plan_limit: Option<usize>,
+
+    /// KUI patch: the shape plans built since this buffer was made (`FontSystem::shape_plans_built`).
+    pub(crate) shape_plans_built: u64,
+
     /// Buffer for holding unicode text.
     harfrust_buffer: Option<harfrust::UnicodeBuffer>,
 
@@ -108,6 +115,22 @@ pub struct ShapeBuffer {
 
     /// Buffer for sets of layout glyphs.
     glyph_sets: Vec<Vec<LayoutGlyph>>,
+}
+
+impl ShapeBuffer {
+    /// KUI patch: the plans this buffer keeps.
+    pub(crate) fn shape_plan_limit(&self) -> usize {
+        self.shape_plan_limit.unwrap_or(NUM_SHAPE_PLANS)
+    }
+
+    /// KUI patch: keep `limit` plans (at least one), dropping the earliest past it.
+    pub(crate) fn set_shape_plan_limit(&mut self, limit: usize) {
+        let limit = limit.max(1);
+        self.shape_plan_limit = Some(limit);
+        while self.shape_plan_cache.len() > limit {
+            self.shape_plan_cache.pop_front();
+        }
+    }
 }
 
 impl fmt::Debug for ShapeBuffer {
@@ -184,7 +207,8 @@ fn shape_fallback(
                 buffer.language().as_ref(),
                 &rb_font_features,
             );
-            if scratch.shape_plan_cache.len() >= NUM_SHAPE_PLANS {
+            scratch.shape_plans_built += 1;
+            if scratch.shape_plan_cache.len() >= scratch.shape_plan_limit() {
                 scratch.shape_plan_cache.pop_front();
             }
             scratch.shape_plan_cache.push_back((font.id(), plan));
