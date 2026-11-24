@@ -124,8 +124,8 @@ pub use reserve::{
     OSCILLATION_STEPS_UP, PACED_CALL_SLACK, PACED_MARGIN_STEP_UP, PACED_RESERVE_MIN,
     PACED_RESERVE_START, PacePath, PresentedOutcome, RESERVE_CEILING_CAP, RESERVE_FLOOR_GUARD,
     RESERVE_KEYS, RESERVE_START, RESERVE_STEP_DOWN, RESERVE_STEP_UP, ReserveController,
-    ReserveCounts, ReserveEntry, ReserveKey, ReserveReport, Scheduled, UNMEASURED_RESERVE_FLOOR,
-    reserve_floor,
+    ReserveCounts, ReserveEntry, ReserveKey, ReserveReport, Scheduled, THIN_LEADS_PER_RANK,
+    UNMEASURED_RESERVE_FLOOR, reserve_floor,
 };
 pub use scheduler::{
     COVERED_INGEST_PERIOD, Decision, FrameScheduler, InputRule, LatchPoint, PacedFrame, Presented,

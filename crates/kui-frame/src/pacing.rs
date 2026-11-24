@@ -55,22 +55,38 @@
 //!    So the third reading, when its frame was called below the reserve's
 //!    ceiling, raises nothing yet: it skips as the drain rule says, and the
 //!    next frame is called at the ceiling, as the first floor is read. That
-//!    frame landing as deep raises the floor. Landing at the floor, it
-//!    shows the lead was too low: the reserve takes a proven miss
-//!    ([`ReserveController::proven_miss`]: m, or E, steps up, remembered,
-//!    and the lead window's leads go) and the floor stays. A path that
-//!    really went a refresh deeper costs three skips (the third reading's
-//!    with the check), not a skip on every judged reading for a second. A
-//!    frame after idle drops a check not yet planned; a check whose frame
-//!    has no reading, is queued, given up or abandoned is dropped, and the
-//!    rise is read again. A measurement arm's fixed lead is not checked:
+//!    frame is the pacer's measurement: the reserve does not read it, and
+//!    the pacer judges its landing itself. Landing as deep, it raises the
+//!    floor. Landing at the floor, it suspects the lead the readings were
+//!    called with, and the floor stays; but a display stall that ended
+//!    between the third reading and the check reads the same, so nothing
+//!    steps yet. One of the next three judged frames called below the
+//!    ceiling landing late again confirms it: the reserve takes a proven
+//!    miss ([`ReserveController::proven_miss`]: m, or E, steps up,
+//!    remembered, and the lead window's leads go). Three on time clear it,
+//!    as does a floor change or a new plan, path or display. A stall that
+//!    ended does not come back on cue; a lead too low misses again at once.
+//!    A path that really went a refresh deeper costs three skips (the third
+//!    reading's with the check), not a skip on every judged reading for a
+//!    second. A frame after idle drops a check not yet planned, as does a
+//!    frame planned again after idle by a late wake; a check whose frame
+//!    has no reading, is queued, given up or abandoned is dropped, and so
+//!    is one whose frame was ours to miss (its call or its GPU end came
+//!    late, so it says nothing of the path) or came after idle, and one
+//!    still pending when the floor moves; the rise is read again. A new
+//!    plan, path or display drops it, and the rise's count, with the
+//!    frames in flight ([`Pacer::set_plan`], [`Pacer::set_path`],
+//!    [`Pacer::follow`]). A measurement arm's fixed lead is not checked:
 //!    no step would move it.
 //!
 //!    While the floor stands above the lowest the grid has read, the
 //!    reserve does not step down until a probe has run at that floor
 //!    ([`ReserveController::hold_descent`]): the frames read against a
 //!    floor no probe has tested would teach it a lead the path may not
-//!    take. And when the floor moves, the reserve forgets its phase and
+//!    take. A probe due on a frame after idle counts as run: no queue
+//!    stands in front of that frame, so the floor it reads is the path's,
+//!    and a stream of such frames (a chart throttled to 30 Hz) would
+//!    otherwise hold the descent for as long as it lasts. And when the floor moves, the reserve forgets its phase and
 //!    the leads it read at the old depth ([`ReserveController::floor_moved`]).
 //!
 //!    The probe. Presented times cannot tell a deeper path from a queue: a
@@ -113,7 +129,8 @@
 //!    every such rest, so while frames stay more than [`FLOOR_SPAN`] apart
 //!    it is the lowest reading since the last burst; a burst's own readings
 //!    replace it within [`FLOOR_SPAN`], and a path that went deeper becomes
-//!    the floor by the floor-rise rule (three skipped targets).
+//!    the floor by the floor-rise rule (four skipped targets, with the
+//!    check's).
 //! 5. **The lead is planned from the frame's predicted GPU end** (ADR-050,
 //!    [`PacePlan::GpuEnd`], the default). The present call returns before
 //!    the GPU is done, so a fixed lead serves one GPU cost. The host gives
@@ -216,7 +233,8 @@ use std::time::Duration;
 use crate::gpu_time::{GPU_REF_FRAMES, GpuPrediction, GpuTimes, order_statistic};
 use crate::presented_join::refreshes_after_target;
 use crate::reserve::{
-    GpuEndOutcome, Landing, PacePath, PresentedOutcome, ReserveController, ReserveKey, Scheduled,
+    GPU_MISS_EXCESS, GpuEndOutcome, Landing, PacePath, PresentedOutcome, ReserveController,
+    ReserveKey, Scheduled,
 };
 
 /// The lowest rate, in Hz, at which a fixed-rate display takes three
@@ -304,6 +322,7 @@ const PROBE_FIRST_GAP_NS: u64 = PROBE_FIRST_GAP.as_nanos() as u64;
 const PROBE_MAX_GAP_NS: u64 = PROBE_MAX_GAP.as_nanos() as u64;
 const PACE_MAX_SPIN_NS: u64 = PACE_MAX_SPIN.as_nanos() as u64;
 const PACED_CALL_SLACK_NS: u64 = crate::PACED_CALL_SLACK.as_nanos() as u64;
+const GPU_MISS_EXCESS_NS: u64 = GPU_MISS_EXCESS.as_nanos() as u64;
 
 /// Frames in a row the pacer moves on their acquire (rule 7).
 ///
@@ -506,9 +525,13 @@ pub struct PaceCounts {
     /// in `floor_rises` too).
     pub rise_checks_deep: u64,
     /// Of those, checks whose frame landed at the floor: the floor stayed,
-    /// and the reserve took a proven miss
-    /// ([`ReserveController::proven_miss`]).
+    /// and the lead the readings were called with is suspected until the
+    /// next judged readings confirm or clear it (rule 4).
     pub rise_checks_kept: u64,
+    /// Of those, suspected leads a judged frame below the ceiling confirmed
+    /// by landing late again: the reserve took a proven miss
+    /// ([`ReserveController::proven_miss`]).
+    pub rise_checks_proven: u64,
     /// Readings above the floor.
     pub late_readings: u64,
     /// Plans given up because the gate or the wake came too late for them.
@@ -666,7 +689,8 @@ struct Lead {
     /// Held at the call minimum on the key it was planned on
     /// ([`Scheduled::held_at_minimum`]); cleared when that key is left.
     held_at_minimum: bool,
-    /// The floor-rise check's frame, called at the ceiling ([`RiseCheck`]).
+    /// The floor-rise check's frame, called at the ceiling ([`RiseCheck`]):
+    /// the pacer's measurement, which the reserve does not read.
     check: bool,
 }
 
@@ -699,9 +723,30 @@ struct RiseCheck {
     /// its lead was not the learned one (held at a bound or cold, or
     /// planned on another key).
     step_from_ns: Option<i64>,
+    /// The floor the readings were read against: a check still pending
+    /// when the floor moves is dropped.
+    floor: i64,
     /// The check's frame is planned.
     planned: bool,
 }
+
+/// A lead suspected by a kept rise check (rule 4): the check's frame,
+/// called at the ceiling, landed at the floor where three readings at the
+/// lead had landed a refresh deeper. A display stall that ended in between
+/// reads the same, so nothing steps until one of the next
+/// [`SUSPECT_READINGS`] judged frames called below the ceiling lands late
+/// again.
+#[derive(Clone, Copy, Debug)]
+struct Suspect {
+    /// What steps up when it is confirmed ([`RiseCheck::step_from_ns`]).
+    step_from_ns: Option<i64>,
+    /// The judged readings left to confirm it.
+    left: u8,
+}
+
+/// The judged readings below the ceiling that confirm a suspected lead by
+/// landing late again; as many on time clear it (rule 4).
+const SUSPECT_READINGS: u8 = 3;
 
 /// Recent readings' lateness, for the floor: a fixed ring.
 #[derive(Clone, Debug)]
@@ -829,6 +874,8 @@ pub struct Pacer {
     confirm_due: bool,
     /// A floor rise waiting on its check at the ceiling (rule 4).
     check: Option<RiseCheck>,
+    /// A lead a kept check suspects, waiting for its confirmation (rule 4).
+    suspect: Option<Suspect>,
     /// A probe was applied since the floor last moved: while the floor
     /// stands above `base`, the reserve steps down again only then (rule 4).
     floor_probed: bool,
@@ -903,6 +950,7 @@ impl Pacer {
             confirm_at: None,
             confirm_due: false,
             check: None,
+            suspect: None,
             floor_probed: false,
             reserve: Box::new(ReserveController::new()),
             plan_kind: PacePlan::GpuEnd,
@@ -983,10 +1031,13 @@ impl Pacer {
         for lead in leads {
             lead.held = true;
             lead.held_at_minimum = false;
-            lead.check = false;
         }
-        // A rise read on the key being left is not that key's to check.
+        // A rise read on the key being left, and a lead suspected there,
+        // are not the next key's. A frame called at the ceiling for a check
+        // keeps its mark: the reserve does not read it.
         self.check = None;
+        self.suspect = None;
+        self.rise = None;
     }
 
     /// One frame's G-time: from its submit's return to its GPU end (by
@@ -1091,6 +1142,7 @@ impl Pacer {
             self.confirm_at = None;
             self.confirm_due = false;
             self.check = None;
+            self.suspect = None;
             self.floor_probed = false;
             self.clear_gpu();
             let rank = match self.judge_rank_arm {
@@ -1118,9 +1170,12 @@ impl Pacer {
         };
         if self.skip_due > 0 && plan.after_idle {
             // Every frame before this one reached the glass long ago: no
-            // queue is left for the skip or probe to drain.
+            // queue is left for the skip or probe to drain. Nor is one left
+            // for the probe to find: the floor a frame after idle reads has
+            // no queue in it, so the probe due counts as run.
             self.counts.dropped_after_idle += self.skip_due;
             self.skip_due = 0;
+            self.floor_probed |= self.probe_due;
             self.probe_due = false;
             self.confirm_due = false;
         }
@@ -1148,9 +1203,10 @@ impl Pacer {
             self.judge_from = Some(plan.target_ns);
         }
         // The rise check's frame is called at the ceiling, on the target
-        // its skip gave it.
+        // its skip gave it. Once: a plan already at the ceiling waits for
+        // its start, and a late wake re-plans it below.
         let checking = self.check.is_some_and(|check| !check.planned);
-        if checking {
+        if checking && !plan.lead.check {
             plan = self.at_ceiling(plan, now_ns, work_ns);
         }
         self.plan = Some(plan);
@@ -1173,7 +1229,11 @@ impl Pacer {
             self.counts.replans += 1;
             let again = plan.replanned;
             plan = self.plan_at(now_ns, work_ns);
-            if checking {
+            if checking && plan.after_idle {
+                // Planned again after idle, it would say nothing of a
+                // stream's path: the check is dropped, as above.
+                self.check = None;
+            } else if checking {
                 plan = self.at_ceiling(plan, now_ns, work_ns);
             }
             plan.replanned = true;
@@ -1236,11 +1296,41 @@ impl Pacer {
         plan
     }
 
-    /// The check of a floor rise to `level` read on `frame` (rule 4), or
-    /// `None` when the rise needs none: the frame was called at the ceiling,
-    /// as the first floor is read, or a measurement arm holds the lead,
-    /// which no step would move.
-    fn check_of(&self, frame: &Unread, level: i64) -> Option<RiseCheck> {
+    /// How the rise check's frame `frame`, read `late` against `floor`,
+    /// landed, judged by the pacer as the reserve judges its own frames:
+    /// on time, a cost miss (its call came back past the slack), a GPU miss
+    /// on the GPU-end plan (its G-time unknown at its reading, or over the
+    /// prediction by more than [`GPU_MISS_EXCESS`]), a stretch, or the
+    /// display's.
+    fn check_landing(&self, frame: &Unread, late: i64, floor: i64) -> Landing {
+        if late <= floor {
+            return Landing::Clean;
+        }
+        let deadline_ns = add_signed(frame.target_ns, -frame.reserve_ns);
+        if frame.returned_ns > deadline_ns.saturating_add(PACED_CALL_SLACK_NS) {
+            return Landing::CostMiss;
+        }
+        if self.plan_kind == PacePlan::GpuEnd {
+            let predicted_ns = frame.lead.gpu_predicted_ns.unwrap_or(0);
+            if frame
+                .gpu_ns
+                .is_none_or(|gpu| gpu > predicted_ns.saturating_add(GPU_MISS_EXCESS_NS))
+            {
+                return Landing::GpuMiss;
+            }
+        }
+        if late - floor >= 2 {
+            Landing::Stretch
+        } else {
+            Landing::CompositorMiss
+        }
+    }
+
+    /// The check of a floor rise to `level` read on `frame` against
+    /// `floor` (rule 4), or `None` when the rise needs none: the frame was
+    /// called at the ceiling, as the first floor is read, or a measurement
+    /// arm holds the lead, which no step would move.
+    fn check_of(&self, frame: &Unread, level: i64, floor: i64) -> Option<RiseCheck> {
         if self.fixed_lead_ns.is_some() || frame.reserve_ns >= self.reserve.ceiling_ns()? {
             return None;
         }
@@ -1255,6 +1345,7 @@ impl Pacer {
         Some(RiseCheck {
             level,
             step_from_ns,
+            floor,
             planned: false,
         })
     }
@@ -1428,7 +1519,7 @@ impl Pacer {
         if let Some(given_up) = self.unread[self.unread_next].replace(unread) {
             self.counts.given_up += 1;
             if given_up.lead.check {
-                self.check = None;
+                self.check.take_if(|check| check.planned);
             }
         }
         self.unread_next = (self.unread_next + 1) % UNREAD_SLOTS;
@@ -1489,6 +1580,10 @@ impl Pacer {
             .hold_descent(self.base.is_some_and(|base| floor > base) && !self.floor_probed);
         let landing = if queued || idle {
             Landing::Off
+        } else if frame.lead.check {
+            // A frame called at the ceiling for the rise's check says
+            // nothing of m or E: the reserve does not read it (F-303).
+            self.check_landing(&frame, late, floor)
         } else {
             // The judge of a GPU-end key reads its GPU end (ADR-050); a
             // call-lead key ignores it.
@@ -1523,6 +1618,10 @@ impl Pacer {
             self.counts.floor_changes += 1;
             self.floor_probed = false;
             self.reserve.floor_moved();
+            // A rise read against the old floor, and a lead suspected
+            // there, go with it.
+            self.check.take_if(|check| Some(check.floor) != after);
+            self.suspect = None;
         }
         Some(PaceReading {
             late,
@@ -1568,19 +1667,54 @@ impl Pacer {
         {
             *due = (*due).max(at.saturating_add(PROBE_FIRST_GAP_NS));
         }
+        // A reserve, cost or GPU miss is ours: it drains, and says nothing
+        // about the display's path; nor does a frame after idle say what
+        // the path is for a stream of frames.
+        let ours = matches!(
+            landing,
+            Landing::ReserveMiss | Landing::CostMiss | Landing::GpuMiss
+        );
         let mut floor = floor;
-        if let Some(check) = check {
+        // A check frame that was ours to miss (its call, or its GPU end,
+        // came late), or that came after idle, drops its check: it raises
+        // and suspects nothing.
+        let settles = !ours && landing != Landing::Off && !frame.after_idle;
+        if let Some(check) = check.filter(|_| settles) {
             if late >= check.level {
                 // As deep from the ceiling: the path went deeper. The
                 // floor rises, and nothing steps.
                 self.raise_floor(check.level, at);
                 self.counts.rise_checks_deep += 1;
                 floor = check.level;
-            } else if late <= floor {
+            } else if late <= check.floor {
                 // At the floor from the ceiling: the lead the readings were
-                // called with was too low, not the path deeper.
-                self.reserve.proven_miss(check.step_from_ns, at);
+                // called with was too low, or the display held them and let
+                // go in between. The next readings tell which.
+                self.suspect = Some(Suspect {
+                    step_from_ns: check.step_from_ns,
+                    left: SUSPECT_READINGS,
+                });
                 self.counts.rise_checks_kept += 1;
+            }
+        } else if let Some(suspect) = self.suspect
+            && !frame.lead.check
+            && frame.reserve_ns < self.reserve.ceiling_ns().unwrap_or(i64::MAX)
+            && !frame.after_idle
+        {
+            if late > floor && !ours {
+                // Late again at the lead: it was too low. A stall that
+                // ended does not come back on cue.
+                self.reserve.proven_miss(suspect.step_from_ns, at);
+                self.counts.rise_checks_proven += 1;
+                self.suspect = None;
+                self.rise = None;
+            } else if late > floor || suspect.left <= 1 {
+                self.suspect = None;
+            } else {
+                self.suspect = Some(Suspect {
+                    left: suspect.left - 1,
+                    ..suspect
+                });
             }
         }
         let excess = late - floor;
@@ -1589,13 +1723,7 @@ impl Pacer {
             self.at_floor(floor, at, !frame.after_idle);
             return;
         }
-        // A reserve, cost or GPU miss is ours: it drains, and says nothing
-        // about the display's path; nor does a frame after idle say what
-        // the path is for a stream of frames.
-        let by_display = !matches!(
-            landing,
-            Landing::ReserveMiss | Landing::CostMiss | Landing::GpuMiss
-        ) && !frame.after_idle;
+        let by_display = !ours && !frame.after_idle;
         let run = match self.rise {
             Some((level, run)) if level == late && by_display => run + 1,
             _ => 1,
@@ -1605,7 +1733,7 @@ impl Pacer {
             // reading skips as any does, and the next frame is called at
             // the ceiling. One check at a time.
             if self.check.is_none() {
-                let Some(check) = self.check_of(frame, late) else {
+                let Some(check) = self.check_of(frame, late, floor) else {
                     self.raise_floor(late, at);
                     return;
                 };
@@ -2376,7 +2504,7 @@ mod tests {
     /// refresh deeper (the k-th reading's with the rise's check), so k is
     /// as small as it can be while a drain that fails once (a hold during
     /// the drain, as in session 7's `V3P3L2-dell-r1` at frame 1529) neither
-    /// raises nothing nor steps m. At k = 2 the second reading's check
+    /// raises the floor nor steps m. At k = 2 the second reading's check
     /// lands at the floor once the hold is over, and m steps up for a miss
     /// that was the compositor's; at k = 1 the check lands on the second
     /// hold and the floor rises, and the frame still queued stays, every
@@ -2404,8 +2532,8 @@ mod tests {
         assert_eq!(FLOOR_RISE_READINGS, 3);
     }
 
-    /// F-303's wandering latch edge (Neon's model of the DELL, 2026-11-23):
-    /// a frame lands a refresh after its target when called 850 µs before
+    /// F-303's wandering latch edge (a model of the DELL from its
+    /// 2026-11-23 window runs): a frame lands a refresh after its target when called 850 µs before
     /// it, and in bursts the path needs 1,050 µs.
     const fn wander_need(burst: bool) -> i64 {
         (if burst { 1_050 } else { 850 }) * US as i64
@@ -2447,6 +2575,11 @@ mod tests {
         }
     }
 
+    /// The most m and E may end at on the wandering edge: no ratchet past
+    /// the bursts' need.
+    const WANDER_M_MAX: i64 = signed_us(1_350);
+    const WANDER_E_MAX: i64 = signed_us(1_250);
+
     /// A wandering edge's need, frame by frame.
     type Need = fn(u64) -> i64;
     /// How late a frame's present call is made, frame by frame.
@@ -2475,7 +2608,7 @@ mod tests {
             .expect("the current key's entry")
     }
 
-    /// F-303 (Neon's test, 2026-11-23). On the DELL the latch edge wanders:
+    /// F-303. On the DELL the latch edge wanders:
     /// in bursts the path needs 1,050 µs of lead where it needs 850 µs
     /// between them, and a call now and then comes 320 µs late. As m
     /// descends past 1,050 µs, the bursts' frames land a refresh deeper
@@ -2503,7 +2636,10 @@ mod tests {
             let case = format!("{name}: m {m}, {counts:?}, {:?}", entry.counts());
             assert_eq!(sim.pacer.floor(), Some(1), "{case}");
             assert!(m >= long_need(120), "m covers the bursts: {case}");
+            assert!(m <= WANDER_M_MAX, "m stops a step past them: {case}");
             assert!(entry.counts().steps_up >= 1, "{case}");
+            assert!(counts.rise_checks_proven >= 1, "{case}");
+            assert!(entry.counts().proven_misses >= 1, "{case}");
             assert_eq!(counts.floor_rises, 0, "{case}");
             // The late calls land a refresh deeper once m has less than
             // 320 µs to spare: the host's cost misses, which drain.
@@ -2534,6 +2670,8 @@ mod tests {
                 let case = format!("{name}, G {gpu}: E {e}, {counts:?}, {:?}", entry.counts());
                 assert_eq!(sim.pacer.floor(), Some(1), "{case}");
                 assert!(e >= long_need(120), "E covers the bursts: {case}");
+                assert!(e <= WANDER_E_MAX, "E stops a step past them: {case}");
+                assert!(counts.rise_checks_proven >= 1, "{case}");
                 assert_eq!(counts.floor_rises, 0, "{case}");
                 assert!(sim.last_late(1_000).iter().all(|&late| late == 1), "{case}");
             }
@@ -2651,6 +2789,496 @@ mod tests {
             "{counts:?}"
         );
         assert_eq!(sim.pacer.floor(), Some(2));
+    }
+
+    /// The DELL's call-lead pacer with a rise's check armed and not yet
+    /// planned: the path went a refresh deeper after 300 frames, and the
+    /// sim stopped on the reading that armed the check.
+    fn with_a_check() -> Sim {
+        let mut sim = dell(600 * US);
+        sim.run(300);
+        sim.deadline += DELL.period_ns;
+        sim.stop = Some(|pacer| pacer.check.is_some_and(|check| !check.planned));
+        sim.run(100);
+        assert!(sim.stopped, "a check");
+        sim.stop = None;
+        sim.stopped = false;
+        sim
+    }
+
+    /// Decide by hand from the sim's clock, waking on time, until a frame
+    /// starts: the clock is then at its start.
+    fn start_by_hand(sim: &mut Sim) -> PaceStart {
+        loop {
+            match sim.pacer.decide(sim.now, WORK) {
+                PaceDecision::Start(start) => return start,
+                PaceDecision::WaitUntil(at) => sim.now = at,
+                other => panic!("{other:?} at {}", sim.now),
+            }
+        }
+    }
+
+    /// Start the check's frame by hand and make its present call at its
+    /// instant: returns its id and start.
+    fn call_the_check(sim: &mut Sim) -> (u64, PaceStart) {
+        let start = start_by_hand(sim);
+        assert!(sim.pacer.check.is_some_and(|check| check.planned));
+        let id = sim.frames + 1_000;
+        sim.now = start.call_ns;
+        sim.pacer
+            .on_present_called(id, start.call_ns - 100 * US, start.call_ns + 20 * US);
+        (id, start)
+    }
+
+    /// Rule 1 holds for the rise's check: a host that wakes 0.7 ms late on
+    /// every wait (more than the 0.5 ms tolerance) still starts the check's
+    /// frame by its second wait, called at the ceiling and with its build's
+    /// time still ahead of the call. The plan at the ceiling is made once;
+    /// a late wake plans it again from the wake, on a refresh it can make.
+    #[test]
+    fn a_host_waking_late_still_starts_the_checks_frame() {
+        let mut sim = with_a_check();
+        let ceiling = sim.pacer.reserve().ceiling_ns().expect("a ceiling");
+        let tolerance = (WORK / 2).max(PACE_MAX_SPIN_NS);
+        let mut now = sim.now;
+        let mut waits = 0;
+        let start = loop {
+            match sim.pacer.decide(now, WORK) {
+                PaceDecision::Start(start) => break start,
+                PaceDecision::WaitUntil(at) => {
+                    waits += 1;
+                    assert!(waits <= 2, "still waiting after {waits} late wakes");
+                    now = at + 700 * US;
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        assert!(sim.pacer.check.is_some_and(|check| check.planned));
+        assert_eq!(start.reserve_ns, ceiling);
+        assert!(start.lead_held);
+        assert_eq!(start.call_ns, add_signed(start.target_ns, -ceiling));
+        assert!(
+            start.call_ns + tolerance >= now + WORK,
+            "called {} µs after the wake",
+            (start.call_ns - now) / US
+        );
+    }
+
+    /// A stall long enough that the check's frame is planned again after
+    /// idle drops the check: that frame says nothing of a stream's path.
+    #[test]
+    fn a_stall_into_idle_drops_the_rise_check() {
+        let mut sim = with_a_check();
+        let ceiling = sim.pacer.reserve().ceiling_ns().expect("a ceiling");
+        let PaceDecision::WaitUntil(at) = sim.pacer.decide(sim.now, WORK) else {
+            panic!("a wait for the check's frame");
+        };
+        assert!(sim.pacer.plan.is_some_and(|plan| plan.lead.check));
+        sim.now = at + 100 * MS;
+        let start = start_by_hand(&mut sim);
+        assert!(sim.pacer.check.is_none());
+        assert!(!sim.pacer.pending.expect("started").lead.check);
+        assert!(start.reserve_ns < ceiling, "{start:?}");
+    }
+
+    /// A check whose frame was ours to miss (here its call, made 3 ms late:
+    /// a cost miss) raises nothing and steps nothing: it is dropped, and
+    /// the rise is read and checked again.
+    #[test]
+    fn a_check_frame_called_late_is_dropped() {
+        let mut sim = with_a_check();
+        let counts = sim.pacer.counts();
+        let steps = dell_entry(&sim).counts().steps_up;
+        sim.call_late = 3 * MS;
+        sim.run(1);
+        sim.call_late = 0;
+        sim.stop = Some(|pacer| pacer.check.is_none());
+        sim.run(10);
+        assert!(sim.stopped, "the check settled");
+        sim.stop = None;
+        sim.stopped = false;
+        let after = sim.pacer.counts();
+        assert_eq!(after.rise_checks_deep, counts.rise_checks_deep, "{after:?}");
+        assert_eq!(after.rise_checks_kept, counts.rise_checks_kept, "{after:?}");
+        assert_eq!(after.floor_rises, counts.floor_rises, "{after:?}");
+        assert_eq!(dell_entry(&sim).counts().steps_up, steps);
+        assert_eq!(sim.pacer.floor(), Some(1));
+        sim.run(100);
+        let after = sim.pacer.counts();
+        assert_eq!(after.rise_checks, counts.rise_checks + 1, "{after:?}");
+        assert_eq!(after.rise_checks_deep, counts.rise_checks_deep + 1);
+        assert_eq!(sim.pacer.floor(), Some(2));
+    }
+
+    /// Every way a check's frame can fail to settle it drops the check, so
+    /// none is left to block the next: abandoned before its call, read with
+    /// no presented time, read queued behind a skip, or given up unread.
+    #[test]
+    fn a_check_whose_frame_cannot_settle_it_is_dropped() {
+        // Abandoned: no drawable, no call.
+        let mut sim = with_a_check();
+        start_by_hand(&mut sim);
+        sim.pacer.abandon();
+        assert!(sim.pacer.check.is_none(), "abandoned");
+
+        // Read with no presented time.
+        let mut sim = with_a_check();
+        let (id, _) = call_the_check(&mut sim);
+        assert!(sim.pacer.on_reading(id, None).is_none());
+        assert!(sim.pacer.check.is_none(), "no reading");
+
+        // Read queued: a frame planned before a skip still draining.
+        let mut sim = with_a_check();
+        let (id, start) = call_the_check(&mut sim);
+        sim.pacer.judge_from = Some(start.target_ns + DELL.period_ns);
+        sim.pacer
+            .on_reading(id, Some(start.target_ns + DELL.period_ns));
+        assert!(sim.pacer.check.is_none(), "queued");
+
+        // Given up: its slot taken while its reading is still out.
+        let mut sim = with_a_check();
+        let (id, _) = call_the_check(&mut sim);
+        let given_up = sim.pacer.counts().given_up;
+        for next in 1..=UNREAD_SLOTS as u64 {
+            assert!(sim.pacer.check.is_some(), "frame {next}");
+            let start = start_by_hand(&mut sim);
+            sim.now = start.call_ns;
+            sim.pacer.on_present_called(
+                id + next,
+                start.call_ns - 100 * US,
+                start.call_ns + 20 * US,
+            );
+        }
+        assert!(sim.pacer.counts().given_up > given_up);
+        assert!(sim.pacer.check.is_none(), "given up");
+    }
+
+    /// A new path or display drops the check, and the rise's count, with
+    /// the frames in flight: a rise read on the key being left is not the
+    /// next key's to check. The check's frame keeps its mark, so its
+    /// reading settles nothing and the reserve does not read it. A new
+    /// display starts its floor, and the probe the floor had, over.
+    #[test]
+    fn a_new_path_or_display_drops_the_rise_check() {
+        let path = PacePath {
+            full_screen: true,
+            ..PacePath::WINDOWED
+        };
+        // Not yet planned.
+        let mut sim = with_a_check();
+        sim.pacer.rise = Some((2, 2));
+        sim.pacer.set_path(path);
+        assert!(sim.pacer.check.is_none(), "path, unplanned");
+        assert_eq!(sim.pacer.rise, None);
+        // Its frame called, its reading out.
+        let mut sim = with_a_check();
+        let (id, start) = call_the_check(&mut sim);
+        sim.pacer.set_path(path);
+        assert!(sim.pacer.check.is_none(), "path, in flight");
+        let (counts, entry) = (sim.pacer.counts(), dell_entry(&sim).counts());
+        let reading = sim
+            .pacer
+            .on_reading(id, Some(start.target_ns + 2 * DELL.period_ns))
+            .expect("a reading");
+        assert_eq!(reading.landing, Landing::CompositorMiss);
+        let after = sim.pacer.counts();
+        assert_eq!(after.floor_rises, counts.floor_rises, "{after:?}");
+        assert_eq!(after.rise_checks_deep, counts.rise_checks_deep);
+        assert_eq!(dell_entry(&sim).counts(), entry, "the reserve read it");
+        // A new display.
+        let mut sim = with_a_check();
+        sim.pacer.floor_probed = true;
+        sim.pacer.follow(LG);
+        assert!(sim.pacer.check.is_none(), "display");
+        assert!(!sim.pacer.floor_probed);
+    }
+
+    /// F-303's ratchet: a compositor stall of 7 to 9 frames every 2,000
+    /// (12 s on the DELL) lands its first judged frames a refresh deep at
+    /// every lead, the ceiling's too, and ends before the rise's check
+    /// lands, at the floor. The check suspects the lead; the frames after
+    /// it land on time and clear it, so nothing steps, however many stalls
+    /// come. Stepping on the check alone took m to the ceiling (+3.6 ms)
+    /// and E up 2.1 ms in the reviewer's run.
+    #[test]
+    fn a_compositor_stall_does_not_ratchet_the_lead() {
+        const fn stall_need(id: u64, frames: u64) -> i64 {
+            (if id >= 1_200 && id % 2_000 < frames {
+                5_500
+            } else {
+                850
+            }) * US as i64
+        }
+        const fn seven(id: u64) -> i64 {
+            stall_need(id, 7)
+        }
+        const fn nine(id: u64) -> i64 {
+            stall_need(id, 9)
+        }
+        let cases: [(&str, Need); 2] = [("7 frames", seven), ("9 frames", nine)];
+        for (name, need) in cases {
+            for gpu in [None, Some(300 * US)] {
+                let mut sim = match gpu {
+                    Some(gpu) => Sim::gpu_end(DELL, 1, 850 * US as i64, 600 * US, gpu),
+                    None => Sim::new(DELL, 1, 850 * US as i64, 600 * US),
+                };
+                sim.need_of = Some(need);
+                sim.run(1_200 + 20 * 2_000);
+                let counts = sim.pacer.counts();
+                let entry = dell_entry(&sim);
+                let lead = sim.pacer.reserve().reserve_ns().expect("m");
+                let case = format!(
+                    "{name}, G {gpu:?}: {lead}, {counts:?}, {:?}",
+                    entry.counts()
+                );
+                assert!(counts.rise_checks_kept >= 10, "{case}");
+                assert_eq!(counts.rise_checks_proven, 0, "{case}");
+                assert_eq!(entry.counts().proven_misses, 0, "{case}");
+                assert!(lead <= STALL_LEAD_MAX, "{case}");
+                assert_eq!(sim.pacer.floor(), Some(1), "{case}");
+            }
+        }
+    }
+
+    /// The most m and E may end at after the stalls: where the path's
+    /// 850 µs need puts them.
+    const STALL_LEAD_MAX: i64 = signed_us(1_000);
+
+    /// A suspected lead goes with the floor it was read on and with the
+    /// key: a floor change or a new path clears it, and nothing steps.
+    #[test]
+    fn a_floor_change_or_a_new_path_clears_a_suspected_lead() {
+        let suspected = || {
+            let mut sim = Sim::new(DELL, 1, 850 * US as i64, 600 * US);
+            sim.need_of = Some(long_need);
+            sim.stop = Some(|pacer| pacer.suspect.is_some());
+            sim.run(4_000);
+            assert!(sim.stopped, "a lead suspected");
+            sim
+        };
+        let mut sim = suspected();
+        let proven = sim.pacer.counts().rise_checks_proven;
+        sim.pacer.set_path(PacePath {
+            full_screen: true,
+            ..PacePath::WINDOWED
+        });
+        assert!(sim.pacer.suspect.is_none(), "path");
+        let mut sim = suspected();
+        let frame = sim
+            .pacer
+            .unread
+            .iter()
+            .flatten()
+            .copied()
+            .next()
+            .expect("a frame in flight");
+        let floor = sim.pacer.floor();
+        sim.pacer.on_reading(frame.id, Some(frame.target_ns));
+        assert_ne!(sim.pacer.floor(), floor, "the floor moved");
+        assert!(sim.pacer.suspect.is_none(), "floor");
+        assert_eq!(sim.pacer.counts().rise_checks_proven, proven);
+    }
+
+    /// A check still pending when the floor moves is dropped: its rise was
+    /// read against the old floor.
+    #[test]
+    fn a_floor_change_drops_a_pending_check() {
+        let mut sim = with_a_check();
+        call_the_check(&mut sim);
+        let frame = sim
+            .pacer
+            .unread
+            .iter()
+            .flatten()
+            .copied()
+            .find(|frame| !frame.lead.check)
+            .expect("a frame planned before the check's");
+        let floor = sim.pacer.floor();
+        sim.pacer.on_reading(frame.id, Some(frame.target_ns));
+        assert_ne!(sim.pacer.floor(), floor, "the floor moved");
+        assert!(sim.pacer.check.is_none());
+    }
+
+    /// A check frame read after the display went quiet past the idle gap
+    /// says nothing of a stream's path: its check is dropped, raising and
+    /// suspecting nothing.
+    #[test]
+    fn a_check_frame_read_after_idle_is_dropped() {
+        let mut sim = with_a_check();
+        let (id, start) = call_the_check(&mut sim);
+        let counts = sim.pacer.counts();
+        let late = IDLE_GAP_PERIODS + 2;
+        let reading = sim
+            .pacer
+            .on_reading(id, Some(start.target_ns + late * DELL.period_ns))
+            .expect("a reading");
+        assert_eq!(reading.landing, Landing::Off);
+        assert!(sim.pacer.check.is_none());
+        assert!(sim.pacer.suspect.is_none());
+        let after = sim.pacer.counts();
+        assert_eq!(after.floor_rises, counts.floor_rises, "{after:?}");
+        assert_eq!(after.rise_checks_deep, counts.rise_checks_deep);
+        assert_eq!(after.rise_checks_kept, counts.rise_checks_kept);
+    }
+
+    /// The pacer judges its check frame's landing as the reserve judges
+    /// its own: on time at or under the floor; a cost miss when its call
+    /// came back past the slack; on the GPU-end plan a GPU miss when its
+    /// G-time ran past the prediction by more than the excess or was not
+    /// known; two or more refreshes late a stretch; else the display's.
+    #[test]
+    fn the_check_frame_is_judged_as_the_reserve_judges() {
+        let mut sim = Sim::gpu_end(DELL, 1, 850 * US as i64, 600 * US, 300 * US);
+        sim.run(300);
+        let target_ns = sim.now;
+        let frame = |returned_after: u64, gpu_ns: Option<u64>| Unread {
+            id: 0,
+            target_ns,
+            reserve_ns: signed_us(4_000),
+            returned_ns: target_ns - 4_000 * US + returned_after,
+            on_grid: true,
+            after_idle: false,
+            lead: Lead {
+                gpu_predicted_ns: Some(300 * US),
+                held: true,
+                check: true,
+                ..Lead::default()
+            },
+            submitted_ns: target_ns - 4_100 * US,
+            gpu_ns,
+        };
+        let on_time = frame(20 * US, Some(300 * US));
+        let landing = |pacer: &Pacer, frame: &Unread, late| pacer.check_landing(frame, late, 1);
+        assert_eq!(landing(&sim.pacer, &on_time, 1), Landing::Clean);
+        assert_eq!(landing(&sim.pacer, &on_time, 2), Landing::CompositorMiss);
+        assert_eq!(landing(&sim.pacer, &on_time, 3), Landing::Stretch);
+        let late_call = frame(PACED_CALL_SLACK_NS + 20 * US, Some(300 * US));
+        assert_eq!(landing(&sim.pacer, &late_call, 2), Landing::CostMiss);
+        let spike = frame(20 * US, Some(300 * US + GPU_MISS_EXCESS_NS + US));
+        assert_eq!(landing(&sim.pacer, &spike, 2), Landing::GpuMiss);
+        assert_eq!(landing(&sim.pacer, &spike, 3), Landing::GpuMiss);
+        assert_eq!(
+            landing(&sim.pacer, &frame(20 * US, None), 2),
+            Landing::GpuMiss
+        );
+        sim.pacer.set_plan(PacePlan::Call);
+        assert_eq!(landing(&sim.pacer, &spike, 2), Landing::CompositorMiss);
+    }
+
+    /// A check whose own reading moves the floor (the readings at the old
+    /// floor age out of the window as it lands) is kept only when it lands
+    /// at the floor its rise was read against: landing between that floor
+    /// and the rise's level, it shows neither a deeper path nor a lead too
+    /// low, and is dropped.
+    #[test]
+    fn a_check_is_kept_only_at_the_floor_its_rise_was_read_against() {
+        let mut sim = with_a_check();
+        sim.pacer.check.as_mut().expect("a check").level = 3;
+        let (id, start) = call_the_check(&mut sim);
+        let presented = start.target_ns + 2 * DELL.period_ns;
+        sim.pacer.window.clear();
+        sim.pacer.window.push(presented - FLOOR_SPAN_NS - MS, 1);
+        sim.pacer.window.push(presented - 10 * MS, 3);
+        let counts = sim.pacer.counts();
+        let reading = sim
+            .pacer
+            .on_reading(id, Some(presented))
+            .expect("a reading");
+        assert_eq!(reading.floor, 2, "the old floor aged out");
+        let after = sim.pacer.counts();
+        assert_eq!(after.rise_checks_kept, counts.rise_checks_kept, "{after:?}");
+        assert_eq!(after.rise_checks_deep, counts.rise_checks_deep, "{after:?}");
+        assert!(sim.pacer.check.is_none());
+    }
+
+    /// The floor moving takes back the probe it had: on a floor raised
+    /// again, m holds until a probe has run there.
+    #[test]
+    fn a_floor_change_takes_back_the_probe() {
+        let mut sim = dell(600 * US);
+        sim.run(300);
+        sim.deadline += DELL.period_ns;
+        sim.run(20);
+        assert_eq!(sim.pacer.floor(), Some(2));
+        sim.pacer.probe_at = Some(sim.now);
+        sim.stop = Some(|pacer| pacer.floor_probed);
+        sim.run(600);
+        assert!(sim.stopped, "probed");
+        sim.stopped = false;
+        sim.deadline += DELL.period_ns;
+        sim.stop = Some(|pacer| pacer.floor() == Some(3));
+        sim.run(100);
+        assert!(sim.stopped, "a deeper floor");
+        assert!(!sim.pacer.floor_probed);
+    }
+
+    /// On the GPU-end plan a kept check steps E from the lead the rise was
+    /// read at only when that lead was E's: planned with E, or held at the
+    /// call minimum (E too low for it). A lead held at the ceiling, cold, or
+    /// from another key steps nothing. On the call-lead plan it steps m
+    /// from the frame's own m.
+    #[test]
+    fn a_check_steps_e_only_from_es_own_lead() {
+        let mut sim = Sim::gpu_end(DELL, 1, 850 * US as i64, 600 * US, 300 * US);
+        sim.run(300);
+        let frame = |held: bool, held_at_minimum: bool| Unread {
+            id: 0,
+            target_ns: sim.now,
+            reserve_ns: signed_us(900),
+            returned_ns: sim.now,
+            on_grid: true,
+            after_idle: false,
+            lead: Lead {
+                margin_ns: Some(signed_us(300)),
+                held,
+                held_at_minimum,
+                ..Lead::default()
+            },
+            submitted_ns: sim.now,
+            gpu_ns: None,
+        };
+        let step_from = |pacer: &Pacer, frame: &Unread| {
+            pacer.check_of(frame, 2, 1).expect("a check").step_from_ns
+        };
+        assert_eq!(
+            step_from(&sim.pacer, &frame(false, false)),
+            Some(signed_us(300))
+        );
+        assert_eq!(
+            step_from(&sim.pacer, &frame(true, true)),
+            Some(signed_us(300))
+        );
+        assert_eq!(step_from(&sim.pacer, &frame(true, false)), None);
+        sim.pacer.set_plan(PacePlan::Call);
+        assert_eq!(
+            step_from(&sim.pacer, &frame(true, false)),
+            Some(signed_us(900))
+        );
+    }
+
+    /// A raised floor's probe falls due on frames that each come after idle
+    /// (a stream 5 refreshes apart: 33 frames a second on the DELL). No
+    /// queue stands in front of them, so the probe counts as run, and m
+    /// descends against the floor they read.
+    #[test]
+    fn a_probe_due_after_idle_lets_m_descend() {
+        let mut sim = dell(600 * US);
+        sim.run(300);
+        sim.deadline += DELL.period_ns;
+        sim.run(20);
+        assert_eq!(sim.pacer.floor(), Some(2));
+        assert!(!sim.pacer.floor_probed);
+        let (steps, m) = (
+            dell_entry(&sim).counts().steps_down,
+            sim.pacer.reserve().reserve_ns().expect("m"),
+        );
+        for _ in 0..3_000 {
+            sim.after_idle(5 * DELL.period_ns);
+        }
+        assert_eq!(sim.pacer.floor(), Some(2));
+        assert!(sim.pacer.floor_probed);
+        assert!(dell_entry(&sim).counts().steps_down > steps);
+        assert!(sim.pacer.reserve().reserve_ns().expect("m") < m);
     }
 
     /// No step down while the floor stands above the grid's lowest, until a
@@ -3744,6 +4372,7 @@ mod tests {
         assert!((sim.frames_per_refresh(last, sim.starts.len()) - 1.0).abs() < 1e-9);
         assert_eq!(sim.pacer.floor(), Some(2));
         assert!(counts.acquire_moves - before.acquire_moves <= 2 * u64::from(MOVES_IN_A_ROW));
+        assert!(counts.acquire_kept > before.acquire_kept, "{counts:?}");
     }
 
     /// Two moves before the reading of the miss before them (the DELL, read
