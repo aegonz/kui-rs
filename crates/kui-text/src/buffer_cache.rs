@@ -363,7 +363,7 @@ impl ShapedText {
         if self.fit.rtl || self.fit.untracked_width > width {
             return false;
         }
-        !crate::shaped_text_cache::ellipsis_truncates(style)
+        !crate::text_key::ellipsis_truncates(style)
             || (width > 0.0 && self.fit.line_count <= style.shape.max_lines)
     }
 

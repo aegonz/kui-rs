@@ -37,11 +37,11 @@ mod qos;
 mod raster;
 mod raster_faces;
 mod separators;
-mod shaped_text_cache;
 mod style;
-mod system;
 #[cfg(feature = "testing")]
 pub mod testing;
+mod text_buffer;
+mod text_key;
 
 pub(crate) use buffer_cache::PositionedGlyph;
 pub use buffer_cache::{GlyphRun, ShapedText};
@@ -64,8 +64,8 @@ pub use prewarm::{
 };
 pub use raster::{FaceKey, GlyphRasterizer, RasterFont, RasterImage};
 pub use raster_faces::{RasterError, RasterFaces};
-pub use shaped_text_cache::{MAX_EXACT_PX, TextKey, WidthKey};
 pub use style::{
     FontStyle, FontWeight, ShapeAttrs, TextDecoration, TextOverflow, TextShaping, TextStyle,
 };
-pub(crate) use system::TextBuffer;
+pub(crate) use text_buffer::TextBuffer;
+pub use text_key::{MAX_EXACT_PX, TextKey, WidthKey};

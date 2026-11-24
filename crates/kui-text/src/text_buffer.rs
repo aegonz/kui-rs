@@ -75,7 +75,7 @@ impl TextBuffer {
         // normalized width (1px-quantized for wrap/clip text, exact for
         // ellipsis text) so every occupant of a shaped-text cache lane —
         // on both the measure and render sides — saw the identical wrap
-        // input. See `shaped_text_cache::shaping_max_width`.
+        // input. See `text_key::shaping_max_width`.
         //
         // F4: unconstrained is `None`, never `Some(f32::MAX)`. cosmic-text
         // anchors RTL lines at the wrap width (`start_x = line_width`), so
@@ -87,7 +87,7 @@ impl TextBuffer {
         let width = if style.shape.max_lines == 1 {
             None
         } else {
-            crate::shaped_text_cache::shaping_max_width(style, max_width)
+            crate::text_key::shaping_max_width(style, max_width)
         };
         let buffer = shape_buffer(font_system, &display_text, style, width);
 

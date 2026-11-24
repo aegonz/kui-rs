@@ -40,9 +40,9 @@ use crate::numeric::{NumericFace, NumericKey};
 use crate::prewarm::{FontSpec, PREWARM_SAMPLE, TemplateKey, template_glyphs_of};
 use crate::raster::{FaceKey, RasterFont};
 use crate::separators::guard_paragraph_separators;
-use crate::shaped_text_cache::{KeyHashBuilder, WidthKey};
 use crate::style::{TextShaping, TextStyle};
-use crate::system::{caret_x_in_line, push_caret_stops, text_style_to_attrs};
+use crate::text_buffer::{caret_x_in_line, push_caret_stops, text_style_to_attrs};
+use crate::text_key::{KeyHashBuilder, WidthKey};
 use crate::{PositionedGlyph, ShapedText, TextBuffer, TextCounters, TextKey};
 
 /// Entries a shape cache holds, until the cache is bounded by bytes.
@@ -1739,7 +1739,7 @@ mod tests {
             WidthKey::Unbounded,
             "single-line clip text"
         );
-        let max = crate::shaped_text_cache::MAX_EXACT_PX;
+        let max = crate::text_key::MAX_EXACT_PX;
         assert_eq!(key(&style, Some(max)), WidthKey::Px(max));
         assert_eq!(key(&style, Some(max + 1)), WidthKey::Unbounded);
         assert_eq!(key(&style, None), WidthKey::Unbounded);
