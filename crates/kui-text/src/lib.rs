@@ -23,6 +23,7 @@
 
 mod buffer_cache;
 mod builder;
+#[cfg(test)]
 mod counters;
 pub mod edit;
 mod engine;
@@ -51,9 +52,8 @@ pub use builder::{
     CURATED_FALLBACK_FAMILIES, CURATED_SYMBOL_FAMILIES, FONTS_THREAD, FontLibraryBuilder,
     LibraryBuild, PendingLibrary, SystemFonts,
 };
-pub use counters::TextCounters;
 #[cfg(test)]
-pub(crate) use counters::note_shape;
+pub(crate) use counters::{TextCounters, note_shape};
 pub use engine::{LineBox, StyleId, TextEngine};
 pub use family::FontFamily;
 pub use font_match_scans::FontMatchScans;

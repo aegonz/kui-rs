@@ -207,7 +207,7 @@ impl Rig {
     }
 
     fn shapes(&mut self) -> u64 {
-        self.engine().counters().shape_invocations
+        self.engine().shape_invocations()
     }
 
     fn set_width(&mut self, width: f32) {

@@ -113,7 +113,7 @@ fn an_engine_hit_allocates_nothing() {
     // Control: the misses allocate, so the counter sees this thread's work.
     let before = allocations();
     frame(&mut engine);
-    let misses = engine.counters().shape_invocations;
+    let misses = engine.shape_invocations();
     assert!(misses >= 9, "anchor: the first frame shapes ({misses})");
     assert!(allocations() - before > 0, "a miss allocates");
 
@@ -122,7 +122,7 @@ fn an_engine_hit_allocates_nothing() {
         frame(&mut engine);
     }
     assert_eq!(
-        engine.counters().shape_invocations,
+        engine.shape_invocations(),
         misses,
         "every later lookup hits"
     );
@@ -180,7 +180,7 @@ fn place_allocates_nothing() {
     black_box(engine.shape("187.42", id, None, 1.0));
     assert!(allocations() - before > 0, "a shape miss allocates");
 
-    let shapes = engine.counters().shape_invocations;
+    let shapes = engine.shape_invocations();
     let before = allocations();
     for _ in 0..10 {
         black_box(frame(&mut engine, &mut out));
@@ -190,5 +190,5 @@ fn place_allocates_nothing() {
         0,
         "allocations in 10,000 changed prices read, placed and located"
     );
-    assert_eq!(engine.counters().shape_invocations, shapes, "and no shape");
+    assert_eq!(engine.shape_invocations(), shapes, "and no shape");
 }

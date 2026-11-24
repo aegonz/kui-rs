@@ -587,12 +587,9 @@ fn re_measuring_warm_labels_allocates_nothing() {
         delta.reset();
     };
     again(&mut phases, &mut delta);
-    let shapes = phases.text().expect("text").counters().shape_invocations;
+    let shapes = phases.text().expect("text").shape_invocations();
     assert_eq!(allocations(|| again(&mut phases, &mut delta)), 0);
-    assert_eq!(
-        phases.text().expect("text").counters().shape_invocations,
-        shapes
-    );
+    assert_eq!(phases.text().expect("text").shape_invocations(), shapes);
 }
 
 /// F-211a: resize steps over widths already seen allocate nothing; the
