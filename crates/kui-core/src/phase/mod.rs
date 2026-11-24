@@ -160,7 +160,7 @@ use edges::{Edges, Fwd, LANES, OVERLAY_PAINT, OVERLAY_PROPS, Reader};
 use hit::Change;
 use measure::{Dry, Entry, Layout, MAX_NESTING, Nest, rect_size};
 use memo::{CHECK, Env, Memos, STALE};
-use state::{StateKey, States};
+use state::{Freed, StateKey, States};
 
 /// The lanes, as types: a reader's lane is its [`Rd`]'s.
 pub mod lane {
@@ -2859,8 +2859,11 @@ impl Lease<'_> {
 
     /// Remove a state and drop it, with the inboxes and memos it owns (a
     /// memo's edges with it); its locals' and memos' ids are free to
-    /// reuse, and a read of one of its memos panics. Returns whether it
-    /// existed. The inboxes go first (each closed, its id freed), so a
+    /// reuse, and a read of one of its memos panics. Their edges go with
+    /// them (F-370): a reader still mounted keeps its other reads, so a
+    /// later state that takes the ids wakes none of the old readers, and a
+    /// first write there is classed by its own readers alone. Returns
+    /// whether it existed. The inboxes go first (each closed, its id freed), so a
     /// state whose drop joins its feed thread finds that thread's pushes
     /// refused, not waiting on a full inbox. The state is dropped, not
     /// handed back, so no local whose id was freed can move into another
@@ -2880,9 +2883,12 @@ impl Lease<'_> {
             visits,
             ..
         } = phases;
-        states.remove(id, |memo| {
-            edges.remove_memo(&tree.table, memo, visits);
-            memos.remove(memo);
+        states.remove(id, |freed| match freed {
+            Freed::Memo(memo) => {
+                edges.remove_memo(&tree.table, memo, visits);
+                memos.remove(memo);
+            }
+            Freed::Source(src) => edges.free_source(&tree.table, src, visits),
         })
     }
 

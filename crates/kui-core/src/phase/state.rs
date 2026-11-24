@@ -397,6 +397,15 @@ impl<S: Send + 'static> StateCx<'_, S> {
     }
 }
 
+/// What a removed state frees ([`States::remove`]), in that order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Freed {
+    /// One of its memos.
+    Memo(MemoKey),
+    /// One of its locals' or memos' source ids.
+    Source(u32),
+}
+
 /// A window's states, by [`StateId`].
 pub(crate) struct States {
     slab: Slab<StateBox>,
@@ -451,13 +460,13 @@ impl States {
         }
     }
 
-    /// Remove a state and drop it, handing each of its memos to `gone`;
-    /// its locals' and memos' ids are free to reuse. Returns whether it
-    /// existed.
+    /// Remove a state and drop it, handing `gone` each of its memos, then
+    /// each of its locals' and memos' ids, which are free to reuse.
+    /// Returns whether it existed.
     pub(crate) fn remove<S: Send + 'static>(
         &mut self,
         id: StateId<S>,
-        gone: impl FnMut(MemoKey),
+        mut gone: impl FnMut(Freed),
     ) -> bool {
         if self.get(id).is_none() {
             return false;
@@ -465,7 +474,12 @@ impl States {
         let Some(state) = self.slab.remove(id.handle) else {
             return false;
         };
-        state.memos.into_iter().for_each(gone);
+        for memo in state.memos {
+            gone(Freed::Memo(memo));
+        }
+        for &src in &state.locals {
+            gone(Freed::Source(src));
+        }
         self.sources.free.extend(state.locals);
         true
     }

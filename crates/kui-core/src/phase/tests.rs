@@ -697,33 +697,167 @@ fn a_full_change_set_names_its_setting() {
         .collect();
 }
 
-/// A local's id is freed with its state; the next local to take it marks
-/// the old reader once (a spurious run), whose commit drops the stale edge.
-#[test]
-fn a_reused_source_id_reruns_its_old_reader_once() {
-    let mut w = Window::new(config(), 0, 0);
-    let old = w.phases.lease().insert_state(|cx| Cells {
-        locals: Box::new([cx.local(1)]),
+/// A state of one local holding `value`.
+fn one_local(w: &mut Window, value: u64) -> (StateId<Cells>, u32) {
+    let st = w.phases.lease().insert_state(|cx| Cells {
+        locals: Box::new([cx.local(value)]),
         latest: Box::default(),
     });
+    let src = w.phases.lease().state(st).expect("inserted").locals[0].src();
+    (st, src)
+}
+
+/// A local's id is freed with its state, and its edges with it (F-370):
+/// the next local to take the id wakes no old reader, here one that
+/// stopped reading it without running.
+#[test]
+fn a_reused_source_id_runs_no_old_reader() {
+    let mut w = Window::new(config(), 0, 0);
+    let (old, freed) = one_local(&mut w, 1);
     let reader = w.probe(Probe::reading(old, PAINT, &[Src::L(0)]));
-    let runs = w.runs(reader)[PAINT as usize];
+    let runs = w.runs(reader);
     // The reader stops reading it without running, then the state goes.
     let mut lease = w.phases.lease();
     lease.body_mut::<Probe>(reader).unwrap().reads[PAINT as usize].clear();
     assert!(lease.remove_state(old));
-    let new = lease.insert_state(|cx| Cells {
-        locals: Box::new([cx.local(2)]),
-        latest: Box::default(),
-    });
-    lease.update(new, |cells, marks| cells.locals[0].set(marks, 3));
-    w.frame();
-    assert_eq!(w.runs(reader)[PAINT as usize], runs + 1, "one spurious run");
+    assert_eq!(w.phases.reads(reader, PAINT).count(), 0, "its edge went");
+    w.phases.check_edges().unwrap();
+    let (new, taken) = one_local(&mut w, 2);
+    assert_eq!(taken, freed, "the id is reused");
     w.phases
         .lease()
-        .update(new, |cells, marks| cells.locals[0].set(marks, 4));
+        .update(new, |cells, marks| cells.locals[0].set(marks, 3));
+    assert_eq!(w.phases.pending_class(), DemandClass::None, "no reader");
     w.frame();
-    assert_eq!(w.runs(reader)[PAINT as usize], runs + 1, "and no more");
+    assert_eq!(w.runs(reader), runs, "no spurious run");
+    w.phases.check_edges().unwrap();
+}
+
+/// A state removed in the lease that unmounts its reader: the unmount
+/// took the reader's edges, and the removal clears the freed id's summary
+/// (F-370), so the first write to a later local that takes the id is
+/// classed by its new reader alone (Paint, not the old reader's Measure).
+#[test]
+fn a_freed_id_starts_with_no_summary() {
+    let mut w = Window::new(config(), 0, 0);
+    let (old, freed) = one_local(&mut w, 1);
+    let old_reader = w.probe(Probe::reading(old, MEASURE, &[Src::L(0)]));
+    let mut lease = w.phases.lease();
+    lease.unmount(old_reader).unwrap();
+    assert!(lease.remove_state(old));
+    w.frame();
+    w.phases.check_edges().unwrap();
+    let (new, taken) = one_local(&mut w, 2);
+    assert_eq!(taken, freed, "the id is reused");
+    let reader = w.probe(Probe::reading(new, PAINT, &[Src::L(0)]));
+    let runs = w.runs(reader);
+    let walked = w.phases.visits().edges_walked();
+    w.phases
+        .lease()
+        .update(new, |cells, marks| cells.locals[0].set(marks, 3));
+    assert_eq!(w.phases.pending_class(), DemandClass::Paint);
+    w.frame();
+    assert_eq!(w.phases.visits().edges_walked() - walked, 1, "its reader's");
+    let mut expected = runs;
+    expected[PAINT as usize] += 1;
+    assert_eq!(w.runs(reader), expected, "the new reader's Paint alone");
+    w.phases.check_edges().unwrap();
+}
+
+/// A reader left mounted on a removed state's local (what
+/// `Lease::remove_state`'s callers should avoid) loses that edge with
+/// the removal (F-370): a write to a later local that takes the id wakes
+/// it no more, so it does not run to read the removed state.
+#[test]
+fn a_reader_left_on_a_removed_state_is_not_woken_by_its_reused_id() {
+    let mut w = Window::new(config(), 0, 0);
+    let (old, freed) = one_local(&mut w, 1);
+    let reader = w.probe(Probe::reading(old, PAINT, &[Src::L(0)]));
+    let runs = w.runs(reader);
+    assert!(w.phases.lease().remove_state(old));
+    assert_eq!(w.phases.reads(reader, PAINT).count(), 0, "its edge went");
+    w.phases.check_edges().unwrap();
+    w.frame();
+    let (new, taken) = one_local(&mut w, 2);
+    assert_eq!(taken, freed, "the id is reused");
+    w.phases
+        .lease()
+        .update(new, |cells, marks| cells.locals[0].set(marks, 3));
+    w.frame();
+    assert_eq!(w.runs(reader), runs, "not woken");
+    w.phases.check_edges().unwrap();
+}
+
+/// Reads a removed state's locals among a kept state's local, in Paint:
+/// `gone`'s 0, `kept`'s 0, `gone`'s 1, while `reads_gone` holds.
+struct Between {
+    gone: StateId<Cells>,
+    kept: StateId<Cells>,
+    reads_gone: bool,
+    paints: u32,
+}
+
+impl Body for Between {
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, _cx: &mut PaintCx<'_>) {
+        self.paints += 1;
+        let kept = &rd.state(self.kept).locals[0];
+        if self.reads_gone {
+            let gone = rd.state(self.gone);
+            rd.local(&gone.locals[0]);
+            rd.local(kept);
+            rd.local(&gone.locals[1]);
+        } else {
+            rd.local(kept);
+        }
+    }
+}
+
+/// Freeing a source closes up each live reader's list over the entry it
+/// named (F-370): a reader whose Paint read a removed state's two locals
+/// around a kept one keeps that one read alone, its reverse entry's back
+/// pointer moved with it, so the kept local's change still wakes it (the
+/// positive control), and the removed ids, taken again, do not.
+#[test]
+fn a_freed_source_closes_up_its_readers_lists() {
+    let mut w = Window::new(config(), 1, 0);
+    let gone = w.phases.lease().insert_state(|cx| Cells {
+        locals: Box::new([cx.local(1), cx.local(2)]),
+        latest: Box::default(),
+    });
+    let kept = w.st;
+    let body = Between {
+        gone,
+        kept,
+        reads_gone: true,
+        paints: 0,
+    };
+    let reader = w.mount(MountSpec::new(NodeKind::new(1)), body);
+    assert_eq!(w.phases.reads(reader, PAINT).count(), 3);
+    let kept_src = w.phases.lease().state(kept).unwrap().locals[0].src();
+    let mut lease = w.phases.lease();
+    lease.body_mut::<Between>(reader).unwrap().reads_gone = false;
+    assert!(lease.remove_state(gone));
+    assert_eq!(
+        w.phases.reads(reader, PAINT).collect::<Vec<_>>(),
+        [kept_src],
+        "the kept read alone"
+    );
+    w.phases.check_edges().unwrap();
+    let paints = |w: &mut Window| w.phases.tree.body::<Between>(reader).unwrap().paints;
+    let before = paints(&mut w);
+    w.set(0, 7);
+    w.frame();
+    assert_eq!(paints(&mut w), before + 1, "the kept local still wakes it");
+    let taken = w.phases.lease().insert_state(|cx| Cells {
+        locals: Box::new([cx.local(3), cx.local(4)]),
+        latest: Box::default(),
+    });
+    w.phases.lease().update(taken, |cells, marks| {
+        cells.locals[0].set(marks, 5);
+        cells.locals[1].set(marks, 6);
+    });
+    w.frame();
+    assert_eq!(paints(&mut w), before + 1, "the freed ids do not");
     w.phases.check_edges().unwrap();
 }
 
