@@ -708,11 +708,11 @@ pub struct Pacer {
     /// The skip due is that probe: applied, it is done; dropped after idle,
     /// it is due again.
     confirm_due: bool,
-    /// Boxed, as is `gpu`: the two hold about 2.7 KB that an unpaced loop
+    /// Boxed, as is `gpu`: the two hold about 5 KB that an unpaced loop
     /// never reads, kept out of the window loop's own struct so that its
-    /// other fields stay near its start (measured on the timing check:
-    /// host/idle_tick +1.18 % with them inline, +0.53 % boxed). One
-    /// allocation each, in [`Pacer::new`].
+    /// other fields stay near its start (measured on the timing check when
+    /// they held 2.7 KB: host/idle_tick +1.18 % with them inline, +0.53 %
+    /// boxed). One allocation each, in [`Pacer::new`].
     reserve: Box<ReserveController>,
     /// How the call lead is planned (rule 5).
     plan_kind: PacePlan,
@@ -797,6 +797,14 @@ impl Pacer {
             self.hold_in_flight();
             self.follow_key();
         }
+    }
+
+    /// A measurement arm (F-281): the GPU-end plan's judge compares a late
+    /// frame with the `rank`-th least clean GPU end lead of the lead window
+    /// ([`crate::ReserveController::set_judge_rank`]); 1, the least, is the
+    /// default.
+    pub fn set_judge_rank(&mut self, rank: u8) {
+        self.reserve.set_judge_rank(rank);
     }
 
     /// How the call lead is planned.

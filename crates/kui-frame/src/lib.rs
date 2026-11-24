@@ -119,11 +119,12 @@ pub use presented_join::{
 };
 pub use reserve::{
     CLEAN_FRAMES_PER_STEP_DOWN, FAST_CLEAN_FRAMES_PER_STEP_DOWN, GPU_MISS_EXCESS, GpuEndOutcome,
-    LEAD_WINDOW_FRAMES, Landing, MIN_FLOOR_SAMPLES, MISS_MEMORY, OSCILLATION_STEPS_UP,
-    PACED_CALL_SLACK, PACED_MARGIN_STEP_UP, PACED_RESERVE_MIN, PACED_RESERVE_START, PacePath,
-    PresentedOutcome, RESERVE_CEILING_CAP, RESERVE_FLOOR_GUARD, RESERVE_KEYS, RESERVE_START,
-    RESERVE_STEP_DOWN, RESERVE_STEP_UP, ReserveController, ReserveCounts, ReserveEntry, ReserveKey,
-    ReserveReport, Scheduled, UNMEASURED_RESERVE_FLOOR, reserve_floor,
+    JUDGE_RANK_MAX, LEAD_WINDOW_FRAMES, Landing, MIN_FLOOR_SAMPLES, MISS_MEMORY,
+    OSCILLATION_STEPS_UP, PACED_CALL_SLACK, PACED_MARGIN_STEP_UP, PACED_RESERVE_MIN,
+    PACED_RESERVE_START, PacePath, PresentedOutcome, RESERVE_CEILING_CAP, RESERVE_FLOOR_GUARD,
+    RESERVE_KEYS, RESERVE_START, RESERVE_STEP_DOWN, RESERVE_STEP_UP, ReserveController,
+    ReserveCounts, ReserveEntry, ReserveKey, ReserveReport, Scheduled, UNMEASURED_RESERVE_FLOOR,
+    reserve_floor,
 };
 pub use scheduler::{
     COVERED_INGEST_PERIOD, Decision, FrameScheduler, InputRule, LatchPoint, PacedFrame, Presented,
