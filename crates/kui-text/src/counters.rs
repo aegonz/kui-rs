@@ -12,6 +12,7 @@ use std::cell::Cell;
 thread_local! {
     static SHAPE_INVOCATIONS: Cell<u64> = const { Cell::new(0) };
     static TEXTS_SHAPED: Cell<u64> = const { Cell::new(0) };
+    static CUT_SEARCHES: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Text work done by one thread ([`Self::this_thread`]).
@@ -24,6 +25,9 @@ pub(crate) struct TextCounters {
     /// Texts handed to cosmic-text to shape: one per shape request, plus
     /// one per probe of its ellipsis search the shape did not keep.
     pub(crate) texts_shaped: u64,
+    /// Single-line ellipsis cuts found by the binary search over the
+    /// prefixes, because the whole text's shape could not give them.
+    pub(crate) cut_searches: u64,
 }
 
 impl TextCounters {
@@ -33,6 +37,7 @@ impl TextCounters {
         Self {
             shape_invocations: SHAPE_INVOCATIONS.with(Cell::get),
             texts_shaped: TEXTS_SHAPED.with(Cell::get),
+            cut_searches: CUT_SEARCHES.with(Cell::get),
         }
     }
 
@@ -44,6 +49,7 @@ impl TextCounters {
                 .shape_invocations
                 .saturating_sub(earlier.shape_invocations),
             texts_shaped: self.texts_shaped.saturating_sub(earlier.texts_shaped),
+            cut_searches: self.cut_searches.saturating_sub(earlier.cut_searches),
         }
     }
 }
@@ -59,6 +65,12 @@ pub(crate) fn note_shape() {
 /// `shape_into` calls it; nothing else shapes a buffer.
 pub(crate) fn note_text_shaped() {
     TEXTS_SHAPED.with(|count| count.set(count.get() + 1));
+}
+
+/// Count one single-line ellipsis cut the binary search found, on the
+/// calling thread.
+pub(crate) fn note_cut_search() {
+    CUT_SEARCHES.with(|count| count.set(count.get() + 1));
 }
 
 #[cfg(test)]
@@ -137,10 +149,12 @@ mod tests {
         let later = TextCounters {
             shape_invocations: 1,
             texts_shaped: 2,
+            cut_searches: 5,
         };
         let earlier = TextCounters {
             shape_invocations: 3,
             texts_shaped: 4,
+            cut_searches: 6,
         };
         assert_eq!(later.since(earlier), TextCounters::default());
     }

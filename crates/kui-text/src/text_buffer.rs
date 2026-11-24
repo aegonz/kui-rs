@@ -27,8 +27,20 @@ enum Ellipsized {
     /// [`TextBuffer::new_in`] shapes at.
     Whole { shaped: bool },
     /// A prefix ending in the ellipsis, or nothing when not even the
-    /// ellipsis fits: never the text itself.
-    Cut(String),
+    /// ellipsis fits: never the text itself. `shaped` when the search
+    /// left its shape in the buffer, made at the width and style
+    /// [`TextBuffer::new_in`] shapes at.
+    Cut { text: String, shaped: bool },
+}
+
+impl Ellipsized {
+    /// A cut the buffer does not hold the shape of.
+    const fn cut(text: String) -> Self {
+        Self::Cut {
+            text,
+            shaped: false,
+        }
+    }
 }
 
 /// A shaped text buffer ready for rendering.
@@ -121,7 +133,7 @@ impl TextBuffer {
             // the ellipsis, so the shape draws the lines it is measured at.
             None if style.shape.overflow == TextOverflow::Ellipsis && style.shape.max_lines > 1 => {
                 ellipsize_unbounded(text, style.shape.max_lines)
-                    .map_or(Ellipsized::Whole { shaped: false }, Ellipsized::Cut)
+                    .map_or(Ellipsized::Whole { shaped: false }, Ellipsized::cut)
             }
             _ => Ellipsized::Whole { shaped: false },
         };
@@ -147,7 +159,13 @@ impl TextBuffer {
                 shape_into(&mut buffer, font_system, text, style, width, flags);
                 false
             }
-            Ellipsized::Cut(cut) => {
+            // The search's last shape was the cut, at this width, style and
+            // flags.
+            Ellipsized::Cut { shaped: true, .. } => true,
+            Ellipsized::Cut {
+                text: cut,
+                shaped: false,
+            } => {
                 shape_into(&mut buffer, font_system, &cut, style, width, flags);
                 true
             }
@@ -311,8 +329,16 @@ fn metrics_of(style: &TextStyle) -> Metrics {
 
 /// Fit `text` on one line of `max_width` pixels: whole, with the probe's
 /// shape, when it fits; otherwise the longest grapheme prefix that fits
-/// with the ellipsis after it (a binary search over the prefixes), or
-/// nothing when not even the ellipsis fits.
+/// with the ellipsis after it, or nothing when not even the ellipsis fits.
+///
+/// The prefix is read from the whole text's shape: how far each prefix's
+/// glyphs reach, plus the ellipsis, estimates each candidate's width. Two
+/// shapes then confirm the estimate with the test a binary search over the
+/// prefixes makes (the prefix chosen fits, one grapheme more does not), so
+/// the cut is the search's whenever wider prefixes never fit once one does.
+/// The search itself runs when the confirmation fails (kerning, a ligature
+/// or a shaping change at the cut) and when the text is not one
+/// left-to-right line.
 fn ellipsize_single_line(
     buffer: &mut Buffer,
     font_system: &mut CosmicFontSystem,
@@ -325,33 +351,196 @@ fn ellipsize_single_line(
         return Ellipsized::Whole { shaped: false };
     }
     if max_width <= 0.0 {
-        return Ellipsized::Cut(String::new());
+        return Ellipsized::cut(String::new());
     }
 
     // Shaped as `TextBuffer::new_in` shapes a single line: unbounded.
     if measure_single_line_width(buffer, font_system, text, style, flags) <= max_width {
         return Ellipsized::Whole { shaped: true };
     }
+    // Read while the buffer still holds the whole text's shape.
+    let (boundaries, reaches_hold) = grapheme_boundaries(buffer, text);
 
     if measure_single_line_width(buffer, font_system, ELLIPSIS, style, flags) > max_width {
-        return Ellipsized::Cut(String::new());
+        return Ellipsized::cut(String::new());
     }
+    if reaches_hold {
+        let ellipsis = line_reach(buffer);
+        if let Some(cut) = confirmed_cut(
+            buffer,
+            font_system,
+            text,
+            &boundaries,
+            ellipsis,
+            style,
+            max_width,
+            flags,
+        ) {
+            return cut;
+        }
+    }
+    #[cfg(test)]
+    crate::note_cut_search();
+    searched_cut(
+        buffer,
+        font_system,
+        text,
+        &boundaries,
+        style,
+        max_width,
+        flags,
+    )
+}
 
-    let graphemes = UnicodeSegmentation::graphemes(text, true).collect::<Vec<_>>();
+/// The end of a grapheme prefix of a text, and from the whole text's
+/// one-line shape, the reach of the prefix's glyphs (the right edge of
+/// the last) and the clusters they make.
+#[derive(Clone, Copy, Debug)]
+struct Boundary {
+    end: usize,
+    reach: f32,
+    clusters: u32,
+}
+
+/// Each grapheme boundary of `text` after its first grapheme, in order,
+/// with reaches read from `buffer`, which holds `text`'s one-line shape;
+/// and whether the reaches hold: the shape is one left-to-right line of
+/// `text` as given (no paragraph separator the guard rewrote). When they
+/// do not, only the ends are set.
+fn grapheme_boundaries(buffer: &Buffer, text: &str) -> (Vec<Boundary>, bool) {
+    let mut boundaries: Vec<Boundary> = text
+        .grapheme_indices(true)
+        .map(|(start, grapheme)| Boundary {
+            end: start + grapheme.len(),
+            reach: 0.0,
+            clusters: 0,
+        })
+        .collect();
+    let mut runs = buffer.layout_runs();
+    let (Some(run), None) = (runs.next(), runs.next()) else {
+        return (boundaries, false);
+    };
+    if run.rtl
+        || run.glyphs.iter().any(|glyph| glyph.level.is_rtl())
+        || text
+            .chars()
+            .any(crate::separators::is_unsplit_paragraph_separator)
+    {
+        return (boundaries, false);
+    }
+    // Left to right, glyphs come in source order: a glyph that ends past a
+    // boundary (a ligature over it) holds back every glyph after it too.
+    let mut glyphs = run.glyphs.iter().peekable();
+    let mut reach = 0.0_f32;
+    let mut clusters = 0_u32;
+    let mut cluster_start = None;
+    for boundary in &mut boundaries {
+        while let Some(glyph) = glyphs.next_if(|glyph| glyph.end <= boundary.end) {
+            reach = reach.max(glyph.x + glyph.w);
+            if cluster_start != Some(glyph.start) {
+                cluster_start = Some(glyph.start);
+                clusters += 1;
+            }
+        }
+        boundary.reach = reach;
+        boundary.clusters = clusters;
+    }
+    (boundaries, true)
+}
+
+/// The reach and cluster count of the one-line shape `buffer` holds.
+fn line_reach(buffer: &Buffer) -> (f32, u32) {
+    buffer.layout_runs().next().map_or((0.0, 0), |run| {
+        let reach = run
+            .glyphs
+            .iter()
+            .map(|glyph| glyph.x + glyph.w)
+            .fold(0.0_f32, f32::max);
+        let clusters = crate::buffer_cache::cluster_count(run.glyphs);
+        (reach, u32::try_from(clusters).unwrap_or(u32::MAX))
+    })
+}
+
+/// The cut the boundaries' reaches pick, confirmed by shaping it and the
+/// cut one grapheme longer: `None` unless the first fits and the second
+/// does not. The buffer ends holding the cut, shaped with `flags`.
+/// `ellipsis` is the ellipsis shape's reach and cluster count; its
+/// measured width fits.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the search's borrowed parts and the shape's flags"
+)]
+fn confirmed_cut(
+    buffer: &mut Buffer,
+    font_system: &mut CosmicFontSystem,
+    text: &str,
+    boundaries: &[Boundary],
+    (ellipsis_reach, ellipsis_clusters): (f32, u32),
+    style: &TextStyle,
+    max_width: f32,
+    flags: CacheKeyFlags,
+) -> Option<Ellipsized> {
+    let spacing = style.shape.letter_spacing;
+    // As `measure_buffer` measures the candidate: its glyphs' reach, plus
+    // the tracking between its clusters, rounded up.
+    let estimate = |boundary: &Boundary| {
+        let clusters = boundary.clusters + ellipsis_clusters;
+        (boundary.reach + ellipsis_reach + spacing * clusters.saturating_sub(1) as f32).ceil()
+    };
+    // Graphemes kept: past the last boundary whose estimate fits, or none.
+    let kept = boundaries
+        .iter()
+        .rposition(|boundary| estimate(boundary) <= max_width)
+        .map_or(0, |index| index + 1);
+    let candidate = |graphemes: usize| match graphemes {
+        0 => ELLIPSIS.to_string(),
+        _ => format!("{}{ELLIPSIS}", &text[..boundaries[graphemes - 1].end]),
+    };
+    if kept < boundaries.len()
+        && measure_single_line_width(buffer, font_system, &candidate(kept + 1), style, flags)
+            <= max_width
+    {
+        return None;
+    }
+    let cut = candidate(kept);
+    if measure_single_line_width(buffer, font_system, &cut, style, flags) > max_width {
+        return None;
+    }
+    Some(Ellipsized::Cut {
+        text: cut,
+        shaped: true,
+    })
+}
+
+/// The longest grapheme prefix (ending at one of `boundaries`) that fits
+/// on one line of `max_width` with the ellipsis after it: a binary search
+/// that shapes each candidate it tries, with `flags`. The ellipsis alone
+/// fits.
+fn searched_cut(
+    buffer: &mut Buffer,
+    font_system: &mut CosmicFontSystem,
+    text: &str,
+    boundaries: &[Boundary],
+    style: &TextStyle,
+    max_width: f32,
+    flags: CacheKeyFlags,
+) -> Ellipsized {
+    let prefix = |graphemes: usize| match graphemes {
+        0 => "",
+        _ => &text[..boundaries[graphemes - 1].end],
+    };
     let mut low = 0;
-    let mut high = graphemes.len();
-
+    let mut high = boundaries.len();
     while low < high {
         let mid = (low + high).div_ceil(2);
-        let candidate = format!("{}{}", graphemes[..mid].concat(), ELLIPSIS);
+        let candidate = format!("{}{ELLIPSIS}", prefix(mid));
         if measure_single_line_width(buffer, font_system, &candidate, style, flags) <= max_width {
             low = mid;
         } else {
             high = mid - 1;
         }
     }
-
-    Ellipsized::Cut(format!("{}{}", graphemes[..low].concat(), ELLIPSIS))
+    Ellipsized::cut(format!("{}{ELLIPSIS}", prefix(low)))
 }
 
 /// The width of `text` shaped on one line in `buffer`, which keeps the
@@ -395,7 +584,7 @@ fn ellipsize_to_max_lines(
         return Ellipsized::Whole { shaped: false };
     }
     if max_width <= 0.0 {
-        return Ellipsized::Cut(String::new());
+        return Ellipsized::cut(String::new());
     }
 
     let line_budget = style.shape.max_lines;
@@ -417,7 +606,7 @@ fn ellipsize_to_max_lines(
     }
 
     if measure_single_line_width(buffer, font_system, ELLIPSIS, style, flags) > max_width {
-        return Ellipsized::Cut(String::new());
+        return Ellipsized::cut(String::new());
     }
 
     let graphemes = UnicodeSegmentation::graphemes(text, true).collect::<Vec<_>>();
@@ -434,7 +623,7 @@ fn ellipsize_to_max_lines(
         }
     }
 
-    Ellipsized::Cut(format!("{}{}", graphemes[..low].concat(), ELLIPSIS))
+    Ellipsized::cut(format!("{}{}", graphemes[..low].concat(), ELLIPSIS))
 }
 
 /// `text` with no width and more lines than `max_lines` (split as
@@ -689,7 +878,7 @@ mod tests {
 
     use super::*;
     use crate::ShapedText;
-    use crate::library::tests::tuffy;
+    use crate::library::tests::{PLEX, PLEX_ITALIC, TUFFY, bundled, tuffy};
 
     /// Every layout run cosmic-text gives for the buffer, whole: each
     /// glyph's every field and each line's place, size and direction.
@@ -992,6 +1181,173 @@ mod tests {
         let work = TextCounters::this_thread().since(before);
         assert!(cut.truncated(), "anchor: it is cut");
         assert!(work.texts_shaped > 3, "the search probes: {work:?}");
+    }
+
+    /// The cut the binary search over the prefixes finds, as the single-line
+    /// search made it before reaches picked the cut: `None` when the text
+    /// is kept whole.
+    fn searched(
+        fonts: &mut CosmicFontSystem,
+        text: &str,
+        style: &TextStyle,
+        max_width: f32,
+    ) -> Option<String> {
+        let mut buffer = Buffer::new_empty(PLACEHOLDER_METRICS);
+        if text.is_empty() {
+            return None;
+        }
+        if max_width <= 0.0 {
+            return Some(String::new());
+        }
+        let flags = CacheKeyFlags::empty();
+        if measure_single_line_width(&mut buffer, fonts, text, style, flags) <= max_width {
+            return None;
+        }
+        let (boundaries, _) = grapheme_boundaries(&buffer, text);
+        if measure_single_line_width(&mut buffer, fonts, ELLIPSIS, style, flags) > max_width {
+            return Some(String::new());
+        }
+        match searched_cut(
+            &mut buffer,
+            fonts,
+            text,
+            &boundaries,
+            style,
+            max_width,
+            flags,
+        ) {
+            Ellipsized::Cut { text, .. } => Some(text),
+            Ellipsized::Whole { .. } => unreachable!("the search cuts"),
+        }
+    }
+
+    /// Over a corpus of faces, sizes, spacings, texts and widths, the cut
+    /// read from the whole text's shape is the binary search's, and a cut
+    /// label's shape is its cut's, its flags too. Left-to-right cuts almost
+    /// never need the search: the reaches pick them and two shapes confirm
+    /// them. Right-to-left text and text with a paragraph separator always
+    /// do.
+    #[test]
+    fn a_cut_read_from_the_shape_is_the_searched_cut() {
+        use crate::{FontFamily, TextCounters};
+        let library = bundled()
+            .font_data(TUFFY)
+            .font_data(PLEX)
+            .font_data(PLEX_ITALIC)
+            .default_family("Tuffy")
+            .build();
+        let mut fonts = library.font_system();
+        let plex = TextStyle::default().font_family(FontFamily::intern("IBM Plex Sans"));
+        let mut styles = Vec::new();
+        for face in [TextStyle::default(), plex, plex.italic()] {
+            for size in [9.0, 13.0, 22.0] {
+                for spacing in [0.0, 0.6, -0.3] {
+                    styles.push(face.font_size(size).letter_spacing(spacing).single_line());
+                }
+            }
+            styles.push(face.font_size(13.0).numeric().single_line());
+        }
+        // Whether the search finds the text's cuts, and the text.
+        let texts = [
+            (false, "AAPL 187.42 +1.3%"),
+            (false, "MSFT  411.20"),
+            (false, "Avoid To Wave, AV AT LT Ty"),
+            (false, "office affluent fjord"),
+            (false, "na\u{ef}ve caf\u{e9}"),
+            (false, "e\u{301}te\u{301} cre\u{300}me"),
+            (false, "WWWWWWWWWWWW"),
+            (false, "iiiiiiiiiiiiiiiiiiii"),
+            (false, "1,234,567.89"),
+            (false, "x\u{2014}y\u{2026}z (bid/ask)"),
+            (false, "tab\there"),
+            (false, "trailing spaces   "),
+            (false, "a"),
+            (
+                true,
+                "\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{5e2}\u{5d5}\u{5dc}\u{5dd}",
+            ),
+            (true, "mixed \u{5e9}\u{5dc}\u{5d5}\u{5dd} text"),
+            (true, "para\u{2029}graph"),
+        ];
+        let mut mismatches = Vec::new();
+        // Cuts and searches, for texts read from the shape and for the rest.
+        let mut cuts = [0_u64; 2];
+        let mut searches = [0_u64; 2];
+        for style in &styles {
+            let clip = style.overflow(TextOverflow::Clip);
+            for (searching, text) in texts {
+                let whole = TextBuffer::new(&mut fonts, text, &clip, None).width();
+                // Thirteen widths from 1 px to just past the whole text.
+                for step in 0..=12_u8 {
+                    let width = 1.0 + (whole * f32::from(step) / 12.0).floor();
+                    // Every other width unhinted: a held cut carries its flags.
+                    let flags = if step % 2 == 0 {
+                        CacheKeyFlags::empty()
+                    } else {
+                        CacheKeyFlags::DISABLE_HINTING
+                    };
+                    let expected = searched(&mut fonts, text, style, width);
+                    let before = TextCounters::this_thread();
+                    let mut buffer = Buffer::new_empty(PLACEHOLDER_METRICS);
+                    let got = match ellipsize_single_line(
+                        &mut buffer,
+                        &mut fonts,
+                        text,
+                        style,
+                        width,
+                        flags,
+                    ) {
+                        Ellipsized::Whole { .. } => None,
+                        Ellipsized::Cut { text: cut, shaped } => {
+                            if shaped {
+                                // The buffer holds the cut's shape.
+                                let fresh =
+                                    TextBuffer::with_flags(&mut fonts, &cut, &clip, None, flags);
+                                let held = TextBuffer {
+                                    size: measure_buffer(&buffer, 1, style.shape.letter_spacing),
+                                    buffer,
+                                    max_lines: 1,
+                                    letter_spacing: style.shape.letter_spacing,
+                                    truncated: true,
+                                };
+                                assert_eq!(
+                                    laid_out(&held),
+                                    laid_out(&fresh),
+                                    "{text:?} at {width} in {style:?}: the held shape is the cut's"
+                                );
+                            }
+                            Some(cut)
+                        }
+                    };
+                    let group = usize::from(searching);
+                    searches[group] += TextCounters::this_thread().since(before).cut_searches;
+                    if got.as_deref().is_some_and(|cut| !cut.is_empty()) {
+                        cuts[group] += 1;
+                    }
+                    if got != expected {
+                        mismatches.push(format!(
+                            "{text:?} at {width} in {style:?}: {got:?}, the search {expected:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "{} of the cuts differ, first: {:#?}",
+            mismatches.len(),
+            &mismatches[..mismatches.len().min(8)]
+        );
+        let [ltr, other] = cuts;
+        assert!(ltr > 1_000, "anchor: the corpus cuts ({cuts:?})");
+        assert_eq!(searches[1], other, "every cut of the other texts searches");
+        // About 2 % search (65 of 3,644 when written): a confirmation
+        // failed by a pixel at the cut.
+        assert!(
+            searches[0] * 20 < ltr,
+            "left-to-right cuts are read from the shape: {} searched of {ltr}",
+            searches[0]
+        );
     }
 
     /// A shape made in a buffer an earlier shape handed back is the shape a
