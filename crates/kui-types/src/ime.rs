@@ -7,6 +7,11 @@
 //! which of its own text inputs the snapshot already includes. Both are
 //! plain `Copy` values of fixed size, so a publish copies about half a
 //! kilobyte and allocates nothing.
+//!
+//! Both threads predict a field's answer from its last one and the text
+//! inputs sent since, by the same rules ([`ImePrediction`]), and decide
+//! which inputs a composition's end drops by the same test
+//! ([`TextEntry::ended_by`]), so they agree on every input's fate.
 
 use crate::{Rect, Utf16Range};
 
@@ -145,6 +150,129 @@ impl TextEntry {
     pub const fn continues(seq: u64, comp_start: u64) -> Self {
         Self { seq, comp_start }
     }
+
+    /// Whether a focus change or an unmark at `barrier` ended this input's
+    /// composition, so the input is dropped: its composition started at
+    /// or before it. A fresh input, numbered past every barrier, never is.
+    pub const fn ended_by(self, barrier: u64) -> bool {
+        self.comp_start <= barrier
+    }
+}
+
+/// A text input as a prediction applies it ([`ImePrediction::apply`]):
+/// its text's length, not its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImeEdit {
+    /// Insert `units` of text in place of `replace`, else of the marked
+    /// text, else of the selection; it ends any composition.
+    Insert {
+        /// The text's length.
+        units: u32,
+        /// The range it replaces, when the host gave one the field honours.
+        replace: Option<Utf16Range>,
+    },
+    /// Mark `units` of text in the same place, with `selected` (in the
+    /// marked text, unclamped) selected; none cancels the composition.
+    Mark {
+        /// The text's length.
+        units: u32,
+        /// The selection within the text.
+        selected: Utf16Range,
+        /// The range it replaces, when the host gave one the field honours.
+        replace: Option<Utf16Range>,
+    },
+    /// End the composition and keep its text.
+    Unmark,
+}
+
+/// A field's answer as the text inputs sent since its last one predict
+/// it: its length, selection, marked range and edit count.
+///
+/// The UI thread compares a field's new answer with it to count the
+/// changes the host did not send ([`ImeSnapshot::foreign`]); the main
+/// thread answers the OS from it while its inputs are in flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImePrediction {
+    /// The text's length.
+    pub len: u32,
+    /// The selection.
+    pub selected: Utf16Range,
+    /// The marked text.
+    pub marked: Option<Utf16Range>,
+    /// The edit count ([`ImeSnapshotLocal::revision`]).
+    pub revision: u32,
+}
+
+impl ImePrediction {
+    /// What `answer` says.
+    pub const fn of(answer: &ImeSnapshotLocal) -> Self {
+        Self {
+            len: answer.utf16_len,
+            selected: answer.selected,
+            marked: answer.marked,
+            revision: answer.revision,
+        }
+    }
+
+    /// `edit` applied as sent: an insert or a mark replaces its range and
+    /// counts one edit, leaving the caret after an insert and the
+    /// selection inside a mark; an unmark keeps the text.
+    pub fn apply(&mut self, edit: ImeEdit) {
+        match edit {
+            ImeEdit::Insert { units, replace } => {
+                let at = self.replaced(replace);
+                self.len = self.len.saturating_sub(at.len()).saturating_add(units);
+                self.selected = Utf16Range::empty(at.start.saturating_add(units));
+                self.marked = None;
+                self.revision = self.revision.wrapping_add(1);
+            }
+            ImeEdit::Mark {
+                units,
+                selected,
+                replace,
+            } => {
+                let at = self.replaced(replace);
+                self.len = self.len.saturating_sub(at.len()).saturating_add(units);
+                if units == 0 {
+                    self.selected = Utf16Range::empty(at.start);
+                    self.marked = None;
+                } else {
+                    let (start, end) = (selected.start.min(units), selected.end.min(units));
+                    self.selected = Utf16Range::new(
+                        at.start.saturating_add(start),
+                        at.start.saturating_add(end),
+                    );
+                    self.marked = Some(Utf16Range::new(at.start, at.start.saturating_add(units)));
+                }
+                self.revision = self.revision.wrapping_add(1);
+            }
+            ImeEdit::Unmark => self.marked = None,
+        }
+    }
+
+    /// The range an insert or a mark replaces: `replace` clamped to the
+    /// text, else the marked text, else the selection.
+    pub const fn replaced(&self, replace: Option<Utf16Range>) -> Utf16Range {
+        match replace {
+            Some(range) => {
+                let start = if range.start < self.len {
+                    range.start
+                } else {
+                    self.len
+                };
+                let end = if range.end < self.len {
+                    range.end
+                } else {
+                    self.len
+                };
+                Utf16Range::new(start, end)
+            }
+            None => match self.marked {
+                Some(marked) => marked,
+                None => self.selected,
+            },
+        }
+    }
 }
 
 /// What the UI thread publishes for the main thread's text client.
@@ -197,8 +325,70 @@ impl Default for ImeSnapshot {
 
 #[cfg(test)]
 mod tests {
-    use super::{ImeSnapshot, ImeSnapshotLocal};
-    use crate::{Point, Rect, Size};
+    use super::{ImeEdit, ImePrediction, ImeSnapshot, ImeSnapshotLocal, TextEntry};
+    use crate::{Point, Rect, Size, Utf16Range};
+
+    /// An insert replaces the mark, else the selection, else the range
+    /// given (clamped), and leaves the caret after it; a mark selects
+    /// inside itself (clamped) and an empty one cancels; an unmark keeps
+    /// the text; each insert and mark counts one edit.
+    #[test]
+    fn a_prediction_applies_each_edit_as_sent() {
+        let mut p = ImePrediction {
+            len: 10,
+            selected: Utf16Range::new(2, 4),
+            marked: None,
+            revision: 7,
+        };
+        p.apply(ImeEdit::Insert {
+            units: 3,
+            replace: None,
+        });
+        assert_eq!(
+            (p.len, p.selected, p.revision),
+            (11, Utf16Range::empty(5), 8)
+        );
+        let selected = Utf16Range::new(1, 9);
+        p.apply(ImeEdit::Mark {
+            units: 2,
+            selected,
+            replace: None,
+        });
+        assert_eq!(p.marked, Some(Utf16Range::new(5, 7)));
+        assert_eq!(p.selected, Utf16Range::new(6, 7), "clamped to the mark");
+        p.apply(ImeEdit::Mark {
+            units: 4,
+            selected: Utf16Range::empty(4),
+            replace: None,
+        });
+        assert_eq!((p.len, p.marked), (15, Some(Utf16Range::new(5, 9))));
+        p.apply(ImeEdit::Unmark);
+        assert_eq!((p.len, p.marked, p.revision), (15, None, 10));
+        p.apply(ImeEdit::Insert {
+            units: 1,
+            replace: Some(Utf16Range::new(14, 40)),
+        });
+        assert_eq!((p.len, p.selected), (15, Utf16Range::empty(15)), "clamped");
+        p.apply(ImeEdit::Mark {
+            units: 0,
+            selected: Utf16Range::empty(0),
+            replace: Some(Utf16Range::new(0, 2)),
+        });
+        assert_eq!(
+            (p.len, p.marked, p.selected),
+            (13, None, Utf16Range::empty(0))
+        );
+        assert_eq!(p.revision, 12);
+    }
+
+    /// A barrier ends the compositions that started at or before it; a
+    /// fresh input is past it.
+    #[test]
+    fn a_barrier_ends_the_compositions_before_it() {
+        assert!(TextEntry::continues(9, 4).ended_by(4));
+        assert!(!TextEntry::continues(9, 5).ended_by(4));
+        assert!(!TextEntry::fresh(9).ended_by(8));
+    }
 
     /// The window and its boundaries follow the length, clamped to the
     /// arrays, and an offset moves every rect and boundary.

@@ -46,7 +46,7 @@
 use std::any::Any;
 use std::time::Instant;
 
-use kui_types::{ImeSnapshot, ImeSnapshotLocal, Point, Size, Utf16Range};
+use kui_types::{ImeEdit, ImePrediction, ImeSnapshot, ImeSnapshotLocal, Point, Size};
 
 use super::super::measure::rect_size;
 use super::{Hop, Phases, has};
@@ -67,7 +67,7 @@ pub(in crate::phase) struct ImeState {
     /// The owner's answer at the last ask, in its own coordinates.
     answer: Option<ImeSnapshotLocal>,
     /// The answer the host's inputs since that ask predict.
-    expect: Option<Expect>,
+    expect: Option<ImePrediction>,
     /// Ask the owner at the next take.
     ask: bool,
     /// Something published changed, or a text input was dispatched, since
@@ -104,64 +104,23 @@ impl ImeState {
     }
 }
 
-/// What an answer predicts: its length, selection, marked range and edit
-/// count.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Expect {
-    len: u32,
-    selected: Utf16Range,
-    marked: Option<Utf16Range>,
-    revision: u32,
-}
-
-impl Expect {
-    const fn of(answer: &ImeSnapshotLocal) -> Self {
-        Self {
-            len: answer.utf16_len,
-            selected: answer.selected,
-            marked: answer.marked,
-            revision: answer.revision,
-        }
-    }
-
-    /// The host's `input` applied as sent: an insert or a mark replaces
-    /// the marked range, else the selection, and counts one edit; an
-    /// unmark keeps the text.
-    fn apply(&mut self, input: TextInput, text: &str) {
-        let units = |text: &str| u32::try_from(text.encode_utf16().count()).unwrap_or(u32::MAX);
-        let at = self.marked.unwrap_or(self.selected);
-        match input {
-            TextInput::Insert { .. } => {
-                let end = at.start.saturating_add(units(text));
-                self.len = self
-                    .len
-                    .saturating_sub(at.len())
-                    .saturating_add(units(text));
-                self.selected = Utf16Range::empty(end);
-                self.marked = None;
-                self.revision = self.revision.wrapping_add(1);
-            }
-            TextInput::Mark { selected, .. } => {
-                let n = units(text);
-                self.len = self.len.saturating_sub(at.len()).saturating_add(n);
-                if n == 0 {
-                    self.selected = Utf16Range::empty(at.start);
-                    self.marked = None;
-                } else {
-                    let selected = Utf16Range::new(selected.start.min(n), selected.end.min(n));
-                    self.selected = Utf16Range::new(
-                        at.start.saturating_add(selected.start),
-                        at.start.saturating_add(selected.end),
-                    );
-                    self.marked = Some(Utf16Range::new(at.start, at.start.saturating_add(n)));
-                }
-                self.revision = self.revision.wrapping_add(1);
-            }
-            TextInput::Unmark => self.marked = None,
-            // A command changes what the core cannot predict: its answer
-            // differs, and raises `foreign`, when it changed anything.
-            TextInput::Command(_) => {}
-        }
+/// `input` as the prediction applies it, applied as sent: none for a
+/// command, which changes what the core cannot predict (its answer
+/// differs, and raises `foreign`, when it changed anything).
+fn edit_of(input: TextInput, text: &str) -> Option<ImeEdit> {
+    let units = u32::try_from(text.encode_utf16().count()).unwrap_or(u32::MAX);
+    match input {
+        TextInput::Insert { .. } => Some(ImeEdit::Insert {
+            units,
+            replace: None,
+        }),
+        TextInput::Mark { selected, .. } => Some(ImeEdit::Mark {
+            units,
+            selected,
+            replace: None,
+        }),
+        TextInput::Unmark => Some(ImeEdit::Unmark),
+        TextInput::Command(_) => None,
     }
 }
 
@@ -287,13 +246,13 @@ impl Phases {
         );
         ime.seq = ime.seq.max(entry.seq);
         ime.owed = true;
-        if entry.comp_start <= ime.barrier {
+        if entry.ended_by(ime.barrier) {
             ime.dead += 1;
             return;
         }
         if let Some(owner) = self.input.ime_owner {
-            if let Some(expect) = &mut self.input.ime.expect {
-                expect.apply(input, text);
+            if let (Some(expect), Some(edit)) = (&mut self.input.ime.expect, edit_of(input, text)) {
+                expect.apply(edit);
             }
             let event = match input {
                 TextInput::Insert { .. } => TextEvent::Insert(text),
@@ -382,7 +341,7 @@ impl Phases {
         self.deliver(hop, &Event::Text(TextEvent::Unmark), stamp, now, false);
         let ime = &mut self.input.ime;
         if let Some(expect) = &mut ime.expect {
-            expect.apply(TextInput::Unmark, "");
+            expect.apply(ImeEdit::Unmark);
         }
         ime.barrier = ime.seq;
         ime.ask = true;
@@ -425,7 +384,7 @@ impl Phases {
             body.text_input(&cx)
         });
         let ime = &mut self.input.ime;
-        let got = answer.as_ref().map(Expect::of);
+        let got = answer.as_ref().map(ImePrediction::of);
         if let Some(expect) = ime.expect
             && got != Some(expect)
         {
