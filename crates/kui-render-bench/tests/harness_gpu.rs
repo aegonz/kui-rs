@@ -319,6 +319,13 @@ fn clock_label_flips_with_load_mode() {
 /// reading, not one pass.
 const PREEMPTED_RATIO: f64 = 5.0;
 
+/// A clock probe reading above this many microseconds is no reading either,
+/// whatever its reference: quiet readings are 7.5 to 24 us, and the slow
+/// clock reads under 2 times the reference. At a load near 26 the
+/// reference itself was slowed (probes 190 to 740 us against references of
+/// 233 to 277 us), so no ratio could see it (F-376, Fable's review).
+const PREEMPTED_US: f64 = 100.0;
+
 /// What [`clock_label_flips_with_load_mode`]'s two labels show (F-376).
 #[derive(Debug, PartialEq)]
 enum Inversion {
@@ -327,13 +334,14 @@ enum Inversion {
     /// Paced `high` and back to back `low` with every probe sane: a bug.
     Inverted,
     /// Inverted, with these probes above [`PREEMPTED_RATIO`] times their
-    /// reference: no reading.
+    /// reference or above [`PREEMPTED_US`]: no reading.
     Preempted(String),
 }
 
 /// Whether the paced and back-to-back rows read inverted, and whether a
 /// preempted probe can explain it. A row with no reference, or a zero or
-/// NaN one, excuses nothing: with nothing else, the pair is a bug.
+/// NaN one, excuses nothing by ratio; a probe above [`PREEMPTED_US`]
+/// excuses the pair whatever its reference.
 ///
 /// Both rows are checked, though the clock module's rule cannot label a
 /// paced row `high` with a probe that far above the reference today (a
@@ -345,17 +353,20 @@ fn inversion(paced: &ClockRows, b2b: &ClockRows) -> Inversion {
     }
     let mut preempted = Vec::new();
     for (row, rows) in [("paced", paced), ("back to back", b2b)] {
-        let Some(reference) = rows.probe_ref_us.filter(|r| *r > 0.0) else {
-            continue;
-        };
+        let reference = rows.probe_ref_us.filter(|r| *r > 0.0);
         for (when, probe) in [
             ("before", rows.probe_before_us),
             ("after", rows.probe_after_us),
         ] {
-            if let Some(us) = probe.filter(|us| *us > PREEMPTED_RATIO * reference) {
+            let Some(us) = probe else {
+                continue;
+            };
+            if let Some(reference) = reference.filter(|r| us > PREEMPTED_RATIO * r) {
                 preempted.push(format!(
                     "{row} {when} {us} us against a {reference} us reference"
                 ));
+            } else if us > PREEMPTED_US {
+                preempted.push(format!("{row} {when} {us} us, above {PREEMPTED_US} us"));
             }
         }
     }
@@ -409,19 +420,47 @@ fn an_inversion_on_sane_probes_is_a_bug() {
     assert_eq!(inversion(&paced, &b2b), Inversion::Inverted);
 }
 
-/// A row with no usable reference excuses nothing, however high its probes.
+/// A row with no usable reference excuses nothing by ratio: probes 8 to 12
+/// times the paced row's reference, but under [`PREEMPTED_US`], leave the
+/// pair a bug. Over it, they excuse it still.
 #[test]
 fn a_row_without_a_reference_cannot_excuse_an_inversion() {
     let paced = clock_rows(ClockLabel::High, 7.6, 7.9, 7.584);
     for reference in [None, Some(0.0), Some(f64::NAN)] {
-        let mut b2b = clock_rows(ClockLabel::Low, 253.5, 290.5, 7.584);
+        let mut b2b = clock_rows(ClockLabel::Low, 60.0, 90.0, 7.584);
         b2b.probe_ref_us = reference;
         assert_eq!(
             inversion(&paced, &b2b),
             Inversion::Inverted,
             "{reference:?}"
         );
+        b2b.probe_after_us = Some(290.5);
+        assert_eq!(
+            inversion(&paced, &b2b),
+            Inversion::Preempted("back to back after 290.5 us, above 100 us".to_owned()),
+            "{reference:?}"
+        );
     }
+}
+
+/// Every probe slowed, the reference too (load 26, Fable's example): each
+/// ratio is under [`PREEMPTED_RATIO`], but every probe is above
+/// [`PREEMPTED_US`], so the pair is no reading. Exactly the bound is sane.
+#[test]
+fn an_inversion_with_the_reference_slowed_too_is_no_reading() {
+    let paced = clock_rows(ClockLabel::High, 190.0, 200.0, 190.0);
+    let b2b = clock_rows(ClockLabel::Low, 500.0, 740.0, 190.0);
+    assert_eq!(
+        inversion(&paced, &b2b),
+        Inversion::Preempted(
+            "paced before 190 us, above 100 us, paced after 200 us, above 100 us, \
+             back to back before 500 us, above 100 us, back to back after 740 us, above 100 us"
+                .to_owned()
+        )
+    );
+    let paced = clock_rows(ClockLabel::High, 30.0, 31.0, 30.0);
+    let b2b = clock_rows(ClockLabel::Low, 100.0, 90.0, 30.0);
+    assert_eq!(inversion(&paced, &b2b), Inversion::Inverted);
 }
 
 #[test]
