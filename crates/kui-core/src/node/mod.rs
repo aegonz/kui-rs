@@ -979,6 +979,12 @@ impl NodeTable {
         self.mutant = Some(mutant);
     }
 
+    /// Whether a bug is planted on the table (`mutants`).
+    #[cfg(feature = "mutants")]
+    pub(crate) const fn planted(&self) -> bool {
+        self.mutant.is_some()
+    }
+
     /// [`Mutant::GenerationStays`]: a reused slot takes back its last
     /// occupant's generation.
     #[cfg(feature = "mutants")]
