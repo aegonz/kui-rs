@@ -629,6 +629,9 @@ pub struct CursorCx<'a> {
     size: Size,
     local: Point,
     props: Option<&'a dyn Any>,
+    /// The node asked, for a wrong-type read's message; `None` in a
+    /// widget's own test ([`Self::new`]).
+    node: Option<NodeId>,
 }
 
 impl<'a> CursorCx<'a> {
@@ -641,6 +644,17 @@ impl<'a> CursorCx<'a> {
             size,
             local,
             props: None,
+            node: None,
+        }
+    }
+
+    /// The core's query of `node`.
+    const fn of(node: NodeId, size: Size, local: Point) -> Self {
+        Self {
+            size,
+            local,
+            props: None,
+            node: Some(node),
         }
     }
 
@@ -652,6 +666,7 @@ impl<'a> CursorCx<'a> {
             size: self.size,
             local: self.local,
             props: Some(props),
+            node: self.node,
         }
     }
 
@@ -673,15 +688,19 @@ impl<'a> CursorCx<'a> {
     ///
     /// # Panics
     ///
-    /// When the props are not a `P`.
+    /// In a debug build, when the node has props and they are not a `P`
+    /// (a release build returns `None`), as [`EventCx::props`] does: a
+    /// query that names the wrong type would otherwise answer no cursor.
     pub fn props<P: 'static>(&self) -> Option<&'a P> {
         let props = self.props?;
-        Some(props.downcast_ref().unwrap_or_else(|| {
-            panic!(
-                "the cursor query read the props as {}, which they are not",
-                std::any::type_name::<P>()
-            )
-        }))
+        let typed = props.downcast_ref();
+        debug_assert!(
+            typed.is_some(),
+            "the cursor query of {:?} read its props as {}, which they are not",
+            self.node,
+            std::any::type_name::<P>()
+        );
+        typed
     }
 }
 
@@ -691,6 +710,7 @@ impl std::fmt::Debug for CursorCx<'_> {
             .field("size", &self.size)
             .field("local", &self.local)
             .field("props", &self.props.is_some())
+            .field("node", &self.node)
             .finish()
     }
 }
@@ -1717,7 +1737,11 @@ impl Phases {
         }
         let index = hop.node.index() as usize;
         let body = self.tree.bodies[index].as_ref()?;
-        let cx = CursorCx::new(rect_size(&self.tree.rects[index]), at - hop.origin);
+        let cx = CursorCx::of(
+            hop.node,
+            rect_size(&self.tree.rects[index]),
+            at - hop.origin,
+        );
         body.cursor(&cx)
     }
 
