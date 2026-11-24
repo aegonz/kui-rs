@@ -47,7 +47,9 @@
 //! measure is unmeasured: size 0 with its subtree. Sizes, constraints and
 //! offsets are rounded to whole device pixels ([`crate::layout`]). At the
 //! pass's end each node whose size changed since the frame began runs its
-//! Place and Paint, and its parent's Place ([`Phases::resized`]); Place
+//! Place and Paint (Paint only on a node that declared a segment,
+//! [`crate::node::MountSpec::segment`]), and its parent's Place
+//! ([`Phases::resized`]); Place
 //! sets each child's offset ([`PlaceCx::place`], [`Phases::moved`]). A
 //! mount, an unmount, an order-changing move and new parent data
 //! ([`BuildCx::set_parent_data`]) mark the parent's Measure and Place. A
@@ -608,8 +610,10 @@ struct Built {
 pub(crate) struct Tree {
     table: NodeTable,
     /// Boxed: inline, its ~640 bytes (the store's free lists, the stats)
-    /// push what follows `Phases` in its owner past 4 KiB, where each
-    /// address takes two instructions instead of one.
+    /// pushed what follows `Phases` in the timing tool's frame loop, which
+    /// keeps its workload on the stack, past 4 KiB of that stack frame,
+    /// where each address takes two instructions instead of one. A window
+    /// keeps `Phases` on the heap; the box costs it one pointer load.
     paint: Box<Painter>,
     bodies: Vec<Option<Box<dyn Body>>>,
     /// Each node's offset from its parent's origin and committed size.
@@ -1445,7 +1449,8 @@ impl Phases {
 
     /// Lay every node out again next frame, as a scale change does: each
     /// root's Measure runs and misses every commit below it, and every node
-    /// measured is resized, so its Place and Paint run. For a change to
+    /// measured is resized, so its Place runs, and its Paint if it declared
+    /// a segment. For a change to
     /// every text's shape at an unchanged scale: the text engine rebuilt
     /// over a new font library.
     pub fn relayout_all(&mut self) {
@@ -2737,8 +2742,9 @@ impl Lease<'_> {
         Some(write(state, &mut phases.marks))
     }
 
-    /// Mount a node with `body`; it runs Build to Props next frame, and
-    /// Semantics while it is on ([`Phases::set_semantics`]).
+    /// Mount a node with `body`; it runs Build to Props next frame (Paint
+    /// only when `spec` declares a segment), and Semantics while it is on
+    /// ([`Phases::set_semantics`]).
     ///
     /// # Errors
     ///
@@ -2821,7 +2827,8 @@ impl Lease<'_> {
         self.phases.tree.paint.set_palette(first, entries)
     }
 
-    /// Mark `lanes` of `node` to run next frame.
+    /// Mark `lanes` of `node` to run next frame. A Paint mark of a node
+    /// with no segment is dropped: such a node is never painted.
     pub fn dirty(&mut self, node: NodeId, lanes: LaneBits) {
         self.phases.tree.dirty_all(node, lanes);
     }
