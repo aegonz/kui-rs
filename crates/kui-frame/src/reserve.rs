@@ -133,8 +133,26 @@
 //!   pacer holds every call until then, so each returns a little after it.
 //!
 //! The pacer judges lateness against its floor: it passes the floor as the
-//! depth to [`ReserveController::observe`], and forgets the phase
-//! ([`ReserveController::forget_phase`]) when the floor moves.
+//! depth to [`ReserveController::observe`]. When the floor moves
+//! ([`ReserveController::floor_moved`]) the key forgets its phase, and the
+//! leads of its lead window go, since they were read at the old depth
+//! (F-303); the window keeps its age, so a miss read next is not young.
+//! Three more things come from the pacer's floor (F-303):
+//! - **A proven miss** ([`ReserveController::proven_miss`]). Three frames a
+//!   refresh late in a row, each read as the compositor's, would raise the
+//!   pacer's floor; when they were called below the ceiling, the pacer
+//!   first calls one frame at the ceiling. Landing at the floor, it proves
+//!   the lead too low: m (or E) steps up as for a reserve miss, remembered
+//!   and ending the fast descent however young the lead window, and the
+//!   window's leads go. On the DELL the clean frames at the same m came
+//!   back as early as those misses, so the judge never read one as m's.
+//! - **A held descent** ([`ReserveController::hold_descent`]): while the
+//!   pacer's floor stands above the lowest it has read and no probe has
+//!   run there, clean frames move nothing and count nothing.
+//! - **A late call's lead.** A clean frame on a call-lead key whose call
+//!   came back more than [`PACED_CALL_SLACK`] after its instant landed by
+//!   luck: its lead joins no window, or a miss with an on-time call could
+//!   never read as m's while it stayed there.
 //!
 //! # The end-lead keys (ADR-050, 2026-11-21)
 //!
@@ -558,6 +576,10 @@ pub struct ReserveCounts {
     /// `frames_at_ceiling` is.
     #[cfg(test)]
     pub frames_held: u64,
+    /// Paced keys: reserve misses the pacer proved with a frame called at
+    /// the ceiling ([`ReserveController::proven_miss`], F-303), each also
+    /// counted in `reserve_misses`.
+    pub proven_misses: u64,
 }
 
 /// One key's reserve.
@@ -803,8 +825,12 @@ impl ReserveEntry {
     /// 120th before the key's first reserve miss) steps m down, never below
     /// the floor, never to a remembered miss's reserve, and on an end-lead
     /// key never below the call minimum less the recent G-time median.
-    fn clean(&mut self, floor_ns: u64, presented_ns: u64) {
+    /// While the descent is `held` it moves nothing and does not count.
+    fn clean(&mut self, floor_ns: u64, presented_ns: u64, held: bool) {
         self.expire_miss(presented_ns);
+        if held {
+            return;
+        }
         self.clean_run += 1;
         let run = if self.missed {
             CLEAN_FRAMES_PER_STEP_DOWN
@@ -850,8 +876,9 @@ impl ReserveEntry {
     /// scheduled before the m in force (its miss was answered already) or
     /// m is at the ceiling, and the reserve that missed is remembered. On a
     /// paced key whose lead window is young, nothing is remembered and the
-    /// fast descent goes on (see the module docs).
-    fn reserve_miss(&mut self, frame_reserve_ns: i64, presented_ns: u64) {
+    /// fast descent goes on (see the module docs), unless the miss is
+    /// `proven` ([`ReserveController::proven_miss`]).
+    fn reserve_miss(&mut self, frame_reserve_ns: i64, presented_ns: u64, proven: bool) {
         self.counts.reserve_misses += 1;
         self.clean_run = 0;
         // Planned before an earlier miss stepped up: answered already. It
@@ -860,7 +887,7 @@ impl ReserveEntry {
         if frame_reserve_ns.saturating_add(SAME_RESERVE_NS) < self.reserve_ns {
             return;
         }
-        let young = self.paced && self.window_frames < LEAD_WINDOW_FRAMES;
+        let young = !proven && self.paced && self.window_frames < LEAD_WINDOW_FRAMES;
         if young {
             self.counts.young_misses += 1;
         } else {
@@ -927,7 +954,7 @@ impl ReserveEntry {
             self.counts.compositor_misses += 1;
             return Landing::CompositorMiss;
         }
-        self.reserve_miss(frame_reserve_ns, outcome.presented_ns);
+        self.reserve_miss(frame_reserve_ns, outcome.presented_ns, false);
         Landing::ReserveMiss
     }
 
@@ -956,7 +983,7 @@ impl ReserveEntry {
             self.clean_run = 0;
             return Landing::ReserveMiss;
         }
-        self.reserve_miss(gpu.margin_ns, outcome.presented_ns);
+        self.reserve_miss(gpu.margin_ns, outcome.presented_ns, false);
         Landing::ReserveMiss
     }
 
@@ -1015,6 +1042,13 @@ impl ReserveEntry {
         self.learned = false;
         self.forget_leads();
         self.recent_gpu_ns = None;
+    }
+
+    /// The lead window's leads go and its age stays: a miss read next is
+    /// not young for it (F-303).
+    const fn clear_leads(&mut self) {
+        self.leads = NO_LEADS;
+        self.lead_frames = 0;
     }
 
     /// The lead window starts over, young (see the module docs).
@@ -1118,6 +1152,8 @@ pub struct ReserveController {
     next: usize,
     /// The end-lead keys' judge rank ([`Self::set_judge_rank`]).
     judge_rank: u8,
+    /// Every step down held ([`Self::hold_descent`]).
+    descent_held: bool,
 }
 
 impl Default for ReserveController {
@@ -1135,6 +1171,7 @@ impl ReserveController {
             floor_ns: nanos(UNMEASURED_RESERVE_FLOOR),
             next: 0,
             judge_rank: 1,
+            descent_held: false,
         }
     }
 
@@ -1354,14 +1391,42 @@ impl ReserveController {
             .map(|entry| entry.reserve_ns)
     }
 
-    /// Forget the current key's on-time phase: the next frame learns it
-    /// again from the grid and the depth it is read with. The pacer calls
-    /// this when its floor moves, so lateness is judged against the new
-    /// floor at once.
-    pub fn forget_phase(&mut self) {
+    /// The pacer's floor moved: the current key forgets its on-time phase,
+    /// which the next frame learns again from the grid and the new floor,
+    /// so lateness is judged against that floor at once; and its lead
+    /// window's leads, read at the old depth, go, while the window keeps
+    /// its age (F-303).
+    pub fn floor_moved(&mut self) {
         if let Some(entry) = self.current.and_then(|index| self.entries[index].as_mut()) {
             entry.forget_phase();
+            entry.clear_leads();
         }
+    }
+
+    /// The pacer's frame called at the ceiling landed at its floor, where
+    /// the frames before it, called with `frame_reserve_ns` (m, or on an
+    /// end-lead key E; `None` when it was not the learned one), landed a
+    /// refresh deeper three judged readings in a row (F-303, the pacer's
+    /// rule 4). Those misses were the reserve's: on the current key it
+    /// steps up as a reserve miss (when given), remembered and ending the
+    /// fast descent however young the lead window, and the window's leads
+    /// go, its age kept.
+    pub fn proven_miss(&mut self, frame_reserve_ns: Option<i64>, presented_ns: u64) {
+        if let Some(entry) = self.current.and_then(|index| self.entries[index].as_mut()) {
+            if let Some(reserve_ns) = frame_reserve_ns {
+                entry.counts.proven_misses += 1;
+                entry.reserve_miss(reserve_ns, presented_ns, true);
+            }
+            entry.clear_leads();
+        }
+    }
+
+    /// Hold every step down (`true`), or let them go on. The pacer holds
+    /// them while its floor stands above the grid's lowest, until a probe
+    /// has run there (F-303): a held clean frame moves nothing and does not
+    /// count toward the next step down.
+    pub const fn hold_descent(&mut self, held: bool) {
+        self.descent_held = held;
     }
 
     /// The floor in force.
@@ -1393,6 +1458,7 @@ impl ReserveController {
             return Landing::Off;
         };
         let floor_ns = self.floor_ns;
+        let descent_held = self.descent_held;
         let Some(entry) = self.entries[index].as_mut() else {
             return Landing::Off;
         };
@@ -1428,9 +1494,15 @@ impl ReserveController {
             if held {
                 entry.expire_miss(outcome.presented_ns);
             } else {
-                entry.clean(floor_ns, outcome.presented_ns);
+                entry.clean(floor_ns, outcome.presented_ns, descent_held);
             }
-            entry.note_lead(lead);
+            // A call-lead frame whose call returned past the slack landed by
+            // luck: its lead is no reference for the judge (F-303).
+            let late_call = entry.paced
+                && !entry.end_lead
+                && outcome.present_returned_ns
+                    > outcome.deadline_ns.saturating_add(nanos(PACED_CALL_SLACK));
+            entry.note_lead(lead.filter(|_| !late_call));
             return Landing::Clean;
         }
         let landing = entry.late(outcome, lateness, lead);
@@ -3818,5 +3890,143 @@ mod tests {
         assert_eq!(ceiling(Some(9 * MS)), (Landing::GpuMiss, true));
         assert_eq!(ceiling(None), (Landing::GpuMiss, true));
         assert_eq!(ceiling(Some(1_400 * US)), (Landing::CompositorMiss, false));
+    }
+
+    /// A paced key with a full lead window of clean frames, each call back
+    /// 20 us after its instant (lead m − 20 us): the next frame index.
+    fn mature_paced(controller: &mut ReserveController) -> u64 {
+        controller.follow_paced(PANEL, Duration::from_nanos(T75));
+        for k in 0..LEAD_WINDOW {
+            let m = controller.reserve_ns().expect("a key");
+            let landing = controller.observe(&paced_frame(k, m, signed(20 * US), 0), Some(0));
+            assert_eq!(landing, Landing::Clean);
+        }
+        LEAD_WINDOW
+    }
+
+    /// F-303: the pacer's floor moved, so the leads read at the old depth
+    /// go. A clean frame whose call came back 0.2 ms after its instant (in
+    /// the slack) set the window's least lead; after the move a frame a
+    /// refresh late whose call came back 0.1 ms after has no clean lead to
+    /// be the compositor's against, so it is m's. The window keeps its age:
+    /// the miss is remembered and ends the fast descent. Without the move,
+    /// the same frame reads as the compositor's.
+    #[test]
+    fn a_floor_move_clears_the_leads_and_keeps_the_windows_age() {
+        let read = |moved: bool| {
+            let mut controller = ReserveController::new();
+            let k = mature_paced(&mut controller);
+            let m = controller.reserve_ns().expect("a key");
+            let landing = controller.observe(&paced_frame(k, m, signed(200 * US), 0), Some(0));
+            assert_eq!(landing, Landing::Clean);
+            if moved {
+                controller.floor_moved();
+            }
+            let m = controller.reserve_ns().expect("a key");
+            let landing = controller.observe(&paced_frame(k + 1, m, signed(100 * US), 1), Some(0));
+            (landing, memory(&controller))
+        };
+        let (landing, (remembered, young)) = read(true);
+        assert_eq!(landing, Landing::ReserveMiss);
+        assert!(remembered.is_some(), "not young: remembered");
+        assert_eq!(young, 0);
+        let (landing, (remembered, _)) = read(false);
+        assert_eq!(landing, Landing::CompositorMiss);
+        assert_eq!(remembered, None);
+    }
+
+    /// F-303: a clean call-lead frame whose call came back past the slack
+    /// landed by luck; its lead is no reference. A frame a refresh late
+    /// whose call came back 0.1 ms after its instant is m's against the
+    /// window's on-time leads, not the compositor's against the late call's.
+    #[test]
+    fn a_late_calls_clean_frame_sets_no_lead() {
+        let mut controller = ReserveController::new();
+        let k = mature_paced(&mut controller);
+        let m = controller.reserve_ns().expect("a key");
+        let late = signed(nanos(PACED_CALL_SLACK) + 50 * US);
+        let landing = controller.observe(&paced_frame(k, m, late, 0), Some(0));
+        assert_eq!(landing, Landing::Clean);
+        let landing = controller.observe(&paced_frame(k + 1, m, signed(100 * US), 1), Some(0));
+        assert_eq!(landing, Landing::ReserveMiss);
+        // A call back inside the slack still sets the least lead.
+        let mut controller = ReserveController::new();
+        let k = mature_paced(&mut controller);
+        let m = controller.reserve_ns().expect("a key");
+        let inside = signed(nanos(PACED_CALL_SLACK));
+        controller.observe(&paced_frame(k, m, inside, 0), Some(0));
+        let landing = controller.observe(&paced_frame(k + 1, m, signed(100 * US), 1), Some(0));
+        assert_eq!(landing, Landing::CompositorMiss);
+    }
+
+    /// F-303: a miss the pacer proved with a frame at the ceiling steps m
+    /// up as any reserve miss, and is remembered and ends the fast descent
+    /// even in the young window's first frames; the window's leads go and
+    /// its age stays. With no reserve to step from (the readings' lead was
+    /// not the learned one) only the leads go.
+    #[test]
+    fn a_proven_miss_is_remembered_however_young_the_window() {
+        let mut controller = ReserveController::new();
+        controller.follow_paced(PANEL, Duration::from_nanos(T75));
+        let mut k = 0;
+        for _ in 0..10 {
+            let m = controller.reserve_ns().expect("a key");
+            controller.observe(&paced_frame(k, m, signed(20 * US), 0), Some(0));
+            k += 1;
+        }
+        let m = controller.reserve_ns().expect("a key");
+        controller.proven_miss(Some(m), BASE + k * T75);
+        let up = controller.reserve_ns().expect("a key");
+        assert_eq!(up, m + signed_nanos(RESERVE_STEP_UP).max(m / 4));
+        assert_eq!(memory(&controller), (Some(duration_of(m)), 0));
+        let counts = counts(&controller);
+        assert_eq!((counts.proven_misses, counts.reserve_misses), (1, 1));
+        // The leads went: a frame a refresh late at the new m is m's.
+        let landing = controller.observe(&paced_frame(k, up, signed(20 * US), 1), Some(0));
+        assert_eq!(landing, Landing::ReserveMiss);
+        // The fast descent is over: 120 clean frames step nothing.
+        for i in 1..=FAST {
+            let m = controller.reserve_ns().expect("a key");
+            controller.observe(&paced_frame(k + i, m, signed(20 * US), 0), Some(0));
+        }
+        assert_eq!(counts_steps_down(&controller), 0);
+        // No reserve given: nothing steps, nothing is remembered.
+        let mut controller = ReserveController::new();
+        let k = mature_paced(&mut controller);
+        let m = controller.reserve_ns().expect("a key");
+        controller.proven_miss(None, BASE + k * T75);
+        assert_eq!(controller.reserve_ns(), Some(m));
+        assert_eq!(memory(&controller).0, None);
+        let landing = controller.observe(&paced_frame(k, m, signed(20 * US), 1), Some(0));
+        assert_eq!(landing, Landing::ReserveMiss, "the leads went");
+    }
+
+    fn counts_steps_down(controller: &ReserveController) -> u64 {
+        counts(controller).steps_down
+    }
+
+    /// F-303: while the pacer holds the descent, clean frames step nothing
+    /// and do not count toward the next step; let go, the count goes on
+    /// from where it was.
+    #[test]
+    fn a_held_descent_steps_nothing_and_counts_nothing() {
+        let mut controller = ReserveController::new();
+        controller.follow_paced(PANEL, Duration::from_nanos(T75));
+        let mut k = 0;
+        let mut clean = |controller: &mut ReserveController, n: u64| {
+            for _ in 0..n {
+                let m = controller.reserve_ns().expect("a key");
+                controller.observe(&paced_frame(k, m, signed(20 * US), 0), Some(0));
+                k += 1;
+            }
+        };
+        clean(&mut controller, FAST - 1);
+        assert_eq!(counts_steps_down(&controller), 0);
+        controller.hold_descent(true);
+        clean(&mut controller, 3 * FAST);
+        assert_eq!(counts_steps_down(&controller), 0, "held");
+        controller.hold_descent(false);
+        clean(&mut controller, 1);
+        assert_eq!(counts_steps_down(&controller), 1, "the 120th clean frame");
     }
 }
