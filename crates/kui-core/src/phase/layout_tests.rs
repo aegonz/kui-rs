@@ -192,10 +192,13 @@ impl Lay {
         lay
     }
 
+    /// Mount `body` under `parent`, with a segment: the tests count its
+    /// Paint runs, and Paint runs only on a node with one.
     fn mount(&mut self, parent: Option<NodeId>, body: Boxy) -> NodeId {
+        let spec = MountSpec::new(NodeKind::new(1)).segment(crate::node::SegmentSpec::default());
         self.phases
             .lease()
-            .mount(parent, At::End, MountSpec::new(NodeKind::new(1)), body)
+            .mount(parent, At::End, spec, body)
             .expect("a mount")
     }
 
@@ -255,6 +258,7 @@ fn a_size_change_stops_at_a_tight_parent() {
     lay.want(0, 40.0, 25.0);
     let step = lay.frame();
     assert_eq!(step.lane(MEASURE), 2, "the leaf and its parent: {step:?}");
+    assert_eq!(step.lane(PAINT), 1, "the resized leaf repaints: {step:?}");
     assert_eq!(step.layout_hits(), 1, "the parent's commit of the leaf");
     assert_eq!(lay.rect(leaf), [0.0, 0.0, 40.0, 25.0]);
     assert_eq!(lay.phases.resized(), [leaf]);
@@ -338,7 +342,8 @@ fn a_first_commit_through_two_new_levels_marks_place_and_paint() {
     lay.frame();
     let parent = lay.mount(Some(window), Boxy::new(st).want(1));
     let child = lay.mount(Some(parent), Boxy::new(st).want(0));
-    lay.frame();
+    let step = lay.frame();
+    assert_eq!(step.lane(PAINT), 2, "the parent and the child: {step:?}");
     assert_eq!((lay.measures(parent), lay.measures(child)), (1, 1));
     assert_eq!(lay.boxy(parent).places, 1);
     assert_eq!(lay.rect(child), [0.0, 0.0, 12.0, 8.0]);

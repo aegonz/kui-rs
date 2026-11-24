@@ -858,16 +858,21 @@ fn a_node_without_a_segment_is_never_painted() {
     assert!(w.frame().shown);
     assert_eq!(w.written(), [leaf.index()], "only the leaf has a segment");
     assert_eq!(w.quads(leaf).len(), 1);
+    let waits = |w: &Window| (w.phases.wants_frame(), w.phases.pending_class());
     w.edit(a, PAINT_LANE, |_| ());
     w.edit(b, PAINT_LANE, |_| ());
-    assert!(!w.phases.wants_frame(), "their Paint marks are dropped");
+    assert_eq!(
+        waits(&w),
+        (false, DemandClass::None),
+        "their Paint marks are dropped"
+    );
     assert!(!w.frame().shown);
     assert_eq!([a, leaf, b].map(|node| w.tile(node).paints), [0, 1, 0]);
     // The control: the window's root declares a segment, so its mark runs
     // its Paint.
     let root_paints = w.tile(root).paints;
     w.edit(root, PAINT_LANE, |_| ());
-    assert!(w.phases.wants_frame());
+    assert_eq!(waits(&w), (true, DemandClass::Paint));
     w.frame();
     assert_eq!(w.tile(root).paints, root_paints + 1);
 }
@@ -946,6 +951,40 @@ fn a_node_that_first_declares_a_segment_after_frames_is_painted_that_frame() {
             (leaf(), Tile::new(&two, 2)),
         ])
     );
+}
+
+/// A node with a segment is painted the frame it mounts, measured or not:
+/// a leaf mounted under a hidden container, which never measures it, is
+/// painted and writes its segment, as in a window built with it.
+#[test]
+fn an_unmeasured_node_with_a_segment_is_painted_the_frame_it_mounts() {
+    let one = [[0.0, 0.0, 1.0, 1.0]];
+    let mut w = Window::new();
+    let root = w.root();
+    let hider = w
+        .phases
+        .lease()
+        .mount(Some(root), At::End, container(), Hider { show: false })
+        .expect("a mount");
+    for _ in 0..3 {
+        w.frame();
+    }
+    let hidden = w.mount(hider, leaf(), Tile::new(&one, 1));
+    assert!(w.frame().shown);
+    assert_eq!(w.phases.constraints(hidden), None, "never measured");
+    assert_eq!(w.tile(hidden).paints, 1, "painted the frame it mounts");
+    assert_eq!(w.written(), [hidden.index()]);
+    assert_eq!(w.quads(hidden).len(), 1);
+    let mut fresh = Window::new();
+    let root = fresh.root();
+    let hider = fresh
+        .phases
+        .lease()
+        .mount(Some(root), At::End, container(), Hider { show: false })
+        .expect("a mount");
+    fresh.mount(hider, leaf(), Tile::new(&one, 1));
+    fresh.frame();
+    assert_eq!(drawn(&w.phases), drawn(&fresh.phases));
 }
 
 /// A node stops painting only as a new node with no segment in its place:
