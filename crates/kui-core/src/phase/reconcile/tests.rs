@@ -1753,14 +1753,18 @@ fn named_says_how_each_child_was_named() {
 
 /// A root that names an [`Item`] and, nested in it, a child through
 /// [`Kids::child_named`] with the root's parent data and props, and keeps
-/// each answer.
+/// each answer; with `refuse`, a second child too, whose mount the node
+/// table refuses (too many rows).
 struct NamedData {
     st: Option<StateId<Items>>,
     data: ParentData,
     props: u64,
+    refuse: bool,
     /// The item and its child.
     ids: Option<(NodeId, NodeId)>,
     named: Vec<Named>,
+    /// The refused child's error.
+    refusal: Option<NodeError>,
 }
 
 impl Root for NamedData {
@@ -1773,9 +1777,9 @@ impl Body for NamedData {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
         let st = self.st.expect("attached");
         rd.local(&rd.state(st).tick);
-        let (data, props) = (self.data, self.props);
+        let (data, props, refuse) = (self.data, self.props, self.refuse);
         let spec = MountSpec::new(NodeKind::new(0));
-        let named = &mut self.named;
+        let Self { named, refusal, .. } = self;
         self.ids = cx.children(|kids| {
             let item = kids.child(0, 0_u64, || Item::new(st, 0)).expect("a mount");
             let mut nested = kids.nest(item);
@@ -1783,6 +1787,12 @@ impl Body for NamedData {
                 .child_named(0, spec, props, data, || Other)
                 .expect("a mount");
             named.push(how);
+            if refuse {
+                let rows = MountSpec { rows: 65, ..spec };
+                *refusal = nested
+                    .child_named(1, rows, (), ParentData::flex(5), || Other)
+                    .err();
+            }
             Some((item, child))
         });
     }
@@ -1791,7 +1801,8 @@ impl Body for NamedData {
 /// `Kids::child_named` gives the child its parent data in the naming call
 /// (F-369), by `set_parent_data`'s rule whether the child was mounted,
 /// kept or rebound: data that differs runs the parent's Measure and Place
-/// and is no restructure; equal data runs nothing.
+/// and is no restructure; equal data runs nothing. A refused mount writes
+/// no data and marks nothing.
 #[test]
 fn named_gives_the_parent_data_in_the_naming_call() {
     use Named::{Kept, Mounted, Rebound};
@@ -1800,39 +1811,56 @@ fn named_gives_the_parent_data_in_the_naming_call() {
             st: None,
             data: ParentData::flex(1),
             props: 0,
+            refuse: false,
             ids: None,
             named: Vec::new(),
+            refusal: None,
         },
         Vec::new(),
     );
     let (item, child) = w.root::<NamedData>().ids.expect("named");
     let data = |w: &Window| w.phases.tree.entries[child.index() as usize].data;
-    let last = |w: &Window| *w.root::<NamedData>().named.last().expect("named");
-    assert_eq!((data(&w), last(&w)), (ParentData::flex(1), Mounted));
+    let names = |w: &Window| w.root::<NamedData>().named.clone();
+    assert_eq!((data(&w), names(&w)), (ParentData::flex(1), vec![Mounted]));
     // Kept, with new data.
     let runs = w.item(item).runs();
     let restructures = w.phases.tree.restructures;
     w.rebuild(|named: &mut NamedData| named.data = ParentData::flex(2));
-    assert_eq!((data(&w), last(&w)), (ParentData::flex(2), Kept));
+    assert_eq!(names(&w), [Mounted, Kept]);
+    assert_eq!(data(&w), ParentData::flex(2));
     assert_eq!(ran(w.item(item).runs(), runs), [MEASURE, PLACE]);
     assert_eq!(w.phases.tree.restructures, restructures, "no restructure");
-    // Kept, with equal data.
+    // Kept, with equal data: the Build ran, and named the child again.
     let runs = w.item(item).runs();
-    w.tick();
-    assert_eq!(last(&w), Kept);
+    assert_eq!(w.tick().lane(BUILD), 1);
+    assert_eq!(names(&w), [Mounted, Kept, Kept]);
+    assert_eq!(data(&w), ParentData::flex(2));
     assert_eq!(w.item(item).runs(), runs, "equal data runs nothing");
     // Rebound, with new data.
     w.rebuild(|named: &mut NamedData| {
         named.data = ParentData::flex(3);
         named.props = 1;
     });
-    assert_eq!((data(&w), last(&w)), (ParentData::flex(3), Rebound));
+    assert_eq!(names(&w), [Mounted, Kept, Kept, Rebound]);
+    assert_eq!(data(&w), ParentData::flex(3));
     assert_eq!(ran(w.item(item).runs(), runs), [MEASURE, PLACE]);
     // Rebound, with equal data.
     let runs = w.item(item).runs();
     w.rebuild(|named: &mut NamedData| named.props = 2);
-    assert_eq!(last(&w), Rebound);
+    assert_eq!(names(&w), [Mounted, Kept, Kept, Rebound, Rebound]);
+    assert_eq!(data(&w), ParentData::flex(3));
     assert_eq!(w.item(item).runs(), runs, "equal data runs nothing");
+    // A refused mount: no node, no data, and the item's layout not run.
+    let restructures = w.phases.tree.restructures;
+    w.rebuild(|named: &mut NamedData| named.refuse = true);
+    assert_eq!(
+        w.root::<NamedData>().refusal,
+        Some(NodeError::TooManyRows { asked: 65 })
+    );
+    assert_eq!(names(&w), [Mounted, Kept, Kept, Rebound, Rebound, Kept]);
+    assert_eq!(w.phases.nodes().children(item).map(|c| c.len()), Some(1));
+    assert_eq!(w.item(item).runs(), runs, "a refusal runs nothing");
+    assert_eq!(w.phases.tree.restructures, restructures, "no restructure");
     w.phases.check_edges().unwrap();
 }
 

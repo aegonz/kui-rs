@@ -71,9 +71,10 @@ pub enum Fit {
 /// data): its flex factor and fit.
 ///
 /// A container that does not flex reads none of it. Set by
-/// `BuildCx::set_parent_data`, `Lease::set_parent_data` or a reconcile's
-/// naming call (`Kids::child_named`, the builder's); a change runs the
-/// parent's Measure and Place. A new node has [`ParentData::NONE`].
+/// `BuildCx::set_parent_data`, `Kids::set_parent_data`,
+/// `Lease::set_parent_data` or a reconcile's naming call
+/// (`Kids::child_named`, the builder's); a change runs the parent's Measure
+/// and Place. A new node has [`ParentData::NONE`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct ParentData {
     /// The child's weight in its flex parent's free space; 0 for a child
