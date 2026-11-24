@@ -1053,7 +1053,11 @@ impl Phases {
             Input::Key {
                 key, pressed: true, ..
             } if !is_modifier(key) => self.input.key_modality = true,
-            Input::Text { .. } => self.input.key_modality = true,
+            // Typed text, a composition and a command are keyboard use;
+            // an unmark comes as often with a blur or a click.
+            Input::Text { input, .. } if !matches!(input, TextInput::Unmark) => {
+                self.input.key_modality = true;
+            }
             Input::Down { .. } => self.input.key_modality = false,
             _ => {}
         }

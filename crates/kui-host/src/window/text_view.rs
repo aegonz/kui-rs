@@ -28,8 +28,10 @@
 //! moves it. winit still gives it to its own view (its initial first
 //! responder, and after every style-mask change, a full-screen exit by the
 //! green button among them), and a style-mask change can leave it with the
-//! window. The view takes it back on the next main-loop turn, never inside
-//! the change, whenever it finds winit's view or the window holding it:
+//! window. The view takes it back on the next main-loop turn in the
+//! default run-loop mode (so after a live resize or a full-screen animation
+//! ends), never inside the change, whenever it finds winit's view or the
+//! window holding it:
 //! - after its own `resignFirstResponder`, which AppKit sends whenever
 //!   `makeFirstResponder:` moves first responder off it, to winit's view,
 //!   to another view, or to nil (the window);
@@ -64,10 +66,13 @@
 //!    (typed text, a composition, a candidate window's arrows, a
 //!    press-and-hold repeat).
 //!
-//! **Key-ups and modifiers.** A key the view stopped has its key-up dropped
-//! too; a later forwarded press of it forwards its key-up again. The set of
-//! stopped keys is cleared when the window resigns key and when the mode
-//! goes `Disabled`, so a key held across either keeps its release.
+//! **Key-ups and repeats.** A press belongs to the side that took its first
+//! key-down ([`KeySet`]). A press the text system used is stopped: its
+//! key-up is dropped, and so are its repeats once the mode is `Disabled`.
+//! A press winit reported keeps its key-up, even when a repeat of it goes
+//! to the text system after the mode turned `Text`. A later forwarded press
+//! of a stopped key is winit's again. The window resigning key clears the
+//! stopped keys, so a key held across it keeps its release.
 //! `flagsChanged:` always goes to winit.
 //!
 //! **Cmd-period** (`cancelOperation:`, which AppKit sends to the first
@@ -100,10 +105,11 @@
 //!   method's process with an input method on), and per text callback one
 //!   channel send; a forwarded key adds one note.
 //!
-//! **Invariant.** The view holds no borrow across a call into AppKit or
-//! winit: its state is in `Cell`s, the key notes and the host's clock are
-//! borrowed only inside their own calls, and a forward can re-enter the
-//! host's handler.
+//! **Invariant.** The view holds no borrow across a call that can call back
+//! into it or into winit: its state is in `Cell`s, the key notes and the
+//! host's clock are borrowed only inside their own calls (the clock's stamp
+//! reads the current event, which cannot call back), and a forward can
+//! re-enter the host's handler.
 
 use std::cell::{Cell, OnceCell};
 
@@ -111,7 +117,8 @@ use objc2_06::rc::{Retained, Weak};
 use objc2_06::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2_06::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit_03::{
-    NSAutoresizingMaskOptions, NSEvent, NSResponder, NSTextInputClient, NSTextInputContext, NSView,
+    NSAutoresizingMaskOptions, NSEvent, NSEventType, NSResponder, NSTextInputClient,
+    NSTextInputContext, NSView,
 };
 use objc2_foundation_03::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSNotFound, NSPoint, NSRange, NSRect,
@@ -253,12 +260,32 @@ impl KeyRun {
     }
 }
 
-/// A set of virtual key codes (the 128 a Mac keyboard has; a code past
-/// them is never held).
+/// The keys whose presses the text system used, by virtual key code (the
+/// 128 a Mac keyboard has; a code past them is never held): their key-ups
+/// are dropped (module doc).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeySet(u128);
 
 impl KeySet {
+    /// Whether `code` is held.
+    pub const fn contains(&self, code: u16) -> bool {
+        code < 128 && self.0 & (1 << code) != 0
+    }
+
+    /// The text system used a key-down of `code`: a first press becomes
+    /// its own, and a repeat leaves the press with the side that took it.
+    pub const fn used(&mut self, code: u16, repeat: bool) {
+        if !repeat {
+            self.insert(code);
+        }
+    }
+
+    /// Whether a key-down of `code` with the text system off is dropped: a
+    /// repeat of a press the text system used.
+    pub const fn drops(&self, code: u16, repeat: bool) -> bool {
+        repeat && self.contains(code)
+    }
+
     /// Add `code`.
     pub const fn insert(&mut self, code: u16) {
         if code < 128 {
@@ -441,8 +468,11 @@ define_class!(
                 host.make_calls(self);
             }
             let code = event.keyCode();
+            let repeat = event.isARepeat();
             let Some(context) = self.text_context().cloned() else {
-                self.forward_key_down(code, event);
+                if !self.ivars().stopped.get().drops(code, repeat) {
+                    self.forward_key_down(code, event);
+                }
                 return;
             };
             self.ivars().run.set(Some(KeyRun::new(code)));
@@ -454,7 +484,7 @@ define_class!(
                     self.forward_key_down(code, event);
                 }
                 Route::Whole => self.forward_key_down(code, event),
-                Route::Stop => self.stop(code),
+                Route::Stop => self.stop(code, repeat),
             }
         }
 
@@ -488,8 +518,13 @@ define_class!(
                     );
                     let mtm = MainThreadMarker::from(self);
                     let app = objc2_app_kit_03::NSApplication::sharedApplication(mtm);
-                    if let Some(event) = app.currentEvent() {
-                        self.stop(event.keyCode());
+                    // A menu item or a button can send it too, with a
+                    // mouse event current, which has no key code.
+                    if let Some(event) = app
+                        .currentEvent()
+                        .filter(|event| event.r#type() == NSEventType::KeyDown)
+                    {
+                        self.stop(event.keyCode(), event.isARepeat());
                     }
                 }
                 _ => forward!(self, cancelOperation: sender),
@@ -722,7 +757,6 @@ impl TextView {
             return;
         }
         if mode == ImeMode::Disabled {
-            self.ivars().stopped.set(KeySet::default());
             if self.ivars().marked.replace(0) > 0 {
                 context.discardMarkedText();
             }
@@ -741,10 +775,14 @@ impl TextView {
 
     /// The window became key, or resigned key: a key or a press held
     /// across a resign keeps its release, and a key window takes first
-    /// responder back if winit's view or the window holds it.
+    /// responder back if winit's view or the window holds it, and checks
+    /// that its Metal layer is still on top.
     pub fn focus_changed(&self, focused: bool) {
         if focused {
             self.reclaim();
+            if !self.layers_in_order() {
+                tracing::warn!("the window's Metal layer is not its view's top layer");
+            }
         } else {
             self.ivars().stopped.set(KeySet::default());
             self.ivars().taken.set(0);
@@ -776,10 +814,10 @@ impl TextView {
         forward!(self, keyDown: event);
     }
 
-    /// Drop key `code`'s key-up.
-    fn stop(&self, code: u16) {
+    /// The text system used a key-down of `code` ([`KeySet::used`]).
+    fn stop(&self, code: u16, repeat: bool) {
         let mut stopped = self.ivars().stopped.get();
-        stopped.insert(code);
+        stopped.used(code, repeat);
         self.ivars().stopped.set(stopped);
     }
 
@@ -1129,6 +1167,24 @@ mod tests {
         assert!(!set.remove(128), "past the codes");
         assert!(set.remove(0));
         assert_eq!(set, KeySet::default());
+    }
+
+    /// A press stays with the side that took its first key-down: one the
+    /// text system used keeps its repeats and its release from winit, and
+    /// one winit reported keeps its release though the text system used a
+    /// repeat.
+    #[test]
+    fn a_press_stays_with_the_side_that_took_it() {
+        let mut set = KeySet::default();
+        set.used(4, false);
+        assert!(set.contains(4), "the text system's press");
+        assert!(set.drops(4, true), "its repeat, with the text system off");
+        assert!(!set.drops(4, false), "a new press goes to winit");
+        set.used(5, true);
+        assert!(!set.contains(5), "winit's press keeps its release");
+        assert!(!set.drops(5, true));
+        set.used(200, false);
+        assert!(!set.contains(200), "past the codes");
     }
 
     /// AppKit's ranges as UTF-16 ranges: NSNotFound saturates, and an end

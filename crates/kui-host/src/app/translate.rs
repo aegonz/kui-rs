@@ -376,15 +376,19 @@ impl InputTranslator {
     }
 
     /// The text view's note for the key `physical_key`, when it is pressed
-    /// and noted (module doc).
+    /// and noted (module doc). A note's key code gives the physical key
+    /// winit makes from it, whether or not winit's table maps it back.
     fn noted(&self, physical_key: winit::keyboard::PhysicalKey, pressed: bool) -> Option<KeyNote> {
         #[cfg(target_os = "macos")]
         {
+            use winit::keyboard::PhysicalKey as WinitPhysical;
             use winit::platform::scancode::PhysicalKeyExtScancode;
             pressed
-                .then(|| physical_key.to_scancode())
+                .then(|| {
+                    self.notes
+                        .take(|code| WinitPhysical::from_scancode(code) == physical_key)
+                })
                 .flatten()
-                .and_then(|code| self.notes.take(code))
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -1021,8 +1025,9 @@ mod tests {
         );
     }
 
-    /// The translator takes the view's note for a pressed key by its
-    /// scancode, and leaves it for a release or another key.
+    /// The translator takes the view's note for a pressed key by the
+    /// physical key winit makes from its code, even a code winit's table
+    /// does not map back, and leaves it for a release or another key.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_pressed_key_takes_its_note() {
@@ -1037,6 +1042,19 @@ mod tests {
         assert_eq!(translator.noted(b, true), None, "another key takes none");
         assert_eq!(translator.noted(a, true), Some(note));
         assert_eq!(translator.noted(a, true), None, "taken once");
+        // The ISO key left of 1 (0x0A), which winit reports as the
+        // backquote (0x32), and the PC menu key (0x6E), which it leaves
+        // unidentified: neither code maps back.
+        for code in [0x0A, 0x6E] {
+            let key = WinitPhysical::from_scancode(code);
+            assert_ne!(key.to_scancode(), Some(code), "{code:#x} maps back");
+            translator.key_notes().push(KeyNote::new(code));
+            assert_eq!(
+                translator.noted(key, true),
+                Some(KeyNote::new(code)),
+                "{code:#x}"
+            );
+        }
     }
 
     /// A noted key's commands after the first follow the key as command
