@@ -15,8 +15,8 @@ workspace = true
 
 [features]
 # The bundled IBM Plex Sans face and a library of it alone with no host
-# font (`kui_text::testing`), for other crates' deterministic text: the new
-# core's headless harness (kui-app's `testing`).
+# font (`kui_text::testing`), for other crates' deterministic text: the
+# headless harness (kui-app's `testing`).
 testing = []
 
 [dependencies]

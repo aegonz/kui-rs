@@ -29,17 +29,20 @@ pub(crate) struct TextBuffer {
     /// `ShapedText::from_buffer` shifts each painted cluster by
     /// `letter_spacing x visual_cluster_index` — counted from the line's
     /// visual left edge, direction-aware for RTL-base lines (audit F1).
-    /// Stored here so the render side reads the exact value this buffer
-    /// was measured with.
+    /// Stored here so the shape made from this buffer places its glyphs
+    /// with the value it was measured with.
     letter_spacing: f32,
     /// Whether the ellipsis search rewrote the text: the shape is not the
-    /// caller's string, so the shaped-text cache never shares it across
+    /// caller's string, so an engine's shape cache never shares it across
     /// widths.
     truncated: bool,
 }
 
 impl TextBuffer {
-    /// Create a new text buffer.
+    /// Shape `text` in `style` at `max_width` device pixels, or unbounded
+    /// when it is `None`. An engine hands a whole width
+    /// ([`WidthKey::shaping_width`](crate::WidthKey)); a non-finite one is
+    /// taken as unbounded.
     pub fn new(
         font_system: &mut CosmicFontSystem,
         text: &str,
@@ -71,23 +74,15 @@ impl TextBuffer {
         // Single-line text should not wrap while it is being shaped. Clipping
         // and ellipsis are handled by the style's overflow policy instead.
         //
-        // F2: the wrap width handed to cosmic-text is the pipeline-wide
-        // normalized width (1px-quantized for wrap/clip text, exact for
-        // ellipsis text) so every occupant of a shaped-text cache lane —
-        // on both the measure and render sides — saw the identical wrap
-        // input. See `text_key::shaping_max_width`.
-        //
-        // F4: unconstrained is `None`, never `Some(f32::MAX)`. cosmic-text
+        // Unconstrained is `None`, never `Some(f32::MAX)`: cosmic-text
         // anchors RTL lines at the wrap width (`start_x = line_width`), so
         // a f32::MAX sentinel laid RTL text out at x ~ f32::MAX with a
         // ~f32::MAX measured width. `None` makes cosmic-text derive the
-        // line width from the content. The key's width lane already
-        // collapses `None` and non-finite widths into the one unbounded
-        // lane (`WidthKey::Unbounded`), so cache keys are unchanged.
+        // line width from the content.
         let width = if style.shape.max_lines == 1 {
             None
         } else {
-            crate::text_key::shaping_max_width(style, max_width)
+            max_width.filter(|width| width.is_finite())
         };
         let buffer = shape_buffer(font_system, &display_text, style, width);
 
@@ -193,8 +188,8 @@ impl TextBuffer {
     }
 }
 
-/// Shape `text` wrapped at `width` logical pixels, or unbounded when
-/// `width` is `None`.
+/// Shape `text` wrapped at `width` pixels, or unbounded when `width` is
+/// `None`.
 ///
 /// F4: unconstrained shaping MUST pass `None` — cosmic-text uses the wrap
 /// width as the RTL line anchor (`start_x = line_width`), so a finite
@@ -203,7 +198,7 @@ impl TextBuffer {
 /// span [0, content_width].
 ///
 /// GPU-17: bidi paragraph separators cosmic-text keeps inside a line are
-/// mapped first (see `text::separators`); this is the only `set_text` on
+/// mapped first (see `crate::separators`); this is the only `set_text` on
 /// the production shaping path, so every shape kui makes is guarded.
 fn shape_buffer(
     font_system: &mut CosmicFontSystem,
@@ -591,19 +586,6 @@ mod tests {
 
     use super::*;
     use crate::library::tests::tuffy;
-    use crate::match_ledger::FontMatchLedger;
-
-    /// A buffer as an engine makes one on a miss (`TextEngine::scaled`,
-    /// then `shape_miss`): its ledger notes the style, then it shapes.
-    fn observed(
-        fonts: &mut CosmicFontSystem,
-        ledger: &mut FontMatchLedger,
-        text: &str,
-        style: &TextStyle,
-    ) -> TextBuffer {
-        ledger.observe(style);
-        TextBuffer::new(fonts, text, style, None)
-    }
 
     #[test]
     fn test_text_buffer_creation() {
@@ -1183,23 +1165,20 @@ mod tests {
         );
     }
 
-    /// The ledger's limit at cosmic's 256-entry cap: a buffer of non-empty
-    /// text looks its key up at least twice (its run, then its ellipsis),
-    /// so the buffer whose first lookup fills cosmic's cache finds it full
-    /// on the next, clears it and scans that key again, while the ledger
-    /// counts one scan. A match list cosmic has dropped is held by this
-    /// test alone.
+    /// Cosmic's match cache at its 256-entry cap, the limit the ledger
+    /// keeps: a buffer of non-empty text looks its key up at least twice
+    /// (its run, then its ellipsis), so the buffer whose first lookup fills
+    /// cosmic's cache finds it full on the next and clears it. A match
+    /// list cosmic has dropped is held by this test alone.
     #[test]
-    fn the_buffer_that_fills_cosmics_match_cache_scans_its_style_twice() {
-        use crate::FontMatchScans;
+    fn the_buffer_that_fills_cosmics_match_cache_clears_it() {
         use crate::match_ledger::COSMIC_MATCH_CACHE_LIMIT;
         let family = |index: usize| TextStyle::default().font_family(format!("Family {index}"));
         let mut fonts = tuffy().font_system();
-        let mut ledger = FontMatchLedger::default();
         // 255 families: one entry short of the cap.
         let filling = COSMIC_MATCH_CACHE_LIMIT - 1;
         for index in 0..filling {
-            let _ = observed(&mut fonts, &mut ledger, "x", &family(index));
+            let _ = TextBuffer::new(&mut fonts, "x", &family(index), None);
         }
         let first = fonts.get_font_matches(&text_style_to_attrs(&family(0)));
         assert_eq!(
@@ -1207,9 +1186,7 @@ mod tests {
             2,
             "cosmic holds the first family"
         );
-        let before = FontMatchScans::this_thread();
-        let _ = observed(&mut fonts, &mut ledger, "x", &family(filling));
-        assert_eq!(FontMatchScans::this_thread().since(before).total(), 1);
+        let _ = TextBuffer::new(&mut fonts, "x", &family(filling), None);
         assert_eq!(
             Arc::strong_count(&first),
             1,
@@ -1267,7 +1244,7 @@ mod gpu17 {
             assert_eq!(
                 ShapedText::from_buffer(&buffer).glyph_runs.len(),
                 2,
-                "{input:?}: the render side's glyph runs"
+                "{input:?}: the shape's glyph runs"
             );
         }
     }
