@@ -74,7 +74,9 @@ impl Scope {
             .0
     }
 
-    /// Part `part`'s layout, read in `rd`'s lane (Measure).
+    /// Part `part`'s layout, read in `rd`'s lane (Measure): equal in value
+    /// to the held feel's, not always the same static, since its cell
+    /// keeps an equal layout ([`LayoutRef`]).
     pub fn layout<'f, L: Lane>(&'f self, rd: &Rd<'f, L>, part: Part) -> &'static Layout {
         rd.local(&self.layout[part as usize]).0
     }

@@ -202,7 +202,7 @@ struct Registered {
 }
 
 /// Each switch and back, each with the frame after it; the Paint visits
-/// and the palette slots written over the whole.
+/// over the whole.
 fn switches(w: &mut Window, r: Registered) -> u64 {
     let Registered {
         themes,

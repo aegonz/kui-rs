@@ -209,10 +209,12 @@ impl Registry {
 /// that registers schemes, palettes and feels, makes scopes and fixed
 /// blocks, and switches what the window holds (ADR-055).
 ///
-/// **Switches.** A scheme or palette switch is a palette write: every
-/// ambient block, and each fixed accent block on a scheme switch, is
-/// written again, so it re-records nothing and runs no lane; the next
-/// frame publishes the range and the renderer repaints whole. A feel
+/// **Switches.** A scheme or palette switch is a palette write: a
+/// scheme switch writes the ambient chrome and accent blocks, a palette
+/// switch the ambient accent block, and each also writes the fixed
+/// accent blocks that follow its axis. Neither re-records anything or
+/// runs a lane; the next frame publishes the range and the renderer
+/// repaints whole. A feel
 /// switch writes the cells of each scope that follows the window's feel,
 /// and only the cells whose recipe or layout is another (a recipe by
 /// address, a layout by value; [`crate::Scope`]): Paint re-runs on the
@@ -380,7 +382,6 @@ impl Themes {
     /// The window's layer background: the held scheme's [`Token::Bg`]
     /// ([`Scheme::layer_background`]).
     ///
-    ///
     /// # Panics
     ///
     /// When the window's themes were removed.
@@ -537,10 +538,11 @@ impl Themes {
     /// switch of the window's scheme leaves it, so a subtree whose look
     /// takes it ([`Look::with_chrome`]) keeps its colours (an always-dark
     /// strip). The same scheme again gives the same block. `None` for an
-    /// id not registered, or when no room is left below [`APP_SLOTS`].
+    /// id not registered, when no room is left below [`APP_SLOTS`], or
+    /// when the window's themes were removed.
     pub fn fixed_chrome(self, w: &mut impl ThemeWrite, scheme: SchemeId) -> Option<ChromeBlock> {
         let (block, entries) = self.try_with(w, |reg| {
-            let held = reg.schemes.get(usize::from(scheme.0))?.entries();
+            let held = reg.schemes.get(usize::from(scheme.0))?;
             let found = reg.fixed.iter().find_map(|fixed| match *fixed {
                 Fixed::Chrome { block, scheme: s } if s == scheme => Some(block),
                 _ => None,
@@ -548,9 +550,10 @@ impl Themes {
             if let Some(block) = found {
                 return Some((block, None));
             }
+            let entries = held.entries();
             let block = ChromeBlock::at(take_block(reg, CHROME_TOKENS)?);
             reg.fixed.push(Fixed::Chrome { block, scheme });
-            Some((block, Some(held)))
+            Some((block, Some(entries)))
         })?;
         if let Some(entries) = entries {
             write(w, block.base(), &entries);
@@ -571,18 +574,18 @@ impl Themes {
     ///   its ink flips with the window's scheme.
     ///
     /// Both `None` is the ambient block. The same pair again gives the
-    /// same block. `None` for an id not registered, or when no room is
-    /// left below [`APP_SLOTS`].
+    /// same block. `None` for an id not registered, when no room is left
+    /// below [`APP_SLOTS`], or when the window's themes were removed.
     pub fn fixed_accent(
         self,
         w: &mut impl ThemeWrite,
         palette: Option<PaletteId>,
         under: Option<SchemeId>,
     ) -> Option<AccentBlock> {
-        if palette.is_none() && under.is_none() {
-            return Some(AccentBlock::AMBIENT);
-        }
         let (block, entries) = self.try_with(w, |reg| {
+            if palette.is_none() && under.is_none() {
+                return Some((AccentBlock::AMBIENT, None));
+            }
             let known = palette.is_none_or(|p| usize::from(p.0) < reg.palettes.len())
                 && under.is_none_or(|s| usize::from(s.0) < reg.schemes.len());
             if !known {
