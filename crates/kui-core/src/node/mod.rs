@@ -883,6 +883,14 @@ impl NodeTable {
         !self.flags[at].contains(NodeFlags::OVERLAY)
     }
 
+    /// The flags fixed at mount ([`NodeFlags::AT_MOUNT`]) a node mounted
+    /// under `parent` with `spec` takes, the overlay its parent gives
+    /// included (a parent no longer mounted as none).
+    pub(crate) fn fixed_flags(&self, parent: NodeId, spec: MountSpec) -> NodeFlags {
+        let parent = self.index_of(parent).unwrap_or(NIL);
+        NodeFlags::from_bits(self.mount_flags(parent, spec).bits() & NodeFlags::AT_MOUNT.bits())
+    }
+
     /// The flags a node mounted under `parent` (`NIL` for a table root)
     /// with `spec` takes.
     fn mount_flags(&self, parent: u32, spec: MountSpec) -> NodeFlags {
