@@ -332,6 +332,7 @@ fn marked(name: &str, text: &str) -> String {
 fn key(key: Key) -> Input {
     Input::Key {
         key,
+        scancode: None,
         pressed: true,
         repeat: false,
         modifiers: Modifiers::NONE,

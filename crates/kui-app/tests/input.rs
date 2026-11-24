@@ -39,7 +39,8 @@ use kui_host::event::{
 };
 use kui_host::input::{
     EventTimestamp, InputEvent, Key, KeyText, KeyboardEvent, Modifiers, MouseButton, NamedKey,
-    PhysicalKey, PointerGestureEvent, PointerSignalEvent, ScrollDelta, TextEntry, TextInputEvent,
+    PhysicalKey, PhysicalKeyCode, PointerGestureEvent, PointerSignalEvent, ScrollDelta, TextEntry,
+    TextInputEvent,
 };
 use kui_host::window::WindowId;
 use kui_records::Paint as Fill;
@@ -945,6 +946,55 @@ fn the_host_events_reach_the_board() {
     assert_eq!(
         harness.body::<Board>(harness.root()).unwrap().painted,
         (100.0, 50.0)
+    );
+}
+
+/// A key's place on the keyboard reaches the core: Shift+A goes down as
+/// 'A' and comes up as 'a' on the same physical key, so the focus loss
+/// after it cancels nothing. With no physical key the board's hold of 'A'
+/// outlives the 'a', and the focus loss cancels it.
+#[test]
+fn a_key_let_go_under_another_name_holds_nothing_at_the_focus_loss() {
+    let run = |physical_key: PhysicalKey| {
+        let log = Log::default();
+        let mut harness = Harness::new(Env::PANEL, Board::new());
+        harness.edit(|lease| setup(lease, Some(&log)));
+        harness.steps(4);
+        let now = harness.now();
+        harness.send(WindowEvent::Input(InputEvent::Keyboard {
+            event: KeyboardEvent::Pressed {
+                key: Key::Character('A'),
+                physical_key,
+                modifiers: Modifiers::default(),
+                repeat: false,
+                text: Some("A".into()),
+                command: None,
+            },
+            timestamp: timestamp(now),
+        }));
+        harness.send(WindowEvent::Input(InputEvent::Keyboard {
+            event: KeyboardEvent::Released {
+                key: Key::Character('a'),
+                physical_key,
+                modifiers: Modifiers::default(),
+            },
+            timestamp: timestamp(now),
+        }));
+        harness.send(WindowEvent::Input(InputEvent::WindowFocusLost {
+            timestamp: timestamp(now),
+        }));
+        harness.steps(2);
+        log.lock().unwrap().clone()
+    };
+    let (down, up) = (
+        r#"board key Character('A') "A""#,
+        r#"board key Character('a') """#,
+    );
+    assert_eq!(run(PhysicalKey::Code(PhysicalKeyCode::KeyA)), [down, up]);
+    assert_eq!(
+        run(PhysicalKey::Unidentified),
+        [down, up, "board cancel"],
+        "the control: paired by the logical key"
     );
 }
 

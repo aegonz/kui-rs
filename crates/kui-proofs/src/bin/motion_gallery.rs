@@ -1252,6 +1252,7 @@ mod tests {
             let text = pending.text("");
             pending.push(Input::Key {
                 key: Key::Named(NamedKey::Tab),
+                scancode: None,
                 pressed,
                 repeat: false,
                 modifiers: Modifiers::NONE,

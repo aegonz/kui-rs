@@ -1059,8 +1059,8 @@ fn steady_text_frames_allocate_nothing_with_planted_box_control() {
     // Zero bytes added to Phases in non-mutants builds.
     #[cfg(not(feature = "mutants"))]
     assert!(
-        std::mem::size_of::<Phases>() <= 3408,
-        "Phases grew past 3408 B: {}",
+        std::mem::size_of::<Phases>() <= 3392,
+        "Phases grew past 3392 B: {}",
         std::mem::size_of::<Phases>()
     );
 

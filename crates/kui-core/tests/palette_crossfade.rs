@@ -564,14 +564,14 @@ fn action_cx_and_many_blocks_with_middle_split_allocate_nothing() {
     #[cfg(not(feature = "mutants"))]
     assert_eq!(
         std::mem::size_of::<Phases>(),
-        3408,
-        "Phases size must stay pinned at 3408 B"
+        3392,
+        "Phases size must stay pinned at 3392 B"
     );
     #[cfg(feature = "mutants")]
     assert_eq!(
         std::mem::size_of::<Phases>(),
-        3416,
-        "Phases size under mutants feature must stay pinned at 3416 B"
+        3400,
+        "Phases size under mutants feature must stay pinned at 3400 B"
     );
 }
 

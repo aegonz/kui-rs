@@ -543,13 +543,14 @@ fn translate(event: &InputEvent, pending: &mut Pending) -> bool {
         InputEvent::Keyboard { event, timestamp } => match event {
             KeyboardEvent::Pressed {
                 key: which,
+                physical_key,
                 modifiers: held,
                 repeat,
                 text,
                 command,
-                ..
             } => Input::Key {
                 key: key(which),
+                scancode: physical_key.scancode().map(input::ScanCode),
                 pressed: true,
                 repeat: *repeat,
                 modifiers: modifiers(*held),
@@ -559,10 +560,11 @@ fn translate(event: &InputEvent, pending: &mut Pending) -> bool {
             },
             KeyboardEvent::Released {
                 key: which,
+                physical_key,
                 modifiers: held,
-                ..
             } => Input::Key {
                 key: key(which),
+                scancode: physical_key.scancode().map(input::ScanCode),
                 pressed: false,
                 repeat: false,
                 modifiers: modifiers(*held),

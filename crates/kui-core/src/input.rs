@@ -153,6 +153,15 @@ pub enum Key {
     Unidentified,
 }
 
+/// A key's place on the keyboard, in the platform's own code.
+///
+/// On macOS it is the virtual key code. A key's press, repeats and release
+/// carry the same one whatever the layout or the modifiers held, while its
+/// logical [`Key`] can differ between them: Shift+A goes down as `'A'` and,
+/// with Shift let go first, comes up as `'a'`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ScanCode(pub u32);
+
 /// A key with a name.
 #[allow(missing_docs)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -320,6 +329,9 @@ pub enum Input {
     Key {
         /// Which.
         key: Key,
+        /// Where it is on the keyboard, when the host knows: the core pairs
+        /// a key's press with its release by it, and by `key` without one.
+        scancode: Option<ScanCode>,
         /// Down, or up.
         pressed: bool,
         /// A repeat of a held key.
@@ -586,7 +598,8 @@ pub enum Event<'a> {
     ///   it: the up goes to that node.
     /// - A key's first down the node handled, when the window lost key focus:
     ///   the key's repeats and release are swallowed until it is pressed
-    ///   afresh.
+    ///   afresh (the same physical key, [`ScanCode`], when the host gives
+    ///   one).
     ///
     /// A node holding both when the window loses key focus hears it once.
     Cancel,

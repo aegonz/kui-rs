@@ -57,6 +57,31 @@ pub enum PhysicalKey {
     Unidentified,
 }
 
+impl PhysicalKey {
+    /// The platform's own code for the key (on macOS, the virtual key
+    /// code), the same for its press, repeats and release whatever the
+    /// layout or the modifiers held. `None` for an unidentified key, and
+    /// on a platform winit gives no code for.
+    #[inline]
+    pub fn scancode(self) -> Option<u32> {
+        match self {
+            Self::Code(code) => platform_scancode(code),
+            Self::Unidentified => None,
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn platform_scancode(code: PhysicalKeyCode) -> Option<u32> {
+    use winit::platform::scancode::PhysicalKeyExtScancode;
+    code.to_scancode()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+fn platform_scancode(_code: PhysicalKeyCode) -> Option<u32> {
+    None
+}
+
 impl From<winit::keyboard::PhysicalKey> for PhysicalKey {
     fn from(key: winit::keyboard::PhysicalKey) -> Self {
         match key {
