@@ -66,7 +66,9 @@
 //! a key's first down whose release has not come hears it too, once (a
 //! node the pointer's cancel reached included), and the rest of that
 //! press, its repeats and its release, is swallowed until the key is
-//! pressed afresh.
+//! pressed afresh. A key is known by its place on the keyboard
+//! ([`Input::Key`]'s `scancode`) when the host gives one, and by its
+//! logical key otherwise, so Shift+A coming up as 'a' still ends its press.
 //!
 //! **Focus.** A down focuses the deepest [`NodeFlags::FOCUSABLE`] node
 //! among its target's ancestors (the target first, `POINTER` or not),
@@ -199,10 +201,10 @@
 //! (a rebind costs a flags read until one sets the flag); with no captor
 //! and no `CURSOR` node on the chain, none. A key or button press stores
 //! one flag for the ring's advice, and a key's press or release scans the
-//! keys held, at most 8. Nothing here allocates once the chain, the scan's
-//! path, the focus and gesture paths and the index's stack have held as
-//! many entries as they hold now; the chain and the paths hold 64 from the
-//! start, the stack 256, and the keys held their 8 for good.
+//! keys held, at most 8, kept inline. Nothing here allocates once the
+//! chain, the scan's path, the focus and gesture paths and the index's
+//! stack have held as many entries as they hold now; the chain and the
+//! paths hold 64 from the start, and the stack 256.
 
 use std::any::Any;
 use std::time::{Duration, Instant};
@@ -217,7 +219,7 @@ use super::measure::rect_size;
 use super::{Lease, Marks, Phases, StateId, Tree};
 use crate::input::{
     Button, CursorIcon, Event, FocusCause, Handled, Input, Key, Modifiers, NamedKey, Pending,
-    Point, Stamp, WheelPhase,
+    Point, ScanCode, Stamp, WheelPhase,
 };
 use crate::layout::Size;
 use crate::node::{NodeFlags, NodeId, NodeTable};
@@ -227,6 +229,74 @@ use crate::visits::Visits;
 const DEPTH: usize = 64;
 /// Keys held at once: the list never grows past them ([`Phases::hold`]).
 const KEYS_HELD: usize = 8;
+
+/// What pairs a key's press with its release: its place on the keyboard
+/// when the host gave one, else its logical key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyId {
+    Scan(ScanCode),
+    Logical(Key),
+}
+
+impl KeyId {
+    fn of(key: Key, scancode: Option<ScanCode>) -> Self {
+        scancode.map_or(Self::Logical(key), Self::Scan)
+    }
+}
+
+/// Each key whose press a node handled and whose release has not come,
+/// with that node; or with none, a key held when the window lost key
+/// focus, whose repeats and release are swallowed until it is pressed
+/// afresh. One entry per key, the oldest first, at most [`KEYS_HELD`],
+/// inline.
+#[derive(Debug, Clone, Copy)]
+struct HeldKeys {
+    entries: [(KeyId, Option<NodeId>); KEYS_HELD],
+    len: u8,
+}
+
+// Boxed in the input state, which keeps only the pointer: pinned, so the
+// box grows only on purpose. A debug build's node ids carry their space's
+// tag (`Handle` in handle.rs), 4 bytes more an entry.
+const HELD_KEYS_SIZE: usize = if cfg!(debug_assertions) { 164 } else { 132 };
+const _: () = assert!(size_of::<HeldKeys>() == HELD_KEYS_SIZE);
+
+impl HeldKeys {
+    fn new() -> Self {
+        Self {
+            entries: [(KeyId::Logical(Key::Unidentified), None); KEYS_HELD],
+            len: 0,
+        }
+    }
+
+    fn as_slice(&self) -> &[(KeyId, Option<NodeId>)] {
+        &self.entries[..usize::from(self.len)]
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [(KeyId, Option<NodeId>)] {
+        &mut self.entries[..usize::from(self.len)]
+    }
+
+    fn position(&self, id: KeyId) -> Option<usize> {
+        self.as_slice().iter().position(|&(held, _)| held == id)
+    }
+
+    /// Remove the entry at `i`, keeping the others' order.
+    fn remove(&mut self, i: usize) {
+        let len = usize::from(self.len);
+        self.entries.copy_within(i + 1..len, i);
+        self.len -= 1;
+    }
+
+    /// Add `entry` as the newest; when the list is full, the oldest goes.
+    fn push(&mut self, entry: (KeyId, Option<NodeId>)) {
+        if usize::from(self.len) == KEYS_HELD {
+            self.remove(0);
+        }
+        self.entries[usize::from(self.len)] = entry;
+        self.len += 1;
+    }
+}
 
 /// How far a press moves, in points, before it is a drag.
 const SLOP: f32 = 4.0;
@@ -425,11 +495,9 @@ pub(super) struct InputState {
     /// cancel reaches them too.
     long_by: Option<NodeId>,
     drag_by: Option<NodeId>,
-    /// Each key whose press a node handled and whose release has not come,
-    /// with that node; or with none, a key held when the window lost key
-    /// focus, whose repeats and release are swallowed until it is pressed
-    /// afresh. One entry per key, the oldest first.
-    keys: Vec<(Key, Option<NodeId>)>,
+    /// The keys held ([`HeldKeys`]), boxed: only a key or a blur reads
+    /// them.
+    keys: Box<HeldKeys>,
     /// A gesture's target and its ancestors, each at its origin.
     path: Vec<Hop>,
     latch: Latch,
@@ -485,7 +553,7 @@ impl InputState {
             last_click: None,
             long_by: None,
             drag_by: None,
-            keys: Vec::with_capacity(KEYS_HELD),
+            keys: Box::new(HeldKeys::new()),
             path: Vec::with_capacity(DEPTH),
             latch: Latch::Open,
             wheel_at: Point::ZERO,
@@ -1241,6 +1309,7 @@ impl Phases {
     fn key_input(&mut self, input: &Input, arena: &str, stamp: Stamp, now: Instant) {
         let Input::Key {
             key,
+            scancode,
             pressed,
             repeat,
             modifiers,
@@ -1252,7 +1321,7 @@ impl Phases {
             return;
         };
         let text = text.of(arena);
-        if self.swallowed(key, pressed, repeat) {
+        if self.swallowed(KeyId::of(key, scancode), pressed, repeat) {
             return;
         }
         let event = Event::Key {
@@ -1264,7 +1333,7 @@ impl Phases {
             command,
         };
         let by = self.key(&event, stamp, now);
-        self.hold(key, pressed, repeat, by);
+        self.hold(KeyId::of(key, scancode), pressed, repeat, by);
         let back = modifiers == Modifiers::SHIFT;
         if by.is_none()
             && pressed
@@ -1464,11 +1533,15 @@ impl Phases {
     /// key's press, once, unless the pointer's cancel `reached` it; the
     /// rest of each press is swallowed.
     fn cancel_keys(&mut self, reached: [Option<NodeId>; 3], stamp: Stamp, now: Instant) {
-        for i in 0..self.input.keys.len() {
-            let by = self.input.keys[i].1;
+        for i in 0..self.input.keys.as_slice().len() {
+            let held = self.input.keys.as_slice();
+            let Some(&(_, by)) = held.get(i) else {
+                break;
+            };
+            let first = !held[..i].iter().any(|&(_, other)| other == by);
             if let Some(node) = by
+                && first
                 && !reached.contains(&by)
-                && !self.input.keys[..i].iter().any(|&(_, other)| other == by)
             {
                 let hop = Hop {
                     node,
@@ -1477,17 +1550,20 @@ impl Phases {
                 self.deliver(hop, &Event::Cancel, stamp, now, false);
             }
         }
-        for (_, by) in &mut self.input.keys {
+        for (_, by) in self.input.keys.as_mut_slice() {
             *by = None;
         }
     }
 
     /// Whether a key input is the rest of a press the window's blur
     /// cancelled: its repeats and its release are, and its release ends
-    /// that; a fresh press is not.
-    fn swallowed(&mut self, key: Key, pressed: bool, repeat: bool) -> bool {
+    /// that; a fresh press is not. A key is known by its [`KeyId`].
+    fn swallowed(&mut self, id: KeyId, pressed: bool, repeat: bool) -> bool {
         let keys = &mut self.input.keys;
-        let Some(i) = keys.iter().position(|&(k, by)| k == key && by.is_none()) else {
+        let Some(i) = keys
+            .position(id)
+            .filter(|&i| keys.as_slice()[i].1.is_none())
+        else {
             return false;
         };
         if pressed && repeat {
@@ -1504,19 +1580,18 @@ impl Phases {
     /// list keeps the oldest first and never grows past [`KEYS_HELD`]: when
     /// it is full, the oldest entry goes. A blur turns every hold into a
     /// key held across it, so those are always the oldest, and go first.
-    fn hold(&mut self, key: Key, pressed: bool, repeat: bool, by: Option<NodeId>) {
+    /// A key is known by its [`KeyId`], so a press and its release pair
+    /// when their logical keys differ.
+    fn hold(&mut self, id: KeyId, pressed: bool, repeat: bool, by: Option<NodeId>) {
         if pressed && repeat {
             return;
         }
         let keys = &mut self.input.keys;
-        if let Some(i) = keys.iter().position(|&(k, _)| k == key) {
+        if let Some(i) = keys.position(id) {
             keys.remove(i);
         }
         if pressed && by.is_some() {
-            if keys.len() == KEYS_HELD {
-                keys.remove(0);
-            }
-            keys.push((key, by));
+            keys.push((id, by));
         }
     }
 
@@ -2085,10 +2160,14 @@ impl Phases {
         }
     }
 
-    /// How many keys are held, and the room their list has.
+    /// How many keys are held, and the room their list has (inline, so
+    /// always [`KEYS_HELD`]).
     #[cfg(test)]
     pub(in crate::phase) fn keys_held(&self) -> (usize, usize) {
-        (self.input.keys.len(), self.input.keys.capacity())
+        (
+            self.input.keys.as_slice().len(),
+            self.input.keys.entries.len(),
+        )
     }
 
     /// The last root with `KEYS`.

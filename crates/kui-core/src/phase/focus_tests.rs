@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::dispatch_tests::{As, HANDLES, PLAIN, Pad, TAKES, Win, down, mv, stamp, up};
 use super::*;
 use crate::input::{
-    EditDirection, EditUnit, Input, Key, Modifiers, NamedKey, Point, Text, TextCommand, TextEntry,
-    TextInput, Utf16Range, WheelPhase,
+    EditDirection, EditUnit, Input, Key, Modifiers, NamedKey, Point, ScanCode, Text, TextCommand,
+    TextEntry, TextInput, Utf16Range, WheelPhase,
 };
 
 const FOCUSABLE: NodeFlags = NodeFlags::FOCUSABLE;
@@ -38,6 +38,7 @@ fn press(w: &mut Win, key: Key, modifiers: Modifiers) -> Vec<String> {
     };
     w.send(&[Input::Key {
         key,
+        scancode: None,
         pressed: true,
         repeat: false,
         modifiers,
@@ -156,6 +157,7 @@ fn a_key_goes_to_the_focus_then_up_its_keys_ancestors() {
 fn key_at(key: Key, pressed: bool, repeat: bool) -> Input {
     Input::Key {
         key,
+        scancode: None,
         pressed,
         repeat,
         modifiers: Modifiers::NONE,
@@ -319,6 +321,88 @@ fn the_keys_held_keep_to_their_list() {
         "blurred go first"
     );
     assert!(w.send(&[key_at(keys[4], false, false)]).is_empty());
+}
+
+/// `key` at the keyboard's `scan` going down or up, with no text.
+fn key_on(key: Key, scan: u32, pressed: bool) -> Input {
+    Input::Key {
+        key,
+        scancode: Some(ScanCode(scan)),
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+        text: Text::EMPTY,
+        command: None,
+        stamp: stamp(),
+    }
+}
+
+/// A key's press and release pair by its place on the keyboard: Shift+A
+/// goes down as 'A' and, with Shift let go first, comes up as 'a', which
+/// ends the hold, and after a blur that release is the one swallowed.
+/// Without a scancode they pair by the logical key, so they do not.
+#[test]
+fn a_key_let_go_under_another_name_ends_its_hold() {
+    let mut w = Win::new();
+    let root = w.root();
+    let button = w.add(
+        root,
+        "button",
+        [0.0, 0.0, 100.0, 100.0],
+        how(FOCUSABLE | POINTER, true),
+    );
+    w.frame();
+    click(&mut w, 10.0, 10.0);
+    assert_eq!(w.phases.focused(), Some(button));
+    let (upper, lower) = (Key::Character('A'), Key::Character('a'));
+    let blur = Input::Blur { stamp: stamp() };
+    let lower_line = r#"button key Character('a') "" @0 0"#;
+    w.send(&[key_on(upper, 0, true), key_on(lower, 0, false)]);
+    assert_eq!(w.phases.keys_held().0, 0, "the release ended the hold");
+    assert!(w.send(&[blur]).is_empty(), "nothing held at the blur");
+    w.send(&[key_on(upper, 0, true)]);
+    assert_eq!(w.send(&[blur]), ["button cancel"]);
+    assert!(
+        w.send(&[key_on(lower, 0, false)]).is_empty(),
+        "its release swallowed"
+    );
+    assert_eq!(
+        w.send(&[key_on(lower, 0, true)]),
+        [lower_line],
+        "a fresh press"
+    );
+    w.send(&[key_on(lower, 0, false)]);
+    w.send(&[key_at(upper, true, false), key_at(lower, false, false)]);
+    assert_eq!(w.phases.keys_held().0, 1, "no scancode: 'a' is not 'A'");
+    assert_eq!(w.send(&[blur]), ["button cancel"]);
+}
+
+/// Two keys that type the same character are held apart: the digit row's
+/// 1 and the keypad's 1 each hold, and letting go of one leaves the other
+/// held, so the blur cancels it.
+#[test]
+fn two_keys_that_type_one_character_hold_apart() {
+    let mut w = Win::new();
+    let root = w.root();
+    let button = w.add(
+        root,
+        "button",
+        [0.0, 0.0, 100.0, 100.0],
+        how(FOCUSABLE | POINTER, true),
+    );
+    w.frame();
+    click(&mut w, 10.0, 10.0);
+    assert_eq!(w.phases.focused(), Some(button));
+    let one = Key::Character('1');
+    w.send(&[key_on(one, 18, true), key_on(one, 83, true)]);
+    assert_eq!(w.phases.keys_held().0, 2, "both held");
+    w.send(&[key_on(one, 83, false)]);
+    assert_eq!(w.phases.keys_held().0, 1, "the keypad's let go");
+    assert_eq!(
+        w.send(&[Input::Blur { stamp: stamp() }]),
+        ["button cancel"],
+        "the digit row's 1 still held"
+    );
 }
 
 /// The blur cancels each node holding a key, once: two nodes holding a key
@@ -905,6 +989,7 @@ fn with_no_focus_a_programs_move_follows_the_last_key_or_click() {
     assert_eq!(moved(&mut w), ["a gained Program hidden @0 0"], "a click");
     w.send(&[Input::Key {
         key: Key::Character('x'),
+        scancode: None,
         pressed: false,
         repeat: false,
         modifiers: Modifiers::NONE,
@@ -1027,6 +1112,7 @@ fn a_key_carries_its_command() {
     };
     let log = w.send(&[Input::Key {
         key: Key::Named(NamedKey::ArrowLeft),
+        scancode: None,
         pressed: true,
         repeat: false,
         modifiers: Modifiers::ALT | Modifiers::SHIFT,

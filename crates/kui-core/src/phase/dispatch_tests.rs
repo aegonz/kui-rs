@@ -905,6 +905,7 @@ fn a_key_goes_to_the_last_root_with_keys() {
         let text = pending.text("a");
         pending.push(Input::Key {
             key: Key::Character('a'),
+            scancode: None,
             pressed: true,
             repeat: false,
             modifiers: Modifiers::NONE,

@@ -161,6 +161,7 @@ fn click(at: Point) -> [Input; 2] {
 fn key_input(named: NamedKey, pressed: bool) -> Input {
     Input::Key {
         key: Key::Named(named),
+        scancode: None,
         pressed,
         repeat: false,
         modifiers: Modifiers::NONE,

@@ -329,6 +329,20 @@ fn physical_key_from_winit_unidentified() {
     assert_eq!(key, PhysicalKey::Unidentified);
 }
 
+/// A physical key's scancode is macOS's virtual key code: A is 0, Q is
+/// 12, the keypad's 1 is 83 and the digit row's is 18, so keys that type
+/// the same character still differ. An unidentified key has none.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_physical_keys_scancode_is_the_virtual_key_code() {
+    let code = |code| PhysicalKey::Code(code).scancode();
+    assert_eq!(code(PhysicalKeyCode::KeyA), Some(0));
+    assert_eq!(code(PhysicalKeyCode::KeyQ), Some(12));
+    assert_eq!(code(PhysicalKeyCode::Digit1), Some(18));
+    assert_eq!(code(PhysicalKeyCode::Numpad1), Some(83));
+    assert_eq!(PhysicalKey::Unidentified.scancode(), None);
+}
+
 // Tests for KeyboardEvent struct creation
 #[test]
 fn keyboard_event_pressed() {

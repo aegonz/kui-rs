@@ -138,6 +138,7 @@ fn tab(t: Instant) -> [Input; 2] {
     [
         Input::Key {
             key: Key::Named(NamedKey::Tab),
+            scancode: None,
             pressed: true,
             repeat: false,
             modifiers: Modifiers::NONE,
@@ -147,6 +148,7 @@ fn tab(t: Instant) -> [Input; 2] {
         },
         Input::Key {
             key: Key::Named(NamedKey::Tab),
+            scancode: None,
             pressed: false,
             repeat: false,
             modifiers: Modifiers::NONE,

@@ -160,6 +160,7 @@ fn click(at: Point) -> [Input; 2] {
 fn named_key(named: NamedKey, modifiers: Modifiers, pressed: bool, repeat: bool) -> Input {
     Input::Key {
         key: Key::Named(named),
+        scancode: None,
         pressed,
         repeat,
         modifiers,
@@ -184,6 +185,7 @@ fn char_key(pending: &mut Pending, ch: char, modifiers: Modifiers, text: &str) -
     };
     Input::Key {
         key: Key::Character(ch),
+        scancode: None,
         pressed: true,
         repeat: false,
         modifiers,
@@ -205,6 +207,7 @@ fn type_str(phases: &mut Phases, pending: &mut Pending, delta: &mut FrameDelta, 
         };
         pending.push(Input::Key {
             key,
+            scancode: None,
             pressed: true,
             repeat: false,
             modifiers: Modifiers::NONE,
@@ -214,6 +217,7 @@ fn type_str(phases: &mut Phases, pending: &mut Pending, delta: &mut FrameDelta, 
         });
         pending.push(Input::Key {
             key,
+            scancode: None,
             pressed: false,
             repeat: false,
             modifiers: Modifiers::NONE,
@@ -1237,6 +1241,7 @@ fn size_boundary_typing_200_chars_triggers_zero_measure_and_place_and_disabled_i
         let down_ev = char_key(&mut pending, ch, Modifiers::NONE, slice);
         let up_ev = Input::Key {
             key: Key::Character(ch),
+            scancode: None,
             pressed: false,
             repeat: false,
             modifiers: Modifiers::NONE,

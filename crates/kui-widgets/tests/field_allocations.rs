@@ -140,6 +140,7 @@ fn up(at: Point) -> Input {
 fn key(named: NamedKey, modifiers: Modifiers, pressed: bool) -> Input {
     Input::Key {
         key: Key::Named(named),
+        scancode: None,
         pressed,
         repeat: false,
         modifiers,
@@ -255,6 +256,7 @@ impl Rig {
         let t = self.pending.text(s);
         let inp_d = Input::Key {
             key: Key::Character(ch),
+            scancode: None,
             pressed: true,
             repeat: false,
             modifiers: Modifiers::NONE,
@@ -264,6 +266,7 @@ impl Rig {
         };
         let inp_u = Input::Key {
             key: Key::Character(ch),
+            scancode: None,
             pressed: false,
             repeat: false,
             modifiers: Modifiers::NONE,
@@ -388,6 +391,7 @@ fn warm_field_caret_selection_scroll_focus_and_cached_typing_allocate_nothing() 
             vec![
                 Input::Key {
                     key: Key::Character('a'),
+                    scancode: None,
                     pressed: true,
                     repeat: false,
                     modifiers: Modifiers::SUPER,
@@ -397,6 +401,7 @@ fn warm_field_caret_selection_scroll_focus_and_cached_typing_allocate_nothing() 
                 },
                 Input::Key {
                     key: Key::Character('a'),
+                    scancode: None,
                     pressed: false,
                     repeat: false,
                     modifiers: Modifiers::SUPER,
