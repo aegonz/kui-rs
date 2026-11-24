@@ -134,9 +134,14 @@ impl FontLibrary {
     }
 
     /// A cosmic-text font system over a clone of this library's database:
-    /// the face ids are this library's.
+    /// the face ids are this library's. It keeps
+    /// [`SHAPE_PLAN_CACHE_LIMIT`](crate::SHAPE_PLAN_CACHE_LIMIT) shape
+    /// plans.
     pub(crate) fn font_system(&self) -> CosmicFontSystem {
-        CosmicFontSystem::new_with_locale_and_db(self.locale.clone(), self.db.clone())
+        let mut fonts =
+            CosmicFontSystem::new_with_locale_and_db(self.locale.clone(), self.db.clone());
+        fonts.set_shape_plan_limit(crate::SHAPE_PLAN_CACHE_LIMIT);
+        fonts
     }
 
     /// The tag of this library's face table, which every glyph key of its

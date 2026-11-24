@@ -1349,6 +1349,7 @@ dependencies = [
  "cosmic-text",
  "fontdb",
  "hashbrown 0.17.0",
+ "kui-counters",
  "kui-types",
  "libc",
  "parking_lot",

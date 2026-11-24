@@ -12,12 +12,14 @@
 //! - The match and face caches are private to each `FontSystem`, so each
 //!   window's engine pays its own scan per declared style.
 //! - The match cache clears all of itself at 256 entries.
-//! - The shape-plan cache is a 6-entry FIFO
-//!   ([`SHAPE_PLAN_CACHE_LIMIT`]) keyed by face, script and features, not
-//!   weight. Each face and shaping a declaration uses takes two plans, one
-//!   for words of letters and one for words of only figures and
-//!   punctuation; past 6 plans, the earliest are rebuilt on their next
-//!   miss ([`PrewarmReport::shape_plans`]).
+//! - The shape-plan cache keeps 6 plans, first in, first out, keyed by
+//!   face, script and features, not weight. KUI's copy of cosmic-text
+//!   (`vendor/cosmic-text/KUI-PATCH.md`) lets an engine keep
+//!   [`SHAPE_PLAN_CACHE_LIMIT`] instead. Each face and shaping a
+//!   declaration uses takes two plans, one for words of letters and one
+//!   for words of only figures and punctuation; past the limit, the
+//!   earliest are rebuilt on their next miss
+//!   ([`PrewarmReport::shape_plans`]).
 //! - Undeclared styles and fallback scripts still pay on their first frame;
 //!   the engine counts the scans of undeclared styles and warns once.
 //!
@@ -35,9 +37,18 @@ use crate::library::FontLibrary;
 use crate::raster::FaceKey;
 use crate::style::{FontStyle, FontWeight, TextShaping, TextStyle};
 
-/// cosmic-text 0.19.0's `NUM_SHAPE_PLANS`: the shape plans one engine
-/// keeps, first in, first out (`cosmic-text-0.19.0/src/shape.rs:84`).
-pub const SHAPE_PLAN_CACHE_LIMIT: usize = 6;
+/// The shape plans one engine keeps, first in, first out (F-321).
+///
+/// cosmic-text keeps 6 (`NUM_SHAPE_PLANS`,
+/// `cosmic-text-0.19.0/src/shape.rs:84`), which four faces with letters
+/// and figures each overflow, so each frame that shaped in all four
+/// rebuilt plans. The cache holds only the plans built, so the limit
+/// bounds memory; a lookup scans the plans held, comparing face ids
+/// first. The scenes measured need 6 to 8; each fallback face (emoji,
+/// CJK, symbols) and right-to-left text add one or two more. A kept plan
+/// holds about 1 KB (`tests/shape_plan_memory.rs`), so 64 cost about
+/// 60 KiB per engine, where 16 would leave room for only a few fallbacks.
+pub const SHAPE_PLAN_CACHE_LIMIT: usize = 64;
 
 /// The text prewarm shapes per declared style to build its shape plans:
 /// a Latin word, and a word of a numeric style's whole alphabet (figures
@@ -249,9 +260,8 @@ impl PrewarmReport {
     /// variable face this is a floor. Past [`SHAPE_PLAN_CACHE_LIMIT`], the
     /// earliest plans are gone again before the first frame.
     ///
-    /// The cache is private to cosmic-text, so no test sees a plan being
-    /// built: that a declared style builds none inside a frame rests on
-    /// reading cosmic-text's source, not on a test.
+    /// An engine counts the plans its font system builds, so a test sees
+    /// that a declared style builds none inside a frame.
     #[must_use]
     pub fn shape_plans(&self) -> usize {
         let mut faces: Vec<(fontdb::ID, bool)> = self
@@ -269,7 +279,7 @@ impl PrewarmReport {
         faces.len() * PLANS_PER_FACE
     }
 
-    /// Whether these styles need more shape plans than cosmic-text keeps:
+    /// Whether these styles need more shape plans than an engine keeps:
     /// the case [`TextEngine::prewarm`] warns about.
     pub(crate) fn past_plan_cache(&self) -> bool {
         self.shape_plans() > SHAPE_PLAN_CACHE_LIMIT
@@ -441,8 +451,8 @@ impl TextEngine {
     /// font-match scan, the face build and the shape plan, each timed with
     /// one clock read. A declared style's first shape in a frame then pays
     /// none of them. Prewarming a style again costs only its sample shape.
-    /// Warns once when `specs` need more shape plans than cosmic-text keeps
-    /// ([`PrewarmReport::shape_plans`]). The declaration is the caller's:
+    /// Warns once when `specs` need more shape plans than an engine keeps
+    /// ([`PrewarmReport::shape_plans`], [`SHAPE_PLAN_CACHE_LIMIT`]). The declaration is the caller's:
     /// an empty `specs` warms nothing, so the host passes
     /// [`FontSpec::DEFAULT_DECLARATION`] when the app declares nothing.
     ///
@@ -493,7 +503,7 @@ impl TextEngine {
             tracing::warn!(
                 plans = report.shape_plans(),
                 limit = SHAPE_PLAN_CACHE_LIMIT,
-                "declared styles need more shape plans than cosmic-text keeps; the earliest \
+                "declared styles need more shape plans than an engine keeps; the earliest \
                  are rebuilt on their first frame"
             );
         }
@@ -743,7 +753,7 @@ mod tests {
         assert!(!report.past_plan_cache());
 
         // Three faces, each with advanced and numeric shaping: 12 plans,
-        // past what cosmic-text keeps.
+        // past cosmic-text's 6 and within an engine's limit.
         let plex = Some(FontFamily::intern("IBM Plex Sans"));
         let three: Vec<_> = [
             FontSpec::new(None, FontWeight::Normal),
@@ -764,20 +774,20 @@ mod tests {
             ]
         })
         .collect();
-        // Advanced shaping alone: 6 plans, exactly what cosmic-text keeps.
+        // Advanced shaping alone: 6 plans.
         let advanced: Vec<_> = three
             .iter()
             .filter(|spec| spec.shaping == TextShaping::Advanced)
             .copied()
             .collect();
         let report = engine.prewarm(&advanced);
-        assert_eq!(report.shape_plans(), SHAPE_PLAN_CACHE_LIMIT);
+        assert_eq!(report.shape_plans(), 6);
         assert!(!report.past_plan_cache());
         let report = engine.prewarm(&three);
         assert_eq!(report.shape_plans(), 12);
         // The decision `prewarm` warns on; the warning itself is not
         // observed (no test subscriber).
-        assert!(report.past_plan_cache());
+        assert!(!report.past_plan_cache());
         let shapes = engine.shape_invocations();
         assert_eq!(shapes, 16, "one sample shape per declared style");
     }
