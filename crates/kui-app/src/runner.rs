@@ -71,7 +71,7 @@ use kui_host::app::event_clock::{EventClock, OsInputKind};
 use kui_host::app::host_calls::{
     HostCallCell, HostCallSink, HostCallTarget, ImeMode, WindowCalls, make_owed_host_calls,
 };
-use kui_host::app::ime_slot::{ImeSlot, ime_slot};
+use kui_host::app::ime_slot::ime_slot;
 use kui_host::app::translate::InputTranslator;
 use kui_host::app::ui_thread::{UI_THREAD_EXIT_TIMEOUT, UiThread, UiThreadExit, UiThreadHandle};
 use kui_host::app::vsync_select::window_vsync_source;
@@ -575,8 +575,6 @@ struct MainText {
     events: WindowEventTx,
     clock: Rc<RefCell<EventClock>>,
     numbers: Rc<TextNumbers>,
-    /// What the UI thread last published for the text client.
-    ime: ImeSlot,
     /// The channel refused the last text input sent.
     refusing: Cell<bool>,
 }
@@ -592,7 +590,7 @@ impl TextHost for MainText {
         }
     }
 
-    fn send(&self, input: TextInputEvent, from: TextFrom) {
+    fn send(&self, input: TextInputEvent, from: TextFrom) -> TextEntry {
         // The borrow ends before the send. The stamp reads the current
         // event, a property read that cannot call back into the view or
         // winit.
@@ -605,10 +603,6 @@ impl TextHost for MainText {
             }
         };
         let entry = self.numbers.entry(&input, from.continues);
-        debug_assert!(
-            self.ime.load().seq < entry.seq,
-            "the UI thread read past the text inputs sent"
-        );
         match self.events.send(HostEvent::Input(InputEvent::Text {
             input,
             entry,
@@ -626,6 +620,7 @@ impl TextHost for MainText {
             }
             Err(TrySendError::Closed(_)) => {}
         }
+        entry
     }
 }
 
@@ -748,9 +743,9 @@ impl App {
                 events: events.clone(),
                 clock: Rc::clone(&self.clock),
                 numbers: Rc::clone(&numbers),
-                ime,
                 refusing: Cell::new(false),
             }),
+            ime,
         );
         // The renderer submits and polls through the device's maintain
         // lock, so the composite onto the drawable is submitted the same
@@ -963,13 +958,17 @@ fn host_event(
 }
 
 impl Open {
-    /// Make the host calls the window owes, if any.
+    /// Make the host calls the window owes, if any, then let the text view
+    /// take the UI thread's latest snapshot (one atomic load with none new).
     fn make_calls(&self) {
         let target = WindowCalls {
             window: &self.window,
             text: self.text.as_deref(),
         };
         make_owed_host_calls([(&*self.calls, &target)]);
+        if let Some(text) = &self.text {
+            text.sync();
+        }
     }
 
     /// Send the host events a winit event that is not input stands for.

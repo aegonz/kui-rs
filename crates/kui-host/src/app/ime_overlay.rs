@@ -1,0 +1,479 @@
+//! What the main thread's text client answers from (F-213 §3).
+//!
+//! The snapshot the UI thread last published ([`ImeSnapshot`]), with the
+//! text inputs the main thread sent since that the snapshot does not
+//! include yet. Platform-free; the macOS text view keeps one.
+//!
+//! **Held inputs.** Each insert, mark and unmark the text view sends is
+//! held until a snapshot includes it: its `seq` at or below the
+//! snapshot's. A command is not held: no answer depends on it, and the
+//! snapshot's `foreign` counts what it changes.
+//!
+//! **Answers** are the snapshot's with the held inputs applied by the
+//! rules the UI thread predicts with ([`ImePrediction`]), so the ranges,
+//! the length and the substrings are exact for the main thread's own
+//! inputs. A held input's replacement range counts only when it was sent
+//! with the snapshot's `foreign`, as the UI thread decides. A rect inside
+//! text the snapshot has not shaped is the caret's.
+//!
+//! **Fate.** A snapshot's barrier ends the compositions that started at or
+//! before it ([`TextEntry::ended_by`]): the held inputs that continue one
+//! go, as the UI thread drops them, and when it ends the main thread's own
+//! composition, [`ImeOverlay::take`] says to discard the marked text. A
+//! composition that started after the barrier goes on.
+//!
+//! **Order.** Held inputs drain by `seq` alone, never by an owner change.
+//! A snapshot's barrier and `seq` never go back (checked in debug builds).
+//!
+//! **Costs.** Sending holds one entry (no allocation up to
+//! [`ImeOverlay::HELD`] in flight); an answer applies each held input once;
+//! a substring copies the snapshot's window of at most 64 units.
+
+use std::collections::VecDeque;
+
+use kui_types::{ImeEdit, ImePrediction, ImeSnapshot, Point, Rect, Size, TextEntry, Utf16Range};
+
+use crate::input::{KeyText, TextInputEvent};
+
+/// A text input sent that no snapshot includes yet.
+#[derive(Debug, Clone)]
+struct Held {
+    entry: TextEntry,
+    edit: ImeEdit,
+    /// Its text, for substrings.
+    text: KeyText,
+    /// The `foreign` it was sent with.
+    foreign: u32,
+}
+
+/// What a snapshot asks of the main thread ([`ImeOverlay::take`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Took {
+    /// It ended the main thread's composition: discard the marked text.
+    pub discard: bool,
+    /// It differs from the last one: the OS should ask for the
+    /// characters' rects again.
+    pub changed: bool,
+}
+
+/// The main thread's text client state (module doc).
+#[derive(Debug)]
+pub struct ImeOverlay {
+    /// The last snapshot taken.
+    snapshot: ImeSnapshot,
+    /// The inputs sent that it does not include, oldest first.
+    held: VecDeque<Held>,
+    /// The main thread's last mark, while it has marked text: its
+    /// `comp_start` is the composition's first input.
+    composition: Option<TextEntry>,
+    /// The `foreign` of the snapshot the last range answer came from.
+    answered: u32,
+    /// The window's units with the held inputs applied, for a substring.
+    window: Vec<u16>,
+}
+
+impl Default for ImeOverlay {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ImeOverlay {
+    /// The inputs in flight it holds before its list allocates.
+    pub const HELD: usize = 16;
+
+    /// No snapshot taken and nothing held.
+    pub fn new() -> Self {
+        Self {
+            snapshot: ImeSnapshot::NONE,
+            held: VecDeque::with_capacity(Self::HELD),
+            composition: None,
+            answered: 0,
+            window: Vec::with_capacity(2 * kui_types::ImeSnapshotLocal::WINDOW),
+        }
+    }
+
+    /// The text view sent `input`, numbered `entry`: hold it, and follow the
+    /// main thread's composition.
+    pub fn sent(&mut self, entry: TextEntry, input: &TextInputEvent) {
+        let units = |text: &str| u32::try_from(text.encode_utf16().count()).unwrap_or(u32::MAX);
+        let (edit, text) = match input {
+            TextInputEvent::Insert(text) => (
+                ImeEdit::Insert {
+                    units: units(text),
+                    replace: None,
+                },
+                text.clone(),
+            ),
+            TextInputEvent::Mark { text, selected } => (
+                ImeEdit::Mark {
+                    units: units(text),
+                    selected: *selected,
+                    replace: None,
+                },
+                text.clone(),
+            ),
+            TextInputEvent::Unmark => (ImeEdit::Unmark, KeyText::default()),
+            TextInputEvent::Command(_) => return,
+        };
+        // A mark names its composition's first input; an insert, an unmark
+        // or an empty mark ends the composition.
+        self.composition = match edit {
+            ImeEdit::Mark { units, .. } if units > 0 => Some(entry),
+            _ => None,
+        };
+        self.held.push_back(Held {
+            entry,
+            edit,
+            text,
+            foreign: self.answered,
+        });
+    }
+
+    /// Take a newer snapshot: drain the inputs it includes, drop those whose
+    /// composition its barrier ended, and say whether it ended the main
+    /// thread's own and whether anything changed.
+    pub fn take(&mut self, snapshot: ImeSnapshot) -> Took {
+        if snapshot == self.snapshot {
+            return Took::default();
+        }
+        debug_assert!(
+            snapshot.seq >= self.snapshot.seq && snapshot.barrier >= self.snapshot.barrier,
+            "a snapshot went back: {snapshot:?} after {:?}",
+            self.snapshot
+        );
+        while self
+            .held
+            .front()
+            .is_some_and(|held| held.entry.seq <= snapshot.seq)
+        {
+            self.held.pop_front();
+        }
+        self.held
+            .retain(|held| !held.entry.ended_by(snapshot.barrier));
+        let discard = self
+            .composition
+            .is_some_and(|start| start.ended_by(snapshot.barrier));
+        if discard {
+            self.composition = None;
+        }
+        self.snapshot = snapshot;
+        Took {
+            discard,
+            changed: true,
+        }
+    }
+
+    /// The main thread discarded its marked text on its own (the text
+    /// system turned off).
+    pub fn discarded(&mut self) {
+        self.composition = None;
+    }
+
+    /// The last snapshot taken.
+    pub const fn snapshot(&self) -> &ImeSnapshot {
+        &self.snapshot
+    }
+
+    /// How many inputs are in flight.
+    pub fn held(&self) -> usize {
+        self.held.len()
+    }
+
+    /// The `foreign` the last range answer came from: what an input sent
+    /// now carries with its replacement range.
+    pub const fn answered(&self) -> u32 {
+        self.answered
+    }
+
+    /// `held`'s edit as the UI thread will apply it: its replacement range
+    /// only when it was sent with the snapshot's `foreign`.
+    fn honoured(&self, held: &Held) -> ImeEdit {
+        let matches = held.foreign == self.snapshot.foreign;
+        match held.edit {
+            ImeEdit::Insert { units, replace } => ImeEdit::Insert {
+                units,
+                replace: replace.filter(|_| matches),
+            },
+            ImeEdit::Mark {
+                units,
+                selected,
+                replace,
+            } => ImeEdit::Mark {
+                units,
+                selected,
+                replace: replace.filter(|_| matches),
+            },
+            ImeEdit::Unmark => ImeEdit::Unmark,
+        }
+    }
+
+    /// The field's length, selection and marked text with the held inputs
+    /// applied; `None` with no text focus.
+    pub fn prediction(&self) -> Option<ImePrediction> {
+        let mut prediction = ImePrediction::of(self.snapshot.text.as_ref()?);
+        for held in &self.held {
+            prediction.apply(self.honoured(held));
+        }
+        Some(prediction)
+    }
+
+    /// The selection, for the OS (a range answer).
+    pub fn selected_range(&mut self) -> Option<Utf16Range> {
+        self.answered = self.snapshot.foreign;
+        self.prediction().map(|prediction| prediction.selected)
+    }
+
+    /// The marked text, for the OS (a range answer).
+    pub fn marked_range(&mut self) -> Option<Utf16Range> {
+        self.answered = self.snapshot.foreign;
+        self.prediction().and_then(|prediction| prediction.marked)
+    }
+
+    /// The units of `range` that the window around the selection holds,
+    /// the held inputs applied, and the range they cover; `None` when the
+    /// range does not meet the window (a range answer).
+    pub fn substring(&mut self, range: Utf16Range) -> Option<(&[u16], Utf16Range)> {
+        let text = self.snapshot.text.as_ref()?;
+        self.answered = self.snapshot.foreign;
+        self.window.clear();
+        self.window.extend_from_slice(text.window());
+        let mut start = text.window_start;
+        let mut prediction = ImePrediction::of(text);
+        for held in &self.held {
+            let edit = self.honoured(held);
+            let units = || held.text.encode_utf16();
+            if let ImeEdit::Insert { replace, .. } | ImeEdit::Mark { replace, .. } = edit {
+                let at = prediction.replaced(replace);
+                let end = start.saturating_add(len_u32(&self.window));
+                if at.end <= start && at.start < start {
+                    // Wholly before the window: it moves.
+                    let units = u32::try_from(units().count()).unwrap_or(u32::MAX);
+                    start = start.saturating_sub(at.len()).saturating_add(units);
+                } else if at.start <= end {
+                    // In it, or across one of its ends: the window keeps
+                    // what is left of it and the new text.
+                    let from = at.start.max(start);
+                    let to = at.end.min(end);
+                    let (from, to) = ((from - start) as usize, (to.max(from) - start) as usize);
+                    self.window.splice(from..to, units());
+                    start = start.min(at.start);
+                }
+            }
+            prediction.apply(edit);
+        }
+        let end = start.saturating_add(len_u32(&self.window));
+        if range.end < start || range.start > end {
+            return None;
+        }
+        let (from, to) = (range.start.max(start), range.end.min(end));
+        let units = &self.window[(from - start) as usize..(to.max(from) - start) as usize];
+        Some((units, Utf16Range::new(from, to.max(from))))
+    }
+
+    /// The rect of `range`'s first line, in window coordinates, and the
+    /// range it covers: from the boundaries when the snapshot shaped it,
+    /// else the selection's start; the caret's while inputs are in flight
+    /// or nothing is measured. `None` with no text focus.
+    pub fn first_rect(&self, range: Utf16Range) -> Option<(Rect, Utf16Range)> {
+        let text = self.snapshot.text.as_ref()?;
+        let len = self.prediction().map_or(0, |prediction| prediction.len);
+        let clamped = Utf16Range::new(range.start.min(len), range.end.min(len));
+        if !self.held.is_empty() || !self.snapshot.geometry_ok {
+            return Some((text.caret, clamped));
+        }
+        let start = text.window_start;
+        let end = start.saturating_add(u32::from(text.window_len));
+        if range.end < start || range.start > end {
+            return Some((text.selection_start, Utf16Range::empty(text.selected.start)));
+        }
+        let from = range.start.max(start);
+        let to = range.end.min(end).max(from);
+        let advances = text.advances();
+        let x = |at: u32| advances[((at - start) as usize).min(advances.len() - 1)];
+        let rect = Rect::new(
+            Point::new(x(from), text.caret.origin.y),
+            Size::new(x(to) - x(from), text.caret.size.height),
+        );
+        Some((rect, Utf16Range::new(from, to)))
+    }
+
+    /// The index of the character under `at`, in window coordinates: one
+    /// in the window's shaped text, inside the field's visible part; `None`
+    /// elsewhere, and while inputs are in flight.
+    pub fn character_index(&self, at: Point) -> Option<u32> {
+        let text = self.snapshot.text.as_ref()?;
+        if !self.held.is_empty() || !self.snapshot.geometry_ok || !text.visible.contains(at) {
+            return None;
+        }
+        let advances = text.advances();
+        let i = advances
+            .windows(2)
+            .position(|pair| pair[0] <= at.x && at.x < pair[1])?;
+        Some(text.window_start.saturating_add(u32::try_from(i).ok()?))
+    }
+}
+
+/// A buffer's length in units, saturated.
+fn len_u32(units: &[u16]) -> u32 {
+    u32::try_from(units.len()).unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use kui_types::{ImeSnapshotLocal, Point, Rect, Size, TextEntry, Utf16Range};
+
+    use super::{ImeOverlay, ImeSnapshot, Took};
+    use crate::input::{KeyText, TextInputEvent};
+
+    /// A field showing `text` whole, each unit 7 points wide, its caret at
+    /// `caret`; the snapshot includes the inputs to `seq`.
+    fn field(text: &str, caret: u32, seq: u64) -> ImeSnapshot {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let n = units.len();
+        let x = |i: u32| 7.0 * f32::from(u16::try_from(i).unwrap());
+        let caret_rect = Rect::new(Point::new(x(caret), 0.0), Size::new(1.0, 10.0));
+        let mut local = ImeSnapshotLocal::empty(caret_rect);
+        local.utf16_len = u32::try_from(n).unwrap();
+        local.selected = Utf16Range::empty(caret);
+        local.window_len = u8::try_from(n).unwrap();
+        local.window[..n].copy_from_slice(&units);
+        for i in 0..=n {
+            local.advances[i] = x(u32::try_from(i).unwrap());
+        }
+        local.visible = Rect::new(Point::new(0.0, 0.0), Size::new(200.0, 10.0));
+        ImeSnapshot {
+            text: Some(local),
+            owner: 1,
+            seq,
+            barrier: 0,
+            foreign: 0,
+            geometry_ok: true,
+        }
+    }
+
+    fn mark(text: &str, at: u32) -> TextInputEvent {
+        TextInputEvent::Mark {
+            text: KeyText::new(text),
+            selected: Utf16Range::empty(at),
+        }
+    }
+
+    fn insert(text: &str) -> TextInputEvent {
+        TextInputEvent::Insert(KeyText::new(text))
+    }
+
+    /// The answers are the snapshot's with the inputs in flight applied,
+    /// exact for the main thread's own text; a snapshot that includes them
+    /// drains them, and the rects come from its boundaries again.
+    #[test]
+    fn held_inputs_answer_until_a_snapshot_includes_them() {
+        let mut overlay = ImeOverlay::new();
+        let took = overlay.take(field("ab", 2, 0));
+        assert_eq!(
+            took,
+            Took {
+                discard: false,
+                changed: true
+            }
+        );
+        assert_eq!(overlay.take(field("ab", 2, 0)), Took::default(), "the same");
+        overlay.sent(TextEntry::fresh(1), &mark("か", 1));
+        assert_eq!(overlay.marked_range(), Some(Utf16Range::new(2, 3)));
+        assert_eq!(overlay.selected_range(), Some(Utf16Range::empty(3)));
+        overlay.sent(TextEntry::continues(2, 1), &insert("火"));
+        overlay.sent(
+            TextEntry::fresh(3),
+            &TextInputEvent::Command(kui_types::TextCommand::SelectAll),
+        );
+        assert_eq!(overlay.held(), 2, "a command is not held");
+        assert_eq!(overlay.marked_range(), None);
+        let (units, range) = overlay.substring(Utf16Range::new(0, 9)).unwrap();
+        assert_eq!(String::from_utf16(units).unwrap(), "ab火");
+        assert_eq!(range, Utf16Range::new(0, 3));
+        let caret = overlay.snapshot().text.unwrap().caret;
+        let (rect, _) = overlay.first_rect(Utf16Range::new(0, 1)).unwrap();
+        assert_eq!(rect, caret, "unshaped text in flight: the caret's");
+        assert_eq!(overlay.character_index(Point::new(8.0, 5.0)), None);
+        let took = overlay.take(field("ab火", 3, 3));
+        assert_eq!(
+            took,
+            Took {
+                discard: false,
+                changed: true
+            }
+        );
+        assert_eq!(overlay.held(), 0);
+        let (rect, range) = overlay.first_rect(Utf16Range::new(1, 2)).unwrap();
+        assert_eq!(
+            (rect.origin.x, rect.size.width, range),
+            (7.0, 7.0, Utf16Range::new(1, 2))
+        );
+        assert_eq!(overlay.character_index(Point::new(8.0, 5.0)), Some(1));
+        assert_eq!(overlay.character_index(Point::new(8.0, 50.0)), None);
+        assert_eq!(
+            overlay.substring(Utf16Range::new(5, 6)),
+            None,
+            "past the window"
+        );
+        let start = overlay.snapshot().text.unwrap().selection_start;
+        let (rect, range) = overlay.first_rect(Utf16Range::new(5, 6)).unwrap();
+        assert_eq!(
+            (rect, range),
+            (start, Utf16Range::empty(3)),
+            "the selection's start"
+        );
+    }
+
+    /// A barrier at or past the main thread's composition drops its inputs
+    /// in flight and discards it; a composition started after the barrier
+    /// goes on.
+    #[test]
+    fn a_barrier_drops_an_ended_composition_and_discards_it() {
+        let mut overlay = ImeOverlay::new();
+        overlay.take(field("", 0, 0));
+        overlay.sent(TextEntry::fresh(1), &mark("a", 1));
+        overlay.sent(TextEntry::continues(2, 1), &mark("ab", 2));
+        // The focus moved (Tab) after the core dispatched input 1.
+        let moved = ImeSnapshot {
+            owner: 2,
+            barrier: 1,
+            ..field("a", 1, 1)
+        };
+        assert!(overlay.take(moved).discard);
+        assert_eq!(overlay.held(), 0, "input 2 continued the ended composition");
+        overlay.sent(TextEntry::fresh(3), &mark("x", 1));
+        let later = ImeSnapshot { seq: 2, ..moved };
+        assert_eq!(
+            overlay.take(later),
+            Took {
+                discard: false,
+                changed: true
+            }
+        );
+        assert_eq!(overlay.held(), 1, "a fresh composition goes on");
+        assert_eq!(overlay.marked_range(), Some(Utf16Range::new(1, 2)));
+    }
+
+    /// The substring follows inputs in flight before the window (it
+    /// moves) and across its start (it grows back to them).
+    #[test]
+    fn the_substring_follows_inputs_before_and_across_the_window() {
+        let mut overlay = ImeOverlay::new();
+        let mut snapshot = field("cdef", 0, 0);
+        let text = snapshot.text.as_mut().unwrap();
+        (text.utf16_len, text.window_start, text.selected) = (12, 8, Utf16Range::empty(2));
+        overlay.take(snapshot);
+        overlay.sent(TextEntry::fresh(1), &insert("xyz"));
+        let (units, range) = overlay.substring(Utf16Range::new(11, 13)).unwrap();
+        assert_eq!(
+            (String::from_utf16(units).unwrap(), range),
+            ("cd".to_owned(), Utf16Range::new(11, 13))
+        );
+        assert_eq!(
+            overlay.substring(Utf16Range::new(0, 5)),
+            None,
+            "before the window"
+        );
+    }
+}

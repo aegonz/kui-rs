@@ -93,7 +93,12 @@ objc2-app-kit-03 = { package = "objc2-app-kit", version = "0.3.2", default-featu
     "NSView",
     "NSWindow",
     "NSWorkspace",
-    # The text view: kui-host `window/text_view.rs`.
+    # The text view: kui-host `window/text_view.rs`; its substrings carry
+    # the field's font size (`systemFontOfSize:` takes a `CGFloat`; the
+    # package is already in Cargo.lock, this adds an edge to it).
+    "objc2-core-foundation",
+    "NSAttributedString",
+    "NSFont",
     "NSTextInputClient",
     "NSTextInputContext",
 ] }

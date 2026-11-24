@@ -91,10 +91,19 @@
 //! activates it when the mode turns on in a key window, and when the mode
 //! goes `Disabled` it discards any marked text and deactivates it.
 //!
-//! **Answers.** Until the UI thread publishes the field's text, the view
-//! answers AppKit's queries as winit does: the marked range from the
-//! marked text it last saw, no selected range, no substring, no character
-//! index, and the view's top-left corner for every character's rect.
+//! **Answers** come from the UI thread's snapshot of the focused field
+//! with the inputs this view sent since applied
+//! ([`crate::app::ime_overlay`]): the selected and marked ranges, a
+//! substring of the 64 units around the selection (none outside them),
+//! carrying the field's font size, the first rect of a range (the caret's
+//! while inputs are in flight), and the character under a point. With no
+//! field answered yet, the marked range is the marked text as AppKit set
+//! it, and the rest is empty. The view takes a newer snapshot
+//! ([`TextView::sync`]) at each main-loop turn and before a key-down, a
+//! mouse down it offers the input context, and Cmd-period, never inside a
+//! text callback: a snapshot whose barrier ended the view's composition
+//! discards the marked text, and any newer one invalidates the
+//! characters' rects.
 //!
 //! **Stamps.** A text input raised inside the view's own `keyDown:` gets
 //! the key's OS time; one raised outside (the Character Viewer,
@@ -103,35 +112,39 @@
 //! **Costs**, on the main thread, none on the frame path:
 //! - per pointer event: the forward, one message send, and a weak load of
 //!   winit's view;
-//! - per key with no text focus: one atomic load (the host calls), the mode
-//!   check and the forward;
+//! - per key with no text focus: two atomic loads (the host calls and the
+//!   snapshot), the mode check and the forward;
 //! - per key with text focus: one `handleEvent:` (a round trip to the input
 //!   method's process with an input method on), and per text callback one
 //!   channel send; a forwarded key adds one note.
 //!
 //! **Invariant.** The view holds no borrow across a call that can call back
-//! into it or into winit: its state is in `Cell`s, the key notes and the
-//! host's clock are borrowed only inside their own calls (the clock's stamp
-//! reads the current event, which cannot call back), and a forward can
-//! re-enter the host's handler.
+//! into it or into winit: its state is in `Cell`s, the overlay, the key
+//! notes and the host's clock are borrowed only inside their own calls
+//! (the clock's stamp reads the current event, which cannot call back),
+//! and a forward can re-enter the host's handler.
 
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 
 use objc2_06::rc::{Retained, Weak, autoreleasepool};
 use objc2_06::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
-use objc2_06::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2_06::{
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+};
 use objc2_app_kit_03::{
-    NSAutoresizingMaskOptions, NSEvent, NSEventModifierFlags, NSEventType, NSResponder,
-    NSTextInputClient, NSTextInputContext, NSView, NSWindow,
+    NSAutoresizingMaskOptions, NSEvent, NSEventModifierFlags, NSEventType, NSFont,
+    NSFontAttributeName, NSResponder, NSTextInputClient, NSTextInputContext, NSView, NSWindow,
 };
 use objc2_foundation_03::{
-    NSArray, NSAttributedString, NSAttributedStringKey, NSNotFound, NSPoint, NSRange, NSRect,
-    NSSize, NSString, NSUInteger,
+    NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary, NSNotFound, NSPoint, NSRange,
+    NSRect, NSSize, NSString, NSUInteger,
 };
 
-use kui_types::{EditDirection, EditUnit, TextCommand, Utf16Range};
+use kui_types::{EditDirection, EditUnit, Point, Rect, TextCommand, TextEntry, Utf16Range};
 
 use crate::app::host_calls::ImeMode;
+use crate::app::ime_overlay::ImeOverlay;
+use crate::app::ime_slot::ImeSlot;
 use crate::input::{KeyNote, KeyNotes, KeyText, Modifiers, TextFrom, TextInputEvent};
 
 /// An installed text view, held by the app that owns its window.
@@ -145,8 +158,8 @@ pub trait TextHost {
     fn make_calls(&self, view: &TextView);
     /// Number `input` and send it down the window's channel: stamped with
     /// the key's OS time when it was raised inside the view's own
-    /// `keyDown:` (`from.key`), else with its receipt.
-    fn send(&self, input: TextInputEvent, from: TextFrom);
+    /// `keyDown:` (`from.key`), else with its receipt. Returns its number.
+    fn send(&self, input: TextInputEvent, from: TextFrom) -> TextEntry;
 }
 
 /// The editing command AppKit's action `selector` stands for.
@@ -340,6 +353,11 @@ pub struct TextViewIvars {
     host: OnceCell<Box<dyn TextHost>>,
     /// The translator's notes.
     notes: KeyNotes,
+    /// What the UI thread last published for this view.
+    slot: ImeSlot,
+    /// The answers: that snapshot with the inputs in flight. Borrowed only
+    /// inside its own calls.
+    overlay: RefCell<ImeOverlay>,
     /// The mode the host last set.
     mode: Cell<ImeMode>,
     /// The marked text's length in UTF-16 units, as AppKit last set it; 0
@@ -498,6 +516,7 @@ define_class!(
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
             self.make_calls();
+            self.sync();
             let code = event.keyCode();
             let repeat = event.isARepeat();
             let Some(context) = self.text_context().cloned() else {
@@ -538,6 +557,7 @@ define_class!(
         #[unsafe(method(cancelOperation:))]
         fn cancel_operation(&self, sender: Option<&AnyObject>) {
             self.make_calls();
+            self.sync();
             // A menu item, a button or an accessibility action can send it
             // too, with no key event current: only a key-down has a key
             // code, and winit's own `cancelOperation:` reads one.
@@ -702,14 +722,21 @@ define_class!(
 
         #[unsafe(method(selectedRange))]
         fn selected_range(&self) -> NSRange {
-            NSRange::new(not_found(), 0)
+            let selected = self.ivars().overlay.borrow_mut().selected_range();
+            selected.map_or(NSRange::new(not_found(), 0), ns_range)
         }
 
         #[unsafe(method(markedRange))]
         fn marked_range(&self) -> NSRange {
-            match self.ivars().marked.get() {
-                0 => NSRange::new(not_found(), 0),
-                len => NSRange::new(0, len),
+            let mut overlay = self.ivars().overlay.borrow_mut();
+            let marked = overlay.marked_range();
+            match (marked, self.ivars().marked.get()) {
+                (Some(marked), _) => ns_range(marked),
+                // No field answered yet: the marked text as AppKit set it.
+                (None, len) if len > 0 && overlay.prediction().is_none() => {
+                    NSRange::new(0, len)
+                }
+                _ => NSRange::new(not_found(), 0),
             }
         }
 
@@ -721,10 +748,10 @@ define_class!(
         #[unsafe(method_id(attributedSubstringForProposedRange:actualRange:))]
         fn attributed_substring(
             &self,
-            _range: NSRange,
-            _actual: *mut NSRange,
+            range: NSRange,
+            actual: *mut NSRange,
         ) -> Option<Retained<NSAttributedString>> {
-            None
+            self.substring(range, actual)
         }
 
         #[unsafe(method_id(validAttributesForMarkedText))]
@@ -733,16 +760,30 @@ define_class!(
         }
 
         #[unsafe(method(firstRectForCharacterRange:actualRange:))]
-        fn first_rect_for_character_range(&self, _range: NSRange, _actual: *mut NSRange) -> NSRect {
-            let corner = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0));
-            self.window().map_or(corner, |window| {
-                window.convertRectToScreen(self.convertRect_toView(corner, None))
+        fn first_rect_for_character_range(&self, range: NSRange, actual: *mut NSRange) -> NSRect {
+            let first = self.ivars().overlay.borrow().first_rect(utf16_range(range));
+            let rect = match first {
+                Some((rect, covered)) => {
+                    set_actual(actual, covered);
+                    ns_rect(rect)
+                }
+                None => NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0)),
+            };
+            self.window().map_or(rect, |window| {
+                window.convertRectToScreen(self.convertRect_toView(rect, None))
             })
         }
 
         #[unsafe(method(characterIndexForPoint:))]
-        fn character_index_for_point(&self, _point: NSPoint) -> NSUInteger {
-            not_found()
+        fn character_index_for_point(&self, point: NSPoint) -> NSUInteger {
+            let Some(window) = self.window() else {
+                return not_found();
+            };
+            let at = self.convertPoint_fromView(window.convertPointFromScreen(point), None);
+            #[allow(clippy::cast_possible_truncation, reason = "a point in a window fits an f32")]
+            let at = Point::new(at.x as f32, at.y as f32);
+            let index = self.ivars().overlay.borrow().character_index(at);
+            index.map_or(not_found(), |index| index as NSUInteger)
         }
     }
 );
@@ -758,6 +799,7 @@ impl TextView {
         window: &winit::window::Window,
         notes: KeyNotes,
         host: Box<dyn TextHost>,
+        slot: ImeSlot,
     ) -> Option<TextViewRef> {
         use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
         let mtm = MainThreadMarker::new()?;
@@ -773,6 +815,8 @@ impl TextView {
             context: OnceCell::new(),
             host: OnceCell::new(),
             notes,
+            slot,
+            overlay: RefCell::new(ImeOverlay::new()),
             mode: Cell::new(ImeMode::Disabled),
             marked: Cell::new(0),
             run: Cell::new(None),
@@ -816,6 +860,7 @@ impl TextView {
             if self.ivars().marked.replace(0) > 0 {
                 context.discardMarkedText();
             }
+            self.ivars().overlay.borrow_mut().discarded();
             context.deactivate();
         } else if was == ImeMode::Disabled
             && self.window().is_some_and(|window| {
@@ -897,10 +942,40 @@ impl TextView {
             // No composition goes on with the text system off: the next
             // input after it comes back starts its own.
             self.ivars().marked.set(0);
+            self.ivars().overlay.borrow_mut().discarded();
             return;
         }
         if let Some(host) = self.ivars().host.get() {
-            host.send(input, from);
+            let held = input.clone();
+            let entry = host.send(input, from);
+            let mut overlay = self.ivars().overlay.borrow_mut();
+            debug_assert!(
+                overlay.snapshot().seq < entry.seq,
+                "the UI thread read past the text inputs sent"
+            );
+            overlay.sent(entry, &held);
+        }
+    }
+
+    /// Take the UI thread's latest snapshot: a composition its barrier
+    /// ended is discarded, and a changed one asks the input method to ask
+    /// for the characters' rects again. Call it outside AppKit's text
+    /// callbacks; with nothing new it costs one atomic load.
+    pub fn sync(&self) {
+        let Some(snapshot) = self.ivars().slot.take() else {
+            return;
+        };
+        let took = self.ivars().overlay.borrow_mut().take(snapshot);
+        if took.discard {
+            let marked = self.ivars().marked.replace(0) > 0;
+            if let Some(context) = self.text_context().filter(|_| marked) {
+                context.discardMarkedText();
+            }
+        }
+        if took.changed
+            && let Some(context) = self.text_context()
+        {
+            context.invalidateCharacterCoordinates();
         }
     }
 
@@ -911,8 +986,13 @@ impl TextView {
             return false;
         }
         // The focus may have left the text since the last key: a mode gone
-        // `Disabled` discards the marked text.
+        // `Disabled`, or a snapshot that ended the composition, discards
+        // the marked text.
         self.make_calls();
+        self.sync();
+        if self.ivars().marked.get() == 0 {
+            return false;
+        }
         let Some(context) = self.text_context().cloned() else {
             return false;
         };
@@ -996,6 +1076,36 @@ impl TextView {
         true
     }
 
+    /// The text in `range` that the snapshot's window holds, with the
+    /// inputs in flight, at the field's font size; `actual` gets the range
+    /// it covers. None outside the window or with no text focus.
+    fn substring(
+        &self,
+        range: NSRange,
+        actual: *mut NSRange,
+    ) -> Option<Retained<NSAttributedString>> {
+        let mut overlay = self.ivars().overlay.borrow_mut();
+        let font_size = overlay.snapshot().text.map(|text| text.font_size)?;
+        let (units, covered) = overlay.substring(utf16_range(range))?;
+        let string = NSString::from_str(&String::from_utf16_lossy(units));
+        set_actual(actual, covered);
+        drop(overlay);
+        let font = NSFont::systemFontOfSize(f64::from(font_size.max(1.0)));
+        // SAFETY: AppKit's constant, a static string.
+        let key = unsafe { NSFontAttributeName };
+        let attributes =
+            NSDictionary::<NSAttributedStringKey, AnyObject>::from_slices(&[key], &[&**font]);
+        // SAFETY: NSAttributedString's initializer on a fresh allocation,
+        // with a string and a dictionary of attributes.
+        Some(unsafe {
+            NSAttributedString::initWithString_attributes(
+                NSAttributedString::alloc(),
+                &string,
+                Some(&attributes),
+            )
+        })
+    }
+
     /// The owed host calls, the mode among them ([`TextHost::make_calls`]).
     fn make_calls(&self) {
         if let Some(host) = self.ivars().host.get() {
@@ -1021,6 +1131,28 @@ const fn button_bit(number: isize) -> u32 {
 )]
 const fn not_found() -> NSUInteger {
     NSNotFound as NSUInteger
+}
+
+/// A UTF-16 range as an NSRange.
+fn ns_range(range: Utf16Range) -> NSRange {
+    NSRange::new(range.start as NSUInteger, range.len() as NSUInteger)
+}
+
+/// Write `covered` to AppKit's out-parameter, when it gave one.
+fn set_actual(actual: *mut NSRange, covered: Utf16Range) {
+    // SAFETY: AppKit passes null or a valid pointer to an NSRange for the
+    // call's length.
+    if let Some(actual) = unsafe { actual.as_mut() } {
+        *actual = ns_range(covered);
+    }
+}
+
+/// A rect in the view's coordinates (the window's, flipped) as an NSRect.
+fn ns_rect(rect: Rect) -> NSRect {
+    NSRect::new(
+        NSPoint::new(f64::from(rect.origin.x), f64::from(rect.origin.y)),
+        NSSize::new(f64::from(rect.size.width), f64::from(rect.size.height)),
+    )
 }
 
 /// The modifiers `event` was raised with.
