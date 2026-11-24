@@ -389,6 +389,36 @@ mod tests {
         );
     }
 
+    /// One device size at two scales is two shapes with two ink boxes
+    /// (F-305): `Ǻ` at 9 px at 1x is hinted, at 4.5 px at 2x (9 device px
+    /// too) it is not, and each shape's box is the one its own glyphs
+    /// draw. A shape shared across the two would carry the wrong box.
+    #[test]
+    fn one_device_size_at_two_scales_keeps_two_ink_boxes() {
+        let library = three_faces();
+        let mut engine = TextEngine::new(&library);
+        let plex = TextStyle::default().font_family("IBM Plex Sans");
+        let hinted = engine
+            .shape_style("Ǻ", &plex.font_size(9.0), None, 1.0)
+            .clone();
+        let unhinted = engine
+            .shape_style("Ǻ", &plex.font_size(4.5), None, 2.0)
+            .clone();
+        let fonts = Fonts::of(&engine);
+        for (shaped, case) in [(&hinted, "9 px at 1x"), (&unhinted, "4.5 px at 2x")] {
+            let (ink, pixels) = drawn_ink(&fonts, shaped.displayed_runs());
+            assert_eq!(shaped.ink(), ink, "{case}");
+            assert!(!pixels.is_empty(), "anchor: {case} draws");
+        }
+        let (hinted, unhinted) = (hinted.ink().expect("ink"), unhinted.ink().expect("ink"));
+        assert!(
+            hinted[1] <= unhinted[1] - 2,
+            "hinted top {} against unhinted {}",
+            hinted[1],
+            unhinted[1]
+        );
+    }
+
     /// System faces: Helvetica Bold (whose `head` box its `Ǻ` passes by
     /// 0.2 em, 16 px at 80 px), the system UI face (variable, instanced
     /// bold), Menlo, and Apple Color Emoji (bitmaps: the box is drawn).
