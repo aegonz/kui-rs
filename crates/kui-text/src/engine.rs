@@ -489,7 +489,17 @@ impl TextEngine {
         if let Some(family) = scaled.shape.family {
             self.note_family(family, &shaped);
         }
-        self.cache.insert(key, text, &scaled, Arc::new(shaped))
+        let crowded = self.cache.crowded_frames();
+        let slot = self.cache.insert(key, text, &scaled, Arc::new(shaped));
+        if crowded == 0 && self.cache.crowded_frames() == 1 {
+            tracing::warn!(
+                capacity = SHAPE_CACHE_CAPACITY.get(),
+                "a frame used every shape the cache holds and asked for another: its texts \
+                 outnumber the cache, which drops shapes the frame is using (counted in \
+                 crowded_frames)"
+            );
+        }
+        slot
     }
 
     /// Prewarm one declared style ([`Self::prewarm`], in `prewarm.rs`,
@@ -674,6 +684,28 @@ impl TextEngine {
     #[must_use]
     pub const fn evictions(&self) -> u64 {
         self.cache.evictions()
+    }
+
+    /// Start a frame for the shape cache: a full cache makes room by
+    /// dropping a shape the frame has not used, so the frame's own texts
+    /// stay. The window calls it at the start of each frame; an engine
+    /// whose owner never does treats all its life as one frame. Writes two
+    /// fields and reads no entry, but every 255th frame resets each entry's
+    /// frame byte (a 10 KB fill).
+    #[inline]
+    pub fn begin_frame(&mut self) {
+        self.owner.check();
+        self.cache.begin_frame();
+    }
+
+    /// Frames whose texts outnumbered the shape cache: each used every
+    /// entry and still asked for another shape, so the cache dropped shapes
+    /// that frame was using and they shaped again. The first is warned
+    /// about. Nonzero in a steady app means its frames hold more texts
+    /// than the cache's 10,000.
+    #[must_use]
+    pub const fn crowded_frames(&self) -> u64 {
+        self.cache.crowded_frames()
     }
 
     /// Font-match scans shapes made after [`Self::prewarm`]: styles no
@@ -1099,9 +1131,9 @@ pub(crate) mod tests {
         assert_eq!(shapes(&engine), 2);
     }
 
-    /// A hit marks its shape used, so the clock hand passes it by: the
-    /// next one out is one no hit has marked since the hand last passed,
-    /// not the oldest made.
+    /// A hit marks its shape used this frame, so the frame clock passes it
+    /// by: the next one out is one no lookup has used this frame, not the
+    /// oldest made.
     #[test]
     fn a_hit_keeps_its_shape_in_the_cache() {
         let mut engine = TextEngine::new(&tuffy());
