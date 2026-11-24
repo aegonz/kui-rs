@@ -481,6 +481,16 @@ where
         self
     }
 
+    /// A measurement arm (F-281): the GPU-end plan's judge compares a late
+    /// frame with the `rank`-th least clean GPU end lead of the lead window
+    /// (kui-frame's [`Pacer::set_judge_rank`]); 1, the least, is the
+    /// default.
+    #[must_use]
+    pub fn with_pace_judge_rank(mut self, rank: u8) -> Self {
+        self.pacer.set_judge_rank(rank);
+        self
+    }
+
     /// The UI core.
     pub const fn core(&self) -> &U {
         &self.core
@@ -1329,12 +1339,13 @@ const READING_WAIT_REFRESHES: u32 = 4;
 struct PresentedTimes {
     join: kui_frame::PresentedJoin,
     depth: kui_frame::DisplayDepth,
-    /// Boxed, as the pacer's is: the controller's 2.5 KB or so stay out of
+    /// Boxed, as the pacer's is: the controller's 4.7 KB or so stay out of
     /// the window loop's own struct, so that the fields after it stay
     /// closer to its start, where the loop builds fewer field addresses
-    /// (measured on the timing check: host/idle_tick +1.6 % with it inline,
-    /// +0.1 % boxed). Read only once armed, so a paced loop, which never
-    /// arms it, never follows the pointer. One allocation, in [`Self::new`].
+    /// (measured on the timing check when it held 2.5 KB: host/idle_tick
+    /// +1.6 % with it inline, +0.1 % boxed). Read only once armed, so a
+    /// paced loop, which never arms it, never follows the pointer. One
+    /// allocation, in [`Self::new`].
     reserve: Box<kui_frame::ReserveController>,
     key: kui_frame::ReserveKey,
     reserve_armed: bool,
@@ -2327,7 +2338,8 @@ mod tests {
     /// The measurement arms reach the pacer as named: the call-lead plan
     /// with m held at 1.2 ms calls every paced frame 1.2 ms before its
     /// target and plans no E. The default, the GPU-end plan with no G-time
-    /// known, holds its frames (the positive control).
+    /// known, holds its frames (the positive control). The judge rank
+    /// reaches the reserve, 1 by default.
     #[test]
     fn the_pace_arms_reach_the_pacer() {
         let mut rig = Rig::with(false, Some(DELL), |window_loop| {
@@ -2348,6 +2360,13 @@ mod tests {
         let pace = control.paced_frame(1.0);
         assert_eq!(control.window_loop.pacer.plan(), PacePlan::GpuEnd);
         assert!(pace.lead_held && pace.reserve_ns != 1_200_000, "{pace:?}");
+        assert_eq!(control.window_loop.pacer.reserve().judge_rank(), 1);
+
+        // F-281's judge rank reaches the reserve.
+        let ranked = Rig::with(false, Some(DELL), |window_loop| {
+            window_loop.with_pace_judge_rank(6)
+        });
+        assert_eq!(ranked.window_loop.pacer.reserve().judge_rank(), 6);
     }
 
     /// A full-screen window on the DELL keeps its three (F-166: on the

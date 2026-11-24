@@ -65,6 +65,10 @@ impl GpuEndArm {
     }
 }
 
+/// The largest `--pace-judge-rank`: kui-frame's `JUDGE_RANK_MAX`, which
+/// the window module pins it to at compile time.
+pub const PACE_JUDGE_RANK_MAX: u8 = 8;
+
 /// A GPU-end source's name in the run's files: the `--gpu-end` value that
 /// selects it.
 pub const fn gpu_end_name(source: GpuEndSource) -> &'static str {
@@ -182,6 +186,17 @@ pub struct Args {
         value_parser = clap::value_parser!(i64).range(-8_000..=8_000)
     )]
     pub pace_fixed_e_us: Option<i64>,
+    /// A window arm (F-281): on the `gpu-end` plan the judge compares a
+    /// late frame with the clean GPU end lead of this rank, counted from
+    /// the least, over the last 600 frames (1, the least, is the default;
+    /// up to [`PACE_JUDGE_RANK_MAX`]).
+    #[arg(
+        long,
+        value_name = "RANK",
+        default_value_t = 1,
+        value_parser = clap::value_parser!(u8).range(1..=i64::from(PACE_JUDGE_RANK_MAX))
+    )]
+    pub pace_judge_rank: u8,
     /// A window arm, not the product: every frame ends with a
     /// load-and-store pass on the drawable after its copy, timestamped on
     /// the GPU at its start and end, and each frame's record gets the
@@ -264,6 +279,9 @@ impl Args {
         }
         if self.pace_fixed_e_us.is_some() && self.pace_plan != PacePlanArm::GpuEnd {
             return Err("--pace-fixed-e-us needs --pace-plan gpu-end".to_owned());
+        }
+        if self.pace_judge_rank != 1 && self.pace_plan != PacePlanArm::GpuEnd {
+            return Err("--pace-judge-rank needs --pace-plan gpu-end".to_owned());
         }
         if self.name.is_empty() || self.name.contains(['/', '\\']) {
             return Err(format!("--name `{}` must be a plain file stem", self.name));

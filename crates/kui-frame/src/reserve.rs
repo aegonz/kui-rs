@@ -99,8 +99,11 @@
 //!
 //! The controller reads no clock, allocates nothing and takes no lock. An
 //! outcome costs a handful of compares, two integer divisions (three for
-//! a late frame), a block-minimum update and one entry write; a step costs
-//! a few more.
+//! a late frame), one entry write and, on a clean frame, a compare with
+//! its lead block's largest kept lead (when lower, a sorted insert into at
+//! most [`JUDGE_RANK_MAX`] slots); a late frame one refresh late also
+//! gathers the window's kept leads (at most 40) and selects the judge
+//! rank's; a step costs a few more.
 //!
 //! # The paced keys (2026-11-19)
 //!
@@ -192,7 +195,12 @@
 //!   frame a refresh late whose GPU ended as early as a recent clean frame's
 //!   is the compositor's. A call that moves per frame makes the present-call
 //!   lead the wrong test: it would read a GPU-tail miss as the compositor's
-//!   and a frame planned later as E's.
+//!   and a frame planned later as E's. The recent clean frame compared with
+//!   is the window's least by default, or its k-th least at judge rank k
+//!   ([`ReserveController::set_judge_rank`], F-281): on a display whose
+//!   misses rise slowly with the lead, the least is one of a few deep
+//!   clean frames, and the misses beside it read as the compositor's while
+//!   E winds down to them.
 //! - **The GPU miss** ([`Landing::GpuMiss`]): a frame a refresh late whose
 //!   G-time ran more than [`GPU_MISS_EXCESS`] past its prediction, or whose
 //!   G-time was not known when it was read (the GPU was then still on it a
@@ -255,15 +263,24 @@ pub const RESERVE_CEILING_CAP: Duration = Duration::from_micros(4_750);
 /// The lead window's length, in frames read.
 ///
 /// Over these frames (frames two or more late aside) a key keeps the
-/// smallest lead of its clean frames (the present-call lead, or on an
-/// end-lead key the GPU end lead), the compositor-miss test's reference: a
-/// lead counts for the next 480 to 599 such frames.
+/// smallest leads of its clean frames (the present-call lead, or on an
+/// end-lead key the GPU end lead); the compositor-miss test's reference is
+/// the least of them, or on an end-lead key the judge rank's
+/// ([`ReserveController::set_judge_rank`]). A lead counts for the next 480
+/// to 599 such frames.
 pub const LEAD_WINDOW_FRAMES: u32 = 600;
 
-/// The lead window as blocks of frames: the minimum covers the current
+/// The lead window as blocks of frames: the reference covers the current
 /// block and the four before it.
 const LEAD_BLOCKS: usize = 5;
 const LEAD_BLOCK_FRAMES: u32 = LEAD_WINDOW_FRAMES / LEAD_BLOCKS as u32;
+
+/// The largest judge rank ([`ReserveController::set_judge_rank`]): each
+/// lead block keeps this many of its least clean leads at most.
+pub const JUDGE_RANK_MAX: u8 = 8;
+const RANK_SLOTS: usize = JUDGE_RANK_MAX as usize;
+/// A lead window with no clean lead.
+const NO_LEADS: [[i64; RANK_SLOTS]; LEAD_BLOCKS] = [[i64::MAX; RANK_SLOTS]; LEAD_BLOCKS];
 
 /// A frame landing at least this share of T (in thousandths) after the
 /// on-time phase is late; the display's swaps wander up to about 0.85 T.
@@ -485,8 +502,9 @@ pub enum Landing {
     /// It landed on the refresh it aimed at, or earlier.
     Clean,
     /// It missed by one refresh with its present call back by V(k+1) − m,
-    /// later than every recent clean frame's and less than the ceiling
-    /// before V(k+1): m steps.
+    /// later than every recent clean frame's (on an end-lead key: its GPU
+    /// end lead below the recent clean frames' k-th least, k the judge
+    /// rank) and less than the ceiling before V(k+1): m steps.
     ReserveMiss,
     /// It missed with its present call back after V(k+1) − m.
     CostMiss,
@@ -494,7 +512,8 @@ pub enum Landing {
     Stretch,
     /// It missed by one refresh with its present call back no later than a
     /// recent clean frame's, or the ceiling before V(k+1) (on an end-lead
-    /// key: with its GPU end no later than a recent clean frame's).
+    /// key: its GPU end lead at or above the recent clean frames' k-th
+    /// least, k the judge rank, [`ReserveController::set_judge_rank`]).
     CompositorMiss,
     /// On an end-lead key, it missed by one refresh with its G-time more
     /// than [`GPU_MISS_EXCESS`] past its prediction, or not known at its
@@ -584,11 +603,16 @@ pub struct ReserveEntry {
     early_ns: u64,
     /// Whether the phase was learned since the key was followed.
     learned: bool,
-    /// The smallest lead (present-call, or on an end-lead key GPU end) of
-    /// the clean frames in each block of frames read, the current block first (`i64::MAX` for none), and the
-    /// frames the current block holds.
-    leads: [i64; LEAD_BLOCKS],
+    /// The `judge_rank` smallest leads (present-call, or on an end-lead key
+    /// GPU end) of the clean frames in each block of frames read, least
+    /// first (`i64::MAX` for none), the current block first; and the frames
+    /// the current block holds.
+    leads: [[i64; RANK_SLOTS]; LEAD_BLOCKS],
     lead_frames: u32,
+    /// Which least clean lead of the window the judge compares a late
+    /// frame with ([`ReserveController::set_judge_rank`]): 1, the least, on
+    /// every key but an end-lead key the controller set otherwise.
+    judge_rank: u8,
     /// Frames the lead window has read since it last started, up to
     /// [`LEAD_WINDOW_FRAMES`]: fewer, and it is young (see the module docs).
     window_frames: u32,
@@ -651,8 +675,9 @@ impl ReserveEntry {
             last_presented_ns: 0,
             early_ns: 0,
             learned: false,
-            leads: [i64::MAX; LEAD_BLOCKS],
+            leads: NO_LEADS,
             lead_frames: 0,
+            judge_rank: 1,
             window_frames: 0,
             recent_gpu_ns: None,
             counts: ReserveCounts::default(),
@@ -747,9 +772,7 @@ impl ReserveEntry {
             if self.early_ns != 0 && outcome.presented_ns.saturating_sub(self.early_ns) <= window {
                 self.phase_ns = Some(phase);
                 self.early_ns = 0;
-                self.leads = [i64::MAX; LEAD_BLOCKS];
-                self.lead_frames = 0;
-                self.window_frames = 0;
+                self.forget_leads();
             } else {
                 self.early_ns = outcome.presented_ns;
             }
@@ -936,29 +959,48 @@ impl ReserveEntry {
     }
 
     /// One frame read: a clean one's lead (its present-call lead, or on an
-    /// end-lead key its GPU end lead) joins the current block; a full block
-    /// starts the next and drops the oldest.
+    /// end-lead key its GPU end lead) joins the current block if it is
+    /// among the block's `judge_rank` least; a full block starts the next
+    /// and drops the oldest.
     fn note_lead(&mut self, clean_lead: Option<i64>) {
         if let Some(lead) = clean_lead {
-            self.leads[0] = self.leads[0].min(lead);
+            let least = &mut self.leads[0][..usize::from(self.judge_rank)];
+            let worst = least.len() - 1;
+            if lead < least[worst] {
+                let at = least.partition_point(|&kept| kept <= lead);
+                least.copy_within(at..worst, at + 1);
+                least[at] = lead;
+            }
         }
         self.window_frames = (self.window_frames + 1).min(LEAD_WINDOW_FRAMES);
         self.lead_frames += 1;
         if self.lead_frames >= LEAD_BLOCK_FRAMES {
             self.leads.rotate_right(1);
-            self.leads[0] = i64::MAX;
+            self.leads[0] = NO_LEADS[0];
             self.lead_frames = 0;
         }
     }
 
-    /// The smallest lead ([`Self::note_lead`]) of the clean frames in the
-    /// window ([`LEAD_WINDOW_FRAMES`]), `i64::MAX` for none.
+    /// The judge's reference: the `judge_rank`-th smallest lead
+    /// ([`Self::note_lead`]) of the clean frames in the window
+    /// ([`LEAD_WINDOW_FRAMES`]); with fewer clean frames there than the
+    /// rank, the smallest; `i64::MAX` for none. Each block keeps its
+    /// `judge_rank` least, so the window's are among them. Read on late
+    /// frames only.
     fn recent_clean_lead(&self) -> i64 {
-        let mut least = i64::MAX;
-        for lead in self.leads {
-            least = least.min(lead);
+        let rank = usize::from(self.judge_rank);
+        let mut kept = [i64::MAX; LEAD_BLOCKS * RANK_SLOTS];
+        let mut n = 0;
+        for block in &self.leads {
+            for &lead in block[..rank].iter().take_while(|&&lead| lead != i64::MAX) {
+                kept[n] = lead;
+                n += 1;
+            }
         }
-        least
+        if n < rank {
+            return kept[..n].iter().copied().min().unwrap_or(i64::MAX);
+        }
+        *kept[..n].select_nth_unstable(rank - 1).1
     }
 
     /// A display or present-mode change: the clean count, the recent steps
@@ -969,10 +1011,15 @@ impl ReserveEntry {
         self.recent_steps_up = [0; OSCILLATION_STEPS_UP];
         self.forget_phase();
         self.learned = false;
-        self.leads = [i64::MAX; LEAD_BLOCKS];
+        self.forget_leads();
+        self.recent_gpu_ns = None;
+    }
+
+    /// The lead window starts over, young (see the module docs).
+    const fn forget_leads(&mut self) {
+        self.leads = NO_LEADS;
         self.lead_frames = 0;
         self.window_frames = 0;
-        self.recent_gpu_ns = None;
     }
 
     /// The key.
@@ -1067,6 +1114,8 @@ pub struct ReserveController {
     floor_ns: u64,
     /// Where the next new key goes: the oldest entry, or an empty one.
     next: usize,
+    /// The end-lead keys' judge rank ([`Self::set_judge_rank`]).
+    judge_rank: u8,
 }
 
 impl Default for ReserveController {
@@ -1083,7 +1132,34 @@ impl ReserveController {
             current: None,
             floor_ns: nanos(UNMEASURED_RESERVE_FLOOR),
             next: 0,
+            judge_rank: 1,
         }
+    }
+
+    /// Which least clean GPU end lead of the lead window an end-lead key's
+    /// judge compares a late frame with (F-281): 1, the least (the
+    /// default), up to [`JUDGE_RANK_MAX`]; clamped to that range. A late
+    /// frame whose GPU end leads by that much or more is the compositor's.
+    /// Above 1, the few deepest clean leads of a display whose misses rise
+    /// slowly with the lead no longer read the misses beside them as the
+    /// compositor's, so E stops winding down to them. While the window
+    /// holds fewer clean frames than the rank, the least is the reference.
+    /// Call-lead keys keep the least. A change starts each end-lead key's
+    /// lead window over (it is then young).
+    pub fn set_judge_rank(&mut self, rank: u8) {
+        let rank = rank.clamp(1, JUDGE_RANK_MAX);
+        self.judge_rank = rank;
+        for entry in self.entries.iter_mut().flatten() {
+            if entry.end_lead && entry.judge_rank != rank {
+                entry.judge_rank = rank;
+                entry.forget_leads();
+            }
+        }
+    }
+
+    /// The end-lead keys' judge rank ([`Self::set_judge_rank`]).
+    pub const fn judge_rank(&self) -> u8 {
+        self.judge_rank
     }
 
     /// The window is on `key`, at native period `period`: take its entry,
@@ -1120,8 +1196,11 @@ impl ReserveController {
     /// whether E is anchored.
     pub fn follow_end_lead(&mut self, key: ReserveKey, period: Duration) -> bool {
         let period_ns = nanos(period);
+        let rank = self.judge_rank;
         self.take_key(key, (true, true), period_ns, |key| {
-            ReserveEntry::end_lead(key, period_ns)
+            let mut entry = ReserveEntry::end_lead(key, period_ns);
+            entry.judge_rank = rank;
+            entry
         })
         .anchored
     }
@@ -3547,6 +3626,170 @@ mod tests {
             assert_eq!(controller.observe(&frame, Some(0)), Landing::Clean);
         }
         assert!(controller.reserve_ns().expect("a key") < e, "no floor");
+    }
+
+    /// F-281: the end-lead judge compares a late frame's GPU end lead with
+    /// the k-th least clean one of the lead window. With E held at 0 a
+    /// frame's GPU end leads by 1.5 ms less its G-time: clean frames whose
+    /// GPU ran 0.4 ms long (deep ones) lead by -300 us and the rest by
+    /// 100 us. Each case starts the lead window over, at rank 1 too.
+    /// - A late frame leading by -100 us is the compositor's at ranks 1 to
+    ///   5 and E's at rank 6 beside five deep frames, whether they fell in
+    ///   one block or one in each.
+    /// - Eight distinct deep leads, -300 to -230 us, noted out of order:
+    ///   one leading by -235 us is E's at rank 8 (the storage's edge) and
+    ///   the compositor's at rank 7; one leading by -225 us is the
+    ///   compositor's at rank 8.
+    /// - With fewer clean leads than the rank in the window, the least is
+    ///   the reference, within one block and across two (frames with no
+    ///   G-time note no lead).
+    /// - The window ages at a rank above 1 too: six deep frames in its
+    ///   first block are gone 600 frames on, and six in the block that then
+    ///   takes that block's place count.
+    #[test]
+    fn the_judge_compares_with_the_kth_least_clean_lead() {
+        let judged = |rank: u8, clean: u64, gpu: &dyn Fn(u64) -> Option<u64>, late: u64| {
+            let (mut controller, mut k) = end_lead_panel();
+            let other = if rank == JUDGE_RANK_MAX {
+                1
+            } else {
+                JUDGE_RANK_MAX
+            };
+            controller.set_judge_rank(other);
+            controller.set_judge_rank(rank);
+            assert_eq!(controller.judge_rank(), rank);
+            let frame = |controller: &mut ReserveController, k: u64, gpu, refreshes| {
+                let plan = controller
+                    .schedule(Some(prediction(1_400 * US)), false, Some(0))
+                    .expect("a key");
+                gpu_frame(k, plan, 1_400 * US, gpu, refreshes)
+            };
+            for i in 0..clean {
+                let clean = frame(&mut controller, k, gpu(i), 0);
+                assert_eq!(controller.observe(&clean, Some(0)), Landing::Clean);
+                k += 1;
+            }
+            let late = frame(&mut controller, k, Some(late), 1);
+            controller.observe(&late, Some(0))
+        };
+        let landing = |rank: u8, clean: u64, deep: &dyn Fn(u64) -> bool| {
+            let gpu = |i| Some(if deep(i) { 1_800 * US } else { 1_400 * US });
+            judged(rank, clean, &gpu, 1_600 * US)
+        };
+        // 599 frames keep every block of the window; one deep frame in each.
+        let spread = |i: u64| i % u64::from(LEAD_BLOCK_FRAMES) == 60;
+        let together = |i: u64| (300..305).contains(&i);
+        for rank in [1, 5] {
+            assert_eq!(
+                landing(rank, 599, &spread),
+                Landing::CompositorMiss,
+                "{rank}"
+            );
+        }
+        assert_eq!(landing(6, 599, &spread), Landing::ReserveMiss);
+        assert_eq!(landing(5, 599, &together), Landing::CompositorMiss);
+        assert_eq!(landing(6, 599, &together), Landing::ReserveMiss);
+
+        // Frames 300 to 307 lead by -300 + 10 j us, j in this order.
+        let order = [3, 7, 0, 5, 1, 6, 2, 4];
+        let distinct = |i: u64| {
+            let j = usize::try_from(i.wrapping_sub(300))
+                .ok()
+                .and_then(|at| order.get(at));
+            Some(j.map_or(1_400 * US, |&j| (1_800 - 10 * j) * US))
+        };
+        assert_eq!(
+            judged(8, 599, &distinct, 1_735 * US),
+            Landing::ReserveMiss,
+            "below the eighth"
+        );
+        assert_eq!(
+            judged(7, 599, &distinct, 1_735 * US),
+            Landing::CompositorMiss,
+            "at or above the seventh"
+        );
+        assert_eq!(
+            judged(8, 599, &distinct, 1_725 * US),
+            Landing::CompositorMiss,
+            "at or above the eighth"
+        );
+
+        assert_eq!(
+            landing(6, 3, &|_| true),
+            Landing::CompositorMiss,
+            "fewer than six"
+        );
+        assert_eq!(landing(6, 3, &|_| false), Landing::ReserveMiss);
+        assert_eq!(
+            landing(6, 3, &|i| i == 0),
+            Landing::CompositorMiss,
+            "the least of three in one block"
+        );
+        let two_blocks = |i: u64| match i {
+            0 => Some(1_800 * US),
+            1..=129 => None,
+            _ => Some(1_400 * US),
+        };
+        assert_eq!(
+            judged(6, 132, &two_blocks, 1_600 * US),
+            Landing::CompositorMiss,
+            "the least of three across two blocks"
+        );
+
+        let first = |i: u64| (10..16).contains(&i);
+        assert_eq!(landing(6, 720, &first), Landing::ReserveMiss, "aged out");
+        assert_eq!(
+            landing(6, 720, &|i| first(i) || (610..616).contains(&i)),
+            Landing::CompositorMiss,
+            "the block that took the first one's place"
+        );
+    }
+
+    /// The judge rank is clamped to 1 to [`JUDGE_RANK_MAX`] and set on the
+    /// end-lead keys only (a call-lead key keeps the least); an end-lead
+    /// key followed after it is set takes it. A new rank starts each
+    /// end-lead key's lead window over, so the next miss is young; setting
+    /// the same rank again keeps the window.
+    #[test]
+    fn a_new_judge_rank_starts_the_lead_window_over() {
+        let mut controller = ReserveController::new();
+        controller.set_judge_rank(0);
+        assert_eq!(controller.judge_rank(), 1);
+        controller.set_judge_rank(u8::MAX);
+        assert_eq!(controller.judge_rank(), JUDGE_RANK_MAX);
+        controller.follow_paced(PANEL, Duration::from_nanos(T75));
+        controller.set_judge_rank(6);
+        let call_lead = controller
+            .entries
+            .iter()
+            .flatten()
+            .find(|entry| !entry.end_lead);
+        assert_eq!(call_lead.map(|entry| entry.judge_rank), Some(1));
+        assert!(!controller.follow_end_lead(PANEL_END, Duration::from_nanos(T120)));
+        let end_lead = controller
+            .entries
+            .iter()
+            .flatten()
+            .find(|entry| entry.end_lead);
+        assert_eq!(
+            end_lead.map(|entry| entry.judge_rank),
+            Some(6),
+            "followed after the rank was set"
+        );
+
+        let young_after = |again: u8| {
+            let (mut controller, k) = end_lead_panel();
+            let k = clean_gpu_frames(&mut controller, k, LEAD_WINDOW, 1_400 * US);
+            controller.set_judge_rank(again);
+            let plan = controller
+                .schedule(Some(prediction(1_400 * US)), false, None)
+                .expect("a key");
+            let late = gpu_frame(k, plan, 1_400 * US, Some(1_600 * US), 1);
+            assert_eq!(controller.observe(&late, Some(0)), Landing::ReserveMiss);
+            memory(&controller).1
+        };
+        assert_eq!(young_after(6), 1, "a new rank: young");
+        assert_eq!(young_after(1), 0, "the same rank: not young");
     }
 
     /// A GPU miss of a frame called at the ceiling (a GPU event holds frames

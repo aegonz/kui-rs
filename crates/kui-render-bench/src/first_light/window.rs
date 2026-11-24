@@ -163,6 +163,12 @@ const SETTLE: Duration = Duration::from_millis(300);
 /// load is shown and reports itself visible in that time, so the measured
 /// run is drawn under load from its first frame.
 const LOAD_LEAD: Duration = Duration::from_secs(1);
+
+const _: () = assert!(
+    super::args::PACE_JUDGE_RANK_MAX == kui_frame::JUDGE_RANK_MAX,
+    "--pace-judge-rank's bound is kui-frame's largest judge rank"
+);
+
 /// The module doc's cost list, for the summary file.
 const LOOP_COSTS: &str = "per frame (frame thread, kui-host's paced window loop): the pacer's \
     decide and its reading; the start's wait (a link-thread deadline: a stretch-aware park, then \
@@ -949,6 +955,7 @@ impl App {
             display: Some(display),
         })
         .with_pace_arms(plan, fixed_lead)
+        .with_pace_judge_rank(args.pace_judge_rank)
         .spawn(UiThread {
             name: if measured {
                 "kui-first-light-frame".to_owned()
@@ -1670,6 +1677,7 @@ impl FirstLight {
             "pace_plan_arm": format!("{:?}", args.pace_plan),
             "pace_fixed_m_us_arm": args.pace_fixed_m_us,
             "pace_fixed_e_us_arm": args.pace_fixed_e_us,
+            "pace_judge_rank_arm": args.pace_judge_rank,
             // Whether the passes were drawn: off without timestamp queries.
             "trailing_pass_arm": self.trail.is_some(),
             "gpu_end_arm": gpu_end_name(args.gpu_end.source()),
@@ -3011,5 +3019,19 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The scene records the judge rank the run was given (F-281), which
+    /// the reader checks against the arm's name: 1 by default.
+    #[test]
+    fn the_scene_records_the_judge_rank() {
+        let shared = DeviceShared::new(&DeviceOptions::default())
+            .unwrap_or_else(|error| panic!("{error}: the GPU tests need a Metal adapter"));
+        let bridge = Arc::new(Bridge::default());
+        let cases: [(&[&str], u8); 2] = [(&[], 1), (&["--pace-judge-rank", "6"], 6)];
+        for (flags, rank) in cases {
+            let core = core_with(&shared, &bridge, flags);
+            assert_eq!(core.scene_json()["pace_judge_rank_arm"], rank, "{flags:?}");
+        }
     }
 }
