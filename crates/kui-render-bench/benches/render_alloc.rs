@@ -16,7 +16,11 @@
 //! flush rows at scale 2, for the phases that compute footprints
 //! and layers (`first`, `resize`, `reshape`); and
 //! `render/glyphs_{static,tick}/<backend>/{own,wgpu}`, 2,000 labels of
-//! eight glyphs on the root row (tick: 200 labels rewritten a frame).
+//! eight glyphs on the root row (tick: 200 labels rewritten a frame); and
+//! the two floors (F-320), `render/empty_full/<backend>/{own,wgpu}`, a
+//! scene with no records drawn whole (a frame's fixed cost), and
+//! `render/composite_only/<backend>/{own,wgpu}`, the 2,000-row list's
+//! target composited onto a drawable with nothing drawn into it.
 //!
 //! Each row draws fenced frames (each after the last has completed, so
 //! every write is in place and the counts repeat exactly) and prints one
@@ -39,6 +43,8 @@ use kui_render::regions::AllocRegion;
 use kui_render::{DeviceOptions, DeviceShared, UploadRoute};
 use kui_render_bench::acceptance::{Drawn, SceneRun};
 use kui_render_bench::counters::{self, Counting, Snapshot as AllocSnapshot};
+use kui_render_bench::scenes::composite::CompositeOnly;
+use kui_render_bench::scenes::empty::EmptyScene;
 use kui_render_bench::scenes::glyphs::{GlyphLabels, GlyphStyle};
 use kui_render_bench::scenes::lines::LineGrid;
 use kui_render_bench::scenes::list::{ListScene, ListSize, ListStyle};
@@ -148,6 +154,57 @@ fn row(
     });
 }
 
+/// One composite row: `id` (under `render/`) over [`CompositeOnly`]'s
+/// frames in `region`, sampled and timed as [`row`] does a scene's.
+fn composite_row(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    id: &str,
+    region: AllocRegion,
+) {
+    let full_id = format!("render/{id}");
+    let mut run: Option<CompositeOnly> = None;
+    group.bench_function(id, move |b| {
+        let run = match &mut run {
+            Some(run) => run,
+            empty => {
+                let mut run = CompositeOnly::new(shared());
+                for _ in 0..WARMUP_FRAMES {
+                    run.wait();
+                    run.frame();
+                }
+                let start = AllocSnapshot::now();
+                for _ in 0..SAMPLE_FRAMES {
+                    run.wait();
+                    run.frame();
+                }
+                let counts = AllocSnapshot::now().since(start).region(region);
+                let totals = AllocTotals {
+                    iters: SAMPLE_FRAMES,
+                    allocs: counts.allocs,
+                    deallocs: counts.deallocs,
+                    alloc_bytes: counts.alloc_bytes,
+                    dealloc_bytes: counts.dealloc_bytes,
+                };
+                eprintln!(
+                    "{}",
+                    kui_perf_schema::format_alloc_totals_line(&full_id, &totals)
+                );
+                empty.insert(run)
+            }
+        };
+        b.iter_custom(|iters| {
+            let mut elapsed = Duration::ZERO;
+            for _ in 0..iters {
+                run.wait();
+                let start = std::time::Instant::now();
+                run.frame();
+                elapsed += start.elapsed();
+            }
+            elapsed
+        });
+    });
+}
+
 const REGIONS: [(AllocRegion, &str); 2] = [(AllocRegion::Own, "own"), (AllocRegion::Wgpu, "wgpu")];
 
 fn render_alloc(c: &mut Criterion) {
@@ -213,6 +270,18 @@ fn render_alloc(c: &mut Criterion) {
             let id = format!("glyphs_{}/{BACKEND}/{name}", phase.name());
             row(&mut group, &id, glyphs, phase, region, Drawn::Whole);
         }
+    }
+    let empty: MakeGrid = || Box::new(EmptyScene::new());
+    for (region, name) in REGIONS {
+        let id = format!("empty_full/{BACKEND}/{name}");
+        row(&mut group, &id, empty, Phase::Static, region, Drawn::Whole);
+    }
+    for (region, name) in REGIONS {
+        composite_row(
+            &mut group,
+            &format!("composite_only/{BACKEND}/{name}"),
+            region,
+        );
     }
     group.finish();
 }

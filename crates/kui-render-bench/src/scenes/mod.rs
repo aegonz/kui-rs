@@ -12,6 +12,7 @@ use crate::harness::SceneEntry;
 
 pub mod board;
 pub mod composite;
+pub mod empty;
 pub mod glyphs;
 pub mod lines;
 pub mod list;

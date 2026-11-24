@@ -60,6 +60,8 @@ fn a_render_run_reports_what_the_names_list() {
             "render/list_2k_damaged_row",
             "render/glyphs_tick",
             "render/glyphs_turned_tick",
+            "render/empty_full",
+            "render/composite_only",
         ],
     );
 }
@@ -85,7 +87,8 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          render/rrect_tick\nrender/lines_tick\nrender/quads_145k_churn\nrender/list_2k_scroll\n\
          render/list_2k_resize\nrender/list_2k_move\nrender/list_2k_reshape\n\
          render/list_flush_2k_resize\nrender/rrect_damaged_tick\nrender/lines_damaged_tick\n\
-         render/list_2k_damaged_row\nrender/glyphs_tick\nrender/glyphs_turned_tick\n"
+         render/list_2k_damaged_row\nrender/glyphs_tick\nrender/glyphs_turned_tick\n\
+         render/empty_full\nrender/composite_only\n"
     );
     let _gpu = GPU
         .lock()

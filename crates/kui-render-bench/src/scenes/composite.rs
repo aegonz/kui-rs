@@ -20,8 +20,12 @@
 //! wgpu-core validates the pass and encodes the Metal commands.
 //!
 //! The scene submits through the harness ([`FrameCx::submit`]).
+//!
+//! [`CompositeOnly`] is the same pass arm outside the harness, for the
+//! timing check's `render/composite_only` and its allocation rows.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, WindowRenderer};
 
@@ -89,20 +93,7 @@ fn open(cx: &OpenCx, arm: Arm) -> Result<Box<dyn Scene>, OpenError> {
         Arm::Pass => wgpu::TextureUsages::RENDER_ATTACHMENT,
         Arm::Copy => wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
     };
-    let drawable = shared.device().create_texture(&wgpu::TextureDescriptor {
-        label: Some("composite scene drawable"),
-        size: wgpu::Extent3d {
-            width: drawable.width,
-            height: drawable.height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: drawable.format,
-        usage,
-        view_formats: &[],
-    });
+    let drawable = drawable_texture(&shared, (drawable.width, drawable.height), usage);
     Ok(Box::new(CompositeScene {
         shared,
         window,
@@ -168,5 +159,108 @@ impl Scene for CompositeScene {
         };
         cx.mark("encode");
         cx.submit([commands]);
+    }
+}
+
+/// A drawable-sized texture in [`RetainedTarget::FORMAT`] with `usage`.
+fn drawable_texture(
+    shared: &DeviceShared,
+    (width, height): (u32, u32),
+    usage: wgpu::TextureUsages,
+) -> wgpu::Texture {
+    shared.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("composite scene drawable"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: RetainedTarget::FORMAT,
+        usage,
+        view_formats: &[],
+    })
+}
+
+/// The composite alone (F-320), the composite's floor on its own row.
+///
+/// The 2,000-row list is drawn once into the retained target; then each
+/// frame is a command encoder, the composite
+/// ([`WindowRenderer::composite`]: the clear and one triangle) onto a
+/// framebuffer-only drawable of the target's size, `finish` and the
+/// submit. Nothing is drawn into the target, so a frame is the renderer's
+/// and wgpu's part of an owed repaint (no acquire, no present, a plain
+/// texture for the drawable) and of every frame's last step, most of it
+/// wgpu's.
+/// The encoder, `finish` and the submit count in the wgpu region, the
+/// composite's own work in kui's.
+pub struct CompositeOnly {
+    shared: Arc<DeviceShared>,
+    window: WindowRenderer,
+    target: RetainedTarget,
+    drawable: wgpu::Texture,
+    last: Option<wgpu::SubmissionIndex>,
+}
+
+impl CompositeOnly {
+    /// The list drawn into the target on `shared`, its frame completed.
+    pub fn new(shared: &Arc<DeviceShared>) -> Self {
+        let list = ListScene::new(ListSize::Rows2k);
+        let mut window = WindowRenderer::new(shared, list.config());
+        let target = RetainedTarget::new(shared, quads::TARGET.0, quads::TARGET.1);
+        window.apply(&list.full());
+        window.render_full(&target);
+        while !window.poll_completion() {
+            std::thread::yield_now();
+        }
+        let drawable = drawable_texture(
+            shared,
+            quads::TARGET,
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+        );
+        Self {
+            shared: Arc::clone(shared),
+            window,
+            target,
+            drawable,
+            last: None,
+        }
+    }
+
+    /// One frame: the encoder, the composite, `finish` and the submit.
+    pub fn frame(&mut self) {
+        let mut encoder = {
+            let _wgpu = Region::Wgpu.enter();
+            self.shared
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("composite only"),
+                })
+        };
+        self.window
+            .composite(&mut encoder, &self.target, &self.drawable);
+        let _wgpu = Region::Wgpu.enter();
+        let commands = encoder.finish();
+        self.last = Some(self.shared.submit(commands));
+    }
+
+    /// Blocks until the last frame is done ([`DeviceShared::wait`], up to
+    /// 10 s), so the next frame starts on an idle queue, as the timing
+    /// check's scene workloads start theirs. The polls, and what wgpu frees
+    /// in them, count in the wgpu region, as a window's completion check
+    /// counts its own (kui-render's `gpu::poll`).
+    ///
+    /// # Panics
+    ///
+    /// When the frame is not done in 10 s, or the device is lost.
+    pub fn wait(&mut self) {
+        let _wgpu = Region::Wgpu.enter();
+        if let Some(index) = self.last.take() {
+            self.shared
+                .wait(&index, Duration::from_secs(10))
+                .unwrap_or_else(|error| panic!("a composite frame did not complete: {error}"));
+        }
     }
 }
