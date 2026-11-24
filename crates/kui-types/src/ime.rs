@@ -159,6 +159,28 @@ impl TextEntry {
     }
 }
 
+/// The range a text input replaces, as the host's text system gave it.
+///
+/// It carries the `foreign` of the snapshot the host last answered a range
+/// from ([`ImeSnapshot::foreign`]). The field honours the range only when
+/// that is still its `foreign`: a change the host did not see since moved
+/// the text the range points into. Else the input goes where one with no
+/// range goes, the marked text or the selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ImeReplace {
+    /// The range, in UTF-16 units, unclamped.
+    pub range: Utf16Range,
+    /// The `foreign` the range was read against.
+    pub foreign: u32,
+}
+
+impl ImeReplace {
+    /// The range, when it was read against `foreign`.
+    pub fn honoured(self, foreign: u32) -> Option<Utf16Range> {
+        (self.foreign == foreign).then_some(self.range)
+    }
+}
+
 /// A text input as a prediction applies it ([`ImePrediction::apply`]):
 /// its text's length, not its text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -228,9 +228,15 @@ impl Body for TextWindow {
                 ));
             }
             Event::Text(input) => match input {
-                TextEvent::Insert(text) => self.log(format_args!("text Insert {text:?}")),
-                TextEvent::Mark { text, selected } => self.log(format_args!(
-                    "text Mark {text:?} selected {}..{}",
+                TextEvent::Insert { text, replace } => {
+                    self.log(format_args!("text Insert {text:?} replace {replace:?}"));
+                }
+                TextEvent::Mark {
+                    text,
+                    selected,
+                    replace,
+                } => self.log(format_args!(
+                    "text Mark {text:?} selected {}..{} replace {replace:?}",
                     selected.start, selected.end
                 )),
                 TextEvent::Unmark => self.log(format_args!("text Unmark")),

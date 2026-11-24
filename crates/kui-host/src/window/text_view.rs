@@ -145,7 +145,7 @@ use kui_types::{EditDirection, EditUnit, Point, Rect, TextCommand, TextEntry, Ut
 use crate::app::host_calls::ImeMode;
 use crate::app::ime_overlay::ImeOverlay;
 use crate::app::ime_slot::ImeSlot;
-use crate::input::{KeyNote, KeyNotes, KeyText, Modifiers, TextFrom, TextInputEvent};
+use crate::input::{ImeReplace, KeyNote, KeyNotes, KeyText, Modifiers, TextFrom, TextInputEvent};
 
 /// An installed text view, held by the app that owns its window.
 pub type TextViewRef = Retained<TextView>;
@@ -573,6 +573,7 @@ define_class!(
                         TextInputEvent::Mark {
                             text: KeyText::default(),
                             selected: Utf16Range::new(0, 0),
+                            replace: None,
                         },
                         TextFrom {
                             key: None,
@@ -677,10 +678,11 @@ define_class!(
 
     unsafe impl NSTextInputClient for TextView {
         #[unsafe(method(insertText:replacementRange:))]
-        fn insert_text(&self, string: &AnyObject, _replacement: NSRange) {
+        fn insert_text(&self, string: &AnyObject, replacement: NSRange) {
             let (text, _) = string_of(string);
             let continues = self.ivars().marked.replace(0) > 0;
-            self.text_callback(TextInputEvent::Insert(text), continues);
+            let replace = self.replace(replacement);
+            self.text_callback(TextInputEvent::Insert { text, replace }, continues);
         }
 
         #[unsafe(method(doCommandBySelector:))]
@@ -702,13 +704,15 @@ define_class!(
         }
 
         #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
-        fn set_marked_text(&self, string: &AnyObject, selected: NSRange, _replacement: NSRange) {
+        fn set_marked_text(&self, string: &AnyObject, selected: NSRange, replacement: NSRange) {
             let (text, len) = string_of(string);
             let continues = self.ivars().marked.replace(len) > 0;
+            let replace = self.replace(replacement);
             self.text_callback(
                 TextInputEvent::Mark {
                     text,
                     selected: utf16_range(selected),
+                    replace,
                 },
                 continues,
             );
@@ -1074,6 +1078,15 @@ impl TextView {
             context.activate();
         }
         true
+    }
+
+    /// AppKit's replacement range, unless it is none (`NSNotFound`), with
+    /// the `foreign` the view's last range answer came from.
+    fn replace(&self, replacement: NSRange) -> Option<ImeReplace> {
+        (replacement.location != not_found()).then(|| ImeReplace {
+            range: utf16_range(replacement),
+            foreign: self.ivars().overlay.borrow().answered(),
+        })
     }
 
     /// The text in `range` that the snapshot's window holds, with the

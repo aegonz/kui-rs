@@ -944,6 +944,7 @@ fn with_no_focus_a_programs_move_follows_the_last_key_or_click() {
     w.send(&[text(TextInput::Mark {
         text: composed,
         selected: Utf16Range::new(1, 1),
+        replace: None,
     })]);
     assert_eq!(
         moved(&mut w),
@@ -989,10 +990,12 @@ fn text_input_goes_to_a_focused_text_node_only() {
         text(TextInput::Insert {
             text: insert,
             typed: None,
+            replace: None,
         }),
         text(TextInput::Mark {
             text: marked,
             selected,
+            replace: None,
         }),
         text(TextInput::Unmark),
         text(TextInput::Command(TextCommand::SelectAll)),
@@ -1000,8 +1003,10 @@ fn text_input_goes_to_a_focused_text_node_only() {
     assert_eq!(
         log,
         [
-            "field text Insert(\"é\") @110 120".to_owned(),
-            format!("field text Mark {{ text: \"かな\", selected: {selected:?} }} @110 120"),
+            "field text Insert { text: \"é\", replace: None } @110 120".to_owned(),
+            format!(
+                "field text Mark {{ text: \"かな\", selected: {selected:?}, replace: None }} @110 120"
+            ),
             "field text Unmark @110 120".to_owned(),
             "field text Command(SelectAll) @110 120".to_owned(),
         ]
@@ -1057,6 +1062,7 @@ fn text_input_without_a_text_focus_is_dropped_and_counted() {
         w.send(&[text(TextInput::Insert {
             text: insert,
             typed: None,
+            replace: None,
         })])
         .is_empty()
     );

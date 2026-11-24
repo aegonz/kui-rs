@@ -29,12 +29,21 @@
 //! handler or a lease editing it) raises the barrier before the text
 //! input's fate. The core predicts each answer from the last one and the
 //! host's inputs delivered since, applied as sent, on the length, the
-//! selection, the marked range and the edit count
-//! ([`ImeSnapshotLocal::revision`]: each insert and mark counts one). An
+//! selection, the marked range and the edit count ([`ImePrediction`];
+//! [`ImeSnapshotLocal::revision`]: each insert and mark counts one). An
 //! answer that differs raises `foreign`: a command, a click, a program's
 //! text (one of the same length too), an input the field rejected or
 //! changed. One that lost the mark the prediction kept is an
 //! unmark the UI side made. An owner change raises `foreign` too.
+//!
+//! **Replacement ranges.** An insert or a mark may name the range it
+//! replaces, read by the host against a `foreign`
+//! ([`ImeReplace`](crate::input::ImeReplace)). The
+//! owner's answer is settled first (asked when an ask is owed), and the
+//! range goes to the owner only when that `foreign` is still the core's:
+//! else a change the host did not see moved the text under it, and the
+//! input goes where one with no range goes. The host's own inputs in
+//! flight raise nothing, so back-to-back ones keep their ranges.
 //!
 //! **Cost.** A text input costs one compare against the barrier and a
 //! prediction step; an ask, one query and one compare; a frame, one
@@ -46,7 +55,7 @@
 use std::any::Any;
 use std::time::Instant;
 
-use kui_types::{ImeEdit, ImePrediction, ImeSnapshot, ImeSnapshotLocal, Point, Size};
+use kui_types::{ImeEdit, ImePrediction, ImeSnapshot, ImeSnapshotLocal, Point, Size, Utf16Range};
 
 use super::super::measure::rect_size;
 use super::{Hop, Phases, has};
@@ -104,20 +113,18 @@ impl ImeState {
     }
 }
 
-/// `input` as the prediction applies it, applied as sent: none for a
-/// command, which changes what the core cannot predict (its answer
-/// differs, and raises `foreign`, when it changed anything).
-fn edit_of(input: TextInput, text: &str) -> Option<ImeEdit> {
+/// `input` as the prediction applies it, with the replacement range the
+/// owner honours (`replace`): none for a command, which changes what the
+/// core cannot predict (its answer differs, and raises `foreign`, when it
+/// changed anything).
+fn edit_of(input: TextInput, text: &str, replace: Option<Utf16Range>) -> Option<ImeEdit> {
     let units = u32::try_from(text.encode_utf16().count()).unwrap_or(u32::MAX);
     match input {
-        TextInput::Insert { .. } => Some(ImeEdit::Insert {
-            units,
-            replace: None,
-        }),
+        TextInput::Insert { .. } => Some(ImeEdit::Insert { units, replace }),
         TextInput::Mark { selected, .. } => Some(ImeEdit::Mark {
             units,
             selected,
-            replace: None,
+            replace,
         }),
         TextInput::Unmark => Some(ImeEdit::Unmark),
         TextInput::Command(_) => None,
@@ -234,11 +241,19 @@ impl Phases {
         // composition, and its unmark raises the barrier before this
         // input's fate. In a composition the last input reached it, so
         // this is the ask that input owed.
+        // An input with a replacement range settles the owner's answer
+        // first too: the range counts only against the `foreign` that
+        // counts every change made before it.
         self.follow_owner();
-        if self.input.ime.marked() {
+        let replace = match input {
+            TextInput::Insert { replace, .. } | TextInput::Mark { replace, .. } => replace,
+            TextInput::Unmark | TextInput::Command(_) => None,
+        };
+        if self.input.ime.marked() || (replace.is_some() && self.input.ime.ask) {
             self.ask_text();
         }
         let ime = &mut self.input.ime;
+        let replace = replace.and_then(|replace| replace.honoured(ime.foreign));
         debug_assert!(
             entry.seq > ime.seq,
             "text inputs come in the host's order: {entry:?} after {}",
@@ -251,12 +266,18 @@ impl Phases {
             return;
         }
         if let Some(owner) = self.input.ime_owner {
-            if let (Some(expect), Some(edit)) = (&mut self.input.ime.expect, edit_of(input, text)) {
+            if let (Some(expect), Some(edit)) =
+                (&mut self.input.ime.expect, edit_of(input, text, replace))
+            {
                 expect.apply(edit);
             }
             let event = match input {
-                TextInput::Insert { .. } => TextEvent::Insert(text),
-                TextInput::Mark { selected, .. } => TextEvent::Mark { text, selected },
+                TextInput::Insert { .. } => TextEvent::Insert { text, replace },
+                TextInput::Mark { selected, .. } => TextEvent::Mark {
+                    text,
+                    selected,
+                    replace,
+                },
                 TextInput::Unmark => TextEvent::Unmark,
                 TextInput::Command(command) => TextEvent::Command(command),
             };

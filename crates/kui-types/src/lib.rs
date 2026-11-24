@@ -24,7 +24,7 @@ mod text_edit;
 pub use color::{Color, linear_to_srgb_u8, srgb_to_linear};
 pub use frame_path::{FramePath, FramePathScope};
 pub use geometry::{Align, Align2, CornerRadii, EdgeInsets, Point, Rect, Size};
-pub use ime::{ImeEdit, ImePrediction, ImeSnapshot, ImeSnapshotLocal, TextEntry};
+pub use ime::{ImeEdit, ImePrediction, ImeReplace, ImeSnapshot, ImeSnapshotLocal, TextEntry};
 pub use srgb8::srgb8_to_linear;
 pub use subpixel::{SUBPIXEL_BINS, subpixel_split};
 pub use text_edit::{EditDirection, EditUnit, MarkedClause, TextCommand, Utf16Range};

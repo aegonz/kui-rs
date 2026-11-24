@@ -134,7 +134,11 @@ fn text_input_keeps_its_text_and_is_a_barrier() {
     pending.push(mv(1.0));
     let text = pending.text("é");
     pending.push(Input::Text {
-        input: TextInput::Insert { text, typed: None },
+        input: TextInput::Insert {
+            text,
+            typed: None,
+            replace: None,
+        },
         entry: TextEntry::fresh(1),
         stamp: stamp(),
     });
@@ -142,7 +146,11 @@ fn text_input_keeps_its_text_and_is_a_barrier() {
     let text = pending.text("かな");
     let selected = Utf16Range::new(1, 2);
     pending.push(Input::Text {
-        input: TextInput::Mark { text, selected },
+        input: TextInput::Mark {
+            text,
+            selected,
+            replace: None,
+        },
         entry: TextEntry::fresh(2),
         stamp: stamp(),
     });
