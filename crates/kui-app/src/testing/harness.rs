@@ -1,5 +1,6 @@
 //! [`Harness`]: a kui-core window stepped one refresh at a time.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kui_core::cells::{Latest, LatestTx, Shared, SharedTx, Words};
@@ -102,7 +103,7 @@ pub struct Harness {
     driver: HeadlessLoop<CoreWindow>,
     env: Env,
     /// The device's raster worker, once started ([`Self::start_glyphs`]):
-    /// stopped after the window drops.
+    /// stopped and joined after the window drops.
     glyphs: Option<GlyphWorker>,
     #[cfg(feature = "metrics")]
     timings: std::sync::Arc<kui_host::metrics::window_timings::WindowTimings>,
@@ -153,7 +154,7 @@ impl Harness {
         let driver = HeadlessLoop::with_core(env.period, |wake| {
             let mut drawing = drawing;
             if let Some(drawing) = &mut drawing {
-                glyphs::wire(drawing, wake, env.viewport.scale);
+                glyphs::wire(drawing, wake);
             }
             let mut core = CoreWindow::new(env.viewport, wake, config, root, drawing);
             if let Some(tap) = tap {
@@ -181,15 +182,22 @@ impl Harness {
         harness
     }
 
-    /// Start the device's raster worker over `fonts`, as a window with
-    /// text does as it opens: glyph rasters its slots wait for land from
-    /// then on, each wait past a frame with a Paint wake. Until then the
-    /// window waits for no raster and its slots stay pending, so a test
-    /// sees a frame before the landing and one after. False when another
-    /// holds the device's worker (the device is the process's).
-    pub fn start_glyphs(&mut self, fonts: &FontLibrary) -> bool {
+    /// Start the device's raster worker over `fonts` and queue the window
+    /// engine's prewarm keys behind every first use, as a window with text
+    /// does as it opens: glyph rasters its slots wait for land from then
+    /// on, each wait past a frame with a Paint wake. Until then the window
+    /// waits for no raster and its slots stay pending, so a test sees a
+    /// frame before the landing and one after. False when another holds
+    /// the device's worker (the device is the process's; a harness's
+    /// worker is stopped and joined as the harness drops).
+    pub fn start_glyphs(&mut self, fonts: &Arc<FontLibrary>) -> bool {
         if self.glyphs.is_none() {
-            self.glyphs = GlyphWorker::start(&super::device(), fonts);
+            let device = super::device();
+            self.glyphs = GlyphWorker::start(&device, fonts);
+            if self.glyphs.is_some() {
+                let scale = self.env.viewport.scale;
+                glyphs::prewarm(&device, self.core_mut().phases_mut(), scale);
+            }
         }
         self.glyphs.is_some()
     }

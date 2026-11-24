@@ -41,8 +41,8 @@ winit.workspace = true
 tracing.workspace = true
 # The floors' allocation counts (`testing`).
 kui-counters = { workspace = true, optional = true }
-# The raster worker's source over the window's fonts (`glyphs`), and the
-# bundled face (`testing`).
+# The raster worker's source over the window's fonts (the `glyphs`
+# module), and the bundled face (`testing`).
 kui-text.workspace = true
 # The oracle's drawing side compares records as bytes (`testing`).
 bytemuck = { workspace = true, optional = true }

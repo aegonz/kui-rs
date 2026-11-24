@@ -100,9 +100,14 @@ pub struct Drawing {
 }
 
 impl Drawing {
-    /// A renderer with `config`'s capacities and a target of `viewport`'s
-    /// size, on `shared`'s device.
+    /// A renderer with `config`'s capacities at `viewport`'s scale (its
+    /// `scale` is not read) and a target of `viewport`'s size, on
+    /// `shared`'s device.
     pub fn new(shared: &Arc<DeviceShared>, config: WindowConfig, viewport: Viewport) -> Self {
+        let config = WindowConfig {
+            scale: viewport.scale,
+            ..config
+        };
         Self {
             shared: Arc::clone(shared),
             renderer: WindowRenderer::new(shared, config),

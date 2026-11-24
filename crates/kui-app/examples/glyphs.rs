@@ -9,7 +9,8 @@
 //! Props (`PropsCx::delta`): Paint has no glyph verb yet. The records are
 //! drawn with the root's origin row, which scales points to device pixels.
 //! The raster worker rasters the keys. The text is shaped and rastered at
-//! the first viewport's scale: at another, the origin row scales it.
+//! the first viewport's scale: at another, the origin row scales it. Each
+//! Props run allocates its records: fine for a look, not a pattern to copy.
 
 use std::sync::Arc;
 use std::time::Duration;
