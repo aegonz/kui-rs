@@ -1170,9 +1170,10 @@ impl ApplicationHandler<Done> for App {
         let Some(open) = self.windows.iter_mut().find(|open| open.window.id() == id) else {
             return;
         };
-        // A full channel only refuses a discrete event behind a full queue
-        // of them: none in this demo, which sends moves, sizes and
-        // occlusion.
+        // A full channel refuses a discrete event only behind a full queue
+        // with no pointer move in it, and sizes coalesce to one: this
+        // demo's only discrete events are occlusion changes, too few to
+        // fill it.
         let event = match event {
             WindowEvent::CursorMoved { position, .. } => {
                 Some(HostEvent::Input(InputEvent::MouseMoved {

@@ -130,6 +130,17 @@ enum QueueCoalesceKey {
     FrameInterval,
 }
 
+impl QueueCoalesceKey {
+    /// Whether a full queue may drop a queued event of this kind to admit
+    /// a discrete one. Only a pointer move, which the next one supersedes:
+    /// a dropped size, frame interval or redraw request has no later one
+    /// to bring it back, so the discrete event is refused instead (kui-app's
+    /// runner keeps a refused event until the channel has room).
+    fn yields_to_discrete(self) -> bool {
+        matches!(self, Self::PointerMove)
+    }
+}
+
 /// Wakes a receiver that polls with `try_recv` instead of awaiting: the
 /// window channel's UI thread. Called after every admitted send and when
 /// the last sender drops.
@@ -203,9 +214,11 @@ impl<T> Drop for BoundedEventSender<T> {
 impl<T> BoundedEventSender<T> {
     /// Try to enqueue an event without blocking the caller.
     ///
-    /// If the queue is full, the sender first evicts an older replaceable event
-    /// when that preserves discrete input ordering. If no safe eviction exists,
-    /// the event is returned as [`TrySendError::Full`].
+    /// If the queue is full, an event that coalesces replaces the oldest
+    /// queued event of its kind, and a discrete event replaces the oldest
+    /// queued pointer move; no other queued event is dropped, so discrete
+    /// events keep their order. If neither applies, the event is returned
+    /// as [`TrySendError::Full`].
     pub fn send(&self, event: T) -> Result<(), TrySendError<T>> {
         if !self.inner.receiver_alive.load(Ordering::Acquire) {
             return Err(TrySendError::Closed(event));
@@ -375,9 +388,9 @@ fn eviction_index<T>(
     }
 
     if key.is_none() {
-        return queue
-            .iter()
-            .position(|queued| coalesce_key(queued).is_some());
+        return queue.iter().position(|queued| {
+            coalesce_key(queued).is_some_and(QueueCoalesceKey::yields_to_discrete)
+        });
     }
 
     None
@@ -754,6 +767,43 @@ mod tests {
                 },
                 ..
             })
+        ));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    /// A discrete event never takes the place of a queued size, frame
+    /// interval or redraw request: none has a later one to bring it back.
+    #[test]
+    fn bounded_window_channel_rejects_discrete_input_rather_than_drop_a_size_interval_or_redraw() {
+        let (tx, mut rx) = bounded_event_channel(3, window_event_coalesce_key);
+        tx.send(WindowEvent::Resized {
+            geometry: WindowGeometry::from_logical_pixels(800, 600, 2.0),
+        })
+        .expect("a size should queue");
+        tx.send(WindowEvent::FrameIntervalChanged {
+            interval: std::time::Duration::from_micros(8_333),
+        })
+        .expect("a frame interval should queue");
+        tx.send(WindowEvent::RedrawRequested)
+            .expect("a redraw request should queue");
+
+        assert!(matches!(
+            tx.send(key_press('a')),
+            Err(TrySendError::Full(WindowEvent::Input(
+                InputEvent::Keyboard { .. }
+            )))
+        ));
+        assert!(matches!(
+            rx.try_recv().expect("the size should remain"),
+            WindowEvent::Resized { .. }
+        ));
+        assert!(matches!(
+            rx.try_recv().expect("the frame interval should remain"),
+            WindowEvent::FrameIntervalChanged { .. }
+        ));
+        assert!(matches!(
+            rx.try_recv().expect("the redraw request should remain"),
+            WindowEvent::RedrawRequested
         ));
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
     }
