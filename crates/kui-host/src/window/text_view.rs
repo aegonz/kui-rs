@@ -20,14 +20,15 @@
 //! sends them to the first responder), the wheel, magnify, smart magnify,
 //! rotate and pressure. Entered, exited and the cursor rect go to winit's
 //! view directly, as the owner of its tracking area and cursor rect.
-//! While text is marked, a mouse down goes to the input context first: a
-//! press it takes (a click on a clause) is consumed with its drags and its
+//! While text is marked, a mouse down goes to the input context first,
+//! after the owed host calls (the focus may have left the text): a press
+//! it takes (a click on a clause) is consumed with its drags and its
 //! release.
 //!
-//! **First responder.** The view takes it at install, so a click never
-//! moves it. winit still gives it to its own view (its initial first
-//! responder, and after every style-mask change, a full-screen exit by the
-//! green button among them), and a style-mask change can leave it with the
+//! **First responder.** The view takes it at install, and is made the
+//! window's initial first responder in place of winit's view, so a click
+//! never moves it. winit still gives it to its own view (after every
+//! style-mask change, a full-screen exit by the green button among them), and a style-mask change can leave it with the
 //! window. The view takes it back on the next main-loop turn in the
 //! default run-loop mode (so after a live resize or a full-screen animation
 //! ends), never inside the change, whenever it finds winit's view or the
@@ -76,10 +77,13 @@
 //! `flagsChanged:` always goes to winit.
 //!
 //! **Cmd-period** (`cancelOperation:`, which AppKit sends to the first
-//! responder) cancels a composition: the view discards the marked text,
-//! sends an empty composition (discarding calls nothing back), and drops
-//! the key's key-up. With no composition it goes to winit, which reports
-//! the key.
+//! responder) is routed after the owed host calls. It cancels a
+//! composition: the view discards the marked text, sends an empty
+//! composition (discarding calls nothing back), and drops the key's
+//! key-up. With no composition it goes to winit, which reports the key,
+//! unless it is a repeat of a press the composition took. Sent with no
+//! key-down current (by a menu item or an accessibility action), it does
+//! nothing: winit's own handler reads a key code.
 //!
 //! **The input context** is the view's one `NSTextInputContext`, answered
 //! from `inputContext` only while the mode is `Text`, so the Character
@@ -113,12 +117,12 @@
 
 use std::cell::{Cell, OnceCell};
 
-use objc2_06::rc::{Retained, Weak};
+use objc2_06::rc::{Retained, Weak, autoreleasepool};
 use objc2_06::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2_06::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit_03::{
     NSAutoresizingMaskOptions, NSEvent, NSEventType, NSResponder, NSTextInputClient,
-    NSTextInputContext, NSView,
+    NSTextInputContext, NSView, NSWindow,
 };
 use objc2_foundation_03::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSNotFound, NSPoint, NSRange, NSRect,
@@ -280,8 +284,8 @@ impl KeySet {
         }
     }
 
-    /// Whether a key-down of `code` with the text system off is dropped: a
-    /// repeat of a press the text system used.
+    /// Whether a key-down of `code` the text system does not take is
+    /// dropped: a repeat of a press the text system used.
     pub const fn drops(&self, code: u16, repeat: bool) -> bool {
         repeat && self.contains(code)
     }
@@ -453,20 +457,22 @@ define_class!(
         fn view_did_move_to_window(&self) {
             // SAFETY: NSView's method, with its signature.
             let () = unsafe { msg_send![super(self), viewDidMoveToWindow] };
-            self.reclaim_later();
+            if self.window().is_some() {
+                self.reclaim_later();
+            }
         }
 
         #[unsafe(method(kuiTakeFirstResponder:))]
         fn take_first_responder(&self, _sender: Option<&AnyObject>) {
             self.ivars().reclaiming.set(false);
-            self.reclaim();
+            if self.reclaim() {
+                tracing::debug!("the text view takes first responder back");
+            }
         }
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
-            if let Some(host) = self.ivars().host.get() {
-                host.make_calls(self);
-            }
+            self.make_calls();
             let code = event.keyCode();
             let repeat = event.isARepeat();
             let Some(context) = self.text_context().cloned() else {
@@ -505,6 +511,14 @@ define_class!(
 
         #[unsafe(method(cancelOperation:))]
         fn cancel_operation(&self, sender: Option<&AnyObject>) {
+            self.make_calls();
+            // A menu item, a button or an accessibility action can send it
+            // too, with no key event current: only a key-down has a key
+            // code, and winit's own `cancelOperation:` reads one.
+            let mtm = MainThreadMarker::from(self);
+            let key = objc2_app_kit_03::NSApplication::sharedApplication(mtm)
+                .currentEvent()
+                .filter(|event| event.r#type() == NSEventType::KeyDown);
             match self.text_context() {
                 Some(context) if self.ivars().marked.get() > 0 => {
                     context.discardMarkedText();
@@ -516,18 +530,21 @@ define_class!(
                         },
                         false,
                     );
-                    let mtm = MainThreadMarker::from(self);
-                    let app = objc2_app_kit_03::NSApplication::sharedApplication(mtm);
-                    // A menu item or a button can send it too, with a
-                    // mouse event current, which has no key code.
-                    if let Some(event) = app
-                        .currentEvent()
-                        .filter(|event| event.r#type() == NSEventType::KeyDown)
-                    {
-                        self.stop(event.keyCode(), event.isARepeat());
+                    if let Some(key) = key {
+                        self.stop(key.keyCode(), key.isARepeat());
                     }
                 }
-                _ => forward!(self, cancelOperation: sender),
+                _ => {
+                    let Some(key) = key else {
+                        return;
+                    };
+                    let mut stopped = self.ivars().stopped.get();
+                    if !stopped.drops(key.keyCode(), key.isARepeat()) {
+                        stopped.remove(key.keyCode());
+                        self.ivars().stopped.set(stopped);
+                        forward!(self, cancelOperation: sender);
+                    }
+                }
             }
         }
 
@@ -743,6 +760,11 @@ impl TextView {
         let _ = this.ivars().context.set(context);
         let _ = this.ivars().host.set(host);
         winit.addSubview(&this);
+        if let Some(window) = this.window() {
+            // winit set its own view, which would take first responder
+            // from this one when the window first shows.
+            window.setInitialFirstResponder(Some(&this));
+        }
         this.reclaim();
         Some(this)
     }
@@ -762,15 +784,12 @@ impl TextView {
             }
             context.deactivate();
         } else if was == ImeMode::Disabled
-            && self.window().is_some_and(|window| window.isKeyWindow())
+            && self.window().is_some_and(|window| {
+                window.isKeyWindow() && first_responder(&window) == Some(address((**self).as_ref()))
+            })
         {
             context.activate();
         }
-    }
-
-    /// The mode the host last set.
-    pub fn mode(&self) -> ImeMode {
-        self.ivars().mode.get()
     }
 
     /// The window became key, or resigned key: a key or a press held
@@ -779,7 +798,9 @@ impl TextView {
     /// that its Metal layer is still on top.
     pub fn focus_changed(&self, focused: bool) {
         if focused {
-            self.reclaim();
+            if self.reclaim() {
+                tracing::debug!("the text view takes first responder back");
+            }
             if !self.layers_in_order() {
                 tracing::warn!("the window's Metal layer is not its view's top layer");
             }
@@ -850,6 +871,9 @@ impl TextView {
         if self.ivars().marked.get() == 0 {
             return false;
         }
+        // The focus may have left the text since the last key: a mode gone
+        // `Disabled` discards the marked text.
+        self.make_calls();
         let Some(context) = self.text_context().cloned() else {
             return false;
         };
@@ -910,21 +934,33 @@ impl TextView {
         };
     }
 
-    /// Take first responder now if winit's view or the window holds it.
-    fn reclaim(&self) {
+    /// Take first responder now if winit's view or the window holds it,
+    /// and activate the input context in a key window while the mode is
+    /// not `Disabled`; whether it took it.
+    fn reclaim(&self) -> bool {
         let Some(window) = self.window() else {
-            return;
+            return false;
         };
-        let address = |object: &AnyObject| std::ptr::from_ref(object);
-        let holder = window.firstResponder();
-        let holder = holder.as_deref().map(|holder| address(holder.as_ref()));
+        let holder = first_responder(&window);
         let winit = self.ivars().winit.load();
         let winit = winit.as_deref().map(|view| address(view.as_ref()));
         let lost = holder
             .is_none_or(|holder| Some(holder) == winit || holder == address((*window).as_ref()));
-        if lost {
-            tracing::debug!("the text view takes first responder back");
-            window.makeFirstResponder(Some(self.as_ref()));
+        if !lost || !window.makeFirstResponder(Some(self.as_ref())) {
+            return false;
+        }
+        if let Some(context) = self.text_context()
+            && window.isKeyWindow()
+        {
+            context.activate();
+        }
+        true
+    }
+
+    /// The owed host calls, the mode among them ([`TextHost::make_calls`]).
+    fn make_calls(&self) {
+        if let Some(host) = self.ivars().host.get() {
+            host.make_calls(self);
         }
     }
 }
@@ -952,21 +988,43 @@ const fn not_found() -> NSUInteger {
 /// location then lies past any text, and the buffer clamps it).
 fn utf16_range(range: NSRange) -> Utf16Range {
     let start = u32::try_from(range.location).unwrap_or(u32::MAX);
-    let end = u32::try_from(range.end()).unwrap_or(u32::MAX);
+    // Not `NSRange::end`, which panics past `usize::MAX`: in a callback
+    // from AppKit that would abort.
+    let end = u32::try_from(range.location.saturating_add(range.length)).unwrap_or(u32::MAX);
     Utf16Range::new(start, end.max(start))
 }
 
 /// The text AppKit gave, an NSString or an NSAttributedString, and its
-/// length in UTF-16 units.
+/// length in UTF-16 units. Copied straight from the string's UTF-8: no
+/// allocation up to 23 bytes, one past them.
 fn string_of(string: &AnyObject) -> (KeyText, usize) {
+    let copy = |string: &NSString| {
+        let text = autoreleasepool(|pool| {
+            // SAFETY: the str is copied before the pool ends.
+            KeyText::new(unsafe { string.to_str(pool) })
+        });
+        (text, string.length())
+    };
     if let Some(attributed) = string.downcast_ref::<NSAttributedString>() {
-        let string = attributed.string();
-        (KeyText::new(string.to_string()), string.length())
+        copy(&attributed.string())
     } else if let Some(string) = string.downcast_ref::<NSString>() {
-        (KeyText::new(string.to_string()), string.length())
+        copy(string)
     } else {
         (KeyText::default(), 0)
     }
+}
+
+/// An object's address, to compare responders by identity.
+fn address(object: &AnyObject) -> *const AnyObject {
+    std::ptr::from_ref(object)
+}
+
+/// The address of `window`'s first responder, if any.
+fn first_responder(window: &NSWindow) -> Option<*const AnyObject> {
+    window
+        .firstResponder()
+        .as_deref()
+        .map(|holder| address(holder.as_ref()))
 }
 
 #[cfg(test)]
@@ -1187,8 +1245,34 @@ mod tests {
         assert!(!set.contains(200), "past the codes");
     }
 
-    /// AppKit's ranges as UTF-16 ranges: NSNotFound saturates, and an end
-    /// is never before its start.
+    /// AppKit's strings as text with their UTF-16 lengths: a plain and an
+    /// attributed string, short (inline, with no allocation) and long, and
+    /// anything else as no text.
+    #[test]
+    fn appkit_strings_become_text() {
+        use objc2_foundation_03::NSObject;
+        let short = NSString::from_str("añb");
+        let long = NSString::from_str("a composition longer than 23 bytes, é");
+        let attributed = NSAttributedString::from_nsstring(&long);
+        // A debug build's first autorelease pool on a thread grows objc2's
+        // list of pools once.
+        let _ = string_of(short.as_ref());
+        let before = crate::alloc_counter::thread_snapshot();
+        let (text, len) = string_of(short.as_ref());
+        let delta = crate::alloc_counter::thread_snapshot().delta_since(before);
+        assert_eq!((text.as_str(), len), ("añb", 3));
+        assert!(delta.is_zero(), "a short text allocated: {delta:?}");
+        assert!(!text.is_heap_allocated());
+        let (text, len) = string_of(attributed.as_ref());
+        assert_eq!(text.as_str(), "a composition longer than 23 bytes, é");
+        assert_eq!(len, 37);
+        let other = NSObject::new();
+        assert_eq!(string_of(other.as_ref()), (KeyText::default(), 0));
+    }
+
+    /// AppKit's ranges as UTF-16 ranges: NSNotFound saturates, a range
+    /// past `usize::MAX` saturates rather than panics, and an end is never
+    /// before its start.
     #[test]
     fn appkit_ranges_become_utf16_ranges() {
         assert_eq!(utf16_range(NSRange::new(1, 2)), Utf16Range::new(1, 3));
@@ -1196,6 +1280,16 @@ mod tests {
             utf16_range(NSRange::new(not_found(), 0)),
             Utf16Range::new(u32::MAX, u32::MAX)
         );
+        for overflowing in [
+            NSRange::new(usize::MAX, 1),
+            NSRange::new(not_found(), usize::MAX),
+        ] {
+            assert_eq!(
+                utf16_range(overflowing),
+                Utf16Range::new(u32::MAX, u32::MAX),
+                "{overflowing:?} saturates"
+            );
+        }
         assert_eq!(button_bit(0), 1);
         assert_eq!(button_bit(31), 1 << 31);
         assert_eq!(button_bit(32), 0);

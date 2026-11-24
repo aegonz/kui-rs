@@ -1316,6 +1316,13 @@ fn text_input_and_the_ime_mode_go_through_the_window() {
         (2, Some(ImeMode::Disabled)),
         "the flag cleared on the focus"
     );
+    core.core.lease().set_flags(root, text_flags).unwrap();
+    core.build();
+    assert_eq!(
+        (sink.wakes(), calls.take().ime),
+        (3, Some(ImeMode::Text)),
+        "a flag set with no input, at the build's hover re-test"
+    );
 }
 
 /// A frame of inserted text to the focused board allocates nothing: the

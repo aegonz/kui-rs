@@ -382,8 +382,13 @@ impl From<winit::keyboard::ModifiersState> for Modifiers {
 /// reconstructing text from key presses. The `text` field handles:
 ///
 /// - Dead key composition (e.g., ´ + e = é)
-/// - IME input for CJK languages
 /// - Platform-specific text transformations
+///
+/// While the focus takes text (on macOS), input methods' compositions,
+/// their committed text and the editing commands keys stand for come as
+/// [`InputEvent::Text`](super::InputEvent::Text) instead, and a key the
+/// text system turned into commands carries no text and its first
+/// command.
 ///
 /// # Example
 ///
@@ -421,9 +426,11 @@ pub enum KeyboardEvent {
     /// # Fields
     ///
     /// - `key`: The logical key that was pressed
+    /// - `physical_key`: Where the key is on the keyboard
     /// - `modifiers`: Modifier keys held at time of press
     /// - `repeat`: Whether this is a repeat event from holding the key
     /// - `text`: The text produced by this key press (if any)
+    /// - `command`: The editing command the host's text system made of it
     Pressed {
         /// The logical key that was pressed.
         key: Key,

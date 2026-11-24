@@ -69,7 +69,7 @@ use kui_core::phase::{Body, Config};
 use kui_frame::link_thread::LinkThread;
 use kui_host::app::event_clock::{EventClock, OsInputKind};
 use kui_host::app::host_calls::{
-    HostCallCell, HostCallSink, HostCallTarget, WindowCalls, make_owed_host_calls,
+    HostCallCell, HostCallSink, HostCallTarget, ImeMode, WindowCalls, make_owed_host_calls,
 };
 use kui_host::app::translate::InputTranslator;
 use kui_host::app::ui_thread::{UI_THREAD_EXIT_TIMEOUT, UiThread, UiThreadExit, UiThreadHandle};
@@ -809,6 +809,11 @@ impl App {
     /// detach it, let the window go ([`end`]), and exit.
     fn close(&mut self, event_loop: &ActiveEventLoop, wait: Duration) {
         if let Some(open) = self.open.take() {
+            if let Some(text) = &open.text {
+                // The input context goes inactive before its view can go:
+                // it does not keep its view alive.
+                text.set_mode(ImeMode::Disabled);
+            }
             let Open { window, thread, .. } = open;
             let exit = end(thread, window, wait, |window: &Window| {
                 window.set_visible(false);
