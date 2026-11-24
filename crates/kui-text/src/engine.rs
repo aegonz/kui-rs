@@ -158,11 +158,12 @@ struct CacheEntry {
 ///
 /// The table is made with room for four keys per entry, about 330 KB at
 /// 10,000 entries. An eviction in a crowded table leaves a tombstone, and
-/// once tombstones use up the table's room an insert rehashes it, about
-/// 140 µs at 10,000 entries: a frame hitch on a miss. On a model of this
-/// table under steady misses, a table made with room for the capacity
-/// grew once (164 KB) and then rehashed every 220,000 misses or so; with
-/// room for four times the capacity it rehashed once in 5,000,000.
+/// once tombstones use up the table's room an insert rehashes it, 70 to
+/// 130 µs at 10,000 entries: a frame hitch on a miss. Under steady
+/// misses (`a_full_cache_rehashes_rarely`), a table made with room for
+/// the capacity grows once (164 KB) and then rehashes every 218,000
+/// misses or so; with room for four times the capacity it rehashed once
+/// in 6,000,000, at miss 3,479,260.
 struct ShapeCache {
     /// Each held key's entry index, hashed by the key.
     table: HashTable<u32>,
@@ -1509,6 +1510,122 @@ mod tests {
             assert!(
                 u64::from(hits) * 10 > lookups && evictions * 10 > lookups,
                 "anchor: room {room}: both paths ran often ({hits} hits, {evictions} evictions)"
+            );
+        }
+    }
+
+    /// The cache at the engine's capacity under steady misses, each one
+    /// evicting: how often its table rehashes and what an insert costs,
+    /// the rehashing inserts' own cost with it. The table's room
+    /// ([`HashTable::capacity`]: its keys plus the inserts it has room
+    /// for) moves by at most one across an insert that does not rehash: an
+    /// eviction that leaves a tombstone takes one off, an insert into a
+    /// tombstone puts one back. A rehash, in place or growing, clears the
+    /// tombstones and gives the table all its room again, thousands more.
+    /// The table made with room for four keys per entry is the engine's;
+    /// the one made with room for its capacity shows what that room buys.
+    /// Timing, so ignored: run it in release with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "timing: run in release with --ignored --nocapture"]
+    fn a_full_cache_rehashes_rarely() {
+        use std::fmt::Write as _;
+        use std::time::Instant;
+
+        const MISSES: usize = 6_000_000;
+        let library = tuffy();
+        let style = TextStyle::default();
+        let shaped = Arc::new(fresh(&library, "any", &style, 1.0, None));
+        let capacity = SHAPE_CACHE_CAPACITY;
+        let entries = capacity.get() as usize;
+        for (name, room) in [
+            ("room for 4x", entries * TABLE_ROOM),
+            ("room for 1x", entries),
+        ] {
+            let mut cache = ShapeCache::with_table(capacity, room);
+            let mut text = String::new();
+            let mut tick = 0_u64;
+            let mut next = |text: &mut String| {
+                tick += 1;
+                text.clear();
+                write!(text, "t{tick}").expect("a String");
+                TextKey::scaled_px(text.as_str(), &style, None, 1.0)
+            };
+            while cache.evictions == 0 {
+                let key = next(&mut text);
+                cache.insert(key, &text, &style, Arc::clone(&shaped));
+            }
+            let start_bytes = cache.table.allocation_size();
+            let mut times = Vec::with_capacity(MISSES);
+            let mut rehashes: Vec<(usize, u32)> = Vec::new();
+            for miss in 0..MISSES {
+                let key = next(&mut text);
+                let shape = Arc::clone(&shaped);
+                let room_before = cache.table.capacity();
+                let started = Instant::now();
+                cache.insert(key, &text, &style, shape);
+                let time = u32::try_from(started.elapsed().as_nanos()).unwrap_or(u32::MAX);
+                if cache.table.capacity() > room_before + 1 {
+                    rehashes.push((miss, time));
+                }
+                times.push(time);
+            }
+            assert_eq!(
+                cache.evictions,
+                MISSES as u64 + 1,
+                "anchor: every miss evicts"
+            );
+            if room == entries {
+                assert!(
+                    !rehashes.is_empty(),
+                    "anchor: a table with room for only its capacity rehashes"
+                );
+            }
+            times.sort_unstable();
+            let at = |permille: usize| times[(times.len() - 1) * permille / 1_000];
+            let gaps: Vec<usize> = rehashes
+                .windows(2)
+                .map(|pair| pair[1].0 - pair[0].0)
+                .collect();
+            let gap = if gaps.is_empty() {
+                "n/a".to_owned()
+            } else {
+                format!("{}", gaps.iter().sum::<usize>() / gaps.len())
+            };
+            let costs: Vec<u32> = rehashes.iter().map(|&(_, time)| time).collect();
+            println!(
+                "{name}: {} rehashes in {MISSES} misses (first at miss {:?}, every {gap} after), \
+                 table {start_bytes} -> {} bytes; insert median {} ns, p99 {} ns, \
+                 p99.9 {} ns, max {} ns; rehashing inserts (ns): {:?}",
+                rehashes.len(),
+                rehashes.first().map(|&(miss, _)| miss),
+                cache.table.allocation_size(),
+                at(500),
+                at(990),
+                at(999),
+                times[times.len() - 1],
+                &costs[..costs.len().min(8)],
+            );
+
+            // A clock read per insert costs about a timer tick (42 ns) on
+            // its own, as much as the insert: time inserts in batches, the
+            // keys made before each batch, for what an insert costs.
+            const BATCH: usize = 1_024;
+            let mut per_insert = Vec::with_capacity(1_000);
+            for _ in 0..1_000 {
+                let batch: Vec<(TextKey, String)> = (0..BATCH)
+                    .map(|_| (next(&mut text), text.clone()))
+                    .collect();
+                let started = Instant::now();
+                for (key, text) in &batch {
+                    cache.insert(*key, text, &style, Arc::clone(&shaped));
+                }
+                per_insert.push(started.elapsed().as_nanos() as f64 / BATCH as f64);
+            }
+            per_insert.sort_by(f64::total_cmp);
+            println!(
+                "{name}: an insert in batches of {BATCH}: {:.1} ns median, {:.1} ns p99 \
+                 (1,000 batches)",
+                per_insert[500], per_insert[990],
             );
         }
     }
