@@ -517,7 +517,9 @@ pub struct ReserveCounts {
     pub young_misses: u64,
     /// Cost misses.
     pub cost_misses: u64,
-    /// Frames read while m was at the ceiling.
+    /// Frames read while m was at the ceiling. Counted only in this crate's
+    /// tests: nothing else reads it, so the frame path does not pay for it.
+    #[cfg(test)]
     pub frames_at_ceiling: u64,
     /// Steps up that came within a minute of [`OSCILLATION_STEPS_UP`]
     /// earlier ones (the stop rule's count).
@@ -531,7 +533,9 @@ pub struct ReserveCounts {
     /// End-lead keys: frames read whose call lead was held at a bound or the
     /// ceiling, planned cold or on another key, or whose G-time was not
     /// known at the reading. None moves E but a reserve miss held at the
-    /// call minimum.
+    /// call minimum. Counted only in this crate's tests, as
+    /// `frames_at_ceiling` is.
+    #[cfg(test)]
     pub frames_held: u64,
 }
 
@@ -1313,20 +1317,22 @@ impl ReserveController {
         };
         entry.set_period(outcome.period_ns, floor_ns);
         let target = signed(outcome.target_ns);
-        let call_lead = target - signed(outcome.deadline_ns);
         // An end-lead key's frame planned without its plan, or whose GPU end
         // is not known at its reading, is held.
         let held = entry.end_lead
             && outcome
                 .gpu_end
                 .is_none_or(|gpu| gpu.held || gpu.measured.is_none());
-        let at_ceiling = if entry.end_lead {
-            call_lead >= entry.ceiling_ns
-        } else {
-            entry.reserve_ns >= entry.ceiling_ns
-        };
-        entry.counts.frames_at_ceiling += u64::from(at_ceiling);
-        entry.counts.frames_held += u64::from(held);
+        #[cfg(test)]
+        {
+            let at_ceiling = if entry.end_lead {
+                target - signed(outcome.deadline_ns) >= entry.ceiling_ns
+            } else {
+                entry.reserve_ns >= entry.ceiling_ns
+            };
+            entry.counts.frames_at_ceiling += u64::from(at_ceiling);
+            entry.counts.frames_held += u64::from(held);
+        }
         let lateness = entry.lateness(outcome, refreshes.saturating_sub(depth));
         entry.learned |= entry.phase_ns.is_some();
         let lead = if entry.end_lead {
