@@ -702,10 +702,15 @@ impl NodeTable {
     /// a node below a plain root with a `POINTER` node below it; or
     /// `OVERLAY` taken from a root with a `POINTER` node at or under a
     /// nested `OVERLAY` node. A change that adds or removes `OVERLAY` walks
-    /// the node's subtree; any other walks at most to the root.
+    /// the node's subtree; any other walks at most to the root. The same
+    /// flags again change nothing and walk nothing: they were checked when
+    /// they were set, and an ancestor's `OVERLAY` change checks below it.
     pub fn set_flags(&mut self, id: NodeId, flags: NodeFlags) -> Result<NodeFlags, NodeError> {
         let index = self.index_of(id).ok_or(NodeError::Stale)? as usize;
         let old = self.flags[index];
+        if old == flags {
+            return Ok(old);
+        }
         if self.pointer_in_nested_overlay(self.parent[index], flags)
             || (old.contains(NodeFlags::OVERLAY) != flags.contains(NodeFlags::OVERLAY)
                 && self.overlay_change_nests_pointer(id, flags))
@@ -716,13 +721,17 @@ impl NodeTable {
         Ok(old)
     }
 
-    /// Replace `id`'s record reserve; returns the old one.
+    /// Replace `id`'s record reserve; returns the old one. The same reserve
+    /// again changes nothing.
     pub fn set_reserve(
         &mut self,
         id: NodeId,
         reserve: RecordReserve,
     ) -> Result<RecordReserve, NodeError> {
         let index = self.index_of(id).ok_or(NodeError::Stale)?;
+        if self.reserve[index as usize] == reserve {
+            return Ok(reserve);
+        }
         let old = std::mem::replace(&mut self.reserve[index as usize], reserve);
         self.totals.sub(old);
         self.totals.add(reserve);
