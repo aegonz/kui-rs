@@ -111,5 +111,8 @@ fn a_warm_hover_press_and_click_allocate_nothing() {
     let stats = w.phases.paint_stats();
     assert_eq!(stats.over_reserve, 0, "a Paint drew past its reserve");
     assert_eq!(stats.chunk_moves, 0, "a key's chunk moved");
-    assert!(stats.paints > 0, "the control: the keys painted");
+    assert!(
+        stats.writes > 0,
+        "the control: the keys' segments were written"
+    );
 }

@@ -650,7 +650,10 @@ fn the_reserve_is_the_largest_list_not_a_sum() {
     let stats = w.phases.paint_stats();
     assert_eq!(stats.over_reserve, 0, "a Paint drew past its reserve");
     assert_eq!(stats.chunk_moves, 0, "a key's chunk moved");
-    assert!(stats.paints > 0, "the control: the keys painted");
+    assert!(
+        stats.writes > 0,
+        "the control: the keys' segments were written"
+    );
 }
 
 /// Soft Rubber as drawn today: each state's records are its outer shadows
