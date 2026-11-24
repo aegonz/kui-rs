@@ -24,14 +24,15 @@
 //!   nothing, so no sample, for a frame whose submit ran elsewhere, recorded
 //!   nothing or did not happen. Its latest end is bounded by a sync-word copy
 //!   committed after the submit: never after that copy's end, and, on most
-//!   frames, within 20 µs before its start;
+//!   frames, within 20 µs before its start, as close as a raw frame's copy;
 //! - no source allocates on KUI's side in a steady frame.
 //!
 //! What a test needs from the machine to prove anything (a control's
-//! overlap: an unrelated copy's, a light command buffer's; or copies
-//! committed before their frame ended) is run again until it holds; a test
-//! for which it never does passes with an `INCONCLUSIVE(kui-host gpu_end):`
-//! line, or fails with `KUI_GPU_CONTROLS` set to `strict` ([`vouched`]).
+//! overlap: an unrelated copy's, a light command buffer's; copies committed
+//! before their frame ended; or a GPU that runs a queued copy right behind a
+//! raw frame) is run again until it holds; a test for which it never does
+//! passes with an `INCONCLUSIVE(kui-host gpu_end):` line, or fails with
+//! `KUI_GPU_CONTROLS` set to `strict` ([`vouched`]).
 //!
 //! [`probe_gpu_end_arms`] times each source's part of a paced frame (an
 //! ignored test, run quiet; see its docs).
@@ -764,13 +765,15 @@ impl WgpuFrame {
     }
 }
 
-/// One wgpu-API frame's reading: the entry's buffers, and (host ns) when
-/// the sync-word copy committed after the submit was committed.
+/// One wgpu-API frame's reading: the entry's buffers, (host ns) when the
+/// sync-word copy committed after the submit was committed, and for
+/// [`Shape::Copy`] the control frame run after it ([`control_lead`]).
 #[cfg(feature = "wgpu-frame-end")]
 struct WgpuReading {
     buffers: Vec<BufferTimes>,
     copy: (u64, u64),
     copy_committed_ns: u64,
+    control: Option<i64>,
 }
 
 #[cfg(feature = "wgpu-frame-end")]
@@ -852,15 +855,62 @@ fn wgpu_frame_run(shape: Shape) -> Option<Vec<WgpuReading>> {
                 "frame {index}: the sync-word copy carries the frame's value"
             );
         }
+        let buffers = rig.ring.newest_buffers();
+        let control = if shape == Shape::Copy {
+            control_lead(&mut rig, (FRAMES + index) as u64, &raw_word, &to)
+        } else {
+            None
+        };
         readings.push(WgpuReading {
-            buffers: rig.ring.newest_buffers(),
+            buffers,
             copy: times(&copy),
             copy_committed_ns,
+            control,
         });
     }
     assert_eq!(rig.ring.frame_end_misses(), 0, "{shape:?}: no frame missed");
     rig.finish();
     Some(readings)
+}
+
+/// The control for a wgpu frame's lower bound: a raw stand-in frame, whose
+/// end is its own command buffer's by construction
+/// ([`the_frame_end_is_the_raw_frames_own_command_buffer`]), submitted with
+/// an empty buffer after it and followed by the same sync-word copy as a
+/// wgpu frame. Its last pass writes the word, so the copy waits for it, as
+/// a wgpu frame's does (a copy of a word the frame leaves alone runs while
+/// the frame does). Its copy's start − that end (signed ns), when the copy
+/// was committed before the frame ended: how long the GPU left a copy
+/// queued behind a finished frame, which another process's GPU work
+/// stretches.
+#[cfg(feature = "wgpu-frame-end")]
+fn control_lead(
+    rig: &mut Rig,
+    id: u64,
+    from: &ProtocolObject<dyn MTLBuffer>,
+    to: &ProtocolObject<dyn MTLBuffer>,
+) -> Option<i64> {
+    use kui_frame::vsync::macos::host_time::host_now_ns;
+
+    let (commands, frame) = rig.frame(GpuCompletion::sync_value(id), true);
+    let empty = rig
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("gpu_end_empty"),
+        });
+    rig.ring.before_submit();
+    rig.queue.submit([commands, empty.finish()]);
+    rig.ring
+        .commit_after_submit(Some(id), GpuCompletion::submit_returned());
+    let copy = encode_copy(&rig.raw_queue, from, to, false);
+    autoreleasepool(|_| copy.commit());
+    let committed_ns = host_now_ns();
+    let _ = rig.ring.after_present_call();
+    wait_completed(&copy);
+    rig.finish();
+    rig.settle();
+    let end = times(&frame).1;
+    (committed_ns < end).then(|| after(times(&copy).0, end))
 }
 
 /// Every buffer a [`WgpuFrame`] in `shape` records, and none other: each
@@ -908,14 +958,21 @@ fn after(later: u64, earlier: u64) -> i64 {
 /// committed after the submit, which carries the value the frame copied
 /// into the word right after its drawable copy (Metal orders the word's
 /// write before the copy's read): never after that copy's end, and before
-/// its start by at most 20 µs on all but an eighth of the frames whose copy
-/// was committed before the frame ended (a copy also starts late at times:
-/// F-11 saw 2 of 80 start 0.3 and 0.7 ms after their frame). A capture that
-/// missed the drawable copy's buffer reads about a millisecond early on
-/// every frame, and one that took the present barrier tens of µs late. The
-/// lower bound needs half the copies committed before their frame ended; a
-/// machine on which no run has that many leaves it inconclusive
-/// ([`vouched`]).
+/// its start by at most 20 µs on the frames whose copy was committed before
+/// the frame ended. A capture that missed the drawable copy's buffer reads
+/// about a millisecond early on every frame, and one that took the present
+/// barrier tens of µs late.
+///
+/// Another process's GPU work also starts a copy late, on every frame under
+/// enough of it (2 to 3 ms with eight compute loads), so the lower bound is
+/// read against a control run after each frame ([`control_lead`]). A run is
+/// kept when its control started all but an eighth of its copies within
+/// 20 µs (a GPU that ran a queued copy right behind its frame), and the
+/// wgpu frames' late copies are no more than the control's plus an eighth.
+/// On such a run, half the frames' copies late is the early end's signature
+/// and fails the test. The lower bound needs half the copies, the frames'
+/// and the control's, committed before their frame ended; a machine on
+/// which no run is kept leaves it inconclusive ([`vouched`]).
 #[cfg(feature = "wgpu-frame-end")]
 #[test]
 fn the_frame_end_is_every_buffer_a_wgpu_frame_recorded() {
@@ -950,10 +1007,15 @@ fn the_frame_end_is_every_buffer_a_wgpu_frame_recorded() {
                     )
                 })
                 .collect();
+            let control: Vec<i64> = readings
+                .iter()
+                .filter_map(|reading| reading.control)
+                .collect();
             eprintln!(
                 "gpu_completion F-249 wgpu frame: frame end − copy end ns {past_copy:?}; copy \
                  start − frame end ns (copy committed before the frame ended) {lead:?}; frame \
-                 end − the copies' buffer end ns {past_loose:?}"
+                 end − the copies' buffer end ns {past_loose:?}; control copy start − raw frame \
+                 end ns {control:?}"
             );
             let late: Vec<usize> = (0..FRAMES).filter(|&index| past_copy[index] > 0).collect();
             assert!(
@@ -961,20 +1023,41 @@ fn the_frame_end_is_every_buffer_a_wgpu_frame_recorded() {
                 "the frame end came after the dependent copy's end on frames {late:?}: \
                  {past_copy:?}"
             );
-            if lead.len() < FRAMES / 2 {
+            if lead.len().min(control.len()) < FRAMES / 2 {
                 return Some(Err(format!(
-                    "only {} of {FRAMES} copies were committed before their frame ended (it \
-                     must be half): too few to bound the frame end from below",
-                    lead.len()
+                    "only {} of {FRAMES} copies and {} of the control's were committed before \
+                     their frame ended (it must be half): too few to bound the frame end from \
+                     below",
+                    lead.len(),
+                    control.len()
                 )));
             }
             let far = lead.iter().filter(|&&lead| lead > LEAD_NS).count();
+            let control_far = control.iter().filter(|&&lead| lead > LEAD_NS).count();
+            if control_far > control.len() / 8 {
+                return Some(Err(format!(
+                    "the control's copy started more than {LEAD_NS} ns after its frame on \
+                     {control_far} of {}: other GPU work ran between them",
+                    control.len()
+                )));
+            }
             assert!(
-                far <= lead.len() / 8,
+                far * 2 < lead.len(),
                 "the dependent copy started more than {LEAD_NS} ns after the frame end on {far} \
-                 of {} frames: the frame end reads early: {lead:?}",
-                lead.len()
+                 of {} frames, the control's on {control_far} of {}: the frame end reads \
+                 early: {lead:?}",
+                lead.len(),
+                control.len()
             );
+            if far > control_far + lead.len() / 8 {
+                return Some(Err(format!(
+                    "the dependent copy started more than {LEAD_NS} ns after the frame end on \
+                     {far} of {} frames, the control's on {control_far} of {}: more than the \
+                     control's spread, short of the early end's signature",
+                    lead.len(),
+                    control.len()
+                )));
+            }
             Some(Ok(()))
         },
     );
