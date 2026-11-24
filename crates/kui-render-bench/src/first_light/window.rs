@@ -39,7 +39,7 @@
 //!   (one load and store a submit while nothing waits); the full-drawable
 //!   copy on the GPU; kui-host's GPU end after each submit (the frame's own
 //!   command buffers, or with `--gpu-end sentinel` a sentinel) and a
-//!   compare of its two dropped-end counts; the loop's clock reads and its
+//!   compare of its four dropped-end counts; the loop's clock reads and its
 //!   cost join; the
 //!   counting allocator's thread-local count on every allocation and two
 //!   reads of it; one push into a pre-reserved record vector. The whole
@@ -178,7 +178,7 @@ const LOOP_COSTS: &str = "per frame (frame thread, kui-host's paced window loop)
     device's maintain lock, the copy's waits counted in relaxed atomics of the demo's own (one load and \
     store a submit while nothing waits; only the frame thread writes them); one full-drawable texture copy; \
     kui-host's GPU end after each submit, before the present call's hold (the take of the frame's own \
-    command buffers, or with --gpu-end sentinel a sentinel's commit), and a compare of its two \
+    command buffers, or with --gpu-end sentinel a sentinel's commit), and a compare of its four \
     dropped-end counts; the loop's clock reads and cost join; the counting allocator's per-thread \
     count; one push into a pre-reserved vector; the whole scene redrawn. Per wake: one take of \
     the wake slot; one drain of the presented ring (the host clock sampled again once a second) \
