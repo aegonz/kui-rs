@@ -25,9 +25,18 @@
 //!   (threads that ended between the two, such as workers the pool
 //!   retired).
 //!
+//! Each census also reads every thread's base priority and the process's
+//! Darwin role, so a run says which priority it had ([`Priority`], F-375):
+//! a process the agents launch has every thread at 31 and the default role;
+//! one launched through the orchestrator's `at-owner-priority.sh` has the
+//! UI-focal role and its user-interactive threads, the frame thread among
+//! them, at 47, as the owner's frontmost app has its frame thread
+//! *(inferred: the role's priority, read in the agents' tree)*.
+//!
 //! Costs: a census is one `task_threads` call, two `thread_info` calls and
-//! one port release per thread, and a vector and a name for each: about a
-//! hundred system calls, twice per run, on no frame's path.
+//! one port release per thread, one `getpriority` call, and a vector and a
+//! name for each: about a hundred system calls, twice per run, on no
+//! frame's path.
 
 use serde::Serialize;
 
@@ -49,6 +58,8 @@ pub struct ThreadTimes {
     pub name: String,
     /// Its user and system time.
     pub cpu_ns: u64,
+    /// Its base scheduling priority (`thread_extended_info.pth_priority`).
+    pub base_priority: i32,
 }
 
 /// The process's threads at one instant.
@@ -60,7 +71,83 @@ pub struct Census {
     pub taker: u64,
     /// The process's CPU time (every thread, ended ones too).
     pub process_ns: u64,
+    /// The process's Darwin role (`getpriority(PRIO_DARWIN_ROLE, 0)`),
+    /// `None` when it could not be read.
+    pub role: Option<i32>,
     pub threads: Vec<ThreadTimes>,
+}
+
+/// A Darwin role's name (`PRIO_DARWIN_ROLE_*` in `<sys/resource.h>`).
+pub fn role_name(role: i32) -> &'static str {
+    match role {
+        0 => "default",
+        1 => "ui_focal",
+        2 => "ui",
+        3 => "non_ui",
+        4 => "ui_non_focal",
+        5 => "tal_launch",
+        6 => "darwin_bg",
+        _ => "unknown",
+    }
+}
+
+/// The priority a run had (F-375).
+///
+/// The process's Darwin role and the frame and main threads' base
+/// priorities, at the census after the first present call and at the run's
+/// end. A loaded-latency reading is the reading of its priority: at 31 the
+/// frame thread shares the cores with every build thread, at 47 it goes
+/// first (F-337: a 6.5 ms loaded p99 at 31, none at 47).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Priority {
+    /// The role after the first present call.
+    pub role: Option<&'static str>,
+    /// The role at the run's end.
+    pub role_at_end: Option<&'static str>,
+    /// The frame thread's base priority after the first present call.
+    pub frame_base: Option<i32>,
+    /// The frame thread's at the run's end.
+    pub frame_base_at_end: Option<i32>,
+    /// The main thread's at the run's end.
+    pub main_base_at_end: Option<i32>,
+}
+
+impl Priority {
+    /// The priority from the frame thread's census (`first`) and the main
+    /// thread's at the run's end (`last`, `None` when it was not taken).
+    pub fn of(first: &Census, last: Option<&Census>) -> Self {
+        let base = |census: &Census, id: u64| {
+            census
+                .threads
+                .iter()
+                .find(|thread| thread.id == id)
+                .map(|thread| thread.base_priority)
+        };
+        Self {
+            role: first.role.map(role_name),
+            role_at_end: last.and_then(|last| last.role).map(role_name),
+            frame_base: base(first, first.taker),
+            frame_base_at_end: last.and_then(|last| base(last, first.taker)),
+            main_base_at_end: last.and_then(|last| base(last, last.taker)),
+        }
+    }
+
+    /// The priority on one line, for the run's header and every verdict
+    /// that quotes it.
+    pub fn line(&self) -> String {
+        let or_none = |value: Option<String>| value.unwrap_or_else(|| "none".to_owned());
+        let number = |value: Option<i32>| or_none(value.map(|n| n.to_string()));
+        format!(
+            "role {} ({} at the end); frame thread base {} ({} at the end); main thread base {} \
+             at the end (a frame thread reads 31 agent-launched, 47 in the owner's app and under \
+             at-owner-priority.sh)",
+            or_none(self.role.map(str::to_owned)),
+            or_none(self.role_at_end.map(str::to_owned)),
+            number(self.frame_base),
+            number(self.frame_base_at_end),
+            number(self.main_base_at_end),
+        )
+    }
 }
 
 /// A thread's group in the table.
@@ -83,6 +170,8 @@ pub struct ThreadRow {
     pub group: Group,
     pub cpu_ns: u64,
     pub pct_of_a_core: f64,
+    /// Its base priority at the last census.
+    pub base_priority: i32,
 }
 
 /// The groups' shares of a core, and the process's.
@@ -153,6 +242,7 @@ impl CpuTable {
                     group,
                     cpu_ns,
                     pct_of_a_core: pct(cpu_ns),
+                    base_priority: thread.base_priority,
                 });
             }
         }
@@ -208,6 +298,10 @@ mod mach {
 
     use super::{Census, ThreadTimes};
 
+    /// `PRIO_DARWIN_ROLE` in `<sys/resource.h>`, which the libc crate
+    /// lacks: `getpriority`'s `which` for the process's Darwin role.
+    const PRIO_DARWIN_ROLE: libc::c_int = 6;
+
     // The libc crate has the first only as a deprecated wrapper and the
     // second not at all.
     unsafe extern "C" {
@@ -259,10 +353,14 @@ mod mach {
                 len * size_of::<thread_act_t>(),
             )
         };
+        // SAFETY: a plain system call on this process; a role is never
+        // negative, so -1 is the error.
+        let role = unsafe { libc::getpriority(PRIO_DARWIN_ROLE, 0) };
         Some(Census {
             at_ns,
             taker,
             process_ns,
+            role: (role >= 0).then_some(role),
             threads,
         })
     }
@@ -314,6 +412,7 @@ mod mach {
             id: identifier.thread_id,
             name,
             cpu_ns: u64::try_from(cpu.as_nanos()).unwrap_or(u64::MAX),
+            base_priority: extended.pth_priority,
         })
     }
 
@@ -379,6 +478,21 @@ mod mach {
             spinner.join().expect("the spinner");
             assert_eq!(first.taker, last.taker);
             assert!(first.threads.iter().any(|thread| thread.id == first.taker));
+            // The role and every base priority are read (F-375): a role is
+            // never negative, a base priority is 0 to 127.
+            assert!(first.role.is_some_and(|role| role >= 0), "{:?}", first.role);
+            assert!(
+                last.threads
+                    .iter()
+                    .all(|thread| (0..=127).contains(&thread.base_priority)),
+                "{:?}",
+                last.threads
+            );
+            let priority = super::super::Priority::of(&first, Some(&last));
+            assert!(
+                priority.frame_base.is_some_and(|base| base > 0),
+                "{priority:?}"
+            );
             let table = CpuTable::of(&first, &last).expect("a table");
             let row = table
                 .threads
@@ -392,18 +506,48 @@ mod mach {
                 "{table:?}"
             );
         }
+
+        /// A census taken on a thread at the user-interactive QoS class, as
+        /// kui-host's frame thread is (`kui_frame::qos`), reads the role and
+        /// that thread's base priority. Shown with --nocapture: in the
+        /// agents' shell it reads `default` and 31; run under the
+        /// orchestrator's at-owner-priority.sh, `ui_focal` and 47 (F-375).
+        #[test]
+        fn a_census_on_a_user_interactive_thread_reads_its_priority() {
+            let priority = std::thread::spawn(|| {
+                // SAFETY: changes only the calling thread's QoS class.
+                let status = unsafe {
+                    libc::pthread_set_qos_class_self_np(
+                        libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE,
+                        0,
+                    )
+                };
+                assert_eq!(status, 0);
+                let first = census(1).expect("a census");
+                super::super::Priority::of(&first, None)
+            })
+            .join()
+            .expect("the census thread");
+            eprintln!("census priority: {}", priority.line());
+            assert!(priority.role.is_some(), "{priority:?}");
+            assert!(
+                priority.frame_base.is_some_and(|base| base > 0),
+                "{priority:?}"
+            );
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Census, CpuTable, Group, ThreadTimes};
+    use super::{Census, CpuTable, Group, Priority, ThreadTimes};
 
     fn thread(id: u64, name: &str, cpu_ns: u64) -> ThreadTimes {
         ThreadTimes {
             id,
             name: name.to_owned(),
             cpu_ns,
+            base_priority: 31,
         }
     }
 
@@ -413,6 +557,7 @@ mod tests {
             at_ns: 1_000_000_000,
             taker: 7,
             process_ns: 500_000_000,
+            role: Some(0),
             threads: vec![
                 thread(1, "", 400_000_000),
                 thread(7, "kui-first-light-frame", 50_000_000),
@@ -429,6 +574,7 @@ mod tests {
             at_ns: 2_000_000_000,
             taker: 1,
             process_ns: 800_000_000,
+            role: Some(0),
             threads: vec![
                 thread(1, "", 430_000_000),
                 thread(7, "kui-first-light-frame", 150_000_000),
@@ -467,5 +613,59 @@ mod tests {
             ]
         );
         assert!(CpuTable::of(&last, &first).is_none());
+    }
+
+    fn census(taker: u64, role: Option<i32>, threads: &[(u64, i32)]) -> Census {
+        Census {
+            at_ns: 1,
+            taker,
+            process_ns: 1,
+            role,
+            threads: threads
+                .iter()
+                .map(|&(id, base_priority)| ThreadTimes {
+                    base_priority,
+                    ..thread(id, "", 1)
+                })
+                .collect(),
+        }
+    }
+
+    /// The frame thread is the first census's taker, the main thread the
+    /// last's; each base is read from its own census.
+    #[test]
+    fn the_priority_names_the_role_and_the_frame_and_main_threads_bases() {
+        let first = census(7, Some(1), &[(1, 46), (7, 47), (9, 4)]);
+        let last = census(1, Some(4), &[(1, 46), (7, 37), (9, 4)]);
+        let priority = Priority::of(&first, Some(&last));
+        assert_eq!(
+            priority,
+            Priority {
+                role: Some("ui_focal"),
+                role_at_end: Some("ui_non_focal"),
+                frame_base: Some(47),
+                frame_base_at_end: Some(37),
+                main_base_at_end: Some(46),
+            }
+        );
+        assert_eq!(
+            priority.line(),
+            "role ui_focal (ui_non_focal at the end); frame thread base 47 (37 at the end); \
+             main thread base 46 at the end (a frame thread reads 31 agent-launched, 47 in the \
+             owner's app and under at-owner-priority.sh)"
+        );
+    }
+
+    /// What a census could not read is `none`, not a number.
+    #[test]
+    fn a_priority_not_read_says_none() {
+        let first = census(7, None, &[(1, 31)]);
+        let priority = Priority::of(&first, None);
+        assert_eq!(priority.frame_base, None);
+        assert!(
+            priority
+                .line()
+                .starts_with("role none (none at the end); frame thread base none (none at the end); main thread base none")
+        );
     }
 }
