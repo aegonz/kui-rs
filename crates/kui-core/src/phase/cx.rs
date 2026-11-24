@@ -122,7 +122,8 @@ impl Log {
 /// let make = Rd::<Paint>::new; // the phase runner's alone
 /// ```
 ///
-/// The twin that compiles, inside a body's phase method:
+/// The twin that compiles, inside a body's phase method (a `paint` runs
+/// only on a node mounted with a segment; see [`PaintCx`]):
 ///
 /// ```
 /// # use kui_core::cells::Latest;
@@ -549,8 +550,9 @@ impl BuildCx<'_> {
     }
 
     /// Mount a node with `body` under `parent` (a root when `None`) at
-    /// `at`. It runs Build to Props this frame, after this call, and
-    /// Semantics while it is on; the parent's Measure and Place run too.
+    /// `at`. It runs Build to Props this frame, after this call (Paint only
+    /// when `spec` declares a segment), and Semantics while it is on; the
+    /// parent's Measure and Place run too.
     ///
     /// # Errors
     ///
@@ -615,8 +617,8 @@ impl BuildCx<'_> {
     }
 
     /// Give `node` a new block of `rows` rows; returns the old block. Its
-    /// Paint and Props run again, since records and rows name the old
-    /// block.
+    /// Props run again, and its Paint if it declared a segment, since
+    /// records and rows name the old block.
     ///
     /// # Errors
     ///
@@ -638,7 +640,8 @@ impl BuildCx<'_> {
     /// included, is deferred to the next frame, and stops a debug build
     /// unless `Config::strict_phase_writes` is off. Two nodes that dirty
     /// each other's Build every run therefore build once a frame each, and
-    /// ask for the next frame.
+    /// ask for the next frame. A Paint mark of a node with no segment is
+    /// dropped: such a node is never painted.
     pub fn dirty(&mut self, node: NodeId, lanes: LaneBits) {
         self.tree.dirty_all(node, lanes);
     }
@@ -919,7 +922,8 @@ impl MeasureCx<'_> {
     /// A hit allocates nothing; a new string, or a width not seen, shapes
     /// once (in dry mode too: a shape does not depend on what the cache
     /// holds). When the node's pixel width changes, its Paint runs even at
-    /// an unchanged size, since its lines may break otherwise.
+    /// an unchanged size (if it declared a segment, as a label that draws
+    /// its text does), since its lines may break otherwise.
     ///
     /// An unknown style, or a window with no text engine, measures
     /// [`TextSize::NONE`] and is counted
@@ -1129,7 +1133,9 @@ impl PlaceCx<'_> {
 }
 
 /// Paint's writer: the frame's records, and queued writes (cells only
-/// Props reads). Only a node that declared a segment
+/// Props reads).
+///
+/// Only a node that declared a segment
 /// ([`crate::node::MountSpec::segment`]) is painted. A node mounted
 /// without one never runs its `paint`: it records nothing, reads nothing
 /// and queues nothing, and no message says so. A body that draws declares

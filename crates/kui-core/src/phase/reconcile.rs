@@ -417,8 +417,10 @@ pub struct Kids<'k> {
 impl Kids<'_> {
     /// Name the next child: `key`'s, bound to `props`, made by `make` if
     /// the node has no child of that key with a `B` bound to a `P`. A
-    /// new child is a plain node (kind 0, no flags, reserve or rows); see
-    /// [`Self::child_with`].
+    /// new child is a plain node (kind 0, no flags, reserve, rows or
+    /// segment). With no segment it is never painted: a child that draws
+    /// declares one through [`Self::child_with`] and
+    /// [`crate::node::MountSpec::segment`].
     ///
     /// # Errors
     ///
@@ -489,7 +491,7 @@ impl Kids<'_> {
     /// Name a child for [`Self::child`], [`Self::child_with`] and
     /// [`Self::child_named`], writing how into `named` (left as it is for
     /// an equal child). The spec is made only on a mount: a kept child, a
-    /// reconcile's usual case, makes none (a [`MountSpec`] is 20 bytes,
+    /// reconcile's usual case, makes none (a [`MountSpec`] is 24 bytes,
     /// past what a call passes in registers).
     ///
     /// Always inlined into all three, and `named` is an out-parameter, so
