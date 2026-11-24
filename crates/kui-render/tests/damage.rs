@@ -1247,6 +1247,94 @@ fn a_row_moved_inside_a_hulled_container_is_cleared_where_it_was() {
     pair.damaged_holding(&delta, [200, 60, 210, 70], "moved inside");
 }
 
+/// A scroll that moves its content less than half a device pixel draws
+/// nothing: its offset is drawn at the same whole pixel, so no resolved
+/// row changes and the frame is the one on the target. One that crosses
+/// the half is drawn in damaged rects, equal to a full redraw.
+#[test]
+fn a_scroll_that_moves_no_whole_pixel_draws_nothing() {
+    let mut pair = Pair::new(config(CLEAR));
+    let scroll = |y: f32| {
+        let mut scroll = RowLocal::new(row(0), RowKind::Scroll).with_translation(0.0, y);
+        scroll.params = [10.0, 10.0, 110.0, 90.0];
+        scroll
+    };
+    let mut delta = FrameDelta::new();
+    write_rows(
+        &mut delta,
+        &[common::root_row(1.0, 0.0, 0.0), scroll(-10.25)],
+    );
+    write_quads(&mut delta, 0, &[literal([20.0, 30.0, 60.0, 70.5], RED, 1)]);
+    pair.apply(&delta);
+    assert_eq!(pair.render().outcome, Outcome::Full);
+    delta.reset();
+    delta.write_row(PropId::new(1, 0).expect("small"), scroll(-10.4));
+    pair.apply(&delta);
+    let report = pair.render();
+    assert_eq!(
+        report.outcome,
+        Outcome::IdenticalComposite,
+        "-10.25 and -10.4 both draw at -10: {report:?}"
+    );
+    assert_eq!(pair.differing(), 0, "-10.4");
+    delta.reset();
+    delta.write_row(PropId::new(1, 0).expect("small"), scroll(-10.6));
+    // The quad at -10 and at -11: y 19 to 60.5.
+    pair.damaged_holding(&delta, [20, 19, 60, 61], "-10.6 draws at -11");
+}
+
+/// Content under nested scrolls inside a hulled container is cleared
+/// where it was when the container zooms out a little and no row between
+/// is written. Each scroll's offset, half a point, is drawn as a whole
+/// pixel at a scale of 1 and as none at 0.999 (scroll offsets are rounded
+/// to whole device pixels under a scale), so the content moved 2 pixels
+/// inside the container. It lies below the container's own quads, so the
+/// hull's lower edge is its new place, which does not hold its old
+/// picture.
+#[test]
+fn content_under_scrolls_a_zoomed_out_hull_rounds_anew_is_cleared_where_it_was() {
+    let mut pair = Pair::new(config(CLEAR));
+    let container = |scale: f32| {
+        RowLocal::new(row(0), RowKind::Affine).with_affine([
+            [scale, 0.0],
+            [0.0, scale],
+            [100.0, 60.0],
+        ])
+    };
+    let scroll =
+        |parent: u32| RowLocal::new(row(parent), RowKind::Scroll).with_translation(0.0, 0.5);
+    let mut delta = FrameDelta::new();
+    write_rows(
+        &mut delta,
+        &[
+            common::root_row(1.0, 0.0, 0.0),
+            container(1.0),
+            scroll(1),
+            scroll(2),
+        ],
+    );
+    for index in 0..17 {
+        let y = 2.0 * index as f32;
+        write_quads(
+            &mut delta,
+            index,
+            &[literal([0.0, y, 30.0, y + 1.0], BLUE, 1)],
+        );
+    }
+    write_quads(&mut delta, 17, &[literal([40.0, 40.0, 50.0, 50.9], RED, 3)]);
+    pair.apply(&delta);
+    assert_eq!(pair.render().outcome, Outcome::Full);
+    delta.reset();
+    delta.write_row(PropId::new(1, 0).expect("small"), container(0.999));
+    // The red quad's old picture, both offsets drawn as a pixel: device x
+    // 140 to 150, y 102 to 112.9.
+    pair.damaged_holding(&delta, [140, 102, 150, 113], "zoomed out");
+    delta.reset();
+    delta.write_row(PropId::new(1, 0).expect("small"), container(1.0));
+    // At 0.999 with no offset: y 99.96 to 110.85.
+    pair.damaged_holding(&delta, [140, 99, 150, 111], "zoomed back");
+}
+
 /// Row 0 the root; 1 an Affine row a quarter across and 4 down; 2 one 4
 /// across and a quarter down: rows stretched more on one axis than the
 /// other, so a line's frame on the device is sheared or squashed.

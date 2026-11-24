@@ -330,7 +330,9 @@ fn geom(rows: &Rows, index: u32) -> RowGeom {
             container: index,
             to_container: IDENTITY,
             parent: above,
-            to_parent: compose(chain, local.affine),
+            // A scroll's offset as the resolver drew it: rounded to whole
+            // device pixels where its parent's map is a scale.
+            to_parent: compose(chain, rows.drawn_affine(index, local)),
             viewport: viewport(local).map(|view| viewport_foot(&world, &chain, &view)),
             px: 1.0 / smallest_scale(&resolved).max(1.0e-6),
             scales: device_scales(&resolved),
@@ -1925,5 +1927,31 @@ mod tests {
             ..RunInfo::default()
         };
         assert_eq!(footprint(&nan, &IDENTITY, 1.0), EVERYWHERE);
+    }
+
+    #[test]
+    fn a_scroll_containers_map_up_moves_by_the_offset_the_resolver_drew() {
+        // A Scroll row with no viewport under a root of each scale: its
+        // content's union maps into the root's units by the offset drawn,
+        // whole device pixels, not the fractional offset written.
+        use kui_records::{FrameDelta, PropId, RowIndex, RowKind, RowLocal};
+        for (scale, drawn) in [(1.0, [0.0, -11.0]), (2.0, [0.5, -11.0])] {
+            let mut rows = Rows::new(3);
+            let mut delta = FrameDelta::new();
+            let root = RowLocal::new(None, RowKind::Affine).with_affine([
+                [scale, 0.0],
+                [0.0, scale],
+                [0.0, 0.0],
+            ]);
+            let scroll =
+                RowLocal::new(Some(RowIndex::ZERO), RowKind::Scroll).with_translation(0.25, -10.75);
+            delta.write_row(PropId::new(0, 0).expect("small"), root);
+            delta.write_row(PropId::new(1, 0).expect("small"), scroll);
+            rows.apply(&delta);
+            rows.resolve();
+            let geom = geom(&rows, 1);
+            assert_eq!(geom.parent, 0, "{scale}x");
+            assert_eq!(geom.to_parent, [[1.0, 0.0], [0.0, 1.0], drawn], "{scale}x");
+        }
     }
 }
