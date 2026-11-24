@@ -2574,6 +2574,7 @@ fn paint_node(
 
 /// One Paint call of `node`'s `body`, recorded into the painter's
 /// scratch at the node's spot; `recheck`: a test's re-check.
+#[allow(clippy::inline_always)]
 #[inline(always)]
 fn paint_call(
     tree: &mut Tree,
