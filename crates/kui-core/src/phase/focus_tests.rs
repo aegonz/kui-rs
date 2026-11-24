@@ -3,11 +3,13 @@
 //! fallback when the focused node unmounts, a handler's
 //! [`EventCx::focus`], and the cause each `FocusGained` names.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::dispatch_tests::{As, HANDLES, PLAIN, Pad, TAKES, Win, down, mv, stamp, up};
 use super::*;
 use crate::input::{
-    EditDirection, EditUnit, Input, Key, Modifiers, NamedKey, Point, Text, TextCommand, TextInput,
-    Utf16Range, WheelPhase,
+    EditDirection, EditUnit, Input, Key, Modifiers, NamedKey, Point, Text, TextCommand, TextEntry,
+    TextInput, Utf16Range, WheelPhase,
 };
 
 const FOCUSABLE: NodeFlags = NodeFlags::FOCUSABLE;
@@ -719,7 +721,6 @@ fn with_no_focus_a_programs_move_follows_the_last_key_or_click() {
         "a move tells nothing"
     );
     click(&mut w, 510.0, 510.0);
-    w.phases.allow_text_dropped();
     w.send(&[text(TextInput::Unmark)]);
     assert_eq!(
         moved(&mut w),
@@ -738,10 +739,13 @@ fn with_no_focus_a_programs_move_follows_the_last_key_or_click() {
     );
 }
 
-/// `input` from the host's text system.
-fn text(input: TextInput) -> Input {
+/// `input` from the host's text system, numbered in the order made, as
+/// part of no composition.
+pub(super) fn text(input: TextInput) -> Input {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     Input::Text {
         input,
+        entry: TextEntry::fresh(SEQ.fetch_add(1, Ordering::Relaxed) + 1),
         stamp: stamp(),
     }
 }
@@ -769,7 +773,10 @@ fn text_input_goes_to_a_focused_text_node_only() {
     let marked = w.pending.text("かな");
     let selected = Utf16Range::new(2, 2);
     let log = w.send(&[
-        text(TextInput::Insert { text: insert }),
+        text(TextInput::Insert {
+            text: insert,
+            typed: None,
+        }),
         text(TextInput::Mark {
             text: marked,
             selected,
@@ -819,7 +826,7 @@ fn a_key_carries_its_command() {
 }
 
 /// Text input at a focus without `TEXT_INPUT`, or with no focus, is
-/// dropped and counted: nothing hears it.
+/// dropped and counted, an untyped insert too: nothing hears it.
 #[test]
 fn text_input_without_a_text_focus_is_dropped_and_counted() {
     let mut w = Win::new();
@@ -832,25 +839,15 @@ fn text_input_without_a_text_focus_is_dropped_and_counted() {
     let log = w.send(&[text(TextInput::Command(TextCommand::SelectAll))]);
     assert!(log.is_empty(), "{log:?}");
     assert_eq!(w.phases.text_dropped(), 2);
-    w.phases.allow_text_dropped();
     let insert = w.pending.text("a");
     assert!(
-        w.send(&[text(TextInput::Insert { text: insert })])
-            .is_empty()
+        w.send(&[text(TextInput::Insert {
+            text: insert,
+            typed: None,
+        })])
+        .is_empty()
     );
     assert_eq!(w.phases.text_dropped(), 3);
-}
-
-/// Until the input barrier turns it into the key it was, a debug build
-/// stops at a dropped insert, which loses typed text.
-#[cfg(debug_assertions)]
-#[test]
-#[should_panic(expected = "text typed at a focus that takes no text")]
-fn a_debug_build_stops_at_a_dropped_insert() {
-    let mut w = Win::new();
-    text_field(&mut w, field().flags);
-    let insert = w.pending.text("a");
-    w.send(&[text(TextInput::Insert { text: insert })]);
 }
 
 /// The host hears whether the focus takes text when it changes: a focus

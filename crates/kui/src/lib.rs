@@ -223,7 +223,15 @@
 //!     fn cursor(&self, _cx: &CursorCx<'_>) -> Option<CursorIcon> {
 //!         None
 //!     }
+//!     fn text_input(&self, cx: &TextInputCx<'_>) -> Option<ImeSnapshotLocal> {
+//!         let caret = Rect::new(Point::new(0.0, 0.0), Size::new(1.0, cx.size().height));
+//!         Some(ImeSnapshotLocal {
+//!             selected: Utf16Range::empty(0),
+//!             ..ImeSnapshotLocal::empty(caret)
+//!         })
+//!     }
 //! }
+//! let _: Option<TextEvent<'_>> = None;
 //!
 //! let spec = MountSpec {
 //!     flags: NodeFlags::NONE,
@@ -326,19 +334,21 @@ pub mod body {
     // Measure's text verbs report.
     pub use kui_core::phase::{
         Body, BuildCx, CursorCx, EventCx, MeasureCx, PaintCx, PlaceCx, PropsCx, Rd, SemanticsCx,
-        TextSize, lane,
+        TextInputCx, TextSize, lane,
     };
-    // What its event and cursor hooks take and give back.
-    pub use kui_core::input::{CursorIcon, Event, FocusCause, Handled};
+    // What its event, cursor and text hooks take and give back.
+    pub use kui_core::input::{
+        CursorIcon, Event, FocusCause, Handled, ImeSnapshotLocal, TextEvent, Utf16Range,
+    };
     // The key an event names, and the editing command it asks a text
     // field for.
     pub use kui_core::input::{
         EditDirection, EditUnit, Key, Modifiers, NamedKey, TextCommand, text_command,
     };
     // What its parent's layout gives it, and its size and points (the
-    // prelude's own, so the two globs do not clash).
+    // prelude's own, so the two globs do not clash), and a rect.
     pub use kui_core::layout::Constraints;
-    pub use kui_types::{Point, Size};
+    pub use kui_types::{Point, Rect, Size};
     // Its node: the mount, and where among its siblings it goes.
     pub use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeId, NodeKind, RecordReserve};
     pub use kui_core::slots::At;

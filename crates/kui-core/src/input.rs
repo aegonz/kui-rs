@@ -37,7 +37,9 @@ pub use kui_types::Point;
 
 /// Text editing's vocabulary: what an editing key asks of a text field
 /// ([`Event::Key`]'s `command`).
-pub use kui_types::{EditDirection, EditUnit, TextCommand, Utf16Range};
+pub use kui_types::{
+    EditDirection, EditUnit, ImeSnapshot, ImeSnapshotLocal, TextCommand, TextEntry, Utf16Range,
+};
 
 pub use command::text_command;
 
@@ -325,6 +327,8 @@ pub enum Input {
     Text {
         /// What it produced.
         input: TextInput,
+        /// Its place in the host's sequence of text inputs.
+        entry: TextEntry,
         /// Its stamps.
         stamp: Stamp,
     },
@@ -389,6 +393,9 @@ pub enum TextInput {
     Insert {
         /// The text ([`Pending::text`]).
         text: Text,
+        /// A key typed it, with these modifiers held: at a focus that
+        /// takes no text, it goes as that key.
+        typed: Option<Modifiers>,
     },
     /// The composition's text is now `text`, with `selected` selected in
     /// it; empty text cancels the composition.
@@ -937,7 +944,7 @@ impl Pending {
             let text = match *input {
                 Input::Key { text, .. }
                 | Input::Text {
-                    input: TextInput::Insert { text } | TextInput::Mark { text, .. },
+                    input: TextInput::Insert { text, .. } | TextInput::Mark { text, .. },
                     ..
                 } => {
                     let start = text.start as usize;

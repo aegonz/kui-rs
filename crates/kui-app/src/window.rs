@@ -16,6 +16,7 @@ use kui_frame::PaceStart;
 use kui_frame::timings::{FrameTimings, FullRenderReason, RenderOutcome, timing_epoch};
 use kui_frame::{ControlFlow, SlotOutcome};
 use kui_host::app::host_calls::{HostCallCell, HostCalls, ImeMode};
+use kui_host::app::ime_slot::ImeSlotTx;
 use kui_host::app::wake::{WakeReason, WakeSlot};
 use kui_host::app::window_loop::{BuildOutcome, FrameContext, UiCore};
 use kui_host::event::{PointerMomentumPhase, WheelSequenceId, WheelSequenceKind, WindowEvent};
@@ -169,6 +170,12 @@ pub struct CoreWindow {
     /// The text inputs the core had dropped at the last dispatch
     /// ([`Phases::text_dropped`]).
     text_dropped: u64,
+    /// Where the host's text client reads the focused text's state, when
+    /// the host has one ([`Phases::take_ime`]).
+    ime: Option<ImeSlotTx>,
+    /// The last store was made covered, with no measured rects: the
+    /// uncover owes one with them.
+    ime_unmeasured: bool,
     /// Present calls made (`metrics`).
     #[cfg(feature = "metrics")]
     presents: u64,
@@ -497,10 +504,16 @@ fn translate(event: &InputEvent, pending: &mut Pending) -> bool {
         InputEvent::WindowFocusLost { timestamp } => Input::Blur {
             stamp: stamp(timestamp),
         },
-        InputEvent::Text { input, timestamp } => Input::Text {
+        InputEvent::Text {
+            input,
+            entry,
+            typed,
+            timestamp,
+        } => Input::Text {
             input: match input {
                 TextInputEvent::Insert(text) => TextInput::Insert {
                     text: pending.text(text),
+                    typed: typed.map(modifiers),
                 },
                 TextInputEvent::Mark { text, selected } => TextInput::Mark {
                     text: pending.text(text),
@@ -509,6 +522,10 @@ fn translate(event: &InputEvent, pending: &mut Pending) -> bool {
                 TextInputEvent::Unmark => TextInput::Unmark,
                 TextInputEvent::Command(command) => TextInput::Command(*command),
                 _ => return false,
+            },
+            entry: {
+                debug_assert_ne!(entry.seq, 0, "a text input reached the core unnumbered");
+                *entry
             },
             stamp: stamp(timestamp),
         },
@@ -945,6 +962,8 @@ impl CoreWindow {
             clear_background: None,
             setup_background,
             text_dropped: 0,
+            ime: None,
+            ime_unmeasured: false,
             #[cfg(feature = "metrics")]
             presents: 0,
             #[cfg(feature = "metrics")]
@@ -1172,6 +1191,16 @@ impl CoreWindow {
         }
     }
 
+    /// This window, storing what the host's text client answers from into
+    /// `slot` after each frame, and after each dispatch while covered,
+    /// when it changed ([`Phases::take_ime`]). A runner passes its text
+    /// view's; without one the phases keep it.
+    #[must_use]
+    pub fn with_ime_slot(mut self, slot: ImeSlotTx) -> Self {
+        self.ime = Some(slot);
+        self
+    }
+
     /// This window, made while covered (`occluded`) or not: the loop's
     /// starting occlusion, which no event reports. A runner passes its
     /// loop's (`WindowLoopParts::occluded`); otherwise a window made
@@ -1359,21 +1388,48 @@ impl CoreWindow {
         self.phases.dispatch(&mut self.pending, now);
         let dropped = self.phases.text_dropped();
         if dropped != self.text_dropped {
-            // Text the host routed while the focus moved to a node that
-            // takes none is lost (`Event::Text`), until the input barrier
-            // turns such an insert into the key it was (F-213).
+            // A composition, a command or a typed insert of more than one
+            // character the host routed while the focus moved to a node
+            // that takes no text (a typed character goes as its key).
             tracing::warn!(
                 dropped = dropped - self.text_dropped,
                 "text input reached a focus that takes no text and was dropped"
             );
             self.text_dropped = dropped;
         }
+        // Covered, no frame follows to store the slot: it is stored here,
+        // before the host calls, so a host the IME mode's change wakes
+        // reads it. Uncovered, the frame stores it, after them.
+        if self.occluded {
+            self.publish_ime();
+        }
         self.send_host_calls();
     }
 
-    /// Keep the hover chain against the last frame, at `now`.
+    /// What the host's text client answers from, into its slot when it
+    /// changed: after a frame, and after a dispatch while covered, whose
+    /// rects nothing measured.
+    fn publish_ime(&mut self) {
+        if let Some(mut snapshot) = self.phases.take_ime() {
+            snapshot.geometry_ok = !self.occluded;
+            if let Some(slot) = &mut self.ime {
+                slot.store(snapshot);
+                self.ime_unmeasured = self.occluded;
+            }
+        }
+    }
+
+    /// Keep the hover chain against the last frame, at `now`. Its focus
+    /// fallback, or a lease's focus or flags, may change the text owner
+    /// with no frame to follow: then the slot is stored here, before the
+    /// IME mode reaches the host. With no frame waiting, the last frame's
+    /// layout is current, so its rects are measured (at an uncover too).
+    /// With one waiting, that frame stores it.
     fn rehover(&mut self, now: Instant) {
         self.phases.rehover(now);
+        if self.occluded || !(self.resync || self.phases.wants_frame()) {
+            self.publish_ime();
+        }
         self.send_host_calls();
     }
 
@@ -1670,6 +1726,10 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
             WindowEvent::Occluded { occluded: false } => {
                 self.set_occluded(false);
                 self.repaint_owed = true;
+                if std::mem::take(&mut self.ime_unmeasured) {
+                    // The exposure frame stores the answer with its rects.
+                    self.phases.owe_ime();
+                }
             }
             WindowEvent::RedrawRequested => self.repaint_owed = true,
             WindowEvent::DisplayChanged {
@@ -1791,6 +1851,7 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
         }
         self.dispatch(self.now);
         let built = self.frame(target, target_ns);
+        self.publish_ime();
         #[cfg(feature = "metrics")]
         if let Some(mut p) = probe {
             let visits = self.phases.visits();

@@ -7,7 +7,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use super::{KeyboardEvent, MouseButton, ScrollDelta, TextInputEvent};
+use super::{KeyboardEvent, Modifiers, MouseButton, ScrollDelta, TextEntry, TextInputEvent};
 
 /// Event timestamp with two monotonic times and a serializable tick counter.
 ///
@@ -231,6 +231,10 @@ pub enum InputEvent {
     Text {
         /// What it produced.
         input: TextInputEvent,
+        /// Its place in the window's sequence of text inputs.
+        entry: TextEntry,
+        /// Raised inside a key-down, with these modifiers held.
+        typed: Option<Modifiers>,
         /// Event timestamp: the key's OS time when a key raised it, else
         /// its receipt.
         timestamp: EventTimestamp,
@@ -464,6 +468,8 @@ mod tests {
         };
         let _ = InputEvent::Text {
             input: TextInputEvent::Unmark,
+            entry: TextEntry::UNNUMBERED,
+            typed: None,
             timestamp: EventTimestamp::now(),
         };
         let _ = InputEvent::WindowFocusGained {

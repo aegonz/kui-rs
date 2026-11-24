@@ -53,11 +53,14 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+use kui_types::ImeSnapshotLocal;
+
 use super::cx::{BuildCx, Rd};
 use super::edges::Edges;
 use super::lane::{self, Lane};
 use super::{
-    Body, CursorCx, EventCx, MeasureCx, PaintCx, Phases, PlaceCx, PropsCx, SemanticsCx, Tree, seal,
+    Body, CursorCx, EventCx, MeasureCx, PaintCx, Phases, PlaceCx, PropsCx, SemanticsCx,
+    TextInputCx, Tree, seal,
 };
 use crate::input::{CursorIcon, Event, Handled};
 use crate::layout::{ParentData, Size};
@@ -880,6 +883,10 @@ impl<B: Body, P: PartialEq + Send + 'static> Body for Bound<B, P> {
 
     fn cursor(&self, cx: &CursorCx<'_>) -> Option<CursorIcon> {
         self.body.cursor(&cx.with_props(&self.props))
+    }
+
+    fn text_input(&self, cx: &TextInputCx<'_>) -> Option<ImeSnapshotLocal> {
+        self.body.text_input(&cx.with_props(&self.props))
     }
 
     fn bound_body(&self, _: seal::Hidden) -> Option<&dyn Any> {

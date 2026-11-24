@@ -225,7 +225,7 @@ pub(super) struct Win {
     pub(super) phases: Phases,
     delta: FrameDelta,
     pub(super) pending: Pending,
-    log: Log,
+    pub(super) log: Log,
     pub(super) now: Instant,
 }
 

@@ -176,6 +176,12 @@
 //! host. The pointer leaving the window keeps it: the host shows the
 //! window's cursor only over the window.
 //!
+//! **Text input.** Text and editing commands from the host's text system
+//! ([`Input::Text`]) go to the focused node when it has
+//! [`NodeFlags::TEXT_INPUT`], and no further; each one's fate, the barrier
+//! a focus change raises, and the answer the host's text client reads
+//! ([`Phases::take_ime`]) are in `ime`'s doc.
+//!
 //! **Cost.** A frame with no input and no deadline due dispatches nothing.
 //! Input with no press and no focus asked passes over the deadline and the
 //! focus checks. The cursor costs a call per `CURSOR` node asked, at most
@@ -191,12 +197,17 @@
 use std::any::Any;
 use std::time::{Duration, Instant};
 
+mod ime;
+
+pub(in crate::phase) use ime::ImeState;
+pub use ime::TextInputCx;
+
 use super::hit::{Cursor, STACK};
 use super::measure::rect_size;
 use super::{Lease, Marks, Phases, StateId, Tree};
 use crate::input::{
     Button, CursorIcon, Event, FocusCause, Handled, Input, Key, Modifiers, NamedKey, Pending,
-    Point, Stamp, TextEvent, TextInput, WheelPhase,
+    Point, Stamp, TextInput, WheelPhase,
 };
 use crate::layout::Size;
 use crate::node::{NodeFlags, NodeId, NodeTable};
@@ -422,8 +433,8 @@ pub(super) struct InputState {
     text_focus: bool,
     /// Text inputs dropped at a focus that takes no text.
     text_dropped: u64,
-    /// A debug build does not stop at such a drop (tests of it).
-    text_dropped_allowed: bool,
+    /// The text inputs' sequence and the focused text node's answer.
+    ime: ImeState,
 }
 
 impl InputState {
@@ -461,7 +472,7 @@ impl InputState {
             last_user_activity: None,
             text_focus: false,
             text_dropped: 0,
-            text_dropped_allowed: false,
+            ime: ImeState::new(),
         }
     }
 }
@@ -938,16 +949,11 @@ impl Phases {
     }
 
     /// How many text inputs reached a focus that takes no text and were
-    /// dropped (see [`Event::Text`]).
+    /// dropped: a composition, a command, or an insert no key typed or of
+    /// more than one character. A key's one typed character goes as that
+    /// key, a press and its release.
     pub const fn text_dropped(&self) -> u64 {
         self.input.text_dropped
-    }
-
-    /// Let a debug build drop text at a focus that takes no text without
-    /// stopping: for tests of that path.
-    #[cfg(test)]
-    pub(super) const fn allow_text_dropped(&mut self) {
-        self.input.text_dropped_allowed = true;
     }
 
     /// When the input needs a dispatch of its own: an armed long press's
@@ -1192,6 +1198,7 @@ impl Phases {
                 if self.input.buttons != 0 || self.input.captor.is_some() {
                     self.cancel(stamp, now);
                 }
+                self.unmark_owner(stamp, now);
             }
             Input::Key {
                 key,
@@ -1219,44 +1226,8 @@ impl Phases {
                     self.tab(back, stamp, now);
                 }
             }
-            Input::Text { input, .. } => {
-                let event = match input {
-                    TextInput::Insert { .. } => TextEvent::Insert(text),
-                    TextInput::Mark { selected, .. } => TextEvent::Mark { text, selected },
-                    TextInput::Unmark => TextEvent::Unmark,
-                    TextInput::Command(command) => TextEvent::Command(command),
-                };
-                self.text_event(&Event::Text(event), stamp, now);
-            }
+            Input::Text { input, entry, .. } => self.text_input(input, entry, text, stamp, now),
             Input::Modifiers { .. } => {}
-        }
-    }
-
-    /// Text or an editing command: to the focused node when it has
-    /// `TEXT_INPUT`, and no further. Anywhere else it is dropped and
-    /// counted ([`Phases::text_dropped`]): the host routes text only while
-    /// it was told the focus takes text, so a drop means the focus moved
-    /// after the host last heard. A dropped insert loses typed text: until
-    /// the input barrier turns it into the key it was (F-213), a debug
-    /// build stops there. A composition, an unmark or a command loses
-    /// nothing typed.
-    fn text_event(&mut self, event: &Event<'_>, stamp: Stamp, now: Instant) {
-        let takes = self
-            .input
-            .focus
-            .filter(|&node| has(&self.tree.table, node, NodeFlags::TEXT_INPUT));
-        let Some(focus) = takes else {
-            self.input.text_dropped += 1;
-            debug_assert!(
-                self.input.text_dropped_allowed
-                    || !matches!(event, Event::Text(TextEvent::Insert(_))),
-                "text typed at a focus that takes no text: {event:?}"
-            );
-            return;
-        };
-        self.fill_focus_path(focus);
-        if let Some(&hop) = self.input.focus_path.first() {
-            self.deliver(hop, event, stamp, now, false);
         }
     }
 
@@ -1777,13 +1748,17 @@ impl Phases {
         out
     }
 
-    /// Move the focus to `to`: `FocusLost` to the node that had it, then
-    /// `FocusGained` to `to`, moved `by`, visible by its rule (see
-    /// [`Event::FocusGained`]).
+    /// Move the focus to `to`: the framework's unmark to the node that had
+    /// it when it took text, `FocusLost` to it, then `FocusGained` to `to`,
+    /// moved `by`, visible by its rule (see [`Event::FocusGained`]); then
+    /// the text owner is followed (`ime`).
     fn set_focus(&mut self, to: Option<NodeId>, by: FocusCause, stamp: Stamp, now: Instant) {
         let from = self.input.focus;
         if from == to {
             return;
+        }
+        if from.is_some() {
+            self.unmark_owner(stamp, now);
         }
         let visible = match by {
             FocusCause::Keyboard => true,
@@ -1811,6 +1786,7 @@ impl Phases {
             }
         }
         self.input.asked = asked;
+        self.follow_owner();
     }
 
     /// Rebuild the focus path from `node`.
@@ -2131,6 +2107,7 @@ impl Phases {
         if !self.tree.table.contains(hop.node) {
             return (Handled::No, Ask::Nothing);
         }
+        self.text_reached(hop.node, event);
         let index = hop.node.index() as usize;
         let Some(mut body) = self.tree.bodies[index].take() else {
             return (Handled::No, Ask::Nothing);
