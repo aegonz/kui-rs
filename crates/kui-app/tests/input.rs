@@ -78,6 +78,9 @@ struct Board {
     painted: (f32, f32),
     cursor: Option<CursorIcon>,
     typed: usize,
+    /// Its edit count: one for each insert and each key with text
+    /// ([`ImeSnapshotLocal::revision`]).
+    edits: u32,
     /// It answers the text query with its typed length.
     answers: bool,
 }
@@ -93,6 +96,7 @@ impl Board {
             painted: (0.0, 0.0),
             cursor: None,
             typed: 0,
+            edits: 0,
             answers: false,
         }
     }
@@ -171,6 +175,7 @@ impl Body for Board {
             Event::Down { .. } if self.captures => cx.capture(),
             Event::Key { text, .. } | Event::Text(TextEvent::Insert(text)) => {
                 self.typed += text.len();
+                self.edits += u32::from(!text.is_empty());
             }
             _ => {}
         }
@@ -183,6 +188,7 @@ impl Body for Board {
         self.answers.then_some(ImeSnapshotLocal {
             utf16_len: at,
             selected: Utf16Range::empty(at),
+            revision: self.edits,
             ..ImeSnapshotLocal::empty(caret)
         })
     }

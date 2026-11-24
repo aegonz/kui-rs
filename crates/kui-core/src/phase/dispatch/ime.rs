@@ -22,15 +22,18 @@
 //!
 //! **The answer and `foreign`.** The owner is asked for its answer
 //! ([`super::super::Body::text_input`]) only when an input reached it, a
-//! pass other than Semantics ran it, something on its path moved, or the
-//! owner changed. While it is marked, each text input asks it first, so
+//! pass other than Semantics ran it, a lease took its body to change
+//! ([`super::super::Lease::body_mut`]), something on its path moved, or
+//! the owner changed. While it is marked, each text input asks it first, so
 //! an unmark made since its last answer (Escape, a command, another node's
 //! handler or a lease editing it) raises the barrier before the text
 //! input's fate. The core predicts each answer from the last one and the
 //! host's inputs delivered since, applied as sent, on the length, the
-//! selection and the marked range. An answer that differs raises
-//! `foreign`: a command, a click, a program's text, an input the field
-//! rejected or changed. One that lost the mark the prediction kept is an
+//! selection, the marked range and the edit count
+//! ([`ImeSnapshotLocal::revision`]: each insert and mark counts one). An
+//! answer that differs raises `foreign`: a command, a click, a program's
+//! text (one of the same length too), an input the field rejected or
+//! changed. One that lost the mark the prediction kept is an
 //! unmark the UI side made. An owner change raises `foreign` too.
 //!
 //! **Cost.** A text input costs one compare against the barrier and a
@@ -101,12 +104,14 @@ impl ImeState {
     }
 }
 
-/// What an answer predicts: its length, selection and marked range.
+/// What an answer predicts: its length, selection, marked range and edit
+/// count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Expect {
     len: u32,
     selected: Utf16Range,
     marked: Option<Utf16Range>,
+    revision: u32,
 }
 
 impl Expect {
@@ -115,11 +120,13 @@ impl Expect {
             len: answer.utf16_len,
             selected: answer.selected,
             marked: answer.marked,
+            revision: answer.revision,
         }
     }
 
     /// The host's `input` applied as sent: an insert or a mark replaces
-    /// the marked range, else the selection; an unmark keeps the text.
+    /// the marked range, else the selection, and counts one edit; an
+    /// unmark keeps the text.
     fn apply(&mut self, input: TextInput, text: &str) {
         let units = |text: &str| u32::try_from(text.encode_utf16().count()).unwrap_or(u32::MAX);
         let at = self.marked.unwrap_or(self.selected);
@@ -132,6 +139,7 @@ impl Expect {
                     .saturating_add(units(text));
                 self.selected = Utf16Range::empty(end);
                 self.marked = None;
+                self.revision = self.revision.wrapping_add(1);
             }
             TextInput::Mark { selected, .. } => {
                 let n = units(text);
@@ -147,6 +155,7 @@ impl Expect {
                     );
                     self.marked = Some(Utf16Range::new(at.start, at.start.saturating_add(n)));
                 }
+                self.revision = self.revision.wrapping_add(1);
             }
             TextInput::Unmark => self.marked = None,
             // A command changes what the core cannot predict: its answer
@@ -433,8 +442,8 @@ impl Phases {
         }
     }
 
-    /// A pass ran `node`: when it is the owner, it is asked at the next
-    /// take.
+    /// A pass ran `node`, or a lease took its body to change: when it is
+    /// the owner, it is asked at the next take.
     pub(in crate::phase) fn text_ran(&mut self, node: NodeId) {
         if self.input.ime_owner == Some(node) {
             self.input.ime.ask = true;

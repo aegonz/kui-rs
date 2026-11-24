@@ -23,6 +23,15 @@ pub struct ImeSnapshotLocal {
     pub selected: Utf16Range,
     /// The marked text (a composition), if any.
     pub marked: Option<Utf16Range>,
+    /// The field's edit count, wrapping: one more for each insert and each
+    /// mark from the host's text system that it applies, even one that
+    /// leaves the text as it was, and at least one more for each other
+    /// change to its text: a program's, a command's, or one it made to an
+    /// insert or a mark it was sent. An unmark changes no text. The core
+    /// predicts it from the host's inputs, so a change the host did not
+    /// send shows even when it keeps the length, the selection and the
+    /// marked range ("AAPL" set to "MSFT").
+    pub revision: u32,
     /// The caret.
     pub caret: Rect,
     /// The selection's start.
@@ -57,6 +66,7 @@ impl ImeSnapshotLocal {
             utf16_len: 0,
             selected: Utf16Range::empty(0),
             marked: None,
+            revision: 0,
             caret,
             selection_start: caret,
             selection_union: caret,

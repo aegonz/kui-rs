@@ -31,6 +31,8 @@ struct Field {
     buffer: EditBuffer,
     /// It inserts each text twice: a field that changes what it was sent.
     doubles: bool,
+    /// Its edit count ([`ImeSnapshotLocal::revision`]).
+    revision: u32,
     log: super::dispatch_tests::Log,
 }
 
@@ -85,13 +87,24 @@ impl Body for Field {
             Event::Down { .. } => Some(Edit::SetSelection { anchor: 0, head: 0 }),
             _ => None,
         };
-        match edit {
-            Some(edit) => {
-                let _ = self.buffer.apply(edit, &PlainLine);
-                Handled::Yes
-            }
-            None => Handled::No,
-        }
+        let Some(edit) = edit else {
+            return Handled::No;
+        };
+        // One for each insert and mark it was sent, one more for a doubled
+        // insert, and one for any other change to its text.
+        let sent = matches!(
+            *event,
+            Event::Text(TextEvent::Insert(_) | TextEvent::Mark { .. })
+        );
+        let changed = self.doubles && matches!(*event, Event::Text(TextEvent::Insert(_)));
+        let applied = self.buffer.apply(edit, &PlainLine);
+        let edits = if sent {
+            1 + u32::from(changed)
+        } else {
+            u32::from(applied.text)
+        };
+        self.revision = self.revision.wrapping_add(edits);
+        Handled::Yes
     }
 
     fn text_input(&self, cx: &TextInputCx<'_>) -> Option<ImeSnapshotLocal> {
@@ -101,6 +114,7 @@ impl Body for Field {
             utf16_len: u32::try_from(buffer.utf16_len()).unwrap(),
             selected: buffer.utf16_range(buffer.selection().range()),
             marked: buffer.marked().map(|marked| buffer.utf16_range(marked)),
+            revision: self.revision,
             ..ImeSnapshotLocal::empty(caret)
         })
     }
@@ -224,6 +238,7 @@ fn field_in(
         size: Size::new(rect[2], rect[3]),
         buffer: EditBuffer::new(true),
         doubles,
+        revision: 0,
         log: Arc::clone(&w.log),
     };
     let mut lease = w.phases.lease();
@@ -518,6 +533,37 @@ fn foreign_counts_what_the_host_did_not_send_as_applied() {
     );
 }
 
+/// A program's edit that keeps the length, the selection and the marked
+/// range ("AAPL" set to "MSFT") is foreign by the edit count, and the
+/// lease that took the field's body asks it at the next take, with no
+/// frame. A lease on another node asks nothing.
+#[test]
+fn a_programs_edit_of_the_same_length_is_foreign() {
+    let mut t = Ime::new();
+    let aapl = t.fresh(insert, "AAPL");
+    t.w.send(&[aapl]);
+    let before = t.publish().unwrap();
+    assert_eq!(before.foreign, t.first.foreign, "applied as sent");
+    let asks = t.w.phases.ime_asks();
+    let _ = t.w.phases.lease().body_mut::<Field>(t.b);
+    assert_eq!(t.w.phases.take_ime(), None, "another node");
+    assert_eq!(t.w.phases.ime_asks(), asks);
+    {
+        let mut lease = t.w.phases.lease();
+        let field = lease.body_mut::<Field>(t.a).unwrap();
+        let _ = field.buffer.apply(Edit::SetText("MSFT"), &PlainLine);
+        field.revision = field.revision.wrapping_add(1);
+    }
+    let after = t.w.phases.take_ime().expect("asked with no frame");
+    assert_eq!(t.text(t.a), "MSFT");
+    let text = after.text.unwrap();
+    assert_eq!(
+        (text.utf16_len, text.selected, text.marked),
+        (4, Utf16Range::empty(4), None)
+    );
+    assert_eq!(after.foreign, before.foreign + 1, "the same length");
+}
+
 /// The barrier rises when the field unmarks itself: the core asks it
 /// before the next text input, so a continuation in the same dispatch is
 /// already dropped. A window blur unmarks a marked owner the
@@ -716,6 +762,7 @@ fn scrolling_the_owners_parent_publishes_its_new_rects() {
             size: Size::new(100.0, 30.0),
             buffer: EditBuffer::new(true),
             doubles: false,
+            revision: 0,
             log: Arc::clone(&t.w.log),
         };
         let spec = MountSpec {
@@ -863,6 +910,7 @@ impl Body for Replacer {
             size: Size::new(100.0, 30.0),
             buffer: EditBuffer::new(true),
             doubles: false,
+            revision: 0,
             log: Arc::clone(&self.log),
         };
         let spec = MountSpec {
