@@ -11,15 +11,16 @@
 //! frames for [`SLOW`] frames, well within the budget; then the scroll
 //! rests for [`REST`] frames. Frames are paced at 120 Hz; each one's
 //! first-use wait is the window's default. Each phase prints its window
-//! counters and the worker's rasters.
+//! counters, the worker's rasters and the first uses it put behind
+//! prewarm (no slot wanted them any more).
 
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use kui_records::{FrameDelta, GlyphKeyBits, SlotRef};
 use kui_render::{
-    DeviceOptions, DeviceShared, GlyphStats, Raster, RasterOut, RasterSource, RetainedTarget,
-    WindowRenderer,
+    AtlasStats, DeviceOptions, DeviceShared, GlyphStats, Raster, RasterOut, RasterSource,
+    RetainedTarget, WindowRenderer,
 };
 use kui_render_bench::scenes::SceneGrid;
 use kui_render_bench::scenes::glyphs::{GlyphLabels, GlyphStyle, RASTERS};
@@ -67,7 +68,11 @@ impl RasterSource for Gated {
     fn rasterize(&mut self, _key: GlyphKeyBits, out: &mut RasterOut) -> Raster {
         let mut left = self.0.left.lock().unwrap_or_else(PoisonError::into_inner);
         while *left == 0 {
-            left = self.0.more.wait(left).unwrap_or_else(PoisonError::into_inner);
+            left = self
+                .0
+                .more
+                .wait(left)
+                .unwrap_or_else(PoisonError::into_inner);
         }
         *left -= 1;
         drop(left);
@@ -90,20 +95,28 @@ fn scroll_in(delta: &mut FrameDelta, row: u32) {
     }
 }
 
-/// What one phase did: the window's counters and the worker's rasters.
-fn line(phase: &str, before: &GlyphStats, after: &GlyphStats, rastered: u64) -> String {
+/// What one phase did: the window's counters and the atlas's.
+fn line(
+    phase: &str,
+    before: (&GlyphStats, &AtlasStats),
+    after: (&GlyphStats, &AtlasStats),
+) -> String {
+    let (before, atlas) = before;
+    let (after, now) = after;
     let late: Vec<u64> = (0..6)
         .map(|n| after.late_frames[n] - before.late_frames[n])
         .collect();
     format!(
         "{phase:<5} requested {:>4} waited {:>3} timed_out {:>3} overflow {:>4} landed {:>4} \
-         late(1,2,3-4,5-8,9-16,17+) {late:?} pending_at_end {:>4} rastered {rastered:>4}",
+         late(1,2,3-4,5-8,9-16,17+) {late:?} pending_at_end {:>4} rastered {:>4} abandoned {:>4}",
         after.requested - before.requested,
         after.waited - before.waited,
         after.timed_out - before.timed_out,
         after.overflow - before.overflow,
         after.landed - before.landed,
         after.pending,
+        now.rastered - atlas.rastered,
+        now.abandoned - atlas.abandoned,
     )
 }
 
@@ -129,8 +142,7 @@ fn run_once() -> Vec<String> {
     let mut row = 0;
     let mut next = Instant::now();
     for (phase, frames) in [("fling", FLING), ("slow", SLOW), ("rest", REST)] {
-        let before = window.counters().glyphs;
-        let rastered = shared.glyph_atlas_stats().rastered;
+        let before = (window.counters().glyphs, shared.glyph_atlas_stats());
         for frame in 0..frames {
             budget.set(BUDGET);
             delta.reset();
@@ -148,9 +160,8 @@ fn run_once() -> Vec<String> {
             next += FRAME;
             std::thread::sleep(next.saturating_duration_since(Instant::now()));
         }
-        let after = window.counters().glyphs;
-        let rastered = shared.glyph_atlas_stats().rastered - rastered;
-        lines.push(line(phase, &before, &after, rastered));
+        let after = (window.counters().glyphs, shared.glyph_atlas_stats());
+        lines.push(line(phase, (&before.0, &before.1), (&after.0, &after.1)));
     }
     budget.set(u64::MAX);
     stop.stop();
