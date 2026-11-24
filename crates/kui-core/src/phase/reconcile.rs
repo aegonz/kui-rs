@@ -378,6 +378,19 @@ impl BuildCx<'_> {
     }
 }
 
+/// How a reconcile named a child ([`Kids::child_named`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Named {
+    /// A new child, mounted with the spec given: no child of its key had
+    /// its body and props types.
+    Mounted,
+    /// The old child, bound to equal props: a skip.
+    Kept,
+    /// The old child, bound to unequal props: the lanes whose last run
+    /// read them run.
+    Rebound,
+}
+
 /// A reconcile of a node's children ([`BuildCx::children`]). It ends
 /// when it is dropped, unmounting the children it did not name; a panic
 /// that unwinds past it ends it without that.
@@ -437,12 +450,61 @@ impl Kids<'_> {
         props: P,
         make: impl FnOnce() -> B,
     ) -> Result<NodeId, NodeError> {
+        let mut named = Named::Kept;
+        self.name(key, spec, props, make, &mut named)
+    }
+
+    /// [`Self::child_with`], also saying how the child was named: mounted
+    /// with `spec`, kept with equal props, or rebound to unequal ones. A
+    /// builder whose children's flags and reserve follow their props
+    /// applies them only on a rebind: a mount took them from its spec, and
+    /// an equal child's are as they were.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::node::NodeTable::mount`], when it mounts.
+    ///
+    /// # Panics
+    ///
+    /// When `key` names the building node ([`BuildCx::children_of`]).
+    pub fn child_named<B: Body, P: PartialEq + Send + 'static>(
+        &mut self,
+        key: u64,
+        spec: MountSpec,
+        props: P,
+        make: impl FnOnce() -> B,
+    ) -> Result<(NodeId, Named), NodeError> {
+        let mut named = Named::Kept;
+        let node = self.name(key, spec, props, make, &mut named)?;
+        Ok((node, named))
+    }
+
+    /// Name a child for [`Self::child_with`] and [`Self::child_named`],
+    /// writing how into `named` (left as it is for an equal child).
+    ///
+    /// Always inlined into both, and `named` is an out-parameter, so
+    /// [`Self::child_with`], whose `named` is a local it drops, keeps the
+    /// return types it had before `Named` existed, and measures the same
+    /// on `core/reconcile_10k_equal` (+0.01 %, inside the spread). There, a
+    /// field storing the `Named` cost each child about 2 instructions
+    /// (+1.45 %), and returning it in the `Result` about 3 (+2.2 %; its
+    /// spare values likely carry the `Result`'s tag, so it is never dead).
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn name<B: Body, P: PartialEq + Send + 'static>(
+        &mut self,
+        key: u64,
+        spec: MountSpec,
+        props: P,
+        make: impl FnOnce() -> B,
+        named: &mut Named,
+    ) -> Result<NodeId, NodeError> {
         let props = match self.take(key) {
             Some(node) if node == self.building => panic!(
                 "a Build cannot name its own node ({node:?}, key {key}) in a reconcile: its body \
                  is out of the tree while it builds (BuildCx::children_of)"
             ),
-            Some(node) => match self.rebind::<B, P>(node, props) {
+            Some(node) => match self.rebind::<B, P>(node, props, named) {
                 Ok(()) => {
                     self.prev = Some(node);
                     self.nested = false;
@@ -466,6 +528,7 @@ impl Kids<'_> {
         tree.keyed.set(node, key);
         self.prev = Some(node);
         self.nested = false;
+        *named = Named::Mounted;
         Ok(node)
     }
 
@@ -607,10 +670,12 @@ impl Kids<'_> {
         }
     }
 
-    /// Bind `node` to `props`: equal, a skip; unequal, its masked lanes
-    /// dirty. `Err(props)` when it is not a `B` bound to a `P`.
+    /// Bind `node` to `props`: equal, a skip (`named` left as it is,
+    /// [`Named::Kept`]); unequal, its masked lanes dirty (`named` set to
+    /// [`Named::Rebound`]). `Err(props)` when it is not a `B` bound to a
+    /// `P`.
     ///
-    /// Always inlined into its one caller, `child_with`: it runs once per
+    /// Always inlined into its one caller, `name`: it runs once per
     /// named child per re-run, and a call costs each child about 23
     /// instructions (`core/reconcile_10k_equal`, +16 % when the cursor
     /// lookup tipped it out of line).
@@ -620,6 +685,7 @@ impl Kids<'_> {
         &mut self,
         node: NodeId,
         props: P,
+        named: &mut Named,
     ) -> Result<(), P> {
         let tree = &mut *self.tree;
         let body: Option<&mut dyn Any> = tree.bodies[node.index() as usize]
@@ -641,6 +707,7 @@ impl Kids<'_> {
         if !tree.cursor_rebound {
             note_cursor_rebind(tree, node);
         }
+        *named = Named::Rebound;
         Ok(())
     }
 

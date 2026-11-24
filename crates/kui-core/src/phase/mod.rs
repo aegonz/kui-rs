@@ -132,7 +132,7 @@ pub use memo::Memo;
 pub use memo::MemoMutant;
 #[cfg(feature = "mutants")]
 pub use reconcile::ReconcileMutant;
-pub use reconcile::{AlwaysRebuild, Kids};
+pub use reconcile::{AlwaysRebuild, Kids, Named};
 #[doc(hidden)]
 pub use state::__state;
 pub use state::{State, StateCx, StateId, Tracked, Untracked};
