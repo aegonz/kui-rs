@@ -170,6 +170,18 @@ struct Dir {
     key: u64,
     /// Its published segment's key waits for publish.
     key_edit: KeyEdit,
+    /// Its records' base ([`Spot::base`]) from its last Paint, when it is
+    /// not a segment root: kept while `base_scale` is the frame's scale.
+    /// The base is its own offset and those of the non-roots above it, up
+    /// to its root, rounded at the scale. A move of any of them forgets it
+    /// (`Phases::paint_moves` walks every painting node below a moved
+    /// non-root, down to the next roots); a scale change does too, by
+    /// `base_scale`; a mount, a remount included, starts with none. A node
+    /// keeps its parent for life, so nothing else changes it.
+    base: [f32; 2],
+    /// The scale `base` was climbed at; 0, never a scale, when there is
+    /// none.
+    base_scale: f32,
 }
 
 /// How a published segment's new key goes out at publish.
@@ -200,6 +212,8 @@ impl Dir {
         origin_value: [0; 2],
         key: 0,
         key_edit: KeyEdit::None,
+        base: [0.0; 2],
+        base_scale: 0.0,
     };
 }
 
@@ -325,6 +339,12 @@ pub(crate) struct Spot {
     pub(crate) base: [f32; 2],
     pub(crate) row: RowIndex,
     pub(crate) root: bool,
+}
+
+/// `from`'s base: [`climb`]'s sum, in `from`'s root's units.
+fn base_at(table: &NodeTable, rects: &[[f32; 4]], scale: f32, from: NodeId) -> [f32; 2] {
+    let (sum, _) = climb(table, rects, scale, from);
+    [sum[0] / scale, sum[1] / scale]
 }
 
 /// The sum, in whole device pixels, of the offsets of `from` and its
@@ -580,33 +600,78 @@ impl Painter {
     }
 
     /// Where `id`'s records go. Only a node that declared a segment is
-    /// painted, so `id` has one.
+    /// painted, so `id` has one. A non-root's base is the one kept from
+    /// its last Paint at `scale` (`Dir::base`); without one it climbs,
+    /// and keeps what it found. A `recheck` always climbs and keeps
+    /// nothing.
     pub(crate) fn spot(
+        &mut self,
+        id: NodeId,
+        table: &NodeTable,
+        rects: &[[f32; 4]],
+        scale: f32,
+        recheck: bool,
+    ) -> Spot {
+        let Some(dir) = self.entry_mut(id) else {
+            // No entry: only a planted table's stale id is painted so.
+            return Spot {
+                base: base_at(table, rects, scale, id),
+                row: Dir::EMPTY.root_row,
+                root: false,
+            };
+        };
+        let (row, root) = (dir.root_row, dir.origin.is_some());
+        let base = if root {
+            [0.0; 2]
+        } else if dir.base_scale == scale && !recheck {
+            dir.base
+        } else {
+            let base = base_at(table, rects, scale, id);
+            if !recheck {
+                dir.base = base;
+                dir.base_scale = scale;
+            }
+            base
+        };
+        Spot { base, row, root }
+    }
+
+    /// Keep `base` as `id`'s base at `scale`, as its Paint would: for the
+    /// recheck's tests, which give it one no climb finds.
+    #[cfg(test)]
+    pub(crate) fn keep_base_for_test(&mut self, id: NodeId, base: [f32; 2], scale: f32) {
+        let dir = self.entry_mut(id).expect("a painting node");
+        dir.base = base;
+        dir.base_scale = scale;
+    }
+
+    /// Forget `id`'s kept base: it or a non-root above it moved.
+    pub(crate) fn forget_base(&mut self, id: NodeId) {
+        if let Some(dir) = self.entry_mut(id) {
+            dir.base_scale = 0.0;
+        }
+    }
+
+    /// Whether `id` keeps a base at `scale` that a climb now does not find
+    /// (`Phases::recheck_paint`).
+    pub(crate) fn kept_base_differs(
         &self,
         id: NodeId,
         table: &NodeTable,
         rects: &[[f32; 4]],
         scale: f32,
-    ) -> Spot {
-        let dir = self.entry(id).unwrap_or(&Dir::EMPTY);
-        let root = dir.origin.is_some();
-        let base = if root {
-            [0.0; 2]
-        } else {
-            let (sum, _) = climb(table, rects, scale, id);
-            [sum[0] / scale, sum[1] / scale]
-        };
-        Spot {
-            base,
-            row: dir.root_row,
-            root,
-        }
+    ) -> bool {
+        self.entry(id).is_some_and(|dir| {
+            dir.origin.is_none()
+                && dir.base_scale == scale
+                && dir.base != base_at(table, rects, scale, id)
+        })
     }
 
     /// `id`'s Paint returned: cut its records off against the store, and
     /// queue its segment when they differ. Only a node that declared a
-    /// segment is painted; records of any other (a planted table's) are
-    /// dropped.
+    /// segment is painted, so `id` has an entry that paints; a build
+    /// without debug assertions drops the records if it ever has not.
     pub(crate) fn finish(&mut self, id: NodeId) {
         let Some(&dir) = self.entry(id) else {
             self.scratch.clear();

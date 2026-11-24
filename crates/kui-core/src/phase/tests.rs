@@ -1294,6 +1294,24 @@ fn a_build_that_unmounts_its_parent_leaves_nothing() {
     assert!(!w.phases.wants_frame());
 }
 
+/// The recheck compares every painting non-root's kept base with a fresh
+/// climb: a fresh one is not reported, and one no climb finds is, a node
+/// waiting for its Paint included.
+#[test]
+fn a_recheck_reports_a_kept_base_no_climb_finds() {
+    let mut w = Window::new(config(), 2, 0);
+    let st = w.st;
+    let leaf = w.mount(painting(1), Cutter::new(st));
+    assert_eq!(w.phases.recheck_paint(), [], "a kept base, fresh");
+    let scale = w.phases.layout.scale;
+    w.phases.tree.paint.keep_base_for_test(leaf, [5.0, 0.0], scale);
+    assert_eq!(w.phases.recheck_paint(), [leaf], "a stale kept base");
+    w.phases
+        .lease()
+        .dirty(leaf, LaneBits::from_bits(1 << PAINT));
+    assert_eq!(w.phases.recheck_paint(), [leaf], "waiting for its Paint");
+}
+
 /// A Build that unmounts a sibling that built this frame and one still to
 /// build: neither runs again, and neither leaves an edge or work; the
 /// cutter itself paints on.

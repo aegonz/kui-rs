@@ -463,6 +463,102 @@ fn a_move_walks_only_where_something_paints() {
     assert_eq!(w.written(), [painter.index()]);
 }
 
+/// A move is listed by what a node holds now: a painting leaf mounted
+/// frames later under a settled plain branch makes the branch's move
+/// listed, and the leaf re-records at its new base; a plain container
+/// mounted in a slot such a branch left lists no move.
+#[test]
+fn a_late_painting_mount_lists_moves_above_it_and_a_reused_slot_starts_plain() {
+    let mut w = Window::new();
+    let root = w.root();
+    let plain = w.mount(root, container(), Tile::default());
+    let mid = w.mount(plain, container(), Tile::default());
+    for _ in 0..3 {
+        w.frame();
+    }
+    let late = w.mount(mid, leaf(), Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 1));
+    w.frame();
+    w.edit(root, PLACE_LANE, |tile| tile.at = vec![[3.0, 0.0]]);
+    let before = w.stats();
+    assert!(w.frame().shown);
+    assert_eq!(w.phases.moved(), [plain]);
+    assert_eq!(w.stats().moves_listed - before.moves_listed, 1, "listed");
+    assert_eq!(w.stats().move_rerecords - before.move_rerecords, 1);
+    assert_eq!(w.written(), [late.index()]);
+    assert_eq!(w.quads(late)[0].rect, [3.0, 0.0, 4.0, 1.0]);
+    // The branch goes, and a plain container takes one of its slots.
+    w.phases.lease().unmount(plain).expect("an unmount");
+    w.frame();
+    let before = w.stats();
+    let reused = w.mount(root, container(), Tile::default());
+    assert!(
+        [plain, mid, late]
+            .iter()
+            .any(|node| node.index() == reused.index()),
+        "a slot the branch left is reused"
+    );
+    w.frame();
+    w.edit(root, PLACE_LANE, |tile| tile.at = vec![[5.0, 0.0]]);
+    assert!(!w.frame().shown, "a plain move draws nothing");
+    assert_eq!(w.phases.moved(), [reused]);
+    assert_eq!(w.stats().moves_listed, before.moves_listed, "is not listed");
+}
+
+/// A painting leaf keeps its base between Paints at one place, and the
+/// base is forgotten when a node above it moves: the leaf, two plain
+/// containers below the node that moves and itself untouched, re-records
+/// at its new base, and the window then draws what a fresh window built
+/// with the new places draws. Every kept base matches a fresh climb.
+#[test]
+fn a_leaf_under_a_moved_ancestor_draws_as_a_fresh_window() {
+    /// The root places `a` at `at`; `a` places `b` at (3, 4) and `b` the
+    /// leaf at (1.5, 2.5).
+    fn build(w: &mut Window, at: [f32; 2]) -> NodeId {
+        let root = w.root();
+        w.edit(root, PLACE_LANE, |tile| tile.at = vec![at]);
+        let a = w.mount(
+            root,
+            container(),
+            Tile {
+                at: vec![[3.0, 4.0]],
+                ..Tile::default()
+            },
+        );
+        let b = w.mount(
+            a,
+            container(),
+            Tile {
+                at: vec![[1.5, 2.5]],
+                ..Tile::default()
+            },
+        );
+        w.mount(b, leaf(), Tile::new(&[[0.0, 0.0, 2.0, 2.0]], 2))
+    }
+    let mut w = Window::new();
+    let leaf = build(&mut w, [10.0, 20.0]);
+    w.frame();
+    assert_eq!(w.quads(leaf)[0].rect, [14.5, 26.5, 16.5, 28.5]);
+    // A Paint at an unchanged place, for a reason of its own: the kept
+    // base.
+    w.edit(leaf, PAINT_LANE, |tile| tile.slot = 3);
+    assert!(w.frame().shown);
+    assert_eq!(w.quads(leaf)[0].rect, [14.5, 26.5, 16.5, 28.5]);
+    assert_eq!(w.phases.recheck_paint(), []);
+    // The top container moves; the leaf is untouched.
+    let root = w.root();
+    w.edit(root, PLACE_LANE, |tile| tile.at = vec![[30.5, 7.0]]);
+    let paints = w.tile(leaf).paints;
+    assert!(w.frame().shown);
+    assert_eq!(w.tile(leaf).paints, paints + 1, "re-recorded");
+    assert_eq!(w.quads(leaf)[0].rect, [35.0, 13.5, 37.0, 15.5]);
+    assert_eq!(w.phases.recheck_paint(), [], "every kept base is fresh");
+    let mut fresh = Window::new();
+    let other = build(&mut fresh, [30.5, 7.0]);
+    fresh.edit(other, PAINT_LANE, |tile| tile.slot = 3);
+    fresh.frame();
+    assert_eq!(drawn(&w.phases), drawn(&fresh.phases));
+}
+
 /// A child's records add the offsets of the nodes up to its root, each
 /// rounded to whole device pixels and divided by the scale once.
 #[test]
