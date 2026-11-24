@@ -1324,6 +1324,7 @@ dependencies = [
  "anyhow",
  "clap",
  "criterion",
+ "kui-app",
  "kui-core",
  "kui-counters",
  "kui-frame",

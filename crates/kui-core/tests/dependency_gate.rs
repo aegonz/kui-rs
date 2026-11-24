@@ -32,9 +32,11 @@
 //!   ([`RENDERERS`]): `kui-render` only `kui-records` and `kui-types`; the
 //!   renderer bench also the crates the timing check steps (the core with
 //!   its text engine, the host and its frame crate), the counters and the
-//!   perf schema, and no other KUI crate, through any feature. (The
-//!   bench's own test, `tests/headless.rs`, holds its window crates to
-//!   kui-host and first light.)
+//!   perf schema, and no other KUI crate, through any feature, but
+//!   `kui-app` behind `first-light-glyphs` alone (the glyph read's raster
+//!   source): the bench's default build and its plain `first-light` build
+//!   do not link it. (The bench's own test, `tests/headless.rs`, holds its
+//!   window crates to kui-host and first light.)
 //! - **`kui-oracle`**, the pixel oracle the renderer is judged against,
 //!   reaches no KUI crate but `kui-records` and `kui-types` and no GPU or
 //!   window crate: it shares nothing with what it judges.
@@ -139,6 +141,13 @@ const RENDERERS: &[(&str, &[&str])] = &[
             "kui-render",
             "kui-text",
             "kui-types",
+            // The glyph read's raster source (F-351): it needs kui-text and
+            // kui-render, which may not reach each other, so it lives above
+            // both, in kui-app. Optional, behind the bench's
+            // `first-light-glyphs` feature alone, through kui-app's
+            // `testing` accessor
+            // (`the_renderer_bench_links_kui_app_only_for_the_glyph_read`).
+            "kui-app",
         ],
     ),
 ];
@@ -156,20 +165,16 @@ struct Graph {
 /// The workspace's `cargo metadata`, every feature on, read once per run.
 fn metadata() -> &'static Value {
     static METADATA: OnceLock<Value> = OnceLock::new();
-    METADATA.get_or_init(read_metadata)
+    METADATA.get_or_init(|| read_metadata(&["--all-features"]))
 }
 
-fn read_metadata() -> Value {
+/// `cargo metadata` with `features` (its feature arguments).
+fn read_metadata(features: &[&str]) -> Value {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
     let output = Command::new(cargo)
-        .args([
-            "metadata",
-            "--format-version",
-            "1",
-            "--all-features",
-            "--offline",
-        ])
+        .args(["metadata", "--format-version", "1", "--offline"])
+        .args(features)
         .arg("--manifest-path")
         .arg(&manifest)
         .output()
@@ -185,11 +190,10 @@ fn read_metadata() -> Value {
 /// The resolved graph over normal edges, built once per run.
 fn graph() -> &'static Graph {
     static GRAPH: OnceLock<Graph> = OnceLock::new();
-    GRAPH.get_or_init(build_graph)
+    GRAPH.get_or_init(|| build_graph(metadata()))
 }
 
-fn build_graph() -> Graph {
-    let metadata = metadata();
+fn build_graph(metadata: &Value) -> Graph {
     let names: HashMap<String, String> = metadata["packages"]
         .as_array()
         .expect("packages")
@@ -538,6 +542,35 @@ fn renderer_crates_reach_only_their_kui_crates() {
          transitively):\n{}",
         offenders.join("\n")
     );
+}
+
+/// The bench links kui-app for first-light's glyph read only: its
+/// default build and its plain `first-light` build (every first-light arm
+/// that is not a glyph read) resolve without it, so their binaries stay
+/// what they were. The controls: both walks reach wgpu (a walk that
+/// stopped short fails), and `first-light-glyphs` does reach kui-app.
+#[test]
+fn the_renderer_bench_links_kui_app_only_for_the_glyph_read() {
+    for (build, features) in [
+        ("default", &[][..]),
+        (
+            "first-light",
+            &["--features", "kui-render-bench/first-light"][..],
+        ),
+    ] {
+        let graph = build_graph(&read_metadata(features));
+        let names = reached(&graph, "kui-render-bench");
+        assert!(names.contains("wgpu"), "{build}: {names:?}");
+        assert!(
+            !names.contains("kui-app"),
+            "the bench's {build} build links kui-app"
+        );
+    }
+    let glyphs = build_graph(&read_metadata(&[
+        "--features",
+        "kui-render-bench/first-light-glyphs",
+    ]));
+    assert!(reached(&glyphs, "kui-render-bench").contains("kui-app"));
 }
 
 #[test]

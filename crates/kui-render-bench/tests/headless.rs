@@ -626,10 +626,31 @@ fn the_wake_arms_run_and_report_their_rows() {
     }
 }
 
+/// The packages `bench`'s `feature` names with `dep:` entries.
+fn feature_deps<'a>(bench: &'a Value, feature: &str) -> BTreeSet<&'a str> {
+    let keys: Vec<&str> = bench["features"][feature]
+        .as_array()
+        .unwrap_or_else(|| panic!("a `{feature}` feature"))
+        .iter()
+        .filter_map(|entry| entry.as_str()?.strip_prefix("dep:"))
+        .collect();
+    bench["dependencies"]
+        .as_array()
+        .expect("dependencies")
+        .iter()
+        .filter(|d| {
+            let key = d["rename"].as_str().or_else(|| d["name"].as_str());
+            key.is_some_and(|key| keys.contains(&key))
+        })
+        .filter_map(|d| d["name"].as_str())
+        .collect()
+}
+
 /// The bench links no window system of its own: no `winit` and no AppKit,
 /// except through its `first-light` feature (the demo window's binary,
-/// whose dependencies are exactly `kui-frame`, `objc2-app-kit` and `winit`)
-/// and through kui-host, the window host, whose loop the timing check's
+/// whose dependencies are exactly `kui-frame`, `objc2-app-kit` and `winit`),
+/// its `first-light-glyphs` feature (the glyph scenes' raster worker, in
+/// kui-app, which links winit for its own windows) and through kui-host, the window host, whose loop the timing check's
 /// `host/` workloads step with no window. Which KUI crates the bench may
 /// reach is kui-core's dependency gate's rule
 /// (`crates/kui-core/tests/dependency_gate.rs`).
@@ -692,36 +713,33 @@ fn the_bench_reaches_no_window_crate() {
         .find_map(|(id, name)| (*name == "kui-render-bench").then_some(*id))
         .expect("kui-render-bench in the graph");
     // The direct edges only the `first-light` feature (the demo window)
-    // enables are not followed.
+    // and `first-light-glyphs` (its glyph scenes) enable are not followed.
     let bench = metadata["packages"]
         .as_array()
         .expect("packages")
         .iter()
         .find(|p| p["name"] == "kui-render-bench")
         .expect("the bench package");
-    let keys: Vec<&str> = bench["features"]["first-light"]
-        .as_array()
-        .expect("a `first-light` feature")
-        .iter()
-        .filter_map(|entry| entry.as_str()?.strip_prefix("dep:"))
-        .collect();
-    let first_light: BTreeSet<&str> = bench["dependencies"]
-        .as_array()
-        .expect("dependencies")
-        .iter()
-        .filter(|d| {
-            let key = d["rename"].as_str().or_else(|| d["name"].as_str());
-            key.is_some_and(|key| keys.contains(&key))
-        })
-        .filter_map(|d| d["name"].as_str())
-        .collect();
+    let feature_deps = |feature| feature_deps(bench, feature);
     // The walk below does not follow these edges, so a new one is listed
     // here only once it is checked to open no window outside the demo.
     assert_eq!(
-        first_light,
+        feature_deps("first-light"),
         BTreeSet::from(["kui-frame", "objc2-app-kit", "winit"]),
         "first light's dependencies changed"
     );
+    // kui-app links winit for the windows it runs; the glyph scenes use
+    // only its raster worker (kui-core's dependency gate keeps it out of
+    // every other build).
+    assert_eq!(
+        feature_deps("first-light-glyphs"),
+        BTreeSet::from(["kui-app"]),
+        "the glyph scenes' dependencies changed"
+    );
+    let first_light: BTreeSet<&str> = feature_deps("first-light")
+        .union(&feature_deps("first-light-glyphs"))
+        .copied()
+        .collect();
     // The packages reached from the bench's other direct edges, less
     // `skip`. Walk by package id: two versions of one crate are two
     // packages.

@@ -33,6 +33,12 @@ first-light = [
     "dep:winit",
     "dep:objc2-app-kit-03",
 ]
+# First light's glyph scenes (F-351): the product's raster worker and
+# source through kui-app's `testing` accessor, and the renderer's
+# `metrics` (the first-use waits' lengths). A feature of its own, so every
+# other first-light arm builds as it did: no kui-app and no `metrics`
+# clock reads on its frames (kui-core's dependency gate holds both).
+first-light-glyphs = ["first-light", "metrics", "dep:kui-app"]
 
 [dependencies]
 # The paired timing check's driver (`ab`).
@@ -65,6 +71,8 @@ serde_json.workspace = true
 wgpu.workspace = true
 # First light only.
 kui-frame = { workspace = true, optional = true }
+# First light's glyph scenes only (`first-light-glyphs`).
+kui-app = { workspace = true, optional = true, features = ["testing"] }
 winit = { workspace = true, optional = true }
 
 # The whole-submit bracket: empty sentinel command buffers on wgpu's Metal
