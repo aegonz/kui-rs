@@ -21,11 +21,17 @@
 //! `GPUEndTime` among them as the frame's GPU end, with no sentinel of its
 //! own: no work the frame recorded ends later, whatever Metal overlaps.
 //!
-//! Each note costs a downcast, a retain and a push (inline up to four per
-//! command buffer, then one allocation); the release follows when the notes
-//! drop. Every Metal encoder pays it, armed or not: a submit on a thread
-//! that is not armed drops its notes.
+//! Each note costs a downcast, a retain and a push; the release follows
+//! when the notes drop. Every Metal encoder pays it, armed or not: a submit
+//! on a thread that is not armed drops its notes. An encoder holds its
+//! notes boxed ([`NotesBox`]), so that every wgpu-core structure an encoder
+//! moves through grows by one pointer, not by the notes' inline room: held
+//! inline, six such copies a frame cost KUI's render rows 288 bytes a
+//! frame. The boxes come from the creating thread's spares ([`notes_box`])
+//! and go back to the submitting thread's ([`spare`]), so a thread that
+//! creates and submits its encoders allocates none in a steady frame.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 
@@ -55,15 +61,47 @@ unsafe impl Sync for Noted {}
 /// One command buffer's notes, in the order its encoder closed them.
 pub(crate) type Notes = SmallVec<[Noted; 4]>;
 
+/// An encoder's notes, boxed (see the module docs).
+pub(crate) type NotesBox = Box<Notes>;
+
+/// The most emptied boxes a thread keeps for its next encoders.
+const SPARES: usize = 8;
+
 std::thread_local! {
     static ARMED: Cell<bool> = const { Cell::new(false) };
     static ENDS: RefCell<Vec<FrameEnd>> = const { RefCell::new(Vec::new()) };
+    static SPARE: RefCell<Vec<NotesBox>> = const { RefCell::new(Vec::new()) };
+}
+
+/// An empty notes box for a new encoder: one this thread handed back
+/// ([`spare`]), else a new one.
+pub(crate) fn notes_box() -> NotesBox {
+    SPARE
+        .try_with(|spare| spare.borrow_mut().pop())
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+/// Hand `notes` back, emptied (its buffers released, its room kept), for
+/// this thread's next encoder; dropped when the thread keeps [`SPARES`].
+pub(crate) fn spare(mut notes: NotesBox) {
+    notes.clear();
+    let _ = SPARE.try_with(|spare| {
+        let mut spare = spare.borrow_mut();
+        if spare.len() < SPARES {
+            if spare.capacity() == 0 {
+                spare.reserve_exact(SPARES);
+            }
+            spare.push(notes);
+        }
+    });
 }
 
 /// Note the Metal command buffer `encoder` is recording into, retained,
 /// when `notes` still takes notes (`None` after the submit took them) and
 /// the encoder is Metal's and records into one.
-pub(crate) fn note(notes: &mut Option<Notes>, encoder: &dyn hal::DynCommandEncoder) {
+pub(crate) fn note(notes: &mut Option<NotesBox>, encoder: &dyn hal::DynCommandEncoder) {
     let Some(notes) = notes else {
         return;
     };

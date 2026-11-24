@@ -656,9 +656,10 @@ pub(crate) struct InnerCommandEncoder {
     /// buffer's handle private). `Queue::submit` takes them before its
     /// transit buffer joins and leaves `None`, so the transit and present
     /// buffers it adds are never noted. `None` from the start for
-    /// wgpu-core's own pending-writes encoder.
+    /// wgpu-core's own pending-writes encoder. Boxed, from the thread's
+    /// spares (`kui::notes_box`), so that this struct grows by a pointer.
     #[cfg(all(metal, feature = "std"))]
-    pub(crate) kui_notes: Option<crate::kui::Notes>,
+    pub(crate) kui_notes: Option<crate::kui::NotesBox>,
 }
 
 impl InnerCommandEncoder {
@@ -1006,7 +1007,7 @@ impl CommandEncoder {
                         api: EncodingApi::Undecided,
                         label: label.to_string(),
                         #[cfg(all(metal, feature = "std"))]
-                        kui_notes: Some(crate::kui::Notes::new()),
+                        kui_notes: Some(crate::kui::notes_box()),
                     },
                     trackers: Tracker::new(
                         device.ordered_buffer_usages,
