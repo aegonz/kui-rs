@@ -237,3 +237,41 @@ fn start_up_costs() {
         );
     }
 }
+
+/// How many shapes the `core/layout_text_*` loads make once warm, in the
+/// window engine's cache: the shapes made and evicted over 4,096 frames,
+/// after 2,048 frames that fill the cache and take the resizing load
+/// twice round its 1,024 widths. A load asks the same lookups whatever the
+/// cache keeps, so fewer shapes is a higher hit rate. The resizing load
+/// cycles 10,240 note shapes besides its 990 one-line labels, more than
+/// the cache holds: the row that shows what the cache's eviction keeps.
+/// Long, so ignored: run it in release with `--ignored --nocapture`.
+#[test]
+#[ignore = "long: run in release with --ignored --nocapture"]
+fn the_text_loads_shapes_once_warm() {
+    use kui_core::ab::{TextLoad, TextStep};
+
+    const WARM: u64 = 2_048;
+    const FRAMES: u64 = 4_096;
+    for (name, step) in [
+        ("layout_text_1k", TextStep::Tick),
+        ("layout_text_resize_1k", TextStep::Resize),
+        ("layout_text_resize_seen_1k", TextStep::ResizeSeen),
+    ] {
+        let mut load = TextLoad::new(step, library());
+        for k in 1..=WARM {
+            load.frame(k);
+        }
+        let (shapes, evictions) = load.shapes();
+        for k in WARM + 1..=WARM + FRAMES {
+            load.frame(k);
+        }
+        let (made, evicted) = load.shapes();
+        let (made, evicted) = (made - shapes, evicted - evictions);
+        println!(
+            "{name}: {made} shapes, {evicted} evictions in {FRAMES} frames once warm \
+             ({:.2} shapes a frame)",
+            made as f64 / FRAMES as f64
+        );
+    }
+}
