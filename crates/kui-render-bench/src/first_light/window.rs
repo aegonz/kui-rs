@@ -1038,7 +1038,7 @@ impl App {
             self.glyphs = Some(glyph_core::GlyphDevice::start(&self.shared)?);
         }
         let device = self.glyphs.as_ref().expect("started above");
-        let keys = device.keys(&self.shared, core.meta.scale as f32)?;
+        let keys = device.keys(&self.shared, core.scene.scale())?;
         if args.scene == Scene::GlyphsEcho && args.echo_arm == super::args::EchoArm::Input {
             let (poster, posts) = (events.clone(), Arc::clone(bridge));
             let (seed, period) = (args.jitter_seed, core.meta.pace_period_ns);
@@ -1494,7 +1494,7 @@ impl FirstLight {
         keys: (super::glyph_scene::GlyphKeys, serde_json::Value),
         wake: &Arc<WakeSlot>,
     ) -> Self {
-        let scale = self.meta.scale as f32;
+        let scale = self.scene.scale();
         let config = super::glyph_scene::config(scale, self.args.first_use_wait());
         self.window = WindowRenderer::new(&self.shared, config);
         self.delta = super::glyph_scene::delta();

@@ -91,6 +91,11 @@ impl DemoScene {
         self.height
     }
 
+    /// Device pixels per point.
+    pub const fn scale(&self) -> f32 {
+        self.scale
+    }
+
     /// The target's size in device pixels.
     pub fn target_size(&self) -> (u32, u32) {
         let px = |points: f32| ((points * self.scale).round() as u32).max(1);
