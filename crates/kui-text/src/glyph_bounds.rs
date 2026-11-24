@@ -16,6 +16,11 @@
 //! that about once); a new colour glyph, which is drawn to be measured,
 //! 13 to 23 µs at 13 to 24 px and 0.27 to 0.39 ms at 80 to 160 px. A shape
 //! hit measures nothing.
+//!
+//! Hinted and unhinted keys are two keys, each measured from the outline
+//! it rasters to. The engine's shapes are unhinted from 1.5x and past
+//! 24 px (F-305): their outlines set no hinting up, so the slow case above
+//! is a hinted key's, at 1x up to 24 px.
 
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
@@ -256,7 +261,10 @@ mod tests {
     }
 
     /// Every key of `texts` shaped in `styles` at `sizes` and `scales`,
-    /// hinted and not: the measured box is the drawn box.
+    /// hinted, unhinted and as a pixel font: the measured box is the drawn
+    /// box. The shape picks hinting by its scale and size (F-305: unhinted
+    /// from 1.5x and past 24 px), so each form is made from the key with
+    /// the flag cleared, and every size is measured both ways.
     fn check(
         engine: &mut TextEngine,
         styles: &[TextStyle],
@@ -275,10 +283,13 @@ mod tests {
                     for text in texts {
                         let shaped = engine.shape_style(text, &style, None, scale).clone();
                         for run in shaped.glyph_runs() {
-                            for (key, _) in run.located() {
+                            for (given, _) in run.located() {
+                                let flags =
+                                    given.flags().difference(CacheKeyFlags::DISABLE_HINTING);
+                                let key = given.with_flags(flags);
                                 let unhinted =
-                                    key.with_flags(key.flags() | CacheKeyFlags::DISABLE_HINTING);
-                                let pixel = key.with_flags(key.flags() | CacheKeyFlags::PIXEL_FONT);
+                                    key.with_flags(flags | CacheKeyFlags::DISABLE_HINTING);
+                                let pixel = key.with_flags(flags | CacheKeyFlags::PIXEL_FONT);
                                 for key in [key, unhinted, pixel] {
                                     if !done.insert(key) {
                                         continue;

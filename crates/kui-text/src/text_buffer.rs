@@ -5,8 +5,8 @@
 //! made from it; the numeric probe builds them to read a face's digits.
 
 use cosmic_text::{
-    Attrs, Buffer, Family, Feature, FeatureTag, FontFeatures, FontSystem as CosmicFontSystem,
-    LineEnding, LineIter, Metrics, Shaping, Style, Weight,
+    Attrs, Buffer, CacheKeyFlags, Family, Feature, FeatureTag, FontFeatures,
+    FontSystem as CosmicFontSystem, LineEnding, LineIter, Metrics, Shaping, Style, Weight,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -40,14 +40,28 @@ pub(crate) struct TextBuffer {
 
 impl TextBuffer {
     /// Shape `text` in `style` at `max_width` device pixels, or unbounded
-    /// when it is `None`. An engine hands a whole width
-    /// ([`WidthKey::shaping_width`](crate::WidthKey)); a non-finite one is
-    /// taken as unbounded.
+    /// when it is `None`, its glyphs hinted at every size. An engine hands
+    /// a whole width ([`WidthKey::shaping_width`](crate::WidthKey)); a
+    /// non-finite one is taken as unbounded.
     pub fn new(
         font_system: &mut CosmicFontSystem,
         text: &str,
         style: &TextStyle,
         max_width: Option<f32>,
+    ) -> Self {
+        Self::with_flags(font_system, text, style, max_width, CacheKeyFlags::empty())
+    }
+
+    /// Create a new text buffer whose glyphs carry `flags` as cache-key
+    /// flags: the engine's shapes pass F-305's hinting flag
+    /// ([`crate::raster::hinting`]). cosmic-text adds synthesized italic
+    /// to them where a face needs it.
+    pub(crate) fn with_flags(
+        font_system: &mut CosmicFontSystem,
+        text: &str,
+        style: &TextStyle,
+        max_width: Option<f32>,
+        flags: CacheKeyFlags,
     ) -> Self {
         crate::note_shape();
         let display_text = match max_width.filter(|width| width.is_finite()) {
@@ -84,7 +98,7 @@ impl TextBuffer {
         } else {
             max_width.filter(|width| width.is_finite())
         };
-        let buffer = shape_buffer(font_system, &display_text, style, width);
+        let buffer = shape_buffer(font_system, &display_text, style, width, flags);
 
         // Calculate the actual size
         let size = measure_buffer(&buffer, style.shape.max_lines, style.shape.letter_spacing);
@@ -200,11 +214,15 @@ impl TextBuffer {
 /// GPU-17: bidi paragraph separators cosmic-text keeps inside a line are
 /// mapped first (see `crate::separators`); this is the only `set_text` on
 /// the production shaping path, so every shape kui makes is guarded.
+///
+/// Its glyphs carry `flags` as cache-key flags. A shape made only to be
+/// measured (an ellipsis probe) passes none: the flags move no glyph.
 fn shape_buffer(
     font_system: &mut CosmicFontSystem,
     text: &str,
     style: &TextStyle,
     width: Option<f32>,
+    flags: CacheKeyFlags,
 ) -> Buffer {
     let metrics = Metrics::new(style.font_size, style.font_size * style.shape.line_height);
     // `Buffer::new` would first shape an empty line in `Attrs::new()`: a
@@ -214,7 +232,7 @@ fn shape_buffer(
     let mut buffer = Buffer::new_empty(metrics);
     buffer.set_size(width, None);
 
-    let attrs = text_style_to_attrs(style);
+    let attrs = text_style_to_attrs(style).cache_key_flags(flags);
     let shaping = match style.shape.shaping {
         TextShaping::Advanced | TextShaping::Numeric => Shaping::Advanced,
         TextShaping::Basic => Shaping::Basic,
@@ -268,7 +286,7 @@ fn measure_single_line_width(
     style: &TextStyle,
 ) -> f32 {
     measure_buffer(
-        &shape_buffer(font_system, text, style, None),
+        &shape_buffer(font_system, text, style, None, CacheKeyFlags::empty()),
         1,
         style.shape.letter_spacing,
     )
@@ -307,6 +325,7 @@ fn ellipsize_to_max_lines(
             candidate,
             style,
             Some(max_width),
+            CacheKeyFlags::empty(),
         )) <= line_budget
     };
 

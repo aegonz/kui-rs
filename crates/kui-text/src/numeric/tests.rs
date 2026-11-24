@@ -168,34 +168,54 @@ fn the_glyph_prewarm_gives_a_numeric_style_its_moved_signs() {
 
 /// For one price, an engine's shape, its table's placement and its glyph
 /// prewarm give the same keys: the engine stamps the face index and tag
-/// its table copied, and the prewarm holds them.
+/// its table copied, and the prewarm holds them. All three carry one
+/// hinting flag (F-305): hinted at 1x up to 24 px, unhinted from 1.5x or
+/// past 24 px.
 #[test]
 fn a_price_s_keys_agree_across_shape_table_and_prewarm() {
     let library = library_of(Face::A);
     let style = numeric_style(Face::A.family());
+    // (style size, scale, unhinted): 13 px at 1x and at 2x (26 px), 32 px
+    // at 1x; 11 px at 2x (22 px: the scale alone unhints it) and 24 px at
+    // 1x (the last hinted size).
+    let cases = [
+        (13.0, 1.0, false),
+        (13.0, 2.0, true),
+        (32.0, 1.0, true),
+        (11.0, 2.0, true),
+        (24.0, 1.0, false),
+    ];
     let mut declared = crate::DeclaredStyles::new();
-    let id = declared.declare(&style);
+    let ids = cases.map(|(size, ..)| declared.declare(&style.font_size(size)));
     let (mut engine, _) = TextEngine::prepared(&library, &declared);
-    let table = wait_for_table(&mut engine, id);
-    let scale = 2.0;
-    let mut prewarmed = Vec::new();
-    engine.prewarm_glyphs(scale, &mut prewarmed);
+    let table = wait_for_table(&mut engine, ids[0]);
     let price = "187.42 -0.05%";
-    let size = style.font_size * scale;
-    let mut placed = [GlyphPlace::default(); 16];
-    table
-        .place(price.as_bytes(), size, &mut placed)
-        .expect("every byte accepted");
-    let shaped = engine.shape(price, id, None, scale).expect("declared");
-    let run = shaped.displayed_runs().first().expect("one line");
-    let theirs: Vec<_> = run.located().collect();
-    let ours: Vec<_> = placed[..price.len()]
-        .iter()
-        .map(|glyph| table.locate(glyph, size, run.line_y()))
-        .collect();
-    assert_eq!(ours, theirs);
-    for (key, _) in &ours {
-        assert!(prewarmed.contains(key), "{key:?}");
+    for ((size, scale, unhinted), id) in cases.into_iter().zip(ids) {
+        let case = format!("{size} px at {scale}x");
+        assert_eq!(engine.numeric(id), Some(&table), "{case}: one table a face");
+        let mut prewarmed = Vec::new();
+        engine.prewarm_glyphs(scale, &mut prewarmed);
+        let device = size * scale;
+        let mut placed = [GlyphPlace::default(); 16];
+        table
+            .place(price.as_bytes(), device, &mut placed)
+            .expect("every byte accepted");
+        let shaped = engine.shape(price, id, None, scale).expect("declared");
+        let run = shaped.displayed_runs().first().expect("one line");
+        let theirs: Vec<_> = run.located().collect();
+        let ours: Vec<_> = placed[..price.len()]
+            .iter()
+            .map(|glyph| table.locate(glyph, device, scale, run.line_y()))
+            .collect();
+        assert_eq!(ours, theirs, "{case}");
+        for (key, _) in &ours {
+            assert!(prewarmed.contains(key), "{case}: {key:?}");
+            assert_eq!(
+                key.flags().contains(CacheKeyFlags::DISABLE_HINTING),
+                unhinted,
+                "{case}: {key:?}"
+            );
+        }
     }
 }
 
@@ -827,18 +847,18 @@ fn the_table_places_long_strings_at_the_shapes_width() {
     let table = prove_face(&library, &style);
     let mut fonts = library.font_system();
     let mut out = [GlyphPlace::default(); 32];
-    for (text, size) in [
-        ("12.5% 100% 12.5% 100%", 10.9375),
-        ("12.5% 187.42 12.5% 187.42", 20.0),
-        ("12.5% 187.42 12.5% 187.42", 28.0),
-        ("12.5% 3.14159 12.5% 3.14159", 20.0),
+    for (text, size, scale) in [
+        ("12.5% 100% 12.5% 100%", 10.9375, 1.25),
+        ("12.5% 187.42 12.5% 187.42", 20.0, 1.0),
+        ("12.5% 187.42 12.5% 187.42", 28.0, 2.0),
+        ("12.5% 3.14159 12.5% 3.14159", 20.0, 1.0),
     ] {
         let mut scaled = style;
         scaled.font_size = size;
         let right = table
             .place(text.as_bytes(), size, &mut out)
             .unwrap_or_else(|| panic!("{text:?}: the table places every byte"));
-        let shaped = ShapedText::from_buffer(&TextBuffer::new(&mut fonts, text, &scaled, None));
+        let shaped = engine_shape(&mut fonts, text, &scaled, scale);
         let line_height = size * scaled.shape.line_height;
         assert_eq!(
             differs(
@@ -846,7 +866,7 @@ fn the_table_places_long_strings_at_the_shapes_width() {
                 &shaped,
                 &out[..text.len()],
                 right,
-                size,
+                (size, scale),
                 line_height
             ),
             None,
@@ -892,10 +912,9 @@ fn judge(table: &NumericFace, library: &FontLibrary, style: &TextStyle, longest:
                 return;
             }
             judged.compared += 1;
-            let buffer = TextBuffer::new(&mut fonts, text, &scaled, None);
-            let shaped = ShapedText::from_buffer(&buffer);
+            let shaped = engine_shape(&mut fonts, text, &scaled, scale);
             let placed = &out[..bytes.len()];
-            if let Some(why) = differs(table, &shaped, placed, right, size, line_height) {
+            if let Some(why) = differs(table, &shaped, placed, right, (size, scale), line_height) {
                 judged
                     .mismatches
                     .push(format!("{text:?} at {size} px: {why}"));
@@ -905,13 +924,27 @@ fn judge(table: &NumericFace, library: &FontLibrary, style: &TextStyle, longest:
     judged
 }
 
-/// How `placed` differs from `shaped`, if it does.
+/// `text` in `scaled`, a style already at `scale`, shaped with no width
+/// as the engine's shape at `scale` is: its glyphs carry the hinting flag
+/// of the scale and the size (F-305).
+fn engine_shape(
+    fonts: &mut cosmic_text::FontSystem,
+    text: &str,
+    scaled: &TextStyle,
+    scale: f32,
+) -> ShapedText {
+    let hinting = crate::raster::hinting(scale, scaled.font_size);
+    ShapedText::from_buffer(&TextBuffer::with_flags(fonts, text, scaled, None, hinting))
+}
+
+/// How `placed` differs from `shaped`, if it does: `size` in device
+/// pixels at `scale`.
 fn differs(
     table: &NumericFace,
     shaped: &ShapedText,
     placed: &[GlyphPlace],
     right: f32,
-    size: f32,
+    (size, scale): (f32, f32),
     line_height: f32,
 ) -> Option<String> {
     let [run] = shaped.glyph_runs.as_slice() else {
@@ -941,7 +974,10 @@ fn differs(
                 "face",
                 theirs.font_id == table.face.id && theirs.font_weight == table.face.weight,
             ),
-            ("flags", theirs.cache_key_flags == table.flags()),
+            (
+                "flags",
+                theirs.cache_key_flags == table.flags() | crate::raster::hinting(scale, size),
+            ),
             ("size", same(theirs.font_size, size)),
             (
                 "bytes",
@@ -953,7 +989,7 @@ fn differs(
                 "glyph {position}: {field}: {theirs:?} against {ours:?}"
             ));
         }
-        let ours = table.locate(ours, size, baseline);
+        let ours = table.locate(ours, size, scale, baseline);
         // A shape made outside an engine names no face: name it as the
         // engine that copied the table would.
         let mut named = glyph.clone();

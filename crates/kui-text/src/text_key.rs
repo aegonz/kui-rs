@@ -146,6 +146,11 @@ pub(crate) type KeyHashBuilder = std::hash::BuildHasherDefault<KeyHasher>;
 /// [`ShapeAttrs`] as key fields, letter spacing at the shaping scale. The
 /// family is its id, 0 for none, so it packs into 32 bits of a hashed word
 /// ([`Self::words`]) rather than an `Option` discriminant and the id.
+///
+/// `unhinted` is the hinting flag the engine's shape gives its glyphs
+/// ([`crate::raster::hinting`]): it follows the scale, not only the size
+/// the key holds, so 10 px at 2x and 20 px at 1x, one size in device
+/// pixels, are two shapes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ShapeAttrsKey {
     family: u32,
@@ -156,6 +161,7 @@ struct ShapeAttrsKey {
     italic: bool,
     shaping: u8,
     overflow: u8,
+    unhinted: bool,
 }
 
 impl ShapeAttrsKey {
@@ -172,6 +178,7 @@ impl ShapeAttrsKey {
             italic,
             shaping,
             overflow,
+            unhinted,
         } = self;
         [
             u64::from(family) | (u64::from(letter_spacing_bits) << 32),
@@ -179,7 +186,8 @@ impl ShapeAttrsKey {
             u64::from(weight)
                 | (u64::from(italic) << 16)
                 | (u64::from(shaping) << 24)
-                | (u64::from(overflow) << 32),
+                | (u64::from(overflow) << 32)
+                | (u64::from(unhinted) << 40),
         ]
     }
 }
@@ -236,6 +244,7 @@ impl TextKey {
             italic: font_style == FontStyle::Italic,
             shaping: shaping as u8,
             overflow: overflow as u8,
+            unhinted: !crate::raster::hinting(scale, font_size * scale).is_empty(),
         };
         let mut base_hasher = FxHasher::default();
         base_hasher.write_u64(content_hash);
