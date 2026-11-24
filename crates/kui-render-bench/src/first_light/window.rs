@@ -1576,20 +1576,10 @@ impl FirstLight {
             "pacer: {pacer}; gpu end: {gpu_end}; link ticks {link_ticks}; frame thread wakes \
              {frame_thread_wakes}; frame thread CPU: {cpu}; process CPU: {process_cpu}"
         );
-        let _ = writeln!(
-            out,
-            "thread CPU (% of a core): {}",
-            thread_cpu
-                .as_ref()
-                .map_or_else(|| "none".to_owned(), CpuTable::line)
-        );
-        let _ = writeln!(
-            out,
-            "priority: {}",
-            priority
-                .as_ref()
-                .map_or_else(|| "none".to_owned(), Priority::line)
-        );
+        let thread_line = line_or_none(thread_cpu.as_ref(), CpuTable::line);
+        let _ = writeln!(out, "thread CPU (% of a core): {thread_line}");
+        let priority_line = line_or_none(priority.as_ref(), Priority::line);
+        let _ = writeln!(out, "priority: {priority_line}");
         let _ = writeln!(
             out,
             "startup (ms): {}",
@@ -2260,6 +2250,11 @@ fn layer_readback(surface: &wgpu::Surface<'_>) -> LayerReadback {
 /// The instant of a stamp on the run's clock.
 fn instant_of(stamp: u64) -> Instant {
     kui_frame::timings::instant_from_stamp_ns(stamp).unwrap_or_else(Instant::now)
+}
+
+/// A table's or a priority's line for the run's header, `none` without one.
+fn line_or_none<T>(value: Option<&T>, line: impl FnOnce(&T) -> String) -> String {
+    value.map_or_else(|| "none".to_owned(), line)
 }
 
 fn write_json(path: &Path, value: &serde_json::Value) -> Result<(), String> {

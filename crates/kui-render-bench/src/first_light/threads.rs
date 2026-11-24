@@ -26,12 +26,15 @@
 //!   retired).
 //!
 //! Each census also reads every thread's base priority and the process's
-//! Darwin role, so a run says which priority it had ([`Priority`], F-375):
-//! a process the agents launch has every thread at 31 and the default role;
-//! one launched through the orchestrator's `at-owner-priority.sh` has the
-//! UI-focal role and its user-interactive threads, the frame thread among
-//! them, at 47, as the owner's frontmost app has its frame thread
-//! *(inferred: the role's priority, read in the agents' tree)*.
+//! Darwin role, so a run says which priority it had ([`Priority`], F-375).
+//! A process the agents launch has the default role and every thread at 31.
+//! The orchestrator's `at-owner-priority.sh` gives a process the UI-focal
+//! role: a census on a user-interactive thread (as kui-host's frame thread
+//! is) then reads 47 in this module's test, the base the owner's frontmost
+//! app gives its frame thread *(inferred: the role's priority, read in the
+//! agents' tree)*. A wrapped window run has not been read yet, and its
+//! other threads may sit higher than the owner's app's do, so a run's line
+//! also counts its threads by base.
 //!
 //! Costs: a census is one `task_threads` call, two `thread_info` calls and
 //! one port release per thread, one `getpriority` call, and a vector and a
@@ -77,8 +80,9 @@ pub struct Census {
     pub threads: Vec<ThreadTimes>,
 }
 
-/// A Darwin role's name (`PRIO_DARWIN_ROLE_*` in `<sys/resource.h>`).
-pub fn role_name(role: i32) -> &'static str {
+/// A Darwin role's name (`PRIO_DARWIN_ROLE_*` in `<sys/resource.h>`), or
+/// `unknown <n>` for a role that header does not name.
+pub fn role_name(role: i32) -> String {
     match role {
         0 => "default",
         1 => "ui_focal",
@@ -87,29 +91,44 @@ pub fn role_name(role: i32) -> &'static str {
         4 => "ui_non_focal",
         5 => "tal_launch",
         6 => "darwin_bg",
-        _ => "unknown",
+        _ => return format!("unknown {role}"),
     }
+    .to_owned()
+}
+
+/// How many of a census's threads have one base priority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct BaseCount {
+    pub base: i32,
+    pub threads: usize,
 }
 
 /// The priority a run had (F-375).
 ///
 /// The process's Darwin role and the frame and main threads' base
 /// priorities, at the census after the first present call and at the run's
-/// end. A loaded-latency reading is the reading of its priority: at 31 the
-/// frame thread shares the cores with every build thread, at 47 it goes
-/// first (F-337: a 6.5 ms loaded p99 at 31, none at 47).
+/// end, and the end census's threads counted by base. A loaded-latency
+/// reading is the reading of its priority: at 31 the frame thread shares
+/// the cores with every build thread, at 47 it goes first (F-337: a 6.5 ms
+/// loaded p99 at 31, none at 47). The frame thread's base alone does not
+/// make a run the owner's: the threads it waits on (the link, Metal,
+/// dispatch, main) may sit higher or lower than in the owner's app, hence
+/// the counts.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Priority {
     /// The role after the first present call.
-    pub role: Option<&'static str>,
+    pub role: Option<String>,
     /// The role at the run's end.
-    pub role_at_end: Option<&'static str>,
+    pub role_at_end: Option<String>,
     /// The frame thread's base priority after the first present call.
     pub frame_base: Option<i32>,
     /// The frame thread's at the run's end.
     pub frame_base_at_end: Option<i32>,
     /// The main thread's at the run's end.
     pub main_base_at_end: Option<i32>,
+    /// The end census's threads by base priority, highest first; empty
+    /// without that census.
+    pub bases_at_end: Vec<BaseCount>,
 }
 
 impl Priority {
@@ -123,12 +142,27 @@ impl Priority {
                 .find(|thread| thread.id == id)
                 .map(|thread| thread.base_priority)
         };
+        let mut bases_at_end: Vec<BaseCount> = Vec::new();
+        for thread in last.map_or(&[][..], |last| &last.threads[..]) {
+            match bases_at_end
+                .iter_mut()
+                .find(|count| count.base == thread.base_priority)
+            {
+                Some(count) => count.threads += 1,
+                None => bases_at_end.push(BaseCount {
+                    base: thread.base_priority,
+                    threads: 1,
+                }),
+            }
+        }
+        bases_at_end.sort_unstable_by_key(|count| std::cmp::Reverse(count.base));
         Self {
             role: first.role.map(role_name),
             role_at_end: last.and_then(|last| last.role).map(role_name),
             frame_base: base(first, first.taker),
             frame_base_at_end: last.and_then(|last| base(last, first.taker)),
             main_base_at_end: last.and_then(|last| base(last, last.taker)),
+            bases_at_end,
         }
     }
 
@@ -137,12 +171,20 @@ impl Priority {
     pub fn line(&self) -> String {
         let or_none = |value: Option<String>| value.unwrap_or_else(|| "none".to_owned());
         let number = |value: Option<i32>| or_none(value.map(|n| n.to_string()));
+        let bases = if self.bases_at_end.is_empty() {
+            "none".to_owned()
+        } else {
+            self.bases_at_end
+                .iter()
+                .map(|count| format!("{} x{}", count.base, count.threads))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         format!(
             "role {} ({} at the end); frame thread base {} ({} at the end); main thread base {} \
-             at the end (a frame thread reads 31 agent-launched, 47 in the owner's app and under \
-             at-owner-priority.sh)",
-            or_none(self.role.map(str::to_owned)),
-            or_none(self.role_at_end.map(str::to_owned)),
+             at the end; threads by base at the end: {bases} (see F-375)",
+            or_none(self.role.clone()),
+            or_none(self.role_at_end.clone()),
             number(self.frame_base),
             number(self.frame_base_at_end),
             number(self.main_base_at_end),
@@ -493,6 +535,17 @@ mod mach {
                 priority.frame_base.is_some_and(|base| base > 0),
                 "{priority:?}"
             );
+            // Every thread of the last census is counted once, by its base.
+            assert_eq!(
+                priority
+                    .bases_at_end
+                    .iter()
+                    .map(|count| count.threads)
+                    .sum::<usize>(),
+                last.threads.len(),
+                "{priority:?}"
+            );
+            eprintln!("two censuses' priority: {}", priority.line());
             let table = CpuTable::of(&first, &last).expect("a table");
             let row = table
                 .threads
@@ -540,7 +593,7 @@ mod mach {
 
 #[cfg(test)]
 mod tests {
-    use super::{Census, CpuTable, Group, Priority, ThreadTimes};
+    use super::{BaseCount, Census, CpuTable, Group, Priority, ThreadTimes};
 
     fn thread(id: u64, name: &str, cpu_ns: u64) -> ThreadTimes {
         ThreadTimes {
@@ -632,27 +685,34 @@ mod tests {
     }
 
     /// The frame thread is the first census's taker, the main thread the
-    /// last's; each base is read from its own census.
+    /// last's; each base is read from its own census, and the last
+    /// census's threads are counted by base, highest first.
     #[test]
     fn the_priority_names_the_role_and_the_frame_and_main_threads_bases() {
         let first = census(7, Some(1), &[(1, 46), (7, 47), (9, 4)]);
-        let last = census(1, Some(4), &[(1, 46), (7, 37), (9, 4)]);
+        let last = census(
+            1,
+            Some(4),
+            &[(1, 46), (7, 37), (9, 4), (11, 46), (12, 37), (13, 37)],
+        );
         let priority = Priority::of(&first, Some(&last));
+        let count = |base, threads| BaseCount { base, threads };
         assert_eq!(
             priority,
             Priority {
-                role: Some("ui_focal"),
-                role_at_end: Some("ui_non_focal"),
+                role: Some("ui_focal".to_owned()),
+                role_at_end: Some("ui_non_focal".to_owned()),
                 frame_base: Some(47),
                 frame_base_at_end: Some(37),
                 main_base_at_end: Some(46),
+                bases_at_end: vec![count(46, 2), count(37, 3), count(4, 1)],
             }
         );
         assert_eq!(
             priority.line(),
             "role ui_focal (ui_non_focal at the end); frame thread base 47 (37 at the end); \
-             main thread base 46 at the end (a frame thread reads 31 agent-launched, 47 in the \
-             owner's app and under at-owner-priority.sh)"
+             main thread base 46 at the end; threads by base at the end: 46 x2, 37 x3, 4 x1 \
+             (see F-375)"
         );
     }
 
@@ -662,10 +722,21 @@ mod tests {
         let first = census(7, None, &[(1, 31)]);
         let priority = Priority::of(&first, None);
         assert_eq!(priority.frame_base, None);
-        assert!(
-            priority
-                .line()
-                .starts_with("role none (none at the end); frame thread base none (none at the end); main thread base none")
+        assert!(priority.bases_at_end.is_empty());
+        assert_eq!(
+            priority.line(),
+            "role none (none at the end); frame thread base none (none at the end); main thread \
+             base none at the end; threads by base at the end: none (see F-375)"
         );
+    }
+
+    /// A role `<sys/resource.h>` does not name keeps its number.
+    #[test]
+    fn an_unknown_role_keeps_its_number() {
+        assert_eq!(super::role_name(1), "ui_focal");
+        assert_eq!(super::role_name(6), "darwin_bg");
+        assert_eq!(super::role_name(9), "unknown 9");
+        let priority = Priority::of(&census(7, Some(9), &[(7, 31)]), None);
+        assert_eq!(priority.role.as_deref(), Some("unknown 9"));
     }
 }
