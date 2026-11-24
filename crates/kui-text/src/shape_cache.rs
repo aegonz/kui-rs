@@ -96,7 +96,8 @@ impl Bucket {
 const _: () = assert!(size_of::<Bucket>() == 8, "a bucket is two u32s");
 
 /// The low half of `key`'s hash ([`TextKey::lane_hash`]): its bucket's
-/// tag. The hash is made once, with the key, so this hashes nothing.
+/// tag. The key's fields were hashed once, when it was made: this only
+/// mixes in the width lane.
 #[inline]
 const fn tag_of(key: &TextKey) -> u32 {
     key.lane_hash() as u32
@@ -254,8 +255,8 @@ const TABLE_ROOM: usize = 4;
 /// key's own). The `Unbounded` probe passes by an entry whose shape does
 /// not fit the request's width on the bucket's fit alone. A key is hashed
 /// once, when it is made, and a bucket keeps the hash's low half
-/// ([`TextKey::lane_hash`]), so a probe hashes nothing and reads only the
-/// entries whose bucket holds the same half.
+/// ([`TextKey::lane_hash`]), so a probe reads no field of the key and only
+/// the entries whose bucket holds the same half.
 ///
 /// A full cache drops an entry by the clock (CLOCK, or second chance):
 /// each entry has a bit, which a hit sets, writing only if it was clear,
@@ -348,9 +349,13 @@ impl ShapeCache {
     /// [`std::hint::black_box`] so the compiler cannot sink the load into
     /// the second probe: its cache miss then overlaps the `Unbounded`
     /// probe's instead of waiting for that probe's run to end. A plain load
-    /// was sunk and gained nothing; this one costs a request served from
-    /// the `Unbounded` entry one load it does not use (F-353). `black_box`
-    /// only orders the load: what `find` returns does not depend on it.
+    /// was sunk and gained nothing. Measured against the same table without
+    /// it (F-353, 8 rotated rounds): in a full cache, wraps 26.7 to 24.4 ns
+    /// and label cut 26.1 to 25.0 ns a hit; on 256 warm texts, wraps 13.1
+    /// to 12.2 and label cut 12.9 to 11.9, while a request the `Unbounded`
+    /// entry serves pays the unused load and the own key's tag, fits 9.4 to
+    /// 10.3 and label fits 9.2 to 10.2. `black_box` only orders the load:
+    /// what `find` returns does not depend on it.
     pub(crate) fn find(&self, key: TextKey, content: &str, style: &TextStyle) -> Option<Slot> {
         let WidthKey::Px(px) = key.width() else {
             let slot = self.slot_of(key)?;
@@ -1081,6 +1086,197 @@ mod tests {
         assert_eq!(cache.find(at(wide_fit), text, &style), Some(slot));
     }
 
+    /// Two keys whose hashes share their low 32 bits, a bucket's whole tag,
+    /// found by searching about 80,000 texts: the table cannot tell them
+    /// apart, so the cache compares the whole key. Each is found at its own
+    /// slot, the second one past the first in the same run; and with the
+    /// first dropped, the second is still found and the first is not.
+    #[test]
+    fn keys_that_share_a_tag_are_told_apart() {
+        let library = tuffy();
+        let style = TextStyle::default();
+        let shaped = Arc::new(fresh(&library, "any", &style, 1.0, None));
+        let key = |text: &str| TextKey::scaled_px(text, &style, None, 1.0);
+        let mut seen = std::collections::HashMap::new();
+        let (first, second) = (0..1_000_000_u32)
+            .map(|index| format!("c{index}"))
+            .find_map(|text| {
+                seen.insert(tag_of(&key(&text)), text.clone())
+                    .map(|earlier| (earlier, text))
+            })
+            .expect("a shared tag within a million texts");
+        assert_ne!(key(&first), key(&second), "anchor: two keys");
+        assert_eq!(
+            tag_of(&key(&first)),
+            tag_of(&key(&second)),
+            "anchor: one tag"
+        );
+
+        let mut cache = ShapeCache::new(NonZeroU16::new(2).expect("nonzero"));
+        let one = cache.insert(key(&first), &first, &style, Arc::clone(&shaped));
+        let two = cache.insert(key(&second), &second, &style, Arc::clone(&shaped));
+        assert_ne!(one, two);
+        assert_eq!(cache.keys(), [key(&first), key(&second)]);
+        assert_eq!(cache.find(key(&first), &first, &style), Some(one));
+        assert_eq!(cache.find(key(&second), &second, &style), Some(two));
+        let mask = cache.table.mask();
+        let home = tag_of(&key(&first)) as usize & mask;
+        assert_eq!(
+            cache.table.buckets[(home + 1) & mask].slot,
+            two.0 as u16,
+            "anchor: the second sits past the first, in the same run"
+        );
+
+        // The first is dropped to make room; the second stays found.
+        let third = key("third");
+        cache.insert(third, "third", &style, Arc::clone(&shaped));
+        assert_eq!(cache.find(key(&first), &first, &style), None);
+        assert_eq!(cache.find(key(&second), &second, &style), Some(two));
+        assert_eq!(cache.keys(), [third, key(&second)]);
+    }
+
+    /// A full small cache of bounded entries beside their texts' unbounded
+    /// ones, its runs crowded, so some of each kind sit past their home
+    /// bucket: a bounded request finds its own entry whether or not it was
+    /// displaced (the early load of its home and the probe that goes on
+    /// from it), a wide one is served from the unbounded entry, and a
+    /// request with no width finds that entry too.
+    #[test]
+    fn displaced_entries_are_found_in_every_lane() {
+        let library = tuffy();
+        let style = TextStyle::default();
+        let long = "alpha beta gamma delta";
+        let whole = Arc::new(fresh(&library, long, &style, 1.0, None));
+        let wrapped = Arc::new(fresh(&library, long, &style, 1.0, Some(30.0)));
+        let fit = whole.min_fit_px(&style).expect("it fits from its width");
+        assert!(fit > 30, "anchor: the whole shape does not fit at 30 px");
+        let key = |text: &str, px| TextKey::scaled_px(text, &style, px, 1.0);
+        // 256 entries, the capacity: a table of 1,024 buckets.
+        let mut cache = ShapeCache::new(NonZeroU16::new(256).expect("nonzero"));
+        let texts: Vec<String> = (0..128).map(|index| format!("d{index}")).collect();
+        let mut slots = Vec::new();
+        for text in &texts {
+            let unbounded = cache.insert(key(text, None), text, &style, Arc::clone(&whole));
+            let bounded = cache.insert(key(text, Some(30)), text, &style, Arc::clone(&wrapped));
+            assert_ne!(
+                unbounded, bounded,
+                "anchor: the wrapped shape has its own entry"
+            );
+            slots.push((unbounded, bounded));
+        }
+        assert_eq!(cache.keys().len(), 256, "anchor: full, nothing dropped");
+        let mask = cache.table.mask();
+        let displaced = |held: TextKey| {
+            let entries = &cache.entries;
+            let at = cache
+                .table
+                .position(tag_of(&held), |bucket| {
+                    entries[usize::from(bucket.slot)].key == held
+                })
+                .expect("held");
+            at != tag_of(&held) as usize & mask
+        };
+        let (mut bounded_past, mut unbounded_past) = (0, 0);
+        for (text, &(unbounded, bounded)) in texts.iter().zip(&slots) {
+            bounded_past += usize::from(displaced(key(text, Some(30))));
+            unbounded_past += usize::from(displaced(key(text, None)));
+            assert_eq!(cache.find(key(text, Some(30)), text, &style), Some(bounded));
+            assert_eq!(
+                cache.find(key(text, Some(fit)), text, &style),
+                Some(unbounded)
+            );
+            assert_eq!(cache.find(key(text, None), text, &style), Some(unbounded));
+        }
+        assert!(
+            bounded_past > 0 && unbounded_past > 0,
+            "anchor: displaced entries of both kinds ({bounded_past} bounded, \
+             {unbounded_past} unbounded)"
+        );
+    }
+
+    /// The clock against the least-recently-used order the cache kept
+    /// before (F-354's), on the same lookups at the engine's capacity: each
+    /// frame asks for `hot` texts, then for the new texts of this frame and
+    /// of the frames before that are still alive, `new` a frame living
+    /// `lives` frames. The shapes made per frame once warm (100 frames to
+    /// warm, 200 counted), where the floor is `new`. The order is a model
+    /// beside the cache: a stamp per held text, the oldest stamp dropped.
+    /// Long, so ignored: run it in release with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "long: run in release with --ignored --nocapture"]
+    fn the_clock_against_least_recently_used() {
+        use std::collections::{BTreeMap, HashMap};
+
+        const WARM: usize = 100;
+        const COUNTED: usize = 200;
+        let library = tuffy();
+        let style = TextStyle::default();
+        let shaped = Arc::new(fresh(&library, "any", &style, 1.0, None));
+        let capacity = usize::from(SHAPE_CACHE_CAPACITY.get());
+        let key = |text: &str| TextKey::scaled_px(text, &style, None, 1.0);
+        for (hot, new, lives) in [
+            (990, 10, 1),
+            (9_000, 100, 3),
+            (9_500, 100, 3),
+            (9_500, 50, 8),
+            (9_890, 10, 10),
+            (9_900, 100, 1),
+            (9_990, 10, 1),
+            (10_500, 10, 1),
+        ] {
+            let mut cache = ShapeCache::new(SHAPE_CACHE_CAPACITY);
+            let (mut stamps, mut order) = (HashMap::new(), BTreeMap::new());
+            let hot: Vec<(TextKey, String)> = (0..hot)
+                .map(|index| format!("h{index}"))
+                .map(|text| (key(&text), text))
+                .collect();
+            let (mut clock, mut least) = (0_usize, 0_usize);
+            let mut stamp = 0_u64;
+            for frame in 0..WARM + COUNTED {
+                let born = frame.saturating_sub(lives - 1)..=frame;
+                let young = born.flat_map(|birth| (0..new).map(move |index| (birth, index)));
+                let young: Vec<(TextKey, String)> = young
+                    .map(|(birth, index)| format!("n{birth}.{index}"))
+                    .map(|text| (key(&text), text))
+                    .collect();
+                for (asked, text) in hot.iter().chain(&young) {
+                    let counted = frame >= WARM;
+                    if let Some(slot) = cache.find(*asked, text, &style) {
+                        let _ = cache.get(slot);
+                    } else {
+                        cache.insert(*asked, text, &style, Arc::clone(&shaped));
+                        clock += usize::from(counted);
+                    }
+                    stamp += 1;
+                    if let Some(old) = stamps.insert(text.clone(), stamp) {
+                        order.remove(&old);
+                    } else {
+                        least += usize::from(counted);
+                        if stamps.len() > capacity {
+                            let (_, out) = order.pop_first().expect("a held text");
+                            stamps.remove(&out);
+                        }
+                    }
+                    order.insert(stamp, text.clone());
+                }
+            }
+            println!(
+                "{} hot, {new} new a frame living {lives}: clock {:.1}, least recently \
+                 used {:.1} shapes a frame (floor {new})",
+                hot.len(),
+                clock as f64 / COUNTED as f64,
+                least as f64 / COUNTED as f64,
+            );
+            if hot.len() + new * lives <= capacity / 2 {
+                assert_eq!(
+                    (clock, least),
+                    (new * COUNTED, new * COUNTED),
+                    "anchor: far under the capacity, both make only the new texts"
+                );
+            }
+        }
+    }
+
     /// Misses the no-rehash timing runs, each one dropping an entry.
     const MISSES: usize = 6_000_000;
     /// An insert slower than this is listed, with the miss it fell at.
@@ -1103,14 +1299,30 @@ mod tests {
         [at(500), at(990), at(999), times[times.len() - 1]]
     }
 
+    /// The misses slow in both runs, each run's slow inserts in miss order:
+    /// what the table did, where a miss slow in one run only was the
+    /// machine's (a thread switched out).
+    fn slow_in_both(first: &[(usize, u32)], second: &[(usize, u32)]) -> Vec<usize> {
+        first
+            .iter()
+            .map(|&(miss, _)| miss)
+            .filter(|miss| {
+                second
+                    .binary_search_by_key(miss, |&(other, _)| other)
+                    .is_ok()
+            })
+            .collect()
+    }
+
     /// The cache at the engine's capacity under steady misses, each one
     /// dropping an entry: what an insert costs, one by one and in batches
-    /// of 1,024, and the inserts over 20 µs with the miss each fell at. The
-    /// cache's table is made at its size and never rehashes. Its control
-    /// ([`the_control_rehashes`]) is the table the cache had before. An
-    /// insert over 20 µs at a miss that changes from run to run is the
-    /// machine's: a thread switched out. Timing, so ignored: run it in
-    /// release with `--ignored --nocapture`.
+    /// of 1,024, and the inserts over 20 µs with the miss each fell at, in
+    /// two runs of the same keys. The cache's table is made at its size and
+    /// never rehashes, so no miss is slow in both runs ([`slow_in_both`]):
+    /// a miss slow in one run only was the machine's. Its control
+    /// ([`the_control_rehashes`]) is the table the cache had before, whose
+    /// rehashes are slow in both. Timing, so ignored: run it in release
+    /// with `--ignored --nocapture`.
     #[test]
     #[ignore = "timing: run in release with --ignored --nocapture"]
     fn a_full_cache_never_rehashes() {
@@ -1120,43 +1332,57 @@ mod tests {
         let library = tuffy();
         let style = TextStyle::default();
         let shaped = Arc::new(fresh(&library, "any", &style, 1.0, None));
-        let mut cache = ShapeCache::new(SHAPE_CACHE_CAPACITY);
-        let (mut tick, mut text) = (0, String::new());
-        while cache.evictions == 0 {
-            let key = next_key(&mut tick, &mut text, &style);
-            cache.insert(key, &text, &style, Arc::clone(&shaped));
-        }
-        let buckets = cache.table.buckets.as_ptr();
-        let mut times = Vec::with_capacity(MISSES);
-        let mut slow: Vec<(usize, u32)> = Vec::new();
-        for miss in 0..MISSES {
-            let key = next_key(&mut tick, &mut text, &style);
-            let shape = Arc::clone(&shaped);
-            let started = Instant::now();
-            cache.insert(key, &text, &style, shape);
-            let time = u32::try_from(started.elapsed().as_nanos()).unwrap_or(u32::MAX);
-            if time > SLOW_NS {
-                slow.push((miss, time));
+        let mut runs: Vec<Vec<(usize, u32)>> = Vec::new();
+        let mut text = String::new();
+        let mut last = None;
+        for run in 1..=2 {
+            let mut cache = ShapeCache::new(SHAPE_CACHE_CAPACITY);
+            let mut tick = 0;
+            while cache.evictions == 0 {
+                let key = next_key(&mut tick, &mut text, &style);
+                cache.insert(key, &text, &style, Arc::clone(&shaped));
             }
-            times.push(time);
+            let buckets = cache.table.buckets.as_ptr();
+            let mut times = Vec::with_capacity(MISSES);
+            let mut slow: Vec<(usize, u32)> = Vec::new();
+            for miss in 0..MISSES {
+                let key = next_key(&mut tick, &mut text, &style);
+                let shape = Arc::clone(&shaped);
+                let started = Instant::now();
+                cache.insert(key, &text, &style, shape);
+                let time = u32::try_from(started.elapsed().as_nanos()).unwrap_or(u32::MAX);
+                if time > SLOW_NS {
+                    slow.push((miss, time));
+                }
+                times.push(time);
+            }
+            assert_eq!(
+                cache.evictions,
+                MISSES as u64 + 1,
+                "anchor: every miss evicts"
+            );
+            assert_eq!(
+                cache.table.buckets.as_ptr(),
+                buckets,
+                "the table is the one it was made with"
+            );
+            let [median, p99, p999, max] = spread(&mut times);
+            println!(
+                "cache: {} over 20 us in {MISSES} misses (at misses {slow:?}); insert median \
+                 {median} ns, p99 {p99} ns, p99.9 {p999} ns, max {max} ns; table {} bytes \
+                 (run {run})",
+                slow.len(),
+                size_of_val(&*cache.table.buckets),
+            );
+            runs.push(slow);
+            last = Some((cache, tick));
         }
-        assert_eq!(
-            cache.evictions,
-            MISSES as u64 + 1,
-            "anchor: every miss evicts"
+        let again = slow_in_both(&runs[0], &runs[1]);
+        assert!(
+            again.is_empty(),
+            "no insert is slow at the same miss in both runs: {again:?}"
         );
-        assert_eq!(
-            cache.table.buckets.as_ptr(),
-            buckets,
-            "the table is the one it was made with"
-        );
-        let [median, p99, p999, max] = spread(&mut times);
-        println!(
-            "cache: {} over 20 us in {MISSES} misses (at misses {slow:?}); insert median \
-             {median} ns, p99 {p99} ns, p99.9 {p999} ns, max {max} ns; table {} bytes",
-            slow.len(),
-            size_of_val(&*cache.table.buckets),
-        );
+        let (mut cache, mut tick) = last.expect("two runs");
 
         // A clock read per insert costs about a timer tick (42 ns) on its
         // own, as much as the insert: time inserts in batches, the keys
@@ -1180,13 +1406,60 @@ mod tests {
         );
     }
 
+    /// What a miss's insert costs when every entry is marked, so the hand
+    /// sweeps a whole turn, clearing every mark, before it drops one: the
+    /// clock's worst insert, at the engine's capacity (157 words of marks)
+    /// and at the limit (1,024). The fastest, median and slowest of 101 such
+    /// inserts, each after a hit on every entry. Timing, so ignored: run it
+    /// in release with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "timing: run in release with --ignored --nocapture"]
+    fn an_insert_past_every_mark() {
+        use std::time::Instant;
+
+        let library = tuffy();
+        let style = TextStyle::default();
+        let shaped = Arc::new(fresh(&library, "any", &style, 1.0, None));
+        for capacity in [SHAPE_CACHE_CAPACITY, NonZeroU16::MAX] {
+            let held = u32::from(capacity.get());
+            let mut cache = ShapeCache::new(capacity);
+            let (mut tick, mut text) = (0, String::new());
+            while cache.evictions == 0 {
+                let key = next_key(&mut tick, &mut text, &style);
+                cache.insert(key, &text, &style, Arc::clone(&shaped));
+            }
+            let mut times = Vec::with_capacity(101);
+            for _ in 0..101 {
+                for slot in 0..held {
+                    let _ = cache.get(Slot(slot));
+                }
+                let key = next_key(&mut tick, &mut text, &style);
+                let shape = Arc::clone(&shaped);
+                let started = Instant::now();
+                cache.insert(key, &text, &style, shape);
+                times.push(u32::try_from(started.elapsed().as_nanos()).unwrap_or(u32::MAX));
+                assert!(
+                    (0..held).all(|slot| !cache.visited(slot)),
+                    "anchor: the hand went a whole turn, clearing every mark"
+                );
+            }
+            times.sort_unstable();
+            println!(
+                "an insert past every mark, {held} entries: fastest {} ns, median {} ns, \
+                 slowest {} ns (101 inserts)",
+                times[0], times[50], times[100],
+            );
+        }
+    }
+
     /// The control for [`a_full_cache_never_rehashes`]: the table the
     /// cache had before (F-354's), a hashbrown table made here with room
     /// for the capacity, given the same keys and dropping the oldest, as
-    /// that cache did under misses alone. It rehashes about every 218,000
-    /// misses, each rehash an insert over 20 µs at the same miss in every
-    /// run, and the timing must see one. Timing, so ignored: run it in
-    /// release with `--ignored --nocapture`.
+    /// that cache did under misses alone, in two runs of the same keys. It
+    /// rehashes about every 218,000 misses, each rehash an insert over
+    /// 20 µs at the same miss in every run: the timing must see one, and
+    /// [`slow_in_both`], the cache's check, must find some. Timing, so
+    /// ignored: run it in release with `--ignored --nocapture`.
     #[test]
     #[ignore = "timing: run in release with --ignored --nocapture"]
     fn the_control_rehashes() {
@@ -1215,63 +1488,75 @@ mod tests {
 
         let style = TextStyle::default();
         let entries = usize::from(SHAPE_CACHE_CAPACITY.get());
-        // Filled as the cache is, its last fill insert the first to drop
-        // a key.
-        let (mut tick, mut text) = (0, String::new());
-        let mut table: HashTable<u32> = HashTable::with_capacity(entries);
-        let mut keys: Vec<TextKey> = Vec::with_capacity(entries);
-        for slot in 0..entries {
+        let mut runs: Vec<Vec<(usize, u32)>> = Vec::new();
+        let mut text = String::new();
+        for run in 1..=2 {
+            // Filled as the cache is, its last fill insert the first to drop
+            // a key.
+            let mut tick = 0;
+            let mut table: HashTable<u32> = HashTable::with_capacity(entries);
+            let mut keys: Vec<TextKey> = Vec::with_capacity(entries);
+            for slot in 0..entries {
+                let key = next_key(&mut tick, &mut text, &style);
+                keys.push(key);
+                table.insert_unique(key.lane_hash(), slot as u32, |&held| {
+                    keys[held as usize].lane_hash()
+                });
+            }
+            let mut oldest = 0;
             let key = next_key(&mut tick, &mut text, &style);
-            keys.push(key);
-            table.insert_unique(key.lane_hash(), slot as u32, |&held| {
-                keys[held as usize].lane_hash()
-            });
-        }
-        let mut oldest = 0;
-        let key = next_key(&mut tick, &mut text, &style);
-        replace(&mut table, &mut keys, &mut oldest, key);
-        let start_bytes = table.allocation_size();
-        let mut times = Vec::with_capacity(MISSES);
-        let mut slow: Vec<(usize, u32)> = Vec::new();
-        let mut rehashes: Vec<(usize, u32)> = Vec::new();
-        for miss in 0..MISSES {
-            let key = next_key(&mut tick, &mut text, &style);
-            // The table's room (its keys plus the inserts it has room
-            // for) moves by one at most across an insert that does not
-            // rehash; a rehash gives it thousands back.
-            let room = table.capacity();
-            let started = Instant::now();
             replace(&mut table, &mut keys, &mut oldest, key);
-            let time = u32::try_from(started.elapsed().as_nanos()).unwrap_or(u32::MAX);
-            if table.capacity() > room + 1 {
-                rehashes.push((miss, time));
+            let start_bytes = table.allocation_size();
+            let mut times = Vec::with_capacity(MISSES);
+            let mut slow: Vec<(usize, u32)> = Vec::new();
+            let mut rehashes: Vec<(usize, u32)> = Vec::new();
+            for miss in 0..MISSES {
+                let key = next_key(&mut tick, &mut text, &style);
+                // The table's room (its keys plus the inserts it has room
+                // for) moves by one at most across an insert that does not
+                // rehash; a rehash gives it thousands back.
+                let room = table.capacity();
+                let started = Instant::now();
+                replace(&mut table, &mut keys, &mut oldest, key);
+                let time = u32::try_from(started.elapsed().as_nanos()).unwrap_or(u32::MAX);
+                if table.capacity() > room + 1 {
+                    rehashes.push((miss, time));
+                }
+                if time > SLOW_NS {
+                    slow.push((miss, time));
+                }
+                times.push(time);
             }
-            if time > SLOW_NS {
-                slow.push((miss, time));
-            }
-            times.push(time);
-        }
-        assert!(!rehashes.is_empty(), "anchor: the control rehashes");
-        assert!(
-            rehashes.iter().any(|&(_, time)| time > SLOW_NS),
-            "anchor: the timing sees a rehash over 20 us: {rehashes:?}"
-        );
-        let gaps: Vec<usize> = rehashes
-            .windows(2)
-            .map(|pair| pair[1].0 - pair[0].0)
-            .collect();
-        let gap = gaps.iter().sum::<usize>() / gaps.len().max(1);
-        let [median, p99, p999, max] = spread(&mut times);
-        println!(
-            "control (hashbrown, room for 1x): {} rehashes (first at miss {:?}, every {gap} \
+            assert!(!rehashes.is_empty(), "anchor: the control rehashes");
+            assert!(
+                rehashes.iter().any(|&(_, time)| time > SLOW_NS),
+                "anchor: the timing sees a rehash over 20 us: {rehashes:?}"
+            );
+            let gaps: Vec<usize> = rehashes
+                .windows(2)
+                .map(|pair| pair[1].0 - pair[0].0)
+                .collect();
+            let gap = gaps.iter().sum::<usize>() / gaps.len().max(1);
+            let [median, p99, p999, max] = spread(&mut times);
+            println!(
+                "control (hashbrown, room for 1x): {} rehashes (first at miss {:?}, every {gap} \
              after), {} over 20 us (at misses {slow:?}); insert median {median} ns, p99 {p99} \
              ns, p99.9 {p999} ns, max {max} ns; table {start_bytes} -> {} bytes; rehashing \
-             inserts (ns): {:?}",
-            rehashes.len(),
-            rehashes.first().map(|&(miss, _)| miss),
-            slow.len(),
-            table.allocation_size(),
-            rehashes.iter().map(|&(_, time)| time).collect::<Vec<_>>(),
+             inserts (ns): {:?} (run {run})",
+                rehashes.len(),
+                rehashes.first().map(|&(miss, _)| miss),
+                slow.len(),
+                table.allocation_size(),
+                rehashes.iter().map(|&(_, time)| time).collect::<Vec<_>>(),
+            );
+            runs.push(slow);
+        }
+        let again = slow_in_both(&runs[0], &runs[1]);
+        assert!(
+            !again.is_empty(),
+            "anchor: the check that passes the cache sees the control's rehashes, slow at \
+             the same misses in both runs"
         );
+        println!("control: slow at the same miss in both runs: {again:?}");
     }
 }

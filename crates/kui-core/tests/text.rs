@@ -245,7 +245,10 @@ fn start_up_costs() {
 /// cache keeps, so fewer shapes is a higher hit rate. The resizing load
 /// cycles 10,240 note shapes besides its 990 one-line labels, more than
 /// the cache holds: the row that shows what the cache's eviction keeps.
-/// Long, so ignored: run it in release with `--ignored --nocapture`.
+/// The counts are exact, the same in every run, so the test asserts them:
+/// the labels are never made again once warm (10 shapes a frame are the
+/// notes, all evicted again), and the other loads make none. Long, so
+/// ignored: run it in release with `--ignored --nocapture`.
 #[test]
 #[ignore = "long: run in release with --ignored --nocapture"]
 fn the_text_loads_shapes_once_warm() {
@@ -253,16 +256,26 @@ fn the_text_loads_shapes_once_warm() {
 
     const WARM: u64 = 2_048;
     const FRAMES: u64 = 4_096;
-    for (name, step) in [
-        ("layout_text_1k", TextStep::Tick),
-        ("layout_text_resize_1k", TextStep::Resize),
-        ("layout_text_resize_seen_1k", TextStep::ResizeSeen),
+    for (name, step, once_warm) in [
+        ("layout_text_1k", TextStep::Tick, (0, 0)),
+        (
+            "layout_text_resize_1k",
+            TextStep::Resize,
+            (10 * FRAMES, 10 * FRAMES),
+        ),
+        ("layout_text_resize_seen_1k", TextStep::ResizeSeen, (0, 0)),
     ] {
         let mut load = TextLoad::new(step, library());
         for k in 1..=WARM {
             load.frame(k);
         }
         let (shapes, evictions) = load.shapes();
+        assert!(shapes > 0, "anchor: {name} shaped while warming");
+        assert_eq!(
+            evictions > 0,
+            step == TextStep::Resize,
+            "anchor: {name}: only the resizing load fills the cache ({evictions} evictions)"
+        );
         for k in WARM + 1..=WARM + FRAMES {
             load.frame(k);
         }
@@ -273,5 +286,6 @@ fn the_text_loads_shapes_once_warm() {
              ({:.2} shapes a frame)",
             made as f64 / FRAMES as f64
         );
+        assert_eq!((made, evicted), once_warm, "{name}");
     }
 }
