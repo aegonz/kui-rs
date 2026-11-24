@@ -1,8 +1,8 @@
 //! The store without a GPU: placement, retirement and the table's bounds.
 
 use kui_records::{
-    DeltaFlags, FrameDelta, GlyphRec, Layer, LineRec, Paint, QuadRec, RowIndex, SegmentHeader,
-    SegmentId, SlotRef,
+    DeltaFlags, EffectRec, FrameDelta, GlyphRec, Layer, LineRec, Paint, QuadRec, RowIndex,
+    SegmentHeader, SegmentId, SlotRef, SpriteRec,
 };
 use kui_types::Color;
 
@@ -261,8 +261,9 @@ fn a_kind_swap_with_equal_counts_reads_its_addresses_again() {
     assert_eq!(slots(&store), [before[1], before[0]]);
 }
 
-/// A segment that holds or writes one kind takes the single-kind path; a
-/// mixed write, or one that changes the segment's kind, the path over every
+/// A segment of one kind or none, written by one run of it or none, takes
+/// the single-kind path; a mixed write, one that changes the segment's
+/// kind, or a write of several runs that keeps any, the path over every
 /// kind. Either way the mask ends as the parts that hold a place.
 #[test]
 fn writes_of_one_kind_take_the_single_kind_path() {
@@ -374,6 +375,51 @@ fn writes_of_one_kind_take_the_single_kind_path() {
     );
 }
 
+/// A write of several runs takes the path over every kind, even of one
+/// kind: it is not read for its kinds. The mask still ends as the parts
+/// that hold a place, and one run takes the single-kind path again.
+#[test]
+fn a_write_of_several_runs_takes_the_path_over_every_kind() {
+    let mut store = Store::new(config(1024, u64::MAX));
+    let mut delta = FrameDelta::new();
+    let mut frame = 0;
+    let mut step = |store: &mut Store, edit: &dyn Fn(&mut FrameDelta)| {
+        delta.reset();
+        edit(&mut delta);
+        let before = store.paths;
+        apply(store, &delta, idle(frame));
+        frame += 1;
+        (store.paths.0 - before.0, store.paths.1 - before.1)
+    };
+    let two_rows = |delta: &mut FrameDelta| {
+        let mut segment = delta.begin_segment(SegmentHeader {
+            id: SegmentId::new(0, 0).expect("small id"),
+            layer: Layer::Base,
+            root_row: RowIndex::ZERO,
+            order_key: 0,
+            clip_group: 0,
+        });
+        for row in 0..2 {
+            let row = RowIndex::new(row).expect("small row");
+            segment.push(&[QuadRec::new([0.0, 0.0, 1.0, 1.0], Paint::slot(1), row)]);
+        }
+        segment.finish();
+    };
+    assert_eq!(step(&mut store, &|d| write(d, 0, 0, 1)), (1, 0), "one run");
+    assert_eq!(
+        step(&mut store, &two_rows),
+        (0, 1),
+        "quads in two runs take the path over every kind"
+    );
+    let segment = store.table.rows()[0];
+    assert_eq!((segment.kinds, segment.parts[0].used), (0b001, 2));
+    assert_eq!(
+        step(&mut store, &|d| write(d, 0, 0, 1)),
+        (1, 0),
+        "back to one run"
+    );
+}
+
 /// Lines and glyphs on segment 0 of generation `generation`, `count` of
 /// each kind given.
 fn write_lines_glyphs(delta: &mut FrameDelta, generation: u32, lines: usize, glyphs: usize) {
@@ -480,6 +526,143 @@ fn a_part_not_drawn_holds_no_kind() {
     let segment = store.table.rows()[0];
     assert_eq!(segment.kinds, 0b001);
     assert!(matches!(segment.parts[0].place, Place::Transient { .. }));
+}
+
+/// The runs [`write_runs`] pushes, by number: (kind, records, row, kept,
+/// records counted unsupported, counted past the rows). A sprite is a kind
+/// the store does not draw; an effect is a barrier it keeps, its records
+/// counted unsupported all the same; a drawn run past the table's rows is
+/// counted once, a barrier past them not at all.
+const RUNS: [(KindId, u32, u32, bool, u64, u64); 7] = [
+    (KindId::Quad, 2, 0, true, 0, 0),
+    (KindId::Quad, 3, 20, false, 0, 1),
+    (KindId::Sprite, 4, 0, false, 4, 0),
+    (KindId::Effect, 1, 0, true, 1, 0),
+    (KindId::Effect, 1, 20, false, 1, 0),
+    (KindId::Glyph, 5, 0, true, 0, 0),
+    (KindId::Glyph, 6, 1, true, 0, 0),
+];
+
+/// Write segment `index` of the [`RUNS`] numbered in `runs`, in order.
+fn write_runs(delta: &mut FrameDelta, index: u32, runs: &[usize]) {
+    let rect = [0.0, 0.0, 8.0, 8.0];
+    let slot = SlotRef::new(0, 1).expect("small index");
+    let mut segment = delta.begin_segment(SegmentHeader {
+        id: SegmentId::new(index, 0).expect("small id"),
+        layer: Layer::Base,
+        root_row: RowIndex::ZERO,
+        order_key: u64::from(index),
+        clip_group: 0,
+    });
+    for &n in runs {
+        let (_, count, row, ..) = RUNS[n];
+        let (count, row) = (count as usize, RowIndex::new(row).expect("small row"));
+        match RUNS[n].0 {
+            KindId::Quad => segment.push(&vec![QuadRec::new(rect, Paint::slot(1), row); count]),
+            KindId::Sprite => {
+                segment.push(&vec![
+                    SpriteRec::new(rect, slot, Paint::slot(1), row);
+                    count
+                ]);
+            }
+            KindId::Effect => segment.push(&vec![EffectRec::new(rect, 0, 0, row); count]),
+            _ => {
+                let glyph = GlyphRec::new([4.0, 12.0], slot, Paint::slot(1), row);
+                segment
+                    .push_with_bounds(&vec![glyph; count], rect, 0.0)
+                    .expect("one row");
+            }
+        }
+    }
+    segment.finish();
+}
+
+/// A write of one run, and one of several with or without runs dropped,
+/// keep the runs [`kept`] keeps, in order, count what they drop, and hold
+/// and place the kinds of the runs kept, each for its records: new, then
+/// rewritten in place, then each to something else: every run dropped,
+/// one barrier, only barriers kept, or several runs of another kind. The
+/// parts the segment held are freed or moved; the paths taken are the
+/// one-kind path for a segment of one kind that keeps no drawn run, the
+/// path over every kind for several kinds held or several runs kept, and
+/// neither for nothing kept onto nothing held.
+#[test]
+fn writes_keep_and_count_the_runs_kept_decides() {
+    let writes: [(u32, &[usize]); 10] = [
+        (0, &[0]),
+        (1, &[1]),
+        (2, &[2]),
+        (3, &[3]),
+        (4, &[4]),
+        (5, &[5]),
+        (6, &[0, 1, 2, 3, 4, 5]),
+        (7, &[0, 3, 5]),
+        (8, &[5, 2, 0]),
+        (9, &[0]),
+    ];
+    let changes: [(u32, &[usize]); 6] = [
+        (0, &[1, 2]),
+        (1, &[1, 2]),
+        (5, &[3]),
+        (6, &[2]),
+        (7, &[3, 4]),
+        (9, &[5, 6]),
+    ];
+    let mut store = Store::new(config(64, u64::MAX));
+    assert_eq!(store.max_rows, 16, "rows 20 are past the table");
+    for (frame, writes) in [&writes[..], &writes[..], &changes[..]]
+        .into_iter()
+        .enumerate()
+    {
+        let mut delta = FrameDelta::new();
+        for &(index, runs) in writes {
+            write_runs(&mut delta, index, runs);
+        }
+        let (before, paths) = (store.stats(), store.paths);
+        apply(&mut store, &delta, idle(frame as u64));
+        let after = store.stats();
+        if frame == 2 {
+            let taken = (store.paths.0 - paths.0, store.paths.1 - paths.1);
+            assert_eq!(taken, (2, 3), "the paths of the changes");
+        }
+        let all = writes
+            .iter()
+            .flat_map(|(_, runs)| runs.iter().map(|&n| RUNS[n]));
+        let (unsupported, past) = all.fold((0, 0), |(u, p), run| (u + run.4, p + run.5));
+        assert_eq!(
+            (
+                after.unsupported_records - before.unsupported_records,
+                after.row_out_of_range - before.row_out_of_range
+            ),
+            (unsupported, past),
+            "frame {frame}: the drops counted once each"
+        );
+        for &(index, runs) in writes {
+            let kept: Vec<_> = runs.iter().map(|&n| RUNS[n]).filter(|run| run.3).collect();
+            let held: Vec<_> = store
+                .table
+                .runs_of(index as usize)
+                .iter()
+                .map(|run| (run.kind, run.count, run.row))
+                .collect();
+            let want: Vec<_> = kept.iter().map(|run| (run.0, run.1, run.2)).collect();
+            assert_eq!(held, want, "frame {frame}, segment {index}: the kept runs");
+            let mut need = [0; DRAWN.len()];
+            for run in &kept {
+                if let Some(slot) = slot(run.0) {
+                    need[slot] += run.1;
+                }
+            }
+            let segment = store.table.rows()[index as usize];
+            let kinds =
+                (0..DRAWN.len()).fold(0, |kinds, slot| kinds | u8::from(need[slot] > 0) << slot);
+            assert_eq!(
+                (segment.kinds, segment.parts.map(|part| part.used)),
+                (kinds, need),
+                "frame {frame}, segment {index}: the kinds held and placed"
+            );
+        }
+    }
 }
 
 #[test]
