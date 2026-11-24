@@ -530,4 +530,59 @@ mod tests {
             "before the window"
         );
     }
+
+    /// The window after one held insert that replaces `replace`, for a
+    /// field of 12 units whose window holds `window` from `start`; read
+    /// over the whole field.
+    fn window_after(
+        window: &str,
+        start: u32,
+        replace: (u32, u32),
+        text: &str,
+    ) -> (String, Utf16Range) {
+        let mut overlay = ImeOverlay::new();
+        let mut snapshot = field(window, 0, 0);
+        let local = snapshot.text.as_mut().unwrap();
+        (local.utf16_len, local.window_start, local.selected) =
+            (12, start, Utf16Range::empty(start));
+        overlay.take(snapshot);
+        let input = TextInputEvent::Insert {
+            text: KeyText::new(text),
+            replace: Some(ImeReplace {
+                range: Utf16Range::new(replace.0, replace.1),
+                foreign: 0,
+            }),
+        };
+        overlay.sent(TextEntry::fresh(1), &input);
+        let (units, range) = overlay.substring(Utf16Range::new(0, 12)).unwrap();
+        (String::from_utf16(units).unwrap(), range)
+    }
+
+    /// An insert across an end of the window keeps the part of the window
+    /// it leaves and the new text, and the window starts at the insert's
+    /// start when that is earlier.
+    #[test]
+    fn the_substring_follows_an_insert_across_the_window_ends() {
+        // The window holds "cdef" at 4..8.
+        assert_eq!(
+            window_after("cdef", 4, (2, 6), "XY"),
+            ("XYef".to_owned(), Utf16Range::new(2, 6)),
+            "across the start"
+        );
+        assert_eq!(
+            window_after("cdef", 4, (6, 10), "Z"),
+            ("cdZ".to_owned(), Utf16Range::new(4, 7)),
+            "across the end"
+        );
+        assert_eq!(
+            window_after("cdef", 4, (3, 9), "W"),
+            ("W".to_owned(), Utf16Range::new(3, 4)),
+            "over the whole window"
+        );
+        assert_eq!(
+            window_after("", 5, (5, 5), "ab"),
+            ("ab".to_owned(), Utf16Range::new(5, 7)),
+            "into an empty window"
+        );
+    }
 }

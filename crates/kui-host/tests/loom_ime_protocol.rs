@@ -1,7 +1,11 @@
 //! loom model of the text client's protocol between the main thread and
 //! the UI thread: the main thread numbers its text inputs, holds them in
 //! its overlay ([`ImeOverlay`]) and sends them down a bounded channel, with
-//! an outbox behind it when the channel is full; the UI thread applies each
+//! an outbox behind it when the channel is full (a model of kui-app's
+//! runner: a text input the full channel refuses waits, and every event
+//! after it queues behind it; a key the full channel refuses with nothing
+//! waiting is dropped; the outbox's cap is not modelled); the UI thread
+//! applies each
 //! by the fate rule and stores a snapshot after each step in the slot
 //! (`src/app/ime_slot.rs`, included by path against loom's atomics). The
 //! UI side here is a model of kui-core's: it applies the same rules with
@@ -13,6 +17,8 @@
 //! bound, then both sides finish, and the run is checked:
 //! - every input reaches the UI thread, in the order it was numbered, so
 //!   none is dropped and none overtakes another (the outbox included);
+//! - every Tab the channel took or the outbox queued reaches it, in its
+//!   place among the inputs;
 //! - no fresh input is dropped as dead;
 //! - no continuation lands in another field than its composition's start;
 //! - each input the main thread folded away (its composition ended by a
@@ -64,7 +70,8 @@ enum Step {
     Unmark,
     /// A command the text system raised with no key.
     Command,
-    /// Tab to the field at this index: a key down the same channel.
+    /// Tab to the field at this index: a key down the same channel,
+    /// dropped when the channel is full and nothing waits.
     Tab(usize),
     /// A turn: take the latest snapshot.
     Sync,
@@ -140,6 +147,9 @@ struct Main {
     inflight: VecDeque<TextEntry>,
     /// The inputs a snapshot's barrier folded away.
     folded: Vec<u64>,
+    /// Each Tab the channel took or the outbox queued: the last input
+    /// numbered before it.
+    tabs: Vec<u64>,
 }
 
 impl Main {
@@ -155,6 +165,7 @@ impl Main {
             comp_start: 0,
             inflight: VecDeque::new(),
             folded: Vec::new(),
+            tabs: Vec::new(),
         }
     }
 
@@ -208,6 +219,24 @@ impl Main {
         }
     }
 
+    /// The runner's send: behind anything waiting, else down the channel;
+    /// when the channel is full, a text input waits and a key is dropped.
+    /// Whether it was sent or queued.
+    fn post(&mut self, msg: Msg) -> bool {
+        if self.outbox.is_empty() {
+            let mut ring = self.ring.lock().unwrap();
+            if ring.len() < self.capacity {
+                ring.push_back(msg);
+                return true;
+            }
+            if matches!(msg, Msg::Tab(_)) {
+                return false;
+            }
+        }
+        self.outbox.push_back(msg);
+        true
+    }
+
     /// Number `input` as the view and the runner do, hold it, and send it
     /// behind anything waiting.
     fn send(&mut self, input: TextInputEvent) {
@@ -229,8 +258,7 @@ impl Main {
             entry
         };
         self.overlay.sent(entry, &input);
-        self.outbox.push_back(Msg::Text(entry, input));
-        self.flush();
+        self.post(Msg::Text(entry, input));
     }
 
     fn step(&mut self, step: Step) {
@@ -263,8 +291,9 @@ impl Main {
                 extend: false,
             })),
             Step::Tab(to) => {
-                self.outbox.push_back(Msg::Tab(to));
-                self.flush();
+                if self.post(Msg::Tab(to)) {
+                    self.tabs.push(self.last);
+                }
             }
             Step::Sync => {}
             Step::Query => {
@@ -294,6 +323,8 @@ struct Core {
     barrier: u64,
     foreign: u32,
     fates: Vec<(TextEntry, Fate)>,
+    /// Each Tab dispatched: the last input dispatched before it.
+    tabs: Vec<u64>,
 }
 
 impl Core {
@@ -320,6 +351,7 @@ impl Core {
             barrier: 0,
             foreign: 0,
             fates: Vec::new(),
+            tabs: Vec::new(),
         }
     }
 
@@ -383,7 +415,10 @@ impl Core {
             return false;
         };
         match msg {
-            Msg::Tab(to) => self.focus(to),
+            Msg::Tab(to) => {
+                self.tabs.push(self.seq);
+                self.focus(to);
+            }
             Msg::Text(entry, input) => {
                 self.seq = entry.seq;
                 let fate = self.fate(entry, &input);
@@ -491,6 +526,10 @@ fn check(scenario: &Scenario, main: &Main, core: &Core) {
         seqs,
         (1..=main.last).collect::<Vec<_>>(),
         "in order, none lost"
+    );
+    assert_eq!(
+        core.tabs, main.tabs,
+        "every Tab sent or queued, in its place"
     );
     let fate = |seq| {
         core.fates
@@ -690,8 +729,10 @@ fn a_partial_drain() {
     });
 }
 
-/// A full channel: the inputs and the Tab behind it wait in the outbox,
-/// in order, and nothing is lost.
+/// A full channel: the inputs wait in the outbox, in order, and a Tab
+/// behind a waiting input waits too; one the full channel refuses with
+/// nothing waiting is dropped, so the fields' lengths depend on the
+/// interleaving.
 #[test]
 fn a_full_ring_keeps_the_order() {
     run(&Scenario {
@@ -699,11 +740,29 @@ fn a_full_ring_keeps_the_order() {
         capacity: 1,
         main: &[
             Step::Insert("a"),
-            Step::Tab(1),
             Step::Insert("b"),
+            Step::Tab(1),
             Step::Insert("c"),
         ],
         ui: &[Ui::Dispatch, Ui::Dispatch],
-        lengths: Some(&[1, 2]),
+        lengths: None,
+    });
+}
+
+/// A Tab behind a waiting input: with the UI thread not draining, "b"
+/// waits, the Tab queues behind it, and "c" after; all arrive in order.
+#[test]
+fn a_tab_behind_a_waiting_input_waits_too() {
+    run(&Scenario {
+        fields: &[true, true],
+        capacity: 1,
+        main: &[
+            Step::Insert("a"),
+            Step::Insert("b"),
+            Step::Tab(1),
+            Step::Insert("c"),
+        ],
+        ui: &[],
+        lengths: Some(&[2, 1]),
     });
 }

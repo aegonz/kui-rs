@@ -5,6 +5,7 @@
 //! happens-before edge, so a buffer written while it is read fails a
 //! model. Its limits (loom's README): `SeqCst` is treated as `AcqRel`, and
 //! load buffering is not explored. The slot uses no `SeqCst` and no fence.
+//! The wake's latch, in the same source, is modelled with the slot.
 //!
 //! The crate compiles only under `cfg(loom)`. It includes the shipped
 //! source by path, so `cfg(all(test, loom))` holds in it and it takes
@@ -23,9 +24,9 @@
 #[path = "../src/app/ime_slot.rs"]
 mod ime_slot;
 
-use ime_slot::ime_slot;
-use loom::sync::Arc;
+use ime_slot::{WakeLatch, ime_slot};
 use loom::sync::atomic::{AtomicBool, Ordering};
+use loom::sync::{Arc, Mutex};
 use loom::thread;
 
 /// The UI thread stores 1, 2 and 3 (the third reuses the buffer the
@@ -95,5 +96,42 @@ fn a_load_after_the_wake_sees_the_store() {
             assert_eq!(rx.load(), [2; 2], "a load after the wake");
         }
         writer.join().expect("writer");
+    });
+}
+
+/// No store is left untaken by a coalesced wake. The UI thread stores 1
+/// and 2, each followed by a wake through the latch, which signals only
+/// when the latch was clear; the main thread runs its woken turn (clear,
+/// then take) for each signal, twice while the UI thread runs and once
+/// after. Once both are quiet, the last take is 2.
+#[test]
+fn a_coalesced_wake_leaves_no_store_untaken() {
+    loom::model(|| {
+        let (rx, mut tx) = ime_slot(0_u64);
+        let latch = Arc::new(WakeLatch::default());
+        // The run-loop source's signal: CoreFoundation sets it, and unsets
+        // it before it runs the callback, under the source's lock.
+        let signalled = Arc::new(Mutex::new(false));
+        let (arm, signal) = (Arc::clone(&latch), Arc::clone(&signalled));
+        let writer = thread::spawn(move || {
+            for k in 1..=2 {
+                tx.store(k);
+                if arm.arm() {
+                    *signal.lock().unwrap() = true;
+                }
+            }
+        });
+        let mut last = 0;
+        let mut turn = || {
+            let signalled = std::mem::take(&mut *signalled.lock().unwrap());
+            if signalled && let Some(k) = latch.woken(|| rx.take()) {
+                last = k;
+            }
+        };
+        turn();
+        turn();
+        writer.join().expect("writer");
+        turn();
+        assert_eq!(last, 2, "the last store was not taken");
     });
 }
