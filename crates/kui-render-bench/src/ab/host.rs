@@ -32,8 +32,10 @@
 //!   move's send wakes the loop (the tick does not); its drain demands a
 //!   frame, the pacer decides its start and arms it, and the driver
 //!   delivers that deadline before the next vsync, as the link thread
-//!   would. Then the frame as above, and the pacer's own work: its present call held to the pacer's
-//!   instant, the G-time of the frame before it, and the previous frame's
+//!   would. Then the frame as above, and the pacer's own work: its present
+//!   call at the pacer's instant (the stub's frame takes no time, so it
+//!   starts at its call and the hold waits for nothing: no sleep is
+//!   priced), the G-time of the frame before it, and the previous frame's
 //!   reading, read by the pacer (the floor, the lead, the reserve). The
 //!   pacer's startup probes run in the warm-up: each measured move is one
 //!   frame.
@@ -108,6 +110,14 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
         published += refresh(&mut headless);
     }
     let after = Mark::end();
+    // Outside the measured span, and from the name rather than the
+    // tuple: a paced row that ran unpaced would read as a large gain and
+    // pass.
+    assert_eq!(
+        headless.core().last_pace().is_some(),
+        name.starts_with("host/paced_"),
+        "{name} runs the pacer only when it is named paced"
+    );
     let mut tally = Tally::default();
     tally.add(before, after, FRAMES, published);
     tally.into_run(name.to_owned(), advisory)

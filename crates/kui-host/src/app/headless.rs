@@ -26,11 +26,14 @@
 //!   refresh. It acquires only to present, so [`HeadlessLoop::presents`]
 //!   (its drawables so far) counts both. A paced frame's present call is
 //!   held to the pacer's instant: the clock moves to it, as the surface's
-//!   pace wait sleeps until it. On a paced loop each frame's GPU work ends
+//!   pace wait sleeps until it. (On the stub core a frame takes no time on
+//!   the manual clock, so the pacer starts it at its call instant and the
+//!   hold has nothing to wait.) On a paced loop each frame's GPU work ends
 //!   a fixed GPU time after its submit, and each present, after its call,
-//!   finds every frame whose end has come, itself included, as the
-//!   surface's GPU-end ring reads its frames' ends after the present call;
-//!   elsewhere the surface reports no GPU time.
+//!   finds every earlier frame whose end has come, never itself, as the
+//!   surface's GPU-end ring reads the earlier frames' ends after the
+//!   present call and leaves a frame's own end to a later frame; elsewhere
+//!   the surface reports no GPU time.
 //! - The link records what the loop asked of it. A tick comes every refresh,
 //!   also after the loop stopped the link: [`LinkControl::stop`] allows a
 //!   stray tick. The wake slot stores and counts it but wakes no one
@@ -95,8 +98,8 @@ where
     period: Duration,
     /// The vsync the clock moved to last.
     vsync: Instant,
-    /// Whether the loop is paced, so a present call can hold the clock
-    /// past a vsync.
+    /// Whether the loop was built paced ([`HeadlessLoop::paced`]), so a
+    /// present call can hold the clock past a vsync.
     paced: bool,
 }
 
@@ -526,10 +529,11 @@ impl GpuEnds {
 
     /// Frame `frame_id`, submitted at `submitted`, has its present call
     /// held to `call_at` on `clock` (when that is still to come), then
-    /// finds every frame whose GPU end has come, oldest first, itself
-    /// included. Returns the call's instant, the sample and the newest
-    /// frame found. Out of line: the unpaced surface's present adds one
-    /// branch.
+    /// finds every earlier frame whose GPU end has come, oldest first, and
+    /// leaves its own end to a later present, as the GPU-end ring does
+    /// (`GpuCompletion::after_present_call`). Returns the call's instant,
+    /// the sample and the newest frame found. Out of line: the unpaced
+    /// surface's present adds one branch.
     #[inline(never)]
     fn present(
         &mut self,
@@ -546,12 +550,6 @@ impl GpuEnds {
             _ => submitted,
         };
         self.done_len = 0;
-        if let (Some(frame_id), Some(slot)) = (
-            frame_id,
-            self.pending.iter_mut().find(|slot| slot.is_none()),
-        ) {
-            *slot = Some((frame_id, submitted + self.cost));
-        }
         // Frame ids rise, so the oldest pending frame ends first.
         while let Some(slot) = self
             .pending
@@ -565,6 +563,13 @@ impl GpuEnds {
                 cost: self.cost,
             };
             self.done_len += 1;
+        }
+        // This frame's own end, read by a later present.
+        if let (Some(frame_id), Some(slot)) = (
+            frame_id,
+            self.pending.iter_mut().find(|slot| slot.is_none()),
+        ) {
+            *slot = Some((frame_id, submitted + self.cost));
         }
         self.measured |= self.done_len > 0;
         let newest = self.done().last().copied();
@@ -665,6 +670,7 @@ impl Present for HeadlessSurface {
 
 #[cfg(test)]
 mod tests {
+    use kui_frame::timings::instant_from_stamp_ns;
     use kui_frame::{ControlFlow, Landing};
 
     use super::*;
@@ -752,12 +758,15 @@ mod tests {
     }
 
     /// Paced, one pointer move a refresh is one frame a refresh once the
-    /// pacer has started, but for a refresh its periodic probe holds (the
-    /// move goes out with the next frame). The pacer reads each frame on
-    /// time; each present finds the frame before it done on the GPU, since
-    /// a frame's call comes less than its GPU time after its submit, so the
-    /// pacer learns a frame's G-time after its reading, as on a display
-    /// whose frames' GPU work outlasts the call's lead.
+    /// pacer has started, but for a refresh its confirming probe holds (the
+    /// move goes out with the next frame). Each frame starts and is called
+    /// at the pacer's call instant (its work is nothing on the manual
+    /// clock, so the hold waits for nothing), and the pacer reads each
+    /// frame on time;
+    /// each present finds the frame before it done on the GPU (a present
+    /// never finds its own), so the pacer learns a frame's G-time after its
+    /// reading, as on a display whose frames' GPU work outlasts the call's
+    /// lead.
     #[test]
     fn a_paced_pointer_move_a_refresh_is_a_paced_frame_a_refresh() {
         let mut headless = paced_loop();
@@ -788,6 +797,12 @@ mod tests {
             );
             assert!(presented <= 1, "move {x}");
             if presented == 1 {
+                let pace = headless.core().last_pace().expect("a paced frame");
+                assert_eq!(
+                    Some(headless.now()),
+                    instant_from_stamp_ns(pace.call_ns),
+                    "move {x}: the frame was called at the pacer's instant"
+                );
                 let (read, _) = headless.core().last_presented().expect("a frame read");
                 let done = FrameGpuCost {
                     frame_id: read,
@@ -821,8 +836,8 @@ mod tests {
     }
 
     /// The surface holds a paced present call to its instant (the clock
-    /// moves to it, never back), and each present finds the frames whose
-    /// GPU end has come by its call, oldest first.
+    /// moves to it, never back), and each present finds the earlier frames
+    /// whose GPU end has come by its call, oldest first, never its own.
     #[test]
     fn the_paced_surface_holds_the_call_and_finds_the_frames_done_by_it() {
         let mut headless = HeadlessLoop::paced(PERIOD, GPU);
@@ -836,29 +851,36 @@ mod tests {
         };
         let start = headless.now();
         // Held half a refresh: its own GPU end (1 ms after its submit) has
-        // come by its call.
+        // come by its call, but a present never finds its own frame.
         let call = start + PERIOD / 2;
         let first = surface
             .present(Some(7), Some(call), |()| {})
             .expect("presented");
         assert_eq!((first.submitted, first.present_called), (start, call));
         assert_eq!(headless.now(), call, "held to the call");
+        assert_eq!(
+            (first.gpu_cost, first.gpu_newest),
+            (GpuCostSample::Unmeasured, None)
+        );
+        assert!(
+            surface.gpu_done().is_empty(),
+            "frame 7 is left to a later present"
+        );
+        // Called at once: it finds frame 7, and its own GPU end is still to
+        // come.
+        let early = surface
+            .present(Some(8), Some(start), |()| {})
+            .expect("presented");
+        assert_eq!(early.present_called, call, "a past call is made at once");
         let seven = FrameGpuCost {
             frame_id: 7,
             cost: GPU,
         };
         assert_eq!(
-            (first.gpu_cost, first.gpu_newest),
+            (early.gpu_cost, early.gpu_newest),
             (GpuCostSample::Fresh(GPU), Some(seven))
         );
         assert_eq!(surface.gpu_done(), [seven]);
-        // Called at once: its GPU end is still to come.
-        let early = surface
-            .present(Some(8), Some(start), |()| {})
-            .expect("presented");
-        assert_eq!(early.present_called, call, "a past call is made at once");
-        assert_eq!(early.gpu_newest, None);
-        assert!(surface.gpu_done().is_empty(), "frame 8 is still on the GPU");
         let unpaced = surface.present(Some(9), None, |()| {}).expect("presented");
         assert_eq!(unpaced.present_called, call);
         assert!(
