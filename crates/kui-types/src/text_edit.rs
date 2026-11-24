@@ -42,10 +42,14 @@ pub enum EditUnit {
 
 /// What an editing key asks of a text field.
 ///
-/// A move with `extend` moves the selection's head and keeps its anchor
-/// (Shift held). A delete removes the selection if there is one, else the
-/// text from the caret to the unit's edge. New commands may be added, so a
-/// match outside this crate needs a wildcard arm.
+/// A move with `extend` (Shift held) extends the selection: it moves the
+/// head and keeps the anchor, except where the edit buffer's behaviour
+/// says otherwise (on the Mac a move to a line's, a paragraph's or the
+/// text's edge grows the selection there, and a word move stops at the
+/// anchor rather than crossing it). A delete removes the selection if
+/// there is one, else the text from the caret to the unit's edge. New
+/// commands may be added, so a match outside this crate needs a wildcard
+/// arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum TextCommand {
@@ -55,7 +59,7 @@ pub enum TextCommand {
         dir: EditDirection,
         /// How far.
         unit: EditUnit,
-        /// Keep the anchor and extend the selection.
+        /// Extend the selection rather than move a caret.
         extend: bool,
     },
     /// Delete the selection, or from the caret to the unit's edge.
