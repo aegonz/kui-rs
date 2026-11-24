@@ -1,4 +1,5 @@
-//! KUI's component layer: the view builder and the containers.
+//! KUI's component layer: the view builder, the containers, the theme
+//! and the widgets.
 //!
 //! A [`Component`] describes its view with a [`Ui`], the scoped builder:
 //! each call names one node under the current parent, and a container's
@@ -55,21 +56,56 @@
 //!
 //! **Keys** are call sites, read as text ([`Ui`]): the same in every build
 //! profile.
+//!
+//! **The theme** (ADR-055) is a scheme, a palette and a feel. A widget
+//! names [`Token`]s, never colours, and draws its parts from its feel's
+//! [`Recipe`]s through [`paint_part`], never building a record; its
+//! [`Look`], bound with its props ([`Themed`]), names the scope whose
+//! recipes it reads and the palette blocks its tokens resolve into. A
+//! window installs a [`Theme`] and gives its root the look:
+//!
+//! ```
+//! use kui_core::phase::{lane, Config, Phases, Rd};
+//! use kui_widgets::{Button, Component, Feel, Palette, Root, Scheme, Theme, Ui};
+//!
+//! #[derive(PartialEq)]
+//! struct Form;
+//!
+//! impl Component for Form {
+//!     fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+//!         ui.add(Button::new(()).primary());
+//!     }
+//! }
+//!
+//! let theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
+//! let mut phases = Phases::new(Config::default(), || {}, Root::new(Form));
+//! let mut lease = phases.lease();
+//! let look = theme.install(&mut lease);
+//! assert!(Root::<Form>::set_look(&mut lease, look));
+//! ```
 
 #![forbid(unsafe_code)]
 
+mod button;
 mod container;
+pub mod feel;
 mod key;
+mod look;
 #[cfg(feature = "metrics")]
 pub mod metrics;
+pub mod theme;
 mod ui;
 mod widget;
 
 #[cfg(test)]
 mod tests;
 
+pub use button::{Button, ButtonBody, Click, Interaction, Response};
 pub use container::Container;
+pub use feel::{Feel, Finish, Part, Recipe, State, paint_part};
 #[doc(hidden)]
 pub use key::key_at;
+pub use look::{LayoutRef, Look, RecipeRef, Scope, Theme, Themed, WidgetInput, WidgetProps};
+pub use theme::{Block, Palette, Scheme, Token};
 pub use ui::{Next, Ui};
 pub use widget::{Component, Root, View, Widget};
